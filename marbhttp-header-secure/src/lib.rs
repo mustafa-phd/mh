@@ -611,83 +611,12 @@ fn ipv6_valid(s: &[u8]) -> bool {
     }
     if compressed { groups < 8 } else { groups == 8 }
 }
-/// Byte classes for the fast host check below: one table
-/// lookup per byte instead of a range-match chain.
-const HOST_FAST_DIGIT: u8 = 1;
-const HOST_FAST_DOT: u8 = 2;
-const HOST_FAST_COLON: u8 = 4;
-const HOST_FAST_LABEL: u8 = 8;
-const fn make_host_fast_table() -> [u8; 256] { let mut t = [0u8; 256]; let mut i = 0; while i < 256 { let b = i as u8; t[i] = match b { b'0'..=b'9' => HOST_FAST_DIGIT | HOST_FAST_LABEL, b'.' => HOST_FAST_DOT, b':' => HOST_FAST_COLON, b'a'..=b'z' | b'A'..=b'Z' | b'-' => HOST_FAST_LABEL, _ => 0 }; i += 1; } t }
+/// Byte classes for the `< 8`-byte fast host check in `host_fast_ok_swar`:
+/// one table lookup per byte instead of a range-match chain.
+const HOST_FAST_DOT: u8 = 1;
+const HOST_FAST_LABEL: u8 = 2;
+const fn make_host_fast_table() -> [u8; 256] { let mut t = [0u8; 256]; let mut i = 0; while i < 256 { let b = i as u8; t[i] = match b { b'.' => HOST_FAST_DOT, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' => HOST_FAST_LABEL, _ => 0 }; i += 1; } t }
 const HOST_FAST: [u8; 256] = make_host_fast_table();
-/// Fast accept for the plain host shape: dot-separated labels
-/// of letters, digits, and hyphens, with an optional numeric
-/// port. Returns true only for values the full check below is
-/// certain to accept — an all-digit final label must complete
-/// a canonical IPv4 address, and a digit-led final label that
-/// is not all digits defers to the full check. Anything else
-/// (brackets, '%', '_', sub-delims, structural doubts) returns
-/// false here and is decided by the full check, so this path
-/// can only ever cost time, never change a verdict.
-#[allow(unused_assignments)]
-fn host_fast_ok_scalar(value: &[u8]) -> bool {
-    // Current label: length, all-digits flag, first byte, and
-    // (while it stays all-digits) its value and leading-zero
-    // flag. Finalised all-digit labels are recorded only while
-    // every label so far is all-digits — the one case where
-    // the canonical-IPv4 question below needs them.
-    let (mut nlabels, mut cur_len, mut cur_digits, mut cur_first, mut cur_val, mut cur_zero) = (0usize, 0usize, true, 0u8, 0u32, false);
-    let (mut all_digits, mut dig_len, mut dig_val, mut dig_zero) = (true, [0u32; 4], [0u32; 4], [false; 4]);
-    let (mut last_digits, mut last_first, mut prev_dot, mut in_port, mut port_len, mut port_val) = (false, 0u8, false, false, 0usize, 0u32);
-    macro_rules! finish_label {
-        () => {{
-            if all_digits {
-                if cur_digits { if nlabels < 4 { dig_len[nlabels] = cur_len as u32; dig_val[nlabels] = cur_val; dig_zero[nlabels] = cur_zero; } } else { all_digits = false; }
-            }
-            nlabels += 1;
-            last_digits = cur_digits; last_first = cur_first;
-            cur_len = 0; cur_digits = true; cur_val = 0; cur_zero = false;
-        }};
-    }
-    for &b in value.iter() {
-        let class = HOST_FAST[b as usize];
-        if class == 0 { return false; }
-        if in_port {
-            if class & HOST_FAST_DIGIT == 0 { return false; }
-            port_len += 1;
-            if port_len > 5 { return false; }
-            port_val = port_val * 10 + (b - b'0') as u32;
-            continue;
-        }
-        if class & HOST_FAST_COLON != 0 {
-            // The host part ends here: a pending label
-            // finalises, or a single trailing dot just
-            // ended it. An empty host part defers.
-            if cur_len > 0 { finish_label!(); } else if !(prev_dot && nlabels > 0) { return false; }
-            in_port = true;
-        } else if class & HOST_FAST_DOT != 0 {
-            if cur_len == 0 { return false; }
-            finish_label!();
-            prev_dot = true;
-        } else {
-            if cur_len == 0 { cur_first = b; cur_zero = b == b'0'; }
-            if cur_len >= 63 { return false; }
-            cur_len += 1;
-            if class & HOST_FAST_DIGIT != 0 { if cur_val <= 255 { cur_val = cur_val * 10 + (b - b'0') as u32; } } else { cur_digits = false; }
-            prev_dot = false;
-        }
-    }
-    if in_port { if port_len > 0 && port_val > 65_535 { return false; } } else if cur_len > 0 { finish_label!(); } else if !(prev_dot && nlabels > 0) { return false; }
-    if last_digits {
-        // An all-digit final label: only a canonical IPv4
-        // address may pass on the fast path.
-        if !all_digits || nlabels != 4 { return false; }
-        for j in 0..4 { if dig_len[j] > 3 || dig_val[j] > 255 || (dig_zero[j] && dig_len[j] > 1) { return false; } }
-        return true;
-    }
-    // A digit-led final label that is not all digits ("3com",
-    // "0x10") is for the full check to decide.
-    !last_first.is_ascii_digit()
-}
 /// Word-at-a-time byte-class masks in 0x80-bit form (a set
 /// high bit marks the byte). The range tests use 7-bit
 /// additions whose sums stay inside the byte, so no carry
@@ -735,7 +664,7 @@ fn host_fast_ok_swar_8_16(s: &[u8]) -> bool {
 /// Since total length <= 63, no label can exceed 63 bytes, and a
 /// non-digit-led final label cannot be an IPv4/ambiguous IP.
 /// Returns `true` only for values the full check is certain to accept;
-/// `false` defers to `host_fast_ok_bits` / full `host_valid`.
+/// `false` defers to `host_valid_slow`.
 #[inline]
 fn host_fast_ok_swar(value: &[u8]) -> bool {
     let len = value.len();
@@ -753,7 +682,7 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
         let mut last_start = 0usize;
         for (i, &b) in s.iter().enumerate() {
             let class = HOST_FAST[b as usize];
-            if (class & (HOST_FAST_LABEL | HOST_FAST_DOT)) == 0 { return false; }
+            if class == 0 { return false; }
             if class == HOST_FAST_DOT {
                 if prev_dot { return false; }
                 prev_dot = true;
@@ -790,86 +719,6 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
     }
     if any_bad != 0 { return false; }
     !s[last_start].is_ascii_digit()
-}
-/// Fast host accept for values up to 64 bytes: one table
-/// pass over the bytes verifies the fast class (letters,
-/// digits, '-', '.', ':') and records dot positions in a
-/// bitmask plus the colon position; label structure is then
-/// decided from the mask, and only the final label and any
-/// port are re-read (a few bytes each). Same contract as the
-/// scalar fast path: true is a certain accept, false defers
-/// to the full check.
-fn host_fast_ok_bits(value: &[u8]) -> bool {
-    let len = value.len();
-    let (mut dots, mut colon, mut ncolons) = (0u64, 0usize, 0usize);
-    for (i, &b) in value.iter().enumerate() {
-        let class = HOST_FAST[b as usize];
-        if class == 0 { return false; }
-        if class == HOST_FAST_DOT { dots |= 1u64 << i; } else if class == HOST_FAST_COLON { ncolons += 1; colon = i; }
-    }
-    if ncolons > 1 { return false; }
-    let host_end = if ncolons == 1 {
-        // Port: 0-5 digits, value at most 65535 (an empty
-        // port is no port). Host part must be non-empty.
-        let port = &value[colon + 1..];
-        if colon == 0 || port.len() > 5 { return false; }
-        let mut v: u32 = 0;
-        for &b in port { if !b.is_ascii_digit() { return false; } v = v * 10 + (b - b'0') as u32; }
-        if v > 65_535 { return false; }
-        colon
-    } else { len };
-    // One trailing dot is the FQDN root label, not an empty
-    // label: exclude it from the label walk.
-    let end = if host_end > 0 && value[host_end - 1] == b'.' { dots &= !(1u64 << (host_end - 1)); host_end - 1 } else { host_end };
-    if end == 0 { return false; }
-    // Label walk over the dot mask: every label 1..=63.
-    let (mut prev, mut nlabels, mut last_start) = (0usize, 0usize, 0usize);
-    let mut d = dots & (u64::MAX >> (64 - end));
-    while d != 0 {
-        let p = d.trailing_zeros() as usize;
-        let l = p - prev;
-        if l == 0 || l > 63 { return false; }
-        nlabels += 1; last_start = p + 1; prev = p + 1;
-        d &= d - 1;
-    }
-    let last_len = end - prev;
-    if last_len == 0 || last_len > 63 { return false; }
-    nlabels += 1;
-    let last = &value[last_start..end];
-    if last.iter().all(|b| b.is_ascii_digit()) {
-        // An all-digit final label: only a canonical IPv4
-        // address may pass on the fast path. One scalar pass
-        // over the host part (digits and dots only, at most
-        // 15 bytes for a canonical address) decides it.
-        if nlabels != 4 { return false; }
-        let (mut val, mut digits, mut zero) = (0u32, 0usize, false);
-        for &b in &value[..end] {
-            if b == b'.' {
-                if digits == 0 || val > 255 || (zero && digits > 1) { return false; }
-                val = 0; digits = 0; zero = false;
-            } else if b.is_ascii_digit() {
-                if digits == 0 { zero = b == b'0'; }
-                digits += 1;
-                if digits > 3 { return false; }
-                val = val * 10 + (b - b'0') as u32;
-            } else { return false; }
-        }
-        if digits == 0 || val > 255 || (zero && digits > 1) { return false; }
-        return true;
-    }
-    // A digit-led final label that is not all digits ("3com",
-    // "0x10") is for the full check to decide.
-    !last[0].is_ascii_digit()
-}
-#[cold]
-#[inline(never)]
-fn host_valid_fallback(value: &[u8]) -> bool {
-    if value.len() <= 64 {
-        if host_fast_ok_bits(value) { return true; }
-    } else if host_fast_ok_scalar(value) {
-        return true;
-    }
-    host_valid_slow(value)
 }
 /// Fast accept for canonical dotted-decimal IPv4 (4 parts, each 1..=3 digits,
 /// no leading zeros when len > 1, each <= 255), with optional single trailing dot.
@@ -921,7 +770,7 @@ pub fn host_valid(value: &[u8]) -> bool {
         let host = if let Some(rel) = value[search_start..].iter().rposition(|&b| b == b':') {
             let colon = search_start + rel;
             if colon == 0 || !parse_port(&value[colon + 1..]) {
-                return host_valid_fallback(value);
+                return host_valid_slow(value);
             }
             &value[..colon]
         } else {
@@ -934,9 +783,10 @@ pub fn host_valid(value: &[u8]) -> bool {
             if host_fast_ok_swar(host) { return true; }
         }
     }
-    host_valid_fallback(value)
+    host_valid_slow(value)
 }
 #[cold]
+#[inline(never)]
 #[allow(unused_assignments)] // the segment macro resets state that the final segment leaves unread
 fn host_valid_slow(value: &[u8]) -> bool {
     if value[0] == b'[' {
@@ -3081,5 +2931,204 @@ fn ref_host_valid(value: &[u8]) -> bool {
             st.finish(b_lf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(),
             SecureError::BareLineEnding
         );
+    }
+
+    #[test]
+    fn host_valid_comprehensive_parity() {
+        let valid_cases: &[&[u8]] = &[
+            // Plain DNS across length tiers (<8, 8..=16, 17..=63)
+            b"a",
+            b"a.b",
+            b"api.io",
+            b"localhost",
+            b"example.com",
+            b"sub-1.Example.COM",
+            b"api-v2.internal.service.example.com",
+            b"123.example.com",
+            b"3com.example",
+            b"example.3com",
+            b"a.b-c.d1",
+            // Trailing dots
+            b"a.",
+            b"example.com.",
+            b"example.com.:80",
+            b"example.com.:",
+            // Canonical IPv4 (plain, trailing dot, with port)
+            b"0.0.0.0",
+            b"127.0.0.1",
+            b"255.255.255.255",
+            b"127.0.0.1.",
+            b"127.0.0.1:80",
+            b"127.0.0.1:0",
+            b"127.0.0.1:65535",
+            b"127.0.0.1:",
+            b"127.0.0.1.:8080",
+            // IPv6 bracketed literals (plain, embedded IPv4, with port)
+            b"[::]",
+            b"[::1]",
+            b"[::1]:",
+            b"[::1]:443",
+            b"[::1]:65535",
+            b"[2001:db8::1]",
+            b"[2001:db8:85a3:0:0:8a2e:370:7334]:8080",
+            b"[::ffff:192.0.2.1]",
+            b"[::ffff:192.0.2.1]:443",
+            // host:port variations
+            b"example.com:80",
+            b"example.com:0",
+            b"example.com:65535",
+            b"example.com:",
+            b"a:80",
+            // RFC 3986 reg-name sub-delims and percent-encoding
+            b"foo_bar.example.com",
+            b"foo~bar.example.com",
+            b"foo%20bar.example.com",
+            b"foo%2Fbar.com:8080",
+        ];
+        for &h in valid_cases {
+            assert!(host_valid(h), "expected valid: {:?}", String::from_utf8_lossy(h));
+            assert!(ref_host_valid(h), "ref expected valid: {:?}", String::from_utf8_lossy(h));
+        }
+
+        let invalid_cases: &[&[u8]] = &[
+            // Empty & empty labels & bad trailing dots
+            b"",
+            b".",
+            b"..",
+            b".example.com",
+            b"example..com",
+            b"example.com..",
+            b".:80",
+            b"..:80",
+            b"example..com:80",
+            b":",
+            b":80",
+            // Invalid ports & multiple colons
+            b"example.com:65536",
+            b"example.com:99999",
+            b"example.com:000080",
+            b"example.com:abc",
+            b"example.com:80a",
+            b"a:b:80",
+            b"example.com::80",
+            // Non-canonical / ambiguous IPv4 (RFC 3986 §7.4 & WHATWG ends-in-a-number)
+            b"0177.0.0.1",
+            b"127.0.0.01",
+            b"0x7f.0.0.1",
+            b"0x7f000001",
+            b"2130706433",
+            b"127.1",
+            b"127.0.1",
+            b"1.2.3.256",
+            b"256.1.1.1",
+            b"1.2.3.4.5",
+            b"example.123",
+            b"example.0x10",
+            b"0177.0.0.1:80",
+            // Malformed IPv6 literals
+            b"[",
+            b"]",
+            b"[]",
+            b"[::1",
+            b"::1]",
+            b"[::1]x",
+            b"[::1]:65536",
+            b"[::1]:abc",
+            b"[::1%eth0]",
+            b"[:::1]",
+            b"[::1:]",
+            b"[:1::]",
+            b"[1::2::3]",
+            b"[1:2:3:4:5:6:7:8:9]",
+            b"[::ffff:192.0.2.256]",
+            b"[::ffff:192.0.2.1:80]",
+            // Invalid characters & broken percent-encoding
+            b"exam ple.com",
+            b"example.com/path",
+            b"example.com?q=1",
+            b"example.com#frag",
+            b"user@example.com",
+            b"example.com\\foo",
+            b"example\x00.com",
+            b"example\x7f.com",
+            b"ex\x80ample.com",
+            b"foo[bar].com",
+            b"foo]bar.com",
+            b"foo%2.com",
+            b"foo%zz.com",
+            b"foo%.com",
+        ];
+        for &h in invalid_cases {
+            assert!(!host_valid(h), "expected invalid: {:?}", String::from_utf8_lossy(h));
+            assert!(!ref_host_valid(h), "ref expected invalid: {:?}", String::from_utf8_lossy(h));
+        }
+
+        // Exact label length boundaries: 63 valid, 64 invalid (both standalone and with :port).
+        let label_63 = vec![b'a'; 63];
+        assert!(host_valid(&label_63));
+        assert!(ref_host_valid(&label_63));
+        let mut label_63_port = label_63.clone();
+        label_63_port.extend_from_slice(b":8080");
+        assert!(host_valid(&label_63_port));
+        assert!(ref_host_valid(&label_63_port));
+
+        let label_64 = vec![b'a'; 64];
+        assert!(!host_valid(&label_64));
+        assert!(!ref_host_valid(&label_64));
+        let mut label_64_port = label_64.clone();
+        label_64_port.extend_from_slice(b":80");
+        assert!(!host_valid(&label_64_port));
+        assert!(!ref_host_valid(&label_64_port));
+
+        // Multi-label hosts > 63 bytes (64, 65, 128, 255) and oversized host (256).
+        // 64 bytes: 32 + '.' + 31 = 64
+        let mut h64 = vec![b'a'; 32];
+        h64.push(b'.');
+        h64.extend(core::iter::repeat_n(b'b', 31));
+        assert_eq!(h64.len(), 64);
+        assert!(host_valid(&h64));
+        assert!(ref_host_valid(&h64));
+
+        // 65 bytes with :port
+        let mut h65_port = h64.clone();
+        h65_port.extend_from_slice(b":443");
+        assert!(host_valid(&h65_port));
+        assert!(ref_host_valid(&h65_port));
+
+        // 255 bytes valid: four 63-byte labels? 63*3 + 3 dots = 192, + 63 = 255.
+        let mut h255 = Vec::with_capacity(255);
+        for idx in 0..4 {
+            if idx > 0 { h255.push(b'.'); }
+            h255.extend(core::iter::repeat_n(b'a', 63));
+        }
+        assert_eq!(h255.len(), 255);
+        assert!(host_valid(&h255));
+        assert!(ref_host_valid(&h255));
+
+        // 256 bytes rejected (exceeds max host length 255).
+        let mut h256 = h255.clone();
+        h256.push(b'.');
+        assert_eq!(h256.len(), 256);
+        assert!(!host_valid(&h256));
+        assert!(!ref_host_valid(&h256));
+
+        // 255 bytes with trailing :8080 (total 255) valid, 256 rejected.
+        let mut h255_port = Vec::with_capacity(255);
+        for idx in 0..3 {
+            if idx > 0 { h255_port.push(b'.'); }
+            h255_port.extend(core::iter::repeat_n(b'a', 63));
+        }
+        h255_port.push(b'.');
+        h255_port.extend(core::iter::repeat_n(b'b', 58));
+        h255_port.extend_from_slice(b":8080");
+        assert_eq!(h255_port.len(), 255);
+        assert!(host_valid(&h255_port));
+        assert!(ref_host_valid(&h255_port));
+
+        let mut h256_port = h255_port;
+        h256_port.insert(0, b'z'); // makes first label 64 & total 256
+        assert_eq!(h256_port.len(), 256);
+        assert!(!host_valid(&h256_port));
+        assert!(!ref_host_valid(&h256_port));
     }
 }
