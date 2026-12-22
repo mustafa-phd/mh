@@ -1,6 +1,5 @@
 use std::hint::black_box;
 use std::time::Instant;
-use marbhttp_header::span::Span;
 #[cfg(target_arch="x86_64")]
 use std::arch::x86_64::*;
 
@@ -38,8 +37,8 @@ unsafe fn find_blank(buf: &[u8], headers_start: usize) -> Option<usize> {
         let mut pair = crm & (lfm >> 1);
         // cross-block pair for last byte: if last byte of this block (actual_bp+63) is CR and next byte is LF, set pair bit 63
         // But only if actual_bp+63 is within [bp, total) and is not already covered? For tail block, actual_bp+63 == total-1, next byte does not exist, so no.
-        if actual_bp + 63 < total && actual_bp + 63 >= bp {
-            if buf[actual_bp+63]==b'\r' && buf[actual_bp+64]==b'\n' { pair |= 1u64<<63; }
+        if actual_bp + 63 < total && actual_bp + 63 >= bp && buf[actual_bp+63]==b'\r' && buf[actual_bp+64]==b'\n' {
+            pair |= 1u64<<63;
         }
         // lf_alone: LF not preceded by CR within block, and not cross-block paired (first byte LF where previous byte CR)
         let mut lf_alone = lfm & !(crm << 1);
@@ -75,7 +74,6 @@ fn parse_head_blank(buf: &[u8]) -> Option<(usize,usize,usize)> {
     // request line: use simple reqline (GET only for prototype, but real code will do full method matching)
     let total=buf.len(); let mut pos=0usize;
     let mws=4usize; pos+=mws;
-    let pstart=pos;
     let mut found=None;
     while total-pos>=8 {
         let chunk=u64::from_ne_bytes(buf[pos..pos+8].try_into().unwrap());

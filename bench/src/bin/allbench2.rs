@@ -1,14 +1,14 @@
 use std::hint::black_box;
 use std::time::Instant;
 fn iters_for(len: usize) -> usize { if len <= 600 { 10_000_000 } else if len <= 2500 { 2_000_000 } else { 1_000_000 } }
-fn med(v: &mut Vec<f64>) -> f64 { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] }
+fn med(v: &mut [f64]) -> f64 { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] }
 fn run(name: &str, buf: &[u8]) {
     let it = iters_for(buf.len());
     let mut sum = 0usize;
     let mut out = marbhttp_header::span::Request::default();
     for _ in 0..200_000 { let _ = marbhttp_header::span::parse_request(buf, &mut out); }
     let mut t = Vec::new();
-    for _ in 0..3 { sum = 0; let s = Instant::now(); for _ in 0..it { let n = match marbhttp_header::span::parse_request(black_box(buf), &mut out) { Ok(n) => n, _ => 0 }; sum += n + out.count; } t.push(s.elapsed().as_secs_f64() / it as f64 * 1e9); }
+    for _ in 0..3 { sum = 0; let s = Instant::now(); for _ in 0..it { let n: usize = marbhttp_header::span::parse_request(black_box(buf), &mut out).unwrap_or_default(); sum += n + out.count; } t.push(s.elapsed().as_secs_f64() / it as f64 * 1e9); }
     println!("{:<10} len={:<5} marb-norm {:>7.1}ns sum={}", name, buf.len(), med(&mut t), sum);
     for _ in 0..200_000 { let _ = marbhttp_header::span::parse_request_secure_default(buf, &mut out); }
     let mut t = Vec::new();

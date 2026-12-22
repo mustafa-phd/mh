@@ -28,11 +28,19 @@ cargo test --release --workspace
 # Verify no_std compilation across all 4 library crates
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 
-# Run Clippy with zero warnings across all targets of the 4 library crates
-cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --all-targets -- -D warnings
+# Run Clippy with zero warnings across all workspace crates and targets
+cargo clippy --no-deps --workspace --all-targets -- -D warnings
 
 # Run benchmarks
 cargo run --release --bin competitors -p bench
 cargo run --release --bin allbench -p bench
 cargo run --release --bin bodybench -p bench
+
+# Save and compare local JSON baselines (exits 0 on pass, 1 on regression, 2 on error)
+cargo run --release --bin competitors -p bench -- --save-baseline /tmp/competitors.json
+cargo run --release --bin competitors -p bench -- --compare-baseline /tmp/competitors.json --max-regression-pct 5.0 --min-delta-ns 1.5
+cargo run --release --bin allbench -p bench -- --save-baseline /tmp/allbench.json
+cargo run --release --bin allbench -p bench -- --compare-baseline /tmp/allbench.json --max-regression-pct 5.0 --min-delta-ns 1.5
+cargo run --release --bin bodybench -p bench -- --save-baseline /tmp/bodybench.json
+cargo run --release --bin bodybench -p bench -- --compare-baseline /tmp/bodybench.json --max-regression-pct 5.0 --min-delta-ns 1.5
 ```

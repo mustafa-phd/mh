@@ -73,11 +73,10 @@ fn main(){
             let vlen = 1 + (next_rand()%40) as usize;
             for k in 0..nlen { v.push(b'A' + ((hi+k)%26) as u8); }
             v.push(b':'); v.push(b' ');
-            for _ in 0..vlen { v.push(b'x'); }
+            v.extend(std::iter::repeat_n(b'x', vlen));
             v.extend_from_slice(b"\r\n");
         }
         v.extend_from_slice(b"\r\n");
-        let hs = 15usize; // "GET /p HTTP/1.1\r\n" = 17? actually GET(3)+space1+/p2+space1+HTTP/1.1(8)+CRLF2=17, wait compute: 3+1+2+1+8+2=17, so hs=17, not 15. Use parse_head's own headers_start for comparison, not fixed.
         match marbhttp_header::lazy::parse_head(&v) {
             Ok((h,n)) => {
                 let r = ref_blank(&v, h.headers_start as usize);

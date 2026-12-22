@@ -1,6 +1,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use bench::{
+    baseline_usage_options, finish_benchmark, parse_baseline_args, preload_baseline, BenchReport,
+};
 use marbhttp_body::{
     decode_chunked_with, decode_cl, BodyConfig, ChunkedDecoder, ClDecoder, Frame, Step,
 };
@@ -423,31 +426,68 @@ fn verify_all(fc: BodyConfig, sc: SecureBodyConfig, p: &BodyPayloads<'_>) {
     validate_trailers(TRAILERS_LARGE, &sc).unwrap();
 }
 
-fn bench<F: FnMut() -> usize>(name: &str, inlen: usize, bodylen: usize, it: usize, mut f: F) {
-    for _ in 0..2000 {
-        let _ = f();
-    }
-    let mut t = Vec::new();
-    let mut sum = 0usize;
-    for _ in 0..3 {
-        sum = 0;
-        let s = Instant::now();
-        for _ in 0..it {
-            sum += black_box(f());
+struct BenchRunner {
+    print_output: bool,
+    report: BenchReport,
+}
+
+impl BenchRunner {
+    fn new(print_output: bool) -> Self {
+        Self {
+            print_output,
+            report: BenchReport::new("bodybench"),
         }
-        t.push(s.elapsed().as_secs_f64() / it as f64 * 1e9);
     }
-    println!(
-        "{:<34} in={:<6} body={:<6} {:>9.1}ns sum={}",
-        name,
-        inlen,
-        bodylen,
-        med(&mut t),
-        sum
-    );
+
+    fn run<F: FnMut() -> usize>(
+        &mut self,
+        name: &str,
+        inlen: usize,
+        bodylen: usize,
+        it: usize,
+        mut f: F,
+    ) {
+        for _ in 0..2000 {
+            let _ = f();
+        }
+        let mut t = Vec::new();
+        let mut sum = 0usize;
+        for _ in 0..3 {
+            sum = 0;
+            let s = Instant::now();
+            for _ in 0..it {
+                sum += black_box(f());
+            }
+            t.push(s.elapsed().as_secs_f64() / it as f64 * 1e9);
+        }
+        let ns = med(&mut t);
+        if self.print_output {
+            println!(
+                "{:<34} in={:<6} body={:<6} {:>9.1}ns sum={}",
+                name, inlen, bodylen, ns, sum
+            );
+        }
+        self.report.push(name, inlen, ns);
+    }
 }
 
 fn main() {
+    let cli = parse_baseline_args(std::env::args().skip(1)).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    if cli.help {
+        eprintln!(
+            "Usage: bodybench [OPTIONS]\n\nOptions:\n{}",
+            baseline_usage_options()
+        );
+        return;
+    }
+    let preloaded_baseline = preload_baseline(&cli, "bodybench").unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    let mut runner = BenchRunner::new(!cli.json);
     let fc = BodyConfig::default();
     let sc = SecureBodyConfig::default();
     let (cs, cs_body) = chunked(8, 64);
@@ -478,12 +518,12 @@ fn main() {
 
     // Chunked small (trailer-free).
     let it = 2_000_000;
-    bench("chunk-small eager", cs.len(), cs_body, it, || {
+    runner.run("chunk-small eager", cs.len(), cs_body, it, || {
         let mut n = 0usize;
         decode_chunked_with(black_box(&cs), &fc, |s| n += s.len()).unwrap();
         n
     });
-    bench("chunk-small lazy-full", cs.len(), cs_body, it, || {
+    runner.run("chunk-small lazy-full", cs.len(), cs_body, it, || {
         let mut d = ChunkedDecoder::new(fc);
         let mut pos = 0usize;
         let mut n = 0usize;
@@ -501,35 +541,35 @@ fn main() {
         }
         n
     });
-    bench("chunk-small step-full", cs.len(), cs_body, it, || {
+    runner.run("chunk-small step-full", cs.len(), cs_body, it, || {
         run_chunked_step_full(black_box(&cs), fc).0
     });
-    bench("chunk-small step-split-64B", cs.len(), cs_body, it / 4, || {
+    runner.run("chunk-small step-split-64B", cs.len(), cs_body, it / 4, || {
         run_chunked_step_split(black_box(&cs), fc, 64).0
     });
-    bench("chunk-small secure-eager", cs.len(), cs_body, it, || {
+    runner.run("chunk-small secure-eager", cs.len(), cs_body, it, || {
         let mut n = 0usize;
         decode_secure_chunked_with(black_box(&cs), &sc, |s| n += s.len()).unwrap();
         n
     });
-    bench("chunk-small secure-step-full", cs.len(), cs_body, it, || {
+    runner.run("chunk-small secure-step-full", cs.len(), cs_body, it, || {
         run_secure_chunked_step_full(black_box(&cs), sc).0
     });
-    bench(
+    runner.run(
         "chunk-small secure-step-split-64B",
         cs.len(),
         cs_body,
         it / 4,
         || run_secure_chunked_step_split(black_box(&cs), sc, 64).0,
     );
-    bench("chunk-small lazy-first", cs.len(), cs_body, it, || {
+    runner.run("chunk-small lazy-first", cs.len(), cs_body, it, || {
         let mut d = ChunkedDecoder::new(fc);
         match d.next_frame(black_box(&cs)).unwrap() {
             Frame::Data(s) => s.len(),
             _ => 0,
         }
     });
-    bench("chunk-small secure-step-first", cs.len(), cs_body, it, || {
+    runner.run("chunk-small secure-step-first", cs.len(), cs_body, it, || {
         let mut d = SecureChunkedDecoder::new(sc);
         match d.step(black_box(&cs)).unwrap() {
             Step::Data { data, .. } => data.len(),
@@ -539,12 +579,12 @@ fn main() {
 
     // Chunked large (trailer-free).
     let it = 20_000;
-    bench("chunk-large eager", cl.len(), cl_body, it, || {
+    runner.run("chunk-large eager", cl.len(), cl_body, it, || {
         let mut n = 0usize;
         decode_chunked_with(black_box(&cl), &fc, |s| n += s.len()).unwrap();
         n
     });
-    bench("chunk-large lazy-full", cl.len(), cl_body, it, || {
+    runner.run("chunk-large lazy-full", cl.len(), cl_body, it, || {
         let mut d = ChunkedDecoder::new(fc);
         let mut pos = 0usize;
         let mut n = 0usize;
@@ -562,42 +602,42 @@ fn main() {
         }
         n
     });
-    bench("chunk-large step-full", cl.len(), cl_body, it, || {
+    runner.run("chunk-large step-full", cl.len(), cl_body, it, || {
         run_chunked_step_full(black_box(&cl), fc).0
     });
-    bench("chunk-large step-split-1024B", cl.len(), cl_body, it, || {
+    runner.run("chunk-large step-split-1024B", cl.len(), cl_body, it, || {
         run_chunked_step_split(black_box(&cl), fc, 1024).0
     });
-    bench("chunk-large secure-eager", cl.len(), cl_body, it, || {
+    runner.run("chunk-large secure-eager", cl.len(), cl_body, it, || {
         let mut n = 0usize;
         decode_secure_chunked_with(black_box(&cl), &sc, |s| n += s.len()).unwrap();
         n
     });
-    bench("chunk-large secure-step-full", cl.len(), cl_body, it, || {
+    runner.run("chunk-large secure-step-full", cl.len(), cl_body, it, || {
         run_secure_chunked_step_full(black_box(&cl), sc).0
     });
-    bench(
+    runner.run(
         "chunk-large secure-step-split-1K",
         cl.len(),
         cl_body,
         it,
         || run_secure_chunked_step_split(black_box(&cl), sc, 1024).0,
     );
-    bench("chunk-large lazy-first", cl.len(), cl_body, it, || {
+    runner.run("chunk-large lazy-first", cl.len(), cl_body, it, || {
         let mut d = ChunkedDecoder::new(fc);
         match d.next_frame(black_box(&cl)).unwrap() {
             Frame::Data(s) => s.len(),
             _ => 0,
         }
     });
-    bench("chunk-large secure-step-first", cl.len(), cl_body, it, || {
+    runner.run("chunk-large secure-step-first", cl.len(), cl_body, it, || {
         let mut d = SecureChunkedDecoder::new(sc);
         match d.step(black_box(&cl)).unwrap() {
             Step::Data { data, .. } => data.len(),
             _ => 0,
         }
     });
-    bench(
+    runner.run(
         "chunk-large eager-1st-only-equiv",
         cl.len(),
         cl_body,
@@ -611,15 +651,15 @@ fn main() {
 
     // Chunked with trailers.
     let it = 500_000;
-    bench("chunk-small-trl eager", cst.len(), cst_body, it, || {
+    runner.run("chunk-small-trl eager", cst.len(), cst_body, it, || {
         let mut n = 0usize;
         decode_chunked_with(black_box(&cst), &fc, |s| n += s.len()).unwrap();
         n
     });
-    bench("chunk-small-trl step-full", cst.len(), cst_body, it, || {
+    runner.run("chunk-small-trl step-full", cst.len(), cst_body, it, || {
         run_chunked_step_full(black_box(&cst), fc).0
     });
-    bench(
+    runner.run(
         "chunk-small-trl secure-eager",
         cst.len(),
         cst_body,
@@ -630,14 +670,14 @@ fn main() {
             n
         },
     );
-    bench(
+    runner.run(
         "chunk-small-trl secure-step-full",
         cst.len(),
         cst_body,
         it,
         || run_secure_chunked_step_full(black_box(&cst), sc).0,
     );
-    bench(
+    runner.run(
         "chunk-small-trl secure-step-split",
         cst.len(),
         cst_body,
@@ -646,15 +686,15 @@ fn main() {
     );
 
     let it = 20_000;
-    bench("chunk-large-trl eager", clt.len(), clt_body, it, || {
+    runner.run("chunk-large-trl eager", clt.len(), clt_body, it, || {
         let mut n = 0usize;
         decode_chunked_with(black_box(&clt), &fc, |s| n += s.len()).unwrap();
         n
     });
-    bench("chunk-large-trl step-full", clt.len(), clt_body, it, || {
+    runner.run("chunk-large-trl step-full", clt.len(), clt_body, it, || {
         run_chunked_step_full(black_box(&clt), fc).0
     });
-    bench(
+    runner.run(
         "chunk-large-trl secure-eager",
         clt.len(),
         clt_body,
@@ -665,14 +705,14 @@ fn main() {
             n
         },
     );
-    bench(
+    runner.run(
         "chunk-large-trl secure-step-full",
         clt.len(),
         clt_body,
         it,
         || run_secure_chunked_step_full(black_box(&clt), sc).0,
     );
-    bench(
+    runner.run(
         "chunk-large-trl secure-step-split",
         clt.len(),
         clt_body,
@@ -682,7 +722,7 @@ fn main() {
 
     // Direct trailer validation.
     let it = 1_000_000;
-    bench(
+    runner.run(
         "validate-trailers small (2 hdrs)",
         TRAILERS_SMALL.len(),
         0,
@@ -692,7 +732,7 @@ fn main() {
             TRAILERS_SMALL.len()
         },
     );
-    bench(
+    runner.run(
         "validate-trailers large (8 hdrs)",
         TRAILERS_LARGE.len(),
         0,
@@ -705,24 +745,24 @@ fn main() {
 
     // CL.
     let it = 2_000_000;
-    bench("cl-small slice", cl_small.len(), 512, it, || {
+    runner.run("cl-small slice", cl_small.len(), 512, it, || {
         decode_cl(black_box(&cl_small), 512, &fc).unwrap().len()
     });
-    bench("cl-small step-full", cl_small.len(), 512, it, || {
+    runner.run("cl-small step-full", cl_small.len(), 512, it, || {
         run_cl_step_full(black_box(&cl_small), fc).0
     });
-    bench("cl-small step-split-128B", cl_small.len(), 512, it, || {
+    runner.run("cl-small step-split-128B", cl_small.len(), 512, it, || {
         run_cl_step_split(black_box(&cl_small), fc, 128).0
     });
-    bench("cl-small secure-slice", cl_small.len(), 512, it, || {
+    runner.run("cl-small secure-slice", cl_small.len(), 512, it, || {
         decode_secure_cl(black_box(&cl_small), 512, &sc)
             .unwrap()
             .len()
     });
-    bench("cl-small secure-step-full", cl_small.len(), 512, it, || {
+    runner.run("cl-small secure-step-full", cl_small.len(), 512, it, || {
         run_secure_cl_step_full(black_box(&cl_small), sc).0
     });
-    bench(
+    runner.run(
         "cl-small secure-step-split-128B",
         cl_small.len(),
         512,
@@ -731,29 +771,29 @@ fn main() {
     );
 
     let it = 20_000;
-    bench("cl-large slice", cl_large.len(), 65536, it, || {
+    runner.run("cl-large slice", cl_large.len(), 65536, it, || {
         decode_cl(black_box(&cl_large), 65536, &fc).unwrap().len()
     });
-    bench("cl-large step-full", cl_large.len(), 65536, it, || {
+    runner.run("cl-large step-full", cl_large.len(), 65536, it, || {
         run_cl_step_full(black_box(&cl_large), fc).0
     });
-    bench("cl-large step-split-4096B", cl_large.len(), 65536, it, || {
+    runner.run("cl-large step-split-4096B", cl_large.len(), 65536, it, || {
         run_cl_step_split(black_box(&cl_large), fc, 4096).0
     });
-    bench("cl-large memcpy-baseline", cl_large.len(), 65536, it, || {
+    runner.run("cl-large memcpy-baseline", cl_large.len(), 65536, it, || {
         copy_buf.copy_from_slice(black_box(&cl_large));
         black_box(&copy_buf);
         copy_buf.len()
     });
-    bench("cl-large secure-slice", cl_large.len(), 65536, it, || {
+    runner.run("cl-large secure-slice", cl_large.len(), 65536, it, || {
         decode_secure_cl(black_box(&cl_large), 65536, &sc)
             .unwrap()
             .len()
     });
-    bench("cl-large secure-step-full", cl_large.len(), 65536, it, || {
+    runner.run("cl-large secure-step-full", cl_large.len(), 65536, it, || {
         run_secure_cl_step_full(black_box(&cl_large), sc).0
     });
-    bench(
+    runner.run(
         "cl-large secure-step-split-4096B",
         cl_large.len(),
         65536,
@@ -763,6 +803,11 @@ fn main() {
 
     black_box(&mut cl_small);
     black_box(&mut cl_large);
+
+    let code = finish_benchmark(&cli, &runner.report, preloaded_baseline.as_ref());
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 #[cfg(test)]

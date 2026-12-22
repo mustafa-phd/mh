@@ -17,7 +17,18 @@ Run all of the following locally before opening or updating a PR:
 ```bash
 cargo test --release --workspace
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
-cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure --all-targets -- -D warnings
+cargo clippy --no-deps --workspace --all-targets -- -D warnings
 ```
 
-For performance-sensitive changes in `marbhttp-*`, also run the relevant benchmark binaries in `bench` (`competitors`, `allbench`, `bodybench`) to confirm no regression.
+For performance-sensitive changes in `marbhttp-*`, save a local baseline before editing and compare after editing using `competitors`, `allbench`, or `bodybench` (exit code `0` = pass, `1` = regression, `2` = invalid args or baseline):
+
+```bash
+cargo run --release --bin competitors -p bench -- --save-baseline /tmp/competitors.json
+cargo run --release --bin competitors -p bench -- --compare-baseline /tmp/competitors.json --max-regression-pct 5.0 --min-delta-ns 1.5
+
+cargo run --release --bin allbench -p bench -- --save-baseline /tmp/allbench.json
+cargo run --release --bin allbench -p bench -- --compare-baseline /tmp/allbench.json --max-regression-pct 5.0 --min-delta-ns 1.5
+
+cargo run --release --bin bodybench -p bench -- --save-baseline /tmp/bodybench.json
+cargo run --release --bin bodybench -p bench -- --compare-baseline /tmp/bodybench.json --max-regression-pct 5.0 --min-delta-ns 1.5
+```

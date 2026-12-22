@@ -10,7 +10,7 @@ fn main(){
         let mut out=marbhttp_header::span::Request::default();
         let mut cnt=0u64; let s=Instant::now();
         while s.elapsed()<Duration::from_millis(200) {
-            let n=match marbhttp_header::span::parse_request(black_box(buf), &mut out){Ok(n)=>n,_=>0};
+            let n: usize = marbhttp_header::span::parse_request(black_box(buf), &mut out).unwrap_or_default();
             black_box(n); black_box(out.count); cnt+=1;
         }
         times.push(s.elapsed().as_secs_f64()/cnt as f64*1e9);
@@ -24,7 +24,7 @@ fn main(){
         let mut out=marbhttp_header::span::Request::default();
         let mut cnt=0u64; let s=Instant::now();
         while s.elapsed()<Duration::from_millis(200) {
-            let n=match marbhttp_header::span::parse_request(black_box(short), &mut out){Ok(n)=>n,_=>0};
+            let n: usize = marbhttp_header::span::parse_request(black_box(short), &mut out).unwrap_or_default();
             black_box(n); cnt+=1;
         }
         times2.push(s.elapsed().as_secs_f64()/cnt as f64*1e9);

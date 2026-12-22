@@ -1,6 +1,6 @@
 use std::hint::black_box;
 use std::time::Instant;
-use marbhttp_header::span::{Request, Span, Header};
+use marbhttp_header::span::Request;
 #[cfg(target_arch="x86_64")]
 use std::arch::x86_64::*;
 
@@ -9,9 +9,9 @@ use std::arch::x86_64::*;
 unsafe fn avx_classify(buf: &[u8]) -> u64 {
     let total=buf.len();
     let cv=_mm512_set1_epi8(b':' as i8); let crv=_mm512_set1_epi8(b'\r' as i8); let lfv=_mm512_set1_epi8(b'\n' as i8); let spv=_mm512_set1_epi8(b' ' as i8);
-    let mut sum:u64=0; let nblocks=(total+63)/64;
+    let mut sum:u64=0; let nblocks=total.div_ceil(64);
     for bi in 0..nblocks {
-        let bp=if bi+1==nblocks && total%64!=0 {total-64} else {bi*64};
+        let bp=if bi+1==nblocks && !total.is_multiple_of(64) {total-64} else {bi*64};
         let dat=_mm512_loadu_si512(buf.as_ptr().add(bp) as *const __m512i);
         sum=sum.wrapping_add(_mm512_cmpeq_epu8_mask(dat,cv));
         sum=sum.wrapping_add(_mm512_cmpeq_epu8_mask(dat,crv));
@@ -26,7 +26,7 @@ fn swar_classify(buf: &[u8]) -> u64 {
     let mut sum:u64=0; let mut i=0usize;
     while i+8<=buf.len() {
         let chunk=u64::from_ne_bytes(buf[i..i+8].try_into().unwrap());
-        for v in [b':', b'\r', b'\n', b' '] {
+        for v in *b":\r\n " {
             let bcast=(v as u64)*0x0101010101010101u64;
             let x=chunk ^ bcast;
             let has=(x.wrapping_sub(0x0101010101010101u64)) & !x & 0x8080808080808080u64;
@@ -79,7 +79,7 @@ fn main(){
     timeit("avx_classify_4masks", || unsafe{avx_classify(buf)} as usize);
     timeit("swar_classify_4delims", || swar_classify(buf) as usize);
     // Lemire iterator overhead: iterate colon matches in first block only, using advance/consume (shift) vs mask-clear
-    timeit("lemire_advance_colon_firstblock", || unsafe {
+    timeit("lemire_advance_colon_firstblock", || {
         let mut m=Matches::new(buf, b':');
         let mut s=0usize; while let Some(p)=m.advance() { s+=p; if p>100 { break; } } s
     });

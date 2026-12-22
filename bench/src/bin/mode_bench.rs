@@ -11,7 +11,7 @@ fn bench_430(buf: &[u8]) {
     let buf = black_box(buf);
     let mut out = marbhttp_header::span::Request::default();
     for _ in 0..1_000_000 { let _ = marbhttp_header::span::parse_request(buf, &mut out); }
-    for run in 0..3 { let mut sum = 0usize; let s = Instant::now(); for _ in 0..10_000_000 { let n = match marbhttp_header::span::parse_request(buf, &mut out) { Ok(n) => n, _ => 0 }; sum += out.count + n; } println!("430 normal run {} {:.1}ns sum={}", run, s.elapsed().as_secs_f64() / 1e7 * 1e9, sum); }
+    for run in 0..3 { let mut sum = 0usize; let s = Instant::now(); for _ in 0..10_000_000 { let n: usize = marbhttp_header::span::parse_request(buf, &mut out).unwrap_or_default(); sum += out.count + n; } println!("430 normal run {} {:.1}ns sum={}", run, s.elapsed().as_secs_f64() / 1e7 * 1e9, sum); }
     for _ in 0..1_000_000 { let _ = marbhttp_header::span::parse_request_secure_default(buf, &mut out); }
     for run in 0..3 { let mut sum = 0usize; let s = Instant::now(); for _ in 0..10_000_000 { let n = match marbhttp_header::span::parse_request_secure_default(buf, &mut out) { Ok(marbhttp_header::span::SecureStatus::Complete(o)) => o.consumed, _ => 0 }; sum += n; } println!("430 secure run {} {:.1}ns sum={}", run, s.elapsed().as_secs_f64() / 1e7 * 1e9, sum); }
     for _ in 0..1_000_000 { let _ = marbhttp_header::lazy::parse_head(buf); }
@@ -23,7 +23,7 @@ fn bench_40(buf: &[u8]) {
     let buf = black_box(buf);
     let mut out = marbhttp_header::span::Request::default();
     for _ in 0..200_000 { let _ = marbhttp_header::span::parse_request(buf, &mut out); }
-    for run in 0..3 { let mut sum = 0usize; let s = Instant::now(); for _ in 0..1_000_000 { let n = match marbhttp_header::span::parse_request(buf, &mut out) { Ok(n) => n, _ => 0 }; sum += out.count + n; } println!("40hdr normal run {} {:.1}ns sum={}", run, s.elapsed().as_secs_f64() / 1e6 * 1e9, sum); }
+    for run in 0..3 { let mut sum = 0usize; let s = Instant::now(); for _ in 0..1_000_000 { let n: usize = marbhttp_header::span::parse_request(buf, &mut out).unwrap_or_default(); sum += out.count + n; } println!("40hdr normal run {} {:.1}ns sum={}", run, s.elapsed().as_secs_f64() / 1e6 * 1e9, sum); }
     for _ in 0..200_000 { let _ = marbhttp_header::span::parse_request_secure_default(buf, &mut out); }
     for run in 0..3 { let mut sum = 0usize; let s = Instant::now(); for _ in 0..1_000_000 { let n = match marbhttp_header::span::parse_request_secure_default(buf, &mut out) { Ok(marbhttp_header::span::SecureStatus::Complete(o)) => o.consumed, _ => 0 }; sum += n; } println!("40hdr secure run {} {:.1}ns sum={}", run, s.elapsed().as_secs_f64() / 1e6 * 1e9, sum); }
     for _ in 0..200_000 { let _ = marbhttp_header::lazy::parse_head(buf); }

@@ -1,0 +1,1030 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
+pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchEntry {
+    pub key: String,
+    pub payload_bytes: usize,
+    pub ns_per_iter: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchReport {
+    pub binary: String,
+    pub schema_version: u32,
+    pub results: Vec<BenchEntry>,
+}
+
+impl BenchReport {
+    pub fn new(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            schema_version: SCHEMA_VERSION,
+            results: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, key: impl Into<String>, payload_bytes: usize, ns_per_iter: f64) {
+        self.results.push(BenchEntry {
+            key: key.into(),
+            payload_bytes,
+            ns_per_iter,
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaselineCli {
+    pub json: bool,
+    pub save_baseline: Option<PathBuf>,
+    pub compare_baseline: Option<PathBuf>,
+    pub max_regression_pct: f64,
+    pub min_delta_ns: f64,
+    pub help: bool,
+}
+
+impl Default for BaselineCli {
+    fn default() -> Self {
+        Self {
+            json: false,
+            save_baseline: None,
+            compare_baseline: None,
+            max_regression_pct: DEFAULT_MAX_REGRESSION_PCT,
+            min_delta_ns: DEFAULT_MIN_DELTA_NS,
+            help: false,
+        }
+    }
+}
+
+impl BaselineCli {
+    pub fn has_baseline_flags(&self) -> bool {
+        self.json || self.save_baseline.is_some() || self.compare_baseline.is_some()
+    }
+
+    pub fn try_consume_flag(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
+        let arg = args[*idx].as_str();
+        match arg {
+            "--json" => {
+                self.json = true;
+                Ok(true)
+            }
+            "--help" | "-h" => {
+                self.help = true;
+                Ok(true)
+            }
+            "--save-baseline" => {
+                let val = next_arg_value(args, idx, "--save-baseline")?;
+                self.save_baseline = Some(parse_non_empty_path("--save-baseline", val)?);
+                Ok(true)
+            }
+            "--compare-baseline" => {
+                let val = next_arg_value(args, idx, "--compare-baseline")?;
+                self.compare_baseline = Some(parse_non_empty_path("--compare-baseline", val)?);
+                Ok(true)
+            }
+            "--max-regression-pct" => {
+                let val = next_arg_value(args, idx, "--max-regression-pct")?;
+                self.max_regression_pct = parse_non_negative_f64("--max-regression-pct", val)?;
+                Ok(true)
+            }
+            "--min-delta-ns" => {
+                let val = next_arg_value(args, idx, "--min-delta-ns")?;
+                self.min_delta_ns = parse_non_negative_f64("--min-delta-ns", val)?;
+                Ok(true)
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--save-baseline=") {
+                    self.save_baseline = Some(parse_non_empty_path("--save-baseline", val)?);
+                    Ok(true)
+                } else if let Some(val) = arg.strip_prefix("--compare-baseline=") {
+                    self.compare_baseline = Some(parse_non_empty_path("--compare-baseline", val)?);
+                    Ok(true)
+                } else if let Some(val) = arg.strip_prefix("--max-regression-pct=") {
+                    self.max_regression_pct = parse_non_negative_f64("--max-regression-pct", val)?;
+                    Ok(true)
+                } else if let Some(val) = arg.strip_prefix("--min-delta-ns=") {
+                    self.min_delta_ns = parse_non_negative_f64("--min-delta-ns", val)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+}
+
+pub fn baseline_usage_options() -> &'static str {
+    "  --json                        Emit deterministic JSON results to stdout instead of tables.\n\
+       --save-baseline <path>        Write deterministic JSON baseline snapshot to <path>.\n\
+       --compare-baseline <path>     Compare current run against baseline JSON at <path>.\n\
+       --max-regression-pct <f64>    Max allowed % slowdown before failing (default: 5.0).\n\
+       --min-delta-ns <f64>          Min absolute ns slowdown floor before failing (default: 1.5).\n\
+       -h, --help                    Print this help message and exit."
+}
+
+pub fn parse_baseline_args<I, S>(args: I) -> Result<BaselineCli, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let mut cli = BaselineCli::default();
+    let mut idx = 0usize;
+    while idx < collected.len() {
+        if !cli.try_consume_flag(&collected, &mut idx)? {
+            return Err(format!("unknown argument '{}'", collected[idx]));
+        }
+        idx += 1;
+    }
+    Ok(cli)
+}
+
+fn next_arg_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *idx += 1;
+    if *idx >= args.len() {
+        return Err(format!("{flag} requires a value"));
+    }
+    Ok(args[*idx].as_str())
+}
+
+fn parse_non_empty_path(flag: &str, value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err(format!("{flag} path cannot be empty"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn parse_non_negative_f64(flag: &str, value: &str) -> Result<f64, String> {
+    let parsed: f64 = value
+        .parse()
+        .map_err(|_| format!("{flag} expects a finite non-negative number, got '{value}'"))?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(format!(
+            "{flag} expects a finite non-negative number, got '{value}'"
+        ));
+    }
+    Ok(parsed)
+}
+
+pub fn format_json(report: &BenchReport) -> Result<String, String> {
+    if report.binary.is_empty() {
+        return Err("report binary name cannot be empty".to_string());
+    }
+    let mut seen = HashSet::with_capacity(report.results.len());
+    for entry in &report.results {
+        if entry.key.is_empty() {
+            return Err("benchmark entry key cannot be empty".to_string());
+        }
+        if !seen.insert(entry.key.as_str()) {
+            return Err(format!("duplicate benchmark key '{}'", entry.key));
+        }
+        if !entry.ns_per_iter.is_finite() || entry.ns_per_iter < 0.0 {
+            return Err(format!(
+                "invalid ns_per_iter for '{}': {}",
+                entry.key, entry.ns_per_iter
+            ));
+        }
+    }
+
+    let mut out = String::with_capacity(128 + report.results.len() * 96);
+    out.push_str("{\n");
+    out.push_str("  \"binary\": ");
+    push_json_string(&mut out, &report.binary);
+    out.push_str(",\n");
+    let _ = writeln!(out, "  \"schema_version\": {},", report.schema_version);
+    out.push_str("  \"results\": [");
+    if !report.results.is_empty() {
+        out.push('\n');
+        for (i, entry) in report.results.iter().enumerate() {
+            out.push_str("    {\n");
+            out.push_str("      \"key\": ");
+            push_json_string(&mut out, &entry.key);
+            out.push_str(",\n");
+            let _ = writeln!(out, "      \"payload_bytes\": {},", entry.payload_bytes);
+            let _ = writeln!(out, "      \"ns_per_iter\": {:.3}", entry.ns_per_iter);
+            if i + 1 < report.results.len() {
+                out.push_str("    },\n");
+            } else {
+                out.push_str("    }\n");
+            }
+        }
+        out.push_str("  ]\n");
+    } else {
+        out.push_str("]\n");
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub fn parse_json(input: &str) -> Result<BenchReport, String> {
+    let mut parser = JsonParser::new(input);
+    let report = parser.parse_report()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!(
+            "unexpected trailing content at byte offset {}",
+            parser.pos
+        ));
+    }
+    Ok(report)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b) => Err(format!(
+                "expected '{}' at byte offset {}, found '{}'",
+                expected as char, self.pos, b as char
+            )),
+            None => Err(format!(
+                "expected '{}' at byte offset {}, found EOF",
+                expected as char, self.pos
+            )),
+        }
+    }
+
+    fn parse_report(&mut self) -> Result<BenchReport, String> {
+        self.expect_byte(b'{')?;
+        let mut binary: Option<String> = None;
+        let mut schema_version: Option<u32> = None;
+        let mut results: Option<Vec<BenchEntry>> = None;
+
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Err("missing required fields in baseline JSON".to_string());
+        }
+
+        loop {
+            let field = self.parse_string()?;
+            self.expect_byte(b':')?;
+            match field.as_str() {
+                "binary" => {
+                    if binary.is_some() {
+                        return Err("duplicate field 'binary'".to_string());
+                    }
+                    let val = self.parse_string()?;
+                    if val.is_empty() {
+                        return Err("field 'binary' cannot be empty".to_string());
+                    }
+                    binary = Some(val);
+                }
+                "schema_version" => {
+                    if schema_version.is_some() {
+                        return Err("duplicate field 'schema_version'".to_string());
+                    }
+                    let v = self.parse_u64()?;
+                    let ver = u32::try_from(v)
+                        .map_err(|_| format!("schema_version out of range: {v}"))?;
+                    if ver != SCHEMA_VERSION {
+                        return Err(format!(
+                            "unsupported schema_version {ver} (expected {SCHEMA_VERSION})"
+                        ));
+                    }
+                    schema_version = Some(ver);
+                }
+                "results" => {
+                    if results.is_some() {
+                        return Err("duplicate field 'results'".to_string());
+                    }
+                    results = Some(self.parse_results_array()?);
+                }
+                other => {
+                    return Err(format!("unknown top-level field '{other}'"));
+                }
+            }
+
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or '}}' at byte offset {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+
+        let binary = binary.ok_or_else(|| "missing required field 'binary'".to_string())?;
+        let schema_version =
+            schema_version.ok_or_else(|| "missing required field 'schema_version'".to_string())?;
+        let results = results.ok_or_else(|| "missing required field 'results'".to_string())?;
+
+        Ok(BenchReport {
+            binary,
+            schema_version,
+            results,
+        })
+    }
+
+    fn parse_results_array(&mut self) -> Result<Vec<BenchEntry>, String> {
+        self.expect_byte(b'[')?;
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(entries);
+        }
+
+        loop {
+            let entry = self.parse_entry()?;
+            if !seen.insert(entry.key.clone()) {
+                return Err(format!("duplicate benchmark key '{}'", entry.key));
+            }
+            entries.push(entry);
+
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or ']' at byte offset {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+
+        Ok(entries)
+    }
+
+    fn parse_entry(&mut self) -> Result<BenchEntry, String> {
+        self.expect_byte(b'{')?;
+        let mut key: Option<String> = None;
+        let mut payload_bytes: Option<usize> = None;
+        let mut ns_per_iter: Option<f64> = None;
+
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Err("empty benchmark result object".to_string());
+        }
+
+        loop {
+            let field = self.parse_string()?;
+            self.expect_byte(b':')?;
+            match field.as_str() {
+                "key" => {
+                    if key.is_some() {
+                        return Err("duplicate field 'key' in result entry".to_string());
+                    }
+                    let val = self.parse_string()?;
+                    if val.is_empty() {
+                        return Err("result entry 'key' cannot be empty".to_string());
+                    }
+                    key = Some(val);
+                }
+                "payload_bytes" => {
+                    if payload_bytes.is_some() {
+                        return Err("duplicate field 'payload_bytes' in result entry".to_string());
+                    }
+                    let v = self.parse_u64()?;
+                    let n = usize::try_from(v)
+                        .map_err(|_| format!("payload_bytes out of range: {v}"))?;
+                    payload_bytes = Some(n);
+                }
+                "ns_per_iter" => {
+                    if ns_per_iter.is_some() {
+                        return Err("duplicate field 'ns_per_iter' in result entry".to_string());
+                    }
+                    let v = self.parse_f64()?;
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(format!("invalid ns_per_iter value: {v}"));
+                    }
+                    ns_per_iter = Some(v);
+                }
+                other => {
+                    return Err(format!("unknown field '{other}' in result entry"));
+                }
+            }
+
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or '}}' at byte offset {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+
+        Ok(BenchEntry {
+            key: key.ok_or_else(|| "missing field 'key' in result entry".to_string())?,
+            payload_bytes: payload_bytes
+                .ok_or_else(|| "missing field 'payload_bytes' in result entry".to_string())?,
+            ns_per_iter: ns_per_iter
+                .ok_or_else(|| "missing field 'ns_per_iter' in result entry".to_string())?,
+        })
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| "unterminated escape sequence in JSON string".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err("unpaired high surrogate in JSON string".to_string());
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid low surrogate in JSON string".to_string());
+                                }
+                                let cp = 0x10000
+                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| "invalid unicode scalar value".to_string())?;
+                                out.push(ch);
+                            } else {
+                                let ch = char::from_u32(code as u32)
+                                    .ok_or_else(|| "invalid unicode escape in JSON string".to_string())?;
+                                out.push(ch);
+                            }
+                        }
+                        other => {
+                            return Err(format!("invalid escape '\\{}' in JSON string", other as char));
+                        }
+                    }
+                }
+                0x00..=0x1F => {
+                    return Err(format!(
+                        "unescaped control character 0x{:02x} in JSON string at byte offset {}",
+                        b, self.pos
+                    ));
+                }
+                _ => {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let ch = rest.chars().next().unwrap();
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("incomplete \\uXXXX escape in JSON string".to_string());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid \\uXXXX escape in JSON string".to_string())?;
+        let val = u16::from_str_radix(s, 16)
+            .map_err(|_| format!("invalid hex escape '\\u{s}' in JSON string"))?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_number_token(&mut self) -> Result<&'a str, String> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(format!("expected number at byte offset {start}"));
+            }
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("invalid fractional number at byte offset {start}"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("invalid exponent in number at byte offset {start}"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| format!("invalid UTF-8 in number at byte offset {start}"))
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, String> {
+        let tok = self.parse_number_token()?;
+        tok.parse::<u64>()
+            .map_err(|_| format!("expected non-negative integer, got '{tok}'"))
+    }
+
+    fn parse_f64(&mut self) -> Result<f64, String> {
+        let tok = self.parse_number_token()?;
+        tok.parse::<f64>()
+            .map_err(|_| format!("expected finite number, got '{tok}'"))
+    }
+}
+
+pub fn save_report(path: &Path, report: &BenchReport) -> Result<(), String> {
+    let json = format_json(report)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    std::fs::write(path, json)
+        .map_err(|e| format!("failed to write baseline '{}': {e}", path.display()))
+}
+
+pub fn load_report(path: &Path) -> Result<BenchReport, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read baseline '{}': {e}", path.display()))?;
+    parse_json(&content).map_err(|e| format!("malformed baseline '{}': {e}", path.display()))
+}
+
+pub fn preload_baseline(cli: &BaselineCli, binary: &str) -> Result<Option<BenchReport>, String> {
+    let Some(path) = &cli.compare_baseline else {
+        return Ok(None);
+    };
+    let report = load_report(path)?;
+    if report.binary != binary {
+        return Err(format!(
+            "baseline binary mismatch in '{}': expected '{}', found '{}'",
+            path.display(),
+            binary,
+            report.binary
+        ));
+    }
+    Ok(Some(report))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComparisonRow {
+    pub key: String,
+    pub payload_bytes: usize,
+    pub baseline_ns: f64,
+    pub current_ns: f64,
+    pub delta_ns: f64,
+    pub delta_pct: f64,
+    pub regressed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComparisonReport {
+    pub binary: String,
+    pub max_regression_pct: f64,
+    pub min_delta_ns: f64,
+    pub rows: Vec<ComparisonRow>,
+    pub missing_in_baseline: Vec<String>,
+    pub missing_in_current: Vec<String>,
+}
+
+impl ComparisonReport {
+    pub fn regressed_rows(&self) -> Vec<&ComparisonRow> {
+        self.rows.iter().filter(|r| r.regressed).collect()
+    }
+
+    pub fn passed(&self) -> bool {
+        self.rows.iter().all(|r| !r.regressed)
+    }
+
+    pub fn format_summary(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "\n### Baseline Comparison ({}; max_regression_pct={:.2}%, min_delta_ns={:.2}ns)",
+            self.binary, self.max_regression_pct, self.min_delta_ns
+        );
+        let _ = writeln!(
+            out,
+            "| {:<42} | {:>10} | {:>10} | {:>10} | {:>9} | {:<10} |",
+            "Workload", "Base (ns)", "Curr (ns)", "Delta (ns)", "Delta %", "Status"
+        );
+        let _ = writeln!(
+            out,
+            "|{:-<44}|{:-<12}|{:-<12}|{:-<12}|{:-<11}|{:-<12}|",
+            "", "", "", "", "", ""
+        );
+        for row in &self.rows {
+            let status = if row.regressed { "REGRESSION" } else { "OK" };
+            let pct_str = if row.delta_pct.is_finite() {
+                format!("{:+.2}%", row.delta_pct)
+            } else {
+                "+inf%".to_string()
+            };
+            let _ = writeln!(
+                out,
+                "| {:<42} | {:>10.3} | {:>10.3} | {:>+10.3} | {:>9} | {:<10} |",
+                row.key, row.baseline_ns, row.current_ns, row.delta_ns, pct_str, status
+            );
+        }
+        if !self.missing_in_baseline.is_empty() {
+            let _ = writeln!(
+                out,
+                "Note: {} workload(s) not present in baseline: {}",
+                self.missing_in_baseline.len(),
+                self.missing_in_baseline.join(", ")
+            );
+        }
+        if !self.missing_in_current.is_empty() {
+            let _ = writeln!(
+                out,
+                "Note: {} baseline workload(s) not present in current run: {}",
+                self.missing_in_current.len(),
+                self.missing_in_current.join(", ")
+            );
+        }
+        let regressed = self.regressed_rows();
+        if regressed.is_empty() {
+            let _ = writeln!(
+                out,
+                "Baseline check PASSED ({} compared, 0 regressions).",
+                self.rows.len()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Baseline check FAILED ({} regression(s) out of {} compared):",
+                regressed.len(),
+                self.rows.len()
+            );
+            for row in regressed {
+                let _ = writeln!(
+                    out,
+                    "  - {}: {:.3}ns -> {:.3}ns ({:+.3}ns, {:+.2}%)",
+                    row.key, row.baseline_ns, row.current_ns, row.delta_ns, row.delta_pct
+                );
+            }
+        }
+        out
+    }
+}
+
+pub fn compare_reports(
+    baseline: &BenchReport,
+    current: &BenchReport,
+    max_regression_pct: f64,
+    min_delta_ns: f64,
+) -> Result<ComparisonReport, String> {
+    if baseline.binary != current.binary {
+        return Err(format!(
+            "baseline binary mismatch: expected '{}', found '{}'",
+            current.binary, baseline.binary
+        ));
+    }
+
+    let base_map: HashMap<&str, &BenchEntry> = baseline
+        .results
+        .iter()
+        .map(|entry| (entry.key.as_str(), entry))
+        .collect();
+    let curr_keys: HashSet<&str> = current
+        .results
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+
+    let mut rows = Vec::with_capacity(current.results.len());
+    let mut missing_in_baseline = Vec::new();
+    for curr in &current.results {
+        if let Some(base) = base_map.get(curr.key.as_str()) {
+            let delta_ns = curr.ns_per_iter - base.ns_per_iter;
+            let delta_pct = if base.ns_per_iter > 0.0 {
+                (delta_ns / base.ns_per_iter) * 100.0
+            } else if delta_ns > 0.0 {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+            let regressed = delta_pct > max_regression_pct && delta_ns > min_delta_ns;
+            rows.push(ComparisonRow {
+                key: curr.key.clone(),
+                payload_bytes: curr.payload_bytes,
+                baseline_ns: base.ns_per_iter,
+                current_ns: curr.ns_per_iter,
+                delta_ns,
+                delta_pct,
+                regressed,
+            });
+        } else {
+            missing_in_baseline.push(curr.key.clone());
+        }
+    }
+
+    let mut missing_in_current = Vec::new();
+    for base in &baseline.results {
+        if !curr_keys.contains(base.key.as_str()) {
+            missing_in_current.push(base.key.clone());
+        }
+    }
+
+    Ok(ComparisonReport {
+        binary: current.binary.clone(),
+        max_regression_pct,
+        min_delta_ns,
+        rows,
+        missing_in_baseline,
+        missing_in_current,
+    })
+}
+
+pub fn finish_benchmark(
+    cli: &BaselineCli,
+    report: &BenchReport,
+    preloaded_baseline: Option<&BenchReport>,
+) -> i32 {
+    if cli.json {
+        match format_json(report) {
+            Ok(json) => print!("{json}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        }
+    }
+
+    if let Some(path) = &cli.save_baseline {
+        if let Err(e) = save_report(path, report) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        eprintln!(
+            "Saved {} baseline ({} workloads) to {}",
+            report.binary,
+            report.results.len(),
+            path.display()
+        );
+    }
+
+    if let Some(path) = &cli.compare_baseline {
+        let loaded_owned;
+        let baseline = match preloaded_baseline {
+            Some(b) => b,
+            None => match load_report(path) {
+                Ok(b) => {
+                    loaded_owned = b;
+                    &loaded_owned
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            },
+        };
+        let comparison = match compare_reports(
+            baseline,
+            report,
+            cli.max_regression_pct,
+            cli.min_delta_ns,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        };
+        let summary = comparison.format_summary();
+        if cli.json {
+            eprint!("{summary}");
+        } else {
+            print!("{summary}");
+        }
+        if !comparison.passed() {
+            return 1;
+        }
+    }
+
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_round_trip_preserves_report_and_escapes() {
+        let mut report = BenchReport::new("competitors");
+        report.push("request/tiny/marb-normal", 41, 12.345);
+        report.push("chunked/quote\"slash\\tab\t", 512, 0.0);
+        report.push("range/marb-lazy+range", 142, 987.654);
+
+        let json = format_json(&report).expect("format_json should succeed");
+        let parsed = parse_json(&json).expect("parse_json should succeed");
+        assert_eq!(parsed, report);
+
+        // Deterministic serialization produces identical output on repeat.
+        let json2 = format_json(&parsed).expect("second format_json should succeed");
+        assert_eq!(json, json2);
+    }
+
+    #[test]
+    fn parse_json_rejects_malformed_and_invalid_inputs() {
+        assert!(parse_json("").is_err());
+        assert!(parse_json("{}").is_err());
+        assert!(parse_json(r#"{"binary":"a","schema_version":2,"results":[]}"#).is_err());
+        assert!(parse_json(r#"{"binary":"","schema_version":1,"results":[]}"#).is_err());
+        assert!(
+            parse_json(
+                r#"{"binary":"a","schema_version":1,"results":[{"key":"k","payload_bytes":10,"ns_per_iter":-1.0}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_json(
+                r#"{"binary":"a","schema_version":1,"results":[{"key":"k","payload_bytes":10,"ns_per_iter":1.0},{"key":"k","payload_bytes":10,"ns_per_iter":2.0}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_json(r#"{"binary":"a","schema_version":1,"results":[]} trailing"#).is_err()
+        );
+    }
+
+    #[test]
+    fn threshold_boundary_and_noise_floor_filtering() {
+        let mut baseline = BenchReport::new("allbench");
+        baseline.push("exact-boundary", 100, 100.0);
+        baseline.push("regressed", 100, 100.0);
+        baseline.push("noise-floor-small", 41, 10.0);
+        baseline.push("improved", 100, 100.0);
+
+        let mut current = BenchReport::new("allbench");
+        // Exactly +5.0% and +5.0ns -> NOT strictly greater than 5.0% -> passes.
+        current.push("exact-boundary", 100, 105.0);
+        // +5.1% and +5.1ns -> exceeds both 5.0% and 1.5ns -> regresses.
+        current.push("regressed", 100, 105.1);
+        // +14.0% (+1.4ns) -> exceeds 5.0% but <= 1.5ns noise floor -> passes.
+        current.push("noise-floor-small", 41, 11.4);
+        // Faster -> passes.
+        current.push("improved", 100, 90.0);
+
+        let cmp = compare_reports(&baseline, &current, 5.0, 1.5).expect("compare should succeed");
+        assert!(!cmp.passed());
+        let regressed = cmp.regressed_rows();
+        assert_eq!(regressed.len(), 1);
+        assert_eq!(regressed[0].key, "regressed");
+        assert!(cmp.missing_in_baseline.is_empty());
+        assert!(cmp.missing_in_current.is_empty());
+
+        let summary = cmp.format_summary();
+        assert!(summary.contains("regressed"));
+        assert!(summary.contains("REGRESSION"));
+        assert!(summary.contains("Baseline check FAILED"));
+    }
+
+    #[test]
+    fn missing_baseline_and_current_keys_are_tracked_without_false_failure() {
+        let mut baseline = BenchReport::new("bodybench");
+        baseline.push("shared", 512, 200.0);
+        baseline.push("removed-workload", 512, 50.0);
+
+        let mut current = BenchReport::new("bodybench");
+        current.push("shared", 512, 202.0);
+        current.push("new-workload", 1024, 300.0);
+
+        let cmp = compare_reports(&baseline, &current, 5.0, 1.5).expect("compare should succeed");
+        assert!(cmp.passed());
+        assert_eq!(cmp.rows.len(), 1);
+        assert_eq!(cmp.missing_in_baseline, vec!["new-workload".to_string()]);
+        assert_eq!(cmp.missing_in_current, vec!["removed-workload".to_string()]);
+    }
+
+    #[test]
+    fn binary_mismatch_is_rejected() {
+        let baseline = BenchReport::new("competitors");
+        let current = BenchReport::new("bodybench");
+        assert!(compare_reports(&baseline, &current, 5.0, 1.5).is_err());
+    }
+
+    #[test]
+    fn cli_arg_parsing_handles_valid_and_invalid_flags() {
+        let cli = parse_baseline_args([
+            "--json",
+            "--save-baseline",
+            "/tmp/a.json",
+            "--compare-baseline=/tmp/b.json",
+            "--max-regression-pct",
+            "3.5",
+            "--min-delta-ns=2.0",
+        ])
+        .expect("valid flags should parse");
+        assert!(cli.json);
+        assert_eq!(cli.save_baseline, Some(PathBuf::from("/tmp/a.json")));
+        assert_eq!(cli.compare_baseline, Some(PathBuf::from("/tmp/b.json")));
+        assert!((cli.max_regression_pct - 3.5).abs() < 1e-12);
+        assert!((cli.min_delta_ns - 2.0).abs() < 1e-12);
+
+        assert!(parse_baseline_args(["--unknown"]).is_err());
+        assert!(parse_baseline_args(["--save-baseline"]).is_err());
+        assert!(parse_baseline_args(["--max-regression-pct", "-1.0"]).is_err());
+        assert!(parse_baseline_args(["--min-delta-ns", "NaN"]).is_err());
+        assert!(parse_baseline_args(["--min-delta-ns", "inf"]).is_err());
+    }
+}

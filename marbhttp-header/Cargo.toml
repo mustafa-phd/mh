@@ -2,6 +2,7 @@
 name = "marbhttp-header"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/mustafa-phd/mh"
 description = "marbhttp-header: HTTP/1.x head parser with SIMD tiers and offset-based headers."
 keywords = ["http", "parser", "no_std"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
