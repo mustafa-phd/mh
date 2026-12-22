@@ -1,13 +1,70 @@
-https://github.com/hyperium/http
-https://github.com/seanmonstar/httparse
-https://github.com/hyperium/headers
-https://github.com/MarcusGrass/http-range-header
-https://github.com/ntex-rs/ntex
-https://github.com/ntex-rs/ntex-httparse
-https://github.com/cloudflare/pingora
-https://github.com/h2o/picohttpparser
-https://github.com/vkrasnov/picohttpparser
-https://github.com/nodejs/llhttp
-https://github.com/c9s/h3
+http - https://github.com/hyperium/http
+httparse - https://github.com/seanmonstar/httparse
+hyperium/headers - https://github.com/hyperium/headers
+http-range-header - https://github.com/MarcusGrass/http-range-header
+ntex - https://github.com/ntex-rs/ntex
+ntex-httparse - https://github.com/ntex-rs/ntex-httparse
+pingora - https://github.com/cloudflare/pingora
+h2o - https://github.com/h2o/picohttpparser
+picohttpparser - https://github.com/vkrasnov/picohttpparser
+llhttp - https://github.com/nodejs/llhttp
+h3 - https://github.com/c9s/h3
 https://github.com/nikneym/hparse
+
+libreactor - https://github.com/fredrikwidlund/libreactor
+may-minihttp - https://github.com/TechEmpower/FrameworkBenchmarks/blob/master/frameworks/Rust/may-minihttp/src/main.rs
+lithium - https://github.com/matt-42/lithium
+pico.v - https://github.com/vlang/v/blob/master/examples/pico/pico.v
+edap-http - https://github.com/edap-io/edap
+wizzardo-http - https://github.com/wizzardo/webery
+firenio - https://github.com/FireNio/firenio
+http4k - https://github.com/http4k/http4k
+httpserver-robaho - https://github.com/robaho/httpserver
+smart-socket - https://github.com/smartboot/smart-socket
+h2o - https://github.com/h2o/h2o
+silverlining - https://github.com/go-www/silverlining
+fasthttp - https://github.com/valyala/fasthttp
+atreugo - https://github.com/savsgio/atreugo
+ronykit - https://github.com/clubpay/ronykit
+fiber - https://github.com/gofiber/fiber
+gearbox - https://github.com/gogearbox/gearbox
+goravel - https://github.com/goravel/goravel
+jooby - https://github.com/jooby-project
+reitit - https://github.com/metosin/reitit
+vert.x - https://github.com/eclipse-vertx/vert.x
+just-js - https://github.com/just-js/just
+axum - https://github.com/tokio-rs/axum
+xitca-web - https://github.com/HFQR/xitca-web
+quarkus - https://github.com/quarkusio/quarkus
+php-ngx - https://github.com/rryqszq4/ngx-php
+workerman - https://github.com/walkor/workerman
+swoole - https://github.com/swoole/swoole-src
+open swoole - https://github.com/openswoole
+tornado - https://github.com/tornadoweb/tornado
+salvo - https://github.com/salvo-rs/salvo
+viz - https://github.com/viz-rs/vidi
+gemini - https://github.com/TechEmpower/gemini
+http-kit - https://github.com/http-kit/http-kit
+officefloor - https://github.com/officefloor/OfficeFloor
+uwebsockets.js - https://github.com/uNetworking/uWebSockets.js/
+hyper-express - https://github.com/kartikk221/hyper-express
+inverno - https://github.com/inverno-io
+mormot - https://github.com/synopse/mormot2
+aspnetcore - https://github.com/dotnet/aspnetcore
+ultimate-express - https://github.com/dimdenGD/ultimate-express
+nestjs - https://github.com/nestjs/nest
+ditsmod - https://github.com/ditsmod/ditsmod
+hyper - https://github.com/hyperium/hyper
+kelp - https://github.com/Kelp-framework
+ubiquity - https://github.com/phpMv/ubiquity-php-pm
+slim - https://github.com/slimphp/Slim
+appmpower - https://github.com/LLT21/FrameworkBenchmarks/tree/master/frameworks/CSharp/appmpower
+mrhttp - https://github.com/MarkReedZ/mrhttp
+faf - https://github.com/TechEmpower/FrameworkBenchmarks/tree/master/frameworks/Rust/faf
+astra - https://github.com/ibraheemdev/astra
+dream - https://github.com/camlworks/dream
+elysia - https://github.com/elysiajs/elysia
+gnet - https://github.com/panjf2000/gnet
+
+
 
