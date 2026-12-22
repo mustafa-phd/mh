@@ -1,9 +1,6 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use headers::{ContentLength, Header as TypedHeader, HeaderMapExt, Host};
-use http::header::{HeaderName, HeaderValue};
-use http::{HeaderMap, Method, Uri, Version};
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Frame};
 use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
 
@@ -213,77 +210,6 @@ fn parse_ntex_httparse(buf: &[u8]) -> usize {
     pos + count
 }
 
-#[inline]
-fn parse_httparse_http(buf: &[u8]) -> usize {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    let n = match req.parse(buf) {
-        Ok(httparse::Status::Complete(n)) => n,
-        _ => return 0,
-    };
-    let method = match req.method.and_then(|m| Method::from_bytes(m.as_bytes()).ok()) {
-        Some(m) => m,
-        None => return 0,
-    };
-    let uri = match req.path.and_then(|p| Uri::try_from(p).ok()) {
-        Some(u) => u,
-        None => return 0,
-    };
-    let version = match req.version {
-        Some(0) => Version::HTTP_10,
-        Some(1) => Version::HTTP_11,
-        _ => return 0,
-    };
-    let mut map = HeaderMap::with_capacity(req.headers.len());
-    for h in req.headers.iter() {
-        let name = match HeaderName::from_bytes(h.name.as_bytes()) {
-            Ok(n) => n,
-            Err(_) => return 0,
-        };
-        let val = match HeaderValue::from_bytes(h.value) {
-            Ok(v) => v,
-            Err(_) => return 0,
-        };
-        map.append(name, val);
-    }
-    let count = map.len();
-    black_box((method, uri, version, map));
-    n + count
-}
-
-#[inline]
-fn parse_httparse_http_headers(buf: &[u8]) -> usize {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    let n = match req.parse(buf) {
-        Ok(httparse::Status::Complete(n)) => n,
-        _ => return 0,
-    };
-    let method = match req.method.and_then(|m| Method::from_bytes(m.as_bytes()).ok()) {
-        Some(m) => m,
-        None => return 0,
-    };
-    let uri = match req.path.and_then(|p| Uri::try_from(p).ok()) {
-        Some(u) => u,
-        None => return 0,
-    };
-    let mut map = HeaderMap::with_capacity(req.headers.len());
-    for h in req.headers.iter() {
-        let name = match HeaderName::from_bytes(h.name.as_bytes()) {
-            Ok(n) => n,
-            Err(_) => return 0,
-        };
-        let val = match HeaderValue::from_bytes(h.value) {
-            Ok(v) => v,
-            Err(_) => return 0,
-        };
-        map.append(name, val);
-    }
-    let host_len = map.typed_get::<Host>().map(|h| h.hostname().len()).unwrap_or(0);
-    black_box((method, uri));
-    n + host_len
-}
-
 // --- Chunked body decoder entry points ---
 
 #[inline]
@@ -384,10 +310,6 @@ fn verify_all_parsers(
         assert_eq!(n_hp, n_norm, "httparse mismatch on {}", name);
         let n_ntex = parse_ntex_httparse(buf);
         assert_eq!(n_ntex, n_norm, "ntex-httparse mismatch on {}", name);
-        let n_http = parse_httparse_http(buf);
-        assert!(n_http > buf.len(), "httparse+http failed on {}", name);
-        let n_hdrs = parse_httparse_http_headers(buf);
-        assert!(n_hdrs > buf.len(), "httparse+http+headers failed on {}", name);
     }
 
     let fc = BodyConfig::default();
@@ -449,7 +371,7 @@ fn main() {
     );
 
     // Track summary ratios across all 8 HTTP/1.x payloads.
-    let mut summary_rows: Vec<(&'static str, usize, f64, f64, f64, f64, f64, f64)> = Vec::new();
+    let mut summary_rows: Vec<(&'static str, usize, f64, f64, f64, f64)> = Vec::new();
 
     println!("\n## 1. HTTP/1.x Request Head Parsing");
     for (label, buf) in &payloads {
@@ -462,10 +384,6 @@ fn main() {
         let r_sec = run_bench("marb-secure", len, || parse_marb_secure(black_box(buf), &mut out));
         let r_hp = run_bench("httparse", len, || parse_httparse(black_box(buf)));
         let r_ntex = run_bench("ntex-httparse", len, || parse_ntex_httparse(black_box(buf)));
-        let r_http = run_bench("httparse+http", len, || parse_httparse_http(black_box(buf)));
-        let r_hdrs = run_bench("httparse+http+headers", len, || {
-            parse_httparse_http_headers(black_box(buf))
-        });
 
         let base = r_norm.ns_per_iter;
         summary_rows.push((
@@ -475,11 +393,9 @@ fn main() {
             r_sec.ns_per_iter,
             r_hp.ns_per_iter / base,
             r_ntex.ns_per_iter / base,
-            r_http.ns_per_iter / base,
-            r_hdrs.ns_per_iter / base,
         ));
 
-        let rows = [r_norm, r_lazy, r_lazy_h, r_sec, r_hp, r_ntex, r_http, r_hdrs];
+        let rows = [r_norm, r_lazy, r_lazy_h, r_sec, r_hp, r_ntex];
         print_table(
             &format!("{} ({}B)", label, len),
             &rows,
@@ -490,17 +406,17 @@ fn main() {
 
     println!("\n### HTTP/1.x Head Speedup Summary (competitor / marb-normal)");
     println!(
-        "| {:<8} | {:>5} | {:>11} | {:>11} | {:>10} | {:>13} | {:>13} | {:>21} |",
-        "Payload", "Bytes", "marb-normal", "marb-secure", "httparse", "ntex-httparse", "httparse+http", "httparse+http+headers"
+        "| {:<8} | {:>5} | {:>11} | {:>11} | {:>10} | {:>13} |",
+        "Payload", "Bytes", "marb-normal", "marb-secure", "httparse", "ntex-httparse"
     );
     println!(
-        "|{:-<10}|{:-<7}|{:-<13}|{:-<13}|{:-<12}|{:-<15}|{:-<15}|{:-<23}|",
-        "", "", "", "", "", "", "", ""
+        "|{:-<10}|{:-<7}|{:-<13}|{:-<13}|{:-<12}|{:-<15}|",
+        "", "", "", "", "", ""
     );
-    for (label, len, norm_ns, sec_ns, hp_x, ntex_x, http_x, hdrs_x) in &summary_rows {
+    for (label, len, norm_ns, sec_ns, hp_x, ntex_x) in &summary_rows {
         println!(
-            "| {:<8} | {:>5} | {:>9.1}ns | {:>9.1}ns | {:>9.2}x | {:>12.2}x | {:>12.2}x | {:>20.2}x |",
-            label, len, norm_ns, sec_ns, hp_x, ntex_x, http_x, hdrs_x
+            "| {:<8} | {:>5} | {:>9.1}ns | {:>9.1}ns | {:>9.2}x | {:>12.2}x |",
+            label, len, norm_ns, sec_ns, hp_x, ntex_x
         );
     }
 
@@ -554,53 +470,10 @@ fn main() {
         );
     }
 
-    // Section 3: Specialized Header Value & Range Parsing
-    println!("\n## 3. Header Value & Range Parsing (marbhttp-header-secure vs headers / http-range-header)");
+    // Section 3: Range Request Parsing
+    println!("\n## 3. Range Request Parsing (marbhttp vs httparse + http-range-header)");
 
-    // 3a. Host header validation
-    let host_bytes: &[u8] = b"api.example.com:8443";
-    assert!(marbhttp_header_secure::host_valid(host_bytes));
-    {
-        let hv = HeaderValue::from_bytes(host_bytes).unwrap();
-        let mut iter = std::iter::once(&hv);
-        assert!(Host::decode(&mut iter).is_ok());
-    }
-    let r_marb_host = run_bench("marb-sec::host_valid", host_bytes.len(), || {
-        marbhttp_header_secure::host_valid(black_box(host_bytes)) as usize
-    });
-    let r_headers_host = run_bench("headers::Host::decode", host_bytes.len(), || {
-        let hv = HeaderValue::from_bytes(black_box(host_bytes)).unwrap();
-        let mut iter = std::iter::once(&hv);
-        Host::decode(&mut iter).map(|h| h.hostname().len()).unwrap_or(0)
-    });
-    let host_base = r_marb_host.ns_per_iter;
-    print_table(
-        "Host Header Validation (api.example.com:8443)",
-        &[r_marb_host, r_headers_host],
-        host_base,
-        "marb-sec",
-    );
-
-    // 3b. Content-Length parsing
-    let cl_bytes: &[u8] = b"1048576";
-    assert_eq!(marbhttp_header_secure::parse_content_length(cl_bytes), Some(1_048_576));
-    let r_marb_cl = run_bench("marb-sec::parse_cl", cl_bytes.len(), || {
-        marbhttp_header_secure::parse_content_length(black_box(cl_bytes)).unwrap_or(0) as usize
-    });
-    let r_headers_cl = run_bench("headers::ContentLength", cl_bytes.len(), || {
-        let hv = HeaderValue::from_bytes(black_box(cl_bytes)).unwrap();
-        let mut iter = std::iter::once(&hv);
-        ContentLength::decode(&mut iter).map(|c| c.0 as usize).unwrap_or(0)
-    });
-    let cl_base = r_marb_cl.ns_per_iter;
-    print_table(
-        "Content-Length Parsing (1048576)",
-        &[r_marb_cl, r_headers_cl],
-        cl_base,
-        "marb-sec",
-    );
-
-    // 3c. Range request extraction + http-range-header parsing
+    // Range request extraction + http-range-header parsing
     let range_req: &[u8] = b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n";
     let range_val: &str = "bytes=0-499, 500-999, 1000-1499";
     assert!(http_range_header::parse_range_header(range_val).is_ok());
