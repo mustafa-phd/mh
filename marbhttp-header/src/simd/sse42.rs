@@ -72,7 +72,7 @@ unsafe fn sse42_value_tail(buf: &[u8], mut pos: usize) -> SwarValueScan {
 /// at least 16 bytes remain in the buffer, otherwise falls back to SWAR.
 #[target_feature(enable = "sse4.2")]
 #[inline]
-unsafe fn sse42_value_scan(buf: &[u8], vstart: usize) -> SwarValueScan {
+pub(crate) unsafe fn sse42_value_scan(buf: &[u8], vstart: usize) -> SwarValueScan {
     if buf.len() - vstart >= 16 {
         return unsafe { sse42_value_tail(buf, vstart) };
     }

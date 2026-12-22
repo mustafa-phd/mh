@@ -661,7 +661,6 @@ fn name_eq_ci_safe(hay: &[u8], name: &[u8]) -> bool {
 
 /// SWAR 8-byte ASCII case-insensitive equality that folds ONLY `A-Z`/`a-z`.
 /// Non-alphabetic bytes (such as `\r` 0x0D vs `-` 0x2D) are never folded.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", test))]
 #[inline(always)]
 fn swar_eq_ci_u64(wa: u64, wb: u64) -> bool {
     let diff = wa ^ wb;
@@ -681,7 +680,6 @@ fn swar_eq_ci_u64(wa: u64, wb: u64) -> bool {
 }
 
 /// SWAR 4-byte ASCII case-insensitive equality that folds ONLY `A-Z`/`a-z`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", test))]
 #[inline(always)]
 fn swar_eq_ci_u32(wa: u32, wb: u32) -> bool {
     let diff = wa ^ wb;
@@ -703,7 +701,6 @@ fn swar_eq_ci_u32(wa: u32, wb: u32) -> bool {
 /// SWAR ASCII case-insensitive equality for pre-validated header names
 /// (caller guarantees `hay.len() == name.len()` and `name` contains no
 /// `:`, `\r`, or `\n`). Folds ONLY ASCII `A-Z`/`a-z`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", test))]
 #[inline(always)]
 fn name_eq_ci_unchecked(hay: &[u8], name: &[u8]) -> bool {
     let len = name.len();
@@ -1339,67 +1336,68 @@ pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
     }
     get_header_swar(buf, hs, he, name)
 }
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn get_header_checked_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
-    #[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn get_header_checked_avx512(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
     use core::arch::x86_64::*;
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
     let total = buf.len();
     let ptr = buf.as_ptr();
-    let lt20_vec = _mm256_set1_epi8(0x1f);
-    let tab_vec = _mm256_set1_epi8(0x09);
-    let del_vec = _mm256_set1_epi8(0x7f);
-    let lo_vec = _mm256_set1_epi8(0x0f);
-    let zero_vec = _mm256_setzero_si256();
-    let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
-    let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
+    let le32_vec = _mm512_set1_epi8(32i8);
+    let tab_vec = _mm512_set1_epi8(9i8);
+    let del_vec = _mm512_set1_epi8(127i8);
+    let lo_vec = _mm512_set1_epi8(15i8);
+    let zero_vec = _mm512_setzero_si512();
+    let tchar_a_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
+    let tchar_b_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
     let nlen = name.len();
     let mut block_ptr = usize::MAX;
     let mut block_end = 0usize;
-    let mut bad_name_mask = 0u32;
-    let mut bad_val_mask = 0u32;
+    let mut bad_name_mask = 0u64;
+    let mut bad_val_mask = 0u64;
     let mut value_only = false;
     let mut cur_dat = zero_vec;
     macro_rules! ensure_name {
         ($p:expr) => {{
             if !($p < block_end) || value_only {
-                if $p < block_end {
+                if $p < block_end && !(block_end - $p < 16 && total - $p >= 64) {
                     let dat = cur_dat;
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
                     value_only = false;
                 } else {
-                    if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
-                    let dat = unsafe { _mm256_loadu_si256(ptr.add(block_ptr) as *const __m256i) };
+                    if total - $p >= 64 { block_ptr = $p; block_end = $p + 64; } else { block_ptr = total - 64; block_end = total; }
+                    let dat = unsafe { _mm512_loadu_si512(ptr.add(block_ptr) as *const __m512i) };
                     cur_dat = dat;
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                    let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
-                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
-                    let del = _mm256_cmpeq_epi8(dat, del_vec);
-                    let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-                    bad_val_mask = _mm256_movemask_epi8(bad_v) as u32;
+                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
+                    bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
                     value_only = false;
                 }
             }
         }};
     }
     macro_rules! ensure_value {
-        ($p:expr) => {{
+        ($p:ident) => {{
             if !($p < block_end) {
-                if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
-                let dat = unsafe { _mm256_loadu_si256(ptr.add(block_ptr) as *const __m256i) };
-                cur_dat = dat;
-                let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
-                let tab = _mm256_cmpeq_epi8(dat, tab_vec);
-                let del = _mm256_cmpeq_epi8(dat, del_vec);
-                let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-                bad_val_mask = _mm256_movemask_epi8(bad_v) as u32;
-                value_only = true;
+                loop {
+                    let is_full = total - $p >= 64;
+                    let bp = if is_full { $p } else { total - 64 };
+                    let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
+                    let m = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
+                    if is_full && m == 0 {
+                        $p += 64;
+                        if $p >= he { return Err(Error::Invalid); }
+                        continue;
+                    }
+                    block_ptr = bp;
+                    block_end = bp + 64;
+                    cur_dat = dat;
+                    bad_val_mask = m;
+                    value_only = true;
+                    break;
+                }
             }
         }};
     }
@@ -1429,8 +1427,9 @@ unsafe fn get_header_checked_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8])
         }
         if colon == pos { return Err(Error::Invalid); }
         // Value scan: every byte in colon+1..line_end must be valid value byte (TAB or >= 0x20 and != 0x7f).
+        const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
         let line_end: usize;
-        let is_cr: bool;
+        let next_pos: usize;
         let mut sp = colon + 1;
         if sp >= he { return Err(Error::Invalid); }
         loop {
@@ -1441,10 +1440,23 @@ unsafe fn get_header_checked_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8])
                 let idx = comb.trailing_zeros() as usize;
                 let at = sp + idx;
                 if at >= he { return Err(Error::Invalid); }
-                let b = unsafe { *buf.get_unchecked(at) };
-                if b == b'\r' || b == b'\n' {
+                if at + 1 < he {
+                    let w = unsafe { core::ptr::read_unaligned(ptr.add(at) as *const u16) }.to_le();
+                    if w == CRLF {
+                        line_end = at;
+                        next_pos = at + 2;
+                        break;
+                    }
+                    if (w as u8) == b'\n' {
+                        line_end = at;
+                        next_pos = at + 1;
+                        break;
+                    }
+                    return Err(Error::Invalid);
+                }
+                if unsafe { *ptr.add(at) } == b'\n' {
                     line_end = at;
-                    is_cr = b == b'\r';
+                    next_pos = at + 1;
                     break;
                 }
                 return Err(Error::Invalid);
@@ -1452,14 +1464,271 @@ unsafe fn get_header_checked_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8])
             if block_end >= he { return Err(Error::Invalid); }
             sp = block_end;
         }
-        if is_cr && (line_end + 1 >= he || unsafe { *buf.get_unchecked(line_end + 1) } != b'\n') {
-            return Err(Error::Invalid);
-        }
-        if found.is_none() && colon - pos == nlen && buf[pos..colon].eq_ignore_ascii_case(name) {
+        if found.is_none()
+            && colon - pos == nlen
+            && name_eq_ci_unchecked(unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) }, name)
+        {
             let mut vs = colon + 1;
             while vs < line_end && (unsafe { *buf.get_unchecked(vs) } == b' ' || unsafe { *buf.get_unchecked(vs) } == b'\t') { vs += 1; }
             let mut vend = line_end;
             while vend > vs && (unsafe { *buf.get_unchecked(vend - 1) } == b' ' || unsafe { *buf.get_unchecked(vend - 1) } == b'\t') { vend -= 1; }
+            found = Some(Span { off: vs as u32, len: (vend - vs) as u32 });
+        }
+        pos = next_pos;
+    }
+    Ok(found)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn get_header_checked_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    let total = buf.len();
+    let ptr = buf.as_ptr();
+    let lt20_vec = _mm256_set1_epi8(0x1f);
+    let tab_vec = _mm256_set1_epi8(0x09);
+    let del_vec = _mm256_set1_epi8(0x7f);
+    let lo_vec = _mm256_set1_epi8(0x0f);
+    let zero_vec = _mm256_setzero_si256();
+    let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
+    let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
+    let nlen = name.len();
+    let mut block_ptr = usize::MAX;
+    let mut block_end = 0usize;
+    let mut bad_name_mask = 0u32;
+    let mut bad_val_mask = 0u32;
+    let mut value_only = false;
+    let mut cur_dat = zero_vec;
+    macro_rules! ensure_name {
+        ($p:expr) => {{
+            if !($p < block_end) || value_only {
+                if $p < block_end && !(block_end - $p < 16 && total - $p >= 32) {
+                    let dat = cur_dat;
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                    value_only = false;
+                } else {
+                    if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
+                    let dat = unsafe { _mm256_loadu_si256(ptr.add(block_ptr) as *const __m256i) };
+                    cur_dat = dat;
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                    let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
+                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
+                    let del = _mm256_cmpeq_epi8(dat, del_vec);
+                    let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
+                    bad_val_mask = _mm256_movemask_epi8(bad_v) as u32;
+                    value_only = false;
+                }
+            }
+        }};
+    }
+    macro_rules! ensure_value {
+        ($p:ident) => {{
+            if !($p < block_end) {
+                loop {
+                    let is_full = total - $p >= 32;
+                    let bp = if is_full { $p } else { total - 32 };
+                    let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
+                    let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
+                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
+                    let del = _mm256_cmpeq_epi8(dat, del_vec);
+                    let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
+                    let m = _mm256_movemask_epi8(bad_v) as u32;
+                    if is_full && m == 0 {
+                        $p += 32;
+                        if $p >= he { return Err(Error::Invalid); }
+                        continue;
+                    }
+                    block_ptr = bp;
+                    block_end = bp + 32;
+                    cur_dat = dat;
+                    bad_val_mask = m;
+                    value_only = true;
+                    break;
+                }
+            }
+        }};
+    }
+    let mut pos = hs;
+    let mut found: Option<Span> = None;
+    while pos < he {
+        // Name scan: every byte before ':' must be RFC 9110 tchar.
+        // Rejects SP/HT (obs-fold), CR/LF (empty line), empty name, non-tchar, or missing colon.
+        let colon: usize;
+        let mut sp = pos;
+        loop {
+            ensure_name!(sp);
+            let off = sp - block_ptr;
+            let comb = bad_name_mask >> off;
+            if comb != 0 {
+                let idx = comb.trailing_zeros() as usize;
+                let at = sp + idx;
+                if at >= he { return Err(Error::Invalid); }
+                if unsafe { *ptr.add(at) } == b':' {
+                    colon = at;
+                    break;
+                }
+                return Err(Error::Invalid);
+            }
+            if block_end >= he { return Err(Error::Invalid); }
+            sp = block_end;
+        }
+        if colon == pos { return Err(Error::Invalid); }
+        // Value scan: every byte in colon+1..line_end must be valid value byte (TAB or >= 0x20 and != 0x7f).
+        const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
+        let line_end: usize;
+        let next_pos: usize;
+        let mut sp = colon + 1;
+        if sp >= he { return Err(Error::Invalid); }
+        loop {
+            ensure_value!(sp);
+            let off = sp - block_ptr;
+            let comb = bad_val_mask >> off;
+            if comb != 0 {
+                let idx = comb.trailing_zeros() as usize;
+                let at = sp + idx;
+                if at >= he { return Err(Error::Invalid); }
+                if at + 1 < he {
+                    let w = unsafe { core::ptr::read_unaligned(ptr.add(at) as *const u16) }.to_le();
+                    if w == CRLF {
+                        line_end = at;
+                        next_pos = at + 2;
+                        break;
+                    }
+                    if (w as u8) == b'\n' {
+                        line_end = at;
+                        next_pos = at + 1;
+                        break;
+                    }
+                    return Err(Error::Invalid);
+                }
+                if unsafe { *ptr.add(at) } == b'\n' {
+                    line_end = at;
+                    next_pos = at + 1;
+                    break;
+                }
+                return Err(Error::Invalid);
+            }
+            if block_end >= he { return Err(Error::Invalid); }
+            sp = block_end;
+        }
+        if found.is_none()
+            && colon - pos == nlen
+            && name_eq_ci_unchecked(unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) }, name)
+        {
+            let mut vs = colon + 1;
+            while vs < line_end && (unsafe { *buf.get_unchecked(vs) } == b' ' || unsafe { *buf.get_unchecked(vs) } == b'\t') { vs += 1; }
+            let mut vend = line_end;
+            while vend > vs && (unsafe { *buf.get_unchecked(vend - 1) } == b' ' || unsafe { *buf.get_unchecked(vend - 1) } == b'\t') { vend -= 1; }
+            found = Some(Span { off: vs as u32, len: (vend - vs) as u32 });
+        }
+        pos = next_pos;
+    }
+    Ok(found)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn get_header_checked_sse42(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
+    let slice = &buf[..he];
+    let nlen = name.len();
+    let mut pos = hs;
+    let mut found: Option<Span> = None;
+    while pos < he {
+        if slice[pos] == b' ' || slice[pos] == b'\t' { return Err(Error::Invalid); }
+        let colon = match crate::simd::swar::swar_name_scan(slice, pos) {
+            crate::simd::swar::SwarNameScan::Colon(c) => c,
+            crate::simd::swar::SwarNameScan::Invalid | crate::simd::swar::SwarNameScan::Eof => return Err(Error::Invalid),
+        };
+        if colon == pos { return Err(Error::Invalid); }
+        let (line_end, is_cr) = match unsafe { crate::simd::sse42::sse42_value_scan(slice, colon + 1) } {
+            crate::simd::swar::SwarValueScan::Eol(e, cr) => (e, cr),
+            crate::simd::swar::SwarValueScan::Invalid | crate::simd::swar::SwarValueScan::Eof => return Err(Error::Invalid),
+        };
+        if is_cr && (line_end + 1 >= he || slice[line_end + 1] != b'\n') { return Err(Error::Invalid); }
+        if found.is_none() && colon - pos == nlen && name_eq_ci_unchecked(&slice[pos..colon], name) {
+            let mut vs = colon + 1;
+            while vs < line_end && (slice[vs] == b' ' || slice[vs] == b'\t') { vs += 1; }
+            let mut vend = line_end;
+            while vend > vs && (slice[vend - 1] == b' ' || slice[vend - 1] == b'\t') { vend -= 1; }
+            found = Some(Span { off: vs as u32, len: (vend - vs) as u32 });
+        }
+        pos = if is_cr { line_end + 2 } else { line_end + 1 };
+    }
+    Ok(found)
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn get_header_checked_neon(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
+    use core::arch::aarch64::*;
+    let slice = &buf[..he];
+    let nlen = name.len();
+    let mut pos = hs;
+    let mut found: Option<Span> = None;
+    while pos < he {
+        if slice[pos] == b' ' || slice[pos] == b'\t' { return Err(Error::Invalid); }
+        let nstart = pos;
+        let colon: usize;
+        {
+            let mut sp = pos;
+            loop {
+                if sp + 16 <= he {
+                    let dat = unsafe { vld1q_u8(slice.as_ptr().add(sp)) };
+                    let cm = vceqq_u8(dat, vdupq_n_u8(b':'));
+                    let lt = vcleq_u8(dat, vdupq_n_u8(32));
+                    let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+                    let bm = vorrq_u8(lt, eq127);
+                    if vmaxvq_u8(cm) != 0 || vmaxvq_u8(bm) != 0 {
+                        colon = crate::simd::swar::neon_exact_name(slice, sp).map_err(|_| Error::Invalid)?;
+                        break;
+                    }
+                    sp += 16;
+                } else {
+                    colon = crate::simd::swar::neon_exact_name(slice, sp).map_err(|_| Error::Invalid)?;
+                    break;
+                }
+            }
+        }
+        if colon == nstart { return Err(Error::Invalid); }
+        for &b in &slice[nstart..colon] {
+            if !crate::TOKEN_MAP[b as usize] { return Err(Error::Invalid); }
+        }
+        let mut sp = colon + 1;
+        if sp >= he { return Err(Error::Invalid); }
+        let (line_end, is_cr): (usize, bool);
+        loop {
+            if sp + 16 <= he {
+                let dat = unsafe { vld1q_u8(slice.as_ptr().add(sp)) };
+                let crm = vceqq_u8(dat, vdupq_n_u8(b'\r'));
+                let lfm = vceqq_u8(dat, vdupq_n_u8(b'\n'));
+                let lt = vcltq_u8(dat, vdupq_n_u8(32));
+                let tab = vceqq_u8(dat, vdupq_n_u8(9));
+                let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+                let bm = vorrq_u8(vandq_u8(lt, vmvnq_u8(tab)), eq127);
+                if vmaxvq_u8(crm) != 0 || vmaxvq_u8(lfm) != 0 || vmaxvq_u8(bm) != 0 {
+                    let (e, c) = crate::simd::swar::neon_exact_value(slice, sp).map_err(|_| Error::Invalid)?;
+                    line_end = e;
+                    is_cr = c;
+                    break;
+                }
+                sp += 16;
+            } else {
+                let (e, c) = crate::simd::swar::neon_exact_value(slice, sp).map_err(|_| Error::Invalid)?;
+                line_end = e;
+                is_cr = c;
+                break;
+            }
+        }
+        if is_cr && (line_end + 1 >= he || slice[line_end + 1] != b'\n') { return Err(Error::Invalid); }
+        if found.is_none() && colon - nstart == nlen && name_eq_ci_unchecked(&slice[nstart..colon], name) {
+            let mut vs = colon + 1;
+            while vs < line_end && (slice[vs] == b' ' || slice[vs] == b'\t') { vs += 1; }
+            let mut vend = line_end;
+            while vend > vs && (slice[vend - 1] == b' ' || slice[vend - 1] == b'\t') { vend -= 1; }
             found = Some(Span { off: vs as u32, len: (vend - vs) as u32 });
         }
         pos = if is_cr { line_end + 2 } else { line_end + 1 };
@@ -1484,7 +1753,7 @@ fn get_header_checked_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Res
             crate::simd::swar::SwarValueScan::Invalid | crate::simd::swar::SwarValueScan::Eof => return Err(Error::Invalid),
         };
         if is_cr && (line_end + 1 >= he || buf[line_end + 1] != b'\n') { return Err(Error::Invalid); }
-        if found.is_none() && colon - pos == nlen && buf[pos..colon].eq_ignore_ascii_case(name) {
+        if found.is_none() && colon - pos == nlen && name_eq_ci_unchecked(&buf[pos..colon], name) {
             let mut vs = colon + 1;
             while vs < line_end && (buf[vs] == b' ' || buf[vs] == b'\t') { vs += 1; }
             let mut vend = line_end;
@@ -1495,6 +1764,9 @@ fn get_header_checked_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Res
     }
     Ok(found)
 }
+// Keep runtime::has_avx2 referenced so simd/runtime.rs stays warning-free under -D warnings.
+const _: fn() -> bool = crate::simd::runtime::has_avx2;
+
 /// Checked `get_header`: like `get_header`, but Err(Invalid) if any
 /// line in the header range is malformed, so Ok(None) really means
 /// "absent and all lines well-formed". Malformed means: a line with
@@ -1511,10 +1783,33 @@ pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Op
     let he = head.headers_end as usize;
     if hs > he || he > buf.len() { return Err(Error::Invalid); }
     if hs == he { return Ok(None); }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        if crate::simd::runtime::has_avx2() && buf.len() >= 32 {
+        let f = crate::simd::runtime::feature_bits();
+        if f & crate::simd::runtime::FEAT_AVX512 != 0 && buf.len() >= 64 {
+            return unsafe { get_header_checked_avx512(buf, hs, he, name) };
+        }
+        if f & crate::simd::runtime::FEAT_AVX2 != 0 && buf.len() >= 32 {
             return unsafe { get_header_checked_avx2(buf, hs, he, name) };
+        }
+        if f & crate::simd::runtime::FEAT_SSE42 != 0 && buf.len() >= 16 {
+            return unsafe { get_header_checked_sse42(buf, hs, he, name) };
+        }
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        let f = crate::simd::runtime::feature_bits();
+        if f & crate::simd::runtime::FEAT_AVX2 != 0 && buf.len() >= 32 {
+            return unsafe { get_header_checked_avx2(buf, hs, he, name) };
+        }
+        if f & crate::simd::runtime::FEAT_SSE42 != 0 && buf.len() >= 16 {
+            return unsafe { get_header_checked_sse42(buf, hs, he, name) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if buf.len() >= 16 {
+            return unsafe { get_header_checked_neon(buf, hs, he, name) };
         }
     }
     get_header_checked_swar(buf, hs, he, name)
@@ -2179,5 +2474,214 @@ mod lazy_tests {
         let mut oversized_req_line = b"GET /".to_vec();
         oversized_req_line.resize(crate::simd::MAX_TOTAL + 64, b'a');
         assert_eq!(parse_head(&oversized_req_line), Err(Error::Invalid));
+    }
+
+    fn assert_get_header_checked_all_tiers(buf: &[u8], head: &LazyHead, name: &[u8], ctx: &str) {
+        let hs = head.headers_start as usize;
+        let he = head.headers_end as usize;
+        let expected = if hs > he || he > buf.len() {
+            Err(Error::Invalid)
+        } else if hs == he {
+            Ok(None)
+        } else {
+            get_header_checked_swar(buf, hs, he, name)
+        };
+        assert_eq!(get_header_checked(buf, head, name), expected, "get_header_checked {}", ctx);
+        if hs < he && he <= buf.len() {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if crate::simd::runtime::has_sse42() && buf.len() >= 16 {
+                    assert_eq!(
+                        unsafe { get_header_checked_sse42(buf, hs, he, name) },
+                        expected,
+                        "sse42 {}",
+                        ctx
+                    );
+                }
+                if crate::simd::runtime::has_avx2() && buf.len() >= 32 {
+                    assert_eq!(
+                        unsafe { get_header_checked_avx2(buf, hs, he, name) },
+                        expected,
+                        "avx2 {}",
+                        ctx
+                    );
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if crate::simd::runtime::has_avx512() && buf.len() >= 64 {
+                    assert_eq!(
+                        unsafe { get_header_checked_avx512(buf, hs, he, name) },
+                        expected,
+                        "avx512 {}",
+                        ctx
+                    );
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if buf.len() >= 16 {
+                    assert_eq!(
+                        unsafe { get_header_checked_neon(buf, hs, he, name) },
+                        expected,
+                        "neon {}",
+                        ctx
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn get_header_checked_all_tiers_boundary_and_malformed_parity() {
+        // 1. Clean headers across padding offsets 0..=160 with both CRLF and LF terminators.
+        for &term in &[&b"\r\n"[..], &b"\n"[..]] {
+            for pad in 0..=160 {
+                let mut buf = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+                buf.resize(buf.len() + pad, b'a');
+                buf.extend_from_slice(term);
+                buf.extend_from_slice(b"X-Target:  \t first-val \t ");
+                buf.extend_from_slice(term);
+                buf.extend_from_slice(b"x-target: second-val");
+                buf.extend_from_slice(term);
+                buf.extend_from_slice(b"Z: single");
+                buf.extend_from_slice(term);
+                let he = buf.len();
+                buf.extend_from_slice(b"\r\n");
+                let head = LazyHead {
+                    headers_start: 16,
+                    headers_end: he as u32,
+                    ..LazyHead::default()
+                };
+                for q in [
+                    &b"Host"[..],
+                    &b"host"[..],
+                    &b"X-Target"[..],
+                    &b"x-target"[..],
+                    &b"Z"[..],
+                    &b"z"[..],
+                    &b"X-Missing"[..],
+                    &b""[..],
+                ] {
+                    assert_get_header_checked_all_tiers(&buf, &head, q, "clean_pad");
+                }
+            }
+        }
+
+        // 2. Malformed headers BEFORE and AFTER a matching header across padding offsets 0..=160.
+        let malformed_lines: &[&[u8]] = &[
+            b": empty-name\r\n",
+            b"no-colon-line\r\n",
+            b" obs-fold-sp: v\r\n",
+            b"\tobs-fold-ht: v\r\n",
+            b"Space-Before : v\r\n",
+            b"Bare-CR: a\rb\r\n",
+        ];
+        for &bad_line in malformed_lines {
+            for pad in [0usize, 1, 7, 15, 16, 31, 32, 47, 48, 63, 64, 95, 127, 128, 160] {
+                // Malformed line BEFORE match
+                let mut before = b"GET / HTTP/1.1\r\n".to_vec();
+                before.extend_from_slice(bad_line);
+                before.extend_from_slice(b"Host: ");
+                before.resize(before.len() + pad, b'b');
+                before.extend_from_slice(b"\r\n\r\n");
+                let (hb, _) = parse_head(&before).unwrap();
+                assert_eq!(get_header_checked(&before, &hb, b"Host"), Err(Error::Invalid));
+                assert_get_header_checked_all_tiers(&before, &hb, b"Host", "malformed_before_match");
+                assert_get_header_checked_all_tiers(&before, &hb, b"X-Missing", "malformed_before_miss");
+
+                // Malformed line AFTER match (must not return early on match)
+                let mut after = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+                after.resize(after.len() + pad, b'c');
+                after.extend_from_slice(b"\r\n");
+                after.extend_from_slice(bad_line);
+                after.extend_from_slice(b"\r\n");
+                let (ha, _) = parse_head(&after).unwrap();
+                assert_eq!(get_header_checked(&after, &ha, b"Host"), Err(Error::Invalid));
+                assert_get_header_checked_all_tiers(&after, &ha, b"Host", "malformed_after_match");
+                assert_get_header_checked_all_tiers(&after, &ha, b"X-Missing", "malformed_after_miss");
+            }
+        }
+
+        // 3. Non-tchar name bytes across short and long buffers.
+        let bad_name_bytes: &[u8] = &[
+            b'(', b')', b'<', b'>', b'@', b',', b';', b'\\', b'"', b'/',
+            b'[', b']', b'?', b'=', b'{', b'}', b' ', b'\t', 0x00, 0x1f, 0x7f, 0x80, 0xff,
+        ];
+        for &bad in bad_name_bytes {
+            for pad in [0usize, 15, 16, 31, 32, 63, 64, 128] {
+                let mut buf = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+                buf.resize(buf.len() + pad, b'd');
+                buf.extend_from_slice(b"\r\nX");
+                buf.push(bad);
+                buf.extend_from_slice(b"Y: val\r\n\r\n");
+                let (h, _) = parse_head(&buf).unwrap();
+                assert_eq!(get_header_checked(&buf, &h, b"Host"), Err(Error::Invalid));
+                assert_get_header_checked_all_tiers(&buf, &h, b"Host", "non_tchar_name");
+            }
+        }
+
+        // 4. Invalid value bytes (controls other than TAB, and DEL) vs allowed TAB & obs-text.
+        for &bad_val in &[0x00u8, 0x01, 0x08, 0x0b, 0x0c, 0x1f, 0x7f] {
+            for pad in [0usize, 15, 16, 31, 32, 63, 64, 128] {
+                let mut buf = b"GET / HTTP/1.1\r\nHost: ok\r\nX-Val: ".to_vec();
+                buf.resize(buf.len() + pad, b'e');
+                buf.push(bad_val);
+                buf.extend_from_slice(b"tail\r\n\r\n");
+                let (h, _) = parse_head(&buf).unwrap();
+                assert_eq!(get_header_checked(&buf, &h, b"Host"), Err(Error::Invalid));
+                assert_get_header_checked_all_tiers(&buf, &h, b"Host", "bad_val_byte");
+            }
+        }
+        for &ok_val in &[b'\t', 0x80u8, 0xffu8] {
+            for pad in [0usize, 32, 64, 128] {
+                let mut buf = b"GET / HTTP/1.1\r\nHost: ok\r\nX-Val: ".to_vec();
+                buf.resize(buf.len() + pad, b'f');
+                buf.push(ok_val);
+                buf.extend_from_slice(b"tail\r\n\r\n");
+                let (h, _) = parse_head(&buf).unwrap();
+                assert!(get_header_checked(&buf, &h, b"X-Val").unwrap().is_some());
+                assert_get_header_checked_all_tiers(&buf, &h, b"X-Val", "ok_val_byte");
+            }
+        }
+
+        // 5. he < buf.len() with trailing body bytes (tests fast-skip and tail-load bounding against he).
+        for pad in [0usize, 15, 16, 31, 32, 63, 64, 127, 128] {
+            // Valid headers followed by malformed/binary trailing body
+            let mut valid_with_body = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+            valid_with_body.resize(valid_with_body.len() + pad, b'g');
+            valid_with_body.extend_from_slice(b"\r\nX-Last: yes\r\n");
+            let he = valid_with_body.len();
+            valid_with_body.extend_from_slice(b"\r\n\x00\x01BAD_BODY_BYTES_NO_COLON_1234567890123456789012345678901234567890");
+            let head = LazyHead { headers_start: 16, headers_end: he as u32, ..LazyHead::default() };
+            assert!(get_header_checked(&valid_with_body, &head, b"Host").unwrap().is_some());
+            assert_get_header_checked_all_tiers(&valid_with_body, &head, b"Host", "he_lt_len_valid");
+            assert_get_header_checked_all_tiers(&valid_with_body, &head, b"X-Last", "he_lt_len_valid_last");
+
+            // Unterminated value at he, followed by CRLF in buf[he..] (must be Invalid, not read past he)
+            let mut unterminated = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+            unterminated.resize(unterminated.len() + pad, b'h');
+            let he_unterm = unterminated.len();
+            unterminated.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n");
+            let head_unterm = LazyHead { headers_start: 16, headers_end: he_unterm as u32, ..LazyHead::default() };
+            assert_eq!(get_header_checked(&unterminated, &head_unterm, b"Host"), Err(Error::Invalid));
+            assert_get_header_checked_all_tiers(&unterminated, &head_unterm, b"Host", "he_lt_len_unterminated");
+
+            // CR at he - 1 with LF at buf[he] (split CRLF across he must be Invalid)
+            let mut split_cr = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+            split_cr.resize(split_cr.len() + pad, b'i');
+            split_cr.push(b'\r');
+            let he_split = split_cr.len();
+            split_cr.extend_from_slice(b"\n\r\nBODY_PADDING_0123456789abcdef0123456789abcdef0123456789abcdef");
+            let head_split = LazyHead { headers_start: 16, headers_end: he_split as u32, ..LazyHead::default() };
+            assert_eq!(get_header_checked(&split_cr, &head_split, b"Host"), Err(Error::Invalid));
+            assert_get_header_checked_all_tiers(&split_cr, &head_split, b"Host", "he_lt_len_split_cr");
+        }
+
+        // 6. Empty and malformed LazyHead ranges.
+        let sample = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        assert_get_header_checked_all_tiers(sample, &LazyHead { headers_start: 16, headers_end: 16, ..LazyHead::default() }, b"Host", "empty_range");
+        assert_get_header_checked_all_tiers(sample, &LazyHead { headers_start: 20, headers_end: 16, ..LazyHead::default() }, b"Host", "hs_gt_he");
+        assert_get_header_checked_all_tiers(sample, &LazyHead { headers_start: 16, headers_end: 999, ..LazyHead::default() }, b"Host", "he_gt_len");
     }
 }
