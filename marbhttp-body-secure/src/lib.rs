@@ -478,6 +478,18 @@ impl SecureChunkedDecoder {
     #[inline(always)]
     pub fn last_advance(&self) -> usize { self.advance }
 
+    #[inline(always)]
+    fn save_trailer_incomplete(&mut self, tstart: usize, p: usize, count: usize) -> SecureBodyError {
+        self.trailer_cursor = p - tstart;
+        self.trailer_count = count;
+        self.advance = tstart;
+        self.read += tstart as u64;
+        if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
+            return SecureBodyError::OverheadTooLarge;
+        }
+        SecureBodyError::Incomplete
+    }
+
     #[cold]
     #[inline(never)]
     fn decode_trailers_slow<'a>(&mut self, buf: &'a [u8], tstart: usize) -> Result<Frame<'a>, SecureBodyError> {
@@ -485,14 +497,7 @@ impl SecureChunkedDecoder {
         let mut count = self.trailer_count;
         loop {
             if p >= buf.len() {
-                self.trailer_cursor = p - tstart;
-                self.trailer_count = count;
-                self.advance = tstart;
-                self.read += tstart as u64;
-                if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
-                    return Err(SecureBodyError::OverheadTooLarge);
-                }
-                return Err(SecureBodyError::Incomplete);
+                return Err(self.save_trailer_incomplete(tstart, p, count));
             }
             let b = buf[p];
             if b == b'\r' || b == b'\n' {
@@ -509,16 +514,7 @@ impl SecureChunkedDecoder {
                         }
                         Ok(Frame::End { trailers: &buf[tstart..p] })
                     }
-                    Err(CrlfError::Incomplete) => {
-                        self.trailer_cursor = p - tstart;
-                        self.trailer_count = count;
-                        self.advance = tstart;
-                        self.read += tstart as u64;
-                        if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
-                            return Err(SecureBodyError::OverheadTooLarge);
-                        }
-                        Err(SecureBodyError::Incomplete)
-                    }
+                    Err(CrlfError::Incomplete) => Err(self.save_trailer_incomplete(tstart, p, count)),
                     Err(CrlfError::Invalid) => Err(SecureBodyError::MalformedTrailer),
                 };
             }
@@ -530,16 +526,7 @@ impl SecureChunkedDecoder {
                         return Err(SecureBodyError::OverheadTooLarge);
                     }
                 }
-                None => {
-                    self.trailer_cursor = p - tstart;
-                    self.trailer_count = count;
-                    self.advance = tstart;
-                    self.read += tstart as u64;
-                    if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
-                        return Err(SecureBodyError::OverheadTooLarge);
-                    }
-                    return Err(SecureBodyError::Incomplete);
-                }
+                None => return Err(self.save_trailer_incomplete(tstart, p, count)),
             }
         }
     }
