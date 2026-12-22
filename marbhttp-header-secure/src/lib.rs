@@ -2149,75 +2149,7 @@ mod tests {
     // pass, port split, label loop, separate ambiguous-IP
     // walk). host_valid above is the one-pass form; the two
     // must agree on every input.
-fn ipv4_valid(s: &[u8]) -> bool {
-    let mut parts = 0usize; let mut cur_len = 0usize; let mut cur_val = 0u32;
-    for &b in s.iter().chain(core::iter::once(&b'.')) {
-        if b == b'.' { if cur_len == 0 || cur_val > 255 { return false; } parts += 1; cur_len = 0; cur_val = 0; }
-        else if b.is_ascii_digit() {
-            cur_len += 1;
-            if cur_len > 3 { return false; }
-            cur_val = cur_val * 10 + (b - b'0') as u32;
-        }
-        else { return false; }
-    }
-    parts == 4
-}
-fn ipv6_valid(s: &[u8]) -> bool {
-    // a tokenizer, not split(':'): split cannot tell a
-    // "::" compression from a stray single ':' beside it.
-    // Skipping every empty part whenever a "::" exists
-    // anywhere would let "[::1:]", "[1::2:]", "[:1::]",
-    // and ":1::" pass. Tokenizer rules:
-    // groups are 1-4 hex digits, separated by a single ':'
-    // or by exactly one "::" compression; a bare ':' is
-    // never allowed at the start or end; an embedded IPv4
-    // segment counts as 2 groups and must be last; '%'
-    // (zone ID) is rejected outright (RFC 9110 HTTP Host
-    // does not allow zone IDs). Group total: exactly 8
-    // without compression, fewer than 8 with it ("::"
-    // alone is 0 groups, valid).
-    if s.is_empty() || s.iter().any(|&b| b == b'%') { return false; }
-    if s[0] == b':' && !s.starts_with(b"::") { return false; }
-    // track the previous token: a single ':' is a
-    // separator ONLY after a group. After "::" (after_group
-    // false) a ':' is a third colon and is rejected, so
-    // "[:::1]", "[1:::2]", "[1:2:::3]" are invalid: "::"
-    // is one compression, the third ':' has no group before it.
-    let mut i = 0usize; let mut groups = 0usize; let mut compressed = false; let mut after_group = false;
-    loop {
-        if i >= s.len() { break; }
-        if s[i..].starts_with(b"::") {
-            if compressed { return false; }
-            compressed = true; i += 2; after_group = false;
-            if i >= s.len() { break; }
-            continue;
-        }
-        if s[i] == b':' {
-            // Single separator after a group: consume it and
-            // parse the next group. After "::" (after_group
-            // false) it is a third colon, not a separator.
-            // At the end this is a trailing single ':'
-            // ("1:"), which is invalid; at the start it was
-            // rejected above.
-            if !after_group { return false; }
-            i += 1; after_group = false;
-            if i >= s.len() { return false; }
-            continue;
-        }
-        // One segment: up to the next ':' or the end. A '.'
-        // means IPv4: it must validate and must be last.
-        let mut j = i;
-        while j < s.len() && s[j] != b':' { j += 1; }
-        let seg = &s[i..j];
-        if seg.contains(&b'.') {
-            if !ipv4_valid(seg) || j != s.len() { return false; }
-            groups += 2; break;
-        }
-        if seg.is_empty() || seg.len() > 4 || !seg.iter().all(|b| b.is_ascii_hexdigit()) { return false; }
-        groups += 1; i = j; after_group = true;
-    }
-    if compressed { groups < 8 } else { groups == 8 }
-}
+    // Reuses super::ipv6_valid (and super::ipv4_valid) directly.
 // True when a resolver (inet_aton / WHATWG) would read the
 // host as an IP address, but the host is not canonical
 // dotted-decimal IPv4. A part is a number when it is decimal
@@ -2250,7 +2182,7 @@ fn ref_host_is_ambiguous_ip(host: &[u8]) -> bool {
         }
         i += 1;
     }
-    for j in 0..nparts - 1 { if vals[j] > 255 { return false; } }
+    if vals[..nparts - 1].iter().any(|&v| v > 255) { return false; }
     let last_limit = 256u64.pow((5 - nparts) as u32) - 1;
     if vals[nparts - 1] > last_limit { return false; }
     !(nparts == 4 && all_decimal)
@@ -2322,7 +2254,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
     if let Some(port) = port_part {
         // Single port colon: any second ':' in the port part is
         // a double port, and a non-digit port is malformed.
-        if port.iter().any(|&b| b == b':') || !parse_port(port) { return false; }
+        if port.contains(&b':') || !parse_port(port) { return false; }
     }
     if host_part.is_empty() { return false; }
     // a single trailing dot is a valid FQDN root label
