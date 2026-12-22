@@ -36,9 +36,25 @@ models).
   Precedence is byte order: a chunk-size/extension/
   terminator error beats a trailer error; `BodyTooLarge` at a
   size line beats a trailer error.
-- `validate_trailers(raw, config)`: the shared trailer
-  validator. Per line: colon with non-empty name (else
-  `MalformedTrailer`), line/count limits (else
+- `SecureClDecoder`: zero-copy streaming/pull Content-Length
+  decoder (`new`, `next_frame`, `last_advance`, `remaining`,
+  `total_decoded`, `is_done`). Enforces `max_body` up front and
+  never presents a truncated body as `Frame::End`.
+- `SecureChunkedDecoder`: zero-copy streaming/pull chunked
+  decoder (`new`, `next_frame`, `last_advance`, `total_decoded`,
+  `total_read`, `is_done`), matching `marbhttp-body`'s buffer
+  contract while enforcing all `SecureBodyConfig` invariants
+  incrementally (strict CRLF, 16-digit chunk size overflow,
+  `max_body`, `max_extension`, `max_trailers`,
+  `max_trailer_line`, `overhead_exceeded`, O(N) incremental
+  trailer cursor, and SWAR framing/tchar/control trailer
+  validation).
+- `Frame`: re-exported from `marbhttp-body` (`Data(&[u8])`,
+  `End { trailers: &[u8] }`).
+- `validate_trailers(raw, config)`: the shared SWAR-accelerated
+  trailer validator. Per line: 8-byte SWAR scan for CRLF, colon,
+  and printable ASCII control filtering; colon with non-empty
+  name (else `MalformedTrailer`), line/count limits (else
   `MalformedTrailer`), framing names rejected
   (`TrailerFramingHeader`, checked under exact, `_` -> `-`,
   and `_` -stripping models, BEFORE the underscore rule, so
@@ -59,11 +75,12 @@ models).
 `max_trailer_line` 8192, trailer names capped at 256 bytes
 (mirroring secure head `max_name`). Nothing is unlimited.
 
-## Secure body decoding
+## Eager & Streaming Decoding
 
-Secure body decoding is eager only (`decode_secure_cl` /
-`decode_secure_chunked_with`). Normal lazy body lives in
-`marbhttp-body`.
+Both eager buffered (`decode_secure_cl` /
+`decode_secure_chunked_with`) and zero-copy streaming/pull
+(`SecureClDecoder` / `SecureChunkedDecoder`) APIs are provided
+with identical security verdicts.
 
 ## Tests
 
