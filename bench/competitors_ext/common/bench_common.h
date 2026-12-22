@@ -1,0 +1,195 @@
+#ifndef BENCH_COMMON_H
+#define BENCH_COMMON_H
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define BENCH_WARMUP_NS (30ULL * 1000000ULL)
+#define BENCH_ROUND_NS  (60ULL * 1000000ULL)
+#define BENCH_ROUNDS    5
+#define BENCH_BATCH     64
+#define BENCH_MAX_PAYLOADS 32
+#define BENCH_POST_PAD  64
+
+typedef struct {
+    char kind[16];
+    char name[64];
+    char filename[128];
+    unsigned char *buf;
+    size_t wire_bytes;
+    size_t expected_count;
+} BenchPayload;
+
+typedef size_t (*bench_fn_t)(void *ctx);
+
+static inline uint64_t bench_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline int bench_cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static inline void bench_print_header(void) {
+    printf("kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus\n");
+}
+
+static inline void bench_emit_skipped(
+    const char *kind,
+    const char *payload,
+    const char *parser,
+    size_t wire_bytes,
+    const char *reason
+) {
+    printf("%s\t%s\t%s\t%zu\t0.000\t0.0000\t0.0000\tskipped:%s\n",
+           kind, payload, parser, wire_bytes, reason);
+}
+
+static inline void bench_run_timing(
+    const char *kind,
+    const char *payload,
+    const char *parser,
+    size_t wire_bytes,
+    bench_fn_t fn,
+    void *ctx
+) {
+    volatile size_t sink = 0;
+
+    uint64_t warm_start = bench_now_ns();
+    while (bench_now_ns() - warm_start < BENCH_WARMUP_NS) {
+        sink += fn(ctx);
+    }
+
+    double samples[BENCH_ROUNDS];
+    for (int r = 0; r < BENCH_ROUNDS; r++) {
+        uint64_t iters = 0;
+        size_t acc = 0;
+        uint64_t start = bench_now_ns();
+        while (bench_now_ns() - start < BENCH_ROUND_NS) {
+            for (int b = 0; b < BENCH_BATCH; b++) {
+                acc += fn(ctx);
+            }
+            iters += BENCH_BATCH;
+        }
+        sink += acc;
+        uint64_t elapsed_ns = bench_now_ns() - start;
+        samples[r] = (double)elapsed_ns / (double)iters;
+    }
+    (void)sink;
+
+    qsort(samples, BENCH_ROUNDS, sizeof(double), bench_cmp_double);
+    double ns = samples[BENCH_ROUNDS / 2];
+    double m_req_s = 1e3 / ns;
+    double gib_s = ((double)wire_bytes) / (ns * 1e-9) / (1024.0 * 1024.0 * 1024.0);
+
+    printf("%s\t%s\t%s\t%zu\t%.3f\t%.4f\t%.4f\tok\n",
+           kind, payload, parser, wire_bytes, ns, m_req_s, gib_s);
+}
+
+static inline int bench_load_manifest(
+    const char *payload_dir,
+    BenchPayload *out,
+    size_t max_out,
+    size_t *out_count
+) {
+    char manifest_path[1024];
+    int n = snprintf(manifest_path, sizeof(manifest_path), "%s/manifest.tsv", payload_dir);
+    if (n <= 0 || (size_t)n >= sizeof(manifest_path)) {
+        fprintf(stderr, "error: payload_dir path too long\n");
+        return -1;
+    }
+
+    FILE *fp = fopen(manifest_path, "r");
+    if (!fp) {
+        fprintf(stderr, "error: failed to open %s\n", manifest_path);
+        return -1;
+    }
+
+    char line[1024];
+    size_t count = 0;
+    int first = 1;
+    while (fgets(line, sizeof(line), fp)) {
+        if (first) {
+            first = 0;
+            continue;
+        }
+        if (line[0] == '\n' || line[0] == '\0') {
+            continue;
+        }
+        if (count >= max_out) {
+            fprintf(stderr, "error: manifest exceeds %zu payloads\n", max_out);
+            fclose(fp);
+            return -1;
+        }
+
+        BenchPayload *p = &out[count];
+        memset(p, 0, sizeof(*p));
+        unsigned long wb = 0;
+        unsigned long ec = 0;
+        if (sscanf(line, "%15[^\t]\t%63[^\t]\t%127[^\t]\t%lu\t%lu",
+                   p->kind, p->name, p->filename, &wb, &ec) != 5) {
+            fprintf(stderr, "error: malformed manifest line: %s", line);
+            fclose(fp);
+            return -1;
+        }
+        p->wire_bytes = (size_t)wb;
+        p->expected_count = (size_t)ec;
+
+        char file_path[1200];
+        int fn = snprintf(file_path, sizeof(file_path), "%s/%s", payload_dir, p->filename);
+        if (fn <= 0 || (size_t)fn >= sizeof(file_path)) {
+            fprintf(stderr, "error: payload file path too long\n");
+            fclose(fp);
+            return -1;
+        }
+
+        FILE *bfp = fopen(file_path, "rb");
+        if (!bfp) {
+            fprintf(stderr, "error: failed to open payload file %s\n", file_path);
+            fclose(fp);
+            return -1;
+        }
+
+        p->buf = (unsigned char *)calloc(p->wire_bytes + BENCH_POST_PAD, 1);
+        if (!p->buf) {
+            fprintf(stderr, "error: out of memory allocating payload %s\n", p->name);
+            fclose(bfp);
+            fclose(fp);
+            return -1;
+        }
+
+        size_t got = fread(p->buf, 1, p->wire_bytes, bfp);
+        fclose(bfp);
+        if (got != p->wire_bytes) {
+            fprintf(stderr, "error: payload %s size mismatch (read %zu, expected %zu)\n",
+                    p->name, got, p->wire_bytes);
+            fclose(fp);
+            return -1;
+        }
+        count++;
+    }
+
+    fclose(fp);
+    *out_count = count;
+    return 0;
+}
+
+static inline void bench_free_payloads(BenchPayload *payloads, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        free(payloads[i].buf);
+        payloads[i].buf = NULL;
+    }
+}
+
+#endif /* BENCH_COMMON_H */
