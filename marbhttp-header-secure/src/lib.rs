@@ -287,6 +287,14 @@ pub struct SecureOutcome { pub consumed: usize, pub method: Span, pub path: Span
 /// parses and validates, `Partial` when more bytes are needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureStatus { Complete(SecureOutcome), Partial }
+/// The `Complete` payload of `parse_response_secure`: consumed head
+/// length, status-line metadata, header count, and framing metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecureResponseOutcome { pub consumed: usize, pub version: u8, pub code: u16, pub reason: Span, pub header_count: usize, pub content_length: Option<u64>, pub is_chunked: bool, pub upgrade: Option<Span>, pub h2c_upgrade: bool }
+/// The result of `parse_response_secure`: `Complete` when the head
+/// parses and validates, `Partial` when more bytes are needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecureResponseStatus { Complete(SecureResponseOutcome), Partial }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SecureKind { Request, Response }
 /// Case-insensitive ASCII byte equality.
@@ -1388,10 +1396,13 @@ fn tchar_name_valid(name: &[u8]) -> bool {
 }
 
 impl FramingState {
-    /// A state for a request head (the parse-time driver only
-    /// parses requests; responses go through the validator).
+    /// A state for a request head, used by the fused request parser.
     #[inline]
     pub fn new(config: &SecureConfig) -> FramingState { FramingState::with_kind(SecureKind::Request, config) }
+
+    /// A state for a response head, used by the fused response parser.
+    #[inline]
+    pub fn new_response(config: &SecureConfig) -> FramingState { FramingState::with_kind(SecureKind::Response, config) }
 
     #[inline(always)]
     fn with_kind(kind: SecureKind, config: &SecureConfig) -> FramingState {
@@ -1881,23 +1892,27 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
     }
     framing.finish_with_method_bytes(buf, method_bytes, path, version, status)
 }
-/// Separate response validator, kept as a helper pending a
-/// response parser, NOT as a mode: official modes are exactly
-/// Lazy, Normal, and Secure. It does NOT require Host, and it
-/// does not do absolute-form matching, because Host is a request
-/// header and is meaningless for a response. It still checks
-/// Content-Length / Transfer-Encoding framing, duplicates, TE
-/// chunked, and underscore names, with the same config.
-/// Response validator: caller MUST pass the actual response
-/// version and status from its own response-line parser (there
-/// is no full span response parser yet, see SECURITY.md roadmap).
-/// version is NOT defaulted to 1: a HTTP/1.0 response with TE
-/// must be rejected. status is Option: if None, the 1xx/204/304
-/// body check is skipped and documented as caller responsibility,
-/// it is not silently assumed to be 200.
+/// Fail-closed response header validator over already-parsed spans.
+/// Always enforces full OWS trimming, value control-byte checks,
+/// RFC 9110 tchar header-name validation, strict CRLF checks (per
+/// `config.strict_crlf`), and all response framing rules. It does NOT
+/// require Host and does no absolute-form matching, because Host is a
+/// request header. Caller MUST pass the actual response `version` (0 for
+/// HTTP/1.0, 1 for HTTP/1.1 — HTTP/1.0 with Transfer-Encoding is
+/// rejected) and `status`: if `None`, the 1xx/204/304 body check is
+/// skipped and remains caller responsibility.
 #[inline]
 pub fn validate_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
     validate_headers_loop::<false>(buf, headers, config, SecureKind::Response, None, version, None, status)
+}
+/// Response validation over header spans already syntax-validated by
+/// `marbhttp-header`'s parser in the same call (skips redundant OWS
+/// trimming, value control-byte, tchar, and CRLF re-checks while
+/// enforcing all response framing rules). Prefer `validate_response_headers`
+/// for any caller-supplied or untrusted spans.
+#[inline]
+pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+    validate_headers_loop::<true>(buf, headers, config, SecureKind::Response, None, version, None, status)
 }
 /// Request validation over already-parsed header spans. `trusted`
 /// must be true ONLY when the headers come directly from
@@ -3277,5 +3292,90 @@ fn ref_host_valid(value: &[u8]) -> bool {
         assert_eq!(h256_port.len(), 256);
         assert!(!host_valid(&h256_port));
         assert!(!ref_host_valid(&h256_port));
+    }
+
+    #[test]
+    fn framing_state_new_response_and_preparsed_response_headers() {
+        let c = cfg();
+        // Helper producing OWS-trimmed header spans as marbhttp-header's parser does.
+        fn split_trimmed(buf: &[u8]) -> Vec<Header> {
+            split(buf)
+                .into_iter()
+                .map(|h| {
+                    let (off, len) = trim_span(buf, h.value.off as usize, h.value.len as usize);
+                    Header {
+                        name: h.name,
+                        value: Span { off: off as u32, len: len as u32 },
+                    }
+                })
+                .collect()
+        }
+
+        // Valid response without Host succeeds in both FramingState::new_response and validate_preparsed_response_headers.
+        let ok_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n";
+        let hs = split_trimmed(ok_cl);
+        let meta_strict = validate_response_headers(ok_cl, &hs, &c, 1, Some(200)).unwrap();
+        let meta_pre = validate_preparsed_response_headers(ok_cl, &hs, &c, 1, Some(200)).unwrap();
+        assert_eq!(meta_strict, meta_pre);
+        assert_eq!(meta_pre.content_length, Some(42));
+        assert!(!meta_pre.is_chunked);
+        assert_eq!(meta_pre.host, None);
+        assert!(meta_pre.upgrade.is_some());
+        assert!(meta_pre.h2c_upgrade);
+
+        let mut fs = FramingState::new_response(&c);
+        for &h in &hs {
+            fs.header(ok_cl, h.name, h.value, 1, true);
+        }
+        let meta_fs = fs.finish(ok_cl, None, None, 1, Some(200)).unwrap();
+        assert_eq!(meta_fs, meta_pre);
+
+        // Response with duplicate Host is ignored (Host is a request header).
+        let dup_host = b"HTTP/1.1 200 OK\r\nHost: a.com\r\nHost: b.com\r\nContent-Length: 1\r\n\r\n";
+        let hs_dh = split_trimmed(dup_host);
+        assert!(validate_preparsed_response_headers(dup_host, &hs_dh, &c, 1, Some(200)).is_ok());
+        let mut fs_dh = FramingState::new_response(&c);
+        for &h in &hs_dh {
+            fs_dh.header(dup_host, h.name, h.value, 1, true);
+        }
+        assert_eq!(fs_dh.finish(dup_host, None, None, 1, Some(200)).unwrap().content_length, Some(1));
+
+        // Security rejections match across validate_response_headers, validate_preparsed_response_headers, and FramingState::new_response.
+        let err_cases = [
+            (&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n"[..], 1u8, Some(200u16), c, SecureError::DuplicateContentLength),
+            (&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"[..], 1, Some(200), c, SecureError::DuplicateTransferEncoding),
+            (&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"[..], 1, Some(200), c, SecureError::ContentLengthAndTransferEncoding),
+            (&b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..], 0, Some(200), c, SecureError::MalformedTransferEncoding),
+            (&b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n"[..], 1, Some(100), c, SecureError::UnexpectedBody),
+            (&b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..], 1, Some(204), c, SecureError::UnexpectedBody),
+            (&b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"[..], 1, Some(304), c, SecureError::UnexpectedBody),
+            (&b"HTTP/1.1 200 OK\r\nContent_Length: 5\r\n\r\n"[..], 1, Some(200), c.with_strict_no_underscores(false), SecureError::UnderscoreInHeaderName),
+            (&b"HTTP/1.1 200 OK\r\nConnection: content-length\r\n\r\n"[..], 1, Some(200), c, SecureError::ConnectionListsFramingHeader),
+        ];
+        for (buf, ver, status, config, expected) in err_cases {
+            let hs = split_trimmed(buf);
+            assert_eq!(validate_response_headers(buf, &hs, &config, ver, status), Err(expected));
+            assert_eq!(validate_preparsed_response_headers(buf, &hs, &config, ver, status), Err(expected));
+            let mut fs = FramingState::new_response(&config);
+            for &h in &hs {
+                fs.header(buf, h.name, h.value, ver, true);
+            }
+            assert_eq!(fs.finish(buf, None, None, ver, status), Err(expected));
+        }
+
+        // Verify SecureResponseOutcome and SecureResponseStatus derives.
+        let outcome = SecureResponseOutcome {
+            consumed: ok_cl.len(),
+            version: 1,
+            code: 200,
+            reason: Span { off: 13, len: 2 },
+            header_count: hs.len(),
+            content_length: meta_pre.content_length,
+            is_chunked: meta_pre.is_chunked,
+            upgrade: meta_pre.upgrade,
+            h2c_upgrade: meta_pre.h2c_upgrade,
+        };
+        assert_eq!(SecureResponseStatus::Complete(outcome), SecureResponseStatus::Complete(outcome));
+        assert_ne!(SecureResponseStatus::Complete(outcome), SecureResponseStatus::Partial);
     }
 }

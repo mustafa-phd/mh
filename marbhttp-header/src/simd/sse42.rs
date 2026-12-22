@@ -127,6 +127,19 @@ unsafe fn parse_request_sse42_accum<const N: usize, const FUSED: bool>(buf: &[u8
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
 pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+    unsafe { parse_response_sse42_accum::<N, false>(buf, out, None) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+pub(crate) unsafe fn parse_response_sse42_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    unsafe { parse_response_sse42_accum::<N, true>(buf, out, Some(accum)) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+#[inline]
+unsafe fn parse_response_sse42_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
     debug_assert!(total <= MAX_TOTAL);
     let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
@@ -137,9 +150,9 @@ pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut 
         }
     };
     let res = if total < 32 {
-        swar_parse_headers_into_const::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
+        swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
     } else {
-        unsafe { sse42_parse_headers_into::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) }
+        unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
     };
     match res {
         Ok((end, count)) => {

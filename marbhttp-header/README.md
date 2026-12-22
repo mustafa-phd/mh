@@ -4,23 +4,24 @@ A Rust HTTP/1.x parser.
 
 ## Scope: HEAD parser only, by design
 
-`parse_request` / `parse_request_secure` return the consumed HEAD
-length only. Body bytes after the consumed head are untouched by
-the parser: it does not read, decode, or validate them. Secure
-returns `content_length` / `is_chunked` metadata so the caller
-can frame the body, but framing the body is the caller's job,
-done by the companion crates below. The ONLY exception is the
-strict API's `parse_chunk_size`: it parses ONE chunk-size line
-(up to 16 hex digits, extensions after
-`;` skipped, not validated, no trailer handling).
+`parse_request` / `parse_request_secure` and `parse_response` /
+`parse_response_secure` return the consumed HEAD length only. Body bytes
+after the consumed head are untouched by the parser: it does not read,
+decode, or validate them. Secure returns `content_length` / `is_chunked`
+metadata so the caller can frame the body, but framing the body is the
+caller's job, done by the companion crates below. The ONLY exception is
+the strict API's `parse_chunk_size`: it parses ONE chunk-size line (up
+to 16 hex digits, extensions after `;` skipped, not validated, no
+trailer handling).
 
 ## Companion crates (workspace `marbhttp`)
 
 - `marbhttp-header-secure`: standalone secure HEAD library (zero
   dependencies). The secure implementation lives ONLY there;
   `marbhttp_header::span` re-exports its API (`parse_request_secure`,
-  `SecureConfig`, `SecureOutcome`, `SecureError`,
-  `SecureStatus`) so existing callers do not break. The
+  `parse_response_secure`, `SecureConfig`, `SecureOutcome`,
+  `SecureResponseOutcome`, `SecureError`, `SecureStatus`,
+  `SecureResponseStatus`) so existing callers do not break. The
   secure error's `Parse` variant holds
   `marbhttp_header_secure::ParseError`.
 - `marbhttp-body`: body decoder for marbhttp-header ONLY
@@ -29,7 +30,9 @@ strict API's `parse_chunk_size`: it parses ONE chunk-size line
   never re-parses headers.
 - `marbhttp-body-secure`: secure body decoder for marbhttp-header
   ONLY (Secure analogue): CL + chunked + trailer validation
-  from a `SecureOutcome`, trailers carrying
+  from a `SecureOutcome` (requests, via `framing_from_secure_outcome`)
+  or `SecureResponseOutcome` (responses, via
+  `framing_from_secure_response_outcome`), with trailers carrying
   Content-Length / Transfer-Encoding / Host rejected.
 
 Two APIs live in this crate, and they are NOT the same parser:
@@ -38,13 +41,16 @@ Two APIs live in this crate, and they are NOT the same parser:
    `marbhttp_header::ParserConfig`, `marbhttp_header::parse_headers`, `marbhttp_header::parse_chunk_size`.
    Stable types, errors, and Partial semantics. Use it as `use marbhttp_header::{Request, EMPTY_HEADER, Status};`.
 
-2. Span API: `marbhttp_header::span::parse_request(buf, &mut Request)`.
-   This is the Normal-mode full-parse API (see Modes below).
+2. Span API: `marbhttp_header::span::parse_request(buf, &mut Request)` and
+   `marbhttp_header::span::parse_response(buf, &mut Response)` (plus
+   `parse_request_secure` / `parse_response_secure` for untrusted input).
+   This is the Normal/Secure full-parse API (see Modes below).
    It returns offsets,
    not &str/&[u8] pairs: `Span { off: u32, len: u32 }`, 8 bytes per span,
    16 bytes per header, instead of 32 bytes per strict `Header`. Slices are
    obtained with `req.method_slice(buf)`, `req.path_slice(buf)`,
-   `req.header_slice(buf, i)`.
+   `req.header_slice(buf, i)`, and `resp.reason_slice(buf)`,
+   `resp.header_slice(buf, i)` (for `ResponseN<N>`).
 
 ## Difference: strict vs span, in one table
 
@@ -85,20 +91,22 @@ secure mode.
   (duplicates, CL/TE, Host, target, known-method whitelist,
   strict CRLF) — that is Secure only, or Normal would cost
   what Secure costs.
-- **SECURE = `span::parse_request_secure`, framing on Normal.**
-  Known methods only (unknown method is `UnknownMethod`),
+- **SECURE = `span::parse_request_secure` / `span::parse_response_secure`, framing on Normal.**
+  Known methods only (requests; unknown method is `UnknownMethod`),
   duplicates, CL+TE, malformed CL/TE, TE chunked-only, TE in
-  HTTP/1.0 rejected, CL/TE for 1xx/204/304/CONNECT, Host RFC
-  3986 with real IPv6 validation, Host required for HTTP/1.1,
-  absolute/CONNECT authority == Host (absolute-form with the
-  scheme default port stripped; CONNECT literal), target forms, tchar-minus-
-  underscore, strict CRLF, leading empty lines capped at 1
-  by default, header cap (`Request`, 48 by default;
-  `RequestN<N>` for other capacities) mapped to `TooLarge`. Secure is
-  slower because it adds framing validation to the parse.
-  Framing always runs. The only secure request entry is
-  `parse_request_secure`. The response validator
-  (`validate_response_headers`) is a helper, not a mode.
+  HTTP/1.0 rejected, CL/TE for 1xx/204/304/CONNECT rejected with
+  `UnexpectedBody`, Host RFC 3986 with real IPv6 validation, Host
+  required for HTTP/1.1 requests only, absolute/CONNECT authority ==
+  Host (absolute-form with the scheme default port stripped; CONNECT
+  literal), target forms, tchar-minus-underscore, strict CRLF, leading
+  empty lines capped at 1 by default, header cap (`Request` /
+  `Response`, 48 by default; `RequestN<N>` / `ResponseN<N>` for other
+  capacities) mapped to `TooLarge`. Secure is slower because it adds
+  framing validation to the parse. Framing always runs in a single
+  fused pass. For standalone validation of already-parsed response
+  headers, `validate_response_headers` (untrusted spans) and
+  `validate_preparsed_response_headers` (spans freshly produced by
+  `parse_response`) are also available.
   Never use raw `get_header` for security decisions:
   it returns the first occurrence and mixes absent with
   malformed, so a second Content-Length would be missed.
@@ -204,9 +212,43 @@ Read `SECURITY.md` for the full threat model. Short version:
   The max_head limit is on header consumed length `n`,
   not on `buf.len()`, so a 2 MiB body with 500-byte
   headers passes.
-- `marbhttp_header::span::parse_request` alone is syntax-validated
-  but NOT a framing decision: use it for trusted hot paths,
-  or as the first stage of `parse_request_secure`.
+- `marbhttp_header::span::parse_response_secure` (and
+  `parse_response_secure_default`): single-pass fused secure response
+  parsing into `Response` / `ResponseN<N>`. Enforces `max_head`,
+  `max_headers`, `max_leading_empty_lines`, `strict_crlf`, duplicate
+  CL/TE, CL+TE, HTTP/1.0 TE rejection, underscore rules, and RFC 9112
+  §6.3 status checks (`1xx`, `204`, `304` with `Content-Length` or
+  `Transfer-Encoding` return `SecureError::UnexpectedBody`), resetting
+  `ResponseN<N>` on any error. Pass `&SecureResponseOutcome` directly
+  to `marbhttp_body_secure::framing_from_secure_response_outcome` to
+  determine body framing (`1xx`/`204`/`304` -> `NoBody`, else `Chunked`,
+  `ContentLength`, or `CloseDelimited`). Note that responses to `HEAD`
+  requests and `2xx` responses to `CONNECT` requests also have no
+  message body per RFC 9112 §6.3; because the response head alone does
+  not carry the request method, callers must handle those cases.
+
+  ```rust
+  use marbhttp_header::span::{
+      parse_response_secure_default, Response, SecureResponseStatus,
+  };
+
+  let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+  let mut resp = Response::default();
+  match parse_response_secure_default(raw, &mut resp)? {
+      SecureResponseStatus::Complete(outcome) => {
+          assert_eq!(outcome.code, 200);
+          assert_eq!(outcome.content_length, Some(5));
+          assert_eq!(resp.reason_slice(raw), b"OK");
+          // Pass `&outcome` to `marbhttp_body_secure::framing_from_secure_response_outcome(&outcome)`
+          // (remembering that HEAD and 2xx CONNECT responses never carry a body).
+      }
+      SecureResponseStatus::Partial => { /* read more bytes */ }
+  }
+  ```
+- `marbhttp_header::span::parse_request` and `span::parse_response` alone
+  are syntax-validated but NOT framing decisions: use them for trusted
+  hot paths, or pair with `parse_request_secure` / `parse_response_secure`
+  for untrusted input.
 - Strict (`marbhttp_header::Request`/`Response`) is kept for
   strict parsing, with full token/URI/value
   tables and all `ParserConfig` options OFF by default.

@@ -65,6 +65,19 @@ unsafe fn parse_request_neon_accum<const N: usize>(buf: &[u8], out: &mut Request
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn parse_response_neon<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+    unsafe { parse_response_neon_accum(buf, out, None) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn parse_response_neon_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    unsafe { parse_response_neon_accum(buf, out, Some(accum)) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn parse_response_neon_accum<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
     if total > MAX_TOTAL {
         crate::span::reset_response(out);
@@ -78,9 +91,9 @@ pub(crate) unsafe fn parse_response_neon<const N: usize>(buf: &[u8], out: &mut R
         }
     };
     let res = if total < 64 {
-        crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
+        crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
     } else {
-        unsafe { neon_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) }
+        unsafe { neon_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
     };
     match res {
         Ok((end, count)) => {

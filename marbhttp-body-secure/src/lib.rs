@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 pub use marbhttp_body::{Frame, Step};
 use marbhttp_body::{BodyError, CrlfError, consume_crlf, decode_chunked_driver, overhead_exceeded, parse_chunk_size_line};
-use marbhttp_header_secure::{NameKind, SecureOutcome, Span, TE_TOKEN_CHARS, classify_name, normalized_eq_security, stripped_eq_security, value_control_free};
+use marbhttp_header_secure::{NameKind, SecureOutcome, SecureResponseOutcome, Span, TE_TOKEN_CHARS, classify_name, normalized_eq_security, stripped_eq_security, value_control_free};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureBodyError { Incomplete, BodyTooLarge, MalformedChunkSize, ChunkSizeOverflow, MalformedChunkExtension, MissingChunkTerminator, MalformedTrailer, TrailerFramingHeader, TrailerUnderscore, TrailerMalformedName, TrailerMalformedValue, FramingConflict, MalformedContentLength, OverheadTooLarge }
 impl core::fmt::Display for SecureBodyError {
@@ -144,6 +144,15 @@ pub fn framing_from_secure_response(content_length: Option<u64>, is_chunked: boo
     if is_chunked { if content_length.is_some() { return Err(SecureBodyError::FramingConflict); } return Ok(SecureFraming::Chunked); }
     if let Some(n) = content_length { return Ok(SecureFraming::ContentLength(n)); }
     Ok(SecureFraming::CloseDelimited)
+}
+/// Response framing decided directly from a [`SecureResponseOutcome`],
+/// enforcing RFC 9112 section 6.3 status precedence (`1xx`, `204`, and
+/// `304` yield `SecureFraming::NoBody`; otherwise `Chunked`,
+/// `ContentLength`, or `CloseDelimited`). Matches
+/// [`framing_from_secure_response`].
+#[inline]
+pub fn framing_from_secure_response_outcome(o: &SecureResponseOutcome) -> Result<SecureFraming, SecureBodyError> {
+    framing_from_secure_response(o.content_length, o.is_chunked, o.code)
 }
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
@@ -1317,5 +1326,53 @@ mod tests {
             step_bytewise(b"5\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n", small).unwrap_err(),
             SecureBodyError::BodyTooLarge
         );
+    }
+
+    #[test]
+    fn framing_from_secure_response_outcome_matches_framing_from_secure_response() {
+        let statuses = [100u16, 101, 103, 199, 200, 201, 204, 206, 301, 304, 400, 404, 500];
+        let cl_opts = [None, Some(0), Some(42)];
+        let chunked_opts = [false, true];
+        for status in statuses {
+            for cl in cl_opts {
+                for is_chunked in chunked_opts {
+                    let outcome = SecureResponseOutcome {
+                        consumed: 32,
+                        version: 1,
+                        code: status,
+                        reason: Span { off: 13, len: 2 },
+                        header_count: 1,
+                        content_length: cl,
+                        is_chunked,
+                        upgrade: None,
+                        h2c_upgrade: false,
+                    };
+                    assert_eq!(
+                        framing_from_secure_response_outcome(&outcome),
+                        framing_from_secure_response(cl, is_chunked, status),
+                        "status={status} cl={cl:?} chunked={is_chunked}"
+                    );
+                }
+            }
+        }
+        // Spot-check explicit RFC 9112 §6.3 precedence cases.
+        let mk = |code, content_length, is_chunked| SecureResponseOutcome {
+            consumed: 32,
+            version: 1,
+            code,
+            reason: Span { off: 13, len: 2 },
+            header_count: 1,
+            content_length,
+            is_chunked,
+            upgrade: None,
+            h2c_upgrade: false,
+        };
+        assert_eq!(framing_from_secure_response_outcome(&mk(100, Some(10), false)), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_outcome(&mk(204, None, true)), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_outcome(&mk(304, Some(10), true)), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_outcome(&mk(200, None, true)), Ok(SecureFraming::Chunked));
+        assert_eq!(framing_from_secure_response_outcome(&mk(200, Some(128), false)), Ok(SecureFraming::ContentLength(128)));
+        assert_eq!(framing_from_secure_response_outcome(&mk(200, None, false)), Ok(SecureFraming::CloseDelimited));
+        assert_eq!(framing_from_secure_response_outcome(&mk(200, Some(10), true)), Err(SecureBodyError::FramingConflict));
     }
 }

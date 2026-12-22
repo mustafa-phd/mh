@@ -9,9 +9,16 @@
 //! (marbhttp-header-secure's), so parser output feeds the
 //! state directly, with no conversion or copy.
 #![allow(missing_docs)]
-use super::{count_leading_empty_lines, parse_request_internal_fused, parse_request_internal_resume, reset_request, Error, Header, RequestN, ParseCursor};
+use super::{
+    count_leading_empty_lines, parse_request_internal_fused, parse_request_internal_resume,
+    parse_response_internal_fused, reset_request, reset_response, Error, Header, ParseCursor,
+    RequestN, ResponseN,
+};
 use super::FramingState;
-use super::{SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureStatus};
+use super::{
+    SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome,
+    SecureResponseStatus, SecureStatus,
+};
 fn map_parse_err(e: Error) -> marbhttp_header_secure::ParseError { match e { Error::Incomplete => marbhttp_header_secure::ParseError::Incomplete, Error::Invalid => marbhttp_header_secure::ParseError::Invalid, Error::TooManyHeaders => marbhttp_header_secure::ParseError::TooManyHeaders } }
 /// Primary span API for untrusted input: span parse + framing
 /// validation, in one call, returning metadata so the caller never
@@ -183,6 +190,99 @@ pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut
     let cfg = SecureConfig { max_headers: N, ..Default::default() };
     parse_request_secure_resume(buf, out, cursor, &cfg)
 }
+/// Primary span API for untrusted HTTP/1.x response heads: span parse +
+/// response framing validation in a single pass, returning metadata so the
+/// caller never re-parses Content-Length or re-searches headers.
+///
+/// Enforces `config.max_head` (on the consumed head length, not `buf.len()`),
+/// `config.max_headers` (plus `ResponseN<N>` capacity overflow mapped to
+/// `SecureError::TooLarge`), `config.max_leading_empty_lines`, and
+/// `config.strict_crlf` on leading empty lines, the status line, header lines,
+/// and the terminating blank line. On any `Err`, `out` is reset to default.
+///
+/// Enforces RFC 9112 §6.3 `1xx`, `204`, and `304` body-disallowed checks
+/// (rejecting `Content-Length` or `Transfer-Encoding` with
+/// `SecureError::UnexpectedBody`), and rejects `Transfer-Encoding` on
+/// HTTP/1.0 responses. Responses to `HEAD` requests and `2xx` responses to
+/// `CONNECT` requests also carry no message body per RFC 9112 §6.3, which
+/// cannot be inferred from the response head alone and remains the caller's
+/// responsibility.
+pub fn parse_response_secure<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let r = parse_response_secure_inner(buf, out, config);
+    if r.is_err() { reset_response(out); }
+    r
+}
+#[inline(always)]
+fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: &FramingState) -> Result<SecureResponseStatus, SecureError> {
+    if n > max_head { return Err(SecureError::TooLarge); }
+    if out.count > config.max_headers { return Err(SecureError::TooLarge); }
+    if config.strict_crlf {
+        // Leading empty lines before "HTTP/1.".
+        if buf[0] == b'\r' || buf[0] == b'\n' {
+            let mut i = 0usize;
+            while i < n && (buf[i] == b'\r' || buf[i] == b'\n') {
+                if buf[i] == b'\n' || i + 1 >= n || buf[i + 1] != b'\n' {
+                    return Err(SecureError::BareLineEnding);
+                }
+                i += 2;
+            }
+        }
+        // Status-line terminator: `parse_response_line` always places
+        // `reason.off + reason.len` at the exact byte index of the `\r` or `\n`
+        // ending the status line (whether a reason phrase or space is present).
+        let status_eol = out.reason.off as usize + out.reason.len as usize;
+        if status_eol + 1 >= n || buf[status_eol] != b'\r' || buf[status_eol + 1] != b'\n' {
+            return Err(SecureError::BareLineEnding);
+        }
+        // Header lines: recorded during the fused parse pass.
+        if !framing.crlf_ok() { return Err(SecureError::BareLineEnding); }
+        // Blank line: last two consumed head bytes must be CRLF.
+        if n < 2 || buf[n - 2] != b'\r' || buf[n - 1] != b'\n' {
+            return Err(SecureError::BareLineEnding);
+        }
+    }
+    let meta = framing.finish(buf, None, None, out.version, Some(out.code))?;
+    Ok(SecureResponseStatus::Complete(SecureResponseOutcome {
+        consumed: n,
+        version: out.version,
+        code: out.code,
+        reason: out.reason,
+        header_count: out.count,
+        content_length: meta.content_length,
+        is_chunked: meta.is_chunked,
+        upgrade: meta.upgrade,
+        h2c_upgrade: meta.h2c_upgrade,
+    }))
+}
+#[inline(always)]
+fn parse_response_secure_inner<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines {
+        return Err(SecureError::TooManyLeadingEmptyLines);
+    }
+    let max_head = config.max_head.min(crate::simd::MAX_TOTAL);
+    let prefix_len = if buf.len() > max_head { (max_head + 1).min(crate::simd::MAX_TOTAL) } else { buf.len() };
+    let prefix = &buf[..prefix_len];
+    let mut framing = FramingState::new_response(config);
+    let err = match parse_response_internal_fused(prefix, out, &mut framing) {
+        Ok(n) => return secure_complete_response(buf, out, n, config, max_head, &framing),
+        Err(e) => e,
+    };
+    match err {
+        Error::Incomplete => {
+            if buf.len() > max_head { return Err(SecureError::TooLarge); }
+            Ok(SecureResponseStatus::Partial)
+        }
+        Error::TooManyHeaders => Err(SecureError::TooLarge),
+        e => Err(SecureError::Parse(map_parse_err(e))),
+    }
+}
+/// Convenience wrapper with the secure defaults for HTTP/1.x response heads.
+/// The header limit scales with the response's capacity: `ResponseN<128>`
+/// allows 128 headers, while the default `Response` allows 48.
+pub fn parse_response_secure_default<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<SecureResponseStatus, SecureError> {
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_response_secure(buf, out, &cfg)
+}
 /// Response validator facade over `marbhttp_header_secure::validate_response_headers`:
 /// the header types are the secure crate's own, so the first `count` entries of
 /// `headers` are validated in place by the single secure implementation.
@@ -195,4 +295,13 @@ pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut
 pub fn validate_response_headers(buf: &[u8], headers: &[Header], count: usize, config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
     if count > headers.len() { return Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)); }
     marbhttp_header_secure::validate_response_headers(buf, &headers[..count], config, version, status)
+}
+/// Response validator facade over `marbhttp_header_secure::validate_preparsed_response_headers`:
+/// skips redundant OWS trimming, value control-byte, tchar, and CRLF re-checks
+/// while enforcing all response framing rules. Callers MUST only pass spans
+/// produced directly by `marbhttp-header`'s syntax parser in the same call;
+/// prefer [`validate_response_headers`] for any caller-supplied or untrusted spans.
+pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], count: usize, config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+    if count > headers.len() { return Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)); }
+    marbhttp_header_secure::validate_preparsed_response_headers(buf, &headers[..count], config, version, status)
 }
