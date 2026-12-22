@@ -1,0 +1,10 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+httparse = "1.10.1"
+marbhttp-header = { path = "../marbhttp-header" }
+marbhttp-body = { path = "../marbhttp-body" }
+marbhttp-body-secure = { path = "../marbhttp-body-secure" }

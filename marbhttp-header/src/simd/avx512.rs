@@ -1,0 +1,181 @@
+//! AVX512 tier: 64-byte blocks, direct mask compares.
+//! Request line also uses AVX512 masks, except short paths,
+//! which skip vector setup entirely (scalar scan, first 16B).
+#![allow(missing_docs)]
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+use crate::span::{Span, Header, RequestN, Error, ParseCursor};
+use crate::simd::MAX_TOTAL;
+use crate::simd::swar::swar_parse_headers;
+use marbhttp_header_secure::FramingState;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+pub(crate) unsafe fn parse_request_tight<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { unsafe { parse_request_tight_accum(buf, out, None) } }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+pub(crate) unsafe fn parse_request_tight_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { unsafe { parse_request_tight_accum(buf, out, Some(accum)) } }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn parse_request_tight_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, mut accum: Option<&mut FramingState>) -> Result<usize, Error> {
+    let total = buf.len();
+    crate::span::reset_request(out);
+    if total > MAX_TOTAL { return Err(Error::Invalid); }
+    let (method_span, path_span, version_val, mut pos) = unsafe { parse_request_line_masks(buf) }?;
+    if total < 64 { return swar_parse_headers(buf, pos, method_span, path_span, version_val, out, &mut ParseCursor::default(), 0, false, accum); }
+    let mut count = 0usize;
+    let colon_vec = _mm512_set1_epi8(b':' as i8);
+    let cr_vec = _mm512_set1_epi8(b'\r' as i8);
+    let lf_vec = _mm512_set1_epi8(b'\n' as i8);
+    let le32_vec = _mm512_set1_epi8(32i8);
+    let tab_vec = _mm512_set1_epi8(9i8);
+    let del_vec = _mm512_set1_epi8(127i8);
+    let lo_vec = _mm512_set1_epi8(15i8);
+    let zero_vec = _mm512_setzero_si512();
+    let tchar_a_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
+    let tchar_b_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
+    let mut block_ptr = usize::MAX;
+    let mut block_end = 0usize;
+    let mut colon_mask: u64 = 0;
+    let mut cr_mask: u64 = 0;
+    let mut crlf_mask: u64 = 0;
+    let mut bad_name_mask: u64 = 0;
+    let mut bad_val_mask: u64 = 0;
+    let mut value_only = false;
+    // Last block's bytes, kept in a register: a header that
+    // starts inside a value block reuses it instead of
+    // reloading the block for its colon and name masks.
+    let mut cur_dat = _mm512_setzero_si512();
+    macro_rules! ensure_name {
+        ($p:expr) => {{
+            if !($p < block_end) || value_only {
+                if $p < block_end {
+                    let dat = cur_dat;
+                    colon_mask = _mm512_cmpeq_epu8_mask(dat, colon_vec);
+                    // Shuffle A indexes by dat itself, not by
+                    // lo: vpshufb takes the low nibble and zeroes
+                    // on bit 7, which is exactly A[lo] for bytes
+                    // < 128 and 0 (fail) for high bytes. Saves
+                    // the lo AND per name block; lo_vec stays
+                    // for the hi AND below.
+                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
+                    value_only = false;
+                } else {
+                    if total - $p >= 64 { block_ptr = $p; block_end = $p + 64; } else { block_ptr = total - 64; block_end = total; }
+                    let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(block_ptr) as *const __m512i) };
+                    cur_dat = dat;
+                    colon_mask = _mm512_cmpeq_epu8_mask(dat, colon_vec);
+                    cr_mask = _mm512_cmpeq_epu8_mask(dat, cr_vec);
+                    let lf = _mm512_cmpeq_epu8_mask(dat, lf_vec);
+                    crlf_mask = cr_mask | lf;
+                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
+                    bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
+                    value_only = false;
+                }
+            }
+        }};
+    }
+    macro_rules! ensure_value {
+        ($p:expr) => {{
+            if !($p < block_end) {
+                if total - $p >= 64 { block_ptr = $p; block_end = $p + 64; } else { block_ptr = total - 64; block_end = total; }
+                let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(block_ptr) as *const __m512i) };
+                cur_dat = dat;
+                cr_mask = _mm512_cmpeq_epu8_mask(dat, cr_vec);
+                let lf = _mm512_cmpeq_epu8_mask(dat, lf_vec);
+                crlf_mask = cr_mask | lf;
+                bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
+                value_only = true;
+            }
+        }};
+    }
+    tier_loop!(buf, out, pos, total, count, method_span, path_span, version_val, block_ptr, block_end, colon_mask, cr_mask, crlf_mask, bad_name_mask, bad_val_mask, u64, accum)
+}
+// Small-input entry: AVX512 request line plus the AVX2 header
+// loop. Caller guarantees 32 <= total < 64, so the AVX2 tail
+// loads stay in bounds. Kept separate so parse_request_tight
+// stays byte-identical for the >= 64B path.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2")]
+pub(crate) unsafe fn parse_request_tight_small<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { unsafe { parse_request_tight_small_accum(buf, out, None) } }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2")]
+pub(crate) unsafe fn parse_request_tight_small_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { unsafe { parse_request_tight_small_accum(buf, out, Some(accum)) } }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2")]
+unsafe fn parse_request_tight_small_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+    let total = buf.len();
+    crate::span::reset_request(out);
+    if total > MAX_TOTAL { return Err(Error::Invalid); }
+    let (method_span, path_span, version_val, pos) = unsafe { parse_request_line_masks(buf) }?;
+    unsafe { crate::simd::avx2::avx2_parse_headers(buf, pos, method_span, path_span, version_val, out, accum) }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+pub(crate) unsafe fn parse_request_line_masks(buf: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
+    use core::arch::x86_64::*;
+    let total = buf.len();
+    let mut pos = 0usize;
+    loop { if pos >= total { return Err(Error::Incomplete); } if buf[pos] == b'\r' { if pos + 1 >= total { return Err(Error::Incomplete); } if buf[pos + 1] != b'\n' { return Err(Error::Invalid); } pos += 2; continue; } if buf[pos] == b'\n' { pos += 1; continue; } break; }
+    let (mlen, mws) = crate::span::method_token_len(buf, pos)?;
+    let method_span = Span { off: pos as u32, len: mlen as u32 };
+    pos += mws;
+    let pstart = pos;
+    // Short path: scalar scan for the space in the first 16
+    // bytes. Vector setup costs more than a short path saves,
+    // so paths that end here skip the mask path entirely.
+    let mut q = pstart;
+    let mut short_end: Option<usize> = None;
+    while q + 8 <= total && q + 8 <= pstart + 16 {
+        let chunk = u64::from_le_bytes(buf[q..q + 8].try_into().unwrap());
+        let x = chunk ^ 0x2020202020202020u64;
+        let has = (x.wrapping_sub(0x0101010101010101u64)) & !x & 0x8080808080808080u64;
+        if has != 0 { short_end = Some(q + (has.trailing_zeros() as usize / 8)); break; }
+        q += 8;
+    }
+    if short_end.is_none() { while q < total && q < pstart + 16 { if buf[q] == b' ' { short_end = Some(q); break; } q += 1; } }
+    if let Some(pe) = short_end {
+        if pe == pstart || !crate::span::path_valid(&buf[pstart..pe]) { return Err(Error::Invalid); }
+        let path_span = Span { off: pstart as u32, len: (pe - pstart) as u32 };
+        pos = pe + 1;
+        let (version_val, pos) = crate::span::version_and_crlf(buf, pos)?;
+        return Ok((method_span, path_span, version_val, pos));
+    }
+    let sp_v = _mm512_set1_epi8(32i8);
+    let lt32_v = _mm512_set1_epi8(32i8);
+    let del_v = _mm512_set1_epi8(127i8);
+    let hi_v = _mm512_set1_epi8(-128i8);
+    let mut tail: [u8; 64];
+    let mut bs = pstart;
+    let path_end: usize;
+    loop {
+        if bs >= total {
+            if crate::span::path_truncated_is_invalid(&buf[pstart..]) { return Err(Error::Invalid); }
+            return Err(Error::Incomplete);
+        }
+        let (dat, keep) = if bs + 64 <= total { (unsafe { _mm512_loadu_si512(buf.as_ptr().add(bs) as *const __m512i) }, u64::MAX) } else { tail = [0u8; 64]; tail[..total - bs].copy_from_slice(&buf[bs..]); (unsafe { _mm512_loadu_si512(tail.as_ptr() as *const __m512i) }, (1u64 << (total - bs)) - 1) };
+        // Blocks are anchored at pstart: bit indices are relative to bs.
+        let sp_m = _mm512_cmpeq_epu8_mask(dat, sp_v) & keep;
+        let bad_m = (_mm512_cmplt_epu8_mask(dat, lt32_v) | _mm512_cmpeq_epu8_mask(dat, del_v)) & keep;
+        let hi_m = _mm512_cmpge_epu8_mask(dat, hi_v) & keep;
+        let sp_idx = if sp_m != 0 { Some(sp_m.trailing_zeros() as usize) } else { None };
+        let bad_idx = if bad_m != 0 { Some(bad_m.trailing_zeros() as usize) } else { None };
+        match (sp_idx, bad_idx) {
+            (Some(s), Some(b)) if b < s => return Err(Error::Invalid),
+            (Some(s), _) => {
+                if s > 0 && (hi_m & ((1u64 << s) - 1)) != 0 { return Err(Error::Invalid); }
+                path_end = bs + s; break;
+            }
+            (None, Some(_)) => return Err(Error::Invalid),
+            (None, None) => { if hi_m != 0 { return Err(Error::Invalid); } bs += 64; }
+        }
+    }
+    if path_end == pstart { return Err(Error::Invalid); }
+    let path_span = Span { off: pstart as u32, len: (path_end - pstart) as u32 };
+    pos = path_end + 1;
+    let (version_val, pos) = crate::span::version_and_crlf(buf, pos)?;
+    Ok((method_span, path_span, version_val, pos))
+}

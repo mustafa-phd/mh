@@ -1,0 +1,62 @@
+[package]
+name = "marbhttp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.marbhttp-header]
+path = ".."
+
+[dependencies.marbhttp-body]
+path = "../../marbhttp-body"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "parse_request"
+path = "fuzz_targets/parse_request.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_request_secure"
+path = "fuzz_targets/parse_request_secure.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_request_resume"
+path = "fuzz_targets/parse_request_resume.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_head_lazy"
+path = "fuzz_targets/parse_head_lazy.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_chunk_size"
+path = "fuzz_targets/parse_chunk_size.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_headers"
+path = "fuzz_targets/parse_headers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_response"
+path = "fuzz_targets/parse_response.rs"
+test = false
+doc = false
