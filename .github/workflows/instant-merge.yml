@@ -1,0 +1,117 @@
+name: Instant Merge PRs
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-lessons:
+    name: Verify Course Lessons
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-lessons.yml
+
+  merge:
+    needs: [verify-lessons]
+    runs-on: ubuntu-latest
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge PR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fetch_pr_state() {
+            local raw
+            raw=$(gh pr view "$PR_URL" \
+              --json state,isDraft,mergeable,mergeStateStatus,headRefOid \
+              --jq '[.state // "", (.isDraft // false | tostring), .mergeable // "UNKNOWN", .mergeStateStatus // "UNKNOWN", .headRefOid // ""] | @tsv' \
+              2>/dev/null || true)
+            IFS=$'\t' read -r state is_draft mergeable merge_state head_oid <<< "$raw" || true
+          }
+
+          merge_flag=$(gh api "repos/$GITHUB_REPOSITORY" --jq '
+            if .allow_squash_merge then "--squash"
+            elif .allow_merge_commit then "--merge"
+            elif .allow_rebase_merge then "--rebase"
+            else "--squash"
+            end
+          ' 2>/dev/null || echo "--squash")
+          merge_flag="${merge_flag:---squash}"
+
+          state="" is_draft="" mergeable="" merge_state="" head_oid=""
+          for _ in $(seq 1 10); do
+            fetch_pr_state
+            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ] || [ "$is_draft" = "true" ]; then
+              echo "PR is not open/ready (state=${state:-unknown}, isDraft=${is_draft:-unknown}); skipping."
+              exit 0
+            fi
+            if [ -n "$head_oid" ] && [ "$head_oid" != "$HEAD_SHA" ]; then
+              echo "PR head updated ($head_oid != $HEAD_SHA); deferring to newer run."
+              exit 0
+            fi
+            if [ -n "$mergeable" ] && [ "$mergeable" != "UNKNOWN" ] && [ -n "$merge_state" ] && [ "$merge_state" != "UNKNOWN" ]; then
+              break
+            fi
+            sleep 3
+          done
+
+          if [ "$mergeable" = "CONFLICTING" ] || [ "$merge_state" = "DIRTY" ]; then
+            echo "PR has merge conflicts (mergeable=$mergeable, mergeStateStatus=$merge_state); skipping."
+            exit 0
+          fi
+
+          if gh pr merge "$PR_URL" "$merge_flag" --delete-branch --match-head-commit "$HEAD_SHA"; then
+            exit 0
+          fi
+
+          fetch_pr_state
+          if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ] || [ "$is_draft" = "true" ]; then
+            echo "PR is already ${state:-processed} (isDraft=$is_draft); exiting cleanly."
+            exit 0
+          fi
+          if [ -n "$head_oid" ] && [ "$head_oid" != "$HEAD_SHA" ]; then
+            echo "PR head updated ($head_oid != $HEAD_SHA); deferring to newer run."
+            exit 0
+          fi
+          if [ "$mergeable" = "CONFLICTING" ] || [ "$merge_state" = "DIRTY" ]; then
+            echo "PR has merge conflicts (mergeable=$mergeable, mergeStateStatus=$merge_state); skipping."
+            exit 0
+          fi
+
+          if gh pr merge "$PR_URL" "$merge_flag" --admin --delete-branch --match-head-commit "$HEAD_SHA" \
+            || gh pr merge "$PR_URL" "$merge_flag" --auto --delete-branch --match-head-commit "$HEAD_SHA"; then
+            exit 0
+          fi
+
+          fetch_pr_state
+          if [ "$state" = "MERGED" ]; then
+            echo "PR is merged; exiting cleanly."
+            exit 0
+          fi
+          if [ "$merge_state" = "BLOCKED" ] || [ "$merge_state" = "BEHIND" ] || [ "$merge_state" = "UNSTABLE" ]; then
+            echo "PR cannot be merged yet (mergeStateStatus=$merge_state) and auto-merge/admin merge is unavailable; skipping."
+            exit 0
+          fi
+
+          echo "Failed to merge PR (state=$state, mergeable=$mergeable, mergeStateStatus=$merge_state)." >&2
+          exit 1
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}
