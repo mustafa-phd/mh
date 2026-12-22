@@ -17,6 +17,13 @@ its spans to it.)
 
 ## API
 
+- `validate_request_headers_strict(buf, headers, config, path, version, method)`:
+  fail-closed request validation over header spans (always runs OWS trim,
+  value-control, tchar name, strict CRLF, and all framing checks).
+- `validate_preparsed_request_headers(buf, headers, config, path, version, method)`:
+  request validation over spans already syntax-validated by
+  `marbhttp-header`'s parser in the same call (skips redundant syntax
+  re-checks; framing checks are never skipped).
 - `validate_request_headers(buf, headers, config, path, version, method, trusted)`:
   framing validation over spans from a syntax parse.
   `trusted = true` ONLY for headers directly from marbhttp-header's
@@ -24,7 +31,8 @@ its spans to it.)
   name-token re-checks are skipped there because syntax already
   ran them); framing checks are never skipped.
 - `validate_response_headers(buf, headers, config, version, status)`.
-- `SecureConfig` defaults: `max_head` 65536, `max_headers`
+- `SecureConfig` (`SecureConfig::new()` / `Default::default()` plus
+  `const fn with_*` fluent builders) defaults: `max_head` 65536, `max_headers`
   48, `max_name` 256, `max_value` 65536, `strict_no_underscores`
   true, `allow_te_list` false, `strict_crlf` true,
   `max_leading_empty_lines` 1, `max_content_length` 2^63 - 1,
