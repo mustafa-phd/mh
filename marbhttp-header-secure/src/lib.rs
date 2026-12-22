@@ -335,23 +335,8 @@ pub mod _swar {
     const TE_W1: u64 = pack8(b"transfer-encoding", 9); // "encoding"
     const ASCII_LOWER_MASK: u64 = 0x2020_2020_2020_2020;
 
-    /// Loads `name[at..at + 8]`, zero-padded past the name's end.
-    /// Cold fallback only hit near the very end of the buffer.
-    #[cold]
-    #[inline(never)]
-    pub fn name_word(name: &[u8], at: usize) -> u64 {
-        let mut w = 0u64;
-        let avail = name.len() - at;
-        let k = if avail < 8 { avail } else { 8 };
-        for i in 0..k {
-            w |= (name[at + i] as u64) << (8 * i);
-        }
-        w
-    }
-
     /// Non-zero when any byte of `w` equals `c` (existence is exact:
-    /// the has-zero trick never misses a matching byte, and the
-    /// zero padding in `name_word` never equals a target byte).
+    /// the has-zero trick never misses a matching byte).
     #[inline(always)]
     pub fn word_has_mask(w: u64, c: u8) -> u64 {
         let z = w ^ (c as u64 * 0x0101_0101_0101_0101);
@@ -397,8 +382,6 @@ pub mod _swar {
     }
 }
 
-#[doc(hidden)]
-pub use _swar::swar_alnum_hyphen_masked;
 use _swar::{NAME_CONTENT_LENGTH, NAME_HOST, pack8, word_has_mask};
 const NAME_UPGRADE: u64 = pack8(b"upgrade", 0);
 const NAME_CONNECTION: (u64, u64) = (pack8(b"connection", 0), pack8(b"connection", 8));
@@ -757,32 +740,11 @@ pub fn parse_content_length(value: &[u8]) -> Option<u64> {
     if len <= 19 { return parse_cl_le19(value); }
     parse_content_length_long(value)
 }
-#[cold]
-#[inline(never)]
-fn trim_span_slow(slice: &[u8], off: usize) -> (usize, usize) {
-    let mut s = 0usize;
-    let mut e = slice.len();
-    while s < e && (slice[s] == b' ' || slice[s] == b'\t') { s += 1; }
-    while e > s && (slice[e - 1] == b' ' || slice[e - 1] == b'\t') { e -= 1; }
-    (off + s, e - s)
-}
 /// Trims SP/TAB from both ends of a span; returns (offset, length).
 #[inline(always)]
 pub fn trim_span(buf: &[u8], off: usize, len: usize) -> (usize, usize) {
-    let mut slice = &buf[off..off + len];
-    let mut s = off;
-    if let Some((&b' ', rest)) = slice.split_first() {
-        slice = rest;
-        s += 1;
-    }
-    let l = slice.len();
-    if l == 0 {
-        return (s, 0);
-    }
-    if slice[0] != b' ' && slice[0] != b'\t' && slice[l - 1] != b' ' && slice[l - 1] != b'\t' {
-        return (s, l);
-    }
-    trim_span_slow(slice, s)
+    let (trimmed, s) = trim_slice(&buf[off..off + len], off);
+    (s, trimmed.len())
 }
 #[cold]
 #[inline(never)]
@@ -1763,42 +1725,58 @@ impl FramingState {
         false
     }
 
-    /// Shared inline fast path for classified non-underscore headers: handles
-    /// `Other`, first `Host` (deferred), `Connection: keep-alive|close`, valid
-    /// 1..=19-digit `Content-Length`, and HTTP/1.1 `Transfer-Encoding: chunked`.
-    /// Returns `true` when handled inline, `false` to fall back to `header_slow`.
+    // Security-relevant header names only have lengths 4 (Host), 7 (Upgrade),
+    // 10 (Connection), 14 (Content-Length / HTTP2-Settings), and 17 (Transfer-Encoding).
+    const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
+
+    /// Shared inline fast path for classified non-underscore headers when the
+    /// value slice is already bounds-checked: handles `Other`, first `Host`
+    /// (deferred), `Connection: keep-alive|close`, valid 1..=19-digit
+    /// `Content-Length`, and HTTP/1.1 `Transfer-Encoding: chunked`.
+    /// Returns `true` when handled inline, `false` to fall back to cold handling.
     #[inline(always)]
-    fn try_handle_fast_name(&mut self, buf: &[u8], value: Span, version: u8, kind: NameKind) -> bool {
+    fn try_handle_fast_name_slice(
+        &mut self,
+        val_span: Span,
+        val_bytes: &[u8],
+        version: u8,
+        kind: NameKind,
+    ) -> bool {
         match kind {
             NameKind::Other => true,
             NameKind::Host => {
                 if (self.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
                     self.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
-                    self.host_span = value;
+                    self.host_span = val_span;
                     return true;
                 }
                 (self.flags & FS_RESPONSE) != 0
             }
-            NameKind::Connection => {
-                let voff = value.off as usize;
-                let vlen = value.len as usize;
-                (voff as u64 + vlen as u64) <= buf.len() as u64
-                    && is_common_connection_value(&buf[voff..voff + vlen])
-            }
-            NameKind::ContentLength => {
-                let voff = value.off as usize;
-                let vlen = value.len as usize;
-                (voff as u64 + vlen as u64) <= buf.len() as u64
-                    && self.try_fast_cl(&buf[voff..voff + vlen])
-            }
-            NameKind::TransferEncoding => {
-                let voff = value.off as usize;
-                let vlen = value.len as usize;
-                (voff as u64 + vlen as u64) <= buf.len() as u64
-                    && self.try_fast_te(&buf[voff..voff + vlen], version)
-            }
+            NameKind::Connection => is_common_connection_value(val_bytes),
+            NameKind::ContentLength => self.try_fast_cl(val_bytes),
+            NameKind::TransferEncoding => self.try_fast_te(val_bytes, version),
             NameKind::Upgrade | NameKind::Http2Settings => false,
         }
+    }
+
+    /// Shared inline fast path for classified non-underscore headers: bounds-checks
+    /// `value` only for `Connection`, `ContentLength`, and `TransferEncoding` so
+    /// deferred `Host` validation and `header_slow` precedence remain identical.
+    /// Returns `true` when handled inline, `false` to fall back to `header_slow`.
+    #[inline(always)]
+    fn try_handle_fast_name(&mut self, buf: &[u8], value: Span, version: u8, kind: NameKind) -> bool {
+        let val_bytes = match kind {
+            NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding => {
+                let voff = value.off as usize;
+                let vlen = value.len as usize;
+                if (voff as u64 + vlen as u64) > buf.len() as u64 {
+                    return false;
+                }
+                &buf[voff..voff + vlen]
+            }
+            NameKind::Other | NameKind::Host | NameKind::Upgrade | NameKind::Http2Settings => &[],
+        };
+        self.try_handle_fast_name_slice(value, val_bytes, version, kind)
     }
 
     /// Feeds one parsed header (value already OWS-trimmed by
@@ -1840,32 +1818,52 @@ impl FramingState {
         self.crlf_ok &= crlf;
     }
 
+    /// Shared per-header body for `header_no_underscores` and `headers_no_underscores`.
+    /// Returns `true` to continue processing subsequent headers, `false` when an error
+    /// was recorded and a batch caller should exit immediately.
+    #[inline(always)]
+    fn header_no_underscores_inner(
+        &mut self,
+        buf: &[u8],
+        header: Header,
+        version: u8,
+        max_name: u32,
+        max_value: u32,
+    ) -> bool {
+        if header.name.len > max_name || header.value.len > max_value {
+            self.header_slow(buf, header.name, header.value, version);
+            return false;
+        }
+        let nlen = header.name.len as usize;
+        if nlen > 17 || ((Self::SEC_LEN_MASK >> nlen) & 1) == 0 {
+            return true;
+        }
+        let noff = header.name.off as usize;
+        if (noff as u64 + nlen as u64) > buf.len() as u64 {
+            self.error = Some(SecureError::Parse(ParseError::Invalid));
+            return false;
+        }
+        let kind = classify_name_kind(&buf[noff..noff + nlen]);
+        if !self.try_handle_fast_name(buf, header.value, version, kind) {
+            self.header_slow(buf, header.name, header.value, version);
+            return self.error.is_none();
+        }
+        true
+    }
+
     /// Feeds one parsed header whose name has already been proven to contain no
     /// `'_'` bytes (e.g. by the AVX2/AVX-512 SIMD name scan). Callers must
     /// update CRLF tracking separately via [`Self::record_crlf`].
     #[inline(always)]
     pub fn header_no_underscores(&mut self, buf: &[u8], name: Span, value: Span, version: u8) {
         if self.error.is_some() { return; }
-        if name.len > self.max_name || value.len > self.max_value {
-            self.header_slow(buf, name, value, version);
-            return;
-        }
-        let nlen = name.len as usize;
-        // Security-relevant header names only have lengths 4 (Host), 7 (Upgrade),
-        // 10 (Connection), 14 (Content-Length / HTTP2-Settings), and 17 (Transfer-Encoding).
-        const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
-        if nlen > 17 || ((SEC_LEN_MASK >> nlen) & 1) == 0 {
-            return;
-        }
-        let noff = name.off as usize;
-        if (noff as u64 + nlen as u64) > buf.len() as u64 {
-            self.error = Some(SecureError::Parse(ParseError::Invalid));
-            return;
-        }
-        let kind = classify_name_kind(&buf[noff..noff + nlen]);
-        if !self.try_handle_fast_name(buf, value, version, kind) {
-            self.header_slow(buf, name, value, version);
-        }
+        let _ = self.header_no_underscores_inner(
+            buf,
+            Header { name, value },
+            version,
+            self.max_name,
+            self.max_value,
+        );
     }
 
     /// Feeds a batch of parsed headers whose names have already been proven to
@@ -1878,30 +1876,11 @@ impl FramingState {
         if self.error.is_some() {
             return;
         }
-        const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
         let max_name = self.max_name;
         let max_value = self.max_value;
-        let buf_len = buf.len() as u64;
         for &h in headers {
-            if h.name.len > max_name || h.value.len > max_value {
-                self.header_slow(buf, h.name, h.value, version);
+            if !self.header_no_underscores_inner(buf, h, version, max_name, max_value) {
                 return;
-            }
-            let nlen = h.name.len as usize;
-            if nlen > 17 || ((SEC_LEN_MASK >> nlen) & 1) == 0 {
-                continue;
-            }
-            let noff = h.name.off as usize;
-            if (noff as u64 + nlen as u64) > buf_len {
-                self.error = Some(SecureError::Parse(ParseError::Invalid));
-                return;
-            }
-            let kind = classify_name_kind(&buf[noff..noff + nlen]);
-            if !self.try_handle_fast_name(buf, h.value, version, kind) {
-                self.header_slow(buf, h.name, h.value, version);
-                if self.error.is_some() {
-                    return;
-                }
             }
         }
     }
@@ -2349,25 +2328,8 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
         // 1..=19-digit Content-Length, and HTTP/1.1 Transfer-Encoding: chunked;
         // outline all remaining framing headers to a single cold helper.
         if name_kind != NameKind::Other || has_us {
-            if !has_us {
-                let handled = match name_kind {
-                    NameKind::Host => {
-                        if (framing.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
-                            framing.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
-                            framing.host_span = val_span;
-                            true
-                        } else {
-                            (framing.flags & FS_RESPONSE) != 0
-                        }
-                    }
-                    NameKind::Connection => is_common_connection_value(val_bytes),
-                    NameKind::ContentLength => framing.try_fast_cl(val_bytes),
-                    NameKind::TransferEncoding => framing.try_fast_te(val_bytes, version),
-                    NameKind::Other | NameKind::Upgrade | NameKind::Http2Settings => false,
-                };
-                if handled {
-                    continue;
-                }
+            if !has_us && framing.try_handle_fast_name_slice(val_span, val_bytes, version, name_kind) {
+                continue;
             }
             framing.apply_framing_cold(buf, &buf[noff..noff + nlen], val_bytes, val_span, version, (has_us, name_kind))?;
         }
@@ -3388,7 +3350,7 @@ mod tests {
             assert_eq!(trim_span(&[ctrl, b'a', ctrl], 0, 3), (0, 3), "ctrl {ctrl:#x} at ends");
             assert_eq!(trim_span(&[b' ', b'\t', ctrl, b'a', ctrl, b'\t', b' '], 0, 7), (2, 3), "ctrl {ctrl:#x} inside OWS");
         }
-        // Exhaustive parity of trim_span and trim_slice with trim_span_slow across OWS and control bytes up to length 4.
+        // Exhaustive parity of trim_span and trim_slice with trim_slice_slow across OWS and control bytes up to length 4.
         let alphabet = [b' ', b'\t', b'a', b'\r', b'\n', 0x0b];
         for len in 0..=4usize {
             let total = alphabet.len().pow(len as u32);
@@ -3398,7 +3360,8 @@ mod tests {
                     buf[i + 1] = alphabet[idx % alphabet.len()];
                     idx /= alphabet.len();
                 }
-                let expected = trim_span_slow(&buf[1..1 + len], 1);
+                let (exp_slice, exp_off) = trim_slice_slow(&buf[1..1 + len], 1);
+                let expected = (exp_off, exp_slice.len());
                 assert_eq!(trim_span(&buf, 1, len), expected, "trim_span {:?}", &buf[1..1 + len]);
                 let (trimmed, off) = trim_slice(&buf[1..1 + len], 1);
                 assert_eq!((off, trimmed.len()), expected, "trim_slice {:?}", &buf[1..1 + len]);
@@ -3408,8 +3371,8 @@ mod tests {
         // Raw post-colon spans vs pre-trimmed spans produce identical results in untrusted validators.
         let slow_trim_all = |buf: &[u8], hs: &[Header]| -> Vec<Header> {
             hs.iter().map(|h| {
-                let (s, l) = trim_span_slow(&buf[h.value.off as usize..(h.value.off + h.value.len) as usize], h.value.off as usize);
-                Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
+                let (trimmed, s) = trim_slice_slow(&buf[h.value.off as usize..(h.value.off + h.value.len) as usize], h.value.off as usize);
+                Header { name: h.name, value: Span { off: s as u32, len: trimmed.len() as u32 } }
             }).collect()
         };
         let req = b"GET /x HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\n\r\n";
