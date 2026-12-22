@@ -31,10 +31,7 @@ pub(crate) unsafe fn avx2_parse_headers<const N: usize>(buf: &[u8], mut pos: usi
     let total = buf.len();
     let mut count = 0usize;
     let colon_vec = _mm256_set1_epi8(b':' as i8);
-    let cr_vec = _mm256_set1_epi8(b'\r' as i8);
-    let lf_vec = _mm256_set1_epi8(b'\n' as i8);
-    let bias_vec = _mm256_set1_epi8(-128);
-    let lt32_vec = _mm256_set1_epi8(-96);
+    let sp_vec = _mm256_set1_epi8(0x20);
     let eq127_vec = _mm256_set1_epi8(127);
     let tab_vec = _mm256_set1_epi8(9);
     let lo_vec = _mm256_set1_epi8(15);
@@ -44,8 +41,6 @@ pub(crate) unsafe fn avx2_parse_headers<const N: usize>(buf: &[u8], mut pos: usi
     let mut block_ptr = usize::MAX;
     let mut block_end = 0usize;
     let mut colon_mask: u32 = 0;
-    let mut cr_mask: u32 = 0;
-    let mut crlf_mask: u32 = 0;
     let mut bad_name_mask: u32 = 0;
     let mut bad_val_mask: u32 = 0;
     let mut value_only = false;
@@ -72,17 +67,14 @@ pub(crate) unsafe fn avx2_parse_headers<const N: usize>(buf: &[u8], mut pos: usi
                     let dat = unsafe { _mm256_loadu_si256(buf.as_ptr().add(block_ptr) as *const __m256i) };
                     cur_dat = dat;
                     colon_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, colon_vec)) as u32;
-                    cr_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, cr_vec)) as u32;
-                    let lf = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32;
-                    crlf_mask = cr_mask | lf;
                     let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
                     let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
                     bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                    let biased = _mm256_xor_si256(dat, bias_vec);
-                    let lt32 = _mm256_movemask_epi8(_mm256_cmpgt_epi8(lt32_vec, biased)) as u32;
-                    let eq127 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, eq127_vec)) as u32;
-                    let tab = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, tab_vec)) as u32;
-                    bad_val_mask = (lt32 & !tab) | eq127;
+                    let ge20 = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, sp_vec), dat);
+                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
+                    let del = _mm256_cmpeq_epi8(dat, eq127_vec);
+                    let vok = _mm256_andnot_si256(del, _mm256_or_si256(ge20, tab));
+                    bad_val_mask = !(_mm256_movemask_epi8(vok) as u32);
                     value_only = false;
                 }
             }
@@ -94,17 +86,14 @@ pub(crate) unsafe fn avx2_parse_headers<const N: usize>(buf: &[u8], mut pos: usi
                 if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
                 let dat = unsafe { _mm256_loadu_si256(buf.as_ptr().add(block_ptr) as *const __m256i) };
                 cur_dat = dat;
-                cr_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, cr_vec)) as u32;
-                let lf = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32;
-                crlf_mask = cr_mask | lf;
-                let biased = _mm256_xor_si256(dat, bias_vec);
-                let lt32 = _mm256_movemask_epi8(_mm256_cmpgt_epi8(lt32_vec, biased)) as u32;
-                let eq127 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, eq127_vec)) as u32;
-                let tab = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, tab_vec)) as u32;
-                bad_val_mask = (lt32 & !tab) | eq127;
+                let ge20 = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, sp_vec), dat);
+                let tab = _mm256_cmpeq_epi8(dat, tab_vec);
+                let del = _mm256_cmpeq_epi8(dat, eq127_vec);
+                let vok = _mm256_andnot_si256(del, _mm256_or_si256(ge20, tab));
+                bad_val_mask = !(_mm256_movemask_epi8(vok) as u32);
                 value_only = true;
             }
         }};
     }
-    tier_loop!(buf, out, pos, total, count, method_span, path_span, version_val, block_ptr, block_end, colon_mask, cr_mask, crlf_mask, bad_name_mask, bad_val_mask, u32, accum)
+    tier_loop!(buf, out, pos, total, count, method_span, path_span, version_val, block_ptr, block_end, colon_mask, bad_name_mask, bad_val_mask, u32, accum)
 }

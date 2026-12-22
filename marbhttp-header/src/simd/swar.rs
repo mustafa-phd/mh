@@ -23,13 +23,19 @@ pub(crate) fn partial_name_is_tchar(buf: &[u8], nstart: usize) -> bool {
 }
 #[inline(always)]
 pub(crate) fn swar_name_scan(buf: &[u8], mut pos: usize) -> SwarNameScan {
-    // The token map is the scan: the first non-token byte
-    // decides — ':' ends the name, anything else is
-    // malformed — and running out of input leaves a prefix
-    // that is already proven token bytes.
+    // The 256-byte token map stays hot in 4 L1D cache lines:
+    // the first non-token byte decides — ':' ends the name,
+    // anything else is malformed — and running out of input
+    // leaves a prefix that is already proven token bytes.
     let total = buf.len();
-    while pos + 4 <= total { let a = crate::TOKEN_PAIR_MAP[u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize]; let b = crate::TOKEN_PAIR_MAP[u16::from_le_bytes(buf[pos + 2..pos + 4].try_into().unwrap()) as usize]; if !(a && b) { break; } pos += 4; }
-    while pos + 2 <= total { if !crate::TOKEN_PAIR_MAP[u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize] { break; } pos += 2; }
+    while pos + 4 <= total {
+        let ok = crate::TOKEN_MAP[buf[pos] as usize]
+            & crate::TOKEN_MAP[buf[pos + 1] as usize]
+            & crate::TOKEN_MAP[buf[pos + 2] as usize]
+            & crate::TOKEN_MAP[buf[pos + 3] as usize];
+        if !ok { break; }
+        pos += 4;
+    }
     while pos < total { let b = buf[pos]; if crate::TOKEN_MAP[b as usize] { pos += 1; continue; } if b == b':' { return SwarNameScan::Colon(pos); } return SwarNameScan::Invalid; }
     SwarNameScan::Eof
 }

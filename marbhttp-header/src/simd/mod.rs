@@ -31,7 +31,7 @@ pub(crate) static BADVAL_C: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3
 pub(crate) static BADVAL_D: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
-    ($buf:ident, $out:ident, $pos:ident, $total:ident, $count:ident, $method_span:ident, $path_span:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $colon_mask:ident, $cr_mask:ident, $crlf_mask:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident) => {{
+    ($buf:ident, $out:ident, $pos:ident, $total:ident, $count:ident, $method_span:ident, $path_span:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $colon_mask:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident) => {{
         let hptr = $out.headers.as_mut_ptr();
         loop {
             if $pos >= $total { return Err(Error::Incomplete); }
@@ -56,7 +56,7 @@ macro_rules! tier_loop {
                     // Bad bytes after the colon are values.
                     ensure_name!(sp);
                     let off = sp - $block_ptr;
-                    let comb = (($colon_mask | $bad_name_mask) >> off);
+                    let comb = ($colon_mask | $bad_name_mask) >> off;
                     if comb == 0 { if $block_end >= $total { if !crate::simd::swar::partial_name_is_tchar($buf, nstart) { return Err(Error::Invalid); } return Err(Error::Incomplete); } sp = $block_end; continue; }
                     let idx = comb.trailing_zeros() as usize;
                     // One fused shift, not two: comb != 0 means
@@ -86,11 +86,9 @@ macro_rules! tier_loop {
                     let comb = $bad_val_mask >> off;
                     if comb == 0 { if $block_end >= $total { return Err(Error::Incomplete); } sp = $block_end; continue; }
                     let idx = comb.trailing_zeros() as usize;
-                    // One fused shift per mask, not two: comb
-                    // != 0 means idx < width - off, so off +
-                    // idx < width.
-                    let bit = off + idx;
-                    if ($crlf_mask >> bit) & 1 == 1 { eol_pos = sp + idx; is_cr = ($cr_mask >> bit) & 1 == 1; break; }
+                    // SAFETY: sp + idx < block_end <= total.
+                    let eb = unsafe { *$buf.get_unchecked(sp + idx) };
+                    if eb == b'\r' || eb == b'\n' { eol_pos = sp + idx; is_cr = eb == b'\r'; break; }
                     return Err(Error::Invalid);
                 }
             }

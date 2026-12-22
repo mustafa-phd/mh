@@ -55,39 +55,9 @@ const fn make_value_map() -> [bool; 256] {
     while i < 256 { ret[i] = i == 0x09 || (i >= 0x20 && i != 0x7f) || i >= 0x80; i += 1; }
     ret
 }
-const fn make_token_low() -> [u8; 16] {
-    let mut t = [0u8; 16];
-    let mut lo = 0;
-    while lo < 16 {
-        let mut mask = 0u8;
-        let mut hi = 0;
-        while hi < 8 { if is_token_byte(((hi << 4) | lo) as u8) { mask |= 1u8 << hi; } hi += 1; }
-        t[lo] = mask;
-        lo += 1;
-    }
-    t
-}
-const fn make_pow() -> [u8; 16] {
-    let mut t = [0u8; 16];
-    let mut i = 0;
-    while i < 8 { t[i] = 1u8 << i; i += 1; }
-    t
-}
 pub(crate) static TOKEN_MAP: [bool; 256] = make_token_map();
-const fn make_token_pair_map() -> [bool; 65536] {
-    let mut t = [false; 65536];
-    let mut i = 0;
-    while i < 65536 { t[i] = TOKEN_MAP[i & 0xff] && TOKEN_MAP[i >> 8]; i += 1; }
-    t
-}
-// Two token bytes at once, for the scalar name scan: the
-// index is the pair as a little-endian u16 (first byte in
-// the low half), so one lookup clears two proven bytes.
-pub(crate) static TOKEN_PAIR_MAP: [bool; 65536] = make_token_pair_map();
 pub(crate) static URI_MAP: [bool; 256] = make_uri_map();
 pub(crate) static HEADER_VALUE_MAP: [bool; 256] = make_value_map();
-pub(crate) static TOKEN_LOW_TABLE: [u8; 16] = make_token_low();
-pub(crate) static POW_TABLE: [u8; 16] = make_pow();
 #[inline]
 fn is_method_token(b: u8) -> bool { if b >= b'A' && b <= b'Z' { true } else { TOKEN_MAP[b as usize] } }
 #[inline]

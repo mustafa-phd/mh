@@ -6,13 +6,163 @@ fn trim_end_slow(buf: &[u8], start: usize, end: usize) -> usize {
     while e > start && (buf[e - 1] == b' ' || buf[e - 1] == b'\t' || buf[e - 1] == b'\r' || buf[e - 1] == b'\n') { e -= 1; }
     e
 }
+#[inline(always)]
 fn trim_end(buf: &[u8], start: usize, end: usize) -> usize {
     let mut e = end;
-    while e > start && (buf[e - 1] == b' ' || buf[e - 1] == b'\t') { e -= 1; }
+    while e > start && (unsafe { *buf.get_unchecked(e - 1) } == b' ' || unsafe { *buf.get_unchecked(e - 1) } == b'\t') { e -= 1; }
     e
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    let total = buf.len();
+    let ptr = buf.as_ptr();
+    let colon_vec = _mm256_set1_epi8(b':' as i8);
+    let sp_vec = _mm256_set1_epi8(0x20);
+    let tab_vec = _mm256_set1_epi8(0x09);
+    let del_vec = _mm256_set1_epi8(0x7f);
+    let lo_vec = _mm256_set1_epi8(0x0f);
+    let zero_vec = _mm256_setzero_si256();
+    let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
+    let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
+    let mut block_ptr = usize::MAX;
+    let mut block_end = 0usize;
+    let mut colon_mask = 0u32;
+    let mut bad_name_mask = 0u32;
+    let mut bad_val_mask = 0u32;
+    let mut value_only = false;
+    let mut cur_dat = zero_vec;
+    macro_rules! ensure_name {
+        ($p:expr) => {{
+            if !($p < block_end) || value_only {
+                if $p < block_end {
+                    let dat = cur_dat;
+                    colon_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, colon_vec)) as u32;
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                    value_only = false;
+                } else {
+                    if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
+                    let dat = unsafe { _mm256_loadu_si256(ptr.add(block_ptr) as *const __m256i) };
+                    cur_dat = dat;
+                    colon_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, colon_vec)) as u32;
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
+                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
+                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                    let ge20 = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, sp_vec), dat);
+                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
+                    let del = _mm256_cmpeq_epi8(dat, del_vec);
+                    let vok = _mm256_andnot_si256(del, _mm256_or_si256(ge20, tab));
+                    bad_val_mask = !(_mm256_movemask_epi8(vok) as u32);
+                    value_only = false;
+                }
+            }
+        }};
+    }
+    macro_rules! ensure_value {
+        ($p:expr) => {{
+            if !($p < block_end) {
+                if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
+                let dat = unsafe { _mm256_loadu_si256(ptr.add(block_ptr) as *const __m256i) };
+                cur_dat = dat;
+                let ge20 = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, sp_vec), dat);
+                let tab = _mm256_cmpeq_epi8(dat, tab_vec);
+                let del = _mm256_cmpeq_epi8(dat, del_vec);
+                let vok = _mm256_andnot_si256(del, _mm256_or_si256(ge20, tab));
+                bad_val_mask = !(_mm256_movemask_epi8(vok) as u32);
+                value_only = true;
+            }
+        }};
+    }
+    let mut pos = start;
+    let mut count = 0usize;
+    loop {
+        if pos >= total { return Ok(Status::Partial); }
+        let b = unsafe { *buf.get_unchecked(pos) };
+        if b == b'\r' {
+            if pos + 1 >= total { return Ok(Status::Partial); }
+            if unsafe { *buf.get_unchecked(pos + 1) } != b'\n' { return Err(Error::NewLine); }
+            pos += 2;
+            return Ok(Status::Complete((pos, count)));
+        }
+        if b == b'\n' { pos += 1; return Ok(Status::Complete((pos, count))); }
+        if !is_header_name_token(b) { return Err(Error::HeaderName); }
+        let line_start = pos;
+        let colon: usize;
+        {
+            let mut sp = line_start;
+            loop {
+                ensure_name!(sp);
+                let off = sp - block_ptr;
+                let comb = (colon_mask | bad_name_mask) >> off;
+                if comb != 0 {
+                    let idx = comb.trailing_zeros() as usize;
+                    if (colon_mask >> (off + idx)) & 1 == 1 {
+                        colon = sp + idx;
+                        break;
+                    }
+                    return Err(Error::HeaderName);
+                }
+                if block_end >= total { return Ok(Status::Partial); }
+                sp = block_end;
+            }
+        }
+        if colon == line_start { return Err(Error::HeaderName); }
+        let mut vpos = colon + 1;
+        while vpos < total && (unsafe { *buf.get_unchecked(vpos) } == b' ' || unsafe { *buf.get_unchecked(vpos) } == b'\t') { vpos += 1; }
+        if vpos >= total { return Ok(Status::Partial); }
+        let value_start = vpos;
+        let eol_pos: usize;
+        let is_cr: bool;
+        {
+            let mut sp = value_start;
+            loop {
+                ensure_value!(sp);
+                let off = sp - block_ptr;
+                let comb = bad_val_mask >> off;
+                if comb != 0 {
+                    let idx = comb.trailing_zeros() as usize;
+                    let at = sp + idx;
+                    let eb = unsafe { *buf.get_unchecked(at) };
+                    if eb == b'\r' || eb == b'\n' {
+                        eol_pos = at;
+                        is_cr = eb == b'\r';
+                        break;
+                    }
+                    return Err(Error::HeaderValue);
+                }
+                if block_end >= total { return Ok(Status::Partial); }
+                sp = block_end;
+            }
+        }
+        let mut after = eol_pos + 1;
+        if is_cr {
+            if eol_pos + 1 >= total { return Ok(Status::Partial); }
+            if unsafe { *buf.get_unchecked(eol_pos + 1) } != b'\n' { return Err(Error::HeaderValue); }
+            after = eol_pos + 2;
+        }
+        let name = unsafe { core::str::from_utf8_unchecked(&buf[line_start..colon]) };
+        let value_end = trim_end(buf, value_start, eol_pos);
+        let value = &buf[value_start..value_end];
+        if count >= dst_len { return Err(Error::TooManyHeaders); }
+        unsafe { write_header(dst_ptr, dst_len, count, name, value); }
+        count += 1;
+        pos = after;
+    }
 }
 #[inline(always)]
 pub fn parse_headers_simd<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize, avx: bool) -> Result<(usize, usize)> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if avx && buf.len() >= 32 {
+            return unsafe { parse_headers_avx2(buf, start, dst_ptr, dst_len) };
+        }
+    }
     let mut pos = start;
     let mut count = 0usize;
     loop {
@@ -27,51 +177,7 @@ pub fn parse_headers_simd<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<
         if b == b'\n' { pos += 1; return Ok(Status::Complete((pos, count))); }
         if !is_header_name_token(b) { return Err(Error::HeaderName); }
         let line_start = pos;
-        if avx && buf.len() - line_start >= 32 {
-            let ptr = unsafe { buf.as_ptr().add(line_start) };
-            let token_inv = crate::simd::strict::token_invalid_mask(ptr, true);
-            if token_inv != 0 {
-                let cidx = token_inv.trailing_zeros() as usize;
-                let cb = buf[line_start + cidx];
-                if cb == b':' && cidx > 0 {
-                    let v_all = crate::simd::strict::value_invalid_mask(ptr, true);
-                    let after_mask: u32 = if cidx + 1 >= 32 { 0 } else { !(((1u32 << (cidx + 1)) - 1)) };
-                    let v_inv = v_all & after_mask;
-                    if v_inv != 0 {
-                        let eidx = v_inv.trailing_zeros() as usize;
-                        let eb = buf[line_start + eidx];
-                        if eb == b'\r' || eb == b'\n' {
-                            let eol_pos = line_start + eidx;
-                            let is_cr = eb == b'\r';
-                            let mut vpos = line_start + cidx + 1;
-                            while vpos < eol_pos && (buf[vpos] == b' ' || buf[vpos] == b'\t') { vpos += 1; }
-                            let value_start = vpos;
-                            let mut after = eol_pos + 1;
-                            if is_cr {
-                                if eol_pos + 1 >= buf.len() { return Ok(Status::Partial); }
-                                if buf[eol_pos + 1] != b'\n' { return Err(Error::HeaderValue); }
-                                after = eol_pos + 2;
-                            }
-                            let name = unsafe { core::str::from_utf8_unchecked(&buf[line_start..line_start + cidx]) };
-                            let value_end = trim_end(buf, value_start, eol_pos);
-                            let value = &buf[value_start..value_end];
-                            if count >= dst_len { return Err(Error::TooManyHeaders); }
-                            unsafe { write_header(dst_ptr, dst_len, count, name, value); }
-                            count += 1;
-                            pos = after;
-                            continue;
-                        } else {
-                            return Err(Error::HeaderValue);
-                        }
-                    }
-                } else if cb == b'\r' || cb == b'\n' {
-                    return Err(Error::HeaderName);
-                } else {
-                    return Err(Error::HeaderName);
-                }
-            }
-        }
-        let colon = match scan_name(buf, pos, avx) {
+        let colon = match scan_name(buf, pos, false) {
             NameScan::Eof => return Ok(Status::Partial),
             NameScan::Invalid(_) => return Err(Error::HeaderName),
             NameScan::Eol => return Err(Error::HeaderName),
@@ -83,7 +189,7 @@ pub fn parse_headers_simd<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<
         while vpos < buf.len() && (buf[vpos] == b' ' || buf[vpos] == b'\t') { vpos += 1; }
         if vpos >= buf.len() { return Ok(Status::Partial); }
         let value_start = vpos;
-        let (scan, _) = scan_value(buf, vpos, avx, false);
+        let (scan, _) = scan_value(buf, vpos, false, false);
         let (eol_pos, is_cr) = match scan {
             ValueScan::Eof => return Ok(Status::Partial),
             ValueScan::Invalid(_) => return Err(Error::HeaderValue),

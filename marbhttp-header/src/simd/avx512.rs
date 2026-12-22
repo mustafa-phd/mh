@@ -24,8 +24,6 @@ unsafe fn parse_request_tight_accum<const N: usize>(buf: &[u8], out: &mut Reques
     if total < 64 { return swar_parse_headers(buf, pos, method_span, path_span, version_val, out, &mut ParseCursor::default(), 0, false, accum); }
     let mut count = 0usize;
     let colon_vec = _mm512_set1_epi8(b':' as i8);
-    let cr_vec = _mm512_set1_epi8(b'\r' as i8);
-    let lf_vec = _mm512_set1_epi8(b'\n' as i8);
     let le32_vec = _mm512_set1_epi8(32i8);
     let tab_vec = _mm512_set1_epi8(9i8);
     let del_vec = _mm512_set1_epi8(127i8);
@@ -36,8 +34,6 @@ unsafe fn parse_request_tight_accum<const N: usize>(buf: &[u8], out: &mut Reques
     let mut block_ptr = usize::MAX;
     let mut block_end = 0usize;
     let mut colon_mask: u64 = 0;
-    let mut cr_mask: u64 = 0;
-    let mut crlf_mask: u64 = 0;
     let mut bad_name_mask: u64 = 0;
     let mut bad_val_mask: u64 = 0;
     let mut value_only = false;
@@ -66,9 +62,6 @@ unsafe fn parse_request_tight_accum<const N: usize>(buf: &[u8], out: &mut Reques
                     let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(block_ptr) as *const __m512i) };
                     cur_dat = dat;
                     colon_mask = _mm512_cmpeq_epu8_mask(dat, colon_vec);
-                    cr_mask = _mm512_cmpeq_epu8_mask(dat, cr_vec);
-                    let lf = _mm512_cmpeq_epu8_mask(dat, lf_vec);
-                    crlf_mask = cr_mask | lf;
                     let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
                     let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
                     bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
@@ -84,15 +77,12 @@ unsafe fn parse_request_tight_accum<const N: usize>(buf: &[u8], out: &mut Reques
                 if total - $p >= 64 { block_ptr = $p; block_end = $p + 64; } else { block_ptr = total - 64; block_end = total; }
                 let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(block_ptr) as *const __m512i) };
                 cur_dat = dat;
-                cr_mask = _mm512_cmpeq_epu8_mask(dat, cr_vec);
-                let lf = _mm512_cmpeq_epu8_mask(dat, lf_vec);
-                crlf_mask = cr_mask | lf;
                 bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
                 value_only = true;
             }
         }};
     }
-    tier_loop!(buf, out, pos, total, count, method_span, path_span, version_val, block_ptr, block_end, colon_mask, cr_mask, crlf_mask, bad_name_mask, bad_val_mask, u64, accum)
+    tier_loop!(buf, out, pos, total, count, method_span, path_span, version_val, block_ptr, block_end, colon_mask, bad_name_mask, bad_val_mask, u64, accum)
 }
 // Small-input entry: AVX512 request line plus the AVX2 header
 // loop. Caller guarantees 32 <= total < 64, so the AVX2 tail
