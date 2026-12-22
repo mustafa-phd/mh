@@ -80,302 +80,137 @@ pub(crate) fn has_sse42() -> bool {
     feature_bits() & FEAT_SSE42 != 0
 }
 
-// Per-arch request dispatch helpers.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    if buf.len() >= 32 && buf.len() < 64 {
-        unsafe { crate::simd::avx512::parse_request_tight_small(buf, out) }
-    } else {
-        unsafe { crate::simd::avx512::parse_request_tight(buf, out) }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_request_avx2(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_request_sse42(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX512 != 0 {
-        if buf.len() >= 32 && buf.len() < 64 {
-            unsafe { crate::simd::avx512::parse_request_tight_small(buf, out) }
-        } else {
-            unsafe { crate::simd::avx512::parse_request_tight(buf, out) }
+macro_rules! define_dispatch {
+    (
+        fn $name:ident<const N: usize>(buf: &[u8], out: &mut $out_ty:ident<N> $(, $extra_arg:ident : $extra_ty:ty)*) -> Result<usize, Error> {
+            avx512_small: $avx512_small:path,
+            avx512: $avx512:path,
+            avx2: $avx2:path,
+            sse42: $sse42:path,
+            neon: $neon:path,
+            scalar: $scalar:path,
         }
-    } else if f & FEAT_AVX2 != 0 {
-        unsafe { crate::simd::avx2::parse_request_avx2(buf, out) }
-    } else if f & FEAT_SSE42 != 0 {
-        unsafe { crate::simd::sse42::parse_request_sse42(buf, out) }
-    } else {
-        scalar_parse_request(buf, out)
-    }
-}
-
-#[cfg(all(target_arch = "x86", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_request_avx2(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_request_sse42(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX2 != 0 { unsafe { crate::simd::avx2::parse_request_avx2(buf, out) } }
-    else if f & FEAT_SSE42 != 0 { unsafe { crate::simd::sse42::parse_request_sse42(buf, out) } }
-    else { scalar_parse_request(buf, out) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::neon::parse_request_neon(buf, out) }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    scalar_parse_request(buf, out)
-}
-
-// Per-arch response dispatch helpers.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    if buf.len() >= 32 && buf.len() < 64 {
-        unsafe { crate::simd::avx512::parse_response_tight_small(buf, out) }
-    } else {
-        unsafe { crate::simd::avx512::parse_response_tight(buf, out) }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_response_avx2(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_response_sse42(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX512 != 0 {
-        if buf.len() >= 32 && buf.len() < 64 {
-            unsafe { crate::simd::avx512::parse_response_tight_small(buf, out) }
-        } else {
-            unsafe { crate::simd::avx512::parse_response_tight(buf, out) }
+    ) => {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            if buf.len() >= 32 && buf.len() < 64 {
+                unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+            } else {
+                unsafe { $avx512(buf, out $(, $extra_arg)*) }
+            }
         }
-    } else if f & FEAT_AVX2 != 0 {
-        unsafe { crate::simd::avx2::parse_response_avx2(buf, out) }
-    } else if f & FEAT_SSE42 != 0 {
-        unsafe { crate::simd::sse42::parse_response_sse42(buf, out) }
-    } else {
-        scalar_parse_response(buf, out)
-    }
-}
 
-#[cfg(all(target_arch = "x86", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_response_avx2(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_response_sse42(buf, out) }
-}
-
-#[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX2 != 0 { unsafe { crate::simd::avx2::parse_response_avx2(buf, out) } }
-    else if f & FEAT_SSE42 != 0 { unsafe { crate::simd::sse42::parse_response_sse42(buf, out) } }
-    else { scalar_parse_response(buf, out) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    unsafe { crate::simd::neon::parse_response_neon(buf, out) }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    scalar_parse_response(buf, out)
-}
-
-// Fused dispatch for secure request parsing.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    if buf.len() >= 32 && buf.len() < 64 {
-        unsafe { crate::simd::avx512::parse_request_tight_small_fused(buf, out, accum) }
-    } else {
-        unsafe { crate::simd::avx512::parse_request_tight_fused(buf, out, accum) }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_request_avx2_fused(buf, out, accum) }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_request_sse42_fused(buf, out, accum) }
-}
-
-#[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX512 != 0 {
-        if buf.len() >= 32 && buf.len() < 64 {
-            unsafe { crate::simd::avx512::parse_request_tight_small_fused(buf, out, accum) }
-        } else {
-            unsafe { crate::simd::avx512::parse_request_tight_fused(buf, out, accum) }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $avx2(buf, out $(, $extra_arg)*) }
         }
-    } else if f & FEAT_AVX2 != 0 {
-        unsafe { crate::simd::avx2::parse_request_avx2_fused(buf, out, accum) }
-    } else if f & FEAT_SSE42 != 0 {
-        unsafe { crate::simd::sse42::parse_request_sse42_fused(buf, out, accum) }
-    } else {
-        scalar_parse_request_fused(buf, out, accum)
-    }
-}
 
-#[cfg(all(target_arch = "x86", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_request_avx2_fused(buf, out, accum) }
-}
-
-#[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_request_sse42_fused(buf, out, accum) }
-}
-
-#[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX2 != 0 { unsafe { crate::simd::avx2::parse_request_avx2_fused(buf, out, accum) } }
-    else if f & FEAT_SSE42 != 0 { unsafe { crate::simd::sse42::parse_request_sse42_fused(buf, out, accum) } }
-    else { scalar_parse_request_fused(buf, out, accum) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::neon::parse_request_neon_fused(buf, out, accum) }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    scalar_parse_request_fused(buf, out, accum)
-}
-
-// Fused dispatch for secure response parsing.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    if buf.len() >= 32 && buf.len() < 64 {
-        unsafe { crate::simd::avx512::parse_response_tight_small_fused(buf, out, accum) }
-    } else {
-        unsafe { crate::simd::avx512::parse_response_tight_fused(buf, out, accum) }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_response_avx2_fused(buf, out, accum) }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_response_sse42_fused(buf, out, accum) }
-}
-
-#[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX512 != 0 {
-        if buf.len() >= 32 && buf.len() < 64 {
-            unsafe { crate::simd::avx512::parse_response_tight_small_fused(buf, out, accum) }
-        } else {
-            unsafe { crate::simd::avx512::parse_response_tight_fused(buf, out, accum) }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $sse42(buf, out $(, $extra_arg)*) }
         }
-    } else if f & FEAT_AVX2 != 0 {
-        unsafe { crate::simd::avx2::parse_response_avx2_fused(buf, out, accum) }
-    } else if f & FEAT_SSE42 != 0 {
-        unsafe { crate::simd::sse42::parse_response_sse42_fused(buf, out, accum) }
-    } else {
-        scalar_parse_response_fused(buf, out, accum)
+
+        #[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            let f = feature_bits();
+            if f & FEAT_AVX512 != 0 {
+                if buf.len() >= 32 && buf.len() < 64 {
+                    unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+                } else {
+                    unsafe { $avx512(buf, out $(, $extra_arg)*) }
+                }
+            } else if f & FEAT_AVX2 != 0 {
+                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+            } else if f & FEAT_SSE42 != 0 {
+                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+            } else {
+                $scalar(buf, out $(, $extra_arg)*)
+            }
+        }
+
+        #[cfg(all(target_arch = "x86", target_feature = "avx2"))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $avx2(buf, out $(, $extra_arg)*) }
+        }
+
+        #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $sse42(buf, out $(, $extra_arg)*) }
+        }
+
+        #[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            let f = feature_bits();
+            if f & FEAT_AVX2 != 0 {
+                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+            } else if f & FEAT_SSE42 != 0 {
+                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+            } else {
+                $scalar(buf, out $(, $extra_arg)*)
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $neon(buf, out $(, $extra_arg)*) }
+        }
+
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        #[inline(always)]
+        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            $scalar(buf, out $(, $extra_arg)*)
+        }
+    };
+}
+
+define_dispatch! {
+    fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
+        avx512_small: crate::simd::avx512::parse_request_tight_small,
+        avx512: crate::simd::avx512::parse_request_tight,
+        avx2: crate::simd::avx2::parse_request_avx2,
+        sse42: crate::simd::sse42::parse_request_sse42,
+        neon: crate::simd::neon::parse_request_neon,
+        scalar: scalar_parse_request,
     }
 }
 
-#[cfg(all(target_arch = "x86", target_feature = "avx2"))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::avx2::parse_response_avx2_fused(buf, out, accum) }
+define_dispatch! {
+    fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+        avx512_small: crate::simd::avx512::parse_response_tight_small,
+        avx512: crate::simd::avx512::parse_response_tight,
+        avx2: crate::simd::avx2::parse_response_avx2,
+        sse42: crate::simd::sse42::parse_response_sse42,
+        neon: crate::simd::neon::parse_response_neon,
+        scalar: scalar_parse_response,
+    }
 }
 
-#[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::sse42::parse_response_sse42_fused(buf, out, accum) }
+define_dispatch! {
+    fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+        avx512_small: crate::simd::avx512::parse_request_tight_small_fused,
+        avx512: crate::simd::avx512::parse_request_tight_fused,
+        avx2: crate::simd::avx2::parse_request_avx2_fused,
+        sse42: crate::simd::sse42::parse_request_sse42_fused,
+        neon: crate::simd::neon::parse_request_neon_fused,
+        scalar: scalar_parse_request_fused,
+    }
 }
 
-#[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    let f = feature_bits();
-    if f & FEAT_AVX2 != 0 { unsafe { crate::simd::avx2::parse_response_avx2_fused(buf, out, accum) } }
-    else if f & FEAT_SSE42 != 0 { unsafe { crate::simd::sse42::parse_response_sse42_fused(buf, out, accum) } }
-    else { scalar_parse_response_fused(buf, out, accum) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { crate::simd::neon::parse_response_neon_fused(buf, out, accum) }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-#[inline(always)]
-pub(crate) fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    scalar_parse_response_fused(buf, out, accum)
+define_dispatch! {
+    fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+        avx512_small: crate::simd::avx512::parse_response_tight_small_fused,
+        avx512: crate::simd::avx512::parse_response_tight_fused,
+        avx2: crate::simd::avx2::parse_response_avx2_fused,
+        sse42: crate::simd::sse42::parse_response_sse42_fused,
+        neon: crate::simd::neon::parse_response_neon_fused,
+        scalar: scalar_parse_response_fused,
+    }
 }

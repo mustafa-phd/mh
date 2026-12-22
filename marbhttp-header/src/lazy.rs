@@ -318,6 +318,29 @@ unsafe fn neon_movemask(v: core::arch::aarch64::uint8x16_t, bit_mask: core::arch
     lo | (hi << 8)
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! folded_line_tail {
+    ($width:literal, $ty:ty, $bp:expr, $hs:expr, $he:expr, $total:expr, $prev_lf:expr, |$at:ident| $load:expr) => {{
+        if $bp + $width <= $total {
+            let $at = $bp;
+            let (lfm, wsm): ($ty, $ty) = $load;
+            let valid: $ty = ((1 as $ty) << ($he - $bp)) - 1;
+            return (((lfm << 1) | $prev_lf) & wsm & valid) != 0;
+        }
+        let actual_bp = $total - $width;
+        let skip = $bp - actual_bp;
+        let start_bit = if $bp == $hs { skip + 1 } else { skip };
+        let end_bit = $he - actual_bp;
+        if start_bit < end_bit {
+            let $at = actual_bp;
+            let (lfm, wsm): ($ty, $ty) = $load;
+            let hi: $ty = if end_bit >= $width { <$ty>::MAX } else { ((1 as $ty) << end_bit) - 1 };
+            let valid = hi & !(((1 as $ty) << start_bit) - 1);
+            return ((lfm << 1) & wsm & valid) != 0;
+        }
+    }};
+}
+
 // SAFETY: caller must have checked has_avx512(), hs < he <= buf.len(),
 // buf.len() >= 64, and already checked buf[hs] for SP/HT.
 #[cfg(target_arch = "x86_64")]
@@ -342,25 +365,13 @@ unsafe fn has_folded_line_avx512(buf: &[u8], hs: usize, he: usize) -> bool {
         bp += 64;
     }
     if bp < he {
-        if bp + 64 <= total {
-            let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
-            let lfm = _mm512_cmpeq_epu8_mask(dat, lf_vec);
-            let wsm = _mm512_cmpeq_epu8_mask(dat, sp_vec) | _mm512_cmpeq_epu8_mask(dat, ht_vec);
-            let valid = (1u64 << (he - bp)) - 1;
-            return (((lfm << 1) | prev_lf) & wsm & valid) != 0;
-        }
-        let actual_bp = total - 64;
-        let skip = bp - actual_bp;
-        let start_bit = if bp == hs { skip + 1 } else { skip };
-        let end_bit = he - actual_bp;
-        if start_bit < end_bit {
-            let dat = unsafe { _mm512_loadu_si512(ptr.add(actual_bp) as *const __m512i) };
-            let lfm = _mm512_cmpeq_epu8_mask(dat, lf_vec);
-            let wsm = _mm512_cmpeq_epu8_mask(dat, sp_vec) | _mm512_cmpeq_epu8_mask(dat, ht_vec);
-            let hi = if end_bit >= 64 { u64::MAX } else { (1u64 << end_bit) - 1 };
-            let valid = hi & !((1u64 << start_bit) - 1);
-            return ((lfm << 1) & wsm & valid) != 0;
-        }
+        folded_line_tail!(64, u64, bp, hs, he, total, prev_lf, |at| {
+            let dat = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
+            (
+                _mm512_cmpeq_epu8_mask(dat, lf_vec),
+                _mm512_cmpeq_epu8_mask(dat, sp_vec) | _mm512_cmpeq_epu8_mask(dat, ht_vec),
+            )
+        });
     }
     false
 }
@@ -409,25 +420,13 @@ unsafe fn has_folded_line_avx2(buf: &[u8], hs: usize, he: usize) -> bool {
         bp += 32;
     }
     if bp < he {
-        if bp + 32 <= total {
-            let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-            let lfm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32;
-            let wsm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, sp_vec), _mm256_cmpeq_epi8(dat, ht_vec))) as u32;
-            let valid = (1u32 << (he - bp)) - 1;
-            return (((lfm << 1) | prev_lf32) & wsm & valid) != 0;
-        }
-        let actual_bp = total - 32;
-        let skip = bp - actual_bp;
-        let start_bit = if bp == hs { skip + 1 } else { skip };
-        let end_bit = he - actual_bp;
-        if start_bit < end_bit {
-            let dat = unsafe { _mm256_loadu_si256(ptr.add(actual_bp) as *const __m256i) };
-            let lfm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32;
-            let wsm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, sp_vec), _mm256_cmpeq_epi8(dat, ht_vec))) as u32;
-            let hi = if end_bit >= 32 { u32::MAX } else { (1u32 << end_bit) - 1 };
-            let valid = hi & !((1u32 << start_bit) - 1);
-            return ((lfm << 1) & wsm & valid) != 0;
-        }
+        folded_line_tail!(32, u32, bp, hs, he, total, prev_lf32, |at| {
+            let dat = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+            (
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32,
+                _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, sp_vec), _mm256_cmpeq_epi8(dat, ht_vec))) as u32,
+            )
+        });
     }
     false
 }
@@ -459,25 +458,13 @@ unsafe fn has_folded_line_sse42(buf: &[u8], hs: usize, he: usize) -> bool {
         bp += 16;
     }
     if bp < he {
-        if bp + 16 <= total {
-            let dat = unsafe { _mm_loadu_si128(ptr.add(bp) as *const __m128i) };
-            let lfm = _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u16;
-            let wsm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, sp_vec), _mm_cmpeq_epi8(dat, ht_vec))) as u16;
-            let valid = (1u16 << (he - bp)) - 1;
-            return (((lfm << 1) | prev_lf) & wsm & valid) != 0;
-        }
-        let actual_bp = total - 16;
-        let skip = bp - actual_bp;
-        let start_bit = if bp == hs { skip + 1 } else { skip };
-        let end_bit = he - actual_bp;
-        if start_bit < end_bit {
-            let dat = unsafe { _mm_loadu_si128(ptr.add(actual_bp) as *const __m128i) };
-            let lfm = _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u16;
-            let wsm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, sp_vec), _mm_cmpeq_epi8(dat, ht_vec))) as u16;
-            let hi = if end_bit >= 16 { u16::MAX } else { (1u16 << end_bit) - 1 };
-            let valid = hi & !((1u16 << start_bit) - 1);
-            return ((lfm << 1) & wsm & valid) != 0;
-        }
+        folded_line_tail!(16, u16, bp, hs, he, total, prev_lf, |at| {
+            let dat = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) };
+            (
+                _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u16,
+                _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, sp_vec), _mm_cmpeq_epi8(dat, ht_vec))) as u16,
+            )
+        });
     }
     false
 }
@@ -508,25 +495,13 @@ unsafe fn has_folded_line_neon(buf: &[u8], hs: usize, he: usize) -> bool {
         bp += 16;
     }
     if bp < he {
-        if bp + 16 <= total {
-            let dat = unsafe { vld1q_u8(ptr.add(bp)) };
-            let lfm = unsafe { neon_movemask(vceqq_u8(dat, lf_vec), bit_mask) };
-            let wsm = unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, sp_vec), vceqq_u8(dat, ht_vec)), bit_mask) };
-            let valid = (1u16 << (he - bp)) - 1;
-            return (((lfm << 1) | prev_lf) & wsm & valid) != 0;
-        }
-        let actual_bp = total - 16;
-        let skip = bp - actual_bp;
-        let start_bit = if bp == hs { skip + 1 } else { skip };
-        let end_bit = he - actual_bp;
-        if start_bit < end_bit {
-            let dat = unsafe { vld1q_u8(ptr.add(actual_bp)) };
-            let lfm = unsafe { neon_movemask(vceqq_u8(dat, lf_vec), bit_mask) };
-            let wsm = unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, sp_vec), vceqq_u8(dat, ht_vec)), bit_mask) };
-            let hi = if end_bit >= 16 { u16::MAX } else { (1u16 << end_bit) - 1 };
-            let valid = hi & !((1u16 << start_bit) - 1);
-            return ((lfm << 1) & wsm & valid) != 0;
-        }
+        folded_line_tail!(16, u16, bp, hs, he, total, prev_lf, |at| {
+            let dat = unsafe { vld1q_u8(ptr.add(at)) };
+            (
+                unsafe { neon_movemask(vceqq_u8(dat, lf_vec), bit_mask) },
+                unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, sp_vec), vceqq_u8(dat, ht_vec)), bit_mask) },
+            )
+        });
     }
     false
 }
@@ -809,6 +784,54 @@ fn extract_value_span(buf: &[u8], val_start: usize, he: usize) -> Span {
     Span { off: vs as u32, len: (vend - vs) as u32 }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! check_candidates {
+    ($buf:expr, $ptr:expr, $base:expr, $carry_cond:expr, $fm:expr, $eolm:expr, $nlen:expr, $he:expr, $name:expr) => {{
+        let mut line_starts = $eolm << 1;
+        if ($fm & 1) != 0 && $carry_cond {
+            let p = unsafe { *$ptr.add($base - 1) };
+            if p == b'\n' || p == b'\r' {
+                line_starts |= 1;
+            }
+        }
+        let mut cand = line_starts & $fm;
+        while cand != 0 {
+            let bit = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            let pos = $base + bit;
+            if pos + $nlen < $he
+                && unsafe { *$ptr.add(pos + $nlen) } == b':'
+                && ($nlen == 1
+                    || name_eq_ci_unchecked(
+                        unsafe { core::slice::from_raw_parts($ptr.add(pos), $nlen) },
+                        $name,
+                    ))
+            {
+                return Some(extract_value_span($buf, pos + $nlen + 1, $he));
+            }
+        }
+    }};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! header_tail_window {
+    ($width:literal, $ty:ty, $bp:expr, $hs:expr, $he:expr, $total:expr) => {
+        if $bp + $width <= $total {
+            ($bp, ((1 as $ty) << ($he - $bp)) - 1)
+        } else {
+            let actual_bp = $total - $width;
+            let skip = $bp - actual_bp;
+            let start_bit = if $bp == $hs { skip + 1 } else { skip };
+            let end_bit = $he - actual_bp;
+            if start_bit >= end_bit {
+                return None;
+            }
+            let hi: $ty = if end_bit >= $width { <$ty>::MAX } else { ((1 as $ty) << end_bit) - 1 };
+            (actual_bp, hi & !(((1 as $ty) << start_bit) - 1))
+        }
+    };
+}
+
 // SAFETY: caller must have checked has_avx512(), hs < he <= buf.len(),
 // buf.len() >= 64, !name.is_empty(), and !name_has_forbidden_byte(name).
 // Assumes line 0 (at hs) was already checked by first_line_match_fast.
@@ -835,73 +858,17 @@ unsafe fn get_header_avx512(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Op
         let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec);
         if fm != 0 {
             let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
         }
         bp += 64;
     }
     if bp < he {
-        let (actual_bp, valid_mask) = if bp + 64 <= total {
-            (bp, (1u64 << (he - bp)) - 1)
-        } else {
-            let actual_bp = total - 64;
-            let skip = bp - actual_bp;
-            let start_bit = if bp == hs { skip + 1 } else { skip };
-            let end_bit = he - actual_bp;
-            if start_bit >= end_bit {
-                return None;
-            }
-            let hi = if end_bit >= 64 { u64::MAX } else { (1u64 << end_bit) - 1 };
-            (actual_bp, hi & !((1u64 << start_bit) - 1))
-        };
+        let (actual_bp, valid_mask) = header_tail_window!(64, u64, bp, hs, he, total);
         let dat = unsafe { _mm512_loadu_si512(ptr.add(actual_bp) as *const __m512i) };
         let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec) & valid_mask;
         if fm != 0 {
             let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && actual_bp == bp && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = actual_bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
         }
     }
     None
@@ -940,29 +907,7 @@ unsafe fn get_header_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
             let eol0 = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d0, lf_vec), _mm256_cmpeq_epi8(d0, cr_vec))) as u32 as u64;
             let eol1 = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d1, lf_vec), _mm256_cmpeq_epi8(d1, cr_vec))) as u32 as u64;
             let eolm = eol0 | (eol1 << 32);
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
         }
         bp += 64;
     }
@@ -971,73 +916,17 @@ unsafe fn get_header_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
         let fm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32;
         if fm != 0 {
             let eolm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32;
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
         }
         bp += 32;
     }
     if bp < he {
-        let (actual_bp, valid_mask) = if bp + 32 <= total {
-            (bp, (1u32 << (he - bp)) - 1)
-        } else {
-            let actual_bp = total - 32;
-            let skip = bp - actual_bp;
-            let start_bit = if bp == hs { skip + 1 } else { skip };
-            let end_bit = he - actual_bp;
-            if start_bit >= end_bit {
-                return None;
-            }
-            let hi = if end_bit >= 32 { u32::MAX } else { (1u32 << end_bit) - 1 };
-            (actual_bp, hi & !((1u32 << start_bit) - 1))
-        };
+        let (actual_bp, valid_mask) = header_tail_window!(32, u32, bp, hs, he, total);
         let dat = unsafe { _mm256_loadu_si256(ptr.add(actual_bp) as *const __m256i) };
         let fm = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32) & valid_mask;
         if fm != 0 {
             let eolm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32;
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && actual_bp == bp && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = actual_bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
         }
     }
     None
@@ -1068,73 +957,17 @@ unsafe fn get_header_sse42(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opt
         let fm = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16;
         if fm != 0 {
             let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
         }
         bp += 16;
     }
     if bp < he {
-        let (actual_bp, valid_mask) = if bp + 16 <= total {
-            (bp, (1u16 << (he - bp)) - 1)
-        } else {
-            let actual_bp = total - 16;
-            let skip = bp - actual_bp;
-            let start_bit = if bp == hs { skip + 1 } else { skip };
-            let end_bit = he - actual_bp;
-            if start_bit >= end_bit {
-                return None;
-            }
-            let hi = if end_bit >= 16 { u16::MAX } else { (1u16 << end_bit) - 1 };
-            (actual_bp, hi & !((1u16 << start_bit) - 1))
-        };
+        let (actual_bp, valid_mask) = header_tail_window!(16, u16, bp, hs, he, total);
         let dat = unsafe { _mm_loadu_si128(ptr.add(actual_bp) as *const __m128i) };
         let fm = (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16) & valid_mask;
         if fm != 0 {
             let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && actual_bp == bp && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = actual_bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
         }
     }
     None
@@ -1165,73 +998,17 @@ unsafe fn get_header_neon(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
         if vmaxvq_u8(eq) != 0 {
             let fm = unsafe { neon_movemask(eq, bit_mask) };
             let eolm = unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec)), bit_mask) };
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
         }
         bp += 16;
     }
     if bp < he {
-        let (actual_bp, valid_mask) = if bp + 16 <= total {
-            (bp, (1u16 << (he - bp)) - 1)
-        } else {
-            let actual_bp = total - 16;
-            let skip = bp - actual_bp;
-            let start_bit = if bp == hs { skip + 1 } else { skip };
-            let end_bit = he - actual_bp;
-            if start_bit >= end_bit {
-                return None;
-            }
-            let hi = if end_bit >= 16 { u16::MAX } else { (1u16 << end_bit) - 1 };
-            (actual_bp, hi & !((1u16 << start_bit) - 1))
-        };
+        let (actual_bp, valid_mask) = header_tail_window!(16, u16, bp, hs, he, total);
         let dat = unsafe { vld1q_u8(ptr.add(actual_bp)) };
         let fm = unsafe { neon_movemask(vceqq_u8(vorrq_u8(dat, fold_vec), target_vec), bit_mask) } & valid_mask;
         if fm != 0 {
             let eolm = unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec)), bit_mask) };
-            let mut line_starts = eolm << 1;
-            if (fm & 1) != 0 && actual_bp == bp && bp > hs {
-                let p = unsafe { *ptr.add(bp - 1) };
-                if p == b'\n' || p == b'\r' {
-                    line_starts |= 1;
-                }
-            }
-            let mut cand = line_starts & fm;
-            while cand != 0 {
-                let bit = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let pos = actual_bp + bit;
-                if pos + nlen < he
-                    && unsafe { *ptr.add(pos + nlen) } == b':'
-                    && (nlen == 1
-                        || name_eq_ci_unchecked(
-                            unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) },
-                            name,
-                        ))
-                {
-                    return Some(extract_value_span(buf, pos + nlen + 1, he));
-                }
-            }
+            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
         }
     }
     None

@@ -3,8 +3,7 @@
 //! shared tier_loop serves AVX512 and AVX2, which differ
 //! only in block width and mask computation, not in
 //! decisions; SSE4.2 and NEON run their own loops over the
-//! shared SWAR scans. Strict-parser masks live in
-//! `strict`, beside the tiers.
+//! shared SWAR scans.
 #![allow(missing_docs)]
 // Tchar nibble tables for the AVX512/AVX2 name masks. A byte
 // is tchar iff (A[lo] & B[hi]) != 0, where lo is the low
@@ -20,15 +19,6 @@
 pub(crate) static TCHAR_A: [u8; 16] = [58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 28];
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) static TCHAR_B: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0];
-// Forbidden-value nibble tables, same (C[lo] & D[hi]) != 0
-// shape: a value byte is forbidden iff it is a control
-// other than TAB, or DEL — {0..=8, 10..=31, 127}. CR and
-// LF are in the set on purpose: the scan treats them as
-// stops and tells them apart through the CR/LF mask.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) static BADVAL_C: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3, 7];
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) static BADVAL_D: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
     ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $count:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident, $fused:expr) => {{
@@ -178,9 +168,131 @@ macro_rules! tier_loop {
 }
 
 
+macro_rules! define_tier_entry {
+    (
+        @request
+        cfg: $cfg:meta,
+        target_feature: $tf:meta,
+        entry: $entry:ident,
+        fused: $fused:ident,
+        accum: $accum:ident,
+        check_total: |$total:ident, $out:ident| $check_total:block,
+        line: |$lbuf:ident| $line_expr:expr,
+        headers: |$hbuf:ident, $htotal:ident, $hpos:ident, $hver:ident, $hptr:ident, $hcap:ident, $hacc:ident| $hdr_expr:expr
+    ) => {
+        #[$cfg]
+        #[$tf]
+        pub(crate) unsafe fn $entry<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
+            unsafe { $accum::<N, false>(buf, out, None) }
+        }
+
+        #[$cfg]
+        #[$tf]
+        pub(crate) unsafe fn $fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+            unsafe { $accum::<N, true>(buf, out, Some(accum)) }
+        }
+
+        #[$cfg]
+        #[$tf]
+        #[inline]
+        unsafe fn $accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+            let $total = buf.len();
+            let $out = out;
+            $check_total
+            let $lbuf = buf;
+            let (method_span, path_span, version_val, pos) = match $line_expr {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::span::reset_request($out);
+                    return Err(e);
+                }
+            };
+            let $hbuf = buf;
+            let $htotal = $total;
+            let $hpos = pos;
+            let $hver = version_val;
+            let $hptr = $out.headers.as_mut_ptr();
+            let $hcap = $out.headers.len();
+            let $hacc = accum;
+            match $hdr_expr {
+                Ok((end, count)) => {
+                    $out.method = method_span;
+                    $out.path = path_span;
+                    $out.version = version_val;
+                    $out.count = count;
+                    Ok(end)
+                }
+                Err(e) => {
+                    crate::span::reset_request($out);
+                    Err(e)
+                }
+            }
+        }
+    };
+    (
+        @response
+        cfg: $cfg:meta,
+        target_feature: $tf:meta,
+        entry: $entry:ident,
+        fused: $fused:ident,
+        accum: $accum:ident,
+        check_total: |$total:ident, $out:ident| $check_total:block,
+        line: |$lbuf:ident| $line_expr:expr,
+        headers: |$hbuf:ident, $htotal:ident, $hpos:ident, $hver:ident, $hptr:ident, $hcap:ident, $hacc:ident| $hdr_expr:expr
+    ) => {
+        #[$cfg]
+        #[$tf]
+        pub(crate) unsafe fn $entry<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+            unsafe { $accum::<N, false>(buf, out, None) }
+        }
+
+        #[$cfg]
+        #[$tf]
+        pub(crate) unsafe fn $fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+            unsafe { $accum::<N, true>(buf, out, Some(accum)) }
+        }
+
+        #[$cfg]
+        #[$tf]
+        #[inline]
+        unsafe fn $accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+            let $total = buf.len();
+            let $out = out;
+            $check_total
+            let $lbuf = buf;
+            let (version_val, code, reason_span, pos) = match $line_expr {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::span::reset_response($out);
+                    return Err(e);
+                }
+            };
+            let $hbuf = buf;
+            let $htotal = $total;
+            let $hpos = pos;
+            let $hver = version_val;
+            let $hptr = $out.headers.as_mut_ptr();
+            let $hcap = $out.headers.len();
+            let $hacc = accum;
+            match $hdr_expr {
+                Ok((end, count)) => {
+                    $out.version = version_val;
+                    $out.code = code;
+                    $out.reason = reason_span;
+                    $out.count = count;
+                    Ok(end)
+                }
+                Err(e) => {
+                    crate::span::reset_response($out);
+                    Err(e)
+                }
+            }
+        }
+    };
+}
+
 pub const MAX_TOTAL: usize = 1_048_576;
 pub mod runtime;
-pub(crate) mod strict;
 #[cfg(target_arch = "x86_64")]
 pub mod avx512;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

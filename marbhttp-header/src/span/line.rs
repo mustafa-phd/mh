@@ -281,24 +281,42 @@ pub(crate) fn path_valid(span: &[u8]) -> bool {
     true
 }
 
+#[inline(always)]
+fn parse_http_version_ge8(buf: &[u8], pos: usize) -> Result<u8, Error> {
+    const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
+    // SAFETY: caller guarantees buf.len() - pos >= 8.
+    let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
+    if (v ^ H10) & !(1u64 << 56) != 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(((v >> 56) & 1) as u8)
+}
+
+#[inline(always)]
+fn parse_http_version(buf: &[u8], pos: usize) -> Result<u8, Error> {
+    if buf.len() - pos < 8 {
+        let avail = &buf[pos..];
+        if avail != &b"HTTP/1."[..avail.len()] {
+            return Err(Error::Invalid);
+        }
+        return Err(Error::Incomplete);
+    }
+    parse_http_version_ge8(buf, pos)
+}
+
 // Version (8 bytes, HTTP/1.0 or HTTP/1.1) plus its line
 // terminator, shared by the scalar request line and both
 // AVX512 request-line paths. One definition, so a version
 // rule change cannot drift between paths.
 #[inline(always)]
 pub(crate) fn version_and_crlf(buf: &[u8], pos: usize) -> Result<(u8, usize), Error> {
-    const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
     const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
 
     let total = buf.len();
     let rem = total - pos;
     if rem >= 10 {
-        // SAFETY: rem >= 10, so pos..pos+10 is in bounds.
-        let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
-        if (v ^ H10) & !(1u64 << 56) != 0 {
-            return Err(Error::Invalid);
-        }
-        let version_val = ((v >> 56) & 1) as u8;
+        let version_val = parse_http_version_ge8(buf, pos)?;
+        // SAFETY: rem >= 10, so pos+8..pos+10 is in bounds.
         let nl = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos + 8) as *const u16) }.to_le();
         if nl == CRLF {
             return Ok((version_val, pos + 10));
@@ -308,19 +326,7 @@ pub(crate) fn version_and_crlf(buf: &[u8], pos: usize) -> Result<(u8, usize), Er
         }
         return Err(Error::Invalid);
     }
-    if rem < 8 {
-        let avail = &buf[pos..];
-        if avail != &b"HTTP/1."[..avail.len()] {
-            return Err(Error::Invalid);
-        }
-        return Err(Error::Incomplete);
-    }
-    // SAFETY: rem >= 8.
-    let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
-    if (v ^ H10) & !(1u64 << 56) != 0 {
-        return Err(Error::Invalid);
-    }
-    let version_val = ((v >> 56) & 1) as u8;
+    let version_val = parse_http_version(buf, pos)?;
     let pos = pos + 8;
     if pos >= total {
         return Err(Error::Incomplete);
@@ -339,17 +345,6 @@ pub(crate) fn version_and_crlf(buf: &[u8], pos: usize) -> Result<(u8, usize), Er
     } else {
         Err(Error::Invalid)
     }
-}
-
-// A truncated path is Invalid when any byte is outside
-// 33..=126; a clean ASCII prefix is Incomplete.
-pub(crate) fn path_truncated_is_invalid(span: &[u8]) -> bool {
-    for &b in span {
-        if !(33..=126).contains(&b) {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) enum PathScan {
@@ -408,7 +403,6 @@ pub(crate) fn path_scan(buf: &[u8], mut pos: usize) -> PathScan {
 #[inline(always)]
 pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize), Error> {
     const H11_200_OK_CR: u128 = u128::from_le_bytes(*b"HTTP/1.1 200 OK\r");
-    const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
 
     let total = buf.len();
     if total.saturating_sub(pos) >= 17 {
@@ -422,13 +416,9 @@ pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Sp
 
     let mut pos = skip_leading_empty_lines(buf, pos)?;
     let (version, code, b) = if total - pos >= 13 {
+        let version = parse_http_version_ge8(buf, pos)?;
         // SAFETY: pos..pos+13 is in bounds.
         let p = unsafe { buf.as_ptr().add(pos) };
-        let v = unsafe { core::ptr::read_unaligned(p as *const u64) }.to_le();
-        if (v ^ H10) & !(1u64 << 56) != 0 {
-            return Err(Error::Invalid);
-        }
-        let version = ((v >> 56) & 1) as u8;
         if unsafe { *p.add(8) } != b' ' {
             return Err(Error::Invalid);
         }
@@ -443,19 +433,7 @@ pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Sp
         pos += 12;
         (version, code, b)
     } else {
-        if total - pos < 8 {
-            let avail = &buf[pos..];
-            if avail != &b"HTTP/1."[..avail.len()] {
-                return Err(Error::Invalid);
-            }
-            return Err(Error::Incomplete);
-        }
-        // SAFETY: total - pos >= 8.
-        let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
-        if (v ^ H10) & !(1u64 << 56) != 0 {
-            return Err(Error::Invalid);
-        }
-        let version = ((v >> 56) & 1) as u8;
+        let version = parse_http_version(buf, pos)?;
         pos += 8;
         if pos >= total {
             return Err(Error::Incomplete);

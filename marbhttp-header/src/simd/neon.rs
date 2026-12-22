@@ -14,105 +14,55 @@ use marbhttp_header_secure::FramingState;
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::*;
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-pub(crate) unsafe fn parse_request_neon<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { parse_request_neon_accum(buf, out, None) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-pub(crate) unsafe fn parse_request_neon_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { parse_request_neon_accum(buf, out, Some(accum)) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn parse_request_neon_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
-    let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_request(out);
-        return Err(Error::Invalid);
-    }
-    let (method_span, path_span, version_val, pos) = match crate::span::parse_request_line(buf, 0) {
-        Ok(v) => v,
-        Err(e) => {
+define_tier_entry! {
+    @request
+    cfg: cfg(target_arch = "aarch64"),
+    target_feature: target_feature(enable = "neon"),
+    entry: parse_request_neon,
+    fused: parse_request_neon_fused,
+    accum: parse_request_neon_accum,
+    check_total: |total, out| {
+        if total > MAX_TOTAL {
             crate::span::reset_request(out);
-            return Err(e);
+            return Err(Error::Invalid);
         }
-    };
-    let res = if total < 64 {
-        crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
-    } else {
-        unsafe { neon_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
-    };
-    match res {
-        Ok((end, count)) => {
-            out.method = method_span;
-            out.path = path_span;
-            out.version = version_val;
-            out.count = count;
-            Ok(end)
-        }
-        Err(e) => {
-            crate::span::reset_request(out);
-            Err(e)
+    },
+    line: |buf| crate::span::parse_request_line(buf, 0),
+    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+        if total < 64 {
+            crate::simd::swar::swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+        } else {
+            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-pub(crate) unsafe fn parse_response_neon<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    unsafe { parse_response_neon_accum(buf, out, None) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-pub(crate) unsafe fn parse_response_neon_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { parse_response_neon_accum(buf, out, Some(accum)) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn parse_response_neon_accum<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
-    let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_response(out);
-        return Err(Error::Invalid);
-    }
-    let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
-        Ok(v) => v,
-        Err(e) => {
+define_tier_entry! {
+    @response
+    cfg: cfg(target_arch = "aarch64"),
+    target_feature: target_feature(enable = "neon"),
+    entry: parse_response_neon,
+    fused: parse_response_neon_fused,
+    accum: parse_response_neon_accum,
+    check_total: |total, out| {
+        if total > MAX_TOTAL {
             crate::span::reset_response(out);
-            return Err(e);
+            return Err(Error::Invalid);
         }
-    };
-    let res = if total < 64 {
-        crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
-    } else {
-        unsafe { neon_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
-    };
-    match res {
-        Ok((end, count)) => {
-            out.version = version_val;
-            out.code = code;
-            out.reason = reason_span;
-            out.count = count;
-            Ok(end)
-        }
-        Err(e) => {
-            crate::span::reset_response(out);
-            Err(e)
+    },
+    line: |buf| crate::span::parse_response_line(buf, 0),
+    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+        if total < 64 {
+            crate::simd::swar::swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+        } else {
+            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
         }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn neon_parse_headers_into(
+unsafe fn neon_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,
@@ -208,14 +158,16 @@ unsafe fn neon_parse_headers_into(
                 },
             );
         }
-        if let Some(a) = accum.as_deref_mut() {
-            a.header(
-                buf,
-                Span { off: nstart as u32, len: nlen as u32 },
-                Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                version_val,
-                is_cr,
-            );
+        if FUSED {
+            if let Some(a) = accum.as_deref_mut() {
+                a.header(
+                    buf,
+                    Span { off: nstart as u32, len: nlen as u32 },
+                    Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                    version_val,
+                    is_cr,
+                );
+            }
         }
         count += 1;
     }

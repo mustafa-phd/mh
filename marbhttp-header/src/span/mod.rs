@@ -58,32 +58,42 @@ pub struct RequestN<const N: usize> {
 /// The default request: capacity 48 headers. Larger
 /// capacities use `RequestN<N>`.
 pub type Request = RequestN<MAX_HEADERS>;
+#[inline]
+fn span_slice(buf: &[u8], s: Span) -> &[u8] {
+    &buf[s.off as usize..(s.off + s.len) as usize]
+}
+#[inline]
+fn header_slice_at<'a>(headers: &[Header], buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) {
+    let h = headers[i];
+    (span_slice(buf, h.name), span_slice(buf, h.value))
+}
+#[inline]
+fn header_slice_checked_at<'a>(headers: &[Header], count: usize, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> {
+    if i >= count { return None; }
+    let h = headers[i];
+    let noff = h.name.off as usize;
+    let nend = noff.checked_add(h.name.len as usize)?;
+    let voff = h.value.off as usize;
+    let vend = voff.checked_add(h.value.len as usize)?;
+    if nend > buf.len() || vend > buf.len() { return None; }
+    Some((&buf[noff..nend], &buf[voff..vend]))
+}
 impl<const N: usize> Default for RequestN<N> { fn default() -> Self { RequestN { method: Span::default(), path: Span::default(), version: 0, headers: [Header::default(); N], count: 0 } } }
 impl<const N: usize> RequestN<N> {
     /// The parsed headers as a slice.
     pub fn headers_slice(&self) -> &[Header] { &self.headers[..self.count] }
     /// The method bytes in `buf`, the buffer that was parsed.
-    pub fn method_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] { &buf[self.method.off as usize..(self.method.off + self.method.len) as usize] }
+    pub fn method_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] { span_slice(buf, self.method) }
     /// The request-target bytes in `buf`, the buffer that was parsed.
-    pub fn path_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] { &buf[self.path.off as usize..(self.path.off + self.path.len) as usize] }
+    pub fn path_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] { span_slice(buf, self.path) }
     /// The name and value bytes of header `i` in `buf`, the buffer
     /// that was parsed. Panics on a wrong buffer or an out-of-range
     /// index; use `header_slice_checked` for untrusted spans.
-    pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) {
-        let h = self.headers[i];
-        (&buf[h.name.off as usize..(h.name.off + h.name.len) as usize], &buf[h.value.off as usize..(h.value.off + h.value.len) as usize])
-    }
+    pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) { header_slice_at(&self.headers, buf, i) }
     // Checked accessor: spans carry no lifetime, so the unchecked
     // form panics on a wrong buffer; this returns None for
     // i >= count, a span past buf.len(), or an off+len overflow.
-    pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> {
-        if i >= self.count { return None; }
-        let h = self.headers[i];
-        let noff = h.name.off as usize; let nend = noff.checked_add(h.name.len as usize)?;
-        let voff = h.value.off as usize; let vend = voff.checked_add(h.value.len as usize)?;
-        if nend > buf.len() || vend > buf.len() { return None; }
-        Some((&buf[noff..nend], &buf[voff..vend]))
-    }
+    pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> { header_slice_checked_at(&self.headers, self.count, buf, i) }
 }
 /// The output of `parse_response`: spans into the original buffer,
 /// never owned copies. `N` is the header capacity; `Response`
@@ -120,31 +130,14 @@ impl<const N: usize> ResponseN<N> {
     /// The parsed headers as a slice.
     pub fn headers_slice(&self) -> &[Header] { &self.headers[..self.count] }
     /// The reason-phrase bytes in `buf`, the buffer that was parsed.
-    pub fn reason_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
-        &buf[self.reason.off as usize..(self.reason.off + self.reason.len) as usize]
-    }
+    pub fn reason_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] { span_slice(buf, self.reason) }
     /// The name and value bytes of header `i` in `buf`, the buffer
     /// that was parsed. Panics on a wrong buffer or an out-of-range
     /// index; use `header_slice_checked` for untrusted spans.
-    pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) {
-        let h = self.headers[i];
-        (
-            &buf[h.name.off as usize..(h.name.off + h.name.len) as usize],
-            &buf[h.value.off as usize..(h.value.off + h.value.len) as usize],
-        )
-    }
+    pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) { header_slice_at(&self.headers, buf, i) }
     /// Checked accessor returning `None` for `i >= count`, a span
     /// past `buf.len()`, or an `off + len` overflow.
-    pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> {
-        if i >= self.count { return None; }
-        let h = self.headers[i];
-        let noff = h.name.off as usize;
-        let nend = noff.checked_add(h.name.len as usize)?;
-        let voff = h.value.off as usize;
-        let vend = voff.checked_add(h.value.len as usize)?;
-        if nend > buf.len() || vend > buf.len() { return None; }
-        Some((&buf[noff..nend], &buf[voff..vend]))
-    }
+    pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> { header_slice_checked_at(&self.headers, self.count, buf, i) }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Parse errors. `TooManyHeaders` is parser-internal, not a
@@ -185,18 +178,15 @@ impl core::error::Error for Error {}
 pub struct ParseCursor { pub offset: u32, pub count: u32, pub scan: u32, pub aux: u32, pub phase: u8 }
 
 pub(crate) mod line;
-pub(crate) mod cursor;
 pub(crate) mod secure;
 
 pub(crate) use crate::simd::runtime::{dispatch_parse, dispatch_parse_response};
 #[cfg(test)]
 pub(crate) use crate::simd::runtime::{has_avx512, has_avx2, has_sse42};
 pub(crate) use line::{
-    count_leading_empty_lines, parse_request_line, parse_response_line, path_truncated_is_invalid,
-    path_valid, request_line_path_resume, request_line_prefix, version_and_crlf,
+    count_leading_empty_lines, parse_request_line, parse_response_line, path_valid,
+    request_line_path_resume, request_line_prefix, version_and_crlf,
 };
-pub use cursor::parse_request_resume;
-pub(crate) use cursor::parse_request_internal_resume;
 pub use secure::{
     parse_request_secure, parse_request_secure_default, parse_request_secure_default_resume,
     parse_request_secure_resume, parse_response_secure, parse_response_secure_default,
@@ -210,6 +200,26 @@ pub(crate) use marbhttp_header_secure::FramingState;
 
 pub(crate) fn reset_request<const N: usize>(out: &mut RequestN<N>) { out.method = Span::default(); out.path = Span::default(); out.version = 0; out.count = 0; }
 pub(crate) fn reset_response<const N: usize>(out: &mut ResponseN<N>) { out.version = 0; out.code = 0; out.reason = Span::default(); out.count = 0; }
+
+#[inline(always)]
+fn parse_capped<T>(
+    buf: &[u8],
+    out: &mut T,
+    parse: impl FnOnce(&[u8], &mut T) -> Result<usize, Error>,
+    reset: fn(&mut T),
+) -> Result<usize, Error> {
+    // The cap bounds the HEAD, not the buffer: dispatch
+    // targets see at most the cap prefix, so a big buffer
+    // with a small head parses (spans index the head only),
+    // while a head that does not complete within the cap is
+    // Invalid, never Incomplete.
+    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
+    match parse(head, out) {
+        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset(out); Err(Error::Invalid) }
+        Err(e) => { reset(out); Err(e) }
+        Ok(n) => Ok(n),
+    }
+}
 
 /// Parses a complete request head into `out`, returning the consumed
 /// head length. Syntax only: any token method, ASCII-only path,
@@ -226,18 +236,7 @@ pub fn parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Resul
 }
 #[inline]
 pub(crate) fn parse_request_internal<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    // The cap bounds the HEAD, not the buffer: dispatch
-    // targets see at most the cap prefix, so a big buffer
-    // with a small head parses (spans index the head only),
-    // while a head that does not complete within the cap is
-    // Invalid, never Incomplete.
-    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    let r = dispatch_parse(head, out);
-    match r {
-        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_request(out); Err(Error::Invalid) }
-        Err(_) => { reset_request(out); r }
-        Ok(_) => r,
-    }
+    parse_capped(buf, out, dispatch_parse, reset_request)
 }
 
 /// parse_request_internal with secure framing fused into the
@@ -247,12 +246,26 @@ pub(crate) fn parse_request_internal<const N: usize>(buf: &[u8], out: &mut Reque
 /// the framing verdicts after the parse, in validator order.
 #[inline]
 pub(crate) fn parse_request_internal_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    parse_capped(buf, out, |h, o| crate::simd::runtime::dispatch_parse_fused(h, o, accum), reset_request)
+}
+
+/// Resumable form of `parse_request` for a growing buffer: the caller
+/// keeps the same `out` across calls and only extends the buffer.
+/// `Incomplete` leaves the validated prefix in `out` and the cursor
+/// inside the in-progress line at the proven frontier, so completed
+/// lines and the proven part of the current line are never
+/// rescanned. On any `Err`, `out` and the cursor reset; on `Ok`, the
+/// cursor resets to default. SWAR only, by design.
+pub fn parse_request_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
+    match parse_request_internal_resume(buf, out, cursor) { Err(Error::TooManyHeaders) => Err(Error::Invalid), r => r }
+}
+pub(crate) fn parse_request_internal_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
     let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    let r = crate::simd::runtime::dispatch_parse_fused(head, out, accum);
-    match r {
-        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_request(out); Err(Error::Invalid) }
-        Err(_) => { reset_request(out); r }
-        Ok(_) => r,
+    match scalar_parse_request_resume(head, out, cursor) {
+        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_request(out); *cursor = ParseCursor::default(); Err(Error::Invalid) }
+        Err(Error::Incomplete) => Err(Error::Incomplete),
+        Err(e) => { reset_request(out); *cursor = ParseCursor::default(); Err(e) }
+        Ok(n) => { *cursor = ParseCursor::default(); Ok(n) }
     }
 }
 
@@ -272,13 +285,7 @@ pub fn parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Res
 }
 #[inline]
 pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    let r = dispatch_parse_response(head, out);
-    match r {
-        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_response(out); Err(Error::Invalid) }
-        Err(_) => { reset_response(out); r }
-        Ok(_) => r,
-    }
+    parse_capped(buf, out, dispatch_parse_response, reset_response)
 }
 
 /// `parse_response_internal` with secure framing fused into the
@@ -288,13 +295,7 @@ pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut Resp
 /// the framing verdicts after the parse.
 #[inline]
 pub(crate) fn parse_response_internal_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    let r = crate::simd::runtime::dispatch_parse_response_fused(head, out, accum);
-    match r {
-        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_response(out); Err(Error::Invalid) }
-        Err(_) => { reset_response(out); r }
-        Ok(_) => r,
-    }
+    parse_capped(buf, out, |h, o| crate::simd::runtime::dispatch_parse_response_fused(h, o, accum), reset_response)
 }
 
 #[allow(dead_code)]
@@ -367,11 +368,18 @@ pub(crate) fn scalar_parse_request_resume<const N: usize>(buf: &[u8], out: &mut 
 }
 
 #[cfg(test)]
+mod test_support {
+    use super::*;
+    pub(super) fn sec(buf: &[u8]) -> Result<SecureStatus, SecureError> { let mut out = Request::default(); parse_request_secure(buf, &mut out, &SecureConfig::default()) }
+    pub(super) fn sec_err(buf: &[u8]) -> SecureError { sec(buf).unwrap_err() }
+    pub(super) fn lcg(st: &mut u64) -> u64 { *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *st >> 33 }
+}
+
+#[cfg(test)]
 mod span_secure_tests {
     use super::*;
+    use super::test_support::{lcg, sec, sec_err};
     fn req(buf: &[u8]) -> Request { let mut out = Request::default(); parse_request(buf, &mut out).unwrap(); out }
-    fn sec(buf: &[u8]) -> Result<SecureStatus, SecureError> { let mut out = Request::default(); parse_request_secure(buf, &mut out, &SecureConfig::default()) }
-    fn sec_err(buf: &[u8]) -> SecureError { sec(buf).unwrap_err() }
     #[test]
     fn tight_matches_scalar_on_method_path_headers() {
         let cases: &[&[u8]] = &[
@@ -391,7 +399,6 @@ mod span_secure_tests {
     #[test]
     fn path_valid_swar_matches_scalar_oracle() {
         fn oracle(span: &[u8]) -> bool { for &b in span { if !(33..=126).contains(&b) { return false; } } true }
-        fn lcg(st: &mut u64) -> u64 { *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *st >> 33 }
         for b in 0..=255u8 { assert_eq!(path_valid(&[b; 8]), oracle(&[b; 8]), "chunk byte {:#x}", b); assert_eq!(path_valid(&[b; 9]), oracle(&[b; 9]), "chunk+tail byte {:#x}", b); }
         for pos in 0..16 { for bad in [0u8, 9, 31, 32, 127, 128, 200, 255] { let mut s = [b'a'; 16]; s[pos] = bad; assert_eq!(path_valid(&s), oracle(&s), "pos {} bad {:#x}", pos, bad); } }
         assert!(!path_valid("/café".as_bytes()));
@@ -681,8 +688,7 @@ mod span_secure_tests {
 #[cfg(test)]
 mod secure_and_tier_tests {
     use super::*;
-    fn sec(buf: &[u8]) -> Result<SecureStatus, SecureError> { let mut out = Request::default(); parse_request_secure(buf, &mut out, &SecureConfig::default()) }
-    fn sec_err(buf: &[u8]) -> SecureError { sec(buf).unwrap_err() }
+    use super::test_support::{sec, sec_err};
     fn both(buf: &[u8]) -> (Result<usize, Error>, Result<usize, Error>) { let mut a = Request::default(); let ra = parse_request(buf, &mut a); let mut b = Request::default(); let rb = scalar_parse_request(buf, &mut b); (ra, rb) }
     fn verdicts_match(buf: &[u8]) { let (a, b) = both(buf); assert_eq!(a, b, "AVX vs scalar verdict for {:?}", buf); }
     #[test]
@@ -1302,6 +1308,7 @@ mod span_boundary_tests {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+    use super::test_support::lcg;
     fn scratch(buf: &[u8]) -> (Result<usize, Error>, Request) { let mut out = Request::default(); let r = parse_request(buf, &mut out); (r, out) }
     fn same_request(a: &Request, b: &Request) { assert_eq!(a.method, b.method); assert_eq!(a.path, b.path); assert_eq!(a.version, b.version); assert_eq!(a.count, b.count); for i in 0..a.count { assert_eq!(a.headers[i], b.headers[i], "header {}", i); } }
     fn feed_all(buf: &[u8], step: usize) -> (Result<usize, Error>, Request, ParseCursor) {
@@ -1325,7 +1332,6 @@ mod resume_tests {
     }
     #[test]
     fn resume_random_chunks_match_scratch() {
-        fn lcg(st: &mut u64) -> u64 { *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *st >> 33 }
         for (full, seed) in [(hdr40(), 0x1234u64), (big_like(), 0xabcdefu64)] {
             let mut st = seed; let mut out = Request::default(); let mut cur = ParseCursor::default(); let mut n = 0usize; let mut r: Result<usize, Error> = Err(Error::Incomplete);
             while n < full.len() { let step = 1 + (lcg(&mut st) % 317) as usize; n = (n + step).min(full.len()); r = parse_request_resume(&full[..n], &mut out, &mut cur); if n < full.len() { assert_eq!(r, Err(Error::Incomplete)); } }

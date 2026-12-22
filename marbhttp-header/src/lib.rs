@@ -29,7 +29,6 @@ use core::str;
 pub mod span;
 pub mod lazy;
 mod simd;
-mod bytes;
 mod scan;
 mod headers;
 mod lines;
@@ -184,6 +183,84 @@ impl ParserConfig {
         scan::Cfg { spaces_after_name: self.allow_spaces_after_header_name_in_responses, folding: self.allow_obsolete_multiline_headers_in_responses, space_before_first: self.allow_space_before_first_header_name, ignore: self.ignore_invalid_headers_in_responses, multi_req: false, multi_resp: self.allow_multiple_spaces_in_response_status_delimiters }
     }
 }
+#[inline(always)]
+fn finalize_headers<'h, 'b>(
+    headers: &mut &'h mut [Header<'b>],
+    parse: impl FnOnce(*mut Header<'b>, usize) -> Result<(usize, usize)>,
+) -> Result<usize> {
+    let orig = core::mem::take(headers);
+    match parse(orig.as_mut_ptr(), orig.len()) {
+        Ok(Status::Complete((pos, count))) => {
+            *headers = &mut orig[..count];
+            Ok(Status::Complete(pos))
+        }
+        Ok(Status::Partial) => {
+            *headers = orig;
+            Ok(Status::Partial)
+        }
+        Err(e) => {
+            *headers = orig;
+            Err(e)
+        }
+    }
+}
+
+#[inline(always)]
+fn finalize_uninit_headers<'h, 'b>(
+    out: &mut &'h mut [Header<'b>],
+    headers: &'h mut [MaybeUninit<Header<'b>>],
+    parse: impl FnOnce(*mut Header<'b>, usize) -> Result<(usize, usize)>,
+) -> Result<usize> {
+    let dst_ptr = headers.as_mut_ptr() as *mut Header<'b>;
+    let dst_len = headers.len();
+    match parse(dst_ptr, dst_len) {
+        Ok(Status::Complete((pos, count))) => {
+            // SAFETY: count <= dst_len, checked here.
+            assert!(count <= dst_len);
+            *out = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(dst_ptr, count) };
+            Ok(Status::Complete(pos))
+        }
+        Ok(Status::Partial) => Ok(Status::Partial),
+        Err(e) => Err(e),
+    }
+}
+
+#[inline(always)]
+fn parse_request_fields<'b>(
+    buf: &'b [u8],
+    config: &ParserConfig,
+    dst_ptr: *mut Header<'b>,
+    dst_len: usize,
+    method_out: &mut Option<&'b str>,
+    path_out: &mut Option<&'b str>,
+    version_out: &mut Option<u8>,
+) -> Result<(usize, usize)> {
+    let (mut method, mut path, mut version) = (None, None, None);
+    let res = parse_request_core(buf, config.to_cfg_req(), simd::runtime::feature_bits(), dst_ptr, dst_len, &mut method, &mut path, &mut version);
+    *method_out = method;
+    *path_out = path;
+    *version_out = version;
+    res
+}
+
+#[inline(always)]
+fn parse_response_fields<'b>(
+    buf: &'b [u8],
+    config: &ParserConfig,
+    dst_ptr: *mut Header<'b>,
+    dst_len: usize,
+    version_out: &mut Option<u8>,
+    code_out: &mut Option<u16>,
+    reason_out: &mut Option<&'b str>,
+) -> Result<(usize, usize)> {
+    let (mut version, mut code, mut reason) = (None, None, None);
+    let res = parse_response_core(buf, config.to_cfg_resp(), simd::runtime::feature_bits(), dst_ptr, dst_len, &mut version, &mut code, &mut reason);
+    *version_out = version;
+    *code_out = code;
+    *reason_out = reason;
+    res
+}
+
 /// A parsed Request.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Request<'headers, 'buf> {
@@ -204,56 +281,17 @@ impl<'h, 'b> Request<'h, 'b> {
     pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_with_config_and_uninit_headers(buf, &Default::default(), headers) }
     #[inline]
     fn parse_with_config_and_uninit_headers(&mut self, buf: &'b [u8], config: &ParserConfig, headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        let cfg = config.to_cfg_req();
-        let feat = simd::strict::feature_bits();
-        let dst_ptr = headers.as_mut_ptr() as *mut Header;
-        let dst_len = headers.len();
-        let mut method: Option<&'b str> = None;
-        let mut path: Option<&'b str> = None;
-        let mut version: Option<u8> = None;
-        let res = parse_request_core(buf, cfg, feat, dst_ptr, dst_len, &mut method, &mut path, &mut version);
-        self.method = method;
-        self.path = path;
-        self.version = version;
-        match res {
-            Ok(Status::Complete((pos, count))) => {
-                // SAFETY: count <= dst_len, checked here.
-                assert!(count <= dst_len);
-                self.headers = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(dst_ptr, count) };
-                Ok(Status::Complete(pos))
-            }
-            Ok(Status::Partial) => Ok(Status::Partial),
-            Err(e) => Err(e),
-        }
+        let (m, p, v) = (&mut self.method, &mut self.path, &mut self.version);
+        finalize_uninit_headers(&mut self.headers, headers, |dst_ptr, dst_len| {
+            parse_request_fields(buf, config, dst_ptr, dst_len, m, p, v)
+        })
     }
     #[inline]
     fn parse_with_config(&mut self, buf: &'b [u8], config: &ParserConfig) -> Result<usize> {
-        let orig = core::mem::take(&mut self.headers);
-        let dst_ptr = orig.as_mut_ptr();
-        let dst_len = orig.len();
-        let cfg = config.to_cfg_req();
-        let feat = simd::strict::feature_bits();
-        let mut method: Option<&'b str> = None;
-        let mut path: Option<&'b str> = None;
-        let mut version: Option<u8> = None;
-        let res = parse_request_core(buf, cfg, feat, dst_ptr, dst_len, &mut method, &mut path, &mut version);
-        self.method = method;
-        self.path = path;
-        self.version = version;
-        match res {
-            Ok(Status::Complete((pos, count))) => {
-                self.headers = &mut orig[..count];
-                Ok(Status::Complete(pos))
-            }
-            Ok(Status::Partial) => {
-                self.headers = orig;
-                Ok(Status::Partial)
-            }
-            Err(e) => {
-                self.headers = orig;
-                Err(e)
-            }
-        }
+        let (m, p, v) = (&mut self.method, &mut self.path, &mut self.version);
+        finalize_headers(&mut self.headers, |dst_ptr, dst_len| {
+            parse_request_fields(buf, config, dst_ptr, dst_len, m, p, v)
+        })
     }
     /// Try to parse a buffer of bytes into the Request.
     pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_with_config(buf, &Default::default()) }
@@ -278,56 +316,17 @@ impl<'h, 'b> Response<'h, 'b> {
     pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_with_config(buf, &ParserConfig::default()) }
     #[inline]
     fn parse_with_config(&mut self, buf: &'b [u8], config: &ParserConfig) -> Result<usize> {
-        let orig = core::mem::take(&mut self.headers);
-        let dst_ptr = orig.as_mut_ptr();
-        let dst_len = orig.len();
-        let cfg = config.to_cfg_resp();
-        let feat = simd::strict::feature_bits();
-        let mut version: Option<u8> = None;
-        let mut code: Option<u16> = None;
-        let mut reason: Option<&'b str> = None;
-        let res = parse_response_core(buf, cfg, feat, dst_ptr, dst_len, &mut version, &mut code, &mut reason);
-        self.version = version;
-        self.code = code;
-        self.reason = reason;
-        match res {
-            Ok(Status::Complete((pos, count))) => {
-                self.headers = &mut orig[..count];
-                Ok(Status::Complete(pos))
-            }
-            Ok(Status::Partial) => {
-                self.headers = orig;
-                Ok(Status::Partial)
-            }
-            Err(e) => {
-                self.headers = orig;
-                Err(e)
-            }
-        }
+        let (v, c, r) = (&mut self.version, &mut self.code, &mut self.reason);
+        finalize_headers(&mut self.headers, |dst_ptr, dst_len| {
+            parse_response_fields(buf, config, dst_ptr, dst_len, v, c, r)
+        })
     }
     #[inline]
     fn parse_with_config_and_uninit_headers(&mut self, buf: &'b [u8], config: &ParserConfig, headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        let cfg = config.to_cfg_resp();
-        let feat = simd::strict::feature_bits();
-        let dst_ptr = headers.as_mut_ptr() as *mut Header;
-        let dst_len = headers.len();
-        let mut version: Option<u8> = None;
-        let mut code: Option<u16> = None;
-        let mut reason: Option<&'b str> = None;
-        let res = parse_response_core(buf, cfg, feat, dst_ptr, dst_len, &mut version, &mut code, &mut reason);
-        self.version = version;
-        self.code = code;
-        self.reason = reason;
-        match res {
-            Ok(Status::Complete((pos, count))) => {
-                // SAFETY: count <= dst_len, checked here.
-                assert!(count <= dst_len);
-                self.headers = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(dst_ptr, count) };
-                Ok(Status::Complete(pos))
-            }
-            Ok(Status::Partial) => Ok(Status::Partial),
-            Err(e) => Err(e),
-        }
+        let (v, c, r) = (&mut self.version, &mut self.code, &mut self.reason);
+        finalize_uninit_headers(&mut self.headers, headers, |dst_ptr, dst_len| {
+            parse_response_fields(buf, config, dst_ptr, dst_len, v, c, r)
+        })
     }
 }
 /// Represents a parsed header.
@@ -350,11 +349,7 @@ impl fmt::Debug for Header<'_> {
 pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
 /// Parse a buffer of bytes as headers.
 pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
-    let dst_ptr = dst.as_mut_ptr();
-    let dst_len = dst.len();
-    let feat = simd::strict::feature_bits();
-    let cfg = scan::Cfg::default();
-    let res = if cfg.is_simd() { headers::parse_headers_simd(src, 0, dst_ptr, dst_len, feat) } else { headers::parse_headers_scalar(src, 0, dst_ptr, dst_len, cfg) };
+    let res = headers::parse_headers_simd(src, 0, dst.as_mut_ptr(), dst.len(), simd::runtime::feature_bits());
     match res {
         Ok(Status::Complete((pos, count))) => Ok(Status::Complete((pos, &dst[..count]))),
         Ok(Status::Partial) => Ok(Status::Partial),
@@ -456,41 +451,131 @@ pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, Inva
     }
     Ok(Status::Complete((pos + 2, size)))
 }
+#[doc(hidden)]
+pub struct Bytes<'a> {
+    start: *const u8,
+    end: *const u8,
+    cursor: *const u8,
+    phantom: core::marker::PhantomData<&'a ()>,
+}
+impl<'a> Bytes<'a> {
+    #[inline]
+    pub fn new(slice: &'a [u8]) -> Bytes<'a> {
+        let start = slice.as_ptr();
+        let end = unsafe { start.add(slice.len()) };
+        Bytes { start, end, cursor: start, phantom: core::marker::PhantomData }
+    }
+    #[inline]
+    pub fn pos(&self) -> usize { self.cursor as usize - self.start as usize }
+    /// # Safety
+    ///
+    /// The cursor must point within the original slice bounds.
+    #[inline]
+    pub unsafe fn peek_ahead(&self, n: usize) -> Option<u8> {
+        // SAFETY: check distance before add; adding first could wrap.
+        if n >= self.len() { return None; }
+        let p = unsafe { self.cursor.add(n) };
+        if p < self.end { Some(unsafe { *p }) } else { None }
+    }
+    #[inline]
+    pub fn peek_n<const N: usize>(&self) -> Option<[u8; N]> { self.as_ref().get(..N)?.try_into().ok() }
+    /// # Safety
+    ///
+    /// At least 1 byte must remain in the buffer.
+    #[inline]
+    pub unsafe fn bump(&mut self) { unsafe { self.advance(1) } }
+    /// # Safety
+    ///
+    /// `n` must be less than or equal to `self.len()`.
+    #[inline]
+    pub unsafe fn advance(&mut self, n: usize) {
+        // SAFETY: assert, not debug_assert; a caller bug must panic.
+        assert!(n <= self.len());
+        self.cursor = unsafe { self.cursor.add(n) };
+    }
+    #[inline]
+    pub fn len(&self) -> usize { self.end as usize - self.cursor as usize }
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    #[inline]
+    pub fn slice(&mut self) -> &'a [u8] {
+        let slice = unsafe { slice_from_ptr_range(self.start, self.cursor) };
+        self.commit();
+        slice
+    }
+    /// # Safety
+    ///
+    /// `skip` must not exceed the number of uncommitted bytes (`self.pos()`).
+    #[inline]
+    pub unsafe fn slice_skip(&mut self, skip: usize) -> &'a [u8] {
+        // SAFETY: panic on a skip past start.
+        assert!(skip <= self.cursor as usize - self.start as usize);
+        let head = unsafe { slice_from_ptr_range(self.start, self.cursor.sub(skip)) };
+        self.commit();
+        head
+    }
+    #[inline]
+    pub fn commit(&mut self) { self.start = self.cursor; }
+    /// # Safety
+    ///
+    /// `n` must be less than or equal to `self.len()`.
+    #[inline]
+    pub unsafe fn advance_and_commit(&mut self, n: usize) { unsafe { self.advance(n) }; self.commit(); }
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 { self.cursor }
+    #[inline]
+    pub fn start(&self) -> *const u8 { self.start }
+    #[inline]
+    pub fn end(&self) -> *const u8 { self.end }
+    /// # Safety
+    ///
+    /// `ptr` must point within `[self.start(), self.end()]`.
+    #[inline]
+    pub unsafe fn set_cursor(&mut self, ptr: *const u8) {
+        assert!(ptr >= self.start && ptr <= self.end);
+        self.cursor = ptr;
+    }
+}
+impl AsRef<[u8]> for Bytes<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] { unsafe { slice_from_ptr_range(self.cursor, self.end) } }
+}
+#[inline]
+unsafe fn slice_from_ptr_range<'a>(start: *const u8, end: *const u8) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}
+impl Iterator for Bytes<'_> {
+    type Item = u8;
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        if self.cursor < self.end { unsafe { let b = *self.cursor; self.bump(); Some(b) } } else { None }
+    }
+}
 /// Internal benchmark helpers, not fit for public consumption.
 #[doc(hidden)]
 pub mod _benchable {
     pub use super::parse_method;
     pub use super::parse_uri;
     pub use super::parse_version;
-    pub use super::bytes::Bytes;
+    pub use super::Bytes;
 }
 /// Parse an HTTP version from a `Bytes` cursor, for benchmarks.
 #[inline]
 #[doc(hidden)]
-pub fn parse_version(bytes: &mut bytes::Bytes) -> Result<u8> {
-    if let Some(eight) = bytes.peek_n::<8>() {
-        const H10: u64 = u64::from_ne_bytes(*b"HTTP/1.0");
-        const H11: u64 = u64::from_ne_bytes(*b"HTTP/1.1");
-        unsafe { bytes.advance(8); }
-        return match u64::from_ne_bytes(eight) {
-            H10 => Ok(Status::Complete(0)),
-            H11 => Ok(Status::Complete(1)),
-            _ => Err(Error::Version),
-        };
-    }
+pub fn parse_version(bytes: &mut Bytes) -> Result<u8> {
     let mut pos = 0usize;
-    let prefix = b"HTTP/1.";
-    let rem = bytes.len();
-    while pos < rem {
-        if bytes.as_ref()[pos] != prefix[pos] { return Err(Error::Version); }
-        pos += 1;
+    let res = scan::parse_version_at(bytes.as_ref(), &mut pos);
+    if pos > 0 {
+        unsafe { bytes.advance(pos); }
+    } else if matches!(res, Err(Error::Version)) && bytes.len() >= 8 {
+        unsafe { bytes.advance(8); }
     }
-    Ok(Status::Partial)
+    res
 }
 /// Parse a method from a `Bytes` cursor, for benchmarks.
 #[inline]
 #[doc(hidden)]
-pub fn parse_method<'a>(bytes: &mut bytes::Bytes<'a>) -> Result<&'a str> {
+pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     let rem = bytes.as_ref();
     if let Some((_mlen, mws)) = crate::span::line::match_known_method(rem, 0) {
         unsafe { bytes.advance(mws); }
@@ -515,11 +600,11 @@ pub fn parse_method<'a>(bytes: &mut bytes::Bytes<'a>) -> Result<&'a str> {
 /// Parse a URI from a `Bytes` cursor, for benchmarks.
 #[inline]
 #[doc(hidden)]
-pub fn parse_uri<'a>(bytes: &mut bytes::Bytes<'a>) -> Result<&'a str> {
+pub fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     let ptr = bytes.as_ptr();
     let len = bytes.len();
     let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let feat = simd::strict::feature_bits();
+    let feat = simd::runtime::feature_bits();
     match scan::scan_uri(slice, 0, feat) {
         scan::SpaceScan::Space(sp, has_high) => {
             if sp == 0 { return Err(Error::Token); }
@@ -1477,427 +1562,181 @@ mod tests {
         assert_eq!(result, Err(crate::Error::Status));
     }
 
-    #[test]
-    fn test_response_with_empty_header_name() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\n: hello\r\nBread: baguette\r\n\r\n";
-
+    fn assert_resp_cfg(cfg: &crate::ParserConfig, input: &[u8], expected: crate::Result<usize>, expected_headers: &[(&str, &[u8])]) {
         let mut headers = [EMPTY_HEADER; 2];
         let mut response = Response::new(&mut headers[..]);
+        assert_eq!(cfg.parse_response(&mut response, input), expected);
+        if expected.is_ok() && !expected_headers.is_empty() {
+            assert_eq!(response.version.unwrap(), 1);
+            assert_eq!(response.code.unwrap(), 200);
+            assert_eq!(response.reason.unwrap(), "OK");
+            assert_eq!(response.headers.len(), expected_headers.len());
+            for (h, &(name, val)) in response.headers.iter().zip(expected_headers) {
+                assert_eq!(h.name, name);
+                assert_eq!(h.value, val);
+            }
+        }
+    }
 
-        let result = crate::ParserConfig::default()
-            .allow_spaces_after_header_name_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
+    fn assert_req_cfg(cfg: &crate::ParserConfig, input: &[u8], expected: crate::Result<usize>, expected_headers: &[(&str, &[u8])]) {
+        let mut headers = [EMPTY_HEADER; 2];
+        let mut request = Request::new(&mut headers[..]);
+        assert_eq!(cfg.parse_request(&mut request, input), expected);
+        if expected.is_ok() && !expected_headers.is_empty() {
+            assert_eq!(request.version.unwrap(), 1);
+            assert_eq!(request.method.unwrap(), "GET");
+            assert_eq!(request.path.unwrap(), "/");
+            assert_eq!(request.headers.len(), expected_headers.len());
+            for (h, &(name, val)) in request.headers.iter().zip(expected_headers) {
+                assert_eq!(h.name, name);
+                assert_eq!(h.value, val);
+            }
+        }
+    }
 
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Ok(Status::Complete(45)));
-
-        assert_eq!(response.version.unwrap(), 1);
-        assert_eq!(response.code.unwrap(), 200);
-        assert_eq!(response.reason.unwrap(), "OK");
-        assert_eq!(response.headers.len(), 1);
-        assert_eq!(response.headers[0].name, "Bread");
-        assert_eq!(response.headers[0].value, &b"baguette"[..]);
+    #[test]
+    fn test_response_with_empty_header_name() {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n: hello\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(crate::ParserConfig::default().allow_spaces_after_header_name_in_responses(true), RESPONSE, Err(crate::Error::HeaderName), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Ok(Status::Complete(45)), &[("Bread", b"baguette")]);
     }
 
     #[test]
     fn test_request_with_empty_header_name() {
-        const RESPONSE: &[u8] =
-            b"GET / HTTP/1.1\r\n: hello\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, RESPONSE);
-        assert_eq!(result, Ok(Status::Complete(44)));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\n: hello\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderName), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Ok(Status::Complete(44)), &[]);
     }
 
     #[test]
     fn test_request_with_whitespace_between_header_name_and_colon() {
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials  : true\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .allow_spaces_after_header_name_in_responses(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-
-            .ignore_invalid_headers_in_responses(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials  : true\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(crate::ParserConfig::default().allow_spaces_after_header_name_in_responses(true), REQUEST, Err(crate::Error::HeaderName), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), REQUEST, Err(crate::Error::HeaderName), &[]);
     }
 
     #[test]
     fn test_response_with_invalid_char_between_header_name_and_colon() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials\xFF  : true\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .allow_spaces_after_header_name_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-
-        assert_eq!(result, Ok(Status::Complete(79)));
-        assert_eq!(response.version.unwrap(), 1);
-        assert_eq!(response.code.unwrap(), 200);
-        assert_eq!(response.reason.unwrap(), "OK");
-        assert_eq!(response.headers.len(), 1);
-        assert_eq!(response.headers[0].name, "Bread");
-        assert_eq!(response.headers[0].value, &b"baguette"[..]);
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials\xFF  : true\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(crate::ParserConfig::default().allow_spaces_after_header_name_in_responses(true), RESPONSE, Err(crate::Error::HeaderName), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Ok(Status::Complete(79)), &[("Bread", b"baguette")]);
     }
 
     #[test]
     fn test_request_with_invalid_char_between_header_name_and_colon() {
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials\xFF  : true\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Ok(Status::Complete(78)));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials\xFF  : true\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderName), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Ok(Status::Complete(78)), &[]);
     }
 
     #[test]
     fn test_ignore_header_line_with_missing_colon_in_response() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Ok(Status::Complete(70)));
-
-        assert_eq!(response.version.unwrap(), 1);
-        assert_eq!(response.code.unwrap(), 200);
-        assert_eq!(response.reason.unwrap(), "OK");
-        assert_eq!(response.headers.len(), 1);
-        assert_eq!(response.headers[0].name, "Bread");
-        assert_eq!(response.headers[0].value, &b"baguette"[..]);
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(&crate::ParserConfig::default(), RESPONSE, Err(crate::Error::HeaderName), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Ok(Status::Complete(70)), &[("Bread", b"baguette")]);
     }
 
     #[test]
     fn test_ignore_header_line_with_missing_colon_in_request() {
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Ok(Status::Complete(69)));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderName), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Ok(Status::Complete(69)), &[]);
     }
 
     #[test]
     fn test_response_header_with_missing_colon_with_folding() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials   \r\n hello\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .allow_obsolete_multiline_headers_in_responses(true)
-            .allow_spaces_after_header_name_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Ok(Status::Complete(81)));
-
-        assert_eq!(response.version.unwrap(), 1);
-        assert_eq!(response.code.unwrap(), 200);
-        assert_eq!(response.reason.unwrap(), "OK");
-        assert_eq!(response.headers.len(), 1);
-        assert_eq!(response.headers[0].name, "Bread");
-        assert_eq!(response.headers[0].value, &b"baguette"[..]);
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials   \r\n hello\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(
+            crate::ParserConfig::default()
+                .allow_obsolete_multiline_headers_in_responses(true)
+                .allow_spaces_after_header_name_in_responses(true),
+            RESPONSE,
+            Err(crate::Error::HeaderName),
+            &[],
+        );
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Ok(Status::Complete(81)), &[("Bread", b"baguette")]);
     }
 
     #[test]
     fn test_request_header_with_missing_colon_with_folding() {
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials   \r\n hello\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Ok(Status::Complete(80)));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials   \r\n hello\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderName), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Ok(Status::Complete(80)), &[]);
     }
 
     #[test]
     fn test_response_header_with_nul_in_header_name() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Cred\0entials: hello\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Cred\0entials: hello\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(&crate::ParserConfig::default(), RESPONSE, Err(crate::Error::HeaderName), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Err(crate::Error::HeaderName), &[]);
     }
 
     #[test]
     fn test_request_header_with_nul_in_header_name() {
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Cred\0entials: hello\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Cred\0entials: hello\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderName), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Err(crate::Error::HeaderName), &[]);
     }
 
     #[test]
     fn test_header_with_cr_in_header_name() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Cred\rentials: hello\r\nBread: baguette\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Cred\rentials: hello\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(&crate::ParserConfig::default(), RESPONSE, Err(crate::Error::HeaderName), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Err(crate::Error::HeaderName), &[]);
 
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Cred\rentials: hello\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Cred\rentials: hello\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderName), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Err(crate::Error::HeaderName), &[]);
     }
 
     #[test]
     fn test_header_with_nul_in_whitespace_before_colon() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials   \0: hello\r\nBread: baguette\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials   \0: hello\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(crate::ParserConfig::default().allow_spaces_after_header_name_in_responses(true), RESPONSE, Err(crate::Error::HeaderName), &[]);
+        assert_resp_cfg(
+            crate::ParserConfig::default()
+                .allow_spaces_after_header_name_in_responses(true)
+                .ignore_invalid_headers_in_responses(true),
+            RESPONSE,
+            Err(crate::Error::HeaderName),
+            &[],
+        );
 
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .allow_spaces_after_header_name_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        let result = crate::ParserConfig::default()
-            .allow_spaces_after_header_name_in_responses(true)
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderName));
-
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials   \0: hello\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderName));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials   \0: hello\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Err(crate::Error::HeaderName), &[]);
     }
 
     #[test]
     fn test_header_with_nul_in_value() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials: hell\0o\r\nBread: baguette\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials: hell\0o\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(&crate::ParserConfig::default(), RESPONSE, Err(crate::Error::HeaderValue), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Err(crate::Error::HeaderValue), &[]);
 
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
-
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials: hell\0o\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials: hell\0o\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderValue), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Err(crate::Error::HeaderValue), &[]);
     }
 
     #[test]
     fn test_header_with_invalid_char_in_value() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials: hell\x01o\r\nBread: baguette\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials: hell\x01o\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(&crate::ParserConfig::default(), RESPONSE, Err(crate::Error::HeaderValue), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Ok(Status::Complete(78)), &[("Bread", b"baguette")]);
 
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Ok(Status::Complete(78)));
-
-        assert_eq!(response.version.unwrap(), 1);
-        assert_eq!(response.code.unwrap(), 200);
-        assert_eq!(response.reason.unwrap(), "OK");
-        assert_eq!(response.headers.len(), 1);
-        assert_eq!(response.headers[0].name, "Bread");
-        assert_eq!(response.headers[0].value, &b"baguette"[..]);
-
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials: hell\x01o\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Ok(Status::Complete(77)));
-
-        assert_eq!(request.version.unwrap(), 1);
-        assert_eq!(request.method.unwrap(), "GET");
-        assert_eq!(request.path.unwrap(), "/");
-        assert_eq!(request.headers.len(), 1);
-        assert_eq!(request.headers[0].name, "Bread");
-        assert_eq!(request.headers[0].value, &b"baguette"[..]);
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials: hell\x01o\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderValue), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Ok(Status::Complete(77)), &[("Bread", b"baguette")]);
     }
 
     #[test]
     fn test_header_with_invalid_char_in_value_with_folding() {
-        const RESPONSE: &[u8] =
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials: hell\x01o  \n world!\r\nBread: baguette\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials: hell\x01o  \n world!\r\nBread: baguette\r\n\r\n";
+        assert_resp_cfg(&crate::ParserConfig::default(), RESPONSE, Err(crate::Error::HeaderValue), &[]);
+        assert_resp_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_responses(true), RESPONSE, Ok(Status::Complete(88)), &[("Bread", b"baguette")]);
 
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut response = Response::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_responses(true)
-            .parse_response(&mut response, RESPONSE);
-        assert_eq!(result, Ok(Status::Complete(88)));
-
-        assert_eq!(response.version.unwrap(), 1);
-        assert_eq!(response.code.unwrap(), 200);
-        assert_eq!(response.reason.unwrap(), "OK");
-        assert_eq!(response.headers.len(), 1);
-        assert_eq!(response.headers[0].name, "Bread");
-        assert_eq!(response.headers[0].value, &b"baguette"[..]);
-
-        const REQUEST: &[u8] =
-            b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials: hell\x01o  \n world!\r\nBread: baguette\r\n\r\n";
-
-        let mut headers = [EMPTY_HEADER; 2];
-        let mut request = Request::new(&mut headers[..]);
-
-        let result = crate::ParserConfig::default()
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Err(crate::Error::HeaderValue));
-
-        let result = crate::ParserConfig::default()
-            .ignore_invalid_headers_in_requests(true)
-            .parse_request(&mut request, REQUEST);
-        assert_eq!(result, Ok(Status::Complete(87)));
-
-        assert_eq!(request.version.unwrap(), 1);
-        assert_eq!(request.method.unwrap(), "GET");
-        assert_eq!(request.path.unwrap(), "/");
-        assert_eq!(request.headers.len(), 1);
-        assert_eq!(request.headers[0].name, "Bread");
-        assert_eq!(request.headers[0].value, &b"baguette"[..]);
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nAccess-Control-Allow-Credentials: hell\x01o  \n world!\r\nBread: baguette\r\n\r\n";
+        assert_req_cfg(&crate::ParserConfig::default(), REQUEST, Err(crate::Error::HeaderValue), &[]);
+        assert_req_cfg(crate::ParserConfig::default().ignore_invalid_headers_in_requests(true), REQUEST, Ok(Status::Complete(87)), &[("Bread", b"baguette")]);
     }
 
     #[test]
@@ -2017,7 +1856,7 @@ mod tests {
 
     #[test]
     fn test_scan_uri_swar_avx2_parity_and_utf8() {
-        let feat_rt = crate::simd::strict::feature_bits();
+        let feat_rt = crate::simd::runtime::feature_bits();
         let mut uris: std::vec::Vec<std::vec::Vec<u8>> = std::vec![
             b"/ HTTP/1.1\r\n".to_vec(),
             b"/inde HTTP/1.1\r\n".to_vec(),
