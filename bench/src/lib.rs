@@ -4,6 +4,9 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use marbhttp_body::{ChunkedDecoder, ClDecoder, Step};
+use marbhttp_body_secure::{SecureChunkedDecoder, SecureClDecoder};
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
 pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
@@ -86,6 +89,133 @@ pub fn build_chunked_payload_with_trailers(
     v.extend_from_slice(trailers);
     v.extend_from_slice(b"\r\n");
     (v, body)
+}
+
+pub fn build_http_request_payloads(
+    med_label: &'static str,
+    include_pico: bool,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let t41: &[u8] = b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let t68: &[u8] = b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n";
+    let t144: &[u8] = b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n";
+    let b534: &[u8] = b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: a=1; b=2\r\nX-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n";
+    let pico703: &[u8] = concat!(
+        "GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\n",
+        "Host: www.kittyhell.com\r\n",
+        "User-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\n",
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n",
+        "Accept-Language: ja,en-us;q=0.7,en;q=0.3\r\n",
+        "Accept-Encoding: gzip,deflate\r\n",
+        "Accept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\n",
+        "Keep-Alive: 115\r\n",
+        "Connection: keep-alive\r\n",
+        "Cookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x; __utmz=xxxxxxxxx.xxxxxxxxxx.x.x.utmccn=(referral)|utmcsr=reader.livedoor.com|utmcct=/reader/|utmcmd=referral\r\n",
+        "\r\n",
+    )
+    .as_bytes();
+
+    let mut hdr40 = b"GET /api/v1/users HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
+    for i in 0..38 {
+        hdr40.extend_from_slice(
+            format!("X-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n").as_bytes(),
+        );
+    }
+    hdr40.extend_from_slice(b"Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789\r\n\r\n");
+
+    let mut big =
+        b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\n"
+            .to_vec();
+    for i in 0..8 {
+        big.extend_from_slice(
+            format!(
+                "Cookie: c{i}={}\r\n",
+                "abcdefghijklmnopqrstuvwxyz0123456789".repeat(12)
+            )
+            .as_bytes(),
+        );
+    }
+    big.extend_from_slice(
+        b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9,ar;q=0.8\r\n\r\n",
+    );
+
+    let mut payloads = vec![
+        ("tiny", t41.to_vec()),
+        ("small", t68.to_vec()),
+        (med_label, t144.to_vec()),
+        ("b430", REQ_B430.to_vec()),
+        ("browser", b534.to_vec()),
+    ];
+    if include_pico {
+        payloads.push(("pico", pico703.to_vec()));
+    }
+    payloads.push(("hdr40", hdr40));
+    payloads.push(("big", big));
+    payloads
+}
+
+pub trait StepDecoder {
+    const ADVANCE_ON_DATA_BOUNDARY: bool;
+    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a>;
+}
+
+impl StepDecoder for ChunkedDecoder {
+    const ADVANCE_ON_DATA_BOUNDARY: bool = false;
+    #[inline]
+    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
+        self.step(buf).unwrap()
+    }
+}
+
+impl StepDecoder for SecureChunkedDecoder {
+    const ADVANCE_ON_DATA_BOUNDARY: bool = false;
+    #[inline]
+    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
+        self.step(buf).unwrap()
+    }
+}
+
+impl StepDecoder for ClDecoder {
+    const ADVANCE_ON_DATA_BOUNDARY: bool = true;
+    #[inline]
+    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
+        self.step(buf).unwrap()
+    }
+}
+
+impl StepDecoder for SecureClDecoder {
+    const ADVANCE_ON_DATA_BOUNDARY: bool = true;
+    #[inline]
+    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
+        self.step(buf).unwrap()
+    }
+}
+
+#[inline]
+pub fn run_step_full_with_trailers<D: StepDecoder>(
+    mut d: D,
+    buf: &[u8],
+) -> (usize, usize, &[u8]) {
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    loop {
+        match d.step_slice(&buf[pos..]) {
+            Step::Data { data, consumed } => {
+                pos += consumed;
+                n += black_box(data).len();
+            }
+            Step::End { trailers, consumed } => {
+                pos += consumed;
+                return (n, pos, black_box(trailers));
+            }
+            Step::Incomplete { .. } => panic!("unexpected Incomplete on full buffer"),
+        }
+    }
+}
+
+#[inline]
+pub fn run_step_full<D: StepDecoder>(d: D, buf: &[u8]) -> (usize, usize, usize) {
+    let (n, pos, trailers) = run_step_full_with_trailers(d, buf);
+    (n, pos, trailers.len())
 }
 
 pub fn init_baseline_cli(binary: &str) -> Option<(BaselineCli, Option<BenchReport>)> {
@@ -394,37 +524,65 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object<F>(&mut self, empty_err: &str, mut on_field: F) -> Result<(), String>
+    fn ensure_unset<T>(slot: &Option<T>, field: &str, context: &str) -> Result<(), String> {
+        if slot.is_some() {
+            return Err(if context.is_empty() {
+                format!("duplicate field '{field}'")
+            } else {
+                format!("duplicate field '{field}' {context}")
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_delimited<F>(
+        &mut self,
+        open: u8,
+        close: u8,
+        empty_err: Option<&str>,
+        mut on_item: F,
+    ) -> Result<(), String>
     where
-        F: FnMut(&mut Self, &str) -> Result<(), String>,
+        F: FnMut(&mut Self) -> Result<(), String>,
     {
-        self.expect_byte(b'{')?;
+        self.expect_byte(open)?;
         self.skip_ws();
-        if self.peek() == Some(b'}') {
+        if self.peek() == Some(close) {
             self.pos += 1;
-            return Err(empty_err.to_string());
+            return match empty_err {
+                Some(msg) => Err(msg.to_string()),
+                None => Ok(()),
+            };
         }
 
         loop {
-            let field = self.parse_string()?;
-            self.expect_byte(b':')?;
-            on_field(self, field.as_str())?;
-
+            on_item(self)?;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
-                Some(b'}') => {
+                Some(b) if b == close => {
                     self.pos += 1;
                     return Ok(());
                 }
                 _ => {
                     return Err(format!(
-                        "expected ',' or '}}' at byte offset {}",
-                        self.pos
+                        "expected ',' or '{}' at byte offset {}",
+                        close as char, self.pos
                     ));
                 }
             }
         }
+    }
+
+    fn parse_object<F>(&mut self, empty_err: &str, mut on_field: F) -> Result<(), String>
+    where
+        F: FnMut(&mut Self, &str) -> Result<(), String>,
+    {
+        self.parse_delimited(b'{', b'}', Some(empty_err), |p| {
+            let field = p.parse_string()?;
+            p.expect_byte(b':')?;
+            on_field(p, field.as_str())
+        })
     }
 
     fn parse_report(&mut self) -> Result<BenchReport, String> {
@@ -435,9 +593,7 @@ impl<'a> JsonParser<'a> {
         self.parse_object("missing required fields in baseline JSON", |p, field| {
             match field {
                 "binary" => {
-                    if binary.is_some() {
-                        return Err("duplicate field 'binary'".to_string());
-                    }
+                    Self::ensure_unset(&binary, "binary", "")?;
                     let val = p.parse_string()?;
                     if val.is_empty() {
                         return Err("field 'binary' cannot be empty".to_string());
@@ -445,9 +601,7 @@ impl<'a> JsonParser<'a> {
                     binary = Some(val);
                 }
                 "schema_version" => {
-                    if schema_version.is_some() {
-                        return Err("duplicate field 'schema_version'".to_string());
-                    }
+                    Self::ensure_unset(&schema_version, "schema_version", "")?;
                     let v = p.parse_u64()?;
                     let ver = u32::try_from(v)
                         .map_err(|_| format!("schema_version out of range: {v}"))?;
@@ -459,64 +613,33 @@ impl<'a> JsonParser<'a> {
                     schema_version = Some(ver);
                 }
                 "results" => {
-                    if results.is_some() {
-                        return Err("duplicate field 'results'".to_string());
-                    }
+                    Self::ensure_unset(&results, "results", "")?;
                     results = Some(p.parse_results_array()?);
                 }
-                other => {
-                    return Err(format!("unknown top-level field '{other}'"));
-                }
+                other => return Err(format!("unknown top-level field '{other}'")),
             }
             Ok(())
         })?;
 
-        let binary = binary.ok_or_else(|| "missing required field 'binary'".to_string())?;
-        let schema_version =
-            schema_version.ok_or_else(|| "missing required field 'schema_version'".to_string())?;
-        let results = results.ok_or_else(|| "missing required field 'results'".to_string())?;
-
         Ok(BenchReport {
-            binary,
-            schema_version,
-            results,
+            binary: binary.ok_or_else(|| "missing required field 'binary'".to_string())?,
+            schema_version: schema_version
+                .ok_or_else(|| "missing required field 'schema_version'".to_string())?,
+            results: results.ok_or_else(|| "missing required field 'results'".to_string())?,
         })
     }
 
     fn parse_results_array(&mut self) -> Result<Vec<BenchEntry>, String> {
-        self.expect_byte(b'[')?;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
-
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(entries);
-        }
-
-        loop {
-            let entry = self.parse_entry()?;
+        self.parse_delimited(b'[', b']', None, |p| {
+            let entry = p.parse_entry()?;
             if !seen.insert(entry.key.clone()) {
                 return Err(format!("duplicate benchmark key '{}'", entry.key));
             }
             entries.push(entry);
-
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(format!(
-                        "expected ',' or ']' at byte offset {}",
-                        self.pos
-                    ));
-                }
-            }
-        }
-
+            Ok(())
+        })?;
         Ok(entries)
     }
 
@@ -528,9 +651,7 @@ impl<'a> JsonParser<'a> {
         self.parse_object("empty benchmark result object", |p, field| {
             match field {
                 "key" => {
-                    if key.is_some() {
-                        return Err("duplicate field 'key' in result entry".to_string());
-                    }
+                    Self::ensure_unset(&key, "key", "in result entry")?;
                     let val = p.parse_string()?;
                     if val.is_empty() {
                         return Err("result entry 'key' cannot be empty".to_string());
@@ -538,27 +659,22 @@ impl<'a> JsonParser<'a> {
                     key = Some(val);
                 }
                 "payload_bytes" => {
-                    if payload_bytes.is_some() {
-                        return Err("duplicate field 'payload_bytes' in result entry".to_string());
-                    }
+                    Self::ensure_unset(&payload_bytes, "payload_bytes", "in result entry")?;
                     let v = p.parse_u64()?;
-                    let n = usize::try_from(v)
-                        .map_err(|_| format!("payload_bytes out of range: {v}"))?;
-                    payload_bytes = Some(n);
+                    payload_bytes = Some(
+                        usize::try_from(v)
+                            .map_err(|_| format!("payload_bytes out of range: {v}"))?,
+                    );
                 }
                 "ns_per_iter" => {
-                    if ns_per_iter.is_some() {
-                        return Err("duplicate field 'ns_per_iter' in result entry".to_string());
-                    }
+                    Self::ensure_unset(&ns_per_iter, "ns_per_iter", "in result entry")?;
                     let v = p.parse_f64()?;
                     if !v.is_finite() || v < 0.0 {
                         return Err(format!("invalid ns_per_iter value: {v}"));
                     }
                     ns_per_iter = Some(v);
                 }
-                other => {
-                    return Err(format!("unknown field '{other}' in result entry"));
-                }
+                other => return Err(format!("unknown field '{other}' in result entry")),
             }
             Ok(())
         })?;
@@ -775,7 +891,7 @@ impl ComparisonReport {
     }
 
     pub fn passed(&self) -> bool {
-        self.rows.iter().all(|r| !r.regressed)
+        !self.rows.is_empty() && self.rows.iter().all(|r| !r.regressed)
     }
 
     pub fn format_summary(&self) -> String {
@@ -825,7 +941,12 @@ impl ComparisonReport {
             );
         }
         let regressed = self.regressed_rows();
-        if regressed.is_empty() {
+        if self.rows.is_empty() {
+            let _ = writeln!(
+                out,
+                "Baseline check FAILED (0 compared; no overlapping workloads)."
+            );
+        } else if regressed.is_empty() {
             let _ = writeln!(
                 out,
                 "Baseline check PASSED ({} compared, 0 regressions).",
@@ -878,6 +999,12 @@ pub fn compare_reports(
     let mut missing_in_baseline = Vec::new();
     for curr in &current.results {
         if let Some(base) = base_map.get(curr.key.as_str()) {
+            if base.payload_bytes != curr.payload_bytes {
+                return Err(format!(
+                    "payload_bytes mismatch for workload '{}': baseline={} bytes, current={} bytes",
+                    curr.key, base.payload_bytes, curr.payload_bytes
+                ));
+            }
             let delta_ns = curr.ns_per_iter - base.ns_per_iter;
             let delta_pct = if base.ns_per_iter > 0.0 {
                 (delta_ns / base.ns_per_iter) * 100.0
@@ -899,6 +1026,15 @@ pub fn compare_reports(
         } else {
             missing_in_baseline.push(curr.key.clone());
         }
+    }
+
+    if rows.is_empty() {
+        return Err(format!(
+            "baseline comparison for '{}' matched zero overlapping workloads (baseline={}, current={})",
+            current.binary,
+            baseline.results.len(),
+            current.results.len()
+        ));
     }
 
     let mut missing_in_current = Vec::new();
@@ -1087,6 +1223,80 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_disjoint_baselines_are_rejected() {
+        let empty_base = BenchReport::new("allbench");
+        let empty_curr = BenchReport::new("allbench");
+        let err_both_empty = compare_reports(&empty_base, &empty_curr, 5.0, 1.5)
+            .expect_err("both empty reports must fail");
+        assert!(
+            err_both_empty.contains("zero overlapping workloads"),
+            "unexpected error: {err_both_empty}"
+        );
+
+        let mut curr = BenchReport::new("allbench");
+        curr.push("tiny/marb-norm", 41, 10.0);
+        let err_empty_base = compare_reports(&empty_base, &curr, 5.0, 1.5)
+            .expect_err("empty baseline must fail");
+        assert!(
+            err_empty_base.contains("zero overlapping workloads"),
+            "unexpected error: {err_empty_base}"
+        );
+
+        let mut disjoint_base = BenchReport::new("allbench");
+        disjoint_base.push("other/marb-norm", 41, 10.0);
+        let err_disjoint = compare_reports(&disjoint_base, &curr, 5.0, 1.5)
+            .expect_err("disjoint keys must fail");
+        assert!(
+            err_disjoint.contains("zero overlapping workloads"),
+            "unexpected error: {err_disjoint}"
+        );
+
+        let cli = BaselineCli {
+            compare_baseline: Some(PathBuf::from("unused.json")),
+            ..BaselineCli::default()
+        };
+        assert_eq!(finish_benchmark(&cli, &curr, Some(&empty_base)), 2);
+        assert_eq!(finish_benchmark(&cli, &curr, Some(&disjoint_base)), 2);
+    }
+
+    #[test]
+    fn comparison_report_empty_rows_fails_and_never_prints_passed() {
+        let report = ComparisonReport {
+            binary: "allbench".to_string(),
+            max_regression_pct: 5.0,
+            min_delta_ns: 1.5,
+            rows: Vec::new(),
+            missing_in_baseline: vec!["tiny/marb-norm".to_string()],
+            missing_in_current: Vec::new(),
+        };
+        assert!(!report.passed());
+        let summary = report.format_summary();
+        assert!(!summary.contains("Baseline check PASSED"));
+        assert!(summary.contains("Baseline check FAILED"));
+    }
+
+    #[test]
+    fn payload_bytes_mismatch_is_rejected_with_exit_code_2() {
+        let mut baseline = BenchReport::new("competitors");
+        baseline.push("request/tiny/marb-normal", 41, 10.0);
+
+        let mut current = BenchReport::new("competitors");
+        current.push("request/tiny/marb-normal", 42, 10.0);
+
+        let err = compare_reports(&baseline, &current, 5.0, 1.5)
+            .expect_err("payload_bytes mismatch must fail");
+        assert!(err.contains("request/tiny/marb-normal"), "missing key: {err}");
+        assert!(err.contains("41"), "missing baseline bytes: {err}");
+        assert!(err.contains("42"), "missing current bytes: {err}");
+
+        let cli = BaselineCli {
+            compare_baseline: Some(PathBuf::from("unused.json")),
+            ..BaselineCli::default()
+        };
+        assert_eq!(finish_benchmark(&cli, &current, Some(&baseline)), 2);
+    }
+
+    #[test]
     fn cli_arg_parsing_handles_valid_and_invalid_flags() {
         let cli = parse_baseline_args([
             "--json",
@@ -1219,41 +1429,26 @@ mod tests {
 
     #[test]
     fn lazy_parse_head_matches_scalar_reference() {
-        // CRLF truncations once request line is complete (headers_start = 23).
-        for cut in 23..=REQ_B430.len() {
-            let inp = &REQ_B430[..cut];
-            let expected = ref_blank_line(inp, 23);
-            match (marbhttp_header::lazy::parse_head(inp), expected) {
-                (Ok((h, n)), Some(rb)) => {
-                    assert_eq!(
-                        (h.headers_end as usize, n),
-                        (rb, rb + 2),
-                        "CRLF truncation mismatch at cut={cut}"
-                    );
-                }
-                (Err(_), None) => {}
-                (got, exp) => {
-                    panic!("CRLF truncation mismatch at cut={cut}: got={got:?}, ref={exp:?}");
-                }
-            }
-        }
-
-        // LF-only truncations once request line is complete (headers_start = 22).
         let lf: Vec<u8> = REQ_B430.iter().copied().filter(|&b| b != b'\r').collect();
-        for cut in 22..=lf.len() {
-            let inp = &lf[..cut];
-            let expected = ref_blank_line(inp, 22);
-            match (marbhttp_header::lazy::parse_head(inp), expected) {
-                (Ok((h, n)), Some(rb)) => {
-                    assert_eq!(
-                        (h.headers_end as usize, n),
-                        (rb, rb + 1),
-                        "LF truncation mismatch at cut={cut}"
-                    );
-                }
-                (Err(_), None) => {}
-                (got, exp) => {
-                    panic!("LF truncation mismatch at cut={cut}: got={got:?}, ref={exp:?}");
+        for (kind, buf, headers_start, eol_len) in [
+            ("CRLF", REQ_B430, 23usize, 2usize),
+            ("LF", lf.as_slice(), 22usize, 1usize),
+        ] {
+            for cut in headers_start..=buf.len() {
+                let inp = &buf[..cut];
+                let expected = ref_blank_line(inp, headers_start);
+                match (marbhttp_header::lazy::parse_head(inp), expected) {
+                    (Ok((h, n)), Some(rb)) => {
+                        assert_eq!(
+                            (h.headers_end as usize, n),
+                            (rb, rb + eol_len),
+                            "{kind} truncation mismatch at cut={cut}"
+                        );
+                    }
+                    (Err(_), None) => {}
+                    (got, exp) => {
+                        panic!("{kind} truncation mismatch at cut={cut}: got={got:?}, ref={exp:?}");
+                    }
                 }
             }
         }

@@ -192,4 +192,71 @@ static inline void bench_free_payloads(BenchPayload *payloads, size_t count) {
     }
 }
 
+static inline int bench_init_cli(
+    int argc,
+    char **argv,
+    BenchPayload *payloads,
+    size_t max_payloads,
+    size_t *out_count
+) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: %s <payload_dir>\n", argv[0]);
+        return 2;
+    }
+    if (bench_load_manifest(argv[1], payloads, max_payloads, out_count) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+typedef const char *(*bench_head_skip_fn_t)(const BenchPayload *p, void *suite_ctx);
+typedef int (*bench_head_verify_fn_t)(const BenchPayload *p, void *suite_ctx);
+typedef void (*bench_head_bench_fn_t)(const BenchPayload *p, void *suite_ctx);
+
+static inline int bench_run_head_suite(
+    int argc,
+    char **argv,
+    const char *parser_name,
+    bench_head_skip_fn_t skip_fn,
+    bench_head_verify_fn_t verify_fn,
+    bench_head_bench_fn_t bench_fn,
+    void *suite_ctx
+) {
+    BenchPayload payloads[BENCH_MAX_PAYLOADS];
+    size_t count = 0;
+    int init_rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
+    if (init_rc != 0) {
+        return init_rc;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(payloads[i].kind, "head") != 0) {
+            continue;
+        }
+        if (skip_fn && skip_fn(&payloads[i], suite_ctx) != NULL) {
+            continue;
+        }
+        if (verify_fn(&payloads[i], suite_ctx) != 0) {
+            bench_free_payloads(payloads, count);
+            return 1;
+        }
+    }
+
+    bench_print_header();
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(payloads[i].kind, "head") != 0) {
+            continue;
+        }
+        const char *skip_reason = skip_fn ? skip_fn(&payloads[i], suite_ctx) : NULL;
+        if (skip_reason != NULL) {
+            bench_emit_skipped("head", payloads[i].name, parser_name, payloads[i].wire_bytes, skip_reason);
+            continue;
+        }
+        bench_fn(&payloads[i], suite_ctx);
+    }
+
+    bench_free_payloads(payloads, count);
+    return 0;
+}
+
 #endif /* BENCH_COMMON_H */

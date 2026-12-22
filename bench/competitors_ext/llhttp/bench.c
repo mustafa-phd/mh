@@ -77,15 +77,11 @@ static size_t decode_chunked_once(void *vctx) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <payload_dir>\n", argv[0]);
-        return 2;
-    }
-
     BenchPayload payloads[BENCH_MAX_PAYLOADS];
     size_t count = 0;
-    if (bench_load_manifest(argv[1], payloads, BENCH_MAX_PAYLOADS, &count) != 0) {
-        return 1;
+    int init_rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
+    if (init_rc != 0) {
+        return init_rc;
     }
 
     llhttp_settings_t head_settings;

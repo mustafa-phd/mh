@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use bench::{
     baseline_usage_options, bench_ns_per_iter, build_chunked_payload,
-    build_chunked_payload_with_trailers, finish_benchmark, preload_baseline, BaselineCli,
-    BenchReport, REQ_B430,
+    build_chunked_payload_with_trailers, build_http_request_payloads, finish_benchmark,
+    preload_baseline, run_step_full, run_step_full_with_trailers, BaselineCli, BenchReport,
 };
-use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Step};
+use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
 use marbhttp_body_secure::{
     decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder,
 };
@@ -37,62 +37,7 @@ fn run_bench<F: FnMut() -> usize>(name: &'static str, payload_bytes: usize, f: F
 }
 
 fn build_http_payloads() -> Vec<(&'static str, Vec<u8>)> {
-    let t41: &[u8] = b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n";
-    let t68: &[u8] = b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n";
-    let t144: &[u8] = b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n";
-    let b534: &[u8] = b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: a=1; b=2\r\nX-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n";
-    let pico703: &[u8] = concat!(
-        "GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\n",
-        "Host: www.kittyhell.com\r\n",
-        "User-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\n",
-        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n",
-        "Accept-Language: ja,en-us;q=0.7,en;q=0.3\r\n",
-        "Accept-Encoding: gzip,deflate\r\n",
-        "Accept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\n",
-        "Keep-Alive: 115\r\n",
-        "Connection: keep-alive\r\n",
-        "Cookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x; __utmz=xxxxxxxxx.xxxxxxxxxx.x.x.utmccn=(referral)|utmcsr=reader.livedoor.com|utmcct=/reader/|utmcmd=referral\r\n",
-        "\r\n",
-    )
-    .as_bytes();
-
-    let mut hdr40 = b"GET /api/v1/users HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
-    for i in 0..38 {
-        hdr40.extend_from_slice(
-            format!(
-                "X-Header-{:02}: value-{:02}-padding-padding-padding-padding\r\n",
-                i, i
-            )
-            .as_bytes(),
-        );
-    }
-    hdr40.extend_from_slice(b"Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789\r\n\r\n");
-
-    let mut big = b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\n".to_vec();
-    for i in 0..8 {
-        big.extend_from_slice(
-            format!(
-                "Cookie: c{}={}\r\n",
-                i,
-                "abcdefghijklmnopqrstuvwxyz0123456789".repeat(12)
-            )
-            .as_bytes(),
-        );
-    }
-    big.extend_from_slice(
-        b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9,ar;q=0.8\r\n\r\n",
-    );
-
-    vec![
-        ("tiny", t41.to_vec()),
-        ("small", t68.to_vec()),
-        ("med", t144.to_vec()),
-        ("b430", REQ_B430.to_vec()),
-        ("browser", b534.to_vec()),
-        ("pico", pico703.to_vec()),
-        ("hdr40", hdr40),
-        ("big", big),
-    ]
+    build_http_request_payloads("med", true)
 }
 
 fn build_response_payloads() -> Vec<(&'static str, Vec<u8>)> {
@@ -293,44 +238,14 @@ fn parse_ntex_response(buf: &[u8]) -> usize {
 
 #[inline]
 fn decode_marb_chunked_lazy(buf: &[u8], fc: BodyConfig) -> (usize, usize, &[u8]) {
-    let mut d = ChunkedDecoder::new(fc);
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    loop {
-        match d.step(&buf[pos..]).unwrap() {
-            Step::Data { data, consumed } => {
-                pos += consumed;
-                total += data.len();
-            }
-            Step::End { trailers, consumed } => {
-                pos += consumed;
-                return (total, pos, trailers);
-            }
-            Step::Incomplete { .. } => panic!("unexpected Incomplete on chunked payload"),
-        }
-    }
+    run_step_full_with_trailers(ChunkedDecoder::new(fc), buf)
 }
 
 #[inline]
 fn decode_marb_secure_pull(buf: &[u8], sc: SecureBodyConfig) -> usize {
-    let mut d = SecureChunkedDecoder::new(sc);
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    loop {
-        match d.step(&buf[pos..]).unwrap() {
-            Step::Data { data, consumed } => {
-                pos += consumed;
-                total += black_box(data).len();
-            }
-            Step::End { trailers, consumed } => {
-                pos += consumed;
-                black_box(trailers);
-                debug_assert_eq!(pos, buf.len());
-                return total;
-            }
-            Step::Incomplete { .. } => return 0,
-        }
-    }
+    let (total, pos, _) = run_step_full(SecureChunkedDecoder::new(sc), buf);
+    debug_assert_eq!(pos, buf.len());
+    total
 }
 
 #[inline]
@@ -339,24 +254,10 @@ fn decode_marb_pull_with_validate_trailers(
     fc: BodyConfig,
     sc: &SecureBodyConfig,
 ) -> usize {
-    let mut d = ChunkedDecoder::new(fc);
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    loop {
-        match d.step(&buf[pos..]).unwrap() {
-            Step::Data { data, consumed } => {
-                pos += consumed;
-                total += black_box(data).len();
-            }
-            Step::End { trailers, consumed } => {
-                pos += consumed;
-                validate_trailers(trailers, sc).unwrap();
-                debug_assert_eq!(pos, buf.len());
-                return total;
-            }
-            Step::Incomplete { .. } => return 0,
-        }
-    }
+    let (total, pos, trailers) = run_step_full_with_trailers(ChunkedDecoder::new(fc), buf);
+    validate_trailers(trailers, sc).unwrap();
+    debug_assert_eq!(pos, buf.len());
+    total
 }
 
 #[inline(always)]
@@ -579,62 +480,20 @@ fn verify_all_parsers(
 
     let fc = BodyConfig::default();
     let sc = SecureBodyConfig::default();
-    for (label, wire, expected_body) in [
-        ("chunk-small", chunk_small.0, chunk_small.1),
-        ("chunk-large", chunk_large.0, chunk_large.1),
-    ] {
-        let mut n = 0usize;
-        let consumed = decode_chunked_with(wire, &fc, |s| n += s.len()).unwrap();
-        assert_eq!(consumed, wire.len(), "marb-body-eager consumed mismatch on {}", label);
-        assert_eq!(n, expected_body, "marb-body-eager mismatch on {}", label);
-
-        let (lazy_n, pos, trailers) = decode_marb_chunked_lazy(wire, fc);
-        assert!(trailers.is_empty(), "unexpected trailers on {}", label);
-        assert_eq!(pos, wire.len(), "marb-body-lazy consumed mismatch on {}", label);
-        assert_eq!(lazy_n, expected_body, "marb-body-lazy mismatch on {}", label);
-
-        let mut sec_n = 0usize;
-        let sec_consumed = decode_secure_chunked_with(wire, &sc, |s| sec_n += s.len()).unwrap();
-        assert_eq!(
-            sec_consumed,
-            wire.len(),
-            "marb-body-secure consumed mismatch on {}",
-            label
-        );
-        assert_eq!(sec_n, expected_body, "marb-body-secure mismatch on {}", label);
-
-        assert_eq!(
-            decode_marb_secure_pull(wire, sc),
-            expected_body,
-            "marb-body-sec-pull mismatch on {}",
-            label
-        );
-        assert_eq!(
-            decode_httparse_chunked(wire),
-            expected_body,
-            "httparse-chunked mismatch on {}",
-            label
-        );
-        assert_eq!(
-            decode_ntex_chunked(wire),
-            expected_body,
-            "ntex-chunked mismatch on {}",
-            label
-        );
-    }
-
-    for (label, wire, expected_body, expected_trailer_count) in [
+    for (label, wire, expected_body, expected_trailers) in [
+        ("chunk-small", chunk_small.0, chunk_small.1, None),
+        ("chunk-large", chunk_large.0, chunk_large.1, None),
         (
             "chunk-small-trailers",
             chunk_small_trailers.0,
             chunk_small_trailers.1,
-            chunk_small_trailers.2,
+            Some(chunk_small_trailers.2),
         ),
         (
             "chunk-large-trailers",
             chunk_large_trailers.0,
             chunk_large_trailers.1,
-            chunk_large_trailers.2,
+            Some(chunk_large_trailers.2),
         ),
     ] {
         let mut n = 0usize;
@@ -645,12 +504,6 @@ fn verify_all_parsers(
         let (lazy_n, pos, got_trailers) = decode_marb_chunked_lazy(wire, fc);
         assert_eq!(pos, wire.len(), "marb-body-lazy consumed mismatch on {}", label);
         assert_eq!(lazy_n, expected_body, "marb-body-lazy mismatch on {}", label);
-        assert_eq!(
-            got_trailers, SAMPLE_TRAILERS,
-            "marb-body-lazy trailers mismatch on {}",
-            label
-        );
-        validate_trailers(got_trailers, &sc).unwrap();
 
         let mut sec_n = 0usize;
         let sec_consumed = decode_secure_chunked_with(wire, &sc, |s| sec_n += s.len()).unwrap();
@@ -668,24 +521,47 @@ fn verify_all_parsers(
             "marb-body-sec-pull mismatch on {}",
             label
         );
-        assert_eq!(
-            decode_marb_pull_with_validate_trailers(wire, fc, &sc),
-            expected_body,
-            "marb-body+trailers mismatch on {}",
-            label
-        );
-        assert_eq!(
-            decode_httparse_chunked_trailers(wire),
-            (expected_body, expected_trailer_count),
-            "httparse-chunked-trailers mismatch on {}",
-            label
-        );
-        assert_eq!(
-            decode_ntex_chunked_trailers(wire),
-            (expected_body, expected_trailer_count),
-            "ntex-chunked-trailers mismatch on {}",
-            label
-        );
+
+        if let Some(expected_trailer_count) = expected_trailers {
+            assert_eq!(
+                got_trailers, SAMPLE_TRAILERS,
+                "marb-body-lazy trailers mismatch on {}",
+                label
+            );
+            validate_trailers(got_trailers, &sc).unwrap();
+            assert_eq!(
+                decode_marb_pull_with_validate_trailers(wire, fc, &sc),
+                expected_body,
+                "marb-body+trailers mismatch on {}",
+                label
+            );
+            assert_eq!(
+                decode_httparse_chunked_trailers(wire),
+                (expected_body, expected_trailer_count),
+                "httparse-chunked-trailers mismatch on {}",
+                label
+            );
+            assert_eq!(
+                decode_ntex_chunked_trailers(wire),
+                (expected_body, expected_trailer_count),
+                "ntex-chunked-trailers mismatch on {}",
+                label
+            );
+        } else {
+            assert!(got_trailers.is_empty(), "unexpected trailers on {}", label);
+            assert_eq!(
+                decode_httparse_chunked(wire),
+                expected_body,
+                "httparse-chunked mismatch on {}",
+                label
+            );
+            assert_eq!(
+                decode_ntex_chunked(wire),
+                expected_body,
+                "ntex-chunked mismatch on {}",
+                label
+            );
+        }
     }
 }
 
@@ -814,15 +690,22 @@ fn bench_request_head(buf: &[u8]) -> [BenchResult; 6] {
     ]
 }
 
-fn bench_chunked_body(wire: &[u8], fc: BodyConfig, sc: SecureBodyConfig) -> [BenchResult; 6] {
-    [
+fn bench_chunked_body(
+    wire: &[u8],
+    fc: BodyConfig,
+    sc: SecureBodyConfig,
+    with_trailers: bool,
+) -> Vec<BenchResult> {
+    let mut rows = vec![
         run_bench("marb-body-eager", wire.len(), || {
             let mut n = 0usize;
             decode_chunked_with(black_box(wire), &fc, |s| n += s.len()).unwrap();
             n
         }),
         run_bench("marb-body-lazy", wire.len(), || {
-            decode_marb_chunked_lazy(black_box(wire), fc).0
+            let (n, _, trailers) = decode_marb_chunked_lazy(black_box(wire), fc);
+            black_box(trailers);
+            n
         }),
         run_bench("marb-body-secure", wire.len(), || {
             let mut n = 0usize;
@@ -832,13 +715,26 @@ fn bench_chunked_body(wire: &[u8], fc: BodyConfig, sc: SecureBodyConfig) -> [Ben
         run_bench("marb-body-sec-pull", wire.len(), || {
             decode_marb_secure_pull(black_box(wire), sc)
         }),
-        run_bench("httparse-chunked", wire.len(), || {
+    ];
+    if with_trailers {
+        rows.push(run_bench("marb-body+trailers", wire.len(), || {
+            decode_marb_pull_with_validate_trailers(black_box(wire), fc, &sc)
+        }));
+        rows.push(run_bench("httparse-chunked", wire.len(), || {
+            decode_httparse_chunked_trailers(black_box(wire)).0
+        }));
+        rows.push(run_bench("ntex-chunked", wire.len(), || {
+            decode_ntex_chunked_trailers(black_box(wire)).0
+        }));
+    } else {
+        rows.push(run_bench("httparse-chunked", wire.len(), || {
             decode_httparse_chunked(black_box(wire))
-        }),
-        run_bench("ntex-chunked", wire.len(), || {
+        }));
+        rows.push(run_bench("ntex-chunked", wire.len(), || {
             decode_ntex_chunked(black_box(wire))
-        }),
-    ]
+        }));
+    }
+    rows
 }
 
 fn bench_range_request(range_req: &[u8], range_val: &str) -> ([BenchResult; 4], [usize; 4]) {
@@ -1136,73 +1032,53 @@ fn main() {
         }
     }
 
-    // Section 3: Chunked Body Decoding (Trailer-Free)
-    if sink.is_markdown() {
-        println!("\n## 3. Chunked Body Decoding (Trailer-Free)");
-    }
+    // Section 3 & 4: Chunked Body Decoding (Trailer-Free & With Trailers)
     let fc = BodyConfig::default();
     let sc = SecureBodyConfig::default();
-    for (key_label, label, wire, body_len) in [
-        ("chunk-small", "chunk-small (8x64B)", cs_wire.as_slice(), cs_body),
-        ("chunk-large", "chunk-large (64x1024B)", cl_wire.as_slice(), cl_body),
-    ] {
-        let rows = bench_chunked_body(wire, fc, sc);
-        sink.emit_uniform(
-            &SectionMeta {
-                tsv_kind: "chunked",
-                tsv_payload: key_label,
-                report_prefix: &format!("chunked/{key_label}"),
-                wire_bytes: wire.len(),
-                md_title: &format!("{label} (wire={}B, body={body_len}B)", wire.len()),
-                base_label: "marb-body",
-            },
-            &rows,
-        );
-    }
-
-    // Section 4: Chunked Body Decoding (With Trailers; Markdown/JSON only)
-    if !sink.is_tsv() {
-        if sink.is_markdown() {
-            println!("\n## 4. Chunked Body Decoding (With Trailers)");
+    let chunked_sections = [
+        (
+            "## 3. Chunked Body Decoding (Trailer-Free)",
+            "chunked",
+            false,
+            [
+                ("chunk-small", "chunk-small (8x64B)", cs_wire.as_slice(), cs_body),
+                ("chunk-large", "chunk-large (64x1024B)", cl_wire.as_slice(), cl_body),
+            ],
+        ),
+        (
+            "## 4. Chunked Body Decoding (With Trailers)",
+            "chunked-trailers",
+            true,
+            [
+                (
+                    "chunk-small-trailers",
+                    "chunk-small-trailers (8x64B + 3 trailers)",
+                    cst_wire.as_slice(),
+                    cst_body,
+                ),
+                (
+                    "chunk-large-trailers",
+                    "chunk-large-trailers (64x1024B + 3 trailers)",
+                    clt_wire.as_slice(),
+                    clt_body,
+                ),
+            ],
+        ),
+    ];
+    for (heading, section_kind, with_trailers, cases) in chunked_sections {
+        if with_trailers && sink.is_tsv() {
+            continue;
         }
-        for (key_label, label, wire, body_len) in [
-            ("chunk-small-trailers", "chunk-small-trailers (8x64B + 3 trailers)", cst_wire.as_slice(), cst_body),
-            ("chunk-large-trailers", "chunk-large-trailers (64x1024B + 3 trailers)", clt_wire.as_slice(), clt_body),
-        ] {
-            let rows = [
-                run_bench("marb-body-eager", wire.len(), || {
-                    let mut n = 0usize;
-                    decode_chunked_with(black_box(wire), &fc, |s| n += s.len()).unwrap();
-                    n
-                }),
-                run_bench("marb-body-lazy", wire.len(), || {
-                    let (n, _, trailers) = decode_marb_chunked_lazy(black_box(wire), fc);
-                    black_box(trailers);
-                    n
-                }),
-                run_bench("marb-body-secure", wire.len(), || {
-                    let mut n = 0usize;
-                    decode_secure_chunked_with(black_box(wire), &sc, |s| n += s.len()).unwrap();
-                    n
-                }),
-                run_bench("marb-body-sec-pull", wire.len(), || {
-                    decode_marb_secure_pull(black_box(wire), sc)
-                }),
-                run_bench("marb-body+trailers", wire.len(), || {
-                    decode_marb_pull_with_validate_trailers(black_box(wire), fc, &sc)
-                }),
-                run_bench("httparse-chunked", wire.len(), || {
-                    decode_httparse_chunked_trailers(black_box(wire)).0
-                }),
-                run_bench("ntex-chunked", wire.len(), || {
-                    decode_ntex_chunked_trailers(black_box(wire)).0
-                }),
-            ];
+        if sink.is_markdown() {
+            println!("\n{heading}");
+        }
+        for (key_label, label, wire, body_len) in cases {
+            let rows = bench_chunked_body(wire, fc, sc, with_trailers);
             sink.emit_uniform(
                 &SectionMeta {
-                    tsv_kind: "chunked-trailers",
+                    tsv_kind: section_kind,
                     tsv_payload: key_label,
-                    report_prefix: &format!("chunked-trailers/{key_label}"),
+                    report_prefix: &format!("{section_kind}/{key_label}"),
                     wire_bytes: wire.len(),
                     md_title: &format!("{label} (wire={}B, body={body_len}B)", wire.len()),
                     base_label: "marb-body",

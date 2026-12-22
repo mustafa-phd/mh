@@ -68,73 +68,49 @@ verify_sha256() {
     fi
 }
 
-# Helper: load pinned llhttp url, ref, and sha256 from sources.json (TSV: url\tref\tsha256)
-load_llhttp_source_spec() {
-    local sources_file="${1:-${SCRIPT_DIR}/sources.json}"
-    local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"
-    if [[ -z "${py_bin}" ]]; then
-        echo "[error] 'python3' not found in PATH; cannot read ${sources_file}" >&2
-        return 1
-    fi
-    "${py_bin}" - "${sources_file}" <<'PY'
-import json
-import sys
-
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
-
-for comp in data.get("competitors", []):
-    if comp.get("name") == "llhttp":
-        url = comp.get("url") or ""
-        ref = comp.get("ref") or ""
-        sha256 = comp.get("sha256") or ""
-        if not url or not ref or not sha256:
-            sys.stderr.write(
-                f"[error] llhttp entry in {path} is missing required url/ref/sha256 fields\n"
-            )
-            sys.exit(1)
-        print(f"{url}\t{ref}\t{sha256}")
-        sys.exit(0)
-
-sys.stderr.write(f"[error] llhttp entry not found in {path}\n")
-sys.exit(1)
-PY
-}
-
-# Helper: load pinned git url and ref for a competitor from sources.json (TSV: url\tref)
-load_git_source_spec() {
+# Helper: load pinned fields for a competitor from sources.json as TSV
+load_source_spec() {
     local comp_name="$1"
-    local sources_file="${2:-${SCRIPT_DIR}/sources.json}"
+    local fields_csv="$2"
+    local sources_file="${3:-${SCRIPT_DIR}/sources.json}"
     local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"
     if [[ -z "${py_bin}" ]]; then
         echo "[error] 'python3' not found in PATH; cannot read ${sources_file}" >&2
         return 1
     fi
-    "${py_bin}" - "${comp_name}" "${sources_file}" <<'PY'
+    "${py_bin}" - "${comp_name}" "${fields_csv}" "${sources_file}" <<'PY'
 import json
 import sys
 
-comp_name = sys.argv[1]
-path = sys.argv[2]
+comp_name, fields_csv, path = sys.argv[1], sys.argv[2], sys.argv[3]
+fields = [f for f in fields_csv.split(",") if f]
 with open(path, "r", encoding="utf-8") as fh:
     data = json.load(fh)
 
 for comp in data.get("competitors", []):
     if comp.get("name") == comp_name:
-        url = comp.get("url") or ""
-        ref = comp.get("ref") or ""
-        if not url or not ref:
+        values = [comp.get(f) or "" for f in fields]
+        if not all(values):
             sys.stderr.write(
-                f"[error] {comp_name} entry in {path} is missing required url/ref fields\n"
+                f"[error] {comp_name} entry in {path} is missing required {'/'.join(fields)} fields\n"
             )
             sys.exit(1)
-        print(f"{url}\t{ref}")
+        print("\t".join(values))
         sys.exit(0)
 
 sys.stderr.write(f"[error] {comp_name} entry not found in {path}\n")
 sys.exit(1)
 PY
+}
+
+# Helper: load pinned llhttp url, ref, and sha256 from sources.json (TSV: url\tref\tsha256)
+load_llhttp_source_spec() {
+    load_source_spec "llhttp" "url,ref,sha256" "${1:-${SCRIPT_DIR}/sources.json}"
+}
+
+# Helper: load pinned git url and ref for a competitor from sources.json (TSV: url\tref)
+load_git_source_spec() {
+    load_source_spec "$1" "url,ref" "${2:-${SCRIPT_DIR}/sources.json}"
 }
 
 # Helper: verify picohttpparser-avx2 source contains __AVX2__ guards and _mm256_ intrinsics.
@@ -372,10 +348,16 @@ fetch_llhttp() {
     rm -rf "${dl_tmp}"
 }
 
-# Helper: fetch pinned errantmind/faf source
-fetch_faf() {
-    local lib_sha="2b1456d3fb492811c173c1c467f656df543ffdc6"
-    fetch_git_pinned "faf-lib" "https://github.com/errantmind/faf.git" "${lib_sha}"
+# Helper: fetch a pinned git competitor directly from sources.json
+fetch_git_from_sources() {
+    local comp_name="$1"
+    local dest_name="${2:-${comp_name}}"
+    local spec=""
+    spec="$(load_git_source_spec "${comp_name}" "${SCRIPT_DIR}/sources.json")" || return 1
+    local url=""
+    local sha=""
+    IFS=$'\t' read -r url sha <<< "${spec}"
+    fetch_git_pinned "${dest_name}" "${url}" "${sha}"
 }
 
 # Step 3: Fetch, build, verify parity, and run each selected external competitor
@@ -388,7 +370,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
                 emit_competitor_skipped "picohttpparser" "missing_c_compiler" "${out_tsv}"
                 continue
             fi
-            fetch_git_pinned "picohttpparser" "https://github.com/h2o/picohttpparser.git" "dd573d8fa9264c646a400e96ce9f07dea6f156e4"
+            fetch_git_from_sources "picohttpparser"
             echo "[build] picohttpparser (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -Wall -Wextra \
                 -I"${SCRIPT_DIR}/common" \
@@ -411,9 +393,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
                 emit_competitor_skipped "picohttpparser-avx2" "missing_avx2_cpu" "${out_tsv}"
                 continue
             fi
-            avx2_spec="$(load_git_source_spec "picohttpparser-avx2" "${SCRIPT_DIR}/sources.json")"
-            IFS=$'\t' read -r avx2_url avx2_ref <<< "${avx2_spec}"
-            fetch_git_pinned "picohttpparser-avx2" "${avx2_url}" "${avx2_ref}"
+            fetch_git_from_sources "picohttpparser-avx2"
             verify_picohttpparser_avx2_source "${SRC_DIR}/picohttpparser-avx2/picohttpparser.c"
             echo "[build] picohttpparser-avx2 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -Wall -Wextra -Wno-unused-function -Wno-sign-compare -Wno-array-bounds \
@@ -453,7 +433,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
                 emit_competitor_skipped "h3" "missing_c_compiler" "${out_tsv}"
                 continue
             fi
-            fetch_git_pinned "h3" "https://github.com/c9s/h3.git" "09b9cafa554163b51ec37f0b6ef6d7f7d5705760"
+            fetch_git_from_sources "h3"
             echo "[build] h3 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native \
                 -I"${SCRIPT_DIR}/common" \
@@ -473,7 +453,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
                 emit_competitor_skipped "uWebSockets" "missing_cpp20_compiler" "${out_tsv}"
                 continue
             fi
-            fetch_git_pinned "uWebSockets" "https://github.com/uNetworking/uWebSockets.git" "05e6c8b55b4d28293cf23570f0f61318f8600560"
+            fetch_git_from_sources "uWebSockets"
             echo "[build] uWebSockets (${CXX_BIN} -std=c++20 -O3 -march=native)..." >&2
             "${CXX_BIN}" -std=c++20 -O3 -march=native \
                 -I"${SCRIPT_DIR}/common" \
@@ -490,7 +470,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
                 emit_competitor_skipped "hparse" "missing_zig_compiler" "${out_tsv}"
                 continue
             fi
-            fetch_git_pinned "hparse" "https://github.com/nikneym/hparse.git" "4fb3d836e804eab0469bb128f521ad00b1085731"
+            fetch_git_from_sources "hparse"
             echo "[build] hparse (zig build-exe -OReleaseFast -mcpu=native)..." >&2
             "${ZIG_BIN}" build-exe \
                 -OReleaseFast \
@@ -504,7 +484,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             ;;
 
         faf)
-            fetch_faf
+            fetch_git_from_sources "faf" "faf-lib"
             echo "[build] faf (standalone Rust crate in ${BUILD_DIR}/faf-proj)..." >&2
             FAF_PROJ="${BUILD_DIR}/faf-proj"
             rm -rf "${FAF_PROJ}"
