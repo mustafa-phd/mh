@@ -16,7 +16,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 use marbhttp_header::span::RequestN;
-use marbhttp_header_secure::eq_ignore_case;
 
 /// Lookup table mapping ASCII byte -> hex value (0..=15) or 0xFF for non-hex.
 const HEX_LUT: [u8; 256] = {
@@ -118,35 +117,39 @@ pub fn decode_cl<'a>(buf: &'a [u8], content_length: u64, config: &BodyConfig) ->
 /// Handles BWS, `;ext`, non-strict LF, and error cases starting from byte index `i`
 /// where `size` has already been parsed from `1..=16` hex digits.
 #[inline(never)]
-fn parse_chunk_size_after_hex(s: &[u8], mut i: usize, size: u64, config: &BodyConfig) -> Result<(u64, usize), BodyError> {
+fn parse_chunk_size_after_hex<'a>(s: &'a [u8], mut i: usize, size: u64, config: &BodyConfig) -> Result<(u64, &'a [u8]), BodyError> {
     let total = s.len();
     if s[i] == b' ' || s[i] == b'\t' {
         let bws = i;
-        while i < total && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
-        if i - bws > config.max_extension { return Err(BodyError::MalformedChunkSize); }
+        let max_bws = bws.saturating_add(config.max_extension);
+        let bws_end = total.min(max_bws);
+        while i < bws_end && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
         if i >= total { return Err(BodyError::Incomplete); }
+        if s[i] == b' ' || s[i] == b'\t' { return Err(BodyError::MalformedChunkSize); }
     }
     if s[i] == b';' {
         let ext_start = i + 1;
+        let max_j = ext_start.saturating_add(config.max_extension);
+        let scan_end = total.min(max_j);
         let mut j = ext_start;
-        while j < total {
+        while j < scan_end {
             let eb = s[j];
             if eb == b'\r' || eb == b'\n' { break; }
             if !(eb == 9 || eb > 31) || eb == 127 { return Err(BodyError::MalformedChunkExtension); }
             j += 1;
         }
         if j >= total { return Err(BodyError::Incomplete); }
-        if j - ext_start > config.max_extension { return Err(BodyError::MalformedChunkExtension); }
+        if s[j] != b'\r' && s[j] != b'\n' { return Err(BodyError::MalformedChunkExtension); }
         i = j;
     }
     if s[i] == b'\r' {
         match s.get(i + 1) {
-            Some(&b'\n') => Ok((size, i + 2)),
+            Some(&b'\n') => Ok((size, &s[i + 2..])),
             None => Err(BodyError::Incomplete),
             Some(_) => Err(BodyError::MalformedChunkSize),
         }
     } else if !config.strict_crlf && s[i] == b'\n' {
-        Ok((size, i + 1))
+        Ok((size, &s[i + 1..]))
     } else {
         Err(BodyError::MalformedChunkSize)
     }
@@ -156,7 +159,7 @@ fn parse_chunk_size_after_hex(s: &[u8], mut i: usize, size: u64, config: &BodyCo
 /// short buffers (< 5 bytes), and overflow cases.
 #[cold]
 #[inline(never)]
-fn parse_chunk_size_slice_general(s: &[u8], config: &BodyConfig) -> Result<(u64, usize), BodyError> {
+fn parse_chunk_size_slice_general<'a>(s: &'a [u8], config: &BodyConfig) -> Result<(u64, &'a [u8]), BodyError> {
     if s.is_empty() {
         return Err(BodyError::Incomplete);
     }
@@ -180,7 +183,7 @@ fn parse_chunk_size_slice_general(s: &[u8], config: &BodyConfig) -> Result<(u64,
         }
         if b == b'\r' {
             return match s.get(i + 1) {
-                Some(&b'\n') => Ok((size, i + 2)),
+                Some(&b'\n') => Ok((size, &s[i + 2..])),
                 None => Err(BodyError::Incomplete),
                 Some(_) => Err(BodyError::MalformedChunkSize),
             };
@@ -191,7 +194,7 @@ fn parse_chunk_size_slice_general(s: &[u8], config: &BodyConfig) -> Result<(u64,
 }
 
 #[inline(always)]
-fn parse_chunk_size_slice(s: &[u8], config: &BodyConfig) -> Result<(u64, usize), BodyError> {
+fn parse_chunk_size_slice<'a>(s: &'a [u8], config: &BodyConfig) -> Result<(u64, &'a [u8]), BodyError> {
     // Fast path for the 99.9% case: 1-4 hex digits (0..=65535) followed immediately by \r\n.
     // Single bounds check (`s.len() >= 5`) covers `0\r\n\r\n` and eliminates per-byte bounds checks.
     if s.len() >= 5 {
@@ -203,7 +206,7 @@ fn parse_chunk_size_slice(s: &[u8], config: &BodyConfig) -> Result<(u64, usize),
         let d1 = HEX_LUT[b1 as usize];
         if d1 == 0xFF {
             if b1 == b'\r' && s[2] == b'\n' {
-                return Ok((d0 as u64, 3));
+                return Ok((d0 as u64, &s[3..]));
             }
             return parse_chunk_size_after_hex(s, 1, d0 as u64, config);
         }
@@ -212,7 +215,7 @@ fn parse_chunk_size_slice(s: &[u8], config: &BodyConfig) -> Result<(u64, usize),
         let d2 = HEX_LUT[b2 as usize];
         if d2 == 0xFF {
             if b2 == b'\r' && s[3] == b'\n' {
-                return Ok((v1, 4));
+                return Ok((v1, &s[4..]));
             }
             return parse_chunk_size_after_hex(s, 2, v1, config);
         }
@@ -221,13 +224,13 @@ fn parse_chunk_size_slice(s: &[u8], config: &BodyConfig) -> Result<(u64, usize),
         let d3 = HEX_LUT[b3 as usize];
         if d3 == 0xFF {
             if b3 == b'\r' && s[4] == b'\n' {
-                return Ok((v2, 5));
+                return Ok((v2, &s[5..]));
             }
             return parse_chunk_size_after_hex(s, 3, v2, config);
         }
         let v3 = (v2 << 4) | (d3 as u64);
         if s.len() >= 6 && s[4] == b'\r' && s[5] == b'\n' {
-            return Ok((v3, 6));
+            return Ok((v3, &s[6..]));
         }
     }
     parse_chunk_size_slice_general(s, config)
@@ -245,8 +248,8 @@ fn parse_chunk_size_slice(s: &[u8], config: &BodyConfig) -> Result<(u64, usize),
 #[inline(always)]
 pub fn parse_chunk_size_line(buf: &[u8], pos: usize, config: &BodyConfig) -> Result<(u64, usize), BodyError> {
     let s = buf.get(pos..).ok_or(BodyError::Incomplete)?;
-    let (size, consumed) = parse_chunk_size_slice(s, config)?;
-    Ok((size, pos + consumed))
+    let (size, rest) = parse_chunk_size_slice(s, config)?;
+    Ok((size, pos + (s.len() - rest.len())))
 }
 
 #[inline]
@@ -284,13 +287,82 @@ pub fn line_end(buf: &[u8], pos: usize, strict_crlf: bool) -> Result<Option<usiz
 pub struct TrailerStep { pub after: usize, pub eol: usize, pub colon: usize }
 #[inline]
 pub fn trailer_step(buf: &[u8], pos: usize, config: &BodyConfig) -> Result<Option<TrailerStep>, BodyError> {
-    let after = match line_end(buf, pos, config.strict_crlf)? { Some(a) => a, None => return Ok(None) };
-    let eol = if after >= 2 && buf[after - 2] == b'\r' && buf[after - 1] == b'\n' { after - 2 } else { after - 1 };
-    if eol - pos > config.max_trailer_line { return Err(BodyError::MalformedTrailer); }
-    let line = &buf[pos..eol];
-    let c = line.iter().position(|&b| b == b':').ok_or(BodyError::MalformedTrailer)?;
-    if c == 0 { return Err(BodyError::MalformedTrailer); }
-    Ok(Some(TrailerStep { after, eol, colon: c }))
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+    const LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
+
+    let s = match buf.get(pos..) {
+        Some(s) => s,
+        None => return Ok(None),
+    };
+    let scan_limit = s.len().min(config.max_trailer_line.saturating_add(1));
+    let scan_slice = &s[..scan_limit];
+
+    let mut offset = 0usize;
+    let mut colon_pos = usize::MAX;
+    let mut eol_rel: Option<usize> = None;
+
+    let mut chunks = scan_slice.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3],
+            chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let xcr = w ^ CR;
+        let xlf = w ^ LF;
+        let eol_hit = (xcr.wrapping_sub(LO) & !xcr & HI) | (xlf.wrapping_sub(LO) & !xlf & HI);
+        if colon_pos == usize::MAX {
+            let xcol = w ^ COLON;
+            let col_hit = xcol.wrapping_sub(LO) & !xcol & HI;
+            if col_hit != 0 && (eol_hit == 0 || col_hit.trailing_zeros() < eol_hit.trailing_zeros()) {
+                colon_pos = offset + (col_hit.trailing_zeros() >> 3) as usize;
+            }
+        }
+        if eol_hit != 0 {
+            eol_rel = Some(offset + (eol_hit.trailing_zeros() >> 3) as usize);
+            break;
+        }
+        offset += 8;
+    }
+    if eol_rel.is_none() {
+        for &b in chunks.remainder() {
+            if b == b'\r' || b == b'\n' {
+                eol_rel = Some(offset);
+                break;
+            }
+            if colon_pos == usize::MAX && b == b':' {
+                colon_pos = offset;
+            }
+            offset += 1;
+        }
+    }
+
+    let rel = match eol_rel {
+        Some(r) => r,
+        None => {
+            if s.len() > config.max_trailer_line {
+                return Err(BodyError::MalformedTrailer);
+            }
+            return Ok(None);
+        }
+    };
+    let after = if s[rel] == b'\r' {
+        match s.get(rel + 1) {
+            Some(&b'\n') => pos + rel + 2,
+            None => return Ok(None),
+            Some(_) => return Err(BodyError::MalformedTrailer),
+        }
+    } else if !config.strict_crlf {
+        pos + rel + 1
+    } else {
+        return Err(BodyError::MalformedTrailer);
+    };
+    if colon_pos == usize::MAX || colon_pos == 0 {
+        return Err(BodyError::MalformedTrailer);
+    }
+    Ok(Some(TrailerStep { after, eol: pos + rel, colon: colon_pos }))
 }
 /// Visit each line of a raw trailer block (bytes between the
 /// last-chunk line and the final blank line), calling `f` with
@@ -343,9 +415,15 @@ fn finish_buffered_trailers(buf: &[u8], pos: usize, total: u64, config: &BodyCon
     let mut p = pos;
     let mut count = 0usize;
     loop {
-        if p >= buf.len() { return Err(BodyError::Incomplete); }
+        if p >= buf.len() {
+            if overhead_exceeded(buf.len() as u64, total) { return Err(BodyError::OverheadTooLarge); }
+            return Err(BodyError::Incomplete);
+        }
         if buf[p] == b'\r' {
-            if p + 1 >= buf.len() { return Err(BodyError::Incomplete); }
+            if p + 1 >= buf.len() {
+                if overhead_exceeded(buf.len() as u64, total) { return Err(BodyError::OverheadTooLarge); }
+                return Err(BodyError::Incomplete);
+            }
             if buf[p + 1] != b'\n' { return Err(BodyError::MalformedTrailer); }
             if overhead_exceeded((p + 2) as u64, total) { return Err(BodyError::OverheadTooLarge); }
             return Ok(p + 2);
@@ -362,7 +440,10 @@ fn finish_buffered_trailers(buf: &[u8], pos: usize, total: u64, config: &BodyCon
                 p = step.after;
                 if overhead_exceeded(p as u64, total) { return Err(BodyError::OverheadTooLarge); }
             }
-            None => return Err(BodyError::Incomplete),
+            None => {
+                if overhead_exceeded(buf.len() as u64, total) { return Err(BodyError::OverheadTooLarge); }
+                return Err(BodyError::Incomplete);
+            }
         }
     }
 }
@@ -386,9 +467,18 @@ pub fn decode_chunked_with<F: FnMut(&[u8])>(buf: &[u8], config: &BodyConfig, mut
             let total = config.max_body - rem_max_body;
             if overhead_exceeded(pos as u64, total) { return Err(BodyError::OverheadTooLarge); }
         }
-        let (size, hdr) = parse_chunk_size_slice(rem, config)?;
+        let (size, after_hdr) = match parse_chunk_size_slice(rem, config) {
+            Ok(v) => v,
+            Err(BodyError::Incomplete) => {
+                if check_overhead && overhead_exceeded(buf.len() as u64, config.max_body - rem_max_body) {
+                    return Err(BodyError::OverheadTooLarge);
+                }
+                return Err(BodyError::Incomplete);
+            }
+            Err(e) => return Err(e),
+        };
         if size > rem_max_body { return Err(BodyError::BodyTooLarge); }
-        rem = &rem[hdr..];
+        rem = after_hdr;
         if size == 0 {
             if rem.len() >= 2 && rem[0] == b'\r' && rem[1] == b'\n' {
                 let end = buf.len() - rem.len() + 2;
@@ -401,9 +491,16 @@ pub fn decode_chunked_with<F: FnMut(&[u8])>(buf: &[u8], config: &BodyConfig, mut
             return finish_buffered_trailers(buf, pos, config.max_body - rem_max_body, config);
         }
         rem_max_body -= size;
-        let n = usize::try_from(size).map_err(|_| BodyError::ChunkSizeOverflow)?;
-        if rem.len() < n { return Err(BodyError::Incomplete); }
-        let (data, after_data) = rem.split_at(n);
+        if size > rem.len() as u64 {
+            if usize::try_from(size).is_err() {
+                return Err(BodyError::ChunkSizeOverflow);
+            }
+            if check_overhead && overhead_exceeded((buf.len() - rem.len()) as u64, config.max_body - rem_max_body - size) {
+                return Err(BodyError::OverheadTooLarge);
+            }
+            return Err(BodyError::Incomplete);
+        }
+        let (data, after_data) = rem.split_at(size as usize);
         f(data);
         if after_data.len() >= 2 && after_data[0] == b'\r' && after_data[1] == b'\n' {
             rem = &after_data[2..];
@@ -450,6 +547,11 @@ enum ChunkState { Size, Data, DataCrlf, Trailers, Done }
 // streams, where the guard can never trip.
 #[inline(always)]
 pub fn overhead_exceeded(read: u64, decoded: u64) -> bool { read >= 102_400 && read.saturating_sub(decoded) >= 102_400 && decoded < read / 4 }
+#[cold]
+#[inline(never)]
+fn overhead_exceeded_slow(read: u64, decoded: u64) -> bool {
+    overhead_exceeded(read, decoded)
+}
 pub struct ChunkedDecoder {
     config: BodyConfig,
     state: ChunkState,
@@ -493,7 +595,7 @@ impl ChunkedDecoder {
                 self.trailer_count = count;
                 self.advance = tstart;
                 self.read += tstart as u64;
-                if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
+                if overhead_exceeded(self.read.saturating_add((buf.len() - tstart) as u64), self.total) {
                     return Err(BodyError::OverheadTooLarge);
                 }
                 return Err(BodyError::Incomplete);
@@ -504,7 +606,7 @@ impl ChunkedDecoder {
                     self.trailer_count = count;
                     self.advance = tstart;
                     self.read += tstart as u64;
-                    if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
+                    if overhead_exceeded(self.read.saturating_add((buf.len() - tstart) as u64), self.total) {
                         return Err(BodyError::OverheadTooLarge);
                     }
                     return Err(BodyError::Incomplete);
@@ -545,7 +647,7 @@ impl ChunkedDecoder {
                     self.trailer_count = count;
                     self.advance = tstart;
                     self.read += tstart as u64;
-                    if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
+                    if overhead_exceeded(self.read.saturating_add((buf.len() - tstart) as u64), self.total) {
                         return Err(BodyError::OverheadTooLarge);
                     }
                     return Err(BodyError::Incomplete);
@@ -553,87 +655,115 @@ impl ChunkedDecoder {
             }
         }
     }
-    #[inline(always)]
-    pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, BodyError> {
-        let mut pos = 0usize;
-        if self.state == ChunkState::DataCrlf {
-            if buf.len() >= 2 && buf[0] == b'\r' && buf[1] == b'\n' {
-                pos = 2;
-            } else {
-                match consume_chunk_terminator_slow(buf, 0, self.config.strict_crlf) {
-                    Ok(next) => { pos = next; }
+    #[cold]
+    #[inline(never)]
+    fn finish_zero_chunk<'a>(&mut self, buf: &'a [u8], after_hdr: &'a [u8]) -> Result<Frame<'a>, BodyError> {
+        let hdr = buf.len() - after_hdr.len();
+        self.trailer_cursor = 0;
+        self.trailer_count = 0;
+        if after_hdr.len() >= 2 && after_hdr[0] == b'\r' && after_hdr[1] == b'\n' {
+            let adv = hdr + 2;
+            self.advance = adv;
+            let new_read = self.read + adv as u64;
+            self.read = new_read;
+            self.state = ChunkState::Done;
+            if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                return Err(BodyError::OverheadTooLarge);
+            }
+            return Ok(Frame::End { trailers: &[] });
+        }
+        self.state = ChunkState::Trailers;
+        self.decode_trailers_slow(buf, hdr)
+    }
+    #[inline(never)]
+    fn next_frame_non_size<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, BodyError> {
+        match self.state {
+            ChunkState::DataCrlf => {
+                let pos = if buf.len() >= 2 && buf[0] == b'\r' && buf[1] == b'\n' {
+                    2
+                } else {
+                    match consume_chunk_terminator_slow(buf, 0, self.config.strict_crlf) {
+                        Ok(next) => next,
+                        Err(BodyError::Incomplete) => {
+                            self.advance = 0;
+                            if self.read >= 102_400 && overhead_exceeded_slow(self.read, self.total) {
+                                return Err(BodyError::OverheadTooLarge);
+                            }
+                            return Err(BodyError::Incomplete);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.state = ChunkState::Size;
+                let rem = &buf[pos..];
+                let (size, after_hdr) = match parse_chunk_size_slice(rem, &self.config) {
+                    Ok(v) => v,
                     Err(BodyError::Incomplete) => {
-                        self.advance = 0;
-                        if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
+                        self.advance = pos;
+                        self.read += pos as u64;
+                        let seen = self.read.saturating_add(rem.len() as u64);
+                        if seen >= 102_400 && overhead_exceeded_slow(seen, self.total) {
+                            return Err(BodyError::OverheadTooLarge);
+                        }
                         return Err(BodyError::Incomplete);
                     }
                     Err(e) => return Err(e),
+                };
+                if size > self.config.max_body - self.total { return Err(BodyError::BodyTooLarge); }
+                if size == 0 {
+                    return self.finish_zero_chunk(buf, after_hdr);
                 }
-            }
-            self.state = ChunkState::Size;
-        }
-        if self.state == ChunkState::Size {
-            let (size, consumed) = match parse_chunk_size_slice(&buf[pos..], &self.config) {
-                Ok(v) => v,
-                Err(BodyError::Incomplete) => {
-                    self.advance = pos;
-                    self.read += pos as u64;
-                    if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
-                    return Err(BodyError::Incomplete);
-                }
-                Err(e) => return Err(e),
-            };
-            if size > self.config.max_body - self.total { return Err(BodyError::BodyTooLarge); }
-            pos += consumed;
-            if size == 0 {
-                self.trailer_cursor = 0;
-                self.trailer_count = 0;
-                let rem = &buf[pos..];
-                if rem.len() >= 2 && rem[0] == b'\r' && rem[1] == b'\n' {
-                    let adv = pos + 2;
+                let hdr_end = buf.len() - after_hdr.len();
+                let avail = after_hdr.len();
+                if size <= avail as u64 {
+                    let rem_sz = size as usize;
+                    let (data, after_data) = after_hdr.split_at(rem_sz);
+                    let adv = if after_data.len() >= 2 && after_data[0] == b'\r' && after_data[1] == b'\n' {
+                        hdr_end + rem_sz + 2
+                    } else {
+                        self.remaining = 0;
+                        self.state = ChunkState::DataCrlf;
+                        hdr_end + rem_sz
+                    };
+                    self.total += rem_sz as u64;
                     self.advance = adv;
-                    self.read += adv as u64;
-                    self.state = ChunkState::Done;
-                    if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
-                    return Ok(Frame::End { trailers: &[] });
-                }
-                self.state = ChunkState::Trailers;
-                return self.decode_trailers_slow(buf, pos);
-            }
-            let avail = buf.len() - pos;
-            if avail == 0 {
-                self.remaining = size;
-                self.state = ChunkState::Data;
-                self.advance = pos;
-                self.read += pos as u64;
-                if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
-                return Err(BodyError::Incomplete);
-            }
-            let take = match usize::try_from(size) {
-                Ok(rem_sz) if avail >= rem_sz => {
-                    self.remaining = 0;
-                    self.state = ChunkState::DataCrlf;
-                    rem_sz
-                }
-                _ => {
+                    let new_read = self.read + adv as u64;
+                    self.read = new_read;
+                    if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                        return Err(BodyError::OverheadTooLarge);
+                    }
+                    Ok(Frame::Data(data))
+                } else if avail == 0 {
+                    self.remaining = size;
+                    self.state = ChunkState::Data;
+                    self.advance = hdr_end;
+                    let new_read = self.read + hdr_end as u64;
+                    self.read = new_read;
+                    if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                        return Err(BodyError::OverheadTooLarge);
+                    }
+                    Err(BodyError::Incomplete)
+                } else {
                     self.remaining = size - avail as u64;
                     self.state = ChunkState::Data;
-                    avail
+                    let adv = buf.len();
+                    self.total += avail as u64;
+                    self.advance = adv;
+                    let new_read = self.read + adv as u64;
+                    self.read = new_read;
+                    if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                        return Err(BodyError::OverheadTooLarge);
+                    }
+                    Ok(Frame::Data(after_hdr))
                 }
-            };
-            let end = pos + take;
-            self.total += take as u64;
-            self.advance = end;
-            self.read += end as u64;
-            if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
-            return Ok(Frame::Data(&buf[pos..end]));
-        }
-        match self.state {
+            }
             ChunkState::Data => {
                 let avail = buf.len();
                 if avail == 0 {
                     self.advance = 0;
-                    if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
+                    if self.read >= 102_400 && overhead_exceeded_slow(self.read, self.total) {
+                        return Err(BodyError::OverheadTooLarge);
+                    }
                     return Err(BodyError::Incomplete);
                 }
                 let take = match usize::try_from(self.remaining) {
@@ -644,40 +774,178 @@ impl ChunkedDecoder {
                 self.total += take as u64;
                 if self.remaining == 0 { self.state = ChunkState::DataCrlf; }
                 self.advance = take;
-                self.read += take as u64;
-                if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
+                let new_read = self.read + take as u64;
+                self.read = new_read;
+                if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                    return Err(BodyError::OverheadTooLarge);
+                }
                 Ok(Frame::Data(&buf[..take]))
             }
             ChunkState::Trailers => self.decode_trailers_slow(buf, 0),
             ChunkState::Done => {
                 self.advance = 0;
-                if overhead_exceeded(self.read, self.total) { return Err(BodyError::OverheadTooLarge); }
+                if self.read >= 102_400 && overhead_exceeded_slow(self.read, self.total) {
+                    return Err(BodyError::OverheadTooLarge);
+                }
                 Ok(Frame::End { trailers: &[] })
             }
-            ChunkState::Size | ChunkState::DataCrlf => unreachable!(),
+            ChunkState::Size => unreachable!(),
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn next_frame_partial_data<'a>(&mut self, buf: &'a [u8], after_hdr: &'a [u8], size: u64) -> Result<Frame<'a>, BodyError> {
+        let hdr = buf.len() - after_hdr.len();
+        let avail = after_hdr.len();
+        if avail == 0 {
+            self.remaining = size;
+            self.state = ChunkState::Data;
+            self.advance = hdr;
+            let new_read = self.read + hdr as u64;
+            self.read = new_read;
+            if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                return Err(BodyError::OverheadTooLarge);
+            }
+            return Err(BodyError::Incomplete);
+        }
+        self.remaining = size - avail as u64;
+        self.state = ChunkState::Data;
+        let adv = buf.len();
+        self.total += avail as u64;
+        self.advance = adv;
+        let new_read = self.read + adv as u64;
+        self.read = new_read;
+        if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+            return Err(BodyError::OverheadTooLarge);
+        }
+        Ok(Frame::Data(after_hdr))
+    }
+    #[inline(always)]
+    pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, BodyError> {
+        if self.state != ChunkState::Size {
+            return self.next_frame_non_size(buf);
+        }
+        let (size, after_hdr) = match parse_chunk_size_slice(buf, &self.config) {
+            Ok(v) => v,
+            Err(BodyError::Incomplete) => {
+                self.advance = 0;
+                let seen = self.read.saturating_add(buf.len() as u64);
+                if seen >= 102_400 && overhead_exceeded_slow(seen, self.total) {
+                    return Err(BodyError::OverheadTooLarge);
+                }
+                return Err(BodyError::Incomplete);
+            }
+            Err(e) => return Err(e),
+        };
+        if size > self.config.max_body - self.total { return Err(BodyError::BodyTooLarge); }
+        if size == 0 {
+            return self.finish_zero_chunk(buf, after_hdr);
+        }
+        if size > after_hdr.len() as u64 {
+            return self.next_frame_partial_data(buf, after_hdr, size);
+        }
+        let hdr = buf.len() - after_hdr.len();
+        let rem_sz = size as usize;
+        let (data, after_data) = after_hdr.split_at(rem_sz);
+        let adv = if after_data.len() >= 2 && after_data[0] == b'\r' && after_data[1] == b'\n' {
+            hdr + rem_sz + 2
+        } else {
+            self.remaining = 0;
+            self.state = ChunkState::DataCrlf;
+            hdr + rem_sz
+        };
+        self.total += rem_sz as u64;
+        self.advance = adv;
+        let new_read = self.read + adv as u64;
+        self.read = new_read;
+        if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+            return Err(BodyError::OverheadTooLarge);
+        }
+        Ok(Frame::Data(data))
+    }
 }
+const fn pack8(s: &[u8], at: usize) -> u64 {
+    let mut w = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        if at + i < s.len() {
+            w |= (s[at + i] as u64) << (8 * i);
+        }
+        i += 1;
+    }
+    w
+}
+const CL_W0: u64 = pack8(b"content-length", 0); // "content-"
+const CL_W1: u64 = pack8(b"content-length", 6); // "t-length"
+// Fold masks set bit 0x20 only on ASCII letter lanes (not on '-' at byte 7 of W0 / byte 1 of W1),
+// preventing false positives against non-tchar bytes like '\r' (0x0D | 0x20 == 0x2D == '-').
+const CL_FOLD0: u64 = 0x0020_2020_2020_2020;
+const CL_FOLD1: u64 = 0x2020_2020_2020_0020;
+const TE_W0: u64 = pack8(b"transfer-encoding", 0); // "transfer"
+const TE_W1: u64 = pack8(b"transfer-encoding", 9); // "encoding"
+const ASCII_LOWER_MASK: u64 = 0x2020_2020_2020_2020;
+
+#[inline(always)]
+fn is_content_length_14(name: &[u8]) -> bool {
+    let w0 = u64::from_le_bytes([
+        name[0], name[1], name[2], name[3],
+        name[4], name[5], name[6], name[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        name[6], name[7], name[8], name[9],
+        name[10], name[11], name[12], name[13],
+    ]);
+    (w0 | CL_FOLD0) == CL_W0 && (w1 | CL_FOLD1) == CL_W1
+}
+
+#[inline(always)]
+fn is_transfer_encoding_17(name: &[u8]) -> bool {
+    if name[8] != b'-' {
+        return false;
+    }
+    let w0 = u64::from_le_bytes([
+        name[0], name[1], name[2], name[3],
+        name[4], name[5], name[6], name[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        name[9], name[10], name[11], name[12],
+        name[13], name[14], name[15], name[16],
+    ]);
+    (w0 | ASCII_LOWER_MASK) == TE_W0 && (w1 | ASCII_LOWER_MASK) == TE_W1
+}
+
 fn parse_cl(value: &[u8]) -> Option<u64> { marbhttp_header_secure::parse_content_length(value) }
 /// Framing from an already-parsed request, by scanning its
 /// header spans (no re-parse, no re-search of raw bytes).
-/// Duplicate Content-Length, CL + TE together, and a TE that
-/// does not end in chunked are FramingConflict: an ambiguous
-/// framing must not silently pick one interpretation. This
-/// matches secure defaults; secure mode additionally rejects
-/// more (see marbhttp-body-secure).
+/// Duplicate Content-Length, CL + TE together, HTTP/1.0 with
+/// Transfer-Encoding, and a TE that does not end in chunked
+/// are FramingConflict: an ambiguous framing must not silently
+/// pick one interpretation. This matches secure defaults;
+/// secure mode additionally rejects more (see marbhttp-body-secure).
 pub fn framing_from_request<const N: usize>(buf: &[u8], req: &RequestN<N>) -> Result<Framing, BodyError> {
     let mut cl: Option<u64> = None;
     let mut te = false;
-    for i in 0..req.count {
-        let (name, value) = req.header_slice(buf, i);
-        if eq_ignore_case(name, b"content-length") {
-            if cl.is_some() { return Err(BodyError::FramingConflict); }
-            cl = Some(parse_cl(value).ok_or(BodyError::MalformedContentLength)?);
-        } else if eq_ignore_case(name, b"transfer-encoding") {
-            if te { return Err(BodyError::FramingConflict); }
-            te = true;
-            if !marbhttp_header_secure::te_chunked(value, false) { return Err(BodyError::FramingConflict); }
+    for h in &req.headers[..req.count] {
+        let nlen = h.name.len as usize;
+        if nlen == 14 {
+            let noff = h.name.off as usize;
+            let name = &buf[noff..noff + 14];
+            if is_content_length_14(name) {
+                if cl.is_some() { return Err(BodyError::FramingConflict); }
+                let voff = h.value.off as usize;
+                let value = &buf[voff..voff + h.value.len as usize];
+                cl = Some(parse_cl(value).ok_or(BodyError::MalformedContentLength)?);
+            }
+        } else if nlen == 17 {
+            let noff = h.name.off as usize;
+            let name = &buf[noff..noff + 17];
+            if is_transfer_encoding_17(name) {
+                if req.version == 0 || te { return Err(BodyError::FramingConflict); }
+                te = true;
+                let voff = h.value.off as usize;
+                let value = &buf[voff..voff + h.value.len as usize];
+                if !marbhttp_header_secure::te_chunked(value, false) { return Err(BodyError::FramingConflict); }
+            }
         }
     }
     if te {
@@ -1035,5 +1303,155 @@ mod tests {
             let no_eol = vec![b'x'; pad];
             assert_eq!(line_end(&no_eol, 0, true).unwrap(), None);
         }
+    }
+    #[test]
+    fn framing_from_request_rejects_http10_transfer_encoding_and_matches_swar() {
+        // HTTP/1.0 + Transfer-Encoding: chunked must be rejected (RFC 9112 / secure parity).
+        let mut req10_te = marbhttp_header::span::Request::default();
+        let buf10_te = b"POST /x HTTP/1.0\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        marbhttp_header::span::parse_request(buf10_te, &mut req10_te).unwrap();
+        assert_eq!(req10_te.version, 0);
+        assert_eq!(framing_from_request(buf10_te, &req10_te).unwrap_err(), BodyError::FramingConflict);
+
+        // HTTP/1.0 + Content-Length remains valid.
+        let mut req10_cl = marbhttp_header::span::Request::default();
+        let buf10_cl = b"POST /x HTTP/1.0\r\nContent-Length: 42\r\n\r\n";
+        marbhttp_header::span::parse_request(buf10_cl, &mut req10_cl).unwrap();
+        assert_eq!(framing_from_request(buf10_cl, &req10_cl).unwrap(), Framing::ContentLength(42));
+
+        // HTTP/1.1 + mixed-case Transfer-Encoding with decoy 14-byte & 17-byte headers.
+        let mut req11_te = marbhttp_header::span::Request::default();
+        let buf11_te = b"POST /x HTTP/1.1\r\nHost: a.com\r\nAccept-Charset: utf-8\r\nIf-Modified-Since: Wed\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n";
+        marbhttp_header::span::parse_request(buf11_te, &mut req11_te).unwrap();
+        assert_eq!(framing_from_request(buf11_te, &req11_te).unwrap(), Framing::Chunked);
+
+        // HTTP/1.1 + mixed-case Content-Length with decoy headers.
+        let mut req11_cl = marbhttp_header::span::Request::default();
+        let buf11_cl = b"POST /x HTTP/1.1\r\nHost: a.com\r\nAccept-Charset: utf-8\r\ncOnTeNt-LeNgTh: 123\r\n\r\n";
+        marbhttp_header::span::parse_request(buf11_cl, &mut req11_cl).unwrap();
+        assert_eq!(framing_from_request(buf11_cl, &req11_cl).unwrap(), Framing::ContentLength(123));
+
+        // Exact hyphen lane check: '\r' (0x0D | 0x20 == 0x2D == '-') must not match '-'.
+        assert!(is_content_length_14(b"Content-Length"));
+        assert!(is_content_length_14(b"cOnTeNt-LeNgTh"));
+        assert!(!is_content_length_14(b"content\rlength"));
+        assert!(is_transfer_encoding_17(b"Transfer-Encoding"));
+        assert!(is_transfer_encoding_17(b"tRaNsFeR-eNcOdInG"));
+        assert!(!is_transfer_encoding_17(b"transfer\rencoding"));
+    }
+    #[test]
+    fn pre_terminator_bounds_enforced_before_incomplete() {
+        // 1. Unterminated oversized chunk extension.
+        let mut c = cfg();
+        c.max_extension = 8;
+        let at_limit = b"5;12345678";
+        let over_limit = b"5;123456789";
+        assert_eq!(parse_chunk_size_line(at_limit, 0, &c).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(decode_chunked_with(at_limit, &c, |_| {}).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(ChunkedDecoder::new(c).next_frame(at_limit).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(parse_chunk_size_line(over_limit, 0, &c).unwrap_err(), BodyError::MalformedChunkExtension);
+        assert_eq!(decode_chunked_with(over_limit, &c, |_| {}).unwrap_err(), BodyError::MalformedChunkExtension);
+        assert_eq!(ChunkedDecoder::new(c).next_frame(over_limit).unwrap_err(), BodyError::MalformedChunkExtension);
+
+        // 2. Unterminated oversized chunk-size BWS.
+        c.max_extension = 4;
+        let bws_at = b"5    ";
+        let bws_over = b"5     ";
+        assert_eq!(parse_chunk_size_line(bws_at, 0, &c).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(decode_chunked_with(bws_at, &c, |_| {}).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(ChunkedDecoder::new(c).next_frame(bws_at).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(parse_chunk_size_line(bws_over, 0, &c).unwrap_err(), BodyError::MalformedChunkSize);
+        assert_eq!(decode_chunked_with(bws_over, &c, |_| {}).unwrap_err(), BodyError::MalformedChunkSize);
+        assert_eq!(ChunkedDecoder::new(c).next_frame(bws_over).unwrap_err(), BodyError::MalformedChunkSize);
+
+        // 3. Unterminated oversized trailer line.
+        let mut ct = cfg();
+        ct.max_trailer_line = 16;
+        let tr_at = b"0\r\nX-A: 12345678901"; // 16 bytes after "0\r\n"
+        let tr_over = b"0\r\nX-A: 123456789012"; // 17 bytes after "0\r\n"
+        assert_eq!(trailer_step(tr_at, 3, &ct).unwrap().is_none(), true);
+        assert_eq!(decode_chunked_with(tr_at, &ct, |_| {}).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(ChunkedDecoder::new(ct).next_frame(tr_at).unwrap_err(), BodyError::Incomplete);
+        assert_eq!(trailer_step(tr_over, 3, &ct).err(), Some(BodyError::MalformedTrailer));
+        assert_eq!(decode_chunked_with(tr_over, &ct, |_| {}).unwrap_err(), BodyError::MalformedTrailer);
+        assert_eq!(ChunkedDecoder::new(ct).next_frame(tr_over).unwrap_err(), BodyError::MalformedTrailer);
+
+        // 4. Unterminated chunk extension pushing overhead over 100 KiB.
+        let co = cfg();
+        let mut buf = Vec::new();
+        // 99 chunks * 1031 bytes = 102,069 bytes (< 102,400), 99 decoded bytes.
+        for _ in 0..99 {
+            buf.extend_from_slice(b"1;");
+            buf.extend_from_slice(&[b'e'; 1024]);
+            buf.extend_from_slice(b"\r\nX\r\n");
+        }
+        // Add an unterminated extension of 500 bytes (<= max_extension=1024) -> total 102,571 >= 102,400.
+        buf.extend_from_slice(b"1;");
+        buf.extend_from_slice(&[b'e'; 500]);
+        assert_eq!(decode_chunked_with(&buf, &co, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+        let mut d = ChunkedDecoder::new(co);
+        let mut pos = 0usize;
+        let err = loop {
+            match d.next_frame(&buf[pos..]) {
+                Ok(Frame::Data(_)) => { pos += d.last_advance(); }
+                Ok(Frame::End { .. }) => panic!("unexpected End"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, BodyError::OverheadTooLarge);
+
+        // 5. Unterminated trailer line pushing overhead over 100 KiB.
+        let mut tbuf = b"0\r\n".to_vec();
+        let mut tline = b"X-Pad: ".to_vec();
+        tline.extend_from_slice(&[b'a'; 4000]);
+        tline.extend_from_slice(b"\r\n");
+        // 25 lines * 4009 + 3 = 100,228 bytes (< 102,400).
+        for _ in 0..25 {
+            tbuf.extend_from_slice(&tline);
+        }
+        // Add an unterminated trailer line of 3000 bytes (<= max_trailer_line=8192) -> 103,228 >= 102,400.
+        tbuf.extend_from_slice(b"X-Last: ");
+        tbuf.extend_from_slice(&[b'b'; 2992]);
+        assert_eq!(decode_chunked_with(&tbuf, &co, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+        assert_eq!(ChunkedDecoder::new(co).next_frame(&tbuf).unwrap_err(), BodyError::OverheadTooLarge);
+    }
+    #[test]
+    fn swar_trailer_step_all_alignments_and_edge_cases() {
+        let c = cfg();
+        // Colon at every alignment 1..=24 and value length 0..=24.
+        for name_len in 1..=24 {
+            for val_len in 0..=24 {
+                let mut line = vec![b'N'; name_len];
+                line.push(b':');
+                line.extend(core::iter::repeat(b'v').take(val_len));
+                line.extend_from_slice(b"\r\nNext: 1\r\n");
+                let step = trailer_step(&line, 0, &c).unwrap().unwrap();
+                assert_eq!(step.colon, name_len);
+                assert_eq!(step.eol, name_len + 1 + val_len);
+                assert_eq!(step.after, name_len + 1 + val_len + 2);
+            }
+        }
+        // Colon on NEXT line in the same 8-byte word after EOL must NOT satisfy current line.
+        for len in 1..=16 {
+            let mut bad = vec![b'a'; len];
+            bad.extend_from_slice(b"\r\nX:1\r\n");
+            assert_eq!(trailer_step(&bad, 0, &c).err(), Some(BodyError::MalformedTrailer));
+        }
+        // Leading colon rejected.
+        assert_eq!(trailer_step(b":val\r\n", 0, &c).err(), Some(BodyError::MalformedTrailer));
+        // Multiple colons: first colon wins.
+        let step = trailer_step(b"X-T: a:b:c\r\n", 0, &c).unwrap().unwrap();
+        assert_eq!(step.colon, 3);
+        assert_eq!(step.eol, 10);
+        assert_eq!(step.after, 12);
+        // Exact max_trailer_line boundary with CRLF, trailing CR, bare CR, and over-limit.
+        let mut csmall = cfg();
+        csmall.max_trailer_line = 8;
+        let exact = b"X-A: 123\r\n";
+        let s = trailer_step(exact, 0, &csmall).unwrap().unwrap();
+        assert_eq!((s.colon, s.eol, s.after), (3, 8, 10));
+        assert!(trailer_step(b"X-A: 123\r", 0, &csmall).unwrap().is_none());
+        assert_eq!(trailer_step(b"X-A: 123\rX", 0, &csmall).err(), Some(BodyError::MalformedTrailer));
+        assert_eq!(trailer_step(b"X-A: 1234", 0, &csmall).err(), Some(BodyError::MalformedTrailer));
     }
 }
