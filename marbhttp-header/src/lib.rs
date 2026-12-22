@@ -202,15 +202,16 @@ impl<'h, 'b> Request<'h, 'b> {
     pub fn new(headers: &'h mut [Header<'b>]) -> Request<'h, 'b> { Request { method: None, path: None, version: None, headers } }
     /// Try to parse a buffer of bytes into the Request, except use an uninitialized slice of `Header`s.
     pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_with_config_and_uninit_headers(buf, &Default::default(), headers) }
+    #[inline]
     fn parse_with_config_and_uninit_headers(&mut self, buf: &'b [u8], config: &ParserConfig, headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
         let cfg = config.to_cfg_req();
-        let avx = simd::strict::has_avx();
+        let feat = simd::strict::feature_bits();
         let dst_ptr = headers.as_mut_ptr() as *mut Header;
         let dst_len = headers.len();
         let mut method: Option<&'b str> = None;
         let mut path: Option<&'b str> = None;
         let mut version: Option<u8> = None;
-        let res = parse_request_core(buf, cfg, avx, dst_ptr, dst_len, &mut method, &mut path, &mut version);
+        let res = parse_request_core(buf, cfg, feat, dst_ptr, dst_len, &mut method, &mut path, &mut version);
         self.method = method;
         self.path = path;
         self.version = version;
@@ -225,16 +226,17 @@ impl<'h, 'b> Request<'h, 'b> {
             Err(e) => Err(e),
         }
     }
+    #[inline]
     fn parse_with_config(&mut self, buf: &'b [u8], config: &ParserConfig) -> Result<usize> {
         let orig = core::mem::take(&mut self.headers);
         let dst_ptr = orig.as_mut_ptr();
         let dst_len = orig.len();
         let cfg = config.to_cfg_req();
-        let avx = simd::strict::has_avx();
+        let feat = simd::strict::feature_bits();
         let mut method: Option<&'b str> = None;
         let mut path: Option<&'b str> = None;
         let mut version: Option<u8> = None;
-        let res = parse_request_core(buf, cfg, avx, dst_ptr, dst_len, &mut method, &mut path, &mut version);
+        let res = parse_request_core(buf, cfg, feat, dst_ptr, dst_len, &mut method, &mut path, &mut version);
         self.method = method;
         self.path = path;
         self.version = version;
@@ -274,16 +276,17 @@ impl<'h, 'b> Response<'h, 'b> {
     pub fn new(headers: &'h mut [Header<'b>]) -> Response<'h, 'b> { Response { version: None, code: None, reason: None, headers } }
     /// Try to parse a buffer of bytes into this `Response`.
     pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_with_config(buf, &ParserConfig::default()) }
+    #[inline]
     fn parse_with_config(&mut self, buf: &'b [u8], config: &ParserConfig) -> Result<usize> {
         let orig = core::mem::take(&mut self.headers);
         let dst_ptr = orig.as_mut_ptr();
         let dst_len = orig.len();
         let cfg = config.to_cfg_resp();
-        let avx = simd::strict::has_avx();
+        let feat = simd::strict::feature_bits();
         let mut version: Option<u8> = None;
         let mut code: Option<u16> = None;
         let mut reason: Option<&'b str> = None;
-        let res = parse_response_core(buf, cfg, avx, dst_ptr, dst_len, &mut version, &mut code, &mut reason);
+        let res = parse_response_core(buf, cfg, feat, dst_ptr, dst_len, &mut version, &mut code, &mut reason);
         self.version = version;
         self.code = code;
         self.reason = reason;
@@ -302,15 +305,16 @@ impl<'h, 'b> Response<'h, 'b> {
             }
         }
     }
+    #[inline]
     fn parse_with_config_and_uninit_headers(&mut self, buf: &'b [u8], config: &ParserConfig, headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
         let cfg = config.to_cfg_resp();
-        let avx = simd::strict::has_avx();
+        let feat = simd::strict::feature_bits();
         let dst_ptr = headers.as_mut_ptr() as *mut Header;
         let dst_len = headers.len();
         let mut version: Option<u8> = None;
         let mut code: Option<u16> = None;
         let mut reason: Option<&'b str> = None;
-        let res = parse_response_core(buf, cfg, avx, dst_ptr, dst_len, &mut version, &mut code, &mut reason);
+        let res = parse_response_core(buf, cfg, feat, dst_ptr, dst_len, &mut version, &mut code, &mut reason);
         self.version = version;
         self.code = code;
         self.reason = reason;
@@ -348,9 +352,9 @@ pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
 pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
     let dst_ptr = dst.as_mut_ptr();
     let dst_len = dst.len();
-    let avx = simd::strict::has_avx();
+    let feat = simd::strict::feature_bits();
     let cfg = scan::Cfg::default();
-    let res = if cfg.is_simd() { headers::parse_headers_simd(src, 0, dst_ptr, dst_len, avx) } else { headers::parse_headers_scalar(src, 0, dst_ptr, dst_len, cfg) };
+    let res = if cfg.is_simd() { headers::parse_headers_simd(src, 0, dst_ptr, dst_len, feat) } else { headers::parse_headers_scalar(src, 0, dst_ptr, dst_len, cfg) };
     match res {
         Ok(Status::Complete((pos, count))) => Ok(Status::Complete((pos, &dst[..count]))),
         Ok(Status::Partial) => Ok(Status::Partial),
@@ -515,8 +519,8 @@ pub fn parse_uri<'a>(bytes: &mut bytes::Bytes<'a>) -> Result<&'a str> {
     let ptr = bytes.as_ptr();
     let len = bytes.len();
     let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let avx = simd::strict::has_avx();
-    match scan::scan_uri(slice, 0, avx) {
+    let feat = simd::strict::feature_bits();
+    match scan::scan_uri(slice, 0, feat) {
         scan::SpaceScan::Space(sp, has_high) => {
             if sp == 0 { return Err(Error::Token); }
             unsafe { bytes.advance(sp + 1); }
@@ -2009,5 +2013,117 @@ mod tests {
         let result = crate::ParserConfig::default().parse_request(&mut request, b"GET /test?post=I\xE2msorryIforkedyou HTTP/1.1\r\nHost: example.org\r\n\r\n");
 
         assert_eq!(result, Err(crate::Error::Token));
+    }
+
+    #[test]
+    fn test_scan_uri_swar_avx2_parity_and_utf8() {
+        let feat_rt = crate::simd::strict::feature_bits();
+        let mut uris: std::vec::Vec<std::vec::Vec<u8>> = std::vec![
+            b"/ HTTP/1.1\r\n".to_vec(),
+            b"/inde HTTP/1.1\r\n".to_vec(),
+            b"/1234567 HTTP/1.1\r\n".to_vec(),
+            b"/12345678 HTTP/1.1\r\n".to_vec(),
+            b"/123456789012345 HTTP/1.1\r\n".to_vec(),
+            b"/1234567890123456 HTTP/1.1\r\n".to_vec(),
+            b"/wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\n".to_vec(),
+            b"/utf8-\xE2\x80\x99-short HTTP/1.1\r\n".to_vec(),
+            b"/bad\x7furi HTTP/1.1\r\n".to_vec(),
+            b"/bad\x01uri HTTP/1.1\r\n".to_vec(),
+            b"/truncated-no-space".to_vec(),
+        ];
+        // Boundary lengths (31, 32, 63, 64, 100) with UTF-8 in prefix, middle, and tail
+        for n in [31usize, 32, 63, 64, 100] {
+            let mut v = vec![b'a'; n];
+            v[0] = b'/';
+            v.extend_from_slice(b" HTTP/1.1\r\n");
+            uris.push(v.clone());
+
+            let mut u = v.clone();
+            let mid = n - 4;
+            u[mid] = 0xE2;
+            u[mid + 1] = 0x80;
+            u[mid + 2] = 0x99;
+            uris.push(u);
+        }
+        for uri in &uris {
+            let mut buf = b"GET ".to_vec();
+            buf.extend_from_slice(uri);
+            let r_swar = crate::scan::scan_uri(&buf, 4, 0);
+            let r_rt = crate::scan::scan_uri(&buf, 4, feat_rt);
+            match (r_swar, r_rt) {
+                (crate::scan::SpaceScan::Space(a, ha), crate::scan::SpaceScan::Space(b, hb)) => {
+                    assert_eq!((a, ha), (b, hb), "URI Space mismatch on {:?}", buf);
+                }
+                (crate::scan::SpaceScan::Invalid(()), crate::scan::SpaceScan::Invalid(())) => {}
+                (crate::scan::SpaceScan::Eof, crate::scan::SpaceScan::Eof) => {}
+                _ => panic!("URI scan variant mismatch on {:?}", buf),
+            }
+        }
+    }
+
+    #[test]
+    fn test_request_fast_paths_version_and_newline_errors() {
+        // Bad version in 10-byte fast path -> Error::Version, version remains None
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs);
+        assert_eq!(req.parse(b"GET / HTTP/1.2\r\nHost: a\r\n\r\n"), Err(Error::Version));
+        assert_eq!(req.version, None);
+
+        // Bad newline after valid version in 10-byte fast path -> Error::NewLine, version is Some(1)
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs);
+        assert_eq!(req.parse(b"GET / HTTP/1.1\rXHost: a\r\n\r\n"), Err(Error::NewLine));
+        assert_eq!(req.version, Some(1));
+
+        // LF-only after valid version in 10-byte fast path
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs);
+        let buf = b"GET / HTTP/1.0\nHost: a\n\n";
+        assert_eq!(req.parse(buf), Ok(Status::Complete(buf.len())));
+        assert_eq!(req.method, Some("GET"));
+        assert_eq!(req.version, Some(0));
+        assert_eq!(req.headers.len(), 1);
+    }
+
+    #[test]
+    fn test_response_fast_paths_200_ok_and_long_reason() {
+        // Fast path HTTP/1.1 200 OK\r\n: verify reason slice points inside buf
+        let buf = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp.parse(buf), Ok(Status::Complete(buf.len())));
+        assert_eq!(resp.version, Some(1));
+        assert_eq!(resp.code, Some(200));
+        assert_eq!(resp.reason, Some("OK"));
+        let rptr = resp.reason.unwrap().as_ptr();
+        assert!(rptr >= buf.as_ptr() && rptr < unsafe { buf.as_ptr().add(buf.len()) });
+        assert_eq!(resp.headers.len(), 1);
+
+        // Long ASCII reason (>= 16B) continues from reason_start + 16
+        let long_ok = b"HTTP/1.1 500 Internal Server Error Extended Reason Phrase\r\nContent-Length: 0\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp.parse(long_ok), Ok(Status::Complete(long_ok.len())));
+        assert_eq!(resp.reason, Some("Internal Server Error Extended Reason Phrase"));
+
+        // Long reason with obs-text (>= 0x80) in first 16 bytes -> has_h preserved -> reason is ""
+        let long_hi_prefix = b"HTTP/1.1 200 \x80bcdefghijklmnopqrstuvwxyz0123456789\r\nContent-Length: 0\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp.parse(long_hi_prefix), Ok(Status::Complete(long_hi_prefix.len())));
+        assert_eq!(resp.reason, Some(""));
+
+        // Long reason with obs-text (>= 0x80) after byte 16 -> tail_high detected -> reason is ""
+        let long_hi_tail = b"HTTP/1.1 200 abcdefghijklmnopqrstuvwx\x80z0123456789\r\nContent-Length: 0\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp.parse(long_hi_tail), Ok(Status::Complete(long_hi_tail.len())));
+        assert_eq!(resp.reason, Some(""));
+
+        // Long reason with invalid control byte after byte 16 -> Error::Status
+        let long_bad = b"HTTP/1.1 200 abcdefghijklmnopqrstuvwx\x00z0123456789\r\nContent-Length: 0\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp.parse(long_bad), Err(Error::Status));
     }
 }
