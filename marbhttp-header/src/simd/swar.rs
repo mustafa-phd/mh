@@ -270,23 +270,6 @@ pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
     unsafe { parse_headers_into_with::<FUSED, SwarValueScanner>(buf, pos, version_val, hptr, hcap, accum) }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) fn swar_parse_headers_into(
-    buf: &[u8],
-    pos: usize,
-    version_val: u8,
-    hptr: *mut Header,
-    hcap: usize,
-    accum: Option<&mut FramingState>,
-) -> Result<(usize, usize), Error> {
-    if accum.is_some() {
-        swar_parse_headers_into_const::<true>(buf, pos, version_val, hptr, hcap, accum)
-    } else {
-        swar_parse_headers_into_const::<false>(buf, pos, version_val, hptr, hcap, None)
-    }
-}
-
 /// Resumable SWAR header loop for `parse_request_resume`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn swar_parse_headers_resume<const N: usize>(
@@ -339,14 +322,9 @@ pub(crate) fn swar_parse_headers_resume<const N: usize>(
         let nstart = pos;
         let (colon_pos, value_from) = if hint_phase == 2 {
             (hint_aux, hint_scan)
-        } else if hint_phase == 1 {
-            match swar_name_scan(buf, hint_scan) {
-                SwarNameScan::Colon(c) => (c, 0),
-                SwarNameScan::Invalid => return Err(Error::Invalid),
-                SwarNameScan::Eof => incomplete!(nstart, 1, total, 0),
-            }
         } else {
-            match swar_name_scan(buf, pos) {
+            let scan_from = if hint_phase == 1 { hint_scan } else { pos };
+            match swar_name_scan(buf, scan_from) {
                 SwarNameScan::Colon(c) => (c, 0),
                 SwarNameScan::Invalid => return Err(Error::Invalid),
                 SwarNameScan::Eof => incomplete!(nstart, 1, total, 0),

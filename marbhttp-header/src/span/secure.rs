@@ -20,6 +20,40 @@ use super::{
     SecureResponseStatus, SecureStatus,
 };
 fn map_parse_err(e: Error) -> marbhttp_header_secure::ParseError { match e { Error::Incomplete => marbhttp_header_secure::ParseError::Incomplete, Error::Invalid => marbhttp_header_secure::ParseError::Invalid, Error::TooManyHeaders => marbhttp_header_secure::ParseError::TooManyHeaders } }
+
+#[cold]
+fn check_leading_crlf(buf: &[u8], limit: usize) -> Result<(), SecureError> {
+    let mut i = 0usize;
+    while i < limit && (buf[i] == b'\r' || buf[i] == b'\n') {
+        if buf[i] == b'\n' || i + 1 >= limit || buf[i + 1] != b'\n' {
+            return Err(SecureError::BareLineEnding);
+        }
+        i += 2;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn prepare_secure_prefix<'a>(buf: &'a [u8], config: &SecureConfig) -> Result<(&'a [u8], usize), SecureError> {
+    if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines {
+        return Err(SecureError::TooManyLeadingEmptyLines);
+    }
+    let max_head = config.max_head.min(crate::simd::MAX_TOTAL);
+    let prefix_len = if buf.len() > max_head { (max_head + 1).min(crate::simd::MAX_TOTAL) } else { buf.len() };
+    Ok((&buf[..prefix_len], max_head))
+}
+
+#[cold]
+fn map_secure_err<S>(err: Error, buf_len: usize, max_head: usize, partial: S) -> Result<S, SecureError> {
+    match err {
+        Error::Incomplete => {
+            if buf_len > max_head { return Err(SecureError::TooLarge); }
+            Ok(partial)
+        }
+        Error::TooManyHeaders => Err(SecureError::TooLarge),
+        e => Err(SecureError::Parse(map_parse_err(e))),
+    }
+}
 /// Primary span API for untrusted input: span parse + framing
 /// validation, in one call, returning metadata so the caller never
 /// re-parses Content-Length or re-searches headers. The limit is
@@ -84,12 +118,8 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, conf
     // allows bare CR inside a value, this check must be
     // revisited, because it would no longer be complete.
     if config.strict_crlf {
-        // Leading empty lines, buf[0..method.off].
         let moff = out.method.off as usize;
-        for i in 0..moff {
-            if buf[i] == b'\n' && (i == 0 || buf[i - 1] != b'\r') { return Err(SecureError::BareLineEnding); }
-            if buf[i] == b'\r' && (i + 1 >= moff || buf[i + 1] != b'\n') { return Err(SecureError::BareLineEnding); }
-        }
+        if moff > 0 { check_leading_crlf(buf, moff)?; }
         // Request-line terminator: method + SP + path +
         // SP + version(8 bytes) = terminator start.
         let req_end = moff + out.method.len as usize + 1 + out.path.len as usize + 1 + 8;
@@ -124,17 +154,7 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, conf
 }
 #[inline(always)]
 fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: Option<&mut ParseCursor>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
-    // Secure mode caps leading empty lines (default 1); syntax
-    // keeps unlimited skipping.
-    if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines { return Err(SecureError::TooManyLeadingEmptyLines); }
-    let max_head = config.max_head.min(crate::simd::MAX_TOTAL);
-    // Parse only the header prefix, not the whole buffer. A
-    // Complete result with n > max_head is TooLarge; an
-    // Incomplete result with buf larger than max_head is also
-    // TooLarge. A Complete result with n <= max_head passes
-    // even with megabytes of body after the headers.
-    let prefix_len = if buf.len() > max_head { (max_head + 1).min(crate::simd::MAX_TOTAL) } else { buf.len() };
-    let prefix = &buf[..prefix_len];
+    let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
     let err = match cursor {
         None => {
             let mut framing = FramingState::new(config);
@@ -148,23 +168,7 @@ fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>,
             Err(e) => e,
         },
     };
-    match err {
-        Error::Incomplete => {
-            if buf.len() > max_head { return Err(SecureError::TooLarge); }
-            Ok(SecureStatus::Partial)
-        }
-        // Cap only from the parser, never re-counted here.
-        // The parser returns TooManyHeaders exactly when it
-        // reaches a header past the cap (before parsing that
-        // line, so an earlier bad
-        // line still fails first, with Parse(Invalid)),
-        // and secure maps only that signal to TooLarge.
-        // parse_request_internal, not parse_request, is
-        // used above so the signal is not mapped away
-        // to Invalid before it reaches this arm.
-        Error::TooManyHeaders => Err(SecureError::TooLarge),
-        e => Err(SecureError::Parse(map_parse_err(e))),
-    }
+    map_secure_err(err, buf.len(), max_head, SecureStatus::Partial)
 }
 /// Convenience wrapper with the secure defaults, for callers
 /// that do not need to tune the config. The header limit
@@ -217,15 +221,8 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
     if n > max_head { return Err(SecureError::TooLarge); }
     if out.count > config.max_headers { return Err(SecureError::TooLarge); }
     if config.strict_crlf {
-        // Leading empty lines before "HTTP/1.".
         if buf[0] == b'\r' || buf[0] == b'\n' {
-            let mut i = 0usize;
-            while i < n && (buf[i] == b'\r' || buf[i] == b'\n') {
-                if buf[i] == b'\n' || i + 1 >= n || buf[i + 1] != b'\n' {
-                    return Err(SecureError::BareLineEnding);
-                }
-                i += 2;
-            }
+            check_leading_crlf(buf, n)?;
         }
         // Status-line terminator: `parse_response_line` always places
         // `reason.off + reason.len` at the exact byte index of the `\r` or `\n`
@@ -256,24 +253,11 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
 }
 #[inline(always)]
 fn parse_response_secure_inner<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
-    if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines {
-        return Err(SecureError::TooManyLeadingEmptyLines);
-    }
-    let max_head = config.max_head.min(crate::simd::MAX_TOTAL);
-    let prefix_len = if buf.len() > max_head { (max_head + 1).min(crate::simd::MAX_TOTAL) } else { buf.len() };
-    let prefix = &buf[..prefix_len];
+    let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
     let mut framing = FramingState::new_response(config);
-    let err = match parse_response_internal_fused(prefix, out, &mut framing) {
-        Ok(n) => return secure_complete_response(buf, out, n, config, max_head, &framing),
-        Err(e) => e,
-    };
-    match err {
-        Error::Incomplete => {
-            if buf.len() > max_head { return Err(SecureError::TooLarge); }
-            Ok(SecureResponseStatus::Partial)
-        }
-        Error::TooManyHeaders => Err(SecureError::TooLarge),
-        e => Err(SecureError::Parse(map_parse_err(e))),
+    match parse_response_internal_fused(prefix, out, &mut framing) {
+        Ok(n) => secure_complete_response(buf, out, n, config, max_head, &framing),
+        Err(err) => map_secure_err(err, buf.len(), max_head, SecureResponseStatus::Partial),
     }
 }
 /// Convenience wrapper with the secure defaults for HTTP/1.x response heads.

@@ -118,15 +118,10 @@ pub fn parse_request_core<'b>(
             Err(e) => return Err(e),
         }
     }
-    let headers_res = if cfg.is_simd() {
+    if cfg.is_simd() {
         parse_headers_simd(buf, pos, dst_ptr, dst_len, feat)
     } else {
         parse_headers_scalar(buf, pos, dst_ptr, dst_len, cfg)
-    };
-    match headers_res {
-        Ok(Status::Complete((final_pos, count))) => Ok(Status::Complete((final_pos, count))),
-        Ok(Status::Partial) => Ok(Status::Partial),
-        Err(e) => Err(e),
     }
 }
 
@@ -220,71 +215,35 @@ pub fn parse_response_core<'b>(
         }
         let reason_start = pos;
         // scalar prefix for short reasons (typical: OK, Not Found) - avoids AVX setup for <16 bytes
-        let mut has_h = false;
-        let mut prefix_done: Option<crate::Result<(usize, bool)>> = None;
-        {
-            let mut i = 0usize;
-            while i < 16 {
-                if reason_start + i >= buf.len() {
-                    prefix_done = Some(Ok(Status::Partial));
-                    break;
-                }
-                let bb = buf[reason_start + i];
-                if bb == b'\r' || bb == b'\n' {
-                    prefix_done = Some(Ok(Status::Complete((reason_start + i, bb == b'\r'))));
-                    break;
-                }
-                if !crate::is_header_value_token(bb) {
-                    prefix_done = Some(Err(Error::Status));
-                    break;
-                }
-                if bb >= 0x80 {
-                    has_h = true;
-                }
-                i += 1;
+        let mut has_high = false;
+        let mut prefix_eol: Option<(usize, bool)> = None;
+        for i in 0..16 {
+            if reason_start + i >= buf.len() {
+                return Ok(Status::Partial);
+            }
+            let bb = buf[reason_start + i];
+            if bb == b'\r' || bb == b'\n' {
+                prefix_eol = Some((reason_start + i, bb == b'\r'));
+                break;
+            }
+            if !crate::is_header_value_token(bb) {
+                return Err(Error::Status);
+            }
+            if bb >= 0x80 {
+                has_high = true;
             }
         }
-        if let Some(res) = prefix_done {
-            match res {
-                Ok(Status::Partial) => return Ok(Status::Partial),
-                Err(e) => return Err(e),
-                Ok(Status::Complete((eol_pos, is_cr))) => {
-                    let mut after = eol_pos + 1;
-                    if is_cr {
-                        if eol_pos + 1 >= buf.len() {
-                            return Ok(Status::Partial);
-                        }
-                        if buf[eol_pos + 1] != b'\n' {
-                            return Err(Error::Status);
-                        }
-                        after = eol_pos + 2;
-                    }
-                    let reason: &'b str = if has_h {
-                        ""
-                    } else {
-                        unsafe { core::str::from_utf8_unchecked(&buf[reason_start..eol_pos]) }
-                    };
-                    *reason_out = Some(reason);
-                    pos = after;
-                    let headers_res = if cfg.is_simd() {
-                        parse_headers_simd(buf, pos, dst_ptr, dst_len, feat)
-                    } else {
-                        parse_headers_scalar(buf, pos, dst_ptr, dst_len, cfg)
-                    };
-                    return match headers_res {
-                        Ok(Status::Complete((fp, c))) => Ok(Status::Complete((fp, c))),
-                        Ok(Status::Partial) => Ok(Status::Partial),
-                        Err(e) => Err(e),
-                    };
+        let (eol_pos, is_cr) = match prefix_eol {
+            Some(eol) => eol,
+            None => {
+                let (scan, tail_high) = scan_value(buf, reason_start + 16, feat, !has_high);
+                has_high |= tail_high;
+                match scan {
+                    ValueScan::Eol(e, c) => (e, c),
+                    ValueScan::Invalid(_) => return Err(Error::Status),
+                    ValueScan::Eof => return Ok(Status::Partial),
                 }
             }
-        }
-        let (scan, tail_high) = scan_value(buf, reason_start + 16, feat, !has_h);
-        let has_high = has_h || tail_high;
-        let (eol_pos, is_cr) = match scan {
-            ValueScan::Eol(e, c) => (e, c),
-            ValueScan::Invalid(_) => return Err(Error::Status),
-            ValueScan::Eof => return Ok(Status::Partial),
         };
         let mut after = eol_pos + 1;
         if is_cr {
@@ -318,14 +277,9 @@ pub fn parse_response_core<'b>(
     } else {
         return Err(Error::Status);
     }
-    let headers_res = if cfg.is_simd() {
+    if cfg.is_simd() {
         parse_headers_simd(buf, pos, dst_ptr, dst_len, feat)
     } else {
         parse_headers_scalar(buf, pos, dst_ptr, dst_len, cfg)
-    };
-    match headers_res {
-        Ok(Status::Complete((final_pos, count))) => Ok(Status::Complete((final_pos, count))),
-        Ok(Status::Partial) => Ok(Status::Partial),
-        Err(e) => Err(e),
     }
 }

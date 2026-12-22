@@ -16,16 +16,13 @@ use crate::simd::MAX_TOTAL;
 use crate::simd::swar::{parse_headers_into_with, swar_parse_headers_into_const, swar_value_scan, SwarValueScan, ValueScanner};
 use marbhttp_header_secure::FramingState;
 
-// Keep shared tables referenced so simd/mod.rs stays warning-free under -D warnings.
-const _: (&[u8; 16], &[u8; 16]) = (&crate::simd::BADVAL_C, &crate::simd::BADVAL_D);
-
 /// 16-byte SSE value scan using a single `_mm_movemask_epi8` per block
 /// via range checks (`(b <= 0x1f && b != '\t') || b == 0x7f`), then scalar tail.
 /// Matches `swar_value_scan` semantics: first stop lane decides (CR/LF ends,
 /// other forbidden bytes are Invalid, TAB never stops), EOF returns `Eof`.
 #[target_feature(enable = "sse4.2")]
 #[inline]
-unsafe fn sse42_value_tail(buf: &[u8], mut pos: usize) -> SwarValueScan {
+pub(crate) unsafe fn sse42_value_tail(buf: &[u8], mut pos: usize) -> SwarValueScan {
     let lt20_vec = _mm_set1_epi8(0x1f);
     let eq127_vec = _mm_set1_epi8(127);
     let tab_vec = _mm_set1_epi8(9);
@@ -79,92 +76,38 @@ pub(crate) unsafe fn sse42_value_scan(buf: &[u8], vstart: usize) -> SwarValueSca
     swar_value_scan(buf, vstart)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-pub(crate) unsafe fn parse_request_sse42<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { parse_request_sse42_accum::<N, false>(buf, out, None) }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-pub(crate) unsafe fn parse_request_sse42_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { parse_request_sse42_accum::<N, true>(buf, out, Some(accum)) }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-#[inline]
-unsafe fn parse_request_sse42_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
-    let total = buf.len();
-    debug_assert!(total <= MAX_TOTAL);
-    let (method_span, path_span, version_val, pos) = match crate::span::parse_request_line(buf, 0) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::span::reset_request(out);
-            return Err(e);
-        }
-    };
-    let res = if total < 32 {
-        swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
-    } else {
-        unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
-    };
-    match res {
-        Ok((end, count)) => {
-            out.method = method_span;
-            out.path = path_span;
-            out.version = version_val;
-            out.count = count;
-            Ok(end)
-        }
-        Err(e) => {
-            crate::span::reset_request(out);
-            Err(e)
+define_tier_entry! {
+    @request
+    cfg: cfg(any(target_arch = "x86", target_arch = "x86_64")),
+    target_feature: target_feature(enable = "sse4.2"),
+    entry: parse_request_sse42,
+    fused: parse_request_sse42_fused,
+    accum: parse_request_sse42_accum,
+    check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
+    line: |buf| crate::span::parse_request_line(buf, 0),
+    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+        if total < 32 {
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+        } else {
+            unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
         }
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    unsafe { parse_response_sse42_accum::<N, false>(buf, out, None) }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-pub(crate) unsafe fn parse_response_sse42_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { parse_response_sse42_accum::<N, true>(buf, out, Some(accum)) }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-#[inline]
-unsafe fn parse_response_sse42_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
-    let total = buf.len();
-    debug_assert!(total <= MAX_TOTAL);
-    let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::span::reset_response(out);
-            return Err(e);
-        }
-    };
-    let res = if total < 32 {
-        swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
-    } else {
-        unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
-    };
-    match res {
-        Ok((end, count)) => {
-            out.version = version_val;
-            out.code = code;
-            out.reason = reason_span;
-            out.count = count;
-            Ok(end)
-        }
-        Err(e) => {
-            crate::span::reset_response(out);
-            Err(e)
+define_tier_entry! {
+    @response
+    cfg: cfg(any(target_arch = "x86", target_arch = "x86_64")),
+    target_feature: target_feature(enable = "sse4.2"),
+    entry: parse_response_sse42,
+    fused: parse_response_sse42_fused,
+    accum: parse_response_sse42_accum,
+    check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
+    line: |buf| crate::span::parse_response_line(buf, 0),
+    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+        if total < 32 {
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+        } else {
+            unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
         }
     }
 }

@@ -310,42 +310,6 @@ unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Head
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-unsafe fn strict_sse42_value_tail(buf: &[u8], mut pos: usize) -> SwarValueScan {
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    let cr_vec = _mm_set1_epi8(b'\r' as i8);
-    let lf_vec = _mm_set1_epi8(b'\n' as i8);
-    let lo_vec = _mm_set1_epi8(15);
-    let zero_vec = _mm_setzero_si128();
-    let badval_c_vec = unsafe { _mm_loadu_si128(crate::simd::BADVAL_C.as_ptr() as *const __m128i) };
-    let badval_d_vec = unsafe { _mm_loadu_si128(crate::simd::BADVAL_D.as_ptr() as *const __m128i) };
-    let total = buf.len();
-    while total - pos >= 16 {
-        let dat = unsafe { _mm_loadu_si128(buf.as_ptr().add(pos) as *const __m128i) };
-        let crlf = (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, cr_vec)) | _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec))) as u32;
-        let hi = _mm_and_si128(_mm_srli_epi16::<4>(dat), lo_vec);
-        let bad_ok = _mm_and_si128(_mm_shuffle_epi8(badval_c_vec, dat), _mm_shuffle_epi8(badval_d_vec, hi));
-        let bad = (!_mm_movemask_epi8(_mm_cmpeq_epi8(bad_ok, zero_vec)) & 0xFFFF) as u32;
-        let comb = bad | crlf;
-        if comb == 0 { pos += 16; continue; }
-        let idx = comb.trailing_zeros() as usize;
-        let at = pos + idx;
-        if (crlf >> idx) & 1 == 1 { return SwarValueScan::Eol(at, buf[at] == b'\r'); }
-        return SwarValueScan::Invalid;
-    }
-    while pos < total {
-        let b = buf[pos];
-        if b == b'\r' || b == b'\n' { return SwarValueScan::Eol(pos, b == b'\r'); }
-        if !(b == 9 || b > 31) || b == 127 { return SwarValueScan::Invalid; }
-        pos += 1;
-    }
-    SwarValueScan::Eof
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
 unsafe fn strict_sse42_value_probe(buf: &[u8], vstart: usize) -> SwarValueScan {
     let mut p = vstart;
     while p < vstart + 128 {
@@ -371,12 +335,20 @@ unsafe fn strict_sse42_value_probe(buf: &[u8], vstart: usize) -> SwarValueScan {
         }
         p += 16;
     }
-    unsafe { strict_sse42_value_tail(buf, p) }
+    unsafe { crate::simd::sse42::sse42_value_tail(buf, p) }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-unsafe fn parse_headers_sse42<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
+#[inline(always)]
+fn parse_headers_with<'a, F>(
+    buf: &'a [u8],
+    start: usize,
+    dst_ptr: *mut Header<'a>,
+    dst_len: usize,
+    mut scan_val: F,
+) -> Result<(usize, usize)>
+where
+    F: FnMut(&[u8], usize) -> SwarValueScan,
+{
     let total = buf.len();
     let mut pos = start;
     let mut count = 0usize;
@@ -401,12 +373,7 @@ unsafe fn parse_headers_sse42<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Hea
         };
         if colon == line_start { return Err(Error::HeaderName); }
         if colon + 1 >= total { return Ok(Status::Partial); }
-        let vscan = if total - (colon + 1) >= 1024 {
-            unsafe { strict_sse42_value_probe(buf, colon + 1) }
-        } else {
-            swar_value_scan(buf, colon + 1)
-        };
-        let (eol_pos, is_cr) = match vscan {
+        let (eol_pos, is_cr) = match scan_val(buf, colon + 1) {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return Err(Error::HeaderValue),
             SwarValueScan::Eof => return Ok(Status::Partial),
@@ -427,6 +394,18 @@ unsafe fn parse_headers_sse42<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Hea
         count += 1;
         pos = next_pos;
     }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn parse_headers_sse42<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
+    parse_headers_with(buf, start, dst_ptr, dst_len, |b, vstart| {
+        if b.len() - vstart >= 1024 {
+            unsafe { strict_sse42_value_probe(b, vstart) }
+        } else {
+            swar_value_scan(b, vstart)
+        }
+    })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -540,51 +519,7 @@ unsafe fn parse_headers_neon<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Head
 }
 
 fn parse_headers_swar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
-    let total = buf.len();
-    let mut pos = start;
-    let mut count = 0usize;
-    loop {
-        if pos >= total { return Ok(Status::Partial); }
-        let b0 = unsafe { *buf.get_unchecked(pos) };
-        if b0 < 32 {
-            if b0 == b'\r' {
-                if pos + 1 >= total { return Ok(Status::Partial); }
-                if unsafe { *buf.get_unchecked(pos + 1) } != b'\n' { return Err(Error::NewLine); }
-                pos += 2;
-                return Ok(Status::Complete((pos, count)));
-            }
-            if b0 == b'\n' { pos += 1; return Ok(Status::Complete((pos, count))); }
-            return Err(Error::HeaderName);
-        }
-        let line_start = pos;
-        let colon = match swar_name_scan(buf, pos) {
-            SwarNameScan::Colon(c) => c,
-            SwarNameScan::Invalid => return Err(Error::HeaderName),
-            SwarNameScan::Eof => return Ok(Status::Partial),
-        };
-        if colon == line_start { return Err(Error::HeaderName); }
-        if colon + 1 >= total { return Ok(Status::Partial); }
-        let (eol_pos, is_cr) = match swar_value_scan(buf, colon + 1) {
-            SwarValueScan::Eol(e, c) => (e, c),
-            SwarValueScan::Invalid => return Err(Error::HeaderValue),
-            SwarValueScan::Eof => return Ok(Status::Partial),
-        };
-        let next_pos = if is_cr {
-            if eol_pos + 1 >= total { return Ok(Status::Partial); }
-            if unsafe { *buf.get_unchecked(eol_pos + 1) } != b'\n' { return Err(Error::HeaderValue); }
-            eol_pos + 2
-        } else {
-            eol_pos + 1
-        };
-        let vstart = skip_ows_before_eol(buf, colon, eol_pos);
-        let vend = trim_end(buf, vstart, eol_pos);
-        if count >= dst_len { return Err(Error::TooManyHeaders); }
-        let name = unsafe { core::str::from_utf8_unchecked(buf.get_unchecked(line_start..colon)) };
-        let value = unsafe { buf.get_unchecked(vstart..vend) };
-        unsafe { write_header(dst_ptr, dst_len, count, name, value); }
-        count += 1;
-        pos = next_pos;
-    }
+    parse_headers_with(buf, start, dst_ptr, dst_len, swar_value_scan)
 }
 
 #[inline(always)]
@@ -817,78 +752,45 @@ mod tier_parity_tests {
 
     fn assert_all_tiers_match_scalar(buf: &[u8], start: usize, cap: usize) {
         let expected = run_scalar(buf, start, cap);
-
-        // SWAR tier (always available on all architectures)
-        {
-            let mut hs = vec![EMPTY_HEADER; cap];
-            let res = parse_headers_swar(buf, start, hs.as_mut_ptr(), cap);
-            assert_eq!(snapshot(res, &hs), expected, "SWAR mismatch on start={} cap={} buf={:?}", start, cap, buf);
+        macro_rules! check {
+            ($label:expr, $call:expr) => {{
+                let mut hs = vec![EMPTY_HEADER; cap];
+                let res = ($call)(hs.as_mut_ptr());
+                assert_eq!(snapshot(res, &hs), expected, "{} mismatch on start={} cap={} buf={:?}", $label, start, cap, buf);
+            }};
         }
 
-        // Dispatch with feat = 0 (SWAR)
-        {
-            let mut hs = vec![EMPTY_HEADER; cap];
-            let res = parse_headers_simd(buf, start, hs.as_mut_ptr(), cap, 0);
-            assert_eq!(snapshot(res, &hs), expected, "simd(0) mismatch on start={} cap={} buf={:?}", start, cap, buf);
-        }
-
-        // Dispatch with runtime feature_bits()
-        {
-            let mut hs = vec![EMPTY_HEADER; cap];
-            let res = parse_headers_simd(buf, start, hs.as_mut_ptr(), cap, crate::simd::strict::feature_bits());
-            assert_eq!(snapshot(res, &hs), expected, "simd(runtime) mismatch on start={} cap={} buf={:?}", start, cap, buf);
-        }
+        check!("SWAR", |p| parse_headers_swar(buf, start, p, cap));
+        check!("simd(0)", |p| parse_headers_simd(buf, start, p, cap, 0));
+        check!("simd(runtime)", |p| parse_headers_simd(buf, start, p, cap, crate::simd::runtime::feature_bits()));
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             if crate::simd::runtime::has_sse42() {
-                let mut hs = vec![EMPTY_HEADER; cap];
-                let res = unsafe { parse_headers_sse42(buf, start, hs.as_mut_ptr(), cap) };
-                assert_eq!(snapshot(res, &hs), expected, "SSE4.2 mismatch on start={} cap={} buf={:?}", start, cap, buf);
-
-                let mut hs2 = vec![EMPTY_HEADER; cap];
-                let res2 = parse_headers_simd(buf, start, hs2.as_mut_ptr(), cap, crate::simd::runtime::FEAT_SSE42);
-                assert_eq!(snapshot(res2, &hs2), expected, "simd(SSE4.2) mismatch on start={} cap={} buf={:?}", start, cap, buf);
+                check!("SSE4.2", |p| unsafe { parse_headers_sse42(buf, start, p, cap) });
+                check!("simd(SSE4.2)", |p| parse_headers_simd(buf, start, p, cap, crate::simd::runtime::FEAT_SSE42));
             }
             if crate::simd::runtime::has_avx2() {
                 if buf.len() >= 32 {
-                    let mut hs = vec![EMPTY_HEADER; cap];
-                    let res = unsafe { parse_headers_avx2(buf, start, hs.as_mut_ptr(), cap) };
-                    assert_eq!(snapshot(res, &hs), expected, "AVX2 mismatch on start={} cap={} buf={:?}", start, cap, buf);
+                    check!("AVX2", |p| unsafe { parse_headers_avx2(buf, start, p, cap) });
                 }
-                let mut hs2 = vec![EMPTY_HEADER; cap];
-                let res2 = parse_headers_simd(buf, start, hs2.as_mut_ptr(), cap, crate::simd::runtime::FEAT_AVX2);
-                assert_eq!(snapshot(res2, &hs2), expected, "simd(AVX2) mismatch on start={} cap={} buf={:?}", start, cap, buf);
+                check!("simd(AVX2)", |p| parse_headers_simd(buf, start, p, cap, crate::simd::runtime::FEAT_AVX2));
             }
         }
 
         #[cfg(target_arch = "x86_64")]
-        {
-            if crate::simd::runtime::has_avx512() {
-                if buf.len() >= 64 {
-                    let mut hs = vec![EMPTY_HEADER; cap];
-                    let res = unsafe { parse_headers_avx512(buf, start, hs.as_mut_ptr(), cap) };
-                    assert_eq!(snapshot(res, &hs), expected, "AVX-512 mismatch on start={} cap={} buf={:?}", start, cap, buf);
-                }
-                let mut hs2 = vec![EMPTY_HEADER; cap];
-                let res2 = parse_headers_simd(
-                    buf,
-                    start,
-                    hs2.as_mut_ptr(),
-                    cap,
-                    crate::simd::runtime::FEAT_AVX512 | crate::simd::runtime::FEAT_AVX2,
-                );
-                assert_eq!(snapshot(res2, &hs2), expected, "simd(AVX-512) mismatch on start={} cap={} buf={:?}", start, cap, buf);
+        if crate::simd::runtime::has_avx512() {
+            if buf.len() >= 64 {
+                check!("AVX-512", |p| unsafe { parse_headers_avx512(buf, start, p, cap) });
             }
+            check!("simd(AVX-512)", |p| {
+                parse_headers_simd(buf, start, p, cap, crate::simd::runtime::FEAT_AVX512 | crate::simd::runtime::FEAT_AVX2)
+            });
         }
 
         #[cfg(target_arch = "aarch64")]
-        {
-            if buf.len() >= 64 {
-                let mut hs = vec![EMPTY_HEADER; cap];
-                let res = unsafe { parse_headers_neon(buf, start, hs.as_mut_ptr(), cap) };
-                assert_eq!(snapshot(res, &hs), expected, "NEON mismatch on start={} cap={} buf={:?}", start, cap, buf);
-            }
+        if buf.len() >= 64 {
+            check!("NEON", |p| unsafe { parse_headers_neon(buf, start, p, cap) });
         }
     }
 
