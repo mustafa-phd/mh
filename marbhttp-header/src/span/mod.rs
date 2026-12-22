@@ -3206,3 +3206,360 @@ mod wave_b2_g1b_tests {
         assert_eq!(cur, ParseCursor::default());
     }
 }
+
+#[cfg(test)]
+mod wave_b2_h3_tests {
+    use super::*;
+    use marbhttp_header_secure::{
+        validate_preparsed_request_headers, validate_preparsed_response_headers,
+        Header as SecHeader, ParseError as SecParseError, SecureConfig, SecureError,
+        SecureMetadata, SecureResponseStatus, SecureStatus,
+    };
+
+    fn extract_req_meta(r: Result<SecureStatus, SecureError>) -> Result<SecureMetadata, SecureError> {
+        match r {
+            Ok(SecureStatus::Complete(o)) => Ok(SecureMetadata {
+                content_length: o.content_length,
+                is_chunked: o.is_chunked,
+                host: o.host,
+                upgrade: o.upgrade,
+                h2c_upgrade: o.h2c_upgrade,
+            }),
+            Ok(SecureStatus::Partial) => panic!("unexpected Partial"),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn extract_resp_meta(r: Result<SecureResponseStatus, SecureError>) -> Result<SecureMetadata, SecureError> {
+        match r {
+            Ok(SecureResponseStatus::Complete(o)) => Ok(SecureMetadata {
+                content_length: o.content_length,
+                is_chunked: o.is_chunked,
+                host: None,
+                upgrade: o.upgrade,
+                h2c_upgrade: o.h2c_upgrade,
+            }),
+            Ok(SecureResponseStatus::Partial) => panic!("unexpected Partial"),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn encode_decode_hdr_res_roundtrip_and_sentinels() {
+        use crate::simd::{decode_hdr_res, encode_hdr_res};
+        // Error sentinels never collide with Ok encodings.
+        assert_eq!(encode_hdr_res(Err(Error::Incomplete)), u64::MAX);
+        assert_eq!(encode_hdr_res(Err(Error::Invalid)), u64::MAX - 1);
+        assert_eq!(encode_hdr_res(Err(Error::TooManyHeaders)), u64::MAX - 2);
+        let mut dummy = [Header::default(); 1];
+        assert_eq!(
+            unsafe { decode_hdr_res::<false>(u64::MAX, b"", 1, dummy.as_mut_ptr(), 1, None) },
+            Err(Error::Incomplete),
+        );
+        assert_eq!(
+            unsafe { decode_hdr_res::<false>(u64::MAX - 1, b"", 1, dummy.as_mut_ptr(), 1, None) },
+            Err(Error::Invalid),
+        );
+        assert_eq!(
+            unsafe { decode_hdr_res::<false>(u64::MAX - 2, b"", 1, dummy.as_mut_ptr(), 1, None) },
+            Err(Error::TooManyHeaders),
+        );
+
+        // Round-trip (end, rem, all_crlf, has_underscore) across boundary values.
+        for &end in &[0usize, 1, 64, 4096, crate::simd::MAX_TOTAL] {
+            for &rem in &[0usize, 1, 48, 0x1fff_ffff] {
+                for &all_crlf in &[false, true] {
+                    for &has_us in &[false, true] {
+                        let enc = encode_hdr_res(Ok((end, rem, all_crlf, has_us)));
+                        assert!(enc < u64::MAX - 2, "Ok encoding collided with sentinel");
+                        assert_eq!((enc as u32) as usize, end);
+                        assert_eq!(((enc >> 32) & 0x1fff_ffff) as usize, rem);
+                        assert_eq!(((enc >> 61) & 1) != 0, has_us);
+                        assert_eq!((enc >> 62) != 0, all_crlf);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn underscore_name_vs_value_and_block_boundaries() {
+        for &strict_us in &[true, false] {
+            let cfg = SecureConfig::new().with_strict_no_underscores(strict_us);
+
+            // 1. Underscores only in header values (including right after ':') must match preparsed validation.
+            let val_us_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A:_underscore_val\r\nCookie: a_b=c_d; e_f=g_h\r\nUser-Agent: ua_1_2_3\r\n\r\n";
+            let mut req_out = Request::default();
+            let fused_res = extract_req_meta(parse_request_secure(val_us_req, &mut req_out, &cfg));
+            let mut norm_out = Request::default();
+            let n = parse_request(val_us_req, &mut norm_out).unwrap();
+            let sec_hdrs: Vec<SecHeader> = norm_out.headers[..norm_out.count]
+                .iter()
+                .map(|h| SecHeader { name: h.name, value: h.value })
+                .collect();
+            let expected = validate_preparsed_request_headers(
+                val_us_req,
+                &sec_hdrs,
+                &cfg,
+                Some(norm_out.path),
+                norm_out.version,
+                Some(norm_out.method),
+            );
+            assert_eq!(fused_res, expected);
+            assert_eq!(n, val_us_req.len());
+
+            // Verify AVX2 has_underscore bit (bit 61) is 0 when underscores are only in values.
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if has_avx2() {
+                let mut hdrs = [Header::default(); 16];
+                let r = unsafe {
+                    crate::simd::avx2::avx2_parse_headers_into::<true>(
+                        val_us_req,
+                        16,
+                        hdrs.as_mut_ptr(),
+                        hdrs.len(),
+                    )
+                };
+                assert!(r < u64::MAX - 2);
+                assert_eq!((r >> 61) & 1, 0, "value underscores must not set has_underscore");
+            }
+
+            // 2. Underscores in header names at offsets spanning 32B and 64B block boundaries.
+            for pad_len in 0..=70usize {
+                let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ".to_vec();
+                req.resize(req.len() + pad_len, b'p');
+                req.extend_from_slice(b"\r\nX_Custom: v\r\n\r\n");
+
+                let mut f_out = Request::default();
+                let f_res = extract_req_meta(parse_request_secure(&req, &mut f_out, &cfg));
+
+                let mut n_out = Request::default();
+                parse_request(&req, &mut n_out).unwrap();
+                let sh: Vec<SecHeader> = n_out.headers[..n_out.count]
+                    .iter()
+                    .map(|h| SecHeader { name: h.name, value: h.value })
+                    .collect();
+                let exp = validate_preparsed_request_headers(
+                    &req,
+                    &sh,
+                    &cfg,
+                    Some(n_out.path),
+                    n_out.version,
+                    Some(n_out.method),
+                );
+                assert_eq!(f_res, exp, "req parity failed at pad_len={pad_len}, strict_us={strict_us}");
+                if strict_us {
+                    assert_eq!(f_res, Err(SecureError::UnderscoreInHeaderName));
+                }
+
+                // Also test obscured security header name (Content_Length) under both strict=true and strict=false.
+                let mut req_smug = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ".to_vec();
+                req_smug.resize(req_smug.len() + pad_len, b'q');
+                req_smug.extend_from_slice(b"\r\nContent_Length: 5\r\n\r\n");
+                let mut f_smug = Request::default();
+                assert_eq!(
+                    parse_request_secure(&req_smug, &mut f_smug, &cfg),
+                    Err(SecureError::UnderscoreInHeaderName),
+                    "obscured Content_Length must be rejected at pad_len={pad_len}, strict_us={strict_us}",
+                );
+            }
+
+            // 3. Long header name spanning > 64 bytes with underscore in first or second block.
+            for us_pos in [0usize, 31, 32, 63, 64, 65] {
+                let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+                let mut name = vec![b'a'; 72];
+                name[us_pos] = b'_';
+                req.extend_from_slice(&name);
+                req.extend_from_slice(b": ok\r\n\r\n");
+
+                let mut f_out = Request::default();
+                let f_res = extract_req_meta(parse_request_secure(&req, &mut f_out, &cfg));
+                let mut n_out = Request::default();
+                parse_request(&req, &mut n_out).unwrap();
+                let sh: Vec<SecHeader> = n_out.headers[..n_out.count]
+                    .iter()
+                    .map(|h| SecHeader { name: h.name, value: h.value })
+                    .collect();
+                let exp = validate_preparsed_request_headers(
+                    &req,
+                    &sh,
+                    &cfg,
+                    Some(n_out.path),
+                    n_out.version,
+                    Some(n_out.method),
+                );
+                assert_eq!(f_res, exp, "long name underscore parity failed at us_pos={us_pos}");
+
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if has_avx2() {
+                    let mut hdrs = [Header::default(); 8];
+                    let r = unsafe {
+                        crate::simd::avx2::avx2_parse_headers_into::<true>(
+                            &req,
+                            16,
+                            hdrs.as_mut_ptr(),
+                            hdrs.len(),
+                        )
+                    };
+                    assert!(r < u64::MAX - 2);
+                    assert_eq!((r >> 61) & 1, 1, "name underscore at {us_pos} must set has_underscore");
+                }
+            }
+
+            // 4. Response parity with value underscores and name underscores.
+            let resp_val_us = b"HTTP/1.1 200 OK\r\nServer: mh_1\r\nSet-Cookie: sid_1=abc_def\r\nContent-Length: 0\r\n\r\n";
+            let mut r_out = Response::default();
+            let rf = extract_resp_meta(parse_response_secure(resp_val_us, &mut r_out, &cfg));
+            let mut rn_out = Response::default();
+            parse_response(resp_val_us, &mut rn_out).unwrap();
+            let rsh: Vec<SecHeader> = rn_out.headers[..rn_out.count]
+                .iter()
+                .map(|h| SecHeader { name: h.name, value: h.value })
+                .collect();
+            let rexp = validate_preparsed_response_headers(resp_val_us, &rsh, &cfg, rn_out.version, Some(rn_out.code));
+            assert_eq!(rf, rexp);
+
+            let resp_name_us = b"HTTP/1.1 200 OK\r\nX_Resp: 1\r\nContent-Length: 0\r\n\r\n";
+            let mut r_out2 = Response::default();
+            let rf2 = extract_resp_meta(parse_response_secure(resp_name_us, &mut r_out2, &cfg));
+            let mut rn_out2 = Response::default();
+            parse_response(resp_name_us, &mut rn_out2).unwrap();
+            let rsh2: Vec<SecHeader> = rn_out2.headers[..rn_out2.count]
+                .iter()
+                .map(|h| SecHeader { name: h.name, value: h.value })
+                .collect();
+            let rexp2 = validate_preparsed_response_headers(resp_name_us, &rsh2, &cfg, rn_out2.version, Some(rn_out2.code));
+            assert_eq!(rf2, rexp2);
+        }
+    }
+
+    #[test]
+    fn request_line_long_paths_and_truncation_parity() {
+        // Covers path lengths 15, 16, 17, 63, 64, 65, 80, invalid bytes in both <16 and >=16,
+        // and truncated requests (verifying Error::Invalid beats Error::Incomplete).
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for &plen in &[1usize, 15, 16, 17, 31, 32, 63, 64, 65, 80] {
+            let mut req = b"GET ".to_vec();
+            req.push(b'/');
+            req.resize(req.len() + plen - 1, b'a');
+            req.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+            cases.push(req);
+        }
+        // Invalid control and high bytes in prefix (<16) and tail (>=16).
+        for &bad_pos in &[0usize, 7, 15, 16, 17, 63, 64, 79] {
+            for &bad_byte in &[0x00u8, 0x1f, 0x7f, 0x80, 0xff] {
+                let mut req = b"GET ".to_vec();
+                let mut path = vec![b'a'; 80];
+                path[0] = b'/';
+                path[bad_pos] = bad_byte;
+                req.extend_from_slice(&path);
+                req.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+                cases.push(req);
+            }
+        }
+        // Truncated requests with valid and invalid prefixes.
+        cases.push(b"GET /valid-prefix-no-space".to_vec());
+        cases.push(b"GET /bad\x01prefix-no-space".to_vec());
+        cases.push(b"GET /bad\x80prefix-no-space".to_vec());
+        cases.push(b"GET /valid-prefix-16-bytes-and-bad\x01tail".to_vec());
+        cases.push(b"GET /valid-prefix-16-bytes-and-bad\xfftail".to_vec());
+        cases.push(b"GET /0123456789abcde".to_vec()); // exact 16B truncated
+        cases.push(b"GET ".to_vec()); // empty path truncated
+
+        for buf in &cases {
+            let mut s_out = Request::default();
+            let s_res = scalar_parse_request(buf, &mut s_out);
+
+            let mut d_out = Request::default();
+            let d_res = parse_request(buf, &mut d_out);
+            assert_eq!(d_res, s_res, "dispatch vs scalar on len={}", buf.len());
+            assert_eq!(d_out, s_out);
+
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512() {
+                let mut o = Request::default();
+                let r = if buf.len() >= 32 && buf.len() < 64 {
+                    unsafe { crate::simd::avx512::parse_request_tight_small(buf, &mut o) }
+                } else {
+                    unsafe { crate::simd::avx512::parse_request_tight(buf, &mut o) }
+                };
+                assert_eq!(r, s_res, "avx512 vs scalar on len={}", buf.len());
+                assert_eq!(o, s_out);
+            }
+        }
+    }
+
+    #[test]
+    fn header_scan_long_names_control_lanes_and_mixed_crlf_parity() {
+        let cfg = SecureConfig::new().with_strict_crlf(true);
+        // 1. Long header names (>=16B) with invalid non-tchar '(' or high byte in prefix, both complete and truncated.
+        let bad_long_names: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nX-Long-Name-With(Paren: val\r\nHost: a.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX-Long-Name-With\x80High: val\r\nHost: a.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX-Long-Name-With(Paren-Truncated-No-Colon-At-All-Here",
+            b"GET / HTTP/1.1\r\nX-Long-Name-With\xffHigh-Truncated-No-Colon-At-All-Here",
+        ];
+        for &buf in bad_long_names {
+            let mut s_out = Request::default();
+            let s_res = scalar_parse_request(buf, &mut s_out);
+            assert_eq!(s_res, Err(Error::Invalid));
+            let mut d_out = Request::default();
+            assert_eq!(parse_request(buf, &mut d_out), Err(Error::Invalid));
+        }
+
+        // 2. Control bytes at every lane 0..16 inside a header value.
+        for lane in 0..16usize {
+            let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Val: ".to_vec();
+            let mut val = vec![b'v'; 32];
+            val[lane] = 0x07;
+            req.extend_from_slice(&val);
+            req.extend_from_slice(b"\r\n\r\n");
+            let mut d_out = Request::default();
+            assert_eq!(parse_request(&req, &mut d_out), Err(Error::Invalid), "lane={lane}");
+        }
+
+        // 3. Mixed CRLF/LF in fused mode must report BareLineEnding, and syntax error on later header must outrank framing error.
+        let mixed = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-One: 1\nX-Two: 2\r\n\r\n";
+        let mut out = Request::default();
+        assert_eq!(parse_request_secure(mixed, &mut out, &cfg), Err(SecureError::BareLineEnding));
+
+        let syntax_after_framing = b"GET / HTTP/1.1\r\nHost: bad..host\r\nX-Bad: \x01\r\n\r\n";
+        let mut out2 = Request::default();
+        assert_eq!(
+            parse_request_secure(syntax_after_framing, &mut out2, &cfg),
+            Err(SecureError::Parse(SecParseError::Invalid)),
+        );
+    }
+
+    #[test]
+    fn runtime_dispatch_floor_upgrades_and_matches_scalar() {
+        let req = b"GET /api/v1/items?limit=10 HTTP/1.1\r\nHost: api.example.com\r\nAccept: application/json\r\nConnection: keep-alive\r\nX-Request-Id: 1234567890abcdef1234567890abcdef\r\n\r\n";
+        let mut s_out = Request::default();
+        let s_n = scalar_parse_request(req, &mut s_out).unwrap();
+        let mut d_out = Request::default();
+        let d_n = parse_request(req, &mut d_out).unwrap();
+        assert_eq!(d_n, s_n);
+        assert_eq!(d_out, s_out);
+
+        // Standalone parse_headers dispatch parity.
+        let hdr_buf = &req[37..];
+        let mut h_out = [Header::default(); 8];
+        let (hn, hcount) = parse_headers(hdr_buf, &mut h_out).unwrap();
+        assert_eq!(hn, hdr_buf.len());
+        assert_eq!(hcount, 4);
+
+        // On x86_64/x86 with runtime AVX2 available, verify feature_bits() reports FEAT_AVX2
+        // even when compiled with -C target-cpu=x86-64-v2 (-C target-feature=+sse4.2).
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if has_avx2() {
+                assert_ne!(
+                    crate::simd::runtime::feature_bits() & crate::simd::runtime::FEAT_AVX2,
+                    0,
+                    "feature_bits() must detect runtime AVX2 for dispatch-floor upgrade",
+                );
+            }
+        }
+    }
+}

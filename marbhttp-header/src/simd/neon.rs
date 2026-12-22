@@ -68,27 +68,30 @@ define_tier_entry! {
 #[inline]
 pub(crate) unsafe fn neon_scan_name(buf: &[u8], nstart: usize) -> Result<usize, Error> {
     let total = buf.len();
-    let colon_pos: usize;
     let mut sp = nstart;
-    loop {
-        if sp + 16 <= total {
-            let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
-            let cm = vceqq_u8(dat, vdupq_n_u8(b':'));
-            let lt = vcleq_u8(dat, vdupq_n_u8(32));
-            let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
-            let bm = vorrq_u8(lt, eq127);
-            if vmaxvq_u8(cm) != 0 || vmaxvq_u8(bm) != 0 {
-                colon_pos = crate::simd::swar::neon_exact_name(buf, sp)?;
-                break;
-            }
-            sp += 16;
-        } else {
-            colon_pos = crate::simd::swar::neon_exact_name(buf, sp)?;
+    while sp + 16 <= total {
+        // SAFETY: sp + 16 <= total.
+        let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
+        let cm = vceqq_u8(dat, vdupq_n_u8(b':'));
+        let lt = vcleq_u8(dat, vdupq_n_u8(32));
+        let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+        let bm = vorrq_u8(lt, eq127);
+        if vmaxvq_u8(vorrq_u8(cm, bm)) != 0 {
             break;
         }
+        sp += 16;
     }
-    if colon_pos == nstart { return Err(Error::Invalid); }
-    for &b in &buf[nstart..colon_pos] { if !crate::TOKEN_MAP[b as usize] { return Err(Error::Invalid); } }
+    if sp > nstart {
+        for &b in &buf[nstart..sp] {
+            if !crate::TOKEN_MAP[b as usize] {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    let colon_pos = crate::simd::swar::neon_exact_name(buf, sp)?;
+    if colon_pos == nstart {
+        return Err(Error::Invalid);
+    }
     Ok(colon_pos)
 }
 
@@ -101,23 +104,19 @@ pub(crate) unsafe fn neon_scan_name(buf: &[u8], nstart: usize) -> Result<usize, 
 pub(crate) unsafe fn neon_scan_value(buf: &[u8], vstart: usize) -> Result<(usize, bool), Error> {
     let total = buf.len();
     let mut sp = vstart;
-    loop {
-        if sp + 16 <= total {
-            let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
-            let crm = vceqq_u8(dat, vdupq_n_u8(b'\r'));
-            let lfm = vceqq_u8(dat, vdupq_n_u8(b'\n'));
-            let lt = vcltq_u8(dat, vdupq_n_u8(32));
-            let tab = vceqq_u8(dat, vdupq_n_u8(9));
-            let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
-            let bm = vorrq_u8(vandq_u8(lt, vmvnq_u8(tab)), eq127);
-            if vmaxvq_u8(crm) != 0 || vmaxvq_u8(lfm) != 0 || vmaxvq_u8(bm) != 0 {
-                return crate::simd::swar::neon_exact_value(buf, sp);
-            }
-            sp += 16;
-        } else {
-            return crate::simd::swar::neon_exact_value(buf, sp);
+    while sp + 16 <= total {
+        // SAFETY: sp + 16 <= total.
+        let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
+        let lt = vcltq_u8(dat, vdupq_n_u8(32));
+        let tab = vceqq_u8(dat, vdupq_n_u8(9));
+        let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+        let bm = vorrq_u8(vandq_u8(lt, vmvnq_u8(tab)), eq127);
+        if vmaxvq_u8(bm) != 0 {
+            break;
         }
+        sp += 16;
     }
+    crate::simd::swar::neon_exact_value(buf, sp)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -128,17 +127,20 @@ pub(crate) unsafe fn neon_parse_headers_into<const FUSED: bool>(
     version_val: u8,
     hptr: *mut Header,
     hcap: usize,
-    mut accum: Option<&mut FramingState>,
+    accum: Option<&mut FramingState>,
 ) -> Result<(usize, usize), Error> {
     let total = buf.len();
     let mut count = 0usize;
+    let mut all_crlf = true;
     loop {
         if pos >= total { return Err(Error::Incomplete); }
-        let b0 = buf[pos];
+        // SAFETY: pos < total, checked above.
+        let b0 = unsafe { *buf.get_unchecked(pos) };
         if b0 < 32 {
             if b0 == b'\r' {
                 if pos + 1 >= total { return Err(Error::Incomplete); }
-                if buf[pos + 1] != b'\n' { return Err(Error::Invalid); }
+                // SAFETY: pos + 1 < total, checked above.
+                if unsafe { *buf.get_unchecked(pos + 1) } != b'\n' { return Err(Error::Invalid); }
                 pos += 2;
                 break;
             }
@@ -151,14 +153,25 @@ pub(crate) unsafe fn neon_parse_headers_into<const FUSED: bool>(
         let colon_pos = unsafe { neon_scan_name(buf, nstart) }?;
         let nlen = colon_pos - nstart;
         let mut vstart = colon_pos + 1;
-        while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
+        while vstart < total {
+            // SAFETY: vstart < total, checked by loop condition.
+            let b = unsafe { *buf.get_unchecked(vstart) };
+            if b != b' ' && b != b'\t' { break; }
+            vstart += 1;
+        }
         if vstart >= total { return Err(Error::Incomplete); }
         let (eol_pos, is_cr) = unsafe { neon_scan_value(buf, vstart) }?;
         let mut vend = eol_pos;
-        while vend > vstart && (buf[vend - 1] == b' ' || buf[vend - 1] == b'\t') { vend -= 1; }
+        while vend > vstart {
+            // SAFETY: vstart < vend <= eol_pos < total.
+            let b = unsafe { *buf.get_unchecked(vend - 1) };
+            if b != b' ' && b != b'\t' { break; }
+            vend -= 1;
+        }
         if is_cr {
             if eol_pos + 1 >= total { return Err(Error::Incomplete); }
-            if buf[eol_pos + 1] != b'\n' { return Err(Error::Invalid); }
+            // SAFETY: eol_pos + 1 < total, checked above.
+            if unsafe { *buf.get_unchecked(eol_pos + 1) } != b'\n' { return Err(Error::Invalid); }
             pos = eol_pos + 2;
         } else {
             pos = eol_pos + 1;
@@ -173,17 +186,18 @@ pub(crate) unsafe fn neon_parse_headers_into<const FUSED: bool>(
             );
         }
         if FUSED {
-            if let Some(a) = accum.as_deref_mut() {
-                a.header(
-                    buf,
-                    Span { off: nstart as u32, len: nlen as u32 },
-                    Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                    version_val,
-                    is_cr,
-                );
-            }
+            all_crlf &= is_cr;
         }
         count += 1;
+    }
+    if FUSED {
+        if let Some(a) = accum {
+            for i in 0..count {
+                // SAFETY: 0..count were initialized by the NEON header loop.
+                let h = unsafe { core::ptr::read(hptr.add(i)) };
+                a.header(buf, h.name, h.value, version_val, all_crlf);
+            }
+        }
     }
     Ok((pos, count))
 }

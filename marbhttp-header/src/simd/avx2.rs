@@ -63,11 +63,13 @@ pub(crate) unsafe fn avx2_parse_headers_into<const FUSED: bool>(
     let tab_vec = _mm256_set1_epi8(9);
     let lo_vec = _mm256_set1_epi8(15);
     let zero_vec = _mm256_setzero_si256();
+    let us_vec = _mm256_set1_epi8(b'_' as i8);
     let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
     let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
     let mut block_end = 0usize;
     let mut bad_name_mask: u32 = 0;
     let mut bad_val_mask: u32 = 0;
+    let mut us_mask: u32 = 0;
     // Bit 0 = bad_name_mask valid for cur_dat; bit 1 = bad_val_mask valid for cur_dat.
     let mut mask_state: u8 = 0;
     // Last block's bytes, kept in a register: a header that
@@ -88,12 +90,18 @@ pub(crate) unsafe fn avx2_parse_headers_into<const FUSED: bool>(
                 let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
                 let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
                 bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                if FUSED {
+                    us_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, us_vec)) as u32;
+                }
                 mask_state = 1;
             } else if (mask_state & 1) == 0 {
                 let dat = cur_dat;
                 let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
                 let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
                 bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                if FUSED {
+                    us_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, us_vec)) as u32;
+                }
                 mask_state |= 1;
             }
         }};
@@ -133,10 +141,10 @@ pub(crate) unsafe fn avx2_parse_headers_into<const FUSED: bool>(
             }
         }};
     }
-    let res: Result<(usize, usize, bool), Error> = (|| {
-        let (end, hcur, hend, all_crlf) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 32usize, bad_name_mask, bad_val_mask, u32, FUSED)?;
+    let res: Result<(usize, usize, bool, bool), Error> = (|| {
+        let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 32usize, bad_name_mask, bad_val_mask, us_mask, u32, FUSED)?;
         // SAFETY: hcur <= hend and both point into the same Header array.
-        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf))
+        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf, has_underscore))
     })();
     crate::simd::encode_hdr_res(res)
 }
