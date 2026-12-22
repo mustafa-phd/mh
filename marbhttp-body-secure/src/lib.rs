@@ -4,7 +4,7 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 pub use marbhttp_body::{DecodedChunked, Frame, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};
-use marbhttp_body::{BodyError, ChunkedPullCore, ClDecoder, CloseDelimitedDecoder, CrlfError, TrailerBlockOutcome, consume_crlf, decode_cl, overhead_exceeded, overhead_exceeded_slow, scan_trailer_block, trim_ows};
+use marbhttp_body::{BodyError, ChunkedPullCore, ClDecoder, CloseDelimitedDecoder, CrlfError, TrailerBlockOutcome, consume_crlf, decode_cl, overhead_exceeded, scan_trailer_block, trim_ows};
 use marbhttp_header_secure::_swar::{NAME_HOST, is_content_length_14, is_transfer_encoding_17, word_has_mask};
 use marbhttp_header_secure::{SecureOutcome, SecureResponseOutcome, TE_TOKEN_CHARS, normalized_eq_security, stripped_eq_security, value_control_free};
 
@@ -108,35 +108,12 @@ pub fn framing_from_secure_response_outcome_for_method(o: &SecureResponseOutcome
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
+const TCHAR_NO_UNDERSCORE: [bool; 256] = { let mut t = TE_TOKEN_CHARS; t[b'_' as usize] = false; t };
 
 #[cold] #[inline(never)] fn value_control_free_slow(value: &[u8]) -> bool { value_control_free(value) }
 
-#[cold]
-#[inline(never)]
-fn scan_value_tail_slow(s: &[u8], mut off: usize, scan_end: usize) -> (usize, bool) {
-    let mut suspect = false;
-    while off < scan_end {
-        let b = s[off];
-        if b == b'\r' || b == b'\n' { return (off, suspect); }
-        if !(0x20..=0x7E).contains(&b) { suspect = true; }
-        off += 1;
-    }
-    (usize::MAX, suspect)
-}
-
-/// Returns a 0x80-per-lane mask for every byte in `w` NOT in `[A-Za-z0-9-]`.
-#[inline(always)]
-fn swar_non_alnum_hyphen_mask(w: u64) -> u64 {
-    let lo = w & !SWAR_HI;
-    let f = lo | 0x2020_2020_2020_2020;
-    let alpha = (f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505)) & SWAR_HI;
-    let digit = (lo.wrapping_add(0x5050_5050_5050_5050) & !lo.wrapping_add(0x4646_4646_4646_4646)) & SWAR_HI;
-    (w | !(alpha | digit | word_has_mask(w, b'-'))) & SWAR_HI
-}
-
-#[cold]
-#[inline(never)]
-fn scan_and_validate_trailer_line_slow(s: &[u8], config: &SecureBodyConfig, out_colon: &mut usize, out_eol: &mut usize) -> Result<usize, SecureBodyError> {
+#[cold] #[inline(never)]
+fn scan_and_validate_trailer_line_slow(s: &[u8], config: &SecureBodyConfig) -> Result<(usize, usize, usize), SecureBodyError> {
     let (len, scan_end, mut i, mut colon_pos) = (s.len(), s.len().min(config.max_trailer_line), 0usize, usize::MAX);
     while i < scan_end {
         let b = s[i];
@@ -156,9 +133,7 @@ fn scan_and_validate_trailer_line_slow(s: &[u8], config: &SecureBodyConfig, out_
     if colon_pos > 256 { return Err(SecureBodyError::TrailerMalformedName); }
     validate_trailer_name_slow(&s[..colon_pos], config)?;
     if !value_control_free(&s[colon_pos + 1..i]) { return Err(SecureBodyError::TrailerMalformedValue); }
-    *out_colon = colon_pos;
-    *out_eol = i;
-    Ok(consumed)
+    Ok((consumed, colon_pos, i))
 }
 
 #[cold]
@@ -167,8 +142,7 @@ fn is_obscured_framing_trailer(name: &[u8]) -> bool {
 }
 
 /// Cold trailer name validator preserving precedence: `TrailerFramingHeader` > `TrailerUnderscore` > `TrailerMalformedName`.
-#[cold]
-#[inline(never)]
+#[cold] #[inline(never)]
 fn validate_trailer_name_slow(name: &[u8], config: &SecureBodyConfig) -> Result<(), SecureBodyError> {
     let nlen = name.len();
     if (nlen == 4 && name.eq_ignore_ascii_case(b"host")) || (nlen == 14 && name.eq_ignore_ascii_case(b"content-length")) || (nlen == 17 && name.eq_ignore_ascii_case(b"transfer-encoding")) {
@@ -186,68 +160,51 @@ fn validate_trailer_name_slow(name: &[u8], config: &SecureBodyConfig) -> Result<
     Ok(())
 }
 
-/// Single-pass bounded 8-byte SWAR scan and validation of one secure trailer line.
+/// Bounded LUT name scan + 3-constant 8-byte SWAR value scan for one secure trailer line.
 #[inline(always)]
-fn scan_and_validate_trailer_line_inner<const NEED_PARTS: bool>(
-    s: &[u8], count: usize, config: &SecureBodyConfig, out_colon: &mut usize, out_eol: &mut usize,
-) -> Result<usize, SecureBodyError> {
+fn scan_and_validate_trailer_line_inner(s: &[u8], count: usize, config: &SecureBodyConfig) -> Result<(usize, usize, usize), SecureBodyError> {
     if count > config.max_trailers { return Err(SecureBodyError::MalformedTrailer); }
     let scan_end = s.len().min(config.max_trailer_line);
-    let (chunks, _) = s[..scan_end].as_chunks::<8>();
-    let (mut idx, mut w, mut bad) = (0usize, 0u64, 0u64);
-    while idx < chunks.len() {
-        w = u64::from_le_bytes(chunks[idx]);
-        bad = swar_non_alnum_hyphen_mask(w);
-        if bad != 0 { break; }
-        idx += 1;
+    let (name_scan, mut colon) = (&s[..scan_end.min(257)], 0usize);
+    while colon + 4 <= name_scan.len()
+        && TCHAR_NO_UNDERSCORE[name_scan[colon] as usize]
+        && TCHAR_NO_UNDERSCORE[name_scan[colon + 1] as usize]
+        && TCHAR_NO_UNDERSCORE[name_scan[colon + 2] as usize]
+        && TCHAR_NO_UNDERSCORE[name_scan[colon + 3] as usize]
+    { colon += 4; }
+    while colon < name_scan.len() && TCHAR_NO_UNDERSCORE[name_scan[colon] as usize] { colon += 1; }
+    if colon == 0 || colon > 256 || colon >= scan_end || s[colon] != b':' {
+        return scan_and_validate_trailer_line_slow(s, config);
     }
-    if idx >= chunks.len() { return scan_and_validate_trailer_line_slow(s, config, out_colon, out_eol); }
-    let col_in_w = (bad.trailing_zeros() >> 3) as usize;
-    if ((w >> (col_in_w * 8)) as u8) != b':' { return scan_and_validate_trailer_line_slow(s, config, out_colon, out_eol); }
-    let colon = idx * 8 + col_in_w;
-    if colon == 0 || colon > 256 { return scan_and_validate_trailer_line_slow(s, config, out_colon, out_eol); }
 
-    let (mut bad_ctrl, crlf) = (0u64, word_has_mask(w, b'\r') | word_has_mask(w, b'\n'));
-    let eol = if crlf != 0 {
-        let eol_in_w = (crlf.trailing_zeros() >> 3) as usize;
-        if eol_in_w > col_in_w + 1 {
-            let ctrl = (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
-            bad_ctrl = ctrl & ((1u64 << (eol_in_w * 8)) - 1) & !((1u64 << ((col_in_w + 1) * 8)) - 1);
-        }
-        idx * 8 + eol_in_w
-    } else {
-        if col_in_w < 7 {
-            let ctrl = (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
-            bad_ctrl = ctrl & !((1u64 << ((col_in_w + 1) * 8)) - 1);
-        }
-        let (mut off, mut found) = ((idx + 1) * 8, usize::MAX);
-        for chunk in &chunks[idx + 1..] {
-            let vw = u64::from_le_bytes(*chunk);
-            let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
-            if ctrl != 0 {
-                let vcrlf = word_has_mask(vw, b'\r') | word_has_mask(vw, b'\n');
-                if vcrlf != 0 {
-                    let eol_in_w = (vcrlf.trailing_zeros() >> 3) as usize;
-                    if eol_in_w > 0 { bad_ctrl |= ctrl & ((1u64 << (eol_in_w * 8)) - 1); }
-                    found = off + eol_in_w;
-                    break;
-                }
-                bad_ctrl |= ctrl;
+    let (chunks, rem) = s[colon + 1..scan_end].as_chunks::<8>();
+    let (mut bad_ctrl, mut off, mut eol) = (0u64, colon + 1, usize::MAX);
+    for chunk in chunks {
+        let vw = u64::from_le_bytes(*chunk);
+        let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
+        if ctrl != 0 {
+            let vcrlf = word_has_mask(vw, b'\r') | word_has_mask(vw, b'\n');
+            if vcrlf != 0 {
+                let eol_in_w = (vcrlf.trailing_zeros() >> 3) as usize;
+                if eol_in_w > 0 { bad_ctrl |= ctrl & ((1u64 << (eol_in_w * 8)) - 1); }
+                eol = off + eol_in_w;
+                break;
             }
-            off += 8;
+            bad_ctrl |= ctrl;
         }
-        if found == usize::MAX {
-            let (tail_eol, tail_ctrl) = scan_value_tail_slow(s, off, scan_end);
-            if tail_ctrl { bad_ctrl |= 1; }
-            if tail_eol == usize::MAX {
-                return if scan_end >= s.len() { Err(SecureBodyError::Incomplete) } else { scan_and_validate_trailer_line_slow(s, config, out_colon, out_eol) };
-            }
-            found = tail_eol;
+        off += 8;
+    }
+    if eol == usize::MAX {
+        for (i, &b) in rem.iter().enumerate() {
+            if b == b'\r' || b == b'\n' { eol = off + i; break; }
+            if !(0x20..=0x7E).contains(&b) { bad_ctrl |= 1; }
         }
-        found
-    };
+        if eol == usize::MAX {
+            return if scan_end >= s.len() { Err(SecureBodyError::Incomplete) } else { scan_and_validate_trailer_line_slow(s, config) };
+        }
+    }
     if eol + 1 >= s.len() || s[eol] != b'\r' || s[eol + 1] != b'\n' {
-        return scan_and_validate_trailer_line_slow(s, config, out_colon, out_eol);
+        return scan_and_validate_trailer_line_slow(s, config);
     }
     let name = &s[..colon];
     let is_framing = match colon {
@@ -258,22 +215,19 @@ fn scan_and_validate_trailer_line_inner<const NEED_PARTS: bool>(
     };
     if is_framing { return Err(SecureBodyError::TrailerFramingHeader); }
     if bad_ctrl != 0 && !value_control_free_slow(&s[colon + 1..eol]) { return Err(SecureBodyError::TrailerMalformedValue); }
-    if NEED_PARTS { *out_colon = colon; *out_eol = eol; }
-    Ok(eol + 2)
+    Ok((eol + 2, colon, eol))
 }
 
-#[inline]
-fn scan_and_validate_trailer_line(s: &[u8], count: usize, config: &SecureBodyConfig) -> Result<usize, SecureBodyError> {
-    let (mut colon, mut eol) = (0usize, 0usize);
-    scan_and_validate_trailer_line_inner::<false>(s, count, config, &mut colon, &mut eol)
+#[inline] fn scan_and_validate_trailer_line(s: &[u8], count: usize, config: &SecureBodyConfig) -> Result<usize, SecureBodyError> {
+    scan_and_validate_trailer_line_inner(s, count, config).map(|(c, _, _)| c)
 }
 
 marbhttp_body::_define_trailer_iter!(
     /// Zero-allocation iterator over a raw HTTP trailer block with full [`SecureBodyConfig`] validation.
     SecureTrailerIter, SecureBodyConfig, SecureBodyError, |raw, pos, count, config| {
-        let (line, mut colon, mut eol) = (&raw[pos..], 0usize, 0usize);
-        let consumed = match scan_and_validate_trailer_line_inner::<true>(line, count + 1, config, &mut colon, &mut eol) {
-            Ok(c) => c,
+        let line = &raw[pos..];
+        let (consumed, colon, eol) = match scan_and_validate_trailer_line_inner(line, count + 1, config) {
+            Ok(v) => v,
             Err(SecureBodyError::Incomplete) => return Err(SecureBodyError::MalformedTrailer),
             Err(e) => return Err(e),
         };
@@ -301,32 +255,31 @@ pub fn decode_secure_cl<'a>(buf: &'a [u8], content_length: u64, config: &SecureB
     decode_cl(buf, content_length, &config.to_body_config()).map_err(SecureBodyError::from)
 }
 
-#[inline(always)]
-fn decode_trailers_with_slice_inner<'a, const CHECK_OVERHEAD: bool>(buf: &'a [u8], pos: usize, total_decoded: u64, config: &SecureBodyConfig) -> Result<DecodedChunked<'a>, SecureBodyError> {
-    match scan_trailer_block(buf, pos, 0, config.strict_crlf, |p, next_count| {
+#[inline(never)] fn scan_secure_trailer_block(buf: &[u8], start: usize, count: usize, config: &SecureBodyConfig, overhead_limit: usize) -> Result<TrailerBlockOutcome, SecureBodyError> {
+    scan_trailer_block(buf, start, count, config.strict_crlf, |p, next_count| {
         match scan_and_validate_trailer_line(&buf[p..], next_count, config) {
             Ok(consumed) => {
                 let next_p = p + consumed;
-                if CHECK_OVERHEAD && overhead_exceeded(next_p as u64, total_decoded) { return Err(SecureBodyError::OverheadTooLarge); }
-                Ok(Some(next_p))
+                if next_p >= overhead_limit { Err(SecureBodyError::OverheadTooLarge) } else { Ok(Some(next_p)) }
             }
             Err(SecureBodyError::Incomplete) => Ok(None),
             Err(e) => Err(e),
         }
-    })? {
-        TrailerBlockOutcome::Done { trailers_end, consumed } => {
-            if CHECK_OVERHEAD && overhead_exceeded(consumed as u64, total_decoded) { return Err(SecureBodyError::OverheadTooLarge); }
-            Ok(DecodedChunked { consumed, trailers: &buf[pos..trailers_end] })
-        }
-        TrailerBlockOutcome::Incomplete { .. } => Err(if CHECK_OVERHEAD && overhead_exceeded(buf.len() as u64, total_decoded) { SecureBodyError::OverheadTooLarge } else { SecureBodyError::Incomplete }),
-    }
+    })
 }
 
-#[cold]
-#[inline(never)]
+#[cold] #[inline(never)]
 fn decode_trailers_with_slice_slow<'a>(buf: &'a [u8], pos: usize, total_decoded: u64, config: &SecureBodyConfig) -> Result<DecodedChunked<'a>, SecureBodyError> {
-    if buf.len() < 102_400 { decode_trailers_with_slice_inner::<false>(buf, pos, total_decoded, config) }
-    else { decode_trailers_with_slice_inner::<true>(buf, pos, total_decoded, config) }
+    let overhead_limit = if buf.len() >= 102_400 && overhead_exceeded(buf.len() as u64, total_decoded) {
+        total_decoded.saturating_add(102_400).max(total_decoded.saturating_add(1).saturating_mul(4)) as usize
+    } else { usize::MAX };
+    match scan_secure_trailer_block(buf, pos, 0, config, overhead_limit)? {
+        TrailerBlockOutcome::Done { trailers_end, consumed } => {
+            if consumed >= overhead_limit { return Err(SecureBodyError::OverheadTooLarge); }
+            Ok(DecodedChunked { consumed, trailers: &buf[pos..trailers_end] })
+        }
+        TrailerBlockOutcome::Incomplete { .. } => Err(if overhead_limit != usize::MAX { SecureBodyError::OverheadTooLarge } else { SecureBodyError::Incomplete }),
+    }
 }
 
 /// Eager secure chunked decode: calls `f` per chunk slice, validates trailers, and returns total consumed bytes.
@@ -381,22 +334,13 @@ pub struct SecureChunkedDecoder { config: SecureBodyConfig, core: ChunkedPullCor
 impl SecureChunkedDecoder {
     #[inline(always)] pub fn new(config: SecureBodyConfig) -> Self { Self { config, core: ChunkedPullCore::new() } }
     marbhttp_body::_chunked_decoder_methods!(SecureBodyError, last_advance);
-    #[cold]
-    #[inline(never)]
+    #[cold] #[inline(never)]
     fn decode_trailers_slow<'a>(config: &SecureBodyConfig, core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<&'a [u8], SecureBodyError> {
-        let (core_read, core_total) = (core.read, core.total);
-        match scan_trailer_block(buf, tstart.saturating_add(core.trailer_cursor), core.trailer_count, config.strict_crlf, |p, next_count| {
-            match scan_and_validate_trailer_line(&buf[p..], next_count, config) {
-                Ok(consumed) => {
-                    let next_p = p + consumed;
-                    let seen = core_read + next_p as u64;
-                    if seen >= 102_400 && overhead_exceeded_slow(seen, core_total) { return Err(SecureBodyError::OverheadTooLarge); }
-                    Ok(Some(next_p))
-                }
-                Err(SecureBodyError::Incomplete) => Ok(None),
-                Err(e) => Err(e),
-            }
-        })? {
+        let max_seen = core.read.saturating_add(buf.len() as u64);
+        let overhead_limit = if max_seen >= 102_400 && overhead_exceeded(max_seen, core.total) {
+            core.total.saturating_add(102_400).max(core.total.saturating_add(1).saturating_mul(4)).saturating_sub(core.read) as usize
+        } else { usize::MAX };
+        match scan_secure_trailer_block(buf, tstart.saturating_add(core.trailer_cursor), core.trailer_count, config, overhead_limit)? {
             TrailerBlockOutcome::Done { trailers_end, consumed } => { core.finish_trailers(consumed)?; Ok(&buf[tstart..trailers_end]) }
             TrailerBlockOutcome::Incomplete { p, count } => Err(core.save_trailer_incomplete(buf.len(), tstart, p, count).into()),
         }
@@ -872,6 +816,14 @@ mod tests {
             assert_eq!((validate_trailers(raw, &conf).unwrap_err(), it.by_ref().find_map(Result::err), it.next()), (err, Some(err), None));
         }
         assert_eq!(SecureTrailerIter::new(b"X_Custom:  ok \r\n", lenient).collect::<Result<Vec<_>, _>>().unwrap(), vec![Trailer { name: b"X_Custom", value: b"ok" }]);
+        for &(raw, conf) in &[(b"".as_slice(), strict), (res.trailers, strict), (b"X-A: 1\r\nHost: bad\r\nX-C: 3\r\n", strict), (b"X-A: 1\r\nX_U: 2\r\n", strict)] {
+            let (mut it, mut part, mut n_out, mut f_out) = (SecureTrailerIter::new(raw, conf), SecureTrailerIter::new(raw, conf), Vec::new(), Vec::new());
+            for v in it.by_ref() { n_out.push(v); }
+            SecureTrailerIter::new(raw, conf).for_each(|v| f_out.push(v));
+            let first = part.next();
+            let p_out = part.fold(first.into_iter().collect::<Vec<_>>(), |mut a, v| { a.push(v); a });
+            assert_eq!((&f_out, &p_out, it.fold(0usize, |a, _| a + 1)), (&n_out, &n_out, 0));
+        }
     }
 
     #[test]
@@ -887,6 +839,12 @@ mod tests {
             b"5\r\nhelloXX", b"0\r\nContent-Length: 5\r\n\r\n", b"0\r\nContent_Length: 5\r\n\r\n", b"0\r\nX_Under: 1\r\n\r\n", b"0\r\nBad;Name: 1\r\n\r\n", b"0\r\nX-T: a\x01b\r\n\r\n",
         ] { assert_eq!(decode_secure_chunked_in_place(&mut inp.to_vec(), &strict).unwrap_err(), pull_full(inp, strict).unwrap_err()); }
         assert_eq!(decode_secure_chunked_in_place(&mut abusive_chunks(150), &strict).unwrap_err(), E::OverheadTooLarge);
+        let mut sip_b = SecureInPlaceChunkedDecoder::new(strict);
+        let (mut p1, mut p2, mut p3) = (b"5\r\nhe".to_vec(), b"llo\r".to_vec(), b"\r\n0\r\nX-T: 1\r\n\r\n".to_vec());
+        assert_eq!((sip_b.step(&mut p1).unwrap(), sip_b.step(&mut p2).unwrap(), sip_b.step(&mut p3).unwrap()),
+            (InPlaceStep::Incomplete { written: 2, consumed: 5 }, InPlaceStep::Incomplete { written: 3, consumed: 3 }, InPlaceStep::End { written: 0, consumed: 15, trailers_start: 5, trailers_end: 13 }));
+        let (mut ov_s, mut ov_b) = (SecureInPlaceChunkedDecoder::new(strict), [abusive_chunks_prefix(99).as_slice(), b"2;", &[b'e'; 426], b"\r\nABXX"].concat());
+        assert!(ov_s.step(&mut ov_b).unwrap_err() == E::OverheadTooLarge && !ov_s.is_done());
 
         let mut scd = SecureCloseDelimitedDecoder::new(C::new().with_max_body(6));
         assert!(!scd.is_done());
