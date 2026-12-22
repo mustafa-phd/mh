@@ -1,4 +1,4 @@
-use crate::{Error, Header, Result, Status, is_header_name_token, is_header_value_token, is_method_token, is_uri_token};
+use crate::{Error, Header, Result, Status, is_header_value_token, is_method_token, is_uri_token};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cfg {
     pub spaces_after_name: bool,
@@ -11,46 +11,15 @@ pub struct Cfg {
 impl Cfg {
     pub fn is_simd(&self) -> bool { !self.spaces_after_name && !self.folding && !self.space_before_first && !self.ignore && !self.multi_req && !self.multi_resp }
 }
-pub enum NameScan { Colon(usize), Eol, Invalid(()), Eof }
 pub enum ValueScan { Eol(usize, bool), Invalid(()), Eof }
 pub enum SpaceScan { Space(usize, bool), Invalid(()), Eof }
 pub enum MethodScan { Space(usize), Invalid(()), Eof }
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 fn keep_mask(offset: usize) -> u32 { if offset == 0 { u32::MAX } else { !((1u32 << offset) - 1) } }
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 fn before_mask(n: usize) -> u32 { if n == 0 { 0 } else if n >= 32 { u32::MAX } else { (1u32 << n) - 1 } }
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn scan_name_avx2(buf: &[u8], start: usize) -> NameScan {
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    let total = buf.len();
-    let ptr = buf.as_ptr();
-    let lo_vec = _mm256_set1_epi8(0x0f);
-    let zero_vec = _mm256_setzero_si256();
-    let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
-    let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut p = start;
-    while p < total {
-        let (block_ptr, offset) = if total - p >= 32 { (p, 0usize) } else { (total - 32, p - (total - 32)) };
-        let dat = unsafe { _mm256_loadu_si256(ptr.add(block_ptr) as *const __m256i) };
-        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-        let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-        let inv = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32) & keep_mask(offset);
-        if inv != 0 {
-            let at = block_ptr + inv.trailing_zeros() as usize;
-            let b = unsafe { *buf.get_unchecked(at) };
-            if b == b':' { return NameScan::Colon(at); }
-            if b == b'\r' || b == b'\n' { return NameScan::Eol; }
-            return NameScan::Invalid(());
-        }
-        if total - p >= 32 { p += 32; continue; }
-        return NameScan::Eof;
-    }
-    NameScan::Eof
-}
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn scan_value_avx2(buf: &[u8], start: usize, want_high: bool) -> (ValueScan, bool) {
@@ -162,31 +131,15 @@ unsafe fn scan_method_avx2(buf: &[u8], start: usize) -> MethodScan {
     MethodScan::Eof
 }
 #[inline(always)]
-pub fn scan_name(buf: &[u8], start: usize, avx: bool) -> NameScan {
+pub fn scan_value(buf: &[u8], start: usize, feat: u8, want_high: bool) -> (ValueScan, bool) {
     let total = buf.len();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if avx && total >= 32 { return unsafe { scan_name_avx2(buf, start) }; }
+        if (feat & crate::simd::runtime::FEAT_AVX2) != 0 && total >= 32 {
+            return unsafe { scan_value_avx2(buf, start, want_high) };
+        }
     }
-    let _ = avx;
-    let mut p = start;
-    while p < total {
-        let b = buf[p];
-        if b == b':' { return NameScan::Colon(p); }
-        if b == b'\r' || b == b'\n' { return NameScan::Eol; }
-        if !is_header_name_token(b) { return NameScan::Invalid(()); }
-        p += 1;
-    }
-    NameScan::Eof
-}
-#[inline(always)]
-pub fn scan_value(buf: &[u8], start: usize, avx: bool, want_high: bool) -> (ValueScan, bool) {
-    let total = buf.len();
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if avx && total >= 32 { return unsafe { scan_value_avx2(buf, start, want_high) }; }
-    }
-    let _ = avx;
+    let _ = feat;
     let mut p = start;
     let mut high = false;
     while p < total {
@@ -199,17 +152,49 @@ pub fn scan_value(buf: &[u8], start: usize, avx: bool, want_high: bool) -> (Valu
     (ValueScan::Eof, high)
 }
 #[inline(always)]
-pub fn scan_uri(buf: &[u8], start: usize, avx: bool) -> SpaceScan {
+pub fn scan_uri(buf: &[u8], start: usize, feat: u8) -> SpaceScan {
     let total = buf.len();
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if avx && total >= 32 { return unsafe { scan_uri_avx2(buf, start) }; }
-    }
-    let _ = avx;
+    let ptr = buf.as_ptr();
     let mut p = start;
     let mut high = false;
+    // Inline SWAR 8-byte prefix scan so short/medium paths avoid entering
+    // non-inlined scan_uri_avx2 while preserving has_high for UTF-8 validation.
+    let swar_limit = start.saturating_add(64);
+    while p + 8 <= total {
+        // SAFETY: p + 8 <= total.
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
+        let stop = ((chunk.wrapping_sub(0x2121_2121_2121_2121) & !chunk)
+            | chunk
+            | chunk.wrapping_add(0x0101_0101_0101_0101))
+            & 0x8080_8080_8080_8080;
+        if stop == 0 {
+            p += 8;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if p >= swar_limit && (feat & crate::simd::runtime::FEAT_AVX2) != 0 && total - p >= 64 {
+                return match unsafe { scan_uri_avx2(buf, p) } {
+                    SpaceScan::Space(at, h) => SpaceScan::Space(at, high || h),
+                    other => other,
+                };
+            }
+            continue;
+        }
+        let at = p + (stop.trailing_zeros() as usize) / 8;
+        // SAFETY: at < p + 8 <= total.
+        let b = unsafe { *ptr.add(at) };
+        if b == b' ' {
+            return SpaceScan::Space(at, high);
+        }
+        if b >= 0x80 {
+            high = true;
+            p = at + 1;
+            continue;
+        }
+        return SpaceScan::Invalid(());
+    }
+    let _ = (feat, swar_limit);
     while p < total {
-        let b = buf[p];
+        // SAFETY: p < total.
+        let b = unsafe { *ptr.add(p) };
         if b == b' ' { return SpaceScan::Space(p, high); }
         if !is_uri_token(b) { return SpaceScan::Invalid(()); }
         if b >= 0x80 { high = true; }
@@ -218,13 +203,15 @@ pub fn scan_uri(buf: &[u8], start: usize, avx: bool) -> SpaceScan {
     SpaceScan::Eof
 }
 #[inline(always)]
-pub fn scan_method(buf: &[u8], start: usize, avx: bool) -> MethodScan {
+pub fn scan_method(buf: &[u8], start: usize, feat: u8) -> MethodScan {
     let total = buf.len();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if avx && total >= 32 { return unsafe { scan_method_avx2(buf, start) }; }
+        if (feat & crate::simd::runtime::FEAT_AVX2) != 0 && total >= 32 {
+            return unsafe { scan_method_avx2(buf, start) };
+        }
     }
-    let _ = avx;
+    let _ = feat;
     let mut p = start;
     while p < total {
         let b = buf[p];
@@ -234,10 +221,12 @@ pub fn scan_method(buf: &[u8], start: usize, avx: bool) -> MethodScan {
     }
     MethodScan::Eof
 }
-#[inline]
+/// # Safety
+/// Caller must ensure `count < dst_len` and `dst_ptr.add(count)` is valid for writes.
+#[inline(always)]
 pub unsafe fn write_header<'a>(dst_ptr: *mut Header<'a>, dst_len: usize, count: usize, name: &'a str, value: &'a [u8]) {
-    // SAFETY: panic rather than writing past the header array.
-    assert!(count < dst_len);
+    debug_assert!(count < dst_len);
+    let _ = dst_len;
     unsafe { dst_ptr.add(count).write(Header { name, value }); }
 }
 #[inline]
