@@ -27,12 +27,12 @@ define_tier_entry! {
     accum: parse_request_tight_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| unsafe { parse_request_line_masks(buf) },
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 64 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            let r = unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
-            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, headers) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
         }
     }
 }
@@ -46,12 +46,12 @@ define_tier_entry! {
     accum: parse_response_tight_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_response_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 64 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            let r = unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
-            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, headers) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
         }
     }
 }
@@ -65,9 +65,9 @@ define_tier_entry! {
     accum: parse_response_tight_small_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_response_line(buf, 0),
-    headers: |buf, _total, pos, version_val, hptr, hcap, accum| {
-        let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) };
-        unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+    headers: |buf, _total, pos, version_val, headers, accum| {
+        let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) };
+        unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
     }
 }
 
@@ -77,8 +77,7 @@ define_tier_entry! {
 pub(crate) unsafe fn avx512_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
 ) -> u64 {
     let total = buf.len();
     let ptr = buf.as_ptr();
@@ -96,9 +95,7 @@ pub(crate) unsafe fn avx512_parse_headers_into<const FUSED: bool>(
         };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
-        let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 64usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
-        // SAFETY: hcur <= hend and both point into the same Header array.
-        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf, has_underscore))
+        tier_loop!(buf, headers, pos, total, block_end, 64usize, bad_name_mask, bad_val_mask, mask_state, FUSED)
     })();
     crate::simd::encode_hdr_res(res)
 }
@@ -116,9 +113,9 @@ define_tier_entry! {
     accum: parse_request_tight_small_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| unsafe { parse_request_line_masks(buf) },
-    headers: |buf, _total, pos, version_val, hptr, hcap, accum| {
-        let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) };
-        unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+    headers: |buf, _total, pos, version_val, headers, accum| {
+        let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) };
+        unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
     }
 }
 
@@ -315,12 +312,12 @@ define_tier_entry! {
     accum: parse_request_avx2_small_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_request_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 32 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) };
-            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
         }
     }
 }
@@ -334,12 +331,12 @@ define_tier_entry! {
     accum: parse_response_avx2_small_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_response_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 32 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) };
-            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
         }
     }
 }
@@ -353,19 +350,19 @@ define_tier_entry! {
     accum: parse_request_avx2_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| unsafe { parse_request_line_avx2(buf) },
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 32 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
             #[cfg(target_arch = "x86_64")]
             let r = if total >= 64 {
-                unsafe { avx2_parse_headers_into_64::<FUSED>(buf, pos, hptr, hcap) }
+                unsafe { avx2_parse_headers_into_64::<FUSED>(buf, pos, headers) }
             } else {
-                unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) }
+                unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) }
             };
             #[cfg(target_arch = "x86")]
-            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) };
-            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
         }
     }
 }
@@ -379,19 +376,19 @@ define_tier_entry! {
     accum: parse_response_avx2_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_response_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 32 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
             #[cfg(target_arch = "x86_64")]
             let r = if total >= 64 {
-                unsafe { avx2_parse_headers_into_64::<FUSED>(buf, pos, hptr, hcap) }
+                unsafe { avx2_parse_headers_into_64::<FUSED>(buf, pos, headers) }
             } else {
-                unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) }
+                unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) }
             };
             #[cfg(target_arch = "x86")]
-            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) };
-            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
         }
     }
 }
@@ -402,8 +399,7 @@ define_tier_entry! {
 unsafe fn avx2_parse_headers_into_64<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
 ) -> u64 {
     let total = buf.len();
     let ptr = buf.as_ptr();
@@ -421,9 +417,7 @@ unsafe fn avx2_parse_headers_into_64<const FUSED: bool>(
         };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
-        let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 64usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
-        // SAFETY: hcur <= hend and both point into the same Header array.
-        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf, has_underscore))
+        tier_loop!(buf, headers, pos, total, block_end, 64usize, bad_name_mask, bad_val_mask, mask_state, FUSED)
     })();
     crate::simd::encode_hdr_res(res)
 }
@@ -433,8 +427,7 @@ unsafe fn avx2_parse_headers_into_64<const FUSED: bool>(
 unsafe fn avx2_parse_headers_into_32<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
 ) -> u64 {
     let total = buf.len();
     let ptr = buf.as_ptr();
@@ -452,9 +445,7 @@ unsafe fn avx2_parse_headers_into_32<const FUSED: bool>(
         };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
-        let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 32usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
-        // SAFETY: hcur <= hend and both point into the same Header array.
-        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf, has_underscore))
+        tier_loop!(buf, headers, pos, total, block_end, 32usize, bad_name_mask, bad_val_mask, mask_state, FUSED)
     })();
     crate::simd::encode_hdr_res(res)
 }
@@ -464,14 +455,13 @@ unsafe fn avx2_parse_headers_into_32<const FUSED: bool>(
 pub(crate) unsafe fn avx2_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     pos: usize,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
 ) -> u64 {
     #[cfg(target_arch = "x86_64")]
     if buf.len().saturating_sub(pos) >= 64 {
-        return unsafe { avx2_parse_headers_into_64::<FUSED>(buf, pos, hptr, hcap) };
+        return unsafe { avx2_parse_headers_into_64::<FUSED>(buf, pos, headers) };
     }
-    unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, hptr, hcap) }
+    unsafe { avx2_parse_headers_into_32::<FUSED>(buf, pos, headers) }
 }
 
 // ---------------------------------------------------------------------------
@@ -596,11 +586,11 @@ define_tier_entry! {
     accum: parse_request_sse42_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_request_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 16 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, headers, accum) }
         }
     }
 }
@@ -614,11 +604,11 @@ define_tier_entry! {
     accum: parse_response_sse42_accum,
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_response_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 16 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, headers, accum) }
         }
     }
 }
@@ -629,8 +619,7 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
     accum: Option<&mut FramingState>,
 ) -> Result<(usize, usize), Error> {
     let total = buf.len();
@@ -649,10 +638,8 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool>(
         };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
-        let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 16usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
-        // SAFETY: hcur <= hend and both point into the same Header array.
-        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf, has_underscore))
+        tier_loop!(buf, headers, pos, total, block_end, 16usize, bad_name_mask, bad_val_mask, mask_state, FUSED)
     })();
     let r = crate::simd::encode_hdr_res(res);
-    unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
+    unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, headers, accum) }
 }
