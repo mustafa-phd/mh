@@ -8,7 +8,7 @@ use marbhttp_header_secure::FramingState;
 #[cfg(target_arch = "aarch64")]
 use {
     crate::simd::MAX_TOTAL,
-    crate::span::{RequestN, ResponseN},
+    crate::span::{RequestHead, ResponseHead},
     core::arch::aarch64::*,
 };
 
@@ -265,12 +265,33 @@ pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
     unsafe { parse_headers_into_with::<FUSED, SwarHeaderScanner>(buf, pos, version_val, hptr, hcap, accum) }
 }
 
+/// Safe slot abstraction allowing `swar_parse_headers_resume` to write into
+/// either initialized `&mut [Header]` or `&mut [MaybeUninit<Header>]` without
+/// introducing `unsafe` code.
+pub(crate) trait HeaderSlot {
+    fn write_header(&mut self, h: Header);
+}
+
+impl HeaderSlot for Header {
+    #[inline(always)]
+    fn write_header(&mut self, h: Header) {
+        *self = h;
+    }
+}
+
+impl HeaderSlot for core::mem::MaybeUninit<Header> {
+    #[inline(always)]
+    fn write_header(&mut self, h: Header) {
+        self.write(h);
+    }
+}
+
 /// Shared resumable SWAR header loop used by `parse_request_resume`,
-/// `parse_response_resume`, and `parse_headers_resume`.
-pub(crate) fn swar_parse_headers_resume(
+/// `parse_response_resume`, `parse_headers_resume`, and their slice variants.
+pub(crate) fn swar_parse_headers_resume<H: HeaderSlot>(
     buf: &[u8],
     mut pos: usize,
-    headers: &mut [Header],
+    headers: &mut [H],
     cursor: &mut ParseCursor,
     mut count: usize,
 ) -> Result<(usize, usize), Error> {
@@ -347,17 +368,16 @@ pub(crate) fn swar_parse_headers_resume(
         hint_phase = 0;
         if colon_pos == nstart { return Err(Error::Invalid); }
         let nlen = colon_pos - nstart;
-        let mut vstart = colon_pos + 1;
-        while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
-        if vstart >= total { incomplete!(nstart, 2, total, colon_pos); }
-        let vscan = if value_from > vstart { value_from } else { vstart };
+        // Scan directly from the proven value frontier (at least colon_pos + 1).
+        // `swar_value_scan` accepts SP and HTAB, so deferring leading-OWS trimming
+        // until EOL arrives avoids O(n^2) rescanning of leading whitespace.
+        let vscan = value_from.max(colon_pos + 1);
+        if vscan >= total { incomplete!(nstart, 2, total, colon_pos); }
         let (eol_pos, is_cr) = match swar_value_scan(buf, vscan) {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return Err(Error::Invalid),
             SwarValueScan::Eof => incomplete!(nstart, 2, total, colon_pos),
         };
-        let mut vend = eol_pos;
-        while vend > vstart && (buf[vend - 1] == b' ' || buf[vend - 1] == b'\t') { vend -= 1; }
         if is_cr {
             if eol_pos + 1 >= total { incomplete!(nstart, 2, eol_pos, colon_pos); }
             if buf[eol_pos + 1] != b'\n' { return Err(Error::Invalid); }
@@ -365,10 +385,14 @@ pub(crate) fn swar_parse_headers_resume(
         } else {
             pos = eol_pos + 1;
         }
-        headers[count] = Header {
+        let mut vstart = colon_pos + 1;
+        while vstart < eol_pos && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
+        let mut vend = eol_pos;
+        while vend > vstart && (buf[vend - 1] == b' ' || buf[vend - 1] == b'\t') { vend -= 1; }
+        headers[count].write_header(Header {
             name: Span { off: nstart as u32, len: nlen as u32 },
             value: Span { off: vstart as u32, len: (vend - vstart) as u32 },
-        };
+        });
         count += 1;
     }
     Ok((pos, count))
@@ -388,7 +412,7 @@ define_tier_entry! {
     accum: parse_request_neon_accum,
     check_total: |total, out| {
         if total > MAX_TOTAL {
-            crate::span::reset_request(out);
+            crate::span::reset_request_head(out);
             return Err(Error::Invalid);
         }
     },
@@ -412,7 +436,7 @@ define_tier_entry! {
     accum: parse_response_neon_accum,
     check_total: |total, out| {
         if total > MAX_TOTAL {
-            crate::span::reset_response(out);
+            crate::span::reset_response_head(out);
             return Err(Error::Invalid);
         }
     },

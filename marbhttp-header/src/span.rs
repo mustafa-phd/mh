@@ -38,6 +38,60 @@ pub use marbhttp_header_secure::{Header, Span};
 // check follows N. A caller config can lower the cap per call
 // but never raise it past the array.
 pub(crate) const MAX_HEADERS: usize = 48;
+/// Header-free request metadata produced by slice and uninitialized-header
+/// span entry points (`parse_request_with_headers`, `parse_request_with_uninit_headers`,
+/// and their resumable/secure counterparts).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestHead {
+    /// Number of parsed headers written into the caller-provided header buffer.
+    pub count: usize,
+    /// Method span (any token; the known-method whitelist lives in Secure only).
+    pub method: Span,
+    /// Request-target span.
+    pub path: Span,
+    /// 0 for HTTP/1.0, 1 for HTTP/1.1.
+    pub version: u8,
+}
+
+impl RequestHead {
+    /// The method bytes in `buf`, the buffer that was parsed.
+    #[inline]
+    pub fn method_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        self.method.as_slice(buf)
+    }
+
+    /// The request-target bytes in `buf`, the buffer that was parsed.
+    #[inline]
+    pub fn path_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        self.path.as_slice(buf)
+    }
+}
+
+/// Header-free response metadata produced by slice and uninitialized-header
+/// span entry points (`parse_response_with_headers`, `parse_response_with_uninit_headers`,
+/// and their resumable/secure counterparts).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResponseHead {
+    /// Number of parsed headers written into the caller-provided header buffer.
+    pub count: usize,
+    /// Reason-phrase span (may be empty).
+    pub reason: Span,
+    /// 3-digit HTTP status code (e.g. 200, 404).
+    pub code: u16,
+    /// 0 for HTTP/1.0, 1 for HTTP/1.1.
+    pub version: u8,
+}
+
+impl ResponseHead {
+    /// The reason-phrase bytes in `buf`, the buffer that was parsed.
+    #[inline]
+    pub fn reason_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        self.reason.as_slice(buf)
+    }
+}
+
 /// The output of `parse_request`: spans into the original buffer,
 /// never owned copies. `N` is the header capacity; `Request`
 /// is `RequestN<48>`.
@@ -142,6 +196,24 @@ impl<const N: usize> RequestN<N> {
     // form panics on a wrong buffer; this returns None for
     // i >= count, a span past buf.len(), or an off+len overflow.
     pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> { header_slice_checked_at(&self.headers, self.count, buf, i) }
+
+    #[inline(always)]
+    pub(crate) fn head(&self) -> RequestHead {
+        RequestHead {
+            count: self.count,
+            method: self.method,
+            path: self.path,
+            version: self.version,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn apply_head(&mut self, head: RequestHead) {
+        self.count = head.count;
+        self.method = head.method;
+        self.path = head.path;
+        self.version = head.version;
+    }
 }
 /// The output of `parse_response`: spans into the original buffer,
 /// never owned copies. `N` is the header capacity; `Response`
@@ -197,6 +269,24 @@ impl<const N: usize> ResponseN<N> {
     /// Checked accessor returning `None` for `i >= count`, a span
     /// past `buf.len()`, or an `off + len` overflow.
     pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> { header_slice_checked_at(&self.headers, self.count, buf, i) }
+
+    #[inline(always)]
+    pub(crate) fn head(&self) -> ResponseHead {
+        ResponseHead {
+            count: self.count,
+            reason: self.reason,
+            code: self.code,
+            version: self.version,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn apply_head(&mut self, head: ResponseHead) {
+        self.count = head.count;
+        self.reason = head.reason;
+        self.code = head.code;
+        self.version = head.version;
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Parse errors. `TooManyHeaders` is parser-internal, not a
@@ -226,9 +316,11 @@ impl core::error::Error for Error {}
 /// value (`aux` is the colon position, `scan` is the value frontier),
 /// 3 = inside the request line's path (`aux` is the method offset),
 /// 4 = inside the response line's reason phrase (`aux` packs version and
-/// status code). Fresh is the default value. The caller keeps the same out
-/// across calls and only extends the buffer; on Ok or any Err the cursor
-/// resets to default.
+/// status code), 5 = inside leading empty lines (`scan > 0` is past the last
+/// consumed newline), 6 = inside the request line's method token (`offset` is
+/// method start, `scan > offset` is tchar-proven). Fresh is the default value.
+/// The caller keeps the same out across calls and only extends the buffer; on
+/// Ok or any Err the cursor resets to default.
 /// Parser-produced cursors only: a forged cursor is memory-safe (all reads
 /// are bounds-checked, count and phase invariants are validated) and
 /// mismatched cursor states return `Error::Invalid`.
@@ -244,6 +336,10 @@ pub use marbhttp_header_secure::{
 };
 pub(crate) use marbhttp_header_secure::FramingState;
 
+#[inline(always)]
+pub(crate) fn reset_request_head(out: &mut RequestHead) { *out = RequestHead::default(); }
+#[inline(always)]
+pub(crate) fn reset_response_head(out: &mut ResponseHead) { *out = ResponseHead::default(); }
 pub(crate) fn reset_request<const N: usize>(out: &mut RequestN<N>) { out.method = Span::default(); out.path = Span::default(); out.version = 0; out.count = 0; }
 pub(crate) fn reset_response<const N: usize>(out: &mut ResponseN<N>) { out.version = 0; out.code = 0; out.reason = Span::default(); out.count = 0; }
 
@@ -267,6 +363,58 @@ fn parse_capped<T>(
     }
 }
 
+#[inline(always)]
+pub(crate) unsafe fn parse_request_internal_raw(
+    buf: &[u8],
+    head: &mut RequestHead,
+    hptr: *mut Header,
+    hcap: usize,
+) -> Result<usize, Error> {
+    parse_capped(buf, head, |h, o| unsafe { dispatch_parse(h, o, hptr, hcap) }, reset_request_head)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn parse_request_internal_fused_raw(
+    buf: &[u8],
+    head: &mut RequestHead,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: &mut FramingState,
+) -> Result<usize, Error> {
+    parse_capped(
+        buf,
+        head,
+        |h, o| unsafe { crate::simd::dispatch_parse_fused(h, o, hptr, hcap, accum) },
+        reset_request_head,
+    )
+}
+
+#[inline(always)]
+pub(crate) unsafe fn parse_response_internal_raw(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    hptr: *mut Header,
+    hcap: usize,
+) -> Result<usize, Error> {
+    parse_capped(buf, head, |h, o| unsafe { dispatch_parse_response(h, o, hptr, hcap) }, reset_response_head)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn parse_response_internal_fused_raw(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: &mut FramingState,
+) -> Result<usize, Error> {
+    parse_capped(
+        buf,
+        head,
+        |h, o| unsafe { crate::simd::dispatch_parse_response_fused(h, o, hptr, hcap, accum) },
+        reset_response_head,
+    )
+}
+
 /// Parses a complete request head into `out`, returning the consumed
 /// head length. Syntax only: any token method, ASCII-only path,
 /// tchar names, no framing checks (see `parse_request_secure`).
@@ -280,9 +428,46 @@ pub fn parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Resul
     // Only secure mode surfaces the cap as TooLarge.
     match parse_request_internal(buf, out) { Err(Error::TooManyHeaders) => Err(Error::Invalid), r => r }
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn parse_request_internal<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    parse_capped(buf, out, dispatch_parse, reset_request)
+    let mut head = RequestHead::default();
+    let res = unsafe { parse_request_internal_raw(buf, &mut head, out.headers.as_mut_ptr(), N) };
+    out.apply_head(head);
+    res
+}
+
+/// Parses a complete request head into `head` and runtime-sized `headers` slice,
+/// returning the consumed head length. Syntax only (no framing checks).
+/// On any error `head` is reset to default (`count == 0`).
+#[inline]
+pub fn parse_request_with_headers(buf: &[u8], head: &mut RequestHead, headers: &mut [Header]) -> Result<usize, Error> {
+    match unsafe { parse_request_internal_raw(buf, head, headers.as_mut_ptr(), headers.len()) } {
+        Err(Error::TooManyHeaders) => Err(Error::Invalid),
+        r => r,
+    }
+}
+
+/// Parses a complete request head into `head` and an uninitialized `headers` slice,
+/// returning `(consumed_bytes, initialized_headers)` without pre-zeroing `headers`.
+/// On any error `head` is reset to default and no uninitialized slots are exposed.
+#[inline]
+pub fn parse_request_with_uninit_headers<'h>(
+    buf: &[u8],
+    head: &mut RequestHead,
+    headers: &'h mut [core::mem::MaybeUninit<Header>],
+) -> Result<(usize, &'h [Header]), Error> {
+    let hptr = headers.as_mut_ptr().cast::<Header>();
+    let hcap = headers.len();
+    match unsafe { parse_request_internal_raw(buf, head, hptr, hcap) } {
+        Ok(n) => {
+            assert!(head.count <= hcap);
+            // SAFETY: the parser initialized `0..head.count` slots in `headers`.
+            let init = unsafe { core::slice::from_raw_parts(hptr, head.count) };
+            Ok((n, init))
+        }
+        Err(Error::TooManyHeaders) => Err(Error::Invalid),
+        Err(e) => Err(e),
+    }
 }
 
 /// parse_request_internal with secure framing fused into the
@@ -290,9 +475,13 @@ pub(crate) fn parse_request_internal<const N: usize>(buf: &[u8], out: &mut Reque
 /// the first framing error plus per-line CRLF flags as the
 /// headers are produced. The caller (span::secure) applies
 /// the framing verdicts after the parse, in validator order.
+#[cfg(test)]
 #[inline]
 pub(crate) fn parse_request_internal_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    parse_capped(buf, out, |h, o| crate::simd::dispatch_parse_fused(h, o, accum), reset_request)
+    let mut head = RequestHead::default();
+    let res = unsafe { parse_request_internal_fused_raw(buf, &mut head, out.headers.as_mut_ptr(), N, accum) };
+    if res.is_ok() { out.apply_head(head); } else { reset_request(out); }
+    res
 }
 
 /// Resumable form of `parse_request` for a growing buffer: the caller
@@ -305,13 +494,40 @@ pub(crate) fn parse_request_internal_fused<const N: usize>(buf: &[u8], out: &mut
 pub fn parse_request_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
     match parse_request_internal_resume(buf, out, cursor) { Err(Error::TooManyHeaders) => Err(Error::Invalid), r => r }
 }
-pub(crate) fn parse_request_internal_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
-    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    match scalar_parse_request_resume(head, out, cursor) {
-        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_request(out); *cursor = ParseCursor::default(); Err(Error::Invalid) }
+pub(crate) fn parse_request_internal_resume_slice<H: crate::simd::swar::HeaderSlot>(
+    buf: &[u8],
+    head: &mut RequestHead,
+    headers: &mut [H],
+    cursor: &mut ParseCursor,
+) -> Result<usize, Error> {
+    let capped = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
+    match scalar_parse_request_resume(capped, head, headers, cursor) {
+        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_request_head(head); *cursor = ParseCursor::default(); Err(Error::Invalid) }
         Err(Error::Incomplete) => Err(Error::Incomplete),
-        Err(e) => { reset_request(out); *cursor = ParseCursor::default(); Err(e) }
+        Err(e) => { reset_request_head(head); *cursor = ParseCursor::default(); Err(e) }
         Ok(n) => { *cursor = ParseCursor::default(); Ok(n) }
+    }
+}
+pub(crate) fn parse_request_internal_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
+    let mut head = out.head();
+    let res = parse_request_internal_resume_slice(buf, &mut head, &mut out.headers, cursor);
+    match res {
+        Ok(n) => { out.apply_head(head); Ok(n) }
+        Err(Error::Incomplete) => { out.apply_head(head); Err(Error::Incomplete) }
+        Err(e) => { reset_request(out); Err(e) }
+    }
+}
+
+/// Resumable form of `parse_request_with_headers` for a growing buffer.
+pub fn parse_request_resume_with_headers(
+    buf: &[u8],
+    head: &mut RequestHead,
+    headers: &mut [Header],
+    cursor: &mut ParseCursor,
+) -> Result<usize, Error> {
+    match parse_request_internal_resume_slice(buf, head, headers, cursor) {
+        Err(Error::TooManyHeaders) => Err(Error::Invalid),
+        r => r,
     }
 }
 
@@ -331,7 +547,43 @@ pub fn parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Res
 }
 #[inline]
 pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    parse_capped(buf, out, dispatch_parse_response, reset_response)
+    let mut head = ResponseHead::default();
+    let res = unsafe { parse_response_internal_raw(buf, &mut head, out.headers.as_mut_ptr(), N) };
+    if res.is_ok() { out.apply_head(head); } else { reset_response(out); }
+    res
+}
+
+/// Parses a complete HTTP/1.x response head into `head` and runtime-sized `headers` slice,
+/// returning the consumed head length. On any error `head` is reset to default (`count == 0`).
+#[inline]
+pub fn parse_response_with_headers(buf: &[u8], head: &mut ResponseHead, headers: &mut [Header]) -> Result<usize, Error> {
+    match unsafe { parse_response_internal_raw(buf, head, headers.as_mut_ptr(), headers.len()) } {
+        Err(Error::TooManyHeaders) => Err(Error::Invalid),
+        r => r,
+    }
+}
+
+/// Parses a complete HTTP/1.x response head into `head` and an uninitialized `headers` slice,
+/// returning `(consumed_bytes, initialized_headers)` without pre-zeroing `headers`.
+/// On any error `head` is reset to default and no uninitialized slots are exposed.
+#[inline]
+pub fn parse_response_with_uninit_headers<'h>(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    headers: &'h mut [core::mem::MaybeUninit<Header>],
+) -> Result<(usize, &'h [Header]), Error> {
+    let hptr = headers.as_mut_ptr().cast::<Header>();
+    let hcap = headers.len();
+    match unsafe { parse_response_internal_raw(buf, head, hptr, hcap) } {
+        Ok(n) => {
+            assert!(head.count <= hcap);
+            // SAFETY: the parser initialized `0..head.count` slots in `headers`.
+            let init = unsafe { core::slice::from_raw_parts(hptr, head.count) };
+            Ok((n, init))
+        }
+        Err(Error::TooManyHeaders) => Err(Error::Invalid),
+        Err(e) => Err(e),
+    }
 }
 
 /// `parse_response_internal` with secure framing fused into the
@@ -339,9 +591,13 @@ pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut Resp
 /// the first framing error plus per-line CRLF flags as the
 /// headers are produced. The caller (`span::secure`) applies
 /// the framing verdicts after the parse.
+#[cfg(test)]
 #[inline]
 pub(crate) fn parse_response_internal_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    parse_capped(buf, out, |h, o| crate::simd::dispatch_parse_response_fused(h, o, accum), reset_response)
+    let mut head = ResponseHead::default();
+    let res = unsafe { parse_response_internal_fused_raw(buf, &mut head, out.headers.as_mut_ptr(), N, accum) };
+    if res.is_ok() { out.apply_head(head); } else { reset_response(out); }
+    res
 }
 
 /// Resumable form of `parse_response` for a growing buffer: the caller
@@ -358,13 +614,40 @@ pub fn parse_response_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>,
         r => r,
     }
 }
-pub(crate) fn parse_response_internal_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
-    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    match scalar_parse_response_resume(head, out, cursor) {
-        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_response(out); *cursor = ParseCursor::default(); Err(Error::Invalid) }
+pub(crate) fn parse_response_internal_resume_slice<H: crate::simd::swar::HeaderSlot>(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    headers: &mut [H],
+    cursor: &mut ParseCursor,
+) -> Result<usize, Error> {
+    let capped = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
+    match scalar_parse_response_resume(capped, head, headers, cursor) {
+        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => { reset_response_head(head); *cursor = ParseCursor::default(); Err(Error::Invalid) }
         Err(Error::Incomplete) => Err(Error::Incomplete),
-        Err(e) => { reset_response(out); *cursor = ParseCursor::default(); Err(e) }
+        Err(e) => { reset_response_head(head); *cursor = ParseCursor::default(); Err(e) }
         Ok(n) => { *cursor = ParseCursor::default(); Ok(n) }
+    }
+}
+pub(crate) fn parse_response_internal_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
+    let mut head = out.head();
+    let res = parse_response_internal_resume_slice(buf, &mut head, &mut out.headers, cursor);
+    match res {
+        Ok(n) => { out.apply_head(head); Ok(n) }
+        Err(Error::Incomplete) => { out.apply_head(head); Err(Error::Incomplete) }
+        Err(e) => { reset_response(out); Err(e) }
+    }
+}
+
+/// Resumable form of `parse_response_with_headers` for a growing buffer.
+pub fn parse_response_resume_with_headers(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    headers: &mut [Header],
+    cursor: &mut ParseCursor,
+) -> Result<usize, Error> {
+    match parse_response_internal_resume_slice(buf, head, headers, cursor) {
+        Err(Error::TooManyHeaders) => Err(Error::Invalid),
+        r => r,
     }
 }
 
@@ -378,10 +661,36 @@ pub(crate) fn parse_response_internal_resume<const N: usize>(buf: &[u8], out: &m
 #[inline]
 pub fn parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
     let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
-    match dispatch_parse_headers(head, out) {
+    match unsafe { dispatch_parse_headers(head, out.as_mut_ptr(), out.len()) } {
         Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => Err(Error::Invalid),
         Err(Error::TooManyHeaders) => Err(Error::Invalid),
         r => r,
+    }
+}
+
+/// Parses a standalone HTTP/1.x header block into an uninitialized `out` slice,
+/// returning `(consumed_bytes, initialized_headers)` without pre-zeroing `out`.
+///
+/// Enforces the 1 MiB `MAX_TOTAL` cap and maps header-cap overflow to
+/// `Err(Error::Invalid)`. On any error no uninitialized slots are exposed.
+#[inline]
+pub fn parse_headers_uninit<'h>(
+    buf: &[u8],
+    out: &'h mut [core::mem::MaybeUninit<Header>],
+) -> Result<(usize, &'h [Header]), Error> {
+    let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
+    let hptr = out.as_mut_ptr().cast::<Header>();
+    let hcap = out.len();
+    match unsafe { dispatch_parse_headers(head, hptr, hcap) } {
+        Ok((end, count)) => {
+            assert!(count <= hcap);
+            // SAFETY: the parser initialized `0..count` slots in `out`.
+            let init = unsafe { core::slice::from_raw_parts(hptr, count) };
+            Ok((end, init))
+        }
+        Err(Error::Incomplete) if buf.len() > crate::simd::MAX_TOTAL => Err(Error::Invalid),
+        Err(Error::TooManyHeaders) => Err(Error::Invalid),
+        Err(e) => Err(e),
     }
 }
 
@@ -425,15 +734,33 @@ pub fn parse_headers_resume(buf: &[u8], out: &mut [Header], cursor: &mut ParseCu
         )
     ))
 ))]
-pub(crate) fn scalar_parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { scalar_parse_request_accum::<N, false>(buf, out, None) }
-#[cfg(not(any(
-    target_arch = "aarch64",
-    all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        any(target_feature = "sse4.2", target_feature = "avx2")
-    )
-)))]
-pub(crate) fn scalar_parse_request_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { scalar_parse_request_accum::<N, true>(buf, out, Some(accum)) }
+pub(crate) unsafe fn scalar_parse_request(
+    buf: &[u8],
+    out: &mut RequestHead,
+    hptr: *mut Header,
+    hcap: usize,
+) -> Result<usize, Error> {
+    unsafe { scalar_parse_request_accum::<false>(buf, out, hptr, hcap, None) }
+}
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse4.2", target_feature = "avx2")
+        )
+    ))
+))]
+pub(crate) unsafe fn scalar_parse_request_fused(
+    buf: &[u8],
+    out: &mut RequestHead,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: &mut FramingState,
+) -> Result<usize, Error> {
+    unsafe { scalar_parse_request_accum::<true>(buf, out, hptr, hcap, Some(accum)) }
+}
 #[cfg(any(
     test,
     not(any(
@@ -445,17 +772,23 @@ pub(crate) fn scalar_parse_request_fused<const N: usize>(buf: &[u8], out: &mut R
     ))
 ))]
 #[inline(always)]
-fn scalar_parse_request_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+unsafe fn scalar_parse_request_accum<const FUSED: bool>(
+    buf: &[u8],
+    out: &mut RequestHead,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: Option<&mut FramingState>,
+) -> Result<usize, Error> {
     let r = (|| {
         let (method_span, path_span, version_val, pos) = parse_request_line(buf, 0)?;
-        let (end, count) = crate::simd::swar::swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?;
+        let (end, count) = crate::simd::swar::swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)?;
         out.method = method_span;
         out.path = path_span;
         out.version = version_val;
         out.count = count;
         Ok(end)
     })();
-    if r.is_err() { reset_request(out); }
+    if r.is_err() { reset_request_head(out); }
     r
 }
 #[cfg(any(
@@ -468,8 +801,13 @@ fn scalar_parse_request_accum<const N: usize, const FUSED: bool>(buf: &[u8], out
         )
     ))
 ))]
-pub(crate) fn scalar_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    scalar_parse_response_accum::<N, false>(buf, out, None)
+pub(crate) unsafe fn scalar_parse_response(
+    buf: &[u8],
+    out: &mut ResponseHead,
+    hptr: *mut Header,
+    hcap: usize,
+) -> Result<usize, Error> {
+    unsafe { scalar_parse_response_accum::<false>(buf, out, hptr, hcap, None) }
 }
 #[cfg(any(
     test,
@@ -481,8 +819,14 @@ pub(crate) fn scalar_parse_response<const N: usize>(buf: &[u8], out: &mut Respon
         )
     ))
 ))]
-pub(crate) fn scalar_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    scalar_parse_response_accum::<N, true>(buf, out, Some(accum))
+pub(crate) unsafe fn scalar_parse_response_fused(
+    buf: &[u8],
+    out: &mut ResponseHead,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: &mut FramingState,
+) -> Result<usize, Error> {
+    unsafe { scalar_parse_response_accum::<true>(buf, out, hptr, hcap, Some(accum)) }
 }
 #[cfg(any(
     test,
@@ -495,25 +839,38 @@ pub(crate) fn scalar_parse_response_fused<const N: usize>(buf: &[u8], out: &mut 
     ))
 ))]
 #[inline(always)]
-fn scalar_parse_response_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+unsafe fn scalar_parse_response_accum<const FUSED: bool>(
+    buf: &[u8],
+    out: &mut ResponseHead,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: Option<&mut FramingState>,
+) -> Result<usize, Error> {
     let r = (|| {
         let (version_val, code, reason_span, pos) = parse_response_line(buf, 0)?;
-        let (end, count) = crate::simd::swar::swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?;
+        let (end, count) = crate::simd::swar::swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)?;
         out.version = version_val;
         out.code = code;
         out.reason = reason_span;
         out.count = count;
         Ok(end)
     })();
-    if r.is_err() { reset_response(out); }
+    if r.is_err() { reset_response_head(out); }
     r
 }
-pub(crate) fn scalar_parse_request_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
+pub(crate) fn scalar_parse_request_resume<H: crate::simd::swar::HeaderSlot>(
+    buf: &[u8],
+    out: &mut RequestHead,
+    headers: &mut [H],
+    cursor: &mut ParseCursor,
+) -> Result<usize, Error> {
     // Size policy and reset-on-error live in
-    // parse_request_internal_resume, the single caller, so
+    // parse_request_internal_resume_slice, the single caller, so
     // this core checks only resume state: a count past the
     // cap is Invalid, and the wrapper resets out + cursor.
-    if cursor.count as usize > out.headers.len() || cursor.phase > 3 { return Err(Error::Invalid); }
+    if cursor.count as usize > headers.len() || cursor.phase == 4 || cursor.phase > 6 {
+        return Err(Error::Invalid);
+    }
     if cursor.phase == 3 {
         // Request line in progress: finish its path stage
         // from the proven frontier, then the header lines.
@@ -523,7 +880,27 @@ pub(crate) fn scalar_parse_request_resume<const N: usize>(buf: &[u8], out: &mut 
         out.version = version_val;
         out.count = 0;
         *cursor = ParseCursor { offset: pos as u32, count: 0, scan: 0, aux: 0, phase: 0 };
-        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, &mut out.headers, cursor, 0) {
+        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, headers, cursor, 0) {
+            Ok((end, count)) => { out.count = count; Ok(end) }
+            Err(Error::Incomplete) => { out.count = cursor.count as usize; Err(Error::Incomplete) }
+            Err(e) => Err(e),
+        };
+    }
+    if cursor.phase == 5 || cursor.phase == 6 {
+        let (method_span, pstart) = if cursor.phase == 5 {
+            let mstart = skip_leading_empty_lines_resume(buf, cursor)?;
+            request_line_method_from(buf, mstart, mstart, cursor)?
+        } else {
+            request_line_method_resume(buf, cursor)?
+        };
+        *cursor = ParseCursor { offset: pstart as u32, count: 0, scan: pstart as u32, aux: method_span.off, phase: 3 };
+        let (method_span, path_span, version_val, pos) = request_line_path_resume(buf, cursor)?;
+        out.method = method_span;
+        out.path = path_span;
+        out.version = version_val;
+        out.count = 0;
+        *cursor = ParseCursor { offset: pos as u32, count: 0, scan: 0, aux: 0, phase: 0 };
+        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, headers, cursor, 0) {
             Ok((end, count)) => { out.count = count; Ok(end) }
             Err(Error::Incomplete) => { out.count = cursor.count as usize; Err(Error::Incomplete) }
             Err(e) => Err(e),
@@ -533,13 +910,9 @@ pub(crate) fn scalar_parse_request_resume<const N: usize>(buf: &[u8], out: &mut 
         if cursor.phase != 0 || cursor.count != 0 || cursor.scan != 0 || cursor.aux != 0 {
             return Err(Error::Invalid);
         }
-        reset_request(out);
-        let (method_span, pstart) = request_line_prefix(buf, 0)?;
-        // Checkpoint at the path stage: the path is the one
-        // request-line part that can be long, so it gets the
-        // frontier; the empty lines and the method token
-        // before it are re-derived per call (both are short,
-        // and secure mode caps the empty lines anyway).
+        reset_request_head(out);
+        let mstart = skip_leading_empty_lines_from(buf, 0, cursor)?;
+        let (method_span, pstart) = request_line_method_from(buf, mstart, mstart, cursor)?;
         *cursor = ParseCursor { offset: pstart as u32, count: 0, scan: pstart as u32, aux: method_span.off, phase: 3 };
         let (method_span, path_span, version_val, pos) = request_line_path_resume(buf, cursor)?;
         out.method = method_span;
@@ -547,20 +920,25 @@ pub(crate) fn scalar_parse_request_resume<const N: usize>(buf: &[u8], out: &mut 
         out.version = version_val;
         out.count = 0;
         *cursor = ParseCursor { offset: pos as u32, count: 0, scan: 0, aux: 0, phase: 0 };
-        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, &mut out.headers, cursor, 0) {
+        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, headers, cursor, 0) {
             Ok((end, count)) => { out.count = count; Ok(end) }
             Err(Error::Incomplete) => { out.count = cursor.count as usize; Err(Error::Incomplete) }
             Err(e) => Err(e),
         };
     }
-    match crate::simd::swar::swar_parse_headers_resume(buf, cursor.offset as usize, &mut out.headers, cursor, cursor.count as usize) {
+    match crate::simd::swar::swar_parse_headers_resume(buf, cursor.offset as usize, headers, cursor, cursor.count as usize) {
         Ok((end, count)) => { out.count = count; Ok(end) }
         Err(Error::Incomplete) => { out.count = cursor.count as usize; Err(Error::Incomplete) }
         Err(e) => Err(e),
     }
 }
-pub(crate) fn scalar_parse_response_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
-    if cursor.count as usize > out.headers.len() || cursor.phase == 3 || cursor.phase > 4 {
+pub(crate) fn scalar_parse_response_resume<H: crate::simd::swar::HeaderSlot>(
+    buf: &[u8],
+    out: &mut ResponseHead,
+    headers: &mut [H],
+    cursor: &mut ParseCursor,
+) -> Result<usize, Error> {
+    if cursor.count as usize > headers.len() || cursor.phase == 3 || cursor.phase > 5 {
         return Err(Error::Invalid);
     }
     if cursor.phase == 4 {
@@ -570,18 +948,26 @@ pub(crate) fn scalar_parse_response_resume<const N: usize>(buf: &[u8], out: &mut
         out.reason = reason_span;
         out.count = 0;
         *cursor = ParseCursor { offset: pos as u32, count: 0, scan: 0, aux: 0, phase: 0 };
-        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, &mut out.headers, cursor, 0) {
+        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, headers, cursor, 0) {
             Ok((end, count)) => { out.count = count; Ok(end) }
             Err(Error::Incomplete) => { out.count = cursor.count as usize; Err(Error::Incomplete) }
             Err(e) => Err(e),
         };
     }
-    if cursor.offset == 0 {
-        if cursor.phase != 0 || cursor.count != 0 || cursor.scan != 0 || cursor.aux != 0 {
-            return Err(Error::Invalid);
+    if cursor.phase == 5 || cursor.offset == 0 {
+        let start = if cursor.phase == 5 {
+            skip_leading_empty_lines_resume(buf, cursor)?
+        } else {
+            if cursor.phase != 0 || cursor.count != 0 || cursor.scan != 0 || cursor.aux != 0 {
+                return Err(Error::Invalid);
+            }
+            reset_response_head(out);
+            skip_leading_empty_lines_from(buf, 0, cursor)?
+        };
+        if start > 0 {
+            *cursor = ParseCursor { offset: 0, count: 0, scan: start as u32, aux: 0, phase: 5 };
         }
-        reset_response(out);
-        let (version_val, code, reason_span, pos) = match response_line_prefix(buf, 0)? {
+        let (version_val, code, reason_span, pos) = match response_line_prefix_after_empty_lines(buf, start)? {
             ResponseLinePrefix::Done(v, c, r, p) => (v, c, r, p),
             ResponseLinePrefix::Reason(v, c, reason_start) => {
                 *cursor = ParseCursor {
@@ -599,13 +985,13 @@ pub(crate) fn scalar_parse_response_resume<const N: usize>(buf: &[u8], out: &mut
         out.reason = reason_span;
         out.count = 0;
         *cursor = ParseCursor { offset: pos as u32, count: 0, scan: 0, aux: 0, phase: 0 };
-        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, &mut out.headers, cursor, 0) {
+        return match crate::simd::swar::swar_parse_headers_resume(buf, pos, headers, cursor, 0) {
             Ok((end, count)) => { out.count = count; Ok(end) }
             Err(Error::Incomplete) => { out.count = cursor.count as usize; Err(Error::Incomplete) }
             Err(e) => Err(e),
         };
     }
-    match crate::simd::swar::swar_parse_headers_resume(buf, cursor.offset as usize, &mut out.headers, cursor, cursor.count as usize) {
+    match crate::simd::swar::swar_parse_headers_resume(buf, cursor.offset as usize, headers, cursor, cursor.count as usize) {
         Ok((end, count)) => { out.count = count; Ok(end) }
         Err(Error::Incomplete) => { out.count = cursor.count as usize; Err(Error::Incomplete) }
         Err(e) => Err(e),
@@ -776,6 +1162,111 @@ fn skip_leading_empty_lines(buf: &[u8], mut pos: usize) -> Result<usize, Error> 
             return Ok(pos);
         }
     }
+}
+
+/// Resumable leading-empty-line skip starting at `pos`. Checkpoints `phase = 5`
+/// whenever at least one empty line has been consumed (`pos > 0`).
+fn skip_leading_empty_lines_from(buf: &[u8], mut pos: usize, cursor: &mut ParseCursor) -> Result<usize, Error> {
+    let total = buf.len();
+    loop {
+        if pos >= total {
+            if pos > 0 {
+                *cursor = ParseCursor { offset: 0, count: 0, scan: pos as u32, aux: 0, phase: 5 };
+            }
+            return Err(Error::Incomplete);
+        }
+        let b = buf[pos];
+        if b == b'\r' {
+            if pos + 1 >= total {
+                if pos > 0 {
+                    *cursor = ParseCursor { offset: 0, count: 0, scan: pos as u32, aux: 0, phase: 5 };
+                }
+                return Err(Error::Incomplete);
+            }
+            if buf[pos + 1] != b'\n' {
+                return Err(Error::Invalid);
+            }
+            pos += 2;
+        } else if b == b'\n' {
+            pos += 1;
+        } else {
+            return Ok(pos);
+        }
+    }
+}
+
+/// Validates and resumes `phase == 5` (leading empty lines).
+fn skip_leading_empty_lines_resume(buf: &[u8], cursor: &mut ParseCursor) -> Result<usize, Error> {
+    let total = buf.len();
+    let scan = cursor.scan as usize;
+    if cursor.count != 0 || cursor.offset != 0 || cursor.aux != 0 || scan == 0 || scan > total || buf[scan - 1] != b'\n' {
+        return Err(Error::Invalid);
+    }
+    skip_leading_empty_lines_from(buf, scan, cursor)
+}
+
+/// Resumable method-token scan starting at `scan` for a method beginning at `mstart`.
+/// Checkpoints `phase = 6` on `Incomplete` once at least one tchar byte is proven.
+fn request_line_method_from(
+    buf: &[u8],
+    mstart: usize,
+    scan: usize,
+    cursor: &mut ParseCursor,
+) -> Result<(Span, usize), Error> {
+    let total = buf.len();
+    if scan == mstart {
+        if mstart >= total {
+            if mstart > 0 {
+                *cursor = ParseCursor { offset: 0, count: 0, scan: mstart as u32, aux: 0, phase: 5 };
+            }
+            return Err(Error::Incomplete);
+        }
+        if let Some((mlen, mws)) = match_known_method(buf, mstart) {
+            return Ok((Span { off: mstart as u32, len: mlen as u32 }, mstart + mws));
+        }
+    }
+    let mut end = scan;
+    while end < total {
+        let b = buf[end];
+        if b == b' ' {
+            break;
+        }
+        if !crate::TOKEN_MAP[b as usize] {
+            return Err(Error::Invalid);
+        }
+        end += 1;
+    }
+    if end >= total {
+        if end > mstart {
+            *cursor = ParseCursor { offset: mstart as u32, count: 0, scan: end as u32, aux: 0, phase: 6 };
+        } else if mstart > 0 {
+            *cursor = ParseCursor { offset: 0, count: 0, scan: mstart as u32, aux: 0, phase: 5 };
+        }
+        return Err(Error::Incomplete);
+    }
+    if end == mstart {
+        return Err(Error::Invalid);
+    }
+    Ok((Span { off: mstart as u32, len: (end - mstart) as u32 }, end + 1))
+}
+
+/// Validates and resumes `phase == 6` (inside request method token).
+fn request_line_method_resume(buf: &[u8], cursor: &mut ParseCursor) -> Result<(Span, usize), Error> {
+    let total = buf.len();
+    let mstart = cursor.offset as usize;
+    let scan = cursor.scan as usize;
+    if cursor.count != 0
+        || cursor.aux != 0
+        || mstart >= total
+        || scan <= mstart
+        || scan > total
+        || (mstart > 0 && buf[mstart - 1] != b'\n')
+        || !crate::TOKEN_MAP[buf[mstart] as usize]
+        || !crate::TOKEN_MAP[buf[scan - 1] as usize]
+    {
+        return Err(Error::Invalid);
+    }
+    request_line_method_from(buf, mstart, scan, cursor)
 }
 
 // Path rule: bytes 33..=126, ASCII-only (RFC 9112 §3.2 /
@@ -1052,7 +1543,28 @@ pub(crate) fn response_line_prefix(buf: &[u8], pos: usize) -> Result<ResponseLin
         }
     }
 
-    let mut pos = skip_leading_empty_lines(buf, pos)?;
+    let pos = skip_leading_empty_lines(buf, pos)?;
+    response_line_prefix_after_empty_lines(buf, pos)
+}
+
+#[inline(always)]
+fn response_line_prefix_after_empty_lines(buf: &[u8], mut pos: usize) -> Result<ResponseLinePrefix, Error> {
+    const H11_200_OK_CR: u128 = u128::from_le_bytes(*b"HTTP/1.1 200 OK\r");
+
+    let total = buf.len();
+    if total.saturating_sub(pos) >= 17 {
+        // SAFETY: pos..pos+17 is in bounds.
+        let p = unsafe { buf.as_ptr().add(pos) };
+        let w16 = unsafe { core::ptr::read_unaligned(p as *const u128) }.to_le();
+        if w16 == H11_200_OK_CR && unsafe { *p.add(16) } == b'\n' {
+            return Ok(ResponseLinePrefix::Done(
+                1,
+                200,
+                Span { off: (pos + 13) as u32, len: 2 },
+                pos + 17,
+            ));
+        }
+    }
     let (version, code, b) = if total - pos >= 13 {
         let version = parse_http_version_ge8(buf, pos)?;
         // SAFETY: pos..pos+13 is in bounds.
@@ -1262,11 +1774,62 @@ fn map_secure_err<S>(err: Error, buf_len: usize, max_head: usize, partial: S) ->
 /// parse_request's own entry-reset state. The work lives in
 /// parse_request_secure_inner below; this wrapper is the
 /// only reset point, so no early return inside can forget it.
+#[inline]
 pub fn parse_request_secure<const N: usize>(buf: &[u8], out: &mut RequestN<N>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
-    let r = parse_request_secure_inner(buf, out, None, config);
-    if r.is_err() { reset_request(out); }
+    let mut head = RequestHead::default();
+    let r = parse_request_secure_raw(buf, &mut head, out.headers.as_mut_ptr(), N, config);
+    if r.is_err() { reset_request(out); } else { out.apply_head(head); }
     r
 }
+
+/// Slice-based variant of [`parse_request_secure`]: writes headers into a
+/// runtime-sized `&mut [Header]` slice and populates `head`.
+/// On any `Err` or `Partial`, `head` is reset to default.
+pub fn parse_request_secure_with_headers(
+    buf: &[u8],
+    head: &mut RequestHead,
+    headers: &mut [Header],
+    config: &SecureConfig,
+) -> Result<SecureStatus, SecureError> {
+    let r = parse_request_secure_raw(buf, head, headers.as_mut_ptr(), headers.len(), config);
+    if !matches!(r, Ok(SecureStatus::Complete(_))) {
+        reset_request_head(head);
+    }
+    r
+}
+
+/// Uninitialized-slice variant of [`parse_request_secure`]: writes headers into
+/// `&mut [MaybeUninit<Header>]` without pre-zeroing and returns
+/// `(status, initialized_headers)`.
+///
+/// On `Partial` or `Err`, `head` is reset to default and an empty slice (on
+/// `Partial`) or `Err` is returned so uninitialized memory is never exposed.
+pub fn parse_request_secure_with_uninit_headers<'h>(
+    buf: &[u8],
+    head: &mut RequestHead,
+    headers: &'h mut [core::mem::MaybeUninit<Header>],
+    config: &SecureConfig,
+) -> Result<(SecureStatus, &'h [Header]), SecureError> {
+    let hptr = headers.as_mut_ptr().cast::<Header>();
+    let hcap = headers.len();
+    match parse_request_secure_raw(buf, head, hptr, hcap, config) {
+        Ok(SecureStatus::Complete(o)) => {
+            assert!(head.count <= hcap);
+            // SAFETY: parser initialized `0..head.count` slots in `headers`.
+            let init = unsafe { core::slice::from_raw_parts(hptr, head.count) };
+            Ok((SecureStatus::Complete(o), init))
+        }
+        Ok(SecureStatus::Partial) => {
+            reset_request_head(head);
+            Ok((SecureStatus::Partial, &[]))
+        }
+        Err(e) => {
+            reset_request_head(head);
+            Err(e)
+        }
+    }
+}
+
 // Shared Complete path for the secure entry points: head-limit
 // guard, strict-CRLF span checks, framing validation, and
 // SecureOutcome construction. One definition, so the resumable
@@ -1282,9 +1845,17 @@ pub fn parse_request_secure<const N: usize>(buf: &[u8], out: &mut RequestN<N>, c
 // validator's own order: method gate, header-count cap, then
 // `framing.finish`. When `framing` is `None` (resumable entry),
 // header terminators are checked via spans and framing is
-// validated via `validate_request_headers`.
+// validated via `validate_preparsed_request_headers`.
 #[inline(always)]
-fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: Option<&FramingState>) -> Result<SecureStatus, SecureError> {
+fn secure_complete(
+    buf: &[u8],
+    head: &RequestHead,
+    headers: &[Header],
+    n: usize,
+    config: &SecureConfig,
+    max_head: usize,
+    framing: Option<&FramingState>,
+) -> Result<SecureStatus, SecureError> {
     if n > max_head { return Err(SecureError::TooLarge); }
     // Strict CRLF is checked via spans, not a byte scan.
     // Syntax already rejects bare CR inside names, values
@@ -1297,11 +1868,11 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, conf
     // allows bare CR inside a value, this check must be
     // revisited, because it would no longer be complete.
     if config.strict_crlf {
-        let moff = out.method.off as usize;
+        let moff = head.method.off as usize;
         if moff > 0 { check_leading_crlf(buf, moff)?; }
         // Request-line terminator: method + SP + path +
         // SP + version(8 bytes) = terminator start.
-        let req_end = moff + out.method.len as usize + 1 + out.path.len as usize + 1 + 8;
+        let req_end = moff + head.method.len as usize + 1 + head.path.len as usize + 1 + 8;
         if req_end + 1 >= n || buf[req_end] != b'\r' || buf[req_end + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
         // Each header terminator: recorded during the parse on
         // the fused path, or walked from the trimmed value end
@@ -1311,7 +1882,7 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, conf
                 if !f.crlf_ok() { return Err(SecureError::BareLineEnding); }
             }
             None => {
-                for h in &out.headers[..out.count] {
+                for h in headers {
                     let mut j = h.value.off as usize + h.value.len as usize;
                     while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
                     if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
@@ -1323,31 +1894,42 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, conf
     }
     let meta = match framing {
         Some(f) => {
-            marbhttp_header_secure::validate_method(buf, out.method, config)?;
-            if out.count > config.max_headers { return Err(SecureError::TooLarge); }
-            f.finish(buf, Some(out.method), Some(out.path), out.version, None)?
+            marbhttp_header_secure::validate_method(buf, head.method, config)?;
+            if head.count > config.max_headers { return Err(SecureError::TooLarge); }
+            f.finish(buf, Some(head.method), Some(head.path), head.version, None)?
         }
-        None => marbhttp_header_secure::validate_preparsed_request_headers(buf, &out.headers[..out.count], config, Some(out.path), out.version, Some(out.method))?,
+        None => marbhttp_header_secure::validate_preparsed_request_headers(buf, headers, config, Some(head.path), head.version, Some(head.method))?,
     };
-    Ok(SecureStatus::Complete(SecureOutcome { consumed: n, method: out.method, path: out.path, version: out.version, header_count: out.count, content_length: meta.content_length, is_chunked: meta.is_chunked, host: meta.host, upgrade: meta.upgrade, h2c_upgrade: meta.h2c_upgrade }))
+    Ok(SecureStatus::Complete(SecureOutcome { consumed: n, method: head.method, path: head.path, version: head.version, header_count: head.count, content_length: meta.content_length, is_chunked: meta.is_chunked, host: meta.host, upgrade: meta.upgrade, h2c_upgrade: meta.h2c_upgrade }))
 }
 #[inline(always)]
-fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: Option<&mut ParseCursor>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
+fn parse_request_secure_raw(
+    buf: &[u8],
+    head: &mut RequestHead,
+    hptr: *mut Header,
+    hcap: usize,
+    config: &SecureConfig,
+) -> Result<SecureStatus, SecureError> {
     let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
-    let err = match cursor {
-        None => {
-            let mut framing = FramingState::new(config);
-            match parse_request_internal_fused(prefix, out, &mut framing) {
-                Ok(n) => return secure_complete(buf, out, n, config, max_head, Some(&framing)),
-                Err(e) => e,
-            }
-        }
-        Some(cursor) => match parse_request_internal_resume(prefix, out, cursor) {
-            Ok(n) => return secure_complete(buf, out, n, config, max_head, None),
-            Err(e) => e,
-        },
-    };
-    map_secure_err(err, buf.len(), max_head, SecureStatus::Partial)
+    let mut framing = FramingState::new(config);
+    match unsafe { parse_request_internal_fused_raw(prefix, head, hptr, hcap, &mut framing) } {
+        Ok(n) => secure_complete(buf, head, &[], n, config, max_head, Some(&framing)),
+        Err(e) => map_secure_err(e, buf.len(), max_head, SecureStatus::Partial),
+    }
+}
+#[inline(always)]
+fn parse_request_secure_resume_inner(
+    buf: &[u8],
+    head: &mut RequestHead,
+    headers: &mut [Header],
+    cursor: &mut ParseCursor,
+    config: &SecureConfig,
+) -> Result<SecureStatus, SecureError> {
+    let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
+    match parse_request_internal_resume_slice(prefix, head, headers, cursor) {
+        Ok(n) => secure_complete(buf, head, &headers[..head.count], n, config, max_head, None),
+        Err(e) => map_secure_err(e, buf.len(), max_head, SecureStatus::Partial),
+    }
 }
 /// Convenience wrapper with the secure defaults, for callers
 /// that do not need to tune the config. The header limit
@@ -1363,8 +1945,31 @@ pub fn parse_request_secure_default<const N: usize>(buf: &[u8], out: &mut Reques
 /// `Partial` leaves `out` and the cursor intact for the next call;
 /// any `Err` resets both.
 pub fn parse_request_secure_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
-    let r = parse_request_secure_inner(buf, out, Some(cursor), config);
-    if r.is_err() { reset_request(out); *cursor = ParseCursor::default(); }
+    let mut head = out.head();
+    let r = parse_request_secure_resume_inner(buf, &mut head, &mut out.headers, cursor, config);
+    if r.is_err() {
+        reset_request(out);
+        *cursor = ParseCursor::default();
+    } else {
+        out.apply_head(head);
+    }
+    r
+}
+/// Slice-based resumable variant of [`parse_request_secure`].
+/// `Partial` leaves `head`, `headers[..head.count]`, and `cursor` intact for
+/// the next call; any `Err` resets `head` and `cursor`.
+pub fn parse_request_secure_resume_with_headers(
+    buf: &[u8],
+    head: &mut RequestHead,
+    headers: &mut [Header],
+    cursor: &mut ParseCursor,
+    config: &SecureConfig,
+) -> Result<SecureStatus, SecureError> {
+    let r = parse_request_secure_resume_inner(buf, head, headers, cursor, config);
+    if r.is_err() {
+        reset_request_head(head);
+        *cursor = ParseCursor::default();
+    }
     r
 }
 /// Resumable form of `parse_request_secure_default`: same contract as
@@ -1390,15 +1995,74 @@ pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut
 /// `CONNECT` requests also carry no message body per RFC 9112 §6.3, which
 /// cannot be inferred from the response head alone and remains the caller's
 /// responsibility.
+#[inline]
 pub fn parse_response_secure<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
-    let r = parse_response_secure_inner(buf, out, None, config);
-    if r.is_err() { reset_response(out); }
+    let mut head = ResponseHead::default();
+    let r = parse_response_secure_raw(buf, &mut head, out.headers.as_mut_ptr(), N, config);
+    if r.is_err() { reset_response(out); } else { out.apply_head(head); }
     r
 }
+
+/// Slice-based variant of [`parse_response_secure`]: writes headers into a
+/// runtime-sized `&mut [Header]` slice and populates `head`.
+/// On any `Err` or `Partial`, `head` is reset to default.
+pub fn parse_response_secure_with_headers(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    headers: &mut [Header],
+    config: &SecureConfig,
+) -> Result<SecureResponseStatus, SecureError> {
+    let r = parse_response_secure_raw(buf, head, headers.as_mut_ptr(), headers.len(), config);
+    if !matches!(r, Ok(SecureResponseStatus::Complete(_))) {
+        reset_response_head(head);
+    }
+    r
+}
+
+/// Uninitialized-slice variant of [`parse_response_secure`]: writes headers into
+/// `&mut [MaybeUninit<Header>]` without pre-zeroing and returns
+/// `(status, initialized_headers)`.
+///
+/// On `Partial` or `Err`, `head` is reset to default and an empty slice (on
+/// `Partial`) or `Err` is returned so uninitialized memory is never exposed.
+pub fn parse_response_secure_with_uninit_headers<'h>(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    headers: &'h mut [core::mem::MaybeUninit<Header>],
+    config: &SecureConfig,
+) -> Result<(SecureResponseStatus, &'h [Header]), SecureError> {
+    let hptr = headers.as_mut_ptr().cast::<Header>();
+    let hcap = headers.len();
+    match parse_response_secure_raw(buf, head, hptr, hcap, config) {
+        Ok(SecureResponseStatus::Complete(o)) => {
+            assert!(head.count <= hcap);
+            // SAFETY: parser initialized `0..head.count` slots in `headers`.
+            let init = unsafe { core::slice::from_raw_parts(hptr, head.count) };
+            Ok((SecureResponseStatus::Complete(o), init))
+        }
+        Ok(SecureResponseStatus::Partial) => {
+            reset_response_head(head);
+            Ok((SecureResponseStatus::Partial, &[]))
+        }
+        Err(e) => {
+            reset_response_head(head);
+            Err(e)
+        }
+    }
+}
+
 #[inline(always)]
-fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: Option<&FramingState>) -> Result<SecureResponseStatus, SecureError> {
+fn secure_complete_response(
+    buf: &[u8],
+    head: &ResponseHead,
+    headers: &[Header],
+    n: usize,
+    config: &SecureConfig,
+    max_head: usize,
+    framing: Option<&FramingState>,
+) -> Result<SecureResponseStatus, SecureError> {
     if n > max_head { return Err(SecureError::TooLarge); }
-    if out.count > config.max_headers { return Err(SecureError::TooLarge); }
+    if head.count > config.max_headers { return Err(SecureError::TooLarge); }
     if config.strict_crlf {
         if buf[0] == b'\r' || buf[0] == b'\n' {
             check_leading_crlf(buf, n)?;
@@ -1406,7 +2070,7 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
         // Status-line terminator: `parse_response_line` always places
         // `reason.off + reason.len` at the exact byte index of the `\r` or `\n`
         // ending the status line (whether a reason phrase or space is present).
-        let status_eol = out.reason.off as usize + out.reason.len as usize;
+        let status_eol = head.reason.off as usize + head.reason.len as usize;
         if status_eol + 1 >= n || buf[status_eol] != b'\r' || buf[status_eol + 1] != b'\n' {
             return Err(SecureError::BareLineEnding);
         }
@@ -1417,7 +2081,7 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
                 if !f.crlf_ok() { return Err(SecureError::BareLineEnding); }
             }
             None => {
-                for h in &out.headers[..out.count] {
+                for h in headers {
                     let mut j = h.value.off as usize + h.value.len as usize;
                     while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
                     if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' {
@@ -1432,21 +2096,21 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
         }
     }
     let meta = match framing {
-        Some(f) => f.finish(buf, None, None, out.version, Some(out.code))?,
+        Some(f) => f.finish(buf, None, None, head.version, Some(head.code))?,
         None => marbhttp_header_secure::validate_preparsed_response_headers(
             buf,
-            &out.headers[..out.count],
+            headers,
             config,
-            out.version,
-            Some(out.code),
+            head.version,
+            Some(head.code),
         )?,
     };
     Ok(SecureResponseStatus::Complete(SecureResponseOutcome {
         consumed: n,
-        version: out.version,
-        code: out.code,
-        reason: out.reason,
-        header_count: out.count,
+        version: head.version,
+        code: head.code,
+        reason: head.reason,
+        header_count: head.count,
         content_length: meta.content_length,
         is_chunked: meta.is_chunked,
         upgrade: meta.upgrade,
@@ -1454,22 +2118,33 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
     }))
 }
 #[inline(always)]
-fn parse_response_secure_inner<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: Option<&mut ParseCursor>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+fn parse_response_secure_raw(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    hptr: *mut Header,
+    hcap: usize,
+    config: &SecureConfig,
+) -> Result<SecureResponseStatus, SecureError> {
     let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
-    let err = match cursor {
-        None => {
-            let mut framing = FramingState::new_response(config);
-            match parse_response_internal_fused(prefix, out, &mut framing) {
-                Ok(n) => return secure_complete_response(buf, out, n, config, max_head, Some(&framing)),
-                Err(e) => e,
-            }
-        }
-        Some(cursor) => match parse_response_internal_resume(prefix, out, cursor) {
-            Ok(n) => return secure_complete_response(buf, out, n, config, max_head, None),
-            Err(e) => e,
-        },
-    };
-    map_secure_err(err, buf.len(), max_head, SecureResponseStatus::Partial)
+    let mut framing = FramingState::new_response(config);
+    match unsafe { parse_response_internal_fused_raw(prefix, head, hptr, hcap, &mut framing) } {
+        Ok(n) => secure_complete_response(buf, head, &[], n, config, max_head, Some(&framing)),
+        Err(e) => map_secure_err(e, buf.len(), max_head, SecureResponseStatus::Partial),
+    }
+}
+#[inline(always)]
+fn parse_response_secure_resume_inner(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    headers: &mut [Header],
+    cursor: &mut ParseCursor,
+    config: &SecureConfig,
+) -> Result<SecureResponseStatus, SecureError> {
+    let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
+    match parse_response_internal_resume_slice(prefix, head, headers, cursor) {
+        Ok(n) => secure_complete_response(buf, head, &headers[..head.count], n, config, max_head, None),
+        Err(e) => map_secure_err(e, buf.len(), max_head, SecureResponseStatus::Partial),
+    }
 }
 /// Convenience wrapper with the secure defaults for HTTP/1.x response heads.
 /// The header limit scales with the response's capacity: `ResponseN<128>`
@@ -1483,9 +2158,29 @@ pub fn parse_response_secure_default<const N: usize>(buf: &[u8], out: &mut Respo
 /// `Partial` leaves `out` and the cursor intact for the next call; any `Err`
 /// resets both.
 pub fn parse_response_secure_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
-    let r = parse_response_secure_inner(buf, out, Some(cursor), config);
+    let mut head = out.head();
+    let r = parse_response_secure_resume_inner(buf, &mut head, &mut out.headers, cursor, config);
     if r.is_err() {
         reset_response(out);
+        *cursor = ParseCursor::default();
+    } else {
+        out.apply_head(head);
+    }
+    r
+}
+/// Slice-based resumable variant of [`parse_response_secure`].
+/// `Partial` leaves `head`, `headers[..head.count]`, and `cursor` intact for
+/// the next call; any `Err` resets `head` and `cursor`.
+pub fn parse_response_secure_resume_with_headers(
+    buf: &[u8],
+    head: &mut ResponseHead,
+    headers: &mut [Header],
+    cursor: &mut ParseCursor,
+    config: &SecureConfig,
+) -> Result<SecureResponseStatus, SecureError> {
+    let r = parse_response_secure_resume_inner(buf, head, headers, cursor, config);
+    if r.is_err() {
+        reset_response_head(head);
         *cursor = ParseCursor::default();
     }
     r
@@ -1987,10 +2682,78 @@ mod test_support {
         b.extend_from_slice(suffix);
         b
     }
+    pub(super) fn scalar_req<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { scalar_parse_request(buf, &mut head, out.headers.as_mut_ptr(), N) };
+        out.apply_head(head);
+        res
+    }
+    pub(super) fn scalar_req_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { scalar_parse_request_fused(buf, &mut head, out.headers.as_mut_ptr(), N, accum) };
+        out.apply_head(head);
+        res
+    }
+    pub(super) fn scalar_resp<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { scalar_parse_response(buf, &mut head, out.headers.as_mut_ptr(), N) };
+        out.apply_head(head);
+        res
+    }
+    pub(super) fn scalar_resp_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { scalar_parse_response_fused(buf, &mut head, out.headers.as_mut_ptr(), N, accum) };
+        out.apply_head(head);
+        res
+    }
+    pub(super) unsafe fn call_req_tier<const N: usize>(
+        buf: &[u8],
+        out: &mut RequestN<N>,
+        f: unsafe fn(&[u8], &mut RequestHead, *mut Header, usize) -> Result<usize, Error>,
+    ) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { f(buf, &mut head, out.headers.as_mut_ptr(), N) };
+        out.apply_head(head);
+        res
+    }
+    pub(super) type ReqFusedTierFn = unsafe fn(&[u8], &mut RequestHead, *mut Header, usize, &mut FramingState) -> Result<usize, Error>;
+    pub(super) type RespFusedTierFn = unsafe fn(&[u8], &mut ResponseHead, *mut Header, usize, &mut FramingState) -> Result<usize, Error>;
+    pub(super) unsafe fn call_req_tier_fused<const N: usize>(
+        buf: &[u8],
+        out: &mut RequestN<N>,
+        accum: &mut FramingState,
+        f: ReqFusedTierFn,
+    ) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { f(buf, &mut head, out.headers.as_mut_ptr(), N, accum) };
+        out.apply_head(head);
+        res
+    }
+    pub(super) unsafe fn call_resp_tier<const N: usize>(
+        buf: &[u8],
+        out: &mut ResponseN<N>,
+        f: unsafe fn(&[u8], &mut ResponseHead, *mut Header, usize) -> Result<usize, Error>,
+    ) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { f(buf, &mut head, out.headers.as_mut_ptr(), N) };
+        out.apply_head(head);
+        res
+    }
+    pub(super) unsafe fn call_resp_tier_fused<const N: usize>(
+        buf: &[u8],
+        out: &mut ResponseN<N>,
+        accum: &mut FramingState,
+        f: RespFusedTierFn,
+    ) -> Result<usize, Error> {
+        let mut head = out.head();
+        let res = unsafe { f(buf, &mut head, out.headers.as_mut_ptr(), N, accum) };
+        out.apply_head(head);
+        res
+    }
     pub(super) fn assert_all_req_tiers(buf: &[u8], raw_cap: bool) -> (Result<usize, Error>, Request) {
         let fix = |r| if raw_cap { r } else { norm_err(r) };
         let mut s = Request::default();
-        let sr = fix(scalar_parse_request(buf, &mut s));
+        let sr = fix(scalar_req(buf, &mut s));
         if !raw_cap {
             let mut d = Request::default();
             let dr = parse_request(buf, &mut d);
@@ -2001,13 +2764,13 @@ mod test_support {
         {
             if has_sse42() {
                 let mut o = Request::default();
-                let r = fix(unsafe { crate::simd::x86::parse_request_sse42(buf, &mut o) });
+                let r = fix(unsafe { call_req_tier(buf, &mut o, crate::simd::x86::parse_request_sse42) });
                 assert_eq!(r, sr, "sse42 vs swar req len={}", buf.len());
                 if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
             }
             if has_avx2() {
                 let mut o = Request::default();
-                let r = fix(unsafe { crate::simd::x86::parse_request_avx2(buf, &mut o) });
+                let r = fix(unsafe { call_req_tier(buf, &mut o, crate::simd::x86::parse_request_avx2) });
                 assert_eq!(r, sr, "avx2 vs swar req len={}", buf.len());
                 if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
             }
@@ -2016,9 +2779,9 @@ mod test_support {
         if has_avx512() {
             let mut o = Request::default();
             let r = fix(if buf.len() >= 32 && buf.len() < 64 {
-                unsafe { crate::simd::x86::parse_request_tight_small(buf, &mut o) }
+                unsafe { call_req_tier(buf, &mut o, crate::simd::x86::parse_request_tight_small) }
             } else {
-                unsafe { crate::simd::x86::parse_request_tight(buf, &mut o) }
+                unsafe { call_req_tier(buf, &mut o, crate::simd::x86::parse_request_tight) }
             });
             assert_eq!(r, sr, "avx512 vs swar req len={}", buf.len());
             if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
@@ -2026,15 +2789,58 @@ mod test_support {
         #[cfg(target_arch = "aarch64")]
         {
             let mut o = Request::default();
-            let r = fix(unsafe { crate::simd::swar::parse_request_neon(buf, &mut o) });
+            let r = fix(unsafe { call_req_tier(buf, &mut o, crate::simd::swar::parse_request_neon) });
             assert_eq!(r, sr, "neon vs swar req len={}", buf.len());
             if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
         }
         (sr, s)
     }
+    pub(super) fn assert_all_req_tiers_fused(buf: &[u8], cfg: &SecureConfig) {
+        let mut s_out = Request::default();
+        let mut s_fs = FramingState::new(cfg);
+        let s_res = scalar_req_fused(buf, &mut s_out, &mut s_fs);
+        let s_fin = s_res.map(|n| (n, s_fs.crlf_ok(), s_fs.finish(buf, Some(s_out.method), Some(s_out.path), s_out.version, None)));
+        let check = |label: &str, r: Result<usize, Error>, o: Request, fs: FramingState| {
+            let fin = r.map(|n| (n, fs.crlf_ok(), fs.finish(buf, Some(o.method), Some(o.path), o.version, None)));
+            assert_eq!(fin, s_fin, "{label} vs scalar fused req on len={}", buf.len());
+            assert_eq!(o, s_out);
+        };
+        let (mut d_out, mut d_fs) = (Request::default(), FramingState::new(cfg));
+        let d_res = parse_request_internal_fused(buf, &mut d_out, &mut d_fs);
+        check("dispatch", d_res, d_out, d_fs);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if has_sse42() {
+                let (mut o, mut fs) = (Request::default(), FramingState::new(cfg));
+                let r = unsafe { call_req_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_request_sse42_fused) };
+                check("sse42", r, o, fs);
+            }
+            if has_avx2() {
+                let (mut o, mut fs) = (Request::default(), FramingState::new(cfg));
+                let r = unsafe { call_req_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_request_avx2_fused) };
+                check("avx2", r, o, fs);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            let (mut o, mut fs) = (Request::default(), FramingState::new(cfg));
+            let r = if buf.len() >= 32 && buf.len() < 64 {
+                unsafe { call_req_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_request_tight_small_fused) }
+            } else {
+                unsafe { call_req_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_request_tight_fused) }
+            };
+            check("avx512", r, o, fs);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (mut o, mut fs) = (Request::default(), FramingState::new(cfg));
+            let r = unsafe { call_req_tier_fused(buf, &mut o, &mut fs, crate::simd::swar::parse_request_neon_fused) };
+            check("neon", r, o, fs);
+        }
+    }
     pub(super) fn assert_all_resp_tiers(buf: &[u8]) -> (Result<usize, Error>, Response) {
         let mut s = Response::default();
-        let sr = scalar_parse_response(buf, &mut s);
+        let sr = scalar_resp(buf, &mut s);
         let mut d = Response::default();
         let dr = parse_response(buf, &mut d);
         assert_eq!(dr, sr, "dispatch vs swar resp len={}", buf.len());
@@ -2043,13 +2849,13 @@ mod test_support {
         {
             if has_sse42() {
                 let mut o = Response::default();
-                let r = unsafe { crate::simd::x86::parse_response_sse42(buf, &mut o) };
+                let r = unsafe { call_resp_tier(buf, &mut o, crate::simd::x86::parse_response_sse42) };
                 assert_eq!(r, sr, "sse42 vs swar resp len={}", buf.len());
                 if sr.is_ok() { assert_eq!(o, s); }
             }
             if has_avx2() {
                 let mut o = Response::default();
-                let r = unsafe { crate::simd::x86::parse_response_avx2(buf, &mut o) };
+                let r = unsafe { call_resp_tier(buf, &mut o, crate::simd::x86::parse_response_avx2) };
                 assert_eq!(r, sr, "avx2 vs swar resp len={}", buf.len());
                 if sr.is_ok() { assert_eq!(o, s); }
             }
@@ -2058,9 +2864,9 @@ mod test_support {
         if has_avx512() {
             let mut o = Response::default();
             let r = if buf.len() >= 32 && buf.len() < 64 {
-                unsafe { crate::simd::x86::parse_response_tight_small(buf, &mut o) }
+                unsafe { call_resp_tier(buf, &mut o, crate::simd::x86::parse_response_tight_small) }
             } else {
-                unsafe { crate::simd::x86::parse_response_tight(buf, &mut o) }
+                unsafe { call_resp_tier(buf, &mut o, crate::simd::x86::parse_response_tight) }
             };
             assert_eq!(r, sr, "avx512 vs swar resp len={}", buf.len());
             if sr.is_ok() { assert_eq!(o, s); }
@@ -2070,7 +2876,7 @@ mod test_support {
     pub(super) fn assert_all_resp_tiers_fused(buf: &[u8], cfg: &SecureConfig) {
         let mut s_out = Response::default();
         let mut s_fs = FramingState::new_response(cfg);
-        let s_res = scalar_parse_response_fused(buf, &mut s_out, &mut s_fs);
+        let s_res = scalar_resp_fused(buf, &mut s_out, &mut s_fs);
         let s_fin = s_res.map(|n| (n, s_fs.crlf_ok(), s_fs.finish(buf, None, None, s_out.version, Some(s_out.code))));
         let check = |label: &str, r: Result<usize, Error>, o: Response, fs: FramingState| {
             let fin = r.map(|n| (n, fs.crlf_ok(), fs.finish(buf, None, None, o.version, Some(o.code))));
@@ -2084,12 +2890,12 @@ mod test_support {
         {
             if has_sse42() {
                 let (mut o, mut fs) = (Response::default(), FramingState::new_response(cfg));
-                let r = unsafe { crate::simd::x86::parse_response_sse42_fused(buf, &mut o, &mut fs) };
+                let r = unsafe { call_resp_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_response_sse42_fused) };
                 check("sse42", r, o, fs);
             }
             if has_avx2() {
                 let (mut o, mut fs) = (Response::default(), FramingState::new_response(cfg));
-                let r = unsafe { crate::simd::x86::parse_response_avx2_fused(buf, &mut o, &mut fs) };
+                let r = unsafe { call_resp_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_response_avx2_fused) };
                 check("avx2", r, o, fs);
             }
         }
@@ -2097,9 +2903,9 @@ mod test_support {
         if has_avx512() {
             let (mut o, mut fs) = (Response::default(), FramingState::new_response(cfg));
             let r = if buf.len() >= 32 && buf.len() < 64 {
-                unsafe { crate::simd::x86::parse_response_tight_small_fused(buf, &mut o, &mut fs) }
+                unsafe { call_resp_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_response_tight_small_fused) }
             } else {
-                unsafe { crate::simd::x86::parse_response_tight_fused(buf, &mut o, &mut fs) }
+                unsafe { call_resp_tier_fused(buf, &mut o, &mut fs, crate::simd::x86::parse_response_tight_fused) }
             };
             check("avx512", r, o, fs);
         }
@@ -2121,7 +2927,7 @@ mod span_secure_tests {
         ];
         for c in cases {
             let mut t = Request::default(); let tn = parse_request(c, &mut t).unwrap();
-            let mut s = Request::default(); let sn = scalar_parse_request(c, &mut s).unwrap();
+            let mut s = Request::default(); let sn = test_support::scalar_req(c, &mut s).unwrap();
             assert_eq!(tn, sn, "consumed {:?}", c);
             assert_eq!(t.method, s.method); assert_eq!(t.path, s.path); assert_eq!(t.version, s.version); assert_eq!(t.count, s.count);
             for i in 0..t.count { assert_eq!(t.headers[i], s.headers[i], "header {} in {:?}", i, c); }
@@ -2161,7 +2967,7 @@ mod span_secure_tests {
         for m in [&b"DELEXY / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"CONNXXX / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"OPTIxxx / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"TRACx / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"PATCx / HTTP/1.1\r\nHost: a\r\n\r\n"[..]] {
             let mut out = Request::default();
             assert!(parse_request(m, &mut out).is_ok(), "{:?}", m);
-            assert!(scalar_parse_request(m, &mut out).is_ok());
+            assert!(test_support::scalar_req(m, &mut out).is_ok());
             assert_eq!(sec_err(m), SecureError::UnknownMethod, "{:?}", m);
         }
         // Fast-path fallbacks: a known prefix with a bad tail
@@ -2170,7 +2976,7 @@ mod span_secure_tests {
         for m in [&b"POSTAL / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"DELETEX / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"GETX / HTTP/1.1\r\nHost: a\r\n\r\n"[..]] {
             let mut out = Request::default();
             assert!(parse_request(m, &mut out).is_ok(), "{:?}", m);
-            assert!(scalar_parse_request(m, &mut out).is_ok());
+            assert!(test_support::scalar_req(m, &mut out).is_ok());
             assert_eq!(sec_err(m), SecureError::UnknownMethod, "{:?}", m);
         }
         // Truncated known prefixes are Incomplete, never a
@@ -2179,7 +2985,7 @@ mod span_secure_tests {
         for m in [&b"DELE"[..], &b"POST"[..], &b"GET"[..], &b"CONNEC"[..]] {
             let mut out = Request::default();
             assert_eq!(parse_request(m, &mut out), Err(Error::Incomplete), "{:?}", m);
-            assert_eq!(scalar_parse_request(m, &mut out), Err(Error::Incomplete));
+            assert_eq!(test_support::scalar_req(m, &mut out), Err(Error::Incomplete));
         }
         for p in [&b"GET /a\r\nX: HTTP/1.1\r\n\r\n"[..], &b"GET /a\x00b HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"GET /a\tb HTTP/1.1\r\nHost: a\r\n\r\n"[..]] {
             let mut out = Request::default();
@@ -2197,7 +3003,7 @@ mod span_secure_tests {
         assert!(buf.len() >= 64, "len {}", buf.len());
         let mut out = Request::default();
         assert_eq!(parse_request(buf, &mut out), Err(Error::Invalid));
-        assert_eq!(scalar_parse_request(buf, &mut out), Err(Error::Invalid));
+        assert_eq!(test_support::scalar_req(buf, &mut out), Err(Error::Invalid));
         // Truncated name with no colon and no line end stays
         // Incomplete, not Invalid, in both paths.
         let trunc = b"GET / HTTP/1.1\r\nHost: a.example\r\nBad";
@@ -2420,7 +3226,7 @@ mod span_secure_tests {
 mod secure_and_tier_tests {
     use super::*;
     use super::test_support::{sec, sec_err};
-    fn both(buf: &[u8]) -> (Result<usize, Error>, Result<usize, Error>) { let mut a = Request::default(); let ra = parse_request(buf, &mut a); let mut b = Request::default(); let rb = scalar_parse_request(buf, &mut b); (ra, rb) }
+    fn both(buf: &[u8]) -> (Result<usize, Error>, Result<usize, Error>) { let mut a = Request::default(); let ra = parse_request(buf, &mut a); let mut b = Request::default(); let rb = test_support::scalar_req(buf, &mut b); (ra, rb) }
     fn verdicts_match(buf: &[u8]) { let (a, b) = both(buf); assert_eq!(a, b, "AVX vs scalar verdict for {:?}", buf); }
     #[test]
     fn connect_requires_port_and_host_equality() {
@@ -2492,8 +3298,8 @@ mod secure_and_tier_tests {
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nHost: a\r\nBad\x00: v\r\n\r\n", &mut out), Err(Error::Invalid));
         assert_eq!(out.count, 0); assert_eq!(out.method.len, 0); assert_eq!(out.path.len, 0); assert_eq!(out.version, 0);
         // Scalar path, same contract.
-        assert!(scalar_parse_request(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", &mut out).is_ok()); assert_eq!(out.count, 1);
-        assert_eq!(scalar_parse_request(b"GET / HTTP/1.1\r\nHost: a\r\nBad\x00: v\r\n\r\n", &mut out), Err(Error::Invalid));
+        assert!(test_support::scalar_req(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", &mut out).is_ok()); assert_eq!(out.count, 1);
+        assert_eq!(test_support::scalar_req(b"GET / HTTP/1.1\r\nHost: a\r\nBad\x00: v\r\n\r\n", &mut out), Err(Error::Invalid));
         assert_eq!(out.count, 0); assert_eq!(out.method.len, 0); assert_eq!(out.path.len, 0);
     }
     #[test]
@@ -2553,7 +3359,7 @@ mod secure_and_tier_tests {
         // scalar (direct) give Invalid, not a cap signal, on
         // the full buffer, because line 3 fails first.
         let mut out = Request::default(); assert_eq!(parse_request(&full, &mut out), Err(Error::Invalid));
-        assert_eq!(scalar_parse_request(&full, &mut out), Err(Error::Invalid));
+        assert_eq!(test_support::scalar_req(&full, &mut out), Err(Error::Invalid));
     }
     #[test]
     fn cap_signal_comes_from_parser_not_recount() {
@@ -2561,7 +3367,7 @@ mod secure_and_tier_tests {
         // internal cap signal), secure TooLarge, on both paths.
         let mut buf49 = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec(); for i in 0..48 { buf49.extend_from_slice(format!("X{i}: v\r\n").as_bytes()); } buf49.extend_from_slice(b"\r\n");
         let mut out = Request::default(); assert_eq!(parse_request(&buf49, &mut out), Err(Error::Invalid));
-        assert_eq!(scalar_parse_request(&buf49, &mut out), Err(Error::TooManyHeaders), "internal signal must survive scalar path");
+        assert_eq!(test_support::scalar_req(&buf49, &mut out), Err(Error::TooManyHeaders), "internal signal must survive scalar path");
         assert_eq!(sec_err(&buf49), SecureError::TooLarge);
         // A 49th line that is itself truncated still hits the
         // cap at line start: Partial -> TooLarge is allowed
@@ -2639,7 +3445,7 @@ mod secure_and_tier_tests {
         ];
         for buf in &cases {
             let mut a = Request::default(); let ra = parse_request(buf, &mut a);
-            let mut b = Request::default(); let rb = scalar_parse_request(buf, &mut b);
+            let mut b = Request::default(); let rb = test_support::scalar_req(buf, &mut b);
             assert_eq!(ra, rb, "verdict differs on {:?}", buf);
             assert_eq!(a.count, b.count, "count differs on {:?}", buf);
             assert_eq!(a.method, b.method); assert_eq!(a.path, b.path); assert_eq!(a.version, b.version);
@@ -2706,57 +3512,10 @@ mod secure_and_tier_tests {
             b"GET / HTTP/1.1\r\nHost: a\r\nX: v".to_vec(),
         ];
         for buf in &corpus {
-            let mut a = Request::default(); let ra = scalar_parse_request(buf, &mut a);
-            let mut b = Request::default(); let rb = unsafe { crate::simd::swar::parse_request_neon(buf, &mut b) };
+            let mut a = Request::default(); let ra = test_support::scalar_req(buf, &mut a);
+            let mut b = Request::default(); let rb = unsafe { test_support::call_req_tier(buf, &mut b, crate::simd::swar::parse_request_neon) };
             assert_eq!(ra, rb, "NEON vs SWAR on {:?}", buf);
             if ra.is_ok() { assert_eq!(a.count, b.count); for i in 0..a.count { assert_eq!(a.headers[i], b.headers[i]); } }
-        }
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[test]
-    fn path_bench_env_gated() {
-        // Forcing dispatch for bench: bench bins cannot call
-        // pub(crate) tier functions, so this test is the
-        // forcing mechanism. It does nothing unless
-        // MARB_PATH_BENCH is set, so `cargo test` stays
-        // quick by default. Run with:
-        // MARB_PATH_BENCH=1 cargo test --release --lib
-        // path_bench_env_gated -- --nocapture
-        if std::env::var("MARB_PATH_BENCH").is_err() { return; }
-        use std::time::Instant;
-        fn exact_req(total: usize, nheaders: usize) -> Vec<u8> {
-            let mut v = b"GET /cookies HTTP/1.1\r\nHost: a.example\r\n".to_vec();
-            for i in 0..nheaders.saturating_sub(1) { v.extend_from_slice(format!("X-H{:02}: v\r\n", i).as_bytes()); }
-            let overhead = 8 + 2 + 2;
-            let pad = total.saturating_sub(v.len() + overhead);
-            v.extend_from_slice(b"X-Last: ");
-            v.extend_from_slice(&vec![b'a'; pad]);
-            v.extend_from_slice(b"\r\n\r\n");
-            assert_eq!(v.len(), total);
-            v
-        }
-        let buf430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.17 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
-        let r684 = exact_req(684, 16);
-        let r3976 = exact_req(3976, 10);
-        for (name, buf, iters) in [("430", buf430, 1_000_000usize), ("684", &r684[..], 1_000_000), ("3976", &r3976[..], 200_000)] {
-            let mut tiers: Vec<(&str, u8)> = vec![("dispatched", 0), ("swar", 1)];
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if has_avx2() { tiers.push(("avx2", 2)); }
-                if has_sse42() { tiers.push(("sse42", 3)); }
-            }
-            for (tname, t) in tiers {
-                let mut out = Request::default();
-                for _ in 0..10_000 {
-                    let _ = match t { 0 => parse_request(buf, &mut out), 1 => scalar_parse_request(buf, &mut out), 2 => unsafe { crate::simd::x86::parse_request_avx2(buf, &mut out) }, 3 => unsafe { crate::simd::x86::parse_request_sse42(buf, &mut out) }, _ => unreachable!() };
-                }
-                let mut sum = 0usize; let s = Instant::now();
-                for _ in 0..iters {
-                    let n = match t { 0 => parse_request(buf, &mut out), 1 => scalar_parse_request(buf, &mut out), 2 => unsafe { crate::simd::x86::parse_request_avx2(buf, &mut out) }, 3 => unsafe { crate::simd::x86::parse_request_sse42(buf, &mut out) }, _ => unreachable!() };
-                    sum += match n { Ok(n) => n + out.count, _ => 0 };
-                }
-                eprintln!("PATHBENCH {} {} {:.1}ns sum={}", name, tname, s.elapsed().as_secs_f64() / iters as f64 * 1e9, sum);
-            }
         }
     }
     #[test]
@@ -2940,7 +3699,7 @@ mod span_boundary_tests {
             let mut s = Request::default();
             assert!(matches!(parse_request_secure_default(p, &mut s), Ok(SecureStatus::Partial)), "secure prefix {l}");
             let mut w = Request::default();
-            assert_eq!(scalar_parse_request(p, &mut w), Err(Error::Incomplete), "scalar prefix {l}");
+            assert_eq!(test_support::scalar_req(p, &mut w), Err(Error::Incomplete), "scalar prefix {l}");
         }
         let mut out = Request::default();
         assert_eq!(parse_request(&full, &mut out).unwrap(), full.len());
@@ -3079,14 +3838,349 @@ mod resume_tests {
     }
     #[test]
     fn secure_resume_matches_single_shot() {
-        fn sec_single(buf: &[u8]) -> Result<SecureStatus, SecureError> { let mut out = Request::default(); parse_request_secure(buf, &mut out, &SecureConfig::default()) }
-        let cases: Vec<Vec<u8>> = vec![b"GET /index HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(), b"POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100\r\n\r\n".to_vec(), hdr40()];
-        for full in cases {
-            let mut out = Request::default(); let mut cur = ParseCursor::default(); let mut n = 0usize; let mut r: Result<SecureStatus, SecureError> = Ok(SecureStatus::Partial);
-            while n < full.len() { n = (n + 64).min(full.len()); r = parse_request_secure_resume(&full[..n], &mut out, &mut cur, &SecureConfig::default()); if n < full.len() { assert_eq!(r, Ok(SecureStatus::Partial), "prefix {}", n); } }
-            assert_eq!(r, sec_single(&full));
+        let cfg = SecureConfig::default();
+        let valid_cases: Vec<Vec<u8>> = vec![
+            b"GET /index HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
+            b"POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100\r\n\r\n".to_vec(),
+            b"POST /chunk HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+            b"\r\nGET /lead HTTP/1.1\r\nHost: example.com\r\nX-Space:   val   \r\n\r\n".to_vec(),
+            hdr40(),
+            big_like(),
+        ];
+        let mut rng = 0xfeed_face_cafe_beefu64;
+        for full in &valid_cases {
+            let mut single_out = Request::default();
+            let single_st = parse_request_secure(full, &mut single_out, &cfg).unwrap();
+
+            // 1. Byte-by-byte trickle for parse_request_secure_resume.
+            let mut out = Request::default();
+            let mut cur = ParseCursor::default();
+            let mut got = None;
+            for i in 0..=full.len() {
+                match parse_request_secure_resume(&full[..i], &mut out, &mut cur, &cfg) {
+                    Ok(SecureStatus::Complete(o)) => {
+                        assert_eq!(cur, ParseCursor::default());
+                        got = Some(SecureStatus::Complete(o));
+                        break;
+                    }
+                    Ok(SecureStatus::Partial) => assert!(i < full.len()),
+                    Err(e) => panic!("secure trickle err {:?} at {} of {}", e, i, full.len()),
+                }
+            }
+            assert_eq!(got, Some(single_st));
+            same_request(&out, &single_out);
+
+            // 2. Byte-by-byte trickle for parse_request_secure_default_resume.
+            let mut def_out = Request::default();
+            let mut def_cur = ParseCursor::default();
+            let mut def_got = None;
+            for i in 0..=full.len() {
+                match parse_request_secure_default_resume(&full[..i], &mut def_out, &mut def_cur) {
+                    Ok(SecureStatus::Complete(o)) => {
+                        assert_eq!(def_cur, ParseCursor::default());
+                        def_got = Some(SecureStatus::Complete(o));
+                        break;
+                    }
+                    Ok(SecureStatus::Partial) => assert!(i < full.len()),
+                    Err(e) => panic!("default trickle err {:?} at {} of {}", e, i, full.len()),
+                }
+            }
+            assert_eq!(def_got, Some(single_st));
+            same_request(&def_out, &single_out);
+
+            // 3. Deterministic pseudo-random splits for parse_request_secure_resume.
+            for _ in 0..6 {
+                let mut r_out = Request::default();
+                let mut r_cur = ParseCursor::default();
+                let mut pos = 0usize;
+                let mut r_got = None;
+                while pos < full.len() {
+                    let step = 1 + (lcg(&mut rng) as usize % 29);
+                    pos = (pos + step).min(full.len());
+                    match parse_request_secure_resume(&full[..pos], &mut r_out, &mut r_cur, &cfg) {
+                        Ok(SecureStatus::Complete(o)) => {
+                            assert_eq!(r_cur, ParseCursor::default());
+                            r_got = Some(SecureStatus::Complete(o));
+                            break;
+                        }
+                        Ok(SecureStatus::Partial) => {}
+                        Err(e) => panic!("random split err {:?} at {}", e, pos),
+                    }
+                }
+                assert_eq!(r_got, Some(single_st));
+                same_request(&r_out, &single_out);
+            }
+        }
+
+        // Smuggling and security policy errors under byte-by-byte trickle must match single-shot and reset state.
+        let strict_cfg = SecureConfig::new().with_strict_crlf(true);
+        let lim_hdr_cfg = SecureConfig { max_headers: 2, ..Default::default() };
+        let err_cases: &[(&[u8], &SecureConfig, SecureError)] = &[
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+                &cfg,
+                SecureError::ContentLengthAndTransferEncoding,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+                &cfg,
+                SecureError::DuplicateContentLength,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+                &cfg,
+                SecureError::DuplicateTransferEncoding,
+            ),
+            (
+                b"GET / HTTP/1.1\nHost: a\n\n",
+                &strict_cfg,
+                SecureError::BareLineEnding,
+            ),
+            (
+                b"GET / HTTP/1.1\r\nX-A: 1\r\n\r\n",
+                &cfg,
+                SecureError::MissingHost,
+            ),
+            (
+                b"FOOBAR / HTTP/1.1\r\nHost: a\r\n\r\n",
+                &cfg,
+                SecureError::UnknownMethod,
+            ),
+            (
+                b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+                &cfg,
+                SecureError::TooManyLeadingEmptyLines,
+            ),
+            (
+                b"GET / HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\n\r\n",
+                &lim_hdr_cfg,
+                SecureError::TooLarge,
+            ),
+        ];
+        for &(buf, ecfg, expected) in err_cases {
+            let mut single_out = Request::default();
+            assert_eq!(parse_request_secure(buf, &mut single_out, ecfg).unwrap_err(), expected);
+
+            let mut out = Request::default();
+            let mut cur = ParseCursor::default();
+            let mut got_err = None;
+            for i in 0..=buf.len() {
+                match parse_request_secure_resume(&buf[..i], &mut out, &mut cur, ecfg) {
+                    Ok(SecureStatus::Partial) => {}
+                    Err(e) => {
+                        assert_eq!(out.count, 0);
+                        assert_eq!(cur, ParseCursor::default());
+                        got_err = Some(e);
+                        break;
+                    }
+                    Ok(SecureStatus::Complete(_)) => panic!("expected error {:?} on {:?}", expected, buf),
+                }
+            }
+            assert_eq!(got_err, Some(expected), "trickle err mismatch on {:?}", buf);
+
+            // Cursor reuse after Err: a subsequent valid request succeeds cleanly.
+            let good = b"GET /ok HTTP/1.1\r\nHost: ok\r\n\r\n";
+            let st = parse_request_secure_resume(good, &mut out, &mut cur, &cfg).unwrap();
+            assert!(matches!(st, SecureStatus::Complete(_)));
+            assert_eq!(cur, ParseCursor::default());
+            assert_eq!(out.count, 1);
+            // Cursor reuse after Complete: another valid request succeeds cleanly.
+            let st2 = parse_request_secure_default_resume(good, &mut out, &mut cur).unwrap();
+            assert!(matches!(st2, SecureStatus::Complete(_)));
             assert_eq!(cur, ParseCursor::default());
         }
+
+        // RequestN<N> capacity scaling: RequestN<4> fails at 5 headers, RequestN<64> parses 52 headers.
+        let five_hdrs = b"GET / HTTP/1.1\r\nHost: a\r\nH1: 1\r\nH2: 2\r\nH3: 3\r\nH4: 4\r\n\r\n";
+        let mut small_req = RequestN::<4>::default();
+        let mut small_cur = ParseCursor::default();
+        assert_eq!(
+            parse_request_secure_resume(five_hdrs, &mut small_req, &mut small_cur, &cfg).unwrap_err(),
+            SecureError::TooLarge
+        );
+        assert_eq!(small_req.count, 0);
+        assert_eq!(small_cur, ParseCursor::default());
+
+        let mut fifty_two = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
+        for i in 0..51 {
+            fifty_two.extend_from_slice(format!("H{i}: v\r\n").as_bytes());
+        }
+        fifty_two.extend_from_slice(b"\r\n");
+        let cfg64 = SecureConfig { max_headers: 64, ..Default::default() };
+        let mut big_req = RequestN::<64>::default();
+        let mut big_cur = ParseCursor::default();
+        let st = parse_request_secure_resume(&fifty_two, &mut big_req, &mut big_cur, &cfg64).unwrap();
+        assert!(matches!(st, SecureStatus::Complete(o) if o.header_count == 52));
+        assert_eq!(big_req.count, 52);
+        assert_eq!(big_cur, ParseCursor::default());
+
+        // Forged cursors across phases 0..=6 and out-of-range must be rejected and reset.
+        let sample = b"\r\nGET /path HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        let forged_cursors = [
+            ParseCursor { offset: 999, count: 0, scan: 0, aux: 0, phase: 0 },
+            ParseCursor { offset: 0, count: 99, scan: 0, aux: 0, phase: 0 },
+            ParseCursor { offset: 22, count: 0, scan: 10, aux: 0, phase: 1 },
+            ParseCursor { offset: 22, count: 0, scan: 25, aux: 24, phase: 2 }, // buf[24] != ':'
+            ParseCursor { offset: 2, count: 0, scan: 10, aux: 5, phase: 3 },   // buf[5] != ' '
+            ParseCursor { offset: 0, count: 0, scan: 0, aux: 0, phase: 4 },    // phase 4 is response-only
+            ParseCursor { offset: 0, count: 0, scan: 0, aux: 0, phase: 5 },    // scan == 0 invalid
+            ParseCursor { offset: 1, count: 0, scan: 2, aux: 1, phase: 5 },    // offset != 0 invalid
+            ParseCursor { offset: 0, count: 0, scan: 3, aux: 1, phase: 5 },    // buf[2] != '\n'
+            ParseCursor { offset: 2, count: 0, scan: 2, aux: 0, phase: 6 },    // scan <= offset
+            ParseCursor { offset: 0, count: 0, scan: 2, aux: 0, phase: 6 },    // buf[0] = '\r' not tchar
+            ParseCursor { offset: 2, count: 0, scan: 6, aux: 0, phase: 6 },    // buf[5] = ' ' not tchar
+            ParseCursor { offset: 0, count: 0, scan: 0, aux: 0, phase: 7 },    // unknown phase
+            ParseCursor { offset: 0, count: 0, scan: 0, aux: 0, phase: 99 },   // unknown phase
+        ];
+        for fc in forged_cursors {
+            let mut o1 = Request::default();
+            let mut c1 = fc;
+            assert_eq!(parse_request_resume(sample, &mut o1, &mut c1), Err(Error::Invalid), "req forged {:?}", fc);
+            assert_eq!(c1, ParseCursor::default());
+            assert_eq!(o1.count, 0);
+
+            let mut o2 = Request::default();
+            let mut c2 = fc;
+            assert!(parse_request_secure_resume(sample, &mut o2, &mut c2, &cfg).is_err(), "sec forged {:?}", fc);
+            assert_eq!(c2, ParseCursor::default());
+            assert_eq!(o2.count, 0);
+        }
+    }
+    #[test]
+    fn resume_linear_progress_leading_ows_method_and_empty_lines() {
+        // 1. Header value with 2 KiB of leading spaces/tabs must checkpoint in phase 2
+        //    with monotonic cursor.scan instead of rescanning from colon on every trickle.
+        let mut req_ows = b"GET / HTTP/1.1\r\nHost: a\r\nX-Ows: ".to_vec();
+        for i in 0..2048usize {
+            req_ows.push(if i % 2 == 0 { b' ' } else { b'\t' });
+        }
+        req_ows.extend_from_slice(b"tail-value  \r\n\r\n");
+
+        let mut out = Request::default();
+        let mut cur = ParseCursor::default();
+        let mut max_scan = 0u32;
+        let mut saw_phase2 = false;
+        for i in 1..=req_ows.len() {
+            let r = parse_request_resume(&req_ows[..i], &mut out, &mut cur);
+            if i < req_ows.len() {
+                assert_eq!(r, Err(Error::Incomplete));
+                if i > 100 && i < 2000 {
+                    assert_eq!(cur.phase, 2, "expected phase 2 at prefix {i}");
+                    assert!(cur.scan >= max_scan, "scan regressed: {} < {}", cur.scan, max_scan);
+                    assert!(cur.scan as usize >= i - 16, "scan {} lagged behind prefix {}", cur.scan, i);
+                    max_scan = cur.scan;
+                    saw_phase2 = true;
+                }
+            } else {
+                assert_eq!(r, Ok(req_ows.len()));
+            }
+        }
+        assert!(saw_phase2);
+        assert_eq!(out.get_header(&req_ows, b"X-Ows"), Some(b"tail-value".as_slice()));
+        same_request(&out, &scratch(&req_ows).1);
+
+        // Standalone parse_headers_resume with leading OWS also advances monotonically.
+        let hdr_ows = &req_ows[16..];
+        let mut hdrs = [Header::default(); 8];
+        let mut hcur = ParseCursor::default();
+        let mut hmax = 0u32;
+        for i in 1..=hdr_ows.len() {
+            let r = parse_headers_resume(&hdr_ows[..i], &mut hdrs, &mut hcur);
+            if i < hdr_ows.len() {
+                assert_eq!(r, Err(Error::Incomplete));
+                if i > 100 && i < 2000 {
+                    assert_eq!(hcur.phase, 2);
+                    assert!(hcur.scan >= hmax);
+                    assert!(hcur.scan as usize >= i - 16);
+                    hmax = hcur.scan;
+                }
+            } else {
+                assert_eq!(r, Ok((hdr_ows.len(), 2)));
+            }
+        }
+        assert_eq!(hdrs[1].value.as_slice(hdr_ows), b"tail-value");
+
+        // 2. Long HTTP method token (2 KiB) must checkpoint in phase 6 with monotonic scan.
+        let mut req_meth = vec![b'M'; 2048];
+        req_meth.extend_from_slice(b" /path HTTP/1.1\r\nHost: a\r\n\r\n");
+        let mut mout = Request::default();
+        let mut mcur = ParseCursor::default();
+        let mut mmax = 0u32;
+        let mut saw_phase6 = false;
+        for i in 1..=req_meth.len() {
+            let r = parse_request_resume(&req_meth[..i], &mut mout, &mut mcur);
+            if i < req_meth.len() {
+                assert_eq!(r, Err(Error::Incomplete));
+                if i > 32 && i < 2000 {
+                    assert_eq!(mcur.phase, 6, "expected phase 6 at prefix {i}");
+                    assert!(mcur.scan >= mmax);
+                    assert_eq!(mcur.scan as usize, i);
+                    mmax = mcur.scan;
+                    saw_phase6 = true;
+                }
+            } else {
+                assert_eq!(r, Ok(req_meth.len()));
+            }
+        }
+        assert!(saw_phase6);
+        assert_eq!(mout.method_slice(&req_meth), &vec![b'M'; 2048][..]);
+        same_request(&mout, &scratch(&req_meth).1);
+
+        // 3. Leading empty lines (512 CRLFs) must checkpoint in phase 5 with monotonic scan.
+        let mut req_empty = Vec::new();
+        for _ in 0..512 {
+            req_empty.extend_from_slice(b"\r\n");
+        }
+        req_empty.extend_from_slice(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        let mut eout = Request::default();
+        let mut ecur = ParseCursor::default();
+        let mut emax = 0u32;
+        let mut saw_phase5 = false;
+        for i in 1..=req_empty.len() {
+            let r = parse_request_resume(&req_empty[..i], &mut eout, &mut ecur);
+            if i < req_empty.len() {
+                assert_eq!(r, Err(Error::Incomplete));
+                if (4..1000).contains(&i) {
+                    assert_eq!(ecur.phase, 5, "expected phase 5 at prefix {i}");
+                    assert!(ecur.scan >= emax);
+                    assert!(ecur.scan as usize >= i - 1);
+                    emax = ecur.scan;
+                    saw_phase5 = true;
+                }
+            } else {
+                assert_eq!(r, Ok(req_empty.len()));
+            }
+        }
+        assert!(saw_phase5);
+        assert_eq!(eout.count, 1);
+
+        // Response leading empty lines also checkpoint in phase 5.
+        let mut resp_empty = Vec::new();
+        for _ in 0..128 {
+            resp_empty.extend_from_slice(b"\r\n");
+        }
+        resp_empty.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let mut rout = Response::default();
+        let mut rcur = ParseCursor::default();
+        let mut rmax = 0u32;
+        let mut rsaw5 = false;
+        for i in 1..=resp_empty.len() {
+            let r = parse_response_resume(&resp_empty[..i], &mut rout, &mut rcur);
+            if i < resp_empty.len() {
+                assert_eq!(r, Err(Error::Incomplete));
+                if (4..250).contains(&i) {
+                    assert_eq!(rcur.phase, 5);
+                    assert!(rcur.scan >= rmax);
+                    rmax = rcur.scan;
+                    rsaw5 = true;
+                }
+            } else {
+                assert_eq!(r, Ok(resp_empty.len()));
+            }
+        }
+        assert!(rsaw5);
+        assert_eq!(rout.code, 200);
+        assert_eq!(rout.count, 1);
     }
     #[test]
     fn secure_resume_toolarge_matches_single_shot() {
@@ -3145,10 +4239,72 @@ mod truncated_input_tests {
 mod byte_pair_parity_tests {
     use super::*;
     fn agree(buf: &[u8]) -> bool { let _ = test_support::assert_all_req_tiers(buf, false); true }
-    fn agree_span(buf: &[u8]) -> bool {
-        let (mut a, mut b) = (Request::default(), Request::default());
-        let (ra, rb) = (test_support::norm_err(scalar_parse_request(buf, &mut a)), parse_request(buf, &mut b));
-        ra == rb && (ra.is_err() || (a.count == b.count && a.headers_slice() == b.headers_slice()))
+    fn agree_all_tiers(buf: &[u8], sse42: bool, avx2: bool, avx512: bool) -> bool {
+        let mut sh = RequestHead::default();
+        let mut shdrs = [Header::default(); 8];
+        let sr = test_support::norm_err(unsafe {
+            scalar_parse_request(buf, &mut sh, shdrs.as_mut_ptr(), shdrs.len())
+        });
+        let s_ok = sr.is_ok();
+
+        let check = |r: Result<usize, Error>, h: RequestHead, hdrs: &[Header; 8]| -> bool {
+            let nr = test_support::norm_err(r);
+            if nr != sr { return false; }
+            if s_ok {
+                h == sh && hdrs[..h.count] == shdrs[..sh.count]
+            } else {
+                h.count == 0
+            }
+        };
+
+        let mut dh = RequestHead::default();
+        let mut hdrs = [Header::default(); 8];
+        let dr = parse_request_with_headers(buf, &mut dh, &mut hdrs);
+        if !check(dr, dh, &hdrs) { return false; }
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if sse42 {
+                let mut h = RequestHead::default();
+                let r = unsafe { crate::simd::x86::parse_request_sse42(buf, &mut h, hdrs.as_mut_ptr(), hdrs.len()) };
+                if !check(r, h, &hdrs) { return false; }
+            }
+            // When AVX-512 is present, dispatch uses AVX-512 so we also invoke AVX2 explicitly.
+            // Without AVX-512 (buf.len() >= 32), dispatch already ran AVX2 above.
+            if avx2 && (avx512 || buf.len() < 32) {
+                let mut h = RequestHead::default();
+                let r = unsafe { crate::simd::x86::parse_request_avx2(buf, &mut h, hdrs.as_mut_ptr(), hdrs.len()) };
+                if !check(r, h, &hdrs) { return false; }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if avx512 {
+            let mut h = RequestHead::default();
+            let r = if buf.len() >= 32 && buf.len() < 64 {
+                unsafe { crate::simd::x86::parse_request_tight_small(buf, &mut h, hdrs.as_mut_ptr(), hdrs.len()) }
+            } else {
+                unsafe { crate::simd::x86::parse_request_tight(buf, &mut h, hdrs.as_mut_ptr(), hdrs.len()) }
+            };
+            if !check(r, h, &hdrs) { return false; }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = (sse42, avx2, avx512);
+            let mut h = RequestHead::default();
+            let r = unsafe { crate::simd::swar::parse_request_neon(buf, &mut h, hdrs.as_mut_ptr(), hdrs.len()) };
+            if !check(r, h, &hdrs) { return false; }
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (sse42, avx2, avx512);
+        true
+    }
+    fn tier_flags() -> (bool, bool, bool) {
+        #[cfg(target_arch = "x86_64")]
+        { (has_sse42(), has_avx2(), has_avx512()) }
+        #[cfg(target_arch = "x86")]
+        { (has_sse42(), has_avx2(), false) }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        { (false, false, false) }
     }
     // Every (x, y) byte pair at every chunk offset in a header
     // value. SWAR masks are per-lane, so a two-byte interaction
@@ -3158,34 +4314,81 @@ mod byte_pair_parity_tests {
     fn all_byte_pairs_agree_in_value() {
         let pre = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nX-Test: ";
         let post = b"\r\n\r\n";
+        let total = pre.len() + 24 + post.len();
+        let mut buf = [b'a'; 96];
+        buf[..pre.len()].copy_from_slice(pre);
+        buf[pre.len() + 24..total].copy_from_slice(post);
+        let (sse42, avx2, avx512) = tier_flags();
         let mut div = 0u32; let mut samples: Vec<(u8, u8, usize)> = Vec::new();
-        for off in 0..8usize { for x in 0..=255u8 { for y in 0..=255u8 {
-            let mut val = vec![b'a'; 24]; val[off] = x; val[off + 1] = y;
-            let mut buf = pre.to_vec(); buf.extend_from_slice(&val); buf.extend_from_slice(post);
-            if !agree_span(&buf) { div += 1; if samples.len() < 8 { samples.push((x, y, off)); } }
-        } } }
+        for off in 0..8usize {
+            let p = pre.len() + off;
+            for x in 0..=255u8 {
+                buf[p] = x;
+                for y in 0..=255u8 {
+                    buf[p + 1] = y;
+                    if !agree_all_tiers(&buf[..total], sse42, avx2, avx512) {
+                        div += 1;
+                        if samples.len() < 8 { samples.push((x, y, off)); }
+                    }
+                }
+            }
+            buf[p] = b'a';
+            buf[p + 1] = b'a';
+        }
         assert_eq!(div, 0, "value pair divergences, first samples: {:?}", samples);
     }
     #[test]
     fn all_byte_pairs_agree_in_name() {
         let pre = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n";
         let post = b": v\r\n\r\n";
+        let total = pre.len() + 16 + post.len();
+        let mut buf = [b'a'; 96];
+        buf[..pre.len()].copy_from_slice(pre);
+        buf[pre.len() + 16..total].copy_from_slice(post);
+        let (sse42, avx2, avx512) = tier_flags();
         let mut div = 0u32; let mut samples: Vec<(u8, u8, usize)> = Vec::new();
-        for off in 0..8usize { for x in 0..=255u8 { for y in 0..=255u8 {
-            let mut nm = vec![b'a'; 16]; nm[off] = x; nm[off + 1] = y;
-            let mut buf = pre.to_vec(); buf.extend_from_slice(&nm); buf.extend_from_slice(post);
-            if !agree_span(&buf) { div += 1; if samples.len() < 8 { samples.push((x, y, off)); } }
-        } } }
+        for off in 0..8usize {
+            let p = pre.len() + off;
+            for x in 0..=255u8 {
+                buf[p] = x;
+                for y in 0..=255u8 {
+                    buf[p + 1] = y;
+                    if !agree_all_tiers(&buf[..total], sse42, avx2, avx512) {
+                        div += 1;
+                        if samples.len() < 8 { samples.push((x, y, off)); }
+                    }
+                }
+            }
+            buf[p] = b'a';
+            buf[p + 1] = b'a';
+        }
         assert_eq!(div, 0, "name pair divergences, first samples: {:?}", samples);
     }
     #[test]
     fn all_byte_pairs_agree_in_path() {
+        let pre = b"GET /";
+        let post = b" HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n";
+        let total = pre.len() + 24 + post.len();
+        let mut buf = [b'a'; 96];
+        buf[..pre.len()].copy_from_slice(pre);
+        buf[pre.len() + 24..total].copy_from_slice(post);
+        let (sse42, avx2, avx512) = tier_flags();
         let mut div = 0u32; let mut samples: Vec<(u8, u8, usize)> = Vec::new();
-        for off in 0..8usize { for x in 0..=255u8 { for y in 0..=255u8 {
-            let mut path = vec![b'a'; 24]; path[off] = x; path[off + 1] = y;
-            let mut buf = b"GET /".to_vec(); buf.extend_from_slice(&path); buf.extend_from_slice(b" HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n");
-            if !agree_span(&buf) { div += 1; if samples.len() < 8 { samples.push((x, y, off)); } }
-        } } }
+        for off in 0..8usize {
+            let p = pre.len() + off;
+            for x in 0..=255u8 {
+                buf[p] = x;
+                for y in 0..=255u8 {
+                    buf[p + 1] = y;
+                    if !agree_all_tiers(&buf[..total], sse42, avx2, avx512) {
+                        div += 1;
+                        if samples.len() < 8 { samples.push((x, y, off)); }
+                    }
+                }
+            }
+            buf[p] = b'a';
+            buf[p + 1] = b'a';
+        }
         assert_eq!(div, 0, "path pair divergences, first samples: {:?}", samples);
     }
     // A control byte right after a TAB inside a value is Invalid
@@ -3223,7 +4426,7 @@ mod span_response_tests {
         let mut span_out = Response::default();
         let span_res = parse_response(buf, &mut span_out);
         let mut scalar_out = Response::default();
-        let scalar_res = scalar_parse_response(buf, &mut scalar_out);
+        let scalar_res = test_support::scalar_resp(buf, &mut scalar_out);
         assert_eq!(span_res, scalar_res, "SIMD vs scalar verdict mismatch for {:?}", buf);
         if let Ok(sn) = span_res {
             assert_eq!(span_out.version, scalar_out.version);
@@ -3831,6 +5034,53 @@ mod span_response_tests {
         let cfg = SecureConfig::default();
         for buf in cases { test_support::assert_all_resp_tiers_fused(buf, &cfg); }
     }
+
+    #[test]
+    fn cross_tier_fused_request_differential_parity() {
+        let mut med_req = b"GET /api/v1/items HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+        med_req.extend_from_slice(b"X-M: 12345\r\n\r\n");
+        assert!(med_req.len() >= 32 && med_req.len() < 64, "len={}", med_req.len());
+
+        let mut long_req = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99\r\n".to_vec();
+        for i in 0..8 {
+            long_req.extend_from_slice(format!("X-H{i}: value-{i}-padding-0123456789\r\n").as_bytes());
+        }
+        long_req.extend_from_slice(b"\r\n");
+        assert!(long_req.len() >= 64);
+
+        let mut bare_lf_long = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+        bare_lf_long.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        bare_lf_long.extend_from_slice(b"X-Next: ok\r\n\r\n");
+
+        let mut cl_te_long = b"POST / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+        cl_te_long.extend_from_slice(b"X-Pad: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n");
+        cl_te_long.extend_from_slice(b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n");
+
+        let cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX-No-Host: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX_Bad: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-Ctrl: v\x01\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-Trunc: abcdefghijklmnopqrstuvwxyz",
+            &med_req,
+            &long_req,
+            &bare_lf_long,
+            &cl_te_long,
+        ];
+
+        for strict_us in [false, true] {
+            let cfg = SecureConfig::new()
+                .with_strict_crlf(true)
+                .with_strict_no_underscores(strict_us);
+            for buf in cases {
+                test_support::assert_all_req_tiers_fused(buf, &cfg);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4036,13 +5286,27 @@ mod wave_b2_g1b_tests {
         assert_eq!(parse_headers_resume(b"\n", &mut [], &mut cursor), Ok((1, 0)));
         assert_eq!(cursor, ParseCursor::default());
 
-        // Valid multi-header blocks of varying lengths (<32, 32..64, >=64) with OWS and trailing body.
+        // Valid multi-header blocks of varying lengths including exact 31/32/33/63/64/65B boundaries.
+        let b31 = b"X-A: 0123456789012345678901\r\n\r\n";
+        let b32 = b"X-A: 01234567890123456789012\r\n\r\n";
+        let b33 = b"X-A: 012345678901234567890123\r\n\r\n";
+        let b63 = b"X-Long: 0123456789abcdef0123456789abcdef0123456789abcdef012\r\n\r\n";
+        let b64 = b"X-Long: 0123456789abcdef0123456789abcdef0123456789abcdef0123\r\n\r\n";
+        let b65 = b"X-Long: 0123456789abcdef0123456789abcdef0123456789abcdef01234\r\n\r\n";
+        assert_eq!((b31.len(), b32.len(), b33.len(), b63.len(), b64.len(), b65.len()), (31, 32, 33, 63, 64, 65));
+
         let cases: &[&[u8]] = &[
             b"\r\n",
             b"\n",
             b"X-A: 1\r\n\r\n",
             b"X-A:  \tval\t  \r\nX-Empty:\r\n\r\nbody",
+            b31,
+            b32,
+            b33,
             b"Host: example.com\r\nContent-Length: 42\r\n\r\n", // 41B -> AVX2/SSE4.2
+            b63,
+            b64,
+            b65,
             b"Trailer-One: alpha-beta-gamma\r\nTrailer-Two:   0123456789abcdef0123456789abcdef   \r\nTrailer-Three: ok\r\n\r\ntrailing", // >64B -> AVX512/NEON
         ];
 
@@ -4063,7 +5327,38 @@ mod wave_b2_g1b_tests {
             assert_eq!((d_end, d_cnt), (s_end, s_cnt), "dispatch vs swar {:?}", buf);
             assert_eq!(&d_hdrs[..d_cnt], &s_hdrs[..s_cnt]);
 
-            // Byte-by-byte trickle with parse_headers_resume.
+            // Direct per-tier SIMD wrappers must agree with SWAR on every boundary length.
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if has_sse42() {
+                    let mut h = [Header::default(); 16];
+                    let r = unsafe { crate::simd::parse_headers_sse42(buf, &mut h) }.unwrap();
+                    assert_eq!(r, (s_end, s_cnt), "sse42 headers len={}", buf.len());
+                    assert_eq!(&h[..r.1], &s_hdrs[..s_cnt]);
+                }
+                if has_avx2() {
+                    let mut h = [Header::default(); 16];
+                    let r = unsafe { crate::simd::parse_headers_avx2(buf, &mut h) }.unwrap();
+                    assert_eq!(r, (s_end, s_cnt), "avx2 headers len={}", buf.len());
+                    assert_eq!(&h[..r.1], &s_hdrs[..s_cnt]);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512() {
+                let mut h = [Header::default(); 16];
+                let r = unsafe { crate::simd::parse_headers_avx512(buf, &mut h) }.unwrap();
+                assert_eq!(r, (s_end, s_cnt), "avx512 headers len={}", buf.len());
+                assert_eq!(&h[..r.1], &s_hdrs[..s_cnt]);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut h = [Header::default(); 16];
+                let r = unsafe { crate::simd::swar::parse_headers_neon(buf, h.as_mut_ptr(), h.len()) }.unwrap();
+                assert_eq!(r, (s_end, s_cnt), "neon headers len={}", buf.len());
+                assert_eq!(&h[..r.1], &s_hdrs[..s_cnt]);
+            }
+
+            // Byte-by-byte trickle with parse_headers_resume + cursor reuse after Complete.
             let mut r_hdrs = [Header::default(); 16];
             let mut cur = ParseCursor::default();
             let mut done = None;
@@ -4080,9 +5375,12 @@ mod wave_b2_g1b_tests {
             }
             assert_eq!(done, Some((d_end, d_cnt)));
             assert_eq!(&r_hdrs[..d_cnt], &d_hdrs[..d_cnt]);
+            // Reuse cursor immediately after Complete.
+            assert_eq!(parse_headers_resume(b"Reuse: ok\r\n\r\n", &mut r_hdrs, &mut cur), Ok((13, 1)));
+            assert_eq!(cur, ParseCursor::default());
         }
 
-        // Malformed inputs: dispatch, SWAR, and resume must all return Error::Invalid.
+        // Malformed inputs: dispatch, SWAR, direct SIMD tiers, and resume must all return Error::Invalid.
         let invalid_cases: &[&[u8]] = &[
             b"\rX",
             b" bad: 1\r\n\r\n",
@@ -4108,7 +5406,26 @@ mod wave_b2_g1b_tests {
                 "swar {:?}",
                 buf
             );
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if has_sse42() {
+                    let mut h = [Header::default(); 8];
+                    assert_eq!(unsafe { crate::simd::parse_headers_sse42(buf, &mut h) }, Err(Error::Invalid));
+                }
+                if has_avx2() {
+                    let mut h = [Header::default(); 8];
+                    assert_eq!(unsafe { crate::simd::parse_headers_avx2(buf, &mut h) }, Err(Error::Invalid));
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512() {
+                let mut h = [Header::default(); 8];
+                assert_eq!(unsafe { crate::simd::parse_headers_avx512(buf, &mut h) }, Err(Error::Invalid));
+            }
             assert_eq!(parse_headers_resume(buf, &mut h3, &mut cur), Err(Error::Invalid), "resume {:?}", buf);
+            assert_eq!(cur, ParseCursor::default());
+            // Reuse cursor immediately after Err.
+            assert_eq!(parse_headers_resume(b"Ok: 1\r\n\r\n", &mut h3, &mut cur), Ok((9, 1)));
             assert_eq!(cur, ParseCursor::default());
         }
 
@@ -4212,12 +5529,35 @@ mod wave_b2_g1b_tests {
 
             let mut def_out = Response::default();
             let mut def_cur = ParseCursor::default();
-            assert_eq!(
-                parse_response_secure_default_resume(buf, &mut def_out, &mut def_cur).unwrap(),
-                sec_single_st
-            );
-            assert_eq!(def_cur, ParseCursor::default());
+            let mut def_got = None;
+            for i in 0..=buf.len() {
+                match parse_response_secure_default_resume(&buf[..i], &mut def_out, &mut def_cur) {
+                    Ok(SecureResponseStatus::Complete(o)) => {
+                        assert_eq!(def_cur, ParseCursor::default());
+                        def_got = Some(SecureResponseStatus::Complete(o));
+                        break;
+                    }
+                    Ok(SecureResponseStatus::Partial) => {}
+                    Err(e) => panic!("default secure trickle err {:?} at {} for {:?}", e, i, buf),
+                }
+            }
+            assert_eq!(def_got, Some(sec_single_st));
             assert_eq!(def_out, sec_single);
+
+            // Reuse cursors immediately after Complete on all three response resume APIs.
+            let good_resp = b"HTTP/1.1 204 No Content\r\n\r\n";
+            assert_eq!(parse_response_resume(good_resp, &mut out, &mut cur), Ok(good_resp.len()));
+            assert_eq!(cur, ParseCursor::default());
+            assert!(matches!(
+                parse_response_secure_resume(good_resp, &mut sec_out, &mut sec_cur, &cfg),
+                Ok(SecureResponseStatus::Complete(_))
+            ));
+            assert_eq!(sec_cur, ParseCursor::default());
+            assert!(matches!(
+                parse_response_secure_default_resume(good_resp, &mut def_out, &mut def_cur),
+                Ok(SecureResponseStatus::Complete(_))
+            ));
+            assert_eq!(def_cur, ParseCursor::default());
 
             // 3. Random chunk splits.
             for _ in 0..10 {
@@ -4242,6 +5582,226 @@ mod wave_b2_g1b_tests {
                 assert_eq!(r_out, sec_single);
             }
         }
+
+        // Error-reset and cursor-reuse after Err for all three response resume APIs.
+        let bad_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let good_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let mut r1 = Response::default();
+        let mut c1 = ParseCursor::default();
+        assert_eq!(parse_response_resume(b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n", &mut r1, &mut c1), Err(Error::Invalid));
+        assert_eq!((r1.count, c1), (0, ParseCursor::default()));
+        assert_eq!(parse_response_resume(good_resp, &mut r1, &mut c1), Ok(good_resp.len()));
+
+        let mut r2 = Response::default();
+        let mut c2 = ParseCursor::default();
+        assert_eq!(
+            parse_response_secure_resume(bad_resp, &mut r2, &mut c2, &cfg).unwrap_err(),
+            SecureError::ContentLengthAndTransferEncoding
+        );
+        assert_eq!((r2.count, c2), (0, ParseCursor::default()));
+        assert!(matches!(
+            parse_response_secure_resume(good_resp, &mut r2, &mut c2, &cfg),
+            Ok(SecureResponseStatus::Complete(_))
+        ));
+
+        let mut r3 = Response::default();
+        let mut c3 = ParseCursor::default();
+        assert_eq!(
+            parse_response_secure_default_resume(bad_resp, &mut r3, &mut c3).unwrap_err(),
+            SecureError::ContentLengthAndTransferEncoding
+        );
+        assert_eq!((r3.count, c3), (0, ParseCursor::default()));
+        assert!(matches!(
+            parse_response_secure_default_resume(good_resp, &mut r3, &mut c3),
+            Ok(SecureResponseStatus::Complete(_))
+        ));
+    }
+
+    #[test]
+    fn slice_and_uninit_span_apis_full_matrix() {
+        use core::mem::MaybeUninit;
+
+        let req_buf = b"GET /items?a=1 HTTP/1.1\r\nHost: api.example.com\r\nX-One: 1\r\nX-Two: 2\r\n\r\n";
+        let resp_buf = b"HTTP/1.1 200 OK\r\nServer: mh\r\nContent-Length: 4\r\nX-Tag: v1\r\n\r\nbody";
+        let hdr_buf = b"Host: api.example.com\r\nX-One: 1\r\nX-Two: 2\r\n\r\n";
+        let cfg = SecureConfig::default();
+
+        // Baselines from RequestN<N> and ResponseN<N>.
+        let mut base_req = Request::default();
+        let base_req_n = parse_request(req_buf, &mut base_req).unwrap();
+        let mut base_sec_req = Request::default();
+        let base_sec_req_st = parse_request_secure(req_buf, &mut base_sec_req, &cfg).unwrap();
+
+        let mut base_resp = Response::default();
+        let base_resp_n = parse_response(resp_buf, &mut base_resp).unwrap();
+        let mut base_sec_resp = Response::default();
+        let base_sec_resp_st = parse_response_secure(resp_buf, &mut base_sec_resp, &cfg).unwrap();
+
+        // 1. Request slice + uninit + resume_with_headers (syntax).
+        let mut rh = RequestHead::default();
+        let mut rhdrs = [Header::default(); 8];
+        assert_eq!(parse_request_with_headers(req_buf, &mut rh, &mut rhdrs), Ok(base_req_n));
+        assert_eq!(rh.method_slice(req_buf), b"GET");
+        assert_eq!(rh.path_slice(req_buf), b"/items?a=1");
+        assert_eq!(rh.version, 1);
+        assert_eq!(rh.count, 3);
+        assert_eq!(&rhdrs[..rh.count], base_req.headers_slice());
+
+        let mut uh = RequestHead::default();
+        let mut uninit_req = [const { MaybeUninit::<Header>::uninit() }; 8];
+        let (un, init_slice) = parse_request_with_uninit_headers(req_buf, &mut uh, &mut uninit_req).unwrap();
+        assert_eq!(un, base_req_n);
+        assert_eq!(uh, rh);
+        assert_eq!(init_slice, base_req.headers_slice());
+
+        let mut rsh = RequestHead::default();
+        let mut rshdrs = [Header::default(); 8];
+        let mut rcur = ParseCursor::default();
+        for i in 1..=req_buf.len() {
+            let r = parse_request_resume_with_headers(&req_buf[..i], &mut rsh, &mut rshdrs, &mut rcur);
+            if i < req_buf.len() {
+                assert_eq!(r, Err(Error::Incomplete));
+            } else {
+                assert_eq!(r, Ok(base_req_n));
+            }
+        }
+        assert_eq!(rsh, rh);
+        assert_eq!(&rshdrs[..rsh.count], base_req.headers_slice());
+
+        // 2. Request slice + uninit + resume_with_headers (secure).
+        let mut srh = RequestHead::default();
+        let mut srhdrs = [Header::default(); 8];
+        assert_eq!(parse_request_secure_with_headers(req_buf, &mut srh, &mut srhdrs, &cfg), Ok(base_sec_req_st));
+        assert_eq!(srh, rh);
+        assert_eq!(&srhdrs[..srh.count], base_sec_req.headers_slice());
+
+        let mut suh = RequestHead::default();
+        let mut uninit_sreq = [const { MaybeUninit::<Header>::uninit() }; 8];
+        let (sst, sinit) = parse_request_secure_with_uninit_headers(req_buf, &mut suh, &mut uninit_sreq, &cfg).unwrap();
+        assert_eq!(sst, base_sec_req_st);
+        assert_eq!(suh, rh);
+        assert_eq!(sinit, base_sec_req.headers_slice());
+
+        // Partial & Err safety on uninit secure request: must return empty slice and default head.
+        let mut suh_p = RequestHead::default();
+        let mut uninit_p = [const { MaybeUninit::<Header>::uninit() }; 8];
+        let (pst, pslice) = parse_request_secure_with_uninit_headers(&req_buf[..20], &mut suh_p, &mut uninit_p, &cfg).unwrap();
+        assert_eq!(pst, SecureStatus::Partial);
+        assert!(pslice.is_empty());
+        assert_eq!(suh_p, RequestHead::default());
+
+        let mut suh_e = RequestHead::default();
+        let mut uninit_e = [const { MaybeUninit::<Header>::uninit() }; 2];
+        assert_eq!(
+            parse_request_secure_with_uninit_headers(req_buf, &mut suh_e, &mut uninit_e, &cfg).unwrap_err(),
+            SecureError::TooLarge
+        );
+        assert_eq!(suh_e, RequestHead::default());
+
+        let mut srh2 = RequestHead::default();
+        let mut srhdrs2 = [Header::default(); 8];
+        let mut scur = ParseCursor::default();
+        for i in 1..=req_buf.len() {
+            let r = parse_request_secure_resume_with_headers(&req_buf[..i], &mut srh2, &mut srhdrs2, &mut scur, &cfg);
+            if i < req_buf.len() {
+                assert_eq!(r, Ok(SecureStatus::Partial));
+            } else {
+                assert_eq!(r, Ok(base_sec_req_st));
+            }
+        }
+        assert_eq!(srh2, rh);
+        assert_eq!(&srhdrs2[..srh2.count], base_sec_req.headers_slice());
+
+        // 3. Response slice + uninit + resume_with_headers (syntax & secure).
+        let mut rph = ResponseHead::default();
+        let mut rphdrs = [Header::default(); 8];
+        assert_eq!(parse_response_with_headers(resp_buf, &mut rph, &mut rphdrs), Ok(base_resp_n));
+        assert_eq!(rph.reason_slice(resp_buf), b"OK");
+        assert_eq!((rph.version, rph.code, rph.count), (1, 200, 3));
+        assert_eq!(&rphdrs[..rph.count], base_resp.headers_slice());
+
+        let mut uph = ResponseHead::default();
+        let mut uninit_resp = [const { MaybeUninit::<Header>::uninit() }; 8];
+        let (urn, uinit) = parse_response_with_uninit_headers(resp_buf, &mut uph, &mut uninit_resp).unwrap();
+        assert_eq!(urn, base_resp_n);
+        assert_eq!(uph, rph);
+        assert_eq!(uinit, base_resp.headers_slice());
+
+        let mut rrph = ResponseHead::default();
+        let mut rrphdrs = [Header::default(); 8];
+        let mut rrcur = ParseCursor::default();
+        for i in 1..=resp_buf.len() {
+            let r = parse_response_resume_with_headers(&resp_buf[..i], &mut rrph, &mut rrphdrs, &mut rrcur);
+            if i < resp_buf.len() - 4 {
+                assert_eq!(r, Err(Error::Incomplete));
+            } else if r.is_ok() {
+                assert_eq!(r, Ok(base_resp_n));
+                break;
+            }
+        }
+        assert_eq!(rrph, rph);
+        assert_eq!(&rrphdrs[..rrph.count], base_resp.headers_slice());
+
+        let mut srph = ResponseHead::default();
+        let mut srphdrs = [Header::default(); 8];
+        assert_eq!(parse_response_secure_with_headers(resp_buf, &mut srph, &mut srphdrs, &cfg), Ok(base_sec_resp_st));
+        assert_eq!(srph, rph);
+        assert_eq!(&srphdrs[..srph.count], base_sec_resp.headers_slice());
+
+        let mut suph = ResponseHead::default();
+        let mut uninit_sresp = [const { MaybeUninit::<Header>::uninit() }; 8];
+        let (srst, srinit) = parse_response_secure_with_uninit_headers(resp_buf, &mut suph, &mut uninit_sresp, &cfg).unwrap();
+        assert_eq!(srst, base_sec_resp_st);
+        assert_eq!(suph, rph);
+        assert_eq!(srinit, base_sec_resp.headers_slice());
+
+        let mut suph_p = ResponseHead::default();
+        let mut uninit_sp = [const { MaybeUninit::<Header>::uninit() }; 8];
+        let (spst, spslice) = parse_response_secure_with_uninit_headers(&resp_buf[..12], &mut suph_p, &mut uninit_sp, &cfg).unwrap();
+        assert_eq!(spst, SecureResponseStatus::Partial);
+        assert!(spslice.is_empty());
+        assert_eq!(suph_p, ResponseHead::default());
+
+        let mut srrph = ResponseHead::default();
+        let mut srrphdrs = [Header::default(); 8];
+        let mut srrcur = ParseCursor::default();
+        for i in 1..=resp_buf.len() {
+            let r = parse_response_secure_resume_with_headers(&resp_buf[..i], &mut srrph, &mut srrphdrs, &mut srrcur, &cfg);
+            if i < resp_buf.len() - 4 {
+                assert_eq!(r, Ok(SecureResponseStatus::Partial));
+            } else if let Ok(SecureResponseStatus::Complete(_)) = r {
+                assert_eq!(r, Ok(base_sec_resp_st));
+                break;
+            }
+        }
+        assert_eq!(srrph, rph);
+        assert_eq!(&srrphdrs[..srrph.count], base_sec_resp.headers_slice());
+
+        // 4. Standalone parse_headers_uninit.
+        let mut uninit_h = [const { MaybeUninit::<Header>::uninit() }; 8];
+        let (hn, hslice) = parse_headers_uninit(hdr_buf, &mut uninit_h).unwrap();
+        assert_eq!(hn, hdr_buf.len());
+        assert_eq!(hslice.len(), 3);
+        assert_eq!(hslice[0].name.as_slice(hdr_buf), b"Host");
+        assert_eq!(hslice[0].value.as_slice(hdr_buf), b"api.example.com");
+        assert_eq!(hslice[2].name.as_slice(hdr_buf), b"X-Two");
+        assert_eq!(hslice[2].value.as_slice(hdr_buf), b"2");
+
+        // Zero-length slice edge cases & SecureConfig::max_headers enforcement.
+        let mut zero_head = RequestHead::default();
+        assert_eq!(parse_request_with_headers(b"GET / HTTP/1.1\r\n\r\n", &mut zero_head, &mut []), Ok(18));
+        assert_eq!(zero_head.count, 0);
+        assert_eq!(parse_request_with_headers(req_buf, &mut zero_head, &mut []), Err(Error::Invalid));
+        assert_eq!(parse_headers_uninit(b"\r\n", &mut []).map(|(n, s)| (n, s.len())), Ok((2, 0)));
+        assert_eq!(parse_headers_uninit(hdr_buf, &mut []), Err(Error::Invalid));
+
+        let tight_cfg = SecureConfig { max_headers: 2, ..Default::default() };
+        let mut th = RequestHead::default();
+        let mut thdrs = [Header::default(); 8];
+        assert_eq!(parse_request_secure_with_headers(req_buf, &mut th, &mut thdrs, &tight_cfg), Err(SecureError::TooLarge));
+        let mut trph = ResponseHead::default();
+        let mut trphdrs = [Header::default(); 8];
+        assert_eq!(parse_response_secure_with_headers(resp_buf, &mut trph, &mut trphdrs, &tight_cfg), Err(SecureError::TooLarge));
     }
 
     #[test]
@@ -4533,7 +6093,7 @@ mod wave_b2_h3_tests {
                 if has_sse42() {
                     let mut s_out = Request::default();
                     let mut s_fs = FramingState::new(&cfg);
-                    let sn = unsafe { crate::simd::x86::parse_request_sse42_fused(val_us_req, &mut s_out, &mut s_fs) }.unwrap();
+                    let sn = unsafe { test_support::call_req_tier_fused(val_us_req, &mut s_out, &mut s_fs, crate::simd::x86::parse_request_sse42_fused) }.unwrap();
                     assert_eq!(sn, val_us_req.len());
                     assert_eq!(s_fs.finish(val_us_req, Some(s_out.method), Some(s_out.path), s_out.version, None), expected);
                 }
@@ -4709,7 +6269,7 @@ mod wave_b2_h3_tests {
         ];
         for &buf in bad_long_names {
             let mut s_out = Request::default();
-            let s_res = scalar_parse_request(buf, &mut s_out);
+            let s_res = test_support::scalar_req(buf, &mut s_out);
             assert_eq!(s_res, Err(Error::Invalid));
             let mut d_out = Request::default();
             assert_eq!(parse_request(buf, &mut d_out), Err(Error::Invalid));
@@ -4743,7 +6303,7 @@ mod wave_b2_h3_tests {
     fn runtime_dispatch_floor_upgrades_and_matches_scalar() {
         let req = b"GET /api/v1/items?limit=10 HTTP/1.1\r\nHost: api.example.com\r\nAccept: application/json\r\nConnection: keep-alive\r\nX-Request-Id: 1234567890abcdef1234567890abcdef\r\n\r\n";
         let mut s_out = Request::default();
-        let s_n = scalar_parse_request(req, &mut s_out).unwrap();
+        let s_n = test_support::scalar_req(req, &mut s_out).unwrap();
         let mut d_out = Request::default();
         let d_n = parse_request(req, &mut d_out).unwrap();
         assert_eq!(d_n, s_n);
