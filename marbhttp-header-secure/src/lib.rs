@@ -1398,6 +1398,8 @@ pub struct FramingState {
     crlf_ok: bool,
     error: Option<SecureError>,
     flags: u16,
+    max_name: u32,
+    max_value: u32,
     max_content_length: u64,
     max_target: usize,
     cl_value: u64,
@@ -1478,6 +1480,8 @@ impl FramingState {
             crlf_ok: true,
             error: None,
             flags,
+            max_name: config.max_name.min(u32::MAX as usize) as u32,
+            max_value: config.max_value.min(u32::MAX as usize) as u32,
             max_content_length: config.max_content_length,
             max_target: config.max_target,
             cl_value: 0,
@@ -1507,7 +1511,9 @@ impl FramingState {
         // `vzeroupper`. `Host` validation is deferred to `finish()` (or
         // flushed before any later framing header error in `header_slow`),
         // preserving exact first-error precedence.
-        if nlen > 0 && nlen <= 16 {
+        // Oversized names/values fall through to the single cold `header_slow`
+        // path so the hot SIMD loop keeps a single cold call site.
+        if nlen > 0 && nlen <= 16 && name.len <= self.max_name && value.len <= self.max_value {
             if nlen <= 8 {
                 if noff + 8 <= buf.len() {
                     let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap()) & (u64::MAX >> (64 - 8 * nlen));
@@ -1559,23 +1565,34 @@ impl FramingState {
         self.header_slow(buf, name, value, version);
     }
 
+    #[inline]
+    fn flush_deferred_host(&mut self, buf: &[u8]) -> bool {
+        if (self.flags & FS_HOST_UNCHECKED) != 0 {
+            self.flags &= !FS_HOST_UNCHECKED;
+            match span_bytes(buf, self.host_span) {
+                Ok(hb) if host_valid(hb) => {}
+                Ok(_) => { self.error = Some(SecureError::MalformedHost); return false; }
+                Err(e) => { self.error = Some(e); return false; }
+            }
+        }
+        true
+    }
+
     #[cold]
     #[inline(never)]
     fn header_slow(&mut self, buf: &[u8], name: Span, value: Span, version: u8) {
+        if name.len > self.max_name || value.len > self.max_value {
+            if !self.flush_deferred_host(buf) { return; }
+            self.error = Some(SecureError::TooLarge);
+            return;
+        }
         let nlen = name.len as usize;
         let noff = name.off as usize;
         let (has_us, name_kind) = classify_name_in_bounds(buf, noff, nlen);
         if name_kind == NameKind::Other && !has_us { return; }
         // Flush any deferred Host validation before another framing header
         // can record an error, preserving exact first-error precedence.
-        if (self.flags & FS_HOST_UNCHECKED) != 0 {
-            self.flags &= !FS_HOST_UNCHECKED;
-            match span_bytes(buf, self.host_span) {
-                Ok(hb) if host_valid(hb) => {}
-                Ok(_) => { self.error = Some(SecureError::MalformedHost); return; }
-                Err(e) => { self.error = Some(e); return; }
-            }
-        }
+        if !self.flush_deferred_host(buf) { return; }
         if let Err(e) = self.apply_framing(buf, name, value, version, has_us, name_kind) {
             self.error = Some(e);
         }
@@ -2997,6 +3014,72 @@ fn ref_host_valid(value: &[u8]) -> bool {
         assert_eq!(
             validate_preparsed_request_headers(dup_cl, &dup_hs, &c, Some(Span { off: 4, len: 2 }), 1, method).unwrap_err(),
             SecureError::DuplicateContentLength
+        );
+    }
+
+    #[test]
+    fn framing_state_enforces_max_name_and_max_value_with_precedence() {
+        let feed_all = |buf: &[u8], config: &SecureConfig| -> Result<SecureMetadata, SecureError> {
+            let mut st = FramingState::new(config);
+            for h in split(buf) {
+                let (s, l) = trim_span(buf, h.value.off as usize, h.value.len as usize);
+                st.header(buf, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+            }
+            st.finish(buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None)
+        };
+
+        // 1. Default max_name (256): exact boundary passes, 257 fails with TooLarge.
+        let c = cfg();
+        let mut ok_name = b"GET /x HTTP/1.1\r\nHost: a.com\r\n".to_vec();
+        ok_name.extend(core::iter::repeat_n(b'A', 256));
+        ok_name.extend_from_slice(b": v\r\n\r\n");
+        assert!(feed_all(&ok_name, &c).is_ok());
+
+        let mut bad_name = b"GET /x HTTP/1.1\r\nHost: a.com\r\n".to_vec();
+        bad_name.extend(core::iter::repeat_n(b'A', 257));
+        bad_name.extend_from_slice(b": v\r\n\r\n");
+        assert_eq!(feed_all(&bad_name, &c).unwrap_err(), SecureError::TooLarge);
+
+        // 2. Custom max_name and max_value: exact boundaries pass, +1 fails with TooLarge.
+        let custom = SecureConfig::new().with_max_name(12).with_max_value(16);
+        let ok_custom = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-1234567890: 0123456789abcdef\r\n\r\n";
+        assert!(feed_all(ok_custom, &custom).is_ok());
+        let bad_custom_name = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-12345678901: v\r\n\r\n";
+        assert_eq!(feed_all(bad_custom_name, &custom).unwrap_err(), SecureError::TooLarge);
+        let bad_custom_val = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Big: 0123456789abcdefg\r\n\r\n";
+        assert_eq!(feed_all(bad_custom_val, &custom).unwrap_err(), SecureError::TooLarge);
+
+        // 3. Deferred invalid Host before an oversized header: MalformedHost must win.
+        let mut bad_host_then_big = b"GET /x HTTP/1.1\r\nHost: bad..host\r\n".to_vec();
+        bad_host_then_big.extend(core::iter::repeat_n(b'A', 300));
+        bad_host_then_big.extend_from_slice(b": v\r\n\r\n");
+        assert_eq!(feed_all(&bad_host_then_big, &c).unwrap_err(), SecureError::MalformedHost);
+
+        let bad_host_then_big_val = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Big: 0123456789abcdefg\r\n\r\n";
+        assert_eq!(feed_all(bad_host_then_big_val, &custom).unwrap_err(), SecureError::MalformedHost);
+
+        // 4. Oversized Host itself: TooLarge wins over MalformedHost.
+        let oversized_host = b"GET /x HTTP/1.1\r\nHost: bad..host..0123456789\r\n\r\n";
+        assert_eq!(feed_all(oversized_host, &custom).unwrap_err(), SecureError::TooLarge);
+
+        // 5. Earlier framing error before an oversized header: earlier error wins.
+        let custom_val_only = SecureConfig::new().with_max_value(16);
+        let cl_err_then_big = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: abc\r\nX-Big: 0123456789abcdefg\r\n\r\n";
+        assert_eq!(feed_all(cl_err_then_big, &custom_val_only).unwrap_err(), SecureError::MalformedContentLength);
+
+        // 6. Oversized header that also contains '_': TooLarge wins over UnderscoreInHeaderName.
+        let big_us_name = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX_12345678901: v\r\n\r\n";
+        assert_eq!(feed_all(big_us_name, &custom).unwrap_err(), SecureError::TooLarge);
+
+        // 7. Oversized header followed by bare LF under strict_crlf: BareLineEnding wins in finish().
+        let mut st = FramingState::new(&custom);
+        let b_lf = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Big: 0123456789abcdefg\r\nX-Next: 1\n\r\n";
+        st.header(b_lf, Span { off: 17, len: 4 }, Span { off: 23, len: 5 }, 1, true);
+        st.header(b_lf, Span { off: 30, len: 5 }, Span { off: 37, len: 17 }, 1, true);
+        st.header(b_lf, Span { off: 56, len: 6 }, Span { off: 64, len: 1 }, 1, false);
+        assert_eq!(
+            st.finish(b_lf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(),
+            SecureError::BareLineEnding
         );
     }
 }
