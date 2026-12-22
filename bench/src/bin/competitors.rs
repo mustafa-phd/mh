@@ -379,122 +379,113 @@ fn decode_marb_pull_with_validate_trailers(
     }
 }
 
-#[inline]
-fn decode_httparse_chunked(buf: &[u8]) -> usize {
+#[inline(always)]
+fn decode_chunked_loop<T, FSize, FZero>(buf: &[u8], mut parse_size: FSize, on_zero: FZero) -> T
+where
+    T: Default,
+    FSize: FnMut(&[u8]) -> Option<(usize, usize)>,
+    FZero: FnOnce(&[u8], usize, usize) -> T,
+{
     let mut pos = 0usize;
     let mut total = 0usize;
     loop {
-        match httparse::parse_chunk_size(&buf[pos..]) {
-            Ok(httparse::Status::Complete((consumed, size))) => {
+        match parse_size(&buf[pos..]) {
+            Some((consumed, size)) => {
                 pos += consumed;
-                let size = size as usize;
                 if size == 0 {
-                    // Consume trailing CRLF (no trailers in these payloads).
-                    if buf.get(pos..pos + 2) == Some(b"\r\n") {
-                        return total;
-                    }
-                    return 0;
+                    return on_zero(buf, pos, total);
                 }
                 if pos + size + 2 > buf.len() {
-                    return 0;
+                    return T::default();
                 }
                 let chunk = &buf[pos..pos + size];
                 total += black_box(chunk).len();
                 pos += size + 2;
             }
-            _ => return 0,
+            None => return T::default(),
         }
     }
+}
+
+#[inline]
+fn decode_httparse_chunked(buf: &[u8]) -> usize {
+    decode_chunked_loop(
+        buf,
+        |s| match httparse::parse_chunk_size(s) {
+            Ok(httparse::Status::Complete((consumed, size))) => Some((consumed, size as usize)),
+            _ => None,
+        },
+        |buf, pos, total| {
+            // Consume trailing CRLF (no trailers in these payloads).
+            if buf.get(pos..pos + 2) == Some(b"\r\n") {
+                total
+            } else {
+                0
+            }
+        },
+    )
 }
 
 #[inline]
 fn decode_httparse_chunked_trailers(buf: &[u8]) -> (usize, usize) {
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    loop {
-        match httparse::parse_chunk_size(&buf[pos..]) {
-            Ok(httparse::Status::Complete((consumed, size))) => {
-                pos += consumed;
-                let size = size as usize;
-                if size == 0 {
-                    let mut trailers = [httparse::EMPTY_HEADER; 16];
-                    return match httparse::parse_headers(&buf[pos..], &mut trailers) {
-                        Ok(httparse::Status::Complete((t_consumed, parsed))) => {
-                            pos += t_consumed;
-                            black_box(parsed);
-                            if pos == buf.len() {
-                                (total, parsed.len())
-                            } else {
-                                (0, 0)
-                            }
-                        }
-                        _ => (0, 0),
-                    };
+    decode_chunked_loop(
+        buf,
+        |s| match httparse::parse_chunk_size(s) {
+            Ok(httparse::Status::Complete((consumed, size))) => Some((consumed, size as usize)),
+            _ => None,
+        },
+        |buf, pos, total| {
+            let mut trailers = [httparse::EMPTY_HEADER; 16];
+            match httparse::parse_headers(&buf[pos..], &mut trailers) {
+                Ok(httparse::Status::Complete((t_consumed, parsed))) => {
+                    black_box(parsed);
+                    if pos + t_consumed == buf.len() {
+                        (total, parsed.len())
+                    } else {
+                        (0, 0)
+                    }
                 }
-                if pos + size + 2 > buf.len() {
-                    return (0, 0);
-                }
-                let chunk = &buf[pos..pos + size];
-                total += black_box(chunk).len();
-                pos += size + 2;
+                _ => (0, 0),
             }
-            _ => return (0, 0),
-        }
-    }
+        },
+    )
 }
 
 #[inline]
 fn decode_ntex_chunked(buf: &[u8]) -> usize {
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    loop {
-        match ntex_httparse::parse_chunk_size(&buf[pos..]) {
+    decode_chunked_loop(
+        buf,
+        |s| match ntex_httparse::parse_chunk_size(s) {
             Ok(ntex_httparse::Status::Complete((consumed, size))) => {
-                pos += consumed;
-                let size = size as usize;
-                if size == 0 {
-                    if buf.get(pos..pos + 2) == Some(b"\r\n") {
-                        return total;
-                    }
-                    return 0;
-                }
-                if pos + size + 2 > buf.len() {
-                    return 0;
-                }
-                let chunk = &buf[pos..pos + size];
-                total += black_box(chunk).len();
-                pos += size + 2;
+                Some((consumed, size as usize))
             }
-            _ => return 0,
-        }
-    }
+            _ => None,
+        },
+        |buf, pos, total| {
+            if buf.get(pos..pos + 2) == Some(b"\r\n") {
+                total
+            } else {
+                0
+            }
+        },
+    )
 }
 
 #[inline]
 fn decode_ntex_chunked_trailers(buf: &[u8]) -> (usize, usize) {
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    loop {
-        match ntex_httparse::parse_chunk_size(&buf[pos..]) {
+    decode_chunked_loop(
+        buf,
+        |s| match ntex_httparse::parse_chunk_size(s) {
             Ok(ntex_httparse::Status::Complete((consumed, size))) => {
-                pos += consumed;
-                let size = size as usize;
-                if size == 0 {
-                    return match parse_ntex_headers::<16>(buf, pos) {
-                        Some((end, count)) if end == buf.len() => (total, count),
-                        _ => (0, 0),
-                    };
-                }
-                if pos + size + 2 > buf.len() {
-                    return (0, 0);
-                }
-                let chunk = &buf[pos..pos + size];
-                total += black_box(chunk).len();
-                pos += size + 2;
+                Some((consumed, size as usize))
             }
-            _ => return (0, 0),
-        }
-    }
+            _ => None,
+        },
+        |buf, pos, total| match parse_ntex_headers::<16>(buf, pos) {
+            Some((end, count)) if end == buf.len() => (total, count),
+            _ => (0, 0),
+        },
+    )
 }
 
 fn print_table(title: &str, results: &[BenchResult], baseline_ns: f64, baseline_label: &str) {
@@ -1364,5 +1355,47 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("chunk_large.bin")).unwrap(), cl_wire);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_decoders_reject_truncated_chunks() {
+        let cases: &[&[u8]] = &[
+            b"5\r\nabc",
+            b"5\r\nabcde",
+            b"5\r\nabcde\r",
+            b"5\r\nabcde\r\n4\r\nab",
+        ];
+        for &buf in cases {
+            assert_eq!(decode_httparse_chunked(buf), 0);
+            assert_eq!(decode_ntex_chunked(buf), 0);
+            assert_eq!(decode_httparse_chunked_trailers(buf), (0, 0));
+            assert_eq!(decode_ntex_chunked_trailers(buf), (0, 0));
+        }
+    }
+
+    #[test]
+    fn chunked_decoders_reject_missing_trailing_crlf() {
+        let valid = b"4\r\nWiki\r\n0\r\n\r\n";
+        assert_eq!(decode_httparse_chunked(valid), 4);
+        assert_eq!(decode_ntex_chunked(valid), 4);
+
+        let cases: &[&[u8]] = &[b"4\r\nWiki\r\n0\r\n", b"4\r\nWiki\r\n0\r\n\r"];
+        for &buf in cases {
+            assert_eq!(decode_httparse_chunked(buf), 0);
+            assert_eq!(decode_ntex_chunked(buf), 0);
+            assert_eq!(decode_httparse_chunked_trailers(buf), (0, 0));
+            assert_eq!(decode_ntex_chunked_trailers(buf), (0, 0));
+        }
+    }
+
+    #[test]
+    fn chunked_trailer_decoders_reject_trailing_garbage() {
+        let valid = b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\n";
+        assert_eq!(decode_httparse_chunked_trailers(valid), (4, 1));
+        assert_eq!(decode_ntex_chunked_trailers(valid), (4, 1));
+
+        let with_garbage = b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\nextra";
+        assert_eq!(decode_httparse_chunked_trailers(with_garbage), (0, 0));
+        assert_eq!(decode_ntex_chunked_trailers(with_garbage), (0, 0));
     }
 }

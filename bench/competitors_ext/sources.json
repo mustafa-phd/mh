@@ -66,16 +66,13 @@
     },
     {
       "name": "faf",
-      "repo": "TechEmpower/FrameworkBenchmarks",
-      "url": "https://github.com/TechEmpower/FrameworkBenchmarks.git",
-      "ref": "57d92fbec6f8fd7431bc77326dd0484e60c96e20",
-      "sparse_path": "frameworks/Rust/faf",
-      "lib_url": "https://github.com/errantmind/faf.git",
-      "lib_ref": "2b1456d3fb492811c173c1c467f656df543ffdc6",
-      "fetch_mode": "git-sparse",
+      "repo": "errantmind/faf",
+      "url": "https://github.com/errantmind/faf.git",
+      "ref": "2b1456d3fb492811c173c1c467f656df543ffdc6",
+      "fetch_mode": "git",
       "language": "rust",
       "capabilities": ["head"],
-      "notes": "Sparse checkout of frameworks/Rust/faf + errantmind/faf SSE4.2 parser (method + path + CRLFCRLF scan; no individual header extraction)."
+      "notes": "errantmind/faf SSE4.2 parser (method + path + CRLFCRLF scan; no individual header extraction)."
     }
   ]
 }
