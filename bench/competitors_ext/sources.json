@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "description": "Pinned upstream sources for the 7 external HTTP parser competitors from مصادر.txt.",
+  "competitors": [
+    {
+      "name": "picohttpparser",
+      "repo": "h2o/picohttpparser",
+      "url": "https://github.com/h2o/picohttpparser.git",
+      "ref": "dd573d8fa9264c646a400e96ce9f07dea6f156e4",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["head"],
+      "notes": "Scalar/SSE4.2 C HTTP/1.x parser (compiled with -O3 -march=native)."
+    },
+    {
+      "name": "picohttpparser-avx2",
+      "repo": "vkrasnov/picohttpparser",
+      "url": "https://github.com/vkrasnov/picohttpparser.git",
+      "ref": "3dedc7dc82b7fec1170a0cb382b03d2cd39291c5",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["head"],
+      "notes": "AVX2 fork of picohttpparser (compiled with -O3 -march=native)."
+    },
+    {
+      "name": "llhttp",
+      "repo": "nodejs/llhttp",
+      "url": "https://github.com/nodejs/llhttp/archive/refs/tags/release/v9.5.0.tar.gz",
+      "ref": "release/v9.5.0",
+      "commit": "ef74aca5c673d6f682214a63ec9f5d23aff977f4",
+      "fetch_mode": "tarball",
+      "language": "c",
+      "capabilities": ["head", "chunked"],
+      "notes": "Pre-generated C release archive (no Node.js required); benchmarks both request head and trailer-free chunked decoding."
+    },
+    {
+      "name": "h3",
+      "repo": "c9s/h3",
+      "url": "https://github.com/c9s/h3.git",
+      "ref": "09b9cafa554163b51ec37f0b6ef6d7f7d5705760",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["head"],
+      "notes": "C HTTP/1.x header parser; skips payloads with >20 headers due to upstream MAX_HEADER_SIZE=20."
+    },
+    {
+      "name": "uWebSockets",
+      "repo": "uNetworking/uWebSockets",
+      "url": "https://github.com/uNetworking/uWebSockets.git",
+      "ref": "05e6c8b55b4d28293cf23570f0f61318f8600560",
+      "fetch_mode": "git",
+      "language": "cpp20",
+      "capabilities": ["head"],
+      "notes": "Header-only C++20 HttpParser.h; skips HTTP/1.0 payloads because upstream intentionally only accepts HTTP/1.1."
+    },
+    {
+      "name": "hparse",
+      "repo": "nikneym/hparse",
+      "url": "https://github.com/nikneym/hparse.git",
+      "ref": "4fb3d836e804eab0469bb128f521ad00b1085731",
+      "fetch_mode": "git",
+      "language": "zig",
+      "capabilities": ["head"],
+      "notes": "Zig SIMD HTTP/1.x parser (requires zig >= 0.15)."
+    },
+    {
+      "name": "faf",
+      "repo": "TechEmpower/FrameworkBenchmarks",
+      "url": "https://github.com/TechEmpower/FrameworkBenchmarks.git",
+      "ref": "57d92fbec6f8fd7431bc77326dd0484e60c96e20",
+      "sparse_path": "frameworks/Rust/faf",
+      "lib_url": "https://github.com/errantmind/faf.git",
+      "lib_ref": "2b1456d3fb492811c173c1c467f656df543ffdc6",
+      "fetch_mode": "git-sparse",
+      "language": "rust",
+      "capabilities": ["head"],
+      "notes": "Sparse checkout of frameworks/Rust/faf + errantmind/faf SSE4.2 parser (method + path + CRLFCRLF scan; no individual header extraction)."
+    }
+  ]
+}

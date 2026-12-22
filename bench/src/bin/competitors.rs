@@ -806,13 +806,113 @@ fn verify_all_parsers(
     }
 }
 
+fn export_payloads_to_dir(
+    dir: &std::path::Path,
+    payloads: &[(&str, Vec<u8>)],
+    chunk_small: (&[u8], usize),
+    chunk_large: (&[u8], usize),
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut manifest = String::from("kind\tname\tfilename\twire_bytes\texpected_count\n");
+    let mut out = marbhttp_header::span::Request::default();
+
+    for (name, buf) in payloads {
+        let consumed = marbhttp_header::span::parse_request(buf, &mut out).map_err(|e| {
+            std::io::Error::other(format!("marb-normal failed on {}: {:?}", name, e))
+        })?;
+        assert_eq!(consumed, buf.len(), "consumed mismatch on {}", name);
+        let filename = format!("head_{}.bin", name);
+        std::fs::write(dir.join(&filename), buf)?;
+        manifest.push_str(&format!(
+            "head\t{}\t{}\t{}\t{}\n",
+            name,
+            filename,
+            buf.len(),
+            out.count
+        ));
+    }
+
+    for (name, filename, wire, expected_body) in [
+        ("chunk-small", "chunk_small.bin", chunk_small.0, chunk_small.1),
+        ("chunk-large", "chunk_large.bin", chunk_large.0, chunk_large.1),
+    ] {
+        std::fs::write(dir.join(filename), wire)?;
+        manifest.push_str(&format!(
+            "chunked\t{}\t{}\t{}\t{}\n",
+            name,
+            filename,
+            wire.len(),
+            expected_body
+        ));
+    }
+
+    std::fs::write(dir.join("manifest.tsv"), manifest)?;
+    Ok(())
+}
+
+fn print_tsv_row(kind: &str, payload: &str, wire_bytes: usize, r: &BenchResult) {
+    println!(
+        "{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{:.4}\tok",
+        kind, payload, r.name, wire_bytes, r.ns_per_iter, r.m_req_s, r.gib_s
+    );
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut export_dir: Option<String> = None;
+    let mut tsv_mode = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--export-payloads" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("error: --export-payloads requires a directory argument");
+                    std::process::exit(2);
+                }
+                export_dir = Some(args[idx].clone());
+            }
+            "--tsv" => {
+                tsv_mode = true;
+            }
+            "--help" | "-h" => {
+                eprintln!(
+                    "Usage: competitors [--export-payloads <dir>] [--tsv]\n\
+                     \n\
+                     Options:\n\
+                     \x20 --export-payloads <dir>  Export exact head and chunked payloads + manifest.tsv and exit.\n\
+                     \x20 --tsv                    Emit structured TSV rows instead of Markdown tables."
+                );
+                return;
+            }
+            other => {
+                eprintln!("error: unknown argument '{}'", other);
+                std::process::exit(2);
+            }
+        }
+        idx += 1;
+    }
+
     let payloads = build_http_payloads();
     let response_payloads = build_response_payloads();
     let (cs_wire, cs_body) = build_chunked_payload(8, 64);
     let (cl_wire, cl_body) = build_chunked_payload(64, 1024);
     let (cst_wire, cst_body) = build_chunked_payload_with_trailers(8, 64, SAMPLE_TRAILERS);
     let (clt_wire, clt_body) = build_chunked_payload_with_trailers(64, 1024, SAMPLE_TRAILERS);
+
+    if let Some(dir) = export_dir {
+        export_payloads_to_dir(
+            std::path::Path::new(&dir),
+            &payloads,
+            (&cs_wire, cs_body),
+            (&cl_wire, cl_body),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to export payloads to '{}': {}", dir, e);
+            std::process::exit(1);
+        });
+        return;
+    }
 
     verify_all_parsers(
         &payloads,
@@ -822,6 +922,134 @@ fn main() {
         (&cst_wire, cst_body, 3),
         (&clt_wire, clt_body, 3),
     );
+
+    if tsv_mode {
+        println!("kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus");
+        for (label, buf) in &payloads {
+            let len = buf.len();
+            let mut out = marbhttp_header::span::Request::default();
+            let r_norm = run_bench("marb-normal", len, || parse_marb_normal(black_box(buf), &mut out));
+            let r_lazy = run_bench("marb-lazy", len, || parse_marb_lazy(black_box(buf)));
+            let r_lazy_h = run_bench("marb-lazy+Host", len, || parse_marb_lazy_host(black_box(buf)));
+            let r_sec = run_bench("marb-secure", len, || parse_marb_secure(black_box(buf), &mut out));
+            let r_hp = run_bench("httparse", len, || parse_httparse(black_box(buf)));
+            let r_ntex = run_bench("ntex-httparse", len, || parse_ntex_httparse(black_box(buf)));
+            for r in [&r_norm, &r_lazy, &r_lazy_h, &r_sec, &r_hp, &r_ntex] {
+                print_tsv_row("head", label, len, r);
+            }
+        }
+
+        let fc = BodyConfig::default();
+        let sc = SecureBodyConfig::default();
+        for (label, wire) in [
+            ("chunk-small", cs_wire.as_slice()),
+            ("chunk-large", cl_wire.as_slice()),
+        ] {
+            let r_eager = run_bench("marb-body-eager", wire.len(), || {
+                let mut n = 0usize;
+                decode_chunked_with(black_box(wire), &fc, |s| n += s.len()).unwrap();
+                n
+            });
+            let r_lazy = run_bench("marb-body-lazy", wire.len(), || {
+                let mut d = ChunkedDecoder::new(fc);
+                let mut pos = 0usize;
+                let mut n = 0usize;
+                while let Frame::Data(s) = d.next_frame(&black_box(wire)[pos..]).unwrap() {
+                    pos += d.last_advance();
+                    n += s.len();
+                }
+                n
+            });
+            let r_sec = run_bench("marb-body-secure", wire.len(), || {
+                let mut n = 0usize;
+                decode_secure_chunked_with(black_box(wire), &sc, |s| n += s.len()).unwrap();
+                n
+            });
+            let r_sec_pull = run_bench("marb-body-sec-pull", wire.len(), || {
+                decode_marb_secure_pull(black_box(wire), sc)
+            });
+            let r_hp = run_bench("httparse-chunked", wire.len(), || {
+                decode_httparse_chunked(black_box(wire))
+            });
+            let r_ntex = run_bench("ntex-chunked", wire.len(), || {
+                decode_ntex_chunked(black_box(wire))
+            });
+            for r in [&r_eager, &r_lazy, &r_sec, &r_sec_pull, &r_hp, &r_ntex] {
+                print_tsv_row("chunked", label, wire.len(), r);
+            }
+        }
+
+        let range_req: &[u8] = b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n";
+        let range_val: &str = "bytes=0-499, 500-999, 1000-1499";
+        assert!(http_range_header::parse_range_header(range_val).is_ok());
+
+        let r_range_only = run_bench("http-range-header", range_val.len(), || {
+            http_range_header::parse_range_header(black_box(range_val))
+                .map(|r| r.len())
+                .unwrap_or(0)
+        });
+        let r_marb_range = run_bench("marb-lazy+range", range_req.len(), || {
+            match marbhttp_header::lazy::parse_head(black_box(range_req)) {
+                Ok((h, _)) => match marbhttp_header::lazy::get_header(range_req, &h, b"Range") {
+                    Some(sp) => {
+                        let s = std::str::from_utf8(
+                            &range_req[sp.off as usize..(sp.off + sp.len) as usize],
+                        )
+                        .unwrap();
+                        http_range_header::parse_range_header(s)
+                            .map(|r| r.len())
+                            .unwrap_or(0)
+                    }
+                    None => 0,
+                },
+                Err(_) => 0,
+            }
+        });
+        let r_hp_range = run_bench("httparse+range", range_req.len(), || {
+            let mut hdrs = [httparse::EMPTY_HEADER; 16];
+            let mut req = httparse::Request::new(&mut hdrs);
+            match req.parse(black_box(range_req)) {
+                Ok(httparse::Status::Complete(_)) => {
+                    for h in req.headers.iter() {
+                        if h.name.eq_ignore_ascii_case("Range") {
+                            let s = std::str::from_utf8(h.value).unwrap();
+                            return http_range_header::parse_range_header(s)
+                                .map(|r| r.len())
+                                .unwrap_or(0);
+                        }
+                    }
+                    0
+                }
+                _ => 0,
+            }
+        });
+        let r_marb_norm_range = run_bench("marb-norm+range", range_req.len(), || {
+            let mut out = marbhttp_header::span::Request::default();
+            match marbhttp_header::span::parse_request(black_box(range_req), &mut out) {
+                Ok(_) => {
+                    for h in &out.headers[..out.count] {
+                        let name =
+                            &range_req[h.name.off as usize..(h.name.off + h.name.len) as usize];
+                        if name.eq_ignore_ascii_case(b"Range") {
+                            let val = &range_req
+                                [h.value.off as usize..(h.value.off + h.value.len) as usize];
+                            let s = std::str::from_utf8(val).unwrap();
+                            return http_range_header::parse_range_header(s)
+                                .map(|r| r.len())
+                                .unwrap_or(0);
+                        }
+                    }
+                    0
+                }
+                Err(_) => 0,
+            }
+        });
+        print_tsv_row("range", "range-req", range_req.len(), &r_marb_norm_range);
+        print_tsv_row("range", "range-req", range_req.len(), &r_marb_range);
+        print_tsv_row("range", "range-req", range_req.len(), &r_hp_range);
+        print_tsv_row("range", "range-req", range_val.len(), &r_range_only);
+        return;
+    }
 
     println!("# marbhttp vs Rust Competitors Benchmark");
     println!(
@@ -1172,5 +1400,33 @@ mod tests {
             (&cst_wire, cst_body, 3),
             (&clt_wire, clt_body, 3),
         );
+    }
+
+    #[test]
+    fn export_payloads_writes_exact_files_and_manifest() {
+        let payloads = build_http_payloads();
+        let (cs_wire, cs_body) = build_chunked_payload(8, 64);
+        let (cl_wire, cl_body) = build_chunked_payload(64, 1024);
+        let dir = std::env::temp_dir().join(format!(
+            "marbhttp_export_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        export_payloads_to_dir(&dir, &payloads, (&cs_wire, cs_body), (&cl_wire, cl_body))
+            .expect("export_payloads_to_dir failed");
+
+        let manifest = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
+        let lines: Vec<&str> = manifest.lines().collect();
+        assert_eq!(lines.len(), 1 + 8 + 2);
+        assert_eq!(lines[0], "kind\tname\tfilename\twire_bytes\texpected_count");
+
+        for (name, buf) in &payloads {
+            let exported = std::fs::read(dir.join(format!("head_{}.bin", name))).unwrap();
+            assert_eq!(exported, *buf, "exported head payload {} mismatch", name);
+        }
+        assert_eq!(std::fs::read(dir.join("chunk_small.bin")).unwrap(), cs_wire);
+        assert_eq!(std::fs::read(dir.join("chunk_large.bin")).unwrap(), cl_wire);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
