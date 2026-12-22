@@ -43,15 +43,28 @@ fn map_parse_err(e: Error) -> marbhttp_header_secure::ParseError { match e { Err
 /// parse_request_secure_inner below; this wrapper is the
 /// only reset point, so no early return inside can forget it.
 pub fn parse_request_secure<const N: usize>(buf: &[u8], out: &mut RequestN<N>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
-    let r = parse_request_secure_inner(buf, out, config);
+    let r = parse_request_secure_inner(buf, out, None, config);
     if r.is_err() { reset_request(out); }
     r
 }
-// Shared Complete path for the secure entry points: the
-// strict-CRLF span checks and the framing validation. One
-// definition, so the resumable entry cannot drift from the
-// single-shot entry.
-fn secure_complete<const N: usize>(buf: &[u8], out: &mut RequestN<N>, n: usize, config: &SecureConfig, max_head: usize) -> Result<SecureStatus, SecureError> {
+// Shared Complete path for the secure entry points: head-limit
+// guard, strict-CRLF span checks, framing validation, and
+// SecureOutcome construction. One definition, so the resumable
+// entry cannot drift from the single-shot entry.
+//
+// When `framing` is `Some` (single-shot fused entry), the parse
+// fed every header to `framing` as it was produced and recorded
+// each header line's terminator kind, so header terminators need
+// no walk here (syntax guarantees the bytes between a trimmed
+// value end and its terminator are only the OWS the parser
+// trimmed, so "the terminator was CR" and "CRLF follows the
+// trimmed value" are the same fact), and validation runs in the
+// validator's own order: method gate, header-count cap, then
+// `framing.finish`. When `framing` is `None` (resumable entry),
+// header terminators are checked via spans and framing is
+// validated via `validate_request_headers`.
+#[inline(always)]
+fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: Option<&FramingState>) -> Result<SecureStatus, SecureError> {
     if n > max_head { return Err(SecureError::TooLarge); }
     // Strict CRLF is checked via spans, not a byte scan.
     // Syntax already rejects bare CR inside names, values
@@ -74,55 +87,36 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &mut RequestN<N>, n: usize, 
         // SP + version(8 bytes) = terminator start.
         let req_end = moff + out.method.len as usize + 1 + out.path.len as usize + 1 + 8;
         if req_end + 1 >= n || buf[req_end] != b'\r' || buf[req_end + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
-        // Each header terminator: from the trimmed value
-        // end, skip trailing OWS (already trimmed, so
-        // usually 0 bytes), then require CRLF.
-        for h in &out.headers[..out.count] {
-            let mut j = h.value.off as usize + h.value.len as usize;
-            while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
-            if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
+        // Each header terminator: recorded during the parse on
+        // the fused path, or walked from the trimmed value end
+        // past trailing OWS (usually 0 bytes) on the resumable path.
+        match framing {
+            Some(f) => {
+                if !f.crlf_ok() { return Err(SecureError::BareLineEnding); }
+            }
+            None => {
+                for h in &out.headers[..out.count] {
+                    let mut j = h.value.off as usize + h.value.len as usize;
+                    while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
+                    if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
+                }
+            }
         }
         // Blank line: last two header bytes must be CRLF.
         if n < 2 || buf[n - 2] != b'\r' || buf[n - 1] != b'\n' { return Err(SecureError::BareLineEnding); }
     }
-    let meta = marbhttp_header_secure::validate_request_headers(buf, &out.headers[..out.count], config, Some(out.path), out.version, Some(out.method), true)?;
-    Ok(SecureStatus::Complete(SecureOutcome { consumed: n, method: out.method, path: out.path, version: out.version, header_count: out.count, content_length: meta.content_length, is_chunked: meta.is_chunked, host: meta.host, upgrade: meta.upgrade, h2c_upgrade: meta.h2c_upgrade }))
-}
-// Complete path for the fused single-shot entry: the parse
-// fed every header to `framing` (FramingState) as it was
-// produced, so what remains is the wrapper-level verdicts in
-// the validator's own order — head cap, strict CRLF, the
-// method gate, the header-count cap — and then the state's
-// post-header verdicts. Header terminators need no walk
-// here: the parser recorded each line's terminator kind as
-// it emitted the header, and syntax guarantees the bytes
-// between a trimmed value end and its terminator are only
-// the OWS the parser trimmed, so "the terminator was CR"
-// and "CRLF follows the trimmed value" are the same fact.
-fn secure_complete_fused<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: &FramingState) -> Result<SecureStatus, SecureError> {
-    if n > max_head { return Err(SecureError::TooLarge); }
-    if config.strict_crlf {
-        // Leading empty lines, buf[0..method.off].
-        let moff = out.method.off as usize;
-        for i in 0..moff {
-            if buf[i] == b'\n' && (i == 0 || buf[i - 1] != b'\r') { return Err(SecureError::BareLineEnding); }
-            if buf[i] == b'\r' && (i + 1 >= moff || buf[i + 1] != b'\n') { return Err(SecureError::BareLineEnding); }
+    let meta = match framing {
+        Some(f) => {
+            marbhttp_header_secure::validate_method(buf, out.method, config)?;
+            if out.count > config.max_headers { return Err(SecureError::TooLarge); }
+            f.finish(buf, Some(out.method), Some(out.path), out.version, None)?
         }
-        // Request-line terminator: method + SP + path +
-        // SP + version(8 bytes) = terminator start.
-        let req_end = moff + out.method.len as usize + 1 + out.path.len as usize + 1 + 8;
-        if req_end + 1 >= n || buf[req_end] != b'\r' || buf[req_end + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
-        // Each header terminator: recorded during the parse.
-        if !framing.crlf_ok() { return Err(SecureError::BareLineEnding); }
-        // Blank line: last two header bytes must be CRLF.
-        if n < 2 || buf[n - 2] != b'\r' || buf[n - 1] != b'\n' { return Err(SecureError::BareLineEnding); }
-    }
-    marbhttp_header_secure::validate_method(buf, out.method, config)?;
-    if out.count > config.max_headers { return Err(SecureError::TooLarge); }
-    let meta = framing.finish(buf, Some(out.method), Some(out.path), out.version, None)?;
+        None => marbhttp_header_secure::validate_request_headers(buf, &out.headers[..out.count], config, Some(out.path), out.version, Some(out.method), true)?,
+    };
     Ok(SecureStatus::Complete(SecureOutcome { consumed: n, method: out.method, path: out.path, version: out.version, header_count: out.count, content_length: meta.content_length, is_chunked: meta.is_chunked, host: meta.host, upgrade: meta.upgrade, h2c_upgrade: meta.h2c_upgrade }))
 }
-fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
+#[inline(always)]
+fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: Option<&mut ParseCursor>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
     // Secure mode caps leading empty lines (default 1); syntax
     // keeps unlimited skipping.
     if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines { return Err(SecureError::TooManyLeadingEmptyLines); }
@@ -134,26 +128,35 @@ fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>,
     // even with megabytes of body after the headers.
     let prefix_len = if buf.len() > max_head { (max_head + 1).min(crate::simd::MAX_TOTAL) } else { buf.len() };
     let prefix = &buf[..prefix_len];
-    let mut framing = FramingState::new(config);
-    match parse_request_internal_fused(prefix, out, &mut framing) {
-        Ok(n) => secure_complete_fused(buf, out, n, config, max_head, &framing),
-        Err(Error::Incomplete) => {
+    let err = match cursor {
+        None => {
+            let mut framing = FramingState::new(config);
+            match parse_request_internal_fused(prefix, out, &mut framing) {
+                Ok(n) => return secure_complete(buf, out, n, config, max_head, Some(&framing)),
+                Err(e) => e,
+            }
+        }
+        Some(cursor) => match parse_request_internal_resume(prefix, out, cursor) {
+            Ok(n) => return secure_complete(buf, out, n, config, max_head, None),
+            Err(e) => e,
+        },
+    };
+    match err {
+        Error::Incomplete => {
             if buf.len() > max_head { return Err(SecureError::TooLarge); }
             Ok(SecureStatus::Partial)
         }
-        Err(e) => {
-            // Cap only from the parser, never re-counted here.
-            // The parser returns TooManyHeaders exactly when it
-            // reaches a header past the cap (before parsing that
-            // line, so an earlier bad
-            // line still fails first, with Parse(Invalid)),
-            // and secure maps only that signal to TooLarge.
-            // parse_request_internal, not parse_request, is
-            // used above so the signal is not mapped away
-            // to Invalid before it reaches this arm.
-            if e == Error::TooManyHeaders { return Err(SecureError::TooLarge); }
-            Err(SecureError::Parse(map_parse_err(e)))
-        },
+        // Cap only from the parser, never re-counted here.
+        // The parser returns TooManyHeaders exactly when it
+        // reaches a header past the cap (before parsing that
+        // line, so an earlier bad
+        // line still fails first, with Parse(Invalid)),
+        // and secure maps only that signal to TooLarge.
+        // parse_request_internal, not parse_request, is
+        // used above so the signal is not mapped away
+        // to Invalid before it reaches this arm.
+        Error::TooManyHeaders => Err(SecureError::TooLarge),
+        e => Err(SecureError::Parse(map_parse_err(e))),
     }
 }
 /// Convenience wrapper with the secure defaults, for callers
@@ -170,7 +173,7 @@ pub fn parse_request_secure_default<const N: usize>(buf: &[u8], out: &mut Reques
 /// `Partial` leaves `out` and the cursor intact for the next call;
 /// any `Err` resets both.
 pub fn parse_request_secure_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
-    let r = parse_request_secure_inner_resume(buf, out, cursor, config);
+    let r = parse_request_secure_inner(buf, out, Some(cursor), config);
     if r.is_err() { reset_request(out); *cursor = ParseCursor::default(); }
     r
 }
@@ -179,23 +182,6 @@ pub fn parse_request_secure_resume<const N: usize>(buf: &[u8], out: &mut Request
 pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<SecureStatus, SecureError> {
     let cfg = SecureConfig { max_headers: N, ..Default::default() };
     parse_request_secure_resume(buf, out, cursor, &cfg)
-}
-fn parse_request_secure_inner_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
-    if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines { return Err(SecureError::TooManyLeadingEmptyLines); }
-    let max_head = config.max_head.min(crate::simd::MAX_TOTAL);
-    let prefix_len = if buf.len() > max_head { (max_head + 1).min(crate::simd::MAX_TOTAL) } else { buf.len() };
-    let prefix = &buf[..prefix_len];
-    match parse_request_internal_resume(prefix, out, cursor) {
-        Ok(n) => secure_complete(buf, out, n, config, max_head),
-        Err(Error::Incomplete) => {
-            if buf.len() > max_head { return Err(SecureError::TooLarge); }
-            Ok(SecureStatus::Partial)
-        }
-        Err(e) => {
-            if e == Error::TooManyHeaders { return Err(SecureError::TooLarge); }
-            Err(SecureError::Parse(map_parse_err(e)))
-        },
-    }
 }
 /// Response validator facade over marbhttp-header-secure: the
 /// header types are the secure crate's own, so the slice is
