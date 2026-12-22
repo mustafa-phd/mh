@@ -393,16 +393,17 @@ cannot make for a downstream; the caller must handle them:
 
 ## Secure entry
 
-The secure entry is `span::parse_request_secure`. It parses with the span parser, validating framing in the same pass, and returns method/path/version plus framing metadata (parsed Content-Length, is_chunked, Host span), so the caller never re-parses or re-searches.
+The secure entries are `span::parse_request_secure` (for requests) and `span::parse_response_secure` (for responses). Both parse with the span parser, validating framing in the same single pass, and return start-line spans/status plus framing metadata (parsed `Content-Length`, `is_chunked`, `Upgrade`, `h2c_upgrade`, and `Host` for requests), so the caller never re-parses or re-searches.
 
-- Method whitelist first: unknown methods fail with `UnknownMethod` before any framing check. `allow_any_method` lifts the whitelist; the method must still be a token.
-- Host: validated per RFC 3986 uri-host [:port] with a const table, single port colon, IPv6 brackets, no '@'/'/'/'?'/'#'. An empty port (`example.com:`) is no port (RFC 3986 port is *DIGIT); CONNECT still requires a non-empty port. Ambiguous IP forms (RFC 3986 §7.4) are rejected. Any header name containing '_' is rejected by default; with `strict_no_underscores = false`, a name that normalises to a security header is still rejected.
-- Request-target: form-checked per RFC 9112 §3.2 with RFC 3986 pchar bytes, and capped at `max_target`.
+- Method whitelist first (requests): unknown methods fail with `UnknownMethod` before any framing check. `allow_any_method` lifts the whitelist; the method must still be a token.
+- Host (requests): validated per RFC 3986 uri-host [:port] with a const table, single port colon, IPv6 brackets, no '@'/'/'/'?'/'#'. An empty port (`example.com:`) is no port (RFC 3986 port is *DIGIT); CONNECT still requires a non-empty port. Ambiguous IP forms (RFC 3986 §7.4) are rejected. Any header name containing '_' is rejected by default; with `strict_no_underscores = false`, a name that normalises to a security header is still rejected.
+- Request-target (requests): form-checked per RFC 9112 §3.2 with RFC 3986 pchar bytes, and capped at `max_target`.
 - Content-Length: digits only, capped at `max_content_length`. A request with neither Content-Length nor Transfer-Encoding has an empty body (RFC 9112 §6.3) and is accepted, for every method.
 - A `Connection` header listing Content-Length, Transfer-Encoding, or Host is rejected.
-- Transfer-Encoding: exactly "chunked" by default; rejected in HTTP/1.0; a list ending in chunked only with explicit `allow_te_list = true`.
-- Host is required for HTTP/1.1 requests only (not 1.0, not responses); the separate response validator does not require Host and does no absolute-form matching.
-- Limits are on the consumed header length `n`, not on `buf.len()`: a POST with a 2 MiB body in the same buffer passes if its headers fit `max_head`.
+- Transfer-Encoding: exactly "chunked" by default; rejected in HTTP/1.0 (for both requests and responses); a list ending in chunked only with explicit `allow_te_list = true`.
+- Host is required for HTTP/1.1 requests only (not 1.0, not responses); `parse_response_secure` and `validate_response_headers` do not require Host and do no absolute-form matching.
+- Response status framing (RFC 9112 §6.3): `parse_response_secure` rejects `Content-Length` or `Transfer-Encoding` on `1xx`, `204`, and `304` responses with `SecureError::UnexpectedBody`. Passing `&SecureResponseOutcome` to `marbhttp_body_secure::framing_from_secure_response_outcome` enforces the same status precedence (`1xx`/`204`/`304` -> `NoBody`, else `Chunked`, `ContentLength`, or `CloseDelimited`). Responses to `HEAD` requests and `2xx` responses to `CONNECT` requests also carry no message body, which cannot be inferred from the response head alone and remains the caller's responsibility.
+- Limits are on the consumed header length `n`, not on `buf.len()`: a POST or 200 response with a 2 MiB body in the same buffer passes if its headers fit `max_head`. Both complete and incomplete heads exceeding `max_head` return `SecureError::TooLarge`, and `RequestN<N>` / `ResponseN<N>` is reset on every error.
 - Dispatch is by name length first (Host 4, Content-Length 14, Transfer-Encoding 17), then one case-insensitive compare per header; TE bytes and Host characters use const tables.
 - Errors are granular: each framing failure is a distinct `SecureError` variant, so a caller can count rejections by variant for Prometheus / OpenTelemetry without parsing strings.
 
@@ -416,13 +417,18 @@ The secure entry is `span::parse_request_secure`. It parses with the span parser
 - CRLF-only downstreams and chunk extensions: see items 3
   and 4 below; they are strict-API compatibility
   decisions.
-- A full span response parser: the span parser currently parses
-  requests only. The response validator in Secure mode
-  validates a header list (CL/TE/framing, no Host
-  requirement); it is not a response parser, and it is not
-  claimed as one. A full response parser with status/reason
-  and a chunked body parser is future work and is not
-  claimed here.
+- Resumable response parsing: `span::parse_response` and
+  `span::parse_response_secure` (plus `parse_response_secure_default`)
+  provide full single-shot span response parsing with fused framing
+  validation (`SecureResponseOutcome` / `SecureResponseStatus`), and
+  `marbhttp-body` / `marbhttp-body-secure` provide body decoding
+  (`framing_from_secure_response_outcome`). A resumable `ParseCursor`
+  response entry point is not yet implemented; callers with fragmented
+  response heads use the single-shot entry with a bounded buffer and
+  timeout. Note that `HEAD` and `2xx CONNECT` responses have no message
+  body per RFC 9112 §6.3 and cannot be identified from the response head
+  alone, so suppressing body reads for those responses remains the
+  caller's responsibility.
 - AVX2 / ARM NEON dispatch: implemented (see "Dispatch hierarchy, SWAR, and
   verdict parity" above). SVE/SVE2 are future work
   (nightly-only intrinsics), not claimed.

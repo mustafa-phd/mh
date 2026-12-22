@@ -309,22 +309,12 @@ fn parse_marb_response_secure(
     out: &mut marbhttp_header::span::Response,
     cfg: &SecureConfig,
 ) -> usize {
-    match marbhttp_header::span::parse_response(buf, out) {
-        Ok(n) => match marbhttp_header::span::validate_response_headers(
-            buf,
-            &out.headers,
-            out.count,
-            cfg,
-            out.version,
-            Some(out.code),
-        ) {
-            Ok(meta) => {
-                black_box(meta);
-                n + out.count
-            }
-            Err(_) => 0,
-        },
-        Err(_) => 0,
+    match marbhttp_header::span::parse_response_secure(buf, out, cfg) {
+        Ok(marbhttp_header::span::SecureResponseStatus::Complete(o)) => {
+            black_box(o);
+            o.consumed + o.header_count
+        }
+        _ => 0,
     }
 }
 

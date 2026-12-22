@@ -57,6 +57,19 @@ unsafe fn parse_request_tight_accum<const N: usize, const FUSED: bool>(buf: &[u8
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
 pub(crate) unsafe fn parse_response_tight<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+    unsafe { parse_response_tight_accum::<N, false>(buf, out, None) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+pub(crate) unsafe fn parse_response_tight_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    unsafe { parse_response_tight_accum::<N, true>(buf, out, Some(accum)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[inline]
+unsafe fn parse_response_tight_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
     debug_assert!(total <= MAX_TOTAL);
     let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
@@ -67,9 +80,9 @@ pub(crate) unsafe fn parse_response_tight<const N: usize>(buf: &[u8], out: &mut 
         }
     };
     let res = if total < 64 {
-        swar_parse_headers_into_const::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
+        swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
     } else {
-        unsafe { avx512_parse_headers_into::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) }
+        unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
     };
     match res {
         Ok((end, count)) => {
@@ -89,6 +102,19 @@ pub(crate) unsafe fn parse_response_tight<const N: usize>(buf: &[u8], out: &mut 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2")]
 pub(crate) unsafe fn parse_response_tight_small<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+    unsafe { parse_response_tight_small_accum::<N, false>(buf, out, None) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2")]
+pub(crate) unsafe fn parse_response_tight_small_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    unsafe { parse_response_tight_small_accum::<N, true>(buf, out, Some(accum)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2")]
+#[inline]
+unsafe fn parse_response_tight_small_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
     debug_assert!(total <= MAX_TOTAL);
     let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
@@ -98,7 +124,7 @@ pub(crate) unsafe fn parse_response_tight_small<const N: usize>(buf: &[u8], out:
             return Err(e);
         }
     };
-    match unsafe { crate::simd::avx2::avx2_parse_headers_into::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) } {
+    match unsafe { crate::simd::avx2::avx2_parse_headers_into::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) } {
         Ok((end, count)) => {
             out.version = version_val;
             out.code = code;
