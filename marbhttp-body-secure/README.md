@@ -37,20 +37,28 @@ models).
   terminator error beats a trailer error; `BodyTooLarge` at a
   size line beats a trailer error.
 - `SecureClDecoder`: zero-copy streaming/pull Content-Length
-  decoder (`new`, `next_frame`, `last_advance`, `remaining`,
-  `total_decoded`, `is_done`). Enforces `max_body` up front and
-  never presents a truncated body as `Frame::End`.
+  decoder (`new`, `step`, `next_frame`, `last_advance`, `remaining`,
+  `total_decoded`, `is_done`). Prefer `step()` returning
+  `Result<Step<'a>, SecureBodyError>` so every non-fatal arm
+  carries `consumed` directly. Enforces `max_body` up front and
+  never presents a truncated body as `End`.
 - `SecureChunkedDecoder`: zero-copy streaming/pull chunked
-  decoder (`new`, `next_frame`, `last_advance`, `total_decoded`,
-  `total_read`, `is_done`), matching `marbhttp-body`'s buffer
-  contract while enforcing all `SecureBodyConfig` invariants
-  incrementally (strict CRLF, 16-digit chunk size overflow,
-  `max_body`, `max_extension`, `max_trailers`,
-  `max_trailer_line`, `overhead_exceeded`, O(N) incremental
-  trailer cursor, and SWAR framing/tchar/control trailer
-  validation).
-- `Frame`: re-exported from `marbhttp-body` (`Data(&[u8])`,
-  `End { trailers: &[u8] }`).
+  decoder (`new`, `step`, `next_frame`, `last_advance`,
+  `total_decoded`, `total_read`, `is_done`), matching
+  `marbhttp-body`'s buffer contract while enforcing all
+  `SecureBodyConfig` invariants incrementally (strict CRLF,
+  16-digit chunk size overflow, `max_body`, `max_extension`,
+  `max_trailers`, `max_trailer_line`, `overhead_exceeded`, O(N)
+  incremental trailer cursor, and SWAR framing/tchar/control
+  trailer validation before returning `Step::End` / `Frame::End`).
+- `Step` / `Frame`: re-exported from `marbhttp-body` (`Step` is
+  `#[must_use]` with `Data { data, consumed }`,
+  `End { trailers, consumed }`, and `Incomplete { consumed }`).
+- `SecureBodyConfig::new().with_*()`: `const fn` fluent builders
+  (`with_max_body`, `with_max_extension`, `with_strict_crlf`,
+  `with_strict_no_underscores`, `with_max_trailers`,
+  `with_max_trailer_line`) alongside existing public fields and
+  `Default`.
 - `validate_trailers(raw, config)`: the shared SWAR-accelerated
   trailer validator. Per line: 8-byte SWAR scan for CRLF, colon,
   and printable ASCII control filtering; colon with non-empty

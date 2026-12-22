@@ -30,13 +30,17 @@ yields).
   decode, one zero-copy data slice per `f` call, returns total
   consumed (framing + data + trailers + final CRLF).
 - `ChunkedDecoder` / `ClDecoder`: pull (lazy) decoders, the
-  Normal lazy body API. Buffer model: the caller keeps ONE
-  contiguous input buffer and passes its unconsumed suffix on
-  every call, advancing by `last_advance()` after each Ok
-  frame AND after each `Incomplete` (on `Incomplete`,
-  `last_advance()` reports framing bytes consumed into state
-  by that call, and the caller must advance by it, extend the
-  SAME buffer, and retry from the new start). State is
+  Normal lazy body API. Recommended entry point is `step(buf)`
+  returning `Result<Step<'a>, BodyError>` (`#[must_use]`), where
+  every non-fatal variant (`Step::Data { data, consumed }`,
+  `Step::End { trailers, consumed }`,
+  `Step::Incomplete { consumed }`) carries the exact input byte
+  count to advance the caller's cursor by, and `?` exits only on
+  fatal protocol errors. The legacy `next_frame` / `last_advance()`
+  methods remain intact for backward compatibility (same buffer
+  model: keep ONE contiguous input buffer, pass `&buf[cursor..]`,
+  and advance by `consumed` / `last_advance()` after each frame
+  AND after `Incomplete`). State is
   explicit scalars only: chunk remaining, total decoded,
   trailer progress. Chunk data advances by the available
   slice; only small frames rescan (size line bounded by
@@ -45,6 +49,12 @@ yields).
   `max_trailer_line`). A chunk declaring more than the
   remaining `max_body` allowance is `BodyTooLarge` at its size
   line. No empty Data frame is ever yielded.
+- `Step<'a>` / `Frame<'a>`: pull API output enums (`Step` is
+  `#[must_use]` and carries `consumed: usize` on every variant).
+- `BodyConfig::new().with_*()`: `const fn` fluent builders
+  (`with_max_body`, `with_max_extension`, `with_strict_crlf`,
+  `with_max_trailers`, `with_max_trailer_line`) alongside the
+  existing public fields and `Default`.
 - `parse_chunk_size_line(buf, pos, config)`: the ONE shared
   chunk-size scanner (buffered, pull, and secure decoders all
   use it): 1-16 hex digits, overflow rejected, no `+`/`-`, no
