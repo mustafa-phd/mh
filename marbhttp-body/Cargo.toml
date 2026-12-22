@@ -11,8 +11,8 @@ default = ["std"]
 std = []
 
 [dependencies]
-marbhttp-header = { path = "../marbhttp-header" }
-marbhttp-header-secure = { path = "../marbhttp-header-secure" }
+marbhttp-header = { version = "0.1", path = "../marbhttp-header" }
+marbhttp-header-secure = { version = "0.1", path = "../marbhttp-header-secure" }
 
 [lib]
 bench = false

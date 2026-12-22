@@ -20,10 +20,26 @@ use marbhttp_header_secure::{NameKind, SecureOutcome, Span, TE_TOKEN_CHARS, clas
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureBodyError { Incomplete, BodyTooLarge, MalformedChunkSize, ChunkSizeOverflow, MalformedChunkExtension, MissingChunkTerminator, MalformedTrailer, TrailerFramingHeader, TrailerUnderscore, TrailerMalformedName, TrailerMalformedValue, FramingConflict, MalformedContentLength, OverheadTooLarge }
 impl core::fmt::Display for SecureBodyError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{:?}", self) }
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            SecureBodyError::Incomplete => "incomplete HTTP body",
+            SecureBodyError::BodyTooLarge => "body exceeds configured maximum size",
+            SecureBodyError::MalformedChunkSize => "malformed chunk size",
+            SecureBodyError::ChunkSizeOverflow => "chunk size overflow",
+            SecureBodyError::MalformedChunkExtension => "malformed chunk extension",
+            SecureBodyError::MissingChunkTerminator => "missing chunk terminator",
+            SecureBodyError::MalformedTrailer => "malformed trailer",
+            SecureBodyError::TrailerFramingHeader => "forbidden framing header in trailer",
+            SecureBodyError::TrailerUnderscore => "underscore not allowed in trailer name",
+            SecureBodyError::TrailerMalformedName => "malformed trailer header name",
+            SecureBodyError::TrailerMalformedValue => "malformed trailer header value",
+            SecureBodyError::FramingConflict => "conflicting HTTP body framing headers",
+            SecureBodyError::MalformedContentLength => "malformed Content-Length header",
+            SecureBodyError::OverheadTooLarge => "chunked framing overhead exceeds limit",
+        })
+    }
 }
-#[cfg(feature = "std")]
-impl std::error::Error for SecureBodyError {}
+impl core::error::Error for SecureBodyError {}
 impl From<BodyError> for SecureBodyError {
     #[inline]
     fn from(e: BodyError) -> Self { match e { BodyError::Incomplete => SecureBodyError::Incomplete, BodyError::MalformedChunkSize => SecureBodyError::MalformedChunkSize, BodyError::ChunkSizeOverflow => SecureBodyError::ChunkSizeOverflow, BodyError::MalformedChunkExtension => SecureBodyError::MalformedChunkExtension, BodyError::MissingChunkTerminator => SecureBodyError::MissingChunkTerminator, BodyError::MalformedTrailer => SecureBodyError::MalformedTrailer, BodyError::BodyTooLarge => SecureBodyError::BodyTooLarge, BodyError::MalformedContentLength => SecureBodyError::MalformedContentLength, BodyError::FramingConflict => SecureBodyError::FramingConflict, BodyError::OverheadTooLarge => SecureBodyError::OverheadTooLarge } }
@@ -1211,5 +1227,33 @@ mod tests {
         let mut n257 = vec![b'a'; 257];
         n257.extend_from_slice(b": ok\r\n");
         assert_eq!(validate_trailers(&n257, &c).unwrap_err(), SecureBodyError::TrailerMalformedName);
+    }
+
+    #[test]
+    fn secure_body_error_display_and_core_error() {
+        fn assert_core_error<E: core::error::Error>(_: &E) {}
+        let variants = [
+            SecureBodyError::Incomplete,
+            SecureBodyError::BodyTooLarge,
+            SecureBodyError::MalformedChunkSize,
+            SecureBodyError::ChunkSizeOverflow,
+            SecureBodyError::MalformedChunkExtension,
+            SecureBodyError::MissingChunkTerminator,
+            SecureBodyError::MalformedTrailer,
+            SecureBodyError::TrailerFramingHeader,
+            SecureBodyError::TrailerUnderscore,
+            SecureBodyError::TrailerMalformedName,
+            SecureBodyError::TrailerMalformedValue,
+            SecureBodyError::FramingConflict,
+            SecureBodyError::MalformedContentLength,
+            SecureBodyError::OverheadTooLarge,
+        ];
+        for err in variants {
+            assert_core_error(&err);
+            let msg = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(!msg.is_empty());
+            assert_ne!(msg, dbg, "Display must be human-readable, not raw Debug");
+        }
     }
 }

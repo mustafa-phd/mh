@@ -11,8 +11,8 @@
 //! NOT secure policy (trailer framing headers, cumulative
 //! secure limits beyond max_body, underscore/tchar trailers):
 //! those live only in marbhttp-body-secure. Zero runtime
-//! dependencies, no_std-capable (feature "std" only adds the
-//! std::error::Error impl).
+//! dependencies, no_std-capable (`core::error::Error` is
+//! implemented unconditionally).
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 use marbhttp_header::span::RequestN;
@@ -39,12 +39,9 @@ fn find_crlf_byte(s: &[u8]) -> Option<usize> {
     const LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
 
     let mut offset = 0usize;
-    let mut chunks = s.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3],
-            chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = s.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
         let xcr = w ^ CR;
         let xlf = w ^ LF;
         let hit = (xcr.wrapping_sub(LO) & !xcr & HI) | (xlf.wrapping_sub(LO) & !xlf & HI);
@@ -53,7 +50,7 @@ fn find_crlf_byte(s: &[u8]) -> Option<usize> {
         }
         offset += 8;
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         if b == b'\r' || b == b'\n' {
             return Some(offset);
         }
@@ -69,10 +66,22 @@ fn find_crlf_byte(s: &[u8]) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyError { Incomplete, MalformedChunkSize, ChunkSizeOverflow, MalformedChunkExtension, MissingChunkTerminator, MalformedTrailer, BodyTooLarge, MalformedContentLength, FramingConflict, OverheadTooLarge }
 impl core::fmt::Display for BodyError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{:?}", self) }
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            BodyError::Incomplete => "incomplete HTTP body",
+            BodyError::MalformedChunkSize => "malformed chunk size",
+            BodyError::ChunkSizeOverflow => "chunk size overflow",
+            BodyError::MalformedChunkExtension => "malformed chunk extension",
+            BodyError::MissingChunkTerminator => "missing chunk terminator",
+            BodyError::MalformedTrailer => "malformed trailer",
+            BodyError::BodyTooLarge => "body exceeds configured maximum size",
+            BodyError::MalformedContentLength => "malformed Content-Length header",
+            BodyError::FramingConflict => "conflicting HTTP body framing headers",
+            BodyError::OverheadTooLarge => "chunked framing overhead exceeds limit",
+        })
+    }
 }
-#[cfg(feature = "std")]
-impl std::error::Error for BodyError {}
+impl core::error::Error for BodyError {}
 /// Framing decided from an already-parsed head, without
 /// re-parsing: the caller (or `framing_from_request`) scans
 /// the parsed spans once.
@@ -304,12 +313,9 @@ pub fn trailer_step(buf: &[u8], pos: usize, config: &BodyConfig) -> Result<Optio
     let mut colon_pos = usize::MAX;
     let mut eol_rel: Option<usize> = None;
 
-    let mut chunks = scan_slice.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3],
-            chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = scan_slice.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
         let xcr = w ^ CR;
         let xlf = w ^ LF;
         let eol_hit = (xcr.wrapping_sub(LO) & !xcr & HI) | (xlf.wrapping_sub(LO) & !xlf & HI);
@@ -327,7 +333,7 @@ pub fn trailer_step(buf: &[u8], pos: usize, config: &BodyConfig) -> Result<Optio
         offset += 8;
     }
     if eol_rel.is_none() {
-        for &b in chunks.remainder() {
+        for &b in rem {
             if b == b'\r' || b == b'\n' {
                 eol_rel = Some(offset);
                 break;
@@ -1082,7 +1088,7 @@ mod tests {
             }
         };
         assert_eq!(err, Some(BodyError::OverheadTooLarge));
-        assert!(datas >= 90 && datas < 150);
+        assert!((90..150).contains(&datas));
         let (f, _, _) = collect(&abusive_chunks(90));
         assert_eq!(f.len(), 90);
         let mut out = Vec::new();
@@ -1137,7 +1143,7 @@ mod tests {
         let mut v = Vec::new();
         for _ in 0..(lcg(state) % 4) {
             let size = (lcg(state) % 13) as usize;
-            let sz = if lcg(state) % 2 == 0 { format!("{:X}", size) } else { format!("{:x}", size) };
+            let sz = if lcg(state).is_multiple_of(2) { format!("{:X}", size) } else { format!("{:x}", size) };
             v.extend_from_slice(sz.as_bytes());
             match lcg(state) % 4 { 0 => {}, 1 => v.extend_from_slice(b";ext"), 2 => v.extend_from_slice(b";a=b;c"), _ => v.extend_from_slice(b";\x01bad") }
             v.extend_from_slice(b"\r\n");
@@ -1369,7 +1375,7 @@ mod tests {
         ct.max_trailer_line = 16;
         let tr_at = b"0\r\nX-A: 12345678901"; // 16 bytes after "0\r\n"
         let tr_over = b"0\r\nX-A: 123456789012"; // 17 bytes after "0\r\n"
-        assert_eq!(trailer_step(tr_at, 3, &ct).unwrap().is_none(), true);
+        assert!(trailer_step(tr_at, 3, &ct).unwrap().is_none());
         assert_eq!(decode_chunked_with(tr_at, &ct, |_| {}).unwrap_err(), BodyError::Incomplete);
         assert_eq!(ChunkedDecoder::new(ct).next_frame(tr_at).unwrap_err(), BodyError::Incomplete);
         assert_eq!(trailer_step(tr_over, 3, &ct).err(), Some(BodyError::MalformedTrailer));
@@ -1423,7 +1429,7 @@ mod tests {
             for val_len in 0..=24 {
                 let mut line = vec![b'N'; name_len];
                 line.push(b':');
-                line.extend(core::iter::repeat(b'v').take(val_len));
+                line.extend(core::iter::repeat_n(b'v', val_len));
                 line.extend_from_slice(b"\r\nNext: 1\r\n");
                 let step = trailer_step(&line, 0, &c).unwrap().unwrap();
                 assert_eq!(step.colon, name_len);
@@ -1453,5 +1459,28 @@ mod tests {
         assert!(trailer_step(b"X-A: 123\r", 0, &csmall).unwrap().is_none());
         assert_eq!(trailer_step(b"X-A: 123\rX", 0, &csmall).err(), Some(BodyError::MalformedTrailer));
         assert_eq!(trailer_step(b"X-A: 1234", 0, &csmall).err(), Some(BodyError::MalformedTrailer));
+    }
+    #[test]
+    fn body_error_display_and_core_error() {
+        fn assert_core_error<E: core::error::Error>(_: &E) {}
+        let variants = [
+            BodyError::Incomplete,
+            BodyError::MalformedChunkSize,
+            BodyError::ChunkSizeOverflow,
+            BodyError::MalformedChunkExtension,
+            BodyError::MissingChunkTerminator,
+            BodyError::MalformedTrailer,
+            BodyError::BodyTooLarge,
+            BodyError::MalformedContentLength,
+            BodyError::FramingConflict,
+            BodyError::OverheadTooLarge,
+        ];
+        for err in variants {
+            assert_core_error(&err);
+            let msg = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(!msg.is_empty());
+            assert_ne!(msg, dbg, "Display must be human-readable, not raw Debug");
+        }
     }
 }
