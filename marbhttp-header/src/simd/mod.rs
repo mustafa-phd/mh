@@ -21,11 +21,12 @@ pub(crate) static TCHAR_A: [u8; 16] = [58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 6
 pub(crate) static TCHAR_B: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
-    ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $block_end:ident, $block_w:expr, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $fused:expr) => {{
+    ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $block_end:ident, $block_w:expr, $bad_name_mask:ident, $bad_val_mask:ident, $us_mask:ident, $mask:ty, $fused:expr) => {{
         let mut hcur = $hptr;
         // SAFETY: caller guarantees $hptr points to at least $hcap writable Header slots.
         let hend = unsafe { $hptr.add($hcap) };
         let mut all_crlf = true;
+        let mut us_acc: $mask = 0;
         loop {
             if $pos >= $total { return Err(Error::Incomplete); }
             // SAFETY: pos < total, checked above.
@@ -60,12 +61,21 @@ macro_rules! tier_loop {
                             if !crate::simd::swar::partial_name_is_tchar($buf, nstart) { return Err(Error::Invalid); }
                             return Err(Error::Incomplete);
                         }
+                        if $fused {
+                            us_acc |= $us_mask >> off;
+                        }
                         sp = $block_end;
                         continue;
                     }
                     let idx = comb.trailing_zeros() as usize;
                     // SAFETY: sp + idx < block_end <= total.
-                    if unsafe { *$buf.get_unchecked(sp + idx) } == b':' { colon_pos = sp + idx; break; }
+                    if unsafe { *$buf.get_unchecked(sp + idx) } == b':' {
+                        if $fused {
+                            us_acc |= ($us_mask >> off) & (((1 as $mask) << idx).wrapping_sub(1));
+                        }
+                        colon_pos = sp + idx;
+                        break;
+                    }
                     return Err(Error::Invalid);
                 }
             }
@@ -170,7 +180,7 @@ macro_rules! tier_loop {
             // SAFETY: hcur < hend was checked above.
             hcur = unsafe { hcur.add(1) };
         }
-        Ok(($pos, hcur, hend, all_crlf))
+        Ok(($pos, hcur, hend, all_crlf, us_acc != 0))
     }};
 }
 
@@ -302,12 +312,36 @@ pub const MAX_TOTAL: usize = 1_048_576;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]
-pub(crate) fn encode_hdr_res(res: Result<(usize, usize, bool), crate::span::Error>) -> u64 {
+pub(crate) fn encode_hdr_res(res: Result<(usize, usize, bool, bool), crate::span::Error>) -> u64 {
     match res {
-        Ok((end, rem, all_crlf)) => (end as u32 as u64) | ((rem as u32 as u64) << 32) | ((all_crlf as u64) << 62),
+        Ok((end, rem, all_crlf, has_underscore)) => {
+            debug_assert!(rem <= 0x1fff_ffff);
+            (end as u32 as u64)
+                | (((rem as u64) & 0x1fff_ffff) << 32)
+                | ((has_underscore as u64) << 61)
+                | ((all_crlf as u64) << 62)
+        }
         Err(crate::span::Error::Incomplete) => u64::MAX,
         Err(crate::span::Error::Invalid) => u64::MAX - 1,
         Err(crate::span::Error::TooManyHeaders) => u64::MAX - 2,
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cold]
+#[inline(never)]
+unsafe fn decode_hdr_res_with_underscores(
+    buf: &[u8],
+    version_val: u8,
+    hptr: *mut crate::span::Header,
+    count: usize,
+    all_crlf: bool,
+    a: &mut marbhttp_header_secure::FramingState,
+) {
+    for i in 0..count {
+        // SAFETY: 0..count were initialized by the SIMD header loop.
+        let h = unsafe { core::ptr::read(hptr.add(i)) };
+        a.header(buf, h.name, h.value, version_val, all_crlf);
     }
 }
 
@@ -329,15 +363,22 @@ pub(crate) unsafe fn decode_hdr_res<const FUSED: bool>(
         }
     } else {
         let end = (r as u32) as usize;
-        let rem = ((r >> 32) & 0x3fff_ffff) as usize;
+        let rem = ((r >> 32) & 0x1fff_ffff) as usize;
         let count = hcap - rem;
         if FUSED {
             if let Some(a) = accum {
+                let has_underscore = ((r >> 61) & 1) != 0;
                 let all_crlf = (r >> 62) != 0;
-                for i in 0..count {
+                a.record_crlf(all_crlf);
+                if !has_underscore {
+                    for i in 0..count {
+                        // SAFETY: 0..count were initialized by the SIMD header loop.
+                        let h = unsafe { core::ptr::read(hptr.add(i)) };
+                        a.header_no_underscores(buf, h.name, h.value, version_val);
+                    }
+                } else {
                     // SAFETY: 0..count were initialized by the SIMD header loop.
-                    let h = unsafe { core::ptr::read(hptr.add(i)) };
-                    a.header(buf, h.name, h.value, version_val, all_crlf);
+                    unsafe { decode_hdr_res_with_underscores(buf, version_val, hptr, count, all_crlf, a) };
                 }
             }
         }

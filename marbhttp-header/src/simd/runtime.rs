@@ -105,13 +105,32 @@ macro_rules! define_dispatch {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
         #[inline(always)]
         pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
-            unsafe { $avx2(buf, out $(, $extra_arg)*) }
+            if feature_bits() & FEAT_AVX512 != 0 {
+                if buf.len() >= 32 && buf.len() < 64 {
+                    unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+                } else {
+                    unsafe { $avx512(buf, out $(, $extra_arg)*) }
+                }
+            } else {
+                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+            }
         }
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
         #[inline(always)]
         pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
-            unsafe { $sse42(buf, out $(, $extra_arg)*) }
+            let f = feature_bits();
+            if f & FEAT_AVX512 != 0 {
+                if buf.len() >= 32 && buf.len() < 64 {
+                    unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+                } else {
+                    unsafe { $avx512(buf, out $(, $extra_arg)*) }
+                }
+            } else if f & FEAT_AVX2 != 0 {
+                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+            } else {
+                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+            }
         }
 
         #[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
@@ -142,7 +161,11 @@ macro_rules! define_dispatch {
         #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
         #[inline(always)]
         pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
-            unsafe { $sse42(buf, out $(, $extra_arg)*) }
+            if feature_bits() & FEAT_AVX2 != 0 {
+                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+            } else {
+                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+            }
         }
 
         #[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
@@ -234,7 +257,7 @@ unsafe fn parse_headers_avx2(buf: &[u8], out: &mut [Header]) -> Result<(usize, u
     unsafe { crate::simd::decode_hdr_res::<false>(r, buf, 0, hptr, hcap, None) }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(target_feature = "avx2")))]
 #[inline(always)]
 unsafe fn parse_headers_sse42(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
     unsafe {
@@ -276,7 +299,9 @@ pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
 #[inline(always)]
 pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    if buf.len() >= 32 {
+    if feature_bits() & FEAT_AVX512 != 0 && buf.len() >= 64 {
+        unsafe { parse_headers_avx512(buf, out) }
+    } else if buf.len() >= 32 {
         unsafe { parse_headers_avx2(buf, out) }
     } else {
         parse_headers_swar(buf, out)
@@ -286,7 +311,12 @@ pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
 #[inline(always)]
 pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    if buf.len() >= 32 {
+    let f = feature_bits();
+    if f & FEAT_AVX512 != 0 && buf.len() >= 64 {
+        unsafe { parse_headers_avx512(buf, out) }
+    } else if f & FEAT_AVX2 != 0 && buf.len() >= 32 {
+        unsafe { parse_headers_avx2(buf, out) }
+    } else if buf.len() >= 32 {
         unsafe { parse_headers_sse42(buf, out) }
     } else {
         parse_headers_swar(buf, out)
@@ -321,7 +351,9 @@ pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(
 #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
 #[inline(always)]
 pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    if buf.len() >= 32 {
+    if feature_bits() & FEAT_AVX2 != 0 && buf.len() >= 32 {
+        unsafe { parse_headers_avx2(buf, out) }
+    } else if buf.len() >= 32 {
         unsafe { parse_headers_sse42(buf, out) }
     } else {
         parse_headers_swar(buf, out)

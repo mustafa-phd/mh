@@ -1771,6 +1771,145 @@ impl FramingState {
         self.header_slow(buf, name, value, version);
     }
 
+    /// Records whether one or more header lines ended in full CRLF.
+    /// Intended for callers that already tracked `all_crlf` across a
+    /// batch of headers and feed them via [`Self::header_no_underscores`].
+    #[inline(always)]
+    pub fn record_crlf(&mut self, crlf: bool) {
+        self.crlf_ok &= crlf;
+    }
+
+    /// Feeds one parsed header whose name has already been proven to contain no
+    /// `'_'` bytes (e.g. by the AVX2/AVX-512 SIMD name scan). Callers must
+    /// update CRLF tracking separately via [`Self::record_crlf`].
+    #[inline(always)]
+    pub fn header_no_underscores(&mut self, buf: &[u8], name: Span, value: Span, version: u8) {
+        if self.error.is_some() { return; }
+        if name.len > self.max_name || value.len > self.max_value {
+            self.header_slow(buf, name, value, version);
+            return;
+        }
+        let nlen = name.len as usize;
+        // Security-relevant header names only have lengths 4 (Host), 7 (Upgrade),
+        // 10 (Connection), 14 (Content-Length / HTTP2-Settings), and 17 (Transfer-Encoding).
+        const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
+        if nlen > 17 || ((SEC_LEN_MASK >> nlen) & 1) == 0 {
+            return;
+        }
+        let noff = name.off as usize;
+        if (noff as u64 + nlen as u64) > buf.len() as u64 {
+            self.error = Some(SecureError::Parse(ParseError::Invalid));
+            return;
+        }
+        match nlen {
+            4 => {
+                let w0 = u32::from_le_bytes(buf[noff..noff + 4].try_into().unwrap());
+                if (w0 | 0x2020_2020) == (NAME_HOST as u32) {
+                    if (self.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
+                        self.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
+                        self.host_span = value;
+                        return;
+                    }
+                    if (self.flags & FS_RESPONSE) != 0 {
+                        return;
+                    }
+                    self.header_slow(buf, name, value, version);
+                }
+            }
+            7 => {
+                let w0 = u32::from_le_bytes(buf[noff..noff + 4].try_into().unwrap()) | 0x2020_2020;
+                let w1 = u16::from_le_bytes(buf[noff + 4..noff + 6].try_into().unwrap()) | 0x2020;
+                if w0 == (NAME_UPGRADE as u32)
+                    && w1 == ((NAME_UPGRADE >> 32) as u16)
+                    && (buf[noff + 6] | 0x20) == b'e'
+                {
+                    self.header_slow(buf, name, value, version);
+                }
+            }
+            10 => {
+                let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap()) | 0x2020_2020_2020_2020;
+                let w1 = u16::from_le_bytes(buf[noff + 8..noff + 10].try_into().unwrap()) | 0x2020;
+                if w0 == NAME_CONNECTION.0 && (w1 as u64) == NAME_CONNECTION.1 {
+                    let voff = value.off as usize;
+                    let vlen = value.len as usize;
+                    if vlen == 10 && (voff as u64 + 10) <= buf.len() as u64 {
+                        let v0 = u64::from_le_bytes(buf[voff..voff + 8].try_into().unwrap()) | 0x2020_2000_2020_2020;
+                        let v1 = u16::from_le_bytes(buf[voff + 8..voff + 10].try_into().unwrap()) | 0x2020;
+                        if v0 == CONN_KEEP_ALIVE_0 && v1 == CONN_KEEP_ALIVE_1 {
+                            return;
+                        }
+                    } else if vlen == 5 && (voff as u64 + 5) <= buf.len() as u64 {
+                        let v0 = u32::from_le_bytes(buf[voff..voff + 4].try_into().unwrap()) | 0x2020_2020;
+                        if v0 == CONN_CLOSE_0 && (buf[voff + 4] | 0x20) == b'e' {
+                            return;
+                        }
+                    }
+                    self.header_slow(buf, name, value, version);
+                }
+            }
+            14 => {
+                let f0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap()) | 0x2020_2020_2020_2020;
+                let w1 = (u32::from_le_bytes(buf[noff + 8..noff + 12].try_into().unwrap()) as u64)
+                    | ((u16::from_le_bytes(buf[noff + 12..noff + 14].try_into().unwrap()) as u64) << 32);
+                let f1 = w1 | 0x0000_2020_2020_2020;
+                if f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1 {
+                    let voff = value.off as usize;
+                    let vlen = value.len as usize;
+                    if (self.flags & FS_SEEN_CL) == 0
+                        && vlen > 0
+                        && vlen <= 19
+                        && (voff as u64 + vlen as u64) <= buf.len() as u64
+                    {
+                        let mut cl: u64 = 0;
+                        let mut ok = true;
+                        for &b in &buf[voff..voff + vlen] {
+                            let d = b.wrapping_sub(b'0');
+                            if d > 9 {
+                                ok = false;
+                                break;
+                            }
+                            cl = cl * 10 + d as u64;
+                        }
+                        if ok && cl <= self.max_content_length {
+                            self.flags |= FS_SEEN_CL;
+                            self.cl_value = cl;
+                            return;
+                        }
+                    }
+                    self.header_slow(buf, name, value, version);
+                } else if f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1 {
+                    self.header_slow(buf, name, value, version);
+                }
+            }
+            17 => {
+                let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+                let last = buf[noff + 16];
+                if (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
+                    && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
+                    && (last | 0x20) == b'g'
+                {
+                    let voff = value.off as usize;
+                    let vlen = value.len as usize;
+                    if version == 1
+                        && (self.flags & FS_SEEN_TE) == 0
+                        && vlen == 7
+                        && (voff as u64 + 7) <= buf.len() as u64
+                    {
+                        let v0 = u32::from_le_bytes(buf[voff..voff + 4].try_into().unwrap()) | 0x2020_2020;
+                        let v1 = u16::from_le_bytes(buf[voff + 4..voff + 6].try_into().unwrap()) | 0x2020;
+                        if v0 == TE_CHUNKED_0 && v1 == TE_CHUNKED_1 && (buf[voff + 6] | 0x20) == b'd' {
+                            self.flags |= FS_SEEN_TE | FS_IS_CHUNKED;
+                            return;
+                        }
+                    }
+                    self.header_slow(buf, name, value, version);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[inline]
     fn flush_deferred_host(&mut self, buf: &[u8]) -> bool {
         if (self.flags & FS_HOST_UNCHECKED) != 0 {
@@ -4262,5 +4401,94 @@ fn ref_host_valid(value: &[u8]) -> bool {
         ];
         assert_eq!(validate_request_headers_strict(req_oob, &hs_oob, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
         assert_eq!(validate_preparsed_request_headers(req_oob, &hs_oob, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+    }
+
+    #[test]
+    fn header_no_underscores_parity_and_record_crlf() {
+        let c = cfg();
+        let method = Some(Span { off: 0, len: 3 });
+        let path = Some(Span { off: 4, len: 1 });
+
+        // 1. Non-security header names of lengths 1..=64 skip cleanly and match FramingState::header.
+        for nlen in 1..=64usize {
+            let mut req = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+            let noff = req.len();
+            for i in 0..nlen {
+                req.push(b'a' + ((i % 26) as u8));
+            }
+            // Avoid accidentally forming a security header name (none of "aaaa..." match,
+            // and "abcd..." won't match host/upgrade/connection/content-length/transfer-encoding).
+            req.extend_from_slice(b": val\r\n\r\n");
+            let voff = noff + nlen + 2;
+            let host_n = Span { off: 16, len: 4 };
+            let host_v = Span { off: 22, len: 11 };
+            let custom_n = Span { off: noff as u32, len: nlen as u32 };
+            let custom_v = Span { off: voff as u32, len: 3 };
+
+            let mut st_full = FramingState::new(&c);
+            st_full.header(&req, host_n, host_v, 1, true);
+            st_full.header(&req, custom_n, custom_v, 1, true);
+
+            let mut st_fast = FramingState::new(&c);
+            st_fast.record_crlf(true);
+            st_fast.header_no_underscores(&req, host_n, host_v, 1);
+            st_fast.header_no_underscores(&req, custom_n, custom_v, 1);
+
+            assert_eq!(
+                st_fast.finish(&req, method, path, 1, None),
+                st_full.finish(&req, method, path, 1, None),
+                "parity mismatch for nlen={nlen}",
+            );
+        }
+
+        // 2. All 6 security headers (Host, Upgrade, Connection, Content-Length, HTTP2-Settings, Transfer-Encoding).
+        let sec_cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: host\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: bad..host\r\nContent-Length: abc\r\n\r\n",
+        ];
+        for &req in sec_cases {
+            let mut st_full = FramingState::new(&c);
+            let mut st_fast = FramingState::new(&c);
+            st_fast.record_crlf(true);
+            let mut p = 16usize;
+            while p + 1 < req.len() && &req[p..p + 2] != b"\r\n" {
+                let colon = req[p..].iter().position(|&b| b == b':').unwrap() + p;
+                let eol = req[colon..].windows(2).position(|w| w == b"\r\n").unwrap() + colon;
+                let mut vs = colon + 1;
+                while vs < eol && (req[vs] == b' ' || req[vs] == b'\t') { vs += 1; }
+                let ns = Span { off: p as u32, len: (colon - p) as u32 };
+                let vsp = Span { off: vs as u32, len: (eol - vs) as u32 };
+                st_full.header(req, ns, vsp, 1, true);
+                st_fast.header_no_underscores(req, ns, vsp, 1);
+                p = eol + 2;
+            }
+            assert_eq!(
+                st_fast.finish(req, method, path, 1, None),
+                st_full.finish(req, method, path, 1, None),
+                "parity mismatch on {:?}",
+                String::from_utf8_lossy(req),
+            );
+        }
+
+        // 3. record_crlf(false) enforces BareLineEnding under strict_crlf.
+        let strict_c = SecureConfig::new().with_strict_crlf(true);
+        let req = b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n";
+        let mut st = FramingState::new(&strict_c);
+        st.record_crlf(false);
+        st.header_no_underscores(req, Span { off: 16, len: 4 }, Span { off: 22, len: 5 }, 1);
+        assert!(!st.crlf_ok());
+        assert_eq!(st.finish(req, method, path, 1, None), Err(SecureError::BareLineEnding));
+
+        // 4. max_name / max_value enforcement and deferred Host precedence.
+        let tight = SecureConfig::new().with_max_name(8).with_max_value(8);
+        let req_big = b"GET / HTTP/1.1\r\nHost: bad..host\r\nX-Too-Long-Name: v\r\n\r\n";
+        let mut st_tight = FramingState::new(&tight);
+        st_tight.record_crlf(true);
+        st_tight.header_no_underscores(req_big, Span { off: 16, len: 4 }, Span { off: 22, len: 9 }, 1);
+        assert_eq!(st_tight.error(), Some(SecureError::TooLarge));
     }
 }

@@ -67,8 +67,10 @@ pub(crate) unsafe fn sse42_value_tail(buf: &[u8], mut pos: usize) -> SwarValueSc
 
 /// Value scan entry for the SSE4.2 tier: uses 16-byte SSE blocks whenever
 /// at least 16 bytes remain in the buffer, otherwise falls back to SWAR.
-#[target_feature(enable = "sse4.2")]
-#[inline]
+///
+/// # Safety
+/// Caller must have `sse4.2` enabled (e.g. via `#[target_feature(enable = "sse4.2")]`).
+#[inline(always)]
 pub(crate) unsafe fn sse42_value_scan(buf: &[u8], vstart: usize) -> SwarValueScan {
     if buf.len() - vstart >= 16 {
         return unsafe { sse42_value_tail(buf, vstart) };
