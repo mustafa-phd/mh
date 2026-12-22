@@ -22,11 +22,16 @@ using byte-for-byte identical exported payloads. All fetched sources and build
 artifacts are stored under gitignored target/competitors-cache/.
 
 Options:
-  --only <csv>   Comma-separated subset of external competitors to build and run.
-                 Valid names: picohttpparser,picohttpparser-avx2,llhttp,h3,uWebSockets,hparse,faf
-  --offline      Reuse previously fetched sources in target/competitors-cache/src/
-                 without performing any network operations.
-  -h, --help     Show this help message.
+  --only <csv>                Comma-separated subset of external competitors to build and run.
+                              Valid names: picohttpparser,picohttpparser-avx2,llhttp,h3,uWebSockets,hparse,faf
+  --offline                   Reuse previously fetched sources in target/competitors-cache/src/
+                              without performing any network operations.
+  --save-baseline <path>      Write deterministic JSON baseline snapshot to <path>.
+  --compare-baseline <path>   Compare current run against baseline JSON at <path>.
+  --max-regression-pct <f64>  Max allowed % slowdown before failing (default: 5.0).
+  --min-delta-ns <f64>        Min absolute ns slowdown floor before failing (default: 1.5).
+  --gate-all                  Also gate external competitor reference rows against thresholds.
+  -h, --help                  Show this help message.
 EOF
 }
 
@@ -173,6 +178,7 @@ extract_llhttp_tarball() {
 }
 
 main() {
+local MERGE_ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --only)
@@ -185,6 +191,28 @@ while [[ $# -gt 0 ]]; do
             ;;
         --offline)
             OFFLINE=1
+            shift
+            ;;
+        --save-baseline|--compare-baseline|--max-regression-pct|--min-delta-ns)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "error: $1 requires a value" >&2
+                exit 2
+            fi
+            MERGE_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --save-baseline=*|--compare-baseline=*|--max-regression-pct=*|--min-delta-ns=*)
+            local flag_name="${1%%=*}"
+            local flag_val="${1#*=}"
+            if [[ -z "${flag_val}" ]]; then
+                echo "error: ${flag_name} requires a value" >&2
+                exit 2
+            fi
+            MERGE_ARGS+=("${flag_name}" "${flag_val}")
+            shift
+            ;;
+        --gate-all)
+            MERGE_ARGS+=("--gate-all")
             shift
             ;;
         -h|--help)
@@ -519,7 +547,9 @@ done
 
 # Step 4: Merge all TSV results into unified Markdown comparison report
 echo "[step] Generating unified Markdown comparison report..." >&2
-"${PYTHON_BIN}" "${SCRIPT_DIR}/merge_report.py" "${RESULT_DIR}"/*.tsv
+local merge_rc=0
+"${PYTHON_BIN}" "${SCRIPT_DIR}/merge_report.py" "${MERGE_ARGS[@]}" "${RESULT_DIR}"/*.tsv || merge_rc=$?
+exit "${merge_rc}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

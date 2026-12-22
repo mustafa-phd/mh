@@ -244,11 +244,32 @@ pub fn init_baseline_cli(binary: &str) -> Option<(BaselineCli, Option<BenchRepor
     Some((cli, preloaded_baseline))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BenchRole {
+    #[default]
+    Gated,
+    Reference,
+}
+
+impl BenchRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BenchRole::Gated => "gated",
+            BenchRole::Reference => "reference",
+        }
+    }
+
+    pub const fn is_gated(self) -> bool {
+        matches!(self, BenchRole::Gated)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BenchEntry {
     pub key: String,
     pub payload_bytes: usize,
     pub ns_per_iter: f64,
+    pub role: BenchRole,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -268,10 +289,30 @@ impl BenchReport {
     }
 
     pub fn push(&mut self, key: impl Into<String>, payload_bytes: usize, ns_per_iter: f64) {
+        self.push_with_role(key, payload_bytes, ns_per_iter, BenchRole::Gated);
+    }
+
+    pub fn push_reference(
+        &mut self,
+        key: impl Into<String>,
+        payload_bytes: usize,
+        ns_per_iter: f64,
+    ) {
+        self.push_with_role(key, payload_bytes, ns_per_iter, BenchRole::Reference);
+    }
+
+    pub fn push_with_role(
+        &mut self,
+        key: impl Into<String>,
+        payload_bytes: usize,
+        ns_per_iter: f64,
+        role: BenchRole,
+    ) {
         self.results.push(BenchEntry {
             key: key.into(),
             payload_bytes,
             ns_per_iter,
+            role,
         });
     }
 }
@@ -283,6 +324,7 @@ pub struct BaselineCli {
     pub compare_baseline: Option<PathBuf>,
     pub max_regression_pct: f64,
     pub min_delta_ns: f64,
+    pub gate_all: bool,
     pub help: bool,
 }
 
@@ -294,6 +336,7 @@ impl Default for BaselineCli {
             compare_baseline: None,
             max_regression_pct: DEFAULT_MAX_REGRESSION_PCT,
             min_delta_ns: DEFAULT_MIN_DELTA_NS,
+            gate_all: false,
             help: false,
         }
     }
@@ -301,7 +344,10 @@ impl Default for BaselineCli {
 
 impl BaselineCli {
     pub fn has_baseline_flags(&self) -> bool {
-        self.json || self.save_baseline.is_some() || self.compare_baseline.is_some()
+        self.json
+            || self.save_baseline.is_some()
+            || self.compare_baseline.is_some()
+            || self.gate_all
     }
 
     pub fn try_consume_flag(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
@@ -309,6 +355,10 @@ impl BaselineCli {
         match arg {
             "--json" => {
                 self.json = true;
+                return Ok(true);
+            }
+            "--gate-all" => {
+                self.gate_all = true;
                 return Ok(true);
             }
             "--help" | "-h" => {
@@ -357,6 +407,7 @@ pub fn baseline_usage_options() -> &'static str {
        --compare-baseline <path>     Compare current run against baseline JSON at <path>.\n\
        --max-regression-pct <f64>    Max allowed % slowdown before failing (default: 5.0).\n\
        --min-delta-ns <f64>          Min absolute ns slowdown floor before failing (default: 1.5).\n\
+       --gate-all                    Also gate reference rows (competitors/synthetic) against thresholds.\n\
        -h, --help                    Print this help message and exit."
 }
 
@@ -430,8 +481,10 @@ pub fn format_json(report: &BenchReport) -> Result<String, String> {
         push_json_string(&mut out, &e.key);
         let _ = write!(
             out,
-            ",\n      \"payload_bytes\": {},\n      \"ns_per_iter\": {:.3}\n    }}",
-            e.payload_bytes, e.ns_per_iter
+            ",\n      \"payload_bytes\": {},\n      \"ns_per_iter\": {:.3},\n      \"role\": \"{}\"\n    }}",
+            e.payload_bytes,
+            e.ns_per_iter,
+            e.role.as_str()
         );
     }
     out.push_str(if report.results.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" });
@@ -553,7 +606,7 @@ impl<'a> JsonReader<'a> {
     }
 
     fn entry(&mut self) -> Result<BenchEntry, String> {
-        let (mut key, mut payload_bytes, mut ns_per_iter) = (None, None, None);
+        let (mut key, mut payload_bytes, mut ns_per_iter, mut role) = (None, None, None, None);
         self.delim(b'{', b'}', true, |p| {
             let field = p.string()?;
             p.eat(b':')?;
@@ -572,6 +625,14 @@ impl<'a> JsonReader<'a> {
                     }
                     set_once(&mut ns_per_iter, "ns_per_iter", v)
                 }
+                "role" => {
+                    let v = match p.string()?.as_str() {
+                        "gated" => BenchRole::Gated,
+                        "reference" => BenchRole::Reference,
+                        other => return Err(format!("invalid role '{other}' in result entry")),
+                    };
+                    set_once(&mut role, "role", v)
+                }
                 other => Err(format!("unknown field '{other}' in result entry")),
             }
         })?;
@@ -579,6 +640,7 @@ impl<'a> JsonReader<'a> {
             key: key.ok_or("missing field 'key' in result entry")?,
             payload_bytes: payload_bytes.ok_or("missing field 'payload_bytes' in result entry")?,
             ns_per_iter: ns_per_iter.ok_or("missing field 'ns_per_iter' in result entry")?,
+            role: role.unwrap_or(BenchRole::Gated),
         })
     }
 
@@ -734,6 +796,7 @@ pub struct ComparisonRow {
     pub current_ns: f64,
     pub delta_ns: f64,
     pub delta_pct: f64,
+    pub role: BenchRole,
     pub regressed: bool,
 }
 
@@ -742,26 +805,36 @@ pub struct ComparisonReport {
     pub binary: String,
     pub max_regression_pct: f64,
     pub min_delta_ns: f64,
+    pub gate_all: bool,
     pub rows: Vec<ComparisonRow>,
     pub missing_in_baseline: Vec<String>,
     pub missing_in_current: Vec<String>,
 }
 
 impl ComparisonReport {
+    pub fn gated_count(&self) -> usize {
+        if self.gate_all {
+            self.rows.len()
+        } else {
+            self.rows.iter().filter(|r| r.role.is_gated()).count()
+        }
+    }
+
     pub fn regressed_rows(&self) -> Vec<&ComparisonRow> {
         self.rows.iter().filter(|r| r.regressed).collect()
     }
 
     pub fn passed(&self) -> bool {
-        !self.rows.is_empty() && self.rows.iter().all(|r| !r.regressed)
+        self.gated_count() > 0 && self.rows.iter().all(|r| !r.regressed)
     }
 
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
+        let mode_str = if self.gate_all { ", gate_all=true" } else { "" };
         let _ = writeln!(
             out,
-            "\n### Baseline Comparison ({}; max_regression_pct={:.2}%, min_delta_ns={:.2}ns)",
-            self.binary, self.max_regression_pct, self.min_delta_ns
+            "\n### Baseline Comparison ({}; max_regression_pct={:.2}%, min_delta_ns={:.2}ns{})",
+            self.binary, self.max_regression_pct, self.min_delta_ns, mode_str
         );
         let _ = writeln!(
             out,
@@ -774,7 +847,13 @@ impl ComparisonReport {
             "", "", "", "", "", ""
         );
         for row in &self.rows {
-            let status = if row.regressed { "REGRESSION" } else { "OK" };
+            let status = if row.regressed {
+                "REGRESSION"
+            } else if !self.gate_all && !row.role.is_gated() {
+                "REF"
+            } else {
+                "OK"
+            };
             let pct_str = if row.delta_pct.is_finite() {
                 format!("{:+.2}%", row.delta_pct)
             } else {
@@ -802,23 +881,34 @@ impl ComparisonReport {
                 self.missing_in_current.join(", ")
             );
         }
+        let gated_count = self.gated_count();
+        let ref_count = self.rows.len().saturating_sub(gated_count);
         let regressed = self.regressed_rows();
         if self.rows.is_empty() {
             let _ = writeln!(
                 out,
                 "Baseline check FAILED (0 compared; no overlapping workloads)."
             );
+        } else if gated_count == 0 {
+            let _ = writeln!(
+                out,
+                "Baseline check FAILED (0 gated workloads compared; {} reference-only).",
+                ref_count
+            );
         } else if regressed.is_empty() {
             let _ = writeln!(
                 out,
-                "Baseline check PASSED ({} compared, 0 regressions).",
-                self.rows.len()
+                "Baseline check PASSED ({} compared, {} gated, {} ref, 0 regressions).",
+                self.rows.len(),
+                gated_count,
+                ref_count
             );
         } else {
             let _ = writeln!(
                 out,
-                "Baseline check FAILED ({} regression(s) out of {} compared):",
+                "Baseline check FAILED ({} regression(s) out of {} gated; {} compared):",
                 regressed.len(),
+                gated_count,
                 self.rows.len()
             );
             for row in regressed {
@@ -838,6 +928,16 @@ pub fn compare_reports(
     current: &BenchReport,
     max_regression_pct: f64,
     min_delta_ns: f64,
+) -> Result<ComparisonReport, String> {
+    compare_reports_with_gate_all(baseline, current, max_regression_pct, min_delta_ns, false)
+}
+
+pub fn compare_reports_with_gate_all(
+    baseline: &BenchReport,
+    current: &BenchReport,
+    max_regression_pct: f64,
+    min_delta_ns: f64,
+    gate_all: bool,
 ) -> Result<ComparisonReport, String> {
     if baseline.binary != current.binary {
         return Err(format!(
@@ -875,7 +975,8 @@ pub fn compare_reports(
             } else {
                 0.0
             };
-            let regressed = delta_pct > max_regression_pct && delta_ns > min_delta_ns;
+            let is_gated = gate_all || curr.role.is_gated();
+            let regressed = is_gated && delta_pct > max_regression_pct && delta_ns > min_delta_ns;
             rows.push(ComparisonRow {
                 key: curr.key.clone(),
                 payload_bytes: curr.payload_bytes,
@@ -883,6 +984,7 @@ pub fn compare_reports(
                 current_ns: curr.ns_per_iter,
                 delta_ns,
                 delta_pct,
+                role: curr.role,
                 regressed,
             });
         } else {
@@ -899,6 +1001,19 @@ pub fn compare_reports(
         ));
     }
 
+    let gated_overlap = if gate_all {
+        rows.len()
+    } else {
+        rows.iter().filter(|r| r.role.is_gated()).count()
+    };
+    if gated_overlap == 0 {
+        return Err(format!(
+            "baseline comparison for '{}' matched zero overlapping gated workloads ({} reference-only)",
+            current.binary,
+            rows.len()
+        ));
+    }
+
     let mut missing_in_current = Vec::new();
     for base in &baseline.results {
         if !curr_keys.contains(base.key.as_str()) {
@@ -910,6 +1025,7 @@ pub fn compare_reports(
         binary: current.binary.clone(),
         max_regression_pct,
         min_delta_ns,
+        gate_all,
         rows,
         missing_in_baseline,
         missing_in_current,
@@ -959,11 +1075,12 @@ pub fn finish_benchmark(
                 }
             },
         };
-        let comparison = match compare_reports(
+        let comparison = match compare_reports_with_gate_all(
             baseline,
             report,
             cli.max_regression_pct,
             cli.min_delta_ns,
+            cli.gate_all,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1128,6 +1245,7 @@ mod tests {
             binary: "allbench".to_string(),
             max_regression_pct: 5.0,
             min_delta_ns: 1.5,
+            gate_all: false,
             rows: Vec::new(),
             missing_in_baseline: vec!["tiny/marb-norm".to_string()],
             missing_in_current: Vec::new(),
@@ -1136,6 +1254,113 @@ mod tests {
         let summary = report.format_summary();
         assert!(!summary.contains("Baseline check PASSED"));
         assert!(summary.contains("Baseline check FAILED"));
+    }
+
+    #[test]
+    fn json_round_trip_preserves_roles_and_legacy_v1_defaults_to_gated() {
+        let mut report = BenchReport::new("allbench");
+        report.push("tiny/marb-norm", 41, 10.5);
+        report.push_reference("tiny/httparse", 41, 18.25);
+
+        let json = format_json(&report).expect("format_json should succeed");
+        assert!(json.contains("\"role\": \"gated\""));
+        assert!(json.contains("\"role\": \"reference\""));
+        assert_eq!(parse_json(&json).expect("parse_json should succeed"), report);
+
+        // Legacy schema_version 1 JSON omitting "role" defaults to BenchRole::Gated.
+        let legacy = r#"{"binary":"allbench","schema_version":1,"results":[{"key":"tiny/marb-norm","payload_bytes":41,"ns_per_iter":10.5},{"key":"tiny/httparse","payload_bytes":41,"ns_per_iter":18.25}]}"#;
+        let parsed_legacy = parse_json(legacy).expect("legacy JSON should parse");
+        assert_eq!(parsed_legacy.results.len(), 2);
+        assert!(parsed_legacy.results.iter().all(|e| e.role == BenchRole::Gated));
+
+        // Invalid role value is rejected.
+        let bad_role = r#"{"binary":"allbench","schema_version":1,"results":[{"key":"k","payload_bytes":10,"ns_per_iter":1.0,"role":"other"}]}"#;
+        assert!(parse_json(bad_role).is_err());
+    }
+
+    #[test]
+    fn reference_row_noise_passes_by_default_and_fails_with_gate_all() {
+        let mut baseline = BenchReport::new("allbench");
+        baseline.push("tiny/marb-norm", 41, 10.0);
+        baseline.push_reference("tiny/httparse", 41, 20.0);
+
+        let mut current = BenchReport::new("allbench");
+        current.push("tiny/marb-norm", 41, 10.2);
+        // +50% and +10ns slowdown on reference row.
+        current.push_reference("tiny/httparse", 41, 30.0);
+
+        // Default: reference noise is informational (REF) and passes.
+        let cmp = compare_reports(&baseline, &current, 5.0, 1.5).expect("compare should succeed");
+        assert!(cmp.passed());
+        assert_eq!(cmp.gated_count(), 1);
+        assert!(cmp.regressed_rows().is_empty());
+        let summary = cmp.format_summary();
+        assert!(summary.contains("REF"));
+        assert!(summary.contains("Baseline check PASSED"));
+
+        // With --gate-all: reference regression fails with exit code 1.
+        let cmp_all = compare_reports_with_gate_all(&baseline, &current, 5.0, 1.5, true)
+            .expect("compare --gate-all should succeed");
+        assert!(!cmp_all.passed());
+        assert_eq!(cmp_all.gated_count(), 2);
+        assert_eq!(cmp_all.regressed_rows().len(), 1);
+        assert_eq!(cmp_all.regressed_rows()[0].key, "tiny/httparse");
+        let summary_all = cmp_all.format_summary();
+        assert!(summary_all.contains("REGRESSION"));
+        assert!(summary_all.contains("Baseline check FAILED"));
+
+        let mut cli = BaselineCli {
+            compare_baseline: Some(PathBuf::from("unused.json")),
+            ..BaselineCli::default()
+        };
+        assert_eq!(finish_benchmark(&cli, &current, Some(&baseline)), 0);
+        cli.gate_all = true;
+        assert_eq!(finish_benchmark(&cli, &current, Some(&baseline)), 1);
+
+        // Gated regression still fails with exit code 1 under default mode.
+        let mut regressed_gated = BenchReport::new("allbench");
+        regressed_gated.push("tiny/marb-norm", 41, 20.0);
+        regressed_gated.push_reference("tiny/httparse", 41, 20.0);
+        cli.gate_all = false;
+        assert_eq!(finish_benchmark(&cli, &regressed_gated, Some(&baseline)), 1);
+    }
+
+    #[test]
+    fn all_reference_overlap_is_rejected_without_gate_all() {
+        let mut baseline = BenchReport::new("allbench");
+        baseline.push_reference("tiny/httparse", 41, 20.0);
+
+        let mut current = BenchReport::new("allbench");
+        current.push_reference("tiny/httparse", 41, 20.0);
+
+        let err = compare_reports(&baseline, &current, 5.0, 1.5)
+            .expect_err("all-reference comparison must fail");
+        assert!(err.contains("zero overlapping gated workloads"), "unexpected error: {err}");
+
+        let cmp_all = compare_reports_with_gate_all(&baseline, &current, 5.0, 1.5, true)
+            .expect("--gate-all should allow reference-only overlap");
+        assert!(cmp_all.passed());
+
+        let report_direct = ComparisonReport {
+            binary: "allbench".to_string(),
+            max_regression_pct: 5.0,
+            min_delta_ns: 1.5,
+            gate_all: false,
+            rows: vec![ComparisonRow {
+                key: "tiny/httparse".to_string(),
+                payload_bytes: 41,
+                baseline_ns: 20.0,
+                current_ns: 20.0,
+                delta_ns: 0.0,
+                delta_pct: 0.0,
+                role: BenchRole::Reference,
+                regressed: false,
+            }],
+            missing_in_baseline: Vec::new(),
+            missing_in_current: Vec::new(),
+        };
+        assert!(!report_direct.passed());
+        assert!(report_direct.format_summary().contains("Baseline check FAILED"));
     }
 
     #[test]
@@ -1169,9 +1394,11 @@ mod tests {
             "--max-regression-pct",
             "3.5",
             "--min-delta-ns=2.0",
+            "--gate-all",
         ])
         .expect("valid flags should parse");
         assert!(cli.json);
+        assert!(cli.gate_all);
         assert_eq!(cli.save_baseline, Some(PathBuf::from("/tmp/a.json")));
         assert_eq!(cli.compare_baseline, Some(PathBuf::from("/tmp/b.json")));
         assert!((cli.max_regression_pct - 3.5).abs() < 1e-12);

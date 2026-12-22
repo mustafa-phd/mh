@@ -6,6 +6,7 @@ use bench::{
     build_chunked_payload_with_trailers, build_http_request_payloads, finish_benchmark,
     parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure,
     preload_baseline, run_step_full, run_step_full_with_trailers, BaselineCli, BenchReport,
+    BenchRole,
 };
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
 use marbhttp_body_secure::{
@@ -23,9 +24,15 @@ struct BenchResult {
     ns_per_iter: f64,
     m_req_s: f64,
     gib_s: f64,
+    role: BenchRole,
 }
 
-fn run_bench<F: FnMut() -> usize>(name: &'static str, payload_bytes: usize, f: F) -> BenchResult {
+fn run_bench_with_role<F: FnMut() -> usize>(
+    name: &'static str,
+    payload_bytes: usize,
+    role: BenchRole,
+    f: F,
+) -> BenchResult {
     let ns = bench_ns_per_iter(WARMUP, ROUND_DUR, ROUNDS, BATCH_SIZE, f);
     let m_req_s = 1e3 / ns;
     let gib_s = (payload_bytes as f64) / (ns * 1e-9) / (1024.0 * 1024.0 * 1024.0);
@@ -34,7 +41,20 @@ fn run_bench<F: FnMut() -> usize>(name: &'static str, payload_bytes: usize, f: F
         ns_per_iter: ns,
         m_req_s,
         gib_s,
+        role,
     }
+}
+
+fn run_bench<F: FnMut() -> usize>(name: &'static str, payload_bytes: usize, f: F) -> BenchResult {
+    run_bench_with_role(name, payload_bytes, BenchRole::Gated, f)
+}
+
+fn run_bench_ref<F: FnMut() -> usize>(
+    name: &'static str,
+    payload_bytes: usize,
+    f: F,
+) -> BenchResult {
+    run_bench_with_role(name, payload_bytes, BenchRole::Reference, f)
 }
 
 fn build_http_payloads() -> Vec<(&'static str, Vec<u8>)> {
@@ -616,10 +636,11 @@ impl OutputSink {
             return;
         }
         for r in results {
-            self.report.push(
+            self.report.push_with_role(
                 format!("{}/{}", meta.report_prefix, r.name),
                 meta.wire_bytes,
                 r.ns_per_iter,
+                r.role,
             );
         }
         if self.is_markdown() {
@@ -641,8 +662,8 @@ fn bench_request_head(buf: &[u8]) -> [BenchResult; 6] {
         run_bench("marb-lazy", len, || parse_marb_lazy(black_box(buf))),
         run_bench("marb-lazy+Host", len, || parse_marb_lazy_host(black_box(buf))),
         run_bench("marb-secure", len, || parse_marb_secure(black_box(buf), &mut out)),
-        run_bench("httparse", len, || parse_httparse(black_box(buf))),
-        run_bench("ntex-httparse", len, || parse_ntex_httparse(black_box(buf))),
+        run_bench_ref("httparse", len, || parse_httparse(black_box(buf))),
+        run_bench_ref("ntex-httparse", len, || parse_ntex_httparse(black_box(buf))),
     ]
 }
 
@@ -676,17 +697,17 @@ fn bench_chunked_body(
         rows.push(run_bench("marb-body+trailers", wire.len(), || {
             decode_marb_pull_with_validate_trailers(black_box(wire), fc, &sc)
         }));
-        rows.push(run_bench("httparse-chunked", wire.len(), || {
+        rows.push(run_bench_ref("httparse-chunked", wire.len(), || {
             decode_httparse_chunked_trailers(black_box(wire)).0
         }));
-        rows.push(run_bench("ntex-chunked", wire.len(), || {
+        rows.push(run_bench_ref("ntex-chunked", wire.len(), || {
             decode_ntex_chunked_trailers(black_box(wire)).0
         }));
     } else {
-        rows.push(run_bench("httparse-chunked", wire.len(), || {
+        rows.push(run_bench_ref("httparse-chunked", wire.len(), || {
             decode_httparse_chunked(black_box(wire))
         }));
-        rows.push(run_bench("ntex-chunked", wire.len(), || {
+        rows.push(run_bench_ref("ntex-chunked", wire.len(), || {
             decode_ntex_chunked(black_box(wire))
         }));
     }
@@ -700,7 +721,7 @@ fn parse_range_bytes(val: &[u8]) -> usize {
 }
 
 fn bench_range_request(range_req: &[u8], range_val: &str) -> ([BenchResult; 4], [usize; 4]) {
-    let r_range_only = run_bench("http-range-header", range_val.len(), || {
+    let r_range_only = run_bench_ref("http-range-header", range_val.len(), || {
         http_range_header::parse_range_header(black_box(range_val)).map_or(0, |r| r.len())
     });
     let r_marb_range = run_bench("marb-lazy+range", range_req.len(), || {
@@ -709,7 +730,7 @@ fn bench_range_request(range_req: &[u8], range_val: &str) -> ([BenchResult; 4], 
             .and_then(|(h, _)| marbhttp_header::lazy::get_header(range_req, &h, b"Range"))
             .map_or(0, |sp| parse_range_bytes(sp.as_slice(range_req)))
     });
-    let r_hp_range = run_bench("httparse+range", range_req.len(), || {
+    let r_hp_range = run_bench_ref("httparse+range", range_req.len(), || {
         let mut hdrs = [httparse::EMPTY_HEADER; 16];
         let mut req = httparse::Request::new(&mut hdrs);
         if matches!(req.parse(black_box(range_req)), Ok(httparse::Status::Complete(_))) {
@@ -909,10 +930,10 @@ fn main() {
                 run_bench("marb-resp-secure", len, || {
                     parse_marb_response_secure(black_box(buf), &mut out, &resp_cfg)
                 }),
-                run_bench("httparse-resp", len, || {
+                run_bench_ref("httparse-resp", len, || {
                     parse_httparse_response(black_box(buf))
                 }),
-                run_bench("ntex-httparse-resp", len, || {
+                run_bench_ref("ntex-httparse-resp", len, || {
                     parse_ntex_response(black_box(buf))
                 }),
             ];
@@ -1024,8 +1045,12 @@ fn main() {
     }
 
     for (r, wire_len) in range_rows.iter().zip(range_lens) {
-        sink.report
-            .push(format!("range/{}", r.name), wire_len, r.ns_per_iter);
+        sink.report.push_with_role(
+            format!("range/{}", r.name),
+            wire_len,
+            r.ns_per_iter,
+            r.role,
+        );
     }
     if sink.is_markdown() {
         print_table(
