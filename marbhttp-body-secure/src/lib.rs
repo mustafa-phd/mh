@@ -12,8 +12,8 @@
 //! (decode_secure_cl / decode_secure_chunked_with).
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
-use marbhttp_body::{BodyConfig, BodyError, decode_cl, trailer_step};
-use marbhttp_header_secure::{SecureOutcome, TE_TOKEN_CHARS, eq_ignore_case, normalized_eq_security, stripped_eq_security, value_control_free};
+use marbhttp_body::{BodyError, overhead_exceeded};
+use marbhttp_header_secure::{NameKind, SecureOutcome, Span, TE_TOKEN_CHARS, classify_name, normalized_eq_security, stripped_eq_security, value_control_free};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureBodyError { Incomplete, BodyTooLarge, MalformedChunkSize, ChunkSizeOverflow, MalformedChunkExtension, MissingChunkTerminator, MalformedTrailer, TrailerFramingHeader, TrailerUnderscore, TrailerMalformedName, TrailerMalformedValue, FramingConflict, MalformedContentLength, OverheadTooLarge }
 impl core::fmt::Display for SecureBodyError {
@@ -22,6 +22,7 @@ impl core::fmt::Display for SecureBodyError {
 #[cfg(feature = "std")]
 impl std::error::Error for SecureBodyError {}
 impl From<BodyError> for SecureBodyError {
+    #[inline]
     fn from(e: BodyError) -> Self { match e { BodyError::Incomplete => SecureBodyError::Incomplete, BodyError::MalformedChunkSize => SecureBodyError::MalformedChunkSize, BodyError::ChunkSizeOverflow => SecureBodyError::ChunkSizeOverflow, BodyError::MalformedChunkExtension => SecureBodyError::MalformedChunkExtension, BodyError::MissingChunkTerminator => SecureBodyError::MissingChunkTerminator, BodyError::MalformedTrailer => SecureBodyError::MalformedTrailer, BodyError::BodyTooLarge => SecureBodyError::BodyTooLarge, BodyError::MalformedContentLength => SecureBodyError::MalformedContentLength, BodyError::FramingConflict => SecureBodyError::FramingConflict, BodyError::OverheadTooLarge => SecureBodyError::OverheadTooLarge } }
 }
 /// Secure body config. Defaults mirror the body defaults
@@ -37,8 +38,9 @@ pub struct SecureBodyConfig { pub max_body: u64, pub max_extension: usize, pub s
 impl Default for SecureBodyConfig {
     fn default() -> Self { SecureBodyConfig { max_body: 16 * 1024 * 1024, max_extension: 1024, strict_crlf: true, strict_no_underscores: true, max_trailers: 64, max_trailer_line: 8192 } }
 }
+#[cfg(test)]
 impl SecureBodyConfig {
-    fn to_body_config(&self) -> BodyConfig { BodyConfig { max_body: self.max_body, max_extension: self.max_extension, strict_crlf: self.strict_crlf, max_trailers: self.max_trailers, max_trailer_line: self.max_trailer_line } }
+    fn to_body_config(&self) -> marbhttp_body::BodyConfig { marbhttp_body::BodyConfig { max_body: self.max_body, max_extension: self.max_extension, strict_crlf: self.strict_crlf, max_trailers: self.max_trailers, max_trailer_line: self.max_trailer_line } }
 }
 /// Body framing decided from a secure head outcome. NOT
 /// generic: it takes marbhttp-header-secure types directly, because
@@ -48,6 +50,7 @@ impl SecureBodyConfig {
 /// hand-built outcomes that bypass the head validator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureFraming { NoBody, ContentLength(u64), Chunked, CloseDelimited }
+#[inline]
 pub fn framing_from_secure_outcome(o: &SecureOutcome) -> Result<SecureFraming, SecureBodyError> {
     if o.is_chunked { if o.content_length.is_some() { return Err(SecureBodyError::FramingConflict); } return Ok(SecureFraming::Chunked); }
     if let Some(n) = o.content_length { return Ok(SecureFraming::ContentLength(n)); }
@@ -57,25 +60,88 @@ pub fn framing_from_secure_outcome(o: &SecureOutcome) -> Result<SecureFraming, S
 /// 304 never have a body (status wins over any CL/chunked
 /// metadata); otherwise chunked, else CL, else the body runs
 /// to close. CL+TE together is a conflict.
+#[inline]
 pub fn framing_from_secure_response(content_length: Option<u64>, is_chunked: bool, status: u16) -> Result<SecureFraming, SecureBodyError> {
     if (100..200).contains(&status) || status == 204 || status == 304 { return Ok(SecureFraming::NoBody); }
     if is_chunked { if content_length.is_some() { return Err(SecureBodyError::FramingConflict); } return Ok(SecureFraming::Chunked); }
     if let Some(n) = content_length { return Ok(SecureFraming::ContentLength(n)); }
     Ok(SecureFraming::CloseDelimited)
 }
-/// Is this trailer name a framing header, under either
-/// downstream model? Exact match, '_' -> '-' normalisation,
-/// and '_' stripping are all checked: 'Content_Length',
-/// 'H_ost', '_Host' and 'Ho_st' are all Host/CL smuggling
-/// attempts, not innocent names. Checked BEFORE the
-/// underscore rule, so an obscured framing name is a
-/// framing rejection even in lenient (underscore-allowed)
-/// mode.
-fn is_framing_trailer(name: &[u8]) -> bool {
+/// Hex digit lookup table: 0..=15 for ASCII hex digits, 0xFF otherwise.
+const HEX_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 { t[(b'0' as usize) + i] = i as u8; i += 1; }
+    let mut i = 0usize;
+    while i < 6 { t[(b'a' as usize) + i] = (10 + i) as u8; t[(b'A' as usize) + i] = (10 + i) as u8; i += 1; }
+    t
+};
+/// Cold check for underscore-obscured framing trailer names
+/// under both downstream models (`_` -> `-` normalisation and
+/// `_` stripping). Only invoked when `classify_name` already
+/// found an `_` in the trailer name.
+#[cold]
+fn is_obscured_framing_trailer(name: &[u8]) -> bool {
     for t in [b"content-length".as_slice(), b"transfer-encoding".as_slice(), b"host".as_slice()] {
-        if eq_ignore_case(name, t) || normalized_eq_security(name, t) || stripped_eq_security(name, t) { return true; }
+        if normalized_eq_security(name, t) || stripped_eq_security(name, t) { return true; }
     }
     false
+}
+/// Single-pass bounded scan and validation of one trailer line
+/// starting at `pos` in `buf`. Returns `Ok(Some(after))` on a
+/// valid line, `Ok(None)` if the line is incomplete (no CRLF/LF
+/// seen within the available buffer while still within
+/// `max_trailer_line`), or `Err(...)` immediately on any syntax
+/// or security violation (including lines exceeding
+/// `max_trailer_line` even before a line ending is seen).
+#[inline]
+fn scan_and_validate_trailer_line(buf: &[u8], pos: usize, count: usize, config: &SecureBodyConfig) -> Result<Option<usize>, SecureBodyError> {
+    if count > config.max_trailers { return Err(SecureBodyError::MalformedTrailer); }
+    let len = buf.len();
+    let max_eol = pos.saturating_add(config.max_trailer_line);
+    let scan_end = if len < max_eol { len } else { max_eol };
+    let mut i = pos;
+    while i < scan_end {
+        let b = buf[i];
+        if b == b'\r' || b == b'\n' { break; }
+        i += 1;
+    }
+    if i >= len { return Ok(None); }
+    let eol = i;
+    let after = if buf[i] == b'\r' {
+        if i + 1 >= len { return Ok(None); }
+        if buf[i + 1] != b'\n' { return Err(SecureBodyError::MalformedTrailer); }
+        i + 2
+    } else if buf[i] == b'\n' {
+        if config.strict_crlf { return Err(SecureBodyError::MalformedTrailer); }
+        i + 1
+    } else {
+        // Reached `pos + max_trailer_line` and byte at `i` is not CR/LF:
+        // line length is guaranteed > `max_trailer_line`.
+        return Err(SecureBodyError::MalformedTrailer);
+    };
+    let line = &buf[pos..eol];
+    let colon = line.iter().position(|&b| b == b':').ok_or(SecureBodyError::MalformedTrailer)?;
+    if colon == 0 { return Err(SecureBodyError::MalformedTrailer); }
+    if colon > 256 { return Err(SecureBodyError::TrailerMalformedName); }
+    let name = &line[..colon];
+    let value = &line[colon + 1..];
+    // Fast SWAR classification + underscore detection in a single pass.
+    // Pass `&buf[pos..]` with `off: 0` so `classify_name` can use its
+    // 16-byte unaligned load fast path without `u32` offset overflow.
+    let (has_underscore, kind) = classify_name(&buf[pos..], Span { off: 0, len: colon as u32 });
+    if matches!(kind, NameKind::ContentLength | NameKind::TransferEncoding | NameKind::Host) {
+        return Err(SecureBodyError::TrailerFramingHeader);
+    }
+    if has_underscore {
+        // Checked BEFORE the underscore rule so an obscured framing name
+        // is a framing rejection even in lenient (underscore-allowed) mode.
+        if is_obscured_framing_trailer(name) { return Err(SecureBodyError::TrailerFramingHeader); }
+        if config.strict_no_underscores { return Err(SecureBodyError::TrailerUnderscore); }
+    }
+    if !name.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) { return Err(SecureBodyError::TrailerMalformedName); }
+    if !value_control_free(value) { return Err(SecureBodyError::TrailerMalformedValue); }
+    Ok(Some(after))
 }
 /// Validate a raw trailer block (the End frame's trailers
 /// slice: each line keeps its own CRLF) with secure header
@@ -94,29 +160,135 @@ fn is_framing_trailer(name: &[u8]) -> bool {
 /// trailers; a duplicate framing name is already rejected
 /// at its first occurrence.
 pub fn validate_trailers(raw: &[u8], config: &SecureBodyConfig) -> Result<(), SecureBodyError> {
-    let bc = config.to_body_config();
     let mut pos = 0usize;
     let mut count = 0usize;
     while pos < raw.len() {
-        let step = trailer_step(raw, pos, &bc)?.ok_or(SecureBodyError::MalformedTrailer)?;
-        if step.colon > 256 { return Err(SecureBodyError::TrailerMalformedName); }
         count += 1;
-        if count > config.max_trailers { return Err(SecureBodyError::MalformedTrailer); }
-        let name = &raw[pos..pos + step.colon];
-        let value = &raw[pos + step.colon + 1..step.eol];
-        if is_framing_trailer(name) { return Err(SecureBodyError::TrailerFramingHeader); }
-        if config.strict_no_underscores && name.contains(&b'_') { return Err(SecureBodyError::TrailerUnderscore); }
-        if !name.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) { return Err(SecureBodyError::TrailerMalformedName); }
-        if !value_control_free(value) { return Err(SecureBodyError::TrailerMalformedValue); }
-        pos = step.after;
+        pos = scan_and_validate_trailer_line(raw, pos, count, config)?.ok_or(SecureBodyError::MalformedTrailer)?;
     }
     Ok(())
 }
 /// Eager secure CL body: exactly content_length bytes, short
 /// buffer is Incomplete (never a truncated body), over
 /// max_body is BodyTooLarge before any byte is returned.
+#[inline]
 pub fn decode_secure_cl<'a>(buf: &'a [u8], content_length: u64, config: &SecureBodyConfig) -> Result<&'a [u8], SecureBodyError> {
-    Ok(decode_cl(buf, content_length, &config.to_body_config())?)
+    if content_length > config.max_body { return Err(SecureBodyError::BodyTooLarge); }
+    let n = usize::try_from(content_length).map_err(|_| SecureBodyError::BodyTooLarge)?;
+    if buf.len() < n { return Err(SecureBodyError::Incomplete); }
+    Ok(&buf[..n])
+}
+/// Cold path for chunk size lines with 5..=16 hex digits.
+#[cold]
+fn parse_chunk_size_long<'a>(rest: &'a [u8], mut i: usize, mut size: u64, config: &SecureBodyConfig) -> Result<(u64, &'a [u8]), SecureBodyError> {
+    let total = rest.len();
+    let hex_limit = if total < 16 { total } else { 16 };
+    while i < hex_limit {
+        let d = HEX_LUT[rest[i] as usize];
+        if d == 0xFF { break; }
+        size = (size << 4) | (d as u64);
+        i += 1;
+    }
+    if total - i >= 2 && rest[i] == b'\r' && rest[i + 1] == b'\n' {
+        return Ok((size, &rest[i + 2..]));
+    }
+    parse_chunk_size_slow(rest, i, size, config)
+}
+/// Cold path for chunk size lines when fewer than 6 bytes remain.
+#[cold]
+fn parse_chunk_size_short<'a>(rest: &'a [u8], config: &SecureBodyConfig) -> Result<(u64, &'a [u8]), SecureBodyError> {
+    if rest.is_empty() { return Err(SecureBodyError::Incomplete); }
+    let d0 = HEX_LUT[rest[0] as usize];
+    if d0 == 0xFF { return Err(SecureBodyError::MalformedChunkSize); }
+    let mut size = d0 as u64;
+    let mut i = 1usize;
+    while i < rest.len() {
+        let d = HEX_LUT[rest[i] as usize];
+        if d == 0xFF { break; }
+        size = (size << 4) | (d as u64);
+        i += 1;
+    }
+    if rest.len() - i >= 2 && rest[i] == b'\r' && rest[i + 1] == b'\n' {
+        return Ok((size, &rest[i + 2..]));
+    }
+    parse_chunk_size_slow(rest, i, size, config)
+}
+/// Cold path for chunk size lines that do not end immediately in
+/// `\r\n` after 1..=16 hex digits (handles 17th-digit overflow,
+/// BWS, chunk extensions, non-strict bare LF, and errors).
+#[cold]
+fn parse_chunk_size_slow<'a>(rest: &'a [u8], mut i: usize, size: u64, config: &SecureBodyConfig) -> Result<(u64, &'a [u8]), SecureBodyError> {
+    let total = rest.len();
+    if i >= total { return Err(SecureBodyError::Incomplete); }
+    if i == 16 && HEX_LUT[rest[i] as usize] != 0xFF { return Err(SecureBodyError::ChunkSizeOverflow); }
+    if rest[i] == b' ' || rest[i] == b'\t' {
+        let bws = i;
+        while i < total && (rest[i] == b' ' || rest[i] == b'\t') { i += 1; }
+        if i - bws > config.max_extension { return Err(SecureBodyError::MalformedChunkSize); }
+        if i >= total { return Err(SecureBodyError::Incomplete); }
+    }
+    if rest[i] == b';' {
+        let ext_start = i + 1;
+        let max_j = ext_start.saturating_add(config.max_extension);
+        let scan_end = if total < max_j { total } else { max_j };
+        let mut j = ext_start;
+        while j < scan_end {
+            let b = rest[j];
+            if b == b'\r' || b == b'\n' { break; }
+            if !(b == 9 || b > 31) || b == 127 { return Err(SecureBodyError::MalformedChunkExtension); }
+            j += 1;
+        }
+        if j >= total { return Err(SecureBodyError::Incomplete); }
+        if rest[j] != b'\r' && rest[j] != b'\n' { return Err(SecureBodyError::MalformedChunkExtension); }
+        i = j;
+    }
+    if rest[i] == b'\r' {
+        if i + 1 >= total { return Err(SecureBodyError::Incomplete); }
+        if rest[i + 1] != b'\n' { return Err(SecureBodyError::MalformedChunkSize); }
+        return Ok((size, &rest[i + 2..]));
+    }
+    if !config.strict_crlf && rest[i] == b'\n' { return Ok((size, &rest[i + 1..])); }
+    Err(SecureBodyError::MalformedChunkSize)
+}
+/// Cold path for chunk data terminators that are not `\r\n`.
+#[cold]
+fn handle_chunk_terminator_slow(rest: &[u8], strict_crlf: bool) -> Result<&[u8], SecureBodyError> {
+    if rest.is_empty() { return Err(SecureBodyError::Incomplete); }
+    let b = rest[0];
+    if b == b'\r' {
+        if rest.len() < 2 { return Err(SecureBodyError::Incomplete); }
+        return Err(SecureBodyError::MissingChunkTerminator);
+    }
+    if !strict_crlf && b == b'\n' { return Ok(&rest[1..]); }
+    Err(SecureBodyError::MissingChunkTerminator)
+}
+/// Cold path for non-empty trailers (or non-CRLF trailer block
+/// terminator) after the `0\r\n` last chunk. Single-pass bounded
+/// scan that enforces `max_trailers` and `max_trailer_line` on
+/// the fly without pre-scanning.
+#[cold]
+fn decode_trailers_slow(buf: &[u8], mut p: usize, config: &SecureBodyConfig, total_decoded: u64) -> Result<usize, SecureBodyError> {
+    let len = buf.len();
+    let mut count = 0usize;
+    loop {
+        if p >= len { return Err(SecureBodyError::Incomplete); }
+        let b = buf[p];
+        if b == b'\r' {
+            if p + 1 >= len { return Err(SecureBodyError::Incomplete); }
+            if buf[p + 1] != b'\n' { return Err(SecureBodyError::MalformedTrailer); }
+            let end = p + 2;
+            if end >= 102_400 && overhead_exceeded(end as u64, total_decoded) { return Err(SecureBodyError::OverheadTooLarge); }
+            return Ok(end);
+        }
+        if b == b'\n' {
+            if config.strict_crlf { return Err(SecureBodyError::MalformedTrailer); }
+            let end = p + 1;
+            if end >= 102_400 && overhead_exceeded(end as u64, total_decoded) { return Err(SecureBodyError::OverheadTooLarge); }
+            return Ok(end);
+        }
+        count += 1;
+        p = scan_and_validate_trailer_line(buf, p, count, config)?.ok_or(SecureBodyError::Incomplete)?;
+    }
 }
 /// Eager secure chunked decode: calls `f` once per chunk-data
 /// slice, validates trailers at the last chunk, returns total
@@ -124,65 +296,81 @@ pub fn decode_secure_cl<'a>(buf: &'a [u8], content_length: u64, config: &SecureB
 /// frames are valid; a chunk-size/extension/terminator error
 /// surfaces before any trailer is examined (precedence:
 /// errors in byte order win).
+#[inline]
 pub fn decode_secure_chunked_with<F: FnMut(&[u8])>(buf: &[u8], config: &SecureBodyConfig, mut f: F) -> Result<usize, SecureBodyError> {
-    // Buffered secure decode: direct loop, not the pull state
-    // machine. Size line via parse_chunk_size_line (same
-    // overflow/extension/CRLF rules), max_body at the size
-    // line, data slice, CRLF terminator, trailer block found
-    // by line_end scanning and validated by validate_trailers.
-    // Size/extension/terminator/over-limit errors (byte order)
-    // beat trailer errors.
-    use marbhttp_body::{line_end as body_line_end, overhead_exceeded, parse_chunk_size_line};
-    let bc = config.to_body_config();
-    let mut pos = 0usize;
-    let mut total: u64 = 0;
+    let total_len = buf.len();
+    let max_body = config.max_body;
+    let check_overhead = total_len >= 102_400;
+    let mut rest = buf;
+    let mut remaining_budget = max_body;
     loop {
-        if overhead_exceeded(pos as u64, total) { return Err(SecureBodyError::OverheadTooLarge); }
-        let (size, hdr) = parse_chunk_size_line(buf, pos, &bc)?;
-        if total.checked_add(size).map_or(true, |t| t > config.max_body) { return Err(SecureBodyError::BodyTooLarge); }
-        pos = hdr;
-        if pos > buf.len() { return Err(SecureBodyError::Incomplete); }
-        if size == 0 {
-            let tstart = pos;
-            let mut p = pos;
-            loop {
-                if p >= buf.len() { return Err(SecureBodyError::Incomplete); }
-                if buf[p] == b'\r' {
-                    if p + 1 >= buf.len() { return Err(SecureBodyError::Incomplete); }
-                    if buf[p + 1] != b'\n' { return Err(SecureBodyError::MalformedTrailer); }
-                    validate_trailers(&buf[tstart..p], config)?;
-                    if overhead_exceeded((p + 2) as u64, total) { return Err(SecureBodyError::OverheadTooLarge); }
-                    return Ok(p + 2);
-                }
-                if buf[p] == b'\n' {
-                    if config.strict_crlf { return Err(SecureBodyError::MalformedTrailer); }
-                    validate_trailers(&buf[tstart..p], config)?;
-                    if overhead_exceeded((p + 1) as u64, total) { return Err(SecureBodyError::OverheadTooLarge); }
-                    return Ok(p + 1);
-                }
-                match body_line_end(buf, p, config.strict_crlf)? {
-                    Some(after) => { p = after; }
-                    None => return Err(SecureBodyError::Incomplete),
-                }
+        if check_overhead {
+            let consumed = total_len - rest.len();
+            if consumed >= 102_400 && overhead_exceeded(consumed as u64, max_body - remaining_budget) {
+                return Err(SecureBodyError::OverheadTooLarge);
             }
         }
-        total += size;
-        let n = size as usize;
-        if buf.len() - pos < n { return Err(SecureBodyError::Incomplete); }
-        f(&buf[pos..pos + n]);
-        pos += n;
-        if config.strict_crlf {
-            if buf.len() - pos == 0 { return Err(SecureBodyError::Incomplete); }
-            if buf[pos] == b'\r' { if buf.len() - pos < 2 { return Err(SecureBodyError::Incomplete); } if buf[pos + 1] != b'\n' { return Err(SecureBodyError::MissingChunkTerminator); } pos += 2; }
-            else { return Err(SecureBodyError::MissingChunkTerminator); }
-        } else if buf.len() - pos < 1 {
-            return Err(SecureBodyError::Incomplete);
-        } else if buf[pos] == b'\r' {
-            if buf.len() - pos < 2 { return Err(SecureBodyError::Incomplete); }
-            if buf[pos + 1] != b'\n' { return Err(SecureBodyError::MissingChunkTerminator); }
-            pos += 2;
-        } else if buf[pos] == b'\n' { pos += 1; }
-        else { return Err(SecureBodyError::MissingChunkTerminator); }
+        let (size, after_hdr) = if rest.len() >= 6 {
+            let d0 = HEX_LUT[rest[0] as usize];
+            if d0 == 0xFF { return Err(SecureBodyError::MalformedChunkSize); }
+            let d1 = HEX_LUT[rest[1] as usize];
+            if d1 == 0xFF {
+                if rest[1] == b'\r' && rest[2] == b'\n' { (d0 as u64, &rest[3..]) }
+                else { parse_chunk_size_slow(rest, 1, d0 as u64, config)? }
+            } else {
+                let s1 = ((d0 as u64) << 4) | (d1 as u64);
+                let d2 = HEX_LUT[rest[2] as usize];
+                if d2 == 0xFF {
+                    if rest[2] == b'\r' && rest[3] == b'\n' { (s1, &rest[4..]) }
+                    else { parse_chunk_size_slow(rest, 2, s1, config)? }
+                } else {
+                    let s2 = (s1 << 4) | (d2 as u64);
+                    let d3 = HEX_LUT[rest[3] as usize];
+                    if d3 == 0xFF {
+                        if rest[3] == b'\r' && rest[4] == b'\n' { (s2, &rest[5..]) }
+                        else { parse_chunk_size_slow(rest, 3, s2, config)? }
+                    } else {
+                        let s3 = (s2 << 4) | (d3 as u64);
+                        let d4 = HEX_LUT[rest[4] as usize];
+                        if d4 == 0xFF {
+                            if rest[4] == b'\r' && rest[5] == b'\n' { (s3, &rest[6..]) }
+                            else { parse_chunk_size_slow(rest, 4, s3, config)? }
+                        } else {
+                            parse_chunk_size_long(rest, 4, s3, config)?
+                        }
+                    }
+                }
+            }
+        } else if rest == b"0\r\n\r\n" {
+            if check_overhead && overhead_exceeded(total_len as u64, max_body - remaining_budget) {
+                return Err(SecureBodyError::OverheadTooLarge);
+            }
+            return Ok(total_len);
+        } else {
+            parse_chunk_size_short(rest, config)?
+        };
+        if size > remaining_budget { return Err(SecureBodyError::BodyTooLarge); }
+        if size == 0 {
+            if let Some(after_end) = after_hdr.strip_prefix(b"\r\n") {
+                let end = total_len - after_end.len();
+                if check_overhead && end >= 102_400 && overhead_exceeded(end as u64, max_body - remaining_budget) {
+                    return Err(SecureBodyError::OverheadTooLarge);
+                }
+                return Ok(end);
+            }
+            let tpos = total_len - after_hdr.len();
+            return decode_trailers_slow(buf, tpos, config, max_body - remaining_budget);
+        }
+        remaining_budget -= size;
+        let n = usize::try_from(size).map_err(|_| SecureBodyError::ChunkSizeOverflow)?;
+        if after_hdr.len() < n { return Err(SecureBodyError::Incomplete); }
+        let (data, after_data) = after_hdr.split_at(n);
+        f(data);
+        if let Some(next) = after_data.strip_prefix(b"\r\n") {
+            rest = next;
+        } else {
+            rest = handle_chunk_terminator_slow(after_data, config.strict_crlf)?;
+        }
     }
 }
 #[cfg(test)]
@@ -254,5 +442,52 @@ mod tests {
                 (f, s) => panic!("verdict differs for {:?}: plain {:?} secure {:?}", input, f.map(|_| ()), s.map(|_| ())),
             }
         }
+    }
+    #[test]
+    fn trailer_max_line_and_count_bounded_on_the_fly() {
+        let mut c = cfg();
+        c.max_trailer_line = 8;
+        c.max_trailers = 2;
+        // Exact max_trailer_line (8 bytes: "X-T: 123") and exact max_trailers (2).
+        assert!(decode_secure_chunked_with(b"0\r\nX-T: 123\r\nX-U: 456\r\n\r\n", &c, |_| {}).is_ok());
+        // 9-byte trailer line exceeds max_trailer_line even when complete.
+        assert_eq!(decode_secure_chunked_with(b"0\r\nX-T: 1234\r\n\r\n", &c, |_| {}).unwrap_err(), SecureBodyError::MalformedTrailer);
+        // 9-byte unterminated trailer line rejected immediately (bounded scan, no Incomplete).
+        assert_eq!(decode_secure_chunked_with(b"0\r\nX-T: 1234567890", &c, |_| {}).unwrap_err(), SecureBodyError::MalformedTrailer);
+        // 8-byte unterminated trailer line is still Incomplete (could end with CRLF next).
+        assert_eq!(decode_secure_chunked_with(b"0\r\nX-T: 123", &c, |_| {}).unwrap_err(), SecureBodyError::Incomplete);
+        // Exceeding max_trailers rejected immediately even before final blank line.
+        assert_eq!(decode_secure_chunked_with(b"0\r\nX-A: 1\r\nX-B: 2\r\nX-C: 3", &c, |_| {}).unwrap_err(), SecureBodyError::MalformedTrailer);
+    }
+    #[test]
+    fn trailer_swar_framing_and_same_length_nonframing() {
+        // Case variations of framing headers must all be rejected.
+        for bad in [b"0\r\nCONTENT-LENGTH: 0\r\n\r\n".as_slice(), b"0\r\nTrAnSfEr-EnCoDiNg: chunked\r\n\r\n", b"0\r\nhOsT: a\r\n\r\n"] {
+            assert_eq!(eager(bad).unwrap_err(), SecureBodyError::TrailerFramingHeader, "should reject {:?}", bad);
+        }
+        // Same-length non-framing headers (4, 7, 10, 14, 17 bytes) must be accepted.
+        for ok in [b"0\r\nX-Ok: 1\r\n\r\n".as_slice(), b"0\r\nUpgrade: h2\r\n\r\n", b"0\r\nConnection: close\r\n\r\n", b"0\r\nHTTP2-Settings: x\r\n\r\n", b"0\r\nX-Transfer-Encode: 1\r\n\r\n"] {
+            assert!(eager(ok).is_ok(), "should accept {:?}", ok);
+        }
+    }
+    #[test]
+    fn chunk_size_digit_lengths_extensions_and_pipelining() {
+        // 16-digit hex size (with leading zeros) succeeds; 17-digit overflows.
+        let mut out = Vec::new();
+        let consumed = decode_secure_chunked_with(b"0000000000000005\r\nhello\r\n0\r\n\r\nEXTRA", &cfg(), |s| out.push(s.to_vec())).unwrap();
+        assert_eq!(out, vec![b"hello".to_vec()]);
+        assert_eq!(consumed, 30);
+        assert_eq!(eager(b"00000000000000005\r\nhello\r\n0\r\n\r\n").unwrap_err(), SecureBodyError::ChunkSizeOverflow);
+        // 4-digit and 5-digit hex sizes (0x0003 and 0x00003).
+        assert_eq!(eager(b"0003\r\nabc\r\n00002\r\nde\r\n0\r\n\r\n").unwrap(), vec![b"abc".to_vec(), b"de".to_vec()]);
+        // Extension boundary: exact max_extension passes, max_extension + 1 fails even if unterminated.
+        let mut c = cfg();
+        c.max_extension = 4;
+        assert!(decode_secure_chunked_with(b"1;abcd\r\nx\r\n0\r\n\r\n", &c, |_| {}).is_ok());
+        assert_eq!(decode_secure_chunked_with(b"1;abcde\r\nx\r\n0\r\n\r\n", &c, |_| {}).unwrap_err(), SecureBodyError::MalformedChunkExtension);
+        assert_eq!(decode_secure_chunked_with(b"1;abcdef", &c, |_| {}).unwrap_err(), SecureBodyError::MalformedChunkExtension);
+        // Zero-length CL and pipelined CL.
+        assert_eq!(decode_secure_cl(b"", 0, &cfg()).unwrap(), b"");
+        assert_eq!(decode_secure_cl(b"helloEXTRA", 5, &cfg()).unwrap(), b"hello");
     }
 }
