@@ -81,66 +81,19 @@ pub(crate) unsafe fn avx512_parse_headers_into<const FUSED: bool>(
     hcap: usize,
 ) -> u64 {
     let total = buf.len();
-    let le32_vec = _mm512_set1_epi8(32i8);
-    let tab_vec = _mm512_set1_epi8(9i8);
-    let del_vec = _mm512_set1_epi8(127i8);
-    let lo_vec = _mm512_set1_epi8(15i8);
-    let zero_vec = _mm512_setzero_si512();
+    let ptr = buf.as_ptr();
     let tchar_a_ptr = if FUSED { crate::simd::TCHAR_A_NO_US.as_ptr() } else { crate::simd::TCHAR_A.as_ptr() };
-    let tchar_a_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(tchar_a_ptr as *const __m128i)) };
-    let tchar_b_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut block_end = 0usize;
-    let mut bad_name_mask: u64 = 0;
-    let mut bad_val_mask: u64 = 0;
     // Bit 0 = bad_name_mask valid; bit 1 = bad_val_mask valid; bit 2 = all_crlf.
-    let mut mask_state: u8 = 4;
-    let mut cur_dat = _mm512_setzero_si512();
+    crate::simd::simd_block_scanner!(@init avx512, lazy, sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state = 4);
     macro_rules! ensure_name {
-        ($p:expr) => {{
-            if !($p < block_end) {
-                let bp = if total - $p >= 64 { $p } else { total - 64 };
-                block_end = bp + 64;
-                let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(bp) as *const __m512i) };
-                cur_dat = dat;
-                let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
-                mask_state = (mask_state & 4) | 1;
-            } else if (mask_state & 1) == 0 {
-                let dat = cur_dat;
-                let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
-                mask_state |= 1;
-            }
-        }};
+        ($p:expr) => {
+            crate::simd::simd_block_scanner!(@ensure_name avx512, 64, lazy, sc, ptr, total, $p, block_end, bad_name_mask, mask_state, 4)
+        };
     }
     macro_rules! ensure_value {
-        ($p:ident) => {{
-            if !($p < block_end) {
-                let ptr = buf.as_ptr();
-                loop {
-                    let is_full = total - $p >= 64;
-                    let bp = if is_full { $p } else { total - 64 };
-                    let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
-                    let m = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
-                    if is_full && m == 0 {
-                        $p += 64;
-                        if $p >= total { return Err(Error::Incomplete); }
-                        continue;
-                    }
-                    block_end = bp + 64;
-                    cur_dat = dat;
-                    bad_val_mask = m;
-                    mask_state = (mask_state & 4) | 2;
-                    break;
-                }
-            } else if (mask_state & 2) == 0 {
-                let dat = cur_dat;
-                bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
-                mask_state |= 2;
-            }
-        }};
+        ($p:ident) => {
+            crate::simd::simd_block_scanner!(@ensure_value avx512, 64, lazy, sc, ptr, total, total, $p, block_end, bad_val_mask, mask_state, 4, Err(Error::Incomplete))
+        };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
         let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 64usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
@@ -454,80 +407,18 @@ unsafe fn avx2_parse_headers_into_64<const FUSED: bool>(
 ) -> u64 {
     let total = buf.len();
     let ptr = buf.as_ptr();
-    let lt20_vec = _mm256_set1_epi8(0x1f);
-    let eq127_vec = _mm256_set1_epi8(127);
-    let tab_vec = _mm256_set1_epi8(9);
-    let lo_vec = _mm256_set1_epi8(15);
-    let zero_vec = _mm256_setzero_si256();
     let tchar_a_ptr = if FUSED { crate::simd::TCHAR_A_NO_US.as_ptr() } else { crate::simd::TCHAR_A.as_ptr() };
-    let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(tchar_a_ptr as *const __m128i)) };
-    let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut block_end = 0usize;
-    let mut bad_name_mask: u64 = 0;
-    let mut bad_val_mask: u64 = 0;
     // Bit 0 = bad_name_mask valid; bit 1 = bad_val_mask valid; bit 2 = all_crlf.
-    let mut mask_state: u8 = 4;
-    let mut cur_dat0 = zero_vec;
-    let mut cur_dat1 = zero_vec;
-    macro_rules! name_mask_32 {
-        ($dat:expr) => {{
-            let hi = _mm256_and_si256(_mm256_srli_epi16::<4>($dat), lo_vec);
-            let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, $dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32 as u64
-        }};
-    }
-    macro_rules! val_mask_32 {
-        ($dat:expr) => {{
-            let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8($dat, lt20_vec), $dat);
-            let tab = _mm256_cmpeq_epi8($dat, tab_vec);
-            let del = _mm256_cmpeq_epi8($dat, eq127_vec);
-            let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-            _mm256_movemask_epi8(bad_v) as u32 as u64
-        }};
-    }
+    crate::simd::simd_block_scanner!(@init avx2_64, lazy, sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state = 4);
     macro_rules! ensure_name {
-        ($p:expr) => {{
-            if !($p < block_end) {
-                let bp = if total - $p >= 64 { $p } else { total - 64 };
-                block_end = bp + 64;
-                let d0 = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-                let d1 = unsafe { _mm256_loadu_si256(ptr.add(bp + 32) as *const __m256i) };
-                cur_dat0 = d0;
-                cur_dat1 = d1;
-                bad_name_mask = name_mask_32!(d0) | (name_mask_32!(d1) << 32);
-                mask_state = (mask_state & 4) | 1;
-            } else if (mask_state & 1) == 0 {
-                bad_name_mask = name_mask_32!(cur_dat0) | (name_mask_32!(cur_dat1) << 32);
-                mask_state |= 1;
-            }
-        }};
+        ($p:expr) => {
+            crate::simd::simd_block_scanner!(@ensure_name avx2_64, lazy, sc, ptr, total, $p, block_end, bad_name_mask, mask_state, 4)
+        };
     }
     macro_rules! ensure_value {
-        ($p:ident) => {{
-            if !($p < block_end) {
-                loop {
-                    let is_full = total - $p >= 64;
-                    let bp = if is_full { $p } else { total - 64 };
-                    let d0 = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-                    let d1 = unsafe { _mm256_loadu_si256(ptr.add(bp + 32) as *const __m256i) };
-                    let m = val_mask_32!(d0) | (val_mask_32!(d1) << 32);
-                    if is_full && m == 0 {
-                        $p += 64;
-                        if $p >= total { return Err(Error::Incomplete); }
-                        continue;
-                    }
-                    block_end = bp + 64;
-                    cur_dat0 = d0;
-                    cur_dat1 = d1;
-                    bad_val_mask = m;
-                    mask_state = (mask_state & 4) | 2;
-                    break;
-                }
-            } else if (mask_state & 2) == 0 {
-                bad_val_mask = val_mask_32!(cur_dat0) | (val_mask_32!(cur_dat1) << 32);
-                mask_state |= 2;
-            }
-        }};
+        ($p:ident) => {
+            crate::simd::simd_block_scanner!(@ensure_value avx2_64, lazy, sc, ptr, total, total, $p, block_end, bad_val_mask, mask_state, 4, Err(Error::Incomplete))
+        };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
         let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 64usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
@@ -546,74 +437,19 @@ unsafe fn avx2_parse_headers_into_32<const FUSED: bool>(
     hcap: usize,
 ) -> u64 {
     let total = buf.len();
-    let lt20_vec = _mm256_set1_epi8(0x1f);
-    let eq127_vec = _mm256_set1_epi8(127);
-    let tab_vec = _mm256_set1_epi8(9);
-    let lo_vec = _mm256_set1_epi8(15);
-    let zero_vec = _mm256_setzero_si256();
+    let ptr = buf.as_ptr();
     let tchar_a_ptr = if FUSED { crate::simd::TCHAR_A_NO_US.as_ptr() } else { crate::simd::TCHAR_A.as_ptr() };
-    let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(tchar_a_ptr as *const __m128i)) };
-    let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut block_end = 0usize;
-    let mut bad_name_mask: u32 = 0;
-    let mut bad_val_mask: u32 = 0;
     // Bit 0 = bad_name_mask valid; bit 1 = bad_val_mask valid; bit 2 = all_crlf.
-    let mut mask_state: u8 = 4;
-    let mut cur_dat = zero_vec;
+    crate::simd::simd_block_scanner!(@init avx2, lazy, sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state = 4);
     macro_rules! ensure_name {
-        ($p:expr) => {{
-            if !($p < block_end) {
-                let bp = if total - $p >= 32 { $p } else { total - 32 };
-                block_end = bp + 32;
-                let dat = unsafe { _mm256_loadu_si256(buf.as_ptr().add(bp) as *const __m256i) };
-                cur_dat = dat;
-                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                mask_state = (mask_state & 4) | 1;
-            } else if (mask_state & 1) == 0 {
-                let dat = cur_dat;
-                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                mask_state |= 1;
-            }
-        }};
+        ($p:expr) => {
+            crate::simd::simd_block_scanner!(@ensure_name avx2, 32, lazy, sc, ptr, total, $p, block_end, bad_name_mask, mask_state, 4)
+        };
     }
     macro_rules! ensure_value {
-        ($p:ident) => {{
-            if !($p < block_end) {
-                let ptr = buf.as_ptr();
-                loop {
-                    let is_full = total - $p >= 32;
-                    let bp = if is_full { $p } else { total - 32 };
-                    let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-                    let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
-                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
-                    let del = _mm256_cmpeq_epi8(dat, eq127_vec);
-                    let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-                    let m = _mm256_movemask_epi8(bad_v) as u32;
-                    if is_full && m == 0 {
-                        $p += 32;
-                        if $p >= total { return Err(Error::Incomplete); }
-                        continue;
-                    }
-                    block_end = bp + 32;
-                    cur_dat = dat;
-                    bad_val_mask = m;
-                    mask_state = (mask_state & 4) | 2;
-                    break;
-                }
-            } else if (mask_state & 2) == 0 {
-                let dat = cur_dat;
-                let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
-                let tab = _mm256_cmpeq_epi8(dat, tab_vec);
-                let del = _mm256_cmpeq_epi8(dat, eq127_vec);
-                let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-                bad_val_mask = _mm256_movemask_epi8(bad_v) as u32;
-                mask_state |= 2;
-            }
-        }};
+        ($p:ident) => {
+            crate::simd::simd_block_scanner!(@ensure_value avx2, 32, lazy, sc, ptr, total, total, $p, block_end, bad_val_mask, mask_state, 4, Err(Error::Incomplete))
+        };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
         let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 32usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
@@ -799,73 +635,18 @@ pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool>(
 ) -> Result<(usize, usize), Error> {
     let total = buf.len();
     let ptr = buf.as_ptr();
-    let lt20_vec = _mm_set1_epi8(0x1f);
-    let eq127_vec = _mm_set1_epi8(127);
-    let tab_vec = _mm_set1_epi8(9);
-    let lo_vec = _mm_set1_epi8(15);
-    let zero_vec = _mm_setzero_si128();
     let tchar_a_ptr = if FUSED { crate::simd::TCHAR_A_NO_US.as_ptr() } else { crate::simd::TCHAR_A.as_ptr() };
-    let tchar_a_vec = unsafe { _mm_loadu_si128(tchar_a_ptr as *const __m128i) };
-    let tchar_b_vec = unsafe { _mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i) };
-    let mut block_end = 0usize;
-    let mut bad_name_mask: u16 = 0;
-    let mut bad_val_mask: u16 = 0;
     // Bit 0 = bad_name_mask valid; bit 1 = bad_val_mask valid; bit 2 = all_crlf.
-    let mut mask_state: u8 = 4;
-    let mut cur_dat = zero_vec;
+    crate::simd::simd_block_scanner!(@init sse42, lazy, sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state = 4);
     macro_rules! ensure_name {
-        ($p:expr) => {{
-            if !($p < block_end) {
-                let bp = if total - $p >= 16 { $p } else { total - 16 };
-                block_end = bp + 16;
-                let dat = unsafe { _mm_loadu_si128(ptr.add(bp) as *const __m128i) };
-                cur_dat = dat;
-                let hi = _mm_and_si128(_mm_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm_and_si128(_mm_shuffle_epi8(tchar_a_vec, dat), _mm_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(tchar_ok, zero_vec)) as u16;
-                mask_state = (mask_state & 4) | 1;
-            } else if (mask_state & 1) == 0 {
-                let dat = cur_dat;
-                let hi = _mm_and_si128(_mm_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm_and_si128(_mm_shuffle_epi8(tchar_a_vec, dat), _mm_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(tchar_ok, zero_vec)) as u16;
-                mask_state |= 1;
-            }
-        }};
+        ($p:expr) => {
+            crate::simd::simd_block_scanner!(@ensure_name sse42, 16, lazy, sc, ptr, total, $p, block_end, bad_name_mask, mask_state, 4)
+        };
     }
     macro_rules! ensure_value {
-        ($p:ident) => {{
-            if !($p < block_end) {
-                loop {
-                    let is_full = total - $p >= 16;
-                    let bp = if is_full { $p } else { total - 16 };
-                    let dat = unsafe { _mm_loadu_si128(ptr.add(bp) as *const __m128i) };
-                    let lt20 = _mm_cmpeq_epi8(_mm_min_epu8(dat, lt20_vec), dat);
-                    let tab = _mm_cmpeq_epi8(dat, tab_vec);
-                    let del = _mm_cmpeq_epi8(dat, eq127_vec);
-                    let bad_v = _mm_or_si128(_mm_andnot_si128(tab, lt20), del);
-                    let m = _mm_movemask_epi8(bad_v) as u16;
-                    if is_full && m == 0 {
-                        $p += 16;
-                        if $p >= total { return Err(Error::Incomplete); }
-                        continue;
-                    }
-                    block_end = bp + 16;
-                    cur_dat = dat;
-                    bad_val_mask = m;
-                    mask_state = (mask_state & 4) | 2;
-                    break;
-                }
-            } else if (mask_state & 2) == 0 {
-                let dat = cur_dat;
-                let lt20 = _mm_cmpeq_epi8(_mm_min_epu8(dat, lt20_vec), dat);
-                let tab = _mm_cmpeq_epi8(dat, tab_vec);
-                let del = _mm_cmpeq_epi8(dat, eq127_vec);
-                let bad_v = _mm_or_si128(_mm_andnot_si128(tab, lt20), del);
-                bad_val_mask = _mm_movemask_epi8(bad_v) as u16;
-                mask_state |= 2;
-            }
-        }};
+        ($p:ident) => {
+            crate::simd::simd_block_scanner!(@ensure_value sse42, 16, lazy, sc, ptr, total, total, $p, block_end, bad_val_mask, mask_state, 4, Err(Error::Incomplete))
+        };
     }
     let res: Result<(usize, usize, bool, bool), Error> = (|| {
         let (end, hcur, hend, all_crlf, has_underscore) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 16usize, bad_name_mask, bad_val_mask, mask_state, FUSED)?;
