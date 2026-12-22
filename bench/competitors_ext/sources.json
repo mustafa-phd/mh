@@ -28,6 +28,7 @@
       "url": "https://github.com/nodejs/llhttp/archive/refs/tags/release/v9.5.0.tar.gz",
       "ref": "release/v9.5.0",
       "commit": "ef74aca5c673d6f682214a63ec9f5d23aff977f4",
+      "sha256": "956d68fbe263eecd774aadc4e8880fdb380526f712745ab4ee1402d251a3b362",
       "fetch_mode": "tarball",
       "language": "c",
       "capabilities": ["head", "chunked"],

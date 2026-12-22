@@ -30,6 +30,113 @@ Options:
 EOF
 }
 
+# Helper: verify SHA-256 digest of a downloaded archive before extraction.
+# Fails closed if the expected digest is missing/malformed, no hash tool is
+# available, or the actual digest does not match.
+verify_sha256() {
+    local file_path="$1"
+    local expected_sha256="$2"
+
+    if [[ -z "${expected_sha256}" ]]; then
+        echo "[error] SHA-256 verification failed: missing expected sha256 digest for '${file_path}'" >&2
+        return 1
+    fi
+    if [[ ! "${expected_sha256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "[error] SHA-256 verification failed: malformed expected sha256 digest '${expected_sha256}'" >&2
+        return 1
+    fi
+    if [[ ! -f "${file_path}" ]]; then
+        echo "[error] SHA-256 verification failed: archive '${file_path}' not found" >&2
+        return 1
+    fi
+
+    local actual_sha256=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha256="$(sha256sum "${file_path}" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_sha256="$(shasum -a 256 "${file_path}" | awk '{print tolower($1)}')"
+    else
+        echo "[error] SHA-256 verification failed: neither 'sha256sum' nor 'shasum' found in PATH" >&2
+        return 1
+    fi
+
+    local expected_lower
+    expected_lower="$(printf '%s' "${expected_sha256}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${actual_sha256}" != "${expected_lower}" ]]; then
+        echo "[error] SHA-256 mismatch for '${file_path}': expected ${expected_lower}, got ${actual_sha256}" >&2
+        return 1
+    fi
+}
+
+# Helper: load pinned llhttp url, ref, and sha256 from sources.json (TSV: url\tref\tsha256)
+load_llhttp_source_spec() {
+    local sources_file="${1:-${SCRIPT_DIR}/sources.json}"
+    local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"
+    if [[ -z "${py_bin}" ]]; then
+        echo "[error] 'python3' not found in PATH; cannot read ${sources_file}" >&2
+        return 1
+    fi
+    "${py_bin}" - "${sources_file}" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+for comp in data.get("competitors", []):
+    if comp.get("name") == "llhttp":
+        url = comp.get("url") or ""
+        ref = comp.get("ref") or ""
+        sha256 = comp.get("sha256") or ""
+        if not url or not ref or not sha256:
+            sys.stderr.write(
+                f"[error] llhttp entry in {path} is missing required url/ref/sha256 fields\n"
+            )
+            sys.exit(1)
+        print(f"{url}\t{ref}\t{sha256}")
+        sys.exit(0)
+
+sys.stderr.write(f"[error] llhttp entry not found in {path}\n")
+sys.exit(1)
+PY
+}
+
+# Helper: verify SHA-256 of an llhttp release tarball BEFORE extracting it to dest.
+extract_llhttp_tarball() {
+    local archive_path="$1"
+    local expected_sha256="$2"
+    local dest="$3"
+    local tag="$4"
+
+    verify_sha256 "${archive_path}" "${expected_sha256}" || return 1
+
+    local expected_lower
+    expected_lower="$(printf '%s' "${expected_sha256}" | tr '[:upper:]' '[:lower:]')"
+    local extract_tmp="${dest}.extract.tmp.$$"
+    rm -rf "${extract_tmp}"
+    mkdir -p "${extract_tmp}" || return 1
+
+    if ! tar -xzf "${archive_path}" -C "${extract_tmp}"; then
+        rm -rf "${extract_tmp}"
+        echo "[error] failed to extract verified llhttp archive '${archive_path}'" >&2
+        return 1
+    fi
+
+    local extracted_dirs=("${extract_tmp}"/llhttp-*)
+    if [[ ${#extracted_dirs[@]} -ne 1 ]] || [[ ! -d "${extracted_dirs[0]}" ]]; then
+        rm -rf "${extract_tmp}"
+        echo "[error] unexpected directory layout inside llhttp archive '${archive_path}'" >&2
+        return 1
+    fi
+
+    rm -rf "${dest}"
+    mv "${extracted_dirs[0]}" "${dest}" || { rm -rf "${extract_tmp}"; return 1; }
+    rmdir "${extract_tmp}" || return 1
+    echo "${tag}:${expected_lower}" > "${dest}/.pinned_ref"
+}
+
+main() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --only)
@@ -165,28 +272,44 @@ fetch_git_pinned() {
 
 # Helper: fetch llhttp pre-generated C release tarball
 fetch_llhttp() {
-    local tag="release/v9.5.0"
-    local url="https://github.com/nodejs/llhttp/archive/refs/tags/${tag}.tar.gz"
+    local spec=""
+    spec="$(load_llhttp_source_spec "${SCRIPT_DIR}/sources.json")" || return 1
+    local url=""
+    local tag=""
+    local expected_sha256=""
+    IFS=$'\t' read -r url tag expected_sha256 <<< "${spec}"
+    local expected_lower
+    expected_lower="$(printf '%s' "${expected_sha256}" | tr '[:upper:]' '[:lower:]')"
+    local pinned_marker="${tag}:${expected_lower}"
     local dest="${SRC_DIR}/llhttp"
 
-    if [[ -f "${dest}/.pinned_ref" ]] && [[ "$(cat "${dest}/.pinned_ref")" == "$tag" ]]; then
+    if [[ -f "${dest}/.pinned_ref" ]] && [[ "$(cat "${dest}/.pinned_ref")" == "${pinned_marker}" ]]; then
         return 0
     fi
     if [[ $OFFLINE -eq 1 ]]; then
-        echo "[error] --offline specified, but cached source for 'llhttp' at ${dest} is missing." >&2
+        echo "[error] --offline specified, but cached source for 'llhttp' at ${dest} is missing or mismatched." >&2
         return 1
     fi
     if ! command -v curl >/dev/null 2>&1; then
         echo "[error] 'curl' not found in PATH; cannot fetch llhttp release archive" >&2
         return 1
     fi
-    echo "[fetch] llhttp pre-generated C archive (${tag})..." >&2
-    rm -rf "${dest}" "${SRC_DIR}/llhttp.tmp"
-    mkdir -p "${SRC_DIR}/llhttp.tmp"
-    curl -sSL "${url}" | tar -xz -C "${SRC_DIR}/llhttp.tmp"
-    mv "${SRC_DIR}/llhttp.tmp"/llhttp-* "${dest}"
-    rmdir "${SRC_DIR}/llhttp.tmp"
-    echo "${tag}" > "${dest}/.pinned_ref"
+    echo "[fetch] llhttp pre-generated C archive (${tag}, sha256=${expected_lower:0:12}...)..." >&2
+    local dl_tmp="${SRC_DIR}/llhttp.download.tmp.$$"
+    local archive_path="${dl_tmp}/llhttp.tar.gz"
+    rm -rf "${dl_tmp}"
+    mkdir -p "${dl_tmp}"
+
+    if ! curl -fsSL "${url}" -o "${archive_path}"; then
+        rm -rf "${dl_tmp}"
+        echo "[error] failed to download llhttp release archive from ${url}" >&2
+        return 1
+    fi
+    if ! extract_llhttp_tarball "${archive_path}" "${expected_lower}" "${dest}" "${tag}"; then
+        rm -rf "${dl_tmp}"
+        return 1
+    fi
+    rm -rf "${dl_tmp}"
 }
 
 # Helper: sparse checkout of TechEmpower/FrameworkBenchmarks frameworks/Rust/faf + errantmind/faf
@@ -366,3 +489,8 @@ done
 # Step 4: Merge all TSV results into unified Markdown comparison report
 echo "[step] Generating unified Markdown comparison report..." >&2
 "${PYTHON_BIN}" "${SCRIPT_DIR}/merge_report.py" "${RESULT_DIR}"/*.tsv
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
