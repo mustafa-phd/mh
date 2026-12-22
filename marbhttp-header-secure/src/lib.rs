@@ -350,24 +350,6 @@ fn slice_has_byte(s: &[u8], c: u8) -> bool {
     }
     rem.contains(&c)
 }
-/// Bitmask of header-name lengths that can match a security-relevant header:
-/// 4 (`host`), 7 (`upgrade`), 10 (`connection`), 14 (`content-length`, `http2-settings`), 17 (`transfer-encoding`).
-const SECURITY_LEN_MASK_16: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14);
-/// True when `(nlen, first_byte_folded)` can match one of the <=16-byte security header names.
-#[inline(always)]
-fn could_be_security_name_le16(nlen: usize, w0: u64) -> bool {
-    if (SECURITY_LEN_MASK_16 & (1u32 << nlen)) == 0 {
-        return false;
-    }
-    let b0 = (w0 as u8) | 0x20;
-    match nlen {
-        4 => b0 == b'h',
-        7 => b0 == b'u',
-        10 => b0 == b'c',
-        14 => b0 == b'c' || b0 == b'h',
-        _ => false,
-    }
-}
 /// Checks whether every byte in `w` marked by `mask` (0x80 bits) is in `[A-Za-z0-9-]`.
 /// If true, those bytes are guaranteed valid RFC 9110 tchars AND contain no `'_'`.
 #[inline(always)]
@@ -391,14 +373,10 @@ fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameK
             name_word(&buf[noff..noff + nlen], 0)
         };
         let has_us = word_has(w0, b'_');
-        let kind = if could_be_security_name_le16(nlen, w0) {
-            match nlen {
-                4 if (w0 | 0x2020_2020) == NAME_HOST => NameKind::Host,
-                7 if (w0 | 0x0020_2020_2020_2020) == NAME_UPGRADE => NameKind::Upgrade,
-                _ => NameKind::Other,
-            }
-        } else {
-            NameKind::Other
+        let kind = match nlen {
+            4 if (w0 | 0x2020_2020) == NAME_HOST => NameKind::Host,
+            7 if (w0 | 0x0020_2020_2020_2020) == NAME_UPGRADE => NameKind::Upgrade,
+            _ => NameKind::Other,
         };
         return (has_us, kind);
     }
@@ -412,21 +390,17 @@ fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameK
             (name_word(name, 0), name_word(name, 8))
         };
         let has_us = (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0;
-        let kind = if could_be_security_name_le16(nlen, w0) {
-            match nlen {
-                10 if (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
-                    && (w1 | 0x2020) == NAME_CONNECTION.1 => NameKind::Connection,
-                14 => {
-                    let f0 = w0 | 0x2020_2020_2020_2020;
-                    let f1 = w1 | 0x0000_2020_2020_2020;
-                    if f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1 { NameKind::ContentLength }
-                    else if f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1 { NameKind::Http2Settings }
-                    else { NameKind::Other }
-                }
-                _ => NameKind::Other,
+        let kind = match nlen {
+            10 if (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
+                && (w1 | 0x2020) == NAME_CONNECTION.1 => NameKind::Connection,
+            14 => {
+                let f0 = w0 | 0x2020_2020_2020_2020;
+                let f1 = w1 | 0x0000_2020_2020_2020;
+                if f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1 { NameKind::ContentLength }
+                else if f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1 { NameKind::Http2Settings }
+                else { NameKind::Other }
             }
-        } else {
-            NameKind::Other
+            _ => NameKind::Other,
         };
         return (has_us, kind);
     }
@@ -435,8 +409,7 @@ fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameK
         let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
         let last = buf[noff + 16];
         let has_us = ((word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0) || last == b'_';
-        let kind = if ((w0 as u8) | 0x20) == b't'
-            && (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
+        let kind = if (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
             && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
             && (last | 0x20) == b'g'
         {
@@ -445,6 +418,33 @@ fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameK
             NameKind::Other
         };
         return (has_us, kind);
+    }
+    if nlen <= 24 {
+        if noff + 24 <= buf.len() {
+            let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap())
+                & (u64::MAX >> (64 - 8 * (nlen - 16)));
+            let has_us = (word_has_mask(w0, b'_') | word_has_mask(w1, b'_') | word_has_mask(w2, b'_')) != 0;
+            return (has_us, NameKind::Other);
+        }
+        return (slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other);
+    }
+    if nlen <= 32 {
+        if noff + 32 <= buf.len() {
+            let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(buf[noff + 24..noff + 32].try_into().unwrap())
+                & (u64::MAX >> (64 - 8 * (nlen - 24)));
+            let has_us = (word_has_mask(w0, b'_')
+                | word_has_mask(w1, b'_')
+                | word_has_mask(w2, b'_')
+                | word_has_mask(w3, b'_'))
+                != 0;
+            return (has_us, NameKind::Other);
+        }
+        return (slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other);
     }
     (slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other)
 }
@@ -740,6 +740,27 @@ fn host_fast_ok_swar_8_16(s: &[u8]) -> bool {
     };
     !s[last_start].is_ascii_digit()
 }
+#[inline(always)]
+fn host_fast_ok_swar_17_24(s: &[u8]) -> bool {
+    let slen = s.len();
+    let tail_start = slen - 8;
+    let (bad0, dots0) = swar_plain_host_word_branchless(u64::from_le_bytes(s[0..8].try_into().unwrap()));
+    let (bad1, dots1) = swar_plain_host_word_branchless(u64::from_le_bytes(s[8..16].try_into().unwrap()));
+    let (bad2, dots2) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
+    let boundary01 = (dots0 >> 56) & dots1 & 0x80;
+    let boundary12 = if tail_start == 16 { (dots1 >> 56) & dots2 & 0x80 } else { 0 };
+    if (bad0 | bad1 | bad2 | boundary01 | boundary12) != 0 { return false; }
+    let last_start = if dots2 != 0 {
+        tail_start + 8 - (dots2.leading_zeros() as usize >> 3)
+    } else if dots1 != 0 {
+        16 - (dots1.leading_zeros() as usize >> 3)
+    } else if dots0 != 0 {
+        8 - (dots0.leading_zeros() as usize >> 3)
+    } else {
+        0
+    };
+    !s[last_start].is_ascii_digit()
+}
 /// Ultra-fast SWAR accept for plain DNS hostnames up to 63 bytes:
 /// `[A-Za-z0-9.-]` only, no leading dot, no `..`, optional single
 /// trailing dot, and final label not starting with an ASCII digit.
@@ -778,6 +799,9 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
     if slen <= 16 {
         return host_fast_ok_swar_8_16(s);
     }
+    if slen <= 24 {
+        return host_fast_ok_swar_17_24(s);
+    }
     let mut i = 0usize;
     let mut prev_hi_dot = 0u64;
     let mut any_bad = 0u64;
@@ -804,30 +828,56 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
 }
 /// Fast accept for canonical dotted-decimal IPv4 (4 parts, each 1..=3 digits,
 /// no leading zeros when len > 1, each <= 255), with optional single trailing dot.
-#[inline]
+#[inline(always)]
 fn fast_canonical_ipv4(s: &[u8]) -> bool {
     let s = if s.len() > 1 && s[s.len() - 1] == b'.' { &s[..s.len() - 1] } else { s };
-    if s.len() < 7 || s.len() > 15 { return false; }
-    let mut parts = 0usize;
-    let mut cur_len = 0usize;
-    let mut cur_val = 0u32;
-    let mut lead_zero = false;
-    for &b in s {
-        if b == b'.' {
-            if cur_len == 0 || cur_val > 255 || (lead_zero && cur_len > 1) { return false; }
-            parts += 1;
-            if parts >= 4 { return false; }
-            cur_len = 0; cur_val = 0; lead_zero = false;
-        } else {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 { return false; }
-            if cur_len == 0 { lead_zero = d == 0; }
-            cur_len += 1;
-            if cur_len > 3 { return false; }
-            cur_val = cur_val * 10 + d as u32;
-        }
+    let len = s.len();
+    if !(7..=15).contains(&len) { return false; }
+    let mut i = 0usize;
+    macro_rules! parse_octet_dot {
+        () => {{
+            if i >= len { return false; }
+            let d0 = s[i].wrapping_sub(b'0');
+            if d0 > 9 { return false; }
+            i += 1;
+            if d0 == 0 {
+                if i >= len || s[i] != b'.' { return false; }
+                i += 1;
+            } else {
+                let mut val = d0 as u32;
+                if i < len && s[i] != b'.' {
+                    let d1 = s[i].wrapping_sub(b'0');
+                    if d1 > 9 { return false; }
+                    val = val * 10 + d1 as u32;
+                    i += 1;
+                    if i < len && s[i] != b'.' {
+                        let d2 = s[i].wrapping_sub(b'0');
+                        if d2 > 9 { return false; }
+                        val = val * 10 + d2 as u32;
+                        if val > 255 { return false; }
+                        i += 1;
+                    }
+                }
+                if i >= len || s[i] != b'.' { return false; }
+                i += 1;
+            }
+        }};
     }
-    parts == 3 && cur_len > 0 && cur_val <= 255 && !(lead_zero && cur_len > 1)
+    parse_octet_dot!();
+    parse_octet_dot!();
+    parse_octet_dot!();
+    let rem = len - i;
+    if rem == 0 || rem > 3 { return false; }
+    let d0 = s[i].wrapping_sub(b'0');
+    if d0 > 9 { return false; }
+    if rem == 1 { return true; }
+    if d0 == 0 { return false; }
+    let d1 = s[i + 1].wrapping_sub(b'0');
+    if d1 > 9 { return false; }
+    if rem == 2 { return true; }
+    let d2 = s[i + 2].wrapping_sub(b'0');
+    if d2 > 9 { return false; }
+    (d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) <= 255
 }
 /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986:
 /// real IPv6 validation, single port colon, no userinfo or delimiters.
@@ -840,18 +890,41 @@ pub fn host_valid(value: &[u8]) -> bool {
     if len == 0 || len > 255 { return false; }
     let last = value[len - 1];
     if !last.is_ascii_digit() {
-        if (8..=16).contains(&len) && value[0] != b'.' && last != b'.' {
-            if host_fast_ok_swar_8_16(value) { return true; }
+        if value[0] != b'.' && last != b'.' {
+            if (8..=16).contains(&len) {
+                if host_fast_ok_swar_8_16(value) { return true; }
+            } else if (17..=24).contains(&len) {
+                if host_fast_ok_swar_17_24(value) { return true; }
+            } else if host_fast_ok_swar(value) {
+                return true;
+            }
         } else if host_fast_ok_swar(value) {
             return true;
         }
     }
     if value[0] != b'[' {
-        // Check for an optional `:port` in the last 6 bytes (port is 0..=5 digits).
+        // Single-pass bounded backward scan for optional `:port` in the last 6 bytes (port is 0..=5 digits).
         let search_start = len.saturating_sub(6);
-        let host = if let Some(rel) = value[search_start..].iter().rposition(|&b| b == b':') {
-            let colon = search_start + rel;
-            if colon == 0 || !parse_port(&value[colon + 1..]) {
+        let mut i = len;
+        let mut port: u32 = 0;
+        let mut mul: u32 = 1;
+        let mut colon_opt = None;
+        while i > search_start {
+            i -= 1;
+            let b = value[i];
+            if b == b':' {
+                colon_opt = Some(i);
+                break;
+            }
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            port += (d as u32) * mul;
+            mul *= 10;
+        }
+        let host = if let Some(colon) = colon_opt {
+            if colon == 0 || port > 65_535 {
                 return host_valid_slow(value);
             }
             &value[..colon]
@@ -1099,16 +1172,17 @@ const fn make_browser_target_table() -> [bool; 256] { let mut t = [false; 256]; 
 const BROWSER_TARGET_EXTRA: [bool; 256] = make_browser_target_table();
 /// Branchless SWAR check for common RFC 3986 pchar/path/query bytes:
 /// returns 0 iff every byte in `x` is in `0x26..=0x3b` (`&'()*+,-./0-9:;`),
-/// `0x3d` (`=`), `0x3f..=0x5a` (`?@A-Z`), `0x5f` (`_`), or `0x61..=0x7a` (`a-z`),
-/// all of which are in `PCHAR`.
+/// `0x3d` (`=`), `0x3f` (`?`), `0x41..=0x5a` (`A-Z`), `0x5f` (`_`), or
+/// `0x61..=0x7a` (`a-z`), all of which are in `PCHAR`.
 #[inline(always)]
 fn swar_common_pchar_bad(x: u64) -> u64 {
-    let r1 = x.wrapping_add(0x5a5a_5a5a_5a5a_5a5a) & !x.wrapping_add(0x4444_4444_4444_4444);
-    let r2 = x.wrapping_add(0x4141_4141_4141_4141) & !x.wrapping_add(0x2525_2525_2525_2525);
-    let r3 = x.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !x.wrapping_add(0x0505_0505_0505_0505);
-    let eq = swar_zero_mask(x, b'=');
+    let f = x | 0x2020_2020_2020_2020;
+    let alpha = f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505);
+    // 0x26..=0x3f covers &'()*+,-./0-9:;<=>?; exclude '<' (0x3c) and '>' (0x3e).
+    let r = x.wrapping_add(0x5a5a_5a5a_5a5a_5a5a) & !x.wrapping_add(0x4040_4040_4040_4040);
+    let lt_gt = word_has_mask(x | 0x0202_0202_0202_0202, b'>');
     let us = swar_zero_mask(x, b'_');
-    (x | !(r1 | r2 | r3 | eq | us)) & SWAR_H8
+    (x | !(alpha | r | us) | lt_gt) & SWAR_H8
 }
 #[cold]
 #[inline(never)]
@@ -1132,7 +1206,12 @@ fn pchar_path_query_scalar(pq: &[u8], browser: bool) -> bool {
 fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
     let len = pq.len();
     if len < 8 {
-        return pchar_path_query_scalar(pq, browser);
+        for &b in pq {
+            if !PCHAR[b as usize] {
+                return pchar_path_query_scalar(pq, browser);
+            }
+        }
+        return true;
     }
     let mut bad = 0u64;
     let mut i = 0usize;
@@ -1449,52 +1528,99 @@ impl FramingState {
         // preserving exact first-error precedence.
         // Oversized names/values fall through to the single cold `header_slow`
         // path so the hot SIMD loop keeps a single cold call site.
-        if nlen > 0 && nlen <= 16 && name.len <= self.max_name && value.len <= self.max_value {
+        if nlen > 0 && nlen <= 32 && name.len <= self.max_name && value.len <= self.max_value {
             if nlen <= 8 {
                 if noff + 8 <= buf.len() {
                     let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap()) & (u64::MAX >> (64 - 8 * nlen));
                     if !word_has(w0, b'_') {
-                        if !could_be_security_name_le16(nlen, w0) {
-                            return;
-                        }
-                        if nlen == 4 && (w0 | 0x2020_2020) == NAME_HOST {
-                            if (self.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
-                                self.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
-                                self.host_span = value;
-                                return;
+                        match nlen {
+                            4 if (w0 | 0x2020_2020) == NAME_HOST => {
+                                if (self.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
+                                    self.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
+                                    self.host_span = value;
+                                    return;
+                                }
+                                if (self.flags & FS_RESPONSE) != 0 {
+                                    return;
+                                }
                             }
-                            if (self.flags & FS_RESPONSE) != 0 {
-                                return;
-                            }
+                            7 if (w0 | 0x0020_2020_2020_2020) == NAME_UPGRADE => {}
+                            _ => return,
                         }
                     }
                 }
-            } else if noff + 16 <= buf.len() {
-                let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
-                let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap()) & (u64::MAX >> (64 - 8 * (nlen - 8)));
-                if (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) == 0 {
-                    if !could_be_security_name_le16(nlen, w0) {
-                        return;
-                    }
-                    if nlen == 10
-                        && (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
-                        && (w1 | 0x2020) == NAME_CONNECTION.1
-                    {
-                        let voff = value.off as usize;
-                        let vlen = value.len as usize;
-                        if vlen == 10 && (voff as u64 + 10) <= buf.len() as u64 {
-                            let v0 = u64::from_le_bytes(buf[voff..voff + 8].try_into().unwrap()) | 0x2020_2000_2020_2020;
-                            let v1 = u16::from_le_bytes(buf[voff + 8..voff + 10].try_into().unwrap()) | 0x2020;
-                            if v0 == CONN_KEEP_ALIVE_0 && v1 == CONN_KEEP_ALIVE_1 {
-                                return;
+            } else if nlen <= 16 {
+                if noff + 16 <= buf.len() {
+                    let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+                    let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap()) & (u64::MAX >> (64 - 8 * (nlen - 8)));
+                    if (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) == 0 {
+                        match nlen {
+                            10 if (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
+                                && (w1 | 0x2020) == NAME_CONNECTION.1 =>
+                            {
+                                let voff = value.off as usize;
+                                let vlen = value.len as usize;
+                                if vlen == 10 && (voff as u64 + 10) <= buf.len() as u64 {
+                                    let v0 = u64::from_le_bytes(buf[voff..voff + 8].try_into().unwrap()) | 0x2020_2000_2020_2020;
+                                    let v1 = u16::from_le_bytes(buf[voff + 8..voff + 10].try_into().unwrap()) | 0x2020;
+                                    if v0 == CONN_KEEP_ALIVE_0 && v1 == CONN_KEEP_ALIVE_1 {
+                                        return;
+                                    }
+                                } else if vlen == 5 && (voff as u64 + 5) <= buf.len() as u64 {
+                                    let v0 = u32::from_le_bytes(buf[voff..voff + 4].try_into().unwrap()) | 0x2020_2020;
+                                    if v0 == CONN_CLOSE_0 && (buf[voff + 4] | 0x20) == b'e' {
+                                        return;
+                                    }
+                                }
                             }
-                        } else if vlen == 5 && (voff as u64 + 5) <= buf.len() as u64 {
-                            let v0 = u32::from_le_bytes(buf[voff..voff + 4].try_into().unwrap()) | 0x2020_2020;
-                            if v0 == CONN_CLOSE_0 && (buf[voff + 4] | 0x20) == b'e' {
-                                return;
+                            14 => {
+                                let f0 = w0 | 0x2020_2020_2020_2020;
+                                let f1 = w1 | 0x0000_2020_2020_2020;
+                                if !((f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1)
+                                    || (f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1))
+                                {
+                                    return;
+                                }
                             }
+                            _ => return,
                         }
                     }
+                }
+            } else if nlen == 17 {
+                let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+                let last = buf[noff + 16];
+                if (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) == 0
+                    && last != b'_'
+                    && !((w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
+                        && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
+                        && (last | 0x20) == b'g')
+                {
+                    return;
+                }
+            } else if nlen <= 24 {
+                if noff + 24 <= buf.len() {
+                    let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+                    let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+                    let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap())
+                        & (u64::MAX >> (64 - 8 * (nlen - 16)));
+                    if (word_has_mask(w0, b'_') | word_has_mask(w1, b'_') | word_has_mask(w2, b'_')) == 0 {
+                        return;
+                    }
+                }
+            } else if noff + 32 <= buf.len() {
+                let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+                let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap());
+                let w3 = u64::from_le_bytes(buf[noff + 24..noff + 32].try_into().unwrap())
+                    & (u64::MAX >> (64 - 8 * (nlen - 24)));
+                if (word_has_mask(w0, b'_')
+                    | word_has_mask(w1, b'_')
+                    | word_has_mask(w2, b'_')
+                    | word_has_mask(w3, b'_'))
+                    == 0
+                {
+                    return;
                 }
             }
         }
@@ -3377,5 +3503,238 @@ fn ref_host_valid(value: &[u8]) -> bool {
         };
         assert_eq!(SecureResponseStatus::Complete(outcome), SecureResponseStatus::Complete(outcome));
         assert_ne!(SecureResponseStatus::Complete(outcome), SecureResponseStatus::Partial);
+    }
+
+    #[test]
+    fn header_names_17_to_32_bytes_swar_and_framing_parity() {
+        let c = cfg();
+        let feed_all = |buf: &[u8], config: &SecureConfig| -> Result<SecureMetadata, SecureError> {
+            let mut st = FramingState::new(config);
+            for h in split(buf) {
+                let (s, l) = trim_span(buf, h.value.off as usize, h.value.len as usize);
+                st.header(buf, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+            }
+            st.finish(buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 1 }), 1, None)
+        };
+
+        // 1. Ordinary 17..=32-byte header names, plus >32-byte fallback (33..=40).
+        for len in 17..=40 {
+            let mut name = vec![b'X'; len];
+            name[1] = b'-';
+            let mut buf = b"GET / HTTP/1.1\r\nHost: a.com\r\n".to_vec();
+            let noff = buf.len();
+            buf.extend_from_slice(&name);
+            buf.extend_from_slice(b": v\r\n\r\n");
+
+            assert_eq!(classify_name(&buf, Span { off: noff as u32, len: len as u32 }), (false, NameKind::Other));
+            assert!(feed_all(&buf, &c).is_ok(), "ordinary len={len}");
+            assert!(
+                validate_request_headers_strict(&buf, &split(&buf), &c, Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).is_ok(),
+                "strict ordinary len={len}"
+            );
+
+            // Underscore at every byte offset in 17..=32 must be caught in both classify_name and FramingState::header.
+            if len <= 32 {
+                for pos in 0..len {
+                    let mut b2 = buf.clone();
+                    b2[noff + pos] = b'_';
+                    assert_eq!(
+                        classify_name(&b2, Span { off: noff as u32, len: len as u32 }),
+                        (true, NameKind::Other),
+                        "classify underscore at {pos}/{len}"
+                    );
+                    assert_eq!(
+                        feed_all(&b2, &c).unwrap_err(),
+                        SecureError::UnderscoreInHeaderName,
+                        "framing underscore at {pos}/{len}"
+                    );
+                }
+            }
+        }
+
+        // 2. 17-byte Transfer-Encoding case variants and underscore-obscured variant.
+        for te_name in [
+            b"Transfer-Encoding".as_slice(),
+            b"transfer-encoding",
+            b"TRANSFER-ENCODING",
+            b"TrAnSfEr-EnCoDiNg",
+        ] {
+            let mut buf = b"GET / HTTP/1.1\r\nHost: a.com\r\n".to_vec();
+            let noff = buf.len();
+            buf.extend_from_slice(te_name);
+            buf.extend_from_slice(b": chunked\r\n\r\n");
+            assert_eq!(classify_name(&buf, Span { off: noff as u32, len: 17 }), (false, NameKind::TransferEncoding));
+            let meta = feed_all(&buf, &c).unwrap();
+            assert!(meta.is_chunked);
+        }
+        // 17-byte Transfer_Encoding with strict_no_underscores=false still rejected.
+        let te_us = b"GET / HTTP/1.1\r\nHost: a.com\r\nTransfer_Encoding: chunked\r\n\r\n";
+        assert_eq!(feed_all(te_us, &c.with_strict_no_underscores(false)).unwrap_err(), SecureError::UnderscoreInHeaderName);
+
+        // 3. Buffer-tail names where noff + 24 > buf.len() or noff + 32 > buf.len() (no trailing padding).
+        for len in [17usize, 18, 23, 24, 25, 31, 32] {
+            let raw = vec![b'A'; len];
+            assert_eq!(classify_name(&raw, Span { off: 0, len: len as u32 }), (false, NameKind::Other));
+            let mut st = FramingState::new_response(&c);
+            st.header(&raw, Span { off: 0, len: len as u32 }, Span { off: 0, len: 0 }, 1, true);
+            assert!(st.error().is_none());
+
+            let mut raw_us = raw.clone();
+            raw_us[len - 1] = b'_';
+            assert_eq!(classify_name(&raw_us, Span { off: 0, len: len as u32 }), (true, NameKind::Other));
+            let mut st2 = FramingState::new_response(&c);
+            st2.header(&raw_us, Span { off: 0, len: len as u32 }, Span { off: 0, len: 0 }, 1, true);
+            assert_eq!(st2.error(), Some(SecureError::UnderscoreInHeaderName));
+        }
+
+        // 4. Deferred invalid Host followed by 17..=32B underscore header or Transfer-Encoding: MalformedHost must win.
+        let b_host_te = b"GET / HTTP/1.1\r\nHost: bad..host\r\nTransfer-Encoding: gzip\r\n\r\n";
+        assert_eq!(feed_all(b_host_te, &c).unwrap_err(), SecureError::MalformedHost);
+        let b_host_us24 = b"GET / HTTP/1.1\r\nHost: bad..host\r\nX-Custom-Long-Header_24: v\r\n\r\n";
+        assert_eq!(feed_all(b_host_us24, &c).unwrap_err(), SecureError::MalformedHost);
+
+        // 5. max_name / max_value enforcement on 17..=32B headers.
+        let small_name = c.with_max_name(20);
+        let b_21 = b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Header-Name-Len-21x: v\r\n\r\n";
+        assert_eq!(feed_all(b_21, &small_name).unwrap_err(), SecureError::TooLarge);
+    }
+
+    #[test]
+    fn direct_length_dispatch_non_security_and_security_headers() {
+        let c = cfg();
+        // Non-security headers of lengths 4, 7, 10, 14 sharing first letters with security headers.
+        for name in [
+            b"Help".as_slice(),
+            b"Date",
+            b"Up-Test",
+            b"Expires",
+            b"User-Agent",
+            b"Keep-Alive",
+            b"Cache-Ctrl",
+            b"Accept-Charset",
+            b"Content-Digest",
+            b"Host-Forwarded",
+        ] {
+            let mut buf = b"GET / HTTP/1.1\r\nHost: a.com\r\n".to_vec();
+            let noff = buf.len();
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(b": value\r\n\r\n");
+            assert_eq!(
+                classify_name(&buf, Span { off: noff as u32, len: name.len() as u32 }),
+                (false, NameKind::Other),
+                "non-security {:?}",
+                String::from_utf8_lossy(name)
+            );
+            let mut st = FramingState::new(&c);
+            for h in split(&buf) {
+                let (s, l) = trim_span(&buf, h.value.off as usize, h.value.len as usize);
+                st.header(&buf, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+            }
+            assert!(st.finish(&buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 1 }), 1, None).is_ok());
+        }
+
+        // Mixed-case security headers of lengths 4, 7, 10, 14, 17 still classify accurately.
+        let sec_cases: &[(&[u8], NameKind)] = &[
+            (b"hOsT", NameKind::Host),
+            (b"uPgRaDe", NameKind::Upgrade),
+            (b"cOnNeCtIoN", NameKind::Connection),
+            (b"cOnTeNt-LeNgTh", NameKind::ContentLength),
+            (b"hTtP2-sEtTiNgS", NameKind::Http2Settings),
+            (b"tRaNsFeR-eNcOdInG", NameKind::TransferEncoding),
+        ];
+        for &(name, expected) in sec_cases {
+            let mut buf = name.to_vec();
+            buf.extend_from_slice(b": val\r\n\r\n");
+            assert_eq!(classify_name(&buf, Span { off: 0, len: name.len() as u32 }), (false, expected));
+        }
+    }
+
+    #[test]
+    fn host_17_to_24_and_ipv4_port_edge_cases() {
+        // 17..=24B plain hostnames (including www.kittyhell.com = 17B) and with ports.
+        for h in [
+            b"www.kittyhell.com".as_slice(),
+            b"www.kittyhell.com:8080",
+            b"a2345678901234567",        // 17B
+            b"a2345678.b12345678",       // 18B
+            b"sub.domain.example.com",   // 22B
+            b"sub1.domain.example.com",  // 23B
+            b"sub12.domain.example.com", // 24B
+            b"sub12.domain.example.com.",
+            b"sub12.domain.example.com:443",
+            b"127.0.0.1:8090",
+            b"127.0.0.1.:8090",
+            b"127.0.0.1:",
+            b"0.0.0.0:0",
+            b"255.255.255.255:65535",
+            b"10.0.0.1:00080",
+        ] {
+            assert!(host_valid(h), "expected valid: {:?}", String::from_utf8_lossy(h));
+            assert!(ref_host_valid(h), "ref expected valid: {:?}", String::from_utf8_lossy(h));
+        }
+
+        // Invalid 17..=24B boundary double dots, slashes, digit-led final labels, bad IPv4/ports.
+        for h in [
+            b"a2345678.012345678".as_slice(),      // 18B, numeric final label
+            b"a23456789012345..a",                 // 18B, double dot at 15/16
+            b"a23456789012345..bcdefgh",           // 24B, double dot at 15/16
+            b"a234567890123456..cdefgh",           // 24B, double dot at 16/17
+            b"a234567..012345678901234",           // 24B, double dot at 7/8
+            b"a234567890123456.1234567",           // 24B, digit-led final label
+            b"a23456789012345/example",            // 23B, slash
+            b"127.0.0.1:65536",
+            b"127.0.0.1:000080",
+            b"127.0.0.1:80:90",
+            b"127.0.0.1..:80",
+            b"127.00.0.1:80",
+            b"018.0.0.1:80",
+            b"1.2.3.4.:",
+            b"1.2.3:80",
+            b"1.2.3.256:80",
+            b"1.2.3.4.5:80",
+        ] {
+            assert_eq!(host_valid(h), ref_host_valid(h), "parity mismatch for {:?}", String::from_utf8_lossy(h));
+        }
+    }
+
+    #[test]
+    fn pchar_short_0_to_7_and_swar_exhaustive_parity() {
+        // Lengths 0..=7: valid PCHAR, valid %XX, malformed %, browser-extra, invalid.
+        for p in [
+            b"".as_slice(),
+            b"/",
+            b"/a",
+            b"/a_b=1",
+            b"/a?b=c&",
+            b"/%20",
+            b"/a%2Fb",
+            b"/%7e",
+        ] {
+            assert!(pchar_path_query(p, false), "expected valid short {:?}", String::from_utf8_lossy(p));
+            assert!(pchar_path_query(p, true), "expected browser valid short {:?}", String::from_utf8_lossy(p));
+        }
+        for p in [b"/%".as_slice(), b"/%2", b"/%2G", b"/a#b", b"/a b", b"/a\x00b", b"/a\x7fb", b"/a\x80b"] {
+            assert!(!pchar_path_query(p, false), "expected invalid short {:?}", String::from_utf8_lossy(p));
+            assert!(!pchar_path_query(p, true), "expected browser invalid short {:?}", String::from_utf8_lossy(p));
+        }
+        for p in [b"/a<b".as_slice(), b"/a>b", b"/a[0]", b"/a^b", b"/a`b", b"/a\\b"] {
+            assert!(!pchar_path_query(p, false), "strict must reject short {:?}", String::from_utf8_lossy(p));
+            assert!(pchar_path_query(p, true), "browser must accept short {:?}", String::from_utf8_lossy(p));
+        }
+
+        // Exhaustive 0..=255 SWAR check at every byte lane (including adjacent to '_' to verify no borrow).
+        for b in 0u8..=255 {
+            for pos in 0..8 {
+                let mut w = *b"________";
+                w[pos] = b;
+                let bad = swar_common_pchar_bad(u64::from_ne_bytes(w));
+                if bad == 0 {
+                    assert!(PCHAR[b as usize], "swar_common_pchar_bad accepted non-PCHAR {b:#x} at lane {pos}");
+                }
+                if matches!(b, b'<' | b'>' | b'\\' | b'^' | b'`' | b'[' | b']') || !(0x20..0x7f).contains(&b) {
+                    assert_ne!(bad, 0, "swar_common_pchar_bad must reject {b:#x} at lane {pos}");
+                }
+            }
+        }
     }
 }

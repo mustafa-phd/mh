@@ -32,6 +32,7 @@ pub(crate) static BADVAL_D: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
     ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $count:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident, $fused:expr) => {{
+        let mut all_crlf = true;
         loop {
             if $pos >= $total { return Err(Error::Incomplete); }
             // SAFETY: pos < total, checked above.
@@ -159,17 +160,18 @@ macro_rules! tier_loop {
                 );
             }
             if $fused {
-                if let Some(a) = $accum.as_deref_mut() {
-                    a.header(
-                        $buf,
-                        Span { off: nstart as u32, len: nlen as u32 },
-                        Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                        $version_val,
-                        is_cr,
-                    );
-                }
+                all_crlf &= is_cr;
             }
             $count += 1;
+        }
+        if $fused {
+            if let Some(a) = $accum.as_deref_mut() {
+                for i in 0..$count {
+                    // SAFETY: 0..$count were initialized via ptr::write($hptr.add(i)) above.
+                    let h = unsafe { core::ptr::read($hptr.add(i)) };
+                    a.header($buf, h.name, h.value, $version_val, all_crlf);
+                }
+            }
         }
         Ok(($pos, $count))
     }};
