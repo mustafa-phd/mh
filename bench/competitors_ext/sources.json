@@ -16,11 +16,11 @@
       "name": "picohttpparser-avx2",
       "repo": "vkrasnov/picohttpparser",
       "url": "https://github.com/vkrasnov/picohttpparser.git",
-      "ref": "3dedc7dc82b7fec1170a0cb382b03d2cd39291c5",
+      "ref": "a5a7cb7f3bb84ddc4c9bcb3be5a3526701ba7710",
       "fetch_mode": "git",
       "language": "c",
       "capabilities": ["head"],
-      "notes": "AVX2 fork of picohttpparser (compiled with -O3 -march=native)."
+      "notes": "AVX2 fork of picohttpparser pinned to refs/heads/avx2 (compiled with -O3 -march=native)."
     },
     {
       "name": "llhttp",

@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
@@ -11,6 +13,47 @@ pub const REQ_B430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nC
 pub fn median(times: &mut [f64]) -> f64 {
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     times[times.len() / 2]
+}
+
+pub fn bench_ns_per_iter<F: FnMut() -> usize>(
+    warmup: Duration,
+    round_dur: Duration,
+    rounds: usize,
+    batch_size: usize,
+    mut f: F,
+) -> f64 {
+    assert!(
+        batch_size >= 1 && rounds >= 1,
+        "batch_size and rounds must both be at least 1"
+    );
+
+    if !warmup.is_zero() {
+        let warm_start = Instant::now();
+        while warm_start.elapsed() < warmup {
+            black_box(f());
+        }
+    }
+
+    let mut samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let mut iters = 0u64;
+        let mut acc = 0usize;
+        let start = Instant::now();
+        loop {
+            for _ in 0..batch_size {
+                acc = acc.wrapping_add(black_box(f()));
+            }
+            iters += batch_size as u64;
+            if start.elapsed() >= round_dur {
+                break;
+            }
+        }
+        black_box(acc);
+        let secs = start.elapsed().as_secs_f64();
+        samples.push(secs / iters as f64 * 1e9);
+    }
+
+    median(&mut samples)
 }
 
 pub fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) {
@@ -1250,5 +1293,101 @@ mod tests {
                 v.len()
             );
         }
+    }
+
+    #[test]
+    fn bench_ns_per_iter_runs_warmup_and_returns_finite_positive_ns() {
+        let mut calls = 0usize;
+        let ns = bench_ns_per_iter(
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            3,
+            16,
+            || {
+                calls += 1;
+                calls
+            },
+        );
+        assert!(ns.is_finite() && ns > 0.0, "expected finite positive ns, got {ns}");
+        assert!(calls >= 3 * 16, "expected at least rounds * batch_size calls, got {calls}");
+    }
+
+    #[test]
+    fn bench_ns_per_iter_warmup_executes_before_timed_rounds() {
+        let mut calls = 0usize;
+        let rounds = 2;
+        let batch_size = 8;
+        let _ns = bench_ns_per_iter(
+            Duration::from_millis(2),
+            Duration::ZERO,
+            rounds,
+            batch_size,
+            || {
+                calls += 1;
+                calls
+            },
+        );
+        // With round_dur == 0, timed rounds contribute exactly rounds * batch_size calls;
+        // any additional calls prove the warmup loop executed.
+        assert!(
+            calls > rounds * batch_size,
+            "expected warmup to execute additional calls beyond {}, got {}",
+            rounds * batch_size,
+            calls
+        );
+    }
+
+    #[test]
+    fn bench_ns_per_iter_zero_warmup_and_batched_iteration_counts() {
+        let mut exact_calls = 0usize;
+        let rounds = 3;
+        let batch_size = 16;
+        let ns_zero_round = bench_ns_per_iter(
+            Duration::ZERO,
+            Duration::ZERO,
+            rounds,
+            batch_size,
+            || {
+                exact_calls += 1;
+                exact_calls
+            },
+        );
+        assert!(ns_zero_round.is_finite() && ns_zero_round >= 0.0);
+        assert_eq!(
+            exact_calls,
+            rounds * batch_size,
+            "with zero warmup and zero round duration, total calls must equal rounds * batch_size"
+        );
+
+        let mut batched_calls = 0usize;
+        let ns = bench_ns_per_iter(
+            Duration::ZERO,
+            Duration::from_millis(2),
+            3,
+            batch_size,
+            || {
+                batched_calls += 1;
+                batched_calls
+            },
+        );
+        assert!(ns.is_finite() && ns > 0.0, "expected finite positive ns, got {ns}");
+        assert!(batched_calls >= 3 * batch_size);
+        assert_eq!(
+            batched_calls % batch_size,
+            0,
+            "zero-warmup batched calls ({batched_calls}) must be a multiple of batch_size ({batch_size})"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "batch_size and rounds must both be at least 1")]
+    fn bench_ns_per_iter_panics_on_zero_batch_size() {
+        let _ = bench_ns_per_iter(Duration::ZERO, Duration::from_millis(1), 1, 0, || 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "batch_size and rounds must both be at least 1")]
+    fn bench_ns_per_iter_panics_on_zero_rounds() {
+        let _ = bench_ns_per_iter(Duration::ZERO, Duration::from_millis(1), 0, 1, || 1);
     }
 }

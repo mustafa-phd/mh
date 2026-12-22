@@ -1,7 +1,12 @@
 use std::hint::black_box;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use bench::{finish_benchmark, init_baseline_cli, median, BenchReport, REQ_B430};
+use bench::{bench_ns_per_iter, finish_benchmark, init_baseline_cli, BenchReport, REQ_B430};
+
+const WARMUP: Duration = Duration::from_millis(30);
+const ROUND_DUR: Duration = Duration::from_millis(200);
+const ROUNDS: usize = 5;
+const BATCH_SIZE: usize = 64;
 
 fn bench_one(
     label: &str,
@@ -11,9 +16,7 @@ fn bench_one(
     report: &mut BenchReport,
     f: &mut dyn FnMut(&[u8]) -> usize,
 ) -> f64 {
-    let mut times = Vec::new();
-    for _ in 0..5 { let mut cnt = 0u64; let s = Instant::now(); while s.elapsed() < Duration::from_millis(200) { black_box(f(black_box(buf))); cnt += 1; } times.push(s.elapsed().as_secs_f64() / cnt as f64 * 1e9); }
-    let m = median(&mut times);
+    let m = bench_ns_per_iter(WARMUP, ROUND_DUR, ROUNDS, BATCH_SIZE, || f(black_box(buf)));
     if print_output {
         println!("{:<10} len={:<5} {:>7.1}ns", name, buf.len(), m);
     }
