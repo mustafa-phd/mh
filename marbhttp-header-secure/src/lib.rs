@@ -94,7 +94,7 @@ impl std::error::Error for SecureError {}
 /// is false when the head carries neither header: the body is
 /// then empty (RFC 9112 §6.3), for every method. `upgrade` carries
 /// the first Upgrade header's value span when one is present, and
-/// `h2c_upgrade` is true when that value lists `h2c` and an
+/// `h2c_upgrade` is true when any Upgrade header lists `h2c` and an
 /// `HTTP2-Settings` header is present — the cleartext-upgrade shape
 /// a caller in front of an h2c-capable backend must not forward
 /// blindly. Both are signals only; neither changes acceptance.
@@ -398,8 +398,12 @@ pub const TE_TOKEN_CHARS: [bool; 256] = make_te_token_table();
 fn ipv4_valid(s: &[u8]) -> bool {
     let mut parts = 0usize; let mut cur_len = 0usize; let mut cur_val = 0u32;
     for &b in s.iter().chain(core::iter::once(&b'.')) {
-        if b == b'.' { if cur_len == 0 || cur_len > 3 || cur_val > 255 { return false; } parts += 1; cur_len = 0; cur_val = 0; }
-        else if b.is_ascii_digit() { cur_len += 1; cur_val = cur_val * 10 + (b - b'0') as u32; }
+        if b == b'.' { if cur_len == 0 || cur_val > 255 { return false; } parts += 1; cur_len = 0; cur_val = 0; }
+        else if b.is_ascii_digit() {
+            cur_len += 1;
+            if cur_len > 3 { return false; }
+            cur_val = cur_val * 10 + (b - b'0') as u32;
+        }
         else { return false; }
     }
     parts == 4
@@ -714,15 +718,16 @@ fn host_fast_ok_bits(value: &[u8]) -> bool {
         let (mut val, mut digits, mut zero) = (0u32, 0usize, false);
         for &b in &value[..end] {
             if b == b'.' {
-                if digits == 0 || digits > 3 || val > 255 || (zero && digits > 1) { return false; }
+                if digits == 0 || val > 255 || (zero && digits > 1) { return false; }
                 val = 0; digits = 0; zero = false;
             } else if b.is_ascii_digit() {
                 if digits == 0 { zero = b == b'0'; }
                 digits += 1;
+                if digits > 3 { return false; }
                 val = val * 10 + (b - b'0') as u32;
             } else { return false; }
         }
-        if digits == 0 || digits > 3 || val > 255 || (zero && digits > 1) { return false; }
+        if digits == 0 || val > 255 || (zero && digits > 1) { return false; }
         return true;
     }
     // A digit-led final label that is not all digits ("3com",
@@ -1194,11 +1199,13 @@ pub struct FramingState {
     strict_no_underscores: bool,
     allow_te_list: bool,
     allow_browser_target: bool,
+    strict_crlf: bool,
     seen_cl: bool,
     seen_te: bool,
     seen_host: bool,
     is_chunked: bool,
     seen_http2_settings: bool,
+    seen_upgrade_h2c: bool,
     crlf_ok: bool,
     max_content_length: u64,
     max_target: usize,
@@ -1276,11 +1283,13 @@ impl FramingState {
             strict_no_underscores: config.strict_no_underscores,
             allow_te_list: config.allow_te_list,
             allow_browser_target: config.allow_browser_target,
+            strict_crlf: config.strict_crlf,
             seen_cl: false,
             seen_te: false,
             seen_host: false,
             is_chunked: false,
             seen_http2_settings: false,
+            seen_upgrade_h2c: false,
             crlf_ok: true,
             max_content_length: config.max_content_length,
             max_target: config.max_target,
@@ -1363,7 +1372,12 @@ impl FramingState {
                     return Err(SecureError::ConnectionListsFramingHeader);
                 }
             }
-            NameKind::Upgrade => { if self.upgrade_span.is_none() { self.upgrade_span = Some(value_span); } }
+            NameKind::Upgrade => {
+                if self.upgrade_span.is_none() { self.upgrade_span = Some(value_span); }
+                if !self.seen_upgrade_h2c && upgrade_value_has_h2c(span_bytes(buf, value_span)?) {
+                    self.seen_upgrade_h2c = true;
+                }
+            }
             NameKind::Http2Settings => { self.seen_http2_settings = true; }
             NameKind::ContentLength => {
                 if self.seen_cl { return Err(SecureError::DuplicateContentLength); }
@@ -1410,6 +1424,7 @@ impl FramingState {
 
     #[inline(always)]
     fn finish_with_method_bytes(&self, buf: &[u8], method_bytes: Option<&[u8]>, path: Option<Span>, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+        if self.strict_crlf && !self.crlf_ok { return Err(SecureError::BareLineEnding); }
         if let Some(e) = self.error { return Err(e); }
         if self.seen_cl && self.seen_te { return Err(SecureError::ContentLengthAndTransferEncoding); }
         if self.kind == SecureKind::Request && version == 1 && !self.seen_host { return Err(SecureError::MissingHost); }
@@ -1431,7 +1446,7 @@ impl FramingState {
         } else if let Some(s) = status {
             if (s < 200 || s == 204 || s == 304) && (self.seen_cl || self.seen_te) { return Err(SecureError::UnexpectedBody); }
         }
-        let h2c_upgrade = self.seen_http2_settings && upgrade_has_h2c(buf, self.upgrade_span);
+        let h2c_upgrade = self.seen_http2_settings && self.seen_upgrade_h2c;
         Ok(SecureMetadata { content_length: self.cl_value, is_chunked: self.is_chunked, host: self.host_span, upgrade: self.upgrade_span, h2c_upgrade })
     }
 }
@@ -1443,26 +1458,100 @@ fn check_underscore_name(strict_no_underscores: bool, name: &[u8]) -> Result<(),
     // Strict=false: '_' as tchar is allowed for custom
     // headers, but a name that normalises (either model)
     // to a security header is still rejected.
-    let obscured = (normalized_eq_security(name, b"content-length")
-        || normalized_eq_security(name, b"transfer-encoding")
-        || normalized_eq_security(name, b"host")
-        || stripped_eq_security(name, b"content-length")
-        || stripped_eq_security(name, b"transfer-encoding")
-        || stripped_eq_security(name, b"host"))
-        && !eq_ignore_case(name, b"content-length")
-        && !eq_ignore_case(name, b"transfer-encoding")
-        && !eq_ignore_case(name, b"host");
-    if obscured { return Err(SecureError::UnderscoreInHeaderName); }
+    const SECURITY_NAMES: [&[u8]; 6] = [
+        b"content-length",
+        b"transfer-encoding",
+        b"host",
+        b"connection",
+        b"http2-settings",
+        b"upgrade",
+    ];
+    for target in SECURITY_NAMES {
+        if (normalized_eq_security(name, target) || stripped_eq_security(name, target))
+            && !eq_ignore_case(name, target)
+        {
+            return Err(SecureError::UnderscoreInHeaderName);
+        }
+    }
     Ok(())
 }
 
 #[cold]
 #[inline(never)]
-fn upgrade_has_h2c(buf: &[u8], upgrade_span: Option<Span>) -> bool {
-    upgrade_span.is_some_and(|sp| {
-        let v = &buf[sp.off as usize..(sp.off + sp.len) as usize];
-        v.split(|&b| b == b',').any(|part| eq_ignore_case(trim_ows(part), b"h2c"))
-    })
+fn upgrade_value_has_h2c(v: &[u8]) -> bool {
+    v.split(|&b| b == b',').any(|part| eq_ignore_case(trim_ows(part), b"h2c"))
+}
+
+#[cold]
+#[inline(never)]
+fn check_leading_crlf(prefix: &[u8]) -> Result<(), SecureError> {
+    for i in 0..prefix.len() {
+        if prefix[i] == b'\n' && (i == 0 || prefix[i - 1] != b'\r') { return Err(SecureError::BareLineEnding); }
+        if prefix[i] == b'\r' && (i + 1 >= prefix.len() || prefix[i + 1] != b'\n') { return Err(SecureError::BareLineEnding); }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn check_header_eol_strict_slow(buf: &[u8], mut j: usize) -> Result<(), SecureError> {
+    while j < buf.len() && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
+    if j >= buf.len() { return Ok(()); }
+    if buf[j] == b'\r' && j + 1 < buf.len() && buf[j + 1] == b'\n' { return Ok(()); }
+    if buf[j] == b'\n' || buf[j] == b'\r' { return Err(SecureError::BareLineEnding); }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn check_blank_line_strict_slow(buf: &[u8], mut j: usize) -> Result<(), SecureError> {
+    while j < buf.len() && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
+    if j + 1 < buf.len() && buf[j] == b'\r' && buf[j + 1] == b'\n' {
+        let after = j + 2;
+        if after < buf.len() {
+            if buf[after] == b'\n' { return Err(SecureError::BareLineEnding); }
+            if buf[after] == b'\r' && (after + 1 >= buf.len() || buf[after + 1] != b'\n') {
+                return Err(SecureError::BareLineEnding);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn check_empty_headers_crlf(buf: &[u8], method: Option<Span>, path: Option<Span>) -> Result<(), SecureError> {
+    if let Some(ms) = method {
+        let moff = ms.off as usize;
+        if moff > buf.len() { return Err(SecureError::Parse(ParseError::Invalid)); }
+        check_leading_crlf(&buf[..moff])?;
+    }
+    let start = match path {
+        Some(p) => {
+            let end = p.off as usize + p.len as usize;
+            if end > buf.len() { return Err(SecureError::Parse(ParseError::Invalid)); }
+            end
+        }
+        None => 0,
+    };
+    let mut i = start;
+    while i < buf.len() {
+        let b = buf[i];
+        if b == b'\n' { return Err(SecureError::BareLineEnding); }
+        if b == b'\r' {
+            if i + 1 >= buf.len() || buf[i + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
+            let after = i + 2;
+            if after < buf.len() {
+                if buf[after] == b'\n' { return Err(SecureError::BareLineEnding); }
+                if buf[after] == b'\r' && (after + 1 >= buf.len() || buf[after + 1] != b'\n') {
+                    return Err(SecureError::BareLineEnding);
+                }
+            }
+            return Ok(());
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 #[cold]
@@ -1523,6 +1612,30 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
     let buf_len = buf.len() as u64;
     let max_name = config.max_name;
     let max_value = config.max_value;
+    let check_crlf = !TRUST_SYNTAX && config.strict_crlf;
+    if check_crlf {
+        if let Some(first) = headers.first() {
+            let noff = first.name.off as usize;
+            if noff > buf.len() { return Err(SecureError::Parse(ParseError::Invalid)); }
+            if noff > 0
+                && !(noff >= 2 && buf[noff - 2] == b'\r' && buf[noff - 1] == b'\n')
+                && (buf[noff - 1] == b'\n' || buf[noff - 1] == b'\r')
+            {
+                return Err(SecureError::BareLineEnding);
+            }
+            if let Some(ms) = method {
+                let moff = ms.off as usize;
+                if moff > 0 {
+                    if moff > buf.len() { return Err(SecureError::Parse(ParseError::Invalid)); }
+                    check_leading_crlf(&buf[..moff])?;
+                }
+            } else if !buf.is_empty() && (buf[0] == b'\n' || buf[0] == b'\r') {
+                check_leading_crlf(&buf[..noff])?;
+            }
+        } else {
+            check_empty_headers_crlf(buf, method, path)?;
+        }
+    }
     for &h in headers {
         let noff = h.name.off as usize; let nlen = h.name.len as usize; let voff = h.value.off as usize; let vlen = h.value.len as usize;
         // a caller-constructed header list could carry forged
@@ -1535,6 +1648,12 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
         // *tchar, so the tchar loop below is vacuous for
         // nlen==0. Parser-derived names are never empty.
         if nlen == 0 { return Err(SecureError::MalformedHeaderName); }
+        if check_crlf {
+            let vend = voff + vlen;
+            if !(vend + 1 < buf.len() && buf[vend] == b'\r' && buf[vend + 1] == b'\n') {
+                check_header_eol_strict_slow(buf, vend)?;
+            }
+        }
         let (val_span, has_us, name_kind) = if TRUST_SYNTAX {
             let (has_us, name_kind) = classify_name_in_bounds(buf, noff, nlen);
             (h.value, has_us, name_kind)
@@ -1547,6 +1666,14 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
         // Framing: underscore rule + dispatch, in the shared
         // FramingState the fused parse also feeds.
         framing.apply_classified(buf, h.name, val_span, version, has_us, name_kind)?;
+    }
+    if check_crlf {
+        if let Some(last) = headers.last() {
+            let j = last.value.off as usize + last.value.len as usize;
+            if !(j + 3 < buf.len() && buf[j] == b'\r' && buf[j + 1] == b'\n' && buf[j + 2] == b'\r' && buf[j + 3] == b'\n') {
+                check_blank_line_strict_slow(buf, j)?;
+            }
+        }
     }
     framing.finish_with_method_bytes(buf, method_bytes, path, version, status)
 }
@@ -1882,8 +2009,12 @@ mod tests {
 fn ipv4_valid(s: &[u8]) -> bool {
     let mut parts = 0usize; let mut cur_len = 0usize; let mut cur_val = 0u32;
     for &b in s.iter().chain(core::iter::once(&b'.')) {
-        if b == b'.' { if cur_len == 0 || cur_len > 3 || cur_val > 255 { return false; } parts += 1; cur_len = 0; cur_val = 0; }
-        else if b.is_ascii_digit() { cur_len += 1; cur_val = cur_val * 10 + (b - b'0') as u32; }
+        if b == b'.' { if cur_len == 0 || cur_val > 255 { return false; } parts += 1; cur_len = 0; cur_val = 0; }
+        else if b.is_ascii_digit() {
+            cur_len += 1;
+            if cur_len > 3 { return false; }
+            cur_val = cur_val * 10 + (b - b'0') as u32;
+        }
         else { return false; }
     }
     parts == 4
@@ -2266,5 +2397,165 @@ fn ref_host_valid(value: &[u8]) -> bool {
         for m in [b"".as_slice(), b"get", b"Post", b"G", b"GE", b"GETS", b"PROPFIND", b"CONNECTS"] {
             assert!(!is_known_method(m), "unknown {:?}", m);
         }
+    }
+
+    #[test]
+    fn duplicate_upgrade_headers_detect_h2c_both_orders() {
+        // websocket first, h2c second: must still flag h2c_upgrade = true.
+        let b1 = b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n";
+        let m1 = validate_request_headers(b1, &split(b1), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        assert!(m1.h2c_upgrade, "websocket then h2c must set h2c_upgrade");
+        assert_eq!(m1.upgrade.map(|sp| &b1[sp.off as usize..(sp.off + sp.len) as usize]), Some(&b"websocket"[..]));
+
+        // h2c first, websocket second: must also flag h2c_upgrade = true.
+        let b2 = b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n";
+        let m2 = validate_request_headers(b2, &split(b2), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        assert!(m2.h2c_upgrade, "h2c then websocket must set h2c_upgrade");
+        assert_eq!(m2.upgrade.map(|sp| &b2[sp.off as usize..(sp.off + sp.len) as usize]), Some(&b"h2c"[..]));
+
+        // Multi-token list in second Upgrade header (case-insensitive).
+        let b3 = b"GET / HTTP/1.1\r\nHost: a.com\r\nHTTP2-Settings: AAMAAABkAAQC\r\nUpgrade: websocket\r\nUpgrade: tls/1.2, H2C\r\n\r\n";
+        let m3 = validate_request_headers(b3, &split(b3), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        assert!(m3.h2c_upgrade);
+
+        // Two non-h2c Upgrade headers with HTTP2-Settings: must remain false.
+        let b4 = b"GET / HTTP/1.1\r\nHost: a.com\r\nHTTP2-Settings: AAMAAABkAAQC\r\nUpgrade: websocket\r\nUpgrade: tls/1.2\r\n\r\n";
+        let m4 = validate_request_headers(b4, &split(b4), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        assert!(!m4.h2c_upgrade);
+
+        // Duplicate Upgrade with h2c but no HTTP2-Settings: must remain false.
+        let b5 = b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n\r\n";
+        let m5 = validate_request_headers(b5, &split(b5), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        assert!(!m5.h2c_upgrade);
+    }
+
+    #[test]
+    fn lenient_underscore_rejects_obscured_connection_http2_settings_upgrade() {
+        let mut c = cfg();
+        c.strict_no_underscores = false;
+        for name in [
+            b"Con_nection".as_slice(),
+            b"_Connection",
+            b"Connection_",
+            b"HTTP2_Settings",
+            b"HTTP2-_Settings",
+            b"_HTTP2-Settings",
+            b"HTTP2-Set_tings",
+            b"Up_grade",
+            b"_Upgrade",
+            b"Upgrade_",
+            b"Content_Length",
+            b"Transfer_Encoding",
+            b"H_ost",
+        ] {
+            let mut b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n".to_vec();
+            b.extend_from_slice(name);
+            b.extend_from_slice(b": val\r\n\r\n");
+            let hs = split(&b);
+            assert_eq!(
+                validate_request_headers(&b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(),
+                SecureError::UnderscoreInHeaderName,
+                "expected rejection for {:?}",
+                String::from_utf8_lossy(name)
+            );
+        }
+        // Benign custom underscore header remains accepted when strict_no_underscores = false.
+        let ok = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX_Custom_Id: 123\r\n\r\n";
+        assert!(validate_request_headers(ok, &split(ok), &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+    }
+
+    #[test]
+    fn ipv4_overlong_numeric_labels_do_not_panic() {
+        for h in [
+            b"999999999999999999999".as_slice(),
+            b"1.2.3.99999999999999",
+            b"99999999999999.2.3.4",
+            b"1.99999999999999.3.4",
+            b"1.2.99999999999999.4",
+            b"1.2.3.99999999999999:80",
+            b"[::ffff:1.2.3.99999999999999]",
+            b"[::ffff:99999999999999.2.3.4]",
+            b"[::ffff:999999999999999999999.1.1.1]",
+        ] {
+            assert!(!host_valid(h), "host_valid must reject {:?}", String::from_utf8_lossy(h));
+            assert!(!ref_host_valid(h), "ref_host_valid must reject {:?}", String::from_utf8_lossy(h));
+        }
+        assert!(!super::ipv4_valid(b"1.2.3.99999999999999"));
+        assert!(!super::ipv4_valid(b"999999999999999999999.2.3.4"));
+    }
+
+    #[test]
+    fn strict_crlf_enforced_in_direct_validators_and_framing_state() {
+        // Helper to split lines on either \r\n or bare \n for building raw test spans.
+        fn split_any_eol(buf: &[u8]) -> Vec<Header> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                let lf = buf[pos..].iter().position(|&b| b == b'\n').map(|i| pos + i).unwrap_or(buf.len());
+                let line_end = if lf > pos && buf[lf - 1] == b'\r' { lf - 1 } else { lf };
+                let line = &buf[pos..line_end];
+                if line.is_empty() { break; }
+                if pos > 0 {
+                    if let Some(c) = line.iter().position(|&b| b == b':') {
+                        out.push(Header {
+                            name: Span { off: pos as u32, len: c as u32 },
+                            value: Span { off: (pos + c + 1) as u32, len: (line.len() - c - 1) as u32 },
+                        });
+                    }
+                }
+                pos = if lf < buf.len() { lf + 1 } else { buf.len() };
+            }
+            out
+        }
+
+        let strict = cfg();
+        let mut lenient = cfg();
+        lenient.strict_crlf = false;
+
+        // 1. Bare LF after request line.
+        let b1 = b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n";
+        let hs1 = split_any_eol(b1);
+        assert_eq!(validate_request_headers(b1, &hs1, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::BareLineEnding);
+        assert!(validate_request_headers(b1, &hs1, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+
+        // 2. Bare LF after header line.
+        let b2 = b"GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n";
+        let hs2 = split_any_eol(b2);
+        assert_eq!(validate_request_headers(b2, &hs2, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::BareLineEnding);
+        assert!(validate_request_headers(b2, &hs2, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+
+        // 3. Bare LF terminating blank line.
+        let b3 = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\n";
+        let hs3 = split_any_eol(b3);
+        assert_eq!(validate_request_headers(b3, &hs3, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::BareLineEnding);
+        assert!(validate_request_headers(b3, &hs3, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+
+        // 4. Response validator: bare LF after status line, after header, and at blank line.
+        for b in [
+            b"HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n",
+            b"HTTP/1.1 204 No Content\n\n",
+            b"HTTP/1.1 204 No Content\r\n\n",
+        ] {
+            let hs = split_any_eol(b);
+            assert_eq!(validate_response_headers(b, &hs, &strict, 1, Some(200)).unwrap_err(), SecureError::BareLineEnding, "strict response {:?}", String::from_utf8_lossy(b));
+            assert!(validate_response_headers(b, &hs, &lenient, 1, Some(200)).is_ok(), "lenient response {:?}", String::from_utf8_lossy(b));
+        }
+
+        // 5. Valid CRLF head followed by a body containing bare LF must still pass.
+        let with_body = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\n\r\nab\ncd";
+        let hs_body = split(with_body);
+        assert!(validate_request_headers(with_body, &hs_body, &strict, Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 }), false).is_ok());
+
+        // 6. FramingState::finish enforces strict_crlf when header() recorded crlf = false.
+        let buf = b"GET /x HTTP/1.1\r\nHost: a.com\n\r\n";
+        let mut st = FramingState::new(&strict);
+        st.header(buf, Span { off: 17, len: 4 }, Span { off: 23, len: 5 }, 1, false);
+        assert_eq!(st.finish(buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::BareLineEnding);
+
+        let mut st_lenient = FramingState::new(&lenient);
+        st_lenient.header(buf, Span { off: 17, len: 4 }, Span { off: 23, len: 5 }, 1, false);
+        assert!(st_lenient.finish(buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).is_ok());
     }
 }
