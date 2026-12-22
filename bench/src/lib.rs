@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use marbhttp_body::{ChunkedDecoder, ClDecoder, Step};
 use marbhttp_body_secure::{SecureChunkedDecoder, SecureClDecoder};
 
+pub mod diff_oracle;
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
 pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
