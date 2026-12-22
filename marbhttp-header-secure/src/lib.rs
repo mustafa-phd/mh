@@ -1,6 +1,6 @@
 //! marbhttp-header-secure: standalone secure HTTP/1.x head validation.
-//! Zero runtime dependencies, no_std-capable (feature "std" only
-//! adds the std::error::Error impl). This crate owns ONE source
+//! Zero runtime dependencies, no_std-capable (`core::error::Error` is
+//! implemented unconditionally on MSRV 1.89). This crate owns ONE source
 //! of truth for framing validation: duplicate/malformed
 //! Content-Length, Transfer-Encoding, Host, request-target form,
 //! underscore-obscured security names, tchar names, value
@@ -86,8 +86,7 @@ pub enum SecureError { Parse(ParseError), TooLarge, DuplicateContentLength, Dupl
 impl core::fmt::Display for SecureError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{:?}", self) }
 }
-#[cfg(feature = "std")]
-impl std::error::Error for SecureError {}
+impl core::error::Error for SecureError {}
 /// Framing metadata returned by `parse_request_secure`, so the caller
 /// never re-parses Content-Length or re-searches for Host /
 /// Transfer-Encoding. `content_length` is `None` and `is_chunked`
@@ -130,6 +129,9 @@ const NAME_CONNECTION: (u64, u64) = (pack8(b"connection", 0), pack8(b"connection
 const NAME_CONTENT_LENGTH: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 8));
 const NAME_HTTP2_SETTINGS: (u64, u64) = (pack8(b"http2-settings", 0), pack8(b"http2-settings", 8));
 const NAME_TRANSFER_ENCODING: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 8));
+const CONN_KEEP_ALIVE_0: u64 = pack8(b"keep-ali", 0);
+const CONN_KEEP_ALIVE_1: u16 = u16::from_le_bytes(*b"ve");
+const CONN_CLOSE_0: u32 = u32::from_le_bytes(*b"clos");
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NameKind { Other, Host, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
 /// Loads `name[at..at + 8]`, zero-padded past the name's end.
@@ -150,7 +152,8 @@ fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_010
 #[inline(always)]
 fn word_has(w: u64, c: u8) -> bool { word_has_mask(w, c) != 0 }
 /// SWAR byte search for `c` across a slice (used for >17B header names).
-#[inline]
+#[cold]
+#[inline(never)]
 fn slice_has_byte(s: &[u8], c: u8) -> bool {
     let (chunks, rem) = s.as_chunks::<8>();
     for chunk in chunks {
@@ -158,6 +161,24 @@ fn slice_has_byte(s: &[u8], c: u8) -> bool {
         if word_has(w, c) { return true; }
     }
     rem.contains(&c)
+}
+/// Bitmask of header-name lengths that can match a security-relevant header:
+/// 4 (`host`), 7 (`upgrade`), 10 (`connection`), 14 (`content-length`, `http2-settings`), 17 (`transfer-encoding`).
+const SECURITY_LEN_MASK_16: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14);
+/// True when `(nlen, first_byte_folded)` can match one of the <=16-byte security header names.
+#[inline(always)]
+fn could_be_security_name_le16(nlen: usize, w0: u64) -> bool {
+    if (SECURITY_LEN_MASK_16 & (1u32 << nlen)) == 0 {
+        return false;
+    }
+    let b0 = (w0 as u8) | 0x20;
+    match nlen {
+        4 => b0 == b'h',
+        7 => b0 == b'u',
+        10 => b0 == b'c',
+        14 => b0 == b'c' || b0 == b'h',
+        _ => false,
+    }
 }
 /// Checks whether every byte in `w` marked by `mask` (0x80 bits) is in `[A-Za-z0-9-]`.
 /// If true, those bytes are guaranteed valid RFC 9110 tchars AND contain no `'_'`.
@@ -182,10 +203,14 @@ fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameK
             name_word(&buf[noff..noff + nlen], 0)
         };
         let has_us = word_has(w0, b'_');
-        let kind = match nlen {
-            4 if (w0 | 0x2020_2020) == NAME_HOST => NameKind::Host,
-            7 if (w0 | 0x0020_2020_2020_2020) == NAME_UPGRADE => NameKind::Upgrade,
-            _ => NameKind::Other,
+        let kind = if could_be_security_name_le16(nlen, w0) {
+            match nlen {
+                4 if (w0 | 0x2020_2020) == NAME_HOST => NameKind::Host,
+                7 if (w0 | 0x0020_2020_2020_2020) == NAME_UPGRADE => NameKind::Upgrade,
+                _ => NameKind::Other,
+            }
+        } else {
+            NameKind::Other
         };
         return (has_us, kind);
     }
@@ -199,17 +224,21 @@ fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameK
             (name_word(name, 0), name_word(name, 8))
         };
         let has_us = (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0;
-        let kind = match nlen {
-            10 if (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
-                && (w1 | 0x2020) == NAME_CONNECTION.1 => NameKind::Connection,
-            14 => {
-                let f0 = w0 | 0x2020_2020_2020_2020;
-                let f1 = w1 | 0x0000_2020_2020_2020;
-                if f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1 { NameKind::ContentLength }
-                else if f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1 { NameKind::Http2Settings }
-                else { NameKind::Other }
+        let kind = if could_be_security_name_le16(nlen, w0) {
+            match nlen {
+                10 if (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
+                    && (w1 | 0x2020) == NAME_CONNECTION.1 => NameKind::Connection,
+                14 => {
+                    let f0 = w0 | 0x2020_2020_2020_2020;
+                    let f1 = w1 | 0x0000_2020_2020_2020;
+                    if f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1 { NameKind::ContentLength }
+                    else if f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1 { NameKind::Http2Settings }
+                    else { NameKind::Other }
+                }
+                _ => NameKind::Other,
             }
-            _ => NameKind::Other,
+        } else {
+            NameKind::Other
         };
         return (has_us, kind);
     }
@@ -218,7 +247,8 @@ fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameK
         let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
         let last = buf[noff + 16];
         let has_us = ((word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0) || last == b'_';
-        let kind = if (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
+        let kind = if ((w0 as u8) | 0x20) == b't'
+            && (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
             && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
             && (last | 0x20) == b'g'
         {
@@ -551,12 +581,6 @@ const SWAR_H8: u64 = 0x8080_8080_8080_8080;
 const SWAR_M7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
 #[inline(always)]
 fn swar_zero_mask(x: u64, c: u8) -> u64 { let z = x ^ (c as u64 * 0x0101_0101_0101_0101); !(((z & SWAR_M7) + SWAR_M7) | z) & SWAR_H8 }
-#[cfg(test)]
-#[inline(always)]
-fn swar_digit_mask(x: u64) -> u64 { let y = x & SWAR_M7; let ge = (y + 0x5050_5050_5050_5050) & SWAR_H8; let gt = (y + 0x4646_4646_4646_4646) & SWAR_H8; ge & !gt & !(x & SWAR_H8) }
-#[cfg(test)]
-#[inline(always)]
-fn swar_alpha_mask(x: u64) -> u64 { let y = x & SWAR_M7; let f = y | 0x2020_2020_2020_2020; let ge = (f + 0x1f1f_1f1f_1f1f_1f1f) & SWAR_H8; let gt = (f + 0x0505_0505_0505_0505) & SWAR_H8; (ge & !gt) & !(x & SWAR_H8) }
 /// Branchless SWAR classification of an 8-byte host word:
 /// returns `(bad_mask, dots_mask)` where `bad_mask == 0` iff every byte is in
 /// `[A-Za-z0-9.-]` and there are no adjacent `..` within the word.
@@ -570,6 +594,23 @@ fn swar_plain_host_word_branchless(x: u64) -> (u64, u64) {
     let dots = swar_zero_mask(x, b'.');
     let bad = ((x | !(alpha | r) | slash) & SWAR_H8) | (dots & (dots >> 8));
     (bad, dots)
+}
+#[inline(always)]
+fn host_fast_ok_swar_8_16(s: &[u8]) -> bool {
+    let slen = s.len();
+    let tail_start = slen - 8;
+    let (bad0, dots0) = swar_plain_host_word_branchless(u64::from_le_bytes(s[0..8].try_into().unwrap()));
+    let (bad1, dots1) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
+    let boundary = if tail_start == 8 { (dots0 >> 56) & dots1 & 0x80 } else { 0 };
+    if (bad0 | bad1 | boundary) != 0 { return false; }
+    let last_start = if dots1 != 0 {
+        tail_start + 8 - (dots1.leading_zeros() as usize >> 3)
+    } else if dots0 != 0 {
+        8 - (dots0.leading_zeros() as usize >> 3)
+    } else {
+        0
+    };
+    !s[last_start].is_ascii_digit()
 }
 /// Ultra-fast SWAR accept for plain DNS hostnames up to 63 bytes:
 /// `[A-Za-z0-9.-]` only, no leading dot, no `..`, optional single
@@ -607,38 +648,7 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
         return !s[last_start].is_ascii_digit();
     }
     if slen <= 16 {
-        let tail_start = slen - 8;
-        let (bad0, dots0) = swar_plain_host_word_branchless(u64::from_le_bytes(s[0..8].try_into().unwrap()));
-        let (bad1, dots1) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
-        let boundary = if tail_start == 8 { (dots0 >> 56) & dots1 & 0x80 } else { 0 };
-        if (bad0 | bad1 | boundary) != 0 { return false; }
-        let last_start = if dots1 != 0 {
-            tail_start + 8 - (dots1.leading_zeros() as usize >> 3)
-        } else if dots0 != 0 {
-            8 - (dots0.leading_zeros() as usize >> 3)
-        } else {
-            0
-        };
-        return !s[last_start].is_ascii_digit();
-    }
-    if slen <= 24 {
-        let tail_start = slen - 8;
-        let (bad0, dots0) = swar_plain_host_word_branchless(u64::from_le_bytes(s[0..8].try_into().unwrap()));
-        let (bad1, dots1) = swar_plain_host_word_branchless(u64::from_le_bytes(s[8..16].try_into().unwrap()));
-        let (bad2, dots2) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
-        let b01 = (dots0 >> 56) & dots1 & 0x80;
-        let b12 = if tail_start == 16 { (dots1 >> 56) & dots2 & 0x80 } else { 0 };
-        if (bad0 | bad1 | bad2 | b01 | b12) != 0 { return false; }
-        let last_start = if dots2 != 0 {
-            tail_start + 8 - (dots2.leading_zeros() as usize >> 3)
-        } else if dots1 != 0 {
-            16 - (dots1.leading_zeros() as usize >> 3)
-        } else if dots0 != 0 {
-            8 - (dots0.leading_zeros() as usize >> 3)
-        } else {
-            0
-        };
-        return !s[last_start].is_ascii_digit();
+        return host_fast_ok_swar_8_16(s);
     }
     let mut i = 0usize;
     let mut prev_hi_dot = 0u64;
@@ -744,6 +754,33 @@ fn host_valid_fallback(value: &[u8]) -> bool {
     }
     host_valid_slow(value)
 }
+/// Fast accept for canonical dotted-decimal IPv4 (4 parts, each 1..=3 digits,
+/// no leading zeros when len > 1, each <= 255), with optional single trailing dot.
+#[inline]
+fn fast_canonical_ipv4(s: &[u8]) -> bool {
+    let s = if s.len() > 1 && s[s.len() - 1] == b'.' { &s[..s.len() - 1] } else { s };
+    if s.len() < 7 || s.len() > 15 { return false; }
+    let mut parts = 0usize;
+    let mut cur_len = 0usize;
+    let mut cur_val = 0u32;
+    let mut lead_zero = false;
+    for &b in s {
+        if b == b'.' {
+            if cur_len == 0 || cur_val > 255 || (lead_zero && cur_len > 1) { return false; }
+            parts += 1;
+            if parts >= 4 { return false; }
+            cur_len = 0; cur_val = 0; lead_zero = false;
+        } else {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 { return false; }
+            if cur_len == 0 { lead_zero = d == 0; }
+            cur_len += 1;
+            if cur_len > 3 { return false; }
+            cur_val = cur_val * 10 + d as u32;
+        }
+    }
+    parts == 3 && cur_len > 0 && cur_val <= 255 && !(lead_zero && cur_len > 1)
+}
 /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986:
 /// real IPv6 validation, single port colon, no userinfo or delimiters.
 /// A host a resolver would read as an IP but that is not canonical
@@ -751,8 +788,35 @@ fn host_valid_fallback(value: &[u8]) -> bool {
 /// rejected per RFC 3986 §7.4.
 #[inline]
 pub fn host_valid(value: &[u8]) -> bool {
-    if value.is_empty() || value.len() > 255 { return false; }
-    if host_fast_ok_swar(value) { return true; }
+    let len = value.len();
+    if len == 0 || len > 255 { return false; }
+    let last = value[len - 1];
+    if !last.is_ascii_digit() {
+        if (8..=16).contains(&len) && value[0] != b'.' && last != b'.' {
+            if host_fast_ok_swar_8_16(value) { return true; }
+        } else if host_fast_ok_swar(value) {
+            return true;
+        }
+    }
+    if value[0] != b'[' {
+        // Check for an optional `:port` in the last 6 bytes (port is 0..=5 digits).
+        let search_start = len.saturating_sub(6);
+        let host = if let Some(rel) = value[search_start..].iter().rposition(|&b| b == b':') {
+            let colon = search_start + rel;
+            if colon == 0 || !parse_port(&value[colon + 1..]) {
+                return host_valid_fallback(value);
+            }
+            &value[..colon]
+        } else {
+            value
+        };
+        if !host[host.len() - 1].is_ascii_digit() {
+            if host.len() != len && host_fast_ok_swar(host) { return true; }
+        } else {
+            if fast_canonical_ipv4(host) { return true; }
+            if host_fast_ok_swar(host) { return true; }
+        }
+    }
     host_valid_fallback(value)
 }
 #[cold]
@@ -986,13 +1050,14 @@ const fn make_browser_target_table() -> [bool; 256] { let mut t = [false; 256]; 
 const BROWSER_TARGET_EXTRA: [bool; 256] = make_browser_target_table();
 /// Branchless SWAR check for common RFC 3986 pchar/path/query bytes:
 /// returns 0 iff every byte in `x` is in `0x26..=0x3b` (`&'()*+,-./0-9:;`),
-/// `0x3f..=0x5a` (`?@A-Z`), or `0x61..=0x7a` (`a-z`), all of which are in `PCHAR`.
+/// `0x3d` (`=`), `0x3f..=0x5a` (`?@A-Z`), or `0x61..=0x7a` (`a-z`), all of which are in `PCHAR`.
 #[inline(always)]
 fn swar_common_pchar_bad(x: u64) -> u64 {
     let r1 = x.wrapping_add(0x5a5a_5a5a_5a5a_5a5a) & !x.wrapping_add(0x4444_4444_4444_4444);
     let r2 = x.wrapping_add(0x4141_4141_4141_4141) & !x.wrapping_add(0x2525_2525_2525_2525);
     let r3 = x.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !x.wrapping_add(0x0505_0505_0505_0505);
-    (x | !(r1 | r2 | r3)) & SWAR_H8
+    let eq = swar_zero_mask(x, b'=');
+    (x | !(r1 | r2 | r3 | eq)) & SWAR_H8
 }
 #[cold]
 #[inline(never)]
@@ -1012,22 +1077,24 @@ fn pchar_path_query_scalar(pq: &[u8], browser: bool) -> bool {
 // Secure only: Normal keeps its wider byte rule (33..=126).
 // '%' must open a valid pct sequence (2 hex digits); every
 // other byte must be pchar, '/' or '?'.
-#[inline]
+#[inline(always)]
 fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
     let len = pq.len();
     if len < 8 {
-        for (i, &b) in pq.iter().enumerate() {
-            if b == b'%' { return pchar_path_query_scalar(&pq[i..], browser); }
-            if !PCHAR[b as usize] && !(browser && BROWSER_TARGET_EXTRA[b as usize]) { return false; }
-        }
-        return true;
+        return pchar_path_query_scalar(pq, browser);
     }
     let mut bad = 0u64;
-    let (chunks, rem) = pq.as_chunks::<8>();
-    for chunk in chunks {
-        bad |= swar_common_pchar_bad(u64::from_ne_bytes(*chunk));
+    let mut i = 0usize;
+    while i + 16 <= len {
+        bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[i..i + 8].try_into().unwrap()));
+        bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[i + 8..i + 16].try_into().unwrap()));
+        i += 16;
     }
-    if !rem.is_empty() {
+    if i + 8 <= len {
+        bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[i..i + 8].try_into().unwrap()));
+        i += 8;
+    }
+    if i < len {
         bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[len - 8..len].try_into().unwrap()));
     }
     if bad == 0 {
@@ -1039,7 +1106,7 @@ fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
 fn is_connect_method(m: &[u8]) -> bool {
     m.len() == 7 && m.eq_ignore_ascii_case(b"CONNECT")
 }
-#[inline]
+#[inline(always)]
 fn validate_request_target_slices(buf: &[u8], m: &[u8], ps: &[u8], host_span: Option<Span>, max_target: usize, allow_browser_target: bool) -> Result<(), SecureError> {
     // Form is a routing decision: a proxy that uses Host and
     // a backend that uses the path authority must agree, so
@@ -1194,25 +1261,29 @@ pub fn classify_name(buf: &[u8], name: Span) -> (bool, NameKind) {
 /// verdict may surface — a syntax error later in the head
 /// outranks an earlier framing error, exactly as when the
 /// framing pass runs after the parse.
+const FS_RESPONSE: u16 = 1 << 0;
+const FS_STRICT_NO_US: u16 = 1 << 1;
+const FS_ALLOW_TE_LIST: u16 = 1 << 2;
+const FS_ALLOW_BROWSER: u16 = 1 << 3;
+const FS_STRICT_CRLF: u16 = 1 << 4;
+const FS_SEEN_CL: u16 = 1 << 5;
+const FS_SEEN_TE: u16 = 1 << 6;
+const FS_SEEN_HOST: u16 = 1 << 7;
+const FS_IS_CHUNKED: u16 = 1 << 8;
+const FS_SEEN_H2_SETTINGS: u16 = 1 << 9;
+const FS_SEEN_UPGRADE_H2C: u16 = 1 << 10;
+const FS_SEEN_UPGRADE: u16 = 1 << 11;
+const FS_HOST_UNCHECKED: u16 = 1 << 12;
+
 pub struct FramingState {
-    kind: SecureKind,
-    strict_no_underscores: bool,
-    allow_te_list: bool,
-    allow_browser_target: bool,
-    strict_crlf: bool,
-    seen_cl: bool,
-    seen_te: bool,
-    seen_host: bool,
-    is_chunked: bool,
-    seen_http2_settings: bool,
-    seen_upgrade_h2c: bool,
     crlf_ok: bool,
+    error: Option<SecureError>,
+    flags: u16,
     max_content_length: u64,
     max_target: usize,
-    cl_value: Option<u64>,
-    host_span: Option<Span>,
-    upgrade_span: Option<Span>,
-    error: Option<SecureError>,
+    cl_value: u64,
+    host_span: Span,
+    upgrade_span: Span,
 }
 
 #[cold]
@@ -1278,25 +1349,21 @@ impl FramingState {
 
     #[inline(always)]
     fn with_kind(kind: SecureKind, config: &SecureConfig) -> FramingState {
+        let mut flags = 0u16;
+        if kind == SecureKind::Response { flags |= FS_RESPONSE; }
+        if config.strict_no_underscores { flags |= FS_STRICT_NO_US; }
+        if config.allow_te_list { flags |= FS_ALLOW_TE_LIST; }
+        if config.allow_browser_target { flags |= FS_ALLOW_BROWSER; }
+        if config.strict_crlf { flags |= FS_STRICT_CRLF; }
         FramingState {
-            kind,
-            strict_no_underscores: config.strict_no_underscores,
-            allow_te_list: config.allow_te_list,
-            allow_browser_target: config.allow_browser_target,
-            strict_crlf: config.strict_crlf,
-            seen_cl: false,
-            seen_te: false,
-            seen_host: false,
-            is_chunked: false,
-            seen_http2_settings: false,
-            seen_upgrade_h2c: false,
             crlf_ok: true,
+            error: None,
+            flags,
             max_content_length: config.max_content_length,
             max_target: config.max_target,
-            cl_value: None,
-            host_span: None,
-            upgrade_span: None,
-            error: None,
+            cl_value: 0,
+            host_span: Span { off: 0, len: 0 },
+            upgrade_span: Span { off: 0, len: 0 },
         }
     }
 
@@ -1305,11 +1372,94 @@ impl FramingState {
     /// any. `crlf` is whether the header's line ended in a
     /// full CRLF; it is tracked, not enforced here, so the
     /// driver keeps control of error precedence.
-    #[inline]
+    #[inline(always)]
     pub fn header(&mut self, buf: &[u8], name: Span, value: Span, version: u8, crlf: bool) {
-        self.crlf_ok = self.crlf_ok && crlf;
+        self.crlf_ok &= crlf;
         if self.error.is_some() { return; }
-        if let Err(e) = self.check(buf, name, value, version) { self.error = Some(e); }
+        let nlen = name.len as usize;
+        let noff = name.off as usize;
+        if (noff as u64 + nlen as u64) > buf.len() as u64 {
+            self.error = Some(SecureError::Parse(ParseError::Invalid));
+            return;
+        }
+        // Inline fast path for ordinary headers plus the common `Host` and
+        // `Connection: keep-alive|close` headers: stays completely inline in
+        // the caller's SIMD loop without spilling vector registers or issuing
+        // `vzeroupper`. `Host` validation is deferred to `finish()` (or
+        // flushed before any later framing header error in `header_slow`),
+        // preserving exact first-error precedence.
+        if nlen > 0 && nlen <= 16 {
+            if nlen <= 8 {
+                if noff + 8 <= buf.len() {
+                    let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap()) & (u64::MAX >> (64 - 8 * nlen));
+                    if !word_has(w0, b'_') {
+                        if !could_be_security_name_le16(nlen, w0) {
+                            return;
+                        }
+                        if nlen == 4 && (w0 | 0x2020_2020) == NAME_HOST {
+                            if (self.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
+                                self.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
+                                self.host_span = value;
+                                return;
+                            }
+                            if (self.flags & FS_RESPONSE) != 0 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else if noff + 16 <= buf.len() {
+                let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap()) & (u64::MAX >> (64 - 8 * (nlen - 8)));
+                if (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) == 0 {
+                    if !could_be_security_name_le16(nlen, w0) {
+                        return;
+                    }
+                    if nlen == 10
+                        && (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
+                        && (w1 | 0x2020) == NAME_CONNECTION.1
+                    {
+                        let voff = value.off as usize;
+                        let vlen = value.len as usize;
+                        if vlen == 10 && (voff as u64 + 10) <= buf.len() as u64 {
+                            let v0 = u64::from_le_bytes(buf[voff..voff + 8].try_into().unwrap()) | 0x2020_2000_2020_2020;
+                            let v1 = u16::from_le_bytes(buf[voff + 8..voff + 10].try_into().unwrap()) | 0x2020;
+                            if v0 == CONN_KEEP_ALIVE_0 && v1 == CONN_KEEP_ALIVE_1 {
+                                return;
+                            }
+                        } else if vlen == 5 && (voff as u64 + 5) <= buf.len() as u64 {
+                            let v0 = u32::from_le_bytes(buf[voff..voff + 4].try_into().unwrap()) | 0x2020_2020;
+                            if v0 == CONN_CLOSE_0 && (buf[voff + 4] | 0x20) == b'e' {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.header_slow(buf, name, value, version);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn header_slow(&mut self, buf: &[u8], name: Span, value: Span, version: u8) {
+        let nlen = name.len as usize;
+        let noff = name.off as usize;
+        let (has_us, name_kind) = classify_name_in_bounds(buf, noff, nlen);
+        if name_kind == NameKind::Other && !has_us { return; }
+        // Flush any deferred Host validation before another framing header
+        // can record an error, preserving exact first-error precedence.
+        if (self.flags & FS_HOST_UNCHECKED) != 0 {
+            self.flags &= !FS_HOST_UNCHECKED;
+            match span_bytes(buf, self.host_span) {
+                Ok(hb) if host_valid(hb) => {}
+                Ok(_) => { self.error = Some(SecureError::MalformedHost); return; }
+                Err(e) => { self.error = Some(e); return; }
+            }
+        }
+        if let Err(e) = self.apply_framing(buf, name, value, version, has_us, name_kind) {
+            self.error = Some(e);
+        }
     }
 
     /// The first framing error recorded by `header`, if any.
@@ -1319,22 +1469,6 @@ impl FramingState {
     /// Whether every header line fed so far ended in CRLF.
     #[inline]
     pub fn crlf_ok(&self) -> bool { self.crlf_ok }
-
-    /// Per-header framing checks, in the validator's order:
-    /// the underscore rule, then the framing dispatch. Name
-    /// syntax (tchar, non-empty), value controls, and the size
-    /// caps are the caller's side of the contract: the parser
-    /// has already enforced them on its own output, and the
-    /// span-walking validator checks them before calling here.
-    #[inline]
-    fn check(&mut self, buf: &[u8], name_span: Span, value_span: Span, version: u8) -> Result<(), SecureError> {
-        let nlen = name_span.len as usize;
-        let noff = name_span.off as usize;
-        if (noff as u64 + nlen as u64) > buf.len() as u64 { return Err(SecureError::Parse(ParseError::Invalid)); }
-        let (has_us, name_kind) = classify_name_in_bounds(buf, noff, nlen);
-        if name_kind == NameKind::Other && !has_us { return Ok(()); }
-        self.check_slow(buf, name_span, value_span, version, has_us, name_kind)
-    }
 
     /// Variant of `check` for `validate_headers_loop`, where bounds and
     /// classification are already computed; inlining lets LLVM SROA
@@ -1350,15 +1484,15 @@ impl FramingState {
         if has_us {
             let noff = name_span.off as usize;
             let nlen = name_span.len as usize;
-            check_underscore_name(self.strict_no_underscores, &buf[noff..noff + nlen])?;
+            check_underscore_name((self.flags & FS_STRICT_NO_US) != 0, &buf[noff..noff + nlen])?;
         }
         match name_kind {
             NameKind::Host => {
-                if self.kind == SecureKind::Request {
-                    if self.seen_host { return Err(SecureError::DuplicateHost); }
-                    self.seen_host = true;
+                if (self.flags & FS_RESPONSE) == 0 {
+                    if (self.flags & FS_SEEN_HOST) != 0 { return Err(SecureError::DuplicateHost); }
+                    self.flags |= FS_SEEN_HOST;
                     if !host_valid(span_bytes(buf, value_span)?) { return Err(SecureError::MalformedHost); }
-                    self.host_span = Some(value_span);
+                    self.host_span = value_span;
                 }
             }
             NameKind::Connection => {
@@ -1373,40 +1507,34 @@ impl FramingState {
                 }
             }
             NameKind::Upgrade => {
-                if self.upgrade_span.is_none() { self.upgrade_span = Some(value_span); }
-                if !self.seen_upgrade_h2c && upgrade_value_has_h2c(span_bytes(buf, value_span)?) {
-                    self.seen_upgrade_h2c = true;
+                if (self.flags & FS_SEEN_UPGRADE) == 0 {
+                    self.flags |= FS_SEEN_UPGRADE;
+                    self.upgrade_span = value_span;
+                }
+                if (self.flags & FS_SEEN_UPGRADE_H2C) == 0 && upgrade_value_has_h2c(span_bytes(buf, value_span)?) {
+                    self.flags |= FS_SEEN_UPGRADE_H2C;
                 }
             }
-            NameKind::Http2Settings => { self.seen_http2_settings = true; }
+            NameKind::Http2Settings => { self.flags |= FS_SEEN_H2_SETTINGS; }
             NameKind::ContentLength => {
-                if self.seen_cl { return Err(SecureError::DuplicateContentLength); }
-                self.seen_cl = true;
+                if (self.flags & FS_SEEN_CL) != 0 { return Err(SecureError::DuplicateContentLength); }
+                self.flags |= FS_SEEN_CL;
                 let cl = parse_content_length(span_bytes(buf, value_span)?).ok_or(SecureError::MalformedContentLength)?;
                 if cl > self.max_content_length { return Err(SecureError::ContentLengthTooLarge); }
-                self.cl_value = Some(cl);
+                self.cl_value = cl;
             }
             NameKind::TransferEncoding => {
-                if self.seen_te { return Err(SecureError::DuplicateTransferEncoding); }
-                self.seen_te = true;
+                if (self.flags & FS_SEEN_TE) != 0 { return Err(SecureError::DuplicateTransferEncoding); }
+                self.flags |= FS_SEEN_TE;
                 // TE in HTTP/1.0 has no chunked framing,
                 // for requests and responses.
                 if version == 0 { return Err(SecureError::MalformedTransferEncoding); }
-                if !te_chunked(span_bytes(buf, value_span)?, self.allow_te_list) { return Err(SecureError::MalformedTransferEncoding); }
-                self.is_chunked = true;
+                if !te_chunked(span_bytes(buf, value_span)?, (self.flags & FS_ALLOW_TE_LIST) != 0) { return Err(SecureError::MalformedTransferEncoding); }
+                self.flags |= FS_IS_CHUNKED;
             }
             NameKind::Other => {}
         }
         Ok(())
-    }
-
-    /// The framing-bearing and underscore cases of `check`,
-    /// outlined so the common case (an ordinary header) stays
-    /// a handful of instructions in the caller's loop: at most
-    /// a few headers per head reach here.
-    #[inline(never)]
-    fn check_slow(&mut self, buf: &[u8], name_span: Span, value_span: Span, version: u8, has_us: bool, name_kind: NameKind) -> Result<(), SecureError> {
-        self.apply_framing(buf, name_span, value_span, version, has_us, name_kind)
     }
 
     /// Post-header verdicts and the metadata: a recorded error
@@ -1424,10 +1552,19 @@ impl FramingState {
 
     #[inline(always)]
     fn finish_with_method_bytes(&self, buf: &[u8], method_bytes: Option<&[u8]>, path: Option<Span>, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
-        if self.strict_crlf && !self.crlf_ok { return Err(SecureError::BareLineEnding); }
+        let f = self.flags;
+        if (f & FS_STRICT_CRLF) != 0 && !self.crlf_ok { return Err(SecureError::BareLineEnding); }
         if let Some(e) = self.error { return Err(e); }
-        if self.seen_cl && self.seen_te { return Err(SecureError::ContentLengthAndTransferEncoding); }
-        if self.kind == SecureKind::Request && version == 1 && !self.seen_host { return Err(SecureError::MissingHost); }
+        if (f & FS_HOST_UNCHECKED) != 0 && !host_valid(span_bytes(buf, self.host_span)?) {
+            return Err(SecureError::MalformedHost);
+        }
+        let seen_cl = (f & FS_SEEN_CL) != 0;
+        let seen_te = (f & FS_SEEN_TE) != 0;
+        let seen_host = (f & FS_SEEN_HOST) != 0;
+        let is_request = (f & FS_RESPONSE) == 0;
+        if seen_cl && seen_te { return Err(SecureError::ContentLengthAndTransferEncoding); }
+        if is_request && version == 1 && !seen_host { return Err(SecureError::MissingHost); }
+        let host_opt = if seen_host { Some(self.host_span) } else { None };
         // body-not-allowed: CONNECT has no body in secure mode,
         // and 1xx / 204 / 304 responses have no body per RFC 9112
         // §6.3 (terminated by the first empty line regardless of
@@ -1435,19 +1572,25 @@ impl FramingState {
         // cannot be checked here (validator takes no request
         // method); those remain documented caller responsibilities.
         // A CL/TE there is a smuggling vector, not a framing hint.
-        if self.kind == SecureKind::Request {
+        if is_request {
             if let Some(m) = method_bytes {
-                if (self.seen_cl || self.seen_te) && is_connect_method(m) { return Err(SecureError::UnexpectedBody); }
+                if (seen_cl || seen_te) && is_connect_method(m) { return Err(SecureError::UnexpectedBody); }
                 if let Some(p) = path {
                     let ps = span_bytes(buf, p)?;
-                    validate_request_target_slices(buf, m, ps, self.host_span, self.max_target, self.allow_browser_target)?;
+                    validate_request_target_slices(buf, m, ps, host_opt, self.max_target, (f & FS_ALLOW_BROWSER) != 0)?;
                 }
             }
         } else if let Some(s) = status {
-            if (s < 200 || s == 204 || s == 304) && (self.seen_cl || self.seen_te) { return Err(SecureError::UnexpectedBody); }
+            if (s < 200 || s == 204 || s == 304) && (seen_cl || seen_te) { return Err(SecureError::UnexpectedBody); }
         }
-        let h2c_upgrade = self.seen_http2_settings && self.seen_upgrade_h2c;
-        Ok(SecureMetadata { content_length: self.cl_value, is_chunked: self.is_chunked, host: self.host_span, upgrade: self.upgrade_span, h2c_upgrade })
+        let h2c_upgrade = (f & (FS_SEEN_H2_SETTINGS | FS_SEEN_UPGRADE_H2C)) == (FS_SEEN_H2_SETTINGS | FS_SEEN_UPGRADE_H2C);
+        Ok(SecureMetadata {
+            content_length: if seen_cl { Some(self.cl_value) } else { None },
+            is_chunked: (f & FS_IS_CHUNKED) != 0,
+            host: host_opt,
+            upgrade: if (f & FS_SEEN_UPGRADE) != 0 { Some(self.upgrade_span) } else { None },
+            h2c_upgrade,
+        })
     }
 }
 
@@ -2219,20 +2362,12 @@ fn ref_host_valid(value: &[u8]) -> bool {
 }
 
     #[test]
-    fn swar_host_masks_match_scalar() {
-        fn bits(m: u64) -> [bool; 8] { let mut out = [false; 8]; let mut w = m; while w != 0 { out[(w.trailing_zeros() / 8) as usize] = true; w &= w - 1; } out }
-        let mut st = 0x243F6A8885A308D3u64;
-        for _ in 0..500_000 {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let x = st ^ (st << 13) ^ (st >> 7);
-            let bytes = x.to_le_bytes();
-            let (d, a, z) = (bits(swar_digit_mask(x)), bits(swar_alpha_mask(x)), bits(swar_zero_mask(x, b'.')));
-            for j in 0..8 {
-                assert_eq!(d[j], bytes[j].is_ascii_digit(), "digit {x:016x} byte {j}");
-                assert_eq!(a[j], bytes[j].is_ascii_alphabetic(), "alpha {x:016x} byte {j}");
-                assert_eq!(z[j], bytes[j] == b'.', "dot {x:016x} byte {j}");
-            }
+    fn secure_error_implements_display_and_core_error() {
+        fn assert_error<E: core::error::Error + core::fmt::Display>(e: E) -> String {
+            format!("{e}")
         }
+        assert_eq!(assert_error(SecureError::MissingHost), "MissingHost");
+        assert_eq!(assert_error(SecureError::BareLineEnding), "BareLineEnding");
     }
 
     #[test]
@@ -2557,5 +2692,65 @@ fn ref_host_valid(value: &[u8]) -> bool {
         let mut st_lenient = FramingState::new(&lenient);
         st_lenient.header(buf, Span { off: 17, len: 4 }, Span { off: 23, len: 5 }, 1, false);
         assert!(st_lenient.finish(buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).is_ok());
+    }
+
+    #[test]
+    fn deferred_host_validation_preserves_first_error_precedence() {
+        let c = cfg();
+        // 1. Malformed Host followed by malformed Content-Length: MalformedHost must win.
+        let b1 = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: abc\r\n\r\n";
+        let mut st = FramingState::new(&c);
+        for h in split(b1) {
+            let (s, l) = trim_span(b1, h.value.off as usize, h.value.len as usize);
+            st.header(b1, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+        }
+        assert_eq!(st.finish(b1, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::MalformedHost);
+
+        // 2. Malformed Host followed by duplicate Host: MalformedHost must win.
+        let b2 = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nHost: ok.com\r\n\r\n";
+        let mut st = FramingState::new(&c);
+        for h in split(b2) {
+            let (s, l) = trim_span(b2, h.value.off as usize, h.value.len as usize);
+            st.header(b2, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+        }
+        assert_eq!(st.finish(b2, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::MalformedHost);
+
+        // 3. Valid Host followed by duplicate Host: DuplicateHost must win.
+        let b3 = b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n";
+        let mut st = FramingState::new(&c);
+        for h in split(b3) {
+            let (s, l) = trim_span(b3, h.value.off as usize, h.value.len as usize);
+            st.header(b3, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+        }
+        assert_eq!(st.finish(b3, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::DuplicateHost);
+
+        // 4. Malformed Host followed by Connection: keep-alive: MalformedHost must still fire in finish().
+        let b4 = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: keep-alive\r\n\r\n";
+        let mut st = FramingState::new(&c);
+        for h in split(b4) {
+            let (s, l) = trim_span(b4, h.value.off as usize, h.value.len as usize);
+            st.header(b4, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+        }
+        assert_eq!(st.finish(b4, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::MalformedHost);
+
+        // 5. Host: 127.0.0.1:8090 and example.com:8080 fast paths match reference.
+        for h in [
+            b"127.0.0.1:8090".as_slice(),
+            b"127.0.0.1",
+            b"127.0.0.1.:80",
+            b"example.com:8080",
+            b"example.com:",
+            b"0177.0.0.1:80",
+            b"127.0.0.1:99999",
+            b"a:b:80",
+            b":80",
+        ] {
+            assert_eq!(host_valid(h), ref_host_valid(h), "host {:?}", String::from_utf8_lossy(h));
+        }
+
+        // 6. '=' accepted in pchar SWAR while adjacent '<' (0x3c) and '>' (0x3e) stay rejected.
+        assert!(pchar_path_query(b"/search?q=hello+world&lang=en&sort=date", false));
+        assert!(!pchar_path_query(b"/search?q=hello<world&lang=en", false));
+        assert!(!pchar_path_query(b"/search?q=hello>world&lang=en", false));
     }
 }
