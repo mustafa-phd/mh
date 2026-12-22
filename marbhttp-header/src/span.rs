@@ -235,24 +235,9 @@ impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ParseCursor { pub offset: u32, pub count: u32, pub scan: u32, pub aux: u32, pub phase: u8 }
 
-pub mod diagnostic;
-pub(crate) mod line;
-pub(crate) mod secure;
-
-pub(crate) use crate::simd::runtime::{dispatch_parse, dispatch_parse_headers, dispatch_parse_response};
+pub(crate) use crate::simd::{dispatch_parse, dispatch_parse_headers, dispatch_parse_response};
 #[cfg(test)]
-pub(crate) use crate::simd::runtime::{has_avx512, has_avx2, has_sse42};
-pub(crate) use line::{
-    count_leading_empty_lines, parse_request_line, parse_response_line, path_valid,
-    request_line_path_resume, request_line_prefix, response_line_prefix,
-    response_line_reason_resume, version_and_crlf, ResponseLinePrefix,
-};
-pub use secure::{
-    parse_request_secure, parse_request_secure_default, parse_request_secure_default_resume,
-    parse_request_secure_resume, parse_response_secure, parse_response_secure_default,
-    parse_response_secure_default_resume, parse_response_secure_resume,
-    validate_preparsed_response_headers, validate_response_headers,
-};
+pub(crate) use crate::simd::{has_avx512, has_avx2, has_sse42};
 pub use marbhttp_header_secure::{
     ParseError, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome,
     SecureResponseStatus, SecureStatus,
@@ -307,7 +292,7 @@ pub(crate) fn parse_request_internal<const N: usize>(buf: &[u8], out: &mut Reque
 /// the framing verdicts after the parse, in validator order.
 #[inline]
 pub(crate) fn parse_request_internal_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    parse_capped(buf, out, |h, o| crate::simd::runtime::dispatch_parse_fused(h, o, accum), reset_request)
+    parse_capped(buf, out, |h, o| crate::simd::dispatch_parse_fused(h, o, accum), reset_request)
 }
 
 /// Resumable form of `parse_request` for a growing buffer: the caller
@@ -356,7 +341,7 @@ pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut Resp
 /// the framing verdicts after the parse.
 #[inline]
 pub(crate) fn parse_response_internal_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    parse_capped(buf, out, |h, o| crate::simd::runtime::dispatch_parse_response_fused(h, o, accum), reset_response)
+    parse_capped(buf, out, |h, o| crate::simd::dispatch_parse_response_fused(h, o, accum), reset_response)
 }
 
 /// Resumable form of `parse_response` for a growing buffer: the caller
@@ -430,11 +415,35 @@ pub fn parse_headers_resume(buf: &[u8], out: &mut [Header], cursor: &mut ParseCu
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse4.2", target_feature = "avx2")
+        )
+    ))
+))]
 pub(crate) fn scalar_parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { scalar_parse_request_accum::<N, false>(buf, out, None) }
-#[allow(dead_code)]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        any(target_feature = "sse4.2", target_feature = "avx2")
+    )
+)))]
 pub(crate) fn scalar_parse_request_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { scalar_parse_request_accum::<N, true>(buf, out, Some(accum)) }
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse4.2", target_feature = "avx2")
+        )
+    ))
+))]
 #[inline(always)]
 fn scalar_parse_request_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let r = (|| {
@@ -449,15 +458,42 @@ fn scalar_parse_request_accum<const N: usize, const FUSED: bool>(buf: &[u8], out
     if r.is_err() { reset_request(out); }
     r
 }
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse4.2", target_feature = "avx2")
+        )
+    ))
+))]
 pub(crate) fn scalar_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     scalar_parse_response_accum::<N, false>(buf, out, None)
 }
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse4.2", target_feature = "avx2")
+        )
+    ))
+))]
 pub(crate) fn scalar_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
     scalar_parse_response_accum::<N, true>(buf, out, Some(accum))
 }
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse4.2", target_feature = "avx2")
+        )
+    ))
+))]
 #[inline(always)]
 fn scalar_parse_response_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let r = (|| {
@@ -576,12 +612,1498 @@ pub(crate) fn scalar_parse_response_resume<const N: usize>(buf: &[u8], out: &mut
     }
 }
 
+// --- Start lines (request & response) ---
+
+// Counts leading CRLF/LF empty lines, stopping at the first
+// non-terminator byte or a lone CR. Stops after limit+1, so a
+// 64 KiB block of '\n' costs O(limit).
+pub(crate) fn count_leading_empty_lines(buf: &[u8], limit: usize) -> usize {
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    while pos < buf.len() && n <= limit {
+        if buf[pos] == b'\r' {
+            if pos + 1 < buf.len() && buf[pos + 1] == b'\n' {
+                n += 1;
+                pos += 2;
+            } else {
+                break;
+            }
+        } else if buf[pos] == b'\n' {
+            n += 1;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+// Fast known-method dispatch using a pre-loaded 4-byte word `w4`
+// (for non-`GET ` methods). Caller guarantees `buf.len() - pos >= 4`.
+#[inline(always)]
+fn match_known_method_from_w4(buf: &[u8], pos: usize, w4: u32) -> Option<(usize, usize)> {
+    const PUT_SP: u32 = u32::from_le_bytes(*b"PUT ");
+    const POST4: u32 = u32::from_le_bytes(*b"POST");
+    const HEAD4: u32 = u32::from_le_bytes(*b"HEAD");
+    const DELE4: u32 = u32::from_le_bytes(*b"DELE");
+    const PATC4: u32 = u32::from_le_bytes(*b"PATC");
+    const TRAC4: u32 = u32::from_le_bytes(*b"TRAC");
+    const OPTI4: u32 = u32::from_le_bytes(*b"OPTI");
+    const CONN4: u32 = u32::from_le_bytes(*b"CONN");
+
+    const POST_SP: u64 = u64::from_le_bytes(*b"POST \0\0\0");
+    const HEAD_SP: u64 = u64::from_le_bytes(*b"HEAD \0\0\0");
+    const PATCH_SP: u64 = u64::from_le_bytes(*b"PATCH \0\0");
+    const TRACE_SP: u64 = u64::from_le_bytes(*b"TRACE \0\0");
+    const DELETE_SP: u64 = u64::from_le_bytes(*b"DELETE \0");
+    const OPTIONS_SP: u64 = u64::from_le_bytes(*b"OPTIONS ");
+    const CONNECT_SP: u64 = u64::from_le_bytes(*b"CONNECT ");
+
+    const MASK5: u64 = 0x0000_00FF_FFFF_FFFF;
+    const MASK6: u64 = 0x0000_FFFF_FFFF_FFFF;
+    const MASK7: u64 = 0x00FF_FFFF_FFFF_FFFF;
+
+    let rem = buf.len() - pos;
+    if rem >= 8 {
+        // SAFETY: rem >= 8, so pos..pos+8 is in bounds.
+        let w8 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
+        return match w4 {
+            POST4 if (w8 & MASK5) == POST_SP => Some((4, 5)),
+            HEAD4 if (w8 & MASK5) == HEAD_SP => Some((4, 5)),
+            PUT_SP => Some((3, 4)),
+            DELE4 if (w8 & MASK7) == DELETE_SP => Some((6, 7)),
+            PATC4 if (w8 & MASK6) == PATCH_SP => Some((5, 6)),
+            TRAC4 if (w8 & MASK6) == TRACE_SP => Some((5, 6)),
+            OPTI4 if w8 == OPTIONS_SP => Some((7, 8)),
+            CONN4 if w8 == CONNECT_SP => Some((7, 8)),
+            _ => None,
+        };
+    }
+    match w4 {
+        PUT_SP => Some((3, 4)),
+        POST4 | HEAD4 if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5)),
+        PATC4 if rem >= 6 && buf[pos + 4] == b'H' && buf[pos + 5] == b' ' => Some((5, 6)),
+        TRAC4 if rem >= 6 && buf[pos + 4] == b'E' && buf[pos + 5] == b' ' => Some((5, 6)),
+        DELE4 if rem >= 7 && buf[pos + 4] == b'T' && buf[pos + 5] == b'E' && buf[pos + 6] == b' ' => Some((6, 7)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    const GET_SP: u32 = u32::from_le_bytes(*b"GET ");
+    let rem = buf.len() - pos;
+    if rem < 4 {
+        return None;
+    }
+    // SAFETY: rem >= 4, so pos..pos+4 is in bounds.
+    let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
+    if w4 == GET_SP {
+        return Some((3, 4));
+    }
+    match_known_method_from_w4(buf, pos, w4)
+}
+
+#[inline(always)]
+fn method_token_len_slow(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
+    let total = buf.len();
+    let mut end = pos;
+    while end < total {
+        let b = buf[end];
+        if b == b' ' {
+            break;
+        }
+        if !crate::TOKEN_MAP[b as usize] {
+            return Err(Error::Invalid);
+        }
+        end += 1;
+    }
+    if end >= total {
+        return Err(Error::Incomplete);
+    }
+    if end == pos {
+        return Err(Error::Invalid);
+    }
+    Ok((end - pos, end - pos + 1))
+}
+
+// One method helper for scalar, tight and NEON: a token scan,
+// identical on every path. The method is 1+ tchar bytes ended
+// by exactly one space (token rule). No whitelist
+// here; the known-method whitelist lives in secure mode only.
+// Truncation (all token bytes, no space yet) is Incomplete; a
+// non-token byte before the space, or an empty method, is
+// Invalid.
+#[inline(always)]
+pub(crate) fn method_token_len(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
+    let total = buf.len();
+    if pos >= total {
+        return Err(Error::Incomplete);
+    }
+    if let Some(m) = match_known_method(buf, pos) {
+        return Ok(m);
+    }
+    method_token_len_slow(buf, pos)
+}
+
+#[inline(always)]
+fn skip_leading_empty_lines(buf: &[u8], mut pos: usize) -> Result<usize, Error> {
+    let total = buf.len();
+    if pos >= total {
+        return Err(Error::Incomplete);
+    }
+    // Fast path: 99.99% of requests/responses start directly with method or HTTP/.
+    let first = unsafe { *buf.get_unchecked(pos) };
+    if first != b'\r' && first != b'\n' {
+        return Ok(pos);
+    }
+    loop {
+        if pos >= total {
+            return Err(Error::Incomplete);
+        }
+        let b = buf[pos];
+        if b == b'\r' {
+            if pos + 1 >= total {
+                return Err(Error::Incomplete);
+            }
+            if buf[pos + 1] != b'\n' {
+                return Err(Error::Invalid);
+            }
+            pos += 2;
+        } else if b == b'\n' {
+            pos += 1;
+        } else {
+            return Ok(pos);
+        }
+    }
+}
+
+// Path rule: bytes 33..=126, ASCII-only (RFC 9112 §3.2 /
+// RFC 3986 pchar). Strict keeps its own URI map plus valid
+// UTF-8; Normal deliberately differs.
+// One request-line helper for scalar, AVX512, SSE4.2 and AVX2.
+// Input pos is the request start; output pos is just past the
+// request-line newline.
+// Validate before Incomplete: a bad path byte with no space
+// before EOF is Invalid, not Incomplete. Only a clean ASCII
+// prefix at EOF is Incomplete.
+#[inline(always)]
+pub(crate) fn parse_request_line(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize), Error> {
+    let (method_span, pstart) = request_line_prefix(buf, pos)?;
+    let pos = match path_scan(buf, pstart) {
+        PathScan::Space(p) => p,
+        PathScan::Invalid => return Err(Error::Invalid),
+        PathScan::Eof => return Err(Error::Incomplete),
+    };
+    if pos == pstart {
+        return Err(Error::Invalid);
+    }
+    let path_span = Span { off: pstart as u32, len: (pos - pstart) as u32 };
+    let (version_val, next_pos) = version_and_crlf(buf, pos + 1)?;
+    Ok((method_span, path_span, version_val, next_pos))
+}
+
+// The request line up to the path: leading empty lines plus
+// the method token. Split from parse_request_line so the
+// resume path can checkpoint at the path stage (see
+// request_line_path_resume); the two share this prefix and
+// version_and_crlf, so the only duplicated logic is the
+// path-stage checkpointing itself.
+#[inline(always)]
+pub(crate) fn request_line_prefix(buf: &[u8], pos: usize) -> Result<(Span, usize), Error> {
+    const GET_SP: u32 = u32::from_le_bytes(*b"GET ");
+    if buf.len().saturating_sub(pos) >= 4 {
+        // SAFETY: pos..pos+4 is in bounds.
+        let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
+        if w4 == GET_SP {
+            return Ok((Span { off: pos as u32, len: 3 }, pos + 4));
+        }
+        let b0 = w4 as u8;
+        if b0 != b'\r' && b0 != b'\n' {
+            if let Some((mlen, mws)) = match_known_method_from_w4(buf, pos, w4) {
+                return Ok((Span { off: pos as u32, len: mlen as u32 }, pos + mws));
+            }
+            let (mlen, mws) = method_token_len_slow(buf, pos)?;
+            return Ok((Span { off: pos as u32, len: mlen as u32 }, pos + mws));
+        }
+    }
+    let pos = skip_leading_empty_lines(buf, pos)?;
+    let (mlen, mws) = method_token_len(buf, pos)?;
+    let method_span = Span { off: pos as u32, len: mlen as u32 };
+    Ok((method_span, pos + mws))
+}
+
+// The path stage of the request line, resumable: the cursor
+// (phase 3) holds the path start in offset, the method
+// offset in aux, and the proven frontier in scan. Bytes
+// before scan were validated by earlier calls, so only the
+// new bytes are scanned here; the verdicts are
+// parse_request_line's, reached incrementally.
+pub(crate) fn request_line_path_resume(buf: &[u8], cursor: &mut ParseCursor) -> Result<(Span, Span, u8, usize), Error> {
+    let total = buf.len();
+    let pstart = cursor.offset as usize;
+    let moff = cursor.aux as usize;
+    let scan = cursor.scan as usize;
+    if cursor.count != 0 || pstart <= moff || pstart > total || scan < pstart || scan > total {
+        return Err(Error::Invalid);
+    }
+    let method_span = Span { off: cursor.aux, len: cursor.offset - cursor.aux - 1 };
+    let pos = match path_scan(buf, scan) {
+        PathScan::Space(p) => p,
+        PathScan::Invalid => return Err(Error::Invalid),
+        PathScan::Eof => {
+            cursor.scan = total as u32;
+            return Err(Error::Incomplete);
+        }
+    };
+    if pos == pstart {
+        return Err(Error::Invalid);
+    }
+    let path_span = Span { off: pstart as u32, len: (pos - pstart) as u32 };
+    // A partial version keeps the checkpoint at the space:
+    // the next call re-enters here, the search returns at
+    // once, and only the version stage repeats.
+    cursor.scan = pos as u32;
+    let (version_val, end) = version_and_crlf(buf, pos + 1)?;
+    Ok((method_span, path_span, version_val, end))
+}
+
+// Valid path bytes are 33..=126 (0x21..=0x7e):
+// - < 0x21: (x - 0x21..) & !x sets bit 7
+// - == 0x7f: x + 0x01.. sets bit 7 (0x80)
+// - >= 0x80: x itself has bit 7 set
+#[inline(always)]
+pub(crate) fn path_stop_mask(x: u64) -> u64 {
+    ((x.wrapping_sub(0x2121_2121_2121_2121u64) & !x)
+        | x
+        | x.wrapping_add(0x0101_0101_0101_0101u64))
+        & 0x8080_8080_8080_8080u64
+}
+
+pub(crate) fn path_valid(span: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 8 <= span.len() {
+        // SAFETY: i + 8 <= span.len().
+        let x = unsafe { core::ptr::read_unaligned(span.as_ptr().add(i) as *const u64) }.to_le();
+        if path_stop_mask(x) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    for &b in &span[i..] {
+        if !(33..=126).contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn parse_http_version_ge8(buf: &[u8], pos: usize) -> Result<u8, Error> {
+    const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
+    // SAFETY: caller guarantees buf.len() - pos >= 8.
+    let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
+    if (v ^ H10) & !(1u64 << 56) != 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(((v >> 56) & 1) as u8)
+}
+
+#[inline(always)]
+fn parse_http_version(buf: &[u8], pos: usize) -> Result<u8, Error> {
+    if buf.len() - pos < 8 {
+        let avail = &buf[pos..];
+        if avail != &b"HTTP/1."[..avail.len()] {
+            return Err(Error::Invalid);
+        }
+        return Err(Error::Incomplete);
+    }
+    parse_http_version_ge8(buf, pos)
+}
+
+// Version (8 bytes, HTTP/1.0 or HTTP/1.1) plus its line
+// terminator, shared by the scalar request line and both
+// AVX512 request-line paths. One definition, so a version
+// rule change cannot drift between paths.
+#[inline(always)]
+pub(crate) fn version_and_crlf(buf: &[u8], pos: usize) -> Result<(u8, usize), Error> {
+    const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
+
+    let total = buf.len();
+    let rem = total - pos;
+    if rem >= 10 {
+        let version_val = parse_http_version_ge8(buf, pos)?;
+        // SAFETY: rem >= 10, so pos+8..pos+10 is in bounds.
+        let nl = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos + 8) as *const u16) }.to_le();
+        if nl == CRLF {
+            return Ok((version_val, pos + 10));
+        }
+        if (nl as u8) == b'\n' {
+            return Ok((version_val, pos + 9));
+        }
+        return Err(Error::Invalid);
+    }
+    let version_val = parse_http_version(buf, pos)?;
+    let pos = pos + 8;
+    if pos >= total {
+        return Err(Error::Incomplete);
+    }
+    let b = buf[pos];
+    if b == b'\r' {
+        if pos + 1 >= total {
+            return Err(Error::Incomplete);
+        }
+        if buf[pos + 1] != b'\n' {
+            return Err(Error::Invalid);
+        }
+        Ok((version_val, pos + 2))
+    } else if b == b'\n' {
+        Ok((version_val, pos + 1))
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+pub(crate) enum PathScan {
+    Space(usize),
+    Invalid,
+    Eof,
+}
+
+// One pass over the path: finds the space that ends it and
+// validates the bytes on the way (33..=126, see the path
+// rule above). Stop lanes are the space and every byte
+// outside that range; subtraction borrows can only flag a
+// lane that follows a real stop byte, so the first stop
+// lane is always the space or a bad byte, never a valid
+// path byte shadowed by a borrow. Running out of input
+// leaves a proven-clean prefix: Eof.
+#[inline(always)]
+pub(crate) fn path_scan(buf: &[u8], mut pos: usize) -> PathScan {
+    let total = buf.len();
+    let ptr = buf.as_ptr();
+    while pos + 8 <= total {
+        // SAFETY: pos + 8 <= total.
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u64) }.to_le();
+        let stop = path_stop_mask(chunk);
+        if stop == 0 {
+            pos += 8;
+            continue;
+        }
+        let at = pos + (stop.trailing_zeros() as usize) / 8;
+        // SAFETY: at < pos + 8 <= total.
+        if unsafe { *ptr.add(at) } == b' ' {
+            return PathScan::Space(at);
+        }
+        return PathScan::Invalid;
+    }
+    while pos < total {
+        // SAFETY: pos < total.
+        let b = unsafe { *ptr.add(pos) };
+        if b == b' ' {
+            return PathScan::Space(pos);
+        }
+        if !(33..=126).contains(&b) {
+            return PathScan::Invalid;
+        }
+        pos += 1;
+    }
+    PathScan::Eof
+}
+
+#[inline(always)]
+pub(crate) fn parse_status_code_3(b0: u8, b1: u8, b2: u8) -> Option<u16> {
+    let d0 = b0.wrapping_sub(b'0');
+    let d1 = b1.wrapping_sub(b'0');
+    let d2 = b2.wrapping_sub(b'0');
+    if (d0 > 9) | (d1 > 9) | (d2 > 9) {
+        return None;
+    }
+    Some((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16))
+}
+
+/// Result of parsing the HTTP/1.x response status-line prefix up to
+/// either the line terminator (`Done`) or the start of the reason phrase (`Reason`).
+pub(crate) enum ResponseLinePrefix {
+    Done(u8, u16, Span, usize),
+    Reason(u8, u16, usize),
+}
+
+/// Parses the response status line up to the reason phrase (or through the
+/// line terminator if no reason-phrase space is present or on the
+/// `HTTP/1.1 200 OK\r\n` fast path). Shared by `parse_response_line` and
+/// `scalar_parse_response_resume`.
+#[inline(always)]
+pub(crate) fn response_line_prefix(buf: &[u8], pos: usize) -> Result<ResponseLinePrefix, Error> {
+    const H11_200_OK_CR: u128 = u128::from_le_bytes(*b"HTTP/1.1 200 OK\r");
+
+    let total = buf.len();
+    if total.saturating_sub(pos) >= 17 {
+        // SAFETY: pos..pos+17 is in bounds.
+        let p = unsafe { buf.as_ptr().add(pos) };
+        let w16 = unsafe { core::ptr::read_unaligned(p as *const u128) }.to_le();
+        if w16 == H11_200_OK_CR && unsafe { *p.add(16) } == b'\n' {
+            return Ok(ResponseLinePrefix::Done(
+                1,
+                200,
+                Span { off: (pos + 13) as u32, len: 2 },
+                pos + 17,
+            ));
+        }
+    }
+
+    let mut pos = skip_leading_empty_lines(buf, pos)?;
+    let (version, code, b) = if total - pos >= 13 {
+        let version = parse_http_version_ge8(buf, pos)?;
+        // SAFETY: pos..pos+13 is in bounds.
+        let p = unsafe { buf.as_ptr().add(pos) };
+        if unsafe { *p.add(8) } != b' ' {
+            return Err(Error::Invalid);
+        }
+        let code = match unsafe { parse_status_code_3(*p.add(9), *p.add(10), *p.add(11)) } {
+            Some(c) => c,
+            None => return Err(Error::Invalid),
+        };
+        let b = unsafe { *p.add(12) };
+        pos += 12;
+        (version, code, b)
+    } else {
+        let version = parse_http_version(buf, pos)?;
+        pos += 8;
+        if pos >= total {
+            return Err(Error::Incomplete);
+        }
+        if buf[pos] != b' ' {
+            return Err(Error::Invalid);
+        }
+        pos += 1;
+        let code = if total - pos >= 3 {
+            let code = match parse_status_code_3(buf[pos], buf[pos + 1], buf[pos + 2]) {
+                Some(c) => c,
+                None => return Err(Error::Invalid),
+            };
+            pos += 3;
+            code
+        } else {
+            for &byte in &buf[pos..] {
+                if !byte.is_ascii_digit() {
+                    return Err(Error::Invalid);
+                }
+            }
+            return Err(Error::Incomplete);
+        };
+        if pos >= total {
+            return Err(Error::Incomplete);
+        }
+        (version, code, buf[pos])
+    };
+
+    if b == b' ' {
+        Ok(ResponseLinePrefix::Reason(version, code, pos + 1))
+    } else if b == b'\r' {
+        if pos + 1 >= total {
+            return Err(Error::Incomplete);
+        }
+        if buf[pos + 1] != b'\n' {
+            return Err(Error::Invalid);
+        }
+        let reason = Span { off: pos as u32, len: 0 };
+        Ok(ResponseLinePrefix::Done(version, code, reason, pos + 2))
+    } else if b == b'\n' {
+        let reason = Span { off: pos as u32, len: 0 };
+        Ok(ResponseLinePrefix::Done(version, code, reason, pos + 1))
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+/// Resumable reason-phrase stage of the response status line (`phase == 4`):
+/// `cursor.offset` holds `reason_start`, `cursor.scan` holds the proven
+/// frontier, and `cursor.aux` packs `((version as u32) << 16) | (code as u32)`.
+/// Preserves the invariant that `reason.off + reason.len` points to the exact
+/// CR or LF terminator byte of the status line.
+pub(crate) fn response_line_reason_resume(
+    buf: &[u8],
+    cursor: &mut ParseCursor,
+) -> Result<(u8, u16, Span, usize), Error> {
+    let total = buf.len();
+    let reason_start = cursor.offset as usize;
+    let scan = cursor.scan as usize;
+    let version = (cursor.aux >> 16) as u8;
+    let code = (cursor.aux & 0xFFFF) as u16;
+    if cursor.count != 0
+        || (cursor.aux >> 17) != 0
+        || code > 999
+        || reason_start < 13
+        || reason_start > total
+        || scan < reason_start
+        || scan > total
+        || buf[reason_start - 1] != b' '
+    {
+        return Err(Error::Invalid);
+    }
+    let (eol_pos, is_cr) = match crate::simd::swar::swar_value_scan(buf, scan) {
+        crate::simd::swar::SwarValueScan::Eol(e, cr) => (e, cr),
+        crate::simd::swar::SwarValueScan::Invalid => return Err(Error::Invalid),
+        crate::simd::swar::SwarValueScan::Eof => {
+            cursor.scan = total as u32;
+            return Err(Error::Incomplete);
+        }
+    };
+    let next_pos = if is_cr {
+        if eol_pos + 1 >= total {
+            cursor.scan = eol_pos as u32;
+            return Err(Error::Incomplete);
+        }
+        if buf[eol_pos + 1] != b'\n' {
+            return Err(Error::Invalid);
+        }
+        eol_pos + 2
+    } else {
+        eol_pos + 1
+    };
+    let reason = Span { off: reason_start as u32, len: (eol_pos - reason_start) as u32 };
+    Ok((version, code, reason, next_pos))
+}
+
+/// Parses an HTTP/1.x response status line:
+/// `HTTP/1.x SP 3DIGIT [SP reason-phrase] (CRLF | LF)`
+/// Returns `(version, status_code, reason_span, next_pos)`.
+#[inline(always)]
+pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize), Error> {
+    let (version, code, reason_start) = match response_line_prefix(buf, pos)? {
+        ResponseLinePrefix::Done(v, c, r, next) => return Ok((v, c, r, next)),
+        ResponseLinePrefix::Reason(v, c, rs) => (v, c, rs),
+    };
+    let total = buf.len();
+    let (eol_pos, is_cr) = match crate::simd::swar::swar_value_scan(buf, reason_start) {
+        crate::simd::swar::SwarValueScan::Eol(e, cr) => (e, cr),
+        crate::simd::swar::SwarValueScan::Invalid => return Err(Error::Invalid),
+        crate::simd::swar::SwarValueScan::Eof => return Err(Error::Incomplete),
+    };
+    let next_pos = if is_cr {
+        if eol_pos + 1 >= total {
+            return Err(Error::Incomplete);
+        }
+        if buf[eol_pos + 1] != b'\n' {
+            return Err(Error::Invalid);
+        }
+        eol_pos + 2
+    } else {
+        eol_pos + 1
+    };
+    let reason = Span { off: reason_start as u32, len: (eol_pos - reason_start) as u32 };
+    Ok((version, code, reason, next_pos))
+}
+
+// --- Secure entry points ---
+
+fn map_parse_err(e: Error) -> marbhttp_header_secure::ParseError { match e { Error::Incomplete => marbhttp_header_secure::ParseError::Incomplete, Error::Invalid => marbhttp_header_secure::ParseError::Invalid, Error::TooManyHeaders => marbhttp_header_secure::ParseError::TooManyHeaders } }
+
+#[cold]
+fn check_leading_crlf(buf: &[u8], limit: usize) -> Result<(), SecureError> {
+    let mut i = 0usize;
+    while i < limit && (buf[i] == b'\r' || buf[i] == b'\n') {
+        if buf[i] == b'\n' || i + 1 >= limit || buf[i + 1] != b'\n' {
+            return Err(SecureError::BareLineEnding);
+        }
+        i += 2;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn prepare_secure_prefix<'a>(buf: &'a [u8], config: &SecureConfig) -> Result<(&'a [u8], usize), SecureError> {
+    if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines {
+        return Err(SecureError::TooManyLeadingEmptyLines);
+    }
+    let max_head = config.max_head.min(crate::simd::MAX_TOTAL);
+    let prefix_len = if buf.len() > max_head { (max_head + 1).min(crate::simd::MAX_TOTAL) } else { buf.len() };
+    Ok((&buf[..prefix_len], max_head))
+}
+
+#[cold]
+fn map_secure_err<S>(err: Error, buf_len: usize, max_head: usize, partial: S) -> Result<S, SecureError> {
+    match err {
+        Error::Incomplete => {
+            if buf_len > max_head { return Err(SecureError::TooLarge); }
+            Ok(partial)
+        }
+        Error::TooManyHeaders => Err(SecureError::TooLarge),
+        e => Err(SecureError::Parse(map_parse_err(e))),
+    }
+}
+/// Primary span API for untrusted input: span parse + framing
+/// validation, in one call, returning metadata so the caller never
+/// re-parses Content-Length or re-searches headers. The limit is
+/// on the header consumed length n, NOT on buf.len(): a POST with
+/// a 2MB body in the same buffer passes if its headers are 500
+/// bytes, because only the header prefix (up to max_head+1 bytes)
+/// is parsed. If the buffer is larger than max_head and the
+/// headers are not complete within max_head+1 bytes, the result
+/// is TooLarge, not Partial: waiting for more bytes cannot make
+/// a header that already exceeds the limit fit.
+/// Incomplete re-parse from byte 0 is inherent to a stateless
+/// parser: a caller that re-parses on every Partial must pair
+/// this with a timeout and a max buffer, or a slowloris can make
+/// it scan O(n^2) bytes. The 64 KiB default bounds that worst
+/// case to about 2GB of scanning, versus about 500GB at 1 MiB;
+/// it does not solve it alone. See SECURITY.md.
+/// parse_request_resume and parse_request_secure_resume keep a
+/// ParseCursor across Partial results, so completed lines are
+/// never rescanned and the in-progress line is scanned once
+/// across calls (the cursor checkpoints inside the current
+/// name, value, and request-line path). For complete buffers,
+/// parse_request and parse_request_secure stay the entry points.
+/// Primary span API for untrusted input (wrapper): on any
+/// Err, `out` is reset to default, so a caller reusing `out`
+/// never sees a previous success through it nor a
+/// rejected current parse. Ok(Partial) is not an error and keeps
+/// parse_request's own entry-reset state. The work lives in
+/// parse_request_secure_inner below; this wrapper is the
+/// only reset point, so no early return inside can forget it.
+pub fn parse_request_secure<const N: usize>(buf: &[u8], out: &mut RequestN<N>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
+    let r = parse_request_secure_inner(buf, out, None, config);
+    if r.is_err() { reset_request(out); }
+    r
+}
+// Shared Complete path for the secure entry points: head-limit
+// guard, strict-CRLF span checks, framing validation, and
+// SecureOutcome construction. One definition, so the resumable
+// entry cannot drift from the single-shot entry.
+//
+// When `framing` is `Some` (single-shot fused entry), the parse
+// fed every header to `framing` as it was produced and recorded
+// each header line's terminator kind, so header terminators need
+// no walk here (syntax guarantees the bytes between a trimmed
+// value end and its terminator are only the OWS the parser
+// trimmed, so "the terminator was CR" and "CRLF follows the
+// trimmed value" are the same fact), and validation runs in the
+// validator's own order: method gate, header-count cap, then
+// `framing.finish`. When `framing` is `None` (resumable entry),
+// header terminators are checked via spans and framing is
+// validated via `validate_request_headers`.
+#[inline(always)]
+fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: Option<&FramingState>) -> Result<SecureStatus, SecureError> {
+    if n > max_head { return Err(SecureError::TooLarge); }
+    // Strict CRLF is checked via spans, not a byte scan.
+    // Syntax already rejects bare CR inside names, values
+    // and paths, so the only bare line endings syntax can
+    // accept are line terminators themselves: leading
+    // empty lines,
+    // the request-line terminator, each header terminator,
+    // and the blank line. Checking those, via spans, is
+    // O(headers), not O(n). Invariant: if syntax ever
+    // allows bare CR inside a value, this check must be
+    // revisited, because it would no longer be complete.
+    if config.strict_crlf {
+        let moff = out.method.off as usize;
+        if moff > 0 { check_leading_crlf(buf, moff)?; }
+        // Request-line terminator: method + SP + path +
+        // SP + version(8 bytes) = terminator start.
+        let req_end = moff + out.method.len as usize + 1 + out.path.len as usize + 1 + 8;
+        if req_end + 1 >= n || buf[req_end] != b'\r' || buf[req_end + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
+        // Each header terminator: recorded during the parse on
+        // the fused path, or walked from the trimmed value end
+        // past trailing OWS (usually 0 bytes) on the resumable path.
+        match framing {
+            Some(f) => {
+                if !f.crlf_ok() { return Err(SecureError::BareLineEnding); }
+            }
+            None => {
+                for h in &out.headers[..out.count] {
+                    let mut j = h.value.off as usize + h.value.len as usize;
+                    while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
+                    if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
+                }
+            }
+        }
+        // Blank line: last two header bytes must be CRLF.
+        if n < 2 || buf[n - 2] != b'\r' || buf[n - 1] != b'\n' { return Err(SecureError::BareLineEnding); }
+    }
+    let meta = match framing {
+        Some(f) => {
+            marbhttp_header_secure::validate_method(buf, out.method, config)?;
+            if out.count > config.max_headers { return Err(SecureError::TooLarge); }
+            f.finish(buf, Some(out.method), Some(out.path), out.version, None)?
+        }
+        None => marbhttp_header_secure::validate_preparsed_request_headers(buf, &out.headers[..out.count], config, Some(out.path), out.version, Some(out.method))?,
+    };
+    Ok(SecureStatus::Complete(SecureOutcome { consumed: n, method: out.method, path: out.path, version: out.version, header_count: out.count, content_length: meta.content_length, is_chunked: meta.is_chunked, host: meta.host, upgrade: meta.upgrade, h2c_upgrade: meta.h2c_upgrade }))
+}
+#[inline(always)]
+fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: Option<&mut ParseCursor>, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
+    let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
+    let err = match cursor {
+        None => {
+            let mut framing = FramingState::new(config);
+            match parse_request_internal_fused(prefix, out, &mut framing) {
+                Ok(n) => return secure_complete(buf, out, n, config, max_head, Some(&framing)),
+                Err(e) => e,
+            }
+        }
+        Some(cursor) => match parse_request_internal_resume(prefix, out, cursor) {
+            Ok(n) => return secure_complete(buf, out, n, config, max_head, None),
+            Err(e) => e,
+        },
+    };
+    map_secure_err(err, buf.len(), max_head, SecureStatus::Partial)
+}
+/// Convenience wrapper with the secure defaults, for callers
+/// that do not need to tune the config. The header limit
+/// scales with the request's capacity: a RequestN<128>
+/// allows 128 here, while the default Request still
+/// allows 48, so existing callers see no change.
+pub fn parse_request_secure_default<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<SecureStatus, SecureError> {
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_request_secure(buf, out, &cfg)
+}
+/// Resumable form of `parse_request_secure`: same contract as
+/// `parse_request_resume`, plus framing validation on `Complete`.
+/// `Partial` leaves `out` and the cursor intact for the next call;
+/// any `Err` resets both.
+pub fn parse_request_secure_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
+    let r = parse_request_secure_inner(buf, out, Some(cursor), config);
+    if r.is_err() { reset_request(out); *cursor = ParseCursor::default(); }
+    r
+}
+/// Resumable form of `parse_request_secure_default`: same contract as
+/// `parse_request_secure_resume` with the default config scaled to `N`.
+pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<SecureStatus, SecureError> {
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_request_secure_resume(buf, out, cursor, &cfg)
+}
+/// Primary span API for untrusted HTTP/1.x response heads: span parse +
+/// response framing validation in a single pass, returning metadata so the
+/// caller never re-parses Content-Length or re-searches headers.
+///
+/// Enforces `config.max_head` (on the consumed head length, not `buf.len()`),
+/// `config.max_headers` (plus `ResponseN<N>` capacity overflow mapped to
+/// `SecureError::TooLarge`), `config.max_leading_empty_lines`, and
+/// `config.strict_crlf` on leading empty lines, the status line, header lines,
+/// and the terminating blank line. On any `Err`, `out` is reset to default.
+///
+/// Enforces RFC 9112 §6.3 `1xx`, `204`, and `304` body-disallowed checks
+/// (rejecting `Content-Length` or `Transfer-Encoding` with
+/// `SecureError::UnexpectedBody`), and rejects `Transfer-Encoding` on
+/// HTTP/1.0 responses. Responses to `HEAD` requests and `2xx` responses to
+/// `CONNECT` requests also carry no message body per RFC 9112 §6.3, which
+/// cannot be inferred from the response head alone and remains the caller's
+/// responsibility.
+pub fn parse_response_secure<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let r = parse_response_secure_inner(buf, out, None, config);
+    if r.is_err() { reset_response(out); }
+    r
+}
+#[inline(always)]
+fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: Option<&FramingState>) -> Result<SecureResponseStatus, SecureError> {
+    if n > max_head { return Err(SecureError::TooLarge); }
+    if out.count > config.max_headers { return Err(SecureError::TooLarge); }
+    if config.strict_crlf {
+        if buf[0] == b'\r' || buf[0] == b'\n' {
+            check_leading_crlf(buf, n)?;
+        }
+        // Status-line terminator: `parse_response_line` always places
+        // `reason.off + reason.len` at the exact byte index of the `\r` or `\n`
+        // ending the status line (whether a reason phrase or space is present).
+        let status_eol = out.reason.off as usize + out.reason.len as usize;
+        if status_eol + 1 >= n || buf[status_eol] != b'\r' || buf[status_eol + 1] != b'\n' {
+            return Err(SecureError::BareLineEnding);
+        }
+        // Header lines: recorded during the fused parse pass, or walked from
+        // the trimmed value end past trailing OWS on the resumable path.
+        match framing {
+            Some(f) => {
+                if !f.crlf_ok() { return Err(SecureError::BareLineEnding); }
+            }
+            None => {
+                for h in &out.headers[..out.count] {
+                    let mut j = h.value.off as usize + h.value.len as usize;
+                    while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
+                    if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' {
+                        return Err(SecureError::BareLineEnding);
+                    }
+                }
+            }
+        }
+        // Blank line: last two consumed head bytes must be CRLF.
+        if n < 2 || buf[n - 2] != b'\r' || buf[n - 1] != b'\n' {
+            return Err(SecureError::BareLineEnding);
+        }
+    }
+    let meta = match framing {
+        Some(f) => f.finish(buf, None, None, out.version, Some(out.code))?,
+        None => marbhttp_header_secure::validate_preparsed_response_headers(
+            buf,
+            &out.headers[..out.count],
+            config,
+            out.version,
+            Some(out.code),
+        )?,
+    };
+    Ok(SecureResponseStatus::Complete(SecureResponseOutcome {
+        consumed: n,
+        version: out.version,
+        code: out.code,
+        reason: out.reason,
+        header_count: out.count,
+        content_length: meta.content_length,
+        is_chunked: meta.is_chunked,
+        upgrade: meta.upgrade,
+        h2c_upgrade: meta.h2c_upgrade,
+    }))
+}
+#[inline(always)]
+fn parse_response_secure_inner<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: Option<&mut ParseCursor>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
+    let err = match cursor {
+        None => {
+            let mut framing = FramingState::new_response(config);
+            match parse_response_internal_fused(prefix, out, &mut framing) {
+                Ok(n) => return secure_complete_response(buf, out, n, config, max_head, Some(&framing)),
+                Err(e) => e,
+            }
+        }
+        Some(cursor) => match parse_response_internal_resume(prefix, out, cursor) {
+            Ok(n) => return secure_complete_response(buf, out, n, config, max_head, None),
+            Err(e) => e,
+        },
+    };
+    map_secure_err(err, buf.len(), max_head, SecureResponseStatus::Partial)
+}
+/// Convenience wrapper with the secure defaults for HTTP/1.x response heads.
+/// The header limit scales with the response's capacity: `ResponseN<128>`
+/// allows 128 headers, while the default `Response` allows 48.
+pub fn parse_response_secure_default<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<SecureResponseStatus, SecureError> {
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_response_secure(buf, out, &cfg)
+}
+/// Resumable form of `parse_response_secure`: same contract as
+/// `parse_response_resume`, plus response framing validation on `Complete`.
+/// `Partial` leaves `out` and the cursor intact for the next call; any `Err`
+/// resets both.
+pub fn parse_response_secure_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let r = parse_response_secure_inner(buf, out, Some(cursor), config);
+    if r.is_err() {
+        reset_response(out);
+        *cursor = ParseCursor::default();
+    }
+    r
+}
+/// Resumable form of `parse_response_secure_default`: same contract as
+/// `parse_response_secure_resume` with the default config scaled to `N`.
+pub fn parse_response_secure_default_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor) -> Result<SecureResponseStatus, SecureError> {
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_response_secure_resume(buf, out, cursor, &cfg)
+}
+/// Response validator facade over `marbhttp_header_secure::validate_response_headers`:
+/// the header types are the secure crate's own, so the first `count` entries of
+/// `headers` are validated in place by the single secure implementation.
+///
+/// Header count limits are delegated to `config.max_headers` (returning
+/// `SecureError::TooLarge` when exceeded). A `count` beyond `headers.len()`
+/// returns `SecureError::Parse(ParseError::Invalid)`. Callers holding a
+/// `&[Header]` slice (such as `resp.headers_slice()`) may also call
+/// [`marbhttp_header_secure::validate_response_headers`] directly.
+pub fn validate_response_headers(buf: &[u8], headers: &[Header], count: usize, config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+    if count > headers.len() { return Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)); }
+    marbhttp_header_secure::validate_response_headers(buf, &headers[..count], config, version, status)
+}
+/// Response validator facade over `marbhttp_header_secure::validate_preparsed_response_headers`:
+/// skips redundant OWS trimming, value control-byte, tchar, and CRLF re-checks
+/// while enforcing all response framing rules. Callers MUST only pass spans
+/// produced directly by `marbhttp-header`'s syntax parser in the same call;
+/// prefer [`validate_response_headers`] for any caller-supplied or untrusted spans.
+pub fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], count: usize, config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+    if count > headers.len() { return Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)); }
+    marbhttp_header_secure::validate_preparsed_response_headers(buf, &headers[..count], config, version, status)
+}
+
+// --- Cold syntax diagnostics ---
+
+pub mod diagnostic {
+    //! Cold syntax diagnostics for HTTP/1.x request and response heads.
+    //!
+    //! The hot-path parsers (`parse_request`, `parse_response`) return a compact
+    //! `span::Error` without byte offsets or syntax categories so `Result<usize, Error>`
+    //! stays 16 bytes with zero overhead. When a parse fails with `Error::Invalid`,
+    //! callers may invoke [`diagnose_request`] or [`diagnose_response`] on the same
+    //! buffer to pinpoint the exact failing [`SyntaxErrorKind`] and 0-based byte offset.
+
+    use core::fmt;
+
+    /// Category of an HTTP/1.x syntax failure reported by [`SyntaxDiagnostic`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SyntaxErrorKind {
+        /// Invalid or empty HTTP request method token.
+        Method,
+        /// Invalid or empty HTTP request-target (path).
+        Path,
+        /// Invalid HTTP version (expected `HTTP/1.0` or `HTTP/1.1`).
+        Version,
+        /// Invalid HTTP response status code or delimiter.
+        Status,
+        /// Invalid byte in HTTP response reason phrase.
+        Reason,
+        /// Invalid or empty header field name (or obsolete line folding).
+        HeaderName,
+        /// Invalid byte in header field value.
+        HeaderValue,
+        /// Invalid line ending (e.g. bare CR not followed by LF).
+        NewLine,
+        /// Header count exceeded the configured cap.
+        TooManyHeaders,
+        /// Message head did not complete within the 1 MiB parser limit.
+        HeadTooLarge,
+    }
+
+    impl fmt::Display for SyntaxErrorKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match *self {
+                SyntaxErrorKind::Method => "invalid HTTP method",
+                SyntaxErrorKind::Path => "invalid HTTP request path",
+                SyntaxErrorKind::Version => "invalid HTTP version",
+                SyntaxErrorKind::Status => "invalid HTTP status code",
+                SyntaxErrorKind::Reason => "invalid HTTP reason phrase",
+                SyntaxErrorKind::HeaderName => "invalid HTTP header name",
+                SyntaxErrorKind::HeaderValue => "invalid HTTP header value",
+                SyntaxErrorKind::NewLine => "invalid HTTP line ending",
+                SyntaxErrorKind::TooManyHeaders => "too many HTTP headers",
+                SyntaxErrorKind::HeadTooLarge => "HTTP head too large",
+            })
+        }
+    }
+
+    /// Pinpointed syntax error returned by the cold diagnostic entry points.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SyntaxDiagnostic {
+        /// Category of the syntax failure.
+        pub kind: SyntaxErrorKind,
+        /// 0-based byte offset in the input buffer where the error occurred.
+        pub offset: usize,
+    }
+
+    impl fmt::Display for SyntaxDiagnostic {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{} at byte offset {}", self.kind, self.offset)
+        }
+    }
+
+    impl core::error::Error for SyntaxDiagnostic {}
+
+    enum DiagOutcome {
+        Valid,
+        Incomplete,
+        Invalid(SyntaxDiagnostic),
+    }
+
+    #[inline]
+    fn err(kind: SyntaxErrorKind, offset: usize) -> DiagOutcome {
+        DiagOutcome::Invalid(SyntaxDiagnostic { kind, offset })
+    }
+
+    fn diag_leading_empty_lines(buf: &[u8]) -> Result<usize, DiagOutcome> {
+        let total = buf.len();
+        let mut pos = 0usize;
+        loop {
+            if pos >= total {
+                return Err(DiagOutcome::Incomplete);
+            }
+            let b = buf[pos];
+            if b == b'\r' {
+                if pos + 1 >= total {
+                    return Err(DiagOutcome::Incomplete);
+                }
+                if buf[pos + 1] != b'\n' {
+                    return Err(err(SyntaxErrorKind::NewLine, pos + 1));
+                }
+                pos += 2;
+            } else if b == b'\n' {
+                pos += 1;
+            } else {
+                return Ok(pos);
+            }
+        }
+    }
+
+    fn diag_version(buf: &[u8], pos: usize) -> Result<usize, DiagOutcome> {
+        const PREFIX: &[u8; 7] = b"HTTP/1.";
+        let total = buf.len();
+        for (i, &expected) in PREFIX.iter().enumerate() {
+            if pos + i >= total {
+                return Err(DiagOutcome::Incomplete);
+            }
+            if buf[pos + i] != expected {
+                return Err(err(SyntaxErrorKind::Version, pos + i));
+            }
+        }
+        if pos + 7 >= total {
+            return Err(DiagOutcome::Incomplete);
+        }
+        let minor = buf[pos + 7];
+        if minor != b'0' && minor != b'1' {
+            return Err(err(SyntaxErrorKind::Version, pos + 7));
+        }
+        Ok(pos + 8)
+    }
+
+    fn diag_newline(buf: &[u8], pos: usize) -> Result<usize, DiagOutcome> {
+        let total = buf.len();
+        if pos >= total {
+            return Err(DiagOutcome::Incomplete);
+        }
+        let b = buf[pos];
+        if b == b'\r' {
+            if pos + 1 >= total {
+                return Err(DiagOutcome::Incomplete);
+            }
+            if buf[pos + 1] != b'\n' {
+                return Err(err(SyntaxErrorKind::NewLine, pos + 1));
+            }
+            Ok(pos + 2)
+        } else if b == b'\n' {
+            Ok(pos + 1)
+        } else {
+            Err(err(SyntaxErrorKind::NewLine, pos))
+        }
+    }
+
+    fn diag_headers(buf: &[u8], mut pos: usize, max_headers: usize) -> DiagOutcome {
+        let total = buf.len();
+        let mut count = 0usize;
+        loop {
+            if pos >= total {
+                return DiagOutcome::Incomplete;
+            }
+            let b0 = buf[pos];
+            if b0 == b'\r' {
+                if pos + 1 >= total {
+                    return DiagOutcome::Incomplete;
+                }
+                if buf[pos + 1] != b'\n' {
+                    return err(SyntaxErrorKind::NewLine, pos + 1);
+                }
+                return DiagOutcome::Valid;
+            }
+            if b0 == b'\n' {
+                return DiagOutcome::Valid;
+            }
+            if b0 <= 32 {
+                return err(SyntaxErrorKind::HeaderName, pos);
+            }
+            if count >= max_headers {
+                return err(SyntaxErrorKind::TooManyHeaders, pos);
+            }
+            let nstart = pos;
+            let colon_pos = loop {
+                if pos >= total {
+                    return DiagOutcome::Incomplete;
+                }
+                let b = buf[pos];
+                if crate::TOKEN_MAP[b as usize] {
+                    pos += 1;
+                    continue;
+                }
+                if b == b':' {
+                    if pos == nstart {
+                        return err(SyntaxErrorKind::HeaderName, nstart);
+                    }
+                    break pos;
+                }
+                return err(SyntaxErrorKind::HeaderName, pos);
+            };
+            pos = colon_pos + 1;
+            while pos < total && (buf[pos] == b' ' || buf[pos] == b'\t') {
+                pos += 1;
+            }
+            if pos >= total {
+                return DiagOutcome::Incomplete;
+            }
+            loop {
+                if pos >= total {
+                    return DiagOutcome::Incomplete;
+                }
+                let b = buf[pos];
+                if b == b'\r' {
+                    if pos + 1 >= total {
+                        return DiagOutcome::Incomplete;
+                    }
+                    if buf[pos + 1] != b'\n' {
+                        return err(SyntaxErrorKind::NewLine, pos + 1);
+                    }
+                    pos += 2;
+                    break;
+                }
+                if b == b'\n' {
+                    pos += 1;
+                    break;
+                }
+                if !(b == 9 || b > 31) || b == 127 {
+                    return err(SyntaxErrorKind::HeaderValue, pos);
+                }
+                pos += 1;
+            }
+            count += 1;
+        }
+    }
+
+    fn diag_request_core(buf: &[u8], max_headers: usize) -> DiagOutcome {
+        let total = buf.len();
+        let mut pos = match diag_leading_empty_lines(buf) {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
+
+        // Method: 1+ tchar bytes ended by SP.
+        let mstart = pos;
+        loop {
+            if pos >= total {
+                return DiagOutcome::Incomplete;
+            }
+            let b = buf[pos];
+            if b == b' ' {
+                if pos == mstart {
+                    return err(SyntaxErrorKind::Method, mstart);
+                }
+                pos += 1;
+                break;
+            }
+            if !crate::TOKEN_MAP[b as usize] {
+                return err(SyntaxErrorKind::Method, pos);
+            }
+            pos += 1;
+        }
+
+        // Path: 1+ bytes in 33..=126 ended by SP.
+        let pstart = pos;
+        loop {
+            if pos >= total {
+                return DiagOutcome::Incomplete;
+            }
+            let b = buf[pos];
+            if b == b' ' {
+                if pos == pstart {
+                    return err(SyntaxErrorKind::Path, pstart);
+                }
+                pos += 1;
+                break;
+            }
+            if !(33..=126).contains(&b) {
+                return err(SyntaxErrorKind::Path, pos);
+            }
+            pos += 1;
+        }
+
+        // Version + CRLF/LF.
+        pos = match diag_version(buf, pos) {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
+        pos = match diag_newline(buf, pos) {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
+
+        diag_headers(buf, pos, max_headers)
+    }
+
+    fn diag_response_core(buf: &[u8], max_headers: usize) -> DiagOutcome {
+        let total = buf.len();
+        let mut pos = match diag_leading_empty_lines(buf) {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
+
+        // Version.
+        pos = match diag_version(buf, pos) {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
+
+        // SP before status code.
+        if pos >= total {
+            return DiagOutcome::Incomplete;
+        }
+        if buf[pos] != b' ' {
+            return err(SyntaxErrorKind::Status, pos);
+        }
+        pos += 1;
+
+        // 3 ASCII digits for status code.
+        for i in 0..3 {
+            if pos + i >= total {
+                return DiagOutcome::Incomplete;
+            }
+            if !buf[pos + i].is_ascii_digit() {
+                return err(SyntaxErrorKind::Status, pos + i);
+            }
+        }
+        pos += 3;
+
+        // Optional SP + reason phrase, then CRLF/LF.
+        if pos >= total {
+            return DiagOutcome::Incomplete;
+        }
+        let b = buf[pos];
+        if b == b' ' {
+            pos += 1;
+            loop {
+                if pos >= total {
+                    return DiagOutcome::Incomplete;
+                }
+                let rb = buf[pos];
+                if rb == b'\r' {
+                    if pos + 1 >= total {
+                        return DiagOutcome::Incomplete;
+                    }
+                    if buf[pos + 1] != b'\n' {
+                        return err(SyntaxErrorKind::NewLine, pos + 1);
+                    }
+                    pos += 2;
+                    break;
+                }
+                if rb == b'\n' {
+                    pos += 1;
+                    break;
+                }
+                if !(rb == 9 || rb > 31) || rb == 127 {
+                    return err(SyntaxErrorKind::Reason, pos);
+                }
+                pos += 1;
+            }
+        } else if b == b'\r' {
+            if pos + 1 >= total {
+                return DiagOutcome::Incomplete;
+            }
+            if buf[pos + 1] != b'\n' {
+                return err(SyntaxErrorKind::NewLine, pos + 1);
+            }
+            pos += 2;
+        } else if b == b'\n' {
+            pos += 1;
+        } else {
+            return err(SyntaxErrorKind::Status, pos);
+        }
+
+        diag_headers(buf, pos, max_headers)
+    }
+
+    #[inline]
+    fn finalize_diag(buf_len: usize, outcome: DiagOutcome) -> Option<SyntaxDiagnostic> {
+        match outcome {
+            DiagOutcome::Valid => None,
+            DiagOutcome::Incomplete => {
+                if buf_len > crate::simd::MAX_TOTAL {
+                    Some(SyntaxDiagnostic {
+                        kind: SyntaxErrorKind::HeadTooLarge,
+                        offset: crate::simd::MAX_TOTAL,
+                    })
+                } else {
+                    None
+                }
+            }
+            DiagOutcome::Invalid(d) => Some(d),
+        }
+    }
+
+    /// Diagnoses a syntax failure in an HTTP/1.x request head using the default
+    /// header cap (`48`).
+    ///
+    /// Returns `None` if `buf` is a valid or `Incomplete` request head within
+    /// the 1 MiB limit, or `Some(SyntaxDiagnostic)` pinpointing the first error.
+    #[cold]
+    #[inline(never)]
+    pub fn diagnose_request(buf: &[u8]) -> Option<SyntaxDiagnostic> {
+        diagnose_request_with_cap(buf, super::MAX_HEADERS)
+    }
+
+    /// Diagnoses a syntax failure in an HTTP/1.x request head with a custom
+    /// `max_headers` cap (matching `RequestN<N>`).
+    ///
+    /// Returns `None` if `buf` is a valid or `Incomplete` request head within
+    /// the 1 MiB limit, or `Some(SyntaxDiagnostic)` pinpointing the first error.
+    #[cold]
+    #[inline(never)]
+    pub fn diagnose_request_with_cap(buf: &[u8], max_headers: usize) -> Option<SyntaxDiagnostic> {
+        let head = if buf.len() > crate::simd::MAX_TOTAL {
+            &buf[..crate::simd::MAX_TOTAL]
+        } else {
+            buf
+        };
+        finalize_diag(buf.len(), diag_request_core(head, max_headers))
+    }
+
+    /// Diagnoses a syntax failure in an HTTP/1.x response head using the default
+    /// header cap (`48`).
+    ///
+    /// Returns `None` if `buf` is a valid or `Incomplete` response head within
+    /// the 1 MiB limit, or `Some(SyntaxDiagnostic)` pinpointing the first error.
+    #[cold]
+    #[inline(never)]
+    pub fn diagnose_response(buf: &[u8]) -> Option<SyntaxDiagnostic> {
+        diagnose_response_with_cap(buf, super::MAX_HEADERS)
+    }
+
+    /// Diagnoses a syntax failure in an HTTP/1.x response head with a custom
+    /// `max_headers` cap (matching `ResponseN<N>`).
+    ///
+    /// Returns `None` if `buf` is a valid or `Incomplete` response head within
+    /// the 1 MiB limit, or `Some(SyntaxDiagnostic)` pinpointing the first error.
+    #[cold]
+    #[inline(never)]
+    pub fn diagnose_response_with_cap(buf: &[u8], max_headers: usize) -> Option<SyntaxDiagnostic> {
+        let head = if buf.len() > crate::simd::MAX_TOTAL {
+            &buf[..crate::simd::MAX_TOTAL]
+        } else {
+            buf
+        };
+        finalize_diag(buf.len(), diag_response_core(head, max_headers))
+    }
+}
+
 #[cfg(test)]
 mod test_support {
     use super::*;
     pub(super) fn sec(buf: &[u8]) -> Result<SecureStatus, SecureError> { let mut out = Request::default(); parse_request_secure(buf, &mut out, &SecureConfig::default()) }
     pub(super) fn sec_err(buf: &[u8]) -> SecureError { sec(buf).unwrap_err() }
     pub(super) fn lcg(st: &mut u64) -> u64 { *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *st >> 33 }
+    pub(super) fn norm_err(r: Result<usize, Error>) -> Result<usize, Error> { match r { Err(Error::TooManyHeaders) => Err(Error::Invalid), x => x } }
+    pub(super) fn req_with_headers(prefix: &[u8], extra: usize, tail: &[u8]) -> Vec<u8> {
+        let mut b = prefix.to_vec();
+        for i in 0..extra { b.extend_from_slice(format!("X{i}: v\r\n").as_bytes()); }
+        b.extend_from_slice(tail);
+        b
+    }
+    pub(super) fn resp_with_headers(n: usize) -> Vec<u8> {
+        let mut b = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..n { b.extend_from_slice(format!("X-Resp-{i:02}: val-{i:02}\r\n").as_bytes()); }
+        b.extend_from_slice(b"\r\n");
+        b
+    }
+    pub(super) fn padded(prefix: &[u8], pad: usize, fill: u8, suffix: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(prefix.len() + pad + suffix.len());
+        b.extend_from_slice(prefix);
+        b.resize(b.len() + pad, fill);
+        b.extend_from_slice(suffix);
+        b
+    }
+    pub(super) fn assert_all_req_tiers(buf: &[u8], raw_cap: bool) -> (Result<usize, Error>, Request) {
+        let fix = |r| if raw_cap { r } else { norm_err(r) };
+        let mut s = Request::default();
+        let sr = fix(scalar_parse_request(buf, &mut s));
+        if !raw_cap {
+            let mut d = Request::default();
+            let dr = parse_request(buf, &mut d);
+            assert_eq!(dr, sr, "dispatch vs swar req len={}", buf.len());
+            if sr.is_ok() { assert_eq!(d, s); } else { assert_eq!(d.count, 0); }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if has_sse42() {
+                let mut o = Request::default();
+                let r = fix(unsafe { crate::simd::x86::parse_request_sse42(buf, &mut o) });
+                assert_eq!(r, sr, "sse42 vs swar req len={}", buf.len());
+                if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
+            }
+            if has_avx2() {
+                let mut o = Request::default();
+                let r = fix(unsafe { crate::simd::x86::parse_request_avx2(buf, &mut o) });
+                assert_eq!(r, sr, "avx2 vs swar req len={}", buf.len());
+                if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            let mut o = Request::default();
+            let r = fix(if buf.len() >= 32 && buf.len() < 64 {
+                unsafe { crate::simd::x86::parse_request_tight_small(buf, &mut o) }
+            } else {
+                unsafe { crate::simd::x86::parse_request_tight(buf, &mut o) }
+            });
+            assert_eq!(r, sr, "avx512 vs swar req len={}", buf.len());
+            if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut o = Request::default();
+            let r = fix(unsafe { crate::simd::swar::parse_request_neon(buf, &mut o) });
+            assert_eq!(r, sr, "neon vs swar req len={}", buf.len());
+            if sr.is_ok() { assert_eq!(o, s); } else { assert_eq!(o.count, 0); }
+        }
+        (sr, s)
+    }
+    pub(super) fn assert_all_resp_tiers(buf: &[u8]) -> (Result<usize, Error>, Response) {
+        let mut s = Response::default();
+        let sr = scalar_parse_response(buf, &mut s);
+        let mut d = Response::default();
+        let dr = parse_response(buf, &mut d);
+        assert_eq!(dr, sr, "dispatch vs swar resp len={}", buf.len());
+        if sr.is_ok() { assert_eq!(d, s); }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if has_sse42() {
+                let mut o = Response::default();
+                let r = unsafe { crate::simd::x86::parse_response_sse42(buf, &mut o) };
+                assert_eq!(r, sr, "sse42 vs swar resp len={}", buf.len());
+                if sr.is_ok() { assert_eq!(o, s); }
+            }
+            if has_avx2() {
+                let mut o = Response::default();
+                let r = unsafe { crate::simd::x86::parse_response_avx2(buf, &mut o) };
+                assert_eq!(r, sr, "avx2 vs swar resp len={}", buf.len());
+                if sr.is_ok() { assert_eq!(o, s); }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            let mut o = Response::default();
+            let r = if buf.len() >= 32 && buf.len() < 64 {
+                unsafe { crate::simd::x86::parse_response_tight_small(buf, &mut o) }
+            } else {
+                unsafe { crate::simd::x86::parse_response_tight(buf, &mut o) }
+            };
+            assert_eq!(r, sr, "avx512 vs swar resp len={}", buf.len());
+            if sr.is_ok() { assert_eq!(o, s); }
+        }
+        (sr, s)
+    }
+    pub(super) fn assert_all_resp_tiers_fused(buf: &[u8], cfg: &SecureConfig) {
+        let mut s_out = Response::default();
+        let mut s_fs = FramingState::new_response(cfg);
+        let s_res = scalar_parse_response_fused(buf, &mut s_out, &mut s_fs);
+        let s_fin = s_res.map(|n| (n, s_fs.crlf_ok(), s_fs.finish(buf, None, None, s_out.version, Some(s_out.code))));
+        let check = |label: &str, r: Result<usize, Error>, o: Response, fs: FramingState| {
+            let fin = r.map(|n| (n, fs.crlf_ok(), fs.finish(buf, None, None, o.version, Some(o.code))));
+            assert_eq!(fin, s_fin, "{label} vs scalar fused on len={}", buf.len());
+            assert_eq!(o, s_out);
+        };
+        let (mut d_out, mut d_fs) = (Response::default(), FramingState::new_response(cfg));
+        let d_res = parse_response_internal_fused(buf, &mut d_out, &mut d_fs);
+        check("dispatch", d_res, d_out, d_fs);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if has_sse42() {
+                let (mut o, mut fs) = (Response::default(), FramingState::new_response(cfg));
+                let r = unsafe { crate::simd::x86::parse_response_sse42_fused(buf, &mut o, &mut fs) };
+                check("sse42", r, o, fs);
+            }
+            if has_avx2() {
+                let (mut o, mut fs) = (Response::default(), FramingState::new_response(cfg));
+                let r = unsafe { crate::simd::x86::parse_response_avx2_fused(buf, &mut o, &mut fs) };
+                check("avx2", r, o, fs);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            let (mut o, mut fs) = (Response::default(), FramingState::new_response(cfg));
+            let r = if buf.len() >= 32 && buf.len() < 64 {
+                unsafe { crate::simd::x86::parse_response_tight_small_fused(buf, &mut o, &mut fs) }
+            } else {
+                unsafe { crate::simd::x86::parse_response_tight_fused(buf, &mut o, &mut fs) }
+            };
+            check("avx512", r, o, fs);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1060,18 +2582,10 @@ mod secure_and_tier_tests {
         // line still gives TooManyHeaders/TooLarge (covered
         // by cap_signal_comes_from_parser_not_recount).
         for first in [b" Fold: v\r\n".as_slice(), b"\tFold: v\r\n".as_slice(), b"\x00bad: v\r\n".as_slice()] {
-            let mut buf = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
-            for i in 0..47 { buf.extend_from_slice(format!("X{i}: v\r\n").as_bytes()); }
-            buf.extend_from_slice(first); buf.extend_from_slice(b"\r\n");
-            let mut out = Request::default();
-            assert_eq!(parse_request(&buf, &mut out), Err(Error::Invalid), "dispatched on {:?}", first);
-            assert_eq!(scalar_parse_request(&buf, &mut out), Err(Error::Invalid), "SWAR raw must be Invalid, not TooManyHeaders, on {:?}", first);
+            let mut tail = first.to_vec(); tail.extend_from_slice(b"\r\n");
+            let buf = test_support::req_with_headers(b"GET / HTTP/1.1\r\nHost: a\r\n", 47, &tail);
+            assert_eq!(test_support::assert_all_req_tiers(&buf, true).0, Err(Error::Invalid), "all tiers raw on {:?}", first);
             assert_eq!(sec_err(&buf), SecureError::Parse(ParseError::Invalid), "secure on {:?}", first);
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if has_avx2() { assert_eq!(unsafe { crate::simd::avx2::parse_request_avx2(&buf, &mut out) }, Err(Error::Invalid), "AVX2 on {:?}", first); }
-                if has_sse42() { assert_eq!(unsafe { crate::simd::sse42::parse_request_sse42(&buf, &mut out) }, Err(Error::Invalid), "SSE4.2 on {:?}", first); }
-            }
         }
     }
     #[test]
@@ -1145,114 +2659,36 @@ mod secure_and_tier_tests {
             }
         }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn all_tiers_agree_on_same_corpus() {
-        // Verdict parity across ALL paths: a tier that diverges
-        // in accept/reject is a bug, not a win. Compare
-        // dispatched (AVX512), AVX2, SSE4.2, and SWAR on the same
-        // corpus, mapping the internal TooManyHeaders signal to
-        // Invalid for comparison (the raw signal is covered
-        // separately for scalar; every tier must return it on a
-        // 49-header input). Tiers whose CPU feature is absent
-        // are skipped, never called (calling an AVX2 fn without
-        // AVX2 would be UB, which the pub(crate) + dispatch
-        // design prevents).
-        fn mapped(r: Result<usize, Error>) -> Result<usize, Error> { match r { Err(Error::TooManyHeaders) => Err(Error::Invalid), x => x } }
-        fn run_tier(buf: &[u8], tier: u8) -> (Result<usize, Error>, Request) {
-            let mut out = Request::default();
-            let r = match tier {
-                0 => parse_request(buf, &mut out),
-                1 => scalar_parse_request(buf, &mut out),
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                2 => unsafe { crate::simd::avx2::parse_request_avx2(buf, &mut out) },
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                3 => unsafe { crate::simd::sse42::parse_request_sse42(buf, &mut out) },
-                _ => unreachable!(),
-            };
-            (mapped(r), out)
-        }
-        let mut tiers: Vec<u8> = vec![0, 1];
-        if has_avx2() { tiers.push(2); }
-        if has_sse42() { tiers.push(3); }
-        let corpus: Vec<Vec<u8>> = vec![
-            b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCookie: name=wookie\r\n\r\n".to_vec(),
-            b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n".to_vec(),
-            b"GET / HTTP/1.1\r\nHost: a\r\n: x\r\n\r\n".to_vec(),
-            b"GET / HTTP/1.1\r\nHost: a\r\nBad Name: x\r\n\r\n".to_vec(),
-            b"GET / HTTP/1.1\r\nHost: a\r\nX: v\x00\r\n\r\n".to_vec(),
-            b"GET / HTTP/1.1\r\nHost: a\r\n Fold: v\r\n\r\n".to_vec(),
-            b"GET / HTTP/1.1\r\nHost: a\r\nX-no-colon\r\n\r\n".to_vec(),
-            b"GET /a\x00b HTTP/1.1\r\nHost: a\r\n\r\n".to_vec(),
-            b"DELEXY / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec(),
-            b"GET / HTTP/1.1\r\nHost: a\r\nX: v".to_vec(),
-            b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec(),
-            b"GET /coo".to_vec(),
+        let corpus: &[&[u8]] = &[
+            b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCookie: name=wookie\r\n\r\n",
+            b"GET / HTTP/1.0\r\nHost: example.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nBad Name: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: v\x00\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n Fold: v\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-no-colon\r\n\r\n",
+            b"GET /a\x00b HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"DELEXY / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: v",
+            b"GET / HTTP/1.1\r\nHost: a\r\n",
+            b"GET /coo",
         ];
-        type TierSig = (Result<usize, Error>, usize, Span, Span, u8, usize);
-        for buf in &corpus {
-            let mut first: Option<TierSig> = None;
-            for &t in &tiers {
-                let (r, out) = run_tier(buf, t);
-                let sig = (r, out.count, out.method, out.path, out.version, out.count);
-                if let Some(f) = first { assert_eq!(f, sig, "tier {} diverges on {:?}", t, buf); } else { first = Some(sig); }
-                if r.is_ok() {
-                    let (_, ref_out) = run_tier(buf, 0);
-                    for i in 0..out.count { assert_eq!(out.headers[i], ref_out.headers[i], "tier {} header {} diverges on {:?}", t, i, buf); }
-                }
-            }
-        }
-        // Cap: every tier returns the internal signal raw.
-        let mut buf49 = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec(); for i in 0..48 { buf49.extend_from_slice(format!("X{i}: v\r\n").as_bytes()); } buf49.extend_from_slice(b"\r\n");
-        for &t in &tiers {
-            if t == 0 { continue; }
-            let mut out = Request::default();
-            let r = match t {
-                1 => scalar_parse_request(&buf49, &mut out),
-                2 => unsafe { crate::simd::avx2::parse_request_avx2(&buf49, &mut out) },
-                3 => unsafe { crate::simd::sse42::parse_request_sse42(&buf49, &mut out) },
-                _ => unreachable!(),
-            };
-            assert_eq!(r, Err(Error::TooManyHeaders), "tier {} must signal cap raw", t);
-        }
+        for buf in corpus { let _ = test_support::assert_all_req_tiers(buf, false); }
+        let buf49 = test_support::req_with_headers(b"GET / HTTP/1.1\r\nHost: a\r\n", 48, b"\r\n");
+        assert_eq!(test_support::assert_all_req_tiers(&buf49, true).0, Err(Error::TooManyHeaders));
     }
     #[test]
-    fn tchar_range_matches_table_all_bytes() { for b in 0..=255u8 { assert_eq!(crate::is_tchar_range(b), crate::TOKEN_MAP[b as usize], "range vs table diverges on byte {}", b); } }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn tchar_range_matches_table_all_bytes() { for b in 0..=255u8 { assert_eq!(crate::is_tchar_range(b), crate::TOKEN_MAP[b as usize], "byte {b}"); } }
     #[test]
     fn single_byte_names_agree_on_all_tiers() {
-        // Every byte as a one-byte header name, on every tier:
-        // Ok exactly for tchar bytes, Invalid otherwise. The
-        // value is padded so the buffer reaches the block
-        // paths (64+ bytes) instead of the scalar fallback.
-        // A lone LF as the first header byte is a blank line
-        // that ends the headers with count 0, not a name, so
-        // it expects Ok with no headers on every tier.
-        let pad = vec![b'a'; 60];
         for b in 0..=255u8 {
             let mut buf = b"GET / HTTP/1.1\r\n".to_vec();
             buf.push(b);
-            buf.extend_from_slice(b": v");
-            buf.extend_from_slice(&pad);
-            buf.extend_from_slice(b"\r\n\r\n");
-            if b == b'\n' {
-                for tier in 0..=3u8 {
-                    if tier == 2 && !has_avx2() { continue; }
-                    if tier == 3 && !has_sse42() { continue; }
-                    let mut out = Request::default();
-                    let r = match tier { 0 => parse_request(&buf, &mut out), 1 => scalar_parse_request(&buf, &mut out), 2 => unsafe { crate::simd::avx2::parse_request_avx2(&buf, &mut out) }, 3 => unsafe { crate::simd::sse42::parse_request_sse42(&buf, &mut out) }, _ => unreachable!() };
-                    assert!(r.is_ok() && out.count == 0, "tier {} LF must end headers empty", tier);
-                }
-                continue;
-            }
-            let expect_ok = crate::is_tchar_range(b);
-            for tier in 0..=3u8 {
-                if tier == 2 && !has_avx2() { continue; }
-                if tier == 3 && !has_sse42() { continue; }
-                let mut out = Request::default();
-                let r = match tier { 0 => parse_request(&buf, &mut out), 1 => scalar_parse_request(&buf, &mut out), 2 => unsafe { crate::simd::avx2::parse_request_avx2(&buf, &mut out) }, 3 => unsafe { crate::simd::sse42::parse_request_sse42(&buf, &mut out) }, _ => unreachable!() };
-                assert_eq!(r.is_ok(), expect_ok, "tier {} byte {} (tchar {})", tier, b, expect_ok);
-            }
+            buf.extend_from_slice(&test_support::padded(b": v", 60, b'a', b"\r\n\r\n"));
+            let (r, out) = test_support::assert_all_req_tiers(&buf, false);
+            if b == b'\n' { assert!(r.is_ok() && out.count == 0); } else { assert_eq!(r.is_ok(), crate::is_tchar_range(b), "byte {b}"); }
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -1271,7 +2707,7 @@ mod secure_and_tier_tests {
         ];
         for buf in &corpus {
             let mut a = Request::default(); let ra = scalar_parse_request(buf, &mut a);
-            let mut b = Request::default(); let rb = unsafe { crate::simd::neon::parse_request_neon(buf, &mut b) };
+            let mut b = Request::default(); let rb = unsafe { crate::simd::swar::parse_request_neon(buf, &mut b) };
             assert_eq!(ra, rb, "NEON vs SWAR on {:?}", buf);
             if ra.is_ok() { assert_eq!(a.count, b.count); for i in 0..a.count { assert_eq!(a.headers[i], b.headers[i]); } }
         }
@@ -1312,11 +2748,11 @@ mod secure_and_tier_tests {
             for (tname, t) in tiers {
                 let mut out = Request::default();
                 for _ in 0..10_000 {
-                    let _ = match t { 0 => parse_request(buf, &mut out), 1 => scalar_parse_request(buf, &mut out), 2 => unsafe { crate::simd::avx2::parse_request_avx2(buf, &mut out) }, 3 => unsafe { crate::simd::sse42::parse_request_sse42(buf, &mut out) }, _ => unreachable!() };
+                    let _ = match t { 0 => parse_request(buf, &mut out), 1 => scalar_parse_request(buf, &mut out), 2 => unsafe { crate::simd::x86::parse_request_avx2(buf, &mut out) }, 3 => unsafe { crate::simd::x86::parse_request_sse42(buf, &mut out) }, _ => unreachable!() };
                 }
                 let mut sum = 0usize; let s = Instant::now();
                 for _ in 0..iters {
-                    let n = match t { 0 => parse_request(buf, &mut out), 1 => scalar_parse_request(buf, &mut out), 2 => unsafe { crate::simd::avx2::parse_request_avx2(buf, &mut out) }, 3 => unsafe { crate::simd::sse42::parse_request_sse42(buf, &mut out) }, _ => unreachable!() };
+                    let n = match t { 0 => parse_request(buf, &mut out), 1 => scalar_parse_request(buf, &mut out), 2 => unsafe { crate::simd::x86::parse_request_avx2(buf, &mut out) }, 3 => unsafe { crate::simd::x86::parse_request_sse42(buf, &mut out) }, _ => unreachable!() };
                     sum += match n { Ok(n) => n + out.count, _ => 0 };
                 }
                 eprintln!("PATHBENCH {} {} {:.1}ns sum={}", name, tname, s.elapsed().as_secs_f64() / iters as f64 * 1e9, sum);
@@ -1669,53 +3105,19 @@ mod resume_tests {
 #[cfg(test)]
 mod truncated_input_tests {
     use super::*;
-    fn run_tier(buf: &[u8], tier: u8) -> (Result<usize, Error>, usize) {
-        let mut out = Request::default();
-        let r = match tier {
-            0 => parse_request(buf, &mut out),
-            1 => scalar_parse_request(buf, &mut out),
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            2 => unsafe { crate::simd::avx2::parse_request_avx2(buf, &mut out) },
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            3 => unsafe { crate::simd::sse42::parse_request_sse42(buf, &mut out) },
-            _ => unreachable!(),
-        };
-        (r, out.count)
-    }
-    fn all_tiers(buf: &[u8]) -> Vec<(Result<usize, Error>, usize)> {
-        let mut tiers = vec![0u8, 1];
-        if has_avx2() { tiers.push(2); }
-        if has_sse42() { tiers.push(3); }
-        tiers.iter().map(|&t| run_tier(buf, t)).collect()
-    }
     #[test]
     fn truncated_partial_names_agree() {
-        // A colon-less partial name is Invalid when any byte
-        // seen so far is not tchar, on every tier: the
-        // range-based tiers used to report Incomplete here
-        // (their token check ran only after a colon), while
-        // the mask tiers reported Invalid.
         let pad = b"GET / HTTP/1.1\r\nHost: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
         for (tail, want) in [(b"X(".as_slice(), Err(Error::Invalid)), (b"X\xff".as_slice(), Err(Error::Invalid)), (b"X;Y".as_slice(), Err(Error::Invalid)), (b"X@Y".as_slice(), Err(Error::Invalid)), (b"X{Y".as_slice(), Err(Error::Invalid)), (b"X".as_slice(), Err(Error::Incomplete)), (b"X: v\x01".as_slice(), Err(Error::Invalid)), (b"X: v".as_slice(), Err(Error::Incomplete))] {
             let mut buf = pad.to_vec(); buf.extend_from_slice(tail);
-            let got = all_tiers(&buf);
-            for (i, g) in got.iter().enumerate() {
-                assert_eq!(g.0, want, "tail {:?} tier {}", tail, i);
-                assert_eq!(g.1, 0, "tail {:?} tier {}", tail, i);
-            }
-            assert!(got.windows(2).all(|w| w[0] == w[1]), "tail {:?} tiers diverge: {:?}", tail, got);
+            let (r, out) = test_support::assert_all_req_tiers(&buf, false);
+            assert_eq!((r, out.count), (want, 0), "tail {:?}", tail);
         }
     }
     #[test]
     fn all_truncations_agree() {
-        let mut full = b"GET / HTTP/1.1\r\nHost: ".to_vec();
-        full.extend_from_slice(&[b'a'; 40]);
-        full.extend_from_slice(b"\r\nX(Y: v\r\nZ: w\x01\r\n\r\n");
-        for len in 0..=full.len() {
-            let buf = &full[..len];
-            let got = all_tiers(buf);
-            assert!(got.windows(2).all(|w| w[0] == w[1]), "len {} tiers diverge: {:?}", len, got);
-        }
+        let full = test_support::padded(b"GET / HTTP/1.1\r\nHost: ", 40, b'a', b"\r\nX(Y: v\r\nZ: w\x01\r\n\r\n");
+        for len in 0..=full.len() { let _ = test_support::assert_all_req_tiers(&full[..len], false); }
         let mut out = Request::default();
         assert_eq!(parse_request(&full, &mut out), Err(Error::Invalid));
     }
@@ -1742,30 +3144,11 @@ mod truncated_input_tests {
 #[cfg(test)]
 mod byte_pair_parity_tests {
     use super::*;
-    fn norm(r: Result<usize, Error>) -> Result<usize, Error> { match r { Err(Error::TooManyHeaders) => Err(Error::Invalid), x => x } }
-    #[derive(Debug, PartialEq, Eq)]
-    struct Snap { r: Result<usize, Error>, count: usize, hs: Vec<(u32, u32, u32, u32)> }
-    fn snap(r: Result<usize, Error>, o: &Request) -> Snap { let r = norm(r); if r.is_ok() { Snap { r, count: o.count, hs: o.headers[..o.count].iter().map(|h| (h.name.off, h.name.len, h.value.off, h.value.len)).collect() } } else { Snap { r, count: 0, hs: vec![] } } }
-    fn tiers(buf: &[u8]) -> Vec<(&'static str, Snap)> {
-        let mut v = Vec::new();
-        let mut o = Request::default(); let r = scalar_parse_request(buf, &mut o); v.push(("swar", snap(r, &o)));
-        #[cfg(target_arch = "x86_64")]
-        {
-            if has_sse42() { let mut o = Request::default(); let r = unsafe { crate::simd::sse42::parse_request_sse42(buf, &mut o) }; v.push(("sse2", snap(r, &o))); }
-            if has_avx2() { let mut o = Request::default(); let r = unsafe { crate::simd::avx2::parse_request_avx2(buf, &mut o) }; v.push(("avx2", snap(r, &o))); }
-            if has_avx512() { let mut o = Request::default(); let r = if buf.len() >= 32 && buf.len() < 64 { unsafe { crate::simd::avx512::parse_request_tight_small(buf, &mut o) } } else { unsafe { crate::simd::avx512::parse_request_tight(buf, &mut o) } }; v.push(("avx512", snap(r, &o))); }
-        }
-        #[cfg(target_arch = "aarch64")]
-        { let mut o = Request::default(); let r = parse_request(buf, &mut o); v.push(("neon-public", snap(r, &o))); }
-        v
-    }
-    fn agree(buf: &[u8]) -> bool { let t = tiers(buf); t.iter().all(|(_, s)| *s == t[0].1) }
-    // SWAR against the dispatched (exact-mask) entry, full output:
-    // the cheapest pair that still covers the SWAR scan end to end.
+    fn agree(buf: &[u8]) -> bool { let _ = test_support::assert_all_req_tiers(buf, false); true }
     fn agree_span(buf: &[u8]) -> bool {
-        let mut a = Request::default(); let ra = scalar_parse_request(buf, &mut a);
-        let mut b = Request::default(); let rb = parse_request(buf, &mut b);
-        snap(ra, &a) == snap(rb, &b)
+        let (mut a, mut b) = (Request::default(), Request::default());
+        let (ra, rb) = (test_support::norm_err(scalar_parse_request(buf, &mut a)), parse_request(buf, &mut b));
+        ra == rb && (ra.is_err() || (a.count == b.count && a.headers_slice() == b.headers_slice()))
     }
     // Every (x, y) byte pair at every chunk offset in a header
     // value. SWAR masks are per-lane, so a two-byte interaction
@@ -1815,16 +3198,16 @@ mod byte_pair_parity_tests {
             let mut buf = b"GET / HTTP/1.1\r\nHost: a\r\nX: a\t".to_vec(); buf.push(c); buf.extend_from_slice(b"b\r\n\r\n");
             assert!(agree(&buf), "tiers diverge on TAB+{:#04x}", c);
             let mut o = Request::default();
-            assert_eq!(norm(parse_request(&buf, &mut o)), Err(Error::Invalid), "TAB+{:#04x} must be Invalid", c);
+            assert_eq!(test_support::norm_err(parse_request(&buf, &mut o)), Err(Error::Invalid), "TAB+{:#04x} must be Invalid", c);
             let mut o = Request::default(); let mut cur = ParseCursor::default();
-            assert_eq!(norm(parse_request_resume(&buf, &mut o, &mut cur)), Err(Error::Invalid), "resume TAB+{:#04x} must be Invalid", c);
+            assert_eq!(test_support::norm_err(parse_request_resume(&buf, &mut o, &mut cur)), Err(Error::Invalid), "resume TAB+{:#04x} must be Invalid", c);
         }
         for off in 0..16usize {
             let mut val = vec![b'a'; 200]; val[136 + off] = 9; val[136 + off + 1] = 0x08;
             let mut buf = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec(); buf.extend_from_slice(&val); buf.extend_from_slice(b"\r\n\r\n");
             assert!(agree(&buf), "tiers diverge on u128-zone TAB+0x08 at offset {}", off);
             let mut o = Request::default();
-            assert_eq!(norm(parse_request(&buf, &mut o)), Err(Error::Invalid), "u128-zone TAB+0x08 at offset {} must be Invalid", off);
+            assert_eq!(test_support::norm_err(parse_request(&buf, &mut o)), Err(Error::Invalid), "u128-zone TAB+0x08 at offset {} must be Invalid", off);
         }
         let buf = b"GET / HTTP/1.1\r\nHost: a\r\nX: a\t\x08b\r\n\r\n";
         let mut o = Request::default();
@@ -1962,11 +3345,7 @@ mod span_response_tests {
         diff_with_strict(&buf);
 
         // 49 headers exceeds default cap of 48 -> Invalid.
-        let mut buf49 = b"HTTP/1.1 200 OK\r\n".to_vec();
-        for i in 0..49 {
-            buf49.extend_from_slice(format!("X-Resp-{:02}: val-{:02}\r\n", i, i).as_bytes());
-        }
-        buf49.extend_from_slice(b"\r\n");
+        let buf49 = test_support::resp_with_headers(49);
         let mut out = Response::default();
         assert_eq!(parse_response(&buf49, &mut out), Err(Error::Invalid));
         assert_eq!(out.count, 0);
@@ -1983,40 +3362,9 @@ mod span_response_tests {
     #[test]
     fn response_tiers_agree_directly() {
         let mut big = b"HTTP/1.1 200 OK\r\nServer: nginx/1.25\r\nContent-Type: application/json; charset=utf-8\r\n".to_vec();
-        for i in 0..12 {
-            big.extend_from_slice(format!("Set-Cookie: c{}={}\r\n", i, "0123456789abcdef".repeat(4)).as_bytes());
-        }
+        for i in 0..12 { big.extend_from_slice(format!("Set-Cookie: c{i}={}\r\n", "0123456789abcdef".repeat(4)).as_bytes()); }
         big.extend_from_slice(b"\r\n");
-        let mut s = Response::default();
-        let sn = scalar_parse_response(&big, &mut s).unwrap();
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if has_avx2() {
-                let mut o = Response::default();
-                let n = unsafe { crate::simd::avx2::parse_response_avx2(&big, &mut o) }.unwrap();
-                assert_eq!(n, sn);
-                assert_eq!(o.code, s.code);
-                assert_eq!(o.version, s.version);
-                assert_eq!(o.reason, s.reason);
-                assert_eq!(o.count, s.count);
-                for i in 0..s.count { assert_eq!(o.headers[i], s.headers[i]); }
-            }
-            if has_sse42() {
-                let mut o = Response::default();
-                let n = unsafe { crate::simd::sse42::parse_response_sse42(&big, &mut o) }.unwrap();
-                assert_eq!(n, sn);
-                assert_eq!(o.count, s.count);
-                for i in 0..s.count { assert_eq!(o.headers[i], s.headers[i]); }
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        if has_avx512() {
-            let mut o = Response::default();
-            let n = unsafe { crate::simd::avx512::parse_response_tight(&big, &mut o) }.unwrap();
-            assert_eq!(n, sn);
-            assert_eq!(o.count, s.count);
-            for i in 0..s.count { assert_eq!(o.headers[i], s.headers[i]); }
-        }
+        assert!(test_support::assert_all_resp_tiers(&big).0.is_ok());
     }
 
     #[test]
@@ -2230,46 +3578,7 @@ mod span_response_tests {
             b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Trunc: abcdefghijklmnopqrstuvwxyz",
         ];
 
-        for buf in req_cases {
-            let mut s = Request::default();
-            let sr = scalar_parse_request(buf, &mut s);
-            let mut d = Request::default();
-            let dr = parse_request(buf, &mut d);
-            assert_eq!(dr, sr, "dispatch vs swar req on len={}", buf.len());
-            if sr.is_ok() {
-                assert_eq!(d.method, s.method);
-                assert_eq!(d.path, s.path);
-                assert_eq!(d.version, s.version);
-                assert_eq!(d.count, s.count);
-                assert_eq!(d.headers_slice(), s.headers_slice());
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if has_sse42() {
-                    let mut o = Request::default();
-                    let r = unsafe { crate::simd::sse42::parse_request_sse42(buf, &mut o) };
-                    assert_eq!(r, sr, "sse42 vs swar req on len={}", buf.len());
-                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
-                }
-                if has_avx2() {
-                    let mut o = Request::default();
-                    let r = unsafe { crate::simd::avx2::parse_request_avx2(buf, &mut o) };
-                    assert_eq!(r, sr, "avx2 vs swar req on len={}", buf.len());
-                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            if has_avx512() {
-                let mut o = Request::default();
-                let r = if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { crate::simd::avx512::parse_request_tight_small(buf, &mut o) }
-                } else {
-                    unsafe { crate::simd::avx512::parse_request_tight(buf, &mut o) }
-                };
-                assert_eq!(r, sr, "avx512 vs swar req on len={}", buf.len());
-                if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
-            }
-        }
+        for buf in req_cases { let _ = test_support::assert_all_req_tiers(buf, false); }
 
         let mut long_resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Data: ".to_vec();
         long_resp.extend(core::iter::repeat_n(b'z', 200));
@@ -2288,55 +3597,12 @@ mod span_response_tests {
             &long_resp,
         ];
 
-        for buf in resp_cases {
-            let mut s = Response::default();
-            let sr = scalar_parse_response(buf, &mut s);
-            let mut d = Response::default();
-            let dr = parse_response(buf, &mut d);
-            assert_eq!(dr, sr, "dispatch vs swar resp on {:?}", buf);
-            if sr.is_ok() {
-                assert_eq!(d.version, s.version);
-                assert_eq!(d.code, s.code);
-                assert_eq!(d.reason, s.reason);
-                assert_eq!(d.count, s.count);
-                assert_eq!(d.headers_slice(), s.headers_slice());
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if has_sse42() {
-                    let mut o = Response::default();
-                    let r = unsafe { crate::simd::sse42::parse_response_sse42(buf, &mut o) };
-                    assert_eq!(r, sr, "sse42 vs swar resp on {:?}", buf);
-                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
-                }
-                if has_avx2() {
-                    let mut o = Response::default();
-                    let r = unsafe { crate::simd::avx2::parse_response_avx2(buf, &mut o) };
-                    assert_eq!(r, sr, "avx2 vs swar resp on {:?}", buf);
-                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            if has_avx512() {
-                let mut o = Response::default();
-                let r = if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { crate::simd::avx512::parse_response_tight_small(buf, &mut o) }
-                } else {
-                    unsafe { crate::simd::avx512::parse_response_tight(buf, &mut o) }
-                };
-                assert_eq!(r, sr, "avx512 vs swar resp on {:?}", buf);
-                if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
-            }
-        }
+        for buf in resp_cases { let _ = test_support::assert_all_resp_tiers(buf); }
     }
 
     #[test]
     fn validate_response_headers_delegates_cap_to_config_max_headers() {
-        let mut buf = b"HTTP/1.1 200 OK\r\n".to_vec();
-        for i in 0..65 {
-            buf.extend_from_slice(format!("X-H-{i}: v{i}\r\n").as_bytes());
-        }
-        buf.extend_from_slice(b"\r\n");
+        let buf = test_support::resp_with_headers(65);
 
         let mut resp = ResponseN::<128>::default();
         parse_response(&buf, &mut resp).unwrap();
@@ -2513,11 +3779,7 @@ mod span_response_tests {
         }
 
         // 6. TooManyHeaders (past N) and config.max_headers both map to SecureError::TooLarge.
-        let mut hdrs_50 = b"HTTP/1.1 200 OK\r\n".to_vec();
-        for i in 0..50 {
-            hdrs_50.extend_from_slice(format!("X-H-{i}: v{i}\r\n").as_bytes());
-        }
-        hdrs_50.extend_from_slice(b"\r\n");
+        let hdrs_50 = test_support::resp_with_headers(50);
         assert_eq!(parse_response_secure(&hdrs_50, &mut r, &cfg).unwrap_err(), SecureError::TooLarge);
         // ResponseN<64> with parse_response_secure_default allows 50 headers; explicit max_headers=10 rejects.
         let mut r64 = ResponseN::<64>::default();
@@ -2567,52 +3829,7 @@ mod span_response_tests {
         ];
 
         let cfg = SecureConfig::default();
-        for buf in cases {
-            let mut s_out = Response::default();
-            let mut s_fs = FramingState::new_response(&cfg);
-            let s_res = scalar_parse_response_fused(buf, &mut s_out, &mut s_fs);
-            let s_fin = s_res.map(|n| (n, s_fs.crlf_ok(), s_fs.finish(buf, None, None, s_out.version, Some(s_out.code))));
-
-            let mut d_out = Response::default();
-            let mut d_fs = FramingState::new_response(&cfg);
-            let d_res = parse_response_internal_fused(buf, &mut d_out, &mut d_fs);
-            let d_fin = d_res.map(|n| (n, d_fs.crlf_ok(), d_fs.finish(buf, None, None, d_out.version, Some(d_out.code))));
-            assert_eq!(d_fin, s_fin, "dispatch vs scalar fused on len={}", buf.len());
-            assert_eq!(d_out, s_out);
-
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if has_sse42() {
-                    let mut o = Response::default();
-                    let mut fs = FramingState::new_response(&cfg);
-                    let r = unsafe { crate::simd::sse42::parse_response_sse42_fused(buf, &mut o, &mut fs) };
-                    let fin = r.map(|n| (n, fs.crlf_ok(), fs.finish(buf, None, None, o.version, Some(o.code))));
-                    assert_eq!(fin, s_fin, "sse42 vs scalar fused on len={}", buf.len());
-                    assert_eq!(o, s_out);
-                }
-                if has_avx2() {
-                    let mut o = Response::default();
-                    let mut fs = FramingState::new_response(&cfg);
-                    let r = unsafe { crate::simd::avx2::parse_response_avx2_fused(buf, &mut o, &mut fs) };
-                    let fin = r.map(|n| (n, fs.crlf_ok(), fs.finish(buf, None, None, o.version, Some(o.code))));
-                    assert_eq!(fin, s_fin, "avx2 vs scalar fused on len={}", buf.len());
-                    assert_eq!(o, s_out);
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            if has_avx512() {
-                let mut o = Response::default();
-                let mut fs = FramingState::new_response(&cfg);
-                let r = if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { crate::simd::avx512::parse_response_tight_small_fused(buf, &mut o, &mut fs) }
-                } else {
-                    unsafe { crate::simd::avx512::parse_response_tight_fused(buf, &mut o, &mut fs) }
-                };
-                let fin = r.map(|n| (n, fs.crlf_ok(), fs.finish(buf, None, None, o.version, Some(o.code))));
-                assert_eq!(fin, s_fin, "avx512 vs scalar fused on len={}", buf.len());
-                assert_eq!(o, s_out);
-            }
-        }
+        for buf in cases { test_support::assert_all_resp_tiers_fused(buf, &cfg); }
     }
 }
 
@@ -3309,20 +4526,30 @@ mod wave_b2_h3_tests {
             assert_eq!(fused_res, expected);
             assert_eq!(n, val_us_req.len());
 
-            // Verify AVX2 has_underscore bit (bit 61) is 0 when underscores are only in values.
+            // Verify AVX2 has_underscore bit (bit 61) is 0 when underscores are only in values,
+            // and verify SSE4.2 fused request entry matches preparsed validation.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if has_avx2() {
-                let mut hdrs = [Header::default(); 16];
-                let r = unsafe {
-                    crate::simd::avx2::avx2_parse_headers_into::<true>(
-                        val_us_req,
-                        16,
-                        hdrs.as_mut_ptr(),
-                        hdrs.len(),
-                    )
-                };
-                assert!(r < u64::MAX - 2);
-                assert_eq!((r >> 61) & 1, 0, "value underscores must not set has_underscore");
+            {
+                if has_sse42() {
+                    let mut s_out = Request::default();
+                    let mut s_fs = FramingState::new(&cfg);
+                    let sn = unsafe { crate::simd::x86::parse_request_sse42_fused(val_us_req, &mut s_out, &mut s_fs) }.unwrap();
+                    assert_eq!(sn, val_us_req.len());
+                    assert_eq!(s_fs.finish(val_us_req, Some(s_out.method), Some(s_out.path), s_out.version, None), expected);
+                }
+                if has_avx2() {
+                    let mut hdrs = [Header::default(); 16];
+                    let r = unsafe {
+                        crate::simd::x86::avx2_parse_headers_into::<true>(
+                            val_us_req,
+                            16,
+                            hdrs.as_mut_ptr(),
+                            hdrs.len(),
+                        )
+                    };
+                    assert!(r < u64::MAX - 2);
+                    assert_eq!((r >> 61) & 1, 0, "value underscores must not set has_underscore");
+                }
             }
 
             // 2. Underscores in header names at offsets spanning 32B and 64B block boundaries.
@@ -3395,7 +4622,7 @@ mod wave_b2_h3_tests {
                 if has_avx2() {
                     let mut hdrs = [Header::default(); 8];
                     let r = unsafe {
-                        crate::simd::avx2::avx2_parse_headers_into::<true>(
+                        crate::simd::x86::avx2_parse_headers_into::<true>(
                             &req,
                             16,
                             hdrs.as_mut_ptr(),
@@ -3467,27 +4694,7 @@ mod wave_b2_h3_tests {
         cases.push(b"GET /0123456789abcde".to_vec()); // exact 16B truncated
         cases.push(b"GET ".to_vec()); // empty path truncated
 
-        for buf in &cases {
-            let mut s_out = Request::default();
-            let s_res = scalar_parse_request(buf, &mut s_out);
-
-            let mut d_out = Request::default();
-            let d_res = parse_request(buf, &mut d_out);
-            assert_eq!(d_res, s_res, "dispatch vs scalar on len={}", buf.len());
-            assert_eq!(d_out, s_out);
-
-            #[cfg(target_arch = "x86_64")]
-            if has_avx512() {
-                let mut o = Request::default();
-                let r = if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { crate::simd::avx512::parse_request_tight_small(buf, &mut o) }
-                } else {
-                    unsafe { crate::simd::avx512::parse_request_tight(buf, &mut o) }
-                };
-                assert_eq!(r, s_res, "avx512 vs scalar on len={}", buf.len());
-                assert_eq!(o, s_out);
-            }
-        }
+        for buf in &cases { let _ = test_support::assert_all_req_tiers(buf, false); }
     }
 
     #[test]
@@ -3555,7 +4762,7 @@ mod wave_b2_h3_tests {
         {
             if has_avx2() {
                 assert_ne!(
-                    crate::simd::runtime::feature_bits() & crate::simd::runtime::FEAT_AVX2,
+                    crate::simd::feature_bits() & crate::simd::FEAT_AVX2,
                     0,
                     "feature_bits() must detect runtime AVX2 for dispatch-floor upgrade",
                 );
