@@ -1,8 +1,11 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Frame};
-use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
+use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Frame, Step};
+use marbhttp_body_secure::{
+    decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder,
+};
+use marbhttp_header_secure::SecureConfig;
 
 const WARMUP: Duration = Duration::from_millis(30);
 const ROUND_DUR: Duration = Duration::from_millis(60);
@@ -114,6 +117,74 @@ fn build_http_payloads() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+fn build_response_payloads() -> Vec<(&'static str, Vec<u8>)> {
+    let tiny: &[u8] = b"HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n";
+    let small: &[u8] = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Date: Tue, 22 Dec 2026 16:00:00 GMT\r\n",
+        "Content-Type: application/json; charset=utf-8\r\n",
+        "Content-Length: 128\r\n",
+        "Connection: keep-alive\r\n",
+        "X-Request-Id: req-0192837465\r\n",
+        "\r\n",
+    )
+    .as_bytes();
+    let med: &[u8] = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Date: Tue, 22 Dec 2026 16:00:00 GMT\r\n",
+        "Server: marbhttp/0.1\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Connection: keep-alive\r\n",
+        "Cache-Control: public, max-age=3600, stale-while-revalidate=60\r\n",
+        "ETag: \"v1-abcdef0123456789\"\r\n",
+        "Vary: Accept-Encoding, Accept-Language\r\n",
+        "Strict-Transport-Security: max-age=63072000; includeSubDomains; preload\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "X-Frame-Options: DENY\r\n",
+        "X-Request-Id: 9f8e7d6c5b4a3210\r\n",
+        "\r\n",
+    )
+    .as_bytes();
+
+    let mut large = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Date: Tue, 22 Dec 2026 16:00:00 GMT\r\n",
+        "Server: marbhttp/0.1\r\n",
+        "Content-Type: application/json; charset=utf-8\r\n",
+        "Content-Length: 4096\r\n",
+        "Connection: keep-alive\r\n",
+    )
+    .as_bytes()
+    .to_vec();
+    for i in 0..30 {
+        large.extend_from_slice(
+            format!(
+                "X-Response-Header-{:02}: value-{:02}-padding-padding-padding-padding\r\n",
+                i, i
+            )
+            .as_bytes(),
+        );
+    }
+    large.extend_from_slice(
+        b"Set-Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789; Path=/; HttpOnly; Secure\r\n\r\n",
+    );
+
+    vec![
+        ("resp-tiny", tiny.to_vec()),
+        ("resp-small", small.to_vec()),
+        ("resp-med", med.to_vec()),
+        ("resp-large", large),
+    ]
+}
+
+const SAMPLE_TRAILERS: &[u8] = concat!(
+    "X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\n",
+    "X-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\n",
+    "Server-Timing: db;dur=53, app;dur=47.2\r\n",
+)
+.as_bytes();
+
 fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) {
     let mut v = Vec::new();
     let mut body = 0usize;
@@ -130,6 +201,15 @@ fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) {
         v.extend_from_slice(b"\r\n");
     }
     v.extend_from_slice(b"0\r\n\r\n");
+    (v, body)
+}
+
+fn build_chunked_payload_with_trailers(nchunks: usize, size: usize, trailers: &[u8]) -> (Vec<u8>, usize) {
+    let (mut v, body) = build_chunked_payload(nchunks, size);
+    // Replace terminating "0\r\n\r\n" with "0\r\n<trailers>\r\n".
+    v.truncate(v.len() - 2);
+    v.extend_from_slice(trailers);
+    v.extend_from_slice(b"\r\n");
     (v, body)
 }
 
@@ -210,7 +290,130 @@ fn parse_ntex_httparse(buf: &[u8]) -> usize {
     pos + count
 }
 
+// --- Response head parser entry points ---
+
+#[inline]
+fn parse_marb_response(buf: &[u8], out: &mut marbhttp_header::span::Response) -> usize {
+    match marbhttp_header::span::parse_response(buf, out) {
+        Ok(n) => n + out.count,
+        Err(_) => 0,
+    }
+}
+
+#[inline]
+fn parse_marb_response_secure(
+    buf: &[u8],
+    out: &mut marbhttp_header::span::Response,
+    cfg: &SecureConfig,
+) -> usize {
+    match marbhttp_header::span::parse_response(buf, out) {
+        Ok(n) => match marbhttp_header::span::validate_response_headers(
+            buf,
+            &out.headers,
+            out.count,
+            cfg,
+            out.version,
+            Some(out.code),
+        ) {
+            Ok(meta) => {
+                black_box(meta);
+                n + out.count
+            }
+            Err(_) => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+#[inline]
+fn parse_httparse_response(buf: &[u8]) -> usize {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut headers);
+    match resp.parse(buf) {
+        Ok(httparse::Status::Complete(n)) => n + resp.headers.len(),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn parse_ntex_response(buf: &[u8]) -> usize {
+    let mut resp = ntex_httparse::Response::default();
+    let mut pos = match resp.parse(buf) {
+        Ok(ntex_httparse::Status::Complete(n)) => n,
+        _ => return 0,
+    };
+    let mut headers = [ntex_httparse::Header::default(); 64];
+    let mut count = 0usize;
+    loop {
+        let mut hdr = ntex_httparse::Header::default();
+        match hdr.parse(&buf[pos..]) {
+            Ok(ntex_httparse::Status::Complete(ntex_httparse::HeaderParsed::Header(n))) => {
+                if count < headers.len() {
+                    headers[count] = hdr;
+                    count += 1;
+                }
+                pos += n;
+            }
+            Ok(ntex_httparse::Status::Complete(ntex_httparse::HeaderParsed::Eof(n))) => {
+                pos += n;
+                break;
+            }
+            _ => return 0,
+        }
+    }
+    black_box(&headers[..count]);
+    pos + count
+}
+
 // --- Chunked body decoder entry points ---
+
+#[inline]
+fn decode_marb_secure_pull(buf: &[u8], sc: SecureBodyConfig) -> usize {
+    let mut d = SecureChunkedDecoder::new(sc);
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    loop {
+        match d.step(&buf[pos..]).unwrap() {
+            Step::Data { data, consumed } => {
+                pos += consumed;
+                total += black_box(data).len();
+            }
+            Step::End { trailers, consumed } => {
+                pos += consumed;
+                black_box(trailers);
+                debug_assert_eq!(pos, buf.len());
+                return total;
+            }
+            Step::Incomplete { .. } => return 0,
+        }
+    }
+}
+
+#[inline]
+fn decode_marb_pull_with_validate_trailers(
+    buf: &[u8],
+    fc: BodyConfig,
+    sc: &SecureBodyConfig,
+) -> usize {
+    let mut d = ChunkedDecoder::new(fc);
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    loop {
+        match d.step(&buf[pos..]).unwrap() {
+            Step::Data { data, consumed } => {
+                pos += consumed;
+                total += black_box(data).len();
+            }
+            Step::End { trailers, consumed } => {
+                pos += consumed;
+                validate_trailers(trailers, sc).unwrap();
+                debug_assert_eq!(pos, buf.len());
+                return total;
+            }
+            Step::Incomplete { .. } => return 0,
+        }
+    }
+}
 
 #[inline]
 fn decode_httparse_chunked(buf: &[u8]) -> usize {
@@ -236,6 +439,42 @@ fn decode_httparse_chunked(buf: &[u8]) -> usize {
                 pos += size + 2;
             }
             _ => return 0,
+        }
+    }
+}
+
+#[inline]
+fn decode_httparse_chunked_trailers(buf: &[u8]) -> (usize, usize) {
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    loop {
+        match httparse::parse_chunk_size(&buf[pos..]) {
+            Ok(httparse::Status::Complete((consumed, size))) => {
+                pos += consumed;
+                let size = size as usize;
+                if size == 0 {
+                    let mut trailers = [httparse::EMPTY_HEADER; 16];
+                    return match httparse::parse_headers(&buf[pos..], &mut trailers) {
+                        Ok(httparse::Status::Complete((t_consumed, parsed))) => {
+                            pos += t_consumed;
+                            black_box(parsed);
+                            if pos == buf.len() {
+                                (total, parsed.len())
+                            } else {
+                                (0, 0)
+                            }
+                        }
+                        _ => (0, 0),
+                    };
+                }
+                if pos + size + 2 > buf.len() {
+                    return (0, 0);
+                }
+                let chunk = &buf[pos..pos + size];
+                total += black_box(chunk).len();
+                pos += size + 2;
+            }
+            _ => return (0, 0),
         }
     }
 }
@@ -267,6 +506,57 @@ fn decode_ntex_chunked(buf: &[u8]) -> usize {
     }
 }
 
+#[inline]
+fn decode_ntex_chunked_trailers(buf: &[u8]) -> (usize, usize) {
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    loop {
+        match ntex_httparse::parse_chunk_size(&buf[pos..]) {
+            Ok(ntex_httparse::Status::Complete((consumed, size))) => {
+                pos += consumed;
+                let size = size as usize;
+                if size == 0 {
+                    let mut trailers = [ntex_httparse::Header::default(); 16];
+                    let mut count = 0usize;
+                    loop {
+                        let mut hdr = ntex_httparse::Header::default();
+                        match hdr.parse(&buf[pos..]) {
+                            Ok(ntex_httparse::Status::Complete(
+                                ntex_httparse::HeaderParsed::Header(n),
+                            )) => {
+                                if count < trailers.len() {
+                                    trailers[count] = hdr;
+                                    count += 1;
+                                }
+                                pos += n;
+                            }
+                            Ok(ntex_httparse::Status::Complete(
+                                ntex_httparse::HeaderParsed::Eof(n),
+                            )) => {
+                                pos += n;
+                                black_box(&trailers[..count]);
+                                return if pos == buf.len() {
+                                    (total, count)
+                                } else {
+                                    (0, 0)
+                                };
+                            }
+                            _ => return (0, 0),
+                        }
+                    }
+                }
+                if pos + size + 2 > buf.len() {
+                    return (0, 0);
+                }
+                let chunk = &buf[pos..pos + size];
+                total += black_box(chunk).len();
+                pos += size + 2;
+            }
+            _ => return (0, 0),
+        }
+    }
+}
+
 fn print_table(title: &str, results: &[BenchResult], baseline_ns: f64, baseline_label: &str) {
     println!("\n### {}", title);
     println!(
@@ -293,8 +583,11 @@ fn print_table(title: &str, results: &[BenchResult], baseline_ns: f64, baseline_
 
 fn verify_all_parsers(
     payloads: &[(&str, Vec<u8>)],
+    response_payloads: &[(&str, Vec<u8>)],
     chunk_small: (&[u8], usize),
     chunk_large: (&[u8], usize),
+    chunk_small_trailers: (&[u8], usize, usize),
+    chunk_large_trailers: (&[u8], usize, usize),
 ) {
     let mut out = marbhttp_header::span::Request::default();
     for (name, buf) in payloads {
@@ -312,6 +605,67 @@ fn verify_all_parsers(
         assert_eq!(n_ntex, n_norm, "ntex-httparse mismatch on {}", name);
     }
 
+    let resp_cfg = SecureConfig::default();
+    let mut resp_out = marbhttp_header::span::Response::default();
+    for (name, buf) in response_payloads {
+        let consumed = marbhttp_header::span::parse_response(buf, &mut resp_out)
+            .unwrap_or_else(|e| panic!("marb-resp failed on {}: {:?}", name, e));
+        assert_eq!(consumed, buf.len(), "marb-resp consumed mismatch on {}", name);
+        let n_resp = consumed + resp_out.count;
+        let n_resp_sec = parse_marb_response_secure(buf, &mut resp_out, &resp_cfg);
+        assert_eq!(n_resp_sec, n_resp, "marb-resp-secure mismatch on {}", name);
+
+        let mut hp_headers = [httparse::EMPTY_HEADER; 64];
+        let mut hp_resp = httparse::Response::new(&mut hp_headers);
+        let hp_consumed = match hp_resp.parse(buf) {
+            Ok(httparse::Status::Complete(n)) => n,
+            other => panic!("httparse-resp failed on {}: {:?}", name, other),
+        };
+        assert_eq!(hp_consumed, consumed, "httparse-resp consumed mismatch on {}", name);
+        assert_eq!(
+            hp_resp.code,
+            Some(resp_out.code),
+            "httparse-resp status code mismatch on {}",
+            name
+        );
+        assert_eq!(
+            hp_resp.version,
+            Some(resp_out.version),
+            "httparse-resp version mismatch on {}",
+            name
+        );
+        assert_eq!(
+            hp_resp.headers.len(),
+            resp_out.count,
+            "httparse-resp header count mismatch on {}",
+            name
+        );
+        assert_eq!(parse_httparse_response(buf), n_resp);
+
+        let mut ntex_resp = ntex_httparse::Response::default();
+        let ntex_pos = match ntex_resp.parse(buf) {
+            Ok(ntex_httparse::Status::Complete(n)) => n,
+            other => panic!("ntex-resp failed on {}: {:?}", name, other),
+        };
+        assert_eq!(
+            ntex_resp.code, resp_out.code,
+            "ntex-resp status code mismatch on {}",
+            name
+        );
+        assert_eq!(
+            ntex_resp.version, resp_out.version,
+            "ntex-resp version mismatch on {}",
+            name
+        );
+        assert!(ntex_pos < buf.len(), "ntex-resp status line pos invalid on {}", name);
+        assert_eq!(
+            parse_ntex_response(buf),
+            n_resp,
+            "ntex-resp mismatch on {}",
+            name
+        );
+    }
+
     let fc = BodyConfig::default();
     let sc = SecureBodyConfig::default();
     for (label, wire, expected_body) in [
@@ -319,7 +673,8 @@ fn verify_all_parsers(
         ("chunk-large", chunk_large.0, chunk_large.1),
     ] {
         let mut n = 0usize;
-        decode_chunked_with(wire, &fc, |s| n += s.len()).unwrap();
+        let consumed = decode_chunked_with(wire, &fc, |s| n += s.len()).unwrap();
+        assert_eq!(consumed, wire.len(), "marb-body-eager consumed mismatch on {}", label);
         assert_eq!(n, expected_body, "marb-body-eager mismatch on {}", label);
 
         let mut d = ChunkedDecoder::new(fc);
@@ -331,15 +686,32 @@ fn verify_all_parsers(
                     pos += d.last_advance();
                     lazy_n += s.len();
                 }
-                Frame::End { .. } => break,
+                Frame::End { trailers } => {
+                    pos += d.last_advance();
+                    assert!(trailers.is_empty(), "unexpected trailers on {}", label);
+                    break;
+                }
             }
         }
+        assert_eq!(pos, wire.len(), "marb-body-lazy consumed mismatch on {}", label);
         assert_eq!(lazy_n, expected_body, "marb-body-lazy mismatch on {}", label);
 
         let mut sec_n = 0usize;
-        decode_secure_chunked_with(wire, &sc, |s| sec_n += s.len()).unwrap();
+        let sec_consumed = decode_secure_chunked_with(wire, &sc, |s| sec_n += s.len()).unwrap();
+        assert_eq!(
+            sec_consumed,
+            wire.len(),
+            "marb-body-secure consumed mismatch on {}",
+            label
+        );
         assert_eq!(sec_n, expected_body, "marb-body-secure mismatch on {}", label);
 
+        assert_eq!(
+            decode_marb_secure_pull(wire, sc),
+            expected_body,
+            "marb-body-sec-pull mismatch on {}",
+            label
+        );
         assert_eq!(
             decode_httparse_chunked(wire),
             expected_body,
@@ -353,14 +725,103 @@ fn verify_all_parsers(
             label
         );
     }
+
+    for (label, wire, expected_body, expected_trailer_count) in [
+        (
+            "chunk-small-trailers",
+            chunk_small_trailers.0,
+            chunk_small_trailers.1,
+            chunk_small_trailers.2,
+        ),
+        (
+            "chunk-large-trailers",
+            chunk_large_trailers.0,
+            chunk_large_trailers.1,
+            chunk_large_trailers.2,
+        ),
+    ] {
+        let mut n = 0usize;
+        let consumed = decode_chunked_with(wire, &fc, |s| n += s.len()).unwrap();
+        assert_eq!(consumed, wire.len(), "marb-body-eager consumed mismatch on {}", label);
+        assert_eq!(n, expected_body, "marb-body-eager mismatch on {}", label);
+
+        let mut d = ChunkedDecoder::new(fc);
+        let mut pos = 0usize;
+        let mut lazy_n = 0usize;
+        let got_trailers = loop {
+            match d.next_frame(&wire[pos..]).unwrap() {
+                Frame::Data(s) => {
+                    pos += d.last_advance();
+                    lazy_n += s.len();
+                }
+                Frame::End { trailers } => {
+                    pos += d.last_advance();
+                    break trailers;
+                }
+            }
+        };
+        assert_eq!(pos, wire.len(), "marb-body-lazy consumed mismatch on {}", label);
+        assert_eq!(lazy_n, expected_body, "marb-body-lazy mismatch on {}", label);
+        assert_eq!(
+            got_trailers, SAMPLE_TRAILERS,
+            "marb-body-lazy trailers mismatch on {}",
+            label
+        );
+        validate_trailers(got_trailers, &sc).unwrap();
+
+        let mut sec_n = 0usize;
+        let sec_consumed = decode_secure_chunked_with(wire, &sc, |s| sec_n += s.len()).unwrap();
+        assert_eq!(
+            sec_consumed,
+            wire.len(),
+            "marb-body-secure consumed mismatch on {}",
+            label
+        );
+        assert_eq!(sec_n, expected_body, "marb-body-secure mismatch on {}", label);
+
+        assert_eq!(
+            decode_marb_secure_pull(wire, sc),
+            expected_body,
+            "marb-body-sec-pull mismatch on {}",
+            label
+        );
+        assert_eq!(
+            decode_marb_pull_with_validate_trailers(wire, fc, &sc),
+            expected_body,
+            "marb-body+trailers mismatch on {}",
+            label
+        );
+        assert_eq!(
+            decode_httparse_chunked_trailers(wire),
+            (expected_body, expected_trailer_count),
+            "httparse-chunked-trailers mismatch on {}",
+            label
+        );
+        assert_eq!(
+            decode_ntex_chunked_trailers(wire),
+            (expected_body, expected_trailer_count),
+            "ntex-chunked-trailers mismatch on {}",
+            label
+        );
+    }
 }
 
 fn main() {
     let payloads = build_http_payloads();
+    let response_payloads = build_response_payloads();
     let (cs_wire, cs_body) = build_chunked_payload(8, 64);
     let (cl_wire, cl_body) = build_chunked_payload(64, 1024);
+    let (cst_wire, cst_body) = build_chunked_payload_with_trailers(8, 64, SAMPLE_TRAILERS);
+    let (clt_wire, clt_body) = build_chunked_payload_with_trailers(64, 1024, SAMPLE_TRAILERS);
 
-    verify_all_parsers(&payloads, (&cs_wire, cs_body), (&cl_wire, cl_body));
+    verify_all_parsers(
+        &payloads,
+        &response_payloads,
+        (&cs_wire, cs_body),
+        (&cl_wire, cl_body),
+        (&cst_wire, cst_body, 3),
+        (&clt_wire, clt_body, 3),
+    );
 
     println!("# marbhttp vs Rust Competitors Benchmark");
     println!(
@@ -420,13 +881,115 @@ fn main() {
         );
     }
 
-    // Section 2: Chunked Body Decoding
-    println!("\n## 2. Chunked Body Decoding");
+    // Section 2: HTTP/1.x Response Head Parsing
+    println!("\n## 2. HTTP/1.x Response Head Parsing");
+    let resp_cfg = SecureConfig::default();
+    let mut resp_summary_rows: Vec<(&'static str, usize, f64, f64, f64, f64)> = Vec::new();
+    for (label, buf) in &response_payloads {
+        let len = buf.len();
+        let mut out = marbhttp_header::span::Response::default();
+
+        let r_resp = run_bench("marb-resp", len, || {
+            parse_marb_response(black_box(buf), &mut out)
+        });
+        let r_resp_sec = run_bench("marb-resp-secure", len, || {
+            parse_marb_response_secure(black_box(buf), &mut out, &resp_cfg)
+        });
+        let r_hp = run_bench("httparse-resp", len, || {
+            parse_httparse_response(black_box(buf))
+        });
+        let r_ntex = run_bench("ntex-httparse-resp", len, || {
+            parse_ntex_response(black_box(buf))
+        });
+
+        let base = r_resp.ns_per_iter;
+        resp_summary_rows.push((
+            label,
+            len,
+            r_resp.ns_per_iter,
+            r_resp_sec.ns_per_iter,
+            r_hp.ns_per_iter / base,
+            r_ntex.ns_per_iter / base,
+        ));
+
+        let rows = [r_resp, r_resp_sec, r_hp, r_ntex];
+        print_table(
+            &format!("{} ({}B)", label, len),
+            &rows,
+            base,
+            "marb-resp",
+        );
+    }
+
+    println!("\n### HTTP/1.x Response Head Speedup Summary (competitor / marb-resp)");
+    println!(
+        "| {:<10} | {:>5} | {:>11} | {:>16} | {:>10} | {:>13} |",
+        "Payload", "Bytes", "marb-resp", "marb-resp-secure", "httparse", "ntex-httparse"
+    );
+    println!(
+        "|{:-<12}|{:-<7}|{:-<13}|{:-<18}|{:-<12}|{:-<15}|",
+        "", "", "", "", "", ""
+    );
+    for (label, len, resp_ns, sec_ns, hp_x, ntex_x) in &resp_summary_rows {
+        println!(
+            "| {:<10} | {:>5} | {:>9.1}ns | {:>14.1}ns | {:>9.2}x | {:>12.2}x |",
+            label, len, resp_ns, sec_ns, hp_x, ntex_x
+        );
+    }
+
+    // Section 3: Chunked Body Decoding (Trailer-Free)
+    println!("\n## 3. Chunked Body Decoding (Trailer-Free)");
     let fc = BodyConfig::default();
     let sc = SecureBodyConfig::default();
     for (label, wire, body_len) in [
         ("chunk-small (8x64B)", cs_wire.as_slice(), cs_body),
         ("chunk-large (64x1024B)", cl_wire.as_slice(), cl_body),
+    ] {
+        let r_eager = run_bench("marb-body-eager", wire.len(), || {
+            let mut n = 0usize;
+            decode_chunked_with(black_box(wire), &fc, |s| n += s.len()).unwrap();
+            n
+        });
+        let r_lazy = run_bench("marb-body-lazy", wire.len(), || {
+            let mut d = ChunkedDecoder::new(fc);
+            let mut pos = 0usize;
+            let mut n = 0usize;
+            while let Frame::Data(s) = d.next_frame(&black_box(wire)[pos..]).unwrap() {
+                pos += d.last_advance();
+                n += s.len();
+            }
+            n
+        });
+        let r_sec = run_bench("marb-body-secure", wire.len(), || {
+            let mut n = 0usize;
+            decode_secure_chunked_with(black_box(wire), &sc, |s| n += s.len()).unwrap();
+            n
+        });
+        let r_sec_pull = run_bench("marb-body-sec-pull", wire.len(), || {
+            decode_marb_secure_pull(black_box(wire), sc)
+        });
+        let r_hp = run_bench("httparse-chunked", wire.len(), || {
+            decode_httparse_chunked(black_box(wire))
+        });
+        let r_ntex = run_bench("ntex-chunked", wire.len(), || {
+            decode_ntex_chunked(black_box(wire))
+        });
+
+        let base = r_eager.ns_per_iter;
+        let rows = [r_eager, r_lazy, r_sec, r_sec_pull, r_hp, r_ntex];
+        print_table(
+            &format!("{} (wire={}B, body={}B)", label, wire.len(), body_len),
+            &rows,
+            base,
+            "marb-body",
+        );
+    }
+
+    // Section 4: Chunked Body Decoding (With Trailers)
+    println!("\n## 4. Chunked Body Decoding (With Trailers)");
+    for (label, wire, body_len) in [
+        ("chunk-small-trailers (8x64B + 3 trailers)", cst_wire.as_slice(), cst_body),
+        ("chunk-large-trailers (64x1024B + 3 trailers)", clt_wire.as_slice(), clt_body),
     ] {
         let r_eager = run_bench("marb-body-eager", wire.len(), || {
             let mut n = 0usize;
@@ -443,7 +1006,10 @@ fn main() {
                         pos += d.last_advance();
                         n += s.len();
                     }
-                    Frame::End { .. } => break,
+                    Frame::End { trailers } => {
+                        black_box(trailers);
+                        break;
+                    }
                 }
             }
             n
@@ -453,15 +1019,21 @@ fn main() {
             decode_secure_chunked_with(black_box(wire), &sc, |s| n += s.len()).unwrap();
             n
         });
+        let r_sec_pull = run_bench("marb-body-sec-pull", wire.len(), || {
+            decode_marb_secure_pull(black_box(wire), sc)
+        });
+        let r_pull_val = run_bench("marb-body+trailers", wire.len(), || {
+            decode_marb_pull_with_validate_trailers(black_box(wire), fc, &sc)
+        });
         let r_hp = run_bench("httparse-chunked", wire.len(), || {
-            decode_httparse_chunked(black_box(wire))
+            decode_httparse_chunked_trailers(black_box(wire)).0
         });
         let r_ntex = run_bench("ntex-chunked", wire.len(), || {
-            decode_ntex_chunked(black_box(wire))
+            decode_ntex_chunked_trailers(black_box(wire)).0
         });
 
         let base = r_eager.ns_per_iter;
-        let rows = [r_eager, r_lazy, r_sec, r_hp, r_ntex];
+        let rows = [r_eager, r_lazy, r_sec, r_sec_pull, r_pull_val, r_hp, r_ntex];
         print_table(
             &format!("{} (wire={}B, body={}B)", label, wire.len(), body_len),
             &rows,
@@ -470,8 +1042,8 @@ fn main() {
         );
     }
 
-    // Section 3: Range Request Parsing
-    println!("\n## 3. Range Request Parsing (marbhttp vs httparse + http-range-header)");
+    // Section 5: Range Request Parsing
+    println!("\n## 5. Range Request Parsing (marbhttp vs httparse + http-range-header)");
 
     // Range request extraction + http-range-header parsing
     let range_req: &[u8] = b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n";
@@ -566,10 +1138,39 @@ mod tests {
     }
 
     #[test]
+    fn response_payload_lengths_and_headers_match_spec() {
+        let responses = build_response_payloads();
+        assert_eq!(responses.len(), 4);
+        let expected_names = ["resp-tiny", "resp-small", "resp-med", "resp-large"];
+        let expected_headers = [1usize, 5, 12, 36];
+        let mut out = marbhttp_header::span::Response::default();
+        for (((name, buf), exp_name), exp_hdrs) in responses
+            .iter()
+            .zip(expected_names.iter())
+            .zip(expected_headers.iter())
+        {
+            assert_eq!(name, exp_name);
+            let consumed = marbhttp_header::span::parse_response(buf, &mut out).unwrap();
+            assert_eq!(consumed, buf.len(), "response {} length mismatch", name);
+            assert_eq!(out.count, *exp_hdrs, "response {} header count mismatch", name);
+        }
+    }
+
+    #[test]
     fn all_parsers_agree_on_all_payloads() {
         let payloads = build_http_payloads();
+        let response_payloads = build_response_payloads();
         let (cs_wire, cs_body) = build_chunked_payload(8, 64);
         let (cl_wire, cl_body) = build_chunked_payload(64, 1024);
-        verify_all_parsers(&payloads, (&cs_wire, cs_body), (&cl_wire, cl_body));
+        let (cst_wire, cst_body) = build_chunked_payload_with_trailers(8, 64, SAMPLE_TRAILERS);
+        let (clt_wire, clt_body) = build_chunked_payload_with_trailers(64, 1024, SAMPLE_TRAILERS);
+        verify_all_parsers(
+            &payloads,
+            &response_payloads,
+            (&cs_wire, cs_body),
+            (&cl_wire, cl_body),
+            (&cst_wire, cst_body, 3),
+            (&clt_wire, clt_body, 3),
+        );
     }
 }
