@@ -6,6 +6,64 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
 pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
 
+pub const REQ_B430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.17 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
+
+pub fn median(times: &mut [f64]) -> f64 {
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    times[times.len() / 2]
+}
+
+pub fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) {
+    let mut v = Vec::new();
+    let mut body = 0usize;
+    for c in 0..nchunks {
+        if c == 0 {
+            v.extend_from_slice(format!("{size:x};ext=1\r\n").as_bytes());
+        } else {
+            v.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+        }
+        for i in 0..size {
+            v.push(b'a' + ((i + c) % 26) as u8);
+        }
+        body += size;
+        v.extend_from_slice(b"\r\n");
+    }
+    v.extend_from_slice(b"0\r\n\r\n");
+    (v, body)
+}
+
+pub fn build_chunked_payload_with_trailers(
+    nchunks: usize,
+    size: usize,
+    trailers: &[u8],
+) -> (Vec<u8>, usize) {
+    let (mut v, body) = build_chunked_payload(nchunks, size);
+    // Replace terminating "0\r\n\r\n" with "0\r\n<trailers>\r\n".
+    v.truncate(v.len() - 2);
+    v.extend_from_slice(trailers);
+    v.extend_from_slice(b"\r\n");
+    (v, body)
+}
+
+pub fn init_baseline_cli(binary: &str) -> Option<(BaselineCli, Option<BenchReport>)> {
+    let cli = parse_baseline_args(std::env::args().skip(1)).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    if cli.help {
+        eprintln!(
+            "Usage: {binary} [OPTIONS]\n\nOptions:\n{}",
+            baseline_usage_options()
+        );
+        return None;
+    }
+    let preloaded_baseline = preload_baseline(&cli, binary).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    Some((cli, preloaded_baseline))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BenchEntry {
     pub key: String,
@@ -71,49 +129,44 @@ impl BaselineCli {
         match arg {
             "--json" => {
                 self.json = true;
-                Ok(true)
+                return Ok(true);
             }
             "--help" | "-h" => {
                 self.help = true;
-                Ok(true)
+                return Ok(true);
             }
+            _ => {}
+        }
+
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg, None),
+        };
+        let mut get_val = || -> Result<&str, String> {
+            match inline_val {
+                Some(v) => Ok(v),
+                None => next_arg_value(args, idx, flag),
+            }
+        };
+
+        match flag {
             "--save-baseline" => {
-                let val = next_arg_value(args, idx, "--save-baseline")?;
-                self.save_baseline = Some(parse_non_empty_path("--save-baseline", val)?);
+                self.save_baseline = Some(parse_non_empty_path(flag, get_val()?)?);
                 Ok(true)
             }
             "--compare-baseline" => {
-                let val = next_arg_value(args, idx, "--compare-baseline")?;
-                self.compare_baseline = Some(parse_non_empty_path("--compare-baseline", val)?);
+                self.compare_baseline = Some(parse_non_empty_path(flag, get_val()?)?);
                 Ok(true)
             }
             "--max-regression-pct" => {
-                let val = next_arg_value(args, idx, "--max-regression-pct")?;
-                self.max_regression_pct = parse_non_negative_f64("--max-regression-pct", val)?;
+                self.max_regression_pct = parse_non_negative_f64(flag, get_val()?)?;
                 Ok(true)
             }
             "--min-delta-ns" => {
-                let val = next_arg_value(args, idx, "--min-delta-ns")?;
-                self.min_delta_ns = parse_non_negative_f64("--min-delta-ns", val)?;
+                self.min_delta_ns = parse_non_negative_f64(flag, get_val()?)?;
                 Ok(true)
             }
-            _ => {
-                if let Some(val) = arg.strip_prefix("--save-baseline=") {
-                    self.save_baseline = Some(parse_non_empty_path("--save-baseline", val)?);
-                    Ok(true)
-                } else if let Some(val) = arg.strip_prefix("--compare-baseline=") {
-                    self.compare_baseline = Some(parse_non_empty_path("--compare-baseline", val)?);
-                    Ok(true)
-                } else if let Some(val) = arg.strip_prefix("--max-regression-pct=") {
-                    self.max_regression_pct = parse_non_negative_f64("--max-regression-pct", val)?;
-                    Ok(true)
-                } else if let Some(val) = arg.strip_prefix("--min-delta-ns=") {
-                    self.min_delta_ns = parse_non_negative_f64("--min-delta-ns", val)?;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
+            _ => Ok(false),
         }
     }
 }
@@ -298,27 +351,51 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_report(&mut self) -> Result<BenchReport, String> {
+    fn parse_object<F>(&mut self, empty_err: &str, mut on_field: F) -> Result<(), String>
+    where
+        F: FnMut(&mut Self, &str) -> Result<(), String>,
+    {
         self.expect_byte(b'{')?;
-        let mut binary: Option<String> = None;
-        let mut schema_version: Option<u32> = None;
-        let mut results: Option<Vec<BenchEntry>> = None;
-
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Err("missing required fields in baseline JSON".to_string());
+            return Err(empty_err.to_string());
         }
 
         loop {
             let field = self.parse_string()?;
             self.expect_byte(b':')?;
-            match field.as_str() {
+            on_field(self, field.as_str())?;
+
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or '}}' at byte offset {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_report(&mut self) -> Result<BenchReport, String> {
+        let mut binary: Option<String> = None;
+        let mut schema_version: Option<u32> = None;
+        let mut results: Option<Vec<BenchEntry>> = None;
+
+        self.parse_object("missing required fields in baseline JSON", |p, field| {
+            match field {
                 "binary" => {
                     if binary.is_some() {
                         return Err("duplicate field 'binary'".to_string());
                     }
-                    let val = self.parse_string()?;
+                    let val = p.parse_string()?;
                     if val.is_empty() {
                         return Err("field 'binary' cannot be empty".to_string());
                     }
@@ -328,7 +405,7 @@ impl<'a> JsonParser<'a> {
                     if schema_version.is_some() {
                         return Err("duplicate field 'schema_version'".to_string());
                     }
-                    let v = self.parse_u64()?;
+                    let v = p.parse_u64()?;
                     let ver = u32::try_from(v)
                         .map_err(|_| format!("schema_version out of range: {v}"))?;
                     if ver != SCHEMA_VERSION {
@@ -342,28 +419,14 @@ impl<'a> JsonParser<'a> {
                     if results.is_some() {
                         return Err("duplicate field 'results'".to_string());
                     }
-                    results = Some(self.parse_results_array()?);
+                    results = Some(p.parse_results_array()?);
                 }
                 other => {
                     return Err(format!("unknown top-level field '{other}'"));
                 }
             }
-
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(format!(
-                        "expected ',' or '}}' at byte offset {}",
-                        self.pos
-                    ));
-                }
-            }
-        }
+            Ok(())
+        })?;
 
         let binary = binary.ok_or_else(|| "missing required field 'binary'".to_string())?;
         let schema_version =
@@ -415,26 +478,17 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_entry(&mut self) -> Result<BenchEntry, String> {
-        self.expect_byte(b'{')?;
         let mut key: Option<String> = None;
         let mut payload_bytes: Option<usize> = None;
         let mut ns_per_iter: Option<f64> = None;
 
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Err("empty benchmark result object".to_string());
-        }
-
-        loop {
-            let field = self.parse_string()?;
-            self.expect_byte(b':')?;
-            match field.as_str() {
+        self.parse_object("empty benchmark result object", |p, field| {
+            match field {
                 "key" => {
                     if key.is_some() {
                         return Err("duplicate field 'key' in result entry".to_string());
                     }
-                    let val = self.parse_string()?;
+                    let val = p.parse_string()?;
                     if val.is_empty() {
                         return Err("result entry 'key' cannot be empty".to_string());
                     }
@@ -444,7 +498,7 @@ impl<'a> JsonParser<'a> {
                     if payload_bytes.is_some() {
                         return Err("duplicate field 'payload_bytes' in result entry".to_string());
                     }
-                    let v = self.parse_u64()?;
+                    let v = p.parse_u64()?;
                     let n = usize::try_from(v)
                         .map_err(|_| format!("payload_bytes out of range: {v}"))?;
                     payload_bytes = Some(n);
@@ -453,7 +507,7 @@ impl<'a> JsonParser<'a> {
                     if ns_per_iter.is_some() {
                         return Err("duplicate field 'ns_per_iter' in result entry".to_string());
                     }
-                    let v = self.parse_f64()?;
+                    let v = p.parse_f64()?;
                     if !v.is_finite() || v < 0.0 {
                         return Err(format!("invalid ns_per_iter value: {v}"));
                     }
@@ -463,22 +517,8 @@ impl<'a> JsonParser<'a> {
                     return Err(format!("unknown field '{other}' in result entry"));
                 }
             }
-
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(format!(
-                        "expected ',' or '}}' at byte offset {}",
-                        self.pos
-                    ));
-                }
-            }
-        }
+            Ok(())
+        })?;
 
         Ok(BenchEntry {
             key: key.ok_or_else(|| "missing field 'key' in result entry".to_string())?,
@@ -1026,5 +1066,189 @@ mod tests {
         assert!(parse_baseline_args(["--max-regression-pct", "-1.0"]).is_err());
         assert!(parse_baseline_args(["--min-delta-ns", "NaN"]).is_err());
         assert!(parse_baseline_args(["--min-delta-ns", "inf"]).is_err());
+    }
+
+    fn ref_get_header(
+        buf: &[u8],
+        hs: usize,
+        he: usize,
+        name: &[u8],
+    ) -> Option<marbhttp_header::span::Span> {
+        let mut pos = hs;
+        while pos < he {
+            let mut colon = pos;
+            while colon < he && buf[colon] != b':' {
+                colon += 1;
+            }
+            if colon >= he {
+                return None;
+            }
+            if colon - pos == name.len() {
+                let mut ok = true;
+                for k in 0..name.len() {
+                    if (buf[pos + k] | 0x20) != (name[k] | 0x20) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let mut vs = colon + 1;
+                    if vs < he && (buf[vs] == b' ' || buf[vs] == b'\t') {
+                        vs += 1;
+                    }
+                    let mut eol = vs;
+                    while eol < he && buf[eol] != b'\r' && buf[eol] != b'\n' {
+                        eol += 1;
+                    }
+                    return Some(marbhttp_header::span::Span {
+                        off: vs as u32,
+                        len: (eol - vs) as u32,
+                    });
+                }
+            }
+            while pos < he && buf[pos] != b'\n' {
+                pos += 1;
+            }
+            if pos < he {
+                pos += 1;
+            }
+        }
+        None
+    }
+
+    fn ref_blank_line(buf: &[u8], hs: usize) -> Option<usize> {
+        let mut j = hs;
+        while j < buf.len() {
+            if buf[j] == b'\r' && j + 1 < buf.len() && buf[j + 1] == b'\n' {
+                return Some(j);
+            }
+            if buf[j] == b'\n' {
+                return Some(j);
+            }
+            while j < buf.len() && buf[j] != b'\n' {
+                j += 1;
+            }
+            if j < buf.len() {
+                j += 1;
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn lazy_get_header_matches_scalar_reference() {
+        let (head, _) = marbhttp_header::lazy::parse_head(REQ_B430).unwrap();
+        for name in [
+            b"Host".as_slice(),
+            b"host",
+            b"HOST",
+            b"Connection",
+            b"Cookie",
+            b"Accept",
+            b"User-Agent",
+            b"Missing",
+            b"Ho",
+            b"HostX",
+        ] {
+            let got = marbhttp_header::lazy::get_header(REQ_B430, &head, name);
+            let expected = ref_get_header(
+                REQ_B430,
+                head.headers_start as usize,
+                head.headers_end as usize,
+                name,
+            );
+            assert_eq!(got, expected, "CRLF get_header mismatch for {:?}", name);
+        }
+
+        let lf: Vec<u8> = REQ_B430.iter().copied().filter(|&b| b != b'\r').collect();
+        let (head_lf, _) = marbhttp_header::lazy::parse_head(&lf).unwrap();
+        for name in [b"Host".as_slice(), b"Cookie", b"Missing"] {
+            let got = marbhttp_header::lazy::get_header(&lf, &head_lf, name);
+            let expected = ref_get_header(
+                &lf,
+                head_lf.headers_start as usize,
+                head_lf.headers_end as usize,
+                name,
+            );
+            assert_eq!(got, expected, "LF get_header mismatch for {:?}", name);
+        }
+    }
+
+    #[test]
+    fn lazy_parse_head_matches_scalar_reference() {
+        // CRLF truncations once request line is complete (headers_start = 23).
+        for cut in 23..=REQ_B430.len() {
+            let inp = &REQ_B430[..cut];
+            let expected = ref_blank_line(inp, 23);
+            match (marbhttp_header::lazy::parse_head(inp), expected) {
+                (Ok((h, n)), Some(rb)) => {
+                    assert_eq!(
+                        (h.headers_end as usize, n),
+                        (rb, rb + 2),
+                        "CRLF truncation mismatch at cut={cut}"
+                    );
+                }
+                (Err(_), None) => {}
+                (got, exp) => {
+                    panic!("CRLF truncation mismatch at cut={cut}: got={got:?}, ref={exp:?}");
+                }
+            }
+        }
+
+        // LF-only truncations once request line is complete (headers_start = 22).
+        let lf: Vec<u8> = REQ_B430.iter().copied().filter(|&b| b != b'\r').collect();
+        for cut in 22..=lf.len() {
+            let inp = &lf[..cut];
+            let expected = ref_blank_line(inp, 22);
+            match (marbhttp_header::lazy::parse_head(inp), expected) {
+                (Ok((h, n)), Some(rb)) => {
+                    assert_eq!(
+                        (h.headers_end as usize, n),
+                        (rb, rb + 1),
+                        "LF truncation mismatch at cut={cut}"
+                    );
+                }
+                (Err(_), None) => {}
+                (got, exp) => {
+                    panic!("LF truncation mismatch at cut={cut}: got={got:?}, ref={exp:?}");
+                }
+            }
+        }
+
+        // Deterministic pseudo-random header layouts across block boundaries.
+        let mut state: u64 = 0x123456789abcdef;
+        let mut next_rand = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for trial in 0..200 {
+            let nhdr = 1 + (next_rand() % 12) as usize;
+            let mut v = Vec::new();
+            v.extend_from_slice(b"GET /p HTTP/1.1\r\n");
+            for hi in 0..nhdr {
+                let nlen = 2 + (next_rand() % 10) as usize;
+                let vlen = 1 + (next_rand() % 40) as usize;
+                for k in 0..nlen {
+                    v.push(b'A' + ((hi + k) % 26) as u8);
+                }
+                v.extend_from_slice(b": ");
+                v.extend(std::iter::repeat_n(b'x', vlen));
+                v.extend_from_slice(b"\r\n");
+            }
+            v.extend_from_slice(b"\r\n");
+
+            let (h, n) = marbhttp_header::lazy::parse_head(&v)
+                .unwrap_or_else(|e| panic!("random trial {trial} failed: {e:?}"));
+            let rb = ref_blank_line(&v, h.headers_start as usize)
+                .unwrap_or_else(|| panic!("random trial {trial}: ref_blank_line returned None"));
+            assert_eq!(
+                (h.headers_end as usize, n),
+                (rb, rb + 2),
+                "random trial {trial} mismatch (len={})",
+                v.len()
+            );
+        }
     }
 }

@@ -7,6 +7,10 @@
 
 #define MAX_HEADERS 64
 
+#ifndef PICO_PARSER_NAME
+#define PICO_PARSER_NAME "picohttpparser"
+#endif
+
 typedef struct {
     const char *buf;
     size_t len;
@@ -81,7 +85,7 @@ int main(int argc, char **argv) {
             method_len == 0 || path_len == 0) {
             fprintf(
                 stderr,
-                "PARITY FAIL [picohttpparser] on %s: ret=%d (expected %zu), headers=%zu (expected %zu)\n",
+                "PARITY FAIL [" PICO_PARSER_NAME "] on %s: ret=%d (expected %zu), headers=%zu (expected %zu)\n",
                 payloads[i].name,
                 ret,
                 payloads[i].wire_bytes,
@@ -99,7 +103,7 @@ int main(int argc, char **argv) {
             continue;
         }
         PicoCtx ctx = {(const char *)payloads[i].buf, payloads[i].wire_bytes};
-        bench_run_timing("head", payloads[i].name, "picohttpparser", payloads[i].wire_bytes, parse_once, &ctx);
+        bench_run_timing("head", payloads[i].name, PICO_PARSER_NAME, payloads[i].wire_bytes, parse_once, &ctx);
     }
 
     bench_free_payloads(payloads, count);
