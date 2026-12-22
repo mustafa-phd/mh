@@ -1,0 +1,18 @@
+[package]
+name = "marbhttp-body-secure"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+description = "marbhttp-body-secure: secure body decoder for marbhttp-header ONLY (CL + chunked + trailers, framing from FastSecureOutcome). Zero dependencies beyond marbhttp-body and marbhttp-header-secure."
+edition = "2021"
+rust-version = "1.89"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+marbhttp-body = { path = "../marbhttp-body" }
+marbhttp-header-secure = { path = "../marbhttp-header-secure" }
+
+[lib]
+bench = false
