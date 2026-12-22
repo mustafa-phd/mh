@@ -3,8 +3,6 @@
 // so this bin applies garden's mutation operators directly to the
 // parser APIs: delete/replace/insert byte, insert meaningful byte,
 // delete/duplicate header line, replace method).
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 { let mut x = self.0; x ^= x << 13; x ^= x >> 7; x ^= x << 17; self.0 = x; x }
@@ -81,8 +79,6 @@ fn main() {
             unknown_diff += 1;
             if shown < 5 { shown += 1; println!("UNKNOWN-DIFF marb_ok={} hp={:?} sec_ok={} buf={:?}", marb_ok, hp.map(|s| matches!(s, httparse::Status::Complete(_))), matches!(sec, Ok(marbhttp_header::span::SecureStatus::Complete(_))), String::from_utf8_lossy(&buf)); }
         }
-        // hash to keep rng honest across runs
-        let mut h = DefaultHasher::new(); buf.hash(&mut h); let _ = h.finish();
     }
     println!("total={} agree={} unknown_diff={} secure_complete_but_normal_not={} bad_consumed={}", total, agree, unknown_diff, secure_complete_but_normal_not, bad_consumed);
 }

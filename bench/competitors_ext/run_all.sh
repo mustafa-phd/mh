@@ -312,30 +312,9 @@ fetch_llhttp() {
     rm -rf "${dl_tmp}"
 }
 
-# Helper: sparse checkout of TechEmpower/FrameworkBenchmarks frameworks/Rust/faf + errantmind/faf
+# Helper: fetch pinned errantmind/faf source
 fetch_faf() {
-    local tfb_sha="57d92fbec6f8fd7431bc77326dd0484e60c96e20"
     local lib_sha="2b1456d3fb492811c173c1c467f656df543ffdc6"
-    local tfb_dest="${SRC_DIR}/faf-tfb"
-    local lib_dest="${SRC_DIR}/faf-lib"
-
-    if [[ ! -f "${tfb_dest}/.pinned_ref" ]] || [[ "$(cat "${tfb_dest}/.pinned_ref")" != "$tfb_sha" ]]; then
-        if [[ $OFFLINE -eq 1 ]]; then
-            echo "[error] --offline specified, but cached source for 'faf' (${tfb_dest}) is missing." >&2
-            return 1
-        fi
-        echo "[fetch] faf sparse checkout (frameworks/Rust/faf @ ${tfb_sha:0:12})..." >&2
-        rm -rf "${tfb_dest}"
-        mkdir -p "${tfb_dest}"
-        git -C "${tfb_dest}" init -q
-        git -C "${tfb_dest}" remote add origin "https://github.com/TechEmpower/FrameworkBenchmarks.git"
-        git -C "${tfb_dest}" config core.sparseCheckout true
-        echo "frameworks/Rust/faf/" > "${tfb_dest}/.git/info/sparse-checkout"
-        git -C "${tfb_dest}" fetch --depth 1 -q origin "${tfb_sha}"
-        git -C "${tfb_dest}" checkout -q FETCH_HEAD
-        echo "${tfb_sha}" > "${tfb_dest}/.pinned_ref"
-    fi
-
     fetch_git_pinned "faf-lib" "https://github.com/errantmind/faf.git" "${lib_sha}"
 }
 
