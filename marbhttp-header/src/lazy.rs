@@ -732,49 +732,34 @@ fn name_eq_ci_unchecked(hay: &[u8], name: &[u8]) -> bool {
     true
 }
 
-/// Scans from `val_start` (the byte immediately after `:`) to the first `\r`
-/// or `\n` (or `he`) and returns the OWS-trimmed value span.
+/// Skips leading OWS (` ` and `\t`) starting at `val_start` within `he`.
+///
+/// # Safety
+/// Caller ensures `val_start <= he <= buf.len()` where `ptr == buf.as_ptr()`.
 #[inline(always)]
-fn extract_value_span(buf: &[u8], val_start: usize, he: usize) -> Span {
-    let ptr = buf.as_ptr();
+unsafe fn trim_leading_ows(ptr: *const u8, val_start: usize, he: usize) -> usize {
     let mut vs = val_start;
     if vs < he && unsafe { *ptr.add(vs) } == b' ' {
         vs += 1;
     }
     while vs < he {
-        // SAFETY: vs < he <= buf.len().
         let b = unsafe { *ptr.add(vs) };
         if b != b' ' && b != b'\t' {
             break;
         }
         vs += 1;
     }
-    let mut line_end = vs;
-    while line_end + 8 <= he {
-        // SAFETY: line_end + 8 <= he <= buf.len().
-        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(line_end) as *const u64) }.to_le();
-        let xr = chunk ^ 0x0d0d_0d0d_0d0d_0d0du64;
-        let xn = chunk ^ 0x0a0a_0a0a_0a0a_0a0au64;
-        let hr = xr.wrapping_sub(0x0101_0101_0101_0101u64) & !xr;
-        let hn = xn.wrapping_sub(0x0101_0101_0101_0101u64) & !xn;
-        let has = (hr | hn) & 0x8080_8080_8080_8080u64;
-        if has != 0 {
-            line_end += (has.trailing_zeros() as usize) / 8;
-            break;
-        }
-        line_end += 8;
-    }
-    while line_end < he {
-        // SAFETY: line_end < he <= buf.len().
-        let b = unsafe { *ptr.add(line_end) };
-        if b == b'\r' || b == b'\n' {
-            break;
-        }
-        line_end += 1;
-    }
+    vs
+}
+
+/// Trims trailing OWS (` ` and `\t`) from `vs..line_end` and returns the value `Span`.
+///
+/// # Safety
+/// Caller ensures `vs <= line_end <= buf.len()` where `ptr == buf.as_ptr()`.
+#[inline(always)]
+unsafe fn finish_value_span(ptr: *const u8, vs: usize, line_end: usize) -> Span {
     let mut vend = line_end;
     while vend > vs {
-        // SAFETY: vs < vend <= he <= buf.len().
         let b = unsafe { *ptr.add(vend - 1) };
         if b != b' ' && b != b'\t' {
             break;
@@ -784,30 +769,306 @@ fn extract_value_span(buf: &[u8], val_start: usize, he: usize) -> Span {
     Span { off: vs as u32, len: (vend - vs) as u32 }
 }
 
+/// Finds the first `\r` or `\n` in `start..he` (or returns `he`) using 8-byte SWAR + scalar tail.
+///
+/// # Safety
+/// Caller ensures `start <= he <= buf.len()` where `ptr == buf.as_ptr()`.
+#[inline(always)]
+unsafe fn find_eol_swar(ptr: *const u8, start: usize, he: usize) -> usize {
+    let mut p = start;
+    while p + 8 <= he {
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
+        let xr = chunk ^ 0x0d0d_0d0d_0d0d_0d0du64;
+        let xn = chunk ^ 0x0a0a_0a0a_0a0a_0a0au64;
+        let hr = xr.wrapping_sub(0x0101_0101_0101_0101u64) & !xr;
+        let hn = xn.wrapping_sub(0x0101_0101_0101_0101u64) & !xn;
+        let has = (hr | hn) & 0x8080_8080_8080_8080u64;
+        if has != 0 {
+            return p + (has.trailing_zeros() as usize) / 8;
+        }
+        p += 8;
+    }
+    while p < he {
+        let b = unsafe { *ptr.add(p) };
+        if b == b'\r' || b == b'\n' {
+            return p;
+        }
+        p += 1;
+    }
+    he
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[inline]
+unsafe fn find_eol_avx512(ptr: *const u8, start: usize, he: usize) -> usize {
+    use core::arch::x86_64::*;
+    let cr_vec = _mm512_set1_epi8(b'\r' as i8);
+    let lf_vec = _mm512_set1_epi8(b'\n' as i8);
+    let mut p = start;
+    while p + 64 <= he {
+        let dat = unsafe { _mm512_loadu_si512(ptr.add(p) as *const __m512i) };
+        let eolm = _mm512_cmpeq_epu8_mask(dat, cr_vec) | _mm512_cmpeq_epu8_mask(dat, lf_vec);
+        if eolm != 0 {
+            return p + eolm.trailing_zeros() as usize;
+        }
+        p += 64;
+    }
+    unsafe { find_eol_swar(ptr, p, he) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[inline]
+unsafe fn extract_value_span_avx512(ptr: *const u8, val_start: usize, he: usize) -> Span {
+    let vs = unsafe { trim_leading_ows(ptr, val_start, he) };
+    let line_end = unsafe { find_eol_avx512(ptr, vs, he) };
+    unsafe { finish_value_span(ptr, vs, line_end) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn find_eol_avx2(ptr: *const u8, start: usize, he: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    let cr_vec = _mm256_set1_epi8(b'\r' as i8);
+    let lf_vec = _mm256_set1_epi8(b'\n' as i8);
+    let mut p = start;
+    if p + 32 <= he {
+        let dat = unsafe { _mm256_loadu_si256(ptr.add(p) as *const __m256i) };
+        let e = _mm256_or_si256(_mm256_cmpeq_epi8(dat, cr_vec), _mm256_cmpeq_epi8(dat, lf_vec));
+        let m = _mm256_movemask_epi8(e) as u32;
+        if m != 0 {
+            return p + m.trailing_zeros() as usize;
+        }
+        p += 32;
+    }
+    while p + 64 <= he {
+        let d0 = unsafe { _mm256_loadu_si256(ptr.add(p) as *const __m256i) };
+        let d1 = unsafe { _mm256_loadu_si256(ptr.add(p + 32) as *const __m256i) };
+        let e0 = _mm256_or_si256(_mm256_cmpeq_epi8(d0, cr_vec), _mm256_cmpeq_epi8(d0, lf_vec));
+        let e1 = _mm256_or_si256(_mm256_cmpeq_epi8(d1, cr_vec), _mm256_cmpeq_epi8(d1, lf_vec));
+        if _mm256_movemask_epi8(_mm256_or_si256(e0, e1)) != 0 {
+            let m0 = _mm256_movemask_epi8(e0) as u32;
+            if m0 != 0 {
+                return p + m0.trailing_zeros() as usize;
+            }
+            let m1 = _mm256_movemask_epi8(e1) as u32;
+            return p + 32 + m1.trailing_zeros() as usize;
+        }
+        p += 64;
+    }
+    if p + 32 <= he {
+        let dat = unsafe { _mm256_loadu_si256(ptr.add(p) as *const __m256i) };
+        let e = _mm256_or_si256(_mm256_cmpeq_epi8(dat, cr_vec), _mm256_cmpeq_epi8(dat, lf_vec));
+        let m = _mm256_movemask_epi8(e) as u32;
+        if m != 0 {
+            return p + m.trailing_zeros() as usize;
+        }
+        p += 32;
+    }
+    unsafe { find_eol_swar(ptr, p, he) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn extract_value_span_avx2(ptr: *const u8, val_start: usize, he: usize) -> Span {
+    let vs = unsafe { trim_leading_ows(ptr, val_start, he) };
+    let line_end = unsafe { find_eol_avx2(ptr, vs, he) };
+    unsafe { finish_value_span(ptr, vs, line_end) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+#[inline]
+unsafe fn find_eol_sse42(ptr: *const u8, start: usize, he: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    let cr_vec = _mm_set1_epi8(b'\r' as i8);
+    let lf_vec = _mm_set1_epi8(b'\n' as i8);
+    let mut p = start;
+    if p + 16 <= he {
+        let dat = unsafe { _mm_loadu_si128(ptr.add(p) as *const __m128i) };
+        let e = _mm_or_si128(_mm_cmpeq_epi8(dat, cr_vec), _mm_cmpeq_epi8(dat, lf_vec));
+        let m = _mm_movemask_epi8(e) as u32;
+        if m != 0 {
+            return p + m.trailing_zeros() as usize;
+        }
+        p += 16;
+    }
+    while p + 32 <= he {
+        let d0 = unsafe { _mm_loadu_si128(ptr.add(p) as *const __m128i) };
+        let d1 = unsafe { _mm_loadu_si128(ptr.add(p + 16) as *const __m128i) };
+        let e0 = _mm_or_si128(_mm_cmpeq_epi8(d0, cr_vec), _mm_cmpeq_epi8(d0, lf_vec));
+        let e1 = _mm_or_si128(_mm_cmpeq_epi8(d1, cr_vec), _mm_cmpeq_epi8(d1, lf_vec));
+        if _mm_movemask_epi8(_mm_or_si128(e0, e1)) != 0 {
+            let m0 = _mm_movemask_epi8(e0) as u32;
+            if m0 != 0 {
+                return p + m0.trailing_zeros() as usize;
+            }
+            let m1 = _mm_movemask_epi8(e1) as u32;
+            return p + 16 + m1.trailing_zeros() as usize;
+        }
+        p += 32;
+    }
+    if p + 16 <= he {
+        let dat = unsafe { _mm_loadu_si128(ptr.add(p) as *const __m128i) };
+        let e = _mm_or_si128(_mm_cmpeq_epi8(dat, cr_vec), _mm_cmpeq_epi8(dat, lf_vec));
+        let m = _mm_movemask_epi8(e) as u32;
+        if m != 0 {
+            return p + m.trailing_zeros() as usize;
+        }
+        p += 16;
+    }
+    unsafe { find_eol_swar(ptr, p, he) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+#[inline]
+unsafe fn extract_value_span_sse42(ptr: *const u8, val_start: usize, he: usize) -> Span {
+    let vs = unsafe { trim_leading_ows(ptr, val_start, he) };
+    let line_end = unsafe { find_eol_sse42(ptr, vs, he) };
+    unsafe { finish_value_span(ptr, vs, line_end) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn find_eol_neon(ptr: *const u8, start: usize, he: usize) -> usize {
+    use core::arch::aarch64::*;
+    let cr_vec = vdupq_n_u8(b'\r');
+    let lf_vec = vdupq_n_u8(b'\n');
+    let mut p = start;
+    while p + 32 <= he {
+        let d0 = unsafe { vld1q_u8(ptr.add(p)) };
+        let d1 = unsafe { vld1q_u8(ptr.add(p + 16)) };
+        let e0 = vorrq_u8(vceqq_u8(d0, cr_vec), vceqq_u8(d0, lf_vec));
+        let e1 = vorrq_u8(vceqq_u8(d1, cr_vec), vceqq_u8(d1, lf_vec));
+        if vmaxvq_u8(vorrq_u8(e0, e1)) != 0 {
+            return unsafe { find_eol_swar(ptr, p, he) };
+        }
+        p += 32;
+    }
+    if p + 16 <= he {
+        let dat = unsafe { vld1q_u8(ptr.add(p)) };
+        let e = vorrq_u8(vceqq_u8(dat, cr_vec), vceqq_u8(dat, lf_vec));
+        if vmaxvq_u8(e) != 0 {
+            return unsafe { find_eol_swar(ptr, p, he) };
+        }
+        p += 16;
+    }
+    unsafe { find_eol_swar(ptr, p, he) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn extract_value_span_neon(ptr: *const u8, val_start: usize, he: usize) -> Span {
+    let vs = unsafe { trim_leading_ows(ptr, val_start, he) };
+    let line_end = unsafe { find_eol_neon(ptr, vs, he) };
+    unsafe { finish_value_span(ptr, vs, line_end) }
+}
+
+#[inline(never)]
+unsafe fn find_eol_simd(ptr: *const u8, start: usize, he: usize) -> usize {
+    let rem = he - start;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = crate::simd::runtime::feature_bits();
+        if f & crate::simd::runtime::FEAT_AVX512 != 0 && rem >= 64 {
+            return unsafe { find_eol_avx512(ptr, start, he) };
+        }
+        if f & crate::simd::runtime::FEAT_AVX2 != 0 && rem >= 32 {
+            return unsafe { find_eol_avx2(ptr, start, he) };
+        }
+        if f & crate::simd::runtime::FEAT_SSE42 != 0 && rem >= 16 {
+            return unsafe { find_eol_sse42(ptr, start, he) };
+        }
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        let f = crate::simd::runtime::feature_bits();
+        if f & crate::simd::runtime::FEAT_AVX2 != 0 && rem >= 32 {
+            return unsafe { find_eol_avx2(ptr, start, he) };
+        }
+        if f & crate::simd::runtime::FEAT_SSE42 != 0 && rem >= 16 {
+            return unsafe { find_eol_sse42(ptr, start, he) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if rem >= 16 {
+            return unsafe { find_eol_neon(ptr, start, he) };
+        }
+    }
+    let _ = rem;
+    unsafe { find_eol_swar(ptr, start, he) }
+}
+
+/// Scans from `val_start` (the byte immediately after `:`) to the first `\r`
+/// or `\n` (or `he`) and returns the OWS-trimmed value span. Uses a 32-byte
+/// SWAR fast path for short values and dispatches longer values to SIMD.
+#[inline(always)]
+fn extract_value_span(buf: &[u8], val_start: usize, he: usize) -> Span {
+    let ptr = buf.as_ptr();
+    // SAFETY: caller ensures val_start <= he <= buf.len().
+    let vs = unsafe { trim_leading_ows(ptr, val_start, he) };
+    let mut line_end = vs;
+    let swar_end = if he - vs > 32 { vs + 32 } else { he };
+    while line_end + 8 <= swar_end {
+        // SAFETY: line_end + 8 <= swar_end <= he <= buf.len().
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(line_end) as *const u64) }.to_le();
+        let xr = chunk ^ 0x0d0d_0d0d_0d0d_0d0du64;
+        let xn = chunk ^ 0x0a0a_0a0a_0a0a_0a0au64;
+        let hr = xr.wrapping_sub(0x0101_0101_0101_0101u64) & !xr;
+        let hn = xn.wrapping_sub(0x0101_0101_0101_0101u64) & !xn;
+        let has = (hr | hn) & 0x8080_8080_8080_8080u64;
+        if has != 0 {
+            line_end += (has.trailing_zeros() as usize) / 8;
+            return unsafe { finish_value_span(ptr, vs, line_end) };
+        }
+        line_end += 8;
+    }
+    if line_end + 16 <= he {
+        line_end = unsafe { find_eol_simd(ptr, line_end, he) };
+    } else {
+        while line_end < he {
+            // SAFETY: line_end < he <= buf.len().
+            let b = unsafe { *ptr.add(line_end) };
+            if b == b'\r' || b == b'\n' {
+                break;
+            }
+            line_end += 1;
+        }
+    }
+    unsafe { finish_value_span(ptr, vs, line_end) }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! check_candidates {
-    ($buf:expr, $ptr:expr, $base:expr, $carry_cond:expr, $fm:expr, $eolm:expr, $nlen:expr, $he:expr, $name:expr) => {{
-        let mut line_starts = $eolm << 1;
-        if ($fm & 1) != 0 && $carry_cond {
-            let p = unsafe { *$ptr.add($base - 1) };
-            if p == b'\n' || p == b'\r' {
-                line_starts |= 1;
-            }
-        }
-        let mut cand = line_starts & $fm;
+    ($ptr:expr, $base:expr, $cand:expr, $nlen:expr, $he:expr, $name:expr, $last_fold:expr, $last_target:expr, $extract:ident) => {{
+        let mut cand = $cand;
         while cand != 0 {
             let bit = cand.trailing_zeros() as usize;
             cand &= cand - 1;
             let pos = $base + bit;
             if pos + $nlen < $he
                 && unsafe { *$ptr.add(pos + $nlen) } == b':'
-                && ($nlen == 1
+                && (unsafe { *$ptr.add(pos + $nlen - 1) } | $last_fold) == $last_target
+                && ($nlen <= 2
                     || name_eq_ci_unchecked(
                         unsafe { core::slice::from_raw_parts($ptr.add(pos), $nlen) },
                         $name,
                     ))
             {
-                return Some(extract_value_span($buf, pos + $nlen + 1, $he));
+                return Some(unsafe { $extract($ptr, pos + $nlen + 1, $he) });
             }
         }
     }};
@@ -848,27 +1109,39 @@ unsafe fn get_header_avx512(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Op
     let nlen = name.len();
     let b0 = unsafe { *name.get_unchecked(0) };
     let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
+    let blast = unsafe { *name.get_unchecked(nlen - 1) };
+    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
     let cr_vec = _mm512_set1_epi8(b'\r' as i8);
     let lf_vec = _mm512_set1_epi8(b'\n' as i8);
     let fold_vec = _mm512_set1_epi8(fold_mask as i8);
     let target_vec = _mm512_set1_epi8(target as i8);
     let mut bp = hs;
+    let mut prev_eol = 0u64;
     while bp + 64 <= he {
         let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
-        let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec);
-        if fm != 0 {
-            let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
-            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
+        let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
+        let line_starts = (eolm << 1) | prev_eol;
+        prev_eol = eolm >> 63;
+        if line_starts != 0 {
+            let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec);
+            let cand = line_starts & fm;
+            if cand != 0 {
+                check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_avx512);
+            }
         }
         bp += 64;
     }
     if bp < he {
         let (actual_bp, valid_mask) = header_tail_window!(64, u64, bp, hs, he, total);
         let dat = unsafe { _mm512_loadu_si512(ptr.add(actual_bp) as *const __m512i) };
-        let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec) & valid_mask;
-        if fm != 0 {
-            let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
-            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
+        let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
+        let line_starts = ((eolm << 1) | prev_eol) & valid_mask;
+        if line_starts != 0 {
+            let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec);
+            let cand = line_starts & fm;
+            if cand != 0 {
+                check_candidates!(ptr, actual_bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_avx512);
+            }
         }
     }
     None
@@ -889,44 +1162,59 @@ unsafe fn get_header_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
     let nlen = name.len();
     let b0 = unsafe { *name.get_unchecked(0) };
     let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
+    let blast = unsafe { *name.get_unchecked(nlen - 1) };
+    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
     let cr_vec = _mm256_set1_epi8(b'\r' as i8);
     let lf_vec = _mm256_set1_epi8(b'\n' as i8);
     let fold_vec = _mm256_set1_epi8(fold_mask as i8);
     let target_vec = _mm256_set1_epi8(target as i8);
     let mut bp = hs;
-    // 64-byte (2x AVX2) main loop with fast skip when no byte matches name[0].
+    let mut prev_eol = 0u64;
+    // 64-byte (2x AVX2) main loop gated on line_starts (CR/LF + carry).
     while bp + 64 <= he {
         let d0 = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
         let d1 = unsafe { _mm256_loadu_si256(ptr.add(bp + 32) as *const __m256i) };
-        let eq0 = _mm256_cmpeq_epi8(_mm256_or_si256(d0, fold_vec), target_vec);
-        let eq1 = _mm256_cmpeq_epi8(_mm256_or_si256(d1, fold_vec), target_vec);
-        let fm0 = _mm256_movemask_epi8(eq0) as u32 as u64;
-        let fm1 = _mm256_movemask_epi8(eq1) as u32 as u64;
-        let fm = fm0 | (fm1 << 32);
-        if fm != 0 {
-            let eol0 = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d0, lf_vec), _mm256_cmpeq_epi8(d0, cr_vec))) as u32 as u64;
-            let eol1 = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d1, lf_vec), _mm256_cmpeq_epi8(d1, cr_vec))) as u32 as u64;
-            let eolm = eol0 | (eol1 << 32);
-            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
+        let eol0 = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d0, lf_vec), _mm256_cmpeq_epi8(d0, cr_vec))) as u32 as u64;
+        let eol1 = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d1, lf_vec), _mm256_cmpeq_epi8(d1, cr_vec))) as u32 as u64;
+        let eolm = eol0 | (eol1 << 32);
+        let line_starts = (eolm << 1) | prev_eol;
+        prev_eol = eolm >> 63;
+        if line_starts != 0 {
+            let fm0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(d0, fold_vec), target_vec)) as u32 as u64;
+            let fm1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(d1, fold_vec), target_vec)) as u32 as u64;
+            let cand = line_starts & (fm0 | (fm1 << 32));
+            if cand != 0 {
+                check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_avx2);
+            }
         }
         bp += 64;
     }
+    let mut prev_eol32 = prev_eol as u32;
     if bp + 32 <= he {
         let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-        let fm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32;
-        if fm != 0 {
-            let eolm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32;
-            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
+        let eolm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32;
+        let line_starts = (eolm << 1) | prev_eol32;
+        prev_eol32 = eolm >> 31;
+        if line_starts != 0 {
+            let fm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32;
+            let cand = line_starts & fm;
+            if cand != 0 {
+                check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_avx2);
+            }
         }
         bp += 32;
     }
     if bp < he {
         let (actual_bp, valid_mask) = header_tail_window!(32, u32, bp, hs, he, total);
         let dat = unsafe { _mm256_loadu_si256(ptr.add(actual_bp) as *const __m256i) };
-        let fm = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32) & valid_mask;
-        if fm != 0 {
-            let eolm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32;
-            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
+        let eolm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32;
+        let line_starts = ((eolm << 1) | prev_eol32) & valid_mask;
+        if line_starts != 0 {
+            let fm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32;
+            let cand = line_starts & fm;
+            if cand != 0 {
+                check_candidates!(ptr, actual_bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_avx2);
+            }
         }
     }
     None
@@ -947,27 +1235,39 @@ unsafe fn get_header_sse42(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opt
     let nlen = name.len();
     let b0 = unsafe { *name.get_unchecked(0) };
     let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
+    let blast = unsafe { *name.get_unchecked(nlen - 1) };
+    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
     let cr_vec = _mm_set1_epi8(b'\r' as i8);
     let lf_vec = _mm_set1_epi8(b'\n' as i8);
     let fold_vec = _mm_set1_epi8(fold_mask as i8);
     let target_vec = _mm_set1_epi8(target as i8);
     let mut bp = hs;
+    let mut prev_eol = 0u16;
     while bp + 16 <= he {
         let dat = unsafe { _mm_loadu_si128(ptr.add(bp) as *const __m128i) };
-        let fm = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16;
-        if fm != 0 {
-            let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
-            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
+        let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
+        let line_starts = (eolm << 1) | prev_eol;
+        prev_eol = eolm >> 15;
+        if line_starts != 0 {
+            let fm = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16;
+            let cand = line_starts & fm;
+            if cand != 0 {
+                check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_sse42);
+            }
         }
         bp += 16;
     }
     if bp < he {
         let (actual_bp, valid_mask) = header_tail_window!(16, u16, bp, hs, he, total);
         let dat = unsafe { _mm_loadu_si128(ptr.add(actual_bp) as *const __m128i) };
-        let fm = (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16) & valid_mask;
-        if fm != 0 {
-            let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
-            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
+        let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
+        let line_starts = ((eolm << 1) | prev_eol) & valid_mask;
+        if line_starts != 0 {
+            let fm = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16;
+            let cand = line_starts & fm;
+            if cand != 0 {
+                check_candidates!(ptr, actual_bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_sse42);
+            }
         }
     }
     None
@@ -986,29 +1286,44 @@ unsafe fn get_header_neon(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
     let nlen = name.len();
     let b0 = unsafe { *name.get_unchecked(0) };
     let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
+    let blast = unsafe { *name.get_unchecked(nlen - 1) };
+    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
     let bit_mask = unsafe { vld1q_u8(BIT_MASK.as_ptr()) };
     let cr_vec = vdupq_n_u8(b'\r');
     let lf_vec = vdupq_n_u8(b'\n');
     let fold_vec = vdupq_n_u8(fold_mask);
     let target_vec = vdupq_n_u8(target);
     let mut bp = hs;
+    let mut prev_eol = 0u16;
     while bp + 16 <= he {
         let dat = unsafe { vld1q_u8(ptr.add(bp)) };
-        let eq = vceqq_u8(vorrq_u8(dat, fold_vec), target_vec);
-        if vmaxvq_u8(eq) != 0 {
-            let fm = unsafe { neon_movemask(eq, bit_mask) };
-            let eolm = unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec)), bit_mask) };
-            check_candidates!(buf, ptr, bp, bp > hs, fm, eolm, nlen, he, name);
+        let eol_v = vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec));
+        if vmaxvq_u8(eol_v) != 0 || prev_eol != 0 {
+            let eolm = unsafe { neon_movemask(eol_v, bit_mask) };
+            let line_starts = (eolm << 1) | prev_eol;
+            prev_eol = eolm >> 15;
+            if line_starts != 0 {
+                let fm = unsafe { neon_movemask(vceqq_u8(vorrq_u8(dat, fold_vec), target_vec), bit_mask) };
+                let cand = line_starts & fm;
+                if cand != 0 {
+                    check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_neon);
+                }
+            }
         }
         bp += 16;
     }
     if bp < he {
         let (actual_bp, valid_mask) = header_tail_window!(16, u16, bp, hs, he, total);
         let dat = unsafe { vld1q_u8(ptr.add(actual_bp)) };
-        let fm = unsafe { neon_movemask(vceqq_u8(vorrq_u8(dat, fold_vec), target_vec), bit_mask) } & valid_mask;
-        if fm != 0 {
-            let eolm = unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec)), bit_mask) };
-            check_candidates!(buf, ptr, actual_bp, actual_bp == bp && bp > hs, fm, eolm, nlen, he, name);
+        let eol_v = vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec));
+        let eolm = unsafe { neon_movemask(eol_v, bit_mask) };
+        let line_starts = ((eolm << 1) | prev_eol) & valid_mask;
+        if line_starts != 0 {
+            let fm = unsafe { neon_movemask(vceqq_u8(vorrq_u8(dat, fold_vec), target_vec), bit_mask) };
+            let cand = line_starts & fm;
+            if cand != 0 {
+                check_candidates!(ptr, actual_bp, cand, nlen, he, name, last_fold, last_target, extract_value_span_neon);
+            }
         }
     }
     None
@@ -2124,6 +2439,97 @@ mod lazy_tests {
         assert_get_header_all_tiers(sample, &head_inv, b"Host", "hs_gt_he");
         let head_oob = LazyHead { headers_start: 16, headers_end: 999, ..LazyHead::default() };
         assert_get_header_all_tiers(sample, &head_oob, b"Host", "he_gt_len");
+    }
+
+    #[test]
+    fn get_header_all_tiers_multi_kb_values_parity() {
+        // Test 4KB+ header values both on line 0 (first_line_match_fast -> SIMD)
+        // and on later lines (get_header_* -> tier SIMD EOL scanner), across
+        // varying tail alignments and terminators.
+        for &term in &[&b"\r\n"[..], &b"\n"[..], &b"\r"[..]] {
+            for &val_len in &[4095usize, 4096, 4097, 4127, 4128, 4159, 4160, 4200] {
+                // Case 1: 4KB+ value on the very first header line.
+                let mut first_big = b"GET / HTTP/1.1\r\nX-Big:   ".to_vec();
+                first_big.resize(first_big.len() + val_len, b'a');
+                first_big.extend_from_slice(b" \t ");
+                first_big.extend_from_slice(term);
+                first_big.extend_from_slice(b"Host: example.com");
+                first_big.extend_from_slice(term);
+                let he1 = first_big.len();
+                first_big.extend_from_slice(b"\r\n");
+                let h1 = LazyHead { headers_start: 16, headers_end: he1 as u32, ..LazyHead::default() };
+                let s1 = get_header(&first_big, &h1, b"X-Big").unwrap();
+                assert_eq!(s1.len as usize, val_len);
+                assert_get_header_all_tiers(&first_big, &h1, b"X-Big", "first_line_4kb");
+                assert_get_header_all_tiers(&first_big, &h1, b"x-big", "first_line_4kb_ci");
+                assert_get_header_all_tiers(&first_big, &h1, b"Host", "after_first_line_4kb");
+                assert_get_header_all_tiers(&first_big, &h1, b"Z-Missing", "missing_after_first_4kb");
+
+                // Case 2: 4KB+ value on a later header line, preceded by another long value.
+                let mut later_big = b"GET / HTTP/1.1\r\nHost: example.com".to_vec();
+                later_big.extend_from_slice(term);
+                later_big.extend_from_slice(b"Cookie: ");
+                later_big.resize(later_big.len() + 2048, b'z');
+                later_big.extend_from_slice(term);
+                later_big.extend_from_slice(b"X-Big: \t ");
+                later_big.resize(later_big.len() + val_len, b'b');
+                later_big.extend_from_slice(b"  ");
+                later_big.extend_from_slice(term);
+                later_big.extend_from_slice(b"X-After: ok");
+                later_big.extend_from_slice(term);
+                let he2 = later_big.len();
+                later_big.extend_from_slice(b"\r\n");
+                let h2 = LazyHead { headers_start: 16, headers_end: he2 as u32, ..LazyHead::default() };
+                let s2 = get_header(&later_big, &h2, b"X-Big").unwrap();
+                assert_eq!(s2.len as usize, val_len);
+                assert_get_header_all_tiers(&later_big, &h2, b"X-Big", "later_line_4kb");
+                assert_get_header_all_tiers(&later_big, &h2, b"Cookie", "cookie_2kb");
+                assert_get_header_all_tiers(&later_big, &h2, b"X-After", "after_later_4kb");
+                assert_get_header_all_tiers(&later_big, &h2, b"Z-Missing", "z_missing_later_4kb");
+                assert_get_header_all_tiers(&later_big, &h2, b"!-Missing", "bang_missing_later_4kb");
+            }
+        }
+    }
+
+    #[test]
+    fn get_header_all_tiers_shared_prefix_and_short_names_parity() {
+        let mut buf = b"GET /api HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
+        for i in 0..40usize {
+            let line = format!("X-Header-{:02}: value-number-{:02}\r\n", i, i);
+            buf.extend_from_slice(line.as_bytes());
+        }
+        buf.extend_from_slice(b"X-Alpha-A: alpha-a\r\n");
+        buf.extend_from_slice(b"X-Alpha-B: alpha-b\r\n");
+        buf.extend_from_slice(b"A-: two-byte-nonalpha\r\n");
+        buf.extend_from_slice(b"Ab: two-byte-alpha\r\n");
+        buf.extend_from_slice(b"K: one-byte\r\n");
+        buf.extend_from_slice(b"Cookie: session=abc123\r\n\r\n");
+        let (head, _) = parse_head(&buf).unwrap();
+
+        for i in 0..40usize {
+            let name = format!("X-Header-{:02}", i);
+            let lower = format!("x-header-{:02}", i);
+            let expected_val = format!("value-number-{:02}", i);
+            let span = get_header(&buf, &head, name.as_bytes()).unwrap();
+            assert_eq!(&buf[span.off as usize..(span.off + span.len) as usize], expected_val.as_bytes());
+            assert_get_header_all_tiers(&buf, &head, name.as_bytes(), "shared_prefix_exact");
+            assert_get_header_all_tiers(&buf, &head, lower.as_bytes(), "shared_prefix_ci");
+        }
+        for q in [
+            &b"X-Header-99"[..],
+            &b"X-Missing"[..],
+            &b"X-Alpha-a"[..],
+            &b"X-Alpha-b"[..],
+            &b"X-Alpha-c"[..],
+            &b"a-"[..],
+            &b"A\r"[..],
+            &b"aB"[..],
+            &b"k"[..],
+            &b"Cookie"[..],
+            &b"Z-Missing"[..],
+        ] {
+            assert_get_header_all_tiers(&buf, &head, q, "shared_prefix_extra");
+        }
     }
 
     fn scalar_has_folded_line(buf: &[u8], hs: usize, he: usize) -> bool {
