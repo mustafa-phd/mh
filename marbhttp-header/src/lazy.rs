@@ -18,7 +18,7 @@
 use crate::span::{Span, Error, parse_request_line};
 /// The output of `parse_head`: request-line spans plus the header
 /// range. Headers are parsed on demand with `get_header`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LazyHead { pub method: Span, pub path: Span, pub version: u8, pub headers_start: u32, pub headers_end: u32 }
 // SAFETY: caller must have checked has_avx512(), total >= 64,
 // and 1 <= headers_start <= total with buf[headers_start - 1] == b'\n'.
@@ -217,16 +217,23 @@ fn scalar_blank_scan(buf: &[u8], headers_start: usize) -> Option<usize> {
 /// Parses the request line and finds the header range without parsing
 /// any header. Returns the head and the consumed head length.
 /// `Incomplete` when no blank line is present yet; `Invalid` on a
-/// malformed request line or an input larger than 1 MiB.
+/// malformed request line or on a head that does not complete within
+/// 1 MiB (a larger buffer with a small head still parses).
 #[inline]
 pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
-    let total = buf.len();
-    // Bounds every as u32 below (same limit as the span parser).
-    if total > crate::simd::MAX_TOTAL { return Err(Error::Invalid); }
+    let oversized = buf.len() > crate::simd::MAX_TOTAL;
+    // The cap bounds the HEAD, not the buffer (matching span::parse_request_internal):
+    // every scanned offset stays within MAX_TOTAL so `as u32` below is bounded.
+    let head = if oversized { &buf[..crate::simd::MAX_TOTAL] } else { buf };
+    let total = head.len();
     // Request line via the shared helper, not a local copy.
     // Same verdicts: validate before Incomplete,
     // bad path byte with no space before EOF is Invalid.
-    let (method, path, version, headers_start) = parse_request_line(buf, 0)?;
+    let (method, path, version, headers_start) = match parse_request_line(head, 0) {
+        Ok(v) => v,
+        Err(Error::Incomplete) if oversized => return Err(Error::Invalid),
+        Err(e) => return Err(e),
+    };
     // Blank-line search, fastest first, correctness preserved by fallback.
     // Immediate check first:
     // for "\r\n\r\n" starting AT headers_start, but the real pattern
@@ -239,8 +246,8 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
     // (Incomplete), not a missed blank. The scalar scan survives
     // only as a debug_assert and as the non-SIMD path.
     let mut end: Option<usize> = None;
-    if headers_start < total && unsafe { *buf.get_unchecked(headers_start) } == b'\n' { end = Some(headers_start); }
-    if end.is_none() && headers_start + 1 < total && unsafe { *buf.get_unchecked(headers_start) } == b'\r' && unsafe { *buf.get_unchecked(headers_start + 1) } == b'\n' { end = Some(headers_start); }
+    if headers_start < total && unsafe { *head.get_unchecked(headers_start) } == b'\n' { end = Some(headers_start); }
+    if end.is_none() && headers_start + 1 < total && unsafe { *head.get_unchecked(headers_start) } == b'\r' && unsafe { *head.get_unchecked(headers_start + 1) } == b'\n' { end = Some(headers_start); }
     let mut used_simd = false;
     if end.is_none() {
         #[cfg(target_arch = "x86_64")]
@@ -248,13 +255,13 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
             let f = crate::simd::runtime::feature_bits();
             if f & crate::simd::runtime::FEAT_AVX512 != 0 && total >= 64 {
                 used_simd = true;
-                end = unsafe { blank_search_avx512(buf, headers_start, total) };
+                end = unsafe { blank_search_avx512(head, headers_start, total) };
             } else if f & crate::simd::runtime::FEAT_AVX2 != 0 && total >= 32 {
                 used_simd = true;
-                end = unsafe { blank_search_avx2(buf, headers_start, total) };
+                end = unsafe { blank_search_avx2(head, headers_start, total) };
             } else if f & crate::simd::runtime::FEAT_SSE42 != 0 && total >= 16 {
                 used_simd = true;
-                end = unsafe { blank_search_sse42(buf, headers_start, total) };
+                end = unsafe { blank_search_sse42(head, headers_start, total) };
             }
         }
         #[cfg(target_arch = "x86")]
@@ -262,17 +269,17 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
             let f = crate::simd::runtime::feature_bits();
             if f & crate::simd::runtime::FEAT_AVX2 != 0 && total >= 32 {
                 used_simd = true;
-                end = unsafe { blank_search_avx2(buf, headers_start, total) };
+                end = unsafe { blank_search_avx2(head, headers_start, total) };
             } else if f & crate::simd::runtime::FEAT_SSE42 != 0 && total >= 16 {
                 used_simd = true;
-                end = unsafe { blank_search_sse42(buf, headers_start, total) };
+                end = unsafe { blank_search_sse42(head, headers_start, total) };
             }
         }
         #[cfg(target_arch = "aarch64")]
         {
             if total >= 16 {
                 used_simd = true;
-                end = unsafe { blank_search_neon(buf, headers_start, total) };
+                end = unsafe { blank_search_neon(head, headers_start, total) };
             }
         }
     }
@@ -285,13 +292,16 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
             // assert the scalar scan finds nothing, catching
             // regressions.
             #[cfg(debug_assertions)]
-            debug_assert_eq!(scalar_blank_scan(buf, headers_start), None);
-            return Err(Error::Incomplete);
+            debug_assert_eq!(scalar_blank_scan(head, headers_start), None);
+            return Err(if oversized { Error::Invalid } else { Error::Incomplete });
         }
-        end = blank_search_swar(buf, headers_start);
+        end = blank_search_swar(head, headers_start);
     }
-    let e = match end { Some(x) => x, None => return Err(Error::Incomplete) };
-    let consumed = if e + 1 < total && buf[e] == b'\r' && buf[e + 1] == b'\n' { e + 2 } else { e + 1 };
+    let e = match end {
+        Some(x) => x,
+        None => return Err(if oversized { Error::Invalid } else { Error::Incomplete }),
+    };
+    let consumed = if e + 1 < total && head[e] == b'\r' && head[e + 1] == b'\n' { e + 2 } else { e + 1 };
     Ok((LazyHead { method, path, version, headers_start: headers_start as u32, headers_end: e as u32 }, consumed))
 }
 // SAFETY: caller must have checked NEON availability and passed a valid
@@ -2145,5 +2155,29 @@ mod lazy_tests {
         assert!(has_folded_line(sample, &LazyHead { headers_start: 20, headers_end: 16, ..LazyHead::default() }));
         assert!(has_folded_line(sample, &LazyHead { headers_start: 16, headers_end: 999, ..LazyHead::default() }));
         assert!(has_folded_line(sample, &LazyHead { headers_start: 999, headers_end: 999, ..LazyHead::default() }));
+    }
+
+    #[test]
+    fn parse_head_accepts_small_head_with_large_body_and_rejects_oversized_head() {
+        let head_bytes = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2097152\r\n\r\n";
+        let mut large_body_buf = Vec::with_capacity(head_bytes.len() + 2 * 1024 * 1024);
+        large_body_buf.extend_from_slice(head_bytes);
+        large_body_buf.resize(head_bytes.len() + 2 * 1024 * 1024, b'x');
+
+        let (h_large, consumed_large) = parse_head(&large_body_buf).unwrap();
+        let (h_small, consumed_small) = parse_head(head_bytes).unwrap();
+        assert_eq!(consumed_large, head_bytes.len());
+        assert_eq!(consumed_large, consumed_small);
+        assert_eq!(h_large, h_small);
+
+        // Head exceeding MAX_TOTAL without a blank line must return Invalid, not Incomplete.
+        let mut oversized_head = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ".to_vec();
+        oversized_head.resize(crate::simd::MAX_TOTAL + 64, b'a');
+        assert_eq!(parse_head(&oversized_head), Err(Error::Invalid));
+
+        // Request line itself exceeding MAX_TOTAL without CRLF must also return Invalid.
+        let mut oversized_req_line = b"GET /".to_vec();
+        oversized_req_line.resize(crate::simd::MAX_TOTAL + 64, b'a');
+        assert_eq!(parse_head(&oversized_req_line), Err(Error::Invalid));
     }
 }

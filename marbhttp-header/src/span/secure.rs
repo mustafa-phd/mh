@@ -111,7 +111,7 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &RequestN<N>, n: usize, conf
             if out.count > config.max_headers { return Err(SecureError::TooLarge); }
             f.finish(buf, Some(out.method), Some(out.path), out.version, None)?
         }
-        None => marbhttp_header_secure::validate_request_headers(buf, &out.headers[..out.count], config, Some(out.path), out.version, Some(out.method), true)?,
+        None => marbhttp_header_secure::validate_preparsed_request_headers(buf, &out.headers[..out.count], config, Some(out.path), out.version, Some(out.method))?,
     };
     Ok(SecureStatus::Complete(SecureOutcome { consumed: n, method: out.method, path: out.path, version: out.version, header_count: out.count, content_length: meta.content_length, is_chunked: meta.is_chunked, host: meta.host, upgrade: meta.upgrade, h2c_upgrade: meta.h2c_upgrade }))
 }
@@ -183,12 +183,16 @@ pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut
     let cfg = SecureConfig { max_headers: N, ..Default::default() };
     parse_request_secure_resume(buf, out, cursor, &cfg)
 }
-/// Response validator facade over marbhttp-header-secure: the
-/// header types are the secure crate's own, so the slice is
-/// validated in place by the one secure implementation. A
-/// count beyond the slice, or beyond the facade cap of 64,
-/// is Invalid.
+/// Response validator facade over `marbhttp_header_secure::validate_response_headers`:
+/// the header types are the secure crate's own, so the first `count` entries of
+/// `headers` are validated in place by the single secure implementation.
+///
+/// Header count limits are delegated to `config.max_headers` (returning
+/// `SecureError::TooLarge` when exceeded). A `count` beyond `headers.len()`
+/// returns `SecureError::Parse(ParseError::Invalid)`. Callers holding a
+/// `&[Header]` slice (such as `resp.headers_slice()`) may also call
+/// [`marbhttp_header_secure::validate_response_headers`] directly.
 pub fn validate_response_headers(buf: &[u8], headers: &[Header], count: usize, config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
-    if count > headers.len() || count > 64 { return Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)); }
+    if count > headers.len() { return Err(SecureError::Parse(marbhttp_header_secure::ParseError::Invalid)); }
     marbhttp_header_secure::validate_response_headers(buf, &headers[..count], config, version, status)
 }

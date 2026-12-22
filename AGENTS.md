@@ -17,6 +17,7 @@ Run all of the following locally before opening or updating a PR:
 ```bash
 cargo test --release --workspace
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
 ```
 

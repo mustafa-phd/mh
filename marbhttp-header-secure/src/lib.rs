@@ -29,6 +29,16 @@ pub struct Header { pub name: Span, pub value: Span }
 /// Syntax-parse failure, mirroring marbhttp-header's Error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError { Incomplete, Invalid, TooManyHeaders }
+impl core::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match *self {
+            ParseError::Incomplete => "incomplete HTTP message",
+            ParseError::Invalid => "invalid HTTP syntax",
+            ParseError::TooManyHeaders => "too many HTTP headers",
+        })
+    }
+}
+impl core::error::Error for ParseError {}
 /// Configuration for the secure entry point. Hardcoded
 /// limits are a bug for a library used by both an edge CDN (small
 /// headers, strict) and an internal RPC (larger headers, looser):
@@ -40,8 +50,10 @@ pub enum ParseError { Incomplete, Invalid, TooManyHeaders }
 /// Default header cap for the secure entry.
 const DEFAULT_MAX_HEADERS: usize = 48;
 /// Configuration for `parse_request_secure`. All limits are tunable;
-/// the defaults are fail-closed. Adding a field is a breaking change
-/// for struct literals; prefer `..Default::default()`.
+/// the defaults are fail-closed. Prefer constructing via
+/// [`SecureConfig::new()`] and `with_*` builder methods (or
+/// `..Default::default()`) rather than exhaustive struct literals,
+/// so future fields can be added cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecureConfig {
     /// Maximum consumed header length, in bytes (default 65,536).
@@ -188,11 +200,73 @@ impl Default for SecureConfig {
 /// OpenTelemetry) without parsing a string. `Parse` wraps the
 /// span parser's own error; the rest are framing rejections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SecureError { Parse(ParseError), TooLarge, DuplicateContentLength, DuplicateTransferEncoding, ContentLengthAndTransferEncoding, DuplicateHost, MissingHost, MissingBodyLength, UnknownMethod, MalformedMethod, HostAuthorityMismatch, UnderscoreInHeaderName, MalformedContentLength, ContentLengthTooLarge, MalformedTransferEncoding, MalformedHost, MalformedRequestTarget, MalformedHeaderName, MalformedHeaderValue, BareLineEnding, UnexpectedBody, TooManyLeadingEmptyLines, ConnectionListsFramingHeader, TargetTooLarge }
-impl core::fmt::Display for SecureError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{:?}", self) }
+pub enum SecureError {
+    Parse(ParseError),
+    TooLarge,
+    DuplicateContentLength,
+    DuplicateTransferEncoding,
+    ContentLengthAndTransferEncoding,
+    DuplicateHost,
+    MissingHost,
+    /// Unused legacy variant: no parser or validator in the workspace constructs it.
+    #[deprecated(since = "0.1.1", note = "unused variant; no parser or validator constructs it")]
+    MissingBodyLength,
+    UnknownMethod,
+    MalformedMethod,
+    HostAuthorityMismatch,
+    UnderscoreInHeaderName,
+    MalformedContentLength,
+    ContentLengthTooLarge,
+    MalformedTransferEncoding,
+    MalformedHost,
+    MalformedRequestTarget,
+    MalformedHeaderName,
+    MalformedHeaderValue,
+    BareLineEnding,
+    UnexpectedBody,
+    TooManyLeadingEmptyLines,
+    ConnectionListsFramingHeader,
+    TargetTooLarge,
 }
-impl core::error::Error for SecureError {}
+impl core::fmt::Display for SecureError {
+    #[allow(deprecated)]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SecureError::Parse(err) => core::fmt::Display::fmt(err, f),
+            SecureError::TooLarge => f.write_str("HTTP header section exceeds configured limit"),
+            SecureError::DuplicateContentLength => f.write_str("duplicate Content-Length header"),
+            SecureError::DuplicateTransferEncoding => f.write_str("duplicate Transfer-Encoding header"),
+            SecureError::ContentLengthAndTransferEncoding => f.write_str("conflicting Content-Length and Transfer-Encoding headers"),
+            SecureError::DuplicateHost => f.write_str("duplicate Host header"),
+            SecureError::MissingHost => f.write_str("missing Host header"),
+            SecureError::MissingBodyLength => f.write_str("missing body length header"),
+            SecureError::UnknownMethod => f.write_str("unknown HTTP method"),
+            SecureError::MalformedMethod => f.write_str("malformed HTTP method"),
+            SecureError::HostAuthorityMismatch => f.write_str("Host header does not match request-target authority"),
+            SecureError::UnderscoreInHeaderName => f.write_str("underscore not allowed in header name"),
+            SecureError::MalformedContentLength => f.write_str("malformed Content-Length header"),
+            SecureError::ContentLengthTooLarge => f.write_str("Content-Length exceeds configured maximum"),
+            SecureError::MalformedTransferEncoding => f.write_str("malformed Transfer-Encoding header"),
+            SecureError::MalformedHost => f.write_str("malformed Host header"),
+            SecureError::MalformedRequestTarget => f.write_str("malformed request-target"),
+            SecureError::MalformedHeaderName => f.write_str("malformed header name"),
+            SecureError::MalformedHeaderValue => f.write_str("malformed header value"),
+            SecureError::BareLineEnding => f.write_str("bare line ending not allowed"),
+            SecureError::UnexpectedBody => f.write_str("unexpected body framing header for method or status"),
+            SecureError::TooManyLeadingEmptyLines => f.write_str("too many leading empty lines"),
+            SecureError::ConnectionListsFramingHeader => f.write_str("Connection header lists forbidden framing header"),
+            SecureError::TargetTooLarge => f.write_str("request-target exceeds configured maximum length"),
+        }
+    }
+}
+impl core::error::Error for SecureError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            SecureError::Parse(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 /// Framing metadata returned by `parse_request_secure`, so the caller
 /// never re-parses Content-Length or re-searches for Host /
 /// Transfer-Encoding. `content_length` is `None` and `is_chunked`
@@ -1244,6 +1318,7 @@ const FS_SEEN_UPGRADE_H2C: u16 = 1 << 10;
 const FS_SEEN_UPGRADE: u16 = 1 << 11;
 const FS_HOST_UNCHECKED: u16 = 1 << 12;
 
+#[derive(Clone, Debug)]
 pub struct FramingState {
     crlf_ok: bool,
     error: Option<SecureError>,
@@ -1833,6 +1908,7 @@ pub fn validate_response_headers(buf: &[u8], headers: &[Header], config: &Secure
 /// never skipped; with trusted=true the caller asserts the spans are
 /// syntax-validated, and a forged non-tchar name passed with
 /// trusted=true is a caller contract violation, not a validator gap.
+#[deprecated(since = "0.1.1", note = "use validate_request_headers_strict or validate_preparsed_request_headers")]
 #[inline]
 pub fn validate_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>, trusted: bool) -> Result<SecureMetadata, SecureError> {
     if trusted {
@@ -1847,7 +1923,7 @@ pub fn validate_request_headers(buf: &[u8], headers: &[Header], config: &SecureC
 /// `config.strict_crlf`), and all framing rules.
 #[inline]
 pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> {
-    validate_request_headers(buf, headers, config, path, version, method, false)
+    validate_headers_loop::<false>(buf, headers, config, SecureKind::Request, path, version, method, None)
 }
 /// Request validation over header spans already syntax-validated by
 /// `marbhttp-header`'s parser in the same call (skips redundant OWS
@@ -1856,7 +1932,7 @@ pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &
 /// for any caller-supplied or untrusted spans.
 #[inline]
 pub fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> {
-    validate_request_headers(buf, headers, config, path, version, method, true)
+    validate_headers_loop::<true>(buf, headers, config, SecureKind::Request, path, version, method, None)
 }
 #[cfg(all(test, not(feature = "std")))]
 extern crate std;
@@ -1888,12 +1964,12 @@ mod tests {
         let hs = split(buf);
         let method = Span { off: 0, len: 3 };
         let path = Span { off: 4, len: 2 };
-        validate_request_headers(buf, &hs, &cfg(), Some(path), 1, Some(method), false)
+        validate_request_headers_strict(buf, &hs, &cfg(), Some(path), 1, Some(method))
     }
     fn req_path(buf: &[u8]) -> Result<SecureMetadata, SecureError> {
         let hs = split(buf);
         let path_len = buf.windows(5).position(|w| w == b" HTTP").unwrap() - 4;
-        validate_request_headers(buf, &hs, &cfg(), Some(Span { off: 4, len: path_len as u32 }), 1, Some(Span { off: 0, len: 3 }), false)
+        validate_request_headers_strict(buf, &hs, &cfg(), Some(Span { off: 4, len: path_len as u32 }), 1, Some(Span { off: 0, len: 3 }))
     }
     fn resp(buf: &[u8], version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
         let hs = split(buf);
@@ -1908,7 +1984,7 @@ mod tests {
     #[test]
     fn te_not_chunked_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedTransferEncoding); }
     #[test]
-    fn te_http10_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 4, len: 2 }), 0, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::MalformedTransferEncoding); }
+    fn te_http10_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 4, len: 2 }), 0, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedTransferEncoding); }
     #[test]
     fn missing_host_http11_rejected() { let b = b"GET /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MissingHost); }
     #[test]
@@ -1916,7 +1992,7 @@ mod tests {
     #[test]
     fn underscore_strict_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX_Custom: v\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::UnderscoreInHeaderName); }
     #[test]
-    fn obscured_security_name_rejected_when_lenient() { let mut c = cfg(); c.strict_no_underscores = false; let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent_Length: 5\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers(b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::UnderscoreInHeaderName); }
+    fn obscured_security_name_rejected_when_lenient() { let mut c = cfg(); c.strict_no_underscores = false; let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent_Length: 5\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers_strict(b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::UnderscoreInHeaderName); }
     #[test]
     fn tchar_name_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nBad;Name: v\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedHeaderName); }
     #[test]
@@ -1930,35 +2006,35 @@ mod tests {
     #[test]
     fn valid_request_metadata() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 42\r\n\r\n"; let m = req(b).unwrap(); assert_eq!(m.content_length, Some(42)); assert!(!m.is_chunked); assert!(m.host.is_some()); }
     #[test]
-    fn request_target_mismatch_rejected() { let b = b"GET http://evil.com/ HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); let path = Span { off: 4, len: 17 }; assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(path), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::HostAuthorityMismatch); }
+    fn request_target_mismatch_rejected() { let b = b"GET http://evil.com/ HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); let path = Span { off: 4, len: 17 }; assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(path), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::HostAuthorityMismatch); }
     #[test]
     fn response_validator_no_host_and_status_body() { let b = b"GET /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n"; assert!(resp(b, 1, Some(200)).is_ok()); assert_eq!(resp(b, 1, Some(204)).unwrap_err(), SecureError::UnexpectedBody); }
     #[test]
-    fn post_without_body_length_ok() { let b = b"POST /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); let m = validate_request_headers(b, &hs, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 }), false).unwrap(); assert_eq!(m.content_length, None); assert!(!m.is_chunked); }
+    fn post_without_body_length_ok() { let b = b"POST /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); let m = validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 })).unwrap(); assert_eq!(m.content_length, None); assert!(!m.is_chunked); }
     #[test]
     fn put_without_body_length_ok() { let b = b"PUT /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; let m = req(b).unwrap(); assert_eq!(m.content_length, None); assert!(!m.is_chunked); }
     #[test]
     fn empty_port_host_accepted() { let b = b"GET /x HTTP/1.1\r\nHost: a.com:\r\n\r\n"; assert!(req(b).is_ok()); let b = b"GET /x HTTP/1.1\r\nHost: [::1]:\r\n\r\n"; assert!(req(b).is_ok()); }
     #[test]
-    fn connect_empty_port_rejected() { let b = b"CONNECT a.com: HTTP/1.1\r\nHost: a.com:\r\n\r\n"; let hs = split(b); let method = Span { off: 0, len: 7 }; let path = Span { off: 8, len: 6 }; assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(path), 1, Some(method), false).unwrap_err(), SecureError::MalformedRequestTarget); }
+    fn connect_empty_port_rejected() { let b = b"CONNECT a.com: HTTP/1.1\r\nHost: a.com:\r\n\r\n"; let hs = split(b); let method = Span { off: 0, len: 7 }; let path = Span { off: 8, len: 6 }; assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(path), 1, Some(method)).unwrap_err(), SecureError::MalformedRequestTarget); }
     #[test]
     fn absolute_empty_port_matches_host() { let b = b"GET http://a.com:/x HTTP/1.1\r\nHost: a.com\r\n\r\n"; assert!(req_path(b).is_ok()); let b = b"GET http://a.com/x HTTP/1.1\r\nHost: a.com:\r\n\r\n"; assert!(req_path(b).is_ok()); }
     #[test]
     fn upgrade_metadata_and_h2c_signal() {
         let b = b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: websocket\r\n\r\n";
-        let m = validate_request_headers(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m = validate_request_headers_strict(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert_eq!(m.upgrade.map(|sp| &b[sp.off as usize..(sp.off + sp.len) as usize]), Some(&b"websocket"[..]));
         assert!(!m.h2c_upgrade);
         let b = b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n";
-        let m = validate_request_headers(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m = validate_request_headers_strict(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert!(m.h2c_upgrade);
         // h2c listed without the settings header is not the upgrade shape.
         let b = b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: websocket, H2C\r\n\r\n";
-        let m = validate_request_headers(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m = validate_request_headers_strict(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert!(!m.h2c_upgrade);
         // No Upgrade header: both signals empty.
         let b = b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n";
-        let m = validate_request_headers(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m = validate_request_headers_strict(b, &split(b), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert_eq!(m.upgrade, None); assert!(!m.h2c_upgrade);
     }
     #[test]
@@ -1966,61 +2042,61 @@ mod tests {
         let mut on = cfg(); on.allow_browser_target = true;
         for t in ["/search?q=a[0]", "/a|b", "/x{y}", "/a^b", "/a`b", "/a\"b", "/a<b>", "/a\\b"] {
             let b = format!("GET {t} HTTP/1.1\r\nHost: a.com\r\n\r\n").into_bytes();
-            assert_eq!(validate_request_headers(&b, &split(&b), &cfg(), Some(Span { off: 4, len: t.len() as u32 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::MalformedRequestTarget, "default rejects {t}");
-            assert!(validate_request_headers(&b, &split(&b), &on, Some(Span { off: 4, len: t.len() as u32 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok(), "knob accepts {t}");
+            assert_eq!(validate_request_headers_strict(&b, &split(&b), &cfg(), Some(Span { off: 4, len: t.len() as u32 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedRequestTarget, "default rejects {t}");
+            assert!(validate_request_headers_strict(&b, &split(&b), &on, Some(Span { off: 4, len: t.len() as u32 }), 1, Some(Span { off: 0, len: 3 })).is_ok(), "knob accepts {t}");
         }
         // Absolute-form path+query follows the same rule.
         let b = b"GET http://a.com/s?q=[1] HTTP/1.1\r\nHost: a.com\r\n\r\n";
-        assert!(validate_request_headers(b, &split(b), &on, Some(Span { off: 4, len: 19 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert!(validate_request_headers_strict(b, &split(b), &on, Some(Span { off: 4, len: 19 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
         // Delimiters and controls stay rejected with the knob on,
         // and '//' is rejected in every mode.
         for t in ["/a#b", "/a\tb", "//evil.com/x"] {
             let b = format!("GET {t} HTTP/1.1\r\nHost: a.com\r\n\r\n").into_bytes();
-            assert_eq!(validate_request_headers(&b, &split(&b), &on, Some(Span { off: 4, len: t.len() as u32 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::MalformedRequestTarget, "knob still rejects {t:?}");
+            assert_eq!(validate_request_headers_strict(&b, &split(&b), &on, Some(Span { off: 4, len: t.len() as u32 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedRequestTarget, "knob still rejects {t:?}");
         }
     }
     #[test]
-    fn target_too_large() { let b = b"GET /index.html HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); let mut c = cfg(); c.max_target = 4; assert_eq!(validate_request_headers(b, &hs, &c, Some(Span { off: 4, len: 11 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::TargetTooLarge); assert!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 4, len: 11 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok()); }
+    fn target_too_large() { let b = b"GET /index.html HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); let mut c = cfg(); c.max_target = 4; assert_eq!(validate_request_headers_strict(b, &hs, &c, Some(Span { off: 4, len: 11 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::TargetTooLarge); assert!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 4, len: 11 }), 1, Some(Span { off: 0, len: 3 })).is_ok()); }
     #[test]
-    fn post_with_content_length_zero_ok() { let b = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\n\r\n"; let hs = split(b); let m = validate_request_headers(b, &hs, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 }), false).unwrap(); assert_eq!(m.content_length, Some(0)); }
+    fn post_with_content_length_zero_ok() { let b = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\n\r\n"; let hs = split(b); let m = validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 })).unwrap(); assert_eq!(m.content_length, Some(0)); }
     #[test]
-    fn post_with_chunked_ok() { let b = b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"; let hs = split(b); let m = validate_request_headers(b, &hs, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 }), false).unwrap(); assert!(m.is_chunked); }
+    fn post_with_chunked_ok() { let b = b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"; let hs = split(b); let m = validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 })).unwrap(); assert!(m.is_chunked); }
     #[test]
     fn get_without_body_length_ok() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; assert!(req(b).is_ok()); }
     #[test]
-    fn forged_version_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); assert!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 4, len: 2 }), 2, Some(Span { off: 0, len: 3 }), false).is_err()); }
+    fn forged_version_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); assert!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 4, len: 2 }), 2, Some(Span { off: 0, len: 3 })).is_err()); }
     #[test]
-    fn limits_too_large() { let mut c = cfg(); c.max_name = 2; let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers(b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::TooLarge); }
+    fn limits_too_large() { let mut c = cfg(); c.max_name = 2; let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers_strict(b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::TooLarge); }
     #[test]
     fn value_control_free_all_bytes() { for b in 0u8..=255 { let v = [b]; let expect = b == 9 || (b > 31 && b != 127); assert_eq!(value_control_free(&v), expect, "byte {b}"); } assert!(value_control_free(b"abcdefgh")); }
     #[test]
-    fn connect_with_body_rejected() { let b = b"CONNECT a.com:443 HTTP/1.1\r\nHost: a.com:443\r\nContent-Length: 5\r\n\r\n"; let hs = split(b); let method = Span { off: 0, len: 7 }; let path = Span { off: 8, len: 9 }; assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(path), 1, Some(method), false).unwrap_err(), SecureError::UnexpectedBody); }
+    fn connect_with_body_rejected() { let b = b"CONNECT a.com:443 HTTP/1.1\r\nHost: a.com:443\r\nContent-Length: 5\r\n\r\n"; let hs = split(b); let method = Span { off: 0, len: 7 }; let path = Span { off: 8, len: 9 }; assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(path), 1, Some(method)).unwrap_err(), SecureError::UnexpectedBody); }
     #[test]
     fn unknown_method_rejected() {
         for (b, mlen) in [(b"FOO /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), 3usize), (b"get /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), 3usize), (b"DELEXY /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), 6usize)] {
             let hs = split(b);
-            assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: (mlen + 1) as u32, len: 2 }), 1, Some(Span { off: 0, len: mlen as u32 }), false).unwrap_err(), SecureError::UnknownMethod, "{:?}", b);
+            assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: (mlen + 1) as u32, len: 2 }), 1, Some(Span { off: 0, len: mlen as u32 })).unwrap_err(), SecureError::UnknownMethod, "{:?}", b);
         }
         for b in [b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), b"DELETE /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice()] {
             let hs = split(b);
             let mlen = if b[0] == b'G' { 3 } else { 6 };
-            assert!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: (mlen + 1) as u32, len: 2 }), 1, Some(Span { off: 0, len: mlen as u32 }), false).is_ok(), "{:?}", b);
+            assert!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: (mlen + 1) as u32, len: 2 }), 1, Some(Span { off: 0, len: mlen as u32 })).is_ok(), "{:?}", b);
         }
     }
     #[test]
     fn non_ascii_target_rejected() {
         let b = b"GET /caf\xc3 HTTP/1.1\r\nHost: a.com\r\n\r\n";
         let hs = split(b);
-        assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 4, len: 5 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::MalformedRequestTarget);
+        assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 4, len: 5 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedRequestTarget);
         // Raw bytes >= 0x80 are malformed in Secure even when
         // valid UTF-8 (RFC 9112 §3.2 forms over RFC 3986 pchar,
         // ASCII only); the percent-encoded form completes.
         let ok = b"GET /caf\xc3\xa9 HTTP/1.1\r\nHost: a.com\r\n\r\n";
         let hs2 = split(ok);
-        assert_eq!(validate_request_headers(ok, &hs2, &cfg(), Some(Span { off: 4, len: 6 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::MalformedRequestTarget);
+        assert_eq!(validate_request_headers_strict(ok, &hs2, &cfg(), Some(Span { off: 4, len: 6 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedRequestTarget);
         let enc = b"GET /caf%C3%A9 HTTP/1.1\r\nHost: a.com\r\n\r\n";
         let hs3 = split(enc);
-        assert!(validate_request_headers(enc, &hs3, &cfg(), Some(Span { off: 4, len: 10 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert!(validate_request_headers_strict(enc, &hs3, &cfg(), Some(Span { off: 4, len: 10 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
     }
     #[test]
     fn pchar_target_rejected() {
@@ -2082,10 +2158,10 @@ mod tests {
         assert_eq!(req_path(b"GET http://0177.0.0.1/ HTTP/1.1\r\nHost: example.com\r\n\r\n").unwrap_err(), SecureError::MalformedRequestTarget);
         let b = b"CONNECT 0177.0.0.1:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
         let hs = split(b);
-        assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 8, len: 14 }), 1, Some(Span { off: 0, len: 7 }), false).unwrap_err(), SecureError::MalformedRequestTarget);
+        assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 8, len: 14 }), 1, Some(Span { off: 0, len: 7 })).unwrap_err(), SecureError::MalformedRequestTarget);
         let ok = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
         let hs2 = split(ok);
-        assert!(validate_request_headers(ok, &hs2, &cfg(), Some(Span { off: 8, len: 15 }), 1, Some(Span { off: 0, len: 7 }), false).is_ok());
+        assert!(validate_request_headers_strict(ok, &hs2, &cfg(), Some(Span { off: 8, len: 15 }), 1, Some(Span { off: 0, len: 7 })).is_ok());
     }
     #[test]
     fn content_length_cap() {
@@ -2097,10 +2173,10 @@ mod tests {
         let mut c = cfg(); c.max_content_length = 10;
         let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 11\r\n\r\n";
         let hs = split(b);
-        assert_eq!(validate_request_headers(b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::ContentLengthTooLarge);
+        assert_eq!(validate_request_headers_strict(b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::ContentLengthTooLarge);
         let b2 = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 10\r\n\r\n";
         let hs2 = split(b2);
-        assert!(validate_request_headers(b2, &hs2, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert!(validate_request_headers_strict(b2, &hs2, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
     }
     #[test]
     fn allow_any_method() {
@@ -2108,18 +2184,18 @@ mod tests {
         for (buf, mlen, plen) in [(b"PROPFIND /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), 8u32, 2u32), (b"QUERY /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), 5u32, 2u32), (b"FOO /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), 3u32, 2u32)] {
             let hs = split(buf);
             let poff = (mlen + 1) as usize;
-            assert!(validate_request_headers(buf, &hs, &c, Some(Span { off: poff as u32, len: plen }), 1, Some(Span { off: 0, len: mlen }), false).is_ok(), "{:?}", buf);
+            assert!(validate_request_headers_strict(buf, &hs, &c, Some(Span { off: poff as u32, len: plen }), 1, Some(Span { off: 0, len: mlen })).is_ok(), "{:?}", buf);
         }
         // Default config still rejects the whitelist outsiders.
         let b = b"PROPFIND /x HTTP/1.1\r\nHost: a.com\r\n\r\n";
         let hs = split(b);
-        assert_eq!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 9, len: 2 }), 1, Some(Span { off: 0, len: 8 }), false).unwrap_err(), SecureError::UnknownMethod);
+        assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 9, len: 2 }), 1, Some(Span { off: 0, len: 8 })).unwrap_err(), SecureError::UnknownMethod);
         // A non-token method is malformed, not merely unknown,
         // even with the whitelist lifted.
         let bad = b"GE\x01T /x HTTP/1.1\r\nHost: a.com\r\n\r\n";
         let hs2 = split(bad);
-        assert_eq!(validate_request_headers(bad, &hs2, &c, Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 }), false).unwrap_err(), SecureError::MalformedMethod);
-        assert_eq!(validate_request_headers(bad, &hs2, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 }), false).unwrap_err(), SecureError::UnknownMethod);
+        assert_eq!(validate_request_headers_strict(bad, &hs2, &c, Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 })).unwrap_err(), SecureError::MalformedMethod);
+        assert_eq!(validate_request_headers_strict(bad, &hs2, &cfg(), Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 })).unwrap_err(), SecureError::UnknownMethod);
     }
     #[test]
     fn default_port_equivalence() {
@@ -2129,7 +2205,7 @@ mod tests {
         // explicit spans instead.
         let b = b"GET HTTP://EXAMPLE.COM:80/ HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let hs = split(b);
-        assert!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 4, len: 19 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 4, len: 19 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
         for b in [&b"GET http://example.com:8080/ HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], &b"GET http://example.com:443/ HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], &b"GET https://example.com:80/ HTTP/1.1\r\nHost: example.com\r\n\r\n"[..]] { assert_eq!(req_path(b).unwrap_err(), SecureError::HostAuthorityMismatch, "{:?}", b); }
     }
     #[test]
@@ -2297,12 +2373,83 @@ fn ref_host_valid(value: &[u8]) -> bool {
 }
 
     #[test]
+    #[allow(deprecated)]
     fn secure_error_implements_display_and_core_error() {
-        fn assert_error<E: core::error::Error + core::fmt::Display>(e: E) -> String {
+        fn assert_error<E: core::error::Error + core::fmt::Display>(e: &E) -> String {
             format!("{e}")
         }
-        assert_eq!(assert_error(SecureError::MissingHost), "MissingHost");
-        assert_eq!(assert_error(SecureError::BareLineEnding), "BareLineEnding");
+        for pe in [ParseError::Incomplete, ParseError::Invalid, ParseError::TooManyHeaders] {
+            let msg = assert_error(&pe);
+            let dbg = format!("{pe:?}");
+            assert!(!msg.is_empty());
+            assert_ne!(msg, dbg, "ParseError Display must be prose, not Debug");
+            assert!(core::error::Error::source(&pe).is_none());
+
+            let wrapped = SecureError::Parse(pe);
+            assert_eq!(assert_error(&wrapped), msg);
+            let src = core::error::Error::source(&wrapped).expect("SecureError::Parse must chain Error::source");
+            assert_eq!(format!("{src}"), msg);
+        }
+
+        let variants = [
+            SecureError::Parse(ParseError::Invalid),
+            SecureError::TooLarge,
+            SecureError::DuplicateContentLength,
+            SecureError::DuplicateTransferEncoding,
+            SecureError::ContentLengthAndTransferEncoding,
+            SecureError::DuplicateHost,
+            SecureError::MissingHost,
+            SecureError::MissingBodyLength,
+            SecureError::UnknownMethod,
+            SecureError::MalformedMethod,
+            SecureError::HostAuthorityMismatch,
+            SecureError::UnderscoreInHeaderName,
+            SecureError::MalformedContentLength,
+            SecureError::ContentLengthTooLarge,
+            SecureError::MalformedTransferEncoding,
+            SecureError::MalformedHost,
+            SecureError::MalformedRequestTarget,
+            SecureError::MalformedHeaderName,
+            SecureError::MalformedHeaderValue,
+            SecureError::BareLineEnding,
+            SecureError::UnexpectedBody,
+            SecureError::TooManyLeadingEmptyLines,
+            SecureError::ConnectionListsFramingHeader,
+            SecureError::TargetTooLarge,
+        ];
+        assert_eq!(variants.len(), 24);
+        for err in variants {
+            let msg = assert_error(&err);
+            let dbg = format!("{err:?}");
+            assert!(!msg.is_empty());
+            assert_ne!(msg, dbg, "SecureError Display must be prose, not Debug");
+            if matches!(err, SecureError::Parse(_)) {
+                assert!(core::error::Error::source(&err).is_some());
+            } else {
+                assert!(core::error::Error::source(&err).is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_validate_request_headers_shim_matches_split_apis() {
+        let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n";
+        let hs = split(b);
+        let path = Some(Span { off: 4, len: 2 });
+        let method = Some(Span { off: 0, len: 3 });
+        assert_eq!(
+            validate_request_headers(b, &hs, &cfg(), path, 1, method, false),
+            validate_request_headers_strict(b, &hs, &cfg(), path, 1, method)
+        );
+        assert_eq!(
+            validate_request_headers(b, &hs, &cfg(), path, 1, method, true),
+            validate_preparsed_request_headers(b, &hs, &cfg(), path, 1, method)
+        );
+        // Verify FramingState derives Clone and Debug.
+        let fs = FramingState::new(&cfg());
+        let fs_clone = fs.clone();
+        assert!(!format!("{fs_clone:?}").is_empty());
     }
 
     #[test]
@@ -2439,24 +2586,24 @@ fn ref_host_valid(value: &[u8]) -> bool {
             buf.extend_from_slice(&name);
             buf.extend_from_slice(b": v\r\n\r\n");
             let hs = split(&buf);
-            assert!(validate_request_headers(&buf, &hs, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok(), "valid name len={len}");
+            assert!(validate_request_headers_strict(&buf, &hs, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).is_ok(), "valid name len={len}");
             // Underscore at every position must be rejected in strict mode
             for pos in 0..len {
                 let mut b2 = buf.clone();
                 b2[noff + pos] = b'_';
                 let hs2 = split(&b2);
-                assert_eq!(validate_request_headers(&b2, &hs2, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::UnderscoreInHeaderName, "underscore at {pos}/{len}");
+                assert_eq!(validate_request_headers_strict(&b2, &hs2, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::UnderscoreInHeaderName, "underscore at {pos}/{len}");
                 // Non-tchar at every position must be rejected when trusted=false
                 let mut b3 = buf.clone();
                 b3[noff + pos] = b';';
                 let hs3 = split(&b3);
-                assert_eq!(validate_request_headers(&b3, &hs3, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::MalformedHeaderName, "non-tchar at {pos}/{len}");
+                assert_eq!(validate_request_headers_strict(&b3, &hs3, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedHeaderName, "non-tchar at {pos}/{len}");
             }
         }
         // Valid non-alnum tchar symbols (!#$%&'*+-.^`|~) must still be accepted
         let b = b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Custom!~.$: v\r\n\r\n";
         let hs = split(b);
-        assert!(validate_request_headers(b, &hs, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
     }
 
     #[test]
@@ -2473,29 +2620,29 @@ fn ref_host_valid(value: &[u8]) -> bool {
     fn duplicate_upgrade_headers_detect_h2c_both_orders() {
         // websocket first, h2c second: must still flag h2c_upgrade = true.
         let b1 = b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n";
-        let m1 = validate_request_headers(b1, &split(b1), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m1 = validate_request_headers_strict(b1, &split(b1), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert!(m1.h2c_upgrade, "websocket then h2c must set h2c_upgrade");
         assert_eq!(m1.upgrade.map(|sp| &b1[sp.off as usize..(sp.off + sp.len) as usize]), Some(&b"websocket"[..]));
 
         // h2c first, websocket second: must also flag h2c_upgrade = true.
         let b2 = b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n";
-        let m2 = validate_request_headers(b2, &split(b2), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m2 = validate_request_headers_strict(b2, &split(b2), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert!(m2.h2c_upgrade, "h2c then websocket must set h2c_upgrade");
         assert_eq!(m2.upgrade.map(|sp| &b2[sp.off as usize..(sp.off + sp.len) as usize]), Some(&b"h2c"[..]));
 
         // Multi-token list in second Upgrade header (case-insensitive).
         let b3 = b"GET / HTTP/1.1\r\nHost: a.com\r\nHTTP2-Settings: AAMAAABkAAQC\r\nUpgrade: websocket\r\nUpgrade: tls/1.2, H2C\r\n\r\n";
-        let m3 = validate_request_headers(b3, &split(b3), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m3 = validate_request_headers_strict(b3, &split(b3), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert!(m3.h2c_upgrade);
 
         // Two non-h2c Upgrade headers with HTTP2-Settings: must remain false.
         let b4 = b"GET / HTTP/1.1\r\nHost: a.com\r\nHTTP2-Settings: AAMAAABkAAQC\r\nUpgrade: websocket\r\nUpgrade: tls/1.2\r\n\r\n";
-        let m4 = validate_request_headers(b4, &split(b4), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m4 = validate_request_headers_strict(b4, &split(b4), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert!(!m4.h2c_upgrade);
 
         // Duplicate Upgrade with h2c but no HTTP2-Settings: must remain false.
         let b5 = b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n\r\n";
-        let m5 = validate_request_headers(b5, &split(b5), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap();
+        let m5 = validate_request_headers_strict(b5, &split(b5), &cfg(), Some(Span { off: 4, len: 1 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
         assert!(!m5.h2c_upgrade);
     }
 
@@ -2523,7 +2670,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
             b.extend_from_slice(b": val\r\n\r\n");
             let hs = split(&b);
             assert_eq!(
-                validate_request_headers(&b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(),
+                validate_request_headers_strict(&b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(),
                 SecureError::UnderscoreInHeaderName,
                 "expected rejection for {:?}",
                 String::from_utf8_lossy(name)
@@ -2531,7 +2678,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
         }
         // Benign custom underscore header remains accepted when strict_no_underscores = false.
         let ok = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX_Custom_Id: 123\r\n\r\n";
-        assert!(validate_request_headers(ok, &split(ok), &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert!(validate_request_headers_strict(ok, &split(ok), &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
     }
 
     #[test]
@@ -2585,20 +2732,20 @@ fn ref_host_valid(value: &[u8]) -> bool {
         // 1. Bare LF after request line.
         let b1 = b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n";
         let hs1 = split_any_eol(b1);
-        assert_eq!(validate_request_headers(b1, &hs1, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::BareLineEnding);
-        assert!(validate_request_headers(b1, &hs1, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert_eq!(validate_request_headers_strict(b1, &hs1, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::BareLineEnding);
+        assert!(validate_request_headers_strict(b1, &hs1, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
 
         // 2. Bare LF after header line.
         let b2 = b"GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n";
         let hs2 = split_any_eol(b2);
-        assert_eq!(validate_request_headers(b2, &hs2, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::BareLineEnding);
-        assert!(validate_request_headers(b2, &hs2, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert_eq!(validate_request_headers_strict(b2, &hs2, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::BareLineEnding);
+        assert!(validate_request_headers_strict(b2, &hs2, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
 
         // 3. Bare LF terminating blank line.
         let b3 = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\n";
         let hs3 = split_any_eol(b3);
-        assert_eq!(validate_request_headers(b3, &hs3, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).unwrap_err(), SecureError::BareLineEnding);
-        assert!(validate_request_headers(b3, &hs3, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 }), false).is_ok());
+        assert_eq!(validate_request_headers_strict(b3, &hs3, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::BareLineEnding);
+        assert!(validate_request_headers_strict(b3, &hs3, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
 
         // 4. Response validator: bare LF after status line, after header, and at blank line.
         for b in [
@@ -2616,7 +2763,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
         // 5. Valid CRLF head followed by a body containing bare LF must still pass.
         let with_body = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\n\r\nab\ncd";
         let hs_body = split(with_body);
-        assert!(validate_request_headers(with_body, &hs_body, &strict, Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 }), false).is_ok());
+        assert!(validate_request_headers_strict(with_body, &hs_body, &strict, Some(Span { off: 5, len: 2 }), 1, Some(Span { off: 0, len: 4 })).is_ok());
 
         // 6. FramingState::finish enforces strict_crlf when header() recorded crlf = false.
         let buf = b"GET /x HTTP/1.1\r\nHost: a.com\n\r\n";

@@ -12,7 +12,7 @@
 //! (`decode_secure_cl` / `decode_secure_chunked_with`) and
 //! zero-copy streaming/pull decoding (`SecureClDecoder` /
 //! `SecureChunkedDecoder`).
-#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 pub use marbhttp_body::{Frame, Step};
 use marbhttp_body::{BodyError, CrlfError, consume_crlf, decode_chunked_driver, overhead_exceeded, parse_chunk_size_line};
@@ -51,7 +51,9 @@ impl From<BodyError> for SecureBodyError {
 /// bodies), max_extension 1024 (reject longer, never silently
 /// truncate), strict CRLF on, underscores in trailer names
 /// rejected, at most 64 trailer lines of at most 8192 bytes.
-/// Nothing here is unlimited.
+/// Nothing here is unlimited. Prefer constructing via
+/// [`SecureBodyConfig::new()`] and `with_*` builder methods
+/// rather than exhaustive struct literals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecureBodyConfig { pub max_body: u64, pub max_extension: usize, pub strict_crlf: bool, pub strict_no_underscores: bool, pub max_trailers: usize, pub max_trailer_line: usize }
 impl SecureBodyConfig {
@@ -373,6 +375,7 @@ pub fn decode_secure_chunked_with<F: FnMut(&[u8])>(buf: &[u8], config: &SecureBo
 /// yield available data or `Incomplete` (never a truncated body
 /// presented as complete); pipelined trailing bytes are left
 /// untouched.
+#[derive(Clone, Debug)]
 pub struct SecureClDecoder {
     remaining: u64,
     total: u64,
@@ -392,8 +395,10 @@ impl SecureClDecoder {
     pub fn total_decoded(&self) -> u64 { self.total }
     #[inline(always)]
     pub fn is_done(&self) -> bool { self.remaining == 0 }
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn last_advance(&self) -> usize { self.advance }
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, SecureBodyError> {
         self.advance = 0;
@@ -416,6 +421,7 @@ impl SecureClDecoder {
     /// or `Step::Incomplete`, each carrying the exact `consumed` byte count to
     /// advance the input cursor by.
     #[inline(always)]
+    #[allow(deprecated)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, SecureBodyError> {
         match self.next_frame(buf) {
             Ok(Frame::Data(data)) => Ok(Step::Data { data, consumed: self.advance }),
@@ -439,12 +445,16 @@ enum SecureChunkState { Size, Data, DataCrlf, Trailers, Done }
 /// trailer validation.
 ///
 /// Buffer contract: pass the unconsumed suffix `&buf[cursor..]`
-/// on every call and advance `cursor += decoder.last_advance()`
-/// after each `Ok` frame AND after each `Err(Incomplete)`.
-/// During `Trailers`, `last_advance()` holds the cursor at the
-/// start of the trailer block until `Frame::End { trailers }` is
-/// returned zero-copy, while `trailer_cursor` advances
-/// monotonically so validated trailer lines are never re-scanned.
+/// to [`Self::step()`] on every call and advance
+/// `cursor += consumed` for every non-fatal [`Step`]
+/// (`Step::Data`, `Step::End`, and `Step::Incomplete`). Fatal
+/// protocol and trailer policy errors return `Err`. During
+/// `Trailers`, `Step::Incomplete { consumed }` holds the cursor
+/// at the start of the trailer block until
+/// `Step::End { trailers, consumed }` is returned zero-copy,
+/// while `trailer_cursor` advances monotonically so validated
+/// trailer lines are never re-scanned.
+#[derive(Clone, Debug)]
 pub struct SecureChunkedDecoder {
     config: SecureBodyConfig,
     state: SecureChunkState,
@@ -475,6 +485,7 @@ impl SecureChunkedDecoder {
     pub fn total_read(&self) -> u64 { self.read }
     #[inline(always)]
     pub fn is_done(&self) -> bool { self.state == SecureChunkState::Done }
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn last_advance(&self) -> usize { self.advance }
 
@@ -508,10 +519,10 @@ impl SecureChunkedDecoder {
                         self.read += adv as u64;
                         self.trailer_cursor = 0;
                         self.trailer_count = 0;
-                        self.state = SecureChunkState::Done;
                         if overhead_exceeded(self.read, self.total) {
                             return Err(SecureBodyError::OverheadTooLarge);
                         }
+                        self.state = SecureChunkState::Done;
                         Ok(Frame::End { trailers: &buf[tstart..p] })
                     }
                     Err(CrlfError::Incomplete) => Err(self.save_trailer_incomplete(tstart, p, count)),
@@ -531,6 +542,7 @@ impl SecureChunkedDecoder {
         }
     }
 
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, SecureBodyError> {
         let mut pos = 0usize;
@@ -574,10 +586,10 @@ impl SecureChunkedDecoder {
                     let adv = pos + 2;
                     self.advance = adv;
                     self.read += adv as u64;
-                    self.state = SecureChunkState::Done;
                     if overhead_exceeded(self.read, self.total) {
                         return Err(SecureBodyError::OverheadTooLarge);
                     }
+                    self.state = SecureChunkState::Done;
                     return Ok(Frame::End { trailers: &[] });
                 }
                 self.state = SecureChunkState::Trailers;
@@ -657,6 +669,7 @@ impl SecureChunkedDecoder {
     /// advance the input cursor by. Fatal protocol and trailer policy errors
     /// return `Err`.
     #[inline(always)]
+    #[allow(deprecated)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, SecureBodyError> {
         match self.next_frame(buf) {
             Ok(Frame::Data(data)) => Ok(Step::Data { data, consumed: self.advance }),
@@ -789,16 +802,17 @@ mod tests {
         let mut pos = 0usize;
         let mut body = Vec::new();
         loop {
-            match d.next_frame(&buf[pos..])? {
-                Frame::Data(s) => { pos += d.last_advance(); body.extend_from_slice(s); }
-                Frame::End { trailers } => {
-                    pos += d.last_advance();
+            match d.step(&buf[pos..])? {
+                Step::Data { data: s, consumed } => { pos += consumed; body.extend_from_slice(s); }
+                Step::End { trailers, consumed } => {
+                    pos += consumed;
                     let t = trailers.to_vec();
                     assert!(d.is_done());
                     assert_eq!(d.total_decoded(), body.len() as u64);
                     assert_eq!(d.total_read(), pos as u64);
                     return Ok((body, pos, t));
                 }
+                Step::Incomplete { .. } => return Err(SecureBodyError::Incomplete),
             }
         }
     }
@@ -809,30 +823,28 @@ mod tests {
         let mut window = 0usize;
         let mut body = Vec::new();
         loop {
-            match d.next_frame(&full[cursor..window]) {
-                Ok(Frame::Data(s)) => {
-                    cursor += d.last_advance();
+            match d.step(&full[cursor..window])? {
+                Step::Data { data: s, consumed } => {
+                    cursor += consumed;
                     if window < cursor { window = cursor; }
                     body.extend_from_slice(s);
                 }
-                Ok(Frame::End { trailers }) => {
-                    cursor += d.last_advance();
+                Step::End { trailers, consumed } => {
+                    cursor += consumed;
                     let t = trailers.to_vec();
                     assert!(d.is_done());
                     assert_eq!(d.total_decoded(), body.len() as u64);
                     assert_eq!(d.total_read(), cursor as u64);
                     return Ok((body, cursor, t));
                 }
-                Err(SecureBodyError::Incomplete) => {
-                    let adv = d.last_advance();
-                    cursor += adv;
+                Step::Incomplete { consumed } => {
+                    cursor += consumed;
                     if window < cursor { window = cursor; }
-                    if adv == 0 {
+                    if consumed == 0 {
                         if window >= full.len() { return Err(SecureBodyError::Incomplete); }
                         window += 1;
                     }
                 }
-                Err(e) => return Err(e),
             }
         }
     }
@@ -849,38 +861,33 @@ mod tests {
         let mut d0 = SecureClDecoder::new(0, c).unwrap();
         assert!(d0.is_done());
         assert_eq!(d0.remaining(), 0);
-        assert!(matches!(d0.next_frame(b"EXTRA").unwrap(), Frame::End { trailers } if trailers.is_empty()));
-        assert_eq!(d0.last_advance(), 0);
+        assert_eq!(d0.step(b"EXTRA").unwrap(), Step::End { trailers: &[], consumed: 0 });
 
         // Split & pipelined delivery.
         let mut d = SecureClDecoder::new(5, c).unwrap();
         assert!(!d.is_done());
-        assert_eq!(d.next_frame(b"").unwrap_err(), SecureBodyError::Incomplete);
-        assert_eq!(d.last_advance(), 0);
-        assert_eq!(d.next_frame(b"he").unwrap(), Frame::Data(b"he"));
-        assert_eq!(d.last_advance(), 2);
+        assert_eq!(d.step(b"").unwrap(), Step::Incomplete { consumed: 0 });
+        assert_eq!(d.step(b"he").unwrap(), Step::Data { data: b"he", consumed: 2 });
         assert_eq!(d.remaining(), 3);
         assert_eq!(d.total_decoded(), 2);
-        assert_eq!(d.next_frame(b"lloEXTRA").unwrap(), Frame::Data(b"llo"));
-        assert_eq!(d.last_advance(), 3);
+        assert_eq!(d.step(b"lloEXTRA").unwrap(), Step::Data { data: b"llo", consumed: 3 });
         assert!(d.is_done());
         assert_eq!(d.total_decoded(), 5);
-        assert_eq!(d.next_frame(b"EXTRA").unwrap(), Frame::End { trailers: &[] });
-        assert_eq!(d.last_advance(), 0);
+        assert_eq!(d.step(b"EXTRA").unwrap(), Step::End { trailers: &[], consumed: 0 });
         // Repeated End is idempotent.
-        assert_eq!(d.next_frame(b"").unwrap(), Frame::End { trailers: &[] });
+        assert_eq!(d.step(b"").unwrap(), Step::End { trailers: &[], consumed: 0 });
 
         // Byte-at-a-time trickle.
         let payload = b"0123456789";
         let mut dt = SecureClDecoder::new(payload.len() as u64, c).unwrap();
         let mut out = Vec::new();
         for &b in payload {
-            match dt.next_frame(core::slice::from_ref(&b)).unwrap() {
-                Frame::Data(s) => { assert_eq!(dt.last_advance(), 1); out.extend_from_slice(s); }
-                Frame::End { .. } => panic!("premature End"),
+            match dt.step(core::slice::from_ref(&b)).unwrap() {
+                Step::Data { data: s, consumed } => { assert_eq!(consumed, 1); out.extend_from_slice(s); }
+                Step::End { .. } | Step::Incomplete { .. } => panic!("unexpected step"),
             }
         }
-        assert_eq!(dt.next_frame(b"").unwrap(), Frame::End { trailers: &[] });
+        assert_eq!(dt.step(b"").unwrap(), Step::End { trailers: &[], consumed: 0 });
         assert_eq!(out, payload);
     }
 
@@ -950,7 +957,7 @@ mod tests {
         let mut c_body = cfg();
         c_body.max_body = 4;
         let mut d = SecureChunkedDecoder::new(c_body);
-        assert_eq!(d.next_frame(b"5\r\n").unwrap_err(), SecureBodyError::BodyTooLarge);
+        assert_eq!(d.step(b"5\r\n").unwrap_err(), SecureBodyError::BodyTooLarge);
 
         // max_extension enforced immediately.
         let mut c_ext = cfg();
@@ -986,6 +993,69 @@ mod tests {
         trailer_abuse.extend_from_slice(b"\r\n");
         assert_eq!(decode_secure_chunked_with(&trailer_abuse, &cfg(), |_| {}).unwrap_err(), SecureBodyError::OverheadTooLarge);
         assert_eq!(pull_full(&trailer_abuse, cfg()).unwrap_err(), SecureBodyError::OverheadTooLarge);
+    }
+
+    #[test]
+    fn secure_chunked_overhead_too_large_keeps_is_done_false() {
+        let c = cfg();
+        // 1. Zero-chunk fast path triggering OverheadTooLarge on terminal "0;ext\r\n\r\n".
+        let mut buf_zero = Vec::new();
+        for _ in 0..99 {
+            buf_zero.extend_from_slice(b"1;");
+            buf_zero.extend_from_slice(&[b'e'; 1024]);
+            buf_zero.extend_from_slice(b"\r\nX\r\n");
+        }
+        buf_zero.extend_from_slice(b"0;");
+        buf_zero.extend_from_slice(&[b'e'; 499]);
+        buf_zero.extend_from_slice(b"\r\n\r\n");
+
+        let mut d_zero = SecureChunkedDecoder::new(c);
+        let mut pos = 0usize;
+        let err = loop {
+            match d_zero.step(&buf_zero[pos..]) {
+                Ok(Step::Data { consumed, .. }) => pos += consumed,
+                Ok(Step::End { .. }) => panic!("expected OverheadTooLarge on zero-chunk fast path"),
+                Ok(Step::Incomplete { .. }) => panic!("unexpected Incomplete"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, SecureBodyError::OverheadTooLarge);
+        assert!(!d_zero.is_done(), "is_done() must be false after fatal OverheadTooLarge in zero-chunk fast path");
+
+        // 2. Trailer termination path triggering OverheadTooLarge on final blank CRLF.
+        // Build 17 lines * 6009 + 3 = 102,156 bytes (< 102,400), then a short 244-byte line
+        // or final CRLF that pushes read >= 102,400 right at the blank line.
+        let mut buf_trailer = b"0\r\n".to_vec();
+        for _ in 0..17 {
+            buf_trailer.extend_from_slice(b"X-Pad: ");
+            buf_trailer.extend_from_slice(&[b'v'; 6000]);
+            buf_trailer.extend_from_slice(b"\r\n");
+        }
+        // 102,156 + 243 = 102,399 (< 102,400 after trailer line), + 2 for "\r\n" = 102,401 >= 102,400.
+        buf_trailer.extend_from_slice(b"X-End: ");
+        buf_trailer.extend_from_slice(&[b'v'; 234]);
+        buf_trailer.extend_from_slice(b"\r\n\r\n");
+
+        let mut d_trailer = SecureChunkedDecoder::new(c);
+        assert_eq!(d_trailer.step(&buf_trailer).unwrap_err(), SecureBodyError::OverheadTooLarge);
+        assert!(!d_trailer.is_done(), "is_done() must be false after fatal OverheadTooLarge in decode_trailers_slow");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_secure_next_frame_and_derives_work() {
+        let c = cfg();
+        let mut cl = SecureClDecoder::new(5, c).unwrap();
+        let cl_clone = cl.clone();
+        assert!(!format!("{cl_clone:?}").is_empty());
+        assert_eq!(cl.next_frame(b"hel").unwrap(), Frame::Data(b"hel"));
+        assert_eq!(cl.last_advance(), 3);
+
+        let mut ch = SecureChunkedDecoder::new(c);
+        let ch_clone = ch.clone();
+        assert!(!format!("{ch_clone:?}").is_empty());
+        assert_eq!(ch.next_frame(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), Frame::Data(b"hello"));
+        assert_eq!(ch.last_advance(), 8);
     }
 
     #[test]
