@@ -7,7 +7,7 @@ fn main(){
     for _ in 0..1_000_000 { let (h,_)=marbhttp_header::lazy::parse_head(buf).unwrap(); let _=marbhttp_header::lazy::get_header(buf,&h,b"Host"); }
     for run in 0..3 {
         let mut sum=0usize; let s=Instant::now();
-        for _ in 0..10_000_000 { let (h,n)=marbhttp_header::lazy::parse_head(buf).unwrap(); let v=marbhttp_header::lazy::get_header(buf,&h,b"Host").unwrap(); sum+=n as usize + v.len as usize; }
+        for _ in 0..10_000_000 { let (h,n)=marbhttp_header::lazy::parse_head(buf).unwrap(); let v=marbhttp_header::lazy::get_header(buf,&h,b"Host").unwrap(); sum+=n + v.len as usize; }
         let e=s.elapsed(); println!("lazy+Host run {} {:.1}ns sum={}", run, e.as_secs_f64()/1e7*1e9, sum);
     }
 }

@@ -2,6 +2,7 @@
 name = "marbhttp-header-secure"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/mustafa-phd/mh"
 description = "marbhttp-header-secure: standalone secure HTTP/1.x head validation (framing, Host, request-target, tchar, limits). Zero dependencies."
 edition = "2021"
 rust-version = "1.89"

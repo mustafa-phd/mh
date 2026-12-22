@@ -14,9 +14,9 @@ unsafe fn masks_only(buf: &[u8]) -> u64 {
     let cr_vec = _mm512_set1_epi8(b'\r' as i8);
     let lf_vec = _mm512_set1_epi8(b'\n' as i8);
     let mut sum: u64 = 0;
-    let nblocks = (total + 63) / 64;
+    let nblocks = total.div_ceil(64);
     for bi in 0..nblocks {
-        let bp = if bi + 1 == nblocks && total % 64 != 0 { total - 64 } else { bi * 64 };
+        let bp = if bi + 1 == nblocks && !total.is_multiple_of(64) { total - 64 } else { bi * 64 };
         let dat = _mm512_loadu_si512(buf.as_ptr().add(bp) as *const __m512i);
         sum = sum.wrapping_add(_mm512_cmpeq_epu8_mask(dat, colon_vec));
         sum = sum.wrapping_add(_mm512_cmpeq_epu8_mask(dat, cr_vec));
@@ -60,9 +60,9 @@ unsafe fn proto_struct(buf: &[u8], out: &mut Request) -> usize {
     let mut starts = [0usize; 8];
     // blocks anchored at headers_start
     let hlen = total - headers_start;
-    let nblocks = (hlen + 63) / 64;
+    let nblocks = hlen.div_ceil(64);
     for bi in 0..nblocks {
-        let bp = if bi + 1 == nblocks && hlen % 64 != 0 { total - 64 } else { headers_start + bi*64 };
+        let bp = if bi + 1 == nblocks && !hlen.is_multiple_of(64) { total - 64 } else { headers_start + bi*64 };
         starts[bi] = bp;
         let dat = _mm512_loadu_si512(buf.as_ptr().add(bp) as *const __m512i);
         colon_masks[bi] = _mm512_cmpeq_epu8_mask(dat, colon_vec);
@@ -74,7 +74,7 @@ unsafe fn proto_struct(buf: &[u8], out: &mut Request) -> usize {
     for bi in 0..nblocks {
         let bp = starts[bi];
         let mut m = colon_masks[bi];
-        if bi + 1 == nblocks && hlen % 64 != 0 {
+        if bi + 1 == nblocks && !hlen.is_multiple_of(64) {
             // skip bytes before previous block end
             let prev_end = headers_start + (nblocks-1)*64;
             if bp < prev_end { let skip = prev_end - bp; m &= !((1u64<<skip)-1); }
@@ -87,7 +87,7 @@ unsafe fn proto_struct(buf: &[u8], out: &mut Request) -> usize {
     for bi in 0..nblocks {
         let bp = starts[bi];
         let mut crm = cr_masks[bi]; let mut lfm = lf_masks[bi];
-        if bi + 1 == nblocks && hlen % 64 != 0 {
+        if bi + 1 == nblocks && !hlen.is_multiple_of(64) {
             let prev_end = headers_start + (nblocks-1)*64;
             if bp < prev_end { let skip = prev_end - bp; let keep = !((1u64<<skip)-1); crm &= keep; lfm &= keep; }
         }
@@ -144,7 +144,7 @@ fn timeit<F: FnMut() -> usize>(name: &str, mut f: F) {
     for _ in 0..1_000_000 { f(); }
     for run in 0..3 {
         let mut sum=0usize; let s=Instant::now();
-        for _ in 0..10_000_000 { sum+=f() as usize; }
+        for _ in 0..10_000_000 { sum+=f(); }
         let e=s.elapsed(); println!("{} run {} {:.1}ns sum={}", name, run, e.as_secs_f64()/1e7*1e9, sum);
     }
 }

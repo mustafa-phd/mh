@@ -5,7 +5,7 @@ fn run(name: &str, buf: &[u8]) {
     let mut out = marbhttp_header::span::Request::default();
     for _ in 0..200_000 { let _ = marbhttp_header::span::parse_request(buf, &mut out); }
     let mut sum = 0usize; let s = Instant::now();
-    for _ in 0..it { let n = match marbhttp_header::span::parse_request(black_box(buf), &mut out) { Ok(n) => n, _ => 0 }; sum += n + out.count; }
+    for _ in 0..it { let n: usize = marbhttp_header::span::parse_request(black_box(buf), &mut out).unwrap_or_default(); sum += n + out.count; }
     println!("{:<10} norm {:>7.1}ns sum={}", name, s.elapsed().as_secs_f64() / it as f64 * 1e9, sum);
     for _ in 0..200_000 { let _ = marbhttp_header::lazy::parse_head(buf); }
     sum = 0; let s = Instant::now();

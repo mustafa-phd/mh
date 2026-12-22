@@ -22,7 +22,6 @@ fn main(){
         let mut out=marbhttp_header::span::Request::default();
         if let Ok(n)=marbhttp_header::span::parse_request(buf,&mut out) { assert!(n<=len && out.count<=64, "fast pos/count out of range trunc={}", len); }
         if let Ok((_,n))=marbhttp_header::lazy::parse_head(buf) { assert!(n<=len, "lazy pos out of range"); }
-        let mut hdrs=[marbhttp_header::EMPTY_HEADER; 32];
         let mut fout = marbhttp_header::span::Request::default();
         let _ = marbhttp_header::span::parse_request_secure(buf, &mut fout, &marbhttp_header::span::SecureConfig::default());
     }

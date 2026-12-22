@@ -6,11 +6,11 @@ fn main(){
     let mut out=marbhttp_header::span::Request::default();
     // warmup 1M
     let mut sum=0usize;
-    for _ in 0..1_000_000 { let n=match marbhttp_header::span::parse_request(buf, &mut out){Ok(n)=>n,_=>0}; sum+=out.count+n; }
+    for _ in 0..1_000_000 { let n: usize = marbhttp_header::span::parse_request(buf, &mut out).unwrap_or_default(); sum+=out.count+n; }
     println!("warmup sum={}", sum);
     for run in 0..3 {
         let mut sum=0usize; let s=Instant::now();
-        for _ in 0..10_000_000 { let n=match marbhttp_header::span::parse_request(buf, &mut out){Ok(n)=>n,_=>0}; sum+=out.count+n; }
+        for _ in 0..10_000_000 { let n: usize = marbhttp_header::span::parse_request(buf, &mut out).unwrap_or_default(); sum+=out.count+n; }
         let e=s.elapsed(); println!("run {} {:.1}ns sum={}", run, e.as_secs_f64()/1e7*1e9, sum);
     }
 }

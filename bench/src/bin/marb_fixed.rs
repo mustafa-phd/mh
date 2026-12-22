@@ -11,7 +11,7 @@ fn main(){
     let mut sum=0usize;
     let s=Instant::now();
     for _ in 0..10_000_000 {
-        let n=match marbhttp_header::span::parse_request(buf, &mut out){Ok(n)=>n,_=>0};
+        let n: usize = marbhttp_header::span::parse_request(buf, &mut out).unwrap_or_default();
         sum += out.count + n;
     }
     let e=s.elapsed();
@@ -32,7 +32,7 @@ fn main(){
     let mut sum3=0usize;
     let s=Instant::now();
     for _ in 0..10_000_000 {
-        let n=match marbhttp_header::span::parse_request(buf, &mut out2){Ok(n)=>n,_=>0};
+        let n: usize = marbhttp_header::span::parse_request(buf, &mut out2).unwrap_or_default();
         sum3 += out2.count + n;
     }
     let e=s.elapsed();

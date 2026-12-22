@@ -1,6 +1,9 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use bench::{
+    baseline_usage_options, finish_benchmark, preload_baseline, BaselineCli, BenchReport,
+};
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Frame, Step};
 use marbhttp_body_secure::{
     decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder,
@@ -861,6 +864,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut export_dir: Option<String> = None;
     let mut tsv_mode = false;
+    let mut cli = BaselineCli::default();
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -875,23 +879,49 @@ fn main() {
             "--tsv" => {
                 tsv_mode = true;
             }
-            "--help" | "-h" => {
-                eprintln!(
-                    "Usage: competitors [--export-payloads <dir>] [--tsv]\n\
-                     \n\
-                     Options:\n\
-                     \x20 --export-payloads <dir>  Export exact head and chunked payloads + manifest.tsv and exit.\n\
-                     \x20 --tsv                    Emit structured TSV rows instead of Markdown tables."
-                );
-                return;
-            }
-            other => {
-                eprintln!("error: unknown argument '{}'", other);
-                std::process::exit(2);
-            }
+            _ => match cli.try_consume_flag(&args, &mut idx) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!("error: unknown argument '{}'", args[idx]);
+                    std::process::exit(2);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            },
         }
         idx += 1;
     }
+
+    if cli.help {
+        eprintln!(
+            "Usage: competitors [--export-payloads <dir>] [--tsv] [OPTIONS]\n\
+             \n\
+             Options:\n\
+             \x20 --export-payloads <dir>       Export exact head and chunked payloads + manifest.tsv and exit.\n\
+             \x20 --tsv                         Emit structured TSV rows instead of Markdown tables.\n\
+             {}",
+            baseline_usage_options()
+        );
+        return;
+    }
+
+    if tsv_mode && cli.has_baseline_flags() {
+        eprintln!(
+            "error: --tsv cannot be combined with --json, --save-baseline, or --compare-baseline"
+        );
+        std::process::exit(2);
+    }
+
+    let preloaded_baseline = if export_dir.is_none() && !tsv_mode {
+        preload_baseline(&cli, "competitors").unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        })
+    } else {
+        None
+    };
 
     let payloads = build_http_payloads();
     let response_payloads = build_response_payloads();
@@ -1051,18 +1081,25 @@ fn main() {
         return;
     }
 
-    println!("# marbhttp vs Rust Competitors Benchmark");
-    println!(
-        "Methodology: {}ms warmup + {} rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).",
-        WARMUP.as_millis(),
-        ROUNDS,
-        ROUND_DUR.as_millis()
-    );
+    let print_output = !cli.json;
+    let mut report = BenchReport::new("competitors");
+
+    if print_output {
+        println!("# marbhttp vs Rust Competitors Benchmark");
+        println!(
+            "Methodology: {}ms warmup + {} rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).",
+            WARMUP.as_millis(),
+            ROUNDS,
+            ROUND_DUR.as_millis()
+        );
+    }
 
     // Track summary ratios across all 8 HTTP/1.x payloads.
     let mut summary_rows: Vec<(&'static str, usize, f64, f64, f64, f64)> = Vec::new();
 
-    println!("\n## 1. HTTP/1.x Request Head Parsing");
+    if print_output {
+        println!("\n## 1. HTTP/1.x Request Head Parsing");
+    }
     for (label, buf) in &payloads {
         let len = buf.len();
         let mut out = marbhttp_header::span::Request::default();
@@ -1085,32 +1122,41 @@ fn main() {
         ));
 
         let rows = [r_norm, r_lazy, r_lazy_h, r_sec, r_hp, r_ntex];
-        print_table(
-            &format!("{} ({}B)", label, len),
-            &rows,
-            base,
-            "marb-normal",
-        );
+        for r in &rows {
+            report.push(format!("request/{label}/{}", r.name), len, r.ns_per_iter);
+        }
+        if print_output {
+            print_table(
+                &format!("{} ({}B)", label, len),
+                &rows,
+                base,
+                "marb-normal",
+            );
+        }
     }
 
-    println!("\n### HTTP/1.x Head Speedup Summary (competitor / marb-normal)");
-    println!(
-        "| {:<8} | {:>5} | {:>11} | {:>11} | {:>10} | {:>13} |",
-        "Payload", "Bytes", "marb-normal", "marb-secure", "httparse", "ntex-httparse"
-    );
-    println!(
-        "|{:-<10}|{:-<7}|{:-<13}|{:-<13}|{:-<12}|{:-<15}|",
-        "", "", "", "", "", ""
-    );
-    for (label, len, norm_ns, sec_ns, hp_x, ntex_x) in &summary_rows {
+    if print_output {
+        println!("\n### HTTP/1.x Head Speedup Summary (competitor / marb-normal)");
         println!(
-            "| {:<8} | {:>5} | {:>9.1}ns | {:>9.1}ns | {:>9.2}x | {:>12.2}x |",
-            label, len, norm_ns, sec_ns, hp_x, ntex_x
+            "| {:<8} | {:>5} | {:>11} | {:>11} | {:>10} | {:>13} |",
+            "Payload", "Bytes", "marb-normal", "marb-secure", "httparse", "ntex-httparse"
         );
+        println!(
+            "|{:-<10}|{:-<7}|{:-<13}|{:-<13}|{:-<12}|{:-<15}|",
+            "", "", "", "", "", ""
+        );
+        for (label, len, norm_ns, sec_ns, hp_x, ntex_x) in &summary_rows {
+            println!(
+                "| {:<8} | {:>5} | {:>9.1}ns | {:>9.1}ns | {:>9.2}x | {:>12.2}x |",
+                label, len, norm_ns, sec_ns, hp_x, ntex_x
+            );
+        }
     }
 
     // Section 2: HTTP/1.x Response Head Parsing
-    println!("\n## 2. HTTP/1.x Response Head Parsing");
+    if print_output {
+        println!("\n## 2. HTTP/1.x Response Head Parsing");
+    }
     let resp_cfg = SecureConfig::default();
     let mut resp_summary_rows: Vec<(&'static str, usize, f64, f64, f64, f64)> = Vec::new();
     for (label, buf) in &response_payloads {
@@ -1141,37 +1187,46 @@ fn main() {
         ));
 
         let rows = [r_resp, r_resp_sec, r_hp, r_ntex];
-        print_table(
-            &format!("{} ({}B)", label, len),
-            &rows,
-            base,
-            "marb-resp",
-        );
+        for r in &rows {
+            report.push(format!("response/{label}/{}", r.name), len, r.ns_per_iter);
+        }
+        if print_output {
+            print_table(
+                &format!("{} ({}B)", label, len),
+                &rows,
+                base,
+                "marb-resp",
+            );
+        }
     }
 
-    println!("\n### HTTP/1.x Response Head Speedup Summary (competitor / marb-resp)");
-    println!(
-        "| {:<10} | {:>5} | {:>11} | {:>16} | {:>10} | {:>13} |",
-        "Payload", "Bytes", "marb-resp", "marb-resp-secure", "httparse", "ntex-httparse"
-    );
-    println!(
-        "|{:-<12}|{:-<7}|{:-<13}|{:-<18}|{:-<12}|{:-<15}|",
-        "", "", "", "", "", ""
-    );
-    for (label, len, resp_ns, sec_ns, hp_x, ntex_x) in &resp_summary_rows {
+    if print_output {
+        println!("\n### HTTP/1.x Response Head Speedup Summary (competitor / marb-resp)");
         println!(
-            "| {:<10} | {:>5} | {:>9.1}ns | {:>14.1}ns | {:>9.2}x | {:>12.2}x |",
-            label, len, resp_ns, sec_ns, hp_x, ntex_x
+            "| {:<10} | {:>5} | {:>11} | {:>16} | {:>10} | {:>13} |",
+            "Payload", "Bytes", "marb-resp", "marb-resp-secure", "httparse", "ntex-httparse"
         );
+        println!(
+            "|{:-<12}|{:-<7}|{:-<13}|{:-<18}|{:-<12}|{:-<15}|",
+            "", "", "", "", "", ""
+        );
+        for (label, len, resp_ns, sec_ns, hp_x, ntex_x) in &resp_summary_rows {
+            println!(
+                "| {:<10} | {:>5} | {:>9.1}ns | {:>14.1}ns | {:>9.2}x | {:>12.2}x |",
+                label, len, resp_ns, sec_ns, hp_x, ntex_x
+            );
+        }
     }
 
     // Section 3: Chunked Body Decoding (Trailer-Free)
-    println!("\n## 3. Chunked Body Decoding (Trailer-Free)");
+    if print_output {
+        println!("\n## 3. Chunked Body Decoding (Trailer-Free)");
+    }
     let fc = BodyConfig::default();
     let sc = SecureBodyConfig::default();
-    for (label, wire, body_len) in [
-        ("chunk-small (8x64B)", cs_wire.as_slice(), cs_body),
-        ("chunk-large (64x1024B)", cl_wire.as_slice(), cl_body),
+    for (key_label, label, wire, body_len) in [
+        ("chunk-small", "chunk-small (8x64B)", cs_wire.as_slice(), cs_body),
+        ("chunk-large", "chunk-large (64x1024B)", cl_wire.as_slice(), cl_body),
     ] {
         let r_eager = run_bench("marb-body-eager", wire.len(), || {
             let mut n = 0usize;
@@ -1205,19 +1260,26 @@ fn main() {
 
         let base = r_eager.ns_per_iter;
         let rows = [r_eager, r_lazy, r_sec, r_sec_pull, r_hp, r_ntex];
-        print_table(
-            &format!("{} (wire={}B, body={}B)", label, wire.len(), body_len),
-            &rows,
-            base,
-            "marb-body",
-        );
+        for r in &rows {
+            report.push(format!("chunked/{key_label}/{}", r.name), wire.len(), r.ns_per_iter);
+        }
+        if print_output {
+            print_table(
+                &format!("{} (wire={}B, body={}B)", label, wire.len(), body_len),
+                &rows,
+                base,
+                "marb-body",
+            );
+        }
     }
 
     // Section 4: Chunked Body Decoding (With Trailers)
-    println!("\n## 4. Chunked Body Decoding (With Trailers)");
-    for (label, wire, body_len) in [
-        ("chunk-small-trailers (8x64B + 3 trailers)", cst_wire.as_slice(), cst_body),
-        ("chunk-large-trailers (64x1024B + 3 trailers)", clt_wire.as_slice(), clt_body),
+    if print_output {
+        println!("\n## 4. Chunked Body Decoding (With Trailers)");
+    }
+    for (key_label, label, wire, body_len) in [
+        ("chunk-small-trailers", "chunk-small-trailers (8x64B + 3 trailers)", cst_wire.as_slice(), cst_body),
+        ("chunk-large-trailers", "chunk-large-trailers (64x1024B + 3 trailers)", clt_wire.as_slice(), clt_body),
     ] {
         let r_eager = run_bench("marb-body-eager", wire.len(), || {
             let mut n = 0usize;
@@ -1262,16 +1324,27 @@ fn main() {
 
         let base = r_eager.ns_per_iter;
         let rows = [r_eager, r_lazy, r_sec, r_sec_pull, r_pull_val, r_hp, r_ntex];
-        print_table(
-            &format!("{} (wire={}B, body={}B)", label, wire.len(), body_len),
-            &rows,
-            base,
-            "marb-body",
-        );
+        for r in &rows {
+            report.push(
+                format!("chunked-trailers/{key_label}/{}", r.name),
+                wire.len(),
+                r.ns_per_iter,
+            );
+        }
+        if print_output {
+            print_table(
+                &format!("{} (wire={}B, body={}B)", label, wire.len(), body_len),
+                &rows,
+                base,
+                "marb-body",
+            );
+        }
     }
 
     // Section 5: Range Request Parsing
-    println!("\n## 5. Range Request Parsing (marbhttp vs httparse + http-range-header)");
+    if print_output {
+        println!("\n## 5. Range Request Parsing (marbhttp vs httparse + http-range-header)");
+    }
 
     // Range request extraction + http-range-header parsing
     let range_req: &[u8] = b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n";
@@ -1333,12 +1406,39 @@ fn main() {
         }
     });
     let range_base = r_marb_norm_range.ns_per_iter;
-    print_table(
-        &format!("Range Request Parsing ({}B)", range_req.len()),
-        &[r_marb_norm_range, r_marb_range, r_hp_range, r_range_only],
-        range_base,
-        "marb-range",
+    report.push(
+        format!("range/{}", r_marb_norm_range.name),
+        range_req.len(),
+        r_marb_norm_range.ns_per_iter,
     );
+    report.push(
+        format!("range/{}", r_marb_range.name),
+        range_req.len(),
+        r_marb_range.ns_per_iter,
+    );
+    report.push(
+        format!("range/{}", r_hp_range.name),
+        range_req.len(),
+        r_hp_range.ns_per_iter,
+    );
+    report.push(
+        format!("range/{}", r_range_only.name),
+        range_val.len(),
+        r_range_only.ns_per_iter,
+    );
+    if print_output {
+        print_table(
+            &format!("Range Request Parsing ({}B)", range_req.len()),
+            &[r_marb_norm_range, r_marb_range, r_hp_range, r_range_only],
+            range_base,
+            "marb-range",
+        );
+    }
+
+    let code = finish_benchmark(&cli, &report, preloaded_baseline.as_ref());
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 #[cfg(test)]

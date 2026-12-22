@@ -38,7 +38,7 @@ unsafe fn find_blank_crlf(buf: &[u8], headers_start: usize) -> Option<usize> {
 }
 fn parse_head_crlf(buf:&[u8])->Option<(usize,usize)>{
     let total=buf.len(); let mut pos=4usize; // GET + space, simplified for prototype
-    let pstart=pos; let mut found=None;
+    let mut found=None;
     while total-pos>=8 {
         let chunk=u64::from_ne_bytes(buf[pos..pos+8].try_into().unwrap());
         let x=chunk ^ 0x2020202020202020u64;
