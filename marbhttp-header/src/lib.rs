@@ -184,12 +184,12 @@ impl ParserConfig {
     }
 }
 #[inline(always)]
-fn finalize_headers<'h, 'b>(
+fn finish_headers<'h, 'b>(
     headers: &mut &'h mut [Header<'b>],
-    parse: impl FnOnce(*mut Header<'b>, usize) -> Result<(usize, usize)>,
+    orig: &'h mut [Header<'b>],
+    res: Result<(usize, usize)>,
 ) -> Result<usize> {
-    let orig = core::mem::take(headers);
-    match parse(orig.as_mut_ptr(), orig.len()) {
+    match res {
         Ok(Status::Complete((pos, count))) => {
             *headers = &mut orig[..count];
             Ok(Status::Complete(pos))
@@ -206,14 +206,13 @@ fn finalize_headers<'h, 'b>(
 }
 
 #[inline(always)]
-fn finalize_uninit_headers<'h, 'b>(
-    out: &mut &'h mut [Header<'b>],
-    headers: &'h mut [MaybeUninit<Header<'b>>],
-    parse: impl FnOnce(*mut Header<'b>, usize) -> Result<(usize, usize)>,
+fn finish_uninit_headers<'b>(
+    out: &mut &mut [Header<'b>],
+    dst_ptr: *mut Header<'b>,
+    dst_len: usize,
+    res: Result<(usize, usize)>,
 ) -> Result<usize> {
-    let dst_ptr = headers.as_mut_ptr() as *mut Header<'b>;
-    let dst_len = headers.len();
-    match parse(dst_ptr, dst_len) {
+    match res {
         Ok(Status::Complete((pos, count))) => {
             // SAFETY: count <= dst_len, checked here.
             assert!(count <= dst_len);
@@ -223,42 +222,6 @@ fn finalize_uninit_headers<'h, 'b>(
         Ok(Status::Partial) => Ok(Status::Partial),
         Err(e) => Err(e),
     }
-}
-
-#[inline(always)]
-fn parse_request_fields<'b>(
-    buf: &'b [u8],
-    config: &ParserConfig,
-    dst_ptr: *mut Header<'b>,
-    dst_len: usize,
-    method_out: &mut Option<&'b str>,
-    path_out: &mut Option<&'b str>,
-    version_out: &mut Option<u8>,
-) -> Result<(usize, usize)> {
-    let (mut method, mut path, mut version) = (None, None, None);
-    let res = parse_request_core(buf, config.to_cfg_req(), simd::runtime::feature_bits(), dst_ptr, dst_len, &mut method, &mut path, &mut version);
-    *method_out = method;
-    *path_out = path;
-    *version_out = version;
-    res
-}
-
-#[inline(always)]
-fn parse_response_fields<'b>(
-    buf: &'b [u8],
-    config: &ParserConfig,
-    dst_ptr: *mut Header<'b>,
-    dst_len: usize,
-    version_out: &mut Option<u8>,
-    code_out: &mut Option<u16>,
-    reason_out: &mut Option<&'b str>,
-) -> Result<(usize, usize)> {
-    let (mut version, mut code, mut reason) = (None, None, None);
-    let res = parse_response_core(buf, config.to_cfg_resp(), simd::runtime::feature_bits(), dst_ptr, dst_len, &mut version, &mut code, &mut reason);
-    *version_out = version;
-    *code_out = code;
-    *reason_out = reason;
-    res
 }
 
 /// A parsed Request.
@@ -277,24 +240,54 @@ impl<'h, 'b> Request<'h, 'b> {
     /// Creates a new Request, using a slice of headers you allocate.
     #[inline]
     pub fn new(headers: &'h mut [Header<'b>]) -> Request<'h, 'b> { Request { method: None, path: None, version: None, headers } }
+    #[inline(always)]
+    fn parse_impl<const DEFAULT_CFG: bool>(&mut self, buf: &'b [u8], cfg: scan::Cfg) -> Result<usize> {
+        let orig = core::mem::take(&mut self.headers);
+        let res = parse_request_core::<DEFAULT_CFG>(
+            self,
+            buf,
+            cfg,
+            simd::runtime::feature_bits(),
+            orig.as_mut_ptr(),
+            orig.len(),
+        );
+        finish_headers(&mut self.headers, orig, res)
+    }
+    #[inline(always)]
+    fn parse_uninit_impl<const DEFAULT_CFG: bool>(
+        &mut self,
+        buf: &'b [u8],
+        cfg: scan::Cfg,
+        headers: &'h mut [MaybeUninit<Header<'b>>],
+    ) -> Result<usize> {
+        let dst_ptr = headers.as_mut_ptr() as *mut Header<'b>;
+        let dst_len = headers.len();
+        let res = parse_request_core::<DEFAULT_CFG>(
+            self,
+            buf,
+            cfg,
+            simd::runtime::feature_bits(),
+            dst_ptr,
+            dst_len,
+        );
+        finish_uninit_headers(&mut self.headers, dst_ptr, dst_len, res)
+    }
     /// Try to parse a buffer of bytes into the Request, except use an uninitialized slice of `Header`s.
-    pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_with_config_and_uninit_headers(buf, &Default::default(), headers) }
+    pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
+        self.parse_uninit_impl::<true>(buf, scan::Cfg::default(), headers)
+    }
     #[inline]
     fn parse_with_config_and_uninit_headers(&mut self, buf: &'b [u8], config: &ParserConfig, headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        let (m, p, v) = (&mut self.method, &mut self.path, &mut self.version);
-        finalize_uninit_headers(&mut self.headers, headers, |dst_ptr, dst_len| {
-            parse_request_fields(buf, config, dst_ptr, dst_len, m, p, v)
-        })
+        self.parse_uninit_impl::<false>(buf, config.to_cfg_req(), headers)
     }
     #[inline]
     fn parse_with_config(&mut self, buf: &'b [u8], config: &ParserConfig) -> Result<usize> {
-        let (m, p, v) = (&mut self.method, &mut self.path, &mut self.version);
-        finalize_headers(&mut self.headers, |dst_ptr, dst_len| {
-            parse_request_fields(buf, config, dst_ptr, dst_len, m, p, v)
-        })
+        self.parse_impl::<false>(buf, config.to_cfg_req())
     }
     /// Try to parse a buffer of bytes into the Request.
-    pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_with_config(buf, &Default::default()) }
+    pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> {
+        self.parse_impl::<true>(buf, scan::Cfg::default())
+    }
 }
 /// A parsed Response.
 #[derive(Debug, Eq, PartialEq)]
@@ -312,21 +305,49 @@ impl<'h, 'b> Response<'h, 'b> {
     /// Creates a new `Response` using a slice of `Header`s you have allocated.
     #[inline]
     pub fn new(headers: &'h mut [Header<'b>]) -> Response<'h, 'b> { Response { version: None, code: None, reason: None, headers } }
+    #[inline(always)]
+    fn parse_impl<const DEFAULT_CFG: bool>(&mut self, buf: &'b [u8], cfg: scan::Cfg) -> Result<usize> {
+        let orig = core::mem::take(&mut self.headers);
+        let res = parse_response_core::<DEFAULT_CFG>(
+            self,
+            buf,
+            cfg,
+            simd::runtime::feature_bits(),
+            orig.as_mut_ptr(),
+            orig.len(),
+        );
+        finish_headers(&mut self.headers, orig, res)
+    }
+    #[inline(always)]
+    fn parse_uninit_impl<const DEFAULT_CFG: bool>(
+        &mut self,
+        buf: &'b [u8],
+        cfg: scan::Cfg,
+        headers: &'h mut [MaybeUninit<Header<'b>>],
+    ) -> Result<usize> {
+        let dst_ptr = headers.as_mut_ptr() as *mut Header<'b>;
+        let dst_len = headers.len();
+        let res = parse_response_core::<DEFAULT_CFG>(
+            self,
+            buf,
+            cfg,
+            simd::runtime::feature_bits(),
+            dst_ptr,
+            dst_len,
+        );
+        finish_uninit_headers(&mut self.headers, dst_ptr, dst_len, res)
+    }
     /// Try to parse a buffer of bytes into this `Response`.
-    pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_with_config(buf, &ParserConfig::default()) }
+    pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> {
+        self.parse_impl::<true>(buf, scan::Cfg::default())
+    }
     #[inline]
     fn parse_with_config(&mut self, buf: &'b [u8], config: &ParserConfig) -> Result<usize> {
-        let (v, c, r) = (&mut self.version, &mut self.code, &mut self.reason);
-        finalize_headers(&mut self.headers, |dst_ptr, dst_len| {
-            parse_response_fields(buf, config, dst_ptr, dst_len, v, c, r)
-        })
+        self.parse_impl::<false>(buf, config.to_cfg_resp())
     }
     #[inline]
     fn parse_with_config_and_uninit_headers(&mut self, buf: &'b [u8], config: &ParserConfig, headers: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-        let (v, c, r) = (&mut self.version, &mut self.code, &mut self.reason);
-        finalize_uninit_headers(&mut self.headers, headers, |dst_ptr, dst_len| {
-            parse_response_fields(buf, config, dst_ptr, dst_len, v, c, r)
-        })
+        self.parse_uninit_impl::<false>(buf, config.to_cfg_resp(), headers)
     }
 }
 /// Represents a parsed header.
@@ -2179,5 +2200,71 @@ mod tests {
         let mut hs = [EMPTY_HEADER; 4];
         let mut req = Request::new(&mut hs);
         assert_eq!(sbf_cfg.parse_request(&mut req, req_bad_second), Err(Error::HeaderName));
+    }
+
+    #[test]
+    fn test_struct_reuse_clears_stale_fields_on_partial_and_err() {
+        // Request reuse: populated -> Partial (empty / mid-line) and Err (bad token / bad version)
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs);
+        let ok_req = b"POST /items HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n";
+        assert_eq!(req.parse(ok_req), Ok(Status::Complete(ok_req.len())));
+        assert_eq!(req.method, Some("POST"));
+        assert_eq!(req.path, Some("/items"));
+        assert_eq!(req.version, Some(1));
+        assert_eq!(req.headers.len(), 2);
+
+        // Reuse on Partial after method only: stale path & version must be cleared, headers restored
+        assert_eq!(req.parse(b"GET /par"), Ok(Status::Partial));
+        assert_eq!(req.method, Some("GET"));
+        assert_eq!(req.path, None);
+        assert_eq!(req.version, None);
+        assert_eq!(req.headers.len(), 2);
+
+        // Reuse on Err at start: all stale fields must be cleared
+        assert_eq!(req.parse(b"BAD\x00 / HTTP/1.1\r\n\r\n"), Err(Error::Token));
+        assert_eq!(req.method, None);
+        assert_eq!(req.path, None);
+        assert_eq!(req.version, None);
+        assert_eq!(req.headers.len(), 2);
+
+        // Reuse via ParserConfig on Err after path: version must be cleared
+        let cfg = crate::ParserConfig::default();
+        assert_eq!(cfg.parse_request(&mut req, b"PUT /ok HTTP/9.9\r\n\r\n"), Err(Error::Version));
+        assert_eq!(req.method, Some("PUT"));
+        assert_eq!(req.path, Some("/ok"));
+        assert_eq!(req.version, None);
+        assert_eq!(req.headers.len(), 2);
+
+        // Response reuse: populated -> Partial and Err
+        let mut rhs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut rhs);
+        let ok_resp = b"HTTP/1.1 200 OK\r\nServer: m\r\n\r\n";
+        assert_eq!(resp.parse(ok_resp), Ok(Status::Complete(ok_resp.len())));
+        assert_eq!(resp.version, Some(1));
+        assert_eq!(resp.code, Some(200));
+        assert_eq!(resp.reason, Some("OK"));
+        assert_eq!(resp.headers.len(), 1);
+
+        // Reuse on Partial after version only: stale code & reason must be cleared
+        assert_eq!(resp.parse(b"HTTP/1.0 20"), Ok(Status::Partial));
+        assert_eq!(resp.version, Some(0));
+        assert_eq!(resp.code, None);
+        assert_eq!(resp.reason, None);
+        assert_eq!(resp.headers.len(), 1);
+
+        // Reuse on Err at start: all stale fields must be cleared
+        assert_eq!(resp.parse(b"BAD/1.1 200 OK\r\n\r\n"), Err(Error::Version));
+        assert_eq!(resp.version, None);
+        assert_eq!(resp.code, None);
+        assert_eq!(resp.reason, None);
+        assert_eq!(resp.headers.len(), 1);
+
+        // Reuse via ParserConfig on Err at status code: stale reason must be cleared
+        assert_eq!(cfg.parse_response(&mut resp, b"HTTP/1.1 20X OK\r\n\r\n"), Err(Error::Status));
+        assert_eq!(resp.version, Some(1));
+        assert_eq!(resp.code, None);
+        assert_eq!(resp.reason, None);
+        assert_eq!(resp.headers.len(), 1);
     }
 }

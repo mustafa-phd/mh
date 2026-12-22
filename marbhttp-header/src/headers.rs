@@ -38,31 +38,73 @@ fn skip_ows_before_eol(buf: &[u8], colon: usize, eol_pos: usize) -> usize {
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const HDR_PARTIAL: u64 = u64::MAX;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const HDR_ERR_NAME: u64 = u64::MAX - 1;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const HDR_ERR_VALUE: u64 = u64::MAX - 2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const HDR_ERR_NEWLINE: u64 = u64::MAX - 3;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const HDR_ERR_TOO_MANY: u64 = u64::MAX - 4;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn encode_strict_hdr_ok(pos: usize, rem: usize) -> u64 {
+    (pos as u32 as u64) | ((rem as u32 as u64) << 32)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn decode_strict_hdr_res(r: u64, dst_len: usize) -> Result<(usize, usize)> {
+    if r >= HDR_ERR_TOO_MANY {
+        match r {
+            HDR_PARTIAL => Ok(Status::Partial),
+            HDR_ERR_NAME => Err(Error::HeaderName),
+            HDR_ERR_VALUE => Err(Error::HeaderValue),
+            HDR_ERR_NEWLINE => Err(Error::NewLine),
+            _ => Err(Error::TooManyHeaders),
+        }
+    } else {
+        let pos = (r as u32) as usize;
+        let rem = (r >> 32) as usize;
+        Ok(Status::Complete((pos, dst_len - rem)))
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! strict_tier_loop {
-    ($buf:ident, $ptr:ident, $total:ident, $pos:ident, $count:ident, $dst_ptr:ident, $dst_len:ident, $block_ptr:ident, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident) => {{
+    ($buf:ident, $ptr:ident, $total:ident, $pos:ident, $dst_ptr:ident, $dst_len:ident, $block_end:ident, $block_w:expr, $bad_name_mask:ident, $bad_val_mask:ident) => {{
         const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
+        let mut hcur = $dst_ptr;
+        // SAFETY: caller guarantees $dst_ptr points to at least $dst_len writable Header slots.
+        let hend = unsafe { $dst_ptr.add($dst_len) };
         loop {
             if $pos >= $total {
-                return Ok(Status::Partial);
+                return HDR_PARTIAL;
             }
             // SAFETY: pos < total, checked above.
             let b0 = unsafe { *$buf.get_unchecked($pos) };
             if b0 < 32 {
                 if b0 == b'\r' {
                     if $pos + 1 >= $total {
-                        return Ok(Status::Partial);
+                        return HDR_PARTIAL;
                     }
                     if unsafe { *$buf.get_unchecked($pos + 1) } != b'\n' {
-                        return Err(Error::NewLine);
+                        return HDR_ERR_NEWLINE;
                     }
                     $pos += 2;
-                    return Ok(Status::Complete(($pos, $count)));
+                    // SAFETY: hcur <= hend and both are derived from $dst_ptr.
+                    let rem = unsafe { hend.offset_from(hcur) as usize };
+                    return encode_strict_hdr_ok($pos, rem);
                 }
                 if b0 == b'\n' {
                     $pos += 1;
-                    return Ok(Status::Complete(($pos, $count)));
+                    // SAFETY: hcur <= hend and both are derived from $dst_ptr.
+                    let rem = unsafe { hend.offset_from(hcur) as usize };
+                    return encode_strict_hdr_ok($pos, rem);
                 }
-                return Err(Error::HeaderName);
+                return HDR_ERR_NAME;
             }
             let line_start = $pos;
             let colon: usize;
@@ -71,7 +113,7 @@ macro_rules! strict_tier_loop {
                 loop {
                     // ':' is not a tchar, so bad_name_mask already has a set bit at ':'.
                     ensure_name!(sp);
-                    let off = sp - $block_ptr;
+                    let off = $block_w - ($block_end - sp);
                     let comb = $bad_name_mask >> off;
                     if comb != 0 {
                         let idx = comb.trailing_zeros() as usize;
@@ -80,19 +122,19 @@ macro_rules! strict_tier_loop {
                             colon = sp + idx;
                             break;
                         }
-                        return Err(Error::HeaderName);
+                        return HDR_ERR_NAME;
                     }
                     if $block_end >= $total {
-                        return Ok(Status::Partial);
+                        return HDR_PARTIAL;
                     }
                     sp = $block_end;
                 }
             }
             if colon == line_start {
-                return Err(Error::HeaderName);
+                return HDR_ERR_NAME;
             }
             if colon + 1 >= $total {
-                return Ok(Status::Partial);
+                return HDR_PARTIAL;
             }
             // Scan EOL from colon + 1 before OWS skipping: SP and HTAB are never
             // flagged in bad_val_mask, so EOL tzcnt does not wait on OWS loads.
@@ -102,7 +144,7 @@ macro_rules! strict_tier_loop {
                 let mut sp = colon + 1;
                 loop {
                     ensure_value!(sp);
-                    let off = sp - $block_ptr;
+                    let off = $block_w - ($block_end - sp);
                     let comb = $bad_val_mask >> off;
                     if comb != 0 {
                         let idx = comb.trailing_zeros() as usize;
@@ -120,7 +162,7 @@ macro_rules! strict_tier_loop {
                                 next_pos = at + 1;
                                 break;
                             }
-                            return Err(Error::HeaderValue);
+                            return HDR_ERR_VALUE;
                         }
                         // SAFETY: at < block_end <= total.
                         let eb = unsafe { *$buf.get_unchecked(at) };
@@ -130,26 +172,29 @@ macro_rules! strict_tier_loop {
                             break;
                         }
                         if eb == b'\r' {
-                            return Ok(Status::Partial);
+                            return HDR_PARTIAL;
                         }
-                        return Err(Error::HeaderValue);
+                        return HDR_ERR_VALUE;
                     }
                     if $block_end >= $total {
-                        return Ok(Status::Partial);
+                        return HDR_PARTIAL;
                     }
                     sp = $block_end;
                 }
             }
             let vstart = skip_ows_before_eol($buf, colon, eol_pos);
             let vend = trim_end($buf, vstart, eol_pos);
-            if $count >= $dst_len {
-                return Err(Error::TooManyHeaders);
+            if hcur >= hend {
+                return HDR_ERR_TOO_MANY;
             }
-            // SAFETY: line_start..colon contains only ASCII tchars; vstart..vend <= total.
+            // SAFETY: line_start..colon contains only ASCII tchars; vstart..vend <= total;
+            // hcur < hend was checked above.
             let name = unsafe { core::str::from_utf8_unchecked($buf.get_unchecked(line_start..colon)) };
             let value = unsafe { $buf.get_unchecked(vstart..vend) };
-            unsafe { write_header($dst_ptr, $dst_len, $count, name, value); }
-            $count += 1;
+            unsafe {
+                hcur.write(Header { name, value });
+                hcur = hcur.add(1);
+            }
             $pos = next_pos;
         }
     }};
@@ -157,7 +202,8 @@ macro_rules! strict_tier_loop {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn parse_headers_avx512<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
+#[inline(never)]
+unsafe fn parse_headers_avx512_packed<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> u64 {
     use core::arch::x86_64::*;
     let total = buf.len();
     let ptr = buf.as_ptr();
@@ -168,7 +214,6 @@ unsafe fn parse_headers_avx512<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut He
     let zero_vec = _mm512_setzero_si512();
     let tchar_a_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
     let tchar_b_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut block_ptr = usize::MAX;
     let mut block_end = 0usize;
     let mut bad_name_mask = 0u64;
     let mut bad_val_mask = 0u64;
@@ -177,15 +222,16 @@ unsafe fn parse_headers_avx512<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut He
     macro_rules! ensure_name {
         ($p:expr) => {{
             if !($p < block_end) || value_only {
-                if $p < block_end {
+                if $p < block_end && !(block_end - $p < 16 && total - $p >= 64) {
                     let dat = cur_dat;
                     let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
                     let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
                     bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
                     value_only = false;
                 } else {
-                    if total - $p >= 64 { block_ptr = $p; block_end = $p + 64; } else { block_ptr = total - 64; block_end = total; }
-                    let dat = unsafe { _mm512_loadu_si512(ptr.add(block_ptr) as *const __m512i) };
+                    let bp = if total - $p >= 64 { $p } else { total - 64 };
+                    block_end = bp + 64;
+                    let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
                     cur_dat = dat;
                     let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
                     let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
@@ -207,11 +253,10 @@ unsafe fn parse_headers_avx512<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut He
                     if is_full && m == 0 {
                         $p += 64;
                         if $p >= total {
-                            return Ok(Status::Partial);
+                            return HDR_PARTIAL;
                         }
                         continue;
                     }
-                    block_ptr = bp;
                     block_end = bp + 64;
                     cur_dat = dat;
                     bad_val_mask = m;
@@ -222,13 +267,19 @@ unsafe fn parse_headers_avx512<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut He
         }};
     }
     let mut pos = start;
-    let mut count = 0usize;
-    strict_tier_loop!(buf, ptr, total, pos, count, dst_ptr, dst_len, block_ptr, block_end, bad_name_mask, bad_val_mask)
+    strict_tier_loop!(buf, ptr, total, pos, dst_ptr, dst_len, block_end, 64usize, bad_name_mask, bad_val_mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn parse_headers_avx512<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
+    decode_strict_hdr_res(unsafe { parse_headers_avx512_packed(buf, start, dst_ptr, dst_len) }, dst_len)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
+#[inline(never)]
+unsafe fn parse_headers_avx2_packed<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> u64 {
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
     #[cfg(target_arch = "x86")]
@@ -242,7 +293,6 @@ unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Head
     let zero_vec = _mm256_setzero_si256();
     let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
     let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut block_ptr = usize::MAX;
     let mut block_end = 0usize;
     let mut bad_name_mask = 0u32;
     let mut bad_val_mask = 0u32;
@@ -251,15 +301,16 @@ unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Head
     macro_rules! ensure_name {
         ($p:expr) => {{
             if !($p < block_end) || value_only {
-                if $p < block_end {
+                if $p < block_end && !(block_end - $p < 16 && total - $p >= 32) {
                     let dat = cur_dat;
                     let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
                     let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
                     bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
                     value_only = false;
                 } else {
-                    if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
-                    let dat = unsafe { _mm256_loadu_si256(ptr.add(block_ptr) as *const __m256i) };
+                    let bp = if total - $p >= 32 { $p } else { total - 32 };
+                    block_end = bp + 32;
+                    let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
                     cur_dat = dat;
                     let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
                     let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
@@ -289,11 +340,10 @@ unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Head
                     if is_full && m == 0 {
                         $p += 32;
                         if $p >= total {
-                            return Ok(Status::Partial);
+                            return HDR_PARTIAL;
                         }
                         continue;
                     }
-                    block_ptr = bp;
                     block_end = bp + 32;
                     cur_dat = dat;
                     bad_val_mask = m;
@@ -304,8 +354,13 @@ unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Head
         }};
     }
     let mut pos = start;
-    let mut count = 0usize;
-    strict_tier_loop!(buf, ptr, total, pos, count, dst_ptr, dst_len, block_ptr, block_end, bad_name_mask, bad_val_mask)
+    strict_tier_loop!(buf, ptr, total, pos, dst_ptr, dst_len, block_end, 32usize, bad_name_mask, bad_val_mask)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn parse_headers_avx2<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
+    decode_strict_hdr_res(unsafe { parse_headers_avx2_packed(buf, start, dst_ptr, dst_len) }, dst_len)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -524,6 +579,10 @@ fn parse_headers_swar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>,
 
 #[inline(always)]
 pub fn parse_headers_simd<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize, feat: u8) -> Result<(usize, usize)> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if (buf.len() as u64) > (u32::MAX as u64) || dst_len > (u32::MAX as usize - 5) {
+        return parse_headers_swar(buf, start, dst_ptr, dst_len);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if (feat & crate::simd::runtime::FEAT_AVX512) != 0 && buf.len() >= 64 {
@@ -1034,6 +1093,85 @@ mod tier_parity_tests {
                     padded.extend_from_slice(case);
                     assert_with_cfg_matches_scalar(&padded, 17, 8, cfg);
                 }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn test_packed_strict_hdr_res_roundtrip_and_boundaries() {
+        assert_eq!(decode_strict_hdr_res(HDR_PARTIAL, 16), Ok(Status::Partial));
+        assert_eq!(decode_strict_hdr_res(HDR_ERR_NAME, 16), Err(Error::HeaderName));
+        assert_eq!(decode_strict_hdr_res(HDR_ERR_VALUE, 16), Err(Error::HeaderValue));
+        assert_eq!(decode_strict_hdr_res(HDR_ERR_NEWLINE, 16), Err(Error::NewLine));
+        assert_eq!(decode_strict_hdr_res(HDR_ERR_TOO_MANY, 16), Err(Error::TooManyHeaders));
+
+        let max_dst = u32::MAX as usize - 5;
+        let max_pos = u32::MAX as usize;
+        for &(pos, dst_len, count) in &[
+            (0usize, 0usize, 0usize),
+            (1, 1, 0),
+            (1, 1, 1),
+            (703, 64, 10),
+            (max_pos, max_dst, 0),
+            (max_pos, max_dst, max_dst),
+            (max_pos, max_dst, 42),
+            (0, max_dst, max_dst - 1),
+        ] {
+            let rem = dst_len - count;
+            let encoded = encode_strict_hdr_ok(pos, rem);
+            assert!(encoded < HDR_ERR_TOO_MANY, "encoded collided with sentinel: {encoded:#x}");
+            assert_eq!(decode_strict_hdr_res(encoded, dst_len), Ok(Status::Complete((pos, count))));
+        }
+    }
+
+    #[test]
+    fn test_strict_tiers_short_tail_1_to_15_boundaries() {
+        // Place the second header's name start so that `block_end - sp` falls in 1..=15
+        // after the first header's value triggers `ensure_value!` on both 32B (AVX2) and
+        // 64B (AVX-512) windows, with at least a full vector remaining after the second header.
+        for window in [32usize, 64usize] {
+            for tail in 1usize..=15 {
+                // First header value spans into a fresh `ensure_value!` block whose end is
+                // `window + (window - tail)` from start of first header, leaving `tail` bytes
+                // before `block_end` when the second header begins.
+                let prefix = b"X-First: ";
+                let first_total = 2 * window - tail;
+                let vlen = first_total - prefix.len() - 2; // "\r\n"
+                let mut base = Vec::with_capacity(first_total + 160);
+                base.extend_from_slice(prefix);
+                base.resize(prefix.len() + vlen, b'a');
+                base.extend_from_slice(b"\r\n");
+                assert_eq!(base.len(), first_total);
+
+                // 1. Valid multi-header with >= 64B remaining after second header
+                let mut valid = base.clone();
+                valid.extend_from_slice(b"X-Second-Header: some-value\r\n");
+                valid.extend_from_slice(b"X-Third: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
+                assert_all_tiers_match_scalar(&valid, 0, 8);
+                // TooManyHeaders with cap=1 (first succeeds, second exceeds cap)
+                assert_all_tiers_match_scalar(&valid, 0, 1);
+                // Every truncation prefix around the boundary
+                for cut in (first_total.saturating_sub(2))..=(first_total + 32).min(valid.len()) {
+                    assert_all_tiers_match_scalar(&valid[..cut], 0, 8);
+                }
+
+                // 2. Empty value on the boundary header
+                let mut empty_val = base.clone();
+                empty_val.extend_from_slice(b"X-Empty:   \r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
+                assert_all_tiers_match_scalar(&empty_val, 0, 8);
+
+                // 3. Invalid name byte on the boundary header (must be HeaderName even when cap=1)
+                let mut bad_name = base.clone();
+                bad_name.extend_from_slice(b"Bad Name: v\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
+                assert_all_tiers_match_scalar(&bad_name, 0, 8);
+                assert_all_tiers_match_scalar(&bad_name, 0, 1);
+
+                // 4. Invalid value byte on the boundary header (must be HeaderValue even when cap=1)
+                let mut bad_val = base.clone();
+                bad_val.extend_from_slice(b"X-BadVal: ok\x00bad\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
+                assert_all_tiers_match_scalar(&bad_val, 0, 8);
+                assert_all_tiers_match_scalar(&bad_val, 0, 1);
             }
         }
     }

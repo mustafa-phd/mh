@@ -1,22 +1,23 @@
 use crate::scan::*;
 use crate::headers::*;
-use crate::{Error, Header, Result, Status};
+use crate::{Error, Header, Request, Response, Result, Status};
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn parse_request_core<'b>(
+#[inline(always)]
+pub fn parse_request_core<'b, const DEFAULT_CFG: bool>(
+    req: &mut Request<'_, 'b>,
     buf: &'b [u8],
     cfg: Cfg,
     feat: u8,
     dst_ptr: *mut Header<'b>,
     dst_len: usize,
-    method_out: &mut Option<&'b str>,
-    path_out: &mut Option<&'b str>,
-    version_out: &mut Option<u8>,
 ) -> Result<(usize, usize)> {
     const GET_SP: u32 = u32::from_le_bytes(*b"GET ");
     const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
     const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
+
+    req.method = None;
+    req.path = None;
+    req.version = None;
 
     let mut pos = 0usize;
     let method: &'b str = if buf.len() >= 4
@@ -53,8 +54,8 @@ pub fn parse_request_core<'b>(
             }
         }
     };
-    *method_out = Some(method);
-    if cfg.multi_req {
+    req.method = Some(method);
+    if !DEFAULT_CFG && cfg.multi_req {
         match skip_spaces(buf, &mut pos) {
             Ok(Status::Complete(())) => {}
             Ok(Status::Partial) => return Ok(Status::Partial),
@@ -81,8 +82,8 @@ pub fn parse_request_core<'b>(
         SpaceScan::Invalid(_) => return Err(Error::Token),
         SpaceScan::Eof => return Ok(Status::Partial),
     };
-    *path_out = Some(path);
-    if cfg.multi_req {
+    req.path = Some(path);
+    if !DEFAULT_CFG && cfg.multi_req {
         match skip_spaces(buf, &mut pos) {
             Ok(Status::Complete(())) => {}
             Ok(Status::Partial) => return Ok(Status::Partial),
@@ -96,7 +97,7 @@ pub fn parse_request_core<'b>(
             return Err(Error::Version);
         }
         let version = ((v >> 56) & 1) as u8;
-        *version_out = Some(version);
+        req.version = Some(version);
         let nl = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos + 8) as *const u16) }.to_le();
         if nl == CRLF {
             pos += 10;
@@ -111,40 +112,49 @@ pub fn parse_request_core<'b>(
             Ok(Status::Partial) => return Ok(Status::Partial),
             Err(e) => return Err(e),
         };
-        *version_out = Some(version);
+        req.version = Some(version);
         match read_newline(buf, &mut pos) {
             Ok(Status::Complete(())) => {}
             Ok(Status::Partial) => return Ok(Status::Partial),
             Err(e) => return Err(e),
         }
     }
-    parse_headers_with_cfg(buf, pos, dst_ptr, dst_len, cfg, feat)
+    if DEFAULT_CFG {
+        parse_headers_simd(buf, pos, dst_ptr, dst_len, feat)
+    } else {
+        parse_headers_with_cfg(buf, pos, dst_ptr, dst_len, cfg, feat)
+    }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn parse_response_core<'b>(
+#[inline(always)]
+pub fn parse_response_core<'b, const DEFAULT_CFG: bool>(
+    resp: &mut Response<'_, 'b>,
     buf: &'b [u8],
     cfg: Cfg,
     feat: u8,
     dst_ptr: *mut Header<'b>,
     dst_len: usize,
-    version_out: &mut Option<u8>,
-    code_out: &mut Option<u16>,
-    reason_out: &mut Option<&'b str>,
 ) -> Result<(usize, usize)> {
     const RESP_200_OK_16: u128 = u128::from_le_bytes(*b"HTTP/1.1 200 OK\r");
 
-    if !cfg.multi_resp
+    resp.version = None;
+    resp.code = None;
+    resp.reason = None;
+
+    if (DEFAULT_CFG || !cfg.multi_resp)
         && buf.len() >= 17
         && unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const u128) }.to_le() == RESP_200_OK_16
         && unsafe { *buf.get_unchecked(16) } == b'\n'
     {
-        *version_out = Some(1);
-        *code_out = Some(200);
+        resp.version = Some(1);
+        resp.code = Some(200);
         // SAFETY: bytes 13..15 are "OK", valid ASCII/UTF-8.
-        *reason_out = Some(unsafe { core::str::from_utf8_unchecked(buf.get_unchecked(13..15)) });
-        return parse_headers_with_cfg(buf, 17, dst_ptr, dst_len, cfg, feat);
+        resp.reason = Some(unsafe { core::str::from_utf8_unchecked(buf.get_unchecked(13..15)) });
+        return if DEFAULT_CFG {
+            parse_headers_simd(buf, 17, dst_ptr, dst_len, feat)
+        } else {
+            parse_headers_with_cfg(buf, 17, dst_ptr, dst_len, cfg, feat)
+        };
     }
 
     let mut pos = 0usize;
@@ -158,7 +168,7 @@ pub fn parse_response_core<'b>(
         Ok(Status::Partial) => return Ok(Status::Partial),
         Err(e) => return Err(e),
     };
-    *version_out = Some(version);
+    resp.version = Some(version);
     if pos >= buf.len() {
         return Ok(Status::Partial);
     }
@@ -166,7 +176,7 @@ pub fn parse_response_core<'b>(
         return Err(Error::Version);
     }
     pos += 1;
-    if cfg.multi_resp {
+    if !DEFAULT_CFG && cfg.multi_resp {
         match skip_spaces(buf, &mut pos) {
             Ok(Status::Complete(())) => {}
             Ok(Status::Partial) => return Ok(Status::Partial),
@@ -191,14 +201,14 @@ pub fn parse_response_core<'b>(
         }
         return Ok(Status::Partial);
     };
-    *code_out = Some(code);
+    resp.code = Some(code);
     if pos >= buf.len() {
         return Ok(Status::Partial);
     }
     let b = buf[pos];
     if b == b' ' {
         pos += 1;
-        if cfg.multi_resp {
+        if !DEFAULT_CFG && cfg.multi_resp {
             match skip_spaces(buf, &mut pos) {
                 Ok(Status::Complete(())) => {}
                 Ok(Status::Partial) => return Ok(Status::Partial),
@@ -229,7 +239,7 @@ pub fn parse_response_core<'b>(
             // SAFETY: scan_value verified all bytes in reason_start..eol_pos are ASCII (< 0x80).
             unsafe { core::str::from_utf8_unchecked(&buf[reason_start..eol_pos]) }
         };
-        *reason_out = Some(reason);
+        resp.reason = Some(reason);
         pos = after;
     } else if b == b'\r' {
         if pos + 1 >= buf.len() {
@@ -238,13 +248,17 @@ pub fn parse_response_core<'b>(
         if buf[pos + 1] != b'\n' {
             return Err(Error::Status);
         }
-        *reason_out = Some("");
+        resp.reason = Some("");
         pos += 2;
     } else if b == b'\n' {
-        *reason_out = Some("");
+        resp.reason = Some("");
         pos += 1;
     } else {
         return Err(Error::Status);
     }
-    parse_headers_with_cfg(buf, pos, dst_ptr, dst_len, cfg, feat)
+    if DEFAULT_CFG {
+        parse_headers_simd(buf, pos, dst_ptr, dst_len, feat)
+    } else {
+        parse_headers_with_cfg(buf, pos, dst_ptr, dst_len, cfg, feat)
+    }
 }
