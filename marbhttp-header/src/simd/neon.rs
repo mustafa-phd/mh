@@ -60,6 +60,66 @@ define_tier_entry! {
     }
 }
 
+/// NEON 16-byte header-name scanner with RFC 9110 tchar validation.
+/// Returns the index of `:` on success, `Error::Incomplete` on EOF, or
+/// `Error::Invalid` on an empty name or non-tchar byte.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+pub(crate) unsafe fn neon_scan_name(buf: &[u8], nstart: usize) -> Result<usize, Error> {
+    let total = buf.len();
+    let colon_pos: usize;
+    let mut sp = nstart;
+    loop {
+        if sp + 16 <= total {
+            let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
+            let cm = vceqq_u8(dat, vdupq_n_u8(b':'));
+            let lt = vcleq_u8(dat, vdupq_n_u8(32));
+            let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+            let bm = vorrq_u8(lt, eq127);
+            if vmaxvq_u8(cm) != 0 || vmaxvq_u8(bm) != 0 {
+                colon_pos = crate::simd::swar::neon_exact_name(buf, sp)?;
+                break;
+            }
+            sp += 16;
+        } else {
+            colon_pos = crate::simd::swar::neon_exact_name(buf, sp)?;
+            break;
+        }
+    }
+    if colon_pos == nstart { return Err(Error::Invalid); }
+    for &b in &buf[nstart..colon_pos] { if !crate::TOKEN_MAP[b as usize] { return Err(Error::Invalid); } }
+    Ok(colon_pos)
+}
+
+/// NEON 16-byte header-value scanner.
+/// Returns `(eol_pos, is_cr)` on success, `Error::Incomplete` on EOF, or
+/// `Error::Invalid` on a forbidden value byte.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+pub(crate) unsafe fn neon_scan_value(buf: &[u8], vstart: usize) -> Result<(usize, bool), Error> {
+    let total = buf.len();
+    let mut sp = vstart;
+    loop {
+        if sp + 16 <= total {
+            let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
+            let crm = vceqq_u8(dat, vdupq_n_u8(b'\r'));
+            let lfm = vceqq_u8(dat, vdupq_n_u8(b'\n'));
+            let lt = vcltq_u8(dat, vdupq_n_u8(32));
+            let tab = vceqq_u8(dat, vdupq_n_u8(9));
+            let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+            let bm = vorrq_u8(vandq_u8(lt, vmvnq_u8(tab)), eq127);
+            if vmaxvq_u8(crm) != 0 || vmaxvq_u8(lfm) != 0 || vmaxvq_u8(bm) != 0 {
+                return crate::simd::swar::neon_exact_value(buf, sp);
+            }
+            sp += 16;
+        } else {
+            return crate::simd::swar::neon_exact_value(buf, sp);
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn neon_parse_headers_into<const FUSED: bool>(
@@ -88,58 +148,12 @@ unsafe fn neon_parse_headers_into<const FUSED: bool>(
         if b0 == b' ' { return Err(Error::Invalid); }
         if count >= hcap { return Err(Error::TooManyHeaders); }
         let nstart = pos;
-        let colon_pos: usize;
-        {
-            let mut sp = pos;
-            loop {
-                if sp + 16 <= total {
-                    let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
-                    let cm = vceqq_u8(dat, vdupq_n_u8(b':'));
-                    let lt = vcleq_u8(dat, vdupq_n_u8(32));
-                    let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
-                    let bm = vorrq_u8(lt, eq127);
-                    if vmaxvq_u8(cm) != 0 || vmaxvq_u8(bm) != 0 {
-                        colon_pos = crate::simd::swar::neon_exact_name(buf, sp)?;
-                        break;
-                    }
-                    sp += 16;
-                } else {
-                    colon_pos = crate::simd::swar::neon_exact_name(buf, sp)?;
-                    break;
-                }
-            }
-        }
-        if colon_pos == nstart { return Err(Error::Invalid); }
-        for &b in &buf[nstart..colon_pos] { if !crate::TOKEN_MAP[b as usize] { return Err(Error::Invalid); } }
+        let colon_pos = unsafe { neon_scan_name(buf, nstart) }?;
         let nlen = colon_pos - nstart;
         let mut vstart = colon_pos + 1;
         while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
         if vstart >= total { return Err(Error::Incomplete); }
-        let (eol_pos, is_cr): (usize, bool);
-        {
-            let mut sp = vstart;
-            loop {
-                if sp + 16 <= total {
-                    let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
-                    let crm = vceqq_u8(dat, vdupq_n_u8(b'\r'));
-                    let lfm = vceqq_u8(dat, vdupq_n_u8(b'\n'));
-                    let lt = vcltq_u8(dat, vdupq_n_u8(32));
-                    let tab = vceqq_u8(dat, vdupq_n_u8(9));
-                    let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
-                    let bm = vorrq_u8(vandq_u8(lt, vmvnq_u8(tab)), eq127);
-                    if vmaxvq_u8(crm) != 0 || vmaxvq_u8(lfm) != 0 || vmaxvq_u8(bm) != 0 {
-                        let (e, c) = crate::simd::swar::neon_exact_value(buf, sp)?;
-                        eol_pos = e; is_cr = c;
-                        break;
-                    }
-                    sp += 16;
-                } else {
-                    let (e, c) = crate::simd::swar::neon_exact_value(buf, sp)?;
-                    eol_pos = e; is_cr = c;
-                    break;
-                }
-            }
-        }
+        let (eol_pos, is_cr) = unsafe { neon_scan_value(buf, vstart) }?;
         let mut vend = eol_pos;
         while vend > vstart && (buf[vend - 1] == b' ' || buf[vend - 1] == b'\t') { vend -= 1; }
         if is_cr {

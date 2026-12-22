@@ -112,7 +112,7 @@ define_tier_entry! {
     }
 }
 
-struct Sse42ValueScanner;
+pub(crate) struct Sse42ValueScanner;
 
 impl ValueScanner for Sse42ValueScanner {
     #[inline(always)]

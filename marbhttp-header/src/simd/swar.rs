@@ -167,7 +167,7 @@ pub(crate) trait ValueScanner {
     unsafe fn scan(buf: &[u8], vstart: usize) -> SwarValueScan;
 }
 
-struct SwarValueScanner;
+pub(crate) struct SwarValueScanner;
 
 impl ValueScanner for SwarValueScanner {
     #[inline(always)]

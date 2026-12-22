@@ -64,6 +64,7 @@ pub(crate) fn has_avx512() -> bool {
     }
     feature_bits() & FEAT_AVX512 != 0
 }
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn has_avx2() -> bool {
     if cfg!(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx2")) {
