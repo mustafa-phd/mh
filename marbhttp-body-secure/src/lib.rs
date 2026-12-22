@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 pub use marbhttp_body::{Frame, Step};
 use marbhttp_body::{BodyError, CrlfError, consume_crlf, decode_chunked_driver, overhead_exceeded, parse_chunk_size_line};
-use marbhttp_header_secure::{NameKind, SecureOutcome, SecureResponseOutcome, Span, TE_TOKEN_CHARS, classify_name, normalized_eq_security, stripped_eq_security, value_control_free};
+use marbhttp_header_secure::{SecureOutcome, SecureResponseOutcome, TE_TOKEN_CHARS, normalized_eq_security, stripped_eq_security, value_control_free};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureBodyError { Incomplete, BodyTooLarge, MalformedChunkSize, ChunkSizeOverflow, MalformedChunkExtension, MissingChunkTerminator, MalformedTrailer, TrailerFramingHeader, TrailerUnderscore, TrailerMalformedName, TrailerMalformedValue, FramingConflict, MalformedContentLength, OverheadTooLarge }
 impl core::fmt::Display for SecureBodyError {
@@ -162,6 +162,24 @@ const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
 const SWAR_HYPHEN: u64 = 0x2D2D_2D2D_2D2D_2D2D;
 const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
 
+const fn pack8(s: &[u8], at: usize) -> u64 {
+    let mut w = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        if at + i < s.len() {
+            w |= (s[at + i] as u64) << (8 * i);
+        }
+        i += 1;
+    }
+    w
+}
+const TRAILER_NAME_HOST: u64 = pack8(b"host", 0);
+const TRAILER_HOST_FOLD: u64 = 0x0000_0000_2020_2020;
+const TRAILER_NAME_CL_0: u64 = pack8(b"content-length", 0);
+const TRAILER_NAME_CL_1: u64 = pack8(b"content-length", 8);
+const TRAILER_CL_FOLD_0: u64 = 0x0020_2020_2020_2020;
+const TRAILER_CL_FOLD_1: u64 = 0x0000_2020_2020_2020;
+
 /// Returns a bitmask with bit 7 set in each byte lane of `w`
 /// that equals the repeated byte in `splat`.
 #[inline(always)]
@@ -170,10 +188,11 @@ fn swar_byte_mask(w: u64, splat: u64) -> u64 {
     z.wrapping_sub(SWAR_LO) & !z & SWAR_HI
 }
 
-/// True when every byte of `w` is in `[A-Za-z0-9-]`, which is
-/// guaranteed to be a valid RFC 9110 tchar.
+/// Checks whether every byte in `w` marked by `mask` (0x80 bits)
+/// is in `[A-Za-z0-9-]`. When true, every marked byte is a valid
+/// RFC 9110 tchar AND cannot be `'_'`.
 #[inline(always)]
-fn swar_alnum_hyphen(w: u64) -> bool {
+fn swar_alnum_hyphen_masked(w: u64, mask: u64) -> bool {
     if (w & SWAR_HI) != 0 {
         return false;
     }
@@ -181,35 +200,27 @@ fn swar_alnum_hyphen(w: u64) -> bool {
     let alpha = (f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505)) & SWAR_HI;
     let digit = (w.wrapping_add(0x5050_5050_5050_5050) & !w.wrapping_add(0x4646_4646_4646_4646)) & SWAR_HI;
     let hyphen = swar_byte_mask(w, SWAR_HYPHEN);
-    (alpha | digit | hyphen) == SWAR_HI
+    ((alpha | digit | hyphen) & mask) == mask
 }
 
-/// Fast SWAR-accelerated RFC 9110 tchar validation for trailer names.
-#[inline]
-fn name_is_valid_tchar(name: &[u8]) -> bool {
-    let (chunks, rem) = name.as_chunks::<8>();
-    for chunk in chunks {
-        let w = u64::from_le_bytes(*chunk);
-        if !swar_alnum_hyphen(w) {
-            for &b in chunk {
-                if !TE_TOKEN_CHARS[b as usize] {
-                    return false;
-                }
-            }
-        }
+/// Loads up to 8 bytes from `name[at..]` into a little-endian word,
+/// zero-padded past the end. Cold fallback used only when a short
+/// trailer line sits within 8/16 bytes of the buffer end.
+#[cold]
+#[inline(never)]
+fn name_word_small(name: &[u8], at: usize) -> u64 {
+    let mut w = 0u64;
+    let avail = name.len() - at;
+    let k = if avail < 8 { avail } else { 8 };
+    for i in 0..k {
+        w |= (name[at + i] as u64) << (8 * i);
     }
-    for &b in rem {
-        if !TE_TOKEN_CHARS[b as usize] {
-            return false;
-        }
-    }
-    true
+    w
 }
 
 /// Cold check for underscore-obscured framing trailer names
 /// under both downstream models (`_` -> `-` normalisation and
-/// `_` stripping). Only invoked when `classify_name` already
-/// found an `_` in the trailer name.
+/// `_` stripping).
 #[cold]
 fn is_obscured_framing_trailer(name: &[u8]) -> bool {
     for t in [b"content-length".as_slice(), b"transfer-encoding".as_slice(), b"host".as_slice()] {
@@ -217,15 +228,56 @@ fn is_obscured_framing_trailer(name: &[u8]) -> bool {
     }
     false
 }
+
+/// Cold validation path for trailer names longer than 16 bytes or
+/// containing bytes outside `[A-Za-z0-9-]`. Preserves exact
+/// `SecureBodyError` precedence:
+/// `TrailerFramingHeader` > `TrailerUnderscore` > `TrailerMalformedName`.
+#[cold]
+#[inline(never)]
+fn validate_trailer_name_slow(name: &[u8], config: &SecureBodyConfig) -> Result<(), SecureBodyError> {
+    let nlen = name.len();
+    if (nlen == 4 && name.eq_ignore_ascii_case(b"host"))
+        || (nlen == 14 && name.eq_ignore_ascii_case(b"content-length"))
+        || (nlen == 17 && name.eq_ignore_ascii_case(b"transfer-encoding"))
+    {
+        return Err(SecureBodyError::TrailerFramingHeader);
+    }
+    let mut has_underscore = false;
+    let mut bad_tchar = false;
+    for &b in name {
+        if b == b'_' {
+            has_underscore = true;
+        } else if !TE_TOKEN_CHARS[b as usize] {
+            bad_tchar = true;
+        }
+    }
+    if has_underscore {
+        // Checked BEFORE the underscore rule so an obscured framing name
+        // is a framing rejection even in lenient (underscore-allowed) mode.
+        if is_obscured_framing_trailer(name) {
+            return Err(SecureBodyError::TrailerFramingHeader);
+        }
+        if config.strict_no_underscores {
+            return Err(SecureBodyError::TrailerUnderscore);
+        }
+    }
+    if bad_tchar {
+        return Err(SecureBodyError::TrailerMalformedName);
+    }
+    Ok(())
+}
+
 /// Single-pass bounded SWAR scan and validation of one trailer line
 /// starting at `pos` in `buf`. Simultaneously locates the line
-/// ending (`\r`/`\n`), first colon (`:`), and checks for
-/// non-printable/control bytes in 8-byte words. Returns
-/// `Ok(Some(after))` on a valid line, `Ok(None)` if the line is
-/// incomplete (no CRLF/LF seen within the available buffer while
-/// still within `max_trailer_line`), or `Err(...)` immediately on
-/// any syntax or security violation (including lines exceeding
-/// `max_trailer_line` even before a line ending is seen).
+/// ending (`\r`/`\n`), first colon (`:`), retains the first two
+/// 8-byte words (`w0`/`w1`) for fused `tchar` + framing validation,
+/// and checks for non-printable/control bytes in 8-byte words.
+/// Returns `Ok(Some(after))` on a valid line, `Ok(None)` if the
+/// line is incomplete (no CRLF/LF seen within the available buffer
+/// while still within `max_trailer_line`), or `Err(...)`
+/// immediately on any syntax or security violation (including lines
+/// exceeding `max_trailer_line` even before a line ending is seen).
 #[inline]
 fn scan_and_validate_trailer_line(buf: &[u8], pos: usize, count: usize, config: &SecureBodyConfig) -> Result<Option<usize>, SecureBodyError> {
     if count > config.max_trailers { return Err(SecureBodyError::MalformedTrailer); }
@@ -233,35 +285,88 @@ fn scan_and_validate_trailer_line(buf: &[u8], pos: usize, count: usize, config: 
     let max_eol = pos.saturating_add(config.max_trailer_line);
     let scan_end = if len < max_eol { len } else { max_eol };
     let mut i = pos;
-    let mut colon: Option<usize> = None;
+    let mut colon_pos = usize::MAX;
     let mut bad_ctrl: u64 = 0;
+    let mut w0: u64 = 0;
+    let mut w1: u64 = 0;
+    let mut found_eol = false;
     let (chunks, _) = buf[pos..scan_end].as_chunks::<8>();
-    for chunk in chunks {
-        let w = u64::from_le_bytes(*chunk);
-        let crlf = swar_byte_mask(w, SWAR_CR) | swar_byte_mask(w, SWAR_LF);
-        if crlf != 0 {
+    let mut chunk_idx = 0usize;
+    while chunk_idx < chunks.len() {
+        let w = u64::from_le_bytes(chunks[chunk_idx]);
+        if chunk_idx == 0 {
+            w0 = w;
+        } else if chunk_idx == 1 {
+            w1 = w;
+        }
+        let ctrl = (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
+        if ctrl != 0 {
+            let crlf = swar_byte_mask(w, SWAR_CR) | swar_byte_mask(w, SWAR_LF);
+            if crlf != 0 {
+                let eol_in_w = (crlf.trailing_zeros() >> 3) as usize;
+                if eol_in_w > 0 {
+                    let prefix_mask = (1u64 << (eol_in_w * 8)) - 1;
+                    let cm = swar_byte_mask(w, SWAR_COLON) & prefix_mask;
+                    if cm != 0 {
+                        colon_pos = (i - pos) + (cm.trailing_zeros() >> 3) as usize;
+                    }
+                    bad_ctrl |= ctrl & prefix_mask;
+                }
+                i += eol_in_w;
+                found_eol = true;
+                break;
+            }
+            bad_ctrl |= ctrl;
+        }
+        let cm = swar_byte_mask(w, SWAR_COLON);
+        if cm != 0 {
+            colon_pos = (i - pos) + (cm.trailing_zeros() >> 3) as usize;
+            i += 8;
+            chunk_idx += 1;
             break;
         }
-        if colon.is_none() {
-            let cm = swar_byte_mask(w, SWAR_COLON);
-            if cm != 0 {
-                colon = Some((i - pos) + (cm.trailing_zeros() >> 3) as usize);
-            }
-        }
-        bad_ctrl |= w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60);
         i += 8;
+        chunk_idx += 1;
+    }
+    if !found_eol && colon_pos != usize::MAX {
+        // Tight value-only SWAR loop: CR and LF are both < 0x20 so they
+        // always trigger `ctrl != 0`, skipping explicit CR/LF masks on
+        // printable value words.
+        for chunk in &chunks[chunk_idx..] {
+            let w = u64::from_le_bytes(*chunk);
+            let ctrl = (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
+            if ctrl != 0 {
+                let crlf = swar_byte_mask(w, SWAR_CR) | swar_byte_mask(w, SWAR_LF);
+                if crlf != 0 {
+                    let eol_in_w = (crlf.trailing_zeros() >> 3) as usize;
+                    if eol_in_w > 0 {
+                        let prefix_mask = (1u64 << (eol_in_w * 8)) - 1;
+                        bad_ctrl |= ctrl & prefix_mask;
+                    }
+                    i += eol_in_w;
+                    found_eol = true;
+                    break;
+                }
+                bad_ctrl |= ctrl;
+            }
+            i += 8;
+        }
     }
     let mut tail_ctrl_suspect = false;
-    while i < scan_end {
-        let b = buf[i];
-        if b == b'\r' || b == b'\n' { break; }
-        if colon.is_none() && b == b':' { colon = Some(i - pos); }
-        if !(0x20..=0x7E).contains(&b) { tail_ctrl_suspect = true; }
-        i += 1;
+    if !found_eol {
+        while i < scan_end {
+            let b = buf[i];
+            if b == b'\r' || b == b'\n' { break; }
+            if colon_pos == usize::MAX && b == b':' { colon_pos = i - pos; }
+            if !(0x20..=0x7E).contains(&b) { tail_ctrl_suspect = true; }
+            i += 1;
+        }
     }
     if i >= len { return Ok(None); }
     let eol = i;
-    let after = if buf[i] == b'\r' || buf[i] == b'\n' {
+    let after = if i + 1 < len && buf[i] == b'\r' && buf[i + 1] == b'\n' {
+        i + 2
+    } else if buf[i] == b'\r' || buf[i] == b'\n' {
         match consume_crlf(&buf[i..], config.strict_crlf) {
             Ok(rest) => len - rest.len(),
             Err(CrlfError::Incomplete) => return Ok(None),
@@ -273,25 +378,37 @@ fn scan_and_validate_trailer_line(buf: &[u8], pos: usize, count: usize, config: 
         return Err(SecureBodyError::MalformedTrailer);
     };
     let line = &buf[pos..eol];
-    let colon = colon.ok_or(SecureBodyError::MalformedTrailer)?;
-    if colon == 0 { return Err(SecureBodyError::MalformedTrailer); }
+    if colon_pos == usize::MAX || colon_pos == 0 { return Err(SecureBodyError::MalformedTrailer); }
+    let colon = colon_pos;
     if colon > 256 { return Err(SecureBodyError::TrailerMalformedName); }
     let name = &line[..colon];
     let value = &line[colon + 1..];
-    // Fast SWAR classification + underscore detection in a single pass.
-    // Pass `&buf[pos..]` with `off: 0` so `classify_name` can use its
-    // 16-byte unaligned load fast path without `u32` offset overflow.
-    let (has_underscore, kind) = classify_name(&buf[pos..], Span { off: 0, len: colon as u32 });
-    if matches!(kind, NameKind::ContentLength | NameKind::TransferEncoding | NameKind::Host) {
-        return Err(SecureBodyError::TrailerFramingHeader);
+    if colon <= 8 {
+        let m0 = u64::MAX >> (64 - 8 * colon);
+        let nw0 = if !chunks.is_empty() { w0 & m0 } else { name_word_small(name, 0) };
+        if swar_alnum_hyphen_masked(nw0, m0 & SWAR_HI) {
+            if colon == 4 && (nw0 | TRAILER_HOST_FOLD) == TRAILER_NAME_HOST {
+                return Err(SecureBodyError::TrailerFramingHeader);
+            }
+        } else {
+            validate_trailer_name_slow(name, config)?;
+        }
+    } else if colon <= 16 {
+        let m1 = u64::MAX >> (64 - 8 * (colon - 8));
+        let nw1 = if chunks.len() >= 2 { w1 & m1 } else { name_word_small(name, 8) };
+        if swar_alnum_hyphen_masked(w0, SWAR_HI) && swar_alnum_hyphen_masked(nw1, m1 & SWAR_HI) {
+            if colon == 14
+                && (w0 | TRAILER_CL_FOLD_0) == TRAILER_NAME_CL_0
+                && (nw1 | TRAILER_CL_FOLD_1) == TRAILER_NAME_CL_1
+            {
+                return Err(SecureBodyError::TrailerFramingHeader);
+            }
+        } else {
+            validate_trailer_name_slow(name, config)?;
+        }
+    } else {
+        validate_trailer_name_slow(name, config)?;
     }
-    if has_underscore {
-        // Checked BEFORE the underscore rule so an obscured framing name
-        // is a framing rejection even in lenient (underscore-allowed) mode.
-        if is_obscured_framing_trailer(name) { return Err(SecureBodyError::TrailerFramingHeader); }
-        if config.strict_no_underscores { return Err(SecureBodyError::TrailerUnderscore); }
-    }
-    if !name_is_valid_tchar(name) { return Err(SecureBodyError::TrailerMalformedName); }
     if ((bad_ctrl & SWAR_HI) != 0 || tail_ctrl_suspect) && !value_control_free(value) {
         return Err(SecureBodyError::TrailerMalformedValue);
     }
@@ -441,6 +558,12 @@ impl SecureClDecoder {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn overhead_exceeded_slow(read: u64, decoded: u64) -> bool {
+    overhead_exceeded(read, decoded)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SecureChunkState { Size, Data, DataCrlf, Trailers, Done }
 
@@ -466,6 +589,7 @@ enum SecureChunkState { Size, Data, DataCrlf, Trailers, Done }
 #[derive(Clone, Debug)]
 pub struct SecureChunkedDecoder {
     config: SecureBodyConfig,
+    body_config: marbhttp_body::BodyConfig,
     state: SecureChunkState,
     remaining: u64,
     total: u64,
@@ -479,6 +603,7 @@ impl SecureChunkedDecoder {
     pub fn new(config: SecureBodyConfig) -> Self {
         SecureChunkedDecoder {
             config,
+            body_config: config.to_body_config(),
             state: SecureChunkState::Size,
             remaining: 0,
             total: 0,
@@ -504,7 +629,8 @@ impl SecureChunkedDecoder {
         self.trailer_count = count;
         self.advance = tstart;
         self.read += tstart as u64;
-        if overhead_exceeded(self.read + self.trailer_cursor as u64, self.total) {
+        let seen = self.read + self.trailer_cursor as u64;
+        if seen >= 102_400 && overhead_exceeded_slow(seen, self.total) {
             return SecureBodyError::OverheadTooLarge;
         }
         SecureBodyError::Incomplete
@@ -525,10 +651,11 @@ impl SecureChunkedDecoder {
                     Ok(rest) => {
                         let adv = buf.len() - rest.len();
                         self.advance = adv;
-                        self.read += adv as u64;
+                        let new_read = self.read + adv as u64;
+                        self.read = new_read;
                         self.trailer_cursor = 0;
                         self.trailer_count = 0;
-                        if overhead_exceeded(self.read, self.total) {
+                        if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
                             return Err(SecureBodyError::OverheadTooLarge);
                         }
                         self.state = SecureChunkState::Done;
@@ -542,7 +669,8 @@ impl SecureChunkedDecoder {
                 Some(after) => {
                     count += 1;
                     p = after;
-                    if overhead_exceeded(self.read + p as u64, self.total) {
+                    let seen = self.read + p as u64;
+                    if seen >= 102_400 && overhead_exceeded_slow(seen, self.total) {
                         return Err(SecureBodyError::OverheadTooLarge);
                     }
                 }
@@ -551,126 +679,163 @@ impl SecureChunkedDecoder {
         }
     }
 
-    #[deprecated(since = "0.1.1", note = "use step() instead")]
-    #[inline(always)]
-    pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, SecureBodyError> {
-        let mut pos = 0usize;
-        if self.state == SecureChunkState::DataCrlf {
-            pos = match consume_crlf(buf, self.config.strict_crlf) {
-                Ok(rest) => buf.len() - rest.len(),
-                Err(CrlfError::Incomplete) => {
-                    self.advance = 0;
-                    if overhead_exceeded(self.read, self.total) {
-                        return Err(SecureBodyError::OverheadTooLarge);
-                    }
-                    return Err(SecureBodyError::Incomplete);
-                }
-                Err(CrlfError::Invalid) => return Err(SecureBodyError::MissingChunkTerminator),
-            };
-            self.state = SecureChunkState::Size;
+    #[cold]
+    #[inline(never)]
+    fn finish_zero_chunk<'a>(&mut self, buf: &'a [u8], pos: usize) -> Result<Frame<'a>, SecureBodyError> {
+        let after_hdr = &buf[pos..];
+        self.trailer_cursor = 0;
+        self.trailer_count = 0;
+        if after_hdr.len() >= 2 && after_hdr[0] == b'\r' && after_hdr[1] == b'\n' {
+            let adv = pos + 2;
+            self.advance = adv;
+            let new_read = self.read + adv as u64;
+            self.read = new_read;
+            if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                return Err(SecureBodyError::OverheadTooLarge);
+            }
+            self.state = SecureChunkState::Done;
+            return Ok(Frame::End { trailers: &[] });
         }
-        if self.state == SecureChunkState::Size {
-            let body_cfg = self.config.to_body_config();
-            let (size, after_hdr_pos) = match parse_chunk_size_line(buf, pos, &body_cfg) {
-                Ok(v) => v,
-                Err(BodyError::Incomplete) => {
-                    self.advance = pos;
-                    self.read += pos as u64;
-                    if overhead_exceeded(self.read, self.total) {
-                        return Err(SecureBodyError::OverheadTooLarge);
-                    }
-                    return Err(SecureBodyError::Incomplete);
-                }
-                Err(e) => return Err(SecureBodyError::from(e)),
-            };
-            if size > self.config.max_body - self.total {
-                return Err(SecureBodyError::BodyTooLarge);
+        self.state = SecureChunkState::Trailers;
+        self.decode_trailers_slow(buf, pos)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_done<'a>(&mut self) -> Result<Frame<'a>, SecureBodyError> {
+        self.advance = 0;
+        if self.read >= 102_400 && overhead_exceeded_slow(self.read, self.total) {
+            return Err(SecureBodyError::OverheadTooLarge);
+        }
+        Ok(Frame::End { trailers: &[] })
+    }
+
+    #[inline(always)]
+    fn handle_data<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, SecureBodyError> {
+        let avail = buf.len();
+        if avail == 0 {
+            self.advance = 0;
+            if self.read >= 102_400 && overhead_exceeded_slow(self.read, self.total) {
+                return Err(SecureBodyError::OverheadTooLarge);
             }
-            pos = after_hdr_pos;
-            let after_hdr = &buf[pos..];
-            if size == 0 {
-                self.trailer_cursor = 0;
-                self.trailer_count = 0;
-                if after_hdr.len() >= 2 && after_hdr[0] == b'\r' && after_hdr[1] == b'\n' {
-                    let adv = pos + 2;
-                    self.advance = adv;
-                    self.read += adv as u64;
-                    if overhead_exceeded(self.read, self.total) {
-                        return Err(SecureBodyError::OverheadTooLarge);
-                    }
-                    self.state = SecureChunkState::Done;
-                    return Ok(Frame::End { trailers: &[] });
-                }
-                self.state = SecureChunkState::Trailers;
-                return self.decode_trailers_slow(buf, pos);
+            return Err(SecureBodyError::Incomplete);
+        }
+        let take = match usize::try_from(self.remaining) {
+            Ok(rem) => core::cmp::min(avail, rem),
+            Err(_) => avail,
+        };
+        self.remaining -= take as u64;
+        self.total += take as u64;
+        if self.remaining == 0 {
+            self.state = SecureChunkState::DataCrlf;
+        }
+        self.advance = take;
+        let new_read = self.read + take as u64;
+        self.read = new_read;
+        if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+            return Err(SecureBodyError::OverheadTooLarge);
+        }
+        Ok(Frame::Data(&buf[..take]))
+    }
+
+    #[inline(always)]
+    fn handle_partial_data<'a>(&mut self, buf: &'a [u8], pos: usize, size: u64) -> Result<Frame<'a>, SecureBodyError> {
+        let after_hdr = &buf[pos..];
+        let avail = after_hdr.len();
+        if avail == 0 {
+            self.remaining = size;
+            self.state = SecureChunkState::Data;
+            self.advance = pos;
+            let new_read = self.read + pos as u64;
+            self.read = new_read;
+            if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+                return Err(SecureBodyError::OverheadTooLarge);
             }
-            let avail = after_hdr.len();
-            if avail == 0 {
-                self.remaining = size;
-                self.state = SecureChunkState::Data;
+            return Err(SecureBodyError::Incomplete);
+        }
+        self.remaining = size - avail as u64;
+        self.state = SecureChunkState::Data;
+        let adv = buf.len();
+        self.total += avail as u64;
+        self.advance = adv;
+        let new_read = self.read + adv as u64;
+        self.read = new_read;
+        if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+            return Err(SecureBodyError::OverheadTooLarge);
+        }
+        Ok(Frame::Data(after_hdr))
+    }
+
+    #[inline(always)]
+    fn decode_size_and_chunk<'a>(&mut self, buf: &'a [u8], pos: usize) -> Result<Frame<'a>, SecureBodyError> {
+        let (size, after_hdr_pos) = match parse_chunk_size_line(buf, pos, &self.body_config) {
+            Ok(v) => v,
+            Err(BodyError::Incomplete) => {
                 self.advance = pos;
-                self.read += pos as u64;
-                if overhead_exceeded(self.read, self.total) {
+                let new_read = self.read + pos as u64;
+                self.read = new_read;
+                if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
                     return Err(SecureBodyError::OverheadTooLarge);
                 }
                 return Err(SecureBodyError::Incomplete);
             }
-            let take = match usize::try_from(size) {
-                Ok(rem_sz) if avail >= rem_sz => {
-                    self.remaining = 0;
-                    self.state = SecureChunkState::DataCrlf;
-                    rem_sz
-                }
-                _ => {
-                    self.remaining = size - avail as u64;
-                    self.state = SecureChunkState::Data;
-                    avail
-                }
-            };
-            let end = pos + take;
-            self.total += take as u64;
-            self.advance = end;
-            self.read += end as u64;
-            if overhead_exceeded(self.read, self.total) {
-                return Err(SecureBodyError::OverheadTooLarge);
-            }
-            return Ok(Frame::Data(&buf[pos..end]));
+            Err(e) => return Err(SecureBodyError::from(e)),
+        };
+        if size > self.config.max_body - self.total {
+            return Err(SecureBodyError::BodyTooLarge);
         }
-        match self.state {
-            SecureChunkState::Data => {
-                let avail = buf.len();
-                if avail == 0 {
-                    self.advance = 0;
-                    if overhead_exceeded(self.read, self.total) {
-                        return Err(SecureBodyError::OverheadTooLarge);
-                    }
-                    return Err(SecureBodyError::Incomplete);
-                }
-                let take = match usize::try_from(self.remaining) {
-                    Ok(rem) => core::cmp::min(avail, rem),
-                    Err(_) => avail,
-                };
-                self.remaining -= take as u64;
-                self.total += take as u64;
-                if self.remaining == 0 {
-                    self.state = SecureChunkState::DataCrlf;
-                }
-                self.advance = take;
-                self.read += take as u64;
-                if overhead_exceeded(self.read, self.total) {
-                    return Err(SecureBodyError::OverheadTooLarge);
-                }
-                Ok(Frame::Data(&buf[..take]))
-            }
-            SecureChunkState::Trailers => self.decode_trailers_slow(buf, 0),
-            SecureChunkState::Done => {
+        if size == 0 {
+            return self.finish_zero_chunk(buf, after_hdr_pos);
+        }
+        let after_hdr = &buf[after_hdr_pos..];
+        if size > after_hdr.len() as u64 {
+            return self.handle_partial_data(buf, after_hdr_pos, size);
+        }
+        let rem_sz = size as usize;
+        let (data, after_data) = after_hdr.split_at(rem_sz);
+        let adv = if after_data.len() >= 2 && after_data[0] == b'\r' && after_data[1] == b'\n' {
+            after_hdr_pos + rem_sz + 2
+        } else {
+            self.remaining = 0;
+            self.state = SecureChunkState::DataCrlf;
+            after_hdr_pos + rem_sz
+        };
+        self.total += rem_sz as u64;
+        self.advance = adv;
+        let new_read = self.read + adv as u64;
+        self.read = new_read;
+        if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
+            return Err(SecureBodyError::OverheadTooLarge);
+        }
+        Ok(Frame::Data(data))
+    }
+
+    #[inline(always)]
+    fn handle_data_crlf<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, SecureBodyError> {
+        let pos = match consume_crlf(buf, self.config.strict_crlf) {
+            Ok(rest) => buf.len() - rest.len(),
+            Err(CrlfError::Incomplete) => {
                 self.advance = 0;
-                if overhead_exceeded(self.read, self.total) {
+                if self.read >= 102_400 && overhead_exceeded_slow(self.read, self.total) {
                     return Err(SecureBodyError::OverheadTooLarge);
                 }
-                Ok(Frame::End { trailers: &[] })
+                return Err(SecureBodyError::Incomplete);
             }
-            SecureChunkState::Size | SecureChunkState::DataCrlf => unreachable!(),
+            Err(CrlfError::Invalid) => return Err(SecureBodyError::MissingChunkTerminator),
+        };
+        self.state = SecureChunkState::Size;
+        self.decode_size_and_chunk(buf, pos)
+    }
+
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
+    #[inline(always)]
+    pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, SecureBodyError> {
+        match self.state {
+            SecureChunkState::Size => self.decode_size_and_chunk(buf, 0),
+            SecureChunkState::Data => self.handle_data(buf),
+            SecureChunkState::DataCrlf => self.handle_data_crlf(buf),
+            SecureChunkState::Trailers => self.decode_trailers_slow(buf, 0),
+            SecureChunkState::Done => self.handle_done(),
         }
     }
     /// Explicit-advance pull decoding step. Returns `Step::Data`, `Step::End`,
@@ -691,6 +856,7 @@ impl SecureChunkedDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use marbhttp_header_secure::Span;
     fn cfg() -> SecureBodyConfig { SecureBodyConfig::default() }
     fn eager(buf: &[u8]) -> Result<Vec<Vec<u8>>, SecureBodyError> {
         let mut out = Vec::new();
@@ -1064,7 +1230,7 @@ mod tests {
         let ch_clone = ch.clone();
         assert!(!format!("{ch_clone:?}").is_empty());
         assert_eq!(ch.next_frame(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), Frame::Data(b"hello"));
-        assert_eq!(ch.last_advance(), 8);
+        assert_eq!(ch.last_advance(), 10);
     }
 
     #[test]
@@ -1374,5 +1540,167 @@ mod tests {
         assert_eq!(framing_from_secure_response_outcome(&mk(200, Some(128), false)), Ok(SecureFraming::ContentLength(128)));
         assert_eq!(framing_from_secure_response_outcome(&mk(200, None, false)), Ok(SecureFraming::CloseDelimited));
         assert_eq!(framing_from_secure_response_outcome(&mk(200, Some(10), true)), Err(SecureBodyError::FramingConflict));
+    }
+
+    #[test]
+    fn secure_chunked_decoder_speculative_crlf_and_split_windows() {
+        // Speculative CRLF consumption in Size state consumes hdr + data + 2 in one step.
+        let mut d = SecureChunkedDecoder::new(cfg());
+        assert_eq!(d.step(b"5\r\nhello\r\n3\r\nbye\r\n0\r\n\r\n").unwrap(), Step::Data { data: b"hello", consumed: 10 });
+        assert_eq!(d.step(b"3\r\nbye\r\n0\r\n\r\n").unwrap(), Step::Data { data: b"bye", consumed: 8 });
+        assert_eq!(d.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 });
+        assert!(d.is_done());
+        // Repeated End is idempotent.
+        assert_eq!(d.step(b"").unwrap(), Step::End { trailers: &[], consumed: 0 });
+
+        // Buffer ending right after chunk payload falls back to DataCrlf.
+        let mut d2 = SecureChunkedDecoder::new(cfg());
+        assert_eq!(d2.step(b"5\r\nhello").unwrap(), Step::Data { data: b"hello", consumed: 8 });
+        assert_eq!(d2.step(b"\r").unwrap(), Step::Incomplete { consumed: 0 });
+        assert_eq!(d2.step(b"\r\n0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 7 });
+
+        // Split `\r` and `\n` directly after payload in Size state falls back to DataCrlf.
+        let mut d3 = SecureChunkedDecoder::new(cfg());
+        assert_eq!(d3.step(b"5\r\nhello\r").unwrap(), Step::Data { data: b"hello", consumed: 8 });
+        assert_eq!(d3.step(b"\r").unwrap(), Step::Incomplete { consumed: 0 });
+        assert_eq!(d3.step(b"\r\n0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 7 });
+
+        // Invalid terminator after complete payload surfaces MissingChunkTerminator via DataCrlf.
+        let mut d4 = SecureChunkedDecoder::new(cfg());
+        assert_eq!(d4.step(b"5\r\nhelloXX").unwrap(), Step::Data { data: b"hello", consumed: 8 });
+        assert_eq!(d4.step(b"XX").unwrap_err(), SecureBodyError::MissingChunkTerminator);
+
+        // Bare `\n` after chunk payload: rejected under strict_crlf, accepted via DataCrlf under !strict_crlf.
+        let mut d5 = SecureChunkedDecoder::new(cfg());
+        assert_eq!(d5.step(b"5\r\nhello\n0\r\n\r\n").unwrap(), Step::Data { data: b"hello", consumed: 8 });
+        assert_eq!(d5.step(b"\n0\r\n\r\n").unwrap_err(), SecureBodyError::MissingChunkTerminator);
+
+        let nonstrict = SecureBodyConfig::new().with_strict_crlf(false);
+        let mut d6 = SecureChunkedDecoder::new(nonstrict);
+        assert_eq!(d6.step(b"5\nhello\n0\n\n").unwrap(), Step::Data { data: b"hello", consumed: 7 });
+        assert_eq!(d6.step(b"\n0\n\n").unwrap(), Step::End { trailers: &[], consumed: 4 });
+
+        // Split-window streaming (64B and 1024B) with trailers.
+        fn run_split(wire: &[u8], c: SecureBodyConfig, read_size: usize) -> Result<(Vec<u8>, usize, Vec<u8>), SecureBodyError> {
+            let mut d = SecureChunkedDecoder::new(c);
+            let mut cursor = 0usize;
+            let mut avail = read_size.min(wire.len());
+            let mut body = Vec::new();
+            loop {
+                match d.step(&wire[cursor..avail])? {
+                    Step::Data { data, consumed } => {
+                        body.extend_from_slice(data);
+                        cursor += consumed;
+                        if avail < cursor { avail = cursor; }
+                    }
+                    Step::End { trailers, consumed } => {
+                        cursor += consumed;
+                        assert!(d.is_done());
+                        return Ok((body, cursor, trailers.to_vec()));
+                    }
+                    Step::Incomplete { consumed } => {
+                        cursor += consumed;
+                        if avail < cursor { avail = cursor; }
+                        if consumed == 0 {
+                            if avail >= wire.len() { return Err(SecureBodyError::Incomplete); }
+                            avail = (avail + read_size).min(wire.len());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for c in 0..8usize {
+            wire.extend_from_slice(b"80\r\n");
+            let chunk: Vec<u8> = (0..128).map(|i| b'a' + ((i + c) % 26) as u8).collect();
+            wire.extend_from_slice(&chunk);
+            expected.extend_from_slice(&chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\nX-Checksum: sha256=deadbeef\r\nServer-Timing: app;dur=1.2\r\n\r\n");
+        for read_size in [1, 7, 64, 1024] {
+            let (b, n, t) = run_split(&wire, cfg(), read_size).unwrap();
+            assert_eq!(b, expected, "read_size={read_size}");
+            assert_eq!(n, wire.len(), "read_size={read_size}");
+            assert_eq!(t, b"X-Checksum: sha256=deadbeef\r\nServer-Timing: app;dur=1.2\r\n", "read_size={read_size}");
+        }
+    }
+
+    #[test]
+    fn swar_trailer_lengths_1_to_257_alignment_and_error_precedence() {
+        let strict = cfg();
+        let lenient = SecureBodyConfig::new().with_strict_no_underscores(false);
+
+        // Every trailer name length 1..=256 is valid; 257 is TrailerMalformedName.
+        // Also tests < 8B and < 16B total buffer tails where SWAR does not load w0/w1.
+        for nlen in 1..=257usize {
+            let mut raw = vec![b'X'; nlen];
+            raw.extend_from_slice(b": v\r\n");
+            let res = validate_trailers(&raw, &strict);
+            if nlen <= 256 {
+                assert!(res.is_ok(), "nlen={nlen} should be valid, got {res:?}");
+            } else {
+                assert_eq!(res.unwrap_err(), SecureBodyError::TrailerMalformedName, "nlen={nlen}");
+            }
+        }
+
+        // Exact short-buffer tails (< 8 bytes and 8..16 bytes) with framing headers.
+        assert_eq!(validate_trailers(b"Host:\r\n", &strict).unwrap_err(), SecureBodyError::TrailerFramingHeader);
+        assert_eq!(validate_trailers(b"HOST:\r\n", &strict).unwrap_err(), SecureBodyError::TrailerFramingHeader);
+        assert_eq!(validate_trailers(b"Content-Length:\r\n", &strict).unwrap_err(), SecureBodyError::TrailerFramingHeader);
+        assert_eq!(validate_trailers(b"Content-Length:\n", &SecureBodyConfig::new().with_strict_crlf(false)).unwrap_err(), SecureBodyError::TrailerFramingHeader);
+        assert_eq!(validate_trailers(b"Transfer-Encoding: x\r\n", &strict).unwrap_err(), SecureBodyError::TrailerFramingHeader);
+
+        // Colon on next line must not satisfy missing colon on current line, and
+        // control byte on next line must not taint current line.
+        assert_eq!(validate_trailers(b"NoColon\r\nX-Ok: 1\r\n", &strict).unwrap_err(), SecureBodyError::MalformedTrailer);
+        assert_eq!(validate_trailers(b"NoCo\r\nX-Ok: 1\r\n", &strict).unwrap_err(), SecureBodyError::MalformedTrailer);
+        assert_eq!(validate_trailers(b"X-Ok: 1\r\nX-Bad: a\x01b\r\n", &strict).unwrap_err(), SecureBodyError::TrailerMalformedValue);
+
+        // Exact SecureBodyError precedence:
+        // 1. Underscore-obscured framing beats strict/lenient underscore and tchar.
+        for obscured in [
+            b"Content_Length: 1\r\n".as_slice(),
+            b"Transfer_Encoding: chunked\r\n",
+            b"H_ost: a\r\n",
+            b"_Host: a\r\n",
+            b"Host_: a\r\n",
+            b"Content-_Length: 1\r\n",
+        ] {
+            assert_eq!(validate_trailers(obscured, &strict).unwrap_err(), SecureBodyError::TrailerFramingHeader, "strict {:?}", obscured);
+            assert_eq!(validate_trailers(obscured, &lenient).unwrap_err(), SecureBodyError::TrailerFramingHeader, "lenient {:?}", obscured);
+        }
+
+        // 2. Name with BOTH '_' and invalid tchar:
+        //    - strict mode -> TrailerUnderscore (underscore checked before tchar)
+        //    - lenient mode -> TrailerMalformedName
+        for both in [
+            b"X_Bad;1: v\r\n".as_slice(),             // <= 8 bytes
+            b"X_Bad_Name;1: v\r\n",                  // 9..=16 bytes
+            b"X_Very_Long_Bad_Name;1: v\r\n",        // > 16 bytes
+        ] {
+            assert_eq!(validate_trailers(both, &strict).unwrap_err(), SecureBodyError::TrailerUnderscore, "strict {:?}", both);
+            assert_eq!(validate_trailers(both, &lenient).unwrap_err(), SecureBodyError::TrailerMalformedName, "lenient {:?}", both);
+        }
+
+        // 3. Valid non-alnum-hyphen tchars across <=8, 9..=16, and >16 byte names.
+        for valid_sym in [
+            b"X.1!: v\r\n".as_slice(),
+            b"X-Foo.Bar~1: v\r\n",
+            b"X-Long.Token!#$%&'*+^`|~: v\r\n",
+        ] {
+            assert!(validate_trailers(valid_sym, &strict).is_ok(), "should accept {:?}", valid_sym);
+        }
+
+        // 4. Non-ASCII byte in trailer name across <=8, 9..=16, and >16 byte names.
+        for non_ascii in [
+            b"X\x80a: v\r\n".as_slice(),
+            b"X-Long\xffName: v\r\n",
+            b"X-Very-Long-Name-\x80-End: v\r\n",
+        ] {
+            assert_eq!(validate_trailers(non_ascii, &strict).unwrap_err(), SecureBodyError::TrailerMalformedName, "{:?}", non_ascii);
+        }
     }
 }
