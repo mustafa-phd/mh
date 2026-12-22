@@ -1,4 +1,4 @@
-use crate::simd::swar::{
+use crate::simd::{
     HeaderScanner, SwarHeaderScanner, SwarNameScan, SwarValueScan,
 };
 use crate::{
@@ -140,6 +140,73 @@ unsafe fn scan_method_avx2(buf: &[u8], start: usize) -> MethodScan {
     }
     MethodScan::Eof
 }
+/// Scans 8-byte SWAR chunks in `[p, end)` for header value EOL/invalid bytes.
+///
+/// # Safety
+/// `ptr` must be valid for reads up to `end` bytes.
+#[inline(always)]
+unsafe fn scan_value_swar_range(ptr: *const u8, p: &mut usize, end: usize, high: &mut bool) -> Option<ValueScan> {
+    while *p + 8 <= end {
+        // SAFETY: *p + 8 <= end and ptr is valid for `end` bytes.
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(*p) as *const u64) }.to_le();
+        let stop = ((chunk.wrapping_sub(0x2020_2020_2020_2020) & !chunk)
+            | chunk
+            | chunk.wrapping_add(0x0101_0101_0101_0101))
+            & 0x8080_8080_8080_8080;
+        if stop == 0 {
+            *p += 8;
+            continue;
+        }
+        let at = *p + (stop.trailing_zeros() as usize) / 8;
+        // SAFETY: at < *p + 8 <= end.
+        let b = unsafe { *ptr.add(at) };
+        if b == b'\r' || b == b'\n' {
+            return Some(ValueScan::Eol(at, b == b'\r'));
+        }
+        if b == b'\t' {
+            *p = at + 1;
+            continue;
+        }
+        if b >= 0x80 {
+            *high = true;
+            *p = at + 1;
+            continue;
+        }
+        return Some(ValueScan::Invalid(()));
+    }
+    None
+}
+
+/// Scans 8-byte SWAR chunks in `[p, end)` for URI space/invalid bytes.
+///
+/// # Safety
+/// `ptr` must be valid for reads up to `end` bytes.
+#[inline(always)]
+unsafe fn scan_uri_swar_range(ptr: *const u8, p: &mut usize, end: usize, high: &mut bool) -> Option<SpaceScan> {
+    while *p + 8 <= end {
+        // SAFETY: *p + 8 <= end and ptr is valid for `end` bytes.
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(*p) as *const u64) }.to_le();
+        let stop = crate::span::path_stop_mask(chunk);
+        if stop == 0 {
+            *p += 8;
+            continue;
+        }
+        let at = *p + (stop.trailing_zeros() as usize) / 8;
+        // SAFETY: at < *p + 8 <= end.
+        let b = unsafe { *ptr.add(at) };
+        if b == b' ' {
+            return Some(SpaceScan::Space(at, *high));
+        }
+        if b >= 0x80 {
+            *high = true;
+            *p = at + 1;
+            continue;
+        }
+        return Some(SpaceScan::Invalid(()));
+    }
+    None
+}
+
 #[inline(always)]
 pub fn scan_value(buf: &[u8], start: usize, feat: u8) -> (ValueScan, bool) {
     let total = buf.len();
@@ -149,33 +216,9 @@ pub fn scan_value(buf: &[u8], start: usize, feat: u8) -> (ValueScan, bool) {
     // Phase 1: bounded 64-byte SWAR prefix loop with zero AVX2/feat checks inside
     // so all three 64-bit SWAR constants stay in registers.
     let prefix_end = start.saturating_add(64).min(total);
-    while p + 8 <= prefix_end {
-        // SAFETY: p + 8 <= prefix_end <= total.
-        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
-        let stop = ((chunk.wrapping_sub(0x2020_2020_2020_2020) & !chunk)
-            | chunk
-            | chunk.wrapping_add(0x0101_0101_0101_0101))
-            & 0x8080_8080_8080_8080;
-        if stop == 0 {
-            p += 8;
-            continue;
-        }
-        let at = p + (stop.trailing_zeros() as usize) / 8;
-        // SAFETY: at < p + 8 <= total.
-        let b = unsafe { *ptr.add(at) };
-        if b == b'\r' || b == b'\n' {
-            return (ValueScan::Eol(at, b == b'\r'), high);
-        }
-        if b == b'\t' {
-            p = at + 1;
-            continue;
-        }
-        if b >= 0x80 {
-            high = true;
-            p = at + 1;
-            continue;
-        }
-        return (ValueScan::Invalid(()), high);
+    // SAFETY: prefix_end <= total == buf.len().
+    if let Some(res) = unsafe { scan_value_swar_range(ptr, &mut p, prefix_end, &mut high) } {
+        return (res, high);
     }
     // Phase 2: single post-prefix AVX2 handoff check for long values.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -185,33 +228,9 @@ pub fn scan_value(buf: &[u8], start: usize, feat: u8) -> (ValueScan, bool) {
     }
     let _ = feat;
     // Phase 3: clean SWAR continuation loop + scalar tail.
-    while p + 8 <= total {
-        // SAFETY: p + 8 <= total.
-        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
-        let stop = ((chunk.wrapping_sub(0x2020_2020_2020_2020) & !chunk)
-            | chunk
-            | chunk.wrapping_add(0x0101_0101_0101_0101))
-            & 0x8080_8080_8080_8080;
-        if stop == 0 {
-            p += 8;
-            continue;
-        }
-        let at = p + (stop.trailing_zeros() as usize) / 8;
-        // SAFETY: at < p + 8 <= total.
-        let b = unsafe { *ptr.add(at) };
-        if b == b'\r' || b == b'\n' {
-            return (ValueScan::Eol(at, b == b'\r'), high);
-        }
-        if b == b'\t' {
-            p = at + 1;
-            continue;
-        }
-        if b >= 0x80 {
-            high = true;
-            p = at + 1;
-            continue;
-        }
-        return (ValueScan::Invalid(()), high);
+    // SAFETY: total == buf.len().
+    if let Some(res) = unsafe { scan_value_swar_range(ptr, &mut p, total, &mut high) } {
+        return (res, high);
     }
     while p < total {
         // SAFETY: p < total.
@@ -237,26 +256,9 @@ pub fn scan_uri(buf: &[u8], start: usize, feat: u8) -> SpaceScan {
     let mut high = false;
     // Phase 1: bounded 64-byte SWAR prefix loop with zero AVX2/feat checks inside.
     let prefix_end = start.saturating_add(64).min(total);
-    while p + 8 <= prefix_end {
-        // SAFETY: p + 8 <= prefix_end <= total.
-        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
-        let stop = crate::span::path_stop_mask(chunk);
-        if stop == 0 {
-            p += 8;
-            continue;
-        }
-        let at = p + (stop.trailing_zeros() as usize) / 8;
-        // SAFETY: at < p + 8 <= total.
-        let b = unsafe { *ptr.add(at) };
-        if b == b' ' {
-            return SpaceScan::Space(at, high);
-        }
-        if b >= 0x80 {
-            high = true;
-            p = at + 1;
-            continue;
-        }
-        return SpaceScan::Invalid(());
+    // SAFETY: prefix_end <= total == buf.len().
+    if let Some(res) = unsafe { scan_uri_swar_range(ptr, &mut p, prefix_end, &mut high) } {
+        return res;
     }
     // Phase 2: single post-prefix AVX2 handoff check for long URIs.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -268,26 +270,9 @@ pub fn scan_uri(buf: &[u8], start: usize, feat: u8) -> SpaceScan {
     }
     let _ = feat;
     // Phase 3: clean SWAR continuation loop + scalar tail.
-    while p + 8 <= total {
-        // SAFETY: p + 8 <= total.
-        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
-        let stop = crate::span::path_stop_mask(chunk);
-        if stop == 0 {
-            p += 8;
-            continue;
-        }
-        let at = p + (stop.trailing_zeros() as usize) / 8;
-        // SAFETY: at < p + 8 <= total.
-        let b = unsafe { *ptr.add(at) };
-        if b == b' ' {
-            return SpaceScan::Space(at, high);
-        }
-        if b >= 0x80 {
-            high = true;
-            p = at + 1;
-            continue;
-        }
-        return SpaceScan::Invalid(());
+    // SAFETY: total == buf.len().
+    if let Some(res) = unsafe { scan_uri_swar_range(ptr, &mut p, total, &mut high) } {
+        return res;
     }
     while p < total {
         // SAFETY: p < total.
@@ -999,7 +984,7 @@ unsafe fn parse_headers_sse42<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Hea
 #[target_feature(enable = "neon")]
 unsafe fn parse_headers_neon<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
     // SAFETY: caller upholds `dst_ptr`/`dst_len`, and `neon` is enabled here.
-    unsafe { parse_headers_with::<crate::simd::swar::NeonHeaderScanner>(buf, start, dst_ptr, dst_len) }
+    unsafe { parse_headers_with::<crate::simd::NeonHeaderScanner>(buf, start, dst_ptr, dst_len) }
 }
 
 fn parse_headers_swar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize) -> Result<(usize, usize)> {
@@ -1052,10 +1037,9 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
         if b == b'\r' {
             if pos + 1 >= buf.len() { return Ok(Status::Partial); }
             if buf[pos + 1] != b'\n' { return Err(Error::NewLine); }
-            pos += 2;
-            return Ok(Status::Complete((pos, count)));
+            return Ok(Status::Complete((pos + 2, count)));
         }
-        if b == b'\n' { pos += 1; return Ok(Status::Complete((pos, count))); }
+        if b == b'\n' { return Ok(Status::Complete((pos + 1, count))); }
         if !is_header_name_token(b) {
             if cfg.space_before_first && count == 0 && (b == b' ' || b == b'\t') {
                 while pos < buf.len() && (buf[pos] == b' ' || buf[pos] == b'\t') { pos += 1; }
@@ -1066,10 +1050,9 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
             continue 'headers;
         }
         let line_start = pos;
-        let mut name_end = line_start;
-        let mut colon_pos: Option<usize> = None;
-        let mut name_err: Option<Error> = None;
         let mut p = line_start + 1;
+        let mut name_end = line_start;
+        let mut colon_pos = None;
         while p < buf.len() {
             let c = buf[p];
             if is_header_name_token(c) { p += 1; continue; }
@@ -1078,111 +1061,79 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
                 let mut q = p;
                 while q < buf.len() && (buf[q] == b' ' || buf[q] == b'\t') { q += 1; }
                 if q >= buf.len() { return Ok(Status::Partial); }
-                if buf[q] == b':' { colon_pos = Some(q); name_end = line_start + (p - line_start); break; }
-                name_err = Some(Error::HeaderName);
+                if buf[q] == b':' { colon_pos = Some(q); name_end = p; break; }
                 pos = q;
-                break;
+            } else {
+                pos = p;
             }
-            name_err = Some(Error::HeaderName);
-            pos = p;
-            break;
-        }
-        if name_err.is_some() {
             if !cfg.ignore { return Err(Error::HeaderName); }
             skip_invalid_line(buf, &mut pos, Error::HeaderName)?;
             continue 'headers;
         }
-        let Some(colon) = colon_pos else {
-            return Ok(Status::Partial);
-        };
+        let Some(colon) = colon_pos else { return Ok(Status::Partial); };
+        // SAFETY: bytes in `line_start..name_end` are ASCII header-name tokens.
         let name = unsafe { core::str::from_utf8_unchecked(&buf[line_start..name_end]) };
         let mut vpos = colon + 1;
-        let mut value_start: usize = 0;
-        let mut value_end: usize = 0;
-        let mut after: usize = 0;
-        let mut value_err: Option<Error> = None;
-        let mut value_is_empty = false;
-        loop {
+        let (value_start, value_end, after) = 'val: loop {
             while vpos < buf.len() && (buf[vpos] == b' ' || buf[vpos] == b'\t') { vpos += 1; }
             if vpos >= buf.len() { return Ok(Status::Partial); }
             let c = buf[vpos];
-            if is_header_value_token(c) { break; }
-            if c == b'\r' {
-                if vpos + 1 >= buf.len() { return Ok(Status::Partial); }
-                if buf[vpos + 1] != b'\n' { value_err = Some(Error::HeaderValue); break; }
+            if is_header_value_token(c) {
+                let mut cur = vpos;
+                loop {
+                    while cur < buf.len() {
+                        let ch = buf[cur];
+                        if ch == b'\r' || ch == b'\n' { break; }
+                        if !is_header_value_token(ch) {
+                            pos = cur;
+                            if !cfg.ignore { return Err(Error::HeaderValue); }
+                            skip_invalid_line(buf, &mut pos, Error::HeaderValue)?;
+                            continue 'headers;
+                        }
+                        cur += 1;
+                    }
+                    if cur >= buf.len() { return Ok(Status::Partial); }
+                    let nxt = if buf[cur] == b'\r' {
+                        if cur + 1 >= buf.len() { return Ok(Status::Partial); }
+                        if buf[cur + 1] != b'\n' {
+                            pos = cur;
+                            if !cfg.ignore { return Err(Error::HeaderValue); }
+                            skip_invalid_line(buf, &mut pos, Error::HeaderValue)?;
+                            continue 'headers;
+                        }
+                        cur + 2
+                    } else { cur + 1 };
+                    if cfg.folding {
+                        if nxt >= buf.len() { return Ok(Status::Partial); }
+                        if buf[nxt] == b' ' || buf[nxt] == b'\t' { cur = nxt; continue; }
+                    }
+                    break 'val (vpos, trim_end_slow(buf, vpos, cur), nxt);
+                }
+            }
+            if c == b'\r' || c == b'\n' {
+                let nxt = if c == b'\r' {
+                    if vpos + 1 >= buf.len() { return Ok(Status::Partial); }
+                    if buf[vpos + 1] != b'\n' {
+                        if !cfg.ignore { return Err(Error::HeaderValue); }
+                        skip_invalid_line(buf, &mut pos, Error::HeaderValue)?;
+                        continue 'headers;
+                    }
+                    vpos + 2
+                } else { vpos + 1 };
                 if cfg.folding {
-                    let nxt = vpos + 2;
                     if nxt >= buf.len() { return Ok(Status::Partial); }
                     if buf[nxt] == b' ' || buf[nxt] == b'\t' { vpos = nxt; continue; }
                 }
-                value_is_empty = true;
-                value_start = vpos;
-                value_end = vpos;
-                after = vpos + 2;
-                break;
+                break 'val (vpos, vpos, nxt);
             }
-            if c == b'\n' {
-                if cfg.folding {
-                    let nxt = vpos + 1;
-                    if nxt >= buf.len() { return Ok(Status::Partial); }
-                    if buf[nxt] == b' ' || buf[nxt] == b'\t' { vpos = nxt; continue; }
-                }
-                value_is_empty = true;
-                value_start = vpos;
-                value_end = vpos;
-                after = vpos + 1;
-                break;
-            }
-            value_err = Some(Error::HeaderValue);
             pos = vpos;
-            break;
-        }
-        if value_err.is_some() {
             if !cfg.ignore { return Err(Error::HeaderValue); }
             skip_invalid_line(buf, &mut pos, Error::HeaderValue)?;
             continue 'headers;
-        }
-        if !value_is_empty {
-            value_start = vpos;
-            let mut cur = vpos;
-            let final_end: usize;
-            let final_after: usize;
-            loop {
-                while cur < buf.len() {
-                    let c = buf[cur];
-                    if c == b'\r' || c == b'\n' { break; }
-                    if !is_header_value_token(c) { value_err = Some(Error::HeaderValue); pos = cur; break; }
-                    cur += 1;
-                }
-                if value_err.is_some() { break; }
-                if cur >= buf.len() { return Ok(Status::Partial); }
-                let is_cr = buf[cur] == b'\r';
-                let eol = cur;
-                let mut nxt_after = cur + 1;
-                if is_cr {
-                    if cur + 1 >= buf.len() { return Ok(Status::Partial); }
-                    if buf[cur + 1] != b'\n' { value_err = Some(Error::HeaderValue); pos = cur; break; }
-                    nxt_after = cur + 2;
-                }
-                if cfg.folding {
-                    if nxt_after >= buf.len() { return Ok(Status::Partial); }
-                    if buf[nxt_after] == b' ' || buf[nxt_after] == b'\t' { cur = nxt_after; continue; }
-                }
-                final_end = eol;
-                final_after = nxt_after;
-                value_end = trim_end_slow(buf, value_start, final_end);
-                after = final_after;
-                break;
-            }
-            if value_err.is_some() {
-                if !cfg.ignore { return Err(Error::HeaderValue); }
-                skip_invalid_line(buf, &mut pos, Error::HeaderValue)?;
-                continue 'headers;
-            }
-        }
+        };
         if count >= dst_len { return Err(Error::TooManyHeaders); }
-        let value = &buf[value_start..value_end];
-        unsafe { write_header(dst_ptr, dst_len, count, name, value); }
+        // SAFETY: caller guarantees `dst_ptr` has `dst_len` writable slots and `count < dst_len`.
+        unsafe { write_header(dst_ptr, dst_len, count, name, &buf[value_start..value_end]); }
         count += 1;
         pos = after;
     }
