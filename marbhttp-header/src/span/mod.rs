@@ -209,17 +209,14 @@ pub(crate) fn reset_response<const N: usize>(out: &mut ResponseN<N>) { out.versi
 /// the buffer ends mid-head; `Invalid` on malformed input or on a
 /// head that does not complete within 1 MiB (a larger buffer with
 /// a small head still parses).
+#[inline]
 pub fn parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
     // Syntax API keeps two verdicts: a header past the cap is Invalid.
     // Only secure mode surfaces the cap as TooLarge.
     match parse_request_internal(buf, out) { Err(Error::TooManyHeaders) => Err(Error::Invalid), r => r }
 }
+#[inline]
 pub(crate) fn parse_request_internal<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    // No reset here: every dispatch target resets at entry, so
-    // a second reset would cost 4 stores per parse for nothing.
-    // Only the oversize early return resets, because no target
-    // runs on that path. Written headers are not read when
-    // count == 0, so they are not zeroed.
     // The cap bounds the HEAD, not the buffer: dispatch
     // targets see at most the cap prefix, so a big buffer
     // with a small head parses (spans index the head only),
@@ -239,6 +236,7 @@ pub(crate) fn parse_request_internal<const N: usize>(buf: &[u8], out: &mut Reque
 /// the first framing error plus per-line CRLF flags as the
 /// headers are produced. The caller (span::secure) applies
 /// the framing verdicts after the parse, in validator order.
+#[inline]
 pub(crate) fn parse_request_internal_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
     let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
     let r = crate::simd::runtime::dispatch_parse_fused(head, out, accum);
@@ -256,12 +254,14 @@ pub(crate) fn parse_request_internal_fused<const N: usize>(buf: &[u8], out: &mut
 /// the buffer ends mid-head; `Invalid` on malformed input or on a
 /// head that does not complete within 1 MiB (a larger buffer with
 /// a small head still parses).
+#[inline]
 pub fn parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     match parse_response_internal(buf, out) {
         Err(Error::TooManyHeaders) => Err(Error::Invalid),
         r => r,
     }
 }
+#[inline]
 pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     let head = if buf.len() > crate::simd::MAX_TOTAL { &buf[..crate::simd::MAX_TOTAL] } else { buf };
     let r = dispatch_parse_response(head, out);
@@ -274,25 +274,32 @@ pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut Resp
 
 pub(crate) fn scalar_parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { scalar_parse_request_accum(buf, out, None) }
 pub(crate) fn scalar_parse_request_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { scalar_parse_request_accum(buf, out, Some(accum)) }
+#[inline(always)]
 fn scalar_parse_request_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
-    reset_request(out);
-    let (method_span, path_span, version_val, pos) = parse_request_line(buf, 0)?;
-    let (end, count) = crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?;
-    out.method = method_span;
-    out.path = path_span;
-    out.version = version_val;
-    out.count = count;
-    Ok(end)
+    let r = (|| {
+        let (method_span, path_span, version_val, pos) = parse_request_line(buf, 0)?;
+        let (end, count) = crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?;
+        out.method = method_span;
+        out.path = path_span;
+        out.version = version_val;
+        out.count = count;
+        Ok(end)
+    })();
+    if r.is_err() { reset_request(out); }
+    r
 }
 pub(crate) fn scalar_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-    reset_response(out);
-    let (version_val, code, reason_span, pos) = parse_response_line(buf, 0)?;
-    let (end, count) = crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)?;
-    out.version = version_val;
-    out.code = code;
-    out.reason = reason_span;
-    out.count = count;
-    Ok(end)
+    let r = (|| {
+        let (version_val, code, reason_span, pos) = parse_response_line(buf, 0)?;
+        let (end, count) = crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)?;
+        out.version = version_val;
+        out.code = code;
+        out.reason = reason_span;
+        out.count = count;
+        Ok(end)
+    })();
+    if r.is_err() { reset_response(out); }
+    r
 }
 pub(crate) fn scalar_parse_request_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<usize, Error> {
     // Size policy and reset-on-error live in

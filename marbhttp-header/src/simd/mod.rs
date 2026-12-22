@@ -31,7 +31,7 @@ pub(crate) static BADVAL_C: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3
 pub(crate) static BADVAL_D: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
-    ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $count:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $colon_mask:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident) => {{
+    ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $count:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident, $fused:expr) => {{
         loop {
             if $pos >= $total { return Err(Error::Incomplete); }
             // SAFETY: pos < total, checked above.
@@ -55,12 +55,12 @@ macro_rules! tier_loop {
             {
                 let mut sp = $pos;
                 loop {
-                    // Name scan: first set bit in colon|bad_name
-                    // is the colon, or a bad/EOL byte (Invalid).
-                    // Bad bytes after the colon are values.
+                    // Name scan: ':' is not a tchar, so bad_name_mask already
+                    // has a set bit at every ':'. First set bit is either ':'
+                    // (end of name) or an invalid/EOL byte (Invalid).
                     ensure_name!(sp);
                     let off = sp - $block_ptr;
-                    let comb = ($colon_mask | $bad_name_mask) >> off;
+                    let comb = $bad_name_mask >> off;
                     if comb == 0 {
                         if $block_end >= $total {
                             if !crate::simd::swar::partial_name_is_tchar($buf, nstart) { return Err(Error::Invalid); }
@@ -70,9 +70,8 @@ macro_rules! tier_loop {
                         continue;
                     }
                     let idx = comb.trailing_zeros() as usize;
-                    // One fused shift, not two: comb != 0 means
-                    // idx < width - off, so off + idx < width.
-                    if ($colon_mask >> (off + idx)) & 1 == 1 { colon_pos = sp + idx; break; }
+                    // SAFETY: sp + idx < block_end <= total.
+                    if unsafe { *$buf.get_unchecked(sp + idx) } == b':' { colon_pos = sp + idx; break; }
                     return Err(Error::Invalid);
                 }
             }
@@ -84,8 +83,10 @@ macro_rules! tier_loop {
             // first bad_val/EOL at or after colon+1 is the same as
             // the first at or after vstart, and the EOL tzcnt no
             // longer waits for the OWS load chain.
+            const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
             let eol_pos: usize;
             let is_cr: bool;
+            let next_pos: usize;
             {
                 let mut sp = colon_pos + 1;
                 loop {
@@ -101,28 +102,45 @@ macro_rules! tier_loop {
                         continue;
                     }
                     let idx = comb.trailing_zeros() as usize;
-                    // SAFETY: sp + idx < block_end <= total.
-                    let eb = unsafe { *$buf.get_unchecked(sp + idx) };
-                    if eb == b'\r' || eb == b'\n' { eol_pos = sp + idx; is_cr = eb == b'\r'; break; }
+                    let at = sp + idx;
+                    // SAFETY: at < block_end <= total.
+                    if at + 1 < $total {
+                        let w = unsafe { core::ptr::read_unaligned($buf.as_ptr().add(at) as *const u16) }.to_le();
+                        if w == CRLF {
+                            eol_pos = at;
+                            is_cr = true;
+                            next_pos = at + 2;
+                            break;
+                        }
+                        if (w as u8) == b'\n' {
+                            eol_pos = at;
+                            is_cr = false;
+                            next_pos = at + 1;
+                            break;
+                        }
+                        return Err(Error::Invalid);
+                    }
+                    let eb = unsafe { *$buf.get_unchecked(at) };
+                    if eb == b'\n' {
+                        eol_pos = at;
+                        is_cr = false;
+                        next_pos = at + 1;
+                        break;
+                    }
+                    if eb == b'\r' { return Err(Error::Incomplete); }
                     return Err(Error::Invalid);
                 }
             }
-            // buf[eol_pos] is CR or LF (neither SP nor HT), acting as a guaranteed
-            // sentinel so OWS skipping needs no bounds checks.
+            // Branchless fast path for the 99% case: single SP after ':'.
+            // buf[eol_pos] is CR or LF (!= ' '), so this never steps past eol_pos.
+            // In [colon_pos+1, eol_pos), bad_val_mask already rejected all bytes <= 32
+            // except SP (32) and HT (9), so <= b' ' is exact for OWS.
             let mut vstart = colon_pos + 1;
-            // SAFETY: vstart <= eol_pos < total, and buf[eol_pos] is CR or LF.
-            let b0 = unsafe { *$buf.get_unchecked(vstart) };
-            if b0 == b' ' || b0 == b'\t' {
+            vstart += (unsafe { *$buf.get_unchecked(vstart) } == b' ') as usize;
+            if vstart < eol_pos && unsafe { *$buf.get_unchecked(vstart) } <= b' ' {
                 vstart += 1;
-                let b1 = unsafe { *$buf.get_unchecked(vstart) };
-                if b1 == b' ' || b1 == b'\t' {
+                while vstart < eol_pos && unsafe { *$buf.get_unchecked(vstart) } <= b' ' {
                     vstart += 1;
-                    while {
-                        let bx = unsafe { *$buf.get_unchecked(vstart) };
-                        bx == b' ' || bx == b'\t'
-                    } {
-                        vstart += 1;
-                    }
                 }
             }
             let mut vend = eol_pos;
@@ -130,13 +148,7 @@ macro_rules! tier_loop {
             // Trim with one compare: bad-value check already rejected every byte <=32
             // except space and TAB in [vstart, eol), so <=32 here means space or TAB.
             while vend > vstart && unsafe { *$buf.get_unchecked(vend - 1) } <= 32 { vend -= 1; }
-            if is_cr {
-                if eol_pos + 1 >= $total { return Err(Error::Incomplete); }
-                if unsafe { *$buf.get_unchecked(eol_pos + 1) } != b'\n' { return Err(Error::Invalid); }
-                $pos = eol_pos + 2;
-            } else {
-                $pos = eol_pos + 1;
-            }
+            $pos = next_pos;
             unsafe {
                 core::ptr::write(
                     $hptr.add($count),
@@ -146,14 +158,16 @@ macro_rules! tier_loop {
                     },
                 );
             }
-            if let Some(a) = $accum.as_deref_mut() {
-                a.header(
-                    $buf,
-                    Span { off: nstart as u32, len: nlen as u32 },
-                    Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                    $version_val,
-                    is_cr,
-                );
+            if $fused {
+                if let Some(a) = $accum.as_deref_mut() {
+                    a.header(
+                        $buf,
+                        Span { off: nstart as u32, len: nlen as u32 },
+                        Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                        $version_val,
+                        is_cr,
+                    );
+                }
             }
             $count += 1;
         }

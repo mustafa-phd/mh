@@ -194,6 +194,14 @@ pub(crate) fn parse_request_line(buf: &[u8], pos: usize) -> Result<(Span, Span, 
 // path-stage checkpointing itself.
 #[inline(always)]
 pub(crate) fn request_line_prefix(buf: &[u8], pos: usize) -> Result<(Span, usize), Error> {
+    const GET_SP: u32 = u32::from_le_bytes(*b"GET ");
+    if buf.len().saturating_sub(pos) >= 4 {
+        // SAFETY: pos..pos+4 is in bounds.
+        let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
+        if w4 == GET_SP {
+            return Ok((Span { off: pos as u32, len: 3 }, pos + 4));
+        }
+    }
     let pos = skip_leading_empty_lines(buf, pos)?;
     let (mlen, mws) = method_token_len(buf, pos)?;
     let method_span = Span { off: pos as u32, len: mlen as u32 };
@@ -236,19 +244,15 @@ pub(crate) fn path_valid(span: &[u8]) -> bool {
     while i + 8 <= span.len() {
         // SAFETY: i + 8 <= span.len().
         let x = unsafe { core::ptr::read_unaligned(span.as_ptr().add(i) as *const u64) }.to_le();
-        // Any byte < 33: hasless, (x - 0x21..) & ~x & 0x80...
-        // borrows only originate from bytes < 33, which already
-        // trigger, so the ANY query is exact. Any byte == 127:
-        // haszero on x ^ 0x7f... Same borrow argument. Any
-        // byte >= 128: the high bit itself.
-        if (x.wrapping_sub(0x2121212121212121u64) & !x & 0x8080808080808080u64) != 0 {
-            return false;
-        }
-        let y = x ^ 0x7f7f7f7f7f7f7f7fu64;
-        if (y.wrapping_sub(0x0101010101010101u64) & !y & 0x8080808080808080u64) != 0 {
-            return false;
-        }
-        if x & 0x8080808080808080u64 != 0 {
+        // Valid path bytes are 33..=126 (0x21..=0x7e):
+        // - < 0x21: (x - 0x21..) & !x sets bit 7
+        // - == 0x7f: x + 0x01.. sets bit 7 (0x80)
+        // - >= 0x80: x itself has bit 7 set
+        let bad = ((x.wrapping_sub(0x2121_2121_2121_2121u64) & !x)
+            | x
+            | x.wrapping_add(0x0101_0101_0101_0101u64))
+            & 0x8080_8080_8080_8080u64;
+        if bad != 0 {
             return false;
         }
         i += 8;
@@ -267,7 +271,6 @@ pub(crate) fn path_valid(span: &[u8]) -> bool {
 // rule change cannot drift between paths.
 #[inline(always)]
 pub(crate) fn version_and_crlf(buf: &[u8], pos: usize) -> Result<(u8, usize), Error> {
-    const H11: u64 = u64::from_le_bytes(*b"HTTP/1.1");
     const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
     const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
 
@@ -276,13 +279,10 @@ pub(crate) fn version_and_crlf(buf: &[u8], pos: usize) -> Result<(u8, usize), Er
     if rem >= 10 {
         // SAFETY: rem >= 10, so pos..pos+10 is in bounds.
         let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
-        let version_val = if v == H11 {
-            1
-        } else if v == H10 {
-            0
-        } else {
+        if (v ^ H10) & !(1u64 << 56) != 0 {
             return Err(Error::Invalid);
-        };
+        }
+        let version_val = ((v >> 56) & 1) as u8;
         let nl = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos + 8) as *const u16) }.to_le();
         if nl == CRLF {
             return Ok((version_val, pos + 10));
@@ -301,13 +301,10 @@ pub(crate) fn version_and_crlf(buf: &[u8], pos: usize) -> Result<(u8, usize), Er
     }
     // SAFETY: rem >= 8.
     let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
-    let version_val = if v == H11 {
-        1
-    } else if v == H10 {
-        0
-    } else {
+    if (v ^ H10) & !(1u64 << 56) != 0 {
         return Err(Error::Invalid);
-    };
+    }
+    let version_val = ((v >> 56) & 1) as u8;
     let pos = pos + 8;
     if pos >= total {
         return Err(Error::Incomplete);
@@ -360,9 +357,10 @@ pub(crate) fn path_scan(buf: &[u8], mut pos: usize) -> PathScan {
     while pos + 8 <= total {
         // SAFETY: pos + 8 <= total.
         let chunk = unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u64) }.to_le();
-        let lt = chunk.wrapping_sub(0x2121212121212121) & !chunk;
-        let xd = chunk ^ 0x7f7f7f7f7f7f7f7f;
-        let stop = (lt | (xd.wrapping_sub(0x0101010101010101) & !xd) | chunk) & 0x8080808080808080;
+        let stop = ((chunk.wrapping_sub(0x2121_2121_2121_2121) & !chunk)
+            | chunk
+            | chunk.wrapping_add(0x0101_0101_0101_0101))
+            & 0x8080_8080_8080_8080;
         if stop == 0 {
             pos += 8;
             continue;
