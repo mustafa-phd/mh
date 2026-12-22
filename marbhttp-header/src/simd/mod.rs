@@ -31,21 +31,25 @@ pub(crate) static BADVAL_C: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3
 pub(crate) static BADVAL_D: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
-    ($buf:ident, $out:ident, $pos:ident, $total:ident, $count:ident, $method_span:ident, $path_span:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $colon_mask:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident) => {{
-        let hptr = $out.headers.as_mut_ptr();
+    ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $count:ident, $version_val:ident, $block_ptr:ident, $block_end:ident, $colon_mask:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask:ty, $accum:ident) => {{
         loop {
             if $pos >= $total { return Err(Error::Incomplete); }
             // SAFETY: pos < total, checked above.
             let b0 = unsafe { *$buf.get_unchecked($pos) };
             if b0 < 32 {
-                if b0 == b'\r' { if $pos + 1 >= $total { return Err(Error::Incomplete); } if unsafe { *$buf.get_unchecked($pos + 1) } != b'\n' { return Err(Error::Invalid); } $pos += 2; break; }
+                if b0 == b'\r' {
+                    if $pos + 1 >= $total { return Err(Error::Incomplete); }
+                    if unsafe { *$buf.get_unchecked($pos + 1) } != b'\n' { return Err(Error::Invalid); }
+                    $pos += 2;
+                    break;
+                }
                 if b0 == b'\n' { $pos += 1; break; }
                 return Err(Error::Invalid);
             }
             // First-byte check only for the cap case: a
             // malformed 49th line is Invalid, not
             // TooManyHeaders.
-            if $count >= $out.headers.len() { if b0 == b' ' { return Err(Error::Invalid); } return Err(Error::TooManyHeaders); }
+            if $count >= $hcap { if b0 == b' ' { return Err(Error::Invalid); } return Err(Error::TooManyHeaders); }
             let nstart = $pos;
             let colon_pos: usize;
             {
@@ -57,7 +61,14 @@ macro_rules! tier_loop {
                     ensure_name!(sp);
                     let off = sp - $block_ptr;
                     let comb = ($colon_mask | $bad_name_mask) >> off;
-                    if comb == 0 { if $block_end >= $total { if !crate::simd::swar::partial_name_is_tchar($buf, nstart) { return Err(Error::Invalid); } return Err(Error::Incomplete); } sp = $block_end; continue; }
+                    if comb == 0 {
+                        if $block_end >= $total {
+                            if !crate::simd::swar::partial_name_is_tchar($buf, nstart) { return Err(Error::Invalid); }
+                            return Err(Error::Incomplete);
+                        }
+                        sp = $block_end;
+                        continue;
+                    }
                     let idx = comb.trailing_zeros() as usize;
                     // One fused shift, not two: comb != 0 means
                     // idx < width - off, so off + idx < width.
@@ -84,7 +95,11 @@ macro_rules! tier_loop {
                     ensure_value!(sp);
                     let off = sp - $block_ptr;
                     let comb = $bad_val_mask >> off;
-                    if comb == 0 { if $block_end >= $total { return Err(Error::Incomplete); } sp = $block_end; continue; }
+                    if comb == 0 {
+                        if $block_end >= $total { return Err(Error::Incomplete); }
+                        sp = $block_end;
+                        continue;
+                    }
                     let idx = comb.trailing_zeros() as usize;
                     // SAFETY: sp + idx < block_end <= total.
                     let eb = unsafe { *$buf.get_unchecked(sp + idx) };
@@ -92,39 +107,57 @@ macro_rules! tier_loop {
                     return Err(Error::Invalid);
                 }
             }
+            // buf[eol_pos] is CR or LF (neither SP nor HT), acting as a guaranteed
+            // sentinel so OWS skipping needs no bounds checks.
             let mut vstart = colon_pos + 1;
-            // Parallel OWS probe: both candidate bytes are loaded
-            // up front (addresses known, no chain), so the common
-            // one-space case costs one load latency, not two
-            // serial loads. Multi-space/tab falls back to the loop.
-            // SAFETY: vstart < total, checked above (colon+1).
-            if vstart + 1 < $total {
-                let b0 = unsafe { *$buf.get_unchecked(vstart) };
-                let b1 = unsafe { *$buf.get_unchecked(vstart + 1) };
-                if b0 == b' ' || b0 == b'\t' {
-                    if b1 == b' ' || b1 == b'\t' {
-                        vstart += 1;
-                        while vstart < $total && (unsafe { *$buf.get_unchecked(vstart) } == b' ' || unsafe { *$buf.get_unchecked(vstart) } == b'\t') { vstart += 1; }
-                    } else {
+            // SAFETY: vstart <= eol_pos < total, and buf[eol_pos] is CR or LF.
+            let b0 = unsafe { *$buf.get_unchecked(vstart) };
+            if b0 == b' ' || b0 == b'\t' {
+                vstart += 1;
+                let b1 = unsafe { *$buf.get_unchecked(vstart) };
+                if b1 == b' ' || b1 == b'\t' {
+                    vstart += 1;
+                    while {
+                        let bx = unsafe { *$buf.get_unchecked(vstart) };
+                        bx == b' ' || bx == b'\t'
+                    } {
                         vstart += 1;
                     }
                 }
-            } else {
-                while vstart < $total && (unsafe { *$buf.get_unchecked(vstart) } == b' ' || unsafe { *$buf.get_unchecked(vstart) } == b'\t') { vstart += 1; }
             }
-            if vstart >= $total { return Err(Error::Incomplete); }
             let mut vend = eol_pos;
             // SAFETY: vend > vstart, vend <= eol_pos < total.
             // Trim with one compare: bad-value check already rejected every byte <=32
             // except space and TAB in [vstart, eol), so <=32 here means space or TAB.
             while vend > vstart && unsafe { *$buf.get_unchecked(vend - 1) } <= 32 { vend -= 1; }
-            if is_cr { if eol_pos + 1 >= $total { return Err(Error::Incomplete); } if unsafe { *$buf.get_unchecked(eol_pos + 1) } != b'\n' { return Err(Error::Invalid); } $pos = eol_pos + 2; } else { $pos = eol_pos + 1; }
-            unsafe { core::ptr::write(hptr.add($count), Header { name: Span { off: nstart as u32, len: nlen as u32 }, value: Span { off: vstart as u32, len: (vend - vstart) as u32 } }) };
-            if let Some(a) = $accum.as_deref_mut() { a.header($buf, Span { off: nstart as u32, len: nlen as u32 }, Span { off: vstart as u32, len: (vend - vstart) as u32 }, $version_val, is_cr); }
+            if is_cr {
+                if eol_pos + 1 >= $total { return Err(Error::Incomplete); }
+                if unsafe { *$buf.get_unchecked(eol_pos + 1) } != b'\n' { return Err(Error::Invalid); }
+                $pos = eol_pos + 2;
+            } else {
+                $pos = eol_pos + 1;
+            }
+            unsafe {
+                core::ptr::write(
+                    $hptr.add($count),
+                    Header {
+                        name: Span { off: nstart as u32, len: nlen as u32 },
+                        value: Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                    },
+                );
+            }
+            if let Some(a) = $accum.as_deref_mut() {
+                a.header(
+                    $buf,
+                    Span { off: nstart as u32, len: nlen as u32 },
+                    Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                    $version_val,
+                    is_cr,
+                );
+            }
             $count += 1;
         }
-        $out.method = $method_span; $out.path = $path_span; $out.version = $version_val; $out.count = $count;
-        Ok($pos)
+        Ok(($pos, $count))
     }};
 }
 

@@ -11,9 +11,9 @@
 use core::arch::x86_64::*;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
-use crate::span::{Span, Header, RequestN, Error, ParseCursor};
+use crate::span::{Span, Header, RequestN, ResponseN, Error};
 use crate::simd::MAX_TOTAL;
-use crate::simd::swar::{swar_name_scan, swar_parse_headers, swar_value_scan, value_stop_mask, SwarNameScan, SwarValueScan};
+use crate::simd::swar::{swar_name_scan, swar_parse_headers_into, swar_value_scan, value_stop_mask, SwarNameScan, SwarValueScan};
 use marbhttp_header_secure::FramingState;
 
 /// Long-value continuation of the value scan, entered
@@ -43,7 +43,12 @@ unsafe fn sse42_value_tail(buf: &[u8], mut pos: usize) -> SwarValueScan {
         if (crlf >> idx) & 1 == 1 { return SwarValueScan::Eol(at, buf[at] == b'\r'); }
         return SwarValueScan::Invalid;
     }
-    while pos < total { let b = buf[pos]; if b == b'\r' || b == b'\n' { return SwarValueScan::Eol(pos, b == b'\r'); } if !(b == 9 || b > 31) || b == 127 { return SwarValueScan::Invalid; } pos += 1; }
+    while pos < total {
+        let b = buf[pos];
+        if b == b'\r' || b == b'\n' { return SwarValueScan::Eol(pos, b == b'\r'); }
+        if !(b == 9 || b > 31) || b == 127 { return SwarValueScan::Invalid; }
+        pos += 1;
+    }
     SwarValueScan::Eof
 }
 
@@ -80,40 +85,121 @@ fn sse42_value_probe(buf: &[u8], vstart: usize) -> SwarValueScan {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-pub(crate) unsafe fn parse_request_sse42<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { unsafe { parse_request_sse42_accum(buf, out, None) } }
+pub(crate) unsafe fn parse_request_sse42<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
+    unsafe { parse_request_sse42_accum(buf, out, None) }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-pub(crate) unsafe fn parse_request_sse42_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { unsafe { parse_request_sse42_accum(buf, out, Some(accum)) } }
+pub(crate) unsafe fn parse_request_sse42_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    unsafe { parse_request_sse42_accum(buf, out, Some(accum)) }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-unsafe fn parse_request_sse42_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, mut accum: Option<&mut FramingState>) -> Result<usize, Error> {
+unsafe fn parse_request_sse42_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
     crate::span::reset_request(out);
     if total > MAX_TOTAL { return Err(Error::Invalid); }
-    let (method_span, path_span, version_val, mut pos) = crate::span::parse_request_line(buf, 0)?;
-    if total < 64 { return swar_parse_headers(buf, pos, method_span, path_span, version_val, out, &mut ParseCursor::default(), 0, false, accum); }
+    let (method_span, path_span, version_val, pos) = crate::span::parse_request_line(buf, 0)?;
+    let (end, count) = if total < 64 {
+        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?
+    } else {
+        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)? }
+    };
+    out.method = method_span;
+    out.path = path_span;
+    out.version = version_val;
+    out.count = count;
+    Ok(end)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+    let total = buf.len();
+    crate::span::reset_response(out);
+    if total > MAX_TOTAL { return Err(Error::Invalid); }
+    let (version_val, code, reason_span, pos) = crate::span::parse_response_line(buf, 0)?;
+    let (end, count) = if total < 64 {
+        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)?
+    } else {
+        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)? }
+    };
+    out.version = version_val;
+    out.code = code;
+    out.reason = reason_span;
+    out.count = count;
+    Ok(end)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn sse42_parse_headers_into(
+    buf: &[u8],
+    mut pos: usize,
+    version_val: u8,
+    hptr: *mut Header,
+    hcap: usize,
+    mut accum: Option<&mut FramingState>,
+) -> Result<(usize, usize), Error> {
+    let total = buf.len();
     let mut count = 0usize;
     loop {
         if pos >= total { return Err(Error::Incomplete); }
-        if buf[pos] == b'\r' { if pos + 1 >= total { return Err(Error::Incomplete); } if buf[pos + 1] != b'\n' { return Err(Error::Invalid); } pos += 2; break; }
+        if buf[pos] == b'\r' {
+            if pos + 1 >= total { return Err(Error::Incomplete); }
+            if buf[pos + 1] != b'\n' { return Err(Error::Invalid); }
+            pos += 2;
+            break;
+        }
         if buf[pos] == b'\n' { pos += 1; break; }
-        if buf[pos] < 32 || buf[pos] == b' ' { return Err(Error::Invalid); }
-        if count >= out.headers.len() { return Err(Error::TooManyHeaders); }
+        if buf[pos] <= 32 { return Err(Error::Invalid); }
+        if count >= hcap { return Err(Error::TooManyHeaders); }
         let nstart = pos;
-        let colon_pos = match swar_name_scan(buf, pos) { SwarNameScan::Colon(c) => c, SwarNameScan::Invalid => return Err(Error::Invalid), SwarNameScan::Eof => return Err(Error::Incomplete) };
+        let colon_pos = match swar_name_scan(buf, pos) {
+            SwarNameScan::Colon(c) => c,
+            SwarNameScan::Invalid => return Err(Error::Invalid),
+            SwarNameScan::Eof => return Err(Error::Incomplete),
+        };
         if colon_pos == nstart { return Err(Error::Invalid); }
         let nlen = colon_pos - nstart;
         let mut vstart = colon_pos + 1;
         while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
         if vstart >= total { return Err(Error::Incomplete); }
-        let (eol_pos, is_cr) = match sse42_value_scan(buf, vstart) { SwarValueScan::Eol(e, c) => (e, c), SwarValueScan::Invalid => return Err(Error::Invalid), SwarValueScan::Eof => return Err(Error::Incomplete) };
+        let (eol_pos, is_cr) = match sse42_value_scan(buf, vstart) {
+            SwarValueScan::Eol(e, c) => (e, c),
+            SwarValueScan::Invalid => return Err(Error::Invalid),
+            SwarValueScan::Eof => return Err(Error::Incomplete),
+        };
         let mut vend = eol_pos;
         while vend > vstart && (buf[vend - 1] == b' ' || buf[vend - 1] == b'\t') { vend -= 1; }
-        if is_cr { if eol_pos + 1 >= total { return Err(Error::Incomplete); } if buf[eol_pos + 1] != b'\n' { return Err(Error::Invalid); } pos = eol_pos + 2; } else { pos = eol_pos + 1; }
-        out.headers[count] = Header { name: Span { off: nstart as u32, len: nlen as u32 }, value: Span { off: vstart as u32, len: (vend - vstart) as u32 } };
-        if let Some(a) = accum.as_deref_mut() { a.header(buf, Span { off: nstart as u32, len: nlen as u32 }, Span { off: vstart as u32, len: (vend - vstart) as u32 }, version_val, is_cr); }
+        if is_cr {
+            if eol_pos + 1 >= total { return Err(Error::Incomplete); }
+            if buf[eol_pos + 1] != b'\n' { return Err(Error::Invalid); }
+            pos = eol_pos + 2;
+        } else {
+            pos = eol_pos + 1;
+        }
+        unsafe {
+            core::ptr::write(
+                hptr.add(count),
+                Header {
+                    name: Span { off: nstart as u32, len: nlen as u32 },
+                    value: Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                },
+            );
+        }
+        if let Some(a) = accum.as_deref_mut() {
+            a.header(
+                buf,
+                Span { off: nstart as u32, len: nlen as u32 },
+                Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                version_val,
+                is_cr,
+            );
+        }
         count += 1;
     }
-    out.method = method_span; out.path = path_span; out.version = version_val; out.count = count;
-    Ok(pos)
+    Ok((pos, count))
 }

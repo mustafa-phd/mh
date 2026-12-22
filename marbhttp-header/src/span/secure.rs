@@ -77,8 +77,7 @@ fn secure_complete<const N: usize>(buf: &[u8], out: &mut RequestN<N>, n: usize, 
         // Each header terminator: from the trimmed value
         // end, skip trailing OWS (already trimmed, so
         // usually 0 bytes), then require CRLF.
-        for idx in 0..out.count {
-            let h = out.headers[idx];
+        for h in &out.headers[..out.count] {
             let mut j = h.value.off as usize + h.value.len as usize;
             while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
             if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
@@ -163,7 +162,8 @@ fn parse_request_secure_inner<const N: usize>(buf: &[u8], out: &mut RequestN<N>,
 /// allows 128 here, while the default Request still
 /// allows 48, so existing callers see no change.
 pub fn parse_request_secure_default<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<SecureStatus, SecureError> {
-    let mut cfg = SecureConfig::default(); cfg.max_headers = N; parse_request_secure(buf, out, &cfg)
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_request_secure(buf, out, &cfg)
 }
 /// Resumable form of `parse_request_secure`: same contract as
 /// `parse_request_resume`, plus framing validation on `Complete`.
@@ -177,7 +177,8 @@ pub fn parse_request_secure_resume<const N: usize>(buf: &[u8], out: &mut Request
 /// Resumable form of `parse_request_secure_default`: same contract as
 /// `parse_request_secure_resume` with the default config scaled to `N`.
 pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor) -> Result<SecureStatus, SecureError> {
-    let mut cfg = SecureConfig::default(); cfg.max_headers = N; parse_request_secure_resume(buf, out, cursor, &cfg)
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_request_secure_resume(buf, out, cursor, &cfg)
 }
 fn parse_request_secure_inner_resume<const N: usize>(buf: &[u8], out: &mut RequestN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureStatus, SecureError> {
     if count_leading_empty_lines(buf, config.max_leading_empty_lines) > config.max_leading_empty_lines { return Err(SecureError::TooManyLeadingEmptyLines); }

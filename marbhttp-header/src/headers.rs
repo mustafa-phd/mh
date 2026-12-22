@@ -228,8 +228,7 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
                 continue 'headers;
             }
             if !cfg.ignore { return Err(Error::HeaderName); }
-            let err = skip_invalid_line(buf, &mut pos, Error::HeaderName);
-            if let Err(e) = err { return Err(e); }
+            skip_invalid_line(buf, &mut pos, Error::HeaderName)?;
             continue 'headers;
         }
         let line_start = pos;
@@ -256,15 +255,13 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
         }
         if name_err.is_some() {
             if !cfg.ignore { return Err(Error::HeaderName); }
-            let err = skip_invalid_line(buf, &mut pos, Error::HeaderName);
-            if let Err(e) = err { return Err(e); }
+            skip_invalid_line(buf, &mut pos, Error::HeaderName)?;
             continue 'headers;
         }
         if colon_pos.is_none() {
             if p >= buf.len() { return Ok(Status::Partial); }
             if !cfg.ignore { return Err(Error::HeaderName); }
-            let err = skip_invalid_line(buf, &mut pos, Error::HeaderName);
-            if let Err(e) = err { return Err(e); }
+            skip_invalid_line(buf, &mut pos, Error::HeaderName)?;
             continue 'headers;
         }
         let colon = colon_pos.unwrap();
@@ -313,8 +310,7 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
         }
         if value_err.is_some() {
             if !cfg.ignore { return Err(Error::HeaderValue); }
-            let err = skip_invalid_line(buf, &mut pos, Error::HeaderValue);
-            if let Err(e) = err { return Err(e); }
+            skip_invalid_line(buf, &mut pos, Error::HeaderValue)?;
             continue 'headers;
         }
         if !value_is_empty {
@@ -351,8 +347,7 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
             }
             if value_err.is_some() {
                 if !cfg.ignore { return Err(Error::HeaderValue); }
-                let err = skip_invalid_line(buf, &mut pos, Error::HeaderValue);
-                if let Err(e) = err { return Err(e); }
+                skip_invalid_line(buf, &mut pos, Error::HeaderValue)?;
                 continue 'headers;
             }
         }
