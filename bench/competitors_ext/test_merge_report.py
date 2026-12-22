@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Offline unit tests for merge_report.py and run_all.sh baseline gating."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import merge_report  # noqa: E402
+
+MERGE_PY = os.path.join(SCRIPT_DIR, "merge_report.py")
+RUN_ALL_SH = os.path.join(SCRIPT_DIR, "run_all.sh")
+
+SAMPLE_TSV = "\n".join(
+    [
+        "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus",
+        "head\ttiny\tmarb-normal\t41\t10.000\t100.0000\t3.8184\tok",
+        "head\ttiny\thttparse\t41\t20.000\t50.0000\t1.9092\tok",
+        "head\ttiny\tpicohttpparser\t41\t15.000\t66.6667\t2.5456\tok",
+        "head\ttiny\thparse\t41\t0.000\t0.0000\t0.0000\tskipped:missing_zig_compiler",
+        "chunked\tchunk-small\tmarb-body-eager\t561\t80.000\t12.5000\t6.5309\tok",
+        "chunked\tchunk-small\tllhttp-chunked\t561\t120.000\t8.3333\t4.3539\tok",
+        "range\trange-req\tmarb-norm+range\t142\t40.000\t25.0000\t3.3062\tok",
+        "range\trange-req\thttp-range-header\t31\t18.000\t55.5556\t1.6039\tok",
+    ]
+) + "\n"
+
+
+class MergeReportBaselineTests(unittest.TestCase):
+    def _write(self, tmpdir, name, content):
+        path = os.path.join(tmpdir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return path
+
+    def _run_merge(self, *args):
+        return subprocess.run(
+            [sys.executable, MERGE_PY, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_deterministic_json_export_excludes_skipped_and_classifies_roles(self):
+        with tempfile.TemporaryDirectory() as td:
+            tsv = self._write(td, "in.tsv", SAMPLE_TSV)
+            out1 = os.path.join(td, "sub", "base1.json")
+            out2 = os.path.join(td, "base2.json")
+
+            r1 = self._run_merge("--save-baseline", out1, tsv)
+            r2 = self._run_merge("--save-baseline", out2, tsv)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("# marbhttp vs All 10 Competitors Unified Benchmark", r1.stdout)
+
+            with open(out1, "r", encoding="utf-8") as fh1, open(out2, "r", encoding="utf-8") as fh2:
+                raw1, raw2 = fh1.read(), fh2.read()
+            self.assertEqual(raw1, raw2)
+
+            data = json.loads(raw1)
+            self.assertEqual(data["binary"], "competitors_ext")
+            self.assertEqual(data["schema_version"], 1)
+            keys = [e["key"] for e in data["results"]]
+            # Skipped row (hparse) must be excluded.
+            self.assertNotIn("head/tiny/hparse", keys)
+            self.assertEqual(
+                keys,
+                [
+                    "head/tiny/marb-normal",
+                    "head/tiny/httparse",
+                    "head/tiny/picohttpparser",
+                    "chunked/chunk-small/marb-body-eager",
+                    "chunked/chunk-small/llhttp-chunked",
+                    "range/range-req/marb-norm+range",
+                    "range/range-req/http-range-header",
+                ],
+            )
+            roles = {e["key"]: e["role"] for e in data["results"]}
+            self.assertEqual(roles["head/tiny/marb-normal"], "gated")
+            self.assertEqual(roles["chunked/chunk-small/marb-body-eager"], "gated")
+            self.assertEqual(roles["range/range-req/marb-norm+range"], "gated")
+            self.assertEqual(roles["head/tiny/httparse"], "reference")
+            self.assertEqual(roles["head/tiny/picohttpparser"], "reference")
+            self.assertEqual(roles["chunked/chunk-small/llhttp-chunked"], "reference")
+            self.assertEqual(roles["range/range-req/http-range-header"], "reference")
+
+    def test_competitor_noise_passes_by_default_and_fails_with_gate_all(self):
+        with tempfile.TemporaryDirectory() as td:
+            base_tsv = self._write(td, "base.tsv", SAMPLE_TSV)
+            baseline_json = os.path.join(td, "baseline.json")
+            self.assertEqual(self._run_merge("--save-baseline", baseline_json, base_tsv).returncode, 0)
+
+            # Degrade external competitor (picohttpparser) by +50%, keep marb-* stable.
+            noisy_tsv = self._write(
+                td,
+                "noisy.tsv",
+                SAMPLE_TSV.replace(
+                    "head\ttiny\tpicohttpparser\t41\t15.000",
+                    "head\ttiny\tpicohttpparser\t41\t25.000",
+                ),
+            )
+            res_default = self._run_merge("--compare-baseline", baseline_json, noisy_tsv)
+            self.assertEqual(res_default.returncode, 0, res_default.stderr)
+            self.assertIn("REF", res_default.stdout)
+            self.assertIn("Baseline check PASSED", res_default.stdout)
+
+            res_gate_all = self._run_merge(
+                "--compare-baseline", baseline_json, "--gate-all", noisy_tsv
+            )
+            self.assertEqual(res_gate_all.returncode, 1)
+            self.assertIn("REGRESSION", res_gate_all.stdout)
+            self.assertIn("head/tiny/picohttpparser", res_gate_all.stdout)
+            self.assertIn("Baseline check FAILED", res_gate_all.stdout)
+
+    def test_marb_regression_fails_with_exit_code_1(self):
+        with tempfile.TemporaryDirectory() as td:
+            base_tsv = self._write(td, "base.tsv", SAMPLE_TSV)
+            baseline_json = os.path.join(td, "baseline.json")
+            self.assertEqual(self._run_merge("--save-baseline", baseline_json, base_tsv).returncode, 0)
+
+            regressed_tsv = self._write(
+                td,
+                "regressed.tsv",
+                SAMPLE_TSV.replace(
+                    "head\ttiny\tmarb-normal\t41\t10.000",
+                    "head\ttiny\tmarb-normal\t41\t14.000",
+                ),
+            )
+            res = self._run_merge(
+                "--compare-baseline",
+                baseline_json,
+                "--max-regression-pct",
+                "5.0",
+                "--min-delta-ns",
+                "1.5",
+                regressed_tsv,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("REGRESSION", res.stdout)
+            self.assertIn("head/tiny/marb-normal", res.stdout)
+
+    def test_legacy_json_without_role_and_schema_errors_exit_2(self):
+        with tempfile.TemporaryDirectory() as td:
+            tsv = self._write(td, "in.tsv", SAMPLE_TSV)
+            legacy_path = self._write(
+                td,
+                "legacy.json",
+                json.dumps(
+                    {
+                        "binary": "competitors_ext",
+                        "schema_version": 1,
+                        "results": [
+                            {"key": "head/tiny/marb-normal", "payload_bytes": 41, "ns_per_iter": 10.0},
+                            {"key": "head/tiny/httparse", "payload_bytes": 41, "ns_per_iter": 10.0},
+                        ],
+                    }
+                ),
+            )
+            # httparse regressed vs legacy (10 -> 20) but current classifies it as reference -> passes.
+            res = self._run_merge("--compare-baseline", legacy_path, tsv)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            # Schema version mismatch -> exit 2.
+            bad_schema = self._write(
+                td,
+                "bad_schema.json",
+                json.dumps({"binary": "competitors_ext", "schema_version": 2, "results": []}),
+            )
+            self.assertEqual(self._run_merge("--compare-baseline", bad_schema, tsv).returncode, 2)
+
+            # payload_bytes mismatch -> exit 2.
+            bad_bytes = self._write(
+                td,
+                "bad_bytes.json",
+                json.dumps(
+                    {
+                        "binary": "competitors_ext",
+                        "schema_version": 1,
+                        "results": [
+                            {"key": "head/tiny/marb-normal", "payload_bytes": 99, "ns_per_iter": 10.0}
+                        ],
+                    }
+                ),
+            )
+            self.assertEqual(self._run_merge("--compare-baseline", bad_bytes, tsv).returncode, 2)
+
+            # Reference-only overlap without --gate-all -> exit 2.
+            ref_only = self._write(
+                td,
+                "ref_only.json",
+                json.dumps(
+                    {
+                        "binary": "competitors_ext",
+                        "schema_version": 1,
+                        "results": [
+                            {
+                                "key": "head/tiny/httparse",
+                                "payload_bytes": 41,
+                                "ns_per_iter": 20.0,
+                                "role": "reference",
+                            }
+                        ],
+                    }
+                ),
+            )
+            self.assertEqual(self._run_merge("--compare-baseline", ref_only, tsv).returncode, 2)
+            self.assertEqual(
+                self._run_merge("--compare-baseline", ref_only, "--gate-all", tsv).returncode, 0
+            )
+
+            # Invalid threshold CLI flags -> exit 2.
+            self.assertEqual(self._run_merge("--max-regression-pct", "-1", tsv).returncode, 2)
+            self.assertEqual(self._run_merge("--min-delta-ns", "nan", tsv).returncode, 2)
+
+    def test_run_all_help_and_cli_validation(self):
+        help_res = subprocess.run(
+            ["bash", RUN_ALL_SH, "--help"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(help_res.returncode, 0)
+        for flag in (
+            "--save-baseline",
+            "--compare-baseline",
+            "--max-regression-pct",
+            "--min-delta-ns",
+            "--gate-all",
+        ):
+            self.assertIn(flag, help_res.stdout)
+
+        bad_res = subprocess.run(
+            ["bash", RUN_ALL_SH, "--save-baseline"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(bad_res.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
