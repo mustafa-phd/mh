@@ -590,44 +590,27 @@ const SWAR_M7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
 #[inline(always)]
 fn swar_zero_mask(x: u64, c: u8) -> u64 { let z = x ^ (c as u64 * 0x0101_0101_0101_0101); !(((z & SWAR_M7) + SWAR_M7) | z) & SWAR_H8 }
 
-/// Branchless 8B host word check: `(bad_mask, dots_mask)` where `bad_mask == 0` iff `[A-Za-z0-9.-]` with no `..`.
+/// Branchless 16B check for `[A-Za-z0-9.-]`: 0 per valid lane, non-zero otherwise (SSE2/NEON `psubusb`/`pminub`).
 #[inline(always)]
-fn swar_plain_host_word_branchless(x: u64) -> (u64, u64) {
-    let f = x | 0x2020_2020_2020_2020;
-    let alpha = f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505);
-    // 0x2d..=0x39 covers '-', '.', '/', '0'..='9'; isolate '.' vs '/' by bit positions.
-    let r = x.wrapping_add(0x5353_5353_5353_5353) & !x.wrapping_add(0x4646_4646_4646_4646);
-    let dot_or_slash = r & !(x << 3) & (x << 6);
-    let b0 = x << 7;
-    let slash = dot_or_slash & b0;
-    let dots = (dot_or_slash & !b0) & SWAR_H8;
-    (((x | !(alpha | r) | slash) & SWAR_H8) | (dots & (dots >> 8)), dots)
+fn host_bad_16(chunk: &[u8; 16]) -> [u8; 16] {
+    let mut bad = [0u8; 16];
+    for i in 0..16 {
+        let b = chunk[i];
+        bad[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b.wrapping_sub(b'-').saturating_sub(1));
+    }
+    bad
 }
-
-/// 8-byte SWAR check for `8 <= s.len() <= 63` with no leading/trailing dot.
+/// 16-bit mask of `'.'` lanes in `chunk` (auto-vectorizes to SSE2 `pcmpeqb` + `pmovmskb`).
 #[inline(always)]
-fn host_fast_ok_swar_ge8(s: &[u8]) -> bool {
-    let (slen, mut i, mut prev_hi_dot, mut any_bad, mut last_dots, mut last_dots_end) = (s.len(), 0usize, 0u64, 0u64, 0u64, 0usize);
-    while i + 8 <= slen {
-        let (bad, dots) = swar_plain_host_word_branchless(u64::from_le_bytes(s[i..i + 8].try_into().unwrap()));
-        any_bad |= bad | (prev_hi_dot & dots & 0x80);
-        prev_hi_dot = dots >> 56;
-        if dots != 0 { last_dots = dots; last_dots_end = i + 8; }
-        i += 8;
-    }
-    if i < slen {
-        let (bad, dots) = swar_plain_host_word_branchless(u64::from_le_bytes(s[slen - 8..slen].try_into().unwrap()));
-        any_bad |= bad;
-        if dots != 0 { last_dots = dots; last_dots_end = slen; }
-    }
-    if any_bad != 0 { return false; }
-    let last_start = if last_dots != 0 { last_dots_end - (last_dots.leading_zeros() as usize >> 3) } else { 0 };
-    !s[last_start].is_ascii_digit()
+fn dot_mask_16(chunk: &[u8; 16]) -> u16 {
+    let (mut is_dot, mut mask) = ([0u8; 16], 0u16);
+    for i in 0..16 { is_dot[i] = u8::from(chunk[i] == b'.'); }
+    for (i, &d) in is_dot.iter().enumerate() { mask |= (d as u16) << i; }
+    mask
 }
-
-/// Fast SWAR accept for plain DNS hostnames `<= 63B` (defers to `host_valid_slow` on `false`).
-#[inline]
-fn host_fast_ok_swar(value: &[u8]) -> bool {
+/// Fast byte-lane accept for plain DNS hostnames `<= 63B` (defers to `host_valid_slow` on `false`).
+#[inline(always)]
+fn host_fast_ok(value: &[u8]) -> bool {
     let len = value.len();
     if len == 0 || len > 63 || value[0] == b'.' { return false; }
     let end = if value[len - 1] == b'.' {
@@ -635,19 +618,37 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
         len - 1
     } else { len };
     let s = &value[..end];
-    if s.len() < 8 {
-        let (mut prev_dot, mut last_start) = (false, 0usize);
+    let slen = s.len();
+    let last_start = if slen < 8 {
+        let (mut prev_dot, mut ls) = (false, 0usize);
         for (i, &b) in s.iter().enumerate() {
-            let class = HOST_FAST[b as usize];
-            if class == 0 { return false; }
-            if class == HOST_FAST_DOT {
-                if prev_dot { return false; }
-                prev_dot = true; last_start = i + 1;
-            } else { prev_dot = false; }
+            let c = HOST_FAST[b as usize];
+            if c == 0 || (c == HOST_FAST_DOT && prev_dot) { return false; }
+            prev_dot = c == HOST_FAST_DOT;
+            if prev_dot { ls = i + 1; }
         }
-        return !s[last_start].is_ascii_digit();
-    }
-    host_fast_ok_swar_ge8(s)
+        ls
+    } else if slen < 16 {
+        let (a, b): (&[u8; 8], &[u8; 8]) = (s[..8].try_into().unwrap(), s[slen - 8..].try_into().unwrap());
+        let mut pair = [0u8; 16];
+        pair[..8].copy_from_slice(a); pair[8..].copy_from_slice(b);
+        let (bad, da, db) = (u128::from_ne_bytes(host_bad_16(&pair)), word_has_mask(u64::from_le_bytes(*a), b'.'), word_has_mask(u64::from_le_bytes(*b), b'.'));
+        if bad != 0 || ((da & (da >> 8)) | (db & (db >> 8))) != 0 { return false; }
+        let (d, end) = if db != 0 { (db, slen) } else { (da, 8) };
+        if d != 0 { end - (d.leading_zeros() as usize >> 3) } else { 0 }
+    } else {
+        let (mut i, mut prev_hi_dot, mut last_dots, mut last_end) = (0usize, 0u16, 0u16, 0usize);
+        loop {
+            let Some(chunk) = s.get(i..i + 16).and_then(|c| <&[u8; 16]>::try_from(c).ok()) else { return false; };
+            let dots = dot_mask_16(chunk);
+            if u128::from_ne_bytes(host_bad_16(chunk)) != 0 || ((dots & (dots >> 1)) | (prev_hi_dot & (dots & 1))) != 0 { return false; }
+            if dots != 0 { last_dots = dots; last_end = i + 16; }
+            if i + 16 == slen { break; }
+            if i + 32 <= slen { prev_hi_dot = dots >> 15; i += 16; } else { prev_hi_dot = 0; i = slen - 16; }
+        }
+        if last_dots != 0 { last_end - last_dots.leading_zeros() as usize } else { 0 }
+    };
+    s.get(last_start).is_some_and(|b| !b.is_ascii_digit())
 }
 
 #[inline(always)]
@@ -685,32 +686,34 @@ fn fast_canonical_ipv4(s: &[u8]) -> bool {
     parse_ipv4_octet(s, &mut i) && i == len
 }
 
+#[inline(never)]
+fn host_valid_digit_end(value: &[u8]) -> bool {
+    if value[0] == b'[' { return host_valid_slow(value); }
+    let (len, mut i, mut port, mut mul, mut colon_opt) = (value.len(), value.len(), 0u32, 1u32, None);
+    let search_start = len.saturating_sub(6);
+    while i > search_start {
+        i -= 1;
+        let b = value[i];
+        if b == b':' { colon_opt = Some(i); break; }
+        let d = b.wrapping_sub(b'0');
+        if d > 9 { break; }
+        port += (d as u32) * mul; mul *= 10;
+    }
+    let h = match colon_opt {
+        Some(c) if c == 0 || port > 65_535 => return host_valid_slow(value),
+        Some(c) => &value[..c],
+        None => value,
+    };
+    (h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(h)) || host_fast_ok(h) || host_valid_slow(value)
+}
+
 /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986, rejecting ambiguous non-canonical IPs.
 #[inline]
 pub fn host_valid(value: &[u8]) -> bool {
     let len = value.len();
     if len == 0 || len > 255 { return false; }
-    let host = if !value[len - 1].is_ascii_digit() {
-        value
-    } else if value[0] != b'[' {
-        let (search_start, mut i, mut port, mut mul, mut colon_opt) = (len.saturating_sub(6), len, 0u32, 1u32, None);
-        while i > search_start {
-            i -= 1;
-            let b = value[i];
-            if b == b':' { colon_opt = Some(i); break; }
-            let d = b.wrapping_sub(b'0');
-            if d > 9 { break; }
-            port += (d as u32) * mul; mul *= 10;
-        }
-        let h = if let Some(colon) = colon_opt {
-            if colon == 0 || port > 65_535 { return host_valid_slow(value); }
-            &value[..colon]
-        } else { value };
-        if h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(h) { return true; }
-        h
-    } else { return host_valid_slow(value); };
-    if host_fast_ok_swar(host) { return true; }
-    host_valid_slow(value)
+    if value[len - 1].is_ascii_digit() { return host_valid_digit_end(value); }
+    host_fast_ok(value) || host_valid_slow(value)
 }
 
 fn parse_inet_aton_label(label: &[u8]) -> Option<(u64, bool)> {
@@ -974,7 +977,57 @@ fn value_control_free_scalar(s: &[u8]) -> bool {
     true
 }
 
-/// True when `value` contains no control bytes except TAB and no `0x7F` (16B/32B SIMD fast path + scalar authority).
+/// Branchless 16B printable-ASCII check (`0x20..=0x7E`): 0 per printable lane, non-zero otherwise.
+#[inline(always)]
+fn value_bad_16(chunk: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 { out[i] = chunk[i].wrapping_sub(0x20).saturating_sub(0x5e); }
+    out
+}
+#[inline(always)]
+fn value_bad_pair_ok(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let (ba, bb, mut out) = (value_bad_16(a), value_bad_16(b), [0u8; 16]);
+    for i in 0..16 { out[i] = ba[i] | bb[i]; }
+    u128::from_ne_bytes(out) == 0
+}
+#[inline(always)]
+fn value_control_free_ge16(value: &[u8]) -> bool {
+    let len = value.len();
+    if len <= 32 {
+        return value_bad_pair_ok(value[..16].try_into().unwrap(), value[len - 16..].try_into().unwrap()) || value_control_free_scalar(value);
+    }
+    let mut s = value;
+    while s.len() >= 64 {
+        let (a, b, c, d) = (value_bad_16(s[..16].try_into().unwrap()), value_bad_16(s[16..32].try_into().unwrap()), value_bad_16(s[32..48].try_into().unwrap()), value_bad_16(s[48..64].try_into().unwrap()));
+        let mut bad = [0u8; 16];
+        for i in 0..16 { bad[i] = a[i] | b[i] | c[i] | d[i]; }
+        if u128::from_ne_bytes(bad) != 0 { return value_control_free_scalar(value); }
+        s = &s[64..];
+    }
+    if s.len() >= 32 {
+        if !value_bad_pair_ok(s[..16].try_into().unwrap(), s[16..32].try_into().unwrap()) { return value_control_free_scalar(value); }
+        s = &s[32..];
+    }
+    if s.len() >= 16 {
+        if u128::from_ne_bytes(value_bad_16(s[..16].try_into().unwrap())) != 0 { return value_control_free_scalar(value); }
+        s = &s[16..];
+    }
+    s.is_empty() || u128::from_ne_bytes(value_bad_16(value[len - 16..].try_into().unwrap())) == 0 || value_control_free_scalar(value)
+}
+#[inline(always)]
+fn value_control_free_in_buf(buf: &[u8], s: usize, vb: &[u8]) -> bool {
+    if vb.len() <= 16 {
+        if s + 16 <= buf.len() {
+            let (bad, mask, mut masked) = (value_bad_16(buf[s..s + 16].try_into().unwrap()), &LEN_MASK_16[vb.len()], [0u8; 16]);
+            for i in 0..16 { masked[i] = bad[i] & mask[i]; }
+            return u128::from_ne_bytes(masked) == 0 || value_control_free_scalar(vb);
+        }
+        return value_control_free_scalar(vb);
+    }
+    value_control_free_ge16(vb)
+}
+
+/// True when `value` contains no control bytes except TAB and no `0x7F` (16B SIMD fast path + scalar authority).
 #[inline]
 pub fn value_control_free(value: &[u8]) -> bool {
     let len = value.len();
@@ -988,22 +1041,7 @@ pub fn value_control_free(value: &[u8]) -> bool {
         for &b in value { bad |= b.wrapping_sub(0x20).saturating_sub(0x5e); }
         return bad == 0 || value_control_free_scalar(value);
     }
-    let (mut bad, mut s) = ([0u8; 16], value);
-    while s.len() >= 32 {
-        let (a, b): (&[u8; 16], &[u8; 16]) = (s[..16].try_into().unwrap(), s[16..32].try_into().unwrap());
-        for i in 0..16 { bad[i] |= a[i].wrapping_sub(0x20).saturating_sub(0x5e) | b[i].wrapping_sub(0x20).saturating_sub(0x5e); }
-        s = &s[32..];
-    }
-    if s.len() >= 16 {
-        let a: &[u8; 16] = s[..16].try_into().unwrap();
-        for i in 0..16 { bad[i] |= a[i].wrapping_sub(0x20).saturating_sub(0x5e); }
-        s = &s[16..];
-    }
-    if !s.is_empty() {
-        let tail: &[u8; 16] = value[len - 16..].try_into().unwrap();
-        for i in 0..16 { bad[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e); }
-    }
-    u128::from_ne_bytes(bad) == 0 || value_control_free_scalar(value)
+    value_control_free_ge16(value)
 }
 
 /// Pure header-name classifier: returns `(has_underscore, NameKind)`.
@@ -1333,7 +1371,12 @@ impl FramingState {
         let f = self.flags;
         if (f & FS_STRICT_CRLF) != 0 && !self.crlf_ok { return Err(SecureError::BareLineEnding); }
         if let Some(e) = self.error { return Err(e); }
-        if (f & FS_HOST_UNCHECKED) != 0 && !host_valid(span_bytes(buf, self.host_span)?) { return Err(SecureError::MalformedHost); }
+        if (f & FS_HOST_UNCHECKED) != 0 {
+            let hb = span_bytes(buf, self.host_span)?;
+            let len = hb.len();
+            let ok = len > 0 && len <= 255 && if hb[len - 1].is_ascii_digit() { host_valid_digit_end(hb) } else { host_fast_ok(hb) || host_valid_slow(hb) };
+            if !ok { return Err(SecureError::MalformedHost); }
+        }
         let (seen_cl, seen_te, seen_host, is_request) = ((f & FS_SEEN_CL) != 0, (f & FS_SEEN_TE) != 0, (f & FS_SEEN_HOST) != 0, (f & FS_RESPONSE) == 0);
         if seen_cl && seen_te { return Err(SecureError::ContentLengthAndTransferEncoding); }
         if is_request && version == 1 && !seen_host { return Err(SecureError::MissingHost); }
@@ -1482,13 +1525,7 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
             (h.value, &buf[voff..voff + vlen], has_us, name_kind)
         } else {
             let (vb, s) = trim_slice(&buf[voff..voff + vlen], voff);
-            let value_ok = if vb.len() <= 16 && s + 16 <= buf.len() {
-                let (chunk, mask): (&[u8; 16], &[u8; 16]) = (buf[s..s + 16].try_into().unwrap(), &LEN_MASK_16[vb.len()]);
-                let mut bad = [0u8; 16];
-                for i in 0..16 { bad[i] = chunk[i].wrapping_sub(0x20).saturating_sub(0x5e) & mask[i]; }
-                u128::from_ne_bytes(bad) == 0 || value_control_free_scalar(vb)
-            } else { value_control_free(vb) };
-            if !value_ok { return Err(framing.deferred_host_or(buf, SecureError::MalformedHeaderValue)); }
+            if !value_control_free_in_buf(buf, s, vb) { return Err(framing.deferred_host_or(buf, SecureError::MalformedHeaderValue)); }
             let (has_us, name_kind) = match classify_name_core::<true>(buf, noff, nlen) {
                 Ok(pair) => pair,
                 Err(e) => return Err(framing.deferred_host_or(buf, e)),
@@ -1727,7 +1764,7 @@ mod tests {
             assert_eq!(host_valid(&h), ref_host_valid(&h));
             for pos in 0..len { let mut hs = vec![b'a'; len]; hs[pos] = b'/'; assert!(!host_valid(&hs) && !ref_host_valid(&hs)); }
         }
-        for boundary in [7usize, 15, 23, 31] {
+        for boundary in [7usize, 15, 23, 31, 47, 59] {
             let mut h = vec![b'a'; boundary + 4];
             h[boundary] = b'.'; h[boundary + 1] = b'.';
             assert!(!host_valid(&h) && !ref_host_valid(&h));
@@ -1737,18 +1774,15 @@ mod tests {
             h.extend_from_slice(b":443");
             assert!(!host_valid(&h) && !ref_host_valid(&h));
         }
-        for len in [7usize, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 63, 64] {
+        for len in [7usize, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 47, 48, 63, 64] {
             let hp = [vec![b'a'; len].as_slice(), b":443"].concat();
             assert_eq!(host_valid(&hp), ref_host_valid(&hp));
-            if matches!(len, 8 | 16 | 24) {
+            if matches!(len, 8 | 16 | 24 | 32 | 63) {
                 for pos in 0..len { let mut hs = hp.clone(); hs[pos] = b'/'; assert!(!host_valid(&hs) && !ref_host_valid(&hs)); }
             }
         }
         for b in [0x80u8, 0xae, 0xaf, 0xb0, 0xfe, 0xff] {
-            for lane in 0..8 {
-                let mut w = *b"abcdefgh"; w[lane] = b;
-                assert_ne!(swar_plain_host_word_branchless(u64::from_le_bytes(w)).0, 0);
-            }
+            for lane in 0..16 { let mut w = *b"abcdefghijklmnop"; w[lane] = b; assert_ne!(host_bad_16(&w), [0u8; 16]); }
         }
     }
 
@@ -2029,18 +2063,22 @@ mod tests {
             }
         }
         let relaxed = cfg().with_strict_crlf(false);
-        let cases = [(b'A', true), (b' ', true), (b'~', true), (b'\t', true), (0x80, true), (0xff, true), (0x00, false), (0x01, false), (0x0a, false), (0x0d, false), (0x1f, false), (0x7f, false)];
-        for len in [0usize, 1, 7, 8, 15, 16, 17] {
+        for len in 0..=65usize {
+            let pos_list: &[usize] = if len == 0 { &[] } else if len <= 17 || matches!(len, 31 | 32 | 33 | 48 | 64 | 65) { &[0, len / 2, len - 1] } else { &[0, len - 1] };
             for trailing in [b"\x00\x7f\x01\r\n\r\n                ".as_slice(), b""] {
-                let buf = [b"X-Val: ".as_slice(), &vec![b'a'; len], trailing].concat();
-                let hs = [hdr(0, 5, 7, len as u32)];
-                assert!(validate_response_headers(&buf, &hs, &relaxed, 1, Some(200)).is_ok());
-                if len == 0 { continue; }
-                for &(byte, ok) in &cases {
-                    for pos in [0, len / 2, len - 1] {
-                        let mut b2 = buf.clone(); b2[7 + pos] = byte;
-                        let r = validate_response_headers(&b2, &hs, &relaxed, 1, Some(200));
-                        assert_eq!(r.is_ok(), ok); if !ok { assert_eq!(r.unwrap_err(), SecureError::MalformedHeaderValue); }
+                let resp_buf = [b"X-Val: ".as_slice(), &vec![b'a'; len], trailing].concat();
+                let req_buf = [b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Val: ".as_slice(), &vec![b'a'; len], trailing].concat();
+                let (resp_hs, req_hs) = ([hdr(0, 5, 7, len as u32)], [hdr(16, 4, 22, 5), hdr(29, 5, 36, len as u32)]);
+                assert!(validate_response_headers(&resp_buf, &resp_hs, &relaxed, 1, Some(200)).is_ok());
+                assert!(validate_request_headers_strict(&req_buf, &req_hs, &relaxed, Some(sp(4, 1)), 1, Some(sp(0, 3))).is_ok());
+                for &pos in pos_list {
+                    for b in 0u8..=255 {
+                        let exp_ok = (b == 9 || b > 31) && b != 127;
+                        let (mut rb, mut qb) = (resp_buf.clone(), req_buf.clone());
+                        rb[7 + pos] = b; qb[36 + pos] = b;
+                        let (rr, qr) = (validate_response_headers(&rb, &resp_hs, &relaxed, 1, Some(200)), validate_request_headers_strict(&qb, &req_hs, &relaxed, Some(sp(4, 1)), 1, Some(sp(0, 3))));
+                        assert_eq!((rr.is_ok(), qr.is_ok()), (exp_ok, exp_ok));
+                        if !exp_ok { assert_eq!((rr.unwrap_err(), qr.unwrap_err()), (SecureError::MalformedHeaderValue, SecureError::MalformedHeaderValue)); }
                     }
                 }
             }
