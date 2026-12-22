@@ -5,6 +5,11 @@ edition = "2021"
 
 [dependencies]
 httparse = "1.10.1"
+ntex-httparse = "=2.2.0"
+http = "1.6.0"
+headers = "0.4.2"
+http-range-header = "1.1.0"
 marbhttp-header = { path = "../marbhttp-header" }
+marbhttp-header-secure = { path = "../marbhttp-header-secure" }
 marbhttp-body = { path = "../marbhttp-body" }
 marbhttp-body-secure = { path = "../marbhttp-body-secure" }
