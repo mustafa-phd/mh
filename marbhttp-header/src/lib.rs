@@ -17,11 +17,11 @@
 //! line changes. The fast path fuses delimiter search and
 //! validation into one AVX2 pass per segment (one memory load
 //! per 32-byte block), instead of separate name-scan, value-scan
-//! and trim-scan passes. Non-default `ParserConfig` options
-//! (spaces after a name, obsolete folding, ignoring invalid lines,
-//! multiple-space delimiters, space before the first header) use a
-//! scalar slow path with exactly the strict semantics, so
-//! correctness never depends on the fast path.
+//! and trim-scan passes. Header-body `ParserConfig` options
+//! (spaces after a name, obsolete folding, ignoring invalid lines)
+//! use a scalar slow path with exact strict semantics, while
+//! start-line multiple-space delimiters and space before the first
+//! header stay on the SIMD/SWAR header fast path.
 use core::fmt;
 use core::mem::MaybeUninit;
 use core::result;
@@ -349,7 +349,14 @@ impl fmt::Debug for Header<'_> {
 pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
 /// Parse a buffer of bytes as headers.
 pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
-    let res = headers::parse_headers_simd(src, 0, dst.as_mut_ptr(), dst.len(), simd::runtime::feature_bits());
+    let res = headers::parse_headers_with_cfg(
+        src,
+        0,
+        dst.as_mut_ptr(),
+        dst.len(),
+        scan::Cfg::default(),
+        simd::runtime::feature_bits(),
+    );
     match res {
         Ok(Status::Complete((pos, count))) => Ok(Status::Complete((pos, &dst[..count]))),
         Ok(Status::Partial) => Ok(Status::Partial),
@@ -1964,5 +1971,213 @@ mod tests {
         let mut hs = [EMPTY_HEADER; 4];
         let mut resp = Response::new(&mut hs);
         assert_eq!(resp.parse(long_bad), Err(Error::Status));
+
+        // Common non-200 status lines (404, 301, 500)
+        for &(line, code, reason) in &[
+            (&b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..], 404u16, "Not Found"),
+            (&b"HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\n\r\n"[..], 301u16, "Moved Permanently"),
+            (&b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"[..], 500u16, "Internal Server Error"),
+        ] {
+            let mut hs = [EMPTY_HEADER; 4];
+            let mut resp = Response::new(&mut hs);
+            assert_eq!(resp.parse(line), Ok(Status::Complete(line.len())));
+            assert_eq!(resp.version, Some(1));
+            assert_eq!(resp.code, Some(code));
+            assert_eq!(resp.reason, Some(reason));
+            assert_eq!(resp.headers.len(), 1);
+        }
+
+        // Empty reason phrases (with space, without space, LF-only)
+        for &buf in &[
+            &b"HTTP/1.1 204 \r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 204\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 204\nContent-Length: 0\n\n"[..],
+            &b"HTTP/1.1 204 \nContent-Length: 0\n\n"[..],
+        ] {
+            let mut hs = [EMPTY_HEADER; 4];
+            let mut resp = Response::new(&mut hs);
+            assert_eq!(resp.parse(buf), Ok(Status::Complete(buf.len())));
+            assert_eq!(resp.code, Some(204));
+            assert_eq!(resp.reason, Some(""));
+            assert_eq!(resp.headers.len(), 1);
+        }
+
+        // HTAB inside reason phrase (short and across 8B/64B boundaries)
+        for reason_bytes in [
+            b"Not\tFound".to_vec(),
+            b"1234567\t890".to_vec(),
+            [vec![b'A'; 63], vec![b'\t'], vec![b'B'; 72]].concat(),
+        ] {
+            let mut buf = b"HTTP/1.1 404 ".to_vec();
+            buf.extend_from_slice(&reason_bytes);
+            buf.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+            let mut hs = [EMPTY_HEADER; 4];
+            let mut resp = Response::new(&mut hs);
+            assert_eq!(resp.parse(&buf), Ok(Status::Complete(buf.len())));
+            assert_eq!(resp.reason, Some(core::str::from_utf8(&reason_bytes).unwrap()));
+        }
+
+        // obs-text (>= 0x80) across 8B and 64B boundaries (SWAR prefix, AVX2 tail, scalar tail)
+        for &(total_len, obs_pos) in &[
+            (1usize, 0usize),
+            (8, 0),
+            (8, 7),
+            (9, 8),
+            (64, 63),
+            (65, 64),
+            (140, 5),
+            (140, 64),
+            (140, 100),
+            (140, 139),
+        ] {
+            let mut buf = b"HTTP/1.1 200 ".to_vec();
+            let mut reason_bytes = vec![b'r'; total_len];
+            reason_bytes[obs_pos] = 0x80;
+            buf.extend_from_slice(&reason_bytes);
+            buf.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+            let mut hs = [EMPTY_HEADER; 4];
+            let mut resp = Response::new(&mut hs);
+            assert_eq!(resp.parse(&buf), Ok(Status::Complete(buf.len())));
+            assert_eq!(resp.reason, Some(""));
+        }
+
+        // Lone CR (followed by non-LF -> Error::Status; truncated at CR -> Partial)
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp.parse(b"HTTP/1.1 404 Not Found\rX\r\n\r\n"), Err(Error::Status));
+
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp.parse(b"HTTP/1.1 404 Not Found\r"), Ok(Status::Partial));
+
+        // Invalid control bytes and DEL across SWAR/AVX2/tail positions -> Error::Status
+        for &bad_byte in &[0x00u8, 0x08, 0x0b, 0x1f, 0x7f] {
+            for &(total_len, bad_pos) in &[(4usize, 2usize), (10, 7), (10, 9), (140, 63), (140, 100), (140, 139)] {
+                let mut buf = b"HTTP/1.1 500 ".to_vec();
+                let mut reason_bytes = vec![b'x'; total_len];
+                reason_bytes[bad_pos] = bad_byte;
+                buf.extend_from_slice(&reason_bytes);
+                buf.extend_from_slice(b"\r\n\r\n");
+                let mut hs = [EMPTY_HEADER; 4];
+                let mut resp = Response::new(&mut hs);
+                assert_eq!(
+                    resp.parse(&buf),
+                    Err(Error::Status),
+                    "expected Error::Status for byte=0x{:02x} len={} pos={}",
+                    bad_byte,
+                    total_len,
+                    bad_pos
+                );
+            }
+        }
+
+        // Truncated mid-reason -> Status::Partial
+        for &trunc in &[
+            &b"HTTP/1.1 404 "[..],
+            &b"HTTP/1.1 404 Not"[..],
+            &b"HTTP/1.1 500 Internal Server Error"[..],
+        ] {
+            let mut hs = [EMPTY_HEADER; 4];
+            let mut resp = Response::new(&mut hs);
+            assert_eq!(resp.parse(trunc), Ok(Status::Partial));
+        }
+
+        // Direct scan_value SWAR (feat=0) vs runtime AVX2 parity
+        let feat_rt = crate::simd::runtime::feature_bits();
+        for len in [0usize, 1, 7, 8, 9, 31, 32, 63, 64, 65, 128, 150] {
+            let mut buf = b"HTTP/1.1 200 ".to_vec();
+            buf.resize(buf.len() + len, b'a');
+            buf.extend_from_slice(b"\r\n");
+            let check = |b: &[u8]| {
+                let (s0, h0) = crate::scan::scan_value(b, 13, 0, true);
+                let (s1, h1) = crate::scan::scan_value(b, 13, feat_rt, true);
+                assert_eq!(h0, h1, "high mismatch on {:?}", b);
+                match (s0, s1) {
+                    (crate::scan::ValueScan::Eol(p0, c0), crate::scan::ValueScan::Eol(p1, c1)) => {
+                        assert_eq!((p0, c0), (p1, c1));
+                    }
+                    (crate::scan::ValueScan::Invalid(()), crate::scan::ValueScan::Invalid(())) => {}
+                    (crate::scan::ValueScan::Eof, crate::scan::ValueScan::Eof) => {}
+                    _ => panic!("scan_value variant mismatch on {:?}", b),
+                }
+            };
+            check(&buf);
+            if len > 0 {
+                let mut obs = buf.clone();
+                obs[13 + len - 1] = 0x80;
+                check(&obs);
+                let mut del = buf.clone();
+                del[13 + len / 2] = 0x7f;
+                check(&del);
+            }
+            check(&buf[..13 + len]);
+        }
+    }
+
+    #[test]
+    fn test_parser_config_decoupled_simd_parity() {
+        // multi_req stays on header SIMD path and matches strict semantics
+        let mut req_cfg = crate::ParserConfig::default();
+        req_cfg.allow_multiple_spaces_in_request_line_delimiters(true);
+        let req_buf = b"GET   /multi-space   HTTP/1.1\r\nHost: example.com\r\nUser-Agent: marbhttp/1.0\r\nAccept: */*\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 8];
+        let mut req = Request::new(&mut hs);
+        assert_eq!(req_cfg.parse_request(&mut req, req_buf), Ok(Status::Complete(req_buf.len())));
+        assert_eq!(req.method, Some("GET"));
+        assert_eq!(req.path, Some("/multi-space"));
+        assert_eq!(req.version, Some(1));
+        assert_eq!(req.headers.len(), 3);
+        assert_eq!(req.headers[0].name, "Host");
+        assert_eq!(req.headers[0].value, b"example.com");
+
+        // multi_resp stays on header SIMD path and matches strict semantics
+        let mut resp_cfg = crate::ParserConfig::default();
+        resp_cfg.allow_multiple_spaces_in_response_status_delimiters(true);
+        let resp_buf = b"HTTP/1.1   404   Not Found\r\nServer: marb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 8];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(resp_cfg.parse_response(&mut resp, resp_buf), Ok(Status::Complete(resp_buf.len())));
+        assert_eq!(resp.version, Some(1));
+        assert_eq!(resp.code, Some(404));
+        assert_eq!(resp.reason, Some("Not Found"));
+        assert_eq!(resp.headers.len(), 3);
+
+        // space_before_first stays on header SIMD path: leading SP/HTAB before header 0 allowed,
+        // empty headers after spaces allowed, spaces-only is Partial, leading space on header 2 rejected.
+        let mut sbf_cfg = crate::ParserConfig::default();
+        sbf_cfg.allow_space_before_first_header_name(true);
+
+        let req_sbf = b"GET / HTTP/1.1\r\n \t Host: example.com\r\nAccept: */*\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 8];
+        let mut req = Request::new(&mut hs);
+        assert_eq!(sbf_cfg.parse_request(&mut req, req_sbf), Ok(Status::Complete(req_sbf.len())));
+        assert_eq!(req.headers.len(), 2);
+        assert_eq!(req.headers[0].name, "Host");
+
+        let resp_sbf = b"HTTP/1.1 200 OK\r\n  Content-Length: 0\r\nServer: marb\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 8];
+        let mut resp = Response::new(&mut hs);
+        assert_eq!(sbf_cfg.parse_response(&mut resp, resp_sbf), Ok(Status::Complete(resp_sbf.len())));
+        assert_eq!(resp.headers.len(), 2);
+        assert_eq!(resp.headers[0].name, "Content-Length");
+
+        let req_empty_after_ws = b"GET / HTTP/1.1\r\n \t \r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs);
+        assert_eq!(
+            sbf_cfg.parse_request(&mut req, req_empty_after_ws),
+            Ok(Status::Complete(req_empty_after_ws.len()))
+        );
+        assert_eq!(req.headers.len(), 0);
+
+        let req_ws_only = b"GET / HTTP/1.1\r\n     \t  ";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs);
+        assert_eq!(sbf_cfg.parse_request(&mut req, req_ws_only), Ok(Status::Partial));
+
+        let req_bad_second = b"GET / HTTP/1.1\r\n Host: example.com\r\n Second: bad\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs);
+        assert_eq!(sbf_cfg.parse_request(&mut req, req_bad_second), Err(Error::HeaderName));
     }
 }

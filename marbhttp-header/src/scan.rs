@@ -9,7 +9,10 @@ pub struct Cfg {
     pub multi_resp: bool,
 }
 impl Cfg {
-    pub fn is_simd(&self) -> bool { !self.spaces_after_name && !self.folding && !self.space_before_first && !self.ignore && !self.multi_req && !self.multi_resp }
+    #[inline(always)]
+    pub fn is_header_simd(&self) -> bool {
+        !self.spaces_after_name && !self.folding && !self.ignore
+    }
 }
 pub enum ValueScan { Eol(usize, bool), Invalid(()), Eof }
 pub enum SpaceScan { Space(usize, bool), Invalid(()), Eof }
@@ -133,20 +136,60 @@ unsafe fn scan_method_avx2(buf: &[u8], start: usize) -> MethodScan {
 #[inline(always)]
 pub fn scan_value(buf: &[u8], start: usize, feat: u8, want_high: bool) -> (ValueScan, bool) {
     let total = buf.len();
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if (feat & crate::simd::runtime::FEAT_AVX2) != 0 && total >= 32 {
-            return unsafe { scan_value_avx2(buf, start, want_high) };
-        }
-    }
-    let _ = feat;
+    let ptr = buf.as_ptr();
     let mut p = start;
     let mut high = false;
+    // Inline SWAR 8-byte prefix scan so short/medium reason phrases avoid entering
+    // non-inlined scan_value_avx2 while tracking obs-text (>= 0x80) and HTAB.
+    let swar_limit = start.saturating_add(64);
+    while p + 8 <= total {
+        // SAFETY: p + 8 <= total.
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
+        let stop = ((chunk.wrapping_sub(0x2020_2020_2020_2020) & !chunk)
+            | chunk
+            | chunk.wrapping_add(0x0101_0101_0101_0101))
+            & 0x8080_8080_8080_8080;
+        if stop == 0 {
+            p += 8;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if p >= swar_limit && (feat & crate::simd::runtime::FEAT_AVX2) != 0 && total - p >= 64 {
+                let (scan, h) = unsafe { scan_value_avx2(buf, p, want_high && !high) };
+                return (scan, high || h);
+            }
+            continue;
+        }
+        let at = p + (stop.trailing_zeros() as usize) / 8;
+        // SAFETY: at < p + 8 <= total.
+        let b = unsafe { *ptr.add(at) };
+        if b == b'\r' || b == b'\n' {
+            return (ValueScan::Eol(at, b == b'\r'), high);
+        }
+        if b == b'\t' {
+            p = at + 1;
+            continue;
+        }
+        if b >= 0x80 {
+            if want_high {
+                high = true;
+            }
+            p = at + 1;
+            continue;
+        }
+        return (ValueScan::Invalid(()), high);
+    }
+    let _ = (feat, swar_limit);
     while p < total {
-        let b = buf[p];
-        if b == b'\r' || b == b'\n' { return (ValueScan::Eol(p, b == b'\r'), high); }
-        if !is_header_value_token(b) { return (ValueScan::Invalid(()), high); }
-        if want_high && b >= 0x80 { high = true; }
+        // SAFETY: p < total.
+        let b = unsafe { *ptr.add(p) };
+        if b == b'\r' || b == b'\n' {
+            return (ValueScan::Eol(p, b == b'\r'), high);
+        }
+        if !is_header_value_token(b) {
+            return (ValueScan::Invalid(()), high);
+        }
+        if want_high && b >= 0x80 {
+            high = true;
+        }
         p += 1;
     }
     (ValueScan::Eof, high)
