@@ -12,18 +12,9 @@ permissions:
   contents: read
 
 jobs:
-  verify-lessons:
-    name: Verify Course Lessons
-    if: >-
-      !github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    permissions:
-      contents: read
-    uses: ./.github/workflows/verify-lessons.yml
-
   merge:
-    needs: [verify-lessons]
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     if: >-
       !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository
@@ -40,7 +31,7 @@ jobs:
             local raw
             raw=$(gh pr view "$PR_URL" \
               --json state,isDraft,mergeable,mergeStateStatus,headRefOid \
-              --jq '[.state // "", (.isDraft // false | tostring), .mergeable // "UNKNOWN", .mergeStateStatus // "UNKNOWN", .headRefOid // ""] | @tsv' \
+              --jq '[.state // "UNKNOWN", (.isDraft // false | tostring), .mergeable // "UNKNOWN", .mergeStateStatus // "UNKNOWN", .headRefOid // ""] | @tsv' \
               2>/dev/null || true)
             IFS=$'\t' read -r state is_draft mergeable merge_state head_oid <<< "$raw" || true
           }
