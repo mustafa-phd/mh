@@ -697,13 +697,15 @@ where
 #[cold]
 #[inline(never)]
 fn finish_buffered_trailers_with_slice<'a>(buf: &'a [u8], pos: usize, total: u64, config: &BodyConfig) -> Result<DecodedChunked<'a>, BodyError> {
-    match scan_trailer_block(buf, pos, 0, config.strict_crlf, |p, next_count| match trailer_step(buf, p, config)? {
-        Some(step) => {
-            if next_count > config.max_trailers { return Err(BodyError::MalformedTrailer); }
-            if overhead_exceeded(step.after as u64, total) { return Err(BodyError::OverheadTooLarge); }
-            Ok(Some(step.after))
+    match scan_trailer_block(buf, pos, 0, config.strict_crlf, |p, next_count| {
+        if next_count > config.max_trailers { return Err(BodyError::MalformedTrailer); }
+        match trailer_step(buf, p, config)? {
+            Some(step) => {
+                if overhead_exceeded(step.after as u64, total) { return Err(BodyError::OverheadTooLarge); }
+                Ok(Some(step.after))
+            }
+            None => Ok(None),
         }
-        None => Ok(None),
     })? {
         TrailerBlockOutcome::Done { trailers_end, consumed } => {
             if overhead_exceeded(consumed as u64, total) { return Err(BodyError::OverheadTooLarge); }
@@ -791,7 +793,12 @@ where
         on_data(data);
         match consume_crlf(after_data, strict_crlf) {
             Ok(next) => rem = next,
-            Err(CrlfError::Incomplete) => return Err(E::from(BodyError::Incomplete)),
+            Err(CrlfError::Incomplete) => {
+                if CHECK_OVERHEAD && overhead_exceeded(buf.len() as u64, max_body - rem_max_body) {
+                    return Err(E::from(BodyError::OverheadTooLarge));
+                }
+                return Err(E::from(BodyError::Incomplete));
+            }
             Err(CrlfError::Invalid) => return Err(E::from(BodyError::MissingChunkTerminator)),
         }
     }
@@ -1111,6 +1118,10 @@ impl ChunkedPullCore {
             Ok(rest) => rest,
             Err(CrlfError::Incomplete) => {
                 self.advance = 0;
+                let seen = self.read.saturating_add(buf.len() as u64);
+                if seen >= 102_400 && overhead_exceeded_slow(seen, self.total) {
+                    return Err(BodyError::OverheadTooLarge);
+                }
                 return Err(BodyError::Incomplete);
             }
             Err(CrlfError::Invalid) => return Err(BodyError::MissingChunkTerminator),
@@ -1393,11 +1404,9 @@ impl ChunkedDecoder {
     fn decode_trailers_slow<'a>(core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<&'a [u8], BodyError> {
         let config = core.config;
         match scan_trailer_block(buf, tstart + core.trailer_cursor, core.trailer_count, config.strict_crlf, |p, next_count| {
+            if next_count > config.max_trailers { return Err(BodyError::MalformedTrailer); }
             match trailer_step(buf, p, &config)? {
-                Some(step) => {
-                    if next_count > config.max_trailers { return Err(BodyError::MalformedTrailer); }
-                    Ok(Some(step.after))
-                }
+                Some(step) => Ok(Some(step.after)),
                 None => Ok(None),
             }
         })? {
@@ -2063,17 +2072,51 @@ mod tests {
     }
     #[test]
     fn nonstrict_crlf_trailers_accepted() {
-        let c = BodyConfig::new().with_strict_crlf(false);
-        let input = b"5\r\nhello\r\n0\r\nX-T: v\r\n\r\n";
+        let nonstrict = BodyConfig::new().with_strict_crlf(false);
+        let strict = BodyConfig::default();
+
+        // Bare-LF trailers and bare-LF final blank line accepted in non-strict mode.
+        let lf_all = b"5\nhello\n0\nX-T: v\nX-U: w\n\n";
         let mut frames = Vec::new();
-        assert_eq!(decode_chunked_with(input, &c, |s| frames.push(s.to_vec())).unwrap(), input.len());
+        assert_eq!(decode_chunked_with(lf_all, &nonstrict, |s| frames.push(s.to_vec())).unwrap(), lf_all.len());
         assert_eq!(frames, vec![b"hello".to_vec()]);
-        let (pframes, pos, _) = drive_chunked(input, c, usize::MAX).unwrap();
-        assert_eq!(pos, input.len());
-        assert_eq!(pframes, frames);
+        let decoded = decode_chunked_with_trailers(lf_all, &nonstrict, |_| {}).unwrap();
+        assert_eq!(decoded.consumed, lf_all.len());
+        assert_eq!(decoded.trailers, b"X-T: v\nX-U: w\n");
+        let parsed: Vec<_> = TrailerIter::new(decoded.trailers, nonstrict).map(Result::unwrap).collect();
+        assert_eq!(parsed, vec![
+            Trailer { name: b"X-T", value: b"v" },
+            Trailer { name: b"X-U", value: b"w" },
+        ]);
+        let (pframes, pos, ptrailers) = drive_chunked(lf_all, nonstrict, 1).unwrap();
+        assert_eq!(pos, lf_all.len());
+        assert_eq!(pframes.concat(), b"hello");
+        assert_eq!(ptrailers, b"X-T: v\nX-U: w\n");
+        let mut ip_buf = lf_all.to_vec();
+        let ip = decode_chunked_in_place(&mut ip_buf, &nonstrict).unwrap();
+        assert_eq!(ip.body(&ip_buf), b"hello");
+        assert_eq!(ip.trailers(&ip_buf), b"X-T: v\nX-U: w\n");
         let mut seen = Vec::new();
-        for_each_trailer_line(b"X-T: v\r\n", &c, |no, nl, vo, vl| seen.push((no, nl, vo, vl))).unwrap();
-        assert_eq!(seen, vec![(0, 3, 4, 2)]);
+        for_each_trailer_line(b"X-T: v\nX-U: w\n", &nonstrict, |no, nl, vo, vl| seen.push((no, nl, vo, vl))).unwrap();
+        assert_eq!(seen, vec![(0, 3, 4, 2), (7, 3, 11, 2)]);
+
+        // Mixed CRLF chunks with bare-LF trailer line or bare-LF final terminator:
+        // accepted in non-strict mode, rejected in strict mode (CWE-444 / CWE-113).
+        for mixed in [
+            b"5\r\nhello\r\n0\r\nX-T: v\n\r\n".as_slice(),
+            b"5\r\nhello\r\n0\r\nX-T: v\r\n\n".as_slice(),
+            b"5\r\nhello\r\n0\r\nX-T: v\n\n".as_slice(),
+        ] {
+            assert_eq!(decode_chunked_with(mixed, &nonstrict, |_| {}).unwrap(), mixed.len());
+            assert_eq!(decode_chunked_with(mixed, &strict, |_| {}).unwrap_err(), BodyError::MalformedTrailer);
+            assert_eq!(decode_chunked_with_trailers(mixed, &strict, |_| {}).unwrap_err(), BodyError::MalformedTrailer);
+            assert_eq!(drive_chunked(mixed, strict, usize::MAX).unwrap_err(), BodyError::MalformedTrailer);
+            assert_eq!(drive_chunked(mixed, strict, 1).unwrap_err(), BodyError::MalformedTrailer);
+            let mut m = mixed.to_vec();
+            assert_eq!(decode_chunked_in_place(&mut m, &strict).unwrap_err(), BodyError::MalformedTrailer);
+        }
+        assert_eq!(for_each_trailer_line(b"X-T: v\n", &strict, |_, _, _, _| {}).unwrap_err(), BodyError::MalformedTrailer);
+        assert_eq!(TrailerIter::new(b"X-T: v\n", strict).next().unwrap().unwrap_err(), BodyError::MalformedTrailer);
     }
     fn lcg(state: &mut u64) -> u64 { *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *state >> 33 }
     fn gen_chunked(state: &mut u64, trailers: bool) -> Vec<u8> {
@@ -3260,5 +3303,311 @@ mod tests {
         assert_eq!(&good[..4], b"test");
         assert_eq!(&good[12..20], b"X-T: v\r\n");
         assert_eq!(ip.finish_eof(), Ok(()));
+    }
+
+    #[test]
+    fn partial_trailer_overhead_dos_all_paths() {
+        let c = cfg();
+        // 1. Overhead prefix (~102,000B) + "0\r\n" + single UNTERMINATED partial trailer
+        //    pushing total seen >= 102,400B (trailer_cursor stays 0).
+        let mut partial_single = abusive_chunks_prefix(99);
+        partial_single.extend_from_slice(b"0\r\nX-Partial: ");
+        partial_single.extend_from_slice(&[b'p'; 600]);
+        assert!(partial_single.len() >= 102_400);
+
+        // 2. Complete trailer lines (~102,000B) + UNTERMINATED partial trailer line.
+        let mut partial_multi = b"0\r\n".to_vec();
+        for _ in 0..17 {
+            partial_multi.extend_from_slice(b"X-Pad: ");
+            partial_multi.extend_from_slice(&[b'v'; 6000]);
+            partial_multi.extend_from_slice(b"\r\n");
+        }
+        partial_multi.extend_from_slice(b"X-Tail: ");
+        partial_multi.extend_from_slice(&[b't'; 400]);
+        assert!(partial_multi.len() >= 102_400);
+
+        // 3. Complete trailer lines >= 102,400B with NO final blank CRLF.
+        let mut no_blank = b"0\r\n".to_vec();
+        for _ in 0..18 {
+            no_blank.extend_from_slice(b"X-Pad: ");
+            no_blank.extend_from_slice(&[b'v'; 6000]);
+            no_blank.extend_from_slice(b"\r\n");
+        }
+        assert!(no_blank.len() >= 102_400);
+
+        for case in [&partial_single, &partial_multi, &no_blank] {
+            assert_eq!(decode_chunked_with(case, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+            assert_eq!(decode_chunked_with_trailers(case, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+            let mut pull = ChunkedDecoder::new(c);
+            let mut cursor = 0usize;
+            let err = loop {
+                match pull.step(&case[cursor..]) {
+                    Ok(Step::Data { consumed, .. }) | Ok(Step::Incomplete { consumed }) => {
+                        assert!(consumed > 0, "must make progress before OverheadTooLarge");
+                        cursor += consumed;
+                    }
+                    Ok(Step::End { .. }) => panic!("unexpected End on partial oversized trailers"),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(err, BodyError::OverheadTooLarge);
+            assert!(!pull.is_done());
+
+            let mut ip_buf = case.clone();
+            let mut ip = InPlaceChunkedDecoder::new(c);
+            assert_eq!(ip.step(&mut ip_buf).unwrap_err(), BodyError::OverheadTooLarge);
+            assert!(!ip.is_done());
+
+            let mut ip_one = case.clone();
+            assert_eq!(decode_chunked_in_place(&mut ip_one, &c).unwrap_err(), BodyError::OverheadTooLarge);
+
+            let mut unified = BodyDecoder::new(Framing::Chunked, c).unwrap();
+            let mut ucursor = 0usize;
+            let uerr = loop {
+                match unified.step(&case[ucursor..]) {
+                    Ok(Step::Data { consumed, .. }) | Ok(Step::Incomplete { consumed }) => ucursor += consumed,
+                    Ok(Step::End { .. }) => panic!("unexpected End on unified partial oversized trailers"),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(uerr, BodyError::OverheadTooLarge);
+            assert!(!unified.is_done());
+        }
+
+        // Unterminated (max_trailers + 1)-th trailer line fails immediately with MalformedTrailer.
+        let lim = BodyConfig::new().with_max_trailers(2);
+        let over_count = b"0\r\nX-1: a\r\nX-2: b\r\nX-3: partial";
+        assert_eq!(decode_chunked_with(over_count, &lim, |_| {}).unwrap_err(), BodyError::MalformedTrailer);
+        assert_eq!(drive_chunked(over_count, lim, usize::MAX).unwrap_err(), BodyError::MalformedTrailer);
+        let mut ov_ip = over_count.to_vec();
+        assert_eq!(decode_chunked_in_place(&mut ov_ip, &lim).unwrap_err(), BodyError::MalformedTrailer);
+    }
+
+    #[test]
+    fn chunk_extensions_valid_and_boundary() {
+        let c = cfg();
+        let valid_cases: &[(&[u8], &[u8])] = &[
+            (b"5;ext\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"5;ext=val\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"5;ext=\"a;b\"\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"5;a=1;b=2;flag\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"5 ;ext=1\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"5\t;ext=\tval\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"3;e1=v1\r\nabc\r\n0;final=yes\r\n\r\n", b"abc"),
+        ];
+        for (wire, expected) in valid_cases {
+            let mut eager_out = Vec::new();
+            assert_eq!(decode_chunked_with(wire, &c, |s| eager_out.extend_from_slice(s)).unwrap(), wire.len());
+            assert_eq!(eager_out, *expected);
+            let (pf, n, _) = drive_chunked(wire, c, 3).unwrap();
+            assert_eq!(n, wire.len());
+            assert_eq!(pf.concat(), *expected);
+            let mut ip = wire.to_vec();
+            let d = decode_chunked_in_place(&mut ip, &c).unwrap();
+            assert_eq!(d.body(&ip), *expected);
+            assert_eq!(d.consumed, wire.len());
+        }
+
+        // Exact max_extension boundary passes; max_extension + 1 fails (complete and unterminated).
+        let bound = BodyConfig::new().with_max_extension(8);
+        assert_eq!(decode_chunked_with(b"1;12345678\r\nx\r\n0\r\n\r\n", &bound, |_| {}).unwrap(), 20);
+        assert_eq!(decode_chunked_with(b"1;123456789\r\nx\r\n0\r\n\r\n", &bound, |_| {}).unwrap_err(), BodyError::MalformedChunkExtension);
+        assert_eq!(decode_chunked_with(b"1;123456789", &bound, |_| {}).unwrap_err(), BodyError::MalformedChunkExtension);
+        assert_eq!(drive_chunked(b"1;123456789", bound, 2).unwrap_err(), BodyError::MalformedChunkExtension);
+        // Control chars and DEL inside extension are rejected.
+        for bad_ext in [
+            b"1;a\x00b\r\nx\r\n0\r\n\r\n".as_slice(),
+            b"1;a\x01b\r\nx\r\n0\r\n\r\n".as_slice(),
+            b"1;a\x1fb\r\nx\r\n0\r\n\r\n".as_slice(),
+            b"1;a\x7fb\r\nx\r\n0\r\n\r\n".as_slice(),
+        ] {
+            assert_eq!(decode_chunked_with(bad_ext, &c, |_| {}).unwrap_err(), BodyError::MalformedChunkExtension);
+            assert_eq!(drive_chunked(bad_ext, c, usize::MAX).unwrap_err(), BodyError::MalformedChunkExtension);
+            let mut ip = bad_ext.to_vec();
+            assert_eq!(decode_chunked_in_place(&mut ip, &c).unwrap_err(), BodyError::MalformedChunkExtension);
+        }
+    }
+
+    #[test]
+    fn streaming_5_to_8_digit_chunk_sizes() {
+        let c = BodyConfig::new().with_max_body(4 * 1024 * 1024);
+        let cases: &[(&[u8], usize, usize)] = &[
+            (b"10000", 0x10000, 4096),
+            (b"40000", 0x40000, 16384),
+            (b"100000", 0x100000, 65536),
+            (b"0010000", 0x10000, 7919),
+            (b"00010000", 0x10000, 13107),
+        ];
+        for &(hex, sz, read_win) in cases {
+            let mut wire = Vec::with_capacity(hex.len() + sz + 16);
+            wire.extend_from_slice(hex);
+            wire.extend_from_slice(b"\r\n");
+            let payload: Vec<u8> = (0..sz).map(|i| (i & 0xFF) as u8).collect();
+            wire.extend_from_slice(&payload);
+            wire.extend_from_slice(b"\r\n0\r\nX-Sz: ok\r\n\r\n");
+
+            let mut eager_out = Vec::with_capacity(sz);
+            let dec = decode_chunked_with_trailers(&wire, &c, |s| eager_out.extend_from_slice(s)).unwrap();
+            assert_eq!(dec.consumed, wire.len());
+            assert_eq!(dec.trailers, b"X-Sz: ok\r\n");
+            assert_eq!(eager_out, payload);
+
+            let (pf, n, pt) = drive_chunked(&wire, c, read_win).unwrap();
+            assert_eq!(n, wire.len());
+            assert_eq!(pt, b"X-Sz: ok\r\n");
+            assert_eq!(pf.concat(), payload);
+
+            let mut ip = wire.clone();
+            let ip_res = decode_chunked_in_place(&mut ip, &c).unwrap();
+            assert_eq!(ip_res.consumed, wire.len());
+            assert_eq!(ip_res.body(&ip), payload.as_slice());
+            assert_eq!(ip_res.trailers(&ip), b"X-Sz: ok\r\n");
+        }
+    }
+
+    #[test]
+    fn split_buffer_prime_and_small_windows_all_decoders() {
+        let c = cfg();
+        let windows = [1usize, 2, 3, 5, 7, 11, 13, 17, 31];
+        let chunked_wire = b"5;ext=1\r\nhello\r\n10\r\n0123456789abcdef\r\n1\r\n!\r\n0;end\r\nX-One: 1\r\nX-Two: two\r\n\r\nEXTRA";
+        let expected_chunked = b"hello0123456789abcdef!";
+        let expected_consumed = chunked_wire.len() - 5;
+        let expected_trailers = b"X-One: 1\r\nX-Two: two\r\n";
+
+        let cl_wire = b"0123456789abcdefghijklmnopqrstuvwxyzTRAILING";
+        let cl_len = 36u64;
+        let close_wire = b"close-delimited-streaming-payload-0123456789";
+
+        for win in windows {
+            // 1. ChunkedDecoder
+            let (pf, n, pt) = drive_chunked(chunked_wire, c, win).unwrap();
+            assert_eq!(pf.concat(), expected_chunked, "ChunkedDecoder win={win}");
+            assert_eq!(n, expected_consumed, "ChunkedDecoder consumed win={win}");
+            assert_eq!(pt, expected_trailers, "ChunkedDecoder trailers win={win}");
+
+            // 2. InPlaceChunkedDecoder streaming with rolling window
+            let mut ip = InPlaceChunkedDecoder::new(c);
+            let mut work = Vec::new();
+            let mut out = Vec::new();
+            let mut fed = 0usize;
+            let mut got_trailers = Vec::new();
+            let mut total_consumed = 0usize;
+            loop {
+                if fed < chunked_wire.len() {
+                    let take = (chunked_wire.len() - fed).min(win);
+                    work.extend_from_slice(&chunked_wire[fed..fed + take]);
+                    fed += take;
+                }
+                match ip.step(&mut work).unwrap() {
+                    InPlaceStep::Incomplete { written, consumed } => {
+                        out.extend_from_slice(&work[..written]);
+                        work.drain(..consumed);
+                        total_consumed += consumed;
+                    }
+                    InPlaceStep::End { written, consumed, trailers_start, trailers_end } => {
+                        out.extend_from_slice(&work[..written]);
+                        got_trailers.extend_from_slice(&work[trailers_start..trailers_end]);
+                        total_consumed += consumed;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(out, expected_chunked, "InPlaceChunkedDecoder win={win}");
+            assert_eq!(total_consumed, expected_consumed, "InPlaceChunkedDecoder consumed win={win}");
+            assert_eq!(got_trailers, expected_trailers, "InPlaceChunkedDecoder trailers win={win}");
+
+            // 3. ClDecoder
+            let mut cl = ClDecoder::new(cl_len, c).unwrap();
+            let mut cl_out = Vec::new();
+            let mut pos = 0usize;
+            loop {
+                let end = (pos + win).min(cl_wire.len());
+                match cl.step(&cl_wire[pos..end]).unwrap() {
+                    Step::Data { data, consumed } => { cl_out.extend_from_slice(data); pos += consumed; }
+                    Step::End { trailers, consumed } => { assert!(trailers.is_empty()); pos += consumed; break; }
+                    Step::Incomplete { consumed } => { pos += consumed; }
+                }
+            }
+            assert_eq!(cl_out, &cl_wire[..cl_len as usize], "ClDecoder win={win}");
+            assert_eq!(pos, cl_len as usize, "ClDecoder pos win={win}");
+            assert_eq!(cl.finish_eof(), Ok(()));
+
+            // 4. CloseDelimitedDecoder
+            let mut cd = CloseDelimitedDecoder::new(c);
+            let mut cd_out = Vec::new();
+            let mut cpos = 0usize;
+            while cpos < close_wire.len() {
+                let end = (cpos + win).min(close_wire.len());
+                match cd.step(&close_wire[cpos..end]).unwrap() {
+                    Step::Data { data, consumed } => { cd_out.extend_from_slice(data); cpos += consumed; }
+                    other => panic!("unexpected CloseDelimited step: {other:?}"),
+                }
+            }
+            assert_eq!(cd.finish_eof(), Ok(()));
+            assert_eq!(cd.step(b"").unwrap(), Step::End { trailers: &[], consumed: 0 });
+            assert_eq!(cd_out, close_wire, "CloseDelimitedDecoder win={win}");
+
+            // 5. Unified BodyDecoder across Chunked, ContentLength, CloseDelimited
+            let mut u_ch = BodyDecoder::new(Framing::Chunked, c).unwrap();
+            let (ub, un, ut) = drive_unified(&mut u_ch, chunked_wire, win, false).unwrap();
+            assert_eq!(ub, expected_chunked);
+            assert_eq!(un, expected_consumed);
+            assert_eq!(ut, expected_trailers);
+
+            let mut u_cl = BodyDecoder::new(Framing::ContentLength(cl_len), c).unwrap();
+            let (ub, un, ut) = drive_unified(&mut u_cl, cl_wire, win, false).unwrap();
+            assert_eq!(ub, &cl_wire[..cl_len as usize]);
+            assert_eq!(un, cl_len as usize);
+            assert!(ut.is_empty());
+
+            let mut u_cd = BodyDecoder::new(Framing::CloseDelimited, c).unwrap();
+            let (ub, un, ut) = drive_unified(&mut u_cd, close_wire, win, true).unwrap();
+            assert_eq!(ub, close_wire);
+            assert_eq!(un, close_wire.len());
+            assert!(ut.is_empty());
+        }
+    }
+
+    #[test]
+    fn cwe444_chunked_desync_smuggling_boundaries() {
+        let c = cfg();
+        let cases: &[(&[u8], BodyError)] = &[
+            // Negative / signed chunk sizes
+            (b"-5\r\nhello\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            (b"-0\r\n\r\n", BodyError::MalformedChunkSize),
+            (b"-1\r\na\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            // Leading '+' sign
+            (b"+5\r\nhello\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            (b"+0\r\n\r\n", BodyError::MalformedChunkSize),
+            // Leading whitespace (SP / HTAB)
+            (b" 5\r\nhello\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            (b"\t5\r\nhello\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            (b" 0\r\n\r\n", BodyError::MalformedChunkSize),
+            // 0x hex prefix
+            (b"0x5\r\nhello\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            (b"0X5\r\nhello\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            // Empty chunk size
+            (b"\r\n", BodyError::MalformedChunkSize),
+            (b";ext\r\n0\r\n\r\n", BodyError::MalformedChunkSize),
+            // 17-hex-digit overflow boundaries
+            (b"10000000000000000\r\n", BodyError::ChunkSizeOverflow),
+            (b"00000000000000001\r\n", BodyError::ChunkSizeOverflow),
+            (b"00000000000000000\r\n", BodyError::ChunkSizeOverflow),
+            (b"ffffffffffffffff0\r\n", BodyError::ChunkSizeOverflow),
+            // Missing or malformed CRLF after chunk data
+            (b"5\r\nhello0\r\n\r\n", BodyError::MissingChunkTerminator),
+            (b"5\r\nhello\n0\r\n\r\n", BodyError::MissingChunkTerminator),
+            (b"5\r\nhello\rX0\r\n\r\n", BodyError::MissingChunkTerminator),
+        ];
+        for &(wire, expected) in cases {
+            assert_eq!(decode_chunked_with(wire, &c, |_| {}).unwrap_err(), expected, "eager {:?}", wire);
+            assert_eq!(decode_chunked_with_trailers(wire, &c, |_| {}).unwrap_err(), expected, "eager_trailers {:?}", wire);
+            assert_eq!(drive_chunked(wire, c, usize::MAX).unwrap_err(), expected, "pull_full {:?}", wire);
+            assert_eq!(drive_chunked(wire, c, 1).unwrap_err(), expected, "pull_1b {:?}", wire);
+            let mut ip = wire.to_vec();
+            assert_eq!(decode_chunked_in_place(&mut ip, &c).unwrap_err(), expected, "in_place {:?}", wire);
+            let mut ud = BodyDecoder::new(Framing::Chunked, c).unwrap();
+            assert_eq!(drive_unified(&mut ud, wire, usize::MAX, false).unwrap_err(), expected, "unified {:?}", wire);
+        }
     }
 }
