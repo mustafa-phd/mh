@@ -491,6 +491,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             mkdir -p "${FAF_PROJ}/src"
             cp "${SCRIPT_DIR}/faf/Cargo.toml" "${FAF_PROJ}/Cargo.toml"
             cp "${SCRIPT_DIR}/faf/src/main.rs" "${FAF_PROJ}/src/main.rs"
+            cp "${SCRIPT_DIR}/../src/timing.rs" "${FAF_PROJ}/src/timing.rs"
             # Generate stable-Rust-compatible faf_parser.rs directly from fetched errantmind/faf source
             "${PYTHON_BIN}" - "${SRC_DIR}/faf-lib/src/http_request_path.rs" "${FAF_PROJ}/src/faf_parser.rs" <<'PY'
 import sys
@@ -501,7 +502,9 @@ shim = (
     "#[inline(always)] fn likely(b: bool) -> bool { b }\n"
     "#[inline(always)] fn unlikely(b: bool) -> bool { b }\n"
 )
-code = code.replace("use core::intrinsics::{likely, unlikely};", shim)
+code = "#![allow(dead_code, clippy::missing_safety_doc)]\n" + code.replace(
+    "use core::intrinsics::{likely, unlikely};", shim
+)
 with open(dst_path, "w", encoding="utf-8") as fh:
     fh.write(code)
 PY

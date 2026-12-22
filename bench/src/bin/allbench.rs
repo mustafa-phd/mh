@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bench::{
     bench_ns_per_iter, build_http_request_payloads, finish_benchmark, init_baseline_cli,
+    parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure,
     BenchReport,
 };
 
@@ -39,11 +40,12 @@ fn main() {
             println!("== {} len={}", label, buf.len());
         }
         let b: &[u8] = buf;
-        bench_one(label, "marb-norm", b, print_output, &mut report, &mut { let mut o = marbhttp_header::span::Request::default(); move |x| match marbhttp_header::span::parse_request(x, &mut o) { Ok(n) => n + o.count, _ => 0 } });
-        bench_one(label, "marb-secure", b, print_output, &mut report, &mut { let mut o = marbhttp_header::span::Request::default(); move |x| match marbhttp_header::span::parse_request_secure_default(x, &mut o) { Ok(marbhttp_header::span::SecureStatus::Complete(o2)) => o2.consumed, _ => 0 } });
-        bench_one(label, "marb-lazy", b, print_output, &mut report, &mut |x| { match marbhttp_header::lazy::parse_head(x) { Ok((h, n)) => n + h.headers_end as usize, _ => 0 } });
-        bench_one(label, "marb-lazyH", b, print_output, &mut report, &mut |x| { match marbhttp_header::lazy::parse_head(x) { Ok((h, n)) => { let v = marbhttp_header::lazy::get_header(x, &h, b"Host"); n + v.map(|s| s.len as usize).unwrap_or(0) }, _ => 0 } });
-        bench_one(label, "httparse", b, print_output, &mut report, &mut |x| { let mut hs = [httparse::EMPTY_HEADER; 64]; let mut r = httparse::Request::new(&mut hs); match r.parse(x) { Ok(httparse::Status::Complete(n)) => n + r.headers.len(), _ => 0 } });
+        let mut out = marbhttp_header::span::Request::default();
+        bench_one(label, "marb-norm", b, print_output, &mut report, &mut |x| parse_marb_normal(x, &mut out));
+        bench_one(label, "marb-secure", b, print_output, &mut report, &mut |x| parse_marb_secure(x, &mut out));
+        bench_one(label, "marb-lazy", b, print_output, &mut report, &mut parse_marb_lazy);
+        bench_one(label, "marb-lazyH", b, print_output, &mut report, &mut parse_marb_lazy_host);
+        bench_one(label, "httparse", b, print_output, &mut report, &mut parse_httparse);
     }
     let code = finish_benchmark(&cli, &report, preloaded_baseline.as_ref());
     if code != 0 {
