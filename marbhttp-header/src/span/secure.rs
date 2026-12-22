@@ -11,8 +11,8 @@
 #![allow(missing_docs)]
 use super::{
     count_leading_empty_lines, parse_request_internal_fused, parse_request_internal_resume,
-    parse_response_internal_fused, reset_request, reset_response, Error, Header, ParseCursor,
-    RequestN, ResponseN,
+    parse_response_internal_fused, parse_response_internal_resume, reset_request, reset_response,
+    Error, Header, ParseCursor, RequestN, ResponseN,
 };
 use super::FramingState;
 use super::{
@@ -212,12 +212,12 @@ pub fn parse_request_secure_default_resume<const N: usize>(buf: &[u8], out: &mut
 /// cannot be inferred from the response head alone and remains the caller's
 /// responsibility.
 pub fn parse_response_secure<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
-    let r = parse_response_secure_inner(buf, out, config);
+    let r = parse_response_secure_inner(buf, out, None, config);
     if r.is_err() { reset_response(out); }
     r
 }
 #[inline(always)]
-fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: &FramingState) -> Result<SecureResponseStatus, SecureError> {
+fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: usize, config: &SecureConfig, max_head: usize, framing: Option<&FramingState>) -> Result<SecureResponseStatus, SecureError> {
     if n > max_head { return Err(SecureError::TooLarge); }
     if out.count > config.max_headers { return Err(SecureError::TooLarge); }
     if config.strict_crlf {
@@ -231,14 +231,37 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
         if status_eol + 1 >= n || buf[status_eol] != b'\r' || buf[status_eol + 1] != b'\n' {
             return Err(SecureError::BareLineEnding);
         }
-        // Header lines: recorded during the fused parse pass.
-        if !framing.crlf_ok() { return Err(SecureError::BareLineEnding); }
+        // Header lines: recorded during the fused parse pass, or walked from
+        // the trimmed value end past trailing OWS on the resumable path.
+        match framing {
+            Some(f) => {
+                if !f.crlf_ok() { return Err(SecureError::BareLineEnding); }
+            }
+            None => {
+                for h in &out.headers[..out.count] {
+                    let mut j = h.value.off as usize + h.value.len as usize;
+                    while j < n && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
+                    if j + 1 >= n || buf[j] != b'\r' || buf[j + 1] != b'\n' {
+                        return Err(SecureError::BareLineEnding);
+                    }
+                }
+            }
+        }
         // Blank line: last two consumed head bytes must be CRLF.
         if n < 2 || buf[n - 2] != b'\r' || buf[n - 1] != b'\n' {
             return Err(SecureError::BareLineEnding);
         }
     }
-    let meta = framing.finish(buf, None, None, out.version, Some(out.code))?;
+    let meta = match framing {
+        Some(f) => f.finish(buf, None, None, out.version, Some(out.code))?,
+        None => marbhttp_header_secure::validate_preparsed_response_headers(
+            buf,
+            &out.headers[..out.count],
+            config,
+            out.version,
+            Some(out.code),
+        )?,
+    };
     Ok(SecureResponseStatus::Complete(SecureResponseOutcome {
         consumed: n,
         version: out.version,
@@ -252,13 +275,22 @@ fn secure_complete_response<const N: usize>(buf: &[u8], out: &ResponseN<N>, n: u
     }))
 }
 #[inline(always)]
-fn parse_response_secure_inner<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+fn parse_response_secure_inner<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: Option<&mut ParseCursor>, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
     let (prefix, max_head) = prepare_secure_prefix(buf, config)?;
-    let mut framing = FramingState::new_response(config);
-    match parse_response_internal_fused(prefix, out, &mut framing) {
-        Ok(n) => secure_complete_response(buf, out, n, config, max_head, &framing),
-        Err(err) => map_secure_err(err, buf.len(), max_head, SecureResponseStatus::Partial),
-    }
+    let err = match cursor {
+        None => {
+            let mut framing = FramingState::new_response(config);
+            match parse_response_internal_fused(prefix, out, &mut framing) {
+                Ok(n) => return secure_complete_response(buf, out, n, config, max_head, Some(&framing)),
+                Err(e) => e,
+            }
+        }
+        Some(cursor) => match parse_response_internal_resume(prefix, out, cursor) {
+            Ok(n) => return secure_complete_response(buf, out, n, config, max_head, None),
+            Err(e) => e,
+        },
+    };
+    map_secure_err(err, buf.len(), max_head, SecureResponseStatus::Partial)
 }
 /// Convenience wrapper with the secure defaults for HTTP/1.x response heads.
 /// The header limit scales with the response's capacity: `ResponseN<128>`
@@ -266,6 +298,24 @@ fn parse_response_secure_inner<const N: usize>(buf: &[u8], out: &mut ResponseN<N
 pub fn parse_response_secure_default<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<SecureResponseStatus, SecureError> {
     let cfg = SecureConfig { max_headers: N, ..Default::default() };
     parse_response_secure(buf, out, &cfg)
+}
+/// Resumable form of `parse_response_secure`: same contract as
+/// `parse_response_resume`, plus response framing validation on `Complete`.
+/// `Partial` leaves `out` and the cursor intact for the next call; any `Err`
+/// resets both.
+pub fn parse_response_secure_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor, config: &SecureConfig) -> Result<SecureResponseStatus, SecureError> {
+    let r = parse_response_secure_inner(buf, out, Some(cursor), config);
+    if r.is_err() {
+        reset_response(out);
+        *cursor = ParseCursor::default();
+    }
+    r
+}
+/// Resumable form of `parse_response_secure_default`: same contract as
+/// `parse_response_secure_resume` with the default config scaled to `N`.
+pub fn parse_response_secure_default_resume<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, cursor: &mut ParseCursor) -> Result<SecureResponseStatus, SecureError> {
+    let cfg = SecureConfig { max_headers: N, ..Default::default() };
+    parse_response_secure_resume(buf, out, cursor, &cfg)
 }
 /// Response validator facade over `marbhttp_header_secure::validate_response_headers`:
 /// the header types are the secure crate's own, so the first `count` entries of

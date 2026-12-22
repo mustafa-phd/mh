@@ -124,7 +124,7 @@ impl ValueScanner for Sse42ValueScanner {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-unsafe fn sse42_parse_headers_into<const FUSED: bool>(
+pub(crate) unsafe fn sse42_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     pos: usize,
     version_val: u8,

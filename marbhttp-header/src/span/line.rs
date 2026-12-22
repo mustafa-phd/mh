@@ -233,8 +233,12 @@ pub(crate) fn request_line_prefix(buf: &[u8], pos: usize) -> Result<(Span, usize
 pub(crate) fn request_line_path_resume(buf: &[u8], cursor: &mut ParseCursor) -> Result<(Span, Span, u8, usize), Error> {
     let total = buf.len();
     let pstart = cursor.offset as usize;
+    let moff = cursor.aux as usize;
+    let scan = cursor.scan as usize;
+    if cursor.count != 0 || pstart <= moff || pstart > total || scan < pstart || scan > total {
+        return Err(Error::Invalid);
+    }
     let method_span = Span { off: cursor.aux, len: cursor.offset - cursor.aux - 1 };
-    let scan = (cursor.scan as usize).max(pstart);
     let pos = match path_scan(buf, scan) {
         PathScan::Space(p) => p,
         PathScan::Invalid => return Err(Error::Invalid),
@@ -397,11 +401,19 @@ pub(crate) fn path_scan(buf: &[u8], mut pos: usize) -> PathScan {
     PathScan::Eof
 }
 
-/// Parses an HTTP/1.x response status line:
-/// `HTTP/1.x SP 3DIGIT [SP reason-phrase] (CRLF | LF)`
-/// Returns `(version, status_code, reason_span, next_pos)`.
+/// Result of parsing the HTTP/1.x response status-line prefix up to
+/// either the line terminator (`Done`) or the start of the reason phrase (`Reason`).
+pub(crate) enum ResponseLinePrefix {
+    Done(u8, u16, Span, usize),
+    Reason(u8, u16, usize),
+}
+
+/// Parses the response status line up to the reason phrase (or through the
+/// line terminator if no reason-phrase space is present or on the
+/// `HTTP/1.1 200 OK\r\n` fast path). Shared by `parse_response_line` and
+/// `scalar_parse_response_resume`.
 #[inline(always)]
-pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize), Error> {
+pub(crate) fn response_line_prefix(buf: &[u8], pos: usize) -> Result<ResponseLinePrefix, Error> {
     const H11_200_OK_CR: u128 = u128::from_le_bytes(*b"HTTP/1.1 200 OK\r");
 
     let total = buf.len();
@@ -410,7 +422,12 @@ pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Sp
         let p = unsafe { buf.as_ptr().add(pos) };
         let w16 = unsafe { core::ptr::read_unaligned(p as *const u128) }.to_le();
         if w16 == H11_200_OK_CR && unsafe { *p.add(16) } == b'\n' {
-            return Ok((1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17));
+            return Ok(ResponseLinePrefix::Done(
+                1,
+                200,
+                Span { off: (pos + 13) as u32, len: 2 },
+                pos + 17,
+            ));
         }
     }
 
@@ -466,26 +483,7 @@ pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Sp
     };
 
     if b == b' ' {
-        pos += 1;
-        let reason_start = pos;
-        let (eol_pos, is_cr) = match crate::simd::swar::swar_value_scan(buf, reason_start) {
-            crate::simd::swar::SwarValueScan::Eol(e, cr) => (e, cr),
-            crate::simd::swar::SwarValueScan::Invalid => return Err(Error::Invalid),
-            crate::simd::swar::SwarValueScan::Eof => return Err(Error::Incomplete),
-        };
-        let next_pos = if is_cr {
-            if eol_pos + 1 >= total {
-                return Err(Error::Incomplete);
-            }
-            if buf[eol_pos + 1] != b'\n' {
-                return Err(Error::Invalid);
-            }
-            eol_pos + 2
-        } else {
-            eol_pos + 1
-        };
-        let reason = Span { off: reason_start as u32, len: (eol_pos - reason_start) as u32 };
-        Ok((version, code, reason, next_pos))
+        Ok(ResponseLinePrefix::Reason(version, code, pos + 1))
     } else if b == b'\r' {
         if pos + 1 >= total {
             return Err(Error::Incomplete);
@@ -494,11 +492,90 @@ pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Sp
             return Err(Error::Invalid);
         }
         let reason = Span { off: pos as u32, len: 0 };
-        Ok((version, code, reason, pos + 2))
+        Ok(ResponseLinePrefix::Done(version, code, reason, pos + 2))
     } else if b == b'\n' {
         let reason = Span { off: pos as u32, len: 0 };
-        Ok((version, code, reason, pos + 1))
+        Ok(ResponseLinePrefix::Done(version, code, reason, pos + 1))
     } else {
         Err(Error::Invalid)
     }
+}
+
+/// Resumable reason-phrase stage of the response status line (`phase == 4`):
+/// `cursor.offset` holds `reason_start`, `cursor.scan` holds the proven
+/// frontier, and `cursor.aux` packs `((version as u32) << 16) | (code as u32)`.
+/// Preserves the invariant that `reason.off + reason.len` points to the exact
+/// CR or LF terminator byte of the status line.
+pub(crate) fn response_line_reason_resume(
+    buf: &[u8],
+    cursor: &mut ParseCursor,
+) -> Result<(u8, u16, Span, usize), Error> {
+    let total = buf.len();
+    let reason_start = cursor.offset as usize;
+    let scan = cursor.scan as usize;
+    let version = (cursor.aux >> 16) as u8;
+    let code = (cursor.aux & 0xFFFF) as u16;
+    if cursor.count != 0
+        || (cursor.aux >> 17) != 0
+        || code > 999
+        || reason_start < 13
+        || reason_start > total
+        || scan < reason_start
+        || scan > total
+        || buf[reason_start - 1] != b' '
+    {
+        return Err(Error::Invalid);
+    }
+    let (eol_pos, is_cr) = match crate::simd::swar::swar_value_scan(buf, scan) {
+        crate::simd::swar::SwarValueScan::Eol(e, cr) => (e, cr),
+        crate::simd::swar::SwarValueScan::Invalid => return Err(Error::Invalid),
+        crate::simd::swar::SwarValueScan::Eof => {
+            cursor.scan = total as u32;
+            return Err(Error::Incomplete);
+        }
+    };
+    let next_pos = if is_cr {
+        if eol_pos + 1 >= total {
+            cursor.scan = eol_pos as u32;
+            return Err(Error::Incomplete);
+        }
+        if buf[eol_pos + 1] != b'\n' {
+            return Err(Error::Invalid);
+        }
+        eol_pos + 2
+    } else {
+        eol_pos + 1
+    };
+    let reason = Span { off: reason_start as u32, len: (eol_pos - reason_start) as u32 };
+    Ok((version, code, reason, next_pos))
+}
+
+/// Parses an HTTP/1.x response status line:
+/// `HTTP/1.x SP 3DIGIT [SP reason-phrase] (CRLF | LF)`
+/// Returns `(version, status_code, reason_span, next_pos)`.
+#[inline(always)]
+pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize), Error> {
+    let (version, code, reason_start) = match response_line_prefix(buf, pos)? {
+        ResponseLinePrefix::Done(v, c, r, next) => return Ok((v, c, r, next)),
+        ResponseLinePrefix::Reason(v, c, rs) => (v, c, rs),
+    };
+    let total = buf.len();
+    let (eol_pos, is_cr) = match crate::simd::swar::swar_value_scan(buf, reason_start) {
+        crate::simd::swar::SwarValueScan::Eol(e, cr) => (e, cr),
+        crate::simd::swar::SwarValueScan::Invalid => return Err(Error::Invalid),
+        crate::simd::swar::SwarValueScan::Eof => return Err(Error::Incomplete),
+    };
+    let next_pos = if is_cr {
+        if eol_pos + 1 >= total {
+            return Err(Error::Incomplete);
+        }
+        if buf[eol_pos + 1] != b'\n' {
+            return Err(Error::Invalid);
+        }
+        eol_pos + 2
+    } else {
+        eol_pos + 1
+    };
+    let reason = Span { off: reason_start as u32, len: (eol_pos - reason_start) as u32 };
+    Ok((version, code, reason, next_pos))
 }

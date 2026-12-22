@@ -6,7 +6,7 @@
 #[allow(unused_imports)]
 use crate::span::{
     scalar_parse_request, scalar_parse_request_fused, scalar_parse_response,
-    scalar_parse_response_fused, Error, RequestN, ResponseN,
+    scalar_parse_response_fused, Error, Header, RequestN, ResponseN,
 };
 use marbhttp_header_secure::FramingState;
 
@@ -214,4 +214,154 @@ define_dispatch! {
         neon: crate::simd::neon::parse_response_neon_fused,
         scalar: scalar_parse_response_fused,
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn parse_headers_avx512(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    let hptr = out.as_mut_ptr();
+    let hcap = out.len();
+    let r = unsafe { crate::simd::avx512::avx512_parse_headers_into::<false>(buf, 0, hptr, hcap) };
+    unsafe { crate::simd::decode_hdr_res::<false>(r, buf, 0, hptr, hcap, None) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn parse_headers_avx2(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    let hptr = out.as_mut_ptr();
+    let hcap = out.len();
+    let r = unsafe { crate::simd::avx2::avx2_parse_headers_into::<false>(buf, 0, hptr, hcap) };
+    unsafe { crate::simd::decode_hdr_res::<false>(r, buf, 0, hptr, hcap, None) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn parse_headers_sse42(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    unsafe {
+        crate::simd::sse42::sse42_parse_headers_into::<false>(
+            buf,
+            0,
+            0,
+            out.as_mut_ptr(),
+            out.len(),
+            None,
+        )
+    }
+}
+
+#[inline(always)]
+fn parse_headers_swar(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    crate::simd::swar::swar_parse_headers_into_const::<false>(
+        buf,
+        0,
+        0,
+        out.as_mut_ptr(),
+        out.len(),
+        None,
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 64 {
+        unsafe { parse_headers_avx512(buf, out) }
+    } else if buf.len() >= 32 {
+        unsafe { parse_headers_avx2(buf, out) }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 32 {
+        unsafe { parse_headers_avx2(buf, out) }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 32 {
+        unsafe { parse_headers_sse42(buf, out) }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    let f = feature_bits();
+    if f & FEAT_AVX512 != 0 && buf.len() >= 64 {
+        unsafe { parse_headers_avx512(buf, out) }
+    } else if f & FEAT_AVX2 != 0 && buf.len() >= 32 {
+        unsafe { parse_headers_avx2(buf, out) }
+    } else if f & FEAT_SSE42 != 0 && buf.len() >= 32 {
+        unsafe { parse_headers_sse42(buf, out) }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(all(target_arch = "x86", target_feature = "avx2"))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 32 {
+        unsafe { parse_headers_avx2(buf, out) }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 32 {
+        unsafe { parse_headers_sse42(buf, out) }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    let f = feature_bits();
+    if f & FEAT_AVX2 != 0 && buf.len() >= 32 {
+        unsafe { parse_headers_avx2(buf, out) }
+    } else if f & FEAT_SSE42 != 0 && buf.len() >= 32 {
+        unsafe { parse_headers_sse42(buf, out) }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 64 {
+        unsafe {
+            crate::simd::neon::neon_parse_headers_into::<false>(
+                buf,
+                0,
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+                None,
+            )
+        }
+    } else {
+        parse_headers_swar(buf, out)
+    }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline(always)]
+pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    parse_headers_swar(buf, out)
 }

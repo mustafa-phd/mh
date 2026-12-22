@@ -65,7 +65,7 @@ define_tier_entry! {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
 #[inline(never)]
-unsafe fn avx512_parse_headers_into<const FUSED: bool>(
+pub(crate) unsafe fn avx512_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
     hptr: *mut Header,
