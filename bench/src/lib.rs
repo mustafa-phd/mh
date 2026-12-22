@@ -2,12 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::process::ExitCode;
 
 use marbhttp_body::{ChunkedDecoder, ClDecoder, Step};
 use marbhttp_body_secure::{SecureChunkedDecoder, SecureClDecoder};
 
 pub mod diff_oracle;
+pub mod timing;
+
+pub use timing::{bench_ns_per_iter, median};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
@@ -15,50 +18,52 @@ pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
 
 pub const REQ_B430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.17 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
 
-pub fn median(times: &mut [f64]) -> f64 {
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    times[times.len() / 2]
+pub trait DiffReport {
+    fn has_failures(&self) -> bool;
+
+    fn exit_code(&self) -> ExitCode {
+        if self.has_failures() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
 }
 
-pub fn bench_ns_per_iter<F: FnMut() -> usize>(
-    warmup: Duration,
-    round_dur: Duration,
-    rounds: usize,
-    batch_size: usize,
-    mut f: F,
-) -> f64 {
-    assert!(
-        batch_size >= 1 && rounds >= 1,
-        "batch_size and rounds must both be at least 1"
-    );
+#[inline]
+pub fn parse_marb_normal(buf: &[u8], out: &mut marbhttp_header::span::Request) -> usize {
+    marbhttp_header::span::parse_request(buf, out).map_or(0, |n| n + out.count)
+}
 
-    if !warmup.is_zero() {
-        let warm_start = Instant::now();
-        while warm_start.elapsed() < warmup {
-            black_box(f());
-        }
+#[inline]
+pub fn parse_marb_secure(buf: &[u8], out: &mut marbhttp_header::span::Request) -> usize {
+    match marbhttp_header::span::parse_request_secure_default(buf, out) {
+        Ok(marbhttp_header::span::SecureStatus::Complete(o)) => o.consumed + o.header_count,
+        _ => 0,
     }
+}
 
-    let mut samples = Vec::with_capacity(rounds);
-    for _ in 0..rounds {
-        let mut iters = 0u64;
-        let mut acc = 0usize;
-        let start = Instant::now();
-        loop {
-            for _ in 0..batch_size {
-                acc = acc.wrapping_add(black_box(f()));
-            }
-            iters += batch_size as u64;
-            if start.elapsed() >= round_dur {
-                break;
-            }
-        }
-        black_box(acc);
-        let secs = start.elapsed().as_secs_f64();
-        samples.push(secs / iters as f64 * 1e9);
+#[inline]
+pub fn parse_marb_lazy(buf: &[u8]) -> usize {
+    marbhttp_header::lazy::parse_head(buf).map_or(0, |(h, n)| n + h.headers_end as usize)
+}
+
+#[inline]
+pub fn parse_marb_lazy_host(buf: &[u8]) -> usize {
+    marbhttp_header::lazy::parse_head(buf).map_or(0, |(h, n)| {
+        let v = marbhttp_header::lazy::get_header(buf, &h, b"Host");
+        n + v.map_or(0, |s| s.len as usize)
+    })
+}
+
+#[inline]
+pub fn parse_httparse(buf: &[u8]) -> usize {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    match req.parse(buf) {
+        Ok(httparse::Status::Complete(n)) => n + req.headers.len(),
+        _ => 0,
     }
-
-    median(&mut samples)
 }
 
 pub fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) {
@@ -401,51 +406,35 @@ fn parse_non_negative_f64(flag: &str, value: &str) -> Result<f64, String> {
 
 pub fn format_json(report: &BenchReport) -> Result<String, String> {
     if report.binary.is_empty() {
-        return Err("report binary name cannot be empty".to_string());
+        return Err("report binary name cannot be empty".into());
     }
     let mut seen = HashSet::with_capacity(report.results.len());
-    for entry in &report.results {
-        if entry.key.is_empty() {
-            return Err("benchmark entry key cannot be empty".to_string());
+    for e in &report.results {
+        if e.key.is_empty() {
+            return Err("benchmark entry key cannot be empty".into());
         }
-        if !seen.insert(entry.key.as_str()) {
-            return Err(format!("duplicate benchmark key '{}'", entry.key));
+        if !seen.insert(e.key.as_str()) {
+            return Err(format!("duplicate benchmark key '{}'", e.key));
         }
-        if !entry.ns_per_iter.is_finite() || entry.ns_per_iter < 0.0 {
-            return Err(format!(
-                "invalid ns_per_iter for '{}': {}",
-                entry.key, entry.ns_per_iter
-            ));
+        if !e.ns_per_iter.is_finite() || e.ns_per_iter < 0.0 {
+            return Err(format!("invalid ns_per_iter for '{}': {}", e.key, e.ns_per_iter));
         }
     }
 
     let mut out = String::with_capacity(128 + report.results.len() * 96);
-    out.push_str("{\n");
-    out.push_str("  \"binary\": ");
+    out.push_str("{\n  \"binary\": ");
     push_json_string(&mut out, &report.binary);
-    out.push_str(",\n");
-    let _ = writeln!(out, "  \"schema_version\": {},", report.schema_version);
-    out.push_str("  \"results\": [");
-    if !report.results.is_empty() {
-        out.push('\n');
-        for (i, entry) in report.results.iter().enumerate() {
-            out.push_str("    {\n");
-            out.push_str("      \"key\": ");
-            push_json_string(&mut out, &entry.key);
-            out.push_str(",\n");
-            let _ = writeln!(out, "      \"payload_bytes\": {},", entry.payload_bytes);
-            let _ = writeln!(out, "      \"ns_per_iter\": {:.3}", entry.ns_per_iter);
-            if i + 1 < report.results.len() {
-                out.push_str("    },\n");
-            } else {
-                out.push_str("    }\n");
-            }
-        }
-        out.push_str("  ]\n");
-    } else {
-        out.push_str("]\n");
+    let _ = write!(out, ",\n  \"schema_version\": {},\n  \"results\": [", report.schema_version);
+    for (i, e) in report.results.iter().enumerate() {
+        out.push_str(if i == 0 { "\n    {\n      \"key\": " } else { ",\n    {\n      \"key\": " });
+        push_json_string(&mut out, &e.key);
+        let _ = write!(
+            out,
+            ",\n      \"payload_bytes\": {},\n      \"ns_per_iter\": {:.3}\n    }}",
+            e.payload_bytes, e.ns_per_iter
+        );
     }
-    out.push_str("}\n");
+    out.push_str(if report.results.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" });
     Ok(out)
 }
 
@@ -470,242 +459,149 @@ fn push_json_string(out: &mut String, s: &str) {
 }
 
 pub fn parse_json(input: &str) -> Result<BenchReport, String> {
-    let mut parser = JsonParser::new(input);
-    let report = parser.parse_report()?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(format!(
-            "unexpected trailing content at byte offset {}",
-            parser.pos
-        ));
+    let mut p = JsonReader { b: input.as_bytes(), i: 0 };
+    let (mut binary, mut schema_version, mut results) = (None, None, None);
+    p.delim(b'{', b'}', true, |p| {
+        let field = p.string()?;
+        p.eat(b':')?;
+        match field.as_str() {
+            "binary" => set_once(&mut binary, "binary", p.string().and_then(|v| {
+                (!v.is_empty()).then_some(v).ok_or_else(|| "field 'binary' cannot be empty".into())
+            })?),
+            "schema_version" => {
+                let v = p.num()?.parse::<u32>().map_err(|_| "invalid schema_version".to_string())?;
+                if v != SCHEMA_VERSION {
+                    return Err(format!("unsupported schema_version {v} (expected {SCHEMA_VERSION})"));
+                }
+                set_once(&mut schema_version, "schema_version", v)
+            }
+            "results" => {
+                let (mut entries, mut seen) = (Vec::new(), HashSet::new());
+                p.delim(b'[', b']', false, |p| {
+                    let entry = p.entry()?;
+                    if !seen.insert(entry.key.clone()) {
+                        return Err(format!("duplicate benchmark key '{}'", entry.key));
+                    }
+                    entries.push(entry);
+                    Ok(())
+                })?;
+                set_once(&mut results, "results", entries)
+            }
+            other => Err(format!("unknown top-level field '{other}'")),
+        }
+    })?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err(format!("unexpected trailing content at byte offset {}", p.i));
     }
-    Ok(report)
+    Ok(BenchReport {
+        binary: binary.ok_or("missing required field 'binary'")?,
+        schema_version: schema_version.ok_or("missing required field 'schema_version'")?,
+        results: results.ok_or("missing required field 'results'")?,
+    })
 }
 
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+fn set_once<T>(slot: &mut Option<T>, name: &str, val: T) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate field '{name}'"));
+    }
+    *slot = Some(val);
+    Ok(())
 }
 
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
+struct JsonReader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonReader<'a> {
+    fn ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.i += 1;
         }
     }
 
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                _ => break,
-            }
+    fn eat(&mut self, ch: u8) -> Result<(), String> {
+        self.ws();
+        if self.b.get(self.i) == Some(&ch) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(format!("expected '{}' at byte offset {}", ch as char, self.i))
         }
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b) if b == expected => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(b) => Err(format!(
-                "expected '{}' at byte offset {}, found '{}'",
-                expected as char, self.pos, b as char
-            )),
-            None => Err(format!(
-                "expected '{}' at byte offset {}, found EOF",
-                expected as char, self.pos
-            )),
+    fn delim(&mut self, open: u8, close: u8, non_empty: bool, mut f: impl FnMut(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.eat(open)?;
+        self.ws();
+        if self.b.get(self.i) == Some(&close) {
+            self.i += 1;
+            return if non_empty { Err("empty JSON object".into()) } else { Ok(()) };
         }
-    }
-
-    fn ensure_unset<T>(slot: &Option<T>, field: &str, context: &str) -> Result<(), String> {
-        if slot.is_some() {
-            return Err(if context.is_empty() {
-                format!("duplicate field '{field}'")
-            } else {
-                format!("duplicate field '{field}' {context}")
-            });
-        }
-        Ok(())
-    }
-
-    fn parse_delimited<F>(
-        &mut self,
-        open: u8,
-        close: u8,
-        empty_err: Option<&str>,
-        mut on_item: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(&mut Self) -> Result<(), String>,
-    {
-        self.expect_byte(open)?;
-        self.skip_ws();
-        if self.peek() == Some(close) {
-            self.pos += 1;
-            return match empty_err {
-                Some(msg) => Err(msg.to_string()),
-                None => Ok(()),
-            };
-        }
-
         loop {
-            on_item(self)?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b) if b == close => {
-                    self.pos += 1;
+            f(self)?;
+            self.ws();
+            match self.b.get(self.i) {
+                Some(&b',') => self.i += 1,
+                Some(&b) if b == close => {
+                    self.i += 1;
                     return Ok(());
                 }
-                _ => {
-                    return Err(format!(
-                        "expected ',' or '{}' at byte offset {}",
-                        close as char, self.pos
-                    ));
-                }
+                _ => return Err(format!("expected ',' or '{}' at byte offset {}", close as char, self.i)),
             }
         }
     }
 
-    fn parse_object<F>(&mut self, empty_err: &str, mut on_field: F) -> Result<(), String>
-    where
-        F: FnMut(&mut Self, &str) -> Result<(), String>,
-    {
-        self.parse_delimited(b'{', b'}', Some(empty_err), |p| {
-            let field = p.parse_string()?;
-            p.expect_byte(b':')?;
-            on_field(p, field.as_str())
-        })
-    }
-
-    fn parse_report(&mut self) -> Result<BenchReport, String> {
-        let mut binary: Option<String> = None;
-        let mut schema_version: Option<u32> = None;
-        let mut results: Option<Vec<BenchEntry>> = None;
-
-        self.parse_object("missing required fields in baseline JSON", |p, field| {
-            match field {
-                "binary" => {
-                    Self::ensure_unset(&binary, "binary", "")?;
-                    let val = p.parse_string()?;
-                    if val.is_empty() {
-                        return Err("field 'binary' cannot be empty".to_string());
-                    }
-                    binary = Some(val);
-                }
-                "schema_version" => {
-                    Self::ensure_unset(&schema_version, "schema_version", "")?;
-                    let v = p.parse_u64()?;
-                    let ver = u32::try_from(v)
-                        .map_err(|_| format!("schema_version out of range: {v}"))?;
-                    if ver != SCHEMA_VERSION {
-                        return Err(format!(
-                            "unsupported schema_version {ver} (expected {SCHEMA_VERSION})"
-                        ));
-                    }
-                    schema_version = Some(ver);
-                }
-                "results" => {
-                    Self::ensure_unset(&results, "results", "")?;
-                    results = Some(p.parse_results_array()?);
-                }
-                other => return Err(format!("unknown top-level field '{other}'")),
-            }
-            Ok(())
-        })?;
-
-        Ok(BenchReport {
-            binary: binary.ok_or_else(|| "missing required field 'binary'".to_string())?,
-            schema_version: schema_version
-                .ok_or_else(|| "missing required field 'schema_version'".to_string())?,
-            results: results.ok_or_else(|| "missing required field 'results'".to_string())?,
-        })
-    }
-
-    fn parse_results_array(&mut self) -> Result<Vec<BenchEntry>, String> {
-        let mut entries = Vec::new();
-        let mut seen = HashSet::new();
-        self.parse_delimited(b'[', b']', None, |p| {
-            let entry = p.parse_entry()?;
-            if !seen.insert(entry.key.clone()) {
-                return Err(format!("duplicate benchmark key '{}'", entry.key));
-            }
-            entries.push(entry);
-            Ok(())
-        })?;
-        Ok(entries)
-    }
-
-    fn parse_entry(&mut self) -> Result<BenchEntry, String> {
-        let mut key: Option<String> = None;
-        let mut payload_bytes: Option<usize> = None;
-        let mut ns_per_iter: Option<f64> = None;
-
-        self.parse_object("empty benchmark result object", |p, field| {
-            match field {
-                "key" => {
-                    Self::ensure_unset(&key, "key", "in result entry")?;
-                    let val = p.parse_string()?;
-                    if val.is_empty() {
-                        return Err("result entry 'key' cannot be empty".to_string());
-                    }
-                    key = Some(val);
-                }
+    fn entry(&mut self) -> Result<BenchEntry, String> {
+        let (mut key, mut payload_bytes, mut ns_per_iter) = (None, None, None);
+        self.delim(b'{', b'}', true, |p| {
+            let field = p.string()?;
+            p.eat(b':')?;
+            match field.as_str() {
+                "key" => set_once(&mut key, "key", p.string().and_then(|v| {
+                    (!v.is_empty()).then_some(v).ok_or_else(|| "result entry 'key' cannot be empty".into())
+                })?),
                 "payload_bytes" => {
-                    Self::ensure_unset(&payload_bytes, "payload_bytes", "in result entry")?;
-                    let v = p.parse_u64()?;
-                    payload_bytes = Some(
-                        usize::try_from(v)
-                            .map_err(|_| format!("payload_bytes out of range: {v}"))?,
-                    );
+                    let v = p.num()?.parse::<usize>().map_err(|_| "invalid payload_bytes".to_string())?;
+                    set_once(&mut payload_bytes, "payload_bytes", v)
                 }
                 "ns_per_iter" => {
-                    Self::ensure_unset(&ns_per_iter, "ns_per_iter", "in result entry")?;
-                    let v = p.parse_f64()?;
+                    let v = p.num()?.parse::<f64>().map_err(|_| "invalid ns_per_iter".to_string())?;
                     if !v.is_finite() || v < 0.0 {
                         return Err(format!("invalid ns_per_iter value: {v}"));
                     }
-                    ns_per_iter = Some(v);
+                    set_once(&mut ns_per_iter, "ns_per_iter", v)
                 }
-                other => return Err(format!("unknown field '{other}' in result entry")),
+                other => Err(format!("unknown field '{other}' in result entry")),
             }
-            Ok(())
         })?;
-
         Ok(BenchEntry {
-            key: key.ok_or_else(|| "missing field 'key' in result entry".to_string())?,
-            payload_bytes: payload_bytes
-                .ok_or_else(|| "missing field 'payload_bytes' in result entry".to_string())?,
-            ns_per_iter: ns_per_iter
-                .ok_or_else(|| "missing field 'ns_per_iter' in result entry".to_string())?,
+            key: key.ok_or("missing field 'key' in result entry")?,
+            payload_bytes: payload_bytes.ok_or("missing field 'payload_bytes' in result entry")?,
+            ns_per_iter: ns_per_iter.ok_or("missing field 'ns_per_iter' in result entry")?,
         })
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.expect_byte(b'"')?;
+    fn hex4(&mut self) -> Result<u16, String> {
+        let s = self.b.get(self.i..self.i + 4).and_then(|x| std::str::from_utf8(x).ok())
+            .ok_or("incomplete \\uXXXX escape")?;
+        self.i += 4;
+        u16::from_str_radix(s, 16).map_err(|_| format!("invalid hex escape '\\u{s}'"))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.eat(b'"')?;
         let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        while let Some(&b) = self.b.get(self.i) {
             match b {
                 b'"' => {
-                    self.pos += 1;
+                    self.i += 1;
                     return Ok(out);
                 }
                 b'\\' => {
-                    self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| "unterminated escape sequence in JSON string".to_string())?;
-                    self.pos += 1;
+                    self.i += 1;
+                    let esc = *self.b.get(self.i).ok_or("unterminated escape")?;
+                    self.i += 1;
                     match esc {
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
@@ -716,115 +612,79 @@ impl<'a> JsonParser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err("unpaired high surrogate in JSON string".to_string());
+                            let c = self.hex4()?;
+                            let cp = if (0xD800..=0xDBFF).contains(&c) {
+                                if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
+                                    return Err("unpaired high surrogate".into());
                                 }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err("invalid low surrogate in JSON string".to_string());
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return Err("invalid low surrogate".into());
                                 }
-                                let cp = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(cp)
-                                    .ok_or_else(|| "invalid unicode scalar value".to_string())?;
-                                out.push(ch);
+                                0x10000 + (((c as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
                             } else {
-                                let ch = char::from_u32(code as u32)
-                                    .ok_or_else(|| "invalid unicode escape in JSON string".to_string())?;
-                                out.push(ch);
-                            }
+                                c as u32
+                            };
+                            out.push(char::from_u32(cp).ok_or("invalid unicode escape")?);
                         }
-                        other => {
-                            return Err(format!("invalid escape '\\{}' in JSON string", other as char));
-                        }
+                        other => return Err(format!("invalid escape '\\{}'", other as char)),
                     }
                 }
-                0x00..=0x1F => {
-                    return Err(format!(
-                        "unescaped control character 0x{:02x} in JSON string at byte offset {}",
-                        b, self.pos
-                    ));
-                }
+                0x00..=0x1F => return Err(format!("unescaped control byte 0x{b:02x}")),
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = rest.chars().next().unwrap();
+                    let ch = std::str::from_utf8(&self.b[self.i..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?
+                        .chars()
+                        .next()
+                        .unwrap();
                     out.push(ch);
-                    self.pos += ch.len_utf8();
+                    self.i += ch.len_utf8();
                 }
             }
         }
-        Err("unterminated JSON string".to_string())
+        Err("unterminated JSON string".into())
     }
 
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err("incomplete \\uXXXX escape in JSON string".to_string());
+    fn num(&mut self) -> Result<&'a str, String> {
+        self.ws();
+        let start = self.i;
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
         }
-        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| "invalid \\uXXXX escape in JSON string".to_string())?;
-        let val = u16::from_str_radix(s, 16)
-            .map_err(|_| format!("invalid hex escape '\\u{s}' in JSON string"))?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_number_token(&mut self) -> Result<&'a str, String> {
-        self.skip_ws();
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
+        match self.b.get(self.i) {
+            Some(&b'0') => self.i += 1,
             Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
+                while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                    self.i += 1;
                 }
             }
-            _ => {
-                return Err(format!("expected number at byte offset {start}"));
-            }
+            _ => return Err(format!("expected number at byte offset {start}")),
         }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            let frac_start = self.i;
+            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+            if self.i == frac_start {
                 return Err(format!("invalid fractional number at byte offset {start}"));
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            let exp_start = self.i;
+            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+            if self.i == exp_start {
+                return Err(format!("invalid exponent at byte offset {start}"));
             }
         }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("invalid exponent in number at byte offset {start}"));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| format!("invalid UTF-8 in number at byte offset {start}"))
-    }
-
-    fn parse_u64(&mut self) -> Result<u64, String> {
-        let tok = self.parse_number_token()?;
-        tok.parse::<u64>()
-            .map_err(|_| format!("expected non-negative integer, got '{tok}'"))
-    }
-
-    fn parse_f64(&mut self) -> Result<f64, String> {
-        let tok = self.parse_number_token()?;
-        tok.parse::<f64>()
-            .map_err(|_| format!("expected finite number, got '{tok}'"))
+        std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "invalid UTF-8 in number".into())
     }
 }
 
@@ -1127,6 +987,7 @@ pub fn finish_benchmark(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use super::*;
 
     #[test]

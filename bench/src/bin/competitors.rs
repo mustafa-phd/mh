@@ -4,6 +4,7 @@ use std::time::Duration;
 use bench::{
     baseline_usage_options, bench_ns_per_iter, build_chunked_payload,
     build_chunked_payload_with_trailers, build_http_request_payloads, finish_benchmark,
+    parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure,
     preload_baseline, run_step_full, run_step_full_with_trailers, BaselineCli, BenchReport,
 };
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
@@ -109,51 +110,6 @@ const SAMPLE_TRAILERS: &[u8] = concat!(
 .as_bytes();
 
 // --- Head parser entry points ---
-
-#[inline]
-fn parse_marb_normal(buf: &[u8], out: &mut marbhttp_header::span::Request) -> usize {
-    match marbhttp_header::span::parse_request(buf, out) {
-        Ok(n) => n + out.count,
-        Err(_) => 0,
-    }
-}
-
-#[inline]
-fn parse_marb_lazy(buf: &[u8]) -> usize {
-    match marbhttp_header::lazy::parse_head(buf) {
-        Ok((h, n)) => n + h.headers_end as usize,
-        Err(_) => 0,
-    }
-}
-
-#[inline]
-fn parse_marb_lazy_host(buf: &[u8]) -> usize {
-    match marbhttp_header::lazy::parse_head(buf) {
-        Ok((h, n)) => {
-            let v = marbhttp_header::lazy::get_header(buf, &h, b"Host");
-            n + v.map(|s| s.len as usize).unwrap_or(0)
-        }
-        Err(_) => 0,
-    }
-}
-
-#[inline]
-fn parse_marb_secure(buf: &[u8], out: &mut marbhttp_header::span::Request) -> usize {
-    match marbhttp_header::span::parse_request_secure_default(buf, out) {
-        Ok(marbhttp_header::span::SecureStatus::Complete(o)) => o.consumed + o.header_count,
-        _ => 0,
-    }
-}
-
-#[inline]
-fn parse_httparse(buf: &[u8]) -> usize {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    match req.parse(buf) {
-        Ok(httparse::Status::Complete(n)) => n + req.headers.len(),
-        _ => 0,
-    }
-}
 
 #[inline]
 fn parse_ntex_headers<const N: usize>(buf: &[u8], mut pos: usize) -> Option<(usize, usize)> {
@@ -288,85 +244,85 @@ where
     }
 }
 
+#[inline(always)]
+fn parse_httparse_chunk_size(s: &[u8]) -> Option<(usize, usize)> {
+    match httparse::parse_chunk_size(s) {
+        Ok(httparse::Status::Complete((c, n))) => Some((c, n as usize)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn parse_ntex_chunk_size(s: &[u8]) -> Option<(usize, usize)> {
+    match ntex_httparse::parse_chunk_size(s) {
+        Ok(ntex_httparse::Status::Complete((c, n))) => Some((c, n as usize)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn finish_no_trailers(buf: &[u8], pos: usize, total: usize) -> usize {
+    if buf.get(pos..pos + 2) == Some(b"\r\n") { total } else { 0 }
+}
+
 #[inline]
 fn decode_httparse_chunked(buf: &[u8]) -> usize {
-    decode_chunked_loop(
-        buf,
-        |s| match httparse::parse_chunk_size(s) {
-            Ok(httparse::Status::Complete((consumed, size))) => Some((consumed, size as usize)),
-            _ => None,
-        },
-        |buf, pos, total| {
-            // Consume trailing CRLF (no trailers in these payloads).
-            if buf.get(pos..pos + 2) == Some(b"\r\n") {
-                total
-            } else {
-                0
-            }
-        },
-    )
+    decode_chunked_loop(buf, parse_httparse_chunk_size, finish_no_trailers)
 }
 
 #[inline]
 fn decode_httparse_chunked_trailers(buf: &[u8]) -> (usize, usize) {
-    decode_chunked_loop(
-        buf,
-        |s| match httparse::parse_chunk_size(s) {
-            Ok(httparse::Status::Complete((consumed, size))) => Some((consumed, size as usize)),
-            _ => None,
-        },
-        |buf, pos, total| {
-            let mut trailers = [httparse::EMPTY_HEADER; 16];
-            match httparse::parse_headers(&buf[pos..], &mut trailers) {
-                Ok(httparse::Status::Complete((t_consumed, parsed))) => {
-                    black_box(parsed);
-                    if pos + t_consumed == buf.len() {
-                        (total, parsed.len())
-                    } else {
-                        (0, 0)
-                    }
-                }
-                _ => (0, 0),
+    decode_chunked_loop(buf, parse_httparse_chunk_size, |buf, pos, total| {
+        let mut trailers = [httparse::EMPTY_HEADER; 16];
+        match httparse::parse_headers(&buf[pos..], &mut trailers) {
+            Ok(httparse::Status::Complete((t_consumed, parsed))) if pos + t_consumed == buf.len() => {
+                black_box(parsed);
+                (total, parsed.len())
             }
-        },
-    )
+            _ => (0, 0),
+        }
+    })
 }
 
 #[inline]
 fn decode_ntex_chunked(buf: &[u8]) -> usize {
-    decode_chunked_loop(
-        buf,
-        |s| match ntex_httparse::parse_chunk_size(s) {
-            Ok(ntex_httparse::Status::Complete((consumed, size))) => {
-                Some((consumed, size as usize))
-            }
-            _ => None,
-        },
-        |buf, pos, total| {
-            if buf.get(pos..pos + 2) == Some(b"\r\n") {
-                total
-            } else {
-                0
-            }
-        },
-    )
+    decode_chunked_loop(buf, parse_ntex_chunk_size, finish_no_trailers)
 }
 
 #[inline]
 fn decode_ntex_chunked_trailers(buf: &[u8]) -> (usize, usize) {
-    decode_chunked_loop(
-        buf,
-        |s| match ntex_httparse::parse_chunk_size(s) {
-            Ok(ntex_httparse::Status::Complete((consumed, size))) => {
-                Some((consumed, size as usize))
-            }
-            _ => None,
-        },
-        |buf, pos, total| match parse_ntex_headers::<16>(buf, pos) {
+    decode_chunked_loop(buf, parse_ntex_chunk_size, |buf, pos, total| {
+        match parse_ntex_headers::<16>(buf, pos) {
             Some((end, count)) if end == buf.len() => (total, count),
             _ => (0, 0),
-        },
-    )
+        }
+    })
+}
+
+fn print_speedup_summary(
+    title: &str,
+    payload_w: usize,
+    base_hdr: &str,
+    sec_hdr: &str,
+    sec_w: usize,
+    rows: &[(&str, usize, f64, f64, f64, f64)],
+) {
+    println!("\n### {title}");
+    println!(
+        "| {:<payload_w$} | {:>5} | {:>11} | {:>sec_w$} | {:>10} | {:>13} |",
+        "Payload", "Bytes", base_hdr, sec_hdr, "httparse", "ntex-httparse"
+    );
+    println!(
+        "|{:-<pw$}|{:-<7}|{:-<13}|{:-<sw$}|{:-<12}|{:-<15}|",
+        "", "", "", "", "", "", pw = payload_w + 2, sw = sec_w + 2
+    );
+    let sec_num_w = sec_w - 2;
+    for (label, len, base_ns, sec_ns, hp_x, ntex_x) in rows {
+        println!(
+            "| {:<payload_w$} | {:>5} | {:>9.1}ns | {:>sec_num_w$.1}ns | {:>9.2}x | {:>12.2}x |",
+            label, len, base_ns, sec_ns, hp_x, ntex_x
+        );
+    }
 }
 
 fn print_table(title: &str, results: &[BenchResult], baseline_ns: f64, baseline_label: &str) {
@@ -737,67 +693,43 @@ fn bench_chunked_body(
     rows
 }
 
+#[inline]
+fn parse_range_bytes(val: &[u8]) -> usize {
+    http_range_header::parse_range_header(std::str::from_utf8(val).unwrap())
+        .map_or(0, |r| r.len())
+}
+
 fn bench_range_request(range_req: &[u8], range_val: &str) -> ([BenchResult; 4], [usize; 4]) {
     let r_range_only = run_bench("http-range-header", range_val.len(), || {
-        http_range_header::parse_range_header(black_box(range_val))
-            .map(|r| r.len())
-            .unwrap_or(0)
+        http_range_header::parse_range_header(black_box(range_val)).map_or(0, |r| r.len())
     });
     let r_marb_range = run_bench("marb-lazy+range", range_req.len(), || {
-        match marbhttp_header::lazy::parse_head(black_box(range_req)) {
-            Ok((h, _)) => match marbhttp_header::lazy::get_header(range_req, &h, b"Range") {
-                Some(sp) => {
-                    let s = std::str::from_utf8(
-                        &range_req[sp.off as usize..(sp.off + sp.len) as usize],
-                    )
-                    .unwrap();
-                    http_range_header::parse_range_header(s)
-                        .map(|r| r.len())
-                        .unwrap_or(0)
-                }
-                None => 0,
-            },
-            Err(_) => 0,
-        }
+        marbhttp_header::lazy::parse_head(black_box(range_req))
+            .ok()
+            .and_then(|(h, _)| marbhttp_header::lazy::get_header(range_req, &h, b"Range"))
+            .map_or(0, |sp| parse_range_bytes(sp.as_slice(range_req)))
     });
     let r_hp_range = run_bench("httparse+range", range_req.len(), || {
         let mut hdrs = [httparse::EMPTY_HEADER; 16];
         let mut req = httparse::Request::new(&mut hdrs);
-        match req.parse(black_box(range_req)) {
-            Ok(httparse::Status::Complete(_)) => {
-                for h in req.headers.iter() {
-                    if h.name.eq_ignore_ascii_case("Range") {
-                        let s = std::str::from_utf8(h.value).unwrap();
-                        return http_range_header::parse_range_header(s)
-                            .map(|r| r.len())
-                            .unwrap_or(0);
-                    }
-                }
-                0
-            }
-            _ => 0,
+        if matches!(req.parse(black_box(range_req)), Ok(httparse::Status::Complete(_))) {
+            return req
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("Range"))
+                .map_or(0, |h| parse_range_bytes(h.value));
         }
+        0
     });
     let r_marb_norm_range = run_bench("marb-norm+range", range_req.len(), || {
         let mut out = marbhttp_header::span::Request::default();
-        match marbhttp_header::span::parse_request(black_box(range_req), &mut out) {
-            Ok(_) => {
-                for h in &out.headers[..out.count] {
-                    let name =
-                        &range_req[h.name.off as usize..(h.name.off + h.name.len) as usize];
-                    if name.eq_ignore_ascii_case(b"Range") {
-                        let val = &range_req
-                            [h.value.off as usize..(h.value.off + h.value.len) as usize];
-                        let s = std::str::from_utf8(val).unwrap();
-                        return http_range_header::parse_range_header(s)
-                            .map(|r| r.len())
-                            .unwrap_or(0);
-                    }
-                }
-                0
-            }
-            Err(_) => 0,
+        if marbhttp_header::span::parse_request(black_box(range_req), &mut out).is_ok() {
+            return out
+                .headers_iter(range_req)
+                .find(|(k, _)| k.eq_ignore_ascii_case(b"Range"))
+                .map_or(0, |(_, v)| parse_range_bytes(v));
         }
+        0
     });
     (
         [r_marb_norm_range, r_marb_range, r_hp_range, r_range_only],
@@ -950,21 +882,14 @@ fn main() {
     }
 
     if sink.is_markdown() {
-        println!("\n### HTTP/1.x Head Speedup Summary (competitor / marb-normal)");
-        println!(
-            "| {:<8} | {:>5} | {:>11} | {:>11} | {:>10} | {:>13} |",
-            "Payload", "Bytes", "marb-normal", "marb-secure", "httparse", "ntex-httparse"
+        print_speedup_summary(
+            "HTTP/1.x Head Speedup Summary (competitor / marb-normal)",
+            8,
+            "marb-normal",
+            "marb-secure",
+            11,
+            &summary_rows,
         );
-        println!(
-            "|{:-<10}|{:-<7}|{:-<13}|{:-<13}|{:-<12}|{:-<15}|",
-            "", "", "", "", "", ""
-        );
-        for (label, len, norm_ns, sec_ns, hp_x, ntex_x) in &summary_rows {
-            println!(
-                "| {:<8} | {:>5} | {:>9.1}ns | {:>9.1}ns | {:>9.2}x | {:>12.2}x |",
-                label, len, norm_ns, sec_ns, hp_x, ntex_x
-            );
-        }
     }
 
     // Section 2: HTTP/1.x Response Head Parsing (Markdown/JSON only)
@@ -1014,21 +939,14 @@ fn main() {
         }
 
         if sink.is_markdown() {
-            println!("\n### HTTP/1.x Response Head Speedup Summary (competitor / marb-resp)");
-            println!(
-                "| {:<10} | {:>5} | {:>11} | {:>16} | {:>10} | {:>13} |",
-                "Payload", "Bytes", "marb-resp", "marb-resp-secure", "httparse", "ntex-httparse"
+            print_speedup_summary(
+                "HTTP/1.x Response Head Speedup Summary (competitor / marb-resp)",
+                10,
+                "marb-resp",
+                "marb-resp-secure",
+                16,
+                &resp_summary_rows,
             );
-            println!(
-                "|{:-<12}|{:-<7}|{:-<13}|{:-<18}|{:-<12}|{:-<15}|",
-                "", "", "", "", "", ""
-            );
-            for (label, len, resp_ns, sec_ns, hp_x, ntex_x) in &resp_summary_rows {
-                println!(
-                    "| {:<10} | {:>5} | {:>9.1}ns | {:>14.1}ns | {:>9.2}x | {:>12.2}x |",
-                    label, len, resp_ns, sec_ns, hp_x, ntex_x
-                );
-            }
         }
     }
 

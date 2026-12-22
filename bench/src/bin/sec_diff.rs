@@ -16,6 +16,7 @@ use bench::diff_oracle::{
     verify_chunked_parity, verify_lazy_against_span, verify_request_resume_parity,
     verify_response_resume_parity, ParseVerdict,
 };
+use bench::DiffReport;
 use marbhttp_header::{lazy, span};
 
 const RESP_SAMPLE: &[u8] = concat!(
@@ -53,7 +54,14 @@ struct SecDiffReport {
     chunked_mismatches: usize,
 }
 
-impl SecDiffReport {
+fn record_capped(counter: &mut usize, limit: usize, msg: impl FnOnce() -> String) {
+    *counter += 1;
+    if *counter <= limit {
+        println!("{}", msg());
+    }
+}
+
+impl DiffReport for SecDiffReport {
     fn has_failures(&self) -> bool {
         self.mism > 0
             || self.response_mism > 0
@@ -66,14 +74,6 @@ impl SecDiffReport {
             || self.resume_mismatches > 0
             || self.chunked_mismatches > 0
     }
-
-    fn exit_code(&self) -> ExitCode {
-        if self.has_failures() {
-            ExitCode::FAILURE
-        } else {
-            ExitCode::SUCCESS
-        }
-    }
 }
 
 fn run_sec_diff() -> SecDiffReport {
@@ -84,103 +84,64 @@ fn run_sec_diff() -> SecDiffReport {
     for len in 0..=hparse.len() {
         let buf = &hparse[..len];
         report.truncation_total += 1;
-        let a = parse_strict_marb_request(buf);
-        let b = parse_httparse_request(buf);
+        let (a, b) = (parse_strict_marb_request(buf), parse_httparse_request(buf));
         if a != b {
-            report.mism += 1;
-            if report.mism <= 5 {
-                println!("REQ-STRICT-DIFF trunc={len} marb={a:?} up={b:?}");
-            }
+            record_capped(&mut report.mism, 5, || format!("REQ-STRICT-DIFF trunc={len} marb={a:?} up={b:?}"));
         }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) =
-            (&a, parse_ntex_request(buf))
-        {
+        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_request(buf)) {
             if let Err(err) = request_matches_ntex(ms, &ns) {
-                report.ntex_mism += 1;
-                if report.ntex_mism <= 5 {
-                    println!("REQ-NTEX-DIFF trunc={len} {err}");
-                }
+                record_capped(&mut report.ntex_mism, 5, || format!("REQ-NTEX-DIFF trunc={len} {err}"));
             }
         }
-        // fast/lazy/secure never panic, pos <= len
         let mut out = span::Request::default();
         if let Ok(n) = span::parse_request(buf, &mut out) {
-            assert!(
-                n <= len && out.count <= 64,
-                "fast pos/count out of range trunc={len}"
-            );
+            assert!(n <= len && out.count <= 64, "fast pos/count out of range trunc={len}");
         }
         if let Ok((_, n)) = lazy::parse_head(buf) {
             assert!(n <= len, "lazy pos out of range");
         }
         let mut fout = span::Request::default();
-        if let Ok(span::SecureStatus::Complete(outcome)) =
+        if let Ok(span::SecureStatus::Complete(o)) =
             span::parse_request_secure(buf, &mut fout, &span::SecureConfig::default())
         {
-            if outcome.consumed > len || outcome.header_count > 64 || fout.count > 64 {
-                report.secure_oob += 1;
-                if report.secure_oob <= 5 {
-                    println!(
-                        "SECURE-REQ-OOB trunc={len} consumed={} header_count={} fout_count={}",
-                        outcome.consumed, outcome.header_count, fout.count
-                    );
-                }
+            if o.consumed > len || o.header_count > 64 || fout.count > 64 {
+                record_capped(&mut report.secure_oob, 5, || {
+                    format!("SECURE-REQ-OOB trunc={len} consumed={} header_count={} fout_count={}", o.consumed, o.header_count, fout.count)
+                });
             }
         }
     }
-    println!(
-        "strict-req-truncations total={} mismatches={}",
-        report.truncation_total, report.mism
-    );
+    println!("strict-req-truncations total={} mismatches={}", report.truncation_total, report.mism);
 
     // 2. Byte-by-byte truncations of response input
     for len in 0..=RESP_SAMPLE.len() {
         let buf = &RESP_SAMPLE[..len];
         report.response_truncation_total += 1;
-        let a = parse_strict_marb_response(buf);
-        let b = parse_httparse_response(buf);
+        let (a, b) = (parse_strict_marb_response(buf), parse_httparse_response(buf));
         if a != b {
-            report.response_mism += 1;
-            if report.response_mism <= 5 {
-                println!("RESP-STRICT-DIFF trunc={len} marb={a:?} up={b:?}");
-            }
+            record_capped(&mut report.response_mism, 5, || format!("RESP-STRICT-DIFF trunc={len} marb={a:?} up={b:?}"));
         }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) =
-            (&a, parse_ntex_response(buf))
-        {
+        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_response(buf)) {
             if let Err(err) = response_matches_ntex(ms, &ns) {
-                report.ntex_mism += 1;
-                if report.ntex_mism <= 5 {
-                    println!("RESP-NTEX-DIFF trunc={len} {err}");
-                }
+                record_capped(&mut report.ntex_mism, 5, || format!("RESP-NTEX-DIFF trunc={len} {err}"));
             }
         }
         let mut rout = span::Response::default();
         if let Ok(n) = span::parse_response(buf, &mut rout) {
-            assert!(
-                n <= len && rout.count <= 64,
-                "fast resp pos/count out of range trunc={len}"
-            );
+            assert!(n <= len && rout.count <= 64, "fast resp pos/count out of range trunc={len}");
         }
         let mut srout = span::Response::default();
-        if let Ok(span::SecureResponseStatus::Complete(outcome)) =
+        if let Ok(span::SecureResponseStatus::Complete(o)) =
             span::parse_response_secure(buf, &mut srout, &span::SecureConfig::default())
         {
-            if outcome.consumed > len || outcome.header_count > 64 || srout.count > 64 {
-                report.secure_oob += 1;
-                if report.secure_oob <= 5 {
-                    println!(
-                        "SECURE-RESP-OOB trunc={len} consumed={} header_count={} srout_count={}",
-                        outcome.consumed, outcome.header_count, srout.count
-                    );
-                }
+            if o.consumed > len || o.header_count > 64 || srout.count > 64 {
+                record_capped(&mut report.secure_oob, 5, || {
+                    format!("SECURE-RESP-OOB trunc={len} consumed={} header_count={} srout_count={}", o.consumed, o.header_count, srout.count)
+                });
             }
         }
     }
-    println!(
-        "strict-resp-truncations total={} mismatches={}",
-        report.response_truncation_total, report.response_mism
-    );
+    println!("strict-resp-truncations total={} mismatches={}", report.response_truncation_total, report.response_mism);
 
     // 3. Hand-crafted adversarial request cases
     let req_cases: &[&[u8]] = &[
@@ -203,29 +164,20 @@ fn run_sec_diff() -> SecDiffReport {
     ];
     report.hand_cases_total = req_cases.len();
     for (i, &buf) in req_cases.iter().enumerate() {
-        let a = parse_strict_marb_request(buf);
-        let b = parse_httparse_request(buf);
+        let (a, b) = (parse_strict_marb_request(buf), parse_httparse_request(buf));
         if a != b {
-            report.cm += 1;
-            println!("REQ-CASE-DIFF {i} marb={a:?} up={b:?}");
+            record_capped(&mut report.cm, usize::MAX, || format!("REQ-CASE-DIFF {i} marb={a:?} up={b:?}"));
         }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) =
-            (&a, parse_ntex_request(buf))
-        {
+        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_request(buf)) {
             if let Err(err) = request_matches_ntex(ms, &ns) {
-                report.ntex_mism += 1;
-                println!("REQ-CASE-NTEX-DIFF {i} {err}");
+                record_capped(&mut report.ntex_mism, usize::MAX, || format!("REQ-CASE-NTEX-DIFF {i} {err}"));
             }
         }
         if let Err(err) = verify_request_resume_parity(buf, i) {
-            report.resume_mismatches += 1;
-            println!("REQ-CASE-RESUME-DIFF {i} {err}");
+            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("REQ-CASE-RESUME-DIFF {i} {err}"));
         }
     }
-    println!(
-        "req-hand-cases mismatches={}/{}",
-        report.cm, report.hand_cases_total
-    );
+    println!("req-hand-cases mismatches={}/{}", report.cm, report.hand_cases_total);
 
     // 4. Hand-crafted adversarial response cases
     let resp_cases: &[&[u8]] = &[
@@ -244,29 +196,20 @@ fn run_sec_diff() -> SecDiffReport {
     ];
     report.response_hand_cases_total = resp_cases.len();
     for (i, &buf) in resp_cases.iter().enumerate() {
-        let a = parse_strict_marb_response(buf);
-        let b = parse_httparse_response(buf);
+        let (a, b) = (parse_strict_marb_response(buf), parse_httparse_response(buf));
         if a != b {
-            report.response_cm += 1;
-            println!("RESP-CASE-DIFF {i} marb={a:?} up={b:?}");
+            record_capped(&mut report.response_cm, usize::MAX, || format!("RESP-CASE-DIFF {i} marb={a:?} up={b:?}"));
         }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) =
-            (&a, parse_ntex_response(buf))
-        {
+        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_response(buf)) {
             if let Err(err) = response_matches_ntex(ms, &ns) {
-                report.ntex_mism += 1;
-                println!("RESP-CASE-NTEX-DIFF {i} {err}");
+                record_capped(&mut report.ntex_mism, usize::MAX, || format!("RESP-CASE-NTEX-DIFF {i} {err}"));
             }
         }
         if let Err(err) = verify_response_resume_parity(buf, i) {
-            report.resume_mismatches += 1;
-            println!("RESP-CASE-RESUME-DIFF {i} {err}");
+            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("RESP-CASE-RESUME-DIFF {i} {err}"));
         }
     }
-    println!(
-        "resp-hand-cases mismatches={}/{}",
-        report.response_cm, report.response_hand_cases_total
-    );
+    println!("resp-hand-cases mismatches={}/{}", report.response_cm, report.response_hand_cases_total);
 
     // 5. Fast span vs strict vs lazy vs resumable on valid requests & responses
     for (i, buf) in [
@@ -277,23 +220,18 @@ fn run_sec_diff() -> SecDiffReport {
     .iter()
     .enumerate()
     {
-        let span_res = parse_span_marb_request(buf);
-        let strict_res = parse_strict_marb_request(buf);
-        match (span_res, strict_res) {
+        match (parse_span_marb_request(buf), parse_strict_marb_request(buf)) {
             (Ok(s_snap), ParseVerdict::Complete(st_snap)) if s_snap == st_snap => {
                 if let Err(err) = verify_lazy_against_span(buf, &s_snap) {
-                    report.lazy_mismatches += 1;
-                    println!("FAST-VS-LAZY-DIFF {i} {err}");
+                    record_capped(&mut report.lazy_mismatches, usize::MAX, || format!("FAST-VS-LAZY-DIFF {i} {err}"));
                 }
             }
-            (a, b) => {
-                report.fast_strict_mismatches += 1;
-                println!("FAST-VS-STRICT-REQ-DIFF {i} fast={a:?} strict={b:?}");
-            }
+            (a, b) => record_capped(&mut report.fast_strict_mismatches, usize::MAX, || {
+                format!("FAST-VS-STRICT-REQ-DIFF {i} fast={a:?} strict={b:?}")
+            }),
         }
         if let Err(err) = verify_request_resume_parity(buf, i) {
-            report.resume_mismatches += 1;
-            println!("FAST-REQ-RESUME-DIFF {i} {err}");
+            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("FAST-REQ-RESUME-DIFF {i} {err}"));
         }
     }
 
@@ -305,16 +243,14 @@ fn run_sec_diff() -> SecDiffReport {
     .iter()
     .enumerate()
     {
-        let span_res = parse_span_marb_response(buf);
-        let strict_res = parse_strict_marb_response(buf);
-        if !matches!((span_res, strict_res), (Ok(s_snap), ParseVerdict::Complete(st_snap)) if s_snap == st_snap)
-        {
-            report.fast_strict_mismatches += 1;
-            println!("FAST-VS-STRICT-RESP-DIFF {i}");
+        if !matches!(
+            (parse_span_marb_response(buf), parse_strict_marb_response(buf)),
+            (Ok(s_snap), ParseVerdict::Complete(st_snap)) if s_snap == st_snap
+        ) {
+            record_capped(&mut report.fast_strict_mismatches, usize::MAX, || format!("FAST-VS-STRICT-RESP-DIFF {i}"));
         }
         if let Err(err) = verify_response_resume_parity(buf, i) {
-            report.resume_mismatches += 1;
-            println!("FAST-RESP-RESUME-DIFF {i} {err}");
+            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("FAST-RESP-RESUME-DIFF {i} {err}"));
         }
     }
 
@@ -322,10 +258,7 @@ fn run_sec_diff() -> SecDiffReport {
     for len in 0..=CHUNKED_SAMPLE.len() {
         report.chunked_truncation_total += 1;
         if let Err(err) = verify_chunked_parity(&CHUNKED_SAMPLE[..len]) {
-            report.chunked_mismatches += 1;
-            if report.chunked_mismatches <= 5 {
-                println!("CHUNKED-TRUNC-DIFF len={len} {err}");
-            }
+            record_capped(&mut report.chunked_mismatches, 5, || format!("CHUNKED-TRUNC-DIFF len={len} {err}"));
         }
     }
     let chunked_adversarial: &[&[u8]] = &[
@@ -341,8 +274,7 @@ fn run_sec_diff() -> SecDiffReport {
     ];
     for (i, &case) in chunked_adversarial.iter().enumerate() {
         if let Err(err) = verify_chunked_parity(case) {
-            report.chunked_mismatches += 1;
-            println!("CHUNKED-CASE-DIFF {i} {err}");
+            record_capped(&mut report.chunked_mismatches, usize::MAX, || format!("CHUNKED-CASE-DIFF {i} {err}"));
         }
     }
     println!(
@@ -395,39 +327,15 @@ mod tests {
 
         for failing in [
             SecDiffReport { mism: 1, ..clean },
-            SecDiffReport {
-                response_mism: 1,
-                ..clean
-            },
-            SecDiffReport {
-                ntex_mism: 1,
-                ..clean
-            },
+            SecDiffReport { response_mism: 1, ..clean },
+            SecDiffReport { ntex_mism: 1, ..clean },
             SecDiffReport { cm: 1, ..clean },
-            SecDiffReport {
-                response_cm: 1,
-                ..clean
-            },
-            SecDiffReport {
-                fast_strict_mismatches: 1,
-                ..clean
-            },
-            SecDiffReport {
-                secure_oob: 1,
-                ..clean
-            },
-            SecDiffReport {
-                lazy_mismatches: 1,
-                ..clean
-            },
-            SecDiffReport {
-                resume_mismatches: 1,
-                ..clean
-            },
-            SecDiffReport {
-                chunked_mismatches: 1,
-                ..clean
-            },
+            SecDiffReport { response_cm: 1, ..clean },
+            SecDiffReport { fast_strict_mismatches: 1, ..clean },
+            SecDiffReport { secure_oob: 1, ..clean },
+            SecDiffReport { lazy_mismatches: 1, ..clean },
+            SecDiffReport { resume_mismatches: 1, ..clean },
+            SecDiffReport { chunked_mismatches: 1, ..clean },
         ] {
             assert!(failing.has_failures(), "expected failure for {failing:?}");
             assert_eq!(failing.exit_code(), ExitCode::FAILURE);
