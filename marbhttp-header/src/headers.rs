@@ -1092,14 +1092,9 @@ pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Heade
             skip_invalid_line(buf, &mut pos, Error::HeaderName)?;
             continue 'headers;
         }
-        if colon_pos.is_none() {
-            if p >= buf.len() { return Ok(Status::Partial); }
-            if !cfg.ignore { return Err(Error::HeaderName); }
-            skip_invalid_line(buf, &mut pos, Error::HeaderName)?;
-            continue 'headers;
-        }
-        let colon = colon_pos.unwrap();
-        let _ = name_end;
+        let Some(colon) = colon_pos else {
+            return Ok(Status::Partial);
+        };
         let name = unsafe { core::str::from_utf8_unchecked(&buf[line_start..name_end]) };
         let mut vpos = colon + 1;
         let mut value_start: usize = 0;
@@ -1213,129 +1208,98 @@ fn skip_invalid_line(buf: &[u8], pos: &mut usize, err: Error) -> core::result::R
 mod tier_parity_tests {
     use super::*;
     use crate::EMPTY_HEADER;
-    use std::string::String;
-    use std::vec::Vec;
+    use std::{string::String, vec::Vec};
 
     type Snap = (Result<(usize, usize)>, Vec<(String, Vec<u8>)>);
 
-    fn snapshot<'a>(res: Result<(usize, usize)>, headers: &[Header<'a>]) -> Snap {
+    fn snapshot<'a>(res: Result<(usize, usize)>, hs: &[Header<'a>]) -> Snap {
         let parsed = match res {
-            Ok(Status::Complete((_, count))) => headers[..count]
-                .iter()
-                .map(|h| (String::from(h.name), h.value.to_vec()))
-                .collect(),
+            Ok(Status::Complete((_, n))) => hs[..n].iter().map(|h| (String::from(h.name), h.value.to_vec())).collect(),
             _ => Vec::new(),
         };
         (res, parsed)
     }
 
-    fn run_scalar(buf: &[u8], start: usize, cap: usize) -> Snap {
+    fn run_scalar_cfg(buf: &[u8], start: usize, cap: usize, cfg: Cfg) -> Snap {
         let mut hs = vec![EMPTY_HEADER; cap];
-        let res = parse_headers_scalar(buf, start, hs.as_mut_ptr(), cap, Cfg::default());
+        let res = parse_headers_scalar(buf, start, hs.as_mut_ptr(), cap, cfg);
         snapshot(res, &hs)
     }
 
+    fn active_feats() -> Vec<u8> {
+        let mut feats = vec![0u8, crate::simd::feature_bits()];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if crate::simd::has_sse42() { feats.push(crate::simd::FEAT_SSE42); }
+            if crate::simd::has_avx2() { feats.push(crate::simd::FEAT_AVX2); }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::has_avx512() { feats.push(crate::simd::FEAT_AVX512 | crate::simd::FEAT_AVX2); }
+        feats
+    }
+
     fn assert_all_tiers_match_scalar(buf: &[u8], start: usize, cap: usize) {
-        let expected = run_scalar(buf, start, cap);
+        let expected = run_scalar_cfg(buf, start, cap, Cfg::default());
         macro_rules! check {
             ($label:expr, $call:expr) => {{
                 let mut hs = vec![EMPTY_HEADER; cap];
                 let res = ($call)(hs.as_mut_ptr());
-                assert_eq!(snapshot(res, &hs), expected, "{} mismatch on start={} cap={} buf={:?}", $label, start, cap, buf);
+                assert_eq!(snapshot(res, &hs), expected, "{} mismatch start={} cap={} buf={:?}", $label, start, cap, buf);
             }};
         }
-
         check!("SWAR", |p| parse_headers_swar(buf, start, p, cap));
-        check!("simd(0)", |p| parse_headers_simd(buf, start, p, cap, 0));
-        check!("simd(runtime)", |p| parse_headers_simd(buf, start, p, cap, crate::simd::feature_bits()));
-
+        for feat in active_feats() {
+            check!("simd", |p| parse_headers_simd(buf, start, p, cap, feat));
+        }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if crate::simd::has_sse42() {
-                check!("SSE4.2", |p| unsafe { parse_headers_sse42(buf, start, p, cap) });
-                check!("simd(SSE4.2)", |p| parse_headers_simd(buf, start, p, cap, crate::simd::FEAT_SSE42));
-            }
-            if crate::simd::has_avx2() {
-                if buf.len() >= 32 {
-                    check!("AVX2", |p| unsafe { parse_headers_avx2(buf, start, p, cap) });
-                }
-                check!("simd(AVX2)", |p| parse_headers_simd(buf, start, p, cap, crate::simd::FEAT_AVX2));
-            }
+            if crate::simd::has_sse42() { check!("SSE4.2", |p| unsafe { parse_headers_sse42(buf, start, p, cap) }); }
+            if crate::simd::has_avx2() && buf.len() >= 32 { check!("AVX2", |p| unsafe { parse_headers_avx2(buf, start, p, cap) }); }
         }
-
         #[cfg(target_arch = "x86_64")]
-        if crate::simd::has_avx512() {
-            if buf.len() >= 64 {
-                check!("AVX-512", |p| unsafe { parse_headers_avx512(buf, start, p, cap) });
-            }
-            check!("simd(AVX-512)", |p| {
-                parse_headers_simd(buf, start, p, cap, crate::simd::FEAT_AVX512 | crate::simd::FEAT_AVX2)
-            });
-        }
-
+        if crate::simd::has_avx512() && buf.len() >= 64 { check!("AVX-512", |p| unsafe { parse_headers_avx512(buf, start, p, cap) }); }
         #[cfg(target_arch = "aarch64")]
-        if buf.len() >= 64 {
-            check!("NEON", |p| unsafe { parse_headers_neon(buf, start, p, cap) });
+        if buf.len() >= 64 { check!("NEON", |p| unsafe { parse_headers_neon(buf, start, p, cap) }); }
+    }
+
+    fn assert_with_cfg_matches_scalar(buf: &[u8], start: usize, cap: usize, cfg: Cfg) {
+        let expected = run_scalar_cfg(buf, start, cap, cfg);
+        for feat in active_feats() {
+            let mut hs = vec![EMPTY_HEADER; cap];
+            let res = parse_headers_with_cfg(buf, start, hs.as_mut_ptr(), cap, cfg, feat);
+            assert_eq!(snapshot(res, &hs), expected, "cfg mismatch feat={feat} cfg={cfg:?} start={start} cap={cap} buf={buf:?}");
         }
     }
 
     #[test]
     fn test_strict_tiers_valid_and_truncated_prefixes() {
         let cases: &[&[u8]] = &[
-            b"\r\n",
-            b"\n",
-            b"Host: example.com\r\n\r\n",
-            b"Host: example.com\n\n",
+            b"\r\n", b"\n", b"Host: example.com\r\n\r\n", b"Host: example.com\n\n",
             b"A: \r\nB:\t\r\nC:no-space\r\nD: \t val\twith\ttabs \t \r\n\r\n",
             b"X-Obs: \x80\xff\xe3\x81\xb2\r\nContent-Length: 42\r\n\r\n",
             b"Host: www.kittyhell.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6)\r\nAccept: */*\r\n\r\n",
         ];
         for &case in cases {
-            for len in 0..=case.len() {
-                assert_all_tiers_match_scalar(&case[..len], 0, 16);
-            }
+            for len in 0..=case.len() { assert_all_tiers_match_scalar(&case[..len], 0, 16); }
         }
     }
 
     #[test]
     fn test_strict_tiers_malformed_and_error_variants() {
         let cases: &[(&[u8], usize)] = &[
-            // Leading invalid bytes -> HeaderName / NewLine
-            (b"\rX", 4),
-            (b"Host: a\r\n\rX", 4),
-            (b" Host: a\r\n\r\n", 4),
-            (b"\tHost: a\r\n\r\n", 4),
-            (b"\x00Host: a\r\n\r\n", 4),
-            (b"\x7fHost: a\r\n\r\n", 4),
-            (b": value\r\n\r\n", 4),
-            (b"(Bad): value\r\n\r\n", 4),
-            (b"\x80Bad: value\r\n\r\n", 4),
-            // Mid-name invalid bytes -> HeaderName
-            (b"Bad Name: value\r\n\r\n", 4),
-            (b"Bad(Name): value\r\n\r\n", 4),
-            (b"Bad\r\nHost: a\r\n\r\n", 4),
-            (b"Bad\nHost: a\r\n\r\n", 4),
-            (b"Bad\x00Name: value\r\n\r\n", 4),
-            (b"Bad\x80Name: value\r\n\r\n", 4),
-            // Value invalid bytes -> HeaderValue
-            (b"Host: foo\rbar\r\n\r\n", 4),
-            (b"Host: foo\x00bar\r\n\r\n", 4),
-            (b"Host: foo\x08bar\r\n\r\n", 4),
-            (b"Host: foo\x0bbar\r\n\r\n", 4),
-            (b"Host: foo\x1fbar\r\n\r\n", 4),
-            (b"Host: foo\x7fbar\r\n\r\n", 4),
-            // TooManyHeaders vs malformed/partial ordering
-            (b"A: 1\r\nB: 2\r\n\r\n", 0),
-            (b"A: 1\r\nB: 2\r\n\r\n", 1),
-            (b"A: 1\r\nB: 2\r\n\r\n", 2),
-            (b"A: 1\r\nBad Name: 2\r\n\r\n", 1),
-            (b"A: 1\r\nB: bad\x00val\r\n\r\n", 1),
-            (b"A: 1\r\nB: partial", 1),
+            (b"\rX", 4), (b"Host: a\r\n\rX", 4), (b" Host: a\r\n\r\n", 4), (b"\tHost: a\r\n\r\n", 4),
+            (b"\x00Host: a\r\n\r\n", 4), (b"\x7fHost: a\r\n\r\n", 4), (b": value\r\n\r\n", 4),
+            (b"(Bad): value\r\n\r\n", 4), (b"\x80Bad: value\r\n\r\n", 4), (b"Bad Name: value\r\n\r\n", 4),
+            (b"Bad(Name): value\r\n\r\n", 4), (b"Bad\r\nHost: a\r\n\r\n", 4), (b"Bad\nHost: a\r\n\r\n", 4),
+            (b"Bad\x00Name: value\r\n\r\n", 4), (b"Bad\x80Name: value\r\n\r\n", 4),
+            (b"Host: foo\rbar\r\n\r\n", 4), (b"Host: foo\x00bar\r\n\r\n", 4), (b"Host: foo\x08bar\r\n\r\n", 4),
+            (b"Host: foo\x0bbar\r\n\r\n", 4), (b"Host: foo\x1fbar\r\n\r\n", 4), (b"Host: foo\x7fbar\r\n\r\n", 4),
+            (b"A: 1\r\nB: 2\r\n\r\n", 0), (b"A: 1\r\nB: 2\r\n\r\n", 1), (b"A: 1\r\nB: 2\r\n\r\n", 2),
+            (b"A: 1\r\nBad Name: 2\r\n\r\n", 1), (b"A: 1\r\nB: bad\x00val\r\n\r\n", 1), (b"A: 1\r\nB: partial", 1),
         ];
         for &(base, cap) in cases {
             assert_all_tiers_match_scalar(base, 0, cap);
-            // Also pad to >= 32 and >= 64 bytes so AVX2 and AVX-512 execute on every malformed case
-            for target_len in [32usize, 64usize] {
+            for target_len in [32usize, 64] {
                 if base.len() < target_len {
                     let mut padded = base.to_vec();
                     padded.resize(target_len, b'a');
@@ -1347,34 +1311,23 @@ mod tier_parity_tests {
 
     #[test]
     fn test_strict_tiers_boundary_lengths_31_32_63_64() {
-        for target_len in [31usize, 32, 33, 63, 64, 65] {
-            // Valid header filling exact length: "X: " (3) + val + "\r\n\r\n" (4)
-            let vlen = target_len - 7;
-            let mut valid = Vec::with_capacity(target_len);
-            valid.extend_from_slice(b"X: ");
-            valid.resize(3 + vlen, b'v');
+        for n in [31usize, 32, 33, 63, 64, 65] {
+            let mut valid = b"X: ".to_vec();
+            valid.resize(n - 4, b'v');
             valid.extend_from_slice(b"\r\n\r\n");
-            assert_eq!(valid.len(), target_len);
+            assert_eq!(valid.len(), n);
             assert_all_tiers_match_scalar(&valid, 0, 8);
 
-            // Truncated at exact length (missing final \n)
-            let mut trunc = valid.clone();
-            trunc[target_len - 1] = b'z';
+            let mut trunc = valid.clone(); trunc[n - 1] = b'z';
             assert_all_tiers_match_scalar(&trunc, 0, 8);
-
-            // Bad byte in value at the very last byte before \r\n\r\n
-            let mut bad_val = valid.clone();
-            bad_val[target_len - 5] = 0x7f;
+            let mut bad_val = valid.clone(); bad_val[n - 5] = 0x7f;
             assert_all_tiers_match_scalar(&bad_val, 0, 8);
 
-            // Long header name crossing 31/32/63/64
-            let nlen = target_len - 6; // name + ": v\r\n\r\n" -> wait: ":v\r\n\r\n" is 6
-            let mut long_name = vec![b'N'; nlen];
+            let mut long_name = vec![b'N'; n - 6];
             long_name.extend_from_slice(b":v\r\n\r\n");
-            assert_eq!(long_name.len(), target_len);
+            assert_eq!(long_name.len(), n);
             assert_all_tiers_match_scalar(&long_name, 0, 8);
 
-            // Non-zero start offset (simulating start-line prefix)
             let mut with_prefix = vec![b'P'; 17];
             with_prefix.extend_from_slice(&valid);
             assert_all_tiers_match_scalar(&with_prefix, 17, 8);
@@ -1384,116 +1337,44 @@ mod tier_parity_tests {
     #[test]
     fn test_strict_tiers_long_values_over_128_and_1024() {
         for vlen in [64usize, 128, 200, 1024, 1200] {
-            let mut buf = Vec::with_capacity(vlen + 32);
-            buf.extend_from_slice(b"X-Long: ");
-            buf.resize(buf.len() + vlen, b'a');
+            let mut buf = b"X-Long: ".to_vec();
+            buf.resize(8 + vlen, b'a');
             buf.extend_from_slice(b"\r\nX-Next: ok\r\n\r\n");
             assert_all_tiers_match_scalar(&buf, 0, 8);
-
-            // With HTAB inside the first 128B (exercises SSE4.2 probe TAB fallback)
-            let mut with_tab = buf.clone();
-            with_tab[20] = b'\t';
+            let mut with_tab = buf.clone(); with_tab[20] = b'\t';
             assert_all_tiers_match_scalar(&with_tab, 0, 8);
-
-            // With invalid byte after 128B (exercises SSE4.2 tail + AVX2/AVX-512 ensure_value! loop)
             if vlen >= 200 {
-                let mut bad_tail = buf.clone();
-                bad_tail[8 + 160] = 0x01;
+                let mut bad_tail = buf.clone(); bad_tail[8 + 160] = 0x01;
                 assert_all_tiers_match_scalar(&bad_tail, 0, 8);
             }
-
-            // Truncated mid-value
             assert_all_tiers_match_scalar(&buf[..8 + vlen], 0, 8);
-        }
-    }
-
-    fn run_scalar_cfg(buf: &[u8], start: usize, cap: usize, cfg: Cfg) -> Snap {
-        let mut hs = vec![EMPTY_HEADER; cap];
-        let res = parse_headers_scalar(buf, start, hs.as_mut_ptr(), cap, cfg);
-        snapshot(res, &hs)
-    }
-
-    fn assert_with_cfg_matches_scalar(buf: &[u8], start: usize, cap: usize, cfg: Cfg) {
-        let expected = run_scalar_cfg(buf, start, cap, cfg);
-        let mut feats = vec![0u8, crate::simd::feature_bits()];
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if crate::simd::has_sse42() {
-                feats.push(crate::simd::FEAT_SSE42);
-            }
-            if crate::simd::has_avx2() {
-                feats.push(crate::simd::FEAT_AVX2);
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        if crate::simd::has_avx512() {
-            feats.push(crate::simd::FEAT_AVX512 | crate::simd::FEAT_AVX2);
-        }
-        for feat in feats {
-            let mut hs = vec![EMPTY_HEADER; cap];
-            let res = parse_headers_with_cfg(buf, start, hs.as_mut_ptr(), cap, cfg, feat);
-            assert_eq!(
-                snapshot(res, &hs),
-                expected,
-                "parse_headers_with_cfg mismatch feat={} cfg={:?} start={} cap={} buf={:?}",
-                feat,
-                cfg,
-                start,
-                cap,
-                buf
-            );
         }
     }
 
     #[test]
     fn test_parse_headers_with_cfg_decoupled_simd_parity() {
         let cfgs = [
-            Cfg { multi_req: true, ..Cfg::default() },
-            Cfg { multi_resp: true, ..Cfg::default() },
-            Cfg { space_before_first: true, ..Cfg::default() },
-            Cfg { multi_req: true, space_before_first: true, ..Cfg::default() },
-            Cfg { multi_resp: true, space_before_first: true, ..Cfg::default() },
-            Cfg { space_before_first: true, ignore: true, ..Cfg::default() },
-            Cfg { space_before_first: true, folding: true, ..Cfg::default() },
-            Cfg { space_before_first: true, spaces_after_name: true, ..Cfg::default() },
+            (Cfg { multi_req: true, ..Cfg::default() }, true),
+            (Cfg { multi_resp: true, ..Cfg::default() }, true),
+            (Cfg { space_before_first: true, ..Cfg::default() }, true),
+            (Cfg { multi_req: true, space_before_first: true, ..Cfg::default() }, true),
+            (Cfg { multi_resp: true, space_before_first: true, ..Cfg::default() }, true),
+            (Cfg { space_before_first: true, ignore: true, ..Cfg::default() }, false),
+            (Cfg { space_before_first: true, folding: true, ..Cfg::default() }, false),
+            (Cfg { space_before_first: true, spaces_after_name: true, ..Cfg::default() }, false),
         ];
-        assert!(cfgs[0].is_header_simd());
-        assert!(cfgs[1].is_header_simd());
-        assert!(cfgs[2].is_header_simd());
-        assert!(cfgs[3].is_header_simd());
-        assert!(cfgs[4].is_header_simd());
-        assert!(!cfgs[5].is_header_simd());
-        assert!(!cfgs[6].is_header_simd());
-        assert!(!cfgs[7].is_header_simd());
+        for (c, exp_simd) in cfgs { assert_eq!(c.is_header_simd(), exp_simd); }
 
         let spaces_64 = vec![b' '; 64];
-        let mut long_space_first = vec![b' '; 8];
-        long_space_first.extend_from_slice(
-            b"Host: example.com\r\nUser-Agent: marbhttp-test/1.0\r\nAccept: */*\r\n\r\n",
-        );
-        let cases: Vec<&[u8]> = vec![
-            b"",
-            b"   ",
-            b" \t \t",
-            &spaces_64,
-            b" \t\r\n",
-            b" \t\n",
-            b" \t\r",
-            b" \t\rX",
-            b" Host: a\r\n\r\n",
-            b"\t \tHost: a\r\nX-Two: b\r\n\r\n",
-            b" Host: a\r\n Second: b\r\n\r\n",
-            b"Host: a\r\n\tSecond: b\r\n\r\n",
-            b" BadName\r\n Host: a\r\n\r\n",
-            b" Host : a\r\n\r\n",
-            &long_space_first,
+        let long_sbf = [b"        ".as_slice(), b"Host: example.com\r\nUser-Agent: marbhttp-test/1.0\r\nAccept: */*\r\n\r\n"].concat();
+        let cases: &[&[u8]] = &[
+            b"", b"   ", b" \t \t", &spaces_64, b" \t\r\n", b" \t\n", b" \t\r", b" \t\rX",
+            b" Host: a\r\n\r\n", b"\t \tHost: a\r\nX-Two: b\r\n\r\n", b" Host: a\r\n Second: b\r\n\r\n",
+            b"Host: a\r\n\tSecond: b\r\n\r\n", b" BadName\r\n Host: a\r\n\r\n", b" Host : a\r\n\r\n", &long_sbf,
         ];
-
-        for cfg in cfgs {
-            for &case in &cases {
-                for len in 0..=case.len() {
-                    assert_with_cfg_matches_scalar(&case[..len], 0, 8, cfg);
-                }
+        for &(cfg, _) in &cfgs {
+            for &case in cases {
+                for len in 0..=case.len() { assert_with_cfg_matches_scalar(&case[..len], 0, 8, cfg); }
                 if case.len() < 64 {
                     let mut padded = vec![b'P'; 17];
                     padded.extend_from_slice(case);
@@ -1506,26 +1387,19 @@ mod tier_parity_tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn test_packed_strict_hdr_res_roundtrip_and_boundaries() {
-        assert_eq!(decode_strict_hdr_res(HDR_PARTIAL, 16), Ok(Status::Partial));
-        assert_eq!(decode_strict_hdr_res(HDR_ERR_NAME, 16), Err(Error::HeaderName));
-        assert_eq!(decode_strict_hdr_res(HDR_ERR_VALUE, 16), Err(Error::HeaderValue));
-        assert_eq!(decode_strict_hdr_res(HDR_ERR_NEWLINE, 16), Err(Error::NewLine));
-        assert_eq!(decode_strict_hdr_res(HDR_ERR_TOO_MANY, 16), Err(Error::TooManyHeaders));
-
-        let max_dst = u32::MAX as usize - 5;
-        let max_pos = u32::MAX as usize;
-        for &(pos, dst_len, count) in &[
-            (0usize, 0usize, 0usize),
-            (1, 1, 0),
-            (1, 1, 1),
-            (703, 64, 10),
-            (max_pos, max_dst, 0),
-            (max_pos, max_dst, max_dst),
-            (max_pos, max_dst, 42),
-            (0, max_dst, max_dst - 1),
+        for &(raw, exp) in &[
+            (HDR_PARTIAL, Ok(Status::Partial)), (HDR_ERR_NAME, Err(Error::HeaderName)),
+            (HDR_ERR_VALUE, Err(Error::HeaderValue)), (HDR_ERR_NEWLINE, Err(Error::NewLine)),
+            (HDR_ERR_TOO_MANY, Err(Error::TooManyHeaders)),
         ] {
-            let rem = dst_len - count;
-            let encoded = encode_strict_hdr_ok(pos, rem);
+            assert_eq!(decode_strict_hdr_res(raw, 16), exp);
+        }
+        let (max_dst, max_pos) = (u32::MAX as usize - 5, u32::MAX as usize);
+        for &(pos, dst_len, count) in &[
+            (0usize, 0usize, 0usize), (1, 1, 0), (1, 1, 1), (703, 64, 10),
+            (max_pos, max_dst, 0), (max_pos, max_dst, max_dst), (max_pos, max_dst, 42), (0, max_dst, max_dst - 1),
+        ] {
+            let encoded = encode_strict_hdr_ok(pos, dst_len - count);
             assert!(encoded < HDR_ERR_TOO_MANY, "encoded collided with sentinel: {encoded:#x}");
             assert_eq!(decode_strict_hdr_res(encoded, dst_len), Ok(Status::Complete((pos, count))));
         }
@@ -1533,51 +1407,28 @@ mod tier_parity_tests {
 
     #[test]
     fn test_strict_tiers_short_tail_1_to_15_boundaries() {
-        // Place the second header's name start so that `block_end - sp` falls in 1..=15
-        // after the first header's value triggers `ensure_value!` on both 32B (AVX2) and
-        // 64B (AVX-512) windows, with at least a full vector remaining after the second header.
-        for window in [32usize, 64usize] {
+        let pad64 = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n";
+        for window in [32usize, 64] {
             for tail in 1usize..=15 {
-                // First header value spans into a fresh `ensure_value!` block whose end is
-                // `window + (window - tail)` from start of first header, leaving `tail` bytes
-                // before `block_end` when the second header begins.
-                let prefix = b"X-First: ";
                 let first_total = 2 * window - tail;
-                let vlen = first_total - prefix.len() - 2; // "\r\n"
-                let mut base = Vec::with_capacity(first_total + 160);
-                base.extend_from_slice(prefix);
-                base.resize(prefix.len() + vlen, b'a');
+                let mut base = b"X-First: ".to_vec();
+                base.resize(first_total - 2, b'a');
                 base.extend_from_slice(b"\r\n");
                 assert_eq!(base.len(), first_total);
 
-                // 1. Valid multi-header with >= 64B remaining after second header
-                let mut valid = base.clone();
-                valid.extend_from_slice(b"X-Second-Header: some-value\r\n");
-                valid.extend_from_slice(b"X-Third: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
+                let valid = [&base[..], b"X-Second-Header: some-value\r\nX-Third: ", pad64].concat();
                 assert_all_tiers_match_scalar(&valid, 0, 8);
-                // TooManyHeaders with cap=1 (first succeeds, second exceeds cap)
                 assert_all_tiers_match_scalar(&valid, 0, 1);
-                // Every truncation prefix around the boundary
-                for cut in (first_total.saturating_sub(2))..=(first_total + 32).min(valid.len()) {
+                for cut in first_total.saturating_sub(2)..=(first_total + 32).min(valid.len()) {
                     assert_all_tiers_match_scalar(&valid[..cut], 0, 8);
                 }
-
-                // 2. Empty value on the boundary header
-                let mut empty_val = base.clone();
-                empty_val.extend_from_slice(b"X-Empty:   \r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
+                let empty_val = [&base[..], b"X-Empty:   \r\nX-Pad: ", pad64].concat();
                 assert_all_tiers_match_scalar(&empty_val, 0, 8);
-
-                // 3. Invalid name byte on the boundary header (must be HeaderName even when cap=1)
-                let mut bad_name = base.clone();
-                bad_name.extend_from_slice(b"Bad Name: v\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
-                assert_all_tiers_match_scalar(&bad_name, 0, 8);
-                assert_all_tiers_match_scalar(&bad_name, 0, 1);
-
-                // 4. Invalid value byte on the boundary header (must be HeaderValue even when cap=1)
-                let mut bad_val = base.clone();
-                bad_val.extend_from_slice(b"X-BadVal: ok\x00bad\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
-                assert_all_tiers_match_scalar(&bad_val, 0, 8);
-                assert_all_tiers_match_scalar(&bad_val, 0, 1);
+                for suffix in [b"Bad Name: v\r\nX-Pad: ".as_slice(), b"X-BadVal: ok\x00bad\r\nX-Pad: "] {
+                    let bad = [&base[..], suffix, pad64].concat();
+                    assert_all_tiers_match_scalar(&bad, 0, 8);
+                    assert_all_tiers_match_scalar(&bad, 0, 1);
+                }
             }
         }
     }

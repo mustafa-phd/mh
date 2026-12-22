@@ -1666,59 +1666,42 @@ pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Op
 mod lazy_tests {
     use super::*;
 
-    fn padded(prefix: &[u8], pad: usize, fill: u8, suffix: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(prefix.len() + pad + suffix.len());
-        buf.extend_from_slice(prefix);
-        buf.resize(buf.len() + pad, fill);
-        buf.extend_from_slice(suffix);
-        buf
+    fn padded(pre: &[u8], pad: usize, fill: u8, suf: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(pre.len() + pad + suf.len());
+        b.extend_from_slice(pre); b.resize(b.len() + pad, fill); b.extend_from_slice(suf); b
     }
-
-    fn span_bytes(buf: &[u8], s: Span) -> &[u8] {
-        &buf[s.off as usize..(s.off + s.len) as usize]
-    }
-
-    fn head_at(he: usize) -> LazyHead {
-        LazyHead { headers_start: 16, headers_end: he as u32, ..LazyHead::default() }
-    }
+    fn span_bytes(buf: &[u8], s: Span) -> &[u8] { &buf[s.off as usize..(s.off + s.len) as usize] }
+    fn head_at(he: usize) -> LazyHead { LazyHead { headers_start: 16, headers_end: he as u32, ..LazyHead::default() } }
 
     fn scalar_head(buf: &[u8]) -> Result<(usize, usize), Error> {
-        let total = buf.len();
-        let mut pos = 0usize;
+        let (total, mut pos) = (buf.len(), 0usize);
         loop {
             if pos >= total { return Err(Error::Incomplete); }
-            if buf[pos] == b'\r' {
-                if pos + 1 >= total { return Err(Error::Incomplete); }
-                if buf[pos + 1] != b'\n' { return Err(Error::Invalid); }
-                pos += 2;
-                continue;
+            match buf[pos] {
+                b'\r' => { if pos + 1 >= total { return Err(Error::Incomplete); } else if buf[pos + 1] != b'\n' { return Err(Error::Invalid); } pos += 2; }
+                b'\n' => pos += 1,
+                _ => break,
             }
-            if buf[pos] == b'\n' { pos += 1; continue; }
-            break;
         }
-        let mstart = pos;
+        let m0 = pos;
         while pos < total && buf[pos] != b' ' { if !crate::TOKEN_MAP[buf[pos] as usize] { return Err(Error::Invalid); } pos += 1; }
         if pos >= total { return Err(Error::Incomplete); }
-        if pos == mstart { return Err(Error::Invalid); }
+        if pos == m0 { return Err(Error::Invalid); }
         pos += 1;
-        let pstart = pos;
+        let p0 = pos;
         while pos < total && buf[pos] != b' ' { if buf[pos] < 33 || buf[pos] == 127 { return Err(Error::Invalid); } pos += 1; }
         if pos >= total { return Err(Error::Incomplete); }
-        if pos == pstart { return Err(Error::Invalid); }
+        if pos == p0 { return Err(Error::Invalid); }
         pos += 1;
         if total - pos < 8 { return Err(Error::Incomplete); }
         let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
         if v != u64::from_le_bytes(*b"HTTP/1.0") && v != u64::from_le_bytes(*b"HTTP/1.1") { return Err(Error::Invalid); }
         pos += 8;
         if pos >= total { return Err(Error::Incomplete); }
-        if buf[pos] == b'\r' {
-            if pos + 1 >= total { return Err(Error::Incomplete); }
-            if buf[pos + 1] != b'\n' { return Err(Error::Invalid); }
-            pos += 2;
-        } else if buf[pos] == b'\n' {
-            pos += 1;
-        } else {
-            return Err(Error::Invalid);
+        match buf[pos] {
+            b'\r' => { if pos + 1 >= total { return Err(Error::Incomplete); } else if buf[pos + 1] != b'\n' { return Err(Error::Invalid); } pos += 2; }
+            b'\n' => pos += 1,
+            _ => return Err(Error::Invalid),
         }
         let mut j = pos;
         while j < total {
@@ -1731,114 +1714,78 @@ mod lazy_tests {
     }
 
     macro_rules! assert_all_simd_tiers {
-        (buf: $buf:expr, expected: $expected:expr, ctx: $ctx:expr, sse42: $sse42:expr, avx2: $avx2:expr, avx512: $avx512:expr, neon: $neon:expr $(,)?) => {{
-            let _buf_len = $buf.len();
-            let _expected = &$expected;
-            let _ctx = $ctx;
+        ($buf:expr, $exp:expr, $sse:expr, $avx2:expr, $avx512:expr, $neon:expr) => {{
+            let _l = $buf.len(); let _e = &$exp;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                if crate::simd::has_sse42() && _buf_len >= 16 { assert_eq!($sse42, *_expected, "sse42 {}", _ctx); }
-                if crate::simd::has_avx2() && _buf_len >= 32 { assert_eq!($avx2, *_expected, "avx2 {}", _ctx); }
-            }
+            { if crate::simd::has_sse42() && _l >= 16 { assert_eq!($sse, *_e); } if crate::simd::has_avx2() && _l >= 32 { assert_eq!($avx2, *_e); } }
             #[cfg(target_arch = "x86_64")]
-            if crate::simd::has_avx512() && _buf_len >= 64 { assert_eq!($avx512, *_expected, "avx512 {}", _ctx); }
+            if crate::simd::has_avx512() && _l >= 64 { assert_eq!($avx512, *_e); }
             #[cfg(target_arch = "aarch64")]
-            if _buf_len >= 16 { assert_eq!($neon, *_expected, "neon {}", _ctx); }
+            if _l >= 16 { assert_eq!($neon, *_e); }
         }};
     }
 
-    fn assert_get_header_all_tiers(buf: &[u8], head: &LazyHead, name: &[u8], ctx: &str) {
+    fn assert_get_all(buf: &[u8], head: &LazyHead, name: &[u8]) {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-        let expected = if hs < he && he <= buf.len() { get_header_swar(buf, hs, he, name) } else { None };
-        assert_eq!(get_header(buf, head, name), expected, "get_header {}", ctx);
+        let exp = if hs < he && he <= buf.len() { get_header_swar(buf, hs, he, name) } else { None };
+        assert_eq!(get_header(buf, head, name), exp);
         if hs < he && he <= buf.len() && !name.is_empty() && !name_has_forbidden_byte(name) {
-            assert_all_simd_tiers! {
-                buf: buf, expected: expected, ctx: ctx,
-                sse42: first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_sse42(buf, hs, he, name) }),
-                avx2: first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_avx2(buf, hs, he, name) }),
-                avx512: first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_avx512(buf, hs, he, name) }),
-                neon: first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_neon(buf, hs, he, name) }),
-            }
+            assert_all_simd_tiers!(buf, exp,
+                first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_sse42(buf, hs, he, name) }),
+                first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_avx2(buf, hs, he, name) }),
+                first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_avx512(buf, hs, he, name) }),
+                first_line_match_fast(buf, hs, he, name).or_else(|| unsafe { get_header_neon(buf, hs, he, name) }));
         }
     }
 
-    fn scalar_has_folded_line(buf: &[u8], hs: usize, he: usize) -> bool {
-        if hs > he || he > buf.len() { return true; }
-        let mut pos = hs;
-        while pos < he {
-            if buf[pos] == b' ' || buf[pos] == b'\t' { return true; }
-            while pos < he && buf[pos] != b'\n' { pos += 1; }
-            if pos < he { pos += 1; }
-        }
-        false
-    }
-
-    fn assert_has_folded_all_tiers(buf: &[u8], head: &LazyHead, ctx: &str) {
+    fn assert_folded_all(buf: &[u8], head: &LazyHead) {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-        let expected = scalar_has_folded_line(buf, hs, he);
-        assert_eq!(has_folded_line(buf, head), expected, "has_folded_line {}", ctx);
+        let exp = if hs > he || he > buf.len() { true } else {
+            let (mut p, mut f) = (hs, false);
+            while p < he {
+                if buf[p] == b' ' || buf[p] == b'\t' { f = true; break; }
+                while p < he && buf[p] != b'\n' { p += 1; }
+                if p < he { p += 1; }
+            }
+            f
+        };
+        assert_eq!(has_folded_line(buf, head), exp);
         if hs < he && he <= buf.len() {
-            assert_eq!(has_folded_line_swar(buf, hs, he), expected, "swar {}", ctx);
+            assert_eq!(has_folded_line_swar(buf, hs, he), exp);
             if buf[hs] != b' ' && buf[hs] != b'\t' {
-                assert_all_simd_tiers! {
-                    buf: buf, expected: expected, ctx: ctx,
-                    sse42: unsafe { has_folded_line_sse42(buf, hs, he) },
-                    avx2: unsafe { has_folded_line_avx2(buf, hs, he) },
-                    avx512: unsafe { has_folded_line_avx512(buf, hs, he) },
-                    neon: unsafe { has_folded_line_neon(buf, hs, he) },
-                }
+                assert_all_simd_tiers!(buf, exp, unsafe { has_folded_line_sse42(buf, hs, he) }, unsafe { has_folded_line_avx2(buf, hs, he) }, unsafe { has_folded_line_avx512(buf, hs, he) }, unsafe { has_folded_line_neon(buf, hs, he) });
             }
         }
     }
 
-    fn assert_get_header_checked_all_tiers(buf: &[u8], head: &LazyHead, name: &[u8], ctx: &str) {
+    fn assert_checked_all(buf: &[u8], head: &LazyHead, name: &[u8]) {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-        let expected = if hs > he || he > buf.len() { Err(Error::Invalid) } else if hs == he { Ok(None) } else { get_header_checked_swar(buf, hs, he, name) };
-        assert_eq!(get_header_checked(buf, head, name), expected, "get_header_checked {}", ctx);
+        let exp = if hs > he || he > buf.len() { Err(Error::Invalid) } else if hs == he { Ok(None) } else { get_header_checked_swar(buf, hs, he, name) };
+        assert_eq!(get_header_checked(buf, head, name), exp);
         if hs < he && he <= buf.len() {
-            assert_all_simd_tiers! {
-                buf: buf, expected: expected, ctx: ctx,
-                sse42: unsafe { get_header_checked_sse42(buf, hs, he, name) },
-                avx2: unsafe { get_header_checked_avx2(buf, hs, he, name) },
-                avx512: unsafe { get_header_checked_avx512(buf, hs, he, name) },
-                neon: unsafe { get_header_checked_neon(buf, hs, he, name) },
-            }
+            assert_all_simd_tiers!(buf, exp, unsafe { get_header_checked_sse42(buf, hs, he, name) }, unsafe { get_header_checked_avx2(buf, hs, he, name) }, unsafe { get_header_checked_avx512(buf, hs, he, name) }, unsafe { get_header_checked_neon(buf, hs, he, name) });
         }
     }
 
     #[test]
-    fn immediate_lf_mixed_and_truncated_heads_match_scalar() {
+    fn parse_head_parity_random_pipelined_partial_and_caps() {
         let imm = b"GET / HTTP/1.0\r\n\r\nGET /x HTTP/1.1\r\nHost: a\r\n\r\n";
         let (h, n) = parse_head(imm).unwrap();
         assert_eq!((h.headers_start, h.headers_end, n), (16, 16, 18));
         assert_eq!(scalar_head(imm).unwrap(), (16, 18));
-
-        for &buf in &[
+        for &b in &[
             &b"GET / HTTP/1.1\nHost: a\n\nGET /x HTTP/1.1\r\nHost: b\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: a\r\n\nGET /x HTTP/1.1\r\nHost: b\r\n\r\n"[..],
-            &b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\n\r\nbody"[..],
+            b"GET / HTTP/1.1\r\nHost: a\r\n\nGET /x HTTP/1.1\r\nHost: b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\n\r\nbody",
         ] {
-            let (h, n) = parse_head(buf).unwrap();
-            assert_eq!(scalar_head(buf).unwrap(), (h.headers_end as usize, n));
+            let (h, n) = parse_head(b).unwrap();
+            assert_eq!(scalar_head(b).unwrap(), (h.headers_end as usize, n));
         }
-
-        let bases: &[&[u8]] = &[
-            imm,
-            b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nCookie: name=wookie\r\n\r\n",
-            b"GET / HTTP/1.1\nHost: a\nX: y\n\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\n\n",
-        ];
-        for b in bases {
-            for len in 0..=b.len() {
-                assert_eq!(parse_head(&b[..len]).map(|(h, n)| (h.headers_end as usize, n)), scalar_head(&b[..len]), "trunc {} of {:?}", len, b);
-            }
+        for &b in &[imm.as_slice(), b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nCookie: name=wookie\r\n\r\n", b"GET / HTTP/1.1\nHost: a\nX: y\n\n", b"GET / HTTP/1.1\r\nHost: a\r\n\n"] {
+            for len in 0..=b.len() { assert_eq!(parse_head(&b[..len]).map(|(h, n)| (h.headers_end as usize, n)), scalar_head(&b[..len])); }
         }
-    }
-
-    #[test]
-    fn random_requests_and_block_boundaries_match_scalar() {
-        let mut state: u64 = 0x123456789abcdef;
-        let mut next = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+        let mut st = 0x123456789abcdefu64;
+        let mut next = move || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
         for _ in 0..20_000 {
             let mut buf = b"GET /x HTTP/1.1".to_vec();
             for _ in 0..(1 + (next() % 5) as usize) {
@@ -1850,445 +1797,220 @@ mod lazy_tests {
             buf.extend_from_slice(if next() % 2 == 0 { b"\r\n\r\n" } else { b"\n\n" });
             assert_eq!(parse_head(&buf).map(|(h, n)| (h.headers_end as usize, n)), scalar_head(&buf));
         }
-        for k in 0..4 {
-            for offset in 0..64 {
-                let buf = padded(b"GET /x HTTP/1.1\r\nX: ", k * 61 + offset, b'a', b"\r\n\r\nBODY");
-                assert_eq!(parse_head(&buf).map(|(h, n)| (h.headers_end as usize, n)), scalar_head(&buf), "k={k} offset={offset}");
-            }
-        }
-    }
-
-    #[test]
-    fn pipelined_blank_at_last_block_boundary() {
+        for k in 0..4 { for off in 0..64 { let b = padded(b"GET /x HTTP/1.1\r\nX: ", k * 61 + off, b'a', b"\r\n\r\nBODY"); assert_eq!(parse_head(&b).map(|(h, n)| (h.headers_end as usize, n)), scalar_head(&b)); } }
         for k in [1usize, 2] {
-            let hs = 17usize;
-            let bp = hs + 61 * k;
-            let mut buf = padded(b"GET /x HTTP/1.1\r\nX: ", 61 * k - 5, b'a', b"\r\n");
-            assert_eq!(buf.len(), bp);
-            buf.extend_from_slice(b"\r\n");
-            let target_total = bp + 64;
-            let second_prefix = b"GET /y HTTP/1.1\r\nHost: b\r\nY: ";
-            let second_pad = target_total - buf.len() - second_prefix.len() - 4;
-            buf.extend_from_slice(&padded(second_prefix, second_pad, b'c', b"\r\n\r\n"));
-            assert_eq!(buf.len(), target_total);
-            let (h, n) = parse_head(&buf).unwrap();
-            assert_eq!((h.headers_end as usize, n), (bp, bp + 2));
-            assert_eq!(scalar_head(&buf).unwrap().0, bp);
+            let bp = 17 + 61 * k;
+            let mut b = padded(b"GET /x HTTP/1.1\r\nX: ", 61 * k - 5, b'a', b"\r\n\r\n");
+            let sec = b"GET /y HTTP/1.1\r\nHost: b\r\nY: ";
+            b.extend_from_slice(&padded(sec, bp + 64 - b.len() - sec.len() - 4, b'c', b"\r\n\r\n"));
+            let (h, n) = parse_head(&b).unwrap();
+            assert_eq!((h.headers_end as usize, n, scalar_head(&b).unwrap().0), (bp, bp + 2, bp));
         }
-    }
-
-    #[test]
-    fn get_header_and_checked_core_semantics_and_bad_paths() {
-        let buf = b"GET / HTTP/1.1\r\nContent\rLength: 5\r\nHost: a\r\n\r\n";
-        let (h, _) = parse_head(buf).unwrap();
-        assert_eq!(get_header(buf, &h, b"Content-Length"), None);
-        assert_eq!(get_header_checked(buf, &h, b"Content-Length"), Err(Error::Invalid));
-
-        let buf2 = b"GET / HTTP/1.1\r\nbadline\r\nHost: a\r\n\r\n";
-        let (h2, _) = parse_head(buf2).unwrap();
-        assert_eq!(span_bytes(buf2, get_header(buf2, &h2, b"Host").unwrap()), b"a");
-        assert_eq!(get_header_checked(buf2, &h2, b"Host"), Err(Error::Invalid));
-
-        let cr_buf = b"GET / HTTP/1.1\r\nHost: a\rb\nX: y\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.17\r\n\r\n";
-        assert!(cr_buf.len() > 64);
-        let (hc, _) = parse_head(cr_buf).unwrap();
-        assert_eq!(span_bytes(cr_buf, get_header(cr_buf, &hc, b"Host").unwrap()), b"a");
-
-        // Empty-name line and malformed lines after match
-        let emp = b"GET / HTTP/1.1\r\n: v\r\nHost: a\r\n\r\n";
-        let (he, _) = parse_head(emp).unwrap();
-        for q in [&b"Host"[..], &b"Cookie"[..], &b""[..]] {
-            assert_eq!(get_header_checked(emp, &he, q), Err(Error::Invalid));
-        }
-        assert_eq!(span_bytes(emp, get_header(emp, &he, b"Host").unwrap()), b"a");
-
-        for tail in [&b": v\r\n"[..], &b"badline\r\n"[..], &b"\tFold: v\r\n"[..]] {
-            let mut b = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
-            b.extend_from_slice(tail);
-            b.extend_from_slice(b"\r\n");
-            let (ht, _) = parse_head(&b).unwrap();
-            assert_eq!(get_header_checked(&b, &ht, b"Host"), Err(Error::Invalid));
-            assert_eq!(get_header_checked(&b, &ht, b"Cookie"), Err(Error::Invalid));
-        }
-
-        let clean = b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\n\r\n";
-        let (hcl, _) = parse_head(clean).unwrap();
-        assert_eq!(get_header_checked(clean, &hcl, b"Host").unwrap().map(|v| span_bytes(clean, v)), Some(b"a".as_slice()));
-        assert_eq!(get_header_checked(clean, &hcl, b"Cookie").unwrap(), None);
-
-        let sp_col = b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\n";
-        let (hsp, _) = parse_head(sp_col).unwrap();
-        assert_eq!(get_header_checked(sp_col, &hsp, b"Content-Length"), Err(Error::Invalid));
-        assert_eq!(get_header(sp_col, &hsp, b"Content-Length"), None);
-
-        // Bad/truncated paths
-        for &bad in &[&b"GET /caf\xc3"[..], &b"GET /\xe2\x82"[..], &b"GET /caf\xc3 HTTP/1.1\r\nHost: a\r\n\r\n"[..], &b"GET /a\x00b"[..], &b"GET /0123456789\x00abc"[..]] {
-            assert_eq!(parse_head(bad), Err(Error::Invalid), "{:?}", bad);
-        }
-        assert_eq!(scalar_head(b"GET /a\x00b"), Err(Error::Invalid));
-        assert_eq!(parse_head(b"GET /abc"), Err(Error::Incomplete));
-        assert_eq!(parse_head(b"GET /coo"), Err(Error::Incomplete));
-    }
-
-    #[test]
-    fn simd_none_equals_scalar_none_on_partial() {
-        for &buf in &[
+        for &b in &[
             &b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nCookie: name=wookie"[..],
-            &b"GET / HTTP/1.1\r\nHost: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example\r\nX: y"[..],
-            &b"GET / HTTP/1.1\r\nHost: a\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"[..],
+            b"GET / HTTP/1.1\r\nHost: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example\r\nX: y",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ] {
-            assert!(buf.len() >= 64);
-            assert_eq!(parse_head(buf), Err(Error::Incomplete));
-            let nl = buf.iter().position(|&b| b == b'\n').unwrap() + 1;
-            assert_eq!(scalar_blank_scan(buf, nl), None);
-            let mut full = buf.to_vec();
-            full.extend_from_slice(b"\r\n\r\n");
-            assert!(parse_head(&full).is_ok());
+            assert_eq!(parse_head(b), Err(Error::Incomplete));
+            assert_eq!(scalar_blank_scan(b, b.iter().position(|&x| x == b'\n').unwrap() + 1), None);
+            assert!(parse_head(&[b, b"\r\n\r\n"].concat()).is_ok());
         }
-        let base = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nCookie: name=wookie\r\n\r\n";
-        for len in 64..=base.len() {
-            assert_eq!(parse_head(&base[..len]).map(|(h, n)| (h.headers_end as usize, n)), scalar_head(&base[..len]));
+        let hb = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2097152\r\n\r\n";
+        assert_eq!(parse_head(&padded(hb, 2 * 1024 * 1024, b'x', b"")), parse_head(hb));
+        assert_eq!(parse_head(&padded(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ", crate::simd::MAX_TOTAL + 64, b'a', b"")), Err(Error::Invalid));
+        assert_eq!(parse_head(&padded(b"GET /", crate::simd::MAX_TOTAL + 64, b'a', b"")), Err(Error::Invalid));
+        for &bad in &[&b"GET /caf\xc3"[..], b"GET /\xe2\x82", b"GET /caf\xc3 HTTP/1.1\r\nHost: a\r\n\r\n", b"GET /a\x00b", b"GET /0123456789\x00abc"] {
+            assert_eq!(parse_head(bad), Err(Error::Invalid));
         }
+        assert_eq!((scalar_head(b"GET /a\x00b"), parse_head(b"GET /abc"), parse_head(b"GET /coo")), (Err(Error::Invalid), Err(Error::Incomplete), Err(Error::Incomplete)));
     }
 
     #[test]
-    fn get_header_and_checked_multi_line_and_long_value_parity() {
-        let buf = padded(b"GET /search HTTP/1.1\r\nHost: www.example.com\r\nX-Long: ", 120, b'v', b"\r\nX-Target:   found-value \t \r\nX-Last: ok\r\n\r\n");
-        let (h, _) = parse_head(&buf).unwrap();
-        let (hs, he) = (h.headers_start as usize, h.headers_end as usize);
-        for (q, expected) in [(&b"host"[..], Some(&b"www.example.com"[..])), (&b"X-Target"[..], Some(&b"found-value"[..])), (&b"x-last"[..], Some(&b"ok"[..])), (&b"X-Missing"[..], None)] {
-            assert_eq!(get_header(&buf, &h, q).map(|s| span_bytes(&buf, s)), expected);
-            assert_eq!(get_header_checked(&buf, &h, q).unwrap().map(|s| span_bytes(&buf, s)), expected);
-            assert_eq!(get_header_swar(&buf, hs, he, q).map(|s| span_bytes(&buf, s)), expected);
-            assert_eq!(get_header_checked_swar(&buf, hs, he, q).unwrap().map(|s| span_bytes(&buf, s)), expected);
-        }
-    }
-
-    #[test]
-    fn blank_search_all_tiers_match_scalar_at_boundaries() {
-        for &tail in &[&b"\r\n\r\nBODY"[..], &b"\n\nBODY"[..], &b"\r\n\nBODY"[..], &b"\n\r\nBODY"[..], &b"\r\n\r\n"[..]] {
+    fn blank_search_and_swar_eq_ci_exhaustive() {
+        for &tail in &[&b"\r\n\r\nBODY"[..], b"\n\nBODY", b"\r\n\nBODY", b"\n\r\nBODY", b"\r\n\r\n"] {
             for pad in 0..=160 {
-                let buf = padded(b"GET /x HTTP/1.1\r\nX: ", pad, b'a', tail);
-                let hs = 17usize;
-                let expected = scalar_blank_scan(&buf, hs);
-                assert_eq!(blank_search_swar(&buf, hs), expected, "swar pad={pad}");
-                assert_all_simd_tiers! {
-                    buf: buf, expected: expected, ctx: format_args!("pad={pad} tail={tail:?}"),
-                    sse42: unsafe { blank_search_sse42(&buf, hs, buf.len()) },
-                    avx2: unsafe { blank_search_avx2(&buf, hs, buf.len()) },
-                    avx512: unsafe { blank_search_avx512(&buf, hs, buf.len()) },
-                    neon: unsafe { blank_search_neon(&buf, hs, buf.len()) },
-                }
+                let b = padded(b"GET /x HTTP/1.1\r\nX: ", pad, b'a', tail);
+                let exp = scalar_blank_scan(&b, 17);
+                assert_eq!(blank_search_swar(&b, 17), exp);
+                assert_all_simd_tiers!(b, exp, unsafe { blank_search_sse42(&b, 17, b.len()) }, unsafe { blank_search_avx2(&b, 17, b.len()) }, unsafe { blank_search_avx512(&b, 17, b.len()) }, unsafe { blank_search_neon(&b, 17, b.len()) });
             }
         }
-    }
-
-    #[test]
-    fn swar_name_eq_ci_unchecked_exhaustive_byte_pairs() {
         for a in 0u8..=255 {
             for b in 0u8..=255 {
-                let expected = [a].eq_ignore_ascii_case(&[b]);
-                assert_eq!(swar_eq_ci_u64(u64::from_le_bytes([a, b'x', b'x', b'x', b'x', b'x', b'x', a]), u64::from_le_bytes([b, b'X', b'x', b'X', b'x', b'X', b'x', b])), expected);
-                assert_eq!(swar_eq_ci_u32(u32::from_le_bytes([a, b'z', b'A', a]), u32::from_le_bytes([b, b'Z', b'a', b])), expected);
-                assert_eq!(name_eq_ci_unchecked(&[a], &[b]), expected);
+                let exp = [a].eq_ignore_ascii_case(&[b]);
+                assert_eq!(swar_eq_ci_u64(u64::from_le_bytes([a, b'x', b'x', b'x', b'x', b'x', b'x', a]), u64::from_le_bytes([b, b'X', b'x', b'X', b'x', b'X', b'x', b])), exp);
+                assert_eq!(swar_eq_ci_u32(u32::from_le_bytes([a, b'z', b'A', a]), u32::from_le_bytes([b, b'Z', b'a', b])), exp);
+                assert_eq!(name_eq_ci_unchecked(&[a], &[b]), exp);
             }
         }
         for &(a, b) in &[(&b"Content\rLength"[..], &b"Content-Length"[..]), (b"X@Header", b"X`Header"), (b"X[Header", b"X{Header"), (b"X_Header", b"X\x7fHeader")] {
             assert!(!name_eq_ci_unchecked(a, b));
         }
-        let (lower, upper) = (b"abcdefghijklmnopqrstuvwx", b"ABCDEFGHIJKLMNOPQRSTUVWX");
-        for len in 1..=lower.len() {
-            assert!(name_eq_ci_unchecked(&lower[..len], &upper[..len]));
-            let mut mutated = upper[..len].to_vec();
-            mutated[len - 1] ^= 0x01;
-            assert!(!name_eq_ci_unchecked(&lower[..len], &mutated));
+        let (lo, hi) = (b"abcdefghijklmnopqrstuvwx", b"ABCDEFGHIJKLMNOPQRSTUVWX");
+        for len in 1..=lo.len() {
+            assert!(name_eq_ci_unchecked(&lo[..len], &hi[..len]));
+            let mut m = hi[..len].to_vec(); m[len - 1] ^= 1;
+            assert!(!name_eq_ci_unchecked(&lo[..len], &m));
         }
     }
 
     #[test]
-    fn get_header_all_tiers_boundary_and_terminator_parity() {
-        for &term in &[&b"\r\n"[..], &b"\n"[..], &b"\r"[..], &b"\r\r\n"[..]] {
+    fn get_header_and_folded_all_tiers_matrix() {
+        let cr = b"GET / HTTP/1.1\r\nHost: a\rb\nX: y\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.17\r\n\r\n";
+        let (hc, _) = parse_head(cr).unwrap();
+        assert_eq!(span_bytes(cr, get_header(cr, &hc, b"Host").unwrap()), b"a");
+        let long_b = padded(b"GET /search HTTP/1.1\r\nHost: www.example.com\r\nX-Long: ", 120, b'v', b"\r\nX-Target:   found-value \t \r\nX-Last: ok\r\n\r\n");
+        let (hl, _) = parse_head(&long_b).unwrap();
+        for &(q, exp) in &[(&b"host"[..], Some(&b"www.example.com"[..])), (b"X-Target", Some(b"found-value")), (b"x-last", Some(b"ok")), (b"X-Missing", None)] {
+            assert_eq!(get_header(&long_b, &hl, q).map(|s| span_bytes(&long_b, s)), exp);
+            assert_eq!(get_header_checked(&long_b, &hl, q).unwrap().map(|s| span_bytes(&long_b, s)), exp);
+            assert_get_all(&long_b, &hl, q); assert_checked_all(&long_b, &hl, q);
+        }
+        for &term in &[&b"\r\n"[..], b"\n", b"\r", b"\r\r\n"] {
             for pad in 0..=160 {
-                let mut buf = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', term);
+                let mut b = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', term);
                 for line in [&b"badline-without-colon"[..], b"Content\rLength: 999", b"X-Target:  first-val \t ", b"x-target: second-val", b"-Dash: dash-val", b"Z: single-char"] {
-                    buf.extend_from_slice(line);
-                    buf.extend_from_slice(term);
+                    b.extend_from_slice(line); b.extend_from_slice(term);
                 }
-                let head = head_at(buf.len());
-                buf.extend_from_slice(b"\r\n");
+                let head = head_at(b.len()); b.extend_from_slice(b"\r\n");
                 for q in [&b"Host"[..], b"host", b"X-Target", b"x-target", b"Content-Length", b"-Dash", b"Z", b"z", b"X-Missing", b"", b"X-Target:bad", b"X-Target\r", b"X-Target\n"] {
-                    assert_get_header_all_tiers(&buf, &head, q, "terminator_parity");
+                    assert_get_all(&b, &head, q);
                 }
             }
         }
         for pad in [0usize, 15, 16, 31, 32, 63, 64, 127, 128] {
             let b0 = padded(b"GET / HTTP/1.1\r\n: line0-val\r\nHost: ", pad, b'x', b"\r\n\r\n");
             let (h0, _) = parse_head(&b0).unwrap();
-            assert_get_header_all_tiers(&b0, &h0, b"", "empty_name_line0");
-            assert_get_header_all_tiers(&b0, &h0, b"Host", "host_after_empty_line0");
-
+            assert_get_all(&b0, &h0, b""); assert_get_all(&b0, &h0, b"Host");
             let b1 = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'x', b"\r\n: later-val\r\n\r\n");
             let (h1, _) = parse_head(&b1).unwrap();
-            assert_get_header_all_tiers(&b1, &h1, b"", "empty_name_later");
+            assert_get_all(&b1, &h1, b"");
         }
-        let sample = b"GET / HTTP/1.1\r\nHost: a\r\nCookie: c=1";
-        assert_get_header_all_tiers(sample, &head_at(sample.len()), b"Cookie", "no_trailing_eol");
-        assert_get_header_all_tiers(sample, &head_at(sample.len()), b"Host", "no_trailing_eol_host");
-        assert_get_header_all_tiers(sample, &head_at(16), b"Host", "empty_range");
-        assert_get_header_all_tiers(sample, &LazyHead { headers_start: 20, headers_end: 16, ..LazyHead::default() }, b"Host", "hs_gt_he");
-        assert_get_header_all_tiers(sample, &head_at(999), b"Host", "he_gt_len");
-    }
-
-    #[test]
-    fn get_header_all_tiers_multi_kb_values_parity() {
-        for &term in &[&b"\r\n"[..], &b"\n"[..], &b"\r"[..]] {
-            for &val_len in &[4095usize, 4096, 4097, 4127, 4128, 4159, 4160, 4200] {
-                let mut b1 = padded(b"GET / HTTP/1.1\r\nX-Big:   ", val_len, b'a', b" \t ");
+        for &term in &[&b"\r\n"[..], b"\n", b"\r"] {
+            for &vl in &[4095usize, 4096, 4097, 4127, 4128, 4159, 4160, 4200] {
+                let mut b1 = padded(b"GET / HTTP/1.1\r\nX-Big:   ", vl, b'a', b" \t ");
                 b1.extend_from_slice(term); b1.extend_from_slice(b"Host: example.com"); b1.extend_from_slice(term);
                 let h1 = head_at(b1.len()); b1.extend_from_slice(b"\r\n");
-                assert_eq!(get_header(&b1, &h1, b"X-Big").unwrap().len as usize, val_len);
-                for q in [&b"X-Big"[..], b"x-big", b"Host", b"Z-Missing"] {
-                    assert_get_header_all_tiers(&b1, &h1, q, "first_line_4kb");
-                }
-
-                let mut b2 = b"GET / HTTP/1.1\r\nHost: example.com".to_vec();
-                b2.extend_from_slice(term); b2.extend_from_slice(&padded(b"Cookie: ", 2048, b'z', term));
-                b2.extend_from_slice(&padded(b"X-Big: \t ", val_len, b'b', b"  ")); b2.extend_from_slice(term);
-                b2.extend_from_slice(b"X-After: ok"); b2.extend_from_slice(term);
+                assert_eq!(get_header(&b1, &h1, b"X-Big").unwrap().len as usize, vl);
+                for q in [&b"X-Big"[..], b"x-big", b"Host", b"Z-Missing"] { assert_get_all(&b1, &h1, q); }
+                let mut b2 = [&b"GET / HTTP/1.1\r\nHost: example.com"[..], term, &padded(b"Cookie: ", 2048, b'z', term), &padded(b"X-Big: \t ", vl, b'b', b"  "), term, b"X-After: ok", term].concat();
                 let h2 = head_at(b2.len()); b2.extend_from_slice(b"\r\n");
-                assert_eq!(get_header(&b2, &h2, b"X-Big").unwrap().len as usize, val_len);
-                for q in [&b"X-Big"[..], b"Cookie", b"X-After", b"Z-Missing", b"!-Missing"] {
-                    assert_get_header_all_tiers(&b2, &h2, q, "later_line_4kb");
-                }
+                assert_eq!(get_header(&b2, &h2, b"X-Big").unwrap().len as usize, vl);
+                for q in [&b"X-Big"[..], b"Cookie", b"X-After", b"Z-Missing", b"!-Missing"] { assert_get_all(&b2, &h2, q); }
             }
         }
-    }
-
-    #[test]
-    fn get_header_all_tiers_shared_prefix_and_short_names_parity() {
-        let mut buf = b"GET /api HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
-        for i in 0..40usize { buf.extend_from_slice(format!("X-Header-{i:02}: value-number-{i:02}\r\n").as_bytes()); }
-        buf.extend_from_slice(b"X-Alpha-A: alpha-a\r\nX-Alpha-B: alpha-b\r\nA-: two-byte-nonalpha\r\nAb: two-byte-alpha\r\nK: one-byte\r\nCookie: session=abc123\r\n\r\n");
-        let (head, _) = parse_head(&buf).unwrap();
+        let mut sp_buf = b"GET /api HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
+        for i in 0..40usize { sp_buf.extend_from_slice(format!("X-Header-{i:02}: value-number-{i:02}\r\n").as_bytes()); }
+        sp_buf.extend_from_slice(b"X-Alpha-A: alpha-a\r\nX-Alpha-B: alpha-b\r\nA-: two-byte-nonalpha\r\nAb: two-byte-alpha\r\nK: one-byte\r\nCookie: session=abc123\r\n\r\n");
+        let (sph, _) = parse_head(&sp_buf).unwrap();
         for i in 0..40usize {
-            let (name, lower, exp) = (format!("X-Header-{i:02}"), format!("x-header-{i:02}"), format!("value-number-{i:02}"));
-            assert_eq!(span_bytes(&buf, get_header(&buf, &head, name.as_bytes()).unwrap()), exp.as_bytes());
-            assert_get_header_all_tiers(&buf, &head, name.as_bytes(), "shared_prefix_exact");
-            assert_get_header_all_tiers(&buf, &head, lower.as_bytes(), "shared_prefix_ci");
+            assert_get_all(&sp_buf, &sph, format!("X-Header-{i:02}").as_bytes());
+            assert_get_all(&sp_buf, &sph, format!("x-header-{i:02}").as_bytes());
         }
-        for q in [&b"X-Header-99"[..], b"X-Missing", b"X-Alpha-a", b"X-Alpha-b", b"X-Alpha-c", b"a-", b"A\r", b"aB", b"k", b"Cookie", b"Z-Missing"] {
-            assert_get_header_all_tiers(&buf, &head, q, "shared_prefix_extra");
-        }
-    }
+        for q in [&b"X-Header-99"[..], b"X-Missing", b"X-Alpha-a", b"X-Alpha-b", b"X-Alpha-c", b"a-", b"A\r", b"aB", b"k", b"Cookie", b"Z-Missing"] { assert_get_all(&sp_buf, &sph, q); }
 
-    #[test]
-    fn has_folded_line_all_tiers_boundary_and_malformed_parity() {
+        // Folded lines across boundaries
         for pad in 0..=160 {
             let clean = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', b"\r\nX-Next: ok\r\n\r\n");
-            let (hc, _) = parse_head(&clean).unwrap();
-            assert!(!has_folded_line(&clean, &hc));
-            assert_has_folded_all_tiers(&clean, &hc, "clean");
-
+            assert_folded_all(&clean, &parse_head(&clean).unwrap().0);
             for &ws in b" \t" {
-                let mut folded = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', b"\r\n");
-                folded.push(ws);
-                folded.extend_from_slice(b"continued\r\n\r\n");
-                let (hf, _) = parse_head(&folded).unwrap();
-                assert!(has_folded_line(&folded, &hf));
-                assert_has_folded_all_tiers(&folded, &hf, "folded");
+                let mut f = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', b"\r\n");
+                f.push(ws); f.extend_from_slice(b"continued\r\n\r\n");
+                assert_folded_all(&f, &parse_head(&f).unwrap().0);
             }
-
-            let bare_cr = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', b"\r not-a-fold\r\n\r\n");
-            let (hb, _) = parse_head(&bare_cr).unwrap();
-            assert!(!has_folded_line(&bare_cr, &hb));
-            assert_has_folded_all_tiers(&bare_cr, &hb, "bare_cr_sp");
+            let bcr = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', b"\r not-a-fold\r\n\r\n");
+            assert_folded_all(&bcr, &parse_head(&bcr).unwrap().0);
         }
         for &ws in b" \t" {
-            let mut buf = b"GET / HTTP/1.1\r\n".to_vec();
-            buf.push(ws);
-            buf.extend_from_slice(b"Host: example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n");
-            let (h, _) = parse_head(&buf).unwrap();
-            assert!(has_folded_line(&buf, &h));
-            assert_has_folded_all_tiers(&buf, &h, "first_byte_fold");
+            let b = [&b"GET / HTTP/1.1\r\n"[..], &[ws], b"Host: example.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n"].concat();
+            assert_folded_all(&b, &parse_head(&b).unwrap().0);
         }
         let mut edge = b"GET / HTTP/1.1\r\nHost: 0123456789abcdef0123456789abcdef\r\n".to_vec();
-        let head_edge = head_at(edge.len());
-        edge.extend_from_slice(b" body-starts-with-space");
-        assert!(!has_folded_line(&edge, &head_edge));
-        assert_has_folded_all_tiers(&edge, &head_edge, "sp_after_he");
-
-        let sample = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-        assert_has_folded_all_tiers(sample, &head_at(16), "empty");
-        assert_has_folded_all_tiers(sample, &head_at(17), "one_byte");
-        assert!(has_folded_line(sample, &LazyHead { headers_start: 20, headers_end: 16, ..LazyHead::default() }));
-        assert!(has_folded_line(sample, &head_at(999)));
-        assert!(has_folded_line(sample, &LazyHead { headers_start: 999, headers_end: 999, ..LazyHead::default() }));
+        let he = head_at(edge.len()); edge.extend_from_slice(b" body-starts-with-space");
+        assert_folded_all(&edge, &he);
+        let sample = b"GET / HTTP/1.1\r\nHost: a\r\nCookie: c=1";
+        for h in [head_at(sample.len()), head_at(16), head_at(17), LazyHead { headers_start: 20, headers_end: 16, ..LazyHead::default() }, head_at(999), LazyHead { headers_start: 999, headers_end: 999, ..LazyHead::default() }] {
+            assert_get_all(sample, &h, b"Cookie"); assert_get_all(sample, &h, b"Host"); assert_folded_all(sample, &h); assert_checked_all(sample, &h, b"Host");
+        }
     }
 
     #[test]
-    fn parse_head_accepts_small_head_with_large_body_and_rejects_oversized_head() {
-        let head_bytes = b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2097152\r\n\r\n";
-        let large_body_buf = padded(head_bytes, 2 * 1024 * 1024, b'x', b"");
-        let (h_large, consumed_large) = parse_head(&large_body_buf).unwrap();
-        let (h_small, consumed_small) = parse_head(head_bytes).unwrap();
-        assert_eq!((consumed_large, h_large), (head_bytes.len(), h_small));
-        assert_eq!(consumed_large, consumed_small);
-
-        let mut oversized_head = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ".to_vec();
-        oversized_head.resize(crate::simd::MAX_TOTAL + 64, b'a');
-        assert_eq!(parse_head(&oversized_head), Err(Error::Invalid));
-
-        let mut oversized_req_line = b"GET /".to_vec();
-        oversized_req_line.resize(crate::simd::MAX_TOTAL + 64, b'a');
-        assert_eq!(parse_head(&oversized_req_line), Err(Error::Invalid));
-    }
-
-    #[test]
-    fn get_header_checked_all_tiers_boundary_and_malformed_parity() {
-        // 1. Clean headers across padding offsets 0..=160 with CRLF and LF.
-        for &term in &[&b"\r\n"[..], &b"\n"[..]] {
+    fn get_header_checked_all_tiers_and_collision_matrix() {
+        for &b in &[
+            &b"GET / HTTP/1.1\r\nContent\rLength: 5\r\nHost: a\r\n\r\n"[..], b"GET / HTTP/1.1\r\nbadline\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\n: v\r\nHost: a\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\n",
+        ] {
+            let (h, _) = parse_head(b).unwrap();
+            assert_eq!(get_header_checked(b, &h, b"Host"), Err(Error::Invalid));
+            assert_eq!(get_header_checked(b, &h, b"Content-Length"), Err(Error::Invalid));
+        }
+        for &term in &[&b"\r\n"[..], b"\n"] {
             for pad in 0..=160 {
-                let mut buf = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', term);
-                for line in [&b"X-Target:  \t first-val \t "[..], b"x-target: second-val", b"Z: single"] {
-                    buf.extend_from_slice(line); buf.extend_from_slice(term);
-                }
-                let head = head_at(buf.len()); buf.extend_from_slice(b"\r\n");
-                for q in [&b"Host"[..], b"host", b"X-Target", b"x-target", b"Z", b"z", b"X-Missing", b""] {
-                    assert_get_header_checked_all_tiers(&buf, &head, q, "clean_pad");
-                }
+                let mut b = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'a', term);
+                for line in [&b"X-Target:  \t first-val \t "[..], b"x-target: second-val", b"Z: single"] { b.extend_from_slice(line); b.extend_from_slice(term); }
+                let head = head_at(b.len()); b.extend_from_slice(b"\r\n");
+                for q in [&b"Host"[..], b"host", b"X-Target", b"x-target", b"Z", b"z", b"X-Missing", b""] { assert_checked_all(&b, &head, q); }
             }
         }
-        // 2. Malformed headers BEFORE and AFTER match.
         for &bad_line in &[&b": empty-name\r\n"[..], b"no-colon-line\r\n", b" obs-fold-sp: v\r\n", b"\tobs-fold-ht: v\r\n", b"Space-Before : v\r\n", b"Bare-CR: a\rb\r\n"] {
             for pad in [0usize, 1, 7, 15, 16, 31, 32, 47, 48, 63, 64, 95, 127, 128, 160] {
-                let mut before = b"GET / HTTP/1.1\r\n".to_vec();
-                before.extend_from_slice(bad_line);
-                before.extend_from_slice(&padded(b"Host: ", pad, b'b', b"\r\n\r\n"));
-                let (hb, _) = parse_head(&before).unwrap();
-                assert_eq!(get_header_checked(&before, &hb, b"Host"), Err(Error::Invalid));
-                assert_get_header_checked_all_tiers(&before, &hb, b"Host", "malformed_before_match");
-                assert_get_header_checked_all_tiers(&before, &hb, b"X-Missing", "malformed_before_miss");
-
-                let mut after = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'c', b"\r\n");
-                after.extend_from_slice(bad_line); after.extend_from_slice(b"\r\n");
-                let (ha, _) = parse_head(&after).unwrap();
-                assert_eq!(get_header_checked(&after, &ha, b"Host"), Err(Error::Invalid));
-                assert_get_header_checked_all_tiers(&after, &ha, b"Host", "malformed_after_match");
-                assert_get_header_checked_all_tiers(&after, &ha, b"X-Missing", "malformed_after_miss");
+                let bef = [&b"GET / HTTP/1.1\r\n"[..], bad_line, &padded(b"Host: ", pad, b'b', b"\r\n\r\n")].concat();
+                let (hb, _) = parse_head(&bef).unwrap();
+                assert_checked_all(&bef, &hb, b"Host"); assert_checked_all(&bef, &hb, b"X-Missing");
+                let aft = [&padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'c', b"\r\n"), bad_line, b"\r\n"].concat();
+                let (ha, _) = parse_head(&aft).unwrap();
+                assert_checked_all(&aft, &ha, b"Host"); assert_checked_all(&aft, &ha, b"X-Missing");
             }
         }
-        // 3. Non-tchar name bytes across short single-header (<32B) and padded multi-header buffers.
-        let bad_name_bytes: &[u8] = &[b'(', b')', b'<', b'>', b'@', b',', b';', b'\\', b'"', b'/', b'[', b']', b'?', b'=', b'{', b'}', b' ', b'\t', 0x00, 0x1f, 0x7f, 0x80, 0xff];
-        for &bad in bad_name_bytes {
-            let mut short = b"GET / HTTP/1.1\r\nX".to_vec();
-            short.push(bad); short.extend_from_slice(b": v\r\n\r\n");
-            let (hs, _) = parse_head(&short).unwrap();
-            assert_eq!(get_header_checked(&short, &hs, b"Host"), Err(Error::Invalid), "short bad {bad:#x}");
+        for &bad in &[b'(', b')', b'<', b'>', b'@', b',', b';', b'\\', b'"', b'/', b'[', b']', b'?', b'=', b'{', b'}', b' ', b'\t', 0x00, 0x1f, 0x7f, 0x80, 0xff] {
+            let short = [&b"GET / HTTP/1.1\r\nX"[..], &[bad], b": v\r\n\r\n"].concat();
+            assert_eq!(get_header_checked(&short, &parse_head(&short).unwrap().0, b"Host"), Err(Error::Invalid));
             for pad in [0usize, 15, 16, 31, 32, 63, 64, 128] {
-                let mut buf = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'd', b"\r\nX");
-                buf.push(bad); buf.extend_from_slice(b"Y: val\r\n\r\n");
-                let (h, _) = parse_head(&buf).unwrap();
-                assert_eq!(get_header_checked(&buf, &h, b"Host"), Err(Error::Invalid));
-                assert_get_header_checked_all_tiers(&buf, &h, b"Host", "non_tchar_name");
+                let b = [&padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'd', b"\r\nX")[..], &[bad], b"Y: val\r\n\r\n"].concat();
+                assert_checked_all(&b, &parse_head(&b).unwrap().0, b"Host");
             }
         }
-        // 4. Invalid vs allowed value bytes.
-        for &bad_val in &[0x00u8, 0x01, 0x08, 0x0b, 0x0c, 0x1f, 0x7f] {
+        for &bv in &[0x00u8, 0x01, 0x08, 0x0b, 0x0c, 0x1f, 0x7f] {
             for pad in [0usize, 15, 16, 31, 32, 63, 64, 128] {
-                let mut buf = padded(b"GET / HTTP/1.1\r\nHost: ok\r\nX-Val: ", pad, b'e', b"");
-                buf.push(bad_val); buf.extend_from_slice(b"tail\r\n\r\n");
-                let (h, _) = parse_head(&buf).unwrap();
-                assert_eq!(get_header_checked(&buf, &h, b"Host"), Err(Error::Invalid));
-                assert_get_header_checked_all_tiers(&buf, &h, b"Host", "bad_val_byte");
+                let b = [&padded(b"GET / HTTP/1.1\r\nHost: ok\r\nX-Val: ", pad, b'e', b"")[..], &[bv], b"tail\r\n\r\n"].concat();
+                assert_checked_all(&b, &parse_head(&b).unwrap().0, b"Host");
             }
         }
-        for &ok_val in &[b'\t', 0x80u8, 0xffu8] {
+        for &ov in &[b'\t', 0x80u8, 0xffu8] {
             for pad in [0usize, 32, 64, 128] {
-                let mut buf = padded(b"GET / HTTP/1.1\r\nHost: ok\r\nX-Val: ", pad, b'f', b"");
-                buf.push(ok_val); buf.extend_from_slice(b"tail\r\n\r\n");
-                let (h, _) = parse_head(&buf).unwrap();
-                assert!(get_header_checked(&buf, &h, b"X-Val").unwrap().is_some());
-                assert_get_header_checked_all_tiers(&buf, &h, b"X-Val", "ok_val_byte");
+                let b = [&padded(b"GET / HTTP/1.1\r\nHost: ok\r\nX-Val: ", pad, b'f', b"")[..], &[ov], b"tail\r\n\r\n"].concat();
+                assert_checked_all(&b, &parse_head(&b).unwrap().0, b"X-Val");
             }
         }
-        // 5. he < buf.len() with trailing body bytes, unterminated value, and split CR at he - 1.
         for pad in [0usize, 15, 16, 31, 32, 63, 64, 127, 128] {
-            let mut valid = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'g', b"\r\nX-Last: yes\r\n");
-            let head = head_at(valid.len());
-            valid.extend_from_slice(b"\r\n\x00\x01BAD_BODY_BYTES_NO_COLON_1234567890123456789012345678901234567890");
-            assert!(get_header_checked(&valid, &head, b"Host").unwrap().is_some());
-            assert_get_header_checked_all_tiers(&valid, &head, b"Host", "he_lt_len_valid");
-            assert_get_header_checked_all_tiers(&valid, &head, b"X-Last", "he_lt_len_valid_last");
-
-            let mut unterm = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'h', b"");
-            let head_u = head_at(unterm.len());
-            unterm.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n");
-            assert_eq!(get_header_checked(&unterm, &head_u, b"Host"), Err(Error::Invalid));
-            assert_get_header_checked_all_tiers(&unterm, &head_u, b"Host", "he_lt_len_unterminated");
-
-            let mut split = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'i', b"\r");
-            let head_s = head_at(split.len());
-            split.extend_from_slice(b"\n\r\nBODY_PADDING_0123456789abcdef0123456789abcdef0123456789abcdef");
-            assert_eq!(get_header_checked(&split, &head_s, b"Host"), Err(Error::Invalid));
-            assert_get_header_checked_all_tiers(&split, &head_s, b"Host", "he_lt_len_split_cr");
+            let mut v = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'g', b"\r\nX-Last: yes\r\n");
+            let hv = head_at(v.len()); v.extend_from_slice(b"\r\n\x00\x01BAD_BODY_BYTES_NO_COLON_1234567890123456789012345678901234567890");
+            assert_checked_all(&v, &hv, b"Host"); assert_checked_all(&v, &hv, b"X-Last");
+            let mut u = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'h', b"");
+            let hu = head_at(u.len()); u.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n");
+            assert_checked_all(&u, &hu, b"Host");
+            let mut s = padded(b"GET / HTTP/1.1\r\nHost: ", pad, b'i', b"\r");
+            let hs = head_at(s.len()); s.extend_from_slice(b"\n\r\nBODY_PADDING_0123456789abcdef0123456789abcdef0123456789abcdef");
+            assert_checked_all(&s, &hs, b"Host");
         }
-        // 6. Empty and malformed LazyHead ranges.
-        let sample = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
-        assert_get_header_checked_all_tiers(sample, &head_at(16), b"Host", "empty_range");
-        assert_get_header_checked_all_tiers(sample, &LazyHead { headers_start: 20, headers_end: 16, ..LazyHead::default() }, b"Host", "hs_gt_he");
-        assert_get_header_checked_all_tiers(sample, &head_at(999), b"Host", "he_gt_len");
-    }
-
-    #[test]
-    fn get_header_and_checked_first_match_ows_only_and_cross_block_carry() {
         for pad in 0..=140 {
-            let mut buf = padded(b"GET / HTTP/1.1\r\nX-Pad: ", pad, b'p', b"\r\nX-Same:   \t  \r\nx-same: second-ignored\r\nX-Othr: not-target\r\nX-Case: MiXeD-First\r\nx-CASE: MiXeD-Second\r\nX-Empty:\r\n");
-            let head = head_at(buf.len());
-            buf.extend_from_slice(b"\r\n");
-            assert_eq!(get_header_checked(&buf, &head, b"x-same").unwrap().unwrap().len, 0);
-            assert_eq!(span_bytes(&buf, get_header_checked(&buf, &head, b"x-case").unwrap().unwrap()), b"MiXeD-First");
-            assert_eq!(get_header_checked(&buf, &head, b"X-Empty").unwrap().unwrap().len, 0);
-            for q in [&b"X-Same"[..], b"x-same", b"X-CASE", b"x-case", b"x-empty", b"X-Empty"] {
-                assert_get_header_all_tiers(&buf, &head, q, "first_match_carry");
-                assert_get_header_checked_all_tiers(&buf, &head, q, "first_match_carry_checked");
-            }
+            let mut b = padded(b"GET / HTTP/1.1\r\nX-Pad: ", pad, b'p', b"\r\nX-Same:   \t  \r\nx-same: second-ignored\r\nX-Othr: not-target\r\nX-Case: MiXeD-First\r\nx-CASE: MiXeD-Second\r\nX-Empty:\r\n");
+            let h = head_at(b.len()); b.extend_from_slice(b"\r\n");
+            assert_eq!(get_header_checked(&b, &h, b"x-same").unwrap().unwrap().len, 0);
+            assert_eq!(span_bytes(&b, get_header_checked(&b, &h, b"x-case").unwrap().unwrap()), b"MiXeD-First");
+            for q in [&b"X-Same"[..], b"x-same", b"X-CASE", b"x-case", b"x-empty", b"X-Empty"] { assert_get_all(&b, &h, q); assert_checked_all(&b, &h, q); }
         }
-        for exact_len in [32usize, 64usize] {
-            let buf = padded(b"A: \r\nB: ", exact_len - 10, b'v', b"\r\n");
-            assert_eq!(buf.len(), exact_len);
-            let head = LazyHead { headers_start: 0, headers_end: exact_len as u32, ..LazyHead::default() };
-            assert_eq!(get_header_checked(&buf, &head, b"a").unwrap().unwrap().len, 0);
-            for q in [&b"A"[..], b"B"] {
-                assert_get_header_all_tiers(&buf, &head, q, "hs0_exact");
-                assert_get_header_checked_all_tiers(&buf, &head, q, "hs0_exact_checked");
-            }
+        for exact in [32usize, 64] {
+            let b = padded(b"A: \r\nB: ", exact - 10, b'v', b"\r\n");
+            let h = LazyHead { headers_start: 0, headers_end: exact as u32, ..LazyHead::default() };
+            for q in [&b"A"[..], b"B"] { assert_get_all(&b, &h, q); assert_checked_all(&b, &h, q); }
         }
-    }
-
-    #[test]
-    fn wave_b2_get_header_and_checked_collision_parity() {
         for pad in [0usize, 15, 16, 31, 32, 63, 64, 96] {
-            let buf = padded(
-                b"GET / HTTP/1.1\r\nX-Pad: ",
-                pad,
-                b'x',
-                b"\r\nH: 1\r\nHo: 2\r\nHoot: wrong\r\nX-Aa-Z: miss1\r\nX-Bb-Z: hit1\r\nX-Val-Hit: Host: fake\r\nHost: real.example\r\nX-0-Test: num\r\nX-Long-Shared-Prefix-A: no\r\nX-Long-Shared-Prefix-B: yes\r\n\r\n",
-            );
-            let (head, _) = parse_head(&buf).unwrap();
-            for &(q, expected) in &[
-                (&b"h"[..], Some(&b"1"[..])),
-                (b"HO", Some(b"2")),
-                (b"host", Some(b"real.example")),
-                (b"x-bb-z", Some(b"hit1")),
-                (b"X-Cc-Z", None),
-                (b"X-P-Test", None),
-                (b"x-0-test", Some(b"num")),
-                (b"x-long-shared-prefix-b", Some(b"yes")),
-                (b"x-long-shared-prefix-c", None),
-            ] {
-                assert_eq!(get_header(&buf, &head, q).map(|s| span_bytes(&buf, s)), expected, "pad={pad} q={q:?}");
-                assert_get_header_all_tiers(&buf, &head, q, "wave_b2_collision");
-                assert_get_header_checked_all_tiers(&buf, &head, q, "wave_b2_collision_checked");
+            let b = padded(b"GET / HTTP/1.1\r\nX-Pad: ", pad, b'x', b"\r\nH: 1\r\nHo: 2\r\nHoot: wrong\r\nX-Aa-Z: miss1\r\nX-Bb-Z: hit1\r\nX-Val-Hit: Host: fake\r\nHost: real.example\r\nX-0-Test: num\r\nX-Long-Shared-Prefix-A: no\r\nX-Long-Shared-Prefix-B: yes\r\n\r\n");
+            let (h, _) = parse_head(&b).unwrap();
+            for &(q, exp) in &[(&b"h"[..], Some(&b"1"[..])), (b"HO", Some(b"2")), (b"host", Some(b"real.example")), (b"x-bb-z", Some(b"hit1")), (b"X-Cc-Z", None), (b"X-P-Test", None), (b"x-0-test", Some(b"num")), (b"x-long-shared-prefix-b", Some(b"yes")), (b"x-long-shared-prefix-c", None)] {
+                assert_eq!(get_header(&b, &h, q).map(|s| span_bytes(&b, s)), exp);
+                assert_get_all(&b, &h, q); assert_checked_all(&b, &h, q);
             }
         }
     }

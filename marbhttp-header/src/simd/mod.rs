@@ -30,7 +30,7 @@ pub(crate) unsafe fn fused_underscore_tail(
     mut hcur: *mut crate::span::Header,
     hend: *mut crate::span::Header,
     mut all_crlf: bool,
-) -> Result<(usize, *mut crate::span::Header, *mut crate::span::Header, bool, bool), crate::span::Error> {
+) -> Result<(usize, *mut crate::span::Header, bool, bool), crate::span::Error> {
     use crate::simd::swar::{swar_name_scan, swar_value_scan, SwarNameScan, SwarValueScan};
     use crate::span::{Error, Header, Span};
 
@@ -95,7 +95,7 @@ pub(crate) unsafe fn fused_underscore_tail(
         all_crlf &= is_cr;
         pos = next_pos;
     }
-    Ok((pos, hcur, hend, all_crlf, true))
+    Ok((pos, hcur, all_crlf, true))
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -415,10 +415,11 @@ pub(crate) use simd_block_scanner;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
-    ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $block_end:ident, $block_w:expr, $bad_name_mask:ident, $bad_val_mask:ident, $mask_state:ident, $fused:expr) => {'tier: {
-        let mut hcur = $hptr;
-        // SAFETY: caller guarantees $hptr points to at least $hcap writable Header slots.
-        let hend = unsafe { $hptr.add($hcap) };
+    ($buf:ident, $headers:ident, $pos:ident, $total:ident, $block_end:ident, $block_w:expr, $bad_name_mask:ident, $bad_val_mask:ident, $mask_state:ident, $fused:expr) => {'tier: {
+        let hptr = $headers.as_mut_ptr().cast::<crate::span::Header>();
+        let mut hcur = hptr;
+        // SAFETY: `hptr` points to `$headers.len()` writable `Header` slots.
+        let hend = unsafe { hptr.add($headers.len()) };
         loop {
             if $pos >= $total { return Err(Error::Incomplete); }
             // SAFETY: pos < total, checked above.
@@ -465,7 +466,8 @@ macro_rules! tier_loop {
                     if $fused && b == b'_' {
                         break 'tier unsafe {
                             crate::simd::fused_underscore_tail($buf, nstart, hcur, hend, ($mask_state & 4) != 0)
-                        };
+                        }
+                        .map(|(p, hc, ac, us)| (p, unsafe { hc.offset_from(hptr) as usize }, ac, us));
                     }
                     return Err(Error::Invalid);
                 }
@@ -475,7 +477,6 @@ macro_rules! tier_loop {
             if colon_pos + 1 >= $total { return Err(Error::Incomplete); }
             // Pack name Span into one u64 before the value scan to free a GPR while
             // leaving out.headers untouched if the value scan returns an error.
-            #[cfg(target_endian = "little")]
             let name_packed = (nstart as u32 as u64) | ((nlen as u32 as u64) << 32);
             // EOL scan first, from colon+1, before the OWS loop:
             // OWS bytes (space/TAB) are never in bad_val, so the
@@ -548,22 +549,11 @@ macro_rules! tier_loop {
             // except space and TAB in [vstart, eol), so <=32 here means space or TAB.
             while vend > vstart && unsafe { *$buf.get_unchecked(vend - 1) } <= 32 { vend -= 1; }
             $pos = next_pos;
-            #[cfg(target_endian = "little")]
             unsafe {
                 let val_packed = (vstart as u32 as u64) | (((vend - vstart) as u32 as u64) << 32);
                 let p = hcur as *mut u64;
                 core::ptr::write_unaligned(p, name_packed);
                 core::ptr::write_unaligned(p.add(1), val_packed);
-            }
-            #[cfg(not(target_endian = "little"))]
-            unsafe {
-                core::ptr::write(
-                    hcur,
-                    Header {
-                        name: crate::span::Span { off: nstart as u32, len: nlen as u32 },
-                        value: crate::span::Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                    },
-                );
             }
             if $fused {
                 $mask_state &= !((!is_cr as u8) << 2);
@@ -571,7 +561,8 @@ macro_rules! tier_loop {
             // SAFETY: hcur < hend was checked above.
             hcur = unsafe { hcur.add(1) };
         }
-        Ok(($pos, hcur, hend, ($mask_state & 4) != 0, false))
+        // SAFETY: hcur >= hptr and both point into `$headers`.
+        Ok(($pos, unsafe { hcur.offset_from(hptr) as usize }, ($mask_state & 4) != 0, false))
     }};
 }
 
@@ -585,7 +576,7 @@ macro_rules! define_tier_entry {
         accum: $accum:ident,
         check_total: |$total:ident, $out:ident| $check_total:block,
         line: |$lbuf:ident| $line_expr:expr,
-        headers: |$hbuf:ident, $htotal:ident, $hpos:ident, $hver:ident, $hptr:ident, $hcap:ident, $hacc:ident| $hdr_expr:expr
+        headers: |$hbuf:ident, $htotal:ident, $hpos:ident, $hver:ident, $headers:ident, $hacc:ident| $hdr_expr:expr
     ) => {
         #[$cfg]
         #[$tf]
@@ -593,10 +584,9 @@ macro_rules! define_tier_entry {
         pub(crate) unsafe fn $entry(
             buf: &[u8],
             out: &mut RequestHead,
-            hptr: *mut Header,
-            hcap: usize,
+            headers: &mut [core::mem::MaybeUninit<Header>],
         ) -> Result<usize, Error> {
-            unsafe { $accum::<false>(buf, out, hptr, hcap, None) }
+            unsafe { $accum::<false>(buf, out, headers, None) }
         }
 
         #[$cfg]
@@ -605,11 +595,10 @@ macro_rules! define_tier_entry {
         pub(crate) unsafe fn $fused(
             buf: &[u8],
             out: &mut RequestHead,
-            hptr: *mut Header,
-            hcap: usize,
+            headers: &mut [core::mem::MaybeUninit<Header>],
             accum: &mut FramingState,
         ) -> Result<usize, Error> {
-            unsafe { $accum::<true>(buf, out, hptr, hcap, Some(accum)) }
+            unsafe { $accum::<true>(buf, out, headers, Some(accum)) }
         }
 
         #[$cfg]
@@ -618,8 +607,7 @@ macro_rules! define_tier_entry {
         unsafe fn $accum<const FUSED: bool>(
             buf: &[u8],
             out: &mut RequestHead,
-            hptr: *mut Header,
-            hcap: usize,
+            headers: &mut [core::mem::MaybeUninit<Header>],
             accum: Option<&mut FramingState>,
         ) -> Result<usize, Error> {
             let $total = buf.len();
@@ -640,8 +628,7 @@ macro_rules! define_tier_entry {
             let $htotal = $total;
             let $hpos = pos;
             let $hver = version_val;
-            let $hptr = hptr;
-            let $hcap = hcap;
+            let $headers = headers;
             let $hacc = accum;
             match $hdr_expr {
                 Ok((end, count)) => {
@@ -664,7 +651,7 @@ macro_rules! define_tier_entry {
         accum: $accum:ident,
         check_total: |$total:ident, $out:ident| $check_total:block,
         line: |$lbuf:ident| $line_expr:expr,
-        headers: |$hbuf:ident, $htotal:ident, $hpos:ident, $hver:ident, $hptr:ident, $hcap:ident, $hacc:ident| $hdr_expr:expr
+        headers: |$hbuf:ident, $htotal:ident, $hpos:ident, $hver:ident, $headers:ident, $hacc:ident| $hdr_expr:expr
     ) => {
         #[$cfg]
         #[$tf]
@@ -672,10 +659,9 @@ macro_rules! define_tier_entry {
         pub(crate) unsafe fn $entry(
             buf: &[u8],
             out: &mut ResponseHead,
-            hptr: *mut Header,
-            hcap: usize,
+            headers: &mut [core::mem::MaybeUninit<Header>],
         ) -> Result<usize, Error> {
-            unsafe { $accum::<false>(buf, out, hptr, hcap, None) }
+            unsafe { $accum::<false>(buf, out, headers, None) }
         }
 
         #[$cfg]
@@ -684,11 +670,10 @@ macro_rules! define_tier_entry {
         pub(crate) unsafe fn $fused(
             buf: &[u8],
             out: &mut ResponseHead,
-            hptr: *mut Header,
-            hcap: usize,
+            headers: &mut [core::mem::MaybeUninit<Header>],
             accum: &mut FramingState,
         ) -> Result<usize, Error> {
-            unsafe { $accum::<true>(buf, out, hptr, hcap, Some(accum)) }
+            unsafe { $accum::<true>(buf, out, headers, Some(accum)) }
         }
 
         #[$cfg]
@@ -697,8 +682,7 @@ macro_rules! define_tier_entry {
         unsafe fn $accum<const FUSED: bool>(
             buf: &[u8],
             out: &mut ResponseHead,
-            hptr: *mut Header,
-            hcap: usize,
+            headers: &mut [core::mem::MaybeUninit<Header>],
             accum: Option<&mut FramingState>,
         ) -> Result<usize, Error> {
             let $total = buf.len();
@@ -719,8 +703,7 @@ macro_rules! define_tier_entry {
             let $htotal = $total;
             let $hpos = pos;
             let $hver = version_val;
-            let $hptr = hptr;
-            let $hcap = hcap;
+            let $headers = headers;
             let $hacc = accum;
             match $hdr_expr {
                 Ok((end, count)) => {
@@ -853,10 +836,10 @@ pub const MAX_TOTAL: usize = 1_048_576;
 #[inline(always)]
 pub(crate) fn encode_hdr_res(res: Result<(usize, usize, bool, bool), crate::span::Error>) -> u64 {
     match res {
-        Ok((end, rem, all_crlf, has_underscore)) => {
-            debug_assert!(rem <= 0x1fff_ffff);
+        Ok((end, count, all_crlf, has_underscore)) => {
+            debug_assert!(count <= 0x1fff_ffff);
             (end as u32 as u64)
-                | (((rem as u64) & 0x1fff_ffff) << 32)
+                | (((count as u64) & 0x1fff_ffff) << 32)
                 | ((has_underscore as u64) << 61)
                 | ((all_crlf as u64) << 62)
         }
@@ -869,17 +852,14 @@ pub(crate) fn encode_hdr_res(res: Result<(usize, usize, bool, bool), crate::span
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
-unsafe fn decode_hdr_res_with_underscores(
+fn decode_hdr_res_with_underscores(
     buf: &[u8],
     version_val: u8,
-    hptr: *mut crate::span::Header,
-    count: usize,
+    headers: &[crate::span::Header],
     all_crlf: bool,
     a: &mut marbhttp_header_secure::FramingState,
 ) {
-    for i in 0..count {
-        // SAFETY: 0..count were initialized by the SIMD header loop.
-        let h = unsafe { core::ptr::read(hptr.add(i)) };
+    for &h in headers {
         a.header(buf, h.name, h.value, version_val, all_crlf);
     }
 }
@@ -890,8 +870,7 @@ pub(crate) unsafe fn decode_hdr_res<const FUSED: bool>(
     r: u64,
     buf: &[u8],
     version_val: u8,
-    hptr: *mut crate::span::Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<crate::span::Header>],
     accum: Option<&mut marbhttp_header_secure::FramingState>,
 ) -> Result<(usize, usize), crate::span::Error> {
     if r >= u64::MAX - 2 {
@@ -902,21 +881,19 @@ pub(crate) unsafe fn decode_hdr_res<const FUSED: bool>(
         }
     } else {
         let end = (r as u32) as usize;
-        let rem = ((r >> 32) & 0x1fff_ffff) as usize;
-        let count = hcap - rem;
+        let count = ((r >> 32) & 0x1fff_ffff) as usize;
+        debug_assert!(count <= headers.len());
         if FUSED {
             if let Some(a) = accum {
                 let has_underscore = ((r >> 61) & 1) != 0;
                 let all_crlf = (r >> 62) != 0;
                 a.record_crlf(all_crlf);
+                // SAFETY: 0..count were initialized by the SIMD header loop.
+                let init = unsafe { core::slice::from_raw_parts(headers.as_ptr().cast::<crate::span::Header>(), count) };
                 if !has_underscore {
-                    // SAFETY: 0..count were initialized by the SIMD header loop;
-                    // `hptr` is non-null and aligned for `Header`.
-                    let headers = unsafe { core::slice::from_raw_parts(hptr, count) };
-                    a.headers_no_underscores(buf, headers, version_val);
+                    a.headers_no_underscores(buf, init, version_val);
                 } else {
-                    // SAFETY: 0..count were initialized by the SIMD header loop.
-                    unsafe { decode_hdr_res_with_underscores(buf, version_val, hptr, count, all_crlf, a) };
+                    decode_hdr_res_with_underscores(buf, version_val, init, all_crlf, a);
                 }
             }
         }
@@ -1115,7 +1092,7 @@ macro_rules! define_dispatch {
 }
 
 define_dispatch! {
-    fn dispatch_parse(buf: &[u8], out: &mut RequestHead, hptr: *mut Header, hcap: usize) -> Result<usize, Error> {
+    fn dispatch_parse(buf: &[u8], out: &mut RequestHead, headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_request_tight_small,
         avx512: crate::simd::x86::parse_request_tight,
         avx2_small: crate::simd::x86::parse_request_avx2_small,
@@ -1127,7 +1104,7 @@ define_dispatch! {
 }
 
 define_dispatch! {
-    fn dispatch_parse_response(buf: &[u8], out: &mut ResponseHead, hptr: *mut Header, hcap: usize) -> Result<usize, Error> {
+    fn dispatch_parse_response(buf: &[u8], out: &mut ResponseHead, headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_response_tight_small,
         avx512: crate::simd::x86::parse_response_tight,
         avx2_small: crate::simd::x86::parse_response_avx2_small,
@@ -1139,7 +1116,7 @@ define_dispatch! {
 }
 
 define_dispatch! {
-    fn dispatch_parse_fused(buf: &[u8], out: &mut RequestHead, hptr: *mut Header, hcap: usize, accum: &mut FramingState) -> Result<usize, Error> {
+    fn dispatch_parse_fused(buf: &[u8], out: &mut RequestHead, headers: &mut [core::mem::MaybeUninit<Header>], accum: &mut FramingState) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_request_tight_small_fused,
         avx512: crate::simd::x86::parse_request_tight_fused,
         avx2_small: crate::simd::x86::parse_request_avx2_small_fused,
@@ -1151,7 +1128,7 @@ define_dispatch! {
 }
 
 define_dispatch! {
-    fn dispatch_parse_response_fused(buf: &[u8], out: &mut ResponseHead, hptr: *mut Header, hcap: usize, accum: &mut FramingState) -> Result<usize, Error> {
+    fn dispatch_parse_response_fused(buf: &[u8], out: &mut ResponseHead, headers: &mut [core::mem::MaybeUninit<Header>], accum: &mut FramingState) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_response_tight_small_fused,
         avx512: crate::simd::x86::parse_response_tight_fused,
         avx2_small: crate::simd::x86::parse_response_avx2_small_fused,
@@ -1164,69 +1141,60 @@ define_dispatch! {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn parse_headers_avx512_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
-    let r = unsafe { crate::simd::x86::avx512_parse_headers_into::<false>(buf, 0, hptr, hcap) };
-    unsafe { decode_hdr_res::<false>(r, buf, 0, hptr, hcap, None) }
+unsafe fn parse_headers_avx512_raw(buf: &[u8], headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
+    let r = unsafe { crate::simd::x86::avx512_parse_headers_into::<false>(buf, 0, headers) };
+    unsafe { decode_hdr_res::<false>(r, buf, 0, headers, None) }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn parse_headers_avx2_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
-    let r = unsafe { crate::simd::x86::avx2_parse_headers_into::<false>(buf, 0, hptr, hcap) };
-    unsafe { decode_hdr_res::<false>(r, buf, 0, hptr, hcap, None) }
+unsafe fn parse_headers_avx2_raw(buf: &[u8], headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
+    let r = unsafe { crate::simd::x86::avx2_parse_headers_into::<false>(buf, 0, headers) };
+    unsafe { decode_hdr_res::<false>(r, buf, 0, headers, None) }
 }
 
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, not(target_feature = "avx2"))))]
 #[inline(always)]
-unsafe fn parse_headers_sse42_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
-    unsafe { crate::simd::x86::sse42_parse_headers_into::<false>(buf, 0, 0, hptr, hcap, None) }
+unsafe fn parse_headers_sse42_raw(buf: &[u8], headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
+    unsafe { crate::simd::x86::sse42_parse_headers_into::<false>(buf, 0, 0, headers, None) }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn parse_headers_neon_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
+unsafe fn parse_headers_neon_raw(buf: &[u8], headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
     if buf.len() >= 64 {
-        unsafe { crate::simd::swar::neon_parse_headers_into::<false>(buf, 0, 0, hptr, hcap, None) }
+        unsafe { crate::simd::swar::neon_parse_headers_into::<false>(buf, 0, 0, headers, None) }
     } else {
-        unsafe { parse_headers_swar_raw(buf, hptr, hcap) }
+        unsafe { parse_headers_swar_raw(buf, headers) }
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn parse_headers_swar_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
-    crate::simd::swar::swar_parse_headers_into_const::<false>(buf, 0, 0, hptr, hcap, None)
+unsafe fn parse_headers_swar_raw(buf: &[u8], headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
+    crate::simd::swar::swar_parse_headers_into_const::<false>(buf, 0, 0, headers, None)
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) unsafe fn parse_headers_avx512(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    if buf.len() >= 64 {
-        unsafe { parse_headers_avx512_raw(buf, out.as_mut_ptr(), out.len()) }
-    } else {
-        unsafe { parse_headers_swar_raw(buf, out.as_mut_ptr(), out.len()) }
-    }
+    let headers = crate::span::headers_as_uninit_mut(out);
+    if buf.len() >= 64 { unsafe { parse_headers_avx512_raw(buf, headers) } } else { unsafe { parse_headers_swar_raw(buf, headers) } }
 }
 
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
 pub(crate) unsafe fn parse_headers_avx2(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    if buf.len() >= 32 {
-        unsafe { parse_headers_avx2_raw(buf, out.as_mut_ptr(), out.len()) }
-    } else {
-        unsafe { parse_headers_swar_raw(buf, out.as_mut_ptr(), out.len()) }
-    }
+    let headers = crate::span::headers_as_uninit_mut(out);
+    if buf.len() >= 32 { unsafe { parse_headers_avx2_raw(buf, headers) } } else { unsafe { parse_headers_swar_raw(buf, headers) } }
 }
 
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
 pub(crate) unsafe fn parse_headers_sse42(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    if buf.len() >= 16 {
-        unsafe { parse_headers_sse42_raw(buf, out.as_mut_ptr(), out.len()) }
-    } else {
-        unsafe { parse_headers_swar_raw(buf, out.as_mut_ptr(), out.len()) }
-    }
+    let headers = crate::span::headers_as_uninit_mut(out);
+    if buf.len() >= 16 { unsafe { parse_headers_sse42_raw(buf, headers) } } else { unsafe { parse_headers_swar_raw(buf, headers) } }
 }
 
 define_dispatch! {
-    fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
+    fn dispatch_parse_headers(buf: &[u8], headers: &mut [core::mem::MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
         min_simd_len: 32,
         avx512_small: parse_headers_avx2_raw,
         avx512: parse_headers_avx512_raw,

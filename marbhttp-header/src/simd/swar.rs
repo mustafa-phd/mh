@@ -166,18 +166,17 @@ impl HeaderScanner for SwarHeaderScanner {
 /// with zero abstraction overhead.
 ///
 /// # Safety
-/// - `hptr` must be valid for up to `hcap` writes of `Header`.
 /// - Any target features required by `S` must be enabled in the caller.
 #[inline(always)]
 pub(crate) unsafe fn parse_headers_into_with<const FUSED: bool, S: HeaderScanner>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
     mut accum: Option<&mut FramingState>,
 ) -> Result<(usize, usize), Error> {
     let total = buf.len();
+    let hcap = headers.len();
     let mut count = 0usize;
     loop {
         if pos >= total { return Err(Error::Incomplete); }
@@ -215,15 +214,10 @@ pub(crate) unsafe fn parse_headers_into_with<const FUSED: bool, S: HeaderScanner
         } else {
             pos = eol_pos + 1;
         }
-        unsafe {
-            core::ptr::write(
-                hptr.add(count),
-                Header {
-                    name: Span { off: nstart as u32, len: nlen as u32 },
-                    value: Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                },
-            );
-        }
+        headers[count].write(Header {
+            name: Span { off: nstart as u32, len: nlen as u32 },
+            value: Span { off: vstart as u32, len: (vend - vstart) as u32 },
+        });
         if FUSED {
             if let Some(a) = accum.as_deref_mut() {
                 a.header(
@@ -246,34 +240,34 @@ pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
     buf: &[u8],
     pos: usize,
     version_val: u8,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
     accum: Option<&mut FramingState>,
 ) -> Result<(usize, usize), Error> {
-    // SAFETY: callers supply a valid `hptr` with capacity `hcap`; `SwarHeaderScanner`
-    // requires no target features.
-    unsafe { parse_headers_into_with::<FUSED, SwarHeaderScanner>(buf, pos, version_val, hptr, hcap, accum) }
+    // SAFETY: `SwarHeaderScanner` requires no target features.
+    unsafe { parse_headers_into_with::<FUSED, SwarHeaderScanner>(buf, pos, version_val, headers, accum) }
 }
 
-/// Safe slot abstraction allowing `swar_parse_headers_resume` to write into
-/// either initialized `&mut [Header]` or `&mut [MaybeUninit<Header>]` without
-/// introducing `unsafe` code.
-pub(crate) trait HeaderSlot {
+/// Slot abstraction allowing resumable parsers to write into either initialized
+/// `&mut [Header]` or `&mut [MaybeUninit<Header>]`.
+pub(crate) trait HeaderSlot: Sized {
     fn write_header(&mut self, h: Header);
+    fn slice_as_uninit_mut(slice: &mut [Self]) -> &mut [core::mem::MaybeUninit<Header>];
 }
 
 impl HeaderSlot for Header {
     #[inline(always)]
-    fn write_header(&mut self, h: Header) {
-        *self = h;
+    fn write_header(&mut self, h: Header) { *self = h; }
+    #[inline(always)]
+    fn slice_as_uninit_mut(slice: &mut [Self]) -> &mut [core::mem::MaybeUninit<Header>] {
+        crate::span::headers_as_uninit_mut(slice)
     }
 }
 
 impl HeaderSlot for core::mem::MaybeUninit<Header> {
     #[inline(always)]
-    fn write_header(&mut self, h: Header) {
-        self.write(h);
-    }
+    fn write_header(&mut self, h: Header) { self.write(h); }
+    #[inline(always)]
+    fn slice_as_uninit_mut(slice: &mut [Self]) -> &mut [core::mem::MaybeUninit<Header>] { slice }
 }
 
 /// Shared resumable SWAR header loop used by `parse_request_resume`,
@@ -407,11 +401,11 @@ define_tier_entry! {
         }
     },
     line: |buf| crate::span::parse_request_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 64 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, headers, accum) }
         }
     }
 }
@@ -431,11 +425,11 @@ define_tier_entry! {
         }
     },
     line: |buf| crate::span::parse_response_line(buf, 0),
-    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+    headers: |buf, total, pos, version_val, headers, accum| {
         if total < 64 {
-            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, headers, accum)
         } else {
-            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, headers, accum) }
         }
     }
 }
@@ -515,10 +509,9 @@ pub(crate) unsafe fn neon_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     pos: usize,
     version_val: u8,
-    hptr: *mut Header,
-    hcap: usize,
+    headers: &mut [core::mem::MaybeUninit<Header>],
     accum: Option<&mut FramingState>,
 ) -> Result<(usize, usize), Error> {
-    // SAFETY: `hptr`/`hcap` contract is upheld by the caller, and `neon` is enabled here.
-    unsafe { parse_headers_into_with::<FUSED, NeonHeaderScanner>(buf, pos, version_val, hptr, hcap, accum) }
+    // SAFETY: `neon` is enabled here.
+    unsafe { parse_headers_into_with::<FUSED, NeonHeaderScanner>(buf, pos, version_val, headers, accum) }
 }
