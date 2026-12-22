@@ -86,6 +86,18 @@ pub struct SecureConfig {
     /// begin with `//`.
     pub allow_browser_target: bool,
 }
+macro_rules! config_setters {
+    ($($(#[$doc:meta])* $fn_name:ident($field:ident: $ty:ty)),* $(,)?) => {
+        $(
+            $(#[$doc])*
+            #[inline]
+            pub const fn $fn_name(mut self, $field: $ty) -> Self {
+                self.$field = $field;
+                self
+            }
+        )*
+    };
+}
 impl SecureConfig {
     /// Creates a new `SecureConfig` with fail-closed defaults
     /// (identical to `Default::default()`).
@@ -107,89 +119,32 @@ impl SecureConfig {
         }
     }
 
-    /// Sets `max_head` (maximum consumed header length in bytes).
-    #[inline]
-    pub const fn with_max_head(mut self, max_head: usize) -> Self {
-        self.max_head = max_head;
-        self
-    }
-
-    /// Sets `max_headers` (maximum header count).
-    #[inline]
-    pub const fn with_max_headers(mut self, max_headers: usize) -> Self {
-        self.max_headers = max_headers;
-        self
-    }
-
-    /// Sets `max_name` (maximum header-name length in bytes).
-    #[inline]
-    pub const fn with_max_name(mut self, max_name: usize) -> Self {
-        self.max_name = max_name;
-        self
-    }
-
-    /// Sets `max_value` (maximum header-value length in bytes).
-    #[inline]
-    pub const fn with_max_value(mut self, max_value: usize) -> Self {
-        self.max_value = max_value;
-        self
-    }
-
-    /// Sets `strict_no_underscores` (reject any header name containing `_`).
-    #[inline]
-    pub const fn with_strict_no_underscores(mut self, strict_no_underscores: bool) -> Self {
-        self.strict_no_underscores = strict_no_underscores;
-        self
-    }
-
-    /// Sets `allow_te_list` (accept a Transfer-Encoding list ending in a single `chunked`).
-    #[inline]
-    pub const fn with_allow_te_list(mut self, allow_te_list: bool) -> Self {
-        self.allow_te_list = allow_te_list;
-        self
-    }
-
-    /// Sets `strict_crlf` (reject bare LF/CR line endings).
-    #[inline]
-    pub const fn with_strict_crlf(mut self, strict_crlf: bool) -> Self {
-        self.strict_crlf = strict_crlf;
-        self
-    }
-
-    /// Sets `max_leading_empty_lines` (maximum leading empty lines before the request line).
-    #[inline]
-    pub const fn with_max_leading_empty_lines(mut self, max_leading_empty_lines: usize) -> Self {
-        self.max_leading_empty_lines = max_leading_empty_lines;
-        self
-    }
-
-    /// Sets `max_content_length` (maximum accepted Content-Length value).
-    #[inline]
-    pub const fn with_max_content_length(mut self, max_content_length: u64) -> Self {
-        self.max_content_length = max_content_length;
-        self
-    }
-
-    /// Sets `allow_any_method` (accept any token method instead of the nine known methods).
-    #[inline]
-    pub const fn with_allow_any_method(mut self, allow_any_method: bool) -> Self {
-        self.allow_any_method = allow_any_method;
-        self
-    }
-
-    /// Sets `max_target` (maximum request-target length in bytes).
-    #[inline]
-    pub const fn with_max_target(mut self, max_target: usize) -> Self {
-        self.max_target = max_target;
-        self
-    }
-
-    /// Sets `allow_browser_target` (accept extra unencoded printable characters in path and query).
-    #[inline]
-    pub const fn with_allow_browser_target(mut self, allow_browser_target: bool) -> Self {
-        self.allow_browser_target = allow_browser_target;
-        self
-    }
+    config_setters!(
+        /// Sets `max_head` (maximum consumed header length in bytes).
+        with_max_head(max_head: usize),
+        /// Sets `max_headers` (maximum header count).
+        with_max_headers(max_headers: usize),
+        /// Sets `max_name` (maximum header-name length in bytes).
+        with_max_name(max_name: usize),
+        /// Sets `max_value` (maximum header-value length in bytes).
+        with_max_value(max_value: usize),
+        /// Sets `strict_no_underscores` (reject any header name containing `_`).
+        with_strict_no_underscores(strict_no_underscores: bool),
+        /// Sets `allow_te_list` (accept a Transfer-Encoding list ending in a single `chunked`).
+        with_allow_te_list(allow_te_list: bool),
+        /// Sets `strict_crlf` (reject bare LF/CR line endings).
+        with_strict_crlf(strict_crlf: bool),
+        /// Sets `max_leading_empty_lines` (maximum leading empty lines before the request line).
+        with_max_leading_empty_lines(max_leading_empty_lines: usize),
+        /// Sets `max_content_length` (maximum accepted Content-Length value).
+        with_max_content_length(max_content_length: u64),
+        /// Sets `allow_any_method` (accept any token method instead of the nine known methods).
+        with_allow_any_method(allow_any_method: bool),
+        /// Sets `max_target` (maximum request-target length in bytes).
+        with_max_target(max_target: usize),
+        /// Sets `allow_browser_target` (accept extra unencoded printable characters in path and query).
+        with_allow_browser_target(allow_browser_target: bool),
+    );
 }
 impl Default for SecureConfig {
     #[inline]
@@ -352,8 +307,9 @@ fn slice_has_byte(s: &[u8], c: u8) -> bool {
 }
 /// Checks whether every byte in `w` marked by `mask` (0x80 bits) is in `[A-Za-z0-9-]`.
 /// If true, those bytes are guaranteed valid RFC 9110 tchars AND contain no `'_'`.
+#[doc(hidden)]
 #[inline(always)]
-fn swar_alnum_hyphen_masked(w: u64, mask: u64) -> bool {
+pub fn swar_alnum_hyphen_masked(w: u64, mask: u64) -> bool {
     if (w & SWAR_H8) != 0 { return false; }
     let f = w | 0x2020_2020_2020_2020;
     let alpha = (f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505)) & SWAR_H8;
@@ -361,98 +317,14 @@ fn swar_alnum_hyphen_masked(w: u64, mask: u64) -> bool {
     let hyphen = swar_zero_mask(w, b'-');
     ((alpha | digit | hyphen) & mask) == mask
 }
-/// Internal classification when `noff + nlen <= buf.len()` is already proven.
+/// Unified header-name classification (and optional tchar validation when
+/// `VALIDATE_TCHAR == true`) when `noff + nlen <= buf.len()` is already proven.
+/// Constant-folded by LLVM so `VALIDATE_TCHAR == false` has zero overhead.
 #[inline(always)]
-fn classify_name_in_bounds(buf: &[u8], noff: usize, nlen: usize) -> (bool, NameKind) {
-    if nlen == 0 { return (false, NameKind::Other); }
-    if nlen <= 8 {
-        let w0 = if noff + 8 <= buf.len() {
-            let raw = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
-            raw & (u64::MAX >> (64 - 8 * nlen))
-        } else {
-            name_word(&buf[noff..noff + nlen], 0)
-        };
-        let has_us = word_has(w0, b'_');
-        let kind = match nlen {
-            4 if (w0 | 0x2020_2020) == NAME_HOST => NameKind::Host,
-            7 if (w0 | 0x0020_2020_2020_2020) == NAME_UPGRADE => NameKind::Upgrade,
-            _ => NameKind::Other,
-        };
-        return (has_us, kind);
+fn classify_name_core<const VALIDATE_TCHAR: bool>(buf: &[u8], noff: usize, nlen: usize) -> Result<(bool, NameKind), SecureError> {
+    if nlen == 0 {
+        return if VALIDATE_TCHAR { Err(SecureError::MalformedHeaderName) } else { Ok((false, NameKind::Other)) };
     }
-    if nlen <= 16 {
-        let (w0, w1) = if noff + 16 <= buf.len() {
-            let raw0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
-            let raw1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
-            (raw0, raw1 & (u64::MAX >> (64 - 8 * (nlen - 8))))
-        } else {
-            let name = &buf[noff..noff + nlen];
-            (name_word(name, 0), name_word(name, 8))
-        };
-        let has_us = (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0;
-        let kind = match nlen {
-            10 if (w0 | 0x2020_2020_2020_2020) == NAME_CONNECTION.0
-                && (w1 | 0x2020) == NAME_CONNECTION.1 => NameKind::Connection,
-            14 => {
-                let f0 = w0 | 0x2020_2020_2020_2020;
-                let f1 = w1 | 0x0000_2020_2020_2020;
-                if f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1 { NameKind::ContentLength }
-                else if f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1 { NameKind::Http2Settings }
-                else { NameKind::Other }
-            }
-            _ => NameKind::Other,
-        };
-        return (has_us, kind);
-    }
-    if nlen == 17 {
-        let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
-        let last = buf[noff + 16];
-        let has_us = ((word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0) || last == b'_';
-        let kind = if (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
-            && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
-            && (last | 0x20) == b'g'
-        {
-            NameKind::TransferEncoding
-        } else {
-            NameKind::Other
-        };
-        return (has_us, kind);
-    }
-    if nlen <= 24 {
-        if noff + 24 <= buf.len() {
-            let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
-            let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
-            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap())
-                & (u64::MAX >> (64 - 8 * (nlen - 16)));
-            let has_us = (word_has_mask(w0, b'_') | word_has_mask(w1, b'_') | word_has_mask(w2, b'_')) != 0;
-            return (has_us, NameKind::Other);
-        }
-        return (slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other);
-    }
-    if nlen <= 32 {
-        if noff + 32 <= buf.len() {
-            let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
-            let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
-            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap());
-            let w3 = u64::from_le_bytes(buf[noff + 24..noff + 32].try_into().unwrap())
-                & (u64::MAX >> (64 - 8 * (nlen - 24)));
-            let has_us = (word_has_mask(w0, b'_')
-                | word_has_mask(w1, b'_')
-                | word_has_mask(w2, b'_')
-                | word_has_mask(w3, b'_'))
-                != 0;
-            return (has_us, NameKind::Other);
-        }
-        return (slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other);
-    }
-    (slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other)
-}
-/// Fused tchar validation + classification for `trusted == false` when
-/// `noff + nlen <= buf.len()` and `nlen > 0` are already proven.
-/// Reads the name words once for all `<= 16`-byte header names.
-#[inline(always)]
-fn validate_and_classify_name(buf: &[u8], noff: usize, nlen: usize) -> Result<(bool, NameKind), SecureError> {
     if nlen <= 8 {
         let m_bytes = u64::MAX >> (64 - 8 * nlen);
         let w0 = if noff + 8 <= buf.len() {
@@ -460,12 +332,16 @@ fn validate_and_classify_name(buf: &[u8], noff: usize, nlen: usize) -> Result<(b
         } else {
             name_word(&buf[noff..noff + nlen], 0)
         };
-        let has_us = if swar_alnum_hyphen_masked(w0, m_bytes & SWAR_H8) {
-            false
-        } else {
-            for &b in &buf[noff..noff + nlen] {
-                if !TE_TOKEN_CHARS[b as usize] { return Err(SecureError::MalformedHeaderName); }
+        let has_us = if VALIDATE_TCHAR {
+            if swar_alnum_hyphen_masked(w0, m_bytes & SWAR_H8) {
+                false
+            } else {
+                for &b in &buf[noff..noff + nlen] {
+                    if !TE_TOKEN_CHARS[b as usize] { return Err(SecureError::MalformedHeaderName); }
+                }
+                word_has(w0, b'_')
             }
+        } else {
             word_has(w0, b'_')
         };
         let kind = match nlen {
@@ -485,12 +361,16 @@ fn validate_and_classify_name(buf: &[u8], noff: usize, nlen: usize) -> Result<(b
             let name = &buf[noff..noff + nlen];
             (name_word(name, 0), name_word(name, 8))
         };
-        let has_us = if swar_alnum_hyphen_masked(w0, SWAR_H8) && swar_alnum_hyphen_masked(w1, m1_bytes & SWAR_H8) {
-            false
-        } else {
-            for &b in &buf[noff..noff + nlen] {
-                if !TE_TOKEN_CHARS[b as usize] { return Err(SecureError::MalformedHeaderName); }
+        let has_us = if VALIDATE_TCHAR {
+            if swar_alnum_hyphen_masked(w0, SWAR_H8) && swar_alnum_hyphen_masked(w1, m1_bytes & SWAR_H8) {
+                false
+            } else {
+                for &b in &buf[noff..noff + nlen] {
+                    if !TE_TOKEN_CHARS[b as usize] { return Err(SecureError::MalformedHeaderName); }
+                }
+                (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0
             }
+        } else {
             (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0
         };
         let kind = match nlen {
@@ -507,10 +387,52 @@ fn validate_and_classify_name(buf: &[u8], noff: usize, nlen: usize) -> Result<(b
         };
         return Ok((has_us, kind));
     }
-    if !tchar_name_valid(&buf[noff..noff + nlen]) {
+    if VALIDATE_TCHAR && !tchar_name_valid(&buf[noff..noff + nlen]) {
         return Err(SecureError::MalformedHeaderName);
     }
-    Ok(classify_name_in_bounds(buf, noff, nlen))
+    if nlen == 17 {
+        let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+        let last = buf[noff + 16];
+        let has_us = ((word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0) || last == b'_';
+        let kind = if (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
+            && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
+            && (last | 0x20) == b'g'
+        {
+            NameKind::TransferEncoding
+        } else {
+            NameKind::Other
+        };
+        return Ok((has_us, kind));
+    }
+    if nlen <= 24 {
+        if noff + 24 <= buf.len() {
+            let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap())
+                & (u64::MAX >> (64 - 8 * (nlen - 16)));
+            let has_us = (word_has_mask(w0, b'_') | word_has_mask(w1, b'_') | word_has_mask(w2, b'_')) != 0;
+            return Ok((has_us, NameKind::Other));
+        }
+        return Ok((slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other));
+    }
+    if nlen <= 32 {
+        if noff + 32 <= buf.len() {
+            let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(buf[noff + 24..noff + 32].try_into().unwrap())
+                & (u64::MAX >> (64 - 8 * (nlen - 24)));
+            let has_us = (word_has_mask(w0, b'_')
+                | word_has_mask(w1, b'_')
+                | word_has_mask(w2, b'_')
+                | word_has_mask(w3, b'_'))
+                != 0;
+            return Ok((has_us, NameKind::Other));
+        }
+        return Ok((slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other));
+    }
+    Ok((slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other))
 }
 // Known methods, exact case-sensitive match. Syntax accepts
 // any token as a method; secure mode accepts only these nine,
@@ -1375,7 +1297,7 @@ pub fn classify_name(buf: &[u8], name: Span) -> (bool, NameKind) {
     let nlen = name.len as usize;
     let noff = name.off as usize;
     if (noff as u64 + nlen as u64) > buf.len() as u64 { return (false, NameKind::Other); }
-    classify_name_in_bounds(buf, noff, nlen)
+    classify_name_core::<false>(buf, noff, nlen).unwrap_or((false, NameKind::Other))
 }
 
 /// Incremental framing validation over one head's headers, in
@@ -1452,18 +1374,13 @@ fn connection_lists_framing_header(val: &[u8]) -> bool {
 
 /// SWAR check for common RFC 9110 tchar bytes (`A-Za-z0-9-`), falling back
 /// to the full `TE_TOKEN_CHARS` table only on other bytes (like `_`, `!`, etc.).
+#[doc(hidden)]
 #[inline]
-fn tchar_name_valid(name: &[u8]) -> bool {
+pub fn tchar_name_valid(name: &[u8]) -> bool {
     let (chunks, rem) = name.as_chunks::<8>();
     for chunk in chunks {
         let x = u64::from_le_bytes(*chunk);
-        if (x & SWAR_H8) == 0 {
-            let f = x | 0x2020_2020_2020_2020;
-            let alpha = (f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505)) & SWAR_H8;
-            let digit = (x.wrapping_add(0x5050_5050_5050_5050) & !x.wrapping_add(0x4646_4646_4646_4646)) & SWAR_H8;
-            let hyphen = swar_zero_mask(x, b'-');
-            if (alpha | digit | hyphen) == SWAR_H8 { continue; }
-        }
+        if swar_alnum_hyphen_masked(x, SWAR_H8) { continue; }
         for &b in chunk {
             if !TE_TOKEN_CHARS[b as usize] { return false; }
         }
@@ -1650,7 +1567,7 @@ impl FramingState {
         }
         let nlen = name.len as usize;
         let noff = name.off as usize;
-        let (has_us, name_kind) = classify_name_in_bounds(buf, noff, nlen);
+        let (has_us, name_kind) = classify_name_core::<false>(buf, noff, nlen).unwrap_or((false, NameKind::Other));
         if name_kind == NameKind::Other && !has_us { return; }
         // Flush any deferred Host validation before another framing header
         // can record an error, preserving exact first-error precedence.
@@ -1667,15 +1584,6 @@ impl FramingState {
     /// Whether every header line fed so far ended in CRLF.
     #[inline]
     pub fn crlf_ok(&self) -> bool { self.crlf_ok }
-
-    /// Variant of `check` for `validate_headers_loop`, where bounds and
-    /// classification are already computed; inlining lets LLVM SROA
-    /// `FramingState` into registers and constant-fold `kind`/`error`.
-    #[inline(always)]
-    fn apply_classified(&mut self, buf: &[u8], name_span: Span, value_span: Span, version: u8, has_us: bool, name_kind: NameKind) -> Result<(), SecureError> {
-        if name_kind == NameKind::Other && !has_us { return Ok(()); }
-        self.apply_framing(buf, name_span, value_span, version, has_us, name_kind)
-    }
 
     #[inline(always)]
     fn apply_framing(&mut self, buf: &[u8], name_span: Span, value_span: Span, version: u8, has_us: bool, name_kind: NameKind) -> Result<(), SecureError> {
@@ -1843,18 +1751,23 @@ fn check_header_eol_strict_slow(buf: &[u8], mut j: usize) -> Result<(), SecureEr
     Ok(())
 }
 
+#[inline(always)]
+fn check_next_line_crlf(buf: &[u8], after: usize) -> Result<(), SecureError> {
+    if after < buf.len() {
+        if buf[after] == b'\n' { return Err(SecureError::BareLineEnding); }
+        if buf[after] == b'\r' && (after + 1 >= buf.len() || buf[after + 1] != b'\n') {
+            return Err(SecureError::BareLineEnding);
+        }
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 fn check_blank_line_strict_slow(buf: &[u8], mut j: usize) -> Result<(), SecureError> {
     while j < buf.len() && (buf[j] == b' ' || buf[j] == b'\t') { j += 1; }
     if j + 1 < buf.len() && buf[j] == b'\r' && buf[j + 1] == b'\n' {
-        let after = j + 2;
-        if after < buf.len() {
-            if buf[after] == b'\n' { return Err(SecureError::BareLineEnding); }
-            if buf[after] == b'\r' && (after + 1 >= buf.len() || buf[after + 1] != b'\n') {
-                return Err(SecureError::BareLineEnding);
-            }
-        }
+        return check_next_line_crlf(buf, j + 2);
     }
     Ok(())
 }
@@ -1881,14 +1794,7 @@ fn check_empty_headers_crlf(buf: &[u8], method: Option<Span>, path: Option<Span>
         if b == b'\n' { return Err(SecureError::BareLineEnding); }
         if b == b'\r' {
             if i + 1 >= buf.len() || buf[i + 1] != b'\n' { return Err(SecureError::BareLineEnding); }
-            let after = i + 2;
-            if after < buf.len() {
-                if buf[after] == b'\n' { return Err(SecureError::BareLineEnding); }
-                if buf[after] == b'\r' && (after + 1 >= buf.len() || buf[after + 1] != b'\n') {
-                    return Err(SecureError::BareLineEnding);
-                }
-            }
-            return Ok(());
+            return check_next_line_crlf(buf, i + 2);
         }
         i += 1;
     }
@@ -1996,17 +1902,19 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
             }
         }
         let (val_span, has_us, name_kind) = if TRUST_SYNTAX {
-            let (has_us, name_kind) = classify_name_in_bounds(buf, noff, nlen);
+            let (has_us, name_kind) = classify_name_core::<false>(buf, noff, nlen).unwrap_or((false, NameKind::Other));
             (h.value, has_us, name_kind)
         } else {
             let (s, l) = trim_span(buf, voff, vlen);
             if !value_control_free(&buf[s..s + l]) { return Err(SecureError::MalformedHeaderValue); }
-            let (has_us, name_kind) = validate_and_classify_name(buf, noff, nlen)?;
+            let (has_us, name_kind) = classify_name_core::<true>(buf, noff, nlen)?;
             (Span { off: s as u32, len: l as u32 }, has_us, name_kind)
         };
         // Framing: underscore rule + dispatch, in the shared
         // FramingState the fused parse also feeds.
-        framing.apply_classified(buf, h.name, val_span, version, has_us, name_kind)?;
+        if name_kind != NameKind::Other || has_us {
+            framing.apply_framing(buf, h.name, val_span, version, has_us, name_kind)?;
+        }
     }
     if check_crlf {
         if let Some(last) = headers.last() {
@@ -2101,6 +2009,26 @@ mod tests {
         }
         out
     }
+    fn split_trimmed(buf: &[u8]) -> Vec<Header> {
+        split(buf).into_iter().map(|h| {
+            let (off, len) = trim_span(buf, h.value.off as usize, h.value.len as usize);
+            Header { name: h.name, value: Span { off: off as u32, len: len as u32 } }
+        }).collect()
+    }
+    fn feed_request(buf: &[u8], config: &SecureConfig, path: Span) -> Result<SecureMetadata, SecureError> {
+        let mut st = FramingState::new(config);
+        for h in split_trimmed(buf) {
+            st.header(buf, h.name, h.value, 1, true);
+        }
+        st.finish(buf, Some(Span { off: 0, len: 3 }), Some(path), 1, None)
+    }
+    fn feed_response(buf: &[u8], config: &SecureConfig, version: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+        let mut st = FramingState::new_response(config);
+        for h in split_trimmed(buf) {
+            st.header(buf, h.name, h.value, version, true);
+        }
+        st.finish(buf, None, None, version, status)
+    }
     fn req(buf: &[u8]) -> Result<SecureMetadata, SecureError> {
         let hs = split(buf);
         let method = Span { off: 0, len: 3 };
@@ -2117,33 +2045,30 @@ mod tests {
         validate_response_headers(buf, &hs, &cfg(), version, status)
     }
     #[test]
-    fn duplicate_cl_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::DuplicateContentLength); }
-    #[test]
-    fn duplicate_te_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::DuplicateTransferEncoding); }
-    #[test]
-    fn cl_and_te_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::ContentLengthAndTransferEncoding); }
-    #[test]
-    fn te_not_chunked_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedTransferEncoding); }
-    #[test]
-    fn te_http10_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers_strict(b, &hs, &cfg(), Some(Span { off: 4, len: 2 }), 0, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedTransferEncoding); }
-    #[test]
-    fn missing_host_http11_rejected() { let b = b"GET /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MissingHost); }
-    #[test]
-    fn duplicate_host_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::DuplicateHost); }
-    #[test]
-    fn underscore_strict_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX_Custom: v\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::UnderscoreInHeaderName); }
-    #[test]
-    fn obscured_security_name_rejected_when_lenient() { let mut c = cfg(); c.strict_no_underscores = false; let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent_Length: 5\r\n\r\n"; let hs = split(b); assert_eq!(validate_request_headers_strict(b, &hs, &c, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::UnderscoreInHeaderName); }
-    #[test]
-    fn tchar_name_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nBad;Name: v\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedHeaderName); }
-    #[test]
-    fn empty_name_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\n: v\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedHeaderName); }
-    #[test]
-    fn value_control_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX: a\x01b\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedHeaderValue); }
-    #[test]
-    fn malformed_cl_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 12x\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedContentLength); }
-    #[test]
-    fn malformed_host_rejected() { let b = b"GET /x HTTP/1.1\r\nHost: a..b\r\n\r\n"; assert_eq!(req(b).unwrap_err(), SecureError::MalformedHost); }
+    fn common_framing_rejections() {
+        let cases: &[(&[u8], SecureError)] = &[
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", SecureError::DuplicateContentLength),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", SecureError::DuplicateTransferEncoding),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", SecureError::ContentLengthAndTransferEncoding),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip\r\n\r\n", SecureError::MalformedTransferEncoding),
+            (b"GET /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n", SecureError::MissingHost),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n", SecureError::DuplicateHost),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nX_Custom: v\r\n\r\n", SecureError::UnderscoreInHeaderName),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nBad;Name: v\r\n\r\n", SecureError::MalformedHeaderName),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\n: v\r\n\r\n", SecureError::MalformedHeaderName),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nX: a\x01b\r\n\r\n", SecureError::MalformedHeaderValue),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 12x\r\n\r\n", SecureError::MalformedContentLength),
+            (b"GET /x HTTP/1.1\r\nHost: a..b\r\n\r\n", SecureError::MalformedHost),
+        ];
+        for &(b, expected) in cases {
+            assert_eq!(req(b).unwrap_err(), expected, "{:?}", String::from_utf8_lossy(b));
+        }
+        let te10 = b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(validate_request_headers_strict(te10, &split(te10), &cfg(), Some(Span { off: 4, len: 2 }), 0, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::MalformedTransferEncoding);
+        let lenient = cfg().with_strict_no_underscores(false);
+        let obs = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent_Length: 5\r\n\r\n";
+        assert_eq!(validate_request_headers_strict(obs, &split(obs), &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::UnderscoreInHeaderName);
+    }
     #[test]
     fn valid_request_metadata() { let b = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 42\r\n\r\n"; let m = req(b).unwrap(); assert_eq!(m.content_length, Some(42)); assert!(!m.is_chunked); assert!(m.host.is_some()); }
     #[test]
@@ -2867,26 +2792,18 @@ fn ref_host_valid(value: &[u8]) -> bool {
         }
 
         let strict = cfg();
-        let mut lenient = cfg();
-        lenient.strict_crlf = false;
+        let lenient = cfg().with_strict_crlf(false);
 
-        // 1. Bare LF after request line.
-        let b1 = b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n";
-        let hs1 = split_any_eol(b1);
-        assert_eq!(validate_request_headers_strict(b1, &hs1, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::BareLineEnding);
-        assert!(validate_request_headers_strict(b1, &hs1, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
-
-        // 2. Bare LF after header line.
-        let b2 = b"GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n";
-        let hs2 = split_any_eol(b2);
-        assert_eq!(validate_request_headers_strict(b2, &hs2, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::BareLineEnding);
-        assert!(validate_request_headers_strict(b2, &hs2, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
-
-        // 3. Bare LF terminating blank line.
-        let b3 = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\n";
-        let hs3 = split_any_eol(b3);
-        assert_eq!(validate_request_headers_strict(b3, &hs3, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::BareLineEnding);
-        assert!(validate_request_headers_strict(b3, &hs3, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
+        // 1-3. Bare LF after request line, after header line, and at blank line.
+        for b in [
+            b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n".as_slice(),
+            b"GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: a.com\r\n\n",
+        ] {
+            let hs = split_any_eol(b);
+            assert_eq!(validate_request_headers_strict(b, &hs, &strict, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).unwrap_err(), SecureError::BareLineEnding);
+            assert!(validate_request_headers_strict(b, &hs, &lenient, Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })).is_ok());
+        }
 
         // 4. Response validator: bare LF after status line, after header, and at blank line.
         for b in [
@@ -2920,41 +2837,16 @@ fn ref_host_valid(value: &[u8]) -> bool {
     #[test]
     fn deferred_host_validation_preserves_first_error_precedence() {
         let c = cfg();
-        // 1. Malformed Host followed by malformed Content-Length: MalformedHost must win.
-        let b1 = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: abc\r\n\r\n";
-        let mut st = FramingState::new(&c);
-        for h in split(b1) {
-            let (s, l) = trim_span(b1, h.value.off as usize, h.value.len as usize);
-            st.header(b1, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
+        let path = Span { off: 4, len: 2 };
+        let cases: &[(&[u8], SecureError)] = &[
+            (b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: abc\r\n\r\n", SecureError::MalformedHost),
+            (b"GET /x HTTP/1.1\r\nHost: bad..host\r\nHost: ok.com\r\n\r\n", SecureError::MalformedHost),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n", SecureError::DuplicateHost),
+            (b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: keep-alive\r\n\r\n", SecureError::MalformedHost),
+        ];
+        for &(b, expected) in cases {
+            assert_eq!(feed_request(b, &c, path).unwrap_err(), expected);
         }
-        assert_eq!(st.finish(b1, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::MalformedHost);
-
-        // 2. Malformed Host followed by duplicate Host: MalformedHost must win.
-        let b2 = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nHost: ok.com\r\n\r\n";
-        let mut st = FramingState::new(&c);
-        for h in split(b2) {
-            let (s, l) = trim_span(b2, h.value.off as usize, h.value.len as usize);
-            st.header(b2, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
-        }
-        assert_eq!(st.finish(b2, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::MalformedHost);
-
-        // 3. Valid Host followed by duplicate Host: DuplicateHost must win.
-        let b3 = b"GET /x HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n";
-        let mut st = FramingState::new(&c);
-        for h in split(b3) {
-            let (s, l) = trim_span(b3, h.value.off as usize, h.value.len as usize);
-            st.header(b3, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
-        }
-        assert_eq!(st.finish(b3, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::DuplicateHost);
-
-        // 4. Malformed Host followed by Connection: keep-alive: MalformedHost must still fire in finish().
-        let b4 = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: keep-alive\r\n\r\n";
-        let mut st = FramingState::new(&c);
-        for h in split(b4) {
-            let (s, l) = trim_span(b4, h.value.off as usize, h.value.len as usize);
-            st.header(b4, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
-        }
-        assert_eq!(st.finish(b4, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None).unwrap_err(), SecureError::MalformedHost);
 
         // 5. Host: 127.0.0.1:8090 and example.com:8080 fast paths match reference.
         for h in [
@@ -3137,34 +3029,20 @@ fn ref_host_valid(value: &[u8]) -> bool {
         );
 
         // Preparsed wrapper accepts already-trimmed valid spans and still enforces framing rules.
-        let trimmed_hs: Vec<Header> = hs.iter().map(|h| {
-            let (s, l) = trim_span(ok, h.value.off as usize, h.value.len as usize);
-            Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
-        }).collect();
-        let meta_preparsed = validate_preparsed_request_headers(ok, &trimmed_hs, &c, path, 1, method).unwrap();
+        let meta_preparsed = validate_preparsed_request_headers(ok, &split_trimmed(ok), &c, path, 1, method).unwrap();
         assert_eq!(meta_preparsed, meta_strict);
 
         let dup_cl = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
-        let dup_hs: Vec<Header> = split(dup_cl).into_iter().map(|h| {
-            let (s, l) = trim_span(dup_cl, h.value.off as usize, h.value.len as usize);
-            Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
-        }).collect();
         assert_eq!(
-            validate_preparsed_request_headers(dup_cl, &dup_hs, &c, Some(Span { off: 4, len: 2 }), 1, method).unwrap_err(),
+            validate_preparsed_request_headers(dup_cl, &split_trimmed(dup_cl), &c, Some(Span { off: 4, len: 2 }), 1, method).unwrap_err(),
             SecureError::DuplicateContentLength
         );
     }
 
     #[test]
     fn framing_state_enforces_max_name_and_max_value_with_precedence() {
-        let feed_all = |buf: &[u8], config: &SecureConfig| -> Result<SecureMetadata, SecureError> {
-            let mut st = FramingState::new(config);
-            for h in split(buf) {
-                let (s, l) = trim_span(buf, h.value.off as usize, h.value.len as usize);
-                st.header(buf, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
-            }
-            st.finish(buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 2 }), 1, None)
-        };
+        let p = Span { off: 4, len: 2 };
+        let feed_all = |buf: &[u8], config: &SecureConfig| feed_request(buf, config, p);
 
         // 1. Default max_name (256): exact boundary passes, 257 fails with TooLarge.
         let c = cfg();
@@ -3351,92 +3229,33 @@ fn ref_host_valid(value: &[u8]) -> bool {
             assert!(!ref_host_valid(h), "ref expected invalid: {:?}", String::from_utf8_lossy(h));
         }
 
-        // Exact label length boundaries: 63 valid, 64 invalid (both standalone and with :port).
-        let label_63 = vec![b'a'; 63];
-        assert!(host_valid(&label_63));
-        assert!(ref_host_valid(&label_63));
-        let mut label_63_port = label_63.clone();
-        label_63_port.extend_from_slice(b":8080");
-        assert!(host_valid(&label_63_port));
-        assert!(ref_host_valid(&label_63_port));
-
-        let label_64 = vec![b'a'; 64];
-        assert!(!host_valid(&label_64));
-        assert!(!ref_host_valid(&label_64));
-        let mut label_64_port = label_64.clone();
-        label_64_port.extend_from_slice(b":80");
-        assert!(!host_valid(&label_64_port));
-        assert!(!ref_host_valid(&label_64_port));
-
-        // Multi-label hosts > 63 bytes (64, 65, 128, 255) and oversized host (256).
-        // 64 bytes: 32 + '.' + 31 = 64
+        // Exact label/host length boundaries: 63/64 labels, 64/65 multi-label, 255/256 total (with/without port).
+        let mk_multi = |n: usize, len: usize| -> Vec<u8> {
+            (0..n).map(|_| vec![b'a'; len]).collect::<Vec<_>>().join(&b'.')
+        };
         let mut h64 = vec![b'a'; 32];
         h64.push(b'.');
         h64.extend(core::iter::repeat_n(b'b', 31));
-        assert_eq!(h64.len(), 64);
-        assert!(host_valid(&h64));
-        assert!(ref_host_valid(&h64));
-
-        // 65 bytes with :port
-        let mut h65_port = h64.clone();
-        h65_port.extend_from_slice(b":443");
-        assert!(host_valid(&h65_port));
-        assert!(ref_host_valid(&h65_port));
-
-        // 255 bytes valid: four 63-byte labels? 63*3 + 3 dots = 192, + 63 = 255.
-        let mut h255 = Vec::with_capacity(255);
-        for idx in 0..4 {
-            if idx > 0 { h255.push(b'.'); }
-            h255.extend(core::iter::repeat_n(b'a', 63));
+        let mut h65_port = h64.clone(); h65_port.extend_from_slice(b":443");
+        let h255 = mk_multi(4, 63);
+        let mut h256 = h255.clone(); h256.push(b'.');
+        let mut h255_port = mk_multi(3, 63);
+        h255_port.push(b'.'); h255_port.extend(core::iter::repeat_n(b'b', 58)); h255_port.extend_from_slice(b":8080");
+        let mut h256_port = h255_port.clone(); h256_port.insert(0, b'z');
+        let mut l63_port = vec![b'a'; 63]; l63_port.extend_from_slice(b":8080");
+        let mut l64_port = vec![b'a'; 64]; l64_port.extend_from_slice(b":80");
+        for (h, expect) in [
+            (vec![b'a'; 63], true), (l63_port, true), (vec![b'a'; 64], false), (l64_port, false),
+            (h64, true), (h65_port, true), (h255, true), (h256, false), (h255_port, true), (h256_port, false),
+        ] {
+            assert_eq!(host_valid(&h), expect, "len={}", h.len());
+            assert_eq!(ref_host_valid(&h), expect, "ref len={}", h.len());
         }
-        assert_eq!(h255.len(), 255);
-        assert!(host_valid(&h255));
-        assert!(ref_host_valid(&h255));
-
-        // 256 bytes rejected (exceeds max host length 255).
-        let mut h256 = h255.clone();
-        h256.push(b'.');
-        assert_eq!(h256.len(), 256);
-        assert!(!host_valid(&h256));
-        assert!(!ref_host_valid(&h256));
-
-        // 255 bytes with trailing :8080 (total 255) valid, 256 rejected.
-        let mut h255_port = Vec::with_capacity(255);
-        for idx in 0..3 {
-            if idx > 0 { h255_port.push(b'.'); }
-            h255_port.extend(core::iter::repeat_n(b'a', 63));
-        }
-        h255_port.push(b'.');
-        h255_port.extend(core::iter::repeat_n(b'b', 58));
-        h255_port.extend_from_slice(b":8080");
-        assert_eq!(h255_port.len(), 255);
-        assert!(host_valid(&h255_port));
-        assert!(ref_host_valid(&h255_port));
-
-        let mut h256_port = h255_port;
-        h256_port.insert(0, b'z'); // makes first label 64 & total 256
-        assert_eq!(h256_port.len(), 256);
-        assert!(!host_valid(&h256_port));
-        assert!(!ref_host_valid(&h256_port));
     }
 
     #[test]
     fn framing_state_new_response_and_preparsed_response_headers() {
         let c = cfg();
-        // Helper producing OWS-trimmed header spans as marbhttp-header's parser does.
-        fn split_trimmed(buf: &[u8]) -> Vec<Header> {
-            split(buf)
-                .into_iter()
-                .map(|h| {
-                    let (off, len) = trim_span(buf, h.value.off as usize, h.value.len as usize);
-                    Header {
-                        name: h.name,
-                        value: Span { off: off as u32, len: len as u32 },
-                    }
-                })
-                .collect()
-        }
-
         // Valid response without Host succeeds in both FramingState::new_response and validate_preparsed_response_headers.
         let ok_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n";
         let hs = split_trimmed(ok_cl);
@@ -3448,23 +3267,12 @@ fn ref_host_valid(value: &[u8]) -> bool {
         assert_eq!(meta_pre.host, None);
         assert!(meta_pre.upgrade.is_some());
         assert!(meta_pre.h2c_upgrade);
-
-        let mut fs = FramingState::new_response(&c);
-        for &h in &hs {
-            fs.header(ok_cl, h.name, h.value, 1, true);
-        }
-        let meta_fs = fs.finish(ok_cl, None, None, 1, Some(200)).unwrap();
-        assert_eq!(meta_fs, meta_pre);
+        assert_eq!(feed_response(ok_cl, &c, 1, Some(200)).unwrap(), meta_pre);
 
         // Response with duplicate Host is ignored (Host is a request header).
         let dup_host = b"HTTP/1.1 200 OK\r\nHost: a.com\r\nHost: b.com\r\nContent-Length: 1\r\n\r\n";
-        let hs_dh = split_trimmed(dup_host);
-        assert!(validate_preparsed_response_headers(dup_host, &hs_dh, &c, 1, Some(200)).is_ok());
-        let mut fs_dh = FramingState::new_response(&c);
-        for &h in &hs_dh {
-            fs_dh.header(dup_host, h.name, h.value, 1, true);
-        }
-        assert_eq!(fs_dh.finish(dup_host, None, None, 1, Some(200)).unwrap().content_length, Some(1));
+        assert!(validate_preparsed_response_headers(dup_host, &split_trimmed(dup_host), &c, 1, Some(200)).is_ok());
+        assert_eq!(feed_response(dup_host, &c, 1, Some(200)).unwrap().content_length, Some(1));
 
         // Security rejections match across validate_response_headers, validate_preparsed_response_headers, and FramingState::new_response.
         let err_cases = [
@@ -3482,11 +3290,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
             let hs = split_trimmed(buf);
             assert_eq!(validate_response_headers(buf, &hs, &config, ver, status), Err(expected));
             assert_eq!(validate_preparsed_response_headers(buf, &hs, &config, ver, status), Err(expected));
-            let mut fs = FramingState::new_response(&config);
-            for &h in &hs {
-                fs.header(buf, h.name, h.value, ver, true);
-            }
-            assert_eq!(fs.finish(buf, None, None, ver, status), Err(expected));
+            assert_eq!(feed_response(buf, &config, ver, status), Err(expected));
         }
 
         // Verify SecureResponseOutcome and SecureResponseStatus derives.
@@ -3508,14 +3312,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
     #[test]
     fn header_names_17_to_32_bytes_swar_and_framing_parity() {
         let c = cfg();
-        let feed_all = |buf: &[u8], config: &SecureConfig| -> Result<SecureMetadata, SecureError> {
-            let mut st = FramingState::new(config);
-            for h in split(buf) {
-                let (s, l) = trim_span(buf, h.value.off as usize, h.value.len as usize);
-                st.header(buf, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
-            }
-            st.finish(buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 1 }), 1, None)
-        };
+        let feed_all = |buf: &[u8], config: &SecureConfig| feed_request(buf, config, Span { off: 4, len: 1 });
 
         // 1. Ordinary 17..=32-byte header names, plus >32-byte fallback (33..=40).
         for len in 17..=40 {
@@ -3625,12 +3422,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
                 "non-security {:?}",
                 String::from_utf8_lossy(name)
             );
-            let mut st = FramingState::new(&c);
-            for h in split(&buf) {
-                let (s, l) = trim_span(&buf, h.value.off as usize, h.value.len as usize);
-                st.header(&buf, h.name, Span { off: s as u32, len: l as u32 }, 1, true);
-            }
-            assert!(st.finish(&buf, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 1 }), 1, None).is_ok());
+            assert!(feed_request(&buf, &c, Span { off: 4, len: 1 }).is_ok());
         }
 
         // Mixed-case security headers of lengths 4, 7, 10, 14, 17 still classify accurately.
