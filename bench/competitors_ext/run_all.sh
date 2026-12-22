@@ -370,9 +370,10 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             fetch_git_pinned "picohttpparser-avx2" "https://github.com/vkrasnov/picohttpparser.git" "3dedc7dc82b7fec1170a0cb382b03d2cd39291c5"
             echo "[build] picohttpparser-avx2 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -Wall -Wextra -Wno-unused-function -Wno-sign-compare -Wno-array-bounds \
+                '-DPICO_PARSER_NAME="picohttpparser-avx2"' \
                 -I"${SCRIPT_DIR}/common" \
                 -I"${SRC_DIR}/picohttpparser-avx2" \
-                "${SCRIPT_DIR}/picohttpparser-avx2/bench.c" \
+                "${SCRIPT_DIR}/picohttpparser/bench.c" \
                 "${SRC_DIR}/picohttpparser-avx2/picohttpparser.c" \
                 -o "${BUILD_DIR}/picohttpparser_avx2_bench"
             echo "[run]   picohttpparser-avx2..." >&2

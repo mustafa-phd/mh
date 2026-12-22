@@ -11,7 +11,7 @@ fn strict_up(buf: &[u8]) -> String {
     match req.parse(buf) { Ok(httparse::Status::Complete(n)) => format!("Complete({}) count={} method={:?} path={:?}", n, req.headers.len(), req.method, req.path), Ok(httparse::Status::Partial) => "Partial".to_string(), Err(e) => format!("Err({:?})", e) }
 }
 fn main(){
-    let hparse: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.17 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
+    let hparse: &[u8] = bench::REQ_B430;
     let mut mism=0usize; let mut total=0usize;
     // 1. truncations of hparse input, strict differential
     for len in 0..=hparse.len() {
