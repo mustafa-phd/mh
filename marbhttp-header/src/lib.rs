@@ -1190,4 +1190,81 @@ mod tests {
         assert_eq!(crate::parse_version(&mut crate::Bytes::new(b"HTTP/1.")), Ok(Status::Partial));
         assert_eq!(crate::parse_version(&mut crate::Bytes::new(b"HTTP/2.0")), Err(Error::Version));
     }
+
+    #[test]
+    fn test_uri_suite() {
+        const URI_CASES: &[(&str, &str)] = &[
+            ("/bar;par?b", "foo"), ("/x", "test"), ("/foo/foo.com", "example.org"), ("/foo/:foo.com", "example.org"),
+            ("/%20b%20?%20d%20", "f"), ("/c", "f"), ("/foo/bar", "example.org"), ("/foo/:foo.com/", "example.org"),
+            ("/foo/:", "example.org"), ("/foo/:a", "example.org"), ("/foo/:/", "example.org"), ("/foo/:23", "example.org"),
+            ("/:23", "example.org"), ("/foo/::", "example.org"), ("/foo/::23", "example.org"), ("/d", "c"),
+            ("/foo/:@c:29", "example.org"), ("//@", "foo.com"), ("/b:c/d@foo.com/", "a"), ("/bar.com/", ""),
+            ("///////", ""), ("///////bar.com/", ""), ("//://///", ""), ("/foo", ""),
+            ("/bar", "foo"), ("/path;a??e", "foo"), ("/abcd?efgh?ijkl", "foo"), ("/abcd", "foo"),
+            ("/foo/[61:24:74]:98", "example.org"), ("/foo/[61:27]/:foo", "example.org"), ("/example.com/", "example.org"), ("/example.com/", ""),
+            ("/foo/example.com/", "example.org"), ("example.com/", ""), ("/a/b/c", "example.org"), ("/a/%20/c", "example.org"),
+            ("/a%2fc", "example.org"), ("/a/%2f/c", "example.org"), ("text/html,test", ""), ("1234567890", ""),
+            ("/c:/foo/bar.html", ""), ("/c:////foo/bar.html", ""), ("/C:/foo/bar", ""), ("/file", "server"),
+            ("/foo/bar.txt", ""), ("/home/me", ""), ("/test", ""), ("/tmp/mock/test", ""),
+            ("/foo", "example.com"), ("/.foo", "example.com"), ("/foo/", "example.com"), ("/foo/..bar", "example.com"),
+            ("/foo/ton", "example.com"), ("/a", "example.com"), ("/ton", "example.com"), ("/foo/%2e%2", "example.com"),
+            ("/%2e.bar", "example.com"), ("//", "example.com"), ("/foo/bar/", "example.com"), ("/%20foo", "example.com"),
+            ("/foo%", "example.com"), ("/foo%2", "example.com"), ("/foo%2zbar", "example.com"), ("/foo%2%C3%82%C2%A9zbar", "example.com"),
+            ("/foo%41%7a", "example.com"), ("/foo%C2%91%91", "example.com"), ("/foo%00%51", "example.com"), ("/(%28:%3A%29)", "example.com"),
+            ("/%3A%3a%3C%3c", "example.com"), ("/foobar", "example.com"), ("//foo//bar", "example.com"), ("/%7Ffp3%3Eju%3Dduvgw%3Dd", "example.com"),
+            ("/@asdf%40", "example.com"), ("/%E4%BD%A0%E5%A5%BD%E4%BD%A0%E5%A5%BD", "example.com"), ("/%E2%80%A5/foo", "example.com"), ("/%EF%BB%BF/foo", "example.com"),
+            ("/%E2%80%AE/foo/%E2%80%AD/bar", "example.com"), ("/foo?bar=baz", "www.google.com"), ("test", ""), ("/foo%2Ehtml", "www"),
+            ("/foo/html", "www"), ("/foo", "www.google.com"), ("/test.txt", "www.example.com"), ("/aaa/test.txt", "www.example.com"),
+            ("/%E4%B8%AD/test.txt", "www.example.com"), ("/...", ""), ("/a", ""), ("/%EF%BF%BD?%EF%BF%BD", "x"),
+            ("/bar", "example.com"), ("x@x.com", ""), (",", ""), ("blank", ""),
+            ("test?test", ""), ("/%60%7B%7D?`{}", "h"), ("/?%27", "host"), ("/?'", "host"),
+            ("/some/path", "example.org"), ("/smth", "example.org"), ("/pa/i", ""), ("/i", "ho"),
+            ("/i", ""), ("/pa/pa?i", ""), ("/pa?i", "ho"), ("sd", ""),
+            ("sd/sd", ""), ("/pa/pa", ""), ("/pa", "ho"), ("/x", "%C3%B1"),
+            (":a@example.net", ""), ("%NBD", ""), ("%1G", ""), ("/relative_import.html", "127.0.0.1"),
+            ("/?foo=%7B%22abc%22", "facebook.com"), ("/jqueryui@1.2.3", "localhost"), ("/path?query", "host"), ("/foo/bar?a=b&c=d", "example.org"),
+            ("/foo/bar??a=b&c=d", "example.org"), ("/baz?qux", "foo.bar"), ("/C%3A/", ""), ("/C%7C/", ""),
+            ("/C:/Users/Domenic/Dropbox/GitHub/tmpvar/jsdom/test/level2/html/files/pix/submit.gif", ""), ("/C:/", ""), ("/d:", ""), ("/d:/", ""),
+            ("/test?test", ""), ("/test?x", ""), ("/?fox", ""), ("/localhost//cat", ""),
+            ("/mouse", ""), ("/pig", ""), ("/localhost//pig", "lion"), ("/rooibos", "tea"),
+            ("/?chai", "tea"), ("/C:", ""), ("/dir/C", "host"), ("/dir/C|a", "host"),
+            ("/c:/foo/bar", ""), ("/?q=v", ""), ("?x", "%C3%B1"), ("//", ""),
+            ("//x/", ""), ("/someconfig;mode=netascii", "foobar.com"), ("/Index.ut2", "10.10.10.10"), ("/0?baz=bam&qux=baz", "somehost"),
+            ("/sup", "host"), ("/foo/bar.git", "github.com"), ("/channel?passwd", "myserver.com"), ("/foo.bar.org?type=TXT", "fw.example.org"),
+            ("/ou=People,o=JNDITutorial", "localhost"), ("/foo/bar", "github.com"), ("ietf:rfc:2648", ""), ("joe@example.org,2001:foo/bar", ""),
+            ("/path", "H%4fSt"), ("https://example.com:443/", ""), ("d3958f5c-0777-0845-9dcf-2cb28783acaf", ""), ("/test?%22", "example.org"),
+            ("/test", "example.org"), ("/test?%3C", "example.org"), ("/test?%3E", "example.org"), ("/test?%E2%8C%A3", "example.org"),
+            ("/test?%23%23", "example.org"), ("/test?%GH", "example.org"), ("/test?a", "example.org"), ("/test-a-colon-slash.html", ""),
+            ("/test-a-colon-slash-slash.html", ""), ("/test-a-colon-slash-b.html", ""), ("/test-a-colon-slash-slash-b.html", "b"),
+        ];
+        assert_eq!(URI_CASES.len(), 167);
+        for &(path, host) in URI_CASES {
+            let raw = std::format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let mut hs = [EMPTY_HEADER; 4];
+            let mut req = Request::new(&mut hs[..]);
+            assert_eq!(req.parse(raw.as_bytes()), Ok(Status::Complete(raw.len())), "path={path} host={host}");
+            assert_req_fields(&req, "GET", path, 1, &[("Host", host.as_bytes())]);
+        }
+        // urltest_007 & urltest_009 (error cases)
+        for &(buf, err) in &[
+            (&b"GET  foo.com HTTP/1.1\r\nHost: \r\n\r\n"[..], Error::Token),
+            (b"GET x x HTTP/1.1\r\nHost: \r\n\r\n", Error::Version),
+        ] {
+            let mut hs = [EMPTY_HEADER; 4];
+            assert_eq!(Request::new(&mut hs[..]).parse(buf), Err(err));
+        }
+        // urltest_174
+        let buf174 = b"GET \\.\\./ HTTP/1.1\r\n\r\n";
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs[..]);
+        assert_eq!(req.parse(buf174), Ok(Status::Complete(buf174.len())));
+        assert_req_fields(&req, "GET", "\\.\\./", 1, &[]);
+        // urltest_nvidia
+        let nvidia_path = "/nvidia_web_services/controller.gfeclientcontent.php/com.nvidia.services.GFEClientContent.getShieldReady/{\"gcV\":\"2.2.2.0\",\"dID\":\"1341\",\"osC\":\"6.20\",\"is6\":\"1\",\"lg\":\"1033\",\"GFPV\":\"389.08\",\"isO\":\"1\",\"sM\":\"16777216\"}";
+        let buf_nv = std::format!("GET {nvidia_path} HTTP/1.0\r\nHost: gfwsl.geforce.com\r\n\r\n");
+        let mut hs = [EMPTY_HEADER; 4];
+        let mut req = Request::new(&mut hs[..]);
+        assert_eq!(req.parse(buf_nv.as_bytes()), Ok(Status::Complete(buf_nv.len())));
+        assert_req_fields(&req, "GET", nvidia_path, 0, &[("Host", b"gfwsl.geforce.com")]);
+    }
 }
