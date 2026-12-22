@@ -1775,4 +1775,138 @@ mod span_response_tests {
         assert_error(Error::Invalid, "invalid HTTP syntax");
         assert_error(Error::TooManyHeaders, "too many HTTP headers");
     }
+
+    #[test]
+    fn secure_fused_and_resumable_enforce_max_name_and_max_value_parity() {
+        let assert_parity_err = |buf: &[u8], cfg: &SecureConfig, expected: SecureError, label: &str| {
+            let mut out_fused = Request::default();
+            let r_fused = parse_request_secure(buf, &mut out_fused, cfg);
+            assert_eq!(r_fused, Err(expected), "fused: {label}");
+
+            let mut out_res = Request::default();
+            let mut cur = ParseCursor::default();
+            let r_res = parse_request_secure_resume(buf, &mut out_res, &mut cur, cfg);
+            assert_eq!(r_res, Err(expected), "resume: {label}");
+
+            // Also verify direct validate_request_headers parity when syntax parse succeeds
+            // and the request fits within max_head (note: secure_complete/secure_complete_fused
+            // check all header EOLs for strict_crlf before per-header limits, whereas standalone
+            // validate_request_headers checks EOLs per-header in header order).
+            let mut raw = Request::default();
+            if expected != SecureError::BareLineEnding {
+                if let Ok(n) = parse_request(buf, &mut raw) {
+                    if n <= cfg.max_head {
+                        let r_val = marbhttp_header_secure::validate_request_headers(
+                            buf,
+                            &raw.headers[..raw.count],
+                            cfg,
+                            Some(raw.path),
+                            raw.version,
+                            Some(raw.method),
+                            false,
+                        );
+                        assert_eq!(r_val.unwrap_err(), expected, "validate_request_headers: {label}");
+                    }
+                }
+            }
+        };
+
+        let assert_parity_ok = |buf: &[u8], cfg: &SecureConfig, label: &str| {
+            let mut out_fused = Request::default();
+            let r_fused = parse_request_secure(buf, &mut out_fused, cfg);
+            let mut out_res = Request::default();
+            let mut cur = ParseCursor::default();
+            let r_res = parse_request_secure_resume(buf, &mut out_res, &mut cur, cfg);
+            assert!(matches!(r_fused, Ok(SecureStatus::Complete(_))), "fused ok: {label}");
+            assert_eq!(r_fused, r_res, "fused vs resume ok parity: {label}");
+        };
+
+        // 1. Default max_name = 256: exact 256 passes, 257 and 300 fail with TooLarge on all entry points.
+        let default_cfg = SecureConfig::default();
+        let mut req_name_256 = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+        req_name_256.extend(core::iter::repeat_n(b'A', 256));
+        req_name_256.extend_from_slice(b": v\r\n\r\n");
+        assert_parity_ok(&req_name_256, &default_cfg, "default max_name exact 256");
+        assert!(matches!(parse_request_secure_default(&req_name_256, &mut Request::default()), Ok(SecureStatus::Complete(_))));
+        assert!(matches!(
+            parse_request_secure_default_resume(&req_name_256, &mut Request::default(), &mut ParseCursor::default()),
+            Ok(SecureStatus::Complete(_))
+        ));
+
+        for len in [257usize, 300] {
+            let mut req_name = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+            req_name.extend(core::iter::repeat_n(b'A', len));
+            req_name.extend_from_slice(b": v\r\n\r\n");
+            assert_parity_err(&req_name, &default_cfg, SecureError::TooLarge, "default max_name exceeded");
+            assert_eq!(parse_request_secure_default(&req_name, &mut Request::default()), Err(SecureError::TooLarge));
+            assert_eq!(
+                parse_request_secure_default_resume(&req_name, &mut Request::default(), &mut ParseCursor::default()),
+                Err(SecureError::TooLarge)
+            );
+        }
+
+        // 2. Custom max_value = 128: exact 128 passes, 129 and 512 fail with TooLarge.
+        let cfg_val = SecureConfig { max_value: 128, ..Default::default() };
+        let mut req_val_128 = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        req_val_128.extend(core::iter::repeat_n(b'v', 128));
+        req_val_128.extend_from_slice(b"\r\n\r\n");
+        assert_parity_ok(&req_val_128, &cfg_val, "custom max_value exact 128");
+
+        for len in [129usize, 512] {
+            let mut req_val = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+            req_val.extend(core::iter::repeat_n(b'v', len));
+            req_val.extend_from_slice(b"\r\n\r\n");
+            assert_parity_err(&req_val, &cfg_val, SecureError::TooLarge, "custom max_value exceeded");
+        }
+
+        // 3. Default max_value = 65_536 when max_head > 65_536: 65_536 passes, 65_537 and 70_000 fail with TooLarge.
+        let cfg_big_head = SecureConfig { max_head: 131_072, ..Default::default() };
+        let mut req_val_64k = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        req_val_64k.extend(core::iter::repeat_n(b'v', 65_536));
+        req_val_64k.extend_from_slice(b"\r\n\r\n");
+        assert_parity_ok(&req_val_64k, &cfg_big_head, "default max_value exact 65536");
+
+        for len in [65_537usize, 70_000] {
+            let mut req_val = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+            req_val.extend(core::iter::repeat_n(b'v', len));
+            req_val.extend_from_slice(b"\r\n\r\n");
+            assert_parity_err(&req_val, &cfg_big_head, SecureError::TooLarge, "default max_value exceeded");
+        }
+
+        // 4. Precedence: invalid Host before oversized header -> MalformedHost.
+        let mut bad_host_big_name = b"GET / HTTP/1.1\r\nHost: bad..host\r\n".to_vec();
+        bad_host_big_name.extend(core::iter::repeat_n(b'A', 300));
+        bad_host_big_name.extend_from_slice(b": v\r\n\r\n");
+        assert_parity_err(&bad_host_big_name, &default_cfg, SecureError::MalformedHost, "invalid Host before oversized name");
+
+        let mut bad_host_big_val = b"GET / HTTP/1.1\r\nHost: bad..host\r\nX-Big: ".to_vec();
+        bad_host_big_val.extend(core::iter::repeat_n(b'v', 512));
+        bad_host_big_val.extend_from_slice(b"\r\n\r\n");
+        assert_parity_err(&bad_host_big_val, &cfg_val, SecureError::MalformedHost, "invalid Host before oversized value");
+
+        // 5. Precedence: bare LF with strict_crlf = true beats TooLarge.
+        let mut bare_lf_and_big = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        bare_lf_and_big.extend(core::iter::repeat_n(b'v', 200));
+        bare_lf_and_big.extend_from_slice(b"\r\nX-Bare: 1\n\r\n");
+        assert_parity_err(&bare_lf_and_big, &cfg_val, SecureError::BareLineEnding, "strict_crlf before TooLarge");
+
+        // 6. Precedence: unknown method beats TooLarge.
+        let mut bad_method_and_big = b"FOOBAR / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        bad_method_and_big.extend(core::iter::repeat_n(b'v', 200));
+        bad_method_and_big.extend_from_slice(b"\r\n\r\n");
+        assert_parity_err(&bad_method_and_big, &cfg_val, SecureError::UnknownMethod, "unknown method before TooLarge");
+
+        // 7. Precedence: max_headers exceeded with oversized header still returns TooLarge.
+        let cfg_small_hdrs = SecureConfig { max_headers: 1, max_value: 128, ..Default::default() };
+        let mut too_many_and_big = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        too_many_and_big.extend(core::iter::repeat_n(b'v', 200));
+        too_many_and_big.extend_from_slice(b"\r\n\r\n");
+        assert_parity_err(&too_many_and_big, &cfg_small_hdrs, SecureError::TooLarge, "max_headers and TooLarge");
+
+        // 8. Precedence: syntax error after oversized header -> Parse(Invalid).
+        let mut big_then_bad_syntax = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        big_then_bad_syntax.extend(core::iter::repeat_n(b'v', 200));
+        big_then_bad_syntax.extend_from_slice(b"\r\nBad Name: x\r\n\r\n");
+        assert_parity_err(&big_then_bad_syntax, &cfg_val, SecureError::Parse(ParseError::Invalid), "syntax error beats TooLarge");
+    }
 }
