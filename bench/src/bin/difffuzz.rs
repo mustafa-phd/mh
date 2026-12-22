@@ -6,14 +6,10 @@
 use std::process::ExitCode;
 
 use bench::diff_oracle::{
-    parse_httparse_request, parse_httparse_response, parse_ntex_request, parse_ntex_response,
-    parse_span_marb_request, parse_span_marb_response, parse_strict_marb_request,
-    parse_strict_marb_response, request_matches_ntex, response_matches_ntex,
-    response_span_matches_httparse, verify_chunked_parity, verify_lazy_against_span,
-    verify_request_resume_parity, verify_response_resume_parity, ParseVerdict,
+    log_capped, verify_chunked_parity, HttpMessageOracle, ParseVerdict, RequestOracle,
+    ResponseOracle,
 };
 use bench::DiffReport;
-use marbhttp_header::{lazy, span};
 
 struct Rng(u64);
 impl Rng {
@@ -51,6 +47,11 @@ fn mutate_common(rng: &mut Rng, v: &mut Vec<u8>, op: usize, tokens: &[&[u8]]) ->
             v.splice(i..i, m.iter().copied());
             true
         }
+        3 => {
+            let i = rng.below(v.len() + 1);
+            v.insert(i, rng.byte());
+            true
+        }
         0 | 1 => true,
         _ => false,
     }
@@ -64,10 +65,6 @@ fn mutate_http_head(rng: &mut Rng, base: &[u8], is_response: bool) -> Vec<u8> {
         return v;
     }
     match op {
-        3 => {
-            let i = rng.below(v.len() + 1);
-            v.insert(i, rng.byte());
-        }
         4 => {
             let mut lines: Vec<&[u8]> = v.split(|b| *b == b'\n').collect();
             if lines.len() > 3 {
@@ -81,9 +78,7 @@ fn mutate_http_head(rng: &mut Rng, base: &[u8], is_response: bool) -> Vec<u8> {
                 let dup = 1 + rng.below(lines.len() - 2);
                 let mut out = Vec::new();
                 for (j, l) in lines.iter().enumerate() {
-                    out.extend_from_slice(l);
-                    out.push(b'\n');
-                    if j == dup {
+                    for _ in 0..=usize::from(j == dup) {
                         out.extend_from_slice(l);
                         out.push(b'\n');
                     }
@@ -117,27 +112,14 @@ fn mutate_chunked(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
         return v;
     }
     match op {
-        3 if !v.is_empty() => {
+        4 if !v.is_empty() => {
             let new_len = rng.below(v.len());
             v.truncate(new_len);
         }
-        4 => v.extend_from_slice(b"GET /next HTTP/1.1\r\n"),
-        3 => {}
-        _ => {
-            let i = rng.below(v.len() + 1);
-            v.insert(i, rng.byte());
-        }
+        5 => v.extend_from_slice(b"GET /next HTTP/1.1\r\n"),
+        _ => {}
     }
     v
-}
-
-fn record_diff(counter: &mut usize, ok: &mut bool, shown: &mut usize, msg: impl FnOnce() -> String) {
-    *counter += 1;
-    *ok = false;
-    if *shown < 5 {
-        *shown += 1;
-        println!("{}", msg());
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -169,212 +151,101 @@ impl DiffReport for DiffFuzzReport {
     }
 }
 
-fn run_request_suite(
+fn run_http_suite<M: HttpMessageOracle>(
     rng: &mut Rng,
     iterations: usize,
     resume_stride: usize,
+    seeds: &[&[u8]],
     report: &mut DiffFuzzReport,
 ) {
-    let seeds: &[&[u8]] = &[
-        b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n",
-        b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n",
-        b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html\r\nCookie: name=wookie\r\n\r\n",
-        b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n",
-    ];
     let mut shown = 0usize;
+    let (mut total, mut agree, mut oracle_diff) = (0usize, 0usize, 0usize);
 
     for iter in 0..iterations {
         let mut buf = seeds[rng.below(seeds.len())].to_vec();
         for _ in 0..(1 + rng.below(3)) {
-            buf = mutate_http_head(rng, &buf, false);
+            buf = mutate_http_head(rng, &buf, M::IS_RESPONSE);
         }
-        report.request_total += 1;
+        total += 1;
 
-        let strict = parse_strict_marb_request(&buf);
-        let hp = parse_httparse_request(&buf);
-        let span_res = parse_span_marb_request(&buf);
-        let ntex = parse_ntex_request(&buf);
-        let mut sec_out = span::Request::default();
-        let sec = span::parse_request_secure_default(&buf, &mut sec_out);
+        let strict = M::parse_strict(&buf);
+        let hp = M::parse_httparse(&buf);
+        let span_res = M::parse_span(&buf);
+        let ntex = M::parse_ntex(&buf);
         let mut ok_iter = true;
 
-        // 1. Strict marbhttp-header vs httparse
         if strict != hp {
-            record_diff(&mut report.request_oracle_diff, &mut ok_iter, &mut shown, || {
-                format!("REQ-STRICT-DIFF strict={strict:?} hp={hp:?} buf={:?}", String::from_utf8_lossy(&buf))
+            ok_iter = false;
+            log_capped(&mut oracle_diff, &mut shown, 5, || {
+                format!("{}-STRICT-DIFF strict={strict:?} hp={hp:?} buf={:?}", M::TAG, String::from_utf8_lossy(&buf))
             });
         }
-        // 2. Span marbhttp-header vs httparse
         match (&span_res, &hp) {
-            (Ok(s_snap), ParseVerdict::Complete(h_snap)) if s_snap == h_snap => {}
-            (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {}
-            _ => record_diff(&mut report.request_oracle_diff, &mut ok_iter, &mut shown, || {
-                format!("REQ-SPAN-DIFF span={span_res:?} hp={hp:?} buf={:?}", String::from_utf8_lossy(&buf))
-            }),
-        }
-        // 3. Span marbhttp-header vs ntex-httparse
-        if let (Ok(s_snap), ParseVerdict::Complete(n_snap)) = (&span_res, &ntex) {
-            if let Err(err) = request_matches_ntex(s_snap, n_snap) {
-                record_diff(&mut report.request_oracle_diff, &mut ok_iter, &mut shown, || {
-                    format!("REQ-NTEX-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
-                });
-            }
-        }
-        // 4. Consumed bounds, idempotence, and lazy parity
-        if let Ok(s_snap) = &span_res {
-            if s_snap.consumed > buf.len()
-                || parse_span_marb_request(&buf[..s_snap.consumed]).as_ref() != Ok(s_snap)
-            {
-                report.bad_consumed += 1;
-                ok_iter = false;
-            }
-            if let Err(err) = verify_lazy_against_span(&buf, s_snap) {
-                record_diff(&mut report.lazy_diff, &mut ok_iter, &mut shown, || {
-                    format!("REQ-LAZY-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
-                });
-            }
-        } else if let Ok((_, lazy_n)) = lazy::parse_head(&buf) {
-            if lazy_n > buf.len() {
-                report.bad_consumed += 1;
-                ok_iter = false;
-            }
-        }
-        // 5. Secure monotonicity
-        if let Ok(span::SecureStatus::Complete(o)) = sec {
-            if !matches!(&span_res, Ok(s) if s.consumed == o.consumed && s.headers.len() == o.header_count) {
-                report.secure_complete_but_normal_not += 1;
-                ok_iter = false;
-            }
-        }
-        // 6. Resumable trickle-split parity
-        if iter % resume_stride == 0 {
-            if let Err(err) = verify_request_resume_parity(&buf, iter) {
-                record_diff(&mut report.resume_diff, &mut ok_iter, &mut shown, || {
-                    format!("REQ-RESUME-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
-                });
-            }
-        }
-        if ok_iter {
-            report.request_agree += 1;
-        }
-    }
-}
-
-fn run_response_suite(
-    rng: &mut Rng,
-    iterations: usize,
-    resume_stride: usize,
-    report: &mut DiffFuzzReport,
-) {
-    let seeds: &[&[u8]] = &[
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
-        b"HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n",
-        b"HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n",
-        b"HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n",
-        b"HTTP/1.1 100 Continue\r\n\r\n",
-        b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n",
-    ];
-    let mut shown = 0usize;
-
-    for iter in 0..iterations {
-        let mut buf = seeds[rng.below(seeds.len())].to_vec();
-        for _ in 0..(1 + rng.below(3)) {
-            buf = mutate_http_head(rng, &buf, true);
-        }
-        report.response_total += 1;
-
-        let strict = parse_strict_marb_response(&buf);
-        let hp = parse_httparse_response(&buf);
-        let span_res = parse_span_marb_response(&buf);
-        let ntex = parse_ntex_response(&buf);
-        let mut sec_out = span::Response::default();
-        let sec = span::parse_response_secure_default(&buf, &mut sec_out);
-        let mut ok_iter = true;
-
-        // 1. Strict marbhttp-header vs httparse
-        if strict != hp {
-            record_diff(&mut report.response_oracle_diff, &mut ok_iter, &mut shown, || {
-                format!("RESP-STRICT-DIFF strict={strict:?} hp={hp:?} buf={:?}", String::from_utf8_lossy(&buf))
-            });
-        }
-        // 2. Span marbhttp-header vs httparse
-        match (&span_res, &hp) {
-            (Ok(s_snap), ParseVerdict::Complete(h_snap)) => {
-                if let Err(err) = response_span_matches_httparse(s_snap, h_snap) {
-                    record_diff(&mut report.response_oracle_diff, &mut ok_iter, &mut shown, || {
-                        format!("RESP-SPAN-FIELD-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
+            (Ok(s), ParseVerdict::Complete(h)) => {
+                if let Err(err) = M::span_matches_httparse(s, h) {
+                    ok_iter = false;
+                    log_capped(&mut oracle_diff, &mut shown, 5, || {
+                        format!("{}-SPAN-DIFF {err} buf={:?}", M::TAG, String::from_utf8_lossy(&buf))
                     });
                 }
             }
             (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {}
-            _ => record_diff(&mut report.response_oracle_diff, &mut ok_iter, &mut shown, || {
-                format!("RESP-SPAN-VERDICT-DIFF span={span_res:?} hp={hp:?} buf={:?}", String::from_utf8_lossy(&buf))
-            }),
-        }
-        // 3. Span marbhttp-header vs ntex-httparse
-        if let (Ok(s_snap), ParseVerdict::Complete(n_snap)) = (&span_res, &ntex) {
-            if let Err(err) = response_matches_ntex(s_snap, n_snap) {
-                record_diff(&mut report.response_oracle_diff, &mut ok_iter, &mut shown, || {
-                    format!("RESP-NTEX-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
+            _ => {
+                ok_iter = false;
+                log_capped(&mut oracle_diff, &mut shown, 5, || {
+                    format!("{}-SPAN-VERDICT-DIFF span={span_res:?} hp={hp:?} buf={:?}", M::TAG, String::from_utf8_lossy(&buf))
                 });
             }
         }
-        // 4. Consumed bounds & idempotence
-        if let Ok(s_snap) = &span_res {
-            if s_snap.consumed > buf.len()
-                || parse_span_marb_response(&buf[..s_snap.consumed]).as_ref() != Ok(s_snap)
-            {
+        if let (Ok(s), ParseVerdict::Complete(n)) = (&span_res, &ntex) {
+            if let Err(err) = M::matches_ntex(s, n) {
+                ok_iter = false;
+                log_capped(&mut oracle_diff, &mut shown, 5, || {
+                    format!("{}-NTEX-DIFF {err} buf={:?}", M::TAG, String::from_utf8_lossy(&buf))
+                });
+            }
+        }
+        if let Ok(s) = &span_res {
+            let consumed = M::consumed(s);
+            if consumed > buf.len() || M::parse_span(&buf[..consumed]).as_ref() != Ok(s) {
                 report.bad_consumed += 1;
                 ok_iter = false;
             }
-        }
-        // 5. Secure response monotonicity
-        if let Ok(span::SecureResponseStatus::Complete(o)) = sec {
-            if !matches!(&span_res, Ok(s) if s.consumed == o.consumed && s.code == o.code && s.headers.len() == o.header_count) {
-                report.secure_complete_but_normal_not += 1;
+            if let Err(err) = M::verify_lazy(&buf, s) {
                 ok_iter = false;
+                log_capped(&mut report.lazy_diff, &mut shown, 5, || {
+                    format!("{}-LAZY-DIFF {err} buf={:?}", M::TAG, String::from_utf8_lossy(&buf))
+                });
             }
+        } else if M::lazy_consumed(&buf).is_some_and(|n| n > buf.len()) {
+            report.bad_consumed += 1;
+            ok_iter = false;
         }
-        // 6. Resumable response & headers parity
+        if !M::secure_monotonic_ok(&buf, &span_res) {
+            report.secure_complete_but_normal_not += 1;
+            ok_iter = false;
+        }
         if iter % resume_stride == 0 {
-            if let Err(err) = verify_response_resume_parity(&buf, iter) {
-                record_diff(&mut report.resume_diff, &mut ok_iter, &mut shown, || {
-                    format!("RESP-RESUME-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
+            if let Err(err) = M::verify_resume(&buf, iter) {
+                ok_iter = false;
+                log_capped(&mut report.resume_diff, &mut shown, 5, || {
+                    format!("{}-RESUME-DIFF {err} buf={:?}", M::TAG, String::from_utf8_lossy(&buf))
                 });
             }
         }
         if ok_iter {
-            report.response_agree += 1;
+            agree += 1;
         }
     }
-}
 
-fn run_chunked_suite(rng: &mut Rng, iterations: usize, report: &mut DiffFuzzReport) {
-    let seeds: &[&[u8]] = &[
-        b"0\r\n\r\n",
-        b"5\r\nhello\r\n0\r\n\r\n",
-        b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
-        b"a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n",
-        b"3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n",
-        b"2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n",
-    ];
-    let mut shown = 0usize;
-
-    for _ in 0..iterations {
-        let mut buf = seeds[rng.below(seeds.len())].to_vec();
-        for _ in 0..(1 + rng.below(3)) {
-            buf = mutate_chunked(rng, &buf);
-        }
-        report.chunked_total += 1;
-        let mut ok = true;
-        match verify_chunked_parity(&buf) {
-            Ok(()) => report.chunked_agree += 1,
-            Err(err) => record_diff(&mut report.chunked_diff, &mut ok, &mut shown, || {
-                format!("CHUNKED-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
-            }),
-        }
+    if M::IS_RESPONSE {
+        report.response_total += total;
+        report.response_agree += agree;
+        report.response_oracle_diff += oracle_diff;
+    } else {
+        report.request_total += total;
+        report.request_agree += agree;
+        report.request_oracle_diff += oracle_diff;
     }
 }
 
@@ -384,11 +255,50 @@ fn run_difffuzz(
     chunked_iters: usize,
     resume_stride: usize,
 ) -> DiffFuzzReport {
+    const REQ_SEEDS: &[&[u8]] = &[
+        b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n",
+        b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html\r\nCookie: name=wookie\r\n\r\n",
+        b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n",
+    ];
+    const RESP_SEEDS: &[&[u8]] = &[
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n",
+        b"HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n",
+        b"HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n",
+        b"HTTP/1.1 100 Continue\r\n\r\n",
+        b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n",
+    ];
+    const CHUNKED_SEEDS: &[&[u8]] = &[
+        b"0\r\n\r\n",
+        b"5\r\nhello\r\n0\r\n\r\n",
+        b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
+        b"a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n",
+        b"3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n",
+        b"2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n",
+    ];
+
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut report = DiffFuzzReport::default();
-    run_request_suite(&mut rng, req_iters, resume_stride, &mut report);
-    run_response_suite(&mut rng, resp_iters, resume_stride, &mut report);
-    run_chunked_suite(&mut rng, chunked_iters, &mut report);
+    run_http_suite::<RequestOracle>(&mut rng, req_iters, resume_stride, REQ_SEEDS, &mut report);
+    run_http_suite::<ResponseOracle>(&mut rng, resp_iters, resume_stride, RESP_SEEDS, &mut report);
+
+    let mut shown = 0usize;
+    for _ in 0..chunked_iters {
+        let mut buf = CHUNKED_SEEDS[rng.below(CHUNKED_SEEDS.len())].to_vec();
+        for _ in 0..(1 + rng.below(3)) {
+            buf = mutate_chunked(&mut rng, &buf);
+        }
+        report.chunked_total += 1;
+        match verify_chunked_parity(&buf) {
+            Ok(()) => report.chunked_agree += 1,
+            Err(err) => log_capped(&mut report.chunked_diff, &mut shown, 5, || {
+                format!("CHUNKED-DIFF {err} buf={:?}", String::from_utf8_lossy(&buf))
+            }),
+        }
+    }
     report
 }
 
@@ -396,19 +306,12 @@ fn main() -> ExitCode {
     let report = run_difffuzz(10_000, 5_000, 5_000, 5);
     println!(
         "req={}/{} resp={}/{} chunked={}/{} req_diff={} resp_diff={} lazy_diff={} resume_diff={} chunked_diff={} secure_mono={} bad_consumed={}",
-        report.request_agree,
-        report.request_total,
-        report.response_agree,
-        report.response_total,
-        report.chunked_agree,
-        report.chunked_total,
-        report.request_oracle_diff,
-        report.response_oracle_diff,
-        report.lazy_diff,
-        report.resume_diff,
-        report.chunked_diff,
-        report.secure_complete_but_normal_not,
-        report.bad_consumed
+        report.request_agree, report.request_total,
+        report.response_agree, report.response_total,
+        report.chunked_agree, report.chunked_total,
+        report.request_oracle_diff, report.response_oracle_diff,
+        report.lazy_diff, report.resume_diff, report.chunked_diff,
+        report.secure_complete_but_normal_not, report.bad_consumed
     );
     report.exit_code()
 }
