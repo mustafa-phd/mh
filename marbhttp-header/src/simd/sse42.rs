@@ -97,40 +97,73 @@ pub(crate) unsafe fn parse_request_sse42_fused<const N: usize>(buf: &[u8], out: 
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
+#[inline]
 unsafe fn parse_request_sse42_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
-    crate::span::reset_request(out);
-    if total > MAX_TOTAL { return Err(Error::Invalid); }
-    let (method_span, path_span, version_val, pos) = crate::span::parse_request_line(buf, 0)?;
-    let (end, count) = if total < 64 {
-        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?
-    } else {
-        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)? }
+    if total > MAX_TOTAL {
+        crate::span::reset_request(out);
+        return Err(Error::Invalid);
+    }
+    let (method_span, path_span, version_val, pos) = match crate::span::parse_request_line(buf, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::span::reset_request(out);
+            return Err(e);
+        }
     };
-    out.method = method_span;
-    out.path = path_span;
-    out.version = version_val;
-    out.count = count;
-    Ok(end)
+    let res = if total < 64 {
+        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
+    } else {
+        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
+    };
+    match res {
+        Ok((end, count)) => {
+            out.method = method_span;
+            out.path = path_span;
+            out.version = version_val;
+            out.count = count;
+            Ok(end)
+        }
+        Err(e) => {
+            crate::span::reset_request(out);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
 pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     let total = buf.len();
-    crate::span::reset_response(out);
-    if total > MAX_TOTAL { return Err(Error::Invalid); }
-    let (version_val, code, reason_span, pos) = crate::span::parse_response_line(buf, 0)?;
-    let (end, count) = if total < 64 {
-        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)?
-    } else {
-        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)? }
+    if total > MAX_TOTAL {
+        crate::span::reset_response(out);
+        return Err(Error::Invalid);
+    }
+    let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::span::reset_response(out);
+            return Err(e);
+        }
     };
-    out.version = version_val;
-    out.code = code;
-    out.reason = reason_span;
-    out.count = count;
-    Ok(end)
+    let res = if total < 64 {
+        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
+    } else {
+        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) }
+    };
+    match res {
+        Ok((end, count)) => {
+            out.version = version_val;
+            out.code = code;
+            out.reason = reason_span;
+            out.count = count;
+            Ok(end)
+        }
+        Err(e) => {
+            crate::span::reset_response(out);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
