@@ -16,7 +16,8 @@
 #![forbid(unsafe_code)]
 pub use marbhttp_body::{Frame, Step};
 use marbhttp_body::{BodyError, ChunkPullState, ChunkedPullCore, ClDecoder, CrlfError, PullOutcome, consume_crlf, decode_chunked_driver, decode_cl, overhead_exceeded, overhead_exceeded_slow};
-use marbhttp_header_secure::{SecureOutcome, SecureResponseOutcome, TE_TOKEN_CHARS, normalized_eq_security, stripped_eq_security, swar_alnum_hyphen_masked, value_control_free};
+use marbhttp_header_secure::_swar::{NAME_HOST, is_content_length_14, is_transfer_encoding_17, swar_alnum_hyphen_masked, word_has_mask};
+use marbhttp_header_secure::{SecureOutcome, SecureResponseOutcome, TE_TOKEN_CHARS, normalized_eq_security, stripped_eq_security, value_control_free};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureBodyError { Incomplete, BodyTooLarge, MalformedChunkSize, ChunkSizeOverflow, MalformedChunkExtension, MissingChunkTerminator, MalformedTrailer, TrailerFramingHeader, TrailerUnderscore, TrailerMalformedName, TrailerMalformedValue, FramingConflict, MalformedContentLength, OverheadTooLarge }
 impl core::fmt::Display for SecureBodyError {
@@ -146,50 +147,80 @@ pub fn framing_from_secure_response_outcome(o: &SecureResponseOutcome) -> Result
 }
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
-const SWAR_CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
-const SWAR_LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
-const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
 const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
 
-const fn pack8(s: &[u8], at: usize) -> u64 {
-    let mut w = 0u64;
-    let mut i = 0;
-    while i < 8 {
-        if at + i < s.len() {
-            w |= (s[at + i] as u64) << (8 * i);
+/// Cold out-of-line wrapper around `value_control_free` so suspect value
+/// bytes never bloat the hot trailer scanner.
+#[cold]
+#[inline(never)]
+fn value_control_free_slow(value: &[u8]) -> bool {
+    value_control_free(value)
+}
+
+/// Cold scalar tail scan for `\r`/`\n` and suspect control bytes in the final
+/// `< 8` value bytes when Phase 2 reaches the end of 8-byte chunks.
+#[cold]
+#[inline(never)]
+fn scan_value_tail_slow(s: &[u8], mut off: usize, scan_end: usize) -> (usize, bool) {
+    let mut suspect = false;
+    while off < scan_end {
+        let b = s[off];
+        if b == b'\r' || b == b'\n' {
+            return (off, suspect);
+        }
+        if !(0x20..=0x7E).contains(&b) {
+            suspect = true;
+        }
+        off += 1;
+    }
+    (usize::MAX, suspect)
+}
+
+/// Cold scalar fallback for trailer lines that hit non-`[A-Za-z0-9-]` name
+/// bytes, missing/leading colons, >256-byte names, `< 8`-byte remaining buffer
+/// tails, non-CRLF line endings, or `max_trailer_line` boundaries. Preserves
+/// exact `SecureBodyError` precedence.
+#[cold]
+#[inline(never)]
+fn scan_and_validate_trailer_line_slow(s: &[u8], config: &SecureBodyConfig) -> Result<usize, SecureBodyError> {
+    let len = s.len();
+    let scan_end = len.min(config.max_trailer_line);
+    let mut i = 0usize;
+    let mut colon_pos = usize::MAX;
+    while i < scan_end {
+        let b = s[i];
+        if b == b'\r' || b == b'\n' {
+            break;
+        }
+        if colon_pos == usize::MAX && b == b':' {
+            colon_pos = i;
         }
         i += 1;
     }
-    w
-}
-const TRAILER_NAME_HOST: u64 = pack8(b"host", 0);
-const TRAILER_HOST_FOLD: u64 = 0x0000_0000_2020_2020;
-const TRAILER_NAME_CL_0: u64 = pack8(b"content-length", 0);
-const TRAILER_NAME_CL_1: u64 = pack8(b"content-length", 8);
-const TRAILER_CL_FOLD_0: u64 = 0x0020_2020_2020_2020;
-const TRAILER_CL_FOLD_1: u64 = 0x0000_2020_2020_2020;
-
-/// Returns a bitmask with bit 7 set in each byte lane of `w`
-/// that equals the repeated byte in `splat`.
-#[inline(always)]
-fn swar_byte_mask(w: u64, splat: u64) -> u64 {
-    let z = w ^ splat;
-    z.wrapping_sub(SWAR_LO) & !z & SWAR_HI
-}
-
-/// Loads up to 8 bytes from `name[at..]` into a little-endian word,
-/// zero-padded past the end. Cold fallback used only when a short
-/// trailer line sits within 8/16 bytes of the buffer end.
-#[cold]
-#[inline(never)]
-fn name_word_small(name: &[u8], at: usize) -> u64 {
-    let mut w = 0u64;
-    let avail = name.len() - at;
-    let k = if avail < 8 { avail } else { 8 };
-    for i in 0..k {
-        w |= (name[at + i] as u64) << (8 * i);
+    if i >= len {
+        return Err(SecureBodyError::Incomplete);
     }
-    w
+    let eol = i;
+    let consumed = if s[i] == b'\r' || s[i] == b'\n' {
+        match consume_crlf(&s[i..], config.strict_crlf) {
+            Ok(rest) => len - rest.len(),
+            Err(CrlfError::Incomplete) => return Err(SecureBodyError::Incomplete),
+            Err(CrlfError::Invalid) => return Err(SecureBodyError::MalformedTrailer),
+        }
+    } else {
+        return Err(SecureBodyError::MalformedTrailer);
+    };
+    if colon_pos == usize::MAX || colon_pos == 0 {
+        return Err(SecureBodyError::MalformedTrailer);
+    }
+    if colon_pos > 256 {
+        return Err(SecureBodyError::TrailerMalformedName);
+    }
+    validate_trailer_name_slow(&s[..colon_pos], config)?;
+    if !value_control_free(&s[colon_pos + 1..eol]) {
+        return Err(SecureBodyError::TrailerMalformedValue);
+    }
+    Ok(consumed)
 }
 
 /// Cold check for underscore-obscured framing trailer names
@@ -242,151 +273,132 @@ fn validate_trailer_name_slow(name: &[u8], config: &SecureBodyConfig) -> Result<
     Ok(())
 }
 
-/// Single-pass bounded SWAR scan and validation of one trailer line
-/// starting at `pos` in `buf`. Simultaneously locates the line
-/// ending (`\r`/`\n`), first colon (`:`), retains the first two
-/// 8-byte words (`w0`/`w1`) for fused `tchar` + framing validation,
-/// and checks for non-printable/control bytes in 8-byte words.
-/// Returns `Ok(Some(after))` on a valid line, `Ok(None)` if the
-/// line is incomplete (no CRLF/LF seen within the available buffer
-/// while still within `max_trailer_line`), or `Err(...)`
-/// immediately on any syntax or security violation (including lines
-/// exceeding `max_trailer_line` even before a line ending is seen).
+/// Two-phase bounded SWAR scan and validation of one trailer line
+/// starting at the beginning of `s`:
+/// 1. Name-scan 8-byte SWAR loop locates `:` or `CR`/`LF` while
+///    validating each name word in-flight via `swar_alnum_hyphen_masked`
+///    (covering all 1..=256-byte `[A-Za-z0-9-]` names with no spills).
+/// 2. Value-scan 8-byte SWAR loop scans post-colon words for `CR`/`LF`
+///    and non-printable/control bytes.
+///
+/// Returns `Ok(consumed)` on a valid line, `Err(SecureBodyError::Incomplete)`
+/// if the line has no terminator within the available buffer while still
+/// within `max_trailer_line`, or another `Err(...)` immediately on any syntax
+/// or security violation.
 #[inline]
-fn scan_and_validate_trailer_line(buf: &[u8], pos: usize, count: usize, config: &SecureBodyConfig) -> Result<Option<usize>, SecureBodyError> {
+fn scan_and_validate_trailer_line(s: &[u8], count: usize, config: &SecureBodyConfig) -> Result<usize, SecureBodyError> {
     if count > config.max_trailers { return Err(SecureBodyError::MalformedTrailer); }
-    let len = buf.len();
-    let max_eol = pos.saturating_add(config.max_trailer_line);
-    let scan_end = if len < max_eol { len } else { max_eol };
-    let mut i = pos;
-    let mut colon_pos = usize::MAX;
-    let mut bad_ctrl: u64 = 0;
-    let mut w0: u64 = 0;
-    let mut w1: u64 = 0;
-    let mut found_eol = false;
-    let (chunks, _) = buf[pos..scan_end].as_chunks::<8>();
-    let mut chunk_idx = 0usize;
-    while chunk_idx < chunks.len() {
-        let w = u64::from_le_bytes(chunks[chunk_idx]);
-        if chunk_idx == 0 {
-            w0 = w;
-        } else if chunk_idx == 1 {
-            w1 = w;
-        }
-        let ctrl = (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
-        if ctrl != 0 {
-            let crlf = swar_byte_mask(w, SWAR_CR) | swar_byte_mask(w, SWAR_LF);
-            if crlf != 0 {
-                let eol_in_w = (crlf.trailing_zeros() >> 3) as usize;
-                if eol_in_w > 0 {
-                    let prefix_mask = (1u64 << (eol_in_w * 8)) - 1;
-                    let cm = swar_byte_mask(w, SWAR_COLON) & prefix_mask;
-                    if cm != 0 {
-                        colon_pos = (i - pos) + (cm.trailing_zeros() >> 3) as usize;
-                    }
-                    bad_ctrl |= ctrl & prefix_mask;
-                }
-                i += eol_in_w;
-                found_eol = true;
-                break;
-            }
-            bad_ctrl |= ctrl;
-        }
-        let cm = swar_byte_mask(w, SWAR_COLON);
-        if cm != 0 {
-            colon_pos = (i - pos) + (cm.trailing_zeros() >> 3) as usize;
-            i += 8;
-            chunk_idx += 1;
+    let scan_end = s.len().min(config.max_trailer_line);
+    let (chunks, _) = s[..scan_end].as_chunks::<8>();
+
+    // Phase 1: name-scan 8-byte SWAR loop. Every word where all 8 bytes are
+    // in `[A-Za-z0-9-]` is guaranteed free of ':', '\r', '\n', and '_'.
+    let mut idx = 0usize;
+    while idx < chunks.len() {
+        let w = u64::from_le_bytes(chunks[idx]);
+        if !swar_alnum_hyphen_masked(w, SWAR_HI) {
             break;
         }
-        i += 8;
-        chunk_idx += 1;
+        idx += 1;
     }
-    if !found_eol && colon_pos != usize::MAX {
-        // Tight value-only SWAR loop: CR and LF are both < 0x20 so they
-        // always trigger `ctrl != 0`, skipping explicit CR/LF masks on
-        // printable value words.
-        for chunk in &chunks[chunk_idx..] {
-            let w = u64::from_le_bytes(*chunk);
+    if idx >= chunks.len() {
+        return scan_and_validate_trailer_line_slow(s, config);
+    }
+
+    // Inspect the first non-alnum-hyphen word: on the fast path it contains ':'.
+    let w = u64::from_le_bytes(chunks[idx]);
+    let cm = word_has_mask(w, b':');
+    let crlf = word_has_mask(w, b'\r') | word_has_mask(w, b'\n');
+    if cm == 0 || (crlf != 0 && crlf.trailing_zeros() < cm.trailing_zeros()) {
+        return scan_and_validate_trailer_line_slow(s, config);
+    }
+    let col_in_w = (cm.trailing_zeros() >> 3) as usize;
+    let colon = idx * 8 + col_in_w;
+    if colon == 0 || colon > 256 {
+        return scan_and_validate_trailer_line_slow(s, config);
+    }
+    if col_in_w > 0 {
+        let name_mask = (1u64 << (col_in_w * 8)) - 1;
+        if !swar_alnum_hyphen_masked(w & name_mask, name_mask & SWAR_HI) {
+            return scan_and_validate_trailer_line_slow(s, config);
+        }
+    }
+
+    // Check value bytes in the colon word and transition to Phase 2 if EOL not yet seen.
+    let mut bad_ctrl: u64 = 0;
+    let eol = if crlf != 0 {
+        let eol_in_w = (crlf.trailing_zeros() >> 3) as usize;
+        if eol_in_w > col_in_w + 1 {
             let ctrl = (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
+            let val_mask = ((1u64 << (eol_in_w * 8)) - 1) & !((1u64 << ((col_in_w + 1) * 8)) - 1);
+            bad_ctrl = ctrl & val_mask;
+        }
+        idx * 8 + eol_in_w
+    } else {
+        if col_in_w < 7 {
+            let ctrl = (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
+            let after_col_mask = !((1u64 << ((col_in_w + 1) * 8)) - 1);
+            bad_ctrl = ctrl & after_col_mask;
+        }
+        // Phase 2: tight value-only 8-byte SWAR loop.
+        let mut off = (idx + 1) * 8;
+        let mut found = usize::MAX;
+        for chunk in &chunks[idx + 1..] {
+            let vw = u64::from_le_bytes(*chunk);
+            let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
             if ctrl != 0 {
-                let crlf = swar_byte_mask(w, SWAR_CR) | swar_byte_mask(w, SWAR_LF);
-                if crlf != 0 {
-                    let eol_in_w = (crlf.trailing_zeros() >> 3) as usize;
+                let vcrlf = word_has_mask(vw, b'\r') | word_has_mask(vw, b'\n');
+                if vcrlf != 0 {
+                    let eol_in_w = (vcrlf.trailing_zeros() >> 3) as usize;
                     if eol_in_w > 0 {
                         let prefix_mask = (1u64 << (eol_in_w * 8)) - 1;
                         bad_ctrl |= ctrl & prefix_mask;
                     }
-                    i += eol_in_w;
-                    found_eol = true;
+                    found = off + eol_in_w;
                     break;
                 }
                 bad_ctrl |= ctrl;
             }
-            i += 8;
+            off += 8;
         }
-    }
-    let mut tail_ctrl_suspect = false;
-    if !found_eol {
-        while i < scan_end {
-            let b = buf[i];
-            if b == b'\r' || b == b'\n' { break; }
-            if colon_pos == usize::MAX && b == b':' { colon_pos = i - pos; }
-            if !(0x20..=0x7E).contains(&b) { tail_ctrl_suspect = true; }
-            i += 1;
+        if found == usize::MAX {
+            let (tail_eol, tail_ctrl) = scan_value_tail_slow(s, off, scan_end);
+            if tail_ctrl {
+                bad_ctrl |= 1;
+            }
+            if tail_eol == usize::MAX {
+                if scan_end >= s.len() {
+                    return Err(SecureBodyError::Incomplete);
+                }
+                return scan_and_validate_trailer_line_slow(s, config);
+            }
+            found = tail_eol;
         }
-    }
-    if i >= len { return Ok(None); }
-    let eol = i;
-    let after = if i + 1 < len && buf[i] == b'\r' && buf[i + 1] == b'\n' {
-        i + 2
-    } else if buf[i] == b'\r' || buf[i] == b'\n' {
-        match consume_crlf(&buf[i..], config.strict_crlf) {
-            Ok(rest) => len - rest.len(),
-            Err(CrlfError::Incomplete) => return Ok(None),
-            Err(CrlfError::Invalid) => return Err(SecureBodyError::MalformedTrailer),
-        }
-    } else {
-        // Reached `pos + max_trailer_line` and byte at `i` is not CR/LF:
-        // line length is guaranteed > `max_trailer_line`.
-        return Err(SecureBodyError::MalformedTrailer);
+        found
     };
-    let line = &buf[pos..eol];
-    if colon_pos == usize::MAX || colon_pos == 0 { return Err(SecureBodyError::MalformedTrailer); }
-    let colon = colon_pos;
-    if colon > 256 { return Err(SecureBodyError::TrailerMalformedName); }
-    let name = &line[..colon];
-    let value = &line[colon + 1..];
-    if colon <= 8 {
-        let m0 = u64::MAX >> (64 - 8 * colon);
-        let nw0 = if !chunks.is_empty() { w0 & m0 } else { name_word_small(name, 0) };
-        if swar_alnum_hyphen_masked(nw0, m0 & SWAR_HI) {
-            if colon == 4 && (nw0 | TRAILER_HOST_FOLD) == TRAILER_NAME_HOST {
-                return Err(SecureBodyError::TrailerFramingHeader);
-            }
-        } else {
-            validate_trailer_name_slow(name, config)?;
-        }
-    } else if colon <= 16 {
-        let m1 = u64::MAX >> (64 - 8 * (colon - 8));
-        let nw1 = if chunks.len() >= 2 { w1 & m1 } else { name_word_small(name, 8) };
-        if swar_alnum_hyphen_masked(w0, SWAR_HI) && swar_alnum_hyphen_masked(nw1, m1 & SWAR_HI) {
-            if colon == 14
-                && (w0 | TRAILER_CL_FOLD_0) == TRAILER_NAME_CL_0
-                && (nw1 | TRAILER_CL_FOLD_1) == TRAILER_NAME_CL_1
-            {
-                return Err(SecureBodyError::TrailerFramingHeader);
-            }
-        } else {
-            validate_trailer_name_slow(name, config)?;
-        }
-    } else {
-        validate_trailer_name_slow(name, config)?;
+
+    if eol + 1 >= s.len() || s[eol] != b'\r' || s[eol + 1] != b'\n' {
+        return scan_and_validate_trailer_line_slow(s, config);
     }
-    if ((bad_ctrl & SWAR_HI) != 0 || tail_ctrl_suspect) && !value_control_free(value) {
+
+    // All bytes of `name` are already verified `[A-Za-z0-9-]` and `1..=256` bytes.
+    let name = &s[..colon];
+    let is_framing = match colon {
+        4 => {
+            let nw = u32::from_le_bytes(name.try_into().unwrap()) as u64;
+            (nw | 0x0000_0000_2020_2020) == NAME_HOST
+        }
+        14 => is_content_length_14(name),
+        17 => is_transfer_encoding_17(name),
+        _ => false,
+    };
+    if is_framing {
+        return Err(SecureBodyError::TrailerFramingHeader);
+    }
+    if bad_ctrl != 0 && !value_control_free_slow(&s[colon + 1..eol]) {
         return Err(SecureBodyError::TrailerMalformedValue);
     }
-    Ok(Some(after))
+    Ok(eol + 2)
 }
 /// Validate a raw trailer block (the End frame's trailers
 /// slice: each line keeps its own CRLF) with secure header
@@ -409,7 +421,11 @@ pub fn validate_trailers(raw: &[u8], config: &SecureBodyConfig) -> Result<(), Se
     let mut count = 0usize;
     while pos < raw.len() {
         count += 1;
-        pos = scan_and_validate_trailer_line(raw, pos, count, config)?.ok_or(SecureBodyError::MalformedTrailer)?;
+        pos += match scan_and_validate_trailer_line(&raw[pos..], count, config) {
+            Ok(consumed) => consumed,
+            Err(SecureBodyError::Incomplete) => return Err(SecureBodyError::MalformedTrailer),
+            Err(e) => return Err(e),
+        };
     }
     Ok(())
 }
@@ -446,7 +462,7 @@ fn decode_trailers_slow(buf: &[u8], mut p: usize, config: &SecureBodyConfig, tot
             };
         }
         count += 1;
-        p = scan_and_validate_trailer_line(buf, p, count, config)?.ok_or(SecureBodyError::Incomplete)?;
+        p += scan_and_validate_trailer_line(&buf[p..], count, config)?;
         if p >= 102_400 && overhead_exceeded(p as u64, total_decoded) { return Err(SecureBodyError::OverheadTooLarge); }
     }
 }
@@ -561,7 +577,7 @@ impl SecureChunkedDecoder {
 
     #[cold]
     #[inline(never)]
-    fn decode_trailers_slow<'a>(config: &SecureBodyConfig, core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<Frame<'a>, SecureBodyError> {
+    fn decode_trailers_slow<'a>(config: &SecureBodyConfig, core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<&'a [u8], SecureBodyError> {
         let mut p = tstart.saturating_add(core.trailer_cursor);
         let mut count = core.trailer_count;
         loop {
@@ -576,22 +592,23 @@ impl SecureChunkedDecoder {
                         core.trailer_count = 0;
                         core.commit_advance(buf.len() - rest.len()).map_err(SecureBodyError::from)?;
                         core.state = ChunkPullState::Done;
-                        Ok(Frame::End { trailers: &buf[tstart..p] })
+                        Ok(&buf[tstart..p])
                     }
                     Err(CrlfError::Incomplete) => Err(Self::save_trailer_incomplete(core, tstart, p, count)),
                     Err(CrlfError::Invalid) => Err(SecureBodyError::MalformedTrailer),
                 };
             }
-            match scan_and_validate_trailer_line(buf, p, count + 1, config)? {
-                Some(after) => {
+            match scan_and_validate_trailer_line(&buf[p..], count + 1, config) {
+                Ok(consumed) => {
                     count += 1;
-                    p = after;
+                    p += consumed;
                     let seen = core.read + p as u64;
                     if seen >= 102_400 && overhead_exceeded_slow(seen, core.total) {
                         return Err(SecureBodyError::OverheadTooLarge);
                     }
                 }
-                None => return Err(Self::save_trailer_incomplete(core, tstart, p, count)),
+                Err(SecureBodyError::Incomplete) => return Err(Self::save_trailer_incomplete(core, tstart, p, count)),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -602,7 +619,7 @@ impl SecureChunkedDecoder {
         match self.core.next_outcome(buf).map_err(SecureBodyError::from)? {
             PullOutcome::Data(data) => Ok(Frame::Data(data)),
             PullOutcome::EndEmpty => Ok(Frame::End { trailers: &[] }),
-            PullOutcome::Trailers(tstart) => Self::decode_trailers_slow(&self.config, &mut self.core, buf, tstart),
+            PullOutcome::Trailers(tstart) => Ok(Frame::End { trailers: Self::decode_trailers_slow(&self.config, &mut self.core, buf, tstart)? }),
         }
     }
     /// Explicit-advance pull decoding step. Returns `Step::Data`, `Step::End`,
@@ -615,8 +632,7 @@ impl SecureChunkedDecoder {
             Ok(PullOutcome::Data(data)) => Ok(Step::Data { data, consumed: self.core.advance }),
             Ok(PullOutcome::EndEmpty) => Ok(Step::End { trailers: &[], consumed: self.core.advance }),
             Ok(PullOutcome::Trailers(tstart)) => match Self::decode_trailers_slow(&self.config, &mut self.core, buf, tstart) {
-                Ok(Frame::End { trailers }) => Ok(Step::End { trailers, consumed: self.core.advance }),
-                Ok(Frame::Data(data)) => Ok(Step::Data { data, consumed: self.core.advance }),
+                Ok(trailers) => Ok(Step::End { trailers, consumed: self.core.advance }),
                 Err(SecureBodyError::Incomplete) => Ok(Step::Incomplete { consumed: self.core.advance }),
                 Err(e) => Err(e),
             },
@@ -1191,11 +1207,11 @@ mod tests {
         assert_eq!(consumed, full.len());
         assert_eq!(trailers, b"X-Sig: abc\r\nX-Check: ok\r\n");
 
-        // Incomplete with non-zero consumed after chunk-size line.
+        // Incomplete with non-zero consumed after chunk-size line, and speculative CRLF in handle_data.
         let mut d = SecureChunkedDecoder::new(SecureBodyConfig::new());
         assert_eq!(d.step(b"5\r\n").unwrap(), Step::Incomplete { consumed: 3 });
-        assert_eq!(d.step(b"hello\r\n").unwrap(), Step::Data { data: b"hello", consumed: 5 });
-        assert_eq!(d.step(b"\r\n0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 7 });
+        assert_eq!(d.step(b"hello\r\n").unwrap(), Step::Data { data: b"hello", consumed: 7 });
+        assert_eq!(d.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 });
 
         // Trailer security policy enforced automatically before Step::End.
         assert_eq!(
@@ -1404,5 +1420,70 @@ mod tests {
         ] {
             assert_eq!(validate_trailers(non_ascii, &strict).unwrap_err(), SecureBodyError::TrailerMalformedName, "{:?}", non_ascii);
         }
+
+        // 5. Long trailer names (>16B) on the SWAR fast path across eager and pull decoders,
+        //    including 21B X-Amz-Checksum-Sha256 and 17B Transfer-Encoding framing rejection.
+        let long_ok = b"5\r\nhello\r\n0\r\nX-Amz-Checksum-Sha256: 47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\r\nX-Very-Long-Custom-Trailer-Name-32: value-ok\r\n\r\n";
+        assert_eq!(eager(long_ok).unwrap(), vec![b"hello".to_vec()]);
+        for read_size in [1, 7, 17, 64, usize::MAX] {
+            let (b, n, t) = drive_secure_chunked(long_ok, strict, read_size).unwrap();
+            assert_eq!(b, b"hello", "read_size={read_size}");
+            assert_eq!(n, long_ok.len(), "read_size={read_size}");
+            assert_eq!(
+                t,
+                b"X-Amz-Checksum-Sha256: 47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\r\nX-Very-Long-Custom-Trailer-Name-32: value-ok\r\n",
+                "read_size={read_size}"
+            );
+        }
+        // 17-byte Transfer-Encoding (exact & mixed-case) rejected on both eager and pull.
+        for te_bad in [
+            b"0\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"0\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n",
+        ] {
+            assert_eq!(eager(te_bad).unwrap_err(), SecureBodyError::TrailerFramingHeader);
+            assert_eq!(pull_bytewise(te_bad, strict).unwrap_err(), SecureBodyError::TrailerFramingHeader);
+        }
+        // Truncated malformed trailer name still returns Incomplete (not TrailerMalformedName).
+        assert_eq!(eager(b"0\r\nBad;Name: val").unwrap_err(), SecureBodyError::Incomplete);
+        assert_eq!(pull_full(b"0\r\nBad;Name: val", strict).unwrap_err(), SecureBodyError::Incomplete);
+        assert_eq!(pull_full(b"0\r\nBad;Name: val\r", strict).unwrap_err(), SecureBodyError::Incomplete);
+
+        // 6. Speculative CRLF in handle_data for SecureChunkedDecoder: immediate CRLF,
+        //    split CR+LF, non-strict LF, invalid terminator, and OverheadTooLarge.
+        let mut sd = SecureChunkedDecoder::new(strict);
+        assert_eq!(sd.step(b"5\r\nhe").unwrap(), Step::Data { data: b"he", consumed: 5 });
+        assert_eq!(sd.step(b"llo\r\n0\r\n\r\n").unwrap(), Step::Data { data: b"llo", consumed: 5 });
+        assert_eq!(sd.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 });
+
+        let mut sd_lf = SecureChunkedDecoder::new(SecureBodyConfig::new().with_strict_crlf(false));
+        assert_eq!(sd_lf.step(b"5\nhe").unwrap(), Step::Data { data: b"he", consumed: 4 });
+        assert_eq!(sd_lf.step(b"llo\n0\n\n").unwrap(), Step::Data { data: b"llo", consumed: 3 });
+        assert_eq!(sd_lf.step(b"\n0\n\n").unwrap(), Step::End { trailers: &[], consumed: 4 });
+
+        let mut sd_bad = SecureChunkedDecoder::new(strict);
+        assert_eq!(sd_bad.step(b"5\r\nhe").unwrap(), Step::Data { data: b"he", consumed: 5 });
+        assert_eq!(sd_bad.step(b"lloXX").unwrap(), Step::Data { data: b"llo", consumed: 3 });
+        assert_eq!(sd_bad.step(b"XX").unwrap_err(), SecureBodyError::MissingChunkTerminator);
+
+        // OverheadTooLarge triggered specifically by the +2 speculative CRLF advance in handle_data.
+        let mut sd_ov = SecureChunkedDecoder::new(strict);
+        let mut ov_prefix = Vec::new();
+        for _ in 0..99 {
+            ov_prefix.extend_from_slice(b"1;");
+            ov_prefix.extend_from_slice(&[b'e'; 1024]);
+            ov_prefix.extend_from_slice(b"\r\nX\r\n");
+        }
+        let mut pos = 0;
+        while pos < ov_prefix.len() {
+            match sd_ov.step(&ov_prefix[pos..]).unwrap() {
+                Step::Data { consumed, .. } => pos += consumed,
+                other => panic!("unexpected step: {other:?}"),
+            }
+        }
+        let mut part1 = b"2;".to_vec();
+        part1.extend_from_slice(&[b'e'; 425]);
+        part1.extend_from_slice(b"\r\nA");
+        assert_eq!(sd_ov.step(&part1).unwrap(), Step::Data { data: b"A", consumed: 430 });
+        assert_eq!(sd_ov.step(b"B\r\n").unwrap_err(), SecureBodyError::OverheadTooLarge);
     }
 }
