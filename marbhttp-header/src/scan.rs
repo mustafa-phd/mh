@@ -1,5 +1,5 @@
 use crate::{Error, Header, Result, Status, is_header_name_token, is_header_value_token, is_method_token, is_uri_token};
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Cfg {
     pub spaces_after_name: bool,
     pub folding: bool,
@@ -7,9 +7,6 @@ pub struct Cfg {
     pub ignore: bool,
     pub multi_req: bool,
     pub multi_resp: bool,
-}
-impl Default for Cfg {
-    fn default() -> Self { Cfg { spaces_after_name: false, folding: false, space_before_first: false, ignore: false, multi_req: false, multi_resp: false } }
 }
 impl Cfg {
     pub fn is_simd(&self) -> bool { !self.spaces_after_name && !self.folding && !self.space_before_first && !self.ignore && !self.multi_req && !self.multi_resp }

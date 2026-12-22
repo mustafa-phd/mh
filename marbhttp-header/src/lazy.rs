@@ -82,9 +82,12 @@ unsafe fn blank_search_avx2(buf: &[u8], headers_start: usize, total: usize) -> O
     let cr_vec = _mm256_set1_epi8(b'\r' as i8);
     let lf_vec = _mm256_set1_epi8(b'\n' as i8);
     let ptr = buf.as_ptr();
-    let mut bp = headers_start;
-    // 64-byte (2x AVX2) main loop: zero loop-carried dependency across iterations.
-    while bp + 64 < total {
+    // Anchor at headers_start - 1 (guaranteed '\n' from request line), so
+    // every block's bit 0 holds the previous byte and bits 1..=62 (or 1..=30)
+    // have both b-1 and b+1 in-register with zero boundary carry checks.
+    let mut bp = headers_start - 1;
+    // 64-byte (2x AVX2) main loop.
+    while bp + 64 <= total {
         let d0 = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
         let d1 = unsafe { _mm256_loadu_si256(ptr.add(bp + 32) as *const __m256i) };
         let cr0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(d0, cr_vec)) as u32 as u64;
@@ -93,37 +96,24 @@ unsafe fn blank_search_avx2(buf: &[u8], headers_start: usize, total: usize) -> O
         let lf1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, lf_vec)) as u32 as u64;
         let crm = cr0 | (cr1 << 32);
         let lfm = lf0 | (lf1 << 32);
-        if bp > headers_start && unsafe { *buf.get_unchecked(bp - 1) } == b'\n' {
-            if (lfm & 1) != 0 || ((crm & 1) != 0 && ((lfm >> 1) & 1) != 0) {
-                return Some(bp);
-            }
-        }
-        // Bits 1..=62 have both b-1 and b+1 inside the 64B window; bit 63 carries to next block.
         let blank = ((lfm << 1) & (lfm | (crm & (lfm >> 1)))) & ((1u64 << 63) - 1);
         if blank != 0 {
             return Some(bp + blank.trailing_zeros() as usize);
         }
-        bp += 63;
+        bp += 62;
     }
     // 32-byte blocks + overlapping tail at total - 32.
-    while bp < total {
+    while bp + 1 < total {
         let actual_bp = if bp + 32 <= total { bp } else { total - 32 };
         let is_last = actual_bp + 32 >= total;
         let dat = unsafe { _mm256_loadu_si256(ptr.add(actual_bp) as *const __m256i) };
         let crm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, cr_vec)) as u32;
         let lfm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32;
-        if actual_bp == bp && bp > headers_start && unsafe { *buf.get_unchecked(bp - 1) } == b'\n' {
-            if (lfm & 1) != 0 || ((crm & 1) != 0 && ((lfm >> 1) & 1) != 0) {
-                return Some(bp);
-            }
-        }
         let mut blank = (lfm << 1) & (lfm | (crm & (lfm >> 1)));
         if is_last {
-            if actual_bp < bp {
-                let skip = bp - actual_bp;
-                if skip >= 32 { break; }
-                blank &= !((1u32 << skip) - 1);
-            }
+            let skip = (bp + 1) - actual_bp;
+            if skip >= 32 { break; }
+            blank &= !((1u32 << skip) - 1);
         } else {
             blank &= (1u32 << 31) - 1;
         }
@@ -131,7 +121,7 @@ unsafe fn blank_search_avx2(buf: &[u8], headers_start: usize, total: usize) -> O
             return Some(actual_bp + blank.trailing_zeros() as usize);
         }
         if is_last { break; }
-        bp += 31;
+        bp += 30;
     }
     None
 }
@@ -152,10 +142,12 @@ unsafe fn blank_search_sse42(buf: &[u8], headers_start: usize, total: usize) -> 
         let dat = unsafe { _mm_loadu_si128(ptr.add(actual_bp) as *const __m128i) };
         let crm = (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, cr_vec)) as u32) & 0xFFFF;
         let lfm = (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u32) & 0xFFFF;
-        if actual_bp == bp && bp > headers_start && unsafe { *buf.get_unchecked(bp - 1) } == b'\n' {
-            if (lfm & 1) != 0 || ((crm & 1) != 0 && ((lfm >> 1) & 1) != 0) {
-                return Some(bp);
-            }
+        if actual_bp == bp
+            && bp > headers_start
+            && unsafe { *buf.get_unchecked(bp - 1) } == b'\n'
+            && ((lfm & 1) != 0 || ((crm & 1) != 0 && ((lfm >> 1) & 1) != 0))
+        {
+            return Some(bp);
         }
         let mut blank = ((lfm << 1) & (lfm | (crm & (lfm >> 1)))) & 0xFFFF;
         if is_last {
@@ -575,6 +567,60 @@ fn get_header_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span
     }
     None
 }
+#[inline(always)]
+fn first_line_match_fast(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span> {
+    let nlen = name.len();
+    if hs + nlen >= he || unsafe { *buf.get_unchecked(hs + nlen) } != b':' {
+        return None;
+    }
+    // If name contains ':', '\r', or '\n', let the general path handle it.
+    if name.iter().any(|&b| b == b':' || b == b'\r' || b == b'\n') {
+        return None;
+    }
+    if !buf[hs..hs + nlen].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let mut vs = hs + nlen + 1;
+    while vs < he {
+        let b = unsafe { *buf.get_unchecked(vs) };
+        if b != b' ' && b != b'\t' {
+            break;
+        }
+        vs += 1;
+    }
+    let mut line_end = vs;
+    let ptr = buf.as_ptr();
+    while line_end + 8 <= he {
+        let chunk = unsafe { core::ptr::read_unaligned(ptr.add(line_end) as *const u64) }.to_le();
+        let xr = chunk ^ 0x0d0d_0d0d_0d0d_0d0du64;
+        let xn = chunk ^ 0x0a0a_0a0a_0a0a_0a0au64;
+        let hr = xr.wrapping_sub(0x0101_0101_0101_0101u64) & !xr;
+        let hn = xn.wrapping_sub(0x0101_0101_0101_0101u64) & !xn;
+        let has = (hr | hn) & 0x8080_8080_8080_8080u64;
+        if has != 0 {
+            line_end += (has.trailing_zeros() as usize) / 8;
+            break;
+        }
+        line_end += 8;
+    }
+    while line_end < he {
+        let b = unsafe { *ptr.add(line_end) };
+        if b == b'\r' || b == b'\n' {
+            break;
+        }
+        line_end += 1;
+    }
+    let mut vend = line_end;
+    while vend > vs {
+        let b = unsafe { *ptr.add(vend - 1) };
+        if b != b' ' && b != b'\t' {
+            break;
+        }
+        vend -= 1;
+    }
+    Some(Span { off: vs as u32, len: (vend - vs) as u32 })
+}
+
 /// Returns the value span of the first header named `name`
 /// (case-insensitive), or `None` when absent or malformed. `None`
 /// is never proof of absence: for security decisions use
@@ -584,6 +630,10 @@ pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
     let hs = head.headers_start as usize;
     let he = head.headers_end as usize;
     if hs >= he || he > buf.len() { return None; }
+    // Fast path for first header (e.g. Host: ...), skipping SIMD setup.
+    if let Some(v) = first_line_match_fast(buf, hs, he, name) {
+        return Some(v);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::simd::runtime::has_avx512() && buf.len() - hs >= 64 {
@@ -812,7 +862,17 @@ mod lazy_tests {
         // would be circular.
         let total = buf.len();
         let mut pos = 0usize;
-        loop { if pos >= total { return Err(Error::Incomplete); } if buf[pos] == b'\r' { if pos + 1 >= total { return Err(Error::Incomplete); } if buf[pos + 1] != b'\n' { return Err(Error::Invalid); } pos += 2; continue; } if buf[pos] == b'\n' { pos += 1; continue; } break; }
+        loop {
+            if pos >= total { return Err(Error::Incomplete); }
+            if buf[pos] == b'\r' {
+                if pos + 1 >= total { return Err(Error::Incomplete); }
+                if buf[pos + 1] != b'\n' { return Err(Error::Invalid); }
+                pos += 2;
+                continue;
+            }
+            if buf[pos] == b'\n' { pos += 1; continue; }
+            break;
+        }
         let mstart = pos;
         while pos < total && buf[pos] != b' ' { if !crate::TOKEN_MAP[buf[pos] as usize] { return Err(Error::Invalid); } pos += 1; }
         if pos >= total { return Err(Error::Incomplete); }
@@ -828,7 +888,15 @@ mod lazy_tests {
         if v != u64::from_le_bytes(*b"HTTP/1.0") && v != u64::from_le_bytes(*b"HTTP/1.1") { return Err(Error::Invalid); }
         pos += 8;
         if pos >= total { return Err(Error::Incomplete); }
-        if buf[pos] == b'\r' { if pos + 1 >= total { return Err(Error::Incomplete); } if buf[pos + 1] != b'\n' { return Err(Error::Invalid); } pos += 2; } else if buf[pos] == b'\n' { pos += 1; } else { return Err(Error::Invalid); }
+        if buf[pos] == b'\r' {
+            if pos + 1 >= total { return Err(Error::Incomplete); }
+            if buf[pos + 1] != b'\n' { return Err(Error::Invalid); }
+            pos += 2;
+        } else if buf[pos] == b'\n' {
+            pos += 1;
+        } else {
+            return Err(Error::Invalid);
+        }
         let hs = pos;
         let mut j = hs;
         while j < total {

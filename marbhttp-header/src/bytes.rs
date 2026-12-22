@@ -16,6 +16,9 @@ impl<'a> Bytes<'a> {
     }
     #[inline]
     pub fn pos(&self) -> usize { self.cursor as usize - self.start as usize }
+    /// # Safety
+    ///
+    /// The cursor must point within the original slice bounds.
     #[inline]
     pub unsafe fn peek_ahead(&self, n: usize) -> Option<u8> {
         // SAFETY: check distance before add; adding first could wrap.
@@ -25,8 +28,14 @@ impl<'a> Bytes<'a> {
     }
     #[inline]
     pub fn peek_n<const N: usize>(&self) -> Option<[u8; N]> { self.as_ref().get(..N)?.try_into().ok() }
+    /// # Safety
+    ///
+    /// At least 1 byte must remain in the buffer.
     #[inline]
     pub unsafe fn bump(&mut self) { unsafe { self.advance(1) } }
+    /// # Safety
+    ///
+    /// `n` must be less than or equal to `self.len()`.
     #[inline]
     pub unsafe fn advance(&mut self, n: usize) {
         // SAFETY: assert, not debug_assert; a caller bug must panic.
@@ -43,6 +52,9 @@ impl<'a> Bytes<'a> {
         self.commit();
         slice
     }
+    /// # Safety
+    ///
+    /// `skip` must not exceed the number of uncommitted bytes (`self.pos()`).
     #[inline]
     pub unsafe fn slice_skip(&mut self, skip: usize) -> &'a [u8] {
         // SAFETY: panic on a skip past start.
@@ -53,6 +65,9 @@ impl<'a> Bytes<'a> {
     }
     #[inline]
     pub fn commit(&mut self) { self.start = self.cursor; }
+    /// # Safety
+    ///
+    /// `n` must be less than or equal to `self.len()`.
     #[inline]
     pub unsafe fn advance_and_commit(&mut self, n: usize) { unsafe { self.advance(n) }; self.commit(); }
     #[inline]
@@ -61,6 +76,9 @@ impl<'a> Bytes<'a> {
     pub fn start(&self) -> *const u8 { self.start }
     #[inline]
     pub fn end(&self) -> *const u8 { self.end }
+    /// # Safety
+    ///
+    /// `ptr` must point within `[self.start(), self.end()]`.
     #[inline]
     pub unsafe fn set_cursor(&mut self, ptr: *const u8) {
         assert!(ptr >= self.start && ptr <= self.end);

@@ -1,20 +1,27 @@
 //! AVX2 tier: 32-byte blocks, signed compares with an
-//! XOR-0x80 bias for unsigned < 32. Request line is scalar.
+//! XOR-0x80 bias for unsigned < 32. Request/response start lines are scalar/SWAR.
 #![allow(missing_docs)]
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
-use crate::span::{Span, Header, RequestN, Error, ParseCursor};
+use crate::span::{Span, Header, RequestN, ResponseN, Error};
 use crate::simd::MAX_TOTAL;
-use crate::simd::swar::swar_parse_headers;
+use crate::simd::swar::swar_parse_headers_into;
 use marbhttp_header_secure::FramingState;
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn parse_request_avx2<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { unsafe { parse_request_avx2_accum(buf, out, None) } }
+pub(crate) unsafe fn parse_request_avx2<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
+    unsafe { parse_request_avx2_accum(buf, out, None) }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn parse_request_avx2_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { unsafe { parse_request_avx2_accum(buf, out, Some(accum)) } }
+pub(crate) unsafe fn parse_request_avx2_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    unsafe { parse_request_avx2_accum(buf, out, Some(accum)) }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn parse_request_avx2_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
@@ -22,12 +29,47 @@ unsafe fn parse_request_avx2_accum<const N: usize>(buf: &[u8], out: &mut Request
     crate::span::reset_request(out);
     if total > MAX_TOTAL { return Err(Error::Invalid); }
     let (method_span, path_span, version_val, pos) = crate::span::parse_request_line(buf, 0)?;
-    if total < 32 { return swar_parse_headers(buf, pos, method_span, path_span, version_val, out, &mut ParseCursor::default(), 0, false, accum); }
-    unsafe { avx2_parse_headers(buf, pos, method_span, path_span, version_val, out, accum) }
+    let (end, count) = if total < 32 {
+        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?
+    } else {
+        unsafe { avx2_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)? }
+    };
+    out.method = method_span;
+    out.path = path_span;
+    out.version = version_val;
+    out.count = count;
+    Ok(end)
 }
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn avx2_parse_headers<const N: usize>(buf: &[u8], mut pos: usize, method_span: Span, path_span: Span, version_val: u8, out: &mut RequestN<N>, mut accum: Option<&mut FramingState>) -> Result<usize, Error> {
+pub(crate) unsafe fn parse_response_avx2<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+    let total = buf.len();
+    crate::span::reset_response(out);
+    if total > MAX_TOTAL { return Err(Error::Invalid); }
+    let (version_val, code, reason_span, pos) = crate::span::parse_response_line(buf, 0)?;
+    let (end, count) = if total < 32 {
+        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)?
+    } else {
+        unsafe { avx2_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)? }
+    };
+    out.version = version_val;
+    out.code = code;
+    out.reason = reason_span;
+    out.count = count;
+    Ok(end)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn avx2_parse_headers_into(
+    buf: &[u8],
+    mut pos: usize,
+    version_val: u8,
+    hptr: *mut Header,
+    hcap: usize,
+    mut accum: Option<&mut FramingState>,
+) -> Result<(usize, usize), Error> {
     let total = buf.len();
     let mut count = 0usize;
     let colon_vec = _mm256_set1_epi8(b':' as i8);
@@ -95,5 +137,5 @@ pub(crate) unsafe fn avx2_parse_headers<const N: usize>(buf: &[u8], mut pos: usi
             }
         }};
     }
-    tier_loop!(buf, out, pos, total, count, method_span, path_span, version_val, block_ptr, block_end, colon_mask, bad_name_mask, bad_val_mask, u32, accum)
+    tier_loop!(buf, hptr, hcap, pos, total, count, version_val, block_ptr, block_end, colon_mask, bad_name_mask, bad_val_mask, u32, accum)
 }

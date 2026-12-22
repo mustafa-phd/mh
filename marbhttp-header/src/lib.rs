@@ -59,7 +59,7 @@ pub(crate) static TOKEN_MAP: [bool; 256] = make_token_map();
 pub(crate) static URI_MAP: [bool; 256] = make_uri_map();
 pub(crate) static HEADER_VALUE_MAP: [bool; 256] = make_value_map();
 #[inline]
-fn is_method_token(b: u8) -> bool { if b >= b'A' && b <= b'Z' { true } else { TOKEN_MAP[b as usize] } }
+fn is_method_token(b: u8) -> bool { if b.is_ascii_uppercase() { true } else { TOKEN_MAP[b as usize] } }
 #[inline]
 fn is_header_name_token(b: u8) -> bool { TOKEN_MAP[b as usize] }
 #[inline]
@@ -101,16 +101,14 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.description_str()) }
 }
-#[cfg(feature = "std")]
-impl std::error::Error for Error {
-    fn description(&self) -> &str { self.description_str() }
-}
+impl core::error::Error for Error {}
 /// An error in parsing a chunk size.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct InvalidChunkSize;
 impl fmt::Display for InvalidChunkSize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("invalid chunk size") }
 }
+impl core::error::Error for InvalidChunkSize {}
 /// A Result of any parsing action.
 pub type Result<T> = result::Result<Status<T>, Error>;
 /// The result of a successful parse pass.
@@ -359,53 +357,100 @@ pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Re
         Err(e) => Err(e),
     }
 }
+const fn make_hex_lut() -> [u8; 256] {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = match i as u8 {
+            b'0'..=b'9' => (i as u8) - b'0',
+            b'a'..=b'f' => (i as u8) - b'a' + 10,
+            b'A'..=b'F' => (i as u8) - b'A' + 10,
+            _ => 0xFF,
+        };
+        i += 1;
+    }
+    lut
+}
+static HEX_LUT: [u8; 256] = make_hex_lut();
+
 /// Parse a buffer of bytes as a chunk size. The size is
 /// 1-16 hex digits: an empty size line is an error, not a
 /// zero chunk. Extension bytes after ';' are TAB and
 /// printable bytes only; control bytes (including a bare
 /// LF and NUL) are an error.
 pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
-    const RADIX: u64 = 16;
+    let len = buf.len();
     let mut pos = 0usize;
     let mut size: u64 = 0;
-    let mut in_chunk_size = true;
-    let mut in_ext = false;
     let mut count = 0usize;
-    loop {
-        if pos >= buf.len() { return Ok(Status::Partial); }
-        let b = buf[pos];
+
+    // Fast hex-digit loop using 256-byte LUT.
+    while pos < len {
+        let d = HEX_LUT[buf[pos] as usize];
+        if d == 0xFF {
+            break;
+        }
+        if count > 15 {
+            return Err(InvalidChunkSize);
+        }
+        count += 1;
+        size = (size << 4) | (d as u64);
         pos += 1;
-        match b {
-            b'0'..=b'9' if in_chunk_size => {
-                if count > 15 { return Err(InvalidChunkSize); }
-                count += 1;
-                size *= RADIX;
-                size += (b - b'0') as u64;
-            }
-            b'a'..=b'f' | b'A'..=b'F' if in_chunk_size => {
-                if count > 15 { return Err(InvalidChunkSize); }
-                count += 1;
-                size *= RADIX;
-                size += ((b | 0x20) + 10 - b'a') as u64;
-            }
-            b'\r' => {
-                if count == 0 { return Err(InvalidChunkSize); }
-                if pos >= buf.len() { return Ok(Status::Partial); }
-                if buf[pos] != b'\n' { return Err(InvalidChunkSize); }
-                pos += 1;
+    }
+    if pos >= len {
+        return Ok(Status::Partial);
+    }
+    if count == 0 {
+        return Err(InvalidChunkSize);
+    }
+
+    // Straight-line fast path for the common `size\r\n` form.
+    if buf[pos] == b'\r' {
+        if pos + 1 >= len {
+            return Ok(Status::Partial);
+        }
+        if buf[pos + 1] != b'\n' {
+            return Err(InvalidChunkSize);
+        }
+        return Ok(Status::Complete((pos + 2, size)));
+    }
+
+    // Optional whitespace before `;` or `\r\n`.
+    while pos < len && (buf[pos] == b' ' || buf[pos] == b'\t') {
+        pos += 1;
+    }
+    if pos >= len {
+        return Ok(Status::Partial);
+    }
+
+    // Optional chunk extension `;...`.
+    if buf[pos] == b';' {
+        pos += 1;
+        while pos < len {
+            let b = buf[pos];
+            if b == b'\r' {
                 break;
             }
-            b';' if !in_ext => {
-                in_ext = true;
-                in_chunk_size = false;
+            if (b != b'\t' && b < 0x20) || b == 0x7f {
+                return Err(InvalidChunkSize);
             }
-            b'\t' | b' ' if !in_ext && !in_chunk_size => {}
-            b'\t' | b' ' if in_chunk_size => in_chunk_size = false,
-            b if in_ext && (b == 9 || b > 31) && b != 127 => {}
-            _ => return Err(InvalidChunkSize),
+            pos += 1;
+        }
+        if pos >= len {
+            return Ok(Status::Partial);
         }
     }
-    Ok(Status::Complete((pos, size)))
+
+    if buf[pos] != b'\r' {
+        return Err(InvalidChunkSize);
+    }
+    if pos + 1 >= len {
+        return Ok(Status::Partial);
+    }
+    if buf[pos + 1] != b'\n' {
+        return Err(InvalidChunkSize);
+    }
+    Ok(Status::Complete((pos + 2, size)))
 }
 /// Internal benchmark helpers, not fit for public consumption.
 #[doc(hidden)]
@@ -443,22 +488,16 @@ pub fn parse_version(bytes: &mut bytes::Bytes) -> Result<u8> {
 #[doc(hidden)]
 pub fn parse_method<'a>(bytes: &mut bytes::Bytes<'a>) -> Result<&'a str> {
     let rem = bytes.as_ref();
-    if rem.len() >= 4 && &rem[..4] == b"GET " {
-        unsafe { bytes.advance(4); }
+    if let Some((_mlen, mws)) = crate::span::line::match_known_method(rem, 0) {
+        unsafe { bytes.advance(mws); }
         let head = unsafe { bytes.slice_skip(1) };
         return Ok(Status::Complete(unsafe { core::str::from_utf8_unchecked(head) }));
     }
-    if rem.len() >= 5 && &rem[..5] == b"POST " {
-        unsafe { bytes.advance(5); }
-        let head = unsafe { bytes.slice_skip(1) };
-        return Ok(Status::Complete(unsafe { core::str::from_utf8_unchecked(head) }));
-    }
-    let slice = bytes.as_ref();
-    if slice.is_empty() { return Ok(Status::Partial); }
-    if !is_method_token(slice[0]) { return Err(Error::Token); }
+    if rem.is_empty() { return Ok(Status::Partial); }
+    if !is_method_token(rem[0]) { return Err(Error::Token); }
     let mut p = 1usize;
-    while p < slice.len() {
-        let b = slice[p];
+    while p < rem.len() {
+        let b = rem[p];
         if b == b' ' {
             unsafe { bytes.advance(p + 1); }
             let head = unsafe { bytes.slice_skip(1) };
