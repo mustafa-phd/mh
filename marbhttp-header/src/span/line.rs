@@ -29,15 +29,10 @@ pub(crate) fn count_leading_empty_lines(buf: &[u8], limit: usize) -> usize {
     n
 }
 
-// Fast known-method dispatch using u32/u64 word comparisons.
-// Returns Some((method_len, advance_including_space)) if a known
-// HTTP method followed by SP starts at `buf[pos..]`.
-// Known methods are a subset of token methods, so a match here
-// gives the exact verdict of the token scan; any custom method,
-// bad byte, or truncation falls through to the token scan.
+// Fast known-method dispatch using a pre-loaded 4-byte word `w4`
+// (for non-`GET ` methods). Caller guarantees `buf.len() - pos >= 4`.
 #[inline(always)]
-pub(crate) fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
-    const GET_SP: u32 = u32::from_le_bytes(*b"GET ");
+fn match_known_method_from_w4(buf: &[u8], pos: usize, w4: u32) -> Option<(usize, usize)> {
     const PUT_SP: u32 = u32::from_le_bytes(*b"PUT ");
     const POST4: u32 = u32::from_le_bytes(*b"POST");
     const HEAD4: u32 = u32::from_le_bytes(*b"HEAD");
@@ -60,14 +55,6 @@ pub(crate) fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize
     const MASK7: u64 = 0x00FF_FFFF_FFFF_FFFF;
 
     let rem = buf.len() - pos;
-    if rem < 4 {
-        return None;
-    }
-    // SAFETY: rem >= 4, so pos..pos+4 is in bounds.
-    let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
-    if w4 == GET_SP {
-        return Some((3, 4));
-    }
     if rem >= 8 {
         // SAFETY: rem >= 8, so pos..pos+8 is in bounds.
         let w8 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
@@ -93,22 +80,24 @@ pub(crate) fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize
     }
 }
 
-// One method helper for scalar, tight and NEON: a token scan,
-// identical on every path. The method is 1+ tchar bytes ended
-// by exactly one space (token rule). No whitelist
-// here; the known-method whitelist lives in secure mode only.
-// Truncation (all token bytes, no space yet) is Incomplete; a
-// non-token byte before the space, or an empty method, is
-// Invalid.
 #[inline(always)]
-pub(crate) fn method_token_len(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
+pub(crate) fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    const GET_SP: u32 = u32::from_le_bytes(*b"GET ");
+    let rem = buf.len() - pos;
+    if rem < 4 {
+        return None;
+    }
+    // SAFETY: rem >= 4, so pos..pos+4 is in bounds.
+    let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
+    if w4 == GET_SP {
+        return Some((3, 4));
+    }
+    match_known_method_from_w4(buf, pos, w4)
+}
+
+#[inline(always)]
+fn method_token_len_slow(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
     let total = buf.len();
-    if pos >= total {
-        return Err(Error::Incomplete);
-    }
-    if let Some(m) = match_known_method(buf, pos) {
-        return Ok(m);
-    }
     let mut end = pos;
     while end < total {
         let b = buf[end];
@@ -127,6 +116,25 @@ pub(crate) fn method_token_len(buf: &[u8], pos: usize) -> Result<(usize, usize),
         return Err(Error::Invalid);
     }
     Ok((end - pos, end - pos + 1))
+}
+
+// One method helper for scalar, tight and NEON: a token scan,
+// identical on every path. The method is 1+ tchar bytes ended
+// by exactly one space (token rule). No whitelist
+// here; the known-method whitelist lives in secure mode only.
+// Truncation (all token bytes, no space yet) is Incomplete; a
+// non-token byte before the space, or an empty method, is
+// Invalid.
+#[inline(always)]
+pub(crate) fn method_token_len(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
+    let total = buf.len();
+    if pos >= total {
+        return Err(Error::Incomplete);
+    }
+    if let Some(m) = match_known_method(buf, pos) {
+        return Ok(m);
+    }
+    method_token_len_slow(buf, pos)
 }
 
 #[inline(always)]
@@ -200,6 +208,14 @@ pub(crate) fn request_line_prefix(buf: &[u8], pos: usize) -> Result<(Span, usize
         let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
         if w4 == GET_SP {
             return Ok((Span { off: pos as u32, len: 3 }, pos + 4));
+        }
+        let b0 = w4 as u8;
+        if b0 != b'\r' && b0 != b'\n' {
+            if let Some((mlen, mws)) = match_known_method_from_w4(buf, pos, w4) {
+                return Ok((Span { off: pos as u32, len: mlen as u32 }, pos + mws));
+            }
+            let (mlen, mws) = method_token_len_slow(buf, pos)?;
+            return Ok((Span { off: pos as u32, len: mlen as u32 }, pos + mws));
         }
     }
     let pos = skip_leading_empty_lines(buf, pos)?;
@@ -391,59 +407,86 @@ pub(crate) fn path_scan(buf: &[u8], mut pos: usize) -> PathScan {
 /// Returns `(version, status_code, reason_span, next_pos)`.
 #[inline(always)]
 pub(crate) fn parse_response_line(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize), Error> {
-    const H11: u64 = u64::from_le_bytes(*b"HTTP/1.1");
+    const H11_200_OK_CR: u128 = u128::from_le_bytes(*b"HTTP/1.1 200 OK\r");
     const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
 
-    let mut pos = skip_leading_empty_lines(buf, pos)?;
     let total = buf.len();
-    if total - pos < 8 {
-        let avail = &buf[pos..];
-        if avail != &b"HTTP/1."[..avail.len()] {
+    if total.saturating_sub(pos) >= 17 {
+        // SAFETY: pos..pos+17 is in bounds.
+        let p = unsafe { buf.as_ptr().add(pos) };
+        let w16 = unsafe { core::ptr::read_unaligned(p as *const u128) }.to_le();
+        if w16 == H11_200_OK_CR && unsafe { *p.add(16) } == b'\n' {
+            return Ok((1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17));
+        }
+    }
+
+    let mut pos = skip_leading_empty_lines(buf, pos)?;
+    let (version, code, b) = if total - pos >= 13 {
+        // SAFETY: pos..pos+13 is in bounds.
+        let p = unsafe { buf.as_ptr().add(pos) };
+        let v = unsafe { core::ptr::read_unaligned(p as *const u64) }.to_le();
+        if (v ^ H10) & !(1u64 << 56) != 0 {
             return Err(Error::Invalid);
         }
-        return Err(Error::Incomplete);
-    }
-    // SAFETY: total - pos >= 8.
-    let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
-    let version = if v == H11 {
-        1
-    } else if v == H10 {
-        0
-    } else {
-        return Err(Error::Invalid);
-    };
-    pos += 8;
-    if pos >= total {
-        return Err(Error::Incomplete);
-    }
-    if buf[pos] != b' ' {
-        return Err(Error::Invalid);
-    }
-    pos += 1;
-
-    // Unrolled 3-digit status code arithmetic.
-    let code = if total - pos >= 3 {
-        let d0 = buf[pos].wrapping_sub(b'0');
-        let d1 = buf[pos + 1].wrapping_sub(b'0');
-        let d2 = buf[pos + 2].wrapping_sub(b'0');
+        let version = ((v >> 56) & 1) as u8;
+        if unsafe { *p.add(8) } != b' ' {
+            return Err(Error::Invalid);
+        }
+        let d0 = unsafe { *p.add(9) }.wrapping_sub(b'0');
+        let d1 = unsafe { *p.add(10) }.wrapping_sub(b'0');
+        let d2 = unsafe { *p.add(11) }.wrapping_sub(b'0');
         if (d0 > 9) | (d1 > 9) | (d2 > 9) {
             return Err(Error::Invalid);
         }
-        pos += 3;
-        (d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16)
+        let code = (d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16);
+        let b = unsafe { *p.add(12) };
+        pos += 12;
+        (version, code, b)
     } else {
-        for &b in &buf[pos..] {
-            if !b.is_ascii_digit() {
+        if total - pos < 8 {
+            let avail = &buf[pos..];
+            if avail != &b"HTTP/1."[..avail.len()] {
                 return Err(Error::Invalid);
             }
+            return Err(Error::Incomplete);
         }
-        return Err(Error::Incomplete);
+        // SAFETY: total - pos >= 8.
+        let v = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u64) }.to_le();
+        if (v ^ H10) & !(1u64 << 56) != 0 {
+            return Err(Error::Invalid);
+        }
+        let version = ((v >> 56) & 1) as u8;
+        pos += 8;
+        if pos >= total {
+            return Err(Error::Incomplete);
+        }
+        if buf[pos] != b' ' {
+            return Err(Error::Invalid);
+        }
+        pos += 1;
+        let code = if total - pos >= 3 {
+            let d0 = buf[pos].wrapping_sub(b'0');
+            let d1 = buf[pos + 1].wrapping_sub(b'0');
+            let d2 = buf[pos + 2].wrapping_sub(b'0');
+            if (d0 > 9) | (d1 > 9) | (d2 > 9) {
+                return Err(Error::Invalid);
+            }
+            pos += 3;
+            (d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16)
+        } else {
+            for &byte in &buf[pos..] {
+                if !byte.is_ascii_digit() {
+                    return Err(Error::Invalid);
+                }
+            }
+            return Err(Error::Incomplete);
+        };
+        if pos >= total {
+            return Err(Error::Incomplete);
+        }
+        (version, code, buf[pos])
     };
 
-    if pos >= total {
-        return Err(Error::Incomplete);
-    }
-    let b = buf[pos];
     if b == b' ' {
         pos += 1;
         let reason_start = pos;

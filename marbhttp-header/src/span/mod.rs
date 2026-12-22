@@ -41,8 +41,11 @@ pub(crate) const MAX_HEADERS: usize = 48;
 /// The output of `parse_request`: spans into the original buffer,
 /// never owned copies. `N` is the header capacity; `Request`
 /// is `RequestN<48>`.
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct RequestN<const N: usize> {
+    /// Number of parsed headers.
+    pub count: usize,
     /// Method span (any token; the known-method whitelist lives in Secure only).
     pub method: Span,
     /// Request-target span.
@@ -51,8 +54,6 @@ pub struct RequestN<const N: usize> {
     pub version: u8,
     /// Parsed headers; only the first `count` entries are valid.
     pub headers: [Header; N],
-    /// Number of parsed headers.
-    pub count: usize,
 }
 /// The default request: capacity 48 headers. Larger
 /// capacities use `RequestN<N>`.
@@ -87,18 +88,19 @@ impl<const N: usize> RequestN<N> {
 /// The output of `parse_response`: spans into the original buffer,
 /// never owned copies. `N` is the header capacity; `Response`
 /// is `ResponseN<48>`.
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct ResponseN<const N: usize> {
-    /// 0 for HTTP/1.0, 1 for HTTP/1.1.
-    pub version: u8,
-    /// 3-digit HTTP status code (e.g. 200, 404).
-    pub code: u16,
-    /// Reason-phrase span (may be empty).
-    pub reason: Span,
-    /// Parsed headers; only the first `count` entries are valid.
-    pub headers: [Header; N],
     /// Number of parsed headers.
     pub count: usize,
+    /// Reason-phrase span (may be empty).
+    pub reason: Span,
+    /// 3-digit HTTP status code (e.g. 200, 404).
+    pub code: u16,
+    /// 0 for HTTP/1.0, 1 for HTTP/1.1.
+    pub version: u8,
+    /// Parsed headers; only the first `count` entries are valid.
+    pub headers: [Header; N],
 }
 /// The default response: capacity 48 headers. Larger
 /// capacities use `ResponseN<N>`.
@@ -272,13 +274,16 @@ pub(crate) fn parse_response_internal<const N: usize>(buf: &[u8], out: &mut Resp
     }
 }
 
-pub(crate) fn scalar_parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { scalar_parse_request_accum(buf, out, None) }
-pub(crate) fn scalar_parse_request_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { scalar_parse_request_accum(buf, out, Some(accum)) }
+#[allow(dead_code)]
+pub(crate) fn scalar_parse_request<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> { scalar_parse_request_accum::<N, false>(buf, out, None) }
+#[allow(dead_code)]
+pub(crate) fn scalar_parse_request_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> { scalar_parse_request_accum::<N, true>(buf, out, Some(accum)) }
+#[allow(dead_code)]
 #[inline(always)]
-fn scalar_parse_request_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+fn scalar_parse_request_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let r = (|| {
         let (method_span, path_span, version_val, pos) = parse_request_line(buf, 0)?;
-        let (end, count) = crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?;
+        let (end, count) = crate::simd::swar::swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)?;
         out.method = method_span;
         out.path = path_span;
         out.version = version_val;
@@ -288,10 +293,11 @@ fn scalar_parse_request_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>,
     if r.is_err() { reset_request(out); }
     r
 }
+#[allow(dead_code)]
 pub(crate) fn scalar_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     let r = (|| {
         let (version_val, code, reason_span, pos) = parse_response_line(buf, 0)?;
-        let (end, count) = crate::simd::swar::swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)?;
+        let (end, count) = crate::simd::swar::swar_parse_headers_into_const::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)?;
         out.version = version_val;
         out.code = code;
         out.reason = reason_span;
@@ -1908,5 +1914,173 @@ mod span_response_tests {
         big_then_bad_syntax.extend(core::iter::repeat_n(b'v', 200));
         big_then_bad_syntax.extend_from_slice(b"\r\nBad Name: x\r\n\r\n");
         assert_parity_err(&big_then_bad_syntax, &cfg_val, SecureError::Parse(ParseError::Invalid), "syntax error beats TooLarge");
+    }
+
+    #[test]
+    fn request_and_response_metadata_packed_in_cache_line_0() {
+        let req_headers_off = core::mem::offset_of!(Request, headers);
+        assert!(core::mem::offset_of!(Request, count) < 64);
+        assert!(core::mem::offset_of!(Request, method) < 64);
+        assert!(core::mem::offset_of!(Request, path) < 64);
+        assert!(core::mem::offset_of!(Request, version) < 64);
+        assert!(core::mem::offset_of!(Request, count) < req_headers_off);
+        assert!(core::mem::offset_of!(Request, method) < req_headers_off);
+        assert!(core::mem::offset_of!(Request, path) < req_headers_off);
+        assert!(core::mem::offset_of!(Request, version) < req_headers_off);
+
+        let resp_headers_off = core::mem::offset_of!(Response, headers);
+        assert!(core::mem::offset_of!(Response, count) < 64);
+        assert!(core::mem::offset_of!(Response, reason) < 64);
+        assert!(core::mem::offset_of!(Response, code) < 64);
+        assert!(core::mem::offset_of!(Response, version) < 64);
+        assert!(core::mem::offset_of!(Response, count) < resp_headers_off);
+        assert!(core::mem::offset_of!(Response, reason) < resp_headers_off);
+        assert!(core::mem::offset_of!(Response, code) < resp_headers_off);
+        assert!(core::mem::offset_of!(Response, version) < resp_headers_off);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(core::mem::size_of::<Request>(), 800);
+            assert_eq!(core::mem::size_of::<Response>(), 792);
+            assert_eq!(req_headers_off, 28);
+            assert_eq!(resp_headers_off, 20);
+        }
+
+        // Zero-capacity RequestN<0> and ResponseN<0> remain valid.
+        let r0 = RequestN::<0>::default();
+        let p0 = ResponseN::<0>::default();
+        assert_eq!(r0.count, 0);
+        assert_eq!(p0.count, 0);
+    }
+
+    #[test]
+    fn cross_tier_parity_short_medium_long_and_start_lines() {
+        let mut long_val_req = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nX-Long: ".to_vec();
+        long_val_req.extend(core::iter::repeat_n(b'x', 192));
+        long_val_req.extend_from_slice(b"\r\nX-Next-Header-Name: val\twith\ttab\r\n\r\n");
+
+        let mut medium_multi = b"PUT /items/42 HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
+        for i in 0..8 {
+            medium_multi.extend_from_slice(format!("X-Header-{i:02}: value-{i:02}-abcdefghijkl\r\n").as_bytes());
+        }
+        medium_multi.extend_from_slice(b"\r\n");
+
+        let mut bad_long_val = b"DELETE /x HTTP/1.1\r\nHost: a\r\nX-Big: ".to_vec();
+        bad_long_val.extend(core::iter::repeat_n(b'a', 80));
+        bad_long_val.push(0x7f);
+        bad_long_val.extend_from_slice(b"tail\r\n\r\n");
+
+        let req_cases: Vec<&[u8]> = vec![
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"POST /a HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"PATCH /p HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n",
+            b"CUSTOM /z HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"\r\nPOST /lead HTTP/1.1\r\nHost: x\r\n\r\n",
+            &medium_multi,
+            &long_val_req,
+            &bad_long_val,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Trunc: abcdefghijklmnopqrstuvwxyz",
+        ];
+
+        for buf in req_cases {
+            let mut s = Request::default();
+            let sr = scalar_parse_request(buf, &mut s);
+            let mut d = Request::default();
+            let dr = parse_request(buf, &mut d);
+            assert_eq!(dr, sr, "dispatch vs swar req on len={}", buf.len());
+            if sr.is_ok() {
+                assert_eq!(d.method, s.method);
+                assert_eq!(d.path, s.path);
+                assert_eq!(d.version, s.version);
+                assert_eq!(d.count, s.count);
+                assert_eq!(d.headers_slice(), s.headers_slice());
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if has_sse42() {
+                    let mut o = Request::default();
+                    let r = unsafe { crate::simd::sse42::parse_request_sse42(buf, &mut o) };
+                    assert_eq!(r, sr, "sse42 vs swar req on len={}", buf.len());
+                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
+                }
+                if has_avx2() {
+                    let mut o = Request::default();
+                    let r = unsafe { crate::simd::avx2::parse_request_avx2(buf, &mut o) };
+                    assert_eq!(r, sr, "avx2 vs swar req on len={}", buf.len());
+                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512() {
+                let mut o = Request::default();
+                let r = if buf.len() >= 32 && buf.len() < 64 {
+                    unsafe { crate::simd::avx512::parse_request_tight_small(buf, &mut o) }
+                } else {
+                    unsafe { crate::simd::avx512::parse_request_tight(buf, &mut o) }
+                };
+                assert_eq!(r, sr, "avx512 vs swar req on len={}", buf.len());
+                if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
+            }
+        }
+
+        let mut long_resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Data: ".to_vec();
+        long_resp.extend(core::iter::repeat_n(b'z', 200));
+        long_resp.extend_from_slice(b"\r\n\r\n");
+
+        let resp_cases: Vec<&[u8]> = vec![
+            b"HTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\n",
+            b"HTTP/1.0 204\r\n\r\n",
+            b"HTTP/1.1 200\nContent-Length: 0\n\n",
+            b"HTTP/1.1 20",
+            b"HTTP/1.1 20X",
+            b"HTTP/1.1X",
+            b"HTTP/1.",
+            &long_resp,
+        ];
+
+        for buf in resp_cases {
+            let mut s = Response::default();
+            let sr = scalar_parse_response(buf, &mut s);
+            let mut d = Response::default();
+            let dr = parse_response(buf, &mut d);
+            assert_eq!(dr, sr, "dispatch vs swar resp on {:?}", buf);
+            if sr.is_ok() {
+                assert_eq!(d.version, s.version);
+                assert_eq!(d.code, s.code);
+                assert_eq!(d.reason, s.reason);
+                assert_eq!(d.count, s.count);
+                assert_eq!(d.headers_slice(), s.headers_slice());
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if has_sse42() {
+                    let mut o = Response::default();
+                    let r = unsafe { crate::simd::sse42::parse_response_sse42(buf, &mut o) };
+                    assert_eq!(r, sr, "sse42 vs swar resp on {:?}", buf);
+                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
+                }
+                if has_avx2() {
+                    let mut o = Response::default();
+                    let r = unsafe { crate::simd::avx2::parse_response_avx2(buf, &mut o) };
+                    assert_eq!(r, sr, "avx2 vs swar resp on {:?}", buf);
+                    if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512() {
+                let mut o = Response::default();
+                let r = if buf.len() >= 32 && buf.len() < 64 {
+                    unsafe { crate::simd::avx512::parse_response_tight_small(buf, &mut o) }
+                } else {
+                    unsafe { crate::simd::avx512::parse_response_tight(buf, &mut o) }
+                };
+                assert_eq!(r, sr, "avx512 vs swar resp on {:?}", buf);
+                if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
+            }
+        }
     }
 }

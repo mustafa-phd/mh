@@ -1,12 +1,12 @@
 //! AVX512 tier: 64-byte blocks, direct mask compares.
 //! Request line also uses AVX512 masks, except short paths,
 //! which skip vector setup entirely (scalar scan, first 16B).
-#![allow(missing_docs)]
+#![allow(missing_docs, dead_code)]
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 use crate::span::{Span, Header, RequestN, ResponseN, Error};
 use crate::simd::MAX_TOTAL;
-use crate::simd::swar::swar_parse_headers_into;
+use crate::simd::swar::swar_parse_headers_into_const;
 use marbhttp_header_secure::FramingState;
 
 #[cfg(target_arch = "x86_64")]
@@ -26,10 +26,7 @@ pub(crate) unsafe fn parse_request_tight_fused<const N: usize>(buf: &[u8], out: 
 #[inline]
 unsafe fn parse_request_tight_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_request(out);
-        return Err(Error::Invalid);
-    }
+    debug_assert!(total <= MAX_TOTAL);
     let (method_span, path_span, version_val, pos) = match unsafe { parse_request_line_masks(buf) } {
         Ok(v) => v,
         Err(e) => {
@@ -38,7 +35,7 @@ unsafe fn parse_request_tight_accum<const N: usize, const FUSED: bool>(buf: &[u8
         }
     };
     let res = if total < 64 {
-        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
+        swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
     } else {
         unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
     };
@@ -61,10 +58,7 @@ unsafe fn parse_request_tight_accum<const N: usize, const FUSED: bool>(buf: &[u8
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
 pub(crate) unsafe fn parse_response_tight<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_response(out);
-        return Err(Error::Invalid);
-    }
+    debug_assert!(total <= MAX_TOTAL);
     let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
         Ok(v) => v,
         Err(e) => {
@@ -73,7 +67,7 @@ pub(crate) unsafe fn parse_response_tight<const N: usize>(buf: &[u8], out: &mut 
         }
     };
     let res = if total < 64 {
-        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
+        swar_parse_headers_into_const::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
     } else {
         unsafe { avx512_parse_headers_into::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) }
     };
@@ -96,10 +90,7 @@ pub(crate) unsafe fn parse_response_tight<const N: usize>(buf: &[u8], out: &mut 
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2")]
 pub(crate) unsafe fn parse_response_tight_small<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_response(out);
-        return Err(Error::Invalid);
-    }
+    debug_assert!(total <= MAX_TOTAL);
     let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
         Ok(v) => v,
         Err(e) => {
@@ -153,7 +144,7 @@ unsafe fn avx512_parse_headers_into<const FUSED: bool>(
     macro_rules! ensure_name {
         ($p:expr) => {{
             if !($p < block_end) || value_only {
-                if $p < block_end {
+                if $p < block_end && !(block_end - $p < 16 && total - $p >= 64) {
                     let dat = cur_dat;
                     let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
                     let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
@@ -173,13 +164,26 @@ unsafe fn avx512_parse_headers_into<const FUSED: bool>(
         }};
     }
     macro_rules! ensure_value {
-        ($p:expr) => {{
+        ($p:ident) => {{
             if !($p < block_end) {
-                if total - $p >= 64 { block_ptr = $p; block_end = $p + 64; } else { block_ptr = total - 64; block_end = total; }
-                let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(block_ptr) as *const __m512i) };
-                cur_dat = dat;
-                bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
-                value_only = true;
+                let ptr = buf.as_ptr();
+                loop {
+                    let is_full = total - $p >= 64;
+                    let bp = if is_full { $p } else { total - 64 };
+                    let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
+                    let m = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
+                    if is_full && m == 0 {
+                        $p += 64;
+                        if $p >= total { return Err(Error::Incomplete); }
+                        continue;
+                    }
+                    block_ptr = bp;
+                    block_end = bp + 64;
+                    cur_dat = dat;
+                    bad_val_mask = m;
+                    value_only = true;
+                    break;
+                }
             }
         }};
     }
@@ -207,10 +211,7 @@ pub(crate) unsafe fn parse_request_tight_small_fused<const N: usize>(buf: &[u8],
 #[inline]
 unsafe fn parse_request_tight_small_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_request(out);
-        return Err(Error::Invalid);
-    }
+    debug_assert!(total <= MAX_TOTAL);
     let (method_span, path_span, version_val, pos) = match unsafe { parse_request_line_masks(buf) } {
         Ok(v) => v,
         Err(e) => {

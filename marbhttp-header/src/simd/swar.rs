@@ -31,16 +31,39 @@ pub(crate) fn swar_name_scan(buf: &[u8], mut pos: usize) -> SwarNameScan {
     // anything else is malformed — and running out of input
     // leaves a prefix that is already proven token bytes.
     let total = buf.len();
+    let ptr = buf.as_ptr();
     while pos + 4 <= total {
-        let ok = crate::TOKEN_MAP[buf[pos] as usize]
-            & crate::TOKEN_MAP[buf[pos + 1] as usize]
-            & crate::TOKEN_MAP[buf[pos + 2] as usize]
-            & crate::TOKEN_MAP[buf[pos + 3] as usize];
-        if !ok { break; }
-        pos += 4;
+        // SAFETY: pos + 4 <= total.
+        let b0 = unsafe { *ptr.add(pos) };
+        let b1 = unsafe { *ptr.add(pos + 1) };
+        let b2 = unsafe { *ptr.add(pos + 2) };
+        let b3 = unsafe { *ptr.add(pos + 3) };
+        let ok0 = crate::TOKEN_MAP[b0 as usize];
+        let ok1 = crate::TOKEN_MAP[b1 as usize];
+        let ok2 = crate::TOKEN_MAP[b2 as usize];
+        let ok3 = crate::TOKEN_MAP[b3 as usize];
+        if ok0 & ok1 & ok2 & ok3 {
+            pos += 4;
+            continue;
+        }
+        let (fail_pos, fail_byte) = if !ok0 {
+            (pos, b0)
+        } else if !ok1 {
+            (pos + 1, b1)
+        } else if !ok2 {
+            (pos + 2, b2)
+        } else {
+            (pos + 3, b3)
+        };
+        return if fail_byte == b':' {
+            SwarNameScan::Colon(fail_pos)
+        } else {
+            SwarNameScan::Invalid
+        };
     }
     while pos < total {
-        let b = buf[pos];
+        // SAFETY: pos < total.
+        let b = unsafe { *ptr.add(pos) };
         if crate::TOKEN_MAP[b as usize] {
             pos += 1;
             continue;
@@ -137,8 +160,9 @@ pub(crate) fn neon_exact_value(buf: &[u8], pos: usize) -> Result<(usize, bool), 
     }
 }
 
-/// Non-resumable SWAR header scanner shared by request and response parsers.
-pub(crate) fn swar_parse_headers_into(
+/// Non-resumable SWAR header scanner shared by request and response parsers,
+/// specialized on `FUSED` so non-fused callers skip per-header framing checks.
+pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,
@@ -193,18 +217,37 @@ pub(crate) fn swar_parse_headers_into(
                 },
             );
         }
-        if let Some(a) = accum.as_deref_mut() {
-            a.header(
-                buf,
-                Span { off: nstart as u32, len: nlen as u32 },
-                Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                version_val,
-                is_cr,
-            );
+        if FUSED {
+            if let Some(a) = accum.as_deref_mut() {
+                a.header(
+                    buf,
+                    Span { off: nstart as u32, len: nlen as u32 },
+                    Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                    version_val,
+                    is_cr,
+                );
+            }
         }
         count += 1;
     }
     Ok((pos, count))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn swar_parse_headers_into(
+    buf: &[u8],
+    pos: usize,
+    version_val: u8,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: Option<&mut FramingState>,
+) -> Result<(usize, usize), Error> {
+    if accum.is_some() {
+        swar_parse_headers_into_const::<true>(buf, pos, version_val, hptr, hcap, accum)
+    } else {
+        swar_parse_headers_into_const::<false>(buf, pos, version_val, hptr, hcap, None)
+    }
 }
 
 /// Resumable SWAR header loop for `parse_request_resume`.

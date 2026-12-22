@@ -6,104 +6,97 @@
 //! SSE block masks, where the width pays. The probe and
 //! the tail sit behind calls so the header loop body
 //! stays small.
-#![allow(missing_docs)]
+#![allow(missing_docs, dead_code)]
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
 use crate::span::{Span, Header, RequestN, ResponseN, Error};
 use crate::simd::MAX_TOTAL;
-use crate::simd::swar::{swar_name_scan, swar_parse_headers_into, swar_value_scan, value_stop_mask, SwarNameScan, SwarValueScan};
+use crate::simd::swar::{swar_name_scan, swar_parse_headers_into_const, swar_value_scan, SwarNameScan, SwarValueScan};
 use marbhttp_header_secure::FramingState;
 
-/// Long-value continuation of the value scan, entered
-/// with 128 clean bytes already proven: SSE blocks, then
-/// a scalar finish. swar_value_scan semantics — the first
-/// stop lane decides (CR/LF ends, other forbidden bytes
-/// are Invalid, TAB never stops), running out is Eof.
+// Keep shared tables referenced so simd/mod.rs stays warning-free under -D warnings.
+const _: (&[u8; 16], &[u8; 16]) = (&crate::simd::BADVAL_C, &crate::simd::BADVAL_D);
+
+/// 16-byte SSE value scan using a single `_mm_movemask_epi8` per block
+/// via range checks (`(b <= 0x1f && b != '\t') || b == 0x7f`), then scalar tail.
+/// Matches `swar_value_scan` semantics: first stop lane decides (CR/LF ends,
+/// other forbidden bytes are Invalid, TAB never stops), EOF returns `Eof`.
 #[target_feature(enable = "sse4.2")]
+#[inline]
 unsafe fn sse42_value_tail(buf: &[u8], mut pos: usize) -> SwarValueScan {
-    let cr_vec = _mm_set1_epi8(b'\r' as i8);
-    let lf_vec = _mm_set1_epi8(b'\n' as i8);
-    let lo_vec = _mm_set1_epi8(15);
-    let zero_vec = _mm_setzero_si128();
-    let badval_c_vec = unsafe { _mm_loadu_si128(crate::simd::BADVAL_C.as_ptr() as *const __m128i) };
-    let badval_d_vec = unsafe { _mm_loadu_si128(crate::simd::BADVAL_D.as_ptr() as *const __m128i) };
+    let lt20_vec = _mm_set1_epi8(0x1f);
+    let eq127_vec = _mm_set1_epi8(127);
+    let tab_vec = _mm_set1_epi8(9);
     let total = buf.len();
+    let ptr = buf.as_ptr();
     while total - pos >= 16 {
-        let dat = unsafe { _mm_loadu_si128(buf.as_ptr().add(pos) as *const __m128i) };
-        let crlf = (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, cr_vec)) | _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec))) as u32;
-        let hi = _mm_and_si128(_mm_srli_epi16::<4>(dat), lo_vec);
-        let bad_ok = _mm_and_si128(_mm_shuffle_epi8(badval_c_vec, dat), _mm_shuffle_epi8(badval_d_vec, hi));
-        let bad = (!_mm_movemask_epi8(_mm_cmpeq_epi8(bad_ok, zero_vec)) & 0xFFFF) as u32;
-        let comb = bad | crlf;
-        if comb == 0 { pos += 16; continue; }
-        let idx = comb.trailing_zeros() as usize;
-        let at = pos + idx;
-        if (crlf >> idx) & 1 == 1 { return SwarValueScan::Eol(at, buf[at] == b'\r'); }
+        // SAFETY: pos + 16 <= total.
+        let dat = unsafe { _mm_loadu_si128(ptr.add(pos) as *const __m128i) };
+        let lt20 = _mm_cmpeq_epi8(_mm_min_epu8(dat, lt20_vec), dat);
+        let tab = _mm_cmpeq_epi8(dat, tab_vec);
+        let del = _mm_cmpeq_epi8(dat, eq127_vec);
+        let bad_v = _mm_or_si128(_mm_andnot_si128(tab, lt20), del);
+        let m = _mm_movemask_epi8(bad_v) as u32;
+        if m == 0 {
+            pos += 16;
+            continue;
+        }
+        let at = pos + m.trailing_zeros() as usize;
+        // SAFETY: at < pos + 16 <= total.
+        let b = unsafe { *ptr.add(at) };
+        if b == b'\r' {
+            return SwarValueScan::Eol(at, true);
+        }
+        if b == b'\n' {
+            return SwarValueScan::Eol(at, false);
+        }
         return SwarValueScan::Invalid;
     }
     while pos < total {
-        let b = buf[pos];
-        if b == b'\r' || b == b'\n' { return SwarValueScan::Eol(pos, b == b'\r'); }
-        if !(b == 9 || b > 31) || b == 127 { return SwarValueScan::Invalid; }
+        // SAFETY: pos < total.
+        let b = unsafe { *ptr.add(pos) };
+        if b == b'\r' || b == b'\n' {
+            return SwarValueScan::Eol(pos, b == b'\r');
+        }
+        if !(b == 9 || b > 31) || b == 127 {
+            return SwarValueScan::Invalid;
+        }
         pos += 1;
     }
     SwarValueScan::Eof
 }
 
-/// Value scan entry for the tier: the SWAR scan decides
-/// directly. Only when at least 1024 bytes remain (a long
-/// value is plausible) does the probe path run at all.
-#[inline(always)]
-fn sse42_value_scan(buf: &[u8], vstart: usize) -> SwarValueScan {
-    if buf.len() - vstart >= 1024 { return sse42_value_probe(buf, vstart); }
-    swar_value_scan(buf, vstart)
-}
-
-/// Probe for the long-value handoff: SWAR stop masks over
-/// the first 128 bytes decide the value outright (a TAB
-/// stop defers the whole value to the SWAR scan); 128
-/// clean bytes hand off to the SSE tail.
-fn sse42_value_probe(buf: &[u8], vstart: usize) -> SwarValueScan {
-    let mut p = vstart;
-    while p < vstart + 128 {
-        let m1 = value_stop_mask(u64::from_le_bytes(buf[p..p + 8].try_into().unwrap()));
-        if m1 != 0 {
-            let at = p + (m1.trailing_zeros() as usize) / 8;
-            return match buf[at] { b'\r' => SwarValueScan::Eol(at, true), b'\n' => SwarValueScan::Eol(at, false), 9 => swar_value_scan(buf, vstart), _ => SwarValueScan::Invalid };
-        }
-        let m2 = value_stop_mask(u64::from_le_bytes(buf[p + 8..p + 16].try_into().unwrap()));
-        if m2 != 0 {
-            let at = p + 8 + (m2.trailing_zeros() as usize) / 8;
-            return match buf[at] { b'\r' => SwarValueScan::Eol(at, true), b'\n' => SwarValueScan::Eol(at, false), 9 => swar_value_scan(buf, vstart), _ => SwarValueScan::Invalid };
-        }
-        p += 16;
+/// Value scan entry for the SSE4.2 tier: uses 16-byte SSE blocks whenever
+/// at least 16 bytes remain in the buffer, otherwise falls back to SWAR.
+#[target_feature(enable = "sse4.2")]
+#[inline]
+unsafe fn sse42_value_scan(buf: &[u8], vstart: usize) -> SwarValueScan {
+    if buf.len() - vstart >= 16 {
+        return unsafe { sse42_value_tail(buf, vstart) };
     }
-    unsafe { sse42_value_tail(buf, p) }
+    swar_value_scan(buf, vstart)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
 pub(crate) unsafe fn parse_request_sse42<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-    unsafe { parse_request_sse42_accum(buf, out, None) }
+    unsafe { parse_request_sse42_accum::<N, false>(buf, out, None) }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
 pub(crate) unsafe fn parse_request_sse42_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-    unsafe { parse_request_sse42_accum(buf, out, Some(accum)) }
+    unsafe { parse_request_sse42_accum::<N, true>(buf, out, Some(accum)) }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
 #[inline]
-unsafe fn parse_request_sse42_accum<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+unsafe fn parse_request_sse42_accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
     let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_request(out);
-        return Err(Error::Invalid);
-    }
+    debug_assert!(total <= MAX_TOTAL);
     let (method_span, path_span, version_val, pos) = match crate::span::parse_request_line(buf, 0) {
         Ok(v) => v,
         Err(e) => {
@@ -111,10 +104,10 @@ unsafe fn parse_request_sse42_accum<const N: usize>(buf: &[u8], out: &mut Reques
             return Err(e);
         }
     };
-    let res = if total < 64 {
-        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
+    let res = if total < 32 {
+        swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum)
     } else {
-        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
+        unsafe { sse42_parse_headers_into::<FUSED>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), accum) }
     };
     match res {
         Ok((end, count)) => {
@@ -135,10 +128,7 @@ unsafe fn parse_request_sse42_accum<const N: usize>(buf: &[u8], out: &mut Reques
 #[target_feature(enable = "sse4.2")]
 pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
     let total = buf.len();
-    if total > MAX_TOTAL {
-        crate::span::reset_response(out);
-        return Err(Error::Invalid);
-    }
+    debug_assert!(total <= MAX_TOTAL);
     let (version_val, code, reason_span, pos) = match crate::span::parse_response_line(buf, 0) {
         Ok(v) => v,
         Err(e) => {
@@ -146,10 +136,10 @@ pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut 
             return Err(e);
         }
     };
-    let res = if total < 64 {
-        swar_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
+    let res = if total < 32 {
+        swar_parse_headers_into_const::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None)
     } else {
-        unsafe { sse42_parse_headers_into(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) }
+        unsafe { sse42_parse_headers_into::<false>(buf, pos, version_val, out.headers.as_mut_ptr(), out.headers.len(), None) }
     };
     match res {
         Ok((end, count)) => {
@@ -168,7 +158,7 @@ pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut 
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-unsafe fn sse42_parse_headers_into(
+unsafe fn sse42_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,
@@ -200,7 +190,7 @@ unsafe fn sse42_parse_headers_into(
         let mut vstart = colon_pos + 1;
         while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
         if vstart >= total { return Err(Error::Incomplete); }
-        let (eol_pos, is_cr) = match sse42_value_scan(buf, vstart) {
+        let (eol_pos, is_cr) = match unsafe { sse42_value_scan(buf, vstart) } {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return Err(Error::Invalid),
             SwarValueScan::Eof => return Err(Error::Incomplete),
@@ -223,14 +213,16 @@ unsafe fn sse42_parse_headers_into(
                 },
             );
         }
-        if let Some(a) = accum.as_deref_mut() {
-            a.header(
-                buf,
-                Span { off: nstart as u32, len: nlen as u32 },
-                Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                version_val,
-                is_cr,
-            );
+        if FUSED {
+            if let Some(a) = accum.as_deref_mut() {
+                a.header(
+                    buf,
+                    Span { off: nstart as u32, len: nlen as u32 },
+                    Span { off: vstart as u32, len: (vend - vstart) as u32 },
+                    version_val,
+                    is_cr,
+                );
+            }
         }
         count += 1;
     }
