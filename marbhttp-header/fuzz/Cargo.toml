@@ -13,8 +13,14 @@ libfuzzer-sys = "0.4"
 [dependencies.marbhttp-header]
 path = ".."
 
+[dependencies.marbhttp-header-secure]
+path = "../../marbhttp-header-secure"
+
 [dependencies.marbhttp-body]
 path = "../../marbhttp-body"
+
+[dependencies.marbhttp-body-secure]
+path = "../../marbhttp-body-secure"
 
 [workspace]
 members = ["."]
@@ -58,5 +64,23 @@ doc = false
 [[bin]]
 name = "parse_response"
 path = "fuzz_targets/parse_response.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "validate_headers_secure"
+path = "fuzz_targets/validate_headers_secure.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_response_resume"
+path = "fuzz_targets/parse_response_resume.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_body_secure"
+path = "fuzz_targets/decode_body_secure.rs"
 test = false
 doc = false

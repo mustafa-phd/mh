@@ -78,12 +78,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "marbhttp-body-secure"
+version = "0.1.0"
+dependencies = [
+ "marbhttp-body",
+ "marbhttp-header-secure",
+]
+
+[[package]]
 name = "marbhttp-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "marbhttp-body",
+ "marbhttp-body-secure",
  "marbhttp-header",
+ "marbhttp-header-secure",
 ]
 
 [[package]]
