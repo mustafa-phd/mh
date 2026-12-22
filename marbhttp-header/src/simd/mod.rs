@@ -99,6 +99,321 @@ pub(crate) unsafe fn fused_underscore_tail(
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! simd_block_scanner {
+    // ---- Mask computation helpers ----
+    (@name_mask avx512, $sc:ident, $dat:expr) => {{
+        use core::arch::x86_64::*;
+        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>($dat), $sc.3);
+        let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8($sc.5, $dat), _mm512_shuffle_epi8($sc.6, hi));
+        _mm512_cmpeq_epi8_mask(tchar_ok, $sc.4)
+    }};
+    (@val_mask avx512, $sc:ident, $dat:expr) => {{
+        use core::arch::x86_64::*;
+        (_mm512_cmplt_epu8_mask($dat, $sc.0) & !_mm512_cmpeq_epu8_mask($dat, $sc.1)) | _mm512_cmpeq_epu8_mask($dat, $sc.2)
+    }};
+    (@name_mask avx2, $sc:ident, $dat:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>($dat), $sc.3);
+        let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8($sc.5, $dat), _mm256_shuffle_epi8($sc.6, hi));
+        _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, $sc.4)) as u32
+    }};
+    (@val_mask avx2, $sc:ident, $dat:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8($dat, $sc.0), $dat);
+        let tab = _mm256_cmpeq_epi8($dat, $sc.1);
+        let del = _mm256_cmpeq_epi8($dat, $sc.2);
+        let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
+        _mm256_movemask_epi8(bad_v) as u32
+    }};
+    (@name_mask sse42, $sc:ident, $dat:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        let hi = _mm_and_si128(_mm_srli_epi16::<4>($dat), $sc.3);
+        let tchar_ok = _mm_and_si128(_mm_shuffle_epi8($sc.5, $dat), _mm_shuffle_epi8($sc.6, hi));
+        _mm_movemask_epi8(_mm_cmpeq_epi8(tchar_ok, $sc.4)) as u16
+    }};
+    (@val_mask sse42, $sc:ident, $dat:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        let lt20 = _mm_cmpeq_epi8(_mm_min_epu8($dat, $sc.0), $dat);
+        let tab = _mm_cmpeq_epi8($dat, $sc.1);
+        let del = _mm_cmpeq_epi8($dat, $sc.2);
+        let bad_v = _mm_or_si128(_mm_andnot_si128(tab, lt20), del);
+        _mm_movemask_epi8(bad_v) as u16
+    }};
+    // ---- Vector constant & state initialization ----
+    (@init avx512, lazy, $sc:ident, $tchar_a_ptr:expr, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask_state:ident = $init_state:expr) => {
+        let mut $sc = {
+            use core::arch::x86_64::*;
+            let zero_vec = _mm512_setzero_si512();
+            (
+                _mm512_set1_epi8(32i8),
+                _mm512_set1_epi8(9i8),
+                _mm512_set1_epi8(127i8),
+                _mm512_set1_epi8(15i8),
+                zero_vec,
+                unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128($tchar_a_ptr as *const __m128i)) },
+                unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) },
+                zero_vec,
+            )
+        };
+        let mut $block_end = 0usize;
+        let mut $bad_name_mask = 0u64;
+        let mut $bad_val_mask = 0u64;
+        let mut $mask_state: u8 = $init_state;
+    };
+    (@init avx512, eager, $sc:ident, $tchar_a_ptr:expr, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident) => {
+        let $sc = {
+            use core::arch::x86_64::*;
+            (
+                _mm512_set1_epi8(32i8),
+                _mm512_set1_epi8(9i8),
+                _mm512_set1_epi8(127i8),
+                _mm512_set1_epi8(15i8),
+                _mm512_setzero_si512(),
+                unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128($tchar_a_ptr as *const __m128i)) },
+                unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) },
+            )
+        };
+        let mut $block_end = 0usize;
+        let mut $bad_name_mask = 0u64;
+        let mut $bad_val_mask = 0u64;
+    };
+    (@init avx2_64, lazy, $sc:ident, $tchar_a_ptr:expr, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask_state:ident = $init_state:expr) => {
+        let mut $sc = {
+            use core::arch::x86_64::*;
+            let zero_vec = _mm256_setzero_si256();
+            (
+                _mm256_set1_epi8(0x1f),
+                _mm256_set1_epi8(9),
+                _mm256_set1_epi8(127),
+                _mm256_set1_epi8(15),
+                zero_vec,
+                unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128($tchar_a_ptr as *const __m128i)) },
+                unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) },
+                zero_vec,
+                zero_vec,
+            )
+        };
+        let mut $block_end = 0usize;
+        let mut $bad_name_mask = 0u64;
+        let mut $bad_val_mask = 0u64;
+        let mut $mask_state: u8 = $init_state;
+    };
+    (@init avx2, lazy, $sc:ident, $tchar_a_ptr:expr, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask_state:ident = $init_state:expr) => {
+        let mut $sc = {
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::*;
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::*;
+            let zero_vec = _mm256_setzero_si256();
+            (
+                _mm256_set1_epi8(0x1f),
+                _mm256_set1_epi8(9),
+                _mm256_set1_epi8(127),
+                _mm256_set1_epi8(15),
+                zero_vec,
+                unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128($tchar_a_ptr as *const __m128i)) },
+                unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) },
+                zero_vec,
+            )
+        };
+        let mut $block_end = 0usize;
+        let mut $bad_name_mask = 0u32;
+        let mut $bad_val_mask = 0u32;
+        let mut $mask_state: u8 = $init_state;
+    };
+    (@init avx2, eager, $sc:ident, $tchar_a_ptr:expr, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident) => {
+        let $sc = {
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::*;
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::*;
+            (
+                _mm256_set1_epi8(0x1f),
+                _mm256_set1_epi8(9),
+                _mm256_set1_epi8(127),
+                _mm256_set1_epi8(15),
+                _mm256_setzero_si256(),
+                unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128($tchar_a_ptr as *const __m128i)) },
+                unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) },
+            )
+        };
+        let mut $block_end = 0usize;
+        let mut $bad_name_mask = 0u32;
+        let mut $bad_val_mask = 0u32;
+    };
+    (@init sse42, lazy, $sc:ident, $tchar_a_ptr:expr, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $mask_state:ident = $init_state:expr) => {
+        let mut $sc = {
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::*;
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::*;
+            let zero_vec = _mm_setzero_si128();
+            (
+                _mm_set1_epi8(0x1f),
+                _mm_set1_epi8(9),
+                _mm_set1_epi8(127),
+                _mm_set1_epi8(15),
+                zero_vec,
+                unsafe { _mm_loadu_si128($tchar_a_ptr as *const __m128i) },
+                unsafe { _mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i) },
+                zero_vec,
+            )
+        };
+        let mut $block_end = 0usize;
+        let mut $bad_name_mask = 0u16;
+        let mut $bad_val_mask = 0u16;
+        let mut $mask_state: u8 = $init_state;
+    };
+    // ---- Single-vector load helpers ----
+    (@load avx512, $ptr:expr, $bp:expr) => {
+        unsafe { core::arch::x86_64::_mm512_loadu_si512(($ptr).add($bp) as *const core::arch::x86_64::__m512i) }
+    };
+    (@load avx2, $ptr:expr, $bp:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        unsafe { _mm256_loadu_si256(($ptr).add($bp) as *const __m256i) }
+    }};
+    (@load sse42, $ptr:expr, $bp:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        unsafe { _mm_loadu_si128(($ptr).add($bp) as *const __m128i) }
+    }};
+    // ---- ensure_name! ----
+    (@ensure_name $isa:ident, $width:literal, lazy, $sc:ident, $ptr:expr, $total:expr, $p:expr, $block_end:ident, $bad_name_mask:ident, $mask_state:ident, $preserve:expr) => {{
+        if !($p < $block_end) {
+            let bp = if $total - $p >= $width { $p } else { $total - $width };
+            $block_end = bp + $width;
+            let dat = crate::simd::simd_block_scanner!(@load $isa, $ptr, bp);
+            $sc.7 = dat;
+            $bad_name_mask = crate::simd::simd_block_scanner!(@name_mask $isa, $sc, dat);
+            $mask_state = ($mask_state & $preserve) | 1;
+        } else if ($mask_state & 1) == 0 {
+            let dat = $sc.7;
+            $bad_name_mask = crate::simd::simd_block_scanner!(@name_mask $isa, $sc, dat);
+            $mask_state |= 1;
+        }
+    }};
+    (@ensure_name avx2_64, lazy, $sc:ident, $ptr:expr, $total:expr, $p:expr, $block_end:ident, $bad_name_mask:ident, $mask_state:ident, $preserve:expr) => {{
+        if !($p < $block_end) {
+            let bp = if $total - $p >= 64 { $p } else { $total - 64 };
+            $block_end = bp + 64;
+            let d0 = crate::simd::simd_block_scanner!(@load avx2, $ptr, bp);
+            let d1 = crate::simd::simd_block_scanner!(@load avx2, $ptr, bp + 32);
+            $sc.7 = d0;
+            $sc.8 = d1;
+            $bad_name_mask = (crate::simd::simd_block_scanner!(@name_mask avx2, $sc, d0) as u64)
+                | ((crate::simd::simd_block_scanner!(@name_mask avx2, $sc, d1) as u64) << 32);
+            $mask_state = ($mask_state & $preserve) | 1;
+        } else if ($mask_state & 1) == 0 {
+            $bad_name_mask = (crate::simd::simd_block_scanner!(@name_mask avx2, $sc, $sc.7) as u64)
+                | ((crate::simd::simd_block_scanner!(@name_mask avx2, $sc, $sc.8) as u64) << 32);
+            $mask_state |= 1;
+        }
+    }};
+    (@ensure_name $isa:ident, $width:literal, eager, $sc:ident, $ptr:expr, $total:expr, $p:expr, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident) => {{
+        if !($p < $block_end) {
+            let bp = if $total - $p >= $width { $p } else { $total - $width };
+            $block_end = bp + $width;
+            let dat = crate::simd::simd_block_scanner!(@load $isa, $ptr, bp);
+            $bad_name_mask = crate::simd::simd_block_scanner!(@name_mask $isa, $sc, dat);
+            $bad_val_mask = crate::simd::simd_block_scanner!(@val_mask $isa, $sc, dat);
+        }
+    }};
+    // ---- ensure_value! ----
+    (@ensure_value $isa:ident, $width:literal, lazy, $sc:ident, $ptr:expr, $total:expr, $eof_bound:expr, $p:ident, $block_end:ident, $bad_val_mask:ident, $mask_state:ident, $preserve:expr, $eof_ret:expr) => {{
+        if !($p < $block_end) {
+            let ptr = $ptr;
+            loop {
+                let is_full = $total - $p >= $width;
+                let bp = if is_full { $p } else { $total - $width };
+                let dat = crate::simd::simd_block_scanner!(@load $isa, ptr, bp);
+                let m = crate::simd::simd_block_scanner!(@val_mask $isa, $sc, dat);
+                if is_full && m == 0 {
+                    $p += $width;
+                    if $p >= $eof_bound { return $eof_ret; }
+                    continue;
+                }
+                $block_end = bp + $width;
+                $sc.7 = dat;
+                $bad_val_mask = m;
+                $mask_state = ($mask_state & $preserve) | 2;
+                break;
+            }
+        } else if ($mask_state & 2) == 0 {
+            let dat = $sc.7;
+            $bad_val_mask = crate::simd::simd_block_scanner!(@val_mask $isa, $sc, dat);
+            $mask_state |= 2;
+        }
+    }};
+    (@ensure_value avx2_64, lazy, $sc:ident, $ptr:expr, $total:expr, $eof_bound:expr, $p:ident, $block_end:ident, $bad_val_mask:ident, $mask_state:ident, $preserve:expr, $eof_ret:expr) => {{
+        if !($p < $block_end) {
+            let ptr = $ptr;
+            loop {
+                let is_full = $total - $p >= 64;
+                let bp = if is_full { $p } else { $total - 64 };
+                let d0 = crate::simd::simd_block_scanner!(@load avx2, ptr, bp);
+                let d1 = crate::simd::simd_block_scanner!(@load avx2, ptr, bp + 32);
+                let m = (crate::simd::simd_block_scanner!(@val_mask avx2, $sc, d0) as u64)
+                    | ((crate::simd::simd_block_scanner!(@val_mask avx2, $sc, d1) as u64) << 32);
+                if is_full && m == 0 {
+                    $p += 64;
+                    if $p >= $eof_bound { return $eof_ret; }
+                    continue;
+                }
+                $block_end = bp + 64;
+                $sc.7 = d0;
+                $sc.8 = d1;
+                $bad_val_mask = m;
+                $mask_state = ($mask_state & $preserve) | 2;
+                break;
+            }
+        } else if ($mask_state & 2) == 0 {
+            $bad_val_mask = (crate::simd::simd_block_scanner!(@val_mask avx2, $sc, $sc.7) as u64)
+                | ((crate::simd::simd_block_scanner!(@val_mask avx2, $sc, $sc.8) as u64) << 32);
+            $mask_state |= 2;
+        }
+    }};
+    (@ensure_value $isa:ident, $width:literal, eager, $sc:ident, $ptr:expr, $total:expr, $eof_bound:expr, $p:ident, $block_end:ident, $bad_name_mask:ident, $bad_val_mask:ident, $eof_ret:expr) => {{
+        if !($p < $block_end) {
+            let ptr = $ptr;
+            loop {
+                let is_full = $total - $p >= $width;
+                let bp = if is_full { $p } else { $total - $width };
+                let dat = crate::simd::simd_block_scanner!(@load $isa, ptr, bp);
+                let m = crate::simd::simd_block_scanner!(@val_mask $isa, $sc, dat);
+                if is_full && m == 0 {
+                    $p += $width;
+                    if $p >= $eof_bound { return $eof_ret; }
+                    continue;
+                }
+                $block_end = bp + $width;
+                $bad_val_mask = m;
+                $bad_name_mask = crate::simd::simd_block_scanner!(@name_mask $isa, $sc, dat);
+                break;
+            }
+        }
+    }};
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) use simd_block_scanner;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! tier_loop {
     ($buf:ident, $hptr:ident, $hcap:ident, $pos:ident, $total:ident, $block_end:ident, $block_w:expr, $bad_name_mask:ident, $bad_val_mask:ident, $mask_state:ident, $fused:expr) => {'tier: {
         let mut hcur = $hptr;
@@ -421,6 +736,43 @@ macro_rules! define_tier_entry {
     };
 }
 
+/// Single underlying multi-architecture `#[cfg]` target-feature dispatch ladder
+/// shared by `dispatch_simd!` (compile-time floor) and `define_dispatch!`
+/// (runtime AVX-512/AVX2 upgrade).
+macro_rules! simd_cfg_dispatch {
+    (
+        x86_64_avx512: $x64_512:expr,
+        x86_64_avx2: $x64_2:expr,
+        x86_64_sse42: $x64_s42:expr,
+        x86_64_none: $x64_none:expr,
+        x86_avx2: $x86_2:expr,
+        x86_sse42: $x86_s42:expr,
+        x86_none: $x86_none:expr,
+        aarch64: $a64:expr,
+        other: $other:expr $(,)?
+    ) => {{
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
+        { $x64_512 }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
+        { $x64_2 }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
+        { $x64_s42 }
+        #[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
+        { $x64_none }
+        #[cfg(all(target_arch = "x86", target_feature = "avx2"))]
+        { $x86_2 }
+        #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
+        { $x86_s42 }
+        #[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
+        { $x86_none }
+        #[cfg(target_arch = "aarch64")]
+        { $a64 }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        { $other }
+    }};
+}
+pub(crate) use simd_cfg_dispatch;
+
 /// Multi-architecture SIMD dispatch macro shared by `lazy` and `headers`.
 ///
 /// - Default form: uses compile-time `target_feature` floors where available
@@ -429,72 +781,28 @@ macro_rules! define_tier_entry {
 /// - `@feat` form: dispatches using an explicit `feat: u8` bitmask and
 ///   per-tier minimum buffer lengths (used by `parse_headers_simd`).
 macro_rules! dispatch_simd {
-    ($len:expr, avx512: $avx512:expr, avx2: $avx2:expr, sse42: $sse42:expr, neon: $neon:expr $(,)?) => {{
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
-        {
-            if $len >= 64 {
-                $avx512
-            } else if $len >= 32 {
-                $avx2
-            } else if $len >= 16 {
-                $sse42
-            }
+    ($len:expr, avx512: $avx512:expr, avx2: $avx2:expr, sse42: $sse42:expr, neon: $neon:expr $(,)?) => {
+        crate::simd::simd_cfg_dispatch! {
+            x86_64_avx512: if $len >= 64 { $avx512 } else if $len >= 32 { $avx2 } else if $len >= 16 { $sse42 },
+            x86_64_avx2: if $len >= 32 { $avx2 } else if $len >= 16 { $sse42 },
+            x86_64_sse42: if $len >= 16 { $sse42 },
+            x86_64_none: {
+                let f = crate::simd::feature_bits();
+                if f & crate::simd::FEAT_AVX512 != 0 && $len >= 64 { $avx512 }
+                else if f & crate::simd::FEAT_AVX2 != 0 && $len >= 32 { $avx2 }
+                else if f & crate::simd::FEAT_SSE42 != 0 && $len >= 16 { $sse42 }
+            },
+            x86_avx2: if $len >= 32 { $avx2 } else if $len >= 16 { $sse42 },
+            x86_sse42: if $len >= 16 { $sse42 },
+            x86_none: {
+                let f = crate::simd::feature_bits();
+                if f & crate::simd::FEAT_AVX2 != 0 && $len >= 32 { $avx2 }
+                else if f & crate::simd::FEAT_SSE42 != 0 && $len >= 16 { $sse42 }
+            },
+            aarch64: if $len >= 16 { $neon },
+            other: {},
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-        {
-            if $len >= 32 {
-                $avx2
-            } else if $len >= 16 {
-                $sse42
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
-        {
-            if $len >= 16 {
-                $sse42
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-        {
-            let f = crate::simd::feature_bits();
-            if f & crate::simd::FEAT_AVX512 != 0 && $len >= 64 {
-                $avx512
-            } else if f & crate::simd::FEAT_AVX2 != 0 && $len >= 32 {
-                $avx2
-            } else if f & crate::simd::FEAT_SSE42 != 0 && $len >= 16 {
-                $sse42
-            }
-        }
-        #[cfg(all(target_arch = "x86", target_feature = "avx2"))]
-        {
-            if $len >= 32 {
-                $avx2
-            } else if $len >= 16 {
-                $sse42
-            }
-        }
-        #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
-        {
-            if $len >= 16 {
-                $sse42
-            }
-        }
-        #[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-        {
-            let f = crate::simd::feature_bits();
-            if f & crate::simd::FEAT_AVX2 != 0 && $len >= 32 {
-                $avx2
-            } else if f & crate::simd::FEAT_SSE42 != 0 && $len >= 16 {
-                $sse42
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            if $len >= 16 {
-                $neon
-            }
-        }
-    }};
+    };
     (
         @feat $feat:expr,
         $len:expr,
@@ -602,11 +910,10 @@ pub(crate) unsafe fn decode_hdr_res<const FUSED: bool>(
                 let all_crlf = (r >> 62) != 0;
                 a.record_crlf(all_crlf);
                 if !has_underscore {
-                    for i in 0..count {
-                        // SAFETY: 0..count were initialized by the SIMD header loop.
-                        let h = unsafe { core::ptr::read(hptr.add(i)) };
-                        a.header_no_underscores(buf, h.name, h.value, version_val);
-                    }
+                    // SAFETY: 0..count were initialized by the SIMD header loop;
+                    // `hptr` is non-null and aligned for `Header`.
+                    let headers = unsafe { core::slice::from_raw_parts(hptr, count) };
+                    a.headers_no_underscores(buf, headers, version_val);
                 } else {
                     // SAFETY: 0..count were initialized by the SIMD header loop.
                     unsafe { decode_hdr_res_with_underscores(buf, version_val, hptr, count, all_crlf, a) };
@@ -709,6 +1016,7 @@ pub(crate) fn has_sse42() -> bool {
 macro_rules! define_dispatch {
     (@guard $buf:ident, $scalar:path, ($($arg:ident),*), ) => {};
     (@guard $buf:ident, $scalar:path, ($($arg:ident),*), $min_len:expr) => {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if $buf.len() < $min_len {
             return unsafe { $scalar($buf $(, $arg)*) };
         }
@@ -725,122 +1033,83 @@ macro_rules! define_dispatch {
             scalar: $scalar:path,
         }
     ) => {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
         #[inline(always)]
         pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
             define_dispatch!(@guard buf, $scalar, ($($arg),*), $($min_len)?);
-            if buf.len() >= 32 && buf.len() < 64 {
-                unsafe { $avx512_small(buf $(, $arg)*) }
-            } else {
-                unsafe { $avx512(buf $(, $arg)*) }
-            }
-        }
-
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            define_dispatch!(@guard buf, $scalar, ($($arg),*), $($min_len)?);
-            if feature_bits() & FEAT_AVX512 != 0 {
-                if buf.len() >= 32 && buf.len() < 64 {
+            simd_cfg_dispatch! {
+                x86_64_avx512: if buf.len() >= 32 && buf.len() < 64 {
                     unsafe { $avx512_small(buf $(, $arg)*) }
                 } else {
                     unsafe { $avx512(buf $(, $arg)*) }
-                }
-            } else if buf.len() < 80 {
-                unsafe { $avx2_small(buf $(, $arg)*) }
-            } else {
-                unsafe { $avx2(buf $(, $arg)*) }
-            }
-        }
-
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            define_dispatch!(@guard buf, $scalar, ($($arg),*), $($min_len)?);
-            let f = feature_bits();
-            if f & FEAT_AVX512 != 0 {
-                if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { $avx512_small(buf $(, $arg)*) }
-                } else {
-                    unsafe { $avx512(buf $(, $arg)*) }
-                }
-            } else if f & FEAT_AVX2 != 0 {
-                if buf.len() < 80 {
+                },
+                x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 {
+                    if buf.len() >= 32 && buf.len() < 64 {
+                        unsafe { $avx512_small(buf $(, $arg)*) }
+                    } else {
+                        unsafe { $avx512(buf $(, $arg)*) }
+                    }
+                } else if buf.len() < 80 {
                     unsafe { $avx2_small(buf $(, $arg)*) }
                 } else {
                     unsafe { $avx2(buf $(, $arg)*) }
-                }
-            } else {
-                unsafe { $sse42(buf $(, $arg)*) }
-            }
-        }
-
-        #[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            define_dispatch!(@guard buf, $scalar, ($($arg),*), $($min_len)?);
-            let f = feature_bits();
-            if f & FEAT_AVX512 != 0 {
-                if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { $avx512_small(buf $(, $arg)*) }
-                } else {
-                    unsafe { $avx512(buf $(, $arg)*) }
-                }
-            } else if f & FEAT_AVX2 != 0 {
-                if buf.len() < 80 {
-                    unsafe { $avx2_small(buf $(, $arg)*) }
-                } else {
+                },
+                x86_64_sse42: {
+                    let f = feature_bits();
+                    if f & FEAT_AVX512 != 0 {
+                        if buf.len() >= 32 && buf.len() < 64 {
+                            unsafe { $avx512_small(buf $(, $arg)*) }
+                        } else {
+                            unsafe { $avx512(buf $(, $arg)*) }
+                        }
+                    } else if f & FEAT_AVX2 != 0 {
+                        if buf.len() < 80 {
+                            unsafe { $avx2_small(buf $(, $arg)*) }
+                        } else {
+                            unsafe { $avx2(buf $(, $arg)*) }
+                        }
+                    } else {
+                        unsafe { $sse42(buf $(, $arg)*) }
+                    }
+                },
+                x86_64_none: {
+                    let f = feature_bits();
+                    if f & FEAT_AVX512 != 0 {
+                        if buf.len() >= 32 && buf.len() < 64 {
+                            unsafe { $avx512_small(buf $(, $arg)*) }
+                        } else {
+                            unsafe { $avx512(buf $(, $arg)*) }
+                        }
+                    } else if f & FEAT_AVX2 != 0 {
+                        if buf.len() < 80 {
+                            unsafe { $avx2_small(buf $(, $arg)*) }
+                        } else {
+                            unsafe { $avx2(buf $(, $arg)*) }
+                        }
+                    } else if f & FEAT_SSE42 != 0 {
+                        unsafe { $sse42(buf $(, $arg)*) }
+                    } else {
+                        unsafe { $scalar(buf $(, $arg)*) }
+                    }
+                },
+                x86_avx2: unsafe { $avx2(buf $(, $arg)*) },
+                x86_sse42: if feature_bits() & FEAT_AVX2 != 0 {
                     unsafe { $avx2(buf $(, $arg)*) }
-                }
-            } else if f & FEAT_SSE42 != 0 {
-                unsafe { $sse42(buf $(, $arg)*) }
-            } else {
-                unsafe { $scalar(buf $(, $arg)*) }
+                } else {
+                    unsafe { $sse42(buf $(, $arg)*) }
+                },
+                x86_none: {
+                    let f = feature_bits();
+                    if f & FEAT_AVX2 != 0 {
+                        unsafe { $avx2(buf $(, $arg)*) }
+                    } else if f & FEAT_SSE42 != 0 {
+                        unsafe { $sse42(buf $(, $arg)*) }
+                    } else {
+                        unsafe { $scalar(buf $(, $arg)*) }
+                    }
+                },
+                aarch64: unsafe { $neon(buf $(, $arg)*) },
+                other: unsafe { $scalar(buf $(, $arg)*) },
             }
-        }
-
-        #[cfg(all(target_arch = "x86", target_feature = "avx2"))]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            define_dispatch!(@guard buf, $scalar, ($($arg),*), $($min_len)?);
-            unsafe { $avx2(buf $(, $arg)*) }
-        }
-
-        #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            define_dispatch!(@guard buf, $scalar, ($($arg),*), $($min_len)?);
-            if feature_bits() & FEAT_AVX2 != 0 {
-                unsafe { $avx2(buf $(, $arg)*) }
-            } else {
-                unsafe { $sse42(buf $(, $arg)*) }
-            }
-        }
-
-        #[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            define_dispatch!(@guard buf, $scalar, ($($arg),*), $($min_len)?);
-            let f = feature_bits();
-            if f & FEAT_AVX2 != 0 {
-                unsafe { $avx2(buf $(, $arg)*) }
-            } else if f & FEAT_SSE42 != 0 {
-                unsafe { $sse42(buf $(, $arg)*) }
-            } else {
-                unsafe { $scalar(buf $(, $arg)*) }
-            }
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            unsafe { $neon(buf $(, $arg)*) }
-        }
-
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-        #[inline(always)]
-        pub(crate) unsafe fn $name(buf: &[u8] $(, $arg: $ty)*) -> $ret {
-            unsafe { $scalar(buf $(, $arg)*) }
         }
     };
 }

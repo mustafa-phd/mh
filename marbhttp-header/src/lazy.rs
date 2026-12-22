@@ -33,6 +33,31 @@ fn swar_zero_mask(x: u64) -> u64 {
 fn swar_eol_mask(chunk: u64) -> u64 {
     swar_zero_mask(chunk ^ 0x0d0d_0d0d_0d0d_0d0du64) | swar_zero_mask(chunk ^ 0x0a0a_0a0a_0a0a_0a0au64)
 }
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! blank_search_tail_loop {
+    ($width:literal, $step:literal, $ty:ty, $mask_clip:expr, $bp:ident, $total:expr, |$at:ident| $load_cr_lf:expr) => {
+        while $bp + 1 < $total {
+            let actual_bp = if $bp + $width <= $total { $bp } else { $total - $width };
+            let is_last = actual_bp + $width >= $total;
+            let $at = actual_bp;
+            let (crm, lfm): ($ty, $ty) = $load_cr_lf;
+            let mut blank: $ty = ((lfm << 1) & (lfm | (crm & (lfm >> 1)))) & $mask_clip;
+            if is_last {
+                let skip = ($bp + 1) - actual_bp;
+                if skip >= $width { break; }
+                blank &= !(((1 as $ty) << skip) - 1);
+            } else {
+                blank &= ((1 as $ty) << ($width - 1)) - 1;
+            }
+            if blank != 0 {
+                return Some(actual_bp + blank.trailing_zeros() as usize);
+            }
+            if is_last { break; }
+            $bp += $step;
+        }
+    };
+}
+
 // SAFETY: caller must have checked has_avx512(), total >= 64,
 // and 1 <= headers_start <= total with buf[headers_start - 1] == b'\n'.
 // All loads are in bounds: non-final blocks are 64 bytes inside the
@@ -53,30 +78,11 @@ unsafe fn blank_search_avx512(buf: &[u8], headers_start: usize, total: usize) ->
     let cr_vec = _mm512_set1_epi8(b'\r' as i8);
     let lf_vec = _mm512_set1_epi8(b'\n' as i8);
     let ptr = buf.as_ptr();
-    // Anchor at headers_start - 1 (guaranteed '\n' from request line), so
-    // every block's bit 0 holds the previous byte and bits 1..=62 have
-    // both b-1 and b+1 in-register with zero boundary carry checks.
     let mut bp = headers_start - 1;
-    while bp + 1 < total {
-        let actual_bp = if bp + 64 <= total { bp } else { total - 64 };
-        let is_last = actual_bp + 64 >= total;
-        let dat = unsafe { _mm512_loadu_si512(ptr.add(actual_bp) as *const __m512i) };
-        let crm = _mm512_cmpeq_epu8_mask(dat, cr_vec);
-        let lfm = _mm512_cmpeq_epu8_mask(dat, lf_vec);
-        let mut blank = (lfm << 1) & (lfm | (crm & (lfm >> 1)));
-        if is_last {
-            let skip = (bp + 1) - actual_bp;
-            if skip >= 64 { break; }
-            blank &= !((1u64 << skip) - 1);
-        } else {
-            // Bits 1..=62 have both b-1 and b+1 in-register; bit 63
-            // becomes bit 1 of the next block at bp + 62.
-            blank &= (1u64 << 63) - 1;
-        }
-        if blank != 0 { return Some(actual_bp + blank.trailing_zeros() as usize); }
-        if is_last { break; }
-        bp += 62;
-    }
+    blank_search_tail_loop!(64, 62, u64, u64::MAX, bp, total, |at| {
+        let dat = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
+        (_mm512_cmpeq_epu8_mask(dat, cr_vec), _mm512_cmpeq_epu8_mask(dat, lf_vec))
+    });
     None
 }
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
@@ -89,9 +95,6 @@ unsafe fn blank_search_avx2(buf: &[u8], headers_start: usize, total: usize) -> O
     let cr_vec = _mm256_set1_epi8(b'\r' as i8);
     let lf_vec = _mm256_set1_epi8(b'\n' as i8);
     let ptr = buf.as_ptr();
-    // Anchor at headers_start - 1 (guaranteed '\n' from request line), so
-    // every block's bit 0 holds the previous byte and bits 1..=62 (or 1..=30)
-    // have both b-1 and b+1 in-register with zero boundary carry checks.
     let mut bp = headers_start - 1;
     // 64-byte (2x AVX2) main loop.
     while bp + 64 <= total {
@@ -103,33 +106,20 @@ unsafe fn blank_search_avx2(buf: &[u8], headers_start: usize, total: usize) -> O
         let lf1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, lf_vec)) as u32 as u64;
         let crm = cr0 | (cr1 << 32);
         let lfm = lf0 | (lf1 << 32);
-        let blank = ((lfm << 1) & (lfm | (crm & (lfm >> 1)))) & ((1u64 << 63) - 1);
+        let blank = (lfm << 1) & (lfm | (crm & (lfm >> 1)));
         if blank != 0 {
             return Some(bp + blank.trailing_zeros() as usize);
         }
         bp += 62;
     }
     // 32-byte blocks + overlapping tail at total - 32.
-    while bp + 1 < total {
-        let actual_bp = if bp + 32 <= total { bp } else { total - 32 };
-        let is_last = actual_bp + 32 >= total;
-        let dat = unsafe { _mm256_loadu_si256(ptr.add(actual_bp) as *const __m256i) };
-        let crm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, cr_vec)) as u32;
-        let lfm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32;
-        let mut blank = (lfm << 1) & (lfm | (crm & (lfm >> 1)));
-        if is_last {
-            let skip = (bp + 1) - actual_bp;
-            if skip >= 32 { break; }
-            blank &= !((1u32 << skip) - 1);
-        } else {
-            blank &= (1u32 << 31) - 1;
-        }
-        if blank != 0 {
-            return Some(actual_bp + blank.trailing_zeros() as usize);
-        }
-        if is_last { break; }
-        bp += 30;
-    }
+    blank_search_tail_loop!(32, 30, u32, u32::MAX, bp, total, |at| {
+        let dat = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+        (
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, cr_vec)) as u32,
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32,
+        )
+    });
     None
 }
 // SAFETY: caller must have checked has_sse42(), total >= 16,
@@ -144,30 +134,14 @@ unsafe fn blank_search_sse42(buf: &[u8], headers_start: usize, total: usize) -> 
     let cr_vec = _mm_set1_epi8(b'\r' as i8);
     let lf_vec = _mm_set1_epi8(b'\n' as i8);
     let ptr = buf.as_ptr();
-    // Anchor at headers_start - 1 (guaranteed '\n' from request line), so
-    // every block's bit 0 holds the previous byte and bits 1..=14 have
-    // both b-1 and b+1 in-register with zero boundary carry checks.
     let mut bp = headers_start - 1;
-    while bp + 1 < total {
-        let actual_bp = if bp + 16 <= total { bp } else { total - 16 };
-        let is_last = actual_bp + 16 >= total;
-        let dat = unsafe { _mm_loadu_si128(ptr.add(actual_bp) as *const __m128i) };
-        let crm = (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, cr_vec)) as u32) & 0xFFFF;
-        let lfm = (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u32) & 0xFFFF;
-        let mut blank = ((lfm << 1) & (lfm | (crm & (lfm >> 1)))) & 0xFFFF;
-        if is_last {
-            let skip = (bp + 1) - actual_bp;
-            if skip >= 16 { break; }
-            blank &= !((1u32 << skip) - 1);
-        } else {
-            blank &= (1u32 << 15) - 1;
-        }
-        if blank != 0 {
-            return Some(actual_bp + blank.trailing_zeros() as usize);
-        }
-        if is_last { break; }
-        bp += 14;
-    }
+    blank_search_tail_loop!(16, 14, u32, 0xFFFFu32, bp, total, |at| {
+        let dat = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) };
+        (
+            (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, cr_vec)) as u32) & 0xFFFF,
+            (_mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u32) & 0xFFFF,
+        )
+    });
     None
 }
 #[cfg(target_arch = "aarch64")]
@@ -340,6 +314,24 @@ macro_rules! folded_line_tail {
     }};
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! has_folded_line_loop {
+    ($width:literal, $ty:ty, $bp:ident, $prev_lf:ident, $hs:expr, $he:expr, $total:expr, |$at:ident| $load:expr) => {{
+        while $bp + $width <= $he {
+            let $at = $bp;
+            let (lfm, wsm): ($ty, $ty) = $load;
+            if (((lfm << 1) | $prev_lf) & wsm) != 0 {
+                return true;
+            }
+            $prev_lf = lfm >> ($width - 1);
+            $bp += $width;
+        }
+        if $bp < $he {
+            folded_line_tail!($width, $ty, $bp, $hs, $he, $total, $prev_lf, |$at| $load);
+        }
+    }};
+}
+
 // SAFETY: caller must have checked has_avx512(), hs < he <= buf.len(),
 // buf.len() >= 64, and already checked buf[hs] for SP/HT.
 #[cfg(all(target_arch = "x86_64", any(test, all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
@@ -353,25 +345,13 @@ unsafe fn has_folded_line_avx512(buf: &[u8], hs: usize, he: usize) -> bool {
     let ht_vec = _mm512_set1_epi8(b'\t' as i8);
     let mut bp = hs;
     let mut prev_lf = 0u64;
-    while bp + 64 <= he {
-        let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
-        let lfm = _mm512_cmpeq_epu8_mask(dat, lf_vec);
-        let wsm = _mm512_cmpeq_epu8_mask(dat, sp_vec) | _mm512_cmpeq_epu8_mask(dat, ht_vec);
-        if (((lfm << 1) | prev_lf) & wsm) != 0 {
-            return true;
-        }
-        prev_lf = lfm >> 63;
-        bp += 64;
-    }
-    if bp < he {
-        folded_line_tail!(64, u64, bp, hs, he, total, prev_lf, |at| {
-            let dat = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
-            (
-                _mm512_cmpeq_epu8_mask(dat, lf_vec),
-                _mm512_cmpeq_epu8_mask(dat, sp_vec) | _mm512_cmpeq_epu8_mask(dat, ht_vec),
-            )
-        });
-    }
+    has_folded_line_loop!(64, u64, bp, prev_lf, hs, he, total, |at| {
+        let dat = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
+        (
+            _mm512_cmpeq_epu8_mask(dat, lf_vec),
+            _mm512_cmpeq_epu8_mask(dat, sp_vec) | _mm512_cmpeq_epu8_mask(dat, ht_vec),
+        )
+    });
     false
 }
 
@@ -408,25 +388,13 @@ unsafe fn has_folded_line_avx2(buf: &[u8], hs: usize, he: usize) -> bool {
         bp += 64;
     }
     let mut prev_lf32 = prev_lf as u32;
-    if bp + 32 <= he {
-        let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-        let lfm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32;
-        let wsm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, sp_vec), _mm256_cmpeq_epi8(dat, ht_vec))) as u32;
-        if (((lfm << 1) | prev_lf32) & wsm) != 0 {
-            return true;
-        }
-        prev_lf32 = lfm >> 31;
-        bp += 32;
-    }
-    if bp < he {
-        folded_line_tail!(32, u32, bp, hs, he, total, prev_lf32, |at| {
-            let dat = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
-            (
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32,
-                _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, sp_vec), _mm256_cmpeq_epi8(dat, ht_vec))) as u32,
-            )
-        });
-    }
+    has_folded_line_loop!(32, u32, bp, prev_lf32, hs, he, total, |at| {
+        let dat = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+        (
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(dat, lf_vec)) as u32,
+            _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, sp_vec), _mm256_cmpeq_epi8(dat, ht_vec))) as u32,
+        )
+    });
     false
 }
 
@@ -446,25 +414,13 @@ unsafe fn has_folded_line_sse42(buf: &[u8], hs: usize, he: usize) -> bool {
     let ht_vec = _mm_set1_epi8(b'\t' as i8);
     let mut bp = hs;
     let mut prev_lf = 0u16;
-    while bp + 16 <= he {
-        let dat = unsafe { _mm_loadu_si128(ptr.add(bp) as *const __m128i) };
-        let lfm = _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u16;
-        let wsm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, sp_vec), _mm_cmpeq_epi8(dat, ht_vec))) as u16;
-        if (((lfm << 1) | prev_lf) & wsm) != 0 {
-            return true;
-        }
-        prev_lf = lfm >> 15;
-        bp += 16;
-    }
-    if bp < he {
-        folded_line_tail!(16, u16, bp, hs, he, total, prev_lf, |at| {
-            let dat = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) };
-            (
-                _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u16,
-                _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, sp_vec), _mm_cmpeq_epi8(dat, ht_vec))) as u16,
-            )
-        });
-    }
+    has_folded_line_loop!(16, u16, bp, prev_lf, hs, he, total, |at| {
+        let dat = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) };
+        (
+            _mm_movemask_epi8(_mm_cmpeq_epi8(dat, lf_vec)) as u16,
+            _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, sp_vec), _mm_cmpeq_epi8(dat, ht_vec))) as u16,
+        )
+    });
     false
 }
 
@@ -483,25 +439,13 @@ unsafe fn has_folded_line_neon(buf: &[u8], hs: usize, he: usize) -> bool {
     let ht_vec = vdupq_n_u8(b'\t');
     let mut bp = hs;
     let mut prev_lf = 0u16;
-    while bp + 16 <= he {
-        let dat = unsafe { vld1q_u8(ptr.add(bp)) };
-        let lfm = unsafe { neon_movemask(vceqq_u8(dat, lf_vec), bit_mask) };
-        let wsm = unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, sp_vec), vceqq_u8(dat, ht_vec)), bit_mask) };
-        if (((lfm << 1) | prev_lf) & wsm) != 0 {
-            return true;
-        }
-        prev_lf = lfm >> 15;
-        bp += 16;
-    }
-    if bp < he {
-        folded_line_tail!(16, u16, bp, hs, he, total, prev_lf, |at| {
-            let dat = unsafe { vld1q_u8(ptr.add(at)) };
-            (
-                unsafe { neon_movemask(vceqq_u8(dat, lf_vec), bit_mask) },
-                unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, sp_vec), vceqq_u8(dat, ht_vec)), bit_mask) },
-            )
-        });
-    }
+    has_folded_line_loop!(16, u16, bp, prev_lf, hs, he, total, |at| {
+        let dat = unsafe { vld1q_u8(ptr.add(at)) };
+        (
+            unsafe { neon_movemask(vceqq_u8(dat, lf_vec), bit_mask) },
+            unsafe { neon_movemask(vorrq_u8(vceqq_u8(dat, sp_vec), vceqq_u8(dat, ht_vec)), bit_mask) },
+        )
+    });
     false
 }
 
@@ -845,6 +789,60 @@ unsafe fn find_eol_avx512(ptr: *const u8, start: usize, he: usize) -> usize {
     unsafe { find_eol_swar(ptr, p, he) }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! find_eol_unrolled {
+    (
+        $width:literal,
+        $width2:literal,
+        $ptr:expr,
+        $start:expr,
+        $he:expr,
+        load_eol: |$at:ident| $load_eol:expr,
+        movemask: |$v:ident| $movemask:expr,
+        or_vec: |$a:ident, $b:ident| $or_vec:expr $(,)?
+    ) => {{
+        let mut p = $start;
+        if p + $width <= $he {
+            let $at = p;
+            let $v = $load_eol;
+            let m = ($movemask) as u32;
+            if m != 0 {
+                return p + m.trailing_zeros() as usize;
+            }
+            p += $width;
+        }
+        while p + $width2 <= $he {
+            let $at = p;
+            let e0 = $load_eol;
+            let $at = p + $width;
+            let e1 = $load_eol;
+            let ($a, $b) = (e0, e1);
+            let $v = $or_vec;
+            if ($movemask) != 0 {
+                let $v = e0;
+                let m0 = ($movemask) as u32;
+                if m0 != 0 {
+                    return p + m0.trailing_zeros() as usize;
+                }
+                let $v = e1;
+                let m1 = ($movemask) as u32;
+                return p + $width + m1.trailing_zeros() as usize;
+            }
+            p += $width2;
+        }
+        if p + $width <= $he {
+            let $at = p;
+            let $v = $load_eol;
+            let m = ($movemask) as u32;
+            if m != 0 {
+                return p + m.trailing_zeros() as usize;
+            }
+            p += $width;
+        }
+        unsafe { find_eol_swar($ptr, p, $he) }
+    }};
+}
+
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -855,41 +853,19 @@ unsafe fn find_eol_avx2(ptr: *const u8, start: usize, he: usize) -> usize {
     use core::arch::x86::*;
     let cr_vec = _mm256_set1_epi8(b'\r' as i8);
     let lf_vec = _mm256_set1_epi8(b'\n' as i8);
-    let mut p = start;
-    if p + 32 <= he {
-        let dat = unsafe { _mm256_loadu_si256(ptr.add(p) as *const __m256i) };
-        let e = _mm256_or_si256(_mm256_cmpeq_epi8(dat, cr_vec), _mm256_cmpeq_epi8(dat, lf_vec));
-        let m = _mm256_movemask_epi8(e) as u32;
-        if m != 0 {
-            return p + m.trailing_zeros() as usize;
-        }
-        p += 32;
-    }
-    while p + 64 <= he {
-        let d0 = unsafe { _mm256_loadu_si256(ptr.add(p) as *const __m256i) };
-        let d1 = unsafe { _mm256_loadu_si256(ptr.add(p + 32) as *const __m256i) };
-        let e0 = _mm256_or_si256(_mm256_cmpeq_epi8(d0, cr_vec), _mm256_cmpeq_epi8(d0, lf_vec));
-        let e1 = _mm256_or_si256(_mm256_cmpeq_epi8(d1, cr_vec), _mm256_cmpeq_epi8(d1, lf_vec));
-        if _mm256_movemask_epi8(_mm256_or_si256(e0, e1)) != 0 {
-            let m0 = _mm256_movemask_epi8(e0) as u32;
-            if m0 != 0 {
-                return p + m0.trailing_zeros() as usize;
-            }
-            let m1 = _mm256_movemask_epi8(e1) as u32;
-            return p + 32 + m1.trailing_zeros() as usize;
-        }
-        p += 64;
-    }
-    if p + 32 <= he {
-        let dat = unsafe { _mm256_loadu_si256(ptr.add(p) as *const __m256i) };
-        let e = _mm256_or_si256(_mm256_cmpeq_epi8(dat, cr_vec), _mm256_cmpeq_epi8(dat, lf_vec));
-        let m = _mm256_movemask_epi8(e) as u32;
-        if m != 0 {
-            return p + m.trailing_zeros() as usize;
-        }
-        p += 32;
-    }
-    unsafe { find_eol_swar(ptr, p, he) }
+    find_eol_unrolled!(
+        32,
+        64,
+        ptr,
+        start,
+        he,
+        load_eol: |at| {
+            let dat = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+            _mm256_or_si256(_mm256_cmpeq_epi8(dat, cr_vec), _mm256_cmpeq_epi8(dat, lf_vec))
+        },
+        movemask: |v| _mm256_movemask_epi8(v),
+        or_vec: |a, b| _mm256_or_si256(a, b),
+    )
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -902,41 +878,19 @@ unsafe fn find_eol_sse42(ptr: *const u8, start: usize, he: usize) -> usize {
     use core::arch::x86::*;
     let cr_vec = _mm_set1_epi8(b'\r' as i8);
     let lf_vec = _mm_set1_epi8(b'\n' as i8);
-    let mut p = start;
-    if p + 16 <= he {
-        let dat = unsafe { _mm_loadu_si128(ptr.add(p) as *const __m128i) };
-        let e = _mm_or_si128(_mm_cmpeq_epi8(dat, cr_vec), _mm_cmpeq_epi8(dat, lf_vec));
-        let m = _mm_movemask_epi8(e) as u32;
-        if m != 0 {
-            return p + m.trailing_zeros() as usize;
-        }
-        p += 16;
-    }
-    while p + 32 <= he {
-        let d0 = unsafe { _mm_loadu_si128(ptr.add(p) as *const __m128i) };
-        let d1 = unsafe { _mm_loadu_si128(ptr.add(p + 16) as *const __m128i) };
-        let e0 = _mm_or_si128(_mm_cmpeq_epi8(d0, cr_vec), _mm_cmpeq_epi8(d0, lf_vec));
-        let e1 = _mm_or_si128(_mm_cmpeq_epi8(d1, cr_vec), _mm_cmpeq_epi8(d1, lf_vec));
-        if _mm_movemask_epi8(_mm_or_si128(e0, e1)) != 0 {
-            let m0 = _mm_movemask_epi8(e0) as u32;
-            if m0 != 0 {
-                return p + m0.trailing_zeros() as usize;
-            }
-            let m1 = _mm_movemask_epi8(e1) as u32;
-            return p + 16 + m1.trailing_zeros() as usize;
-        }
-        p += 32;
-    }
-    if p + 16 <= he {
-        let dat = unsafe { _mm_loadu_si128(ptr.add(p) as *const __m128i) };
-        let e = _mm_or_si128(_mm_cmpeq_epi8(dat, cr_vec), _mm_cmpeq_epi8(dat, lf_vec));
-        let m = _mm_movemask_epi8(e) as u32;
-        if m != 0 {
-            return p + m.trailing_zeros() as usize;
-        }
-        p += 16;
-    }
-    unsafe { find_eol_swar(ptr, p, he) }
+    find_eol_unrolled!(
+        16,
+        32,
+        ptr,
+        start,
+        he,
+        load_eol: |at| {
+            let dat = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) };
+            _mm_or_si128(_mm_cmpeq_epi8(dat, cr_vec), _mm_cmpeq_epi8(dat, lf_vec))
+        },
+        movemask: |v| _mm_movemask_epi8(v),
+        or_vec: |a, b| _mm_or_si128(a, b),
+    )
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1046,6 +1000,112 @@ macro_rules! header_tail_window {
     };
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn fold_byte(b: u8) -> (u8, u8) {
+    if b.is_ascii_alphabetic() { (0x20u8, b | 0x20) } else { (0x00u8, b) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! get_header_tail_check {
+    (
+        $width:literal,
+        $ty:ty,
+        $ptr:expr,
+        $bp:expr,
+        $hs:expr,
+        $he:expr,
+        $total:expr,
+        load: |$at:ident| $load:expr,
+        fm: |$dat_fm:ident| $fm:expr,
+        eolm: |$dat_eol:ident| $eolm:expr,
+        on_cand: |$base:ident, $cand:ident| $on_cand:expr $(,)?
+    ) => {
+        if $bp < $he {
+            let (actual_bp, valid_mask) = header_tail_window!($width, $ty, $bp, $hs, $he, $total);
+            let $at = actual_bp;
+            let dat = $load;
+            let $dat_fm = dat;
+            let fm: $ty = ($fm) & valid_mask;
+            if fm != 0 {
+                let $dat_eol = dat;
+                let eolm: $ty = $eolm;
+                let prev_eol: $ty = if actual_bp > $hs {
+                    let pb = unsafe { *$ptr.add(actual_bp - 1) };
+                    (pb == b'\n' || pb == b'\r') as $ty
+                } else {
+                    0 as $ty
+                };
+                let $cand = ((eolm << 1) | prev_eol) & fm;
+                if $cand != 0 {
+                    let $base = actual_bp;
+                    $on_cand;
+                }
+            }
+        }
+    };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! get_header_simd_body {
+    (
+        $width:literal,
+        $ty:ty,
+        $ptr:expr,
+        $hs:expr,
+        $he:expr,
+        $total:expr,
+        $nlen:expr,
+        $name:expr,
+        $last_fold:expr,
+        $last_target:expr,
+        $find_eol:ident,
+        load: |$at:ident| $load:expr,
+        main_fm: |$dat_mfm:ident| $main_fm:expr,
+        tail_fm: |$dat_tfm:ident| $tail_fm:expr,
+        eolm: |$dat_eol:ident| $eolm:expr $(,)?
+    ) => {{
+        let mut bp = $hs;
+        while bp + $width <= $he {
+            let $at = bp;
+            let dat = $load;
+            let $dat_mfm = dat;
+            let fm: $ty = $main_fm;
+            if fm != 0 {
+                let $dat_eol = dat;
+                let eolm: $ty = $eolm;
+                let prev_eol: $ty = if bp > $hs {
+                    let pb = unsafe { *$ptr.add(bp - 1) };
+                    (pb == b'\n' || pb == b'\r') as $ty
+                } else {
+                    0 as $ty
+                };
+                let cand = ((eolm << 1) | prev_eol) & fm;
+                if cand != 0 {
+                    check_candidates!($ptr, bp, cand, $nlen, $he, $name, $last_fold, $last_target, $find_eol);
+                }
+            }
+            bp += $width;
+        }
+        get_header_tail_check!(
+            $width,
+            $ty,
+            $ptr,
+            bp,
+            $hs,
+            $he,
+            $total,
+            load: |$at| $load,
+            fm: |$dat_tfm| $tail_fm,
+            eolm: |$dat_eol| $eolm,
+            on_cand: |base, cand| {
+                check_candidates!($ptr, base, cand, $nlen, $he, $name, $last_fold, $last_target, $find_eol);
+            },
+        );
+        None
+    }};
+}
+
 // SAFETY: caller must have checked has_avx512(), hs < he <= buf.len(),
 // buf.len() >= 64, !name.is_empty(), and !name_has_forbidden_byte(name).
 // Assumes line 0 (at hs) was already checked by first_line_match_fast.
@@ -1060,52 +1120,19 @@ unsafe fn get_header_avx512(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Op
     let total = buf.len();
     let ptr = buf.as_ptr();
     let nlen = name.len();
-    let b0 = unsafe { *name.get_unchecked(0) };
-    let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
-    let blast = unsafe { *name.get_unchecked(nlen - 1) };
-    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
+    let (fold_mask, target) = fold_byte(unsafe { *name.get_unchecked(0) });
+    let (last_fold, last_target) = fold_byte(unsafe { *name.get_unchecked(nlen - 1) });
     let cr_vec = _mm512_set1_epi8(b'\r' as i8);
     let lf_vec = _mm512_set1_epi8(b'\n' as i8);
     let fold_vec = _mm512_set1_epi8(fold_mask as i8);
     let target_vec = _mm512_set1_epi8(target as i8);
-    let mut bp = hs;
-    while bp + 64 <= he {
-        let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
-        let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec);
-        if fm != 0 {
-            let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
-            let prev_eol = if bp > hs {
-                let pb = unsafe { *ptr.add(bp - 1) };
-                (pb == b'\n' || pb == b'\r') as u64
-            } else {
-                0u64
-            };
-            let cand = ((eolm << 1) | prev_eol) & fm;
-            if cand != 0 {
-                check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, find_eol_avx512);
-            }
-        }
-        bp += 64;
-    }
-    if bp < he {
-        let (actual_bp, valid_mask) = header_tail_window!(64, u64, bp, hs, he, total);
-        let dat = unsafe { _mm512_loadu_si512(ptr.add(actual_bp) as *const __m512i) };
-        let fm = _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec) & valid_mask;
-        if fm != 0 {
-            let eolm = _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec);
-            let prev_eol = if actual_bp > hs {
-                let pb = unsafe { *ptr.add(actual_bp - 1) };
-                (pb == b'\n' || pb == b'\r') as u64
-            } else {
-                0u64
-            };
-            let cand = ((eolm << 1) | prev_eol) & fm;
-            if cand != 0 {
-                check_candidates!(ptr, actual_bp, cand, nlen, he, name, last_fold, last_target, find_eol_avx512);
-            }
-        }
-    }
-    None
+    get_header_simd_body!(
+        64, u64, ptr, hs, he, total, nlen, name, last_fold, last_target, find_eol_avx512,
+        load: |at| unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) },
+        main_fm: |dat| _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec),
+        tail_fm: |dat| _mm512_cmpeq_epu8_mask(_mm512_or_si512(dat, fold_vec), target_vec),
+        eolm: |dat| _mm512_cmpeq_epu8_mask(dat, lf_vec) | _mm512_cmpeq_epu8_mask(dat, cr_vec),
+    )
 }
 
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
@@ -1156,12 +1183,9 @@ unsafe fn get_header_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
     let total = buf.len();
     let ptr = buf.as_ptr();
     let nlen = name.len();
-    let b0 = unsafe { *name.get_unchecked(0) };
-    let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
-    let b1 = if nlen >= 2 { unsafe { *name.get_unchecked(1) } } else { b':' };
-    let (fold1_mask, target1) = if b1.is_ascii_alphabetic() { (0x20u8, b1 | 0x20) } else { (0x00u8, b1) };
-    let blast = unsafe { *name.get_unchecked(nlen - 1) };
-    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
+    let (fold_mask, target) = fold_byte(unsafe { *name.get_unchecked(0) });
+    let (fold1_mask, target1) = fold_byte(if nlen >= 2 { unsafe { *name.get_unchecked(1) } } else { b':' });
+    let (last_fold, last_target) = fold_byte(unsafe { *name.get_unchecked(nlen - 1) });
     let cr_vec = _mm256_set1_epi8(b'\r' as i8);
     let lf_vec = _mm256_set1_epi8(b'\n' as i8);
     let fold_vec = _mm256_set1_epi8(fold_mask as i8);
@@ -1212,26 +1236,17 @@ unsafe fn get_header_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
         }
         bp += 32;
     }
-    if bp < he {
-        let (actual_bp, valid_mask) = header_tail_window!(32, u32, bp, hs, he, total);
-        let dat = unsafe { _mm256_loadu_si256(ptr.add(actual_bp) as *const __m256i) };
-        let fm = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32) & valid_mask;
-        if fm != 0 {
-            let eolm = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32;
-            let prev = if actual_bp > hs {
-                let pb = unsafe { *ptr.add(actual_bp - 1) };
-                (pb == b'\n' || pb == b'\r') as u32
-            } else {
-                0u32
-            };
-            let cand = ((eolm << 1) | prev) & fm;
-            if cand != 0 {
-                if let Some(span) = unsafe { check_candidates_avx2(ptr, actual_bp, cand as u64, he, name, last_fold, last_target) } {
-                    return Some(span);
-                }
+    get_header_tail_check!(
+        32, u32, ptr, bp, hs, he, total,
+        load: |at| unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) },
+        fm: |dat| _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(dat, fold_vec), target_vec)) as u32,
+        eolm: |dat| _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(dat, lf_vec), _mm256_cmpeq_epi8(dat, cr_vec))) as u32,
+        on_cand: |base, cand| {
+            if let Some(span) = unsafe { check_candidates_avx2(ptr, base, cand as u64, he, name, last_fold, last_target) } {
+                return Some(span);
             }
-        }
-    }
+        },
+    );
     None
 }
 
@@ -1248,52 +1263,19 @@ unsafe fn get_header_sse42(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opt
     let total = buf.len();
     let ptr = buf.as_ptr();
     let nlen = name.len();
-    let b0 = unsafe { *name.get_unchecked(0) };
-    let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
-    let blast = unsafe { *name.get_unchecked(nlen - 1) };
-    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
+    let (fold_mask, target) = fold_byte(unsafe { *name.get_unchecked(0) });
+    let (last_fold, last_target) = fold_byte(unsafe { *name.get_unchecked(nlen - 1) });
     let cr_vec = _mm_set1_epi8(b'\r' as i8);
     let lf_vec = _mm_set1_epi8(b'\n' as i8);
     let fold_vec = _mm_set1_epi8(fold_mask as i8);
     let target_vec = _mm_set1_epi8(target as i8);
-    let mut bp = hs;
-    while bp + 16 <= he {
-        let dat = unsafe { _mm_loadu_si128(ptr.add(bp) as *const __m128i) };
-        let fm = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16;
-        if fm != 0 {
-            let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
-            let prev_eol = if bp > hs {
-                let pb = unsafe { *ptr.add(bp - 1) };
-                (pb == b'\n' || pb == b'\r') as u16
-            } else {
-                0u16
-            };
-            let cand = ((eolm << 1) | prev_eol) & fm;
-            if cand != 0 {
-                check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, find_eol_sse42);
-            }
-        }
-        bp += 16;
-    }
-    if bp < he {
-        let (actual_bp, valid_mask) = header_tail_window!(16, u16, bp, hs, he, total);
-        let dat = unsafe { _mm_loadu_si128(ptr.add(actual_bp) as *const __m128i) };
-        let fm = (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16) & valid_mask;
-        if fm != 0 {
-            let eolm = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16;
-            let prev_eol = if actual_bp > hs {
-                let pb = unsafe { *ptr.add(actual_bp - 1) };
-                (pb == b'\n' || pb == b'\r') as u16
-            } else {
-                0u16
-            };
-            let cand = ((eolm << 1) | prev_eol) & fm;
-            if cand != 0 {
-                check_candidates!(ptr, actual_bp, cand, nlen, he, name, last_fold, last_target, find_eol_sse42);
-            }
-        }
-    }
-    None
+    get_header_simd_body!(
+        16, u16, ptr, hs, he, total, nlen, name, last_fold, last_target, find_eol_sse42,
+        load: |at| unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) },
+        main_fm: |dat| _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16,
+        tail_fm: |dat| _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(dat, fold_vec), target_vec)) as u16,
+        eolm: |dat| _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(dat, lf_vec), _mm_cmpeq_epi8(dat, cr_vec))) as u16,
+    )
 }
 
 // SAFETY: caller must be on aarch64 with NEON, hs < he <= buf.len(),
@@ -1307,57 +1289,29 @@ unsafe fn get_header_neon(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Opti
     let total = buf.len();
     let ptr = buf.as_ptr();
     let nlen = name.len();
-    let b0 = unsafe { *name.get_unchecked(0) };
-    let (fold_mask, target) = if b0.is_ascii_alphabetic() { (0x20u8, b0 | 0x20) } else { (0x00u8, b0) };
-    let blast = unsafe { *name.get_unchecked(nlen - 1) };
-    let (last_fold, last_target) = if blast.is_ascii_alphabetic() { (0x20u8, blast | 0x20) } else { (0x00u8, blast) };
+    let (fold_mask, target) = fold_byte(unsafe { *name.get_unchecked(0) });
+    let (last_fold, last_target) = fold_byte(unsafe { *name.get_unchecked(nlen - 1) });
     let bit_mask = unsafe { vld1q_u8(BIT_MASK.as_ptr()) };
     let cr_vec = vdupq_n_u8(b'\r');
     let lf_vec = vdupq_n_u8(b'\n');
     let fold_vec = vdupq_n_u8(fold_mask);
     let target_vec = vdupq_n_u8(target);
-    let mut bp = hs;
-    while bp + 16 <= he {
-        let dat = unsafe { vld1q_u8(ptr.add(bp)) };
-        let fm_v = vceqq_u8(vorrq_u8(dat, fold_vec), target_vec);
-        if vmaxvq_u8(fm_v) != 0 {
-            let fm = unsafe { neon_movemask(fm_v, bit_mask) };
+    get_header_simd_body!(
+        16, u16, ptr, hs, he, total, nlen, name, last_fold, last_target, find_eol_neon,
+        load: |at| unsafe { vld1q_u8(ptr.add(at)) },
+        main_fm: |dat| {
+            let fm_v = vceqq_u8(vorrq_u8(dat, fold_vec), target_vec);
+            if vmaxvq_u8(fm_v) != 0 { unsafe { neon_movemask(fm_v, bit_mask) } } else { 0u16 }
+        },
+        tail_fm: |dat| {
+            let fm_v = vceqq_u8(vorrq_u8(dat, fold_vec), target_vec);
+            unsafe { neon_movemask(fm_v, bit_mask) }
+        },
+        eolm: |dat| {
             let eol_v = vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec));
-            let eolm = unsafe { neon_movemask(eol_v, bit_mask) };
-            let prev_eol = if bp > hs {
-                let pb = unsafe { *ptr.add(bp - 1) };
-                (pb == b'\n' || pb == b'\r') as u16
-            } else {
-                0u16
-            };
-            let cand = ((eolm << 1) | prev_eol) & fm;
-            if cand != 0 {
-                check_candidates!(ptr, bp, cand, nlen, he, name, last_fold, last_target, find_eol_neon);
-            }
-        }
-        bp += 16;
-    }
-    if bp < he {
-        let (actual_bp, valid_mask) = header_tail_window!(16, u16, bp, hs, he, total);
-        let dat = unsafe { vld1q_u8(ptr.add(actual_bp)) };
-        let fm_v = vceqq_u8(vorrq_u8(dat, fold_vec), target_vec);
-        let fm = unsafe { neon_movemask(fm_v, bit_mask) } & valid_mask;
-        if fm != 0 {
-            let eol_v = vorrq_u8(vceqq_u8(dat, lf_vec), vceqq_u8(dat, cr_vec));
-            let eolm = unsafe { neon_movemask(eol_v, bit_mask) };
-            let prev_eol = if actual_bp > hs {
-                let pb = unsafe { *ptr.add(actual_bp - 1) };
-                (pb == b'\n' || pb == b'\r') as u16
-            } else {
-                0u16
-            };
-            let cand = ((eolm << 1) | prev_eol) & fm;
-            if cand != 0 {
-                check_candidates!(ptr, actual_bp, cand, nlen, he, name, last_fold, last_target, find_eol_neon);
-            }
-        }
-    }
-    None
+            unsafe { neon_movemask(eol_v, bit_mask) }
+        },
+    )
 }
 #[inline(never)]
 fn get_header_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span> {
@@ -1565,55 +1519,19 @@ macro_rules! get_header_checked_mask_loop {
 #[cfg(all(target_arch = "x86_64", any(test, all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
 unsafe fn get_header_checked_avx512(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
-    use core::arch::x86_64::*;
     let total = buf.len();
     let ptr = buf.as_ptr();
-    let le32_vec = _mm512_set1_epi8(32i8);
-    let tab_vec = _mm512_set1_epi8(9i8);
-    let del_vec = _mm512_set1_epi8(127i8);
-    let lo_vec = _mm512_set1_epi8(15i8);
-    let zero_vec = _mm512_setzero_si512();
-    let tchar_a_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
-    let tchar_b_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
     let nlen = name.len();
-    let mut block_end = 0usize;
-    let mut bad_name_mask = 0u64;
-    let mut bad_val_mask = 0u64;
+    crate::simd::simd_block_scanner!(@init avx512, eager, sc, crate::simd::TCHAR_A.as_ptr(), block_end, bad_name_mask, bad_val_mask);
     macro_rules! ensure_name {
-        ($p:expr) => {{
-            if !($p < block_end) {
-                let bp = if total - $p >= 64 { $p } else { total - 64 };
-                block_end = bp + 64;
-                let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
-                let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
-                bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
-            }
-        }};
+        ($p:expr) => {
+            crate::simd::simd_block_scanner!(@ensure_name avx512, 64, eager, sc, ptr, total, $p, block_end, bad_name_mask, bad_val_mask)
+        };
     }
     macro_rules! ensure_value {
-        ($p:ident) => {{
-            if !($p < block_end) {
-                loop {
-                    let is_full = total - $p >= 64;
-                    let bp = if is_full { $p } else { total - 64 };
-                    let dat = unsafe { _mm512_loadu_si512(ptr.add(bp) as *const __m512i) };
-                    let m = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
-                    if is_full && m == 0 {
-                        $p += 64;
-                        if $p >= he { return Err(Error::Invalid); }
-                        continue;
-                    }
-                    block_end = bp + 64;
-                    bad_val_mask = m;
-                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
-                    break;
-                }
-            }
-        }};
+        ($p:ident) => {
+            crate::simd::simd_block_scanner!(@ensure_value avx512, 64, eager, sc, ptr, total, he, $p, block_end, bad_name_mask, bad_val_mask, Err(Error::Invalid))
+        };
     }
     get_header_checked_mask_loop! {
         ptr: ptr,
@@ -1633,66 +1551,19 @@ unsafe fn get_header_checked_avx512(buf: &[u8], hs: usize, he: usize, name: &[u8
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
 #[target_feature(enable = "avx2")]
 unsafe fn get_header_checked_avx2(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Result<Option<Span>, Error> {
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
     let total = buf.len();
     let ptr = buf.as_ptr();
-    let lt20_vec = _mm256_set1_epi8(0x1f);
-    let tab_vec = _mm256_set1_epi8(0x09);
-    let del_vec = _mm256_set1_epi8(0x7f);
-    let lo_vec = _mm256_set1_epi8(0x0f);
-    let zero_vec = _mm256_setzero_si256();
-    let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
-    let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
     let nlen = name.len();
-    let mut block_end = 0usize;
-    let mut bad_name_mask = 0u32;
-    let mut bad_val_mask = 0u32;
+    crate::simd::simd_block_scanner!(@init avx2, eager, sc, crate::simd::TCHAR_A.as_ptr(), block_end, bad_name_mask, bad_val_mask);
     macro_rules! ensure_name {
-        ($p:expr) => {{
-            if !($p < block_end) {
-                let bp = if total - $p >= 32 { $p } else { total - 32 };
-                block_end = bp + 32;
-                let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
-                let tab = _mm256_cmpeq_epi8(dat, tab_vec);
-                let del = _mm256_cmpeq_epi8(dat, del_vec);
-                let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-                bad_val_mask = _mm256_movemask_epi8(bad_v) as u32;
-            }
-        }};
+        ($p:expr) => {
+            crate::simd::simd_block_scanner!(@ensure_name avx2, 32, eager, sc, ptr, total, $p, block_end, bad_name_mask, bad_val_mask)
+        };
     }
     macro_rules! ensure_value {
-        ($p:ident) => {{
-            if !($p < block_end) {
-                loop {
-                    let is_full = total - $p >= 32;
-                    let bp = if is_full { $p } else { total - 32 };
-                    let dat = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-                    let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
-                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
-                    let del = _mm256_cmpeq_epi8(dat, del_vec);
-                    let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-                    let m = _mm256_movemask_epi8(bad_v) as u32;
-                    if is_full && m == 0 {
-                        $p += 32;
-                        if $p >= he { return Err(Error::Invalid); }
-                        continue;
-                    }
-                    block_end = bp + 32;
-                    bad_val_mask = m;
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                    break;
-                }
-            }
-        }};
+        ($p:ident) => {
+            crate::simd::simd_block_scanner!(@ensure_value avx2, 32, eager, sc, ptr, total, he, $p, block_end, bad_name_mask, bad_val_mask, Err(Error::Invalid))
+        };
     }
     get_header_checked_mask_loop! {
         ptr: ptr,
