@@ -162,8 +162,11 @@ fn header_slice_checked_at<'a>(headers: &[Header], count: usize, buf: &'a [u8], 
 }
 #[inline]
 fn get_header_in<'a>(headers: &[Header], buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let nlen = name.len();
     for h in headers {
-        if h.name.as_slice(buf).eq_ignore_ascii_case(name) {
+        if h.name.len as usize == nlen
+            && crate::lazy::name_eq_ci_unchecked(h.name.as_slice(buf), name)
+        {
             return Some(h.value.as_slice(buf));
         }
     }
@@ -734,6 +737,8 @@ pub fn parse_headers_resume(buf: &[u8], out: &mut [Header], cursor: &mut ParseCu
         )
     ))
 ))]
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn scalar_parse_request(
     buf: &[u8],
     out: &mut RequestHead,
@@ -752,6 +757,8 @@ pub(crate) unsafe fn scalar_parse_request(
         )
     ))
 ))]
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn scalar_parse_request_fused(
     buf: &[u8],
     out: &mut RequestHead,
@@ -801,6 +808,8 @@ unsafe fn scalar_parse_request_accum<const FUSED: bool>(
         )
     ))
 ))]
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn scalar_parse_response(
     buf: &[u8],
     out: &mut ResponseHead,
@@ -819,6 +828,8 @@ pub(crate) unsafe fn scalar_parse_response(
         )
     ))
 ))]
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn scalar_parse_response_fused(
     buf: &[u8],
     out: &mut ResponseHead,
@@ -1371,6 +1382,7 @@ pub(crate) fn path_stop_mask(x: u64) -> u64 {
         & 0x8080_8080_8080_8080u64
 }
 
+#[cfg(test)]
 pub(crate) fn path_valid(span: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 8 <= span.len() {
@@ -6327,6 +6339,111 @@ mod wave_b2_h3_tests {
                     "feature_bits() must detect runtime AVX2 for dispatch-floor upgrade",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wave_b2_simd_underscore_path_and_lookup_parity() {
+        // 1. TCHAR_A_NO_US 256-byte oracle.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        for b in 0..=255u8 {
+            let got = (crate::simd::TCHAR_A_NO_US[(b & 0xf) as usize]
+                & crate::simd::TCHAR_B[(b >> 4) as usize])
+                != 0;
+            let expected = b.is_ascii_alphanumeric()
+                || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'`' | b'|' | b'~');
+            assert_eq!(got, expected, "TCHAR_A_NO_US mismatch at {b:#x}");
+        }
+
+        // 2. Fused underscore edge cases across 32/64/80/128B boundaries.
+        let cfg = SecureConfig::new().with_strict_no_underscores(true);
+        let cfg_allow = SecureConfig::new().with_strict_no_underscores(false);
+        for pad in [0usize, 16, 48, 80, 128] {
+            let p = vec![b'a'; pad];
+            let cases: &[(&[u8], bool)] = &[
+                (&[b"GET / HTTP/1.1\r\nHost: x\r\nX-P: ", &p[..], b"\r\nX_U: 1\r\n\r\n"].concat(), false),
+                (&[b"GET / HTTP/1.1\r\nHost: x\r\nX-P: ", &p[..], b"\r\nX_U"].concat(), false),
+                (&[b"GET / HTTP/1.1\r\nHost: x\r\nX-P: ", &p[..], b"\r\nX_U@: 1\r\n\r\n"].concat(), false),
+                (&[b"GET / HTTP/1.1\r\nHost: x\r\nX-P: ", &p[..], b"\nX_U: 1\r\n\r\n"].concat(), true),
+                (&[b"GET / HTTP/1.1\r\nHost: x\r\nX-P: ", &p[..], b"\r\nX_U: 1\n\r\n"].concat(), true),
+            ];
+            for (ci, &(buf, allow_us)) in cases.iter().enumerate() {
+                let c = if allow_us { &cfg_allow } else { &cfg };
+                let mut o1 = Request::default();
+                let mut head2 = RequestHead::default();
+                let r_disp = parse_request_secure(buf, &mut o1, c);
+                let mut h = [Header::default(); MAX_HEADERS];
+                let mut st = marbhttp_header_secure::FramingState::new(c);
+                let r_scal = unsafe {
+                    crate::span::scalar_parse_request_fused(buf, &mut head2, h.as_mut_ptr(), MAX_HEADERS, &mut st)
+                };
+                let disp_key = r_disp.map(|s| match s {
+                    SecureStatus::Complete(o) => Some(o.consumed),
+                    SecureStatus::Partial => None,
+                });
+                let scal_key = match r_scal {
+                    Ok(n) => st
+                        .finish(buf, Some(head2.method), Some(head2.path), head2.version, None)
+                        .map(|_| Some(n)),
+                    Err(Error::Incomplete) => Ok(None),
+                    Err(Error::Invalid) => Err(SecureError::Parse(SecParseError::Invalid)),
+                    Err(Error::TooManyHeaders) => Err(SecureError::Parse(SecParseError::TooManyHeaders)),
+                };
+                assert_eq!(disp_key, scal_key, "fused underscore pad={pad} ci={ci}");
+            }
+        }
+        // Header cap overflow after underscore in fused mode.
+        let mut many = b"GET / HTTP/1.1\r\nHost: x\r\nX_U: 1\r\n".to_vec();
+        for i in 0..=MAX_HEADERS {
+            many.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"\r\n");
+        let mut out_cap = Request::default();
+        assert_eq!(
+            parse_request_secure(&many, &mut out_cap, &cfg_allow),
+            Err(SecureError::TooLarge),
+        );
+
+        // 3. Request-line path AVX2 vs scalar parity (empty, short, 32/64/96B, invalid before EOF).
+        for plen in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96] {
+            let mut req = b"GET ".to_vec();
+            if plen > 0 {
+                req.push(b'/');
+                req.resize(4 + plen, b'p');
+            }
+            let mut ok_req = req.clone();
+            ok_req.extend_from_slice(b" HTTP/1.1\r\nHost: a.example\r\nX-Pad: 0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n");
+            let (mut s_out, mut d_out) = (Request::default(), Request::default());
+            assert_eq!(parse_request(&ok_req, &mut d_out), test_support::scalar_req(&ok_req, &mut s_out), "path len={plen}");
+            assert_eq!(d_out, s_out);
+
+            if plen >= 2 {
+                let mut bad = req.clone();
+                bad[4 + plen - 1] = 0x7f; // invalid before EOF (no space/version)
+                let (mut s2, mut d2) = (Request::default(), Request::default());
+                assert_eq!(parse_request(&bad, &mut d2), test_support::scalar_req(&bad, &mut s2), "bad eof path len={plen}");
+            }
+        }
+
+        // 4. span::get_header length-first SWAR lookup edge cases (1..32B, non-alpha 0x20-diff pairs).
+        let mut lbuf = b"GET / HTTP/1.1\r\n".to_vec();
+        for len in 1..=32usize {
+            let name: Vec<u8> = (0..len).map(|i| b'A' + (i % 26) as u8).collect();
+            lbuf.extend_from_slice(&name);
+            lbuf.extend_from_slice(format!(": v{len}\r\n").as_bytes());
+        }
+        lbuf.extend_from_slice(b"X-0-!-'-_: nonalpha\r\n\r\n");
+        let mut lreq = Request::default();
+        parse_request(&lbuf, &mut lreq).unwrap();
+        assert_eq!(lreq.get_header(&lbuf, b""), None);
+        for len in 1..=32usize {
+            let q: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            assert_eq!(lreq.get_header(&lbuf, &q), Some(format!("v{len}").as_bytes()));
+        }
+        assert_eq!(lreq.get_header(&lbuf, b"x-0-!-'-_"), Some(b"nonalpha".as_slice()));
+        // 0x20-diff non-alpha pairs must NOT match ('0' vs 'P', '!' vs 'A', '\'' vs '`', '_' vs '\x7f').
+        for bad_q in [&b"X-P-!-'-_"[..], b"X-0-A-'-_", b"X-0-!-`-_"] {
+            assert_eq!(lreq.get_header(&lbuf, bad_q), None);
         }
     }
 }
