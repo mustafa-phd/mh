@@ -4,8 +4,10 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use marbhttp_body::{ChunkedDecoder, ClDecoder, Step};
-use marbhttp_body_secure::{SecureChunkedDecoder, SecureClDecoder};
+use marbhttp_body::{BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Step};
+use marbhttp_body_secure::{
+    SecureBodyDecoder, SecureChunkedDecoder, SecureClDecoder, SecureCloseDelimitedDecoder,
+};
 
 pub mod diff_oracle;
 pub mod timing;
@@ -163,39 +165,34 @@ pub fn build_http_request_payloads(
 pub trait StepDecoder {
     const ADVANCE_ON_DATA_BOUNDARY: bool;
     fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a>;
-}
-
-impl StepDecoder for ChunkedDecoder {
-    const ADVANCE_ON_DATA_BOUNDARY: bool = false;
     #[inline]
-    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
-        self.step(buf).unwrap()
+    fn finish_eof_ok(&mut self) {}
+    #[inline]
+    fn is_done_ok(&self) -> bool {
+        true
     }
 }
 
-impl StepDecoder for SecureChunkedDecoder {
-    const ADVANCE_ON_DATA_BOUNDARY: bool = false;
-    #[inline]
-    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
-        self.step(buf).unwrap()
-    }
+macro_rules! impl_step_decoder {
+    ($($ty:ty => $adv:expr $(, eof: $eof:tt)?);* $(;)?) => {$(
+        impl StepDecoder for $ty {
+            const ADVANCE_ON_DATA_BOUNDARY: bool = $adv;
+            #[inline] fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> { self.step(buf).unwrap() }
+            $(impl_step_decoder!(@eof $eof);)?
+        }
+    )*};
+    (@eof true) => {
+        #[inline] fn finish_eof_ok(&mut self) { self.finish_eof().unwrap(); }
+        #[inline] fn is_done_ok(&self) -> bool { self.is_done() }
+    };
 }
 
-impl StepDecoder for ClDecoder {
-    const ADVANCE_ON_DATA_BOUNDARY: bool = true;
-    #[inline]
-    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
-        self.step(buf).unwrap()
-    }
-}
-
-impl StepDecoder for SecureClDecoder {
-    const ADVANCE_ON_DATA_BOUNDARY: bool = true;
-    #[inline]
-    fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a> {
-        self.step(buf).unwrap()
-    }
-}
+impl_step_decoder!(
+    ChunkedDecoder => false; SecureChunkedDecoder => false;
+    ClDecoder => true; SecureClDecoder => true;
+    BodyDecoder => true, eof: true; SecureBodyDecoder => true, eof: true;
+    CloseDelimitedDecoder => true, eof: true; SecureCloseDelimitedDecoder => true, eof: true;
+);
 
 #[inline]
 pub fn run_step_full_with_trailers<D: StepDecoder>(
