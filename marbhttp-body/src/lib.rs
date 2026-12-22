@@ -1015,6 +1015,16 @@ impl ChunkedPullCore {
         }
     }
     #[inline(always)]
+    pub fn reset(&mut self) {
+        self.state = ChunkPullState::Size;
+        self.remaining = 0;
+        self.total = 0;
+        self.advance = 0;
+        self.read = 0;
+        self.trailer_cursor = 0;
+        self.trailer_count = 0;
+    }
+    #[inline(always)]
     pub fn is_done(&self) -> bool { self.state == ChunkPullState::Done }
     #[inline(always)]
     pub fn commit_advance(&mut self, adv: usize) -> Result<(), BodyError> {
@@ -1345,6 +1355,12 @@ impl ChunkedDecoder {
     pub fn new(config: BodyConfig) -> Self {
         ChunkedDecoder { core: ChunkedPullCore::new(config) }
     }
+    /// Resets the decoder to the start of a new chunked message while
+    /// preserving its [`BodyConfig`].
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.core.reset();
+    }
     #[inline(always)]
     pub fn total_decoded(&self) -> u64 { self.core.total }
     #[inline(always)]
@@ -1481,6 +1497,12 @@ impl InPlaceChunkedDecoder {
     pub fn new(config: BodyConfig) -> Self {
         InPlaceChunkedDecoder { core: ChunkedPullCore::new(config) }
     }
+    /// Resets the decoder to the start of a new chunked message while
+    /// preserving its [`BodyConfig`].
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.core.reset();
+    }
     #[inline(always)]
     pub fn total_decoded(&self) -> u64 { self.core.total }
     #[inline(always)]
@@ -1616,6 +1638,20 @@ impl ClDecoder {
         if content_length > config.max_body { return Err(BodyError::BodyTooLarge); }
         Ok(ClDecoder { remaining: content_length, total: 0, advance: 0 })
     }
+    /// Resets the decoder for a new `Content-Length` message, enforcing
+    /// `config.max_body`. On [`BodyError::BodyTooLarge`], clears all prior
+    /// message counters so no stale bytes or counts leak.
+    #[inline(always)]
+    pub fn reset(&mut self, content_length: u64, config: BodyConfig) -> Result<(), BodyError> {
+        self.remaining = 0;
+        self.total = 0;
+        self.advance = 0;
+        if content_length > config.max_body {
+            return Err(BodyError::BodyTooLarge);
+        }
+        self.remaining = content_length;
+        Ok(())
+    }
     #[inline(always)]
     pub fn remaining(&self) -> u64 { self.remaining }
     #[inline(always)]
@@ -1688,6 +1724,13 @@ impl CloseDelimitedDecoder {
             done: false,
         }
     }
+    /// Resets the decoder to the start of a new close-delimited body while
+    /// preserving `max_body`.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.total = 0;
+        self.done = false;
+    }
     #[inline(always)]
     pub const fn total_decoded(&self) -> u64 { self.total }
     #[inline(always)]
@@ -1716,6 +1759,162 @@ impl CloseDelimitedDecoder {
         }
         self.total += len;
         Ok(Step::Data { data: buf, consumed: buf.len() })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BodyDecoderInner {
+    NoBody,
+    ContentLength(ClDecoder),
+    Chunked(ChunkedDecoder),
+    CloseDelimited(CloseDelimitedDecoder),
+}
+
+/// Unified, stack-allocated streaming HTTP/1.1 body decoder supporting all four
+/// [`Framing`] modes (`NoBody`, `ContentLength`, `Chunked`, `CloseDelimited`)
+/// with config-preserving [`Self::reset`] for keep-alive connection reuse.
+#[derive(Clone, Debug)]
+pub struct BodyDecoder {
+    config: BodyConfig,
+    inner: BodyDecoderInner,
+}
+impl BodyDecoder {
+    /// Constructs a unified decoder for `framing` with limits from `config`.
+    /// Rejects `Framing::ContentLength(n)` when `n > config.max_body` with
+    /// [`BodyError::BodyTooLarge`].
+    #[inline]
+    pub fn new(framing: Framing, config: BodyConfig) -> Result<Self, BodyError> {
+        let inner = match framing {
+            Framing::NoBody => BodyDecoderInner::NoBody,
+            Framing::ContentLength(len) => BodyDecoderInner::ContentLength(ClDecoder::new(len, config)?),
+            Framing::Chunked => BodyDecoderInner::Chunked(ChunkedDecoder::new(config)),
+            Framing::CloseDelimited => BodyDecoderInner::CloseDelimited(CloseDelimitedDecoder::new(config)),
+        };
+        Ok(BodyDecoder { config, inner })
+    }
+    /// Constructs a unified decoder directly from a parsed request head.
+    #[inline]
+    pub fn from_request<const N: usize>(
+        buf: &[u8],
+        req: &RequestN<N>,
+        config: BodyConfig,
+    ) -> Result<Self, BodyError> {
+        let framing = framing_from_request(buf, req)?;
+        Self::new(framing, config)
+    }
+    /// Constructs a unified decoder directly from a parsed response head and
+    /// request method per RFC 9112 section 6.3.
+    #[inline]
+    pub fn from_response<const N: usize>(
+        buf: &[u8],
+        resp: &ResponseN<N>,
+        method: RequestMethod,
+        config: BodyConfig,
+    ) -> Result<Self, BodyError> {
+        let framing = framing_from_response(buf, resp, method)?;
+        Self::new(framing, config)
+    }
+    /// Explicit-advance pull decoding step across any framing mode.
+    #[inline]
+    pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, BodyError> {
+        match &mut self.inner {
+            BodyDecoderInner::NoBody => Ok(Step::End { trailers: &[], consumed: 0 }),
+            BodyDecoderInner::ContentLength(d) => d.step(buf),
+            BodyDecoderInner::Chunked(d) => d.step(buf),
+            BodyDecoderInner::CloseDelimited(d) => d.step(buf),
+        }
+    }
+    /// Validates or finalizes transport EOF for the active framing mode.
+    #[inline]
+    pub fn finish_eof(&mut self) -> Result<(), BodyError> {
+        match &mut self.inner {
+            BodyDecoderInner::NoBody => Ok(()),
+            BodyDecoderInner::ContentLength(d) => d.finish_eof(),
+            BodyDecoderInner::Chunked(d) => d.finish_eof(),
+            BodyDecoderInner::CloseDelimited(d) => d.finish_eof(),
+        }
+    }
+    /// Returns `true` when the active body is complete.
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        match &self.inner {
+            BodyDecoderInner::NoBody => true,
+            BodyDecoderInner::ContentLength(d) => d.is_done(),
+            BodyDecoderInner::Chunked(d) => d.is_done(),
+            BodyDecoderInner::CloseDelimited(d) => d.is_done(),
+        }
+    }
+    /// Returns the total number of decoded payload bytes for the current
+    /// message.
+    #[inline]
+    pub fn total_decoded(&self) -> u64 {
+        match &self.inner {
+            BodyDecoderInner::NoBody => 0,
+            BodyDecoderInner::ContentLength(d) => d.total_decoded(),
+            BodyDecoderInner::Chunked(d) => d.total_decoded(),
+            BodyDecoderInner::CloseDelimited(d) => d.total_decoded(),
+        }
+    }
+    /// Returns the active [`Framing`] mode for the current message.
+    #[inline]
+    pub fn framing(&self) -> Framing {
+        match &self.inner {
+            BodyDecoderInner::NoBody => Framing::NoBody,
+            BodyDecoderInner::ContentLength(d) => Framing::ContentLength(d.total_decoded() + d.remaining()),
+            BodyDecoderInner::Chunked(_) => Framing::Chunked,
+            BodyDecoderInner::CloseDelimited(_) => Framing::CloseDelimited,
+        }
+    }
+    /// Returns the stored [`BodyConfig`] preserved across [`Self::reset`] calls.
+    #[inline(always)]
+    pub const fn config(&self) -> BodyConfig {
+        self.config
+    }
+    /// Resets the decoder for the next message with `framing`, preserving
+    /// [`Self::config`]. On failure (such as [`BodyError::BodyTooLarge`]),
+    /// clears prior message state to [`Framing::NoBody`] so no stale bytes or
+    /// counters leak.
+    #[inline]
+    pub fn reset(&mut self, framing: Framing) -> Result<(), BodyError> {
+        match (framing, &mut self.inner) {
+            (Framing::NoBody, _) => {
+                self.inner = BodyDecoderInner::NoBody;
+                Ok(())
+            }
+            (Framing::ContentLength(len), BodyDecoderInner::ContentLength(cl)) => {
+                if let Err(e) = cl.reset(len, self.config) {
+                    self.inner = BodyDecoderInner::NoBody;
+                    return Err(e);
+                }
+                Ok(())
+            }
+            (Framing::ContentLength(len), _) => match ClDecoder::new(len, self.config) {
+                Ok(cl) => {
+                    self.inner = BodyDecoderInner::ContentLength(cl);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.inner = BodyDecoderInner::NoBody;
+                    Err(e)
+                }
+            },
+            (Framing::Chunked, BodyDecoderInner::Chunked(ch)) => {
+                ch.reset();
+                Ok(())
+            }
+            (Framing::Chunked, _) => {
+                self.inner = BodyDecoderInner::Chunked(ChunkedDecoder::new(self.config));
+                Ok(())
+            }
+            (Framing::CloseDelimited, BodyDecoderInner::CloseDelimited(cd)) => {
+                cd.reset();
+                Ok(())
+            }
+            (Framing::CloseDelimited, _) => {
+                self.inner = BodyDecoderInner::CloseDelimited(CloseDelimitedDecoder::new(self.config));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2762,6 +2961,304 @@ mod tests {
         assert_eq!(ip.finish_eof(), Err(BodyError::Incomplete));
         let mut b2 = b"0\r\n\r\n".to_vec();
         assert_eq!(ip.step(&mut b2).unwrap(), InPlaceStep::End { written: 0, consumed: 5, trailers_start: 3, trailers_end: 3 });
+        assert_eq!(ip.finish_eof(), Ok(()));
+    }
+
+    fn drive_unified(
+        d: &mut BodyDecoder,
+        wire: &[u8],
+        read_size: usize,
+        call_eof: bool,
+    ) -> Result<(Vec<u8>, usize, Vec<u8>), BodyError> {
+        let mut cursor = 0usize;
+        let mut avail = if read_size == 1 { 0 } else { read_size.min(wire.len()) };
+        let mut body = Vec::new();
+        loop {
+            match d.step(&wire[cursor..avail])? {
+                Step::Data { data, consumed } => {
+                    body.extend_from_slice(data);
+                    cursor += consumed;
+                    if avail < cursor { avail = cursor; }
+                }
+                Step::End { trailers, consumed } => {
+                    cursor += consumed;
+                    let t = trailers.to_vec();
+                    assert!(d.is_done());
+                    assert_eq!(d.total_decoded(), body.len() as u64);
+                    assert_eq!(d.finish_eof(), Ok(()));
+                    return Ok((body, cursor, t));
+                }
+                Step::Incomplete { consumed } => {
+                    cursor += consumed;
+                    if avail >= wire.len() {
+                        if call_eof {
+                            d.finish_eof()?;
+                            assert!(d.is_done());
+                            assert_eq!(d.step(b"")?, Step::End { trailers: &[], consumed: 0 });
+                            assert_eq!(d.total_decoded(), body.len() as u64);
+                            return Ok((body, cursor, Vec::new()));
+                        }
+                        return Err(BodyError::Incomplete);
+                    }
+                    avail = (avail + read_size).min(wire.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_decoder_parity_and_constructors() {
+        let c = BodyConfig::new().with_max_body(1024);
+
+        // 1. NoBody semantics.
+        let mut nb = BodyDecoder::new(Framing::NoBody, c).unwrap();
+        assert_eq!(nb.framing(), Framing::NoBody);
+        assert_eq!(nb.config(), c);
+        assert!(nb.is_done());
+        assert_eq!(nb.total_decoded(), 0);
+        assert_eq!(nb.finish_eof(), Ok(()));
+        assert_eq!(nb.step(b"PIPELINED").unwrap(), Step::End { trailers: &[], consumed: 0 });
+        assert_eq!(nb.total_decoded(), 0);
+
+        // 2. ContentLength parity across full, byte-by-byte, and split streams.
+        let cl_wire = b"hello worldPIPELINED";
+        for read_size in [1usize, 3, 7, cl_wire.len()] {
+            let mut ud = BodyDecoder::new(Framing::ContentLength(11), c).unwrap();
+            assert_eq!(ud.framing(), Framing::ContentLength(11));
+            assert!(!ud.is_done());
+            let (body, consumed, trailers) = drive_unified(&mut ud, cl_wire, read_size, false).unwrap();
+            assert_eq!(body, b"hello world");
+            assert_eq!(consumed, 11);
+            assert!(trailers.is_empty());
+            assert_eq!(ud.framing(), Framing::ContentLength(11));
+
+            let mut cl = ClDecoder::new(11, c).unwrap();
+            let mut cur = 0usize;
+            let mut cl_body = Vec::new();
+            while cur < 11 {
+                let end = (cur + read_size).min(cl_wire.len());
+                if let Step::Data { data, consumed } = cl.step(&cl_wire[cur..end]).unwrap() {
+                    cl_body.extend_from_slice(data);
+                    cur += consumed;
+                }
+            }
+            assert_eq!(cl_body, body);
+            assert_eq!(cur, consumed);
+        }
+
+        // 3. Chunked parity across full, byte-by-byte, and split-chunk streams.
+        let ch_wire = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Sig: ok\r\n\r\nNEXT";
+        for read_size in [1usize, 2, 5, 13, ch_wire.len()] {
+            let mut ud = BodyDecoder::new(Framing::Chunked, c).unwrap();
+            assert_eq!(ud.framing(), Framing::Chunked);
+            let (body, consumed, trailers) = drive_unified(&mut ud, ch_wire, read_size, false).unwrap();
+            let (ref_frames, ref_consumed, ref_trailers) = drive_chunked(ch_wire, c, read_size).unwrap();
+            let ref_body: Vec<u8> = ref_frames.into_iter().flatten().collect();
+            assert_eq!(body, ref_body, "read_size={read_size}");
+            assert_eq!(consumed, ref_consumed, "read_size={read_size}");
+            assert_eq!(trailers, ref_trailers, "read_size={read_size}");
+        }
+
+        // 4. CloseDelimited parity across full, byte-by-byte, and split streams.
+        let cd_wire = b"stream-to-eof";
+        for read_size in [1usize, 4, cd_wire.len()] {
+            let mut ud = BodyDecoder::new(Framing::CloseDelimited, c).unwrap();
+            assert_eq!(ud.framing(), Framing::CloseDelimited);
+            assert!(!ud.is_done());
+            let (body, consumed, trailers) = drive_unified(&mut ud, cd_wire, read_size, true).unwrap();
+            assert_eq!(body, cd_wire);
+            assert_eq!(consumed, cd_wire.len());
+            assert!(trailers.is_empty());
+        }
+
+        // 5. from_request & from_response constructors + BodyTooLarge rejection.
+        let req_raw = b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello";
+        let mut req = marbhttp_header::span::Request::default();
+        let head_len = marbhttp_header::span::parse_request(req_raw, &mut req).unwrap();
+        let mut d_req = BodyDecoder::from_request(req_raw, &req, c).unwrap();
+        assert_eq!(d_req.framing(), Framing::ContentLength(5));
+        let (body, _, _) = drive_unified(&mut d_req, &req_raw[head_len..], 5, false).unwrap();
+        assert_eq!(body, b"hello");
+
+        let tiny = BodyConfig::new().with_max_body(4);
+        assert_eq!(BodyDecoder::new(Framing::ContentLength(5), tiny).unwrap_err(), BodyError::BodyTooLarge);
+        assert_eq!(BodyDecoder::from_request(req_raw, &req, tiny).unwrap_err(), BodyError::BodyTooLarge);
+
+        let resp_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let mut resp = marbhttp_header::span::Response::default();
+        let rhead = marbhttp_header::span::parse_response(resp_raw, &mut resp).unwrap();
+        let mut d_resp = BodyDecoder::from_response(resp_raw, &resp, RequestMethod::Other, c).unwrap();
+        assert_eq!(d_resp.framing(), Framing::Chunked);
+        let (rbody, _, _) = drive_unified(&mut d_resp, &resp_raw[rhead..], 4, false).unwrap();
+        assert_eq!(rbody, b"abc");
+
+        let d_head = BodyDecoder::from_response(resp_raw, &resp, RequestMethod::Head, c).unwrap();
+        assert_eq!(d_head.framing(), Framing::NoBody);
+        assert!(d_head.is_done());
+
+        let resp_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let mut resp2 = marbhttp_header::span::Response::default();
+        marbhttp_header::span::parse_response(resp_cl, &mut resp2).unwrap();
+        assert_eq!(BodyDecoder::from_response(resp_cl, &resp2, RequestMethod::Other, tiny).unwrap_err(), BodyError::BodyTooLarge);
+    }
+
+    #[test]
+    fn body_decoder_all_16_reset_transitions_and_error_recovery() {
+        let c = BodyConfig::new().with_max_body(32).with_max_extension(8);
+        let modes = [
+            Framing::NoBody,
+            Framing::ContentLength(5),
+            Framing::Chunked,
+            Framing::CloseDelimited,
+        ];
+        let run_mode = |d: &mut BodyDecoder, framing: Framing| {
+            assert_eq!(d.framing(), framing);
+            assert_eq!(d.config(), c);
+            assert_eq!(d.total_decoded(), 0);
+            match framing {
+                Framing::NoBody => {
+                    assert!(d.is_done());
+                    assert_eq!(d.step(b"EXTRA").unwrap(), Step::End { trailers: &[], consumed: 0 });
+                    assert_eq!(d.finish_eof(), Ok(()));
+                }
+                Framing::ContentLength(5) => {
+                    assert!(!d.is_done());
+                    let (body, consumed, trailers) = drive_unified(d, b"helloNEXT", 2, false).unwrap();
+                    assert_eq!(body, b"hello");
+                    assert_eq!(consumed, 5);
+                    assert!(trailers.is_empty());
+                }
+                Framing::Chunked => {
+                    assert!(!d.is_done());
+                    let (body, consumed, trailers) = drive_unified(d, b"3\r\nabc\r\n0\r\nX-T: 1\r\n\r\nNEXT", 3, false).unwrap();
+                    assert_eq!(body, b"abc");
+                    assert_eq!(consumed, 21);
+                    assert_eq!(trailers, b"X-T: 1\r\n");
+                }
+                Framing::CloseDelimited => {
+                    assert!(!d.is_done());
+                    let (body, consumed, _) = drive_unified(d, b"closebody", 4, true).unwrap();
+                    assert_eq!(body, b"closebody");
+                    assert_eq!(consumed, 9);
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        // Exercise all 16 (from -> to) framing transitions.
+        for &from in &modes {
+            for &to in &modes {
+                let mut d = BodyDecoder::new(from, c).unwrap();
+                run_mode(&mut d, from);
+                d.reset(to).unwrap();
+                run_mode(&mut d, to);
+            }
+        }
+
+        // Recovery after mid-stream chunked error, trailers, premature EOF, and failed reset.
+        let mut d = BodyDecoder::new(Framing::Chunked, c).unwrap();
+        assert_eq!(d.step(b"5\r\nhe").unwrap(), Step::Data { data: b"he", consumed: 5 });
+        assert_eq!(d.finish_eof(), Err(BodyError::Incomplete));
+        assert_eq!(d.step(b"lloXX").unwrap(), Step::Data { data: b"llo", consumed: 3 });
+        assert_eq!(d.step(b"XX").unwrap_err(), BodyError::MissingChunkTerminator);
+
+        // Failed reset(ContentLength > max_body) must wipe prior Chunked state cleanly.
+        assert_eq!(d.reset(Framing::ContentLength(33)).unwrap_err(), BodyError::BodyTooLarge);
+        assert_eq!(d.framing(), Framing::NoBody);
+        assert_eq!(d.total_decoded(), 0);
+        assert!(d.is_done());
+        assert_eq!(d.config(), c);
+        assert_eq!(d.step(b"stale").unwrap(), Step::End { trailers: &[], consumed: 0 });
+        assert_eq!(d.finish_eof(), Ok(()));
+
+        // Also test failed reset from ContentLength -> ContentLength (same-variant path).
+        d.reset(Framing::ContentLength(10)).unwrap();
+        assert_eq!(d.step(b"1234").unwrap(), Step::Data { data: b"1234", consumed: 4 });
+        assert_eq!(d.total_decoded(), 4);
+        assert_eq!(d.reset(Framing::ContentLength(100)).unwrap_err(), BodyError::BodyTooLarge);
+        assert_eq!(d.framing(), Framing::NoBody);
+        assert_eq!(d.total_decoded(), 0);
+        assert!(d.is_done());
+        assert_eq!(d.step(b"567890").unwrap(), Step::End { trailers: &[], consumed: 0 });
+
+        // Clean recovery after failed reset.
+        d.reset(Framing::Chunked).unwrap();
+        let (body, _, trailers) = drive_unified(&mut d, b"4\r\ngood\r\n0\r\nX-Ok: yes\r\n\r\n", 5, false).unwrap();
+        assert_eq!(body, b"good");
+        assert_eq!(trailers, b"X-Ok: yes\r\n");
+    }
+
+    #[test]
+    fn concrete_decoders_reset_behavior() {
+        let c = BodyConfig::new().with_max_body(16);
+
+        // 1. ClDecoder::reset (layout preserved, normal reuse, error recovery, failed reset).
+        let mut cl = ClDecoder::new(5, c).unwrap();
+        assert_eq!(cl.step(b"hel").unwrap(), Step::Data { data: b"hel", consumed: 3 });
+        assert_eq!(cl.finish_eof(), Err(BodyError::Incomplete));
+        cl.reset(4, c).unwrap();
+        assert_eq!(cl.remaining(), 4);
+        assert_eq!(cl.total_decoded(), 0);
+        assert!(!cl.is_done());
+        assert_eq!(cl.step(b"testEXTRA").unwrap(), Step::Data { data: b"test", consumed: 4 });
+        assert_eq!(cl.finish_eof(), Ok(()));
+        assert_eq!(cl.reset(17, c).unwrap_err(), BodyError::BodyTooLarge);
+        assert_eq!(cl.remaining(), 0);
+        assert_eq!(cl.total_decoded(), 0);
+        assert!(cl.is_done());
+        assert_eq!(cl.step(b"stale").unwrap(), Step::End { trailers: &[], consumed: 0 });
+        cl.reset(2, c).unwrap();
+        assert_eq!(cl.step(b"ok").unwrap(), Step::Data { data: b"ok", consumed: 2 });
+
+        // 2. ChunkedDecoder::reset (normal with trailers, mid-trailer incomplete, error recovery, config preserved).
+        let mut ch = ChunkedDecoder::new(c);
+        assert_eq!(ch.step(b"5\r\nhello\r\n").unwrap(), Step::Data { data: b"hello", consumed: 10 });
+        assert_eq!(ch.step(b"0\r\nX-A: 1\r\n").unwrap(), Step::Incomplete { consumed: 3 });
+        ch.reset();
+        assert!(!ch.is_done());
+        assert_eq!(ch.total_decoded(), 0);
+        assert_eq!(ch.total_read(), 0);
+        // Preserves max_body = 16 after reset.
+        assert_eq!(ch.step(b"11\r\n").unwrap_err(), BodyError::BodyTooLarge);
+        ch.reset();
+        assert_eq!(ch.step(b"3\r\nfoo\r\n").unwrap(), Step::Data { data: b"foo", consumed: 8 });
+        assert_eq!(ch.step(b"0\r\nX-B: 2\r\n\r\n").unwrap(), Step::End { trailers: b"X-B: 2\r\n", consumed: 13 });
+        assert_eq!(ch.finish_eof(), Ok(()));
+        ch.reset();
+        assert_eq!(ch.step(b"2\r\nhi\r\n").unwrap(), Step::Data { data: b"hi", consumed: 7 });
+        assert_eq!(ch.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 });
+
+        // 3. CloseDelimitedDecoder::reset (after EOF and after BodyTooLarge, preserves max_body).
+        let mut cd = CloseDelimitedDecoder::new(BodyConfig::new().with_max_body(6));
+        assert_eq!(cd.step(b"abcd").unwrap(), Step::Data { data: b"abcd", consumed: 4 });
+        assert_eq!(cd.step(b"efg").unwrap_err(), BodyError::BodyTooLarge);
+        assert_eq!(cd.finish_eof(), Ok(()));
+        assert!(cd.is_done());
+        cd.reset();
+        assert!(!cd.is_done());
+        assert_eq!(cd.total_decoded(), 0);
+        assert_eq!(cd.step(b"123456").unwrap(), Step::Data { data: b"123456", consumed: 6 });
+        assert_eq!(cd.step(b"7").unwrap_err(), BodyError::BodyTooLarge);
+        assert_eq!(cd.finish_eof(), Ok(()));
+
+        // 4. InPlaceChunkedDecoder::reset (normal with trailers, error recovery, config preserved).
+        let mut ip = InPlaceChunkedDecoder::new(c);
+        let mut bad = b"5\r\nhelloXX".to_vec();
+        assert_eq!(ip.step(&mut bad).unwrap_err(), BodyError::MissingChunkTerminator);
+        ip.reset();
+        assert!(!ip.is_done());
+        assert_eq!(ip.total_decoded(), 0);
+        assert_eq!(ip.total_read(), 0);
+        let mut over = b"11\r\n".to_vec();
+        assert_eq!(ip.step(&mut over).unwrap_err(), BodyError::BodyTooLarge);
+        ip.reset();
+        let mut good = b"4\r\ntest\r\n0\r\nX-T: v\r\n\r\n".to_vec();
+        assert_eq!(
+            ip.step(&mut good).unwrap(),
+            InPlaceStep::End { written: 4, consumed: good.len(), trailers_start: 12, trailers_end: 20 }
+        );
+        assert_eq!(&good[..4], b"test");
+        assert_eq!(&good[12..20], b"X-T: v\r\n");
         assert_eq!(ip.finish_eof(), Ok(()));
     }
 }
