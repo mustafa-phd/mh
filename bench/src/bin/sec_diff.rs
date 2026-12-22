@@ -10,14 +10,10 @@
 use std::process::ExitCode;
 
 use bench::diff_oracle::{
-    parse_httparse_request, parse_httparse_response, parse_ntex_request, parse_ntex_response,
-    parse_span_marb_request, parse_span_marb_response, parse_strict_marb_request,
-    parse_strict_marb_response, request_matches_ntex, response_matches_ntex,
-    verify_chunked_parity, verify_lazy_against_span, verify_request_resume_parity,
-    verify_response_resume_parity, ParseVerdict,
+    check_strict_and_ntex, record_capped, verify_chunked_parity, HttpMessageOracle, ParseVerdict,
+    RequestOracle, ResponseOracle,
 };
 use bench::DiffReport;
-use marbhttp_header::{lazy, span};
 
 const RESP_SAMPLE: &[u8] = concat!(
     "HTTP/1.1 200 OK\r\n",
@@ -54,13 +50,6 @@ struct SecDiffReport {
     chunked_mismatches: usize,
 }
 
-fn record_capped(counter: &mut usize, limit: usize, msg: impl FnOnce() -> String) {
-    *counter += 1;
-    if *counter <= limit {
-        println!("{}", msg());
-    }
-}
-
 impl DiffReport for SecDiffReport {
     fn has_failures(&self) -> bool {
         self.mism > 0
@@ -76,75 +65,70 @@ impl DiffReport for SecDiffReport {
     }
 }
 
+fn sweep_truncations<M: HttpMessageOracle>(sample: &[u8], report: &mut SecDiffReport) -> (usize, usize) {
+    let (mut total, mut mism) = (0usize, 0usize);
+    for len in 0..=sample.len() {
+        let buf = &sample[..len];
+        total += 1;
+        check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut mism, &mut report.ntex_mism);
+        if let Some((n, count)) = M::parse_span_counts(buf) {
+            assert!(n <= len && count <= 64, "fast pos/count out of range trunc={len}");
+        }
+        if let Some(n) = M::lazy_consumed(buf) {
+            assert!(n <= len, "lazy pos out of range");
+        }
+        if let Some((consumed, header_count, out_count)) = M::parse_secure_counts(buf) {
+            if consumed > len || header_count > 64 || out_count > 64 {
+                record_capped(&mut report.secure_oob, 5, || {
+                    format!("SECURE-{}-OOB trunc={len} consumed={consumed} header_count={header_count} count={out_count}", M::TAG)
+                });
+            }
+        }
+    }
+    (total, mism)
+}
+
+fn sweep_hand_cases<M: HttpMessageOracle>(cases: &[&[u8]], report: &mut SecDiffReport) -> (usize, usize) {
+    let mut cm = 0usize;
+    for (i, &buf) in cases.iter().enumerate() {
+        check_strict_and_ntex::<M>(buf, &format!("CASE {i}"), usize::MAX, &mut cm, &mut report.ntex_mism);
+        if let Err(err) = M::verify_resume(buf, i) {
+            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("{}-CASE-RESUME-DIFF {i} {err}", M::TAG));
+        }
+    }
+    (cases.len(), cm)
+}
+
+fn sweep_valid_cases<M: HttpMessageOracle>(cases: &[&[u8]], report: &mut SecDiffReport) {
+    for (i, &buf) in cases.iter().enumerate() {
+        match (M::parse_span(buf), M::parse_strict(buf)) {
+            (Ok(s_snap), ParseVerdict::Complete(st_snap)) if s_snap == st_snap => {
+                if let Err(err) = M::verify_lazy(buf, &s_snap) {
+                    record_capped(&mut report.lazy_mismatches, usize::MAX, || format!("FAST-VS-LAZY-DIFF {i} {err}"));
+                }
+            }
+            (a, b) => record_capped(&mut report.fast_strict_mismatches, usize::MAX, || {
+                format!("FAST-VS-STRICT-{}-DIFF {i} fast={a:?} strict={b:?}", M::TAG)
+            }),
+        }
+        if let Err(err) = M::verify_resume(buf, i) {
+            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("FAST-{}-RESUME-DIFF {i} {err}", M::TAG));
+        }
+    }
+}
+
 fn run_sec_diff() -> SecDiffReport {
     let hparse: &[u8] = bench::REQ_B430;
     let mut report = SecDiffReport::default();
 
-    // 1. Byte-by-byte truncations of request input
-    for len in 0..=hparse.len() {
-        let buf = &hparse[..len];
-        report.truncation_total += 1;
-        let (a, b) = (parse_strict_marb_request(buf), parse_httparse_request(buf));
-        if a != b {
-            record_capped(&mut report.mism, 5, || format!("REQ-STRICT-DIFF trunc={len} marb={a:?} up={b:?}"));
-        }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_request(buf)) {
-            if let Err(err) = request_matches_ntex(ms, &ns) {
-                record_capped(&mut report.ntex_mism, 5, || format!("REQ-NTEX-DIFF trunc={len} {err}"));
-            }
-        }
-        let mut out = span::Request::default();
-        if let Ok(n) = span::parse_request(buf, &mut out) {
-            assert!(n <= len && out.count <= 64, "fast pos/count out of range trunc={len}");
-        }
-        if let Ok((_, n)) = lazy::parse_head(buf) {
-            assert!(n <= len, "lazy pos out of range");
-        }
-        let mut fout = span::Request::default();
-        if let Ok(span::SecureStatus::Complete(o)) =
-            span::parse_request_secure(buf, &mut fout, &span::SecureConfig::default())
-        {
-            if o.consumed > len || o.header_count > 64 || fout.count > 64 {
-                record_capped(&mut report.secure_oob, 5, || {
-                    format!("SECURE-REQ-OOB trunc={len} consumed={} header_count={} fout_count={}", o.consumed, o.header_count, fout.count)
-                });
-            }
-        }
-    }
+    // 1 & 2. Byte-by-byte truncations of request & response inputs
+    (report.truncation_total, report.mism) = sweep_truncations::<RequestOracle>(hparse, &mut report);
     println!("strict-req-truncations total={} mismatches={}", report.truncation_total, report.mism);
-
-    // 2. Byte-by-byte truncations of response input
-    for len in 0..=RESP_SAMPLE.len() {
-        let buf = &RESP_SAMPLE[..len];
-        report.response_truncation_total += 1;
-        let (a, b) = (parse_strict_marb_response(buf), parse_httparse_response(buf));
-        if a != b {
-            record_capped(&mut report.response_mism, 5, || format!("RESP-STRICT-DIFF trunc={len} marb={a:?} up={b:?}"));
-        }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_response(buf)) {
-            if let Err(err) = response_matches_ntex(ms, &ns) {
-                record_capped(&mut report.ntex_mism, 5, || format!("RESP-NTEX-DIFF trunc={len} {err}"));
-            }
-        }
-        let mut rout = span::Response::default();
-        if let Ok(n) = span::parse_response(buf, &mut rout) {
-            assert!(n <= len && rout.count <= 64, "fast resp pos/count out of range trunc={len}");
-        }
-        let mut srout = span::Response::default();
-        if let Ok(span::SecureResponseStatus::Complete(o)) =
-            span::parse_response_secure(buf, &mut srout, &span::SecureConfig::default())
-        {
-            if o.consumed > len || o.header_count > 64 || srout.count > 64 {
-                record_capped(&mut report.secure_oob, 5, || {
-                    format!("SECURE-RESP-OOB trunc={len} consumed={} header_count={} srout_count={}", o.consumed, o.header_count, srout.count)
-                });
-            }
-        }
-    }
+    (report.response_truncation_total, report.response_mism) = sweep_truncations::<ResponseOracle>(RESP_SAMPLE, &mut report);
     println!("strict-resp-truncations total={} mismatches={}", report.response_truncation_total, report.response_mism);
 
-    // 3. Hand-crafted adversarial request cases
-    let req_cases: &[&[u8]] = &[
+    // 3 & 4. Hand-crafted adversarial request & response cases
+    const REQ_CASES: &[&[u8]] = &[
         b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n",
@@ -162,25 +146,10 @@ fn run_sec_diff() -> SecDiffReport {
         b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a\r\nX: \xff\xfe\r\n\r\n",
     ];
-    report.hand_cases_total = req_cases.len();
-    for (i, &buf) in req_cases.iter().enumerate() {
-        let (a, b) = (parse_strict_marb_request(buf), parse_httparse_request(buf));
-        if a != b {
-            record_capped(&mut report.cm, usize::MAX, || format!("REQ-CASE-DIFF {i} marb={a:?} up={b:?}"));
-        }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_request(buf)) {
-            if let Err(err) = request_matches_ntex(ms, &ns) {
-                record_capped(&mut report.ntex_mism, usize::MAX, || format!("REQ-CASE-NTEX-DIFF {i} {err}"));
-            }
-        }
-        if let Err(err) = verify_request_resume_parity(buf, i) {
-            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("REQ-CASE-RESUME-DIFF {i} {err}"));
-        }
-    }
+    (report.hand_cases_total, report.cm) = sweep_hand_cases::<RequestOracle>(REQ_CASES, &mut report);
     println!("req-hand-cases mismatches={}/{}", report.cm, report.hand_cases_total);
 
-    // 4. Hand-crafted adversarial response cases
-    let resp_cases: &[&[u8]] = &[
+    const RESP_CASES: &[&[u8]] = &[
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
         b"HTTP/1.1 204 No Content\r\n\r\n",
         b"HTTP/1.0 200 OK\r\nServer: a\r\n\r\n",
@@ -194,65 +163,18 @@ fn run_sec_diff() -> SecDiffReport {
         b"HTTP/1.1 999 Custom\r\nX: 1\r\n\r\nEXTRA",
         b"HTTP/1.1 20a OK\r\nX: 1\r\n\r\n",
     ];
-    report.response_hand_cases_total = resp_cases.len();
-    for (i, &buf) in resp_cases.iter().enumerate() {
-        let (a, b) = (parse_strict_marb_response(buf), parse_httparse_response(buf));
-        if a != b {
-            record_capped(&mut report.response_cm, usize::MAX, || format!("RESP-CASE-DIFF {i} marb={a:?} up={b:?}"));
-        }
-        if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, parse_ntex_response(buf)) {
-            if let Err(err) = response_matches_ntex(ms, &ns) {
-                record_capped(&mut report.ntex_mism, usize::MAX, || format!("RESP-CASE-NTEX-DIFF {i} {err}"));
-            }
-        }
-        if let Err(err) = verify_response_resume_parity(buf, i) {
-            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("RESP-CASE-RESUME-DIFF {i} {err}"));
-        }
-    }
+    (report.response_hand_cases_total, report.response_cm) = sweep_hand_cases::<ResponseOracle>(RESP_CASES, &mut report);
     println!("resp-hand-cases mismatches={}/{}", report.response_cm, report.response_hand_cases_total);
 
     // 5. Fast span vs strict vs lazy vs resumable on valid requests & responses
-    for (i, buf) in [
-        hparse,
-        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(),
-        b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n",
-    ]
-    .iter()
-    .enumerate()
-    {
-        match (parse_span_marb_request(buf), parse_strict_marb_request(buf)) {
-            (Ok(s_snap), ParseVerdict::Complete(st_snap)) if s_snap == st_snap => {
-                if let Err(err) = verify_lazy_against_span(buf, &s_snap) {
-                    record_capped(&mut report.lazy_mismatches, usize::MAX, || format!("FAST-VS-LAZY-DIFF {i} {err}"));
-                }
-            }
-            (a, b) => record_capped(&mut report.fast_strict_mismatches, usize::MAX, || {
-                format!("FAST-VS-STRICT-REQ-DIFF {i} fast={a:?} strict={b:?}")
-            }),
-        }
-        if let Err(err) = verify_request_resume_parity(buf, i) {
-            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("FAST-REQ-RESUME-DIFF {i} {err}"));
-        }
-    }
-
-    for (i, buf) in [
-        RESP_SAMPLE,
-        b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
-        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
-    ]
-    .iter()
-    .enumerate()
-    {
-        if !matches!(
-            (parse_span_marb_response(buf), parse_strict_marb_response(buf)),
-            (Ok(s_snap), ParseVerdict::Complete(st_snap)) if s_snap == st_snap
-        ) {
-            record_capped(&mut report.fast_strict_mismatches, usize::MAX, || format!("FAST-VS-STRICT-RESP-DIFF {i}"));
-        }
-        if let Err(err) = verify_response_resume_parity(buf, i) {
-            record_capped(&mut report.resume_mismatches, usize::MAX, || format!("FAST-RESP-RESUME-DIFF {i} {err}"));
-        }
-    }
+    sweep_valid_cases::<RequestOracle>(
+        &[hparse, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"],
+        &mut report,
+    );
+    sweep_valid_cases::<ResponseOracle>(
+        &[RESP_SAMPLE, b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"],
+        &mut report,
+    );
 
     // 6. Chunked body truncations and adversarial cases
     for len in 0..=CHUNKED_SAMPLE.len() {
@@ -261,7 +183,7 @@ fn run_sec_diff() -> SecDiffReport {
             record_capped(&mut report.chunked_mismatches, 5, || format!("CHUNKED-TRUNC-DIFF len={len} {err}"));
         }
     }
-    let chunked_adversarial: &[&[u8]] = &[
+    const CHUNKED_ADVERSARIAL: &[&[u8]] = &[
         b"0\r\n\r\n",
         b"0\r\nContent-Length: 5\r\n\r\n",
         b"0\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -272,7 +194,7 @@ fn run_sec_diff() -> SecDiffReport {
         b"10000000000000000\r\n",
         b"5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED",
     ];
-    for (i, &case) in chunked_adversarial.iter().enumerate() {
+    for (i, &case) in CHUNKED_ADVERSARIAL.iter().enumerate() {
         if let Err(err) = verify_chunked_parity(case) {
             record_capped(&mut report.chunked_mismatches, usize::MAX, || format!("CHUNKED-CASE-DIFF {i} {err}"));
         }
