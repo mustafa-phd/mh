@@ -184,22 +184,20 @@ impl ParserConfig {
 #[inline(always)]
 fn finish_headers<'h, 'b>(
     headers: &mut &'h mut [Header<'b>],
-    orig: &'h mut [Header<'b>],
+    dst_len: usize,
     res: Result<(usize, usize)>,
 ) -> Result<usize> {
     match res {
         Ok(Status::Complete((pos, count))) => {
-            *headers = &mut orig[..count];
+            debug_assert!(count <= dst_len);
+            let _ = dst_len;
+            let orig = core::mem::take(headers);
+            // SAFETY: all header parsers guarantee count <= dst_len == orig.len().
+            *headers = unsafe { orig.get_unchecked_mut(..count) };
             Ok(Status::Complete(pos))
         }
-        Ok(Status::Partial) => {
-            *headers = orig;
-            Ok(Status::Partial)
-        }
-        Err(e) => {
-            *headers = orig;
-            Err(e)
-        }
+        Ok(Status::Partial) => Ok(Status::Partial),
+        Err(e) => Err(e),
     }
 }
 
@@ -212,8 +210,9 @@ fn finish_uninit_headers<'b>(
 ) -> Result<usize> {
     match res {
         Ok(Status::Complete((pos, count))) => {
-            // SAFETY: count <= dst_len, checked here.
-            assert!(count <= dst_len);
+            debug_assert!(count <= dst_len);
+            let _ = dst_len;
+            // SAFETY: all header parsers initialize 0..count with count <= dst_len.
             *out = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(dst_ptr, count) };
             Ok(Status::Complete(pos))
         }
@@ -240,16 +239,18 @@ impl<'h, 'b> Request<'h, 'b> {
     pub fn new(headers: &'h mut [Header<'b>]) -> Request<'h, 'b> { Request { method: None, path: None, version: None, headers } }
     #[inline(always)]
     fn parse_impl<const DEFAULT_CFG: bool>(&mut self, buf: &'b [u8], cfg: headers::Cfg) -> Result<usize> {
-        let orig = core::mem::take(&mut self.headers);
+        let dst_ptr = self.headers.as_mut_ptr();
+        let dst_len = self.headers.len();
         let res = parse_request_core::<DEFAULT_CFG>(
-            self,
+            &mut self.method,
+            &mut self.path,
+            &mut self.version,
             buf,
             cfg,
             simd::feature_bits(),
-            orig.as_mut_ptr(),
-            orig.len(),
+            (dst_ptr, dst_len),
         );
-        finish_headers(&mut self.headers, orig, res)
+        finish_headers(&mut self.headers, dst_len, res)
     }
     #[inline(always)]
     fn parse_uninit_impl<const DEFAULT_CFG: bool>(
@@ -261,12 +262,13 @@ impl<'h, 'b> Request<'h, 'b> {
         let dst_ptr = headers.as_mut_ptr() as *mut Header<'b>;
         let dst_len = headers.len();
         let res = parse_request_core::<DEFAULT_CFG>(
-            self,
+            &mut self.method,
+            &mut self.path,
+            &mut self.version,
             buf,
             cfg,
             simd::feature_bits(),
-            dst_ptr,
-            dst_len,
+            (dst_ptr, dst_len),
         );
         finish_uninit_headers(&mut self.headers, dst_ptr, dst_len, res)
     }
@@ -305,16 +307,18 @@ impl<'h, 'b> Response<'h, 'b> {
     pub fn new(headers: &'h mut [Header<'b>]) -> Response<'h, 'b> { Response { version: None, code: None, reason: None, headers } }
     #[inline(always)]
     fn parse_impl<const DEFAULT_CFG: bool>(&mut self, buf: &'b [u8], cfg: headers::Cfg) -> Result<usize> {
-        let orig = core::mem::take(&mut self.headers);
+        let dst_ptr = self.headers.as_mut_ptr();
+        let dst_len = self.headers.len();
         let res = parse_response_core::<DEFAULT_CFG>(
-            self,
+            &mut self.version,
+            &mut self.code,
+            &mut self.reason,
             buf,
             cfg,
             simd::feature_bits(),
-            orig.as_mut_ptr(),
-            orig.len(),
+            (dst_ptr, dst_len),
         );
-        finish_headers(&mut self.headers, orig, res)
+        finish_headers(&mut self.headers, dst_len, res)
     }
     #[inline(always)]
     fn parse_uninit_impl<const DEFAULT_CFG: bool>(
@@ -326,12 +330,13 @@ impl<'h, 'b> Response<'h, 'b> {
         let dst_ptr = headers.as_mut_ptr() as *mut Header<'b>;
         let dst_len = headers.len();
         let res = parse_response_core::<DEFAULT_CFG>(
-            self,
+            &mut self.version,
+            &mut self.code,
+            &mut self.reason,
             buf,
             cfg,
             simd::feature_bits(),
-            dst_ptr,
-            dst_len,
+            (dst_ptr, dst_len),
         );
         finish_uninit_headers(&mut self.headers, dst_ptr, dst_len, res)
     }
@@ -1244,8 +1249,8 @@ mod tests {
             b.resize(b.len() + len, b'a');
             b.extend_from_slice(b"\r\n");
             let check = |s: &[u8]| {
-                let (s0, h0) = crate::headers::scan_value(s, 13, 0, true);
-                let (s1, h1) = crate::headers::scan_value(s, 13, feat_rt, true);
+                let (s0, h0) = crate::headers::scan_value(s, 13, 0);
+                let (s1, h1) = crate::headers::scan_value(s, 13, feat_rt);
                 assert_eq!(h0, h1);
                 match (s0, s1) {
                     (crate::headers::ValueScan::Eol(p0, c0), crate::headers::ValueScan::Eol(p1, c1)) => assert_eq!((p0, c0), (p1, c1)),
@@ -1508,5 +1513,59 @@ mod tests {
         assert_eq!(crate::parse_version(&mut bvp), Ok(Status::Partial));
         let mut bve = crate::Bytes::new(b"HTTP/2.0");
         assert_eq!(crate::parse_version(&mut bve), Err(Error::Version));
+    }
+
+    #[test]
+    fn wave_b2_scan_value_uri_and_strict_boundary_parity() {
+        let feat_rt = crate::simd::feature_bits();
+        // 1. scan_value & scan_uri 64B prefix/handoff/tail parity with obs-text, HTAB, DEL.
+        for len in [56usize, 63, 64, 65, 72, 76, 95, 96, 128, 150] {
+            for &(byte, pos) in &[(0x80u8, 8usize), (0x80, 63), (0x80, 64), (b'\t', 63), (b'\t', 64), (0x7f, 63), (0x7f, 64), (0xff, len - 1)] {
+                if pos >= len { continue; }
+                let mut v = vec![b'v'; len];
+                v[pos] = byte;
+                v.extend_from_slice(b"\r\n");
+                let (a, ha) = crate::headers::scan_value(&v, 0, 0);
+                let (b, hb) = crate::headers::scan_value(&v, 0, feat_rt);
+                assert_eq!(
+                    (matches!(a, crate::headers::ValueScan::Eol(_, _)), ha),
+                    (matches!(b, crate::headers::ValueScan::Eol(_, _)), hb),
+                    "scan_value parity len={len} byte={byte:#x} pos={pos}",
+                );
+                if let (crate::headers::ValueScan::Eol(ea, na), crate::headers::ValueScan::Eol(eb, nb)) = (a, b) {
+                    assert_eq!((ea, na), (eb, nb));
+                }
+
+                let mut u = vec![b'u'; len];
+                u[0] = b'/';
+                u[pos.max(1)] = byte;
+                u.extend_from_slice(b" HTTP/1.1\r\n");
+                let ua = crate::headers::scan_uri(&u, 0, 0);
+                let ub = crate::headers::scan_uri(&u, 0, feat_rt);
+                assert_eq!(
+                    matches!(ua, crate::headers::SpaceScan::Space(_, _)),
+                    matches!(ub, crate::headers::SpaceScan::Space(_, _)),
+                    "scan_uri parity len={len} byte={byte:#x} pos={pos}",
+                );
+            }
+        }
+
+        // 2. Strict Request::parse & Response::parse across 15/16/31/32/63/64/1024B header sizes.
+        for hlen in [15usize, 16, 31, 32, 63, 64, 1024] {
+            let val = vec![b'z'; hlen];
+            let req_buf = [b"GET / HTTP/1.1\r\nX-B: ", &val[..], b"\r\nHost: a\r\n\r\n"].concat();
+            let mut hs = [EMPTY_HEADER; 4];
+            let mut req = Request::new(&mut hs);
+            assert_eq!(req.parse(&req_buf), Ok(Status::Complete(req_buf.len())));
+            assert_eq!(req.headers.len(), 2);
+            assert_eq!(req.headers[0].value.len(), hlen);
+
+            let resp_buf = [b"HTTP/1.1 200 OK\r\nX-B: ", &val[..], b"\r\nServer: mh\r\n\r\n"].concat();
+            let mut rhs = [EMPTY_HEADER; 4];
+            let mut resp = Response::new(&mut rhs);
+            assert_eq!(resp.parse(&resp_buf), Ok(Status::Complete(resp_buf.len())));
+            assert_eq!(resp.headers.len(), 2);
+            assert_eq!(resp.headers[0].value.len(), hlen);
+        }
     }
 }

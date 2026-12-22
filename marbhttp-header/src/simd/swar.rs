@@ -19,16 +19,6 @@ use {
 // byte index.
 pub(crate) enum SwarNameScan { Colon(usize), Invalid, Eof }
 
-// Truncated-name / skipped-prefix tchar check for NEON (`neon_scan_name`):
-// NEON's 16-byte range check skips separators and high bytes, so any
-// skipped prefix must be verified against `TOKEN_MAP` before returning
-// `SwarNameScan::Eof` or advancing to the colon.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) fn partial_name_is_tchar(buf: &[u8], nstart: usize) -> bool {
-    buf[nstart..].iter().all(|&b| crate::TOKEN_MAP[b as usize])
-}
-
 #[inline(always)]
 pub(crate) fn swar_name_scan(buf: &[u8], mut pos: usize) -> SwarNameScan {
     // The 256-byte token map stays hot in 4 L1D cache lines:
@@ -450,27 +440,31 @@ define_tier_entry! {
     }
 }
 
-/// NEON 16-byte header-name scanner with RFC 9110 tchar validation.
+/// NEON 16-byte header-name scanner with single-pass RFC 9110 tchar validation
+/// via `vqtbl1q_u8` nibble lookup (`TCHAR_A` / `TCHAR_B`).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[inline]
 pub(crate) unsafe fn neon_scan_name(buf: &[u8], nstart: usize) -> SwarNameScan {
     let total = buf.len();
+    let ptr = buf.as_ptr();
     let mut sp = nstart;
-    while sp + 16 <= total {
-        // SAFETY: sp + 16 <= total.
-        let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
-        let cm = vceqq_u8(dat, vdupq_n_u8(b':'));
-        let lt = vcleq_u8(dat, vdupq_n_u8(32));
-        let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
-        let bm = vorrq_u8(lt, eq127);
-        if vmaxvq_u8(vorrq_u8(cm, bm)) != 0 {
-            break;
+    if sp + 16 <= total {
+        let tchar_a = unsafe { vld1q_u8(crate::simd::TCHAR_A.as_ptr()) };
+        let tchar_b = unsafe { vld1q_u8(crate::simd::TCHAR_B.as_ptr()) };
+        let lo_mask = vdupq_n_u8(0x0f);
+        let zero = vdupq_n_u8(0);
+        while sp + 16 <= total {
+            // SAFETY: sp + 16 <= total.
+            let dat = unsafe { vld1q_u8(ptr.add(sp)) };
+            let lo = vandq_u8(dat, lo_mask);
+            let hi = vshrq_n_u8::<4>(dat);
+            let ok = vandq_u8(vqtbl1q_u8(tchar_a, lo), vqtbl1q_u8(tchar_b, hi));
+            if vmaxvq_u8(vceqq_u8(ok, zero)) != 0 {
+                break;
+            }
+            sp += 16;
         }
-        sp += 16;
-    }
-    if sp > nstart && !partial_name_is_tchar(&buf[..sp], nstart) {
-        return SwarNameScan::Invalid;
     }
     swar_name_scan(buf, sp)
 }
