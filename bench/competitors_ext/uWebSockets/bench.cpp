@@ -51,96 +51,74 @@ static size_t parse_once(void *vctx) {
     return static_cast<size_t>(ctx->len) + hdrs;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <payload_dir>\n", argv[0]);
-        return 2;
-    }
+static const char *skip_head(const BenchPayload *p, void *suite_ctx) {
+    (void)suite_ctx;
+    return is_http_1_0(p->buf, p->wire_bytes) ? "HTTP_1_0_unsupported" : nullptr;
+}
 
-    BenchPayload payloads[BENCH_MAX_PAYLOADS];
-    size_t count = 0;
-    if (bench_load_manifest(argv[1], payloads, BENCH_MAX_PAYLOADS, &count) != 0) {
+static int verify_head(const BenchPayload *p, void *suite_ctx) {
+    (void)suite_ctx;
+    char *copy = static_cast<char *>(calloc(p->wire_bytes + BENCH_POST_PAD, 1));
+    if (!copy) {
+        fprintf(stderr, "error: out of memory\n");
         return 1;
     }
+    memcpy(copy, p->buf, p->wire_bytes);
 
-    /* Verify parity on all HTTP/1.1 head payloads before timing. */
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, "head") != 0) {
-            continue;
-        }
-        if (is_http_1_0(payloads[i].buf, payloads[i].wire_bytes)) {
-            continue;
-        }
+    uWS::HttpParser parser;
+    size_t hdrs = 0;
+    bool got_req = false;
+    const char *last_end = nullptr;
+    void *user = copy;
 
-        char *copy = static_cast<char *>(calloc(payloads[i].wire_bytes + BENCH_POST_PAD, 1));
-        if (!copy) {
-            fprintf(stderr, "error: out of memory\n");
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        memcpy(copy, payloads[i].buf, payloads[i].wire_bytes);
-
-        uWS::HttpParser parser;
-        size_t hdrs = 0;
-        bool got_req = false;
-        const char *last_end = nullptr;
-        void *user = copy;
-
-        auto res = parser.consumePostPadded(
-            copy,
-            static_cast<unsigned int>(payloads[i].wire_bytes),
-            user,
-            nullptr,
-            [&hdrs, &got_req, &last_end](void *u, uWS::HttpRequest *req) -> void * {
-                got_req = true;
-                for (auto [k, v] : *req) {
-                    (void)k;
-                    last_end = v.data() + v.size();
-                    hdrs++;
-                }
-                return u;
-            },
-            [](void *u, std::string_view, uint64_t) -> void * {
-                return u;
+    auto res = parser.consumePostPadded(
+        copy,
+        static_cast<unsigned int>(p->wire_bytes),
+        user,
+        nullptr,
+        [&hdrs, &got_req, &last_end](void *u, uWS::HttpRequest *req) -> void * {
+            got_req = true;
+            for (auto [k, v] : *req) {
+                (void)k;
+                last_end = v.data() + v.size();
+                hdrs++;
             }
+            return u;
+        },
+        [](void *u, std::string_view, uint64_t) -> void * {
+            return u;
+        }
+    );
+
+    size_t consumed = last_end ? static_cast<size_t>((last_end + 4) - copy) : 0;
+    free(copy);
+
+    if (res.second != user || res.first != 0 || !got_req ||
+        consumed != p->wire_bytes || hdrs != p->expected_count) {
+        fprintf(
+            stderr,
+            "PARITY FAIL [uWebSockets] on %s: consumed=%zu (expected %zu), headers=%zu (expected %zu), err=%d\n",
+            p->name,
+            consumed,
+            p->wire_bytes,
+            hdrs,
+            p->expected_count,
+            res.second == user ? 0 : 1
         );
-
-        size_t consumed = last_end ? static_cast<size_t>((last_end + 4) - copy) : 0;
-        free(copy);
-
-        if (res.second != user || res.first != 0 || !got_req ||
-            consumed != payloads[i].wire_bytes || hdrs != payloads[i].expected_count) {
-            fprintf(
-                stderr,
-                "PARITY FAIL [uWebSockets] on %s: consumed=%zu (expected %zu), headers=%zu (expected %zu), err=%d\n",
-                payloads[i].name,
-                consumed,
-                payloads[i].wire_bytes,
-                hdrs,
-                payloads[i].expected_count,
-                res.second == user ? 0 : 1
-            );
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
+        return 1;
     }
-
-    bench_print_header();
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, "head") != 0) {
-            continue;
-        }
-        if (is_http_1_0(payloads[i].buf, payloads[i].wire_bytes)) {
-            bench_emit_skipped("head", payloads[i].name, "uWebSockets", payloads[i].wire_bytes, "HTTP_1_0_unsupported");
-            continue;
-        }
-        UwsCtx ctx = {
-            reinterpret_cast<char *>(payloads[i].buf),
-            static_cast<unsigned int>(payloads[i].wire_bytes)
-        };
-        bench_run_timing("head", payloads[i].name, "uWebSockets", payloads[i].wire_bytes, parse_once, &ctx);
-    }
-
-    bench_free_payloads(payloads, count);
     return 0;
+}
+
+static void bench_head(const BenchPayload *p, void *suite_ctx) {
+    (void)suite_ctx;
+    UwsCtx ctx = {
+        reinterpret_cast<char *>(p->buf),
+        static_cast<unsigned int>(p->wire_bytes)
+    };
+    bench_run_timing("head", p->name, "uWebSockets", p->wire_bytes, parse_once, &ctx);
+}
+
+int main(int argc, char **argv) {
+    return bench_run_head_suite(argc, argv, "uWebSockets", skip_head, verify_head, bench_head, nullptr);
 }

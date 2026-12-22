@@ -1,7 +1,10 @@
 use std::hint::black_box;
 use std::time::Duration;
 
-use bench::{bench_ns_per_iter, finish_benchmark, init_baseline_cli, BenchReport, REQ_B430};
+use bench::{
+    bench_ns_per_iter, build_http_request_payloads, finish_benchmark, init_baseline_cli,
+    BenchReport,
+};
 
 const WARMUP: Duration = Duration::from_millis(30);
 const ROUND_DUR: Duration = Duration::from_millis(200);
@@ -30,18 +33,7 @@ fn main() {
     let print_output = !cli.json;
     let mut report = BenchReport::new("allbench");
 
-    let t41: &[u8] = b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n";
-    let t68: &[u8] = b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n";
-    let t150: &[u8] = b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n";
-    let mut v684 = b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: a=1; b=2\r\n".to_vec();
-    v684.extend_from_slice(b"X-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n");
-    let mut v40 = b"GET /api/v1/users HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
-    for i in 0..38 { v40.extend_from_slice(format!("X-Header-{:02}: value-{:02}-padding-padding-padding-padding\r\n", i, i).as_bytes()); }
-    v40.extend_from_slice(b"Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789\r\n\r\n");
-    let mut vbig = b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\n".to_vec();
-    for i in 0..8 { vbig.extend_from_slice(format!("Cookie: c{}={}\r\n", i, "abcdefghijklmnopqrstuvwxyz0123456789".repeat(12)).as_bytes()); }
-    vbig.extend_from_slice(b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9,ar;q=0.8\r\n\r\n");
-    let inputs: Vec<(&str, Vec<u8>)> = vec![("tiny", t41.to_vec()), ("small", t68.to_vec()), ("med150", t150.to_vec()), ("b430", REQ_B430.to_vec()), ("browser", v684), ("hdr40", v40), ("big", vbig)];
+    let inputs = build_http_request_payloads("med150", false);
     for (label, buf) in &inputs {
         if print_output {
             println!("== {} len={}", label, buf.len());
