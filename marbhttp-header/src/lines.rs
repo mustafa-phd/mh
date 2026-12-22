@@ -118,11 +118,7 @@ pub fn parse_request_core<'b>(
             Err(e) => return Err(e),
         }
     }
-    if cfg.is_simd() {
-        parse_headers_simd(buf, pos, dst_ptr, dst_len, feat)
-    } else {
-        parse_headers_scalar(buf, pos, dst_ptr, dst_len, cfg)
-    }
+    parse_headers_with_cfg(buf, pos, dst_ptr, dst_len, cfg, feat)
 }
 
 #[inline]
@@ -148,11 +144,7 @@ pub fn parse_response_core<'b>(
         *code_out = Some(200);
         // SAFETY: bytes 13..15 are "OK", valid ASCII/UTF-8.
         *reason_out = Some(unsafe { core::str::from_utf8_unchecked(buf.get_unchecked(13..15)) });
-        return if cfg.is_simd() {
-            parse_headers_simd(buf, 17, dst_ptr, dst_len, feat)
-        } else {
-            parse_headers_scalar(buf, 17, dst_ptr, dst_len, cfg)
-        };
+        return parse_headers_with_cfg(buf, 17, dst_ptr, dst_len, cfg, feat);
     }
 
     let mut pos = 0usize;
@@ -214,50 +206,27 @@ pub fn parse_response_core<'b>(
             }
         }
         let reason_start = pos;
-        // scalar prefix for short reasons (typical: OK, Not Found) - avoids AVX setup for <16 bytes
-        let mut has_high = false;
-        let mut prefix_eol: Option<(usize, bool)> = None;
-        for i in 0..16 {
-            if reason_start + i >= buf.len() {
-                return Ok(Status::Partial);
-            }
-            let bb = buf[reason_start + i];
-            if bb == b'\r' || bb == b'\n' {
-                prefix_eol = Some((reason_start + i, bb == b'\r'));
-                break;
-            }
-            if !crate::is_header_value_token(bb) {
-                return Err(Error::Status);
-            }
-            if bb >= 0x80 {
-                has_high = true;
-            }
-        }
-        let (eol_pos, is_cr) = match prefix_eol {
-            Some(eol) => eol,
-            None => {
-                let (scan, tail_high) = scan_value(buf, reason_start + 16, feat, !has_high);
-                has_high |= tail_high;
-                match scan {
-                    ValueScan::Eol(e, c) => (e, c),
-                    ValueScan::Invalid(_) => return Err(Error::Status),
-                    ValueScan::Eof => return Ok(Status::Partial),
-                }
-            }
+        let (scan, has_high) = scan_value(buf, reason_start, feat, true);
+        let (eol_pos, is_cr) = match scan {
+            ValueScan::Eol(e, c) => (e, c),
+            ValueScan::Invalid(_) => return Err(Error::Status),
+            ValueScan::Eof => return Ok(Status::Partial),
         };
-        let mut after = eol_pos + 1;
-        if is_cr {
+        let after = if is_cr {
             if eol_pos + 1 >= buf.len() {
                 return Ok(Status::Partial);
             }
             if buf[eol_pos + 1] != b'\n' {
                 return Err(Error::Status);
             }
-            after = eol_pos + 2;
-        }
+            eol_pos + 2
+        } else {
+            eol_pos + 1
+        };
         let reason: &'b str = if has_high {
             ""
         } else {
+            // SAFETY: scan_value verified all bytes in reason_start..eol_pos are ASCII (< 0x80).
             unsafe { core::str::from_utf8_unchecked(&buf[reason_start..eol_pos]) }
         };
         *reason_out = Some(reason);
@@ -277,9 +246,5 @@ pub fn parse_response_core<'b>(
     } else {
         return Err(Error::Status);
     }
-    if cfg.is_simd() {
-        parse_headers_simd(buf, pos, dst_ptr, dst_len, feat)
-    } else {
-        parse_headers_scalar(buf, pos, dst_ptr, dst_len, cfg)
-    }
+    parse_headers_with_cfg(buf, pos, dst_ptr, dst_len, cfg, feat)
 }

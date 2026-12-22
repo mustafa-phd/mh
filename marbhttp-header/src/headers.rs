@@ -558,6 +558,26 @@ pub fn parse_headers_simd<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<
     }
     parse_headers_swar(buf, start, dst_ptr, dst_len)
 }
+#[inline(always)]
+pub fn parse_headers_with_cfg<'a>(
+    buf: &'a [u8],
+    mut start: usize,
+    dst_ptr: *mut Header<'a>,
+    dst_len: usize,
+    cfg: Cfg,
+    feat: u8,
+) -> Result<(usize, usize)> {
+    if cfg.is_header_simd() {
+        if cfg.space_before_first {
+            while start < buf.len() && (buf[start] == b' ' || buf[start] == b'\t') {
+                start += 1;
+            }
+        }
+        parse_headers_simd(buf, start, dst_ptr, dst_len, feat)
+    } else {
+        parse_headers_scalar(buf, start, dst_ptr, dst_len, cfg)
+    }
+}
 pub fn parse_headers_scalar<'a>(buf: &'a [u8], start: usize, dst_ptr: *mut Header<'a>, dst_len: usize, cfg: Cfg) -> Result<(usize, usize)> {
     let mut pos = start;
     let mut count = 0usize;
@@ -919,6 +939,102 @@ mod tier_parity_tests {
 
             // Truncated mid-value
             assert_all_tiers_match_scalar(&buf[..8 + vlen], 0, 8);
+        }
+    }
+
+    fn run_scalar_cfg(buf: &[u8], start: usize, cap: usize, cfg: Cfg) -> Snap {
+        let mut hs = vec![EMPTY_HEADER; cap];
+        let res = parse_headers_scalar(buf, start, hs.as_mut_ptr(), cap, cfg);
+        snapshot(res, &hs)
+    }
+
+    fn assert_with_cfg_matches_scalar(buf: &[u8], start: usize, cap: usize, cfg: Cfg) {
+        let expected = run_scalar_cfg(buf, start, cap, cfg);
+        let mut feats = vec![0u8, crate::simd::runtime::feature_bits()];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if crate::simd::runtime::has_sse42() {
+                feats.push(crate::simd::runtime::FEAT_SSE42);
+            }
+            if crate::simd::runtime::has_avx2() {
+                feats.push(crate::simd::runtime::FEAT_AVX2);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::runtime::has_avx512() {
+            feats.push(crate::simd::runtime::FEAT_AVX512 | crate::simd::runtime::FEAT_AVX2);
+        }
+        for feat in feats {
+            let mut hs = vec![EMPTY_HEADER; cap];
+            let res = parse_headers_with_cfg(buf, start, hs.as_mut_ptr(), cap, cfg, feat);
+            assert_eq!(
+                snapshot(res, &hs),
+                expected,
+                "parse_headers_with_cfg mismatch feat={} cfg={:?} start={} cap={} buf={:?}",
+                feat,
+                cfg,
+                start,
+                cap,
+                buf
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_headers_with_cfg_decoupled_simd_parity() {
+        let cfgs = [
+            Cfg { multi_req: true, ..Cfg::default() },
+            Cfg { multi_resp: true, ..Cfg::default() },
+            Cfg { space_before_first: true, ..Cfg::default() },
+            Cfg { multi_req: true, space_before_first: true, ..Cfg::default() },
+            Cfg { multi_resp: true, space_before_first: true, ..Cfg::default() },
+            Cfg { space_before_first: true, ignore: true, ..Cfg::default() },
+            Cfg { space_before_first: true, folding: true, ..Cfg::default() },
+            Cfg { space_before_first: true, spaces_after_name: true, ..Cfg::default() },
+        ];
+        assert!(cfgs[0].is_header_simd());
+        assert!(cfgs[1].is_header_simd());
+        assert!(cfgs[2].is_header_simd());
+        assert!(cfgs[3].is_header_simd());
+        assert!(cfgs[4].is_header_simd());
+        assert!(!cfgs[5].is_header_simd());
+        assert!(!cfgs[6].is_header_simd());
+        assert!(!cfgs[7].is_header_simd());
+
+        let spaces_64 = vec![b' '; 64];
+        let mut long_space_first = vec![b' '; 8];
+        long_space_first.extend_from_slice(
+            b"Host: example.com\r\nUser-Agent: marbhttp-test/1.0\r\nAccept: */*\r\n\r\n",
+        );
+        let cases: Vec<&[u8]> = vec![
+            b"",
+            b"   ",
+            b" \t \t",
+            &spaces_64,
+            b" \t\r\n",
+            b" \t\n",
+            b" \t\r",
+            b" \t\rX",
+            b" Host: a\r\n\r\n",
+            b"\t \tHost: a\r\nX-Two: b\r\n\r\n",
+            b" Host: a\r\n Second: b\r\n\r\n",
+            b"Host: a\r\n\tSecond: b\r\n\r\n",
+            b" BadName\r\n Host: a\r\n\r\n",
+            b" Host : a\r\n\r\n",
+            &long_space_first,
+        ];
+
+        for cfg in cfgs {
+            for &case in &cases {
+                for len in 0..=case.len() {
+                    assert_with_cfg_matches_scalar(&case[..len], 0, 8, cfg);
+                }
+                if case.len() < 64 {
+                    let mut padded = vec![b'P'; 17];
+                    padded.extend_from_slice(case);
+                    assert_with_cfg_matches_scalar(&padded, 17, 8, cfg);
+                }
+            }
         }
     }
 }
