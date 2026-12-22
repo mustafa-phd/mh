@@ -1,9 +1,10 @@
 use std::hint::black_box;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bench::{
-    baseline_usage_options, build_chunked_payload, build_chunked_payload_with_trailers,
-    finish_benchmark, median, preload_baseline, BaselineCli, BenchReport, REQ_B430,
+    baseline_usage_options, bench_ns_per_iter, build_chunked_payload,
+    build_chunked_payload_with_trailers, finish_benchmark, preload_baseline, BaselineCli,
+    BenchReport, REQ_B430,
 };
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Step};
 use marbhttp_body_secure::{
@@ -14,6 +15,7 @@ use marbhttp_header_secure::SecureConfig;
 const WARMUP: Duration = Duration::from_millis(30);
 const ROUND_DUR: Duration = Duration::from_millis(60);
 const ROUNDS: usize = 5;
+const BATCH_SIZE: usize = 64;
 
 struct BenchResult {
     name: &'static str,
@@ -22,30 +24,8 @@ struct BenchResult {
     gib_s: f64,
 }
 
-fn run_bench<F: FnMut() -> usize>(name: &'static str, payload_bytes: usize, mut f: F) -> BenchResult {
-    let warm_start = Instant::now();
-    while warm_start.elapsed() < WARMUP {
-        black_box(f());
-    }
-
-    let mut samples = [0.0f64; ROUNDS];
-    for sample in &mut samples {
-        let mut iters = 0u64;
-        let mut acc = 0usize;
-        let start = Instant::now();
-        while start.elapsed() < ROUND_DUR {
-            // Batch 64 calls per clock check to amortize Instant::now() overhead on tiny payloads.
-            for _ in 0..64 {
-                acc = acc.wrapping_add(black_box(f()));
-            }
-            iters += 64;
-        }
-        black_box(acc);
-        let secs = start.elapsed().as_secs_f64();
-        *sample = secs / iters as f64 * 1e9;
-    }
-
-    let ns = median(&mut samples);
+fn run_bench<F: FnMut() -> usize>(name: &'static str, payload_bytes: usize, f: F) -> BenchResult {
+    let ns = bench_ns_per_iter(WARMUP, ROUND_DUR, ROUNDS, BATCH_SIZE, f);
     let m_req_s = 1e3 / ns;
     let gib_s = (payload_bytes as f64) / (ns * 1e-9) / (1024.0 * 1024.0 * 1024.0);
     BenchResult {

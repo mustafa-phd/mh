@@ -102,6 +102,66 @@ sys.exit(1)
 PY
 }
 
+# Helper: load pinned git url and ref for a competitor from sources.json (TSV: url\tref)
+load_git_source_spec() {
+    local comp_name="$1"
+    local sources_file="${2:-${SCRIPT_DIR}/sources.json}"
+    local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"
+    if [[ -z "${py_bin}" ]]; then
+        echo "[error] 'python3' not found in PATH; cannot read ${sources_file}" >&2
+        return 1
+    fi
+    "${py_bin}" - "${comp_name}" "${sources_file}" <<'PY'
+import json
+import sys
+
+comp_name = sys.argv[1]
+path = sys.argv[2]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+for comp in data.get("competitors", []):
+    if comp.get("name") == comp_name:
+        url = comp.get("url") or ""
+        ref = comp.get("ref") or ""
+        if not url or not ref:
+            sys.stderr.write(
+                f"[error] {comp_name} entry in {path} is missing required url/ref fields\n"
+            )
+            sys.exit(1)
+        print(f"{url}\t{ref}")
+        sys.exit(0)
+
+sys.stderr.write(f"[error] {comp_name} entry not found in {path}\n")
+sys.exit(1)
+PY
+}
+
+# Helper: verify picohttpparser-avx2 source contains __AVX2__ guards and _mm256_ intrinsics.
+verify_picohttpparser_avx2_source() {
+    local src_file="$1"
+    if [[ ! -f "${src_file}" ]]; then
+        echo "[error] picohttpparser-avx2 verification failed: source file '${src_file}' not found" >&2
+        return 1
+    fi
+    if ! grep -q '__AVX2__' "${src_file}"; then
+        echo "[error] picohttpparser-avx2 verification failed: '${src_file}' does not reference __AVX2__" >&2
+        return 1
+    fi
+    if ! grep -q '_mm256_' "${src_file}"; then
+        echo "[error] picohttpparser-avx2 verification failed: '${src_file}' does not contain _mm256_ intrinsics" >&2
+        return 1
+    fi
+}
+
+# Helper: check whether the C compiler defines __AVX2__ under -march=native on this host CPU.
+compiler_supports_avx2() {
+    local cc_bin="$1"
+    local defines=""
+    defines="$("${cc_bin}" -march=native -dM -E - < /dev/null 2>/dev/null)" || return 1
+    grep -q '#define __AVX2__' <<< "${defines}"
+}
+
 # Helper: verify SHA-256 of an llhttp release tarball BEFORE extracting it to dest.
 extract_llhttp_tarball() {
     local archive_path="$1"
@@ -346,7 +406,15 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
                 emit_competitor_skipped "picohttpparser-avx2" "missing_c_compiler" "${out_tsv}"
                 continue
             fi
-            fetch_git_pinned "picohttpparser-avx2" "https://github.com/vkrasnov/picohttpparser.git" "3dedc7dc82b7fec1170a0cb382b03d2cd39291c5"
+            if ! compiler_supports_avx2 "${CC_BIN}"; then
+                echo "[skip] picohttpparser-avx2: host CPU/compiler (${CC_BIN} -march=native) does not define __AVX2__" >&2
+                emit_competitor_skipped "picohttpparser-avx2" "missing_avx2_cpu" "${out_tsv}"
+                continue
+            fi
+            avx2_spec="$(load_git_source_spec "picohttpparser-avx2" "${SCRIPT_DIR}/sources.json")"
+            IFS=$'\t' read -r avx2_url avx2_ref <<< "${avx2_spec}"
+            fetch_git_pinned "picohttpparser-avx2" "${avx2_url}" "${avx2_ref}"
+            verify_picohttpparser_avx2_source "${SRC_DIR}/picohttpparser-avx2/picohttpparser.c"
             echo "[build] picohttpparser-avx2 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -Wall -Wextra -Wno-unused-function -Wno-sign-compare -Wno-array-bounds \
                 '-DPICO_PARSER_NAME="picohttpparser-avx2"' \
