@@ -24,6 +24,42 @@
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span { pub off: u32, pub len: u32 }
+impl Span {
+    /// Returns the byte slice covered by this span in `buf`.
+    ///
+    /// # Panics
+    /// Panics if the span range overflows `usize` or is out of bounds for `buf`.
+    #[inline]
+    pub fn as_slice(self, buf: &[u8]) -> &[u8] {
+        &buf[self.as_range()]
+    }
+
+    /// Returns the byte slice covered by this span in `buf`, or `None` if
+    /// `off + len` overflows `usize` or exceeds `buf.len()`.
+    #[inline]
+    pub fn get(self, buf: &[u8]) -> Option<&[u8]> {
+        let start = self.off as usize;
+        let end = start.checked_add(self.len as usize)?;
+        buf.get(start..end)
+    }
+
+    /// Returns `true` if the span has zero length.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the `start..end` byte index range of this span.
+    ///
+    /// # Panics
+    /// Panics if `off + len` overflows `usize`.
+    #[inline]
+    pub fn as_range(self) -> core::ops::Range<usize> {
+        let start = self.off as usize;
+        let end = start.checked_add(self.len as usize).expect("span range overflow");
+        start..end
+    }
+}
 /// One parsed header as name/value spans.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,11 +303,102 @@ pub fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool { a.eq_ignore_ascii_case(b) }
 // themselves, '`' for '@', and DEL, none of which is a target
 // byte). The same loads answer the '_' scan, so a name is
 // read once, not once per question asked about it.
-const fn pack8(s: &[u8], at: usize) -> u64 { let mut w = 0u64; let mut i = 0; while i < 8 { if at + i < s.len() { w |= (s[at + i] as u64) << (8 * i); } i += 1; } w }
-const NAME_HOST: u64 = pack8(b"host", 0);
+/// Canonical internal SWAR helpers shared across workspace crates.
+#[doc(hidden)]
+pub mod _swar {
+    /// Packs up to 8 bytes from `s[at..]` into a little-endian `u64`, zero-padded.
+    pub const fn pack8(s: &[u8], at: usize) -> u64 {
+        let mut w = 0u64;
+        let mut i = 0;
+        while i < 8 {
+            if at + i < s.len() {
+                w |= (s[at + i] as u64) << (8 * i);
+            }
+            i += 1;
+        }
+        w
+    }
+
+    pub const NAME_HOST: u64 = pack8(b"host", 0);
+    pub const NAME_CONTENT_LENGTH: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 8));
+
+    const CL_W0: u64 = pack8(b"content-length", 0); // "content-"
+    const CL_W1: u64 = pack8(b"content-length", 6); // "t-length"
+    // Fold masks set bit 0x20 only on ASCII letter lanes (not on '-' at byte 7 of W0 / byte 1 of W1),
+    // preventing false positives against non-tchar bytes like '\r' (0x0D | 0x20 == 0x2D == '-').
+    const CL_FOLD0: u64 = 0x0020_2020_2020_2020;
+    const CL_FOLD1: u64 = 0x2020_2020_2020_0020;
+    const TE_W0: u64 = pack8(b"transfer-encoding", 0); // "transfer"
+    const TE_W1: u64 = pack8(b"transfer-encoding", 9); // "encoding"
+    const ASCII_LOWER_MASK: u64 = 0x2020_2020_2020_2020;
+
+    /// Loads `name[at..at + 8]`, zero-padded past the name's end.
+    /// Cold fallback only hit near the very end of the buffer.
+    #[cold]
+    #[inline(never)]
+    pub fn name_word(name: &[u8], at: usize) -> u64 {
+        let mut w = 0u64;
+        let avail = name.len() - at;
+        let k = if avail < 8 { avail } else { 8 };
+        for i in 0..k {
+            w |= (name[at + i] as u64) << (8 * i);
+        }
+        w
+    }
+
+    /// Non-zero when any byte of `w` equals `c` (existence is exact:
+    /// the has-zero trick never misses a matching byte, and the
+    /// zero padding in `name_word` never equals a target byte).
+    #[inline(always)]
+    pub fn word_has_mask(w: u64, c: u8) -> u64 {
+        let z = w ^ (c as u64 * 0x0101_0101_0101_0101);
+        z.wrapping_sub(0x0101_0101_0101_0101) & !z & 0x8080_8080_8080_8080
+    }
+
+    /// Checks whether every byte in `w` marked by `mask` (0x80 bits) is in `[A-Za-z0-9-]`.
+    /// If true, those bytes are guaranteed valid RFC 9110 tchars AND contain no `'_'`.
+    #[inline(always)]
+    pub fn swar_alnum_hyphen_masked(w: u64, mask: u64) -> bool {
+        if (w & super::SWAR_H8) != 0 {
+            return false;
+        }
+        let f = w | 0x2020_2020_2020_2020;
+        let alpha = (f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505)) & super::SWAR_H8;
+        let digit = (w.wrapping_add(0x5050_5050_5050_5050) & !w.wrapping_add(0x4646_4646_4646_4646)) & super::SWAR_H8;
+        let hyphen = super::swar_zero_mask(w, b'-');
+        ((alpha | digit | hyphen) & mask) == mask
+    }
+
+    /// Case-insensitive ASCII check for `"content-length"` on a 14-byte header name.
+    /// Rejects non-hyphen bytes in the `-` lane (including `\r`, since `0x0D | 0x20 == 0x2D == '-'`).
+    #[inline(always)]
+    pub fn is_content_length_14(name: &[u8]) -> bool {
+        if name.len() != 14 {
+            return false;
+        }
+        let w0 = u64::from_le_bytes(name[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(name[6..14].try_into().unwrap());
+        (w0 | CL_FOLD0) == CL_W0 && (w1 | CL_FOLD1) == CL_W1
+    }
+
+    /// Case-insensitive ASCII check for `"transfer-encoding"` on a 17-byte header name.
+    /// Rejects non-hyphen bytes in the `-` lane (including `\r`).
+    #[inline(always)]
+    pub fn is_transfer_encoding_17(name: &[u8]) -> bool {
+        if name.len() != 17 || name[8] != b'-' {
+            return false;
+        }
+        let w0 = u64::from_le_bytes(name[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(name[9..17].try_into().unwrap());
+        (w0 | ASCII_LOWER_MASK) == TE_W0 && (w1 | ASCII_LOWER_MASK) == TE_W1
+    }
+}
+
+#[doc(hidden)]
+pub use _swar::swar_alnum_hyphen_masked;
+use _swar::{NAME_CONTENT_LENGTH, NAME_HOST, name_word, pack8, word_has_mask};
 const NAME_UPGRADE: u64 = pack8(b"upgrade", 0);
 const NAME_CONNECTION: (u64, u64) = (pack8(b"connection", 0), pack8(b"connection", 8));
-const NAME_CONTENT_LENGTH: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 8));
 const NAME_HTTP2_SETTINGS: (u64, u64) = (pack8(b"http2-settings", 0), pack8(b"http2-settings", 8));
 const NAME_TRANSFER_ENCODING: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 8));
 const CONN_KEEP_ALIVE_0: u64 = pack8(b"keep-ali", 0);
@@ -279,21 +406,6 @@ const CONN_KEEP_ALIVE_1: u16 = u16::from_le_bytes(*b"ve");
 const CONN_CLOSE_0: u32 = u32::from_le_bytes(*b"clos");
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NameKind { Other, Host, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
-/// Loads `name[at..at + 8]`, zero-padded past the name's end.
-/// Cold fallback only hit near the very end of the buffer.
-#[cold]
-#[inline(never)]
-fn name_word(name: &[u8], at: usize) -> u64 {
-    let mut w = 0u64;
-    let avail = name.len() - at; let k = if avail < 8 { avail } else { 8 };
-    for i in 0..k { w |= (name[at + i] as u64) << (8 * i); }
-    w
-}
-/// True when any byte of `w` equals `c` (existence is exact:
-/// the has-zero trick never misses a matching byte, and the
-/// zero padding in `name_word` never equals a target byte).
-#[inline(always)]
-fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & 0x8080_8080_8080_8080 }
 #[inline(always)]
 fn word_has(w: u64, c: u8) -> bool { word_has_mask(w, c) != 0 }
 /// SWAR byte search for `c` across a slice (used for >17B header names).
@@ -306,18 +418,6 @@ fn slice_has_byte(s: &[u8], c: u8) -> bool {
         if word_has(w, c) { return true; }
     }
     rem.contains(&c)
-}
-/// Checks whether every byte in `w` marked by `mask` (0x80 bits) is in `[A-Za-z0-9-]`.
-/// If true, those bytes are guaranteed valid RFC 9110 tchars AND contain no `'_'`.
-#[doc(hidden)]
-#[inline(always)]
-pub fn swar_alnum_hyphen_masked(w: u64, mask: u64) -> bool {
-    if (w & SWAR_H8) != 0 { return false; }
-    let f = w | 0x2020_2020_2020_2020;
-    let alpha = (f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505)) & SWAR_H8;
-    let digit = (w.wrapping_add(0x5050_5050_5050_5050) & !w.wrapping_add(0x4646_4646_4646_4646)) & SWAR_H8;
-    let hyphen = swar_zero_mask(w, b'-');
-    ((alpha | digit | hyphen) & mask) == mask
 }
 /// Unified header-name classification (and optional tchar validation when
 /// `VALIDATE_TCHAR == true`) when `noff + nlen <= buf.len()` is already proven.
@@ -460,10 +560,7 @@ fn is_known_method(m: &[u8]) -> bool {
 // helper, one proof, no copy-paste drift.
 #[inline(always)]
 fn span_bytes(buf: &[u8], span: Span) -> Result<&[u8], SecureError> {
-    let off = span.off as usize;
-    let len = span.len as usize;
-    if (off as u64 + len as u64) > buf.len() as u64 { return Err(SecureError::Parse(ParseError::Invalid)); }
-    Ok(&buf[off..off + len])
+    span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))
 }
 // parse_port, not two copies: bracket and non-bracket Host
 // branches both parse a port (empty allowed: RFC 3986 port
@@ -986,7 +1083,7 @@ fn host_valid_slow(value: &[u8]) -> bool {
         seg_len += 1;
     }
     if in_port {
-        if port_len > 5 || port_val > 65_535 { return false; }
+        if port_val > 65_535 { return false; }
     } else if !(seg_len == 0 && last_was_dot && value.len() > 1) {
         end_segment!();
     }
@@ -3620,5 +3717,66 @@ fn ref_host_valid(value: &[u8]) -> bool {
                 }
             }
         }
+    }
+
+    #[test]
+    fn span_slicing_helpers_bounds_and_overflow() {
+        let buf = b"GET /hello HTTP/1.1\r\n";
+
+        let empty = Span { off: 0, len: 0 };
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_range(), 0..0);
+        assert_eq!(empty.as_slice(buf), b"");
+        assert_eq!(empty.get(buf), Some(b"".as_slice()));
+
+        let end_empty = Span { off: buf.len() as u32, len: 0 };
+        assert!(end_empty.is_empty());
+        assert_eq!(end_empty.as_range(), buf.len()..buf.len());
+        assert_eq!(end_empty.as_slice(buf), b"");
+        assert_eq!(end_empty.get(buf), Some(b"".as_slice()));
+
+        let path = Span { off: 4, len: 6 };
+        assert!(!path.is_empty());
+        assert_eq!(path.as_range(), 4..10);
+        assert_eq!(path.as_slice(buf), b"/hello");
+        assert_eq!(path.get(buf), Some(b"/hello".as_slice()));
+
+        let oob_len = Span { off: 4, len: buf.len() as u32 };
+        assert_eq!(oob_len.get(buf), None);
+
+        let oob_off = Span { off: (buf.len() + 1) as u32, len: 0 };
+        assert_eq!(oob_off.get(buf), None);
+
+        // Overflow edge case (off + len > u32::MAX, and would wrap usize on 32-bit).
+        let max_overflow = Span { off: u32::MAX, len: 1 };
+        assert!(!max_overflow.is_empty());
+        assert_eq!(max_overflow.get(buf), None);
+        let max_both = Span { off: u32::MAX, len: u32::MAX };
+        assert_eq!(max_both.get(buf), None);
+    }
+
+    #[test]
+    fn swar_content_length_and_transfer_encoding_helpers() {
+        assert!(_swar::is_content_length_14(b"content-length"));
+        assert!(_swar::is_content_length_14(b"Content-Length"));
+        assert!(_swar::is_content_length_14(b"CONTENT-LENGTH"));
+        assert!(_swar::is_content_length_14(b"cOnTeNt-LeNgTh"));
+        // Reject '\r' in the hyphen lane (0x0D | 0x20 == 0x2D == '-').
+        assert!(!_swar::is_content_length_14(b"content\rlength"));
+        assert!(!_swar::is_content_length_14(b"Content\rLength"));
+        assert!(!_swar::is_content_length_14(b"content_length"));
+        assert!(!_swar::is_content_length_14(b"content-lengt"));
+        assert!(!_swar::is_content_length_14(b"content-lengthx"));
+
+        assert!(_swar::is_transfer_encoding_17(b"transfer-encoding"));
+        assert!(_swar::is_transfer_encoding_17(b"Transfer-Encoding"));
+        assert!(_swar::is_transfer_encoding_17(b"TRANSFER-ENCODING"));
+        assert!(_swar::is_transfer_encoding_17(b"tRaNsFeR-eNcOdInG"));
+        // Reject '\r' in the hyphen lane (0x0D | 0x20 == 0x2D == '-').
+        assert!(!_swar::is_transfer_encoding_17(b"transfer\rencoding"));
+        assert!(!_swar::is_transfer_encoding_17(b"Transfer\rEncoding"));
+        assert!(!_swar::is_transfer_encoding_17(b"transfer_encoding"));
+        assert!(!_swar::is_transfer_encoding_17(b"transfer-encodin"));
+        assert!(!_swar::is_transfer_encoding_17(b"transfer-encodingx"));
     }
 }
