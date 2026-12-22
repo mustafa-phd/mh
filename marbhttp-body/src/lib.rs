@@ -664,40 +664,44 @@ where
     }
 }
 
-#[inline(always)]
-fn finish_buffered_trailers_inner<'a, const CHECK_OVERHEAD: bool>(
-    buf: &'a [u8],
-    pos: usize,
-    total: u64,
+/// Shared non-cold SWAR trailer-block scanner used by buffered and pull
+/// non-secure decoders so LLVM compiles one optimized scanner with hoisted
+/// SWAR constants instead of duplicating cold `-Oz` loops.
+#[inline(never)]
+fn scan_body_trailer_block(
+    buf: &[u8],
+    start: usize,
+    count: usize,
     config: &BodyConfig,
-) -> Result<DecodedChunked<'a>, BodyError> {
-    match scan_trailer_block(buf, pos, 0, config.strict_crlf, |p, next_count| {
+    overhead_limit: usize,
+) -> Result<TrailerBlockOutcome, BodyError> {
+    scan_trailer_block(buf, start, count, config.strict_crlf, |p, next_count| {
         if next_count > config.max_trailers { return Err(BodyError::MalformedTrailer); }
         match trailer_step(buf, p, config)? {
             Some(step) => {
-                if CHECK_OVERHEAD && overhead_exceeded(step.after as u64, total) { return Err(BodyError::OverheadTooLarge); }
+                if step.after >= overhead_limit { return Err(BodyError::OverheadTooLarge); }
                 Ok(Some(step.after))
             }
             None => Ok(None),
         }
-    })? {
+    })
+}
+
+#[inline(never)]
+fn finish_buffered_trailers_with_slice<'a>(buf: &'a [u8], pos: usize, total: u64, config: &BodyConfig) -> Result<DecodedChunked<'a>, BodyError> {
+    let overhead_limit = if buf.len() >= 102_400 && overhead_exceeded(buf.len() as u64, total) {
+        total.saturating_add(102_400).max(total.saturating_add(1).saturating_mul(4)) as usize
+    } else {
+        usize::MAX
+    };
+    match scan_body_trailer_block(buf, pos, 0, config, overhead_limit)? {
         TrailerBlockOutcome::Done { trailers_end, consumed } => {
-            if CHECK_OVERHEAD && overhead_exceeded(consumed as u64, total) { return Err(BodyError::OverheadTooLarge); }
+            if consumed >= overhead_limit { return Err(BodyError::OverheadTooLarge); }
             Ok(DecodedChunked { consumed, trailers: &buf[pos..trailers_end] })
         }
         TrailerBlockOutcome::Incomplete { .. } => {
-            Err(if CHECK_OVERHEAD && overhead_exceeded(buf.len() as u64, total) { BodyError::OverheadTooLarge } else { BodyError::Incomplete })
+            Err(if overhead_limit != usize::MAX { BodyError::OverheadTooLarge } else { BodyError::Incomplete })
         }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn finish_buffered_trailers_with_slice<'a>(buf: &'a [u8], pos: usize, total: u64, config: &BodyConfig) -> Result<DecodedChunked<'a>, BodyError> {
-    if buf.len() < 102_400 {
-        finish_buffered_trailers_inner::<false>(buf, pos, total, config)
-    } else {
-        finish_buffered_trailers_inner::<true>(buf, pos, total, config)
     }
 }
 
@@ -931,8 +935,11 @@ macro_rules! _decode_chunked_dispatch {
     }};
 }
 
-/// Monomorphized generic buffered chunked decoding driver shared by
-/// `decode_chunked_with` and `marbhttp-body-secure::decode_secure_chunked_with`.
+/// Obsolete compatibility shim kept for semver compatibility; delegates to
+/// `_decode_chunked_dispatch!`. Use [`decode_chunked_with`] or
+/// [`decode_chunked_with_trailers`] instead.
+#[doc(hidden)]
+#[deprecated(since = "0.1.1", note = "use decode_chunked_with() or decode_chunked_with_trailers() instead")]
 #[inline(always)]
 pub fn decode_chunked_driver<E, F, T>(
     buf: &[u8],
@@ -1472,13 +1479,9 @@ impl ChunkedDecoder {
         ChunkedDecoder { config, core: ChunkedPullCore::new() }
     }
     _chunked_decoder_methods!(BodyError, last_advance);
-    #[cold]
     #[inline(never)]
     fn decode_trailers_slow<'a>(core: &mut ChunkedPullCore, config: &BodyConfig, buf: &'a [u8], tstart: usize) -> Result<&'a [u8], BodyError> {
-        match scan_trailer_block(buf, tstart + core.trailer_cursor, core.trailer_count, config.strict_crlf, |p, next_count| {
-            if next_count > config.max_trailers { return Err(BodyError::MalformedTrailer); }
-            Ok(trailer_step(buf, p, config)?.map(|s| s.after))
-        })? {
+        match scan_body_trailer_block(buf, tstart + core.trailer_cursor, core.trailer_count, config, usize::MAX)? {
             TrailerBlockOutcome::Done { trailers_end, consumed } => {
                 core.finish_trailers(consumed)?;
                 Ok(&buf[tstart..trailers_end])
@@ -2902,5 +2905,77 @@ mod tests {
         // 9-16 hex-digit split-boundary parity through ChunkedPullCore slow continuation.
         let w9 = b"000000005\r\nhello\r\n0000000000000003\r\nbye\r\n0\r\n\r\n";
         assert_eq!(drive_chunked(w9, c, 3).unwrap().0.concat(), b"hellobye");
+    }
+
+    #[test]
+    fn shared_trailer_scanner_overhead_boundaries_and_precedence() {
+        let c = cfg();
+        // 1. Below 102_400 bytes: valid and malformed trailers work normally.
+        let small_ok = b"5\r\nhello\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n";
+        let res = decode_chunked_with_trailers(small_ok, &c, |_| {}).unwrap();
+        assert_eq!((res.consumed, res.trailers), (small_ok.len(), b"X-A: 1\r\nX-B: 2\r\n".as_slice()));
+        assert_eq!(decode_chunked_with(b"5\r\nhello\r\n0\r\nbadline\r\n\r\n", &c, |_| {}).unwrap_err(), BodyError::MalformedTrailer);
+
+        // 2. Buffer >= 102_400 due to pipelined trailing bytes, but consumed < overhead_limit -> succeeds.
+        let mut piped_big = small_ok.to_vec();
+        piped_big.resize(110_000, b'P');
+        assert!(piped_big.len() >= 102_400 && overhead_exceeded(piped_big.len() as u64, 5));
+        let pres = decode_chunked_with_trailers(&piped_big, &c, |_| {}).unwrap();
+        assert_eq!((pres.consumed, pres.trailers), (small_ok.len(), b"X-A: 1\r\nX-B: 2\r\n".as_slice()));
+        assert_eq!(decode_chunked_with(&piped_big, &c, |_| {}).unwrap(), small_ok.len());
+        let mut piped_ip = piped_big.clone();
+        let pip = decode_chunked_in_place(&mut piped_ip, &c).unwrap();
+        assert_eq!((pip.consumed, pip.body(&piped_ip), pip.trailers(&piped_ip)), (small_ok.len(), b"hello".as_slice(), b"X-A: 1\r\nX-B: 2\r\n".as_slice()));
+
+        // 3. OverheadTooLarge on a trailer line beats a later MalformedTrailer line (total = 0 -> limit = 102_400).
+        let p6000 = pad_trailer_line(6000);
+        let mut ov_then_bad = b"0\r\n".to_vec();
+        for _ in 0..18 { ov_then_bad.extend_from_slice(&p6000); } // 3 + 108_000 >= 102_400
+        ov_then_bad.extend_from_slice(b"badline-no-colon\r\n\r\n");
+        assert_eq!(decode_chunked_with(&ov_then_bad, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+        assert_eq!(decode_chunked_with_trailers(&ov_then_bad, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+        assert_eq!(decode_chunked_in_place(&mut ov_then_bad.clone(), &c).unwrap_err(), BodyError::OverheadTooLarge);
+
+        // 4. Crossing overhead_limit on the final blank CRLF returns OverheadTooLarge.
+        let mut exact_crlf = b"0\r\n".to_vec();
+        for _ in 0..17 { exact_crlf.extend_from_slice(&p6000); } // 3 + 17 * 6009 = 102_156
+        exact_crlf.extend_from_slice(&pad_trailer_line(102_399 - exact_crlf.len() - 9));
+        assert_eq!(exact_crlf.len(), 102_399);
+        exact_crlf.extend_from_slice(b"\r\n"); // consumed = 102_401 >= 102_400
+        assert_eq!(decode_chunked_with(&exact_crlf, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+        assert_eq!(decode_chunked_with_trailers(&exact_crlf, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+        assert_eq!(decode_chunked_in_place(&mut exact_crlf.clone(), &c).unwrap_err(), BodyError::OverheadTooLarge);
+
+        // 5. Ratio branch of overhead_limit: total = 34_133 -> min_by_sub = 136_533, min_by_ratio = 136_536.
+        //    consumed = 136_535 must succeed; consumed = 136_536 must fail with OverheadTooLarge.
+        let build_ratio_case = |target_len: usize| -> Vec<u8> {
+            let mut v = format!("{:x}\r\n", 34_133usize).into_bytes();
+            v.resize(v.len() + 34_133, b'a');
+            v.extend_from_slice(b"\r\n0\r\n");
+            while v.len() + p6000.len() + 11 <= target_len { v.extend_from_slice(&p6000); }
+            let rem = target_len - 2 - v.len();
+            v.extend_from_slice(&pad_trailer_line(rem - 9));
+            v.extend_from_slice(b"\r\n");
+            assert_eq!(v.len(), target_len);
+            v
+        };
+        let under_ratio = build_ratio_case(136_535);
+        assert!(!overhead_exceeded(136_535, 34_133));
+        assert_eq!(decode_chunked_with(&under_ratio, &c, |_| {}).unwrap(), 136_535);
+        let at_ratio = build_ratio_case(136_536);
+        assert!(overhead_exceeded(136_536, 34_133));
+        assert_eq!(decode_chunked_with(&at_ratio, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+        assert_eq!(decode_chunked_with_trailers(&at_ratio, &c, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
+
+        // 6. Multi-chunk incomplete trailer resumption preserves trailer_cursor and trailer_count.
+        let mut pull = ChunkedDecoder::new(c.with_max_trailers(2));
+        assert_eq!(pull.step(b"0\r\nX-1: a\r\nX-2: ").unwrap(), Step::Incomplete { consumed: 3 });
+        assert_eq!(pull.step(b"X-1: a\r\nX-2: b\r\n\r\n").unwrap(), Step::End { trailers: b"X-1: a\r\nX-2: b\r\n", consumed: 18 });
+        let mut pull_over = ChunkedDecoder::new(c.with_max_trailers(2));
+        assert_eq!(pull_over.step(b"0\r\nX-1: a\r\nX-2: ").unwrap(), Step::Incomplete { consumed: 3 });
+        assert_eq!(pull_over.step(b"X-1: a\r\nX-2: b\r\nX-3: c\r\n\r\n").unwrap_err(), BodyError::MalformedTrailer);
+        let mut ip_over = InPlaceChunkedDecoder::new(c.with_max_trailers(2));
+        assert_eq!(ip_over.step(&mut b"0\r\nX-1: a\r\nX-2: ".to_vec()).unwrap(), InPlaceStep::Incomplete { written: 0, consumed: 3 });
+        assert_eq!(ip_over.step(&mut b"X-1: a\r\nX-2: b\r\nX-3: c\r\n\r\n".to_vec()).unwrap_err(), BodyError::MalformedTrailer);
     }
 }
