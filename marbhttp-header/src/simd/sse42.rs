@@ -11,9 +11,9 @@
 use core::arch::x86_64::*;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
-use crate::span::{Span, Header, RequestN, ResponseN, Error};
+use crate::span::{Header, RequestN, ResponseN, Error};
 use crate::simd::MAX_TOTAL;
-use crate::simd::swar::{swar_name_scan, swar_parse_headers_into_const, swar_value_scan, SwarNameScan, SwarValueScan};
+use crate::simd::swar::{parse_headers_into_with, swar_parse_headers_into_const, swar_value_scan, SwarValueScan, ValueScanner};
 use marbhttp_header_secure::FramingState;
 
 // Keep shared tables referenced so simd/mod.rs stays warning-free under -D warnings.
@@ -156,75 +156,26 @@ pub(crate) unsafe fn parse_response_sse42<const N: usize>(buf: &[u8], out: &mut 
     }
 }
 
+struct Sse42ValueScanner;
+
+impl ValueScanner for Sse42ValueScanner {
+    #[inline(always)]
+    unsafe fn scan(buf: &[u8], vstart: usize) -> SwarValueScan {
+        // SAFETY: only called from `#[target_feature(enable = "sse4.2")]` functions.
+        unsafe { sse42_value_scan(buf, vstart) }
+    }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
 unsafe fn sse42_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
-    mut pos: usize,
+    pos: usize,
     version_val: u8,
     hptr: *mut Header,
     hcap: usize,
-    mut accum: Option<&mut FramingState>,
+    accum: Option<&mut FramingState>,
 ) -> Result<(usize, usize), Error> {
-    let total = buf.len();
-    let mut count = 0usize;
-    loop {
-        if pos >= total { return Err(Error::Incomplete); }
-        if buf[pos] == b'\r' {
-            if pos + 1 >= total { return Err(Error::Incomplete); }
-            if buf[pos + 1] != b'\n' { return Err(Error::Invalid); }
-            pos += 2;
-            break;
-        }
-        if buf[pos] == b'\n' { pos += 1; break; }
-        if buf[pos] <= 32 { return Err(Error::Invalid); }
-        if count >= hcap { return Err(Error::TooManyHeaders); }
-        let nstart = pos;
-        let colon_pos = match swar_name_scan(buf, pos) {
-            SwarNameScan::Colon(c) => c,
-            SwarNameScan::Invalid => return Err(Error::Invalid),
-            SwarNameScan::Eof => return Err(Error::Incomplete),
-        };
-        if colon_pos == nstart { return Err(Error::Invalid); }
-        let nlen = colon_pos - nstart;
-        let mut vstart = colon_pos + 1;
-        while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
-        if vstart >= total { return Err(Error::Incomplete); }
-        let (eol_pos, is_cr) = match unsafe { sse42_value_scan(buf, vstart) } {
-            SwarValueScan::Eol(e, c) => (e, c),
-            SwarValueScan::Invalid => return Err(Error::Invalid),
-            SwarValueScan::Eof => return Err(Error::Incomplete),
-        };
-        let mut vend = eol_pos;
-        while vend > vstart && (buf[vend - 1] == b' ' || buf[vend - 1] == b'\t') { vend -= 1; }
-        if is_cr {
-            if eol_pos + 1 >= total { return Err(Error::Incomplete); }
-            if buf[eol_pos + 1] != b'\n' { return Err(Error::Invalid); }
-            pos = eol_pos + 2;
-        } else {
-            pos = eol_pos + 1;
-        }
-        unsafe {
-            core::ptr::write(
-                hptr.add(count),
-                Header {
-                    name: Span { off: nstart as u32, len: nlen as u32 },
-                    value: Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                },
-            );
-        }
-        if FUSED {
-            if let Some(a) = accum.as_deref_mut() {
-                a.header(
-                    buf,
-                    Span { off: nstart as u32, len: nlen as u32 },
-                    Span { off: vstart as u32, len: (vend - vstart) as u32 },
-                    version_val,
-                    is_cr,
-                );
-            }
-        }
-        count += 1;
-    }
-    Ok((pos, count))
+    // SAFETY: `hptr`/`hcap` contract is upheld by the caller, and `sse4.2` is enabled here.
+    unsafe { parse_headers_into_with::<FUSED, Sse42ValueScanner>(buf, pos, version_val, hptr, hcap, accum) }
 }

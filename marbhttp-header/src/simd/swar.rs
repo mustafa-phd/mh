@@ -160,9 +160,31 @@ pub(crate) fn neon_exact_value(buf: &[u8], pos: usize) -> Result<(usize, bool), 
     }
 }
 
-/// Non-resumable SWAR header scanner shared by request and response parsers,
-/// specialized on `FUSED` so non-fused callers skip per-header framing checks.
-pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
+/// Strategy for scanning a header value until CR/LF, invalid byte, or EOF.
+pub(crate) trait ValueScanner {
+    /// # Safety
+    /// Caller must ensure any target features required by this scanner are enabled.
+    unsafe fn scan(buf: &[u8], vstart: usize) -> SwarValueScan;
+}
+
+struct SwarValueScanner;
+
+impl ValueScanner for SwarValueScanner {
+    #[inline(always)]
+    unsafe fn scan(buf: &[u8], vstart: usize) -> SwarValueScan {
+        swar_value_scan(buf, vstart)
+    }
+}
+
+/// Shared non-resumable header parsing loop parameterized by `FUSED` and the
+/// value scanner `S` so SWAR and SSE4.2 share one source of truth with zero
+/// abstraction overhead.
+///
+/// # Safety
+/// - `hptr` must be valid for up to `hcap` writes of `Header`.
+/// - Any target features required by `S::scan` must be enabled in the caller.
+#[inline(always)]
+pub(crate) unsafe fn parse_headers_into_with<const FUSED: bool, S: ValueScanner>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,
@@ -194,7 +216,7 @@ pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
         let mut vstart = colon_pos + 1;
         while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
         if vstart >= total { return Err(Error::Incomplete); }
-        let (eol_pos, is_cr) = match swar_value_scan(buf, vstart) {
+        let (eol_pos, is_cr) = match unsafe { S::scan(buf, vstart) } {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return Err(Error::Invalid),
             SwarValueScan::Eof => return Err(Error::Incomplete),
@@ -231,6 +253,21 @@ pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
         count += 1;
     }
     Ok((pos, count))
+}
+
+/// Non-resumable SWAR header scanner shared by request and response parsers,
+/// specialized on `FUSED` so non-fused callers skip per-header framing checks.
+pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
+    buf: &[u8],
+    pos: usize,
+    version_val: u8,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: Option<&mut FramingState>,
+) -> Result<(usize, usize), Error> {
+    // SAFETY: callers supply a valid `hptr` with capacity `hcap`; `SwarValueScanner`
+    // requires no target features.
+    unsafe { parse_headers_into_with::<FUSED, SwarValueScanner>(buf, pos, version_val, hptr, hcap, accum) }
 }
 
 #[cfg(target_arch = "aarch64")]
