@@ -21,9 +21,11 @@
 /// A byte span into the caller's buffer: offset + length, both
 /// u32, so a span is 8 bytes. Same shape as marbhttp-header's Span;
 /// marbhttp-header's facade converts field-for-field (zero logic).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span { pub off: u32, pub len: u32 }
 /// One parsed header as name/value spans.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Header { pub name: Span, pub value: Span }
 /// Syntax-parse failure, mirroring marbhttp-header's Error.
@@ -1437,14 +1439,16 @@ impl FramingState {
             self.error = Some(SecureError::Parse(ParseError::Invalid));
             return;
         }
-        // Inline fast path for ordinary headers plus the common `Host` and
-        // `Connection: keep-alive|close` headers: stays completely inline in
-        // the caller's SIMD loop without spilling vector registers or issuing
-        // `vzeroupper`. `Host` validation is deferred to `finish()` (or
-        // flushed before any later framing header error in `header_slow`),
-        // preserving exact first-error precedence.
-        // Oversized names/values fall through to the single cold `header_slow`
-        // path so the hot SIMD loop keeps a single cold call site.
+        // Inline fast path for ordinary headers plus the common `Host`,
+        // `Connection: keep-alive|close`, and valid single `Content-Length`
+        // (1..=19 ASCII digits within `max_content_length`) headers: stays
+        // completely inline in the caller's SIMD loop without spilling vector
+        // registers or issuing `vzeroupper`. `Host` validation is deferred to
+        // `finish()` (or flushed before any later framing header error in
+        // `header_slow`), preserving exact first-error precedence. Any error,
+        // duplicate, or >19-byte `Content-Length`, as well as oversized
+        // names/values, fall through to the single cold `header_slow` path so
+        // the hot SIMD loop keeps a single cold call site.
         if nlen > 0 && nlen <= 32 && name.len <= self.max_name && value.len <= self.max_value {
             if nlen <= 8 {
                 if noff + 8 <= buf.len() {
@@ -1493,9 +1497,31 @@ impl FramingState {
                             14 => {
                                 let f0 = w0 | 0x2020_2020_2020_2020;
                                 let f1 = w1 | 0x0000_2020_2020_2020;
-                                if !((f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1)
-                                    || (f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1))
-                                {
+                                if f0 == NAME_CONTENT_LENGTH.0 && f1 == NAME_CONTENT_LENGTH.1 {
+                                    let voff = value.off as usize;
+                                    let vlen = value.len as usize;
+                                    if (self.flags & FS_SEEN_CL) == 0
+                                        && vlen > 0
+                                        && vlen <= 19
+                                        && (voff as u64 + vlen as u64) <= buf.len() as u64
+                                    {
+                                        let mut cl: u64 = 0;
+                                        let mut ok = true;
+                                        for &b in &buf[voff..voff + vlen] {
+                                            let d = b.wrapping_sub(b'0');
+                                            if d > 9 {
+                                                ok = false;
+                                                break;
+                                            }
+                                            cl = cl * 10 + d as u64;
+                                        }
+                                        if ok && cl <= self.max_content_length {
+                                            self.flags |= FS_SEEN_CL;
+                                            self.cl_value = cl;
+                                            return;
+                                        }
+                                    }
+                                } else if !(f0 == NAME_HTTP2_SETTINGS.0 && f1 == NAME_HTTP2_SETTINGS.1) {
                                     return;
                                 }
                             }
@@ -2867,6 +2893,72 @@ fn ref_host_valid(value: &[u8]) -> bool {
         assert!(pchar_path_query(b"/search?q=hello+world&lang=en&sort=date", false));
         assert!(!pchar_path_query(b"/search?q=hello<world&lang=en", false));
         assert!(!pchar_path_query(b"/search?q=hello>world&lang=en", false));
+    }
+
+    #[test]
+    fn inline_content_length_fast_path_and_fallbacks() {
+        let c = cfg();
+        let path = Span { off: 4, len: 2 };
+
+        // 1. Valid inline Content-Length (single digit, multi-digit, zero, leading zeros, 19 digits within max).
+        for &(req, expected_cl) in &[
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\n\r\n".as_slice(), 0u64),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\ncontent-length: 128\r\n\r\n", 128),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nCONTENT-LENGTH: 00128\r\n\r\n", 128),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 9223372036854775807\r\n\r\n", i64::MAX as u64),
+            // >19 digits with leading zeros falls through to header_slow and still parses validly.
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0000000000000000000128\r\n\r\n", 128),
+        ] {
+            let meta = feed_request(req, &c, path).expect("valid CL should succeed");
+            assert_eq!(meta.content_length, Some(expected_cl));
+        }
+
+        // 2. Duplicate Content-Length (first handled inline, second falls through to header_slow).
+        assert_eq!(
+            feed_request(
+                b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 10\r\nContent-Length: 10\r\n\r\n",
+                &c,
+                path,
+            )
+            .unwrap_err(),
+            SecureError::DuplicateContentLength,
+        );
+
+        // 3. Empty, malformed, >19-digit overflow, and > max_content_length fall through to header_slow.
+        for &(req, expected_err) in &[
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: \r\n\r\n".as_slice(), SecureError::MalformedContentLength),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 12a\r\n\r\n", SecureError::MalformedContentLength),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: +5\r\n\r\n", SecureError::MalformedContentLength),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 9999999999999999999\r\n\r\n", SecureError::ContentLengthTooLarge),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 10000000000000000000\r\n\r\n", SecureError::ContentLengthTooLarge),
+            (b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 999999999999999999999999\r\n\r\n", SecureError::MalformedContentLength),
+        ] {
+            assert_eq!(feed_request(req, &c, path).unwrap_err(), expected_err);
+        }
+
+        // 4. Custom max_content_length respected on the inline fast path.
+        let small_cl = cfg().with_max_content_length(100);
+        assert_eq!(
+            feed_request(b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 100\r\n\r\n", &small_cl, path)
+                .unwrap()
+                .content_length,
+            Some(100),
+        );
+        assert_eq!(
+            feed_request(b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 101\r\n\r\n", &small_cl, path)
+                .unwrap_err(),
+            SecureError::ContentLengthTooLarge,
+        );
+
+        // 5. Malformed Host precedence preserved when followed by valid or invalid Content-Length.
+        for req in [
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 128\r\n\r\n".as_slice(),
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 128\r\nContent-Length: 128\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 9999999999999999999\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: \r\n\r\n",
+        ] {
+            assert_eq!(feed_request(req, &c, path).unwrap_err(), SecureError::MalformedHost);
+        }
     }
 
     #[test]
