@@ -5,7 +5,7 @@
 use core::arch::x86_64::*;
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
-use crate::span::{Span, Header, RequestN, ResponseN, Error};
+use crate::span::{Header, RequestN, ResponseN, Error};
 use crate::simd::MAX_TOTAL;
 use crate::simd::swar::swar_parse_headers_into_const;
 use marbhttp_header_secure::FramingState;
@@ -23,7 +23,8 @@ define_tier_entry! {
         if total < 32 {
             swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
         } else {
-            unsafe { avx2_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx2_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
         }
     }
 }
@@ -41,24 +42,22 @@ define_tier_entry! {
         if total < 32 {
             swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
         } else {
-            unsafe { avx2_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx2_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
         }
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[inline]
+#[inline(never)]
 pub(crate) unsafe fn avx2_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
-    version_val: u8,
     hptr: *mut Header,
     hcap: usize,
-    mut accum: Option<&mut FramingState>,
-) -> Result<(usize, usize), Error> {
+) -> u64 {
     let total = buf.len();
-    let mut count = 0usize;
     let lt20_vec = _mm256_set1_epi8(0x1f);
     let eq127_vec = _mm256_set1_epi8(127);
     let tab_vec = _mm256_set1_epi8(9);
@@ -66,42 +65,36 @@ pub(crate) unsafe fn avx2_parse_headers_into<const FUSED: bool>(
     let zero_vec = _mm256_setzero_si256();
     let tchar_a_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
     let tchar_b_vec = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut block_ptr = usize::MAX;
     let mut block_end = 0usize;
     let mut bad_name_mask: u32 = 0;
     let mut bad_val_mask: u32 = 0;
-    let mut value_only = false;
+    // Bit 0 = bad_name_mask valid for cur_dat; bit 1 = bad_val_mask valid for cur_dat.
+    let mut mask_state: u8 = 0;
     // Last block's bytes, kept in a register: a header that
     // starts inside a value block reuses it instead of
     // reloading the block for its name mask.
     let mut cur_dat = _mm256_setzero_si256();
     macro_rules! ensure_name {
         ($p:expr) => {{
-            if !($p < block_end) || value_only {
-                if $p < block_end && !(block_end - $p < 16 && total - $p >= 32) {
-                    let dat = cur_dat;
-                    // Shuffle A indexes by dat itself: vpshufb
-                    // takes the low nibble and zeroes on bit 7,
-                    // which is A[lo] for bytes < 128 and 0
-                    // (fail) for high bytes. Saves the lo AND.
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                    value_only = false;
-                } else {
-                    if total - $p >= 32 { block_ptr = $p; block_end = $p + 32; } else { block_ptr = total - 32; block_end = total; }
-                    let dat = unsafe { _mm256_loadu_si256(buf.as_ptr().add(block_ptr) as *const __m256i) };
-                    cur_dat = dat;
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
-                    let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
-                    let tab = _mm256_cmpeq_epi8(dat, tab_vec);
-                    let del = _mm256_cmpeq_epi8(dat, eq127_vec);
-                    let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
-                    bad_val_mask = _mm256_movemask_epi8(bad_v) as u32;
-                    value_only = false;
-                }
+            if !($p < block_end) {
+                let bp = if total - $p >= 32 { $p } else { total - 32 };
+                block_end = bp + 32;
+                let dat = unsafe { _mm256_loadu_si256(buf.as_ptr().add(bp) as *const __m256i) };
+                cur_dat = dat;
+                // Shuffle A indexes by dat itself: vpshufb
+                // takes the low nibble and zeroes on bit 7,
+                // which is A[lo] for bytes < 128 and 0
+                // (fail) for high bytes. Saves the lo AND.
+                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
+                let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
+                bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                mask_state = 1;
+            } else if (mask_state & 1) == 0 {
+                let dat = cur_dat;
+                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(dat), lo_vec);
+                let tchar_ok = _mm256_and_si256(_mm256_shuffle_epi8(tchar_a_vec, dat), _mm256_shuffle_epi8(tchar_b_vec, hi));
+                bad_name_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tchar_ok, zero_vec)) as u32;
+                mask_state |= 1;
             }
         }};
     }
@@ -123,15 +116,27 @@ pub(crate) unsafe fn avx2_parse_headers_into<const FUSED: bool>(
                         if $p >= total { return Err(Error::Incomplete); }
                         continue;
                     }
-                    block_ptr = bp;
                     block_end = bp + 32;
                     cur_dat = dat;
                     bad_val_mask = m;
-                    value_only = true;
+                    mask_state = 2;
                     break;
                 }
+            } else if (mask_state & 2) == 0 {
+                let dat = cur_dat;
+                let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, lt20_vec), dat);
+                let tab = _mm256_cmpeq_epi8(dat, tab_vec);
+                let del = _mm256_cmpeq_epi8(dat, eq127_vec);
+                let bad_v = _mm256_or_si256(_mm256_andnot_si256(tab, lt20), del);
+                bad_val_mask = _mm256_movemask_epi8(bad_v) as u32;
+                mask_state |= 2;
             }
         }};
     }
-    tier_loop!(buf, hptr, hcap, pos, total, count, version_val, block_ptr, block_end, bad_name_mask, bad_val_mask, u32, accum, FUSED)
+    let res: Result<(usize, usize, bool), Error> = (|| {
+        let (end, hcur, hend, all_crlf) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 32usize, bad_name_mask, bad_val_mask, u32, FUSED)?;
+        // SAFETY: hcur <= hend and both point into the same Header array.
+        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf))
+    })();
+    crate::simd::encode_hdr_res(res)
 }

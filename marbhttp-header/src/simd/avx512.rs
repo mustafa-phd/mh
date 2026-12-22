@@ -22,7 +22,8 @@ define_tier_entry! {
         if total < 64 {
             swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
         } else {
-            unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
         }
     }
 }
@@ -40,7 +41,8 @@ define_tier_entry! {
         if total < 64 {
             swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
         } else {
-            unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+            let r = unsafe { avx512_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
+            unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
         }
     }
 }
@@ -55,22 +57,21 @@ define_tier_entry! {
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| crate::span::parse_response_line(buf, 0),
     headers: |buf, _total, pos, version_val, hptr, hcap, accum| {
-        unsafe { crate::simd::avx2::avx2_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+        let r = unsafe { crate::simd::avx2::avx2_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
+        unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[inline(never)]
 unsafe fn avx512_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
-    version_val: u8,
     hptr: *mut Header,
     hcap: usize,
-    mut accum: Option<&mut FramingState>,
-) -> Result<(usize, usize), Error> {
+) -> u64 {
     let total = buf.len();
-    let mut count = 0usize;
     let le32_vec = _mm512_set1_epi8(32i8);
     let tab_vec = _mm512_set1_epi8(9i8);
     let del_vec = _mm512_set1_epi8(127i8);
@@ -78,34 +79,32 @@ unsafe fn avx512_parse_headers_into<const FUSED: bool>(
     let zero_vec = _mm512_setzero_si512();
     let tchar_a_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_A.as_ptr() as *const __m128i)) };
     let tchar_b_vec = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(crate::simd::TCHAR_B.as_ptr() as *const __m128i)) };
-    let mut block_ptr = usize::MAX;
     let mut block_end = 0usize;
     let mut bad_name_mask: u64 = 0;
     let mut bad_val_mask: u64 = 0;
-    let mut value_only = false;
+    // Bit 0 = bad_name_mask valid for cur_dat; bit 1 = bad_val_mask valid for cur_dat.
+    let mut mask_state: u8 = 0;
     // Last block's bytes, kept in a register: a header that
     // starts inside a value block reuses it instead of
     // reloading the block for its name mask.
     let mut cur_dat = _mm512_setzero_si512();
     macro_rules! ensure_name {
         ($p:expr) => {{
-            if !($p < block_end) || value_only {
-                if $p < block_end && !(block_end - $p < 16 && total - $p >= 64) {
-                    let dat = cur_dat;
-                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
-                    value_only = false;
-                } else {
-                    if total - $p >= 64 { block_ptr = $p; block_end = $p + 64; } else { block_ptr = total - 64; block_end = total; }
-                    let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(block_ptr) as *const __m512i) };
-                    cur_dat = dat;
-                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
-                    let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
-                    bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
-                    bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
-                    value_only = false;
-                }
+            if !($p < block_end) {
+                let bp = if total - $p >= 64 { $p } else { total - 64 };
+                block_end = bp + 64;
+                let dat = unsafe { _mm512_loadu_si512(buf.as_ptr().add(bp) as *const __m512i) };
+                cur_dat = dat;
+                let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
+                let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
+                bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
+                mask_state = 1;
+            } else if (mask_state & 1) == 0 {
+                let dat = cur_dat;
+                let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(dat), lo_vec);
+                let tchar_ok = _mm512_and_si512(_mm512_shuffle_epi8(tchar_a_vec, dat), _mm512_shuffle_epi8(tchar_b_vec, hi));
+                bad_name_mask = _mm512_cmpeq_epi8_mask(tchar_ok, zero_vec);
+                mask_state |= 1;
             }
         }};
     }
@@ -123,17 +122,25 @@ unsafe fn avx512_parse_headers_into<const FUSED: bool>(
                         if $p >= total { return Err(Error::Incomplete); }
                         continue;
                     }
-                    block_ptr = bp;
                     block_end = bp + 64;
                     cur_dat = dat;
                     bad_val_mask = m;
-                    value_only = true;
+                    mask_state = 2;
                     break;
                 }
+            } else if (mask_state & 2) == 0 {
+                let dat = cur_dat;
+                bad_val_mask = (_mm512_cmplt_epu8_mask(dat, le32_vec) & !_mm512_cmpeq_epu8_mask(dat, tab_vec)) | _mm512_cmpeq_epu8_mask(dat, del_vec);
+                mask_state |= 2;
             }
         }};
     }
-    tier_loop!(buf, hptr, hcap, pos, total, count, version_val, block_ptr, block_end, bad_name_mask, bad_val_mask, u64, accum, FUSED)
+    let res: Result<(usize, usize, bool), Error> = (|| {
+        let (end, hcur, hend, all_crlf) = tier_loop!(buf, hptr, hcap, pos, total, block_end, 64usize, bad_name_mask, bad_val_mask, u64, FUSED)?;
+        // SAFETY: hcur <= hend and both point into the same Header array.
+        Ok((end, unsafe { hend.offset_from(hcur) as usize }, all_crlf))
+    })();
+    crate::simd::encode_hdr_res(res)
 }
 
 // Small-input entry: AVX512 request line plus the AVX2 header
@@ -150,7 +157,8 @@ define_tier_entry! {
     check_total: |total, _out| { debug_assert!(total <= MAX_TOTAL); },
     line: |buf| unsafe { parse_request_line_masks(buf) },
     headers: |buf, _total, pos, version_val, hptr, hcap, accum| {
-        unsafe { crate::simd::avx2::avx2_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+        let r = unsafe { crate::simd::avx2::avx2_parse_headers_into::<FUSED>(buf, pos, hptr, hcap) };
+        unsafe { crate::simd::decode_hdr_res::<FUSED>(r, buf, version_val, hptr, hcap, accum) }
     }
 }
 
