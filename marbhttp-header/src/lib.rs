@@ -895,34 +895,93 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_all_utf8_char_in_paths() {
+        // ISO/IEC/IEEE 29119 equivalence-partition & boundary-value UTF-8 matrix:
+        // zero heap allocations, runs under Miri, and exercises both short paths
+        // and >=128-byte paths (crossing the 64B SWAR -> scan_uri_avx2 handoff).
+        let cases: &[(&[u8], bool)] = &[
+            // 1-byte valid ASCII URI boundaries
+            (b"!", true),
+            (b"~", true),
+            // 2-byte valid UTF-8 boundaries (U+0080, U+07FF)
+            (&[0xC2, 0x80], true),
+            (&[0xDF, 0xBF], true),
+            // 3-byte valid UTF-8 boundaries (U+0800, U+D7FF, U+E000, U+FFFF)
+            (&[0xE0, 0xA0, 0x80], true),
+            (&[0xED, 0x9F, 0xBF], true),
+            (&[0xEE, 0x80, 0x80], true),
+            (&[0xEF, 0xBF, 0xBF], true),
+            // 4-byte valid UTF-8 boundaries (U+10000, U+10FFFF)
+            (&[0xF0, 0x90, 0x80, 0x80], true),
+            (&[0xF4, 0x8F, 0xBF, 0xBF], true),
+            // Overlong encodings (2B, 3B, 4B)
+            (&[0xC0, 0x80], false),
+            (&[0xC1, 0xBF], false),
+            (&[0xE0, 0x80, 0x80], false),
+            (&[0xE0, 0x9F, 0xBF], false),
+            (&[0xF0, 0x80, 0x80, 0x80], false),
+            (&[0xF0, 0x8F, 0xBF, 0xBF], false),
+            // UTF-16 surrogates (U+D800..=U+DFFF)
+            (&[0xED, 0xA0, 0x80], false),
+            (&[0xED, 0xAD, 0xBF], false),
+            (&[0xED, 0xB0, 0x80], false),
+            (&[0xED, 0xBF, 0xBF], false),
+            // Above U+10FFFF and invalid lead bytes
+            (&[0xF4, 0x90, 0x80, 0x80], false),
+            (&[0xF5, 0x80, 0x80, 0x80], false),
+            (&[0xF8, 0x88, 0x80, 0x80], false),
+            (&[0xFE], false),
+            (&[0xFF], false),
+            // Lone continuation bytes
+            (&[0x80], false),
+            (&[0xBF], false),
+            (&[0x80, 0x80], false),
+            // Truncated multi-byte sequences
+            (&[0xC2], false),
+            (&[0xE0, 0xA0], false),
+            (&[0xE2, 0x80], false),
+            (&[0xF0, 0x90, 0x80], false),
+            (&[0xF4, 0x8F, 0xBF], false),
+            // Non-continuation byte following valid lead
+            (&[0xC2, b'!'], false),
+            (&[0xE2, 0x80, b'!'], false),
+            (&[0xF0, 0x90, 0x80, b'!'], false),
+        ];
+
         let mut cfg = ParserConfig::default();
         cfg.allow_multiple_spaces_in_request_line_delimiters(true);
-        let check = |bytes: &[u8]| {
-            let mut headers = [EMPTY_HEADER; NUM_OF_HEADERS];
-            let mut request = Request::new(&mut headers[..]);
-            let mut line = b"GET /".to_vec();
-            line.extend_from_slice(bytes);
-            line.extend_from_slice(b" HTTP/1.1\r\n\r\n");
-            let expected = if core::str::from_utf8(bytes).is_ok() {
-                Ok(Status::Complete(18 + bytes.len()))
-            } else {
-                Err(Error::Token)
-            };
-            assert_eq!(cfg.parse_request(&mut request, &line), expected, "failed for {:?}", bytes);
-        };
-        for i in 128u8..=255 {
-            for j in 128u8..=255 {
-                check(&[i, j]);
-                if i < 0xe0 { continue; }
-                for k in 128u8..=255 {
-                    check(&[i, j, k]);
-                    if i < 0xf0 { continue; }
-                    for l in 128u8..=255 {
-                        check(&[i, j, k, l]);
-                    }
-                }
+        let mut stack_buf = [b'a'; 256];
+
+        // Test each sequence on short paths, at the 64B SWAR/AVX2 handoff, and
+        // inside the >=128B AVX2 region (prefix_pad + suffix_pad >= 128).
+        for &(prefix_pad, suffix_pad) in &[(0usize, 0usize), (62, 70), (130, 16)] {
+            for &(bytes, expect_valid) in cases {
+                assert_eq!(core::str::from_utf8(bytes).is_ok(), expect_valid, "oracle {:?}", bytes);
+                let mut n = 0usize;
+                stack_buf[..5].copy_from_slice(b"GET /");
+                n += 5;
+                stack_buf[n..n + prefix_pad].fill(b'a');
+                n += prefix_pad;
+                stack_buf[n..n + bytes.len()].copy_from_slice(bytes);
+                n += bytes.len();
+                stack_buf[n..n + suffix_pad].fill(b'b');
+                n += suffix_pad;
+                let tail = b" HTTP/1.1\r\n\r\n";
+                stack_buf[n..n + tail.len()].copy_from_slice(tail);
+                n += tail.len();
+
+                let mut headers = [EMPTY_HEADER; NUM_OF_HEADERS];
+                let mut request = Request::new(&mut headers[..]);
+                let expected = if expect_valid {
+                    Ok(Status::Complete(n))
+                } else {
+                    Err(Error::Token)
+                };
+                assert_eq!(
+                    cfg.parse_request(&mut request, &stack_buf[..n]),
+                    expected,
+                    "prefix_pad={prefix_pad} suffix_pad={suffix_pad} bytes={bytes:?}"
+                );
             }
         }
     }
@@ -1015,15 +1074,38 @@ mod tests {
             b"/utf8-\xE2\x80\x99-short HTTP/1.1\r\n".to_vec(), b"/bad\x7furi HTTP/1.1\r\n".to_vec(),
             b"/bad\x01uri HTTP/1.1\r\n".to_vec(), b"/truncated-no-space".to_vec(),
         ];
-        for n in [31usize, 32, 63, 64, 100] {
-            let mut v = vec![b'a'; n];
-            v[0] = b'/';
+        // Include 127, 128, 129, 160, 192, 256 so total - start >= 128 enters scan_uri_avx2.
+        for n in [31usize, 32, 63, 64, 100, 127, 128, 129, 160, 192, 256] {
+            let mut base = vec![b'a'; n];
+            base[0] = b'/';
+            // Truncated (EOF) variant
+            uris.push(base.clone());
+            // Valid ASCII with space + HTTP/1.1
+            let mut v = base.clone();
             v.extend_from_slice(b" HTTP/1.1\r\n");
             uris.push(v.clone());
-            let mut u = v;
-            let mid = n - 4;
-            u[mid..mid + 3].copy_from_slice(b"\xE2\x80\x99");
-            uris.push(u);
+            // Place valid UTF-8, invalid UTF-8, and control bytes (0x01, 0x7f) at
+            // prefix, 64B handoff boundary, AVX2 middle, and tail.
+            let positions: &[usize] = if n >= 128 {
+                &[4, 62, 64, 96, n - 4]
+            } else {
+                &[4, n - 4]
+            };
+            for &pos in positions {
+                if pos + 3 < n {
+                    let mut utf8_ok = v.clone();
+                    utf8_ok[pos..pos + 3].copy_from_slice(b"\xE2\x80\x99");
+                    uris.push(utf8_ok);
+                    let mut utf8_bad = v.clone();
+                    utf8_bad[pos..pos + 3].copy_from_slice(b"\xED\xA0\x80");
+                    uris.push(utf8_bad);
+                }
+                for &ctrl in &[0x01u8, 0x7f, b' '] {
+                    let mut c = v.clone();
+                    c[pos] = ctrl;
+                    uris.push(c);
+                }
+            }
         }
         for uri in &uris {
             let mut buf = b"GET ".to_vec();
@@ -1032,7 +1114,47 @@ mod tests {
                 (crate::headers::SpaceScan::Space(a, ha), crate::headers::SpaceScan::Space(b, hb)) => assert_eq!((a, ha), (b, hb)),
                 (crate::headers::SpaceScan::Invalid(()), crate::headers::SpaceScan::Invalid(()))
                 | (crate::headers::SpaceScan::Eof, crate::headers::SpaceScan::Eof) => {}
-                _ => panic!("URI scan variant mismatch on {:?}", buf),
+                _ => panic!("URI scan variant mismatch on len={}", buf.len()),
+            }
+        }
+    }
+
+    #[test]
+    fn test_scan_method_swar_avx2_parity() {
+        let feat_rt = crate::simd::feature_bits();
+        let assert_parity = |buf: &[u8], start: usize| {
+            match (
+                crate::headers::scan_method(buf, start, 0),
+                crate::headers::scan_method(buf, start, feat_rt),
+            ) {
+                (crate::headers::MethodScan::Space(a), crate::headers::MethodScan::Space(b)) => {
+                    assert_eq!(a, b, "space mismatch start={start} len={}", buf.len());
+                }
+                (crate::headers::MethodScan::Invalid(()), crate::headers::MethodScan::Invalid(()))
+                | (crate::headers::MethodScan::Eof, crate::headers::MethodScan::Eof) => {}
+                _ => panic!("method scan variant mismatch start={start} len={}", buf.len()),
+            }
+        };
+        for len in [1usize, 7, 31, 32, 33, 48, 64] {
+            let mut valid_eof = vec![b'A'; len];
+            assert_parity(&valid_eof, 0);
+            let mut with_space = valid_eof.clone();
+            with_space.extend_from_slice(b" / HTTP/1.1\r\n");
+            assert_parity(&with_space, 0);
+            // Non-zero start offset (e.g. after leading CRLF)
+            let mut prefixed = b"\r\n".to_vec();
+            prefixed.extend_from_slice(&with_space);
+            assert_parity(&prefixed, 2);
+            // Invalid bytes at start, middle, and end of token
+            for &bad in &[0x00u8, 0x1f, b'(', b':', 0x7f, 0x80] {
+                for pos in [0, len / 2, len - 1] {
+                    valid_eof[pos] = bad;
+                    assert_parity(&valid_eof, 0);
+                    let mut bad_sp = valid_eof.clone();
+                    bad_sp.extend_from_slice(b" / HTTP/1.1\r\n");
+                    assert_parity(&bad_sp, 0);
+                    valid_eof[pos] = b'A';
+                }
             }
         }
     }
@@ -1201,5 +1323,190 @@ mod tests {
         assert_eq!((resp.version, resp.code, resp.reason, resp.headers.len()), (None, None, None, 1));
         assert_eq!(ParserConfig::default().parse_response(&mut resp, b"HTTP/1.1 200 Bad\x00\r\n\r\n"), Err(Error::Status));
         assert_eq!((resp.version, resp.code, resp.reason, resp.headers.len()), (Some(1), Some(200), None, 1));
+    }
+
+    #[test]
+    fn test_public_parse_headers_and_status_and_config_getters() {
+        // Status helpers
+        let c: Status<usize> = Status::Complete(42);
+        let p: Status<usize> = Status::Partial;
+        assert!(c.is_complete() && !c.is_partial());
+        assert!(p.is_partial() && !p.is_complete());
+        assert_eq!(c.unwrap(), 42);
+
+        // ParserConfig *_are_allowed getters
+        let mut cfg = ParserConfig::default();
+        assert!(!cfg.multiple_spaces_in_request_line_delimiters_are_allowed());
+        assert!(!cfg.multiple_spaces_in_response_status_delimiters_are_allowed());
+        assert!(!cfg.obsolete_multiline_headers_in_responses_are_allowed());
+        assert!(!cfg.space_before_first_header_name_are_allowed());
+        cfg.allow_multiple_spaces_in_request_line_delimiters(true)
+            .allow_multiple_spaces_in_response_status_delimiters(true)
+            .allow_obsolete_multiline_headers_in_responses(true)
+            .allow_space_before_first_header_name(true);
+        assert!(cfg.multiple_spaces_in_request_line_delimiters_are_allowed());
+        assert!(cfg.multiple_spaces_in_response_status_delimiters_are_allowed());
+        assert!(cfg.obsolete_multiline_headers_in_responses_are_allowed());
+        assert!(cfg.space_before_first_header_name_are_allowed());
+
+        // Top-level marbhttp_header::parse_headers
+        let mut dst = [EMPTY_HEADER; 4];
+        let raw = b"Host: example.com\r\nX-Test:  val \t\r\n\r\ntrailing";
+        match crate::parse_headers(raw, &mut dst) {
+            Ok(Status::Complete((n, hs))) => {
+                assert_eq!(n, 37);
+                assert_eq!(hs.len(), 2);
+                assert_eq!((hs[0].name, hs[0].value), ("Host", b"example.com".as_slice()));
+                assert_eq!((hs[1].name, hs[1].value), ("X-Test", b"val".as_slice()));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        assert_eq!(crate::parse_headers(b"Host: example.com\r\n", &mut dst), Ok(Status::Partial));
+        assert_eq!(crate::parse_headers(b"Bad Name: 1\r\n\r\n", &mut dst), Err(Error::HeaderName));
+        let mut tiny = [EMPTY_HEADER; 1];
+        assert_eq!(crate::parse_headers(raw, &mut tiny), Err(Error::TooManyHeaders));
+        assert_eq!(crate::parse_headers(b"\r\n", &mut []), Ok(Status::Complete((2, &[][..]))));
+    }
+
+    #[test]
+    fn test_uninit_headers_apis_safety_and_outcomes() {
+        use core::mem::MaybeUninit;
+        let cfg = ParserConfig::default();
+
+        // 1. Request::parse_with_uninit_headers: Complete, Partial, Error, TooManyHeaders
+        let req_ok = b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Id: 7\r\n\r\n";
+        let mut uninit = [MaybeUninit::uninit(); 4];
+        let mut req = Request::new(&mut []);
+        assert_eq!(req.parse_with_uninit_headers(req_ok, &mut uninit), Ok(Status::Complete(req_ok.len())));
+        assert_req_fields(&req, "GET", "/ok", 1, &[("Host", b"example.com"), ("X-Id", b"7")]);
+
+        let mut uninit_p = [MaybeUninit::uninit(); 4];
+        let mut req_p = Request::new(&mut []);
+        assert_eq!(req_p.parse_with_uninit_headers(b"GET /ok HTTP/1.1\r\nHost: partial", &mut uninit_p), Ok(Status::Partial));
+        assert!(req_p.headers.is_empty());
+
+        let mut uninit_e = [MaybeUninit::uninit(); 4];
+        let mut req_e = Request::new(&mut []);
+        assert_eq!(req_e.parse_with_uninit_headers(b"GET /ok HTTP/1.1\r\nBad Name: 1\r\n\r\n", &mut uninit_e), Err(Error::HeaderName));
+        assert!(req_e.headers.is_empty());
+
+        let mut uninit_cap = [MaybeUninit::uninit(); 1];
+        let mut req_cap = Request::new(&mut []);
+        assert_eq!(req_cap.parse_with_uninit_headers(req_ok, &mut uninit_cap), Err(Error::TooManyHeaders));
+        assert!(req_cap.headers.is_empty());
+
+        // 2. ParserConfig::parse_request_with_uninit_headers
+        let mut cfg_req = ParserConfig::default();
+        cfg_req.allow_multiple_spaces_in_request_line_delimiters(true);
+        let req_multi = b"POST   /multi   HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n";
+        let mut uninit_cr = [MaybeUninit::uninit(); 4];
+        let mut req_c = Request::new(&mut []);
+        assert_eq!(cfg_req.parse_request_with_uninit_headers(&mut req_c, req_multi, &mut uninit_cr), Ok(Status::Complete(req_multi.len())));
+        assert_req_fields(&req_c, "POST", "/multi", 1, &[("Host", b"a"), ("X", b"1")]);
+
+        let mut uninit_crp = [MaybeUninit::uninit(); 4];
+        let mut req_cp = Request::new(&mut []);
+        assert_eq!(cfg.parse_request_with_uninit_headers(&mut req_cp, b"GET / HTTP/1.1\r\nA: 1\r\n", &mut uninit_crp), Ok(Status::Partial));
+        assert!(req_cp.headers.is_empty());
+
+        let mut uninit_cre = [MaybeUninit::uninit(); 4];
+        let mut req_ce = Request::new(&mut []);
+        assert_eq!(cfg.parse_request_with_uninit_headers(&mut req_ce, b"BAD\x00 / HTTP/1.1\r\n\r\n", &mut uninit_cre), Err(Error::Token));
+        assert!(req_ce.headers.is_empty());
+
+        let mut uninit_crc = [MaybeUninit::uninit(); 1];
+        let mut req_cc = Request::new(&mut []);
+        assert_eq!(cfg.parse_request_with_uninit_headers(&mut req_cc, req_ok, &mut uninit_crc), Err(Error::TooManyHeaders));
+        assert!(req_cc.headers.is_empty());
+
+        // 3. ParserConfig::parse_response_with_uninit_headers
+        let resp_ok = b"HTTP/1.1 200 OK\r\nServer: mh\r\nContent-Length: 0\r\n\r\n";
+        let mut uninit_rs = [MaybeUninit::uninit(); 4];
+        let mut resp = Response::new(&mut []);
+        assert_eq!(cfg.parse_response_with_uninit_headers(&mut resp, resp_ok, &mut uninit_rs), Ok(Status::Complete(resp_ok.len())));
+        assert_resp_fields(&resp, 1, 200, "OK", &[("Server", b"mh"), ("Content-Length", b"0")]);
+
+        let mut uninit_rsp = [MaybeUninit::uninit(); 4];
+        let mut resp_p = Response::new(&mut []);
+        assert_eq!(cfg.parse_response_with_uninit_headers(&mut resp_p, b"HTTP/1.1 200 OK\r\nServer: mh\r\n", &mut uninit_rsp), Ok(Status::Partial));
+        assert!(resp_p.headers.is_empty());
+
+        let mut uninit_rse = [MaybeUninit::uninit(); 4];
+        let mut resp_e = Response::new(&mut []);
+        assert_eq!(cfg.parse_response_with_uninit_headers(&mut resp_e, b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n", &mut uninit_rse), Err(Error::HeaderName));
+        assert!(resp_e.headers.is_empty());
+
+        let mut uninit_rsc = [MaybeUninit::uninit(); 1];
+        let mut resp_c = Response::new(&mut []);
+        assert_eq!(cfg.parse_response_with_uninit_headers(&mut resp_c, resp_ok, &mut uninit_rsc), Err(Error::TooManyHeaders));
+        assert!(resp_c.headers.is_empty());
+    }
+
+    #[test]
+    fn test_bytes_and_benchable_line_helpers() {
+        let mut b = crate::Bytes::new(b"GET /hello HTTP/1.1\r\n");
+        assert_eq!(b.pos(), 0);
+        assert_eq!(b.len(), 21);
+        assert!(!b.is_empty());
+        assert_eq!(b.as_ref(), b"GET /hello HTTP/1.1\r\n");
+        assert_eq!(b.peek_n::<3>(), Some(*b"GET"));
+        assert_eq!(b.peek_n::<30>(), None);
+        assert_eq!(unsafe { b.peek_ahead(0) }, Some(b'G'));
+        assert_eq!(unsafe { b.peek_ahead(20) }, Some(b'\n'));
+        assert_eq!(unsafe { b.peek_ahead(21) }, None);
+
+        assert_eq!(crate::parse_method(&mut b), Ok(Status::Complete("GET")));
+        assert_eq!(crate::parse_uri(&mut b), Ok(Status::Complete("/hello")));
+        assert_eq!(crate::parse_version(&mut b), Ok(Status::Complete(1)));
+        assert_eq!(b.next(), Some(b'\r'));
+        assert_eq!(b.next(), Some(b'\n'));
+        assert_eq!(b.next(), None);
+        assert!(b.is_empty());
+
+        // Low-level Bytes cursor operations
+        let mut c = crate::Bytes::new(b"abcdef");
+        unsafe { c.bump(); }
+        assert_eq!(c.pos(), 1);
+        unsafe { c.advance(2); }
+        assert_eq!(c.slice(), b"abc");
+        assert_eq!(c.pos(), 0);
+        unsafe { c.advance(3); }
+        assert_eq!(unsafe { c.slice_skip(1) }, b"de");
+        assert!(c.is_empty());
+
+        let mut d = crate::Bytes::new(b"xyz");
+        unsafe { d.advance_and_commit(1); }
+        assert_eq!(d.as_ref(), b"yz");
+        let start = d.start();
+        let end = d.end();
+        assert_eq!(d.as_ptr(), start);
+        unsafe { d.set_cursor(end); }
+        assert!(d.is_empty());
+
+        // Error & Partial paths for parse_method / parse_uri / parse_version
+        let mut bm = crate::Bytes::new(b"CUSTOM ");
+        assert_eq!(crate::parse_method(&mut bm), Ok(Status::Complete("CUSTOM")));
+        let mut bm_p = crate::Bytes::new(b"GET");
+        assert_eq!(crate::parse_method(&mut bm_p), Ok(Status::Partial));
+        let mut bm_e = crate::Bytes::new(b" /");
+        assert_eq!(crate::parse_method(&mut bm_e), Err(Error::Token));
+        let mut bm_e2 = crate::Bytes::new(b"G\x00T ");
+        assert_eq!(crate::parse_method(&mut bm_e2), Err(Error::Token));
+
+        let mut bu_utf8 = crate::Bytes::new(b"/caf\xC3\xA9 HTTP/1.1");
+        assert_eq!(crate::parse_uri(&mut bu_utf8), Ok(Status::Complete("/café")));
+        let mut bu_bad = crate::Bytes::new(b"/bad\xFF HTTP/1.1");
+        assert_eq!(crate::parse_uri(&mut bu_bad), Err(Error::Token));
+        let mut bu_empty = crate::Bytes::new(b" HTTP/1.1");
+        assert_eq!(crate::parse_uri(&mut bu_empty), Err(Error::Token));
+        let mut bu_part = crate::Bytes::new(b"/partial");
+        assert_eq!(crate::parse_uri(&mut bu_part), Ok(Status::Partial));
+
+        let mut bv0 = crate::Bytes::new(b"HTTP/1.0");
+        assert_eq!(crate::parse_version(&mut bv0), Ok(Status::Complete(0)));
+        let mut bvp = crate::Bytes::new(b"HTTP/1.");
+        assert_eq!(crate::parse_version(&mut bvp), Ok(Status::Partial));
+        let mut bve = crate::Bytes::new(b"HTTP/2.0");
+        assert_eq!(crate::parse_version(&mut bve), Err(Error::Version));
     }
 }

@@ -197,20 +197,39 @@ macro_rules! define_tier_entry {
     ) => {
         #[$cfg]
         #[$tf]
-        pub(crate) unsafe fn $entry<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
-            unsafe { $accum::<N, false>(buf, out, None) }
-        }
-
-        #[$cfg]
-        #[$tf]
-        pub(crate) unsafe fn $fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-            unsafe { $accum::<N, true>(buf, out, Some(accum)) }
+        #[inline]
+        pub(crate) unsafe fn $entry(
+            buf: &[u8],
+            out: &mut RequestHead,
+            hptr: *mut Header,
+            hcap: usize,
+        ) -> Result<usize, Error> {
+            unsafe { $accum::<false>(buf, out, hptr, hcap, None) }
         }
 
         #[$cfg]
         #[$tf]
         #[inline]
-        unsafe fn $accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut RequestN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+        pub(crate) unsafe fn $fused(
+            buf: &[u8],
+            out: &mut RequestHead,
+            hptr: *mut Header,
+            hcap: usize,
+            accum: &mut FramingState,
+        ) -> Result<usize, Error> {
+            unsafe { $accum::<true>(buf, out, hptr, hcap, Some(accum)) }
+        }
+
+        #[$cfg]
+        #[$tf]
+        #[inline]
+        unsafe fn $accum<const FUSED: bool>(
+            buf: &[u8],
+            out: &mut RequestHead,
+            hptr: *mut Header,
+            hcap: usize,
+            accum: Option<&mut FramingState>,
+        ) -> Result<usize, Error> {
             let $total = buf.len();
             let $out = out;
             $check_total
@@ -218,7 +237,7 @@ macro_rules! define_tier_entry {
             let (method_span, path_span, version_val, pos) = match $line_expr {
                 Ok(v) => v,
                 Err(e) => {
-                    crate::span::reset_request($out);
+                    crate::span::reset_request_head($out);
                     return Err(e);
                 }
             };
@@ -229,8 +248,8 @@ macro_rules! define_tier_entry {
             let $htotal = $total;
             let $hpos = pos;
             let $hver = version_val;
-            let $hptr = $out.headers.as_mut_ptr();
-            let $hcap = $out.headers.len();
+            let $hptr = hptr;
+            let $hcap = hcap;
             let $hacc = accum;
             match $hdr_expr {
                 Ok((end, count)) => {
@@ -238,7 +257,7 @@ macro_rules! define_tier_entry {
                     Ok(end)
                 }
                 Err(e) => {
-                    crate::span::reset_request($out);
+                    crate::span::reset_request_head($out);
                     Err(e)
                 }
             }
@@ -257,20 +276,39 @@ macro_rules! define_tier_entry {
     ) => {
         #[$cfg]
         #[$tf]
-        pub(crate) unsafe fn $entry<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
-            unsafe { $accum::<N, false>(buf, out, None) }
-        }
-
-        #[$cfg]
-        #[$tf]
-        pub(crate) unsafe fn $fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
-            unsafe { $accum::<N, true>(buf, out, Some(accum)) }
+        #[inline]
+        pub(crate) unsafe fn $entry(
+            buf: &[u8],
+            out: &mut ResponseHead,
+            hptr: *mut Header,
+            hcap: usize,
+        ) -> Result<usize, Error> {
+            unsafe { $accum::<false>(buf, out, hptr, hcap, None) }
         }
 
         #[$cfg]
         #[$tf]
         #[inline]
-        unsafe fn $accum<const N: usize, const FUSED: bool>(buf: &[u8], out: &mut ResponseN<N>, accum: Option<&mut FramingState>) -> Result<usize, Error> {
+        pub(crate) unsafe fn $fused(
+            buf: &[u8],
+            out: &mut ResponseHead,
+            hptr: *mut Header,
+            hcap: usize,
+            accum: &mut FramingState,
+        ) -> Result<usize, Error> {
+            unsafe { $accum::<true>(buf, out, hptr, hcap, Some(accum)) }
+        }
+
+        #[$cfg]
+        #[$tf]
+        #[inline]
+        unsafe fn $accum<const FUSED: bool>(
+            buf: &[u8],
+            out: &mut ResponseHead,
+            hptr: *mut Header,
+            hcap: usize,
+            accum: Option<&mut FramingState>,
+        ) -> Result<usize, Error> {
             let $total = buf.len();
             let $out = out;
             $check_total
@@ -278,7 +316,7 @@ macro_rules! define_tier_entry {
             let (version_val, code, reason_span, pos) = match $line_expr {
                 Ok(v) => v,
                 Err(e) => {
-                    crate::span::reset_response($out);
+                    crate::span::reset_response_head($out);
                     return Err(e);
                 }
             };
@@ -289,8 +327,8 @@ macro_rules! define_tier_entry {
             let $htotal = $total;
             let $hpos = pos;
             let $hver = version_val;
-            let $hptr = $out.headers.as_mut_ptr();
-            let $hcap = $out.headers.len();
+            let $hptr = hptr;
+            let $hcap = hcap;
             let $hacc = accum;
             match $hdr_expr {
                 Ok((end, count)) => {
@@ -298,7 +336,7 @@ macro_rules! define_tier_entry {
                     Ok(end)
                 }
                 Err(e) => {
-                    crate::span::reset_response($out);
+                    crate::span::reset_response_head($out);
                     Err(e)
                 }
             }
@@ -506,7 +544,7 @@ pub(crate) unsafe fn decode_hdr_res<const FUSED: bool>(
 // Runtime CPU feature detection and span parse dispatch
 // ---------------------------------------------------------------------------
 
-use crate::span::{Error, Header, RequestN, ResponseN};
+use crate::span::{Error, Header, RequestHead, ResponseHead};
 #[cfg(not(any(
     target_arch = "aarch64",
     all(
@@ -593,7 +631,7 @@ pub(crate) fn has_sse42() -> bool {
 
 macro_rules! define_dispatch {
     (
-        fn $name:ident<const N: usize>(buf: &[u8], out: &mut $out_ty:ident<N> $(, $extra_arg:ident : $extra_ty:ty)*) -> Result<usize, Error> {
+        fn $name:ident(buf: &[u8], out: &mut $out_ty:ident, hptr: *mut Header, hcap: usize $(, $extra_arg:ident : $extra_ty:ty)*) -> Result<usize, Error> {
             avx512_small: $avx512_small:path,
             avx512: $avx512:path,
             avx2: $avx2:path,
@@ -604,109 +642,109 @@ macro_rules! define_dispatch {
     ) => {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
             if buf.len() >= 32 && buf.len() < 64 {
-                unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+                unsafe { $avx512_small(buf, out, hptr, hcap $(, $extra_arg)*) }
             } else {
-                unsafe { $avx512(buf, out $(, $extra_arg)*) }
+                unsafe { $avx512(buf, out, hptr, hcap $(, $extra_arg)*) }
             }
         }
 
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
             if feature_bits() & FEAT_AVX512 != 0 {
                 if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+                    unsafe { $avx512_small(buf, out, hptr, hcap $(, $extra_arg)*) }
                 } else {
-                    unsafe { $avx512(buf, out $(, $extra_arg)*) }
+                    unsafe { $avx512(buf, out, hptr, hcap $(, $extra_arg)*) }
                 }
             } else {
-                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+                unsafe { $avx2(buf, out, hptr, hcap $(, $extra_arg)*) }
             }
         }
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
             let f = feature_bits();
             if f & FEAT_AVX512 != 0 {
                 if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+                    unsafe { $avx512_small(buf, out, hptr, hcap $(, $extra_arg)*) }
                 } else {
-                    unsafe { $avx512(buf, out $(, $extra_arg)*) }
+                    unsafe { $avx512(buf, out, hptr, hcap $(, $extra_arg)*) }
                 }
             } else if f & FEAT_AVX2 != 0 {
-                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+                unsafe { $avx2(buf, out, hptr, hcap $(, $extra_arg)*) }
             } else {
-                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+                unsafe { $sse42(buf, out, hptr, hcap $(, $extra_arg)*) }
             }
         }
 
         #[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
             let f = feature_bits();
             if f & FEAT_AVX512 != 0 {
                 if buf.len() >= 32 && buf.len() < 64 {
-                    unsafe { $avx512_small(buf, out $(, $extra_arg)*) }
+                    unsafe { $avx512_small(buf, out, hptr, hcap $(, $extra_arg)*) }
                 } else {
-                    unsafe { $avx512(buf, out $(, $extra_arg)*) }
+                    unsafe { $avx512(buf, out, hptr, hcap $(, $extra_arg)*) }
                 }
             } else if f & FEAT_AVX2 != 0 {
-                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+                unsafe { $avx2(buf, out, hptr, hcap $(, $extra_arg)*) }
             } else if f & FEAT_SSE42 != 0 {
-                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+                unsafe { $sse42(buf, out, hptr, hcap $(, $extra_arg)*) }
             } else {
-                $scalar(buf, out $(, $extra_arg)*)
+                unsafe { $scalar(buf, out, hptr, hcap $(, $extra_arg)*) }
             }
         }
 
         #[cfg(all(target_arch = "x86", target_feature = "avx2"))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
-            unsafe { $avx2(buf, out $(, $extra_arg)*) }
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $avx2(buf, out, hptr, hcap $(, $extra_arg)*) }
         }
 
         #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
             if feature_bits() & FEAT_AVX2 != 0 {
-                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+                unsafe { $avx2(buf, out, hptr, hcap $(, $extra_arg)*) }
             } else {
-                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+                unsafe { $sse42(buf, out, hptr, hcap $(, $extra_arg)*) }
             }
         }
 
         #[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
             let f = feature_bits();
             if f & FEAT_AVX2 != 0 {
-                unsafe { $avx2(buf, out $(, $extra_arg)*) }
+                unsafe { $avx2(buf, out, hptr, hcap $(, $extra_arg)*) }
             } else if f & FEAT_SSE42 != 0 {
-                unsafe { $sse42(buf, out $(, $extra_arg)*) }
+                unsafe { $sse42(buf, out, hptr, hcap $(, $extra_arg)*) }
             } else {
-                $scalar(buf, out $(, $extra_arg)*)
+                unsafe { $scalar(buf, out, hptr, hcap $(, $extra_arg)*) }
             }
         }
 
         #[cfg(target_arch = "aarch64")]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
-            unsafe { $neon(buf, out $(, $extra_arg)*) }
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $neon(buf, out, hptr, hcap $(, $extra_arg)*) }
         }
 
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         #[inline(always)]
-        pub(crate) fn $name<const N: usize>(buf: &[u8], out: &mut $out_ty<N> $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
-            $scalar(buf, out $(, $extra_arg)*)
+        pub(crate) unsafe fn $name(buf: &[u8], out: &mut $out_ty, hptr: *mut Header, hcap: usize $(, $extra_arg: $extra_ty)*) -> Result<usize, Error> {
+            unsafe { $scalar(buf, out, hptr, hcap $(, $extra_arg)*) }
         }
     };
 }
 
 define_dispatch! {
-    fn dispatch_parse<const N: usize>(buf: &[u8], out: &mut RequestN<N>) -> Result<usize, Error> {
+    fn dispatch_parse(buf: &[u8], out: &mut RequestHead, hptr: *mut Header, hcap: usize) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_request_tight_small,
         avx512: crate::simd::x86::parse_request_tight,
         avx2: crate::simd::x86::parse_request_avx2,
@@ -717,7 +755,7 @@ define_dispatch! {
 }
 
 define_dispatch! {
-    fn dispatch_parse_response<const N: usize>(buf: &[u8], out: &mut ResponseN<N>) -> Result<usize, Error> {
+    fn dispatch_parse_response(buf: &[u8], out: &mut ResponseHead, hptr: *mut Header, hcap: usize) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_response_tight_small,
         avx512: crate::simd::x86::parse_response_tight,
         avx2: crate::simd::x86::parse_response_avx2,
@@ -728,7 +766,7 @@ define_dispatch! {
 }
 
 define_dispatch! {
-    fn dispatch_parse_fused<const N: usize>(buf: &[u8], out: &mut RequestN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    fn dispatch_parse_fused(buf: &[u8], out: &mut RequestHead, hptr: *mut Header, hcap: usize, accum: &mut FramingState) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_request_tight_small_fused,
         avx512: crate::simd::x86::parse_request_tight_fused,
         avx2: crate::simd::x86::parse_request_avx2_fused,
@@ -739,7 +777,7 @@ define_dispatch! {
 }
 
 define_dispatch! {
-    fn dispatch_parse_response_fused<const N: usize>(buf: &[u8], out: &mut ResponseN<N>, accum: &mut FramingState) -> Result<usize, Error> {
+    fn dispatch_parse_response_fused(buf: &[u8], out: &mut ResponseHead, hptr: *mut Header, hcap: usize, accum: &mut FramingState) -> Result<usize, Error> {
         avx512_small: crate::simd::x86::parse_response_tight_small_fused,
         avx512: crate::simd::x86::parse_response_tight_fused,
         avx2: crate::simd::x86::parse_response_avx2_fused,
@@ -751,161 +789,155 @@ define_dispatch! {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn parse_headers_avx512(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    let hptr = out.as_mut_ptr();
-    let hcap = out.len();
+unsafe fn parse_headers_avx512_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     let r = unsafe { crate::simd::x86::avx512_parse_headers_into::<false>(buf, 0, hptr, hcap) };
     unsafe { decode_hdr_res::<false>(r, buf, 0, hptr, hcap, None) }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn parse_headers_avx2(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    let hptr = out.as_mut_ptr();
-    let hcap = out.len();
+unsafe fn parse_headers_avx2_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     let r = unsafe { crate::simd::x86::avx2_parse_headers_into::<false>(buf, 0, hptr, hcap) };
     unsafe { decode_hdr_res::<false>(r, buf, 0, hptr, hcap, None) }
 }
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(target_feature = "avx2")))]
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, not(target_feature = "avx2"))))]
 #[inline(always)]
-unsafe fn parse_headers_sse42(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    unsafe {
-        crate::simd::x86::sse42_parse_headers_into::<false>(
-            buf,
-            0,
-            0,
-            out.as_mut_ptr(),
-            out.len(),
-            None,
-        )
-    }
+unsafe fn parse_headers_sse42_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
+    unsafe { crate::simd::x86::sse42_parse_headers_into::<false>(buf, 0, 0, hptr, hcap, None) }
 }
 
 #[inline(always)]
-fn parse_headers_swar(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    crate::simd::swar::swar_parse_headers_into_const::<false>(
-        buf,
-        0,
-        0,
-        out.as_mut_ptr(),
-        out.len(),
-        None,
-    )
+fn parse_headers_swar_raw(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
+    crate::simd::swar::swar_parse_headers_into_const::<false>(buf, 0, 0, hptr, hcap, None)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) unsafe fn parse_headers_avx512(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 64 {
+        unsafe { parse_headers_avx512_raw(buf, out.as_mut_ptr(), out.len()) }
+    } else {
+        parse_headers_swar_raw(buf, out.as_mut_ptr(), out.len())
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+pub(crate) unsafe fn parse_headers_avx2(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    if buf.len() >= 32 {
+        unsafe { parse_headers_avx2_raw(buf, out.as_mut_ptr(), out.len()) }
+    } else {
+        parse_headers_swar_raw(buf, out.as_mut_ptr(), out.len())
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+pub(crate) unsafe fn parse_headers_sse42(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+    unsafe { parse_headers_sse42_raw(buf, out.as_mut_ptr(), out.len()) }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     if buf.len() >= 64 {
-        unsafe { parse_headers_avx512(buf, out) }
+        unsafe { parse_headers_avx512_raw(buf, hptr, hcap) }
     } else if buf.len() >= 32 {
-        unsafe { parse_headers_avx2(buf, out) }
+        unsafe { parse_headers_avx2_raw(buf, hptr, hcap) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     if feature_bits() & FEAT_AVX512 != 0 && buf.len() >= 64 {
-        unsafe { parse_headers_avx512(buf, out) }
+        unsafe { parse_headers_avx512_raw(buf, hptr, hcap) }
     } else if buf.len() >= 32 {
-        unsafe { parse_headers_avx2(buf, out) }
+        unsafe { parse_headers_avx2_raw(buf, hptr, hcap) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2", not(target_feature = "avx2")))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     let f = feature_bits();
     if f & FEAT_AVX512 != 0 && buf.len() >= 64 {
-        unsafe { parse_headers_avx512(buf, out) }
+        unsafe { parse_headers_avx512_raw(buf, hptr, hcap) }
     } else if f & FEAT_AVX2 != 0 && buf.len() >= 32 {
-        unsafe { parse_headers_avx2(buf, out) }
+        unsafe { parse_headers_avx2_raw(buf, hptr, hcap) }
     } else if buf.len() >= 32 {
-        unsafe { parse_headers_sse42(buf, out) }
+        unsafe { parse_headers_sse42_raw(buf, hptr, hcap) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(all(target_arch = "x86_64", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     let f = feature_bits();
     if f & FEAT_AVX512 != 0 && buf.len() >= 64 {
-        unsafe { parse_headers_avx512(buf, out) }
+        unsafe { parse_headers_avx512_raw(buf, hptr, hcap) }
     } else if f & FEAT_AVX2 != 0 && buf.len() >= 32 {
-        unsafe { parse_headers_avx2(buf, out) }
+        unsafe { parse_headers_avx2_raw(buf, hptr, hcap) }
     } else if f & FEAT_SSE42 != 0 && buf.len() >= 32 {
-        unsafe { parse_headers_sse42(buf, out) }
+        unsafe { parse_headers_sse42_raw(buf, hptr, hcap) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(all(target_arch = "x86", target_feature = "avx2"))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     if buf.len() >= 32 {
-        unsafe { parse_headers_avx2(buf, out) }
+        unsafe { parse_headers_avx2_raw(buf, hptr, hcap) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(all(target_arch = "x86", target_feature = "sse4.2", not(target_feature = "avx2")))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     if feature_bits() & FEAT_AVX2 != 0 && buf.len() >= 32 {
-        unsafe { parse_headers_avx2(buf, out) }
+        unsafe { parse_headers_avx2_raw(buf, hptr, hcap) }
     } else if buf.len() >= 32 {
-        unsafe { parse_headers_sse42(buf, out) }
+        unsafe { parse_headers_sse42_raw(buf, hptr, hcap) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(all(target_arch = "x86", not(any(target_feature = "sse4.2", target_feature = "avx2"))))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     let f = feature_bits();
     if f & FEAT_AVX2 != 0 && buf.len() >= 32 {
-        unsafe { parse_headers_avx2(buf, out) }
+        unsafe { parse_headers_avx2_raw(buf, hptr, hcap) }
     } else if f & FEAT_SSE42 != 0 && buf.len() >= 32 {
-        unsafe { parse_headers_sse42(buf, out) }
+        unsafe { parse_headers_sse42_raw(buf, hptr, hcap) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
     if buf.len() >= 64 {
-        unsafe {
-            crate::simd::swar::neon_parse_headers_into::<false>(
-                buf,
-                0,
-                0,
-                out.as_mut_ptr(),
-                out.len(),
-                None,
-            )
-        }
+        unsafe { crate::simd::swar::neon_parse_headers_into::<false>(buf, 0, 0, hptr, hcap, None) }
     } else {
-        parse_headers_swar(buf, out)
+        parse_headers_swar_raw(buf, hptr, hcap)
     }
 }
 
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
-pub(crate) fn dispatch_parse_headers(buf: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-    parse_headers_swar(buf, out)
+pub(crate) unsafe fn dispatch_parse_headers(buf: &[u8], hptr: *mut Header, hcap: usize) -> Result<(usize, usize), Error> {
+    parse_headers_swar_raw(buf, hptr, hcap)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

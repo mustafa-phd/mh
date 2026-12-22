@@ -13,7 +13,7 @@ use crate::simd::swar::{
     SwarValueScan,
 };
 use crate::simd::MAX_TOTAL;
-use crate::span::{Error, Header, RequestN, ResponseN};
+use crate::span::{Error, Header, RequestHead, ResponseHead};
 #[cfg(target_arch = "x86_64")]
 use crate::span::Span;
 use marbhttp_header_secure::FramingState;
