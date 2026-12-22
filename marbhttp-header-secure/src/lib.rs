@@ -736,6 +736,17 @@ fn parse_cl_le19(value: &[u8]) -> Option<u64> {
     }
     Some(n)
 }
+/// Case-insensitive 7-byte ASCII check for `"chunked"` (all target bytes are
+/// ASCII letters so `| 0x20` cannot alias non-letters).
+#[inline(always)]
+fn is_te_chunked_7(val: &[u8]) -> bool {
+    if val.len() != 7 {
+        return false;
+    }
+    let v0 = u32::from_le_bytes(val[0..4].try_into().unwrap()) | 0x2020_2020;
+    let v1 = u16::from_le_bytes(val[4..6].try_into().unwrap()) | 0x2020;
+    v0 == TE_CHUNKED_0 && v1 == TE_CHUNKED_1 && (val[6] | 0x20) == b'd'
+}
 /// Parses a Content-Length value: digits only, with checked arithmetic.
 /// Returns `None` on empty, non-digit, or overflowing input. Leading
 /// zeros are accepted.
@@ -908,46 +919,47 @@ fn swar_zero_mask(x: u64, c: u8) -> u64 { let z = x ^ (c as u64 * 0x0101_0101_01
 fn swar_plain_host_word_branchless(x: u64) -> (u64, u64) {
     let f = x | 0x2020_2020_2020_2020;
     let alpha = f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505);
-    // 0x2d..=0x39 covers '-', '.', '/', '0'..='9'; exclude '/'.
+    // 0x2d..=0x39 covers '-', '.', '/', '0'..='9'. Within this range, bit 4 is 0
+    // iff the byte is '-', '.', or '/'; bit 1 is 1 iff '.' or '/'; bit 0 is 1 iff '/'.
     let r = x.wrapping_add(0x5353_5353_5353_5353) & !x.wrapping_add(0x4646_4646_4646_4646);
-    let slash = swar_zero_mask(x, b'/');
-    let dots = swar_zero_mask(x, b'.');
+    let dot_or_slash = r & !(x << 3) & (x << 6);
+    let b0 = x << 7;
+    let slash = dot_or_slash & b0;
+    let dots = (dot_or_slash & !b0) & SWAR_H8;
     let bad = ((x | !(alpha | r) | slash) & SWAR_H8) | (dots & (dots >> 8));
     (bad, dots)
 }
+/// Compact 8-byte SWAR check for `8 <= s.len() <= 63` with no leading or trailing dot.
 #[inline(always)]
-fn host_fast_ok_swar_8_16(s: &[u8]) -> bool {
+fn host_fast_ok_swar_ge8(s: &[u8]) -> bool {
     let slen = s.len();
-    let tail_start = slen - 8;
-    let (bad0, dots0) = swar_plain_host_word_branchless(u64::from_le_bytes(s[0..8].try_into().unwrap()));
-    let (bad1, dots1) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
-    let boundary = if tail_start == 8 { (dots0 >> 56) & dots1 & 0x80 } else { 0 };
-    if (bad0 | bad1 | boundary) != 0 { return false; }
-    let last_start = if dots1 != 0 {
-        tail_start + 8 - (dots1.leading_zeros() as usize >> 3)
-    } else if dots0 != 0 {
-        8 - (dots0.leading_zeros() as usize >> 3)
-    } else {
-        0
-    };
-    !s[last_start].is_ascii_digit()
-}
-#[inline(always)]
-fn host_fast_ok_swar_17_24(s: &[u8]) -> bool {
-    let slen = s.len();
-    let tail_start = slen - 8;
-    let (bad0, dots0) = swar_plain_host_word_branchless(u64::from_le_bytes(s[0..8].try_into().unwrap()));
-    let (bad1, dots1) = swar_plain_host_word_branchless(u64::from_le_bytes(s[8..16].try_into().unwrap()));
-    let (bad2, dots2) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
-    let boundary01 = (dots0 >> 56) & dots1 & 0x80;
-    let boundary12 = if tail_start == 16 { (dots1 >> 56) & dots2 & 0x80 } else { 0 };
-    if (bad0 | bad1 | bad2 | boundary01 | boundary12) != 0 { return false; }
-    let last_start = if dots2 != 0 {
-        tail_start + 8 - (dots2.leading_zeros() as usize >> 3)
-    } else if dots1 != 0 {
-        16 - (dots1.leading_zeros() as usize >> 3)
-    } else if dots0 != 0 {
-        8 - (dots0.leading_zeros() as usize >> 3)
+    let mut i = 0usize;
+    let mut prev_hi_dot = 0u64;
+    let mut any_bad = 0u64;
+    let mut last_dots = 0u64;
+    let mut last_dots_end = 0usize;
+    while i + 8 <= slen {
+        let (bad, dots) = swar_plain_host_word_branchless(u64::from_le_bytes(s[i..i + 8].try_into().unwrap()));
+        any_bad |= bad | (prev_hi_dot & dots & 0x80);
+        prev_hi_dot = dots >> 56;
+        if dots != 0 {
+            last_dots = dots;
+            last_dots_end = i + 8;
+        }
+        i += 8;
+    }
+    if i < slen {
+        let tail_start = slen - 8;
+        let (bad, dots) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
+        any_bad |= bad;
+        if dots != 0 {
+            last_dots = dots;
+            last_dots_end = slen;
+        }
+    }
+    if any_bad != 0 { return false; }
+    let last_start = if last_dots != 0 {
+        last_dots_end - (last_dots.leading_zeros() as usize >> 3)
     } else {
         0
     };
@@ -971,8 +983,7 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
         len
     };
     let s = &value[..end];
-    let slen = s.len();
-    if slen < 8 {
+    if s.len() < 8 {
         let mut prev_dot = false;
         let mut last_start = 0usize;
         for (i, &b) in s.iter().enumerate() {
@@ -988,35 +999,7 @@ fn host_fast_ok_swar(value: &[u8]) -> bool {
         }
         return !s[last_start].is_ascii_digit();
     }
-    if slen <= 16 {
-        return host_fast_ok_swar_8_16(s);
-    }
-    if slen <= 24 {
-        return host_fast_ok_swar_17_24(s);
-    }
-    let mut i = 0usize;
-    let mut prev_hi_dot = 0u64;
-    let mut any_bad = 0u64;
-    let mut last_start = 0usize;
-    while i + 8 <= slen {
-        let (bad, dots) = swar_plain_host_word_branchless(u64::from_le_bytes(s[i..i + 8].try_into().unwrap()));
-        any_bad |= bad | (prev_hi_dot & dots & 0x80);
-        prev_hi_dot = dots >> 56;
-        if dots != 0 {
-            last_start = i + 8 - (dots.leading_zeros() as usize >> 3);
-        }
-        i += 8;
-    }
-    if i < slen {
-        let tail_start = slen - 8;
-        let (bad, dots) = swar_plain_host_word_branchless(u64::from_le_bytes(s[tail_start..slen].try_into().unwrap()));
-        any_bad |= bad;
-        if dots != 0 {
-            last_start = tail_start + 8 - (dots.leading_zeros() as usize >> 3);
-        }
-    }
-    if any_bad != 0 { return false; }
-    !s[last_start].is_ascii_digit()
+    host_fast_ok_swar_ge8(s)
 }
 /// Parses one canonical dotted-decimal IPv4 octet (1..=3 digits, no leading
 /// zero when len > 1, <= 255) starting at `*i`, advancing `*i` past the octet.
@@ -1046,7 +1029,7 @@ fn parse_ipv4_octet(s: &[u8], i: &mut usize) -> bool {
 }
 /// Fast accept for canonical dotted-decimal IPv4 (4 parts, each 1..=3 digits,
 /// no leading zeros when len > 1, each <= 255), with optional single trailing dot.
-#[inline(always)]
+#[inline(never)]
 fn fast_canonical_ipv4(s: &[u8]) -> bool {
     let s = if s.len() > 1 && s[s.len() - 1] == b'.' { &s[..s.len() - 1] } else { s };
     let len = s.len();
@@ -1068,21 +1051,10 @@ pub fn host_valid(value: &[u8]) -> bool {
     let len = value.len();
     if len == 0 || len > 255 { return false; }
     let last = value[len - 1];
-    if !last.is_ascii_digit() {
-        if value[0] != b'.' && last != b'.' {
-            if (8..=16).contains(&len) {
-                if host_fast_ok_swar_8_16(value) { return true; }
-            } else if (17..=24).contains(&len) {
-                if host_fast_ok_swar_17_24(value) { return true; }
-            } else if host_fast_ok_swar(value) {
-                return true;
-            }
-        } else if host_fast_ok_swar(value) {
-            return true;
-        }
-    }
-    if value[0] != b'[' {
-        // Single-pass bounded backward scan for optional `:port` in the last 6 bytes (port is 0..=5 digits).
+    let host = if !last.is_ascii_digit() {
+        value
+    } else if value[0] != b'[' {
+        // Single-pass bounded backward scan for optional `:port` in the last 6 bytes (port is 1..=5 digits).
         let search_start = len.saturating_sub(6);
         let mut i = len;
         let mut port: u32 = 0;
@@ -1102,7 +1074,7 @@ pub fn host_valid(value: &[u8]) -> bool {
             port += (d as u32) * mul;
             mul *= 10;
         }
-        let host = if let Some(colon) = colon_opt {
+        let h = if let Some(colon) = colon_opt {
             if colon == 0 || port > 65_535 {
                 return host_valid_slow(value);
             }
@@ -1110,12 +1082,15 @@ pub fn host_valid(value: &[u8]) -> bool {
         } else {
             value
         };
-        if !host[host.len() - 1].is_ascii_digit() {
-            if host.len() != len && host_fast_ok_swar(host) { return true; }
-        } else {
-            if fast_canonical_ipv4(host) { return true; }
-            if host_fast_ok_swar(host) { return true; }
+        if h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(h) {
+            return true;
         }
+        h
+    } else {
+        return host_valid_slow(value);
+    };
+    if host_fast_ok_swar(host) {
+        return true;
     }
     host_valid_slow(value)
 }
@@ -1708,6 +1683,31 @@ impl FramingState {
         }
     }
 
+    /// Shared inline fast path for single 1..=19-digit `Content-Length` within `max_content_length`.
+    #[inline(always)]
+    fn try_fast_cl(&mut self, val: &[u8]) -> bool {
+        if (self.flags & FS_SEEN_CL) == 0 && !val.is_empty() && val.len() <= 19 {
+            if let Some(cl) = parse_cl_le19(val) {
+                if cl <= self.max_content_length {
+                    self.flags |= FS_SEEN_CL;
+                    self.cl_value = cl;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Shared inline fast path for single HTTP/1.1 `Transfer-Encoding: chunked`.
+    #[inline(always)]
+    fn try_fast_te(&mut self, val: &[u8], version: u8) -> bool {
+        if version == 1 && (self.flags & FS_SEEN_TE) == 0 && is_te_chunked_7(val) {
+            self.flags |= FS_SEEN_TE | FS_IS_CHUNKED;
+            return true;
+        }
+        false
+    }
+
     /// Shared inline fast path for classified non-underscore headers: handles
     /// `Other`, first `Host` (deferred), `Connection: keep-alive|close`, valid
     /// 1..=19-digit `Content-Length`, and HTTP/1.1 `Transfer-Encoding: chunked`.
@@ -1733,37 +1733,14 @@ impl FramingState {
             NameKind::ContentLength => {
                 let voff = value.off as usize;
                 let vlen = value.len as usize;
-                if (self.flags & FS_SEEN_CL) == 0
-                    && vlen > 0
-                    && vlen <= 19
-                    && (voff as u64 + vlen as u64) <= buf.len() as u64
-                {
-                    if let Some(cl) = parse_cl_le19(&buf[voff..voff + vlen]) {
-                        if cl <= self.max_content_length {
-                            self.flags |= FS_SEEN_CL;
-                            self.cl_value = cl;
-                            return true;
-                        }
-                    }
-                }
-                false
+                (voff as u64 + vlen as u64) <= buf.len() as u64
+                    && self.try_fast_cl(&buf[voff..voff + vlen])
             }
             NameKind::TransferEncoding => {
                 let voff = value.off as usize;
                 let vlen = value.len as usize;
-                if version == 1
-                    && (self.flags & FS_SEEN_TE) == 0
-                    && vlen == 7
-                    && (voff as u64 + 7) <= buf.len() as u64
-                {
-                    let v0 = u32::from_le_bytes(buf[voff..voff + 4].try_into().unwrap()) | 0x2020_2020;
-                    let v1 = u16::from_le_bytes(buf[voff + 4..voff + 6].try_into().unwrap()) | 0x2020;
-                    if v0 == TE_CHUNKED_0 && v1 == TE_CHUNKED_1 && (buf[voff + 6] | 0x20) == b'd' {
-                        self.flags |= FS_SEEN_TE | FS_IS_CHUNKED;
-                        return true;
-                    }
-                }
-                false
+                (voff as u64 + vlen as u64) <= buf.len() as u64
+                    && self.try_fast_te(&buf[voff..voff + vlen], version)
             }
             NameKind::Upgrade | NameKind::Http2Settings => false,
         }
@@ -1836,6 +1813,44 @@ impl FramingState {
         }
     }
 
+    /// Feeds a batch of parsed headers whose names have already been proven to
+    /// contain no `'_'` bytes (e.g. by the AVX2/AVX-512 SIMD name scan).
+    /// Equivalent to calling [`Self::header_no_underscores`] on each header in
+    /// order, with loop-hoisted limits and immediate early exit on first error.
+    /// Callers must update CRLF tracking separately via [`Self::record_crlf`].
+    #[inline(never)]
+    pub fn headers_no_underscores(&mut self, buf: &[u8], headers: &[Header], version: u8) {
+        if self.error.is_some() {
+            return;
+        }
+        const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
+        let max_name = self.max_name;
+        let max_value = self.max_value;
+        let buf_len = buf.len() as u64;
+        for &h in headers {
+            if h.name.len > max_name || h.value.len > max_value {
+                self.header_slow(buf, h.name, h.value, version);
+                return;
+            }
+            let nlen = h.name.len as usize;
+            if nlen > 17 || ((SEC_LEN_MASK >> nlen) & 1) == 0 {
+                continue;
+            }
+            let noff = h.name.off as usize;
+            if (noff as u64 + nlen as u64) > buf_len {
+                self.error = Some(SecureError::Parse(ParseError::Invalid));
+                return;
+            }
+            let kind = classify_name_kind(&buf[noff..noff + nlen]);
+            if !self.try_handle_fast_name(buf, h.value, version, kind) {
+                self.header_slow(buf, h.name, h.value, version);
+                if self.error.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+
     #[inline]
     fn flush_deferred_host(&mut self, buf: &[u8]) -> bool {
         if (self.flags & FS_HOST_UNCHECKED) != 0 {
@@ -1861,11 +1876,10 @@ impl FramingState {
         let noff = name.off as usize;
         let (has_us, name_kind) = classify_name_core::<false>(buf, noff, nlen).unwrap_or((false, NameKind::Other));
         if name_kind == NameKind::Other && !has_us { return; }
-        // Flush any deferred Host validation before another framing header
-        // can record an error, preserving exact first-error precedence.
-        if !self.flush_deferred_host(buf) { return; }
+        // Flush any deferred Host validation only when this framing header fails,
+        // preserving exact first-error precedence without premature Host checks.
         if let Err(e) = self.apply_framing(buf, name, value, version, has_us, name_kind) {
-            self.error = Some(e);
+            self.error = Some(self.deferred_host_or(buf, e));
         }
     }
 
@@ -1897,10 +1911,10 @@ impl FramingState {
         version: u8,
         (has_us, name_kind): (bool, NameKind),
     ) -> Result<(), SecureError> {
-        if !self.flush_deferred_host(buf) {
-            return Err(self.error.unwrap_or(SecureError::MalformedHost));
+        if let Err(e) = self.apply_framing_slices(name_bytes, val_bytes, val_span, version, has_us, name_kind) {
+            return Err(self.deferred_host_or(buf, e));
         }
-        self.apply_framing_slices(name_bytes, val_bytes, val_span, version, has_us, name_kind)
+        Ok(())
     }
 
     #[inline(always)]
@@ -2265,21 +2279,27 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
             };
             (Span { off: s as u32, len: vb.len() as u32 }, vb, has_us, name_kind)
         };
-        // Framing: inline first-Host deferral and common Connection fast paths;
-        // outline all remaining framing headers to a single cold helper so the
-        // hot loop stays compact without an indirect jump table or XMM spills.
+        // Framing: inline first-Host deferral, common Connection, single valid
+        // 1..=19-digit Content-Length, and HTTP/1.1 Transfer-Encoding: chunked;
+        // outline all remaining framing headers to a single cold helper.
         if name_kind != NameKind::Other || has_us {
             if !has_us {
-                if name_kind == NameKind::Host {
-                    if (framing.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
-                        framing.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
-                        framing.host_span = val_span;
-                        continue;
+                let handled = match name_kind {
+                    NameKind::Host => {
+                        if (framing.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
+                            framing.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
+                            framing.host_span = val_span;
+                            true
+                        } else {
+                            (framing.flags & FS_RESPONSE) != 0
+                        }
                     }
-                    if (framing.flags & FS_RESPONSE) != 0 {
-                        continue;
-                    }
-                } else if name_kind == NameKind::Connection && is_common_connection_value(val_bytes) {
+                    NameKind::Connection => is_common_connection_value(val_bytes),
+                    NameKind::ContentLength => framing.try_fast_cl(val_bytes),
+                    NameKind::TransferEncoding => framing.try_fast_te(val_bytes, version),
+                    NameKind::Other | NameKind::Upgrade | NameKind::Http2Settings => false,
+                };
+                if handled {
                     continue;
                 }
             }
@@ -2867,7 +2887,7 @@ mod tests {
             assert!(!host_valid(&h), "double dot at {boundary}");
             assert!(!ref_host_valid(&h), "ref double dot at {boundary}");
         }
-        // Digit-led final label after boundary dot
+        // Digit-led final label after boundary dot (plain and host:port)
         for boundary in [7usize, 15, 23, 31] {
             let mut h = vec![b'a'; boundary + 4];
             h[boundary] = b'.';
@@ -2876,6 +2896,38 @@ mod tests {
             h[boundary + 3] = b'3';
             assert!(!host_valid(&h), "numeric final label at {boundary}");
             assert!(!ref_host_valid(&h), "ref numeric final label at {boundary}");
+            h.extend_from_slice(b":443");
+            assert!(!host_valid(&h), "numeric final label host:port at {boundary}");
+            assert!(!ref_host_valid(&h), "ref numeric final label host:port at {boundary}");
+        }
+        // host:port across 8/16/24/32/63/64B boundaries, slash injection, and double dots.
+        for len in [7usize, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 63, 64] {
+            let mut hp = vec![b'a'; len];
+            hp.extend_from_slice(b":443");
+            assert_eq!(host_valid(&hp), ref_host_valid(&hp), "host:port len={len}");
+            if matches!(len, 8 | 16 | 24) {
+                for pos in 0..len {
+                    let mut hs = hp.clone();
+                    hs[pos] = b'/';
+                    assert!(!host_valid(&hs) && !ref_host_valid(&hs), "host:port slash at {pos}/{len}");
+                }
+            }
+        }
+        for boundary in [7usize, 15, 23] {
+            let mut hp = vec![b'a'; boundary + 4];
+            hp[boundary] = b'.';
+            hp[boundary + 1] = b'.';
+            hp.extend_from_slice(b":8080");
+            assert!(!host_valid(&hp) && !ref_host_valid(&hp), "host:port double dot at {boundary}");
+        }
+        // Non-ASCII bytes in swar_plain_host_word_branchless must always force bad != 0.
+        for b in [0x80u8, 0xae, 0xaf, 0xb0, 0xfe, 0xff] {
+            for lane in 0..8 {
+                let mut w = *b"abcdefgh";
+                w[lane] = b;
+                let (bad, _) = swar_plain_host_word_branchless(u64::from_le_bytes(w));
+                assert_ne!(bad, 0, "non-ASCII {b:#x} at lane {lane}");
+            }
         }
     }
 
@@ -3124,60 +3176,26 @@ mod tests {
 
     #[test]
     fn trim_span_fast_and_slow_paths() {
-        // Empty spans at start, middle, and end of buffer.
-        let buf = b"abcdef";
-        assert_eq!(trim_span(buf, 0, 0), (0, 0));
-        assert_eq!(trim_span(buf, 3, 0), (3, 0));
-        assert_eq!(trim_span(buf, 6, 0), (6, 0));
-        assert_eq!(trim_span(b"", 0, 0), (0, 0));
-
-        // Already-trimmed values (including internal SP/HTAB).
-        let b = b"prefix:hello \t world:suffix";
-        assert_eq!(trim_span(b, 7, 13), (7, 13));
-        assert_eq!(&b[7..20], b"hello \t world");
-
-        // Leading, trailing, and mixed OWS (SP and HTAB).
-        let b = b"xx   \tvalue\t  yy";
-        assert_eq!(trim_span(b, 2, 12), (6, 5));
-        let b = b"   value";
-        assert_eq!(trim_span(b, 0, b.len()), (3, 5));
-        let b = b"\t\tvalue";
-        assert_eq!(trim_span(b, 0, b.len()), (2, 5));
-        let b = b"value   ";
-        assert_eq!(trim_span(b, 0, b.len()), (0, 5));
-        let b = b"value\t \t";
-        assert_eq!(trim_span(b, 0, b.len()), (0, 5));
-        let b = b" \t a b \t ";
-        assert_eq!(trim_span(b, 0, b.len()), (3, 3));
-
-        // Single-byte spans: non-OWS, SP, and HTAB.
-        assert_eq!(trim_span(b"x", 0, 1), (0, 1));
-        assert_eq!(trim_span(b" ", 0, 1), (1, 0));
-        assert_eq!(trim_span(b"\t", 0, 1), (1, 0));
-        assert_eq!(trim_span(b"a b", 1, 1), (2, 0));
-
-        // All-whitespace spans.
-        assert_eq!(trim_span(b"    ", 0, 4), (4, 0));
-        assert_eq!(trim_span(b" \t \t", 0, 4), (4, 0));
-        assert_eq!(trim_span(b"xx \t yy", 2, 3), (5, 0));
-
+        // Empty, already-trimmed, leading/trailing/mixed OWS, single-byte, all-WS, and single-space fast path.
+        let cases: &[(&[u8], usize, usize, usize, usize)] = &[
+            (b"abcdef", 0, 0, 0, 0), (b"abcdef", 3, 0, 3, 0), (b"abcdef", 6, 0, 6, 0), (b"", 0, 0, 0, 0),
+            (b"prefix:hello \t world:suffix", 7, 13, 7, 13),
+            (b"xx   \tvalue\t  yy", 2, 12, 6, 5), (b"   value", 0, 8, 3, 5), (b"\t\tvalue", 0, 7, 2, 5),
+            (b"value   ", 0, 8, 0, 5), (b"value\t \t", 0, 8, 0, 5), (b" \t a b \t ", 0, 9, 3, 3),
+            (b"x", 0, 1, 0, 1), (b" ", 0, 1, 1, 0), (b"\t", 0, 1, 1, 0), (b"a b", 1, 1, 2, 0),
+            (b"    ", 0, 4, 4, 0), (b" \t \t", 0, 4, 4, 0), (b"xx \t yy", 2, 3, 5, 0),
+            (b" value", 0, 6, 1, 5), (b" x", 0, 2, 1, 1), (b" value ", 0, 7, 1, 5),
+            (b" \tvalue", 0, 7, 2, 5), (b" \r", 0, 2, 1, 1), (b" \x0b", 0, 2, 1, 1),
+        ];
+        for &(buf, off, len, exp_off, exp_len) in cases {
+            assert_eq!(trim_span(buf, off, len), (exp_off, exp_len), "trim_span({:?}, {off}, {len})", buf);
+        }
         // Non-OWS control bytes (\r, \n, \x0b, \x0c) must never be trimmed.
         for ctrl in [b'\r', b'\n', 0x0b, 0x0c] {
-            let only = [ctrl];
-            assert_eq!(trim_span(&only, 0, 1), (0, 1), "ctrl {ctrl:#x} alone");
-            let ends = [ctrl, b'a', ctrl];
-            assert_eq!(trim_span(&ends, 0, 3), (0, 3), "ctrl {ctrl:#x} at ends");
-            let wrapped = [b' ', b'\t', ctrl, b'a', ctrl, b'\t', b' '];
-            assert_eq!(trim_span(&wrapped, 0, wrapped.len()), (2, 3), "ctrl {ctrl:#x} inside OWS");
+            assert_eq!(trim_span(&[ctrl], 0, 1), (0, 1), "ctrl {ctrl:#x} alone");
+            assert_eq!(trim_span(&[ctrl, b'a', ctrl], 0, 3), (0, 3), "ctrl {ctrl:#x} at ends");
+            assert_eq!(trim_span(&[b' ', b'\t', ctrl, b'a', ctrl, b'\t', b' '], 0, 7), (2, 3), "ctrl {ctrl:#x} inside OWS");
         }
-        // Single leading space inline fast path and edge cases.
-        assert_eq!(trim_span(b" value", 0, 6), (1, 5));
-        assert_eq!(trim_span(b" x", 0, 2), (1, 1));
-        assert_eq!(trim_span(b" value ", 0, 7), (1, 5));
-        assert_eq!(trim_span(b" \tvalue", 0, 7), (2, 5));
-        assert_eq!(trim_span(b" \r", 0, 2), (1, 1));
-        assert_eq!(trim_span(b" \x0b", 0, 2), (1, 1));
-
         // Exhaustive parity of trim_span and trim_slice with trim_span_slow across OWS and control bytes up to length 4.
         let alphabet = [b' ', b'\t', b'a', b'\r', b'\n', 0x0b];
         for len in 0..=4usize {
@@ -3189,49 +3207,30 @@ mod tests {
                     idx /= alphabet.len();
                 }
                 let expected = trim_span_slow(&buf[1..1 + len], 1);
-                assert_eq!(
-                    trim_span(&buf, 1, len),
-                    expected,
-                    "trim_span mismatch on {:?}",
-                    &buf[1..1 + len]
-                );
+                assert_eq!(trim_span(&buf, 1, len), expected, "trim_span {:?}", &buf[1..1 + len]);
                 let (trimmed, off) = trim_slice(&buf[1..1 + len], 1);
-                assert_eq!(
-                    (off, trimmed.len()),
-                    expected,
-                    "trim_slice offset/len mismatch on {:?}",
-                    &buf[1..1 + len]
-                );
+                assert_eq!((off, trimmed.len()), expected, "trim_slice {:?}", &buf[1..1 + len]);
                 assert_eq!(trimmed, &buf[expected.0..expected.0 + expected.1]);
             }
         }
-
         // Raw post-colon spans vs pre-trimmed spans produce identical results in untrusted validators.
+        let slow_trim_all = |buf: &[u8], hs: &[Header]| -> Vec<Header> {
+            hs.iter().map(|h| {
+                let (s, l) = trim_span_slow(&buf[h.value.off as usize..(h.value.off + h.value.len) as usize], h.value.off as usize);
+                Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
+            }).collect()
+        };
         let req = b"GET /x HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\n\r\n";
         let raw_hs = split(req);
-        let trimmed_hs: Vec<Header> = raw_hs
-            .iter()
-            .map(|h| {
-                let (s, l) = trim_span_slow(&req[h.value.off as usize..(h.value.off + h.value.len) as usize], h.value.off as usize);
-                Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
-            })
-            .collect();
         assert_eq!(
             validate_request_headers_strict(req, &raw_hs, &cfg(), Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })),
-            validate_request_headers_strict(req, &trimmed_hs, &cfg(), Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })),
+            validate_request_headers_strict(req, &slow_trim_all(req, &raw_hs), &cfg(), Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })),
         );
         let resp = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\n";
         let raw_rhs = split(resp);
-        let trimmed_rhs: Vec<Header> = raw_rhs
-            .iter()
-            .map(|h| {
-                let (s, l) = trim_span_slow(&resp[h.value.off as usize..(h.value.off + h.value.len) as usize], h.value.off as usize);
-                Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
-            })
-            .collect();
         assert_eq!(
             validate_response_headers(resp, &raw_rhs, &cfg(), 1, Some(200)),
-            validate_response_headers(resp, &trimmed_rhs, &cfg(), 1, Some(200)),
+            validate_response_headers(resp, &slow_trim_all(resp, &raw_rhs), &cfg(), 1, Some(200)),
         );
     }
 
@@ -3626,62 +3625,41 @@ mod tests {
     #[test]
     fn span_slicing_helpers_bounds_and_overflow() {
         let buf = b"GET /hello HTTP/1.1\r\n";
-
-        let empty = Span { off: 0, len: 0 };
-        assert!(empty.is_empty());
-        assert_eq!(empty.as_range(), 0..0);
-        assert_eq!(empty.as_slice(buf), b"");
-        assert_eq!(empty.get(buf), Some(b"".as_slice()));
-
-        let end_empty = Span { off: buf.len() as u32, len: 0 };
-        assert!(end_empty.is_empty());
-        assert_eq!(end_empty.as_range(), buf.len()..buf.len());
-        assert_eq!(end_empty.as_slice(buf), b"");
-        assert_eq!(end_empty.get(buf), Some(b"".as_slice()));
-
-        let path = Span { off: 4, len: 6 };
-        assert!(!path.is_empty());
-        assert_eq!(path.as_range(), 4..10);
-        assert_eq!(path.as_slice(buf), b"/hello");
-        assert_eq!(path.get(buf), Some(b"/hello".as_slice()));
-
-        let oob_len = Span { off: 4, len: buf.len() as u32 };
-        assert_eq!(oob_len.get(buf), None);
-
-        let oob_off = Span { off: (buf.len() + 1) as u32, len: 0 };
-        assert_eq!(oob_off.get(buf), None);
-
-        // Overflow edge case (off + len > u32::MAX, and would wrap usize on 32-bit).
-        let max_overflow = Span { off: u32::MAX, len: 1 };
-        assert!(!max_overflow.is_empty());
-        assert_eq!(max_overflow.get(buf), None);
-        let max_both = Span { off: u32::MAX, len: u32::MAX };
-        assert_eq!(max_both.get(buf), None);
+        for &(sp, expect_empty, range_start, range_end, slice) in &[
+            (Span { off: 0, len: 0 }, true, 0usize, 0usize, b"".as_slice()),
+            (Span { off: buf.len() as u32, len: 0 }, true, buf.len(), buf.len(), b""),
+            (Span { off: 4, len: 6 }, false, 4, 10, b"/hello"),
+        ] {
+            assert_eq!(sp.is_empty(), expect_empty);
+            assert_eq!(sp.as_range(), range_start..range_end);
+            assert_eq!(sp.as_slice(buf), slice);
+            assert_eq!(sp.get(buf), Some(slice));
+        }
+        for sp in [
+            Span { off: 4, len: buf.len() as u32 },
+            Span { off: (buf.len() + 1) as u32, len: 0 },
+            Span { off: u32::MAX, len: 1 },
+            Span { off: u32::MAX, len: u32::MAX },
+        ] {
+            assert_eq!(sp.get(buf), None);
+        }
+        assert!(!(Span { off: u32::MAX, len: 1 }).is_empty());
     }
 
     #[test]
     fn swar_content_length_and_transfer_encoding_helpers() {
-        assert!(_swar::is_content_length_14(b"content-length"));
-        assert!(_swar::is_content_length_14(b"Content-Length"));
-        assert!(_swar::is_content_length_14(b"CONTENT-LENGTH"));
-        assert!(_swar::is_content_length_14(b"cOnTeNt-LeNgTh"));
-        // Reject '\r' in the hyphen lane (0x0D | 0x20 == 0x2D == '-').
-        assert!(!_swar::is_content_length_14(b"content\rlength"));
-        assert!(!_swar::is_content_length_14(b"Content\rLength"));
-        assert!(!_swar::is_content_length_14(b"content_length"));
-        assert!(!_swar::is_content_length_14(b"content-lengt"));
-        assert!(!_swar::is_content_length_14(b"content-lengthx"));
-
-        assert!(_swar::is_transfer_encoding_17(b"transfer-encoding"));
-        assert!(_swar::is_transfer_encoding_17(b"Transfer-Encoding"));
-        assert!(_swar::is_transfer_encoding_17(b"TRANSFER-ENCODING"));
-        assert!(_swar::is_transfer_encoding_17(b"tRaNsFeR-eNcOdInG"));
-        // Reject '\r' in the hyphen lane (0x0D | 0x20 == 0x2D == '-').
-        assert!(!_swar::is_transfer_encoding_17(b"transfer\rencoding"));
-        assert!(!_swar::is_transfer_encoding_17(b"Transfer\rEncoding"));
-        assert!(!_swar::is_transfer_encoding_17(b"transfer_encoding"));
-        assert!(!_swar::is_transfer_encoding_17(b"transfer-encodin"));
-        assert!(!_swar::is_transfer_encoding_17(b"transfer-encodingx"));
+        for ok in [b"content-length".as_slice(), b"Content-Length", b"CONTENT-LENGTH", b"cOnTeNt-LeNgTh"] {
+            assert!(_swar::is_content_length_14(ok));
+        }
+        for bad in [b"content\rlength".as_slice(), b"Content\rLength", b"content_length", b"content-lengt", b"content-lengthx"] {
+            assert!(!_swar::is_content_length_14(bad));
+        }
+        for ok in [b"transfer-encoding".as_slice(), b"Transfer-Encoding", b"TRANSFER-ENCODING", b"tRaNsFeR-eNcOdInG"] {
+            assert!(_swar::is_transfer_encoding_17(ok));
+        }
+        for bad in [b"transfer\rencoding".as_slice(), b"Transfer\rEncoding", b"transfer_encoding", b"transfer-encodin", b"transfer-encodingx"] {
+            assert!(!_swar::is_transfer_encoding_17(bad));
+        }
     }
 
     #[test]
@@ -3772,13 +3750,25 @@ mod tests {
         for r in [
             b"GET /x HTTP/1.1\r\nHost: bad..host\r\nHost: ok.com\r\n\r\n".as_slice(),
             b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: abc\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 00000000000000000005\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nUpgrade: websocket\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQC\r\n\r\n",
             b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: host\r\n\r\n",
             b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: keep-alive, content-length\r\n\r\n",
             b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: transfer-encoding\r\n\r\n",
         ] {
             assert_eq!(req_with(r, &c, 1).unwrap_err(), SecureError::MalformedHost, "{:?}", String::from_utf8_lossy(r));
             assert_eq!(req_preparsed(r, &c).unwrap_err(), SecureError::MalformedHost, "{:?}", String::from_utf8_lossy(r));
+            assert_eq!(feed_req(r, &c).unwrap_err(), SecureError::MalformedHost, "{:?}", String::from_utf8_lossy(r));
         }
+        // HTTP/1.0 Transfer-Encoding after malformed Host must still report MalformedHost.
+        let r10 = b"GET /x HTTP/1.0\r\nHost: bad..host\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let (m10, p10) = req_line_spans(r10);
+        assert_eq!(req_with(r10, &c, 0).unwrap_err(), SecureError::MalformedHost);
+        assert_eq!(validate_preparsed_request_headers(r10, &split_trimmed(r10), &c, Some(p10), 0, Some(m10)).unwrap_err(), SecureError::MalformedHost);
 
         let small = c.with_max_value(10);
         let req_large = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Big: 0123456789abcdef\r\n\r\n";
@@ -3793,9 +3783,13 @@ mod tests {
         assert_eq!(validate_request_headers_strict(req_empty_name, &hs_empty, &c, Some(path), 1, Some(method)).unwrap_err(), SecureError::MalformedHost);
         assert_eq!(validate_preparsed_request_headers(req_empty_name, &hs_empty, &c, Some(path), 1, Some(method)).unwrap_err(), SecureError::MalformedHost);
 
-        assert_eq!(req(b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Ctrl: \x01\r\n\r\n").unwrap_err(), SecureError::MalformedHost);
-        assert_eq!(req(b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Bare: ok\n\r\n").unwrap_err(), SecureError::MalformedHost);
-        assert_eq!(req(b"GET /x HTTP/1.1\r\nHost: bad..host\r\n\n").unwrap_err(), SecureError::MalformedHost);
+        for r in [
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Ctrl: \x01\r\n\r\n".as_slice(),
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Bare: ok\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\n\n",
+        ] {
+            assert_eq!(req(r).unwrap_err(), SecureError::MalformedHost);
+        }
 
         let req_oob = b"GET /x HTTP/1.1\r\nHost: bad..host\r\n\r\n";
         let hs_oob = vec![
@@ -3861,6 +3855,66 @@ mod tests {
         st_tight.record_crlf(true);
         st_tight.header_no_underscores(req_big, Span { off: 16, len: 4 }, Span { off: 22, len: 9 }, 1);
         assert_eq!(st_tight.error(), Some(SecureError::TooLarge));
+    }
+
+    #[test]
+    fn headers_no_underscores_batch_parity() {
+        let c = cfg();
+        let (method, path) = (Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 1 }));
+        // Empty slice is a no-op.
+        let mut st_empty = FramingState::new_response(&c);
+        st_empty.headers_no_underscores(b"", &[], 1);
+        assert!(st_empty.error().is_none() && st_empty.finish(b"", None, None, 1, Some(200)).is_ok());
+
+        // Header name lengths 1..=64 parity with per-header `header_no_underscores`.
+        for nlen in 1..=64usize {
+            let mut r = b"GET / HTTP/1.1\r\nHost: example.com\r\n".to_vec();
+            let noff = r.len();
+            for i in 0..nlen { r.push(b'a' + ((i % 26) as u8)); }
+            r.extend_from_slice(b": val\r\n\r\n");
+            let hs = [
+                Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 11 } },
+                Header { name: Span { off: noff as u32, len: nlen as u32 }, value: Span { off: (noff + nlen + 2) as u32, len: 3 } },
+            ];
+            let (mut one, mut batch) = (FramingState::new(&c), FramingState::new(&c));
+            for h in hs { one.header_no_underscores(&r, h.name, h.value, 1); }
+            batch.headers_no_underscores(&r, &hs, 1);
+            assert_eq!(batch.finish(&r, method, path, 1, None), one.finish(&r, method, path, 1, None), "nlen={nlen}");
+        }
+
+        // Framing headers, valid slow paths (Upgrade, HTTP2-Settings, 20-digit CL), errors, and first-error precedence.
+        let cases: &[(&[u8], u8, SecureConfig)] = &[
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\n\r\n", 1, c),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n", 1, c),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\nContent-Length: 00000000000000000005\r\n\r\n", 1, c),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: websocket\r\nConnection: host\r\n\r\n", 1, c),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 1, c.with_allow_te_list(true)),
+            (b"GET / HTTP/1.0\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n", 0, c),
+            (b"GET / HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", 1, c),
+            (b"GET / HTTP/1.1\r\nHost: bad..host\r\nUpgrade: websocket\r\nX-Too-Long-Name: v\r\n\r\n", 1, c.with_max_name(12)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Too-Long-Name: v\r\nConnection: host\r\n\r\n", 1, c.with_max_name(12)),
+        ];
+        for &(r, ver, conf) in cases {
+            let hs = split_trimmed(r);
+            let (mut one, mut batch) = (FramingState::new(&conf), FramingState::new(&conf));
+            for &h in &hs { one.header_no_underscores(r, h.name, h.value, ver); }
+            batch.headers_no_underscores(r, &hs, ver);
+            assert_eq!(batch.error(), one.error(), "error {:?}", String::from_utf8_lossy(r));
+            assert_eq!(batch.finish(r, method, path, ver, None), one.finish(r, method, path, ver, None), "finish {:?}", String::from_utf8_lossy(r));
+        }
+
+        // Pre-existing error skips loop; OOB security-length name returns Parse(Invalid) and exits early.
+        let base = b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n";
+        let oob_hs = [
+            Header { name: Span { off: 999, len: 4 }, value: Span { off: 0, len: 1 } },
+            Header { name: Span { off: 16, len: 4 }, value: Span { off: 22, len: 5 } },
+        ];
+        let mut st_oob = FramingState::new(&c);
+        st_oob.headers_no_underscores(base, &oob_hs, 1);
+        assert_eq!(st_oob.error(), Some(SecureError::Parse(ParseError::Invalid)));
+        // Subsequent call with pre-existing error is a no-op and preserves the first error.
+        st_oob.headers_no_underscores(base, &[Header { name: Span { off: 0, len: 300 }, value: Span { off: 0, len: 1 } }], 1);
+        assert_eq!(st_oob.error(), Some(SecureError::Parse(ParseError::Invalid)));
     }
 
     #[test]
