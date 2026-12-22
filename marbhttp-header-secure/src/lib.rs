@@ -74,8 +74,114 @@ pub struct SecureConfig {
     /// begin with `//`.
     pub allow_browser_target: bool,
 }
+impl SecureConfig {
+    /// Creates a new `SecureConfig` with fail-closed defaults
+    /// (identical to `Default::default()`).
+    #[inline]
+    pub const fn new() -> Self {
+        SecureConfig {
+            max_head: 65_536,
+            max_headers: DEFAULT_MAX_HEADERS,
+            max_name: 256,
+            max_value: 65_536,
+            strict_no_underscores: true,
+            allow_te_list: false,
+            strict_crlf: true,
+            max_leading_empty_lines: 1,
+            max_content_length: i64::MAX as u64,
+            allow_any_method: false,
+            max_target: 65_536,
+            allow_browser_target: false,
+        }
+    }
+
+    /// Sets `max_head` (maximum consumed header length in bytes).
+    #[inline]
+    pub const fn with_max_head(mut self, max_head: usize) -> Self {
+        self.max_head = max_head;
+        self
+    }
+
+    /// Sets `max_headers` (maximum header count).
+    #[inline]
+    pub const fn with_max_headers(mut self, max_headers: usize) -> Self {
+        self.max_headers = max_headers;
+        self
+    }
+
+    /// Sets `max_name` (maximum header-name length in bytes).
+    #[inline]
+    pub const fn with_max_name(mut self, max_name: usize) -> Self {
+        self.max_name = max_name;
+        self
+    }
+
+    /// Sets `max_value` (maximum header-value length in bytes).
+    #[inline]
+    pub const fn with_max_value(mut self, max_value: usize) -> Self {
+        self.max_value = max_value;
+        self
+    }
+
+    /// Sets `strict_no_underscores` (reject any header name containing `_`).
+    #[inline]
+    pub const fn with_strict_no_underscores(mut self, strict_no_underscores: bool) -> Self {
+        self.strict_no_underscores = strict_no_underscores;
+        self
+    }
+
+    /// Sets `allow_te_list` (accept a Transfer-Encoding list ending in a single `chunked`).
+    #[inline]
+    pub const fn with_allow_te_list(mut self, allow_te_list: bool) -> Self {
+        self.allow_te_list = allow_te_list;
+        self
+    }
+
+    /// Sets `strict_crlf` (reject bare LF/CR line endings).
+    #[inline]
+    pub const fn with_strict_crlf(mut self, strict_crlf: bool) -> Self {
+        self.strict_crlf = strict_crlf;
+        self
+    }
+
+    /// Sets `max_leading_empty_lines` (maximum leading empty lines before the request line).
+    #[inline]
+    pub const fn with_max_leading_empty_lines(mut self, max_leading_empty_lines: usize) -> Self {
+        self.max_leading_empty_lines = max_leading_empty_lines;
+        self
+    }
+
+    /// Sets `max_content_length` (maximum accepted Content-Length value).
+    #[inline]
+    pub const fn with_max_content_length(mut self, max_content_length: u64) -> Self {
+        self.max_content_length = max_content_length;
+        self
+    }
+
+    /// Sets `allow_any_method` (accept any token method instead of the nine known methods).
+    #[inline]
+    pub const fn with_allow_any_method(mut self, allow_any_method: bool) -> Self {
+        self.allow_any_method = allow_any_method;
+        self
+    }
+
+    /// Sets `max_target` (maximum request-target length in bytes).
+    #[inline]
+    pub const fn with_max_target(mut self, max_target: usize) -> Self {
+        self.max_target = max_target;
+        self
+    }
+
+    /// Sets `allow_browser_target` (accept extra unencoded printable characters in path and query).
+    #[inline]
+    pub const fn with_allow_browser_target(mut self, allow_browser_target: bool) -> Self {
+        self.allow_browser_target = allow_browser_target;
+        self
+    }
+}
 impl Default for SecureConfig {
-    fn default() -> Self { SecureConfig { max_head: 65_536, max_headers: DEFAULT_MAX_HEADERS, max_name: 256, max_value: 65_536, strict_no_underscores: true, allow_te_list: false, strict_crlf: true, max_leading_empty_lines: 1, max_content_length: i64::MAX as u64, allow_any_method: false, max_target: 65_536, allow_browser_target: false } }
+    #[inline]
+    fn default() -> Self { Self::new() }
 }
 /// Errors from the secure entry point. Granular by design:
 /// a caller can count rejections by variant (Prometheus /
@@ -399,15 +505,26 @@ pub fn parse_content_length(value: &[u8]) -> Option<u64> {
     }
     parse_content_length_long(value)
 }
+#[cold]
+#[inline(never)]
+fn trim_span_slow(slice: &[u8], off: usize) -> (usize, usize) {
+    let mut s = 0usize;
+    let mut e = slice.len();
+    while s < e && (slice[s] == b' ' || slice[s] == b'\t') { s += 1; }
+    while e > s && (slice[e - 1] == b' ' || slice[e - 1] == b'\t') { e -= 1; }
+    (off + s, e - s)
+}
 /// Trims SP/TAB from both ends of a span; returns (offset, length).
 #[inline(always)]
 pub fn trim_span(buf: &[u8], off: usize, len: usize) -> (usize, usize) {
     let slice = &buf[off..off + len];
-    let mut s = 0usize;
-    let mut e = len;
-    while s < e && (slice[s] == b' ' || slice[s] == b'\t') { s += 1; }
-    while e > s && (slice[e - 1] == b' ' || slice[e - 1] == b'\t') { e -= 1; }
-    (off + s, e - s)
+    if slice.is_empty() {
+        return (off, 0);
+    }
+    if slice[0] != b' ' && slice[0] != b'\t' && slice[len - 1] != b' ' && slice[len - 1] != b'\t' {
+        return (off, len);
+    }
+    trim_span_slow(slice, off)
 }
 // Same OWS trim, on a slice instead of a span: one helper
 // for te_chunked and the Connection check, not two copies
@@ -1050,14 +1167,16 @@ const fn make_browser_target_table() -> [bool; 256] { let mut t = [false; 256]; 
 const BROWSER_TARGET_EXTRA: [bool; 256] = make_browser_target_table();
 /// Branchless SWAR check for common RFC 3986 pchar/path/query bytes:
 /// returns 0 iff every byte in `x` is in `0x26..=0x3b` (`&'()*+,-./0-9:;`),
-/// `0x3d` (`=`), `0x3f..=0x5a` (`?@A-Z`), or `0x61..=0x7a` (`a-z`), all of which are in `PCHAR`.
+/// `0x3d` (`=`), `0x3f..=0x5a` (`?@A-Z`), `0x5f` (`_`), or `0x61..=0x7a` (`a-z`),
+/// all of which are in `PCHAR`.
 #[inline(always)]
 fn swar_common_pchar_bad(x: u64) -> u64 {
     let r1 = x.wrapping_add(0x5a5a_5a5a_5a5a_5a5a) & !x.wrapping_add(0x4444_4444_4444_4444);
     let r2 = x.wrapping_add(0x4141_4141_4141_4141) & !x.wrapping_add(0x2525_2525_2525_2525);
     let r3 = x.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !x.wrapping_add(0x0505_0505_0505_0505);
     let eq = swar_zero_mask(x, b'=');
-    (x | !(r1 | r2 | r3 | eq)) & SWAR_H8
+    let us = swar_zero_mask(x, b'_');
+    (x | !(r1 | r2 | r3 | eq | us)) & SWAR_H8
 }
 #[cold]
 #[inline(never)]
@@ -1854,6 +1973,23 @@ pub fn validate_request_headers(buf: &[u8], headers: &[Header], config: &SecureC
     } else {
         validate_headers_loop::<false>(buf, headers, config, SecureKind::Request, path, version, method, None)
     }
+}
+/// Fail-closed request validation over already-parsed header spans.
+/// Always enforces full OWS trimming, value control-byte checks,
+/// RFC 9110 tchar header-name validation, strict CRLF checks (per
+/// `config.strict_crlf`), and all framing rules.
+#[inline]
+pub fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> {
+    validate_request_headers(buf, headers, config, path, version, method, false)
+}
+/// Request validation over header spans already syntax-validated by
+/// `marbhttp-header`'s parser in the same call (skips redundant OWS
+/// trimming, value control-byte, tchar, and CRLF re-checks while
+/// enforcing all framing rules). Prefer `validate_request_headers_strict`
+/// for any caller-supplied or untrusted spans.
+#[inline]
+pub fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) -> Result<SecureMetadata, SecureError> {
+    validate_request_headers(buf, headers, config, path, version, method, true)
 }
 #[cfg(all(test, not(feature = "std")))]
 extern crate std;
@@ -2684,5 +2820,183 @@ fn ref_host_valid(value: &[u8]) -> bool {
         assert!(pchar_path_query(b"/search?q=hello+world&lang=en&sort=date", false));
         assert!(!pchar_path_query(b"/search?q=hello<world&lang=en", false));
         assert!(!pchar_path_query(b"/search?q=hello>world&lang=en", false));
+    }
+
+    #[test]
+    fn trim_span_fast_and_slow_paths() {
+        // Empty spans at start, middle, and end of buffer.
+        let buf = b"abcdef";
+        assert_eq!(trim_span(buf, 0, 0), (0, 0));
+        assert_eq!(trim_span(buf, 3, 0), (3, 0));
+        assert_eq!(trim_span(buf, 6, 0), (6, 0));
+        assert_eq!(trim_span(b"", 0, 0), (0, 0));
+
+        // Already-trimmed values (including internal SP/HTAB).
+        let b = b"prefix:hello \t world:suffix";
+        assert_eq!(trim_span(b, 7, 13), (7, 13));
+        assert_eq!(&b[7..20], b"hello \t world");
+
+        // Leading, trailing, and mixed OWS (SP and HTAB).
+        let b = b"xx   \tvalue\t  yy";
+        assert_eq!(trim_span(b, 2, 12), (6, 5));
+        let b = b"   value";
+        assert_eq!(trim_span(b, 0, b.len()), (3, 5));
+        let b = b"\t\tvalue";
+        assert_eq!(trim_span(b, 0, b.len()), (2, 5));
+        let b = b"value   ";
+        assert_eq!(trim_span(b, 0, b.len()), (0, 5));
+        let b = b"value\t \t";
+        assert_eq!(trim_span(b, 0, b.len()), (0, 5));
+        let b = b" \t a b \t ";
+        assert_eq!(trim_span(b, 0, b.len()), (3, 3));
+
+        // Single-byte spans: non-OWS, SP, and HTAB.
+        assert_eq!(trim_span(b"x", 0, 1), (0, 1));
+        assert_eq!(trim_span(b" ", 0, 1), (1, 0));
+        assert_eq!(trim_span(b"\t", 0, 1), (1, 0));
+        assert_eq!(trim_span(b"a b", 1, 1), (2, 0));
+
+        // All-whitespace spans.
+        assert_eq!(trim_span(b"    ", 0, 4), (4, 0));
+        assert_eq!(trim_span(b" \t \t", 0, 4), (4, 0));
+        assert_eq!(trim_span(b"xx \t yy", 2, 3), (5, 0));
+
+        // Non-OWS control bytes (\r, \n, \x0b, \x0c) must never be trimmed.
+        for ctrl in [b'\r', b'\n', 0x0b, 0x0c] {
+            let only = [ctrl];
+            assert_eq!(trim_span(&only, 0, 1), (0, 1), "ctrl {ctrl:#x} alone");
+            let ends = [ctrl, b'a', ctrl];
+            assert_eq!(trim_span(&ends, 0, 3), (0, 3), "ctrl {ctrl:#x} at ends");
+            let wrapped = [b' ', b'\t', ctrl, b'a', ctrl, b'\t', b' '];
+            assert_eq!(trim_span(&wrapped, 0, wrapped.len()), (2, 3), "ctrl {ctrl:#x} inside OWS");
+        }
+    }
+
+    #[test]
+    fn swar_common_pchar_underscore_and_rfc3986_parity() {
+        // Every byte accepted by swar_common_pchar_bad must be in PCHAR.
+        for b in 0u8..=255 {
+            let word = u64::from_ne_bytes([b; 8]);
+            if swar_common_pchar_bad(word) == 0 {
+                assert!(PCHAR[b as usize], "swar_common_pchar_bad accepted non-PCHAR byte {b:#x}");
+            }
+        }
+        // '_' (0x5f) and '=' (0x3d) must stay on the SWAR fast path (return 0).
+        assert_eq!(swar_common_pchar_bad(u64::from_ne_bytes(*b"/api_v1=")), 0);
+        assert_eq!(swar_common_pchar_bad(u64::from_ne_bytes(*b"user_id_")), 0);
+
+        // Adjacent bytes around '_' (0x5f): '\\' (0x5c), '^' (0x5e), '`' (0x60) must be flagged.
+        for bad in *b"\\^`[]" {
+            let mut w = *b"user_id_";
+            for pos in 0..8 {
+                w[pos] = bad;
+                assert_ne!(swar_common_pchar_bad(u64::from_ne_bytes(w)), 0, "SWAR must flag {bad:#x} at {pos}");
+                w[pos] = b'_';
+            }
+        }
+
+        // End-to-end pchar_path_query tests for snake_case paths, query strings, '=' and '_' segments.
+        for ok in [
+            b"/api/v1/user_profile/get_by_id?user_id=42&sort_order=asc_nulls_last".as_slice(),
+            b"/a_b_c_d_e_f_g_h?k_1=v_1&k_2=v_2",
+            b"/________/========?_=1",
+        ] {
+            assert!(pchar_path_query(ok, false), "expected accept for {:?}", String::from_utf8_lossy(ok));
+        }
+
+        // Invalid bytes adjacent to '_' rejected in strict mode, accepted when allow_browser_target=true.
+        for bad in [
+            b"/api/v1/user^profile?user_id=42".as_slice(),
+            b"/api/v1/user`profile?user_id=42",
+            b"/api/v1/user\\profile?user_id=42",
+        ] {
+            assert!(!pchar_path_query(bad, false), "strict must reject {:?}", String::from_utf8_lossy(bad));
+            assert!(pchar_path_query(bad, true), "browser mode accepts {:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn secure_config_const_builders_and_defaults() {
+        const DEFAULT_CONST: SecureConfig = SecureConfig::new();
+        assert_eq!(DEFAULT_CONST, SecureConfig::default());
+
+        const CUSTOM: SecureConfig = SecureConfig::new()
+            .with_max_head(16_384)
+            .with_max_headers(32)
+            .with_max_name(128)
+            .with_max_value(8_192)
+            .with_strict_no_underscores(false)
+            .with_allow_te_list(true)
+            .with_strict_crlf(false)
+            .with_max_leading_empty_lines(3)
+            .with_max_content_length(1_048_576)
+            .with_allow_any_method(true)
+            .with_max_target(4_096)
+            .with_allow_browser_target(true);
+
+        assert_eq!(
+            CUSTOM,
+            SecureConfig {
+                max_head: 16_384,
+                max_headers: 32,
+                max_name: 128,
+                max_value: 8_192,
+                strict_no_underscores: false,
+                allow_te_list: true,
+                strict_crlf: false,
+                max_leading_empty_lines: 3,
+                max_content_length: 1_048_576,
+                allow_any_method: true,
+                max_target: 4_096,
+                allow_browser_target: true,
+            }
+        );
+
+        // Existing 0.1.x struct-literal construction remains compatible.
+        let lit = SecureConfig { max_target: 1024, ..SecureConfig::default() };
+        assert_eq!(lit, SecureConfig::new().with_max_target(1024));
+    }
+
+    #[test]
+    fn request_header_validation_wrappers() {
+        let c = SecureConfig::new();
+        let ok = b"GET /user_profile?id=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
+        let hs = split(ok);
+        let method = Some(Span { off: 0, len: 3 });
+        let path = Some(Span { off: 4, len: 18 });
+
+        let meta_strict = validate_request_headers_strict(ok, &hs, &c, path, 1, method).unwrap();
+        assert_eq!(meta_strict.content_length, Some(5));
+        assert!(!meta_strict.is_chunked);
+
+        // Strict wrapper always enforces tchar name, value controls, and OWS trimming.
+        let bad_name = b"GET /x HTTP/1.1\r\nHost: a.com\r\nBad;Name: v\r\n\r\n";
+        assert_eq!(
+            validate_request_headers_strict(bad_name, &split(bad_name), &c, Some(Span { off: 4, len: 2 }), 1, method).unwrap_err(),
+            SecureError::MalformedHeaderName
+        );
+        let bad_val = b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Test: a\x01b\r\n\r\n";
+        assert_eq!(
+            validate_request_headers_strict(bad_val, &split(bad_val), &c, Some(Span { off: 4, len: 2 }), 1, method).unwrap_err(),
+            SecureError::MalformedHeaderValue
+        );
+
+        // Preparsed wrapper accepts already-trimmed valid spans and still enforces framing rules.
+        let trimmed_hs: Vec<Header> = hs.iter().map(|h| {
+            let (s, l) = trim_span(ok, h.value.off as usize, h.value.len as usize);
+            Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
+        }).collect();
+        let meta_preparsed = validate_preparsed_request_headers(ok, &trimmed_hs, &c, path, 1, method).unwrap();
+        assert_eq!(meta_preparsed, meta_strict);
+
+        let dup_cl = b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
+        let dup_hs: Vec<Header> = split(dup_cl).into_iter().map(|h| {
+            let (s, l) = trim_span(dup_cl, h.value.off as usize, h.value.len as usize);
+            Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
+        }).collect();
+        assert_eq!(
+            validate_preparsed_request_headers(dup_cl, &dup_hs, &c, Some(Span { off: 4, len: 2 }), 1, method).unwrap_err(),
+            SecureError::DuplicateContentLength
+        );
     }
 }
