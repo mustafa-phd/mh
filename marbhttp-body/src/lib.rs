@@ -16,6 +16,7 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 use marbhttp_header::span::RequestN;
+use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17};
 
 /// Lookup table mapping ASCII byte -> hex value (0..=15) or 0xFF for non-hex.
 const HEX_LUT: [u8; 256] = {
@@ -396,7 +397,7 @@ pub fn line_end(buf: &[u8], pos: usize, strict_crlf: bool) -> Result<Option<usiz
 /// verdict, no per-decoder copy of this logic.
 #[derive(Clone, Debug)]
 pub struct TrailerStep { pub after: usize, pub eol: usize, pub colon: usize }
-#[inline]
+#[inline(always)]
 pub fn trailer_step(buf: &[u8], pos: usize, config: &BodyConfig) -> Result<Option<TrailerStep>, BodyError> {
     let s = match buf.get(pos..) {
         Some(s) => s,
@@ -405,60 +406,86 @@ pub fn trailer_step(buf: &[u8], pos: usize, config: &BodyConfig) -> Result<Optio
     let scan_limit = s.len().min(config.max_trailer_line.saturating_add(1));
     let scan_slice = &s[..scan_limit];
 
-    let mut offset = 0usize;
+    let mut off = 0usize;
     let mut colon_pos = usize::MAX;
-    let mut eol_rel: Option<usize> = None;
-
+    let mut eol_rel = usize::MAX;
     let (chunks, rem) = scan_slice.as_chunks::<8>();
-    for chunk in chunks {
-        let w = u64::from_le_bytes(*chunk);
+    let mut idx = 0usize;
+
+    // Phase 1: scan 8-byte words for ':', '\r', or '\n' to find colon before EOL.
+    while idx < chunks.len() {
+        let w = u64::from_le_bytes(chunks[idx]);
         let xcr = w ^ SWAR_CR;
         let xlf = w ^ SWAR_LF;
-        let eol_hit = (xcr.wrapping_sub(SWAR_LO) & !xcr & SWAR_HI) | (xlf.wrapping_sub(SWAR_LO) & !xlf & SWAR_HI);
-        if colon_pos == usize::MAX {
-            let xcol = w ^ SWAR_COLON;
-            let col_hit = xcol.wrapping_sub(SWAR_LO) & !xcol & SWAR_HI;
+        let eol_hit = (xcr.wrapping_sub(SWAR_LO) & !xcr & SWAR_HI)
+            | (xlf.wrapping_sub(SWAR_LO) & !xlf & SWAR_HI);
+        let xcol = w ^ SWAR_COLON;
+        let col_hit = xcol.wrapping_sub(SWAR_LO) & !xcol & SWAR_HI;
+        if (col_hit | eol_hit) != 0 {
             if col_hit != 0 && (eol_hit == 0 || col_hit.trailing_zeros() < eol_hit.trailing_zeros()) {
-                colon_pos = offset + (col_hit.trailing_zeros() >> 3) as usize;
+                colon_pos = off + (col_hit.trailing_zeros() >> 3) as usize;
             }
-        }
-        if eol_hit != 0 {
-            eol_rel = Some(offset + (eol_hit.trailing_zeros() >> 3) as usize);
+            if eol_hit != 0 {
+                eol_rel = off + (eol_hit.trailing_zeros() >> 3) as usize;
+            } else {
+                off += 8;
+                idx += 1;
+            }
             break;
         }
-        offset += 8;
+        off += 8;
+        idx += 1;
     }
-    if eol_rel.is_none() {
+
+    // Phase 2: colon found without EOL yet — EOL-only SWAR loop (no SWAR_COLON / colon_pos checks).
+    if eol_rel == usize::MAX {
+        for chunk in &chunks[idx..] {
+            let w = u64::from_le_bytes(*chunk);
+            let xcr = w ^ SWAR_CR;
+            let xlf = w ^ SWAR_LF;
+            let eol_hit = (xcr.wrapping_sub(SWAR_LO) & !xcr & SWAR_HI)
+                | (xlf.wrapping_sub(SWAR_LO) & !xlf & SWAR_HI);
+            if eol_hit != 0 {
+                eol_rel = off + (eol_hit.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            off += 8;
+        }
+    }
+
+    if eol_rel == usize::MAX {
         for &b in rem {
             if b == b'\r' || b == b'\n' {
-                eol_rel = Some(offset);
+                eol_rel = off;
                 break;
             }
             if colon_pos == usize::MAX && b == b':' {
-                colon_pos = offset;
+                colon_pos = off;
             }
-            offset += 1;
+            off += 1;
         }
     }
 
-    let rel = match eol_rel {
-        Some(r) => r,
-        None => {
-            if s.len() > config.max_trailer_line {
-                return Err(BodyError::MalformedTrailer);
-            }
-            return Ok(None);
+    if eol_rel == usize::MAX {
+        return if s.len() > config.max_trailer_line {
+            Err(BodyError::MalformedTrailer)
+        } else {
+            Ok(None)
+        };
+    }
+    let after = if eol_rel + 1 < s.len() && s[eol_rel] == b'\r' && s[eol_rel + 1] == b'\n' {
+        pos + eol_rel + 2
+    } else {
+        match consume_crlf_slow(&s[eol_rel..], config.strict_crlf) {
+            Ok(rest) => buf.len() - rest.len(),
+            Err(CrlfError::Incomplete) => return Ok(None),
+            Err(CrlfError::Invalid) => return Err(BodyError::MalformedTrailer),
         }
-    };
-    let after = match consume_crlf(&s[rel..], config.strict_crlf) {
-        Ok(rest) => buf.len() - rest.len(),
-        Err(CrlfError::Incomplete) => return Ok(None),
-        Err(CrlfError::Invalid) => return Err(BodyError::MalformedTrailer),
     };
     if colon_pos == usize::MAX || colon_pos == 0 {
         return Err(BodyError::MalformedTrailer);
     }
-    Ok(Some(TrailerStep { after, eol: pos + rel, colon: colon_pos }))
+    Ok(Some(TrailerStep { after, eol: pos + eol_rel, colon: colon_pos }))
 }
 /// Visit each line of a raw trailer block (bytes between the
 /// last-chunk line and the final blank line), calling `f` with
@@ -715,14 +742,14 @@ impl ChunkedPullCore {
     #[cold]
     #[inline(never)]
     fn handle_done<'a>(&mut self) -> Result<PullOutcome<'a>, BodyError> {
-        self.commit_advance(0)?;
+        self.advance = 0;
         Ok(PullOutcome::EndEmpty)
     }
     #[inline(always)]
-    fn handle_data<'a>(&mut self, buf: &'a [u8]) -> Result<PullOutcome<'a>, BodyError> {
+    fn handle_data<'a>(&mut self, buf: &'a [u8]) -> Result<(&'a [u8], usize), BodyError> {
         let avail = buf.len();
         if avail == 0 {
-            self.commit_advance(0)?;
+            self.advance = 0;
             return Err(BodyError::Incomplete);
         }
         let take = match usize::try_from(self.remaining) {
@@ -731,39 +758,62 @@ impl ChunkedPullCore {
         };
         self.remaining -= take as u64;
         self.total += take as u64;
-        if self.remaining == 0 { self.state = ChunkPullState::DataCrlf; }
-        self.commit_advance(take)?;
-        Ok(PullOutcome::Data(&buf[..take]))
+        let adv = if self.remaining == 0 {
+            let after = &buf[take..];
+            if after.len() >= 2 && after[0] == b'\r' && after[1] == b'\n' {
+                self.state = ChunkPullState::Size;
+                take + 2
+            } else {
+                self.state = ChunkPullState::DataCrlf;
+                take
+            }
+        } else {
+            take
+        };
+        Ok((&buf[..take], adv))
     }
-    #[inline(always)]
-    fn handle_partial_data<'a>(&mut self, buf: &'a [u8], after_hdr: &'a [u8], size: u64) -> Result<PullOutcome<'a>, BodyError> {
-        let hdr = buf.len() - after_hdr.len();
-        let avail = after_hdr.len();
-        if avail == 0 {
-            self.remaining = size;
-            self.state = ChunkPullState::Data;
-            self.commit_advance(hdr)?;
-            return Err(BodyError::Incomplete);
+    #[cold]
+    #[inline(never)]
+    fn handle_size_incomplete(&mut self, pos: usize, rem_len: usize) -> BodyError {
+        self.advance = pos;
+        self.read += pos as u64;
+        let seen = self.read.saturating_add(rem_len as u64);
+        if seen >= 102_400 && overhead_exceeded(seen, self.total) {
+            return BodyError::OverheadTooLarge;
         }
-        self.remaining = size - avail as u64;
+        BodyError::Incomplete
+    }
+    #[cold]
+    #[inline(never)]
+    fn handle_empty_after_hdr_slow(&mut self, buf_len: usize, size: u64) -> BodyError {
+        self.remaining = size;
         self.state = ChunkPullState::Data;
-        self.total += avail as u64;
-        self.commit_advance(buf.len())?;
-        Ok(PullOutcome::Data(after_hdr))
+        match self.commit_advance(buf_len) {
+            Ok(()) => BodyError::Incomplete,
+            Err(e) => e,
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn consume_data_crlf_slow<'a>(&mut self, buf: &'a [u8]) -> Result<&'a [u8], BodyError> {
+        let rest = match consume_crlf(buf, self.config.strict_crlf) {
+            Ok(rest) => rest,
+            Err(CrlfError::Incomplete) => {
+                self.advance = 0;
+                return Err(BodyError::Incomplete);
+            }
+            Err(CrlfError::Invalid) => return Err(BodyError::MissingChunkTerminator),
+        };
+        self.state = ChunkPullState::Size;
+        Ok(rest)
     }
     #[inline(always)]
-    fn decode_size_and_chunk<'a>(&mut self, buf: &'a [u8], pos: usize) -> Result<PullOutcome<'a>, BodyError> {
-        let rem = &buf[pos..];
+    fn decode_size_and_chunk<'a>(&mut self, buf: &'a [u8], rem: &'a [u8]) -> Result<PullOutcome<'a>, BodyError> {
         let (size, after_hdr) = match parse_chunk_size_slice(rem, &self.config) {
             Ok(v) => v,
             Err(BodyError::Incomplete) => {
-                self.advance = pos;
-                self.read += pos as u64;
-                let seen = self.read.saturating_add(rem.len() as u64);
-                if seen >= 102_400 && overhead_exceeded_slow(seen, self.total) {
-                    return Err(BodyError::OverheadTooLarge);
-                }
-                return Err(BodyError::Incomplete);
+                let pos = buf.len() - rem.len();
+                return Err(self.handle_size_incomplete(pos, rem.len()));
             }
             Err(e) => return Err(e),
         };
@@ -771,45 +821,46 @@ impl ChunkedPullCore {
         if size == 0 {
             return self.finish_zero_chunk(buf, after_hdr);
         }
-        if size > after_hdr.len() as u64 {
-            return self.handle_partial_data(buf, after_hdr, size);
-        }
-        let hdr = buf.len() - after_hdr.len();
-        let rem_sz = size as usize;
-        let (data, after_data) = after_hdr.split_at(rem_sz);
-        let adv = if after_data.len() >= 2 && after_data[0] == b'\r' && after_data[1] == b'\n' {
-            hdr + rem_sz + 2
+        let (data, adv) = if size > after_hdr.len() as u64 {
+            let avail = after_hdr.len();
+            if avail == 0 {
+                return Err(self.handle_empty_after_hdr_slow(buf.len(), size));
+            }
+            self.remaining = size - avail as u64;
+            self.state = ChunkPullState::Data;
+            self.total += avail as u64;
+            (after_hdr, buf.len())
         } else {
-            self.remaining = 0;
-            self.state = ChunkPullState::DataCrlf;
-            hdr + rem_sz
+            let hdr = buf.len() - after_hdr.len();
+            let rem_sz = size as usize;
+            let (data, after_data) = after_hdr.split_at(rem_sz);
+            let adv = if after_data.len() >= 2 && after_data[0] == b'\r' && after_data[1] == b'\n' {
+                hdr + rem_sz + 2
+            } else {
+                self.remaining = 0;
+                self.state = ChunkPullState::DataCrlf;
+                hdr + rem_sz
+            };
+            self.total += rem_sz as u64;
+            (data, adv)
         };
-        self.total += rem_sz as u64;
         self.commit_advance(adv)?;
         Ok(PullOutcome::Data(data))
     }
     #[inline(always)]
-    fn handle_data_crlf<'a>(&mut self, buf: &'a [u8]) -> Result<PullOutcome<'a>, BodyError> {
-        let pos = match consume_crlf(buf, self.config.strict_crlf) {
-            Ok(rest) => buf.len() - rest.len(),
-            Err(CrlfError::Incomplete) => {
-                self.commit_advance(0)?;
-                return Err(BodyError::Incomplete);
-            }
-            Err(CrlfError::Invalid) => return Err(BodyError::MissingChunkTerminator),
-        };
-        self.state = ChunkPullState::Size;
-        self.decode_size_and_chunk(buf, pos)
-    }
-    #[inline(always)]
     pub fn next_outcome<'a>(&mut self, buf: &'a [u8]) -> Result<PullOutcome<'a>, BodyError> {
-        match self.state {
-            ChunkPullState::Size => self.decode_size_and_chunk(buf, 0),
-            ChunkPullState::Data => self.handle_data(buf),
-            ChunkPullState::DataCrlf => self.handle_data_crlf(buf),
-            ChunkPullState::Trailers => Ok(PullOutcome::Trailers(0)),
-            ChunkPullState::Done => self.handle_done(),
-        }
+        let rem = match self.state {
+            ChunkPullState::Size => buf,
+            ChunkPullState::Data => {
+                let (data, adv) = self.handle_data(buf)?;
+                self.commit_advance(adv)?;
+                return Ok(PullOutcome::Data(data));
+            }
+            ChunkPullState::DataCrlf => self.consume_data_crlf_slow(buf)?,
+            ChunkPullState::Trailers => return Ok(PullOutcome::Trailers(0)),
+            ChunkPullState::Done => return self.handle_done(),
+        };
+        self.decode_size_and_chunk(buf, rem)
     }
 }
 #[derive(Clone, Debug)]
@@ -843,7 +894,7 @@ impl ChunkedDecoder {
     }
     #[cold]
     #[inline(never)]
-    fn decode_trailers_slow<'a>(core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<Frame<'a>, BodyError> {
+    fn decode_trailers_slow<'a>(core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<&'a [u8], BodyError> {
         let mut p = tstart + core.trailer_cursor;
         let mut count = core.trailer_count;
         loop {
@@ -857,7 +908,7 @@ impl ChunkedDecoder {
                         core.trailer_count = 0;
                         core.commit_advance(buf.len() - rest.len())?;
                         core.state = ChunkPullState::Done;
-                        Ok(Frame::End { trailers: &buf[tstart..p] })
+                        Ok(&buf[tstart..p])
                     }
                     Err(CrlfError::Incomplete) => Err(Self::save_trailer_incomplete(core, buf.len(), tstart, p, count)),
                     Err(CrlfError::Invalid) => Err(BodyError::MalformedTrailer),
@@ -879,7 +930,7 @@ impl ChunkedDecoder {
         match self.core.next_outcome(buf)? {
             PullOutcome::Data(data) => Ok(Frame::Data(data)),
             PullOutcome::EndEmpty => Ok(Frame::End { trailers: &[] }),
-            PullOutcome::Trailers(tstart) => Self::decode_trailers_slow(&mut self.core, buf, tstart),
+            PullOutcome::Trailers(tstart) => Ok(Frame::End { trailers: Self::decode_trailers_slow(&mut self.core, buf, tstart)? }),
         }
     }
     /// Explicit-advance pull decoding step. Returns `Step::Data`, `Step::End`,
@@ -891,8 +942,7 @@ impl ChunkedDecoder {
             Ok(PullOutcome::Data(data)) => Ok(Step::Data { data, consumed: self.core.advance }),
             Ok(PullOutcome::EndEmpty) => Ok(Step::End { trailers: &[], consumed: self.core.advance }),
             Ok(PullOutcome::Trailers(tstart)) => match Self::decode_trailers_slow(&mut self.core, buf, tstart) {
-                Ok(Frame::End { trailers }) => Ok(Step::End { trailers, consumed: self.core.advance }),
-                Ok(Frame::Data(data)) => Ok(Step::Data { data, consumed: self.core.advance }),
+                Ok(trailers) => Ok(Step::End { trailers, consumed: self.core.advance }),
                 Err(BodyError::Incomplete) => Ok(Step::Incomplete { consumed: self.core.advance }),
                 Err(e) => Err(e),
             },
@@ -901,56 +951,6 @@ impl ChunkedDecoder {
         }
     }
 }
-const fn pack8(s: &[u8], at: usize) -> u64 {
-    let mut w = 0u64;
-    let mut i = 0;
-    while i < 8 {
-        if at + i < s.len() {
-            w |= (s[at + i] as u64) << (8 * i);
-        }
-        i += 1;
-    }
-    w
-}
-const CL_W0: u64 = pack8(b"content-length", 0); // "content-"
-const CL_W1: u64 = pack8(b"content-length", 6); // "t-length"
-// Fold masks set bit 0x20 only on ASCII letter lanes (not on '-' at byte 7 of W0 / byte 1 of W1),
-// preventing false positives against non-tchar bytes like '\r' (0x0D | 0x20 == 0x2D == '-').
-const CL_FOLD0: u64 = 0x0020_2020_2020_2020;
-const CL_FOLD1: u64 = 0x2020_2020_2020_0020;
-const TE_W0: u64 = pack8(b"transfer-encoding", 0); // "transfer"
-const TE_W1: u64 = pack8(b"transfer-encoding", 9); // "encoding"
-const ASCII_LOWER_MASK: u64 = 0x2020_2020_2020_2020;
-
-#[inline(always)]
-fn is_content_length_14(name: &[u8]) -> bool {
-    let w0 = u64::from_le_bytes([
-        name[0], name[1], name[2], name[3],
-        name[4], name[5], name[6], name[7],
-    ]);
-    let w1 = u64::from_le_bytes([
-        name[6], name[7], name[8], name[9],
-        name[10], name[11], name[12], name[13],
-    ]);
-    (w0 | CL_FOLD0) == CL_W0 && (w1 | CL_FOLD1) == CL_W1
-}
-
-#[inline(always)]
-fn is_transfer_encoding_17(name: &[u8]) -> bool {
-    if name[8] != b'-' {
-        return false;
-    }
-    let w0 = u64::from_le_bytes([
-        name[0], name[1], name[2], name[3],
-        name[4], name[5], name[6], name[7],
-    ]);
-    let w1 = u64::from_le_bytes([
-        name[9], name[10], name[11], name[12],
-        name[13], name[14], name[15], name[16],
-    ]);
-    (w0 | ASCII_LOWER_MASK) == TE_W0 && (w1 | ASCII_LOWER_MASK) == TE_W1
-}
-
 fn parse_cl(value: &[u8]) -> Option<u64> { marbhttp_header_secure::parse_content_length(value) }
 /// Framing from an already-parsed request, by scanning its
 /// header spans (no re-parse, no re-search of raw bytes).
@@ -1132,7 +1132,7 @@ mod tests {
     #[test]
     fn chunked_declared_over_max_body() { let mut c = cfg(); c.max_body = 10; let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"64\r\n").unwrap_err(), BodyError::BodyTooLarge); }
     #[test]
-    fn chunked_split_data_across_buffers() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"b\r\nhello").unwrap(), Step::Data { data: b"hello", consumed: 8 }); assert_eq!(d.step(b" wor").unwrap(), Step::Data { data: b" wor", consumed: 4 }); assert_eq!(d.step(b"ld\r\n0\r\n\r\n").unwrap(), Step::Data { data: b"ld", consumed: 2 }); assert_eq!(d.step(b"\r\n0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 7 }); assert!(d.is_done()); }
+    fn chunked_split_data_across_buffers() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"b\r\nhello").unwrap(), Step::Data { data: b"hello", consumed: 8 }); assert_eq!(d.step(b" wor").unwrap(), Step::Data { data: b" wor", consumed: 4 }); assert_eq!(d.step(b"ld\r\n0\r\n\r\n").unwrap(), Step::Data { data: b"ld", consumed: 4 }); assert_eq!(d.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 }); assert!(d.is_done()); }
     #[test]
     fn framing_from_request_scans_spans() { let mut out = marbhttp_header::span::Request::default(); let buf = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\n\r\n"; marbhttp_header::span::parse_request(buf, &mut out).unwrap(); assert_eq!(framing_from_request(buf, &out).unwrap(), Framing::ContentLength(7)); let mut out2 = marbhttp_header::span::Request::default(); let buf2 = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n"; marbhttp_header::span::parse_request(buf2, &mut out2).unwrap(); assert_eq!(framing_from_request(buf2, &out2).unwrap_err(), BodyError::FramingConflict); }
     #[test]
@@ -1533,6 +1533,22 @@ mod tests {
         assert!(trailer_step(b"X-A: 123\r", 0, &csmall).unwrap().is_none());
         assert_eq!(trailer_step(b"X-A: 123\rX", 0, &csmall).err(), Some(BodyError::MalformedTrailer));
         assert_eq!(trailer_step(b"X-A: 1234", 0, &csmall).err(), Some(BodyError::MalformedTrailer));
+
+        // Truncated leading-colon and colon-free lines ending in '\r' return Ok(None) (Incomplete).
+        assert!(trailer_step(b":val\r", 0, &c).unwrap().is_none());
+        assert!(trailer_step(b":0123456789abcdef\r", 0, &c).unwrap().is_none());
+        assert!(trailer_step(b"nocolon\r", 0, &c).unwrap().is_none());
+        assert!(trailer_step(b"nocolon_long_line_over_8_bytes\r", 0, &c).unwrap().is_none());
+
+        // Non-strict LF endings across single-word and multi-word trailer lines.
+        let nonstrict = BodyConfig::new().with_strict_crlf(false);
+        let lf_short = trailer_step(b"X:1\nNext: 2\n", 0, &nonstrict).unwrap().unwrap();
+        assert_eq!((lf_short.colon, lf_short.eol, lf_short.after), (1, 3, 4));
+        let lf_long = trailer_step(b"X-Multi-Word-Name: 0123456789abcdef0123456789abcdef\nNext: 2\n", 0, &nonstrict).unwrap().unwrap();
+        assert_eq!((lf_long.colon, lf_long.eol, lf_long.after), (17, 51, 52));
+        // Multi-word trailer value with CRLF.
+        let crlf_long = trailer_step(b"X-Checksum-Sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\n", 0, &c).unwrap().unwrap();
+        assert_eq!((crlf_long.colon, crlf_long.eol, crlf_long.after), (17, 83, 85));
     }
     #[test]
     fn body_error_display_and_core_error() {
@@ -1709,11 +1725,12 @@ mod tests {
         assert_eq!(consumed, full.len());
         assert_eq!(trailers, b"X-One: 1\r\nX-Two: 2\r\n");
 
-        // Verify Incomplete carries non-zero consumed when a size line is absorbed before data arrives.
+        // Verify Incomplete carries non-zero consumed when a size line is absorbed before data arrives,
+        // and handle_data speculatively consumes "\r\n" when already buffered.
         let mut d = ChunkedDecoder::new(BodyConfig::new());
         assert_eq!(d.step(b"5\r\n").unwrap(), Step::Incomplete { consumed: 3 });
-        assert_eq!(d.step(b"hello\r\n").unwrap(), Step::Data { data: b"hello", consumed: 5 });
-        assert_eq!(d.step(b"\r\n0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 7 });
+        assert_eq!(d.step(b"hello\r\n").unwrap(), Step::Data { data: b"hello", consumed: 7 });
+        assert_eq!(d.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 });
 
         // Fatal errors surface via Err(...) with `?`.
         assert_eq!(step_bytewise(b"zz\r\n", BodyConfig::new()).unwrap_err(), BodyError::MalformedChunkSize);
@@ -1783,5 +1800,47 @@ mod tests {
         let abusive = abusive_chunks(150);
         assert_eq!(run_split(&abusive, BodyConfig::new(), 64).unwrap_err(), BodyError::OverheadTooLarge);
         assert_eq!(run_split(&abusive, BodyConfig::new(), 1024).unwrap_err(), BodyError::OverheadTooLarge);
+
+        // Speculative CRLF in handle_data: immediate "\r\n", split "\r"+"\n", non-strict lone "\n",
+        // invalid terminators after split data, and OverheadTooLarge on speculative CRLF advance.
+        let mut d_spec = ChunkedDecoder::new(BodyConfig::new());
+        assert_eq!(d_spec.step(b"5\r\nhe").unwrap(), Step::Data { data: b"he", consumed: 5 });
+        assert_eq!(d_spec.step(b"llo\r\n0\r\n\r\n").unwrap(), Step::Data { data: b"llo", consumed: 5 });
+        assert_eq!(d_spec.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 });
+
+        let mut d_lf = ChunkedDecoder::new(BodyConfig::new().with_strict_crlf(false));
+        assert_eq!(d_lf.step(b"5\nhe").unwrap(), Step::Data { data: b"he", consumed: 4 });
+        assert_eq!(d_lf.step(b"llo\n0\n\n").unwrap(), Step::Data { data: b"llo", consumed: 3 });
+        assert_eq!(d_lf.step(b"\n0\n\n").unwrap(), Step::End { trailers: &[], consumed: 4 });
+
+        let mut d_bad = ChunkedDecoder::new(BodyConfig::new());
+        assert_eq!(d_bad.step(b"5\r\nhe").unwrap(), Step::Data { data: b"he", consumed: 5 });
+        assert_eq!(d_bad.step(b"lloXX").unwrap(), Step::Data { data: b"llo", consumed: 3 });
+        assert_eq!(d_bad.step(b"XX").unwrap_err(), BodyError::MissingChunkTerminator);
+
+        // OverheadTooLarge triggered specifically by the +2 speculative CRLF advance in handle_data.
+        let mut d_ov = ChunkedDecoder::new(BodyConfig::new());
+        // 99 chunks * 1031 = 102,069 bytes (< 102,400), 99 decoded bytes.
+        let mut ov_prefix = Vec::new();
+        for _ in 0..99 {
+            ov_prefix.extend_from_slice(b"1;");
+            ov_prefix.extend_from_slice(&[b'e'; 1024]);
+            ov_prefix.extend_from_slice(b"\r\nX\r\n");
+        }
+        let mut pos = 0;
+        while pos < ov_prefix.len() {
+            match d_ov.step(&ov_prefix[pos..]).unwrap() {
+                Step::Data { consumed, .. } => pos += consumed,
+                other => panic!("unexpected step: {other:?}"),
+            }
+        }
+        // 99 chunks * 1031 = 102,069 bytes, 99 decoded -> overhead = 101,970.
+        // Add 429 framing bytes ("2;" + 425 'e' + "\r\n") + 1 data byte 'A' -> overhead = 102,399 (< 102,400).
+        let mut part1 = b"2;".to_vec();
+        part1.extend_from_slice(&[b'e'; 425]);
+        part1.extend_from_slice(b"\r\nA");
+        assert_eq!(d_ov.step(&part1).unwrap(), Step::Data { data: b"A", consumed: 430 });
+        // Second byte 'B' + speculative "\r\n" advances 3 bytes (+2 overhead) -> overhead = 102,401 >= 102,400.
+        assert_eq!(d_ov.step(b"B\r\n").unwrap_err(), BodyError::OverheadTooLarge);
     }
 }
