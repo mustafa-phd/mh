@@ -14,8 +14,8 @@
 //! `SecureChunkedDecoder`).
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
-pub use marbhttp_body::{Frame, Step};
-use marbhttp_body::{BodyError, ChunkPullState, ChunkedPullCore, ClDecoder, CrlfError, PullOutcome, consume_crlf, decode_chunked_driver, decode_cl, overhead_exceeded, overhead_exceeded_slow};
+pub use marbhttp_body::{DecodedChunked, Frame, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};
+use marbhttp_body::{BodyError, ChunkPullState, ChunkedPullCore, ClDecoder, CloseDelimitedDecoder, CrlfError, InPlaceOutcome, PullOutcome, consume_crlf, decode_chunked_driver_parts, decode_chunked_driver_parts_checked, decode_cl, overhead_exceeded, overhead_exceeded_slow, trim_ows};
 use marbhttp_header_secure::_swar::{NAME_HOST, is_content_length_14, is_transfer_encoding_17, swar_alnum_hyphen_masked, word_has_mask};
 use marbhttp_header_secure::{SecureOutcome, SecureResponseOutcome, TE_TOKEN_CHARS, normalized_eq_security, stripped_eq_security, value_control_free};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +145,35 @@ pub fn framing_from_secure_response(content_length: Option<u64>, is_chunked: boo
 pub fn framing_from_secure_response_outcome(o: &SecureResponseOutcome) -> Result<SecureFraming, SecureBodyError> {
     framing_from_secure_response(o.content_length, o.is_chunked, o.code)
 }
+/// Response framing per RFC 9112 section 6.3 including request method context:
+/// `HEAD` responses and `2xx` responses to `CONNECT` always yield
+/// [`SecureFraming::NoBody`] (even if `Content-Length` or `Transfer-Encoding`
+/// is present); non-`2xx` `CONNECT` responses and all other methods follow
+/// [`framing_from_secure_response`].
+#[inline]
+pub fn framing_from_secure_response_for_method(
+    content_length: Option<u64>,
+    is_chunked: bool,
+    status: u16,
+    method: RequestMethod,
+) -> Result<SecureFraming, SecureBodyError> {
+    if method == RequestMethod::Head
+        || (method == RequestMethod::Connect && (200..300).contains(&status))
+    {
+        return Ok(SecureFraming::NoBody);
+    }
+    framing_from_secure_response(content_length, is_chunked, status)
+}
+/// Response framing decided directly from a [`SecureResponseOutcome`] and
+/// [`RequestMethod`], enforcing RFC 9112 section 6.3 method and status
+/// precedence. Matches [`framing_from_secure_response_for_method`].
+#[inline]
+pub fn framing_from_secure_response_outcome_for_method(
+    o: &SecureResponseOutcome,
+    method: RequestMethod,
+) -> Result<SecureFraming, SecureBodyError> {
+    framing_from_secure_response_for_method(o.content_length, o.is_chunked, o.code, method)
+}
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
@@ -182,7 +211,7 @@ fn scan_value_tail_slow(s: &[u8], mut off: usize, scan_end: usize) -> (usize, bo
 /// exact `SecureBodyError` precedence.
 #[cold]
 #[inline(never)]
-fn scan_and_validate_trailer_line_slow(s: &[u8], config: &SecureBodyConfig) -> Result<usize, SecureBodyError> {
+fn scan_and_validate_trailer_line_slow(s: &[u8], config: &SecureBodyConfig) -> Result<(usize, usize, usize), SecureBodyError> {
     let len = s.len();
     let scan_end = len.min(config.max_trailer_line);
     let mut i = 0usize;
@@ -220,7 +249,7 @@ fn scan_and_validate_trailer_line_slow(s: &[u8], config: &SecureBodyConfig) -> R
     if !value_control_free(&s[colon_pos + 1..eol]) {
         return Err(SecureBodyError::TrailerMalformedValue);
     }
-    Ok(consumed)
+    Ok((colon_pos, eol, consumed))
 }
 
 /// Cold check for underscore-obscured framing trailer names
@@ -273,20 +302,21 @@ fn validate_trailer_name_slow(name: &[u8], config: &SecureBodyConfig) -> Result<
     Ok(())
 }
 
-/// Two-phase bounded SWAR scan and validation of one trailer line
-/// starting at the beginning of `s`:
+/// Two-phase bounded SWAR + auto-vectorizable 16-byte scan and validation of
+/// one trailer line starting at the beginning of `s`:
 /// 1. Name-scan 8-byte SWAR loop locates `:` or `CR`/`LF` while
 ///    validating each name word in-flight via `swar_alnum_hyphen_masked`
 ///    (covering all 1..=256-byte `[A-Za-z0-9-]` names with no spills).
-/// 2. Value-scan 8-byte SWAR loop scans post-colon words for `CR`/`LF`
-///    and non-printable/control bytes.
+/// 2. Value-scan skips 16-byte printable-ASCII blocks via a tight
+///    auto-vectorizable loop, then finishes with an 8-byte SWAR loop to
+///    locate `CR`/`LF` and flag non-printable/control bytes.
 ///
-/// Returns `Ok(consumed)` on a valid line, `Err(SecureBodyError::Incomplete)`
-/// if the line has no terminator within the available buffer while still
-/// within `max_trailer_line`, or another `Err(...)` immediately on any syntax
-/// or security violation.
+/// Returns `Ok((colon, eol, consumed))` on a valid line,
+/// `Err(SecureBodyError::Incomplete)` if the line has no terminator within the
+/// available buffer while still within `max_trailer_line`, or another `Err`
+/// immediately on any syntax or security violation.
 #[inline]
-fn scan_and_validate_trailer_line(s: &[u8], count: usize, config: &SecureBodyConfig) -> Result<usize, SecureBodyError> {
+fn scan_and_validate_trailer_line_parts(s: &[u8], count: usize, config: &SecureBodyConfig) -> Result<(usize, usize, usize), SecureBodyError> {
     if count > config.max_trailers { return Err(SecureBodyError::MalformedTrailer); }
     let scan_end = s.len().min(config.max_trailer_line);
     let (chunks, _) = s[..scan_end].as_chunks::<8>();
@@ -340,10 +370,23 @@ fn scan_and_validate_trailer_line(s: &[u8], count: usize, config: &SecureBodyCon
             let after_col_mask = !((1u64 << ((col_in_w + 1) * 8)) - 1);
             bad_ctrl = ctrl & after_col_mask;
         }
-        // Phase 2: tight value-only 8-byte SWAR loop.
+        // Phase 2a: tight 16-byte auto-vectorizable fast-skip for long printable-ASCII values.
         let mut off = (idx + 1) * 8;
+        let (vchunks16, _) = s[off..scan_end].as_chunks::<16>();
+        for chunk16 in vchunks16 {
+            let mut any_ctrl = false;
+            for &b in chunk16 {
+                any_ctrl |= b.wrapping_sub(0x20) >= 0x5F;
+            }
+            if any_ctrl {
+                break;
+            }
+            off += 16;
+        }
+        // Phase 2b: tight value-only 8-byte SWAR loop to pinpoint EOL and suspect bytes.
+        let (vchunks8, _) = s[off..scan_end].as_chunks::<8>();
         let mut found = usize::MAX;
-        for chunk in &chunks[idx + 1..] {
+        for chunk in vchunks8 {
             let vw = u64::from_le_bytes(*chunk);
             let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
             if ctrl != 0 {
@@ -398,8 +441,73 @@ fn scan_and_validate_trailer_line(s: &[u8], count: usize, config: &SecureBodyCon
     if bad_ctrl != 0 && !value_control_free_slow(&s[colon + 1..eol]) {
         return Err(SecureBodyError::TrailerMalformedValue);
     }
-    Ok(eol + 2)
+    Ok((colon, eol, eol + 2))
 }
+
+#[inline(always)]
+fn scan_and_validate_trailer_line(s: &[u8], count: usize, config: &SecureBodyConfig) -> Result<usize, SecureBodyError> {
+    scan_and_validate_trailer_line_parts(s, count, config).map(|(_, _, consumed)| consumed)
+}
+
+/// Zero-allocation iterator over a raw HTTP trailer block (such as
+/// [`DecodedChunked::trailers`] or [`Step::End::trailers`]) with full
+/// [`SecureBodyConfig`] validation.
+///
+/// Enforces every security rule of [`validate_trailers`] (forbidden framing
+/// headers including underscore-obscured forms, `strict_no_underscores`,
+/// `tchar` names, obs-fold rejection, control-free values, `max_trailers`,
+/// `max_trailer_line`, and `strict_crlf`) and trims leading/trailing `SP` and
+/// `HTAB` (OWS) from each trailer value.
+#[derive(Clone, Debug)]
+pub struct SecureTrailerIter<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    count: usize,
+    config: SecureBodyConfig,
+    done: bool,
+}
+impl<'a> SecureTrailerIter<'a> {
+    /// Creates a new secure trailer iterator over `raw`.
+    #[inline(always)]
+    pub const fn new(raw: &'a [u8], config: SecureBodyConfig) -> Self {
+        SecureTrailerIter {
+            raw,
+            pos: 0,
+            count: 0,
+            config,
+            done: false,
+        }
+    }
+}
+impl<'a> Iterator for SecureTrailerIter<'a> {
+    type Item = Result<Trailer<'a>, SecureBodyError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.pos >= self.raw.len() {
+            self.done = true;
+            return None;
+        }
+        let line = &self.raw[self.pos..];
+        let (colon, eol, consumed) = match scan_and_validate_trailer_line_parts(line, self.count + 1, &self.config) {
+            Ok(parts) => parts,
+            Err(SecureBodyError::Incomplete) => {
+                self.done = true;
+                return Some(Err(SecureBodyError::MalformedTrailer));
+            }
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        self.count += 1;
+        let name = &line[..colon];
+        let value = trim_ows(&line[colon + 1..eol]);
+        self.pos += consumed;
+        Some(Ok(Trailer { name, value }))
+    }
+}
+impl core::iter::FusedIterator for SecureTrailerIter<'_> {}
 /// Validate a raw trailer block (the End frame's trailers
 /// slice: each line keeps its own CRLF) with secure header
 /// rules. Per line: colon with non-empty name
@@ -436,14 +544,10 @@ pub fn validate_trailers(raw: &[u8], config: &SecureBodyConfig) -> Result<(), Se
 pub fn decode_secure_cl<'a>(buf: &'a [u8], content_length: u64, config: &SecureBodyConfig) -> Result<&'a [u8], SecureBodyError> {
     decode_cl(buf, content_length, &config.to_body_config()).map_err(SecureBodyError::from)
 }
-/// Cold path for non-empty trailers (or non-CRLF trailer block
-/// terminator) after the `0\r\n` last chunk. Single-pass bounded
-/// scan that enforces `max_trailers` and `max_trailer_line` on
-/// the fly without pre-scanning.
-#[cold]
-#[inline(never)]
-fn decode_trailers_slow(buf: &[u8], mut p: usize, config: &SecureBodyConfig, total_decoded: u64) -> Result<usize, SecureBodyError> {
+#[inline(always)]
+fn decode_trailers_inner<'a>(buf: &'a [u8], pos: usize, config: &SecureBodyConfig, total_decoded: u64) -> Result<DecodedChunked<'a>, SecureBodyError> {
     let len = buf.len();
+    let mut p = pos;
     let mut count = 0usize;
     loop {
         if p >= len { return Err(SecureBodyError::Incomplete); }
@@ -455,7 +559,7 @@ fn decode_trailers_slow(buf: &[u8], mut p: usize, config: &SecureBodyConfig, tot
                     if end >= 102_400 && overhead_exceeded(end as u64, total_decoded) {
                         return Err(SecureBodyError::OverheadTooLarge);
                     }
-                    Ok(end)
+                    Ok(DecodedChunked { consumed: end, trailers: &buf[pos..p] })
                 }
                 Err(CrlfError::Incomplete) => Err(SecureBodyError::Incomplete),
                 Err(CrlfError::Invalid) => Err(SecureBodyError::MalformedTrailer),
@@ -466,6 +570,20 @@ fn decode_trailers_slow(buf: &[u8], mut p: usize, config: &SecureBodyConfig, tot
         if p >= 102_400 && overhead_exceeded(p as u64, total_decoded) { return Err(SecureBodyError::OverheadTooLarge); }
     }
 }
+/// Cold path for non-empty trailers (or non-CRLF trailer block
+/// terminator) after the `0\r\n` last chunk. Single-pass bounded
+/// scan that enforces `max_trailers` and `max_trailer_line` on
+/// the fly without pre-scanning.
+#[cold]
+#[inline(never)]
+fn decode_trailers_slow(buf: &[u8], pos: usize, config: &SecureBodyConfig, total_decoded: u64) -> Result<usize, SecureBodyError> {
+    decode_trailers_inner(buf, pos, config, total_decoded).map(|d| d.consumed)
+}
+#[cold]
+#[inline(never)]
+fn decode_trailers_with_slice_slow<'a>(buf: &'a [u8], pos: usize, config: &SecureBodyConfig, total_decoded: u64) -> Result<DecodedChunked<'a>, SecureBodyError> {
+    decode_trailers_inner(buf, pos, config, total_decoded)
+}
 /// Eager secure chunked decode: calls `f` once per chunk-data
 /// slice, validates trailers at the last chunk, returns total
 /// consumed. Trailer errors surface only after all data
@@ -474,10 +592,62 @@ fn decode_trailers_slow(buf: &[u8], mut p: usize, config: &SecureBodyConfig, tot
 /// errors in byte order win).
 #[inline]
 pub fn decode_secure_chunked_with<F: FnMut(&[u8])>(buf: &[u8], config: &SecureBodyConfig, f: F) -> Result<usize, SecureBodyError> {
-    let body_cfg = config.to_body_config();
-    decode_chunked_driver(buf, &body_cfg, f, |b, pos, total| {
-        decode_trailers_slow(b, pos, config, total)
-    })
+    if buf.len() < 102_400 {
+        decode_chunked_driver_parts::<false, usize, SecureBodyError, _, _, _>(
+            buf,
+            config.max_body,
+            config.max_extension,
+            config.strict_crlf,
+            f,
+            |end| end,
+            |b, pos, total| decode_trailers_slow(b, pos, config, total),
+        )
+    } else {
+        decode_chunked_driver_parts_checked::<usize, SecureBodyError, _, _, _>(
+            buf,
+            config.max_body,
+            config.max_extension,
+            config.strict_crlf,
+            f,
+            |end| end,
+            |b, pos, total| decode_trailers_slow(b, pos, config, total),
+        )
+    }
+}
+/// Eager secure chunked decode returning both the total `consumed` byte count
+/// and the validated raw `trailers` block slice (excluding the final blank
+/// line).
+///
+/// Pass the returned [`DecodedChunked::trailers`] slice into
+/// [`SecureTrailerIter::new`] to iterate OWS-trimmed `(name, value)` pairs
+/// without heap allocation.
+#[inline]
+pub fn decode_secure_chunked_with_trailers<'a, F: FnMut(&'a [u8])>(
+    buf: &'a [u8],
+    config: &SecureBodyConfig,
+    f: F,
+) -> Result<DecodedChunked<'a>, SecureBodyError> {
+    if buf.len() < 102_400 {
+        decode_chunked_driver_parts::<false, DecodedChunked<'a>, SecureBodyError, _, _, _>(
+            buf,
+            config.max_body,
+            config.max_extension,
+            config.strict_crlf,
+            f,
+            |end| DecodedChunked { consumed: end, trailers: &[] },
+            |b, pos, total| decode_trailers_with_slice_slow(b, pos, config, total),
+        )
+    } else {
+        decode_chunked_driver_parts_checked::<DecodedChunked<'a>, SecureBodyError, _, _, _>(
+            buf,
+            config.max_body,
+            config.max_extension,
+            config.strict_crlf,
+            f,
+            |end| DecodedChunked { consumed: end, trailers: &[] },
+            |b, pos, total| decode_trailers_with_slice_slow(b, pos, config, total),
+        )
+    }
 }
 
 /// Zero-copy streaming / pull secure Content-Length decoder.
@@ -503,6 +673,13 @@ impl SecureClDecoder {
     pub fn total_decoded(&self) -> u64 { self.inner.total_decoded() }
     #[inline(always)]
     pub fn is_done(&self) -> bool { self.inner.is_done() }
+    /// Validates transport EOF: returns `Ok(())` only when all `content_length`
+    /// bytes have been decoded, or `Err(SecureBodyError::Incomplete)` on
+    /// premature EOF.
+    #[inline(always)]
+    pub fn finish_eof(&self) -> Result<(), SecureBodyError> {
+        self.inner.finish_eof().map_err(SecureBodyError::from)
+    }
     #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn last_advance(&self) -> usize { self.inner.advance_len() }
@@ -514,6 +691,39 @@ impl SecureClDecoder {
     /// Explicit-advance pull decoding step. Returns `Step::Data`, `Step::End`,
     /// or `Step::Incomplete`, each carrying the exact `consumed` byte count to
     /// advance the input cursor by.
+    #[inline(always)]
+    pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, SecureBodyError> {
+        self.inner.step(buf).map_err(SecureBodyError::from)
+    }
+}
+
+/// Zero-copy streaming decoder for close-delimited secure HTTP response bodies
+/// ([`SecureFraming::CloseDelimited`]).
+///
+/// Yields zero-copy [`Step::Data`] slices until transport EOF, enforces
+/// `config.max_body` (`SecureBodyError::BodyTooLarge`), and completes cleanly
+/// on [`Self::finish_eof`].
+#[derive(Clone, Debug)]
+pub struct SecureCloseDelimitedDecoder {
+    inner: CloseDelimitedDecoder,
+}
+impl SecureCloseDelimitedDecoder {
+    #[inline(always)]
+    pub const fn new(config: SecureBodyConfig) -> Self {
+        SecureCloseDelimitedDecoder {
+            inner: CloseDelimitedDecoder::new(config.to_body_config()),
+        }
+    }
+    #[inline(always)]
+    pub const fn total_decoded(&self) -> u64 { self.inner.total_decoded() }
+    #[inline(always)]
+    pub const fn is_done(&self) -> bool { self.inner.is_done() }
+    /// Marks transport EOF so the close-delimited body completes cleanly.
+    #[inline(always)]
+    pub fn finish_eof(&mut self) -> Result<(), SecureBodyError> {
+        self.inner.finish_eof().map_err(SecureBodyError::from)
+    }
+    /// Explicit-advance pull decoding step.
     #[inline(always)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, SecureBodyError> {
         self.inner.step(buf).map_err(SecureBodyError::from)
@@ -541,15 +751,15 @@ impl SecureClDecoder {
 /// trailer lines are never re-scanned.
 #[derive(Clone, Debug)]
 pub struct SecureChunkedDecoder {
-    config: SecureBodyConfig,
     core: ChunkedPullCore,
+    strict_no_underscores: bool,
 }
 impl SecureChunkedDecoder {
     #[inline(always)]
     pub fn new(config: SecureBodyConfig) -> Self {
         SecureChunkedDecoder {
-            config,
             core: ChunkedPullCore::new(config.to_body_config()),
+            strict_no_underscores: config.strict_no_underscores,
         }
     }
     #[inline(always)]
@@ -558,6 +768,13 @@ impl SecureChunkedDecoder {
     pub fn total_read(&self) -> u64 { self.core.read }
     #[inline(always)]
     pub fn is_done(&self) -> bool { self.core.is_done() }
+    /// Validates transport EOF: returns `Ok(())` only when the chunked body
+    /// (including its terminating blank line) has been completely decoded, or
+    /// `Err(SecureBodyError::Incomplete)` on premature EOF.
+    #[inline(always)]
+    pub fn finish_eof(&self) -> Result<(), SecureBodyError> {
+        if self.is_done() { Ok(()) } else { Err(SecureBodyError::Incomplete) }
+    }
     #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn last_advance(&self) -> usize { self.core.advance }
@@ -577,7 +794,15 @@ impl SecureChunkedDecoder {
 
     #[cold]
     #[inline(never)]
-    fn decode_trailers_slow<'a>(config: &SecureBodyConfig, core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<&'a [u8], SecureBodyError> {
+    fn decode_trailers_slow<'a>(strict_no_underscores: bool, core: &mut ChunkedPullCore, buf: &'a [u8], tstart: usize) -> Result<&'a [u8], SecureBodyError> {
+        let config = SecureBodyConfig {
+            max_body: core.config.max_body,
+            max_extension: core.config.max_extension,
+            strict_crlf: core.config.strict_crlf,
+            strict_no_underscores,
+            max_trailers: core.config.max_trailers,
+            max_trailer_line: core.config.max_trailer_line,
+        };
         let mut p = tstart.saturating_add(core.trailer_cursor);
         let mut count = core.trailer_count;
         loop {
@@ -598,7 +823,7 @@ impl SecureChunkedDecoder {
                     Err(CrlfError::Invalid) => Err(SecureBodyError::MalformedTrailer),
                 };
             }
-            match scan_and_validate_trailer_line(&buf[p..], count + 1, config) {
+            match scan_and_validate_trailer_line(&buf[p..], count + 1, &config) {
                 Ok(consumed) => {
                     count += 1;
                     p += consumed;
@@ -619,7 +844,7 @@ impl SecureChunkedDecoder {
         match self.core.next_outcome(buf).map_err(SecureBodyError::from)? {
             PullOutcome::Data(data) => Ok(Frame::Data(data)),
             PullOutcome::EndEmpty => Ok(Frame::End { trailers: &[] }),
-            PullOutcome::Trailers(tstart) => Ok(Frame::End { trailers: Self::decode_trailers_slow(&self.config, &mut self.core, buf, tstart)? }),
+            PullOutcome::Trailers(tstart) => Ok(Frame::End { trailers: Self::decode_trailers_slow(self.strict_no_underscores, &mut self.core, buf, tstart)? }),
         }
     }
     /// Explicit-advance pull decoding step. Returns `Step::Data`, `Step::End`,
@@ -631,7 +856,7 @@ impl SecureChunkedDecoder {
         match self.core.next_outcome(buf) {
             Ok(PullOutcome::Data(data)) => Ok(Step::Data { data, consumed: self.core.advance }),
             Ok(PullOutcome::EndEmpty) => Ok(Step::End { trailers: &[], consumed: self.core.advance }),
-            Ok(PullOutcome::Trailers(tstart)) => match Self::decode_trailers_slow(&self.config, &mut self.core, buf, tstart) {
+            Ok(PullOutcome::Trailers(tstart)) => match Self::decode_trailers_slow(self.strict_no_underscores, &mut self.core, buf, tstart) {
                 Ok(trailers) => Ok(Step::End { trailers, consumed: self.core.advance }),
                 Err(SecureBodyError::Incomplete) => Ok(Step::Incomplete { consumed: self.core.advance }),
                 Err(e) => Err(e),
@@ -639,6 +864,117 @@ impl SecureChunkedDecoder {
             Err(BodyError::Incomplete) => Ok(Step::Incomplete { consumed: self.core.advance }),
             Err(e) => Err(SecureBodyError::from(e)),
         }
+    }
+}
+
+/// Stateful, zero-allocation, `#![forbid(unsafe_code)]` in-place secure
+/// chunked decoder.
+///
+/// Compacts decoded chunk payloads to the front of the caller's `&mut [u8]`
+/// buffer via safe [`slice::copy_within`] while enforcing all
+/// [`SecureBodyConfig`] limits and trailer security rules (framing headers,
+/// underscore policy, `tchar` names, obs-fold rejection, control-free values,
+/// and overhead guard). Raw trailers (`&buf[trailers_start..trailers_end]`)
+/// and pipelined trailing bytes (`&buf[consumed..]`) remain intact.
+#[derive(Clone, Debug)]
+pub struct SecureInPlaceChunkedDecoder {
+    core: ChunkedPullCore,
+    strict_no_underscores: bool,
+}
+impl SecureInPlaceChunkedDecoder {
+    #[inline(always)]
+    pub fn new(config: SecureBodyConfig) -> Self {
+        SecureInPlaceChunkedDecoder {
+            core: ChunkedPullCore::new(config.to_body_config()),
+            strict_no_underscores: config.strict_no_underscores,
+        }
+    }
+    #[inline(always)]
+    pub fn total_decoded(&self) -> u64 { self.core.total }
+    #[inline(always)]
+    pub fn total_read(&self) -> u64 { self.core.read }
+    #[inline(always)]
+    pub fn is_done(&self) -> bool { self.core.is_done() }
+    /// Validates transport EOF: returns `Ok(())` only when decoding is
+    /// complete, or `Err(SecureBodyError::Incomplete)` on premature EOF.
+    #[inline(always)]
+    pub fn finish_eof(&self) -> Result<(), SecureBodyError> {
+        if self.is_done() { Ok(()) } else { Err(SecureBodyError::Incomplete) }
+    }
+    /// Advances decoding across `buf`, compacting all available chunk payloads
+    /// into `&buf[..written]` and returning exact `written` and `consumed`
+    /// counts.
+    #[inline]
+    pub fn step(&mut self, buf: &mut [u8]) -> Result<InPlaceStep, SecureBodyError> {
+        let mut read = 0usize;
+        let mut written = 0usize;
+        loop {
+            match self.core.next_in_place_outcome(&buf[read..]) {
+                Ok(InPlaceOutcome::Data { data_start, data_len }) => {
+                    let src_start = read + data_start;
+                    if src_start != written {
+                        buf.copy_within(src_start..src_start + data_len, written);
+                    }
+                    written += data_len;
+                    read += self.core.advance;
+                }
+                Ok(InPlaceOutcome::EndEmpty { trailer_pos }) => {
+                    let tpos = read + trailer_pos;
+                    read += self.core.advance;
+                    return Ok(InPlaceStep::End {
+                        written,
+                        consumed: read,
+                        trailers_start: tpos,
+                        trailers_end: tpos,
+                    });
+                }
+                Ok(InPlaceOutcome::Trailers(tstart)) => {
+                    match SecureChunkedDecoder::decode_trailers_slow(self.strict_no_underscores, &mut self.core, &buf[read..], tstart) {
+                        Ok(trailers) => {
+                            let trailers_start = read + tstart;
+                            let trailers_end = trailers_start + trailers.len();
+                            read += self.core.advance;
+                            return Ok(InPlaceStep::End {
+                                written,
+                                consumed: read,
+                                trailers_start,
+                                trailers_end,
+                            });
+                        }
+                        Err(SecureBodyError::Incomplete) => {
+                            read += self.core.advance;
+                            return Ok(InPlaceStep::Incomplete { written, consumed: read });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(BodyError::Incomplete) => {
+                    read += self.core.advance;
+                    return Ok(InPlaceStep::Incomplete { written, consumed: read });
+                }
+                Err(e) => return Err(SecureBodyError::from(e)),
+            }
+        }
+    }
+}
+
+/// One-shot in-place secure chunked decoder for a buffered `&mut [u8]` slice.
+///
+/// Compacts chunk payloads into `&buf[..decoded_len]` via safe
+/// [`slice::copy_within`], validates framing and trailers against `config`,
+/// and keeps both the raw trailer block (`&buf[trailers_start..trailers_end]`)
+/// and any pipelined bytes (`&buf[consumed..]`) intact.
+#[inline]
+pub fn decode_secure_chunked_in_place(buf: &mut [u8], config: &SecureBodyConfig) -> Result<InPlaceDecoded, SecureBodyError> {
+    let mut decoder = SecureInPlaceChunkedDecoder::new(*config);
+    match decoder.step(buf)? {
+        InPlaceStep::End { written, consumed, trailers_start, trailers_end } => Ok(InPlaceDecoded {
+            decoded_len: written,
+            consumed,
+            trailers_start,
+            trailers_end,
+        }),
+        InPlaceStep::Incomplete { .. } => Err(SecureBodyError::Incomplete),
     }
 }
 #[cfg(test)]
@@ -1485,5 +1821,277 @@ mod tests {
         part1.extend_from_slice(b"\r\nA");
         assert_eq!(sd_ov.step(&part1).unwrap(), Step::Data { data: b"A", consumed: 430 });
         assert_eq!(sd_ov.step(b"B\r\n").unwrap_err(), SecureBodyError::OverheadTooLarge);
+    }
+
+    #[test]
+    fn secure_chunked_decoder_size_bound() {
+        assert!(
+            core::mem::size_of::<SecureChunkedDecoder>() <= 104,
+            "SecureChunkedDecoder size {} exceeds 104 bytes",
+            core::mem::size_of::<SecureChunkedDecoder>()
+        );
+        assert!(
+            core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104,
+            "SecureInPlaceChunkedDecoder size {} exceeds 104 bytes",
+            core::mem::size_of::<SecureInPlaceChunkedDecoder>()
+        );
+    }
+
+    #[test]
+    fn scalar_driver_regression_sub_and_over_100k_and_nonstrict() {
+        let c = cfg();
+        // Sub-100 KiB buffer (CHECK_OVERHEAD = false).
+        let mut out = Vec::new();
+        let n = decode_secure_chunked_with(b"5\r\nhello\r\n0\r\n\r\n", &c, |s| out.extend_from_slice(s)).unwrap();
+        assert_eq!(out, b"hello");
+        assert_eq!(n, 15);
+
+        // >= 100 KiB legitimate buffer (CHECK_OVERHEAD = true).
+        let mut big = Vec::new();
+        big.extend_from_slice(b"20000\r\n");
+        big.extend(core::iter::repeat_n(b'z', 0x20000));
+        big.extend_from_slice(b"\r\n0\r\nX-Check: ok\r\n\r\n");
+        let mut big_len = 0usize;
+        let big_n = decode_secure_chunked_with(&big, &c, |s| big_len += s.len()).unwrap();
+        assert_eq!(big_len, 0x20000);
+        assert_eq!(big_n, big.len());
+
+        // >= 100 KiB abusive buffer triggers OverheadTooLarge.
+        assert_eq!(decode_secure_chunked_with(&abusive_chunks(150), &c, |_| {}).unwrap_err(), SecureBodyError::OverheadTooLarge);
+
+        // strict_crlf = false accepts bare LF on size line and chunk terminator.
+        let nonstrict = SecureBodyConfig::new().with_strict_crlf(false);
+        let mut lf_out = Vec::new();
+        assert_eq!(decode_secure_chunked_with(b"5\nhello\n0\n\n", &nonstrict, |s| lf_out.extend_from_slice(s)).unwrap(), 11);
+        assert_eq!(lf_out, b"hello");
+
+        // max_extension enforcement.
+        let ext_cfg = SecureBodyConfig::new().with_max_extension(3);
+        assert!(decode_secure_chunked_with(b"1;abc\r\nx\r\n0\r\n\r\n", &ext_cfg, |_| {}).is_ok());
+        assert_eq!(decode_secure_chunked_with(b"1;abcd\r\nx\r\n0\r\n\r\n", &ext_cfg, |_| {}).unwrap_err(), SecureBodyError::MalformedChunkExtension);
+    }
+
+    #[test]
+    fn decode_secure_chunked_with_trailers_and_secure_trailer_iter() {
+        let strict = cfg();
+        let lenient = SecureBodyConfig::new().with_strict_no_underscores(false);
+
+        // 1. No trailers.
+        let mut out = Vec::new();
+        let res = decode_secure_chunked_with_trailers(b"5\r\nhello\r\n0\r\n\r\nNEXT", &strict, |s| out.extend_from_slice(s)).unwrap();
+        assert_eq!(out, b"hello");
+        assert_eq!(res.consumed, 15);
+        assert!(res.trailers.is_empty());
+        assert!(SecureTrailerIter::new(res.trailers, strict).next().is_none());
+
+        // 2. Multiple trailers with OWS SP/HTAB trimming, long name (24B), and long value (>32B for 16B scan).
+        let long_val = b"sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let mut wire = b"5\r\nhello\r\n0\r\ngrpc-status:\t 0 \t\r\nX-Content-Digest-Sha256:   ".to_vec();
+        wire.extend_from_slice(long_val);
+        wire.extend_from_slice(b"  \t\r\n\r\nPIPE");
+        let mut slices: Vec<&[u8]> = Vec::new();
+        let res = decode_secure_chunked_with_trailers(&wire, &strict, |s| slices.push(s)).unwrap();
+        assert_eq!(slices, vec![b"hello".as_slice()]);
+        assert_eq!(res.consumed, wire.len() - 4);
+        let parsed: Vec<Trailer<'_>> = SecureTrailerIter::new(res.trailers, strict).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                Trailer { name: b"grpc-status", value: b"0" },
+                Trailer { name: b"X-Content-Digest-Sha256", value: long_val },
+            ]
+        );
+
+        // 3. Pull decoder parity.
+        let (body, consumed, pull_trailers) = drive_secure_chunked(&wire, strict, 7).unwrap();
+        assert_eq!(body, b"hello");
+        assert_eq!(consumed, res.consumed);
+        assert_eq!(pull_trailers, res.trailers);
+        let pull_parsed: Vec<Trailer<'_>> = SecureTrailerIter::new(&pull_trailers, strict).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(pull_parsed, parsed);
+
+        // 4. Control byte at every offset 0..=40 in long value rejected by both validate_trailers and SecureTrailerIter.
+        for bad_pos in 0..=40usize {
+            let mut raw = b"X-Long-Val: ".to_vec();
+            let mut val = vec![b'a'; 41];
+            val[bad_pos] = 0x01;
+            raw.extend_from_slice(&val);
+            raw.extend_from_slice(b"\r\n");
+            assert_eq!(validate_trailers(&raw, &strict).unwrap_err(), SecureBodyError::TrailerMalformedValue, "bad_pos={bad_pos}");
+            assert_eq!(SecureTrailerIter::new(&raw, strict).next().unwrap().unwrap_err(), SecureBodyError::TrailerMalformedValue, "bad_pos={bad_pos}");
+        }
+
+        // 5. Security policy parity with validate_trailers + fused iterator after error.
+        let bad_cases: &[(&[u8], SecureBodyConfig, SecureBodyError)] = &[
+            (b"Content-Length: 5\r\n", strict, SecureBodyError::TrailerFramingHeader),
+            (b"Transfer-Encoding: chunked\r\n", strict, SecureBodyError::TrailerFramingHeader),
+            (b"Host: evil.com\r\n", strict, SecureBodyError::TrailerFramingHeader),
+            (b"Content_Length: 5\r\n", lenient, SecureBodyError::TrailerFramingHeader),
+            (b"X_Custom: 1\r\n", strict, SecureBodyError::TrailerUnderscore),
+            (b"Bad;Name: 1\r\n", strict, SecureBodyError::TrailerMalformedName),
+            (b" X-Fold: 1\r\n", strict, SecureBodyError::TrailerMalformedName),
+            (b"X-T: a\x7fb\r\n", strict, SecureBodyError::TrailerMalformedValue),
+            (b"nocolon\r\n", strict, SecureBodyError::MalformedTrailer),
+            (b"X-T: truncated", strict, SecureBodyError::MalformedTrailer),
+            (b"X-A: 1\r\nX-B: 2\r\n", SecureBodyConfig::new().with_max_trailers(1), SecureBodyError::MalformedTrailer),
+            (b"X-A: 123456789\r\n", SecureBodyConfig::new().with_max_trailer_line(8), SecureBodyError::MalformedTrailer),
+        ];
+        for &(raw, conf, expected_err) in bad_cases {
+            assert_eq!(validate_trailers(raw, &conf).unwrap_err(), expected_err, "validate_trailers mismatch for {:?}", raw);
+            let mut it = SecureTrailerIter::new(raw, conf);
+            let mut got_err = None;
+            for item in it.by_ref() {
+                if let Err(e) = item {
+                    got_err = Some(e);
+                    break;
+                }
+            }
+            assert_eq!(got_err, Some(expected_err), "SecureTrailerIter mismatch for {:?}", raw);
+            assert!(it.next().is_none(), "SecureTrailerIter must be fused after error for {:?}", raw);
+        }
+        // Lenient underscore allowed.
+        assert_eq!(
+            SecureTrailerIter::new(b"X_Custom:  ok \r\n", lenient).collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![Trailer { name: b"X_Custom", value: b"ok" }]
+        );
+    }
+
+    #[test]
+    fn secure_in_place_chunked_decoder_one_shot_streaming_and_parity() {
+        let strict = cfg();
+        let wire = b"5;ext=1\r\nhello\r\n3\r\nbye\r\n0\r\nX-Sig:  sha256=ok \r\n\r\nNEXT";
+        let mut buf = wire.to_vec();
+        let dec = decode_secure_chunked_in_place(&mut buf, &strict).unwrap();
+        assert_eq!(dec.body(&buf), b"hellobye");
+        assert_eq!(dec.trailers(&buf), b"X-Sig:  sha256=ok \r\n");
+        assert_eq!(dec.remaining(&buf), b"NEXT");
+        assert_eq!(dec.consumed, wire.len() - 4);
+        let parsed: Vec<Trailer<'_>> = SecureTrailerIter::new(dec.trailers(&buf), strict).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(parsed, vec![Trailer { name: b"X-Sig", value: b"sha256=ok" }]);
+
+        // Streaming byte-by-byte and 5-byte splits.
+        for read_size in [1usize, 5, 16, wire.len()] {
+            let mut d = SecureInPlaceChunkedDecoder::new(strict);
+            let mut work = Vec::new();
+            let mut body = Vec::new();
+            let mut src_pos = 0usize;
+            let mut total_consumed = 0usize;
+            let trailers = loop {
+                if src_pos < wire.len() {
+                    let next = (src_pos + read_size).min(wire.len());
+                    work.extend_from_slice(&wire[src_pos..next]);
+                    src_pos = next;
+                }
+                match d.step(&mut work).unwrap() {
+                    InPlaceStep::Incomplete { written, consumed } => {
+                        assert!(written <= consumed);
+                        body.extend_from_slice(&work[..written]);
+                        work.drain(..consumed);
+                        total_consumed += consumed;
+                    }
+                    InPlaceStep::End { written, consumed, trailers_start, trailers_end } => {
+                        assert!(written <= trailers_start && trailers_start <= trailers_end && trailers_end <= consumed);
+                        body.extend_from_slice(&work[..written]);
+                        let t = work[trailers_start..trailers_end].to_vec();
+                        total_consumed += consumed;
+                        assert!(d.is_done());
+                        assert_eq!(d.finish_eof(), Ok(()));
+                        break t;
+                    }
+                }
+            };
+            assert_eq!(body, b"hellobye", "read_size={read_size}");
+            assert_eq!(trailers, b"X-Sig:  sha256=ok \r\n", "read_size={read_size}");
+            assert_eq!(total_consumed, wire.len() - 4, "read_size={read_size}");
+        }
+
+        // Security error parity with SecureChunkedDecoder.
+        let invalid_cases: &[&[u8]] = &[
+            b"",
+            b"zz\r\n",
+            b"12345678901234567\r\n",
+            b"5;ext\x01bad\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n",
+            b"5\r\nhelloXX",
+            b"0\r\nContent-Length: 5\r\n\r\n",
+            b"0\r\nContent_Length: 5\r\n\r\n",
+            b"0\r\nX_Under: 1\r\n\r\n",
+            b"0\r\nBad;Name: 1\r\n\r\n",
+            b"0\r\nX-T: a\x01b\r\n\r\n",
+        ];
+        for &inp in invalid_cases {
+            let pull_err = drive_secure_chunked(inp, strict, usize::MAX).unwrap_err();
+            let mut copy = inp.to_vec();
+            let ip_err = decode_secure_chunked_in_place(&mut copy, &strict).unwrap_err();
+            assert_eq!(ip_err, pull_err, "error mismatch for {:?}", inp);
+        }
+        let mut abusive = abusive_chunks(150);
+        assert_eq!(decode_secure_chunked_in_place(&mut abusive, &strict).unwrap_err(), SecureBodyError::OverheadTooLarge);
+    }
+
+    #[test]
+    fn secure_response_framing_for_method_close_delimited_and_finish_eof() {
+        let mk = |code: u16, content_length: Option<u64>, is_chunked: bool| SecureResponseOutcome {
+            consumed: 0,
+            code,
+            reason: Span { off: 0, len: 0 },
+            version: 1,
+            header_count: 0,
+            content_length,
+            is_chunked,
+            upgrade: None,
+            h2c_upgrade: false,
+        };
+
+        // HEAD always NoBody even with CL or TE.
+        assert_eq!(framing_from_secure_response_for_method(Some(100), false, 200, RequestMethod::Head), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_for_method(None, true, 200, RequestMethod::Head), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(200, Some(100), true), RequestMethod::Head), Ok(SecureFraming::NoBody));
+
+        // CONNECT 2xx is NoBody; non-2xx CONNECT uses normal framing.
+        assert_eq!(framing_from_secure_response_for_method(Some(10), false, 200, RequestMethod::Connect), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_for_method(None, true, 204, RequestMethod::Connect), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(299, Some(5), false), RequestMethod::Connect), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(407, Some(15), false), RequestMethod::Connect), Ok(SecureFraming::ContentLength(15)));
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(502, None, true), RequestMethod::Connect), Ok(SecureFraming::Chunked));
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(502, None, false), RequestMethod::Connect), Ok(SecureFraming::CloseDelimited));
+
+        // Other method: 1xx/204/304 -> NoBody, else TE/CL/CloseDelimited/FramingConflict.
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(101, Some(5), false), RequestMethod::Other), Ok(SecureFraming::NoBody));
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(200, Some(5), true), RequestMethod::Other), Err(SecureBodyError::FramingConflict));
+        assert_eq!(framing_from_secure_response_outcome_for_method(&mk(200, None, false), RequestMethod::Other), Ok(SecureFraming::CloseDelimited));
+
+        // SecureCloseDelimitedDecoder.
+        let mut scd = SecureCloseDelimitedDecoder::new(SecureBodyConfig::new().with_max_body(6));
+        assert!(!scd.is_done());
+        assert_eq!(scd.step(b"").unwrap(), Step::Incomplete { consumed: 0 });
+        assert_eq!(scd.step(b"abcd").unwrap(), Step::Data { data: b"abcd", consumed: 4 });
+        assert_eq!(scd.total_decoded(), 4);
+        assert_eq!(scd.step(b"efg").unwrap_err(), SecureBodyError::BodyTooLarge);
+        assert_eq!(scd.step(b"ef").unwrap(), Step::Data { data: b"ef", consumed: 2 });
+        assert_eq!(scd.finish_eof(), Ok(()));
+        assert!(scd.is_done());
+        assert_eq!(scd.step(b"").unwrap(), Step::End { trailers: &[], consumed: 0 });
+
+        // finish_eof on SecureClDecoder, SecureChunkedDecoder, SecureInPlaceChunkedDecoder.
+        let mut scl = SecureClDecoder::new(4, cfg()).unwrap();
+        assert_eq!(scl.finish_eof(), Err(SecureBodyError::Incomplete));
+        assert_eq!(scl.step(b"abcd").unwrap(), Step::Data { data: b"abcd", consumed: 4 });
+        assert_eq!(scl.finish_eof(), Ok(()));
+
+        let mut sch = SecureChunkedDecoder::new(cfg());
+        assert_eq!(sch.finish_eof(), Err(SecureBodyError::Incomplete));
+        assert_eq!(sch.step(b"4\r\nabcd\r\n").unwrap(), Step::Data { data: b"abcd", consumed: 9 });
+        assert_eq!(sch.finish_eof(), Err(SecureBodyError::Incomplete));
+        assert_eq!(sch.step(b"0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 5 });
+        assert_eq!(sch.finish_eof(), Ok(()));
+
+        let mut sip = SecureInPlaceChunkedDecoder::new(cfg());
+        assert_eq!(sip.finish_eof(), Err(SecureBodyError::Incomplete));
+        let mut b1 = b"4\r\nabcd\r\n".to_vec();
+        assert_eq!(sip.step(&mut b1).unwrap(), InPlaceStep::Incomplete { written: 4, consumed: 9 });
+        assert_eq!(sip.finish_eof(), Err(SecureBodyError::Incomplete));
+        let mut b2 = b"0\r\n\r\n".to_vec();
+        assert_eq!(sip.step(&mut b2).unwrap(), InPlaceStep::End { written: 0, consumed: 5, trailers_start: 3, trailers_end: 3 });
+        assert_eq!(sip.finish_eof(), Ok(()));
     }
 }
