@@ -1,9 +1,16 @@
-//! SWAR fallback: plain integer blocks, no intrinsics, no
-//! feature detection. Reference for every SIMD tier: SIMD
-//! and SWAR must agree on every verdict.
-#![allow(missing_docs)]
-use crate::span::{Span, Header, Error, ParseCursor};
+//! SWAR fallback and aarch64 NEON tier: plain integer blocks (no intrinsics,
+//! no feature detection) plus NEON 16-byte block-skipping over the shared SWAR
+//! exact-position scanners. Reference for every SIMD tier: SIMD and SWAR must
+//! agree on every verdict.
+
+use crate::span::{Error, Header, ParseCursor, Span};
 use marbhttp_header_secure::FramingState;
+#[cfg(target_arch = "aarch64")]
+use {
+    crate::simd::MAX_TOTAL,
+    crate::span::{RequestN, ResponseN},
+    core::arch::aarch64::*,
+};
 
 // The production fallback when SIMD is disabled or absent,
 // on every target. from_le_bytes is used deliberately: on
@@ -12,13 +19,11 @@ use marbhttp_header_secure::FramingState;
 // byte index.
 pub(crate) enum SwarNameScan { Colon(usize), Invalid, Eof }
 
-// Truncated-name verdict for the mask tiers: their name
-// scans are range-based (separators and high bytes pass
-// them), so a colon-less partial name is only Incomplete
-// when every byte seen so far is tchar; without this check
-// a truncated name like "X(" would report Incomplete there
-// while the token scan reports Invalid. Cold path only: it
-// runs when input ends mid-name.
+// Truncated-name / skipped-prefix tchar check for NEON (`neon_scan_name`):
+// NEON's 16-byte range check skips separators and high bytes, so any
+// skipped prefix must be verified against `TOKEN_MAP` before returning
+// `SwarNameScan::Eof` or advancing to the colon.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn partial_name_is_tchar(buf: &[u8], nstart: usize) -> bool {
     buf[nstart..].iter().all(|&b| crate::TOKEN_MAP[b as usize])
@@ -140,51 +145,41 @@ pub(crate) fn swar_value_scan(buf: &[u8], mut pos: usize) -> SwarValueScan {
     SwarValueScan::Eof
 }
 
-// NEON wrappers: translate the SWAR exact-position scans to the
-// parser's Result type, so NEON's decision is the SWAR decision.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn neon_exact_name(buf: &[u8], pos: usize) -> Result<usize, Error> {
-    match swar_name_scan(buf, pos) {
-        SwarNameScan::Colon(c) => Ok(c),
-        SwarNameScan::Invalid => Err(Error::Invalid),
-        SwarNameScan::Eof => Err(Error::Incomplete),
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn neon_exact_value(buf: &[u8], pos: usize) -> Result<(usize, bool), Error> {
-    match swar_value_scan(buf, pos) {
-        SwarValueScan::Eol(e, c) => Ok((e, c)),
-        SwarValueScan::Invalid => Err(Error::Invalid),
-        SwarValueScan::Eof => Err(Error::Incomplete),
-    }
-}
-
-/// Strategy for scanning a header value until CR/LF, invalid byte, or EOF.
-pub(crate) trait ValueScanner {
+/// Strategy for scanning a header name and value so SWAR, SSE4.2, and NEON
+/// share unified parsing loops with zero abstraction overhead.
+pub(crate) trait HeaderScanner {
     /// # Safety
     /// Caller must ensure any target features required by this scanner are enabled.
-    unsafe fn scan(buf: &[u8], vstart: usize) -> SwarValueScan;
+    unsafe fn scan_name(buf: &[u8], nstart: usize) -> SwarNameScan;
+
+    /// # Safety
+    /// Caller must ensure any target features required by this scanner are enabled.
+    unsafe fn scan_value(buf: &[u8], vstart: usize) -> SwarValueScan;
 }
 
-pub(crate) struct SwarValueScanner;
+pub(crate) struct SwarHeaderScanner;
 
-impl ValueScanner for SwarValueScanner {
+impl HeaderScanner for SwarHeaderScanner {
     #[inline(always)]
-    unsafe fn scan(buf: &[u8], vstart: usize) -> SwarValueScan {
+    unsafe fn scan_name(buf: &[u8], nstart: usize) -> SwarNameScan {
+        swar_name_scan(buf, nstart)
+    }
+
+    #[inline(always)]
+    unsafe fn scan_value(buf: &[u8], vstart: usize) -> SwarValueScan {
         swar_value_scan(buf, vstart)
     }
 }
 
 /// Shared non-resumable header parsing loop parameterized by `FUSED` and the
-/// value scanner `S` so SWAR and SSE4.2 share one source of truth with zero
-/// abstraction overhead.
+/// `HeaderScanner` `S` so SWAR, SSE4.2, and NEON share one source of truth
+/// with zero abstraction overhead.
 ///
 /// # Safety
 /// - `hptr` must be valid for up to `hcap` writes of `Header`.
-/// - Any target features required by `S::scan` must be enabled in the caller.
+/// - Any target features required by `S` must be enabled in the caller.
 #[inline(always)]
-pub(crate) unsafe fn parse_headers_into_with<const FUSED: bool, S: ValueScanner>(
+pub(crate) unsafe fn parse_headers_into_with<const FUSED: bool, S: HeaderScanner>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,
@@ -206,7 +201,7 @@ pub(crate) unsafe fn parse_headers_into_with<const FUSED: bool, S: ValueScanner>
         if buf[pos] <= 32 { return Err(Error::Invalid); }
         if count >= hcap { return Err(Error::TooManyHeaders); }
         let nstart = pos;
-        let colon_pos = match swar_name_scan(buf, pos) {
+        let colon_pos = match unsafe { S::scan_name(buf, pos) } {
             SwarNameScan::Colon(c) => c,
             SwarNameScan::Invalid => return Err(Error::Invalid),
             SwarNameScan::Eof => return Err(Error::Incomplete),
@@ -216,7 +211,7 @@ pub(crate) unsafe fn parse_headers_into_with<const FUSED: bool, S: ValueScanner>
         let mut vstart = colon_pos + 1;
         while vstart < total && (buf[vstart] == b' ' || buf[vstart] == b'\t') { vstart += 1; }
         if vstart >= total { return Err(Error::Incomplete); }
-        let (eol_pos, is_cr) = match unsafe { S::scan(buf, vstart) } {
+        let (eol_pos, is_cr) = match unsafe { S::scan_value(buf, vstart) } {
             SwarValueScan::Eol(e, c) => (e, c),
             SwarValueScan::Invalid => return Err(Error::Invalid),
             SwarValueScan::Eof => return Err(Error::Incomplete),
@@ -265,9 +260,9 @@ pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
     hcap: usize,
     accum: Option<&mut FramingState>,
 ) -> Result<(usize, usize), Error> {
-    // SAFETY: callers supply a valid `hptr` with capacity `hcap`; `SwarValueScanner`
+    // SAFETY: callers supply a valid `hptr` with capacity `hcap`; `SwarHeaderScanner`
     // requires no target features.
-    unsafe { parse_headers_into_with::<FUSED, SwarValueScanner>(buf, pos, version_val, hptr, hcap, accum) }
+    unsafe { parse_headers_into_with::<FUSED, SwarHeaderScanner>(buf, pos, version_val, hptr, hcap, accum) }
 }
 
 /// Shared resumable SWAR header loop used by `parse_request_resume`,
@@ -377,4 +372,135 @@ pub(crate) fn swar_parse_headers_resume(
         count += 1;
     }
     Ok((pos, count))
+}
+
+// ---------------------------------------------------------------------------
+// NEON tier (aarch64 only): 16-byte block-skipping over the SWAR scanners
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "aarch64")]
+define_tier_entry! {
+    @request
+    cfg: cfg(target_arch = "aarch64"),
+    target_feature: target_feature(enable = "neon"),
+    entry: parse_request_neon,
+    fused: parse_request_neon_fused,
+    accum: parse_request_neon_accum,
+    check_total: |total, out| {
+        if total > MAX_TOTAL {
+            crate::span::reset_request(out);
+            return Err(Error::Invalid);
+        }
+    },
+    line: |buf| crate::span::parse_request_line(buf, 0),
+    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+        if total < 64 {
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+        } else {
+            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+define_tier_entry! {
+    @response
+    cfg: cfg(target_arch = "aarch64"),
+    target_feature: target_feature(enable = "neon"),
+    entry: parse_response_neon,
+    fused: parse_response_neon_fused,
+    accum: parse_response_neon_accum,
+    check_total: |total, out| {
+        if total > MAX_TOTAL {
+            crate::span::reset_response(out);
+            return Err(Error::Invalid);
+        }
+    },
+    line: |buf| crate::span::parse_response_line(buf, 0),
+    headers: |buf, total, pos, version_val, hptr, hcap, accum| {
+        if total < 64 {
+            swar_parse_headers_into_const::<FUSED>(buf, pos, version_val, hptr, hcap, accum)
+        } else {
+            unsafe { neon_parse_headers_into::<FUSED>(buf, pos, version_val, hptr, hcap, accum) }
+        }
+    }
+}
+
+/// NEON 16-byte header-name scanner with RFC 9110 tchar validation.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+pub(crate) unsafe fn neon_scan_name(buf: &[u8], nstart: usize) -> SwarNameScan {
+    let total = buf.len();
+    let mut sp = nstart;
+    while sp + 16 <= total {
+        // SAFETY: sp + 16 <= total.
+        let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
+        let cm = vceqq_u8(dat, vdupq_n_u8(b':'));
+        let lt = vcleq_u8(dat, vdupq_n_u8(32));
+        let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+        let bm = vorrq_u8(lt, eq127);
+        if vmaxvq_u8(vorrq_u8(cm, bm)) != 0 {
+            break;
+        }
+        sp += 16;
+    }
+    if sp > nstart && !partial_name_is_tchar(&buf[..sp], nstart) {
+        return SwarNameScan::Invalid;
+    }
+    swar_name_scan(buf, sp)
+}
+
+/// NEON 16-byte header-value scanner.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+pub(crate) unsafe fn neon_scan_value(buf: &[u8], vstart: usize) -> SwarValueScan {
+    let total = buf.len();
+    let mut sp = vstart;
+    while sp + 16 <= total {
+        // SAFETY: sp + 16 <= total.
+        let dat = unsafe { vld1q_u8(buf.as_ptr().add(sp)) };
+        let lt = vcltq_u8(dat, vdupq_n_u8(32));
+        let tab = vceqq_u8(dat, vdupq_n_u8(9));
+        let eq127 = vceqq_u8(dat, vdupq_n_u8(127));
+        let bm = vorrq_u8(vandq_u8(lt, vmvnq_u8(tab)), eq127);
+        if vmaxvq_u8(bm) != 0 {
+            break;
+        }
+        sp += 16;
+    }
+    swar_value_scan(buf, sp)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct NeonHeaderScanner;
+
+#[cfg(target_arch = "aarch64")]
+impl HeaderScanner for NeonHeaderScanner {
+    #[inline(always)]
+    unsafe fn scan_name(buf: &[u8], nstart: usize) -> SwarNameScan {
+        // SAFETY: only called from `#[target_feature(enable = "neon")]` functions.
+        unsafe { neon_scan_name(buf, nstart) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_value(buf: &[u8], vstart: usize) -> SwarValueScan {
+        // SAFETY: only called from `#[target_feature(enable = "neon")]` functions.
+        unsafe { neon_scan_value(buf, vstart) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn neon_parse_headers_into<const FUSED: bool>(
+    buf: &[u8],
+    pos: usize,
+    version_val: u8,
+    hptr: *mut Header,
+    hcap: usize,
+    accum: Option<&mut FramingState>,
+) -> Result<(usize, usize), Error> {
+    // SAFETY: `hptr`/`hcap` contract is upheld by the caller, and `neon` is enabled here.
+    unsafe { parse_headers_into_with::<FUSED, NeonHeaderScanner>(buf, pos, version_val, hptr, hcap, accum) }
 }
