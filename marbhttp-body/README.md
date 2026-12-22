@@ -1,0 +1,89 @@
+# marbhttp-body
+
+Body decoder for marbhttp-header ONLY. Zero runtime dependencies
+beyond `marbhttp-header` and `marbhttp-header-secure`, MSRV 1.89, `no_std`
+when the `std` feature is off (the API is allocation-free;
+the only `Vec` in the crate is inside tests).
+
+## Why marbhttp-only
+
+Tight coupling is the point: this crate takes `Request`
+spans (or framing decided from them) plus the original buffer
+and NEVER re-parses headers, never re-searches for CL/TE/Host,
+never copies body bytes unless the caller asks. A
+parser-agnostic design would pay a header re-scan or a copy on
+every body; the measured coupling gain is reported in the
+workspace bench notes (CL slice is O(1) span math; chunked
+decode touches only framing bytes plus the data slices it
+yields).
+
+## API
+
+- `framing_from_request(buf, req)`: scan parsed spans once.
+  Duplicate CL, CL+TE, duplicate TE, or non-chunked TE is
+  `FramingConflict`; malformed CL is `MalformedContentLength`.
+- `decode_cl(buf, content_length, config)` (alias `cl_slice`):
+  exactly the first `content_length` bytes; short buffer is
+  `Incomplete`, never a truncated body; over `max_body` is
+  `BodyTooLarge` before any byte is returned.
+- `decode_chunked_with(buf, config, f)`: buffered chunked
+  decode, one zero-copy data slice per `f` call, returns total
+  consumed (framing + data + trailers + final CRLF).
+- `ChunkedDecoder` / `ClDecoder`: pull (lazy) decoders, the
+  Normal lazy body API. Buffer model: the caller keeps ONE
+  contiguous input buffer and passes its unconsumed suffix on
+  every call, advancing by `last_advance()` after each Ok
+  frame AND after each `Incomplete` (on `Incomplete`,
+  `last_advance()` reports framing bytes consumed into state
+  by that call, and the caller must advance by it, extend the
+  SAME buffer, and retry from the new start). State is
+  explicit scalars only: chunk remaining, total decoded,
+  trailer progress. Chunk data advances by the available
+  slice; only small frames rescan (size line bounded by
+  16 + 1 + `max_extension` + CRLF; terminator 2 bytes;
+  trailer lines bounded by `max_trailers` x
+  `max_trailer_line`). A chunk declaring more than the
+  remaining `max_body` allowance is `BodyTooLarge` at its size
+  line. No empty Data frame is ever yielded.
+- `parse_chunk_size_line(buf, pos, config)`: the ONE shared
+  chunk-size scanner (buffered, pull, and secure decoders all
+  use it): 1-16 hex digits, overflow rejected, no `+`/`-`, no
+  spaces inside the number, extensions after `;` with a
+  configurable max length (default 1024, longer rejected),
+  blank space or tab allowed between the digits and `;` (or
+  the CRLF), bounded by `max_extension`, strict CRLF by default.
+- Overhead guard, shared by all three chunked loops: framing
+  overhead reaching 100 KiB while decoded data stays below a
+  quarter of input is `OverheadTooLarge` (per-piece caps bound
+  each extension and trailer; this bounds their total).
+- `for_each_trailer_line(raw, config, f)`: visitor over a raw
+  trailer block (syntax-level: colon, non-empty name, line and
+  count limits). Secure trailer policy lives in
+  `marbhttp-body-secure`, not here.
+
+## Defaults (`BodyConfig`)
+
+`max_body` 16 MiB (heads default 64 KiB, bodies legitimately
+exceed heads; 16 MiB bounds decode work while fitting typical
+API bodies), `max_extension` 1024, `strict_crlf` true,
+`max_trailers` 64, `max_trailer_line` 8192. Nothing is
+unlimited. `strict_crlf = false` allows bare LF; it exists
+only for a controlled peer, never for untrusted input.
+
+## Security contract (Normal = syntax-level)
+
+This crate checks framing shape (exact lengths, chunk
+grammar, terminators, extension limits), NOT secure policy:
+trailer framing headers, trailer tchar/underscore/value
+rules, and secure EOF verdicts live ONLY in
+`marbhttp-body-secure`. Do not use this crate alone for
+untrusted bodies.
+
+## Tests
+
+13 tests: CL exact/short/over-limit, CL pull slices, chunked
+simple/extensions/trailers, byte-by-byte pull matching
+buffered decode, chunk error variants, LF-only and bare-CR
+rejection, extension over-limit, trailer without colon,
+declared-over-max_body, split data across buffers, framing
+from spans, chunk-size parity with strict `parse_chunk_size`.
