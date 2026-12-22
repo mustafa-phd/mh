@@ -114,9 +114,9 @@ pub(crate) mod line;
 pub(crate) mod cursor;
 pub(crate) mod secure;
 
-pub(crate) use crate::simd::runtime::{dispatch_parse, has_avx512};
+pub(crate) use crate::simd::runtime::dispatch_parse;
 #[cfg(test)]
-pub(crate) use crate::simd::runtime::{has_avx2, has_sse42};
+pub(crate) use crate::simd::runtime::{has_avx512, has_avx2, has_sse42};
 pub(crate) use line::{count_leading_empty_lines, method_token_len, parse_request_line, path_truncated_is_invalid, path_valid, request_line_path_resume, request_line_prefix, version_and_crlf};
 pub use cursor::parse_request_resume;
 pub(crate) use cursor::parse_request_internal_resume;
