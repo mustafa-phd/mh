@@ -122,7 +122,7 @@ pub(crate) unsafe fn neon_scan_value(buf: &[u8], vstart: usize) -> Result<(usize
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn neon_parse_headers_into<const FUSED: bool>(
+pub(crate) unsafe fn neon_parse_headers_into<const FUSED: bool>(
     buf: &[u8],
     mut pos: usize,
     version_val: u8,

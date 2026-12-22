@@ -2,7 +2,7 @@
 //! feature detection. Reference for every SIMD tier: SIMD
 //! and SWAR must agree on every verdict.
 #![allow(missing_docs)]
-use crate::span::{Span, Header, RequestN, Error, ParseCursor};
+use crate::span::{Span, Header, Error, ParseCursor};
 use marbhttp_header_secure::FramingState;
 
 // The production fallback when SIMD is disabled or absent,
@@ -270,25 +270,25 @@ pub(crate) fn swar_parse_headers_into_const<const FUSED: bool>(
     unsafe { parse_headers_into_with::<FUSED, SwarValueScanner>(buf, pos, version_val, hptr, hcap, accum) }
 }
 
-/// Resumable SWAR header loop for `parse_request_resume`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn swar_parse_headers_resume<const N: usize>(
+/// Shared resumable SWAR header loop used by `parse_request_resume`,
+/// `parse_response_resume`, and `parse_headers_resume`.
+pub(crate) fn swar_parse_headers_resume(
     buf: &[u8],
     mut pos: usize,
-    method_span: Span,
-    path_span: Span,
-    version_val: u8,
-    out: &mut RequestN<N>,
+    headers: &mut [Header],
     cursor: &mut ParseCursor,
     mut count: usize,
-) -> Result<usize, Error> {
+) -> Result<(usize, usize), Error> {
     let total = buf.len();
+    if count > headers.len()
+        || pos > total
+        || (pos == 0 && count > 0)
+        || cursor.phase > 2
+    {
+        return Err(Error::Invalid);
+    }
     macro_rules! incomplete {
         ($line_start:expr, $phase:expr, $scan:expr, $aux:expr) => {{
-            out.method = method_span;
-            out.path = path_span;
-            out.version = version_val;
-            out.count = count;
             cursor.offset = $line_start as u32;
             cursor.count = count as u32;
             cursor.phase = $phase;
@@ -304,6 +304,25 @@ pub(crate) fn swar_parse_headers_resume<const N: usize>(
         hint_phase = cursor.phase;
         hint_scan = cursor.scan as usize;
         hint_aux = cursor.aux as usize;
+        match hint_phase {
+            0 => {}
+            1 => {
+                if hint_scan < pos || hint_scan > total {
+                    return Err(Error::Invalid);
+                }
+            }
+            2 => {
+                if hint_aux <= pos
+                    || hint_aux >= total
+                    || buf[hint_aux] != b':'
+                    || hint_scan <= hint_aux
+                    || hint_scan > total
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+            _ => return Err(Error::Invalid),
+        }
     }
     loop {
         if pos >= total {
@@ -318,7 +337,7 @@ pub(crate) fn swar_parse_headers_resume<const N: usize>(
         }
         if buf[pos] == b'\n' { pos += 1; break; }
         if buf[pos] <= 32 { return Err(Error::Invalid); }
-        if count >= out.headers.len() { return Err(Error::TooManyHeaders); }
+        if count >= headers.len() { return Err(Error::TooManyHeaders); }
         let nstart = pos;
         let (colon_pos, value_from) = if hint_phase == 2 {
             (hint_aux, hint_scan)
@@ -351,15 +370,11 @@ pub(crate) fn swar_parse_headers_resume<const N: usize>(
         } else {
             pos = eol_pos + 1;
         }
-        out.headers[count] = Header {
+        headers[count] = Header {
             name: Span { off: nstart as u32, len: nlen as u32 },
             value: Span { off: vstart as u32, len: (vend - vstart) as u32 },
         };
         count += 1;
     }
-    out.method = method_span;
-    out.path = path_span;
-    out.version = version_val;
-    out.count = count;
-    Ok(pos)
+    Ok((pos, count))
 }
