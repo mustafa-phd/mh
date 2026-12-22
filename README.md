@@ -25,8 +25,9 @@ See each crate's `README.md` for API details and security contracts.
 # Run full workspace test suite in release mode
 cargo test --release --workspace
 
-# Verify no_std compilation across all 4 library crates
+# Verify no_std compilation and unit tests across all 4 library crates
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 
 # Run Clippy with zero warnings across all workspace crates and targets
 cargo clippy --no-deps --workspace --all-targets -- -D warnings

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use bench::{
     baseline_usage_options, finish_benchmark, preload_baseline, BaselineCli, BenchReport,
 };
-use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Frame, Step};
+use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder, Step};
 use marbhttp_body_secure::{
     decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder,
 };
@@ -684,16 +684,17 @@ fn verify_all_parsers(
         let mut pos = 0usize;
         let mut lazy_n = 0usize;
         loop {
-            match d.next_frame(&wire[pos..]).unwrap() {
-                Frame::Data(s) => {
-                    pos += d.last_advance();
+            match d.step(&wire[pos..]).unwrap() {
+                Step::Data { data: s, consumed } => {
+                    pos += consumed;
                     lazy_n += s.len();
                 }
-                Frame::End { trailers } => {
-                    pos += d.last_advance();
+                Step::End { trailers, consumed } => {
+                    pos += consumed;
                     assert!(trailers.is_empty(), "unexpected trailers on {}", label);
                     break;
                 }
+                Step::Incomplete { .. } => panic!("unexpected Incomplete on {}", label),
             }
         }
         assert_eq!(pos, wire.len(), "marb-body-lazy consumed mismatch on {}", label);
@@ -752,15 +753,16 @@ fn verify_all_parsers(
         let mut pos = 0usize;
         let mut lazy_n = 0usize;
         let got_trailers = loop {
-            match d.next_frame(&wire[pos..]).unwrap() {
-                Frame::Data(s) => {
-                    pos += d.last_advance();
+            match d.step(&wire[pos..]).unwrap() {
+                Step::Data { data: s, consumed } => {
+                    pos += consumed;
                     lazy_n += s.len();
                 }
-                Frame::End { trailers } => {
-                    pos += d.last_advance();
+                Step::End { trailers, consumed } => {
+                    pos += consumed;
                     break trailers;
                 }
+                Step::Incomplete { .. } => panic!("unexpected Incomplete on {}", label),
             }
         };
         assert_eq!(pos, wire.len(), "marb-body-lazy consumed mismatch on {}", label);
@@ -984,8 +986,8 @@ fn main() {
                 let mut d = ChunkedDecoder::new(fc);
                 let mut pos = 0usize;
                 let mut n = 0usize;
-                while let Frame::Data(s) = d.next_frame(&black_box(wire)[pos..]).unwrap() {
-                    pos += d.last_advance();
+                while let Step::Data { data: s, consumed } = d.step(&black_box(wire)[pos..]).unwrap() {
+                    pos += consumed;
                     n += s.len();
                 }
                 n
@@ -1237,8 +1239,8 @@ fn main() {
             let mut d = ChunkedDecoder::new(fc);
             let mut pos = 0usize;
             let mut n = 0usize;
-            while let Frame::Data(s) = d.next_frame(&black_box(wire)[pos..]).unwrap() {
-                pos += d.last_advance();
+            while let Step::Data { data: s, consumed } = d.step(&black_box(wire)[pos..]).unwrap() {
+                pos += consumed;
                 n += s.len();
             }
             n
@@ -1291,15 +1293,16 @@ fn main() {
             let mut pos = 0usize;
             let mut n = 0usize;
             loop {
-                match d.next_frame(&black_box(wire)[pos..]).unwrap() {
-                    Frame::Data(s) => {
-                        pos += d.last_advance();
+                match d.step(&black_box(wire)[pos..]).unwrap() {
+                    Step::Data { data: s, consumed } => {
+                        pos += consumed;
                         n += s.len();
                     }
-                    Frame::End { trailers } => {
+                    Step::End { trailers, .. } => {
                         black_box(trailers);
                         break;
                     }
+                    Step::Incomplete { .. } => panic!("unexpected Incomplete"),
                 }
             }
             n

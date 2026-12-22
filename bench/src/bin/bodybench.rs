@@ -5,7 +5,7 @@ use bench::{
     baseline_usage_options, finish_benchmark, parse_baseline_args, preload_baseline, BenchReport,
 };
 use marbhttp_body::{
-    decode_chunked_with, decode_cl, BodyConfig, ChunkedDecoder, ClDecoder, Frame, Step,
+    decode_chunked_with, decode_cl, BodyConfig, ChunkedDecoder, ClDecoder, Step,
 };
 use marbhttp_body_secure::{
     decode_secure_chunked_with, decode_secure_cl, validate_trailers, SecureBodyConfig,
@@ -528,15 +528,16 @@ fn main() {
         let mut pos = 0usize;
         let mut n = 0usize;
         loop {
-            match d.next_frame(&cs[pos..]).unwrap() {
-                Frame::Data(s) => {
-                    pos += d.last_advance();
+            match d.step(&cs[pos..]).unwrap() {
+                Step::Data { data: s, consumed } => {
+                    pos += consumed;
                     n += s.len();
                 }
-                Frame::End { .. } => {
-                    black_box(pos + d.last_advance());
+                Step::End { consumed, .. } => {
+                    black_box(pos + consumed);
                     break;
                 }
+                Step::Incomplete { .. } => panic!("unexpected Incomplete"),
             }
         }
         n
@@ -564,8 +565,8 @@ fn main() {
     );
     runner.run("chunk-small lazy-first", cs.len(), cs_body, it, || {
         let mut d = ChunkedDecoder::new(fc);
-        match d.next_frame(black_box(&cs)).unwrap() {
-            Frame::Data(s) => s.len(),
+        match d.step(black_box(&cs)).unwrap() {
+            Step::Data { data: s, .. } => s.len(),
             _ => 0,
         }
     });
@@ -589,15 +590,16 @@ fn main() {
         let mut pos = 0usize;
         let mut n = 0usize;
         loop {
-            match d.next_frame(&cl[pos..]).unwrap() {
-                Frame::Data(s) => {
-                    pos += d.last_advance();
+            match d.step(&cl[pos..]).unwrap() {
+                Step::Data { data: s, consumed } => {
+                    pos += consumed;
                     n += s.len();
                 }
-                Frame::End { .. } => {
-                    black_box(pos + d.last_advance());
+                Step::End { consumed, .. } => {
+                    black_box(pos + consumed);
                     break;
                 }
+                Step::Incomplete { .. } => panic!("unexpected Incomplete"),
             }
         }
         n
@@ -625,8 +627,8 @@ fn main() {
     );
     runner.run("chunk-large lazy-first", cl.len(), cl_body, it, || {
         let mut d = ChunkedDecoder::new(fc);
-        match d.next_frame(black_box(&cl)).unwrap() {
-            Frame::Data(s) => s.len(),
+        match d.step(black_box(&cl)).unwrap() {
+            Step::Data { data: s, .. } => s.len(),
             _ => 0,
         }
     });

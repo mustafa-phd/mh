@@ -9,11 +9,11 @@ rust-version = "1.89"
 
 [features]
 default = ["std"]
-std = []
+std = ["marbhttp-header/std", "marbhttp-header-secure/std"]
 
 [dependencies]
-marbhttp-header = { version = "0.1", path = "../marbhttp-header" }
-marbhttp-header-secure = { version = "0.1", path = "../marbhttp-header-secure" }
+marbhttp-header = { version = "0.1", path = "../marbhttp-header", default-features = false }
+marbhttp-header-secure = { version = "0.1", path = "../marbhttp-header-secure", default-features = false }
 
 [lib]
 bench = false

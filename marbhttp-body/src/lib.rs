@@ -13,7 +13,7 @@
 //! those live only in marbhttp-body-secure. Zero runtime
 //! dependencies, no_std-capable (`core::error::Error` is
 //! implemented unconditionally).
-#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 use marbhttp_header::span::RequestN;
 
@@ -94,7 +94,9 @@ pub enum Framing { NoBody, ContentLength(u64), Chunked }
 /// typical API bodies), max_extension 1024 bytes (chunk
 /// extensions are metadata, not data; longer is rejected, not
 /// silently truncated), strict CRLF (bare LF line endings are
-/// rejected; opt out only for a peer you control).
+/// rejected; opt out only for a peer you control). Prefer
+/// constructing via [`BodyConfig::new()`] and `with_*` builder
+/// methods rather than exhaustive struct literals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyConfig { pub max_body: u64, pub max_extension: usize, pub strict_crlf: bool, pub max_trailers: usize, pub max_trailer_line: usize }
 impl BodyConfig {
@@ -183,6 +185,15 @@ pub enum CrlfError {
     /// mode, or any non-line-ending byte).
     Invalid,
 }
+impl core::fmt::Display for CrlfError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match *self {
+            CrlfError::Incomplete => "incomplete CRLF line terminator",
+            CrlfError::Invalid => "invalid CRLF line terminator",
+        })
+    }
+}
+impl core::error::Error for CrlfError {}
 
 #[cold]
 #[inline(never)]
@@ -388,6 +399,7 @@ pub fn line_end(buf: &[u8], pos: usize, strict_crlf: bool) -> Result<Option<usiz
 /// block). A blank line is the caller's job to detect before
 /// stepping (its first byte is CR or LF). One step, one
 /// verdict, no per-decoder copy of this logic.
+#[derive(Clone, Debug)]
 pub struct TrailerStep { pub after: usize, pub eol: usize, pub colon: usize }
 #[inline]
 pub fn trailer_step(buf: &[u8], pos: usize, config: &BodyConfig) -> Result<Option<TrailerStep>, BodyError> {
@@ -606,17 +618,15 @@ pub fn decode_chunked_with<F: FnMut(&[u8])>(buf: &[u8], config: &BodyConfig, f: 
 }
 /// Pull / lazy chunked decoder. Buffer model (read this before
 /// using it): the caller keeps ONE contiguous input buffer and
-/// passes its unconsumed suffix (`&buf[cursor..]`) on every
-/// call, advancing the cursor by `last_advance()` after each
-/// Ok frame AND after each Incomplete: on Incomplete,
-/// `last_advance()` reports framing bytes consumed into state
-/// by that call (a size line, a CRLF), and the caller MUST
-/// advance by it, extend the SAME buffer with more bytes, and
-/// retry from the new start. A call that parses a size line
-/// but finds no data byte yet returns Incomplete with the size
-/// line's length as advance; retrying from the old start would
-/// re-read framing as data, so the advance-on-Incomplete rule
-/// is part of the contract, not a hint. State is explicit scalar state only (no buffer held,
+/// passes its unconsumed suffix (`&buf[cursor..]`) to [`Self::step()`]
+/// on every call, advancing `cursor += consumed` for every
+/// non-fatal [`Step`] (`Step::Data`, `Step::End`, and
+/// `Step::Incomplete`): on `Step::Incomplete { consumed }`,
+/// `consumed` reports any framing bytes absorbed into decoder
+/// state by that call (a size line, a CRLF), and the caller MUST
+/// advance by `consumed`, append more bytes to the SAME buffer,
+/// and call `step()` again. Fatal protocol errors return `Err`.
+/// State is explicit scalar state only (no buffer held,
 /// no allocation): chunk remaining, total decoded, trailer
 /// progress. Partial frames are NOT re-parsed from byte 0:
 /// chunk data advances by the available slice, trailer lines
@@ -645,6 +655,7 @@ pub fn overhead_exceeded(read: u64, decoded: u64) -> bool { read >= 102_400 && r
 fn overhead_exceeded_slow(read: u64, decoded: u64) -> bool {
     overhead_exceeded(read, decoded)
 }
+#[derive(Clone, Debug)]
 pub struct ChunkedDecoder {
     config: BodyConfig,
     state: ChunkState,
@@ -675,6 +686,7 @@ impl ChunkedDecoder {
     pub fn total_read(&self) -> u64 { self.read }
     #[inline(always)]
     pub fn is_done(&self) -> bool { self.state == ChunkState::Done }
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn last_advance(&self) -> usize { self.advance }
     #[inline(always)]
@@ -705,10 +717,10 @@ impl ChunkedDecoder {
                         self.read += adv as u64;
                         self.trailer_cursor = 0;
                         self.trailer_count = 0;
-                        self.state = ChunkState::Done;
                         if overhead_exceeded(self.read, self.total) {
                             return Err(BodyError::OverheadTooLarge);
                         }
+                        self.state = ChunkState::Done;
                         Ok(Frame::End { trailers: &buf[tstart..p] })
                     }
                     Err(CrlfError::Incomplete) => Err(self.save_trailer_incomplete(buf.len(), tstart, p, count)),
@@ -736,10 +748,10 @@ impl ChunkedDecoder {
             self.advance = adv;
             let new_read = self.read + adv as u64;
             self.read = new_read;
-            self.state = ChunkState::Done;
             if new_read >= 102_400 && overhead_exceeded_slow(new_read, self.total) {
                 return Err(BodyError::OverheadTooLarge);
             }
+            self.state = ChunkState::Done;
             return Ok(Frame::End { trailers: &[] });
         }
         self.state = ChunkState::Trailers;
@@ -876,6 +888,7 @@ impl ChunkedDecoder {
         }
         Ok(Frame::Data(data))
     }
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, BodyError> {
         if self.state != ChunkState::Size {
@@ -887,6 +900,7 @@ impl ChunkedDecoder {
     /// or `Step::Incomplete`, each carrying the exact `consumed` byte count to
     /// advance the input cursor by. Fatal protocol errors return `Err`.
     #[inline(always)]
+    #[allow(deprecated)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, BodyError> {
         match self.next_frame(buf) {
             Ok(Frame::Data(data)) => Ok(Step::Data { data, consumed: self.advance }),
@@ -991,17 +1005,24 @@ pub fn framing_from_request<const N: usize>(buf: &[u8], req: &RequestN<N>) -> Re
 /// have been delivered. Short buffers deliver what is available
 /// (never a truncated body presented as complete: `End` only
 /// fires at exactly content_length).
-pub struct ClDecoder { remaining: u64, advance: usize }
+#[derive(Clone, Debug)]
+pub struct ClDecoder { remaining: u64, total: u64, advance: usize }
 impl ClDecoder {
     #[inline(always)]
     pub fn new(content_length: u64, config: BodyConfig) -> Result<Self, BodyError> {
         if content_length > config.max_body { return Err(BodyError::BodyTooLarge); }
-        Ok(ClDecoder { remaining: content_length, advance: 0 })
+        Ok(ClDecoder { remaining: content_length, total: 0, advance: 0 })
     }
     #[inline(always)]
     pub fn remaining(&self) -> u64 { self.remaining }
     #[inline(always)]
+    pub fn total_decoded(&self) -> u64 { self.total }
+    #[inline(always)]
+    pub fn is_done(&self) -> bool { self.remaining == 0 }
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
+    #[inline(always)]
     pub fn last_advance(&self) -> usize { self.advance }
+    #[deprecated(since = "0.1.1", note = "use step() instead")]
     #[inline(always)]
     pub fn next_frame<'a>(&mut self, buf: &'a [u8]) -> Result<Frame<'a>, BodyError> {
         self.advance = 0;
@@ -1012,6 +1033,7 @@ impl ClDecoder {
             Err(_) => buf.len(),
         };
         self.remaining -= take as u64;
+        self.total += take as u64;
         self.advance = take;
         Ok(Frame::Data(&buf[..take]))
     }
@@ -1019,6 +1041,7 @@ impl ClDecoder {
     /// or `Step::Incomplete`, each carrying the exact `consumed` byte count to
     /// advance the input cursor by.
     #[inline(always)]
+    #[allow(deprecated)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, BodyError> {
         match self.next_frame(buf) {
             Ok(Frame::Data(data)) => Ok(Step::Data { data, consumed: self.advance }),
@@ -1045,9 +1068,10 @@ mod tests {
         let mut frames = Vec::new();
         let trailers: Vec<u8>;
         loop {
-            match d.next_frame(&buf[pos..]).unwrap() {
-                Frame::Data(s) => { pos += d.last_advance(); frames.push(s.to_vec()); }
-                Frame::End { trailers: t } => { pos += d.last_advance(); trailers = t.to_vec(); break; }
+            match d.step(&buf[pos..]).unwrap() {
+                Step::Data { data: s, consumed } => { pos += consumed; frames.push(s.to_vec()); }
+                Step::End { trailers: t, consumed } => { pos += consumed; trailers = t.to_vec(); break; }
+                Step::Incomplete { .. } => panic!("unexpected Incomplete in collect"),
             }
         }
         (frames, pos, trailers)
@@ -1064,10 +1088,10 @@ mod tests {
         let trailers: Vec<u8>;
         loop {
             if window > full.len() { panic!("bytewise drive ran past input"); }
-            match d.next_frame(&full[cursor..window]) {
-                Ok(Frame::Data(s)) => { cursor += d.last_advance(); window = cursor; frames.push(s.to_vec()); }
-                Ok(Frame::End { trailers: t }) => { cursor += d.last_advance(); trailers = t.to_vec(); break; }
-                Err(BodyError::Incomplete) => { cursor += d.last_advance(); if window <= cursor { window = cursor + 1; } else if d.last_advance() == 0 { window += 1; } }
+            match d.step(&full[cursor..window]) {
+                Ok(Step::Data { data: s, consumed }) => { cursor += consumed; window = cursor; frames.push(s.to_vec()); }
+                Ok(Step::End { trailers: t, consumed }) => { cursor += consumed; trailers = t.to_vec(); break; }
+                Ok(Step::Incomplete { consumed }) => { cursor += consumed; if window <= cursor { window = cursor + 1; } else if consumed == 0 { window += 1; } }
                 Err(e) => panic!("bytewise drive unexpected error {:?}", e),
             }
         }
@@ -1077,7 +1101,19 @@ mod tests {
     #[test]
     fn cl_exact_and_short_and_overlimit() { let c = cfg(); assert_eq!(decode_cl(b"hello world", 5, &c).unwrap(), b"hello"); assert_eq!(decode_cl(b"hi", 5, &c).unwrap_err(), BodyError::Incomplete); assert_eq!(decode_cl(b"hello", 5, &c).unwrap(), b"hello"); let mut small = cfg(); small.max_body = 4; assert_eq!(decode_cl(b"hello", 5, &small).unwrap_err(), BodyError::BodyTooLarge); }
     #[test]
-    fn cl_pull_slices() { let c = cfg(); let mut d = ClDecoder::new(5, c).unwrap(); let f = d.next_frame(b"hel").unwrap(); assert!(matches!(f, Frame::Data(b"hel"))); assert_eq!(d.last_advance(), 3); let f = d.next_frame(b"loXX").unwrap(); assert!(matches!(f, Frame::Data(b"lo"))); assert_eq!(d.last_advance(), 2); assert!(matches!(d.next_frame(b"").unwrap(), Frame::End { .. })); }
+    fn cl_pull_slices() {
+        let c = cfg();
+        let mut d = ClDecoder::new(5, c).unwrap();
+        assert!(!d.is_done());
+        assert_eq!(d.total_decoded(), 0);
+        assert_eq!(d.step(b"hel").unwrap(), Step::Data { data: b"hel", consumed: 3 });
+        assert_eq!(d.total_decoded(), 3);
+        assert!(!d.is_done());
+        assert_eq!(d.step(b"loXX").unwrap(), Step::Data { data: b"lo", consumed: 2 });
+        assert_eq!(d.total_decoded(), 5);
+        assert!(d.is_done());
+        assert_eq!(d.step(b"").unwrap(), Step::End { trailers: &[], consumed: 0 });
+    }
     #[test]
     fn chunked_simple() { let (f, n, t) = collect(b"5\r\nhello\r\n0\r\n\r\n"); assert_eq!(f, vec![b"hello".to_vec()]); assert_eq!(n, 15); assert!(t.is_empty()); }
     #[test]
@@ -1085,19 +1121,19 @@ mod tests {
     #[test]
     fn chunked_bytewise_matches_buffered() { let full = b"5;ext=1\r\nhello\r\n3\r\nbye\r\n0\r\nX-T: v\r\n\r\n"; let (a, _, ta) = collect(full); let (b, tb) = collect_bytewise(full); let ca: Vec<u8> = a.concat(); let cb: Vec<u8> = b.concat(); assert_eq!(ca, cb); assert_eq!(ca, b"hellobye"); assert_eq!(ta, tb); }
     #[test]
-    fn chunked_errors() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.next_frame(b"zz\r\n").unwrap_err(), BodyError::MalformedChunkSize); let mut d = ChunkedDecoder::new(c); assert_eq!(d.next_frame(b"12345678901234567\r\n").unwrap_err(), BodyError::ChunkSizeOverflow); let mut d = ChunkedDecoder::new(c); assert!(matches!(d.next_frame(b"5\r\nhello").unwrap(), Frame::Data(b"hello"))); assert_eq!(d.next_frame(b"XX\r\n").unwrap_err(), BodyError::MissingChunkTerminator); let mut d = ChunkedDecoder::new(c); assert!(matches!(d.next_frame(b"5\r\nhello").unwrap(), Frame::Data(b"hello"))); assert_eq!(d.next_frame(b"").unwrap_err(), BodyError::Incomplete); }
+    fn chunked_errors() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"zz\r\n").unwrap_err(), BodyError::MalformedChunkSize); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"12345678901234567\r\n").unwrap_err(), BodyError::ChunkSizeOverflow); let mut d = ChunkedDecoder::new(c); assert!(matches!(d.step(b"5\r\nhello").unwrap(), Step::Data { data: b"hello", .. })); assert_eq!(d.step(b"XX\r\n").unwrap_err(), BodyError::MissingChunkTerminator); let mut d = ChunkedDecoder::new(c); assert!(matches!(d.step(b"5\r\nhello").unwrap(), Step::Data { data: b"hello", .. })); assert_eq!(d.step(b"").unwrap(), Step::Incomplete { consumed: 0 }); }
     #[test]
-    fn chunked_lf_only_rejected_strict() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.next_frame(b"5\nhello\n0\n\n").unwrap_err(), BodyError::MalformedChunkSize); }
+    fn chunked_lf_only_rejected_strict() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"5\nhello\n0\n\n").unwrap_err(), BodyError::MalformedChunkSize); }
     #[test]
-    fn chunked_bare_cr_rejected() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.next_frame(b"5\rX\r\n").unwrap_err(), BodyError::MalformedChunkSize); }
+    fn chunked_bare_cr_rejected() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"5\rX\r\n").unwrap_err(), BodyError::MalformedChunkSize); }
     #[test]
-    fn chunked_extension_too_long() { let mut c = cfg(); c.max_extension = 4; let mut d = ChunkedDecoder::new(c); assert_eq!(d.next_frame(b"5;extlong\r\nhello\r\n0\r\n\r\n").unwrap_err(), BodyError::MalformedChunkExtension); }
+    fn chunked_extension_too_long() { let mut c = cfg(); c.max_extension = 4; let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"5;extlong\r\nhello\r\n0\r\n\r\n").unwrap_err(), BodyError::MalformedChunkExtension); }
     #[test]
-    fn chunked_trailer_no_colon() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.next_frame(b"0\r\nbadline\r\n\r\n").unwrap_err(), BodyError::MalformedTrailer); }
+    fn chunked_trailer_no_colon() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"0\r\nbadline\r\n\r\n").unwrap_err(), BodyError::MalformedTrailer); }
     #[test]
-    fn chunked_declared_over_max_body() { let mut c = cfg(); c.max_body = 10; let mut d = ChunkedDecoder::new(c); assert_eq!(d.next_frame(b"64\r\n").unwrap_err(), BodyError::BodyTooLarge); }
+    fn chunked_declared_over_max_body() { let mut c = cfg(); c.max_body = 10; let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"64\r\n").unwrap_err(), BodyError::BodyTooLarge); }
     #[test]
-    fn chunked_split_data_across_buffers() { let c = cfg(); let mut d = ChunkedDecoder::new(c); let f = d.next_frame(b"b\r\nhello").unwrap(); assert!(matches!(f, Frame::Data(b"hello"))); assert_eq!(d.last_advance(), 8); let f = d.next_frame(b" wor").unwrap(); assert!(matches!(f, Frame::Data(b" wor"))); assert_eq!(d.last_advance(), 4); let f = d.next_frame(b"ld\r\n0\r\n\r\n").unwrap(); assert!(matches!(f, Frame::Data(b"ld"))); assert_eq!(d.last_advance(), 2); let f = d.next_frame(b"\r\n0\r\n\r\n").unwrap(); assert!(matches!(f, Frame::End { trailers } if trailers.is_empty())); assert_eq!(d.last_advance(), 7); assert!(d.is_done()); }
+    fn chunked_split_data_across_buffers() { let c = cfg(); let mut d = ChunkedDecoder::new(c); assert_eq!(d.step(b"b\r\nhello").unwrap(), Step::Data { data: b"hello", consumed: 8 }); assert_eq!(d.step(b" wor").unwrap(), Step::Data { data: b" wor", consumed: 4 }); assert_eq!(d.step(b"ld\r\n0\r\n\r\n").unwrap(), Step::Data { data: b"ld", consumed: 2 }); assert_eq!(d.step(b"\r\n0\r\n\r\n").unwrap(), Step::End { trailers: &[], consumed: 7 }); assert!(d.is_done()); }
     #[test]
     fn framing_from_request_scans_spans() { let mut out = marbhttp_header::span::Request::default(); let buf = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\n\r\n"; marbhttp_header::span::parse_request(buf, &mut out).unwrap(); assert_eq!(framing_from_request(buf, &out).unwrap(), Framing::ContentLength(7)); let mut out2 = marbhttp_header::span::Request::default(); let buf2 = b"POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n"; marbhttp_header::span::parse_request(buf2, &mut out2).unwrap(); assert_eq!(framing_from_request(buf2, &out2).unwrap_err(), BodyError::FramingConflict); }
     #[test]
@@ -1119,9 +1155,10 @@ mod tests {
         let mut pos = 0usize;
         let mut datas = 0usize;
         let err = loop {
-            match d.next_frame(&buf[pos..]) {
-                Ok(Frame::Data(_)) => { pos += d.last_advance(); datas += 1; }
-                Ok(Frame::End { .. }) => break None,
+            match d.step(&buf[pos..]) {
+                Ok(Step::Data { consumed, .. }) => { pos += consumed; datas += 1; }
+                Ok(Step::End { .. }) => break None,
+                Ok(Step::Incomplete { .. }) => break Some(BodyError::Incomplete),
                 Err(e) => break Some(e),
             }
         };
@@ -1155,8 +1192,8 @@ mod tests {
     #[test]
     fn short_terminator_first_byte_decides() {
         let mut d = ChunkedDecoder::new(cfg());
-        assert!(matches!(d.next_frame(b"3\r\nabcX").unwrap(), Frame::Data(b"abc")));
-        assert!(matches!(d.next_frame(b"X").unwrap_err(), BodyError::MissingChunkTerminator));
+        assert!(matches!(d.step(b"3\r\nabcX").unwrap(), Step::Data { data: b"abc", .. }));
+        assert!(matches!(d.step(b"X").unwrap_err(), BodyError::MissingChunkTerminator));
         assert_eq!(decode_chunked_with(b"3\r\nabcX", &cfg(), |_| {}).unwrap_err(), BodyError::MissingChunkTerminator);
         assert_eq!(decode_chunked_with(b"3\r\nabc\r", &cfg(), |_| {}).unwrap_err(), BodyError::Incomplete);
         assert_eq!(decode_chunked_with(b"3\r\nabc", &cfg(), |_| {}).unwrap_err(), BodyError::Incomplete);
@@ -1170,7 +1207,7 @@ mod tests {
         assert_eq!(frames, vec![b"hello".to_vec()]);
         let mut d = ChunkedDecoder::new(c);
         let mut pos = 0usize; let mut pframes = Vec::new();
-        loop { match d.next_frame(&input[pos..]).unwrap() { Frame::Data(s) => { pos += d.last_advance(); pframes.push(s.to_vec()); } Frame::End { .. } => { pos += d.last_advance(); break; } } }
+        loop { match d.step(&input[pos..]).unwrap() { Step::Data { data: s, consumed } => { pos += consumed; pframes.push(s.to_vec()); } Step::End { consumed, .. } => { pos += consumed; break; } Step::Incomplete { .. } => panic!("unexpected Incomplete") } }
         assert_eq!(pos, input.len()); assert_eq!(pframes, frames);
         let mut seen = Vec::new();
         for_each_trailer_line(b"X-T: v\r\n", &c, |no, nl, vo, vl| seen.push((no, nl, vo, vl))).unwrap();
@@ -1197,7 +1234,7 @@ mod tests {
     fn pull_all(buf: &[u8]) -> Result<(Vec<Vec<u8>>, usize), BodyError> {
         let mut d = ChunkedDecoder::new(cfg());
         let mut pos = 0usize; let mut frames = Vec::new();
-        loop { match d.next_frame(&buf[pos..]) { Ok(Frame::Data(s)) => { pos += d.last_advance(); frames.push(s.to_vec()); } Ok(Frame::End { .. }) => { pos += d.last_advance(); return Ok((frames, pos)); } Err(e) => return Err(e) } }
+        loop { match d.step(&buf[pos..]) { Ok(Step::Data { data: s, consumed }) => { pos += consumed; frames.push(s.to_vec()); } Ok(Step::End { consumed, .. }) => { pos += consumed; return Ok((frames, pos)); } Ok(Step::Incomplete { .. }) => return Err(BodyError::Incomplete), Err(e) => return Err(e) } }
     }
     #[test]
     fn buffered_vs_pull_differential() {
@@ -1229,17 +1266,17 @@ mod tests {
         let mut prev_tcount = 0usize;
         for window in 1..=full.len() {
             if cursor >= window { continue; }
-            match d.next_frame(&full[cursor..window]) {
-                Ok(Frame::Data(_)) => { cursor += d.last_advance(); }
-                Ok(Frame::End { trailers: t }) => {
-                    cursor += d.last_advance();
+            match d.step(&full[cursor..window]) {
+                Ok(Step::Data { consumed, .. }) => { cursor += consumed; }
+                Ok(Step::End { trailers: t, consumed }) => {
+                    cursor += consumed;
                     assert_eq!(t, b"X-One: 1\r\nX-Two: 2222222222222222\r\nX-Three: 3\r\n");
                     assert_eq!(cursor, full.len());
                     assert_eq!(d.total_read(), full.len() as u64);
                     break;
                 }
-                Err(BodyError::Incomplete) => {
-                    cursor += d.last_advance();
+                Ok(Step::Incomplete { consumed }) => {
+                    cursor += consumed;
                     if d.state == ChunkState::Trailers {
                         assert!(d.trailer_cursor >= prev_tcursor);
                         assert!(d.trailer_count >= prev_tcount);
@@ -1272,9 +1309,9 @@ mod tests {
         let mut tripped_at_line = None;
         for i in 1..=35 {
             buf.extend_from_slice(&line);
-            match d.next_frame(&buf[cursor..]) {
-                Err(BodyError::Incomplete) => {
-                    cursor += d.last_advance();
+            match d.step(&buf[cursor..]) {
+                Ok(Step::Incomplete { consumed }) => {
+                    cursor += consumed;
                 }
                 Err(BodyError::OverheadTooLarge) => {
                     tripped_at_line = Some(i);
@@ -1295,13 +1332,13 @@ mod tests {
         c.max_trailers = 2;
         let mut d = ChunkedDecoder::new(c);
         let mut buf = b"0\r\nX-1: a\r\n".to_vec();
-        assert_eq!(d.next_frame(&buf).unwrap_err(), BodyError::Incomplete);
-        let mut cursor = d.last_advance();
+        let Step::Incomplete { consumed } = d.step(&buf).unwrap() else { panic!("expected Incomplete"); };
+        let mut cursor = consumed;
         buf.extend_from_slice(b"X-2: b\r\n");
-        assert_eq!(d.next_frame(&buf[cursor..]).unwrap_err(), BodyError::Incomplete);
-        cursor += d.last_advance();
+        let Step::Incomplete { consumed } = d.step(&buf[cursor..]).unwrap() else { panic!("expected Incomplete"); };
+        cursor += consumed;
         buf.extend_from_slice(b"X-3: c\r\n");
-        assert_eq!(d.next_frame(&buf[cursor..]).unwrap_err(), BodyError::MalformedTrailer);
+        assert_eq!(d.step(&buf[cursor..]).unwrap_err(), BodyError::MalformedTrailer);
     }
     #[test]
     fn parse_chunk_size_hex_boundaries_and_overflow() {
@@ -1392,10 +1429,10 @@ mod tests {
         let over_limit = b"5;123456789";
         assert_eq!(parse_chunk_size_line(at_limit, 0, &c).unwrap_err(), BodyError::Incomplete);
         assert_eq!(decode_chunked_with(at_limit, &c, |_| {}).unwrap_err(), BodyError::Incomplete);
-        assert_eq!(ChunkedDecoder::new(c).next_frame(at_limit).unwrap_err(), BodyError::Incomplete);
+        assert!(matches!(ChunkedDecoder::new(c).step(at_limit).unwrap(), Step::Incomplete { .. }));
         assert_eq!(parse_chunk_size_line(over_limit, 0, &c).unwrap_err(), BodyError::MalformedChunkExtension);
         assert_eq!(decode_chunked_with(over_limit, &c, |_| {}).unwrap_err(), BodyError::MalformedChunkExtension);
-        assert_eq!(ChunkedDecoder::new(c).next_frame(over_limit).unwrap_err(), BodyError::MalformedChunkExtension);
+        assert_eq!(ChunkedDecoder::new(c).step(over_limit).unwrap_err(), BodyError::MalformedChunkExtension);
 
         // 2. Unterminated oversized chunk-size BWS.
         c.max_extension = 4;
@@ -1403,10 +1440,10 @@ mod tests {
         let bws_over = b"5     ";
         assert_eq!(parse_chunk_size_line(bws_at, 0, &c).unwrap_err(), BodyError::Incomplete);
         assert_eq!(decode_chunked_with(bws_at, &c, |_| {}).unwrap_err(), BodyError::Incomplete);
-        assert_eq!(ChunkedDecoder::new(c).next_frame(bws_at).unwrap_err(), BodyError::Incomplete);
+        assert!(matches!(ChunkedDecoder::new(c).step(bws_at).unwrap(), Step::Incomplete { .. }));
         assert_eq!(parse_chunk_size_line(bws_over, 0, &c).unwrap_err(), BodyError::MalformedChunkSize);
         assert_eq!(decode_chunked_with(bws_over, &c, |_| {}).unwrap_err(), BodyError::MalformedChunkSize);
-        assert_eq!(ChunkedDecoder::new(c).next_frame(bws_over).unwrap_err(), BodyError::MalformedChunkSize);
+        assert_eq!(ChunkedDecoder::new(c).step(bws_over).unwrap_err(), BodyError::MalformedChunkSize);
 
         // 3. Unterminated oversized trailer line.
         let mut ct = cfg();
@@ -1415,10 +1452,10 @@ mod tests {
         let tr_over = b"0\r\nX-A: 123456789012"; // 17 bytes after "0\r\n"
         assert!(trailer_step(tr_at, 3, &ct).unwrap().is_none());
         assert_eq!(decode_chunked_with(tr_at, &ct, |_| {}).unwrap_err(), BodyError::Incomplete);
-        assert_eq!(ChunkedDecoder::new(ct).next_frame(tr_at).unwrap_err(), BodyError::Incomplete);
+        assert!(matches!(ChunkedDecoder::new(ct).step(tr_at).unwrap(), Step::Incomplete { .. }));
         assert_eq!(trailer_step(tr_over, 3, &ct).err(), Some(BodyError::MalformedTrailer));
         assert_eq!(decode_chunked_with(tr_over, &ct, |_| {}).unwrap_err(), BodyError::MalformedTrailer);
-        assert_eq!(ChunkedDecoder::new(ct).next_frame(tr_over).unwrap_err(), BodyError::MalformedTrailer);
+        assert_eq!(ChunkedDecoder::new(ct).step(tr_over).unwrap_err(), BodyError::MalformedTrailer);
 
         // 4. Unterminated chunk extension pushing overhead over 100 KiB.
         let co = cfg();
@@ -1436,9 +1473,10 @@ mod tests {
         let mut d = ChunkedDecoder::new(co);
         let mut pos = 0usize;
         let err = loop {
-            match d.next_frame(&buf[pos..]) {
-                Ok(Frame::Data(_)) => { pos += d.last_advance(); }
-                Ok(Frame::End { .. }) => panic!("unexpected End"),
+            match d.step(&buf[pos..]) {
+                Ok(Step::Data { consumed, .. }) => { pos += consumed; }
+                Ok(Step::End { .. }) => panic!("unexpected End"),
+                Ok(Step::Incomplete { .. }) => panic!("unexpected Incomplete"),
                 Err(e) => break e,
             }
         };
@@ -1457,7 +1495,7 @@ mod tests {
         tbuf.extend_from_slice(b"X-Last: ");
         tbuf.extend_from_slice(&[b'b'; 2992]);
         assert_eq!(decode_chunked_with(&tbuf, &co, |_| {}).unwrap_err(), BodyError::OverheadTooLarge);
-        assert_eq!(ChunkedDecoder::new(co).next_frame(&tbuf).unwrap_err(), BodyError::OverheadTooLarge);
+        assert_eq!(ChunkedDecoder::new(co).step(&tbuf).unwrap_err(), BodyError::OverheadTooLarge);
     }
     #[test]
     fn swar_trailer_step_all_alignments_and_edge_cases() {
@@ -1520,6 +1558,82 @@ mod tests {
             assert!(!msg.is_empty());
             assert_ne!(msg, dbg, "Display must be human-readable, not raw Debug");
         }
+    }
+    #[test]
+    fn crlf_error_display_and_core_error() {
+        fn assert_core_error<E: core::error::Error>(_: &E) {}
+        for err in [CrlfError::Incomplete, CrlfError::Invalid] {
+            assert_core_error(&err);
+            let msg = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(!msg.is_empty());
+            assert_ne!(msg, dbg, "CrlfError Display must be human-readable, not raw Debug");
+        }
+    }
+    #[test]
+    fn chunked_overhead_too_large_keeps_is_done_false() {
+        let c = cfg();
+        // 1. Zero-chunk fast path triggering OverheadTooLarge on the terminal "0;ext\r\n\r\n".
+        let mut buf_zero = Vec::new();
+        // 99 chunks * 1031 bytes = 102,069 bytes (< 102,400), 99 decoded bytes.
+        for _ in 0..99 {
+            buf_zero.extend_from_slice(b"1;");
+            buf_zero.extend_from_slice(&[b'e'; 1024]);
+            buf_zero.extend_from_slice(b"\r\nX\r\n");
+        }
+        // Terminal zero chunk with extension pushes total read >= 102,400 (102,069 + 505 = 102,574).
+        buf_zero.extend_from_slice(b"0;");
+        buf_zero.extend_from_slice(&[b'e'; 499]);
+        buf_zero.extend_from_slice(b"\r\n\r\n");
+
+        let mut d_zero = ChunkedDecoder::new(c);
+        let mut pos = 0usize;
+        let err = loop {
+            match d_zero.step(&buf_zero[pos..]) {
+                Ok(Step::Data { consumed, .. }) => pos += consumed,
+                Ok(Step::End { .. }) => panic!("expected OverheadTooLarge on zero-chunk fast path"),
+                Ok(Step::Incomplete { .. }) => panic!("unexpected Incomplete"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, BodyError::OverheadTooLarge);
+        assert!(!d_zero.is_done(), "is_done() must be false after fatal OverheadTooLarge in finish_zero_chunk");
+
+        // 2. Trailer termination path triggering OverheadTooLarge on final blank CRLF.
+        let mut buf_trailer = b"0\r\n".to_vec();
+        let mut tline = b"X-Pad: ".to_vec();
+        tline.extend_from_slice(&[b'a'; 4000]);
+        tline.extend_from_slice(b"\r\n");
+        // 26 lines * 4009 + 3 + 2 = 104,239 >= 102,400, 0 decoded bytes.
+        for _ in 0..26 {
+            buf_trailer.extend_from_slice(&tline);
+        }
+        buf_trailer.extend_from_slice(b"\r\n");
+
+        let mut d_trailer = ChunkedDecoder::new(c);
+        assert_eq!(d_trailer.step(&buf_trailer).unwrap_err(), BodyError::OverheadTooLarge);
+        assert!(!d_trailer.is_done(), "is_done() must be false after fatal OverheadTooLarge in decode_trailers_slow");
+    }
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_next_frame_and_derives_work() {
+        let c = cfg();
+        let mut cl = ClDecoder::new(5, c).unwrap();
+        let cl_clone = cl.clone();
+        assert!(!format!("{cl_clone:?}").is_empty());
+        assert_eq!(cl.next_frame(b"hel").unwrap(), Frame::Data(b"hel"));
+        assert_eq!(cl.last_advance(), 3);
+        assert_eq!(cl.total_decoded(), 3);
+
+        let mut ch = ChunkedDecoder::new(c);
+        let ch_clone = ch.clone();
+        assert!(!format!("{ch_clone:?}").is_empty());
+        assert_eq!(ch.next_frame(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), Frame::Data(b"hello"));
+        assert_eq!(ch.last_advance(), 10);
+
+        let ts = TrailerStep { after: 10, eol: 8, colon: 3 };
+        let ts_clone = ts.clone();
+        assert!(!format!("{ts_clone:?}").is_empty());
     }
     #[test]
     fn body_config_const_builders() {

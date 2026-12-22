@@ -42,7 +42,7 @@ pub(crate) const MAX_HEADERS: usize = 48;
 /// never owned copies. `N` is the header capacity; `Request`
 /// is `RequestN<48>`.
 #[repr(C)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestN<const N: usize> {
     /// Number of parsed headers.
     pub count: usize,
@@ -89,7 +89,7 @@ impl<const N: usize> RequestN<N> {
 /// never owned copies. `N` is the header capacity; `Response`
 /// is `ResponseN<48>`.
 #[repr(C)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResponseN<const N: usize> {
     /// Number of parsed headers.
     pub count: usize,
@@ -1802,16 +1802,15 @@ mod span_response_tests {
             if expected != SecureError::BareLineEnding {
                 if let Ok(n) = parse_request(buf, &mut raw) {
                     if n <= cfg.max_head {
-                        let r_val = marbhttp_header_secure::validate_request_headers(
+                        let r_val = marbhttp_header_secure::validate_request_headers_strict(
                             buf,
                             &raw.headers[..raw.count],
                             cfg,
                             Some(raw.path),
                             raw.version,
                             Some(raw.method),
-                            false,
                         );
-                        assert_eq!(r_val.unwrap_err(), expected, "validate_request_headers: {label}");
+                        assert_eq!(r_val.unwrap_err(), expected, "validate_request_headers_strict: {label}");
                     }
                 }
             }
@@ -2082,5 +2081,41 @@ mod span_response_tests {
                 if sr.is_ok() { assert_eq!(o.headers_slice(), s.headers_slice()); }
             }
         }
+    }
+
+    #[test]
+    fn validate_response_headers_delegates_cap_to_config_max_headers() {
+        let mut buf = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..65 {
+            buf.extend_from_slice(format!("X-H-{i}: v{i}\r\n").as_bytes());
+        }
+        buf.extend_from_slice(b"\r\n");
+
+        let mut resp = ResponseN::<128>::default();
+        parse_response(&buf, &mut resp).unwrap();
+        assert_eq!(resp.count, 65);
+
+        // Allowed when config.max_headers >= 65.
+        let cfg_allow = SecureConfig::new().with_max_headers(128);
+        assert!(validate_response_headers(&buf, &resp.headers, resp.count, &cfg_allow, resp.version, Some(resp.code)).is_ok());
+
+        // Exceeding config.max_headers returns TooLarge (not Parse(Invalid)).
+        let cfg_cap = SecureConfig::new().with_max_headers(64);
+        assert_eq!(
+            validate_response_headers(&buf, &resp.headers, resp.count, &cfg_cap, resp.version, Some(resp.code)).unwrap_err(),
+            SecureError::TooLarge
+        );
+
+        // Out-of-bounds count still returns Parse(Invalid).
+        assert_eq!(
+            validate_response_headers(&buf, &resp.headers[..10], 11, &cfg_allow, resp.version, Some(resp.code)).unwrap_err(),
+            SecureError::Parse(ParseError::Invalid)
+        );
+
+        // Verify RequestN, ResponseN, and ParserConfig PartialEq/Eq derives.
+        let mut resp2 = ResponseN::<128>::default();
+        parse_response(&buf, &mut resp2).unwrap();
+        assert_eq!(resp, resp2);
+        assert_eq!(crate::ParserConfig::default(), crate::ParserConfig::default());
     }
 }
