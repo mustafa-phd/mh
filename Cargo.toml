@@ -1,0 +1,3 @@
+[workspace]
+members = ["marbhttp-header", "marbhttp-header-secure", "marbhttp-body", "marbhttp-body-secure", "bench"]
+resolver = "2"
