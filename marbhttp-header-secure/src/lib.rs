@@ -1309,20 +1309,40 @@ fn pchar_path_query_scalar(pq: &[u8], browser: bool) -> bool {
     }
     true
 }
-// Secure only: Normal keeps its wider byte rule (33..=126).
-// '%' must open a valid pct sequence (2 hex digits); every
-// other byte must be pchar, '/' or '?'.
-#[inline(always)]
-fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
+#[cold]
+#[inline(never)]
+fn pchar_path_query_hybrid_slow(pq: &[u8], browser: bool) -> bool {
+    let mut i = 0usize;
     let len = pq.len();
-    if len < 16 {
-        for &b in pq {
-            if !PCHAR[b as usize] {
-                return pchar_path_query_scalar(pq, browser);
-            }
+    while len - i >= 16 {
+        let bad = common_pchar_bad_16(pq[i..i + 16].try_into().unwrap());
+        let bits = u128::from_le_bytes(bad);
+        if bits == 0 {
+            i += 16;
+            continue;
         }
-        return true;
+        i += (bits.trailing_zeros() >> 3) as usize;
+        let b = pq[i];
+        if b == b'%' {
+            if i + 2 >= len || !pq[i + 1].is_ascii_hexdigit() || !pq[i + 2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else if PCHAR[b as usize] || (browser && BROWSER_TARGET_EXTRA[b as usize]) {
+            i += 1;
+        } else {
+            return false;
+        }
     }
+    if i < len {
+        pchar_path_query_scalar(&pq[i..], browser)
+    } else {
+        true
+    }
+}
+#[inline(always)]
+fn pchar_path_query_ge16(pq: &[u8], browser: bool) -> bool {
+    let len = pq.len();
     let mut bad = [0u8; 16];
     let mut s = pq;
     while s.len() >= 32 {
@@ -1349,14 +1369,49 @@ fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
     if u128::from_ne_bytes(bad) == 0 {
         return true;
     }
-    pchar_path_query_scalar(pq, browser)
+    pchar_path_query_hybrid_slow(pq, browser)
+}
+// Secure only: Normal keeps its wider byte rule (33..=126).
+// '%' must open a valid pct sequence (2 hex digits); every
+// other byte must be pchar, '/' or '?'.
+#[inline(always)]
+fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
+    if pq.len() < 16 {
+        for &b in pq {
+            if !PCHAR[b as usize] {
+                return pchar_path_query_scalar(pq, browser);
+            }
+        }
+        return true;
+    }
+    pchar_path_query_ge16(pq, browser)
+}
+#[inline(always)]
+fn pchar_path_query_in_buf(buf: &[u8], off: usize, len: usize, browser: bool) -> bool {
+    let pq = &buf[off..off + len];
+    if len < 16 {
+        if buf.len() - off >= 16 {
+            let chunk: &[u8; 16] = buf[off..off + 16].try_into().unwrap();
+            let bad = common_pchar_bad_16(chunk);
+            let mask = &LEN_MASK_16[len];
+            let mut masked = [0u8; 16];
+            for i in 0..16 {
+                masked[i] = bad[i] & mask[i];
+            }
+            if u128::from_ne_bytes(masked) == 0 {
+                return true;
+            }
+        }
+        return pchar_path_query_scalar(pq, browser);
+    }
+    pchar_path_query_ge16(pq, browser)
 }
 #[inline]
 fn is_connect_method(m: &[u8]) -> bool {
     m.len() == 7 && m.eq_ignore_ascii_case(b"CONNECT")
 }
 #[inline(always)]
-fn validate_request_target_slices(buf: &[u8], m: &[u8], ps: &[u8], host_span: Option<Span>, max_target: usize, allow_browser_target: bool) -> Result<(), SecureError> {
+fn validate_request_target_slices(buf: &[u8], m: &[u8], p: Span, ps: &[u8], host_span: Option<Span>, max_target: usize, allow_browser_target: bool) -> Result<(), SecureError> {
     // Form is a routing decision: a proxy that uses Host and
     // a backend that uses the path authority must agree, so
     // secure mode enforces RFC 9112 §3.2 forms, built from
@@ -1379,7 +1434,7 @@ fn validate_request_target_slices(buf: &[u8], m: &[u8], ps: &[u8], host_span: Op
         if ps.len() == 1 { return Ok(()); }
         // Protocol-relative: starts '//' but is not origin-form.
         if ps[1] == b'/' { return Err(SecureError::MalformedRequestTarget); }
-        if !pchar_path_query(ps, allow_browser_target) { return Err(SecureError::MalformedRequestTarget); }
+        if !pchar_path_query_in_buf(buf, p.off as usize, ps.len(), allow_browser_target) { return Err(SecureError::MalformedRequestTarget); }
         return Ok(());
     }
     validate_request_target_non_origin(buf, m, ps, host_span, allow_browser_target)
@@ -2042,7 +2097,7 @@ impl FramingState {
                 if (seen_cl || seen_te) && is_connect_method(m) { return Err(SecureError::UnexpectedBody); }
                 if let Some(p) = path {
                     let ps = span_bytes(buf, p)?;
-                    validate_request_target_slices(buf, m, ps, host_opt, self.max_target, (f & FS_ALLOW_BROWSER) != 0)?;
+                    validate_request_target_slices(buf, m, p, ps, host_opt, self.max_target, (f & FS_ALLOW_BROWSER) != 0)?;
                 }
             }
         } else if let Some(s) = status {
@@ -2270,7 +2325,18 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
             (h.value, &buf[voff..voff + vlen], has_us, name_kind)
         } else {
             let (vb, s) = trim_slice(&buf[voff..voff + vlen], voff);
-            if !value_control_free(vb) {
+            let value_ok = if vb.len() <= 16 && s + 16 <= buf.len() {
+                let chunk: &[u8; 16] = buf[s..s + 16].try_into().unwrap();
+                let mask = &LEN_MASK_16[vb.len()];
+                let mut bad = [0u8; 16];
+                for i in 0..16 {
+                    bad[i] = chunk[i].wrapping_sub(0x20).saturating_sub(0x5e) & mask[i];
+                }
+                u128::from_ne_bytes(bad) == 0 || value_control_free_scalar(vb)
+            } else {
+                value_control_free(vb)
+            };
+            if !value_ok {
                 return Err(framing.deferred_host_or(buf, SecureError::MalformedHeaderValue));
             }
             let (has_us, name_kind) = match classify_name_core::<true>(buf, noff, nlen) {
@@ -2842,6 +2908,66 @@ mod tests {
     }
 
     #[test]
+    fn strict_short_value_masked_and_near_eof() {
+        let cfg_relaxed_crlf = cfg().with_strict_crlf(false);
+        let cases: &[(u8, bool)] = &[
+            (b'A', true),
+            (b' ', true),
+            (b'~', true),
+            (b'\t', true),
+            (0x80, true),
+            (0xff, true),
+            (0x00, false),
+            (0x01, false),
+            (0x0a, false),
+            (0x0d, false),
+            (0x1f, false),
+            (0x7f, false),
+        ];
+        // Lengths covering empty, 1, 7, 8, 15, 16 (masked fast path), and 17 (fallback).
+        for &len in &[0usize, 1, 7, 8, 15, 16, 17] {
+            // Mid-buffer: trailing poison controls immediately after value must be masked out.
+            for trailing in [&b"\x00\x7f\x01\r\n\r\n                "[..], &b""[..]] {
+                let mut buf = b"X-Val: ".to_vec();
+                let voff = buf.len();
+                buf.extend(core::iter::repeat_n(b'a', len));
+                buf.extend_from_slice(trailing);
+                let hdrs = [Header {
+                    name: Span { off: 0, len: 5 },
+                    value: Span { off: voff as u32, len: len as u32 },
+                }];
+                assert!(
+                    validate_response_headers(&buf, &hdrs, &cfg_relaxed_crlf, 1, Some(200)).is_ok(),
+                    "valid len={len} trailing_len={}",
+                    trailing.len()
+                );
+                if len == 0 {
+                    continue;
+                }
+                for &(byte, expect_ok) in cases {
+                    // Skip SP/TAB at endpoints when len==1 because trim_slice trims them.
+                    let positions: &[usize] = if len == 1 { &[0] } else { &[0, len / 2, len - 1] };
+                    for &pos in positions {
+                        let mut b2 = buf.clone();
+                        b2[voff + pos] = byte;
+                        let res = validate_response_headers(&b2, &hdrs, &cfg_relaxed_crlf, 1, Some(200));
+                        if expect_ok {
+                            assert!(res.is_ok(), "ok byte {byte:#x} at {pos}/{len} trailing={}", trailing.len());
+                        } else {
+                            assert_eq!(
+                                res.unwrap_err(),
+                                SecureError::MalformedHeaderValue,
+                                "bad byte {byte:#x} at {pos}/{len} trailing={}",
+                                trailing.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parse_content_length_edge_cases() {
         assert_eq!(parse_content_length(b""), None);
         assert_eq!(parse_content_length(b"0"), Some(0));
@@ -3000,6 +3126,72 @@ mod tests {
             trunc[0] = b'/';
             trunc[len - 1] = b'%';
             assert!(!pchar_path_query(&trunc, false), "trailing % at len={len}");
+            trunc[len - 2] = b'%';
+            trunc[len - 1] = b'2';
+            assert!(!pchar_path_query(&trunc, false), "trailing %2 at len={len}");
+        }
+        // pchar_path_query_in_buf: lengths 0..=17 with poison bytes past off+len and near-EOF slices.
+        for len in 0..=17usize {
+            for &(prefix_len, suffix) in &[
+                (4usize, &b"\x00\x7f #\x0a\xff                "[..]),
+                (0usize, &b""[..]),
+                (3usize, &b"\x00"[..]),
+            ] {
+                let mut buf = vec![b'X'; prefix_len];
+                let off = buf.len();
+                buf.extend(core::iter::repeat_n(b'a', len));
+                if len > 0 {
+                    buf[off] = b'/';
+                }
+                buf.extend_from_slice(suffix);
+                for browser in [false, true] {
+                    assert_eq!(
+                        pchar_path_query_in_buf(&buf, off, len, browser),
+                        pchar_path_query_scalar(&buf[off..off + len], browser),
+                        "in_buf plain len={len} suffix={} browser={browser}",
+                        suffix.len()
+                    );
+                }
+                if len > 0 {
+                    for &b in &[b'%', b'!', b'@', b'~', b'[', b'\\', b'#', b' ', 0x00, 0x7f, 0x80] {
+                        for pos in [0, len / 2, len - 1] {
+                            let mut b2 = buf.clone();
+                            b2[off + pos] = b;
+                            for browser in [false, true] {
+                                assert_eq!(
+                                    pchar_path_query_in_buf(&b2, off, len, browser),
+                                    pchar_path_query_scalar(&b2[off..off + len], browser),
+                                    "in_buf byte={b:#x} at {pos}/{len} suffix={} browser={browser}",
+                                    suffix.len()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Hybrid SIMD slow-path table: multi-chunk %XX, consecutive %XX, rare pchars, browser extras, bad hex, truncations.
+        let hybrid_cases: &[(&[u8], bool, bool)] = &[
+            (b"/api/v1/users/john%20doe/profile?redirect=https%3A%2F%2Fexample.com%2Fa%2Fb&k=v", true, true),
+            (b"/utf8/%E4%B8%AD%E6%96%87/0123456789abcdef/more%2Fsegments%3Fx%3D1", true, true),
+            (b"/rare/!item/@user/$price/~home/0123456789abcdef/!@~", true, true),
+            (b"/browser/0123456789abcdef/[a]\\b/0123456789abcdef/%20", false, true),
+            (b"/badhex/0123456789abcdef/%2G/0123456789abcdef", false, false),
+            (b"/badhex/0123456789abcdef/%G2/0123456789abcdef", false, false),
+            (b"/trunc/0123456789abcdef/0123456789abcde%", false, false),
+            (b"/trunc/0123456789abcdef/0123456789abcd%2", false, false),
+            (b"/ctrl/0123456789abcdef/%20/0123456789abcdef\x00", false, false),
+            (b"/hash/0123456789abcdef/%20/0123456789abcdef#frag", false, false),
+            (b"/space/0123456789abcdef/%20/0123456789abcdef x", false, false),
+            (b"/hi/0123456789abcdef/%20/0123456789abcdef\x80", false, false),
+        ];
+        for &(path, exp_strict, exp_browser) in hybrid_cases {
+            assert_eq!(pchar_path_query(path, false), exp_strict, "strict {:?}", String::from_utf8_lossy(path));
+            assert_eq!(pchar_path_query(path, true), exp_browser, "browser {:?}", String::from_utf8_lossy(path));
+            assert_eq!(pchar_path_query(path, false), pchar_path_query_scalar(path, false));
+            assert_eq!(pchar_path_query(path, true), pchar_path_query_scalar(path, true));
+            assert_eq!(pchar_path_query_in_buf(path, 0, path.len(), false), exp_strict);
+            assert_eq!(pchar_path_query_in_buf(path, 0, path.len(), true), exp_browser);
         }
     }
 
