@@ -404,6 +404,8 @@ const NAME_TRANSFER_ENCODING: (u64, u64) = (pack8(b"transfer-encoding", 0), pack
 const CONN_KEEP_ALIVE_0: u64 = pack8(b"keep-ali", 0);
 const CONN_KEEP_ALIVE_1: u16 = u16::from_le_bytes(*b"ve");
 const CONN_CLOSE_0: u32 = u32::from_le_bytes(*b"clos");
+const TE_CHUNKED_0: u32 = u32::from_le_bytes(*b"chun");
+const TE_CHUNKED_1: u16 = u16::from_le_bytes(*b"ke");
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NameKind { Other, Host, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
 #[inline(always)]
@@ -489,14 +491,25 @@ fn classify_name_core<const VALIDATE_TCHAR: bool>(buf: &[u8], noff: usize, nlen:
         };
         return Ok((has_us, kind));
     }
-    if VALIDATE_TCHAR && !tchar_name_valid(&buf[noff..noff + nlen]) {
-        return Err(SecureError::MalformedHeaderName);
-    }
     if nlen == 17 {
         let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
         let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
         let last = buf[noff + 16];
-        let has_us = ((word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0) || last == b'_';
+        let has_us = if VALIDATE_TCHAR {
+            if swar_alnum_hyphen_masked(w0, SWAR_H8)
+                && swar_alnum_hyphen_masked(w1, SWAR_H8)
+                && (last.is_ascii_alphanumeric() || last == b'-')
+            {
+                false
+            } else {
+                for &b in &buf[noff..noff + 17] {
+                    if !TE_TOKEN_CHARS[b as usize] { return Err(SecureError::MalformedHeaderName); }
+                }
+                ((word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0) || last == b'_'
+            }
+        } else {
+            ((word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) != 0) || last == b'_'
+        };
         let kind = if (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
             && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
             && (last | 0x20) == b'g'
@@ -509,30 +522,72 @@ fn classify_name_core<const VALIDATE_TCHAR: bool>(buf: &[u8], noff: usize, nlen:
     }
     if nlen <= 24 {
         if noff + 24 <= buf.len() {
+            let m2_bytes = u64::MAX >> (64 - 8 * (nlen - 16));
             let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
             let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
-            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap())
-                & (u64::MAX >> (64 - 8 * (nlen - 16)));
-            let has_us = (word_has_mask(w0, b'_') | word_has_mask(w1, b'_') | word_has_mask(w2, b'_')) != 0;
+            let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap()) & m2_bytes;
+            let has_us = if VALIDATE_TCHAR {
+                if swar_alnum_hyphen_masked(w0, SWAR_H8)
+                    && swar_alnum_hyphen_masked(w1, SWAR_H8)
+                    && swar_alnum_hyphen_masked(w2, m2_bytes & SWAR_H8)
+                {
+                    false
+                } else {
+                    for &b in &buf[noff..noff + nlen] {
+                        if !TE_TOKEN_CHARS[b as usize] { return Err(SecureError::MalformedHeaderName); }
+                    }
+                    (word_has_mask(w0, b'_') | word_has_mask(w1, b'_') | word_has_mask(w2, b'_')) != 0
+                }
+            } else {
+                (word_has_mask(w0, b'_') | word_has_mask(w1, b'_') | word_has_mask(w2, b'_')) != 0
+            };
             return Ok((has_us, NameKind::Other));
+        }
+        if VALIDATE_TCHAR && !tchar_name_valid(&buf[noff..noff + nlen]) {
+            return Err(SecureError::MalformedHeaderName);
         }
         return Ok((slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other));
     }
     if nlen <= 32 {
         if noff + 32 <= buf.len() {
+            let m3_bytes = u64::MAX >> (64 - 8 * (nlen - 24));
             let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
             let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
             let w2 = u64::from_le_bytes(buf[noff + 16..noff + 24].try_into().unwrap());
-            let w3 = u64::from_le_bytes(buf[noff + 24..noff + 32].try_into().unwrap())
-                & (u64::MAX >> (64 - 8 * (nlen - 24)));
-            let has_us = (word_has_mask(w0, b'_')
-                | word_has_mask(w1, b'_')
-                | word_has_mask(w2, b'_')
-                | word_has_mask(w3, b'_'))
-                != 0;
+            let w3 = u64::from_le_bytes(buf[noff + 24..noff + 32].try_into().unwrap()) & m3_bytes;
+            let has_us = if VALIDATE_TCHAR {
+                if swar_alnum_hyphen_masked(w0, SWAR_H8)
+                    && swar_alnum_hyphen_masked(w1, SWAR_H8)
+                    && swar_alnum_hyphen_masked(w2, SWAR_H8)
+                    && swar_alnum_hyphen_masked(w3, m3_bytes & SWAR_H8)
+                {
+                    false
+                } else {
+                    for &b in &buf[noff..noff + nlen] {
+                        if !TE_TOKEN_CHARS[b as usize] { return Err(SecureError::MalformedHeaderName); }
+                    }
+                    (word_has_mask(w0, b'_')
+                        | word_has_mask(w1, b'_')
+                        | word_has_mask(w2, b'_')
+                        | word_has_mask(w3, b'_'))
+                        != 0
+                }
+            } else {
+                (word_has_mask(w0, b'_')
+                    | word_has_mask(w1, b'_')
+                    | word_has_mask(w2, b'_')
+                    | word_has_mask(w3, b'_'))
+                    != 0
+            };
             return Ok((has_us, NameKind::Other));
         }
+        if VALIDATE_TCHAR && !tchar_name_valid(&buf[noff..noff + nlen]) {
+            return Err(SecureError::MalformedHeaderName);
+        }
         return Ok((slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other));
+    }
+    if VALIDATE_TCHAR && !tchar_name_valid(&buf[noff..noff + nlen]) {
+        return Err(SecureError::MalformedHeaderName);
     }
     Ok((slice_has_byte(&buf[noff..noff + nlen], b'_'), NameKind::Other))
 }
@@ -620,14 +675,20 @@ fn trim_span_slow(slice: &[u8], off: usize) -> (usize, usize) {
 /// Trims SP/TAB from both ends of a span; returns (offset, length).
 #[inline(always)]
 pub fn trim_span(buf: &[u8], off: usize, len: usize) -> (usize, usize) {
-    let slice = &buf[off..off + len];
-    if slice.is_empty() {
-        return (off, 0);
+    let mut slice = &buf[off..off + len];
+    let mut s = off;
+    if let Some((&b' ', rest)) = slice.split_first() {
+        slice = rest;
+        s += 1;
     }
-    if slice[0] != b' ' && slice[0] != b'\t' && slice[len - 1] != b' ' && slice[len - 1] != b'\t' {
-        return (off, len);
+    let l = slice.len();
+    if l == 0 {
+        return (s, 0);
     }
-    trim_span_slow(slice, off)
+    if slice[0] != b' ' && slice[0] != b'\t' && slice[l - 1] != b' ' && slice[l - 1] != b'\t' {
+        return (s, l);
+    }
+    trim_span_slow(slice, s)
 }
 // Same OWS trim, on a slice instead of a span: one helper
 // for te_chunked and the Connection check, not two copies
@@ -1191,19 +1252,21 @@ const fn make_browser_target_table() -> [bool; 256] { let mut t = [false; 256]; 
 // Printable characters outside pchar that browsers and
 // applications send unencoded in paths and queries.
 const BROWSER_TARGET_EXTRA: [bool; 256] = make_browser_target_table();
-/// Branchless SWAR check for common RFC 3986 pchar/path/query bytes:
-/// returns 0 iff every byte in `x` is in `0x26..=0x3b` (`&'()*+,-./0-9:;`),
+/// Branchless 16-byte lane check for common RFC 3986 pchar/path/query bytes:
+/// returns `[0; 16]` iff every byte in `chunk` is in `0x26..=0x3b` (`&'()*+,-./0-9:;`),
 /// `0x3d` (`=`), `0x3f` (`?`), `0x41..=0x5a` (`A-Z`), `0x5f` (`_`), or
-/// `0x61..=0x7a` (`a-z`), all of which are in `PCHAR`.
+/// `0x61..=0x7a` (`a-z`), all of which are in `PCHAR`. Auto-vectorizes to SSE2.
 #[inline(always)]
-fn swar_common_pchar_bad(x: u64) -> u64 {
-    let f = x | 0x2020_2020_2020_2020;
-    let alpha = f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505);
-    // 0x26..=0x3f covers &'()*+,-./0-9:;<=>?; exclude '<' (0x3c) and '>' (0x3e).
-    let r = x.wrapping_add(0x5a5a_5a5a_5a5a_5a5a) & !x.wrapping_add(0x4040_4040_4040_4040);
-    let lt_gt = word_has_mask(x | 0x0202_0202_0202_0202, b'>');
-    let us = swar_zero_mask(x, b'_');
-    (x | !(alpha | r | us) | lt_gt) & SWAR_H8
+fn common_pchar_bad_16(chunk: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let b = chunk[i];
+        let alpha = (b | 0x20).wrapping_sub(b'a') < 26;
+        let range = (b.wrapping_sub(0x26) < 26) & ((b | 2) != b'>');
+        let ok = alpha | range | (b == b'_');
+        out[i] = u8::from(!ok);
+    }
+    out
 }
 #[cold]
 #[inline(never)]
@@ -1226,7 +1289,7 @@ fn pchar_path_query_scalar(pq: &[u8], browser: bool) -> bool {
 #[inline(always)]
 fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
     let len = pq.len();
-    if len < 8 {
+    if len < 16 {
         for &b in pq {
             if !PCHAR[b as usize] {
                 return pchar_path_query_scalar(pq, browser);
@@ -1234,21 +1297,22 @@ fn pchar_path_query(pq: &[u8], browser: bool) -> bool {
         }
         return true;
     }
-    let mut bad = 0u64;
-    let mut i = 0usize;
-    while i + 16 <= len {
-        bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[i..i + 8].try_into().unwrap()));
-        bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[i + 8..i + 16].try_into().unwrap()));
-        i += 16;
+    let mut bad = [0u8; 16];
+    let (chunks, rem) = pq.as_chunks::<16>();
+    for chunk in chunks {
+        let lane_bad = common_pchar_bad_16(chunk);
+        for i in 0..16 {
+            bad[i] |= lane_bad[i];
+        }
     }
-    if i + 8 <= len {
-        bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[i..i + 8].try_into().unwrap()));
-        i += 8;
+    if !rem.is_empty() {
+        let tail: &[u8; 16] = pq[len - 16..].try_into().unwrap();
+        let lane_bad = common_pchar_bad_16(tail);
+        for i in 0..16 {
+            bad[i] |= lane_bad[i];
+        }
     }
-    if i < len {
-        bad |= swar_common_pchar_bad(u64::from_ne_bytes(pq[len - 8..len].try_into().unwrap()));
-    }
-    if bad == 0 {
+    if bad == [0u8; 16] {
         return true;
     }
     pchar_path_query_scalar(pq, browser)
@@ -1365,23 +1429,35 @@ fn value_control_free_scalar(s: &[u8]) -> bool {
 #[inline]
 pub fn value_control_free(value: &[u8]) -> bool {
     let len = value.len();
-    if len < 8 {
+    if len < 16 {
+        if len >= 8 {
+            let mut acc = [0u8; 8];
+            let first: &[u8; 8] = value[..8].try_into().unwrap();
+            let last: &[u8; 8] = value[len - 8..].try_into().unwrap();
+            for i in 0..8 {
+                acc[i] = first[i].wrapping_sub(0x20).saturating_sub(0x5e)
+                    | last[i].wrapping_sub(0x20).saturating_sub(0x5e);
+            }
+            if acc == [0u8; 8] {
+                return true;
+            }
+            return value_control_free_scalar(value);
+        }
         for &b in value {
             if !(b == 9 || b > 31) || b == 127 { return false; }
         }
         return true;
     }
-    let mut bad = 0u64;
-    let (chunks, rem) = value.as_chunks::<8>();
-    for chunk in chunks {
-        let x = u64::from_ne_bytes(*chunk);
-        bad |= x | x.wrapping_add(0x0101_0101_0101_0101) | !x.wrapping_add(0x6060_6060_6060_6060);
+    let mut bad = 0u8;
+    for &b in &value[..len & !15] {
+        bad |= b.wrapping_sub(0x20).saturating_sub(0x5e);
     }
-    if !rem.is_empty() {
-        let x = u64::from_ne_bytes(value[len - 8..len].try_into().unwrap());
-        bad |= x | x.wrapping_add(0x0101_0101_0101_0101) | !x.wrapping_add(0x6060_6060_6060_6060);
+    if (len & 15) != 0 {
+        for &b in &value[len - 16..] {
+            bad |= b.wrapping_sub(0x20).saturating_sub(0x5e);
+        }
     }
-    if (bad & SWAR_H8) == 0 {
+    if bad == 0 {
         return true;
     }
     value_control_free_scalar(value)
@@ -1456,16 +1532,29 @@ fn connection_lists_framing_header_slow(val: &[u8]) -> bool {
     false
 }
 
+/// Packed word-at-a-time check for the two overwhelmingly common single-token
+/// `Connection` values: `"keep-alive"` (10 bytes) and `"close"` (5 bytes).
+/// Mask `0x2020_2000_2020_2020` keeps byte 4 (`'-'`) exact so `0x0d` (`'\r'`)
+/// cannot fold into `0x2d` (`'-'`).
+#[inline(always)]
+fn is_common_connection_value(val: &[u8]) -> bool {
+    if val.len() == 10 {
+        let v0 = u64::from_le_bytes(val[0..8].try_into().unwrap()) | 0x2020_2000_2020_2020;
+        let v1 = u16::from_le_bytes(val[8..10].try_into().unwrap()) | 0x2020;
+        v0 == CONN_KEEP_ALIVE_0 && v1 == CONN_KEEP_ALIVE_1
+    } else if val.len() == 5 {
+        let v0 = u32::from_le_bytes(val[0..4].try_into().unwrap()) | 0x2020_2020;
+        v0 == CONN_CLOSE_0 && (val[4] | 0x20) == b'e'
+    } else {
+        false
+    }
+}
+
 /// Fast Connection header token check: rejects any token equal (case-insensitively)
 /// to `content-length`, `transfer-encoding`, or `host`.
-#[inline]
+#[inline(always)]
 fn connection_lists_framing_header(val: &[u8]) -> bool {
-    // Fast-path the two overwhelmingly common single-token values:
-    // "keep-alive" (10 bytes) and "close" (5 bytes).
-    if val.len() == 10 && val.eq_ignore_ascii_case(b"keep-alive") {
-        return false;
-    }
-    if val.len() == 5 && val.eq_ignore_ascii_case(b"close") {
+    if is_common_connection_value(val) {
         return false;
     }
     connection_lists_framing_header_slow(val)
@@ -1630,13 +1719,28 @@ impl FramingState {
                 let w0 = u64::from_le_bytes(buf[noff..noff + 8].try_into().unwrap());
                 let w1 = u64::from_le_bytes(buf[noff + 8..noff + 16].try_into().unwrap());
                 let last = buf[noff + 16];
-                if (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) == 0
-                    && last != b'_'
-                    && !((w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
+                if (word_has_mask(w0, b'_') | word_has_mask(w1, b'_')) == 0 && last != b'_' {
+                    if (w0 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.0
                         && (w1 | 0x2020_2020_2020_2020) == NAME_TRANSFER_ENCODING.1
-                        && (last | 0x20) == b'g')
-                {
-                    return;
+                        && (last | 0x20) == b'g'
+                    {
+                        let voff = value.off as usize;
+                        let vlen = value.len as usize;
+                        if version == 1
+                            && (self.flags & FS_SEEN_TE) == 0
+                            && vlen == 7
+                            && (voff as u64 + 7) <= buf.len() as u64
+                        {
+                            let v0 = u32::from_le_bytes(buf[voff..voff + 4].try_into().unwrap()) | 0x2020_2020;
+                            let v1 = u16::from_le_bytes(buf[voff + 4..voff + 6].try_into().unwrap()) | 0x2020;
+                            if v0 == TE_CHUNKED_0 && v1 == TE_CHUNKED_1 && (buf[voff + 6] | 0x20) == b'd' {
+                                self.flags |= FS_SEEN_TE | FS_IS_CHUNKED;
+                                return;
+                            }
+                        }
+                    } else {
+                        return;
+                    }
                 }
             } else if nlen <= 24 {
                 if noff + 24 <= buf.len() {
@@ -1708,19 +1812,51 @@ impl FramingState {
     #[inline]
     pub fn crlf_ok(&self) -> bool { self.crlf_ok }
 
+    #[cold]
+    #[inline(never)]
+    fn deferred_host_or(&mut self, buf: &[u8], fallback: SecureError) -> SecureError {
+        if !self.flush_deferred_host(buf) {
+            return self.error.unwrap_or(SecureError::MalformedHost);
+        }
+        fallback
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_framing_cold(
+        &mut self,
+        buf: &[u8],
+        name_bytes: &[u8],
+        val_bytes: &[u8],
+        val_span: Span,
+        version: u8,
+        (has_us, name_kind): (bool, NameKind),
+    ) -> Result<(), SecureError> {
+        if !self.flush_deferred_host(buf) {
+            return Err(self.error.unwrap_or(SecureError::MalformedHost));
+        }
+        self.apply_framing_slices(name_bytes, val_bytes, val_span, version, has_us, name_kind)
+    }
+
     #[inline(always)]
-    fn apply_framing(&mut self, buf: &[u8], name_span: Span, value_span: Span, version: u8, has_us: bool, name_kind: NameKind) -> Result<(), SecureError> {
+    fn apply_framing_slices(
+        &mut self,
+        name_bytes: &[u8],
+        val_bytes: &[u8],
+        value_span: Span,
+        version: u8,
+        has_us: bool,
+        name_kind: NameKind,
+    ) -> Result<(), SecureError> {
         if has_us {
-            let noff = name_span.off as usize;
-            let nlen = name_span.len as usize;
-            check_underscore_name((self.flags & FS_STRICT_NO_US) != 0, &buf[noff..noff + nlen])?;
+            check_underscore_name((self.flags & FS_STRICT_NO_US) != 0, name_bytes)?;
         }
         match name_kind {
             NameKind::Host => {
                 if (self.flags & FS_RESPONSE) == 0 {
                     if (self.flags & FS_SEEN_HOST) != 0 { return Err(SecureError::DuplicateHost); }
                     self.flags |= FS_SEEN_HOST;
-                    if !host_valid(span_bytes(buf, value_span)?) { return Err(SecureError::MalformedHost); }
+                    if !host_valid(val_bytes) { return Err(SecureError::MalformedHost); }
                     self.host_span = value_span;
                 }
             }
@@ -1731,7 +1867,7 @@ impl FramingState {
                 // backend still frames on it, so the two sides
                 // desync. Token equality only, never substring:
                 // "XContent-Length" is a different token.
-                if connection_lists_framing_header(span_bytes(buf, value_span)?) {
+                if connection_lists_framing_header(val_bytes) {
                     return Err(SecureError::ConnectionListsFramingHeader);
                 }
             }
@@ -1740,7 +1876,7 @@ impl FramingState {
                     self.flags |= FS_SEEN_UPGRADE;
                     self.upgrade_span = value_span;
                 }
-                if (self.flags & FS_SEEN_UPGRADE_H2C) == 0 && upgrade_value_has_h2c(span_bytes(buf, value_span)?) {
+                if (self.flags & FS_SEEN_UPGRADE_H2C) == 0 && upgrade_value_has_h2c(val_bytes) {
                     self.flags |= FS_SEEN_UPGRADE_H2C;
                 }
             }
@@ -1748,7 +1884,7 @@ impl FramingState {
             NameKind::ContentLength => {
                 if (self.flags & FS_SEEN_CL) != 0 { return Err(SecureError::DuplicateContentLength); }
                 self.flags |= FS_SEEN_CL;
-                let cl = parse_content_length(span_bytes(buf, value_span)?).ok_or(SecureError::MalformedContentLength)?;
+                let cl = parse_content_length(val_bytes).ok_or(SecureError::MalformedContentLength)?;
                 if cl > self.max_content_length { return Err(SecureError::ContentLengthTooLarge); }
                 self.cl_value = cl;
             }
@@ -1758,12 +1894,33 @@ impl FramingState {
                 // TE in HTTP/1.0 has no chunked framing,
                 // for requests and responses.
                 if version == 0 { return Err(SecureError::MalformedTransferEncoding); }
-                if !te_chunked(span_bytes(buf, value_span)?, (self.flags & FS_ALLOW_TE_LIST) != 0) { return Err(SecureError::MalformedTransferEncoding); }
+                if !te_chunked(val_bytes, (self.flags & FS_ALLOW_TE_LIST) != 0) { return Err(SecureError::MalformedTransferEncoding); }
                 self.flags |= FS_IS_CHUNKED;
             }
             NameKind::Other => {}
         }
         Ok(())
+    }
+
+    #[inline(always)]
+    fn apply_framing(&mut self, buf: &[u8], name_span: Span, value_span: Span, version: u8, has_us: bool, name_kind: NameKind) -> Result<(), SecureError> {
+        let noff = name_span.off as usize;
+        let nlen = name_span.len as usize;
+        let name_bytes = &buf[noff..noff + nlen];
+        if has_us {
+            check_underscore_name((self.flags & FS_STRICT_NO_US) != 0, name_bytes)?;
+        }
+        if name_kind == NameKind::Other {
+            return Ok(());
+        }
+        let val_bytes = if matches!(name_kind, NameKind::Http2Settings)
+            || (name_kind == NameKind::Host && (self.flags & FS_RESPONSE) != 0)
+        {
+            &[]
+        } else {
+            span_bytes(buf, value_span)?
+        };
+        self.apply_framing_slices(name_bytes, val_bytes, value_span, version, false, name_kind)
     }
 
     /// Post-header verdicts and the metadata: a recorded error
@@ -2011,39 +2168,68 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
         // a caller-constructed header list could carry forged
         // spans. Never index with them unchecked.
         if (noff as u64 + nlen as u64) > buf_len || (voff as u64 + vlen as u64) > buf_len {
-            return Err(SecureError::Parse(ParseError::Invalid));
+            return Err(framing.deferred_host_or(buf, SecureError::Parse(ParseError::Invalid)));
         }
-        if nlen > max_name || vlen > max_value { return Err(SecureError::TooLarge); }
+        if nlen > max_name || vlen > max_value {
+            return Err(framing.deferred_host_or(buf, SecureError::TooLarge));
+        }
         // empty name checked explicitly: tchar is 1*tchar, not
         // *tchar, so the tchar loop below is vacuous for
         // nlen==0. Parser-derived names are never empty.
-        if nlen == 0 { return Err(SecureError::MalformedHeaderName); }
+        if nlen == 0 {
+            return Err(framing.deferred_host_or(buf, SecureError::MalformedHeaderName));
+        }
         if check_crlf {
             let vend = voff + vlen;
             if !(vend + 1 < buf.len() && buf[vend] == b'\r' && buf[vend + 1] == b'\n') {
-                check_header_eol_strict_slow(buf, vend)?;
+                if let Err(e) = check_header_eol_strict_slow(buf, vend) {
+                    return Err(framing.deferred_host_or(buf, e));
+                }
             }
         }
-        let (val_span, has_us, name_kind) = if TRUST_SYNTAX {
+        let (val_span, val_bytes, has_us, name_kind) = if TRUST_SYNTAX {
             let (has_us, name_kind) = classify_name_core::<false>(buf, noff, nlen).unwrap_or((false, NameKind::Other));
-            (h.value, has_us, name_kind)
+            (h.value, &buf[voff..voff + vlen], has_us, name_kind)
         } else {
             let (s, l) = trim_span(buf, voff, vlen);
-            if !value_control_free(&buf[s..s + l]) { return Err(SecureError::MalformedHeaderValue); }
-            let (has_us, name_kind) = classify_name_core::<true>(buf, noff, nlen)?;
-            (Span { off: s as u32, len: l as u32 }, has_us, name_kind)
+            let vb = &buf[s..s + l];
+            if !value_control_free(vb) {
+                return Err(framing.deferred_host_or(buf, SecureError::MalformedHeaderValue));
+            }
+            let (has_us, name_kind) = match classify_name_core::<true>(buf, noff, nlen) {
+                Ok(pair) => pair,
+                Err(e) => return Err(framing.deferred_host_or(buf, e)),
+            };
+            (Span { off: s as u32, len: l as u32 }, vb, has_us, name_kind)
         };
-        // Framing: underscore rule + dispatch, in the shared
-        // FramingState the fused parse also feeds.
+        // Framing: inline first-Host deferral and common Connection fast paths;
+        // outline all remaining framing headers to a single cold helper so the
+        // hot loop stays compact without an indirect jump table or XMM spills.
         if name_kind != NameKind::Other || has_us {
-            framing.apply_framing(buf, h.name, val_span, version, has_us, name_kind)?;
+            if !has_us {
+                if name_kind == NameKind::Host {
+                    if (framing.flags & (FS_RESPONSE | FS_SEEN_HOST)) == 0 {
+                        framing.flags |= FS_SEEN_HOST | FS_HOST_UNCHECKED;
+                        framing.host_span = val_span;
+                        continue;
+                    }
+                    if (framing.flags & FS_RESPONSE) != 0 {
+                        continue;
+                    }
+                } else if name_kind == NameKind::Connection && is_common_connection_value(val_bytes) {
+                    continue;
+                }
+            }
+            framing.apply_framing_cold(buf, &buf[noff..noff + nlen], val_bytes, val_span, version, (has_us, name_kind))?;
         }
     }
     if check_crlf {
         if let Some(last) = headers.last() {
             let j = last.value.off as usize + last.value.len as usize;
             if !(j + 3 < buf.len() && buf[j] == b'\r' && buf[j + 1] == b'\n' && buf[j + 2] == b'\r' && buf[j + 3] == b'\n') {
-                check_blank_line_strict_slow(buf, j)?;
+                if let Err(e) = check_blank_line_strict_slow(buf, j) {
+                    return Err(framing.deferred_host_or(buf, e));
+                }
             }
         }
     }
@@ -2666,7 +2852,8 @@ fn ref_host_valid(value: &[u8]) -> bool {
 
     #[test]
     fn value_control_free_swar_positions_and_lengths() {
-        for len in 1..=45 {
+        assert!(value_control_free(b""));
+        for len in (0..=96).chain([217, 231]) {
             let base = vec![b'a'; len];
             assert!(value_control_free(&base), "printable len={len}");
             for pos in 0..len {
@@ -2681,6 +2868,20 @@ fn ref_host_valid(value: &[u8]) -> bool {
                     let mut v = base.clone();
                     v[pos] = bad_byte;
                     assert!(!value_control_free(&v), "bad byte {bad_byte:#x} at {pos}/{len}");
+                }
+            }
+        }
+        // Exhaustive 0..=255 at every offset inside 8-byte, 16-byte, and 32-byte slices.
+        for len in [8usize, 16, 32] {
+            for pos in 0..len {
+                for b in 0u8..=255 {
+                    let mut v = vec![b'x'; len];
+                    v[pos] = b;
+                    assert_eq!(
+                        value_control_free(&v),
+                        value_control_free_scalar(&v),
+                        "parity mismatch for byte {b:#x} at {pos}/{len}"
+                    );
                 }
             }
         }
@@ -2746,7 +2947,7 @@ fn ref_host_valid(value: &[u8]) -> bool {
 
     #[test]
     fn pchar_path_query_swar_boundaries() {
-        for len in 1..=36 {
+        for len in 1..=64 {
             let mut p = vec![b'a'; len];
             p[0] = b'/';
             assert!(pchar_path_query(&p, false), "plain path len={len}");
@@ -2757,12 +2958,36 @@ fn ref_host_valid(value: &[u8]) -> bool {
                     assert!(!pchar_path_query(&pb, false), "bad {bad:#x} at {pos}/{len}");
                     assert!(!pchar_path_query(&pb, true), "browser bad {bad:#x} at {pos}/{len}");
                 }
-                // Browser-extra char rejected when browser=false, accepted when browser=true
+                // Rare PCHAR bytes outside the 16-byte fast-path set must still be accepted via scalar fallback.
+                for rare in *b"!$@~" {
+                    let mut pr = p.clone();
+                    pr[pos] = rare;
+                    assert!(pchar_path_query(&pr, false), "rare pchar {rare:#x} at {pos}/{len}");
+                }
+                // Browser-extra char rejected when browser=false, accepted when browser=true.
                 let mut pe = p.clone();
                 pe[pos] = b'[';
                 assert!(!pchar_path_query(&pe, false), "extra '[' at {pos}/{len}");
                 assert!(pchar_path_query(&pe, true), "browser extra '[' at {pos}/{len}");
             }
+        }
+        // Valid and malformed %XX triplets at 16-byte chunk and tail boundaries (15, 16, 17, 31, 32, 33, 60).
+        for len in [15usize, 16, 17, 31, 32, 33, 60] {
+            for pos in 1..len.saturating_sub(2) {
+                let mut ok = vec![b'a'; len];
+                ok[0] = b'/';
+                ok[pos] = b'%';
+                ok[pos + 1] = b'2';
+                ok[pos + 2] = b'F';
+                assert!(pchar_path_query(&ok, false), "valid %2F at {pos}/{len}");
+                let mut bad = ok.clone();
+                bad[pos + 2] = b'G';
+                assert!(!pchar_path_query(&bad, false), "malformed %2G at {pos}/{len}");
+            }
+            let mut trunc = vec![b'a'; len];
+            trunc[0] = b'/';
+            trunc[len - 1] = b'%';
+            assert!(!pchar_path_query(&trunc, false), "trailing % at len={len}");
         }
     }
 
@@ -3106,27 +3331,80 @@ fn ref_host_valid(value: &[u8]) -> bool {
             let wrapped = [b' ', b'\t', ctrl, b'a', ctrl, b'\t', b' '];
             assert_eq!(trim_span(&wrapped, 0, wrapped.len()), (2, 3), "ctrl {ctrl:#x} inside OWS");
         }
+        // Single leading space inline fast path and edge cases.
+        assert_eq!(trim_span(b" value", 0, 6), (1, 5));
+        assert_eq!(trim_span(b" x", 0, 2), (1, 1));
+        assert_eq!(trim_span(b" value ", 0, 7), (1, 5));
+        assert_eq!(trim_span(b" \tvalue", 0, 7), (2, 5));
+        assert_eq!(trim_span(b" \r", 0, 2), (1, 1));
+        assert_eq!(trim_span(b" \x0b", 0, 2), (1, 1));
+
+        // Exhaustive parity with trim_span_slow across OWS and control bytes up to length 4.
+        let alphabet = [b' ', b'\t', b'a', b'\r', b'\n', 0x0b];
+        for len in 0..=4usize {
+            let total = alphabet.len().pow(len as u32);
+            for mut idx in 0..total {
+                let mut buf = vec![b'Z'; len + 2];
+                for i in 0..len {
+                    buf[i + 1] = alphabet[idx % alphabet.len()];
+                    idx /= alphabet.len();
+                }
+                assert_eq!(
+                    trim_span(&buf, 1, len),
+                    trim_span_slow(&buf[1..1 + len], 1),
+                    "trim_span mismatch on {:?}",
+                    &buf[1..1 + len]
+                );
+            }
+        }
+
+        // Raw post-colon spans vs pre-trimmed spans produce identical results in untrusted validators.
+        let req = b"GET /x HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\n\r\n";
+        let raw_hs = split(req);
+        let trimmed_hs: Vec<Header> = raw_hs
+            .iter()
+            .map(|h| {
+                let (s, l) = trim_span_slow(&req[h.value.off as usize..(h.value.off + h.value.len) as usize], h.value.off as usize);
+                Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
+            })
+            .collect();
+        assert_eq!(
+            validate_request_headers_strict(req, &raw_hs, &cfg(), Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })),
+            validate_request_headers_strict(req, &trimmed_hs, &cfg(), Some(Span { off: 4, len: 2 }), 1, Some(Span { off: 0, len: 3 })),
+        );
+        let resp = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\n";
+        let raw_rhs = split(resp);
+        let trimmed_rhs: Vec<Header> = raw_rhs
+            .iter()
+            .map(|h| {
+                let (s, l) = trim_span_slow(&resp[h.value.off as usize..(h.value.off + h.value.len) as usize], h.value.off as usize);
+                Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
+            })
+            .collect();
+        assert_eq!(
+            validate_response_headers(resp, &raw_rhs, &cfg(), 1, Some(200)),
+            validate_response_headers(resp, &trimmed_rhs, &cfg(), 1, Some(200)),
+        );
     }
 
     #[test]
     fn swar_common_pchar_underscore_and_rfc3986_parity() {
-        // Every byte accepted by swar_common_pchar_bad must be in PCHAR.
+        // Every byte accepted by common_pchar_bad_16 must be in PCHAR.
         for b in 0u8..=255 {
-            let word = u64::from_ne_bytes([b; 8]);
-            if swar_common_pchar_bad(word) == 0 {
-                assert!(PCHAR[b as usize], "swar_common_pchar_bad accepted non-PCHAR byte {b:#x}");
+            if common_pchar_bad_16(&[b; 16]) == [0u8; 16] {
+                assert!(PCHAR[b as usize], "common_pchar_bad_16 accepted non-PCHAR byte {b:#x}");
             }
         }
-        // '_' (0x5f) and '=' (0x3d) must stay on the SWAR fast path (return 0).
-        assert_eq!(swar_common_pchar_bad(u64::from_ne_bytes(*b"/api_v1=")), 0);
-        assert_eq!(swar_common_pchar_bad(u64::from_ne_bytes(*b"user_id_")), 0);
+        // '_' (0x5f) and '=' (0x3d) must stay on the 16-byte fast path (return all zeros).
+        assert_eq!(common_pchar_bad_16(b"/api_v1=user_id_"), [0u8; 16]);
+        assert_eq!(common_pchar_bad_16(b"user_id_/api_v1="), [0u8; 16]);
 
         // Adjacent bytes around '_' (0x5f): '\\' (0x5c), '^' (0x5e), '`' (0x60) must be flagged.
-        for bad in *b"\\^`[]" {
-            let mut w = *b"user_id_";
-            for pos in 0..8 {
+        for bad in *b"\\^`[]<>" {
+            let mut w = *b"user_id_user_id_";
+            for pos in 0..16 {
                 w[pos] = bad;
-                assert_ne!(swar_common_pchar_bad(u64::from_ne_bytes(w)), 0, "SWAR must flag {bad:#x} at {pos}");
+                assert_ne!(common_pchar_bad_16(&w), [0u8; 16], "16B classifier must flag {bad:#x} at {pos}");
                 w[pos] = b'_';
             }
         }
@@ -3703,17 +3981,17 @@ fn ref_host_valid(value: &[u8]) -> bool {
             assert!(pchar_path_query(p, true), "browser must accept short {:?}", String::from_utf8_lossy(p));
         }
 
-        // Exhaustive 0..=255 SWAR check at every byte lane (including adjacent to '_' to verify no borrow).
+        // Exhaustive 0..=255 check at every byte lane of common_pchar_bad_16.
         for b in 0u8..=255 {
-            for pos in 0..8 {
-                let mut w = *b"________";
+            for pos in 0..16 {
+                let mut w = *b"________________";
                 w[pos] = b;
-                let bad = swar_common_pchar_bad(u64::from_ne_bytes(w));
-                if bad == 0 {
-                    assert!(PCHAR[b as usize], "swar_common_pchar_bad accepted non-PCHAR {b:#x} at lane {pos}");
+                let bad = common_pchar_bad_16(&w);
+                if bad == [0u8; 16] {
+                    assert!(PCHAR[b as usize], "common_pchar_bad_16 accepted non-PCHAR {b:#x} at lane {pos}");
                 }
                 if matches!(b, b'<' | b'>' | b'\\' | b'^' | b'`' | b'[' | b']') || !(0x20..0x7f).contains(&b) {
-                    assert_ne!(bad, 0, "swar_common_pchar_bad must reject {b:#x} at lane {pos}");
+                    assert_ne!(bad, [0u8; 16], "common_pchar_bad_16 must reject {b:#x} at lane {pos}");
                 }
             }
         }
@@ -3778,5 +4056,211 @@ fn ref_host_valid(value: &[u8]) -> bool {
         assert!(!_swar::is_transfer_encoding_17(b"transfer_encoding"));
         assert!(!_swar::is_transfer_encoding_17(b"transfer-encodin"));
         assert!(!_swar::is_transfer_encoding_17(b"transfer-encodingx"));
+    }
+
+    #[test]
+    fn connection_word_mask_fast_path_and_edge_cases() {
+        // Common single-token values (all case variants).
+        for ok in [b"keep-alive".as_slice(), b"Keep-Alive", b"KEEP-ALIVE", b"kEeP-aLiVe", b"close", b"Close", b"CLOSE", b"closE"] {
+            assert!(is_common_connection_value(ok), "expected fast-path match for {:?}", String::from_utf8_lossy(ok));
+            assert!(!connection_lists_framing_header(ok));
+        }
+        // Non-letter bit-5 edge cases must NOT match the word-mask fast path.
+        for non_fast in [
+            b"keep\ralive".as_slice(),
+            b"KEEP\rALIVE",
+            b"keep_alive",
+            b"keep\x00alive",
+            b"clos\x05",
+            b"\x0blose",
+            b"keep-alive ",
+            b" close",
+        ] {
+            assert!(!is_common_connection_value(non_fast), "must not fast-path {:?}", non_fast);
+        }
+        // Forbidden framing header tokens must still be rejected.
+        for bad in [
+            b"host".as_slice(),
+            b"Host",
+            b"keep-alive, content-length",
+            b"transfer-encoding",
+            b"close, Host",
+        ] {
+            assert!(connection_lists_framing_header(bad), "must reject {:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn inline_transfer_encoding_chunked_fast_path_and_fallbacks() {
+        let c = cfg();
+        let path = Span { off: 4, len: 2 };
+
+        // Mixed-case Transfer-Encoding: chunked handled inline on HTTP/1.1.
+        for req in [
+            b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"GET /x HTTP/1.1\r\nHost: a.com\r\ntransfer-encoding: Chunked\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: a.com\r\nTRANSFER-ENCODING: CHUNKED\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: cHuNkEd\r\n\r\n",
+        ] {
+            let meta = feed_request(req, &c, path).expect("valid chunked TE should succeed");
+            assert!(meta.is_chunked);
+        }
+
+        // Duplicate Transfer-Encoding falls through to header_slow.
+        assert_eq!(
+            feed_request(
+                b"GET /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+                &c,
+                path,
+            )
+            .unwrap_err(),
+            SecureError::DuplicateTransferEncoding,
+        );
+
+        // HTTP/1.0 Transfer-Encoding: chunked rejected via header_slow.
+        let mut st10 = FramingState::new(&c);
+        let b10 = b"GET /x HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n";
+        st10.header(b10, Span { off: 17, len: 17 }, Span { off: 36, len: 7 }, 0, true);
+        assert_eq!(st10.error(), Some(SecureError::MalformedTransferEncoding));
+
+        // Combined Content-Length + Transfer-Encoding rejected in finish().
+        assert_eq!(
+            feed_request(
+                b"GET /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+                &c,
+                path,
+            )
+            .unwrap_err(),
+            SecureError::ContentLengthAndTransferEncoding,
+        );
+
+        // Deferred Host error precedence when malformed Host precedes Transfer-Encoding.
+        for req in [
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nTransfer-Encoding: gzip\r\n\r\n",
+        ] {
+            assert_eq!(feed_request(req, &c, path).unwrap_err(), SecureError::MalformedHost);
+        }
+    }
+
+    #[test]
+    fn fused_classify_name_core_17_to_33_bytes() {
+        for len in [17usize, 18, 23, 24, 25, 31, 32, 33] {
+            // Pure alnum-hyphen with trailing padding (full word loads in bounds).
+            let mut padded = vec![b'X'; len];
+            padded[1] = b'-';
+            padded[len - 1] = b'9';
+            padded.extend_from_slice(b": val\r\n\r\n");
+            assert_eq!(classify_name_core::<true>(&padded, 0, len), Ok((false, NameKind::Other)), "padded alnum len={len}");
+
+            // Pure alnum-hyphen at exact end of buffer (boundary fallback).
+            let exact = &padded[..len];
+            assert_eq!(classify_name_core::<true>(exact, 0, len), Ok((false, NameKind::Other)), "exact alnum len={len}");
+
+            // Valid non-alnum tchar symbols (!, ., ~, $).
+            for pos in [0, 8, 16, len - 1] {
+                let mut sym = padded.clone();
+                sym[pos] = b'!';
+                assert_eq!(classify_name_core::<true>(&sym, 0, len), Ok((false, NameKind::Other)), "sym padded {pos}/{len}");
+                assert_eq!(classify_name_core::<true>(&sym[..len], 0, len), Ok((false, NameKind::Other)), "sym exact {pos}/{len}");
+
+                // Underscore detected.
+                let mut us = padded.clone();
+                us[pos] = b'_';
+                assert_eq!(classify_name_core::<true>(&us, 0, len), Ok((true, NameKind::Other)), "us padded {pos}/{len}");
+                assert_eq!(classify_name_core::<true>(&us[..len], 0, len), Ok((true, NameKind::Other)), "us exact {pos}/{len}");
+
+                // Invalid bytes (space, control, semicolon) rejected.
+                for bad in [b' ', b'\r', b';', 0x7f, 0x80] {
+                    let mut inv = padded.clone();
+                    inv[pos] = bad;
+                    assert_eq!(classify_name_core::<true>(&inv, 0, len), Err(SecureError::MalformedHeaderName), "inv padded {bad:#x} at {pos}/{len}");
+                    assert_eq!(classify_name_core::<true>(&inv[..len], 0, len), Err(SecureError::MalformedHeaderName), "inv exact {bad:#x} at {pos}/{len}");
+                }
+            }
+        }
+        // 17-byte Transfer-Encoding classified accurately under VALIDATE_TCHAR=true.
+        let te = b"Transfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(classify_name_core::<true>(te, 0, 17), Ok((false, NameKind::TransferEncoding)));
+        let te_bad = b"Transfer\rEncoding: chunked\r\n\r\n";
+        assert_eq!(classify_name_core::<true>(te_bad, 0, 17), Err(SecureError::MalformedHeaderName));
+    }
+
+    #[test]
+    fn validate_headers_loop_deferred_host_first_error_precedence() {
+        let c = cfg();
+        let method = Some(Span { off: 0, len: 3 });
+        let path = Some(Span { off: 4, len: 2 });
+
+        // 1. Malformed Host followed by DuplicateHost, DuplicateContentLength, ConnectionListsFramingHeader.
+        for req in [
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nHost: ok.com\r\n\r\n".as_slice(),
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: host\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: keep-alive, content-length\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: bad..host\r\nConnection: transfer-encoding\r\n\r\n",
+        ] {
+            let hs = split(req);
+            assert_eq!(
+                validate_request_headers_strict(req, &hs, &c, path, 1, method).unwrap_err(),
+                SecureError::MalformedHost,
+                "strict precedence for {:?}",
+                String::from_utf8_lossy(req)
+            );
+            let trimmed: Vec<Header> = hs
+                .iter()
+                .map(|h| {
+                    let (s, l) = trim_span(req, h.value.off as usize, h.value.len as usize);
+                    Header { name: h.name, value: Span { off: s as u32, len: l as u32 } }
+                })
+                .collect();
+            assert_eq!(
+                validate_preparsed_request_headers(req, &trimmed, &c, path, 1, method).unwrap_err(),
+                SecureError::MalformedHost,
+                "preparsed precedence for {:?}",
+                String::from_utf8_lossy(req)
+            );
+        }
+
+        // 2. Malformed Host followed by TooLarge.
+        let small = c.with_max_value(10);
+        let req_large = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Big: 0123456789abcdef\r\n\r\n";
+        let hs_large = split(req_large);
+        assert_eq!(validate_request_headers_strict(req_large, &hs_large, &small, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+        assert_eq!(validate_preparsed_request_headers(req_large, &hs_large, &small, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+
+        // 3. Malformed Host followed by MalformedHeaderName (empty name and non-tchar name).
+        let req_bad_name = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nBad;Name: ok\r\n\r\n";
+        assert_eq!(validate_request_headers_strict(req_bad_name, &split(req_bad_name), &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+        let req_empty_name = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX: ok\r\n\r\n";
+        let mut hs_empty = split(req_empty_name);
+        hs_empty[1].name.len = 0;
+        assert_eq!(validate_request_headers_strict(req_empty_name, &hs_empty, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+        assert_eq!(validate_preparsed_request_headers(req_empty_name, &hs_empty, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+
+        // 4. Malformed Host followed by MalformedHeaderValue (control byte).
+        let req_bad_val = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Ctrl: \x01\r\n\r\n";
+        assert_eq!(validate_request_headers_strict(req_bad_val, &split(req_bad_val), &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+
+        // 5. Malformed Host followed by BareLineEnding (on later header and on blank line).
+        let req_bare_hdr = b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Bare: ok\n\r\n";
+        let hs_bare_hdr = vec![
+            Header { name: Span { off: 17, len: 4 }, value: Span { off: 22, len: 10 } },
+            Header { name: Span { off: 34, len: 6 }, value: Span { off: 41, len: 3 } },
+        ];
+        assert_eq!(validate_request_headers_strict(req_bare_hdr, &hs_bare_hdr, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+        let req_bare_blank = b"GET /x HTTP/1.1\r\nHost: bad..host\r\n\n";
+        let hs_bare_blank = vec![Header { name: Span { off: 17, len: 4 }, value: Span { off: 22, len: 10 } }];
+        assert_eq!(validate_request_headers_strict(req_bare_blank, &hs_bare_blank, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+
+        // 6. Malformed Host followed by out-of-bounds Parse(Invalid).
+        let req_oob = b"GET /x HTTP/1.1\r\nHost: bad..host\r\n\r\n";
+        let hs_oob = vec![
+            Header { name: Span { off: 17, len: 4 }, value: Span { off: 22, len: 10 } },
+            Header { name: Span { off: 999, len: 4 }, value: Span { off: 999, len: 4 } },
+        ];
+        assert_eq!(validate_request_headers_strict(req_oob, &hs_oob, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
+        assert_eq!(validate_preparsed_request_headers(req_oob, &hs_oob, &c, path, 1, method).unwrap_err(), SecureError::MalformedHost);
     }
 }
