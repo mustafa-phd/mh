@@ -107,63 +107,10 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
 
 #[test]
 fn decoder_accessors_and_stacked_te_framing() {
-    let cfg = BodyConfig::new().with_max_body(64);
-    assert!(!cfg.allow_te_list);
-    assert_eq!((ChunkedDecoder::new(cfg).config(), InPlaceChunkedDecoder::new(cfg).config()), (cfg, cfg));
-    let mut d = BodyDecoder::new(F::NoBody, cfg).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.config()), (Some(0), 0, false, cfg));
-    d.reset(F::ContentLength(5)).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(5), 0, false));
-    assert_eq!(d.step(b"hel"), Ok(Step::Data { data: b"hel", consumed: 3 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(2), 3, false));
-    assert_eq!(d.step(b"lo"), Ok(Step::Data { data: b"lo", consumed: 2 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 5, false));
-    d.reset(F::Chunked).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, false));
-    assert_eq!(d.step(b"5\r\nhel"), Ok(Step::Data { data: b"hel", consumed: 6 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (None, 6, 3, false));
-    assert_eq!(d.step(b"lo\r\n0\r\nX-T: 1\r\n\r\n"), Ok(Step::Data { data: b"lo", consumed: 4 }));
-    assert_eq!(d.step(b"0\r\nX-T: 1\r\n\r\n"), Ok(Step::End { trailers: b"X-T: 1\r\n", consumed: 13 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (Some(0), 23, 5, false));
-    d.reset(F::CloseDelimited).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, true));
-    assert_eq!(d.step(b"abc"), Ok(Step::Data { data: b"abc", consumed: 3 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 3, true));
-    assert_eq!(d.finish_eof(), Ok(()));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 3, false));
-    d.reset(F::NoBody).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 0, false));
-
+    test_shared_decoder_accessors(BodyConfig::new().with_max_body(64));
     let (strict, stacked) = (BodyConfig::new(), BodyConfig::new().with_allow_te_list(true));
     assert!(stacked.allow_te_list);
-    type TeCase<'a> = (&'a [(&'a str, &'a [u8])], u8, Result<F, E>, Result<F, E>);
-    let te_cases: &[TeCase<'_>] = &[
-        (&[("Transfer-Encoding", b"chunked")], 1, Ok(F::Chunked), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"gzip, deflate, CHUNKED")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"x-gzip, compress, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b" gzip , \t chunked ")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"gzip, deflate"), ("Transfer-Encoding", b"compress, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"chunked, gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, deflate")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b", chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, , chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked,")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b""), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"bad token, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip;q=1, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked")], 0, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked"), ("Content-Length", b"5")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Content-Length", b"5"), ("Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-    ];
-    for &(pairs, ver, exp_strict, exp_stacked) in te_cases {
+    for &(pairs, ver, exp_strict, exp_stacked) in shared_te_and_ows_cases() {
         let hdrs: Vec<_> = pairs.iter().map(|&(name, value)| marbhttp_header::Header { name, value }).collect();
         assert_eq!(framing_from_request_headers(&hdrs, ver), exp_strict);
         assert_eq!(framing_from_request_headers_with_config(&hdrs, ver, &strict), exp_strict);
@@ -173,8 +120,8 @@ fn decoder_accessors_and_stacked_te_framing() {
         assert_eq!(BodyDecoder::from_request_headers(&hdrs, ver, stacked).map(|u| u.framing()), exp_stacked);
         assert_eq!(BodyDecoder::from_response_headers(&hdrs, ver, 200, M::Other, stacked).map(|u| u.framing()), exp_stacked);
     }
-    let req_raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
-    let resp_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+    let req_raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked \r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    let resp_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\t\r\n\r\n2\r\nok\r\n0\r\n\r\n";
     let (mut req, mut resp) = (marbhttp_header::span::Request::default(), marbhttp_header::span::Response::default());
     let (hl, rhl) = (marbhttp_header::span::parse_request(req_raw, &mut req).unwrap(), marbhttp_header::span::parse_response(resp_raw, &mut resp).unwrap());
     assert_eq!((framing_from_request(req_raw, &req), framing_from_response(resp_raw, &resp, M::Other)), (Err(E::FramingConflict), Err(E::FramingConflict)));

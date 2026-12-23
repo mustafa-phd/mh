@@ -88,59 +88,64 @@ fn framing_streaming_dos_resets_and_bounds() {
 
 #[test]
 fn secure_decoder_accessors_and_stacked_te_framing() {
-    let cfg = C::new().with_max_body(64);
-    assert!(!cfg.allow_te_list);
-    assert_eq!((SecureChunkedDecoder::new(cfg).config(), SecureInPlaceChunkedDecoder::new(cfg).config()), (cfg, cfg));
-    let mut d = SecureBodyDecoder::new(F::NoBody, cfg).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.config()), (Some(0), 0, false, cfg));
-    d.reset(F::ContentLength(4)).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(4), 0, false));
-    assert_eq!(d.step(b"ab"), Ok(Step::Data { data: b"ab", consumed: 2 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(2), 2, false));
-    assert_eq!(d.step(b"cd"), Ok(Step::Data { data: b"cd", consumed: 2 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 4, false));
-    d.reset(F::Chunked).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, false));
-    assert_eq!(d.step(b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\n"), Ok(Step::Data { data: b"hi", consumed: 7 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (None, 7, 2, false));
-    assert_eq!(d.step(b"0\r\nX-Ok: 1\r\n\r\n"), Ok(Step::End { trailers: b"X-Ok: 1\r\n", consumed: 14 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (Some(0), 21, 2, false));
-    d.reset(F::CloseDelimited).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, true));
-    assert_eq!(d.step(b"xy"), Ok(Step::Data { data: b"xy", consumed: 2 }));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 2, true));
-    assert_eq!(d.finish_eof(), Ok(()));
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 2, false));
-    d.reset(F::NoBody).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 0, false));
-
-    let (strict, stacked) = (C::new(), C::new().with_allow_te_list(true));
+    test_shared_decoder_accessors(C::new().with_max_body(64));
+    let (strict, stacked, lenient) = (C::new(), C::new().with_allow_te_list(true), C::new().with_strict_no_underscores(false));
     assert!(stacked.allow_te_list);
-    type TeCase<'a> = (&'a [(&'a [u8], &'a [u8])], u8, Result<F, E>, Result<F, E>);
-    let te_cases: &[TeCase<'_>] = &[
-        (&[(b"Transfer-Encoding", b"chunked")], 1, Ok(F::Chunked), Ok(F::Chunked)),
-        (&[(b"Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[(b"Transfer-Encoding", b"gzip"), (b"Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[(b"Transfer-Encoding", b"x-gzip, deflate"), (b"Transfer-Encoding", b"compress, CHUNKED")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[(b"Transfer-Encoding", b"chunked, gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"chunked"), (b"Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"chunked"), (b"Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"gzip, , chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"gzip;q=1, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"gzip, chunked")], 0, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[(b"Transfer-Encoding", b"gzip, chunked"), (b"Content-Length", b"5")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-    ];
-    for &(pairs, ver, exp_strict, exp_stacked) in te_cases {
-        assert_eq!(framing_from_secure_request_headers(pairs.iter().copied(), ver, &strict), exp_strict);
-        assert_eq!(framing_from_secure_request_headers(pairs.iter().copied(), ver, &stacked), exp_stacked);
-        assert_eq!(framing_from_secure_response_headers(pairs.iter().copied(), ver, 200, M::Other, &stacked), exp_stacked);
-        assert_eq!(SecureBodyDecoder::from_request_headers(pairs.iter().copied(), ver, strict).map(|u| u.framing()), exp_strict);
-        assert_eq!(SecureBodyDecoder::from_request_headers(pairs.iter().copied(), ver, stacked).map(|u| u.framing()), exp_stacked);
-        assert_eq!(SecureBodyDecoder::from_response_headers(pairs.iter().copied(), ver, 200, M::Other, stacked).map(|u| u.framing()), exp_stacked);
+    for &(pairs, ver, exp_strict, exp_stacked) in shared_te_and_ows_cases() {
+        let raw: Vec<_> = pairs.iter().map(|&(n, v)| (n.as_bytes(), v)).collect();
+        assert_eq!(framing_from_secure_headers(raw.iter().copied(), ver, F::NoBody, &strict), exp_strict);
+        assert_eq!(framing_from_secure_request_headers(raw.iter().copied(), ver, &strict), exp_strict);
+        assert_eq!(framing_from_secure_request_headers(raw.iter().copied(), ver, &stacked), exp_stacked);
+        assert_eq!(framing_from_secure_response_headers(raw.iter().copied(), ver, 200, M::Other, &stacked), exp_stacked);
+        assert_eq!(SecureBodyDecoder::from_request_headers(raw.iter().copied(), ver, strict).map(|u| u.framing()), exp_strict);
+        assert_eq!(SecureBodyDecoder::from_request_headers(raw.iter().copied(), ver, stacked).map(|u| u.framing()), exp_stacked);
+        assert_eq!(SecureBodyDecoder::from_response_headers(raw.iter().copied(), ver, 200, M::Other, stacked).map(|u| u.framing()), exp_stacked);
     }
-    assert_eq!(framing_from_secure_response_headers([(b"Transfer-Encoding".as_slice(), b"gzip, chunked".as_slice())], 1, 204, M::Other, &stacked), Ok(F::NoBody));
-    let mut dec = SecureBodyDecoder::from_request_headers([(b"Transfer-Encoding".as_slice(), b"gzip, chunked".as_slice())], 1, stacked).unwrap();
+
+    // CWE-444 raw-header underscore obfuscation, bodyless responses (1xx/204/304/HEAD/CONNECT), and HTTP/1.x version bounds across all 5 entry points.
+    let check_all_5_err = |hdrs: &[(&[u8], &[u8])], ver: u8, code: u16, method: M, cfg: C| {
+        assert_eq!(framing_from_secure_headers(hdrs.iter().copied(), ver, F::NoBody, &cfg), Err(E::FramingConflict));
+        assert_eq!(framing_from_secure_request_headers(hdrs.iter().copied(), ver, &cfg), Err(E::FramingConflict));
+        assert_eq!(framing_from_secure_response_headers(hdrs.iter().copied(), ver, code, method, &cfg), Err(E::FramingConflict));
+        assert_eq!(SecureBodyDecoder::from_request_headers(hdrs.iter().copied(), ver, cfg).map(|u| u.framing()), Err(E::FramingConflict));
+        assert_eq!(SecureBodyDecoder::from_response_headers(hdrs.iter().copied(), ver, code, method, cfg).map(|u| u.framing()), Err(E::FramingConflict));
+    };
+    for obf in [b"Content_Length".as_slice(), b"Transfer_Encoding", b"H_o_s_t", b"C_o_n_n_e_c_t_i_o_n", b"U_p_g_r_a_d_e", b"Http2_Settings", b"C_o_n_t_e_n_t_-_L_e_n_g_t_h"] {
+        check_all_5_err(&[(obf, b"5")], 1, 200, M::Other, strict);
+        check_all_5_err(&[(obf, b"5")], 1, 200, M::Other, lenient);
+        check_all_5_err(&[(obf, b"5")], 1, 204, M::Other, lenient);
+        check_all_5_err(&[(obf, b"5")], 1, 200, M::Head, lenient);
+    }
+    check_all_5_err(&[(b"X_Custom", b"1")], 1, 200, M::Other, strict);
+    assert_eq!(framing_from_secure_request_headers([(b"X_Custom".as_slice(), b"1".as_slice())], 1, &lenient), Ok(F::NoBody));
+    assert_eq!(framing_from_secure_response_headers([(b"X_Custom".as_slice(), b"1".as_slice())], 1, 204, M::Other, &lenient), Ok(F::NoBody));
+    for bad_ver in [2u8, 9u8] {
+        check_all_5_err(&[], bad_ver, 200, M::Other, strict);
+        check_all_5_err(&[], bad_ver, 204, M::Other, strict);
+        check_all_5_err(&[], bad_ver, 200, M::Head, strict);
+    }
+    type BodylessCase<'a> = (&'a [(&'a [u8], &'a [u8])], u16, M, C, Result<F, E>);
+    let bodyless_cases: &[BodylessCase<'_>] = &[
+        (&[], 100, M::Other, strict, Ok(F::NoBody)),
+        (&[(b"Content-Length", b"5")], 100, M::Other, strict, Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"chunked")], 199, M::Other, strict, Err(E::FramingConflict)),
+        (&[], 204, M::Other, strict, Ok(F::NoBody)),
+        (&[(b"Content-Length", b"0")], 204, M::Other, strict, Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"gzip, chunked")], 204, M::Other, stacked, Err(E::FramingConflict)),
+        (&[(b"Content-Length", b"10")], 304, M::Other, strict, Ok(F::NoBody)),
+        (&[(b"Transfer-Encoding", b"chunked")], 304, M::Other, strict, Err(E::FramingConflict)),
+        (&[(b"Content-Length", b"10"), (b"Transfer-Encoding", b"chunked")], 304, M::Other, strict, Err(E::FramingConflict)),
+        (&[(b"Content-Length", b"10")], 200, M::Head, strict, Ok(F::NoBody)),
+        (&[(b"Transfer-Encoding", b"gzip, chunked")], 200, M::Head, stacked, Ok(F::NoBody)),
+        (&[(b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")], 200, M::Head, strict, Err(E::FramingConflict)),
+        (&[(b"Content-Length", b"10")], 200, M::Connect, strict, Ok(F::NoBody)),
+        (&[(b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")], 200, M::Connect, strict, Err(E::FramingConflict)),
+    ];
+    for &(hdrs, code, method, cfg, exp) in bodyless_cases {
+        assert_eq!(framing_from_secure_response_headers(hdrs.iter().copied(), 1, code, method, &cfg), exp);
+        assert_eq!(SecureBodyDecoder::from_response_headers(hdrs.iter().copied(), 1, code, method, cfg).map(|u| u.framing()), exp);
+    }
+
+    let mut dec = SecureBodyDecoder::from_request_headers([(b"Transfer-Encoding".as_slice(), b"gzip, chunked ".as_slice())], 1, stacked).unwrap();
     assert_eq!(drive_uni(&mut dec, b"3\r\nabc\r\n0\r\nX-Ok: 1\r\n\r\n", 3, false).unwrap(), (b"abc".to_vec(), 22, b"X-Ok: 1\r\n".to_vec()));
 }

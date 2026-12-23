@@ -59,6 +59,7 @@
 //! ```
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 use marbhttp_header::span::{Header as SpanHeader, RequestN, ResponseN};
 use marbhttp_header::Header as SliceHeader;
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17};
@@ -533,35 +534,28 @@ _define_types! { @items
 
 #[inline(always)]
 fn parse_fast_size(s: &[u8]) -> Option<(usize, u64)> {
-    let &[b0, b1, b2, b3, b4, _, _, ..] = s else {
-        return None;
-    };
-    let d0 = HEX_LUT[b0 as usize];
-    if d0 >= 16 {
+    if s.len() < 7 {
         return None;
     }
-    let (mut sz, mut i) = (d0 as u64, 1usize);
-    let d1 = HEX_LUT[b1 as usize];
-    if d1 < 16 {
-        sz = (sz << 4) | d1 as u64;
-        i = 2;
-        let d2 = HEX_LUT[b2 as usize];
-        if d2 < 16 {
-            sz = (sz << 4) | d2 as u64;
-            i = 3;
-            let d3 = HEX_LUT[b3 as usize];
-            if d3 < 16 {
-                sz = (sz << 4) | d3 as u64;
-                i = 4;
-                let d4 = HEX_LUT[b4 as usize];
-                if d4 < 16 {
-                    sz = (sz << 4) | d4 as u64;
-                    i = 5;
-                }
+    let (mut sz, mut i) = (0u64, 0usize);
+    while i < 5 {
+        let b = s[i];
+        let d = b.wrapping_sub(b'0');
+        if d < 10 {
+            sz = (sz << 4) | d as u64;
+        } else if b == b'\r' {
+            break;
+        } else {
+            let h = (b | 0x20).wrapping_sub(b'a');
+            if h < 6 {
+                sz = (sz << 4) | (h + 10) as u64;
+            } else {
+                return None;
             }
         }
+        i += 1;
     }
-    if sz == 0 || u16::from_le_bytes([s[i], s[i + 1]]) != u16::from_le_bytes(*b"\r\n") {
+    if sz == 0 || s[i] != b'\r' || s[i + 1] != b'\n' {
         return None;
     }
     Some((i + 2, sz))
@@ -697,8 +691,13 @@ impl ChunkedPullCore {
         };
         Ok(Step::Data { data, consumed: self.commit_advance(adv).map_err(E::from)? })
     }
+    /// Fast-path chunk step for streaming pull decoders (`ChunkedDecoder` / `SecureChunkedDecoder`).
+    #[doc(hidden)]
     #[inline]
     pub fn step_fast_data<'a>(&mut self, s: &'a [u8], mb: u64) -> Option<(&'a [u8], usize)> {
+        if self.read >= 102_400 && self.read - self.total >= 102_391 {
+            return None;
+        }
         let (hdr, want) = if self.state == PS::Size {
             let (h, sz) = parse_fast_size(s)?;
             if sz > mb - self.total {
@@ -711,29 +710,29 @@ impl ChunkedPullCore {
             return None;
         };
         let after = &s[hdr..];
-        let (take, adv, ns) = if after.len() >= 2 && want <= (after.len() - 2) as u64 {
+        if after.len() >= 2 && want <= (after.len() - 2) as u64 {
             let rsz = want as usize;
             if u16::from_le_bytes([after[rsz], after[rsz + 1]]) != u16::from_le_bytes(*b"\r\n") {
                 return None;
             }
-            (rsz, hdr + rsz + 2, PS::Size)
+            let adv = hdr + rsz + 2;
+            self.remaining = 0;
+            self.total += rsz as u64;
+            self.read += adv as u64;
+            self.state = PS::Size;
+            Some((&after[..rsz], adv))
         } else {
             let av = after.len();
             if av == 0 {
                 return None;
             }
-            if want <= av as u64 {
-                (want as usize, hdr + want as usize, PS::DataCrlf)
-            } else {
-                (av, s.len(), PS::Data)
-            }
-        };
-        let (nt, nr) = (self.total + take as u64, self.read + adv as u64);
-        if nr - nt >= 102_400 && nt < (nr >> 2) {
-            return None;
+            let (take, adv, ns) = if want <= av as u64 { (want as usize, hdr + want as usize, PS::DataCrlf) } else { (av, s.len(), PS::Data) };
+            self.remaining = want - take as u64;
+            self.total += take as u64;
+            self.read += adv as u64;
+            self.state = ns;
+            Some((&after[..take], adv))
         }
-        (self.remaining, self.total, self.read, self.state) = (want - take as u64, nt, nr, ns);
-        Some((&after[..take], adv))
     }
     #[inline(always)]
     pub fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, E: From<BE>>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), tp: &impl BodyPolicy<E>) -> Result<InPlaceStep, E> {
@@ -829,20 +828,23 @@ _define_types! { @items
         true
     }
     #[doc(hidden)] #[inline] pub fn framing_from_header_pairs<'a>(pairs: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, v: u8, d: Framing, allow_te_list: bool) -> R<Framing> { framing_from_pairs(pairs.into_iter().map(Ok), v, d, allow_te_list) }
-    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, v: u8, d: Framing, allow_te_list: bool) -> R<Framing> {
+    #[doc(hidden)] #[inline] pub fn framing_from_fallible_pairs<'a, E: From<BE>>(pairs: impl Iterator<Item = Result<(&'a [u8], &'a [u8]), E>>, v: u8, d: Framing, allow_te_list: bool) -> Result<Framing, E> {
         let (mut cl, mut te, mut chunked) = (None, false, false);
         for pair in pairs {
             let (name, val) = pair?;
-            if name.len() == 14 && is_content_length_14(name) { m!(@e cl.is_none(), BE::FramingConflict); cl = Some(marbhttp_header_secure::parse_content_length(val).ok_or(BE::MalformedContentLength)?); }
-            else if name.len() == 17 && is_transfer_encoding_17(name) {
-                m!(@e v != 0, BE::FramingConflict);
-                if allow_te_list { m!(@e te_list_step(val, &mut chunked), BE::FramingConflict); }
-                else { m!(@e !te && marbhttp_header_secure::te_chunked(val, false), BE::FramingConflict); chunked = true; }
+            if name.len() == 14 && is_content_length_14(name) {
+                m!(@e cl.is_none(), E::from(BE::FramingConflict));
+                cl = Some(marbhttp_header_secure::parse_content_length(trim_ows(val)).ok_or_else(|| E::from(BE::MalformedContentLength))?);
+            } else if name.len() == 17 && is_transfer_encoding_17(name) {
+                m!(@e v != 0, E::from(BE::FramingConflict));
+                if allow_te_list { m!(@e te_list_step(val, &mut chunked), E::from(BE::FramingConflict)); }
+                else { m!(@e !te && marbhttp_header_secure::te_chunked(trim_ows(val), false), E::from(BE::FramingConflict)); chunked = true; }
                 te = true;
             }
         }
-        match (te, chunked, cl) { (true, true, None) => Ok(Framing::Chunked), (true, ..) => Err(BE::FramingConflict), (false, _, c) => Ok(c.map_or(d, Framing::ContentLength)) }
+        match (te, chunked, cl) { (true, true, None) => Ok(Framing::Chunked), (true, ..) => Err(E::from(BE::FramingConflict)), (false, _, c) => Ok(c.map_or(d, Framing::ContentLength)) }
     }
+    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, v: u8, d: Framing, allow_te_list: bool) -> R<Framing> { framing_from_fallible_pairs(pairs, v, d, allow_te_list) }
 }
 
 #[doc(hidden)]
@@ -856,7 +858,9 @@ macro_rules! _define_body_api {
         #[inline(always)] pub fn reset(&mut self) { self.core.reset(); }
         /// Returns total decoded payload bytes emitted so far.
         #[inline(always)] pub fn total_decoded(&self) -> u64 { self.core.total }
-        /// Returns total wire bytes consumed so far.
+        /// Returns total wire bytes consumed so far (including chunked framing overhead).
+        #[inline(always)] pub fn wire_read(&self) -> u64 { self.core.read }
+        /// Alias for [`Self::wire_read`].
         #[inline(always)] pub fn total_read(&self) -> u64 { self.core.read }
         /// Returns `true` once the complete chunked body and trailers have been decoded.
         #[inline(always)] pub fn is_done(&self) -> bool { self.core.is_done() }
@@ -879,7 +883,12 @@ macro_rules! _define_body_api {
         impl $chunked {
             $crate::_define_body_api!(@ch_common $cfg, $err);
             #[cold] #[inline(never)] fn step_slow<'a>(core: &mut $crate::ChunkedPullCore, c: &$cfg, buf: &'a [u8]) -> core::result::Result<$crate::Step<'a>, $err> { core.step_slow_with(buf, c) }
-            #[inline] fn step_core_with<'a>(core: &mut $crate::ChunkedPullCore, c: &$cfg, buf: &'a [u8]) -> core::result::Result<$crate::Step<'a>, $err> { if let Some((data, consumed)) = core.step_fast_data(buf, c.max_body) { return Ok($crate::Step::Data { data, consumed }); } Self::step_slow(core, c, buf) }
+            #[inline] fn step_core_with<'a>(core: &mut $crate::ChunkedPullCore, c: &$cfg, buf: &'a [u8]) -> core::result::Result<$crate::Step<'a>, $err> {
+                if let Some((data, consumed)) = core.step_fast_data(buf, c.max_body) {
+                    return Ok($crate::Step::Data { data, consumed });
+                }
+                Self::step_slow(core, c, buf)
+            }
             /// Advances decoding on `buf`, returning the next [`Step`] and bytes consumed.
             #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> core::result::Result<$crate::Step<'a>, $err> { Self::step_core_with(&mut self.core, &self.config, buf) }
         }
@@ -899,6 +908,8 @@ macro_rules! _define_body_api {
             #[inline(always)] pub fn remaining(&self) -> u64 { self.remaining }
             /// Returns total decoded payload bytes emitted so far.
             #[inline(always)] pub fn total_decoded(&self) -> u64 { self.total }
+            /// Returns total wire bytes consumed so far.
+            #[inline(always)] pub fn wire_read(&self) -> u64 { self.total }
             /// Returns `true` when all expected bytes have been decoded.
             #[inline(always)] pub fn is_done(&self) -> bool { self.remaining == 0 }
             /// Verifies that all expected Content-Length bytes were received before EOF.
@@ -914,6 +925,8 @@ macro_rules! _define_body_api {
             #[inline(always)] pub fn reset(&mut self) { (self.total, self.done) = (0, false); }
             /// Returns total decoded payload bytes emitted so far.
             #[inline(always)] pub const fn total_decoded(&self) -> u64 { self.total }
+            /// Returns total wire bytes consumed so far.
+            #[inline(always)] pub const fn wire_read(&self) -> u64 { self.total }
             /// Returns `true` after [`Self::finish_eof`] has been called.
             #[inline(always)] pub const fn is_done(&self) -> bool { self.done }
             /// Marks the close-delimited body complete on connection EOF.
@@ -999,8 +1012,83 @@ macro_rules! _body_test_harness {
             let (mut cur, mut avail, mut body) = (0, if rs == 1 { 0 } else { rs.min(w.len()) }, Vec::new());
             loop { match step(d, &w[cur..avail])? { $crate::Step::Data { data, consumed } => { body.extend_from_slice(data); cur += consumed; avail = avail.max(cur); } $crate::Step::End { trailers, consumed } => return Ok((body, cur + consumed, trailers.to_vec())), $crate::Step::Incomplete { consumed } => { cur += consumed; avail = avail.max(cur); if consumed == 0 { if avail >= w.len() { eof(d)?; return Ok((body, cur, Vec::new())); } avail = avail.saturating_add(rs).min(w.len()); } } } }
         }
-        fn drive_ch(w: &[u8], c: $cfg, rs: usize) -> Result<Run, $err> { let mut d = $ch::new(c); let r = drive(&mut d, w, rs, $ch::step, |_| Err(<$err>::Incomplete))?; assert!(d.is_done() && d.total_read() == r.1 as u64 && d.finish_eof() == Ok(())); Ok(r) }
+        fn drive_ch(w: &[u8], c: $cfg, rs: usize) -> Result<Run, $err> { let mut d = $ch::new(c); let r = drive(&mut d, w, rs, $ch::step, |_| Err(<$err>::Incomplete))?; assert!(d.is_done() && d.wire_read() == r.1 as u64 && d.total_read() == r.1 as u64 && d.finish_eof() == Ok(())); Ok(r) }
         fn drive_uni(d: &mut $uni, w: &[u8], rs: usize, eof: bool) -> Result<Run, $err> { let r = drive(d, w, rs, $uni::step, |d| if eof { d.finish_eof() } else { Err(<$err>::Incomplete) })?; assert!(d.is_done() && d.total_decoded() == r.0.len() as u64 && d.wire_read() == r.1 as u64 && d.remaining() == Some(0) && !d.needs_eof() && d.finish_eof() == Ok(())); Ok(r) }
+        fn assert_copy<T: Copy>(_: T) {}
+        fn test_shared_decoder_accessors(cfg: $cfg) {
+            assert_copy(cfg);
+            assert!(!cfg.allow_te_list);
+            let (ch, ip) = ($ch::new(cfg), $ip::new(cfg));
+            assert_eq!((ch.config(), ch.wire_read(), ip.config(), ip.wire_read()), (cfg, 0, cfg, 0));
+            let (mut cl, mut cd) = ($cl::new(5, cfg).unwrap(), $close::new(cfg));
+            assert_eq!((cl.wire_read(), cd.wire_read()), (0, 0));
+            assert_eq!(cl.step(b"ab"), Ok($crate::Step::Data { data: b"ab", consumed: 2 }));
+            assert_eq!(cd.step(b"xyz"), Ok($crate::Step::Data { data: b"xyz", consumed: 3 }));
+            assert_eq!((cl.wire_read(), cd.wire_read()), (2, 3));
+            let mut d = $uni::new($framing::NoBody, cfg).unwrap();
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.config()), (Some(0), 0, false, cfg));
+            d.reset($framing::ContentLength(5)).unwrap();
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(5), 0, false));
+            assert_eq!(d.step(b"hel"), Ok($crate::Step::Data { data: b"hel", consumed: 3 }));
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(2), 3, false));
+            assert_eq!(d.step(b"lo"), Ok($crate::Step::Data { data: b"lo", consumed: 2 }));
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 5, false));
+            d.reset($framing::Chunked).unwrap();
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, false));
+            assert_eq!(d.step(b"5\r\nhel"), Ok($crate::Step::Data { data: b"hel", consumed: 6 }));
+            assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (None, 6, 3, false));
+            assert_eq!(d.step(b"lo\r\n0\r\nX-T: 1\r\n\r\n"), Ok($crate::Step::Data { data: b"lo", consumed: 4 }));
+            assert_eq!(d.step(b"0\r\nX-T: 1\r\n\r\n"), Ok($crate::Step::End { trailers: b"X-T: 1\r\n", consumed: 13 }));
+            assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (Some(0), 23, 5, false));
+            d.reset($framing::CloseDelimited).unwrap();
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, true));
+            assert_eq!(d.step(b"abc"), Ok($crate::Step::Data { data: b"abc", consumed: 3 }));
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 3, true));
+            assert_eq!(d.finish_eof(), Ok(()));
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 3, false));
+            d.reset($framing::NoBody).unwrap();
+            assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 0, false));
+        }
+        type SharedTeCase<'a> = (&'a [(&'a str, &'a [u8])], u8, Result<$framing, $err>, Result<$framing, $err>);
+        fn shared_te_and_ows_cases() -> &'static [SharedTeCase<'static>] {
+            &[
+                (&[("Transfer-Encoding", b"chunked")], 1, Ok($framing::Chunked), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"chunked ")], 1, Ok($framing::Chunked), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"chunked\t")], 1, Ok($framing::Chunked), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b" \tchunked \t")], 1, Ok($framing::Chunked), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"   ")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"chunked\x0b")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Content-Length", b"5 ")], 1, Ok($framing::ContentLength(5)), Ok($framing::ContentLength(5))),
+                (&[("Content-Length", b"5\t ")], 1, Ok($framing::ContentLength(5)), Ok($framing::ContentLength(5))),
+                (&[("Content-Length", b" \t42\t ")], 1, Ok($framing::ContentLength(42)), Ok($framing::ContentLength(42))),
+                (&[("Content-Length", b"5 0")], 1, Err(<$err>::MalformedContentLength), Err(<$err>::MalformedContentLength)),
+                (&[("Content-Length", b"5\x0b")], 1, Err(<$err>::MalformedContentLength), Err(<$err>::MalformedContentLength)),
+                (&[("Content-Length", b"   ")], 1, Err(<$err>::MalformedContentLength), Err(<$err>::MalformedContentLength)),
+                (&[("Transfer-Encoding", b"gzip, chunked")], 1, Err(<$err>::FramingConflict), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"gzip, deflate, CHUNKED")], 1, Err(<$err>::FramingConflict), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"x-gzip, compress, chunked")], 1, Err(<$err>::FramingConflict), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b" gzip , \t chunked ")], 1, Err(<$err>::FramingConflict), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b"chunked")], 1, Err(<$err>::FramingConflict), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"gzip, deflate"), ("Transfer-Encoding", b"compress, chunked")], 1, Err(<$err>::FramingConflict), Ok($framing::Chunked)),
+                (&[("Transfer-Encoding", b"chunked, gzip")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"gzip")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"chunked, chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip, chunked, chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip, deflate")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b", chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip, , chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip, chunked,")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b""), ("Transfer-Encoding", b"chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"bad token, chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip;q=1, chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip, chunked")], 0, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Transfer-Encoding", b"gzip, chunked"), ("Content-Length", b"5")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+                (&[("Content-Length", b"5"), ("Transfer-Encoding", b"gzip, chunked")], 1, Err(<$err>::FramingConflict), Err(<$err>::FramingConflict)),
+            ]
+        }
         fn drive_ip(w: &[u8], c: $cfg, rs: usize) -> Result<Run, $err> {
             let (mut d, mut work, mut body, mut src, mut tot) = ($ip::new(c), Vec::new(), Vec::new(), 0, 0);
             loop {
