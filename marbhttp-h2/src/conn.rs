@@ -69,31 +69,31 @@ doc_enum! {
     }
 }
 
-#[derive(Clone, Debug)]
-struct StreamEntry {
-    state: StreamState,
-    recv_window: i64,
-    send_window: i64,
-    body: BodyTracker,
-    headers_received: bool,
-    local_headers_sent: bool,
-    request_method: RequestMethod,
-}
+macro_rules! c_items { ($($i:item)*) => { $($i)* }; }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HeaderBlockKind {
-    Request,
-    Response,
-    Trailers,
-}
-
-#[derive(Clone, Debug)]
-struct ContinuationState {
-    stream_id: u32,
-    end_stream: bool,
-    kind: HeaderBlockKind,
-    frames_seen: u32,
-    header_block: Vec<u8>,
+c_items! {
+    #[derive(Clone, Debug)] struct StreamEntry { state: StreamState, recv_window: i64, send_window: i64, body: BodyTracker, headers_received: bool, local_headers_sent: bool, request_method: RequestMethod }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum HeaderBlockKind { Request, Response, Trailers }
+    #[derive(Clone, Debug)] struct ContinuationState { stream_id: u32, end_stream: bool, kind: HeaderBlockKind, frames_seen: u32, header_block: Vec<u8> }
+    #[derive(Clone, Debug)] struct OutboundEncoder { hpack: HpackEncoder, buf: Vec<u8> }
+    #[inline(always)] fn add_window(win: &mut i64, delta: i64) -> Result<(), H2Error> { let next = *win + delta; ensure!(next <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow); *win = next; Ok(()) }
+    #[inline(always)] fn update_connect_protocol(flag: &mut bool, val: u32) -> Result<(), H2Error> { ensure!(val <= 1 && (val == 1 || !*flag), H2Error::ProtocolError); *flag |= val == 1; Ok(()) }
+    #[inline] fn scan_req_meta<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> (RequestMethod, Option<&'a [u8]>) {
+        let (mut method, mut proto) = (RequestMethod::Other, None);
+        for (n, v) in iter { if n == b":method" { method = RequestMethod::from_bytes(v); } else if n == b":protocol" { proto = Some(v); } }
+        (method, proto)
+    }
+    #[inline] fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut Vec<u8>) -> Result<usize, H2Error> {
+        let (start, max_f) = (out.len(), max_frame_size as usize);
+        let (first, mut rem) = block.split_at(block.len().min(max_f));
+        encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len: 0 }, out)?;
+        while !rem.is_empty() {
+            let (chunk, next) = rem.split_at(rem.len().min(max_f));
+            encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
+            rem = next;
+        }
+        Ok(out.len() - start)
+    }
 }
 
 doc_struct_enum! {
@@ -114,12 +114,6 @@ doc_struct_enum! {
         ContinuationPending => "A `HEADERS` or `CONTINUATION` frame without `END_HEADERS` was buffered." { stream_id: u32 => "Stream identifier awaiting further `CONTINUATION` frames.", }
         Ignored => "An unknown extension frame was ignored per RFC 9113 §4.1." { frame_type: FrameType => "Unknown frame type.", stream_id: u32 => "Stream identifier.", }
     }
-}
-
-#[derive(Clone, Debug)]
-struct OutboundEncoder {
-    hpack: HpackEncoder,
-    buf: Vec<u8>,
 }
 
 /// RFC 9113 HTTP/2 connection and stream state machine supporting both server and client roles.
@@ -151,36 +145,13 @@ pub struct H2Connection {
 
 impl_default!(H2Connection => Self::new(H2Config::new()));
 
-#[inline(always)]
-fn add_window(win: &mut i64, delta: i64) -> Result<(), H2Error> {
-    let next = *win + delta;
-    ensure!(next <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
-    *win = next;
-    Ok(())
-}
-
-#[inline]
-fn write_header_frames(stream_id: u32, end_stream: bool, block: &[u8], max_frame_size: u32, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-    let (start, max_f) = (out.len(), max_frame_size as usize);
-    let (first, mut rem) = block.split_at(block.len().min(max_f));
-    encode_frame(&Frame::Headers { stream_id, end_stream, end_headers: rem.is_empty(), priority: None, header_block: first, pad_len: 0 }, out)?;
-    while !rem.is_empty() {
-        let (chunk, next) = rem.split_at(rem.len().min(max_f));
-        encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?;
-        rem = next;
-    }
-    Ok(out.len() - start)
-}
-
 impl H2Connection {
     /// Creates a new [`H2Connection`] using `config` (defaults to [`H2Role::Server`]).
     pub fn new(mut config: H2Config) -> Self {
         config.max_frame_size = config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE);
         config.initial_window_size = config.initial_window_size.min(MAX_WINDOW_SIZE);
-        let next_local_stream_id = match config.role {
-            H2Role::Client => 1,
-            H2Role::Server => 2,
-        };
+        config.header_security.allow_extended_connect = config.enable_connect_protocol;
+        let next_local_stream_id = if config.role == H2Role::Client { 1 } else { 2 };
         Self {
             hpack: HpackDecoder::new(config.header_table_size),
             scratch: HeaderBlockScratch::new(),
@@ -207,14 +178,51 @@ impl H2Connection {
         }
     }
 
-    /// Creates a new client-role [`H2Connection`] with the given [`H2Config`].
-    pub fn new_client(config: H2Config) -> Self {
-        Self::new(config.with_role(H2Role::Client))
-    }
-
-    /// Creates a new [`H2Connection`] with an explicit [`H2Role`].
-    pub fn with_role(config: H2Config, role: H2Role) -> Self {
-        Self::new(config.with_role(role))
+    c_items! {
+        /// Creates a new client-role [`H2Connection`] with the given [`H2Config`].
+        pub fn new_client(config: H2Config) -> Self { Self::new(config.with_role(H2Role::Client)) }
+        /// Creates a new [`H2Connection`] with an explicit [`H2Role`].
+        pub fn with_role(config: H2Config, role: H2Role) -> Self { Self::new(config.with_role(role)) }
+        /// Marks `stream_id` as locally closed (e.g. after sending a response with `END_STREAM`).
+        pub fn close_local(&mut self, stream_id: u32) { self.close_stream_side(stream_id, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal); }
+        /// Appends the 24-byte client connection preface to `out` (client role only).
+        pub fn write_client_preface(&mut self, out: &mut Vec<u8>) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); Ok(write_client_preface(out)) }
+        /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` from an already-parsed `marbhttp-header` [`RequestN`].
+        pub fn from_h2c_upgrade_request<const N: usize>(config: H2Config, raw: &[u8], req: &RequestN<N>) -> Result<(Self, H2RequestHead), H2Error> { Self::finish_h2c_upgrade(config, raw, req, None) }
+        /// Encodes a client request (`HEADERS` + `CONTINUATION` if needed) into `out`, returning the allocated odd stream ID.
+        pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut Vec<u8>) -> Result<u32, H2Error> { let (m, p) = scan_req_meta(headers.iter().copied()); self.send_request_inner(end_stream, m, p, out, |enc, buf| enc.encode_into(headers, buf)) }
+        /// Encodes a client request with per-header [`IndexingMode`] control into `out`, returning the allocated odd stream ID.
+        pub fn send_request_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut Vec<u8>) -> Result<u32, H2Error> { let (m, p) = scan_req_meta(headers.iter().map(|&(n, v, _)| (n, v))); self.send_request_inner(end_stream, m, p, out, |enc, buf| enc.encode_headers_with_modes(headers, buf)) }
+        /// Encodes a server final response (`HEADERS` + `CONTINUATION` if needed) into `out`.
+        pub fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut Vec<u8>) -> Result<usize, H2Error> { self.send_response_inner(stream_id, end_stream, out, |enc, buf| enc.encode_into(headers, buf)) }
+        /// Encodes a server final response with per-header [`IndexingMode`] control into `out`.
+        pub fn send_response_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut Vec<u8>) -> Result<usize, H2Error> { self.send_response_inner(stream_id, end_stream, out, |enc, buf| enc.encode_headers_with_modes(headers, buf)) }
+        /// Encodes trailing `HEADERS` (`END_STREAM`, splitting into `CONTINUATION` if needed) into `out`.
+        pub fn send_trailers(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) -> Result<usize, H2Error> { self.send_trailers_inner(stream_id, out, |enc, buf| enc.encode_into(headers, buf)) }
+        /// Encodes trailing `HEADERS` with per-header [`IndexingMode`] control into `out`.
+        pub fn send_trailers_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) -> Result<usize, H2Error> { self.send_trailers_inner(stream_id, out, |enc, buf| enc.encode_headers_with_modes(headers, buf)) }
+        /// Encodes a `SETTINGS ACK` frame into `out`.
+        pub fn send_settings_ack(&mut self, out: &mut Vec<u8>) -> Result<usize, H2Error> { encode_frame(&Frame::Settings { ack: true, payload: &[] }, out) }
+        /// Encodes a `PING` or `PING ACK` frame into `out`.
+        pub fn send_ping(&mut self, opaque_data: [u8; 8], ack: bool, out: &mut Vec<u8>) -> Result<usize, H2Error> { encode_frame(&Frame::Ping { ack, opaque_data }, out) }
+        /// Replenishes the connection (`stream_id == 0`) or stream receive window and encodes a `WINDOW_UPDATE` frame into `out`.
+        pub fn send_window_update(&mut self, stream_id: u32, increment: u32, out: &mut Vec<u8>) -> Result<usize, H2Error> { self.replenish_recv_window(stream_id, increment)?; encode_frame(&Frame::WindowUpdate { stream_id, increment }, out) }
+        /// Resets `stream_id`, removes it from active streams, and encodes a `RST_STREAM` frame into `out`.
+        pub fn send_rst_stream(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut Vec<u8>) -> Result<usize, H2Error> { ensure!(stream_id != 0 && self.stream_state(stream_id) != StreamState::Idle, H2Error::ProtocolError); let w = encode_frame(&Frame::RstStream { stream_id, error_code }, out)?; self.remove_stream(stream_id); Ok(w) }
+        /// Records `last_stream_id` (preventing new peer streams above it) and encodes a `GOAWAY` frame into `out`.
+        pub fn send_goaway(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> { ensure!(last_stream_id <= 0x7FFF_FFFF, H2Error::InvalidStreamId); ensure!(self.local_goaway_last_stream_id.is_none_or(|p| last_stream_id <= p), H2Error::ProtocolError); let w = encode_frame(&Frame::GoAway { last_stream_id, error_code, debug_data }, out)?; self.local_goaway_last_stream_id = Some(last_stream_id); Ok(w) }
+        /// Verifies and consumes the 24-byte client connection preface from `buf`.
+        pub fn feed_preface(&mut self, buf: &[u8]) -> Result<usize, H2Error> { let c = crate::frame::verify_preface(buf)?; self.preface_received = true; Ok(c) }
+        #[inline(always)] const fn is_peer_initiated(&self, sid: u32) -> bool { sid > 0 && ((sid & 1) == 1) == matches!(self.config.role, H2Role::Server) }
+        #[inline(always)] const fn is_local_initiated(&self, sid: u32) -> bool { sid > 0 && ((sid & 1) == 1) == matches!(self.config.role, H2Role::Client) }
+        #[inline(always)] const fn is_known_closed(&self, sid: u32) -> bool { (self.is_peer_initiated(sid) && sid <= self.last_remote_stream_id) || (self.is_local_initiated(sid) && sid <= self.last_local_stream_id) }
+        #[inline] fn get_stream(&self, sid: u32) -> Option<&StreamEntry> { self.primary_stream.as_ref().filter(|(id, _)| *id == sid).map(|(_, e)| e).or_else(|| self.streams.get(&sid)) }
+        #[inline] fn get_stream_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> { match &mut self.primary_stream { Some((id, e)) if *id == sid => Some(e), _ => self.streams.get_mut(&sid) } }
+        #[inline] fn remove_stream(&mut self, sid: u32) { if self.primary_stream.as_ref().is_some_and(|(id, _)| *id == sid) { self.primary_stream = None; } else { self.streams.remove(&sid); } }
+        #[inline] fn active_stream_mut(&mut self, sid: u32) -> Result<&mut StreamEntry, H2Error> { let c = self.is_known_closed(sid); self.get_stream_mut(sid).ok_or(if c { H2Error::StreamClosed } else { H2Error::ProtocolError }) }
+        #[inline] fn fail_stream<T>(&mut self, sid: u32, res: Result<T, H2Error>) -> Result<T, H2Error> { res.inspect_err(|_| self.remove_stream(sid)) }
+        #[inline] fn close_stream_remote(&mut self, sid: u32) { self.close_stream_side(sid, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote); }
+        #[inline(always)] fn record_control_frame(&mut self) -> Result<(), H2Error> { self.control_frame_streak = self.control_frame_streak.saturating_add(1); ensure!(self.control_frame_streak <= self.config.max_control_frames, H2Error::ControlFrameLimitExceeded); Ok(()) }
     }
 
     pub_getters! {
@@ -239,21 +247,6 @@ impl H2Connection {
         stream_state(&self, stream_id: u32) -> StreamState => self.get_stream(stream_id).map_or_else(|| if self.is_known_closed(stream_id) { StreamState::Closed } else { StreamState::Idle }, |e| e.state), "Returns the current [`StreamState`] of `stream_id`.";
     }
 
-    #[inline(always)]
-    const fn is_peer_initiated(&self, stream_id: u32) -> bool {
-        stream_id > 0 && ((stream_id & 1) == 1) == matches!(self.config.role, H2Role::Server)
-    }
-
-    #[inline(always)]
-    const fn is_local_initiated(&self, stream_id: u32) -> bool {
-        stream_id > 0 && ((stream_id & 1) == 1) == matches!(self.config.role, H2Role::Client)
-    }
-
-    #[inline(always)]
-    const fn is_known_closed(&self, stream_id: u32) -> bool {
-        (self.is_peer_initiated(stream_id) && stream_id <= self.last_remote_stream_id) || (self.is_local_initiated(stream_id) && stream_id <= self.last_local_stream_id)
-    }
-
     #[inline]
     fn encode_and_write_headers(&mut self, stream_id: u32, end_stream: bool, out: &mut Vec<u8>, encode: impl FnOnce(&mut HpackEncoder, &mut Vec<u8>)) -> Result<usize, H2Error> {
         let (cap, max_f) = (self.remote_header_table_size, self.remote_max_frame_size);
@@ -264,34 +257,12 @@ impl H2Connection {
     }
 
     #[inline]
-    fn get_stream(&self, stream_id: u32) -> Option<&StreamEntry> {
-        self.primary_stream.as_ref().filter(|(id, _)| *id == stream_id).map(|(_, e)| e).or_else(|| self.streams.get(&stream_id))
-    }
-
-    #[inline]
-    fn get_stream_mut(&mut self, stream_id: u32) -> Option<&mut StreamEntry> {
-        match &mut self.primary_stream {
-            Some((id, e)) if *id == stream_id => Some(e),
-            _ => self.streams.get_mut(&stream_id),
-        }
-    }
-
-    #[inline]
     fn insert_stream(&mut self, stream_id: u32, state: StreamState, body: BodyTracker, headers_received: bool, local_headers_sent: bool, request_method: RequestMethod) {
         let entry = StreamEntry { state, recv_window: self.config.initial_window_size as i64, send_window: self.remote_initial_window_size as i64, body, headers_received, local_headers_sent, request_method };
         if self.primary_stream.is_none() {
             self.primary_stream = Some((stream_id, entry));
         } else {
             self.streams.insert(stream_id, entry);
-        }
-    }
-
-    #[inline]
-    fn remove_stream(&mut self, stream_id: u32) {
-        if self.primary_stream.as_ref().is_some_and(|(id, _)| *id == stream_id) {
-            self.primary_stream = None;
-        } else {
-            self.streams.remove(&stream_id);
         }
     }
 
@@ -307,8 +278,11 @@ impl H2Connection {
     }
 
     #[inline]
-    fn close_stream_remote(&mut self, stream_id: u32) {
-        self.close_stream_side(stream_id, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote);
+    fn writable_stream(&self, stream_id: u32, expect_headers_sent: bool) -> Result<&StreamEntry, H2Error> {
+        let entry = self.get_stream(stream_id).ok_or(if self.is_known_closed(stream_id) { H2Error::StreamClosed } else { H2Error::ProtocolError })?;
+        ensure!(matches!(entry.state, StreamState::Open | StreamState::HalfClosedRemote), H2Error::StreamClosed);
+        ensure!(entry.local_headers_sent == expect_headers_sent, H2Error::ProtocolError);
+        Ok(entry)
     }
 
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
@@ -330,11 +304,6 @@ impl H2Connection {
         Ok((conn, head, outcome.consumed))
     }
 
-    /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` from an already-parsed `marbhttp-header` [`RequestN`].
-    pub fn from_h2c_upgrade_request<const N: usize>(config: H2Config, raw: &[u8], req: &RequestN<N>) -> Result<(Self, H2RequestHead), H2Error> {
-        Self::finish_h2c_upgrade(config, raw, req, None)
-    }
-
     fn finish_h2c_upgrade<const N: usize>(config: H2Config, raw: &[u8], req: &RequestN<N>, prevalidated: Option<(Option<marbhttp_header_secure::Span>, bool, Option<u64>)>) -> Result<(Self, H2RequestHead), H2Error> {
         ensure!(config.role == H2Role::Server, H2Error::ProtocolError);
         ensure!(config.max_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
@@ -352,50 +321,18 @@ impl H2Connection {
     pub fn replenish_recv_window(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
         ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
         if stream_id == 0 {
-            return add_window(&mut self.conn_recv_window, increment as i64);
-        }
-        let closed = self.is_known_closed(stream_id);
-        if let Some(entry) = self.get_stream_mut(stream_id) {
-            add_window(&mut entry.recv_window, increment as i64)
-        } else if closed {
-            Err(H2Error::StreamClosed)
+            add_window(&mut self.conn_recv_window, increment as i64)
         } else {
-            Err(H2Error::ProtocolError)
+            add_window(&mut self.active_stream_mut(stream_id)?.recv_window, increment as i64)
         }
     }
 
-    #[inline(always)]
-    fn record_control_frame(&mut self) -> Result<(), H2Error> {
-        self.control_frame_streak = self.control_frame_streak.saturating_add(1);
-        ensure!(self.control_frame_streak <= self.config.max_control_frames, H2Error::ControlFrameLimitExceeded);
-        Ok(())
-    }
-
-    /// Marks `stream_id` as locally closed (e.g. after sending a response with `END_STREAM`).
-    pub fn close_local(&mut self, stream_id: u32) {
-        self.close_stream_side(stream_id, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
-    }
-
-    /// Appends the 24-byte client connection preface to `out` (client role only).
-    pub fn write_client_preface(&mut self, out: &mut Vec<u8>) -> Result<usize, H2Error> {
+    fn send_request_inner(&mut self, end_stream: bool, method: RequestMethod, protocol: Option<&[u8]>, out: &mut Vec<u8>, encode: impl FnOnce(&mut HpackEncoder, &mut Vec<u8>)) -> Result<u32, H2Error> {
         ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
-        Ok(write_client_preface(out))
-    }
-
-    /// Encodes a client request (`HEADERS` + `CONTINUATION` if needed) into `out`, returning the allocated odd stream ID.
-    pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut Vec<u8>) -> Result<u32, H2Error> {
-        let method = headers.iter().find(|&&(n, _)| n == b":method").map_or(RequestMethod::Other, |&(_, v)| RequestMethod::from_bytes(v));
-        self.send_request_inner(end_stream, method, out, |enc, buf| enc.encode_into(headers, buf))
-    }
-
-    /// Encodes a client request with per-header [`IndexingMode`] control into `out`, returning the allocated odd stream ID.
-    pub fn send_request_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut Vec<u8>) -> Result<u32, H2Error> {
-        let method = headers.iter().find(|&&(n, _, _)| n == b":method").map_or(RequestMethod::Other, |&(_, v, _)| RequestMethod::from_bytes(v));
-        self.send_request_inner(end_stream, method, out, |enc, buf| enc.encode_headers_with_modes(headers, buf))
-    }
-
-    fn send_request_inner(&mut self, end_stream: bool, method: RequestMethod, out: &mut Vec<u8>, encode: impl FnOnce(&mut HpackEncoder, &mut Vec<u8>)) -> Result<u32, H2Error> {
-        ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError);
+        if let Some(proto) = protocol {
+            ensure!(self.remote_enable_connect_protocol, H2Error::ProtocolError);
+            ensure!(method == RequestMethod::Connect && !proto.is_empty(), H2Error::InvalidPseudoHeader);
+        }
         let stream_id = self.next_local_stream_id;
         ensure!(stream_id <= 0x7FFF_FFFF, H2Error::InvalidStreamId);
         ensure!(self.remote_goaway_last_stream_id.is_none_or(|last| stream_id <= last), H2Error::RefusedStream);
@@ -403,43 +340,21 @@ impl H2Connection {
         self.encode_and_write_headers(stream_id, end_stream, out, encode)?;
         self.next_local_stream_id = stream_id.saturating_add(2);
         self.last_local_stream_id = stream_id;
-        let state = if end_stream { StreamState::HalfClosedLocal } else { StreamState::Open };
-        self.insert_stream(stream_id, state, BodyTracker::new(None, self.config.max_body)?, false, true, method);
+        self.insert_stream(stream_id, if end_stream { StreamState::HalfClosedLocal } else { StreamState::Open }, BodyTracker::new(None, self.config.max_body)?, false, true, method);
         Ok(stream_id)
     }
 
     /// Encodes a server `1xx` informational response (`HEADERS` + `CONTINUATION` if needed) into `out`.
     pub fn send_informational_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
-        let is_1xx = headers.iter().any(|&(n, v)| n == b":status" && v.len() == 3 && v[0] == b'1' && v[1].is_ascii_digit() && v[2].is_ascii_digit());
-        ensure!(is_1xx, H2Error::InvalidPseudoHeader);
-        let closed = self.is_known_closed(stream_id);
-        let Some(entry) = self.get_stream(stream_id) else {
-            return Err(if closed { H2Error::StreamClosed } else { H2Error::ProtocolError });
-        };
-        ensure!(matches!(entry.state, StreamState::Open | StreamState::HalfClosedRemote), H2Error::StreamClosed);
-        ensure!(!entry.local_headers_sent, H2Error::ProtocolError);
+        ensure!(headers.iter().any(|&(n, v)| n == b":status" && matches!(v, [b'1', b'0'..=b'9', b'0'..=b'9'])), H2Error::InvalidPseudoHeader);
+        self.writable_stream(stream_id, false)?;
         self.encode_and_write_headers(stream_id, false, out, |enc, buf| enc.encode_into(headers, buf))
-    }
-
-    /// Encodes a server final response (`HEADERS` + `CONTINUATION` if needed) into `out`.
-    pub fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        self.send_response_inner(stream_id, end_stream, out, |enc, buf| enc.encode_into(headers, buf))
-    }
-
-    /// Encodes a server final response with per-header [`IndexingMode`] control into `out`.
-    pub fn send_response_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        self.send_response_inner(stream_id, end_stream, out, |enc, buf| enc.encode_headers_with_modes(headers, buf))
     }
 
     fn send_response_inner(&mut self, stream_id: u32, end_stream: bool, out: &mut Vec<u8>, encode: impl FnOnce(&mut HpackEncoder, &mut Vec<u8>)) -> Result<usize, H2Error> {
         ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
-        let closed = self.is_known_closed(stream_id);
-        let Some(entry) = self.get_stream(stream_id) else {
-            return Err(if closed { H2Error::StreamClosed } else { H2Error::ProtocolError });
-        };
-        ensure!(matches!(entry.state, StreamState::Open | StreamState::HalfClosedRemote), H2Error::StreamClosed);
-        ensure!(!entry.local_headers_sent, H2Error::ProtocolError);
+        self.writable_stream(stream_id, false)?;
         let written = self.encode_and_write_headers(stream_id, end_stream, out, encode)?;
         if let Some(e) = self.get_stream_mut(stream_id) {
             e.local_headers_sent = true;
@@ -450,23 +365,8 @@ impl H2Connection {
         Ok(written)
     }
 
-    /// Encodes trailing `HEADERS` (`END_STREAM`, splitting into `CONTINUATION` if needed) into `out`.
-    pub fn send_trailers(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        self.send_trailers_inner(stream_id, out, |enc, buf| enc.encode_into(headers, buf))
-    }
-
-    /// Encodes trailing `HEADERS` with per-header [`IndexingMode`] control into `out`.
-    pub fn send_trailers_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        self.send_trailers_inner(stream_id, out, |enc, buf| enc.encode_headers_with_modes(headers, buf))
-    }
-
     fn send_trailers_inner(&mut self, stream_id: u32, out: &mut Vec<u8>, encode: impl FnOnce(&mut HpackEncoder, &mut Vec<u8>)) -> Result<usize, H2Error> {
-        let closed = self.is_known_closed(stream_id);
-        let Some(entry) = self.get_stream(stream_id) else {
-            return Err(if closed { H2Error::StreamClosed } else { H2Error::ProtocolError });
-        };
-        ensure!(matches!(entry.state, StreamState::Open | StreamState::HalfClosedRemote), H2Error::StreamClosed);
-        ensure!(entry.local_headers_sent, H2Error::ProtocolError);
+        self.writable_stream(stream_id, true)?;
         let written = self.encode_and_write_headers(stream_id, true, out, encode)?;
         self.close_local(stream_id);
         Ok(written)
@@ -474,16 +374,9 @@ impl H2Connection {
 
     /// Encodes `DATA` frame(s) respecting peer `max_frame_size` and deducting connection & stream send windows.
     pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        let closed = self.is_known_closed(stream_id);
-        let Some(entry) = self.get_stream(stream_id) else {
-            return Err(if closed { H2Error::StreamClosed } else { H2Error::ProtocolError });
-        };
-        ensure!(matches!(entry.state, StreamState::Open | StreamState::HalfClosedRemote), H2Error::StreamClosed);
-        ensure!(entry.local_headers_sent, H2Error::ProtocolError);
+        let send_win = self.writable_stream(stream_id, true)?.send_window;
         let len = data.len() as i64;
-        if !data.is_empty() {
-            ensure!(len <= self.conn_send_window && len <= entry.send_window, H2Error::FlowControlError);
-        }
+        ensure!(data.is_empty() || (len <= self.conn_send_window && len <= send_win), H2Error::FlowControlError);
         let (start, max_f) = (out.len(), self.remote_max_frame_size as usize);
         if data.is_empty() {
             encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len: 0 }, out)?;
@@ -511,21 +404,18 @@ impl H2Connection {
         for s in settings {
             s.validate()?;
             if s.id == SettingId::EnableConnectProtocol {
-                if s.value == 0 {
-                    ensure!(!enable_connect, H2Error::ProtocolError);
-                } else {
-                    enable_connect = true;
-                }
+                update_connect_protocol(&mut enable_connect, s.value)?;
             }
         }
         let written = encode_settings(settings, out)?;
         self.config.enable_connect_protocol = enable_connect;
+        self.config.header_security.allow_extended_connect = enable_connect;
         Ok(written)
     }
 
     /// Encodes this connection's configured local [`H2Config`] parameters as a `SETTINGS` frame into `out`.
     pub fn send_local_settings(&mut self, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        let mut settings = [
+        let settings = [
             Setting { id: SettingId::HeaderTableSize, value: self.config.header_table_size.min(u32::MAX as usize) as u32 },
             Setting { id: SettingId::MaxConcurrentStreams, value: self.config.max_concurrent_streams },
             Setting { id: SettingId::InitialWindowSize, value: self.config.initial_window_size },
@@ -533,53 +423,7 @@ impl H2Connection {
             Setting { id: SettingId::MaxHeaderListSize, value: self.config.max_header_list_size.min(u32::MAX as usize) as u32 },
             Setting { id: SettingId::EnableConnectProtocol, value: 1 },
         ];
-        let count = if self.config.enable_connect_protocol {
-            6
-        } else {
-            settings[5].value = 0;
-            5
-        };
-        encode_settings(&settings[..count], out)
-    }
-
-    /// Encodes a `SETTINGS ACK` frame into `out`.
-    pub fn send_settings_ack(&mut self, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        encode_frame(&Frame::Settings { ack: true, payload: &[] }, out)
-    }
-
-    /// Encodes a `PING` or `PING ACK` frame into `out`.
-    pub fn send_ping(&mut self, opaque_data: [u8; 8], ack: bool, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        encode_frame(&Frame::Ping { ack, opaque_data }, out)
-    }
-
-    /// Replenishes the connection (`stream_id == 0`) or stream receive window and encodes a `WINDOW_UPDATE` frame into `out`.
-    pub fn send_window_update(&mut self, stream_id: u32, increment: u32, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        self.replenish_recv_window(stream_id, increment)?;
-        encode_frame(&Frame::WindowUpdate { stream_id, increment }, out)
-    }
-
-    /// Resets `stream_id`, removes it from active streams, and encodes a `RST_STREAM` frame into `out`.
-    pub fn send_rst_stream(&mut self, stream_id: u32, error_code: ErrorCode, out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        ensure!(stream_id != 0 && self.stream_state(stream_id) != StreamState::Idle, H2Error::ProtocolError);
-        let written = encode_frame(&Frame::RstStream { stream_id, error_code }, out)?;
-        self.remove_stream(stream_id);
-        Ok(written)
-    }
-
-    /// Records `last_stream_id` (preventing new peer streams above it) and encodes a `GOAWAY` frame into `out`.
-    pub fn send_goaway(&mut self, last_stream_id: u32, error_code: ErrorCode, debug_data: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> {
-        ensure!(last_stream_id <= 0x7FFF_FFFF, H2Error::InvalidStreamId);
-        ensure!(self.local_goaway_last_stream_id.is_none_or(|prev| last_stream_id <= prev), H2Error::ProtocolError);
-        let written = encode_frame(&Frame::GoAway { last_stream_id, error_code, debug_data }, out)?;
-        self.local_goaway_last_stream_id = Some(last_stream_id);
-        Ok(written)
-    }
-
-    /// Verifies and consumes the 24-byte client connection preface from `buf`.
-    pub fn feed_preface(&mut self, buf: &[u8]) -> Result<usize, H2Error> {
-        let consumed = crate::frame::verify_preface(buf)?;
-        self.preface_received = true;
-        Ok(consumed)
+        encode_settings(&settings[..5 + usize::from(self.config.enable_connect_protocol)], out)
     }
 
     /// Parses and processes a single HTTP/2 frame from `buf`, returning `(H2Event, bytes_consumed)`.
@@ -647,14 +491,7 @@ impl H2Connection {
                     }
                 }
                 0x5 => self.remote_max_frame_size = value,
-                0x8 => {
-                    ensure!(value <= 1, H2Error::ProtocolError);
-                    if value == 0 {
-                        ensure!(!self.remote_enable_connect_protocol, H2Error::ProtocolError);
-                    } else {
-                        self.remote_enable_connect_protocol = true;
-                    }
-                }
+                0x8 => update_connect_protocol(&mut self.remote_enable_connect_protocol, value)?,
                 _ => {}
             }
         }
@@ -758,10 +595,7 @@ impl H2Connection {
         match kind {
             HeaderBlockKind::Trailers => {
                 let res = validate_h2_trailers(&self.scratch, &self.config.header_security).and_then(|()| self.get_stream_mut(stream_id).map_or(Ok(()), |e| e.body.finish().map_err(H2Error::from)));
-                if let Err(e) = res {
-                    self.remove_stream(stream_id);
-                    return Err(e);
-                }
+                self.fail_stream(stream_id, res)?;
                 self.close_stream_remote(stream_id);
                 Ok(H2Event::Trailers { stream_id })
             }
@@ -782,42 +616,27 @@ impl H2Connection {
 
     #[inline(never)]
     fn finalize_response_block<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
-        let head = match validate_h2_response(&self.scratch, &self.config.header_security) {
-            Ok(h) => h,
-            Err(e) => {
-                self.remove_stream(stream_id);
-                return Err(e);
-            }
-        };
+        let head = self.fail_stream(stream_id, validate_h2_response(&self.scratch, &self.config.header_security))?;
         if head.status < 200 {
-            if end_stream {
-                self.remove_stream(stream_id);
-                return Err(H2Error::ProtocolError);
-            }
+            self.fail_stream(stream_id, if end_stream { Err(H2Error::ProtocolError) } else { Ok(()) })?;
             self.control_frame_streak = 0;
             return Ok(H2Event::InformationalResponse { stream_id, head });
         }
-        let max_body = self.config.max_body;
-        if let Some(entry) = self.get_stream_mut(stream_id) {
-            let expected = match head.framing(entry.request_method) {
-                Framing::NoBody => Some(0),
-                Framing::ContentLength(cl) => Some(cl),
-                Framing::StreamDelimited => None,
-            };
-            let body = match BodyTracker::new(expected, max_body).and_then(|b| {
-                if end_stream {
-                    b.finish()?;
-                }
-                Ok(b)
-            }) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.remove_stream(stream_id);
-                    return Err(e.into());
+        if let Some(req_method) = self.get_stream(stream_id).map(|e| e.request_method) {
+            let expected = if req_method == RequestMethod::Connect && head.status < 300 {
+                None
+            } else {
+                match head.framing(req_method) {
+                    Framing::NoBody => Some(0),
+                    Framing::ContentLength(cl) => Some(cl),
+                    Framing::StreamDelimited => None,
                 }
             };
-            entry.body = body;
-            entry.headers_received = true;
+            let body = BodyTracker::new(expected, self.config.max_body).and_then(|b| if end_stream { b.finish().map(|()| b) } else { Ok(b) }).map_err(H2Error::from);
+            let body = self.fail_stream(stream_id, body)?;
+            if let Some(e) = self.get_stream_mut(stream_id) {
+                (e.body, e.headers_received) = (body, true);
+            }
         }
         if end_stream {
             self.close_stream_remote(stream_id);
@@ -834,20 +653,14 @@ impl H2Connection {
                 StreamState::Open | StreamState::HalfClosedLocal => H2Error::FlowControlError,
             });
         }
-        let closed = self.is_known_closed(stream_id);
-        let Some(entry) = self.get_stream_mut(stream_id) else {
-            return Err(if closed { H2Error::StreamClosed } else { H2Error::ProtocolError });
-        };
+        let entry = self.active_stream_mut(stream_id)?;
         ensure!(entry.state != StreamState::HalfClosedRemote, H2Error::StreamClosed);
         ensure!(entry.headers_received, H2Error::ProtocolError);
         ensure!(flow_len <= entry.recv_window, H2Error::FlowControlError);
         entry.recv_window -= flow_len;
-        let body_res = entry.body.push(data.len()).and_then(|()| if end_stream { entry.body.finish() } else { Ok(()) });
+        let body_res = entry.body.push(data.len()).and_then(|()| if end_stream { entry.body.finish() } else { Ok(()) }).map_err(H2Error::from);
         self.conn_recv_window -= flow_len;
-        if let Err(e) = body_res {
-            self.remove_stream(stream_id);
-            return Err(e.into());
-        }
+        self.fail_stream(stream_id, body_res)?;
         if data.is_empty() && !end_stream {
             self.record_control_frame()?;
         } else {
