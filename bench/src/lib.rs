@@ -1007,9 +1007,10 @@ pub mod diff_oracle {
             if digits == 0 { return Err(ReferenceChunkedVerdict::Invalid); }
             let eol = find_ref_eol(buf, pos, config.max_extension)?;
             let ext = &buf[pos..eol];
-            if let Some(j) = ext.iter().position(|&b| b != b' ' && b != b'\t') {
-                if ext[j] != b';' || ext[j..].iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F) {
-                    return Err(ReferenceChunkedVerdict::Invalid);
+            if !ext.is_empty() {
+                match ext.iter().position(|&b| b != b' ' && b != b'\t') {
+                    Some(j) if ext[j] == b';' && !ext[j..].iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F) => {}
+                    _ => return Err(ReferenceChunkedVerdict::Invalid),
                 }
             }
             pos = consume_ref_eol(buf, eol, config.strict_crlf)?;

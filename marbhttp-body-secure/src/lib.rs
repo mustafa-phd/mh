@@ -413,10 +413,10 @@ mod tests {
     }
     fn abusive_chunks(n: usize) -> Vec<u8> { [abusive_chunks_prefix(n).as_slice(), b"0\r\n\r\n"].concat() }
     fn mk_resp(code: u16, content_length: Option<u64>, is_chunked: bool) -> SecureResponseOutcome {
-        SecureResponseOutcome { consumed: 32, version: 1, code, reason: Span { off: 13, len: 2 }, header_count: 1, content_length, is_chunked, upgrade: None, h2c_upgrade: false }
+        SecureResponseOutcome { consumed: 32, version: 1, code, reason: Span { off: 13, len: 2 }, header_count: 1, content_length, is_chunked, upgrade: None, h2c_upgrade: false, connection: marbhttp_header_secure::ConnectionSignals::default() }
     }
     fn mk_req(content_length: Option<u64>, is_chunked: bool) -> SecureOutcome {
-        SecureOutcome { consumed: 0, method: Span { off: 0, len: 0 }, path: Span { off: 0, len: 0 }, version: 1, header_count: 0, content_length, is_chunked, host: None, upgrade: None, h2c_upgrade: false }
+        SecureOutcome { consumed: 0, method: Span { off: 0, len: 0 }, path: Span { off: 0, len: 0 }, version: 1, header_count: 0, content_length, is_chunked, host: None, upgrade: None, h2c_upgrade: false, connection: marbhttp_header_secure::ConnectionSignals::default() }
     }
     fn drive_secure_chunked(wire: &[u8], c: C, rs: usize) -> Result<(Vec<u8>, usize, Vec<u8>), E> {
         let (mut d, mut cur, mut body, mut avail) = (SecureChunkedDecoder::new(c), 0, Vec::new(), if rs == 1 { 0 } else { rs.min(wire.len()) });
@@ -975,6 +975,9 @@ mod tests {
             (b"0\r\nTransfer-Encoding: chunked\r\n\r\n", E::TrailerFramingHeader), (b"0\r\nContent-Length: 42\r\n\r\n", E::TrailerFramingHeader),
             (b"0\r\nHost: smuggled.local\r\n\r\n", E::TrailerFramingHeader), (b"0\r\nTransfer_Encoding: chunked\r\n\r\n", E::TrailerFramingHeader),
             (b"0\r\nContent_Length: 42\r\n\r\n", E::TrailerFramingHeader), (b"0\r\nH_o_s_t: smuggled.local\r\n\r\n", E::TrailerFramingHeader),
+            (b"5;====\"unterminated\r\nhello\r\n0\r\n\r\n", E::MalformedChunkExtension), (b"5;\r\nhello\r\n0\r\n\r\n", E::MalformedChunkExtension),
+            (b"5;=val\r\nhello\r\n0\r\n\r\n", E::MalformedChunkExtension), (b"5;foo bar*\r\nhello\r\n0\r\n\r\n", E::MalformedChunkExtension),
+            (b"5;a=1 \r\nhello\r\n0\r\n\r\n", E::MalformedChunkExtension), (b"5   \r\nhello\r\n0\r\n\r\n", E::MalformedChunkSize),
         ] { assert_all_secure_err(wire, c, exp); }
         for raw in [b"Transfer-Encoding: chunked\r\n".as_slice(), b"Content-Length: 0\r\n", b"Host: a.test\r\n", b"Transfer_Encoding: chunked\r\n", b"Content_Length: 0\r\n", b"H_o_s_t: a.test\r\n"] {
             assert_eq!((validate_trailers(raw, &lenient).unwrap_err(), SecureTrailerIter::new(raw, lenient).next().unwrap().unwrap_err()), (E::TrailerFramingHeader, E::TrailerFramingHeader));
