@@ -1,16 +1,11 @@
 use std::process::ExitCode;
 
 use bench::diff_oracle::{log_capped, verify_chunked_parity, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle};
-use bench::DiffReport;
-
-macro_rules! items { ($($i:item)*) => {$($i)*}; }
+use bench::{items, DiffReport};
 
 items! {
     struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
-        fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
-    }
+    impl Rng { fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 } fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize } }
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct DiffFuzzReport { totals: [usize; 3], agrees: [usize; 3], fails: [usize; 7] }
     impl DiffReport for DiffFuzzReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
     fn mutate(rng: &mut Rng, base: &[u8], kind: u8) -> Vec<u8> {
@@ -26,10 +21,7 @@ items! {
             3 => { let i = rng.below(v.len() + 1); v.insert(i, rng.next() as u8); }
             4 if kind == 2 && !v.is_empty() => v.truncate(rng.below(v.len())),
             5 if kind == 2 => v.extend_from_slice(b"GET /next HTTP/1.1\r\n"),
-            4 | 5 if kind != 2 => {
-                let mut ls: Vec<&[u8]> = v.split(|&b| b == b'\n').collect();
-                if ls.len() > 3 { let idx = 1 + rng.below(ls.len() - 2); if op == 4 { ls.remove(idx); } else { ls.insert(idx, ls[idx]); } v = ls.join(&b'\n'); }
-            }
+            4 | 5 if kind != 2 => { let mut ls: Vec<&[u8]> = v.split(|&b| b == b'\n').collect(); if ls.len() > 3 { let idx = 1 + rng.below(ls.len() - 2); if op == 4 { ls.remove(idx); } else { ls.insert(idx, ls[idx]); } v = ls.join(&b'\n'); } }
             6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(CODES[rng.below(CODES.len())]),
             6 if kind == 0 => if let Some(sp) = v.iter().position(|&b| b == b' ') { v = [METHODS[rng.below(METHODS.len())], &v[sp..]].concat(); },
             _ => {}
@@ -45,11 +37,7 @@ items! {
             let ((st, hp, sp, nx), mut ok) = ((M::parse_strict(&buf), M::parse_httparse(&buf), M::parse_span(&buf), M::parse_ntex(&buf)), true);
             macro_rules! fail { ($fi:expr, $($a:tt)+) => {{ ok = false; log_capped(&mut r.fails[$fi], &mut shown, 5, || format!("{}-{} buf={:?}", M::TAG, format!($($a)+), String::from_utf8_lossy(&buf))); }}; }
             if st != hp { fail!(idx, "STRICT-DIFF strict={st:?} hp={hp:?}"); }
-            match (&sp, &hp) {
-                (Ok(s), ParseVerdict::Complete(h)) => if let Err(e) = M::span_matches_httparse(s, h) { fail!(idx, "SPAN-DIFF {e}"); },
-                (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {}
-                _ => fail!(idx, "SPAN-VERDICT-DIFF span={sp:?} hp={hp:?}"),
-            }
+            match (&sp, &hp) { (Ok(s), ParseVerdict::Complete(h)) => if let Err(e) = M::span_matches_httparse(s, h) { fail!(idx, "SPAN-DIFF {e}"); }, (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {} _ => fail!(idx, "SPAN-VERDICT-DIFF span={sp:?} hp={hp:?}") }
             if let (Ok(s), ParseVerdict::Complete(n)) = (&sp, &nx) { if let Err(e) = M::matches_ntex(s, n) { fail!(idx, "NTEX-DIFF {e}"); } }
             if let Ok(s) = &sp {
                 if s.consumed > buf.len() || M::parse_span(&buf[..s.consumed]).as_ref() != Ok(s) { (r.fails[6], ok) = (r.fails[6] + 1, false); }
@@ -65,8 +53,7 @@ items! {
         let resp: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n".split(|&b| b == b'|').collect();
         let chk: Vec<&[u8]> = b"0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n".split(|&b| b == b'|').collect();
         let (mut rng, mut r, mut shown) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default(), 0);
-        run_http::<RequestOracle>(&mut rng, req_n, stride, &req, &mut r);
-        run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
+        run_http::<RequestOracle>(&mut rng, req_n, stride, &req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
         for _ in 0..chk_n {
             let mut buf = chk[rng.below(chk.len())].to_vec();
             (0..1 + rng.below(3)).for_each(|_| buf = mutate(&mut rng, &buf, 2));
