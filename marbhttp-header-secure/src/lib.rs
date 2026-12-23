@@ -125,7 +125,7 @@ define_secure_config! {
     max_name: usize = 256, with_max_name, "Maximum header-name length in bytes (default 256).";
     max_value: usize = 65_536, with_max_value, "Maximum header-value length in bytes (default 65,536).";
     strict_no_underscores: bool = true, with_strict_no_underscores, "Reject any header name containing `_` (default true).";
-    allow_te_list: bool = false, with_allow_te_list, "Accept a Transfer-Encoding list ending in a single `chunked` (default false).";
+    allow_te_list: bool = false, with_allow_te_list, "Accept single- or multi-line Transfer-Encoding lists ending in a single `chunked` (default false).";
     strict_crlf: bool = true, with_strict_crlf, "Reject bare LF/CR line endings (default true).";
     max_leading_empty_lines: usize = 1, with_max_leading_empty_lines, "Maximum leading empty lines before the request line (default 1).";
     max_content_length: u64 = i64::MAX as u64, with_max_content_length, "Maximum Content-Length value (default 2^63 - 1).";
@@ -135,6 +135,7 @@ define_secure_config! {
     allow_spaces_after_header_name_in_responses: bool = false, with_allow_spaces_after_header_name_in_responses, "Accept spaces/tabs before `:` in responses (default false).";
     allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters, "Accept multiple SP in response status lines (default false).";
     allow_relaxed_header_values: bool = false, with_allow_relaxed_header_values, "Accept non-dangerous control bytes in response values (default false).";
+    allow_extended_connect: bool = false, with_allow_extended_connect, "Accept RFC 8441 / RFC 9220 Extended CONNECT (`:protocol`) in binary HTTP requests (default false).";
 }
 
 macro_rules! define_secure_error {
@@ -464,12 +465,15 @@ m!(items
         let ok4 = n == 4 && num && dec && vals.iter().all(|&x| x <= 255);
         !(aton && !(n == 4 && dec)) && !(lnum && !ok4)
     }
+    #[inline] fn te_list_line(value: &[u8]) -> Option<bool> {
+        let (mut last, mut cnt) = (b"".as_slice(), 0usize);
+        let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| { let t = trim_slice_slow(p, 0).0; cnt += usize::from(eq_ignore_case(t, b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) });
+        let last_chunked = eq_ignore_case(last, b"chunked");
+        (ok && (cnt == 0 || (cnt == 1 && last_chunked))).then_some(last_chunked)
+    }
     /// True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`.
     #[inline] pub fn te_chunked(value: &[u8], allow_list: bool) -> bool {
-        if !allow_list { return eq_ignore_case(value, b"chunked"); }
-        let (mut last, mut cnt) = (b"".as_slice(), 0usize);
-        let ok = value.split(|&b| b == b',').all(|p| { let t = trim_slice_slow(p, 0).0; cnt += usize::from(eq_ignore_case(t, b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) });
-        !value.is_empty() && ok && cnt <= 1 && eq_ignore_case(last, b"chunked")
+        if !allow_list { eq_ignore_case(value, b"chunked") } else { te_list_line(value) == Some(true) }
     }
     /// Compares `name` against `target` after replacing `_` with `-` and ASCII lower-casing.
     #[doc(hidden)] pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool { n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| (if a == b'_' { b'-' } else { a.to_ascii_lowercase() }) == b.to_ascii_lowercase()) }
@@ -669,7 +673,16 @@ impl FramingState {
                 }
                 Http2Settings => self.flags |= FS_H2,
                 ContentLength => { m!(ok(self.flags & FS_CL) == 0, DuplicateContentLength); self.flags |= FS_CL; let cl = parse_content_length(vb).ok_or(MalformedContentLength)?; m!(ok cl <= self.max_cl, ContentLengthTooLarge); self.cl_value = cl; }
-                TransferEncoding => { m!(ok(self.flags & FS_TE) == 0, DuplicateTransferEncoding); self.flags |= FS_TE; m!(ok ver != 0 && te_chunked(vb, (self.flags & FS_TE_LIST) != 0), MalformedTransferEncoding); self.flags |= FS_CHUNK; }
+                TransferEncoding => if (self.flags & FS_TE_LIST) == 0 {
+                    m!(ok(self.flags & FS_TE) == 0, DuplicateTransferEncoding);
+                    self.flags |= FS_TE;
+                    m!(ok ver != 0 && eq_ignore_case(vb, b"chunked"), MalformedTransferEncoding);
+                    self.flags |= FS_CHUNK;
+                } else {
+                    self.flags |= FS_TE;
+                    m!(ok ver != 0 && (self.flags & FS_CHUNK) == 0, MalformedTransferEncoding);
+                    if te_list_line(vb).ok_or(MalformedTransferEncoding)? { self.flags |= FS_CHUNK; }
+                },
                 Host | Other => {}
             }
             Ok(())
@@ -684,6 +697,7 @@ impl FramingState {
             m!(ok !has(FS_HOST_U) || host_valid(span_bytes(buf, self.host_span)?), MalformedHost);
             let (cl, te, host, req) = (has(FS_CL), has(FS_TE), has(FS_HOST), !has(FS_RESP));
             m!(ok!(cl && te), ContentLengthAndTransferEncoding);
+            m!(ok(f & (FS_TE | FS_CHUNK)) != FS_TE, MalformedTransferEncoding);
             m!(ok!(req && ver == 1 && !host), MissingHost);
             let host_opt = host.then_some(self.host_span);
             if req {
