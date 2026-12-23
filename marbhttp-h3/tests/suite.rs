@@ -1025,3 +1025,435 @@ fn p2_parity_dynamic_qpack_priority_update_datagrams_and_quic_events() {
     ldrv2.process_event(&mut ltr, TransportEvent::StatelessReset, |_, _| {}).unwrap();
     assert!(ldrv2.connection().lifecycle().is_closed());
 }
+
+#[test]
+fn wave12b_bytesink_slicesink_zero_alloc_and_overflow() {
+    use marbhttp_h3::frame::{encode_h3_datagram, encode_h3_settings, H3Priority};
+    use marbhttp_h3::quic::{encode_connection_close, ConnectionCloseFrame, QuicPacketHeader};
+    use marbhttp_h3::varint::encode_varint_vec;
+    use marbhttp_h3::SliceSink;
+
+    // 1) VarInt ByteSink parity & overflow rollback
+    let mut vec_out = Vec::new();
+    encode_varint_vec(1_000_000, &mut vec_out).unwrap();
+    let mut stack = [0u8; 8];
+    let mut sink = SliceSink::new(&mut stack);
+    assert_eq!(encode_varint_vec(1_000_000, &mut sink).unwrap(), 4);
+    assert_eq!(sink.as_slice(), vec_out.as_slice());
+    let mut tiny = [0u8; 2];
+    assert_eq!(encode_varint_vec(1_000_000, &mut SliceSink::new(&mut tiny)), Err(H3Error::BufferTooSmall));
+
+    // 2) encode_h3_settings zero-alloc SliceSink parity & overflow
+    let settings = [
+        H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 },
+        H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 16_384 },
+        H3Setting { id: H3SettingId::QpackBlockedStreams, value: 8 },
+        H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
+    ];
+    let mut sv = Vec::new();
+    let n = encode_h3_settings(&settings, &mut sv).unwrap();
+    let mut sbuf = [0u8; 64];
+    let mut ssink = SliceSink::new(&mut sbuf);
+    assert_eq!(encode_h3_settings(&settings, &mut ssink).unwrap(), n);
+    assert_eq!(ssink.as_slice(), sv.as_slice());
+    let mut small = [0u8; 4];
+    let mut small_sink = SliceSink::new(&mut small);
+    assert_eq!(encode_h3_settings(&settings, &mut small_sink), Err(H3Error::BufferTooSmall));
+    assert!(small_sink.as_slice().is_empty());
+
+    // 3) H3 frame, datagram, QUIC packet headers, CONNECTION_CLOSE, H3Priority
+    let frame = H3Frame::Data { payload: b"hello-h3" };
+    let (mut fv, mut fbuf) = (Vec::new(), [0u8; 32]);
+    encode_h3_frame(&frame, &mut fv).unwrap();
+    let mut fsink = SliceSink::new(&mut fbuf);
+    encode_h3_frame(&frame, &mut fsink).unwrap();
+    assert_eq!(fsink.as_slice(), fv.as_slice());
+    assert_eq!(encode_h3_frame(&frame, &mut SliceSink::new(&mut [0u8; 3])), Err(H3Error::BufferTooSmall));
+
+    let (mut dv, mut dbuf) = (Vec::new(), [0u8; 32]);
+    encode_h3_datagram(8, b"dg", &mut dv).unwrap();
+    let mut dsink = SliceSink::new(&mut dbuf);
+    encode_h3_datagram(8, b"dg", &mut dsink).unwrap();
+    assert_eq!(dsink.as_slice(), dv.as_slice());
+    assert_eq!(encode_h3_datagram(8, b"dg", &mut SliceSink::new(&mut [0u8; 2])), Err(H3Error::BufferTooSmall));
+
+    let hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"12345678", scid: b"abcd", token: b"tok", payload_len: 1200, pn_len: 2 };
+    let (mut qv, mut qbuf) = (Vec::new(), [0u8; 64]);
+    encode_quic_packet_header(&hdr, &mut qv).unwrap();
+    let mut qsink = SliceSink::new(&mut qbuf);
+    encode_quic_packet_header(&hdr, &mut qsink).unwrap();
+    assert_eq!(qsink.as_slice(), qv.as_slice());
+    assert_eq!(encode_quic_packet_header(&hdr, &mut SliceSink::new(&mut [0u8; 8])), Err(H3Error::BufferTooSmall));
+
+    let cc = ConnectionCloseFrame::Application { error_code: 0x0100, reason: b"shutdown" };
+    let (mut cv, mut cbuf) = (Vec::new(), [0u8; 32]);
+    encode_connection_close(&cc, &mut cv).unwrap();
+    let mut csink = SliceSink::new(&mut cbuf);
+    encode_connection_close(&cc, &mut csink).unwrap();
+    assert_eq!(csink.as_slice(), cv.as_slice());
+    assert_eq!(encode_connection_close(&cc, &mut SliceSink::new(&mut [0u8; 3])), Err(H3Error::BufferTooSmall));
+
+    let prio = H3Priority::new(1, true);
+    let (mut pv, mut pbuf) = (Vec::new(), [0u8; 16]);
+    prio.encode(&mut pv).unwrap();
+    let mut psink = SliceSink::new(&mut pbuf);
+    prio.encode(&mut psink).unwrap();
+    assert_eq!(psink.as_slice(), pv.as_slice());
+    assert_eq!(prio.encode(&mut SliceSink::new(&mut [0u8; 2])), Err(H3Error::BufferTooSmall));
+
+    let conn = srv();
+    let (mut ctrl_v, mut ctrl_buf) = (Vec::new(), [0u8; 64]);
+    conn.encode_local_control_stream(&mut ctrl_v).unwrap();
+    let mut ctrl_sink = SliceSink::new(&mut ctrl_buf);
+    conn.encode_local_control_stream(&mut ctrl_sink).unwrap();
+    assert_eq!(ctrl_sink.as_slice(), ctrl_v.as_slice());
+}
+
+#[test]
+fn wave12b_cwe436_blocked_stream_no_duplicate_request_headers() {
+    // 1) QpackDecoder strict per-stream FIFO: blocked RIC=1 followed by RIC=0 on same stream stays blocked in FIFO order.
+    let mut enc = QpackEncoder::new(4096, true);
+    let (mut enc_stream, mut blk1, mut blk2) = (Vec::new(), Vec::new(), Vec::new());
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"cwe436.example"), (b":path", b"/a")], &mut blk1, Some(&mut enc_stream));
+    let mut static_enc = QpackEncoder::new(0, true);
+    static_enc.encode_field_section(&[(b"x-trailer", b"done")], &mut blk2, None);
+
+    let mut dec = QpackDecoder::new(4096, 4);
+    let mut sc = QpackScratch::new();
+    assert!(matches!(dec.decode_field_section_or_block(0, &blk1, &mut sc, 16_384).unwrap(), QpackDecodeStatus::Blocked { required_insert_count } if required_insert_count > 0));
+    assert_eq!(dec.blocked_stream_count(), 1);
+    // Second section on stream 0 has RIC=0, but MUST remain blocked behind blk1 to preserve FIFO!
+    assert!(matches!(dec.decode_field_section_or_block(0, &blk2, &mut sc, 16_384).unwrap(), QpackDecodeStatus::Blocked { .. }));
+    assert_eq!(dec.blocked_stream_count(), 1);
+    assert!(!dec.has_unblocked());
+
+    dec.feed_encoder_stream(&enc_stream).unwrap();
+    assert!(dec.has_unblocked());
+    let (sid1, ric1) = dec.pop_unblocked(&mut sc).unwrap().unwrap();
+    assert_eq!(sid1, 0);
+    assert!(ric1 > 0);
+    assert_eq!(sc.get(0), Some((b":method".as_slice(), b"GET".as_slice())));
+    let (sid2, ric2) = dec.pop_unblocked(&mut sc).unwrap().unwrap();
+    assert_eq!((sid2, ric2), (0, 0));
+    assert_eq!(sc.get(0), Some((b"x-trailer".as_slice(), b"done".as_slice())));
+    assert_eq!(dec.blocked_stream_count(), 0);
+
+    // 2) H3Connection end-to-end CWE-436 guard: blocked initial HEADERS + second HEADERS on same stream
+    // never emits two RequestHeaders; third HEADERS or HEADERS after FIN is rejected.
+    let mut conn = H3Connection::new_established(H3Config::new().with_qpack_blocked_streams(4));
+    let f1 = mk_frame(H3Frame::Headers { encoded_field_section: &blk1 });
+    let f2 = mk_frame(H3Frame::Headers { encoded_field_section: &blk2 });
+    let (ev1, _) = conn.feed_request_frame(0, &f1, false).unwrap();
+    assert!(matches!(ev1, H3Event::HeadersBlocked { stream_id: 0 }));
+    // Second HEADERS while blocked is queued as trailers (not duplicate RequestHeaders).
+    let (ev2, _) = conn.feed_request_frame(0, &f2, true).unwrap();
+    assert!(matches!(ev2, H3Event::HeadersBlocked { stream_id: 0 }));
+    // Third HEADERS after queued FIN must fail with FrameUnexpected.
+    err_code!(conn.feed_request_frame(0, &f2, true), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
+
+    conn.feed_qpack_encoder_stream(&enc_stream).unwrap();
+    let mut req_count = 0usize;
+    let mut tr_count = 0usize;
+    while let Some(res) = conn.poll_unblocked() {
+        match res.unwrap() {
+            H3Event::RequestHeaders { stream_id: 0, .. } => req_count += 1,
+            H3Event::Trailers { stream_id: 0 } => tr_count += 1,
+            other => panic!("unexpected unblocked event: {other:?}"),
+        }
+    }
+    assert_eq!((req_count, tr_count), (1, 1));
+    assert_eq!(conn.active_stream_count(), 0);
+}
+
+#[test]
+fn wave12b_qpack_bounded_stream_tracking_and_krc_gating() {
+    // 1) Bounded stream_refs tracking prevents unbounded memory growth when peer never sends SectionAck.
+    let mut enc = QpackEncoder::new(4096, true);
+    enc.set_max_tracked_sections(4);
+    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"bound.example"), (b":path", b"/resource")];
+    let mut enc_out = Vec::new();
+    for i in 0..50u64 {
+        let mut fs = Vec::new();
+        enc.encode_field_section_for_stream(i * 4, hdrs, &mut fs, Some(&mut enc_out));
+        if i >= 4 {
+            // Once tracking cap (4) is reached, encoder falls back to RIC=0 (first two bytes 0x00, 0x00).
+            assert_eq!(&fs[..2], &[0x00, 0x00]);
+        }
+        assert!(enc.unacked_section_count() <= 4);
+    }
+    assert_eq!(enc.unacked_section_count(), 4);
+    // Acknowledge one stream and cancel another -> frees 2 tracking slots.
+    enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(0)).unwrap();
+    enc.apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(4)).unwrap();
+    assert_eq!(enc.unacked_section_count(), 2);
+    let mut fs_resumed = Vec::new();
+    enc.encode_field_section_for_stream(400, hdrs, &mut fs_resumed, None);
+    assert_ne!(&fs_resumed[..2], &[0x00, 0x00]);
+    assert_eq!(enc.unacked_section_count(), 3);
+
+    // 2) RFC 9204 §2.1.2 KRC gating when max_blocked_streams == 0:
+    // Encoder inserts into dynamic table but NEVER emits RIC > 0 until InsertCountIncrement advances KRC.
+    let mut krc_enc = QpackEncoder::new(4096, true);
+    krc_enc.set_max_blocked_streams(0);
+    let (mut krc_inst, mut fs_before_krc) = (Vec::new(), Vec::new());
+    krc_enc.encode_field_section_for_stream(0, hdrs, &mut fs_before_krc, Some(&mut krc_inst));
+    assert!(!krc_inst.is_empty(), "encoder should still populate dynamic table");
+    assert_eq!(&fs_before_krc[..2], &[0x00, 0x00], "must not reference unacked dynamic entries when max_blocked_streams == 0");
+    assert_eq!(krc_enc.potentially_blocked_stream_count(), 0);
+
+    // Decoder processes encoder stream (without blocking!) and acknowledges inserts via InsertCountIncrement.
+    let mut dec = QpackDecoder::new(4096, 0);
+    let mut sc = QpackScratch::new();
+    assert_eq!(dec.decode_field_section(&fs_before_krc, &mut sc, 16_384).unwrap(), 0);
+    dec.feed_encoder_stream(&krc_inst).unwrap();
+    let inserted = dec.dynamic_table().insert_count();
+    assert!(inserted > 0);
+    krc_enc.apply_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(inserted)).unwrap();
+    assert_eq!(krc_enc.known_received_count(), inserted);
+
+    // Now that KRC >= inserted, encoder references dynamic entries with RIC > 0 without blocking!
+    let mut fs_after_krc = Vec::new();
+    krc_enc.encode_field_section_for_stream(4, hdrs, &mut fs_after_krc, None);
+    assert_ne!(&fs_after_krc[..2], &[0x00, 0x00]);
+    let ric = dec.decode_field_section(&fs_after_krc, &mut sc, 16_384).unwrap();
+    assert!(ric > 0 && ric <= inserted);
+    assert_eq!(krc_enc.potentially_blocked_stream_count(), 0);
+
+    // 3) max_blocked_streams == 1: stream 0 may block, stream 4 must stay RIC=0 until SectionAck(0).
+    let mut b1_enc = QpackEncoder::new(4096, true);
+    b1_enc.set_max_blocked_streams(1);
+    let (mut b1_inst, mut b1_s0, mut b1_s4) = (Vec::new(), Vec::new(), Vec::new());
+    b1_enc.encode_field_section_for_stream(0, hdrs, &mut b1_s0, Some(&mut b1_inst));
+    assert_ne!(&b1_s0[..2], &[0x00, 0x00]);
+    assert_eq!(b1_enc.potentially_blocked_stream_count(), 1);
+    b1_enc.encode_field_section_for_stream(4, hdrs, &mut b1_s4, None);
+    assert_eq!(&b1_s4[..2], &[0x00, 0x00], "second stream must not exceed max_blocked_streams == 1");
+    b1_enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(0)).unwrap();
+    assert_eq!(b1_enc.potentially_blocked_stream_count(), 0);
+    let mut b1_s8 = Vec::new();
+    b1_enc.encode_field_section_for_stream(8, hdrs, &mut b1_s8, None);
+    assert_ne!(&b1_s8[..2], &[0x00, 0x00]);
+}
+
+#[test]
+fn wave12b_transport_backpressure_queues_and_flush_pending() {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct StallingTransport {
+        allow_bytes: usize,
+        uni: BTreeMap<u64, Vec<u8>>,
+        bidi: BTreeMap<u64, (Vec<u8>, bool)>,
+    }
+    impl QuicTransport for StallingTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, ()> {
+            let n = data.len().min(self.allow_bytes);
+            self.allow_bytes -= n;
+            if n > 0 {
+                self.uni.entry(id).or_default().extend_from_slice(&data[..n]);
+            }
+            Ok(n)
+        }
+        fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
+            let n = data.len().min(self.allow_bytes);
+            self.allow_bytes -= n;
+            let entry = self.bidi.entry(id).or_default();
+            if n > 0 {
+                entry.0.extend_from_slice(&data[..n]);
+            }
+            if fin && n == data.len() {
+                entry.1 = true;
+            }
+            Ok(n)
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    let mut cdrv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_role(H3Role::Client).with_qpack_max_table_capacity(4096)));
+    cdrv.set_local_control_stream(2);
+    cdrv.set_local_qpack_encoder_stream(6);
+    cdrv.set_local_qpack_decoder_stream(10);
+
+    // Allow only 3 bytes -> control SETTINGS partially writes and queues the rest!
+    let mut tr = StallingTransport { allow_bytes: 3, ..Default::default() };
+    cdrv.open_local_control_stream(&mut tr, 2).unwrap();
+    assert!(cdrv.has_pending_writes());
+
+    // Queue a GOAWAY while control stream is still stalled -> must append in order!
+    cdrv.send_goaway(&mut tr, 0).unwrap();
+    assert!(cdrv.has_pending_writes());
+
+    // Now allow 5 bytes on bidi stream 0 -> partial write + queue remainder + FIN, then queue DATA!
+    tr.allow_bytes = 5;
+    cdrv.send_request(&mut tr, 0, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"bp.example"), (b":path", b"/upload")], Some(b"body-part-1"), false).unwrap();
+    assert!(cdrv.has_pending_writes());
+    cdrv.send_data(&mut tr, 0, b"-part-2", true).unwrap();
+    assert!(cdrv.has_pending_writes());
+
+    // Unblock transport incrementally (7 bytes at a time) until completely flushed.
+    while cdrv.has_pending_writes() {
+        tr.allow_bytes = 7;
+        cdrv.flush_pending(&mut tr).unwrap();
+    }
+    assert!(!cdrv.has_pending_writes());
+
+    // Verify the reassembled wire streams decode cleanly on a fresh server H3TransportDriver!
+    let mut sdrv = H3TransportDriver::new(srv());
+    let mut str_tr = MockTransport::default();
+    let mut saw_settings = false;
+    let mut saw_goaway = false;
+    feed_uni(&mut sdrv, &mut str_tr, 2, &tr.uni[&2], false, |ev, _| match ev {
+        H3Event::Settings(_) => saw_settings = true,
+        H3Event::GoAway { id: 0 } => saw_goaway = true,
+        _ => {}
+    })
+    .unwrap();
+    assert!(saw_settings && saw_goaway);
+
+    let (bidi_bytes, bidi_fin) = &tr.bidi[&0];
+    assert!(*bidi_fin);
+    let mut got_req = false;
+    let mut got_body = Vec::new();
+    feed_bidi(&mut sdrv, &mut str_tr, 0, bidi_bytes, true, |ev, _| match ev {
+        H3Event::RequestHeaders { .. } => got_req = true,
+        H3Event::Data { data, .. } => got_body.extend_from_slice(data),
+        _ => {}
+    })
+    .unwrap();
+    assert!(got_req);
+    assert_eq!(got_body, b"body-part-1-part-2");
+}
+
+#[test]
+fn wave12b_connect_tunnels_zero_rtt_graceful_goaway_roles_stop_sending_and_rfc9218() {
+    use marbhttp_h3::frame::H3Priority;
+    use marbhttp_h3::{EncryptionLevel, MAX_CLIENT_BIDI_STREAM_ID};
+
+    // 1) Client & server plain CONNECT + Extended CONNECT bidirectional DATA tunnels after 200 OK.
+    let mut cconn = H3Connection::new_established(H3Config::new().with_role(H3Role::Client).with_enable_connect_protocol(true));
+    let mut sconn = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true));
+    let (mut c_ctrl, mut s_ctrl) = (Vec::new(), Vec::new());
+    cconn.encode_local_control_stream(&mut c_ctrl).unwrap();
+    sconn.encode_local_control_stream(&mut s_ctrl).unwrap();
+    let (_, n_c) = sconn.open_uni_stream(2, &c_ctrl).unwrap();
+    sconn.feed_control_frame(&c_ctrl[n_c..]).unwrap();
+    let (_, n_s) = cconn.open_uni_stream(3, &s_ctrl).unwrap();
+    cconn.feed_control_frame(&s_ctrl[n_s..]).unwrap();
+
+    // Plain CONNECT on stream 0
+    let mut req_wire = Vec::new();
+    cconn.encode_headers(0, &[(b":method", b"CONNECT"), (b":authority", b"proxy.example:443")], &mut req_wire, None).unwrap();
+    let (ev, _) = sconn.feed_request_frame(0, &req_wire, false).unwrap();
+    assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, .. }));
+    let mut resp_wire = Vec::new();
+    sconn.encode_headers(0, &[(b":status", b"200")], &mut resp_wire, None).unwrap();
+    let (rev, _) = cconn.feed_response_frame(0, &resp_wire, false).unwrap();
+    assert!(matches!(rev, H3Event::Response { stream_id: 0, head, fin: false } if head.status == 200));
+    // Tunnel DATA flows in both directions after 200 OK!
+    let mut tun_c2s = Vec::new();
+    cconn.encode_data(b"client-tunnel", &mut tun_c2s).unwrap();
+    assert!(matches!(sconn.feed_request_frame(0, &tun_c2s, true).unwrap().0, H3Event::Data { stream_id: 0, data: b"client-tunnel", fin: true }));
+    let mut tun_s2c = Vec::new();
+    sconn.encode_data(b"server-tunnel", &mut tun_s2c).unwrap();
+    assert!(matches!(cconn.feed_response_frame(0, &tun_s2c, true).unwrap().0, H3Event::Data { stream_id: 0, data: b"server-tunnel", fin: true }));
+
+    // 2) 0-RTT reception during QuicState::Handshake (safe GET accepted, unsafe POST rejected).
+    let mut zconn = H3Connection::new(H3Config::new().with_zero_rtt_policy(ZeroRttPolicy::RejectNonIdempotent));
+    let zrtt = QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"1234", scid: b"5678", payload_len: 32, pn_len: 2 };
+    zconn.lifecycle_mut().on_zero_rtt_packet(&zrtt).unwrap();
+    zconn.lifecycle_mut().on_handshake_alpn(b"h3").unwrap();
+    assert_eq!(zconn.lifecycle().app_data_level(), Some(EncryptionLevel::ZeroRtt));
+    let mut enc = QpackEncoder::new(0, true);
+    let get_wire = mk_hdr_frame(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"z.example"), (b":path", b"/early")]);
+    assert!(matches!(zconn.feed_request_frame(0, &get_wire, true).unwrap().0, H3Event::RequestHeaders { stream_id: 0, .. }));
+    let post_wire = mk_hdr_frame(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"z.example"), (b":path", b"/mutate")]);
+    assert_eq!(zconn.feed_request_frame(4, &post_wire, true), Err(H3Error::ZeroRttReplayRejected));
+
+    // 3) Two-phase graceful GOAWAY shutdown & max_received_stream_id tracking.
+    let mut gconn = srv();
+    gconn.feed_request_frame(0, &get_wire, true).unwrap();
+    gconn.feed_request_frame(8, &get_wire, true).unwrap();
+    assert_eq!(gconn.max_received_stream_id(), Some(8));
+    assert_eq!(gconn.next_goaway_stream_id(), 12);
+    let mut g1 = Vec::new();
+    gconn.encode_graceful_goaway_initial(&mut g1).unwrap();
+    assert_eq!(parse_h3_frame(&g1, 1024).unwrap().0, H3Frame::GoAway { id: MAX_CLIENT_BIDI_STREAM_ID });
+    let mut g2 = Vec::new();
+    gconn.encode_graceful_goaway_final(&mut g2).unwrap();
+    assert_eq!(parse_h3_frame(&g2, 1024).unwrap().0, H3Frame::GoAway { id: 12 });
+    err_code!(gconn.feed_request_frame(12, &get_wire, true), H3Error::IdError, H3ErrorCode::IdError);
+
+    // 4) Role validation & STOP_SENDING uni stream cleanup.
+    let mut c_role = H3Connection::new_established(H3Config::new().with_role(H3Role::Client));
+    c_role.feed_control_frame(&mk_settings(&[])).unwrap();
+    err_code!(c_role.feed_control_frame(&mk_frame(H3Frame::MaxPushId { push_id: 4 })), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
+    err_code!(c_role.feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 0, priority_field_value: b"u=1" })), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
+    let mut s_role = srv();
+    let push_uni = mk_uni(UniStreamType::Push, b"");
+    err_code!(s_role.open_uni_stream(10, &push_uni), H3Error::StreamCreationError, H3ErrorCode::StreamCreationError);
+    let (mut sdrv, mut str_tr) = (H3TransportDriver::new(srv()), MockTransport::default());
+    assert_eq!(sdrv.send_request(&mut str_tr, 0, &[(b":method", b"GET")], None, true), Err(H3Error::FrameUnexpected));
+    let (mut cdrv, mut ctr) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_role(H3Role::Client))), MockTransport::default());
+    assert_eq!(cdrv.send_response(&mut ctr, 0, &[(b":status", b"200")], None, true), Err(H3Error::FrameUnexpected));
+
+    #[derive(Default)]
+    struct StopSendingTransport {
+        stopped: Vec<(u64, H3ErrorCode)>,
+    }
+    impl QuicTransport for StopSendingTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, _: u64, data: &[u8]) -> Result<usize, ()> {
+            Ok(data.len())
+        }
+        fn send_bidi_stream(&mut self, _: u64, data: &[u8], _: bool) -> Result<usize, ()> {
+            Ok(data.len())
+        }
+        fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        fn reset_stream(&mut self, _: u64, _: H3ErrorCode) -> Result<(), ()> {
+            Ok(())
+        }
+        fn stop_sending(&mut self, stream_id: u64, error_code: H3ErrorCode) -> Result<(), ()> {
+            self.stopped.push((stream_id, error_code));
+            Ok(())
+        }
+    }
+    let mut udrv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_max_uni_streams(2)));
+    let mut utr = StopSendingTransport::default();
+    udrv.process_event(&mut utr, TransportEvent::UniStreamData { stream_id: 10, data: &[0x21], fin: false }, |_, _| {}).unwrap();
+    udrv.process_event(&mut utr, TransportEvent::UniStreamData { stream_id: 14, data: &[0x21], fin: false }, |_, _| {}).unwrap();
+    assert_eq!(udrv.tracked_uni_stream_count(), 2);
+    assert_eq!(udrv.process_event(&mut utr, TransportEvent::UniStreamData { stream_id: 18, data: &[0x21], fin: false }, |_, _| {}), Err(H3Error::MaxConcurrentStreamsExceeded));
+    udrv.stop_sending_uni_stream(&mut utr, 10, H3ErrorCode::NoError).unwrap();
+    assert_eq!(utr.stopped, vec![(18, H3ErrorCode::NoError), (10, H3ErrorCode::NoError)]);
+    assert_eq!(udrv.tracked_uni_stream_count(), 1);
+    udrv.process_event(&mut utr, TransportEvent::UniStreamData { stream_id: 18, data: &[0x21], fin: false }, |_, _| {}).unwrap();
+    assert_eq!(udrv.tracked_uni_stream_count(), 2);
+
+    // 5) Complete RFC 9218 H3Priority parsing, encoding, request header extraction, and PRIORITY_UPDATE override.
+    assert_eq!(H3Priority::parse(b""), Some(H3Priority::DEFAULT));
+    assert_eq!(H3Priority::parse(b"u=1, i"), Some(H3Priority::new(1, true)));
+    assert_eq!(H3Priority::parse(b"u=6, i=?0, foo=bar"), Some(H3Priority::new(6, false)));
+    assert_eq!(H3Priority::parse(b"i=?1, u=0"), Some(H3Priority::new(0, true)));
+    assert_eq!(H3Priority::parse(b"u=9"), Some(H3Priority::DEFAULT));
+    assert_eq!(H3Priority::new(8, false).urgency, 7);
+
+    let mut pconn = srv();
+    pconn.feed_control_frame(&mk_settings(&[])).unwrap();
+    let prio_req = mk_hdr_frame(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/asset"), (b"priority", b"u=2, i")]);
+    pconn.feed_request_frame(0, &prio_req, false).unwrap();
+    assert_eq!(pconn.stream_priority(0), H3Priority::new(2, true));
+    // PRIORITY_UPDATE overrides the request's Priority header.
+    pconn.feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 0, priority_field_value: b"u=0, i=?0" })).unwrap();
+    assert_eq!(pconn.stream_priority(0), H3Priority::new(0, false));
+    // Stream FIN cleans up stored priority (reverts to DEFAULT).
+    pconn.finish_request_stream(0).unwrap();
+    assert_eq!(pconn.stream_priority(0), H3Priority::DEFAULT);
+}
