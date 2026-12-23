@@ -85,3 +85,62 @@ fn framing_streaming_dos_resets_and_bounds() {
     }
     assert!(core::mem::size_of::<SecureChunkedDecoder>() <= 104 && core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104 && core::mem::size_of::<SecureBodyDecoder>() < 144);
 }
+
+#[test]
+fn secure_decoder_accessors_and_stacked_te_framing() {
+    let cfg = C::new().with_max_body(64);
+    assert!(!cfg.allow_te_list);
+    assert_eq!((SecureChunkedDecoder::new(cfg).config(), SecureInPlaceChunkedDecoder::new(cfg).config()), (cfg, cfg));
+    let mut d = SecureBodyDecoder::new(F::NoBody, cfg).unwrap();
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.config()), (Some(0), 0, false, cfg));
+    d.reset(F::ContentLength(4)).unwrap();
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(4), 0, false));
+    assert_eq!(d.step(b"ab"), Ok(Step::Data { data: b"ab", consumed: 2 }));
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(2), 2, false));
+    assert_eq!(d.step(b"cd"), Ok(Step::Data { data: b"cd", consumed: 2 }));
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 4, false));
+    d.reset(F::Chunked).unwrap();
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, false));
+    assert_eq!(d.step(b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\n"), Ok(Step::Data { data: b"hi", consumed: 7 }));
+    assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (None, 7, 2, false));
+    assert_eq!(d.step(b"0\r\nX-Ok: 1\r\n\r\n"), Ok(Step::End { trailers: b"X-Ok: 1\r\n", consumed: 14 }));
+    assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (Some(0), 21, 2, false));
+    d.reset(F::CloseDelimited).unwrap();
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, true));
+    assert_eq!(d.step(b"xy"), Ok(Step::Data { data: b"xy", consumed: 2 }));
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (None, 2, true));
+    assert_eq!(d.finish_eof(), Ok(()));
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 2, false));
+    d.reset(F::NoBody).unwrap();
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 0, false));
+
+    let (strict, stacked) = (C::new(), C::new().with_allow_te_list(true));
+    assert!(stacked.allow_te_list);
+    type TeCase<'a> = (&'a [(&'a [u8], &'a [u8])], u8, Result<F, E>, Result<F, E>);
+    let te_cases: &[TeCase<'_>] = &[
+        (&[(b"Transfer-Encoding", b"chunked")], 1, Ok(F::Chunked), Ok(F::Chunked)),
+        (&[(b"Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[(b"Transfer-Encoding", b"gzip"), (b"Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[(b"Transfer-Encoding", b"x-gzip, deflate"), (b"Transfer-Encoding", b"compress, CHUNKED")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[(b"Transfer-Encoding", b"chunked, gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"chunked"), (b"Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"chunked"), (b"Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"gzip, , chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"gzip;q=1, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"gzip, chunked")], 0, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[(b"Transfer-Encoding", b"gzip, chunked"), (b"Content-Length", b"5")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+    ];
+    for &(pairs, ver, exp_strict, exp_stacked) in te_cases {
+        assert_eq!(framing_from_secure_request_headers(pairs.iter().copied(), ver, &strict), exp_strict);
+        assert_eq!(framing_from_secure_request_headers(pairs.iter().copied(), ver, &stacked), exp_stacked);
+        assert_eq!(framing_from_secure_response_headers(pairs.iter().copied(), ver, 200, M::Other, &stacked), exp_stacked);
+        assert_eq!(SecureBodyDecoder::from_request_headers(pairs.iter().copied(), ver, strict).map(|u| u.framing()), exp_strict);
+        assert_eq!(SecureBodyDecoder::from_request_headers(pairs.iter().copied(), ver, stacked).map(|u| u.framing()), exp_stacked);
+        assert_eq!(SecureBodyDecoder::from_response_headers(pairs.iter().copied(), ver, 200, M::Other, stacked).map(|u| u.framing()), exp_stacked);
+    }
+    assert_eq!(framing_from_secure_response_headers([(b"Transfer-Encoding".as_slice(), b"gzip, chunked".as_slice())], 1, 204, M::Other, &stacked), Ok(F::NoBody));
+    let mut dec = SecureBodyDecoder::from_request_headers([(b"Transfer-Encoding".as_slice(), b"gzip, chunked".as_slice())], 1, stacked).unwrap();
+    assert_eq!(drive_uni(&mut dec, b"3\r\nabc\r\n0\r\nX-Ok: 1\r\n\r\n", 3, false).unwrap(), (b"abc".to_vec(), 22, b"X-Ok: 1\r\n".to_vec()));
+}

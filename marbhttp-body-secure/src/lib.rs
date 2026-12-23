@@ -59,7 +59,9 @@ marbhttp_body::_define_types! { @config #[doc = "Secure-by-default body decoding
     /// Maximum number of trailer header lines (default: 64).
     max_trailers: usize = 64 => with_max_trailers,
     /// Maximum byte length of a single trailer line (default: 8192).
-    max_trailer_line: usize = 8192 => with_max_trailer_line
+    max_trailer_line: usize = 8192 => with_max_trailer_line,
+    /// Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).
+    allow_te_list: bool = false => with_allow_te_list
 } }
 /// Body framing decided from a validated secure head outcome (alias for [`Framing`]).
 pub type SecureFraming = Framing;
@@ -68,6 +70,9 @@ marbhttp_body::_define_types! { @items
     #[doc = "Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)."] #[inline] pub fn framing_from_secure_outcome(o: &SO) -> R<SF> { decide(o.content_length, o.is_chunked, SF::NoBody) }
     #[doc = "Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`]."] #[inline] pub fn framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> { if response_has_no_body(st, m) { Ok(SF::NoBody) } else { decide(cl, ch, SF::CloseDelimited) } }
     #[doc = "Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`]."] #[inline] pub fn framing_from_secure_response_outcome(o: &SRO, m: RM) -> R<SF> { framing_from_secure_response(o.content_length, o.is_chunked, o.code, m) }
+    #[doc = "Decides secure body framing from raw `(name, value)` header pairs under `cfg`."] #[inline] pub fn framing_from_secure_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, default: SF, cfg: &SC) -> R<SF> { marbhttp_body::framing_from_header_pairs(headers, version, default, cfg.allow_te_list).map_err(SE::from) }
+    #[doc = "Decides secure request body framing from raw `(name, value)` header pairs under `cfg`."] #[inline] pub fn framing_from_secure_request_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, cfg: &SC) -> R<SF> { framing_from_secure_headers(headers, version, SF::NoBody, cfg) }
+    #[doc = "Decides secure response body framing from raw `(name, value)` header pairs under `cfg`."] #[inline] pub fn framing_from_secure_response_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> { if response_has_no_body(code, method) { Ok(SF::NoBody) } else { framing_from_secure_headers(headers, version, SF::CloseDelimited, cfg) } }
     const SWAR_LO: u64 = 0x0101_0101_0101_0101;
     const SWAR_HI: u64 = 0x8080_8080_8080_8080;
     const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
@@ -180,5 +185,7 @@ marbhttp_body::_define_types! { @items
     impl SecureBodyDecoder {
         #[doc = "Constructs a [`SecureBodyDecoder`] from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)."] #[inline] pub fn from_secure_outcome(o: &SO, c: SC) -> R<Self> { Self::new(framing_from_secure_outcome(o)?, c) }
         #[doc = "Constructs a [`SecureBodyDecoder`] from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`]."] #[inline] pub fn from_secure_response_outcome(o: &SRO, m: RequestMethod, c: SC) -> R<Self> { Self::new(framing_from_secure_response_outcome(o, m)?, c) }
+        #[doc = "Constructs a [`SecureBodyDecoder`] from raw request `(name, value)` header pairs under `cfg`."] #[inline] pub fn from_request_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, cfg: SC) -> R<Self> { Self::new(framing_from_secure_request_headers(headers, version, &cfg)?, cfg) }
+        #[doc = "Constructs a [`SecureBodyDecoder`] from raw response `(name, value)` header pairs under `cfg`."] #[inline] pub fn from_response_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, code: u16, method: RequestMethod, cfg: SC) -> R<Self> { Self::new(framing_from_secure_response_headers(headers, version, code, method, &cfg)?, cfg) }
     }
 }
