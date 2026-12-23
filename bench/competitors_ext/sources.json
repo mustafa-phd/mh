@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Pinned upstream sources for the 7 external HTTP parser competitors from مصادر.txt.",
+  "description": "Pinned upstream sources for external HTTP/1.x, HTTP/2, and HTTP/3 parser competitors from مصادر.txt, مصادر2.txt, and مصادر3.txt.",
   "competitors": [
     {
       "name": "picohttpparser",
@@ -73,6 +73,94 @@
       "language": "rust",
       "capabilities": ["head"],
       "notes": "errantmind/faf SSE4.2 parser (method + path + CRLFCRLF scan; no individual header extraction)."
+    },
+    {
+      "name": "nghttp2",
+      "protocol": "h2",
+      "repo": "nghttp2/nghttp2",
+      "url": "https://github.com/nghttp2/nghttp2.git",
+      "ref": "9abd276f53fe5d92642bd9cdd1209340b9abf300",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["h2-frame", "hpack"],
+      "notes": "Reference C HTTP/2 & HPACK library from مصادر2.txt (benchmarked via nghttp2/bench.c)."
+    },
+    {
+      "name": "ls-hpack",
+      "protocol": "h2",
+      "repo": "litespeedtech/ls-hpack",
+      "url": "https://github.com/litespeedtech/ls-hpack.git",
+      "ref": "e3d2b4e2cb2f3f99360f8e55260cf52e572b63fc",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["hpack"],
+      "notes": "LiteSpeed C HPACK encoder/decoder from مصادر2.txt (benchmarked via ls-hpack/bench.c)."
+    },
+    {
+      "name": "h2o",
+      "protocol": "h2",
+      "repo": "h2o/h2o",
+      "url": "https://github.com/h2o/h2o.git",
+      "ref": "52a347613224200d184b8272815bc5fa8cdd5878",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["h2-frame", "hpack"],
+      "notes": "H2O HTTP/2 server & HPACK codec from مصادر2.txt."
+    },
+    {
+      "name": "hyperium-h2",
+      "protocol": "h2",
+      "repo": "hyperium/h2",
+      "url": "https://github.com/hyperium/h2.git",
+      "ref": "39a3c7c3fc511db2a402f9c93a4b1877c3cf8933",
+      "fetch_mode": "git",
+      "language": "rust",
+      "capabilities": ["h2-frame", "hpack"],
+      "notes": "Hyperium Rust HTTP/2 & HPACK implementation from مصادر2.txt."
+    },
+    {
+      "name": "nghttp3",
+      "protocol": "h3",
+      "repo": "ngtcp2/nghttp3",
+      "url": "https://github.com/ngtcp2/nghttp3.git",
+      "ref": "9f2c6106d253655de74b3ac5283e5be36100c90a",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["h3-frame", "qpack"],
+      "notes": "Reference C HTTP/3 & QPACK library from مصادر3.txt (benchmarked via nghttp3/bench.c)."
+    },
+    {
+      "name": "ls-qpack",
+      "protocol": "h3",
+      "repo": "litespeedtech/ls-qpack",
+      "url": "https://github.com/litespeedtech/ls-qpack.git",
+      "ref": "a80aaa1a0292c1bc6c47259b29828a3cf1e67120",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["qpack"],
+      "notes": "LiteSpeed C QPACK encoder/decoder from مصادر3.txt (benchmarked via ls-qpack/bench.c)."
+    },
+    {
+      "name": "quiche",
+      "protocol": "h3",
+      "repo": "cloudflare/quiche",
+      "url": "https://github.com/cloudflare/quiche.git",
+      "ref": "39247d722b59b470723cc4dad51ed2bad9f63d46",
+      "fetch_mode": "git",
+      "language": "rust",
+      "capabilities": ["h3-frame", "qpack", "quic-varint"],
+      "notes": "Cloudflare QUIC/HTTP/3 & QPACK implementation from مصادر3.txt (kept out of workspace Cargo.toml to avoid BoringSSL/cmake)."
+    },
+    {
+      "name": "hyperium-h3",
+      "protocol": "h3",
+      "repo": "hyperium/h3",
+      "url": "https://github.com/hyperium/h3.git",
+      "ref": "059daa9706a43fed7d2d940b5c64403d0a19eb03",
+      "fetch_mode": "git",
+      "language": "rust",
+      "capabilities": ["h3-frame", "qpack"],
+      "notes": "Hyperium Rust HTTP/3 & QPACK implementation from مصادر3.txt."
     }
   ]
 }

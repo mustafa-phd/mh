@@ -11,18 +11,22 @@ cargo run --release --bin competitors -p bench
 # Additional internal benches
 cargo run --release --bin allbench -p bench
 cargo run --release --bin bodybench -p bench
+cargo run --release --bin h2bench -p bench -- --json
+cargo run --release --bin h3bench -p bench -- --tsv
 ```
 
 `competitors` also supports:
 - `--export-payloads <dir>`: writes the exact 8 HTTP/1.x request head payloads (`head_*.bin`), 2 trailer-free chunked payloads (`chunk_small.bin`, `chunk_large.bin`), and `manifest.tsv` to `<dir>`.
 - `--tsv`: emits structured TSV rows instead of Markdown tables.
 
+`h2bench` and `h3bench` also support `--save-baseline <path>` and `--compare-baseline <path>` regression gating (`h2bench` supports `--json`; `h3bench` supports `--tsv` and `--json`).
+
 ## Opt-in Multi-Language Competitor Runner (`bench/competitors_ext/`)
 
-To benchmark `marbhttp` against all 10 elite HTTP parsers tracked in `مصادر.txt` (`httparse`, `ntex-httparse`, `http-range-header`, `picohttpparser`, `picohttpparser-avx2`, `llhttp`, `h3`, `uWebSockets`, `hparse`, and `faf`) without adding native build dependencies to Cargo:
+To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصادر.txt` (`httparse`, `ntex-httparse`, `http-range-header`, `picohttpparser`, `picohttpparser-avx2`, `llhttp`, `h3`, `uWebSockets`, `hparse`, and `faf`) as well as pinned HTTP/2 (`nghttp2`, `ls-hpack`, `h2o`, `hyperium-h2` from `مصادر2.txt`) and HTTP/3 (`nghttp3`, `ls-qpack`, `quiche`, `hyperium-h3` from `مصادر3.txt`) competitors without adding native build dependencies to Cargo:
 
 ```bash
-# Full run (fetches pinned sources into gitignored target/competitors-cache/)
+# Full HTTP/1.x run (fetches pinned sources into gitignored target/competitors-cache/)
 ./bench/competitors_ext/run_all.sh
 
 # Filter to a subset of external competitors
@@ -30,6 +34,9 @@ To benchmark `marbhttp` against all 10 elite HTTP parsers tracked in `مصادر
 
 # Reuse cached sources completely offline after an initial fetch
 ./bench/competitors_ext/run_all.sh --offline
+
+# HTTP/2 and HTTP/3 head-to-head runner
+./bench/competitors_ext/run_h2_h3.sh --protocol all --offline
 ```
 
 ### Toolchain Notes
