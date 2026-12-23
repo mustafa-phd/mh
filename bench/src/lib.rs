@@ -5,14 +5,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use marbhttp_body::{
-    decode_chunked_with, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder,
-    Step,
-};
-use marbhttp_body_secure::{
-    decode_secure_chunked_with, SecureBodyConfig, SecureBodyDecoder, SecureChunkedDecoder,
-    SecureClDecoder, SecureCloseDelimitedDecoder,
-};
+use marbhttp_body::{decode_chunked_with, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Step};
+use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig, SecureBodyDecoder, SecureChunkedDecoder, SecureClDecoder, SecureCloseDelimitedDecoder};
 
 pub mod timing;
 pub use timing::{bench_ns_per_iter, median};
@@ -55,9 +49,7 @@ pub fn parse_marb_lazy(b: &[u8]) -> usize {
 }
 #[inline]
 pub fn parse_marb_lazy_host(b: &[u8]) -> usize {
-    marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| {
-        n + marbhttp_header::lazy::get_header(b, &h, b"Host").map_or(0, |s| s.len as usize)
-    })
+    marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| n + marbhttp_header::lazy::get_header(b, &h, b"Host").map_or(0, |s| s.len as usize))
 }
 #[inline]
 pub fn parse_httparse(b: &[u8]) -> usize {
@@ -104,9 +96,7 @@ pub fn build_http_request_payloads(med: &'static str, pico: bool) -> Vec<(&'stat
         let _ = write!(hdr40, "X-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n");
     }
     hdr40.extend_from_slice(b"Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789\r\n\r\n");
-    let mut big =
-        b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\n"
-            .to_vec();
+    let mut big = b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\n".to_vec();
     let rep = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(12);
     for i in 0..8 {
         let _ = write!(big, "Cookie: c{i}={rep}\r\n");
@@ -157,10 +147,7 @@ impl_sd!(
 );
 
 #[inline]
-pub fn run_step_full_mut<'a, const E: bool, D: StepDecoder>(
-    d: &mut D,
-    b: &'a [u8],
-) -> (usize, usize, &'a [u8]) {
+pub fn run_step_full_mut<'a, const E: bool, D: StepDecoder>(d: &mut D, b: &'a [u8]) -> (usize, usize, &'a [u8]) {
     let (mut p, mut n) = (0, 0);
     loop {
         match d.step_slice(&b[p..]) {
@@ -237,23 +224,12 @@ pub struct BaselineCli {
 }
 impl Default for BaselineCli {
     fn default() -> Self {
-        Self {
-            json: false,
-            save_baseline: None,
-            compare_baseline: None,
-            max_regression_pct: DEFAULT_MAX_REGRESSION_PCT,
-            min_delta_ns: DEFAULT_MIN_DELTA_NS,
-            gate_all: false,
-            help: false,
-        }
+        Self { json: false, save_baseline: None, compare_baseline: None, max_regression_pct: DEFAULT_MAX_REGRESSION_PCT, min_delta_ns: DEFAULT_MIN_DELTA_NS, gate_all: false, help: false }
     }
 }
 impl BaselineCli {
     pub fn has_baseline_flags(&self) -> bool {
-        self.json
-            || self.save_baseline.is_some()
-            || self.compare_baseline.is_some()
-            || self.gate_all
+        self.json || self.save_baseline.is_some() || self.compare_baseline.is_some() || self.gate_all
     }
     pub fn try_consume_flag(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
         let a = args[*idx].as_str();
@@ -264,15 +240,8 @@ impl BaselineCli {
                 args.get(*idx).map(String::as_str).ok_or_else(|| format!("{fl} needs val"))
             })
         };
-        let path = |v: &str| {
-            (!v.is_empty()).then(|| PathBuf::from(v)).ok_or_else(|| format!("{fl} empty"))
-        };
-        let num = |v: &str| {
-            v.parse::<f64>()
-                .ok()
-                .filter(|&x| x.is_finite() && x >= 0.0)
-                .ok_or_else(|| format!("{fl} bad '{v}'"))
-        };
+        let path = |v: &str| (!v.is_empty()).then(|| PathBuf::from(v)).ok_or_else(|| format!("{fl} empty"));
+        let num = |v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} bad '{v}'"));
         match fl {
             "--json" if inl.is_none() => self.json = true,
             "--gate-all" if inl.is_none() => self.gate_all = true,
@@ -296,9 +265,7 @@ pub fn baseline_usage_options() -> &'static str {
        --gate-all                    Also gate reference rows (competitors/synthetic) against thresholds.\n\
        -h, --help                    Print this help message and exit."
 }
-pub fn parse_baseline_args<I: IntoIterator<Item = S>, S: AsRef<str>>(
-    args: I,
-) -> Result<BaselineCli, String> {
+pub fn parse_baseline_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<BaselineCli, String> {
     let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let (mut cli, mut i) = (BaselineCli::default(), 0);
     while i < args.len() {
@@ -375,13 +342,7 @@ impl<'a> Json<'a> {
         self.0 = self.0.strip_prefix(c).ok_or_else(|| format!("expected '{c}'"))?;
         Ok(())
     }
-    fn seq(
-        &mut self,
-        op: char,
-        cl: char,
-        ne: bool,
-        mut f: impl FnMut(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn seq(&mut self, op: char, cl: char, ne: bool, mut f: impl FnMut(&mut Self) -> Result<(), String>) -> Result<(), String> {
         self.eat(op)?;
         self.ws();
         if let Some(r) = self.0.strip_prefix(cl) {
@@ -405,8 +366,7 @@ impl<'a> Json<'a> {
         self.eat('"')?;
         let mut out = String::new();
         while !self.0.is_empty() {
-            let n =
-                self.0.bytes().position(|c| c < 0x20 || c == b'"' || c == b'\\').ok_or("eof")?;
+            let n = self.0.bytes().position(|c| c < 0x20 || c == b'"' || c == b'\\').ok_or("eof")?;
             out.push_str(&self.0[..n]);
             self.0 = &self.0[n..];
             match self.0.as_bytes()[0] {
@@ -437,17 +397,11 @@ impl<'a> Json<'a> {
         self.ws();
         let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count();
         let s = &self.0[..n];
-        ensure!(
-            !s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']),
-            "num"
-        );
+        ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num");
         self.0 = &self.0[n..];
         Ok(s)
     }
-    fn kv(
-        &mut self,
-        mut f: impl FnMut(&mut Self, &str) -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn kv(&mut self, mut f: impl FnMut(&mut Self, &str) -> Result<(), String>) -> Result<(), String> {
         self.seq('{', '}', true, |p| {
             let k = p.str()?;
             p.eat(':')?;
@@ -492,15 +446,9 @@ pub fn parse_json(input: &str) -> Result<BenchReport, String> {
                     },
                     o => Err(format!("unknown '{o}'")),
                 })?;
-                let (key, payload_bytes, ns_per_iter) =
-                    (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?);
+                let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?);
                 ensure!(seen.insert(key.clone()), "dup '{key}'");
-                es.push(BenchEntry {
-                    key,
-                    payload_bytes,
-                    ns_per_iter,
-                    role: rl.unwrap_or(BenchRole::Gated),
-                });
+                es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) });
                 Ok(())
             })?;
             set1(&mut res, es)
@@ -509,8 +457,7 @@ pub fn parse_json(input: &str) -> Result<BenchReport, String> {
     })?;
     p.ws();
     ensure!(p.0.is_empty(), "trailing");
-    let (binary, schema_version, results) =
-        (bin.ok_or("bin")?, ver.ok_or("ver")?, res.ok_or("res")?);
+    let (binary, schema_version, results) = (bin.ok_or("bin")?, ver.ok_or("ver")?, res.ok_or("res")?);
     Ok(BenchReport { binary, schema_version, results })
 }
 
@@ -569,8 +516,11 @@ impl ComparisonReport {
     }
     pub fn format_summary(&self) -> String {
         let (mut o, m) = (String::new(), if self.gate_all { ", gate_all=true" } else { "" });
-        let _ = write!(o, "\n### Baseline Comparison ({}; max_regression_pct={:.2}%, min_delta_ns={:.2}ns{m})\n| {:<42} | {:>10} | {:>10} | {:>10} | {:>9} | {:<10} |\n|{:-<44}|{:-<12}|{:-<12}|{:-<12}|{:-<11}|{:-<12}|\n",
-            self.binary, self.max_regression_pct, self.min_delta_ns, "Workload", "Base (ns)", "Curr (ns)", "Delta (ns)", "Delta %", "Status", "", "", "", "", "", "");
+        let _ = write!(
+            o,
+            "\n### Baseline Comparison ({}; max_regression_pct={:.2}%, min_delta_ns={:.2}ns{m})\n| {:<42} | {:>10} | {:>10} | {:>10} | {:>9} | {:<10} |\n|{:-<44}|{:-<12}|{:-<12}|{:-<12}|{:-<11}|{:-<12}|\n",
+            self.binary, self.max_regression_pct, self.min_delta_ns, "Workload", "Base (ns)", "Curr (ns)", "Delta (ns)", "Delta %", "Status", "", "", "", "", "", ""
+        );
         for r in &self.rows {
             let st = if r.regressed {
                 "REGRESSION"
@@ -579,21 +529,11 @@ impl ComparisonReport {
             } else {
                 "OK"
             };
-            let pct = if r.delta_pct.is_finite() {
-                format!("{:+.2}%", r.delta_pct)
-            } else {
-                "+inf%".into()
-            };
+            let pct = if r.delta_pct.is_finite() { format!("{:+.2}%", r.delta_pct) } else { "+inf%".into() };
             let (k, b, c, d) = (&r.key, r.baseline_ns, r.current_ns, r.delta_ns);
-            let _ = writeln!(
-                o,
-                "| {k:<42} | {b:>10.3} | {c:>10.3} | {d:>+10.3} | {pct:>9} | {st:<10} |"
-            );
+            let _ = writeln!(o, "| {k:<42} | {b:>10.3} | {c:>10.3} | {d:>+10.3} | {pct:>9} | {st:<10} |");
         }
-        for (l, d) in [
-            (&self.missing_in_baseline, "not in baseline"),
-            (&self.missing_in_current, "not in current"),
-        ] {
+        for (l, d) in [(&self.missing_in_baseline, "not in baseline"), (&self.missing_in_current, "not in current")] {
             if !l.is_empty() {
                 let _ = writeln!(o, "Note: {} workload(s) {d}: {}", l.len(), l.join(", "));
             }
@@ -603,19 +543,11 @@ impl ComparisonReport {
         if n == 0 || g == 0 {
             let _ = writeln!(o, "Baseline check FAILED ({g} gated, {rc} ref, {n} compared).");
         } else if reg.is_empty() {
-            let _ = writeln!(
-                o,
-                "Baseline check PASSED ({n} compared, {g} gated, {rc} ref, 0 regressions)."
-            );
+            let _ = writeln!(o, "Baseline check PASSED ({n} compared, {g} gated, {rc} ref, 0 regressions).");
         } else {
-            let _ = writeln!(
-                o,
-                "Baseline check FAILED ({} regression(s) out of {g} gated; {n} compared):",
-                reg.len()
-            );
+            let _ = writeln!(o, "Baseline check FAILED ({} regression(s) out of {g} gated; {n} compared):", reg.len());
             for r in reg {
-                let (k, b, c, d, p) =
-                    (&r.key, r.baseline_ns, r.current_ns, r.delta_ns, r.delta_pct);
+                let (k, b, c, d, p) = (&r.key, r.baseline_ns, r.current_ns, r.delta_ns, r.delta_pct);
                 let _ = writeln!(o, "  - {k}: {b:.3}ns -> {c:.3}ns ({d:+.3}ns, {p:+.2}%)");
             }
         }
@@ -623,16 +555,9 @@ impl ComparisonReport {
     }
 }
 
-pub fn compare_reports_with_gate_all(
-    base: &BenchReport,
-    curr: &BenchReport,
-    max_pct: f64,
-    min_ns: f64,
-    gate_all: bool,
-) -> Result<ComparisonReport, String> {
+pub fn compare_reports_with_gate_all(base: &BenchReport, curr: &BenchReport, max_pct: f64, min_ns: f64, gate_all: bool) -> Result<ComparisonReport, String> {
     ensure!(base.binary == curr.binary, "binary mismatch: '{}' vs '{}'", curr.binary, base.binary);
-    let bmap: HashMap<&str, &BenchEntry> =
-        base.results.iter().map(|e| (e.key.as_str(), e)).collect();
+    let bmap: HashMap<&str, &BenchEntry> = base.results.iter().map(|e| (e.key.as_str(), e)).collect();
     let ckeys: HashSet<&str> = curr.results.iter().map(|e| e.key.as_str()).collect();
     let (mut rows, mut miss_b) = (Vec::with_capacity(curr.results.len()), Vec::new());
     for c in &curr.results {
@@ -640,13 +565,7 @@ pub fn compare_reports_with_gate_all(
             miss_b.push(c.key.clone());
             continue;
         };
-        ensure!(
-            b.payload_bytes == c.payload_bytes,
-            "pb '{}': {} vs {}",
-            c.key,
-            b.payload_bytes,
-            c.payload_bytes
-        );
+        ensure!(b.payload_bytes == c.payload_bytes, "pb '{}': {} vs {}", c.key, b.payload_bytes, c.payload_bytes);
         let d_ns = c.ns_per_iter - b.ns_per_iter;
         let d_pct = if b.ns_per_iter > 0.0 {
             d_ns / b.ns_per_iter * 100.0
@@ -656,35 +575,13 @@ pub fn compare_reports_with_gate_all(
             0.0
         };
         let reg = (gate_all || c.role.is_gated()) && d_pct > max_pct && d_ns > min_ns;
-        rows.push(ComparisonRow {
-            key: c.key.clone(),
-            payload_bytes: c.payload_bytes,
-            baseline_ns: b.ns_per_iter,
-            current_ns: c.ns_per_iter,
-            delta_ns: d_ns,
-            delta_pct: d_pct,
-            role: c.role,
-            regressed: reg,
-        });
+        rows.push(ComparisonRow { key: c.key.clone(), payload_bytes: c.payload_bytes, baseline_ns: b.ns_per_iter, current_ns: c.ns_per_iter, delta_ns: d_ns, delta_pct: d_pct, role: c.role, regressed: reg });
     }
     ensure!(!rows.is_empty(), "zero overlapping workloads for '{}'", curr.binary);
     let g = if gate_all { rows.len() } else { rows.iter().filter(|r| r.role.is_gated()).count() };
     ensure!(g > 0, "zero overlapping gated workloads for '{}'", curr.binary);
-    let miss_c = base
-        .results
-        .iter()
-        .filter(|b| !ckeys.contains(b.key.as_str()))
-        .map(|b| b.key.clone())
-        .collect();
-    Ok(ComparisonReport {
-        binary: curr.binary.clone(),
-        max_regression_pct: max_pct,
-        min_delta_ns: min_ns,
-        gate_all,
-        rows,
-        missing_in_baseline: miss_b,
-        missing_in_current: miss_c,
-    })
+    let miss_c = base.results.iter().filter(|b| !ckeys.contains(b.key.as_str())).map(|b| b.key.clone()).collect();
+    Ok(ComparisonReport { binary: curr.binary.clone(), max_regression_pct: max_pct, min_delta_ns: min_ns, gate_all, rows, missing_in_baseline: miss_b, missing_in_current: miss_c })
 }
 
 pub fn finish_benchmark(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) -> i32 {
@@ -694,12 +591,7 @@ pub fn finish_benchmark(cli: &BaselineCli, rep: &BenchReport, pre: Option<&Bench
         }
         if let Some(p) = &cli.save_baseline {
             save_report(p, rep)?;
-            eprintln!(
-                "Saved {} baseline ({} workloads) to {}",
-                rep.binary,
-                rep.results.len(),
-                p.display()
-            );
+            eprintln!("Saved {} baseline ({} workloads) to {}", rep.binary, rep.results.len(), p.display());
         }
         if let Some(p) = &cli.compare_baseline {
             let owned;
@@ -737,20 +629,13 @@ pub fn finish_or_exit(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchRe
 }
 
 pub mod diff_oracle {
-    use marbhttp_body::{
-        decode_chunked_in_place, decode_chunked_with_trailers, parse_chunk_size_line, BodyConfig,
-        BodyDecoder, BodyError, ChunkedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step,
-    };
+    use marbhttp_body::{decode_chunked_in_place, decode_chunked_with_trailers, parse_chunk_size_line, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step};
     use marbhttp_body_secure::{
-        decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, SecureBodyConfig,
-        SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming,
-        SecureInPlaceChunkedDecoder,
+        decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureInPlaceChunkedDecoder,
     };
     use marbhttp_header::lazy;
     use marbhttp_header::span::{
-        self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanReq,
-        Response as SpanResp, SecureConfig, SecureOutcome, SecureResponseOutcome,
-        SecureResponseStatus, SecureStatus,
+        self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanReq, Response as SpanResp, SecureConfig, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus,
     };
 
     pub const ORACLE_MAX_HEADERS: usize = 48;
@@ -766,14 +651,7 @@ pub mod diff_oracle {
         pub headers: HeaderPairs,
     }
     impl MsgSnapshot {
-        fn new(
-            consumed: usize,
-            version: u8,
-            code: u16,
-            a: &[u8],
-            b: &[u8],
-            headers: HeaderPairs,
-        ) -> Self {
+        fn new(consumed: usize, version: u8, code: u16, a: &[u8], b: &[u8], headers: HeaderPairs) -> Self {
             Self { consumed, version, code, a: a.to_vec(), b: b.to_vec(), headers }
         }
     }
@@ -801,12 +679,7 @@ pub mod diff_oracle {
         let z = s.iter().rposition(|&b| b != b' ' && b != b'\t').map_or(a, |i| i + 1);
         &s[a..z]
     }
-    pub fn log_capped(
-        cnt: &mut usize,
-        shown: &mut usize,
-        lim: usize,
-        msg: impl FnOnce() -> String,
-    ) {
+    pub fn log_capped(cnt: &mut usize, shown: &mut usize, lim: usize, msg: impl FnOnce() -> String) {
         *cnt += 1;
         if *shown < lim {
             *shown += 1;
@@ -823,14 +696,9 @@ pub mod diff_oracle {
         (a == b).then_some(()).ok_or_else(|| format!("{ctx} mismatch: {a:?} vs {b:?}"))
     }
     fn cbytes(ctx: &str, a: &[u8], b: &[u8]) -> Result<(), String> {
-        (a == b).then_some(()).ok_or_else(|| {
-            format!("{ctx}: {:?} vs {:?}", String::from_utf8_lossy(a), String::from_utf8_lossy(b))
-        })
+        (a == b).then_some(()).ok_or_else(|| format!("{ctx}: {:?} vs {:?}", String::from_utf8_lossy(a), String::from_utf8_lossy(b)))
     }
-    fn ntex_hdrs(
-        buf: &[u8],
-        st: Result<ntex_httparse::Status<usize>, ntex_httparse::Error>,
-    ) -> Result<(usize, HeaderPairs), ParseVerdict<MsgSnapshot>> {
+    fn ntex_hdrs(buf: &[u8], st: Result<ntex_httparse::Status<usize>, ntex_httparse::Error>) -> Result<(usize, HeaderPairs), ParseVerdict<MsgSnapshot>> {
         use ntex_httparse::{HeaderParsed, Status};
         let mut p = match st {
             Ok(Status::Complete(n)) => n,
@@ -845,10 +713,7 @@ pub mod diff_oracle {
                     if hs.len() >= ORACLE_MAX_HEADERS {
                         return Err(ParseVerdict::Error("TooManyHeaders".into()));
                     }
-                    hs.push((
-                        buf[p + h.name.start..p + h.name.end].to_vec(),
-                        buf[p + h.value.start..p + h.value.end].to_vec(),
-                    ));
+                    hs.push((buf[p + h.name.start..p + h.name.end].to_vec(), buf[p + h.value.start..p + h.value.end].to_vec()));
                     p += n;
                 }
                 Ok(Status::Complete(HeaderParsed::Eof(n))) => return Ok((p + n, hs)),
@@ -857,13 +722,7 @@ pub mod diff_oracle {
             }
         }
     }
-    fn drive_res<T>(
-        len: usize,
-        seed: usize,
-        mut res: T,
-        mut step: impl FnMut(usize) -> T,
-        pend: impl Fn(&T) -> bool,
-    ) -> T {
+    fn drive_res<T>(len: usize, seed: usize, mut res: T, mut step: impl FnMut(usize) -> T, pend: impl Fn(&T) -> bool) -> T {
         let pts: Vec<usize> = if len == 0 {
             vec![0]
         } else if len <= 96 {
@@ -881,18 +740,9 @@ pub mod diff_oracle {
         res
     }
     fn verify_hdrs_resume(hb: &[u8], exp: &[(&[u8], &[u8])], seed: usize) -> Result<(), String> {
-        let (mut oh, mut rh) = (
-            [SpanHeader::default(); ORACLE_MAX_HEADERS],
-            [SpanHeader::default(); ORACLE_MAX_HEADERS],
-        );
+        let (mut oh, mut rh) = ([SpanHeader::default(); ORACLE_MAX_HEADERS], [SpanHeader::default(); ORACLE_MAX_HEADERS]);
         let (mut cur, one) = (ParseCursor::default(), span::parse_headers(hb, &mut oh));
-        let res = drive_res(
-            hb.len(),
-            seed.wrapping_add(3),
-            Err(SpanError::Incomplete),
-            |k| span::parse_headers_resume(&hb[..k], &mut rh, &mut cur),
-            |r| *r == Err(SpanError::Incomplete),
-        );
+        let res = drive_res(hb.len(), seed.wrapping_add(3), Err(SpanError::Incomplete), |k| span::parse_headers_resume(&hb[..k], &mut rh, &mut cur), |r| *r == Err(SpanError::Incomplete));
         ceq("headers resume", &one, &res)?;
         if let Ok((_, c1)) = one {
             ceq("headers count", &c1, &exp.len())?;
@@ -940,11 +790,7 @@ pub mod diff_oracle {
             if !Self::IS_RESPONSE {
                 return ceq("span vs hp", s, h);
             }
-            ceq(
-                "hp resp core",
-                &(s.consumed, s.version, s.code),
-                &(h.consumed, h.version, h.code),
-            )?;
+            ceq("hp resp core", &(s.consumed, s.version, s.code), &(h.consumed, h.version, h.code))?;
             if s.b.iter().all(|&b| b < 0x80) {
                 cbytes("hp resp reason", &s.b, &h.b)?;
             } else {
@@ -970,19 +816,8 @@ pub mod diff_oracle {
             match $m.parse($b) {
                 Ok($k::Status::Complete(c)) => {
                     let (code, a, bb) = $e;
-                    let hs = $m
-                        .headers
-                        .iter()
-                        .map(|x| (x.name.as_bytes().to_vec(), x.value.to_vec()))
-                        .collect();
-                    ParseVerdict::Complete(MsgSnapshot::new(
-                        c,
-                        $m.version.unwrap_or(0),
-                        code,
-                        a,
-                        bb,
-                        hs,
-                    ))
+                    let hs = $m.headers.iter().map(|x| (x.name.as_bytes().to_vec(), x.value.to_vec())).collect();
+                    ParseVerdict::Complete(MsgSnapshot::new(c, $m.version.unwrap_or(0), code, a, bb, hs))
                 }
                 Ok($k::Status::Partial) => ParseVerdict::Partial,
                 Err(e) => ParseVerdict::Error(format!("{e:?}")),
@@ -1083,13 +918,7 @@ pub mod diff_oracle {
         |s| s.code;
     );
 
-    pub fn check_strict_and_ntex<M: HttpMessageOracle>(
-        buf: &[u8],
-        ctx: &str,
-        lim: usize,
-        mism: &mut usize,
-        ntex_mism: &mut usize,
-    ) {
+    pub fn check_strict_and_ntex<M: HttpMessageOracle>(buf: &[u8], ctx: &str, lim: usize, mism: &mut usize, ntex_mism: &mut usize) {
         let (a, b) = (M::parse_strict(buf), M::parse_httparse(buf));
         if a != b {
             record_capped(mism, lim, || format!("{}-{ctx} marb={a:?} up={b:?}", M::TAG));
@@ -1109,24 +938,27 @@ pub mod diff_oracle {
             (Some(b'\n'), _) if !cfg.strict_crlf => Ok(p + 1),
             _ => Err(Invalid),
         };
-        let find_eol =
-            |s: usize, max: usize| match buf[s..].iter().position(|&b| b == b'\r' || b == b'\n') {
-                Some(r) if r <= max => Ok(s + r),
-                Some(_) => Err(Invalid),
-                None if buf.len() - s > max => Err(Invalid),
-                None => Err(Incomplete),
-            };
+        let find_eol = |s: usize, max: usize| match buf[s..].iter().position(|&b| b == b'\r' || b == b'\n') {
+            Some(r) if r <= max => Ok(s + r),
+            Some(_) => Err(Invalid),
+            None if buf.len() - s > max => Err(Invalid),
+            None => Err(Incomplete),
+        };
         (|| -> Result<ChunkedOutcome, ReferenceChunkedVerdict> {
             let (mut pos, mut body, mut tot) = (0usize, Vec::new(), 0u64);
             loop {
-                if pos >= buf.len() { return Err(Incomplete); }
+                if pos >= buf.len() {
+                    return Err(Incomplete);
+                }
                 let (mut sz, mut dig) = (0u64, 0usize);
                 while let Some(v) = buf.get(pos).and_then(|&b| (b as char).to_digit(16)) {
                     dig += 1;
                     sz = sz.checked_mul(16).and_then(|s| s.checked_add(u64::from(v))).ok_or(Invalid)?;
                     pos += 1;
                 }
-                if dig == 0 { return Err(Invalid); }
+                if dig == 0 {
+                    return Err(Invalid);
+                }
                 let e = find_eol(pos, cfg.max_extension)?;
                 let ext = &buf[pos..e];
                 if !ext.is_empty() && !matches!(ext.iter().position(|&b| b != b' ' && b != b'\t'), Some(j) if ext[j] == b';' && !ext[j..].iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F)) {
@@ -1151,21 +983,18 @@ pub mod diff_oracle {
                 }
                 tot = tot.checked_add(sz).filter(|&t| t <= cfg.max_body).ok_or(Invalid)?;
                 let n = usize::try_from(sz).map_err(|_| Invalid)?;
-                if buf.len() - pos < n { return Err(Incomplete); }
+                if buf.len() - pos < n {
+                    return Err(Incomplete);
+                }
                 body.extend_from_slice(&buf[pos..pos + n]);
                 pos = eol(pos + n)?;
             }
-        })().map_or_else(|v| v, Complete)
+        })()
+        .map_or_else(|v| v, Complete)
     }
 
     fn run_step_c<D, E>(
-        mut d: D,
-        buf: &[u8],
-        cap: usize,
-        inc: E,
-        ovh: E,
-        mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>,
-        mut eof: impl FnMut(&mut D) -> Result<(), E>,
+        mut d: D, buf: &[u8], cap: usize, inc: E, ovh: E, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, mut eof: impl FnMut(&mut D) -> Result<(), E>,
     ) -> Result<ChunkedOutcome, E> {
         let (mut pos, mut av, mut body) = (0, cap.min(buf.len()), Vec::new());
         for _ in 0..buf.len().saturating_mul(4) + 64 {
@@ -1191,14 +1020,7 @@ pub mod diff_oracle {
         }
         Err(ovh)
     }
-    fn run_ip<D, E>(
-        mut d: D,
-        buf: &[u8],
-        win: usize,
-        inc: E,
-        mut step: impl FnMut(&mut D, &mut [u8]) -> Result<InPlaceStep, E>,
-        mut eof: impl FnMut(&mut D) -> Result<(), E>,
-    ) -> Result<ChunkedOutcome, E> {
+    fn run_ip<D, E>(mut d: D, buf: &[u8], win: usize, inc: E, mut step: impl FnMut(&mut D, &mut [u8]) -> Result<InPlaceStep, E>, mut eof: impl FnMut(&mut D) -> Result<(), E>) -> Result<ChunkedOutcome, E> {
         let (mut body, mut wire, mut inp, mut tc) = (Vec::new(), Vec::new(), 0, 0);
         loop {
             let tk = (buf.len() - inp).min(win);
@@ -1225,31 +1047,15 @@ pub mod diff_oracle {
 
     macro_rules! step_c {
         ($d:expr, $b:expr, $c:expr, $e:ident) => {
-            run_step_c(
-                $d,
-                $b,
-                $c,
-                $e::Incomplete,
-                $e::OverheadTooLarge,
-                |d, s| d.step(s),
-                |d| d.finish_eof(),
-            )
+            run_step_c($d, $b, $c, $e::Incomplete, $e::OverheadTooLarge, |d, s| d.step(s), |d| d.finish_eof())
         };
     }
     macro_rules! eager_ip {
         ($b:expr, $cfg:expr, $ef:ident, $ipf:ident) => {{
             let mut body = Vec::new();
-            let eager = $ef($b, &$cfg, |s| body.extend_from_slice(s)).map(|d| ChunkedOutcome {
-                body,
-                trailers: d.trailers.to_vec(),
-                consumed: d.consumed,
-            });
+            let eager = $ef($b, &$cfg, |s| body.extend_from_slice(s)).map(|d| ChunkedOutcome { body, trailers: d.trailers.to_vec(), consumed: d.consumed });
             let mut ib = $b.to_vec();
-            let ip = $ipf(&mut ib, &$cfg).map(|d| ChunkedOutcome {
-                body: d.body(&ib).to_vec(),
-                trailers: d.trailers(&ib).to_vec(),
-                consumed: d.consumed,
-            });
+            let ip = $ipf(&mut ib, &$cfg).map(|d| ChunkedOutcome { body: d.body(&ib).to_vec(), trailers: d.trailers(&ib).to_vec(), consumed: d.consumed });
             (eager, ip)
         }};
     }
@@ -1261,31 +1067,14 @@ pub mod diff_oracle {
             if let Ok(httparse::Status::Complete((c, s))) = httparse::parse_chunk_size(buf) {
                 ceq("cs hp", &(ms, mc), &(s, c))?;
             }
-            if let Ok(ntex_httparse::Status::Complete((c, s))) =
-                ntex_httparse::parse_chunk_size(buf)
-            {
+            if let Ok(ntex_httparse::Status::Complete((c, s))) = ntex_httparse::parse_chunk_size(buf) {
                 ceq("cs nx", &(ms, mc), &(s, c))?;
             }
         }
-        let (eager, ip) =
-            eager_ip!(buf, cfg, decode_chunked_with_trailers, decode_chunked_in_place);
-        let u =
-            BodyDecoder::new(Framing::Chunked, cfg).and_then(|d| step_c!(d, buf, full, BodyError));
-        let ips = run_ip(
-            InPlaceChunkedDecoder::new(cfg),
-            buf,
-            5,
-            BodyError::Incomplete,
-            |d, w| d.step(w),
-            |d| d.finish_eof(),
-        );
-        for (l, o) in [
-            ("pull", step_c!(ChunkedDecoder::new(cfg), buf, full, BodyError)),
-            ("trickle", step_c!(ChunkedDecoder::new(cfg), buf, 7, BodyError)),
-            ("unified", u),
-            ("in_place", ip),
-            ("ip_stream", ips),
-        ] {
+        let (eager, ip) = eager_ip!(buf, cfg, decode_chunked_with_trailers, decode_chunked_in_place);
+        let u = BodyDecoder::new(Framing::Chunked, cfg).and_then(|d| step_c!(d, buf, full, BodyError));
+        let ips = run_ip(InPlaceChunkedDecoder::new(cfg), buf, 5, BodyError::Incomplete, |d, w| d.step(w), |d| d.finish_eof());
+        for (l, o) in [("pull", step_c!(ChunkedDecoder::new(cfg), buf, full, BodyError)), ("trickle", step_c!(ChunkedDecoder::new(cfg), buf, 7, BodyError)), ("unified", u), ("in_place", ip), ("ip_stream", ips)] {
             ceq(l, &eager, &o)?;
         }
         let rv = reference_decode_chunked(buf, &cfg);
@@ -1294,34 +1083,14 @@ pub mod diff_oracle {
             (Err(BodyError::Incomplete), ReferenceChunkedVerdict::Incomplete) => {}
             (Err(e), ReferenceChunkedVerdict::Invalid) if *e != BodyError::Incomplete => {}
             (Ok(_), _) => return Err(format!("marb accepted ref-rejected: {eager:?} vs {rv:?}")),
-            (Err(_), ReferenceChunkedVerdict::Complete(_)) if !buf.contains(&b';') => {
-                return Err(format!("marb rejected ref-valid: {eager:?} vs {rv:?}"))
-            }
+            (Err(_), ReferenceChunkedVerdict::Complete(_)) if !buf.contains(&b';') => return Err(format!("marb rejected ref-valid: {eager:?} vs {rv:?}")),
             _ => {}
         }
         let scfg = SecureBodyConfig::default();
-        let (se, sip) = eager_ip!(
-            buf,
-            scfg,
-            decode_secure_chunked_with_trailers,
-            decode_secure_chunked_in_place
-        );
-        let sips = run_ip(
-            SecureInPlaceChunkedDecoder::new(scfg),
-            buf,
-            full,
-            SecureBodyError::Incomplete,
-            |d, w| d.step(w),
-            |_| Ok(()),
-        );
-        let su = SecureBodyDecoder::new(SecureFraming::Chunked, scfg)
-            .and_then(|d| step_c!(d, buf, full, SecureBodyError));
-        for (l, o) in [
-            ("sec_pull", step_c!(SecureChunkedDecoder::new(scfg), buf, full, SecureBodyError)),
-            ("sec_uni", su),
-            ("sec_ip", sip),
-            ("sec_ip_s", sips),
-        ] {
+        let (se, sip) = eager_ip!(buf, scfg, decode_secure_chunked_with_trailers, decode_secure_chunked_in_place);
+        let sips = run_ip(SecureInPlaceChunkedDecoder::new(scfg), buf, full, SecureBodyError::Incomplete, |d, w| d.step(w), |_| Ok(()));
+        let su = SecureBodyDecoder::new(SecureFraming::Chunked, scfg).and_then(|d| step_c!(d, buf, full, SecureBodyError));
+        for (l, o) in [("sec_pull", step_c!(SecureChunkedDecoder::new(scfg), buf, full, SecureBodyError)), ("sec_uni", su), ("sec_ip", sip), ("sec_ip_s", sips)] {
             ceq(l, &se, &o)?;
         }
         if let Ok(ok) = se {
@@ -1350,9 +1119,12 @@ pub mod diff_oracle {
         #[test]
         fn chunked_oracle_agrees_with_all_decoders() {
             let cs: &[&[u8]] = &[
-                b"0\r\n\r\n", b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n",
+                b"0\r\n\r\n",
+                b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n",
                 b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Checksum: abc\r\n\r\n",
-                b"5\r\nhel", b"ZZ\r\n", b"0\r\nContent-Length: 5\r\n\r\n",
+                b"5\r\nhel",
+                b"ZZ\r\n",
+                b"0\r\nContent-Length: 5\r\n\r\n",
             ];
             for &c in cs {
                 verify_chunked_parity(c).unwrap();
@@ -1360,29 +1132,14 @@ pub mod diff_oracle {
         }
         #[test]
         fn ntex_matchers_detect_field_mismatches() {
-            let rq = MsgSnapshot::new(
-                27,
-                1,
-                0,
-                b"GET",
-                b"/",
-                vec![(b"Host".into(), b"example.com".into())],
-            );
+            let rq = MsgSnapshot::new(27, 1, 0, b"GET", b"/", vec![(b"Host".into(), b"example.com".into())]);
             assert!(RequestOracle::matches_ntex(&rq, &rq).is_ok());
-            for b in [
-                MsgSnapshot { consumed: 26, ..rq.clone() },
-                MsgSnapshot { a: b"POST".into(), ..rq.clone() },
-                MsgSnapshot { headers: vec![(b"Host".into(), b"evil.com".into())], ..rq.clone() },
-            ] {
+            for b in [MsgSnapshot { consumed: 26, ..rq.clone() }, MsgSnapshot { a: b"POST".into(), ..rq.clone() }, MsgSnapshot { headers: vec![(b"Host".into(), b"evil.com".into())], ..rq.clone() }] {
                 assert!(RequestOracle::matches_ntex(&rq, &b).is_err());
             }
-            let rp =
-                MsgSnapshot::new(30, 1, 200, &[], b"OK", vec![(b"Server".into(), b"mh".into())]);
+            let rp = MsgSnapshot::new(30, 1, 200, &[], b"OK", vec![(b"Server".into(), b"mh".into())]);
             assert!(ResponseOracle::matches_ntex(&rp, &rp).is_ok());
-            for b in [
-                MsgSnapshot { code: 404, ..rp.clone() },
-                MsgSnapshot { b: b"Not Found".into(), ..rp.clone() },
-            ] {
+            for b in [MsgSnapshot { code: 404, ..rp.clone() }, MsgSnapshot { b: b"Not Found".into(), ..rp.clone() }] {
                 assert!(ResponseOracle::matches_ntex(&rp, &b).is_err());
             }
         }
@@ -1405,29 +1162,19 @@ mod tests {
         compare_reports_with_gate_all(b, c, 5.0, 1.5, all)
     }
     fn ccli(gate_all: bool) -> BaselineCli {
-        BaselineCli {
-            compare_baseline: Some(PathBuf::from("u.json")),
-            gate_all,
-            ..Default::default()
-        }
+        BaselineCli { compare_baseline: Some(PathBuf::from("u.json")), gate_all, ..Default::default() }
     }
 
     #[test]
     fn json_round_trip_roles_and_validation() {
         let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
-        let rep = mk(
-            "competitors",
-            &[
-                ("request/tiny/marb-normal", 41, 12.345, g),
-                ("chunked/quote\"slash\\tab\t", 512, 0.0, rf),
-                ("range/marb-lazy+range", 142, 987.654, g),
-            ],
-        );
+        let rep = mk("competitors", &[("request/tiny/marb-normal", 41, 12.345, g), ("chunked/quote\"slash\\tab\t", 512, 0.0, rf), ("range/marb-lazy+range", 142, 987.654, g)]);
         let json = format_json(&rep).unwrap();
         assert!(json.contains("\"role\": \"gated\"") && json.contains("\"role\": \"reference\""));
         let p = parse_json(&json).unwrap();
         assert_eq!((&p, &json), (&rep, &format_json(&p).unwrap()));
-        let leg = parse_json(r#"{"binary":"allbench","schema_version":1,"results":[{"key":"tiny/marb-norm","payload_bytes":41,"ns_per_iter":10.5},{"key":"tiny/httparse","payload_bytes":41,"ns_per_iter":18.25}]}"#).unwrap();
+        let leg =
+            parse_json(r#"{"binary":"allbench","schema_version":1,"results":[{"key":"tiny/marb-norm","payload_bytes":41,"ns_per_iter":10.5},{"key":"tiny/httparse","payload_bytes":41,"ns_per_iter":18.25}]}"#).unwrap();
         assert!(leg.results.len() == 2 && leg.results.iter().all(|e| e.role == g));
         for bad in [
             "",
@@ -1446,24 +1193,8 @@ mod tests {
     #[test]
     fn comparison_thresholds_missing_keys_and_roles() {
         let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
-        let b = mk(
-            "allbench",
-            &[
-                ("exact", 100, 100.0, g),
-                ("reg", 100, 100.0, g),
-                ("noise", 41, 10.0, g),
-                ("imp", 100, 100.0, g),
-            ],
-        );
-        let c = mk(
-            "allbench",
-            &[
-                ("exact", 100, 105.0, g),
-                ("reg", 100, 105.1, g),
-                ("noise", 41, 11.4, g),
-                ("imp", 100, 90.0, g),
-            ],
-        );
+        let b = mk("allbench", &[("exact", 100, 100.0, g), ("reg", 100, 100.0, g), ("noise", 41, 10.0, g), ("imp", 100, 100.0, g)]);
+        let c = mk("allbench", &[("exact", 100, 105.0, g), ("reg", 100, 105.1, g), ("noise", 41, 11.4, g), ("imp", 100, 90.0, g)]);
         let r = cmp(&b, &c, false).unwrap();
         assert!(!r.passed() && r.regressed_rows().len() == 1 && r.regressed_rows()[0].key == "reg");
         assert!(r.missing_in_baseline.is_empty() && r.missing_in_current.is_empty());
@@ -1490,9 +1221,7 @@ mod tests {
     #[test]
     fn comparison_rejects_invalid_and_empty_overlaps() {
         let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
-        assert!(
-            cmp(&BenchReport::new("competitors"), &BenchReport::new("bodybench"), false).is_err()
-        );
+        assert!(cmp(&BenchReport::new("competitors"), &BenchReport::new("bodybench"), false).is_err());
         let (empty, curr) = (BenchReport::new("allbench"), mk("allbench", &[("a", 41, 10.0, g)]));
         let disj = mk("allbench", &[("b", 41, 10.0, g)]);
         for (b, c) in [(&empty, &empty), (&empty, &curr), (&disj, &curr)] {
@@ -1503,26 +1232,9 @@ mod tests {
         let ro = mk("allbench", &[("h", 41, 20.0, rf)]);
         assert!(cmp(&ro, &ro, false).unwrap_err().contains("zero overlapping gated workloads"));
         assert!(cmp(&ro, &ro, true).unwrap().passed());
-        let row = ComparisonRow {
-            key: "h".into(),
-            payload_bytes: 41,
-            baseline_ns: 20.0,
-            current_ns: 20.0,
-            delta_ns: 0.0,
-            delta_pct: 0.0,
-            role: rf,
-            regressed: false,
-        };
+        let row = ComparisonRow { key: "h".into(), payload_bytes: 41, baseline_ns: 20.0, current_ns: 20.0, delta_ns: 0.0, delta_pct: 0.0, role: rf, regressed: false };
         for rows in [vec![], vec![row]] {
-            let d = ComparisonReport {
-                binary: "allbench".into(),
-                max_regression_pct: 5.0,
-                min_delta_ns: 1.5,
-                gate_all: false,
-                rows,
-                missing_in_baseline: vec![],
-                missing_in_current: vec![],
-            };
+            let d = ComparisonReport { binary: "allbench".into(), max_regression_pct: 5.0, min_delta_ns: 1.5, gate_all: false, rows, missing_in_baseline: vec![], missing_in_current: vec![] };
             let s = d.format_summary();
             assert!(!d.passed() && !s.contains("PASSED") && s.contains("FAILED"));
         }
@@ -1535,31 +1247,12 @@ mod tests {
 
     #[test]
     fn cli_arg_parsing_handles_valid_and_invalid_flags() {
-        let args = [
-            "--json",
-            "--save-baseline",
-            "/tmp/a.json",
-            "--compare-baseline=/tmp/b.json",
-            "--max-regression-pct",
-            "3.5",
-            "--min-delta-ns=2.0",
-            "--gate-all",
-        ];
+        let args = ["--json", "--save-baseline", "/tmp/a.json", "--compare-baseline=/tmp/b.json", "--max-regression-pct", "3.5", "--min-delta-ns=2.0", "--gate-all"];
         let cli = parse_baseline_args(args).unwrap();
-        assert!(
-            cli.json && cli.gate_all && cli.save_baseline == Some(PathBuf::from("/tmp/a.json"))
-        );
+        assert!(cli.json && cli.gate_all && cli.save_baseline == Some(PathBuf::from("/tmp/a.json")));
         assert_eq!(cli.compare_baseline, Some(PathBuf::from("/tmp/b.json")));
-        assert!(
-            (cli.max_regression_pct - 3.5).abs() < 1e-12 && (cli.min_delta_ns - 2.0).abs() < 1e-12
-        );
-        let bads: &[&[&str]] = &[
-            &["--unknown"],
-            &["--save-baseline"],
-            &["--max-regression-pct", "-1.0"],
-            &["--min-delta-ns", "NaN"],
-            &["--min-delta-ns", "inf"],
-        ];
+        assert!((cli.max_regression_pct - 3.5).abs() < 1e-12 && (cli.min_delta_ns - 2.0).abs() < 1e-12);
+        let bads: &[&[&str]] = &[&["--unknown"], &["--save-baseline"], &["--max-regression-pct", "-1.0"], &["--min-delta-ns", "NaN"], &["--min-delta-ns", "inf"]];
         for bad in bads {
             assert!(parse_baseline_args(bad.iter().copied()).is_err());
         }

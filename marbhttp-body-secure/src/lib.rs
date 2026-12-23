@@ -21,20 +21,10 @@
 //! ```
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
-use marbhttp_body::{
-    scan_trailer_block, trailer_step_parts, trim_ows, BodyError as BE, BodyPolicy,
-    TrailerBlockOutcome,
-};
-pub use marbhttp_body::{
-    DecodedChunked, Frame, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer,
-};
-use marbhttp_header_secure::_swar::{
-    is_content_length_14, is_transfer_encoding_17, word_has_mask, NAME_HOST,
-};
-use marbhttp_header_secure::{
-    normalized_eq_security, stripped_eq_security, value_control_free, SecureOutcome as SO,
-    SecureResponseOutcome as SRO, TE_TOKEN_CHARS,
-};
+use marbhttp_body::{scan_trailer_block, trailer_step_parts, trim_ows, BodyError as BE, BodyPolicy, TrailerBlockOutcome};
+pub use marbhttp_body::{DecodedChunked, Frame, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};
+use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17, word_has_mask, NAME_HOST};
+use marbhttp_header_secure::{normalized_eq_security, stripped_eq_security, value_control_free, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
 use {RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE, SecureFraming as SF};
 type R<T> = Result<T, SE>;
 
@@ -120,18 +110,10 @@ fn validate_trailer_name_slow(name: &[u8], no_u: bool) -> R<()> {
     let framing = [b"host".as_slice(), b"content-length", b"transfer-encoding"];
     ensure!(!framing.iter().any(|t| name.eq_ignore_ascii_case(t)), SE::TrailerFramingHeader);
     if name.contains(&b'_') {
-        ensure!(
-            !framing
-                .iter()
-                .any(|t| normalized_eq_security(name, t) || stripped_eq_security(name, t)),
-            SE::TrailerFramingHeader
-        );
+        ensure!(!framing.iter().any(|t| normalized_eq_security(name, t) || stripped_eq_security(name, t)), SE::TrailerFramingHeader);
         ensure!(!no_u, SE::TrailerUnderscore);
     }
-    ensure!(
-        name.iter().all(|&b| b == b'_' || TE_TOKEN_CHARS[b as usize]),
-        SE::TrailerMalformedName
-    );
+    ensure!(name.iter().all(|&b| b == b'_' || TE_TOKEN_CHARS[b as usize]), SE::TrailerMalformedName);
     Ok(())
 }
 #[cold]
@@ -189,11 +171,7 @@ fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
             }
         }
         if eol == usize::MAX {
-            return if scan_end >= s.len() {
-                Err(SE::Incomplete)
-            } else {
-                scan_and_validate_trailer_line_slow(s, c)
-            };
+            return if scan_end >= s.len() { Err(SE::Incomplete) } else { scan_and_validate_trailer_line_slow(s, c) };
         }
     }
     if eol + 1 >= s.len() || s[eol] != b'\r' || s[eol + 1] != b'\n' {
@@ -227,9 +205,7 @@ pub fn validate_trailers(raw: &[u8], c: &SC) -> R<()> {
     let (mut pos, mut count) = (0usize, 0usize);
     while pos < raw.len() {
         count += 1;
-        pos += scan_trl_line(&raw[pos..], count, c)
-            .map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?
-            .0;
+        pos += scan_trl_line(&raw[pos..], count, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0;
     }
     Ok(())
 }
@@ -247,12 +223,10 @@ impl BodyPolicy<SE> for SC {
     }
     #[inline(always)]
     fn scan_trailers(&self, b: &[u8], s: usize, c: usize, l: usize) -> R<TrailerBlockOutcome> {
-        scan_trailer_block(b, s, c, self.strict_crlf, l, |p, nc| {
-            match scan_trl_line(&b[p..], nc, self) {
-                Ok((n, _, _)) => Ok(Some(p + n)),
-                Err(SE::Incomplete) => Ok(None),
-                Err(e) => Err(e),
-            }
+        scan_trailer_block(b, s, c, self.strict_crlf, l, |p, nc| match scan_trl_line(&b[p..], nc, self) {
+            Ok((n, _, _)) => Ok(Some(p + n)),
+            Err(SE::Incomplete) => Ok(None),
+            Err(e) => Err(e),
         })
     }
 }
@@ -316,29 +290,13 @@ mod tests {
     }
     macro_rules! mk_resp {
         ($code:expr, $cl:expr, $ch:expr) => {
-            SRO {
-                consumed: 32,
-                version: 1,
-                code: $code,
-                reason: Span { off: 13, len: 2 },
-                header_count: 1,
-                content_length: $cl,
-                is_chunked: $ch,
-                upgrade: None,
-                h2c_upgrade: false,
-                connection: Default::default(),
-            }
+            SRO { consumed: 32, version: 1, code: $code, reason: Span { off: 13, len: 2 }, header_count: 1, content_length: $cl, is_chunked: $ch, upgrade: None, h2c_upgrade: false, connection: Default::default() }
         };
     }
 
     #[test]
     fn policy_precedence_cwe444_swar_and_trailer_iter() {
-        let (c, len, ns, lim) = (
-            C::default(),
-            C::new().with_strict_no_underscores(false),
-            C::new().with_strict_crlf(false),
-            C::new().with_max_trailer_line(8).with_max_trailers(2),
-        );
+        let (c, len, ns, lim) = (C::default(), C::new().with_strict_no_underscores(false), C::new().with_strict_crlf(false), C::new().with_max_trailer_line(8).with_max_trailers(2));
         marbhttp_body::_body_test_harness!(@all all_err, E;
             b"0\r\nContent-Length: 5\r\n\r\n", c => TrailerFramingHeader; b"0\r\nTrAnSfEr-EnCoDiNg: chunked\r\n\r\n", c => TrailerFramingHeader;
             b"0\r\nhOsT: evil\r\n\r\n", c => TrailerFramingHeader; b"0\r\nContent_Length: 5\r\n\r\n", c => TrailerFramingHeader;
@@ -350,18 +308,10 @@ mod tests {
             b"0\r\nX-A: 1\r\nX-B: 2\r\nX-C: 3", lim => MalformedTrailer; b"5;ext\x01bad\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n", c => MalformedChunkExtension;
             b"5\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n", C::new().with_max_body(4) => BodyTooLarge; b"0\r\nBad;Name: val", c => Incomplete;
         );
-        assert!(
-            decode_secure_chunked_with(b"0\r\nX_Custom: v\r\n\r\n", &len, |_| {}).is_ok()
-                && decode_secure_chunked_with(b"0\r\nX-V: ok\t\x80\xff\r\n\r\n", &c, |_| {})
-                    .is_ok()
-        );
+        assert!(decode_secure_chunked_with(b"0\r\nX_Custom: v\r\n\r\n", &len, |_| {}).is_ok() && decode_secure_chunked_with(b"0\r\nX-V: ok\t\x80\xff\r\n\r\n", &c, |_| {}).is_ok());
         for n in 1..=20 {
             for v in 0..=24 {
-                assert!(validate_trailers(
-                    &[vec![b'X'; n].as_slice(), b":", &vec![b'v'; v], b"\r\n"].concat(),
-                    &c
-                )
-                .is_ok());
+                assert!(validate_trailers(&[vec![b'X'; n].as_slice(), b":", &vec![b'v'; v], b"\r\n"].concat(), &c).is_ok());
             }
         }
         for ctrl in [0x00u8, 0x01, 0x08, 0x0B, 0x1F, 0x7F] {
@@ -373,19 +323,11 @@ mod tests {
             }
         }
         for n in [1usize, 128, 256, 257] {
-            assert_eq!(
-                validate_trailers(&[vec![b'X'; n].as_slice(), b": v\r\n"].concat(), &c),
-                if n <= 256 { Ok(()) } else { Err(E::TrailerMalformedName) }
-            );
+            assert_eq!(validate_trailers(&[vec![b'X'; n].as_slice(), b": v\r\n"].concat(), &c), if n <= 256 { Ok(()) } else { Err(E::TrailerMalformedName) });
         }
         let lf = b"5\nhello\n0\nX-T: v\nX-U: w\n\n";
         marbhttp_body::_body_test_harness!(@eq validate_trailers(b"X_Bad;1: v\r\n", &c) => Err(E::TrailerUnderscore); validate_trailers(b"X_Bad;1: v\r\n", &len) => Err(E::TrailerMalformedName); drive_ch(lf, ns, 1).unwrap() => (b"hello".to_vec(), lf.len(), b"X-T: v\nX-U: w\n".to_vec()));
-        check_iter_fold(&[
-            (b"", c),
-            (b"grpc-status:\t 0 \r\nX-Ok:  v \t\r\n", c),
-            (b"X-A: 1\r\nHost: bad\r\nX-C: 3\r\n", c),
-            (b"X_Ok:  1 \r\n", len),
-        ]);
+        check_iter_fold(&[(b"", c), (b"grpc-status:\t 0 \r\nX-Ok:  v \t\r\n", c), (b"X-A: 1\r\nHost: bad\r\nX-C: 3\r\n", c), (b"X_Ok:  1 \r\n", len)]);
     }
 
     #[test]
@@ -403,10 +345,6 @@ mod tests {
             SecureBodyDecoder::from_secure_response_outcome_for_method(&mk_resp!(200, None, true), M::Head, rc).unwrap().framing() => F::NoBody;
         );
         marbhttp_body::_body_test_harness!(@disp E; Incomplete; BodyTooLarge; MalformedChunkSize; ChunkSizeOverflow; MalformedChunkExtension; MissingChunkTerminator; MalformedTrailer; TrailerFramingHeader; TrailerUnderscore; TrailerMalformedName; TrailerMalformedValue; FramingConflict; MalformedContentLength; OverheadTooLarge);
-        assert!(
-            core::mem::size_of::<SecureChunkedDecoder>() <= 104
-                && core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104
-                && core::mem::size_of::<SecureBodyDecoder>() < 144
-        );
+        assert!(core::mem::size_of::<SecureChunkedDecoder>() <= 104 && core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104 && core::mem::size_of::<SecureBodyDecoder>() < 144);
     }
 }

@@ -62,14 +62,7 @@ pub enum RangeError {
 }
 impl fmt::Display for RangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const MSGS: [&str; 6] = [
-            "invalid range unit",
-            "invalid byte range syntax",
-            "byte range integer overflow",
-            "byte range start exceeds end",
-            "empty range set",
-            "too many byte ranges",
-        ];
+        const MSGS: [&str; 6] = ["invalid range unit", "invalid byte range syntax", "byte range integer overflow", "byte range start exceeds end", "empty range set", "too many byte ranges"];
         f.write_str(MSGS[*self as usize])
     }
 }
@@ -114,12 +107,8 @@ fn parse_u64_ascii(s: &[u8]) -> Result<u64, RangeError> {
     let (mut val, mut i) = (0u64, 0usize);
     while i + 8 <= s.len() {
         let p = &s[i..i + 8];
-        let d8 = swar_parse_8_digits([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]])
-            .ok_or(RangeError::InvalidSyntax)?;
-        val = val
-            .checked_mul(100_000_000)
-            .and_then(|v| v.checked_add(d8))
-            .ok_or(RangeError::Overflow)?;
+        let d8 = swar_parse_8_digits([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]).ok_or(RangeError::InvalidSyntax)?;
+        val = val.checked_mul(100_000_000).and_then(|v| v.checked_add(d8)).ok_or(RangeError::Overflow)?;
         i += 8;
     }
     while i < s.len() {
@@ -127,10 +116,7 @@ fn parse_u64_ascii(s: &[u8]) -> Result<u64, RangeError> {
         if d > 9 {
             return Err(RangeError::InvalidSyntax);
         }
-        val = val
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(d as u64))
-            .ok_or(RangeError::Overflow)?;
+        val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?;
         i += 1;
     }
     Ok(val)
@@ -209,10 +195,7 @@ pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError>
 }
 
 #[inline]
-pub fn parse_byte_ranges_into(
-    input: &[u8],
-    out: &mut [ByteRangeSpec],
-) -> Result<usize, RangeError> {
+pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
     let mut count = 0usize;
     for item in parse_range_header(input)? {
         let spec = item?;
@@ -226,11 +209,7 @@ pub fn parse_byte_ranges_into(
 }
 
 #[inline]
-pub fn resolve_byte_ranges(
-    specs: &[ByteRangeSpec],
-    entity_len: u64,
-    out: &mut [ResolvedByteRange],
-) -> Result<usize, RangeError> {
+pub fn resolve_byte_ranges(specs: &[ByteRangeSpec], entity_len: u64, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> {
     let mut n = 0;
     for &spec in specs {
         if let Some(r) = spec.resolve(entity_len) {
@@ -248,48 +227,66 @@ pub fn resolve_byte_ranges(
 mod tests {
     use super::*;
     use {ByteRangeSpec as S, RangeError as E};
-    macro_rules! def_range_tests { () => {
-        #[test]
-        fn range_matrix() {
-            let mut buf = [S::From(0); 8];
-            for &(inp, exp) in &[
-                (&b"bytes=0-499"[..], &[S::FromTo(0, 499)][..]), (b"BYTES=0-0", &[S::FromTo(0, 0)]),
-                (b" \tByTeS= 500-999 , 1000- , -500 \t", &[S::FromTo(500, 999), S::From(1000), S::Suffix(500)]),
-                (b"bytes=0-18446744073709551615", &[S::FromTo(0, u64::MAX)]),
-                (b"bytes=18446744073709551615-", &[S::From(u64::MAX)]),
-                (b"bytes=-18446744073709551615", &[S::Suffix(u64::MAX)]),
-                (b"bytes=0000000123456789-999999999999999999", &[S::FromTo(123_456_789, 999_999_999_999_999_999)]),
-            ] {
-                let n = parse_byte_ranges_into(inp, &mut buf).unwrap();
-                let it: Vec<_> = parse_range_header(inp).unwrap().map(Result::unwrap).collect();
-                assert_eq!((&buf[..n], it.as_slice()), (exp, exp));
-            }
-            for (err, cases) in [
-                (E::InvalidUnit, "|items=0-1|bytes =0-1"), (E::Empty, "bytes=|bytes= \t "),
-                (E::InvalidSyntax, "bytes=-|bytes=0 -1|bytes=0-1,|bytes=,0-1|bytes=0-1,,2-3|bytes=abc-1|bytes=0-1-2"),
-                (E::InvalidBounds, "bytes=10-5"),
-                (E::Overflow, "bytes=18446744073709551616-|bytes=0-18446744073709551616|bytes=-99999999999999999999"),
-            ] {
-                assert!(!format!("{err}").is_empty());
-                for inp in cases.split('|') {
-                    assert_eq!(parse_byte_ranges_into(inp.as_bytes(), &mut buf[..4]), Err(err));
-                    let got = parse_range_header(inp.as_bytes()).map(|mut it| { let e = it.find_map(Result::err).unwrap(); assert_eq!(it.next(), None); e });
-                    assert_eq!(got.unwrap_or_else(|e| e), err);
+    macro_rules! def_range_tests {
+        () => {
+            #[test]
+            fn range_matrix() {
+                let mut buf = [S::From(0); 8];
+                for &(inp, exp) in &[
+                    (&b"bytes=0-499"[..], &[S::FromTo(0, 499)][..]),
+                    (b"BYTES=0-0", &[S::FromTo(0, 0)]),
+                    (b" \tByTeS= 500-999 , 1000- , -500 \t", &[S::FromTo(500, 999), S::From(1000), S::Suffix(500)]),
+                    (b"bytes=0-18446744073709551615", &[S::FromTo(0, u64::MAX)]),
+                    (b"bytes=18446744073709551615-", &[S::From(u64::MAX)]),
+                    (b"bytes=-18446744073709551615", &[S::Suffix(u64::MAX)]),
+                    (b"bytes=0000000123456789-999999999999999999", &[S::FromTo(123_456_789, 999_999_999_999_999_999)]),
+                ] {
+                    let n = parse_byte_ranges_into(inp, &mut buf).unwrap();
+                    let it: Vec<_> = parse_range_header(inp).unwrap().map(Result::unwrap).collect();
+                    assert_eq!((&buf[..n], it.as_slice()), (exp, exp));
+                }
+                for (err, cases) in [
+                    (E::InvalidUnit, "|items=0-1|bytes =0-1"),
+                    (E::Empty, "bytes=|bytes= \t "),
+                    (E::InvalidSyntax, "bytes=-|bytes=0 -1|bytes=0-1,|bytes=,0-1|bytes=0-1,,2-3|bytes=abc-1|bytes=0-1-2"),
+                    (E::InvalidBounds, "bytes=10-5"),
+                    (E::Overflow, "bytes=18446744073709551616-|bytes=0-18446744073709551616|bytes=-99999999999999999999"),
+                ] {
+                    assert!(!format!("{err}").is_empty());
+                    for inp in cases.split('|') {
+                        assert_eq!(parse_byte_ranges_into(inp.as_bytes(), &mut buf[..4]), Err(err));
+                        let got = parse_range_header(inp.as_bytes()).map(|mut it| {
+                            let e = it.find_map(Result::err).unwrap();
+                            assert_eq!(it.next(), None);
+                            e
+                        });
+                        assert_eq!(got.unwrap_or_else(|e| e), err);
+                    }
+                }
+                assert!(!format!("{}", E::TooManyRanges).is_empty());
+                assert_eq!(parse_byte_ranges_into(b"bytes=00000000\x80-1", &mut buf[..4]), Err(E::InvalidSyntax));
+                assert_eq!(parse_byte_ranges_into(b"bytes=0-1,2-3", &mut buf[..1]), Err(E::TooManyRanges));
+                for (sp, len, exp) in [
+                    (S::FromTo(0, 10), 0, None),
+                    (S::FromTo(10, 20), 10, None),
+                    (S::FromTo(5, 99), 10, Some((5, 9))),
+                    (S::From(5), 10, Some((5, 9))),
+                    (S::Suffix(0), 10, None),
+                    (S::Suffix(3), 10, Some((7, 9))),
+                    (S::Suffix(50), 10, Some((0, 9))),
+                ] {
+                    assert_eq!(sp.resolve(len), exp.map(|(start, end)| ResolvedByteRange { start, end }));
+                }
+                let r = S::FromTo(2, 5).resolve(10).unwrap();
+                assert_eq!((r.len(), r.is_empty()), (4, false));
+                let mut out = [ResolvedByteRange { start: 0, end: 0 }; 2];
+                assert_eq!(resolve_byte_ranges(&[S::FromTo(0, 1), S::Suffix(0), S::From(8)], 10, &mut out), Ok(2));
+                assert_eq!(resolve_byte_ranges(&[S::FromTo(0, 1), S::From(8)], 10, &mut out[..1]), Err(E::TooManyRanges));
+                for b in 0u8..=255 {
+                    assert_eq!(swar_parse_8_digits([b'1', b'2', b'3', b, b'5', b'6', b'7', b'8']).is_some(), b.is_ascii_digit());
                 }
             }
-            assert!(!format!("{}", E::TooManyRanges).is_empty());
-            assert_eq!(parse_byte_ranges_into(b"bytes=00000000\x80-1", &mut buf[..4]), Err(E::InvalidSyntax));
-            assert_eq!(parse_byte_ranges_into(b"bytes=0-1,2-3", &mut buf[..1]), Err(E::TooManyRanges));
-            for (sp, len, exp) in [(S::FromTo(0, 10), 0, None), (S::FromTo(10, 20), 10, None), (S::FromTo(5, 99), 10, Some((5, 9))), (S::From(5), 10, Some((5, 9))), (S::Suffix(0), 10, None), (S::Suffix(3), 10, Some((7, 9))), (S::Suffix(50), 10, Some((0, 9)))] {
-                assert_eq!(sp.resolve(len), exp.map(|(start, end)| ResolvedByteRange { start, end }));
-            }
-            let r = S::FromTo(2, 5).resolve(10).unwrap();
-            assert_eq!((r.len(), r.is_empty()), (4, false));
-            let mut out = [ResolvedByteRange { start: 0, end: 0 }; 2];
-            assert_eq!(resolve_byte_ranges(&[S::FromTo(0, 1), S::Suffix(0), S::From(8)], 10, &mut out), Ok(2));
-            assert_eq!(resolve_byte_ranges(&[S::FromTo(0, 1), S::From(8)], 10, &mut out[..1]), Err(E::TooManyRanges));
-            for b in 0u8..=255 { assert_eq!(swar_parse_8_digits([b'1', b'2', b'3', b, b'5', b'6', b'7', b'8']).is_some(), b.is_ascii_digit()); }
-        }
-    }; }
+        };
+    }
     def_range_tests!();
 }

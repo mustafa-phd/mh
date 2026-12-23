@@ -3,21 +3,17 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use bench::{
-    baseline_usage_options, bench_ns_per_iter, build_chunked_payload,
-    build_chunked_payload_with_trailers, build_http_request_payloads, eager_chunked_len as eager_c,
-    eager_secure_chunked_len as eager_sc, finish_or_exit, parse_httparse, parse_marb_lazy,
-    parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, preload_baseline, run_step_full,
-    BaselineCli, BenchReport, BenchRole,
+    baseline_usage_options, bench_ns_per_iter, build_chunked_payload, build_chunked_payload_with_trailers, build_http_request_payloads, eager_chunked_len as eager_c, eager_secure_chunked_len as eager_sc, finish_or_exit,
+    parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, preload_baseline, run_step_full, BaselineCli, BenchReport, BenchRole,
 };
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
-use marbhttp_body_secure::{
-    decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder,
-};
+use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder};
 use marbhttp_header_secure::SecureConfig;
 
 const WU: Duration = Duration::from_millis(30);
 const RD: Duration = Duration::from_millis(60);
-const TRL: &[u8] = b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nX-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\nServer-Timing: db;dur=53, app;dur=47.2\r\n";
+const TRL: &[u8] =
+    b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nX-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\nServer-Timing: db;dur=53, app;dur=47.2\r\n";
 
 struct Res {
     name: &'static str,
@@ -34,10 +30,7 @@ fn rb(name: &'static str, pb: usize, role: BenchRole, f: impl FnMut() -> usize) 
 fn build_resps() -> Vec<(&'static str, Vec<u8>)> {
     let mut lg = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 4096\r\nConnection: keep-alive\r\n".to_vec();
     for i in 0..30 {
-        let _ = write!(
-            lg,
-            "X-Response-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n"
-        );
+        let _ = write!(lg, "X-Response-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n");
     }
     lg.extend_from_slice(b"Set-Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789; Path=/; HttpOnly; Secure\r\n\r\n");
     vec![
@@ -126,11 +119,7 @@ fn hp_range(b: &[u8]) -> usize {
 }
 
 #[inline(always)]
-fn chunk_loop<T: Default>(
-    b: &[u8],
-    mut sz_fn: impl FnMut(&[u8]) -> Option<(usize, usize)>,
-    on_z: impl FnOnce(&[u8], usize, usize) -> T,
-) -> T {
+fn chunk_loop<T: Default>(b: &[u8], mut sz_fn: impl FnMut(&[u8]) -> Option<(usize, usize)>, on_z: impl FnOnce(&[u8], usize, usize) -> T) -> T {
     let (mut p, mut tot) = (0, 0);
     while let Some((c, sz)) = sz_fn(&b[p..]) {
         p += c;
@@ -172,17 +161,7 @@ fn dec_hp_ct(b: &[u8]) -> (usize, usize) {
 }
 #[inline]
 fn dec_nx_c(b: &[u8]) -> usize {
-    chunk_loop(
-        b,
-        sz!(ntex_httparse),
-        |b, p, t| {
-            if b.get(p..p + 2) == Some(b"\r\n") {
-                t
-            } else {
-                0
-            }
-        },
-    )
+    chunk_loop(b, sz!(ntex_httparse), |b, p, t| if b.get(p..p + 2) == Some(b"\r\n") { t } else { 0 })
 }
 #[inline]
 fn dec_nx_ct(b: &[u8]) -> (usize, usize) {
@@ -192,29 +171,15 @@ fn dec_nx_ct(b: &[u8]) -> (usize, usize) {
     })
 }
 
-fn print_sum(
-    t: &str,
-    pw: usize,
-    bh: &str,
-    sh: &str,
-    sw: usize,
-    rows: &[(&str, usize, f64, f64, f64, f64)],
-) {
+fn print_sum(t: &str, pw: usize, bh: &str, sh: &str, sw: usize, rows: &[(&str, usize, f64, f64, f64, f64)]) {
     let (pw2, sw2, snw) = (pw + 2, sw + 2, sw - 2);
-    println!("\n### {t}\n| {:<pw$} | {:>5} | {:>11} | {:>sw$} | {:>10} | {:>13} |\n|{:-<pw2$}|{:-<7}|{:-<13}|{:-<sw2$}|{:-<12}|{:-<15}|",
-        "Payload", "Bytes", bh, sh, "httparse", "ntex-httparse", "", "", "", "", "", "");
+    println!("\n### {t}\n| {:<pw$} | {:>5} | {:>11} | {:>sw$} | {:>10} | {:>13} |\n|{:-<pw2$}|{:-<7}|{:-<13}|{:-<sw2$}|{:-<12}|{:-<15}|", "Payload", "Bytes", bh, sh, "httparse", "ntex-httparse", "", "", "", "", "", "");
     for (l, len, bn, sn, hx, nx) in rows {
-        println!(
-            "| {l:<pw$} | {len:>5} | {bn:>9.1}ns | {sn:>snw$.1}ns | {hx:>9.2}x | {nx:>12.2}x |"
-        );
+        println!("| {l:<pw$} | {len:>5} | {bn:>9.1}ns | {sn:>snw$.1}ns | {hx:>9.2}x | {nx:>12.2}x |");
     }
 }
 
-fn verify_all(
-    reqs: &[(&str, Vec<u8>)],
-    resps: &[(&str, Vec<u8>)],
-    chks: &[(&str, &[u8], usize, Option<usize>)],
-) {
+fn verify_all(reqs: &[(&str, Vec<u8>)], resps: &[(&str, Vec<u8>)], chks: &[(&str, &[u8], usize, Option<usize>)]) {
     let mut out = marbhttp_header::span::Request::default();
     for (n, b) in reqs {
         let nn = parse_marb_normal(b, &mut out);
@@ -229,32 +194,18 @@ fn verify_all(
         let (mut hph, mut nr) = ([httparse::EMPTY_HEADER; 64], ntex_httparse::Response::default());
         let mut hpr = httparse::Response::new(&mut hph);
         let Ok(httparse::Status::Complete(hc)) = hpr.parse(b) else { panic!("hp {n}") };
-        assert_eq!(
-            (hc, hpr.code, hpr.version, hpr.headers.len()),
-            (c, Some(rout.code), Some(rout.version), rout.count)
-        );
+        assert_eq!((hc, hpr.code, hpr.version, hpr.headers.len()), (c, Some(rout.code), Some(rout.version), rout.count));
         let Ok(ntex_httparse::Status::Complete(np)) = nr.parse(b) else { panic!("nx {n}") };
         let (ne, nc) = ntex_hdrs::<64>(b, np).unwrap();
-        assert!(
-            np < b.len()
-                && (nr.code, nr.version, ne, nc) == (rout.code, rout.version, c, rout.count)
-        );
+        assert!(np < b.len() && (nr.code, nr.version, ne, nc) == (rout.code, rout.version, c, rout.count));
     }
     let (fc, sc) = (BodyConfig::default(), SecureBodyConfig::default());
     for &(l, w, eb, et) in chks {
         let (mut n, mut sn) = (0, 0);
-        assert_eq!(
-            (decode_chunked_with(w, &fc, |s| n += s.len()).unwrap(), n),
-            (w.len(), eb),
-            "{l}"
-        );
+        assert_eq!((decode_chunked_with(w, &fc, |s| n += s.len()).unwrap(), n), (w.len(), eb), "{l}");
         let (ln, pos, tr) = run_step_full(ChunkedDecoder::new(fc), w);
         assert_eq!((pos, ln), (w.len(), eb), "{l}");
-        assert_eq!(
-            (decode_secure_chunked_with(w, &sc, |s| sn += s.len()).unwrap(), sn),
-            (w.len(), eb),
-            "{l}"
-        );
+        assert_eq!((decode_secure_chunked_with(w, &sc, |s| sn += s.len()).unwrap(), sn), (w.len(), eb), "{l}");
         assert_eq!(run_step_full(SecureChunkedDecoder::new(sc), w).0, eb, "{l}");
         if let Some(ec) = et {
             assert_eq!(tr, TRL);
@@ -266,27 +217,18 @@ fn verify_all(
     }
 }
 
-fn export_payloads(
-    dir: &std::path::Path,
-    reqs: &[(&str, Vec<u8>)],
-    cs: (&[u8], usize),
-    cl: (&[u8], usize),
-) -> std::io::Result<()> {
+fn export_payloads(dir: &std::path::Path, reqs: &[(&str, Vec<u8>)], cs: (&[u8], usize), cl: (&[u8], usize)) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut man = String::from("kind\tname\tfilename\twire_bytes\texpected_count\n");
     let mut out = marbhttp_header::span::Request::default();
     for (n, b) in reqs {
-        let c = marbhttp_header::span::parse_request(b, &mut out)
-            .map_err(|e| std::io::Error::other(format!("{n}: {e:?}")))?;
+        let c = marbhttp_header::span::parse_request(b, &mut out).map_err(|e| std::io::Error::other(format!("{n}: {e:?}")))?;
         assert_eq!(c, b.len());
         let f = format!("head_{n}.bin");
         std::fs::write(dir.join(&f), b)?;
         man.push_str(&format!("head\t{n}\t{f}\t{}\t{}\n", b.len(), out.count));
     }
-    for (n, f, w, eb) in [
-        ("chunk-small", "chunk_small.bin", cs.0, cs.1),
-        ("chunk-large", "chunk_large.bin", cl.0, cl.1),
-    ] {
+    for (n, f, w, eb) in [("chunk-small", "chunk_small.bin", cs.0, cs.1), ("chunk-large", "chunk_large.bin", cl.0, cl.1)] {
         std::fs::write(dir.join(f), w)?;
         man.push_str(&format!("chunked\t{n}\t{f}\t{}\t{eb}\n", w.len()));
     }
@@ -318,18 +260,10 @@ impl Sink {
         }
         if self.mode == Mode::Md {
             let base = rows[0].ns;
-            println!("\n### {hdr}\n| {:<22} | {:>10} | {:>10} | {:>8} | {:>16} |\n|{:-<24}|{:-<12}|{:-<12}|{:-<10}|{:-<18}|",
-                "Parser", "ns/iter", "M req/s", "GiB/s", format!("vs {base_l}"), "", "", "", "", "");
+            println!("\n### {hdr}\n| {:<22} | {:>10} | {:>10} | {:>8} | {:>16} |\n|{:-<24}|{:-<12}|{:-<12}|{:-<10}|{:-<18}|", "Parser", "ns/iter", "M req/s", "GiB/s", format!("vs {base_l}"), "", "", "", "", "");
             for r in rows {
-                let rat = if (r.ns - base).abs() < 1e-9 {
-                    "1.00x (base)".into()
-                } else {
-                    format!("{:.2}x", r.ns / base)
-                };
-                println!(
-                    "| {:<22} | {:>10.1} | {:>10.2} | {:>8.2} | {:>16} |",
-                    r.name, r.ns, r.mr, r.gib, rat
-                );
+                let rat = if (r.ns - base).abs() < 1e-9 { "1.00x (base)".into() } else { format!("{:.2}x", r.ns / base) };
+                println!("| {:<22} | {:>10.1} | {:>10.2} | {:>8.2} | {:>16} |", r.name, r.ns, r.mr, r.gib, rat);
             }
         }
     }
@@ -369,29 +303,19 @@ fn main() {
     if tsv && cli.has_baseline_flags() {
         die("--tsv cannot be combined with --json, --save-baseline, or --compare-baseline");
     }
-    let pre = if exp_dir.is_none() && !tsv {
-        preload_baseline(&cli, "competitors").unwrap_or_else(|e| die(&e))
-    } else {
-        None
-    };
+    let pre = if exp_dir.is_none() && !tsv { preload_baseline(&cli, "competitors").unwrap_or_else(|e| die(&e)) } else { None };
     let (reqs, resps) = (build_http_request_payloads("med", true), build_resps());
     let ((csw, csb), (clw, clb)) = (build_chunked_payload(8, 64), build_chunked_payload(64, 1024));
     let (cstw, cstb) = build_chunked_payload_with_trailers(8, 64, TRL);
     let (cltw, cltb) = build_chunked_payload_with_trailers(64, 1024, TRL);
     if let Some(dir) = exp_dir {
-        export_payloads(std::path::Path::new(&dir), &reqs, (&csw, csb), (&clw, clb))
-            .unwrap_or_else(|e| {
-                eprintln!("error: failed to export payloads to '{dir}': {e}");
-                std::process::exit(1);
-            });
+        export_payloads(std::path::Path::new(&dir), &reqs, (&csw, csb), (&clw, clb)).unwrap_or_else(|e| {
+            eprintln!("error: failed to export payloads to '{dir}': {e}");
+            std::process::exit(1);
+        });
         return;
     }
-    let chks = [
-        ("chunk-small", &csw[..], csb, None),
-        ("chunk-large", &clw[..], clb, None),
-        ("chunk-small-trailers", &cstw[..], cstb, Some(3)),
-        ("chunk-large-trailers", &cltw[..], cltb, Some(3)),
-    ];
+    let chks = [("chunk-small", &csw[..], csb, None), ("chunk-large", &clw[..], clb, None), ("chunk-small-trailers", &cstw[..], cstb, Some(3)), ("chunk-large-trailers", &cltw[..], cltb, Some(3))];
     verify_all(&reqs, &resps, &chks);
     let mode = if tsv {
         Mode::Tsv
@@ -404,7 +328,11 @@ fn main() {
     if mode == Mode::Tsv {
         println!("kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus");
     } else if mode == Mode::Md {
-        println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + 5 rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", WU.as_millis(), RD.as_millis());
+        println!(
+            "# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + 5 rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing",
+            WU.as_millis(),
+            RD.as_millis()
+        );
     }
     let (g, rf, mut sum) = (BenchRole::Gated, BenchRole::Reference, Vec::new());
     for (lbl, buf) in &reqs {
@@ -453,33 +381,12 @@ fn main() {
     }
     let (fc, sc) = (BodyConfig::default(), SecureBodyConfig::default());
     let secs = [
-        (
-            "## 3. Chunked Body Decoding (Trailer-Free)",
-            "chunked",
-            false,
-            [
-                ("chunk-small", "chunk-small (8x64B)", &csw[..], csb),
-                ("chunk-large", "chunk-large (64x1024B)", &clw[..], clb),
-            ],
-        ),
+        ("## 3. Chunked Body Decoding (Trailer-Free)", "chunked", false, [("chunk-small", "chunk-small (8x64B)", &csw[..], csb), ("chunk-large", "chunk-large (64x1024B)", &clw[..], clb)]),
         (
             "## 4. Chunked Body Decoding (With Trailers)",
             "chunked-trailers",
             true,
-            [
-                (
-                    "chunk-small-trailers",
-                    "chunk-small-trailers (8x64B + 3 trailers)",
-                    &cstw[..],
-                    cstb,
-                ),
-                (
-                    "chunk-large-trailers",
-                    "chunk-large-trailers (64x1024B + 3 trailers)",
-                    &cltw[..],
-                    cltb,
-                ),
-            ],
+            [("chunk-small-trailers", "chunk-small-trailers (8x64B + 3 trailers)", &cstw[..], cstb), ("chunk-large-trailers", "chunk-large-trailers (64x1024B + 3 trailers)", &cltw[..], cltb)],
         ),
     ];
     for (hdr, kind, trl, cases) in secs {
@@ -493,13 +400,9 @@ fn main() {
             let l = w.len();
             let mut rows = vec![
                 rb("marb-body-eager", l, g, || eager_c(w, &fc)),
-                rb("marb-body-lazy", l, g, || {
-                    run_step_full(ChunkedDecoder::new(fc), black_box(w)).0
-                }),
+                rb("marb-body-lazy", l, g, || run_step_full(ChunkedDecoder::new(fc), black_box(w)).0),
                 rb("marb-body-secure", l, g, || eager_sc(w, &sc)),
-                rb("marb-body-sec-pull", l, g, || {
-                    run_step_full(SecureChunkedDecoder::new(sc), black_box(w)).0
-                }),
+                rb("marb-body-sec-pull", l, g, || run_step_full(SecureChunkedDecoder::new(sc), black_box(w)).0),
             ];
             if trl {
                 rows.push(rb("marb-body+trailers", l, g, || {
@@ -522,28 +425,14 @@ fn main() {
     }
     let rreq: &[u8] = b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n";
     let rval = "bytes=0-499, 500-999, 1000-1499";
-    assert!(
-        http_range_header::parse_range_header(rval).is_ok() && marb_range(rval.as_bytes()) == 3
-    );
+    assert!(http_range_header::parse_range_header(rval).is_ok() && marb_range(rval.as_bytes()) == 3);
     let (rl, rvl, mut rout) = (rreq.len(), rval.len(), marbhttp_header::span::Request::default());
     let rrows = [
-        rb("marb-norm+range", rl, g, || {
-            marbhttp_header::span::parse_request(black_box(rreq), &mut rout)
-                .ok()
-                .and_then(|_| rout.get_header(rreq, b"Range"))
-                .map_or(0, marb_range)
-        }),
-        rb("marb-lazy+range", rl, g, || {
-            marbhttp_header::lazy::parse_head(black_box(rreq))
-                .ok()
-                .and_then(|(h, _)| marbhttp_header::lazy::get_header(rreq, &h, b"Range"))
-                .map_or(0, |s| marb_range(s.as_slice(rreq)))
-        }),
+        rb("marb-norm+range", rl, g, || marbhttp_header::span::parse_request(black_box(rreq), &mut rout).ok().and_then(|_| rout.get_header(rreq, b"Range")).map_or(0, marb_range)),
+        rb("marb-lazy+range", rl, g, || marbhttp_header::lazy::parse_head(black_box(rreq)).ok().and_then(|(h, _)| marbhttp_header::lazy::get_header(rreq, &h, b"Range")).map_or(0, |s| marb_range(s.as_slice(rreq)))),
         rb("httparse+range", rl, rf, || hp_range(black_box(rreq))),
         rb("marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))),
-        rb("http-range-header", rvl, rf, || {
-            http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| x.len())
-        }),
+        rb("http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| x.len())),
     ];
     let hd = format!("Range Request Parsing ({rl}B)");
     sink.emit(["range", "range-req", "range", &hd, "marb-range"], &rrows, &[rl, rl, rl, rvl, rvl]);
@@ -558,18 +447,8 @@ mod tests {
 
     #[test]
     fn payload_lengths_match_spec() {
-        let got: Vec<_> =
-            build_http_request_payloads("med", true).iter().map(|(n, b)| (*n, b.len())).collect();
-        let exp = [
-            ("tiny", 41),
-            ("small", 68),
-            ("med", 144),
-            ("b430", 430),
-            ("browser", 534),
-            ("pico", 703),
-            ("hdr40", 2197),
-            ("big", 3886),
-        ];
+        let got: Vec<_> = build_http_request_payloads("med", true).iter().map(|(n, b)| (*n, b.len())).collect();
+        let exp = [("tiny", 41), ("small", 68), ("med", 144), ("b430", 430), ("browser", 534), ("pico", 703), ("hdr40", 2197), ("big", 3886)];
         assert_eq!(got, exp);
     }
     #[test]
@@ -582,40 +461,27 @@ mod tests {
                 (n, out.count)
             })
             .collect();
-        assert_eq!(
-            got,
-            [("resp-tiny", 1), ("resp-small", 5), ("resp-med", 12), ("resp-large", 36)]
-        );
+        assert_eq!(got, [("resp-tiny", 1), ("resp-small", 5), ("resp-med", 12), ("resp-large", 36)]);
     }
     #[test]
     fn all_parsers_agree_on_all_payloads() {
         let (reqs, resps) = (build_http_request_payloads("med", true), build_resps());
-        let ((csw, csb), (clw, clb)) =
-            (build_chunked_payload(8, 64), build_chunked_payload(64, 1024));
+        let ((csw, csb), (clw, clb)) = (build_chunked_payload(8, 64), build_chunked_payload(64, 1024));
         let (cstw, cstb) = build_chunked_payload_with_trailers(8, 64, TRL);
         let (cltw, cltb) = build_chunked_payload_with_trailers(64, 1024, TRL);
-        let chks = [
-            ("cs", &csw[..], csb, None),
-            ("cl", &clw[..], clb, None),
-            ("cst", &cstw[..], cstb, Some(3)),
-            ("clt", &cltw[..], cltb, Some(3)),
-        ];
+        let chks = [("cs", &csw[..], csb, None), ("cl", &clw[..], clb, None), ("cst", &cstw[..], cstb, Some(3)), ("clt", &cltw[..], cltb, Some(3))];
         verify_all(&reqs, &resps, &chks);
     }
     #[test]
     fn export_payloads_writes_exact_files_and_manifest() {
         let reqs = build_http_request_payloads("med", true);
-        let ((csw, csb), (clw, clb)) =
-            (build_chunked_payload(8, 64), build_chunked_payload(64, 1024));
+        let ((csw, csb), (clw, clb)) = (build_chunked_payload(8, 64), build_chunked_payload(64, 1024));
         let dir = std::env::temp_dir().join(format!("marbhttp_export_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         export_payloads(&dir, &reqs, (&csw, csb), (&clw, clb)).unwrap();
         let man = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
         let lines: Vec<&str> = man.lines().collect();
-        assert_eq!(
-            (lines.len(), lines[0]),
-            (11, "kind\tname\tfilename\twire_bytes\texpected_count")
-        );
+        assert_eq!((lines.len(), lines[0]), (11, "kind\tname\tfilename\twire_bytes\texpected_count"));
         for (n, b) in &reqs {
             assert_eq!(std::fs::read(dir.join(format!("head_{n}.bin"))).unwrap(), *b);
         }
@@ -625,10 +491,7 @@ mod tests {
     }
     fn assert_rej(cases: &[&[u8]]) {
         for &b in cases {
-            assert_eq!(
-                (dec_hp_c(b), dec_nx_c(b), dec_hp_ct(b), dec_nx_ct(b)),
-                (0, 0, (0, 0), (0, 0))
-            );
+            assert_eq!((dec_hp_c(b), dec_nx_c(b), dec_hp_ct(b), dec_nx_ct(b)), (0, 0, (0, 0), (0, 0)));
         }
     }
     #[test]
@@ -637,16 +500,12 @@ mod tests {
     }
     #[test]
     fn chunked_decoders_reject_missing_trailing_crlf() {
-        assert_eq!(
-            (dec_hp_c(b"4\r\nWiki\r\n0\r\n\r\n"), dec_nx_c(b"4\r\nWiki\r\n0\r\n\r\n")),
-            (4, 4)
-        );
+        assert_eq!((dec_hp_c(b"4\r\nWiki\r\n0\r\n\r\n"), dec_nx_c(b"4\r\nWiki\r\n0\r\n\r\n")), (4, 4));
         assert_rej(&[b"4\r\nWiki\r\n0\r\n", b"4\r\nWiki\r\n0\r\n\r"]);
     }
     #[test]
     fn chunked_trailer_decoders_reject_trailing_garbage() {
-        let (ok, bad) =
-            (b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\n", b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\nextra");
+        let (ok, bad) = (b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\n", b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\nextra");
         assert_eq!((dec_hp_ct(ok), dec_nx_ct(ok)), ((4, 1), (4, 1)));
         assert_eq!((dec_hp_ct(bad), dec_nx_ct(bad)), ((0, 0), (0, 0)));
     }

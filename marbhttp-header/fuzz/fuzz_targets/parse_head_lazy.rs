@@ -19,8 +19,7 @@ fuzz_target!(|data: &[u8]| {
                     continue;
                 }
                 seen.push(lower);
-                let v =
-                    lazy::get_header(data, &head, name).expect("lazy lookup lost a parsed header");
+                let v = lazy::get_header(data, &head, name).expect("lazy lookup lost a parsed header");
                 assert_eq!((v.off, v.len), (h.value.off, h.value.len));
             }
         }
