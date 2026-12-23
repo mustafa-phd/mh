@@ -1196,3 +1196,68 @@ fn wave12b3_rfc9218_priority_and_stream_table_stress() {
     assert_eq!(st.stream_state(3), StreamState::Open);
     assert_eq!(st.stream_send_window(511), Some(65_535));
 }
+
+#[test]
+fn frame_decode_fast_and_slow_path_edge_cases() {
+    let mk_settings = |flags: u8, sid: u32, pairs: &[(u16, u32)]| {
+        let len = (pairs.len() * 6) as u32;
+        let mut out = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, 0x4, flags];
+        out.extend_from_slice(&sid.to_be_bytes());
+        for &(id, val) in pairs {
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(&val.to_be_bytes());
+        }
+        out
+    };
+    // 0/1/2/3-entry SETTINGS valid cases (including reserved MSB on stream_id=0 and unknown IDs).
+    for (flags, sid, pairs) in [
+        (0, 0, &[][..]),
+        (FrameFlags::ACK, 0x8000_0000, &[][..]),
+        (0, 0, &[(0x2, 0)][..]),
+        (0, 0, &[(0x2, 1)][..]),
+        (0, 0, &[(0x4, MAX_WINDOW_SIZE)][..]),
+        (0, 0, &[(0x5, MIN_MAX_FRAME_SIZE)][..]),
+        (0, 0, &[(0x5, MAX_MAX_FRAME_SIZE)][..]),
+        (0, 0, &[(0x8, 1), (0x9, 1)][..]),
+        (0, 0, &[(0x0, u32::MAX), (0xFFFF, u32::MAX)][..]),
+        (0, 0, &[(0x1, 4096), (0x3, 128), (0x5, 32_768)][..]),
+    ] {
+        let w = mk_settings(flags, sid, pairs);
+        assert_eq!(parse_frame(&w, MIN_MAX_FRAME_SIZE), Ok((Frame::Settings { ack: (flags & FrameFlags::ACK) != 0, payload: &w[9..] }, w.len())));
+    }
+    // 1/2/3-entry SETTINGS error cases (exact RFC 9113 error codes preserved across fast/slow paths).
+    for (flags, sid, pairs, err) in [
+        (FrameFlags::ACK, 0, &[(0x3, 100)][..], H2Error::FrameSizeError),
+        (FrameFlags::ACK, 0, &[(0x3, 100), (0x4, 65_535)][..], H2Error::FrameSizeError),
+        (0, 1, &[][..], H2Error::InvalidStreamId),
+        (0, 0, &[(0x2, 2)][..], H2Error::ProtocolError),
+        (0, 0, &[(0x4, 0x8000_0000)][..], H2Error::FlowControlError),
+        (0, 0, &[(0x5, MIN_MAX_FRAME_SIZE - 1)][..], H2Error::ProtocolError),
+        (0, 0, &[(0x5, MAX_MAX_FRAME_SIZE + 1)][..], H2Error::ProtocolError),
+        (0, 0, &[(0x8, 2)][..], H2Error::ProtocolError),
+        (0, 0, &[(0x9, 2)][..], H2Error::ProtocolError),
+        (0, 0, &[(0x3, 128), (0x4, 0x8000_0000)][..], H2Error::FlowControlError),
+        (0, 0, &[(0x5, 16_383), (0x3, 128)][..], H2Error::ProtocolError),
+    ] {
+        let w = mk_settings(flags, sid, pairs);
+        assert_eq!(parse_frame(&w, MIN_MAX_FRAME_SIZE), Err(err));
+    }
+    // WINDOW_UPDATE reserved MSB ignored; zero after mask is WindowOverflow; bad length is FrameSizeError.
+    assert_eq!(parse_frame(&[0, 0, 4, 0x8, 0, 0x80, 0, 0, 1, 0x80, 0, 0, 1], MIN_MAX_FRAME_SIZE), Ok((Frame::WindowUpdate { stream_id: 1, increment: 1 }, 13)));
+    check_table! { |r| parse_frame(r, MIN_MAX_FRAME_SIZE);
+        &[0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0x80, 0, 0, 0] => Err(H2Error::WindowOverflow);
+        &[0, 0, 3, 0x8, 0, 0, 0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError);
+        &[0, 0, 0, 0x0, 0, 0x80, 0, 0, 0] => Err(H2Error::InvalidStreamId);
+        &[0, 0, 0, 0x1, 0x04, 0x80, 0, 0, 0] => Err(H2Error::InvalidStreamId);
+        &[0, 0, 5, 0x1, FrameFlags::PRIORITY, 0, 0, 0, 3, 0, 0, 0, 3, 10] => Err(H2Error::ProtocolError);
+        &[0, 0x40, 0x01, 0x0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError);
+        &[0, 0, 4, 0x0, 0, 0, 0, 0, 1, 1, 2] => Err(H2Error::Incomplete);
+    }
+    // Reserved MSB on non-zero stream ID and zero-length padding on DATA/HEADERS slow path.
+    assert_eq!(parse_frame(&[0, 0, 2, 0x0, 0x01, 0x80, 0, 0, 5, b'o', b'k'], MIN_MAX_FRAME_SIZE), Ok((Frame::Data { stream_id: 5, end_stream: true, data: b"ok", pad_len: 0 }, 11)));
+    assert_eq!(parse_frame(&[0, 0, 3, 0x0, FrameFlags::PADDED, 0, 0, 0, 5, 0, b'o', b'k'], MIN_MAX_FRAME_SIZE), Ok((Frame::Data { stream_id: 5, end_stream: false, data: b"ok", pad_len: 0 }, 12)));
+    assert_eq!(
+        parse_frame(&[0, 0, 2, 0x1, FrameFlags::PADDED | FrameFlags::END_HEADERS, 0, 0, 0, 5, 0, 0x82], MIN_MAX_FRAME_SIZE),
+        Ok((Frame::Headers { stream_id: 5, end_stream: false, end_headers: true, priority: None, header_block: &[0x82], pad_len: 0 }, 11))
+    );
+}
