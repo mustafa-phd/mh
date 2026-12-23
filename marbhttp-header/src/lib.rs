@@ -24,7 +24,8 @@ def_items! {
     macro_rules! ensure { ($c:expr, $e:expr) => { if !($c) { return Err($e); } }; }
     pub(crate) use ensure;
     macro_rules! def_err_enum {
-        ($v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
+        ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
+            $(#[$meta])*
             #[derive(Copy, Clone, PartialEq, Eq, Debug)] $v enum $n { $($k,)* }
             impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
             impl core::error::Error for $n {}
@@ -37,26 +38,47 @@ def_items! {
     static HEX_LUT: [u8; 256] = make_lut!(0xFFu8, |i| match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF });
 }
 
-def_err_enum!(pub enum Error {
-    HeaderName => "invalid header name", HeaderValue => "invalid header value", NewLine => "invalid new line",
-    Status => "invalid response status", Token => "invalid token", TooManyHeaders => "too many headers", Version => "invalid HTTP version",
-});
+def_err_enum!(
+    /// Syntax error returned by the compatibility HTTP/1.x parser APIs.
+    pub enum Error {
+        HeaderName => "invalid header name", HeaderValue => "invalid header value", NewLine => "invalid new line",
+        Status => "invalid response status", Token => "invalid token", TooManyHeaders => "too many headers", Version => "invalid HTTP version",
+    }
+);
 def_items! {
+    /// Error returned by [`parse_chunk_size`] when a chunk-size line is malformed.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct InvalidChunkSize;
     impl fmt::Display for InvalidChunkSize { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("invalid chunk size") } }
     impl core::error::Error for InvalidChunkSize {}
+    /// Result alias for compatibility HTTP/1.x parsing APIs.
     pub type Result<T> = result::Result<Status<T>, Error>;
+    /// Parsing completion status indicating either a complete parse or an incomplete input.
     #[derive(Copy, Clone, Eq, PartialEq, Debug)] pub enum Status<T> { Complete(T), Partial }
     impl<T> Status<T> {
+        /// Returns `true` if the parse completed.
         #[inline] pub fn is_complete(&self) -> bool { matches!(*self, Self::Complete(..)) }
+        /// Returns `true` if more bytes are required.
         #[inline] pub fn is_partial(&self) -> bool { matches!(*self, Self::Partial) }
+        /// Unwraps `Status::Complete(t)`, panicking on `Status::Partial`.
         #[inline] pub fn unwrap(self) -> T { match self { Self::Complete(t) => t, Self::Partial => panic!("Tried to unwrap Status::Partial") } }
+    }
+    const STACK_HDR_CAP: usize = 64;
+    #[inline(always)] unsafe fn materialize_spans<'b>(buf: &'b [u8], spans: &[MaybeUninit<span::Header>], count: usize, dst: *mut Header<'b>) {
+        for i in 0..count {
+            // SAFETY: `i < count <= dst_cap`; SIMD scanner initialized `spans[i]` with ASCII tchar name bytes and in-bounds value bytes.
+            let h = unsafe { spans.get_unchecked(i).assume_init() };
+            unsafe { dst.add(i).write(Header { name: str::from_utf8_unchecked(h.name.as_slice(buf)), value: h.value.as_slice(buf) }); }
+        }
     }
     struct SliceSink<'b>(*mut Header<'b>, usize);
     impl<'b> HeaderSink<'b> for SliceSink<'b> {
         fn cap(&self) -> usize { self.1 }
-        fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) { unsafe { self.0.add(idx).write(Header { name: str::from_utf8_unchecked(n.as_slice(buf)), value: v.as_slice(buf) }) }; }
+        fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) {
+            // SAFETY: `idx < self.1` and `n` was validated against `TOKEN_MAP` (pure ASCII).
+            unsafe { self.0.add(idx).write(Header { name: str::from_utf8_unchecked(n.as_slice(buf)), value: v.as_slice(buf) }) };
+        }
         fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
+            // SAFETY: `idx < cnt <= self.1` was previously initialized by `push`.
             let prev = unsafe { &mut (*self.0.add(idx)).value };
             if prev.is_empty() { while pos < vend && matches!(buf[pos], b' ' | b'\t') { pos += 1; } *prev = &buf[pos..vend]; }
             else { let off = prev.as_ptr() as usize - buf.as_ptr() as usize; if vend > off { *prev = &buf[off..vend]; } }
@@ -66,14 +88,21 @@ def_items! {
 
 macro_rules! def_parser_config {
     (set: $($s:ident),*; get: $($g:ident => $f:ident),* $(,)?) => {
+        /// Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs.
         #[derive(Clone, Debug, Default, PartialEq, Eq)]
         pub struct ParserConfig { $(pub(crate) $s: bool,)* }
         impl ParserConfig {
-            $(pub fn $s(&mut self, value: bool) -> &mut Self { self.$s = value; self })*
-            $(pub fn $g(&self) -> bool { self.$f })*
+            $(/// Sets the corresponding parser leniency option.
+            pub fn $s(&mut self, value: bool) -> &mut Self { self.$s = value; self })*
+            $(/// Returns whether the corresponding parser leniency option is enabled.
+            pub fn $g(&self) -> bool { self.$f })*
+            /// Parses an HTTP/1.x request using this configuration.
             pub fn parse_request<'b>(&self, req: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> { req.parse_cfg(buf, &span::SpanConfig::from(self)) }
+            /// Parses an HTTP/1.x request into uninitialized header storage using this configuration.
             pub fn parse_request_with_uninit_headers<'h, 'b>(&self, req: &mut Request<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { req.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h) }
+            /// Parses an HTTP/1.x response using this configuration.
             pub fn parse_response<'b>(&self, resp: &mut Response<'_, 'b>, buf: &'b [u8]) -> Result<usize> { resp.parse_cfg(buf, &span::SpanConfig::from(self)) }
+            /// Parses an HTTP/1.x response into uninitialized header storage using this configuration.
             pub fn parse_response_with_uninit_headers<'h, 'b>(&self, resp: &mut Response<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { resp.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h) }
         }
     };
@@ -84,33 +113,98 @@ def_parser_config!(
 );
 
 macro_rules! def_strict_msg {
-    ($ty:ident, ($($f:ident : $ft:ty),*), $is_resp:expr, |$s:ident, $b:ident, $c:ident| $line:expr $(, $uninit:ident)?) => {
+    ($doc:literal, $ty:ident, $Head:ty, $disp:path, ($($f:ident : $ft:ty),*), $is_resp:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr $(, $uninit:ident)?) => {
+        #[doc = $doc]
         #[derive(Debug, Eq, PartialEq)]
         pub struct $ty<'headers, 'buf> { $(pub $f: Option<$ft>,)* pub headers: &'headers mut [Header<'buf>] }
         impl<'h, 'b> $ty<'h, 'b> {
+            /// Creates a new message backed by `headers`.
             #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
-            fn parse_core(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
+            #[cold] #[inline(never)]
+            fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
                 $(self.$f = None;)*
                 let ($s, mut sink) = (self, SliceSink(dst.0, dst.1));
                 DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None)))
             }
+            #[inline]
+            fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
+                if $fb.len() <= simd::MAX_TOTAL {
+                    let (mut $fh, mut spans) = (<$Head>::default(), [const { MaybeUninit::<span::Header>::uninit() }; STACK_HDR_CAP]);
+                    let cap = dst.1.min(STACK_HDR_CAP);
+                    // SAFETY: `$disp` validates ASCII syntax and initializes `$fh.count <= cap <= dst.1` header spans.
+                    match unsafe { $disp($fb, &mut $fh, &mut spans[..cap]) } {
+                        Ok(pos) => {
+                            let $fs = self; $fast;
+                            // SAFETY: `$fh.count <= cap <= dst.1` spans were initialized.
+                            unsafe { materialize_spans($fb, &spans, $fh.count, dst.0); }
+                            return Ok(Status::Complete((pos, $fh.count)));
+                        }
+                        Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); }
+                        Err(span::Error::Invalid | span::Error::TooManyHeaders) => {}
+                    }
+                }
+                self.parse_core_slow($fb, $fc, dst)
+            }
+            #[inline]
             fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
                 let (p, l) = (self.headers.as_mut_ptr(), self.headers.len());
-                match self.parse_core(buf, cfg, (p, l))? { Status::Complete((pos, c)) => { let o = core::mem::take(&mut self.headers); self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial) }
+                match self.parse_core(buf, cfg, (p, l))? {
+                    Status::Complete((pos, c)) => {
+                        let o = core::mem::take(&mut self.headers);
+                        // SAFETY: `c <= l == o.len()`.
+                        self.headers = unsafe { o.get_unchecked_mut(..c) };
+                        Ok(Status::Complete(pos))
+                    }
+                    Status::Partial => Ok(Status::Partial),
+                }
             }
+            #[inline]
             fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
                 let (p, l) = (h.as_mut_ptr() as *mut Header<'b>, h.len());
-                match self.parse_core(buf, cfg, (p, l))? { Status::Complete((pos, c)) => { self.headers = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(p, c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial) }
+                match self.parse_core(buf, cfg, (p, l))? {
+                    // SAFETY: `c <= l` elements starting at `p` were initialized by `parse_core`.
+                    Status::Complete((pos, c)) => { self.headers = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(p, c) }; Ok(Status::Complete(pos)) }
+                    Status::Partial => Ok(Status::Partial),
+                }
             }
-            pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_cfg(buf, &span::SpanConfig::new()) }
-            $(pub fn $uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) })?
+            /// Parses an HTTP/1.x message from `buf` using default strict rules.
+            #[inline] pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_cfg(buf, &span::SpanConfig::new()) }
+            $(/// Parses an HTTP/1.x message into uninitialized header storage using default strict rules.
+            #[inline] pub fn $uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) })?
         }
     };
 }
-def_strict_msg!(Request, (method: &'buf str, path: &'buf str, version: u8), false, |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(unsafe { str::from_utf8_unchecked(ms.as_slice(b)) }), Some(unsafe { str::from_utf8_unchecked(ps.as_slice(b)) }), Some(v)); p }), parse_with_uninit_headers);
-def_strict_msg!(Response, (version: u8, code: u16, reason: &'buf str), true, |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| { let sl = rs.as_slice(b); (r.version, r.code, r.reason) = (Some(v), Some(co), Some(if sl.iter().any(|&x| x >= 0x80) { "" } else { unsafe { str::from_utf8_unchecked(sl) } })); p }));
+def_strict_msg!(
+    "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse, (method: &'buf str, path: &'buf str, version: u8), false,
+    |r, b, _c, h| {
+        // SAFETY: SIMD request-line parser validates ASCII tchar method and ASCII 33..=126 path bytes.
+        (r.method, r.path, r.version) = (Some(unsafe { str::from_utf8_unchecked(h.method.as_slice(b)) }), Some(unsafe { str::from_utf8_unchecked(h.path.as_slice(b)) }), Some(h.version));
+    },
+    |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| {
+        // SAFETY: `scalar_req_line` validates ASCII method and valid UTF-8 path.
+        (r.method, r.path, r.version) = (Some(unsafe { str::from_utf8_unchecked(ms.as_slice(b)) }), Some(unsafe { str::from_utf8_unchecked(ps.as_slice(b)) }), Some(v));
+        p
+    }),
+    parse_with_uninit_headers
+);
+def_strict_msg!(
+    "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response, (version: u8, code: u16, reason: &'buf str), true,
+    |r, b, c, h| {
+        let mut sl = h.reason.as_slice(b);
+        if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } }
+        // SAFETY: `sl.is_ascii()` guarantees valid UTF-8.
+        (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(if sl.is_ascii() { unsafe { str::from_utf8_unchecked(sl) } } else { "" }));
+    },
+    |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| {
+        let sl = rs.as_slice(b);
+        // SAFETY: `sl.is_ascii()` guarantees valid UTF-8.
+        (r.version, r.code, r.reason) = (Some(v), Some(co), Some(if sl.is_ascii() { unsafe { str::from_utf8_unchecked(sl) } } else { "" }));
+        p
+    })
+);
 
 def_items! {
+    /// A single parsed HTTP header name and raw value slice.
     #[derive(Copy, Clone, Eq, PartialEq)] pub struct Header<'a> { pub name: &'a str, pub value: &'a [u8] }
     impl fmt::Debug for Header<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -118,10 +212,31 @@ def_items! {
             match str::from_utf8(self.value) { Ok(v) => ds.field("value", &v), Err(_) => ds.field("value", &self.value) }; ds.finish()
         }
     }
+    /// Empty sentinel header for initializing fixed-size header arrays.
     pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
-    pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
+    #[cold] #[inline(never)]
+    fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
         let mut sink = SliceSink(dst.as_mut_ptr(), dst.len());
         match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? { Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))), Status::Partial => Ok(Status::Partial) }
+    }
+    /// Parses an HTTP/1.x header block (or chunked trailer block) into `dst` using SIMD acceleration.
+    #[inline]
+    pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
+        if src.len() <= simd::MAX_TOTAL {
+            let mut spans = [const { MaybeUninit::<span::Header>::uninit() }; STACK_HDR_CAP];
+            let cap = dst.len().min(STACK_HDR_CAP);
+            // SAFETY: `dispatch_parse_headers` validates ASCII header names and writes `count <= cap <= dst.len()` spans.
+            match unsafe { simd::dispatch_parse_headers(src, &mut spans[..cap]) } {
+                Ok((pos, count)) => {
+                    // SAFETY: `count <= cap <= dst.len()`.
+                    unsafe { materialize_spans(src, &spans, count, dst.as_mut_ptr()); }
+                    return Ok(Status::Complete((pos, &dst[..count])));
+                }
+                Err(span::Error::Incomplete) => return Ok(Status::Partial),
+                Err(span::Error::Invalid | span::Error::TooManyHeaders) => {}
+            }
+        }
+        parse_headers_slow(src, dst)
     }
     #[doc(hidden)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ChunkExtError { Incomplete, MalformedSize, MalformedExt }
     #[doc(hidden)] #[inline(never)]
@@ -155,6 +270,7 @@ def_items! {
             match *s.get(pos).ok_or(E::Incomplete)? { b';' if pos < lim => continue, b'\r' | b'\n' if !had => return Ok(pos), _ => return Err(E::MalformedExt) }
         }
     }
+    /// Parses a chunked transfer-coding size line (`hex[;ext]\r\n`), returning `(consumed, size)`.
     pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
         let (mut pos, mut size) = (0usize, 0u64);
         while pos < buf.len() && HEX_LUT[buf[pos] as usize] != 0xFF { ensure!(pos <= 15, InvalidChunkSize); size = (size << 4) | (HEX_LUT[buf[pos] as usize] as u64); pos += 1; }
