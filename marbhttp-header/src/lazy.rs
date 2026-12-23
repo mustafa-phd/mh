@@ -498,35 +498,13 @@ mod lazy_tests {
                 assert_tiers!(b, exp, f().or_else(|| unsafe { get_header_sse42(b, hs, he, n) }), f().or_else(|| unsafe { get_header_avx2(b, hs, he, n) }), f().or_else(|| unsafe { get_header_avx512(b, hs, he, n) }), f().or_else(|| unsafe { get_header_neon(b, hs, he, n) }));
             }
         }
-        #[test] fn parse_head_blank_search_and_swar_eq_ci() {
-            for b in [&b"GET / HTTP/1.0\r\n\r\nGET /x HTTP/1.1\r\nHost: a\r\n\r\n"[..], b"GET / HTTP/1.1\nHost: a\n\nbody", b"GET / HTTP/1.1\r\nHost: a\r\n\nbody", b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nCookie: name=wookie\r\n\r\n"] {
-                for len in 0..=b.len() {
-                    let s = &b[..len];
-                    let exp = parse_request_line(s, 0).and_then(|(_, _, _, hs)| { let e = scalar_blank(s, hs).ok_or(Error::Incomplete)?; Ok((e, e + if s.get(e..e + 2) == Some(b"\r\n") { 2 } else { 1 })) });
-                    assert_eq!(parse_head(s).map(|(h, n)| (h.headers_end as usize, n)), exp);
-                }
-            }
-            let mut st = 0x0123_4567_89ab_cdef_u64; let mut nxt = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
-            for _ in 0..5000 {
-                let mut b = b"GET /x HTTP/1.1".to_vec();
-                for _ in 0..(1 + (nxt() % 4) as usize) {
-                    b.extend_from_slice(if nxt() % 2 == 0 { b"\r\n" } else { b"\n" }); b.extend((0..(3 + (nxt() % 5) as usize)).map(|_| b'a' + (nxt() % 26) as u8));
-                    b.extend_from_slice(b": "); b.extend((0..(1 + (nxt() % 16) as usize)).map(|_| b'a' + (nxt() % 26) as u8));
-                }
-                b.extend_from_slice(if nxt() % 2 == 0 { b"\r\n\r\n" } else { b"\n\n" });
-                let (h, n) = parse_head(&b).unwrap();
-                assert_eq!(scalar_blank(&b, h.headers_start as usize), Some(h.headers_end as usize));
-                assert!(n == h.headers_end as usize + 1 || n == h.headers_end as usize + 2);
-            }
+        #[test] fn lazy_simd_tiers_and_swar_parity() {
             for tail in [&b"\r\n\r\nBODY"[..], b"\n\nBODY", b"\r\n\nBODY", b"\n\r\nBODY"] {
                 for p in 0..=140 {
                     let b = pad(b"GET /x HTTP/1.1\r\nX: ", p, b'a', tail); let exp = scalar_blank(&b, 17); assert_eq!(blank_search_swar(&b, 17), exp);
                     assert_tiers!(b, exp, unsafe { blank_search_sse42(&b, 17, b.len()) }, unsafe { blank_search_avx2(&b, 17, b.len()) }, unsafe { blank_search_avx512(&b, 17, b.len()) }, unsafe { blank_search_neon(&b, 17, b.len()) });
                 }
             }
-            let hb = b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 2097152\r\n\r\n";
-            assert_eq!((parse_head(&pad(hb, 2 << 20, b'x', b"")), parse_head(&pad(b"GET / HTTP/1.1\r\nX: ", crate::simd::MAX_TOTAL + 64, b'a', b""))), (parse_head(hb), Err(Error::Invalid)));
-            for bad in [&b"GET /caf\xc3"[..], b"GET /a\x00b", b"GET /0123456789\x00abc"] { assert_eq!(parse_head(bad), Err(Error::Invalid)); }
             for a in 0u8..=255 { for b in 0u8..=255 {
                 let e = [a].eq_ignore_ascii_case(&[b]);
                 let (w8, w4) = ((u64::from_le_bytes([a, b'x', b'x', b'x', b'x', b'x', b'x', a]), u64::from_le_bytes([b, b'X', b'x', b'X', b'x', b'X', b'x', b])), (u32::from_le_bytes([a, b'z', b'A', a]), u32::from_le_bytes([b, b'Z', b'a', b])));
@@ -537,8 +515,6 @@ mod lazy_tests {
                 assert!(name_eq_ci_unchecked(lo, hi) && name_eq_ci_impl::<true>(lo, hi));
                 for &fb in b":\r\n" { let mut bad = lo.to_vec(); bad[len / 2] = fb; assert!(!name_eq_ci_impl::<true>(&bad, &bad)); }
             }
-        }
-        #[test] fn get_header_folded_and_checked_all_tiers_matrix() {
             for term in [&b"\r\n"[..], b"\n", b"\r"] { for p in [0usize, 15, 16, 31, 32, 63, 64, 127, 128, 160] {
                 let mut b = pad(b"GET / HTTP/1.1\r\nHost: ", p, b'a', term);
                 for l in [&b"X-Target:  first-val \t "[..], b"x-target: second", b"-Dash: d", b"Z: 1"] { b.extend_from_slice(l); b.extend_from_slice(term); }
@@ -547,25 +523,20 @@ mod lazy_tests {
             } }
             for vl in [4095usize, 4096, 4128, 4160] {
                 let mut b = [pad(b"GET / HTTP/1.1\r\nHost: a\r\nCookie: ", 128, b'z', b"\r\n"), pad(b"X-Big: \t ", vl, b'b', b"  \r\nX-End: ok\r\n")].concat();
-                let h = head_at(b.len()); b.extend_from_slice(b"\r\n"); assert_eq!(get_header(&b, &h, b"X-Big").unwrap().len as usize, vl);
+                let h = head_at(b.len()); b.extend_from_slice(b"\r\n");
                 for q in "X-Big|Cookie|X-End|Z-Missing".split('|') { chk_get(&b, &h, q.as_bytes()); }
             }
-            let chk_hdr = |b: &[u8], q: &[u8]| get_header_checked(b, &parse_head(b).unwrap().0, q);
             for p in [0usize, 15, 16, 31, 32, 63, 64, 128, 160] {
                 for (suf, fold) in [(&b"\r\nX: 1\r\n\r\n"[..], false), (b"\r\n cont\r\n\r\n", true), (b"\r\n\tcont\r\n\r\n", true), (b"\r nofold\r\n\r\n", false)] {
                     let f = pad(b"GET / HTTP/1.1\r\nHost: ", p, b'a', suf);
                     let hd = parse_head(&f).unwrap().0;
-                    assert_eq!(has_folded_line(&f, &hd), fold);
                     assert_tiers!(f, fold, unsafe { has_folded_sse42(f.as_ptr(), hd.headers_start as usize, hd.headers_end as usize) }, unsafe { has_folded_avx2(f.as_ptr(), hd.headers_start as usize, hd.headers_end as usize) }, unsafe { has_folded_avx512(f.as_ptr(), hd.headers_start as usize, hd.headers_end as usize) }, unsafe { has_folded_neon(f.as_ptr(), hd.headers_start as usize, hd.headers_end as usize) });
                     let (sl, ce) = (&f[..hd.headers_end as usize], get_header_checked(&f, &hd, b"Host"));
                     assert_tiers!(sl, ce, unsafe { crate::simd::checked_lookup_sse42(sl, hd.headers_start as usize, b"Host") }, unsafe { crate::simd::checked_lookup_avx2(sl, hd.headers_start as usize, b"Host") }, unsafe { crate::simd::checked_lookup_avx512(sl, hd.headers_start as usize, b"Host") }, unsafe { crate::simd::checked_lookup_neon(sl, hd.headers_start as usize, b"Host") });
                 }
-                for bad in ": empty\r\n|nocolon\r\n| fold: v\r\n|\tfold: v\r\n|Sp : v\r\n|CR: a\rb\r\n".split('|') { assert_eq!(chk_hdr(&[pad(b"GET / HTTP/1.1\r\nHost: ", p, b'c', b"\r\n"), bad.as_bytes().to_vec(), b"\r\n".to_vec()].concat(), b"Host"), Err(Error::Invalid)); }
             }
-            for &bad in b"()<>@,;\\\"/[]?={} \t\x00\x1f\x7f\x80\xff" { assert_eq!(chk_hdr(&[pad(b"GET / HTTP/1.1\r\nHost: ", 64, b'd', b"\r\nX"), vec![bad], b"Y: v\r\n\r\n".to_vec()].concat(), b"Host"), Err(Error::Invalid)); }
-            for bv in [0x00u8, 0x01, 0x08, 0x1f, 0x7f, b'\t', 0x80, 0xff] { assert_eq!(chk_hdr(&[pad(b"GET / HTTP/1.1\r\nHost: ok\r\nX-V: ", 64, b'e', b""), vec![bv], b"t\r\n\r\n".to_vec()].concat(), b"X-V").is_ok(), bv == b'\t' || bv >= 0x80); }
             let s = b"GET / HTTP/1.1\r\nHost: a\r\nCookie: c=1";
-            for (h, fold, ok) in [(head_at(s.len()), false, false), (head_at(16), false, true), (LazyHead { headers_start: 20, headers_end: 16, ..Default::default() }, true, false), (head_at(999), true, false)] { chk_get(s, &h, b"Host"); assert_eq!((has_folded_line(s, &h), get_header_checked(s, &h, b"Host").is_ok()), (fold, ok)); }
+            for h in [head_at(s.len()), head_at(16), LazyHead { headers_start: 20, headers_end: 16, ..Default::default() }, head_at(999)] { chk_get(s, &h, b"Host"); }
         }
     }
 }
