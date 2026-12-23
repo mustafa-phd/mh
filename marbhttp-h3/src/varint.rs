@@ -4,17 +4,12 @@ use alloc::vec::Vec;
 
 use crate::error::H3Error;
 
-/// Maximum representable QUIC variable-length integer (`2^62 - 1`).
-pub const MAX_VARINT: u64 = (1u64 << 62) - 1;
-
-/// Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`).
-pub const MAX_VARINT_1B: u64 = 63;
-
-/// Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`).
-pub const MAX_VARINT_2B: u64 = 16_383;
-
-/// Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`).
-pub const MAX_VARINT_4B: u64 = 1_073_741_823;
+pub_consts! {
+    "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1;
+    "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63;
+    "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383;
+    "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823;
+}
 
 /// Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`.
 #[inline]
@@ -32,28 +27,15 @@ pub const fn varint_len(v: u64) -> Option<usize> {
     }
 }
 
-/// Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`.
-///
-/// Returns `(value, bytes_consumed)`.
+/// Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`.
 #[inline(always)]
 pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
-    let Some(&first) = buf.first() else {
-        return Err(H3Error::Incomplete);
-    };
+    let &first = buf.first().ok_or(H3Error::Incomplete)?;
     match first >> 6 {
         0 => Ok((first as u64, 1)),
-        1 => {
-            let &[a, b] = buf.first_chunk::<2>().ok_or(H3Error::Incomplete)?;
-            Ok((u16::from_be_bytes([a & 0x3f, b]) as u64, 2))
-        }
-        2 => {
-            let &[a, b, c, d] = buf.first_chunk::<4>().ok_or(H3Error::Incomplete)?;
-            Ok((u32::from_be_bytes([a & 0x3f, b, c, d]) as u64, 4))
-        }
-        _ => {
-            let &[a, b, c, d, e, f, g, h] = buf.first_chunk::<8>().ok_or(H3Error::Incomplete)?;
-            Ok((u64::from_be_bytes([a & 0x3f, b, c, d, e, f, g, h]), 8))
-        }
+        1 => buf.first_chunk::<2>().ok_or(H3Error::Incomplete).map(|&[a, b]| (u16::from_be_bytes([a & 0x3f, b]) as u64, 2)),
+        2 => buf.first_chunk::<4>().ok_or(H3Error::Incomplete).map(|&[a, b, c, d]| (u32::from_be_bytes([a & 0x3f, b, c, d]) as u64, 4)),
+        _ => buf.first_chunk::<8>().ok_or(H3Error::Incomplete).map(|&[a, b, c, d, e, f, g, h]| (u64::from_be_bytes([a & 0x3f, b, c, d, e, f, g, h]), 8)),
     }
 }
 
@@ -61,16 +43,11 @@ pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
 #[inline]
 pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), H3Error> {
     let (val, len) = decode_varint(buf)?;
-    let expected = varint_len(val).ok_or(H3Error::VarIntOverflow)?;
-    if len != expected {
-        return Err(H3Error::NonMinimalVarInt);
-    }
+    bail_if!(len != varint_len(val).ok_or(H3Error::VarIntOverflow)?, H3Error::NonMinimalVarInt);
     Ok((val, len))
 }
 
-/// Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`.
-///
-/// Returns the number of bytes written (`1`, `2`, `4`, or `8`).
+/// Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written.
 #[inline(always)]
 pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> {
     if v <= MAX_VARINT_1B {

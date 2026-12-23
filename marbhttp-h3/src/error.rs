@@ -1,265 +1,91 @@
-//! RFC 9114 §8 HTTP/3 error codes, RFC 9204 §8 QPACK error codes,
-//! RFC 9000 §20 QUIC transport error codes, and crate error types.
+//! RFC 9114 §8 HTTP/3, RFC 9204 §8 QPACK, and RFC 9000 §20 QUIC error codes and crate error type.
 
 use core::fmt;
 use marbhttp_header_secure::SecureError;
 
-/// RFC 9114 §8.1 HTTP/3 and RFC 9204 §8.3 QPACK application error codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum H3ErrorCode {
-    /// `0x0100`: No error.
-    NoError,
-    /// `0x0101`: General protocol error.
-    GeneralProtocolError,
-    /// `0x0102`: Internal error.
-    InternalError,
-    /// `0x0103`: Stream creation error (e.g. duplicate critical unidirectional stream).
-    StreamCreationError,
-    /// `0x0104`: Critical stream was closed.
-    ClosedCriticalStream,
-    /// `0x0105`: Frame not permitted in the current state or reserved HTTP/2 frame type.
-    FrameUnexpected,
-    /// `0x0106`: Frame failed layout or payload validation.
-    FrameError,
-    /// `0x0107`: Peer is generating excessive load.
-    ExcessiveLoad,
-    /// `0x0108`: Stream ID or Push ID was used incorrectly.
-    IdError,
-    /// `0x0109`: Error in `SETTINGS` frame parameters.
-    SettingsError,
-    /// `0x010a`: No `SETTINGS` frame received at the beginning of the control stream.
-    MissingSettings,
-    /// `0x010b`: Server rejected request without processing it (e.g. unsafe 0-RTT).
-    RequestRejected,
-    /// `0x010c`: Request or response cancelled.
-    RequestCancelled,
-    /// `0x010d`: Client stream terminated without a fully formed request.
-    RequestIncomplete,
-    /// `0x010e`: HTTP message was malformed (header or `content-length` mismatch).
-    MessageError,
-    /// `0x010f`: TCP connection established in response to `CONNECT` was reset/closed.
-    ConnectError,
-    /// `0x0110`: Requested operation cannot be served over HTTP/3; retry over HTTP/1.1.
-    VersionFallback,
-    /// `0x0200`: QPACK decompression failed (RFC 9204 §8.3).
-    QpackDecompressionFailed,
-    /// `0x0201`: QPACK encoder stream error (RFC 9204 §8.3).
-    QpackEncoderStreamError,
-    /// `0x0202`: QPACK decoder stream error (RFC 9204 §8.3).
-    QpackDecoderStreamError,
-    /// Extension or unrecognized application error code.
-    Unknown(u64),
-}
-
-macro_rules! impl_wire_codes {
-    ($ty:ident, [$($var:ident => $code:literal),* $(,)?]) => {
+macro_rules! define_wire_codes {
+    ($(#[$meta:meta])* pub enum $ty:ident { $($var:ident = $code:literal, $doc:literal;)* } $(extra: $(#[$em:meta])* $ev:ident($et:ty), $efp:pat => $efe:expr, $etp:pat => $ete:expr;)?) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $ty { $(#[doc = $doc] $var,)* $($(#[$em])* $ev($et),)? /// Unrecognized wire error code.
+            Unknown(u64) }
         impl $ty {
             /// Converts a raw wire `u64` error code into this enum.
             #[inline]
-            pub const fn from_u64(code: u64) -> Self {
-                match code { $($code => Self::$var,)* other => Self::Unknown(other) }
-            }
+            pub const fn from_u64(code: u64) -> Self { match code { $($code => Self::$var,)* $($efp => $efe,)? other => Self::Unknown(other) } }
             /// Converts this error code into its wire-level `u64` value.
             #[inline]
-            pub const fn as_u64(self) -> u64 {
-                match self { $(Self::$var => $code,)* Self::Unknown(v) => v }
-            }
+            pub const fn as_u64(self) -> u64 { match self { $(Self::$var => $code,)* $($etp => $ete,)? Self::Unknown(v) => v } }
         }
     };
 }
 
-impl_wire_codes!(H3ErrorCode, [
-    NoError => 0x0100, GeneralProtocolError => 0x0101, InternalError => 0x0102, StreamCreationError => 0x0103,
-    ClosedCriticalStream => 0x0104, FrameUnexpected => 0x0105, FrameError => 0x0106, ExcessiveLoad => 0x0107,
-    IdError => 0x0108, SettingsError => 0x0109, MissingSettings => 0x010a, RequestRejected => 0x010b,
-    RequestCancelled => 0x010c, RequestIncomplete => 0x010d, MessageError => 0x010e, ConnectError => 0x010f,
-    VersionFallback => 0x0110, QpackDecompressionFailed => 0x0200, QpackEncoderStreamError => 0x0201, QpackDecoderStreamError => 0x0202,
-]);
-
-/// RFC 9000 §20.1 QUIC transport error codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum QuicTransportErrorCode {
-    /// `0x00`: No error.
-    NoError,
-    /// `0x01`: Internal error.
-    InternalError,
-    /// `0x02`: Server refused new connection.
-    ConnectionRefused,
-    /// `0x03`: Flow control limit exceeded.
-    FlowControlError,
-    /// `0x04`: Stream limit exceeded.
-    StreamLimitError,
-    /// `0x05`: Frame received in invalid stream state.
-    StreamStateError,
-    /// `0x06`: Stream final size changed or exceeded.
-    FinalSizeError,
-    /// `0x07`: Malformed QUIC frame.
-    FrameEncodingError,
-    /// `0x08`: Invalid transport parameter.
-    TransportParameterError,
-    /// `0x09`: Connection ID limit exceeded.
-    ConnectionIdLimitError,
-    /// `0x0a`: Generic QUIC protocol violation.
-    ProtocolViolation,
-    /// `0x0b`: Invalid address validation token.
-    InvalidToken,
-    /// `0x0c`: Application error.
-    ApplicationError,
-    /// `0x0d`: CRYPTO buffer exceeded.
-    CryptoBufferExceeded,
-    /// `0x0e`: Key update failed.
-    KeyUpdateError,
-    /// `0x0f`: AEAD confidentiality or integrity limit reached.
-    AeadLimitReached,
-    /// `0x10`: No viable network path.
-    NoViablePath,
-    /// `0x0100..=0x01ff`: TLS alert carried as a QUIC CRYPTO_ERROR.
-    CryptoError(u8),
-    /// Unrecognized transport error code.
-    Unknown(u64),
-}
-
-macro_rules! impl_transport_codes {
-    ($($var:ident => $code:literal),* $(,)?) => {
-        impl QuicTransportErrorCode {
-            /// Converts a raw QUIC transport error code into [`QuicTransportErrorCode`].
-            #[inline]
-            pub const fn from_u64(code: u64) -> Self {
-                match code {
-                    $($code => Self::$var,)*
-                    0x0100..=0x01ff => Self::CryptoError((code & 0xff) as u8),
-                    other => Self::Unknown(other),
-                }
-            }
-            /// Converts this [`QuicTransportErrorCode`] into its wire-level `u64` value.
-            #[inline]
-            pub const fn as_u64(self) -> u64 {
-                match self {
-                    $(Self::$var => $code,)*
-                    Self::CryptoError(alert) => 0x0100 | (alert as u64),
-                    Self::Unknown(v) => v,
-                }
-            }
-        }
-    };
-}
-
-impl_transport_codes!(
-    NoError => 0x00, InternalError => 0x01, ConnectionRefused => 0x02, FlowControlError => 0x03,
-    StreamLimitError => 0x04, StreamStateError => 0x05, FinalSizeError => 0x06, FrameEncodingError => 0x07,
-    TransportParameterError => 0x08, ConnectionIdLimitError => 0x09, ProtocolViolation => 0x0a, InvalidToken => 0x0b,
-    ApplicationError => 0x0c, CryptoBufferExceeded => 0x0d, KeyUpdateError => 0x0e, AeadLimitReached => 0x0f,
-    NoViablePath => 0x10,
-);
-
-/// Unified error type returned by `marbhttp-h3` QUIC, QPACK, framing, validation, and connection APIs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum H3Error {
-    /// Input buffer does not contain enough bytes to decode the next item.
-    Incomplete,
-    /// Output buffer does not have enough space to encode the item.
-    BufferTooSmall,
-    /// QUIC variable-length integer exceeded `2^62 - 1`.
-    VarIntOverflow,
-    /// QUIC variable-length integer was not encoded in minimal length.
-    NonMinimalVarInt,
-    /// Malformed QUIC packet header (invalid fixed bit, CID length > 20, or truncated).
-    InvalidQuicPacket,
-    /// Client Initial datagram was smaller than RFC 9000 §14.1 minimum 1200 bytes.
-    InitialDatagramTooSmall,
-    /// Attempted to send beyond the RFC 9000 §8.1 3x anti-amplification budget before address validation.
-    AntiAmplificationLimit,
-    /// TLS ALPN negotiation did not select `h3`.
-    InvalidAlpn,
-    /// Invalid QUIC encryption-level transition or packet received at wrong encryption level.
-    InvalidEncryptionState,
-    /// Non-idempotent or disallowed HTTP method received on `0-RTT` early data.
-    ZeroRttReplayRejected,
-    /// Malformed `CONNECTION_CLOSE` frame.
-    InvalidConnectionClose,
-    /// Reserved HTTP/2 frame type or unexpected frame on this stream (`H3_FRAME_UNEXPECTED`).
-    FrameUnexpected,
-    /// Malformed HTTP/3 frame payload or length (`H3_FRAME_ERROR`).
-    FrameError,
-    /// Frame payload exceeded configured maximum size (`H3_EXCESSIVE_LOAD`).
-    FrameTooLarge,
-    /// Duplicate critical unidirectional stream (`H3_STREAM_CREATION_ERROR`).
-    DuplicateCriticalStream,
-    /// Critical unidirectional stream was closed (`H3_CLOSED_CRITICAL_STREAM`).
-    ClosedCriticalStream,
-    /// First frame on control stream was not `SETTINGS` (`H3_MISSING_SETTINGS`).
-    MissingSettings,
-    /// Invalid or duplicate `SETTINGS` identifier/value (`H3_SETTINGS_ERROR`).
-    SettingsError,
-    /// Invalid stream ID or push ID (`H3_ID_ERROR`).
-    IdError,
-    /// Concurrent request stream limit exceeded (`H3_EXCESSIVE_LOAD`).
-    MaxConcurrentStreamsExceeded,
-    /// QPACK integer overflow or malformed prefix integer.
-    QpackIntegerOverflow,
-    /// Invalid RFC 7541/9204 Huffman encoding or embedded EOS.
-    InvalidHuffman,
-    /// QPACK decompression failed (`QPACK_DECOMPRESSION_FAILED`).
-    QpackDecompressionFailed,
-    /// QPACK encoder stream instruction error (`QPACK_ENCODER_STREAM_ERROR`).
-    QpackEncoderStreamError,
-    /// QPACK decoder stream instruction error (`QPACK_DECODER_STREAM_ERROR`).
-    QpackDecoderStreamError,
-    /// QPACK dynamic table capacity exceeded configured maximum.
-    QpackTableCapacityExceeded,
-    /// QPACK blocked stream requires an insert count not yet received and exceeds `SETTINGS_QPACK_BLOCKED_STREAMS`.
-    QpackBlockedStreamLimit,
-    /// Decoded field section exceeded `SETTINGS_MAX_FIELD_SECTION_SIZE` (QPACK bomb guard).
-    FieldSectionTooLarge,
-    /// Invalid, missing, duplicate, or out-of-order HTTP/3 pseudo-header (`H3_MESSAGE_ERROR`).
-    InvalidPseudoHeader,
-    /// Invalid HTTP/3 header name (uppercase, empty, or non-token) (`H3_MESSAGE_ERROR`).
-    InvalidHeaderName,
-    /// Invalid HTTP/3 header value (CTL characters or leading/trailing whitespace) (`H3_MESSAGE_ERROR`).
-    InvalidHeaderValue,
-    /// Forbidden HTTP/1.1 connection-specific header or invalid `te` header (`H3_MESSAGE_ERROR`).
-    ForbiddenHeader,
-    /// `DATA` payload length or stream `FIN` did not match `content-length` (`H3_MESSAGE_ERROR`).
-    ContentLengthMismatch,
-    /// Security violation reported by `marbhttp-header-secure`.
-    HeaderSecurity(SecureError),
-    /// Request body or `content-length` exceeded configured `max_body`.
-    BodyTooLarge,
-    /// QUIC connection is already closed.
-    ConnectionClosed,
-}
-
-impl H3Error {
-    /// Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`].
-    #[inline]
-    pub const fn h3_error_code(self) -> H3ErrorCode {
-        match self {
-            Self::FrameUnexpected => H3ErrorCode::FrameUnexpected,
-            Self::FrameError | Self::VarIntOverflow | Self::NonMinimalVarInt => H3ErrorCode::FrameError,
-            Self::FrameTooLarge | Self::MaxConcurrentStreamsExceeded | Self::FieldSectionTooLarge => H3ErrorCode::ExcessiveLoad,
-            Self::DuplicateCriticalStream => H3ErrorCode::StreamCreationError,
-            Self::ClosedCriticalStream => H3ErrorCode::ClosedCriticalStream,
-            Self::MissingSettings => H3ErrorCode::MissingSettings,
-            Self::SettingsError => H3ErrorCode::SettingsError,
-            Self::IdError => H3ErrorCode::IdError,
-            Self::ZeroRttReplayRejected => H3ErrorCode::RequestRejected,
-            Self::QpackDecompressionFailed | Self::QpackIntegerOverflow | Self::InvalidHuffman | Self::QpackBlockedStreamLimit => H3ErrorCode::QpackDecompressionFailed,
-            Self::QpackEncoderStreamError | Self::QpackTableCapacityExceeded => H3ErrorCode::QpackEncoderStreamError,
-            Self::QpackDecoderStreamError => H3ErrorCode::QpackDecoderStreamError,
-            Self::InvalidPseudoHeader | Self::InvalidHeaderName | Self::InvalidHeaderValue | Self::ForbiddenHeader | Self::ContentLengthMismatch | Self::HeaderSecurity(_) | Self::BodyTooLarge => {
-                H3ErrorCode::MessageError
-            }
-            Self::Incomplete
-            | Self::BufferTooSmall
-            | Self::InvalidQuicPacket
-            | Self::InitialDatagramTooSmall
-            | Self::AntiAmplificationLimit
-            | Self::InvalidAlpn
-            | Self::InvalidEncryptionState
-            | Self::InvalidConnectionClose
-            | Self::ConnectionClosed => H3ErrorCode::GeneralProtocolError,
-        }
+define_wire_codes! {
+    /// RFC 9114 §8.1 HTTP/3 and RFC 9204 §8.3 QPACK application error codes.
+    pub enum H3ErrorCode {
+        NoError = 0x0100, "`0x0100`: No error."; GeneralProtocolError = 0x0101, "`0x0101`: General protocol error."; InternalError = 0x0102, "`0x0102`: Internal error.";
+        StreamCreationError = 0x0103, "`0x0103`: Stream creation error."; ClosedCriticalStream = 0x0104, "`0x0104`: Critical stream closed.";
+        FrameUnexpected = 0x0105, "`0x0105`: Unexpected frame or reserved H2 frame."; FrameError = 0x0106, "`0x0106`: Malformed frame.";
+        ExcessiveLoad = 0x0107, "`0x0107`: Excessive load."; IdError = 0x0108, "`0x0108`: Invalid stream or push ID."; SettingsError = 0x0109, "`0x0109`: Invalid SETTINGS.";
+        MissingSettings = 0x010a, "`0x010a`: Missing initial SETTINGS."; RequestRejected = 0x010b, "`0x010b`: Request rejected."; RequestCancelled = 0x010c, "`0x010c`: Request cancelled.";
+        RequestIncomplete = 0x010d, "`0x010d`: Incomplete request."; MessageError = 0x010e, "`0x010e`: Malformed HTTP message."; ConnectError = 0x010f, "`0x010f`: CONNECT tunnel error.";
+        VersionFallback = 0x0110, "`0x0110`: Retry over HTTP/1.1."; QpackDecompressionFailed = 0x0200, "`0x0200`: QPACK decompression failed.";
+        QpackEncoderStreamError = 0x0201, "`0x0201`: QPACK encoder stream error."; QpackDecoderStreamError = 0x0202, "`0x0202`: QPACK decoder stream error.";
     }
+}
+
+define_wire_codes! {
+    /// RFC 9000 §20.1 QUIC transport error codes.
+    pub enum QuicTransportErrorCode {
+        NoError = 0x00, "`0x00`: No error."; InternalError = 0x01, "`0x01`: Internal error."; ConnectionRefused = 0x02, "`0x02`: Connection refused.";
+        FlowControlError = 0x03, "`0x03`: Flow control error."; StreamLimitError = 0x04, "`0x04`: Stream limit error."; StreamStateError = 0x05, "`0x05`: Invalid stream state.";
+        FinalSizeError = 0x06, "`0x06`: Final size error."; FrameEncodingError = 0x07, "`0x07`: Malformed QUIC frame."; TransportParameterError = 0x08, "`0x08`: Invalid transport parameter.";
+        ConnectionIdLimitError = 0x09, "`0x09`: Connection ID limit exceeded."; ProtocolViolation = 0x0a, "`0x0a`: Protocol violation."; InvalidToken = 0x0b, "`0x0b`: Invalid token.";
+        ApplicationError = 0x0c, "`0x0c`: Application error."; CryptoBufferExceeded = 0x0d, "`0x0d`: CRYPTO buffer exceeded."; KeyUpdateError = 0x0e, "`0x0e`: Key update failed.";
+        AeadLimitReached = 0x0f, "`0x0f`: AEAD limit reached."; NoViablePath = 0x10, "`0x10`: No viable path.";
+    }
+    extra: /// `0x0100..=0x01ff`: TLS alert carried as a QUIC CRYPTO_ERROR.
+        CryptoError(u8), c @ 0x0100..=0x01ff => Self::CryptoError((c & 0xff) as u8), Self::CryptoError(alert) => 0x0100 | (alert as u64);
+}
+
+macro_rules! define_h3_errors {
+    ($($var:ident => ($code:ident, $msg:literal);)*) => {
+        /// Unified error type returned by `marbhttp-h3` QUIC, QPACK, framing, validation, and connection APIs.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum H3Error { $(#[doc = $msg] $var,)* /// Security violation reported by `marbhttp-header-secure`.
+            HeaderSecurity(SecureError) }
+        impl H3Error {
+            /// Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`].
+            #[inline]
+            pub const fn h3_error_code(self) -> H3ErrorCode { match self { $(Self::$var => H3ErrorCode::$code,)* Self::HeaderSecurity(_) => H3ErrorCode::MessageError } }
+        }
+        impl fmt::Display for H3Error {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self { $(Self::$var => f.write_str($msg),)* Self::HeaderSecurity(e) => write!(f, "header security error: {e:?}") }
+            }
+        }
+    };
+}
+
+define_h3_errors! {
+    Incomplete => (GeneralProtocolError, "incomplete input"); BufferTooSmall => (GeneralProtocolError, "output buffer too small");
+    VarIntOverflow => (FrameError, "QUIC variable-length integer overflow"); NonMinimalVarInt => (FrameError, "non-minimal QUIC variable-length integer encoding");
+    InvalidQuicPacket => (GeneralProtocolError, "malformed QUIC packet header"); InitialDatagramTooSmall => (GeneralProtocolError, "client Initial datagram smaller than 1200 bytes");
+    AntiAmplificationLimit => (GeneralProtocolError, "QUIC 3x anti-amplification budget exceeded"); InvalidAlpn => (GeneralProtocolError, "TLS ALPN did not negotiate h3");
+    InvalidEncryptionState => (GeneralProtocolError, "invalid QUIC encryption-level state transition"); ZeroRttReplayRejected => (RequestRejected, "unsafe HTTP method rejected on 0-RTT early data");
+    InvalidConnectionClose => (GeneralProtocolError, "malformed QUIC CONNECTION_CLOSE frame"); FrameUnexpected => (FrameUnexpected, "unexpected HTTP/3 frame or reserved HTTP/2 frame type");
+    FrameError => (FrameError, "malformed HTTP/3 frame"); FrameTooLarge => (ExcessiveLoad, "HTTP/3 frame payload exceeds configured limit");
+    DuplicateCriticalStream => (StreamCreationError, "duplicate critical HTTP/3 unidirectional stream"); ClosedCriticalStream => (ClosedCriticalStream, "critical HTTP/3 unidirectional stream closed");
+    MissingSettings => (MissingSettings, "control stream missing initial SETTINGS frame"); SettingsError => (SettingsError, "invalid HTTP/3 SETTINGS parameter");
+    IdError => (IdError, "invalid HTTP/3 stream or push ID"); MaxConcurrentStreamsExceeded => (ExcessiveLoad, "maximum concurrent HTTP/3 streams exceeded");
+    QpackIntegerOverflow => (QpackDecompressionFailed, "QPACK integer overflow"); InvalidHuffman => (QpackDecompressionFailed, "invalid QPACK Huffman encoding");
+    QpackDecompressionFailed => (QpackDecompressionFailed, "QPACK decompression failed"); QpackEncoderStreamError => (QpackEncoderStreamError, "QPACK encoder stream error");
+    QpackDecoderStreamError => (QpackDecoderStreamError, "QPACK decoder stream error"); QpackTableCapacityExceeded => (QpackEncoderStreamError, "QPACK dynamic table capacity exceeded");
+    QpackBlockedStreamLimit => (QpackDecompressionFailed, "QPACK blocked stream limit exceeded"); FieldSectionTooLarge => (ExcessiveLoad, "decoded field section exceeds max size");
+    InvalidPseudoHeader => (MessageError, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, "invalid HTTP/3 header name");
+    InvalidHeaderValue => (MessageError, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, "forbidden HTTP/1.1 connection-specific header");
+    ContentLengthMismatch => (MessageError, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, "HTTP/3 request body exceeds configured max_body");
+    ConnectionClosed => (GeneralProtocolError, "QUIC connection is closed");
 }
 
 impl From<SecureError> for H3Error {
@@ -268,48 +94,4 @@ impl From<SecureError> for H3Error {
         Self::HeaderSecurity(err)
     }
 }
-
-impl fmt::Display for H3Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Incomplete => f.write_str("incomplete input"),
-            Self::BufferTooSmall => f.write_str("output buffer too small"),
-            Self::VarIntOverflow => f.write_str("QUIC variable-length integer overflow"),
-            Self::NonMinimalVarInt => f.write_str("non-minimal QUIC variable-length integer encoding"),
-            Self::InvalidQuicPacket => f.write_str("malformed QUIC packet header"),
-            Self::InitialDatagramTooSmall => f.write_str("client Initial datagram smaller than 1200 bytes"),
-            Self::AntiAmplificationLimit => f.write_str("QUIC 3x anti-amplification budget exceeded"),
-            Self::InvalidAlpn => f.write_str("TLS ALPN did not negotiate h3"),
-            Self::InvalidEncryptionState => f.write_str("invalid QUIC encryption-level state transition"),
-            Self::ZeroRttReplayRejected => f.write_str("unsafe HTTP method rejected on 0-RTT early data"),
-            Self::InvalidConnectionClose => f.write_str("malformed QUIC CONNECTION_CLOSE frame"),
-            Self::FrameUnexpected => f.write_str("unexpected HTTP/3 frame or reserved HTTP/2 frame type"),
-            Self::FrameError => f.write_str("malformed HTTP/3 frame"),
-            Self::FrameTooLarge => f.write_str("HTTP/3 frame payload exceeds configured limit"),
-            Self::DuplicateCriticalStream => f.write_str("duplicate critical HTTP/3 unidirectional stream"),
-            Self::ClosedCriticalStream => f.write_str("critical HTTP/3 unidirectional stream closed"),
-            Self::MissingSettings => f.write_str("control stream missing initial SETTINGS frame"),
-            Self::SettingsError => f.write_str("invalid HTTP/3 SETTINGS parameter"),
-            Self::IdError => f.write_str("invalid HTTP/3 stream or push ID"),
-            Self::MaxConcurrentStreamsExceeded => f.write_str("maximum concurrent HTTP/3 streams exceeded"),
-            Self::QpackIntegerOverflow => f.write_str("QPACK integer overflow"),
-            Self::InvalidHuffman => f.write_str("invalid QPACK Huffman encoding"),
-            Self::QpackDecompressionFailed => f.write_str("QPACK decompression failed"),
-            Self::QpackEncoderStreamError => f.write_str("QPACK encoder stream error"),
-            Self::QpackDecoderStreamError => f.write_str("QPACK decoder stream error"),
-            Self::QpackTableCapacityExceeded => f.write_str("QPACK dynamic table capacity exceeded"),
-            Self::QpackBlockedStreamLimit => f.write_str("QPACK blocked stream limit exceeded"),
-            Self::FieldSectionTooLarge => f.write_str("decoded field section exceeds max size"),
-            Self::InvalidPseudoHeader => f.write_str("invalid HTTP/3 pseudo-header"),
-            Self::InvalidHeaderName => f.write_str("invalid HTTP/3 header name"),
-            Self::InvalidHeaderValue => f.write_str("invalid HTTP/3 header value"),
-            Self::ForbiddenHeader => f.write_str("forbidden HTTP/1.1 connection-specific header"),
-            Self::ContentLengthMismatch => f.write_str("HTTP/3 DATA length does not match content-length"),
-            Self::HeaderSecurity(e) => write!(f, "header security error: {e:?}"),
-            Self::BodyTooLarge => f.write_str("HTTP/3 request body exceeds configured max_body"),
-            Self::ConnectionClosed => f.write_str("QUIC connection is closed"),
-        }
-    }
-}
-
 impl core::error::Error for H3Error {}
