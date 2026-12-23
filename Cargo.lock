@@ -10,6 +10,7 @@ dependencies = [
  "httparse",
  "marbhttp-body",
  "marbhttp-body-secure",
+ "marbhttp-h2",
  "marbhttp-header",
  "marbhttp-header-secure",
  "ntex-httparse",
@@ -40,6 +41,16 @@ name = "marbhttp-body-secure"
 version = "0.1.0"
 dependencies = [
  "marbhttp-body",
+ "marbhttp-header-secure",
+]
+
+[[package]]
+name = "marbhttp-h2"
+version = "0.1.0"
+dependencies = [
+ "marbhttp-body",
+ "marbhttp-body-secure",
+ "marbhttp-header",
  "marbhttp-header-secure",
 ]
 
