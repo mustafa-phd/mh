@@ -10,7 +10,7 @@ def_items! {
     use crate::span::{scalar_parse_request, scalar_parse_request_fused, scalar_parse_response, scalar_parse_response_fused};
     use crate::span::{Error, Header, ParseCursor, RequestHead, ResponseHead, Span};
     use core::mem::MaybeUninit;
-    use marbhttp_header_secure::FramingState;
+    use marbhttp_header_secure::{_swar::word_has_mask, trim_ows as trim_ows_slice, FramingState, HeadMeta};
     pub const MAX_TOTAL: usize = 1_048_576;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))] pub(crate) static TCHAR_A: [u8; 16] = [58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 28];
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] pub(crate) static TCHAR_A_NO_US: [u8; 16] = [58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 20];
@@ -20,7 +20,7 @@ def_items! {
         type Item;
         unsafe fn write_at(dst: *mut Self::Item, buf: &'b [u8], ns: usize, ne: usize, vs: usize, ve: usize);
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        unsafe fn finish_fused(buf: &'b [u8], ver: u8, headers: &mut [MaybeUninit<Self::Item>], cnt: usize, us: bool, crlf: bool, a: &mut FramingState);
+        unsafe fn finish_fused(buf: &'b [u8], ver: u8, headers: &mut [MaybeUninit<Self::Item>], cnt: usize, us_idx: usize, crlf: bool, a: &mut FramingState);
     }
     pub(crate) struct SpanOut;
     impl<'b> HeaderOut<'b> for SpanOut {
@@ -36,10 +36,11 @@ def_items! {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         #[inline(always)]
-        unsafe fn finish_fused(buf: &'b [u8], ver: u8, headers: &mut [MaybeUninit<Header>], cnt: usize, us: bool, crlf: bool, a: &mut FramingState) {
+        unsafe fn finish_fused(buf: &'b [u8], ver: u8, headers: &mut [MaybeUninit<Header>], cnt: usize, us_idx: usize, crlf: bool, a: &mut FramingState) {
             // SAFETY: caller guarantees `cnt <= headers.len()` elements were initialized.
             let init = unsafe { core::slice::from_raw_parts(headers.as_ptr().cast(), cnt) };
-            if !us { a.headers_no_underscores(buf, init, ver); } else { decode_hdr_us(buf, ver, init, crlf, a); }
+            if us_idx > 0 { a.headers_no_underscores(buf, &init[..us_idx], ver); }
+            if us_idx < cnt { decode_hdr_us(buf, ver, &init[us_idx..cnt], crlf, a); }
         }
     }
     pub(crate) struct CompatOut;
@@ -58,24 +59,27 @@ def_items! {
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         #[inline(always)]
-        unsafe fn finish_fused(_: &'b [u8], _: u8, _: &mut [MaybeUninit<Self::Item>], _: usize, _: bool, _: bool, _: &mut FramingState) {}
+        unsafe fn finish_fused(_: &'b [u8], _: u8, _: &mut [MaybeUninit<Self::Item>], _: usize, _: usize, _: bool, _: &mut FramingState) {}
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] #[cold] #[inline(never)]
-    pub(crate) unsafe fn fused_underscore_tail<'b, O: HeaderOut<'b>>(buf: &'b [u8], nstart: usize, hcur: *mut O::Item, hend: *mut O::Item, all_crlf: bool) -> Result<(usize, *mut O::Item, bool, bool), Error> {
+    pub(crate) unsafe fn fused_underscore_tail<'b, O: HeaderOut<'b>>(buf: &'b [u8], nstart: usize, hcur: *mut O::Item, hend: *mut O::Item, all_crlf: bool) -> Result<(usize, *mut O::Item, bool), Error> {
         // SAFETY: `hcur..hend` is a valid subslice of caller's uninitialized header output slice.
         let rem = unsafe { core::slice::from_raw_parts_mut(hcur.cast::<MaybeUninit<O::Item>>(), hend.offset_from(hcur) as usize) };
         // SAFETY: `SwarHeaderScanner` only reads within `buf` bounds and writes within `rem`.
         let (end, c, crlf) = unsafe { parse_headers_into_with::<false, SwarHeaderScanner, O>(buf, nstart, 0, rem, None) }?;
         // SAFETY: `c <= rem.len()` so `hcur.add(c) <= hend`.
-        Ok((end, unsafe { hcur.add(c) }, all_crlf & crlf, true))
+        Ok((end, unsafe { hcur.add(c) }, all_crlf & crlf))
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     macro_rules! simd_block_scanner {
         (@name_mask avx512, $sc:ident, $dat:expr) => { _mm512_cmpeq_epi8_mask(_mm512_and_si512(_mm512_shuffle_epi8($sc.4, $dat), _mm512_shuffle_epi8($sc.5, _mm512_and_si512(_mm512_srli_epi16::<4>($dat), $sc.2))), $sc.3) };
         (@val_mask avx512, $sc:ident, $dat:expr) => { _mm512_cmplt_epu8_mask($dat, $sc.0) | _mm512_cmpeq_epu8_mask($dat, $sc.1) };
+        (@name_mask avx2_64, $sc:ident, $dat:expr) => { (simd_block_scanner!(@name_mask avx2, $sc, $dat.0) as u64) | ((simd_block_scanner!(@name_mask avx2, $sc, $dat.1) as u64) << 32) };
         (@name_mask avx2, $sc:ident, $dat:expr) => { _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8($sc.4, $dat), _mm256_shuffle_epi8($sc.5, _mm256_and_si256(_mm256_srli_epi16::<4>($dat), $sc.2))), $sc.3)) as u32 };
-        (@val_mask avx2, $sc:ident, $dat:expr) => { _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(_mm256_min_epu8($dat, $sc.0), $dat), _mm256_cmpeq_epi8($dat, $sc.1))) as u32 };
+        (@val_vec avx2, $sc:ident, $dat:expr) => { _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_min_epu8($dat, $sc.0), $dat), _mm256_cmpeq_epi8($dat, $sc.1)) };
+        (@val_mask avx2_64, $sc:ident, $dat:expr) => { (simd_block_scanner!(@val_mask avx2, $sc, $dat.0) as u64) | ((simd_block_scanner!(@val_mask avx2, $sc, $dat.1) as u64) << 32) };
+        (@val_mask avx2, $sc:ident, $dat:expr) => { _mm256_movemask_epi8(simd_block_scanner!(@val_vec avx2, $sc, $dat)) as u32 };
         (@name_mask sse42, $sc:ident, $dat:expr) => { _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8($sc.4, $dat), _mm_shuffle_epi8($sc.5, _mm_and_si128(_mm_srli_epi16::<4>($dat), $sc.2))), $sc.3)) as u16 };
         (@val_mask sse42, $sc:ident, $dat:expr) => { _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8($dat, $sc.0), $dat), _mm_cmpeq_epi8($dat, $sc.1))) as u16 };
         (@init avx512, $sc:ident, $ta:expr, $be:ident, $bn:ident, $bv:ident, $ms:ident) => {
@@ -85,7 +89,7 @@ def_items! {
         };
         (@init avx2_64, $sc:ident, $ta:expr, $be:ident, $bn:ident, $bv:ident, $ms:ident) => {
             // SAFETY: `$ta` and `TCHAR_B` point to static 16-byte lookup tables.
-            let mut $sc = { let z = _mm256_setzero_si256(); (_mm256_set1_epi8(0x1f), _mm256_set1_epi8(127), _mm256_set1_epi8(15), z, unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128($ta as *const __m128i)) }, unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_B.as_ptr() as *const __m128i)) }, z, z) };
+            let mut $sc = { let z = _mm256_setzero_si256(); (_mm256_set1_epi8(0x1f), _mm256_set1_epi8(127), _mm256_set1_epi8(15), z, unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128($ta as *const __m128i)) }, unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(TCHAR_B.as_ptr() as *const __m128i)) }, (z, z)) };
             let (mut $be, mut $bn, mut $bv, mut $ms): (usize, u64, u64, u8) = (0, 0, 0, 4);
         };
         (@init avx2, $sc:ident, $ta:expr, $be:ident, $bn:ident, $bv:ident, $ms:ident) => {
@@ -100,12 +104,12 @@ def_items! {
         };
         // SAFETY: caller ensures `$bp + width <= total`.
         (@load avx512, $ptr:expr, $bp:expr) => { unsafe { _mm512_loadu_si512(($ptr).add($bp) as *const __m512i) } };
+        // SAFETY: caller ensures `$bp + 64 <= total`.
+        (@load avx2_64, $ptr:expr, $bp:expr) => { (unsafe { _mm256_loadu_si256(($ptr).add($bp) as *const __m256i) }, unsafe { _mm256_loadu_si256(($ptr).add($bp + 32) as *const __m256i) }) };
         // SAFETY: caller ensures `$bp + width <= total`.
         (@load avx2, $ptr:expr, $bp:expr) => { unsafe { _mm256_loadu_si256(($ptr).add($bp) as *const __m256i) } };
         // SAFETY: caller ensures `$bp + width <= total`.
         (@load sse42, $ptr:expr, $bp:expr) => { unsafe { _mm_loadu_si128(($ptr).add($bp) as *const __m128i) } };
-        (@load_blk avx2_64, $sc:ident, $ptr:expr, $bp:expr) => { $sc.6 = simd_block_scanner!(@load avx2, $ptr, $bp); $sc.7 = simd_block_scanner!(@load avx2, $ptr, $bp + 32); };
-        (@load_blk $isa:ident, $sc:ident, $ptr:expr, $bp:expr) => { $sc.6 = simd_block_scanner!(@load $isa, $ptr, $bp); };
         (@set_tchar_a avx512, $sc:ident) => {
             // SAFETY: `TCHAR_A` is a 16-byte static table.
             $sc.4 = unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(TCHAR_A.as_ptr() as *const __m128i)) };
@@ -122,14 +126,29 @@ def_items! {
             // SAFETY: `TCHAR_A` is a 16-byte static table.
             $sc.4 = unsafe { _mm_loadu_si128(TCHAR_A.as_ptr() as *const __m128i) };
         };
-        (@blk_name avx2_64, $sc:ident) => { (simd_block_scanner!(@name_mask avx2, $sc, $sc.6) as u64) | ((simd_block_scanner!(@name_mask avx2, $sc, $sc.7) as u64) << 32) };
-        (@blk_name $isa:ident, $sc:ident) => { simd_block_scanner!(@name_mask $isa, $sc, $sc.6) };
-        (@blk_val avx2_64, $sc:ident) => { (simd_block_scanner!(@val_mask avx2, $sc, $sc.6) as u64) | ((simd_block_scanner!(@val_mask avx2, $sc, $sc.7) as u64) << 32) };
-        (@blk_val $isa:ident, $sc:ident) => { simd_block_scanner!(@val_mask $isa, $sc, $sc.6) };
+        (@val_refill avx2_64, $w:literal, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $on_eof:expr) => {
+            loop {
+                let full = $total - $sp >= 64; let bp = if full { $sp } else { $total - 64 };
+                let d = simd_block_scanner!(@load avx2_64, $ptr, bp);
+                let v0 = simd_block_scanner!(@val_vec avx2, $sc, d.0);
+                let v1 = simd_block_scanner!(@val_vec avx2, $sc, d.1);
+                let v01 = _mm256_or_si256(v0, v1);
+                if full && _mm256_testz_si256(v01, v01) != 0 { $sp += 64; if $sp >= $total { $on_eof; } continue; }
+                $sc.6 = d; $be = bp + 64; $bv = (_mm256_movemask_epi8(v0) as u32 as u64) | ((_mm256_movemask_epi8(v1) as u32 as u64) << 32); $ms = ($ms & 4) | 2; break;
+            }
+        };
+        (@val_refill $isa:ident, $w:literal, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $on_eof:expr) => {
+            loop {
+                let full = $total - $sp >= $w; let bp = if full { $sp } else { $total - $w };
+                $sc.6 = simd_block_scanner!(@load $isa, $ptr, bp); let m = simd_block_scanner!(@val_mask $isa, $sc, $sc.6);
+                if full && m == 0 { $sp += $w; if $sp >= $total { $on_eof; } continue; }
+                $be = bp + $w; $bv = m; $ms = ($ms & 4) | 2; break;
+            }
+        };
         (@scan_name $isa:ident, $w:literal, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $ms:ident, $on_eof:expr) => {
             loop {
-                if !($sp < $be) { let bp = if $total - $sp >= $w { $sp } else { $total - $w }; $be = bp + $w; simd_block_scanner!(@load_blk $isa, $sc, $ptr, bp); $bn = simd_block_scanner!(@blk_name $isa, $sc); $ms = ($ms & 4) | 1; }
-                else if ($ms & 1) == 0 { $bn = simd_block_scanner!(@blk_name $isa, $sc); $ms |= 1; }
+                if !($sp < $be) { let bp = if $total - $sp >= $w { $sp } else { $total - $w }; $be = bp + $w; $sc.6 = simd_block_scanner!(@load $isa, $ptr, bp); $bn = simd_block_scanner!(@name_mask $isa, $sc, $sc.6); $ms = ($ms & 4) | 1; }
+                else if ($ms & 1) == 0 { $bn = simd_block_scanner!(@name_mask $isa, $sc, $sc.6); $ms |= 1; }
                 let comb = $bn >> ($w - ($be - $sp));
                 if comb == 0 { if $be >= $total { $on_eof; } $sp = $be; continue; }
                 break $sp + comb.trailing_zeros() as usize;
@@ -138,13 +157,8 @@ def_items! {
         (@scan_value $isa:ident, $w:literal, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $on_eof:expr, |$cr_at:ident| $on_cr_eof:expr) => {
             loop {
                 if !($sp < $be) {
-                    loop {
-                        let full = $total - $sp >= $w; let bp = if full { $sp } else { $total - $w };
-                        simd_block_scanner!(@load_blk $isa, $sc, $ptr, bp); let m = simd_block_scanner!(@blk_val $isa, $sc);
-                        if full && m == 0 { $sp += $w; if $sp >= $total { $on_eof; } continue; }
-                        $be = bp + $w; $bv = m; $ms = ($ms & 4) | 2; break;
-                    }
-                } else if ($ms & 2) == 0 { $bv = simd_block_scanner!(@blk_val $isa, $sc); $ms |= 2; }
+                    simd_block_scanner!(@val_refill $isa, $w, $sc, $ptr, $total, $sp, $be, $bv, $ms, $on_eof);
+                } else if ($ms & 2) == 0 { $bv = simd_block_scanner!(@val_mask $isa, $sc, $sc.6); $ms |= 2; }
                 let comb = $bv >> ($w - ($be - $sp));
                 if comb == 0 { if $be >= $total { $on_eof; } $sp = $be; continue; }
                 let at = $sp + comb.trailing_zeros() as usize;
@@ -162,40 +176,62 @@ def_items! {
         };
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[inline(always)] unsafe fn finish_packed<'b, const FUSED: bool, O: HeaderOut<'b>>(res: Result<(usize, usize, bool, usize), Error>, buf: &'b [u8], ver: u8, headers: &mut [MaybeUninit<O::Item>], accum: Option<&mut FramingState>) -> Result<(usize, usize), Error> {
+        let (end, cnt, crlf, us_idx) = res?;
+        if FUSED {
+            if let Some(a) = accum {
+                a.record_crlf(crlf);
+                // SAFETY: `cnt <= headers.len()` elements were initialized by the preceding SIMD scan.
+                unsafe { O::finish_fused(buf, ver, headers, cnt, us_idx, crlf, a); }
+            }
+        }
+        Ok((end, cnt))
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     macro_rules! packed_headers_body {
         ($isa:ident, $w:tt, $fused:expr, $O:ty, $buf:expr, $pos:expr, $headers:expr) => {{
             let (buf, mut pos, headers) = ($buf, $pos, &mut *$headers);
             let (total, ptr, tchar_a_ptr) = (buf.len(), buf.as_ptr(), if $fused { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() });
             simd_block_scanner!(@init $isa, sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state);
-            let res: Result<(usize, usize, bool, bool), Error> = (|| 'tier: {
-                let hptr = headers.as_mut_ptr().cast::<<$O as HeaderOut<'_>>::Item>();
-                // SAFETY: `headers.len()` is the exact length of the slice starting at `hptr`.
-                let (mut hcur, hend) = (hptr, unsafe { hptr.add(headers.len()) });
+            let hptr = headers.as_mut_ptr().cast::<<$O as HeaderOut<'_>>::Item>();
+            // SAFETY: `headers.len()` is the exact length of the slice starting at `hptr`.
+            let (mut hcur, hend) = (hptr, unsafe { hptr.add(headers.len()) });
+            let (end, cnt, crlf, us_idx) = 'done: {
                 loop {
                     if pos >= total { return Err(Error::Incomplete); }
                     // SAFETY: `pos < total`.
                     let b0 = unsafe { *buf.get_unchecked(pos) };
                     if b0 < 32 {
-                        if b0 == b'\r' { if pos + 1 >= total { return Err(Error::Incomplete); }
+                        if b0 == b'\r' {
+                            if pos + 1 >= total { return Err(Error::Incomplete); }
                             // SAFETY: `pos + 1 < total`.
-                            if unsafe { *buf.get_unchecked(pos + 1) } != b'\n' { return Err(Error::Invalid); } pos += 2; break; }
-                        if b0 == b'\n' { pos += 1; break; }
+                            if unsafe { *buf.get_unchecked(pos + 1) } != b'\n' { return Err(Error::Invalid); }
+                            pos += 2; break;
+                        }
+                        if b0 == b'\n' { if $fused { mask_state &= !4; } pos += 1; break; }
                         return Err(Error::Invalid);
                     }
                     if hcur >= hend { return Err(if b0 == b' ' { Error::Invalid } else { Error::TooManyHeaders }); }
-                    let (nstart, mut sp) = (pos, pos);
+                    let mut sp = pos;
                     let colon_pos = simd_block_scanner!(@scan_name $isa, $w, sc, ptr, total, sp, block_end, bad_name_mask, mask_state, return Err(Error::Incomplete));
                     // SAFETY: `colon_pos < total`.
                     let b = unsafe { *buf.get_unchecked(colon_pos) };
                     if b != b':' {
-                        // SAFETY: `hcur..hend` is within `headers`.
-                        if $fused && b == b'_' { break 'tier unsafe { fused_underscore_tail::<$O>(buf, nstart, hcur, hend, (mask_state & 4) != 0) }.map(|(p, hc, ac, us)| (p, unsafe { hc.offset_from(hptr) as usize }, ac, us)); }
+                        if $fused && b == b'_' {
+                            // SAFETY: `hcur` and `hptr` derive from `headers`.
+                            let us_idx = unsafe { hcur.offset_from(hptr) as usize };
+                            // SAFETY: `hcur..hend` is within `headers`.
+                            let (p, hc, ac) = unsafe { fused_underscore_tail::<$O>(buf, pos, hcur, hend, (mask_state & 4) != 0) }?;
+                            // SAFETY: `hc >= hptr` and both derive from `headers`.
+                            break 'done (p, unsafe { hc.offset_from(hptr) as usize }, ac, us_idx);
+                        }
                         return Err(Error::Invalid);
                     }
-                    if colon_pos == nstart { return Err(Error::Invalid); }
+                    if colon_pos == pos { return Err(Error::Invalid); }
                     if colon_pos + 1 >= total { return Err(Error::Incomplete); }
                     let mut sp = colon_pos + 1;
                     let (eol_pos, is_cr, next_pos) = simd_block_scanner!(@scan_value $isa, $w, sc, ptr, total, sp, block_end, bad_val_mask, mask_state, return Err(Error::Incomplete), |_at| return Err(Error::Incomplete));
+                    if $fused { mask_state &= !((!is_cr as u8) << 2); }
                     let mut vstart = colon_pos + 1;
                     // SAFETY: `vstart <= eol_pos < total`.
                     vstart += (unsafe { *buf.get_unchecked(vstart) } == b' ') as usize;
@@ -204,23 +240,23 @@ def_items! {
                     let mut vend = eol_pos;
                     // SAFETY: `vend > vstart` implies `vend - 1 < total`.
                     while vend > vstart && unsafe { *buf.get_unchecked(vend - 1) } <= 32 { vend -= 1; }
+                    // SAFETY: `hcur < hend`, `pos..colon_pos` are valid ASCII tchars, and `vstart..vend` are in bounds.
+                    unsafe { <$O>::write_at(hcur, buf, pos, colon_pos, vstart, vend); }
                     pos = next_pos;
-                    // SAFETY: `hcur < hend`, `nstart..colon_pos` are valid ASCII tchars, and `vstart..vend` are in bounds.
-                    unsafe { <$O>::write_at(hcur, buf, nstart, colon_pos, vstart, vend); }
-                    if $fused { mask_state &= !((!is_cr as u8) << 2); }
                     // SAFETY: `hcur < hend`, so `hcur.add(1) <= hend`.
                     hcur = unsafe { hcur.add(1) };
                 }
                 // SAFETY: `hcur >= hptr` and both derive from `headers`.
-                Ok((pos, unsafe { hcur.offset_from(hptr) as usize }, (mask_state & 4) != 0, false))
-            })();
-            encode_hdr_res(res)
+                let cnt = unsafe { hcur.offset_from(hptr) as usize };
+                (pos, cnt, (mask_state & 4) != 0, cnt)
+            };
+            Ok((end, cnt, crlf, us_idx))
         }};
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     macro_rules! define_packed_headers_into {
         ($(#[$attr:meta])* $vis:vis fn $name:ident, $isa:ident, $w:tt) => {
-            $(#[$attr])* $vis unsafe fn $name<'b, const FUSED: bool, O: HeaderOut<'b>>(buf: &'b [u8], pos: usize, headers: &mut [MaybeUninit<O::Item>]) -> u64 {
+            $(#[$attr])* $vis unsafe fn $name<'b, const FUSED: bool, O: HeaderOut<'b>>(buf: &'b [u8], pos: usize, headers: &mut [MaybeUninit<O::Item>]) -> Result<(usize, usize, bool, usize), Error> {
                 packed_headers_body!($isa, $w, FUSED, O, buf, pos, headers)
             }
         };
@@ -230,7 +266,7 @@ def_items! {
         ($(#[$attr:meta])* $vis:vis fn $name:ident, $isa:ident, $w:tt) => {
             $(#[$attr])* $vis unsafe fn $name<const FUSED: bool>(buf: &[u8], mut pos: usize, headers: &mut [Header], cur: &mut ParseCursor, mut cnt: usize) -> Result<(usize, usize), Error> {
                 let (total, ptr, hcap) = (buf.len(), buf.as_ptr(), headers.len());
-                ensure!(cnt <= hcap && pos <= total && !(pos == 0 && cnt > 0) && cur.phase <= 2 && cur.flags <= 3, Error::Invalid);
+                ensure!(cnt <= hcap && pos <= total && !(pos == 0 && cnt > 0) && cur.phase <= 2 && cur.flags <= 7, Error::Invalid);
                 let mut flags = cur.flags;
                 macro_rules! inc { ($o:expr, $p:expr, $s:expr, $a:expr) => {{ *cur = ParseCursor { offset: $o as u32, count: cnt as u32, phase: $p, scan: $s as u32, aux: $a as u32, flags }; return Err(Error::Incomplete); }}; }
                 let (mut hp, mut hs, mut ha) = (0u8, 0usize, 0usize);
@@ -251,7 +287,7 @@ def_items! {
                             if unsafe { *buf.get_unchecked(pos + 1) } != b'\n' { return Err(Error::Invalid); }
                             pos += 2; break;
                         }
-                        if b0 == b'\n' { pos += 1; break; }
+                        if b0 == b'\n' { if FUSED { flags |= crate::span::CUR_NON_CRLF; } pos += 1; break; }
                         return Err(Error::Invalid);
                     }
                     if cnt >= hcap { return Err(if b0 == b' ' { Error::Invalid } else { Error::TooManyHeaders }); }
@@ -294,23 +330,24 @@ def_items! {
     macro_rules! define_tier_pair {
         (cfg: $cfg:meta, tf: $tf:meta, req: ($req_e:ident, $req_f:ident, $req_a:ident, |$rbuf:ident| $rline:expr), resp: ($resp_e:ident, $resp_f:ident, $resp_a:ident),
          $(check: |$ctot:ident, $cout:ident, $reset_fn:ident| $chk:block,)? headers: |$hbuf:ident, $htot:ident, $hpos:ident, $hver:ident, $hhdrs:ident, $hacc:ident| $hexpr:expr) => {
-            define_tier_pair!(@one $cfg, $tf, RequestHead, reset_request_head, $req_e, $req_f, $req_a, (m, p, ver, pos), |o| { (o.method, o.path, o.version) = (m, p, ver); }, ver, pos, |$rbuf| $rline, $(chk: |$ctot, $cout, $reset_fn| $chk,)? |$hbuf, $htot, $hpos, $hver, $hhdrs, $hacc| $hexpr);
-            define_tier_pair!(@one $cfg, $tf, ResponseHead, reset_response_head, $resp_e, $resp_f, $resp_a, (ver, code, r, pos), |o| { (o.version, o.code, o.reason) = (ver, code, r); }, ver, pos, |buf| crate::span::parse_response_line(buf, 0), $(chk: |$ctot, $cout, $reset_fn| $chk,)? |$hbuf, $htot, $hpos, $hver, $hhdrs, $hacc| $hexpr);
+            define_tier_pair!(@one $cfg, $tf, RequestHead, reset_request_head, $req_e, $req_f, $req_a, (m, p, ver, pos, meta), |o| { (o.method, o.path, o.version) = (m, p, ver); }, ver, pos, meta, |$rbuf| $rline, $(chk: |$ctot, $cout, $reset_fn| $chk,)? |$hbuf, $htot, $hpos, $hver, $hhdrs, $hacc| $hexpr);
+            define_tier_pair!(@one $cfg, $tf, ResponseHead, reset_response_head, $resp_e, $resp_f, $resp_a, (ver, code, r, pos, meta), |o| { (o.version, o.code, o.reason) = (ver, code, r); }, ver, pos, meta, |buf| crate::span::parse_response_line_meta(buf, 0), $(chk: |$ctot, $cout, $reset_fn| $chk,)? |$hbuf, $htot, $hpos, $hver, $hhdrs, $hacc| $hexpr);
         };
         (@chk $tot:ident, $out:ident, $reset:ident, ) => { debug_assert!($tot <= MAX_TOTAL); };
         (@chk $tot:ident, $out:ident, $reset:ident, |$ctot:ident, $cout:ident, $rfn:ident| $chk:block) => { let ($ctot, $cout, $rfn) = ($tot, &mut *$out, crate::span::$reset); $chk };
-        (@one $cfg:meta, $tf:meta, $Head:ty, $reset:ident, $entry:ident, $fused:ident, $accum:ident, $lpat:pat, |$ob:ident| $assign:block, $vid:ident, $pid:ident,
+        (@one $cfg:meta, $tf:meta, $Head:ty, $reset:ident, $entry:ident, $fused:ident, $accum:ident, $lpat:pat, |$ob:ident| $assign:block, $vid:ident, $pid:ident, $mid:ident,
          |$lbuf:ident| $lexpr:expr, $(chk: |$ctot:ident, $cout:ident, $rfn:ident| $chk:block,)? |$hbuf:ident, $htot:ident, $hpos:ident, $hver:ident, $hhdrs:ident, $hacc:ident| $hexpr:expr) => {
             // SAFETY: caller guarantees the target feature is supported on the current CPU.
-            #[$cfg] #[$tf] #[inline] pub(crate) unsafe fn $entry<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut $Head, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> { unsafe { $accum::<false, O>(buf, out, headers, None) } }
+            #[$cfg] #[$tf] #[inline] pub(crate) unsafe fn $entry<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut $Head, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> { unsafe { $accum::<false, O>(buf, out, headers, None) }.map(|(e, _)| e) }
             // SAFETY: caller guarantees the target feature is supported on the current CPU.
-            #[$cfg] #[$tf] #[inline] pub(crate) unsafe fn $fused(buf: &[u8], out: &mut $Head, headers: &mut [MaybeUninit<Header>], accum: &mut FramingState) -> Result<usize, Error> { unsafe { $accum::<true, SpanOut>(buf, out, headers, Some(accum)) } }
-            #[$cfg] #[$tf] #[inline] unsafe fn $accum<'b, const FUSED: bool, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut $Head, headers: &mut [MaybeUninit<O::Item>], accum: Option<&mut FramingState>) -> Result<usize, Error> {
+            #[$cfg] #[$tf] #[inline] pub(crate) unsafe fn $fused(buf: &[u8], out: &mut $Head, headers: &mut [MaybeUninit<Header>], accum: &mut FramingState) -> Result<(usize, HeadMeta), Error> { unsafe { $accum::<true, SpanOut>(buf, out, headers, Some(accum)) } }
+            #[$cfg] #[$tf] #[inline] unsafe fn $accum<'b, const FUSED: bool, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut $Head, headers: &mut [MaybeUninit<O::Item>], mut accum: Option<&mut FramingState>) -> Result<(usize, HeadMeta), Error> {
                 let tot = buf.len(); define_tier_pair!(@chk tot, out, $reset, $(|$ctot, $cout, $rfn| $chk)?);
                 let $lbuf = buf; let $lpat = match $lexpr { Ok(v) => v, Err(e) => { crate::span::$reset(out); return Err(e); } };
                 { let $ob = &mut *out; $assign }
+                if FUSED { if let Some(a) = accum.as_deref_mut() { a.record_crlf($mid.strict_crlf); } }
                 let ($hbuf, $htot, $hpos, $hver, $hhdrs, $hacc) = (buf, tot, $pid, $vid, headers, accum);
-                match $hexpr { Ok((end, count)) => { out.count = count; Ok(end) } Err(e) => { crate::span::$reset(out); Err(e) } }
+                match $hexpr { Ok((end, count)) => { out.count = count; Ok((end, $mid)) } Err(e) => { crate::span::$reset(out); Err(e) } }
             }
         };
     }
@@ -342,39 +379,19 @@ def_items! {
         };
     }
     pub(crate) use dispatch_simd;
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] #[inline(always)]
-    pub(crate) fn encode_hdr_res(res: Result<(usize, usize, bool, bool), Error>) -> u64 {
-        match res {
-            Ok((end, cnt, crlf, us)) => (end as u32 as u64) | (((cnt as u64) & 0x1fff_ffff) << 32) | ((us as u64) << 61) | ((crlf as u64) << 62),
-            Err(Error::Incomplete) => u64::MAX, Err(Error::Invalid) => u64::MAX - 1, Err(Error::TooManyHeaders) => u64::MAX - 2,
-        }
-    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] #[cold] #[inline(never)]
     fn decode_hdr_us(buf: &[u8], v: u8, hdrs: &[Header], crlf: bool, a: &mut FramingState) { for &h in hdrs { a.header(buf, h.name, h.value, v, crlf); } }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] #[inline(always)]
-    pub(crate) unsafe fn decode_hdr_res<'b, const FUSED: bool, O: HeaderOut<'b>>(r: u64, buf: &'b [u8], ver: u8, headers: &mut [MaybeUninit<O::Item>], accum: Option<&mut FramingState>) -> Result<(usize, usize), Error> {
-        if r >= u64::MAX - 2 { return Err(if r == u64::MAX { Error::Incomplete } else if r == u64::MAX - 1 { Error::Invalid } else { Error::TooManyHeaders }); }
-        let (end, cnt) = ((r as u32) as usize, ((r >> 32) & 0x1fff_ffff) as usize);
-        if FUSED {
-            if let Some(a) = accum {
-                let (us, crlf) = (((r >> 61) & 1) != 0, (r >> 62) != 0); a.record_crlf(crlf);
-                // SAFETY: `cnt <= headers.len()` elements were initialized by the preceding SIMD scan.
-                unsafe { O::finish_fused(buf, ver, headers, cnt, us, crlf, a); }
-            }
-        }
-        Ok((end, cnt))
-    }
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, not(any(target_feature = "sse4.2", target_feature = "avx2")))))] pub(crate) const FEAT_SSE42: u8 = 1;
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, not(target_feature = "avx2"))))] pub(crate) const FEAT_AVX2: u8 = 2;
-    #[cfg(all(target_arch = "x86_64", any(test, not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2")))))] pub(crate) const FEAT_AVX512: u8 = 4;
-    #[cfg(any(all(target_arch = "x86_64", any(test, not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2")))), all(target_arch = "x86", any(test, not(target_feature = "avx2")))))]
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(any(target_feature = "sse4.2", target_feature = "avx2"))))] pub(crate) const FEAT_SSE42: u8 = 1;
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(target_feature = "avx2")))] pub(crate) const FEAT_AVX2: u8 = 2;
+    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))))] pub(crate) const FEAT_AVX512: u8 = 4;
+    #[cfg(any(all(target_arch = "x86_64", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))), all(target_arch = "x86", not(target_feature = "avx2"))))]
     #[inline(always)] pub(crate) fn feature_bits() -> u8 {
         use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
         static CACHED: AtomicU8 = AtomicU8::new(0);
         let v = CACHED.load(Relaxed); if v != 0 { return v - 1; }
         let b = compute_feature_bits(); CACHED.store(b + 1, Relaxed); b
     }
-    #[cfg(any(all(target_arch = "x86_64", any(test, not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2")))), all(target_arch = "x86", any(test, not(target_feature = "avx2")))))]
+    #[cfg(any(all(target_arch = "x86_64", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))), all(target_arch = "x86", not(target_feature = "avx2"))))]
     #[cold] #[inline(never)] fn compute_feature_bits() -> u8 {
         #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
         { let mut b = (std::is_x86_feature_detected!("sse4.2") as u8) | ((std::is_x86_feature_detected!("avx2") as u8) * 2); #[cfg(target_arch = "x86_64")] if std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512f") { b |= 4; } b }
@@ -387,30 +404,20 @@ def_items! {
         }
         #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"), all(target_arch = "x86_64", not(feature = "std")))))] { 0 }
     }
-    #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))] pub(crate) fn has_sse42() -> bool { cfg!(target_feature = "sse4.2") || (feature_bits() & FEAT_SSE42 != 0) }
-    #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))] pub(crate) fn has_avx2() -> bool { cfg!(target_feature = "avx2") || (feature_bits() & FEAT_AVX2 != 0) }
-    #[cfg(all(test, target_arch = "x86_64"))] pub(crate) fn has_avx512() -> bool { cfg!(all(target_feature = "avx512f", target_feature = "avx512bw")) || (feature_bits() & FEAT_AVX512 != 0) }
     macro_rules! define_dispatch {
-        (@guard $buf:ident, $scalar:expr, ($($arg:ident),*), ) => {};
-        (@guard $buf:ident, $scalar:expr, ($($arg:ident),*), $min:expr) => {
-            // SAFETY: scalar fallback requires no target features.
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] if $buf.len() < $min { return unsafe { ($scalar)($buf $(, $arg)*) }; }
-        };
         // SAFETY: caller verified AVX-512 (and AVX2 for small) support via cfg or runtime CPUID.
         (@avx512 $buf:ident, $sm:expr, $bg:expr, ($($arg:ident),*)) => { if (32..64).contains(&$buf.len()) { unsafe { ($sm)($buf $(, $arg)*) } } else { unsafe { ($bg)($buf $(, $arg)*) } } };
-        // SAFETY: caller verified AVX2 support via cfg or runtime CPUID.
-        (@avx2 $buf:ident, $sm:expr, $bg:expr, ($($arg:ident),*)) => { if $buf.len() < 80 { unsafe { ($sm)($buf $(, $arg)*) } } else { unsafe { ($bg)($buf $(, $arg)*) } } };
-        (fn $name:ident $(<$($lt:lifetime,)? $($g:ident : $gb:path),*>)? (buf: &$($blt:lifetime)? [u8] $(, $arg:ident : $ty:ty)*) -> $ret:ty { $(@min $min:expr,)? $a512s:expr, $a512:expr, $a2s:expr, $a2:expr, $s42:expr, $neon:expr, $sc:expr $(,)? }) => {
+        (@avx2 $buf:ident, $sm:expr, $bg:expr, ($($arg:ident),*)) => { if (32..64).contains(&$buf.len()) { unsafe { ($sm)($buf $(, $arg)*) } } else { unsafe { ($bg)($buf $(, $arg)*) } } };
+        (fn $name:ident $(<$($lt:lifetime,)? $($g:ident : $gb:path),*>)? (buf: &$($blt:lifetime)? [u8] $(, $arg:ident : $ty:ty)*) -> $ret:ty { $a512s:expr, $a512:expr, $a2s:expr, $a2:expr, $s42:expr, $neon:expr, $sc:expr $(,)? }) => {
             #[inline(always)] pub(crate) unsafe fn $name $(<$($lt,)? $($g : $gb),*>)? (buf: &$($blt)? [u8] $(, $arg: $ty)*) -> $ret {
-                define_dispatch!(@guard buf, $sc, ($($arg),*), $($min)?);
                 // SAFETY: each branch invokes only target-feature routines verified by cfg or `feature_bits()`.
                 simd_cfg_dispatch! {
                     x86_64_avx512: define_dispatch!(@avx512 buf, $a512s, $a512, ($($arg),*)),
                     x86_64_avx2: if feature_bits() & FEAT_AVX512 != 0 { define_dispatch!(@avx512 buf, $a512s, $a512, ($($arg),*)) } else { define_dispatch!(@avx2 buf, $a2s, $a2, ($($arg),*)) },
                     x86_64_sse42: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { define_dispatch!(@avx512 buf, $a512s, $a512, ($($arg),*)) } else if f & FEAT_AVX2 != 0 { define_dispatch!(@avx2 buf, $a2s, $a2, ($($arg),*)) } else { unsafe { ($s42)(buf $(, $arg)*) } } },
                     x86_64_none: { let f = feature_bits(); if f & FEAT_AVX512 != 0 { define_dispatch!(@avx512 buf, $a512s, $a512, ($($arg),*)) } else if f & FEAT_AVX2 != 0 { define_dispatch!(@avx2 buf, $a2s, $a2, ($($arg),*)) } else if f & FEAT_SSE42 != 0 { unsafe { ($s42)(buf $(, $arg)*) } } else { unsafe { ($sc)(buf $(, $arg)*) } } },
-                    x86_avx2: unsafe { ($a2)(buf $(, $arg)*) }, x86_sse42: if feature_bits() & FEAT_AVX2 != 0 { unsafe { ($a2)(buf $(, $arg)*) } } else { unsafe { ($s42)(buf $(, $arg)*) } },
-                    x86_none: { let f = feature_bits(); if f & FEAT_AVX2 != 0 { unsafe { ($a2)(buf $(, $arg)*) } } else if f & FEAT_SSE42 != 0 { unsafe { ($s42)(buf $(, $arg)*) } } else { unsafe { ($sc)(buf $(, $arg)*) } } },
+                    x86_avx2: define_dispatch!(@avx2 buf, $a2s, $a2, ($($arg),*)), x86_sse42: if feature_bits() & FEAT_AVX2 != 0 { define_dispatch!(@avx2 buf, $a2s, $a2, ($($arg),*)) } else { unsafe { ($s42)(buf $(, $arg)*) } },
+                    x86_none: { let f = feature_bits(); if f & FEAT_AVX2 != 0 { define_dispatch!(@avx2 buf, $a2s, $a2, ($($arg),*)) } else if f & FEAT_SSE42 != 0 { unsafe { ($s42)(buf $(, $arg)*) } } else { unsafe { ($sc)(buf $(, $arg)*) } } },
                     aarch64: unsafe { ($neon)(buf $(, $arg)*) }, other: unsafe { ($sc)(buf $(, $arg)*) },
                 }
             }
@@ -426,22 +433,24 @@ def_items! {
         // SAFETY: delegates to `dispatch_parse_response_out` with `SpanOut`.
         unsafe { dispatch_parse_response_out::<SpanOut>(buf, out, headers) }
     }
-    define_dispatch! { fn dispatch_parse_fused(buf: &[u8], out: &mut RequestHead, headers: &mut [MaybeUninit<Header>], accum: &mut FramingState) -> Result<usize, Error> { parse_request_tight_small_fused, parse_request_tight_fused, parse_request_avx2_small_fused, parse_request_avx2_fused, parse_request_sse42_fused, parse_request_neon_fused, scalar_parse_request_fused } }
-    define_dispatch! { fn dispatch_parse_response_fused(buf: &[u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<Header>], accum: &mut FramingState) -> Result<usize, Error> { parse_response_tight_small_fused, parse_response_tight_fused, parse_response_avx2_small_fused, parse_response_avx2_fused, parse_response_sse42_fused, parse_response_neon_fused, scalar_parse_response_fused } }
-    macro_rules! def_hdr_raw {
-        ($(#[$c:meta])* $raw:ident, $tname:ident, $min:expr, |$b:ident, $h:ident| $body:expr) => {
-            $(#[$c])* #[inline(always)] unsafe fn $raw<'b, O: HeaderOut<'b>>($b: &'b [u8], $h: &mut [MaybeUninit<O::Item>]) -> Result<(usize, usize), Error> { $body }
-            #[cfg(test)] $(#[$c])* pub(crate) unsafe fn $tname(b: &[u8], out: &mut [Header]) -> Result<(usize, usize), Error> {
-                let h = crate::span::headers_as_uninit_mut(out);
-                // SAFETY: caller verified target feature; length guard ensures SIMD loads stay in bounds.
-                if b.len() >= $min { unsafe { $raw::<SpanOut>(b, h) } } else { unsafe { parse_headers_swar_raw::<SpanOut>(b, h) } }
-            }
-        };
+    define_dispatch! { fn dispatch_parse_fused(buf: &[u8], out: &mut RequestHead, headers: &mut [MaybeUninit<Header>], accum: &mut FramingState) -> Result<(usize, HeadMeta), Error> { parse_request_tight_small_fused, parse_request_tight_fused, parse_request_avx2_small_fused, parse_request_avx2_fused, parse_request_sse42_fused, parse_request_neon_fused, scalar_parse_request_fused } }
+    define_dispatch! { fn dispatch_parse_response_fused(buf: &[u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<Header>], accum: &mut FramingState) -> Result<(usize, HeadMeta), Error> { parse_response_tight_small_fused, parse_response_tight_fused, parse_response_avx2_small_fused, parse_response_avx2_fused, parse_response_sse42_fused, parse_response_neon_fused, scalar_parse_response_fused } }
+    #[cfg(all(target_arch = "x86_64", any(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
+    #[inline(always)] unsafe fn parse_headers_avx512_raw<'b, O: HeaderOut<'b>>(b: &'b [u8], h: &mut [MaybeUninit<O::Item>]) -> Result<(usize, usize), Error> {
+        // SAFETY: caller verified AVX-512 support and `b.len() >= 64`.
+        unsafe { avx512_parse_headers_into::<false, O>(b, 0, h) }.map(|(e, c, _, _)| (e, c))
     }
-    // SAFETY: each raw header wrapper is only called after CPU feature and minimum-length checks.
-    def_hdr_raw! { #[cfg(all(target_arch = "x86_64", any(test, all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))] parse_headers_avx512_raw, parse_headers_avx512, 64, |b, h| unsafe { decode_hdr_res::<false, O>(avx512_parse_headers_into::<false, O>(b, 0, h), b, 0, h, None) } }
-    def_hdr_raw! { #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))] parse_headers_avx2_raw, parse_headers_avx2, 32, |b, h| unsafe { decode_hdr_res::<false, O>(avx2_parse_headers_into::<O>(b, 0, h), b, 0, h, None) } }
-    def_hdr_raw! { #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] parse_headers_sse42_raw, parse_headers_sse42, 16, |b, h| unsafe { sse42_parse_headers_into::<false, O>(b, 0, 0, h, None) } }
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "avx2", not(target_feature = "sse4.2"))))]
+    #[inline(always)] unsafe fn parse_headers_avx2_raw<'b, O: HeaderOut<'b>>(b: &'b [u8], h: &mut [MaybeUninit<O::Item>]) -> Result<(usize, usize), Error> {
+        // SAFETY: caller verified AVX2 support and `b.len() >= 32`.
+        #[cfg(target_arch = "x86_64")] if b.len() >= 64 { return unsafe { avx2_parse_headers_into_64::<false, O>(b, 0, h) }.map(|(e, c, _, _)| (e, c)); }
+        unsafe { avx2_parse_headers_into_32::<false, O>(b, 0, h) }.map(|(e, c, _, _)| (e, c))
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[inline(always)] unsafe fn parse_headers_sse42_raw<'b, O: HeaderOut<'b>>(b: &'b [u8], h: &mut [MaybeUninit<O::Item>]) -> Result<(usize, usize), Error> {
+        // SAFETY: caller verified SSE4.2 support and `b.len() >= 16`.
+        unsafe { sse42_parse_headers_into::<false, O>(b, 0, h) }.map(|(e, c, _, _)| (e, c))
+    }
     #[cfg(target_arch = "aarch64")] #[inline(always)] pub(crate) unsafe fn parse_headers_neon<'b, O: HeaderOut<'b>>(b: &'b [u8], h: &mut [MaybeUninit<O::Item>]) -> Result<(usize, usize), Error> {
         // SAFETY: NEON is mandatory on aarch64; length guard keeps loads in bounds.
         if b.len() >= 64 { unsafe { neon_parse_headers_into::<false, O>(b, 0, 0, h, None) } } else { unsafe { parse_headers_swar_raw::<O>(b, h) } }
@@ -487,19 +496,20 @@ def_items! {
         Ok(Err(q))
     }
     // SAFETY: generated functions carry matching `#[target_feature]` and guard minimum buffer lengths before SIMD loads.
-    define_tier_pair! { cfg: cfg(target_arch = "x86_64"), tf: target_feature(enable = "avx512f", enable = "avx512bw"), req: (parse_request_tight, parse_request_tight_fused, parse_request_tight_accum, |b| unsafe { parse_request_line_masks(b) }), resp: (parse_response_tight, parse_response_tight_fused, parse_response_tight_accum), headers: |b, t, p, v, h, a| if t < 64 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { unsafe { decode_hdr_res::<FUSED, O>(avx512_parse_headers_into::<FUSED, O>(b, p, h), b, v, h, a) } } }
-    define_tier_pair! { cfg: cfg(target_arch = "x86_64"), tf: target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2"), req: (parse_request_tight_small, parse_request_tight_small_fused, parse_request_tight_small_accum, |b| unsafe { parse_request_line_masks(b) }), resp: (parse_response_tight_small, parse_response_tight_small_fused, parse_response_tight_small_accum), headers: |b, _t, p, v, h, a| unsafe { decode_hdr_res::<FUSED, O>(avx2_parse_headers_into_32::<FUSED, O>(b, p, h), b, v, h, a) } }
-    #[cfg(target_arch = "x86_64")] define_packed_headers_into!(#[target_feature(enable = "avx512f", enable = "avx512bw")] #[inline(never)] pub(crate) fn avx512_parse_headers_into, avx512, 64);
-    #[cfg(target_arch = "x86_64")] define_packed_headers_into!(#[target_feature(enable = "avx2")] #[inline(never)] fn avx2_parse_headers_into_64, avx2_64, 64);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] define_packed_headers_into!(#[target_feature(enable = "avx2")] #[inline(never)] fn avx2_parse_headers_into_32, avx2, 32);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] define_packed_headers_into!(#[target_feature(enable = "sse4.2")] #[inline] fn sse42_parse_headers_into_packed, sse42, 16);
-    #[cfg(all(target_arch = "x86_64", any(test, all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
+    define_tier_pair! { cfg: cfg(target_arch = "x86_64"), tf: target_feature(enable = "avx512f", enable = "avx512bw"), req: (parse_request_tight, parse_request_tight_fused, parse_request_tight_accum, |b| unsafe { parse_request_line_masks::<FUSED>(b) }), resp: (parse_response_tight, parse_response_tight_fused, parse_response_tight_accum), headers: |b, t, p, v, h, a| if t < 64 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { unsafe { finish_packed::<FUSED, O>(avx512_parse_headers_into::<FUSED, O>(b, p, h), b, v, h, a) } } }
+    define_tier_pair! { cfg: cfg(target_arch = "x86_64"), tf: target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx2"), req: (parse_request_tight_small, parse_request_tight_small_fused, parse_request_tight_small_accum, |b| unsafe { parse_request_line_masks::<FUSED>(b) }), resp: (parse_response_tight_small, parse_response_tight_small_fused, parse_response_tight_small_accum), headers: |b, _t, p, v, h, a| unsafe { finish_packed::<FUSED, O>(avx2_parse_headers_into_32::<FUSED, O>(b, p, h), b, v, h, a) } }
+    #[cfg(target_arch = "x86_64")] define_packed_headers_into!(#[target_feature(enable = "avx512f", enable = "avx512bw")] #[inline] pub(crate) fn avx512_parse_headers_into, avx512, 64);
+    #[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", not(target_feature = "sse4.2"))))]
+    define_packed_headers_into!(#[target_feature(enable = "avx2")] #[inline] fn avx2_parse_headers_into_64, avx2_64, 64);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] define_packed_headers_into!(#[target_feature(enable = "avx2")] #[inline] fn avx2_parse_headers_into_32, avx2, 32);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] define_packed_headers_into!(#[target_feature(enable = "sse4.2")] #[inline] pub(crate) fn sse42_parse_headers_into, sse42, 16);
+    #[cfg(all(target_arch = "x86_64", any(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
     define_resume_headers_into!(#[target_feature(enable = "avx512f", enable = "avx512bw")] #[inline(never)] pub(crate) fn avx512_parse_headers_resume, avx512, 64);
-    #[cfg(all(target_arch = "x86_64", any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
+    #[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", not(target_feature = "sse4.2"))))]
     define_resume_headers_into!(#[target_feature(enable = "avx2")] #[inline] fn avx2_parse_headers_resume_64, avx2_64, 64);
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "avx2", not(target_feature = "sse4.2"))))]
     define_resume_headers_into!(#[target_feature(enable = "avx2")] #[inline] fn avx2_parse_headers_resume_32, avx2, 32);
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "avx2", not(target_feature = "sse4.2"))))]
     #[target_feature(enable = "avx2")] #[inline(never)]
     pub(crate) unsafe fn avx2_parse_headers_resume<const FUSED: bool>(b: &[u8], pos: usize, h: &mut [Header], cur: &mut ParseCursor, cnt: usize) -> Result<(usize, usize), Error> {
         // SAFETY: `b.len() >= 64` (or `>= 32`) is guaranteed by caller; AVX2 is enabled on this function.
@@ -542,9 +552,9 @@ def_items! {
             }
         };
     }
-    #[cfg(all(target_arch = "x86_64", any(test, all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
+    #[cfg(all(target_arch = "x86_64", any(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
     define_checked_lookup!(#[target_feature(enable = "avx512f", enable = "avx512bw")] #[inline(never)] checked_lookup_avx512, avx512, 64);
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(target_feature = "avx2", not(target_feature = "sse4.2"))))]
     define_checked_lookup!(#[target_feature(enable = "avx2")] #[inline(never)] checked_lookup_avx2, avx2, 32);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     define_checked_lookup!(#[target_feature(enable = "sse4.2")] #[inline(never)] checked_lookup_sse42, sse42, 16);
@@ -578,14 +588,15 @@ def_items! {
         Err(Error::Incomplete)
     }
     #[cfg(target_arch = "x86_64")] #[target_feature(enable = "avx512f", enable = "avx512bw")]
-    pub(crate) unsafe fn parse_request_line_masks(buf: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
-        let (ms, ps) = crate::span::request_line_prefix(buf, 0)?;
+    pub(crate) unsafe fn parse_request_line_masks<const FUSED: bool>(buf: &[u8]) -> Result<(Span, Span, u8, usize, HeadMeta), Error> {
+        let (ms, ps, mut meta) = crate::span::request_line_prefix_meta::<FUSED>(buf, 0)?;
         // SAFETY: AVX-512F and AVX-512BW are enabled on this function.
         let pe = match path_scan_short_16::<true>(buf, ps) { Ok(Ok(pe)) if pe > ps => pe, Ok(Err(q)) => unsafe { parse_request_line_masks_long(buf, q) }?, _ => return Err(Error::Invalid) };
-        let (v, pos) = crate::span::version_and_crlf(buf, pe + 1)?;
-        Ok((ms, Span { off: ps as u32, len: (pe - ps) as u32 }, v, pos))
+        let (v, pos, crlf) = crate::span::version_and_crlf_meta(buf, pe + 1)?;
+        if FUSED { meta.strict_crlf &= crlf; }
+        Ok((ms, Span { off: ps as u32, len: (pe - ps) as u32 }, v, pos, meta))
     }
-    macro_rules! cfg_avx2_only { ($($i:item)*) => { $(#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2")))))] $i)* }; }
+    macro_rules! cfg_avx2_only { ($($i:item)*) => { $(#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))))] $i)* }; }
     cfg_avx2_only! {
         #[inline(never)] #[target_feature(enable = "avx2")]
         unsafe fn path_scan_avx2_long(buf: &[u8], mut q: usize) -> crate::span::PathScan {
@@ -606,30 +617,20 @@ def_items! {
             }
             crate::span::path_scan(buf, q)
         }
-        #[inline(always)] unsafe fn parse_request_line_avx2(buf: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
-            let (ms, ps) = crate::span::request_line_prefix(buf, 0)?;
+        #[inline(always)] unsafe fn parse_request_line_avx2<const FUSED: bool>(buf: &[u8]) -> Result<(Span, Span, u8, usize, HeadMeta), Error> {
+            let (ms, ps, mut meta) = crate::span::request_line_prefix_meta::<FUSED>(buf, 0)?;
             // SAFETY: caller has AVX2 enabled.
             let pe = match path_scan_short_16::<false>(buf, ps)? { Ok(pe) if pe > ps => pe, Ok(_) => return Err(Error::Invalid), Err(q) => match unsafe { path_scan_avx2_long(buf, q) } { crate::span::PathScan::Space(p) if p > ps => p, crate::span::PathScan::Eof => return Err(Error::Incomplete), _ => return Err(Error::Invalid) } };
-            let (v, pos) = crate::span::version_and_crlf(buf, pe + 1)?;
-            Ok((ms, Span { off: ps as u32, len: (pe - ps) as u32 }, v, pos))
+            let (v, pos, crlf) = crate::span::version_and_crlf_meta(buf, pe + 1)?;
+            if FUSED { meta.strict_crlf &= crlf; }
+            Ok((ms, Span { off: ps as u32, len: (pe - ps) as u32 }, v, pos, meta))
         }
     }
     // SAFETY: generated AVX2 tier functions carry `#[target_feature(enable = "avx2")]` and guard buffer lengths before SIMD loads.
-    define_tier_pair! { cfg: cfg(all(target_arch = "x86_64", any(test, not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))))), tf: target_feature(enable = "avx2"), req: (parse_request_avx2_small, parse_request_avx2_small_fused, parse_request_avx2_small_accum, |b| crate::span::parse_request_line(b, 0)), resp: (parse_response_avx2_small, parse_response_avx2_small_fused, parse_response_avx2_small_accum), headers: |b, t, p, v, h, a| if t < 32 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { unsafe { decode_hdr_res::<FUSED, O>(avx2_parse_headers_into_32::<FUSED, O>(b, p, h), b, v, h, a) } } }
-    define_tier_pair! { cfg: cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"))))), tf: target_feature(enable = "avx2"), req: (parse_request_avx2, parse_request_avx2_fused, parse_request_avx2_accum, |b| unsafe { parse_request_line_avx2(b) }), resp: (parse_response_avx2, parse_response_avx2_fused, parse_response_avx2_accum), headers: |b, t, p, v, h, a| if t < 32 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { #[cfg(target_arch = "x86_64")] let r = if t - p >= 64 { unsafe { avx2_parse_headers_into_64::<FUSED, O>(b, p, h) } } else { unsafe { avx2_parse_headers_into_32::<FUSED, O>(b, p, h) } }; #[cfg(target_arch = "x86")] let r = unsafe { avx2_parse_headers_into_32::<FUSED, O>(b, p, h) }; unsafe { decode_hdr_res::<FUSED, O>(r, b, v, h, a) } } }
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))] #[target_feature(enable = "avx2")] #[inline]
-    pub(crate) unsafe fn avx2_parse_headers_into<'b, O: HeaderOut<'b>>(b: &'b [u8], pos: usize, h: &mut [MaybeUninit<O::Item>]) -> u64 {
-        // SAFETY: AVX2 is enabled on this function and caller guarantees `b.len() >= 32`.
-        #[cfg(target_arch = "x86_64")] if b.len().saturating_sub(pos) >= 64 { return unsafe { avx2_parse_headers_into_64::<false, O>(b, pos, h) }; }
-        unsafe { avx2_parse_headers_into_32::<false, O>(b, pos, h) }
-    }
+    define_tier_pair! { cfg: cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2")))), tf: target_feature(enable = "avx2"), req: (parse_request_avx2, parse_request_avx2_fused, parse_request_avx2_accum, |b| unsafe { parse_request_line_avx2::<FUSED>(b) }), resp: (parse_response_avx2, parse_response_avx2_fused, parse_response_avx2_accum), headers: |b, t, p, v, h, a| if t < 64 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { #[cfg(target_arch = "x86_64")] { let r = (|| packed_headers_body!(avx2_64, 64, FUSED, O, b, p, h))(); unsafe { finish_packed::<FUSED, O>(r, b, v, h, a) } } #[cfg(target_arch = "x86")] { let r = (|| packed_headers_body!(avx2, 32, FUSED, O, b, p, h))(); unsafe { finish_packed::<FUSED, O>(r, b, v, h, a) } } } }
+    define_tier_pair! { cfg: cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2")))), tf: target_feature(enable = "avx2"), req: (parse_request_avx2_small, parse_request_avx2_small_fused, parse_request_avx2_small_accum, |b| unsafe { parse_request_line_avx2::<FUSED>(b) }), resp: (parse_response_avx2_small, parse_response_avx2_small_fused, parse_response_avx2_small_accum), headers: |b, _t, p, v, h, a| { let r = (|| packed_headers_body!(avx2, 32, FUSED, O, b, p, h))(); unsafe { finish_packed::<FUSED, O>(r, b, v, h, a) } } }
     // SAFETY: generated SSE4.2 tier functions carry `#[target_feature(enable = "sse4.2")]` and guard `t >= 16`.
-    define_tier_pair! { cfg: cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, not(target_feature = "avx2")))), tf: target_feature(enable = "sse4.2"), req: (parse_request_sse42, parse_request_sse42_fused, parse_request_sse42_accum, |b| crate::span::parse_request_line(b, 0)), resp: (parse_response_sse42, parse_response_sse42_fused, parse_response_sse42_accum), headers: |b, t, p, v, h, a| if t < 16 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { unsafe { sse42_parse_headers_into::<FUSED, O>(b, p, v, h, a) } } }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] #[target_feature(enable = "sse4.2")]
-    pub(crate) unsafe fn sse42_parse_headers_into<'b, const FUSED: bool, O: HeaderOut<'b>>(b: &'b [u8], pos: usize, ver: u8, h: &mut [MaybeUninit<O::Item>], acc: Option<&mut FramingState>) -> Result<(usize, usize), Error> {
-        // SAFETY: SSE4.2 is enabled on this function and caller guarantees `b.len() >= 16`.
-        unsafe { decode_hdr_res::<FUSED, O>(sse42_parse_headers_into_packed::<FUSED, O>(b, pos, h), b, ver, h, acc) }
-    }
+    define_tier_pair! { cfg: cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(target_feature = "avx2"))), tf: target_feature(enable = "sse4.2"), req: (parse_request_sse42, parse_request_sse42_fused, parse_request_sse42_accum, |b| crate::span::parse_request_line_meta(b, 0)), resp: (parse_response_sse42, parse_response_sse42_fused, parse_response_sse42_accum), headers: |b, t, p, v, h, a| if t < 16 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { unsafe { finish_packed::<FUSED, O>(sse42_parse_headers_into::<FUSED, O>(b, p, h), b, v, h, a) } } }
     pub(crate) enum SwarNameScan { Colon(usize), Invalid, Eof }
     #[inline(always)] pub(crate) fn swar_name_scan(buf: &[u8], mut pos: usize) -> SwarNameScan {
         let (tot, ptr) = (buf.len(), buf.as_ptr());
@@ -649,7 +650,7 @@ def_items! {
         SwarNameScan::Eof
     }
     pub(crate) enum SwarValueScan { Eol(usize, bool), Invalid, Eof }
-    #[inline(always)] pub(crate) fn value_stop_mask(c: u64) -> u64 { let (lt, xd) = (c.wrapping_sub(0x2020_2020_2020_2020) & !c, c ^ 0x7f7f_7f7f_7f7f_7f7f); (lt | (xd.wrapping_sub(0x0101_0101_0101_0101) & !xd)) & 0x8080_8080_8080_8080 }
+    #[inline(always)] pub(crate) fn value_stop_mask(c: u64) -> u64 { (c.wrapping_sub(0x2020_2020_2020_2020) & !c & 0x8080_8080_8080_8080) | word_has_mask(c, 0x7f) }
     #[inline(always)] pub(crate) fn swar_value_scan(buf: &[u8], mut pos: usize) -> SwarValueScan {
         let (tot, ptr) = (buf.len(), buf.as_ptr());
         macro_rules! chk8 { ($o:expr) => {{
@@ -675,13 +676,17 @@ def_items! {
     pub(crate) trait HeaderScanner { unsafe fn scan_name(b: &[u8], p: usize) -> SwarNameScan; unsafe fn scan_value(b: &[u8], p: usize) -> SwarValueScan; }
     pub(crate) struct SwarHeaderScanner;
     impl HeaderScanner for SwarHeaderScanner { #[inline(always)] unsafe fn scan_name(b: &[u8], p: usize) -> SwarNameScan { swar_name_scan(b, p) } #[inline(always)] unsafe fn scan_value(b: &[u8], p: usize) -> SwarValueScan { swar_value_scan(b, p) } }
-    #[inline(always)] fn trim_ows(b: &[u8], mut s: usize, mut e: usize) -> (usize, usize) { while s < e && matches!(b[s], b' ' | b'\t') { s += 1; } while e > s && matches!(b[e - 1], b' ' | b'\t') { e -= 1; } (s, e) }
+    #[inline(always)] fn trim_ows(b: &[u8], s: usize, e: usize) -> (usize, usize) {
+        let t = trim_ows_slice(&b[s..e]);
+        let ns = t.as_ptr() as usize - b.as_ptr() as usize;
+        (ns, ns + t.len())
+    }
     #[inline(always)] fn hdr_span(ns: usize, cp: usize, vs: usize, ve: usize) -> Header { Header { name: Span { off: ns as u32, len: (cp - ns) as u32 }, value: Span { off: vs as u32, len: (ve - vs) as u32 } } }
     #[inline(always)] fn consume_eol(b: &[u8], eol: usize, cr: bool) -> Result<usize, Error> { if !cr { return Ok(eol + 1); } match b.get(eol + 1) { Some(b'\n') => Ok(eol + 2), None => Err(Error::Incomplete), Some(_) => Err(Error::Invalid) } }
     #[inline(always)] pub(crate) unsafe fn parse_headers_into_with<'b, const FUSED: bool, S: HeaderScanner, O: HeaderOut<'b>>(buf: &'b [u8], mut pos: usize, ver: u8, headers: &mut [MaybeUninit<O::Item>], mut accum: Option<&mut FramingState>) -> Result<(usize, usize, bool), Error> {
         let (tot, hcap, mut cnt, mut all_crlf) = (buf.len(), headers.len(), 0usize, true);
         loop {
-            match *buf.get(pos).ok_or(Error::Incomplete)? { b'\r' => { pos = consume_eol(buf, pos, true)?; break; } b'\n' => { pos += 1; break; } b if b <= 32 => return Err(Error::Invalid), _ => {} }
+            match *buf.get(pos).ok_or(Error::Incomplete)? { b'\r' => { pos = consume_eol(buf, pos, true)?; break; } b'\n' => { all_crlf = false; pos += 1; break; } b if b <= 32 => return Err(Error::Invalid), _ => {} }
             ensure!(cnt < hcap, Error::TooManyHeaders); let ns = pos;
             // SAFETY: caller guarantees target features required by `S` are available.
             let cp = match unsafe { S::scan_name(buf, pos) } { SwarNameScan::Colon(c) if c > ns => c, SwarNameScan::Eof => return Err(Error::Incomplete), _ => return Err(Error::Invalid) };
@@ -694,6 +699,7 @@ def_items! {
             if FUSED { if let Some(a) = accum.as_deref_mut() { let h = hdr_span(ns, cp, vs, ve); a.header(buf, h.name, h.value, ver, cr); } }
             all_crlf &= cr; cnt += 1;
         }
+        if FUSED { if let Some(a) = accum { a.record_crlf(all_crlf); } }
         Ok((pos, cnt, all_crlf))
     }
     pub(crate) fn swar_parse_headers_into_const<'b, const FUSED: bool, O: HeaderOut<'b>>(b: &'b [u8], pos: usize, ver: u8, h: &mut [MaybeUninit<O::Item>], acc: Option<&mut FramingState>) -> Result<(usize, usize), Error> {
@@ -701,14 +707,14 @@ def_items! {
         unsafe { parse_headers_into_with::<FUSED, SwarHeaderScanner, O>(b, pos, ver, h, acc) }.map(|(e, c, _)| (e, c))
     }
     #[inline(always)] unsafe fn parse_headers_resume_with<const FUSED: bool, S: HeaderScanner>(buf: &[u8], mut pos: usize, headers: &mut [Header], cur: &mut ParseCursor, mut cnt: usize) -> Result<(usize, usize), Error> {
-        let tot = buf.len(); ensure!(cnt <= headers.len() && pos <= tot && !(pos == 0 && cnt > 0) && cur.phase <= 2 && cur.flags <= 3, Error::Invalid);
+        let tot = buf.len(); ensure!(cnt <= headers.len() && pos <= tot && !(pos == 0 && cnt > 0) && cur.phase <= 2 && cur.flags <= 7, Error::Invalid);
         let mut flags = cur.flags;
         macro_rules! inc { ($o:expr, $p:expr, $s:expr, $a:expr) => {{ *cur = ParseCursor { offset: $o as u32, count: cnt as u32, phase: $p, scan: $s as u32, aux: $a as u32, flags }; return Err(Error::Incomplete); }}; }
         let (mut hp, mut hs, mut ha) = (0u8, 0usize, 0usize);
         if cur.offset as usize == pos { (hp, hs, ha) = (cur.phase, cur.scan as usize, cur.aux as usize); ensure!(matches!(hp, 0) || (hp == 1 && hs >= pos && hs <= tot) || (hp == 2 && ha > pos && ha < tot && buf[ha] == b':' && hs > ha && hs <= tot), Error::Invalid); }
         loop {
             if pos >= tot { inc!(pos, hp, if hp != 0 { hs } else { 0 }, if hp != 0 { ha } else { 0 }); }
-            match buf[pos] { b'\r' => match consume_eol(buf, pos, true) { Ok(n) => { pos = n; break; } Err(Error::Incomplete) => inc!(pos, 0, 0, 0), Err(e) => return Err(e) }, b'\n' => { pos += 1; break; } b if b <= 32 => return Err(Error::Invalid), _ => {} }
+            match buf[pos] { b'\r' => match consume_eol(buf, pos, true) { Ok(n) => { pos = n; break; } Err(Error::Incomplete) => inc!(pos, 0, 0, 0), Err(e) => return Err(e) }, b'\n' => { if FUSED { flags |= crate::span::CUR_NON_CRLF; } pos += 1; break; } b if b <= 32 => return Err(Error::Invalid), _ => {} }
             ensure!(cnt < headers.len(), Error::TooManyHeaders); let ns = pos;
             // SAFETY: caller guarantees target features required by `S` are available.
             let (cp, vf) = if hp == 2 { (ha, hs) } else { match unsafe { S::scan_name(buf, if hp == 1 { hs } else { pos }) } { SwarNameScan::Colon(c) if c > ns => (c, 0), SwarNameScan::Eof => inc!(ns, 1, tot, 0), _ => return Err(Error::Invalid) } };
@@ -727,7 +733,7 @@ def_items! {
         // SAFETY: `SwarHeaderScanner` requires no special CPU features.
         unsafe { parse_headers_resume_with::<FUSED, SwarHeaderScanner>(buf, pos, headers, cur, cnt) }
     }
-    define_tier_pair! { cfg: cfg(target_arch = "aarch64"), tf: target_feature(enable = "neon"), req: (parse_request_neon, parse_request_neon_fused, parse_request_neon_accum, |b| crate::span::parse_request_line(b, 0)), resp: (parse_response_neon, parse_response_neon_fused, parse_response_neon_accum), check: |total, out, reset| { if total > MAX_TOTAL { reset(out); return Err(Error::Invalid); } }, headers: |b, t, p, v, h, a| if t < 64 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { unsafe { neon_parse_headers_into::<FUSED, O>(b, p, v, h, a) } } }
+    define_tier_pair! { cfg: cfg(target_arch = "aarch64"), tf: target_feature(enable = "neon"), req: (parse_request_neon, parse_request_neon_fused, parse_request_neon_accum, |b| crate::span::parse_request_line_meta(b, 0)), resp: (parse_response_neon, parse_response_neon_fused, parse_response_neon_accum), check: |total, out, reset| { if total > MAX_TOTAL { reset(out); return Err(Error::Invalid); } }, headers: |b, t, p, v, h, a| if t < 64 { swar_parse_headers_into_const::<FUSED, O>(b, p, v, h, a) } else { unsafe { neon_parse_headers_into::<FUSED, O>(b, p, v, h, a) } } }
     #[cfg(target_arch = "aarch64")] pub(crate) struct NeonHeaderScanner;
     #[cfg(target_arch = "aarch64")] impl HeaderScanner for NeonHeaderScanner {
         #[target_feature(enable = "neon")] #[inline] unsafe fn scan_name(buf: &[u8], mut sp: usize) -> SwarNameScan {

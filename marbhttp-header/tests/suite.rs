@@ -11,7 +11,7 @@ use marbhttp_header::span::diagnostic::{
 use marbhttp_header::span::{
     self, get_header_in, Error as SErr, Header as SHeader, HeadersIter, ParseCursor, Request as SRequest, RequestHead, RequestN, Response as SResponse, ResponseHead, ResponseN, Span, SpanConfig,
 };
-use marbhttp_header::{parse_chunk_size, parse_headers, parse_method, parse_uri, parse_version, Bytes, Error, Header, InvalidChunkSize, ParserConfig, Request, Response, Status, EMPTY_HEADER};
+use marbhttp_header::{parse_chunk_size, parse_headers, Error, Header, InvalidChunkSize, ParserConfig, Request, Response, Status, EMPTY_HEADER};
 use marbhttp_header_secure::{
     validate_preparsed_request_headers as sv_req, validate_preparsed_response_headers as sv_resp, ParseError as PErr, SecureConfig, SecureError as SE, SecureMetadata, SecureResponseStatus, SecureStatus,
 };
@@ -124,13 +124,6 @@ def_items! {
         chk_h(r.headers, &[("Host", b"a")]); chk_h(p.headers, &[("S", b"1")]); chk_h(p2.headers, &[("S", b"1")]);
         let pc_all = ParserConfig::new().with_allow_spaces_after_header_name_in_responses(true).with_allow_obsolete_multiline_headers_in_responses(true).with_allow_multiple_spaces_in_request_line_delimiters(true).with_allow_multiple_spaces_in_response_status_delimiters(true).with_allow_space_before_first_header_name(true).with_ignore_invalid_headers_in_responses(true).with_ignore_invalid_headers_in_requests(true);
         assert!(pc_all.spaces_after_header_name_in_responses_are_allowed() && pc_all.obsolete_multiline_headers_in_responses_are_allowed() && pc_all.multiple_spaces_in_request_line_delimiters_are_allowed() && pc_all.multiple_spaces_in_response_status_delimiters_are_allowed() && pc_all.space_before_first_header_name_is_allowed() && pc_all.invalid_headers_in_responses_are_ignored() && pc_all.invalid_headers_in_requests_are_ignored());
-        let mut b = Bytes::new(b"GET /hello HTTP/1.1\r\n");
-        assert_eq!((b.pos(), b.len(), b.peek_n::<3>(), unsafe { b.peek_ahead(0) }), (0, 21, Some(*b"GET"), Some(b'G')));
-        assert_eq!((parse_method(&mut b), parse_uri(&mut b), parse_version(&mut b)), (Ok(Status::Complete("GET")), Ok(Status::Complete("/hello")), Ok(Status::Complete(1))));
-        assert_eq!((b.next(), b.next(), b.next(), b.is_empty()), (Some(b'\r'), Some(b'\n'), None, true));
-        let (mut c, mut d) = (Bytes::new(b"abcdef"), Bytes::new(b"xyz"));
-        unsafe { c.bump(); c.advance(2); assert_eq!(c.slice(), b"abc"); c.advance(3); assert_eq!(c.slice_skip(1), b"de"); d.advance_and_commit(1); assert_eq!(d.as_ptr(), d.start()); let e = d.end(); d.set_cursor(e); }
-        assert!(d.is_empty());
         for path in "/|/foo/bar?a=b&c=d|/%20b%20?%20d%20|/foo/[61:24:74]:98|/a/%2f/c|/%E4%BD%A0%E5%A5%BD|/%60%7B%7D?`{}|/?'|/\\.\\./|https://example.com:443/".split('|') {
             let s = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n"); let mut hs = [EMPTY_HEADER; N]; let mut rq = Request::new(&mut hs); assert_eq!((rq.parse(s.as_bytes()), rq.path), (Ok(Status::Complete(s.len())), Some(path)));
         }

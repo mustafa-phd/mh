@@ -61,9 +61,14 @@ form unless the whole Host is a canonical dotted-quad IPv4
 address, a `Connection` header listing Content-Length,
 Transfer-Encoding, or Host, underscore in a header name (strict mode)
 and underscore-obscured security names (both `_` -> `-` and
-`_` -stripping models, even in lenient mode), bare line
-endings, unexpected body, too many leading empty lines, heads
-and names/values over the configured limits. A request with
+`_` -stripping models, even in lenient mode), bare line endings, unexpected body (`1xx`/`204` responses with `Content-Length`
+or `Transfer-Encoding`, `304` responses with `Transfer-Encoding`, and `CONNECT`
+requests with `Content-Length` or `Transfer-Encoding`; `304 Not Modified` allows
+`Content-Length` as RFC 9110 §15.4.5 representation metadata while still framing
+as `NoBody` on the wire), too many leading empty lines, heads
+and names/values over the configured limits. Also exports the shared `ByteSink`
+trait and fixed-buffer `SliceSink` used across `marbhttp-body`, `marbhttp-h2`,
+and `marbhttp-h3`. A request with
 neither Content-Length nor Transfer-Encoding has an empty
 body (RFC 9112 §6.3) and is accepted, for every method; an
 empty port in a Host or authority (`example.com:`) is no

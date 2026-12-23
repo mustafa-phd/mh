@@ -1,4 +1,4 @@
-#![cfg_attr(not(any(test, feature = "std")), no_std)]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 //! A tiny, safe, speedy, zero-copy HTTP/1.x parser.
@@ -13,10 +13,11 @@
 //! ```
 use core::{fmt, mem::MaybeUninit, result, str};
 pub mod lazy;
-pub mod range;
 mod simd;
 pub mod span;
-use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, version as diag_version, DiagOutcome, HeaderSink};
+use marbhttp_header_secure::HEX_LUT;
+pub(crate) use marbhttp_header_secure::TOKEN_MAP;
+use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
 pub(crate) use def_items;
@@ -31,10 +32,7 @@ def_items! {
         };
     }
     pub(crate) use def_err_enum;
-    macro_rules! make_lut { ($init:expr, |$i:ident| $body:expr) => {{ let (mut lut, mut $i) = ([$init; 256], 0usize); while $i < 256 { lut[$i] = $body; $i += 1; } lut }}; }
-    pub(crate) static TOKEN_MAP: [bool; 256] = make_lut!(false, |i| matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
-    pub(crate) static URI_MAP: [bool; 256] = make_lut!(false, |i| (i >= 0x21 && i != 0x7f) || i >= 0x80);
-    static HEX_LUT: [u8; 256] = make_lut!(0xFFu8, |i| match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF });
+    pub(crate) static URI_MAP: [bool; 256] = { let (mut lut, mut i) = ([false; 256], 0usize); while i < 256 { lut[i] = (i >= 0x21 && i != 0x7f) || i >= 0x80; i += 1; } lut };
     def_err_enum!(
         /// Syntax error returned by the compatibility HTTP/1.x parser APIs.
         pub enum Error {
@@ -252,64 +250,370 @@ def_items! {
         if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, None) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
         match buf.get(pos + 1) { None => Ok(Status::Partial), Some(b'\n') => Ok(Status::Complete((pos + 2, size))), Some(_) => Err(InvalidChunkSize) }
     }
-    #[doc(hidden)] pub struct Bytes<'a> { start: *const u8, end: *const u8, cursor: *const u8, phantom: core::marker::PhantomData<&'a ()> }
-    macro_rules! impl_bytes {
-        (get: $($g:ident : $gt:ty => |$gs:ident| $ge:expr),*; mut_unsafe: $($(#[$doc:meta])* $u:ident($($a:ident : $at:ty),*) -> $ut:ty => |$us:ident| $ue:expr),* $(,)?) => {
-            impl<'a> Bytes<'a> {
-                // SAFETY: `p.add(s.len())` is the one-past-the-end pointer of `s`.
-                #[inline] pub fn new(s: &'a [u8]) -> Self { let p = s.as_ptr(); Self { start: p, end: unsafe { p.add(s.len()) }, cursor: p, phantom: core::marker::PhantomData } }
-                $(#[inline] pub fn $g(&self) -> $gt { let $gs = self; $ge })*
-                #[inline] pub fn peek_n<const N: usize>(&self) -> Option<[u8; N]> { self.as_ref().get(..N)?.try_into().ok() }
-                // SAFETY: `0 <= self.pos()` always holds.
-                #[inline] pub fn slice(&mut self) -> &'a [u8] { unsafe { self.slice_skip(0) } }
-                #[inline] pub fn commit(&mut self) { self.start = self.cursor; }
-                // SAFETY: `n < self.len()` guarantees `cursor.add(n) < end`.
-                #[doc = "# Safety\nCursor must be within original slice bounds."] #[inline] pub unsafe fn peek_ahead(&self, n: usize) -> Option<u8> { (n < self.len()).then(|| unsafe { *self.cursor.add(n) }) }
-                $(#[inline] $(#[$doc])* pub unsafe fn $u(&mut self $(, $a: $at)*) -> $ut { let $us = self; $ue })*
+}
+
+/// Zero-allocation `no_std` RFC 9110 §14 HTTP `Range`, `Content-Range`, and `If-Range` parsers and formatters.
+///
+/// ```
+/// use marbhttp_header::range::{parse_byte_ranges_into, resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange};
+/// let (mut specs, mut out) = ([ByteRangeSpec::From(0); 4], [ResolvedByteRange { start: 0, end: 0 }; 4]);
+/// let n = parse_byte_ranges_into(b"bytes=0-9, -5", &mut specs).unwrap();
+/// assert_eq!((resolve_byte_ranges(&specs[..n], 100, &mut out).unwrap(), out[0], out[1]), (2, ResolvedByteRange { start: 0, end: 9 }, ResolvedByteRange { start: 95, end: 99 }));
+/// ```
+pub mod range {
+    use core::fmt;
+    use marbhttp_header_secure::trim_ows;
+
+    def_items! {
+        /// Parsed RFC 9110 byte-range-spec (`start-end`, `start-`, or `-suffix`).
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum ByteRangeSpec {
+            /// Closed inclusive range `start-end`.
+            FromTo(u64, u64),
+            /// Open-ended range `start-`.
+            From(u64),
+            /// Suffix-length range `-suffix`.
+            Suffix(u64),
+        }
+        /// Inclusive `[start, end]` byte range resolved against an entity length.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub struct ResolvedByteRange {
+            /// Inclusive start byte offset.
+            pub start: u64,
+            /// Inclusive end byte offset.
+            pub end: u64,
+        }
+        impl ResolvedByteRange {
+            /// Number of bytes covered by this inclusive range (saturating at `u64::MAX`, `0` if `end < start`).
+            #[inline] pub const fn len(self) -> u64 { if self.end < self.start { 0 } else { (self.end - self.start).saturating_add(1) } }
+            /// Returns `true` only if `end < start` (always `false` for valid resolved ranges).
+            #[inline] pub const fn is_empty(self) -> bool { self.end < self.start }
+            /// Builds a `206 Partial Content` [`ContentRange`] header value for this resolved byte range.
+            #[inline] pub const fn content_range(self, complete_len: Option<u64>) -> ContentRange { ContentRange::bytes(self, complete_len) }
+        }
+        /// RFC 9110 §14.4 `Content-Range` header value for `206 Partial Content` or `416 Range Not Satisfiable`.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum ContentRange {
+            /// Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`).
+            Bytes {
+                /// Inclusive start byte offset.
+                start: u64,
+                /// Inclusive end byte offset.
+                end: u64,
+                /// Complete representation length, or `None` for `*`.
+                complete_len: Option<u64>,
+            },
+            /// Unsatisfied range: `bytes */<complete_len>` (`416 Range Not Satisfiable`).
+            Unsatisfied {
+                /// Complete representation length.
+                complete_len: u64,
+            },
+        }
+        /// Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date).
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum IfRange<'a> {
+            /// Strong entity-tag (`"..."`).
+            EntityTag(&'a [u8]),
+            /// Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`).
+            HttpDate(&'a [u8]),
+        }
+        const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+        #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
+            let (mut tmp, mut k) = ([0u8; 20], 20usize);
+            while v >= 100 {
+                let r = ((v % 100) as usize) * 2;
+                v /= 100;
+                k -= 2;
+                tmp[k] = DEC_PAIRS[r];
+                tmp[k + 1] = DEC_PAIRS[r + 1];
             }
-        };
-    }
-    impl_bytes!(
-        get: pos: usize => |s| s.cursor as usize - s.start as usize, len: usize => |s| s.end as usize - s.cursor as usize,
-             is_empty: bool => |s| s.len() == 0, as_ptr: *const u8 => |s| s.cursor, start: *const u8 => |s| s.start, end: *const u8 => |s| s.end;
-        mut_unsafe:
-            // SAFETY: caller guarantees at least 1 byte remains.
-            #[doc = "# Safety\nAt least 1 byte must remain."] bump() -> () => |s| unsafe { s.advance(1) },
-            // SAFETY: `assert!(n <= s.len())` guarantees `cursor.add(n) <= end`.
-            #[doc = "# Safety\n`n <= self.len()`."] advance(n: usize) -> () => |s| { assert!(n <= s.len()); s.cursor = unsafe { s.cursor.add(n) }; },
-            // SAFETY: `assert!(k <= s.pos())` guarantees `start..cursor.sub(k)` is in bounds of the original slice.
-            #[doc = "# Safety\n`k <= self.pos()`."] slice_skip(k: usize) -> &'a [u8] => |s| { assert!(k <= s.pos()); let h = unsafe { core::slice::from_raw_parts(s.start, s.cursor.sub(k) as usize - s.start as usize) }; s.commit(); h },
-            // SAFETY: caller guarantees `n <= self.len()`.
-            #[doc = "# Safety\n`n <= self.len()`."] advance_and_commit(n: usize) -> () => |s| { unsafe { s.advance(n) }; s.commit(); },
-            #[doc = "# Safety\n`p` must be within `[self.start(), self.end()]`."] set_cursor(p: *const u8) -> () => |s| { assert!(p >= s.start && p <= s.end); s.cursor = p; },
-    );
-    // SAFETY: `cursor..end` is a valid subslice of the original `'a` slice.
-    impl AsRef<[u8]> for Bytes<'_> { #[inline] fn as_ref(&self) -> &[u8] { unsafe { core::slice::from_raw_parts(self.cursor, self.len()) } } }
-    // SAFETY: `self.cursor < self.end` guarantees at least 1 byte remains.
-    impl Iterator for Bytes<'_> { type Item = u8; #[inline] fn next(&mut self) -> Option<u8> { (self.cursor < self.end).then(|| unsafe { let b = *self.cursor; self.bump(); b }) } }
-    #[doc(hidden)] pub mod _benchable { pub use super::{parse_method, parse_uri, parse_version, Bytes}; }
-    #[inline] #[doc(hidden)] pub fn parse_version(bytes: &mut Bytes) -> Result<u8> {
-        match DiagOutcome::into_compat(diag_version(bytes.as_ref(), 0)) {
-            // SAFETY: `n <= bytes.len()` as returned by `diag_version`.
-            Ok(Status::Complete((v, n))) => { unsafe { bytes.advance(n) }; Ok(Status::Complete(v)) }
-            // SAFETY: checked `bytes.len() >= 8`.
-            Ok(Status::Partial) => Ok(Status::Partial), Err(e) => { if bytes.len() >= 8 { unsafe { bytes.advance(8) }; } Err(e) }
+            if v >= 10 {
+                let r = (v as usize) * 2;
+                k -= 2;
+                tmp[k] = DEC_PAIRS[r];
+                tmp[k + 1] = DEC_PAIRS[r + 1];
+            } else {
+                k -= 1;
+                tmp[k] = b'0' + v as u8;
+            }
+            let n = 20 - k;
+            if dst.len() < n { return None; }
+            dst[..n].copy_from_slice(&tmp[k..]);
+            Some(n)
+        }
+        #[inline(always)] fn write_bytes(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+            if dst.len() < src.len() { return None; }
+            dst[..src.len()].copy_from_slice(src);
+            Some(src.len())
+        }
+        impl ContentRange {
+            /// Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`.
+            #[inline] pub const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self { Self::Bytes { start: range.start, end: range.end, complete_len } }
+            /// Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`).
+            #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
+            /// Parses an RFC 9110 §14.4 `Content-Range` header value.
+            #[inline] pub fn parse(input: &[u8]) -> Result<Self, RangeError> { parse_content_range(input) }
+            /// Formats this `Content-Range` value into `buf` without allocation, returning `None` if `buf` is too small.
+            #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
+                let mut n = write_bytes(b"bytes ", buf)?;
+                match *self {
+                    Self::Bytes { start, end, complete_len } => {
+                        n += write_u64_dec(start, &mut buf[n..])?;
+                        n += write_bytes(b"-", &mut buf[n..])?;
+                        n += write_u64_dec(end, &mut buf[n..])?;
+                        n += write_bytes(b"/", &mut buf[n..])?;
+                        if let Some(len) = complete_len { n += write_u64_dec(len, &mut buf[n..])?; } else { n += write_bytes(b"*", &mut buf[n..])?; }
+                    }
+                    Self::Unsatisfied { complete_len } => {
+                        n += write_bytes(b"*/", &mut buf[n..])?;
+                        n += write_u64_dec(complete_len, &mut buf[n..])?;
+                    }
+                }
+                // SAFETY: only ASCII bytes (`"bytes "`, digits, `-`, `/`, `*`) were written to `buf[..n]`.
+                Some(unsafe { core::str::from_utf8_unchecked(&buf[..n]) })
+            }
+        }
+        impl fmt::Display for ContentRange {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match *self {
+                    Self::Bytes { start, end, complete_len: Some(len) } => write!(f, "bytes {start}-{end}/{len}"),
+                    Self::Bytes { start, end, complete_len: None } => write!(f, "bytes {start}-{end}/*"),
+                    Self::Unsatisfied { complete_len } => write!(f, "bytes */{complete_len}"),
+                }
+            }
+        }
+        /// Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation.
+        #[inline] pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> {
+            ContentRange::bytes(range, complete_len).format_into(buf)
+        }
+        /// Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`.
+        #[inline] pub fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> {
+            ContentRange::unsatisfied(complete_len).format_into(buf)
+        }
+        impl ByteRangeSpec {
+            /// Resolves this range spec against `entity_len`, returning `None` if unsatisfiable or inverted.
+            #[inline] pub const fn resolve(self, entity_len: u64) -> Option<ResolvedByteRange> {
+                if entity_len == 0 { return None; }
+                let last = entity_len - 1;
+                let (start, end) = match self {
+                    Self::FromTo(s, e) if s <= e && s < entity_len => (s, if e < last { e } else { last }),
+                    Self::From(s) if s < entity_len => (s, last),
+                    Self::Suffix(n) if n > 0 => (entity_len.saturating_sub(n), last),
+                    _ => return None,
+                };
+                Some(ResolvedByteRange { start, end })
+            }
+        }
+        #[inline(always)] fn skip_ows(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
+        #[cold] #[inline(never)] fn parse_digits_overflow(b: &[u8], mut i: usize, mut val: u64) -> Result<(u64, usize), RangeError> {
+            let len = b.len();
+            while i < len {
+                let d = b[i].wrapping_sub(b'0');
+                if d > 9 { break; }
+                val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?;
+                i += 1;
+            }
+            Ok((val, i))
+        }
+        #[inline(always)] fn swar_digits_8(w: u64) -> Option<u64> {
+            let d = w.wrapping_sub(0x3030_3030_3030_3030);
+            if ((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0) != 0 { return None; }
+            let v = ((d & 0x0f00_0f00_0f00_0f00) >> 8) + ((d & 0x000f_000f_000f_000f) * 10);
+            let v = ((v & 0x00ff_0000_00ff_0000) >> 16) + ((v & 0x0000_00ff_0000_00ff) * 100);
+            Some(((v & 0x0000_ffff_0000_0000) >> 32) + ((v & 0x0000_0000_ffff_ffff) * 10_000))
+        }
+        #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
+            let len = b.len();
+            if i >= len { return Err(RangeError::InvalidSyntax); }
+            let d0 = b[i].wrapping_sub(b'0');
+            if d0 > 9 { return Err(RangeError::InvalidSyntax); }
+            let (start, fast_end, mut val) = (i, len.min(i + 19), d0 as u64);
+            i += 1;
+            let short_end = fast_end.min(start + 4);
+            while i < short_end {
+                let d = b[i].wrapping_sub(b'0');
+                if d > 9 { return Ok((val, i)); }
+                val = val * 10 + d as u64;
+                i += 1;
+            }
+            if i == start + 4 && i + 8 <= fast_end {
+                let w0 = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                if let Some(c0) = swar_digits_8(w0) {
+                    val = val * 100_000_000 + c0;
+                    i += 8;
+                }
+            }
+            while i < fast_end {
+                let d = b[i].wrapping_sub(b'0');
+                if d > 9 { break; }
+                val = val * 10 + d as u64;
+                i += 1;
+            }
+            if i == fast_end && i < len && b[i].is_ascii_digit() { return parse_digits_overflow(b, i, val); }
+            Ok((val, i))
+        }
+        #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool {
+            (u32::from_le_bytes(p[..4].try_into().unwrap()) | 0x2020_2020) == u32::from_le_bytes(*b"byte") && (p[4] | 0x20) == b's'
+        }
+        #[inline(always)] fn parse_prefix(input: &[u8]) -> Result<usize, RangeError> {
+            let i = skip_ows(input, 0);
+            let Some(p) = input.get(i..i + 6) else { return Err(RangeError::InvalidUnit); };
+            ensure!(is_bytes_unit(p) && p[5] == b'=', RangeError::InvalidUnit);
+            let i = skip_ows(input, i + 6);
+            ensure!(i < input.len(), RangeError::Empty);
+            Ok(i)
+        }
+        #[inline(always)] fn parse_one_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, Option<usize>), RangeError> {
+            let len = b.len();
+            ensure!(i < len, RangeError::InvalidSyntax);
+            let spec = if b[i] == b'-' {
+                let (suf, ni) = parse_digits(b, i + 1)?;
+                i = ni;
+                ByteRangeSpec::Suffix(suf)
+            } else {
+                let (start, ni) = parse_digits(b, i)?;
+                i = ni;
+                ensure!(i < len && b[i] == b'-', RangeError::InvalidSyntax);
+                i += 1;
+                if i < len && b[i].is_ascii_digit() {
+                    let (end, ni) = parse_digits(b, i)?;
+                    i = ni;
+                    ensure!(start <= end, RangeError::InvalidBounds);
+                    ByteRangeSpec::FromTo(start, end)
+                } else { ByteRangeSpec::From(start) }
+            };
+            i = skip_ows(b, i);
+            if i == len { Ok((spec, None)) } else { ensure!(b[i] == b',', RangeError::InvalidSyntax); Ok((spec, Some(skip_ows(b, i + 1)))) }
+        }
+        /// Streaming iterator over byte range specs in a `Range` header value.
+        #[derive(Clone, Debug)] pub struct ByteRangeIter<'a> { rest: &'a [u8], done: bool }
+        impl ByteRangeIter<'_> {
+            #[inline(always)] fn parse_one(&mut self) -> Result<ByteRangeSpec, RangeError> {
+                let (spec, next) = parse_one_at(self.rest, 0)?;
+                match next { None => { self.done = true; self.rest = b""; } Some(ni) => { self.rest = &self.rest[ni..]; } }
+                Ok(spec)
+            }
+        }
+        impl Iterator for ByteRangeIter<'_> {
+            type Item = Result<ByteRangeSpec, RangeError>;
+            #[inline(always)] fn next(&mut self) -> Option<Self::Item> { (!self.done).then(|| self.parse_one().inspect_err(|_| self.done = true)) }
+        }
+        impl core::iter::FusedIterator for ByteRangeIter<'_> {}
+        /// Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs.
+        #[inline(always)] pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
+            let i = parse_prefix(input)?;
+            Ok(ByteRangeIter { rest: &input[i..], done: false })
+        }
+        /// Parses a `Range` header value into `out`, returning the number of specs written.
+        #[inline] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
+            let (mut i, mut count) = (parse_prefix(input)?, 0usize);
+            loop {
+                let (spec, next) = parse_one_at(input, i)?;
+                ensure!(count < out.len(), RangeError::TooManyRanges);
+                out[count] = spec;
+                count += 1;
+                match next { Some(ni) => i = ni, None => return Ok(count) }
+            }
+        }
+        /// Parses an RFC 9110 §14.4 `Content-Range` header value (`bytes start-end/len|*` or `bytes */len`).
+        #[inline] pub fn parse_content_range(input: &[u8]) -> Result<ContentRange, RangeError> {
+            let b = trim_ows(input);
+            let Some(p) = b.get(..6) else { return Err(RangeError::InvalidUnit); };
+            ensure!(is_bytes_unit(p) && p[5] == b' ', RangeError::InvalidUnit);
+            let r = &b[6..];
+            ensure!(!r.is_empty(), RangeError::InvalidSyntax);
+            if r.starts_with(b"*/") {
+                let (complete_len, ni) = parse_digits(r, 2)?;
+                ensure!(ni == r.len(), RangeError::InvalidSyntax);
+                return Ok(ContentRange::Unsatisfied { complete_len });
+            }
+            let (start, i) = parse_digits(r, 0)?;
+            ensure!(r.get(i) == Some(&b'-'), RangeError::InvalidSyntax);
+            let (end, i) = parse_digits(r, i + 1)?;
+            ensure!(start <= end, RangeError::InvalidBounds);
+            ensure!(r.get(i) == Some(&b'/'), RangeError::InvalidSyntax);
+            let tail = &r[i + 1..];
+            if tail == b"*" {
+                return Ok(ContentRange::Bytes { start, end, complete_len: None });
+            }
+            let (len, ni) = parse_digits(tail, 0)?;
+            ensure!(ni == tail.len(), RangeError::InvalidSyntax);
+            ensure!(end < len, RangeError::InvalidBounds);
+            Ok(ContentRange::Bytes { start, end, complete_len: Some(len) })
+        }
+        /// Parses an RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date).
+        #[inline] pub fn parse_if_range(input: &[u8]) -> Result<IfRange<'_>, RangeError> {
+            let b = trim_ows(input);
+            ensure!(!b.is_empty(), RangeError::Empty);
+            if b[0] == b'"' {
+                ensure!(b.len() >= 2 && b[b.len() - 1] == b'"', RangeError::InvalidSyntax);
+                ensure!(b[1..b.len() - 1].iter().all(|&c| c == 0x21 || (0x23..=0x7e).contains(&c) || c >= 0x80), RangeError::InvalidSyntax);
+                return Ok(IfRange::EntityTag(b));
+            }
+            ensure!(!(b.len() >= 2 && (b[0] | 0x20) == b'w' && b[1] == b'/'), RangeError::InvalidSyntax);
+            ensure!(b.len() >= 20 && b.iter().all(|&c| (0x20..=0x7e).contains(&c) && c != b'"') && b.contains(&b' ') && b.contains(&b':'), RangeError::InvalidSyntax);
+            Ok(IfRange::HttpDate(b))
+        }
+        /// Resolves parsed `specs` against `entity_len` into `out`, returning the satisfiable count.
+        #[inline] pub fn resolve_byte_ranges(specs: &[ByteRangeSpec], entity_len: u64, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> {
+            let mut n = 0;
+            for &spec in specs { if let Some(r) = spec.resolve(entity_len) { ensure!(n < out.len(), RangeError::TooManyRanges); out[n] = r; n += 1; } }
+            Ok(n)
+        }
+        #[inline(always)] fn sort_ranges(s: &mut [ResolvedByteRange]) {
+            if s.windows(2).all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end)) { return; }
+            if s.len() <= 16 {
+                for i in 1..s.len() {
+                    let key = s[i];
+                    let mut j = i;
+                    while j > 0 && (s[j - 1].start, s[j - 1].end) > (key.start, key.end) { s[j] = s[j - 1]; j -= 1; }
+                    s[j] = key;
+                }
+            } else {
+                s.sort_unstable_by_key(|r| (r.start, r.end));
+            }
+        }
+        /// Sorts and coalesces overlapping or adjacent resolved byte ranges in place (dropping empty/inverted ranges).
+        pub fn coalesce_byte_ranges(ranges: &mut [ResolvedByteRange]) -> usize {
+            let mut valid = 0usize;
+            for i in 0..ranges.len() { if !ranges[i].is_empty() { ranges[valid] = ranges[i]; valid += 1; } }
+            if valid <= 1 { return valid; }
+            sort_ranges(&mut ranges[..valid]);
+            let mut w = 0usize;
+            for i in 1..valid {
+                let r = ranges[i];
+                if r.start <= ranges[w].end.saturating_add(1) { ranges[w].end = ranges[w].end.max(r.end); } else { w += 1; ranges[w] = r; }
+            }
+            w + 1
+        }
+        /// Resolves and coalesces `specs` against `entity_len` into `out`, rejecting when overlapping ranges exceed `max_overlaps`.
+        pub fn resolve_byte_ranges_coalesced(specs: &[ByteRangeSpec], entity_len: u64, max_overlaps: usize, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> {
+            let n = resolve_byte_ranges(specs, entity_len, out)?;
+            if n <= 1 { return Ok(n); }
+            sort_ranges(&mut out[..n]);
+            let (mut w, mut overlaps) = (0usize, 0usize);
+            for i in 1..n {
+                let r = out[i];
+                if r.start <= out[w].end {
+                    overlaps += 1;
+                    ensure!(overlaps <= max_overlaps, RangeError::TooManyOverlaps);
+                    out[w].end = out[w].end.max(r.end);
+                } else if r.start == out[w].end.saturating_add(1) {
+                    out[w].end = r.end;
+                } else {
+                    w += 1;
+                    out[w] = r;
+                }
+            }
+            Ok(w + 1)
         }
     }
-    #[inline] #[doc(hidden)] pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
-        let rem = bytes.as_ref();
-        let adv = if let Some((_, w)) = span::match_known_method(rem, 0) { w } else { let Some(sp) = rem.iter().position(|&b| !TOKEN_MAP[b as usize]) else { return Ok(Status::Partial) }; ensure!(sp != 0 && rem[sp] == b' ', Error::Token); sp + 1 };
-        // SAFETY: `adv <= bytes.len()` and bytes before the delimiter passed ASCII `TOKEN_MAP` validation.
-        unsafe { bytes.advance(adv) }; Ok(Status::Complete(unsafe { str::from_utf8_unchecked(bytes.slice_skip(1)) }))
-    }
-    #[inline] #[doc(hidden)] pub fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
-        let rem = bytes.as_ref();
-        let Some(sp) = rem.iter().position(|&b| !URI_MAP[b as usize]) else { return Ok(Status::Partial) };
-        ensure!(sp != 0 && rem[sp] == b' ', Error::Token);
-        // SAFETY: `sp < rem.len() == bytes.len()`.
-        let s = str::from_utf8(unsafe { core::slice::from_raw_parts(bytes.as_ptr(), sp) }).map_err(|_| Error::Token)?;
-        // SAFETY: `sp + 1 <= rem.len() == bytes.len()`.
-        unsafe { bytes.advance(sp + 1) }; Ok(Status::Complete(s))
-    }
-    #[cfg(test)] pub(crate) fn is_tchar_range(b: u8) -> bool { matches!(b, b'!' | b'#'..=b'\'' | b'*'..=b'+' | b'-'..=b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'^'..=b'z' | b'|' | b'~') }
+    def_err_enum!(
+        /// Errors returned when parsing or resolving an HTTP `Range`, `Content-Range`, or `If-Range` header.
+        pub enum RangeError {
+            InvalidUnit => "invalid range unit", InvalidSyntax => "invalid byte range syntax", Overflow => "byte range integer overflow",
+            InvalidBounds => "byte range start exceeds end", Empty => "empty range set", TooManyRanges => "too many byte ranges",
+            TooManyOverlaps => "too many overlapping byte ranges",
+        }
+    );
 }

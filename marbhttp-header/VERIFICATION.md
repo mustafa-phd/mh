@@ -85,7 +85,7 @@ errors. A Garden run remains open work for a machine with Docker.
 ## Reproduce
 
 - Normal: `RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3`
-- `no_std`: `cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3` and `cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3`
+- `no_std` (split so H2/H3 `alloc` does not unify onto HTTP/1.x): `cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`, `cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3`, `cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`, and `cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3`
 - Clippy: `cargo clippy --no-deps --workspace --all-targets -- -D warnings`
 - Rustdoc: `cargo test --workspace --doc` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
 - Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
