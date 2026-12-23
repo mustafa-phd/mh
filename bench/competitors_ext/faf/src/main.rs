@@ -35,9 +35,7 @@ mod runner {
     #[inline]
     fn parse_once(buf: &[u8], len: usize) -> (isize, usize, usize) {
         let (mut m, mut ml, mut p, mut pl) = (std::ptr::null(), 0, std::ptr::null(), 0);
-        let c = unsafe {
-            faf_parser::parse_request_path_pipelined_simd(buf.as_ptr() as *const i8, len, &mut m, &mut ml, &mut p, &mut pl)
-        };
+        let c = unsafe { faf_parser::parse_request_path_pipelined_simd(buf.as_ptr() as *const i8, len, &mut m, &mut ml, &mut p, &mut pl) };
         (c, ml, pl)
     }
 

@@ -19,10 +19,7 @@ pub mod lazy;
 pub mod range;
 mod simd;
 pub mod span;
-use span::diagnostic::{
-    scalar_headers, scalar_req_line, scalar_resp_line, version as diag_version, DiagOutcome,
-    HeaderSink,
-};
+use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, version as diag_version, DiagOutcome, HeaderSink};
 
 macro_rules! make_lut {
     ($init:expr, |$i:ident| $body:expr) => {{
@@ -37,8 +34,7 @@ macro_rules! make_lut {
 pub(crate) static TOKEN_MAP: [bool; 256] = make_lut!(false, |i| matches!(
     i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
 ));
-pub(crate) static URI_MAP: [bool; 256] =
-    make_lut!(false, |i| (i >= 0x21 && i != 0x7f) || i >= 0x80);
+pub(crate) static URI_MAP: [bool; 256] = make_lut!(false, |i| (i >= 0x21 && i != 0x7f) || i >= 0x80);
 static HEX_LUT: [u8; 256] = make_lut!(0xFFu8, |i| match i as u8 {
     b'0'..=b'9' => i as u8 - b'0',
     b'a'..=b'f' => i as u8 - b'a' + 10,
@@ -58,15 +54,7 @@ pub enum Error {
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const MSGS: [&str; 7] = [
-            "invalid header name",
-            "invalid header value",
-            "invalid new line",
-            "invalid response status",
-            "invalid token",
-            "too many headers",
-            "invalid HTTP version",
-        ];
+        const MSGS: [&str; 7] = ["invalid header name", "invalid header value", "invalid new line", "invalid response status", "invalid token", "too many headers", "invalid HTTP version"];
         f.write_str(MSGS[*self as usize])
     }
 }
@@ -110,10 +98,7 @@ impl<'b> HeaderSink<'b> for SliceSink<'b> {
     }
     fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) {
         unsafe {
-            self.0.add(idx).write(Header {
-                name: str::from_utf8_unchecked(n.as_slice(buf)),
-                value: v.as_slice(buf),
-            });
+            self.0.add(idx).write(Header { name: str::from_utf8_unchecked(n.as_slice(buf)), value: v.as_slice(buf) });
         }
     }
     fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
@@ -171,53 +156,23 @@ pub struct Response<'headers, 'buf> {
     pub headers: &'headers mut [Header<'buf>],
 }
 
-fn parse_req_core<'b>(
-    req: &mut Request<'_, 'b>,
-    buf: &'b [u8],
-    cfg: &span::SpanConfig,
-    dst: (*mut Header<'b>, usize),
-) -> Result<(usize, usize)> {
+fn parse_req_core<'b>(req: &mut Request<'_, 'b>, buf: &'b [u8], cfg: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
     (req.method, req.path, req.version) = (None, None, None);
     let mut sink = SliceSink(dst.0, dst.1);
-    DiagOutcome::into_compat(
-        scalar_req_line(buf, cfg.allow_multiple_spaces_in_request_line_delimiters, true).and_then(
-            |(ms, ps, ver, pos)| {
-                (req.method, req.path, req.version) = (
-                    Some(unsafe { str::from_utf8_unchecked(ms.as_slice(buf)) }),
-                    Some(unsafe { str::from_utf8_unchecked(ps.as_slice(buf)) }),
-                    Some(ver),
-                );
-                scalar_headers(buf, (pos, 0), &mut sink, cfg, false, None)
-            },
-        ),
-    )
+    DiagOutcome::into_compat(scalar_req_line(buf, cfg.allow_multiple_spaces_in_request_line_delimiters, true).and_then(|(ms, ps, ver, pos)| {
+        (req.method, req.path, req.version) = (Some(unsafe { str::from_utf8_unchecked(ms.as_slice(buf)) }), Some(unsafe { str::from_utf8_unchecked(ps.as_slice(buf)) }), Some(ver));
+        scalar_headers(buf, (pos, 0), &mut sink, cfg, false, None)
+    }))
 }
-fn parse_resp_core<'b>(
-    resp: &mut Response<'_, 'b>,
-    buf: &'b [u8],
-    cfg: &span::SpanConfig,
-    dst: (*mut Header<'b>, usize),
-) -> Result<(usize, usize)> {
+fn parse_resp_core<'b>(resp: &mut Response<'_, 'b>, buf: &'b [u8], cfg: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
     (resp.version, resp.code, resp.reason) = (None, None, None);
     let mut sink = SliceSink(dst.0, dst.1);
-    DiagOutcome::into_compat(
-        scalar_resp_line(
-            buf,
-            cfg.allow_multiple_spaces_in_response_status_delimiters,
-            false,
-            false,
-        )
-        .and_then(|(ver, code, rs, pos)| {
-            let rsl = rs.as_slice(buf);
-            let reason = if rsl.iter().any(|&b| b >= 0x80) {
-                ""
-            } else {
-                unsafe { str::from_utf8_unchecked(rsl) }
-            };
-            (resp.version, resp.code, resp.reason) = (Some(ver), Some(code), Some(reason));
-            scalar_headers(buf, (pos, 0), &mut sink, cfg, true, None)
-        }),
-    )
+    DiagOutcome::into_compat(scalar_resp_line(buf, cfg.allow_multiple_spaces_in_response_status_delimiters, false, false).and_then(|(ver, code, rs, pos)| {
+        let rsl = rs.as_slice(buf);
+        let reason = if rsl.iter().any(|&b| b >= 0x80) { "" } else { unsafe { str::from_utf8_unchecked(rsl) } };
+        (resp.version, resp.code, resp.reason) = (Some(ver), Some(code), Some(reason));
+        scalar_headers(buf, (pos, 0), &mut sink, cfg, true, None)
+    }))
 }
 
 macro_rules! impl_strict_msg {
@@ -264,19 +219,9 @@ impl fmt::Debug for Header<'_> {
 }
 pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
 
-pub fn parse_headers<'b: 'h, 'h>(
-    src: &'b [u8],
-    dst: &'h mut [Header<'b>],
-) -> Result<(usize, &'h [Header<'b>])> {
+pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
     let mut sink = SliceSink(dst.as_mut_ptr(), dst.len());
-    match DiagOutcome::into_compat(scalar_headers(
-        src,
-        (0, 0),
-        &mut sink,
-        &span::SpanConfig::new(),
-        false,
-        None,
-    ))? {
+    match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? {
         Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))),
         Status::Partial => Ok(Status::Partial),
     }
@@ -292,11 +237,7 @@ pub enum ChunkExtError {
 
 #[doc(hidden)]
 #[inline(never)]
-pub fn validate_chunk_ext(
-    s: &[u8],
-    mut i: usize,
-    max_ext: Option<usize>,
-) -> result::Result<usize, ChunkExtError> {
+pub fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result::Result<usize, ChunkExtError> {
     use ChunkExtError as E;
     let total = s.len();
     if i >= total {
@@ -433,12 +374,7 @@ impl<'a> Bytes<'a> {
     #[inline]
     pub fn new(s: &'a [u8]) -> Bytes<'a> {
         let p = s.as_ptr();
-        Bytes {
-            start: p,
-            end: unsafe { p.add(s.len()) },
-            cursor: p,
-            phantom: core::marker::PhantomData,
-        }
+        Bytes { start: p, end: unsafe { p.add(s.len()) }, cursor: p, phantom: core::marker::PhantomData }
     }
     bytes_getters! {
         pos: usize => |s| s.cursor as usize - s.start as usize,
@@ -480,12 +416,7 @@ impl<'a> Bytes<'a> {
     #[inline]
     pub unsafe fn slice_skip(&mut self, k: usize) -> &'a [u8] {
         assert!(k <= self.pos());
-        let h = unsafe {
-            core::slice::from_raw_parts(
-                self.start,
-                self.cursor.sub(k) as usize - self.start as usize,
-            )
-        };
+        let h = unsafe { core::slice::from_raw_parts(self.start, self.cursor.sub(k) as usize - self.start as usize) };
         self.commit();
         h
     }

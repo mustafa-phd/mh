@@ -26,25 +26,11 @@ pub struct LazyHead {
 
 macro_rules! cfg_tier {
     (avx512 $i:item) => {
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(
-                test,
-                all(
-                    target_feature = "avx512f",
-                    target_feature = "avx512bw",
-                    target_feature = "avx2"
-                ),
-                not(any(target_feature = "sse4.2", target_feature = "avx2"))
-            )
-        ))]
+        #[cfg(all(target_arch = "x86_64", any(test, all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx2"), not(any(target_feature = "sse4.2", target_feature = "avx2")))))]
         $i
     };
     (avx2 $i:item) => {
-        #[cfg(all(
-            any(target_arch = "x86", target_arch = "x86_64"),
-            any(test, target_feature = "avx2", not(target_feature = "sse4.2"))
-        ))]
+        #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), any(test, target_feature = "avx2", not(target_feature = "sse4.2"))))]
         $i
     };
     (sse42 $i:item) => {
@@ -158,9 +144,7 @@ fn blank_search_swar(buf: &[u8], hs: usize) -> Option<usize> {
             return Some(j);
         }
         while j + 8 <= tot {
-            let h = swar_zero_mask(
-                u64::from_le_bytes(buf[j..j + 8].try_into().unwrap()) ^ 0x0a0a_0a0a_0a0a_0a0a,
-            );
+            let h = swar_zero_mask(u64::from_le_bytes(buf[j..j + 8].try_into().unwrap()) ^ 0x0a0a_0a0a_0a0a_0a0a);
             if h != 0 {
                 j += (h.trailing_zeros() as usize) / 8;
                 break;
@@ -182,16 +166,8 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
     let over = buf.len() > crate::simd::MAX_TOTAL;
     let head = &buf[..buf.len().min(crate::simd::MAX_TOTAL)];
     let tot = head.len();
-    let (method, path, version, hs) = parse_request_line(head, 0).map_err(|e| {
-        if matches!(e, Error::Incomplete) && over {
-            Error::Invalid
-        } else {
-            e
-        }
-    })?;
-    let mut end = (hs < tot
-        && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')))
-        .then_some(hs);
+    let (method, path, version, hs) = parse_request_line(head, 0).map_err(|e| if matches!(e, Error::Incomplete) && over { Error::Invalid } else { e })?;
+    let mut end = (hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n'))).then_some(hs);
     let mut simd = false;
     if end.is_none() {
         dispatch_simd!(tot,
@@ -201,14 +177,9 @@ pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
             neon: { simd = true; end = unsafe { blank_search_neon(head, hs, tot) }; },
         );
     }
-    let e = end
-        .or_else(|| (!simd).then(|| blank_search_swar(head, hs)).flatten())
-        .ok_or(if over { Error::Invalid } else { Error::Incomplete })?;
+    let e = end.or_else(|| (!simd).then(|| blank_search_swar(head, hs)).flatten()).ok_or(if over { Error::Invalid } else { Error::Incomplete })?;
     let consumed = e + 1 + usize::from(e + 1 < tot && head[e] == b'\r' && head[e + 1] == b'\n');
-    Ok((
-        LazyHead { method, path, version, headers_start: hs as u32, headers_end: e as u32 },
-        consumed,
-    ))
+    Ok((LazyHead { method, path, version, headers_start: hs as u32, headers_end: e as u32 }, consumed))
 }
 
 cfg_tier!(neon #[target_feature(enable = "neon")] #[inline]
@@ -232,10 +203,7 @@ pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool {
     }
     let mut pos = hs;
     while pos + 8 <= he {
-        let mut h = swar_zero_mask(
-            unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u64) }.to_le()
-                ^ 0x0a0a_0a0a_0a0a_0a0a,
-        );
+        let mut h = swar_zero_mask(unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u64) }.to_le() ^ 0x0a0a_0a0a_0a0a_0a0a);
         while h != 0 {
             let nl = pos + (h.trailing_zeros() as usize) / 8;
             if nl + 1 < he && matches!(unsafe { *ptr.add(nl + 1) }, b' ' | b'\t') {
@@ -246,10 +214,7 @@ pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool {
         pos += 8;
     }
     while pos < he {
-        if unsafe { *ptr.add(pos) } == b'\n'
-            && pos + 1 < he
-            && matches!(unsafe { *ptr.add(pos + 1) }, b' ' | b'\t')
-        {
+        if unsafe { *ptr.add(pos) } == b'\n' && pos + 1 < he && matches!(unsafe { *ptr.add(pos + 1) }, b' ' | b'\t') {
             return true;
         }
         pos += 1;
@@ -262,11 +227,7 @@ macro_rules! define_swar_name_ops {
         #[inline(always)]
         fn $forb(w: $ty) -> bool {
             let (a, b, c) = (w ^ ($rep * 0x3a), w ^ ($rep * 0x0d), w ^ ($rep * 0x0a));
-            (((a.wrapping_sub($rep) & !a)
-                | (b.wrapping_sub($rep) & !b)
-                | (c.wrapping_sub($rep) & !c))
-                & ($rep * 0x80))
-                != 0
+            (((a.wrapping_sub($rep) & !a) | (b.wrapping_sub($rep) & !b) | (c.wrapping_sub($rep) & !c)) & ($rep * 0x80)) != 0
         }
         #[inline(always)]
         fn $eq(wa: $ty, wb: $ty) -> bool {
@@ -291,12 +252,7 @@ fn name_eq_ci_impl<const CHK: bool>(hay: &[u8], name: &[u8]) -> bool {
     let (len, hp, np) = (name.len(), hay.as_ptr(), name.as_ptr());
     macro_rules! eq_at {
         ($ty:ty, $forb:ident, $eq:ident, $off:expr) => {{
-            let (wa, wb) = unsafe {
-                (
-                    core::ptr::read_unaligned(hp.add($off) as *const $ty),
-                    core::ptr::read_unaligned(np.add($off) as *const $ty),
-                )
-            };
+            let (wa, wb) = unsafe { (core::ptr::read_unaligned(hp.add($off) as *const $ty), core::ptr::read_unaligned(np.add($off) as *const $ty)) };
             (!CHK || !$forb(wb)) && $eq(wa, wb)
         }};
     }
@@ -311,14 +267,11 @@ fn name_eq_ci_impl<const CHK: bool>(hay: &[u8], name: &[u8]) -> bool {
         return i == len || eq_at!(u64, has_forbidden_u64, swar_eq_ci_u64, len - 8);
     }
     if len >= 4 {
-        return eq_at!(u32, has_forbidden_u32, swar_eq_ci_u32, 0)
-            && (len == 4 || eq_at!(u32, has_forbidden_u32, swar_eq_ci_u32, len - 4));
+        return eq_at!(u32, has_forbidden_u32, swar_eq_ci_u32, 0) && (len == 4 || eq_at!(u32, has_forbidden_u32, swar_eq_ci_u32, len - 4));
     }
     for i in 0..len {
         let (a, b) = unsafe { (*hp.add(i), *np.add(i)) };
-        if (CHK && matches!(b, b':' | b'\r' | b'\n'))
-            || (a != b && ((a ^ b) != 0x20 || (a | 0x20).wrapping_sub(b'a') > 25))
-        {
+        if (CHK && matches!(b, b':' | b'\r' | b'\n')) || (a != b && ((a ^ b) != 0x20 || (a | 0x20).wrapping_sub(b'a') > 25)) {
             return false;
         }
     }
@@ -349,8 +302,7 @@ unsafe fn finish_value_span(ptr: *const u8, vs: usize, mut ve: usize) -> Span {
 #[inline(always)]
 unsafe fn find_eol_swar(ptr: *const u8, mut p: usize, he: usize) -> usize {
     while p + 8 <= he {
-        let h =
-            swar_eol_mask(unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le());
+        let h = swar_eol_mask(unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le());
         if h != 0 {
             return p + (h.trailing_zeros() as usize) / 8;
         }
@@ -473,11 +425,7 @@ macro_rules! check_candidates {
             if pos + $nlen < $he
                 && unsafe { *$ptr.add(pos + $nlen) } == b':'
                 && (unsafe { *$ptr.add(pos + $nlen - 1) } | $lf) == $lt
-                && ($nlen <= 2
-                    || name_eq_ci_unchecked(
-                        unsafe { core::slice::from_raw_parts($ptr.add(pos), $nlen) },
-                        $name,
-                    ))
+                && ($nlen <= 2 || name_eq_ci_unchecked(unsafe { core::slice::from_raw_parts($ptr.add(pos), $nlen) }, $name))
             {
                 let $vs = pos + $nlen + 1;
                 return $on;
@@ -493,8 +441,7 @@ macro_rules! get_header_tail_check {
             let (abp, vm) = if $bp + $w <= $tot {
                 ($bp, ((1 as $ty) << ($he - $bp)) - 1)
             } else {
-                let (abp, sb, eb) =
-                    ($tot - $w, $bp - ($tot - $w) + ($bp == $hs) as usize, $he - ($tot - $w));
+                let (abp, sb, eb) = ($tot - $w, $bp - ($tot - $w) + ($bp == $hs) as usize, $he - ($tot - $w));
                 if sb >= eb {
                     return None;
                 }
@@ -507,11 +454,7 @@ macro_rules! get_header_tail_check {
             let fm: $ty = ($fm) & vm;
             if fm != 0 {
                 let $de = d;
-                let pe: $ty = if abp > $hs {
-                    matches!(unsafe { *$ptr.add(abp - 1) }, b'\n' | b'\r') as $ty
-                } else {
-                    0
-                };
+                let pe: $ty = if abp > $hs { matches!(unsafe { *$ptr.add(abp - 1) }, b'\n' | b'\r') as $ty } else { 0 };
                 let $cand = (($eolm << 1) | pe) & fm;
                 if $cand != 0 {
                     let $base = abp;
@@ -545,11 +488,7 @@ macro_rules! get_header_simd_body {
             let fm: $ty = $mfm;
             if fm != 0 {
                 let $de = d;
-                let pe: $ty = if bp > $hs {
-                    matches!(unsafe { *$ptr.add(bp - 1) }, b'\n' | b'\r') as $ty
-                } else {
-                    0
-                };
+                let pe: $ty = if bp > $hs { matches!(unsafe { *$ptr.add(bp - 1) }, b'\n' | b'\r') as $ty } else { 0 };
                 let cand = (($eolm << 1) | pe) & fm;
                 if cand != 0 {
                     chk!(bp, cand);
@@ -557,19 +496,7 @@ macro_rules! get_header_simd_body {
             }
             bp += $w;
         }
-        get_header_tail_check!(
-            $w,
-            $ty,
-            $ptr,
-            bp,
-            $hs,
-            $he,
-            tot,
-            |$at| $load,
-            |$dt| $tfm,
-            |$de| $eolm,
-            |b, c| chk!(b, c)
-        );
+        get_header_tail_check!($w, $ty, $ptr, bp, $hs, $he, tot, |$at| $load, |$dt| $tfm, |$de| $eolm, |b, c| chk!(b, c));
         None
     }};
 }
@@ -662,11 +589,7 @@ fn get_header_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span
     let (ptr, nlen, mut pos) = (buf.as_ptr(), name.len(), hs);
     while pos < he {
         let le = unsafe { find_eol_swar(ptr, pos, he) };
-        if pos + nlen < le
-            && buf[pos + nlen] == b':'
-            && !buf[pos..pos + nlen].contains(&b':')
-            && buf[pos..pos + nlen].eq_ignore_ascii_case(name)
-        {
+        if pos + nlen < le && buf[pos + nlen] == b':' && !buf[pos..pos + nlen].contains(&b':') && buf[pos..pos + nlen].eq_ignore_ascii_case(name) {
             let vs = unsafe { trim_leading_ows(ptr, pos + nlen + 1, le) };
             return Some(unsafe { finish_value_span(ptr, vs, le) });
         }
@@ -681,21 +604,14 @@ fn get_header_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span
 #[inline(always)]
 fn first_line_match_fast(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span> {
     let (nlen, ptr) = (name.len(), buf.as_ptr());
-    if hs + nlen >= he
-        || unsafe { *ptr.add(hs + nlen) } != b':'
-        || !name_eq_ci_impl::<true>(unsafe { core::slice::from_raw_parts(ptr.add(hs), nlen) }, name)
-    {
+    if hs + nlen >= he || unsafe { *ptr.add(hs + nlen) } != b':' || !name_eq_ci_impl::<true>(unsafe { core::slice::from_raw_parts(ptr.add(hs), nlen) }, name) {
         return None;
     }
     let vs = unsafe { trim_leading_ows(ptr, hs + nlen + 1, he) };
     let swar_end = he.min(vs + 32);
     let mut le = unsafe { find_eol_swar(ptr, vs, swar_end) };
     if le == swar_end && swar_end < he {
-        le = if le + 16 <= he {
-            unsafe { find_eol_simd(ptr, le, he) }
-        } else {
-            unsafe { find_eol_swar(ptr, le, he) }
-        };
+        le = if le + 16 <= he { unsafe { find_eol_simd(ptr, le, he) } } else { unsafe { find_eol_swar(ptr, le, he) } };
     }
     Some(unsafe { finish_value_span(ptr, vs, le) })
 }

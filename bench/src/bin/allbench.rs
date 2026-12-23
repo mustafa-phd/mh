@@ -1,24 +1,10 @@
 use std::hint::black_box;
 use std::time::Duration;
 
-use bench::{
-    bench_ns_per_iter, build_http_request_payloads, finish_or_exit, init_baseline_cli,
-    parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure,
-    BenchReport, BenchRole,
-};
+use bench::{bench_ns_per_iter, build_http_request_payloads, finish_or_exit, init_baseline_cli, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, BenchReport, BenchRole};
 
-fn run(
-    rep: &mut BenchReport,
-    pr: bool,
-    l: &str,
-    n: &str,
-    r: BenchRole,
-    b: &[u8],
-    mut f: impl FnMut(&[u8]) -> usize,
-) {
-    let m = bench_ns_per_iter(Duration::from_millis(30), Duration::from_millis(200), 5, 64, || {
-        f(black_box(b))
-    });
+fn run(rep: &mut BenchReport, pr: bool, l: &str, n: &str, r: BenchRole, b: &[u8], mut f: impl FnMut(&[u8]) -> usize) {
+    let m = bench_ns_per_iter(Duration::from_millis(30), Duration::from_millis(200), 5, 64, || f(black_box(b)));
     if pr {
         println!("{n:<10} len={:<5} {m:>7.1}ns", b.len());
     }
@@ -27,8 +13,7 @@ fn run(
 
 fn main() {
     let Some((cli, pre)) = init_baseline_cli("allbench") else { return };
-    let (pr, mut rep, mut out) =
-        (!cli.json, BenchReport::new("allbench"), marbhttp_header::span::Request::default());
+    let (pr, mut rep, mut out) = (!cli.json, BenchReport::new("allbench"), marbhttp_header::span::Request::default());
     let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
     for (l, buf) in &build_http_request_payloads("med150", false) {
         if pr {

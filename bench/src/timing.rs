@@ -6,13 +6,7 @@ pub fn median(times: &mut [f64]) -> f64 {
     times[times.len() / 2]
 }
 
-pub fn bench_ns_per_iter<F: FnMut() -> usize>(
-    warmup: Duration,
-    round_dur: Duration,
-    rounds: usize,
-    batch_size: usize,
-    mut f: F,
-) -> f64 {
+pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, mut f: F) -> f64 {
     assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
     if !warmup.is_zero() {
         let t = Instant::now();
