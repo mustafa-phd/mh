@@ -1,6 +1,8 @@
 //! Standalone, zero-dependency, `no_std`-capable HTTP/1.x head security validator.
+//!
+//! # Request validation, `SecureConfig`, and `ConnectionSignals`
 //! ```
-//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_request_headers_strict, validate_response_headers};
+//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_request_headers_strict};
 //! let raw = b"GET /ws HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive, upgrade\r\nUpgrade: websocket\r\n\r\n";
 //! let hs = [
 //!     Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 6 } },
@@ -10,10 +12,20 @@
 //! let cfg = SecureConfig::new().with_max_headers(32).with_max_content_length(1 << 20);
 //! let m = validate_request_headers_strict(raw, &hs, &cfg, Some(Span { off: 4, len: 3 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
 //! assert!(m.should_keep_alive_request(1) && m.is_protocol_upgrade());
+//! ```
+//!
+//! # Response validation and RFC 9110 framing
+//! ```
+//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_response_headers};
+//! let cfg = SecureConfig::new();
 //! let r = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone";
 //! let rh = [Header { name: Span { off: 17, len: 14 }, value: Span { off: 33, len: 1 } }];
 //! let rm = validate_response_headers(r, &rh, &cfg, 1, Some(200)).unwrap();
 //! assert_eq!((rm.content_length, rm.should_keep_alive_response(1, Some(200))), (Some(4), true));
+//! let r304 = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n";
+//! let rh304 = [Header { name: Span { off: 27, len: 14 }, value: Span { off: 43, len: 2 } }];
+//! let m304 = validate_response_headers(r304, &rh304, &cfg, 1, Some(304)).unwrap();
+//! assert_eq!((m304.content_length, m304.should_keep_alive_response(1, Some(304))), (Some(42), true));
 //! ```
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -26,28 +38,40 @@ macro_rules! pub_structs {
 pub_structs! {
     /// Byte span (`off`, `len`) into the caller's buffer (8 bytes, `#[repr(C)]`).
     #[repr(C)] #[derive(Default)] struct Span { off: u32, len: u32 } impl {
+        /// Returns the byte slice covered by this span in `buf`.
         #[inline] pub fn as_slice(self, buf: &[u8]) -> &[u8] { &buf[self.as_range()] }
+        /// Returns the byte slice covered by this span in `buf`, or `None` if out of bounds.
         #[inline] pub fn get(self, buf: &[u8]) -> Option<&[u8]> { buf.get(self.off as usize..(self.off as usize).checked_add(self.len as usize)?) }
+        /// Returns `true` when this span has zero length.
         #[inline] pub const fn is_empty(self) -> bool { self.len == 0 }
+        /// Returns the `start..end` byte index range of this span.
         #[inline] pub fn as_range(self) -> core::ops::Range<usize> { let s = self.off as usize; s..s.checked_add(self.len as usize).expect("span range overflow") }
     }
     /// One parsed header as name/value spans.
     #[repr(C)] #[derive(Default)] struct Header { name: Span, value: Span } impl {}
     /// Framing metadata returned by secure head validators.
     struct SecureMetadata { content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+        /// Returns `true` when the request connection should persist for HTTP minor version `v`.
         pub const fn should_keep_alive_request(&self, v: u8) -> bool { self.connection.persists(v) }
+        /// Returns `true` when the response connection should persist for version `v` and status `s`.
         pub const fn should_keep_alive_response(&self, v: u8, s: Option<u16>) -> bool { self.connection.persists(v) && (self.content_length.is_some() || self.is_chunked || matches!(s, Some(c) if no_body_status(c))) }
+        /// Returns `true` when both `Upgrade` and `Connection: upgrade` are present.
         pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
     }
     /// `Complete` payload of `parse_request_secure`.
     struct SecureOutcome { consumed: usize, method: Span, path: Span, version: u8, header_count: usize, content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+        /// Returns `true` when the request connection should persist.
         pub const fn should_keep_alive(&self) -> bool { self.connection.persists(self.version) }
+        /// Returns `true` when both `Upgrade` and `Connection: upgrade` are present.
         pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
     }
     /// `Complete` payload of `parse_response_secure`.
     struct SecureResponseOutcome { consumed: usize, version: u8, code: u16, reason: Span, header_count: usize, content_length: Option<u64>, is_chunked: bool, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+        /// Returns `true` when `Connection` and HTTP version allow persistence for a bodyless response (e.g. `HEAD`).
         pub const fn should_keep_alive_without_body(&self) -> bool { self.connection.persists(self.version) }
+        /// Returns `true` when the response connection should persist given its framing and status code.
         pub const fn should_keep_alive(&self) -> bool { self.should_keep_alive_without_body() && (self.content_length.is_some() || self.is_chunked || no_body_status(self.code)) }
+        /// Returns `true` when the response is a `101 Switching Protocols` upgrade.
         pub const fn is_protocol_upgrade(&self) -> bool { self.code == 101 && self.upgrade.is_some() && self.connection.has_upgrade() }
     }
 }
@@ -63,6 +87,7 @@ pub_enums! {
     enum SecureStatus { Complete(SecureOutcome), Partial }
     /// Result of `parse_response_secure`.
     enum SecureResponseStatus { Complete(SecureResponseOutcome), Partial }
+    /// Security-relevant header-name classification returned by [`classify_name`].
     enum NameKind { Other, Host, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
 }
 
@@ -71,7 +96,9 @@ macro_rules! define_secure_config {
         /// Tunable fail-closed configuration for secure HTTP/1.x head validation.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureConfig { $(#[doc = $doc] pub $f: $t,)* }
         impl SecureConfig {
+            /// Creates a fail-closed configuration with default security limits.
             pub const fn new() -> Self { Self { $($f: $d,)* } }
+            /// Returns `true` if any response leniency option is enabled.
             pub const fn has_response_leniency(&self) -> bool { self.allow_spaces_after_response_header_name || self.allow_multiple_spaces_in_response_status || self.allow_relaxed_response_header_values }
             $(#[doc = $doc] pub const fn $w(mut self, $f: $t) -> Self { self.$f = $f; self })*
         }
@@ -157,8 +184,11 @@ m!(items
     /// 1-byte bitfield of `Connection` header tokens observed during validation.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ConnectionSignals(u8);
     impl ConnectionSignals {
+        /// Returns `true` if `Connection` included `keep-alive`.
         #[inline] pub const fn has_keep_alive(self) -> bool { (self.0 & 1) != 0 }
+        /// Returns `true` if `Connection` included `close`.
         #[inline] pub const fn has_close(self) -> bool { (self.0 & 2) != 0 }
+        /// Returns `true` if `Connection` included `upgrade`.
         #[inline] pub const fn has_upgrade(self) -> bool { (self.0 & 4) != 0 }
         #[inline] const fn persists(self, v: u8) -> bool { !self.has_close() && (v >= 1 || self.has_keep_alive()) }
     }
@@ -173,13 +203,11 @@ pub mod _swar {
     m!(items
         pub const fn pack8(s: &[u8], at: usize) -> u64 { let (mut w, mut i) = (0u64, 0); while i < 8 { if at + i < s.len() { w |= (s[at + i] as u64) << (8 * i); } i += 1; } w }
         pub const NAME_HOST: u64 = pack8(b"host", 0);
-        pub const NAME_CONTENT_LENGTH: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 8));
         const CL: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 6));
         const TE: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 9));
         pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020;
         const H8: u64 = 0x8080_8080_8080_8080;
         #[inline(always)] pub fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }
-        #[inline(always)] pub fn swar_alnum_hyphen_masked(w: u64, mask: u64) -> bool { if (w & H8) != 0 { return false; } let (f, z) = (w | LOWER, w ^ (b'-' as u64 * 0x0101_0101_0101_0101)); let a = f.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !f.wrapping_add(0x0505_0505_0505_0505); let d = w.wrapping_add(0x5050_5050_5050_5050) & !w.wrapping_add(0x4646_4646_4646_4646); let h = !(((z & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f) | z); ((a | d | h) & H8 & mask) == mask }
         #[inline(always)] pub fn is_content_length_14(n: &[u8]) -> bool { n.len() == 14 && (m!(le u64, n, 0) | 0x0020_2020_2020_2020) == CL.0 && (m!(le u64, n, 6) | 0x2020_2020_2020_0020) == CL.1 }
         #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (m!(le u64, n, 0) | LOWER) == TE.0 && (m!(le u64, n, 9) | LOWER) == TE.1 }
     );
@@ -203,49 +231,95 @@ const LEN_MASK: [[u8; 16]; 17] = {
 m!(items
     fn is_unres(b: u8) -> bool { matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=') }
     #[inline(always)] fn bad_alnum(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-')) }
-    #[inline(always)] fn bad_host(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-').min(c[i] ^ b'.')) }
+    #[inline(always)] fn bad_host(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i].wrapping_sub(b'-').saturating_sub(1))) }
+    #[inline(always)] fn dot_mask_16(c: &[u8; 16]) -> u16 { let (d, mut mask) = (m!(m16 i => u8::from(c[i] == b'.')), 0u16); for (i, &x) in d.iter().enumerate() { mask |= (x as u16) << i; } mask }
     #[inline(always)] fn bad_val(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => c[i].wrapping_sub(0x20).saturating_sub(0x5e)) }
     #[inline(always)] fn bad_pchar(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(0x26).saturating_sub(25) | u8::from((c[i] | 2) == b'>')).min(c[i] ^ b'_')) }
     #[inline(always)] fn scan_ge16(v: &[u8], f: fn(&[u8; 16]) -> [u8; 16]) -> bool {
-        let (mut s, l) = (v, v.len());
+        let l = v.len();
+        if l <= 32 {
+            return !m!(nz if l == 16 { f(m!(c16 v, 0)) } else { m!(or16 f(m!(c16 v, 0)), f(m!(c16 v, l - 16))) });
+        }
+        let mut s = v;
         while s.len() >= 64 {
             let (a, b, c, d) = (f(m!(c16 s, 0)), f(m!(c16 s, 16)), f(m!(c16 s, 32)), f(m!(c16 s, 48)));
             if m!(nz m!(or16 m!(or16 a, b), m!(or16 c, d))) { return false; }
             s = &s[64..];
         }
-        let mut bad = if l <= 32 || (l & 15) != 0 { f(m!(c16 v, l - 16)) } else { [0u8; 16] };
-        while s.len() >= 16 { bad = m!(or16 bad, f(m!(c16 s, 0))); s = &s[16..]; }
-        !m!(nz bad)
+        if s.len() >= 32 {
+            if m!(nz m!(or16 f(m!(c16 s, 0)), f(m!(c16 s, 16)))) { return false; }
+            s = &s[32..];
+        }
+        if s.len() >= 16 {
+            if m!(nz f(m!(c16 s, 0))) { return false; }
+            s = &s[16..];
+        }
+        s.is_empty() || !m!(nz f(m!(c16 v, l - 16)))
     }
     #[inline(always)] fn classify_name_kind(n: &[u8]) -> NameKind {
         use NameKind::*;
-        match n.len() {
-            4 if m!(eq4 n, 0, b"host") => Host,
-            7 if m!(eq4 n, 0, b"upgr") && m!(eq4 n, 3, b"rade") => Upgrade,
-            10 if m!(eq8 n, 0, b"connecti") && (m!(le u16, n, 8) | 0x2020) == u16::from_le_bytes(*b"on") => Connection,
-            14 if _swar::is_content_length_14(n) => ContentLength,
-            14 if n[4] == b'2' && n[5] == b'-' && m!(eq4 n, 0, b"http") && m!(eq8 n, 6, b"settings") => Http2Settings,
-            17 if _swar::is_transfer_encoding_17(n) => TransferEncoding,
-            _ => Other,
+        let nl = n.len();
+        if nl <= 10 {
+            if nl == 4 && m!(eq4 n, 0, b"host") { return Host; }
+            if nl == 10 && m!(eq8 n, 0, b"connecti") && (m!(le u16, n, 8) | 0x2020) == u16::from_le_bytes(*b"on") { return Connection; }
+            if nl == 7 && m!(eq4 n, 0, b"upgr") && m!(eq4 n, 3, b"rade") { return Upgrade; }
+        } else if nl == 14 {
+            if _swar::is_content_length_14(n) { return ContentLength; }
+            if n[4] == b'2' && n[5] == b'-' && m!(eq4 n, 0, b"http") && m!(eq8 n, 6, b"settings") { return Http2Settings; }
+        } else if nl == 17 && _swar::is_transfer_encoding_17(n) {
+            return TransferEncoding;
         }
+        Other
     }
     #[cold] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> { m!(ok n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName); Ok(n.contains(&b'_')) }
-    #[inline(always)] fn has_us_fast(b: &[u8], no: usize, nl: usize) -> Option<bool> {
-        match nl {
-            1..=8 if no + 8 <= b.len() => Some(_swar::word_has_mask(m!(le u64, b, no) & (u64::MAX >> (64 - 8 * nl)), b'_') != 0),
-            9..=16 if no + 16 <= b.len() => Some(m!(mnz m!(m16 i => u8::from(m!(c16 b, no)[i] == b'_')), nl)),
-            17..=32 => Some(m!(nz m!(m16 i => u8::from(m!(c16 b, no)[i] == b'_') | u8::from(m!(c16 b, no + nl - 16)[i] == b'_')))),
-            _ => None,
+    #[inline(always)] fn classify_name_trusted_with<R>(b: &[u8], no: usize, nl: usize, mut on_kind: impl FnMut(NameKind) -> R) -> Option<R> {
+        use NameKind::*;
+        if nl == 0 { return None; }
+        if nl <= 8 {
+            if no + 8 > b.len() { return None; }
+            let w0 = m!(le u64, b, no) & (u64::MAX >> (64 - 8 * nl));
+            if _swar::word_has_mask(w0, b'_') != 0 { return None; }
+            return Some(if nl == 4 && (w0 | 0x2020_2020) == _swar::NAME_HOST { on_kind(Host) }
+                else if nl == 7 && (w0 | 0x0020_2020_2020_2020) == _swar::pack8(b"upgrade", 0) { on_kind(Upgrade) }
+                else { on_kind(Other) });
         }
+        if nl <= 16 {
+            if no + 16 > b.len() { return None; }
+            let (w0, w1) = (m!(le u64, b, no), m!(le u64, b, no + 8) & (u64::MAX >> (64 - 8 * (nl - 8))));
+            if (_swar::word_has_mask(w0, b'_') | _swar::word_has_mask(w1, b'_')) != 0 { return None; }
+            return Some(if nl == 10 && (w0 | _swar::LOWER) == _swar::pack8(b"connecti", 0) && (w1 | 0x2020) == _swar::pack8(b"on", 0) { on_kind(Connection) }
+                else if nl == 14 {
+                    let f1 = w1 | 0x0000_2020_2020_2020;
+                    if (w0 | 0x0020_2020_2020_2020) == _swar::pack8(b"content-", 0) && f1 == _swar::pack8(b"length", 0) { on_kind(ContentLength) }
+                    else if (w0 | 0x2020_0000_2020_2020) == _swar::pack8(b"http2-se", 0) && f1 == _swar::pack8(b"ttings", 0) { on_kind(Http2Settings) }
+                    else { on_kind(Other) }
+                } else { on_kind(Other) });
+        }
+        if nl == 17 {
+            let (w0, w1, last) = (m!(le u64, b, no), m!(le u64, b, no + 8), b[no + 16]);
+            if (_swar::word_has_mask(w0, b'_') | _swar::word_has_mask(w1, b'_')) != 0 || last == b'_' { return None; }
+            return Some(if (w0 | _swar::LOWER) == _swar::pack8(b"transfer", 0) && (w1 | 0x2020_2020_2020_2000) == _swar::pack8(b"-encodin", 0) && (last | 0x20) == b'g' { on_kind(TransferEncoding) } else { on_kind(Other) });
+        }
+        if nl <= 32 {
+            let us = m!(nz m!(m16 i => u8::from(m!(c16 b, no)[i] == b'_') | u8::from(m!(c16 b, no + nl - 16)[i] == b'_')));
+            return (!us).then(|| on_kind(Other));
+        }
+        None
+    }
+    #[inline(always)] fn classify_name_trusted(b: &[u8], no: usize, nl: usize) -> (bool, NameKind) {
+        if let Some(k) = classify_name_trusted_with(b, no, nl, |k| k) { return (false, k); }
+        let n = &b[no..no + nl];
+        let us = n.contains(&b'_');
+        (us, if us || nl > 17 { NameKind::Other } else { classify_name_kind(n) })
     }
     #[inline(always)] fn classify_name_core<const T: bool>(b: &[u8], no: usize, nl: usize) -> Result<(bool, NameKind), SecureError> {
         if nl == 0 { m!(ok !T, SecureError::MalformedHeaderName); return Ok((false, NameKind::Other)); }
+        if !T { return Ok(classify_name_trusted(b, no, nl)); }
         let n = &b[no..no + nl];
-        let us = if !T { has_us_fast(b, no, nl).unwrap_or_else(|| n.contains(&b'_')) }
-            else if nl <= 16 && no + 16 <= b.len() { m!(mnz bad_alnum(m!(c16 b, no)), nl) && validate_tchar_slow(n)? }
+        let us = if nl <= 16 && no + 16 <= b.len() { m!(mnz bad_alnum(m!(c16 b, no)), nl) && validate_tchar_slow(n)? }
             else if (17..=32).contains(&nl) { m!(nz m!(or16 bad_alnum(m!(c16 n, 0)), bad_alnum(m!(c16 n, nl - 16)))) && validate_tchar_slow(n)? }
             else { validate_tchar_slow(n)? };
-        Ok((us, classify_name_kind(n)))
+        Ok((us, if us || nl > 17 { NameKind::Other } else { classify_name_kind(n) }))
     }
     #[inline(always)] fn span_bytes(buf: &[u8], s: Span) -> Result<&[u8], SecureError> { s.get(buf).ok_or(SecureError::Parse(ParseError::Invalid)) }
     #[inline(always)] fn parse_cl_le19(v: &[u8]) -> Option<u64> { v.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then_some(n * 10 + d as u64) }) }
@@ -276,12 +350,11 @@ m!(items
     fn hex2_ok(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| x[0].is_ascii_hexdigit() && x[1].is_ascii_hexdigit()) }
 );
 
-fn ipv4_check<const LZ: bool>(s: &[u8]) -> bool {
+fn ipv4_embedded(s: &[u8]) -> bool {
     let mut n = 0;
     let ok = s.split(|&b| b == b'.').all(|p| {
         n += 1;
-        let lz = LZ || p.len() == 1 || p.first() != Some(&b'0');
-        (1..=3).contains(&p.len()) && lz && parse_cl_le19(p).is_some_and(|v| v <= 255)
+        (1..=3).contains(&p.len()) && parse_cl_le19(p).is_some_and(|v| v <= 255)
     });
     (7..=15).contains(&s.len()) && ok && n == 4
 }
@@ -299,7 +372,7 @@ fn ipv6_valid(s: &[u8]) -> bool {
         let (lh, mut it) = (i == 1 || r.is_none(), h.split(|&b| b == b':').peekable());
         while let Some(seg) = it.next() {
             let v4 = lh && it.peek().is_none() && seg.contains(&b'.');
-            let d = if v4 && ipv4_check::<true>(seg) {
+            let d = if v4 && ipv4_embedded(seg) {
                 2
             } else if !v4 && (1..=4).contains(&seg.len()) && seg.iter().all(u8::is_ascii_hexdigit) {
                 1
@@ -314,6 +387,48 @@ fn ipv6_valid(s: &[u8]) -> bool {
     } else {
         g == 8
     }
+}
+#[inline(always)]
+fn parse_v4_oct(s: &[u8], i: &mut usize) -> bool {
+    let l = s.len();
+    if *i >= l {
+        return false;
+    }
+    let d0 = s[*i].wrapping_sub(b'0');
+    if d0 > 9 {
+        return false;
+    }
+    *i += 1;
+    if d0 == 0 || *i >= l || s[*i] == b'.' {
+        return true;
+    }
+    let d1 = s[*i].wrapping_sub(b'0');
+    if d1 > 9 {
+        return false;
+    }
+    let v = d0 as u32 * 10 + d1 as u32;
+    *i += 1;
+    if *i >= l || s[*i] == b'.' {
+        return true;
+    }
+    let d2 = s[*i].wrapping_sub(b'0');
+    if d2 > 9 || v * 10 + d2 as u32 > 255 {
+        return false;
+    }
+    *i += 1;
+    true
+}
+fn fast_canonical_ipv4(s: &[u8]) -> bool {
+    let (l, mut i) = (s.len(), 0);
+    (7..=15).contains(&l)
+        && (0..3).all(|_| {
+            parse_v4_oct(s, &mut i) && i < l && s[i] == b'.' && {
+                i += 1;
+                true
+            }
+        })
+        && parse_v4_oct(s, &mut i)
+        && i == l
 }
 #[inline(always)]
 fn host_fast_ok(v: &[u8]) -> bool {
@@ -348,26 +463,23 @@ fn host_fast_ok(v: &[u8]) -> bool {
             0
         }
     } else {
-        let (mut i, mut pd, mut ld, mut le) = (0usize, false, 0u64, 0usize);
+        let (mut i, mut ph, mut ld, mut le) = (0usize, 0u16, 0u16, 0usize);
         loop {
             let c = m!(c16 s, i);
-            let (dl, dh) = (_swar::word_has_mask(m!(le u64, c, 0), b'.'), _swar::word_has_mask(m!(le u64, c, 8), b'.'));
-            let adj = ((dl & (dl >> 8)) | (dh & (dh >> 8))) != 0 || (pd && (dl & 0x80) != 0) || ((dl >> 63) != 0 && (dh & 0x80) != 0);
-            if m!(nz bad_host(c)) || adj {
+            let dots = dot_mask_16(c);
+            if m!(nz bad_host(c)) || ((dots & (dots >> 1)) | (ph & (dots & 1))) != 0 {
                 return false;
             }
-            if dh != 0 {
-                (ld, le) = (dh, i + 16);
-            } else if dl != 0 {
-                (ld, le) = (dl, i + 8);
+            if dots != 0 {
+                (ld, le) = (dots, i + 16);
             }
             if i + 16 == sl {
                 break;
             }
-            (pd, i) = if i + 32 <= sl { ((dh >> 63) != 0, i + 16) } else { (false, sl - 16) };
+            (ph, i) = if i + 32 <= sl { (dots >> 15, i + 16) } else { (0, sl - 16) };
         }
         if ld != 0 {
-            le - (ld.leading_zeros() as usize >> 3)
+            le - ld.leading_zeros() as usize
         } else {
             0
         }
@@ -375,21 +487,40 @@ fn host_fast_ok(v: &[u8]) -> bool {
     !s[ls].is_ascii_digit()
 }
 #[inline(never)]
+fn host_fast_ok_outline(v: &[u8]) -> bool {
+    host_fast_ok(v)
+}
+#[inline(never)]
 fn host_valid_digit_end(v: &[u8]) -> bool {
     if v[0] == b'[' {
         return host_valid_slow(v);
     }
-    let b = v.len().saturating_sub(6);
-    let h = match v[b..].iter().rposition(|&c| c == b':') {
-        Some(d) if b + d > 0 && parse_port(&v[b + d + 1..]) => &v[..b + d],
-        Some(_) => return host_valid_slow(v),
+    let (l, mut i, mut port, mut mul, mut col) = (v.len(), v.len(), 0u32, 1u32, None);
+    let b = l.saturating_sub(6);
+    while i > b {
+        i -= 1;
+        let c = v[i];
+        if c == b':' {
+            col = Some(i);
+            break;
+        }
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        port += (d as u32) * mul;
+        mul *= 10;
+    }
+    let h = match col {
+        Some(c) if c == 0 || port > 65_535 => return host_valid_slow(v),
+        Some(c) => &v[..c],
         None => v,
     };
     let hd = h.strip_suffix(b".").filter(|_| h.len() > 1).unwrap_or(h);
-    (h[h.len() - 1].is_ascii_digit() && ipv4_check::<false>(hd)) || host_fast_ok(h) || host_valid_slow(v)
+    (h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(hd)) || host_fast_ok_outline(h) || host_valid_slow(v)
 }
 /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986.
-#[inline(always)]
+#[inline]
 pub fn host_valid(v: &[u8]) -> bool {
     let l = v.len();
     l > 0 && l <= 255 && if v[l - 1].is_ascii_digit() { host_valid_digit_end(v) } else { host_fast_ok(v) || host_valid_slow(v) }
@@ -498,11 +629,37 @@ fn pchar_scalar(pq: &[u8], br: bool) -> bool {
     }
     true
 }
+#[cold]
+#[inline(never)]
+fn pchar_hybrid(pq: &[u8], br: bool) -> bool {
+    let (mut i, len) = (0usize, pq.len());
+    while len - i >= 16 {
+        let bits = u128::from_le_bytes(bad_pchar(m!(c16 pq, i)));
+        if bits == 0 {
+            i += 16;
+            continue;
+        }
+        i += (bits.trailing_zeros() >> 3) as usize;
+        let b = pq[i];
+        let ok = is_unres(b) || matches!(b, b':' | b'@' | b'/' | b'?') || (br && b"\"<>\\^`{|}[]".contains(&b));
+        i += if b == b'%' && hex2_ok(pq, i) {
+            3
+        } else if ok {
+            1
+        } else {
+            return false;
+        };
+    }
+    i >= len || pchar_scalar(&pq[i..], br)
+}
 #[inline(always)]
 fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
     let pq = &buf[off..off + len];
-    let fast = if len < 16 { buf.len() - off >= 16 && !m!(mnz bad_pchar(m!(c16 buf, off)), len) } else { scan_ge16(pq, bad_pchar) };
-    fast || pchar_scalar(pq, br)
+    if len < 16 {
+        (buf.len() - off >= 16 && !m!(mnz bad_pchar(m!(c16 buf, off)), len)) || pchar_scalar(pq, br)
+    } else {
+        scan_ge16(pq, bad_pchar) || pchar_hybrid(pq, br)
+    }
 }
 fn strip_def_port<'a>(h: &'a [u8], sch: &[u8]) -> &'a [u8] {
     let h = h.strip_suffix(b":").filter(|_| h.len() > 1).unwrap_or(h);
@@ -610,10 +767,15 @@ m!(items
 impl FramingState {
     const SEC_LEN_MASK: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
     m!(items
+        /// Creates a request framing validator from `cfg`.
         #[inline] pub fn new(cfg: &SecureConfig) -> Self { Self::init(false, cfg) }
+        /// Creates a response framing validator from `cfg`.
         #[inline] pub fn new_response(cfg: &SecureConfig) -> Self { Self::init(true, cfg) }
+        /// Returns the first framing error recorded so far, if any.
         #[inline] pub fn error(&self) -> Option<SecureError> { self.error }
+        /// Returns `true` if all observed line endings were strict CRLF.
         #[inline] pub fn crlf_ok(&self) -> bool { self.crlf_ok }
+        /// Records whether a line ending was strict CRLF.
         #[inline(always)] pub fn record_crlf(&mut self, crlf: bool) { self.crlf_ok &= crlf; }
         #[inline(always)] fn init(resp: bool, c: &SecureConfig) -> Self {
             let f = |b, m| u16::from(b) * m;
@@ -636,10 +798,15 @@ impl FramingState {
         #[inline(always)] pub fn header(&mut self, buf: &[u8], name: Span, value: Span, ver: u8, crlf: bool) {
             self.crlf_ok &= crlf;
             if self.error.is_some() { return; }
+            if name.len > self.max_name || value.len > self.max_value { self.header_slow(buf, name, value, ver); return; }
             let (no, nl) = (name.off as usize, name.len as usize);
             if (no as u64 + nl as u64) > buf.len() as u64 { self.error = Some(SecureError::Parse(ParseError::Invalid)); return; }
-            if nl > 0 && nl <= 32 && has_us_fast(buf, no, nl) == Some(false) { let _ = self.no_us_one(buf, Header { name, value }, ver, self.max_name, self.max_value); }
-            else { self.header_slow(buf, name, value, ver); }
+            if nl == 0 { return; }
+            let ok = classify_name_trusted_with(buf, no, nl, |k| {
+                let vb = if matches!(k, NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding) { value.get(buf) } else { Some(&[][..]) };
+                vb.is_some_and(|s| self.try_fast_slice(value, s, ver, k))
+            });
+            if ok != Some(true) { self.header_slow(buf, name, value, ver); }
         }
         #[inline(always)] fn no_us_one(&mut self, buf: &[u8], h: Header, ver: u8, mn: u32, mv: u32) -> bool {
             if h.name.len > mn || h.value.len > mv { self.header_slow(buf, h.name, h.value, ver); return false; }
@@ -718,7 +885,7 @@ impl FramingState {
                     m!(ok!((cl || te) && eq_ignore_case(m, b"CONNECT")), UnexpectedBody);
                     if let Some(p) = path { validate_target(buf, m, p, host_opt, self.max_target, has(FS_BR))?; }
                 }
-            } else { m!(ok!(matches!(status, Some(s) if no_body_status(s)) && (cl || te)), UnexpectedBody); }
+            } else { m!(ok!matches!(status, Some(s) if ((s < 200 || s == 204) && (cl || te)) || (s == 304 && te)), UnexpectedBody); }
             Ok(SecureMetadata { content_length: cl.then_some(self.cl_value), is_chunked: has(FS_CHUNK), host: host_opt, upgrade: has(FS_UPG).then_some(self.upgrade_span), h2c_upgrade: (f & (FS_H2 | FS_H2C)) == (FS_H2 | FS_H2C), connection: ConnectionSignals(((f >> 13) & 0x7) as u8) })
         }
     );
@@ -778,18 +945,20 @@ m!(items
             chk!(nl <= mn && vl <= mv, SecureError::TooLarge);
             chk!(nl != 0, SecureError::MalformedHeaderName);
             if crlf && buf.get(vo + vl..vo + vl + 2) != Some(b"\r\n") { if let Err(e) = check_eol_slow(buf, vo + vl, false) { return fr.fail(buf, e); } }
-            let (vs, vb, us, nk) = if T {
-                let (us, nk) = classify_name_core::<false>(buf, no, nl).unwrap_or((false, NameKind::Other));
-                (h.value, &buf[vo..vo + vl], us, nk)
-            } else {
-                let (vb, s) = trim_slice(&buf[vo..vo + vl], vo);
-                let ok = if resp && cfg.allow_relaxed_response_header_values { !vb.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) }
-                    else if vb.len() <= 16 { (s + 16 <= buf.len() && !m!(mnz bad_val(m!(c16 buf, s)), vb.len())) || value_control_free_scalar(vb) }
-                    else { scan_ge16(vb, bad_val) || value_control_free_scalar(vb) };
-                chk!(ok, SecureError::MalformedHeaderValue);
-                let (us, nk) = match classify_name_core::<true>(buf, no, nl) { Ok(p) => p, Err(e) => return fr.fail(buf, e) };
-                (Span { off: s as u32, len: vb.len() as u32 }, vb, us, nk)
-            };
+            if T {
+                if classify_name_trusted_with(buf, no, nl, |nk| fr.try_fast_slice(h.value, &buf[vo..vo + vl], ver, nk)) != Some(true) {
+                    fr.header_slow(buf, h.name, h.value, ver);
+                    if let Some(e) = fr.error { return Err(e); }
+                }
+                continue;
+            }
+            let (vb, s) = trim_slice(&buf[vo..vo + vl], vo);
+            let ok = if resp && cfg.allow_relaxed_response_header_values { !vb.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) }
+                else if vb.len() <= 16 { (s + 16 <= buf.len() && !m!(mnz bad_val(m!(c16 buf, s)), vb.len())) || value_control_free_scalar(vb) }
+                else { scan_ge16(vb, bad_val) || value_control_free_scalar(vb) };
+            chk!(ok, SecureError::MalformedHeaderValue);
+            let (us, nk) = match classify_name_core::<true>(buf, no, nl) { Ok(p) => p, Err(e) => return fr.fail(buf, e) };
+            let vs = Span { off: s as u32, len: vb.len() as u32 };
             if (nk != NameKind::Other || us) && (us || !fr.try_fast_slice(vs, vb, ver, nk)) { if let Err(e) = fr.apply_cold(&buf[no..no + nl], vb, vs, ver, (us, nk)) { return fr.fail(buf, e); } }
         }
         if let Some(last) = crlf.then(|| hs.last()).flatten() {
@@ -842,6 +1011,30 @@ mod tests {
             fn resp(b: &[u8], c: &SecureConfig, v: u8, s: Option<u16>, pre: bool) -> Res { let hs = split(b, pre); if pre { validate_preparsed_response_headers(b, &hs, c, v, s) } else { validate_response_headers(b, &hs, c, v, s) } }
             fn feed(b: &[u8], c: &SecureConfig, v: u8, st: Option<Option<u16>>) -> Res { let mut f = if st.is_some() { FramingState::new_response(c) } else { FramingState::new(c) }; for h in split(b, true) { f.header(b, h.name, h.value, v, true); } match st { Some(s) => f.finish(b, None, None, v, s), None => { let (m, p) = rline(b); f.finish(b, Some(m), Some(p), v, None) } } }
             fn parity(r: &[u8], ver: u8, cf: &SecureConfig) { let (hs, mut f, mut o, mut b, m0, p0) = (split(r, true), FramingState::new(cf), FramingState::new(cf), FramingState::new(cf), Some(sp(0, 3)), Some(sp(4, 1))); o.record_crlf(true); b.record_crlf(true); for &h in &hs { f.header(r, h.name, h.value, ver, true); o.header_no_underscores(r, h.name, h.value, ver); } b.headers_no_underscores(r, &hs, ver); let exp = f.finish(r, m0, p0, ver, None); assert_eq!((o.error(), b.error(), o.finish(r, m0, p0, ver, None), b.finish(r, m0, p0, ver, None)), (f.error(), f.error(), exp, exp)); }
+            fn ref_ip_part(p: &[u8]) -> Option<(u64, bool)> {
+                let (r, d, dec) = if p.len() >= 2 && p[0] == b'0' && (p[1] | 0x20) == b'x' { (16u32, &p[2..], false) } else if p.len() > 1 && p[0] == b'0' { (8, p, false) } else { (10, p, true) };
+                (!d.is_empty()).then(|| d.iter().try_fold(0u64, |v, &b| v.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64)).map(|v| (v, dec))).flatten()
+            }
+            fn ref_host_valid(v: &[u8]) -> bool {
+                if v.is_empty() || v.len() > 255 || !v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) { return false; }
+                if v[0] == b'[' { let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false }; return ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..]))); }
+                if v.iter().any(|&b| b == b'[' || b == b']') { return false; }
+                let (h, p) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
+                if p.is_some_and(|x| x.contains(&b':') || !parse_port(x)) || h.is_empty() { return false; }
+                let h = if h.len() > 1 && h[h.len() - 1] == b'.' { &h[..h.len() - 1] } else { h };
+                let parts: Vec<&[u8]> = h.split(|&b| b == b'.').collect();
+                if parts.len() <= 4 && !parts.iter().any(|x| x.is_empty()) {
+                    if let Some(ps) = parts.iter().map(|x| ref_ip_part(x)).collect::<Option<Vec<_>>>() {
+                        let (n, all_dec) = (ps.len(), ps.iter().all(|x| x.1));
+                        if ps[..n - 1].iter().all(|x| x.0 <= 255) && ps[n - 1].0 < 256u64.pow((5 - n) as u32) && !(n == 4 && all_dec) { return false; }
+                    }
+                }
+                let last = *parts.last().unwrap();
+                if ref_ip_part(last).is_some() || (!last.is_empty() && last.iter().all(u8::is_ascii_digit)) || (last.len() >= 2 && last[0] == b'0' && (last[1] | 0x20) == b'x') {
+                    if !(parts.len() == 4 && parts.iter().all(|x| (1..=3).contains(&x.len()) && x.iter().all(u8::is_ascii_digit) && (x.len() == 1 || x[0] != b'0') && x.iter().fold(0u32, |a, &b| a * 10 + (b - b'0') as u32) <= 255)) { return false; }
+                }
+                parts.iter().all(|l| (1..=63).contains(&l.len()) && { let mut i = 0; while i < l.len() { if l[i] == b'%' { if !hex2_ok(l, i) { return false; } i += 3; } else { i += 1; } } true })
+            }
         };
         (err $f:expr; $($s:expr => $e:expr),* $(,)?) => { $(for x in pipes($s) { assert_eq!($f(x), Err($e)); })* };
         (ok $f:expr; $($s:expr),* $(,)?) => { $(for x in pipes($s) { assert!($f(x).is_ok()); })* };
@@ -862,16 +1055,20 @@ mod tests {
         th!(run
             let ok_h = b"a a.b api.io localhost example.com dead.beef sub-1.Example.COM api-v2.internal.service.example.com 123.example.com example.123.com 3com.example example.3com a1.example a.b-c.d1 a. example.com. example.com.:80 example.com.: a.com: example.com:80 example.com:0 example.com:65535 example.com:8080 a:80 www.kittyhell.com www.kittyhell.com:8080 a2345678901234567 a2345678.b12345678 sub.domain.example.com sub12.domain.example.com:443 0.0.0.0 0.0.0.0:0 1.2.3.4 1.2.3.4. 1.2.3.4.: 1.2.3.4:8080 10.0.0.1:00080 127.0.0.1 127.0.0.1. 127.0.0.1: 127.0.0.1:80 127.0.0.1.:8090 127.0.0.1:65535 255.255.255.255:65535 [::] [::1] [::1]: [::1]:443 [::1]:65535 [2001:db8::1] [2001:db8:85a3:0:0:8a2e:370:7334]:8080 [1:2:3:4:5:6:7:8] [1:2:3:4:5:6::7] [fe80::1]:8080 [::ffff:01.2.3.4] [::ffff:192.0.2.1]:443 foo_bar.example.com foo~bar.example.com foo%20bar.example.com foo%2Fbar.com:8080";
             let bad_h = b". .. .example.com example..com example.com.. .:80 ..:80 example..com:80 : :80 example.com:65536 example.com:99999 example.com:000080 example.com:abc example.com:80a a:b:80 example.com::80 0 01 0177.0.0.1 0177.0.0.1. 0177.0.0.1:80 127.0.0.01 127.00.0.1:80 018.0.0.1 0x7f.0.0.1 0x7f000001 0x7f.1 2130706433 127.1 127.0.1 1.2.3:80 127.0.0.256 1.2.3.256:80 256.1.1.1 1a.2.3.4 1.2.3.4.5:80 example.123 example.123. example.123:80 foo.999 123.example.456 a.0x7f example.0x10 a2345678.012345678 a23456789012345..a a234567890123456..cdefgh a23456789012345/example 127.0.0.1:65536 127.0.0.1:000080 127.0.0.1:80:90 127.0.0.1..:80 999999999999999999999 1.2.3.99999999999999:80 [::ffff:1.2.3.99999999999999] [ ] [] [::1 ::1] [::1]x [::1]:65536 [::1]:abc [::1%eth0] [::1%25eth0] [:::1] [::1:] [:1::] [1::2::3] [2001:db8::gggg] [2001:db8::12345] [1:2:3:4:5:6:7] [1:2:3:4:5:6:7::8] [1:2:3:4:5:6:7:8::] [::1:2:3:4:5:6:7:8] [1:2:3:4:5:6:7:8:9] [::ffff:192.0.2.256] [::ffff:192.0.2.1:80] example.com/path example.com?q=1 example.com#frag user@example.com example.com\\foo foo[bar].com foo]bar.com foo%2.com foo%zz.com foo%.com";
-            for h in toks(ok_h) { assert!(host_valid(h) && host_valid_slow(h) && r1(&[b"GET /x HTTP/1.1\r\nHost: ".as_slice(), h, b"\r\n\r\n"].concat()).is_ok()); };
-            for h in toks(bad_h).chain(pipes(b"|exam ple.com|example\x00.com|example\x7f.com|ex\x80ample.com")) { assert!(!host_valid(h) && (h.is_empty() || !host_valid_slow(h))); if value_control_free(h) { assert_eq!(r1(&[b"GET /x HTTP/1.1\r\nHost: ".as_slice(), h, b"\r\n\r\n"].concat()), Err(MalformedHost)); } };
+            for h in toks(ok_h) { assert!(host_valid(h) && ref_host_valid(h) && r1(&[b"GET /x HTTP/1.1\r\nHost: ".as_slice(), h, b"\r\n\r\n"].concat()).is_ok()); };
+            for h in toks(bad_h).chain(pipes(b"|exam ple.com|example\x00.com|example\x7f.com|ex\x80ample.com")) { assert!(!host_valid(h) && !ref_host_valid(h)); if value_control_free(h) { assert_eq!(r1(&[b"GET /x HTTP/1.1\r\nHost: ".as_slice(), h, b"\r\n\r\n"].concat()), Err(MalformedHost)); } };
             let mk = |n, l| (0..n).map(|_| vec![b'a'; l]).collect::<Vec<_>>().join(&b'.');
             let (h255, h255p) = (mk(4, 63), [mk(3, 63).as_slice(), b".", &[b'b'; 58], b":8080"].concat());
             th!(all host_valid(&[b'a'; 63]); !host_valid(&[b'a'; 64]); host_valid(&h255); !host_valid(&[h255.as_slice(), b"."].concat()); host_valid(&h255p); !host_valid(&[b"z".as_slice(), &h255p].concat()););
+            for len in 1..=65usize { let mut h = vec![b'a'; len]; assert_eq!(host_valid(&h), ref_host_valid(&h)); h[len - 1] = b'.'; assert_eq!(host_valid(&h), ref_host_valid(&h)); };
+            for bd in [7usize, 15, 16, 23, 31, 32, 47, 59] { let mut h = vec![b'a'; bd + 4]; (h[bd], h[bd + 1]) = (b'.', b'.'); assert!(!host_valid(&h) && !ref_host_valid(&h)); h[bd + 1..bd + 4].copy_from_slice(b"123"); assert!(!host_valid(&h) && !ref_host_valid(&h)); h.extend_from_slice(b":443"); assert!(!host_valid(&h) && !ref_host_valid(&h)); };
+            for b in [0x80u8, 0xae, 0xaf, 0xb0, 0xfe, 0xff] { for lane in 0..16 { let mut w = *b"abcdefghijklmnop"; w[lane] = b; assert_ne!(bad_host(&w), [0u8; 16]); } };
             let (chars, mut st) = (b"0123456789abcdefxX.:[]%-_aAzZ", 0x243F6A8885A308D3u64);
             let mut next = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (st >> 33) as usize };
-            for _ in 0..80_000 { let h: Vec<u8> = (0..next() % 40).map(|_| chars[next() % chars.len()]).collect(); assert_eq!(host_valid(&h), !h.is_empty() && h.len() <= 255 && host_valid_slow(&h)); };
+            for _ in 0..80_000 { let h: Vec<u8> = (0..next() % 40).map(|_| chars[next() % chars.len()]).collect(); assert_eq!(host_valid(&h), ref_host_valid(&h)); };
             for (s, es, eb) in [(b"/caf%C3%A9 /a%20b /%D8%A7 /a:b@c~d /a/b?x=1&y=2 /a?b?c".as_slice(), true, true), (b"/search?q=a[0] /a|b /x{y} /a^b /a`b /a\"b /a<b> /a<b /a{b /a\\b http://a.com/s?q=[1] http://a.com/a\\b", false, true), (b"/a#b /a\tb //evil.com/x /caf\xc3 /caf\xc3\xa9 /a%zz /a% /a%2 /a%2G http://a.com/a%zz", false, false)] { for t in toks(s) { let b = [b"GET ".as_slice(), t, b" HTTP/1.1\r\nHost: a.com\r\n\r\n"].concat(); assert_eq!((r1(&b).is_ok(), req(&b, &br, 1, false).is_ok()), (es, eb)); } };
-            for len in [1, 15, 16, 17, 32, 60] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut v = vec![b'a'; len]; v[pos] = b; assert_eq!((pchar_in_buf(&v, 0, len, false), pchar_in_buf(&v, 0, len, true)), (pchar_scalar(&v, false), pchar_scalar(&v, true))); } } };
+            for len in [1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut v = vec![b'a'; len]; v[pos] = b; assert_eq!((pchar_in_buf(&v, 0, len, false), pchar_in_buf(&v, 0, len, true)), (pchar_scalar(&v, false), pchar_scalar(&v, true))); } } };
+            for (p, es, eb) in [(b"/0123456789abcdef%20ghijklmnop0123456789abcdef%C3%A9xyz".as_slice(), true, true), (b"/0123456789abcdef[0]ghijklmnop0123456789abcdef{1}".as_slice(), false, true), (b"/0123456789abcdef%20ghijklmnop0123456789abcdef%zz".as_slice(), false, false), (b"/0123456789abcdef%20ghijklmnop\r\nX: 1".as_slice(), false, false)] { assert_eq!((pchar_in_buf(p, 0, p.len(), false), pchar_in_buf(p, 0, p.len(), true)), (es, eb)); };
             for m in toks(b"PROPFIND QUERY FOO") { assert!(req(&[m, b" /x HTTP/1.1\r\nHost: a.com\r\n\r\n"].concat(), &am, 1, false).is_ok()); };
         );
         th!(ok r1; b"OPTIONS * HTTP/1.1\r\nHost: a.com\r\n\r\n|GET http://a.com:/x HTTP/1.1\r\nHost: a.com\r\n\r\n|GET http://example.com:80/ HTTP/1.1\r\nHost: example.com\r\n\r\n|GET https://example.com:443/ HTTP/1.1\r\nHost: example.com\r\n\r\n|GET HTTP://EXAMPLE.COM:80/ HTTP/1.1\r\nHost: example.com\r\n\r\n|CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n|CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n|DELETE /x HTTP/1.1\r\nHost: a.com\r\n\r\n");
@@ -888,11 +1085,12 @@ mod tests {
         th!(eq classify_name_core::<true>(b"", 0, 0) => Err(MalformedHeaderName); classify_name_core::<false>(b"", 0, 0) => Ok((false, Other)); cn(b"Host") => (false, Host); cn(b"hOsT") => (false, Host); cn(b"Upgrade") => (false, Upgrade); cn(b"Connection") => (false, Connection); cn(b"Content-Length") => (false, ContentLength); cn(b"HTTP2-Settings") => (false, Http2Settings); cn(b"Transfer-Encoding") => (false, TransferEncoding); req(&qhdr(b"X_Custom_Id: 123\r\n"), &lus, 1, false).is_ok() => true; req(&qhdr(b"X_Custom_Id: 123\r\n"), &c, 1, false) => Err(UnderscoreInHeaderName););
         th!(all toks(b"content-length Content-Length CONTENT-LENGTH").all(_swar::is_content_length_14); pipes(b"content\rlength|content_length|content-lengt|content-lengthx").all(|x| !_swar::is_content_length_14(x)); toks(b"transfer-encoding Transfer-Encoding TRANSFER-ENCODING").all(_swar::is_transfer_encoding_17); pipes(b"transfer\rencoding|transfer_encoding|transfer-encodin|transfer-encodingx").all(|x| !_swar::is_transfer_encoding_17(x)); normalized_eq_security(b"Content_Length", b"content-length"); !normalized_eq_security(b"H_ost", b"host"); stripped_eq_security(b"_Host_", b"host"); !stripped_eq_security(b"Content_Length", b"content-length"););
         th!(run
-            for len in [1, 4, 7, 8, 10, 14, 16, 17, 32, 33] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut ex = vec![b'X'; len]; ex[pos] = b; let pad = [ex.as_slice(), b": v\r\n\r\n0123456789abcdef"].concat(); let (tc, us) = (TE_TOKEN_CHARS[b as usize], b == b'_'); let es = if tc { Ok((us, Other)) } else { Err(MalformedHeaderName) }; assert_eq!((tchar_name_valid(&ex), classify_name_core::<false>(&pad, 0, len), classify_name_core::<true>(&pad, 0, len), classify_name_core::<true>(&ex, 0, len)), (tc, Ok((us, Other)), es, es)); } } };
+            for len in [1, 4, 7, 8, 9, 10, 14, 15, 16, 17, 18, 24, 31, 32, 33] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut ex = vec![b'X'; len]; ex[pos] = b; let pad = [ex.as_slice(), b": v\r\n\r\n0123456789abcdef"].concat(); let (tc, us) = (TE_TOKEN_CHARS[b as usize], b == b'_'); let es = if tc { Ok((us, Other)) } else { Err(MalformedHeaderName) }; assert_eq!((tchar_name_valid(&ex), classify_name_core::<false>(&pad, 0, len), classify_name_core::<true>(&pad, 0, len), classify_name_core::<true>(&ex, 0, len)), (tc, Ok((us, Other)), es, es)); } } };
             for f in pipes(b"Content\rLength|content\rlength|HTTP2\rSettings|HTTP\x12-Settings|Transfer\rEncoding") { let p = [f, b": v\r\n\r\n0123456789abcdef"].concat(); assert_eq!((classify_name_core::<false>(&p, 0, f.len()), classify_name_core::<true>(&p, 0, f.len())), (Ok((false, Other)), Err(MalformedHeaderName))); };
             for n in toks(b"Con_nection _Connection HTTP2_Settings Up_grade Content_Length Transfer_Encoding H_ost") { let b = qhdr(&[n, b": val\r\n"].concat()); assert_eq!((req(&b, &lus, 1, false), feed(&b, &lus, 1, None)), (Err(UnderscoreInHeaderName), Err(UnderscoreInHeaderName))); };
-            for len in [0, 1, 7, 8, 15, 16, 17, 32, 64, 65, 96] { let base = vec![b'a'; len]; assert!(value_control_free(&base)); for pos in (len > 0).then(|| [0, len / 2, len - 1]).into_iter().flatten() { for b in 0u8..=255 { let mut v = base.clone(); v[pos] = b; assert_eq!(value_control_free(&v), value_control_free_scalar(&v)); } } };
-            for len in [0, 1, 8, 15, 16, 17, 32, 64] { for tr in [b"\x00\x7f\x01\r\n\r\n                ".as_slice(), b""] { let (rb, qb) = ([b"X-Val: ".as_slice(), &vec![b'a'; len], tr].concat(), [b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Val: ".as_slice(), &vec![b'a'; len], tr].concat()); let (rhs, qhs) = ([hdr(0, 5, 7, len as u32)], [hdr(16, 4, 22, 5), hdr(29, 5, 36, len as u32)]); assert!(validate_response_headers(&rb, &rhs, &rel, 1, Some(200)).is_ok() && validate_request_headers_strict(&qb, &qhs, &rel, p0, 1, m0).is_ok()); if len > 0 { for b in [0u8, 9, 10, 13, 31, 32, 126, 127, 128, 255] { let (exp, mut r2, mut q2) = ((b == 9 || b > 31) && b != 127, rb.clone(), qb.clone()); (r2[7 + len - 1], q2[36 + len - 1]) = (b, b); assert_eq!((validate_response_headers(&r2, &rhs, &rel, 1, Some(200)).is_ok(), validate_request_headers_strict(&q2, &qhs, &rel, p0, 1, m0).is_ok()), (exp, exp)); } } } };
+            for len in (0..=16usize).chain([17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 217]) { let base = vec![b'a'; len]; assert!(value_control_free(&base)); for pos in (len > 0).then(|| [0, len / 2, len - 1]).into_iter().flatten() { for b in 0u8..=255 { let mut v = base.clone(); v[pos] = b; assert_eq!(value_control_free(&v), value_control_free_scalar(&v)); } } };
+            for len in [0, 1, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65] { for tr in [b"\x00\x7f\x01\r\n\r\n                ".as_slice(), b""] { let (rb, qb) = ([b"X-Val: ".as_slice(), &vec![b'a'; len], tr].concat(), [b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Val: ".as_slice(), &vec![b'a'; len], tr].concat()); let (rhs, qhs) = ([hdr(0, 5, 7, len as u32)], [hdr(16, 4, 22, 5), hdr(29, 5, 36, len as u32)]); assert!(validate_response_headers(&rb, &rhs, &rel, 1, Some(200)).is_ok() && validate_request_headers_strict(&qb, &qhs, &rel, p0, 1, m0).is_ok()); if len > 0 { for b in [0u8, 9, 10, 13, 31, 32, 126, 127, 128, 255] { let (exp, mut r2, mut q2) = ((b == 9 || b > 31) && b != 127, rb.clone(), qb.clone()); (r2[7 + len - 1], q2[36 + len - 1]) = (b, b); assert_eq!((validate_response_headers(&r2, &rhs, &rel, 1, Some(200)).is_ok(), validate_request_headers_strict(&q2, &qhs, &rel, p0, 1, m0).is_ok()), (exp, exp)); } } } };
+            for inj in pipes(b"a\r\nX-Inj: 1|a\nX-Inj: 1|a\rX-Inj: 1|a\x00b") { let (qb, rb) = ([b"GET / HTTP/1.1\r\nHost: a.com\r\nX-V: ".as_slice(), inj, b"\r\n\r\n"].concat(), [b"HTTP/1.1 200 OK\r\nX-V: ".as_slice(), inj, b"\r\n\r\n"].concat()); let (qhs, rhs) = ([hdr(16, 4, 22, 5), hdr(29, 3, 34, inj.len() as u32)], [hdr(17, 3, 22, inj.len() as u32)]); assert_eq!(validate_request_headers_strict(&qb, &qhs, &c, p0, 1, m0), Err(MalformedHeaderValue)); assert_eq!(validate_response_headers(&rb, &rhs, &c, 1, Some(200)), Err(MalformedHeaderValue)); assert_eq!(validate_response_headers(&rb, &rhs, &c.with_allow_relaxed_response_header_values(true), 1, Some(200)), Err(MalformedHeaderValue)); };
             let alpha = [b' ', b'\t', b'a', b'\r', b'\n', 0x0b];
             for len in 0..=4usize { for mut idx in 0..alpha.len().pow(len as u32) { let mut buf = vec![b'Z'; len + 2]; for i in 0..len { buf[i + 1] = alpha[idx % alpha.len()]; idx /= alpha.len(); } let ((es, eo), (tr, off)) = (trim_slice_slow(&buf[1..1 + len], 1), trim_slice(&buf[1..1 + len], 1)); assert_eq!((trim_span(&buf, 1, len), (off, tr.len())), ((eo, es.len()), (eo, es.len()))); } };
         );
@@ -915,7 +1113,9 @@ mod tests {
             for (s, so, lo) in [(b"chunked|CHUNKED".as_slice(), true, true), (b"gzip, chunked|deflate, gzip, chunked|  gzip , \t chunked  |br,chunked", false, true), (b"|gzip|chunked, gzip|chunked, chunked|gzip, chunked, chunked|, chunked|gzip, , chunked|gzip, chunked,|gz;ip, chunked|gz ip, chunked", false, false)] { for v in pipes(s) { let (qb, rb) = ([b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: ".as_slice(), v, b"\r\n\r\n"].concat(), [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ".as_slice(), v, b"\r\n\r\n"].concat()); assert_eq!((te_chunked(v, false), te_chunked(v, true), req(&qb, &ate, 1, false).is_ok(), resp(&rb, &ate, 1, Some(200), false).is_ok()), (so, lo, lo, lo)); } };
             for b in pipes(b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n|GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n|GET /x HTTP/1.1\r\nHost: a.com\r\n\n") { assert_eq!((r1(b), req(b, &lcrlf, 1, false).is_ok()), (Err(BareLineEnding), true)); };
             for b in pipes(b"HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n|HTTP/1.1 204 No Content\n\n|HTTP/1.1 204 No Content\r\n\n") { assert_eq!((resp(b, &c, 1, Some(200), false), resp(b, &lcrlf, 1, Some(200), false).is_ok()), (Err(BareLineEnding), true)); };
-            for s in [None, Some(100), Some(101), Some(200), Some(204), Some(304)] { let ok = matches!(s, None | Some(200)); assert_eq!((resp(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &c, 1, s, false).is_ok(), resp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, s, false).is_ok()), (ok, ok)); };
+            for (s, cl_ok, te_ok) in [(None, true, true), (Some(100), false, false), (Some(101), false, false), (Some(200), true, true), (Some(204), false, false), (Some(304), true, false)] { assert_eq!((resp(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &c, 1, s, false).is_ok(), resp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, s, false).is_ok()), (cl_ok, te_ok)); };
+            assert_eq!(resp(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false), Err(ContentLengthAndTransferEncoding));
+            assert_eq!(resp(b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false), Err(UnexpectedBody));
             for pe in [ParseError::Incomplete, ParseError::Invalid, ParseError::TooManyHeaders] { let (msg, w) = (format!("{pe}"), Parse(pe)); assert!(!msg.is_empty() && msg != format!("{pe:?}") && core::error::Error::source(&pe).is_none()); assert_eq!((format!("{w}"), format!("{}", core::error::Error::source(&w).unwrap())), (msg.clone(), msg)); };
             let (bm, bp, hs) = (rline(base).0, rline(base).1, split(base, false));
         );
@@ -924,7 +1124,7 @@ mod tests {
         th!(all toks(b"keep-alive Keep-Alive KEEP-ALIVE close Close CLOSE").all(|x| match_conn_fast(x) != 0); pipes(b"keep\ralive|KEEP\rALIVE|keep_alive|keep\x00alive|clos\x05|\x0blose|keep-alive | close").all(|x| match_conn_fast(x) == 0); !format!("{:?}", FramingState::new(&c).clone()).is_empty(););
         th!(eq parse_content_length(b"") => None; parse_content_length(b"0") => Some(0); parse_content_length(b"18446744073709551615") => Some(u64::MAX); parse_content_length(b"18446744073709551616") => None; parse_content_length(b"0000000000000000000042") => Some(42); req(b"GET /x HTTP/1.1\r\nHost: a.com\r\nA: 1\r\nB: 2\r\n\r\n", &lim, 1, false) => Err(TooLarge); rcl(b"GET /12345 HTTP/1.1\r\nHost: a.com\r\nX-123456:0123456789\r\n\r\n").is_ok() => true; validate_request_headers_strict(base, &[hdr(999, 4, 23, 5)], &c, Some(bp), 1, Some(bm)) => inv; validate_response_headers(base, &[hdr(17, 4, 23, 999)], &c, 1, Some(200)) => inv; rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Fold: a\r\n b\r\n\r\n", &[hdr(17, 4, 22, 6), hdr(30, 6, 37, 6)], p2, m2) => Err(MalformedHeaderValue); rc(b"GET /x HTTP/1.1\rHost: a.com\r\n\r\n", &[hdr(16, 4, 21, 6)], p2, m2) => Err(BareLineEnding); rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r", &[hdr(17, 4, 22, 6)], p2, m2) => Err(BareLineEnding); rc(b"\r\nGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(19, 4, 24, 6)], sp(6, 2), sp(2, 3)).is_ok() => true; rc(b"\rGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(18, 4, 23, 6)], sp(5, 2), sp(1, 3)) => Err(BareLineEnding); validate_response_headers(b"HTTP/1.1 204 No Content\r\r\n", &[], &c, 1, Some(204)) => Err(BareLineEnding); (rr.has_response_leniency(), c.has_response_leniency()) => (true, false); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01\x7fb\r\n\r\n", &rr, 1, Some(200), false).is_ok() => true; resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x00b\r\n\r\n", &rr, 1, Some(200), false) => Err(MalformedHeaderValue); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01b\r\n\r\n", &c, 1, Some(200), false) => Err(MalformedHeaderValue); validate_request_headers(base, &hs, &c, Some(p2), 1, Some(m2), false) => validate_request_headers_strict(base, &hs, &c, Some(p2), 1, Some(m2)); validate_request_headers(base, &hs, &c, Some(p2), 1, Some(m2), true) => validate_preparsed_request_headers(base, &hs, &c, Some(p2), 1, Some(m2)); (sp(4, 6).is_empty(), sp(4, 6).as_range()) => (false, 4..10); (sp(4, 6).as_slice(base), sp(u32::MAX, 1).get(base)) => (b"/x HTT".as_slice(), None););
         th!(qsig c; b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n", 1, true, false; b"GET / HTTP/1.0\r\n\r\n", 0, false, false; b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", 0, true, false; b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, close\r\n\r\n", 1, false, false; b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n", 1, true, true;);
-        th!(rsig c; b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 1, 200, true, true, false; b"HTTP/1.1 200 OK\r\n\r\n", 1, 200, false, true, false; b"HTTP/1.1 204 No Content\r\n\r\n", 1, 204, true, true, false; b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n", 1, 304, false, false, false; b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", 0, 200, true, true, false; b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", 1, 101, true, true, true;);
+        th!(rsig c; b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 1, 200, true, true, false; b"HTTP/1.1 200 OK\r\n\r\n", 1, 200, false, true, false; b"HTTP/1.1 204 No Content\r\n\r\n", 1, 204, true, true, false; b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", 1, 304, true, true, false; b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n", 1, 304, false, false, false; b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", 0, 200, true, true, false; b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", 1, 101, true, true, true;);
         let cu = th!(cfg c => with_max_head(16_384), with_max_headers(32), with_max_name(128), with_max_value(8_192), with_strict_no_underscores(false), with_allow_te_list(true), with_strict_crlf(false), with_max_leading_empty_lines(3), with_max_content_length(1 << 20), with_allow_any_method(true), with_max_target(4_096), with_allow_browser_target(true), with_allow_spaces_after_response_header_name(true), with_allow_multiple_spaces_in_response_status(true), with_allow_relaxed_response_header_values(true));
         assert!(cu.has_response_leniency() && cu.max_head == 16_384 && cu.max_target == 4_096);
         th!(disp TooLarge, DuplicateContentLength, DuplicateTransferEncoding, ContentLengthAndTransferEncoding, DuplicateHost, MissingHost, MissingBodyLength, UnknownMethod, MalformedMethod, HostAuthorityMismatch, UnderscoreInHeaderName, MalformedContentLength, ContentLengthTooLarge, MalformedTransferEncoding, MalformedHost, MalformedRequestTarget, MalformedHeaderName, MalformedHeaderValue, BareLineEnding, UnexpectedBody, TooManyLeadingEmptyLines, ConnectionListsFramingHeader, TargetTooLarge);
