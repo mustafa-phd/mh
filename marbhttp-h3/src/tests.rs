@@ -478,3 +478,117 @@ fn transport_driver_routes_uni_and_bidi_streams() {
     let (parsed_fh, n) = H3FrameHeader::decode(&fh).unwrap();
     assert_eq!((parsed_fh.frame_type, parsed_fh.length, n), (H3FrameType::Data, 128, fh.len()));
 }
+
+#[test]
+fn qpack_static_lookup_and_scratch_spill() {
+    for (i, &(name, value)) in QPACK_STATIC_TABLE.iter().enumerate() {
+        assert_eq!(crate::static_lookup(name, value), Some((i, true)));
+        let (idx, exact) = crate::static_lookup(name, b"__non_matching_val__").unwrap();
+        assert!(!exact);
+        assert_eq!(QPACK_STATIC_TABLE[idx].0, name);
+    }
+    assert_eq!(crate::static_lookup(b"x-definitely-not-static", b"val"), None);
+
+    // Exercise QpackScratch inline -> heap spill (>24 headers and >512 bytes) and clear/reuse.
+    let mut scratch = QpackScratch::new();
+    for i in 0..32u8 {
+        let val = [b'a' + (i % 26); 24];
+        scratch.push(b"x-spill-header", &val);
+    }
+    assert_eq!(scratch.len(), 32);
+    assert!(scratch.buffer().len() > 512);
+    assert_eq!(scratch.headers()[31].value.as_slice(scratch.buffer()), &[b'a' + (31 % 26); 24]);
+    scratch.clear();
+    assert!(scratch.is_empty());
+    scratch.push(b":method", b"GET");
+    assert_eq!(scratch.len(), 1);
+    assert_eq!(scratch.headers()[0].value.as_slice(scratch.buffer()), b"GET");
+}
+
+#[test]
+fn huffman_fast_and_slow_paths_and_dynamic_index() {
+    // Roundtrip all 256 byte values (exercises 12-bit fast12, 8-bit fast8, and slow DFA/trie fallback).
+    let all_bytes: Vec<u8> = (0u8..=255).collect();
+    let mut enc = Vec::new();
+    huffman_encode(&all_bytes, &mut enc);
+    assert_eq!(enc.len(), huffman_encoded_len(&all_bytes));
+    let mut dec = Vec::new();
+    huffman_decode(&enc, &mut dec, 1024).unwrap();
+    assert_eq!(dec, all_bytes);
+
+    // Every short ASCII length 0..=32 (covers all padding lengths 0..=7 bits and fast8 tail).
+    let sample = b"application/json; charset=utf-8!";
+    for len in 0..=sample.len() {
+        enc.clear();
+        dec.clear();
+        huffman_encode(&sample[..len], &mut enc);
+        huffman_decode(&enc, &mut dec, 64).unwrap();
+        assert_eq!(dec, &sample[..len]);
+    }
+
+    // Error cases: >7-bit padding, non-1 padding, embedded EOS, and max_out_len limit.
+    dec.clear();
+    assert_eq!(huffman_decode(&[0xff], &mut dec, 64), Err(H3Error::InvalidHuffman));
+    assert_eq!(huffman_decode(&[0xff, 0xff, 0xff, 0xfc], &mut dec, 64), Err(H3Error::InvalidHuffman));
+    enc.clear();
+    huffman_encode(b"a", &mut enc); // 'a' = 00011 (5 bits) -> 00011_111 = 0x1f; flip last bit -> invalid padding.
+    assert_eq!(huffman_decode(&[enc[0] & !1], &mut dec, 64), Err(H3Error::InvalidHuffman));
+    assert_eq!(huffman_decode(&enc, &mut dec, 0), Err(H3Error::FieldSectionTooLarge));
+
+    // QpackDynamicTable exact_index across insert, duplicate overwrite, name-only match, and eviction.
+    let mut dt = QpackDynamicTable::new(160);
+    let idx0 = dt.insert(b"x-key", b"val-0").unwrap();
+    let idx1 = dt.insert(b"x-key", b"val-1").unwrap();
+    assert_eq!(dt.find(b"x-key", b"val-0"), Some((idx0, true)));
+    assert_eq!(dt.find(b"x-key", b"val-1"), Some((idx1, true)));
+    assert_eq!(dt.find(b"x-key", b"other"), Some((idx1, false)));
+    let idx2 = dt.insert(b"x-key", b"val-0").unwrap();
+    assert_eq!(dt.find(b"x-key", b"val-0"), Some((idx2, true)));
+    dt.set_capacity(48).unwrap();
+    assert_eq!(dt.find(b"x-key", b"val-1"), Some((idx2, false)));
+    assert_eq!(dt.find(b"x-key", b"val-0"), Some((idx2, true)));
+    dt.set_capacity(0).unwrap();
+    assert_eq!(dt.find(b"x-key", b"val-0"), None);
+}
+
+#[test]
+fn validate_swar_and_boundary_edge_cases() {
+    let mut cfg = SecureConfig::new();
+    let mut s = QpackScratch::new();
+    s.push(b":method", b"GET");
+    s.push(b":scheme", b"https");
+    s.push(b":authority", b"api.example.com");
+    s.push(b":path", b"/v1/items/1234567890?a=1&b=2");
+    s.push(b"x-long-val", b"0123456789abcdef\tmiddle-tab\x80obs");
+    assert!(validate_h3_request(&s, &cfg).is_ok());
+
+    // Control characters and leading/trailing OWS in values.
+    for bad_val in [b" leading".as_slice(), b"trailing\t", b"01234567\x0089abcdef", b"01234567\x1f89abcdef", b"01234567\x7f89abcdef"] {
+        s.clear();
+        s.push(b":method", b"GET");
+        s.push(b":scheme", b"https");
+        s.push(b":path", b"/");
+        s.push(b"x-test", bad_val);
+        assert_eq!(validate_h3_request(&s, &cfg), Err(H3Error::InvalidHeaderValue));
+    }
+
+    // Underscore header name policy (strict vs relaxed).
+    s.clear();
+    s.push(b":method", b"GET");
+    s.push(b":scheme", b"https");
+    s.push(b":path", b"/");
+    s.push(b"x_under", b"1");
+    cfg.strict_no_underscores = true;
+    assert_eq!(validate_h3_request(&s, &cfg), Err(H3Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+    cfg.strict_no_underscores = false;
+    assert!(validate_h3_request(&s, &cfg).is_ok());
+
+    // Path SWAR boundaries (space, DEL, double slash).
+    for bad_path in [b"/a b/cdefghij".as_slice(), b"/abcdefg\x7fhij", b"//double"] {
+        s.clear();
+        s.push(b":method", b"GET");
+        s.push(b":scheme", b"https");
+        s.push(b":path", bad_path);
+        assert_eq!(validate_h3_request(&s, &cfg), Err(H3Error::HeaderSecurity(SecureError::MalformedRequestTarget)));
+    }
+}

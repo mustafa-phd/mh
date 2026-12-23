@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use crate::error::H3Error;
-use crate::varint::{decode_varint, encode_varint_vec};
+use crate::varint::{decode_varint, encode_varint, encode_varint_vec};
 
 /// QUIC version 1 (RFC 9000).
 pub const QUIC_VERSION_1: u32 = 0x0000_0001;
@@ -198,30 +198,20 @@ impl ExactSizeIterator for VersionListIter<'_> {}
 
 /// Maps raw 2-bit long packet type field (`0..=3`) for QUIC v1 and QUIC v2 (RFC 9369 §3.2)
 /// into canonical v1 ordering (`0=Initial, 1=0-RTT, 2=Handshake, 3=Retry`).
-#[inline]
+#[inline(always)]
 const fn decode_long_packet_type(version: u32, raw_type: u8) -> u8 {
     if version == QUIC_VERSION_2 {
-        match raw_type {
-            1 => 0, // Initial
-            2 => 1, // 0-RTT
-            3 => 2, // Handshake
-            _ => 3, // Retry
-        }
+        raw_type.wrapping_sub(1) & 3
     } else {
         raw_type
     }
 }
 
 /// Maps canonical packet type (`0=Initial, 1=0-RTT, 2=Handshake, 3=Retry`) to wire bits for v1/v2.
-#[inline]
+#[inline(always)]
 const fn encode_long_packet_type(version: u32, canonical: u8) -> u8 {
     if version == QUIC_VERSION_2 {
-        match canonical {
-            0 => 1, // Initial
-            1 => 2, // 0-RTT
-            2 => 3, // Handshake
-            _ => 0, // Retry
-        }
+        (canonical + 1) & 3
     } else {
         canonical
     }
@@ -231,6 +221,7 @@ const fn encode_long_packet_type(version: u32, canonical: u8) -> u8 {
 ///
 /// For Short Header (`1-RTT`) packets, `expected_short_dcid_len` specifies the local
 /// Connection ID length. Returns `(QuicPacketHeader, header_bytes_consumed)`.
+#[inline]
 pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
     let Some(&first) = buf.first() else {
         return Err(H3Error::Incomplete);
@@ -315,17 +306,11 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
             pos += n2;
             Ok((QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len }, pos))
         }
-        1 => {
-            // 0-RTT: Payload Length (VarInt).
+        1 | 2 => {
             let (payload_len, n) = decode_varint(&buf[pos..])?;
             pos += n;
-            Ok((QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len }, pos))
-        }
-        2 => {
-            // Handshake: Payload Length (VarInt).
-            let (payload_len, n) = decode_varint(&buf[pos..])?;
-            pos += n;
-            Ok((QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len }, pos))
+            let hdr = if pkt_type == 1 { QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } } else { QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } };
+            Ok((hdr, pos))
         }
         _ => {
             // Retry: Retry Token + 16-byte Retry Integrity Tag.
@@ -341,62 +326,71 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
     }
 }
 
+#[inline(always)]
+fn write_long_prefix(first: u8, version: u32, dcid: &[u8], scid: &[u8], hdr: &mut [u8; 64]) -> usize {
+    hdr[0] = first;
+    hdr[1..5].copy_from_slice(&version.to_be_bytes());
+    hdr[5] = dcid.len() as u8;
+    let mut pos = 6;
+    hdr[pos..pos + dcid.len()].copy_from_slice(dcid);
+    pos += dcid.len();
+    hdr[pos] = scid.len() as u8;
+    pos += 1;
+    hdr[pos..pos + scid.len()].copy_from_slice(scid);
+    pos + scid.len()
+}
+
 /// Encodes a [`QuicPacketHeader`] into `out`, returning the number of bytes written.
+#[inline]
 pub fn encode_quic_packet_header(header: &QuicPacketHeader<'_>, out: &mut Vec<u8>) -> Result<usize, H3Error> {
     let start = out.len();
     match *header {
+        QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => {
+            if dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len) {
+                return Err(H3Error::InvalidQuicPacket);
+            }
+            out.reserve(1 + dcid.len());
+            out.push(0x40 | if spin_bit { 0x20 } else { 0 } | if key_phase { 0x04 } else { 0 } | (pn_len - 1));
+            out.extend_from_slice(dcid);
+        }
         QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } => {
             if version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len) {
                 return Err(H3Error::InvalidQuicPacket);
             }
-            let ty = encode_long_packet_type(version, 0);
-            out.push(0xc0 | (ty << 4) | (pn_len - 1));
-            out.extend_from_slice(&version.to_be_bytes());
-            out.push(dcid.len() as u8);
-            out.extend_from_slice(dcid);
-            out.push(scid.len() as u8);
-            out.extend_from_slice(scid);
-            encode_varint_vec(token.len() as u64, out)?;
-            out.extend_from_slice(token);
-            encode_varint_vec(payload_len, out)?;
+            let first = 0xc0 | (encode_long_packet_type(version, 0) << 4) | (pn_len - 1);
+            let mut hdr = [0u8; 64];
+            let mut pos = write_long_prefix(first, version, dcid, scid, &mut hdr);
+            pos += encode_varint(token.len() as u64, &mut hdr[pos..])?;
+            if token.is_empty() {
+                pos += encode_varint(payload_len, &mut hdr[pos..])?;
+                out.extend_from_slice(&hdr[..pos]);
+            } else {
+                out.reserve(pos + token.len() + 8);
+                out.extend_from_slice(&hdr[..pos]);
+                out.extend_from_slice(token);
+                encode_varint_vec(payload_len, out)?;
+            }
         }
-        QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } => {
+        QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } | QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } => {
             if version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len) {
                 return Err(H3Error::InvalidQuicPacket);
             }
-            let ty = encode_long_packet_type(version, 1);
-            out.push(0xc0 | (ty << 4) | (pn_len - 1));
-            out.extend_from_slice(&version.to_be_bytes());
-            out.push(dcid.len() as u8);
-            out.extend_from_slice(dcid);
-            out.push(scid.len() as u8);
-            out.extend_from_slice(scid);
-            encode_varint_vec(payload_len, out)?;
-        }
-        QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } => {
-            if version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len) {
-                return Err(H3Error::InvalidQuicPacket);
-            }
-            let ty = encode_long_packet_type(version, 2);
-            out.push(0xc0 | (ty << 4) | (pn_len - 1));
-            out.extend_from_slice(&version.to_be_bytes());
-            out.push(dcid.len() as u8);
-            out.extend_from_slice(dcid);
-            out.push(scid.len() as u8);
-            out.extend_from_slice(scid);
-            encode_varint_vec(payload_len, out)?;
+            let canonical = if matches!(*header, QuicPacketHeader::ZeroRtt { .. }) { 1 } else { 2 };
+            let first = 0xc0 | (encode_long_packet_type(version, canonical) << 4) | (pn_len - 1);
+            let mut hdr = [0u8; 64];
+            let mut pos = write_long_prefix(first, version, dcid, scid, &mut hdr);
+            pos += encode_varint(payload_len, &mut hdr[pos..])?;
+            out.extend_from_slice(&hdr[..pos]);
         }
         QuicPacketHeader::Retry { version, dcid, scid, retry_token, integrity_tag } => {
             if version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN {
                 return Err(H3Error::InvalidQuicPacket);
             }
-            let ty = encode_long_packet_type(version, 3);
-            out.push(0xc0 | (ty << 4));
-            out.extend_from_slice(&version.to_be_bytes());
-            out.push(dcid.len() as u8);
-            out.extend_from_slice(dcid);
-            out.push(scid.len() as u8);
-            out.extend_from_slice(scid);
+            let first = 0xc0 | (encode_long_packet_type(version, 3) << 4);
+            let mut hdr = [0u8; 64];
+            let pos = write_long_prefix(first, version, dcid, scid, &mut hdr);
+            out.reserve(pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN);
+            out.extend_from_slice(&hdr[..pos]);
             out.extend_from_slice(retry_token);
             out.extend_from_slice(&integrity_tag);
         }
@@ -404,6 +398,7 @@ pub fn encode_quic_packet_header(header: &QuicPacketHeader<'_>, out: &mut Vec<u8
             if dcid.len() > 255 || scid.len() > 255 || versions.is_empty() || (versions.len() & 3) != 0 {
                 return Err(H3Error::InvalidQuicPacket);
             }
+            out.reserve(7 + dcid.len() + scid.len() + versions.len());
             out.push(0x80);
             out.extend_from_slice(&0u32.to_be_bytes());
             out.push(dcid.len() as u8);
@@ -411,14 +406,6 @@ pub fn encode_quic_packet_header(header: &QuicPacketHeader<'_>, out: &mut Vec<u8
             out.push(scid.len() as u8);
             out.extend_from_slice(scid);
             out.extend_from_slice(versions);
-        }
-        QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => {
-            if dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len) {
-                return Err(H3Error::InvalidQuicPacket);
-            }
-            let first = 0x40 | if spin_bit { 0x20 } else { 0 } | if key_phase { 0x04 } else { 0 } | (pn_len - 1);
-            out.push(first);
-            out.extend_from_slice(dcid);
         }
     }
     Ok(out.len() - start)
@@ -466,57 +453,47 @@ pub enum ConnectionCloseFrame<'a> {
 /// Parses an RFC 9000 §19.19 `CONNECTION_CLOSE` frame from `buf`.
 pub fn parse_connection_close(buf: &[u8]) -> Result<(ConnectionCloseFrame<'_>, usize), H3Error> {
     let (ty, mut pos) = decode_varint(buf)?;
-    match ty {
-        FRAME_CONNECTION_CLOSE_TRANSPORT => {
-            let (error_code, n1) = decode_varint(&buf[pos..])?;
-            pos += n1;
-            let (frame_type, n2) = decode_varint(&buf[pos..])?;
-            pos += n2;
-            let (reason_len_u64, n3) = decode_varint(&buf[pos..])?;
-            pos += n3;
-            let reason_len = usize::try_from(reason_len_u64).map_err(|_| H3Error::InvalidConnectionClose)?;
-            if buf.len() < pos.saturating_add(reason_len) {
-                return Err(H3Error::Incomplete);
-            }
-            let reason = &buf[pos..pos + reason_len];
-            pos += reason_len;
-            Ok((ConnectionCloseFrame::Transport { error_code, frame_type, reason }, pos))
-        }
-        FRAME_CONNECTION_CLOSE_APP => {
-            let (error_code, n1) = decode_varint(&buf[pos..])?;
-            pos += n1;
-            let (reason_len_u64, n2) = decode_varint(&buf[pos..])?;
-            pos += n2;
-            let reason_len = usize::try_from(reason_len_u64).map_err(|_| H3Error::InvalidConnectionClose)?;
-            if buf.len() < pos.saturating_add(reason_len) {
-                return Err(H3Error::Incomplete);
-            }
-            let reason = &buf[pos..pos + reason_len];
-            pos += reason_len;
-            Ok((ConnectionCloseFrame::Application { error_code, reason }, pos))
-        }
-        _ => Err(H3Error::InvalidConnectionClose),
+    if ty != FRAME_CONNECTION_CLOSE_TRANSPORT && ty != FRAME_CONNECTION_CLOSE_APP {
+        return Err(H3Error::InvalidConnectionClose);
     }
+    let (error_code, n1) = decode_varint(&buf[pos..])?;
+    pos += n1;
+    let frame_type = if ty == FRAME_CONNECTION_CLOSE_TRANSPORT {
+        let (ft, n2) = decode_varint(&buf[pos..])?;
+        pos += n2;
+        Some(ft)
+    } else {
+        None
+    };
+    let (reason_len_u64, n3) = decode_varint(&buf[pos..])?;
+    pos += n3;
+    let reason_len = usize::try_from(reason_len_u64).map_err(|_| H3Error::InvalidConnectionClose)?;
+    if buf.len() < pos.saturating_add(reason_len) {
+        return Err(H3Error::Incomplete);
+    }
+    let reason = &buf[pos..pos + reason_len];
+    pos += reason_len;
+    let frame = match frame_type {
+        Some(ft) => ConnectionCloseFrame::Transport { error_code, frame_type: ft, reason },
+        None => ConnectionCloseFrame::Application { error_code, reason },
+    };
+    Ok((frame, pos))
 }
 
 /// Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into `out`.
 pub fn encode_connection_close(frame: &ConnectionCloseFrame<'_>, out: &mut Vec<u8>) -> Result<usize, H3Error> {
     let start = out.len();
-    match *frame {
-        ConnectionCloseFrame::Transport { error_code, frame_type, reason } => {
-            encode_varint_vec(FRAME_CONNECTION_CLOSE_TRANSPORT, out)?;
-            encode_varint_vec(error_code, out)?;
-            encode_varint_vec(frame_type, out)?;
-            encode_varint_vec(reason.len() as u64, out)?;
-            out.extend_from_slice(reason);
-        }
-        ConnectionCloseFrame::Application { error_code, reason } => {
-            encode_varint_vec(FRAME_CONNECTION_CLOSE_APP, out)?;
-            encode_varint_vec(error_code, out)?;
-            encode_varint_vec(reason.len() as u64, out)?;
-            out.extend_from_slice(reason);
-        }
+    let (ty, error_code, frame_type, reason) = match *frame {
+        ConnectionCloseFrame::Transport { error_code, frame_type, reason } => (FRAME_CONNECTION_CLOSE_TRANSPORT, error_code, Some(frame_type), reason),
+        ConnectionCloseFrame::Application { error_code, reason } => (FRAME_CONNECTION_CLOSE_APP, error_code, None, reason),
+    };
+    encode_varint_vec(ty, out)?;
+    encode_varint_vec(error_code, out)?;
+    if let Some(ft) = frame_type {
+        encode_varint_vec(ft, out)?;
     }
+    encode_varint_vec(reason.len() as u64, out)?;
+    out.extend_from_slice(reason);
     Ok(out.len() - start)
 }
 
@@ -576,20 +553,12 @@ impl QuicLifecycle {
     /// Creates a [`QuicLifecycle`] already confirmed at [`EncryptionLevel::OneRtt`]
     /// (useful when an external QUIC transport such as `tokio-quiche` has completed the handshake).
     pub const fn established(zero_rtt_policy: ZeroRttPolicy) -> Self {
-        Self {
-            level: EncryptionLevel::OneRtt,
-            alpn_h3_negotiated: true,
-            handshake_confirmed: true,
-            address_validated: true,
-            bytes_received_before_validation: 0,
-            bytes_sent_before_validation: 0,
-            key_phase: false,
-            key_updates: 0,
-            zero_rtt_policy,
-            path_challenges_pending: 0,
-            migrations_completed: 0,
-            closed: false,
-        }
+        let mut s = Self::new(zero_rtt_policy);
+        s.level = EncryptionLevel::OneRtt;
+        s.alpn_h3_negotiated = true;
+        s.handshake_confirmed = true;
+        s.address_validated = true;
+        s
     }
 
     /// Returns the active [`EncryptionLevel`].
@@ -597,49 +566,41 @@ impl QuicLifecycle {
     pub const fn level(&self) -> EncryptionLevel {
         self.level
     }
-
     /// Returns `true` if TLS ALPN `h3` has been negotiated.
     #[inline]
     pub const fn alpn_h3_negotiated(&self) -> bool {
         self.alpn_h3_negotiated
     }
-
     /// Returns `true` if the TLS 1.3 handshake has been confirmed (`1-RTT` active).
     #[inline]
     pub const fn handshake_confirmed(&self) -> bool {
         self.handshake_confirmed
     }
-
     /// Returns `true` if the peer address has been validated (lifting the 3x anti-amplification cap).
     #[inline]
     pub const fn address_validated(&self) -> bool {
         self.address_validated
     }
-
     /// Returns the current `1-RTT` key phase bit.
     #[inline]
     pub const fn key_phase(&self) -> bool {
         self.key_phase
     }
-
     /// Returns the number of `1-RTT` key-phase flips observed.
     #[inline]
     pub const fn key_updates(&self) -> u32 {
         self.key_updates
     }
-
     /// Returns the active [`ZeroRttPolicy`].
     #[inline]
     pub const fn zero_rtt_policy(&self) -> ZeroRttPolicy {
         self.zero_rtt_policy
     }
-
     /// Returns the number of completed connection migrations.
     #[inline]
     pub const fn migrations_completed(&self) -> u32 {
         self.migrations_completed
     }
-
     /// Returns `true` if the connection has been closed via `CONNECTION_CLOSE` or Stateless Reset.
     #[inline]
     pub const fn is_closed(&self) -> bool {
@@ -658,13 +619,20 @@ impl QuicLifecycle {
         }
     }
 
+    #[inline(always)]
+    const fn ensure_open(&self) -> Result<(), H3Error> {
+        if self.closed {
+            Err(H3Error::ConnectionClosed)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Processes an incoming client `Initial` packet datagram.
     ///
     /// Enforces RFC 9000 §14.1 (`datagram_len >= 1200`) and credits the 3x anti-amplification budget.
     pub fn on_client_initial(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
-        if self.closed {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         let QuicPacketHeader::Initial { token, .. } = header else {
             return Err(H3Error::InvalidEncryptionState);
         };
@@ -697,9 +665,7 @@ impl QuicLifecycle {
     /// Accounts for `len` bytes sent to the peer, rejecting sends that exceed the 3x budget
     /// prior to address validation.
     pub fn record_sent_bytes(&mut self, len: usize) -> Result<(), H3Error> {
-        if self.closed {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         if !self.address_validated {
             let next = self.bytes_sent_before_validation.saturating_add(len as u64);
             let max_send = self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR);
@@ -719,9 +685,7 @@ impl QuicLifecycle {
 
     /// Transitions to [`EncryptionLevel::ZeroRtt`] when a `0-RTT` early-data packet is accepted.
     pub fn on_zero_rtt_packet(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
-        if self.closed {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         if !matches!(header, QuicPacketHeader::ZeroRtt { .. }) {
             return Err(H3Error::InvalidEncryptionState);
         }
@@ -762,9 +726,7 @@ impl QuicLifecycle {
     ///
     /// Rejects any ALPN other than `b"h3"` with [`H3Error::InvalidAlpn`].
     pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
-        if self.closed {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         if alpn != ALPN_H3 {
             return Err(H3Error::InvalidAlpn);
         }
@@ -780,9 +742,7 @@ impl QuicLifecycle {
     /// Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`]
     /// to [`EncryptionLevel::OneRtt`].
     pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {
-        if self.closed {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         if !self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake {
             return Err(H3Error::InvalidEncryptionState);
         }
@@ -794,9 +754,7 @@ impl QuicLifecycle {
 
     /// Processes a `1-RTT` Short Header packet, returning `Ok(true)` if the key phase bit flipped.
     pub fn on_short_header(&mut self, header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> {
-        if self.closed {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         let QuicPacketHeader::ShortOneRtt { key_phase, .. } = *header else {
             return Err(H3Error::InvalidEncryptionState);
         };
@@ -820,9 +778,7 @@ impl QuicLifecycle {
 
     /// Completes a pending `PATH_RESPONSE` and increments the connection migration counter.
     pub fn on_path_response_migrated(&mut self) -> Result<(), H3Error> {
-        if self.closed {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         if self.path_challenges_pending == 0 {
             return Err(H3Error::InvalidEncryptionState);
         }

@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::error::H3Error;
-use crate::varint::{decode_varint, encode_varint_vec};
+use crate::varint::{decode_varint, encode_varint, encode_varint_vec};
 
 /// RFC 9114 §7.2 HTTP/3 frame types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,20 +83,26 @@ pub struct H3FrameHeader {
 
 impl H3FrameHeader {
     /// Decodes an HTTP/3 frame header from `buf`, returning `(H3FrameHeader, bytes_consumed)`.
-    #[inline]
+    #[inline(always)]
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> {
-        let (raw_type, n1) = decode_varint(buf)?;
+        let Some(&first) = buf.first() else {
+            return Err(H3Error::Incomplete);
+        };
+        let (raw_type, n1) = if first < 64 { (first as u64, 1) } else { decode_varint(buf)? };
         let frame_type = H3FrameType::from_u64(raw_type)?;
         let (length, n2) = decode_varint(&buf[n1..])?;
         Ok((Self { frame_type, length }, n1 + n2))
     }
 
     /// Encodes this frame header into `out`, returning the number of bytes written.
-    #[inline]
+    #[inline(always)]
     pub fn encode(self, out: &mut Vec<u8>) -> Result<usize, H3Error> {
-        let n1 = encode_varint_vec(self.frame_type.as_u64(), out)?;
-        let n2 = encode_varint_vec(self.length, out)?;
-        Ok(n1 + n2)
+        let mut tmp = [0u8; 16];
+        let n1 = encode_varint(self.frame_type.as_u64(), &mut tmp)?;
+        let n2 = encode_varint(self.length, &mut tmp[n1..])?;
+        let total = n1 + n2;
+        out.extend_from_slice(&tmp[..total]);
+        Ok(total)
     }
 }
 
@@ -255,10 +261,29 @@ pub enum H3Frame<'a> {
     },
 }
 
+#[inline]
+fn decode_single_varint_payload(payload: &[u8]) -> Result<u64, H3Error> {
+    let (val, n) = decode_varint(payload).map_err(|_| H3Error::FrameError)?;
+    if n != payload.len() {
+        return Err(H3Error::FrameError);
+    }
+    Ok(val)
+}
+
+#[inline]
+fn encode_single_varint_frame(frame_type: H3FrameType, val: u64, out: &mut Vec<u8>) -> Result<(), H3Error> {
+    let mut tmp = [0u8; 8];
+    let n = encode_varint(val, &mut tmp)?;
+    H3FrameHeader { frame_type, length: n as u64 }.encode(out)?;
+    out.extend_from_slice(&tmp[..n]);
+    Ok(())
+}
+
 /// Parses a single HTTP/3 frame from `buf`, enforcing `max_payload_len` and rejecting
 /// reserved HTTP/2 frame types.
 ///
 /// Returns `(H3Frame, total_bytes_consumed)`.
+#[inline]
 pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
     let (hdr, hdr_len) = H3FrameHeader::decode(buf)?;
     let payload_len = usize::try_from(hdr.length).map_err(|_| H3Error::FrameTooLarge)?;
@@ -274,32 +299,14 @@ pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>
     let frame = match hdr.frame_type {
         H3FrameType::Data => H3Frame::Data { payload },
         H3FrameType::Headers => H3Frame::Headers { encoded_field_section: payload },
-        H3FrameType::CancelPush => {
-            let (push_id, n) = decode_varint(payload).map_err(|_| H3Error::FrameError)?;
-            if n != payload.len() {
-                return Err(H3Error::FrameError);
-            }
-            H3Frame::CancelPush { push_id }
-        }
+        H3FrameType::CancelPush => H3Frame::CancelPush { push_id: decode_single_varint_payload(payload)? },
         H3FrameType::Settings => H3Frame::Settings { payload },
         H3FrameType::PushPromise => {
             let (push_id, n) = decode_varint(payload).map_err(|_| H3Error::FrameError)?;
             H3Frame::PushPromise { push_id, encoded_field_section: &payload[n..] }
         }
-        H3FrameType::GoAway => {
-            let (id, n) = decode_varint(payload).map_err(|_| H3Error::FrameError)?;
-            if n != payload.len() {
-                return Err(H3Error::FrameError);
-            }
-            H3Frame::GoAway { id }
-        }
-        H3FrameType::MaxPushId => {
-            let (push_id, n) = decode_varint(payload).map_err(|_| H3Error::FrameError)?;
-            if n != payload.len() {
-                return Err(H3Error::FrameError);
-            }
-            H3Frame::MaxPushId { push_id }
-        }
+        H3FrameType::GoAway => H3Frame::GoAway { id: decode_single_varint_payload(payload)? },
+        H3FrameType::MaxPushId => H3Frame::MaxPushId { push_id: decode_single_varint_payload(payload)? },
         H3FrameType::Unknown(frame_type) => H3Frame::Unknown { frame_type, payload },
     };
 
@@ -310,53 +317,35 @@ pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>
 pub fn encode_h3_frame(frame: &H3Frame<'_>, out: &mut Vec<u8>) -> Result<usize, H3Error> {
     let start = out.len();
     match *frame {
-        H3Frame::Data { payload } => {
-            H3FrameHeader { frame_type: H3FrameType::Data, length: payload.len() as u64 }.encode(out)?;
-            out.extend_from_slice(payload);
-        }
-        H3Frame::Headers { encoded_field_section } => {
-            H3FrameHeader { frame_type: H3FrameType::Headers, length: encoded_field_section.len() as u64 }.encode(out)?;
-            out.extend_from_slice(encoded_field_section);
-        }
-        H3Frame::CancelPush { push_id } => {
-            let mut tmp = [0u8; 8];
-            let n = crate::varint::encode_varint(push_id, &mut tmp)?;
-            H3FrameHeader { frame_type: H3FrameType::CancelPush, length: n as u64 }.encode(out)?;
-            out.extend_from_slice(&tmp[..n]);
-        }
-        H3Frame::Settings { payload } => {
-            H3FrameHeader { frame_type: H3FrameType::Settings, length: payload.len() as u64 }.encode(out)?;
-            out.extend_from_slice(payload);
-        }
+        H3Frame::Data { payload } => encode_raw_frame(H3FrameType::Data, payload, out)?,
+        H3Frame::Headers { encoded_field_section } => encode_raw_frame(H3FrameType::Headers, encoded_field_section, out)?,
+        H3Frame::Settings { payload } => encode_raw_frame(H3FrameType::Settings, payload, out)?,
+        H3Frame::CancelPush { push_id } => encode_single_varint_frame(H3FrameType::CancelPush, push_id, out)?,
+        H3Frame::GoAway { id } => encode_single_varint_frame(H3FrameType::GoAway, id, out)?,
+        H3Frame::MaxPushId { push_id } => encode_single_varint_frame(H3FrameType::MaxPushId, push_id, out)?,
         H3Frame::PushPromise { push_id, encoded_field_section } => {
             let mut tmp = [0u8; 8];
-            let n = crate::varint::encode_varint(push_id, &mut tmp)?;
+            let n = encode_varint(push_id, &mut tmp)?;
             let total_len = (n as u64).checked_add(encoded_field_section.len() as u64).ok_or(H3Error::FrameTooLarge)?;
             H3FrameHeader { frame_type: H3FrameType::PushPromise, length: total_len }.encode(out)?;
             out.extend_from_slice(&tmp[..n]);
             out.extend_from_slice(encoded_field_section);
         }
-        H3Frame::GoAway { id } => {
-            let mut tmp = [0u8; 8];
-            let n = crate::varint::encode_varint(id, &mut tmp)?;
-            H3FrameHeader { frame_type: H3FrameType::GoAway, length: n as u64 }.encode(out)?;
-            out.extend_from_slice(&tmp[..n]);
-        }
-        H3Frame::MaxPushId { push_id } => {
-            let mut tmp = [0u8; 8];
-            let n = crate::varint::encode_varint(push_id, &mut tmp)?;
-            H3FrameHeader { frame_type: H3FrameType::MaxPushId, length: n as u64 }.encode(out)?;
-            out.extend_from_slice(&tmp[..n]);
-        }
         H3Frame::Unknown { frame_type, payload } => {
             if H3FrameType::is_reserved_h2(frame_type) {
                 return Err(H3Error::FrameUnexpected);
             }
-            H3FrameHeader { frame_type: H3FrameType::Unknown(frame_type), length: payload.len() as u64 }.encode(out)?;
-            out.extend_from_slice(payload);
+            encode_raw_frame(H3FrameType::Unknown(frame_type), payload, out)?;
         }
     }
     Ok(out.len() - start)
+}
+
+#[inline]
+fn encode_raw_frame(frame_type: H3FrameType, payload: &[u8], out: &mut Vec<u8>) -> Result<(), H3Error> {
+    H3FrameHeader { frame_type, length: payload.len() as u64 }.encode(out)?;
+    out.extend_from_slice(payload);
+    Ok(())
 }
 
 /// RFC 9114 §6.2 / RFC 9204 §4.2 HTTP/3 unidirectional stream types.

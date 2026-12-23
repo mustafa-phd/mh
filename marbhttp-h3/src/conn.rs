@@ -12,95 +12,31 @@ use crate::qpack::{decode_decoder_instruction, encode_decoder_instruction, Qpack
 use crate::quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy};
 use crate::validate::{validate_h3_request, validate_h3_trailers, H3RequestHead};
 
-/// Security-hardened configuration for an [`H3Connection`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct H3Config {
-    /// Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`).
-    pub max_field_section_size: usize,
-    /// Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`).
-    pub qpack_max_table_capacity: usize,
-    /// Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking).
-    pub qpack_blocked_streams: u64,
-    /// Maximum accepted single HTTP/3 frame payload length (default `1_048_576`).
-    pub max_frame_payload_size: usize,
-    /// Maximum concurrent active bidirectional request streams (default `100`).
-    pub max_concurrent_streams: usize,
-    /// Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).
-    pub zero_rtt_policy: ZeroRttPolicy,
-    /// `marbhttp-header-secure` validation policy.
-    pub header_security: SecureConfig,
-    /// `marbhttp-body-secure` content-length and body-size policy.
-    pub body_security: SecureBodyConfig,
-}
-
-impl Default for H3Config {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl H3Config {
-    /// Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards.
-    pub const fn new() -> Self {
-        Self {
-            max_field_section_size: 65_536,
-            qpack_max_table_capacity: DEFAULT_QPACK_TABLE_CAPACITY,
-            qpack_blocked_streams: 0,
-            max_frame_payload_size: 1_048_576,
-            max_concurrent_streams: 100,
-            zero_rtt_policy: ZeroRttPolicy::RejectNonIdempotent,
-            header_security: SecureConfig::new(),
-            body_security: SecureBodyConfig::new(),
+macro_rules! define_h3_config {
+    ($($field:ident: $ty:ty = $default:expr, $setter:ident, $doc:literal;)*) => {
+        /// Security-hardened configuration for an [`H3Connection`].
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct H3Config {
+            $(#[doc = $doc] pub $field: $ty,)*
         }
-    }
+        impl H3Config {
+            /// Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards.
+            pub const fn new() -> Self { Self { $($field: $default,)* } }
+            $(#[doc = $doc] pub const fn $setter(mut self, $field: $ty) -> Self { self.$field = $field; self })*
+        }
+        impl Default for H3Config { fn default() -> Self { Self::new() } }
+    };
+}
 
-    /// Sets `max_field_section_size` (QPACK bomb protection).
-    pub const fn with_max_field_section_size(mut self, max_field_section_size: usize) -> Self {
-        self.max_field_section_size = max_field_section_size;
-        self
-    }
-
-    /// Sets `qpack_max_table_capacity`.
-    pub const fn with_qpack_max_table_capacity(mut self, cap: usize) -> Self {
-        self.qpack_max_table_capacity = cap;
-        self
-    }
-
-    /// Sets `qpack_blocked_streams`.
-    pub const fn with_qpack_blocked_streams(mut self, streams: u64) -> Self {
-        self.qpack_blocked_streams = streams;
-        self
-    }
-
-    /// Sets `max_frame_payload_size`.
-    pub const fn with_max_frame_payload_size(mut self, max_frame_payload_size: usize) -> Self {
-        self.max_frame_payload_size = max_frame_payload_size;
-        self
-    }
-
-    /// Sets `max_concurrent_streams`.
-    pub const fn with_max_concurrent_streams(mut self, max_concurrent_streams: usize) -> Self {
-        self.max_concurrent_streams = max_concurrent_streams;
-        self
-    }
-
-    /// Sets `zero_rtt_policy`.
-    pub const fn with_zero_rtt_policy(mut self, zero_rtt_policy: ZeroRttPolicy) -> Self {
-        self.zero_rtt_policy = zero_rtt_policy;
-        self
-    }
-
-    /// Sets the `marbhttp-header-secure` [`SecureConfig`].
-    pub const fn with_header_security(mut self, header_security: SecureConfig) -> Self {
-        self.header_security = header_security;
-        self
-    }
-
-    /// Sets the `marbhttp-body-secure` [`SecureBodyConfig`].
-    pub const fn with_body_security(mut self, body_security: SecureBodyConfig) -> Self {
-        self.body_security = body_security;
-        self
-    }
+define_h3_config! {
+    max_field_section_size: usize = 65_536, with_max_field_section_size, "Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`).";
+    qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity, "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`).";
+    qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking).";
+    max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size, "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`).";
+    max_concurrent_streams: usize = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
+    zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
+    header_security: SecureConfig = SecureConfig::new(), with_header_security, "`marbhttp-header-secure` validation policy.";
+    body_security: SecureBodyConfig = SecureBodyConfig::new(), with_body_security, "`marbhttp-body-secure` content-length and body-size policy.";
 }
 
 /// Peer-advertised HTTP/3 `SETTINGS` values.
@@ -192,6 +128,7 @@ pub struct H3Connection {
     qpack_decoder_stream_id: Option<u64>,
     remote_settings_received: bool,
     peer_settings: PeerSettings,
+    fast_stream: Option<(u64, RequestStreamState)>,
     streams: BTreeMap<u64, RequestStreamState>,
 }
 
@@ -215,11 +152,13 @@ impl H3Connection {
             qpack_decoder_stream_id: None,
             remote_settings_received: false,
             peer_settings: PeerSettings::default(),
+            fast_stream: None,
             streams: BTreeMap::new(),
         }
     }
 
     /// Creates a new [`H3Connection`] whose QUIC handshake is already confirmed at `1-RTT`.
+    #[inline]
     pub fn new_established(config: H3Config) -> Self {
         let mut conn = Self::new(config);
         conn.lifecycle = QuicLifecycle::established(config.zero_rtt_policy);
@@ -271,7 +210,45 @@ impl H3Connection {
     /// Returns the number of currently active bidirectional request streams.
     #[inline]
     pub fn active_stream_count(&self) -> usize {
-        self.streams.len()
+        self.streams.len() + usize::from(self.fast_stream.is_some())
+    }
+
+    #[inline(always)]
+    fn get_stream(&self, stream_id: u64) -> Option<&RequestStreamState> {
+        if let Some((id, ref st)) = self.fast_stream {
+            if id == stream_id {
+                return Some(st);
+            }
+        }
+        self.streams.get(&stream_id)
+    }
+
+    #[inline(always)]
+    fn get_stream_mut(&mut self, stream_id: u64) -> Option<&mut RequestStreamState> {
+        if let Some((id, ref mut st)) = self.fast_stream {
+            if id == stream_id {
+                return Some(st);
+            }
+        }
+        self.streams.get_mut(&stream_id)
+    }
+
+    #[inline(always)]
+    fn insert_stream(&mut self, stream_id: u64, state: RequestStreamState) {
+        if self.fast_stream.is_none() {
+            self.fast_stream = Some((stream_id, state));
+        } else {
+            self.streams.insert(stream_id, state);
+        }
+    }
+
+    #[inline(always)]
+    fn remove_stream(&mut self, stream_id: u64) -> Option<RequestStreamState> {
+        if self.fast_stream.as_ref().is_some_and(|(id, _)| *id == stream_id) {
+            self.fast_stream.take().map(|(_, st)| st)
+        } else {
+            self.streams.remove(&stream_id)
+        }
     }
 
     /// Returns queued outgoing QPACK decoder stream instruction bytes (e.g. `SectionAck`).
@@ -280,39 +257,36 @@ impl H3Connection {
         core::mem::take(&mut self.decoder_stream_out)
     }
 
+    #[inline(always)]
+    fn ensure_open(&self) -> Result<(), H3Error> {
+        if self.lifecycle.is_closed() {
+            return Err(H3Error::ConnectionClosed);
+        }
+        Ok(())
+    }
+
     /// Registers a peer-initiated unidirectional stream by decoding its stream type VarInt.
     ///
     /// Rejects duplicate critical streams (`Control`, `QpackEncoder`, `QpackDecoder`) with
     /// [`H3Error::DuplicateCriticalStream`] (`H3_STREAM_CREATION_ERROR = 0x0103`).
     pub fn open_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(UniStreamType, usize), H3Error> {
-        if self.lifecycle.is_closed() {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         // Client-initiated unidirectional QUIC streams satisfy stream_id % 4 == 2.
         if (stream_id & 0x03) != 0x02 {
             return Err(H3Error::IdError);
         }
         let (stream_type, consumed) = UniStreamType::decode(buf)?;
-        match stream_type {
-            UniStreamType::Control => {
-                if self.control_stream_id.is_some() {
-                    return Err(H3Error::DuplicateCriticalStream);
-                }
-                self.control_stream_id = Some(stream_id);
+        let slot = match stream_type {
+            UniStreamType::Control => Some(&mut self.control_stream_id),
+            UniStreamType::QpackEncoder => Some(&mut self.qpack_encoder_stream_id),
+            UniStreamType::QpackDecoder => Some(&mut self.qpack_decoder_stream_id),
+            UniStreamType::Push | UniStreamType::Unknown(_) => None,
+        };
+        if let Some(slot) = slot {
+            if slot.is_some() {
+                return Err(H3Error::DuplicateCriticalStream);
             }
-            UniStreamType::QpackEncoder => {
-                if self.qpack_encoder_stream_id.is_some() {
-                    return Err(H3Error::DuplicateCriticalStream);
-                }
-                self.qpack_encoder_stream_id = Some(stream_id);
-            }
-            UniStreamType::QpackDecoder => {
-                if self.qpack_decoder_stream_id.is_some() {
-                    return Err(H3Error::DuplicateCriticalStream);
-                }
-                self.qpack_decoder_stream_id = Some(stream_id);
-            }
-            UniStreamType::Push | UniStreamType::Unknown(_) => {}
+            *slot = Some(stream_id);
         }
         Ok((stream_type, consumed))
     }
@@ -335,9 +309,7 @@ impl H3Connection {
     /// - Duplicate `SETTINGS` is rejected (`H3_FRAME_UNEXPECTED = 0x0105`).
     /// - `DATA`, `HEADERS`, and `PUSH_PROMISE` are forbidden on the Control stream (`H3_FRAME_UNEXPECTED`).
     pub fn feed_control_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H3Event<'a>, usize), H3Error> {
-        if self.lifecycle.is_closed() {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         let (frame, consumed) = parse_h3_frame(buf, self.config.max_frame_payload_size)?;
         let control_id = self.control_stream_id.unwrap_or(2);
 
@@ -351,8 +323,7 @@ impl H3Connection {
         }
 
         let event = match frame {
-            H3Frame::Settings { .. } => return Err(H3Error::FrameUnexpected),
-            H3Frame::Data { .. } | H3Frame::Headers { .. } | H3Frame::PushPromise { .. } => return Err(H3Error::FrameUnexpected),
+            H3Frame::Settings { .. } | H3Frame::Data { .. } | H3Frame::Headers { .. } | H3Frame::PushPromise { .. } => return Err(H3Error::FrameUnexpected),
             H3Frame::GoAway { id } => H3Event::GoAway { id },
             H3Frame::CancelPush { push_id } => H3Event::CancelPush { push_id },
             H3Frame::MaxPushId { push_id } => H3Event::MaxPushId { push_id },
@@ -362,37 +333,29 @@ impl H3Connection {
     }
 
     fn parse_and_apply_settings(&mut self, payload: &[u8]) -> Result<PeerSettings, H3Error> {
-        let mut seen_cap = false;
-        let mut seen_max_field = false;
-        let mut seen_blocked = false;
+        let mut seen = 0u8;
         let mut out = PeerSettings::default();
-
         for item in H3SettingsIter::new(payload) {
             let setting = item?;
-            match setting.id {
+            let bit = match setting.id {
                 H3SettingId::QpackMaxTableCapacity => {
-                    if seen_cap {
-                        return Err(H3Error::SettingsError);
-                    }
-                    seen_cap = true;
                     out.qpack_max_table_capacity = setting.value;
+                    1
                 }
                 H3SettingId::MaxFieldSectionSize => {
-                    if seen_max_field {
-                        return Err(H3Error::SettingsError);
-                    }
-                    seen_max_field = true;
                     out.max_field_section_size = Some(setting.value);
+                    2
                 }
                 H3SettingId::QpackBlockedStreams => {
-                    if seen_blocked {
-                        return Err(H3Error::SettingsError);
-                    }
-                    seen_blocked = true;
                     out.qpack_blocked_streams = setting.value;
+                    4
                 }
-                H3SettingId::Unknown(_) => {}
+                H3SettingId::Unknown(_) => 0,
+            };
+            if (seen & bit) != 0 {
+                return Err(H3Error::SettingsError);
             }
+            seen |= bit;
         }
         self.peer_settings = out;
         Ok(out)
@@ -400,17 +363,13 @@ impl H3Connection {
 
     /// Feeds QPACK encoder stream bytes (`0x02`) into the internal [`QpackDecoder`].
     pub fn feed_qpack_encoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> {
-        if self.lifecycle.is_closed() {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         self.qpack.feed_encoder_stream(buf)
     }
 
     /// Feeds QPACK decoder stream bytes (`0x03`), validating instruction syntax and returning bytes consumed.
     pub fn feed_qpack_decoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> {
-        if self.lifecycle.is_closed() {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         let mut pos = 0;
         while pos < buf.len() {
             match decode_decoder_instruction(&buf[pos..]) {
@@ -430,10 +389,9 @@ impl H3Connection {
     /// - Requires encryption level `ZeroRtt` or `OneRtt`, enforcing `0-RTT` replay policy on methods.
     /// - Validates decoded headers with `marbhttp-header-secure`.
     /// - Enforces `content-length` against `DATA` frames and stream `FIN` via `marbhttp-body-secure::SecureClDecoder`.
+    #[inline]
     pub fn feed_request_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
-        if self.lifecycle.is_closed() {
-            return Err(H3Error::ConnectionClosed);
-        }
+        self.ensure_open()?;
         // Client-initiated bidirectional QUIC streams satisfy stream_id % 4 == 0.
         if (stream_id & 0x03) != 0x00 {
             return Err(H3Error::IdError);
@@ -461,14 +419,15 @@ impl H3Connection {
         Ok((event, consumed))
     }
 
+    #[inline]
     fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
-        let is_trailers = if let Some(entry) = self.streams.get(&stream_id) {
+        let is_trailers = if let Some(entry) = self.get_stream(stream_id) {
             if entry.fin_received {
                 return Err(H3Error::FrameUnexpected);
             }
             entry.headers_received
         } else {
-            if self.streams.len() >= self.config.max_concurrent_streams {
+            if self.active_stream_count() >= self.config.max_concurrent_streams {
                 return Err(H3Error::MaxConcurrentStreamsExceeded);
             }
             false
@@ -481,7 +440,7 @@ impl H3Connection {
 
         if is_trailers {
             validate_h3_trailers(&self.scratch, &self.config.header_security)?;
-            if let Some(entry) = self.streams.get_mut(&stream_id) {
+            if let Some(entry) = self.get_stream_mut(stream_id) {
                 if let Some(cl_dec) = entry.cl_decoder.as_mut() {
                     if cl_dec.finish_eof().is_err() {
                         return Err(H3Error::ContentLengthMismatch);
@@ -489,7 +448,7 @@ impl H3Connection {
                 }
                 if fin {
                     entry.fin_received = true;
-                    self.streams.remove(&stream_id);
+                    self.remove_stream(stream_id);
                 }
             }
             return Ok(H3Event::Trailers { stream_id });
@@ -509,14 +468,16 @@ impl H3Connection {
         };
 
         if !fin {
-            self.streams.insert(stream_id, RequestStreamState { headers_received: true, cl_decoder, total_data_received: 0, fin_received: false });
+            self.insert_stream(stream_id, RequestStreamState { headers_received: true, cl_decoder, total_data_received: 0, fin_received: false });
         }
 
         Ok(H3Event::RequestHeaders { stream_id, head, fin, level })
     }
 
+    #[inline]
     fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-        let entry = self.streams.get_mut(&stream_id).ok_or(H3Error::FrameUnexpected)?;
+        let max_body = self.config.body_security.max_body;
+        let entry = self.get_stream_mut(stream_id).ok_or(H3Error::FrameUnexpected)?;
         if entry.fin_received || !entry.headers_received {
             return Err(H3Error::FrameUnexpected);
         }
@@ -531,7 +492,7 @@ impl H3Connection {
             }
         } else {
             let next_total = entry.total_data_received.saturating_add(data.len() as u64);
-            if next_total > self.config.body_security.max_body {
+            if next_total > max_body {
                 return Err(H3Error::BodySecurity(SecureBodyError::BodyTooLarge));
             }
             entry.total_data_received = next_total;
@@ -539,7 +500,7 @@ impl H3Connection {
 
         if fin {
             entry.fin_received = true;
-            self.streams.remove(&stream_id);
+            self.remove_stream(stream_id);
         }
         Ok(())
     }
@@ -549,7 +510,7 @@ impl H3Connection {
     /// Verifies that any active `SecureClDecoder` has reached `0` remaining bytes, returning
     /// [`H3Error::ContentLengthMismatch`] (`H3_MESSAGE_ERROR`) on premature EOF.
     pub fn finish_request_stream(&mut self, stream_id: u64) -> Result<(), H3Error> {
-        if let Some(mut entry) = self.streams.remove(&stream_id) {
+        if let Some(mut entry) = self.remove_stream(stream_id) {
             if let Some(cl_dec) = entry.cl_decoder.as_mut() {
                 if cl_dec.finish_eof().is_err() {
                     return Err(H3Error::ContentLengthMismatch);
