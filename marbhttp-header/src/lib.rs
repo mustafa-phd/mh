@@ -22,6 +22,16 @@
 //! use a scalar slow path with exact strict semantics, while
 //! start-line multiple-space delimiters and space before the first
 //! header stay on the SIMD/SWAR header fast path.
+//!
+//! ```
+//! use marbhttp_header::{EMPTY_HEADER, ParserConfig, Request, Status};
+//!
+//! let raw = b"GET /items HTTP/1.1\r\nHost: example.com\r\n\r\n";
+//! let mut headers = [EMPTY_HEADER; 16];
+//! let mut req = Request::new(&mut headers);
+//! assert_eq!(ParserConfig::default().parse_request(&mut req, raw), Ok(Status::Complete(raw.len())));
+//! assert_eq!((req.method, req.path, req.headers[0].name), (Some("GET"), Some("/items"), "Host"));
+//! ```
 use core::fmt;
 use core::mem::MaybeUninit;
 use core::result;

@@ -15,6 +15,16 @@
 //! `span::parse_request_secure`, which parses all headers and
 //! validates framing in one call. Use raw lazy mode for trusted hot
 //! paths or for non-security headers.
+//!
+//! ```
+//! use marbhttp_header::lazy::{get_header_checked, parse_head};
+//!
+//! let raw = b"GET /ping HTTP/1.1\r\nHost: example.com\r\nX-Trace: 42\r\n\r\n";
+//! let (head, consumed) = parse_head(raw).unwrap();
+//! assert_eq!((consumed, head.path.as_slice(raw)), (raw.len(), b"/ping".as_slice()));
+//! let trace = get_header_checked(raw, &head, b"x-trace").unwrap().unwrap();
+//! assert_eq!(trace.as_slice(raw), b"42");
+//! ```
 use crate::simd::dispatch_simd;
 use crate::span::{Span, Error, parse_request_line};
 /// The output of `parse_head`: request-line spans plus the header
