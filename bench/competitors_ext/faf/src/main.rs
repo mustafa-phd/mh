@@ -29,9 +29,9 @@ fn load_manifest(payload_dir: &Path) -> Vec<Payload> {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
 #[path = "."]
 mod runner {
+    use super::Payload;
     use std::hint::black_box;
     use std::time::Duration;
-    use super::Payload;
 
     mod faf_parser;
     mod timing;
@@ -44,10 +44,16 @@ mod runner {
 
     #[inline]
     fn parse_once(buf: &[u8], len: usize) -> (isize, usize, usize) {
-        let (mut method, mut method_len, mut path, mut path_len) = (std::ptr::null(), 0, std::ptr::null(), 0);
+        let (mut method, mut method_len, mut path, mut path_len) =
+            (std::ptr::null(), 0, std::ptr::null(), 0);
         let consumed = unsafe {
             faf_parser::parse_request_path_pipelined_simd(
-                buf.as_ptr() as *const i8, len, &mut method, &mut method_len, &mut path, &mut path_len,
+                buf.as_ptr() as *const i8,
+                len,
+                &mut method,
+                &mut method_len,
+                &mut path,
+                &mut path_len,
             )
         };
         (consumed, method_len, path_len)
@@ -77,7 +83,10 @@ mod runner {
             });
             let m_req_s = 1e3 / ns;
             let gib_s = (p.wire_bytes as f64) / (ns * 1e-9) / (1024.0 * 1024.0 * 1024.0);
-            println!("head\t{}\tfaf\t{}\t{:.3}\t{:.4}\t{:.4}\tok", p.name, p.wire_bytes, ns, m_req_s, gib_s);
+            println!(
+                "head\t{}\tfaf\t{}\t{:.3}\t{:.4}\t{:.4}\tok",
+                p.name, p.wire_bytes, ns, m_req_s, gib_s
+            );
         }
     }
 }
@@ -89,7 +98,10 @@ mod runner {
     pub fn run(payloads: &[Payload]) {
         for p in payloads.iter().filter(|p| p.kind == "head") {
             let _ = &p.raw;
-            println!("head\t{}\tfaf\t{}\t0.000\t0.0000\t0.0000\tskipped:requires_x86_64_sse42", p.name, p.wire_bytes);
+            println!(
+                "head\t{}\tfaf\t{}\t0.000\t0.0000\t0.0000\tskipped:requires_x86_64_sse42",
+                p.name, p.wire_bytes
+            );
         }
     }
 }

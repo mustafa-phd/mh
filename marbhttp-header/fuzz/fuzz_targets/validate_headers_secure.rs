@@ -75,14 +75,8 @@ fuzz_target!(|data: &[u8]| {
             let v_off = (data[i + 2] as usize) % data.len();
             let v_len = (data[i + 3] as usize) % (data.len() - v_off + 1);
             raw_headers.push(Header {
-                name: Span {
-                    off: n_off as u32,
-                    len: n_len as u32,
-                },
-                value: Span {
-                    off: v_off as u32,
-                    len: v_len as u32,
-                },
+                name: Span { off: n_off as u32, len: n_len as u32 },
+                value: Span { off: v_off as u32, len: v_len as u32 },
             });
             i += 4;
         }

@@ -1,7 +1,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use marbhttp_header::span::{self, Request};
 use marbhttp_header::lazy;
+use marbhttp_header::span::{self, Request};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok((head, n)) = lazy::parse_head(data) {
@@ -15,9 +15,12 @@ fuzz_target!(|data: &[u8]| {
             for h in &out.headers[..out.count as usize] {
                 let name = &data[h.name.off as usize..(h.name.off + h.name.len) as usize];
                 let lower: Vec<u8> = name.iter().map(|b| b.to_ascii_lowercase()).collect();
-                if seen.contains(&lower) { continue; }
+                if seen.contains(&lower) {
+                    continue;
+                }
                 seen.push(lower);
-                let v = lazy::get_header(data, &head, name).expect("lazy lookup lost a parsed header");
+                let v =
+                    lazy::get_header(data, &head, name).expect("lazy lookup lost a parsed header");
                 assert_eq!((v.off, v.len), (h.value.off, h.value.len));
             }
         }
