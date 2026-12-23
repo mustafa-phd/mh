@@ -56,7 +56,7 @@ models).
   incrementally and completes on explicit `finish_eof()`.
 - `SecureChunkedDecoder`: zero-copy streaming/pull chunked
   decoder (`new`, `reset`, `step`, `finish_eof(&mut self)`,
-  `total_decoded`, `total_read`, `is_done`), matching
+  `total_decoded`, `wire_read`, `is_done`), matching
   `marbhttp-body`'s buffer contract while enforcing all
   `SecureBodyConfig` invariants incrementally (strict CRLF,
   16-digit chunk size overflow, `max_body`, `max_extension`,

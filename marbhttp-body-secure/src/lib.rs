@@ -33,6 +33,7 @@
 //! ```
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 use marbhttp_body::{_guard as g, response_has_no_body, trailer_step_parts, trim_ows, BodyError as BE, BodyPolicy, TrailerStep};
 pub use marbhttp_body::{DecodedChunked, Framing, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17, NAME_HOST};
@@ -54,7 +55,7 @@ marbhttp_body::_define_types! { @config #[doc = "Secure-by-default body decoding
     max_extension: usize = 1024 => with_max_extension,
     /// Require strict `\r\n` line terminators (default: `true`).
     strict_crlf: bool = true => with_strict_crlf,
-    /// Reject underscores `_` in trailer header names (default: `true`).
+    /// Reject underscores `_` in trailer and raw header names (default: `true`).
     strict_no_underscores: bool = true => with_strict_no_underscores,
     /// Maximum number of trailer header lines (default: 64).
     max_trailers: usize = 64 => with_max_trailers,
@@ -70,9 +71,35 @@ marbhttp_body::_define_types! { @items
     #[doc = "Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)."] #[inline] pub fn framing_from_secure_outcome(o: &SO) -> R<SF> { decide(o.content_length, o.is_chunked, SF::NoBody) }
     #[doc = "Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`]."] #[inline] pub fn framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> { if response_has_no_body(st, m) { Ok(SF::NoBody) } else { decide(cl, ch, SF::CloseDelimited) } }
     #[doc = "Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`]."] #[inline] pub fn framing_from_secure_response_outcome(o: &SRO, m: RM) -> R<SF> { framing_from_secure_response(o.content_length, o.is_chunked, o.code, m) }
-    #[doc = "Decides secure body framing from raw `(name, value)` header pairs under `cfg`."] #[inline] pub fn framing_from_secure_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, default: SF, cfg: &SC) -> R<SF> { marbhttp_body::framing_from_header_pairs(headers, version, default, cfg.allow_te_list).map_err(SE::from) }
-    #[doc = "Decides secure request body framing from raw `(name, value)` header pairs under `cfg`."] #[inline] pub fn framing_from_secure_request_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, cfg: &SC) -> R<SF> { framing_from_secure_headers(headers, version, SF::NoBody, cfg) }
-    #[doc = "Decides secure response body framing from raw `(name, value)` header pairs under `cfg`."] #[inline] pub fn framing_from_secure_response_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> { if response_has_no_body(code, method) { Ok(SF::NoBody) } else { framing_from_secure_headers(headers, version, SF::CloseDelimited, cfg) } }
+    #[inline] fn reject_underscore_in_name(name: &[u8], strict_no_underscores: bool) -> bool {
+        const SEC: [&[u8]; 6] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade"];
+        name.contains(&b'_') && (strict_no_underscores || SEC.iter().any(|&t| normalized_eq_security(name, t) || stripped_eq_security(name, t)))
+    }
+    #[doc = "Decides secure body framing from raw `(name, value)` header pairs under `cfg`."]
+    #[inline]
+    pub fn framing_from_secure_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, default: SF, cfg: &SC) -> R<SF> {
+        g!(@e version <= 1, SE::FramingConflict);
+        marbhttp_body::framing_from_fallible_pairs(
+            headers.into_iter().map(|(name, val)| {
+                g!(@e !reject_underscore_in_name(name, cfg.strict_no_underscores), SE::FramingConflict);
+                Ok((name, val))
+            }),
+            version,
+            default,
+            cfg.allow_te_list,
+        )
+    }
+    #[doc = "Decides secure request body framing from raw `(name, value)` header pairs under `cfg`."]
+    #[inline]
+    pub fn framing_from_secure_request_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, cfg: &SC) -> R<SF> { framing_from_secure_headers(headers, version, SF::NoBody, cfg) }
+    #[doc = "Decides secure response body framing from raw `(name, value)` header pairs under `cfg`."]
+    #[inline]
+    pub fn framing_from_secure_response_headers<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> {
+        let f = framing_from_secure_headers(headers, version, SF::CloseDelimited, cfg)?;
+        let forbidden = ((code < 200 || code == 204) && !matches!(f, SF::CloseDelimited)) || (code == 304 && matches!(f, SF::Chunked));
+        g!(@e !forbidden, SE::FramingConflict);
+        Ok(if response_has_no_body(code, method) { SF::NoBody } else { f })
+    }
     const SWAR_LO: u64 = 0x0101_0101_0101_0101;
     const SWAR_HI: u64 = 0x8080_8080_8080_8080;
     const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
@@ -95,42 +122,35 @@ fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usi
     Ok((st.after, st.colon, st.eol))
 }
 
-/// Leaf 8-byte SWAR scan for trailer value EOL and RFC 9110 CTL detection (HTAB and obs-text stay hot).
-#[inline]
-fn scan_trl_val(v: &[u8]) -> (usize, bool) {
-    let (chunks, rem) = v.as_chunks::<8>();
-    let mut bad = false;
-    for (ci, chunk) in chunks.iter().enumerate() {
+/// Leaf 8-byte SWAR scan for trailer value EOL; returns `usize::MAX` on missing EOL or CTL byte.
+#[inline(always)]
+fn scan_trl_val(v: &[u8]) -> usize {
+    let (chunks, _) = v.as_chunks::<8>();
+    let mut i = 0usize;
+    for chunk in chunks {
         let vw = u64::from_le_bytes(*chunk);
         let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
         if ctrl != 0 {
-            let mut j = (ctrl.trailing_zeros() >> 3) as usize;
-            while j < 8 {
-                let b = chunk[j];
-                if b == b'\r' || b == b'\n' {
-                    return (ci * 8 + j, bad);
-                }
-                if (b < 0x20 && b != b'\t') || b == 0x7F {
-                    bad = true;
-                }
-                j += 1;
-            }
+            i += (ctrl.trailing_zeros() >> 3) as usize;
+            break;
         }
+        i += 8;
     }
-    let base = chunks.len() * 8;
-    for (i, &b) in rem.iter().enumerate() {
+    while i < v.len() {
+        let b = v[i];
         if b == b'\r' || b == b'\n' {
-            return (base + i, bad);
+            return i;
         }
         if (b < 0x20 && b != b'\t') || b == 0x7F {
-            bad = true;
+            return usize::MAX;
         }
+        i += 1;
     }
-    (usize::MAX, bad)
+    usize::MAX
 }
 
 /// Bounded LUT name scan + leaf SWAR value scan for one secure trailer line.
-#[inline]
+#[inline(always)]
 fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
     g!(@e count <= c.max_trailers, SE::MalformedTrailer);
     let scan_end = s.len().min(c.max_trailer_line.saturating_add(1));
@@ -142,10 +162,8 @@ fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
         col += 1;
     }
     g!(col != 0 && col <= 256 && col < scan_end && s[col] == b':', scan_and_validate_trailer_line_slow(s, c));
-    let (rel_eol, bad_ctrl) = scan_trl_val(&s[col + 1..scan_end]);
-    if rel_eol == usize::MAX {
-        return Err(if s.len() > c.max_trailer_line { SE::MalformedTrailer } else { SE::Incomplete });
-    }
+    let rel_eol = scan_trl_val(&s[col + 1..scan_end]);
+    g!(rel_eol != usize::MAX, scan_and_validate_trailer_line_slow(s, c));
     let eol = col + 1 + rel_eol;
     let after = if eol + 1 < s.len() && s[eol] == b'\r' && s[eol + 1] == b'\n' {
         eol + 2
@@ -156,7 +174,6 @@ fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
     };
     let name = &s[..col];
     g!(@e !match col { 4 => ((u32::from_le_bytes([name[0], name[1], name[2], name[3]]) as u64) | 0x2020_2020) == NAME_HOST, 14 => is_content_length_14(name), 17 => is_transfer_encoding_17(name), _ => false }, SE::TrailerFramingHeader);
-    g!(@e !bad_ctrl, SE::TrailerMalformedValue);
     Ok((after, col, eol))
 }
 
