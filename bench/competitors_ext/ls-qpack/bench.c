@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "bench_common.h"
+#include "lsxpack_header.h"
 #include "lsqpack.h"
 
 typedef struct {
