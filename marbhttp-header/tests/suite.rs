@@ -391,4 +391,61 @@ def_items! {
     }
 
     #[test] #[should_panic] fn span_header_slice_rejects_inactive_index() { let (mut r, b) = (SRequest::default(), b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"); span::parse_request(b, &mut r).unwrap(); let _ = r.header_slice(b, 1); }
+
+    #[test] fn public_api_compat_over64_robustness_and_chunked_resume() {
+        // Status helpers, Error/InvalidChunkSize Display, Header Debug (UTF-8 and non-UTF-8).
+        assert!(Status::Complete(7usize).is_complete() && !Status::Complete(7usize).is_partial() && Status::Complete(7usize).unwrap() == 7);
+        assert!(Status::<usize>::Partial.is_partial() && !Status::<usize>::Partial.is_complete());
+        for e in [Error::HeaderName, Error::HeaderValue, Error::NewLine, Error::Status, Error::Token, Error::TooManyHeaders, Error::Version] { assert!(!e.to_string().is_empty()); }
+        assert!(!InvalidChunkSize.to_string().is_empty());
+        assert!(format!("{:?}", Header { name: "X", value: b"ok" }).contains("ok") && format!("{:?}", Header { name: "X", value: b"\xff" }).contains("255"));
+
+        // ParserConfig::parse_request_with_uninit_headers and >64 headers in compat Request, Response, and parse_headers.
+        let (mut ureq, mut creq) = ([const { MaybeUninit::uninit() }; 4], Request::new(&mut []));
+        assert_eq!(ParserConfig::default().parse_request_with_uninit_headers(&mut creq, b"GET /u HTTP/1.1\r\nHost: h\r\n\r\n", &mut ureq), Ok(Status::Complete(28)));
+        chk_h(creq.headers, &[("Host", b"h")]);
+        let (req72, resp72, hdr72) = (req_hdrs(b"GET /big HTTP/1.1\r\nHost: a\r\n", 71, b"\r\n"), req_hdrs(b"HTTP/1.1 200 OK\r\n", 72, b"\r\n"), req_hdrs(b"Host: a\r\n", 71, b"\r\n"));
+        let (mut h1, mut h2, mut h3) = (vec![EMPTY_HEADER; 80], vec![EMPTY_HEADER; 80], vec![EMPTY_HEADER; 80]);
+        let (mut r1, mut p1) = (Request::new(&mut h1), Response::new(&mut h2));
+        assert_eq!((r1.parse(&req72), r1.headers.len(), r1.headers[71].name), (Ok(Status::Complete(req72.len())), 72, "X70"));
+        assert_eq!((p1.parse(&resp72), p1.headers.len(), p1.headers[71].name), (Ok(Status::Complete(resp72.len())), 72, "X71"));
+        assert!(matches!(parse_headers(&hdr72, &mut h3), Ok(Status::Complete((n, hs))) if n == hdr72.len() && hs.len() == 72 && hs[71].name == "X70"));
+
+        // Span *_with_headers, *_resume_with_headers, *_secure_with_headers, *_secure_resume_with_headers, headers_with_config, validate_response_headers, Head slice helpers.
+        let (rqb, rsb, hdb) = (req_hdrs(b"GET /p HTTP/1.1\r\nHost: ex.com\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n", 12, b"\r\n"), req_hdrs(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n", 12, b"\r\n"), b"X-A : 1\r\nX-B: 2\r\n\r\n");
+        let (cfg, sc, mut rh, mut ph, mut shs, mut cur) = (SecureConfig::default(), SpanConfig::new().with_allow_spaces_after_header_name_in_responses(true), RequestHead::default(), ResponseHead::default(), [SHeader::default(); 32], ParseCursor::default());
+        assert_eq!((span::parse_request_with_headers(&rqb, &mut rh, &mut shs), rh.method_slice(&rqb), rh.path_slice(&rqb)), (Ok(rqb.len()), b"GET".as_slice(), b"/p".as_slice()));
+        assert_eq!((span::parse_response_with_headers(&rsb, &mut ph, &mut shs), ph.reason_slice(&rsb)), (Ok(rsb.len()), b"OK".as_slice()));
+        assert!(span::validate_response_headers(&rsb, &shs, ph.count, &cfg, ph.version, Some(ph.code)).is_ok());
+        assert!(matches!(span::parse_request_secure_with_headers(&rqb, &mut rh, &mut shs, &cfg), Ok(SecureStatus::Complete(o)) if o.content_length == Some(4)));
+        assert!(matches!(span::parse_response_secure_with_headers(&rsb, &mut ph, &mut shs, &cfg), Ok(SecureResponseStatus::Complete(o)) if o.content_length == Some(4)));
+        assert_eq!(span::parse_headers_with_config(hdb, &mut shs, &sc), Ok((hdb.len(), 2)));
+        assert_eq!(tr_err(hdb, |s| span::parse_headers_resume_with_config(s, &mut shs, &mut cur, &sc)), Ok((hdb.len(), 2)));
+        // Chunked resumable across SIMD block boundaries (65B chunks).
+        let (mut rcur, mut pcur) = (ParseCursor::default(), ParseCursor::default());
+        let mut rstep = 0;
+        loop {
+            rstep = (rstep + 65).min(rqb.len());
+            match span::parse_request_resume_with_headers(&rqb[..rstep], &mut rh, &mut shs, &mut rcur) { Ok(n) => { assert_eq!(n, rqb.len()); break; } Err(SErr::Incomplete) => assert!(rstep < rqb.len()), Err(e) => panic!("{e:?}") }
+        }
+        rstep = 0;
+        loop {
+            rstep = (rstep + 65).min(rsb.len());
+            match span::parse_response_resume_with_headers(&rsb[..rstep], &mut ph, &mut shs, &mut pcur) { Ok(n) => { assert_eq!(n, rsb.len()); break; } Err(SErr::Incomplete) => assert!(rstep < rsb.len()), Err(e) => panic!("{e:?}") }
+        }
+        assert!(matches!(trickle(&rqb, |s| match span::parse_request_secure_resume_with_headers(s, &mut rh, &mut shs, &mut rcur, &cfg) { Ok(SecureStatus::Partial) => None, r => Some(r) }), Ok(SecureStatus::Complete(o)) if o.content_length == Some(4)));
+        assert!(matches!(trickle(&rsb, |s| match span::parse_response_secure_resume_with_headers(s, &mut ph, &mut shs, &mut pcur, &cfg) { Ok(SecureResponseStatus::Partial) => None, r => Some(r) }), Ok(SecureResponseStatus::Complete(o)) if o.content_length == Some(4)));
+
+        // Tail-filtered shared-prefix lookup & robustness against forged count / malformed spans / malformed ResolvedByteRange.
+        let mut sr = SRequest::default(); span::parse_request(&rqb, &mut sr).unwrap();
+        assert_eq!((sr.get_header(&rqb, b"content-length"), sr.get_header(&rqb, b"content-encoding"), sr.get_header(&rqb, b"content-type"), sr.get_header(&rqb, b"content-none")), (Some(b"4".as_slice()), Some(b"gzip".as_slice()), Some(b"text/plain".as_slice()), None));
+        let mut forged = sr.clone(); forged.count = 999; forged.headers[0].name = Span { off: u32::MAX, len: 4 }; forged.headers[1].value = Span { off: 99999, len: 4 };
+        assert_eq!((forged.headers_slice().len(), forged.get_header(&rqb, b"Host"), forged.get_header(&rqb, b"Content-Type")), (MAX_HEADERS, None, None));
+        assert_eq!(span::parse_request(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", &mut forged), Ok(27));
+        let (bad_r, max_r) = (ResolvedByteRange { start: 10, end: 5 }, ResolvedByteRange { start: 0, end: u64::MAX });
+        assert_eq!((bad_r.len(), bad_r.is_empty(), max_r.len(), max_r.is_empty()), (0, true, u64::MAX, false));
+        let mut rbuf = [ByteRangeSpec::From(0); 4];
+        assert_eq!(parse_byte_ranges_into(b"bytes=000000000000000000001-000000000000000000002", &mut rbuf), Ok(1));
+        assert_eq!(rbuf[0], ByteRangeSpec::FromTo(1, 2));
+    }
 }

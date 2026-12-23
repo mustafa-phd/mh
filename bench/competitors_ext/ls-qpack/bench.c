@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "bench_common.h"
+#include "lsxpack_header.h"
 #include "lsqpack.h"
 
 typedef struct {
@@ -60,35 +61,29 @@ static size_t decode_once(void *vctx) {
     return ctx->acc;
 }
 
-int main(int argc, char **argv) {
-    BenchPayload payloads[BENCH_MAX_PAYLOADS];
-    size_t count = 0;
-    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
-    if (rc != 0) {
-        return rc;
-    }
+static int init_ctx(void *vctx) {
+    LsQpackCtx *ctx = (LsQpackCtx *)vctx;
+    lsqpack_dec_init(&ctx->dec, NULL, 4096, 0, &HSET_IF, (enum lsqpack_dec_opts)0);
+    return 0;
+}
 
+static int warm_ctx(void *vctx, const unsigned char *buf, size_t len) {
+    LsQpackCtx *ctx = (LsQpackCtx *)vctx;
+    return lsqpack_dec_enc_in(&ctx->dec, buf, len) == 0 ? 0 : 1;
+}
+
+static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
+    LsQpackCtx *ctx = (LsQpackCtx *)vctx;
+    ctx->buf = buf;
+    ctx->len = len;
+}
+
+static void cleanup_ctx(void *vctx) {
+    lsqpack_dec_cleanup(&((LsQpackCtx *)vctx)->dec);
+}
+
+int main(int argc, char **argv) {
     LsQpackCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    lsqpack_dec_init(&ctx.dec, NULL, 4096, 0, &HSET_IF, (enum lsqpack_dec_opts)0);
-
-    bench_print_header();
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, "h3") != 0) {
-            continue;
-        }
-        ctx.buf = payloads[i].buf;
-        ctx.len = payloads[i].wire_bytes;
-        if (decode_once(&ctx) == 0) {
-            fprintf(stderr, "PARITY FAIL [ls-qpack] on %s\n", payloads[i].name);
-            lsqpack_dec_cleanup(&ctx.dec);
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        bench_run_timing("h3", payloads[i].name, "ls-qpack", payloads[i].wire_bytes, decode_once, &ctx);
-    }
-
-    lsqpack_dec_cleanup(&ctx.dec);
-    bench_free_payloads(payloads, count);
-    return 0;
+    return bench_run_codec_suite(argc, argv, "h3", "ls-qpack", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
 }

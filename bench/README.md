@@ -1,6 +1,6 @@
 # `bench` — marbhttp Benchmark Suite
 
-Workspace benchmark binaries for `marbhttp` (`marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`).
+Workspace benchmark binaries for `marbhttp` (`marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, `marbhttp-h3`).
 
 ## Built-in Rust Benchmarks
 

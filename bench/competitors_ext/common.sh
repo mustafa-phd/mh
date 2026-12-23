@@ -154,6 +154,146 @@ extract_llhttp_tarball() {
     echo "${tag}:${expected_lower}" > "${dest}/.pinned_ref"
 }
 
+# Shared runner plumbing for run_all.sh and run_h2_h3.sh.
+detect_c_compiler() {
+    if [[ -n "${CC:-}" ]]; then
+        printf '%s' "${CC}"
+    elif command -v gcc >/dev/null 2>&1; then
+        printf 'gcc'
+    elif command -v clang >/dev/null 2>&1; then
+        printf 'clang'
+    fi
+}
+
+detect_cxx_compiler() {
+    if [[ -n "${CXX:-}" ]]; then
+        printf '%s' "${CXX}"
+    elif command -v g++ >/dev/null 2>&1; then
+        printf 'g++'
+    elif command -v clang++ >/dev/null 2>&1; then
+        printf 'clang++'
+    fi
+}
+
+require_base_tools() {
+    CARGO_BIN="$(command -v cargo || true)"
+    PYTHON_BIN="$(command -v python3 || true)"
+    if [[ -z "${CARGO_BIN}" ]]; then
+        echo "error: 'cargo' not found in PATH" >&2
+        exit 1
+    fi
+    if [[ -z "${PYTHON_BIN}" ]]; then
+        echo "error: 'python3' not found in PATH (required to merge TSV report)" >&2
+        exit 1
+    fi
+}
+
+# Parse a baseline/gating flag shared between run_all.sh and run_h2_h3.sh.
+# On match, appends to MERGE_ARGS, sets CONSUMED_SHIFT (1 or 2), and returns 0.
+consume_merge_flag() {
+    CONSUMED_SHIFT=0
+    case "$1" in
+        --save-baseline|--compare-baseline|--max-regression-pct|--min-delta-ns)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "error: $1 requires a value" >&2
+                exit 2
+            fi
+            MERGE_ARGS+=("$1" "$2")
+            CONSUMED_SHIFT=2
+            return 0
+            ;;
+        --save-baseline=*|--compare-baseline=*|--max-regression-pct=*|--min-delta-ns=*)
+            local flag_name="${1%%=*}"
+            local flag_val="${1#*=}"
+            if [[ -z "${flag_val}" ]]; then
+                echo "error: ${flag_name} requires a value" >&2
+                exit 2
+            fi
+            MERGE_ARGS+=("${flag_name}" "${flag_val}")
+            CONSUMED_SHIFT=1
+            return 0
+            ;;
+        --gate-all)
+            MERGE_ARGS+=("--gate-all")
+            CONSUMED_SHIFT=1
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Validate that every element in selected (before "--") exists in known (after "--").
+validate_competitor_list() {
+    local selected=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+        selected+=("$1")
+        shift
+    done
+    shift # skip "--"
+    local known=("$@")
+    local comp k valid
+    for comp in "${selected[@]}"; do
+        valid=0
+        for k in "${known[@]}"; do
+            if [[ "${comp}" == "${k}" ]]; then
+                valid=1
+                break
+            fi
+        done
+        if [[ ${valid} -eq 0 ]]; then
+            echo "error: unknown competitor '${comp}' (valid: ${known[*]})" >&2
+            exit 2
+        fi
+    done
+}
+
+# Fetch a pinned git commit into ${SRC_DIR}/${name}.
+# Returns 0 on success, 2 if --offline and cache is missing/mismatched, 3 if git is missing.
+fetch_git_pinned() {
+    local name="$1"
+    local url="$2"
+    local sha="$3"
+    local dest="${SRC_DIR}/${name}"
+
+    if [[ -f "${dest}/.pinned_ref" ]] && [[ "$(cat "${dest}/.pinned_ref")" == "${sha}" ]]; then
+        return 0
+    fi
+    if [[ ${OFFLINE:-0} -eq 1 ]]; then
+        return 2
+    fi
+    if ! command -v git >/dev/null 2>&1; then
+        return 3
+    fi
+    echo "[fetch] ${name} @ ${sha:0:12}..." >&2
+    rm -rf "${dest}"
+    mkdir -p "${dest}"
+    git -C "${dest}" init -q
+    git -C "${dest}" remote add origin "${url}"
+    git -C "${dest}" fetch --depth 1 -q origin "${sha}"
+    git -C "${dest}" checkout -q FETCH_HEAD
+    echo "${sha}" > "${dest}/.pinned_ref"
+}
+
+# Fetch a pinned git competitor directly from sources.json.
+fetch_git_from_sources() {
+    local comp_name="$1"
+    local dest_name="${2:-${comp_name}}"
+    local spec=""
+    spec="$(load_git_source_spec "${comp_name}" "${SCRIPT_DIR}/sources.json")" || return 1
+    local url=""
+    local sha=""
+    IFS=$'\t' read -r url sha <<< "${spec}"
+    fetch_git_pinned "${dest_name}" "${url}" "${sha}"
+}
+
+run_merge_report() {
+    local merge_rc=0
+    "${PYTHON_BIN}" -B "${SCRIPT_DIR}/merge_report.py" "${MERGE_ARGS[@]}" "${RESULT_DIR}"/*.tsv || merge_rc=$?
+    return "${merge_rc}"
+}
+
 # Shared offline shell test helpers.
 pass_count=0
 LAST_ERR_OUT=""

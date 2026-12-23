@@ -24,6 +24,8 @@ typedef struct {
     char filename[128];
     unsigned char *buf;
     size_t wire_bytes;
+    unsigned char *init_buf;
+    size_t init_bytes;
     size_t expected_count;
 } BenchPayload;
 
@@ -65,6 +67,8 @@ static inline void bench_run_timing(
     void *ctx
 ) {
     volatile size_t sink = 0;
+    size_t expected = fn(ctx);
+    sink += expected;
 
     uint64_t warm_start = bench_now_ns();
     while (bench_now_ns() - warm_start < BENCH_WARMUP_NS) {
@@ -81,6 +85,11 @@ static inline void bench_run_timing(
                 acc += fn(ctx);
             }
             iters += BENCH_BATCH;
+        }
+        if (expected > 0 && acc != expected * (size_t)iters) {
+            fprintf(stderr, "PARITY FAIL [%s] during timing on %s (got %zu, expected %zu)\n",
+                    parser, payload, acc, expected * (size_t)iters);
+            exit(1);
         }
         sink += acc;
         uint64_t elapsed_ns = bench_now_ns() - start;
@@ -177,6 +186,24 @@ static inline int bench_load_manifest(
             fclose(fp);
             return -1;
         }
+
+        char init_path[1216];
+        int in = snprintf(init_path, sizeof(init_path), "%s.init", file_path);
+        if (in > 0 && (size_t)in < sizeof(init_path)) {
+            FILE *ifp = fopen(init_path, "rb");
+            if (ifp) {
+                if (fseek(ifp, 0, SEEK_END) == 0) {
+                    long isz = ftell(ifp);
+                    if (isz > 0 && fseek(ifp, 0, SEEK_SET) == 0) {
+                        p->init_buf = (unsigned char *)calloc((size_t)isz + BENCH_POST_PAD, 1);
+                        if (p->init_buf && fread(p->init_buf, 1, (size_t)isz, ifp) == (size_t)isz) {
+                            p->init_bytes = (size_t)isz;
+                        }
+                    }
+                }
+                fclose(ifp);
+            }
+        }
         count++;
     }
 
@@ -189,6 +216,8 @@ static inline void bench_free_payloads(BenchPayload *payloads, size_t count) {
     for (size_t i = 0; i < count; i++) {
         free(payloads[i].buf);
         payloads[i].buf = NULL;
+        free(payloads[i].init_buf);
+        payloads[i].init_buf = NULL;
     }
 }
 
@@ -253,6 +282,68 @@ static inline int bench_run_head_suite(
             continue;
         }
         bench_fn(&payloads[i], suite_ctx);
+    }
+
+    bench_free_payloads(payloads, count);
+    return 0;
+}
+
+typedef int (*bench_codec_init_fn_t)(void *ctx);
+typedef int (*bench_codec_warm_fn_t)(void *ctx, const unsigned char *buf, size_t len);
+typedef void (*bench_codec_bind_fn_t)(void *ctx, const unsigned char *buf, size_t len);
+typedef void (*bench_codec_cleanup_fn_t)(void *ctx);
+
+static inline int bench_run_codec_suite(
+    int argc,
+    char **argv,
+    const char *kind,
+    const char *parser_name,
+    bench_codec_init_fn_t init_fn,
+    bench_codec_warm_fn_t warm_fn,
+    bench_codec_bind_fn_t bind_fn,
+    bench_fn_t decode_fn,
+    bench_codec_cleanup_fn_t cleanup_fn,
+    void *ctx
+) {
+    BenchPayload payloads[BENCH_MAX_PAYLOADS];
+    size_t count = 0;
+    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
+    if (rc != 0) {
+        return rc;
+    }
+
+    bench_print_header();
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(payloads[i].kind, kind) != 0) {
+            continue;
+        }
+        if (init_fn && init_fn(ctx) != 0) {
+            bench_free_payloads(payloads, count);
+            return 1;
+        }
+        if (payloads[i].init_buf && payloads[i].init_bytes > 0) {
+            if (!warm_fn || warm_fn(ctx, payloads[i].init_buf, payloads[i].init_bytes) != 0) {
+                fprintf(stderr, "WARM FAIL [%s] on %s\n", parser_name, payloads[i].name);
+                if (cleanup_fn) {
+                    cleanup_fn(ctx);
+                }
+                bench_free_payloads(payloads, count);
+                return 1;
+            }
+        }
+        bind_fn(ctx, payloads[i].buf, payloads[i].wire_bytes);
+        if (decode_fn(ctx) == 0) {
+            fprintf(stderr, "PARITY FAIL [%s] on %s\n", parser_name, payloads[i].name);
+            if (cleanup_fn) {
+                cleanup_fn(ctx);
+            }
+            bench_free_payloads(payloads, count);
+            return 1;
+        }
+        bench_run_timing(kind, payloads[i].name, parser_name, payloads[i].wire_bytes, decode_fn, ctx);
+        if (cleanup_fn) {
+            cleanup_fn(ctx);
+        }
     }
 
     bench_free_payloads(payloads, count);

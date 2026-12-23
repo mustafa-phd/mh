@@ -1,4 +1,7 @@
 /target/
+/marbhttp-header/fuzz/target/
+**/__pycache__/
+*.py[cod]
 **/*.rs.bk
 *.profraw
 *.profdata

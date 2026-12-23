@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bench::diff_oracle::{verify_chunked_parity, HeaderPairs, HttpMessageOracle, MsgSnapshot, ParseVerdict, RequestOracle, ResponseOracle};
+use bench::diff_oracle::{verify_chunked_parity, verify_h2_invariants, verify_h3_invariants, verify_range_parity, HeaderPairs, HttpMessageOracle, MsgSnapshot, ParseVerdict, RequestOracle, ResponseOracle};
 use bench::{
-    bench_ns_per_iter, build_http_request_payloads, compare_reports_with_gate_all, finish_benchmark, format_json, items, parse_baseline_args, parse_json, BaselineCli, BenchReport, BenchRole, ComparisonReport,
-    ComparisonRow, REQ_B430,
+    bench_ns_per_iter, build_http_request_payloads, compare_reports_with_gate_all, finish_benchmark, format_json, items, parse_baseline_args, parse_json, parse_proto_args, BaselineCli, BenchReport, BenchRole,
+    ComparisonReport, ComparisonRow, REQ_B430,
 };
 
 items! {
@@ -99,4 +99,16 @@ items! {
     }
     #[test] #[should_panic(expected = "batch_size and rounds must both be at least 1")] fn bench_ns_per_iter_panics_on_zero_batch_size() { let _ = bench_ns_per_iter(Duration::ZERO, Duration::from_millis(1), 1, 0, || 1); }
     #[test] #[should_panic(expected = "batch_size and rounds must both be at least 1")] fn bench_ns_per_iter_panics_on_zero_rounds() { let _ = bench_ns_per_iter(Duration::ZERO, Duration::from_millis(1), 0, 1, || 1); }
+    #[test] fn proto_cli_parses_tsv_export_and_rejects_conflicts() {
+        let cli = parse_proto_args(["--tsv", "--export-payloads", "/tmp/p", "--compare-baseline", "/tmp/b.json"]).unwrap();
+        assert!(cli.tsv && !cli.base.json && cli.export_payloads == Some(PathBuf::from("/tmp/p")) && cli.base.compare_baseline == Some(PathBuf::from("/tmp/b.json")));
+        let cli2 = parse_proto_args(["--export-payloads=/tmp/q", "--json"]).unwrap();
+        assert!(cli2.base.json && cli2.export_payloads == Some(PathBuf::from("/tmp/q")));
+        [&["--tsv", "--json"][..], &["--export-payloads"], &["--export-payloads="], &["--unknown"]].iter().for_each(|bad| assert!(parse_proto_args(bad.iter().copied()).is_err()));
+    }
+    #[test] fn range_h2_h3_oracles_pass_on_valid_and_malformed_inputs() {
+        [&b"bytes=0-499, 500-999, -200, 9000-"[..], b"bytes=0-0", b"bytes=-0", b"bytes=10-5", b"items=0-1", b""].iter().for_each(|b| verify_range_parity(b).unwrap());
+        [&b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello"[..], b"\x82\x87\x84\x85\x88\x90", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b""].iter().for_each(|b| verify_h2_invariants(b).unwrap());
+        [&b"\x00\x05hello"[..], b"\x00\x00\xd1\xd7\xc1", b"\x40\x40", b"\xff\xff\xff\xff\xff\xff\xff\xff", b""].iter().for_each(|b| verify_h3_invariants(b).unwrap());
+    }
 }

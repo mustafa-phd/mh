@@ -40,10 +40,15 @@ source "${SCRIPT_DIR}/common.sh"
 
 main() {
 local MERGE_ARGS=()
+local CONSUMED_SHIFT=0
 while [[ $# -gt 0 ]]; do
+    if consume_merge_flag "$@"; then
+        shift "${CONSUMED_SHIFT}"
+        continue
+    fi
     case "$1" in
         --only)
-            if [[ $# -lt 2 ]]; then
+            if [[ $# -lt 2 || -z "$2" ]]; then
                 echo "error: --only requires a comma-separated list" >&2
                 exit 2
             fi
@@ -52,28 +57,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --offline)
             OFFLINE=1
-            shift
-            ;;
-        --save-baseline|--compare-baseline|--max-regression-pct|--min-delta-ns)
-            if [[ $# -lt 2 || -z "$2" ]]; then
-                echo "error: $1 requires a value" >&2
-                exit 2
-            fi
-            MERGE_ARGS+=("$1" "$2")
-            shift 2
-            ;;
-        --save-baseline=*|--compare-baseline=*|--max-regression-pct=*|--min-delta-ns=*)
-            local flag_name="${1%%=*}"
-            local flag_val="${1#*=}"
-            if [[ -z "${flag_val}" ]]; then
-                echo "error: ${flag_name} requires a value" >&2
-                exit 2
-            fi
-            MERGE_ARGS+=("${flag_name}" "${flag_val}")
-            shift
-            ;;
-        --gate-all)
-            MERGE_ARGS+=("--gate-all")
             shift
             ;;
         -h|--help)
@@ -88,63 +71,23 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Validate --only names
-for comp in "${SELECTED_EXTERNAL[@]}"; do
-    valid=0
-    for known in "${ALL_EXTERNAL[@]}"; do
-        if [[ "$comp" == "$known" ]]; then
-            valid=1
-            break
-        fi
-    done
-    if [[ $valid -eq 0 ]]; then
-        echo "error: unknown competitor '$comp' (valid: ${ALL_EXTERNAL[*]})" >&2
-        exit 2
-    fi
-done
+validate_competitor_list "${SELECTED_EXTERNAL[@]}" -- "${ALL_EXTERNAL[@]}"
 
-# Detect compilers and tools
-CC_BIN="${CC:-}"
-if [[ -z "$CC_BIN" ]]; then
-    if command -v gcc >/dev/null 2>&1; then
-        CC_BIN="gcc"
-    elif command -v clang >/dev/null 2>&1; then
-        CC_BIN="clang"
-    fi
-fi
-
-CXX_BIN="${CXX:-}"
-if [[ -z "$CXX_BIN" ]]; then
-    if command -v g++ >/dev/null 2>&1; then
-        CXX_BIN="g++"
-    elif command -v clang++ >/dev/null 2>&1; then
-        CXX_BIN="clang++"
-    fi
-fi
-
+CC_BIN="$(detect_c_compiler)"
+CXX_BIN="$(detect_cxx_compiler)"
 ZIG_BIN="$(command -v zig || true)"
-CARGO_BIN="$(command -v cargo || true)"
-PYTHON_BIN="$(command -v python3 || true)"
-
-if [[ -z "$CARGO_BIN" ]]; then
-    echo "error: 'cargo' not found in PATH" >&2
-    exit 1
-fi
-if [[ -z "$PYTHON_BIN" ]]; then
-    echo "error: 'python3' not found in PATH (required to merge TSV report)" >&2
-    exit 1
-fi
+require_base_tools
 
 mkdir -p "$PAYLOAD_DIR" "$SRC_DIR" "$BUILD_DIR" "$RESULT_DIR"
 rm -f "$RESULT_DIR"/*.tsv
 
 # Step 1: Build workspace `competitors` binary and export byte-identical payloads
 echo "[step] Building bench/competitors and exporting payloads to ${PAYLOAD_DIR}..." >&2
+local CARGO_FLAGS=(--release --bin competitors -p bench --manifest-path "${REPO_ROOT}/Cargo.toml")
 if [[ $OFFLINE -eq 1 ]]; then
-    cargo build --release --offline --bin competitors -p bench --manifest-path "${REPO_ROOT}/Cargo.toml" >&2
-else
-    cargo build --release --bin competitors -p bench --manifest-path "${REPO_ROOT}/Cargo.toml" >&2
+    CARGO_FLAGS+=(--offline)
 fi
+cargo build "${CARGO_FLAGS[@]}" >&2
 COMPETITORS_BIN="${REPO_ROOT}/target/release/competitors"
 "${COMPETITORS_BIN}" --export-payloads "${PAYLOAD_DIR}"
 
@@ -167,7 +110,6 @@ emit_competitor_skipped() {
     } > "${out_tsv}"
 }
 
-# Helper: log a skip message and emit a skipped TSV for a competitor
 skip_competitor() {
     local parser="$1"
     local reason="$2"
@@ -177,7 +119,6 @@ skip_competitor() {
     emit_competitor_skipped "${parser}" "${reason}" "${out_tsv}"
 }
 
-# Helper: require a compiler binary or skip the competitor
 require_compiler() {
     local bin="$1"
     local parser="$2"
@@ -194,32 +135,19 @@ require_c_compiler() {
     require_compiler "${CC_BIN}" "$1" "missing_c_compiler" "no C compiler (gcc/clang) found in PATH" "$2"
 }
 
-# Helper: fetch pinned git repo
-fetch_git_pinned() {
-    local name="$1"
-    local url="$2"
-    local sha="$3"
-    local dest="${SRC_DIR}/${name}"
-
-    if [[ -f "${dest}/.pinned_ref" ]] && [[ "$(cat "${dest}/.pinned_ref")" == "$sha" ]]; then
-        return 0
-    fi
-    if [[ $OFFLINE -eq 1 ]]; then
-        echo "[error] --offline specified, but cached source for '${name}' at ${dest} is missing or mismatched." >&2
+fetch_git_required() {
+    local comp_name="$1"
+    local dest_name="${2:-${comp_name}}"
+    local rc=0
+    fetch_git_from_sources "${comp_name}" "${dest_name}" || rc=$?
+    if [[ ${rc} -eq 2 ]]; then
+        echo "[error] --offline specified, but cached source for '${dest_name}' at ${SRC_DIR}/${dest_name} is missing or mismatched." >&2
+        return 1
+    elif [[ ${rc} -eq 3 ]]; then
+        echo "[error] 'git' not found in PATH; cannot fetch ${dest_name}" >&2
         return 1
     fi
-    if ! command -v git >/dev/null 2>&1; then
-        echo "[error] 'git' not found in PATH; cannot fetch ${name}" >&2
-        return 1
-    fi
-    echo "[fetch] ${name} @ ${sha:0:12}..." >&2
-    rm -rf "${dest}"
-    mkdir -p "${dest}"
-    git -C "${dest}" init -q
-    git -C "${dest}" remote add origin "${url}"
-    git -C "${dest}" fetch --depth 1 -q origin "${sha}"
-    git -C "${dest}" checkout -q FETCH_HEAD
-    echo "${sha}" > "${dest}/.pinned_ref"
+    return "${rc}"
 }
 
 # Helper: fetch llhttp pre-generated C release tarball
@@ -264,25 +192,13 @@ fetch_llhttp() {
     rm -rf "${dl_tmp}"
 }
 
-# Helper: fetch a pinned git competitor directly from sources.json
-fetch_git_from_sources() {
-    local comp_name="$1"
-    local dest_name="${2:-${comp_name}}"
-    local spec=""
-    spec="$(load_git_source_spec "${comp_name}" "${SCRIPT_DIR}/sources.json")" || return 1
-    local url=""
-    local sha=""
-    IFS=$'\t' read -r url sha <<< "${spec}"
-    fetch_git_pinned "${dest_name}" "${url}" "${sha}"
-}
-
 # Step 3: Fetch, build, verify parity, and run each selected external competitor
 for comp in "${SELECTED_EXTERNAL[@]}"; do
     out_tsv="${RESULT_DIR}/10_${comp}.tsv"
     case "$comp" in
         picohttpparser)
             require_c_compiler "picohttpparser" "${out_tsv}" || continue
-            fetch_git_from_sources "picohttpparser"
+            fetch_git_required "picohttpparser"
             echo "[build] picohttpparser (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -Wall -Wextra \
                 -I"${SCRIPT_DIR}/common" \
@@ -301,7 +217,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
                     "host CPU/compiler (${CC_BIN} -march=native) does not define __AVX2__" "${out_tsv}"
                 continue
             fi
-            fetch_git_from_sources "picohttpparser-avx2"
+            fetch_git_required "picohttpparser-avx2"
             verify_picohttpparser_avx2_source "${SRC_DIR}/picohttpparser-avx2/picohttpparser.c"
             echo "[build] picohttpparser-avx2 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -Wall -Wextra -Wno-unused-function -Wno-sign-compare -Wno-array-bounds \
@@ -333,7 +249,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
 
         h3)
             require_c_compiler "h3" "${out_tsv}" || continue
-            fetch_git_from_sources "h3"
+            fetch_git_required "h3"
             echo "[build] h3 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native \
                 -I"${SCRIPT_DIR}/common" \
@@ -350,7 +266,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
         uWebSockets)
             require_compiler "${CXX_BIN}" "uWebSockets" "missing_cpp20_compiler" \
                 "no C++20 compiler (g++/clang++) found in PATH" "${out_tsv}" || continue
-            fetch_git_from_sources "uWebSockets"
+            fetch_git_required "uWebSockets"
             echo "[build] uWebSockets (${CXX_BIN} -std=c++20 -O3 -march=native)..." >&2
             "${CXX_BIN}" -std=c++20 -O3 -march=native \
                 -I"${SCRIPT_DIR}/common" \
@@ -364,7 +280,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
         hparse)
             require_compiler "${ZIG_BIN}" "hparse" "missing_zig_compiler" \
                 "'zig' compiler not found in PATH (nikneym/hparse is written in Zig >= 0.15)" "${out_tsv}" || continue
-            fetch_git_from_sources "hparse"
+            fetch_git_required "hparse"
             echo "[build] hparse (zig build-exe -OReleaseFast -mcpu=native)..." >&2
             "${ZIG_BIN}" build-exe \
                 -OReleaseFast \
@@ -378,7 +294,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             ;;
 
         faf)
-            fetch_git_from_sources "faf" "faf-lib"
+            fetch_git_required "faf" "faf-lib"
             echo "[build] faf (standalone Rust crate in ${BUILD_DIR}/faf-proj)..." >&2
             FAF_PROJ="${BUILD_DIR}/faf-proj"
             rm -rf "${FAF_PROJ}"
@@ -414,7 +330,7 @@ done
 # Step 4: Merge all TSV results into unified Markdown comparison report
 echo "[step] Generating unified Markdown comparison report..." >&2
 local merge_rc=0
-"${PYTHON_BIN}" "${SCRIPT_DIR}/merge_report.py" "${MERGE_ARGS[@]}" "${RESULT_DIR}"/*.tsv || merge_rc=$?
+run_merge_report || merge_rc=$?
 exit "${merge_rc}"
 }
 

@@ -286,6 +286,41 @@ class MergeReportBaselineTests(unittest.TestCase):
             self.assertEqual(cmp_res.returncode, 1)
             self.assertIn("h2/h2-frame-decode/marb-h2", cmp_res.stdout)
 
+    def test_h2_h3_static_and_unlisted_payloads_keep_all_competitors(self):
+        tsv_text = "\n".join(
+            [
+                "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus",
+                "h2\thpack_static\tmarb-h2\t6\t20.000\t50.0000\t0.2794\tok",
+                "h2\thpack_static\tnghttp2\t6\t40.000\t25.0000\t0.1397\tok",
+                "h2\thpack_static\tls-hpack\t6\t35.000\t28.5714\t0.1597\tok",
+                "h2\tcustom_extra_h2\tmarb-h2\t32\t50.000\t20.0000\t0.5960\tok",
+                "h2\tcustom_extra_h2\tnghttp2\t32\t80.000\t12.5000\t0.3725\tok",
+                "h3\tqpack_static\tmarb-h3\t8\t25.000\t40.0000\t0.2980\tok",
+                "h3\tqpack_static\tnghttp3\t8\t55.000\t18.1818\t0.1355\tok",
+                "h3\tqpack_static\tls-qpack\t8\t45.000\t22.2222\t0.1656\tok",
+            ]
+        ) + "\n"
+        with tempfile.TemporaryDirectory() as td:
+            tsv = self._write(td, "static_and_extra.tsv", tsv_text)
+            res = self._run_merge(tsv)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = res.stdout
+
+            # Every payload section must show marb baseline AND all external competitors.
+            hpack_sec = out.split("### hpack_static (6B)", 1)[1].split("### ", 1)[0]
+            self.assertIn("| marb-h2", hpack_sec)
+            self.assertIn("| nghttp2", hpack_sec)
+            self.assertIn("| ls-hpack", hpack_sec)
+
+            extra_sec = out.split("### custom_extra_h2 (32B)", 1)[1].split("## ", 1)[0]
+            self.assertIn("| marb-h2", extra_sec)
+            self.assertIn("| nghttp2", extra_sec)
+
+            qpack_sec = out.split("### qpack_static (8B)", 1)[1]
+            self.assertIn("| marb-h3", qpack_sec)
+            self.assertIn("| nghttp3", qpack_sec)
+            self.assertIn("| ls-qpack", qpack_sec)
+
 
 if __name__ == "__main__":
     unittest.main()

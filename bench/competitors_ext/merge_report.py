@@ -51,7 +51,13 @@ RANGE_PARSER_ORDER = [
     "http-range-header",
 ]
 
-H2_PAYLOAD_ORDER = ["h2-frame-decode", "hpack-decode-req"]
+H2_PAYLOAD_ORDER = [
+    "hpack-decode-req",
+    "hpack_static",
+    "hpack_literal_huffman",
+    "hpack_warm_dyn",
+    "h2-frame-decode",
+]
 
 H2_PARSER_ORDER = [
     "marb-h2",
@@ -61,7 +67,13 @@ H2_PARSER_ORDER = [
     "hyperium-h2",
 ]
 
-H3_PAYLOAD_ORDER = ["marb-h3-qpack-req-secure", "marb-h3-frame-data-large"]
+H3_PAYLOAD_ORDER = [
+    "marb-h3-qpack-req-secure",
+    "qpack_static",
+    "qpack_literal_huffman",
+    "qpack_warm_dyn",
+    "marb-h3-frame-data-large",
+]
 
 H3_PARSER_ORDER = [
     "marb-h3",
@@ -441,6 +453,19 @@ def print_detail_table(title, payload_rows, baseline_parser, baseline_label, pre
         )
 
 
+def group_rows_by_payload(rows, preferred_order):
+    by_payload = OrderedDict()
+    for p in preferred_order:
+        matched = [r for r in rows if r["payload"] == p]
+        if matched:
+            by_payload[p] = matched
+    pre_grouped = set(by_payload.keys())
+    for r in rows:
+        if r["payload"] not in pre_grouped:
+            by_payload.setdefault(r["payload"], []).append(r)
+    return by_payload
+
+
 def print_markdown_report(rows):
     print("# marbhttp vs All 10 Competitors Unified Benchmark")
     print(
@@ -452,14 +477,7 @@ def print_markdown_report(rows):
     head_rows = [r for r in rows if r["kind"] == "head"]
     if head_rows:
         print("\n## 1. HTTP/1.x Request Head Parsing")
-        by_payload = OrderedDict()
-        for p in HEAD_PAYLOAD_ORDER:
-            matched = [r for r in head_rows if r["payload"] == p]
-            if matched:
-                by_payload[p] = matched
-        for r in head_rows:
-            if r["payload"] not in by_payload:
-                by_payload.setdefault(r["payload"], []).append(r)
+        by_payload = group_rows_by_payload(head_rows, HEAD_PAYLOAD_ORDER)
 
         for payload, prows in by_payload.items():
             wb = prows[0]["wire_bytes"]
@@ -534,14 +552,7 @@ def print_markdown_report(rows):
     h2_rows = [r for r in rows if r["kind"] == "h2"]
     if h2_rows:
         print("\n## 4. HTTP/2 Frame & HPACK Decoding")
-        by_h2 = OrderedDict()
-        for p in H2_PAYLOAD_ORDER:
-            matched = [r for r in h2_rows if r["payload"] == p]
-            if matched:
-                by_h2[p] = matched
-        for r in h2_rows:
-            if r["payload"] not in by_h2:
-                by_h2.setdefault(r["payload"], []).append(r)
+        by_h2 = group_rows_by_payload(h2_rows, H2_PAYLOAD_ORDER)
         for payload, prows in by_h2.items():
             wb = prows[0]["wire_bytes"]
             print_detail_table(
@@ -556,14 +567,7 @@ def print_markdown_report(rows):
     h3_rows = [r for r in rows if r["kind"] == "h3"]
     if h3_rows:
         print("\n## 5. HTTP/3 Frame & QPACK Decoding")
-        by_h3 = OrderedDict()
-        for p in H3_PAYLOAD_ORDER:
-            matched = [r for r in h3_rows if r["payload"] == p]
-            if matched:
-                by_h3[p] = matched
-        for r in h3_rows:
-            if r["payload"] not in by_h3:
-                by_h3.setdefault(r["payload"], []).append(r)
+        by_h3 = group_rows_by_payload(h3_rows, H3_PAYLOAD_ORDER)
         for payload, prows in by_h3.items():
             wb = prows[0]["wire_bytes"]
             print_detail_table(

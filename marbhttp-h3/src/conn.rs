@@ -31,6 +31,7 @@ define_h3_config! {
     qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking).";
     max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size, "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`).";
     max_concurrent_streams: usize = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
+    max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`).";
     zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
     header_security: SecureConfig = SecureConfig::new(), with_header_security, "`marbhttp-header-secure` validation policy.";
     max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request body size in bytes across `DATA` frames (default `16 MiB`).";
@@ -96,11 +97,10 @@ impl BodyTracker {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct RequestStreamState {
-    headers_received: bool,
     body: BodyTracker,
-    fin_received: bool,
+    trailers_received: bool,
 }
 
 /// Server-side RFC 9114 HTTP/3 connection engine integrating [`QuicLifecycle`],
@@ -117,6 +117,7 @@ pub struct H3Connection {
     qpack_decoder_stream_id: Option<u64>,
     remote_settings_received: bool,
     peer_settings: PeerSettings,
+    last_goaway_id: Option<u64>,
     fast_stream: Option<(u64, RequestStreamState)>,
     streams: BTreeMap<u64, RequestStreamState>,
 }
@@ -137,6 +138,7 @@ impl H3Connection {
             qpack_decoder_stream_id: None,
             remote_settings_received: false,
             peer_settings: PeerSettings::default(),
+            last_goaway_id: None,
             fast_stream: None,
             streams: BTreeMap::new(),
         }
@@ -145,9 +147,21 @@ impl H3Connection {
     /// Creates a new [`H3Connection`] whose QUIC handshake is already confirmed at `1-RTT`.
     #[inline]
     pub fn new_established(config: H3Config) -> Self {
-        let mut conn = Self::new(config);
-        conn.lifecycle = QuicLifecycle::established(config.zero_rtt_policy);
-        conn
+        Self {
+            qpack: QpackDecoder::new(config.qpack_max_table_capacity, config.qpack_blocked_streams),
+            scratch: QpackScratch::new(),
+            decoder_stream_out: Vec::new(),
+            lifecycle: QuicLifecycle::established(config.zero_rtt_policy),
+            config,
+            control_stream_id: None,
+            qpack_encoder_stream_id: None,
+            qpack_decoder_stream_id: None,
+            remote_settings_received: false,
+            peer_settings: PeerSettings::default(),
+            last_goaway_id: None,
+            fast_stream: None,
+            streams: BTreeMap::new(),
+        }
     }
 
     pub_getters! {
@@ -157,6 +171,9 @@ impl H3Connection {
         "Returns the reusable [`QpackScratch`] containing the most recently decoded header block." => pub const fn header_scratch(&self) -> &QpackScratch { &self.scratch };
         "Returns peer-advertised [`PeerSettings`]." => pub const fn peer_settings(&self) -> PeerSettings { self.peer_settings };
         "Returns `true` if the peer's initial `SETTINGS` frame has been received." => pub const fn remote_settings_received(&self) -> bool { self.remote_settings_received };
+        "Returns the registered peer Control stream ID, if opened." => pub const fn control_stream_id(&self) -> Option<u64> { self.control_stream_id };
+        "Returns the registered peer QPACK encoder stream ID, if opened." => pub const fn qpack_encoder_stream_id(&self) -> Option<u64> { self.qpack_encoder_stream_id };
+        "Returns the registered peer QPACK decoder stream ID, if opened." => pub const fn qpack_decoder_stream_id(&self) -> Option<u64> { self.qpack_decoder_stream_id };
     }
     pub_getters! {
         "Returns the number of currently active bidirectional request streams." => pub fn active_stream_count(&self) -> usize { self.streams.len() + usize::from(self.fast_stream.is_some()) };
@@ -210,7 +227,11 @@ impl H3Connection {
         }
         let event = match frame {
             H3Frame::Settings { .. } | H3Frame::Data { .. } | H3Frame::Headers { .. } | H3Frame::PushPromise { .. } => return Err(H3Error::FrameUnexpected),
-            H3Frame::GoAway { id } => H3Event::GoAway { id },
+            H3Frame::GoAway { id } => {
+                bail_if!(self.last_goaway_id.is_some_and(|prev| id > prev), H3Error::IdError);
+                self.last_goaway_id = Some(id);
+                H3Event::GoAway { id }
+            }
             H3Frame::CancelPush { push_id } => H3Event::CancelPush { push_id },
             H3Frame::MaxPushId { push_id } => H3Event::MaxPushId { push_id },
             H3Frame::Unknown { frame_type, .. } => H3Event::Ignored { frame_type, stream_id: control_id },
@@ -219,7 +240,7 @@ impl H3Connection {
     }
 
     fn parse_and_apply_settings(&mut self, payload: &[u8]) -> Result<PeerSettings, H3Error> {
-        let (mut seen, mut out) = (0u8, PeerSettings::default());
+        let (mut seen, mut out, mut unknown_ids) = (0u8, PeerSettings::default(), Vec::new());
         for item in H3SettingsIter::new(payload) {
             let s = item?;
             let bit = match s.id {
@@ -235,7 +256,11 @@ impl H3Connection {
                     out.qpack_blocked_streams = s.value;
                     4
                 }
-                H3SettingId::Unknown(_) => 0,
+                H3SettingId::Unknown(raw) => {
+                    bail_if!(unknown_ids.contains(&raw), H3Error::SettingsError);
+                    unknown_ids.push(raw);
+                    0
+                }
             };
             bail_if!((seen & bit) != 0, H3Error::SettingsError);
             seen |= bit;
@@ -258,6 +283,7 @@ impl H3Connection {
             match decode_decoder_instruction(&buf[pos..]) {
                 Ok((_, n)) => pos += n,
                 Err(H3Error::Incomplete) => break,
+                Err(H3Error::QpackIntegerOverflow) => return Err(H3Error::QpackDecoderStreamError),
                 Err(e) => return Err(e),
             }
         }
@@ -271,11 +297,26 @@ impl H3Connection {
         bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
         let level = self.lifecycle.level();
         bail_if!(!matches!(level, EncryptionLevel::ZeroRtt | EncryptionLevel::OneRtt), H3Error::InvalidEncryptionState);
-        let (frame, consumed) = parse_h3_frame(buf, self.config.max_frame_payload_size)?;
+        let (frame, consumed) = match parse_h3_frame(buf, self.config.max_frame_payload_size) {
+            Ok(v) => v,
+            Err(H3Error::Incomplete) => return Err(H3Error::Incomplete),
+            Err(e) => {
+                self.remove_stream(stream_id);
+                return Err(e);
+            }
+        };
         let is_last = fin && consumed == buf.len();
         let event = match frame {
-            H3Frame::Settings { .. } | H3Frame::GoAway { .. } | H3Frame::CancelPush { .. } | H3Frame::MaxPushId { .. } | H3Frame::PushPromise { .. } => return Err(H3Error::FrameUnexpected),
-            H3Frame::Unknown { frame_type, .. } => H3Event::Ignored { frame_type, stream_id },
+            H3Frame::Settings { .. } | H3Frame::GoAway { .. } | H3Frame::CancelPush { .. } | H3Frame::MaxPushId { .. } | H3Frame::PushPromise { .. } => {
+                self.remove_stream(stream_id);
+                return Err(H3Error::FrameUnexpected);
+            }
+            H3Frame::Unknown { frame_type, .. } => {
+                if is_last {
+                    self.finish_request_stream(stream_id)?;
+                }
+                H3Event::Ignored { frame_type, stream_id }
+            }
             H3Frame::Headers { encoded_field_section } => self.handle_request_headers(stream_id, encoded_field_section, is_last, level)?,
             H3Frame::Data { payload } => {
                 self.handle_request_data(stream_id, payload, is_last)?;
@@ -288,22 +329,41 @@ impl H3Connection {
     #[inline]
     fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
         let is_trailers = if let Some(entry) = self.get_stream(stream_id) {
-            bail_if!(entry.fin_received, H3Error::FrameUnexpected);
-            entry.headers_received
+            if entry.trailers_received {
+                self.remove_stream(stream_id);
+                return Err(H3Error::FrameUnexpected);
+            }
+            true
         } else {
             bail_if!(self.active_stream_count() >= self.config.max_concurrent_streams, H3Error::MaxConcurrentStreamsExceeded);
             false
         };
-        if self.qpack.decode_field_section(encoded_field_section, &mut self.scratch, self.config.max_field_section_size)? > 0 {
+        let ric = match self.qpack.decode_field_section(encoded_field_section, &mut self.scratch, self.config.max_field_section_size) {
+            Ok(ric) => ric,
+            Err(e) => {
+                if is_trailers {
+                    self.remove_stream(stream_id);
+                }
+                return Err(e);
+            }
+        };
+        if ric > 0 {
             encode_decoder_instruction(QpackDecoderInstruction::SectionAck(stream_id), &mut self.decoder_stream_out);
         }
         if is_trailers {
-            validate_h3_trailers(&self.scratch, &self.config.header_security)?;
+            if let Err(e) = validate_h3_trailers(&self.scratch, &self.config.header_security) {
+                self.remove_stream(stream_id);
+                return Err(e);
+            }
             if let Some(entry) = self.get_stream_mut(stream_id) {
-                entry.body.finish()?;
-                if fin {
-                    entry.fin_received = true;
+                if let Err(e) = entry.body.finish() {
                     self.remove_stream(stream_id);
+                    return Err(e);
+                }
+                if fin {
+                    self.remove_stream(stream_id);
+                } else {
+                    entry.trailers_received = true;
                 }
             }
             return Ok(H3Event::Trailers { stream_id });
@@ -314,20 +374,26 @@ impl H3Connection {
         if fin {
             body.finish()?;
         } else {
-            self.insert_stream(stream_id, RequestStreamState { headers_received: true, body, fin_received: false });
+            self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false });
         }
         Ok(H3Event::RequestHeaders { stream_id, head, fin, level })
     }
 
     #[inline]
     fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-        let entry = self.get_stream_mut(stream_id).ok_or(H3Error::FrameUnexpected)?;
-        bail_if!(entry.fin_received || !entry.headers_received, H3Error::FrameUnexpected);
-        entry.body.push(data.len())?;
-        if fin {
-            entry.body.finish()?;
-            entry.fin_received = true;
+        let Some(entry) = self.get_stream_mut(stream_id) else { return Err(H3Error::FrameUnexpected) };
+        if entry.trailers_received {
             self.remove_stream(stream_id);
+            return Err(H3Error::FrameUnexpected);
+        }
+        if let Err(e) = entry.body.push(data.len()) {
+            self.remove_stream(stream_id);
+            return Err(e);
+        }
+        if fin {
+            let res = entry.body.finish();
+            self.remove_stream(stream_id);
+            res?;
         }
         Ok(())
     }
@@ -338,5 +404,11 @@ impl H3Connection {
             entry.body.finish()?;
         }
         Ok(())
+    }
+
+    /// Releases state for a reset or aborted bidirectional request stream without checking `content-length`.
+    #[inline]
+    pub fn reset_request_stream(&mut self, stream_id: u64) {
+        self.remove_stream(stream_id);
     }
 }

@@ -12,14 +12,28 @@ use core::fmt;
 
 def_items! {
     /// Parsed RFC 9110 byte-range-spec (`start-end`, `start-`, or `-suffix`).
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub enum ByteRangeSpec { FromTo(u64, u64), From(u64), Suffix(u64) }
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum ByteRangeSpec {
+        /// Closed inclusive range `start-end`.
+        FromTo(u64, u64),
+        /// Open-ended range `start-`.
+        From(u64),
+        /// Suffix-length range `-suffix`.
+        Suffix(u64),
+    }
     /// Inclusive `[start, end]` byte range resolved against an entity length.
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct ResolvedByteRange { pub start: u64, pub end: u64 }
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct ResolvedByteRange {
+        /// Inclusive start byte offset.
+        pub start: u64,
+        /// Inclusive end byte offset.
+        pub end: u64,
+    }
     impl ResolvedByteRange {
-        /// Number of bytes covered by this inclusive range.
-        #[inline] pub const fn len(self) -> u64 { self.end - self.start + 1 }
-        /// Always `false` because a resolved range covers at least one byte.
-        #[inline] pub const fn is_empty(self) -> bool { false }
+        /// Number of bytes covered by this inclusive range (saturating at `u64::MAX`, `0` if `end < start`).
+        #[inline] pub const fn len(self) -> u64 { if self.end < self.start { 0 } else { (self.end - self.start).saturating_add(1) } }
+        /// Returns `true` only if `end < start` (always `false` for valid resolved ranges).
+        #[inline] pub const fn is_empty(self) -> bool { self.end < self.start }
     }
     impl ByteRangeSpec {
         /// Resolves this range spec against `entity_len`, returning `None` if unsatisfiable.
@@ -31,15 +45,26 @@ def_items! {
         }
     }
     #[inline(always)] fn skip_ows(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
-    #[inline(always)] fn parse_digits(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
-        const SAFE_MAX: u64 = (u64::MAX - 9) / 10;
-        let (start, len, mut val) = (*i, b.len(), 0u64);
+    #[cold] #[inline(never)] fn parse_digits_overflow(b: &[u8], i: &mut usize, mut val: u64) -> Result<u64, RangeError> {
+        let len = b.len();
         while *i < len {
             let d = b[*i].wrapping_sub(b'0');
             if d > 9 { break; }
-            val = if val <= SAFE_MAX { val * 10 + d as u64 } else { val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)? };
+            val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?;
             *i += 1;
         }
+        Ok(val)
+    }
+    #[inline(always)] fn parse_digits(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
+        let (start, len, mut val) = (*i, b.len(), 0u64);
+        let fast_end = len.min(start + 19);
+        while *i < fast_end {
+            let d = b[*i].wrapping_sub(b'0');
+            if d > 9 { break; }
+            val = val * 10 + d as u64;
+            *i += 1;
+        }
+        if *i == fast_end && *i < len && b[*i].is_ascii_digit() { return parse_digits_overflow(b, i, val); }
         ensure!(*i > start, RangeError::InvalidSyntax);
         Ok(val)
     }
@@ -63,11 +88,11 @@ def_items! {
     }
     impl Iterator for ByteRangeIter<'_> {
         type Item = Result<ByteRangeSpec, RangeError>;
-        #[inline] fn next(&mut self) -> Option<Self::Item> { (!self.done).then(|| self.parse_one().inspect_err(|_| self.done = true)) }
+        #[inline(always)] fn next(&mut self) -> Option<Self::Item> { (!self.done).then(|| self.parse_one().inspect_err(|_| self.done = true)) }
     }
     impl core::iter::FusedIterator for ByteRangeIter<'_> {}
     /// Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs.
-    #[inline] pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
+    #[inline(always)] pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
         let mut i = skip_ows(input, 0);
         ensure!(input.len() - i >= 6 && (u32::from_le_bytes([input[i], input[i + 1], input[i + 2], input[i + 3]]) | 0x2020_2020) == u32::from_le_bytes(*b"byte") && (input[i + 4] | 0x20) == b's' && input[i + 5] == b'=', RangeError::InvalidUnit);
         i = skip_ows(input, i + 6);
