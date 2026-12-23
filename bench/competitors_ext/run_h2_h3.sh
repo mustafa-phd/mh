@@ -89,6 +89,7 @@ build_and_run_c_h2_h3() {
             echo "[build] ls-hpack (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native \
                 -DXXH_HEADER_NAME='"xxhash.h"' \
+                -include stddef.h \
                 -I"${SCRIPT_DIR}/common" \
                 -I"${src}" \
                 -I"${src}/deps/xxhash" \
@@ -102,6 +103,8 @@ build_and_run_c_h2_h3() {
             [[ -f "${src}/deps/xxhash/xxhash.c" ]] && extra_src+=("${src}/deps/xxhash/xxhash.c")
             echo "[build] ls-qpack (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native \
+                -DXXH_HEADER_NAME='"xxhash.h"' \
+                -include stddef.h \
                 -I"${SCRIPT_DIR}/common" \
                 -I"${src}" \
                 -I"${src}/deps/xxhash" \
@@ -117,18 +120,18 @@ build_and_run_c_h2_h3() {
                 emit_skipped_h2_h3 "${proto}" "${comp}" "missing_cmake" "${out_tsv}"
                 return 0
             fi
-            if [[ "${comp}" == "nghttp3" && ! -f "${src}/lib/sfparse/sfparse.c" ]]; then
-                if [[ ${OFFLINE} -eq 1 ]]; then
-                    echo "[skip] nghttp3: --offline specified and lib/sfparse submodule is missing" >&2
-                    emit_skipped_h2_h3 "${proto}" "${comp}" "offline_cache_missing" "${out_tsv}"
-                    return 0
-                fi
-                echo "[fetch] nghttp3 submodule lib/sfparse..." >&2
-                git -C "${src}" submodule update --init --depth 1 lib/sfparse >&2
-            fi
             local bdir="${BUILD_DIR}/${comp}-cmake"
             local lib_a="${bdir}/lib/lib${comp}.a"
             if [[ ! -f "${lib_a}" ]]; then
+                if [[ "${comp}" == "nghttp3" && -f "${src}/.gitmodules" && ! -f "${src}/lib/sfparse/sfparse.c" ]]; then
+                    if [[ ${OFFLINE} -eq 1 ]]; then
+                        echo "[skip] nghttp3: --offline specified and lib/sfparse submodule is missing" >&2
+                        emit_skipped_h2_h3 "${proto}" "${comp}" "offline_cache_missing" "${out_tsv}"
+                        return 0
+                    fi
+                    echo "[fetch] nghttp3 submodule lib/sfparse..." >&2
+                    git -C "${src}" submodule update --init --depth 1 lib/sfparse >&2
+                fi
                 echo "[build] ${comp} static library via cmake..." >&2
                 "${CMAKE_BIN}" -S "${src}" -B "${bdir}" \
                     -DCMAKE_BUILD_TYPE=Release \
