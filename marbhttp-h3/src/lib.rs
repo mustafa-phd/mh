@@ -4,58 +4,22 @@
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
-//! use marbhttp_h3::{
-//!     encode_h3_frame, encode_h3_settings, H3Config, H3Connection, H3Event, H3Frame, H3Setting,
-//!     H3SettingId, QpackEncoder, UniStreamType,
-//! };
-//!
-//! // 1. Establish server HTTP/3 connection (1-RTT confirmed) and open client Control stream.
+//! use marbhttp_h3::*;
 //! let mut conn = H3Connection::new_established(H3Config::new());
 //! let mut ctrl = Vec::new();
 //! UniStreamType::Control.encode(&mut ctrl).unwrap();
-//! encode_h3_settings(
-//!     &[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 65_536 }],
-//!     &mut ctrl,
-//! )
-//! .unwrap();
+//! encode_h3_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 65_536 }], &mut ctrl).unwrap();
 //! let (ty, n0) = conn.open_uni_stream(2, &ctrl).unwrap();
 //! assert_eq!(ty, UniStreamType::Control);
-//! let (H3Event::Settings(_), _) = conn.feed_control_frame(&ctrl[n0..]).unwrap() else {
-//!     unreachable!();
-//! };
+//! assert!(matches!(conn.feed_control_frame(&ctrl[n0..]).unwrap().0, H3Event::Settings(_)));
 //!
-//! // 2. Encode HTTP/3 request HEADERS (QPACK) + DATA frame on bidirectional stream 0.
-//! let mut enc = QpackEncoder::new(0, true);
-//! let mut field_section = Vec::new();
-//! enc.encode_field_section(
-//!     &[
-//!         (b":method", b"POST"),
-//!         (b":scheme", b"https"),
-//!         (b":authority", b"api.example.com"),
-//!         (b":path", b"/v1/items"),
-//!         (b"content-length", b"5"),
-//!     ],
-//!     &mut field_section,
-//!     None,
-//! );
-//! let mut stream_wire = Vec::new();
-//! encode_h3_frame(&H3Frame::Headers { encoded_field_section: &field_section }, &mut stream_wire).unwrap();
-//! encode_h3_frame(&H3Frame::Data { payload: b"hello" }, &mut stream_wire).unwrap();
-//!
-//! // 3. Feed frames into H3Connection (QPACK + marbhttp-header-secure + content-length/max_body enforcement).
-//! let (H3Event::RequestHeaders { stream_id, head, fin, .. }, n1) =
-//!     conn.feed_request_frame(0, &stream_wire, true).unwrap()
-//! else {
-//!     unreachable!();
-//! };
-//! assert_eq!((stream_id, fin, head.content_length), (0, false, Some(5)));
-//! assert_eq!(head.method(conn.header_scratch()), b"POST");
-//!
-//! let (H3Event::Data { data, fin, .. }, _) =
-//!     conn.feed_request_frame(0, &stream_wire[n1..], true).unwrap()
-//! else {
-//!     unreachable!();
-//! };
+//! let (mut enc, mut fs, mut wire) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
+//! enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"content-length", b"5")], &mut fs, None);
+//! encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut wire).unwrap();
+//! encode_h3_frame(&H3Frame::Data { payload: b"hello" }, &mut wire).unwrap();
+//! let (H3Event::RequestHeaders { stream_id, head, fin, .. }, n1) = conn.feed_request_frame(0, &wire, true).unwrap() else { unreachable!() };
+//! assert_eq!((stream_id, fin, head.content_length, head.method(conn.header_scratch())), (0, false, Some(5), b"POST".as_slice()));
+//! let (H3Event::Data { data, fin, .. }, _) = conn.feed_request_frame(0, &wire[n1..], true).unwrap() else { unreachable!() };
 //! assert_eq!((data, fin), (b"hello".as_slice(), true));
 //! ```
 
@@ -65,6 +29,37 @@
 
 extern crate alloc;
 
+macro_rules! bail_if {
+    ($cond:expr, $err:expr) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+macro_rules! pub_consts { ($($doc:literal => $name:ident: $ty:ty = $val:expr;)*) => { $(#[doc = $doc] pub const $name: $ty = $val;)* }; }
+macro_rules! pub_getters {
+    ($($doc:literal => $vis:vis fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)*) => {
+        $(#[doc = $doc] #[inline] $vis fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })*
+    };
+    ($($doc:literal => $vis:vis const fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)*) => {
+        $(#[doc = $doc] #[inline] $vis const fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })*
+    };
+    ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)*) => {
+        $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })*
+    };
+}
+macro_rules! doc_struct {
+    ($(#[$meta:meta])* pub struct $name:ident { $($fdoc:literal => $fvis:vis $f:ident: $ft:ty),* $(,)? }) => {
+        $(#[$meta])* pub struct $name { $(#[doc = $fdoc] $fvis $f: $ft,)* }
+    };
+}
+macro_rules! doc_enum {
+    ($(#[$meta:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($vdoc:literal => $var:ident $({ $($fdoc:literal => $f:ident: $ft:ty),* $(,)? })? $(($($tt:ty),*))?;)* }) => {
+        $(#[$meta])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var $({ $(#[doc = $fdoc] $f: $ft,)* })? $(($($tt,)*))?,)* }
+    };
+}
+macro_rules! impl_default { ($($ty:ty => $expr:expr;)*) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })* }; }
+
 pub mod conn;
 pub mod error;
 pub mod frame;
@@ -73,6 +68,7 @@ pub mod qpack;
 pub mod quic;
 pub mod transport;
 pub mod validate;
+pub mod varint;
 
 pub use conn::{H3Config, H3Connection, H3Event, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, QuicTransportErrorCode};
@@ -90,5 +86,3 @@ pub use quic::{
 pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
 pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
 pub use varint::{decode_varint, decode_varint_minimal, encode_varint, encode_varint_vec, varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
-
-pub mod varint;
