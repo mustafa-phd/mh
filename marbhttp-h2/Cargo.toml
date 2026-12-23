@@ -1,0 +1,28 @@
+[package]
+name = "marbhttp-h2"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mustafa-phd/mh"
+description = "marbhttp-h2: zero-dependency, no_std-capable HTTP/2 (RFC 9113) & HPACK (RFC 7541) codec integrated with marbhttp-*."
+keywords = ["http2", "hpack", "http", "no_std", "security"]
+categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
+edition = "2021"
+rust-version = "1.89"
+
+[features]
+default = ["std"]
+std = [
+    "marbhttp-header/std",
+    "marbhttp-header-secure/std",
+    "marbhttp-body/std",
+    "marbhttp-body-secure/std",
+]
+
+[dependencies]
+marbhttp-header = { path = "../marbhttp-header", version = "0.1", default-features = false }
+marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false }
+marbhttp-body = { path = "../marbhttp-body", version = "0.1", default-features = false }
+marbhttp-body-secure = { path = "../marbhttp-body-secure", version = "0.1", default-features = false }
+
+[lib]
+bench = false
