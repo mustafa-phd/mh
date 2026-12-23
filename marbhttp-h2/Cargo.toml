@@ -20,7 +20,7 @@ std = [
 
 [dependencies]
 marbhttp-header = { path = "../marbhttp-header", version = "0.1", default-features = false }
-marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false }
+marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }
 
 [lib]
 bench = false

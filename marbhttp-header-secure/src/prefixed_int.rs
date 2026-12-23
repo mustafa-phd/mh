@@ -1,6 +1,9 @@
 //! Shared RFC 7541 §5.1 / RFC 9204 §4.1.1 variable-length prefixed integer codec.
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+
+use crate::{ByteSink, SinkOverflow};
 
 /// Error returned when decoding a variable-length prefixed integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,26 +63,33 @@ pub fn decode(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), PrefixedIntEr
 
 #[cold]
 #[inline(never)]
-fn encode_multi(mut rem: u64, out: &mut Vec<u8>) {
+fn encode_multi_into<S: ByteSink + ?Sized>(mut rem: u64, out: &mut S) -> Result<(), SinkOverflow> {
     while rem >= 128 {
-        out.push(((rem & 0x7f) as u8) | 0x80);
+        out.try_push(((rem & 0x7f) as u8) | 0x80)?;
         rem >>= 7;
     }
-    out.push(rem as u8);
+    out.try_push(rem as u8)
+}
+
+/// Encodes `value` into any [`ByteSink`] using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer
+/// with `prefix_bits` in `1..=8` and high-bit `first_byte_prefix`.
+#[inline(always)]
+pub fn encode_into<S: ByteSink + ?Sized>(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut S) -> Result<(), SinkOverflow> {
+    debug_assert!((1..=8).contains(&prefix_bits));
+    let mask = ((1u16 << prefix_bits) - 1) as u64;
+    if value < mask {
+        return out.try_push(first_byte_prefix | (value as u8));
+    }
+    out.try_push(first_byte_prefix | (mask as u8))?;
+    encode_multi_into(value - mask, out)
 }
 
 /// Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits`
 /// in `1..=8` and high-bit `first_byte_prefix`.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 pub fn encode(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) {
-    debug_assert!((1..=8).contains(&prefix_bits));
-    let mask = ((1u16 << prefix_bits) - 1) as u64;
-    if value < mask {
-        out.push(first_byte_prefix | (value as u8));
-        return;
-    }
-    out.push(first_byte_prefix | (mask as u8));
-    encode_multi(value - mask, out);
+    let _ = encode_into(value, prefix_bits, first_byte_prefix, out);
 }
 
 /// Returns the encoded byte length of `value` for `prefix_bits` in `1..=8`.

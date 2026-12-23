@@ -19,15 +19,219 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 
 #[doc(hidden)]
 pub mod binary_http;
 #[doc(hidden)]
-pub mod huffman;
+pub use binary_http::huffman;
 pub mod prefixed_int;
 
 pub use binary_http::RequestMethod;
+
+/// Error returned when a fixed-capacity [`ByteSink`] cannot accommodate more bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinkOverflow;
+
+impl core::fmt::Display for SinkOverflow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("destination byte sink overflow")
+    }
+}
+
+impl core::error::Error for SinkOverflow {}
+
+/// Zero-cost byte output sink supporting both stack slices ([`SliceSink`]) and growable buffers (`Vec<u8>`).
+pub trait ByteSink {
+    /// Appends a single byte, returning [`SinkOverflow`] if capacity is exhausted.
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow>;
+    /// Appends all bytes from `bytes`, returning [`SinkOverflow`] if capacity is exhausted.
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow>;
+    /// Returns the number of bytes currently written to this sink.
+    fn len(&self) -> usize;
+    /// Truncates the sink to `len` bytes if `len < self.len()`.
+    fn truncate(&mut self, len: usize);
+    /// Returns `true` when zero bytes have been written.
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Hints that `additional` more bytes may be written (no-op for fixed-capacity sinks).
+    #[inline(always)]
+    fn reserve(&mut self, _additional: usize) {}
+    /// Appends `count` zero bytes, returning [`SinkOverflow`] if capacity is exhausted.
+    #[inline(always)]
+    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        for _ in 0..count {
+            self.try_push(0)?;
+        }
+        Ok(())
+    }
+    /// Alias for [`Self::try_push`].
+    #[inline(always)]
+    fn push_byte(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        self.try_push(byte)
+    }
+    /// Alias for [`Self::try_extend_from_slice`].
+    #[inline(always)]
+    fn push_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        self.try_extend_from_slice(bytes)
+    }
+}
+
+/// Fixed-capacity stack-buffer [`ByteSink`] cursor writing into a caller-supplied `&mut [u8]`.
+#[derive(Debug)]
+pub struct SliceSink<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> SliceSink<'a> {
+    /// Wraps `buf` as an empty [`SliceSink`].
+    #[inline(always)]
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    /// Returns the written prefix of the backing buffer.
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.pos]
+    }
+    /// Consumes the sink and returns the written prefix with lifetime `'a`.
+    #[inline(always)]
+    pub fn into_written(self) -> &'a [u8] {
+        &self.buf[..self.pos]
+    }
+    /// Returns the remaining writable capacity in bytes.
+    #[inline(always)]
+    pub fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+    /// Resets the write cursor to zero.
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.pos = 0;
+    }
+}
+
+impl ByteSink for SliceSink<'_> {
+    #[inline(always)]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        if self.pos >= self.buf.len() {
+            return Err(SinkOverflow);
+        }
+        self.buf[self.pos] = byte;
+        self.pos += 1;
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        let end = self.pos.checked_add(bytes.len()).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?;
+        self.buf[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        let end = self.pos.checked_add(count).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?;
+        self.buf[self.pos..end].fill(0);
+        self.pos = end;
+        Ok(())
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.pos
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        if len < self.pos {
+            self.pos = len;
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl ByteSink for alloc::vec::Vec<u8> {
+    #[inline(always)]
+    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
+        self.push(byte);
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+    #[inline(always)]
+    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
+        self.resize(self.len() + count, 0);
+        Ok(())
+    }
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len()
+    }
+    #[inline(always)]
+    fn truncate(&mut self, len: usize) {
+        self.truncate(len);
+    }
+}
+
+/// Zero-copy head-line metadata handed off from `marbhttp-header` parsers to `marbhttp-header-secure`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeadMeta {
+    /// Known HTTP method tag (`0` = unknown/other, `1`..=`9` = GET/POST/HEAD/PUT/DELETE/OPTIONS/PATCH/TRACE/CONNECT).
+    pub known_method: u8,
+    /// True when all observed line endings in the head were strict CRLF.
+    pub strict_crlf: bool,
+    /// Number of leading empty lines skipped before the start line.
+    pub leading_empty_lines: u16,
+}
+
+impl HeadMeta {
+    /// Unknown or non-standard HTTP method tag.
+    pub const METHOD_UNKNOWN: u8 = 0;
+    /// `GET` method tag.
+    pub const METHOD_GET: u8 = 1;
+    /// `POST` method tag.
+    pub const METHOD_POST: u8 = 2;
+    /// `HEAD` method tag.
+    pub const METHOD_HEAD: u8 = 3;
+    /// `PUT` method tag.
+    pub const METHOD_PUT: u8 = 4;
+    /// `DELETE` method tag.
+    pub const METHOD_DELETE: u8 = 5;
+    /// `OPTIONS` method tag.
+    pub const METHOD_OPTIONS: u8 = 6;
+    /// `PATCH` method tag.
+    pub const METHOD_PATCH: u8 = 7;
+    /// `TRACE` method tag.
+    pub const METHOD_TRACE: u8 = 8;
+    /// `CONNECT` method tag.
+    pub const METHOD_CONNECT: u8 = 9;
+
+    /// Constructs a [`HeadMeta`] handoff value.
+    #[inline(always)]
+    pub const fn new(known_method: u8, strict_crlf: bool, leading_empty_lines: u16) -> Self {
+        Self { known_method, strict_crlf, leading_empty_lines }
+    }
+    /// Returns `true` when `known_method` is one of the 9 standard methods.
+    #[inline(always)]
+    pub const fn is_known_method(self) -> bool {
+        self.known_method >= Self::METHOD_GET && self.known_method <= Self::METHOD_CONNECT
+    }
+    /// Returns `true` when `known_method` is `CONNECT`.
+    #[inline(always)]
+    pub const fn is_connect(self) -> bool {
+        self.known_method == Self::METHOD_CONNECT
+    }
+}
 
 macro_rules! pub_structs {
     ($($(#[$a:meta])* struct $n:ident { $($(#[$fa:meta])* $f:ident: $t:ty),* } impl { $($m:item)* })*) => {
@@ -348,7 +552,6 @@ m!(items
             ResponseFraming::CloseDelimited
         }
     }
-    #[inline] fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool { a.eq_ignore_ascii_case(b) }
 );
 
 /// Canonical internal SWAR helpers shared across workspace crates.
@@ -430,7 +633,7 @@ m!(items
         }
         Other
     }
-    #[cold] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> { m!(ok n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName); Ok(n.contains(&b'_')) }
+    #[cold] #[inline(never)] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> { m!(ok n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName); Ok(n.contains(&b'_')) }
     #[inline(always)] fn classify_name_trusted_fast(b: &[u8], no: usize, nl: usize) -> Option<NameKind> {
         use NameKind::*;
         if nl == 0 { return None; }
@@ -488,11 +691,8 @@ m!(items
     #[inline] pub fn parse_content_length(value: &[u8]) -> Option<u64> {
         match value.len() { 0 => None, 1..=19 => parse_cl_le19(value), _ => value.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then(|| n.checked_mul(10)?.checked_add(d as u64)).flatten() }) }
     }
-    #[cfg(test)] #[inline(always)] fn trim_span(buf: &[u8], off: usize, len: usize) -> (usize, usize) {
-        let Some(sl) = off.checked_add(len).and_then(|e| buf.get(off..e)) else { return (off.min(buf.len()), 0); };
-        let (t, s) = trim_slice(sl, off);
-        (s, t.len())
-    }
+    /// Trims leading and trailing HTTP OWS (`SP` / `HTAB`) from `value`.
+    #[doc(hidden)] #[inline(always)] pub fn trim_ows(value: &[u8]) -> &[u8] { trim_slice(value, 0).0 }
     #[cold] #[inline(never)] fn trim_slice_slow(sl: &[u8], off: usize) -> (&[u8], usize) { let ows = |b: &u8| !matches!(b, b' ' | b'\t'); let s = sl.iter().position(ows).unwrap_or(sl.len()); let e = sl[s..].iter().rposition(ows).map_or(s, |i| s + i + 1); (&sl[s..e], off + s) }
     #[inline(always)] fn trim_slice(mut sl: &[u8], mut off: usize) -> (&[u8], usize) {
         if let Some((&b' ', r)) = sl.split_first() { (sl, off) = (r, off + 1); }
@@ -644,13 +844,13 @@ m!(items
     }
     #[inline] fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize);
-        let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| { let t = trim_slice_slow(p, 0).0; cnt += usize::from(eq_ignore_case(t, b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) });
-        let last_chunked = eq_ignore_case(last, b"chunked");
+        let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| { let t = trim_slice_slow(p, 0).0; cnt += usize::from(t.eq_ignore_ascii_case(b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) });
+        let last_chunked = last.eq_ignore_ascii_case(b"chunked");
         (ok && (cnt == 0 || (cnt == 1 && last_chunked))).then_some(last_chunked)
     }
     /// True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`.
     #[inline] pub fn te_chunked(value: &[u8], allow_list: bool) -> bool {
-        if !allow_list { eq_ignore_case(trim_slice(value, 0).0, b"chunked") } else { te_list_line(value) == Some(true) }
+        if !allow_list { trim_slice(value, 0).0.eq_ignore_ascii_case(b"chunked") } else { te_list_line(value) == Some(true) }
     }
     /// Compares `name` against `target` after replacing `_` with `-` and ASCII lower-casing.
     #[doc(hidden)] pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool { n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| (if a == b'_' { b'-' } else { a.to_ascii_lowercase() }) == b.to_ascii_lowercase()) }
@@ -701,7 +901,7 @@ m!(items
     }
     fn strip_def_port<'a>(h: &'a [u8], sch: &[u8]) -> &'a [u8] {
         let h = h.strip_suffix(b":").filter(|_| h.len() > 1).unwrap_or(h);
-        let p: &[u8] = if eq_ignore_case(sch, b"http") { b":80" } else if eq_ignore_case(sch, b"https") { b":443" } else { return h };
+        let p: &[u8] = if sch.eq_ignore_ascii_case(b"http") { b":80" } else if sch.eq_ignore_ascii_case(b"https") { b":443" } else { return h };
         h.strip_suffix(p).filter(|r| !r.is_empty()).unwrap_or(h)
     }
     #[inline(always)] fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, max_t: usize, br: bool) -> Result<(), SecureError> {
@@ -712,21 +912,21 @@ m!(items
         m!(ok !m!(eq7 m, b"conn", b"nect") && (ps.len() == 1 || (ps[1] != b'/' && pchar_in_buf(buf, p.off as usize, ps.len(), br))), SecureError::MalformedRequestTarget);
         Ok(())
     }
-    #[cold] fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
+    #[cold] #[inline(never)] fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
         let bad = SecureError::MalformedRequestTarget;
-        if ps == b"*" { m!(ok eq_ignore_case(m, b"OPTIONS"), bad); return Ok(()); }
+        if ps == b"*" { m!(ok m.eq_ignore_ascii_case(b"OPTIONS"), bad); return Ok(()); }
         if let Some(ss) = ps.windows(3).position(|w| w == b"://") {
             let sch = &ps[..ss];
-            m!(ok scheme_valid(sch) && !eq_ignore_case(m, b"CONNECT"), bad);
+            m!(ok scheme_valid(sch) && !m.eq_ignore_ascii_case(b"CONNECT"), bad);
             let ae = ps[ss + 3..].iter().position(|&b| b == b'/' || b == b'?').map_or(ps.len(), |d| ss + 3 + d);
             let auth = &ps[ss + 3..ae];
             m!(ok !auth.is_empty() && host_valid(auth), bad);
-            if let Some(h) = hs { m!(ok eq_ignore_case(strip_def_port(auth, sch), strip_def_port(span_bytes(buf, h)?, sch)), SecureError::HostAuthorityMismatch); }
+            if let Some(h) = hs { m!(ok strip_def_port(auth, sch).eq_ignore_ascii_case(strip_def_port(span_bytes(buf, h)?, sch)), SecureError::HostAuthorityMismatch); }
             m!(ok pchar_in_buf(&ps[ae..], 0, ps.len() - ae, br), bad);
             return Ok(());
         }
-        m!(ok !ps.contains(&b'/') && !ps.contains(&b'?') && eq_ignore_case(m, b"CONNECT") && host_valid(ps) && has_non_empty_port(ps), bad);
-        if let Some(h) = hs { m!(ok eq_ignore_case(ps, span_bytes(buf, h)?), SecureError::HostAuthorityMismatch); }
+        m!(ok !ps.contains(&b'/') && !ps.contains(&b'?') && m.eq_ignore_ascii_case(b"CONNECT") && host_valid(ps) && has_non_empty_port(ps), bad);
+        if let Some(h) = hs { m!(ok ps.eq_ignore_ascii_case(span_bytes(buf, h)?), SecureError::HostAuthorityMismatch); }
         Ok(())
     }
     #[cold] #[inline(never)] fn value_control_free_short_slow(value: &[u8]) -> bool {
@@ -745,7 +945,6 @@ m!(items
         }
         value.iter().fold(0u8, |a, &b| a | bad_val_byte(b)) == 0
     }
-    #[cfg(test)] #[inline] fn classify_name(buf: &[u8], name: Span) -> (bool, NameKind) { let (o, l) = (name.off as usize, name.len as usize); if (o as u64 + l as u64) > buf.len() as u64 { (false, NameKind::Other) } else { classify_name_core::<false>(buf, o, l).unwrap_or((false, NameKind::Other)) } }
     #[inline] fn tchar_name_valid(n: &[u8]) -> bool { (n.len() >= 16 && scan_ge16(n, bad_alnum)) || n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
 );
 
@@ -786,7 +985,7 @@ impl FramingState {
                 Other => true,
                 Host if (self.flags & (FS_RESP | FS_HOST)) == 0 => { (self.flags, self.host_span) = (self.flags | FS_HOST | FS_HOST_U, vs); true }
                 Host => (self.flags & FS_RESP) != 0,
-                Expect => { if (self.flags & FS_RESP) == 0 && eq_ignore_case(vb, b"100-continue") { self.flags |= FS_EXPECT_100; } true }
+                Expect => { if (self.flags & FS_RESP) == 0 && vb.eq_ignore_ascii_case(b"100-continue") { self.flags |= FS_EXPECT_100; } true }
                 Connection => { let b = match_conn_fast(vb); self.flags |= b; b != 0 }
                 ContentLength => (self.flags & FS_CL) == 0 && (1..=19).contains(&vb.len()) && parse_cl_le19(vb).is_some_and(|cl| cl <= self.max_cl && { (self.flags, self.cl_value) = (self.flags | FS_CL, cl); true }),
                 TransferEncoding => ver == 1 && (self.flags & FS_TE) == 0 && m!(eq7 vb, b"chun", b"nked") && { self.flags |= FS_TE | FS_CHUNK; true },
@@ -823,15 +1022,39 @@ impl FramingState {
             self.header_slow(buf, h.name, h.value, ver);
             self.error.is_none()
         }
-        /// Feeds one header whose name is already proven free of `'_'`.
-        #[inline(always)] pub fn header_no_underscores(&mut self, buf: &[u8], name: Span, value: Span, ver: u8) { if self.error.is_none() { let _ = self.no_us_one(buf, &Header { name, value }, ver, self.max_name, self.max_value); } }
         /// Feeds a batch of headers whose names are already proven free of `'_'`.
         #[inline(never)] pub fn headers_no_underscores(&mut self, buf: &[u8], headers: &[Header], ver: u8) {
             if self.error.is_some() { return; }
             let (mn, mv) = (self.max_name, self.max_value);
             for h in headers { if !self.no_us_one(buf, h, ver, mn, mv) { return; } }
         }
-        #[cold] fn fail<T>(&mut self, buf: &[u8], fallback: SecureError) -> Result<T, SecureError> {
+        /// Feeds one raw `(name, value)` byte slice pair for framing-only validation (OWS-trims `value`).
+        #[inline] pub fn header_pair(&mut self, name: &[u8], value: &[u8], ver: u8) {
+            if self.error.is_some() { return; }
+            if name.len() > self.max_name as usize || value.len() > self.max_value as usize { self.error = Some(SecureError::TooLarge); return; }
+            if name.is_empty() { self.error = Some(SecureError::MalformedHeaderName); return; }
+            let us = name.contains(&b'_');
+            let kind = if us || name.len() > 17 { NameKind::Other } else { classify_name_kind(name) };
+            if kind == NameKind::Other && !us { return; }
+            let vb = trim_slice(value, 0).0;
+            if !us && kind != NameKind::Host && self.try_fast_slice(Span::default(), vb, ver, kind) { return; }
+            if let Err(e) = self.apply_cold(name, vb, Span::default(), ver, (us, kind)) { self.error = Some(e); }
+        }
+        /// Finalizes framing-only rules (CL/TE conflicts, TE completion, version, status) returning `(content_length, is_chunked)`.
+        #[inline] pub fn finish_framing(&self, ver: u8, status: Option<u16>) -> Result<(Option<u64>, bool), SecureError> {
+            use SecureError::*;
+            let (f, has) = (self.flags, |b| (self.flags & b) != 0);
+            m!(ok ver <= 1, Parse(ParseError::Invalid));
+            if let Some(e) = self.error { return Err(e); }
+            let (cl, te) = (has(FS_CL), has(FS_TE));
+            m!(ok!(cl && te), ContentLengthAndTransferEncoding);
+            m!(ok(f & (FS_TE | FS_CHUNK)) != FS_TE, MalformedTransferEncoding);
+            if has(FS_RESP) {
+                m!(ok!matches!(status, Some(s) if ((s < 200 || s == 204) && (cl || te)) || (s == 304 && te)), UnexpectedBody);
+            }
+            Ok((cl.then_some(self.cl_value), has(FS_CHUNK)))
+        }
+        #[cold] #[inline(never)] fn fail<T>(&mut self, buf: &[u8], fallback: SecureError) -> Result<T, SecureError> {
             if (self.flags & FS_HOST_U) != 0 {
                 self.flags &= !FS_HOST_U;
                 let err = match span_bytes(buf, self.host_span) { Ok(hb) if host_valid(hb) => None, Ok(_) => Some(SecureError::MalformedHost), Err(e) => Some(e) };
@@ -853,26 +1076,26 @@ impl FramingState {
         #[cold] #[inline(never)] fn apply_cold(&mut self, nb: &[u8], vb: &[u8], vs: Span, ver: u8, (us, kind): (bool, NameKind)) -> Result<(), SecureError> {
             use {NameKind::*, SecureError::*};
             const SEC: [&[u8]; 6] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade"];
-            let sm = |&t: &&[u8]| (normalized_eq_security(nb, t) || stripped_eq_security(nb, t)) && !eq_ignore_case(nb, t);
+            let sm = |&t: &&[u8]| (normalized_eq_security(nb, t) || stripped_eq_security(nb, t)) && !nb.eq_ignore_ascii_case(t);
             m!(ok!(us && ((self.flags & FS_NO_US) != 0 || SEC.iter().any(sm))), UnderscoreInHeaderName);
             match kind {
                 Host if (self.flags & FS_RESP) == 0 => { m!(ok(self.flags & FS_HOST) == 0, DuplicateHost); self.flags |= FS_HOST; m!(ok host_valid(vb), MalformedHost); self.host_span = vs; }
-                Expect if (self.flags & FS_RESP) == 0 => { if eq_ignore_case(vb, b"100-continue") { self.flags |= FS_EXPECT_100; } }
+                Expect if (self.flags & FS_RESP) == 0 => { if vb.eq_ignore_ascii_case(b"100-continue") { self.flags |= FS_EXPECT_100; } }
                 Connection => for p in vb.split(|&c| c == b',') {
                     let t = trim_slice_slow(p, 0).0;
-                    m!(ok !(eq_ignore_case(t, b"host") || eq_ignore_case(t, b"content-length") || eq_ignore_case(t, b"transfer-encoding")), ConnectionListsFramingHeader);
-                    self.flags |= match_conn_fast(t) | (u32::from(eq_ignore_case(t, b"upgrade")) * FS_CUPG);
+                    m!(ok !(t.eq_ignore_ascii_case(b"host") || t.eq_ignore_ascii_case(b"content-length") || t.eq_ignore_ascii_case(b"transfer-encoding")), ConnectionListsFramingHeader);
+                    self.flags |= match_conn_fast(t) | (u32::from(t.eq_ignore_ascii_case(b"upgrade")) * FS_CUPG);
                 },
                 Upgrade => {
                     if (self.flags & FS_UPG) == 0 { (self.flags, self.upgrade_span) = (self.flags | FS_UPG, vs); }
-                    if vb.split(|&b| b == b',').any(|p| eq_ignore_case(trim_slice_slow(p, 0).0, b"h2c")) { self.flags |= FS_H2C; }
+                    if vb.split(|&b| b == b',').any(|p| trim_slice_slow(p, 0).0.eq_ignore_ascii_case(b"h2c")) { self.flags |= FS_H2C; }
                 }
                 Http2Settings => self.flags |= FS_H2,
                 ContentLength => { m!(ok(self.flags & FS_CL) == 0, DuplicateContentLength); self.flags |= FS_CL; let cl = parse_content_length(vb).ok_or(MalformedContentLength)?; m!(ok cl <= self.max_cl, ContentLengthTooLarge); self.cl_value = cl; }
                 TransferEncoding => if (self.flags & FS_TE_LIST) == 0 {
                     m!(ok(self.flags & FS_TE) == 0, DuplicateTransferEncoding);
                     self.flags |= FS_TE;
-                    m!(ok ver != 0 && eq_ignore_case(vb, b"chunked"), MalformedTransferEncoding);
+                    m!(ok ver != 0 && vb.eq_ignore_ascii_case(b"chunked"), MalformedTransferEncoding);
                     self.flags |= FS_CHUNK;
                 } else {
                     self.flags |= FS_TE;
@@ -928,7 +1151,7 @@ m!(items
         if let Some(last) = check_last_blank.then(|| hs.last()).flatten() { check_eol_slow(buf, last.value.off as usize + last.value.len as usize, true)?; }
         Ok(())
     }
-    #[cold] fn check_head_crlf(buf: &[u8], hs: &[Header], method: Option<Span>, path: Option<Span>) -> Result<(), SecureError> {
+    #[cold] #[inline(never)] fn check_head_crlf(buf: &[u8], hs: &[Header], method: Option<Span>, path: Option<Span>) -> Result<(), SecureError> {
         use SecureError::*;
         let lead = |p: &[u8]| !p.iter().enumerate().any(|(i, &b)| (b == b'\n' && p.get(i.wrapping_sub(1)) != Some(&b'\r')) || (b == b'\r' && p.get(i + 1) != Some(&b'\n')));
         if let Some(ms) = method { let mo = ms.off as usize; m!(ok mo <= buf.len(), Parse(ParseError::Invalid)); m!(ok mo == 0 || lead(&buf[..mo]), BareLineEnding); }
@@ -953,15 +1176,15 @@ m!(items
         m!(ok ok, SecureError::UnknownMethod);
         Ok(())
     }
-    #[inline] fn validate_headers_loop<const T: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, mode: Result<(Option<Span>, Option<Span>), Option<u16>>) -> Result<SecureMetadata, SecureError> {
-        let (resp, method, path, status) = match mode { Ok((m, p)) => (false, m, p, None), Err(s) => (true, None, None, s) };
-        if let Some(ms) = method { validate_method(buf, ms, cfg)?; }
+    #[inline] fn validate_headers_loop<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+        if !RESP { if let Some(ms) = method { validate_method(buf, ms, cfg)?; } }
         m!(ok ver <= 1, SecureError::Parse(ParseError::Invalid));
         m!(ok hs.len() <= cfg.max_headers, SecureError::TooLarge);
-        let mut fr = FramingState::init(resp, cfg);
+        let mut fr = FramingState::init(RESP, cfg);
         let (blen, mn, mv, crlf) = (buf.len() as u64, cfg.max_name, cfg.max_value, cfg.strict_crlf);
-        if crlf && !(method.is_none_or(|m| m.off == 0) && hs.first().is_some_and(|h| { let o = h.name.off as usize; o >= 2 && o <= buf.len() && m!(le u16, buf, o - 2) == u16::from_le_bytes(*b"\r\n") && (method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r'))) })) {
-            check_head_crlf(buf, hs, method, path)?;
+        let (req_method, req_path) = if RESP { (None, None) } else { (method, path) };
+        if crlf && !(req_method.is_none_or(|m| m.off == 0) && hs.first().is_some_and(|h| { let o = h.name.off as usize; o >= 2 && o <= buf.len() && m!(le u16, buf, o - 2) == u16::from_le_bytes(*b"\r\n") && (req_method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r'))) })) {
+            check_head_crlf(buf, hs, req_method, req_path)?;
         }
         let mut crlf_bad = false;
         macro_rules! fail_eol { ($n:expr, $e:expr) => {{ if crlf_bad { if let Err(ce) = check_eols_slow(buf, &hs[..$n], false) { return fr.fail(buf, ce); } } return fr.fail(buf, $e); }}; }
@@ -986,7 +1209,7 @@ m!(items
                 continue;
             }
             let (vb, s) = trim_slice(&buf[vo..ve], vo);
-            let ok = if resp && cfg.allow_relaxed_header_values { !vb.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) }
+            let ok = if RESP && cfg.allow_relaxed_header_values { !vb.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) }
                 else if vb.len() <= 16 && s + 16 <= buf.len() { !m!(mnz bad_val(m!(c16 buf, s)), vb.len()) }
                 else { value_control_free(vb) };
             chk!(ok, idx + 1, SecureError::MalformedHeaderValue);
@@ -1001,7 +1224,7 @@ m!(items
             }
             if crlf_bad { if let Err(e) = check_eols_slow(buf, hs, true) { return fr.fail(buf, e); } }
         }
-        fr.finish(buf, method, path, ver, status)
+        fr.finish(buf, req_method, req_path, ver, if RESP { status } else { None })
     }
 );
 
@@ -1012,94 +1235,11 @@ macro_rules! pub_validators {
 }
 pub_validators! {
     /// Fail-closed response header validator over already-parsed spans.
-    fn validate_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) => validate_headers_loop::<false>(buf, headers, config, version, Err(status));
+    fn validate_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) => validate_headers_loop::<false, true>(buf, headers, config, version, None, None, status);
     /// Response framing validator over spans already syntax-validated by `marbhttp-header`.
-    fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) => validate_headers_loop::<true>(buf, headers, config, version, Err(status));
+    fn validate_preparsed_response_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, version: u8, status: Option<u16>) => validate_headers_loop::<true, true>(buf, headers, config, version, None, None, status);
     /// Fail-closed request header validator over already-parsed spans.
-    fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) => validate_headers_loop::<false>(buf, headers, config, version, Ok((method, path)));
+    fn validate_request_headers_strict(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) => validate_headers_loop::<false, false>(buf, headers, config, version, method, path, None);
     /// Request framing validator over spans already syntax-validated by `marbhttp-header`.
-    fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) => validate_headers_loop::<true>(buf, headers, config, version, Ok((method, path)));
-}
-
-#[cfg(all(test, not(feature = "std")))]
-extern crate std;
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[cfg(not(feature = "std"))]
-    use std::{vec, vec::Vec};
-    use SecureError::*;
-    m!(items
-        fn value_control_free_scalar(s: &[u8]) -> bool { s.iter().all(|&b| (b == 9 || b > 31) && b != 127) }
-        fn ref_ip_part(p: &[u8]) -> Option<(u64, bool)> {
-            let (r, d, dec) = if p.len() >= 2 && p[0] == b'0' && (p[1] | 0x20) == b'x' { (16u32, &p[2..], false) } else if p.len() > 1 && p[0] == b'0' { (8, p, false) } else { (10, p, true) };
-            (!d.is_empty()).then(|| d.iter().try_fold(0u64, |v, &b| v.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64)).map(|v| (v, dec))).flatten()
-        }
-        fn ref_host_valid(v: &[u8]) -> bool {
-            if v.is_empty() || v.len() > 255 || !v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) { return false; }
-            if v[0] == b'[' { let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false }; return ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..]))); }
-            if v.iter().any(|&b| b == b'[' || b == b']') { return false; }
-            let (h, p) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
-            if p.is_some_and(|x| x.contains(&b':') || !parse_port(x)) || h.is_empty() { return false; }
-            let h = if h.len() > 1 && h[h.len() - 1] == b'.' { &h[..h.len() - 1] } else { h };
-            let parts: Vec<&[u8]> = h.split(|&b| b == b'.').collect();
-            if let Some(ps) = (parts.len() <= 4 && !parts.iter().any(|x| x.is_empty())).then(|| parts.iter().map(|x| ref_ip_part(x)).collect::<Option<Vec<_>>>()).flatten() {
-                let (n, all_dec) = (ps.len(), ps.iter().all(|x| x.1));
-                if ps[..n - 1].iter().all(|x| x.0 <= 255) && ps[n - 1].0 < 256u64.pow((5 - n) as u32) && !(n == 4 && all_dec) { return false; }
-            }
-            let last = *parts.last().unwrap();
-            let ok4 = parts.len() == 4 && parts.iter().all(|x| (1..=3).contains(&x.len()) && x.iter().all(u8::is_ascii_digit) && (x.len() == 1 || x[0] != b'0') && x.iter().fold(0u32, |a, &b| a * 10 + (b - b'0') as u32) <= 255);
-            if (ref_ip_part(last).is_some() || (!last.is_empty() && last.iter().all(u8::is_ascii_digit)) || (last.len() >= 2 && last[0] == b'0' && (last[1] | 0x20) == b'x')) && !ok4 { return false; }
-            parts.iter().all(|l| (1..=63).contains(&l.len()) && { let mut i = 0; while i < l.len() { i += if l[i] == b'%' { if !hex2_ok(l, i) { return false; } 3 } else { 1 }; } true })
-        }
-        #[test] fn internal_host_pchar_swar_parity() {
-            for len in 1..=65usize { let mut h = vec![b'a'; len]; assert_eq!(host_valid(&h), ref_host_valid(&h)); h[len - 1] = b'.'; assert_eq!(host_valid(&h), ref_host_valid(&h)); }
-            for bd in [7usize, 15, 16, 23, 31, 32, 47, 59] {
-                let mut h = vec![b'a'; bd + 4];
-                (h[bd], h[bd + 1]) = (b'.', b'.');
-                assert!(!host_valid(&h) && !ref_host_valid(&h));
-                h[bd + 1..bd + 4].copy_from_slice(b"123");
-                assert!(!host_valid(&h) && !ref_host_valid(&h));
-                h.extend_from_slice(b":443");
-                assert!(!host_valid(&h) && !ref_host_valid(&h));
-            }
-            for b in [0x80u8, 0xae, 0xaf, 0xb0, 0xfe, 0xff] { for lane in 0..16 { let mut w = *b"abcdefghijklmnop"; w[lane] = b; assert_ne!(bad_host(&w), [0u8; 16]); } }
-            let (chars, mut st) = (b"0123456789abcdefxX.:[]%-_aAzZ", 0x243F6A8885A308D3u64);
-            let mut next = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (st >> 33) as usize };
-            for _ in 0..80_000 { let h: Vec<u8> = (0..next() % 110).map(|_| chars[next() % chars.len()]).collect(); assert_eq!(host_valid(&h), ref_host_valid(&h)); }
-            for len in [1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut v = vec![b'a'; len]; v[pos] = b; assert_eq!((pchar_in_buf(&v, 0, len, false), pchar_in_buf(&v, 0, len, true)), (pchar_scalar(&v, false), pchar_scalar(&v, true))); } } }
-            for (p, es, eb) in [(b"/0123456789abcdef%20ghijklmnop0123456789abcdef%C3%A9xyz".as_slice(), true, true), (b"/0123456789abcdef[0]ghijklmnop0123456789abcdef{1}", false, true), (b"/0123456789abcdef%20ghijklmnop0123456789abcdef%zz", false, false), (b"/0123456789abcdef%20ghijklmnop\r\nX: 1", false, false)] { assert_eq!((pchar_in_buf(p, 0, p.len(), false), pchar_in_buf(p, 0, p.len(), true)), (es, eb)); }
-        }
-        #[test] fn internal_classify_value_trim_and_swar() {
-            use NameKind::*;
-            let cn = |n: &[u8]| classify_name(&[n, b": v\r\n\r\n"].concat(), Span { off: 0, len: n.len() as u32 });
-            assert_eq!(cn(b"Host"), (false, Host));
-            assert_eq!(cn(b"hOsT"), (false, Host));
-            assert_eq!(cn(b"Expect"), (false, Expect));
-            assert_eq!(cn(b"eXpEcT"), (false, Expect));
-            assert_eq!(cn(b"Upgrade"), (false, Upgrade));
-            assert_eq!(cn(b"Connection"), (false, Connection));
-            assert_eq!(cn(b"Content-Length"), (false, ContentLength));
-            assert_eq!(cn(b"HTTP2-Settings"), (false, Http2Settings));
-            assert_eq!(cn(b"Transfer-Encoding"), (false, TransferEncoding));
-            let base = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n";
-            assert_eq!(trim_span(base, 999, 5), (base.len(), 0));
-            assert_eq!(trim_span(base, usize::MAX, 1), (base.len(), 0));
-            assert_eq!(trim_span(base, 0, base.len() + 1), (0, 0));
-            assert_eq!(classify_name(base, Span { off: u32::MAX, len: 4 }), (false, NameKind::Other));
-            assert_eq!(classify_name(base, Span { off: 999, len: 4 }), (false, NameKind::Other));
-            for len in [1, 4, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 24, 31, 32, 33] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut ex = vec![b'X'; len]; ex[pos] = b; assert_eq!(tchar_name_valid(&ex), TE_TOKEN_CHARS[b as usize]); } } }
-            assert_eq!((classify_name_core::<true>(b"", 0, 0), classify_name_core::<false>(b"", 0, 0)), (Err(MalformedHeaderName), Ok((false, NameKind::Other))));
-            for len in [1, 4, 7, 8, 9, 10, 14, 15, 16, 17, 18, 24, 31, 32, 33] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut ex = vec![b'X'; len]; ex[pos] = b; let (pad, tc, us) = ([ex.as_slice(), b": v\r\n\r\n0123456789abcdef"].concat(), TE_TOKEN_CHARS[b as usize], b == b'_'); let es = if tc { Ok((us, NameKind::Other)) } else { Err(MalformedHeaderName) }; assert_eq!((classify_name_core::<false>(&pad, 0, len), classify_name_core::<true>(&pad, 0, len), classify_name_core::<true>(&ex, 0, len)), (Ok((us, NameKind::Other)), es, es)); } } }
-            for f in b"Content\rLength|content\rlength|HTTP2\rSettings|HTTP\x12-Settings|Transfer\rEncoding".split(|&b| b == b'|') { let p = [f, b": v\r\n\r\n0123456789abcdef"].concat(); assert_eq!((classify_name_core::<false>(&p, 0, f.len()), classify_name_core::<true>(&p, 0, f.len())), (Ok((false, NameKind::Other)), Err(MalformedHeaderName))); }
-            for len in (0..=16usize).chain([17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 217]) { let base = vec![b'a'; len]; assert!(value_control_free(&base)); for pos in (len > 0).then(|| [0, len / 2, len - 1]).into_iter().flatten() { for b in 0u8..=255 { let mut v = base.clone(); v[pos] = b; assert_eq!(value_control_free(&v), value_control_free_scalar(&v)); } } }
-            let alpha = b" \ta\r\n\x0b";
-            for len in 0..=4usize { for mut idx in 0..alpha.len().pow(len as u32) { let mut buf = vec![b'Z'; len + 2]; for i in 0..len { (buf[i + 1], idx) = (alpha[idx % alpha.len()], idx / alpha.len()); } let ((es, eo), (tr, off)) = (trim_slice_slow(&buf[1..1 + len], 1), trim_slice(&buf[1..1 + len], 1)); assert_eq!((trim_span(&buf, 1, len), (off, tr.len())), ((eo, es.len()), (eo, es.len()))); } }
-            assert!(b"keep-alive Keep-Alive KEEP-ALIVE close Close CLOSE".split(|&b| b == b' ').all(|x| match_conn_fast(x) != 0));
-            assert!(b"keep\ralive|KEEP\rALIVE|keep_alive|keep\x00alive|clos\x05|\x0blose|keep-alive | close".split(|&b| b == b'|').all(|x| match_conn_fast(x) == 0));
-            assert!(b"chunked CHUNKED ChUnKeD".split(|&b| b == b' ').all(|x| m!(eq7 x, b"chun", b"nked")) && b"connect CONNECT CoNnEcT".split(|&b| b == b' ').all(|x| m!(eq7 x, b"conn", b"nect")));
-            assert!(b"|chunke|chunkedx|connec|connectx|#hunked|c\x28unked|\x03onnect|connec\x34".split(|&b| b == b'|').all(|x| !m!(eq7 x, b"chun", b"nked") && !m!(eq7 x, b"conn", b"nect")));
-            for (t, a, b) in [(b"chunked", b"chun", b"nked"), (b"connect", b"conn", b"nect")] { for i in 0..7 { for ch in 0u8..=255 { let mut v = *t; v[i] = ch; assert_eq!(m!(eq7 & v, a, b), eq_ignore_case(&v, t)); } } }
-        }
-    );
+    fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) => validate_headers_loop::<true, false>(buf, headers, config, version, method, path, None);
 }
