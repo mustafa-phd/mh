@@ -18,6 +18,13 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+#[doc(hidden)]
+pub mod binary_http;
+#[doc(hidden)]
+pub mod huffman;
+
 macro_rules! pub_structs {
     ($($(#[$a:meta])* struct $n:ident { $($f:ident: $t:ty),* } impl { $($m:item)* })*) => {
         $($(#[$a])* #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $n { $(pub $f: $t,)* } impl $n { $($m)* })*
@@ -38,7 +45,8 @@ pub_structs! {
     /// One parsed header as name/value spans.
     #[repr(C)] #[derive(Default)] struct Header { name: Span, value: Span } impl {}
     /// Framing metadata returned by secure head validators.
-    struct SecureMetadata { content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+    #[non_exhaustive] struct SecureMetadata { content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+        #[doc(hidden)] #[inline] pub const fn _new(content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals) -> Self { Self { content_length, is_chunked, host, upgrade, h2c_upgrade, connection } }
         /// Returns `true` when the request connection should persist for HTTP minor `version`.
         pub const fn should_keep_alive_request(&self, version: u8) -> bool { self.connection.persists(version) }
         /// Returns `true` when the response connection should persist for HTTP minor `version` and `status`.
@@ -47,14 +55,16 @@ pub_structs! {
         pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
     }
     /// `Complete` payload of `parse_request_secure`.
-    struct SecureOutcome { consumed: usize, method: Span, path: Span, version: u8, header_count: usize, content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+    #[non_exhaustive] struct SecureOutcome { consumed: usize, method: Span, path: Span, version: u8, header_count: usize, content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+        #[doc(hidden)] #[inline] pub const fn _from_meta(consumed: usize, method: Span, path: Span, version: u8, header_count: usize, m: SecureMetadata) -> Self { Self { consumed, method, path, version, header_count, content_length: m.content_length, is_chunked: m.is_chunked, host: m.host, upgrade: m.upgrade, h2c_upgrade: m.h2c_upgrade, connection: m.connection } }
         /// Returns `true` when the request connection should persist.
         pub const fn should_keep_alive(&self) -> bool { self.connection.persists(self.version) }
         /// Returns `true` when both `Upgrade` and `Connection: upgrade` are present.
         pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
     }
     /// `Complete` payload of `parse_response_secure`.
-    struct SecureResponseOutcome { consumed: usize, version: u8, code: u16, reason: Span, header_count: usize, content_length: Option<u64>, is_chunked: bool, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+    #[non_exhaustive] struct SecureResponseOutcome { consumed: usize, version: u8, code: u16, reason: Span, header_count: usize, content_length: Option<u64>, is_chunked: bool, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals } impl {
+        #[doc(hidden)] #[inline] pub const fn _from_meta(consumed: usize, version: u8, code: u16, reason: Span, header_count: usize, m: SecureMetadata) -> Self { Self { consumed, version, code, reason, header_count, content_length: m.content_length, is_chunked: m.is_chunked, upgrade: m.upgrade, h2c_upgrade: m.h2c_upgrade, connection: m.connection } }
         /// Returns `true` when `Connection` and HTTP version allow persistence for a bodyless response (e.g. `HEAD`).
         pub const fn should_keep_alive_without_body(&self) -> bool { self.connection.persists(self.version) }
         /// Returns `true` when the response connection should persist given its framing and status code.
@@ -72,8 +82,6 @@ pub_enums! {
     /// Syntax-parse failure, mirroring `marbhttp-header::Error`.
     #[non_exhaustive]
     enum ParseError {
-        /// Input buffer does not yet contain a complete HTTP head.
-        Incomplete,
         /// Input violates HTTP/1.x syntax or contains invalid spans.
         Invalid
     }
@@ -188,7 +196,7 @@ macro_rules! m {
 }
 
 m!(items
-    impl core::fmt::Display for ParseError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { Self::Incomplete => "incomplete HTTP message", Self::Invalid => "invalid HTTP syntax" }) } }
+    impl core::fmt::Display for ParseError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { Self::Invalid => "invalid HTTP syntax" }) } }
     impl core::error::Error for ParseError {}
     /// 1-byte bitfield of `Connection` header tokens observed during validation.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ConnectionSignals(u8);

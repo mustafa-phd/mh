@@ -48,10 +48,10 @@ def_items! {
     }
     fn fused_eq_pre(buf: &[u8], cfg: &SecureConfig, is_req: bool) -> Result<SecureMetadata, SE> {
         let (f, e) = if is_req {
-            let f = sec_c(buf, cfg).map(|s| match s { SecureStatus::Complete(o) => SecureMetadata { content_length: o.content_length, is_chunked: o.is_chunked, host: o.host, upgrade: o.upgrade, h2c_upgrade: o.h2c_upgrade, connection: o.connection }, SecureStatus::Partial => panic!("partial") });
+            let f = sec_c(buf, cfg).map(|s| match s { SecureStatus::Complete(o) => SecureMetadata::_new(o.content_length, o.is_chunked, o.host, o.upgrade, o.h2c_upgrade, o.connection), SecureStatus::Partial => panic!("partial") });
             let mut n = SRequest::default(); span::parse_request(buf, &mut n).unwrap(); (f, sv_req(buf, n.headers_slice(), cfg, Some(n.path), n.version, Some(n.method)))
         } else {
-            let f = sresp_c(buf, cfg).map(|s| match s { SecureResponseStatus::Complete(o) => SecureMetadata { content_length: o.content_length, is_chunked: o.is_chunked, host: None, upgrade: o.upgrade, h2c_upgrade: o.h2c_upgrade, connection: o.connection }, SecureResponseStatus::Partial => panic!("partial") });
+            let f = sresp_c(buf, cfg).map(|s| match s { SecureResponseStatus::Complete(o) => SecureMetadata::_new(o.content_length, o.is_chunked, None, o.upgrade, o.h2c_upgrade, o.connection), SecureResponseStatus::Partial => panic!("partial") });
             let mut n = SResponse::default(); span::parse_response(buf, &mut n).unwrap(); (f, sv_resp(buf, n.headers_slice(), cfg, n.version, Some(n.code)))
         };
         assert_eq!(f, e); e
@@ -330,8 +330,8 @@ def_items! {
         for b in "GET / HTTP/1.1\nHost: a.com\r\n\r\n|GET / HTTP/1.0\n\r\n|GET / HTTP/1.1\r\nHost: a.com\nX: 1\r\n\r\n|GET / HTTP/1.1\r\nHost: a.com\r\n\n|GET / HTTP/1.0\r\n\n".split('|') { assert_eq!(fused_eq_pre(b.as_bytes(), &cfg, true), Err(SE::BareLineEnding)); assert!(fused_eq_pre(b.as_bytes(), &lcrlf, true).is_ok()); }
         for b in "HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n|HTTP/1.1 204 No Content\r\n\n".split('|') {
             let (bb, mut o) = (b.as_bytes(), SResponse::default()); span::parse_response(bb, &mut o).unwrap();
-            assert_eq!(span::validate_preparsed_response_headers(bb, &o.headers, o.count, &cfg, o.version, Some(o.code)), Err(SE::BareLineEnding));
-            assert!(span::validate_preparsed_response_headers(bb, &o.headers, o.count, &lcrlf, o.version, Some(o.code)).is_ok() && fused_eq_pre(bb, &cfg, false) == Err(SE::BareLineEnding) && fused_eq_pre(bb, &lcrlf, false).is_ok());
+            assert_eq!(span::validate_preparsed_response_headers(bb, o.headers_slice(), &cfg, o.version, Some(o.code)), Err(SE::BareLineEnding));
+            assert!(span::validate_preparsed_response_headers(bb, o.headers_slice(), &lcrlf, o.version, Some(o.code)).is_ok() && fused_eq_pre(bb, &cfg, false) == Err(SE::BareLineEnding) && fused_eq_pre(bb, &lcrlf, false).is_ok());
         }
         let (rb, mut r) = (b"GET /test HTTP/1.1\r\nHost: a.example\r\nX-Dup: first\r\nContent-Type: text/plain\r\nx-dup: second\r\n\r\n", SRequest::default());
         span::parse_request(rb, &mut r).unwrap();
@@ -416,7 +416,7 @@ def_items! {
         let (cfg, sc, mut rh, mut ph, mut shs, mut cur) = (SecureConfig::default(), SpanConfig::new().with_allow_spaces_after_header_name_in_responses(true), RequestHead::default(), ResponseHead::default(), [SHeader::default(); 32], ParseCursor::default());
         assert_eq!((span::parse_request_with_headers(&rqb, &mut rh, &mut shs), rh.method_slice(&rqb), rh.path_slice(&rqb)), (Ok(rqb.len()), b"GET".as_slice(), b"/p".as_slice()));
         assert_eq!((span::parse_response_with_headers(&rsb, &mut ph, &mut shs), ph.reason_slice(&rsb)), (Ok(rsb.len()), b"OK".as_slice()));
-        assert!(span::validate_response_headers(&rsb, &shs, ph.count, &cfg, ph.version, Some(ph.code)).is_ok());
+        assert!(span::validate_response_headers(&rsb, &shs[..ph.count], &cfg, ph.version, Some(ph.code)).is_ok());
         assert!(matches!(span::parse_request_secure_with_headers(&rqb, &mut rh, &mut shs, &cfg), Ok(SecureStatus::Complete(o)) if o.content_length == Some(4)));
         assert!(matches!(span::parse_response_secure_with_headers(&rsb, &mut ph, &mut shs, &cfg), Ok(SecureResponseStatus::Complete(o)) if o.content_length == Some(4)));
         assert_eq!(span::parse_headers_with_config(hdb, &mut shs, &sc), Ok((hdb.len(), 2)));

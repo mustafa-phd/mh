@@ -3,6 +3,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use marbhttp_header_secure::binary_http::BodyTracker;
 use marbhttp_header_secure::SecureConfig;
 
 use crate::error::H3Error;
@@ -14,6 +15,7 @@ use crate::validate::{validate_h3_request, validate_h3_trailers, H3RequestHead};
 macro_rules! define_h3_config {
     ($($field:ident: $ty:ty = $default:expr, $setter:ident, $doc:literal;)*) => {
         /// Security-hardened configuration for an [`H3Connection`].
+        #[non_exhaustive]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct H3Config { $(#[doc = $doc] pub $field: $ty,)* }
         impl H3Config {
@@ -30,7 +32,7 @@ define_h3_config! {
     qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity, "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`).";
     qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking).";
     max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size, "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`).";
-    max_concurrent_streams: usize = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
+    max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
     max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`).";
     zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
     header_security: SecureConfig = SecureConfig::new(), with_header_security, "`marbhttp-header-secure` validation policy.";
@@ -63,41 +65,6 @@ doc_enum! {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BodyTracker {
-    expected: Option<u64>,
-    received: u64,
-    max_body: u64,
-}
-
-impl BodyTracker {
-    #[inline(always)]
-    const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, H3Error> {
-        match expected {
-            Some(cl) if cl > max_body => Err(H3Error::BodyTooLarge),
-            _ => Ok(Self { expected, received: 0, max_body }),
-        }
-    }
-    #[inline(always)]
-    fn push(&mut self, len: usize) -> Result<(), H3Error> {
-        let n = len as u64;
-        if let Some(cl) = self.expected {
-            bail_if!(n > cl - self.received, H3Error::ContentLengthMismatch);
-        } else {
-            bail_if!(n > self.max_body - self.received, H3Error::BodyTooLarge);
-        }
-        self.received += n;
-        Ok(())
-    }
-    #[inline(always)]
-    const fn finish(&self) -> Result<(), H3Error> {
-        match self.expected {
-            Some(cl) if self.received != cl => Err(H3Error::ContentLengthMismatch),
-            _ => Ok(()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
 struct RequestStreamState {
     body: BodyTracker,
     trailers_received: bool,
@@ -125,13 +92,12 @@ pub struct H3Connection {
 impl_default! { H3Connection => Self::new(H3Config::new()); }
 
 impl H3Connection {
-    /// Creates a new [`H3Connection`] starting at [`EncryptionLevel::Initial`].
-    pub fn new(config: H3Config) -> Self {
+    fn with_lifecycle(config: H3Config, lifecycle: QuicLifecycle) -> Self {
         Self {
             qpack: QpackDecoder::new(config.qpack_max_table_capacity, config.qpack_blocked_streams),
             scratch: QpackScratch::new(),
             decoder_stream_out: Vec::new(),
-            lifecycle: QuicLifecycle::new(config.zero_rtt_policy),
+            lifecycle,
             config,
             control_stream_id: None,
             qpack_encoder_stream_id: None,
@@ -144,24 +110,17 @@ impl H3Connection {
         }
     }
 
+    /// Creates a new [`H3Connection`] starting at [`EncryptionLevel::Initial`].
+    pub fn new(config: H3Config) -> Self {
+        let lc = QuicLifecycle::new(config.zero_rtt_policy);
+        Self::with_lifecycle(config, lc)
+    }
+
     /// Creates a new [`H3Connection`] whose QUIC handshake is already confirmed at `1-RTT`.
     #[inline]
     pub fn new_established(config: H3Config) -> Self {
-        Self {
-            qpack: QpackDecoder::new(config.qpack_max_table_capacity, config.qpack_blocked_streams),
-            scratch: QpackScratch::new(),
-            decoder_stream_out: Vec::new(),
-            lifecycle: QuicLifecycle::established(config.zero_rtt_policy),
-            config,
-            control_stream_id: None,
-            qpack_encoder_stream_id: None,
-            qpack_decoder_stream_id: None,
-            remote_settings_received: false,
-            peer_settings: PeerSettings::default(),
-            last_goaway_id: None,
-            fast_stream: None,
-            streams: BTreeMap::new(),
-        }
+        let lc = QuicLifecycle::established(config.zero_rtt_policy);
+        Self::with_lifecycle(config, lc)
     }
 
     pub_getters! {
@@ -335,7 +294,7 @@ impl H3Connection {
             }
             true
         } else {
-            bail_if!(self.active_stream_count() >= self.config.max_concurrent_streams, H3Error::MaxConcurrentStreamsExceeded);
+            bail_if!(self.active_stream_count() >= self.config.max_concurrent_streams as usize, H3Error::MaxConcurrentStreamsExceeded);
             false
         };
         let ric = match self.qpack.decode_field_section(encoded_field_section, &mut self.scratch, self.config.max_field_section_size) {
@@ -358,7 +317,7 @@ impl H3Connection {
             if let Some(entry) = self.get_stream_mut(stream_id) {
                 if let Err(e) = entry.body.finish() {
                     self.remove_stream(stream_id);
-                    return Err(e);
+                    return Err(e.into());
                 }
                 if fin {
                     self.remove_stream(stream_id);
@@ -388,7 +347,7 @@ impl H3Connection {
         }
         if let Err(e) = entry.body.push(data.len()) {
             self.remove_stream(stream_id);
-            return Err(e);
+            return Err(e.into());
         }
         if fin {
             let res = entry.body.finish();

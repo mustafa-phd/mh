@@ -543,3 +543,26 @@ fn rfc_9114_validation_and_error_code_matrix() {
     assert_eq!(validate_h3_trailers(&scratch(false, &[(b"content-length", b"0")]), &cfg), Err(H3Error::ForbiddenHeader));
     assert!(validate_h3_trailers(&scratch(false, &[(b"x-digest", b"sha256=abc")]), &cfg).is_ok());
 }
+
+#[test]
+fn contract_alignment_errors_display_source_config_and_scratch_iter() {
+    use core::error::Error as _;
+    let sec_err = H3Error::HeaderSecurity(SecureError::TooLarge);
+    assert!(sec_err.source().is_some());
+    assert!(H3Error::FrameError.source().is_none());
+    assert_eq!(format!("{sec_err}"), format!("HTTP/3 header security error: {}", SecureError::TooLarge));
+    let body_msg = format!("{}", H3Error::BodyTooLarge);
+    assert!(!body_msg.contains("max_body") && body_msg.contains("maximum size"));
+    assert_eq!(format!("{}", H3ErrorCode::NoError), "H3_NO_ERROR");
+    assert_eq!(format!("{}", H3ErrorCode::Unknown(0xdead)), "UNKNOWN(0xdead)");
+    assert_eq!(format!("{}", QuicTransportErrorCode::NoError), "NO_ERROR");
+    assert_eq!(format!("{}", QuicTransportErrorCode::CryptoError(0x28)), "CRYPTO_ERROR(0x28)");
+    assert_eq!(format!("{}", QuicTransportErrorCode::Unknown(0x99)), "UNKNOWN(0x99)");
+    let _: u32 = H3Config::new().max_concurrent_streams;
+    let sc = scratch(false, &[(b":method", b"GET"), (b":path", b"/hello"), (b"x-k", b"v")]);
+    assert_eq!(sc.get(0), Some((b":method".as_slice(), b"GET".as_slice())));
+    assert_eq!(sc.get(2), Some((b"x-k".as_slice(), b"v".as_slice())));
+    assert_eq!(sc.get(3), None);
+    let pairs: Vec<_> = sc.iter().collect();
+    assert_eq!(pairs, vec![(b":method".as_slice(), b"GET".as_slice()), (b":path", b"/hello"), (b"x-k", b"v")]);
+}

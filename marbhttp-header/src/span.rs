@@ -672,7 +672,7 @@ def_items! {
         }
     }
     macro_rules! def_secure_complete {
-        ($fn:ident, $H:ty, $St:ident, $Out:ident, $pre:expr, $lead:expr, $eol:expr, $val_f:expr, $val_p:expr, ($($hf:ident),*), ($($mf:ident),*)) => {
+        ($fn:ident, $H:ty, $St:ident, $Out:ident, $pre:expr, $lead:expr, $eol:expr, $val_f:expr, $val_p:expr, ($($hf:ident),*)) => {
             #[inline(always)] fn $fn(b: &[u8], h: &$H, hs: &[Header], n: usize, cfg: &SecureConfig, mh: usize, fr: Option<&FramingState>) -> Result<$St, SecureError> {
                 ensure!($pre(n, h, cfg, mh), SecureError::TooLarge);
                 if cfg.strict_crlf { check_strict_crlf(b, hs, n, $lead(b, h, n), $eol(h), fr)?; }
@@ -680,12 +680,12 @@ def_items! {
                     Some(f) => $val_f(b, h, cfg, f)?,
                     None => { let c2 = cfg.with_strict_crlf(false); $val_p(b, h, hs, &c2)? }
                 };
-                Ok($St::Complete($Out { consumed: n, header_count: h.count, $($hf: h.$hf,)* $($mf: m.$mf,)* }))
+                Ok($St::Complete($Out::_from_meta(n, $(h.$hf,)* h.count, m)))
             }
         };
     }
-    def_secure_complete! { secure_complete, RequestHead, SecureStatus, SecureOutcome, |n, _h: &RequestHead, _c: &SecureConfig, mh| n <= mh, |_b: &[u8], h: &RequestHead, _n| h.method.off as usize, |h: &RequestHead| h.method.off as usize + h.method.len as usize + 1 + h.path.len as usize + 9, |b, h: &RequestHead, c: &SecureConfig, f: &FramingState| { marbhttp_header_secure::validate_method(b, h.method, c)?; ensure!(h.count <= c.max_headers, SecureError::TooLarge); f.finish(b, Some(h.method), Some(h.path), h.version, None) }, |b, h: &RequestHead, hs, c| marbhttp_header_secure::validate_preparsed_request_headers(b, hs, c, Some(h.path), h.version, Some(h.method)), (method, path, version), (content_length, is_chunked, host, upgrade, h2c_upgrade, connection) }
-    def_secure_complete! { secure_complete_response, ResponseHead, SecureResponseStatus, SecureResponseOutcome, |n, h: &ResponseHead, c: &SecureConfig, mh| n <= mh && h.count <= c.max_headers, |b: &[u8], _h: &ResponseHead, n| if matches!(b[0], b'\r' | b'\n') { n } else { 0 }, |h: &ResponseHead| h.reason.off as usize + h.reason.len as usize, |b, h: &ResponseHead, _c: &SecureConfig, f: &FramingState| f.finish(b, None, None, h.version, Some(h.code)), |b, h: &ResponseHead, hs, c| marbhttp_header_secure::validate_preparsed_response_headers(b, hs, c, h.version, Some(h.code)), (version, code, reason), (content_length, is_chunked, upgrade, h2c_upgrade, connection) }
+    def_secure_complete! { secure_complete, RequestHead, SecureStatus, SecureOutcome, |n, _h: &RequestHead, _c: &SecureConfig, mh| n <= mh, |_b: &[u8], h: &RequestHead, _n| h.method.off as usize, |h: &RequestHead| h.method.off as usize + h.method.len as usize + 1 + h.path.len as usize + 9, |b, h: &RequestHead, c: &SecureConfig, f: &FramingState| { marbhttp_header_secure::validate_method(b, h.method, c)?; ensure!(h.count <= c.max_headers, SecureError::TooLarge); f.finish(b, Some(h.method), Some(h.path), h.version, None) }, |b, h: &RequestHead, hs, c| marbhttp_header_secure::validate_preparsed_request_headers(b, hs, c, Some(h.path), h.version, Some(h.method)), (method, path, version) }
+    def_secure_complete! { secure_complete_response, ResponseHead, SecureResponseStatus, SecureResponseOutcome, |n, h: &ResponseHead, c: &SecureConfig, mh| n <= mh && h.count <= c.max_headers, |b: &[u8], _h: &ResponseHead, n| if matches!(b[0], b'\r' | b'\n') { n } else { 0 }, |h: &ResponseHead| h.reason.off as usize + h.reason.len as usize, |b, h: &ResponseHead, _c: &SecureConfig, f: &FramingState| f.finish(b, None, None, h.version, Some(h.code)), |b, h: &ResponseHead, hs, c| marbhttp_header_secure::validate_preparsed_response_headers(b, hs, c, h.version, Some(h.code)), (version, code, reason) }
     macro_rules! define_msg_pipeline {
         ($H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $scr:ident, $cfgin:ident, $fnew:path, $comp:ident,
          $parse:ident, $wh:ident, $wu:ident, $intf:ident, $res:ident, $rwh:ident, $cf:ident, $cfwh:ident, $cfwu:ident, $cr:ident, $crwh:ident,
@@ -759,7 +759,7 @@ def_items! {
     define_msg_pipeline! { RequestHead, RequestN, SecureStatus, reset_request_head, reset_request, dispatch_parse, crate::simd::dispatch_parse_fused, scalar_parse_request_resume, parse_req_cfg_inner, FramingState::new, secure_complete, parse_request, parse_request_with_headers, parse_request_with_uninit_headers, parse_request_internal_fused, parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config, parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config, secure_req_raw, parse_request_secure, parse_request_secure_with_headers, parse_request_secure_with_uninit_headers, parse_request_secure_default, parse_request_secure_resume, parse_request_secure_resume_with_headers, parse_request_secure_default_resume }
     define_msg_pipeline! { ResponseHead, ResponseN, SecureResponseStatus, reset_response_head, reset_response, dispatch_parse_response, crate::simd::dispatch_parse_response_fused, scalar_parse_response_resume, parse_resp_cfg_inner, FramingState::new_response, secure_complete_response, parse_response, parse_response_with_headers, parse_response_with_uninit_headers, parse_response_internal_fused, parse_response_resume, parse_response_resume_with_headers, parse_response_with_config, parse_response_with_headers_config, parse_response_with_uninit_headers_config, parse_response_resume_with_config, parse_response_resume_with_headers_config, secure_resp_raw, parse_response_secure, parse_response_secure_with_headers, parse_response_secure_with_uninit_headers, parse_response_secure_default, parse_response_secure_resume, parse_response_secure_resume_with_headers, parse_response_secure_default_resume, try_lenient_resp }
     macro_rules! def_val_resp { ($($n:ident => $t:path),* $(,)?) => { $(/// Validates parsed response headers against `SecureConfig` framing rules.
-    pub fn $n(b: &[u8], h: &[Header], c: usize, g: &SecureConfig, v: u8, s: Option<u16>) -> Result<SecureMetadata, SecureError> { $t(b, h.get(..c).ok_or(SecureError::Parse(ParseError::Invalid))?, g, v, s) })* }; }
+    pub fn $n(b: &[u8], h: &[Header], g: &SecureConfig, v: u8, s: Option<u16>) -> Result<SecureMetadata, SecureError> { $t(b, h, g, v, s) })* }; }
     def_val_resp! { validate_response_headers => marbhttp_header_secure::validate_response_headers, validate_preparsed_response_headers => marbhttp_header_secure::validate_preparsed_response_headers }
 }
 

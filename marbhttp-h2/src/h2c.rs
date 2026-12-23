@@ -3,13 +3,14 @@
 
 use alloc::vec::Vec;
 use marbhttp_header::span::RequestN;
+use marbhttp_header_secure::binary_http::{http1_target_to_path, path_valid};
 use marbhttp_header_secure::{validate_request_headers_strict, SecureError, Span, TE_TOKEN_CHARS};
 
 use crate::conn::H2Config;
 use crate::error::H2Error;
 use crate::frame::{SettingsIter, CLIENT_PREFACE};
 use crate::hpack::{HeaderBlockScratch, HPACK_ENTRY_OVERHEAD};
-use crate::validate::{path_valid, H2RequestHead};
+use crate::validate::{map_err, H2RequestHead};
 
 /// Standard HTTP/1.1 `101 Switching Protocols` response for accepted `h2c` upgrades (RFC 7540 §3.2).
 pub const H2C_UPGRADE_RESPONSE: &[u8; 71] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
@@ -32,11 +33,10 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
         return CleartextProtocol::Incomplete;
     }
     if buf[0] == b'P' {
-        if buf.len() >= CLIENT_PREFACE.len() {
-            if &buf[..CLIENT_PREFACE.len()] == CLIENT_PREFACE {
-                return CleartextProtocol::H2cPriorKnowledge;
-            }
-        } else if CLIENT_PREFACE.starts_with(buf) {
+        if buf.len() >= CLIENT_PREFACE.len() && &buf[..CLIENT_PREFACE.len()] == CLIENT_PREFACE {
+            return CleartextProtocol::H2cPriorKnowledge;
+        }
+        if buf.len() < CLIENT_PREFACE.len() && CLIENT_PREFACE.starts_with(buf) {
             return CleartextProtocol::Incomplete;
         }
         if buf.starts_with(b"PRI ") {
@@ -46,7 +46,8 @@ pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
     for (idx, &b) in buf.iter().enumerate() {
         if b == b' ' {
             return if idx == 0 { CleartextProtocol::Invalid } else { CleartextProtocol::Http1 };
-        } else if !TE_TOKEN_CHARS[b as usize] {
+        }
+        if !TE_TOKEN_CHARS[b as usize] {
             return CleartextProtocol::Invalid;
         }
     }
@@ -72,21 +73,18 @@ fn decode_base64url_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, H2
     for &[c0, c1, c2, c3] in chunks {
         let (a, b, c, d) = (B64URL_DEC[c0 as usize], B64URL_DEC[c1 as usize], B64URL_DEC[c2 as usize], B64URL_DEC[c3 as usize]);
         ensure!((a | b | c | d) != 0xFF, H2Error::InvalidH2cUpgrade);
-        (dst[w], dst[w + 1], dst[w + 2]) = ((a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d);
-        w += 3;
+        (dst[w], dst[w + 1], dst[w + 2], w) = ((a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d, w + 3);
     }
     match tail {
         [c0, c1] => {
             let (a, b) = (B64URL_DEC[*c0 as usize], B64URL_DEC[*c1 as usize]);
             ensure!((a | b) != 0xFF && (b & 0x0F) == 0, H2Error::InvalidH2cUpgrade);
-            dst[w] = (a << 2) | (b >> 4);
-            w += 1;
+            (dst[w], w) = ((a << 2) | (b >> 4), w + 1);
         }
         [c0, c1, c2] => {
             let (a, b, c) = (B64URL_DEC[*c0 as usize], B64URL_DEC[*c1 as usize], B64URL_DEC[*c2 as usize]);
             ensure!((a | b | c) != 0xFF && (c & 0x03) == 0, H2Error::InvalidH2cUpgrade);
-            (dst[w], dst[w + 1]) = ((a << 2) | (b >> 4), (b << 4) | (c >> 2));
-            w += 2;
+            (dst[w], dst[w + 1], w) = ((a << 2) | (b >> 4), (b << 4) | (c >> 2), w + 2);
         }
         _ => {}
     }
@@ -125,20 +123,6 @@ fn trim_ows(s: &[u8]) -> &[u8] {
     let start = s.iter().position(|b| !is_ows(b)).unwrap_or(s.len());
     let end = s[start..].iter().rposition(|b| !is_ows(b)).map_or(start, |i| start + i + 1);
     &s[start..end]
-}
-
-#[inline]
-fn http1_target_to_h2_path(target: &[u8]) -> (&[u8], &[u8]) {
-    if target.len() >= 7 && target[..7].eq_ignore_ascii_case(b"http://") {
-        let rest = &target[7..];
-        match rest.iter().position(|&b| b == b'/' || b == b'?') {
-            Some(p) if rest[p] == b'/' => (b"", &rest[p..]),
-            Some(q) => (b"/", &rest[q..]),
-            None => (b"/", b""),
-        }
-    } else {
-        (b"", target)
-    }
 }
 
 #[inline]
@@ -206,9 +190,9 @@ pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
     let method_span = push_checked(scratch, b":method", b"", method, &mut list_size, max_list)?;
     let scheme_span = push_checked(scratch, b":scheme", b"", b"http", &mut list_size, max_list)?;
     let authority_span = push_checked(scratch, b":authority", b"", host_span.as_slice(raw), &mut list_size, max_list)?;
-    let (path_pre, path_tail) = http1_target_to_h2_path(req.path_slice(raw));
+    let (path_pre, path_tail) = http1_target_to_path(req.path_slice(raw));
     let path_span = push_checked(scratch, b":path", path_pre, path_tail, &mut list_size, max_list)?;
-    path_valid(path_span.as_slice(scratch.buffer()), method, &config.header_security)?;
+    path_valid(path_span.as_slice(scratch.buffer()), method, &config.header_security).map_err(map_err)?;
 
     let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings) = (false, false, false, None);
     let (mut stack_name, mut heap_name) = ([0u8; 256], Vec::new());
