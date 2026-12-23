@@ -833,4 +833,156 @@ th!(items
         idx.clear();
         assert_eq!(idx.get(h), [0, 0]);
     }
+
+    #[test] fn wave_12b0_regressions_static_mask_101_host_and_huffman() {
+        use binary_http::{validate_request, validate_response, validate_trailers, BinaryHttpError as BHE};
+        use marbhttp_header_secure::huffman::{huffman_decode_into_slice, huffman_encode_into, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
+
+        // 1. P1 static_name_mask MUST NEVER skip forbidden/hop-by-hop header checks or pseudo-header placement
+        let mk = |pairs: &[(&[u8], &[u8])]| {
+            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+            for &(n, v) in pairs {
+                let no = buf.len() as u32; buf.extend_from_slice(n);
+                let vo = buf.len() as u32; buf.extend_from_slice(v);
+                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
+            }
+            (buf, hs)
+        };
+        let cfg = SecureConfig::default();
+        let all_static = (u64::MAX, u64::MAX);
+        for &(bad_name, bad_val) in &[
+            (b"transfer-encoding".as_slice(), b"chunked".as_slice()),
+            (b"connection", b"keep-alive"),
+            (b"keep-alive", b"timeout=5"),
+            (b"proxy-connection", b"keep-alive"),
+            (b"upgrade", b"h2c"),
+            (b"te", b"gzip"),
+            (b"te", b"trailers, deflate"),
+            (b"te", b""),
+        ] {
+            let (rb, rh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (bad_name, bad_val)]);
+            assert_eq!(validate_request::<true, true>(&rh, &rb, all_static, &cfg), Err(BHE::ForbiddenHeader));
+            let (sb, sh) = mk(&[(b":status", b"200"), (bad_name, bad_val)]);
+            assert_eq!(validate_response::<true>(&sh, &sb, all_static, &cfg), Err(BHE::ForbiddenHeader));
+            let (tb, th) = mk(&[(bad_name, bad_val)]);
+            assert_eq!(validate_trailers::<true>(&th, &tb, all_static, &cfg), Err(BHE::ForbiddenHeader));
+        }
+        // `te: trailers` remains allowed even with static_name_mask set
+        let (okb, okh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"te", b"trailers")]);
+        assert!(validate_request::<true, true>(&okh, &okb, all_static, &cfg).is_ok());
+        // Pseudo-header after regular header rejected even when static_name_mask bit is set
+        let (pb, ph) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"1"), (b":authority", b"example.com")]);
+        assert_eq!(validate_request::<true, true>(&ph, &pb, all_static, &cfg), Err(BHE::InvalidPseudoHeader));
+        // Empty regular header name rejected even when static_name_mask bit is set
+        let (eb, eh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"", b"v")]);
+        assert_eq!(validate_request::<true, true>(&eh, &eb, all_static, &cfg), Err(BHE::InvalidHeaderName));
+
+        // 2. SecureResponseOutcome::should_keep_alive returns false for 101 Switching Protocols
+        let r101_11 = b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let m101_11 = validate_response_headers(r101_11, &[hdr(34, 10, 46, 7), hdr(55, 7, 64, 9)], &cfg, 1, Some(101)).unwrap();
+        let o101_11 = SecureResponseOutcome::_from_meta(r101_11.len(), 1, 101, sp(13, 19), 2, m101_11);
+        assert!(!o101_11.should_keep_alive() && !o101_11.should_keep_alive_for_method(RequestMethod::Other) && o101_11.is_protocol_upgrade());
+        let r101_10 = b"HTTP/1.0 101 Switching Protocols\r\nConnection: keep-alive, upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let m101_10 = validate_response_headers(r101_10, &[hdr(34, 10, 46, 19), hdr(67, 7, 76, 9)], &cfg, 0, Some(101)).unwrap();
+        let o101_10 = SecureResponseOutcome::_from_meta(r101_10.len(), 0, 101, sp(13, 19), 2, m101_10);
+        assert!(!o101_10.should_keep_alive());
+        let r204 = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let m204 = validate_response_headers(r204, &[], &cfg, 1, Some(204)).unwrap();
+        assert!(SecureResponseOutcome::_from_meta(r204.len(), 1, 204, sp(13, 10), 0, m204).should_keep_alive());
+
+        // 3. 16-32B hostname validation edge cases (www.kittyhell.com, boundary consecutive dots, numeric TLD, trailing dot)
+        for &good in &[b"www.kittyhell.com".as_slice(), b"a234567890123456", b"a234567.b234567.c234567.d2345678", b"www.kittyhell.com.", b"sub.domain.example.com:443"] {
+            assert!(host_valid(good));
+        }
+        for sl in 16..=32usize {
+            let base = vec![b'a'; sl];
+            assert!(host_valid(&base));
+            for dot_pos in 1..sl - 1 {
+                let mut one = base.clone();
+                one[dot_pos] = b'.';
+                assert!(host_valid(&one));
+                // Leading digit in non-all-numeric TLD is accepted (falls back to slow path), all-numeric TLD rejected
+                one[dot_pos + 1] = b'0';
+                assert_eq!(host_valid(&one), dot_pos + 2 < sl);
+                one[dot_pos + 1..].fill(b'0');
+                assert!(!host_valid(&one));
+            }
+            for dup_pos in 0..sl - 1 {
+                let mut dup = base.clone();
+                dup[dup_pos] = b'.';
+                dup[dup_pos + 1] = b'.';
+                assert!(!host_valid(&dup));
+            }
+        }
+        // Specific 32B boundary consecutive dots across word/chunk seams: (7,8), (15,16), (23,24)
+        for pos in [7usize, 15, 23] {
+            let mut h = [b'a'; 32];
+            h[pos] = b'.';
+            h[pos + 1] = b'.';
+            assert!(!host_valid(&h));
+        }
+
+        // 4. Huffman 33-96B (and >96B) encode/decode round-trips with u64 encoder + 96B stack decode path
+        let pattern = b"https://www.kittyhell.com/api/v2/headers?cache=no-store&accept=application/json&token=0123456789abcdef";
+        for len in [0usize, 1, 17, 32, 33, 48, 60, 63, 64, 65, 80, 95, 96, 97, pattern.len()] {
+            let src = &pattern[..len];
+            let mut sbuf = [0u8; 256];
+            let mut sink = SliceSink::new(&mut sbuf);
+            huffman_encode_into(src, &mut sink).unwrap();
+            let enc = sink.as_slice();
+            assert_eq!(enc.len(), huffman_encoded_len(src));
+            let mut slice_enc = [0u8; 256];
+            assert_eq!(huffman_encode_into_slice(src, &mut slice_enc[..enc.len()]), Some(enc.len()));
+            assert_eq!(&slice_enc[..enc.len()], enc);
+            if !enc.is_empty() {
+                assert_eq!(huffman_encode_into_slice(src, &mut slice_enc[..enc.len() - 1]), None);
+            }
+            let mut dec_buf = [0u8; 256];
+            let n = huffman_decode_into_slice(enc, &mut dec_buf).unwrap();
+            assert_eq!(&dec_buf[..n], src);
+            // Overflow check on SliceSink
+            if !enc.is_empty() {
+                let mut small = [0u8; 256];
+                let mut small_sink = SliceSink::new(&mut small[..enc.len() - 1]);
+                assert_eq!(huffman_encode_into(src, &mut small_sink), Err(SinkOverflow));
+            }
+            // huffman_encode_shorter
+            let mut shorter_buf = [0u8; 256];
+            let mut shorter_sink = SliceSink::new(&mut shorter_buf);
+            let res = huffman_encode_shorter(src, &mut shorter_sink);
+            if enc.len() < src.len() {
+                assert_eq!(res, Some(enc.len()));
+                assert_eq!(shorter_sink.as_slice(), enc);
+            } else {
+                assert_eq!(res, None);
+                assert!(shorter_sink.is_empty());
+            }
+            #[cfg(feature = "alloc")]
+            {
+                use marbhttp_header_secure::huffman::{huffman_decode, huffman_encode};
+                let mut vec_enc = Vec::new();
+                huffman_encode(src, &mut vec_enc);
+                assert_eq!(vec_enc, enc);
+                let mut vec_dec = Vec::new();
+                huffman_decode(enc, &mut vec_dec, len).unwrap();
+                assert_eq!(vec_dec, src);
+                if len > 0 {
+                    let mut tight = Vec::new();
+                    assert_eq!(huffman_decode(enc, &mut tight, len - 1), Err(HuffmanError::OutputTooLarge));
+                    assert!(tight.is_empty());
+                }
+            }
+        }
+        // 30-bit Huffman symbols (\n, \r, 0x16) stress-test u64 accumulator max shift (31 + 30 = 61 < 64)
+        let heavy_30bit = [b'\n', b'\r', 0x16, b'a', b'\n', b'\r', 0x16, 0x00, 0xff, b'\n', b'\r', 0x16];
+        let mut hbuf = [0u8; 128];
+        let mut hsink = SliceSink::new(&mut hbuf);
+        huffman_encode_into(&heavy_30bit, &mut hsink).unwrap();
+        assert_eq!(hsink.len(), huffman_encoded_len(&heavy_30bit));
+        let mut hdec = [0u8; 64];
+        let hn = huffman_decode_into_slice(hsink.as_slice(), &mut hdec).unwrap();
+        assert_eq!(&hdec[..hn], &heavy_30bit);
+        // Invalid EOS padding rejected by shared BitReader::verify_eos_padding
+        assert_eq!(huffman_decode_into_slice(&[0x00], &mut hdec), Err(HuffmanError::InvalidCode));
+    }
 );

@@ -365,7 +365,9 @@ pub_structs! {
         /// Returns `true` when `Connection` and HTTP version allow persistence for a bodyless response (e.g. `HEAD`).
         pub const fn should_keep_alive_without_body(&self) -> bool { self.connection.persists(self.version) }
         /// Returns `true` when the response connection should persist given its framing and status code.
-        pub const fn should_keep_alive(&self) -> bool { self.should_keep_alive_without_body() && (self.content_length.is_some() || self.is_chunked || no_body_status(self.code)) }
+        ///
+        /// Returns `false` for `101 Switching Protocols` since the connection leaves HTTP/1.x framing.
+        pub const fn should_keep_alive(&self) -> bool { self.code != 101 && self.should_keep_alive_without_body() && (self.content_length.is_some() || self.is_chunked || no_body_status(self.code)) }
         /// Determines HTTP/1.x response body framing from status code and originating [`RequestMethod`].
         #[inline] pub const fn response_framing(&self, method: RequestMethod) -> ResponseFraming {
             response_framing_impl(self.content_length, self.is_chunked, Some(self.code), method)
@@ -588,7 +590,8 @@ m!(items
     fn is_unres(b: u8) -> bool { matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=') }
     #[inline(always)] fn bad_alnum(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-')) }
     #[inline(always)] fn bad_host(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i].wrapping_sub(b'-').saturating_sub(1))) }
-    #[inline(always)] fn dot_mask_16(c: &[u8; 16]) -> u16 { let (d, mut mask) = (m!(m16 i => u8::from(c[i] == b'.')), 0u16); for (i, &x) in d.iter().enumerate() { mask |= (x as u16) << i; } mask }
+    #[inline(always)] fn dot_mask_8(w: u64) -> u16 { ((_swar::word_has_mask(w, b'.') >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16 }
+    #[inline(always)] fn dot_mask_16(c: &[u8; 16]) -> u16 { dot_mask_8(m!(le u64, c, 0)) | (dot_mask_8(m!(le u64, c, 8)) << 8) }
     #[inline(always)] fn bad_val_byte(b: u8) -> u8 { 0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f) }
     #[inline(always)] fn bad_val(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => bad_val_byte(c[i])) }
     #[inline(always)] fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
@@ -675,9 +678,7 @@ m!(items
         let us = n.contains(&b'_');
         (us, if us || nl > 17 { NameKind::Other } else { classify_name_kind(n) })
     }
-    #[inline(always)] fn classify_name_core<const T: bool>(b: &[u8], no: usize, nl: usize) -> Result<(bool, NameKind), SecureError> {
-        if nl == 0 { m!(ok !T, SecureError::MalformedHeaderName); return Ok((false, NameKind::Other)); }
-        if !T { return Ok(classify_name_trusted(b, no, nl)); }
+    #[inline(always)] fn classify_name_untrusted(b: &[u8], no: usize, nl: usize) -> Result<(bool, NameKind), SecureError> {
         let n = &b[no..no + nl];
         let us = if nl <= 16 && no + 16 <= b.len() { m!(mnz bad_alnum(m!(c16 b, no)), nl) && validate_tchar_slow(n)? }
             else if (17..=32).contains(&nl) { m!(nz m!(or16 bad_alnum(m!(c16 n, 0)), bad_alnum(m!(c16 n, nl - 16)))) && validate_tchar_slow(n)? }
@@ -774,9 +775,18 @@ m!(items
             if d != 0 { e - (d.leading_zeros() as usize >> 3) } else { 0 }
         } else if sl <= 32 {
             let (c0, c1) = (m!(c16 s, 0), m!(c16 s, sl - 16));
-            let (d0, d1) = (dot_mask_16(c0), dot_mask_16(c1));
-            if m!(nz m!(or16 bad_host(c0), bad_host(c1))) || ((d0 & (d0 >> 1)) | (d1 & (d1 >> 1)) | (if sl == 32 { (d0 >> 15) & (d1 & 1) } else { 0 })) != 0 { return false; }
-            if d1 != 0 { sl - d1.leading_zeros() as usize } else if d0 != 0 { 16 - d0.leading_zeros() as usize } else { 0 }
+            let (a0, a1) = (_swar::word_has_mask(m!(le u64, c0, 0), b'.'), _swar::word_has_mask(m!(le u64, c0, 8), b'.'));
+            let (b0, b1) = (_swar::word_has_mask(m!(le u64, c1, 0), b'.'), _swar::word_has_mask(m!(le u64, c1, 8), b'.'));
+            let dup = (a0 & (a0 >> 8))
+                | (a1 & (a1 >> 8))
+                | ((a0 >> 56) & a1)
+                | (b0 & (b0 >> 8))
+                | (b1 & (b1 >> 8))
+                | ((b0 >> 56) & b1)
+                | if sl == 32 { (a1 >> 56) & b0 } else { 0 };
+            if m!(nz m!(or16 bad_host(c0), bad_host(c1))) || dup != 0 { return false; }
+            let (d, e) = if b1 != 0 { (b1, sl) } else if b0 != 0 { (b0, sl - 8) } else if a1 != 0 { (a1, 16) } else { (a0, 8) };
+            if d != 0 { e - (d.leading_zeros() as usize >> 3) } else { 0 }
         } else if sl <= 63 {
             let (mut i, mut ph, mut ls) = (0usize, 0u16, 0usize);
             loop {
@@ -1067,7 +1077,7 @@ impl FramingState {
             if name.len == 0 { self.error = self.fail::<()>(buf, SecureError::MalformedHeaderName).err(); return; }
             let Some(nb) = name.get(buf) else { self.error = self.fail::<()>(buf, SecureError::Parse(ParseError::Invalid)).err(); return; };
             let (no, nl) = (name.off as usize, name.len as usize);
-            let (us, k) = classify_name_core::<false>(buf, no, nl).unwrap_or((false, NameKind::Other));
+            let (us, k) = classify_name_trusted(buf, no, nl);
             if k == NameKind::Other && !us { return; }
             let skip = matches!(k, NameKind::Other | NameKind::Http2Settings) || (k == NameKind::Host && (self.flags & FS_RESP) != 0);
             let vb = if skip { Ok(&[][..]) } else { span_bytes(buf, val) };
@@ -1213,7 +1223,7 @@ m!(items
                 else if vb.len() <= 16 && s + 16 <= buf.len() { !m!(mnz bad_val(m!(c16 buf, s)), vb.len()) }
                 else { value_control_free(vb) };
             chk!(ok, idx + 1, SecureError::MalformedHeaderValue);
-            let (us, nk) = match classify_name_core::<true>(buf, no, nl) { Ok(p) => p, Err(e) => fail_eol!(idx + 1, e) };
+            let (us, nk) = match classify_name_untrusted(buf, no, nl) { Ok(p) => p, Err(e) => fail_eol!(idx + 1, e) };
             let vs = Span { off: s as u32, len: vb.len() as u32 };
             if (nk != NameKind::Other || us) && (us || !fr.try_fast_slice(vs, vb, ver, nk)) { if let Err(e) = fr.apply_cold(&buf[no..no + nl], vb, vs, ver, (us, nk)) { fail_eol!(idx + 1, e); } }
         }
