@@ -997,6 +997,19 @@ mod tests {
             for b in [r2("Content-Length: 0\r\n"), pad(b"HTTP/1.1 200 OK\r\nX-Pad: ", 70, b'p', b"\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), pad(b"HTTP/1.1 200 OK\r\nX-Long: ", 80, b'b', b"\nContent-Length: 5\r\n\r\n")] { all_fused_tiers(&b, &cfg, false); }
             for us in [false, true] { let c = SecureConfig::new().with_strict_crlf(true).with_strict_no_underscores(us); for b in [b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n".to_vec(), g("X_Bad: 1\r\n"), pad(b"POST / HTTP/1.1\r\nHost: a.com\r\nX-Pad: ", 48, b'b', b"\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), pad(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Pad: ", 48, b'a', b"\nX-Next: ok\r\n\r\n")] { all_fused_tiers(&b, &c, true); } }
             let (rb, mut r) = (b"GET /test HTTP/1.1\r\nHost: a.example\r\nX-Dup: first\r\nContent-Type: text/plain\r\nx-dup: second\r\n\r\n", Request::default()); parse_request(rb, &mut r).unwrap();
+            let lcrlf = SecureConfig::new().with_strict_crlf(false);
+            for b in "GET / HTTP/1.1\nHost: a.com\r\n\r\n|GET / HTTP/1.0\n\r\n|GET / HTTP/1.1\r\nHost: a.com\nX: 1\r\n\r\n|GET / HTTP/1.1\r\nHost: a.com\r\n\n|GET / HTTP/1.0\r\n\n".split('|') {
+                assert_eq!(fused_eq_pre(b.as_bytes(), &cfg, true), Err(SE::BareLineEnding));
+                assert!(fused_eq_pre(b.as_bytes(), &lcrlf, true).is_ok());
+            }
+            for b in "HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n|HTTP/1.1 204 No Content\r\n\n".split('|') {
+                let (bb, mut o) = (b.as_bytes(), Response::default());
+                parse_response(bb, &mut o).unwrap();
+                assert_eq!(validate_preparsed_response_headers(bb, &o.headers, o.count, &cfg, o.version, Some(o.code)), Err(SE::BareLineEnding));
+                assert!(validate_preparsed_response_headers(bb, &o.headers, o.count, &lcrlf, o.version, Some(o.code)).is_ok());
+                assert_eq!(fused_eq_pre(bb, &cfg, false), Err(SE::BareLineEnding));
+                assert!(fused_eq_pre(bb, &lcrlf, false).is_ok());
+            }
             let mut it = r.headers_iter(rb); assert_eq!((it.len(), it.next(), it.next_back(), r.get_header(rb, b"HOST"), r.get_header(rb, b"X-DUP"), r.get_header(rb, b"Missing")), (4, Some((b"Host".as_slice(), b"a.example".as_slice())), Some((b"x-dup".as_slice(), b"second".as_slice())), Some(b"a.example".as_slice()), Some(b"first".as_slice()), None));
             let mut lbuf = b"GET / HTTP/1.1\r\n".to_vec(); for len in 1..=32usize { lbuf.extend((0..len).map(|i| b'A' + (i % 26) as u8)); lbuf.extend_from_slice(format!(": v{len}\r\n").as_bytes()); } lbuf.extend_from_slice(b"\r\n");
             let mut lr = Request::default(); parse_request(&lbuf, &mut lr).unwrap();

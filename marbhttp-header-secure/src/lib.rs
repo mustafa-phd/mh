@@ -934,7 +934,7 @@ m!(items
         m!(ok ver <= 1, SecureError::Parse(ParseError::Invalid));
         m!(ok hs.len() <= cfg.max_headers, SecureError::TooLarge);
         let mut fr = FramingState::init(resp, cfg);
-        let (blen, mn, mv, crlf) = (buf.len() as u64, cfg.max_name, cfg.max_value, !T && cfg.strict_crlf);
+        let (blen, mn, mv, crlf) = (buf.len() as u64, cfg.max_name, cfg.max_value, cfg.strict_crlf);
         if crlf && !(method.is_none_or(|m| m.off == 0) && hs.first().is_some_and(|h| { let o = h.name.off as usize; o >= 2 && buf.get(o - 2..o) == Some(b"\r\n") && (method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r'))) })) {
             check_head_crlf(buf, hs, method, path)?;
         }
@@ -1111,8 +1111,15 @@ mod tests {
             parity(b"GET / HTTP/1.1\r\nHost: bad..host\r\nUpgrade: websocket\r\nX-Too-Long-Name: v\r\n\r\n", 1, &c.with_max_name(12));
             for t in pipes(b"Host: ok.com\r\n|Content-Length: 128\r\n|Content-Length: 1\r\nContent-Length: 2\r\n|Content-Length: 9999999999999999999\r\n|Content-Length: \r\n|Content-Length: abc\r\n|Transfer-Encoding: chunked\r\n|Transfer-Encoding: gzip\r\n|Content-Length: 5\r\nTransfer-Encoding: chunked\r\n|Upgrade: websocket\r\n|Connection: host\r\n|Bad;Name: ok\r\n|X-Ctrl: \x01\r\n|X-Bare: ok\n") { assert_eq!(r1(&[b"GET /x HTTP/1.1\r\nHost: bad..host\r\n".as_slice(), t, b"\r\n"].concat()), Err(MalformedHost)); };
             for (s, so, lo) in [(b"chunked|CHUNKED".as_slice(), true, true), (b"gzip, chunked|deflate, gzip, chunked|  gzip , \t chunked  |br,chunked", false, true), (b"|gzip|chunked, gzip|chunked, chunked|gzip, chunked, chunked|, chunked|gzip, , chunked|gzip, chunked,|gz;ip, chunked|gz ip, chunked", false, false)] { for v in pipes(s) { let (qb, rb) = ([b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: ".as_slice(), v, b"\r\n\r\n"].concat(), [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ".as_slice(), v, b"\r\n\r\n"].concat()); assert_eq!((te_chunked(v, false), te_chunked(v, true), req(&qb, &ate, 1, false).is_ok(), resp(&rb, &ate, 1, Some(200), false).is_ok()), (so, lo, lo, lo)); } };
-            for b in pipes(b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n|GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n|GET /x HTTP/1.1\r\nHost: a.com\r\n\n") { assert_eq!((r1(b), req(b, &lcrlf, 1, false).is_ok()), (Err(BareLineEnding), true)); };
-            for b in pipes(b"HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n|HTTP/1.1 204 No Content\n\n|HTTP/1.1 204 No Content\r\n\n") { assert_eq!((resp(b, &c, 1, Some(200), false), resp(b, &lcrlf, 1, Some(200), false).is_ok()), (Err(BareLineEnding), true)); };
+            for (b, v) in [(b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n".as_slice(), 1u8), (b"GET /x HTTP/1.0\n\r\n", 0), (b"GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n", 1), (b"GET /x HTTP/1.1\r\nHost: a.com  \n\r\n", 1), (b"GET /x HTTP/1.1\r\nHost: a.com\r\n\n", 1), (b"GET /x HTTP/1.0\r\n\n", 0)] {
+                let ((m, p), hs) = (rline(b), split(b, true));
+                assert_eq!((req(b, &c, v, false), req(b, &c, v, true), validate_request_headers(b, &hs, &c, Some(p), v, Some(m), true)), (Err(BareLineEnding), Err(BareLineEnding), Err(BareLineEnding)));
+                assert!(req(b, &lcrlf, v, false).is_ok() && req(b, &lcrlf, v, true).is_ok() && validate_request_headers(b, &hs, &lcrlf, Some(p), v, Some(m), true).is_ok());
+            };
+            for b in pipes(b"HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5  \n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n|HTTP/1.1 204 No Content\n\r\n|HTTP/1.1 204 No Content\n\n|HTTP/1.1 204 No Content\r\n\n") {
+                assert_eq!((resp(b, &c, 1, Some(200), false), resp(b, &c, 1, Some(200), true)), (Err(BareLineEnding), Err(BareLineEnding)));
+                assert!(resp(b, &lcrlf, 1, Some(200), false).is_ok() && resp(b, &lcrlf, 1, Some(200), true).is_ok());
+            };
             for (s, cl_ok, te_ok) in [(None, true, true), (Some(100), false, false), (Some(101), false, false), (Some(200), true, true), (Some(204), false, false), (Some(304), true, false)] { assert_eq!((resp(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &c, 1, s, false).is_ok(), resp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, s, false).is_ok()), (cl_ok, te_ok)); };
             assert_eq!(resp(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false), Err(ContentLengthAndTransferEncoding));
             assert_eq!(resp(b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false), Err(UnexpectedBody));
