@@ -57,6 +57,8 @@ H2_PAYLOAD_ORDER = [
     "hpack_literal_huffman",
     "hpack_warm_dyn",
     "h2-frame-decode",
+    "e2e_h2_conn",
+    "h2_stress_multistream",
 ]
 
 H2_PARSER_ORDER = [
@@ -73,6 +75,7 @@ H3_PAYLOAD_ORDER = [
     "qpack_literal_huffman",
     "qpack_warm_dyn",
     "marb-h3-frame-data-large",
+    "e2e_h3_conn",
 ]
 
 H3_PARSER_ORDER = [

@@ -137,7 +137,7 @@ items! {
         verify_all(&reqs, &resps, &[("chunk-small", &csw, csb, None), ("chunk-large", &clw, clb, None), ("chunk-small-trailers", &cstw, cstb, Some(3)), ("chunk-large-trailers", &cltw, cltb, Some(3))]);
         let mode = if cli.tsv { Mode::Tsv } else if cli.base.json { Mode::Json } else { Mode::Md };
         let mut sink = Sink { mode, report: BenchReport::new("competitors") };
-        if mode == Mode::Tsv { println!("kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus"); }
+        if mode == Mode::Tsv { println!("{}", bench::timing::TSV_HEADER); }
         else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + 5 rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", WU.as_millis(), RD.as_millis()); }
         let (g, rf, mut sum) = (BenchRole::Gated, BenchRole::Reference, Vec::new());
         for (lbl, buf) in &reqs {
