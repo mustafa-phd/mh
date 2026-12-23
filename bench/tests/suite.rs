@@ -108,7 +108,17 @@ items! {
     }
     #[test] fn range_h2_h3_oracles_pass_on_valid_and_malformed_inputs() {
         [&b"bytes=0-499, 500-999, -200, 9000-"[..], b"bytes=0-0", b"bytes=-0", b"bytes=10-5", b"bytes=0-9, 5-15, 10-20", b"bytes=20000-20005", b"items=0-1", b""].iter().for_each(|b| verify_range_parity(b).unwrap());
-        [&b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello"[..], b"\x82\x87\x84\x85\x88\x90", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b""].iter().for_each(|b| verify_h2_invariants(b).unwrap());
-        [&b"\x00\x05hello"[..], b"\x00\x00\xd1\xd7\xc1", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\x40\x40", b"\xff\xff\xff\xff\xff\xff\xff\xff", b""].iter().for_each(|b| verify_h3_invariants(b).unwrap());
+        [&b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello"[..], b"\x82\x87\x84\x85\x88\x90", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", b""].iter().for_each(|b| verify_h2_invariants(b).unwrap());
+        [&b"\x00\x05hello"[..], b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\x04\x02\x06\x40\x40", b"\x40\x40", b"\xff\xff\xff\xff\xff\xff\xff\xff", b""].iter().for_each(|b| verify_h3_invariants(b).unwrap());
+        [&b""[..], b"x", b"0123456789abcdef\r\nbody"].iter().for_each(|b| bench::diff_oracle::verify_body_framing_parity(b).unwrap());
+    }
+    #[test] fn timing_load_manifest_reads_payloads_and_init() {
+        let dir = std::env::temp_dir().join(format!("marb_timing_manifest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        bench::export_manifest_payloads(&dir, &[("h2", "sample", "sample.bin", b"hello", Some(b"init"), 3)]).unwrap();
+        let ps = bench::timing::load_manifest(&dir);
+        assert_eq!(ps.len(), 1);
+        assert_eq!((ps[0].kind.as_str(), ps[0].name.as_str(), ps[0].wire_bytes, ps[0].expected_count, ps[0].raw.as_slice(), ps[0].init.as_deref()), ("h2", "sample", 5, 3, &b"hello"[..], Some(&b"init"[..])));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

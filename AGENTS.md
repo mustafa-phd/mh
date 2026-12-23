@@ -25,8 +25,10 @@ cargo fmt --all -- --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 cargo test --release --workspace
 cargo test --workspace --doc
-cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
+cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
+cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```

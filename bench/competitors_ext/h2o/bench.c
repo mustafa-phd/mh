@@ -12,6 +12,7 @@ typedef struct {
     h2o_mem_pool_t pool;
     const uint8_t *buf;
     size_t len;
+    size_t expected_count;
 } H2oHpackCtx;
 
 static size_t decode_once(void *vctx) {
@@ -19,6 +20,7 @@ static size_t decode_once(void *vctx) {
     const uint8_t *p = ctx->buf;
     const uint8_t *end = ctx->buf + ctx->len;
     size_t acc = 0;
+    size_t hdrs = 0;
 
     h2o_mem_clear_pool(&ctx->pool);
     while (p < end) {
@@ -26,12 +28,16 @@ static size_t decode_once(void *vctx) {
         h2o_iovec_t value = {NULL, 0};
         const char *err_desc = NULL;
         int rc = h2o_hpack_decode_header(&ctx->pool, &ctx->table, &name, &value, &p, end, &err_desc);
-        if (rc != 0 && rc != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
+        if (rc != 0) {
             return 0;
         }
         if (name != NULL) {
             acc += name->len + value.len;
+            hdrs++;
         }
+    }
+    if (ctx->expected_count != 0 && hdrs != ctx->expected_count) {
+        return 0;
     }
     return acc;
 }
@@ -45,15 +51,11 @@ static int init_ctx(void *vctx) {
     return 0;
 }
 
-static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
+static void bind_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     H2oHpackCtx *ctx = (H2oHpackCtx *)vctx;
     ctx->buf = buf;
     ctx->len = len;
-}
-
-static int warm_ctx(void *vctx, const unsigned char *buf, size_t len) {
-    bind_payload(vctx, buf, len);
-    return decode_once(vctx) > 0 ? 0 : 1;
+    ctx->expected_count = expected_count;
 }
 
 static void cleanup_ctx(void *vctx) {
@@ -65,12 +67,14 @@ static void cleanup_ctx(void *vctx) {
 typedef struct {
     const uint8_t *buf;
     size_t len;
+    size_t expected_frames;
 } H2oFrameCtx;
 
-static void bind_frame_payload(void *vctx, const unsigned char *buf, size_t len) {
+static void bind_frame_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     H2oFrameCtx *ctx = (H2oFrameCtx *)vctx;
     ctx->buf = buf;
     ctx->len = len;
+    ctx->expected_frames = expected_count;
 }
 
 static size_t decode_frames_once(void *vctx) {
@@ -78,6 +82,7 @@ static size_t decode_frames_once(void *vctx) {
     const uint8_t *p = ctx->buf;
     size_t rem = ctx->len;
     size_t acc = 0;
+    size_t frames = 0;
     h2o_http2_settings_t settings = H2O_HTTP2_SETTINGS_DEFAULT;
 
     while (rem > 0) {
@@ -126,18 +131,31 @@ static size_t decode_frames_once(void *vctx) {
                 acc += frame.length;
                 break;
         }
+        frames++;
+    }
+    if (ctx->expected_frames != 0 && frames != ctx->expected_frames) {
+        return 0;
     }
     return acc;
 }
 
 int main(int argc, char **argv) {
-    H2oHpackCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    int rc = bench_run_codec_suite(argc, argv, "h2", "h2o", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    BenchPayload payloads[BENCH_MAX_PAYLOADS];
+    size_t count = 0;
+    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
     if (rc != 0) {
         return rc;
     }
-    H2oFrameCtx fctx;
-    memset(&fctx, 0, sizeof(fctx));
-    return bench_run_named_payload(argc, argv, "h2-frame", "h2-frame-decode", "h2", "h2o", NULL, bind_frame_payload, decode_frames_once, NULL, &fctx);
+    bench_print_header();
+
+    H2oHpackCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    rc = bench_run_codec_suite_loaded(payloads, count, "h2", "h2o", init_ctx, NULL, bind_payload, decode_once, cleanup_ctx, &ctx);
+    if (rc == 0) {
+        H2oFrameCtx fctx;
+        memset(&fctx, 0, sizeof(fctx));
+        rc = bench_run_named_payload_loaded(payloads, count, "h2-frame", "h2-frame-decode", "h2", "h2o", NULL, bind_frame_payload, decode_frames_once, NULL, &fctx);
+    }
+    bench_free_payloads(payloads, count);
+    return rc;
 }

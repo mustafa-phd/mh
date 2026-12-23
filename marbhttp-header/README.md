@@ -59,8 +59,10 @@ Two APIs live in this crate, and they are NOT the same parser:
    not &str/&[u8] pairs: `Span { off: u32, len: u32 }`, 8 bytes per span,
    16 bytes per header, instead of 32 bytes per strict `Header`. Slices are
    obtained with `req.method_slice(buf)`, `req.path_slice(buf)`,
-   `req.header_slice(buf, i)`, and `resp.reason_slice(buf)`,
-   `resp.header_slice(buf, i)` (for `ResponseN<N>`).
+   `req.header_slice(buf, i)`, `req.get_all(buf, name)` / `req.headers_all(buf, name)`
+   (case-insensitive multi-value header lookup via `HeaderValuesIter`), and
+   `resp.reason_slice(buf)`, `resp.header_slice(buf, i)`, `resp.get_all(buf, name)`
+   (for `ResponseN<N>`).
 
 ## Difference: strict vs span, in one table
 
@@ -104,8 +106,9 @@ secure mode.
 - **SECURE = `span::parse_request_secure` / `span::parse_response_secure`, framing on Normal.**
   Known methods only (requests; unknown method is `UnknownMethod`),
   duplicates, CL+TE, malformed CL/TE, TE chunked-only, TE in
-  HTTP/1.0 rejected, CL/TE for 1xx/204/304/CONNECT rejected with
-  `UnexpectedBody`, Host RFC 3986 with real IPv6 validation, Host
+  HTTP/1.0 rejected, CL/TE for 1xx/204/CONNECT and TE for 304 rejected with
+  `UnexpectedBody` (`304 Not Modified` allows `Content-Length` as RFC 9110 §15.4.5
+  representation metadata while framing as `NoBody`), Host RFC 3986 with real IPv6 validation, Host
   required for HTTP/1.1 requests only, absolute/CONNECT authority ==
   Host (absolute-form with the scheme default port stripped; CONNECT
   literal), target forms, tchar-minus-underscore, strict CRLF, leading
@@ -183,15 +186,18 @@ Lazy numbers are HEAD-ONLY, never full-parse numbers (see Modes).
 Lazy is not a replacement for a bench that counts all 9 headers, it is
 a replacement for a server that only needs 1-2 headers.
 
-## Range header parsing
+## Range, `Content-Range`, and `If-Range` parsing
 
-`marbhttp_header::range` provides a zero-allocation `no_std` RFC 9110 §14.1.2
-`Range` header parser (`parse_range_header`, `parse_byte_ranges_into`,
-`resolve_byte_ranges`):
+`marbhttp_header::range` provides zero-allocation `no_std` RFC 9110 §13.1.5 / §14.1.2 / §14.4
+range parsers and formatters (`parse_range_header`, `parse_byte_ranges_into`,
+`resolve_byte_ranges`, `coalesce_byte_ranges`, `resolve_byte_ranges_coalesced`,
+`parse_content_range`, `ContentRange::format_into`, `format_content_range`,
+`format_unsatisfied_content_range`, `parse_if_range`):
 
 ```rust
 use marbhttp_header::range::{
-    parse_byte_ranges_into, resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange,
+    format_content_range, parse_byte_ranges_into, parse_content_range, parse_if_range,
+    resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange,
 };
 
 let mut specs = [ByteRangeSpec::From(0); 4];
@@ -199,6 +205,12 @@ let n = parse_byte_ranges_into(b"bytes=0-9, -5", &mut specs)?;
 let mut out = [ResolvedByteRange { start: 0, end: 0 }; 4];
 let m = resolve_byte_ranges(&specs[..n], 100, &mut out)?;
 assert_eq!((m, out[0].start, out[0].end, out[1].start, out[1].end), (2, 0, 9, 95, 99));
+
+let mut hdr_buf = [0u8; 64];
+let formatted = format_content_range(out[0], Some(100), &mut hdr_buf).unwrap();
+assert_eq!(formatted, "bytes 0-9/100");
+assert!(matches!(parse_content_range(formatted.as_bytes())?, ContentRange::Bytes { start: 0, end: 9, complete_len: Some(100) }));
+assert!(matches!(parse_if_range(b"\"etag-v1\"")?, IfRange::EntityTag(b"\"etag-v1\"")));
 ```
 
 ## Security
@@ -250,9 +262,11 @@ Read `SECURITY.md` for the full threat model. Short version:
   `parse_response_secure_default`): single-pass fused secure response
   parsing into `Response` / `ResponseN<N>`. Enforces `max_head`,
   `max_headers`, `max_leading_empty_lines`, `strict_crlf`, duplicate
-  CL/TE, CL+TE, HTTP/1.0 TE rejection, underscore rules, and RFC 9112
-  §6.3 status checks (`1xx`, `204`, `304` with `Content-Length` or
-  `Transfer-Encoding` return `SecureError::UnexpectedBody`), resetting
+  CL/TE, CL+TE, HTTP/1.0 TE rejection, underscore rules, and RFC 9110 §15.4.5 /
+  RFC 9112 §6.3 status checks (`1xx` and `204` with `Content-Length` or
+  `Transfer-Encoding`, and `304` with `Transfer-Encoding`, return
+  `SecureError::UnexpectedBody`; `304` with `Content-Length` is allowed as
+  representation metadata while carrying no body on the wire), resetting
   `ResponseN<N>` on any error. Pass `&SecureResponseOutcome` and the
   originating `RequestMethod` directly to
   `marbhttp_body_secure::framing_from_secure_response_outcome(&outcome, method)`

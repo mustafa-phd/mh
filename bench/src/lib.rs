@@ -83,9 +83,9 @@ items! {
         pub fn try_consume_flag(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
             let a = args[*idx].as_str();
             let (fl, inl) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
-            let mut val = || inl.map(Ok).unwrap_or_else(|| { *idx += 1; args.get(*idx).map(String::as_str).ok_or_else(|| format!("{fl} needs val")) });
-            let path = |v: &str| (!v.is_empty()).then(|| PathBuf::from(v)).ok_or_else(|| format!("{fl} empty"));
-            let num = |v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} bad '{v}'"));
+            let mut val = || inl.map(Ok).unwrap_or_else(|| { *idx += 1; args.get(*idx).map(String::as_str).ok_or_else(|| format!("{fl} requires a value")) });
+            let path = |v: &str| (!v.is_empty()).then(|| PathBuf::from(v)).ok_or_else(|| format!("{fl} cannot be empty"));
+            let num = |v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} expects a finite non-negative number, got '{v}'"));
             match fl {
                 "--json" if inl.is_none() => self.json = true, "--gate-all" if inl.is_none() => self.gate_all = true, "--help" | "-h" if inl.is_none() => self.help = true,
                 "--save-baseline" => self.save_baseline = Some(path(val()?)?), "--compare-baseline" => self.compare_baseline = Some(path(val()?)?),
@@ -112,8 +112,8 @@ items! {
         while i < args.len() {
             let a = args[i].as_str();
             if a == "--tsv" { cli.tsv = true; }
-            else if a == "--export-payloads" { i += 1; let v = args.get(i).filter(|s| !s.is_empty()).ok_or("--export-payloads needs dir")?; cli.export_payloads = Some(PathBuf::from(v)); }
-            else if let Some(v) = a.strip_prefix("--export-payloads=") { ensure!(!v.is_empty(), "--export-payloads empty"); cli.export_payloads = Some(PathBuf::from(v)); }
+            else if a == "--export-payloads" { i += 1; let v = args.get(i).filter(|s| !s.is_empty()).ok_or("--export-payloads requires a non-empty directory")?; cli.export_payloads = Some(PathBuf::from(v)); }
+            else if let Some(v) = a.strip_prefix("--export-payloads=") { ensure!(!v.is_empty(), "--export-payloads cannot be empty"); cli.export_payloads = Some(PathBuf::from(v)); }
             else if !cli.base.try_consume_flag(&args, &mut i)? { return Err(format!("unknown argument '{}'", args[i])); }
             i += 1;
         }
@@ -125,6 +125,15 @@ items! {
         if cli.base.help { return (eprintln!("Usage: {binary} [OPTIONS]\n\nOptions:\n  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n  --export-payloads <dir>       Export binary wire payloads + manifest.tsv to <dir>.\n{}", baseline_usage_options()), None).1; }
         let pre = preload_baseline(&cli.base, binary).unwrap_or_else(die_arg);
         Some((cli, pre))
+    }
+    pub fn run_proto_bin<P>(binary: &str, label_w: usize, build: impl FnOnce() -> P, verify: impl FnOnce(&P), export: impl FnOnce(&Path, &P) -> Result<(), String>, run: impl FnOnce(&mut TableRunner, &P)) {
+        let Some((cli, pre)) = init_proto_cli(binary) else { return };
+        let (p, mut r) = (build(), TableRunner::new(binary, !cli.tsv && !cli.base.json, label_w, Duration::from_millis(120), Duration::from_millis(80), 7, 256));
+        verify(&p);
+        if let Some(dir) = &cli.export_payloads { export(dir, &p).unwrap_or_else(die_arg); }
+        run(&mut r, &p);
+        let tsv = cli.tsv.then(|| format_tsv_simple(&r.report));
+        finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), tsv.as_deref());
     }
     pub type ManifestPayload<'a> = (&'a str, &'a str, &'a str, &'a [u8], Option<&'a [u8]>, usize);
     pub fn export_manifest_payloads(dir: &Path, entries: &[ManifestPayload<'_>]) -> Result<(), String> {
@@ -526,27 +535,61 @@ pub mod diff_oracle {
             }
             Ok(())
         }
+        pub fn verify_body_framing_parity(buf: &[u8]) -> Result<(), String> {
+            use marbhttp_body::{decode_cl, ClDecoder, CloseDelimitedDecoder};
+            use marbhttp_body_secure::{decode_secure_cl, SecureClDecoder, SecureCloseDelimitedDecoder};
+            let (fc, sc, n) = (BodyConfig::default(), SecureBodyConfig::default(), buf.len() as u64);
+            let split = (buf.len() / 3).max(1);
+            cbytes("cl slice", decode_cl(buf, n, &fc).map_err(|e| format!("cl: {e:?}"))?, buf)?;
+            cbytes("sec cl slice", decode_secure_cl(buf, n, &sc).map_err(|e| format!("sec cl: {e:?}"))?, buf)?;
+            let run_cl = |d: &mut ClDecoder, cap: usize| -> Result<(Vec<u8>, usize), String> {
+                let (mut p, mut av, mut out) = (0, cap.min(buf.len()), Vec::with_capacity(buf.len()));
+                loop { match d.step(&buf[p..av]).map_err(|e| format!("cl step: {e:?}"))? { Step::Data { data, consumed } => { out.extend_from_slice(data); p += consumed; if p == av && av < buf.len() { av = (av + cap).min(buf.len()); } } Step::End { consumed, .. } => return Ok((out, p + consumed)), Step::Incomplete { consumed } => { p += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else { return Err("cl incomplete".to_string()); } } } }
+            };
+            let (o1, c1) = run_cl(&mut ClDecoder::new(n, fc).map_err(|e| format!("{e:?}"))?, split)?;
+            ceq("cl split", &(o1.as_slice(), c1), &(buf, buf.len()))?;
+            let (sbd, bd) = (SecureBodyDecoder::new(SecureFraming::ContentLength(n), sc).map_err(|e| format!("{e:?}"))?, BodyDecoder::new(Framing::ContentLength(n), fc).map_err(|e| format!("{e:?}"))?);
+            let (a, b) = (step_c!(bd, buf, split, BodyError).map_err(|e| format!("{e:?}"))?, step_c!(sbd, buf, split, SecureBodyError).map_err(|e| format!("{e:?}"))?);
+            ceq("body cl", &(a.body.as_slice(), a.consumed), &(buf, buf.len()))?; ceq("sec body cl", &(b.body.as_slice(), b.consumed), &(buf, buf.len()))?;
+            let (mut cd, mut scd) = (CloseDelimitedDecoder::new(fc), SecureCloseDelimitedDecoder::new(sc));
+            let (mut p, mut out) = (0, Vec::with_capacity(buf.len()));
+            while p < buf.len() { let e = (p + split).min(buf.len()); if let Step::Data { data, consumed } = cd.step(&buf[p..e]).map_err(|e| format!("{e:?}"))? { out.extend_from_slice(data); p += consumed; } else { break; } }
+            cd.finish_eof().map_err(|e| format!("{e:?}"))?; cbytes("close delim", &out, buf)?;
+            let (mut p, mut sout) = (0, Vec::with_capacity(buf.len()));
+            while p < buf.len() { let e = (p + split).min(buf.len()); if let Step::Data { data, consumed } = scd.step(&buf[p..e]).map_err(|e| format!("{e:?}"))? { sout.extend_from_slice(data); p += consumed; } else { break; } }
+            scd.finish_eof().map_err(|e| format!("{e:?}"))?; cbytes("sec close delim", &sout, buf)?;
+            let mut scl = SecureClDecoder::new(n, sc).map_err(|e| format!("{e:?}"))?;
+            let (mut p, mut cl_out) = (0, Vec::with_capacity(buf.len()));
+            loop { match scl.step(&buf[p..]).map_err(|e| format!("{e:?}"))? { Step::Data { data, consumed } => { cl_out.extend_from_slice(data); p += consumed; } Step::End { consumed, .. } => { p += consumed; break; } Step::Incomplete { .. } => return Err("sec cl incomplete".into()), } }
+            ceq("sec cl full", &(cl_out.as_slice(), p), &(buf, buf.len()))
+        }
         pub fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h2::{encode_frame, parse_frame, validate_h2_request, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
+            use marbhttp_h2::{detect_cleartext_protocol, encode_frame, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
+            let _ = detect_cleartext_protocol(buf);
+            if let Ok((_, _, n)) = H2Connection::from_h2c_upgrade(H2Config::new(), buf) { ensure!(n <= buf.len(), "h2c upgrade bad consumed {n} > {}", buf.len()); }
             if let Ok(h) = FrameHeader::decode(buf) {
                 let mut out = [0u8; 9];
                 h.encode(&mut out).map_err(|e| format!("h2 hdr re-encode: {e:?}"))?;
                 ensure!(out[..5] == buf[..5] && (out[5] & 0x7f) == (buf[5] & 0x7f) && out[6..] == buf[6..9], "h2 hdr rt mismatch");
             }
-            if let Ok((f, c)) = parse_frame(buf, MIN_MAX_FRAME_SIZE) {
+            let parsed_frame = parse_frame(buf, MIN_MAX_FRAME_SIZE);
+            if let Ok((ref f, c)) = parsed_frame {
                 ensure!(c >= 9 && c <= buf.len(), "h2 frame bad consumed {c} > {}", buf.len());
                 let mut enc = Vec::new();
-                if encode_frame(&f, &mut enc).is_ok() {
+                if encode_frame(f, &mut enc).is_ok() {
                     let (f2, c2) = parse_frame(&enc, MIN_MAX_FRAME_SIZE).map_err(|e| format!("h2 frame rt parse: {e:?}"))?;
-                    ceq("h2 frame rt", &(f2, c2), &(f, enc.len()))?;
+                    ceq("h2 frame rt", &(f2, c2), &(*f, enc.len()))?;
                 }
             }
-            let (mut dec, mut scratch) = (HpackDecoder::default(), HeaderBlockScratch::new());
+            let (mut dec, mut scratch, sec_cfg) = (HpackDecoder::default(), HeaderBlockScratch::new(), SecureConfig::new());
             if dec.decode_into(buf, &mut scratch, 65_536).is_ok() {
-                let _ = validate_h2_request(&scratch, &SecureConfig::new());
+                let _ = (validate_h2_request(&scratch, &sec_cfg), validate_h2_response(&scratch, &sec_cfg), validate_h2_trailers(&scratch, &sec_cfg));
                 let pairs: Vec<(Vec<u8>, Vec<u8>)> = scratch.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
                 let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-                let (mut enc, mut enc_buf, mut dec2, mut scratch2) = (HpackEncoder::default(), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
+                let (mut enc, mut enc0, mut enc_buf, mut dec2, mut scratch2) = (HpackEncoder::default(), HpackEncoder::new(0), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
+                enc0.encode_into(&refs, &mut enc_buf);
+                HpackDecoder::default().decode_into(&enc_buf, &mut scratch2, 65_536).map_err(|e| format!("hpack static rt decode: {e:?}"))?;
+                ceq("hpack static rt pairs", &pairs, &scratch2.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect::<Vec<_>>())?;
                 for pass in 0..2 {
                     enc_buf.clear();
                     enc.encode_into(&refs, &mut enc_buf);
@@ -559,11 +602,14 @@ pub mod diff_oracle {
             warm_enc.encode_into(&[(b":authority", b"api.example.com"), (b"x-trace", b"dyn-1")], &mut warm_buf);
             let _ = warm_dec.decode_into(&warm_buf, &mut scratch, 65_536);
             let _ = warm_dec.decode_into(buf, &mut scratch, 65_536);
-            if let Ok((_, n)) = H2Connection::new(H2Config::new()).feed_frame(buf) { ensure!(n <= buf.len(), "h2 conn bad consumed {n} > {}", buf.len()); }
+            if let Ok((_, n)) = H2Connection::new(H2Config::new()).feed_frame(buf) {
+                ensure!(n <= buf.len(), "h2 conn bad consumed {n} > {}", buf.len());
+                if let Ok((_, c)) = parsed_frame { ceq("h2 conn vs frame consumed", &n, &c)?; }
+            }
             Ok(())
         }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h3::{decode_varint, encode_h3_frame, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, QpackDecoder, QpackEncoder, QpackScratch};
+            use marbhttp_h3::{decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, QpackDecoder, QpackEncoder, QpackScratch};
             if let Ok((v, n)) = decode_varint(buf) {
                 ensure!(matches!(n, 1 | 2 | 4 | 8) && n <= buf.len() && v < (1u64 << 62), "varint bounds v={v} n={n}");
                 let mut tmp = [0u8; 8];
@@ -571,19 +617,27 @@ pub mod diff_oracle {
                 ensure!(m <= n, "varint non-minimal enc {m} > {n}");
                 ceq("varint rt", &decode_varint(&tmp[..m]).map_err(|e| format!("varint rt: {e:?}"))?, &(v, m))?;
             }
-            if let Ok((_, n)) = parse_quic_packet_header(buf, 8) { ensure!(n <= buf.len(), "quic hdr bad consumed {n} > {}", buf.len()); }
-            if let Ok((f, c)) = parse_h3_frame(buf, 65_536) {
+            if let Ok((qh, n)) = parse_quic_packet_header(buf, 8) {
+                ensure!(n <= buf.len(), "quic hdr bad consumed {n} > {}", buf.len());
+                let mut qenc = Vec::new();
+                if encode_quic_packet_header(&qh, &mut qenc).is_ok() {
+                    let (qh2, n2) = parse_quic_packet_header(&qenc, 8).map_err(|e| format!("quic hdr rt: {e:?}"))?;
+                    ceq("quic hdr rt", &(qh2, n2), &(qh, qenc.len()))?;
+                }
+            }
+            let parsed_h3 = parse_h3_frame(buf, 65_536);
+            if let Ok((ref f, c)) = parsed_h3 {
                 ensure!(c > 0 && c <= buf.len(), "h3 frame bad consumed {c} > {}", buf.len());
                 let mut enc = Vec::new();
-                if encode_h3_frame(&f, &mut enc).is_ok() {
+                if encode_h3_frame(f, &mut enc).is_ok() {
                     let (f2, c2) = parse_h3_frame(&enc, 65_536).map_err(|e| format!("h3 frame rt parse: {e:?}"))?;
-                    ceq("h3 frame rt", &(f2, c2), &(f, enc.len()))?;
+                    ceq("h3 frame rt", &(f2, c2), &(*f, enc.len()))?;
                 }
             }
             let _ = QpackDecoder::new(4096, 0).feed_encoder_stream(buf);
-            let (mut dec, mut scratch) = (QpackDecoder::new(4096, 0), QpackScratch::new());
+            let (mut dec, mut scratch, sec_cfg) = (QpackDecoder::new(4096, 0), QpackScratch::new(), SecureConfig::new());
             if dec.decode_field_section(buf, &mut scratch, 65_536).is_ok() {
-                let _ = validate_h3_request(&scratch, &SecureConfig::new());
+                let _ = (validate_h3_request(&scratch, &sec_cfg), validate_h3_response(&scratch, &sec_cfg), validate_h3_trailers(&scratch, &sec_cfg));
                 let b1 = scratch.buffer();
                 let pairs: Vec<(Vec<u8>, Vec<u8>)> = scratch.headers().iter().map(|h| (h.name.as_slice(b1).to_vec(), h.value.as_slice(b1).to_vec())).collect();
                 let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
@@ -605,7 +659,11 @@ pub mod diff_oracle {
             QpackEncoder::new(4096, true).encode_field_section(&[(b":authority", b"api.example.com"), (b"x-qpack", b"dyn-1")], &mut warm_blk, Some(&mut warm_stream));
             let _ = warm_dec.feed_encoder_stream(&warm_stream);
             let _ = warm_dec.decode_field_section(buf, &mut scratch, 65_536);
-            if let Ok((_, n)) = H3Connection::new_established(H3Config::new()).feed_request_frame(0, buf, true) { ensure!(n <= buf.len(), "h3 conn bad consumed {n} > {}", buf.len()); }
+            if let Ok((_, n)) = H3Connection::new(H3Config::new()).feed_control_frame(buf) { ensure!(n <= buf.len(), "h3 ctrl bad consumed {n} > {}", buf.len()); }
+            if let Ok((_, n)) = H3Connection::new_established(H3Config::new()).feed_request_frame(0, buf, true) {
+                ensure!(n <= buf.len(), "h3 conn bad consumed {n} > {}", buf.len());
+                if let Ok((_, c)) = parsed_h3 { ceq("h3 conn vs frame consumed", &n, &c)?; }
+            }
             Ok(())
         }
     }

@@ -1,7 +1,6 @@
 use std::hint::black_box;
-use std::time::Duration;
 
-use bench::{die_arg, export_manifest_payloads, finish_or_exit_ext, format_tsv_simple, init_proto_cli, items, TableRunner};
+use bench::{export_manifest_payloads, items, run_proto_bin, TableRunner};
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType,
     QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QUIC_VERSION_1,
@@ -138,20 +137,14 @@ items! {
             ("quic", "quic_short_header_decode", "quic_short_hdr.bin", &p.short_wire, None, 1),
         ])
     }
-    fn main() {
-        let Some((cli, pre)) = init_proto_cli("h3bench") else { return };
-        let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", !cli.tsv && !cli.base.json, 46, Duration::from_millis(120), Duration::from_millis(80), 7, 256));
-        verify_all(&p);
-        if let Some(dir) = &cli.export_payloads { export_h3_payloads(dir, &p).unwrap_or_else(die_arg); }
-        run_all(&mut r, &p);
-        let tsv = cli.tsv.then(|| format_tsv_simple(&r.report));
-        finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), tsv.as_deref());
-    }
+    fn main() { run_proto_bin("h3bench", 46, H3Payloads::build, verify_all, export_h3_payloads, run_all); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bench::format_tsv_simple;
+    use std::time::Duration;
     items! {
         #[test] fn h3_payloads_verify_cleanly() { verify_all(&H3Payloads::build()); }
         #[test] fn h3_export_payloads_writes_manifest_and_init_files() {

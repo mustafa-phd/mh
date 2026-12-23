@@ -290,8 +290,101 @@ static inline int bench_run_head_suite(
 
 typedef int (*bench_codec_init_fn_t)(void *ctx);
 typedef int (*bench_codec_warm_fn_t)(void *ctx, const unsigned char *buf, size_t len);
-typedef void (*bench_codec_bind_fn_t)(void *ctx, const unsigned char *buf, size_t len);
+typedef void (*bench_codec_bind_fn_t)(void *ctx, const unsigned char *buf, size_t len, size_t expected_count);
 typedef void (*bench_codec_cleanup_fn_t)(void *ctx);
+
+static inline int bench_run_loaded_payloads(
+    const BenchPayload *payloads,
+    size_t count,
+    const char *manifest_kind,
+    const char *only_name,
+    const char *emit_kind,
+    const char *parser_name,
+    bench_codec_init_fn_t init_fn,
+    bench_codec_warm_fn_t warm_fn,
+    bench_codec_bind_fn_t bind_fn,
+    bench_fn_t decode_fn,
+    bench_codec_cleanup_fn_t cleanup_fn,
+    void *ctx
+) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(payloads[i].kind, manifest_kind) != 0) {
+            continue;
+        }
+        if (only_name != NULL && strcmp(payloads[i].name, only_name) != 0) {
+            continue;
+        }
+        if (init_fn && init_fn(ctx) != 0) {
+            return 1;
+        }
+        if (payloads[i].init_buf && payloads[i].init_bytes > 0) {
+            int warm_rc;
+            if (warm_fn) {
+                warm_rc = warm_fn(ctx, payloads[i].init_buf, payloads[i].init_bytes);
+            } else {
+                bind_fn(ctx, payloads[i].init_buf, payloads[i].init_bytes, 0);
+                warm_rc = decode_fn(ctx) > 0 ? 0 : 1;
+            }
+            if (warm_rc != 0) {
+                fprintf(stderr, "WARM FAIL [%s] on %s\n", parser_name, payloads[i].name);
+                if (cleanup_fn) {
+                    cleanup_fn(ctx);
+                }
+                return 1;
+            }
+        }
+        bind_fn(ctx, payloads[i].buf, payloads[i].wire_bytes, payloads[i].expected_count);
+        if (decode_fn(ctx) == 0) {
+            fprintf(stderr, "PARITY FAIL [%s] on %s\n", parser_name, payloads[i].name);
+            if (cleanup_fn) {
+                cleanup_fn(ctx);
+            }
+            return 1;
+        }
+        bench_run_timing(emit_kind, payloads[i].name, parser_name, payloads[i].wire_bytes, decode_fn, ctx);
+        if (cleanup_fn) {
+            cleanup_fn(ctx);
+        }
+    }
+    return 0;
+}
+
+static inline int bench_run_codec_suite_loaded(
+    const BenchPayload *payloads,
+    size_t count,
+    const char *kind,
+    const char *parser_name,
+    bench_codec_init_fn_t init_fn,
+    bench_codec_warm_fn_t warm_fn,
+    bench_codec_bind_fn_t bind_fn,
+    bench_fn_t decode_fn,
+    bench_codec_cleanup_fn_t cleanup_fn,
+    void *ctx
+) {
+    return bench_run_loaded_payloads(
+        payloads, count, kind, NULL, kind, parser_name,
+        init_fn, warm_fn, bind_fn, decode_fn, cleanup_fn, ctx
+    );
+}
+
+static inline int bench_run_named_payload_loaded(
+    const BenchPayload *payloads,
+    size_t count,
+    const char *manifest_kind,
+    const char *payload_name,
+    const char *emit_kind,
+    const char *parser_name,
+    bench_codec_init_fn_t init_fn,
+    bench_codec_bind_fn_t bind_fn,
+    bench_fn_t decode_fn,
+    bench_codec_cleanup_fn_t cleanup_fn,
+    void *ctx
+) {
+    return bench_run_loaded_payloads(
+        payloads, count, manifest_kind, payload_name, emit_kind, parser_name,
+        init_fn, NULL, bind_fn, decode_fn, cleanup_fn, ctx
+    );
+}
 
 static inline int bench_run_codec_suite(
     int argc,
@@ -313,41 +406,12 @@ static inline int bench_run_codec_suite(
     }
 
     bench_print_header();
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, kind) != 0) {
-            continue;
-        }
-        if (init_fn && init_fn(ctx) != 0) {
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        if (payloads[i].init_buf && payloads[i].init_bytes > 0) {
-            if (!warm_fn || warm_fn(ctx, payloads[i].init_buf, payloads[i].init_bytes) != 0) {
-                fprintf(stderr, "WARM FAIL [%s] on %s\n", parser_name, payloads[i].name);
-                if (cleanup_fn) {
-                    cleanup_fn(ctx);
-                }
-                bench_free_payloads(payloads, count);
-                return 1;
-            }
-        }
-        bind_fn(ctx, payloads[i].buf, payloads[i].wire_bytes);
-        if (decode_fn(ctx) == 0) {
-            fprintf(stderr, "PARITY FAIL [%s] on %s\n", parser_name, payloads[i].name);
-            if (cleanup_fn) {
-                cleanup_fn(ctx);
-            }
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        bench_run_timing(kind, payloads[i].name, parser_name, payloads[i].wire_bytes, decode_fn, ctx);
-        if (cleanup_fn) {
-            cleanup_fn(ctx);
-        }
-    }
-
+    rc = bench_run_codec_suite_loaded(
+        payloads, count, kind, parser_name,
+        init_fn, warm_fn, bind_fn, decode_fn, cleanup_fn, ctx
+    );
     bench_free_payloads(payloads, count);
-    return 0;
+    return rc;
 }
 
 static inline int bench_run_named_payload(
@@ -370,32 +434,12 @@ static inline int bench_run_named_payload(
         return rc;
     }
 
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, manifest_kind) != 0 ||
-            strcmp(payloads[i].name, payload_name) != 0) {
-            continue;
-        }
-        if (init_fn && init_fn(ctx) != 0) {
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        bind_fn(ctx, payloads[i].buf, payloads[i].wire_bytes);
-        if (decode_fn(ctx) == 0) {
-            fprintf(stderr, "PARITY FAIL [%s] on %s\n", parser_name, payloads[i].name);
-            if (cleanup_fn) {
-                cleanup_fn(ctx);
-            }
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        bench_run_timing(emit_kind, payloads[i].name, parser_name, payloads[i].wire_bytes, decode_fn, ctx);
-        if (cleanup_fn) {
-            cleanup_fn(ctx);
-        }
-    }
-
+    rc = bench_run_named_payload_loaded(
+        payloads, count, manifest_kind, payload_name, emit_kind, parser_name,
+        init_fn, bind_fn, decode_fn, cleanup_fn, ctx
+    );
     bench_free_payloads(payloads, count);
-    return 0;
+    return rc;
 }
 
 #endif /* BENCH_COMMON_H */

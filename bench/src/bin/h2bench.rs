@@ -1,7 +1,6 @@
 use std::hint::black_box;
-use std::time::Duration;
 
-use bench::{die_arg, export_manifest_payloads, finish_or_exit_ext, format_tsv_simple, init_proto_cli, items, TableRunner};
+use bench::{export_manifest_payloads, items, run_proto_bin, TableRunner};
 use marbhttp_h2::{
     detect_cleartext_protocol, encode_frame, encode_settings, parse_frame, validate_h2_request, CleartextProtocol, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder,
     HpackEncoder, Setting, SettingId, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
@@ -141,20 +140,13 @@ items! {
             ("h2-conn", "h2_stress_multistream", "h2_stress_multistream.bin", &p.stress_wire, None, 16),
         ])
     }
-    fn main() {
-        let Some((cli, pre)) = init_proto_cli("h2bench") else { return };
-        let (p, mut r) = (H2Payloads::build(), TableRunner::new("h2bench", !cli.tsv && !cli.base.json, 44, Duration::from_millis(120), Duration::from_millis(80), 7, 256));
-        verify_all(&p);
-        if let Some(dir) = &cli.export_payloads { export_h2_payloads(dir, &p).unwrap_or_else(die_arg); }
-        run_all(&mut r, &p);
-        let tsv = cli.tsv.then(|| format_tsv_simple(&r.report));
-        finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), tsv.as_deref());
-    }
+    fn main() { run_proto_bin("h2bench", 44, H2Payloads::build, verify_all, export_h2_payloads, run_all); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     items! {
         #[test] fn h2_payloads_verify_cleanly() { verify_all(&H2Payloads::build()); }
         #[test] fn h2_export_payloads_writes_manifest_and_init_files() {

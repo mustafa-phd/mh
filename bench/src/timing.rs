@@ -1,9 +1,18 @@
 use std::hint::black_box;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 macro_rules! items { ($($i:item)*) => {$($i)*}; }
 
 items! {
+    pub const EXT_WARMUP: Duration = Duration::from_millis(30);
+    pub const EXT_ROUND: Duration = Duration::from_millis(60);
+    pub const EXT_ROUNDS: usize = 5;
+    pub const EXT_BATCH: usize = 64;
+    pub const TSV_HEADER: &str = "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus";
+
+    pub struct ExtPayload { pub kind: String, pub name: String, pub wire_bytes: usize, pub expected_count: usize, pub raw: Vec<u8>, pub init: Option<Vec<u8>> }
+
     pub fn median(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 2] }
     pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, mut f: F) -> f64 {
         assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
@@ -15,5 +24,33 @@ items! {
             start.elapsed().as_secs_f64() / iters as f64 * 1e9
         }).collect();
         median(&mut samples)
+    }
+    pub fn load_manifest(dir: &Path) -> Vec<ExtPayload> {
+        std::fs::read_to_string(dir.join("manifest.tsv")).expect("read manifest.tsv").lines().skip(1).filter(|l| !l.is_empty()).map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            assert!(c.len() >= 5, "malformed manifest line: {l}");
+            let path = dir.join(c[2]);
+            let (wire_bytes, expected_count) = (c[3].parse().expect("invalid wire_bytes"), c[4].parse().expect("invalid expected_count"));
+            let raw = std::fs::read(&path).expect("read payload");
+            assert_eq!(raw.len(), wire_bytes, "payload {} size mismatch", c[1]);
+            let init = std::fs::read(format!("{}.init", path.display())).ok();
+            ExtPayload { kind: c[0].into(), name: c[1].into(), wire_bytes, expected_count, raw, init }
+        }).collect()
+    }
+    pub fn init_ext_bench(bin: &str) -> Vec<ExtPayload> {
+        let Some(dir) = std::env::args().nth(1) else { eprintln!("Usage: {bin} <payload_dir>"); std::process::exit(2); };
+        println!("{TSV_HEADER}");
+        load_manifest(Path::new(&dir))
+    }
+    pub fn print_tsv_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, ns: f64) {
+        println!("{kind}\t{name}\t{parser}\t{wire_bytes}\t{ns:.3}\t{:.4}\t{:.4}\tok", 1e3 / ns, (wire_bytes as f64) / (ns * 1e-9) / 1_073_741_824.0);
+    }
+    pub fn print_tsv_skipped(kind: &str, name: &str, parser: &str, wire_bytes: usize, reason: &str) {
+        println!("{kind}\t{name}\t{parser}\t{wire_bytes}\t0.000\t0.0000\t0.0000\tskipped:{reason}");
+    }
+    pub fn run_ext_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, mut f: impl FnMut() -> usize) {
+        if f() == 0 { eprintln!("PARITY FAIL [{parser}] on {name}"); std::process::exit(1); }
+        let ns = bench_ns_per_iter(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, f);
+        print_tsv_row(kind, name, parser, wire_bytes, ns);
     }
 }

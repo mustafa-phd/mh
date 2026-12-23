@@ -10,6 +10,7 @@ typedef struct {
     struct lshpack_dec dec;
     const unsigned char *buf;
     size_t len;
+    size_t expected_count;
     char decode_buf[4096];
 } LsHpackCtx;
 
@@ -17,7 +18,8 @@ static size_t decode_once(void *vctx) {
     LsHpackCtx *ctx = (LsHpackCtx *)vctx;
     const unsigned char *p = ctx->buf;
     const unsigned char *end = ctx->buf + ctx->len;
-    size_t count = 0;
+    size_t acc = 0;
+    size_t hdrs = 0;
 
     while (p < end) {
         struct lsxpack_header xhdr;
@@ -27,9 +29,13 @@ static size_t decode_once(void *vctx) {
         if (rc != 0) {
             return 0;
         }
-        count += (size_t)xhdr.name_len + (size_t)xhdr.val_len;
+        acc += (size_t)xhdr.name_len + (size_t)xhdr.val_len;
+        hdrs++;
     }
-    return count;
+    if (ctx->expected_count != 0 && hdrs != ctx->expected_count) {
+        return 0;
+    }
+    return acc;
 }
 
 static int init_ctx(void *vctx) {
@@ -38,15 +44,11 @@ static int init_ctx(void *vctx) {
     return 0;
 }
 
-static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
+static void bind_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     LsHpackCtx *ctx = (LsHpackCtx *)vctx;
     ctx->buf = buf;
     ctx->len = len;
-}
-
-static int warm_ctx(void *vctx, const unsigned char *buf, size_t len) {
-    bind_payload(vctx, buf, len);
-    return decode_once(vctx) > 0 ? 0 : 1;
+    ctx->expected_count = expected_count;
 }
 
 static void cleanup_ctx(void *vctx) {
@@ -56,5 +58,5 @@ static void cleanup_ctx(void *vctx) {
 int main(int argc, char **argv) {
     LsHpackCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    return bench_run_codec_suite(argc, argv, "h2", "ls-hpack", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    return bench_run_codec_suite(argc, argv, "h2", "ls-hpack", init_ctx, NULL, bind_payload, decode_once, cleanup_ctx, &ctx);
 }
