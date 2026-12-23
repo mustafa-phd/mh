@@ -1,15 +1,90 @@
 # `marbhttp-h3`
 
-Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC packet & encryption-level lifecycle (RFC 9000 / RFC 9001) crate integrated with `marbhttp-header` and `marbhttp-header-secure`.
+Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet & encryption-level lifecycle (RFC 9000 / RFC 9001) crate integrated with `marbhttp-header` and `marbhttp-header-secure`.
 
 ## Architecture
 
 - **`varint`**: RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) decoder (standard + minimal-length) and encoder.
 - **`quic`**: Full QUIC Long Header (`Initial`, `0-RTT`, `Handshake`, `Retry`, `VersionNegotiation`) and Short Header (`1-RTT`) codecs, `StatelessReset` detector, `CONNECTION_CLOSE` (`0x1c`/`0x1d`) codec, and `QuicLifecycle` state machine (1200B client Initial check, verified-token 3x anti-amplification budget, `h3` ALPN negotiation, `0-RTT` replay guard, key-phase tracking, and connection migration hooks).
-- **`frame`**: RFC 9114 HTTP/3 frame header & typed frame codec, `SETTINGS` iterator, unidirectional stream types, and strict rejection of reserved HTTP/2 frame/setting IDs.
+- **`frame`**: RFC 9114 HTTP/3 frame header & typed frame codec (`parse_h3_frame`, `encode_h3_frame`), `SETTINGS` iterator (`H3SettingsIter`, `encode_h3_settings`), unidirectional stream types (`UniStreamType`), and strict rejection of reserved HTTP/2 frame/setting IDs.
 - **`qpack` & `huffman`**: Complete 99-entry RFC 9204 Appendix A static table, contiguous flat-arena dynamic table with capacity/blocked-stream bounds, encoder/decoder stream instruction codecs, 12-bit 2-symbol Huffman codec, and zero-per-header-alloc `QpackScratch`.
-- **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection), `marbhttp-header` (HTTP/1.1 wire bridge), strict post-trailer and `content-length` / `max_body` enforcement, and leak-free concurrent stream tracking.
-- **`transport`**: Zero-dependency `QuicTransport` trait and `H3TransportDriver` adapter with bounded unidirectional stream tracking, fragmented frame/instruction reassembly, and response sending.
+- **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection) and `marbhttp-header` (HTTP/1.1 wire bridge via `write_http1` / `to_verified_http1`), supporting:
+  - **Server & client roles** (`H3Role::Server` via `H3Connection::new` / `new_established`, and `H3Role::Client` via `H3Connection::new_client` / `new_client_established`).
+  - **`1xx` informational responses** (`H3Event::InformationalResponse` followed by final `H3Event::Response` on client streams).
+  - **Extended CONNECT (RFC 9220)**: opt-in via `H3Config::new().with_enable_connect_protocol(true)` advertising `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) and enforcing `:protocol` bootstrap rules.
+  - Strict post-trailer and `content-length` / `max_body` enforcement, QPACK blocked-stream queueing (`poll_unblocked`), and leak-free concurrent stream tracking.
+- **`transport`**: Zero-dependency `QuicTransport` trait and `H3TransportDriver` adapter with bounded unidirectional stream tracking, fragmented frame/instruction reassembly, automatic QPACK decoder-stream flushing, and high-level `send_request` / `send_response` / `send_headers` / `send_data` / `send_trailers` / `send_goaway` / `reset_stream` helpers.
+
+## Quickstart
+
+### 1-RTT Server: Control `SETTINGS` + Request `HEADERS` + `DATA`
+
+```rust
+use marbhttp_h3::*;
+
+let mut conn = H3Connection::new_established(H3Config::new());
+let mut ctrl = Vec::new();
+UniStreamType::Control.encode(&mut ctrl).unwrap();
+encode_h3_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 65_536 }], &mut ctrl).unwrap();
+let (ty, n0) = conn.open_uni_stream(2, &ctrl).unwrap();
+assert_eq!(ty, UniStreamType::Control);
+assert!(matches!(conn.feed_control_frame(&ctrl[n0..]).unwrap().0, H3Event::Settings(_)));
+
+let (mut enc, mut fs, mut wire) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
+enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"content-length", b"5")], &mut fs, None);
+encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut wire).unwrap();
+encode_h3_frame(&H3Frame::Data { payload: b"hello" }, &mut wire).unwrap();
+
+let (H3Event::RequestHeaders { stream_id, head, fin, .. }, n1) = conn.feed_request_frame(0, &wire, true).unwrap() else { unreachable!() };
+assert_eq!((stream_id, fin, head.content_length, head.method(conn.header_scratch())), (0, false, Some(5), b"POST".as_slice()));
+let (H3Event::Data { data, fin, .. }, _) = conn.feed_request_frame(0, &wire[n1..], true).unwrap() else { unreachable!() };
+assert_eq!((data, fin), (b"hello".as_slice(), true));
+```
+
+### Client & Server: `1xx` Responses, RFC 9220 Extended CONNECT, & `H3TransportDriver`
+
+```rust
+use marbhttp_h3::*;
+
+#[derive(Default)]
+struct BufTransport { bidi: Vec<(u64, Vec<u8>, bool)>, uni: Vec<(u64, Vec<u8>)> }
+impl QuicTransport for BufTransport {
+    type Error = ();
+    fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, ()> { self.uni.push((id, data.to_vec())); Ok(data.len()) }
+    fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, ()> { self.bidi.push((id, data.to_vec(), fin)); Ok(data.len()) }
+    fn close_connection(&mut self, _: H3ErrorCode, _: &[u8]) -> Result<(), ()> { Ok(()) }
+}
+
+let mut sdrv = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true)));
+let mut cdrv = H3TransportDriver::new(H3Connection::new_client_established(H3Config::new().with_enable_connect_protocol(true)));
+let (mut str_tr, mut ctr_tr) = (BufTransport::default(), BufTransport::default());
+
+// Server advertises RFC 9220 SETTINGS_ENABLE_CONNECT_PROTOCOL on Control stream 3
+sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
+let (ctrl_id, ctrl_bytes) = str_tr.uni.remove(0);
+cdrv.process_event(&mut ctr_tr, TransportEvent::UniStreamData { stream_id: ctrl_id, data: &ctrl_bytes, fin: false }, |_, _| {}).unwrap();
+assert!(cdrv.connection().peer_settings().enable_connect_protocol);
+
+// Client sends Extended CONNECT on bidi stream 0; server validates :protocol and sends 103 + 200
+cdrv.send_request(&mut ctr_tr, 0, &[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example.com"), (b":path", b"/session")], None, false).unwrap();
+let (sid, req_bytes, fin) = ctr_tr.bidi.remove(0);
+let mut proto = Vec::new();
+sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: sid, data: &req_bytes, fin }, |ev, c| {
+    if let H3Event::RequestHeaders { head, .. } = ev { proto.extend_from_slice(head.protocol(c.header_scratch()).unwrap()); }
+}).unwrap();
+assert_eq!(proto, b"webtransport");
+
+sdrv.send_headers(&mut str_tr, sid, &[(b":status", b"103"), (b"link", b"</a.js>; rel=preload")], false).unwrap();
+sdrv.send_response(&mut str_tr, sid, &[(b":status", b"200")], None, false).unwrap();
+let mut statuses = Vec::new();
+for (id, bytes, f) in str_tr.bidi.drain(..) {
+    cdrv.process_event(&mut ctr_tr, TransportEvent::BidiStreamData { stream_id: id, data: &bytes, fin: f }, |ev, _| match ev {
+        H3Event::InformationalResponse { head, .. } | H3Event::Response { head, .. } => statuses.push(head.status),
+        _ => {}
+    }).unwrap();
+}
+assert_eq!(statuses, [103, 200]);
+```
 
 ## Integrating with `tokio-quiche`
 
@@ -17,7 +92,7 @@ Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_co
 
 1. Implement `marbhttp_h3::transport::QuicTransport` for your `tokio-quiche` connection/stream handle.
 2. Wrap your `H3Connection` in `H3TransportDriver::new(conn)`.
-3. Feed stream reads as `TransportEvent::UniStreamData` / `TransportEvent::BidiStreamData` into `H3TransportDriver::process_event`, and emit responses via `H3TransportDriver::send_response`.
+3. Feed stream reads as `TransportEvent::UniStreamData` / `TransportEvent::BidiStreamData` into `H3TransportDriver::process_event`, and emit requests/responses via `H3TransportDriver::send_request` / `send_response`.
 
 ## License
 

@@ -1,6 +1,10 @@
 [package]
 name = "bench"
 version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mustafa-phd/mh"
+readme = "README.md"
+description = "Workspace benchmark harnesses, differential fuzzers, and competitor comparisons for marbhttp."
 edition = "2021"
 publish = false
 

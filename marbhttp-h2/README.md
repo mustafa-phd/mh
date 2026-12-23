@@ -1,25 +1,50 @@
 # marbhttp-h2
 
-Zero-dependency, `no_std`-capable (`alloc`) HTTP/2 (RFC 9113) & HPACK (RFC 7541)
-codec integrated with `marbhttp-header` and `marbhttp-header-secure`.
+Zero-dependency, `no_std`-capable (`alloc`) HTTP/2 (RFC 9113), HPACK (RFC 7541),
+and Extended CONNECT (RFC 8441) codec integrated with `marbhttp-header` and
+`marbhttp-header-secure`.
+
+## Architecture
 
 - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`
 - Zero third-party runtime dependencies, MSRV 1.89
-- Zero-copy frame parser/encoder (`frame`), O(1) indexed HPACK encoder &
-  flat-arena decoder (`hpack`), 12-bit 2-symbol static Huffman codec (`huffman`)
-- Strict `marbhttp-header-secure`-aligned HTTP/2 header validation & HTTP/1.1
-  translation (`validate`), including RFC 3986 `:path` checks, underscore-obscured
-  security header rejection, `CONNECT` port enforcement, and RFC 9113 §8.2.3
-  `cookie` folding
-- Hardened server connection state machine (`conn`) with receive window
-  replenishment (`replenish_recv_window`), `CONTINUATION` / Rapid Reset
-  (CVE-2023-44487) / control-frame & empty-`DATA` flood guards, and leak-free
-  rejected-stream handling
-- Cleartext `h2c` prior-knowledge detection and hardened HTTP/1.1 `Upgrade: h2c`
-  handling (`h2c`) that rejects body-bearing upgrades (CWE-444) and safely
-  translates absolute-form targets without promoting query strings into `:path`
+- **`frame`**: Zero-copy RFC 9113 frame parser/encoder (`parse_frame`,
+  `encode_frame`, `encode_settings`, `SettingsIter`, `CLIENT_PREFACE`).
+- **`hpack` & `huffman`**: O(1) indexed HPACK encoder (`HpackEncoder`,
+  `IndexingMode`), flat-arena `HeaderBlockScratch` decoder (`HpackDecoder`),
+  and 12-bit 2-symbol static Huffman codec (`huffman_encode` / `huffman_decode`).
+- **`validate`**: Strict `marbhttp-header-secure`-aligned HTTP/2 request,
+  response, and trailer validation (`validate_h2_request`, `validate_h2_response`,
+  `validate_h2_trailers`) and HTTP/1.1 wire translation (`write_http1`,
+  `to_verified_http1`), including RFC 3986 `:path` checks, underscore-obscured
+  security header rejection, `CONNECT` port enforcement, RFC 8441 `:protocol`
+  validation, and RFC 9113 §8.2.3 `cookie` folding.
+- **`conn`**: Hardened bidirectional connection state machine (`H2Connection`)
+  supporting both **`H2Role::Server`** (`H2Connection::new`) and
+  **`H2Role::Client`** (`H2Connection::new_client` / `with_role`):
+  - Full client/server outbound framing (`write_client_preface`, `send_request`,
+    `send_informational_response`, `send_response`, `send_data`, `send_trailers`,
+    `send_local_settings`, `send_settings_ack`, `send_window_update`,
+    `send_ping`, `send_rst_stream`, `send_goaway`) with automatic
+    `CONTINUATION` splitting when header blocks exceed `max_frame_size`.
+  - **`1xx` informational responses** (`send_informational_response` on server,
+    `H2Event::InformationalResponse` on client) without prematurely closing
+    streams or consuming final response state.
+  - **Extended CONNECT (RFC 8441)**: opt-in via
+    `H2Config::new().with_enable_connect_protocol(true)` advertising
+    `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) and enforcing `:protocol`
+    bootstrap rules on both endpoints.
+  - Receive window replenishment (`replenish_recv_window`), `CONTINUATION` /
+    Rapid Reset (CVE-2023-44487) / control-frame & empty-`DATA` flood guards,
+    and leak-free rejected-stream handling.
+- **`h2c`**: Cleartext `h2c` prior-knowledge detection (`detect_cleartext_protocol`)
+  and hardened HTTP/1.1 `Upgrade: h2c` handling (`H2Connection::from_h2c_upgrade`)
+  that rejects body-bearing upgrades (CWE-444) and safely translates
+  absolute-form targets without promoting query strings into `:path`.
 
 ## Quickstart
+
+### Server: Request `HEADERS` + `DATA` Verification
 
 ```rust
 use marbhttp_h2::{encode_frame, Frame, H2Config, H2Connection, H2Event, HpackEncoder, CLIENT_PREFACE};
@@ -38,6 +63,44 @@ let (H2Event::RequestHeaders { stream_id, head, end_stream }, n) = conn.feed_fra
 assert_eq!((stream_id, end_stream, head.content_length), (1, false, Some(5)));
 let (H2Event::Data { data, end_stream, .. }, _) = conn.feed_frame(&wire[pos + n..]).unwrap() else { unreachable!() };
 assert_eq!((data, end_stream), (b"hello".as_slice(), true));
+```
+
+### Client & Server: `1xx` Informational Responses & RFC 8441 Extended CONNECT
+
+```rust
+use marbhttp_h2::{H2Config, H2Connection, H2Event};
+
+let mut server = H2Connection::new(H2Config::new().with_enable_connect_protocol(true));
+let mut client = H2Connection::new_client(H2Config::new());
+
+let (mut s2c, mut c2s) = (Vec::new(), Vec::new());
+server.send_local_settings(&mut s2c).unwrap();
+let (H2Event::Settings { ack: false }, _) = client.feed_frame(&s2c).unwrap() else { unreachable!() };
+
+client.write_client_preface(&mut c2s).unwrap();
+let sid = client.send_request(
+    &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"ws.example.com"),
+        (b":path", b"/chat"),
+    ],
+    false,
+    &mut c2s,
+).unwrap();
+
+let pos = server.feed_preface(&c2s).unwrap();
+let (H2Event::RequestHeaders { stream_id, head, end_stream }, _) = server.feed_frame(&c2s[pos..]).unwrap() else { unreachable!() };
+assert_eq!((stream_id, end_stream, head.protocol(server.header_scratch())), (sid, false, Some(b"websocket".as_slice())));
+
+s2c.clear();
+server.send_informational_response(sid, &[(b":status", b"103"), (b"link", b"</style.css>; rel=preload")], &mut s2c).unwrap();
+server.send_response(sid, &[(b":status", b"200")], false, &mut s2c).unwrap();
+
+let (H2Event::InformationalResponse { head: info, .. }, n) = client.feed_frame(&s2c).unwrap() else { unreachable!() };
+let (H2Event::Response { head: resp, end_stream, .. }, _) = client.feed_frame(&s2c[n..]).unwrap() else { unreachable!() };
+assert_eq!((info.status, resp.status, end_stream), (103, 200, false));
 ```
 
 ## License
