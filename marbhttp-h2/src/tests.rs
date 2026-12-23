@@ -444,4 +444,201 @@ fn content_length_vs_data_end_stream_mismatch() {
     // Display formatting coverage
     assert!(!format!("{}", H2Error::ContentLengthMismatch).is_empty());
     assert!(!format!("{}", ErrorCode::EnhanceYourCalm).is_empty());
+    assert!(!format!("{}", H2Error::H2cUpgradeDisabled).is_empty());
+    assert!(!format!("{}", H2Error::InvalidH2cUpgrade).is_empty());
+}
+
+fn b64url_encode_no_pad(input: &[u8]) -> Vec<u8> {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(ALPHA[((n >> 18) & 0x3F) as usize]);
+        out.push(ALPHA[((n >> 12) & 0x3F) as usize]);
+        out.push(ALPHA[((n >> 6) & 0x3F) as usize]);
+        out.push(ALPHA[(n & 0x3F) as usize]);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(ALPHA[((n >> 18) & 0x3F) as usize]);
+            out.push(ALPHA[((n >> 12) & 0x3F) as usize]);
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(ALPHA[((n >> 18) & 0x3F) as usize]);
+            out.push(ALPHA[((n >> 12) & 0x3F) as usize]);
+            out.push(ALPHA[((n >> 6) & 0x3F) as usize]);
+        }
+        _ => {}
+    }
+    out
+}
+
+#[test]
+fn h2c_detect_cleartext_protocol_cases() {
+    // Full 24-byte preface (exact and with trailing frame bytes)
+    assert_eq!(detect_cleartext_protocol(CLIENT_PREFACE), CleartextProtocol::H2cPriorKnowledge);
+    let mut with_tail = CLIENT_PREFACE.to_vec();
+    with_tail.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    assert_eq!(detect_cleartext_protocol(&with_tail), CleartextProtocol::H2cPriorKnowledge);
+
+    // Empty and every partial prefix of CLIENT_PREFACE -> Incomplete
+    assert_eq!(detect_cleartext_protocol(b""), CleartextProtocol::Incomplete);
+    for len in 1..CLIENT_PREFACE.len() {
+        assert_eq!(detect_cleartext_protocol(&CLIENT_PREFACE[..len]), CleartextProtocol::Incomplete);
+    }
+
+    // HTTP/1.1 requests -> Http1
+    assert_eq!(detect_cleartext_protocol(b"GET / HTTP/1.1\r\nHost: ex.com\r\n\r\n"), CleartextProtocol::Http1);
+    assert_eq!(detect_cleartext_protocol(b"POST /api HTTP/1.1\r\n"), CleartextProtocol::Http1);
+    assert_eq!(detect_cleartext_protocol(b"PROPFIND /dav HTTP/1.1\r\n"), CleartextProtocol::Http1);
+    assert_eq!(detect_cleartext_protocol(b"GET"), CleartextProtocol::Http1);
+
+    // Invalid PRI prefixes and binary/TLS garbage -> Invalid
+    assert_eq!(detect_cleartext_protocol(b"PRI * HTTP/1.1\r\nHost: ex.com\r\n\r\n"), CleartextProtocol::Invalid);
+    assert_eq!(detect_cleartext_protocol(b"PRI / HTTP/1.1\r\n"), CleartextProtocol::Invalid);
+    assert_eq!(detect_cleartext_protocol(b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n"), CleartextProtocol::Invalid);
+    assert_eq!(detect_cleartext_protocol(b"PRI\x00"), CleartextProtocol::Invalid);
+    assert_eq!(detect_cleartext_protocol(b"\x16\x03\x01\x00\xa5"), CleartextProtocol::Invalid);
+    assert_eq!(detect_cleartext_protocol(b" GET / HTTP/1.1\r\n"), CleartextProtocol::Invalid);
+}
+
+#[test]
+fn h2c_base64url_and_http2_settings_decoding() {
+    let mut out = Vec::new();
+
+    // Empty HTTP2-Settings is valid (0 bytes is a multiple of 6)
+    decode_http2_settings(b"", MIN_MAX_FRAME_SIZE, &mut out).unwrap();
+    assert!(out.is_empty());
+
+    // Valid settings with '-' and '_' base64url chars (e.g. 0xFB, 0xFF)
+    let raw_settings: [u8; 12] = [0x00, 0x03, 0x00, 0x00, 0x00, 0x64, 0x00, 0x04, 0x00, 0x02, 0xFB, 0xFF];
+    let encoded = b64url_encode_no_pad(&raw_settings);
+    assert!(encoded.contains(&b'-') || encoded.contains(&b'_'));
+    decode_http2_settings(&encoded, MIN_MAX_FRAME_SIZE, &mut out).unwrap();
+    assert_eq!(out, raw_settings);
+
+    // Reject '=' padding
+    assert_eq!(decode_base64url_no_pad(b"AAMAAA==", &mut out), Err(H2Error::InvalidH2cUpgrade));
+    assert_eq!(decode_http2_settings(b"AAMAAA==", MIN_MAX_FRAME_SIZE, &mut out), Err(H2Error::InvalidH2cUpgrade));
+
+    // Reject standard base64 '+' and '/' and whitespace
+    assert_eq!(decode_base64url_no_pad(b"AA+A", &mut out), Err(H2Error::InvalidH2cUpgrade));
+    assert_eq!(decode_base64url_no_pad(b"AA/A", &mut out), Err(H2Error::InvalidH2cUpgrade));
+    assert_eq!(decode_base64url_no_pad(b"AA A", &mut out), Err(H2Error::InvalidH2cUpgrade));
+
+    // Reject invalid length (len % 4 == 1) and non-zero trailing bits
+    assert_eq!(decode_base64url_no_pad(b"A", &mut out), Err(H2Error::InvalidH2cUpgrade));
+    assert_eq!(decode_base64url_no_pad(b"AB", &mut out), Err(H2Error::InvalidH2cUpgrade));
+    assert_eq!(decode_base64url_no_pad(b"AAB", &mut out), Err(H2Error::InvalidH2cUpgrade));
+
+    // Reject non-multiple-of-6 payload
+    assert_eq!(decode_http2_settings(b"AAAA", MIN_MAX_FRAME_SIZE, &mut out), Err(H2Error::FrameSizeError));
+
+    // Reject invalid setting values via SettingsIter validation
+    let bad_push = b64url_encode_no_pad(&[0x00, 0x02, 0x00, 0x00, 0x00, 0x02]);
+    assert_eq!(decode_http2_settings(&bad_push, MIN_MAX_FRAME_SIZE, &mut out), Err(H2Error::ProtocolError));
+    let bad_win = b64url_encode_no_pad(&[0x00, 0x04, 0x80, 0x00, 0x00, 0x00]);
+    assert_eq!(decode_http2_settings(&bad_win, MIN_MAX_FRAME_SIZE, &mut out), Err(H2Error::FlowControlError));
+    let bad_mfs = b64url_encode_no_pad(&[0x00, 0x05, 0x00, 0x00, 0x10, 0x00]);
+    assert_eq!(decode_http2_settings(&bad_mfs, MIN_MAX_FRAME_SIZE, &mut out), Err(H2Error::ProtocolError));
+}
+
+#[test]
+fn h2c_upgrade_round_trip_and_security_hardening() {
+    assert_eq!(H2C_UPGRADE_RESPONSE, b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n");
+
+    // 1. Valid h2c HTTP/1.1 upgrade -> Stream 1 HalfClosedRemote + peer Settings applied + Stream 3 handling
+    // AAMAAABkAAQAAgAA => MAX_CONCURRENT_STREAMS=100, INITIAL_WINDOW_SIZE=131072
+    let upgrade_req = b"GET /v1/items?a=1 HTTP/1.1\r\n\
+        Host: api.example.com\r\n\
+        Connection: Upgrade, HTTP2-Settings\r\n\
+        Upgrade: h2c\r\n\
+        HTTP2-Settings: AAMAAABkAAQAAgAA\r\n\
+        X-Trace-Id: abc123\r\n\
+        \r\n";
+
+    let (mut conn, head, consumed) = H2Connection::from_h2c_upgrade(H2Config::new(), upgrade_req).unwrap();
+    assert_eq!(consumed, upgrade_req.len());
+    assert_eq!(conn.last_remote_stream_id(), 1);
+    assert_eq!(conn.stream_state(1), StreamState::HalfClosedRemote);
+    assert_eq!(conn.active_stream_count(), 1);
+    assert_eq!(conn.remote_initial_window_size(), 131_072);
+    assert!(!conn.preface_received());
+    assert_eq!(head.method(conn.header_scratch()), b"GET");
+    assert_eq!(head.scheme(conn.header_scratch()), Some(b"http".as_slice()));
+    assert_eq!(head.authority(conn.header_scratch()), Some(b"api.example.com".as_slice()));
+    assert_eq!(head.path(conn.header_scratch()), Some(b"/v1/items?a=1".as_slice()));
+    let regular: Vec<(&[u8], &[u8])> = head.regular_headers(conn.header_scratch()).iter().map(|h| (h.name.as_slice(conn.header_scratch().buffer()), h.value.as_slice(conn.header_scratch().buffer()))).collect();
+    assert_eq!(regular, vec![(b"x-trace-id".as_slice(), b"abc123".as_slice())]);
+
+    // Stream 1 is HalfClosedRemote: further client DATA on Stream 1 is rejected
+    let mut bad_data = Vec::new();
+    encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: b"x", pad_len: 0 }, &mut bad_data).unwrap();
+    assert_eq!(conn.feed_frame(&bad_data), Err(H2Error::StreamClosed));
+
+    // Server closes Stream 1 after sending response -> Closed
+    conn.close_local(1);
+    assert_eq!(conn.stream_state(1), StreamState::Closed);
+    assert_eq!(conn.active_stream_count(), 0);
+
+    // Client sends 24-byte preface + Stream 3 HEADERS + DATA
+    let mut enc = HpackEncoder::default();
+    let s3_blk = encode_req(&mut enc, &[(b":method", b"POST"), (b":scheme", b"http"), (b":authority", b"api.example.com"), (b":path", b"/v1/next"), (b"content-length", b"2")]);
+    let mut wire = Vec::new();
+    wire.extend_from_slice(CLIENT_PREFACE);
+    encode_frame(&Frame::Headers { stream_id: 3, end_stream: false, end_headers: true, priority: None, header_block: &s3_blk, pad_len: 0 }, &mut wire).unwrap();
+    encode_frame(&Frame::Data { stream_id: 3, end_stream: true, data: b"ok", pad_len: 0 }, &mut wire).unwrap();
+
+    let mut pos = conn.feed_preface(&wire).unwrap();
+    assert!(conn.preface_received());
+    let (ev1, n1) = conn.feed_frame(&wire[pos..]).unwrap();
+    pos += n1;
+    assert!(matches!(ev1, H2Event::RequestHeaders { stream_id: 3, end_stream: false, .. }));
+    let (ev2, _) = conn.feed_frame(&wire[pos..]).unwrap();
+    assert_eq!(ev2, H2Event::Data { stream_id: 3, data: b"ok", end_stream: true });
+    assert_eq!(conn.stream_state(3), StreamState::HalfClosedRemote);
+
+    // 2. Pre-parsed marbhttp_header::span::Request entry point
+    let mut parsed_req = marbhttp_header::span::Request::default();
+    marbhttp_header::span::parse_request(upgrade_req, &mut parsed_req).unwrap();
+    let (conn2, head2) = H2Connection::from_h2c_upgrade_request(H2Config::new(), upgrade_req, &parsed_req).unwrap();
+    assert_eq!(conn2.remote_initial_window_size(), 131_072);
+    assert_eq!(head2.path(conn2.header_scratch()), Some(b"/v1/items?a=1".as_slice()));
+
+    // 3. allow_h2c_upgrade = false
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_allow_h2c_upgrade(false), upgrade_req).unwrap_err(), H2Error::H2cUpgradeDisabled);
+
+    // 4. Reject Upgrade: h2 over cleartext (alone and alongside h2c)
+    let upg_h2 = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), upg_h2).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    let upg_h2_mixed = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2, h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), upg_h2_mixed).unwrap_err(), H2Error::InvalidH2cUpgrade);
+
+    // 5. Reject duplicate HTTP2-Settings and missing HTTP2-Settings
+    let dup_settings = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), dup_settings).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    let no_settings = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), no_settings).unwrap_err(), H2Error::InvalidH2cUpgrade);
+
+    // 6. Reject missing Connection tokens (missing HTTP2-Settings or missing Upgrade)
+    let missing_conn_settings = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), missing_conn_settings).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    let missing_conn_upgrade = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), missing_conn_upgrade).unwrap_err(), H2Error::InvalidH2cUpgrade);
+
+    // 7. Reject smuggling-prone requests: conflicting CL+TE, CONNECT method, HTTP/1.0, incomplete
+    let cl_te = b"POST / HTTP/1.1\r\nHost: ex.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), cl_te).unwrap_err(), H2Error::HeaderSecurity(SecureError::ContentLengthAndTransferEncoding));
+
+    let connect_req = b"CONNECT ex.com:443 HTTP/1.1\r\nHost: ex.com:443\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), connect_req).unwrap_err(), H2Error::InvalidH2cUpgrade);
+
+    let http10_req = b"GET / HTTP/1.0\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), http10_req).unwrap_err(), H2Error::InvalidH2cUpgrade);
+
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &upgrade_req[..20]).unwrap_err(), H2Error::Incomplete);
 }

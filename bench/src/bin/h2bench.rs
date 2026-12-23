@@ -2,7 +2,9 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use bench::bench_ns_per_iter;
-use marbhttp_h2::{encode_frame, validate_h2_request, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder};
+use marbhttp_h2::{
+    detect_cleartext_protocol, encode_frame, validate_h2_request, CleartextProtocol, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, CLIENT_PREFACE,
+};
 use marbhttp_header_secure::SecureConfig;
 
 fn report(name: &str, bytes: usize, ns: f64) {
@@ -130,4 +132,27 @@ fn main() {
         }
     });
     report("e2e H2Connection (HEADERS+HPACK+sec+DATA)", stream_wire.len(), ns_e2e);
+
+    // 9. h2c prior-knowledge cleartext protocol detection (preface & HTTP/1.1)
+    let http1_upgrade = b"GET /v1/users/profile?include=roles&lang=en HTTP/1.1\r\n\
+        Host: api.example.com\r\n\
+        Connection: Upgrade, HTTP2-Settings\r\n\
+        Upgrade: h2c\r\n\
+        HTTP2-Settings: AAMAAABkAAQAAgAA\r\n\
+        User-Agent: marbhttp-h2-bench/0.1\r\n\
+        Accept: application/json\r\n\
+        \r\n";
+
+    let ns_det_h2c = bench_ns_per_iter(warmup, round, rounds, batch * 16, || usize::from(detect_cleartext_protocol(black_box(CLIENT_PREFACE)) == CleartextProtocol::H2cPriorKnowledge));
+    report("h2c detect_cleartext_protocol (preface)", CLIENT_PREFACE.len(), ns_det_h2c);
+
+    let ns_det_h1 = bench_ns_per_iter(warmup, round, rounds, batch * 16, || usize::from(detect_cleartext_protocol(black_box(http1_upgrade)) == CleartextProtocol::Http1));
+    report("h2c detect_cleartext_protocol (HTTP/1.1)", http1_upgrade.len(), ns_det_h1);
+
+    // 10. h2c HTTP/1.1 Upgrade end-to-end (parse + header-secure + base64url + Settings + Stream 1)
+    let ns_h2c_upg = bench_ns_per_iter(warmup, round, rounds, batch, || {
+        let (conn, head, consumed) = H2Connection::from_h2c_upgrade(h2_cfg, black_box(http1_upgrade)).unwrap();
+        consumed + head.header_count + conn.remote_initial_window_size() as usize
+    });
+    report("h2c upgrade e2e (HTTP/1.1 -> H2Connection)", http1_upgrade.len(), ns_h2c_upg);
 }
