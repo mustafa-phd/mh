@@ -2,78 +2,43 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use bench::{
-    bench_ns_per_iter, build_http_request_payloads, finish_benchmark, init_baseline_cli,
+    bench_ns_per_iter, build_http_request_payloads, finish_or_exit, init_baseline_cli,
     parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure,
     BenchReport, BenchRole,
 };
 
-const WARMUP: Duration = Duration::from_millis(30);
-const ROUND_DUR: Duration = Duration::from_millis(200);
-const ROUNDS: usize = 5;
-const BATCH_SIZE: usize = 64;
-
-fn bench_one(
-    label: &str,
-    name: &str,
-    buf: &[u8],
-    role: BenchRole,
-    print_output: bool,
-    report: &mut BenchReport,
-    f: &mut dyn FnMut(&[u8]) -> usize,
+fn run(
+    rep: &mut BenchReport,
+    pr: bool,
+    l: &str,
+    n: &str,
+    r: BenchRole,
+    b: &[u8],
+    mut f: impl FnMut(&[u8]) -> usize,
 ) {
-    let m = bench_ns_per_iter(WARMUP, ROUND_DUR, ROUNDS, BATCH_SIZE, || f(black_box(buf)));
-    if print_output {
-        println!("{name:<10} len={:<5} {m:>7.1}ns", buf.len());
+    let m = bench_ns_per_iter(Duration::from_millis(30), Duration::from_millis(200), 5, 64, || {
+        f(black_box(b))
+    });
+    if pr {
+        println!("{n:<10} len={:<5} {m:>7.1}ns", b.len());
     }
-    report.push_with_role(format!("{label}/{name}"), buf.len(), m, role);
+    rep.push_with_role(format!("{l}/{n}"), b.len(), m, r);
 }
 
 fn main() {
-    let Some((cli, preloaded_baseline)) = init_baseline_cli("allbench") else {
-        return;
-    };
-    let (print_output, mut report) = (!cli.json, BenchReport::new("allbench"));
-    for (label, buf) in &build_http_request_payloads("med150", false) {
-        if print_output {
-            println!("== {label} len={}", buf.len());
+    let Some((cli, pre)) = init_baseline_cli("allbench") else { return };
+    let (pr, mut rep, mut out) =
+        (!cli.json, BenchReport::new("allbench"), marbhttp_header::span::Request::default());
+    let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
+    for (l, buf) in &build_http_request_payloads("med150", false) {
+        if pr {
+            println!("== {l} len={}", buf.len());
         }
-        let (b, mut out) = (buf.as_slice(), marbhttp_header::span::Request::default());
-        bench_one(label, "marb-norm", b, BenchRole::Gated, print_output, &mut report, &mut |x| {
-            parse_marb_normal(x, &mut out)
-        });
-        bench_one(label, "marb-secure", b, BenchRole::Gated, print_output, &mut report, &mut |x| {
-            parse_marb_secure(x, &mut out)
-        });
-        bench_one(
-            label,
-            "marb-lazy",
-            b,
-            BenchRole::Gated,
-            print_output,
-            &mut report,
-            &mut parse_marb_lazy,
-        );
-        bench_one(
-            label,
-            "marb-lazyH",
-            b,
-            BenchRole::Gated,
-            print_output,
-            &mut report,
-            &mut parse_marb_lazy_host,
-        );
-        bench_one(
-            label,
-            "httparse",
-            b,
-            BenchRole::Reference,
-            print_output,
-            &mut report,
-            &mut parse_httparse,
-        );
+        run(&mut rep, pr, l, "marb-norm", g, buf, |x| parse_marb_normal(x, &mut out));
+        run(&mut rep, pr, l, "marb-secure", g, buf, |x| parse_marb_secure(x, &mut out));
+        run(&mut rep, pr, l, "marb-lazy", g, buf, parse_marb_lazy);
+        run(&mut rep, pr, l, "marb-lazyH", g, buf, parse_marb_lazy_host);
+        run(&mut rep, pr, l, "httparse", rf, buf, parse_httparse);
     }
-    let code = finish_benchmark(&cli, &report, preloaded_baseline.as_ref());
-    if code != 0 {
-        std::process::exit(code);
-    }
+    finish_or_exit(&cli, &rep, pre.as_ref());
 }

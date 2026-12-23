@@ -14,19 +14,15 @@ pub fn bench_ns_per_iter<F: FnMut() -> usize>(
     mut f: F,
 ) -> f64 {
     assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
-
     if !warmup.is_zero() {
-        let warm_start = Instant::now();
-        while warm_start.elapsed() < warmup {
+        let t = Instant::now();
+        while t.elapsed() < warmup {
             black_box(f());
         }
     }
-
     let mut samples = Vec::with_capacity(rounds);
     for _ in 0..rounds {
-        let mut iters = 0u64;
-        let mut acc = 0usize;
-        let start = Instant::now();
+        let (mut iters, mut acc, start) = (0u64, 0usize, Instant::now());
         loop {
             for _ in 0..batch_size {
                 acc = acc.wrapping_add(black_box(f()));
@@ -37,9 +33,7 @@ pub fn bench_ns_per_iter<F: FnMut() -> usize>(
             }
         }
         black_box(acc);
-        let secs = start.elapsed().as_secs_f64();
-        samples.push(secs / iters as f64 * 1e9);
+        samples.push(start.elapsed().as_secs_f64() / iters as f64 * 1e9);
     }
-
     median(&mut samples)
 }
