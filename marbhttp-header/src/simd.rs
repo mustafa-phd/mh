@@ -236,11 +236,12 @@ def_items! {
                     let mut vstart = colon_pos + 1;
                     // SAFETY: `vstart <= eol_pos < total`.
                     vstart += (unsafe { *buf.get_unchecked(vstart) } == b' ') as usize;
-                    // SAFETY: `vstart < eol_pos < total`.
-                    while vstart < eol_pos && unsafe { *buf.get_unchecked(vstart) } <= b' ' { vstart += 1; }
                     let mut vend = eol_pos;
-                    // SAFETY: `vend > vstart` implies `vend - 1 < total`.
-                    while vend > vstart && unsafe { *buf.get_unchecked(vend - 1) } <= 32 { vend -= 1; }
+                    // SAFETY: `vstart < vend <= eol_pos < total`.
+                    if vstart < vend && (unsafe { *buf.get_unchecked(vstart) } <= b' ' || unsafe { *buf.get_unchecked(vend - 1) } <= 32) {
+                        while vstart < vend && unsafe { *buf.get_unchecked(vstart) } <= b' ' { vstart += 1; }
+                        while vend > vstart && unsafe { *buf.get_unchecked(vend - 1) } <= 32 { vend -= 1; }
+                    }
                     // SAFETY: `hcur < hend`, `pos..colon_pos` are valid ASCII tchars, and `vstart..vend` are in bounds.
                     unsafe { <$O>::write_at(hcur, buf, pos, colon_pos, vstart, vend); }
                     pos = next_pos;
@@ -425,107 +426,97 @@ def_items! {
         };
     }
     #[cfg(target_arch = "x86_64")]
-    #[cold] #[inline(never)]
-    unsafe fn parse_request_short_fallback<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut RequestHead, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> {
-        // SAFETY: delegates to full SIMD dispatch on non-fast-path short inputs.
-        unsafe { dispatch_parse_out_simd::<O>(buf, out, headers) }
-    }
-    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn parse_request_short_fast<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut RequestHead, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> {
+    pub(crate) unsafe fn parse_request_short_fast<'b, O: HeaderOut<'b>>(buf: &'b [u8], headers: &mut [MaybeUninit<O::Item>]) -> Option<(usize, u32, u8, usize)> {
         let (total, ptr) = (buf.len(), buf.as_ptr());
         // Ultra-compact inline fast-path for common `GET <short-path> HTTP/1.x\r\n<alpha-headers>\r\n\r\n` (32..=80B).
-        // Any uncommon syntax (non-GET, long path, hyphenated header name, bare LF, OWS quirks, errors) falls back out-of-line.
+        // Compute SSE2 `val_mask` for `16..total` from constant base 16 so loads issue in parallel with request-line parsing.
+        // SAFETY: caller guarantees `32 <= total <= 80`, so all 16B loads at `16`, `32`, `48`, `total - 16` are in bounds.
+        let val_mask: u64 = unsafe {
+            let (v1f, v7f) = (_mm_set1_epi8(0x1f), _mm_set1_epi8(127));
+            let m16 = |p: *const u8| -> u32 {
+                let d = _mm_loadu_si128(p as *const __m128i);
+                _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8(d, v1f), d), _mm_cmpeq_epi8(d, v7f))) as u32
+            };
+            let m0 = m16(ptr.add(16)) as u64;
+            if total <= 48 {
+                m0 | (((m16(ptr.add(total - 16)) >> (48 - total)) as u64) << 16)
+            } else {
+                let m1 = (m16(ptr.add(32)) as u64) << 16;
+                if total <= 64 {
+                    m0 | m1 | (((m16(ptr.add(total - 16)) >> (64 - total)) as u64) << 32)
+                } else {
+                    m0 | m1 | ((m16(ptr.add(48)) as u64) << 32) | (((m16(ptr.add(total - 16)) >> (80 - total)) as u64) << 48)
+                }
+            }
+        };
         // SAFETY: caller guarantees `total >= 32`.
-        if unsafe { core::ptr::read_unaligned(ptr as *const u32) }.to_le() != u32::from_le_bytes(*b"GET ") {
-            // SAFETY: delegates to full parser.
-            return unsafe { parse_request_short_fallback::<O>(buf, out, headers) };
-        }
+        if unsafe { core::ptr::read_unaligned(ptr as *const u32) }.to_le() != u32::from_le_bytes(*b"GET ") { return None; }
         // SAFETY: `4 + 8 = 12 <= 32 <= total`.
         let pstop = crate::span::path_stop_mask(unsafe { core::ptr::read_unaligned(ptr.add(4) as *const u64) }.to_le());
-        if pstop == 0 {
-            // SAFETY: delegates to full parser.
-            return unsafe { parse_request_short_fallback::<O>(buf, out, headers) };
-        }
+        if pstop == 0 { return None; }
         let pe = 4 + ((pstop.trailing_zeros() as usize) >> 3);
         // SAFETY: `pe < 12 <= total` and `pe + 11 <= 23 <= 32 <= total`.
-        if pe == 4 || unsafe { *ptr.add(pe) } != b' ' {
-            // SAFETY: delegates to full parser.
-            return unsafe { parse_request_short_fallback::<O>(buf, out, headers) };
-        }
+        if pe == 4 || unsafe { *ptr.add(pe) } != b' ' { return None; }
         // SAFETY: `pe + 11 <= 23 <= total`, so `pe + 1..pe + 11` is in bounds.
         let vw = unsafe { core::ptr::read_unaligned(ptr.add(pe + 1) as *const u64) }.to_le();
         let nl = unsafe { core::ptr::read_unaligned(ptr.add(pe + 9) as *const u16) }.to_le();
-        if ((vw ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56)) != 0 || nl != u16::from_le_bytes(*b"\r\n") {
-            // SAFETY: delegates to full parser.
-            return unsafe { parse_request_short_fallback::<O>(buf, out, headers) };
-        }
+        if ((vw ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56)) != 0 || nl != u16::from_le_bytes(*b"\r\n") { return None; }
         let ver = ((vw >> 56) & 1) as u8;
         let mut pos = pe + 11;
-        // SAFETY: SSE2 is mandatory on x86_64.
-        let (v1f, v7f) = unsafe { (_mm_set1_epi8(0x1f), _mm_set1_epi8(127)) };
         let hcap = headers.len();
         let mut hcur = headers.as_mut_ptr().cast::<O::Item>();
         // SAFETY: `hcap` is the exact length of the slice starting at `hcur`.
         let hend = unsafe { hcur.add(hcap) };
         loop {
-            if pos + 2 > total { return unsafe { parse_request_short_fallback::<O>(buf, out, headers) }; }
+            if pos + 2 > total { return None; }
             // SAFETY: `pos + 2 <= total`.
             if unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u16) }.to_le() == u16::from_le_bytes(*b"\r\n") {
                 pos += 2;
                 break;
             }
-            if hcur >= hend || pos + 8 > total { return unsafe { parse_request_short_fallback::<O>(buf, out, headers) }; }
+            if hcur >= hend || pos + 8 > total { return None; }
             // SAFETY: `pos + 8 <= total`.
             let w = unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u64) }.to_le();
             let lo = w | 0x2020_2020_2020_2020;
             let non_alpha = (w | lo.wrapping_sub(0x6161_6161_6161_6161) | lo.wrapping_add(0x0505_0505_0505_0505)) & 0x8080_8080_8080_8080;
-            if non_alpha == 0 { return unsafe { parse_request_short_fallback::<O>(buf, out, headers) }; }
+            if non_alpha == 0 { return None; }
             let k = (non_alpha.trailing_zeros() as usize) >> 3;
             let cp = pos + k;
             // SAFETY: `cp < pos + 8 <= total`.
-            if k == 0 || unsafe { *ptr.add(cp) } != b':' { return unsafe { parse_request_short_fallback::<O>(buf, out, headers) }; }
-            let mut sp = cp + 1;
-            let eol_pos = loop {
-                let (bp, shift) = if total - sp >= 16 { (sp, 0usize) } else { (total - 16, 16 - (total - sp)) };
-                // SAFETY: SSE2 is mandatory on x86_64 and caller guarantees `total >= 32`, so `bp + 16 <= total`.
-                let m = unsafe {
-                    let d = _mm_loadu_si128(ptr.add(bp) as *const __m128i);
-                    (_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8(d, v1f), d), _mm_cmpeq_epi8(d, v7f))) as u32) >> shift
-                };
-                if m != 0 {
-                    let at = sp + m.trailing_zeros() as usize;
-                    if at + 2 <= total && unsafe { core::ptr::read_unaligned(ptr.add(at) as *const u16) }.to_le() == u16::from_le_bytes(*b"\r\n") {
-                        break at;
-                    }
-                    return unsafe { parse_request_short_fallback::<O>(buf, out, headers) };
-                }
-                sp = bp + 16;
-                if sp >= total { return unsafe { parse_request_short_fallback::<O>(buf, out, headers) }; }
-            };
-            let mut vstart = cp + 1;
-            // SAFETY: `vstart <= eol_pos < total`.
-            vstart += (unsafe { *ptr.add(vstart) } == b' ') as usize;
-            if (vstart < eol_pos && unsafe { *ptr.add(vstart) } <= b' ') || (eol_pos > vstart && unsafe { *ptr.add(eol_pos - 1) } <= 32) {
-                return unsafe { parse_request_short_fallback::<O>(buf, out, headers) };
-            }
+            if k == 0 || unsafe { *ptr.add(cp) } != b':' { return None; }
+            let sp = cp + 1;
+            if sp >= total { return None; }
+            let m = val_mask >> (sp - 16);
+            if m == 0 { return None; }
+            let eol_pos = sp + m.trailing_zeros() as usize;
+            // SAFETY: `eol_pos + 2 <= total` checked before unaligned `u16` load.
+            if eol_pos + 2 > total || unsafe { core::ptr::read_unaligned(ptr.add(eol_pos) as *const u16) }.to_le() != u16::from_le_bytes(*b"\r\n") { return None; }
+            // SAFETY: `sp <= eol_pos < total`.
+            let vstart = sp + (unsafe { *ptr.add(sp) } == b' ') as usize;
+            if vstart < eol_pos && (unsafe { *ptr.add(vstart) } <= b' ' || unsafe { *ptr.add(eol_pos - 1) } <= 32) { return None; }
             // SAFETY: `hcur < hend`, `pos..cp` are valid ASCII alpha tchars, and `vstart..eol_pos` are in bounds.
             unsafe { O::write_at(hcur, buf, pos, cp, vstart, eol_pos); }
             pos = eol_pos + 2;
             // SAFETY: `hcur < hend`.
             hcur = unsafe { hcur.add(1) };
         }
-        (out.method, out.path, out.version) = (Span { off: 0, len: 3 }, Span { off: 4, len: (pe - 4) as u32 }, ver);
         // SAFETY: `hcur <= hend` and both derive from `headers`.
-        out.count = hcap - (unsafe { hend.offset_from(hcur) as usize });
-        Ok(pos)
+        Some((pos, (pe - 4) as u32, ver, hcap - (unsafe { hend.offset_from(hcur) as usize })))
     }
     define_dispatch! { fn dispatch_parse_out_simd<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut RequestHead, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> { parse_request_tight_small::<O>, parse_request_tight::<O>, parse_request_avx2_small::<O>, parse_request_avx2::<O>, parse_request_sse42::<O>, parse_request_neon::<O>, scalar_parse_request::<O> } }
+    #[inline(always)] pub(crate) unsafe fn dispatch_parse_simd(buf: &[u8], out: &mut RequestHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> {
+        // SAFETY: delegates to `dispatch_parse_out_simd` with `SpanOut`.
+        unsafe { dispatch_parse_out_simd::<SpanOut>(buf, out, headers) }
+    }
     #[inline(always)] pub(crate) unsafe fn dispatch_parse_out<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut RequestHead, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> {
         #[cfg(target_arch = "x86_64")]
-        if (32..=63).contains(&buf.len()) {
-            // SAFETY: SSE2 is baseline on x86_64 and `buf.len() >= 32`.
-            return unsafe { parse_request_short_fast::<O>(buf, out, headers) };
+        if (32..=80).contains(&buf.len()) {
+            // SAFETY: SSE2 is baseline on x86_64 and `32 <= buf.len() <= 80`.
+            if let Some((pos, plen, ver, cnt)) = unsafe { parse_request_short_fast::<O>(buf, headers) } {
+                (out.method, out.path, out.version, out.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen }, ver, cnt);
+                return Ok(pos);
+            }
         }
         // SAFETY: delegates to SIMD dispatch.
         unsafe { dispatch_parse_out_simd::<O>(buf, out, headers) }

@@ -808,14 +808,30 @@ def_items! {
         Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m)))
     }
     macro_rules! define_msg_pipeline {
+        (@short_fast , $b:ident, $o:ident) => {
+            #[cfg(target_arch = "x86_64")]
+            if (32..=80).contains(&$b.len()) {
+                // SAFETY: SSE2 is baseline on x86_64 and `32 <= $b.len() <= 80`.
+                if let Some((pos, plen, ver, cnt)) = unsafe { crate::simd::parse_request_short_fast::<crate::simd::SpanOut>($b, headers_as_uninit_mut(&mut $o.headers)) } {
+                    let prev = $o.count;
+                    ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen }, ver, cnt);
+                    if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); }
+                    return Ok(pos);
+                }
+            }
+        };
+        (@short_fast $len:ident, $b:ident, $o:ident) => {};
+        (@dispatch_inline , $d:path) => { crate::simd::dispatch_parse_simd };
+        (@dispatch_inline $len:ident, $d:path) => { $d };
         ($H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $scr:ident, $cfgin:ident, $fnew:path, $comp:ident,
          $parse:ident, $wh:ident, $wu:ident, $res:ident, $rwh:ident, $cf:ident, $cfwh:ident, $cfwu:ident, $cr:ident, $crwh:ident,
          $sraw:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $sdres:ident $(, $len:ident)?) => {
             /// Parses an HTTP/1.x message head into inline storage `o`.
             // SAFETY: `$d` verifies CPU features and writes `<= o.headers.len()` headers.
             #[inline(always)] pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> {
+                define_msg_pipeline!(@short_fast $($len)?, b, o);
                 let mut h = <$H>::default();
-                let r = match unsafe { $d(capped_head(b), &mut h, headers_as_uninit_mut(&mut o.headers)) } {
+                let r = match unsafe { define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, headers_as_uninit_mut(&mut o.headers)) } {
                     Ok(n) => Ok(n),
                     Err(e) => { $rh(&mut h); Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)) }
                 };
