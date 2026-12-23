@@ -35,147 +35,8 @@ Options:
 EOF
 }
 
-# Helper: verify SHA-256 digest of a downloaded archive before extraction.
-# Fails closed if the expected digest is missing/malformed, no hash tool is
-# available, or the actual digest does not match.
-verify_sha256() {
-    local file_path="$1"
-    local expected_sha256="$2"
-
-    if [[ -z "${expected_sha256}" ]]; then
-        echo "[error] SHA-256 verification failed: missing expected sha256 digest for '${file_path}'" >&2
-        return 1
-    fi
-    if [[ ! "${expected_sha256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-        echo "[error] SHA-256 verification failed: malformed expected sha256 digest '${expected_sha256}'" >&2
-        return 1
-    fi
-    if [[ ! -f "${file_path}" ]]; then
-        echo "[error] SHA-256 verification failed: archive '${file_path}' not found" >&2
-        return 1
-    fi
-
-    local actual_sha256=""
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual_sha256="$(sha256sum "${file_path}" | awk '{print tolower($1)}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        actual_sha256="$(shasum -a 256 "${file_path}" | awk '{print tolower($1)}')"
-    else
-        echo "[error] SHA-256 verification failed: neither 'sha256sum' nor 'shasum' found in PATH" >&2
-        return 1
-    fi
-
-    local expected_lower
-    expected_lower="$(printf '%s' "${expected_sha256}" | tr '[:upper:]' '[:lower:]')"
-    if [[ "${actual_sha256}" != "${expected_lower}" ]]; then
-        echo "[error] SHA-256 mismatch for '${file_path}': expected ${expected_lower}, got ${actual_sha256}" >&2
-        return 1
-    fi
-}
-
-# Helper: load pinned fields for a competitor from sources.json as TSV
-load_source_spec() {
-    local comp_name="$1"
-    local fields_csv="$2"
-    local sources_file="${3:-${SCRIPT_DIR}/sources.json}"
-    local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"
-    if [[ -z "${py_bin}" ]]; then
-        echo "[error] 'python3' not found in PATH; cannot read ${sources_file}" >&2
-        return 1
-    fi
-    "${py_bin}" - "${comp_name}" "${fields_csv}" "${sources_file}" <<'PY'
-import json
-import sys
-
-comp_name, fields_csv, path = sys.argv[1], sys.argv[2], sys.argv[3]
-fields = [f for f in fields_csv.split(",") if f]
-with open(path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
-
-for comp in data.get("competitors", []):
-    if comp.get("name") == comp_name:
-        values = [comp.get(f) or "" for f in fields]
-        if not all(values):
-            sys.stderr.write(
-                f"[error] {comp_name} entry in {path} is missing required {'/'.join(fields)} fields\n"
-            )
-            sys.exit(1)
-        print("\t".join(values))
-        sys.exit(0)
-
-sys.stderr.write(f"[error] {comp_name} entry not found in {path}\n")
-sys.exit(1)
-PY
-}
-
-# Helper: load pinned llhttp url, ref, and sha256 from sources.json (TSV: url\tref\tsha256)
-load_llhttp_source_spec() {
-    load_source_spec "llhttp" "url,ref,sha256" "${1:-${SCRIPT_DIR}/sources.json}"
-}
-
-# Helper: load pinned git url and ref for a competitor from sources.json (TSV: url\tref)
-load_git_source_spec() {
-    load_source_spec "$1" "url,ref" "${2:-${SCRIPT_DIR}/sources.json}"
-}
-
-# Helper: verify picohttpparser-avx2 source contains __AVX2__ guards and _mm256_ intrinsics.
-verify_picohttpparser_avx2_source() {
-    local src_file="$1"
-    if [[ ! -f "${src_file}" ]]; then
-        echo "[error] picohttpparser-avx2 verification failed: source file '${src_file}' not found" >&2
-        return 1
-    fi
-    if ! grep -q '__AVX2__' "${src_file}"; then
-        echo "[error] picohttpparser-avx2 verification failed: '${src_file}' does not reference __AVX2__" >&2
-        return 1
-    fi
-    if ! grep -q '_mm256_' "${src_file}"; then
-        echo "[error] picohttpparser-avx2 verification failed: '${src_file}' does not contain _mm256_ intrinsics" >&2
-        return 1
-    fi
-}
-
-# Helper: check whether the C compiler defines __AVX2__ under -march=native on this host CPU.
-compiler_supports_avx2() {
-    local cc_bin="$1"
-    local defines=""
-    defines="$("${cc_bin}" -march=native -dM -E - < /dev/null 2>/dev/null)" || return 1
-    grep -q '#define __AVX2__' <<< "${defines}"
-}
-
-# Helper: verify SHA-256 of an llhttp release tarball BEFORE extracting it to dest.
-extract_llhttp_tarball() {
-    local archive_path="$1"
-    local expected_sha256="$2"
-    local dest="$3"
-    local tag="$4"
-
-    verify_sha256 "${archive_path}" "${expected_sha256}" || return 1
-
-    local expected_lower
-    expected_lower="$(printf '%s' "${expected_sha256}" | tr '[:upper:]' '[:lower:]')"
-    local extract_tmp="${dest}.extract.tmp.$$"
-    rm -rf "${extract_tmp}"
-    mkdir -p "${extract_tmp}" || return 1
-
-    if ! tar -xzf "${archive_path}" -C "${extract_tmp}"; then
-        rm -rf "${extract_tmp}"
-        echo "[error] failed to extract verified llhttp archive '${archive_path}'" >&2
-        return 1
-    fi
-
-    local extracted_dirs=("${extract_tmp}"/llhttp-*)
-    if [[ ${#extracted_dirs[@]} -ne 1 ]] || [[ ! -d "${extracted_dirs[0]}" ]]; then
-        rm -rf "${extract_tmp}"
-        echo "[error] unexpected directory layout inside llhttp archive '${archive_path}'" >&2
-        return 1
-    fi
-
-    rm -rf "${dest}"
-    mv "${extracted_dirs[0]}" "${dest}" || { rm -rf "${extract_tmp}"; return 1; }
-    rmdir "${extract_tmp}" || return 1
-    echo "${tag}:${expected_lower}" > "${dest}/.pinned_ref"
-}
+# shellcheck source=bench/competitors_ext/common.sh
+source "${SCRIPT_DIR}/common.sh"
 
 main() {
 local MERGE_ARGS=()
@@ -306,6 +167,33 @@ emit_competitor_skipped() {
     } > "${out_tsv}"
 }
 
+# Helper: log a skip message and emit a skipped TSV for a competitor
+skip_competitor() {
+    local parser="$1"
+    local reason="$2"
+    local message="$3"
+    local out_tsv="$4"
+    echo "[skip] ${parser}: ${message}" >&2
+    emit_competitor_skipped "${parser}" "${reason}" "${out_tsv}"
+}
+
+# Helper: require a compiler binary or skip the competitor
+require_compiler() {
+    local bin="$1"
+    local parser="$2"
+    local reason="$3"
+    local message="$4"
+    local out_tsv="$5"
+    if [[ -z "${bin}" ]]; then
+        skip_competitor "${parser}" "${reason}" "${message}" "${out_tsv}"
+        return 1
+    fi
+}
+
+require_c_compiler() {
+    require_compiler "${CC_BIN}" "$1" "missing_c_compiler" "no C compiler (gcc/clang) found in PATH" "$2"
+}
+
 # Helper: fetch pinned git repo
 fetch_git_pinned() {
     local name="$1"
@@ -343,7 +231,7 @@ fetch_llhttp() {
     local expected_sha256=""
     IFS=$'\t' read -r url tag expected_sha256 <<< "${spec}"
     local expected_lower
-    expected_lower="$(printf '%s' "${expected_sha256}" | tr '[:upper:]' '[:lower:]')"
+    expected_lower="$(normalize_sha256 "${expected_sha256}")"
     local pinned_marker="${tag}:${expected_lower}"
     local dest="${SRC_DIR}/llhttp"
 
@@ -393,11 +281,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
     out_tsv="${RESULT_DIR}/10_${comp}.tsv"
     case "$comp" in
         picohttpparser)
-            if [[ -z "$CC_BIN" ]]; then
-                echo "[skip] picohttpparser: no C compiler (gcc/clang) found in PATH" >&2
-                emit_competitor_skipped "picohttpparser" "missing_c_compiler" "${out_tsv}"
-                continue
-            fi
+            require_c_compiler "picohttpparser" "${out_tsv}" || continue
             fetch_git_from_sources "picohttpparser"
             echo "[build] picohttpparser (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -Wall -Wextra \
@@ -411,14 +295,10 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             ;;
 
         picohttpparser-avx2)
-            if [[ -z "$CC_BIN" ]]; then
-                echo "[skip] picohttpparser-avx2: no C compiler (gcc/clang) found in PATH" >&2
-                emit_competitor_skipped "picohttpparser-avx2" "missing_c_compiler" "${out_tsv}"
-                continue
-            fi
+            require_c_compiler "picohttpparser-avx2" "${out_tsv}" || continue
             if ! compiler_supports_avx2 "${CC_BIN}"; then
-                echo "[skip] picohttpparser-avx2: host CPU/compiler (${CC_BIN} -march=native) does not define __AVX2__" >&2
-                emit_competitor_skipped "picohttpparser-avx2" "missing_avx2_cpu" "${out_tsv}"
+                skip_competitor "picohttpparser-avx2" "missing_avx2_cpu" \
+                    "host CPU/compiler (${CC_BIN} -march=native) does not define __AVX2__" "${out_tsv}"
                 continue
             fi
             fetch_git_from_sources "picohttpparser-avx2"
@@ -436,11 +316,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             ;;
 
         llhttp)
-            if [[ -z "$CC_BIN" ]]; then
-                echo "[skip] llhttp: no C compiler (gcc/clang) found in PATH" >&2
-                emit_competitor_skipped "llhttp" "missing_c_compiler" "${out_tsv}"
-                continue
-            fi
+            require_c_compiler "llhttp" "${out_tsv}" || continue
             fetch_llhttp
             echo "[build] llhttp (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native \
@@ -456,11 +332,7 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             ;;
 
         h3)
-            if [[ -z "$CC_BIN" ]]; then
-                echo "[skip] h3: no C compiler (gcc/clang) found in PATH" >&2
-                emit_competitor_skipped "h3" "missing_c_compiler" "${out_tsv}"
-                continue
-            fi
+            require_c_compiler "h3" "${out_tsv}" || continue
             fetch_git_from_sources "h3"
             echo "[build] h3 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native \
@@ -476,11 +348,8 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             ;;
 
         uWebSockets)
-            if [[ -z "$CXX_BIN" ]]; then
-                echo "[skip] uWebSockets: no C++20 compiler (g++/clang++) found in PATH" >&2
-                emit_competitor_skipped "uWebSockets" "missing_cpp20_compiler" "${out_tsv}"
-                continue
-            fi
+            require_compiler "${CXX_BIN}" "uWebSockets" "missing_cpp20_compiler" \
+                "no C++20 compiler (g++/clang++) found in PATH" "${out_tsv}" || continue
             fetch_git_from_sources "uWebSockets"
             echo "[build] uWebSockets (${CXX_BIN} -std=c++20 -O3 -march=native)..." >&2
             "${CXX_BIN}" -std=c++20 -O3 -march=native \
@@ -493,11 +362,8 @@ for comp in "${SELECTED_EXTERNAL[@]}"; do
             ;;
 
         hparse)
-            if [[ -z "$ZIG_BIN" ]]; then
-                echo "[skip] hparse: 'zig' compiler not found in PATH (nikneym/hparse is written in Zig >= 0.15)" >&2
-                emit_competitor_skipped "hparse" "missing_zig_compiler" "${out_tsv}"
-                continue
-            fi
+            require_compiler "${ZIG_BIN}" "hparse" "missing_zig_compiler" \
+                "'zig' compiler not found in PATH (nikneym/hparse is written in Zig >= 0.15)" "${out_tsv}" || continue
             fetch_git_from_sources "hparse"
             echo "[build] hparse (zig build-exe -OReleaseFast -mcpu=native)..." >&2
             "${ZIG_BIN}" build-exe \

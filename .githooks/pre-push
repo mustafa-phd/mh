@@ -11,3 +11,10 @@ run_step() {
 
 run_step cargo test --release --workspace
 run_step cargo test --workspace --doc
+run_step cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+run_step bash bench/competitors_ext/test_llhttp_sha256.sh
+run_step bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
+run_step python3 -m unittest bench/competitors_ext/test_merge_report.py
+run_step rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+# Note: `cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml` is deferred until
+# Wave 6B fixes borrow errors in marbhttp-header/fuzz/fuzz_targets/decode_body_secure.rs.

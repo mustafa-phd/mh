@@ -1,16 +1,17 @@
 # Verification (2026-10-27)
 
-Tree: generic header cap (`FastRequestN<N>`, `FastRequest = FastRequestN<48>`).
+Tree: generic header cap (`marbhttp_header::span::RequestN<N>`, `Request = RequestN<48>`, `ResponseN<N>`, `Response = ResponseN<48>`).
 Toolchains: stable rustc 1.99.0, nightly rustc 1.101.0 (2026-09-30) for Miri/ASan.
 Zero memory errors and zero UB in every run below. No run reported
 an AddressSanitizer error, a Miri UB error, or a test failure.
 
 ## Normal tests + differential fuzz
 
-- `cargo test --release` and `cargo test` (debug), all four crates:
-  marbhttp-header 172 + 263, marbhttp-header-secure 38,
-  marbhttp-body 19, marbhttp-body-secure 17 = 509 passed, 0 failed.
-- `difffuzz` (Normal vs reference oracle, 20000 random inputs):
+- `cargo test --release` and `cargo test` (debug), all four library crates
+  (historical 2026-10-27 baseline before test consolidation; current suites
+  are consolidated across `cargo test --release --workspace`,
+  `cargo test --workspace --doc`, and `--no-default-features`).
+- `cargo run --release --bin difffuzz -p bench` (Normal vs reference oracle, 20000 random inputs):
   total=20000 agree=20000 unknown_diff=0.
 
 ## AddressSanitizer (native SIMD tiers, tail loads)
@@ -32,12 +33,15 @@ tiers cannot run under it; they are covered by ASan above (native).
 Under Miri, feature detection returns false, so dispatch falls back
 to the scalar/SWAR path, which is what these runs exercise.
 
-- `cargo miri test -p marbhttp-header-secure`: 29 passed, 0 failed.
-- `cargo miri test -p marbhttp-header fast_generic_cap_tests`: 9 passed.
-- `cargo miri test -p marbhttp-header fast_boundary_tests`: 1 passed.
-- `cargo miri test -p marbhttp-header whitespace` (strict request +
-  response whitespace tests, scalar path): 12 passed.
-- Total Miri: 51 passed, 0 UB errors.
+- `cargo miri test -p marbhttp-header-secure`
+- `cargo miri test -p marbhttp-header span::tests::stale_reset_caps_tiers_and_tchar`
+  (generic caps, stale reset, boundary/tier parity)
+- `cargo miri test -p marbhttp-header span::tests::resume_request_response_headers_and_forged_cursors`
+  (resumable parsing and forged cursor bounds)
+- `cargo miri test -p marbhttp-header tests::request_response_and_config_matrix`
+  (strict request + response whitespace and config tests, scalar path)
+- `cargo miri test -p marbhttp-body` and `cargo miri test -p marbhttp-body-secure`
+  (both `#![forbid(unsafe_code)]`)
 
 ## HTTP Garden: not run (no Docker on this machine)
 
@@ -62,5 +66,6 @@ errors. A Garden run remains open work for a machine with Docker.
 ## Reproduce
 
 - Normal: `RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`
+- `no_std`: `cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`
 - ASan (nightly): `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure` with `ASAN_OPTIONS=detect_leaks=0`
-- Miri (nightly, needs the `rust-src` component): `cargo miri test --release -p marbhttp-header-secure`, then the three header filters above.
+- Miri (nightly, needs the `rust-src` component): `cargo miri test -p marbhttp-header-secure`, `cargo miri test -p marbhttp-body`, `cargo miri test -p marbhttp-body-secure`, and the `marbhttp-header` filters above.
