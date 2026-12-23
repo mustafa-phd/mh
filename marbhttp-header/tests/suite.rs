@@ -1,11 +1,16 @@
 use core::mem::MaybeUninit;
 use marbhttp_header::lazy::{self, LazyHead};
-use marbhttp_header::range::{parse_byte_ranges_into, parse_range_header, resolve_byte_ranges, ByteRangeSpec, RangeError, ResolvedByteRange};
-use marbhttp_header::span::diagnostic::{
-    diagnose_request as d_req, diagnose_request_with_cap as d_req_c, diagnose_request_with_config as d_req_cfg, diagnose_response as d_resp, diagnose_response_with_cap as d_resp_c,
-    diagnose_response_with_config as d_resp_cfg, SyntaxDiagnostic as Diag, SyntaxErrorKind as Kind,
+use marbhttp_header::range::{
+    coalesce_byte_ranges, format_content_range, format_unsatisfied_content_range, parse_byte_ranges_into, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, ContentRange, RangeError,
+    ResolvedByteRange,
 };
-use marbhttp_header::span::{self, Error as SErr, Header as SHeader, ParseCursor, Request as SRequest, RequestHead, RequestN, Response as SResponse, ResponseHead, ResponseN, Span, SpanConfig};
+use marbhttp_header::span::diagnostic::{
+    diagnose_headers as d_hdr, diagnose_headers_with_cap as d_hdr_c, diagnose_headers_with_config as d_hdr_cfg, diagnose_request as d_req, diagnose_request_with_cap as d_req_c, diagnose_request_with_config as d_req_cfg,
+    diagnose_response as d_resp, diagnose_response_with_cap as d_resp_c, diagnose_response_with_config as d_resp_cfg, SyntaxDiagnostic as Diag, SyntaxErrorKind as Kind,
+};
+use marbhttp_header::span::{
+    self, get_header_in, Error as SErr, Header as SHeader, HeadersIter, ParseCursor, Request as SRequest, RequestHead, RequestN, Response as SResponse, ResponseHead, ResponseN, Span, SpanConfig,
+};
 use marbhttp_header::{parse_chunk_size, parse_headers, parse_method, parse_uri, parse_version, Bytes, Error, Header, InvalidChunkSize, ParserConfig, Request, Response, Status, EMPTY_HEADER};
 use marbhttp_header_secure::{
     validate_preparsed_request_headers as sv_req, validate_preparsed_response_headers as sv_resp, ParseError as PErr, SecureConfig, SecureError as SE, SecureMetadata, SecureResponseStatus, SecureStatus,
@@ -168,8 +173,8 @@ def_items! {
             assert_eq!(scalar_blank(&b, h.headers_start as usize), Some(h.headers_end as usize));
             assert!(n == h.headers_end as usize + 1 || n == h.headers_end as usize + 2);
         }
-        let hb = b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 2097152\r\n\r\n";
-        assert_eq!((lazy::parse_head(&pad(hb, 2 << 20, b'x', b"")), lazy::parse_head(&pad(b"GET / HTTP/1.1\r\nX: ", MAX_TOTAL + 64, b'a', b""))), (lazy::parse_head(hb), Err(SErr::Invalid)));
+        let hb = b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n";
+        assert_eq!((lazy::parse_head(&pad(hb, MAX_TOTAL + 1, b'x', b"")), lazy::parse_head(&pad(b"GET / HTTP/1.1\r\nX: ", MAX_TOTAL + 1, b'a', b""))), (lazy::parse_head(hb), Err(SErr::Invalid)));
         for bad in [&b"GET /caf\xc3"[..], b"GET /a\x00b", b"GET /0123456789\x00abc"] { assert_eq!(lazy::parse_head(bad), Err(SErr::Invalid)); }
         for vl in [4095usize, 4096, 4128, 4160] {
             let mut b = [pad(b"GET / HTTP/1.1\r\nHost: a\r\nCookie: ", 128, b'z', b"\r\n"), pad(b"X-Big: \t ", vl, b'b', b"  \r\nX-End: ok\r\n")].concat();
@@ -250,7 +255,7 @@ def_items! {
         for nm in ["H_ost", "_Host", "Host_", "Content_Length"] { assert_eq!(sec_c(&g(&format!("{nm}: v\r\n")), &us), Err(SE::UnderscoreInHeaderName)); }
         assert!(sec_c_ok(b"GET / HTTP/1.1\nHost: a\n\n", &def.with_strict_crlf(false)) && sec_c_ok(b"\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", &lead));
         assert_eq!(sec_c(b"\r\n\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", &lead), Err(SE::TooManyLeadingEmptyLines));
-        assert!(matches!(sec(&pad(b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 2000000\r\n\r\n", 2_000_000, b'a', b"")), Ok(SecureStatus::Complete(o)) if o.content_length == Some(2_000_000)));
+        assert!(matches!(sec(&pad(b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n", MAX_TOTAL + 1, b'a', b"")), Ok(SecureStatus::Complete(o)) if o.content_length == Some(1_048_577)));
         assert_eq!((sec_err(&pad(b"GET / HTTP/1.1\r\nHost: a\r\nX: ", 70_000, b'a', b"")), sec(b"GET / HTTP/1.1\r\nHost: a"), sec_c(&pad(b"GET / HTTP/1.1\r\nHost: a\r\nX: ", 20_000, b'a', b"\r\n\r\n"), &def.with_max_head(16_384))), (SE::TooLarge, Ok(SecureStatus::Partial), Err(SE::TooLarge)));
         let (cv, gp, vx, tight) = (def.with_max_value(128), |n, c, s| pad(b"GET / HTTP/1.1\r\nHost: a.com\r\n", n, c, s), |n| pad(b"GET / HTTP/1.1\r\nHost: a.com\r\nX: ", n, b'v', b"\r\n\r\n"), def.with_max_headers(1));
         assert!(matches!(span::parse_request_secure_default(&gp(256, b'A', b": v\r\n\r\n"), &mut SRequest::default()), Ok(SecureStatus::Complete(_))));
@@ -447,5 +452,104 @@ def_items! {
         let mut rbuf = [ByteRangeSpec::From(0); 4];
         assert_eq!(parse_byte_ranges_into(b"bytes=000000000000000000001-000000000000000000002", &mut rbuf), Ok(1));
         assert_eq!(rbuf[0], ByteRangeSpec::FromTo(1, 2));
+    }
+
+    #[test] fn perf_parity_range_coalescing_dynamic_span_and_fused_resume() {
+        // Dynamic span APIs: HeadersIter::new, get_header_in, diagnose_headers*.
+        let raw = b"Host: api.example\r\nX-One: 1\r\nx-one: 2\r\nX-Two: two\r\n\r\n";
+        let mut hs = [SHeader::default(); 8];
+        let (end, cnt) = span::parse_headers(raw, &mut hs).unwrap();
+        assert_eq!((end, cnt), (raw.len(), 4));
+        let mut it = HeadersIter::new(&hs[..cnt], raw);
+        assert_eq!((it.len(), it.next(), it.next_back()), (4, Some((b"Host".as_slice(), b"api.example".as_slice())), Some((b"X-Two".as_slice(), b"two".as_slice()))));
+        assert_eq!((get_header_in(&hs[..cnt], raw, b"host"), get_header_in(&hs[..cnt], raw, b"X-ONE"), get_header_in(&hs[..cnt], raw, b"Missing")), (Some(b"api.example".as_slice()), Some(b"1".as_slice()), None));
+        assert_eq!((d_hdr(raw), d_hdr(b"X: 1\r\n"), d_hdr(b"\r\n")), (None, None, None));
+        assert_eq!(d_hdr(b": val\r\n\r\n"), Some(Diag { kind: Kind::HeaderName, offset: 0 }));
+        assert_eq!(d_hdr(b"X: a\x01b\r\n\r\n"), Some(Diag { kind: Kind::HeaderValue, offset: 4 }));
+        assert_eq!(d_hdr(b"X: a\rX\r\n"), Some(Diag { kind: Kind::NewLine, offset: 5 }));
+        assert_eq!(d_hdr_c(b"A: 1\r\nB: 2\r\n\r\n", 1), Some(Diag { kind: Kind::TooManyHeaders, offset: 6 }));
+        let sc_sp = SpanConfig::new().with_allow_spaces_after_header_name_in_responses(true);
+        assert_eq!((d_hdr(b"X-A : 1\r\n\r\n"), d_hdr_cfg(b"X-A : 1\r\n\r\n", 8, &sc_sp)), (Some(Diag { kind: Kind::HeaderName, offset: 3 }), None));
+
+        // Standalone 16..31B header/trailer blocks (SSE4.2 route) & 32/64B boundaries.
+        for b in [b"X-16B: 012345\r\n\r\n".as_slice(), b"A: 1\r\nB: 2\r\nC: 3\r\n\r\n", b"X-Trailer: 0123456789abcdef\r\n\r\n", b"X-32B-Hdr: 0123456789abcdef01\r\n\r\n"] {
+            let (mut sh, mut rh, mut cur) = ([SHeader::default(); 8], [SHeader::default(); 8], ParseCursor::default());
+            let (n, c) = span::parse_headers(b, &mut sh).unwrap();
+            assert_eq!((n, tr_err(b, |s| span::parse_headers_resume(s, &mut rh, &mut cur)), &rh[..c]), (b.len(), Ok((n, c)), &sh[..c]));
+        }
+
+        // Non-200 response line prefix & reason phrases across 1-shot and resumable paths.
+        for &(b, ver, code, reason) in &[
+            (b"HTTP/1.1 404 Not Found\r\nServer: mh\r\n\r\n".as_slice(), 1u8, 404u16, b"Not Found".as_slice()),
+            (b"HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n", 1, 204, b"No Content"),
+            (b"HTTP/1.1 301\r\nLocation: /\r\n\r\n", 1, 301, b""),
+            (b"HTTP/1.1 500 \r\nX-Err: 1\r\n\r\n", 1, 500, b""),
+            (b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", 0, 200, b"OK"),
+            (b"\r\nHTTP/1.1 418 I'm a teapot\r\nX-Cup: 1\r\n\r\n", 1, 418, b"I'm a teapot"),
+        ] {
+            let (mut r1, mut r2, mut cur) = (SResponse::default(), SResponse::default(), ParseCursor::default());
+            assert_eq!((span::parse_response(b, &mut r1), r1.version, r1.code, r1.reason_slice(b)), (Ok(b.len()), ver, code, reason));
+            assert_eq!((tr_err(b, |s| span::parse_response_resume(s, &mut r2, &mut cur)), &r2), (Ok(b.len()), &r1));
+        }
+
+        // Fused resumable SIMD parity across chunk splits (underscores & bare LF).
+        let (def, allow_us, allow_lf) = (SecureConfig::default(), SecureConfig::new().with_strict_no_underscores(false), SecureConfig::new().with_strict_crlf(false));
+        let us_req = pad(b"GET /long/path HTTP/1.1\r\nHost: example.com\r\nX-Pad: ", 80, b'p', b"\r\nX_Custom: val\r\n\r\n");
+        let crit_us_req = pad(b"GET /long/path HTTP/1.1\r\nHost: example.com\r\nX-Pad: ", 80, b'p', b"\r\nContent_Length: 5\r\n\r\n");
+        let lf_req = pad(b"GET /long/path HTTP/1.1\r\nHost: example.com\r\nX-Pad: ", 80, b'p', b"\r\nX-Bare: 1\n\r\n");
+        for (buf, cfg, exp_err) in [(&us_req, &def, Some(SE::UnderscoreInHeaderName)), (&us_req, &allow_us, None), (&crit_us_req, &allow_us, Some(SE::UnderscoreInHeaderName)), (&lf_req, &def, Some(SE::BareLineEnding)), (&lf_req, &allow_lf, None)] {
+            let mut one = SRequest::default();
+            let r_one = span::parse_request_secure(buf, &mut one, cfg);
+            for step in [1usize, 17, 33, 65] {
+                let (mut res, mut cur, mut p) = (SRequest::default(), ParseCursor::default(), 0usize);
+                let r_res = loop {
+                    p = (p + step).min(buf.len());
+                    match span::parse_request_secure_resume(&buf[..p], &mut res, &mut cur, cfg) {
+                        Ok(SecureStatus::Partial) => assert!(p < buf.len()),
+                        other => break other,
+                    }
+                };
+                assert_eq!((&r_res, cur), (&r_one, ParseCursor::default()));
+                if let Some(e) = exp_err { assert_eq!(r_res, Err(e)); } else { assert!(matches!(r_res, Ok(SecureStatus::Complete(_)))); assert_eq!(res, one); }
+            }
+        }
+
+        // Lazy header lookup parity across 32B/64B EOL boundaries and short/first-line fast paths.
+        for pad_len in [0usize, 1, 7, 15, 16, 20, 31, 32, 33, 55, 63, 64, 65, 95, 127, 128] {
+            let req_b = pad(b"GET / HTTP/1.1\r\nHost: ", pad_len, b'a', b"\r\nX: 1\r\nTarget-Hdr: hit\r\n\r\n");
+            let (head, _) = lazy::parse_head(&req_b).unwrap();
+            assert_eq!(lazy::get_header(&req_b, &head, b"Host").unwrap().len as usize, pad_len);
+            assert_eq!(lazy::get_header(&req_b, &head, b"x").unwrap().as_slice(&req_b), b"1");
+            assert_eq!(lazy::get_header(&req_b, &head, b"target-hdr").unwrap().as_slice(&req_b), b"hit");
+            assert_eq!(lazy::get_header(&req_b, &head, b"Host\x00"), None);
+        }
+
+        // RFC 9110 Range: inverted ranges, coalescing, overlap limits, and Content-Range formatting.
+        let mut specs = [ByteRangeSpec::From(0); 8];
+        assert_eq!(parse_byte_ranges_into(b"bytes=10-5", &mut specs), Err(RangeError::InvalidBounds));
+        assert_eq!(parse_byte_ranges_into(b"bytes=0-10, 5-15, 16-20, 30-40", &mut specs), Ok(4));
+        let mut res = [ResolvedByteRange { start: 0, end: 0 }; 8];
+        let n = resolve_byte_ranges(&specs[..4], 100, &mut res).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(resolve_byte_ranges_coalesced(&specs[..4], 100, 0, &mut res), Err(RangeError::TooManyOverlaps));
+        let n_coal = resolve_byte_ranges_coalesced(&specs[..4], 100, 4, &mut res).unwrap();
+        assert_eq!(&res[..n_coal], &[ResolvedByteRange { start: 0, end: 20 }, ResolvedByteRange { start: 30, end: 40 }]);
+        assert_eq!(resolve_byte_ranges_coalesced(&specs[..4], 0, 4, &mut res), Ok(0));
+        let mut empty_r: [ResolvedByteRange; 0] = [];
+        assert_eq!(coalesce_byte_ranges(&mut empty_r), 0);
+        let mut max_r = [ResolvedByteRange { start: u64::MAX - 2, end: u64::MAX }, ResolvedByteRange { start: 0, end: 1 }];
+        assert_eq!(coalesce_byte_ranges(&mut max_r), 2);
+        assert_eq!(max_r, [ResolvedByteRange { start: 0, end: 1 }, ResolvedByteRange { start: u64::MAX - 2, end: u64::MAX }]);
+
+        let cr_known = res[0].content_range(Some(100));
+        let cr_unknown = ContentRange::Bytes { start: 0, end: 20, complete_len: None };
+        let cr_unsat = ContentRange::Unsatisfied { complete_len: 100 };
+        assert_eq!((cr_known.to_string(), cr_unknown.to_string(), cr_unsat.to_string()), ("bytes 0-20/100".into(), "bytes 0-20/*".into(), "bytes */100".into()));
+        let mut fbuf = [0u8; 32];
+        assert_eq!(format_content_range(res[0], Some(100), &mut fbuf), Some("bytes 0-20/100"));
+        assert_eq!(format_content_range(res[0], None, &mut fbuf), Some("bytes 0-20/*"));
+        assert_eq!(format_unsatisfied_content_range(100, &mut fbuf), Some("bytes */100"));
+        assert_eq!(cr_known.format_into(&mut fbuf[..8]), None);
+        assert_eq!(cr_unsat.format_into(&mut fbuf[..8]), None);
     }
 }
