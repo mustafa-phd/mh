@@ -357,9 +357,12 @@ impl QuicLifecycle {
         "Internal closed check." => const fn ensure_open(&self) -> Result<(), H3Error> { if self.closed { Err(H3Error::ConnectionClosed) } else { Ok(()) } };
     }
     pub_getters! {
-        "Checks whether an HTTP method is allowed at the current encryption level." => pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> {
-            let ok = self.level != EncryptionLevel::ZeroRtt || match self.zero_rtt_policy { ZeroRttPolicy::AllowAll => true, ZeroRttPolicy::Disabled => false, ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method) };
+        "Checks whether an HTTP method is allowed at a specific [`EncryptionLevel`]." => pub fn check_method_allowed_at_level(&self, level: EncryptionLevel, method: &[u8]) -> Result<(), H3Error> {
+            let ok = level != EncryptionLevel::ZeroRtt || match self.zero_rtt_policy { ZeroRttPolicy::AllowAll => true, ZeroRttPolicy::Disabled => false, ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method) };
             if ok { Ok(()) } else { Err(H3Error::ZeroRttReplayRejected) }
+        };
+        "Checks whether an HTTP method is allowed at the current encryption level." => pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> {
+            self.check_method_allowed_at_level(self.level, method)
         };
     }
     pub_getters! {
@@ -376,11 +379,18 @@ impl QuicLifecycle {
             self.level = EncryptionLevel::ZeroRtt;
             Ok(())
         };
-        "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`)." => pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
+        "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`) without bypassing RFC 9000 §8.1 address validation." => pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
             self.ensure_open()?;
             bail_if!(alpn != ALPN_H3, H3Error::InvalidAlpn);
             bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-            (self.alpn_h3_negotiated, self.address_validated, self.level) = (true, true, EncryptionLevel::Handshake);
+            (self.alpn_h3_negotiated, self.level) = (true, EncryptionLevel::Handshake);
+            Ok(())
+        };
+        "Processes an authenticated client `Handshake` packet, validating the peer address per RFC 9000 §8.1." => pub fn on_client_handshake(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
+            self.ensure_open()?;
+            let QuicPacketHeader::Handshake { .. } = header else { return Err(H3Error::InvalidEncryptionState) };
+            bail_if!(!self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
+            self.address_validated = true;
             Ok(())
         };
         "Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`] to [`EncryptionLevel::OneRtt`]." => pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {

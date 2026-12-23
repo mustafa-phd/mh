@@ -63,16 +63,65 @@ macro_rules! impl_default { ($($ty:ty => $expr:expr;)*) => { $(impl Default for 
 pub mod conn;
 pub mod error;
 pub mod frame;
-pub mod huffman;
 pub mod qpack;
 pub mod quic;
 pub mod transport;
-pub mod validate;
 pub mod varint;
+
+/// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit 2-symbol bit-buffer decoder.
+pub mod huffman {
+    use alloc::vec::Vec;
+    use marbhttp_header_secure::huffman as shared;
+    pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encoded_len};
+
+    use crate::error::H3Error;
+
+    #[inline(always)]
+    fn map_err(e: shared::HuffmanError) -> H3Error {
+        match e {
+            shared::HuffmanError::InvalidCode => H3Error::InvalidHuffman,
+            shared::HuffmanError::OutputTooLarge => H3Error::FieldSectionTooLarge,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn huffman_encode_into_slice(input: &[u8], dst: &mut [u8]) -> Option<usize> {
+        shared::huffman_encode_into_slice(input, dst)
+    }
+
+    #[inline]
+    pub(crate) fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, H3Error> {
+        shared::huffman_decode_into_slice(input, dst).map_err(map_err)
+    }
+
+    /// Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
+    #[inline]
+    pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H3Error> {
+        shared::huffman_decode(input, out, max_out_len).map_err(map_err)
+    }
+}
+
+/// RFC 9114 §4.2/§4.3 & RFC 9220 HTTP/3 header validation integrated with `marbhttp-header-secure` and `marbhttp-header`.
+pub mod validate {
+    pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
+    marbhttp_header_secure::define_binary_http_validate!(
+        "HTTP/3",
+        H3RequestHead,
+        H3ResponseHead,
+        crate::qpack::QpackScratch,
+        crate::error::H3Error,
+        true,
+        false,
+        validate_h3_request,
+        validate_h3_response,
+        validate_h3_trailers,
+        |sc: &crate::qpack::QpackScratch| sc.static_masks()
+    );
+}
 
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, QuicTransportErrorCode};
-pub use frame::{encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
+pub use frame::{decode_h3_datagram, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
 pub use qpack::{
     decode_decoder_instruction, decode_encoder_instruction, decode_prefixed_int, encode_decoder_instruction, encode_encoder_instruction, encode_prefixed_int, static_entry, static_lookup, IndexingMode, QpackDecodeStatus,
