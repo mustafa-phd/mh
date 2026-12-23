@@ -1,6 +1,5 @@
 //! Zero-dependency, `no_std`-capable HTTP/2 (RFC 9113) & HPACK (RFC 7541) codec
-//! integrated with `marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body`,
-//! and `marbhttp-body-secure`.
+//! integrated with `marbhttp-header` and `marbhttp-header-secure`.
 //!
 //! # Quickstart: End-to-End HTTP/2 Request + `DATA` Verification
 //! ```
@@ -84,4 +83,4 @@ pub use frame::{
 pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
 pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
-pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead};
+pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, Framing, H2RequestHead, H2ResponseHead, RequestMethod};

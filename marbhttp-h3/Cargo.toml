@@ -14,8 +14,6 @@ default = ["std"]
 std = [
     "marbhttp-header/std",
     "marbhttp-header-secure/std",
-    "marbhttp-body/std",
-    "marbhttp-body-secure/std",
 ]
 # Optional transport integration note:
 # To integrate with `tokio-quiche` in an online environment with BoringSSL build tools
@@ -25,8 +23,6 @@ std = [
 [dependencies]
 marbhttp-header = { path = "../marbhttp-header", version = "0.1", default-features = false }
 marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false }
-marbhttp-body = { path = "../marbhttp-body", version = "0.1", default-features = false }
-marbhttp-body-secure = { path = "../marbhttp-body-secure", version = "0.1", default-features = false }
 
 [lib]
 bench = false

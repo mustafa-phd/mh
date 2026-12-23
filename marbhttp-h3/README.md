@@ -1,6 +1,6 @@
 # `marbhttp-h3`
 
-Zero-external-runtime-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC packet & encryption-level lifecycle (RFC 9000 / RFC 9001) crate integrated with `marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body`, and `marbhttp-body-secure`.
+Zero-external-runtime-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC packet & encryption-level lifecycle (RFC 9000 / RFC 9001) crate integrated with `marbhttp-header` and `marbhttp-header-secure`.
 
 ## Architecture
 
@@ -8,7 +8,7 @@ Zero-external-runtime-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` HTTP/3
 - **`quic`**: Full QUIC Long Header (`Initial`, `0-RTT`, `Handshake`, `Retry`, `VersionNegotiation`) and Short Header (`1-RTT`) codecs, `StatelessReset` detector, `CONNECTION_CLOSE` (`0x1c`/`0x1d`) codec, and `QuicLifecycle` state machine (1200B client Initial check, 3x anti-amplification budget, `h3` ALPN negotiation, `0-RTT` replay guard, key-phase tracking, and connection migration hooks).
 - **`frame`**: RFC 9114 HTTP/3 frame header & typed frame codec, `SETTINGS` iterator, unidirectional stream types, and strict rejection of reserved HTTP/2 frame/setting IDs.
 - **`qpack` & `huffman`**: Complete 99-entry RFC 9204 Appendix A static table, dynamic table with capacity/blocked-stream bounds, encoder/decoder stream instruction codecs, 4-bit nibble DFA Huffman codec, and zero-per-header-alloc `QpackScratch`.
-- **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection), `marbhttp-header` (HTTP/1.1 wire bridge), and `marbhttp-body-secure` (`SecureClDecoder` content-length enforcement).
+- **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection), `marbhttp-header` (HTTP/1.1 wire bridge), and built-in `content-length` / `max_body` enforcement.
 - **`transport`**: Zero-dependency `QuicTransport` trait and `H3TransportDriver` adapter.
 
 ## Integrating with `tokio-quiche`

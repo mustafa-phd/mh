@@ -15,7 +15,7 @@ use crate::quic::{
     MIN_INITIAL_DATAGRAM_LEN, QUIC_VERSION_1, QUIC_VERSION_2,
 };
 use crate::transport::{H3TransportDriver, QuicTransport, TransportEvent};
-use crate::validate::{validate_h3_request, validate_h3_response};
+use crate::validate::{validate_h3_request, validate_h3_response, Framing, RequestMethod};
 use crate::varint::{decode_varint, decode_varint_minimal, encode_varint, varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
 
 // ---------------------------------------------------------------------------
@@ -327,7 +327,7 @@ fn qpack_static_dynamic_huffman_and_limits() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Core marbhttp-header-secure & marbhttp-body-secure integration tests
+// 5. Core marbhttp-header-secure & body-length enforcement tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -379,8 +379,15 @@ fn header_secure_body_secure_and_http1_bridge() {
     resp_scratch.push(b"content-length", b"42");
     let resp = validate_h3_response(&resp_scratch, &cfg).unwrap();
     assert_eq!((resp.status, resp.content_length), (200, Some(42)));
+    assert_eq!(resp.framing(RequestMethod::Other), Framing::ContentLength(42));
+    assert_eq!(resp.framing(RequestMethod::Head), Framing::NoBody);
+    assert_eq!(resp.framing(RequestMethod::Connect), Framing::NoBody);
+    let mut r304 = QpackScratch::new();
+    r304.push(b":status", b"304");
+    r304.push(b"content-length", b"42");
+    assert_eq!(validate_h3_response(&r304, &cfg).unwrap().framing(RequestMethod::Other), Framing::NoBody);
 
-    // Content-Length vs DATA FIN mismatch via H3Connection + SecureClDecoder.
+    // Content-Length vs DATA FIN mismatch via H3Connection.
     let mut enc = QpackEncoder::new(0, true);
     let mut hdr_block = Vec::new();
     enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/upload"), (b"content-length", b"10")], &mut hdr_block, None);
@@ -402,6 +409,16 @@ fn header_secure_body_secure_and_http1_bridge() {
     let mut conn2 = H3Connection::new_established(H3Config::new());
     conn2.feed_request_frame(0, &hdr_frame, false).unwrap();
     assert_eq!(conn2.feed_request_frame(0, &over_data, true).unwrap_err(), H3Error::ContentLengthMismatch);
+
+    // max_body enforcement (with and without content-length).
+    let mut conn3 = H3Connection::new_established(H3Config::new().with_max_body(4));
+    assert_eq!(conn3.feed_request_frame(0, &hdr_frame, false).unwrap_err(), H3Error::BodyTooLarge);
+    let mut no_cl_blk = Vec::new();
+    enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/upload")], &mut no_cl_blk, None);
+    let mut no_cl_frame = Vec::new();
+    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &no_cl_blk }, &mut no_cl_frame).unwrap();
+    conn3.feed_request_frame(4, &no_cl_frame, false).unwrap();
+    assert_eq!(conn3.feed_request_frame(4, &over_data, true).unwrap_err(), H3Error::BodyTooLarge);
 }
 
 #[derive(Default)]

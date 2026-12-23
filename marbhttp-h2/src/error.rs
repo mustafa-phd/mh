@@ -1,7 +1,6 @@
 //! RFC 9113 HTTP/2 error codes and unified `H2Error` type.
 
 use core::fmt;
-use marbhttp_body_secure::SecureBodyError;
 use marbhttp_header_secure::SecureError;
 
 macro_rules! define_error_codes {
@@ -134,8 +133,8 @@ pub enum H2Error {
     ContentLengthMismatch,
     /// Error returned by `marbhttp-header-secure`.
     HeaderSecurity(SecureError),
-    /// Error returned by `marbhttp-body-secure`.
-    Body(SecureBodyError),
+    /// Request body or `content-length` exceeded configured `max_body`.
+    BodyTooLarge,
     /// Destination buffer is too small for encoding.
     BufferTooSmall,
     /// `h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].
@@ -188,10 +187,11 @@ impl H2Error {
             Self::InvalidHeaderName => "HTTP/2 invalid header name",
             Self::InvalidHeaderValue => "HTTP/2 invalid header value",
             Self::ContentLengthMismatch => "HTTP/2 DATA length does not match content-length",
+            Self::BodyTooLarge => "HTTP/2 request body exceeds configured max_body",
             Self::BufferTooSmall => "destination buffer too small",
             Self::H2cUpgradeDisabled => "h2c HTTP/1.1 upgrade is disabled",
             Self::InvalidH2cUpgrade => "invalid h2c HTTP/1.1 upgrade request",
-            Self::HeaderSecurity(_) | Self::Body(_) => return None,
+            Self::HeaderSecurity(_) => return None,
         })
     }
 }
@@ -203,13 +203,6 @@ impl From<SecureError> for H2Error {
     }
 }
 
-impl From<SecureBodyError> for H2Error {
-    #[inline]
-    fn from(err: SecureBodyError) -> Self {
-        Self::Body(err)
-    }
-}
-
 impl fmt::Display for H2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(msg) = self.static_msg() {
@@ -217,7 +210,6 @@ impl fmt::Display for H2Error {
         }
         match *self {
             Self::HeaderSecurity(e) => write!(f, "HTTP/2 header security error: {e}"),
-            Self::Body(e) => write!(f, "HTTP/2 body security error: {e}"),
             _ => unreachable!(),
         }
     }
@@ -227,7 +219,6 @@ impl core::error::Error for H2Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::HeaderSecurity(e) => Some(e),
-            Self::Body(e) => Some(e),
             _ => None,
         }
     }

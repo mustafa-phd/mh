@@ -2,7 +2,6 @@
 //! RFC 9000 §20 QUIC transport error codes, and crate error types.
 
 use core::fmt;
-use marbhttp_body_secure::SecureBodyError;
 use marbhttp_header_secure::SecureError;
 
 /// RFC 9114 §8.1 HTTP/3 and RFC 9204 §8.3 QPACK application error codes.
@@ -224,8 +223,8 @@ pub enum H3Error {
     ContentLengthMismatch,
     /// Security violation reported by `marbhttp-header-secure`.
     HeaderSecurity(SecureError),
-    /// Body framing violation reported by `marbhttp-body-secure`.
-    BodySecurity(SecureBodyError),
+    /// Request body or `content-length` exceeded configured `max_body`.
+    BodyTooLarge,
     /// QUIC connection is already closed.
     ConnectionClosed,
 }
@@ -247,7 +246,7 @@ impl H3Error {
             Self::QpackDecompressionFailed | Self::QpackIntegerOverflow | Self::InvalidHuffman | Self::QpackBlockedStreamLimit => H3ErrorCode::QpackDecompressionFailed,
             Self::QpackEncoderStreamError | Self::QpackTableCapacityExceeded => H3ErrorCode::QpackEncoderStreamError,
             Self::QpackDecoderStreamError => H3ErrorCode::QpackDecoderStreamError,
-            Self::InvalidPseudoHeader | Self::InvalidHeaderName | Self::InvalidHeaderValue | Self::ForbiddenHeader | Self::ContentLengthMismatch | Self::HeaderSecurity(_) | Self::BodySecurity(_) => {
+            Self::InvalidPseudoHeader | Self::InvalidHeaderName | Self::InvalidHeaderValue | Self::ForbiddenHeader | Self::ContentLengthMismatch | Self::HeaderSecurity(_) | Self::BodyTooLarge => {
                 H3ErrorCode::MessageError
             }
             Self::Incomplete
@@ -267,13 +266,6 @@ impl From<SecureError> for H3Error {
     #[inline]
     fn from(err: SecureError) -> Self {
         Self::HeaderSecurity(err)
-    }
-}
-
-impl From<SecureBodyError> for H3Error {
-    #[inline]
-    fn from(err: SecureBodyError) -> Self {
-        Self::BodySecurity(err)
     }
 }
 
@@ -314,7 +306,7 @@ impl fmt::Display for H3Error {
             Self::ForbiddenHeader => f.write_str("forbidden HTTP/1.1 connection-specific header"),
             Self::ContentLengthMismatch => f.write_str("HTTP/3 DATA length does not match content-length"),
             Self::HeaderSecurity(e) => write!(f, "header security error: {e:?}"),
-            Self::BodySecurity(e) => write!(f, "body security error: {e:?}"),
+            Self::BodyTooLarge => f.write_str("HTTP/3 request body exceeds configured max_body"),
             Self::ConnectionClosed => f.write_str("QUIC connection is closed"),
         }
     }

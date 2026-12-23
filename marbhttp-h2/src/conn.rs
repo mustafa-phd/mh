@@ -1,8 +1,7 @@
-//! RFC 9113 HTTP/2 connection and stream state machine with security hardening and `marbhttp-body-secure` integration.
+//! RFC 9113 HTTP/2 connection and stream state machine with security hardening and body-length enforcement.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use marbhttp_body_secure::{SecureBodyConfig, SecureBodyError, SecureClDecoder};
 use marbhttp_header::span::{parse_request_secure, Request as Http1Request, RequestN, SecureStatus};
 use marbhttp_header_secure::SecureConfig;
 
@@ -31,8 +30,8 @@ pub struct H2Config {
     pub header_table_size: usize,
     /// `marbhttp-header-secure` policy applied to decoded HTTP/2 headers.
     pub header_security: SecureConfig,
-    /// `marbhttp-body-secure` policy applied to HTTP/2 `DATA` frames and `content-length`.
-    pub body_security: SecureBodyConfig,
+    /// Maximum allowed request body size in bytes across `DATA` frames (default `16 MiB`).
+    pub max_body: u64,
     /// Whether HTTP/1.1 `Upgrade: h2c` cleartext upgrades are permitted (default `true`).
     pub allow_h2c_upgrade: bool,
 }
@@ -61,7 +60,7 @@ impl H2Config {
             initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
             header_table_size: DEFAULT_HEADER_TABLE_SIZE,
             header_security: SecureConfig::new(),
-            body_security: SecureBodyConfig::new(),
+            max_body: 16 * 1024 * 1024,
             allow_h2c_upgrade: true,
         }
     }
@@ -97,8 +96,8 @@ impl H2Config {
         with_header_table_size(header_table_size: usize);
         /// Sets the `marbhttp-header-secure` [`SecureConfig`].
         with_header_security(header_security: SecureConfig);
-        /// Sets the `marbhttp-body-secure` [`SecureBodyConfig`].
-        with_body_security(body_security: SecureBodyConfig);
+        /// Sets the maximum allowed request body size in bytes.
+        with_max_body(max_body: u64);
         /// Enables or disables HTTP/1.1 `Upgrade: h2c` cleartext upgrades.
         with_allow_h2c_upgrade(allow_h2c_upgrade: bool);
     }
@@ -119,13 +118,56 @@ pub enum StreamState {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BodyTracker {
+    expected: Option<u64>,
+    received: u64,
+    max_body: u64,
+}
+
+impl BodyTracker {
+    #[inline(always)]
+    const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, H2Error> {
+        match expected {
+            Some(cl) if cl > max_body => Err(H2Error::BodyTooLarge),
+            _ => Ok(Self { expected, received: 0, max_body }),
+        }
+    }
+
+    #[inline(always)]
+    const fn unbounded(max_body: u64) -> Self {
+        Self { expected: None, received: 0, max_body }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, len: usize) -> Result<(), H2Error> {
+        let n = len as u64;
+        if let Some(cl) = self.expected {
+            if n > cl - self.received {
+                return Err(H2Error::ContentLengthMismatch);
+            }
+        } else if n > self.max_body - self.received {
+            return Err(H2Error::BodyTooLarge);
+        }
+        self.received += n;
+        Ok(())
+    }
+
+    #[inline(always)]
+    const fn finish(&self) -> Result<(), H2Error> {
+        match self.expected {
+            Some(cl) if self.received != cl => Err(H2Error::ContentLengthMismatch),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StreamEntry {
     state: StreamState,
     recv_window: i64,
     send_window: i64,
-    cl_decoder: Option<SecureClDecoder>,
-    total_data_received: u64,
+    body: BodyTracker,
     headers_received: bool,
 }
 
@@ -225,7 +267,7 @@ pub enum H2Event<'a> {
 /// Server-side RFC 9113 HTTP/2 connection and stream state machine.
 ///
 /// Integrates HPACK decoding, `marbhttp-header-secure` request/trailer validation,
-/// `marbhttp-body-secure` `SecureClDecoder` content-length enforcement, and CVE-2023-44487
+/// `content-length` / `max_body` enforcement, and CVE-2023-44487
 /// Rapid Reset / CONTINUATION flood / flow-control hardening.
 #[derive(Clone, Debug)]
 pub struct H2Connection {
@@ -435,8 +477,7 @@ impl H2Connection {
                 state: StreamState::HalfClosedRemote,
                 recv_window: conn.config.initial_window_size as i64,
                 send_window: conn.remote_initial_window_size as i64,
-                cl_decoder: None,
-                total_data_received: 0,
+                body: BodyTracker::unbounded(conn.config.max_body),
                 headers_received: true,
             },
         );
@@ -589,8 +630,7 @@ impl H2Connection {
                     state: StreamState::Open,
                     recv_window: self.config.initial_window_size as i64,
                     send_window: self.remote_initial_window_size as i64,
-                    cl_decoder: None,
-                    total_data_received: 0,
+                    body: BodyTracker::unbounded(self.config.max_body),
                     headers_received: false,
                 },
             );
@@ -640,27 +680,20 @@ impl H2Connection {
         if is_trailers {
             validate_h2_trailers(&self.scratch, &self.config.header_security)?;
             if let Some(entry) = self.get_stream_mut(stream_id) {
-                if let Some(cl_dec) = entry.cl_decoder.as_mut() {
-                    if cl_dec.finish_eof().is_err() {
-                        return Err(H2Error::ContentLengthMismatch);
-                    }
-                }
+                entry.body.finish()?;
             }
             self.close_stream_remote(stream_id);
             return Ok(H2Event::Trailers { stream_id });
         }
 
         let head = validate_h2_request(&self.scratch, &self.config.header_security)?;
-        let body_sec = self.config.body_security;
+        let body = BodyTracker::new(head.content_length, self.config.max_body)?;
+        if end_stream {
+            body.finish()?;
+        }
         if let Some(entry) = self.get_stream_mut(stream_id) {
             entry.headers_received = true;
-            if let Some(cl) = head.content_length {
-                let mut dec = SecureClDecoder::new(cl, body_sec)?;
-                if end_stream && dec.finish_eof().is_err() {
-                    return Err(H2Error::ContentLengthMismatch);
-                }
-                entry.cl_decoder = Some(dec);
-            }
+            entry.body = body;
         }
         if end_stream {
             self.close_stream_remote(stream_id);
@@ -680,7 +713,6 @@ impl H2Connection {
         }
 
         let last_remote = self.last_remote_stream_id;
-        let max_body = self.config.body_security.max_body;
         let Some(entry) = self.get_stream_mut(stream_id) else {
             return if stream_id > 0 && stream_id <= last_remote && (stream_id & 1) == 1 { Err(H2Error::StreamClosed) } else { Err(H2Error::ProtocolError) };
         };
@@ -692,20 +724,9 @@ impl H2Connection {
         }
         entry.recv_window -= flow_len;
 
-        if let Some(cl_dec) = entry.cl_decoder.as_mut() {
-            if (data.len() as u64) > cl_dec.remaining() {
-                return Err(H2Error::ContentLengthMismatch);
-            }
-            let _ = cl_dec.step(data)?;
-            if end_stream && cl_dec.finish_eof().is_err() {
-                return Err(H2Error::ContentLengthMismatch);
-            }
-        } else {
-            let next_total = entry.total_data_received.saturating_add(data.len() as u64);
-            if next_total > max_body {
-                return Err(H2Error::Body(SecureBodyError::BodyTooLarge));
-            }
-            entry.total_data_received = next_total;
+        entry.body.push(data.len())?;
+        if end_stream {
+            entry.body.finish()?;
         }
 
         self.conn_recv_window -= flow_len;

@@ -1,12 +1,45 @@
 //! RFC 9113 §8.2/§8.3 HTTP/2 header validation integrated with `marbhttp-header-secure` and `marbhttp-header`.
 
 use alloc::vec::Vec;
-use marbhttp_body::{Framing, RequestMethod};
 use marbhttp_header::span::{parse_request_secure, Request as Http1Request, SecureStatus};
 use marbhttp_header_secure::{host_valid, parse_content_length, validate_method, value_control_free, Header as SpanHeader, SecureConfig, SecureError, SecureOutcome, Span, TE_TOKEN_CHARS};
 
 use crate::error::H2Error;
 use crate::hpack::HeaderBlockScratch;
+
+/// HTTP request method category relevant to RFC 9110 §6.4.1 / RFC 9113 response body rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestMethod {
+    /// Any method other than `HEAD` or `CONNECT`.
+    Other,
+    /// `HEAD` (responses never carry a message body).
+    Head,
+    /// `CONNECT` (2xx responses establish a tunnel with no HTTP body).
+    Connect,
+}
+
+impl RequestMethod {
+    /// Categorizes an HTTP method byte slice.
+    #[inline(always)]
+    pub const fn from_bytes(m: &[u8]) -> Self {
+        match m {
+            b"HEAD" => Self::Head,
+            b"CONNECT" => Self::Connect,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// HTTP/2 body framing derived from a validated message head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// Message carries no body (`HEAD`, `1xx`, `204`, `304`, or `2xx` `CONNECT`).
+    NoBody,
+    /// Message body has an exact `content-length` in bytes.
+    ContentLength(u64),
+    /// Message body is delimited by stream `END_STREAM` (no `content-length` header).
+    StreamDelimited,
+}
 
 /// Lookup table for HTTP/2 regular header name bytes: `0` = invalid, `1` = valid lowercase tchar, `2` = `'_'`.
 const H2_NAME_CHAR: [u8; 256] = {
@@ -79,18 +112,18 @@ impl H2RequestHead {
         &scratch.headers()[self.regular_start..self.header_count]
     }
 
-    /// Returns the [`RequestMethod`] category for `marbhttp-body` framing interoperability.
+    /// Returns the [`RequestMethod`] category for response-framing rules.
     #[inline]
     pub fn request_method(&self, scratch: &HeaderBlockScratch) -> RequestMethod {
         RequestMethod::from_bytes(self.method(scratch))
     }
 
-    /// Returns the HTTP body [`Framing`] corresponding to this validated HTTP/2 request.
+    /// Returns the HTTP/2 body [`Framing`] corresponding to this validated request.
     #[inline]
     pub const fn framing(&self) -> Framing {
         match self.content_length {
             Some(cl) => Framing::ContentLength(cl),
-            None => Framing::CloseDelimited,
+            None => Framing::StreamDelimited,
         }
     }
 
@@ -150,6 +183,18 @@ impl H2ResponseHead {
     #[inline]
     pub fn regular_headers<'a>(&self, scratch: &'a HeaderBlockScratch) -> &'a [SpanHeader] {
         &scratch.headers()[self.regular_start..self.header_count]
+    }
+
+    /// Returns the HTTP/2 body [`Framing`] for this response given the originating [`RequestMethod`].
+    #[inline]
+    pub const fn framing(&self, method: RequestMethod) -> Framing {
+        if matches!(method, RequestMethod::Head) || (matches!(method, RequestMethod::Connect) && self.status >= 200 && self.status < 300) || self.status < 200 || self.status == 204 || self.status == 304 {
+            return Framing::NoBody;
+        }
+        match self.content_length {
+            Some(cl) => Framing::ContentLength(cl),
+            None => Framing::StreamDelimited,
+        }
     }
 
     /// Serializes this validated HTTP/2 response head into an HTTP/1.1 response wire block.
