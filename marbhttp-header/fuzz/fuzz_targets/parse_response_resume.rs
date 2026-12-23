@@ -1,85 +1,35 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use marbhttp_header::span::{
-    self, Error, ParseCursor, Response, SecureConfig, SecureResponseStatus,
-};
+use marbhttp_header::span::{self, Error, ParseCursor, Response, SecureConfig, SecureResponseStatus};
 
-fn snapshot(out: &Response) -> Vec<(u32, u32, u32, u32)> {
-    out.headers[..out.count]
-        .iter()
-        .map(|h| (h.name.off, h.name.len, h.value.off, h.value.len))
-        .collect()
+fn run_splits<R>(d: &[u8], init: R, inc: impl Fn(&R) -> bool, mut f: impl FnMut(&[u8]) -> R) -> R {
+    let mut r = init;
+    let ks: Vec<usize> = if d.len() <= 512 {
+        (1..=d.len()).collect()
+    } else {
+        let p1 = (d[0] as usize) % d.len();
+        let p2 = p1 + ((d[1] as usize) % (d.len() - p1).max(1));
+        vec![p1.max(1), p2.max(1), d.len()]
+    };
+    for k in ks {
+        r = f(&d[..k]);
+        if !inc(&r) { break; }
+    }
+    r
+}
+fn eq_resp(a: &Response, b: &Response) {
+    assert_eq!((a.version, a.code, a.reason, a.count, a.headers_slice()), (b.version, b.code, b.reason, b.count, b.headers_slice()));
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Normal response resume vs one-shot
-    let mut one = Response::default();
-    let one_shot = span::parse_response(data, &mut one);
-    let mut out = Response::default();
-    let mut cursor = ParseCursor::default();
-    let mut result = Err(Error::Incomplete);
-    if data.len() <= 512 {
-        for k in 1..=data.len() {
-            result = span::parse_response_resume(&data[..k], &mut out, &mut cursor);
-            if result != Err(Error::Incomplete) {
-                break;
-            }
-        }
-    } else {
-        let p1 = (data[0] as usize) % data.len();
-        let p2 = p1 + ((data[1] as usize) % (data.len() - p1).max(1));
-        for k in [p1.max(1), p2.max(1), data.len()] {
-            result = span::parse_response_resume(&data[..k], &mut out, &mut cursor);
-            if result != Err(Error::Incomplete) {
-                break;
-            }
-        }
-    }
-    match (one_shot, result) {
-        (Ok(n), Ok(m)) => {
-            assert_eq!(n, m);
-            assert_eq!(one.version, out.version);
-            assert_eq!(one.code, out.code);
-            assert_eq!(one.reason, out.reason);
-            assert_eq!(one.count, out.count);
-            assert_eq!(snapshot(&one), snapshot(&out));
-        }
-        (Err(e1), Err(e2)) => assert_eq!(e1, e2),
-        (a, b) => panic!("response one-shot {a:?} != resumed {b:?}"),
-    }
-
-    // 2. Secure response resume vs one-shot
-    let cfg = SecureConfig::default();
-    let mut sec_one = Response::default();
-    let sec_one_shot = span::parse_response_secure(data, &mut sec_one, &cfg);
-    let mut sec_out = Response::default();
-    let mut sec_cursor = ParseCursor::default();
-    let mut sec_result = Ok(SecureResponseStatus::Partial);
-    if data.len() <= 512 {
-        for k in 1..=data.len() {
-            sec_result =
-                span::parse_response_secure_resume(&data[..k], &mut sec_out, &mut sec_cursor, &cfg);
-            if !matches!(sec_result, Ok(SecureResponseStatus::Partial)) {
-                break;
-            }
-        }
-    } else {
-        let p1 = (data[0] as usize) % data.len();
-        let p2 = p1 + ((data[1] as usize) % (data.len() - p1).max(1));
-        for k in [p1.max(1), p2.max(1), data.len()] {
-            sec_result =
-                span::parse_response_secure_resume(&data[..k], &mut sec_out, &mut sec_cursor, &cfg);
-            if !matches!(sec_result, Ok(SecureResponseStatus::Partial)) {
-                break;
-            }
-        }
-    }
-    assert_eq!(sec_one_shot, sec_result);
-    if matches!(sec_one_shot, Ok(SecureResponseStatus::Complete(_))) {
-        assert_eq!(sec_one.version, sec_out.version);
-        assert_eq!(sec_one.code, sec_out.code);
-        assert_eq!(sec_one.reason, sec_out.reason);
-        assert_eq!(sec_one.count, sec_out.count);
-        assert_eq!(snapshot(&sec_one), snapshot(&sec_out));
-    }
+    let (mut o1, mut o2, mut c) = (Response::default(), Response::default(), ParseCursor::default());
+    let s1 = span::parse_response(data, &mut o1);
+    let r1 = run_splits(data, Err(Error::Incomplete), |r| *r == Err(Error::Incomplete), |s| span::parse_response_resume(s, &mut o2, &mut c));
+    assert_eq!(s1, r1);
+    if s1.is_ok() { eq_resp(&o1, &o2); }
+    let (cfg, mut a, mut b, mut sc) = (SecureConfig::default(), Response::default(), Response::default(), ParseCursor::default());
+    let s2 = span::parse_response_secure(data, &mut a, &cfg);
+    let r2 = run_splits(data, Ok(SecureResponseStatus::Partial), |r| matches!(r, Ok(SecureResponseStatus::Partial)), |s| span::parse_response_secure_resume(s, &mut b, &mut sc, &cfg));
+    assert_eq!(s2, r2);
+    if matches!(s2, Ok(SecureResponseStatus::Complete(_))) { eq_resp(&a, &b); }
 });
