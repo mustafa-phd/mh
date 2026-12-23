@@ -3,7 +3,11 @@ name = "marbhttp-body-secure"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mustafa-phd/mh"
+documentation = "https://docs.rs/marbhttp-body-secure"
+readme = "README.md"
 description = "marbhttp-body-secure: secure body decoder for marbhttp-header ONLY (CL + chunked + trailers, framing from SecureOutcome / SecureResponseOutcome). Zero dependencies beyond marbhttp-body and marbhttp-header-secure."
+keywords = ["http", "body", "chunked", "no_std", "security"]
+categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
 edition = "2021"
 rust-version = "1.89"
 

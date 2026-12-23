@@ -124,11 +124,11 @@ secure mode.
   Header names are checked with a nibble-shuffle tchar mask (two
   16-byte tables), not a scalar table scan. Bad-byte masks ride in
   the same loads. Path
-  bytes are range-checked once via the shared `path_valid`,
+  bytes are range-checked once during path scanning,
   trailing OWS is trimmed.
 - SWAR path finding: space in 8-byte chunks with one u64 load per 8 bytes,
-  instead of one load per byte (shared `path_space_pos` helper for
-  tight, lazy, and scalar, so the three cannot drift).
+  instead of one load per byte (shared across SIMD, lazy, and scalar
+  paths so verdicts cannot drift).
 - Blank-line check as one `<32` compare instead of two compares for '\r'/'\n'.
 - All leading OWS skipped after ':', trailing OWS trimmed (both in the
   same scans, not in a second pass).
@@ -312,14 +312,18 @@ assert!(matches!(parse_request_secure_default_resume(raw, &mut req, &mut cur)?, 
   never rescanned.
 - `Ok` and any `Err` reset the cursor to default; `Err` also
   resets `out`, so a failed resume starts fresh.
-- The resume path is SWAR-only, by design: for complete buffers
-  use `parse_request` / `parse_request_secure`.
+- Fast path + incremental fallback: when the cursor is fresh and the
+  buffer has at least 16 bytes, `parse_request_resume` /
+  `parse_response_resume` and their `_secure_resume` counterparts try the
+  full SIMD fast path (`dispatch_parse` / `dispatch_parse_fused`) first.
+  If the input is `Incomplete` (or on subsequent calls with an in-progress
+  cursor / buffer shorter than 16 bytes), they fall back to the
+  incremental SWAR cursor path.
 - Bound: the cursor checkpoints inside the in-progress line
-  (header name, header value, and the request line's path),
+  (leading empty lines, method token, request-line path, response reason
+  phrase, header name, and header value),
   so a single huge line trickled byte by byte is scanned
-  once across all calls, not once per call. Only the request
-  line's empty lines and method token, before the path
-  checkpoint, are re-derived per call.
+  once across all calls, not once per call.
 - Parser-produced cursors only: a forged cursor is memory-safe
   (all reads bounds-checked, count validated against the cap)
   but its verdicts are unspecified.

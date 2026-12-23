@@ -43,7 +43,7 @@ its spans to it.)
   true, `allow_te_list` false, `strict_crlf` true,
   `max_leading_empty_lines` 1, `max_content_length` 2^63 - 1,
   `allow_any_method` false, `max_target` 65536,
-  `allow_browser_target` false. `parse_request_secure_default`
+  `allow_browser_target` false. `marbhttp_header::span::parse_request_secure_default`
   scales `max_headers` to the request's capacity N; an explicit
   config's `max_headers` is clamped by N.
 

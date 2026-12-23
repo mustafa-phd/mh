@@ -42,8 +42,10 @@ yields).
   `Step::End { trailers, consumed }`,
   `Step::Incomplete { consumed }`) carries the exact input byte
   count to advance the caller's cursor by, and `?` exits only on
-  fatal protocol errors. The legacy `next_frame` / `last_advance()`
-  methods remain intact for backward compatibility (same buffer
+  fatal protocol errors. The deprecated `next_frame` / `last_advance()`
+  methods remain intact on `ChunkedDecoder` and `ClDecoder` for backward
+  compatibility (`CloseDelimitedDecoder` uses `step()` and `finish_eof()`
+  only; same buffer
   model: keep ONE contiguous input buffer, pass `&buf[cursor..]`,
   and advance by `consumed` / `last_advance()` after each frame
   AND after `Incomplete`). State is

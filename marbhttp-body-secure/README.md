@@ -45,15 +45,20 @@ models).
 - `decode_secure_chunked_in_place(buf, config)` / `SecureInPlaceChunkedDecoder`:
   zero-allocation in-place secure chunked decoders with identical trailer
   validation and overhead enforcement.
-- `SecureClDecoder` / `SecureCloseDelimitedDecoder`: zero-copy streaming/pull Content-Length
-  and close-delimited decoders (`new`, `step`, `next_frame`, `last_advance`, `remaining`,
-  `total_decoded`, `is_done`). Prefer `step()` returning
-  `Result<Step<'a>, SecureBodyError>` so every non-fatal arm
-  carries `consumed` directly. Enforces `max_body` up front and
+- `SecureClDecoder`: zero-copy streaming/pull Content-Length
+  decoder (`new`, `reset`, `step`, `finish_eof`, `remaining`,
+  `total_decoded`, `is_done`, plus deprecated `next_frame` / `last_advance`).
+  Prefer `step()` returning `Result<Step<'a>, SecureBodyError>` so every
+  non-fatal arm carries `consumed` directly. Enforces `max_body` up front and
   never presents a truncated body as `End`.
+- `SecureCloseDelimitedDecoder`: zero-copy streaming decoder for
+  close-delimited HTTP response bodies (`new`, `reset`, `step`, `finish_eof`,
+  `total_decoded`, `is_done`). Enforces `max_body` incrementally and
+  completes on explicit `finish_eof()`.
 - `SecureChunkedDecoder`: zero-copy streaming/pull chunked
-  decoder (`new`, `step`, `next_frame`, `last_advance`,
-  `total_decoded`, `total_read`, `is_done`), matching
+  decoder (`new`, `reset`, `step`, `finish_eof`,
+  `total_decoded`, `total_read`, `is_done`, plus deprecated `next_frame` /
+  `last_advance`), matching
   `marbhttp-body`'s buffer contract while enforcing all
   `SecureBodyConfig` invariants incrementally (strict CRLF,
   16-digit chunk size overflow, `max_body`, `max_extension`,

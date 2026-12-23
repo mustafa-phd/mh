@@ -71,7 +71,9 @@ assert_eq!(trailers, b"X-Digest: sha256\r\n");
 
 ```bash
 # Enable versioned repository Git hooks once per clone
-# (.githooks/pre-commit runs fmt, no_std check, and Clippy; .githooks/pre-push runs release tests and doc-tests)
+# (.githooks/pre-commit runs fmt, no_std check, and Clippy;
+#  .githooks/pre-push runs release tests, doc-tests, no_std unit tests,
+#  bench/competitors_ext offline tests, and fuzz rustfmt check)
 git config core.hooksPath .githooks
 
 # Verify rustfmt formatting across all workspace crates
