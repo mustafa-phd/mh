@@ -474,6 +474,15 @@ pub mod diff_oracle {
             let mut specs = [ByteRangeSpec::From(0); 32];
             let slice_res = parse_byte_ranges_into(input, &mut specs);
             let iter_res: Result<Vec<ByteRangeSpec>, RangeError> = parse_range_header(input).and_then(|it| it.collect());
+            let canonical_for_hrh = |s: &str, count: usize| {
+                s.trim() == s
+                    && !s.contains('\t')
+                    && !s.contains(" ,")
+                    && !s.contains(" -")
+                    && !s.contains("- ")
+                    && count <= 100
+                    && s.split(|c: char| !c.is_ascii_digit()).all(|d| d.len() <= 30)
+            };
             match (&slice_res, &iter_res) {
                 (Ok(n), Ok(v)) => {
                     ceq("range iter vs slice", &specs[..*n], &v[..])?;
@@ -484,19 +493,35 @@ pub mod diff_oracle {
                         if elen == 0 { ensure!(rn == 0, "non-empty resolve for len=0"); }
                     }
                     if let Ok(s) = std::str::from_utf8(input) {
-                        if let Ok(hr) = http_range_header::parse_range_header(s) {
-                            if let Ok(vr) = hr.validate(10_000) {
-                                let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 32];
-                                let rn = resolve_byte_ranges(&specs[..*n], 10_000, &mut resolved).map_err(|e| format!("resolve {e:?}"))?;
-                                let ours: Vec<(u64, u64)> = resolved[..rn].iter().map(|r| (r.start, r.end)).collect();
-                                let theirs: Vec<(u64, u64)> = vr.iter().map(|r| (*r.start(), *r.end())).collect();
-                                ceq("range vs http-range-header", &ours, &theirs)?;
-                            }
+                        let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 32];
+                        let rn = resolve_byte_ranges(&specs[..*n], 10_000, &mut resolved).map_err(|e| format!("resolve {e:?}"))?;
+                        let ours: Vec<(u64, u64)> = resolved[..rn].iter().map(|r| (r.start, r.end)).collect();
+                        match http_range_header::parse_range_header(s) {
+                            Ok(hr) => match hr.validate(10_000) {
+                                Ok(vr) => {
+                                    let theirs: Vec<(u64, u64)> = vr.iter().map(|r| (*r.start(), *r.end())).collect();
+                                    ceq("range vs http-range-header", &ours, &theirs)?;
+                                }
+                                Err(e) => {
+                                    let has_overlap = ours.iter().enumerate().any(|(i, a)| ours[i + 1..].iter().any(|b| a.0 <= b.1 && b.0 <= a.1));
+                                    let has_unsat = rn < *n;
+                                    ensure!(rn == 0 || has_overlap || has_unsat, "range one-way validate mismatch: marb resolved {ours:?}, http-range-header rejected {e:?}");
+                                }
+                            },
+                            Err(e) => ensure!(!canonical_for_hrh(s, *n), "range one-way parse mismatch: marb accepted {v:?}, http-range-header rejected {e:?}"),
                         }
                     }
                 }
                 (Err(RangeError::TooManyRanges), Ok(v)) => ensure!(v.len() > specs.len(), "spurious TooManyRanges"),
-                (Err(_), Err(_)) => {}
+                (Err(e), Err(_)) => {
+                    if let Ok(s) = std::str::from_utf8(input) {
+                        if let Ok(vr) = http_range_header::parse_range_header(s).and_then(|hr| hr.validate(10_000)) {
+                            let known_diff = *e == RangeError::Overflow
+                                || (*e == RangeError::InvalidSyntax && s.get(6..).is_some_and(|rest| rest.split(',').any(|p| p.trim().is_empty())));
+                            ensure!(known_diff, "range one-way mismatch: marb rejected {e:?}, http-range-header accepted {vr:?}");
+                        }
+                    }
+                }
                 (a, b) => return Err(format!("range slice vs iter mismatch: {a:?} vs {b:?}")),
             }
             Ok(())
@@ -521,17 +546,24 @@ pub mod diff_oracle {
                 let _ = validate_h2_request(&scratch, &SecureConfig::new());
                 let pairs: Vec<(Vec<u8>, Vec<u8>)> = scratch.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
                 let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-                let (mut enc_buf, mut dec2, mut scratch2) = (Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
-                HpackEncoder::default().encode_into(&refs, &mut enc_buf);
-                dec2.decode_into(&enc_buf, &mut scratch2, 65_536).map_err(|e| format!("hpack rt decode: {e:?}"))?;
-                let pairs2: Vec<(Vec<u8>, Vec<u8>)> = scratch2.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
-                ceq("hpack rt pairs", &pairs, &pairs2)?;
+                let (mut enc, mut enc_buf, mut dec2, mut scratch2) = (HpackEncoder::default(), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
+                for pass in 0..2 {
+                    enc_buf.clear();
+                    enc.encode_into(&refs, &mut enc_buf);
+                    dec2.decode_into(&enc_buf, &mut scratch2, 65_536).map_err(|e| format!("hpack rt pass {pass} decode: {e:?}"))?;
+                    let pairs2: Vec<(Vec<u8>, Vec<u8>)> = scratch2.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+                    ceq("hpack rt pairs", &pairs, &pairs2)?;
+                }
             }
+            let (mut warm_enc, mut warm_buf, mut warm_dec) = (HpackEncoder::default(), Vec::new(), HpackDecoder::default());
+            warm_enc.encode_into(&[(b":authority", b"api.example.com"), (b"x-trace", b"dyn-1")], &mut warm_buf);
+            let _ = warm_dec.decode_into(&warm_buf, &mut scratch, 65_536);
+            let _ = warm_dec.decode_into(buf, &mut scratch, 65_536);
             if let Ok((_, n)) = H2Connection::new(H2Config::new()).feed_frame(buf) { ensure!(n <= buf.len(), "h2 conn bad consumed {n} > {}", buf.len()); }
             Ok(())
         }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h3::{decode_varint, encode_h3_frame, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, QpackDecoder, QpackEncoder, QpackScratch};
+            use marbhttp_h3::{decode_varint, encode_h3_frame, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, QpackDecoder, QpackEncoder, QpackScratch};
             if let Ok((v, n)) = decode_varint(buf) {
                 ensure!(matches!(n, 1 | 2 | 4 | 8) && n <= buf.len() && v < (1u64 << 62), "varint bounds v={v} n={n}");
                 let mut tmp = [0u8; 8];
@@ -548,6 +580,7 @@ pub mod diff_oracle {
                     ceq("h3 frame rt", &(f2, c2), &(f, enc.len()))?;
                 }
             }
+            let _ = QpackDecoder::new(4096, 0).feed_encoder_stream(buf);
             let (mut dec, mut scratch) = (QpackDecoder::new(4096, 0), QpackScratch::new());
             if dec.decode_field_section(buf, &mut scratch, 65_536).is_ok() {
                 let _ = validate_h3_request(&scratch, &SecureConfig::new());
@@ -560,7 +593,19 @@ pub mod diff_oracle {
                 let b2 = scratch2.buffer();
                 let pairs2: Vec<(Vec<u8>, Vec<u8>)> = scratch2.headers().iter().map(|h| (h.name.as_slice(b2).to_vec(), h.value.as_slice(b2).to_vec())).collect();
                 ceq("qpack rt pairs", &pairs, &pairs2)?;
+                let (mut enc_stream, mut dyn_buf, mut dec_dyn) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 0));
+                QpackEncoder::new(4096, true).encode_field_section(&refs, &mut dyn_buf, Some(&mut enc_stream));
+                dec_dyn.feed_encoder_stream(&enc_stream).map_err(|e| format!("qpack dyn enc stream: {e:?}"))?;
+                dec_dyn.decode_field_section(&dyn_buf, &mut scratch2, 65_536).map_err(|e| format!("qpack dyn rt decode: {e:?}"))?;
+                let b3 = scratch2.buffer();
+                let pairs3: Vec<(Vec<u8>, Vec<u8>)> = scratch2.headers().iter().map(|h| (h.name.as_slice(b3).to_vec(), h.value.as_slice(b3).to_vec())).collect();
+                ceq("qpack dyn rt pairs", &pairs, &pairs3)?;
             }
+            let (mut warm_stream, mut warm_blk, mut warm_dec) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 0));
+            QpackEncoder::new(4096, true).encode_field_section(&[(b":authority", b"api.example.com"), (b"x-qpack", b"dyn-1")], &mut warm_blk, Some(&mut warm_stream));
+            let _ = warm_dec.feed_encoder_stream(&warm_stream);
+            let _ = warm_dec.decode_field_section(buf, &mut scratch, 65_536);
+            if let Ok((_, n)) = H3Connection::new_established(H3Config::new()).feed_request_frame(0, buf, true) { ensure!(n <= buf.len(), "h3 conn bad consumed {n} > {}", buf.len()); }
             Ok(())
         }
     }

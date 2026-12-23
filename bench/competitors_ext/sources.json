@@ -105,7 +105,7 @@
       "fetch_mode": "git",
       "language": "c",
       "capabilities": ["h2-frame", "hpack"],
-      "notes": "H2O HTTP/2 server & HPACK codec from مصادر2.txt."
+      "notes": "H2O HTTP/2 frame & HPACK codec from مصادر2.txt (benchmarked via h2o/bench.c)."
     },
     {
       "name": "hyperium-h2",
@@ -116,7 +116,7 @@
       "fetch_mode": "git",
       "language": "rust",
       "capabilities": ["h2-frame", "hpack"],
-      "notes": "Hyperium Rust HTTP/2 & HPACK implementation from مصادر2.txt."
+      "notes": "Hyperium Rust HTTP/2 & HPACK implementation from مصادر2.txt (benchmarked via standalone hyperium-h2/ harness)."
     },
     {
       "name": "nghttp3",
@@ -149,7 +149,7 @@
       "fetch_mode": "git",
       "language": "rust",
       "capabilities": ["h3-frame", "qpack", "quic-varint"],
-      "notes": "Cloudflare QUIC/HTTP/3 & QPACK implementation from مصادر3.txt (kept out of workspace Cargo.toml to avoid BoringSSL/cmake)."
+      "notes": "Cloudflare QUIC/HTTP/3 & QPACK implementation from مصادر3.txt (benchmarked via standalone zero-BoringSSL quiche/ harness)."
     },
     {
       "name": "hyperium-h3",
@@ -160,7 +160,7 @@
       "fetch_mode": "git",
       "language": "rust",
       "capabilities": ["h3-frame", "qpack"],
-      "notes": "Hyperium Rust HTTP/3 & QPACK implementation from مصادر3.txt."
+      "notes": "Hyperium Rust HTTP/3 & QPACK implementation from مصادر3.txt (benchmarked via standalone hyperium-h3/ harness)."
     }
   ]
 }

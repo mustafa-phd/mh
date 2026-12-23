@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use bench::{
     baseline_usage_options, bench_ns_per_iter, build_chunked_payload, build_chunked_payload_with_trailers, build_http_request_payloads, die_arg, eager_chunked_len as eager_c, eager_secure_chunked_len as eager_sc,
-    finish_or_exit, gib_per_sec, items, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, preload_baseline, run_step_full, BaselineCli, BenchReport, BenchRole,
+    export_manifest_payloads, finish_or_exit, gib_per_sec, items, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, parse_proto_args, preload_baseline, run_step_full,
+    BenchReport, BenchRole, ManifestPayload, ProtoCli,
 };
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
 use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder};
@@ -108,34 +109,33 @@ items! {
             if let Some(ec) = et { validate_trailers(tr, &sc).unwrap(); assert_eq!((tr, dec_hp_ct(w), dec_nx_ct(w)), (TRL, (eb, ec), (eb, ec))); } else { assert!(tr.is_empty() && (dec_hp_c(w), dec_nx_c(w)) == (eb, eb)); }
         }
     }
-    fn export_payloads(dir: &std::path::Path, reqs: &[(&str, Vec<u8>)], cs: (&[u8], usize), cl: (&[u8], usize)) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let (mut man, mut out) = (String::from("kind\tname\tfilename\twire_bytes\texpected_count\n"), marbhttp_header::span::Request::default());
+    fn export_payloads(dir: &std::path::Path, reqs: &[(&str, Vec<u8>)], cs: (&[u8], usize), cl: (&[u8], usize)) -> Result<(), String> {
+        let mut out = marbhttp_header::span::Request::default();
+        let mut heads = Vec::with_capacity(reqs.len());
         for (n, b) in reqs {
-            let c = marbhttp_header::span::parse_request(b, &mut out).map_err(|e| std::io::Error::other(format!("{n}: {e:?}")))?;
+            let c = marbhttp_header::span::parse_request(b, &mut out).map_err(|e| format!("{n}: {e:?}"))?;
             assert_eq!(c, b.len());
-            let f = format!("head_{n}.bin"); std::fs::write(dir.join(&f), b)?; man.push_str(&format!("head\t{n}\t{f}\t{}\t{}\n", b.len(), out.count));
+            heads.push((*n, format!("head_{n}.bin"), b.as_slice(), out.count));
         }
-        for (n, f, w, eb) in [("chunk-small", "chunk_small.bin", cs.0, cs.1), ("chunk-large", "chunk_large.bin", cl.0, cl.1)] { std::fs::write(dir.join(f), w)?; man.push_str(&format!("chunked\t{n}\t{f}\t{}\t{eb}\n", w.len())); }
-        std::fs::write(dir.join("manifest.tsv"), man)
+        let mut entries: Vec<ManifestPayload<'_>> = heads.iter().map(|(n, f, b, c)| ("head", *n, f.as_str(), *b, None, *c)).collect();
+        entries.extend([("chunked", "chunk-small", "chunk_small.bin", cs.0, None, cs.1), ("chunked", "chunk-large", "chunk_large.bin", cl.0, None, cl.1)]);
+        export_manifest_payloads(dir, &entries)
+    }
+    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCli, String> {
+        let cli = parse_proto_args(args)?;
+        if cli.tsv && cli.base.has_baseline_flags() {
+            return Err("--tsv cannot be combined with --json, --save-baseline, or --compare-baseline".into());
+        }
+        Ok(cli)
     }
     fn main() {
-        let (args, mut exp_dir, mut tsv, mut cli, mut i): (Vec<String>, _, _, _, _) = (std::env::args().skip(1).collect(), None, false, BaselineCli::default(), 0);
-        while i < args.len() {
-            match args[i].as_str() {
-                "--export-payloads" => { i += 1; exp_dir = Some(args.get(i).unwrap_or_else(|| die_arg("--export-payloads requires a dir")).clone()); }
-                "--tsv" => tsv = true,
-                _ => match cli.try_consume_flag(&args, &mut i) { Ok(true) => {} Ok(false) => die_arg(format!("unknown argument '{}'", args[i])), Err(e) => die_arg(e) },
-            }
-            i += 1;
-        }
-        if cli.help { return eprintln!("Usage: competitors [--export-payloads <dir>] [--tsv] [OPTIONS]\n\nOptions:\n  --export-payloads <dir>       Export exact head and chunked payloads + manifest.tsv and exit.\n  --tsv                         Emit structured TSV rows instead of Markdown tables.\n{}", baseline_usage_options()); }
-        if tsv && cli.has_baseline_flags() { die_arg::<()>("--tsv cannot be combined with --json, --save-baseline, or --compare-baseline"); }
-        let pre = (exp_dir.is_none() && !tsv).then(|| preload_baseline(&cli, "competitors").unwrap_or_else(die_arg)).flatten();
+        let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
+        if cli.base.help { return eprintln!("Usage: competitors [--export-payloads <dir>] [--tsv] [OPTIONS]\n\nOptions:\n  --export-payloads <dir>       Export exact head and chunked payloads + manifest.tsv and exit.\n  --tsv                         Emit structured TSV rows instead of Markdown tables.\n{}", baseline_usage_options()); }
+        let pre = (cli.export_payloads.is_none() && !cli.tsv).then(|| preload_baseline(&cli.base, "competitors").unwrap_or_else(die_arg)).flatten();
         let ((reqs, resps), ((csw, csb), (clw, clb), (cstw, cstb), (cltw, cltb))) = ((build_http_request_payloads("med", true), build_resps()), (build_chunked_payload(8, 64), build_chunked_payload(64, 1024), build_chunked_payload_with_trailers(8, 64, TRL), build_chunked_payload_with_trailers(64, 1024, TRL)));
-        if let Some(dir) = exp_dir { return export_payloads(std::path::Path::new(&dir), &reqs, (&csw, csb), (&clw, clb)).unwrap_or_else(|e| { eprintln!("error: failed to export payloads to '{dir}': {e}"); std::process::exit(1); }); }
+        if let Some(dir) = &cli.export_payloads { return export_payloads(dir, &reqs, (&csw, csb), (&clw, clb)).unwrap_or_else(|e| { eprintln!("error: failed to export payloads to '{}': {e}", dir.display()); std::process::exit(1); }); }
         verify_all(&reqs, &resps, &[("chunk-small", &csw, csb, None), ("chunk-large", &clw, clb, None), ("chunk-small-trailers", &cstw, cstb, Some(3)), ("chunk-large-trailers", &cltw, cltb, Some(3))]);
-        let mode = if tsv { Mode::Tsv } else if cli.json { Mode::Json } else { Mode::Md };
+        let mode = if cli.tsv { Mode::Tsv } else if cli.base.json { Mode::Json } else { Mode::Md };
         let mut sink = Sink { mode, report: BenchReport::new("competitors") };
         if mode == Mode::Tsv { println!("kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus"); }
         else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + 5 rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", WU.as_millis(), RD.as_millis()); }
@@ -184,7 +184,7 @@ items! {
             rb("http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| x.len())),
         ];
         sink.emit(["range", "range-req", "range", &format!("Range Request Parsing ({rl}B)"), "marb-range"], &rrows, &[rl, rl, rl, rvl, rvl]);
-        if mode != Mode::Tsv { finish_or_exit(&cli, &sink.report, pre.as_ref()); }
+        if mode != Mode::Tsv { finish_or_exit(&cli.base, &sink.report, pre.as_ref()); }
     }
 }
 
@@ -207,5 +207,12 @@ mod tests {
         #[test] fn chunked_decoders_reject_truncated_chunks() { assert_rej(&[b"5\r\nabc", b"5\r\nabcde", b"5\r\nabcde\r", b"5\r\nabcde\r\n4\r\nab"]); }
         #[test] fn chunked_decoders_reject_missing_trailing_crlf() { assert_eq!((dec_hp_c(b"4\r\nWiki\r\n0\r\n\r\n"), dec_nx_c(b"4\r\nWiki\r\n0\r\n\r\n")), (4, 4)); assert_rej(&[b"4\r\nWiki\r\n0\r\n", b"4\r\nWiki\r\n0\r\n\r"]); }
         #[test] fn chunked_trailer_decoders_reject_trailing_garbage() { let (ok, bad) = (b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\n", b"4\r\nWiki\r\n0\r\nX-Foo: bar\r\n\r\nextra"); assert_eq!((dec_hp_ct(ok), dec_nx_ct(ok), dec_hp_ct(bad), dec_nx_ct(bad)), ((4, 1), (4, 1), (0, 0), (0, 0))); }
+        #[test] fn cli_parses_inline_export_and_rejects_empty_or_conflicting_flags() {
+            let cli = parse_cli(["--export-payloads=/tmp/out", "--tsv"]).unwrap();
+            assert!(cli.tsv && cli.export_payloads == Some(std::path::PathBuf::from("/tmp/out")));
+            for bad in [&["--export-payloads="][..], &["--export-payloads", ""], &["--tsv", "--save-baseline=/tmp/b.json"], &["--tsv", "--gate-all"]] {
+                assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}");
+            }
+        }
     }
 }
