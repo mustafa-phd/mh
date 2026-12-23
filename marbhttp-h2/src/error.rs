@@ -169,6 +169,10 @@ pub enum H2Error {
     Body(SecureBodyError),
     /// Destination buffer is too small for encoding.
     BufferTooSmall,
+    /// `h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].
+    H2cUpgradeDisabled,
+    /// Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header.
+    InvalidH2cUpgrade,
 }
 
 impl H2Error {
@@ -234,6 +238,8 @@ impl fmt::Display for H2Error {
             Self::HeaderSecurity(e) => write!(f, "HTTP/2 header security error: {e}"),
             Self::Body(e) => write!(f, "HTTP/2 body security error: {e}"),
             Self::BufferTooSmall => f.write_str("destination buffer too small"),
+            Self::H2cUpgradeDisabled => f.write_str("h2c HTTP/1.1 upgrade is disabled"),
+            Self::InvalidH2cUpgrade => f.write_str("invalid h2c HTTP/1.1 upgrade request"),
         }
     }
 }

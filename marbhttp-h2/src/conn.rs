@@ -3,10 +3,12 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use marbhttp_body_secure::{SecureBodyConfig, SecureBodyError, SecureClDecoder};
+use marbhttp_header::span::{parse_request_secure, Request as Http1Request, RequestN, SecureStatus};
 use marbhttp_header_secure::SecureConfig;
 
 use crate::error::{ErrorCode, H2Error};
 use crate::frame::{parse_frame, Frame, FrameType, PrioritySpec, SettingId, SettingsIter, DEFAULT_INITIAL_WINDOW_SIZE, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE};
+use crate::h2c::validate_and_extract_h2c_upgrade;
 use crate::hpack::{HeaderBlockScratch, HpackDecoder, DEFAULT_HEADER_TABLE_SIZE};
 use crate::validate::{validate_h2_request, validate_h2_trailers, H2RequestHead};
 
@@ -31,6 +33,8 @@ pub struct H2Config {
     pub header_security: SecureConfig,
     /// `marbhttp-body-secure` policy applied to HTTP/2 `DATA` frames and `content-length`.
     pub body_security: SecureBodyConfig,
+    /// Whether HTTP/1.1 `Upgrade: h2c` cleartext upgrades are permitted (default `true`).
+    pub allow_h2c_upgrade: bool,
 }
 
 impl Default for H2Config {
@@ -52,6 +56,7 @@ impl H2Config {
             header_table_size: DEFAULT_HEADER_TABLE_SIZE,
             header_security: SecureConfig::new(),
             body_security: SecureBodyConfig::new(),
+            allow_h2c_upgrade: true,
         }
     }
 
@@ -112,6 +117,12 @@ impl H2Config {
     /// Sets the `marbhttp-body-secure` [`SecureBodyConfig`].
     pub const fn with_body_security(mut self, body_security: SecureBodyConfig) -> Self {
         self.body_security = body_security;
+        self
+    }
+
+    /// Enables or disables HTTP/1.1 `Upgrade: h2c` cleartext upgrades.
+    pub const fn with_allow_h2c_upgrade(mut self, allow_h2c_upgrade: bool) -> Self {
+        self.allow_h2c_upgrade = allow_h2c_upgrade;
         self
     }
 }
@@ -329,6 +340,71 @@ impl H2Connection {
     #[inline]
     pub const fn rst_stream_count(&self) -> u32 {
         self.rst_stream_count
+    }
+
+    /// Returns the peer's advertised `SETTINGS_INITIAL_WINDOW_SIZE`.
+    #[inline]
+    pub const fn remote_initial_window_size(&self) -> u32 {
+        self.remote_initial_window_size
+    }
+
+    /// Returns the highest client-initiated stream identifier processed so far.
+    #[inline]
+    pub const fn last_remote_stream_id(&self) -> u32 {
+        self.last_remote_stream_id
+    }
+
+    /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
+    ///
+    /// Parses and validates `raw` with `marbhttp-header` + `marbhttp-header-secure`, validates
+    /// `Upgrade: h2c`, `Connection: Upgrade, HTTP2-Settings`, and the base64url `HTTP2-Settings`
+    /// payload, applies the decoded peer `SETTINGS`, initializes Stream 1 in
+    /// [`StreamState::HalfClosedRemote`], sets `last_remote_stream_id = 1`, and returns
+    /// `(connection, validated_request_head, bytes_consumed)`.
+    pub fn from_h2c_upgrade(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
+        if !config.allow_h2c_upgrade {
+            return Err(H2Error::H2cUpgradeDisabled);
+        }
+        let mut req = Http1Request::default();
+        let outcome = match parse_request_secure(raw, &mut req, &config.header_security)? {
+            SecureStatus::Complete(outcome) => outcome,
+            SecureStatus::Partial => return Err(H2Error::Incomplete),
+        };
+        let (conn, head) = Self::finish_h2c_upgrade(config, raw, &req, outcome.host)?;
+        Ok((conn, head, outcome.consumed))
+    }
+
+    /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` from an already-parsed `marbhttp-header` [`RequestN`].
+    ///
+    /// Validates the request headers via `marbhttp-header-secure` using `config.header_security`,
+    /// verifies `h2c` upgrade invariants, applies the decoded peer `SETTINGS`, initializes
+    /// Stream 1 in [`StreamState::HalfClosedRemote`], sets `last_remote_stream_id = 1`, and
+    /// returns `(connection, validated_request_head)`.
+    pub fn from_h2c_upgrade_request<const N: usize>(config: H2Config, raw: &[u8], req: &RequestN<N>) -> Result<(Self, H2RequestHead), H2Error> {
+        Self::finish_h2c_upgrade(config, raw, req, None)
+    }
+
+    fn finish_h2c_upgrade<const N: usize>(config: H2Config, raw: &[u8], req: &RequestN<N>, prevalidated_host: Option<marbhttp_header_secure::Span>) -> Result<(Self, H2RequestHead), H2Error> {
+        if config.max_concurrent_streams == 0 {
+            return Err(H2Error::MaxConcurrentStreamsExceeded);
+        }
+        let mut conn = Self::new(config);
+        let mut settings_payload = Vec::new();
+        let head = validate_and_extract_h2c_upgrade(raw, req, prevalidated_host, &conn.config, &mut settings_payload, &mut conn.scratch)?;
+        conn.apply_remote_settings(&settings_payload)?;
+        conn.last_remote_stream_id = 1;
+        conn.streams.insert(
+            1,
+            StreamEntry {
+                state: StreamState::HalfClosedRemote,
+                recv_window: conn.config.initial_window_size as i64,
+                send_window: conn.remote_initial_window_size as i64,
+                cl_decoder: None,
+                total_data_received: 0,
+                headers_received: true,
+            },
+        );
+        Ok((conn, head))
     }
 
     /// Marks `stream_id` as locally closed (e.g. after sending a response with `END_STREAM`).
