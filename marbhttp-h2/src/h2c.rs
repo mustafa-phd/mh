@@ -159,7 +159,7 @@ impl SettingsBuf {
         let decoded_len = b64url_decoded_len(input.len())?;
         if decoded_len <= self.stack.len() && decoded_len <= max_frame_size as usize && decoded_len.is_multiple_of(6) {
             self.stack_len = decode_base64url_into_slice(input, &mut self.stack)?;
-            SettingsIter::new(&self.stack[..self.stack_len]).try_for_each(|item| item.map(|_| ()))
+            Ok(())
         } else {
             decode_http2_settings(input, max_frame_size, &mut self.heap)
         }
@@ -186,6 +186,7 @@ pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
     ensure!(method != b"CONNECT", H2Error::InvalidH2cUpgrade);
 
     scratch.clear();
+    scratch.reserve_hint(raw.len(), req.count + 4);
     let (mut list_size, max_list) = (0usize, config.max_header_list_size);
     let method_span = push_checked(scratch, b":method", b"", method, &mut list_size, max_list)?;
     let scheme_span = push_checked(scratch, b":scheme", b"", b"http", &mut list_size, max_list)?;
