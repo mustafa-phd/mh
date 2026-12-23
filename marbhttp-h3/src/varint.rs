@@ -35,35 +35,24 @@ pub const fn varint_len(v: u64) -> Option<usize> {
 /// Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`.
 ///
 /// Returns `(value, bytes_consumed)`.
-#[inline]
+#[inline(always)]
 pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
     let Some(&first) = buf.first() else {
         return Err(H3Error::Incomplete);
     };
-    let tag = first >> 6;
-    let first_val = (first & 0x3f) as u64;
-    match tag {
-        0 => Ok((first_val, 1)),
+    match first >> 6 {
+        0 => Ok((first as u64, 1)),
         1 => {
-            if buf.len() < 2 {
-                return Err(H3Error::Incomplete);
-            }
-            let val = (first_val << 8) | (buf[1] as u64);
-            Ok((val, 2))
+            let &[a, b] = buf.first_chunk::<2>().ok_or(H3Error::Incomplete)?;
+            Ok((u16::from_be_bytes([a & 0x3f, b]) as u64, 2))
         }
         2 => {
-            if buf.len() < 4 {
-                return Err(H3Error::Incomplete);
-            }
-            let raw = u32::from_be_bytes([first & 0x3f, buf[1], buf[2], buf[3]]);
-            Ok((raw as u64, 4))
+            let &[a, b, c, d] = buf.first_chunk::<4>().ok_or(H3Error::Incomplete)?;
+            Ok((u32::from_be_bytes([a & 0x3f, b, c, d]) as u64, 4))
         }
         _ => {
-            if buf.len() < 8 {
-                return Err(H3Error::Incomplete);
-            }
-            let raw = u64::from_be_bytes([first & 0x3f, buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
-            Ok((raw, 8))
+            let &[a, b, c, d, e, f, g, h] = buf.first_chunk::<8>().ok_or(H3Error::Incomplete)?;
+            Ok((u64::from_be_bytes([a & 0x3f, b, c, d, e, f, g, h]), 8))
         }
     }
 }
@@ -72,10 +61,7 @@ pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
 #[inline]
 pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), H3Error> {
     let (val, len) = decode_varint(buf)?;
-    let expected = match varint_len(val) {
-        Some(n) => n,
-        None => return Err(H3Error::VarIntOverflow),
-    };
+    let expected = varint_len(val).ok_or(H3Error::VarIntOverflow)?;
     if len != expected {
         return Err(H3Error::NonMinimalVarInt);
     }
@@ -85,38 +71,19 @@ pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), H3Error> {
 /// Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`.
 ///
 /// Returns the number of bytes written (`1`, `2`, `4`, or `8`).
-#[inline]
+#[inline(always)]
 pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> {
     if v <= MAX_VARINT_1B {
-        if out.is_empty() {
-            return Err(H3Error::BufferTooSmall);
-        }
-        out[0] = v as u8;
+        *out.first_mut().ok_or(H3Error::BufferTooSmall)? = v as u8;
         Ok(1)
     } else if v <= MAX_VARINT_2B {
-        if out.len() < 2 {
-            return Err(H3Error::BufferTooSmall);
-        }
-        let encoded = (v as u16) | 0x4000;
-        let bytes = encoded.to_be_bytes();
-        out[0] = bytes[0];
-        out[1] = bytes[1];
+        *out.first_chunk_mut::<2>().ok_or(H3Error::BufferTooSmall)? = ((v as u16) | 0x4000).to_be_bytes();
         Ok(2)
     } else if v <= MAX_VARINT_4B {
-        if out.len() < 4 {
-            return Err(H3Error::BufferTooSmall);
-        }
-        let encoded = (v as u32) | 0x8000_0000;
-        let bytes = encoded.to_be_bytes();
-        out[..4].copy_from_slice(&bytes);
+        *out.first_chunk_mut::<4>().ok_or(H3Error::BufferTooSmall)? = ((v as u32) | 0x8000_0000).to_be_bytes();
         Ok(4)
     } else if v <= MAX_VARINT {
-        if out.len() < 8 {
-            return Err(H3Error::BufferTooSmall);
-        }
-        let encoded = v | 0xc000_0000_0000_0000;
-        let bytes = encoded.to_be_bytes();
-        out[..8].copy_from_slice(&bytes);
+        *out.first_chunk_mut::<8>().ok_or(H3Error::BufferTooSmall)? = (v | 0xc000_0000_0000_0000).to_be_bytes();
         Ok(8)
     } else {
         Err(H3Error::VarIntOverflow)
@@ -124,8 +91,12 @@ pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> {
 }
 
 /// Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to `out`.
-#[inline]
+#[inline(always)]
 pub fn encode_varint_vec(v: u64, out: &mut Vec<u8>) -> Result<usize, H3Error> {
+    if v <= MAX_VARINT_1B {
+        out.push(v as u8);
+        return Ok(1);
+    }
     let mut tmp = [0u8; 8];
     let n = encode_varint(v, &mut tmp)?;
     out.extend_from_slice(&tmp[..n]);

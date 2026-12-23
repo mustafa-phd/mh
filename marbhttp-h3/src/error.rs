@@ -52,63 +52,30 @@ pub enum H3ErrorCode {
     Unknown(u64),
 }
 
-impl H3ErrorCode {
-    /// Converts a raw 62-bit HTTP/3 application error code into [`H3ErrorCode`].
-    #[inline]
-    pub const fn from_u64(code: u64) -> Self {
-        match code {
-            0x0100 => Self::NoError,
-            0x0101 => Self::GeneralProtocolError,
-            0x0102 => Self::InternalError,
-            0x0103 => Self::StreamCreationError,
-            0x0104 => Self::ClosedCriticalStream,
-            0x0105 => Self::FrameUnexpected,
-            0x0106 => Self::FrameError,
-            0x0107 => Self::ExcessiveLoad,
-            0x0108 => Self::IdError,
-            0x0109 => Self::SettingsError,
-            0x010a => Self::MissingSettings,
-            0x010b => Self::RequestRejected,
-            0x010c => Self::RequestCancelled,
-            0x010d => Self::RequestIncomplete,
-            0x010e => Self::MessageError,
-            0x010f => Self::ConnectError,
-            0x0110 => Self::VersionFallback,
-            0x0200 => Self::QpackDecompressionFailed,
-            0x0201 => Self::QpackEncoderStreamError,
-            0x0202 => Self::QpackDecoderStreamError,
-            other => Self::Unknown(other),
+macro_rules! impl_wire_codes {
+    ($ty:ident, [$($var:ident => $code:literal),* $(,)?]) => {
+        impl $ty {
+            /// Converts a raw wire `u64` error code into this enum.
+            #[inline]
+            pub const fn from_u64(code: u64) -> Self {
+                match code { $($code => Self::$var,)* other => Self::Unknown(other) }
+            }
+            /// Converts this error code into its wire-level `u64` value.
+            #[inline]
+            pub const fn as_u64(self) -> u64 {
+                match self { $(Self::$var => $code,)* Self::Unknown(v) => v }
+            }
         }
-    }
-
-    /// Converts this [`H3ErrorCode`] into its wire-level `u64` representation.
-    #[inline]
-    pub const fn as_u64(self) -> u64 {
-        match self {
-            Self::NoError => 0x0100,
-            Self::GeneralProtocolError => 0x0101,
-            Self::InternalError => 0x0102,
-            Self::StreamCreationError => 0x0103,
-            Self::ClosedCriticalStream => 0x0104,
-            Self::FrameUnexpected => 0x0105,
-            Self::FrameError => 0x0106,
-            Self::ExcessiveLoad => 0x0107,
-            Self::IdError => 0x0108,
-            Self::SettingsError => 0x0109,
-            Self::MissingSettings => 0x010a,
-            Self::RequestRejected => 0x010b,
-            Self::RequestCancelled => 0x010c,
-            Self::RequestIncomplete => 0x010d,
-            Self::MessageError => 0x010e,
-            Self::ConnectError => 0x010f,
-            Self::VersionFallback => 0x0110,
-            Self::QpackDecompressionFailed => 0x0200,
-            Self::QpackEncoderStreamError => 0x0201,
-            Self::QpackDecoderStreamError => 0x0202,
-            Self::Unknown(v) => v,
-        }
-    }
+    };
 }
+
+impl_wire_codes!(H3ErrorCode, [
+    NoError => 0x0100, GeneralProtocolError => 0x0101, InternalError => 0x0102, StreamCreationError => 0x0103,
+    ClosedCriticalStream => 0x0104, FrameUnexpected => 0x0105, FrameError => 0x0106, ExcessiveLoad => 0x0107,
+    IdError => 0x0108, SettingsError => 0x0109, MissingSettings => 0x010a, RequestRejected => 0x010b,
+    RequestCancelled => 0x010c, RequestIncomplete => 0x010d, MessageError => 0x010e, ConnectError => 0x010f,
+    VersionFallback => 0x0110, QpackDecompressionFailed => 0x0200, QpackEncoderStreamError => 0x0201, QpackDecoderStreamError => 0x0202,
+]);
 
 /// RFC 9000 §20.1 QUIC transport error codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,59 +120,38 @@ pub enum QuicTransportErrorCode {
     Unknown(u64),
 }
 
-impl QuicTransportErrorCode {
-    /// Converts a raw QUIC transport error code into [`QuicTransportErrorCode`].
-    #[inline]
-    pub const fn from_u64(code: u64) -> Self {
-        match code {
-            0x00 => Self::NoError,
-            0x01 => Self::InternalError,
-            0x02 => Self::ConnectionRefused,
-            0x03 => Self::FlowControlError,
-            0x04 => Self::StreamLimitError,
-            0x05 => Self::StreamStateError,
-            0x06 => Self::FinalSizeError,
-            0x07 => Self::FrameEncodingError,
-            0x08 => Self::TransportParameterError,
-            0x09 => Self::ConnectionIdLimitError,
-            0x0a => Self::ProtocolViolation,
-            0x0b => Self::InvalidToken,
-            0x0c => Self::ApplicationError,
-            0x0d => Self::CryptoBufferExceeded,
-            0x0e => Self::KeyUpdateError,
-            0x0f => Self::AeadLimitReached,
-            0x10 => Self::NoViablePath,
-            0x0100..=0x01ff => Self::CryptoError((code & 0xff) as u8),
-            other => Self::Unknown(other),
+macro_rules! impl_transport_codes {
+    ($($var:ident => $code:literal),* $(,)?) => {
+        impl QuicTransportErrorCode {
+            /// Converts a raw QUIC transport error code into [`QuicTransportErrorCode`].
+            #[inline]
+            pub const fn from_u64(code: u64) -> Self {
+                match code {
+                    $($code => Self::$var,)*
+                    0x0100..=0x01ff => Self::CryptoError((code & 0xff) as u8),
+                    other => Self::Unknown(other),
+                }
+            }
+            /// Converts this [`QuicTransportErrorCode`] into its wire-level `u64` value.
+            #[inline]
+            pub const fn as_u64(self) -> u64 {
+                match self {
+                    $(Self::$var => $code,)*
+                    Self::CryptoError(alert) => 0x0100 | (alert as u64),
+                    Self::Unknown(v) => v,
+                }
+            }
         }
-    }
-
-    /// Converts this [`QuicTransportErrorCode`] into its wire-level `u64` value.
-    #[inline]
-    pub const fn as_u64(self) -> u64 {
-        match self {
-            Self::NoError => 0x00,
-            Self::InternalError => 0x01,
-            Self::ConnectionRefused => 0x02,
-            Self::FlowControlError => 0x03,
-            Self::StreamLimitError => 0x04,
-            Self::StreamStateError => 0x05,
-            Self::FinalSizeError => 0x06,
-            Self::FrameEncodingError => 0x07,
-            Self::TransportParameterError => 0x08,
-            Self::ConnectionIdLimitError => 0x09,
-            Self::ProtocolViolation => 0x0a,
-            Self::InvalidToken => 0x0b,
-            Self::ApplicationError => 0x0c,
-            Self::CryptoBufferExceeded => 0x0d,
-            Self::KeyUpdateError => 0x0e,
-            Self::AeadLimitReached => 0x0f,
-            Self::NoViablePath => 0x10,
-            Self::CryptoError(alert) => 0x0100 | (alert as u64),
-            Self::Unknown(v) => v,
-        }
-    }
+    };
 }
+
+impl_transport_codes!(
+    NoError => 0x00, InternalError => 0x01, ConnectionRefused => 0x02, FlowControlError => 0x03,
+    StreamLimitError => 0x04, StreamStateError => 0x05, FinalSizeError => 0x06, FrameEncodingError => 0x07,
+    TransportParameterError => 0x08, ConnectionIdLimitError => 0x09, ProtocolViolation => 0x0a, InvalidToken => 0x0b,
+    ApplicationError => 0x0c, CryptoBufferExceeded => 0x0d, KeyUpdateError => 0x0e, AeadLimitReached => 0x0f,
+    NoViablePath => 0x10,
+);
 
 /// Unified error type returned by `marbhttp-h3` QUIC, QPACK, framing, validation, and connection APIs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
