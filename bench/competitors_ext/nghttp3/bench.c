@@ -33,7 +33,7 @@ static size_t decode_once(void *vctx) {
         p += (size_t)rv;
         rem -= (size_t)rv;
         if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
-            acc += nv.name->len + nv.value->len;
+            acc += nghttp3_rcbuf_get_buf(nv.name).len + nghttp3_rcbuf_get_buf(nv.value).len;
             nghttp3_rcbuf_decref(nv.name);
             nghttp3_rcbuf_decref(nv.value);
         }
