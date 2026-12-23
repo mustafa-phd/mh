@@ -15,6 +15,6 @@ run_step cargo test --no-default-features -p marbhttp-header -p marbhttp-header-
 run_step bash bench/competitors_ext/test_llhttp_sha256.sh
 run_step bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 run_step bash bench/competitors_ext/test_h2_h3_competitors.sh
-run_step python3 -m unittest bench/competitors_ext/test_merge_report.py
+run_step python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 run_step rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
-run_step cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --all-targets
+run_step cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets

@@ -41,39 +41,27 @@ static size_t decode_once(void *vctx) {
     return acc;
 }
 
-int main(int argc, char **argv) {
-    BenchPayload payloads[BENCH_MAX_PAYLOADS];
-    size_t count = 0;
-    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
-    if (rc != 0) {
-        return rc;
-    }
-
-    Nghttp2Ctx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    if (nghttp2_hd_inflate_new(&ctx.inflater) != 0) {
+static int init_ctx(void *vctx) {
+    Nghttp2Ctx *ctx = (Nghttp2Ctx *)vctx;
+    if (nghttp2_hd_inflate_new(&ctx->inflater) != 0) {
         fprintf(stderr, "error: nghttp2_hd_inflate_new failed\n");
-        bench_free_payloads(payloads, count);
         return 1;
     }
-
-    bench_print_header();
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, "h2") != 0) {
-            continue;
-        }
-        ctx.buf = payloads[i].buf;
-        ctx.len = payloads[i].wire_bytes;
-        if (decode_once(&ctx) == 0) {
-            fprintf(stderr, "PARITY FAIL [nghttp2] on %s\n", payloads[i].name);
-            nghttp2_hd_inflate_del(ctx.inflater);
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        bench_run_timing("h2", payloads[i].name, "nghttp2", payloads[i].wire_bytes, decode_once, &ctx);
-    }
-
-    nghttp2_hd_inflate_del(ctx.inflater);
-    bench_free_payloads(payloads, count);
     return 0;
+}
+
+static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
+    Nghttp2Ctx *ctx = (Nghttp2Ctx *)vctx;
+    ctx->buf = buf;
+    ctx->len = len;
+}
+
+static void cleanup_ctx(void *vctx) {
+    nghttp2_hd_inflate_del(((Nghttp2Ctx *)vctx)->inflater);
+}
+
+int main(int argc, char **argv) {
+    Nghttp2Ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    return bench_run_codec_suite(argc, argv, "h2", "nghttp2", init_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
 }

@@ -23,13 +23,22 @@ for comp in "${EXPECTED_H2[@]}" "${EXPECTED_H3[@]}"; do
     pass "sources.json pins ${comp} to ${sha:0:12}"
 done
 
-# Test 2: C harness sources exist for C H2/H3 competitors
+# Test 2: C harness sources exist and share bench_run_codec_suite
 for harness in ls-hpack/bench.c nghttp2/bench.c ls-qpack/bench.c nghttp3/bench.c; do
     if [[ ! -f "${SCRIPT_DIR}/${harness}" ]]; then
         fail "missing expected C harness: ${harness}"
     fi
-    pass "C harness present: ${harness}"
+    if ! grep -q 'bench_run_codec_suite' "${SCRIPT_DIR}/${harness}"; then
+        fail "C harness ${harness} must use shared bench_run_codec_suite helper"
+    fi
+    pass "C harness uses shared runner: ${harness}"
 done
+
+CC_BIN="$(detect_c_compiler)"
+if [[ -n "${CC_BIN}" ]]; then
+    "${CC_BIN}" -fsyntax-only -Wall -Wextra -x c "${SCRIPT_DIR}/common/bench_common.h"
+    pass "bench_common.h passes ${CC_BIN} -fsyntax-only -Wall -Wextra"
+fi
 
 # Test 3: run_h2_h3.sh --help exits 0 and advertises required flags
 help_out="$(bash "${SCRIPT_DIR}/run_h2_h3.sh" --help)"

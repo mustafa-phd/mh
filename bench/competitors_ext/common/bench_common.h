@@ -259,4 +259,54 @@ static inline int bench_run_head_suite(
     return 0;
 }
 
+typedef int (*bench_codec_init_fn_t)(void *ctx);
+typedef void (*bench_codec_bind_fn_t)(void *ctx, const unsigned char *buf, size_t len);
+typedef void (*bench_codec_cleanup_fn_t)(void *ctx);
+
+static inline int bench_run_codec_suite(
+    int argc,
+    char **argv,
+    const char *kind,
+    const char *parser_name,
+    bench_codec_init_fn_t init_fn,
+    bench_codec_bind_fn_t bind_fn,
+    bench_fn_t decode_fn,
+    bench_codec_cleanup_fn_t cleanup_fn,
+    void *ctx
+) {
+    BenchPayload payloads[BENCH_MAX_PAYLOADS];
+    size_t count = 0;
+    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
+    if (rc != 0) {
+        return rc;
+    }
+    if (init_fn && init_fn(ctx) != 0) {
+        bench_free_payloads(payloads, count);
+        return 1;
+    }
+
+    bench_print_header();
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(payloads[i].kind, kind) != 0) {
+            continue;
+        }
+        bind_fn(ctx, payloads[i].buf, payloads[i].wire_bytes);
+        if (decode_fn(ctx) == 0) {
+            fprintf(stderr, "PARITY FAIL [%s] on %s\n", parser_name, payloads[i].name);
+            if (cleanup_fn) {
+                cleanup_fn(ctx);
+            }
+            bench_free_payloads(payloads, count);
+            return 1;
+        }
+        bench_run_timing(kind, payloads[i].name, parser_name, payloads[i].wire_bytes, decode_fn, ctx);
+    }
+
+    if (cleanup_fn) {
+        cleanup_fn(ctx);
+    }
+    bench_free_payloads(payloads, count);
+    return 0;
+}
+
 #endif /* BENCH_COMMON_H */
