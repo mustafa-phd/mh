@@ -49,8 +49,6 @@ dependencies = [
 name = "marbhttp-h2"
 version = "0.1.0"
 dependencies = [
- "marbhttp-body",
- "marbhttp-body-secure",
  "marbhttp-header",
  "marbhttp-header-secure",
 ]
@@ -59,8 +57,6 @@ dependencies = [
 name = "marbhttp-h3"
 version = "0.1.0"
 dependencies = [
- "marbhttp-body",
- "marbhttp-body-secure",
  "marbhttp-header",
  "marbhttp-header-secure",
 ]

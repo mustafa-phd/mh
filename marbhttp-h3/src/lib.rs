@@ -1,6 +1,6 @@
 //! Zero-dependency, `no_std`-capable HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC
 //! packet & encryption-level lifecycle (RFC 9000 / RFC 9001) engine integrated with
-//! `marbhttp-header`, `marbhttp-header-secure`, `marbhttp-body`, and `marbhttp-body-secure`.
+//! `marbhttp-header` and `marbhttp-header-secure`.
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
@@ -42,7 +42,7 @@
 //! encode_h3_frame(&H3Frame::Headers { encoded_field_section: &field_section }, &mut stream_wire).unwrap();
 //! encode_h3_frame(&H3Frame::Data { payload: b"hello" }, &mut stream_wire).unwrap();
 //!
-//! // 3. Feed frames into H3Connection (QPACK + marbhttp-header-secure + marbhttp-body-secure).
+//! // 3. Feed frames into H3Connection (QPACK + marbhttp-header-secure + content-length/max_body enforcement).
 //! let (H3Event::RequestHeaders { stream_id, head, fin, .. }, n1) =
 //!     conn.feed_request_frame(0, &stream_wire, true).unwrap()
 //! else {
@@ -91,7 +91,7 @@ pub use quic::{
     QUIC_VERSION_1, QUIC_VERSION_2, RETRY_INTEGRITY_TAG_LEN, STATELESS_RESET_TOKEN_LEN,
 };
 pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
-pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead};
+pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
 pub use varint::{decode_varint, decode_varint_minimal, encode_varint, encode_varint_vec, varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
 
 pub mod varint;

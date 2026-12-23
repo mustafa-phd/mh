@@ -1,9 +1,8 @@
 //! RFC 9114 HTTP/3 connection and stream state machine integrating [`QuicLifecycle`],
-//! QPACK, `marbhttp-header-secure`, and `marbhttp-body-secure`.
+//! QPACK, `marbhttp-header-secure`, and body-length enforcement.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use marbhttp_body_secure::{SecureBodyConfig, SecureBodyError, SecureClDecoder};
 use marbhttp_header_secure::SecureConfig;
 
 use crate::error::H3Error;
@@ -36,7 +35,7 @@ define_h3_config! {
     max_concurrent_streams: usize = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
     zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
     header_security: SecureConfig = SecureConfig::new(), with_header_security, "`marbhttp-header-secure` validation policy.";
-    body_security: SecureBodyConfig = SecureBodyConfig::new(), with_body_security, "`marbhttp-body-secure` content-length and body-size policy.";
+    max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request body size in bytes across `DATA` frames (default `16 MiB`).";
 }
 
 /// Peer-advertised HTTP/3 `SETTINGS` values.
@@ -106,16 +105,54 @@ pub enum H3Event<'a> {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BodyTracker {
+    expected: Option<u64>,
+    received: u64,
+    max_body: u64,
+}
+
+impl BodyTracker {
+    #[inline(always)]
+    const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, H3Error> {
+        match expected {
+            Some(cl) if cl > max_body => Err(H3Error::BodyTooLarge),
+            _ => Ok(Self { expected, received: 0, max_body }),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, len: usize) -> Result<(), H3Error> {
+        let n = len as u64;
+        if let Some(cl) = self.expected {
+            if n > cl - self.received {
+                return Err(H3Error::ContentLengthMismatch);
+            }
+        } else if n > self.max_body - self.received {
+            return Err(H3Error::BodyTooLarge);
+        }
+        self.received += n;
+        Ok(())
+    }
+
+    #[inline(always)]
+    const fn finish(&self) -> Result<(), H3Error> {
+        match self.expected {
+            Some(cl) if self.received != cl => Err(H3Error::ContentLengthMismatch),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RequestStreamState {
     headers_received: bool,
-    cl_decoder: Option<SecureClDecoder>,
-    total_data_received: u64,
+    body: BodyTracker,
     fin_received: bool,
 }
 
 /// Server-side RFC 9114 HTTP/3 connection engine integrating [`QuicLifecycle`],
-/// QPACK, `marbhttp-header-secure`, and `marbhttp-body-secure`.
+/// QPACK, `marbhttp-header-secure`, and `content-length` / `max_body` enforcement.
 #[derive(Clone, Debug)]
 pub struct H3Connection {
     config: H3Config,
@@ -388,7 +425,7 @@ impl H3Connection {
     /// - Rejects Control-only frames (`SETTINGS`, `GOAWAY`, `CANCEL_PUSH`, `MAX_PUSH_ID`, `PUSH_PROMISE`) with `H3_FRAME_UNEXPECTED`.
     /// - Requires encryption level `ZeroRtt` or `OneRtt`, enforcing `0-RTT` replay policy on methods.
     /// - Validates decoded headers with `marbhttp-header-secure`.
-    /// - Enforces `content-length` against `DATA` frames and stream `FIN` via `marbhttp-body-secure::SecureClDecoder`.
+    /// - Enforces `content-length` and `max_body` against `DATA` frames and stream `FIN`.
     #[inline]
     pub fn feed_request_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
         self.ensure_open()?;
@@ -441,11 +478,7 @@ impl H3Connection {
         if is_trailers {
             validate_h3_trailers(&self.scratch, &self.config.header_security)?;
             if let Some(entry) = self.get_stream_mut(stream_id) {
-                if let Some(cl_dec) = entry.cl_decoder.as_mut() {
-                    if cl_dec.finish_eof().is_err() {
-                        return Err(H3Error::ContentLengthMismatch);
-                    }
-                }
+                entry.body.finish()?;
                 if fin {
                     entry.fin_received = true;
                     self.remove_stream(stream_id);
@@ -457,18 +490,13 @@ impl H3Connection {
         let head = validate_h3_request(&self.scratch, &self.config.header_security)?;
         self.lifecycle.check_method_allowed(head.method(&self.scratch))?;
 
-        let cl_decoder = if let Some(cl) = head.content_length {
-            let mut dec = SecureClDecoder::new(cl, self.config.body_security)?;
-            if fin && dec.finish_eof().is_err() {
-                return Err(H3Error::ContentLengthMismatch);
-            }
-            Some(dec)
-        } else {
-            None
-        };
+        let body = BodyTracker::new(head.content_length, self.config.max_body)?;
+        if fin {
+            body.finish()?;
+        }
 
         if !fin {
-            self.insert_stream(stream_id, RequestStreamState { headers_received: true, cl_decoder, total_data_received: 0, fin_received: false });
+            self.insert_stream(stream_id, RequestStreamState { headers_received: true, body, fin_received: false });
         }
 
         Ok(H3Event::RequestHeaders { stream_id, head, fin, level })
@@ -476,29 +504,14 @@ impl H3Connection {
 
     #[inline]
     fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-        let max_body = self.config.body_security.max_body;
         let entry = self.get_stream_mut(stream_id).ok_or(H3Error::FrameUnexpected)?;
         if entry.fin_received || !entry.headers_received {
             return Err(H3Error::FrameUnexpected);
         }
 
-        if let Some(cl_dec) = entry.cl_decoder.as_mut() {
-            if (data.len() as u64) > cl_dec.remaining() {
-                return Err(H3Error::ContentLengthMismatch);
-            }
-            let _ = cl_dec.step(data)?;
-            if fin && cl_dec.finish_eof().is_err() {
-                return Err(H3Error::ContentLengthMismatch);
-            }
-        } else {
-            let next_total = entry.total_data_received.saturating_add(data.len() as u64);
-            if next_total > max_body {
-                return Err(H3Error::BodySecurity(SecureBodyError::BodyTooLarge));
-            }
-            entry.total_data_received = next_total;
-        }
-
+        entry.body.push(data.len())?;
         if fin {
+            entry.body.finish()?;
             entry.fin_received = true;
             self.remove_stream(stream_id);
         }
@@ -507,15 +520,11 @@ impl H3Connection {
 
     /// Signals stream `FIN` on a bidirectional request stream without an accompanying frame payload.
     ///
-    /// Verifies that any active `SecureClDecoder` has reached `0` remaining bytes, returning
+    /// Verifies that any declared `content-length` has been satisfied, returning
     /// [`H3Error::ContentLengthMismatch`] (`H3_MESSAGE_ERROR`) on premature EOF.
     pub fn finish_request_stream(&mut self, stream_id: u64) -> Result<(), H3Error> {
-        if let Some(mut entry) = self.remove_stream(stream_id) {
-            if let Some(cl_dec) = entry.cl_decoder.as_mut() {
-                if cl_dec.finish_eof().is_err() {
-                    return Err(H3Error::ContentLengthMismatch);
-                }
-            }
+        if let Some(entry) = self.remove_stream(stream_id) {
+            entry.body.finish()?;
         }
         Ok(())
     }

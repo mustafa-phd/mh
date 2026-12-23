@@ -1,8 +1,6 @@
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
-use marbhttp_body::Framing;
-use marbhttp_body_secure::SecureBodyConfig;
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
 use crate::*;
@@ -388,9 +386,17 @@ fn pseudo_headers_smuggling_and_http1_bridge() {
     rsc.push_raw(b"content-length", b"4").unwrap();
     let rhead = validate_h2_response(&rsc, &cfg).unwrap();
     assert_eq!((rhead.status, rhead.content_length), (200, Some(4)));
+    assert_eq!(rhead.framing(RequestMethod::Other), Framing::ContentLength(4));
+    assert_eq!(rhead.framing(RequestMethod::Head), Framing::NoBody);
+    assert_eq!(rhead.framing(RequestMethod::Connect), Framing::NoBody);
     let mut r1 = Vec::new();
     rhead.write_http1(&rsc, &mut r1).unwrap();
     assert!(r1.starts_with(b"HTTP/1.1 200 \r\ncontent-length: 4\r\n\r\n"));
+
+    let mut rsc304 = HeaderBlockScratch::new();
+    rsc304.push_raw(b":status", b"304").unwrap();
+    rsc304.push_raw(b"content-length", b"4").unwrap();
+    assert_eq!(validate_h2_response(&rsc304, &cfg).unwrap().framing(RequestMethod::Other), Framing::NoBody);
 
     let mut rsc204 = HeaderBlockScratch::new();
     rsc204.push_raw(b":status", b"204").unwrap();
@@ -404,7 +410,7 @@ fn content_length_vs_data_end_stream_mismatch() {
     let blk = encode_req(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/upload"), (b"content-length", b"5")]);
 
     // 1. Short DATA with END_STREAM -> ContentLengthMismatch
-    let mut conn = H2Connection::new(H2Config::new().with_body_security(SecureBodyConfig::new().with_max_body(1024)));
+    let mut conn = H2Connection::new(H2Config::new().with_max_body(1024));
     let mut w = Vec::new();
     encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut w).unwrap();
     conn.feed_frame(&w).unwrap();
@@ -441,8 +447,24 @@ fn content_length_vs_data_end_stream_mismatch() {
     assert_eq!(conn.feed_frame(&w).unwrap().0, H2Event::Trailers { stream_id: 7 });
     assert_eq!(conn.stream_state(7), StreamState::HalfClosedRemote);
 
+    // 5. max_body enforcement (with and without content-length)
+    let mut small = H2Connection::new(H2Config::new().with_max_body(4));
+    let mut small_enc = HpackEncoder::default();
+    let cl5 = encode_req(&mut small_enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/upload"), (b"content-length", b"5")]);
+    w.clear();
+    encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &cl5, pad_len: 0 }, &mut w).unwrap();
+    assert_eq!(small.feed_frame(&w), Err(H2Error::BodyTooLarge));
+    let no_cl = encode_req(&mut small_enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/upload")]);
+    w.clear();
+    encode_frame(&Frame::Headers { stream_id: 3, end_stream: false, end_headers: true, priority: None, header_block: &no_cl, pad_len: 0 }, &mut w).unwrap();
+    small.feed_frame(&w).unwrap();
+    w.clear();
+    encode_frame(&Frame::Data { stream_id: 3, end_stream: true, data: b"12345", pad_len: 0 }, &mut w).unwrap();
+    assert_eq!(small.feed_frame(&w), Err(H2Error::BodyTooLarge));
+
     // Display formatting coverage
     assert!(!format!("{}", H2Error::ContentLengthMismatch).is_empty());
+    assert!(!format!("{}", H2Error::BodyTooLarge).is_empty());
     assert!(!format!("{}", ErrorCode::EnhanceYourCalm).is_empty());
     assert!(!format!("{}", H2Error::H2cUpgradeDisabled).is_empty());
     assert!(!format!("{}", H2Error::InvalidH2cUpgrade).is_empty());
