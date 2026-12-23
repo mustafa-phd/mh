@@ -777,3 +777,171 @@ fn rfc8441_extended_connect_settings_and_e2e() {
     assert!(matches!(ev_resp, H2Event::Response { stream_id: 1, head, end_stream: false } if head.status == 200));
     assert_eq!((cli.feed_frame(&resp_wire[rn1..]).unwrap().0, cli.stream_state(1), srv.stream_state(1)), (H2Event::Data { stream_id: 1, data: b"pong-ws", end_stream: true }, StreamState::Closed, StreamState::Closed));
 }
+
+#[test]
+fn hpack_zero_cap_outbound_sync_and_static_mask_soundness() {
+    // HpackEncoder::new(0) emits WithoutIndexing (0x00) instead of IncrementalIndexing (0x40) and no size updates.
+    let (mut enc0, mut blk) = (HpackEncoder::new(0), Vec::new());
+    enc0.set_max_table_size(0);
+    enc0.encode_into(&[(b":method", b"GET"), (b":path", b"/a"), (b"content-type", b"text/plain"), (b"x-custom", b"v")], &mut blk);
+    assert_eq!((blk[0], blk[1] & 0xF0), (0x82, 0x00));
+    let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
+    dec.decode_into(&blk, &mut sc, 4096).unwrap();
+    assert_eq!((dec.dynamic_table().len(), sc.len()), (0, 4));
+
+    // Peer SETTINGS_HEADER_TABLE_SIZE clamped to local cap (prevents peer-driven memory DoS) & lazy encoder syncs size update.
+    let (mut cli, mut srv, mut wire) = (H2Connection::new_client(H2Config::new().with_header_table_size(1024)), H2Connection::new(H2Config::new().with_header_table_size(1024)), Vec::new());
+    encode_settings(&[Setting { id: SettingId::HeaderTableSize, value: u32::MAX }], &mut wire).unwrap();
+    cli.feed_frame(&wire).unwrap();
+    assert_eq!(cli.remote_header_table_size(), 1024);
+
+    wire.clear();
+    encode_settings(&[Setting { id: SettingId::HeaderTableSize, value: 256 }], &mut wire).unwrap();
+    cli.feed_frame(&wire).unwrap();
+    assert_eq!(cli.remote_header_table_size(), 256);
+    wire.clear();
+    cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/sync"), (b"x-dyn", b"val")], true, &mut wire).unwrap();
+    let (Frame::Headers { header_block, .. }, _) = parse_frame(&wire, MIN_MAX_FRAME_SIZE).unwrap() else { unreachable!() };
+    assert_eq!(header_block[0] & 0xE0, 0x20);
+    srv.feed_frame(&wire).unwrap();
+
+    // Static-table validation mask soundness: index 57 (transfer-encoding), misordered pseudo, and trailer host/cl still rejected.
+    let cfg = SecureConfig::new();
+    let mut dec_s = HpackDecoder::default();
+    let mut sc_s = HeaderBlockScratch::new();
+    // Static indexed transfer-encoding (0x80 + 57 = 0xB9) and literal-name transfer-encoding (0x0F, 57-15=42, 0x01, b'x').
+    dec_s.decode_into(&[0x82, 0x87, 0x84, 0xB9], &mut sc_s, 4096).unwrap();
+    assert_eq!(validate_h2_request(&sc_s, &cfg), Err(H2Error::ForbiddenHeader));
+    dec_s.decode_into(&[0x82, 0x87, 0x84, 0x0F, 42, 0x01, b'x'], &mut sc_s, 4096).unwrap();
+    assert_eq!(validate_h2_request(&sc_s, &cfg), Err(H2Error::ForbiddenHeader));
+    // Pseudo-header (:method = 0x82) after static regular header (accept-encoding = 0x90).
+    dec_s.decode_into(&[0x82, 0x87, 0x84, 0x90, 0x82], &mut sc_s, 4096).unwrap();
+    assert_eq!(validate_h2_request(&sc_s, &cfg), Err(H2Error::InvalidPseudoHeader));
+    // Static host (38 -> 0xA6) and content-length (28 -> 0x9C) in trailers.
+    for b in [0xA6u8, 0x9C] {
+        dec_s.decode_into(&[b], &mut sc_s, 4096).unwrap();
+        assert_eq!(validate_h2_trailers(&sc_s, &cfg), Err(H2Error::ForbiddenHeader));
+    }
+    // Valid static regular headers pass cleanly.
+    dec_s.decode_into(&[0x82, 0x87, 0x84, 0x90], &mut sc_s, 4096).unwrap();
+    assert_eq!(validate_h2_request(&sc_s, &cfg).unwrap().header_count, 4);
+}
+
+#[test]
+fn settings_ack_recv_window_partial_data_and_conformance() {
+    // SETTINGS ACK lifecycle + unsolicited ACK rejection + configurable initial_connection_window_size.
+    let (mut cli, mut srv, mut c2s, mut s2c) =
+        (H2Connection::new_client(H2Config::new().with_initial_connection_window_size(262_144)), H2Connection::new(H2Config::new().with_initial_connection_window_size(131_072)), Vec::new(), Vec::new());
+    assert_eq!((cli.conn_recv_window(), srv.conn_recv_window(), cli.pending_settings_acks()), (262_144, 131_072, 0));
+    assert_eq!(cli.feed_frame(&enc_f(&Frame::Settings { ack: true, payload: &[] })), Err(H2Error::ProtocolError));
+    assert_eq!(H2Connection::new(H2Config::new().with_initial_connection_window_size(100)).conn_recv_window(), 65_535);
+
+    cli.send_local_settings(&mut c2s).unwrap();
+    assert_eq!(cli.pending_settings_acks(), 1);
+    let (ev1, n1) = srv.feed_frame(&c2s).unwrap();
+    let (ev2, n2) = srv.feed_frame(&c2s[n1..]).unwrap();
+    assert_eq!((ev1, ev2, n1 + n2, srv.conn_send_window()), (H2Event::Settings { ack: false }, H2Event::WindowUpdate { stream_id: 0, increment: 262_144 - 65_535 }, c2s.len(), 262_144));
+
+    srv.send_settings_ack(&mut s2c).unwrap();
+    cli.feed_frame(&s2c).unwrap();
+    assert_eq!(cli.pending_settings_acks(), 0);
+    assert_eq!(cli.feed_frame(&s2c), Err(H2Error::ProtocolError));
+
+    // Client rejects server SETTINGS_ENABLE_PUSH = 1; server rejects outbound EnablePush = 1.
+    let mut push_w = Vec::new();
+    encode_settings(&[Setting { id: SettingId::EnablePush, value: 1 }], &mut push_w).unwrap();
+    assert_eq!((cli.feed_frame(&push_w), srv.send_settings(&[Setting { id: SettingId::EnablePush, value: 1 }], &mut s2c)), (Err(H2Error::ProtocolError), Err(H2Error::ProtocolError)));
+
+    // Partial send_data_partial + available_send_window + release_capacity.
+    c2s.clear();
+    let sid = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/stream")], false, &mut c2s).unwrap();
+    srv.feed_frame(&c2s).unwrap();
+    let big = vec![b'a'; 70_000];
+    c2s.clear();
+    assert_eq!(cli.available_send_window(sid), Some(65_535));
+    let (sent1, _) = cli.send_data_partial(sid, &big, true, &mut c2s).unwrap();
+    assert_eq!((sent1, cli.available_send_window(sid), cli.stream_state(sid)), (65_535, Some(0), StreamState::Open));
+    assert_eq!(cli.send_data_partial(sid, &big[sent1..], true, &mut c2s), Ok((0, 0)));
+    let (mut pos, mut got) = (0usize, 0usize);
+    while pos < c2s.len() {
+        let (ev, n) = srv.feed_frame(&c2s[pos..]).unwrap();
+        pos += n;
+        if let H2Event::Data { data, end_stream, .. } = ev {
+            assert!(!end_stream);
+            got += data.len();
+        }
+    }
+    assert_eq!(got, 65_535);
+    s2c.clear();
+    srv.release_capacity(sid, 65_535, &mut s2c).unwrap();
+    pos = 0;
+    while pos < s2c.len() {
+        let (_, n) = cli.feed_frame(&s2c[pos..]).unwrap();
+        pos += n;
+    }
+    c2s.clear();
+    let (sent2, _) = cli.send_data_partial(sid, &big[sent1..], true, &mut c2s).unwrap();
+    assert_eq!((sent2, cli.stream_state(sid)), (4_465, StreamState::HalfClosedLocal));
+    let (ev_end, _) = srv.feed_frame(&c2s).unwrap();
+    assert!(matches!(ev_end, H2Event::Data { stream_id: 1, end_stream: true, data } if data.len() == 4_465));
+    // release_capacity on HalfClosedRemote emits only connection WINDOW_UPDATE (13 bytes).
+    s2c.clear();
+    assert_eq!(srv.release_capacity(sid, 4_465, &mut s2c), Ok(13));
+
+    // Closed-stream DATA must still deduct conn_recv_window and enforce connection flow-control overflow.
+    let before = srv.conn_recv_window();
+    assert_eq!(srv.feed_frame(&data_f(sid, false, b"late-bytes")), Err(H2Error::StreamClosed));
+    assert_eq!(srv.conn_recv_window(), before - 10);
+    let mut tiny = H2Connection::new(H2Config::new());
+    let blk = encode_req(&mut HpackEncoder::default(), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")]);
+    tiny.feed_frame(&hdr_f(1, true, true, &blk)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(tiny.feed_frame(&data_f(1, false, &vec![0u8; 16_384])), Err(H2Error::StreamClosed));
+    }
+    assert_eq!(tiny.feed_frame(&data_f(1, false, &vec![0u8; 16_383])), Err(H2Error::StreamClosed));
+    assert_eq!(tiny.conn_recv_window(), 0);
+    assert_eq!(tiny.feed_frame(&data_f(1, false, b"overflow")), Err(H2Error::FlowControlError));
+
+    // Refused stream keeps HPACK decoder synchronized + >32 concurrent streams overflow path.
+    let mut lim = H2Connection::new(H2Config::new().with_max_concurrent_streams(1));
+    let mut enc = HpackEncoder::default();
+    let b1 = encode_req(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/1"), (b"x-sync", b"one")]);
+    let b2 = encode_req(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/2"), (b"x-sync", b"two")]);
+    let b3 = encode_req(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/2"), (b"x-sync", b"two")]);
+    lim.feed_frame(&hdr_f(1, false, true, &b1)).unwrap();
+    assert_eq!(lim.feed_frame(&hdr_f(3, true, true, &b2)), Err(H2Error::MaxConcurrentStreamsExceeded));
+    lim.feed_frame(&enc_f(&Frame::RstStream { stream_id: 1, error_code: ErrorCode::Cancel })).unwrap();
+    assert!(matches!(lim.feed_frame(&hdr_f(5, true, true, &b3)).unwrap().0, H2Event::RequestHeaders { stream_id: 5, .. }));
+
+    let mut many = H2Connection::new(H2Config::new().with_max_concurrent_streams(64));
+    for i in 0..40u32 {
+        many.feed_frame(&hdr_f(i * 2 + 1, false, true, &blk)).unwrap();
+    }
+    assert_eq!(many.active_stream_count(), 40);
+    let mut sw = Vec::new();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 32_768 }], &mut sw).unwrap();
+    many.feed_frame(&sw).unwrap();
+    assert_eq!(many.stream_send_window(79), Some(32_768));
+}
+
+#[test]
+fn rfc9218_priority_update_and_setting() {
+    assert_eq!((FrameType::from_u8(0x10), FrameType::from_u8(0x11), SettingId::from_u16(0x9)), (FrameType::PriorityUpdate, FrameType::PriorityUpdatePush, SettingId::NoRfc7540Priorities));
+    check_table! { |v: u32| (Setting { id: SettingId::NoRfc7540Priorities, value: v }).validate();
+        0 => Ok(()); 1 => Ok(()); 2 => Err(H2Error::ProtocolError);
+    }
+    check_frames! {
+        Frame::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=1, i" };
+        Frame::PriorityUpdate { push: true, prioritized_element_id: 2, priority_field_value: b"" };
+    }
+    check_table! { |r| parse_frame(r, MIN_MAX_FRAME_SIZE);
+        &[0, 0, 4, 0x10, 0, 0, 0, 0, 1, 0, 0, 0, 1] => Err(H2Error::InvalidStreamId);
+        &[0, 0, 3, 0x10, 0, 0, 0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError);
+        &[0, 0, 4, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0] => Err(H2Error::InvalidStreamId);
+    }
+    let (mut cli, mut srv, mut wire) = (H2Connection::new_client(H2Config::new()), H2Connection::new(H2Config::new().with_max_control_frames(2)), Vec::new());
+    cli.send_priority_update(1, b"u=0, i", &mut wire).unwrap();
+    assert_eq!(srv.feed_frame(&wire).unwrap().0, H2Event::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=0, i" });
+    srv.feed_frame(&wire).unwrap();
+    assert_eq!(srv.feed_frame(&wire), Err(H2Error::ControlFrameLimitExceeded));
+}

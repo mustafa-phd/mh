@@ -69,12 +69,14 @@ macro_rules! wire_enum {
 }
 
 wire_enum! {
-    /// HTTP/2 frame type identifiers (RFC 9113 §6).
+    /// HTTP/2 frame type identifiers (RFC 9113 §6, RFC 9218 §7.1).
     pub enum FrameType(u8, from_u8, as_u8, "Unknown extension frame type.") {
         Data = 0x0 => "`0x0`: `DATA` frame."; Headers = 0x1 => "`0x1`: `HEADERS` frame."; Priority = 0x2 => "`0x2`: `PRIORITY` frame.";
         RstStream = 0x3 => "`0x3`: `RST_STREAM` frame."; Settings = 0x4 => "`0x4`: `SETTINGS` frame."; PushPromise = 0x5 => "`0x5`: `PUSH_PROMISE` frame.";
         Ping = 0x6 => "`0x6`: `PING` frame."; GoAway = 0x7 => "`0x7`: `GOAWAY` frame."; WindowUpdate = 0x8 => "`0x8`: `WINDOW_UPDATE` frame.";
         Continuation = 0x9 => "`0x9`: `CONTINUATION` frame.";
+        PriorityUpdate = 0x10 => "`0x10`: `PRIORITY_UPDATE` frame for request streams (RFC 9218).";
+        PriorityUpdatePush = 0x11 => "`0x11`: `PRIORITY_UPDATE` frame for push streams (RFC 9218).";
     }
 }
 
@@ -171,12 +173,13 @@ impl PrioritySpec {
 }
 
 wire_enum! {
-    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3).
+    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3, RFC 9218 §5).
     pub enum SettingId(u16, from_u16, as_u16, "Unknown extension setting identifier (must be ignored per RFC 9113 §6.5.2).") {
         HeaderTableSize = 0x1 => "`0x1`: `SETTINGS_HEADER_TABLE_SIZE`."; EnablePush = 0x2 => "`0x2`: `SETTINGS_ENABLE_PUSH`.";
         MaxConcurrentStreams = 0x3 => "`0x3`: `SETTINGS_MAX_CONCURRENT_STREAMS`."; InitialWindowSize = 0x4 => "`0x4`: `SETTINGS_INITIAL_WINDOW_SIZE`.";
         MaxFrameSize = 0x5 => "`0x5`: `SETTINGS_MAX_FRAME_SIZE`."; MaxHeaderListSize = 0x6 => "`0x6`: `SETTINGS_MAX_HEADER_LIST_SIZE`.";
         EnableConnectProtocol = 0x8 => "`0x8`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441).";
+        NoRfc7540Priorities = 0x9 => "`0x9`: `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218).";
     }
 }
 
@@ -187,11 +190,11 @@ doc_struct! {
 }
 
 impl Setting {
-    /// Validates this setting's value according to RFC 9113 §6.5.2 and RFC 8441 §3.
+    /// Validates this setting's value according to RFC 9113 §6.5.2, RFC 8441 §3, and RFC 9218 §5.
     #[inline]
     pub const fn validate(&self) -> Result<(), H2Error> {
         match self.id {
-            SettingId::EnablePush | SettingId::EnableConnectProtocol if self.value > 1 => Err(H2Error::ProtocolError),
+            SettingId::EnablePush | SettingId::EnableConnectProtocol | SettingId::NoRfc7540Priorities if self.value > 1 => Err(H2Error::ProtocolError),
             SettingId::InitialWindowSize if self.value > MAX_WINDOW_SIZE => Err(H2Error::FlowControlError),
             SettingId::MaxFrameSize if self.value < MIN_MAX_FRAME_SIZE || self.value > MAX_MAX_FRAME_SIZE => Err(H2Error::ProtocolError),
             _ => Ok(()),
@@ -238,6 +241,7 @@ doc_struct_enum! {
         GoAway => "`GOAWAY` frame (`0x7`)." { last_stream_id: u32 => "Highest stream identifier the sender might have processed.", error_code: ErrorCode => "Shutdown error code.", debug_data: &'a [u8] => "Optional opaque debug data.", }
         WindowUpdate => "`WINDOW_UPDATE` frame (`0x8`)." { stream_id: u32 => "Stream identifier (`0` for connection-level window).", increment: u32 => "Non-zero 31-bit window size increment (`1..=2^31 - 1`).", }
         Continuation => "`CONTINUATION` frame (`0x9`)." { stream_id: u32 => "Non-zero stream identifier.", end_headers: bool => "`END_HEADERS` flag.", header_block: &'a [u8] => "Field block fragment (HPACK-encoded).", }
+        PriorityUpdate => "`PRIORITY_UPDATE` frame (`0x10` request stream, `0x11` push stream, RFC 9218)." { push: bool => "`true` for push-stream (`0x11`), `false` for request-stream (`0x10`).", prioritized_element_id: u32 => "Non-zero 31-bit prioritized stream or push identifier.", priority_field_value: &'a [u8] => "Structured Fields priority value bytes.", }
         Unknown => "Unknown extension frame (ignored per RFC 9113 §4.1)." { header: FrameHeader => "Raw decoded frame header.", payload: &'a [u8] => "Raw frame payload slice.", }
     }
 }
@@ -295,14 +299,7 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
             ensure!(sid == 0, H2Error::InvalidStreamId);
             let ack = header.is_ack();
             ensure!((ack && payload.is_empty()) || (!ack && payload.len().is_multiple_of(6)), H2Error::FrameSizeError);
-            for c in payload.as_chunks::<6>().0 {
-                match (u16::from_be_bytes([c[0], c[1]]), be_u32(&c[2..6])) {
-                    (0x2 | 0x8, v) if v > 1 => return Err(H2Error::ProtocolError),
-                    (0x4, v) if v > MAX_WINDOW_SIZE => return Err(H2Error::FlowControlError),
-                    (0x5, v) if !(MIN_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&v) => return Err(H2Error::ProtocolError),
-                    _ => {}
-                }
-            }
+            SettingsIter::new(payload).try_for_each(|s| s.map(|_| ()))?;
             Frame::Settings { ack, payload }
         }
         FrameType::PushPromise => {
@@ -332,6 +329,13 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
         FrameType::Continuation => {
             ensure!(sid != 0, H2Error::InvalidStreamId);
             Frame::Continuation { stream_id: sid, end_headers: header.is_end_headers(), header_block: payload }
+        }
+        FrameType::PriorityUpdate | FrameType::PriorityUpdatePush => {
+            ensure!(sid == 0, H2Error::InvalidStreamId);
+            ensure!(payload.len() >= 4, H2Error::FrameSizeError);
+            let prioritized_element_id = be_u32(payload) & STREAM_ID_MASK;
+            ensure!(prioritized_element_id != 0, H2Error::InvalidStreamId);
+            Frame::PriorityUpdate { push: matches!(header.frame_type, FrameType::PriorityUpdatePush), prioritized_element_id, priority_field_value: &payload[4..] }
         }
         FrameType::Unknown(_) => Frame::Unknown { header, payload },
     };
@@ -411,6 +415,13 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut Vec<u8>) -> Result<usize, H2Err
         Frame::Continuation { stream_id, end_headers, header_block } => {
             check_sid!(stream_id);
             write_simple(FrameType::Continuation, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, header_block, out)?;
+        }
+        Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value } => {
+            check_sid!(prioritized_element_id);
+            let ft = if push { FrameType::PriorityUpdatePush } else { FrameType::PriorityUpdate };
+            write_hdr(4 + priority_field_value.len(), ft, 0, 0, out)?;
+            out.extend_from_slice(&prioritized_element_id.to_be_bytes());
+            out.extend_from_slice(priority_field_value);
         }
         Frame::Unknown { header, payload } => {
             ensure!(header.length as usize == payload.len(), H2Error::FrameSizeError);
