@@ -3,57 +3,18 @@
 //!
 //! # Quickstart: End-to-End HTTP/2 Request + `DATA` Verification
 //! ```
-//! use marbhttp_h2::{
-//!     encode_frame, Frame, H2Config, H2Connection, H2Event, HpackEncoder, CLIENT_PREFACE,
-//! };
+//! use marbhttp_h2::{encode_frame, Frame, H2Config, H2Connection, H2Event, HpackEncoder, CLIENT_PREFACE};
 //!
-//! let mut enc = HpackEncoder::default();
-//! let mut block = Vec::new();
-//! enc.encode_into(
-//!     &[
-//!         (b":method", b"POST"),
-//!         (b":scheme", b"https"),
-//!         (b":authority", b"api.example.com"),
-//!         (b":path", b"/v1/items"),
-//!         (b"content-length", b"5"),
-//!     ],
-//!     &mut block,
-//! );
-//!
-//! let mut wire = Vec::new();
-//! wire.extend_from_slice(CLIENT_PREFACE);
-//! encode_frame(
-//!     &Frame::Headers {
-//!         stream_id: 1,
-//!         end_stream: false,
-//!         end_headers: true,
-//!         priority: None,
-//!         header_block: &block,
-//!         pad_len: 0,
-//!     },
-//!     &mut wire,
-//! )
-//! .unwrap();
-//! encode_frame(
-//!     &Frame::Data { stream_id: 1, end_stream: true, data: b"hello", pad_len: 0 },
-//!     &mut wire,
-//! )
-//! .unwrap();
+//! let (mut enc, mut block, mut wire) = (HpackEncoder::default(), Vec::new(), CLIENT_PREFACE.to_vec());
+//! enc.encode_into(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"content-length", b"5")], &mut block);
+//! encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &block, pad_len: 0 }, &mut wire).unwrap();
+//! encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: b"hello", pad_len: 0 }, &mut wire).unwrap();
 //!
 //! let mut conn = H2Connection::new(H2Config::new());
-//! let mut pos = conn.feed_preface(&wire).unwrap();
-//! let (H2Event::RequestHeaders { stream_id, head, end_stream }, n) =
-//!     conn.feed_frame(&wire[pos..]).unwrap()
-//! else {
-//!     unreachable!();
-//! };
-//! pos += n;
-//! assert_eq!((stream_id, end_stream, head.content_length), (1, false, Some(5)));
-//! assert_eq!(head.method(conn.header_scratch()), b"POST");
-//!
-//! let (H2Event::Data { data, end_stream, .. }, _) = conn.feed_frame(&wire[pos..]).unwrap() else {
-//!     unreachable!();
-//! };
+//! let pos = conn.feed_preface(&wire).unwrap();
+//! let (H2Event::RequestHeaders { stream_id, head, end_stream }, n) = conn.feed_frame(&wire[pos..]).unwrap() else { unreachable!() };
+//! assert_eq!((stream_id, end_stream, head.content_length, head.method(conn.header_scratch())), (1, false, Some(5), b"POST".as_slice()));
+//! let (H2Event::Data { data, end_stream, .. }, _) = conn.feed_frame(&wire[pos + n..]).unwrap() else { unreachable!() };
 //! assert_eq!((data, end_stream), (b"hello".as_slice(), true));
 //! ```
 
@@ -62,6 +23,49 @@
 #![deny(missing_docs)]
 
 extern crate alloc;
+
+macro_rules! ensure {
+    ($cond:expr, $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+macro_rules! doc_struct {
+    ($(#[$m:meta])* pub struct $name:ident { $($f:ident: $t:ty => $d:literal;)* }) => {
+        $(#[$m])* pub struct $name { $(#[doc = $d] pub $f: $t,)* }
+    };
+}
+macro_rules! doc_enum {
+    ($(#[$m:meta])* pub enum $name:ident { $($v:ident $(($($t:ty),*))? => $d:literal;)* }) => {
+        $(#[$m])* pub enum $name { $(#[doc = $d] $v $(($($t),*))?,)* }
+    };
+}
+macro_rules! doc_struct_enum {
+    ($(#[$m:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($var:ident => $vdoc:literal { $($field:ident: $ty:ty => $fdoc:literal,)* })* }) => {
+        $(#[$m])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var { $(#[doc = $fdoc] $field: $ty,)* },)* }
+    };
+}
+macro_rules! impl_default {
+    ($ty:ty => $expr:expr) => {
+        impl Default for $ty {
+            fn default() -> Self {
+                $expr
+            }
+        }
+    };
+}
+macro_rules! pub_getters {
+    () => {};
+    ($(#[$a:meta])* const $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub const fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
+        pub_getters!($($rest)*);
+    };
+    ($(#[$a:meta])* $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
+        pub_getters!($($rest)*);
+    };
+}
 
 pub mod conn;
 pub mod error;

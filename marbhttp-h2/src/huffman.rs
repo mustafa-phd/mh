@@ -28,10 +28,7 @@ const HUFFMAN_LENS: [u8; 257] = [
     25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30,
 ];
 
-/// 12-bit 2-symbol fast lookup table + canonical slow table for 13..=30-bit codes.
-///
-/// Each `fast12[idx]` entry packs: `sym0` (`0..8`), `sym1` (`8..16`), `len0` (`16..20`),
-/// `count` (`20..24`), and `len_total` (`24..32`, or `0` when the leading code is > 12 bits).
+/// 12-bit 2-symbol fast lookup table (`sym0 | sym1<<8 | len0<<16 | count<<20 | len_total<<24`) + canonical slow table.
 struct HuffmanTables {
     fast12: [u32; 4096],
     first_code: [u32; 31],
@@ -41,13 +38,8 @@ struct HuffmanTables {
 }
 
 const fn build_tables() -> HuffmanTables {
-    let mut one = [(0u8, 0u8); 4096];
-    let mut kraft: u64 = 0;
-    let mut counts = [0u16; 31];
-    let mut first_code = [u32::MAX; 31];
-    let mut end_code = [0u32; 31];
-
-    let mut sym = 0usize;
+    let (mut one, mut kraft, mut counts, mut first_code, mut end_code) = ([(0u8, 0u8); 4096], 0u64, [0u16; 31], [u32::MAX; 31], [0u32; 31]);
+    let mut sym = 0;
     while sym < 257 {
         let (code, bits) = (HUFFMAN_CODES[sym], HUFFMAN_LENS[sym]);
         kraft += 1u64 << (30 - bits as u32);
@@ -60,62 +52,52 @@ const fn build_tables() -> HuffmanTables {
             end_code[b] = code + 1;
         }
         if bits <= 12 {
-            let start = (code as usize) << (12 - bits);
-            let span = 1usize << (12 - bits);
+            let (start, span) = ((code as usize) << (12 - bits), 1usize << (12 - bits));
             let mut i = 0;
             while i < span {
-                assert!(one[start + i].1 == 0, "Huffman prefix collision");
+                assert!(one[start + i].1 == 0);
                 one[start + i] = (sym as u8, bits);
                 i += 1;
             }
         }
         sym += 1;
     }
-    assert!(kraft == (1u64 << 30), "RFC 7541 Huffman tree must be complete");
+    assert!(kraft == (1u64 << 30));
 
-    let mut fast12 = [0u32; 4096];
-    let mut idx = 0usize;
+    let (mut fast12, mut idx) = ([0u32; 4096], 0usize);
     while idx < 4096 {
         let (s0, l0) = one[idx];
         if l0 != 0 {
             let rem = 12 - l0;
-            if rem >= 5 {
-                let (s1, l1) = one[(idx << l0) & 0xFFF];
-                if l1 != 0 && l1 <= rem {
-                    fast12[idx] = (s0 as u32) | ((s1 as u32) << 8) | ((l0 as u32) << 16) | (2u32 << 20) | (((l0 + l1) as u32) << 24);
-                    idx += 1;
-                    continue;
-                }
-            }
-            fast12[idx] = (s0 as u32) | ((l0 as u32) << 16) | (1u32 << 20) | ((l0 as u32) << 24);
+            let (s1, l1) = if rem >= 5 { one[(idx << l0) & 0xFFF] } else { (0, 0) };
+            fast12[idx] = if l1 != 0 && l1 <= rem {
+                (s0 as u32) | ((s1 as u32) << 8) | ((l0 as u32) << 16) | (2u32 << 20) | (((l0 + l1) as u32) << 24)
+            } else {
+                (s0 as u32) | ((l0 as u32) << 16) | (1u32 << 20) | ((l0 as u32) << 24)
+            };
         }
         idx += 1;
     }
 
-    let mut base_off = [0u16; 31];
-    let mut slow_syms = [0u16; 173];
-    let mut off = 0usize;
-    let mut bits = 13usize;
+    let (mut base_off, mut slow_syms, mut off, mut bits) = ([0u16; 31], [0u16; 173], 0usize, 13usize);
     while bits <= 30 {
         if counts[bits] > 0 {
-            assert!(end_code[bits] - first_code[bits] == counts[bits] as u32, "non-canonical Huffman codes");
+            assert!(end_code[bits] - first_code[bits] == counts[bits] as u32);
             base_off[bits] = off as u16;
             off += counts[bits] as usize;
         }
         bits += 1;
     }
-    assert!(off == 173, "expected 173 Huffman symbols with length 13..=30");
+    assert!(off == 173);
 
-    let mut sym = 0usize;
+    let mut sym = 0;
     while sym < 257 {
         let (code, bits) = (HUFFMAN_CODES[sym], HUFFMAN_LENS[sym]);
         if bits >= 13 {
-            let b = bits as usize;
-            slow_syms[(base_off[b] as usize) + (code - first_code[b]) as usize] = sym as u16;
+            slow_syms[(base_off[bits as usize] as usize) + (code - first_code[bits as usize]) as usize] = sym as u16;
         }
         sym += 1;
     }
-
     HuffmanTables { fast12, first_code, end_code, base_off, slow_syms }
 }
 
@@ -124,23 +106,16 @@ static TABLES: HuffmanTables = build_tables();
 /// Returns the exact byte length of `input` when RFC 7541 Huffman-encoded.
 #[inline]
 pub fn huffman_encoded_len(input: &[u8]) -> usize {
-    let mut bits = 0usize;
-    for &b in input {
-        bits += HUFFMAN_LENS[b as usize] as usize;
-    }
-    (bits + 7) >> 3
+    (input.iter().map(|&b| HUFFMAN_LENS[b as usize] as usize).sum::<usize>() + 7) >> 3
 }
 
 /// Encodes `input` using the RFC 7541 Appendix B static Huffman code, appending to `out`.
 pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
     out.reserve(input.len());
-    let mut acc: u64 = 0;
-    let mut acc_bits: u32 = 0;
-
+    let (mut acc, mut acc_bits) = (0u64, 0u32);
     for &b in input {
-        let i = b as usize;
-        let bits = HUFFMAN_LENS[i];
-        acc = (acc << bits) | (HUFFMAN_CODES[i] as u64);
+        let bits = HUFFMAN_LENS[b as usize];
+        acc = (acc << bits) | (HUFFMAN_CODES[b as usize] as u64);
         acc_bits += bits as u32;
         if acc_bits >= 32 {
             acc_bits -= 32;
@@ -157,7 +132,6 @@ pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Slow-path canonical decoder for 13..=30-bit codes (rejects embedded EOS = `256`).
 #[cold]
 #[inline(never)]
 fn decode_slow(bits: u64, avail: u32) -> Result<(u8, u32), H2Error> {
@@ -167,9 +141,7 @@ fn decode_slow(bits: u64, avail: u32) -> Result<(u8, u32), H2Error> {
         if end != 0 {
             let code = top32 >> (32 - len);
             if code < end {
-                if (len as u32) > avail {
-                    return Err(H2Error::InvalidHuffman);
-                }
+                ensure!((len as u32) <= avail, H2Error::InvalidHuffman);
                 let sym = TABLES.slow_syms[(TABLES.base_off[len] as usize) + (code - TABLES.first_code[len]) as usize];
                 return if sym == 256 { Err(H2Error::InvalidHuffman) } else { Ok((sym as u8, len as u32)) };
             }
@@ -191,8 +163,7 @@ fn flush_staging(staging: &[u8; 64], w: &mut usize, out: &mut Vec<u8>, start_len
 
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`.
 ///
-/// Rejects embedded EOS symbols, non-`1` padding bits, and padding longer than 7 bits.
-/// Stops with [`H2Error::HeaderListTooLarge`] if `out.len()` would exceed `max_out_len`.
+/// Rejects embedded EOS symbols, non-`1` padding bits, padding > 7 bits, and outputs exceeding `max_out_len`.
 #[inline]
 pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> {
     let start_len = out.len();
@@ -202,17 +173,26 @@ pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Re
         out.reserve(max_possible);
     }
 
-    let fast12 = &TABLES.fast12;
-    let mut bits: u64 = 0;
-    let mut avail: u32 = 0;
-    let mut rem = input;
-    let mut staging = [0u8; 64];
-    let mut w: usize = 0;
-
+    let (fast12, mut bits, mut avail, mut rem, mut staging, mut w) = (&TABLES.fast12, 0u64, 0u32, input, [0u8; 64], 0usize);
     if let Some((chunk, next)) = rem.split_first_chunk::<8>() {
-        bits = u64::from_be_bytes(*chunk);
-        avail = 64;
-        rem = next;
+        (bits, avail, rem) = (u64::from_be_bytes(*chunk), 64, next);
+    }
+
+    macro_rules! maybe_flush {
+        ($lim:expr) => {
+            if w >= $lim {
+                flush_staging(&staging, &mut w, out, start_len, fast_bound, max_out_len)?;
+            }
+        };
+    }
+    macro_rules! emit_fast {
+        ($e:expr, $shift:expr) => {
+            staging[w] = $e as u8;
+            staging[w + 1] = ($e >> 8) as u8;
+            w += (($e >> 20) & 3) as usize;
+            bits <<= $shift;
+            avail -= $shift;
+        };
     }
 
     loop {
@@ -229,108 +209,61 @@ pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Re
             avail += 8;
             rem = next;
         }
-
-        // Unrolled 2x fast loop: decodes 2-4 symbols per iteration when avail >= 24.
         while avail >= 24 {
             let e1 = fast12[(bits >> 52) as usize];
             if e1 == 0 {
                 break;
             }
-            if w >= 60 {
-                flush_staging(&staging, &mut w, out, start_len, fast_bound, max_out_len)?;
-            }
-            staging[w] = e1 as u8;
-            staging[w + 1] = (e1 >> 8) as u8;
-            w += ((e1 >> 20) & 3) as usize;
-            let s1 = e1 >> 24;
-            bits <<= s1;
-            avail -= s1;
-
+            maybe_flush!(60);
+            emit_fast!(e1, e1 >> 24);
             let e2 = fast12[(bits >> 52) as usize];
             if e2 == 0 {
                 break;
             }
-            staging[w] = e2 as u8;
-            staging[w + 1] = (e2 >> 8) as u8;
-            w += ((e2 >> 20) & 3) as usize;
-            let s2 = e2 >> 24;
-            bits <<= s2;
-            avail -= s2;
+            emit_fast!(e2, e2 >> 24);
         }
-
-        // Single-step loop for remaining >= 12 bits and rare >12-bit slow-path codes.
         while avail >= 12 {
             let e = fast12[(bits >> 52) as usize];
             if e != 0 {
-                if w >= 62 {
-                    flush_staging(&staging, &mut w, out, start_len, fast_bound, max_out_len)?;
-                }
-                staging[w] = e as u8;
-                staging[w + 1] = (e >> 8) as u8;
-                w += ((e >> 20) & 3) as usize;
-                let shift = e >> 24;
-                bits <<= shift;
-                avail -= shift;
+                maybe_flush!(62);
+                emit_fast!(e, e >> 24);
             } else {
                 if avail < 30 && !rem.is_empty() {
                     break;
                 }
-                let (sym, shift) = match decode_slow(bits, avail) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        out.truncate(start_len);
-                        return Err(err);
-                    }
-                };
-                if w >= 63 {
-                    flush_staging(&staging, &mut w, out, start_len, fast_bound, max_out_len)?;
-                }
+                let (sym, shift) = decode_slow(bits, avail).inspect_err(|_| out.truncate(start_len))?;
+                maybe_flush!(63);
                 staging[w] = sym;
                 w += 1;
                 bits <<= shift;
                 avail -= shift;
             }
         }
-
         if rem.is_empty() {
             break;
         }
     }
 
-    // Drain remaining 5..11 bits that may still form 1 or 2 complete symbols.
     while avail >= 5 {
         let e = fast12[(bits >> 52) as usize];
-        let lt = e >> 24;
+        let (lt, l0) = (e >> 24, (e >> 16) & 0xF);
         if lt != 0 && lt <= avail {
-            if w >= 62 {
-                flush_staging(&staging, &mut w, out, start_len, fast_bound, max_out_len)?;
-            }
+            maybe_flush!(62);
+            emit_fast!(e, lt);
+        } else if l0 != 0 && l0 <= avail {
+            maybe_flush!(63);
             staging[w] = e as u8;
-            staging[w + 1] = (e >> 8) as u8;
-            w += ((e >> 20) & 3) as usize;
-            bits <<= lt;
-            avail -= lt;
+            w += 1;
+            bits <<= l0;
+            avail -= l0;
         } else {
-            let l0 = (e >> 16) & 0xF;
-            if l0 != 0 && l0 <= avail {
-                if w >= 63 {
-                    flush_staging(&staging, &mut w, out, start_len, fast_bound, max_out_len)?;
-                }
-                staging[w] = e as u8;
-                w += 1;
-                bits <<= l0;
-                avail -= l0;
-            } else {
-                break;
-            }
+            break;
         }
     }
 
-    // RFC 7541 §5.2: trailing padding must be 0..=7 bits, all `1`.
     if avail > 7 || (avail > 0 && (bits | (u64::MAX >> avail)) != u64::MAX) {
         out.truncate(start_len);
         return Err(H2Error::InvalidHuffman);
     }
-
     flush_staging(&staging, &mut w, out, start_len, fast_bound, max_out_len)
 }
