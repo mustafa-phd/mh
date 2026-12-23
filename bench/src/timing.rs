@@ -13,10 +13,7 @@ pub fn bench_ns_per_iter<F: FnMut() -> usize>(
     batch_size: usize,
     mut f: F,
 ) -> f64 {
-    assert!(
-        batch_size >= 1 && rounds >= 1,
-        "batch_size and rounds must both be at least 1"
-    );
+    assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
 
     if !warmup.is_zero() {
         let warm_start = Instant::now();

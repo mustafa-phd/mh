@@ -70,6 +70,13 @@ assert_eq!(trailers, b"X-Digest: sha256\r\n");
 ## Local Verification & Benchmarks
 
 ```bash
+# Enable versioned repository Git hooks once per clone
+# (.githooks/pre-commit runs fmt, no_std check, and Clippy; .githooks/pre-push runs release tests and doc-tests)
+git config core.hooksPath .githooks
+
+# Verify rustfmt formatting across all workspace crates
+cargo fmt --all -- --check
+
 # Run full workspace test suite in release mode
 cargo test --release --workspace
 

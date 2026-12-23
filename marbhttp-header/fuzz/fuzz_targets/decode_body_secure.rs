@@ -69,30 +69,21 @@ fuzz_target!(|data: &[u8]| {
 
     // 1. Secure chunked: eager vs pull (full & trickle) vs in-place (one-shot & step) vs unified
     let mut eager_body = Vec::new();
-    let eager = decode_secure_chunked_with_trailers(data, &scfg, |s| eager_body.extend_from_slice(s))
-        .map(|d| (eager_body, d.trailers.to_vec(), d.consumed));
+    let eager =
+        decode_secure_chunked_with_trailers(data, &scfg, |s| eager_body.extend_from_slice(s))
+            .map(|d| (eager_body, d.trailers.to_vec(), d.consumed));
     let pull_full = run_pull_secure_chunked(data, scfg, data.len().max(1));
     let pull_trickle = run_pull_secure_chunked(data, scfg, 7);
     let unified = run_unified_secure_chunked(data, scfg);
 
     let mut ip_buf = data.to_vec();
-    let in_place = decode_secure_chunked_in_place(&mut ip_buf, &scfg).map(|d| {
-        (
-            d.body(&ip_buf).to_vec(),
-            d.trailers(&ip_buf).to_vec(),
-            d.consumed,
-        )
-    });
+    let in_place = decode_secure_chunked_in_place(&mut ip_buf, &scfg)
+        .map(|d| (d.body(&ip_buf).to_vec(), d.trailers(&ip_buf).to_vec(), d.consumed));
 
     let mut ip_step_buf = data.to_vec();
     let mut ip_dec = SecureInPlaceChunkedDecoder::new(scfg);
     let in_place_step = match ip_dec.step(&mut ip_step_buf) {
-        Ok(InPlaceStep::End {
-            written,
-            consumed,
-            trailers_start,
-            trailers_end,
-        }) => Ok((
+        Ok(InPlaceStep::End { written, consumed, trailers_start, trailers_end }) => Ok((
             ip_step_buf[..written].to_vec(),
             ip_step_buf[trailers_start..trailers_end].to_vec(),
             consumed,
@@ -146,7 +137,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = cd.step(data);
     let _ = cd.finish_eof();
 
-    if let Ok(mut unified_dec) = SecureBodyDecoder::new(SecureFraming::ContentLength(cl_len), scfg) {
+    if let Ok(mut unified_dec) = SecureBodyDecoder::new(SecureFraming::ContentLength(cl_len), scfg)
+    {
         let _ = unified_dec.step(data);
         let _ = unified_dec.reset(SecureFraming::CloseDelimited);
         let _ = unified_dec.step(data);
