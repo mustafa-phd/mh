@@ -51,7 +51,27 @@ RANGE_PARSER_ORDER = [
     "http-range-header",
 ]
 
-KIND_ORDER = ["head", "chunked", "range"]
+H2_PAYLOAD_ORDER = ["h2-frame-decode", "hpack-decode-req"]
+
+H2_PARSER_ORDER = [
+    "marb-h2",
+    "nghttp2",
+    "ls-hpack",
+    "h2o",
+    "hyperium-h2",
+]
+
+H3_PAYLOAD_ORDER = ["marb-h3-qpack-req-secure", "marb-h3-frame-data-large"]
+
+H3_PARSER_ORDER = [
+    "marb-h3",
+    "nghttp3",
+    "ls-qpack",
+    "quiche",
+    "hyperium-h3",
+]
+
+KIND_ORDER = ["head", "chunked", "range", "h2", "h3"]
 
 
 def load_tsv_files(paths):
@@ -96,6 +116,10 @@ def _preferred_payload_order(kind):
         return HEAD_PAYLOAD_ORDER
     if kind == "chunked":
         return CHUNK_PAYLOAD_ORDER
+    if kind == "h2":
+        return H2_PAYLOAD_ORDER
+    if kind == "h3":
+        return H3_PAYLOAD_ORDER
     return []
 
 
@@ -106,6 +130,10 @@ def _preferred_parser_order(kind):
         return CHUNK_PARSER_ORDER
     if kind == "range":
         return RANGE_PARSER_ORDER
+    if kind == "h2":
+        return H2_PARSER_ORDER
+    if kind == "h3":
+        return H3_PARSER_ORDER
     return []
 
 
@@ -501,6 +529,50 @@ def print_markdown_report(rows):
             "marb-range",
             RANGE_PARSER_ORDER,
         )
+
+    # 4. HTTP/2 Frame & HPACK Decoding
+    h2_rows = [r for r in rows if r["kind"] == "h2"]
+    if h2_rows:
+        print("\n## 4. HTTP/2 Frame & HPACK Decoding")
+        by_h2 = OrderedDict()
+        for p in H2_PAYLOAD_ORDER:
+            matched = [r for r in h2_rows if r["payload"] == p]
+            if matched:
+                by_h2[p] = matched
+        for r in h2_rows:
+            if r["payload"] not in by_h2:
+                by_h2.setdefault(r["payload"], []).append(r)
+        for payload, prows in by_h2.items():
+            wb = prows[0]["wire_bytes"]
+            print_detail_table(
+                f"{payload} ({wb}B)",
+                prows,
+                "marb-h2",
+                "marb-h2",
+                H2_PARSER_ORDER,
+            )
+
+    # 5. HTTP/3 Frame & QPACK Decoding
+    h3_rows = [r for r in rows if r["kind"] == "h3"]
+    if h3_rows:
+        print("\n## 5. HTTP/3 Frame & QPACK Decoding")
+        by_h3 = OrderedDict()
+        for p in H3_PAYLOAD_ORDER:
+            matched = [r for r in h3_rows if r["payload"] == p]
+            if matched:
+                by_h3[p] = matched
+        for r in h3_rows:
+            if r["payload"] not in by_h3:
+                by_h3.setdefault(r["payload"], []).append(r)
+        for payload, prows in by_h3.items():
+            wb = prows[0]["wire_bytes"]
+            print_detail_table(
+                f"{payload} ({wb}B)",
+                prows,
+                "marb-h3",
+                "marb-h3",
+                H3_PARSER_ORDER,
+            )
 
     # 4. Notes & Skipped Targets
     skipped = [r for r in rows if r["status"] != "ok"]

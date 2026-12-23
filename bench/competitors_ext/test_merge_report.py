@@ -237,6 +237,55 @@ class MergeReportBaselineTests(unittest.TestCase):
         )
         self.assertEqual(bad_res.returncode, 2)
 
+    def test_h2_and_h3_merge_and_baseline_gating(self):
+        h2_h3_tsv = "\n".join(
+            [
+                "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus",
+                "h2\th2-frame-decode\tmarb-h2\t214\t45.000\t22.2222\t4.4281\tok",
+                "h2\th2-frame-decode\tnghttp2\t214\t72.000\t13.8889\t2.7676\tok",
+                "h2\thpack-decode-req\tmarb-h2\t128\t110.000\t9.0909\t1.0837\tok",
+                "h2\thpack-decode-req\tls-hpack\t128\t140.000\t7.1429\t0.8515\tok",
+                "h3\tmarb-h3-qpack-req-secure\tmarb-h3\t180\t160.000\t6.2500\t1.0477\tok",
+                "h3\tmarb-h3-qpack-req-secure\tls-qpack\t180\t210.000\t4.7619\t0.7983\tok",
+                "h3\tmarb-h3-frame-data-large\tmarb-h3\t65792\t320.000\t3.1250\t191.4787\tok",
+                "h3\tmarb-h3-frame-data-large\tnghttp3\t0\t0.000\t0.0000\t0.0000\tskipped:offline_cache_missing",
+            ]
+        ) + "\n"
+        with tempfile.TemporaryDirectory() as td:
+            tsv = self._write(td, "h2_h3.tsv", h2_h3_tsv)
+            base_json = os.path.join(td, "h2_h3_base.json")
+            res = self._run_merge("--save-baseline", base_json, tsv)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("## 4. HTTP/2 Frame & HPACK Decoding", res.stdout)
+            self.assertIn("## 5. HTTP/3 Frame & QPACK Decoding", res.stdout)
+
+            with open(base_json, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            keys = [e["key"] for e in data["results"]]
+            self.assertIn("h2/h2-frame-decode/marb-h2", keys)
+            self.assertIn("h2/hpack-decode-req/marb-h2", keys)
+            self.assertIn("h3/marb-h3-qpack-req-secure/marb-h3", keys)
+            self.assertIn("h3/marb-h3-frame-data-large/marb-h3", keys)
+            self.assertNotIn("h3/marb-h3-frame-data-large/nghttp3", keys)
+
+            roles = {e["key"]: e["role"] for e in data["results"]}
+            self.assertEqual(roles["h2/h2-frame-decode/marb-h2"], "gated")
+            self.assertEqual(roles["h3/marb-h3-qpack-req-secure/marb-h3"], "gated")
+            self.assertEqual(roles["h2/h2-frame-decode/nghttp2"], "reference")
+            self.assertEqual(roles["h3/marb-h3-qpack-req-secure/ls-qpack"], "reference")
+
+            regressed = self._write(
+                td,
+                "regressed.tsv",
+                h2_h3_tsv.replace(
+                    "h2\th2-frame-decode\tmarb-h2\t214\t45.000",
+                    "h2\th2-frame-decode\tmarb-h2\t214\t65.000",
+                ),
+            )
+            cmp_res = self._run_merge("--compare-baseline", base_json, regressed)
+            self.assertEqual(cmp_res.returncode, 1)
+            self.assertIn("h2/h2-frame-decode/marb-h2", cmp_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
