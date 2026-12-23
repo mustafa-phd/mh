@@ -354,3 +354,65 @@ fn multi_value_header_lookup() {
     let conn2: Vec<_> = sreq.headers_all(req_raw, b"CONNECTION").collect();
     assert_eq!(conn2, conn);
 }
+
+#[test]
+fn short_fast_secure_and_avx2_path_parity() {
+    let cases: &[&[u8]] = &[
+        b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: a=1\r\n\r\n",
+        b"GET /a/b-c.1 HTTP/1.0\r\nAccept: */*\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: a.b\r\nAccept: */*\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: example.com.\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: .example.com\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: ex..com\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: foo.123\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: bad/host\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nAccept: text/plain\r\n\r\n",
+        b"GET //evil HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET /a%20b HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET /a%ZZb HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET /a<b>c HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: ex.com\r\nExpect: 100-continue\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: ex.com\r\nUpgrade: websocket\r\n\r\n",
+        // Longer AVX2 fused path cases (>80B)
+        b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html\r\n\r\n",
+        b"GET /bad/<tag>/path?x=1&y=2&z=345678901234567890 HTTP/1.1\r\nHost: www.example.com\r\nAccept: */*\r\n\r\n",
+        b"GET //double/slash/path/012345678901234567890123 HTTP/1.1\r\nHost: www.example.com\r\nAccept: */*\r\n\r\n",
+        b"GET /ok_under~tilde/0123456789012345678901234567 HTTP/1.1\r\nHost: www.example.com\r\nAccept: */*\r\n\r\n",
+    ];
+    let cfgs = [
+        SecureConfig::default(),
+        SecureConfig::default().with_allow_browser_target(true),
+        SecureConfig::default().with_max_headers(1),
+        SecureConfig::default().with_max_target(5),
+        SecureConfig::default().with_max_head(40),
+    ];
+    for &buf in cases {
+        for cfg in &cfgs {
+            let mut r_sec = SRequest::default();
+            let got = span::parse_request_secure(buf, &mut r_sec, cfg);
+            let mut r_raw = SRequest::default();
+            let raw_ok = span::parse_request(buf, &mut r_raw);
+            if let Ok(n) = raw_ok {
+                let exp = if n > cfg.max_head { Err(SE::TooLarge) } else { sv_req(buf, r_raw.headers_slice(), cfg, Some(r_raw.path), r_raw.version, Some(r_raw.method)) };
+                match (got, exp) {
+                    (Ok(SecureStatus::Complete(o)), Ok(em)) => {
+                        assert_eq!(
+                            (o.consumed, o.header_count, o.host, o.upgrade, o.expect_100_continue),
+                            (n, r_raw.count, em.host, em.upgrade, em.has_expect_100_continue()),
+                            "buf={:?} cfg={cfg:?}",
+                            core::str::from_utf8(buf)
+                        );
+                        assert_eq!(r_sec.headers_slice(), r_raw.headers_slice());
+                    }
+                    (Err(ge), Err(ee)) => assert_eq!(ge, ee, "buf={:?} cfg={cfg:?}", core::str::from_utf8(buf)),
+                    (g, e) => panic!("mismatch for {:?} cfg={cfg:?}: got={g:?} exp={e:?}", core::str::from_utf8(buf)),
+                }
+            }
+        }
+    }
+}
