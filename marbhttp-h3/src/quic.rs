@@ -109,7 +109,7 @@ const fn encode_long_packet_type(v: u32, canonical: u8) -> u8 {
 }
 
 /// Parses a QUIC Long Header or Short Header packet header from `buf`, returning `(QuicPacketHeader, bytes_consumed)`.
-#[inline]
+#[inline(always)]
 pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
     let &first = buf.first().ok_or(H3Error::Incomplete)?;
     if (first & 0x80) == 0 {
@@ -140,12 +140,18 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
     let (pkt_type, pn_len) = (decode_long_packet_type(version, (first >> 4) & 0x03), (first & 0x03) + 1);
     match pkt_type {
         0 => {
-            let (token_len_u64, n1) = decode_varint(&buf[pos..])?;
-            pos += n1;
-            let token_len = usize::try_from(token_len_u64).map_err(|_| H3Error::InvalidQuicPacket)?;
-            bail_if!(buf.len() < pos.saturating_add(token_len), H3Error::Incomplete);
-            let token = &buf[pos..pos + token_len];
-            pos += token_len;
+            let token = if buf.get(pos) == Some(&0) {
+                pos += 1;
+                &[][..]
+            } else {
+                let (token_len_u64, n1) = decode_varint(&buf[pos..])?;
+                pos += n1;
+                let token_len = usize::try_from(token_len_u64).map_err(|_| H3Error::InvalidQuicPacket)?;
+                bail_if!(buf.len() < pos.saturating_add(token_len), H3Error::Incomplete);
+                let tok = &buf[pos..pos + token_len];
+                pos += token_len;
+                tok
+            };
             let (payload_len, n2) = decode_varint(&buf[pos..])?;
             Ok((QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len }, pos + n2))
         }
@@ -183,7 +189,7 @@ fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<
 }
 
 /// Encodes a [`QuicPacketHeader`] into `out`, returning the number of bytes written.
-#[inline]
+#[inline(always)]
 pub fn encode_quic_packet_header(header: &QuicPacketHeader<'_>, out: &mut Vec<u8>) -> Result<usize, H3Error> {
     let start = out.len();
     match *header {

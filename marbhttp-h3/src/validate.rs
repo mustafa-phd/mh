@@ -147,11 +147,35 @@ const H3_NAME_LUT: [u8; 256] = {
     t
 };
 
+const HOST_FAST_LUT: [u8; 256] = {
+    let (mut t, mut i) = ([2u8; 256], 0);
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' {
+            t[i] = 0;
+        } else if b == b'.' {
+            t[i] = 1;
+        }
+        i += 1;
+    }
+    t
+};
+
 #[inline(always)]
-const fn swar_in_ascii_range(w: u64, lo_splat: u64) -> bool {
+const fn swar_bad_ascii_range(w: u64, lo_splat: u64) -> u64 {
     const HI: u64 = 0x8080_8080_8080_8080;
     const ONE: u64 = 0x0101_0101_0101_0101;
-    ((w & HI) | (w.wrapping_sub(lo_splat) & HI) | (w.wrapping_add(ONE) & HI)) == 0
+    (w & HI) | (w.wrapping_sub(lo_splat) & HI) | (w.wrapping_add(ONE) & HI)
+}
+
+#[inline(always)]
+const fn swar_name_word_ok(w: u64) -> bool {
+    if (w & 0x8080_8080_8080_8080) != 0 {
+        return false;
+    }
+    let is_lower = w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505);
+    let is_dash = !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+    ((is_lower | is_dash) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080
 }
 
 #[inline(always)]
@@ -175,19 +199,13 @@ fn validate_h3_name_bytes(bytes: &[u8], strict_no_underscores: bool) -> Result<(
 fn validate_h3_name(name: &[u8], cfg: &SecureConfig) -> Result<(), H3Error> {
     bail_if!(name.is_empty(), H3Error::InvalidHeaderName);
     bail_if!(name.len() > cfg.max_name, H3Error::HeaderSecurity(SecureError::TooLarge));
-    let (chunks, rem) = name.as_chunks::<8>();
-    for &chunk in chunks {
-        let w = u64::from_ne_bytes(chunk);
-        if (w & 0x8080_8080_8080_8080) == 0 {
-            let is_lower = w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505);
-            let is_dash = !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
-            if ((is_lower | is_dash) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080 {
-                continue;
-            }
+    if let Some(&tail) = name.last_chunk::<8>() {
+        let (chunks, _) = name.as_chunks::<8>();
+        if swar_name_word_ok(u64::from_ne_bytes(tail)) && chunks.iter().all(|&c| swar_name_word_ok(u64::from_ne_bytes(c))) {
+            return Ok(());
         }
-        validate_h3_name_bytes(&chunk, cfg.strict_no_underscores)?;
     }
-    validate_h3_name_bytes(rem, cfg.strict_no_underscores)
+    validate_h3_name_bytes(name, cfg.strict_no_underscores)
 }
 
 #[inline(always)]
@@ -196,8 +214,16 @@ fn validate_h3_value(value: &[u8], cfg: &SecureConfig) -> Result<(), H3Error> {
     if let (Some(&first), Some(&last)) = (value.first(), value.last()) {
         bail_if!(matches!(first, b' ' | b'\t') || matches!(last, b' ' | b'\t'), H3Error::InvalidHeaderValue);
     }
-    let (chunks, rem) = value.as_chunks::<8>();
-    if chunks.iter().all(|&c| swar_in_ascii_range(u64::from_ne_bytes(c), 0x2020_2020_2020_2020)) && rem.iter().all(|&b| b.wrapping_sub(0x20) < 0x5f) {
+    if let Some(&tail) = value.last_chunk::<8>() {
+        let (chunks, _) = value.as_chunks::<8>();
+        let mut bad = swar_bad_ascii_range(u64::from_ne_bytes(tail), 0x2020_2020_2020_2020);
+        for &c in chunks {
+            bad |= swar_bad_ascii_range(u64::from_ne_bytes(c), 0x2020_2020_2020_2020);
+        }
+        if bad == 0 {
+            return Ok(());
+        }
+    } else if value.iter().all(|&b| b.wrapping_sub(0x20) < 0x5f) {
         return Ok(());
     }
     if value_control_free(value) {
@@ -238,8 +264,16 @@ fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), H3Er
         return if path == b"*" && method == b"OPTIONS" { Ok(()) } else { Err(H3Error::HeaderSecurity(SecureError::MalformedRequestTarget)) };
     }
     bail_if!(path.len() > 1 && path[1] == b'/', H3Error::HeaderSecurity(SecureError::MalformedRequestTarget));
-    let (chunks, rem) = path.as_chunks::<8>();
-    bail_if!(!chunks.iter().all(|&c| swar_in_ascii_range(u64::from_ne_bytes(c), 0x2121_2121_2121_2121)) || !rem.iter().all(|&b| b.wrapping_sub(0x21) < 0x5e), H3Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+    if let Some(&tail) = path.last_chunk::<8>() {
+        let (chunks, _) = path.as_chunks::<8>();
+        let mut bad = swar_bad_ascii_range(u64::from_ne_bytes(tail), 0x2121_2121_2121_2121);
+        for &c in chunks {
+            bad |= swar_bad_ascii_range(u64::from_ne_bytes(c), 0x2121_2121_2121_2121);
+        }
+        bail_if!(bad != 0, H3Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+    } else {
+        bail_if!(!path.iter().all(|&b| b.wrapping_sub(0x21) < 0x5e), H3Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+    }
     Ok(())
 }
 
@@ -262,15 +296,16 @@ fn validate_regular_header(name: &[u8], value: &[u8], static_name: bool, static_
 #[inline(always)]
 fn fast_host_valid(value: &[u8]) -> bool {
     let n = value.len();
-    if n == 0 || !matches!(value[0], b'a'..=b'z' | b'0'..=b'9') || !matches!(value[n - 1], b'a'..=b'z' | b'0'..=b'9') {
+    if n == 0 || HOST_FAST_LUT[value[0] as usize] != 0 || value[0] == b'-' || HOST_FAST_LUT[value[n - 1] as usize] != 0 || value[n - 1] == b'-' {
         return host_valid(value);
     }
-    let mut prev_dot = false;
+    let mut prev_dot = 0u8;
     for &b in value {
-        if matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
-            prev_dot = false;
-        } else if b == b'.' && !prev_dot {
-            prev_dot = true;
+        let k = HOST_FAST_LUT[b as usize];
+        if k == 0 {
+            prev_dot = 0;
+        } else if k == 1 && prev_dot == 0 {
+            prev_dot = 1;
         } else {
             return host_valid(value);
         }
@@ -305,22 +340,22 @@ pub fn validate_h3_request(scratch: &QpackScratch, cfg: &SecureConfig) -> Result
             break;
         }
         let value = h.value.as_slice(buf);
-        match name {
-            b":method" if method.is_none() => {
+        match (name.len(), name.get(1).copied().unwrap_or(0)) {
+            (7, b'm') if name == b":method" && method.is_none() => {
                 if !matches!(value, b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT") || value.len() > cfg.max_value {
                     validate_h3_value(value, cfg)?;
                     validate_method(buf, h.value, cfg)?;
                 }
                 method = Some(h.value);
             }
-            b":scheme" if scheme.is_none() => {
+            (7, b's') if name == b":scheme" && scheme.is_none() => {
                 if (value != b"https" && value != b"http") || value.len() > cfg.max_value {
                     validate_h3_value(value, cfg)?;
                     bail_if!(!scheme_valid(value), H3Error::InvalidPseudoHeader);
                 }
                 scheme = Some(h.value);
             }
-            b":authority" if authority.is_none() => {
+            (10, b'a') if name == b":authority" && authority.is_none() => {
                 bail_if!(value.len() > cfg.max_value, H3Error::HeaderSecurity(SecureError::TooLarge));
                 if !fast_host_valid(value) {
                     validate_h3_value(value, cfg)?;
@@ -328,7 +363,7 @@ pub fn validate_h3_request(scratch: &QpackScratch, cfg: &SecureConfig) -> Result
                 }
                 authority = Some(h.value);
             }
-            b":path" if path.is_none() => {
+            (5, b'p') if name == b":path" && path.is_none() => {
                 bail_if!(value.len() > cfg.max_value, H3Error::HeaderSecurity(SecureError::TooLarge));
                 path = Some(h.value);
             }

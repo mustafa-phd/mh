@@ -33,9 +33,9 @@ pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
     let &first = buf.first().ok_or(H3Error::Incomplete)?;
     match first >> 6 {
         0 => Ok((first as u64, 1)),
-        1 => buf.first_chunk::<2>().ok_or(H3Error::Incomplete).map(|&[a, b]| (u16::from_be_bytes([a & 0x3f, b]) as u64, 2)),
-        2 => buf.first_chunk::<4>().ok_or(H3Error::Incomplete).map(|&[a, b, c, d]| (u32::from_be_bytes([a & 0x3f, b, c, d]) as u64, 4)),
-        _ => buf.first_chunk::<8>().ok_or(H3Error::Incomplete).map(|&[a, b, c, d, e, f, g, h]| (u64::from_be_bytes([a & 0x3f, b, c, d, e, f, g, h]), 8)),
+        1 => buf.first_chunk::<2>().ok_or(H3Error::Incomplete).map(|&c| ((u16::from_be_bytes(c) & 0x3fff) as u64, 2)),
+        2 => buf.first_chunk::<4>().ok_or(H3Error::Incomplete).map(|&c| ((u32::from_be_bytes(c) & 0x3fff_ffff) as u64, 4)),
+        _ => buf.first_chunk::<8>().ok_or(H3Error::Incomplete).map(|&c| (u64::from_be_bytes(c) & 0x3fff_ffff_ffff_ffff, 8)),
     }
 }
 

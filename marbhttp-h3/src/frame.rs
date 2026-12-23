@@ -168,7 +168,7 @@ fn encode_varint_frame(frame_type: H3FrameType, val: u64, out: &mut Vec<u8>) -> 
 }
 
 /// Parses a single HTTP/3 frame from `buf`, enforcing `max_payload_len` and rejecting reserved H2 frame types.
-#[inline]
+#[inline(always)]
 pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
     let (hdr, hdr_len) = H3FrameHeader::decode(buf)?;
     let payload_len = usize::try_from(hdr.length).map_err(|_| H3Error::FrameTooLarge)?;

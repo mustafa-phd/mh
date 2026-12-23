@@ -145,7 +145,7 @@ impl H3Connection {
     }
 
     /// Creates a new [`H3Connection`] whose QUIC handshake is already confirmed at `1-RTT`.
-    #[inline]
+    #[inline(always)]
     pub fn new_established(config: H3Config) -> Self {
         Self {
             qpack: QpackDecoder::new(config.qpack_max_table_capacity, config.qpack_blocked_streams),
