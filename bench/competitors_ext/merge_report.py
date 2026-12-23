@@ -51,7 +51,13 @@ RANGE_PARSER_ORDER = [
     "http-range-header",
 ]
 
-H2_PAYLOAD_ORDER = ["h2-frame-decode", "hpack-decode-req", "hpack_static"]
+H2_PAYLOAD_ORDER = [
+    "hpack-decode-req",
+    "hpack_static",
+    "hpack_literal_huffman",
+    "hpack_warm_dyn",
+    "h2-frame-decode",
+]
 
 H2_PARSER_ORDER = [
     "marb-h2",
@@ -61,7 +67,13 @@ H2_PARSER_ORDER = [
     "hyperium-h2",
 ]
 
-H3_PAYLOAD_ORDER = ["marb-h3-qpack-req-secure", "qpack_static", "marb-h3-frame-data-large"]
+H3_PAYLOAD_ORDER = [
+    "marb-h3-qpack-req-secure",
+    "qpack_static",
+    "qpack_literal_huffman",
+    "qpack_warm_dyn",
+    "marb-h3-frame-data-large",
+]
 
 H3_PARSER_ORDER = [
     "marb-h3",

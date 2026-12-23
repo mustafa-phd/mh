@@ -67,6 +67,11 @@ static int init_ctx(void *vctx) {
     return 0;
 }
 
+static int warm_ctx(void *vctx, const unsigned char *buf, size_t len) {
+    LsQpackCtx *ctx = (LsQpackCtx *)vctx;
+    return lsqpack_dec_enc_in(&ctx->dec, buf, len) == 0 ? 0 : 1;
+}
+
 static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
     LsQpackCtx *ctx = (LsQpackCtx *)vctx;
     ctx->buf = buf;
@@ -80,5 +85,5 @@ static void cleanup_ctx(void *vctx) {
 int main(int argc, char **argv) {
     LsQpackCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    return bench_run_codec_suite(argc, argv, "h3", "ls-qpack", init_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    return bench_run_codec_suite(argc, argv, "h3", "ls-qpack", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
 }
