@@ -611,6 +611,7 @@ m!(items
     #[inline(always)] fn dot_mask_16(c: &[u8; 16]) -> u16 { dot_mask_8(m!(le u64, c, 0)) | (dot_mask_8(m!(le u64, c, 8)) << 8) }
     #[inline(always)] fn bad_val_byte(b: u8) -> u8 { 0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f) }
     #[inline(always)] fn bad_val(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => bad_val_byte(c[i])) }
+    #[inline(always)] fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => c[i].wrapping_sub(0x20).saturating_sub(0x5e)) }
     #[inline(always)] fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
         m!(m16 i => {
             let b = c[i];
@@ -974,21 +975,41 @@ m!(items
         if let Some(h) = hs { m!(ok ps.eq_ignore_ascii_case(span_bytes(buf, h)?), SecureError::HostAuthorityMismatch); }
         Ok(())
     }
-    #[cold] #[inline(never)] fn value_control_free_short_slow(value: &[u8]) -> bool {
-        value.iter().fold(0u8, |a, &b| a | bad_val_byte(b)) == 0
+    #[cold] #[inline(never)] fn value_control_free_slow(value: &[u8]) -> bool {
+        value.iter().all(|&b| (b == b'\t' || b >= 0x20) && b != 0x7f)
     }
     /// True when `value` contains no control bytes except TAB and no `0x7F`.
     #[inline] pub fn value_control_free(value: &[u8]) -> bool {
         let l = value.len();
-        if l >= 16 { return scan_ge16(value, bad_val); }
+        if l >= 32 {
+            let main_len = l & !31;
+            let main_bad = value[..main_len].iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e));
+            let mut acc = bad_val_fast(m!(c16 value, l - 16));
+            if l - main_len > 16 { acc = m!(or16 acc, bad_val_fast(m!(c16 value, main_len))); }
+            if main_bad == 0 && !m!(nz acc) { return true; }
+            return value_control_free_slow(value);
+        }
+        if l >= 16 {
+            let acc = m!(or16 bad_val_fast(m!(c16 value, 0)), bad_val_fast(m!(c16 value, l - 16)));
+            if !m!(nz acc) { return true; }
+            return value_control_free_slow(value);
+        }
         if l >= 8 {
             let w0 = u64::from_ne_bytes(value[..8].try_into().unwrap());
             let w1 = u64::from_ne_bytes(value[l - 8..].try_into().unwrap());
-            let bad = |w: u64| (w & 0x8080_8080_8080_8080) | (w.wrapping_sub(0x2020_2020_2020_2020) & 0x8080_8080_8080_8080) | (w.wrapping_add(0x0101_0101_0101_0101) & 0x8080_8080_8080_8080);
+            let bad = |w: u64| (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080;
             if (bad(w0) | bad(w1)) == 0 { return true; }
-            return value_control_free_short_slow(value);
+            return value_control_free_slow(value);
         }
-        value.iter().fold(0u8, |a, &b| a | bad_val_byte(b)) == 0
+        if l >= 4 {
+            let w0 = u32::from_ne_bytes(value[..4].try_into().unwrap());
+            let w1 = u32::from_ne_bytes(value[l - 4..].try_into().unwrap());
+            let bad = |w: u32| (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080;
+            if (bad(w0) | bad(w1)) == 0 { return true; }
+            return value_control_free_slow(value);
+        }
+        if value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 { return true; }
+        value_control_free_slow(value)
     }
     #[inline] fn tchar_name_valid(n: &[u8]) -> bool { (n.len() >= 16 && scan_ge16(n, bad_alnum)) || n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
 );
@@ -1406,5 +1427,27 @@ mod fast_path_tests {
         dup.headers_no_underscores(req, &h_host, 1);
         dup.headers_no_underscores(req, &h_host, 1);
         assert_eq!(dup.error(), Some(SecureError::DuplicateHost));
+    }
+
+    #[test]
+    fn value_control_free_all_lengths_and_bytes() {
+        let mut buf = [b'x'; 256];
+        assert!(value_control_free(&[]));
+        for len in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 127, 128, 129, 217, 256] {
+            let s = &mut buf[..len];
+            s.fill(b'a');
+            assert!(value_control_free(s), "clean len={len}");
+            for &pos in &[0, len / 2, len.saturating_sub(17), len.saturating_sub(16), len - 1] {
+                if pos >= len {
+                    continue;
+                }
+                for b in 0u8..=255 {
+                    s[pos] = b;
+                    let expected = (b == b'\t' || b >= 0x20) && b != 0x7f;
+                    assert_eq!(value_control_free(s), expected, "len={len} pos={pos} b={b:#x}");
+                }
+                s[pos] = b'a';
+            }
+        }
     }
 }
