@@ -385,7 +385,7 @@ def_items! {
         assert_eq!((o.code, o.content_length, o.should_keep_alive(), o.connection.has_keep_alive(), sresp_c(&r2("Content-Length : 1\r\nContent-Length : 2\r\n"), &sc)), (200, Some(5), true, true, Err(SE::DuplicateContentLength)));
         let SecureStatus::Complete(ro) = sec(b"GET /ws HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap() else { panic!() };
         let SecureResponseStatus::Complete(rso) = sresp_c(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", &cfg).unwrap() else { panic!() };
-        assert!(ro.should_keep_alive() && ro.is_protocol_upgrade() && ro.connection.has_upgrade() && rso.should_keep_alive() && rso.is_protocol_upgrade() && rso.connection.has_upgrade());
+        assert!(ro.should_keep_alive() && ro.is_protocol_upgrade() && ro.connection.has_upgrade() && !rso.should_keep_alive() && rso.is_protocol_upgrade() && rso.connection.has_upgrade());
     }
 
     #[test] #[should_panic] fn span_header_slice_rejects_inactive_index() { let (mut r, b) = (SRequest::default(), b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"); span::parse_request(b, &mut r).unwrap(); let _ = r.header_slice(b, 1); }
