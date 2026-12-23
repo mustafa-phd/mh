@@ -1,0 +1,32 @@
+[package]
+name = "marbhttp-h3"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mustafa-phd/mh"
+description = "marbhttp-h3: zero-dependency, no_std-capable HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC packet/lifecycle (RFC 9000/9001) engine integrated with marbhttp-*."
+keywords = ["http3", "quic", "qpack", "no_std", "security"]
+categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
+edition = "2021"
+rust-version = "1.89"
+
+[features]
+default = ["std"]
+std = [
+    "marbhttp-header/std",
+    "marbhttp-header-secure/std",
+    "marbhttp-body/std",
+    "marbhttp-body-secure/std",
+]
+# Optional transport integration note:
+# To integrate with `tokio-quiche` in an online environment with BoringSSL build tools
+# (`cmake`, `clang`, `perl`, `go`), implement `marbhttp_h3::transport::QuicTransport`
+# for your `tokio_quiche` connection/stream wrapper (see `README.md` and `transport.rs`).
+
+[dependencies]
+marbhttp-header = { path = "../marbhttp-header", version = "0.1", default-features = false }
+marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false }
+marbhttp-body = { path = "../marbhttp-body", version = "0.1", default-features = false }
+marbhttp-body-secure = { path = "../marbhttp-body-secure", version = "0.1", default-features = false }
+
+[lib]
+bench = false

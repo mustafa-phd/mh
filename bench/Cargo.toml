@@ -13,3 +13,4 @@ marbhttp-header-secure = { path = "../marbhttp-header-secure" }
 marbhttp-body = { path = "../marbhttp-body" }
 marbhttp-body-secure = { path = "../marbhttp-body-secure" }
 marbhttp-h2 = { path = "../marbhttp-h2" }
+marbhttp-h3 = { path = "../marbhttp-h3" }
