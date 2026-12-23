@@ -47,6 +47,13 @@ pub fn verify_preface(buf: &[u8]) -> Result<usize, H2Error> {
     }
 }
 
+/// Appends the 24-byte RFC 9113 §3.4 HTTP/2 client connection preface to `out`.
+#[inline]
+pub fn write_client_preface(out: &mut Vec<u8>) -> usize {
+    out.extend_from_slice(CLIENT_PREFACE);
+    CLIENT_PREFACE.len()
+}
+
 macro_rules! wire_enum {
     ($(#[$ed:meta])* pub enum $name:ident ($repr:ty, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal => $doc:literal;)* }) => {
         $(#[$ed])*
@@ -164,11 +171,12 @@ impl PrioritySpec {
 }
 
 wire_enum! {
-    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2).
+    /// HTTP/2 `SETTINGS` parameter identifiers (RFC 9113 §6.5.2, RFC 8441 §3).
     pub enum SettingId(u16, from_u16, as_u16, "Unknown extension setting identifier (must be ignored per RFC 9113 §6.5.2).") {
         HeaderTableSize = 0x1 => "`0x1`: `SETTINGS_HEADER_TABLE_SIZE`."; EnablePush = 0x2 => "`0x2`: `SETTINGS_ENABLE_PUSH`.";
         MaxConcurrentStreams = 0x3 => "`0x3`: `SETTINGS_MAX_CONCURRENT_STREAMS`."; InitialWindowSize = 0x4 => "`0x4`: `SETTINGS_INITIAL_WINDOW_SIZE`.";
         MaxFrameSize = 0x5 => "`0x5`: `SETTINGS_MAX_FRAME_SIZE`."; MaxHeaderListSize = 0x6 => "`0x6`: `SETTINGS_MAX_HEADER_LIST_SIZE`.";
+        EnableConnectProtocol = 0x8 => "`0x8`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441).";
     }
 }
 
@@ -179,11 +187,11 @@ doc_struct! {
 }
 
 impl Setting {
-    /// Validates this setting's value according to RFC 9113 §6.5.2.
+    /// Validates this setting's value according to RFC 9113 §6.5.2 and RFC 8441 §3.
     #[inline]
     pub const fn validate(&self) -> Result<(), H2Error> {
         match self.id {
-            SettingId::EnablePush if self.value > 1 => Err(H2Error::ProtocolError),
+            SettingId::EnablePush | SettingId::EnableConnectProtocol if self.value > 1 => Err(H2Error::ProtocolError),
             SettingId::InitialWindowSize if self.value > MAX_WINDOW_SIZE => Err(H2Error::FlowControlError),
             SettingId::MaxFrameSize if self.value < MIN_MAX_FRAME_SIZE || self.value > MAX_MAX_FRAME_SIZE => Err(H2Error::ProtocolError),
             _ => Ok(()),
@@ -291,7 +299,7 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
                 let id = u16::from_be_bytes([c[0], c[1]]);
                 let val = be_u32(&c[2..6]);
                 match id {
-                    0x2 if val > 1 => return Err(H2Error::ProtocolError),
+                    0x2 | 0x8 if val > 1 => return Err(H2Error::ProtocolError),
                     0x4 if val > MAX_WINDOW_SIZE => return Err(H2Error::FlowControlError),
                     0x5 if !(MIN_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&val) => return Err(H2Error::ProtocolError),
                     _ => {}

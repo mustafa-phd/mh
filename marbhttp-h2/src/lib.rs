@@ -75,14 +75,14 @@ pub mod hpack;
 pub mod huffman;
 pub mod validate;
 
-pub use conn::{H2Config, H2Connection, H2Event, StreamState};
+pub use conn::{H2Config, H2Connection, H2Event, H2Role, StreamState};
 pub use error::{ErrorCode, H2Error};
 pub use frame::{
-    encode_frame, encode_settings, parse_frame, verify_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, SettingsIter, CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
-    MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
+    encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, SettingsIter, CLIENT_PREFACE,
+    DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
 pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
-pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
+pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
 
