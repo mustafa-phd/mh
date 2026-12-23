@@ -4,107 +4,76 @@ use core::fmt;
 use marbhttp_body_secure::SecureBodyError;
 use marbhttp_header_secure::SecureError;
 
-/// HTTP/2 error codes defined in RFC 9113 §7.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ErrorCode {
+macro_rules! define_error_codes {
+    ($($(#[$doc:meta])* $variant:ident = $code:literal => $name:literal,)*) => {
+        /// HTTP/2 error codes defined in RFC 9113 §7.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum ErrorCode {
+            $($(#[$doc])* $variant,)*
+            /// Unrecognized 32-bit extension error code.
+            Unknown(u32),
+        }
+
+        impl ErrorCode {
+            /// Converts a raw 32-bit wire error code into an [`ErrorCode`].
+            #[inline]
+            pub const fn from_u32(code: u32) -> Self {
+                match code {
+                    $($code => Self::$variant,)*
+                    other => Self::Unknown(other),
+                }
+            }
+
+            /// Returns the raw 32-bit wire representation of this error code.
+            #[inline]
+            pub const fn as_u32(self) -> u32 {
+                match self {
+                    $(Self::$variant => $code,)*
+                    Self::Unknown(code) => code,
+                }
+            }
+        }
+
+        impl fmt::Display for ErrorCode {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match *self {
+                    $(Self::$variant => f.write_str($name),)*
+                    Self::Unknown(code) => write!(f, "UNKNOWN({code:#x})"),
+                }
+            }
+        }
+    };
+}
+
+define_error_codes! {
     /// `0x0`: Graceful shutdown.
-    NoError,
+    NoError = 0x0 => "NO_ERROR",
     /// `0x1`: Protocol error detected.
-    ProtocolError,
+    ProtocolError = 0x1 => "PROTOCOL_ERROR",
     /// `0x2`: Implementation fault.
-    InternalError,
+    InternalError = 0x2 => "INTERNAL_ERROR",
     /// `0x3`: Flow-control limits exceeded.
-    FlowControlError,
+    FlowControlError = 0x3 => "FLOW_CONTROL_ERROR",
     /// `0x4`: Settings not acknowledged.
-    SettingsTimeout,
+    SettingsTimeout = 0x4 => "SETTINGS_TIMEOUT",
     /// `0x5`: Frame received for closed stream.
-    StreamClosed,
+    StreamClosed = 0x5 => "STREAM_CLOSED",
     /// `0x6`: Frame size incorrect.
-    FrameSizeError,
+    FrameSizeError = 0x6 => "FRAME_SIZE_ERROR",
     /// `0x7`: Stream not processed.
-    RefusedStream,
+    RefusedStream = 0x7 => "REFUSED_STREAM",
     /// `0x8`: Stream cancelled.
-    Cancel,
+    Cancel = 0x8 => "CANCEL",
     /// `0x9`: Compression state not updated.
-    CompressionError,
+    CompressionError = 0x9 => "COMPRESSION_ERROR",
     /// `0xa`: TCP connection error for CONNECT method.
-    ConnectError,
+    ConnectError = 0xa => "CONNECT_ERROR",
     /// `0xb`: Processing capacity exceeded.
-    EnhanceYourCalm,
+    EnhanceYourCalm = 0xb => "ENHANCE_YOUR_CALM",
     /// `0xc`: Negotiated TLS parameters not acceptable.
-    InadequateSecurity,
+    InadequateSecurity = 0xc => "INADEQUATE_SECURITY",
     /// `0xd`: Use HTTP/1.1 for the request.
-    Http11Required,
-    /// Unrecognized 32-bit extension error code.
-    Unknown(u32),
-}
-
-impl ErrorCode {
-    /// Converts a raw 32-bit wire error code into an [`ErrorCode`].
-    #[inline]
-    pub const fn from_u32(code: u32) -> Self {
-        match code {
-            0x0 => Self::NoError,
-            0x1 => Self::ProtocolError,
-            0x2 => Self::InternalError,
-            0x3 => Self::FlowControlError,
-            0x4 => Self::SettingsTimeout,
-            0x5 => Self::StreamClosed,
-            0x6 => Self::FrameSizeError,
-            0x7 => Self::RefusedStream,
-            0x8 => Self::Cancel,
-            0x9 => Self::CompressionError,
-            0xa => Self::ConnectError,
-            0xb => Self::EnhanceYourCalm,
-            0xc => Self::InadequateSecurity,
-            0xd => Self::Http11Required,
-            other => Self::Unknown(other),
-        }
-    }
-
-    /// Returns the raw 32-bit wire representation of this error code.
-    #[inline]
-    pub const fn as_u32(self) -> u32 {
-        match self {
-            Self::NoError => 0x0,
-            Self::ProtocolError => 0x1,
-            Self::InternalError => 0x2,
-            Self::FlowControlError => 0x3,
-            Self::SettingsTimeout => 0x4,
-            Self::StreamClosed => 0x5,
-            Self::FrameSizeError => 0x6,
-            Self::RefusedStream => 0x7,
-            Self::Cancel => 0x8,
-            Self::CompressionError => 0x9,
-            Self::ConnectError => 0xa,
-            Self::EnhanceYourCalm => 0xb,
-            Self::InadequateSecurity => 0xc,
-            Self::Http11Required => 0xd,
-            Self::Unknown(code) => code,
-        }
-    }
-}
-
-impl fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::NoError => f.write_str("NO_ERROR"),
-            Self::ProtocolError => f.write_str("PROTOCOL_ERROR"),
-            Self::InternalError => f.write_str("INTERNAL_ERROR"),
-            Self::FlowControlError => f.write_str("FLOW_CONTROL_ERROR"),
-            Self::SettingsTimeout => f.write_str("SETTINGS_TIMEOUT"),
-            Self::StreamClosed => f.write_str("STREAM_CLOSED"),
-            Self::FrameSizeError => f.write_str("FRAME_SIZE_ERROR"),
-            Self::RefusedStream => f.write_str("REFUSED_STREAM"),
-            Self::Cancel => f.write_str("CANCEL"),
-            Self::CompressionError => f.write_str("COMPRESSION_ERROR"),
-            Self::ConnectError => f.write_str("CONNECT_ERROR"),
-            Self::EnhanceYourCalm => f.write_str("ENHANCE_YOUR_CALM"),
-            Self::InadequateSecurity => f.write_str("INADEQUATE_SECURITY"),
-            Self::Http11Required => f.write_str("HTTP_1_1_REQUIRED"),
-            Self::Unknown(code) => write!(f, "UNKNOWN({code:#x})"),
-        }
-    }
+    Http11Required = 0xd => "HTTP_1_1_REQUIRED",
 }
 
 /// Errors produced by HTTP/2 framing, HPACK, validation, and connection state machines.
@@ -190,6 +159,41 @@ impl H2Error {
             _ => ErrorCode::ProtocolError,
         }
     }
+
+    const fn static_msg(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Incomplete => "incomplete HTTP/2 input",
+            Self::InvalidPreface => "invalid HTTP/2 client connection preface",
+            Self::FrameSizeError => "HTTP/2 frame size error",
+            Self::ProtocolError => "HTTP/2 protocol error",
+            Self::InvalidPadding => "HTTP/2 invalid frame padding",
+            Self::InvalidStreamId => "HTTP/2 invalid stream identifier",
+            Self::StreamClosed => "HTTP/2 stream is closed",
+            Self::RefusedStream => "HTTP/2 stream refused",
+            Self::FlowControlError => "HTTP/2 flow-control error",
+            Self::WindowOverflow => "HTTP/2 flow-control window overflow",
+            Self::ContinuationRequired => "HTTP/2 CONTINUATION frame required",
+            Self::UnexpectedContinuation => "HTTP/2 unexpected CONTINUATION frame",
+            Self::ContinuationLimitExceeded => "HTTP/2 CONTINUATION frame limit exceeded",
+            Self::RapidResetLimitExceeded => "HTTP/2 RST_STREAM rate limit exceeded",
+            Self::MaxConcurrentStreamsExceeded => "HTTP/2 maximum concurrent streams exceeded",
+            Self::HeaderListTooLarge => "HTTP/2 header list exceeds configured limit",
+            Self::CompressionError => "HPACK compression error",
+            Self::InvalidHuffman => "HPACK invalid Huffman encoding",
+            Self::IntegerOverflow => "HPACK integer overflow",
+            Self::InvalidTableIndex => "HPACK invalid table index",
+            Self::InvalidDynamicTableSizeUpdate => "HPACK invalid dynamic table size update",
+            Self::InvalidPseudoHeader => "HTTP/2 invalid pseudo-header",
+            Self::ForbiddenHeader => "HTTP/2 forbidden connection-specific header",
+            Self::InvalidHeaderName => "HTTP/2 invalid header name",
+            Self::InvalidHeaderValue => "HTTP/2 invalid header value",
+            Self::ContentLengthMismatch => "HTTP/2 DATA length does not match content-length",
+            Self::BufferTooSmall => "destination buffer too small",
+            Self::H2cUpgradeDisabled => "h2c HTTP/1.1 upgrade is disabled",
+            Self::InvalidH2cUpgrade => "invalid h2c HTTP/1.1 upgrade request",
+            Self::HeaderSecurity(_) | Self::Body(_) => return None,
+        })
+    }
 }
 
 impl From<SecureError> for H2Error {
@@ -208,38 +212,13 @@ impl From<SecureBodyError> for H2Error {
 
 impl fmt::Display for H2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(msg) = self.static_msg() {
+            return f.write_str(msg);
+        }
         match *self {
-            Self::Incomplete => f.write_str("incomplete HTTP/2 input"),
-            Self::InvalidPreface => f.write_str("invalid HTTP/2 client connection preface"),
-            Self::FrameSizeError => f.write_str("HTTP/2 frame size error"),
-            Self::ProtocolError => f.write_str("HTTP/2 protocol error"),
-            Self::InvalidPadding => f.write_str("HTTP/2 invalid frame padding"),
-            Self::InvalidStreamId => f.write_str("HTTP/2 invalid stream identifier"),
-            Self::StreamClosed => f.write_str("HTTP/2 stream is closed"),
-            Self::RefusedStream => f.write_str("HTTP/2 stream refused"),
-            Self::FlowControlError => f.write_str("HTTP/2 flow-control error"),
-            Self::WindowOverflow => f.write_str("HTTP/2 flow-control window overflow"),
-            Self::ContinuationRequired => f.write_str("HTTP/2 CONTINUATION frame required"),
-            Self::UnexpectedContinuation => f.write_str("HTTP/2 unexpected CONTINUATION frame"),
-            Self::ContinuationLimitExceeded => f.write_str("HTTP/2 CONTINUATION frame limit exceeded"),
-            Self::RapidResetLimitExceeded => f.write_str("HTTP/2 RST_STREAM rate limit exceeded"),
-            Self::MaxConcurrentStreamsExceeded => f.write_str("HTTP/2 maximum concurrent streams exceeded"),
-            Self::HeaderListTooLarge => f.write_str("HTTP/2 header list exceeds configured limit"),
-            Self::CompressionError => f.write_str("HPACK compression error"),
-            Self::InvalidHuffman => f.write_str("HPACK invalid Huffman encoding"),
-            Self::IntegerOverflow => f.write_str("HPACK integer overflow"),
-            Self::InvalidTableIndex => f.write_str("HPACK invalid table index"),
-            Self::InvalidDynamicTableSizeUpdate => f.write_str("HPACK invalid dynamic table size update"),
-            Self::InvalidPseudoHeader => f.write_str("HTTP/2 invalid pseudo-header"),
-            Self::ForbiddenHeader => f.write_str("HTTP/2 forbidden connection-specific header"),
-            Self::InvalidHeaderName => f.write_str("HTTP/2 invalid header name"),
-            Self::InvalidHeaderValue => f.write_str("HTTP/2 invalid header value"),
-            Self::ContentLengthMismatch => f.write_str("HTTP/2 DATA length does not match content-length"),
             Self::HeaderSecurity(e) => write!(f, "HTTP/2 header security error: {e}"),
             Self::Body(e) => write!(f, "HTTP/2 body security error: {e}"),
-            Self::BufferTooSmall => f.write_str("destination buffer too small"),
-            Self::H2cUpgradeDisabled => f.write_str("h2c HTTP/1.1 upgrade is disabled"),
-            Self::InvalidH2cUpgrade => f.write_str("invalid h2c HTTP/1.1 upgrade request"),
+            _ => unreachable!(),
         }
     }
 }
