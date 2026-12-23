@@ -226,7 +226,9 @@ _define_types! { @config #[doc = "Secure-by-default limits for body decoding."] 
     /// Maximum number of trailer header lines (default: 64).
     max_trailers: usize = 64 => with_max_trailers,
     /// Maximum byte length of a single trailer line (default: 8192).
-    max_trailer_line: usize = 8192 => with_max_trailer_line
+    max_trailer_line: usize = 8192 => with_max_trailer_line,
+    /// Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).
+    allow_te_list: bool = false => with_allow_te_list
 } }
 _define_types! { @enum #[doc = "One step from the explicit-advance pull API (`step()`), carrying exact `consumed` input bytes."] #[must_use] pub enum Step<'a> {
     /// Decoded payload slice and total wire bytes consumed.
@@ -328,14 +330,21 @@ _define_types! { @items
     #[doc(hidden)] #[inline(always)] pub fn trim_ows(mut s: &[u8]) -> &[u8] { while let Some(&b' ' | &b'\t') = s.first() { s = &s[1..]; } while let Some(&b' ' | &b'\t') = s.last() { s = &s[..s.len() - 1]; } s }
     #[inline(always)] fn eol_after(b: &[u8], s: &[u8], er: usize, st: bool) -> R<Option<usize>> { match consume_crlf(&s[er..], st) { Ok(r) => Ok(Some(b.len() - r.len())), Err(CrlfError::Incomplete) => Ok(None), Err(CrlfError::Invalid) => Err(BE::MalformedTrailer) } }
     #[doc = "Parses one chunk-size line from `buf[pos..]`, returning `(size, data_start)`."] #[inline(always)] pub fn parse_chunk_size_line(buf: &[u8], pos: usize, cfg: &BodyConfig) -> R<(u64, usize)> { let s = buf.get(pos..).ok_or(BE::Incomplete)?; let (sz, rest) = parse_chunk_size_slice(s, cfg.max_extension, cfg.strict_crlf)?; Ok((sz, pos + s.len() - rest.len())) }
-    #[doc = "Determines HTTP request body framing from a parsed fixed-capacity span [`RequestN`]."] pub fn framing_from_request<const N: usize>(b: &[u8], r: &RequestN<N>) -> R<Framing> { framing_from_span_headers(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::NoBody) }
-    #[doc = "Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`] and request method."] pub fn framing_from_response<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod) -> R<Framing> { if response_has_no_body(r.code, m) { Ok(Framing::NoBody) } else { framing_from_span_headers(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::CloseDelimited) } }
-    #[doc = "Determines HTTP body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, and fallback `default`."] pub fn framing_from_headers(headers: &[SliceHeader<'_>], version: u8, default: Framing) -> R<Framing> { framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, default) }
+    #[doc = "Determines HTTP request body framing from a parsed fixed-capacity span [`RequestN`]."] pub fn framing_from_request<const N: usize>(b: &[u8], r: &RequestN<N>) -> R<Framing> { framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::NoBody, false) }
+    #[doc = "Determines HTTP request body framing from a parsed fixed-capacity span [`RequestN`] under `cfg`."] pub fn framing_from_request_with_config<const N: usize>(b: &[u8], r: &RequestN<N>, cfg: &BodyConfig) -> R<Framing> { framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::NoBody, cfg.allow_te_list) }
+    #[doc = "Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`] and request method."] pub fn framing_from_response<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod) -> R<Framing> { if response_has_no_body(r.code, m) { Ok(Framing::NoBody) } else { framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::CloseDelimited, false) } }
+    #[doc = "Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`], request method, and `cfg`."] pub fn framing_from_response_with_config<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod, cfg: &BodyConfig) -> R<Framing> { if response_has_no_body(r.code, m) { Ok(Framing::NoBody) } else { framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::CloseDelimited, cfg.allow_te_list) } }
+    #[doc = "Determines HTTP body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, and fallback `default`."] pub fn framing_from_headers(headers: &[SliceHeader<'_>], version: u8, default: Framing) -> R<Framing> { framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, default, false) }
+    #[doc = "Determines HTTP body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, fallback `default`, and `cfg`."] pub fn framing_from_headers_with_config(headers: &[SliceHeader<'_>], version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, default, cfg.allow_te_list) }
     #[doc = "Determines HTTP request body framing from a dynamic header slice (`&[Header]`) and HTTP minor `version`."] pub fn framing_from_request_headers(headers: &[SliceHeader<'_>], version: u8) -> R<Framing> { framing_from_headers(headers, version, Framing::NoBody) }
+    #[doc = "Determines HTTP request body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, and `cfg`."] pub fn framing_from_request_headers_with_config(headers: &[SliceHeader<'_>], version: u8, cfg: &BodyConfig) -> R<Framing> { framing_from_headers_with_config(headers, version, Framing::NoBody, cfg) }
     #[doc = "Determines HTTP response body framing from a dynamic header slice (`&[Header]`), `version`, status `code`, and `method`."] pub fn framing_from_response_headers(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod) -> R<Framing> { if response_has_no_body(code, method) { Ok(Framing::NoBody) } else { framing_from_headers(headers, version, Framing::CloseDelimited) } }
-    #[doc = "Determines HTTP body framing from a raw buffer and dynamic `&[span::Header]` slice."] pub fn framing_from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing) -> R<Framing> {
+    #[doc = "Determines HTTP response body framing from a dynamic header slice (`&[Header]`), `version`, status `code`, `method`, and `cfg`."] pub fn framing_from_response_headers_with_config(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod, cfg: &BodyConfig) -> R<Framing> { if response_has_no_body(code, method) { Ok(Framing::NoBody) } else { framing_from_headers_with_config(headers, version, Framing::CloseDelimited, cfg) } }
+    #[doc = "Determines HTTP body framing from a raw buffer and dynamic `&[span::Header]` slice."] pub fn framing_from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing) -> R<Framing> { framing_from_span_headers_inner(buf, headers, version, default, false) }
+    #[doc = "Determines HTTP body framing from a raw buffer, dynamic `&[span::Header]` slice, and `cfg`."] pub fn framing_from_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_span_headers_inner(buf, headers, version, default, cfg.allow_te_list) }
+    #[inline] fn framing_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, allow_te_list: bool) -> R<Framing> {
         let span = |s: marbhttp_header::span::Span| { let o = s.off as usize; o.checked_add(s.len as usize).and_then(|e| buf.get(o..e)).ok_or(BE::Incomplete) };
-        framing_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, default)
+        framing_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, default, allow_te_list)
     }
 }
 
@@ -810,14 +819,29 @@ impl ChunkedPullCore {
 }
 
 _define_types! { @items
-    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, v: u8, d: Framing) -> R<Framing> {
-        let (mut cl, mut te) = (None, false);
+    #[inline] fn te_list_step(val: &[u8], chunked: &mut bool) -> bool {
+        if *chunked || val.is_empty() { return false; }
+        for part in val.split(|&b| b == b',') {
+            let t = trim_ows(part);
+            if *chunked || t.is_empty() || !t.iter().all(|&b| marbhttp_header_secure::TE_TOKEN_CHARS[b as usize]) { return false; }
+            if t.eq_ignore_ascii_case(b"chunked") { *chunked = true; }
+        }
+        true
+    }
+    #[doc(hidden)] #[inline] pub fn framing_from_header_pairs<'a>(pairs: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, v: u8, d: Framing, allow_te_list: bool) -> R<Framing> { framing_from_pairs(pairs.into_iter().map(Ok), v, d, allow_te_list) }
+    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, v: u8, d: Framing, allow_te_list: bool) -> R<Framing> {
+        let (mut cl, mut te, mut chunked) = (None, false, false);
         for pair in pairs {
             let (name, val) = pair?;
             if name.len() == 14 && is_content_length_14(name) { m!(@e cl.is_none(), BE::FramingConflict); cl = Some(marbhttp_header_secure::parse_content_length(val).ok_or(BE::MalformedContentLength)?); }
-            else if name.len() == 17 && is_transfer_encoding_17(name) { m!(@e v != 0 && !te && marbhttp_header_secure::te_chunked(val, false), BE::FramingConflict); te = true; }
+            else if name.len() == 17 && is_transfer_encoding_17(name) {
+                m!(@e v != 0, BE::FramingConflict);
+                if allow_te_list { m!(@e te_list_step(val, &mut chunked), BE::FramingConflict); }
+                else { m!(@e !te && marbhttp_header_secure::te_chunked(val, false), BE::FramingConflict); chunked = true; }
+                te = true;
+            }
         }
-        match (te, cl) { (true, Some(_)) => Err(BE::FramingConflict), (true, None) => Ok(Framing::Chunked), (false, c) => Ok(c.map_or(d, Framing::ContentLength)) }
+        match (te, chunked, cl) { (true, true, None) => Ok(Framing::Chunked), (true, ..) => Err(BE::FramingConflict), (false, _, c) => Ok(c.map_or(d, Framing::ContentLength)) }
     }
 }
 
@@ -836,6 +860,8 @@ macro_rules! _define_body_api {
         #[inline(always)] pub fn total_read(&self) -> u64 { self.core.read }
         /// Returns `true` once the complete chunked body and trailers have been decoded.
         #[inline(always)] pub fn is_done(&self) -> bool { self.core.is_done() }
+        /// Returns a copy of the decoder's configuration.
+        #[inline(always)] pub const fn config(&self) -> $cfg { self.config }
         /// Verifies that the body has reached a valid end-of-stream state on EOF.
         #[inline(always)] pub fn finish_eof(&mut self) -> core::result::Result<(), $err> { if self.is_done() { Ok(()) } else { Err(<$err>::Incomplete) } }
     };
@@ -920,6 +946,12 @@ macro_rules! _define_body_api {
             #[inline(always)] pub fn is_done(&self) -> bool { match &self.inner { $uinner::NoBody => true, $uinner::ContentLength(c) => c.is_done(), $uinner::Chunked(c) => c.is_done(), $uinner::CloseDelimited(c) => c.is_done() } }
             /// Returns total decoded payload bytes emitted so far.
             #[inline(always)] pub fn total_decoded(&self) -> u64 { match &self.inner { $uinner::NoBody => 0, $uinner::ContentLength(c) => c.total_decoded(), $uinner::CloseDelimited(c) => c.total_decoded(), $uinner::Chunked(c) => c.total } }
+            /// Returns remaining body bytes if known (`Some(0)` once finished or for no-body, `None` while chunked or close-delimited is active).
+            #[inline(always)] pub fn remaining(&self) -> core::option::Option<u64> { match &self.inner { $uinner::NoBody => core::option::Option::Some(0), $uinner::ContentLength(c) => core::option::Option::Some(c.remaining()), $uinner::Chunked(c) => c.is_done().then_some(0), $uinner::CloseDelimited(c) => c.is_done().then_some(0) } }
+            /// Returns total wire bytes consumed so far (including chunked framing overhead).
+            #[inline(always)] pub fn wire_read(&self) -> u64 { match &self.inner { $uinner::NoBody => 0, $uinner::ContentLength(c) => c.total_decoded(), $uinner::CloseDelimited(c) => c.total_decoded(), $uinner::Chunked(c) => c.read } }
+            /// Returns `true` when the decoder is close-delimited and awaiting connection EOF.
+            #[inline(always)] pub fn needs_eof(&self) -> bool { matches!(&self.inner, $uinner::CloseDelimited(c) if !c.is_done()) }
             /// Returns the active [`Framing`] mode of this decoder.
             #[inline(always)] pub fn framing(&self) -> $framing { match &self.inner { $uinner::NoBody => $framing::NoBody, $uinner::ContentLength(c) => $framing::ContentLength(c.total_decoded() + c.remaining()), $uinner::Chunked(_) => $framing::Chunked, $uinner::CloseDelimited(_) => $framing::CloseDelimited } }
             /// Returns a copy of the decoder's configuration.
@@ -943,11 +975,11 @@ _define_body_api! { BodyConfig, BodyError, Framing;
 }
 _define_types! { @items
     impl BodyDecoder {
-        #[doc = "Constructs a [`BodyDecoder`] from a parsed fixed-capacity span [`RequestN`]."] #[inline] pub fn from_request<const N: usize>(buf: &[u8], req: &RequestN<N>, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_request(buf, req)?, cfg) }
-        #[doc = "Constructs a [`BodyDecoder`] from a parsed fixed-capacity span [`ResponseN`] and request method."] #[inline] pub fn from_response<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod, c: BodyConfig) -> R<Self> { Self::new(framing_from_response(b, r, m)?, c) }
-        #[doc = "Constructs a [`BodyDecoder`] from a dynamic request header slice (`&[Header]`) and HTTP minor `version`."] #[inline] pub fn from_request_headers(headers: &[SliceHeader<'_>], version: u8, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_request_headers(headers, version)?, cfg) }
-        #[doc = "Constructs a [`BodyDecoder`] from a dynamic response header slice (`&[Header]`), `version`, status `code`, and `method`."] #[inline] pub fn from_response_headers(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_response_headers(headers, version, code, method)?, cfg) }
-        #[doc = "Constructs a [`BodyDecoder`] from a raw buffer and dynamic `&[span::Header]` slice."] #[inline] pub fn from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_span_headers(buf, headers, version, default)?, cfg) }
+        #[doc = "Constructs a [`BodyDecoder`] from a parsed fixed-capacity span [`RequestN`]."] #[inline] pub fn from_request<const N: usize>(buf: &[u8], req: &RequestN<N>, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_request_with_config(buf, req, &cfg)?, cfg) }
+        #[doc = "Constructs a [`BodyDecoder`] from a parsed fixed-capacity span [`ResponseN`] and request method."] #[inline] pub fn from_response<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod, c: BodyConfig) -> R<Self> { Self::new(framing_from_response_with_config(b, r, m, &c)?, c) }
+        #[doc = "Constructs a [`BodyDecoder`] from a dynamic request header slice (`&[Header]`) and HTTP minor `version`."] #[inline] pub fn from_request_headers(headers: &[SliceHeader<'_>], version: u8, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_request_headers_with_config(headers, version, &cfg)?, cfg) }
+        #[doc = "Constructs a [`BodyDecoder`] from a dynamic response header slice (`&[Header]`), `version`, status `code`, and `method`."] #[inline] pub fn from_response_headers(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_response_headers_with_config(headers, version, code, method, &cfg)?, cfg) }
+        #[doc = "Constructs a [`BodyDecoder`] from a raw buffer and dynamic `&[span::Header]` slice."] #[inline] pub fn from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, cfg: BodyConfig) -> R<Self> { Self::new(framing_from_span_headers_with_config(buf, headers, version, default, &cfg)?, cfg) }
     }
 }
 /// Alias for [`decode_cl`].
@@ -968,7 +1000,7 @@ macro_rules! _body_test_harness {
             loop { match step(d, &w[cur..avail])? { $crate::Step::Data { data, consumed } => { body.extend_from_slice(data); cur += consumed; avail = avail.max(cur); } $crate::Step::End { trailers, consumed } => return Ok((body, cur + consumed, trailers.to_vec())), $crate::Step::Incomplete { consumed } => { cur += consumed; avail = avail.max(cur); if consumed == 0 { if avail >= w.len() { eof(d)?; return Ok((body, cur, Vec::new())); } avail = avail.saturating_add(rs).min(w.len()); } } } }
         }
         fn drive_ch(w: &[u8], c: $cfg, rs: usize) -> Result<Run, $err> { let mut d = $ch::new(c); let r = drive(&mut d, w, rs, $ch::step, |_| Err(<$err>::Incomplete))?; assert!(d.is_done() && d.total_read() == r.1 as u64 && d.finish_eof() == Ok(())); Ok(r) }
-        fn drive_uni(d: &mut $uni, w: &[u8], rs: usize, eof: bool) -> Result<Run, $err> { let r = drive(d, w, rs, $uni::step, |d| if eof { d.finish_eof() } else { Err(<$err>::Incomplete) })?; assert!(d.is_done() && d.total_decoded() == r.0.len() as u64 && d.finish_eof() == Ok(())); Ok(r) }
+        fn drive_uni(d: &mut $uni, w: &[u8], rs: usize, eof: bool) -> Result<Run, $err> { let r = drive(d, w, rs, $uni::step, |d| if eof { d.finish_eof() } else { Err(<$err>::Incomplete) })?; assert!(d.is_done() && d.total_decoded() == r.0.len() as u64 && d.wire_read() == r.1 as u64 && d.remaining() == Some(0) && !d.needs_eof() && d.finish_eof() == Ok(())); Ok(r) }
         fn drive_ip(w: &[u8], c: $cfg, rs: usize) -> Result<Run, $err> {
             let (mut d, mut work, mut body, mut src, mut tot) = ($ip::new(c), Vec::new(), Vec::new(), 0, 0);
             loop {
