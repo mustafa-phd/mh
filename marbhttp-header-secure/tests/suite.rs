@@ -133,4 +133,106 @@ th!(items
         assert!(cu.has_response_leniency() && cu.max_head == 16_384 && cu.max_target == 4_096);
         th!(disp TooLarge, DuplicateContentLength, DuplicateTransferEncoding, ContentLengthAndTransferEncoding, DuplicateHost, MissingHost, UnknownMethod, MalformedMethod, HostAuthorityMismatch, UnderscoreInHeaderName, MalformedContentLength, ContentLengthTooLarge, MalformedTransferEncoding, MalformedHost, MalformedRequestTarget, MalformedHeaderName, MalformedHeaderValue, BareLineEnding, UnexpectedBody, TooManyLeadingEmptyLines, ConnectionListsFramingHeader, TargetTooLarge);
     }
+
+    #[test] fn hardening_robustness_and_simd_parity() {
+        let (c, br) = (SecureConfig::default(), SecureConfig::default().with_allow_browser_target(true));
+        let (r1, p1) = (|x: &[u8]| req(x, &c, 1, false), |x: &[u8]| req(x, &c, 1, true));
+        // 1. value_control_free + short final headers with HTAB (0x09) and obs-text (0x80..=0xFF)
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65] {
+            for &ch in &[0x09u8, 0x20, 0x7e, 0x80, 0xc3, 0xff] {
+                let mut v = vec![b'a'; len];
+                if len > 0 { v[0] = ch; v[len / 2] = ch; v[len - 1] = ch; }
+                assert!(value_control_free(&v));
+                let raw = [b"GET / HTTP/1.1\r\nHost: a.com\r\nX-V: ".as_slice(), &v, b"\r\n\r\n"].concat();
+                let hs = [hdr(16, 4, 22, 5), hdr(29, 3, 34, len as u32)];
+                assert!(validate_request_headers_strict(&raw, &hs, &c, Some(sp(4, 1)), 1, Some(sp(0, 3))).is_ok());
+            }
+            if len > 0 {
+                for &bad in &[0x00u8, 0x08, 0x0a, 0x0d, 0x1f, 0x7f] {
+                    for pos in [0, len / 2, len - 1] {
+                        let mut v = vec![b'a'; len];
+                        v[pos] = bad;
+                        assert!(!value_control_free(&v));
+                    }
+                }
+            }
+        }
+        // 2. Percent-encoded URLs (%XX) and @, ~, $ across 16/32/64B boundaries
+        for off in [0usize, 1, 14, 15, 16, 30, 31, 32, 47, 48, 63, 64] {
+            let pre = vec![b'a'; off];
+            for tok in [b"%20".as_slice(), b"%C3%A9", b"@user", b"~home", b"$var", b"!bang"] {
+                let target = [b"/".as_slice(), &pre, tok, b"/tail0123456789abcdef"].concat();
+                let raw = [b"GET ".as_slice(), &target, b" HTTP/1.1\r\nHost: a.com\r\n\r\n"].concat();
+                assert!(r1(&raw).is_ok() && p1(&raw).is_ok() && req(&raw, &br, 1, false).is_ok());
+            }
+            for bad in [b"%2".as_slice(), b"%zz", b"%2G", b"#frag", b"<tag>"] {
+                let target = [b"/".as_slice(), &pre, bad, b"/tail0123456789abcdef"].concat();
+                let raw = [b"GET ".as_slice(), &target, b" HTTP/1.1\r\nHost: a.com\r\n\r\n"].concat();
+                assert_eq!(r1(&raw), Err(MalformedRequestTarget));
+            }
+        }
+        // 3. Long 64-255B cloud/K8s FQDNs and host:port edge cases
+        let k8s_ok = [
+            b"my-service.my-namespace.svc.cluster.local.us-east-1.compute.internal".as_slice(),
+            b"my-service.my-namespace.svc.cluster.local.us-east-1.compute.internal:8443",
+            b"my-service.my-namespace.svc.cluster.local.us-east-1.compute.internal.:443",
+            b"api-v2.prod-cluster-01.eu-west-1.internal.service.example-corp.cloud:65535",
+            b"a1.b2:80",
+            b"127.0.0.1.:8090",
+        ];
+        for h in k8s_ok { assert!(host_valid(h), "expected valid host: {}", String::from_utf8_lossy(h)); }
+        let l63 = vec![b'a'; 63];
+        let l64 = vec![b'a'; 64];
+        for h in [
+            [l63.as_slice(), b".", &l63, b":443"].concat(),
+            [l63.as_slice(), b".", &l63, b".", &l63].concat(),
+        ] { assert!(host_valid(&h)); }
+        for h in [
+            [l64.as_slice(), b".com"].concat(),
+            [b"sub.".as_slice(), &l64, b".com"].concat(),
+            [b"sub.".as_slice(), &l64, b":443"].concat(),
+            [l63.as_slice(), b".", &l64].concat(),
+            [l63.as_slice(), b"..com"].concat(),
+            [l63.as_slice(), b".123:443"].concat(),
+            [l63.as_slice(), b".com:65536"].concat(),
+            [l63.as_slice(), b".com:000080"].concat(),
+        ] { assert!(!host_valid(&h)); }
+        // 4. Preparsed strict CRLF edge cases & error precedence
+        for raw in [
+            b"GET /x HTTP/1.1\r\nHost: a.com  \r\nX-Pad: val\t \r\n\r\n".as_slice(),
+            b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-A: 1\r\nX-B: 2\r\n\r\n",
+        ] { assert!(p1(raw).is_ok() && r1(raw).is_ok()); }
+        assert_eq!(p1(b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Bare: ok\nContent-Length: abc\r\n\r\n"), Err(BareLineEnding));
+        assert_eq!(p1(b"GET /x HTTP/1.1\r\nHost: bad..host\r\nX-Bare: ok\nContent-Length: abc\r\n\r\n"), Err(MalformedHost));
+        assert_eq!(resp(b"HTTP/1.1 200 OK\r\nX-A: 1  \r\nContent-Length: 5 \t\r\n\r\n", &c, 1, Some(200), true).unwrap().content_length, Some(5));
+        assert_eq!(resp(b"HTTP/1.1 200 OK\r\nX-A: 1\nContent-Length: abc\r\n\r\n", &c, 1, Some(200), true), Err(BareLineEnding));
+        // 5. Robustness: malformed caller spans, overflows, ver >= 2, method=None + bad path
+        let base = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n";
+        assert_eq!(trim_span(base, 999, 5), (base.len(), 0));
+        assert_eq!(trim_span(base, usize::MAX, 1), (base.len(), 0));
+        assert_eq!(trim_span(base, 0, base.len() + 1), (0, 0));
+        assert_eq!(classify_name(base, sp(u32::MAX, 4)), (false, NameKind::Other));
+        assert_eq!(classify_name(base, sp(999, 4)), (false, NameKind::Other));
+        assert_eq!(validate_request_headers_strict(base, &[hdr(17, 4, 23, 5)], &c, Some(sp(4, 2)), 2, Some(sp(0, 3))), Err(Parse(ParseError::Invalid)));
+        assert_eq!(validate_response_headers(b"HTTP/1.1 200 OK\r\n\r\n", &[], &c, 2, Some(200)), Err(Parse(ParseError::Invalid)));
+        assert_eq!(validate_request_headers_strict(b"GET //evil HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(21, 4, 27, 5)], &c, Some(sp(4, 6)), 1, None), Err(MalformedRequestTarget));
+        assert_eq!(validate_request_headers_strict(base, &[], &c, Some(sp(u32::MAX, 1)), 0, None), Err(Parse(ParseError::Invalid)));
+        let mut fr = FramingState::new(&c);
+        fr.header(base, sp(0, 0), sp(0, 1), 1, true);
+        assert_eq!(fr.error(), Some(MalformedHeaderName));
+        let mut fr2 = FramingState::new(&c);
+        fr2.header_no_underscores(base, sp(0, 0), sp(0, 1), 1);
+        assert_eq!(fr2.error(), Some(MalformedHeaderName));
+        let mut fr3 = FramingState::new(&c);
+        fr3.header(base, sp(u32::MAX, 4), sp(0, 1), 1, true);
+        assert_eq!(fr3.error(), Some(Parse(ParseError::Invalid)));
+        let mut fr4 = FramingState::new(&c);
+        fr4.headers_no_underscores(base, &[hdr(u32::MAX, 4, 0, 1)], 1);
+        assert_eq!(fr4.error(), Some(Parse(ParseError::Invalid)));
+        assert_eq!(FramingState::new(&c).finish(base, None, None, 2, None), Err(Parse(ParseError::Invalid)));
+        // 6. FramingState parity with SEC_LEN_MASK-colliding non-security header names
+        let mix = b"GET / HTTP/1.1\r\nDate: Tue, 23 Dec 2026 00:00:00 GMT\r\nETag: \"abc\"\r\nReferer: https://ex.com/\r\nUser-Agent: marb/1.0\r\nSet-Cookie: a=1\r\nSec-Fetch-Dest: document\r\nIf-Modified-Since: Tue, 23 Dec 2026 00:00:00 GMT\r\nHost: a.com\r\nConnection: keep-alive\r\nContent-Length: 12\r\n\r\n";
+        parity(mix, 1, &c);
+        assert_eq!(r1(mix).unwrap().content_length, Some(12));
+    }
 );
