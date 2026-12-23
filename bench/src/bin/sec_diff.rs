@@ -1,12 +1,10 @@
 use std::process::ExitCode;
 
 use bench::diff_oracle::{check_strict_and_ntex, record_capped, verify_chunked_parity, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle};
-use bench::DiffReport;
+use bench::{items, DiffReport};
 
 const RESP_SAMPLE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Request-Id: req-0192837465\r\n\r\n";
 const CHUNKED_SAMPLE: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: sha256=abc\r\n\r\n";
-
-macro_rules! items { ($($i:item)*) => {$($i)*}; }
 
 items! {
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 5], fails: [usize; 10] }
@@ -16,8 +14,7 @@ items! {
         for len in 0..=sample.len() {
             let buf = &sample[..len];
             check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut tm, &mut r.fails[2]);
-            assert!(M::parse_span(buf).is_ok_and(|s| s.consumed <= len && s.headers.len() <= 64) || M::parse_span(buf).is_err());
-            assert!(M::lazy_consumed(buf).is_none_or(|n| n <= len));
+            assert!((M::parse_span(buf).is_ok_and(|s| s.consumed <= len && s.headers.len() <= 64) || M::parse_span(buf).is_err()) && M::lazy_consumed(buf).is_none_or(|n| n <= len));
             if let Some((c, hc, oc, _)) = M::parse_secure_info(buf).filter(|&(c, hc, oc, _)| c > len || hc > 64 || oc > 64) { record_capped(&mut r.fails[6], 5, || format!("SECURE-{}-OOB trunc={len} c={c} hc={hc} oc={oc}", M::TAG)); }
         }
         for (i, &buf) in hand.iter().enumerate() {

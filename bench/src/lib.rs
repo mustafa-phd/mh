@@ -4,6 +4,7 @@ use std::hint::black_box;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use marbhttp_body::{decode_chunked_with, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Step};
 use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig, SecureBodyDecoder, SecureChunkedDecoder, SecureClDecoder, SecureCloseDelimitedDecoder};
@@ -11,13 +12,9 @@ use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig, SecureB
 pub mod timing;
 pub use timing::{bench_ns_per_iter, median};
 
-pub const SCHEMA_VERSION: u32 = 1;
-pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
-pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
-pub const REQ_B430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
-
-macro_rules! ensure { ($c:expr, $($a:tt)+) => { if !($c) { return Err(format!($($a)+)); } }; }
+#[macro_export]
 macro_rules! items { ($($i:item)*) => {$($i)*}; }
+macro_rules! ensure { ($c:expr, $($a:tt)+) => { if !($c) { return Err(format!($($a)+)); } }; }
 macro_rules! eager_len { ($($n:ident, $c:ty, $f:ident);*) => {$(#[inline] pub fn $n(w: &[u8], cfg: &$c) -> usize { let mut n = 0; $f(black_box(w), cfg, |s| n += s.len()).unwrap(); n })*}; }
 macro_rules! pub_structs { ($($n:ident: $($f:ident: $t:ty),+);* $(;)?) => {$(#[derive(Debug, Clone, PartialEq)] pub struct $n { $(pub $f: $t),+ })*}; }
 macro_rules! impl_sd {
@@ -26,23 +23,42 @@ macro_rules! impl_sd {
 }
 
 items! {
+    pub const SCHEMA_VERSION: u32 = 1;
+    pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
+    pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
+    pub const REQ_B430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
     pub trait DiffReport { fn has_failures(&self) -> bool; fn exit_code(&self) -> ExitCode { [ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(self.has_failures())] } }
+    pub trait StepDecoder { const ADVANCE_ON_DATA_BOUNDARY: bool; fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a>; #[inline] fn finish_eof_ok(&mut self) {} #[inline] fn is_done_ok(&self) -> bool { true } }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub enum BenchRole { #[default] Gated, Reference }
+    impl BenchRole { pub const fn as_str(self) -> &'static str { ["reference", "gated"][self.is_gated() as usize] } pub const fn is_gated(self) -> bool { matches!(self, Self::Gated) } }
+    impl BenchReport { pub fn new(binary: impl Into<String>) -> Self { Self { binary: binary.into(), schema_version: SCHEMA_VERSION, results: Vec::new() } } pub fn push_with_role(&mut self, k: impl Into<String>, pb: usize, ns: f64, role: BenchRole) { self.results.push(BenchEntry { key: k.into(), payload_bytes: pb, ns_per_iter: ns, role }); } }
+    impl Default for BaselineCli { fn default() -> Self { Self { json: false, save_baseline: None, compare_baseline: None, max_regression_pct: DEFAULT_MAX_REGRESSION_PCT, min_delta_ns: DEFAULT_MIN_DELTA_NS, gate_all: false, help: false } } }
+    pub struct TableRunner { pub print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize, pub report: BenchReport }
+    impl TableRunner {
+        pub fn new(bin: &str, print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize) -> Self { Self { print_table, label_w, wu, rd, rounds, batch, report: BenchReport::new(bin) } }
+        pub fn banner(&self, title: &str, width: usize) { if self.print_table { println!("{title}\n{}", "-".repeat(width)); } }
+        pub fn run(&mut self, key: &str, label: &str, bytes: usize, mult: usize, f: impl FnMut() -> usize) {
+            let ns = bench_ns_per_iter(self.wu, self.rd, self.rounds, (self.batch * mult).max(1), f);
+            if self.print_table { let (g, o, w) = (gib_per_sec(bytes, ns), if ns > 0.0 { 1000.0 / ns } else { 0.0 }, self.label_w); println!("{label:<w$} {bytes:>6} B | {ns:>8.1} ns/op | {o:>7.2} Mops/s | {g:>6.2} GiB/s"); }
+            self.report.push_with_role(key, bytes, ns, BenchRole::Gated);
+        }
+    }
+    pub fn gib_per_sec(bytes: usize, ns: f64) -> f64 { if ns > 0.0 { bytes as f64 / (ns * 1.073_741_824) } else { 0.0 } }
+    pub fn die_arg<T>(e: impl std::fmt::Display) -> T { eprintln!("error: {e}"); std::process::exit(2); }
     #[inline] pub fn parse_marb_normal(b: &[u8], o: &mut marbhttp_header::span::Request) -> usize { marbhttp_header::span::parse_request(b, o).map_or(0, |n| n + o.count) }
     #[inline] pub fn parse_marb_secure(b: &[u8], o: &mut marbhttp_header::span::Request) -> usize { if let Ok(marbhttp_header::span::SecureStatus::Complete(s)) = marbhttp_header::span::parse_request_secure_default(b, o) { s.consumed + s.header_count } else { 0 } }
     #[inline] pub fn parse_marb_lazy(b: &[u8]) -> usize { marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| n + h.headers_end as usize) }
     #[inline] pub fn parse_marb_lazy_host(b: &[u8]) -> usize { marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| n + marbhttp_header::lazy::get_header(b, &h, b"Host").map_or(0, |s| s.len as usize)) }
     #[inline] pub fn parse_httparse(b: &[u8]) -> usize { let mut hs = [httparse::EMPTY_HEADER; 64]; let mut r = httparse::Request::new(&mut hs); if let Ok(httparse::Status::Complete(n)) = r.parse(b) { n + r.headers.len() } else { 0 } }
-    pub trait StepDecoder { const ADVANCE_ON_DATA_BOUNDARY: bool; fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a>; #[inline] fn finish_eof_ok(&mut self) {} #[inline] fn is_done_ok(&self) -> bool { true } }
     #[inline] pub fn run_step_full<D: StepDecoder>(mut d: D, b: &[u8]) -> (usize, usize, &[u8]) { run_step_full_mut::<false, D>(&mut d, b) }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub enum BenchRole { #[default] Gated, Reference }
-    impl BenchRole { pub const fn as_str(self) -> &'static str { ["reference", "gated"][self.is_gated() as usize] } pub const fn is_gated(self) -> bool { matches!(self, Self::Gated) } }
-    impl BenchReport { pub fn new(binary: impl Into<String>) -> Self { Self { binary: binary.into(), schema_version: SCHEMA_VERSION, results: Vec::new() } } pub fn push_with_role(&mut self, k: impl Into<String>, pb: usize, ns: f64, role: BenchRole) { self.results.push(BenchEntry { key: k.into(), payload_bytes: pb, ns_per_iter: ns, role }); } }
-    impl Default for BaselineCli { fn default() -> Self { Self { json: false, save_baseline: None, compare_baseline: None, max_regression_pct: DEFAULT_MAX_REGRESSION_PCT, min_delta_ns: DEFAULT_MIN_DELTA_NS, gate_all: false, help: false } } }
+    #[inline] pub fn run_step_full_mut<'a, const E: bool, D: StepDecoder>(d: &mut D, b: &'a [u8]) -> (usize, usize, &'a [u8]) {
+        let (mut p, mut n) = (0, 0);
+        loop { match d.step_slice(&b[p..]) { Step::Data { data, consumed } => (p, n) = (p + consumed, n + black_box(data).len()), Step::End { trailers, consumed } => return (d.finish_eof_ok(), (n, p + consumed, black_box(trailers))).1, Step::Incomplete { consumed } if E && p + consumed == b.len() => return (d.finish_eof_ok(), (n, p + consumed, &[][..])).1, Step::Incomplete { .. } => panic!("unexpected Incomplete on full buffer") } }
+    }
     pub fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) {
         let mut v = Vec::new();
         for c in 0..nchunks { let _ = write!(v, "{size:x}{}\r\n", if c == 0 { ";ext=1" } else { "" }); v.extend((0..size).map(|i| b'a' + ((i + c) % 26) as u8).chain(*b"\r\n")); }
-        v.extend_from_slice(b"0\r\n\r\n");
-        (v, nchunks * size)
+        v.extend_from_slice(b"0\r\n\r\n"); (v, nchunks * size)
     }
     pub fn build_chunked_payload_with_trailers(n: usize, sz: usize, tr: &[u8]) -> (Vec<u8>, usize) { let (mut v, body) = build_chunked_payload(n, sz); v.truncate(v.len() - 2); v.extend(tr.iter().chain(b"\r\n")); (v, body) }
     pub fn build_http_request_payloads(med: &'static str, pico: bool) -> Vec<(&'static str, Vec<u8>)> {
@@ -60,19 +76,7 @@ items! {
             ("browser", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: a=1; b=2\r\nX-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n".to_vec()),
         ];
         if pico { out.push(("pico", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.kittyhell.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x; __utmz=xxxxxxxxx.xxxxxxxxxx.x.x.utmccn=(referral)|utmcsr=reader.livedoor.com|utmcct=/reader/|utmcmd=referral\r\n\r\n".to_vec())); }
-        out.extend([("hdr40", hdr40), ("big", big)]);
-        out
-    }
-    #[inline] pub fn run_step_full_mut<'a, const E: bool, D: StepDecoder>(d: &mut D, b: &'a [u8]) -> (usize, usize, &'a [u8]) {
-        let (mut p, mut n) = (0, 0);
-        loop {
-            match d.step_slice(&b[p..]) {
-                Step::Data { data, consumed } => (p, n) = (p + consumed, n + black_box(data).len()),
-                Step::End { trailers, consumed } => return (d.finish_eof_ok(), (n, p + consumed, black_box(trailers))).1,
-                Step::Incomplete { consumed } if E && p + consumed == b.len() => return (d.finish_eof_ok(), (n, p + consumed, &[][..])).1,
-                Step::Incomplete { .. } => panic!("unexpected Incomplete on full buffer"),
-            }
-        }
+        out.extend([("hdr40", hdr40), ("big", big)]); out
     }
     impl BaselineCli {
         pub fn has_baseline_flags(&self) -> bool { self.json || self.save_baseline.is_some() || self.compare_baseline.is_some() || self.gate_all }
@@ -83,32 +87,17 @@ items! {
             let path = |v: &str| (!v.is_empty()).then(|| PathBuf::from(v)).ok_or_else(|| format!("{fl} empty"));
             let num = |v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} bad '{v}'"));
             match fl {
-                "--json" if inl.is_none() => self.json = true,
-                "--gate-all" if inl.is_none() => self.gate_all = true,
-                "--help" | "-h" if inl.is_none() => self.help = true,
-                "--save-baseline" => self.save_baseline = Some(path(val()?)?),
-                "--compare-baseline" => self.compare_baseline = Some(path(val()?)?),
-                "--max-regression-pct" => self.max_regression_pct = num(val()?)?,
-                "--min-delta-ns" => self.min_delta_ns = num(val()?)?,
+                "--json" if inl.is_none() => self.json = true, "--gate-all" if inl.is_none() => self.gate_all = true, "--help" | "-h" if inl.is_none() => self.help = true,
+                "--save-baseline" => self.save_baseline = Some(path(val()?)?), "--compare-baseline" => self.compare_baseline = Some(path(val()?)?),
+                "--max-regression-pct" => self.max_regression_pct = num(val()?)?, "--min-delta-ns" => self.min_delta_ns = num(val()?)?,
                 _ => return Ok(false),
             }
             Ok(true)
         }
     }
-    pub fn baseline_usage_options() -> &'static str {
-        concat!(
-            "  --json                        Emit deterministic JSON results to stdout instead of tables.\n",
-            "  --save-baseline <path>        Write deterministic JSON baseline snapshot to <path>.\n",
-            "  --compare-baseline <path>     Compare current run against baseline JSON at <path>.\n",
-            "  --max-regression-pct <f64>    Max allowed % slowdown before failing (default: 5.0).\n",
-            "  --min-delta-ns <f64>          Min absolute ns slowdown floor before failing (default: 1.5).\n",
-            "  --gate-all                    Also gate reference rows (competitors/synthetic) against thresholds.\n",
-            "  -h, --help                    Print this help message and exit."
-        )
-    }
+    pub fn baseline_usage_options() -> &'static str { "  --json                        Emit deterministic JSON results to stdout instead of tables.\n  --save-baseline <path>        Write deterministic JSON baseline snapshot to <path>.\n  --compare-baseline <path>     Compare current run against baseline JSON at <path>.\n  --max-regression-pct <f64>    Max allowed % slowdown before failing (default: 5.0).\n  --min-delta-ns <f64>          Min absolute ns slowdown floor before failing (default: 1.5).\n  --gate-all                    Also gate reference rows (competitors/synthetic) against thresholds.\n  -h, --help                    Print this help message and exit." }
     pub fn parse_baseline_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<BaselineCli, String> {
-        let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
-        let (mut cli, mut i) = (BaselineCli::default(), 0);
+        let (args, mut cli, mut i): (Vec<String>, _, _) = (args.into_iter().map(|s| s.as_ref().to_string()).collect(), BaselineCli::default(), 0);
         while i < args.len() { ensure!(cli.try_consume_flag(&args, &mut i)?, "unknown argument '{}'", args[i]); i += 1; }
         Ok(cli)
     }
@@ -117,41 +106,43 @@ items! {
         if cli.help { return (eprintln!("Usage: {binary} [OPTIONS]\n\nOptions:\n{}", baseline_usage_options()), None).1; }
         Some((cli.clone(), preload_baseline(&cli, binary).unwrap_or_else(die_arg)))
     }
-    fn die_arg<T>(e: String) -> T { eprintln!("error: {e}"); std::process::exit(2); }
     pub fn save_report(path: &Path, report: &BenchReport) -> Result<(), String> {
         let json = format_json(report)?;
         path.parent().filter(|p| !p.as_os_str().is_empty()).map_or(Ok(()), |p| std::fs::create_dir_all(p).map_err(|e| format!("mkdir: {e}")))?;
         std::fs::write(path, json).map_err(|e| format!("write: {e}"))
     }
     pub fn load_report(path: &Path) -> Result<BenchReport, String> { parse_json(&std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?).map_err(|e| format!("malformed '{}': {e}", path.display())) }
-    pub fn preload_baseline(cli: &BaselineCli, bin: &str) -> Result<Option<BenchReport>, String> {
-        let Some(p) = &cli.compare_baseline else { return Ok(None) };
-        let r = load_report(p)?;
-        ensure!(r.binary == bin, "binary mismatch: expected '{bin}', got '{}'", r.binary);
-        Ok(Some(r))
+    pub fn preload_baseline(cli: &BaselineCli, bin: &str) -> Result<Option<BenchReport>, String> { let Some(p) = &cli.compare_baseline else { return Ok(None) }; let r = load_report(p)?; ensure!(r.binary == bin, "binary mismatch: expected '{bin}', got '{}'", r.binary); Ok(Some(r)) }
+    pub fn format_tsv_simple(rep: &BenchReport) -> String { let mut o = String::from("workload\tns_per_op\tgibs\n"); rep.results.iter().for_each(|e| _ = writeln!(o, "{}\t{:.3}\t{:.4}", e.key, e.ns_per_iter, gib_per_sec(e.payload_bytes, e.ns_per_iter))); o }
+    pub fn finish_benchmark(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) -> i32 { finish_benchmark_ext(cli, rep, pre, None) }
+    pub fn finish_or_exit(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) { finish_or_exit_ext(cli, rep, pre, None); }
+    pub fn finish_or_exit_ext(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>, tsv: Option<&str>) { let c = finish_benchmark_ext(cli, rep, pre, tsv); if c != 0 { std::process::exit(c); } }
+    pub fn finish_benchmark_ext(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>, tsv: Option<&str>) -> i32 {
+        (|| -> Result<i32, String> {
+            if let Some(t) = tsv { print!("{t}"); } else if cli.json { print!("{}", format_json(rep)?); }
+            if let Some(p) = &cli.save_baseline { save_report(p, rep)?; eprintln!("Saved {} baseline ({} workloads) to {}", rep.binary, rep.results.len(), p.display()); }
+            if let Some(p) = &cli.compare_baseline {
+                let owned = if pre.is_none() { Some(load_report(p)?) } else { None };
+                let cmp = compare_reports_with_gate_all(pre.or(owned.as_ref()).unwrap(), rep, cli.max_regression_pct, cli.min_delta_ns, cli.gate_all)?;
+                let s = cmp.format_summary();
+                if tsv.is_some() || cli.json { eprint!("{s}"); } else { print!("{s}"); }
+                return Ok(i32::from(!cmp.passed()));
+            }
+            Ok(0)
+        })().unwrap_or_else(|e| (eprintln!("error: {e}"), 2).1)
     }
-    pub fn finish_or_exit(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) { let code = finish_benchmark(cli, rep, pre); if code != 0 { std::process::exit(code); } }
     fn set1<T>(slot: &mut Option<T>, v: T) -> Result<(), String> { ensure!(slot.is_none(), "dup"); *slot = Some(v); Ok(()) }
     pub fn format_json(r: &BenchReport) -> Result<String, String> {
         ensure!(!r.binary.is_empty(), "empty binary");
-        let mut seen = HashSet::with_capacity(r.results.len());
+        let (mut seen, mut o) = (HashSet::with_capacity(r.results.len()), String::with_capacity(128 + r.results.len() * 96));
         for e in &r.results { ensure!(!e.key.is_empty() && seen.insert(e.key.as_str()), "bad/dup key '{}'", e.key); ensure!(e.ns_per_iter.is_finite() && e.ns_per_iter >= 0.0, "bad ns '{}'", e.key); }
-        let mut o = String::with_capacity(128 + r.results.len() * 96);
-        o.push_str("{\n  \"binary\": "); push_jstr(&mut o, &r.binary);
-        let _ = write!(o, ",\n  \"schema_version\": {},\n  \"results\": [", r.schema_version);
-        for (i, e) in r.results.iter().enumerate() {
-            o.push_str(if i == 0 { "\n    {\n      \"key\": " } else { ",\n    {\n      \"key\": " }); push_jstr(&mut o, &e.key);
-            let _ = write!(o, ",\n      \"payload_bytes\": {},\n      \"ns_per_iter\": {:.3},\n      \"role\": \"{}\"\n    }}", e.payload_bytes, e.ns_per_iter, e.role.as_str());
-        }
-        o.push_str(if r.results.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" });
-        Ok(o)
+        o.push_str("{\n  \"binary\": "); push_jstr(&mut o, &r.binary); let _ = write!(o, ",\n  \"schema_version\": {},\n  \"results\": [", r.schema_version);
+        for (i, e) in r.results.iter().enumerate() { o.push_str(if i == 0 { "\n    {\n      \"key\": " } else { ",\n    {\n      \"key\": " }); push_jstr(&mut o, &e.key); let _ = write!(o, ",\n      \"payload_bytes\": {},\n      \"ns_per_iter\": {:.3},\n      \"role\": \"{}\"\n    }}", e.payload_bytes, e.ns_per_iter, e.role.as_str()); }
+        o.push_str(if r.results.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" }); Ok(o)
     }
     fn push_jstr(o: &mut String, s: &str) {
         o.push('"');
-        for c in s.chars() {
-            if let Some(k) = (c as u32 <= 0x7f).then(|| b"\"\\\x08\x0c\n\r\t".iter().position(|&x| x == c as u8)).flatten() { o.extend(['\\', b"\"\\bfnrt"[k] as char]); }
-            else if (c as u32) < 0x20 { let _ = write!(o, "\\u{:04x}", c as u32); } else { o.push(c); }
-        }
+        for c in s.chars() { if let Some(k) = (c as u32 <= 0x7f).then(|| b"\"\\\x08\x0c\n\r\t".iter().position(|&x| x == c as u8)).flatten() { o.extend(['\\', b"\"\\bfnrt"[k] as char]); } else if (c as u32) < 0x20 { let _ = write!(o, "\\u{:04x}", c as u32); } else { o.push(c); } }
         o.push('"');
     }
     struct Json<'a>(&'a str);
@@ -161,14 +152,10 @@ items! {
         fn seq(&mut self, op: char, cl: char, ne: bool, mut f: impl FnMut(&mut Self) -> Result<(), String>) -> Result<(), String> {
             self.eat(op)?; self.ws();
             if let Some(r) = self.0.strip_prefix(cl) { self.0 = r; return (!ne).then_some(()).ok_or_else(|| "empty".into()); }
-            loop {
-                f(self)?; self.ws();
-                if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(())).1; } else { return Err(format!("expected '{cl}'")); }
-            }
+            loop { f(self)?; self.ws(); if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(())).1; } else { return Err(format!("expected '{cl}'")); } }
         }
         fn str(&mut self) -> Result<String, String> {
-            self.eat('"')?;
-            let mut out = String::new();
+            self.eat('"')?; let mut out = String::new();
             while !self.0.is_empty() {
                 let n = self.0.bytes().position(|c| c < 0x20 || c == b'"' || c == b'\\').ok_or("eof")?;
                 out.push_str(&self.0[..n]); self.0 = &self.0[n..];
@@ -185,13 +172,7 @@ items! {
             }
             Err("eof".into())
         }
-        fn num(&mut self) -> Result<&'a str, String> {
-            self.ws();
-            let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count();
-            let s = &self.0[..n];
-            ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num");
-            (self.0 = &self.0[n..], Ok(s)).1
-        }
+        fn num(&mut self) -> Result<&'a str, String> { self.ws(); let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count(); let s = &self.0[..n]; ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num"); (self.0 = &self.0[n..], Ok(s)).1 }
         fn kv(&mut self, mut f: impl FnMut(&mut Self, &str) -> Result<(), String>) -> Result<(), String> { self.seq('{', '}', true, |p| { let k = p.str()?; p.eat(':')?; f(p, &k) }) }
     }
     pub fn parse_json(input: &str) -> Result<BenchReport, String> {
@@ -211,16 +192,13 @@ items! {
                         o => Err(format!("unknown '{o}'")),
                     })?;
                     let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?);
-                    ensure!(seen.insert(key.clone()), "dup '{key}'");
-                    es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) });
-                    Ok(())
+                    ensure!(seen.insert(key.clone()), "dup '{key}'"); es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) }); Ok(())
                 })?;
                 set1(&mut res, es)
             }
             o => Err(format!("unknown '{o}'")),
         })?;
-        p.ws(); ensure!(p.0.is_empty(), "trailing");
-        Ok(BenchReport { binary: bin.ok_or("bin")?, schema_version: ver.ok_or("ver")?, results: res.ok_or("res")? })
+        p.ws(); ensure!(p.0.is_empty(), "trailing"); Ok(BenchReport { binary: bin.ok_or("bin")?, schema_version: ver.ok_or("ver")?, results: res.ok_or("res")? })
     }
     impl ComparisonReport {
         pub fn gated_count(&self) -> usize { self.rows.iter().filter(|r| self.gate_all || r.role.is_gated()).count() }
@@ -229,54 +207,30 @@ items! {
         pub fn format_summary(&self) -> String {
             let (mut o, m) = (String::new(), if self.gate_all { ", gate_all=true" } else { "" });
             let _ = write!(o, "\n### Baseline Comparison ({}; max_regression_pct={:.2}%, min_delta_ns={:.2}ns{m})\n| {:<42} | {:>10} | {:>10} | {:>10} | {:>9} | {:<10} |\n|{:-<44}|{:-<12}|{:-<12}|{:-<12}|{:-<11}|{:-<12}|\n", self.binary, self.max_regression_pct, self.min_delta_ns, "Workload", "Base (ns)", "Curr (ns)", "Delta (ns)", "Delta %", "Status", "", "", "", "", "", "");
-            for r in &self.rows {
-                let st = if r.regressed { "REGRESSION" } else if !self.gate_all && !r.role.is_gated() { "REF" } else { "OK" };
-                let pct = if r.delta_pct.is_finite() { format!("{:+.2}%", r.delta_pct) } else { "+inf%".into() };
-                let _ = writeln!(o, "| {:<42} | {:>10.3} | {:>10.3} | {:>+10.3} | {pct:>9} | {st:<10} |", r.key, r.baseline_ns, r.current_ns, r.delta_ns);
-            }
+            for r in &self.rows { let (st, pct) = (if r.regressed { "REGRESSION" } else if !self.gate_all && !r.role.is_gated() { "REF" } else { "OK" }, if r.delta_pct.is_finite() { format!("{:+.2}%", r.delta_pct) } else { "+inf%".into() }); let _ = writeln!(o, "| {:<42} | {:>10.3} | {:>10.3} | {:>+10.3} | {pct:>9} | {st:<10} |", r.key, r.baseline_ns, r.current_ns, r.delta_ns); }
             [(&self.missing_in_baseline, "not in baseline"), (&self.missing_in_current, "not in current")].iter().filter(|(l, _)| !l.is_empty()).for_each(|(l, d)| _ = writeln!(o, "Note: {} workload(s) {d}: {}", l.len(), l.join(", ")));
-            let (g, reg, n) = (self.gated_count(), self.regressed_rows(), self.rows.len());
-            let rc = n.saturating_sub(g);
+            let (g, reg, n) = (self.gated_count(), self.regressed_rows(), self.rows.len()); let rc = n.saturating_sub(g);
             if n == 0 || g == 0 { let _ = writeln!(o, "Baseline check FAILED ({g} gated, {rc} ref, {n} compared)."); }
             else if reg.is_empty() { let _ = writeln!(o, "Baseline check PASSED ({n} compared, {g} gated, {rc} ref, 0 regressions)."); }
-            else {
-                let _ = writeln!(o, "Baseline check FAILED ({} regression(s) out of {g} gated; {n} compared):", reg.len());
-                reg.iter().for_each(|r| _ = writeln!(o, "  - {}: {:.3}ns -> {:.3}ns ({:+.3}ns, {:+.2}%)", r.key, r.baseline_ns, r.current_ns, r.delta_ns, r.delta_pct));
-            }
+            else { let _ = writeln!(o, "Baseline check FAILED ({} regression(s) out of {g} gated; {n} compared):", reg.len()); reg.iter().for_each(|r| _ = writeln!(o, "  - {}: {:.3}ns -> {:.3}ns ({:+.3}ns, {:+.2}%)", r.key, r.baseline_ns, r.current_ns, r.delta_ns, r.delta_pct)); }
             o
         }
     }
     pub fn compare_reports_with_gate_all(base: &BenchReport, curr: &BenchReport, max_pct: f64, min_ns: f64, gate_all: bool) -> Result<ComparisonReport, String> {
         ensure!(base.binary == curr.binary, "binary mismatch: '{}' vs '{}'", curr.binary, base.binary);
-        let bmap: HashMap<&str, &BenchEntry> = base.results.iter().map(|e| (e.key.as_str(), e)).collect();
-        let ckeys: HashSet<&str> = curr.results.iter().map(|e| e.key.as_str()).collect();
+        let (bmap, ckeys): (HashMap<&str, &BenchEntry>, HashSet<&str>) = (base.results.iter().map(|e| (e.key.as_str(), e)).collect(), curr.results.iter().map(|e| e.key.as_str()).collect());
         let (mut rows, mut miss_b) = (Vec::with_capacity(curr.results.len()), Vec::new());
         for c in &curr.results {
             let Some(b) = bmap.get(c.key.as_str()) else { miss_b.push(c.key.clone()); continue; };
             ensure!(b.payload_bytes == c.payload_bytes, "pb '{}': {} vs {}", c.key, b.payload_bytes, c.payload_bytes);
             let d_ns = c.ns_per_iter - b.ns_per_iter;
             let d_pct = if b.ns_per_iter > 0.0 { d_ns / b.ns_per_iter * 100.0 } else if d_ns > 0.0 { f64::INFINITY } else { 0.0 };
-            let reg = (gate_all || c.role.is_gated()) && d_pct > max_pct && d_ns > min_ns;
-            rows.push(ComparisonRow { key: c.key.clone(), payload_bytes: c.payload_bytes, baseline_ns: b.ns_per_iter, current_ns: c.ns_per_iter, delta_ns: d_ns, delta_pct: d_pct, role: c.role, regressed: reg });
+            rows.push(ComparisonRow { key: c.key.clone(), payload_bytes: c.payload_bytes, baseline_ns: b.ns_per_iter, current_ns: c.ns_per_iter, delta_ns: d_ns, delta_pct: d_pct, role: c.role, regressed: (gate_all || c.role.is_gated()) && d_pct > max_pct && d_ns > min_ns });
         }
         ensure!(!rows.is_empty(), "zero overlapping workloads for '{}'", curr.binary);
         ensure!(gate_all || rows.iter().any(|r| r.role.is_gated()), "zero overlapping gated workloads for '{}'", curr.binary);
         let miss_c = base.results.iter().filter(|b| !ckeys.contains(b.key.as_str())).map(|b| b.key.clone()).collect();
         Ok(ComparisonReport { binary: curr.binary.clone(), max_regression_pct: max_pct, min_delta_ns: min_ns, gate_all, rows, missing_in_baseline: miss_b, missing_in_current: miss_c })
-    }
-    pub fn finish_benchmark(cli: &BaselineCli, rep: &BenchReport, pre: Option<&BenchReport>) -> i32 {
-        (|| -> Result<i32, String> {
-            if cli.json { print!("{}", format_json(rep)?); }
-            if let Some(p) = &cli.save_baseline { save_report(p, rep)?; eprintln!("Saved {} baseline ({} workloads) to {}", rep.binary, rep.results.len(), p.display()); }
-            if let Some(p) = &cli.compare_baseline {
-                let owned = if pre.is_none() { Some(load_report(p)?) } else { None };
-                let cmp = compare_reports_with_gate_all(pre.or(owned.as_ref()).unwrap(), rep, cli.max_regression_pct, cli.min_delta_ns, cli.gate_all)?;
-                let s = cmp.format_summary();
-                if cli.json { eprint!("{s}"); } else { print!("{s}"); }
-                return Ok(i32::from(!cmp.passed()));
-            }
-            Ok(0)
-        })().unwrap_or_else(|e| (eprintln!("error: {e}"), 2).1)
     }
 }
 eager_len!(eager_chunked_len, BodyConfig, decode_chunked_with; eager_secure_chunked_len, SecureBodyConfig, decode_secure_chunked_with);
@@ -290,26 +244,18 @@ pub_structs! {
 }
 
 pub mod diff_oracle {
-    use marbhttp_body::{decode_chunked_in_place, decode_chunked_with_trailers, parse_chunk_size_line, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step};
-    use marbhttp_body_secure::{
-        decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureInPlaceChunkedDecoder,
-    };
-    use marbhttp_header::lazy;
-    use marbhttp_header::span::{
-        self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanReq, Response as SpanResp, SecureConfig, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus,
-    };
-
-    pub const ORACLE_MAX_HEADERS: usize = 48;
-    pub type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
-
     items! {
+        use marbhttp_body::{decode_chunked_in_place, decode_chunked_with_trailers, parse_chunk_size_line, BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step};
+        use marbhttp_body_secure::{decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureInPlaceChunkedDecoder};
+        use marbhttp_header::{lazy, span::{self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanReq, Response as SpanResp, SecureConfig, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus}};
+        pub const ORACLE_MAX_HEADERS: usize = 48;
+        pub type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct MsgSnapshot { pub consumed: usize, pub version: u8, pub code: u16, pub a: Vec<u8>, pub b: Vec<u8>, pub headers: HeaderPairs }
         impl MsgSnapshot { fn new(consumed: usize, version: u8, code: u16, a: &[u8], b: &[u8], headers: HeaderPairs) -> Self { Self { consumed, version, code, a: a.to_vec(), b: b.to_vec(), headers } } }
         #[derive(Debug, Clone, PartialEq, Eq)] pub enum ParseVerdict<T> { Complete(T), Partial, Error(String) }
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct ChunkedOutcome { pub body: Vec<u8>, pub trailers: Vec<u8>, pub consumed: usize }
         #[derive(Debug, Clone, PartialEq, Eq)] pub enum ReferenceChunkedVerdict { Complete(ChunkedOutcome), Incomplete, Invalid }
-        pub struct RequestOracle;
-        pub struct ResponseOracle;
+        pub struct RequestOracle; pub struct ResponseOracle;
         fn trim_ows(s: &[u8]) -> &[u8] { let a = s.iter().position(|&b| b != b' ' && b != b'\t').unwrap_or(s.len()); &s[a..s.iter().rposition(|&b| b != b' ' && b != b'\t').map_or(a, |i| i + 1)] }
         pub fn log_capped(cnt: &mut usize, shown: &mut usize, lim: usize, msg: impl FnOnce() -> String) { *cnt += 1; if *shown < lim { *shown += 1; println!("{}", msg()); } }
         pub fn record_capped(cnt: &mut usize, lim: usize, msg: impl FnOnce() -> String) { *cnt += 1; if *cnt <= lim { println!("{}", msg()); } }
@@ -317,49 +263,36 @@ pub mod diff_oracle {
         fn cbytes(ctx: &str, a: &[u8], b: &[u8]) -> Result<(), String> { (a == b).then_some(()).ok_or_else(|| format!("{ctx}: {:?} vs {:?}", String::from_utf8_lossy(a), String::from_utf8_lossy(b))) }
         fn ntex_hdrs(buf: &[u8], st: Result<ntex_httparse::Status<usize>, ntex_httparse::Error>) -> Result<(usize, HeaderPairs), ParseVerdict<MsgSnapshot>> {
             use ntex_httparse::{HeaderParsed, Status};
-            let mut p = match st { Ok(Status::Complete(n)) => n, Ok(Status::Partial) => return Err(ParseVerdict::Partial), Err(e) => return Err(ParseVerdict::Error(format!("{e:?}"))) };
-            let mut hs = Vec::new();
+            let (mut p, mut hs) = (match st { Ok(Status::Complete(n)) => n, Ok(Status::Partial) => return Err(ParseVerdict::Partial), Err(e) => return Err(ParseVerdict::Error(format!("{e:?}"))) }, Vec::new());
             loop {
                 let mut h = ntex_httparse::Header::default();
                 match h.parse(&buf[p..]) {
                     Ok(Status::Complete(HeaderParsed::Header(_))) if hs.len() >= ORACLE_MAX_HEADERS => return Err(ParseVerdict::Error("TooManyHeaders".into())),
                     Ok(Status::Complete(HeaderParsed::Header(n))) => { hs.push((buf[p + h.name.start..p + h.name.end].to_vec(), buf[p + h.value.start..p + h.value.end].to_vec())); p += n; }
-                    Ok(Status::Complete(HeaderParsed::Eof(n))) => return Ok((p + n, hs)),
-                    Ok(Status::Partial) => return Err(ParseVerdict::Partial),
-                    Err(e) => return Err(ParseVerdict::Error(format!("{e:?}"))),
+                    Ok(Status::Complete(HeaderParsed::Eof(n))) => return Ok((p + n, hs)), Ok(Status::Partial) => return Err(ParseVerdict::Partial), Err(e) => return Err(ParseVerdict::Error(format!("{e:?}"))),
                 }
             }
         }
         fn drive_res<T>(len: usize, seed: usize, mut res: T, mut step: impl FnMut(usize) -> T, pend: impl Fn(&T) -> bool) -> T {
             let pts: Vec<usize> = if len == 0 { vec![0] } else if len <= 96 { (1..=len).collect() } else { let st = (len / 12).max(1); (1 + (seed % st)..len).step_by(st).chain(std::iter::once(len)).collect() };
-            for k in pts { res = step(k); if !pend(&res) { break; } }
-            res
+            for k in pts { res = step(k); if !pend(&res) { break; } } res
         }
         fn verify_hdrs_resume(hb: &[u8], exp: &[(&[u8], &[u8])], seed: usize) -> Result<(), String> {
             let (mut oh, mut rh, mut cur) = ([SpanHeader::default(); ORACLE_MAX_HEADERS], [SpanHeader::default(); ORACLE_MAX_HEADERS], ParseCursor::default());
-            let one = span::parse_headers(hb, &mut oh);
-            let res = drive_res(hb.len(), seed.wrapping_add(3), Err(SpanError::Incomplete), |k| span::parse_headers_resume(&hb[..k], &mut rh, &mut cur), |r| *r == Err(SpanError::Incomplete));
+            let (one, res) = (span::parse_headers(hb, &mut oh), drive_res(hb.len(), seed.wrapping_add(3), Err(SpanError::Incomplete), |k| span::parse_headers_resume(&hb[..k], &mut rh, &mut cur), |r| *r == Err(SpanError::Incomplete)));
             ceq("headers resume", &one, &res)?;
-            if let Ok((_, c1)) = one {
-                ceq("headers count", &c1, &exp.len())?;
-                exp.iter().enumerate().try_for_each(|(i, &(en, ev))| ceq("hdr span", &oh[i], &rh[i]).and_then(|_| cbytes("hdr name", oh[i].name.as_slice(hb), en)).and_then(|_| cbytes("hdr value", oh[i].value.as_slice(hb), ev)))?;
-            }
+            if let Ok((_, c1)) = one { ceq("headers count", &c1, &exp.len())?; exp.iter().enumerate().try_for_each(|(i, &(en, ev))| ceq("hdr span", &oh[i], &rh[i]).and_then(|_| cbytes("hdr name", oh[i].name.as_slice(hb), en)).and_then(|_| cbytes("hdr value", oh[i].value.as_slice(hb), ev)))?; }
             Ok(())
         }
         pub trait HttpMessageOracle {
-            const TAG: &'static str;
-            const IS_RESPONSE: bool;
-            fn parse_strict(buf: &[u8]) -> ParseVerdict<MsgSnapshot>;
-            fn parse_httparse(buf: &[u8]) -> ParseVerdict<MsgSnapshot>;
-            fn parse_span(buf: &[u8]) -> Result<MsgSnapshot, SpanError>;
-            fn parse_ntex(buf: &[u8]) -> ParseVerdict<MsgSnapshot>;
-            fn parse_secure_info(buf: &[u8]) -> Option<(usize, usize, usize, u16)>;
-            fn verify_resume(buf: &[u8], seed: usize) -> Result<(), String>;
+            const TAG: &'static str; const IS_RESPONSE: bool;
+            fn parse_strict(buf: &[u8]) -> ParseVerdict<MsgSnapshot>; fn parse_httparse(buf: &[u8]) -> ParseVerdict<MsgSnapshot>;
+            fn parse_span(buf: &[u8]) -> Result<MsgSnapshot, SpanError>; fn parse_ntex(buf: &[u8]) -> ParseVerdict<MsgSnapshot>;
+            fn parse_secure_info(buf: &[u8]) -> Option<(usize, usize, usize, u16)>; fn verify_resume(buf: &[u8], seed: usize) -> Result<(), String>;
             fn secure_monotonic_ok(buf: &[u8], sr: &Result<MsgSnapshot, SpanError>) -> bool { Self::parse_secure_info(buf).is_none_or(|(c, hc, _, code)| matches!(sr, Ok(s) if s.consumed == c && s.headers.len() == hc && (!Self::IS_RESPONSE || s.code == code))) }
             fn matches_ntex(m: &MsgSnapshot, n: &MsgSnapshot) -> Result<(), String> {
                 ceq("ntex core", &(m.consumed, m.version, m.code), &(n.consumed, n.version, n.code))?;
-                if Self::IS_RESPONSE { if m.b.iter().all(|&b| b < 0x80) { cbytes("ntex reason", m.b.iter().position(|&b| b != b' ').map_or(&[][..], |i| &m.b[i..]), &n.b)?; } }
-                else { cbytes("ntex method", &m.a, &n.a)?; cbytes("ntex path", &m.b, &n.b)?; }
+                if Self::IS_RESPONSE { if m.b.iter().all(|&b| b < 0x80) { cbytes("ntex reason", m.b.iter().position(|&b| b != b' ').map_or(&[][..], |i| &m.b[i..]), &n.b)?; } } else { cbytes("ntex method", &m.a, &n.a)?; cbytes("ntex path", &m.b, &n.b)?; }
                 ceq("ntex hdr count", &m.headers.len(), &n.headers.len())?;
                 m.headers.iter().zip(&n.headers).try_for_each(|((mn, mv), (nn, nv))| cbytes("ntex hdr name", mn, nn).and_then(|_| cbytes("ntex hdr val", trim_ows(mv), trim_ows(nv))))
             }
@@ -372,94 +305,57 @@ pub mod diff_oracle {
             fn verify_lazy(_buf: &[u8], _snap: &MsgSnapshot) -> Result<(), String> { Ok(()) }
             fn lazy_consumed(_buf: &[u8]) -> Option<usize> { None }
         }
-    }
-
-    macro_rules! hp_call {
-        ($k:ident, $ty:ident, $b:expr, |$m:ident| $e:expr) => {{
-            let mut h = [$k::EMPTY_HEADER; ORACLE_MAX_HEADERS];
-            let mut $m = $k::$ty::new(&mut h);
-            match $m.parse($b) {
-                Ok($k::Status::Complete(c)) => {
-                    let (code, a, bb) = $e;
-                    ParseVerdict::Complete(MsgSnapshot::new(c, $m.version.unwrap_or(0), code, a, bb, $m.headers.iter().map(|x| (x.name.as_bytes().to_vec(), x.value.to_vec())).collect()))
+        macro_rules! hp_call { ($k:ident, $ty:ident, $b:expr, |$m:ident| $e:expr) => {{ let mut h = [$k::EMPTY_HEADER; ORACLE_MAX_HEADERS]; let mut $m = $k::$ty::new(&mut h); match $m.parse($b) { Ok($k::Status::Complete(c)) => { let (code, a, bb) = $e; ParseVerdict::Complete(MsgSnapshot::new(c, $m.version.unwrap_or(0), code, a, bb, $m.headers.iter().map(|x| (x.name.as_bytes().to_vec(), x.value.to_vec())).collect())) } Ok($k::Status::Partial) => ParseVerdict::Partial, Err(e) => ParseVerdict::Error(format!("{e:?}")) } }}; }
+        macro_rules! impl_oracle {
+            ($name:ident, $tag:literal, $is_resp:literal, $ty:ident, $st:ty, $off:literal, $sp:path, $sr:path, $secp:path, $secr:path, $secd:path, $sst:ident, $so:ident,
+             |$m:ident| $hp_e:expr, |$b1:ident, $o1:ident, $c1:ident| $sp_e:expr, |$b2:ident, $r2:ident, $c2:ident, $h2:ident| $nx_e:expr, |$s3:ident| $code_e:expr; $($extra:tt)*) => {
+                impl HttpMessageOracle for $name {
+                    const TAG: &'static str = $tag; const IS_RESPONSE: bool = $is_resp;
+                    fn parse_strict(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(marbhttp_header, $ty, b, |$m| $hp_e) }
+                    fn parse_httparse(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(httparse, $ty, b, |$m| $hp_e) }
+                    fn parse_span($b1: &[u8]) -> Result<MsgSnapshot, SpanError> { let mut $o1 = <$st>::default(); let $c1 = $sp($b1, &mut $o1)?; Ok($sp_e) }
+                    fn parse_ntex($b2: &[u8]) -> ParseVerdict<MsgSnapshot> { let mut $r2 = ntex_httparse::$ty::default(); match ntex_hdrs($b2, $r2.parse($b2)) { Ok(($c2, $h2)) => ParseVerdict::Complete($nx_e), Err(v) => v } }
+                    fn parse_secure_info(b: &[u8]) -> Option<(usize, usize, usize, u16)> { let mut o = <$st>::default(); if let Ok($sst::Complete($s3)) = $secd(b, &mut o) { Some(($s3.consumed, $s3.header_count, o.count, $code_e)) } else { None } }
+                    fn verify_resume(buf: &[u8], seed: usize) -> Result<(), String> {
+                        let (snap, mut o1, mut o2, mut c) = (|$b1: &[u8], $o1: &$st, $c1: usize| $sp_e, <$st>::default(), <$st>::default(), ParseCursor::default());
+                        let (one, res) = ($sp(buf, &mut o1), drive_res(buf.len(), seed, Err(SpanError::Incomplete), |k| $sr(&buf[..k], &mut o2, &mut c), |r| *r == Err(SpanError::Incomplete)));
+                        match (one, res) { (Ok(n1), Ok(n2)) => ceq("resume snap", &snap(buf, &o1, n1), &snap(buf, &o2, n2))?, (Err(e1), Err(e2)) if e1 == e2 => {} (a, b) => return Err(format!("resume: {a:?} vs {b:?}")) }
+                        let (cfg, mut s1, mut s2, mut sc) = (SecureConfig::default(), <$st>::default(), <$st>::default(), ParseCursor::default());
+                        let (one_s, res_s) = ($secp(buf, &mut s1, &cfg), drive_res(buf.len(), seed.wrapping_add($off), Ok($sst::Partial), |k| $secr(&buf[..k], &mut s2, &mut sc, &cfg), |r| matches!(r, Ok($sst::Partial))));
+                        ceq("secure resume", &one_s, &res_s)?;
+                        if let Ok($sst::Complete($so { consumed, .. })) = one_s { ceq("sec resume spans", &snap(buf, &s1, consumed), &snap(buf, &s2, consumed))?; }
+                        if let Some(nl) = one.ok().and_then(|n| buf[..n].iter().position(|&b| b == b'\n')) { verify_hdrs_resume(&buf[nl + 1..], &o1.headers_iter(buf).collect::<Vec<_>>(), seed)?; }
+                        Ok(())
+                    }
+                    $($extra)*
                 }
-                Ok($k::Status::Partial) => ParseVerdict::Partial,
-                Err(e) => ParseVerdict::Error(format!("{e:?}")),
-            }
-        }};
-    }
-    macro_rules! impl_oracle {
-        ($name:ident, $tag:literal, $is_resp:literal, $ty:ident, $st:ty, $off:literal, $sp:path, $sr:path, $secp:path, $secr:path, $secd:path, $sst:ident, $so:ident,
-         |$m:ident| $hp_e:expr, |$b1:ident, $o1:ident, $c1:ident| $sp_e:expr, |$b2:ident, $r2:ident, $c2:ident, $h2:ident| $nx_e:expr, |$s3:ident| $code_e:expr; $($extra:tt)*) => {
-            impl HttpMessageOracle for $name {
-                const TAG: &'static str = $tag;
-                const IS_RESPONSE: bool = $is_resp;
-                fn parse_strict(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(marbhttp_header, $ty, b, |$m| $hp_e) }
-                fn parse_httparse(b: &[u8]) -> ParseVerdict<MsgSnapshot> { hp_call!(httparse, $ty, b, |$m| $hp_e) }
-                fn parse_span($b1: &[u8]) -> Result<MsgSnapshot, SpanError> { let mut $o1 = <$st>::default(); let $c1 = $sp($b1, &mut $o1)?; Ok($sp_e) }
-                fn parse_ntex($b2: &[u8]) -> ParseVerdict<MsgSnapshot> { let mut $r2 = ntex_httparse::$ty::default(); match ntex_hdrs($b2, $r2.parse($b2)) { Ok(($c2, $h2)) => ParseVerdict::Complete($nx_e), Err(v) => v } }
-                fn parse_secure_info(b: &[u8]) -> Option<(usize, usize, usize, u16)> { let mut o = <$st>::default(); if let Ok($sst::Complete($s3)) = $secd(b, &mut o) { Some(($s3.consumed, $s3.header_count, o.count, $code_e)) } else { None } }
-                fn verify_resume(buf: &[u8], seed: usize) -> Result<(), String> {
-                    let snap = |$b1: &[u8], $o1: &$st, $c1: usize| $sp_e;
-                    let (mut o1, mut o2, mut c) = (<$st>::default(), <$st>::default(), ParseCursor::default());
-                    let (one, res) = ($sp(buf, &mut o1), drive_res(buf.len(), seed, Err(SpanError::Incomplete), |k| $sr(&buf[..k], &mut o2, &mut c), |r| *r == Err(SpanError::Incomplete)));
-                    match (one, res) { (Ok(n1), Ok(n2)) => ceq("resume snap", &snap(buf, &o1, n1), &snap(buf, &o2, n2))?, (Err(e1), Err(e2)) if e1 == e2 => {} (a, b) => return Err(format!("resume: {a:?} vs {b:?}")) }
-                    let (cfg, mut s1, mut s2, mut sc) = (SecureConfig::default(), <$st>::default(), <$st>::default(), ParseCursor::default());
-                    let (one_s, res_s) = ($secp(buf, &mut s1, &cfg), drive_res(buf.len(), seed.wrapping_add($off), Ok($sst::Partial), |k| $secr(&buf[..k], &mut s2, &mut sc, &cfg), |r| matches!(r, Ok($sst::Partial))));
-                    ceq("secure resume", &one_s, &res_s)?;
-                    if let Ok($sst::Complete($so { consumed, .. })) = one_s { ceq("sec resume spans", &snap(buf, &s1, consumed), &snap(buf, &s2, consumed))?; }
-                    if let Some(nl) = one.ok().and_then(|n| buf[..n].iter().position(|&b| b == b'\n')) { verify_hdrs_resume(&buf[nl + 1..], &o1.headers_iter(buf).collect::<Vec<_>>(), seed)?; }
-                    Ok(())
-                }
-                $($extra)*
-            }
-        };
-    }
-
-    impl_oracle! {
-        RequestOracle, "REQ", false, Request, SpanReq, 7, span::parse_request, span::parse_request_resume, span::parse_request_secure, span::parse_request_secure_resume, span::parse_request_secure_default, SecureStatus, SecureOutcome,
-        |m| (0, m.method.unwrap_or("").as_bytes(), m.path.unwrap_or("").as_bytes()),
-        |b, o, c| MsgSnapshot::new(c, o.version, 0, o.method_slice(b), o.path_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
-        |b, r, c, h| MsgSnapshot::new(c, r.version, 0, &b[r.method.start..r.method.end], &b[r.path.start..r.path.end], h), |_s| 0;
-        fn verify_lazy(b: &[u8], s: &MsgSnapshot) -> Result<(), String> {
-            let (h, ln) = lazy::parse_head(b).map_err(|e| format!("lazy: {e:?}"))?;
-            ceq("lazy core", &(ln, h.version), &(s.consumed, s.version))?; cbytes("lazy method", h.method.as_slice(b), &s.a)?; cbytes("lazy path", h.path.as_slice(b), &s.b)?;
-            for (nm, _) in &s.headers {
-                let exp = s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(nm)).map(|(_, v)| &v[..]);
-                let fl: Vec<u8> = nm.iter().map(|&x| if x.is_ascii_alphabetic() { x ^ 0x20 } else { x }).collect();
-                for q in [&nm[..], &fl[..]] {
-                    ceq("lazy get", &lazy::get_header(b, &h, q).map(|x| x.as_slice(b)), &exp)?;
-                    ceq("lazy chk", &lazy::get_header_checked(b, &h, q).map_err(|e| format!("chk {e:?}"))?.map(|x| x.as_slice(b)), &exp)?;
-                }
-            }
-            let abs = b"X-Marb-Diff-Oracle-Absent-Header";
-            ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None))), "lazy absent");
-            Ok(())
+            };
         }
-        fn lazy_consumed(b: &[u8]) -> Option<usize> { lazy::parse_head(b).ok().map(|(_, n)| n) }
-    }
-    impl_oracle! {
-        ResponseOracle, "RESP", true, Response, SpanResp, 11, span::parse_response, span::parse_response_resume, span::parse_response_secure, span::parse_response_secure_resume, span::parse_response_secure_default, SecureResponseStatus, SecureResponseOutcome,
-        |m| (m.code.unwrap_or(0), &b""[..], m.reason.unwrap_or("").as_bytes()),
-        |b, o, c| MsgSnapshot::new(c, o.version, o.code, &[], o.reason_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
-        |b, r, c, h| MsgSnapshot::new(c, r.version, r.code, &[], &b[r.reason.start..r.reason.end], h), |s| s.code;
-    }
-
-    macro_rules! step_c {
-        ($d:expr, $b:expr, $c:expr, $e:ident) => {
-            run_step_c($d, $b, $c, $e::Incomplete, $e::OverheadTooLarge, |d, s| d.step(s), |d| d.finish_eof())
-        };
-    }
-    macro_rules! eager_ip {
-        ($b:expr, $cfg:expr, $ef:ident, $ipf:ident) => {{
-            let (mut body, mut ib) = (Vec::new(), $b.to_vec());
-            let eager = $ef($b, &$cfg, |s| body.extend_from_slice(s)).map(|d| ChunkedOutcome { body, trailers: d.trailers.to_vec(), consumed: d.consumed });
-            let ip = $ipf(&mut ib, &$cfg).map(|d| ChunkedOutcome { body: d.body(&ib).to_vec(), trailers: d.trailers(&ib).to_vec(), consumed: d.consumed });
-            (eager, ip)
-        }};
-    }
-
-    items! {
+        impl_oracle! {
+            RequestOracle, "REQ", false, Request, SpanReq, 7, span::parse_request, span::parse_request_resume, span::parse_request_secure, span::parse_request_secure_resume, span::parse_request_secure_default, SecureStatus, SecureOutcome,
+            |m| (0, m.method.unwrap_or("").as_bytes(), m.path.unwrap_or("").as_bytes()),
+            |b, o, c| MsgSnapshot::new(c, o.version, 0, o.method_slice(b), o.path_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
+            |b, r, c, h| MsgSnapshot::new(c, r.version, 0, &b[r.method.start..r.method.end], &b[r.path.start..r.path.end], h), |_s| 0;
+            fn verify_lazy(b: &[u8], s: &MsgSnapshot) -> Result<(), String> {
+                let (h, ln) = lazy::parse_head(b).map_err(|e| format!("lazy: {e:?}"))?;
+                ceq("lazy core", &(ln, h.version), &(s.consumed, s.version))?; cbytes("lazy method", h.method.as_slice(b), &s.a)?; cbytes("lazy path", h.path.as_slice(b), &s.b)?;
+                for (nm, _) in &s.headers {
+                    let (exp, fl): (_, Vec<u8>) = (s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(nm)).map(|(_, v)| &v[..]), nm.iter().map(|&x| if x.is_ascii_alphabetic() { x ^ 0x20 } else { x }).collect());
+                    for q in [&nm[..], &fl[..]] { ceq("lazy get", &lazy::get_header(b, &h, q).map(|x| x.as_slice(b)), &exp)?; ceq("lazy chk", &lazy::get_header_checked(b, &h, q).map_err(|e| format!("chk {e:?}"))?.map(|x| x.as_slice(b)), &exp)?; }
+                }
+                let abs = b"X-Marb-Diff-Oracle-Absent-Header";
+                ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None))), "lazy absent"); Ok(())
+            }
+            fn lazy_consumed(b: &[u8]) -> Option<usize> { lazy::parse_head(b).ok().map(|(_, n)| n) }
+        }
+        impl_oracle! {
+            ResponseOracle, "RESP", true, Response, SpanResp, 11, span::parse_response, span::parse_response_resume, span::parse_response_secure, span::parse_response_secure_resume, span::parse_response_secure_default, SecureResponseStatus, SecureResponseOutcome,
+            |m| (m.code.unwrap_or(0), &b""[..], m.reason.unwrap_or("").as_bytes()),
+            |b, o, c| MsgSnapshot::new(c, o.version, o.code, &[], o.reason_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
+            |b, r, c, h| MsgSnapshot::new(c, r.version, r.code, &[], &b[r.reason.start..r.reason.end], h), |s| s.code;
+        }
+        macro_rules! step_c { ($d:expr, $b:expr, $c:expr, $e:ident) => { run_step_c($d, $b, $c, $e::Incomplete, $e::OverheadTooLarge, |d, s| d.step(s), |d| d.finish_eof()) }; }
+        macro_rules! eager_ip { ($b:expr, $cfg:expr, $ef:ident, $ipf:ident) => {{ let (mut body, mut ib) = (Vec::new(), $b.to_vec()); ($ef($b, &$cfg, |s| body.extend_from_slice(s)).map(|d| ChunkedOutcome { body, trailers: d.trailers.to_vec(), consumed: d.consumed }), $ipf(&mut ib, &$cfg).map(|d| ChunkedOutcome { body: d.body(&ib).to_vec(), trailers: d.trailers(&ib).to_vec(), consumed: d.consumed })) }}; }
         pub fn check_strict_and_ntex<M: HttpMessageOracle>(buf: &[u8], ctx: &str, lim: usize, mism: &mut usize, ntex_mism: &mut usize) {
             let (a, b) = (M::parse_strict(buf), M::parse_httparse(buf));
             if a != b { record_capped(mism, lim, || format!("{}-{ctx} marb={a:?} up={b:?}", M::TAG)); }
@@ -477,8 +373,7 @@ pub mod diff_oracle {
                     let (mut sz, mut dig) = (0u64, 0usize);
                     while let Some(v) = buf.get(pos).and_then(|&b| (b as char).to_digit(16)) { (dig, pos) = (dig + 1, pos + 1); sz = sz.checked_mul(16).and_then(|s| s.checked_add(u64::from(v))).ok_or(Invalid)?; }
                     chk!(dig > 0, Invalid);
-                    let e = find_eol(pos, cfg.max_extension)?;
-                    let ext = &buf[pos..e];
+                    let e = find_eol(pos, cfg.max_extension)?; let ext = &buf[pos..e];
                     chk!(ext.is_empty() || matches!(ext.iter().position(|&b| b != b' ' && b != b'\t'), Some(j) if ext[j] == b';' && !ext[j..].iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F)), Invalid);
                     pos = eol(e)?;
                     if sz == 0 {
@@ -486,13 +381,11 @@ pub mod diff_oracle {
                         loop {
                             match buf.get(pos) { None => return Err(Incomplete), Some(b'\r' | b'\n') => return Ok(ChunkedOutcome { body, trailers: buf[ts..pos].to_vec(), consumed: eol(pos)? }), Some(_) => {} }
                             let le = find_eol(pos, cfg.max_trailer_line)?; tc += 1;
-                            chk!(tc <= cfg.max_trailers && matches!(buf[pos..le].iter().position(|&b| b == b':'), Some(c) if c > 0), Invalid);
-                            pos = eol(le)?;
+                            chk!(tc <= cfg.max_trailers && matches!(buf[pos..le].iter().position(|&b| b == b':'), Some(c) if c > 0), Invalid); pos = eol(le)?;
                         }
                     }
                     tot = tot.checked_add(sz).filter(|&t| t <= cfg.max_body).ok_or(Invalid)?;
-                    let n = usize::try_from(sz).map_err(|_| Invalid)?;
-                    chk!(buf.len() - pos >= n, Incomplete);
+                    let n = usize::try_from(sz).map_err(|_| Invalid)?; chk!(buf.len() - pos >= n, Incomplete);
                     body.extend_from_slice(&buf[pos..pos + n]); pos = eol(pos + n)?;
                 }
             })().map_or_else(|v| v, Complete)
@@ -525,23 +418,12 @@ pub mod diff_oracle {
                 if let Ok(httparse::Status::Complete((c, s))) = httparse::parse_chunk_size(buf) { ceq("cs hp", &(ms, mc), &(s, c))?; }
                 if let Ok(ntex_httparse::Status::Complete((c, s))) = ntex_httparse::parse_chunk_size(buf) { ceq("cs nx", &(ms, mc), &(s, c))?; }
             }
-            let (eager, ip) = eager_ip!(buf, cfg, decode_chunked_with_trailers, decode_chunked_in_place);
-            let u = BodyDecoder::new(Framing::Chunked, cfg).and_then(|d| step_c!(d, buf, full, BodyError));
-            let ips = run_ip(InPlaceChunkedDecoder::new(cfg), buf, 5, BodyError::Incomplete, |d, w| d.step(w), |d| d.finish_eof());
+            let ((eager, ip), u, ips) = (eager_ip!(buf, cfg, decode_chunked_with_trailers, decode_chunked_in_place), BodyDecoder::new(Framing::Chunked, cfg).and_then(|d| step_c!(d, buf, full, BodyError)), run_ip(InPlaceChunkedDecoder::new(cfg), buf, 5, BodyError::Incomplete, |d, w| d.step(w), |d| d.finish_eof()));
             [("pull", step_c!(ChunkedDecoder::new(cfg), buf, full, BodyError)), ("trickle", step_c!(ChunkedDecoder::new(cfg), buf, 7, BodyError)), ("unified", u), ("in_place", ip), ("ip_stream", ips)].iter().try_for_each(|(l, o)| ceq(l, &eager, o))?;
             let rv = reference_decode_chunked(buf, &cfg);
-            match (&eager, &rv) {
-                (Ok(m), ReferenceChunkedVerdict::Complete(r)) => ceq("chunked vs ref", m, r)?,
-                (Err(BodyError::Incomplete), ReferenceChunkedVerdict::Incomplete) => {}
-                (Err(e), ReferenceChunkedVerdict::Invalid) if *e != BodyError::Incomplete => {}
-                (Ok(_), _) => return Err(format!("marb accepted ref-rejected: {eager:?} vs {rv:?}")),
-                (Err(_), ReferenceChunkedVerdict::Complete(_)) if !buf.contains(&b';') => return Err(format!("marb rejected ref-valid: {eager:?} vs {rv:?}")),
-                _ => {}
-            }
+            match (&eager, &rv) { (Ok(m), ReferenceChunkedVerdict::Complete(r)) => ceq("chunked vs ref", m, r)?, (Err(BodyError::Incomplete), ReferenceChunkedVerdict::Incomplete) => {} (Err(e), ReferenceChunkedVerdict::Invalid) if *e != BodyError::Incomplete => {} (Ok(_), _) => return Err(format!("marb accepted ref-rejected: {eager:?} vs {rv:?}")), (Err(_), ReferenceChunkedVerdict::Complete(_)) if !buf.contains(&b';') => return Err(format!("marb rejected ref-valid: {eager:?} vs {rv:?}")), _ => {} }
             let scfg = SecureBodyConfig::default();
-            let (se, sip) = eager_ip!(buf, scfg, decode_secure_chunked_with_trailers, decode_secure_chunked_in_place);
-            let sips = run_ip(SecureInPlaceChunkedDecoder::new(scfg), buf, full, SecureBodyError::Incomplete, |d, w| d.step(w), |_| Ok(()));
-            let su = SecureBodyDecoder::new(SecureFraming::Chunked, scfg).and_then(|d| step_c!(d, buf, full, SecureBodyError));
+            let ((se, sip), sips, su) = (eager_ip!(buf, scfg, decode_secure_chunked_with_trailers, decode_secure_chunked_in_place), run_ip(SecureInPlaceChunkedDecoder::new(scfg), buf, full, SecureBodyError::Incomplete, |d, w| d.step(w), |_| Ok(())), SecureBodyDecoder::new(SecureFraming::Chunked, scfg).and_then(|d| step_c!(d, buf, full, SecureBodyError)));
             [("sec_pull", step_c!(SecureChunkedDecoder::new(scfg), buf, full, SecureBodyError)), ("sec_uni", su), ("sec_ip", sip), ("sec_ip_s", sips)].iter().try_for_each(|(l, o)| ceq(l, &se, o))?;
             if let Ok(ok) = se { ensure!(matches!(&eager, Ok(n) if *n == ok), "sec > norm"); }
             Ok(())
