@@ -136,13 +136,13 @@ impl<T> Status<T> {
 /// Parser configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParserConfig {
-    allow_spaces_after_header_name_in_responses: bool,
-    allow_obsolete_multiline_headers_in_responses: bool,
-    allow_multiple_spaces_in_request_line_delimiters: bool,
-    allow_multiple_spaces_in_response_status_delimiters: bool,
-    allow_space_before_first_header_name: bool,
-    ignore_invalid_headers_in_responses: bool,
-    ignore_invalid_headers_in_requests: bool,
+    pub(crate) allow_spaces_after_header_name_in_responses: bool,
+    pub(crate) allow_obsolete_multiline_headers_in_responses: bool,
+    pub(crate) allow_multiple_spaces_in_request_line_delimiters: bool,
+    pub(crate) allow_multiple_spaces_in_response_status_delimiters: bool,
+    pub(crate) allow_space_before_first_header_name: bool,
+    pub(crate) ignore_invalid_headers_in_responses: bool,
+    pub(crate) ignore_invalid_headers_in_requests: bool,
 }
 impl ParserConfig {
     /// Sets whether spaces and tabs should be allowed after header names in responses.
@@ -404,11 +404,70 @@ const fn make_hex_lut() -> [u8; 256] {
 }
 static HEX_LUT: [u8; 256] = make_hex_lut();
 
+/// Error returned by [`validate_chunk_ext`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkExtError { Incomplete, MalformedSize, MalformedExt }
+
+/// Shared RFC 9112 §7.1.1 chunk-extension validator starting at `s[i]` immediately after hex digits.
+/// Returns the byte offset of the terminating `\r` or `\n` (caller enforces CRLF policy).
+#[doc(hidden)]
+#[inline(never)]
+pub fn validate_chunk_ext(s: &[u8], mut i: usize, max_extension: Option<usize>) -> result::Result<usize, ChunkExtError> {
+    let total = s.len();
+    if i >= total { return Err(ChunkExtError::Incomplete); }
+    if s[i] == b'\r' || s[i] == b'\n' { return Ok(i); }
+    if s[i] == b' ' || s[i] == b'\t' {
+        let bws_end = max_extension.map_or(total, |m| total.min(i.saturating_add(m)));
+        while i < bws_end && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
+        if i >= total { return Err(ChunkExtError::Incomplete); }
+    }
+    if s[i] != b';' { return Err(ChunkExtError::MalformedSize); }
+    let limit = max_extension.map_or(total, |m| total.min((i + 1).saturating_add(m)));
+    let next_b = |p: usize| if p < limit { Ok(s[p]) } else if p >= total { Err(ChunkExtError::Incomplete) } else { Err(ChunkExtError::MalformedExt) };
+    let skip_bws = |p: &mut usize| -> result::Result<bool, ChunkExtError> {
+        let st = *p;
+        while *p < limit && (s[*p] == b' ' || s[*p] == b'\t') { *p += 1; }
+        if *p >= limit && *p < total && (s[*p] == b' ' || s[*p] == b'\t') { return Err(ChunkExtError::MalformedExt); }
+        Ok(*p > st)
+    };
+    let is_qbyte = |b: u8| b == b'\t' || (b >= 0x20 && b != 0x7f);
+    let mut pos = i;
+    loop {
+        pos += 1; skip_bws(&mut pos)?;
+        let nstart = pos;
+        while pos < limit && TOKEN_MAP[s[pos] as usize] { pos += 1; }
+        if pos == nstart { let _ = next_b(pos)?; return Err(ChunkExtError::MalformedExt); }
+        if pos >= limit && pos < total && TOKEN_MAP[s[pos] as usize] { return Err(ChunkExtError::MalformedExt); }
+        let mut had_bws = skip_bws(&mut pos)?;
+        let b = if pos < total && (s[pos] == b'\r' || s[pos] == b'\n') { s[pos] } else { next_b(pos)? };
+        if b == b'=' {
+            pos += 1; skip_bws(&mut pos)?;
+            let vb = next_b(pos)?;
+            if vb == b'"' {
+                pos += 1;
+                loop {
+                    let q = next_b(pos)?; pos += 1;
+                    if q == b'"' { break; }
+                    if q == b'\\' { if !is_qbyte(next_b(pos)?) { return Err(ChunkExtError::MalformedExt); } pos += 1; }
+                    else if !is_qbyte(q) { return Err(ChunkExtError::MalformedExt); }
+                }
+            } else if TOKEN_MAP[vb as usize] {
+                pos += 1; while pos < limit && TOKEN_MAP[s[pos] as usize] { pos += 1; }
+                if pos >= limit && pos < total && TOKEN_MAP[s[pos] as usize] { return Err(ChunkExtError::MalformedExt); }
+            } else { return Err(ChunkExtError::MalformedExt); }
+            had_bws = skip_bws(&mut pos)?;
+        }
+        if pos >= total { return Err(ChunkExtError::Incomplete); }
+        match s[pos] { b';' if pos < limit => continue, b'\r' | b'\n' if !had_bws => return Ok(pos), _ => return Err(ChunkExtError::MalformedExt) }
+    }
+}
+
 /// Parse a buffer of bytes as a chunk size. The size is
 /// 1-16 hex digits: an empty size line is an error, not a
-/// zero chunk. Extension bytes after ';' are TAB and
-/// printable bytes only; control bytes (including a bare
-/// LF and NUL) are an error.
+/// zero chunk. Chunk extensions follow RFC 9112 §7.1.1
+/// (`*( BWS ";" BWS token [ BWS "=" BWS (token / quoted-string) ] )`),
+/// and trailing whitespace before CRLF is rejected.
 pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
     let len = buf.len();
     let mut pos = 0usize;
@@ -446,41 +505,14 @@ pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, Inva
         return Ok(Status::Complete((pos + 2, size)));
     }
 
-    // Optional whitespace before `;` or `\r\n`.
-    while pos < len && (buf[pos] == b' ' || buf[pos] == b'\t') {
-        pos += 1;
-    }
-    if pos >= len {
-        return Ok(Status::Partial);
-    }
-
-    // Optional chunk extension `;...`.
-    if buf[pos] == b';' {
-        pos += 1;
-        while pos < len {
-            let b = buf[pos];
-            if b == b'\r' {
-                break;
-            }
-            if (b != b'\t' && b < 0x20) || b == 0x7f {
-                return Err(InvalidChunkSize);
-            }
-            pos += 1;
-        }
-        if pos >= len {
-            return Ok(Status::Partial);
-        }
-    }
-
-    if buf[pos] != b'\r' {
-        return Err(InvalidChunkSize);
-    }
-    if pos + 1 >= len {
-        return Ok(Status::Partial);
-    }
-    if buf[pos + 1] != b'\n' {
-        return Err(InvalidChunkSize);
-    }
+    pos = match validate_chunk_ext(buf, pos, None) {
+        Ok(p) => p,
+        Err(ChunkExtError::Incomplete) => return Ok(Status::Partial),
+        Err(ChunkExtError::MalformedSize | ChunkExtError::MalformedExt) => return Err(InvalidChunkSize),
+    };
+    if buf[pos] != b'\r' { return Err(InvalidChunkSize); }
+    if pos + 1 >= len { return Ok(Status::Partial); }
+    if buf[pos + 1] != b'\n' { return Err(InvalidChunkSize); }
     Ok(Status::Complete((pos + 2, size)))
 }
 #[doc(hidden)]
@@ -892,13 +924,16 @@ mod tests {
     fn test_chunk_size_and_utf8_paths() {
         for &(inp, exp) in &[
             (&b"0\r\n"[..], Status::Complete((3, 0))), (b"12\r\nchunk", Status::Complete((4, 18))),
-            (b"3086d\r\n", Status::Complete((7, 198765))), (b"3735AB1;foo bar*\r\n", Status::Complete((18, 57891505))),
-            (b"3735ab1 ; baz \r\n", Status::Complete((16, 57891505))), (b"77a65\r", Status::Partial),
-            (b"ab", Status::Partial), (b"ffffffffffffffff\r\n", Status::Complete((18, u64::MAX))),
+            (b"3086d\r\n", Status::Complete((7, 198765))), (b"3735AB1;foo=\"bar*\"\r\n", Status::Complete((20, 57891505))),
+            (b"3735ab1 ; baz\r\n", Status::Complete((15, 57891505))), (b"5;a=1;b=\"x\\\"y\\\\z\"\r\n", Status::Complete((19, 5))),
+            (b"77a65\r", Status::Partial), (b"ab", Status::Partial), (b"5;a=\"esc\\", Status::Partial),
+            (b"5;a=\"unclosed", Status::Partial), (b"5 ;", Status::Partial), (b"ffffffffffffffff\r\n", Status::Complete((18, u64::MAX))),
         ] { assert_eq!(parse_chunk_size(inp), Ok(exp)); }
         for &inp in &[
             &b"567f8a\rfoo"[..], b"567xf8a\r\n", b"1ffffffffffffffff\r\n", b"Affffffffffffffff\r\n",
             b"fffffffffffffffff\r\n", b"\r\n", b";x\r\n", b"5;x\ny\r\n", b"5;\0\r\n", b"5;x\x7f\r\n",
+            b"5;====\"unterminated\r\n", b"5;\r\n", b"5;=val\r\n", b"5;foo bar*\r\n", b"5   \r\n",
+            b"5;a=1 \r\n", b"5;a=\"bad\r\n\"\r\n", b"5;a=\"\\\r\"\r\n", b"3735AB1;foo bar*\r\n", b"3735ab1 ; baz \r\n",
         ] { assert_eq!(parse_chunk_size(inp), Err(crate::InvalidChunkSize)); }
 
         let utf8_cases: &[(&[u8], bool)] = &[

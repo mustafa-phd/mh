@@ -69,6 +69,12 @@ pub struct SecureConfig {
     pub max_target: usize,
     /// Accept extra unencoded printable browser target chars (`"<>\\^`{|}[]`) in path/query (default false).
     pub allow_browser_target: bool,
+    /// Accept spaces/tabs between header name and `:` in responses (default false, opt-in).
+    pub allow_spaces_after_response_header_name: bool,
+    /// Accept multiple SP delimiters in response status lines (default false, opt-in).
+    pub allow_multiple_spaces_in_response_status: bool,
+    /// Accept non-dangerous control bytes (excluding NUL, CR, LF) in response header values (default false, opt-in).
+    pub allow_relaxed_response_header_values: bool,
 }
 macro_rules! config_setters {
     ($($fn_name:ident($field:ident: $ty:ty) => $doc:literal),* $(,)?) => {
@@ -84,8 +90,12 @@ impl SecureConfig {
             strict_no_underscores: true, allow_te_list: false, strict_crlf: true,
             max_leading_empty_lines: 1, max_content_length: i64::MAX as u64,
             allow_any_method: false, max_target: 65_536, allow_browser_target: false,
+            allow_spaces_after_response_header_name: false, allow_multiple_spaces_in_response_status: false,
+            allow_relaxed_response_header_values: false,
         }
     }
+    /// Returns `true` if any opt-in response syntax leniency flag is enabled.
+    #[inline(always)] pub const fn has_response_leniency(&self) -> bool { self.allow_spaces_after_response_header_name || self.allow_multiple_spaces_in_response_status || self.allow_relaxed_response_header_values }
     config_setters!(
         with_max_head(max_head: usize) => "Sets `max_head` (maximum consumed header length in bytes).",
         with_max_headers(max_headers: usize) => "Sets `max_headers` (maximum header count).",
@@ -99,6 +109,9 @@ impl SecureConfig {
         with_allow_any_method(allow_any_method: bool) => "Sets `allow_any_method` (accept any token method instead of the nine known methods).",
         with_max_target(max_target: usize) => "Sets `max_target` (maximum request-target length in bytes).",
         with_allow_browser_target(allow_browser_target: bool) => "Sets `allow_browser_target` (accept extra unencoded printable characters in path and query).",
+        with_allow_spaces_after_response_header_name(allow_spaces_after_response_header_name: bool) => "Sets `allow_spaces_after_response_header_name` (opt-in response compatibility).",
+        with_allow_multiple_spaces_in_response_status(allow_multiple_spaces_in_response_status: bool) => "Sets `allow_multiple_spaces_in_response_status` (opt-in response compatibility).",
+        with_allow_relaxed_response_header_values(allow_relaxed_response_header_values: bool) => "Sets `allow_relaxed_response_header_values` (opt-in response compatibility).",
     );
 }
 impl Default for SecureConfig {
@@ -173,18 +186,56 @@ impl core::error::Error for SecureError {
     }
 }
 
+/// Compact 1-byte bitfield of `Connection` header tokens observed during single-pass validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionSignals(u8);
+impl ConnectionSignals {
+    const KEEP_ALIVE: u8 = 1 << 0;
+    const CLOSE: u8 = 1 << 1;
+    const UPGRADE: u8 = 1 << 2;
+    /// Returns `true` if `Connection` included the `keep-alive` token.
+    #[inline(always)] pub const fn has_keep_alive(self) -> bool { (self.0 & Self::KEEP_ALIVE) != 0 }
+    /// Returns `true` if `Connection` included the `close` token.
+    #[inline(always)] pub const fn has_close(self) -> bool { (self.0 & Self::CLOSE) != 0 }
+    /// Returns `true` if `Connection` included the `upgrade` token.
+    #[inline(always)] pub const fn has_upgrade(self) -> bool { (self.0 & Self::UPGRADE) != 0 }
+    #[inline(always)] const fn persists(self, version: u8) -> bool { !self.has_close() && (version >= 1 || self.has_keep_alive()) }
+}
+
 /// Framing metadata returned by secure head validators (`upgrade` and `h2c_upgrade` are signals only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SecureMetadata { pub content_length: Option<u64>, pub is_chunked: bool, pub host: Option<Span>, pub upgrade: Option<Span>, pub h2c_upgrade: bool }
+pub struct SecureMetadata { pub content_length: Option<u64>, pub is_chunked: bool, pub host: Option<Span>, pub upgrade: Option<Span>, pub h2c_upgrade: bool, pub connection: ConnectionSignals }
+impl SecureMetadata {
+    /// RFC 9112 §9.3 request connection persistence (`close` overrides `keep-alive`).
+    #[inline(always)] pub const fn should_keep_alive_request(&self, version: u8) -> bool { self.connection.persists(version) }
+    /// RFC 9112 §9.3 response connection persistence (`false` for close-delimited responses).
+    #[inline(always)] pub const fn should_keep_alive_response(&self, version: u8, status: Option<u16>) -> bool { self.connection.persists(version) && (self.content_length.is_some() || self.is_chunked || matches!(status, Some(s) if s < 200 || s == 204 || s == 304)) }
+    /// Returns `true` when both `Upgrade` and `Connection: upgrade` appeared.
+    #[inline(always)] pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
+}
 /// `Complete` payload of `parse_request_secure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SecureOutcome { pub consumed: usize, pub method: Span, pub path: Span, pub version: u8, pub header_count: usize, pub content_length: Option<u64>, pub is_chunked: bool, pub host: Option<Span>, pub upgrade: Option<Span>, pub h2c_upgrade: bool }
+pub struct SecureOutcome { pub consumed: usize, pub method: Span, pub path: Span, pub version: u8, pub header_count: usize, pub content_length: Option<u64>, pub is_chunked: bool, pub host: Option<Span>, pub upgrade: Option<Span>, pub h2c_upgrade: bool, pub connection: ConnectionSignals }
+impl SecureOutcome {
+    /// RFC 9112 §9.3 request connection persistence (`close` overrides `keep-alive`).
+    #[inline(always)] pub const fn should_keep_alive(&self) -> bool { self.connection.persists(self.version) }
+    /// Returns `true` when both `Upgrade` and `Connection: upgrade` appeared.
+    #[inline(always)] pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
+}
 /// Result of `parse_request_secure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureStatus { Complete(SecureOutcome), Partial }
 /// `Complete` payload of `parse_response_secure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SecureResponseOutcome { pub consumed: usize, pub version: u8, pub code: u16, pub reason: Span, pub header_count: usize, pub content_length: Option<u64>, pub is_chunked: bool, pub upgrade: Option<Span>, pub h2c_upgrade: bool }
+pub struct SecureResponseOutcome { pub consumed: usize, pub version: u8, pub code: u16, pub reason: Span, pub header_count: usize, pub content_length: Option<u64>, pub is_chunked: bool, pub upgrade: Option<Span>, pub h2c_upgrade: bool, pub connection: ConnectionSignals }
+impl SecureResponseOutcome {
+    /// RFC 9112 §9.3 response persistence assuming no response body (e.g. `HEAD` or `2xx` `CONNECT`).
+    #[inline(always)] pub const fn should_keep_alive_without_body(&self) -> bool { self.connection.persists(self.version) }
+    /// RFC 9112 §9.3 response persistence (`false` for close-delimited responses).
+    #[inline(always)] pub const fn should_keep_alive(&self) -> bool { self.should_keep_alive_without_body() && (self.content_length.is_some() || self.is_chunked || self.code < 200 || self.code == 204 || self.code == 304) }
+    /// Returns `true` for a `101 Switching Protocols` response carrying both `Upgrade` and `Connection: upgrade`.
+    #[inline(always)] pub const fn is_protocol_upgrade(&self) -> bool { self.code == 101 && self.upgrade.is_some() && self.connection.has_upgrade() }
+}
 /// Result of `parse_response_secure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureResponseStatus { Complete(SecureResponseOutcome), Partial }
@@ -1065,6 +1116,9 @@ const FS_SEEN_H2_SETTINGS: u16 = 1 << 9;
 const FS_SEEN_UPGRADE_H2C: u16 = 1 << 10;
 const FS_SEEN_UPGRADE: u16 = 1 << 11;
 const FS_HOST_UNCHECKED: u16 = 1 << 12;
+const FS_CONN_KEEP_ALIVE: u16 = 1 << 13;
+const FS_CONN_CLOSE: u16 = 1 << 14;
+const FS_CONN_UPGRADE: u16 = 1 << 15;
 
 /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
 #[derive(Clone, Debug)]
@@ -1082,34 +1136,34 @@ pub struct FramingState {
 }
 
 #[cold] #[inline(never)]
-fn connection_lists_framing_header_slow(val: &[u8]) -> bool {
-    val.split(|&b| b == b',').any(|part| {
+fn scan_connection_header_slow(val: &[u8]) -> Result<u16, ()> {
+    let mut bits = 0u16;
+    for part in val.split(|&b| b == b',') {
         let tok = trim_ows(part);
         match tok.len() {
-            4 => tok.eq_ignore_ascii_case(b"host"),
-            14 => tok.eq_ignore_ascii_case(b"content-length"),
-            17 => tok.eq_ignore_ascii_case(b"transfer-encoding"),
-            _ => false,
+            4 if tok.eq_ignore_ascii_case(b"host") => return Err(()),
+            5 if tok.eq_ignore_ascii_case(b"close") => bits |= FS_CONN_CLOSE,
+            7 if tok.eq_ignore_ascii_case(b"upgrade") => bits |= FS_CONN_UPGRADE,
+            10 if tok.eq_ignore_ascii_case(b"keep-alive") => bits |= FS_CONN_KEEP_ALIVE,
+            14 if tok.eq_ignore_ascii_case(b"content-length") => return Err(()),
+            17 if tok.eq_ignore_ascii_case(b"transfer-encoding") => return Err(()),
+            _ => {}
         }
-    })
+    }
+    Ok(bits)
 }
 
-/// Packed word check for `"keep-alive"` (10B, exact `'-'`) and `"close"` (5B).
+/// Packed word check for `"keep-alive"` (10B, exact `'-'`) and `"close"` (5B), returning the `FS_CONN_*` bit or `0`.
 #[inline(always)]
-fn is_common_connection_value(val: &[u8]) -> bool {
+fn match_common_connection_value(val: &[u8]) -> u16 {
     if val.len() == 10 {
         let v0 = u64::from_le_bytes(val[0..8].try_into().unwrap()) | 0x2020_2000_2020_2020;
         let v1 = u16::from_le_bytes(val[8..10].try_into().unwrap()) | 0x2020;
-        v0 == CONN_KEEP_ALIVE_0 && v1 == CONN_KEEP_ALIVE_1
+        if v0 == CONN_KEEP_ALIVE_0 && v1 == CONN_KEEP_ALIVE_1 { FS_CONN_KEEP_ALIVE } else { 0 }
     } else if val.len() == 5 {
         let v0 = u32::from_le_bytes(val[0..4].try_into().unwrap()) | 0x2020_2020;
-        v0 == CONN_CLOSE_0 && (val[4] | 0x20) == b'e'
-    } else { false }
-}
-
-#[inline(always)]
-fn connection_lists_framing_header(val: &[u8]) -> bool {
-    !is_common_connection_value(val) && connection_lists_framing_header_slow(val)
+        if v0 == CONN_CLOSE_0 && (val[4] | 0x20) == b'e' { FS_CONN_CLOSE } else { 0 }
+    } else { 0 }
 }
 
 /// 16B auto-vectorized RFC 9110 tchar name validator with `TE_TOKEN_CHARS` fallback.
@@ -1193,7 +1247,11 @@ impl FramingState {
                 }
                 (self.flags & FS_RESPONSE) != 0
             }
-            NameKind::Connection => is_common_connection_value(val_bytes),
+            NameKind::Connection => {
+                let bit = match_common_connection_value(val_bytes);
+                if bit != 0 { self.flags |= bit; return true; }
+                false
+            }
             NameKind::ContentLength => self.try_fast_cl(val_bytes),
             NameKind::TransferEncoding => self.try_fast_te(val_bytes, version),
             NameKind::Upgrade | NameKind::Http2Settings => false,
@@ -1324,7 +1382,12 @@ impl FramingState {
                 if !host_valid(val_bytes) { return Err(SecureError::MalformedHost); }
                 self.host_span = value_span;
             },
-            NameKind::Connection => if connection_lists_framing_header(val_bytes) { return Err(SecureError::ConnectionListsFramingHeader); },
+            NameKind::Connection => {
+                let bit = match_common_connection_value(val_bytes);
+                if bit != 0 { self.flags |= bit; }
+                else if let Ok(bits) = scan_connection_header_slow(val_bytes) { self.flags |= bits; }
+                else { return Err(SecureError::ConnectionListsFramingHeader); }
+            }
             NameKind::Upgrade => {
                 if (self.flags & FS_SEEN_UPGRADE) == 0 { self.flags |= FS_SEEN_UPGRADE; self.upgrade_span = value_span; }
                 if (self.flags & FS_SEEN_UPGRADE_H2C) == 0 && upgrade_value_has_h2c(val_bytes) { self.flags |= FS_SEEN_UPGRADE_H2C; }
@@ -1397,6 +1460,7 @@ impl FramingState {
             host: host_opt,
             upgrade: if (f & FS_SEEN_UPGRADE) != 0 { Some(self.upgrade_span) } else { None },
             h2c_upgrade: (f & (FS_SEEN_H2_SETTINGS | FS_SEEN_UPGRADE_H2C)) == (FS_SEEN_H2_SETTINGS | FS_SEEN_UPGRADE_H2C),
+            connection: ConnectionSignals(((f >> 13) & 0x7) as u8),
         })
     }
 }
@@ -1525,7 +1589,10 @@ fn validate_headers_loop<const TRUST_SYNTAX: bool>(buf: &[u8], headers: &[Header
             (h.value, &buf[voff..voff + vlen], has_us, name_kind)
         } else {
             let (vb, s) = trim_slice(&buf[voff..voff + vlen], voff);
-            if !value_control_free_in_buf(buf, s, vb) { return Err(framing.deferred_host_or(buf, SecureError::MalformedHeaderValue)); }
+            let val_ok = if matches!(kind, SecureKind::Response { .. }) && config.allow_relaxed_response_header_values {
+                !vb.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n')
+            } else { value_control_free_in_buf(buf, s, vb) };
+            if !val_ok { return Err(framing.deferred_host_or(buf, SecureError::MalformedHeaderValue)); }
             let (has_us, name_kind) = match classify_name_core::<true>(buf, noff, nlen) {
                 Ok(pair) => pair,
                 Err(e) => return Err(framing.deferred_host_or(buf, e)),
@@ -2229,9 +2296,9 @@ mod tests {
         assert_eq!((req_with(te_cl_req, &allow_te, 1), feed_req(te_cl_req, &allow_te)), (Err(SecureError::ContentLengthAndTransferEncoding), Err(SecureError::ContentLengthAndTransferEncoding)));
         assert_eq!(resp_with(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nContent-Length: 5\r\n\r\n", &allow_te, 1, Some(200)), Err(SecureError::ContentLengthAndTransferEncoding));
 
-        for ok in [b"keep-alive".as_slice(), b"Keep-Alive", b"KEEP-ALIVE", b"kEeP-aLiVe", b"close", b"Close", b"CLOSE", b"closE"] { assert!(is_common_connection_value(ok) && !connection_lists_framing_header(ok)); }
-        for nf in [b"keep\ralive".as_slice(), b"KEEP\rALIVE", b"keep_alive", b"keep\x00alive", b"clos\x05", b"\x0blose", b"keep-alive ", b" close"] { assert!(!is_common_connection_value(nf)); }
-        for bad in [b"host".as_slice(), b"Host", b"keep-alive, content-length", b"transfer-encoding", b"close, Host"] { assert!(connection_lists_framing_header(bad)); }
+        for ok in [b"keep-alive".as_slice(), b"Keep-Alive", b"KEEP-ALIVE", b"kEeP-aLiVe", b"close", b"Close", b"CLOSE", b"closE"] { assert!(match_common_connection_value(ok) != 0 && scan_connection_header_slow(ok).is_ok()); }
+        for nf in [b"keep\ralive".as_slice(), b"KEEP\rALIVE", b"keep_alive", b"keep\x00alive", b"clos\x05", b"\x0blose", b"keep-alive ", b" close"] { assert_eq!(match_common_connection_value(nf), 0); }
+        for bad in [b"host".as_slice(), b"Host", b"keep-alive, content-length", b"transfer-encoding", b"close, Host"] { assert!(scan_connection_header_slow(bad).is_err()); }
         for h in [b"Connection: Content-Length\r\n".as_slice(), b"Connection: Transfer-Encoding\r\n", b"Connection: keep-alive, Content-Length\r\n", b"Connection: CONTENT-LENGTH\r\n", b"Connection: keep-alive\r\nConnection: Content-Length\r\n", b"Connection: Host\r\n", b"Connection: keep-alive, host\r\n"] {
             assert_eq!(req(&hdr_req(h)).unwrap_err(), SecureError::ConnectionListsFramingHeader);
         }
@@ -2401,8 +2468,8 @@ mod tests {
             assert_eq!((resp_with(buf, &conf, ver, status), resp_pre(buf, &conf, ver, status), feed_response(buf, &conf, ver, status)), (Err(exp), Err(exp), Err(exp)));
         }
 
-        let outcome = SecureResponseOutcome { consumed: ok_cl.len(), version: 1, code: 200, reason: sp(13, 2), header_count: 3, content_length: r_pre.content_length, is_chunked: r_pre.is_chunked, upgrade: r_pre.upgrade, h2c_upgrade: r_pre.h2c_upgrade };
-        let exp_out = SecureResponseOutcome { consumed: ok_cl.len(), version: 1, code: 200, reason: sp(13, 2), header_count: 3, content_length: Some(42), is_chunked: false, upgrade: r_strict.upgrade, h2c_upgrade: true };
+        let outcome = SecureResponseOutcome { consumed: ok_cl.len(), version: 1, code: 200, reason: sp(13, 2), header_count: 3, content_length: r_pre.content_length, is_chunked: r_pre.is_chunked, upgrade: r_pre.upgrade, h2c_upgrade: r_pre.h2c_upgrade, connection: r_pre.connection };
+        let exp_out = SecureResponseOutcome { consumed: ok_cl.len(), version: 1, code: 200, reason: sp(13, 2), header_count: 3, content_length: Some(42), is_chunked: false, upgrade: r_strict.upgrade, h2c_upgrade: true, connection: ConnectionSignals::default() };
         assert_eq!(SecureResponseStatus::Complete(outcome), SecureResponseStatus::Complete(exp_out));
         for other in [SecureResponseStatus::Partial, SecureResponseStatus::Complete(SecureResponseOutcome { code: 201, ..exp_out }), SecureResponseStatus::Complete(SecureResponseOutcome { content_length: Some(99), ..exp_out }), SecureResponseStatus::Complete(SecureResponseOutcome { is_chunked: true, ..exp_out })] {
             assert_ne!(SecureResponseStatus::Complete(outcome), other);
@@ -2412,6 +2479,31 @@ mod tests {
             if ok { assert!(resp(resp_cl, 1, status).is_ok() && resp(resp_te, 1, status).is_ok()); }
             else { assert_eq!((resp(resp_cl, 1, status), resp(resp_te, 1, status)), (Err(SecureError::UnexpectedBody), Err(SecureError::UnexpectedBody))); }
         }
+        for &(raw, ver, ka, upg, flags) in &[
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), 1u8, true, false, (false, false, false)), (b"GET / HTTP/1.0\r\n\r\n", 0, false, false, (false, false, false)),
+            (b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", 0, true, false, (true, false, false)), (b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n", 1, false, false, (false, true, false)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, close\r\n\r\n", 1, false, false, (true, true, false)), (b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Keep-Alive\r\nConnection: Close\r\n\r\n", 1, false, false, (true, true, false)),
+            (b"GET / HTTP/1.1\r\nHost: a.com\r\nUpgrade: websocket\r\n\r\n", 1, true, false, (false, false, false)), (b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n", 1, true, true, (true, false, true)),
+        ] {
+            let (m, mp, mut st) = (req_with(raw, &c, ver).unwrap(), validate_preparsed_request_headers(raw, &split_trimmed(raw), &c, Some(req_line_spans(raw).1), ver, Some(req_line_spans(raw).0)).unwrap(), FramingState::new(&c));
+            for h in split_trimmed(raw) { st.header(raw, h.name, h.value, ver, true); }
+            let mf = st.finish(raw, Some(req_line_spans(raw).0), Some(req_line_spans(raw).1), ver, None).unwrap();
+            let ro = SecureOutcome { consumed: raw.len(), method: sp(0, 3), path: sp(4, 1), version: ver, header_count: 0, content_length: m.content_length, is_chunked: m.is_chunked, host: m.host, upgrade: m.upgrade, h2c_upgrade: m.h2c_upgrade, connection: m.connection };
+            assert_eq!((m, mp, (m.connection.has_keep_alive(), m.connection.has_close(), m.connection.has_upgrade()), m.should_keep_alive_request(ver), m.is_protocol_upgrade(), ro.should_keep_alive(), ro.is_protocol_upgrade()), (mf, mf, flags, ka, upg, ka, upg));
+        }
+        for &(raw, ver, code, ka, ka_nb, upg) in &[
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".as_slice(), 1u8, 200u16, true, true, false), (b"HTTP/1.1 200 OK\r\n\r\n", 1, 200, false, true, false),
+            (b"HTTP/1.1 204 No Content\r\n\r\n", 1, 204, true, true, false), (b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n", 1, 304, false, false, false),
+            (b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", 0, 200, true, true, false), (b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", 1, 101, true, true, true),
+            (b"HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n", 1, 200, true, true, false), (b"HTTP/1.1 426 Upgrade Required\r\nConnection: upgrade\r\nUpgrade: TLS/1.2\r\nContent-Length: 0\r\n\r\n", 1, 426, true, true, false),
+        ] {
+            let m = resp(raw, ver, Some(code)).unwrap();
+            let ro = SecureResponseOutcome { consumed: raw.len(), version: ver, code, reason: sp(13, 2), header_count: 0, content_length: m.content_length, is_chunked: m.is_chunked, upgrade: m.upgrade, h2c_upgrade: m.h2c_upgrade, connection: m.connection };
+            assert_eq!((m, resp_pre(raw, &c, ver, Some(code)).unwrap(), m.should_keep_alive_response(ver, Some(code)), ro.should_keep_alive(), ro.should_keep_alive_without_body(), ro.is_protocol_upgrade()), (feed_response(raw, &c, ver, Some(code)).unwrap(), m, ka, ka, ka_nb, upg));
+        }
+        let relaxed_resp = c.with_allow_relaxed_response_header_values(true);
+        assert!(relaxed_resp.has_response_leniency() && !c.has_response_leniency() && resp_with(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01\x7fb\r\n\r\n", &relaxed_resp, 1, Some(200)).is_ok());
+        assert_eq!((resp_with(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x00b\r\n\r\n", &relaxed_resp, 1, Some(200)), resp_with(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01b\r\n\r\n", &c, 1, Some(200))), (Err(SecureError::MalformedHeaderValue), Err(SecureError::MalformedHeaderValue)));
     }
 
     #[test]
@@ -2451,7 +2543,7 @@ mod tests {
         const DEFAULT_CONST: SecureConfig = SecureConfig::new();
         assert_eq!(DEFAULT_CONST, SecureConfig::default());
         const CUSTOM: SecureConfig = SecureConfig::new().with_max_head(16_384).with_max_headers(32).with_max_name(128).with_max_value(8_192).with_strict_no_underscores(false).with_allow_te_list(true).with_strict_crlf(false).with_max_leading_empty_lines(3).with_max_content_length(1_048_576).with_allow_any_method(true).with_max_target(4_096).with_allow_browser_target(true);
-        assert_eq!(CUSTOM, SecureConfig { max_head: 16_384, max_headers: 32, max_name: 128, max_value: 8_192, strict_no_underscores: false, allow_te_list: true, strict_crlf: false, max_leading_empty_lines: 3, max_content_length: 1_048_576, allow_any_method: true, max_target: 4_096, allow_browser_target: true });
+        assert_eq!(CUSTOM, SecureConfig { max_head: 16_384, max_headers: 32, max_name: 128, max_value: 8_192, strict_no_underscores: false, allow_te_list: true, strict_crlf: false, max_leading_empty_lines: 3, max_content_length: 1_048_576, allow_any_method: true, max_target: 4_096, allow_browser_target: true, allow_spaces_after_response_header_name: false, allow_multiple_spaces_in_response_status: false, allow_relaxed_response_header_values: false });
         assert_eq!(SecureConfig { max_target: 1024, ..SecureConfig::default() }, SecureConfig::new().with_max_target(1024));
     }
 

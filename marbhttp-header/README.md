@@ -11,8 +11,8 @@ decode, or validate them. Secure returns `content_length` / `is_chunked`
 metadata so the caller can frame the body, but framing the body is the
 caller's job, done by the companion crates below. The ONLY exception is
 the strict API's `parse_chunk_size`: it parses ONE chunk-size line (up
-to 16 hex digits, extensions after `;` skipped, not validated, no
-trailer handling).
+to 16 hex digits, RFC 9112 §7.1.1 chunk-extension grammar validated,
+no trailing whitespace before CRLF, no trailer handling).
 
 ## Companion crates (workspace `marbhttp`)
 
@@ -63,7 +63,7 @@ Two APIs live in this crate, and they are NOT the same parser:
 | Header name | token table (A-Z a-z 0-9 + !#$%&'*+-.^_`|~) | token table, same as strict (tchar only) |
 | Header value | TAB + 0x20-0x7E + 0x80-0xFF, trailing SP/HTAB trimmed | bytes >31 or TAB, !=127, leading OWS skipped, trailing OWS trimmed |
 | Version | HTTP/1.0 / HTTP/1.1 as u64, with Partial prefix rules | same u64, complete only |
-| Config | full ParserConfig (spaces after name, folding, ignore-invalid, etc., scalar slow path) | no config, CRLF or LF, no folding, no ignore-invalid |
+| Config | full ParserConfig (spaces after name, folding, ignore-invalid, etc., scalar slow path) | opt-in `SpanConfig` (`_with_config` / `_resume_with_config` / `diagnose_*_with_config`, all 7 `ParserConfig` toggles + `allow_relaxed_header_values`, default strict SIMD fast path) + fail-closed `SecureConfig` response leniency flags |
 
 Use strict when you need the strict request/response types and Partial semantics. Use span Normal for syntax-only full parsing, span Secure for untrusted input, lazy-Normal only for head + on-demand headers. Do not use a lazy number as a full-parse number.
 

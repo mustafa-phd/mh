@@ -330,9 +330,11 @@ cannot make for a downstream; the caller must handle them:
    requires CRLF and you use strict (not Secure mode),
    enforce CRLF-only at your framing layer; do not assume
    the parser already did.
-5. **Chunk extensions.** `parse_chunk_size` accepts chunk
-   extensions verbatim (except that CR must end the line).
-   Do not trust extension bytes.
+5. **Chunk extensions.** `parse_chunk_size` enforces RFC 9112 §7.1.1
+   chunk-extension grammar (`*( BWS ";" BWS token [ BWS "=" BWS
+   (token / quoted-string) ] )`) and rejects trailing whitespace before
+   `CRLF`. Extension payloads are still skipped rather than parsed into
+   application semantics.
 6. **Different buffers for span slices.** `Request` spans are
    offsets into the buffer that was parsed. Calling
    `method_slice` / `path_slice` / `header_slice` with a different

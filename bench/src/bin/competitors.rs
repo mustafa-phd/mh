@@ -347,13 +347,20 @@ fn parse_range_bytes(val: &[u8]) -> usize {
     http_range_header::parse_range_header(std::str::from_utf8(val).unwrap()).map_or(0, |r| r.len())
 }
 
-fn bench_range_request(range_req: &[u8], range_val: &str) -> ([BenchResult; 4], [usize; 4]) {
-    let len = range_req.len();
-    let r_range_only = run_bench_ref("http-range-header", range_val.len(), || http_range_header::parse_range_header(black_box(range_val)).map_or(0, |r| r.len()));
+#[inline]
+fn parse_marb_range_bytes(val: &[u8]) -> usize {
+    let mut specs = [marbhttp_header::range::ByteRangeSpec::From(0); 8];
+    marbhttp_header::range::parse_byte_ranges_into(val, &mut specs).unwrap_or(0)
+}
+
+fn bench_range_request(range_req: &[u8], range_val: &str) -> ([BenchResult; 5], [usize; 5]) {
+    let (len, rbytes) = (range_req.len(), range_val.as_bytes());
+    let r_marb_range_only = run_bench("marb-range", rbytes.len(), || parse_marb_range_bytes(black_box(rbytes)));
+    let r_range_only = run_bench_ref("http-range-header", rbytes.len(), || http_range_header::parse_range_header(black_box(range_val)).map_or(0, |r| r.len()));
     let r_marb_range = run_bench("marb-lazy+range", len, || {
         marbhttp_header::lazy::parse_head(black_box(range_req)).ok()
             .and_then(|(h, _)| marbhttp_header::lazy::get_header(range_req, &h, b"Range"))
-            .map_or(0, |sp| parse_range_bytes(sp.as_slice(range_req)))
+            .map_or(0, |sp| parse_marb_range_bytes(sp.as_slice(range_req)))
     });
     let r_hp_range = run_bench_ref("httparse+range", len, || {
         let mut hdrs = [httparse::EMPTY_HEADER; 16];
@@ -366,11 +373,11 @@ fn bench_range_request(range_req: &[u8], range_val: &str) -> ([BenchResult; 4], 
     let r_marb_norm_range = run_bench("marb-norm+range", len, || {
         let mut out = marbhttp_header::span::Request::default();
         if marbhttp_header::span::parse_request(black_box(range_req), &mut out).is_ok() {
-            return out.headers_iter(range_req).find(|(k, _)| k.eq_ignore_ascii_case(b"Range")).map_or(0, |(_, v)| parse_range_bytes(v));
+            return out.get_header(range_req, b"Range").map_or(0, parse_marb_range_bytes);
         }
         0
     });
-    ([r_marb_norm_range, r_marb_range, r_hp_range, r_range_only], [len, len, len, range_val.len()])
+    ([r_marb_norm_range, r_marb_range, r_hp_range, r_marb_range_only, r_range_only], [len, len, len, rbytes.len(), rbytes.len()])
 }
 
 fn main() {
@@ -498,6 +505,7 @@ fn main() {
     let range_req: &[u8] = b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n";
     let range_val = "bytes=0-499, 500-999, 1000-1499";
     assert!(http_range_header::parse_range_header(range_val).is_ok());
+    assert_eq!(parse_marb_range_bytes(range_val.as_bytes()), 3);
     let (range_rows, range_lens) = bench_range_request(range_req, range_val);
     sink.emit(SectionMeta("range", "range-req", "range", &format!("Range Request Parsing ({}B)", range_req.len()), "marb-range"), &range_rows, &range_lens);
     if sink.is_tsv() { return; }

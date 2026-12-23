@@ -14,43 +14,57 @@ const HEX_LUT: [u8; 256] = {
     t
 };
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
-const SWAR_20: u64 = 0x2020_2020_2020_2020;
+const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
-const SWAR_CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
-const SWAR_LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
 const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
 
 #[inline(always)]
 fn swar_eq_mask(w: u64, pat: u64) -> u64 { let x = w ^ pat; x.wrapping_sub(SWAR_LO) & !x & SWAR_HI }
-
-/// SWAR 8-byte scan for first `\r`/`\n` and (when `FIND_COLON`) first preceding `:`.
 #[inline(always)]
+fn swar_lt_0e_mask(w: u64) -> u64 { w.wrapping_sub(SWAR_LT_0E) & !w & SWAR_HI }
+
+/// Leaf SWAR 8-byte scan for first `\r`/`\n` and (when `FIND_COLON`) first preceding `:`.
+#[inline(never)]
 fn scan_eol_and_colon<const FIND_COLON: bool>(s: &[u8]) -> (usize, usize) {
     let (mut colon_pos, (chunks, rem), mut idx) = (usize::MAX, s.as_chunks::<8>(), 0usize);
     if FIND_COLON {
         while idx < chunks.len() {
             let w = u64::from_le_bytes(chunks[idx]);
-            let (lt20, col_hit) = (w.wrapping_sub(SWAR_20) & !w & SWAR_HI, swar_eq_mask(w, SWAR_COLON));
-            if (col_hit | lt20) != 0 {
-                let eol_hit = if lt20 != 0 { swar_eq_mask(w, SWAR_CR) | swar_eq_mask(w, SWAR_LF) } else { 0 };
-                if (col_hit | eol_hit) != 0 {
-                    let base = idx * 8;
-                    if col_hit != 0 && (eol_hit == 0 || col_hit.trailing_zeros() < eol_hit.trailing_zeros()) {
-                        colon_pos = base + (col_hit.trailing_zeros() >> 3) as usize;
+            let (lt0e, col) = (swar_lt_0e_mask(w), swar_eq_mask(w, SWAR_COLON));
+            let hit = lt0e | col;
+            if hit != 0 {
+                let lane = (hit.trailing_zeros() >> 3) as usize;
+                let b = chunks[idx][lane];
+                if b == b'\r' || b == b'\n' { return (idx * 8 + lane, colon_pos); }
+                if b == b':' {
+                    colon_pos = idx * 8 + lane;
+                    if lt0e != 0 {
+                        for (j, &c) in chunks[idx].iter().enumerate().skip(lane + 1) {
+                            if c == b'\r' || c == b'\n' { return (idx * 8 + j, colon_pos); }
+                        }
                     }
-                    if eol_hit != 0 { return (base + (eol_hit.trailing_zeros() >> 3) as usize, colon_pos); }
                     idx += 1;
                     break;
                 }
+                for (j, &c) in chunks[idx].iter().enumerate().skip(lane + 1) {
+                    if c == b'\r' || c == b'\n' { return (idx * 8 + j, colon_pos); }
+                    if colon_pos == usize::MAX && c == b':' { colon_pos = idx * 8 + j; }
+                }
+                if colon_pos != usize::MAX { idx += 1; break; }
             }
             idx += 1;
         }
     }
     while idx < chunks.len() {
         let w = u64::from_le_bytes(chunks[idx]);
-        if (w.wrapping_sub(SWAR_20) & !w & SWAR_HI) != 0 {
-            let eol_hit = swar_eq_mask(w, SWAR_CR) | swar_eq_mask(w, SWAR_LF);
-            if eol_hit != 0 { return (idx * 8 + (eol_hit.trailing_zeros() >> 3) as usize, colon_pos); }
+        let lt0e = swar_lt_0e_mask(w);
+        if lt0e != 0 {
+            let lane = (lt0e.trailing_zeros() >> 3) as usize;
+            let b = chunks[idx][lane];
+            if b == b'\r' || b == b'\n' { return (idx * 8 + lane, colon_pos); }
+            for (j, &c) in chunks[idx].iter().enumerate().skip(lane + 1) {
+                if c == b'\r' || c == b'\n' { return (idx * 8 + j, colon_pos); }
+            }
         }
         idx += 1;
     }
@@ -178,27 +192,13 @@ pub fn decode_cl<'a>(buf: &'a [u8], content_length: u64, config: &BodyConfig) ->
 }
 
 #[inline(never)]
-fn parse_chunk_size_after_hex(s: &[u8], mut i: usize, size: u64, max_extension: usize, strict_crlf: bool) -> Result<(u64, &[u8]), BodyError> {
-    let total = s.len();
-    if s[i] == b' ' || s[i] == b'\t' {
-        let bws_end = total.min(i.saturating_add(max_extension));
-        while i < bws_end && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
-        if i >= total { return Err(BodyError::Incomplete); }
-        if s[i] == b' ' || s[i] == b'\t' { return Err(BodyError::MalformedChunkSize); }
-    }
-    if s[i] == b';' {
-        let (mut j, scan_end) = (i + 1, total.min((i + 1).saturating_add(max_extension)));
-        while j < scan_end {
-            let eb = s[j];
-            if eb == b'\r' || eb == b'\n' { break; }
-            if !(eb == 9 || eb > 31) || eb == 127 { return Err(BodyError::MalformedChunkExtension); }
-            j += 1;
-        }
-        if j >= total { return Err(BodyError::Incomplete); }
-        if s[j] != b'\r' && s[j] != b'\n' { return Err(BodyError::MalformedChunkExtension); }
-        i = j;
-    }
-    consume_crlf(&s[i..], strict_crlf).map(|rest| (size, rest)).map_err(|e| match e {
+fn parse_chunk_size_after_hex(s: &[u8], i: usize, size: u64, max_extension: usize, strict_crlf: bool) -> Result<(u64, &[u8]), BodyError> {
+    let eol = marbhttp_header::validate_chunk_ext(s, i, Some(max_extension)).map_err(|e| match e {
+        marbhttp_header::ChunkExtError::Incomplete => BodyError::Incomplete,
+        marbhttp_header::ChunkExtError::MalformedSize => BodyError::MalformedChunkSize,
+        marbhttp_header::ChunkExtError::MalformedExt => BodyError::MalformedChunkExtension,
+    })?;
+    consume_crlf(&s[eol..], strict_crlf).map(|rest| (size, rest)).map_err(|e| match e {
         CrlfError::Incomplete => BodyError::Incomplete,
         CrlfError::Invalid => BodyError::MalformedChunkSize,
     })
@@ -411,17 +411,24 @@ pub fn scan_trailer_block<E: From<BodyError>, StepLine: FnMut(usize, usize) -> R
     }
 }
 
-/// Shared non-cold SWAR trailer-block scanner for buffered and pull non-secure decoders.
-#[inline(never)]
-fn scan_body_trailer_block(buf: &[u8], start: usize, count: usize, (strict_crlf, max_trailers, max_trailer_line): (bool, usize, usize), overhead_limit: usize) -> Result<TrailerBlockOutcome, BodyError> {
-    scan_trailer_block(buf, start, count, strict_crlf, |p, next_count| {
-        if next_count > max_trailers { return Err(BodyError::MalformedTrailer); }
-        match trailer_step_parts(buf, p, strict_crlf, max_trailer_line)? {
-            Some(step) if step.after >= overhead_limit => Err(BodyError::OverheadTooLarge),
-            Some(step) => Ok(Some(step.after)),
-            None => Ok(None),
+#[inline(always)]
+fn scan_body_trailer_block(buf: &[u8], mut p: usize, mut count: usize, (strict_crlf, max_trailers, max_trailer_line): (bool, usize, usize), overhead_limit: usize) -> Result<TrailerBlockOutcome, BodyError> {
+    loop {
+        if p >= buf.len() { return Ok(TrailerBlockOutcome::Incomplete { p, count }); }
+        if buf[p] == b'\r' || buf[p] == b'\n' {
+            return match consume_crlf(&buf[p..], strict_crlf) {
+                Ok(rest) => Ok(TrailerBlockOutcome::Done { trailers_end: p, consumed: buf.len() - rest.len() }),
+                Err(CrlfError::Incomplete) => Ok(TrailerBlockOutcome::Incomplete { p, count }),
+                Err(CrlfError::Invalid) => Err(BodyError::MalformedTrailer),
+            };
         }
-    })
+        if count + 1 > max_trailers { return Err(BodyError::MalformedTrailer); }
+        match trailer_step_parts(buf, p, strict_crlf, max_trailer_line)? {
+            Some(step) if step.after >= overhead_limit => return Err(BodyError::OverheadTooLarge),
+            Some(step) => { count += 1; p = step.after; }
+            None => return Ok(TrailerBlockOutcome::Incomplete { p, count }),
+        }
+    }
 }
 
 #[inline(never)]
@@ -1264,10 +1271,11 @@ mod tests {
     #[test]
     fn chunk_size_parity_bws_and_hex_boundaries() {
         let (c, ns, c4) = (cfg(), BodyConfig::new().with_strict_crlf(false), cfg().with_max_extension(4));
-        for line in [b"5\r\n".as_slice(), b"a\r\n", b"FF\r\n", b"5;ext\r\n", b"0\r\n", b"5 ;ext\r\n", b"5 \r\n", b"5\t;e\r\n"] {
+        for line in [b"5\r\n".as_slice(), b"a\r\n", b"FF\r\n", b"5;ext\r\n", b"0\r\n", b"5 ;ext\r\n", b"5\t;e\r\n"] {
             let (sz, hdr) = parse_chunk_size_line(line, 0, &c).unwrap();
             assert!(matches!(marbhttp_header::parse_chunk_size(line).unwrap(), marbhttp_header::Status::Complete((n, v)) if (n, v) == (hdr, sz)));
         }
+        assert_eq!((parse_chunk_size_line(b"5 \r\n", 0, &c), marbhttp_header::parse_chunk_size(b"5 \r\n").is_err()), (Err(E::MalformedChunkSize), true));
         assert_eq!(collect(b"5 ;ext=1\r\nhello\r\n0\r\n\r\n").0, vec![b"hello".to_vec()]);
         assert_eq!((parse_chunk_size_line(b"5 ", 0, &c), parse_chunk_size_line(b"5 x\r\n", 0, &c)), (Err(E::Incomplete), Err(E::MalformedChunkSize)));
         assert_eq!((parse_chunk_size_line(b"5     \r\n", 0, &c4), parse_chunk_size_line(b"5    ;e\r\n", 0, &c4)), (Err(E::MalformedChunkSize), Ok((5, 9))));
@@ -1773,7 +1781,16 @@ mod tests {
         }
         assert_eq!(decode_chunked_with(b"1;12345678\r\nx\r\n0\r\n\r\n", &b8, |_| {}).unwrap(), 20);
         for bad in [b"1;123456789\r\nx\r\n0\r\n\r\n".as_slice(), b"1;123456789"] { assert_all_chunked_err(bad, b8, E::MalformedChunkExtension); }
-        for bad in [b"1;a\x00b\r\nx\r\n0\r\n\r\n".as_slice(), b"1;a\x01b\r\nx\r\n0\r\n\r\n", b"1;a\x1fb\r\nx\r\n0\r\n\r\n", b"1;a\x7fb\r\nx\r\n0\r\n\r\n"] { assert_all_chunked_err(bad, c, E::MalformedChunkExtension); }
+        for bad in [
+            b"1;a\x00b\r\nx\r\n0\r\n\r\n".as_slice(), b"1;a\x01b\r\nx\r\n0\r\n\r\n", b"1;a\x1fb\r\nx\r\n0\r\n\r\n", b"1;a\x7fb\r\nx\r\n0\r\n\r\n",
+            b"5;====\"unterminated\r\nhello\r\n0\r\n\r\n", b"5;\r\nhello\r\n0\r\n\r\n", b"5;=val\r\nhello\r\n0\r\n\r\n",
+            b"5;foo bar*\r\nhello\r\n0\r\n\r\n", b"5;a=1 \r\nhello\r\n0\r\n\r\n", b"5;a=\"\\\r\"\r\nhello\r\n0\r\n\r\n",
+        ] { assert_all_chunked_err(bad, c, E::MalformedChunkExtension); }
+        assert_all_chunked_err(b"5   \r\nhello\r\n0\r\n\r\n", c, E::MalformedChunkSize);
+        for &(raw, exp_colon, exp_eol) in &[
+            (b"a\tb:v\r\n".as_slice(), 3usize, 5usize), (b"a\x00b:v\r\n", 3, 5), (b"a\x0bb:v\r\n", 3, 5), (b"a\x0cb:v\r\n", 3, 5),
+            (b"a\tb:v\tv\r\n", 3, 7), (b"a:v\tv\r\n\r\n", 1, 5), (b"a:\x0b\x0c\r\n\r\n", 1, 4), (b"a:\x80\xff\xfe\x90\r\n", 1, 6),
+        ] { assert_eq!(scan_eol_and_colon::<true>(raw), (exp_eol, exp_colon)); }
 
         for &(hex, sz, win) in &[(b"10000".as_slice(), 0x10000usize, 4096usize), (b"40000", 0x40000, 16384), (b"100000", 0x100000, 65536), (b"0010000", 0x10000, 7919), (b"00010000", 0x10000, 13107)] {
             let payload: Vec<u8> = (0..sz).map(|i| (i & 0xFF) as u8).collect();
