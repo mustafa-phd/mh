@@ -590,7 +590,7 @@ def_items! {
         let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
         if w4 == u32::from_le_bytes(*b"GET ") { Some((3, 4, HeadMeta::METHOD_GET)) } else { match_known_method_from_w4(buf, pos, w4) }
     }
-    #[inline(always)] fn method_token_len_slow(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
+    #[cold] #[inline(never)] fn method_token_len_slow(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
         let mut end = pos; while end < buf.len() && buf[end] != b' ' { ensure!(crate::TOKEN_MAP[buf[end] as usize], Error::Invalid); end += 1; }
         if end >= buf.len() { return Err(Error::Incomplete); }
         ensure!(end != pos, Error::Invalid); Ok((end - pos, end - pos + 1))
@@ -599,7 +599,7 @@ def_items! {
         if pos >= buf.len() { return Err(Error::Incomplete); }
         match_known_method(buf, pos).map_or_else(|| method_token_len_slow(buf, pos).map(|(l, w)| (l, w, HeadMeta::METHOD_UNKNOWN)), Ok)
     }
-    #[inline(always)] fn skip_crlf_loop_meta(b: &[u8], mut p: usize, mut c: Option<&mut ParseCursor>) -> Result<(usize, bool, u16), Error> {
+    #[cold] #[inline(never)] fn skip_crlf_loop_meta(b: &[u8], mut p: usize, mut c: Option<&mut ParseCursor>) -> Result<(usize, bool, u16), Error> {
         let (tot, mut all_crlf, mut n) = (b.len(), true, 0u16);
         loop {
             if p >= tot || (b[p] == b'\r' && p + 1 >= tot) {
@@ -635,14 +635,11 @@ def_items! {
         let (ver, next, _) = version_and_crlf_meta(buf, pos + 1)?;
         Ok((method_span, Span { off: pstart as u32, len: (pos - pstart) as u32 }, ver, next))
     }
-    #[inline(always)] pub(crate) fn request_line_prefix_meta<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, usize, HeadMeta), Error> {
+    #[cold] #[inline(never)] fn request_line_prefix_slow<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, usize, HeadMeta), Error> {
         const EMPTY_META: HeadMeta = HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0);
         if buf.len().saturating_sub(pos) >= 4 {
             // SAFETY: `buf.len() - pos >= 4`.
             let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
-            if w4 == u32::from_le_bytes(*b"GET ") {
-                return Ok((Span { off: pos as u32, len: 3 }, pos + 4, if FUSED { HeadMeta::new(HeadMeta::METHOD_GET, true, 0) } else { EMPTY_META }));
-            }
             let b0 = w4 as u8;
             if b0 != b'\r' && b0 != b'\n' {
                 let (mlen, mws, tag) = match match_known_method_from_w4(buf, pos, w4) { Some(m) => m, None => { let (l, w) = method_token_len_slow(buf, pos)?; (l, w, HeadMeta::METHOD_UNKNOWN) } };
@@ -653,6 +650,17 @@ def_items! {
         let (mlen, mws, tag) = method_token_len_meta(buf, pos)?;
         Ok((Span { off: pos as u32, len: mlen as u32 }, pos + mws, if FUSED { HeadMeta::new(tag, lead_crlf, lead_cnt) } else { EMPTY_META }))
     }
+    #[inline(always)] pub(crate) fn request_line_prefix_meta<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, usize, HeadMeta), Error> {
+        const EMPTY_META: HeadMeta = HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0);
+        if buf.len().saturating_sub(pos) >= 4 {
+            // SAFETY: `buf.len() - pos >= 4`.
+            let w4 = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const u32) }.to_le();
+            if w4 == u32::from_le_bytes(*b"GET ") {
+                return Ok((Span { off: pos as u32, len: 3 }, pos + 4, if FUSED { HeadMeta::new(HeadMeta::METHOD_GET, true, 0) } else { EMPTY_META }));
+            }
+        }
+        request_line_prefix_slow::<FUSED>(buf, pos)
+    }
     #[inline(always)] pub(crate) fn path_stop_mask(x: u64) -> u64 { ((x.wrapping_sub(0x2121_2121_2121_2121u64) & !x) | x | x.wrapping_add(0x0101_0101_0101_0101u64)) & 0x8080_8080_8080_8080u64 }
     #[inline(always)] fn parse_http_version_ge8(buf: &[u8], pos: usize) -> Result<u8, Error> {
         // SAFETY: callers guarantee `buf.len() - pos >= 8`.
@@ -660,9 +668,14 @@ def_items! {
         if (v ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56) != 0 { return Err(Error::Invalid); }
         Ok(((v >> 56) & 1) as u8)
     }
-    #[inline(always)] fn parse_http_version(buf: &[u8], pos: usize) -> Result<u8, Error> {
+    #[cold] #[inline(never)] fn parse_http_version(buf: &[u8], pos: usize) -> Result<u8, Error> {
         if buf.len() - pos < 8 { let avail = &buf[pos..]; return Err(if avail != &b"HTTP/1."[..avail.len()] { Error::Invalid } else { Error::Incomplete }); }
         parse_http_version_ge8(buf, pos)
+    }
+    #[cold] #[inline(never)] fn version_and_crlf_slow(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
+        let ver = parse_http_version(buf, pos)?;
+        let (next, crlf) = consume_eol_scalar_meta(buf, pos + 8)?;
+        Ok((ver, next, crlf))
     }
     #[inline(always)] pub(crate) fn version_and_crlf_meta(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
         if buf.len() - pos >= 10 {
@@ -673,9 +686,7 @@ def_items! {
             if (nl as u8) == b'\n' { return Ok((ver, pos + 9, false)); }
             return Err(Error::Invalid);
         }
-        let ver = parse_http_version(buf, pos)?;
-        let (next, crlf) = consume_eol_scalar_meta(buf, pos + 8)?;
-        Ok((ver, next, crlf))
+        version_and_crlf_slow(buf, pos)
     }
     pub(crate) enum PathScan { Space(usize), Invalid, Eof }
     #[inline(always)] pub(crate) fn path_scan(buf: &[u8], mut pos: usize) -> PathScan {
@@ -716,6 +727,10 @@ def_items! {
             _ => Err(Error::Invalid),
         }
     }
+    #[cold] #[inline(never)] fn response_line_prefix_slow(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> {
+        let (st, lead_crlf, lead_cnt) = skip_leading_empty_lines_meta(buf, pos)?;
+        Ok((response_line_prefix_after_empty_lines(buf, st)?, lead_crlf, lead_cnt))
+    }
     #[inline(always)] fn response_line_prefix_meta(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> {
         if buf.len().saturating_sub(pos) >= 17 {
             // SAFETY: `buf.len() - pos >= 17`, so reading 16 bytes + 1 byte at `pos` is in bounds.
@@ -727,10 +742,9 @@ def_items! {
             let b0 = w16 as u8;
             if b0 != b'\r' && b0 != b'\n' { return Ok((parse_status_prefix_w16(pos, w16)?, true, 0)); }
         }
-        let (st, lead_crlf, lead_cnt) = skip_leading_empty_lines_meta(buf, pos)?;
-        Ok((response_line_prefix_after_empty_lines(buf, st)?, lead_crlf, lead_cnt))
+        response_line_prefix_slow(buf, pos)
     }
-    #[inline(always)] fn response_line_prefix_after_empty_lines(buf: &[u8], pos: usize) -> Result<ResponseLinePrefix, Error> {
+    #[cold] #[inline(never)] fn response_line_prefix_after_empty_lines(buf: &[u8], pos: usize) -> Result<ResponseLinePrefix, Error> {
         let total = buf.len();
         if total - pos >= 17 {
             // SAFETY: `total - pos >= 17`, so reading 16 bytes + 1 byte at `pos` is in bounds.
@@ -755,7 +769,7 @@ def_items! {
         if b == b' ' { Ok(ResponseLinePrefix::Reason(version, code, pos + 1)) }
         else { let (next, crlf) = consume_eol_scalar_meta(buf, pos)?; Ok(ResponseLinePrefix::Done(version, code, Span { off: pos as u32, len: 0 }, next, crlf)) }
     }
-    #[inline(always)] fn scan_reason_line(buf: &[u8], reason_start: usize, scan: usize, cursor: Option<&mut ParseCursor>) -> Result<(Span, usize, bool), Error> {
+    #[cold] #[inline(never)] fn scan_reason_line(buf: &[u8], reason_start: usize, scan: usize, cursor: Option<&mut ParseCursor>) -> Result<(Span, usize, bool), Error> {
         let total = buf.len();
         let (eol_pos, is_cr) = match crate::simd::swar_value_scan(buf, scan) {
             crate::simd::SwarValueScan::Eol(e, cr) => (e, cr), crate::simd::SwarValueScan::Invalid => return Err(Error::Invalid),
