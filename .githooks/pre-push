@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+run_step() {
+    printf '[pre-push] %s\n' "$*"
+    if ! "$@"; then
+        printf '[pre-push] FAILED: %s\n' "$*" >&2
+        exit 1
+    fi
+}
+
+run_step cargo test --release --workspace
+run_step cargo test --workspace --doc

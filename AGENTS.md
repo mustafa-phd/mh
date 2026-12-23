@@ -12,10 +12,18 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 
 ## Required Local Verification
 
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` runs formatting, `no_std` check, and Clippy; `.githooks/pre-push` runs release tests and doc-tests):
+
+```bash
+git config core.hooksPath .githooks
+```
+
 Run all of the following locally before opening or updating a PR:
 
 ```bash
+cargo fmt --all -- --check
 cargo test --release --workspace
+cargo test --workspace --doc
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo clippy --no-deps --workspace --all-targets -- -D warnings

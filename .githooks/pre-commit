@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+run_step() {
+    printf '[pre-commit] %s\n' "$*"
+    if ! "$@"; then
+        printf '[pre-commit] FAILED: %s\n' "$*" >&2
+        exit 1
+    fi
+}
+
+run_step cargo fmt --all -- --check
+run_step cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+run_step cargo clippy --no-deps --workspace --all-targets -- -D warnings
