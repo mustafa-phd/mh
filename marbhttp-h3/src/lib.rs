@@ -70,13 +70,13 @@ pub mod transport;
 pub mod validate;
 pub mod varint;
 
-pub use conn::{H3Config, H3Connection, H3Event, PeerSettings};
+pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, QuicTransportErrorCode};
 pub use frame::{encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
 pub use qpack::{
-    decode_decoder_instruction, decode_encoder_instruction, decode_prefixed_int, encode_decoder_instruction, encode_encoder_instruction, encode_prefixed_int, static_entry, static_lookup, QpackDecoder,
-    QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackEncoderInstruction, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY, QPACK_ENTRY_OVERHEAD, QPACK_STATIC_TABLE,
+    decode_decoder_instruction, decode_encoder_instruction, decode_prefixed_int, encode_decoder_instruction, encode_encoder_instruction, encode_prefixed_int, static_entry, static_lookup, IndexingMode, QpackDecodeStatus,
+    QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackEncoderInstruction, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY, QPACK_ENTRY_OVERHEAD, QPACK_STATIC_TABLE,
 };
 pub use quic::{
     detect_stateless_reset, encode_connection_close, encode_quic_packet_header, is_safe_zero_rtt_method, parse_connection_close, parse_quic_packet_header, ConnectionCloseFrame, EncryptionLevel, QuicLifecycle,

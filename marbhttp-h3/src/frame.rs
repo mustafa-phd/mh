@@ -79,10 +79,11 @@ impl H3FrameHeader {
 }
 
 define_varint_enum! {
-    /// RFC 9114 §7.2.4.1 / RFC 9204 §5 HTTP/3 `SETTINGS` parameter identifiers.
+    /// RFC 9114 §7.2.4.1 / RFC 9204 §5 / RFC 9220 §3 HTTP/3 `SETTINGS` parameter identifiers.
     pub enum H3SettingId {
         QpackMaxTableCapacity = 0x01, "`0x01`: `SETTINGS_QPACK_MAX_TABLE_CAPACITY`.";
         MaxFieldSectionSize = 0x06, "`0x06`: `SETTINGS_MAX_FIELD_SECTION_SIZE`."; QpackBlockedStreams = 0x07, "`0x07`: `SETTINGS_QPACK_BLOCKED_STREAMS`.";
+        EnableConnectProtocol = 0x08, "`0x08`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220).";
     }
     reject 0x02..=0x05 => H3Error::SettingsError;
 }
@@ -110,6 +111,7 @@ impl<'a> H3SettingsIter<'a> {
         let (raw_id, n1) = decode_varint(self.buf).map_err(|_| H3Error::FrameError)?;
         let id = H3SettingId::from_u64(raw_id)?;
         let (value, n2) = decode_varint(&self.buf[n1..]).map_err(|_| H3Error::FrameError)?;
+        bail_if!(id == H3SettingId::EnableConnectProtocol && value > 1, H3Error::SettingsError);
         self.buf = &self.buf[n1 + n2..];
         Ok(H3Setting { id, value })
     }
@@ -168,7 +170,7 @@ fn encode_varint_frame(frame_type: H3FrameType, val: u64, out: &mut Vec<u8>) -> 
 }
 
 /// Parses a single HTTP/3 frame from `buf`, enforcing `max_payload_len` and rejecting reserved H2 frame types.
-#[inline]
+#[inline(always)]
 pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
     let (hdr, hdr_len) = H3FrameHeader::decode(buf)?;
     let payload_len = usize::try_from(hdr.length).map_err(|_| H3Error::FrameTooLarge)?;
