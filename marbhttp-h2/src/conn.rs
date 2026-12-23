@@ -203,6 +203,16 @@ impl H2Connection {
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
     pub fn from_h2c_upgrade(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
         ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
+        let mut req16 = RequestN::<16>::default();
+        match parse_request_secure(raw, &mut req16, &config.header_security) {
+            Ok(SecureStatus::Complete(outcome)) => {
+                let (conn, head) = Self::finish_h2c_upgrade(config, raw, &req16, Some((outcome.host, outcome.is_chunked, outcome.content_length)))?;
+                return Ok((conn, head, outcome.consumed));
+            }
+            Ok(SecureStatus::Partial) => return Err(H2Error::Incomplete),
+            Err(marbhttp_header_secure::SecureError::TooLarge) if config.header_security.max_headers > 16 => {}
+            Err(e) => return Err(e.into()),
+        }
         let mut req = Http1Request::default();
         let SecureStatus::Complete(outcome) = parse_request_secure(raw, &mut req, &config.header_security)? else { return Err(H2Error::Incomplete) };
         let (conn, head) = Self::finish_h2c_upgrade(config, raw, &req, Some((outcome.host, outcome.is_chunked, outcome.content_length)))?;

@@ -190,48 +190,55 @@ pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
     let method_span = push_checked(scratch, b":method", b"", method, &mut list_size, max_list)?;
     let scheme_span = push_checked(scratch, b":scheme", b"", b"http", &mut list_size, max_list)?;
     let authority_span = push_checked(scratch, b":authority", b"", host_span.as_slice(raw), &mut list_size, max_list)?;
-    let (path_pre, path_tail) = http1_target_to_path(req.path_slice(raw));
+    let raw_target = req.path_slice(raw);
+    let (path_pre, path_tail) = http1_target_to_path(raw_target);
     let path_span = push_checked(scratch, b":path", path_pre, path_tail, &mut list_size, max_list)?;
-    path_valid(path_span.as_slice(scratch.buffer()), method, &config.header_security).map_err(map_err)?;
+    if prevalidated.is_some() && path_pre.is_empty() && path_tail.len() == raw_target.len() {
+        let p = path_span.as_slice(scratch.buffer());
+        ensure!(!p.is_empty(), H2Error::InvalidPseudoHeader);
+        if p == b"*" {
+            ensure!(method == b"OPTIONS", H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        } else {
+            ensure!(p[0] == b'/' && !(p.len() > 1 && p[1] == b'/'), H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        }
+    } else {
+        path_valid(path_span.as_slice(scratch.buffer()), method, &config.header_security).map_err(map_err)?;
+    }
 
     let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings) = (false, false, false, None);
-    let (mut stack_name, mut heap_name) = ([0u8; 256], Vec::new());
     for (name, value) in req.headers_iter(raw) {
-        let lower: &[u8] = if name.len() <= stack_name.len() {
-            for (d, &s) in stack_name[..name.len()].iter_mut().zip(name) {
-                *d = s.to_ascii_lowercase();
-            }
-            &stack_name[..name.len()]
-        } else {
-            heap_name.clear();
-            heap_name.extend(name.iter().map(u8::to_ascii_lowercase));
-            &heap_name
-        };
-        match lower {
-            b"connection" => {
-                for t in value.split(|&b| b == b',').map(trim_ows) {
-                    has_conn_upgrade |= t.eq_ignore_ascii_case(b"upgrade");
-                    has_conn_settings |= t.eq_ignore_ascii_case(b"http2-settings");
+        match name.len() {
+            2 if name.eq_ignore_ascii_case(b"te") => {
+                if trim_ows(value).eq_ignore_ascii_case(b"trailers") {
+                    push_checked(scratch, b"te", b"", b"trailers", &mut list_size, max_list)?;
                 }
             }
-            b"upgrade" => {
+            4 if name.eq_ignore_ascii_case(b"host") => {}
+            7 if name.eq_ignore_ascii_case(b"upgrade") => {
                 for t in value.split(|&b| b == b',').map(trim_ows) {
                     ensure!(!t.eq_ignore_ascii_case(b"h2"), H2Error::InvalidH2cUpgrade);
                     has_upgrade_h2c |= t.eq_ignore_ascii_case(b"h2c");
                 }
             }
-            b"http2-settings" => {
+            10 if name.eq_ignore_ascii_case(b"connection") => {
+                for t in value.split(|&b| b == b',').map(trim_ows) {
+                    has_conn_upgrade |= t.eq_ignore_ascii_case(b"upgrade");
+                    has_conn_settings |= t.eq_ignore_ascii_case(b"http2-settings");
+                }
+            }
+            10 if name.eq_ignore_ascii_case(b"keep-alive") => {}
+            14 if name.eq_ignore_ascii_case(b"http2-settings") => {
                 ensure!(http2_settings.is_none(), H2Error::InvalidH2cUpgrade);
                 http2_settings = Some(trim_ows(value));
             }
-            b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"host" => {}
-            b"te" => {
-                if trim_ows(value).eq_ignore_ascii_case(b"trailers") {
-                    push_checked(scratch, b"te", b"", b"trailers", &mut list_size, max_list)?;
-                }
-            }
+            16 if name.eq_ignore_ascii_case(b"proxy-connection") => {}
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {}
             _ => {
-                push_checked(scratch, lower, b"", trim_ows(value), &mut list_size, max_list)?;
+                let val = trim_ows(value);
+                let next = list_size.saturating_add(name.len() + val.len() + HPACK_ENTRY_OVERHEAD);
+                ensure!(next <= max_list, H2Error::HeaderListTooLarge);
+                list_size = next;
+                scratch.push_raw_lower_name(name, val)?;
             }
         }
     }

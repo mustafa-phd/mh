@@ -124,13 +124,25 @@ items! {
         });
         r.run("h3_stress_multistream", "stress 8-stream H3Connection", p.stream_wire.len() * 8, 1, || run_stress_h3_conn(black_box(&p.stream_wire), h3_cfg));
     }
+    fn export_h3_payloads(dir: &std::path::Path, p: &H3Payloads) -> Result<(), String> {
+        export_manifest_payloads(dir, &[
+            ("h3", "marb-h3-qpack-req-secure", "h3_qpack_req_secure.bin", &p.secure_12_block, None, SECURE_REQ_12.len()),
+            ("h3", "qpack_static", "h3_qpack_static.bin", &p.static_block, None, STATIC_HEADERS.len()),
+            ("h3", "qpack_literal_huffman", "h3_qpack_literal_huffman.bin", &p.lit_block, None, REQ_HEADERS.len()),
+            ("h3", "qpack_warm_dyn", "h3_qpack_warm_dyn.bin", &p.dyn_block, Some(&p.enc_stream), REQ_HEADERS.len()),
+            ("h3-frame", "marb-h3-frame-data-large", "h3_frame_data_large.bin", &p.frame_data_large_wire, None, 7),
+            ("h3-frame", "h3_frame_header_decode", "h3_frame_header.bin", &p.fh_wire, None, 1),
+            ("h3-conn", "e2e_h3_conn", "h3_e2e_conn.bin", &p.stream_wire, None, 2),
+            ("quic", "quic_varint_decode", "quic_varint.bin", &p.vi_buf[..p.vi_len], None, 1),
+            ("quic", "quic_initial_header_decode", "quic_initial_hdr.bin", &p.init_wire, None, 1),
+            ("quic", "quic_short_header_decode", "quic_short_hdr.bin", &p.short_wire, None, 1),
+        ])
+    }
     fn main() {
         let Some((cli, pre)) = init_proto_cli("h3bench") else { return };
         let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", !cli.tsv && !cli.base.json, 46, Duration::from_millis(120), Duration::from_millis(80), 7, 256));
         verify_all(&p);
-        if let Some(dir) = &cli.export_payloads {
-            export_manifest_payloads(dir, &[("h3", "marb-h3-qpack-req-secure", "h3_qpack_req_secure.bin", &p.secure_12_block, SECURE_REQ_12.len()), ("h3", "qpack_static", "h3_qpack_static.bin", &p.static_block, STATIC_HEADERS.len())]).unwrap_or_else(die_arg);
-        }
+        if let Some(dir) = &cli.export_payloads { export_h3_payloads(dir, &p).unwrap_or_else(die_arg); }
         run_all(&mut r, &p);
         let tsv = cli.tsv.then(|| format_tsv_simple(&r.report));
         finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), tsv.as_deref());
@@ -142,6 +154,14 @@ mod tests {
     use super::*;
     items! {
         #[test] fn h3_payloads_verify_cleanly() { verify_all(&H3Payloads::build()); }
+        #[test] fn h3_export_payloads_writes_manifest_and_init_files() {
+            let dir = std::env::temp_dir().join(format!("marb_h3_export_{}", std::process::id()));
+            export_h3_payloads(&dir, &H3Payloads::build()).unwrap();
+            let man = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
+            assert!(man.contains("marb-h3-qpack-req-secure") && man.contains("qpack_warm_dyn") && man.contains("marb-h3-frame-data-large"));
+            assert!(dir.join("h3_qpack_warm_dyn.bin.init").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         #[test] fn h3bench_records_required_keys_tsv_and_baseline_gate() {
             let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", false, 46, Duration::ZERO, Duration::from_micros(100), 1, 1));
             run_all(&mut r, &p);
