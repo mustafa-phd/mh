@@ -104,9 +104,9 @@ impl FrameHeader {
     /// Decodes a 9-byte HTTP/2 frame header from the start of `buf`.
     #[inline(always)]
     pub fn decode(buf: &[u8]) -> Result<Self, H2Error> {
-        let hdr = buf.get(..FRAME_HEADER_LEN).ok_or(H2Error::Incomplete)?;
-        let length = ((hdr[0] as u32) << 16) | ((hdr[1] as u32) << 8) | (hdr[2] as u32);
-        Ok(Self { length, frame_type: FrameType::from_u8(hdr[3]), flags: hdr[4], stream_id: be_u32(&hdr[5..9]) & STREAM_ID_MASK })
+        let &[b0, b1, b2, ty, flags, s0, s1, s2, s3] = buf.first_chunk::<FRAME_HEADER_LEN>().ok_or(H2Error::Incomplete)?;
+        let length = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        Ok(Self { length, frame_type: FrameType::from_u8(ty), flags, stream_id: u32::from_be_bytes([s0, s1, s2, s3]) & STREAM_ID_MASK })
     }
 
     /// Encodes this 9-byte frame header into `dst`.
@@ -245,6 +245,7 @@ fn strip_padding(payload: &[u8], padded: bool) -> Result<(&[u8], u8), H2Error> {
 }
 
 /// Parses a single HTTP/2 frame from `buf`, enforcing `max_frame_size` and RFC 9113 framing rules.
+#[inline]
 pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
     let header = FrameHeader::decode(buf)?;
     ensure!(header.length <= max_frame_size, H2Error::FrameSizeError);
@@ -286,7 +287,16 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
             ensure!(sid == 0, H2Error::InvalidStreamId);
             let ack = header.is_ack();
             ensure!((ack && payload.is_empty()) || (!ack && payload.len().is_multiple_of(6)), H2Error::FrameSizeError);
-            SettingsIter::new(payload).try_for_each(|e| e.map(|_| ()))?;
+            for c in payload.as_chunks::<6>().0 {
+                let id = u16::from_be_bytes([c[0], c[1]]);
+                let val = be_u32(&c[2..6]);
+                match id {
+                    0x2 if val > 1 => return Err(H2Error::ProtocolError),
+                    0x4 if val > MAX_WINDOW_SIZE => return Err(H2Error::FlowControlError),
+                    0x5 if !(MIN_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&val) => return Err(H2Error::ProtocolError),
+                    _ => {}
+                }
+            }
             Frame::Settings { ack, payload }
         }
         FrameType::PushPromise => {

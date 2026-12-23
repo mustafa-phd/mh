@@ -341,20 +341,30 @@ pub fn validate_h2_request(scratch: &HeaderBlockScratch, cfg: &SecureConfig) -> 
         let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf));
         if name.first() == Some(&b':') {
             ensure!(in_pseudo, H2Error::InvalidPseudoHeader);
-            validate_h2_value(value, cfg)?;
+            ensure!(value.len() <= cfg.max_value, H2Error::HeaderSecurity(SecureError::TooLarge));
             match name {
                 b":method" => {
                     ensure!(method.is_none(), H2Error::InvalidPseudoHeader);
-                    validate_method(buf, h.value, cfg)?;
+                    if let Err(e) = validate_method(buf, h.value, cfg) {
+                        validate_h2_value(value, cfg)?;
+                        return Err(e.into());
+                    }
                     method = Some(h.value);
                 }
                 b":scheme" => {
-                    ensure!(scheme.is_none() && scheme_valid(value), H2Error::InvalidPseudoHeader);
+                    ensure!(scheme.is_none(), H2Error::InvalidPseudoHeader);
+                    if !scheme_valid(value) {
+                        validate_h2_value(value, cfg)?;
+                        return Err(H2Error::InvalidPseudoHeader);
+                    }
                     scheme = Some(h.value);
                 }
                 b":authority" => {
                     ensure!(authority.is_none(), H2Error::InvalidPseudoHeader);
-                    ensure!(host_valid(value), H2Error::HeaderSecurity(SecureError::MalformedHost));
+                    if !host_valid(value) {
+                        validate_h2_value(value, cfg)?;
+                        return Err(H2Error::HeaderSecurity(SecureError::MalformedHost));
+                    }
                     authority = Some(h.value);
                 }
                 b":path" => {
@@ -390,7 +400,11 @@ pub fn validate_h2_request(scratch: &HeaderBlockScratch, cfg: &SecureConfig) -> 
         ensure!(content_length.is_none(), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
     } else {
         ensure!(scheme.is_some(), H2Error::InvalidPseudoHeader);
-        path_valid(path.ok_or(H2Error::InvalidPseudoHeader)?.as_slice(buf), method_bytes, cfg)?;
+        let path_bytes = path.ok_or(H2Error::InvalidPseudoHeader)?.as_slice(buf);
+        if let Err(e) = path_valid(path_bytes, method_bytes, cfg) {
+            validate_h2_value(path_bytes, cfg)?;
+            return Err(e);
+        }
     }
     if let (Some(a), Some(h)) = (authority, host) {
         ensure!(a.as_slice(buf).eq_ignore_ascii_case(h.as_slice(buf)), H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch));

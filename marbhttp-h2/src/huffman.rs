@@ -70,11 +70,7 @@ const fn build_tables() -> HuffmanTables {
         if l0 != 0 {
             let rem = 12 - l0;
             let (s1, l1) = if rem >= 5 { one[(idx << l0) & 0xFFF] } else { (0, 0) };
-            fast12[idx] = if l1 != 0 && l1 <= rem {
-                (s0 as u32) | ((s1 as u32) << 8) | ((l0 as u32) << 16) | (2u32 << 20) | (((l0 + l1) as u32) << 24)
-            } else {
-                (s0 as u32) | ((l0 as u32) << 16) | (1u32 << 20) | ((l0 as u32) << 24)
-            };
+            fast12[idx] = if l1 != 0 && l1 <= rem { (s0 as u32) | ((s1 as u32) << 8) | ((l0 as u32) << 16) | (1u32 << 20) | (((l0 + l1) as u32) << 24) } else { (s0 as u32) | ((l0 as u32) << 16) | ((l0 as u32) << 24) };
         }
         idx += 1;
     }
@@ -213,7 +209,6 @@ fn flush_staging(staging: &[u8; 64], w: &mut usize, out: &mut Vec<u8>, start_len
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`.
 ///
 /// Rejects embedded EOS symbols, non-`1` padding bits, padding > 7 bits, and outputs exceeding `max_out_len`.
-#[inline]
 pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> {
     let start_len = out.len();
     let max_possible = input.len().saturating_mul(8) / 5;
@@ -225,6 +220,12 @@ pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Re
     let (fast12, mut bits, mut avail, mut rem, mut staging, mut w) = (&TABLES.fast12, 0u64, 0u32, input, [0u8; 64], 0usize);
     if let Some((chunk, next)) = rem.split_first_chunk::<8>() {
         (bits, avail, rem) = (u64::from_be_bytes(*chunk), 64, next);
+    } else {
+        while let Some((&b, next)) = rem.split_first() {
+            bits |= (b as u64) << (56 - avail);
+            avail += 8;
+            rem = next;
+        }
     }
 
     macro_rules! maybe_flush {
@@ -238,38 +239,59 @@ pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Re
         ($e:expr, $shift:expr) => {
             staging[w] = $e as u8;
             staging[w + 1] = ($e >> 8) as u8;
-            w += (($e >> 20) & 3) as usize;
+            w += 1 + (($e >> 20) & 1) as usize;
             bits <<= $shift;
             avail -= $shift;
         };
     }
 
     loop {
-        if avail <= 32 {
-            if let Some((chunk, next)) = rem.split_first_chunk::<4>() {
-                bits |= (u32::from_be_bytes(*chunk) as u64) << (32 - avail);
-                avail += 32;
-                rem = next;
-            }
-        }
-        while avail <= 56 {
-            let Some((&b, next)) = rem.split_first() else { break };
-            bits |= (b as u64) << (56 - avail);
-            avail += 8;
-            rem = next;
-        }
+        let mut hit_slow = false;
         while avail >= 24 {
             let e1 = fast12[(bits >> 52) as usize];
             if e1 == 0 {
+                hit_slow = true;
                 break;
             }
             maybe_flush!(60);
             emit_fast!(e1, e1 >> 24);
             let e2 = fast12[(bits >> 52) as usize];
             if e2 == 0 {
+                hit_slow = true;
                 break;
             }
             emit_fast!(e2, e2 >> 24);
+        }
+        if !rem.is_empty() && avail <= 56 {
+            if let Some(chunk) = rem.first_chunk::<8>() {
+                let next8 = u64::from_be_bytes(*chunk);
+                if avail == 0 {
+                    (bits, avail, rem) = (next8, 64, &rem[8..]);
+                } else {
+                    let consume = ((64 - avail) >> 3) as usize;
+                    let add_bits = (consume as u32) << 3;
+                    bits |= (next8 & (!0u64 << (64 - add_bits))) >> avail;
+                    avail += add_bits;
+                    rem = &rem[consume..];
+                }
+            } else {
+                if avail <= 32 {
+                    if let Some((chunk, next)) = rem.split_first_chunk::<4>() {
+                        bits |= (u32::from_be_bytes(*chunk) as u64) << (32 - avail);
+                        avail += 32;
+                        rem = next;
+                    }
+                }
+                while avail <= 56 {
+                    let Some((&b, next)) = rem.split_first() else { break };
+                    bits |= (b as u64) << (56 - avail);
+                    avail += 8;
+                    rem = next;
+                }
+            }
+            if !hit_slow && avail >= 24 {
+                continue;
+            }
         }
         while avail >= 12 {
             let e = fast12[(bits >> 52) as usize];
