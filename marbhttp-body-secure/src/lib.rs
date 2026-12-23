@@ -18,11 +18,30 @@
 //! let Step::End { trailers, .. } = dec.step(&wire[consumed..]).unwrap() else { unreachable!() };
 //! assert_eq!(trailers, b"X-Digest: sha256\r\n");
 //! ```
+//! # Validating trailers and iterating with `SecureTrailerIter`
+//! ```
+//! use marbhttp_body_secure::{SecureBodyConfig, SecureBodyError, SecureTrailerIter, Trailer, validate_trailers};
+//! let cfg = SecureBodyConfig::new();
+//! let raw = b"X-Digest: sha256=abc\r\n";
+//! assert_eq!(validate_trailers(raw, &cfg), Ok(()));
+//! let mut it = SecureTrailerIter::new(raw, cfg);
+//! assert_eq!(it.next(), Some(Ok(Trailer { name: b"X-Digest", value: b"sha256=abc" })));
+//! assert_eq!(validate_trailers(b"Content-Length: 5\r\n", &cfg), Err(SecureBodyError::TrailerFramingHeader));
+//! ```
+//!
+//! # In-place secure chunked decoding
+//! ```
+//! use marbhttp_body_secure::{SecureBodyConfig, decode_secure_chunked_in_place};
+//! let mut buf = *b"5\r\nhello\r\n0\r\nX-Check: ok\r\n\r\n";
+//! let dec = decode_secure_chunked_in_place(&mut buf, &SecureBodyConfig::new()).unwrap();
+//! assert_eq!(dec.body(&buf), b"hello");
+//! assert_eq!(dec.trailers(&buf), b"X-Check: ok\r\n");
+//! ```
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 use marbhttp_body::{_guard as g, response_has_no_body, trailer_step_parts, trim_ows, BodyError as BE, BodyPolicy};
 pub use marbhttp_body::{DecodedChunked, Frame, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};
-use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17, word_has_mask, NAME_HOST};
+use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17, NAME_HOST};
 use marbhttp_header_secure::{normalized_eq_security, stripped_eq_security, value_control_free, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
 use {RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE, SecureFraming as SF};
 type R<T> = Result<T, SE>;
@@ -38,11 +57,11 @@ marbhttp_body::_define_types! { @config #[doc = "Secure-by-default body decoding
 marbhttp_body::_define_types! { @enum #[doc = "Body framing decided from a validated secure head outcome."] pub enum SecureFraming { NoBody, ContentLength(u64), Chunked, CloseDelimited } }
 marbhttp_body::_define_types! { @items
     #[inline(always)] fn decide(cl: Option<u64>, ch: bool, def: SF) -> R<SF> { match (ch, cl) { (true, Some(_)) => Err(SE::FramingConflict), (true, None) => Ok(SF::Chunked), (false, c) => Ok(c.map_or(def, SF::ContentLength)) } }
-    #[inline] pub fn framing_from_secure_outcome(o: &SO) -> R<SF> { decide(o.content_length, o.is_chunked, SF::NoBody) }
-    #[inline] pub fn framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16) -> R<SF> { framing_from_secure_response_for_method(cl, ch, st, RM::Other) }
-    #[inline] pub fn framing_from_secure_response_outcome(o: &SRO) -> R<SF> { framing_from_secure_response(o.content_length, o.is_chunked, o.code) }
-    #[inline] pub fn framing_from_secure_response_for_method(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> { if response_has_no_body(st, m) { Ok(SF::NoBody) } else { decide(cl, ch, SF::CloseDelimited) } }
-    #[inline] pub fn framing_from_secure_response_outcome_for_method(o: &SRO, m: RM) -> R<SF> { framing_from_secure_response_for_method(o.content_length, o.is_chunked, o.code, m) }
+    #[doc = "Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)."] #[inline] pub fn framing_from_secure_outcome(o: &SO) -> R<SF> { decide(o.content_length, o.is_chunked, SF::NoBody) }
+    #[doc = "Decides secure response body framing from Content-Length, chunked flag, and status code."] #[inline] pub fn framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16) -> R<SF> { framing_from_secure_response_for_method(cl, ch, st, RM::Other) }
+    #[doc = "Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome)."] #[inline] pub fn framing_from_secure_response_outcome(o: &SRO) -> R<SF> { framing_from_secure_response(o.content_length, o.is_chunked, o.code) }
+    #[doc = "Decides secure response body framing accounting for the originating [`RequestMethod`]."] #[inline] pub fn framing_from_secure_response_for_method(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> { if response_has_no_body(st, m) { Ok(SF::NoBody) } else { decide(cl, ch, SF::CloseDelimited) } }
+    #[doc = "Decides secure response body framing from a [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and [`RequestMethod`]."] #[inline] pub fn framing_from_secure_response_outcome_for_method(o: &SRO, m: RM) -> R<SF> { framing_from_secure_response_for_method(o.content_length, o.is_chunked, o.code, m) }
     const SWAR_LO: u64 = 0x0101_0101_0101_0101;
     const SWAR_HI: u64 = 0x8080_8080_8080_8080;
     const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
@@ -67,12 +86,12 @@ fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usi
 }
 
 /// Bounded LUT name scan + 3-constant 8-byte SWAR value scan for one secure trailer line.
-#[inline]
+#[inline(always)]
 fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
     g!(@e count <= c.max_trailers, SE::MalformedTrailer);
     let scan_end = s.len().min(c.max_trailer_line);
     let (ns, mut col) = (&s[..scan_end.min(257)], 0usize);
-    while col + 4 <= ns.len() && ns[col..col + 4].iter().all(|&b| TCHAR_NO_UNDERSCORE[b as usize]) {
+    while col + 4 <= ns.len() && (TCHAR_NO_UNDERSCORE[ns[col] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 1] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 2] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 3] as usize]) {
         col += 4;
     }
     while col < ns.len() && TCHAR_NO_UNDERSCORE[ns[col] as usize] {
@@ -80,21 +99,28 @@ fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
     }
     g!(col != 0 && col <= 256 && col < scan_end && s[col] == b':', scan_and_validate_trailer_line_slow(s, c));
     let (chunks, rem) = s[col + 1..scan_end].as_chunks::<8>();
-    let (mut bad_ctrl, mut off, mut eol) = (0u64, col + 1, usize::MAX);
+    let (mut bad_ctrl, mut off, mut eol) = (0u8, col + 1, usize::MAX);
     for chunk in chunks {
         let vw = u64::from_le_bytes(*chunk);
         let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
         if ctrl != 0 {
-            let vcrlf = word_has_mask(vw, b'\r') | word_has_mask(vw, b'\n');
-            if vcrlf != 0 {
-                let ew = (vcrlf.trailing_zeros() >> 3) as usize;
-                if ew > 0 {
-                    bad_ctrl |= ctrl & ((1u64 << (ew * 8)) - 1);
-                }
-                eol = off + ew;
+            let mut j = (ctrl.trailing_zeros() >> 3) as usize;
+            if chunk[j] == b'\r' || chunk[j] == b'\n' {
+                eol = off + j;
                 break;
             }
-            bad_ctrl |= ctrl;
+            bad_ctrl = 1;
+            j += 1;
+            while j < 8 {
+                if chunk[j] == b'\r' || chunk[j] == b'\n' {
+                    eol = off + j;
+                    break;
+                }
+                j += 1;
+            }
+            if eol != usize::MAX {
+                break;
+            }
         }
         off += 8;
     }
@@ -105,7 +131,7 @@ fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
                 break;
             }
             if !(0x20..=0x7E).contains(&b) {
-                bad_ctrl |= 1;
+                bad_ctrl = 1;
             }
         }
         g!(eol != usize::MAX, if scan_end >= s.len() { Err(SE::Incomplete) } else { scan_and_validate_trailer_line_slow(s, c) });
@@ -139,9 +165,9 @@ marbhttp_body::_define_body_api! { SecureBodyConfig, SecureBodyError, SecureFram
 }
 marbhttp_body::_define_types! { @items
     impl SecureBodyDecoder {
-        #[inline] pub fn from_secure_outcome(o: &SO, c: SC) -> R<Self> { Self::new(framing_from_secure_outcome(o)?, c) }
-        #[inline] pub fn from_secure_response_outcome(o: &SRO, c: SC) -> R<Self> { Self::new(framing_from_secure_response_outcome(o)?, c) }
-        #[inline] pub fn from_secure_response_outcome_for_method(o: &SRO, m: RequestMethod, c: SC) -> R<Self> { Self::new(framing_from_secure_response_outcome_for_method(o, m)?, c) }
+        #[doc = "Constructs a [`SecureBodyDecoder`] from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome)."] #[inline] pub fn from_secure_outcome(o: &SO, c: SC) -> R<Self> { Self::new(framing_from_secure_outcome(o)?, c) }
+        #[doc = "Constructs a [`SecureBodyDecoder`] from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome)."] #[inline] pub fn from_secure_response_outcome(o: &SRO, c: SC) -> R<Self> { Self::new(framing_from_secure_response_outcome(o)?, c) }
+        #[doc = "Constructs a [`SecureBodyDecoder`] from a [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and [`RequestMethod`]."] #[inline] pub fn from_secure_response_outcome_for_method(o: &SRO, m: RequestMethod, c: SC) -> R<Self> { Self::new(framing_from_secure_response_outcome_for_method(o, m)?, c) }
     }
 }
 
@@ -189,7 +215,7 @@ mod tests {
         test_shared_streaming_dos_and_resets(c, C::new().with_max_body(4 * 1024 * 1024), rc);
         mk!(@rf 100, Some(5), false, Other => Ok(F::NoBody); 204, Some(5), false, Other => Ok(F::NoBody); 304, Some(5), true, Other => Ok(F::NoBody); 200, Some(9), false, Head => Ok(F::NoBody); 200, Some(9), false, Connect => Ok(F::NoBody); 407, Some(15), false, Connect => Ok(F::ContentLength(15)); 200, None, true, Other => Ok(F::Chunked); 200, None, false, Other => Ok(F::CloseDelimited); 200, Some(5), true, Other => Err(E::FramingConflict));
         let mut d = SecureBodyDecoder::from_secure_outcome(&mk!(@req None, true), rc).unwrap();
-        marbhttp_body::_body_test_harness!(@eq framing_from_secure_outcome(&mk!(@req None, false)) => Ok(F::NoBody); framing_from_secure_outcome(&mk!(@req Some(7), false)) => Ok(F::ContentLength(7)); framing_from_secure_outcome(&mk!(@req Some(7), true)) => Err(E::FramingConflict); framing_from_secure_response_outcome(&mk!(@resp 200, None, true)) => Ok(F::Chunked); d.step(b"0\r\nX_Bad: 1\r\n\r\n") => Err(E::TrailerUnderscore); d.reset(F::ContentLength(99)) => Err(E::BodyTooLarge); d.framing() => F::NoBody; d.is_done() => true; SecureBodyDecoder::from_secure_response_outcome(&mk!(@resp 200, None, true), rc).unwrap().framing() => F::Chunked; SecureBodyDecoder::from_secure_response_outcome_for_method(&mk!(@resp 200, None, true), M::Head, rc).unwrap().framing() => F::NoBody);
+        marbhttp_body::_body_test_harness!(@eq framing_from_secure_outcome(&mk!(@req None, false)) => Ok(F::NoBody); framing_from_secure_outcome(&mk!(@req Some(7), false)) => Ok(F::ContentLength(7)); framing_from_secure_outcome(&mk!(@req Some(7), true)) => Err(E::FramingConflict); framing_from_secure_response_outcome(&mk!(@resp 200, None, true)) => Ok(F::Chunked); d.step(b"0\r\nX_Bad: 1\r\n\r\n") => Err(E::TrailerUnderscore); d.reset(F::Chunked) => Ok(()); drive_uni(&mut d, b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\n", 3, false).unwrap() => (b"hi".to_vec(), 21, b"X-Ok: 1\r\n".to_vec()); d.reset(F::ContentLength(99)) => Err(E::BodyTooLarge); d.framing() => F::NoBody; d.is_done() => true; SecureBodyDecoder::from_secure_response_outcome(&mk!(@resp 200, None, true), rc).unwrap().framing() => F::Chunked; SecureBodyDecoder::from_secure_response_outcome_for_method(&mk!(@resp 200, None, true), M::Head, rc).unwrap().framing() => F::NoBody);
         marbhttp_body::_body_test_harness!(@disp E; Incomplete; BodyTooLarge; MalformedChunkSize; ChunkSizeOverflow; MalformedChunkExtension; MissingChunkTerminator; MalformedTrailer; TrailerFramingHeader; TrailerUnderscore; TrailerMalformedName; TrailerMalformedValue; FramingConflict; MalformedContentLength; OverheadTooLarge);
         assert!(core::mem::size_of::<SecureChunkedDecoder>() <= 104 && core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104 && core::mem::size_of::<SecureBodyDecoder>() < 144);
     }
