@@ -32,35 +32,24 @@ static size_t decode_once(void *vctx) {
     return count;
 }
 
-int main(int argc, char **argv) {
-    BenchPayload payloads[BENCH_MAX_PAYLOADS];
-    size_t count = 0;
-    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
-    if (rc != 0) {
-        return rc;
-    }
+static int init_ctx(void *vctx) {
+    LsHpackCtx *ctx = (LsHpackCtx *)vctx;
+    lshpack_dec_init(&ctx->dec);
+    return 0;
+}
 
+static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
+    LsHpackCtx *ctx = (LsHpackCtx *)vctx;
+    ctx->buf = buf;
+    ctx->len = len;
+}
+
+static void cleanup_ctx(void *vctx) {
+    lshpack_dec_cleanup(&((LsHpackCtx *)vctx)->dec);
+}
+
+int main(int argc, char **argv) {
     LsHpackCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    lshpack_dec_init(&ctx.dec);
-
-    bench_print_header();
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, "h2") != 0) {
-            continue;
-        }
-        ctx.buf = payloads[i].buf;
-        ctx.len = payloads[i].wire_bytes;
-        if (decode_once(&ctx) == 0) {
-            fprintf(stderr, "PARITY FAIL [ls-hpack] on %s\n", payloads[i].name);
-            lshpack_dec_cleanup(&ctx.dec);
-            bench_free_payloads(payloads, count);
-            return 1;
-        }
-        bench_run_timing("h2", payloads[i].name, "ls-hpack", payloads[i].wire_bytes, decode_once, &ctx);
-    }
-
-    lshpack_dec_cleanup(&ctx.dec);
-    bench_free_payloads(payloads, count);
-    return 0;
+    return bench_run_codec_suite(argc, argv, "h2", "ls-hpack", init_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
 }

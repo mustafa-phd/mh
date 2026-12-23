@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CACHE_DIR="${REPO_ROOT}/target/competitors-h2-h3-cache"
+PAYLOAD_DIR="${CACHE_DIR}/payloads"
 SRC_DIR="${CACHE_DIR}/src"
 BUILD_DIR="${CACHE_DIR}/build"
 RESULT_DIR="${CACHE_DIR}/results"
@@ -21,8 +22,8 @@ usage() {
 Usage: bench/competitors_ext/run_h2_h3.sh [OPTIONS]
 
 Benchmarks marbhttp-h2 and marbhttp-h3 head-to-head against pinned HTTP/2 and HTTP/3
-competitors from مصادر2.txt and مصادر3.txt. All fetched sources and build artifacts
-are stored under gitignored target/competitors-h2-h3-cache/.
+competitors from مصادر2.txt and مصادر3.txt. All fetched sources and build
+artifacts are stored under gitignored target/competitors-h2-h3-cache/.
 
 Options:
   --protocol <h2|h3|all>      Protocol suite to run (default: all).
@@ -41,16 +42,6 @@ EOF
 
 # shellcheck source=bench/competitors_ext/common.sh
 source "${SCRIPT_DIR}/common.sh"
-
-is_known_competitor() {
-    local target="$1"
-    for known in "${ALL_COMPETITORS[@]}"; do
-        if [[ "${target}" == "${known}" ]]; then
-            return 0
-        fi
-    done
-    return 1
-}
 
 competitor_protocol() {
     case "$1" in
@@ -77,37 +68,89 @@ emit_skipped_h2_h3() {
     } > "${out_tsv}"
 }
 
-fetch_git_pinned_h2_h3() {
-    local name="$1"
-    local spec=""
-    spec="$(load_git_source_spec "${name}" "${SCRIPT_DIR}/sources.json")" || return 1
-    local url=""
-    local sha=""
-    IFS=$'\t' read -r url sha <<< "${spec}"
-    local dest="${SRC_DIR}/${name}"
+build_and_run_c_h2_h3() {
+    local comp="$1"
+    local proto="$2"
+    local out_tsv="$3"
+    local src="${SRC_DIR}/${comp}"
+    local bin="${BUILD_DIR}/${comp}_bench"
+    local pdir="${PAYLOAD_DIR}/${proto}"
 
-    if [[ -f "${dest}/.pinned_ref" ]] && [[ "$(cat "${dest}/.pinned_ref")" == "${sha}" ]]; then
+    if [[ -z "${CC_BIN}" ]]; then
+        echo "[skip] ${comp}: no C compiler (gcc/clang) found in PATH" >&2
+        emit_skipped_h2_h3 "${proto}" "${comp}" "missing_c_compiler" "${out_tsv}"
         return 0
     fi
-    if [[ ${OFFLINE} -eq 1 ]]; then
-        return 2
-    fi
-    if ! command -v git >/dev/null 2>&1; then
-        return 3
-    fi
-    echo "[fetch] ${name} @ ${sha:0:12}..." >&2
-    rm -rf "${dest}"
-    mkdir -p "${dest}"
-    git -C "${dest}" init -q
-    git -C "${dest}" remote add origin "${url}"
-    git -C "${dest}" fetch --depth 1 -q origin "${sha}"
-    git -C "${dest}" checkout -q FETCH_HEAD
-    echo "${sha}" > "${dest}/.pinned_ref"
+
+    case "${comp}" in
+        ls-hpack)
+            local extra_src=()
+            [[ -f "${src}/deps/xxhash/xxhash.c" ]] && extra_src+=("${src}/deps/xxhash/xxhash.c")
+            echo "[build] ls-hpack (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native \
+                -I"${SCRIPT_DIR}/common" \
+                -I"${src}" \
+                -I"${src}/deps/xxhash" \
+                "${SCRIPT_DIR}/ls-hpack/bench.c" \
+                "${src}/lshpack.c" \
+                "${extra_src[@]}" \
+                -o "${bin}"
+            ;;
+        ls-qpack)
+            local extra_src=()
+            [[ -f "${src}/deps/xxhash/xxhash.c" ]] && extra_src+=("${src}/deps/xxhash/xxhash.c")
+            echo "[build] ls-qpack (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native \
+                -I"${SCRIPT_DIR}/common" \
+                -I"${src}" \
+                -I"${src}/deps/xxhash" \
+                "${SCRIPT_DIR}/ls-qpack/bench.c" \
+                "${src}/lsqpack.c" \
+                "${extra_src[@]}" \
+                -o "${bin}"
+            ;;
+        nghttp2|nghttp3)
+            if [[ -z "${CMAKE_BIN}" ]]; then
+                echo "[skip] ${comp}: 'cmake' not found in PATH" >&2
+                emit_skipped_h2_h3 "${proto}" "${comp}" "missing_cmake" "${out_tsv}"
+                return 0
+            fi
+            local bdir="${BUILD_DIR}/${comp}-cmake"
+            local lib_a="${bdir}/lib/lib${comp}.a"
+            if [[ ! -f "${lib_a}" ]]; then
+                echo "[build] ${comp} static library via cmake..." >&2
+                "${CMAKE_BIN}" -S "${src}" -B "${bdir}" \
+                    -DCMAKE_BUILD_TYPE=Release \
+                    -DENABLE_LIB_ONLY=ON \
+                    -DENABLE_DOC=OFF \
+                    -DBUILD_TESTING=OFF \
+                    -DBUILD_SHARED_LIBS=OFF \
+                    -DBUILD_STATIC_LIBS=ON >&2
+                "${CMAKE_BIN}" --build "${bdir}" --parallel >&2
+            fi
+            echo "[build] ${comp} harness (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native \
+                -I"${SCRIPT_DIR}/common" \
+                -I"${bdir}/lib/includes" \
+                -I"${src}/lib/includes" \
+                "${SCRIPT_DIR}/${comp}/bench.c" \
+                "${lib_a}" \
+                -o "${bin}"
+            ;;
+    esac
+
+    echo "[run]   ${comp}..." >&2
+    "${bin}" "${pdir}" > "${out_tsv}"
 }
 
 main() {
     local MERGE_ARGS=()
+    local CONSUMED_SHIFT=0
     while [[ $# -gt 0 ]]; do
+        if consume_merge_flag "$@"; then
+            shift "${CONSUMED_SHIFT}"
+            continue
+        fi
         case "$1" in
             --protocol)
                 if [[ $# -lt 2 || -z "$2" ]]; then
@@ -127,28 +170,6 @@ main() {
                 ;;
             --offline)
                 OFFLINE=1
-                shift
-                ;;
-            --save-baseline|--compare-baseline|--max-regression-pct|--min-delta-ns)
-                if [[ $# -lt 2 || -z "$2" ]]; then
-                    echo "error: $1 requires a value" >&2
-                    exit 2
-                fi
-                MERGE_ARGS+=("$1" "$2")
-                shift 2
-                ;;
-            --save-baseline=*|--compare-baseline=*|--max-regression-pct=*|--min-delta-ns=*)
-                local flag_name="${1%%=*}"
-                local flag_val="${1#*=}"
-                if [[ -z "${flag_val}" ]]; then
-                    echo "error: ${flag_name} requires a value" >&2
-                    exit 2
-                fi
-                MERGE_ARGS+=("${flag_name}" "${flag_val}")
-                shift
-                ;;
-            --gate-all)
-                MERGE_ARGS+=("--gate-all")
                 shift
                 ;;
             -h|--help)
@@ -180,26 +201,14 @@ main() {
             SELECTED_COMPETITORS=("${ALL_COMPETITORS[@]}")
         fi
     else
-        for comp in "${SELECTED_COMPETITORS[@]}"; do
-            if ! is_known_competitor "${comp}"; then
-                echo "error: unknown competitor '${comp}' (valid: ${ALL_COMPETITORS[*]})" >&2
-                exit 2
-            fi
-        done
+        validate_competitor_list "${SELECTED_COMPETITORS[@]}" -- "${ALL_COMPETITORS[@]}"
     fi
 
-    PYTHON_BIN="$(command -v python3 || true)"
-    CARGO_BIN="$(command -v cargo || true)"
-    if [[ -z "${CARGO_BIN}" ]]; then
-        echo "error: 'cargo' not found in PATH" >&2
-        exit 1
-    fi
-    if [[ -z "${PYTHON_BIN}" ]]; then
-        echo "error: 'python3' not found in PATH" >&2
-        exit 1
-    fi
+    CC_BIN="$(detect_c_compiler)"
+    CMAKE_BIN="$(command -v cmake || true)"
+    require_base_tools
 
-    mkdir -p "${SRC_DIR}" "${BUILD_DIR}" "${RESULT_DIR}"
+    mkdir -p "${PAYLOAD_DIR}/h2" "${PAYLOAD_DIR}/h3" "${SRC_DIR}" "${BUILD_DIR}" "${RESULT_DIR}"
     rm -f "${RESULT_DIR}"/*.tsv
 
     local CARGO_FLAGS=(--release -p bench --manifest-path "${REPO_ROOT}/Cargo.toml")
@@ -208,9 +217,9 @@ main() {
     fi
 
     if [[ "${PROTOCOL}" == "h2" || "${PROTOCOL}" == "all" ]]; then
-        echo "[step] Running marbhttp-h2 baseline (h2bench --json)..." >&2
+        echo "[step] Running marbhttp-h2 baseline and exporting HPACK payloads..." >&2
         local h2_json="${RESULT_DIR}/h2bench.json"
-        cargo run "${CARGO_FLAGS[@]}" --bin h2bench -- --json > "${h2_json}"
+        cargo run "${CARGO_FLAGS[@]}" --bin h2bench -- --export-payloads "${PAYLOAD_DIR}/h2" --json > "${h2_json}"
         "${PYTHON_BIN}" - "${h2_json}" "${RESULT_DIR}/00_marb_h2.tsv" <<'PY'
 import json, sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -228,9 +237,9 @@ PY
     fi
 
     if [[ "${PROTOCOL}" == "h3" || "${PROTOCOL}" == "all" ]]; then
-        echo "[step] Running marbhttp-h3 baseline (h3bench --tsv)..." >&2
+        echo "[step] Running marbhttp-h3 baseline and exporting QPACK payloads..." >&2
         local h3_tsv="${RESULT_DIR}/h3bench.tsv"
-        cargo run "${CARGO_FLAGS[@]}" --bin h3bench -- --tsv > "${h3_tsv}"
+        cargo run "${CARGO_FLAGS[@]}" --bin h3bench -- --export-payloads "${PAYLOAD_DIR}/h3" --tsv > "${h3_tsv}"
         "${PYTHON_BIN}" - "${h3_tsv}" "${RESULT_DIR}/01_marb_h3.tsv" <<'PY'
 import sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -257,7 +266,7 @@ PY
         fi
         local out_tsv="${RESULT_DIR}/10_${comp}.tsv"
         local fetch_rc=0
-        fetch_git_pinned_h2_h3 "${comp}" || fetch_rc=$?
+        fetch_git_from_sources "${comp}" || fetch_rc=$?
         if [[ ${fetch_rc} -eq 2 ]]; then
             echo "[skip] ${comp}: --offline specified and cached source is missing" >&2
             emit_skipped_h2_h3 "${proto}" "${comp}" "offline_cache_missing" "${out_tsv}"
@@ -267,15 +276,20 @@ PY
             emit_skipped_h2_h3 "${proto}" "${comp}" "fetch_unavailable" "${out_tsv}"
             continue
         fi
-        # External native H2/H3 libraries require cmake/autoconf or BoringSSL toolchains;
-        # record skipped status cleanly when prebuilt headers/libs are not present.
-        echo "[skip] ${comp}: pinned source fetched to ${SRC_DIR}/${comp}; native build requires opt-in cmake/toolchain" >&2
-        emit_skipped_h2_h3 "${proto}" "${comp}" "requires_native_toolchain" "${out_tsv}"
+        case "${comp}" in
+            ls-hpack|ls-qpack|nghttp2|nghttp3)
+                build_and_run_c_h2_h3 "${comp}" "${proto}" "${out_tsv}"
+                ;;
+            *)
+                echo "[skip] ${comp}: pinned source fetched to ${SRC_DIR}/${comp}; standalone harness not yet wired" >&2
+                emit_skipped_h2_h3 "${proto}" "${comp}" "no_standalone_harness" "${out_tsv}"
+                ;;
+        esac
     done
 
     echo "[step] Merging H2/H3 benchmark report..." >&2
     local merge_rc=0
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/merge_report.py" "${MERGE_ARGS[@]}" "${RESULT_DIR}"/*.tsv || merge_rc=$?
+    run_merge_report || merge_rc=$?
     exit "${merge_rc}"
 }
 

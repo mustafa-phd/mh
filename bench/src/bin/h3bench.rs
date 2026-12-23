@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::time::Duration;
 
-use bench::{baseline_usage_options, die_arg, finish_or_exit_ext, format_tsv_simple, items, preload_baseline, BaselineCli, TableRunner};
+use bench::{die_arg, export_manifest_payloads, finish_or_exit_ext, format_tsv_simple, init_proto_cli, items, TableRunner};
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType,
     QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QUIC_VERSION_1,
@@ -21,16 +21,6 @@ items! {
     ];
     const DCID: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08";
     const SCID: &[u8] = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22";
-    #[derive(Debug, Clone, Default)] struct H3Cli { tsv: bool, base: BaselineCli }
-    fn parse_h3_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<H3Cli, String> {
-        let (args, mut cli, mut i): (Vec<String>, _, _) = (args.into_iter().map(|s| s.as_ref().to_string()).collect(), H3Cli::default(), 0);
-        while i < args.len() {
-            if args[i] == "--tsv" { cli.tsv = true; } else if !cli.base.try_consume_flag(&args, &mut i)? { return Err(format!("unknown argument '{}'", args[i])); }
-            i += 1;
-        }
-        if cli.tsv && cli.base.json { return Err("--tsv and --json are mutually exclusive".into()); }
-        Ok(cli)
-    }
     struct H3Payloads {
         vi_buf: [u8; 8], vi_len: usize, init_hdr: QuicPacketHeader<'static>, init_wire: Vec<u8>, short_hdr: QuicPacketHeader<'static>, short_wire: Vec<u8>,
         fh: H3FrameHeader, fh_wire: Vec<u8>, static_block: Vec<u8>, lit_block: Vec<u8>, secure_12_block: Vec<u8>, enc_stream: Vec<u8>, dyn_block: Vec<u8>, frame_data_large_wire: Vec<u8>, stream_wire: Vec<u8>,
@@ -58,6 +48,16 @@ items! {
             encode_h3_frame(&H3Frame::Data { payload: &payload }, &mut stream_wire).unwrap();
             Self { vi_buf, vi_len, init_hdr, init_wire, short_hdr, short_wire, fh, fh_wire, static_block, lit_block, secure_12_block, enc_stream, dyn_block, frame_data_large_wire, stream_wire }
         }
+    }
+    fn run_stress_h3_conn(stream_wire: &[u8], cfg: H3Config) -> usize {
+        let (mut conn, mut acc) = (H3Connection::new_established(cfg), 0usize);
+        for i in 0..8u64 {
+            let sid = i * 4;
+            let (ev1, n1) = conn.feed_request_frame(sid, stream_wire, true).unwrap();
+            let (ev2, n2) = conn.feed_request_frame(sid, &stream_wire[n1..], true).unwrap();
+            acc += match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() };
+        }
+        acc
     }
     fn demux_h3_frame_stream(wire: &[u8]) -> usize {
         let (mut pos, mut acc) = (0, 0usize);
@@ -89,6 +89,7 @@ items! {
         let (ev1, n1) = conn.feed_request_frame(0, &p.stream_wire, true).unwrap();
         let (ev2, n2) = conn.feed_request_frame(0, &p.stream_wire[n1..], true).unwrap();
         assert!(n1 + n2 == p.stream_wire.len() && matches!(ev1, H3Event::RequestHeaders { .. }) && matches!(ev2, H3Event::Data { data, .. } if data.len() == 64));
+        assert_eq!(run_stress_h3_conn(&p.stream_wire, H3Config::new()), 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64));
     }
     fn run_all(r: &mut TableRunner, p: &H3Payloads) {
         r.banner("marbhttp-h3 benchmark (zero external runtime deps, #![forbid(unsafe_code)])", 98);
@@ -121,13 +122,16 @@ items! {
             let (ev2, n2) = conn.feed_request_frame(0, black_box(&p.stream_wire[n1..]), true).unwrap();
             match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() }
         });
+        r.run("h3_stress_multistream", "stress 8-stream H3Connection", p.stream_wire.len() * 8, 1, || run_stress_h3_conn(black_box(&p.stream_wire), h3_cfg));
     }
     fn main() {
-        let cli = parse_h3_args(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.base.help { return eprintln!("Usage: h3bench [OPTIONS]\n\nOptions:\n  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n{}", baseline_usage_options()); }
-        let pre = preload_baseline(&cli.base, "h3bench").unwrap_or_else(die_arg);
+        let Some((cli, pre)) = init_proto_cli("h3bench") else { return };
         let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", !cli.tsv && !cli.base.json, 46, Duration::from_millis(120), Duration::from_millis(80), 7, 256));
-        verify_all(&p); run_all(&mut r, &p);
+        verify_all(&p);
+        if let Some(dir) = &cli.export_payloads {
+            export_manifest_payloads(dir, &[("h3", "marb-h3-qpack-req-secure", "h3_qpack_req_secure.bin", &p.secure_12_block, SECURE_REQ_12.len()), ("h3", "qpack_static", "h3_qpack_static.bin", &p.static_block, STATIC_HEADERS.len())]).unwrap_or_else(die_arg);
+        }
+        run_all(&mut r, &p);
         let tsv = cli.tsv.then(|| format_tsv_simple(&r.report));
         finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), tsv.as_deref());
     }
@@ -138,16 +142,11 @@ mod tests {
     use super::*;
     items! {
         #[test] fn h3_payloads_verify_cleanly() { verify_all(&H3Payloads::build()); }
-        #[test] fn h3_cli_parses_tsv_and_rejects_conflicts() {
-            let cli = parse_h3_args(["--tsv", "--compare-baseline", "/tmp/base.json"]).expect("valid tsv");
-            assert!(cli.tsv && !cli.base.json && cli.base.compare_baseline.as_deref().and_then(|p| p.to_str()) == Some("/tmp/base.json"));
-            assert!(parse_h3_args(["--tsv", "--json"]).is_err() && parse_h3_args(["--unknown-flag"]).is_err());
-        }
         #[test] fn h3bench_records_required_keys_tsv_and_baseline_gate() {
             let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", false, 46, Duration::ZERO, Duration::from_micros(100), 1, 1));
             run_all(&mut r, &p);
-            const KEYS: &[&str] = &["marb-h3-qpack-req-secure", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn"];
-            assert_eq!((r.report.binary.as_str(), r.report.schema_version, r.report.results.iter().map(|e| e.key.as_str()).collect::<Vec<_>>()), ("h3bench", bench::SCHEMA_VERSION, KEYS.to_vec()));
+            const KEYS: &[&str] = &["marb-h3-qpack-req-secure", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream"];
+            bench::assert_bench_report_contract(&r.report, "h3bench", KEYS);
             let tsv = format_tsv_simple(&r.report);
             let lines: Vec<&str> = tsv.lines().collect();
             assert_eq!((lines[0], lines.len()), ("workload\tns_per_op\tgibs", r.report.results.len() + 1));
@@ -157,11 +156,6 @@ mod tests {
                 let (ns, gibs): (f64, f64) = (cols[1].parse().expect("ns_per_op float"), cols[2].parse().expect("gibs float"));
                 assert!(ns.is_finite() && ns > 0.0 && gibs.is_finite() && gibs > 0.0);
             }
-            let parsed = bench::parse_json(&bench::format_json(&r.report).expect("valid JSON")).expect("round-trip JSON");
-            assert!(bench::compare_reports_with_gate_all(&parsed, &r.report, 5.0, 1.5, false).expect("compare ok").passed());
-            let mut reg = r.report.clone(); reg.results[0].ns_per_iter = parsed.results[0].ns_per_iter * 2.0 + 10.0;
-            let cf = bench::compare_reports_with_gate_all(&parsed, &reg, 5.0, 1.5, false).expect("compare fail");
-            assert!(!cf.passed() && cf.regressed_rows().len() == 1 && cf.regressed_rows()[0].key == "marb-h3-qpack-req-secure");
         }
     }
 }
