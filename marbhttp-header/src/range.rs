@@ -23,162 +23,73 @@ def_items! {
         #[inline] pub const fn resolve(self, entity_len: u64) -> Option<ResolvedByteRange> {
             if entity_len == 0 { return None; }
             let last = entity_len - 1;
-            let (start, end) = match self {
-                Self::FromTo(s, e) if s < entity_len => (s, if e < last { e } else { last }),
-                Self::From(s) if s < entity_len => (s, last),
-                Self::Suffix(n) if n > 0 => (entity_len.saturating_sub(n), last),
-                _ => return None,
-            };
+            let (start, end) = match self { Self::FromTo(s, e) if s < entity_len => (s, if e < last { e } else { last }), Self::From(s) if s < entity_len => (s, last), Self::Suffix(n) if n > 0 => (entity_len.saturating_sub(n), last), _ => return None };
             Some(ResolvedByteRange { start, end })
         }
+    }
+    #[inline(always)] fn trim_ows(mut s: &[u8]) -> &[u8] {
+        while let Some(&b) = s.first() { if b == b' ' || b == b'\t' { s = &s[1..]; } else { break; } }
+        while let Some(&b) = s.last() { if b == b' ' || b == b'\t' { s = &s[..s.len() - 1]; } else { break; } }
+        s
+    }
+    #[inline(always)] fn swar_parse_8_digits(chunk: [u8; 8]) -> Option<u64> {
+        let v = u64::from_le_bytes(chunk); let lo = v.wrapping_sub(0x3030_3030_3030_3030);
+        if ((lo | v.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080) != 0 { return None; }
+        let a = ((lo & 0x00ff_00ff_00ff_00ff).wrapping_mul(10)) + ((lo >> 8) & 0x00ff_00ff_00ff_00ff);
+        let b = ((a & 0x0000_ffff_0000_ffff).wrapping_mul(100)) + ((a >> 16) & 0x0000_ffff_0000_ffff);
+        Some(((b & 0x0000_0000_ffff_ffff).wrapping_mul(10_000)) + (b >> 32))
+    }
+    #[inline(always)] fn parse_u64_ascii(s: &[u8]) -> Result<u64, RangeError> {
+        ensure!(!s.is_empty(), RangeError::InvalidSyntax);
+        let (mut val, mut i) = (0u64, 0usize);
+        while i + 8 <= s.len() {
+            let p = &s[i..i + 8]; let d8 = swar_parse_8_digits([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]).ok_or(RangeError::InvalidSyntax)?;
+            val = val.checked_mul(100_000_000).and_then(|v| v.checked_add(d8)).ok_or(RangeError::Overflow)?; i += 8;
+        }
+        while i < s.len() {
+            let d = s[i].wrapping_sub(b'0'); ensure!(d <= 9, RangeError::InvalidSyntax);
+            val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?; i += 1;
+        }
+        Ok(val)
+    }
+    #[inline(always)] fn parse_single_spec(tok: &[u8]) -> Result<ByteRangeSpec, RangeError> {
+        let d = tok.iter().position(|&b| b == b'-').ok_or(RangeError::InvalidSyntax)?;
+        match (&tok[..d], &tok[d + 1..]) {
+            (b"", b"") => Err(RangeError::InvalidSyntax), (b"", r) => Ok(ByteRangeSpec::Suffix(parse_u64_ascii(r)?)), (l, b"") => Ok(ByteRangeSpec::From(parse_u64_ascii(l)?)),
+            (l, r) => { let (s, e) = (parse_u64_ascii(l)?, parse_u64_ascii(r)?); ensure!(s <= e, RangeError::InvalidBounds); Ok(ByteRangeSpec::FromTo(s, e)) }
+        }
+    }
+    #[derive(Clone, Debug)] pub struct ByteRangeIter<'a> { rest: &'a [u8], done: bool }
+    impl Iterator for ByteRangeIter<'_> {
+        type Item = Result<ByteRangeSpec, RangeError>;
+        #[inline] fn next(&mut self) -> Option<Self::Item> {
+            if self.done { return None; }
+            let s = trim_ows(self.rest);
+            let tok = match s.iter().position(|&b| b == b',') { Some(c) => { self.rest = &s[c + 1..]; trim_ows(&s[..c]) } None => { self.done = true; s } };
+            if tok.is_empty() { self.done = true; return Some(Err(RangeError::InvalidSyntax)); }
+            let res = parse_single_spec(tok); if res.is_err() { self.done = true; } Some(res)
+        }
+    }
+    impl core::iter::FusedIterator for ByteRangeIter<'_> {}
+    #[inline] pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
+        let s = trim_ows(input); ensure!(s.len() >= 6 && s[..5].eq_ignore_ascii_case(b"bytes") && s[5] == b'=', RangeError::InvalidUnit);
+        let rest = trim_ows(&s[6..]); ensure!(!rest.is_empty(), RangeError::Empty); Ok(ByteRangeIter { rest, done: false })
+    }
+    #[inline] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
+        let mut count = 0usize;
+        for item in parse_range_header(input)? { let spec = item?; ensure!(count < out.len(), RangeError::TooManyRanges); out[count] = spec; count += 1; }
+        Ok(count)
+    }
+    #[inline] pub fn resolve_byte_ranges(specs: &[ByteRangeSpec], entity_len: u64, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> {
+        let mut n = 0;
+        for &spec in specs { if let Some(r) = spec.resolve(entity_len) { ensure!(n < out.len(), RangeError::TooManyRanges); out[n] = r; n += 1; } }
+        Ok(n)
     }
 }
 def_err_enum!(pub enum RangeError {
     InvalidUnit => "invalid range unit", InvalidSyntax => "invalid byte range syntax", Overflow => "byte range integer overflow",
     InvalidBounds => "byte range start exceeds end", Empty => "empty range set", TooManyRanges => "too many byte ranges",
 });
-
-#[inline(always)]
-fn trim_ows(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b == b' ' || b == b'\t' {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b == b' ' || b == b'\t' {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-#[inline(always)]
-fn swar_parse_8_digits(chunk: [u8; 8]) -> Option<u64> {
-    let v = u64::from_le_bytes(chunk);
-    let lo = v.wrapping_sub(0x3030_3030_3030_3030);
-    if ((lo | v.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080) != 0 {
-        return None;
-    }
-    let a = ((lo & 0x00ff_00ff_00ff_00ff).wrapping_mul(10)) + ((lo >> 8) & 0x00ff_00ff_00ff_00ff);
-    let b = ((a & 0x0000_ffff_0000_ffff).wrapping_mul(100)) + ((a >> 16) & 0x0000_ffff_0000_ffff);
-    Some(((b & 0x0000_0000_ffff_ffff).wrapping_mul(10_000)) + (b >> 32))
-}
-
-#[inline(always)]
-fn parse_u64_ascii(s: &[u8]) -> Result<u64, RangeError> {
-    ensure!(!s.is_empty(), RangeError::InvalidSyntax);
-    let (mut val, mut i) = (0u64, 0usize);
-    while i + 8 <= s.len() {
-        let p = &s[i..i + 8];
-        let d8 = swar_parse_8_digits([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]).ok_or(RangeError::InvalidSyntax)?;
-        val = val.checked_mul(100_000_000).and_then(|v| v.checked_add(d8)).ok_or(RangeError::Overflow)?;
-        i += 8;
-    }
-    while i < s.len() {
-        let d = s[i].wrapping_sub(b'0');
-        ensure!(d <= 9, RangeError::InvalidSyntax);
-        val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?;
-        i += 1;
-    }
-    Ok(val)
-}
-
-#[inline(always)]
-fn parse_single_spec(tok: &[u8]) -> Result<ByteRangeSpec, RangeError> {
-    let d = tok.iter().position(|&b| b == b'-').ok_or(RangeError::InvalidSyntax)?;
-    match (&tok[..d], &tok[d + 1..]) {
-        (b"", b"") => Err(RangeError::InvalidSyntax),
-        (b"", r) => Ok(ByteRangeSpec::Suffix(parse_u64_ascii(r)?)),
-        (l, b"") => Ok(ByteRangeSpec::From(parse_u64_ascii(l)?)),
-        (l, r) => {
-            let (s, e) = (parse_u64_ascii(l)?, parse_u64_ascii(r)?);
-            if s > e {
-                Err(RangeError::InvalidBounds)
-            } else {
-                Ok(ByteRangeSpec::FromTo(s, e))
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ByteRangeIter<'a> {
-    rest: &'a [u8],
-    done: bool,
-}
-impl Iterator for ByteRangeIter<'_> {
-    type Item = Result<ByteRangeSpec, RangeError>;
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let s = trim_ows(self.rest);
-        if s.is_empty() {
-            self.done = true;
-            return Some(Err(RangeError::InvalidSyntax));
-        }
-        let tok = match s.iter().position(|&b| b == b',') {
-            Some(c) => {
-                self.rest = &s[c + 1..];
-                trim_ows(&s[..c])
-            }
-            None => {
-                self.done = true;
-                s
-            }
-        };
-        if tok.is_empty() {
-            self.done = true;
-            return Some(Err(RangeError::InvalidSyntax));
-        }
-        let res = parse_single_spec(tok);
-        if res.is_err() {
-            self.done = true;
-        }
-        Some(res)
-    }
-}
-impl core::iter::FusedIterator for ByteRangeIter<'_> {}
-
-#[inline]
-pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
-    let s = trim_ows(input);
-    ensure!(s.len() >= 6 && s[..5].eq_ignore_ascii_case(b"bytes") && s[5] == b'=', RangeError::InvalidUnit);
-    let rest = trim_ows(&s[6..]);
-    ensure!(!rest.is_empty(), RangeError::Empty);
-    Ok(ByteRangeIter { rest, done: false })
-}
-
-#[inline]
-pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-    let mut count = 0usize;
-    for item in parse_range_header(input)? {
-        let spec = item?;
-        ensure!(count < out.len(), RangeError::TooManyRanges);
-        out[count] = spec;
-        count += 1;
-    }
-    Ok(count)
-}
-
-#[inline]
-pub fn resolve_byte_ranges(specs: &[ByteRangeSpec], entity_len: u64, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> {
-    let mut n = 0;
-    for &spec in specs {
-        if let Some(r) = spec.resolve(entity_len) {
-            ensure!(n < out.len(), RangeError::TooManyRanges);
-            out[n] = r;
-            n += 1;
-        }
-    }
-    Ok(n)
-}
 
 #[cfg(test)]
 mod tests {

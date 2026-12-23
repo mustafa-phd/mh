@@ -20,42 +20,22 @@ use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, versio
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
 pub(crate) use def_items;
-macro_rules! ensure {
-    ($c:expr, $e:expr) => {
-        if !($c) {
-            return Err($e);
-        }
-    };
+def_items! {
+    macro_rules! ensure { ($c:expr, $e:expr) => { if !($c) { return Err($e); } }; }
+    pub(crate) use ensure;
+    macro_rules! def_err_enum {
+        ($v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
+            #[derive(Copy, Clone, PartialEq, Eq, Debug)] $v enum $n { $($k,)* }
+            impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
+            impl core::error::Error for $n {}
+        };
+    }
+    pub(crate) use def_err_enum;
+    macro_rules! make_lut { ($init:expr, |$i:ident| $body:expr) => {{ let (mut lut, mut $i) = ([$init; 256], 0usize); while $i < 256 { lut[$i] = $body; $i += 1; } lut }}; }
+    pub(crate) static TOKEN_MAP: [bool; 256] = make_lut!(false, |i| matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
+    pub(crate) static URI_MAP: [bool; 256] = make_lut!(false, |i| (i >= 0x21 && i != 0x7f) || i >= 0x80);
+    static HEX_LUT: [u8; 256] = make_lut!(0xFFu8, |i| match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF });
 }
-pub(crate) use ensure;
-macro_rules! def_err_enum {
-    ($v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
-        #[derive(Copy, Clone, PartialEq, Eq, Debug)] $v enum $n { $($k,)* }
-        impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
-        impl core::error::Error for $n {}
-    };
-}
-pub(crate) use def_err_enum;
-macro_rules! make_lut {
-    ($init:expr, |$i:ident| $body:expr) => {{
-        let (mut lut, mut $i) = ([$init; 256], 0usize);
-        while $i < 256 {
-            lut[$i] = $body;
-            $i += 1;
-        }
-        lut
-    }};
-}
-pub(crate) static TOKEN_MAP: [bool; 256] = make_lut!(false, |i| matches!(
-    i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-));
-pub(crate) static URI_MAP: [bool; 256] = make_lut!(false, |i| (i >= 0x21 && i != 0x7f) || i >= 0x80);
-static HEX_LUT: [u8; 256] = make_lut!(0xFFu8, |i| match i as u8 {
-    b'0'..=b'9' => i as u8 - b'0',
-    b'a'..=b'f' => i as u8 - b'a' + 10,
-    b'A'..=b'F' => i as u8 - b'A' + 10,
-    _ => 0xFF,
-});
 
 def_err_enum!(pub enum Error {
     HeaderName => "invalid header name", HeaderValue => "invalid header value", NewLine => "invalid new line",
@@ -75,18 +55,11 @@ def_items! {
     struct SliceSink<'b>(*mut Header<'b>, usize);
     impl<'b> HeaderSink<'b> for SliceSink<'b> {
         fn cap(&self) -> usize { self.1 }
-        fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) {
-            unsafe { self.0.add(idx).write(Header { name: str::from_utf8_unchecked(n.as_slice(buf)), value: v.as_slice(buf) }) };
-        }
+        fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) { unsafe { self.0.add(idx).write(Header { name: str::from_utf8_unchecked(n.as_slice(buf)), value: v.as_slice(buf) }) }; }
         fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
             let prev = unsafe { &mut (*self.0.add(idx)).value };
-            if prev.is_empty() {
-                while pos < vend && matches!(buf[pos], b' ' | b'\t') { pos += 1; }
-                *prev = &buf[pos..vend];
-            } else {
-                let off = prev.as_ptr() as usize - buf.as_ptr() as usize;
-                if vend > off { *prev = &buf[off..vend]; }
-            }
+            if prev.is_empty() { while pos < vend && matches!(buf[pos], b' ' | b'\t') { pos += 1; } *prev = &buf[pos..vend]; }
+            else { let off = prev.as_ptr() as usize - buf.as_ptr() as usize; if vend > off { *prev = &buf[off..vend]; } }
         }
     }
 }
@@ -122,18 +95,12 @@ macro_rules! def_strict_msg {
                 DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None)))
             }
             fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
-                let dst = (self.headers.as_mut_ptr(), self.headers.len());
-                match self.parse_core(buf, cfg, dst)? {
-                    Status::Complete((pos, c)) => { let o = core::mem::take(&mut self.headers); self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) }
-                    Status::Partial => Ok(Status::Partial),
-                }
+                let (p, l) = (self.headers.as_mut_ptr(), self.headers.len());
+                match self.parse_core(buf, cfg, (p, l))? { Status::Complete((pos, c)) => { let o = core::mem::take(&mut self.headers); self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial) }
             }
             fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
                 let (p, l) = (h.as_mut_ptr() as *mut Header<'b>, h.len());
-                match self.parse_core(buf, cfg, (p, l))? {
-                    Status::Complete((pos, c)) => { self.headers = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(p, c) }; Ok(Status::Complete(pos)) }
-                    Status::Partial => Ok(Status::Partial),
-                }
+                match self.parse_core(buf, cfg, (p, l))? { Status::Complete((pos, c)) => { self.headers = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(p, c) }; Ok(Status::Complete(pos)) } Status::Partial => Ok(Status::Partial) }
             }
             pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_cfg(buf, &span::SpanConfig::new()) }
             $(pub fn $uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) })?
@@ -147,43 +114,27 @@ def_items! {
     #[derive(Copy, Clone, Eq, PartialEq)] pub struct Header<'a> { pub name: &'a str, pub value: &'a [u8] }
     impl fmt::Debug for Header<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let mut ds = f.debug_struct("Header");
-            ds.field("name", &self.name);
-            match str::from_utf8(self.value) { Ok(v) => ds.field("value", &v), Err(_) => ds.field("value", &self.value) };
-            ds.finish()
+            let mut ds = f.debug_struct("Header"); ds.field("name", &self.name);
+            match str::from_utf8(self.value) { Ok(v) => ds.field("value", &v), Err(_) => ds.field("value", &self.value) }; ds.finish()
         }
     }
     pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
     pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
         let mut sink = SliceSink(dst.as_mut_ptr(), dst.len());
-        match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? {
-            Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))),
-            Status::Partial => Ok(Status::Partial),
-        }
+        match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? { Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))), Status::Partial => Ok(Status::Partial) }
     }
     #[doc(hidden)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ChunkExtError { Incomplete, MalformedSize, MalformedExt }
     #[doc(hidden)] #[inline(never)]
     pub fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result::Result<usize, ChunkExtError> {
         use ChunkExtError as E;
-        let total = s.len();
-        ensure!(i < total, E::Incomplete);
+        let total = s.len(); ensure!(i < total, E::Incomplete);
         if matches!(s[i], b'\r' | b'\n') { return Ok(i); }
-        if matches!(s[i], b' ' | b'\t') {
-            let end = max_ext.map_or(total, |m| total.min(i.saturating_add(m)));
-            while i < end && matches!(s[i], b' ' | b'\t') { i += 1; }
-            ensure!(i < total, E::Incomplete);
-        }
+        if matches!(s[i], b' ' | b'\t') { let end = max_ext.map_or(total, |m| total.min(i.saturating_add(m))); while i < end && matches!(s[i], b' ' | b'\t') { i += 1; } ensure!(i < total, E::Incomplete); }
         ensure!(s[i] == b';', E::MalformedSize);
         let lim = max_ext.map_or(total, |m| total.min((i + 1).saturating_add(m)));
         let nb = |p| if p < lim { Ok(s[p]) } else if p >= total { Err(E::Incomplete) } else { Err(E::MalformedExt) };
-        let scan = |p: &mut usize, pred: fn(u8) -> bool| -> result::Result<bool, E> {
-            let st = *p;
-            while *p < lim && pred(s[*p]) { *p += 1; }
-            ensure!(!(*p >= lim && *p < total && pred(s[*p])), E::MalformedExt);
-            Ok(*p > st)
-        };
-        let bws = |p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t'));
-        let tok = |p: &mut usize| { if scan(p, |c| TOKEN_MAP[c as usize])? { return Ok(()); } nb(*p)?; Err(E::MalformedExt) };
+        let scan = |p: &mut usize, pred: fn(u8) -> bool| -> result::Result<bool, E> { let st = *p; while *p < lim && pred(s[*p]) { *p += 1; } ensure!(!(*p >= lim && *p < total && pred(s[*p])), E::MalformedExt); Ok(*p > st) };
+        let (bws, tok) = (|p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t')), |p: &mut usize| { if scan(p, |c| TOKEN_MAP[c as usize])? { return Ok(()); } nb(*p)?; Err(E::MalformedExt) });
         let mut pos = i;
         loop {
             pos += 1; bws(&mut pos)?; tok(&mut pos)?;
@@ -194,19 +145,14 @@ def_items! {
                 if nb(pos)? == b'"' {
                     pos += 1;
                     loop {
-                        let q = nb(pos)?; pos += 1;
-                        if q == b'"' { break; }
+                        let q = nb(pos)?; pos += 1; if q == b'"' { break; }
                         let c = if q == b'\\' { let e = nb(pos)?; pos += 1; e } else { q };
                         ensure!(c == b'\t' || (0x20..0x7f).contains(&c) || c >= 0x80, E::MalformedExt);
                     }
                 } else { tok(&mut pos)?; }
                 had = bws(&mut pos)?;
             }
-            match *s.get(pos).ok_or(E::Incomplete)? {
-                b';' if pos < lim => continue,
-                b'\r' | b'\n' if !had => return Ok(pos),
-                _ => return Err(E::MalformedExt),
-            }
+            match *s.get(pos).ok_or(E::Incomplete)? { b';' if pos < lim => continue, b'\r' | b'\n' if !had => return Ok(pos), _ => return Err(E::MalformedExt) }
         }
     }
     pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
@@ -214,20 +160,12 @@ def_items! {
         while pos < buf.len() && HEX_LUT[buf[pos] as usize] != 0xFF { ensure!(pos <= 15, InvalidChunkSize); size = (size << 4) | (HEX_LUT[buf[pos] as usize] as u64); pos += 1; }
         if pos >= buf.len() { return Ok(Status::Partial); }
         ensure!(pos != 0, InvalidChunkSize);
-        if buf[pos] != b'\r' {
-            pos = match validate_chunk_ext(buf, pos, None) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) };
-        }
+        if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, None) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
         match buf.get(pos + 1) { None => Ok(Status::Partial), Some(b'\n') => Ok(Status::Complete((pos + 2, size))), Some(_) => Err(InvalidChunkSize) }
     }
 }
 
-#[doc(hidden)]
-pub struct Bytes<'a> {
-    start: *const u8,
-    end: *const u8,
-    cursor: *const u8,
-    phantom: core::marker::PhantomData<&'a ()>,
-}
+def_items! { #[doc(hidden)] pub struct Bytes<'a> { start: *const u8, end: *const u8, cursor: *const u8, phantom: core::marker::PhantomData<&'a ()> } }
 macro_rules! impl_bytes {
     (get: $($g:ident : $gt:ty => |$gs:ident| $ge:expr),*;
      mut_unsafe: $($(#[$doc:meta])* $u:ident($($a:ident : $at:ty),*) -> $ut:ty => |$us:ident| $ue:expr),* $(,)?) => {
@@ -237,8 +175,7 @@ macro_rules! impl_bytes {
             #[inline] pub fn peek_n<const N: usize>(&self) -> Option<[u8; N]> { self.as_ref().get(..N)?.try_into().ok() }
             #[inline] pub fn slice(&mut self) -> &'a [u8] { unsafe { self.slice_skip(0) } }
             #[inline] pub fn commit(&mut self) { self.start = self.cursor; }
-            /// # Safety
-            /// Cursor must be within original slice bounds.
+            #[doc = "# Safety\nCursor must be within original slice bounds."]
             #[inline] pub unsafe fn peek_ahead(&self, n: usize) -> Option<u8> { (n < self.len()).then(|| unsafe { *self.cursor.add(n) }) }
             $(#[inline] $(#[$doc])* pub unsafe fn $u(&mut self $(, $a: $at)*) -> $ut { let $us = self; $ue })*
         }
@@ -248,57 +185,40 @@ impl_bytes!(
     get: pos: usize => |s| s.cursor as usize - s.start as usize, len: usize => |s| s.end as usize - s.cursor as usize,
          is_empty: bool => |s| s.len() == 0, as_ptr: *const u8 => |s| s.cursor, start: *const u8 => |s| s.start, end: *const u8 => |s| s.end;
     mut_unsafe:
-        /// # Safety
-        /// At least 1 byte must remain.
+        #[doc = "# Safety\nAt least 1 byte must remain."]
         bump() -> () => |s| unsafe { s.advance(1) },
-        /// # Safety
-        /// `n <= self.len()`.
+        #[doc = "# Safety\n`n <= self.len()`."]
         advance(n: usize) -> () => |s| { assert!(n <= s.len()); s.cursor = unsafe { s.cursor.add(n) }; },
-        /// # Safety
-        /// `k <= self.pos()`.
+        #[doc = "# Safety\n`k <= self.pos()`."]
         slice_skip(k: usize) -> &'a [u8] => |s| { assert!(k <= s.pos()); let h = unsafe { core::slice::from_raw_parts(s.start, s.cursor.sub(k) as usize - s.start as usize) }; s.commit(); h },
-        /// # Safety
-        /// `n <= self.len()`.
+        #[doc = "# Safety\n`n <= self.len()`."]
         advance_and_commit(n: usize) -> () => |s| { unsafe { s.advance(n) }; s.commit(); },
-        /// # Safety
-        /// `p` must be within `[self.start(), self.end()]`.
+        #[doc = "# Safety\n`p` must be within `[self.start(), self.end()]`."]
         set_cursor(p: *const u8) -> () => |s| { assert!(p >= s.start && p <= s.end); s.cursor = p; },
 );
 def_items! {
     impl AsRef<[u8]> for Bytes<'_> { #[inline] fn as_ref(&self) -> &[u8] { unsafe { core::slice::from_raw_parts(self.cursor, self.len()) } } }
-    impl Iterator for Bytes<'_> {
-        type Item = u8;
-        #[inline] fn next(&mut self) -> Option<u8> { (self.cursor < self.end).then(|| unsafe { let b = *self.cursor; self.bump(); b }) }
-    }
+    impl Iterator for Bytes<'_> { type Item = u8; #[inline] fn next(&mut self) -> Option<u8> { (self.cursor < self.end).then(|| unsafe { let b = *self.cursor; self.bump(); b }) } }
     #[doc(hidden)] pub mod _benchable { pub use super::{parse_method, parse_uri, parse_version, Bytes}; }
     #[inline] #[doc(hidden)] pub fn parse_version(bytes: &mut Bytes) -> Result<u8> {
         match DiagOutcome::into_compat(diag_version(bytes.as_ref(), 0)) {
             Ok(Status::Complete((v, n))) => { unsafe { bytes.advance(n) }; Ok(Status::Complete(v)) }
-            Ok(Status::Partial) => Ok(Status::Partial),
-            Err(e) => { if bytes.len() >= 8 { unsafe { bytes.advance(8) }; } Err(e) }
+            Ok(Status::Partial) => Ok(Status::Partial), Err(e) => { if bytes.len() >= 8 { unsafe { bytes.advance(8) }; } Err(e) }
         }
     }
     #[inline] #[doc(hidden)] pub fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
         let rem = bytes.as_ref();
-        let adv = if let Some((_, w)) = span::match_known_method(rem, 0) { w } else {
-            let Some(sp) = rem.iter().position(|&b| !TOKEN_MAP[b as usize]) else { return Ok(Status::Partial) };
-            ensure!(sp != 0 && rem[sp] == b' ', Error::Token);
-            sp + 1
-        };
-        unsafe { bytes.advance(adv) };
-        Ok(Status::Complete(unsafe { str::from_utf8_unchecked(bytes.slice_skip(1)) }))
+        let adv = if let Some((_, w)) = span::match_known_method(rem, 0) { w } else { let Some(sp) = rem.iter().position(|&b| !TOKEN_MAP[b as usize]) else { return Ok(Status::Partial) }; ensure!(sp != 0 && rem[sp] == b' ', Error::Token); sp + 1 };
+        unsafe { bytes.advance(adv) }; Ok(Status::Complete(unsafe { str::from_utf8_unchecked(bytes.slice_skip(1)) }))
     }
     #[inline] #[doc(hidden)] pub fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
         let rem = bytes.as_ref();
         let Some(sp) = rem.iter().position(|&b| !URI_MAP[b as usize]) else { return Ok(Status::Partial) };
         ensure!(sp != 0 && rem[sp] == b' ', Error::Token);
         let s = str::from_utf8(unsafe { core::slice::from_raw_parts(bytes.as_ptr(), sp) }).map_err(|_| Error::Token)?;
-        unsafe { bytes.advance(sp + 1) };
-        Ok(Status::Complete(s))
+        unsafe { bytes.advance(sp + 1) }; Ok(Status::Complete(s))
     }
-    #[cfg(test)] pub(crate) fn is_tchar_range(b: u8) -> bool {
-        matches!(b, b'!' | b'#'..=b'\'' | b'*'..=b'+' | b'-'..=b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'^'..=b'z' | b'|' | b'~')
-    }
+    #[cfg(test)] pub(crate) fn is_tchar_range(b: u8) -> bool { matches!(b, b'!' | b'#'..=b'\'' | b'*'..=b'+' | b'-'..=b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'^'..=b'z' | b'|' | b'~') }
 }
 
 #[cfg(test)]
@@ -307,12 +227,10 @@ mod tests {
     use core::mem::MaybeUninit;
     type Hdr<'a> = (&'a str, &'a [u8]);
     const N: usize = 4;
-
-    macro_rules! def_lib_tests { () => {
+    crate::def_items! {
         fn chk_h(got: &[super::Header], exp: &[Hdr]) { assert_eq!(got.len(), exp.len()); for (h, &(n, v)) in got.iter().zip(exp) { assert_eq!((h.name, h.value), (n, v)); } }
         fn chk_req(c: &ParserConfig, b: &[u8], e: crate::Result<usize>, h: Option<&[Hdr]>) {
-            let (mut hs, mut r) = ([EMPTY_HEADER; N], Request::new(&mut []));
-            let _ = &mut r; let mut r = Request::new(&mut hs[..]);
+            let mut hs = [EMPTY_HEADER; N]; let mut r = Request::new(&mut hs[..]);
             assert_eq!(c.parse_request(&mut r, b), e);
             if let Some(h) = h { assert_eq!((r.method, r.path, r.version), (Some("GET"), Some("/"), Some(1))); chk_h(r.headers, h); }
         }
@@ -322,8 +240,7 @@ mod tests {
             if let Some(h) = h { assert_eq!((r.version, r.code, r.reason), (Some(1), Some(200), Some("OK"))); chk_h(r.headers, h); }
         }
         fn mk(f: fn(&mut ParserConfig) -> &mut ParserConfig) -> ParserConfig { let mut c = ParserConfig::default(); f(&mut c); c }
-        #[test]
-        fn request_response_and_config_matrix() {
+        #[test] fn request_response_and_config_matrix() {
             let def = ParserConfig::default();
             for &(buf, p, hdrs) in &[
                 (&b"GET / HTTP/1.1\r\n\r\n"[..], "/", &[][..]), (b"GET /thing?data=a^ HTTP/1.1\r\n\r\n", "/thing?data=a^", &[]),
@@ -342,34 +259,26 @@ mod tests {
             ] { let mut hs = [EMPTY_HEADER; N]; let mut r = Response::new(&mut hs); assert_eq!((r.parse(buf), r.version, r.code, r.reason), (Ok(Status::Complete(buf.len())), Some(v), Some(code), Some(reason))); chk_h(r.headers, hdrs); }
             chk_resp(&def, b"HTTP/1.1 200 \x00\r\n\r\n", Err(Error::Status), None); chk_resp(&def, b"HTTP/1.1 200", Ok(Status::Partial), None);
             let (rws, ign_r, fold, sbf) = (b"HTTP/1.1 200 OK\r\nAccess : true\r\nBread: baguette\r\n\r\n", mk(|c| c.ignore_invalid_headers_in_responses(true)), mk(|c| c.allow_obsolete_multiline_headers_in_responses(true)), mk(|c| c.allow_space_before_first_header_name(true)));
-            chk_resp(&def, rws, Err(Error::HeaderName), None);
-            chk_resp(&mk(|c| c.allow_spaces_after_header_name_in_responses(true)), rws, Ok(Status::Complete(rws.len())), Some(&[("Access", b"true"), ("Bread", b"baguette")]));
-            chk_resp(&ign_r, rws, Ok(Status::Complete(rws.len())), Some(&[("Bread", b"baguette")]));
-            chk_req(&mk(|c| c.ignore_invalid_headers_in_requests(true)), b"GET / HTTP/1.1\r\nHost : x\r\n\r\n", Ok(Status::Complete(28)), None);
+            chk_resp(&def, rws, Err(Error::HeaderName), None); chk_resp(&mk(|c| c.allow_spaces_after_header_name_in_responses(true)), rws, Ok(Status::Complete(rws.len())), Some(&[("Access", b"true"), ("Bread", b"baguette")]));
+            chk_resp(&ign_r, rws, Ok(Status::Complete(rws.len())), Some(&[("Bread", b"baguette")])); chk_req(&mk(|c| c.ignore_invalid_headers_in_requests(true)), b"GET / HTTP/1.1\r\nHost : x\r\n\r\n", Ok(Status::Complete(28)), None);
             for (b, v) in [(&b"HTTP/1.1 200 OK\r\nF: \r\n   \r\n hi\r\n\r\n"[..], &b"hi"[..]), (b"HTTP/1.1 200 OK\r\nF: hi  \r\n \r\n lo\r\n\r\n", b"hi  \r\n \r\n lo"), (b"HTTP/1.1 200 OK\r\nF:   \r\n \r\n\r\n", b"")] {
                 chk_resp(&def, b, Err(Error::HeaderName), None); chk_resp(&fold, b, Ok(Status::Complete(b.len())), Some(&[("F", v)]));
             }
             chk_resp(&mk(|c| c.allow_multiple_spaces_in_response_status_delimiters(true)), b"HTTP/1.1   200  OK\r\n\r\n", Ok(Status::Complete(22)), Some(&[]));
             chk_req(&mk(|c| c.allow_multiple_spaces_in_request_line_delimiters(true)), b"GET  /    HTTP/1.1\r\n\r\n", Ok(Status::Complete(22)), Some(&[]));
-            chk_resp(&sbf, b"HTTP/1.1 200 OK\r\n A: 1\r\n\r\n", Ok(Status::Complete(26)), Some(&[("A", b"1")]));
-            chk_req(&sbf, b"GET / HTTP/1.1\r\n \t A: 1\r\n\r\n", Ok(Status::Complete(27)), Some(&[("A", b"1")]));
-            chk_req(&sbf, b"GET / HTTP/1.1\r\n A: 1\r\n B: 2\r\n\r\n", Err(Error::HeaderName), None);
-            chk_resp(&ign_r, b"HTTP/1.1 200 OK\r\nA\0: 1\r\n\r\n", Err(Error::HeaderName), None);
+            chk_resp(&sbf, b"HTTP/1.1 200 OK\r\n A: 1\r\n\r\n", Ok(Status::Complete(26)), Some(&[("A", b"1")])); chk_req(&sbf, b"GET / HTTP/1.1\r\n \t A: 1\r\n\r\n", Ok(Status::Complete(27)), Some(&[("A", b"1")]));
+            chk_req(&sbf, b"GET / HTTP/1.1\r\n A: 1\r\n B: 2\r\n\r\n", Err(Error::HeaderName), None); chk_resp(&ign_r, b"HTTP/1.1 200 OK\r\nA\0: 1\r\n\r\n", Err(Error::HeaderName), None);
             chk_resp(&ign_r, b"HTTP/1.1 200 OK\r\nA: \x01\r\nB: 2\r\n\r\n", Ok(Status::Complete(31)), Some(&[("B", b"2")]));
         }
-        #[test]
-        fn chunk_size_utf8_uninit_bytes_and_uri_suite() {
+        #[test] fn chunk_size_utf8_uninit_bytes_and_uri_suite() {
             for (i, e) in [("0\r\n", Status::Complete((3, 0))), ("3086d\r\n", Status::Complete((7, 198765))), ("5;a=1;b=\"x\\\"y\\\\z\"\r\n", Status::Complete((19, 5))), ("ffffffffffffffff\r\n", Status::Complete((18, u64::MAX))), ("77a65\r", Status::Partial), ("5;a=\"unclosed", Status::Partial)] { assert_eq!(parse_chunk_size(i.as_bytes()), Ok(e)); }
             for i in "567f8a\rfoo|1ffffffffffffffff\r\n|\r\n|;x\r\n|5;\0\r\n|5;foo bar*\r\n|5   \r\n|5;a=1 \r\n|5;a=\"\\\r\"\r\n".split('|') { assert_eq!(parse_chunk_size(i.as_bytes()), Err(crate::InvalidChunkSize)); }
-            for (ok, bs) in [(true, &[0xC2, 0x80][..]), (true, &[0xF4, 0x8F, 0xBF, 0xBF]), (false, &[0xC0, 0x80]), (false, &[0xED, 0xA0, 0x80]), (false, &[0xFF])] {
-                assert_eq!(Request::new(&mut [EMPTY_HEADER; N]).parse(&[&b"GET /"[..], bs, b" HTTP/1.1\r\n\r\n"].concat()).is_ok(), ok);
-            }
+            for (ok, bs) in [(true, &[0xC2, 0x80][..]), (true, &[0xF4, 0x8F, 0xBF, 0xBF]), (false, &[0xC0, 0x80]), (false, &[0xED, 0xA0, 0x80]), (false, &[0xFF])] { assert_eq!(Request::new(&mut [EMPTY_HEADER; N]).parse(&[&b"GET /"[..], bs, b" HTTP/1.1\r\n\r\n"].concat()).is_ok(), ok); }
             let (raw, mut dst) = (b"Host: example.com\r\nX-Test:  val \t\r\n\r\ntrailing", [EMPTY_HEADER; N]);
             assert!(matches!(crate::parse_headers(raw, &mut dst), Ok(Status::Complete((37, h))) if h.len() == 2));
             assert_eq!(crate::parse_headers(raw, &mut [EMPTY_HEADER; 1]), Err(Error::TooManyHeaders));
             let (mut u, mut r, mut u2, mut p) = ([MaybeUninit::uninit(); 4], Request::new(&mut []), [MaybeUninit::uninit(); 4], Response::new(&mut []));
-            assert_eq!(r.parse_with_uninit_headers(b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", &mut u), Ok(Status::Complete(29)));
-            assert_eq!(ParserConfig::default().parse_response_with_uninit_headers(&mut p, b"HTTP/1.1 200 OK\r\nS: 1\r\n\r\n", &mut u2), Ok(Status::Complete(25)));
+            assert_eq!((r.parse_with_uninit_headers(b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", &mut u), ParserConfig::default().parse_response_with_uninit_headers(&mut p, b"HTTP/1.1 200 OK\r\nS: 1\r\n\r\n", &mut u2)), (Ok(Status::Complete(29)), Ok(Status::Complete(25))));
             chk_h(r.headers, &[("Host", b"a")]); chk_h(p.headers, &[("S", b"1")]);
             let mut b = crate::Bytes::new(b"GET /hello HTTP/1.1\r\n");
             assert_eq!((b.pos(), b.len(), b.peek_n::<3>(), unsafe { b.peek_ahead(0) }), (0, 21, Some(*b"GET"), Some(b'G')));
@@ -379,11 +288,9 @@ mod tests {
             unsafe { c.bump(); c.advance(2); assert_eq!(c.slice(), b"abc"); c.advance(3); assert_eq!(c.slice_skip(1), b"de"); d.advance_and_commit(1); assert_eq!(d.as_ptr(), d.start()); let e = d.end(); d.set_cursor(e); }
             assert!(d.is_empty());
             for path in "/|/foo/bar?a=b&c=d|/%20b%20?%20d%20|/foo/[61:24:74]:98|/a/%2f/c|/%E4%BD%A0%E5%A5%BD|/%60%7B%7D?`{}|/?'|/\\.\\./|https://example.com:443/".split('|') {
-                let s = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
-                let mut hs = [EMPTY_HEADER; N]; let mut rq = Request::new(&mut hs);
+                let s = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n"); let mut hs = [EMPTY_HEADER; N]; let mut rq = Request::new(&mut hs);
                 assert_eq!((rq.parse(s.as_bytes()), rq.path), (Ok(Status::Complete(s.len())), Some(path)));
             }
         }
-    }; }
-    def_lib_tests!();
+    }
 }
