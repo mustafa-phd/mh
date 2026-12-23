@@ -72,6 +72,16 @@ yields).
   zero-allocation iterator over a raw trailer block (syntax-level:
   colon, non-empty name, OWS trimming, line and count limits). Secure trailer
   policy lives in `marbhttp-body-secure`, not here.
+- **Outbound HTTP/1.1 body encoders** (`encode` module, re-exported at crate root):
+  - `BodyEncoder` (unified across `NoBody`, `ContentLength`, `Chunked`, and
+    `CloseDelimited`, with `write`, `finish`, `finish_with_trailers`, and `reset`),
+    `ChunkedEncoder` (`write_chunk`, `finish`, `finish_with_trailers`, `reset`),
+    and `ClEncoder` (`write`, `finish`, `reset`).
+  - Stateless helpers `encode_chunk`, `encode_chunk_end`,
+    `encode_chunk_end_with_trailers`, and `chunk_encoded_len`.
+  - Generic over `ByteSink` (re-exported alongside `SliceSink` and `SinkOverflow`),
+    supporting both fixed stack buffers (`SliceSink`) in alloc-free `no_std` and
+    `Vec<u8>` when `alloc`/`std` is enabled.
 
 ## Defaults (`BodyConfig`)
 

@@ -112,8 +112,10 @@ non-digit, u64 overflow), CL capped at `max_content_length`
 `chunked` by default
 (list ending in chunked only with `allow_te_list`, and
 never `chunked, chunked`), TE rejected in HTTP/1.0, CL/TE
-rejected for 1xx/204/304 and for CONNECT when status/method
-is known, Host per RFC 3986 (reg-name brackets rejected,
+rejected for 1xx/204 and for CONNECT when status/method
+is known (and TE rejected for 304; `304 Not Modified` allows
+`Content-Length` as RFC 9110 §15.4.5 representation metadata
+while still framing as `NoBody`), Host per RFC 3986 (reg-name brackets rejected,
 IPv6 really validated: at most one `::`, at most 8 groups,
 1-4 hex digits per group, embedded IPv4 counts as 2 groups
 and must be last, '%' zone IDs rejected; a host a resolver
@@ -267,8 +269,9 @@ directly.
   `validate_response_headers` takes the actual
   response version and status. TE in HTTP/1.0 responses is
   rejected.
-  CL/TE in 1xx, 204, and 304 responses is rejected when status is
-  known (`UnexpectedBody`); when status is None, that check is
+  CL/TE in 1xx and 204 responses, and TE in 304 responses, are rejected when status is
+  known (`UnexpectedBody`), while `Content-Length` on 304 is allowed as RFC 9110 §15.4.5
+  representation metadata (with `NoBody` wire framing); when status is None, that check is
   skipped and documented as caller responsibility, not silently
   assumed to be 200. CONNECT requests with CL/TE are rejected
   in secure mode (`UnexpectedBody`).
@@ -404,7 +407,7 @@ The secure entries are `span::parse_request_secure` (for requests) and `span::pa
 - A `Connection` header listing Content-Length, Transfer-Encoding, or Host is rejected.
 - Transfer-Encoding: exactly "chunked" by default; rejected in HTTP/1.0 (for both requests and responses); a list ending in chunked only with explicit `allow_te_list = true`.
 - Host is required for HTTP/1.1 requests only (not 1.0, not responses); `parse_response_secure` and `validate_response_headers` do not require Host and do no absolute-form matching.
-- Response status framing (RFC 9112 §6.3): `parse_response_secure` rejects `Content-Length` or `Transfer-Encoding` on `1xx`, `204`, and `304` responses with `SecureError::UnexpectedBody`. Passing `&SecureResponseOutcome` and the originating `RequestMethod` to `marbhttp_body_secure::framing_from_secure_response_outcome(&outcome, method)` enforces full RFC 9112 §6.3 status and method precedence (`HEAD`, `2xx` `CONNECT`, and `1xx`/`204`/`304` -> `NoBody`, else `Chunked`, `ContentLength`, or `CloseDelimited`).
+- Response status framing (RFC 9110 §15.4.5 / RFC 9112 §6.3): `parse_response_secure` rejects `Content-Length` or `Transfer-Encoding` on `1xx` and `204` responses, and `Transfer-Encoding` on `304` responses, with `SecureError::UnexpectedBody` (`304 Not Modified` allows `Content-Length` as representation metadata while still carrying no message body on the wire). Passing `&SecureResponseOutcome` and the originating `RequestMethod` to `marbhttp_body_secure::framing_from_secure_response_outcome(&outcome, method)` enforces full RFC 9112 §6.3 status and method precedence (`HEAD`, `2xx` `CONNECT`, and `1xx`/`204`/`304` -> `NoBody`, else `Chunked`, `ContentLength`, or `CloseDelimited`).
 - Limits are on the consumed header length `n`, not on `buf.len()`: a POST or 200 response with a 2 MiB body in the same buffer passes if its headers fit `max_head`. Both complete and incomplete heads exceeding `max_head` return `SecureError::TooLarge`, and `RequestN<N>` / `ResponseN<N>` is reset on every error.
 - Dispatch is by name length first (Host 4, Content-Length 14, Transfer-Encoding 17), then one case-insensitive compare per header; TE bytes and Host characters use const tables.
 - Errors are granular: each framing failure is a distinct `SecureError` variant, so a caller can count rejections by variant for Prometheus / OpenTelemetry without parsing strings.
