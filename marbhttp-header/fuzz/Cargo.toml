@@ -26,61 +26,7 @@ path = "../../marbhttp-body-secure"
 members = ["."]
 
 [[bin]]
-name = "parse_request"
-path = "fuzz_targets/parse_request.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "parse_request_secure"
-path = "fuzz_targets/parse_request_secure.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "parse_request_resume"
-path = "fuzz_targets/parse_request_resume.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "parse_head_lazy"
-path = "fuzz_targets/parse_head_lazy.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "parse_chunk_size"
-path = "fuzz_targets/parse_chunk_size.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "parse_headers"
-path = "fuzz_targets/parse_headers.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "parse_response"
-path = "fuzz_targets/parse_response.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "validate_headers_secure"
-path = "fuzz_targets/validate_headers_secure.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "parse_response_resume"
-path = "fuzz_targets/parse_response_resume.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "decode_body_secure"
-path = "fuzz_targets/decode_body_secure.rs"
+name = "fuzz_all"
+path = "fuzz_targets/fuzz_all.rs"
 test = false
 doc = false
