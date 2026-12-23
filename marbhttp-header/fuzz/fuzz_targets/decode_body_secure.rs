@@ -45,22 +45,9 @@ fuzz_target!(|data: &[u8]| {
         let n = decode_chunked_with_trailers(data, &BodyConfig::default(), |s| nb.extend_from_slice(s)).unwrap();
         assert_eq!((nb, n.trailers, n.consumed), (sb, st.as_slice(), sc));
     }
-    let (cl, mut cp, mut co, mut p) = (data.len() as u64, SecureClDecoder::new(data.len() as u64, scfg).unwrap(), Vec::new(), 0);
-    let ce = decode_secure_cl(data, cl, &scfg).unwrap();
-    loop {
-        match cp.step(&data[p..]).unwrap() {
-            Step::Data { data: c, consumed } => {
-                co.extend_from_slice(c);
-                p += consumed;
-            }
-            Step::End { consumed, .. } => {
-                p += consumed;
-                break;
-            }
-            Step::Incomplete { .. } => panic!("unexpected Incomplete"),
-        }
-    }
-    assert_eq!((co.as_slice(), p), (ce, data.len()));
+    let (cl, mut cp) = (data.len() as u64, SecureClDecoder::new(data.len() as u64, scfg).unwrap());
+    let (co, _, p) = pull(data, full, |s| cp.step(s), || Ok(())).unwrap();
+    assert_eq!((co.as_slice(), p), (decode_secure_cl(data, cl, &scfg).unwrap(), data.len()));
     let mut cd = SecureCloseDelimitedDecoder::new(scfg);
     let _ = (cd.step(data), cd.finish_eof());
     if let Ok(mut u) = SecureBodyDecoder::new(SecureFraming::ContentLength(cl), scfg) {
