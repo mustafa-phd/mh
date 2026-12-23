@@ -1,0 +1,13 @@
+quiche - https://github.com/cloudflare/quiche
+nghttp3 - https://github.com/ngtcp2/nghttp3
+ngtcp2 - https://github.com/ngtcp2/ngtcp2
+lsquic - https://github.com/litespeedtech/lsquic
+ls-qpack - https://github.com/litespeedtech/ls-qpack
+h2o - https://github.com/h2o/h2o
+quicly - https://github.com/h2o/quicly
+h3 - https://github.com/hyperium/h3
+quinn - https://github.com/quinn-rs/quinn
+google-quiche - https://github.com/google/quiche
+msquic - https://github.com/microsoft/msquic
+mvfst - https://github.com/meta/mvfst
+s2n-quic - https://github.com/aws/s2n-quic
