@@ -51,7 +51,7 @@ th!(items
     fn parity(r: &[u8], ver: u8, cf: &SecureConfig) {
         let (hs, mut f, mut o, mut b, m0, p0) = (split(r, true), FramingState::new(cf), FramingState::new(cf), FramingState::new(cf), Some(sp(0, 3)), Some(sp(4, 1)));
         o.record_crlf(true); b.record_crlf(true);
-        for &h in &hs { f.header(r, h.name, h.value, ver, true); o.header_no_underscores(r, h.name, h.value, ver); }
+        for &h in &hs { f.header(r, h.name, h.value, ver, true); o.headers_no_underscores(r, &[h], ver); }
         b.headers_no_underscores(r, &hs, ver);
         let exp = f.finish(r, m0, p0, ver, None);
         assert_eq!((o.error(), b.error(), o.finish(r, m0, p0, ver, None), b.finish(r, m0, p0, ver, None)), (f.error(), f.error(), exp, exp));
@@ -219,7 +219,7 @@ th!(items
         fr.header(base, sp(0, 0), sp(0, 1), 1, true);
         assert_eq!(fr.error(), Some(MalformedHeaderName));
         let mut fr2 = FramingState::new(&c);
-        fr2.header_no_underscores(base, sp(0, 0), sp(0, 1), 1);
+        fr2.headers_no_underscores(base, &[hdr(0, 0, 0, 1)], 1);
         assert_eq!(fr2.error(), Some(MalformedHeaderName));
         let mut fr3 = FramingState::new(&c);
         fr3.header(base, sp(u32::MAX, 4), sp(0, 1), 1, true);
@@ -326,7 +326,8 @@ th!(items
         // Extended CONNECT MUST NOT be silently downgraded to raw TCP HTTP/1.1 CONNECT!
         let (ebuf, ehs) = mk(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/chat"), (b":authority", b"server.example.com")]);
         let ehead = validate_request::<false, true>(&ehs, &ebuf, (0, 0), &ext).unwrap();
-        let mut h1 = Vec::new();
+        let mut h1_arr = [0u8; 256];
+        let mut h1 = SliceSink::new(&mut h1_arr);
         assert_eq!(binary_http::write_http1_request_head(&ehead, &ehs[ehead.regular_start..], &ebuf, &mut h1), Err(BHE::InvalidPseudoHeader));
         assert_eq!(binary_http::write_http1_request(ehead.method, ehead.authority, ehead.path, ehead.host, &ehs[ehead.regular_start..], &ebuf, &mut h1), Err(BHE::InvalidPseudoHeader));
         assert!(h1.is_empty());
@@ -334,9 +335,10 @@ th!(items
         // Plain CONNECT with valid host:port translates cleanly; plain CONNECT without port or bad host is rejected.
         let chead = validate_request::<false, true>(&chs, &cbuf, (0, 0), &ext).unwrap();
         binary_http::write_http1_request_head(&chead, &chs[chead.regular_start..], &cbuf, &mut h1).unwrap();
-        assert_eq!(h1, b"CONNECT a.example:443 HTTP/1.1\r\nhost: a.example:443\r\n\r\n");
+        assert_eq!(h1.as_slice(), b"CONNECT a.example:443 HTTP/1.1\r\nhost: a.example:443\r\n\r\n");
         let (bad_cbuf, bad_chs) = mk(&[(b":method", b"CONNECT"), (b":authority", b"a.example")]);
-        let mut h1_bad = Vec::new();
+        let mut h1_bad_arr = [0u8; 128];
+        let mut h1_bad = SliceSink::new(&mut h1_bad_arr);
         assert_eq!(binary_http::write_http1_request(bad_chs[0].value, Some(bad_chs[1].value), None, None, &[], &bad_cbuf, &mut h1_bad), Err(BHE::HeaderSecurity(MalformedHost)));
         let (bad_hbuf, bad_hhs) = mk(&[(b":method", b"CONNECT"), (b":authority", b"0177.0.0.1:443")]);
         assert_eq!(binary_http::write_http1_request(bad_hhs[0].value, Some(bad_hhs[1].value), None, None, &[], &bad_hbuf, &mut h1_bad), Err(BHE::HeaderSecurity(MalformedHost)));
@@ -375,9 +377,13 @@ th!(items
         let (rbuf, rhs) = mk(&[(b":status", b"200"), (b"content-length", b"5"), (b"x-a", b"1")]);
         let rh = validate_response::<false>(&rhs, &rbuf, (0, 0), &cfg).unwrap();
         assert_eq!((rh.status, rh.content_length, response_framing(rh.status, rh.content_length, RequestMethod::Other), response_framing(rh.status, rh.content_length, RequestMethod::Head), response_framing(200, Some(5), RequestMethod::Connect)), (200, Some(5), Framing::ContentLength(5), Framing::NoBody, Framing::NoBody));
-        let mut out = Vec::new();
-        write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, &mut out);
-        assert_eq!(out, b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-a: 1\r\n\r\n");
+        let mut out_arr = [0u8; 128];
+        let mut out = SliceSink::new(&mut out_arr);
+        write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, &mut out).unwrap();
+        assert_eq!(out.as_slice(), b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-a: 1\r\n\r\n");
+        let mut tiny_arr = [0u8; 8];
+        let mut tiny = SliceSink::new(&mut tiny_arr);
+        assert_eq!(write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, &mut tiny), Err(BHE::BufferTooSmall));
         let (tbuf, ths) = mk(&[(b"x-checksum", b"abc")]);
         assert!(validate_trailers::<false>(&ths, &tbuf, (0, 0), &cfg).is_ok());
         let (btbuf, bths) = mk(&[(b"host", b"a.com")]);
@@ -451,64 +457,88 @@ th!(items
     }
 
     #[test] fn huffman_and_prefixed_int_and_shared_tables() {
-        use huffman::{huffman_decode, huffman_decode_into_slice, huffman_encode, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
-        use prefixed_int::{decode, encode, encoded_len, PrefixedIntError};
+        use huffman::{huffman_decode_into_slice, huffman_encode_into, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
+        use prefixed_int::{decode, encode_into, encoded_len, PrefixedIntError};
 
         // Shared TOKEN_MAP / HEX_LUT
         assert_eq!(TOKEN_MAP, TE_TOKEN_CHARS);
         assert_eq!((HEX_LUT[b'0' as usize], HEX_LUT[b'a' as usize], HEX_LUT[b'F' as usize], HEX_LUT[b'g' as usize]), (0, 10, 15, 0xFF));
 
-        // Huffman round-trips across empty, short, medium, long, and high-byte inputs
+        // Huffman round-trips across empty, short, medium, long, and high-byte inputs using stack SliceSink
         let long_ascii = b"https://api.example.com/v1/resources/items?page=1&limit=100&sort=desc&filter=active&token=abcdef0123456789".repeat(3);
         let all_bytes: Vec<u8> = (0u8..=255).collect();
         for input in [b"".as_slice(), b"a", b"www.example.com", b"no-cache", b"custom-key", b"/sample/path", long_ascii.as_slice(), all_bytes.as_slice()] {
-            let mut enc = Vec::new();
-            huffman_encode(input, &mut enc);
+            let mut enc_arr = vec![0u8; huffman_encoded_len(input) + 8];
+            let mut sink = SliceSink::new(&mut enc_arr);
+            huffman_encode_into(input, &mut sink).unwrap();
+            let enc = sink.as_slice().to_vec();
             assert_eq!(enc.len(), huffman_encoded_len(input));
             let mut slice_buf = vec![0u8; enc.len()];
             assert_eq!(huffman_encode_into_slice(input, &mut slice_buf), Some(enc.len()));
             assert_eq!(slice_buf, enc);
-            let mut dec = Vec::new();
-            huffman_decode(&enc, &mut dec, input.len() + 16).unwrap();
-            assert_eq!(dec, input);
             let mut dec_slice = vec![0u8; input.len()];
             assert_eq!(huffman_decode_into_slice(&enc, &mut dec_slice), Ok(input.len()));
             assert_eq!(dec_slice, input);
+            #[cfg(feature = "alloc")]
+            {
+                let mut vec_enc = Vec::new();
+                huffman::huffman_encode(input, &mut vec_enc);
+                assert_eq!(vec_enc, enc);
+                let mut dec = Vec::new();
+                huffman::huffman_decode(&enc, &mut dec, input.len() + 16).unwrap();
+                assert_eq!(dec, input);
+            }
         }
-        let mut shorter = Vec::new();
+        let mut shorter_arr = [0u8; 64];
+        let mut shorter = SliceSink::new(&mut shorter_arr);
         assert!(huffman_encode_shorter(b"www.example.com", &mut shorter).is_some());
         let before = shorter.len();
         assert_eq!(huffman_encode_shorter(&[0u8; 8], &mut shorter), None);
         assert_eq!(shorter.len(), before);
         // Huffman errors: EOS, bad padding, >7 padding bits, OutputTooLarge
-        let mut err_out = Vec::new();
-        assert_eq!(huffman_decode(&[0xff, 0xff, 0xff, 0xff], &mut err_out, 64), Err(HuffmanError::InvalidCode));
-        assert_eq!(huffman_decode(&[0xff], &mut err_out, 64), Err(HuffmanError::InvalidCode));
-        let mut enc_ex = Vec::new();
-        huffman_encode(b"www.example.com", &mut enc_ex);
-        assert_eq!(huffman_decode(&enc_ex, &mut err_out, 4), Err(HuffmanError::OutputTooLarge));
-        assert!(err_out.is_empty());
+        let mut err_slice = [0u8; 64];
+        assert_eq!(huffman_decode_into_slice(&[0xff, 0xff, 0xff, 0xff], &mut err_slice), Err(HuffmanError::InvalidCode));
+        assert_eq!(huffman_decode_into_slice(&[0xff], &mut err_slice), Err(HuffmanError::InvalidCode));
+        let mut enc_ex_arr = [0u8; 32];
+        let mut enc_ex_sink = SliceSink::new(&mut enc_ex_arr);
+        huffman_encode_into(b"www.example.com", &mut enc_ex_sink).unwrap();
+        let mut small_dec = [0u8; 4];
+        assert_eq!(huffman_decode_into_slice(enc_ex_sink.as_slice(), &mut small_dec), Err(HuffmanError::OutputTooLarge));
+        #[cfg(feature = "alloc")]
+        {
+            let mut err_out = Vec::new();
+            assert_eq!(huffman::huffman_decode(&[0xff, 0xff, 0xff, 0xff], &mut err_out, 64), Err(HuffmanError::InvalidCode));
+            assert_eq!(huffman::huffman_decode(enc_ex_sink.as_slice(), &mut err_out, 4), Err(HuffmanError::OutputTooLarge));
+            assert!(err_out.is_empty());
+        }
 
-        // Prefixed int RFC 7541 Appendix C.1 vectors & edge cases
-        let mut buf = Vec::new();
-        encode(10, 5, 0x00, &mut buf);
-        assert_eq!(buf, [10]);
-        assert_eq!(decode(&buf, 5), Ok((10, 1)));
-        buf.clear();
-        encode(1337, 5, 0x00, &mut buf);
-        assert_eq!(buf, [31, 154, 10]);
-        assert_eq!(decode(&buf, 5), Ok((1337, 3)));
-        buf.clear();
-        encode(42, 8, 0x00, &mut buf);
-        assert_eq!(buf, [42]);
-        assert_eq!(decode(&buf, 8), Ok((42, 1)));
+        // Prefixed int RFC 7541 Appendix C.1 vectors & edge cases via SliceSink (and Vec under alloc)
+        let mut arr = [0u8; 16];
+        let mut s = SliceSink::new(&mut arr);
+        encode_into(10, 5, 0x00, &mut s).unwrap();
+        assert_eq!(s.as_slice(), [10]);
+        assert_eq!(decode(s.as_slice(), 5), Ok((10, 1)));
+        s.clear();
+        encode_into(1337, 5, 0x00, &mut s).unwrap();
+        assert_eq!(s.as_slice(), [31, 154, 10]);
+        assert_eq!(decode(s.as_slice(), 5), Ok((1337, 3)));
+        s.clear();
+        encode_into(42, 8, 0x00, &mut s).unwrap();
+        assert_eq!(s.as_slice(), [42]);
+        assert_eq!(decode(s.as_slice(), 8), Ok((42, 1)));
         for bits in 1u8..=8 {
             let mask = ((1u16 << bits) - 1) as u64;
             for val in [0, 1, mask.saturating_sub(1), mask, mask + 1, 127, 128, 16384, u32::MAX as u64, u64::MAX] {
-                buf.clear();
-                encode(val, bits, 0, &mut buf);
-                assert_eq!(buf.len(), encoded_len(val, bits));
-                assert_eq!(decode(&buf, bits), Ok((val, buf.len())));
+                s.clear();
+                encode_into(val, bits, 0, &mut s).unwrap();
+                assert_eq!(s.len(), encoded_len(val, bits));
+                assert_eq!(decode(s.as_slice(), bits), Ok((val, s.len())));
+                #[cfg(feature = "alloc")]
+                {
+                    let mut v = Vec::new();
+                    prefixed_int::encode(val, bits, 0, &mut v);
+                    assert_eq!(v.as_slice(), s.as_slice());
+                }
             }
         }
         assert_eq!(decode(&[], 5), Err(PrefixedIntError::Incomplete));
@@ -518,5 +548,289 @@ th!(items
         assert_eq!(decode(&[0x00], 0), Err(PrefixedIntError::Overflow));
         assert_eq!(decode(&[0x00], 9), Err(PrefixedIntError::Overflow));
         assert!(!format!("{}", PrefixedIntError::Incomplete).is_empty() && !format!("{}", PrefixedIntError::Overflow).is_empty());
+    }
+
+    #[test] fn relocated_swar_host_value_and_trim_parity() {
+        let value_control_free_scalar = |s: &[u8]| s.iter().all(|&b| (b == 9 || b > 31) && b != 127);
+        let is_unres = |b: u8| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=');
+        let hex2_ok = |s: &[u8], i: usize| s.get(i + 1..i + 3).is_some_and(|x| (HEX_LUT[x[0] as usize] | HEX_LUT[x[1] as usize]) != 0xFF);
+        let parse_port = |p: &[u8]| p.is_empty() || (p.len() <= 5 && parse_content_length(p).is_some_and(|n| n <= 65_535));
+        let ipv4_emb = |s: &[u8]| { let mut n = 0; (7..=15).contains(&s.len()) && s.split(|&b| b == b'.').all(|p| { n += 1; (1..=3).contains(&p.len()) && parse_content_length(p).is_some_and(|v| v <= 255) }) && n == 4 };
+        let ipv6_valid = |s: &[u8]| {
+            if s.is_empty() || s.contains(&b'%') { return false; }
+            let (l, r) = s.windows(2).position(|w| w == b"::").map_or((s, None), |p| (&s[..p], Some(&s[p + 2..])));
+            if r.is_some_and(|x| x.windows(2).any(|w| w == b"::")) { return false; }
+            let mut g = 0usize;
+            for (i, h) in [Some(l), r].into_iter().enumerate() {
+                let Some(h) = h.filter(|x| !x.is_empty()) else { continue };
+                let (lh, mut it) = (i == 1 || r.is_none(), h.split(|&b| b == b':').peekable());
+                while let Some(seg) = it.next() {
+                    let v4 = lh && it.peek().is_none() && seg.contains(&b'.');
+                    g += if v4 && ipv4_emb(seg) { 2 } else if !v4 && (1..=4).contains(&seg.len()) && seg.iter().all(u8::is_ascii_hexdigit) { 1 } else { return false };
+                }
+            }
+            if r.is_some() { g < 8 } else { g == 8 }
+        };
+        let ref_ip_part = |p: &[u8]| -> Option<(u64, bool)> {
+            let (r, d, dec) = if p.len() >= 2 && p[0] == b'0' && (p[1] | 0x20) == b'x' { (16u32, &p[2..], false) } else if p.len() > 1 && p[0] == b'0' { (8, p, false) } else { (10, p, true) };
+            (!d.is_empty()).then(|| d.iter().try_fold(0u64, |v, &b| v.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64)).map(|v| (v, dec))).flatten()
+        };
+        let ref_host_valid = |v: &[u8]| -> bool {
+            if v.is_empty() || v.len() > 255 || !v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) { return false; }
+            if v[0] == b'[' { let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false }; return ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..]))); }
+            if v.iter().any(|&b| b == b'[' || b == b']') { return false; }
+            let (h, p) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
+            if p.is_some_and(|x| x.contains(&b':') || !parse_port(x)) || h.is_empty() { return false; }
+            let h = if h.len() > 1 && h[h.len() - 1] == b'.' { &h[..h.len() - 1] } else { h };
+            let parts: Vec<&[u8]> = h.split(|&b| b == b'.').collect();
+            if let Some(ps) = (parts.len() <= 4 && !parts.iter().any(|x| x.is_empty())).then(|| parts.iter().map(|x| ref_ip_part(x)).collect::<Option<Vec<_>>>()).flatten() {
+                let (n, all_dec) = (ps.len(), ps.iter().all(|x| x.1));
+                if ps[..n - 1].iter().all(|x| x.0 <= 255) && ps[n - 1].0 < 256u64.pow((5 - n) as u32) && !(n == 4 && all_dec) { return false; }
+            }
+            let last = *parts.last().unwrap();
+            let ok4 = parts.len() == 4 && parts.iter().all(|x| (1..=3).contains(&x.len()) && x.iter().all(u8::is_ascii_digit) && (x.len() == 1 || x[0] != b'0') && x.iter().fold(0u32, |a, &b| a * 10 + (b - b'0') as u32) <= 255);
+            if (ref_ip_part(last).is_some() || (!last.is_empty() && last.iter().all(u8::is_ascii_digit)) || (last.len() >= 2 && last[0] == b'0' && (last[1] | 0x20) == b'x')) && !ok4 { return false; }
+            parts.iter().all(|l| (1..=63).contains(&l.len()) && { let mut i = 0; while i < l.len() { i += if l[i] == b'%' { if !hex2_ok(l, i) { return false; } 3 } else { 1 }; } true })
+        };
+        for len in 1..=65usize { let mut h = vec![b'a'; len]; assert_eq!(host_valid(&h), ref_host_valid(&h)); h[len - 1] = b'.'; assert_eq!(host_valid(&h), ref_host_valid(&h)); }
+        for bd in [7usize, 15, 16, 23, 31, 32, 47, 59] {
+            let mut h = vec![b'a'; bd + 4];
+            (h[bd], h[bd + 1]) = (b'.', b'.');
+            assert!(!host_valid(&h) && !ref_host_valid(&h));
+            h[bd + 1..bd + 4].copy_from_slice(b"123");
+            assert!(!host_valid(&h) && !ref_host_valid(&h));
+            h.extend_from_slice(b":443");
+            assert!(!host_valid(&h) && !ref_host_valid(&h));
+        }
+        let (chars, mut st) = (b"0123456789abcdefxX.:[]%-_aAzZ", 0x243F6A8885A308D3u64);
+        let mut next = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (st >> 33) as usize };
+        for _ in 0..80_000 { let h: Vec<u8> = (0..next() % 110).map(|_| chars[next() % chars.len()]).collect(); assert_eq!(host_valid(&h), ref_host_valid(&h)); }
+        for len in (0..=16usize).chain([17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 217]) {
+            let base = vec![b'a'; len];
+            assert!(value_control_free(&base));
+            for pos in (len > 0).then(|| [0, len / 2, len - 1]).into_iter().flatten() {
+                for b in 0u8..=255 {
+                    let mut v = base.clone();
+                    v[pos] = b;
+                    assert_eq!(value_control_free(&v), value_control_free_scalar(&v));
+                }
+            }
+        }
+        let alpha = b" \ta\r\n\x0b";
+        for len in 0..=4usize {
+            for mut idx in 0..alpha.len().pow(len as u32) {
+                let mut v = vec![0u8; len];
+                for x in &mut v { (*x, idx) = (alpha[idx % alpha.len()], idx / alpha.len()); }
+                let s = v.iter().position(|b| !matches!(b, b' ' | b'\t')).unwrap_or(len);
+                let e = v[s..].iter().rposition(|b| !matches!(b, b' ' | b'\t')).map_or(s, |i| s + i + 1);
+                assert_eq!(trim_ows(&v), &v[s..e]);
+            }
+        }
+    }
+
+    #[test] fn binary_http_vectorized_boundaries_and_host_short_circuit() {
+        use binary_http::{validate_request, validate_response, validate_trailers, BinaryHttpError as BHE};
+        let mk = |pairs: &[(&[u8], &[u8])]| {
+            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+            for &(n, v) in pairs {
+                let no = buf.len() as u32; buf.extend_from_slice(n);
+                let vo = buf.len() as u32; buf.extend_from_slice(v);
+                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
+            }
+            (buf, hs)
+        };
+        let cfg = SecureConfig::default();
+        let lus = cfg.with_strict_no_underscores(false);
+        // Header names & values across lengths 0..=40 (crossing 7, 8, 15, 16, 17, 31, 32 boundaries)
+        for len in 1..=40usize {
+            let name = vec![b'a'; len];
+            let val = vec![b'v'; len];
+            let (b1, h1) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com"), (&name, &val)]);
+            assert!(validate_request::<false, true>(&h1, &b1, (0, 0), &cfg).is_ok());
+            // Leading / trailing SP and HTAB must be rejected on values of any length >= 1
+            for &ows in b" \t" {
+                let mut lead = val.clone(); lead[0] = ows;
+                let (bl, hl) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &lead)]);
+                assert_eq!(validate_request::<false, true>(&hl, &bl, (0, 0), &cfg), Err(BHE::InvalidHeaderValue));
+                let mut trail = val.clone(); trail[len - 1] = ows;
+                let (bt, ht) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &trail)]);
+                assert_eq!(validate_request::<false, true>(&ht, &bt, (0, 0), &cfg), Err(BHE::InvalidHeaderValue));
+            }
+            // Uppercase byte in header name rejected at any position
+            let mut up = name.clone(); up[len / 2] = b'A';
+            let (bu, hu) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&up, b"1")]);
+            assert_eq!(validate_request::<false, true>(&hu, &bu, (0, 0), &cfg), Err(BHE::InvalidHeaderName));
+            // Underscore in header name rejected under strict, allowed under lenient if non-security
+            let mut us = name.clone(); us[len - 1] = b'_';
+            let (bs, hs) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&us, b"1")]);
+            assert_eq!(validate_request::<false, true>(&hs, &bs, (0, 0), &cfg), Err(BHE::HeaderSecurity(UnderscoreInHeaderName)));
+            assert!(validate_request::<false, true>(&hs, &bs, (0, 0), &lus).is_ok());
+            // Embedded HTAB and obs-text valid in middle of value when len >= 3
+            if len >= 3 {
+                for &okb in &[b'\t', 0x80u8, 0xff] {
+                    let mut mv = val.clone(); mv[len / 2] = okb;
+                    let (bm, hm) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &mv)]);
+                    assert!(validate_request::<false, true>(&hm, &bm, (0, 0), &cfg).is_ok());
+                }
+            }
+        }
+        // Empty value allowed
+        let (be, he) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-empty", b"")]);
+        assert!(validate_request::<false, true>(&he, &be, (0, 0), &cfg).is_ok());
+        // Obscured security name rejected even with strict_no_underscores=false
+        let (bo, ho) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"content_length", b"5")]);
+        assert_eq!(validate_request::<false, true>(&ho, &bo, (0, 0), &lus), Err(BHE::HeaderSecurity(UnderscoreInHeaderName)));
+        // Matching, case-differing, and mismatching :authority + host pairs, plus IPv6 and boundary dots
+        for (auth, host, ok) in [
+            (b"api.example.com:443".as_slice(), b"api.example.com:443".as_slice(), true),
+            (b"api.example.com:443", b"API.EXAMPLE.COM:443", true),
+            (b"[2001:db8::1]:8443", b"[2001:db8::1]:8443", true),
+            (b"api.example.com", b"other.example.com", false),
+        ] {
+            let (b, h) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", auth), (b"host", host)]);
+            assert_eq!(validate_request::<false, true>(&h, &b, (0, 0), &cfg).is_ok(), ok);
+        }
+        let (bd, hd) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a23456789012345..com")]);
+        assert_eq!(validate_request::<false, true>(&hd, &bd, (0, 0), &cfg), Err(BHE::HeaderSecurity(MalformedHost)));
+        // Response & trailers with long values
+        let long_v = vec![b'z'; 40];
+        let (rb, rh) = mk(&[(b":status", b"200"), (b"x-long-header-name-0123", &long_v)]);
+        assert!(validate_response::<false>(&rh, &rb, (0, 0), &cfg).is_ok());
+        let (tb, th) = mk(&[(b"x-trailer-name-01234567", &long_v)]);
+        assert!(validate_trailers::<false>(&th, &tb, (0, 0), &cfg).is_ok());
+    }
+
+    #[test] fn bytesink_headmeta_and_framing_pair_api() {
+        // SliceSink overflow, zeros, truncate, clear, into_written
+        let mut buf = [0xAAu8; 6];
+        let mut s = SliceSink::new(&mut buf);
+        assert!(s.is_empty() && s.remaining() == 6);
+        s.push_byte(1).unwrap();
+        s.push_slice(&[2, 3]).unwrap();
+        s.try_extend_zeros(2).unwrap();
+        assert_eq!(s.as_slice(), &[1, 2, 3, 0, 0]);
+        assert_eq!(s.try_extend_from_slice(&[9, 9]), Err(SinkOverflow));
+        assert_eq!(s.as_slice(), &[1, 2, 3, 0, 0]);
+        s.truncate(2);
+        assert_eq!(s.into_written(), &[1, 2]);
+        assert!(!format!("{}", SinkOverflow).is_empty());
+
+        // HeadMeta
+        let hm = HeadMeta::new(HeadMeta::METHOD_CONNECT, true, 1);
+        assert!(hm.is_known_method() && hm.is_connect() && hm.strict_crlf && hm.leading_empty_lines == 1);
+        assert!(!HeadMeta::new(HeadMeta::METHOD_UNKNOWN, false, 0).is_known_method());
+
+        // FramingState::header_pair + finish_framing
+        let cfg = SecureConfig::default();
+        let mut fr = FramingState::new(&cfg);
+        fr.header_pair(b"Content-Length", b"  42 \t", 1);
+        assert_eq!(fr.finish_framing(1, None), Ok((Some(42), false)));
+        let mut fr_te = FramingState::new(&cfg.with_allow_te_list(true));
+        fr_te.header_pair(b"Transfer-Encoding", b"gzip", 1);
+        fr_te.header_pair(b"Transfer-Encoding", b"chunked", 1);
+        assert_eq!(fr_te.finish_framing(1, None), Ok((None, true)));
+        let mut fr_cf = FramingState::new(&cfg);
+        fr_cf.header_pair(b"Content-Length", b"5", 1);
+        fr_cf.header_pair(b"Transfer-Encoding", b"chunked", 1);
+        assert_eq!(fr_cf.finish_framing(1, None), Err(ContentLengthAndTransferEncoding));
+        let mut fr_us = FramingState::new(&cfg);
+        fr_us.header_pair(b"X_Bad", b"1", 1);
+        assert_eq!(fr_us.finish_framing(1, None), Err(UnderscoreInHeaderName));
+        let mut fr_resp = FramingState::new_response(&cfg);
+        fr_resp.header_pair(b"Content-Length", b"5", 1);
+        assert_eq!(fr_resp.finish_framing(1, Some(204)), Err(UnexpectedBody));
+        assert_eq!(fr_resp.finish_framing(1, Some(304)), Ok((Some(5), false)));
+
+        // encode_string_prefixed into SliceSink (alloc-free)
+        let mut sbuf = [0u8; 256];
+        let mut ss = SliceSink::new(&mut sbuf);
+        binary_http::encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, &mut ss).unwrap();
+        assert!((ss.as_slice()[0] & 0x80) != 0);
+        let mut tiny = [0u8; 2];
+        let mut ts = SliceSink::new(&mut tiny);
+        assert_eq!(binary_http::encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, &mut ts), Err(SinkOverflow));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test] fn shared_binary_http_codec_fieldblock_arena_and_index() {
+        use binary_http::{
+            decode_string_prefixed, encode_string_prefixed, fast_hash_pair, fast_hash_slice, DynamicArena, FieldBlock, IndexingMode, StringCodecError, TwoWayIndex,
+        };
+        assert_eq!(IndexingMode::default(), IndexingMode::Indexed);
+        assert!(!format!("{}", StringCodecError::Incomplete).is_empty() && !format!("{}", StringCodecError::InvalidHuffman).is_empty());
+
+        // Prefixed string round-trips (short <=128B Huffman, long >128B Huffman, raw)
+        let long_s = b"https://example.com/api/v1/items/list?filter=active&sort=desc&cursor=0123456789abcdef".repeat(3);
+        for input in [b"".as_slice(), b"a", b"www.example.com", long_s.as_slice()] {
+            for use_huff in [false, true] {
+                let mut enc = Vec::new();
+                encode_string_prefixed(input, 7, 0x80, 0x00, use_huff, &mut enc).unwrap();
+                let mut dec = Vec::new();
+                assert_eq!(decode_string_prefixed(&enc, 7, 0x80, &mut dec, input.len() + 16), Ok(enc.len()));
+                assert_eq!(dec, input);
+            }
+        }
+
+        // FieldBlock inline, spillover (>512B and >24 headers), masks, decode_string_into
+        let mut fb = FieldBlock::new();
+        assert!(fb.is_empty());
+        fb.push_with_flags(b":method", b"GET", false, true, false);
+        fb.push_packed_pair(b"x-testval", 6, true, false, true);
+        fb.push_lower_name(b"X-Mixed", b"Ok");
+        fb.push_prefixed(b":path", b"/", b"index.html");
+        assert_eq!(fb.len(), 4);
+        assert_eq!(fb.get(0), Some((b":method".as_slice(), b"GET".as_slice())));
+        assert_eq!(fb.get(1), Some((b"x-test".as_slice(), b"val".as_slice())));
+        assert_eq!(fb.get(2), Some((b"x-mixed".as_slice(), b"Ok".as_slice())));
+        assert_eq!(fb.get(3), Some((b":path".as_slice(), b"/index.html".as_slice())));
+        assert_eq!(fb.static_masks(), (1 << 1, 1 << 0));
+        assert!(!fb.is_never_indexed(0) && fb.is_never_indexed(1));
+        let mut enc_s = Vec::new();
+        encode_string_prefixed(b"www.example.com", 7, 0x80, 0x00, true, &mut enc_s).unwrap();
+        let (sp_dec, used) = fb.decode_string_into::<7, 0x80>(&enc_s, 64).unwrap();
+        assert_eq!((used, sp_dec.as_slice(fb.buffer())), (enc_s.len(), b"www.example.com".as_slice()));
+        // Spill both inline headers (>24) and inline bytes (>512) and never_indexed (>=64)
+        for i in 0..70usize {
+            let v = vec![b'x'; 20];
+            fb.push_with_flags(b"x-hdr", &v, false, false, i == 66);
+        }
+        assert!(fb.len() == 74 && fb.is_never_indexed(70) && !fb.is_never_indexed(69));
+        fb.clear();
+        assert!(fb.is_empty() && fb.buffer().is_empty() && fb.static_masks() == (0, 0));
+
+        // DynamicArena: HPACK newest-first + QPACK absolute + ref_count + compaction + insert_from_self self-eviction safety
+        let mut arena: DynamicArena<u32> = DynamicArena::new(96);
+        let a0 = arena.insert(b"x-a", b"1111111111", 0, false).unwrap(); // 3+10+32 = 45
+        let a1 = arena.insert(b"x-b", b"2222222222", 0, false).unwrap(); // 3+10+32 = 45 (total 90 <= 96)
+        assert_eq!((a0, a1, arena.len(), arena.size()), (0, 1, 2, 90));
+        assert_eq!(arena.get_newest(0), Some((b"x-b".as_slice(), b"2222222222".as_slice())));
+        assert_eq!(arena.get_newest(1), Some((b"x-a".as_slice(), b"1111111111".as_slice())));
+        *arena.meta_mut_absolute(a1).unwrap() = 3;
+        assert_eq!(arena.get_absolute_meta(a1).unwrap().meta, 3);
+        // Self-eviction test: rel_idx=1 refers to a0 (oldest); new entry size = 3+20+32 = 55 > 96-90, evicts a0 while copying a0's name!
+        let a2 = arena.insert_from_self(1, Some(&[b'z'; 20]), 0).unwrap();
+        assert_eq!(a2, 2);
+        assert_eq!(arena.get_absolute(a0), None);
+        assert_eq!(arena.get_absolute(a2), Some((b"x-a".as_slice(), [b'z'; 20].as_slice())));
+        // Duplicate self when capacity forces full eviction of all prior entries (including source!)
+        let a3 = arena.insert_from_self(0, Some(&[b'y'; 60]), 0).unwrap(); // 3+60+32 = 95 <= 96
+        assert_eq!((a3, arena.len(), arena.get_absolute(a3)), (3, 1, Some((b"x-a".as_slice(), [b'y'; 60].as_slice()))));
+        // Oversize insert with clear_on_oversize = true clears table (HPACK RFC 7541 §4.4)
+        assert_eq!(arena.insert(b"big", &[b'q'; 100], 0, true), None);
+        assert!(arena.is_empty());
+
+        // TwoWayIndex
+        let mut idx = TwoWayIndex::new(64);
+        assert!(idx.is_empty());
+        let h = fast_hash_pair(b"host", b"example.com") as usize;
+        let hn = fast_hash_slice(b"host") as usize;
+        assert_ne!(hn, 0);
+        idx.insert(h, 1);
+        idx.insert(h, 2);
+        assert_eq!(idx.get(h), [2, 1]);
+        idx.insert(h, 3);
+        assert_eq!(idx.get(h), [3, 2]);
+        idx.clear();
+        assert_eq!(idx.get(h), [0, 0]);
     }
 );

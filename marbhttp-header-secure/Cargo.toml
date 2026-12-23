@@ -13,7 +13,8 @@ rust-version = "1.89"
 
 [features]
 default = ["std"]
-std = []
+alloc = []
+std = ["alloc"]
 
 [lib]
 bench = false
