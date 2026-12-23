@@ -296,12 +296,10 @@ pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize)
             let ack = header.is_ack();
             ensure!((ack && payload.is_empty()) || (!ack && payload.len().is_multiple_of(6)), H2Error::FrameSizeError);
             for c in payload.as_chunks::<6>().0 {
-                let id = u16::from_be_bytes([c[0], c[1]]);
-                let val = be_u32(&c[2..6]);
-                match id {
-                    0x2 | 0x8 if val > 1 => return Err(H2Error::ProtocolError),
-                    0x4 if val > MAX_WINDOW_SIZE => return Err(H2Error::FlowControlError),
-                    0x5 if !(MIN_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&val) => return Err(H2Error::ProtocolError),
+                match (u16::from_be_bytes([c[0], c[1]]), be_u32(&c[2..6])) {
+                    (0x2 | 0x8, v) if v > 1 => return Err(H2Error::ProtocolError),
+                    (0x4, v) if v > MAX_WINDOW_SIZE => return Err(H2Error::FlowControlError),
+                    (0x5, v) if !(MIN_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&v) => return Err(H2Error::ProtocolError),
                     _ => {}
                 }
             }

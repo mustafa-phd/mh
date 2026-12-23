@@ -501,91 +501,69 @@ fn hpack_indexing_modes_and_never_indexed_tracking() {
     let (mut enc, mut dec, mut sc) = (HpackEncoder::default(), HpackDecoder::default(), HeaderBlockScratch::new());
     enc.set_use_huffman(false);
 
-    // Warm dynamic table with a custom name, then encode WithoutIndexing vs NeverIndexed and check wire prefixes.
-    let mut b_warm = Vec::new();
-    enc.encode_header_with_mode(b"x-shared", b"v1", IndexingMode::Indexed, &mut b_warm);
+    let mut enc_one = |n: &[u8], v: &[u8], m: IndexingMode| {
+        let mut b = Vec::new();
+        enc.encode_header_with_mode(n, v, m, &mut b);
+        b
+    };
+    let b_warm = enc_one(b"x-shared", b"v1", IndexingMode::Indexed);
     dec.decode_into(&b_warm, &mut sc, 4096).unwrap();
     assert_eq!((dec.dynamic_table().len(), sc.is_never_indexed(0)), (1, false));
+    assert_eq!((enc_one(b"x-shared", b"v2", IndexingMode::WithoutIndexing)[0] & 0xF0, enc_one(b"x-custom-secret", b"tok", IndexingMode::NeverIndexed)[0] & 0xF0, enc.dynamic_table().len()), (0x00, 0x10, 1));
 
-    let mut b_without = Vec::new();
-    enc.encode_header_with_mode(b"x-shared", b"v2", IndexingMode::WithoutIndexing, &mut b_without);
-    assert_eq!(b_without[0] & 0xF0, 0x00);
-    let mut b_never = Vec::new();
-    enc.encode_header_with_mode(b"x-custom-secret", b"tok", IndexingMode::NeverIndexed, &mut b_never);
-    assert_eq!(b_never[0] & 0xF0, 0x10);
-    assert_eq!(enc.dynamic_table().len(), 1);
-
+    let hdrs: &[(&[u8], &[u8], IndexingMode)] = &[
+        (b":method", b"GET", IndexingMode::Indexed),
+        (b":path", b"/secret", IndexingMode::WithoutIndexing),
+        (b"authorization", b"Bearer abc", IndexingMode::NeverIndexed),
+        (b"cookie", b"sid=123", IndexingMode::NeverIndexed),
+        (b"x-trace", b"t1", IndexingMode::WithoutIndexing),
+    ];
     let mut blk = Vec::new();
-    enc.encode_headers_with_modes(
-        &[
-            (b":method", b"GET", IndexingMode::Indexed),
-            (b":path", b"/secret", IndexingMode::WithoutIndexing),
-            (b"authorization", b"Bearer abc", IndexingMode::NeverIndexed),
-            (b"cookie", b"sid=123", IndexingMode::NeverIndexed),
-            (b"x-trace", b"t1", IndexingMode::WithoutIndexing),
-        ],
-        &mut blk,
-    );
+    enc.encode_headers_with_modes(hdrs, &mut blk);
     dec.decode_into(&blk, &mut sc, 4096).unwrap();
-    assert_eq!(dec.dynamic_table().len(), 1);
     let got: Vec<_> = sc.iter_with_never_indexed().map(|(n, v, ni)| (n.to_vec(), v.to_vec(), ni)).collect();
-    assert_eq!(
-        got,
-        vec![
-            (b":method".to_vec(), b"GET".to_vec(), false),
-            (b":path".to_vec(), b"/secret".to_vec(), false),
-            (b"authorization".to_vec(), b"Bearer abc".to_vec(), true),
-            (b"cookie".to_vec(), b"sid=123".to_vec(), true),
-            (b"x-trace".to_vec(), b"t1".to_vec(), false),
-        ]
-    );
-    assert!(!sc.is_never_indexed(99));
+    let exp: Vec<_> = hdrs.iter().map(|&(n, v, m)| (n.to_vec(), v.to_vec(), m == IndexingMode::NeverIndexed)).collect();
+    assert_eq!((dec.dynamic_table().len(), got, sc.is_never_indexed(99)), (1, exp, false));
 
     // >64 headers bitset spill and clear() reset.
     let mut big_blk = Vec::new();
     for i in 0..70usize {
-        let mode = if matches!(i, 0 | 63 | 64 | 69) { IndexingMode::NeverIndexed } else { IndexingMode::WithoutIndexing };
-        enc.encode_header_with_mode(b"x-k", format!("v{i}").as_bytes(), mode, &mut big_blk);
+        enc.encode_header_with_mode(b"x-k", format!("v{i}").as_bytes(), if matches!(i, 0 | 63 | 64 | 69) { IndexingMode::NeverIndexed } else { IndexingMode::WithoutIndexing }, &mut big_blk);
     }
     dec.decode_into(&big_blk, &mut sc, 65_536).unwrap();
-    assert_eq!(sc.len(), 70);
-    for i in 0..70usize {
-        assert_eq!(sc.is_never_indexed(i), matches!(i, 0 | 63 | 64 | 69));
-    }
+    assert!(sc.len() == 70 && (0..70).all(|i| sc.is_never_indexed(i) == matches!(i, 0 | 63 | 64 | 69)));
     sc.clear();
     assert!(!sc.is_never_indexed(0) && !sc.is_never_indexed(64));
 }
 
 #[test]
 fn stateful_outbound_framing_flow_control_and_controls() {
-    let mut client = H2Connection::new_client(H2Config::new().with_max_header_list_size(128_000));
-    let mut server = H2Connection::new(H2Config::new().with_max_header_list_size(128_000));
-    let (mut c2s, mut s2c) = (Vec::new(), Vec::new());
+    let (mut client, mut server, mut c2s, mut s2c) =
+        (H2Connection::new_client(H2Config::new().with_max_header_list_size(128_000)), H2Connection::new(H2Config::new().with_max_header_list_size(128_000)), Vec::new(), Vec::new());
+    fn feed_all<'a>(conn: &mut H2Connection, wire: &'a [u8], mut f: impl FnMut(H2Event<'a>)) {
+        let mut pos = 0;
+        while pos < wire.len() {
+            let (ev, n) = conn.feed_frame(&wire[pos..]).unwrap();
+            pos += n;
+            f(ev);
+        }
+    }
 
     // Preface + local settings + ACK + PING/PING ACK loopback.
-    assert_eq!(client.write_client_preface(&mut c2s), Ok(24));
-    assert_eq!(server.write_client_preface(&mut s2c), Err(H2Error::ProtocolError));
+    assert_eq!((client.write_client_preface(&mut c2s), server.write_client_preface(&mut s2c)), (Ok(24), Err(H2Error::ProtocolError)));
     client.send_local_settings(&mut c2s).unwrap();
     client.send_ping(*b"12345678", false, &mut c2s).unwrap();
-
-    let mut pos = server.feed_preface(&c2s).unwrap();
-    let (ev, n) = server.feed_frame(&c2s[pos..]).unwrap();
-    assert_eq!(ev, H2Event::Settings { ack: false });
-    pos += n;
-    let (ev, n) = server.feed_frame(&c2s[pos..]).unwrap();
-    assert_eq!(ev, H2Event::Ping { ack: false, opaque_data: *b"12345678" });
-    assert_eq!(pos + n, c2s.len());
+    let pos = server.feed_preface(&c2s).unwrap();
+    let mut srv_evs = Vec::new();
+    feed_all(&mut server, &c2s[pos..], |ev| srv_evs.push(ev));
+    assert_eq!(srv_evs, vec![H2Event::Settings { ack: false }, H2Event::Ping { ack: false, opaque_data: *b"12345678" }]);
 
     server.send_settings_ack(&mut s2c).unwrap();
     server.send_local_settings(&mut s2c).unwrap();
     server.send_ping(*b"12345678", true, &mut s2c).unwrap();
-    let mut spos = 0;
-    for expected in [H2Event::Settings { ack: true }, H2Event::Settings { ack: false }, H2Event::Ping { ack: true, opaque_data: *b"12345678" }] {
-        let (ev, n) = client.feed_frame(&s2c[spos..]).unwrap();
-        assert_eq!(ev, expected);
-        spos += n;
-    }
-    assert_eq!(spos, s2c.len());
+    let mut cli_evs = Vec::new();
+    feed_all(&mut client, &s2c, |ev| cli_evs.push(ev));
+    assert_eq!(cli_evs, vec![H2Event::Settings { ack: true }, H2Event::Settings { ack: false }, H2Event::Ping { ack: true, opaque_data: *b"12345678" }]);
 
     // Request with modes -> 100 + 103 informational -> 200 final -> chunked DATA -> trailers.
     c2s.clear();
@@ -607,8 +585,7 @@ fn stateful_outbound_framing_flow_control_and_controls() {
     assert_eq!((client.stream_state(sid), client.conn_send_window(), client.stream_send_window(sid)), (StreamState::HalfClosedLocal, 65_530, Some(65_530)));
 
     let (ev1, n1) = server.feed_frame(&c2s).unwrap();
-    assert!(matches!(ev1, H2Event::RequestHeaders { stream_id: 1, end_stream: false, .. }));
-    assert!(server.header_scratch().is_never_indexed(4));
+    assert!(matches!(ev1, H2Event::RequestHeaders { stream_id: 1, end_stream: false, .. }) && server.header_scratch().is_never_indexed(4));
     let (ev2, n2) = server.feed_frame(&c2s[n1..]).unwrap();
     assert_eq!((ev2, n1 + n2, server.stream_state(1)), (H2Event::Data { stream_id: 1, data: b"hello", end_stream: true }, c2s.len(), StreamState::HalfClosedRemote));
 
@@ -616,163 +593,155 @@ fn stateful_outbound_framing_flow_control_and_controls() {
     server.send_informational_response(1, &[(b":status", b"100")], &mut s2c).unwrap();
     server.send_informational_response(1, &[(b":status", b"103"), (b"link", b"</style.css>; rel=preload")], &mut s2c).unwrap();
     server.send_response(1, &[(b":status", b"200"), (b"content-type", b"application/octet-stream")], false, &mut s2c).unwrap();
-    let payload = vec![b'z'; 20_000]; // exceeds 16_384 max_frame_size -> splits into 2 DATA frames
-    server.send_data(1, &payload, false, &mut s2c).unwrap();
+    server.send_data(1, &vec![b'z'; 20_000], false, &mut s2c).unwrap(); // splits into 2 DATA frames (> 16_384)
     server.send_trailers(1, &[(b"x-checksum", b"ok")], &mut s2c).unwrap();
     assert_eq!((server.stream_state(1), server.conn_send_window()), (StreamState::Closed, 65_535 - 20_000));
 
-    let (mut spos, mut got_body, mut info_codes) = (0usize, Vec::new(), Vec::new());
-    let mut got_final = None;
-    let mut got_trailers = false;
-    while spos < s2c.len() {
-        let (ev, n) = client.feed_frame(&s2c[spos..]).unwrap();
-        spos += n;
-        match ev {
-            H2Event::InformationalResponse { stream_id: 1, head } => info_codes.push(head.status),
-            H2Event::Response { stream_id: 1, head, end_stream: false } => got_final = Some(head.status),
-            H2Event::Data { stream_id: 1, data, end_stream: false } => got_body.extend_from_slice(data),
-            H2Event::Trailers { stream_id: 1 } => got_trailers = true,
-            other => panic!("unexpected client event: {other:?}"),
-        }
-    }
+    let (mut got_body, mut info_codes, mut got_final, mut got_trailers) = (Vec::new(), Vec::new(), None, false);
+    feed_all(&mut client, &s2c, |ev| match ev {
+        H2Event::InformationalResponse { stream_id: 1, head } => info_codes.push(head.status),
+        H2Event::Response { stream_id: 1, head, end_stream: false } => got_final = Some(head.status),
+        H2Event::Data { stream_id: 1, data, end_stream: false } => got_body.extend_from_slice(data),
+        H2Event::Trailers { stream_id: 1 } => got_trailers = true,
+        other => panic!("unexpected client event: {other:?}"),
+    });
     assert_eq!((info_codes, got_final, got_body.len(), got_trailers, client.stream_state(1)), (vec![100, 103], Some(200), 20_000, true, StreamState::Closed));
 
     // Automatic HEADERS -> CONTINUATION splitting when header block > remote_max_frame_size.
     c2s.clear();
-    let big_val = vec![b'~'; 4_000];
-    let sid3 = client
-        .send_request(
-            &[
-                (b":method", b"GET"),
-                (b":scheme", b"https"),
-                (b":authority", b"ex.com"),
-                (b":path", b"/big-hdrs"),
-                (b"x-a", &big_val),
-                (b"x-b", &big_val),
-                (b"x-c", &big_val),
-                (b"x-d", &big_val),
-                (b"x-e", &big_val),
-                (b"x-f", &big_val),
-            ],
-            true,
-            &mut c2s,
-        )
-        .unwrap();
-    assert_eq!(sid3, 3);
+    let bv = vec![b'~'; 4_000];
+    let big_hdrs: &[(&[u8], &[u8])] =
+        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/big-hdrs"), (b"x-a", &bv), (b"x-b", &bv), (b"x-c", &bv), (b"x-d", &bv), (b"x-e", &bv), (b"x-f", &bv)];
+    assert_eq!(client.send_request(big_hdrs, true, &mut c2s), Ok(3));
     let (f0, n0) = parse_frame(&c2s, MIN_MAX_FRAME_SIZE).unwrap();
     assert!(matches!(f0, Frame::Headers { stream_id: 3, end_stream: true, end_headers: false, .. }));
-    let (f1, _) = parse_frame(&c2s[n0..], MIN_MAX_FRAME_SIZE).unwrap();
-    assert!(matches!(f1, Frame::Continuation { stream_id: 3, .. }));
-    let (mut p, mut saw_req) = (0usize, false);
-    while p < c2s.len() {
-        let (ev, n) = server.feed_frame(&c2s[p..]).unwrap();
-        p += n;
+    assert!(matches!(parse_frame(&c2s[n0..], MIN_MAX_FRAME_SIZE).unwrap().0, Frame::Continuation { stream_id: 3, .. }));
+    let mut saw_req = false;
+    feed_all(&mut server, &c2s, |ev| {
         if let H2Event::RequestHeaders { stream_id: 3, head, end_stream: true } = ev {
             assert_eq!(head.header_count, 10);
             saw_req = true;
         }
-    }
+    });
     assert!(saw_req);
 
     // Send window enforcement + WINDOW_UPDATE replenishment + RST_STREAM + GOAWAY.
-    let mut c2 = H2Connection::new_client(H2Config::new());
-    let mut s2 = H2Connection::new(H2Config::new());
-    let (mut w1, mut w2) = (Vec::new(), Vec::new());
+    let (mut c2, mut s2, mut w1, mut w2) = (H2Connection::new_client(H2Config::new()), H2Connection::new(H2Config::new()), Vec::new(), Vec::new());
+    let get_req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")];
     let st = c2.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/win")], false, &mut w1).unwrap();
     s2.feed_frame(&w1).unwrap();
     let big = vec![b'x'; 70_000];
-    assert_eq!(c2.send_data(st, &big, false, &mut w1), Err(H2Error::FlowControlError));
-    assert_eq!((c2.conn_send_window(), c2.stream_send_window(st)), (65_535, Some(65_535)));
+    assert_eq!((c2.send_data(st, &big, false, &mut w1), c2.conn_send_window(), c2.stream_send_window(st)), (Err(H2Error::FlowControlError), 65_535, Some(65_535)));
     s2.send_window_update(0, 10_000, &mut w2).unwrap();
     s2.send_window_update(st, 10_000, &mut w2).unwrap();
     assert_eq!((s2.conn_recv_window(), s2.stream_recv_window(st)), (75_535, Some(75_535)));
-    let (_, n) = c2.feed_frame(&w2).unwrap();
-    c2.feed_frame(&w2[n..]).unwrap();
+    feed_all(&mut c2, &w2, |_| {});
     w1.clear();
     c2.send_data(st, &big, false, &mut w1).unwrap();
     assert_eq!((c2.conn_send_window(), c2.stream_send_window(st)), (5_535, Some(5_535)));
 
-    // RST_STREAM & GOAWAY tracking.
     w1.clear();
     assert_eq!(c2.send_rst_stream(99, ErrorCode::Cancel, &mut w1), Err(H2Error::ProtocolError));
     c2.send_rst_stream(st, ErrorCode::Cancel, &mut w1).unwrap();
-    assert_eq!(c2.stream_state(st), StreamState::Closed);
     s2.feed_frame(&w1).unwrap();
-    assert_eq!(s2.stream_state(st), StreamState::Closed);
+    assert_eq!((c2.stream_state(st), s2.stream_state(st)), (StreamState::Closed, StreamState::Closed));
 
     w2.clear();
     s2.send_goaway(1, ErrorCode::NoError, b"draining", &mut w2).unwrap();
-    assert_eq!(s2.local_goaway_last_stream_id(), Some(1));
-    assert_eq!(s2.send_goaway(3, ErrorCode::NoError, b"", &mut w2), Err(H2Error::ProtocolError));
-    let (ev, _) = c2.feed_frame(&w2).unwrap();
-    assert_eq!(ev, H2Event::GoAway { last_stream_id: 1, error_code: ErrorCode::NoError, debug_data: b"draining" });
-    assert_eq!(c2.remote_goaway_last_stream_id(), Some(1));
-    assert_eq!(c2.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], true, &mut w1), Err(H2Error::RefusedStream));
-    let req3 = encode_req(&mut HpackEncoder::default(), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")]);
-    assert_eq!(s2.feed_frame(&hdr_f(3, true, true, &req3)), Err(H2Error::RefusedStream));
+    assert_eq!((s2.local_goaway_last_stream_id(), s2.send_goaway(3, ErrorCode::NoError, b"", &mut w2)), (Some(1), Err(H2Error::ProtocolError)));
+    assert_eq!(c2.feed_frame(&w2).unwrap().0, H2Event::GoAway { last_stream_id: 1, error_code: ErrorCode::NoError, debug_data: b"draining" });
+    assert_eq!((c2.remote_goaway_last_stream_id(), c2.send_request(get_req, true, &mut w1)), (Some(1), Err(H2Error::RefusedStream)));
+    assert_eq!(s2.feed_frame(&hdr_f(3, true, true, &encode_req(&mut HpackEncoder::default(), get_req))), Err(H2Error::RefusedStream));
 }
 
 #[test]
 fn client_role_parity_informational_and_response_framing() {
-    let mut client = H2Connection::with_role(H2Config::new(), H2Role::Client);
-    let mut server = H2Connection::new(H2Config::new());
+    let (mut client, mut server, mut enc, mut out) = (H2Connection::with_role(H2Config::new(), H2Role::Client), H2Connection::new(H2Config::new()), HpackEncoder::default(), Vec::new());
     assert_eq!((client.role(), server.role()), (H2Role::Client, H2Role::Server));
 
-    let mut enc = HpackEncoder::default();
     let req_blk = encode_req(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")]);
-    let resp_ok = encode_req(&mut enc, &[(b":status", b"200")]);
-    let resp_100 = encode_req(&mut enc, &[(b":status", b"100")]);
-    let resp_head_cl = encode_req(&mut enc, &[(b":status", b"200"), (b"content-length", b"100")]);
+    let (resp_ok, resp_100, resp_head_cl) = (encode_req(&mut enc, &[(b":status", b"200")]), encode_req(&mut enc, &[(b":status", b"100")]), encode_req(&mut enc, &[(b":status", b"200"), (b"content-length", b"100")]));
+    let upg = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
 
     // Stream ID parity & role guards.
-    assert_eq!(server.feed_frame(&hdr_f(2, true, true, &req_blk)), Err(H2Error::InvalidStreamId));
-    assert_eq!(client.feed_frame(&hdr_f(2, true, true, &resp_ok)), Err(H2Error::InvalidStreamId));
-    assert_eq!(client.feed_frame(&hdr_f(1, true, true, &resp_ok)), Err(H2Error::InvalidStreamId));
-    let mut out = Vec::new();
-    assert_eq!(server.send_request(&[(b":method", b"GET")], true, &mut out), Err(H2Error::ProtocolError));
-    assert_eq!(client.send_response(1, &[(b":status", b"200")], true, &mut out), Err(H2Error::ProtocolError));
-    assert_eq!(client.send_informational_response(1, &[(b":status", b"100")], &mut out), Err(H2Error::ProtocolError));
-    let upg = b"GET / HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
-    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_role(H2Role::Client), upg).unwrap_err(), H2Error::ProtocolError);
+    assert_eq!(
+        (server.feed_frame(&hdr_f(2, true, true, &req_blk)), client.feed_frame(&hdr_f(2, true, true, &resp_ok)), client.feed_frame(&hdr_f(1, true, true, &resp_ok))),
+        (Err(H2Error::InvalidStreamId), Err(H2Error::InvalidStreamId), Err(H2Error::InvalidStreamId))
+    );
+    assert_eq!(
+        (
+            server.send_request(&[(b":method", b"GET")], true, &mut out),
+            client.send_response(1, &[(b":status", b"200")], true, &mut out),
+            client.send_informational_response(1, &[(b":status", b"100")], &mut out),
+            H2Connection::from_h2c_upgrade(H2Config::new().with_role(H2Role::Client), upg).unwrap_err()
+        ),
+        (Err(H2Error::ProtocolError), Err(H2Error::ProtocolError), Err(H2Error::ProtocolError), H2Error::ProtocolError)
+    );
 
     // 1xx with END_STREAM rejected; DATA before final response rejected; HEAD with content-length + END_STREAM accepted.
     let s1 = client.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/a")], true, &mut out).unwrap();
-    assert_eq!(client.feed_frame(&hdr_f(s1, true, true, &resp_100)), Err(H2Error::ProtocolError));
-    assert_eq!(client.stream_state(s1), StreamState::Closed);
-    assert_eq!(client.feed_frame(&hdr_f(s1, true, true, &resp_ok)), Err(H2Error::StreamClosed));
+    assert_eq!(
+        (client.feed_frame(&hdr_f(s1, true, true, &resp_100)), client.stream_state(s1), client.feed_frame(&hdr_f(s1, true, true, &resp_ok))),
+        (Err(H2Error::ProtocolError), StreamState::Closed, Err(H2Error::StreamClosed))
+    );
 
     let s3 = client.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/b")], true, &mut out).unwrap();
     assert!(matches!(client.feed_frame(&hdr_f(s3, false, true, &resp_100)).unwrap().0, H2Event::InformationalResponse { stream_id: 3, .. }));
     assert_eq!(client.feed_frame(&data_f(s3, false, b"early")), Err(H2Error::ProtocolError));
 
     let s5 = client.send_request(&[(b":method", b"HEAD"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/c")], true, &mut out).unwrap();
-    let head_frame = hdr_f(s5, true, true, &resp_head_cl);
-    let (ev, _) = client.feed_frame(&head_frame).unwrap();
-    assert!(matches!(ev, H2Event::Response { stream_id: 5, head, end_stream: true } if head.status == 200 && head.content_length == Some(100)));
+    assert!(matches!(client.feed_frame(&hdr_f(s5, true, true, &resp_head_cl)).unwrap().0, H2Event::Response { stream_id: 5, head, end_stream: true } if head.status == 200 && head.content_length == Some(100)));
     assert_eq!(client.stream_state(s5), StreamState::Closed);
 
-    // Server send_informational_response rejects non-1xx status.
     server.feed_frame(&hdr_f(1, true, true, &req_blk)).unwrap();
     assert_eq!(server.send_informational_response(1, &[(b":status", b"200")], &mut out), Err(H2Error::InvalidPseudoHeader));
 }
 
 #[test]
-fn rfc8441_enable_connect_protocol_settings() {
+fn rfc8441_extended_connect_settings_and_e2e() {
     assert_eq!((SettingId::from_u16(0x8), SettingId::EnableConnectProtocol.as_u16()), (SettingId::EnableConnectProtocol, 0x8));
     check_table! { |v: u32| (Setting { id: SettingId::EnableConnectProtocol, value: v }).validate();
-        0 => Ok(());
-        1 => Ok(());
-        2 => Err(H2Error::ProtocolError);
-        u32::MAX => Err(H2Error::ProtocolError);
+        0 => Ok(()); 1 => Ok(()); 2 => Err(H2Error::ProtocolError); u32::MAX => Err(H2Error::ProtocolError);
     }
     assert_eq!(parse_frame(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 2], MIN_MAX_FRAME_SIZE), Err(H2Error::ProtocolError));
 
-    let mut srv = H2Connection::new(H2Config::new().with_enable_connect_protocol(true));
-    let mut cli = H2Connection::new_client(H2Config::new());
-    assert_eq!((srv.local_enable_connect_protocol(), srv.peer_enable_connect_protocol()), (true, false));
-    assert_eq!((cli.local_enable_connect_protocol(), cli.peer_enable_connect_protocol()), (false, false));
+    // Table-driven standalone validate_h2_request Extended CONNECT checks.
+    let (cfg_off, cfg_on) = (SecureConfig::new(), SecureConfig::new().with_allow_extended_connect(true));
+    type Hdr<'a> = (&'a [u8], &'a [u8]);
+    let ws_hdrs: &[Hdr<'_>] = &[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example.com"), (b":path", b"/chat")];
+    let ws_sc = scratch_of(ws_hdrs);
+    let head = validate_h2_request(&ws_sc, &cfg_on).unwrap();
+    assert_eq!(
+        (head.protocol(&ws_sc), head.scheme(&ws_sc), head.path(&ws_sc), head.authority(&ws_sc)),
+        (Some(b"websocket".as_slice()), Some(b"https".as_slice()), Some(b"/chat".as_slice()), Some(b"ws.example.com".as_slice()))
+    );
+    check_table! { |(p, cfg): (&[Hdr<'_>], &SecureConfig)| validate_h2_request(&scratch_of(p), cfg).map(|_| ());
+        (ws_hdrs, &cfg_off) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"GET"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":authority", b"ex.com"), (b":path", b"/chat")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"CONNECT"), (b":protocol", b""), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], &cfg_on) => Err(H2Error::InvalidPseudoHeader);
+        (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/"), (b"content-length", b"4")], &cfg_on) => Err(H2Error::HeaderSecurity(SecureError::UnexpectedBody));
+    }
 
-    let mut wire = Vec::new();
+    // Settings negotiation + 1->0 rejection + client outbound guard + end-to-end roundtrip.
+    let (mut srv, mut cli, mut wire) = (H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new()), Vec::new());
+    assert_eq!((srv.local_enable_connect_protocol(), srv.peer_enable_connect_protocol(), cli.local_enable_connect_protocol(), cli.peer_enable_connect_protocol()), (true, false, false, false));
+
+    // Client rejects :protocol before peer advertises SETTINGS_ENABLE_CONNECT_PROTOCOL = 1.
+    assert_eq!(cli.send_request(ws_hdrs, false, &mut wire), Err(H2Error::ProtocolError));
+    assert_eq!(cli.send_request_with_modes(&[(b":method", b"CONNECT", IndexingMode::Indexed), (b":protocol", b"websocket", IndexingMode::WithoutIndexing)], false, &mut wire), Err(H2Error::ProtocolError));
+    assert!(wire.is_empty());
+
+    // Server with enable_connect_protocol = false rejects inbound Extended CONNECT; dynamic send_settings(1) enables it.
+    let mut srv_off = H2Connection::new(H2Config::new());
+    let ws_blk = encode_req(&mut HpackEncoder::default(), ws_hdrs);
+    assert_eq!(srv_off.feed_frame(&hdr_f(1, false, true, &ws_blk)), Err(H2Error::InvalidPseudoHeader));
+    srv_off.send_settings(&[Setting { id: SettingId::EnableConnectProtocol, value: 1 }], &mut wire).unwrap();
+    assert!(matches!(srv_off.feed_frame(&hdr_f(3, false, true, &ws_blk)).unwrap().0, H2Event::RequestHeaders { stream_id: 3, head, .. } if head.protocol(srv_off.header_scratch()) == Some(b"websocket")));
+
+    // Server advertises EnableConnectProtocol = 1 -> client enables outbound Extended CONNECT.
+    wire.clear();
     srv.send_local_settings(&mut wire).unwrap();
     let (Frame::Settings { ack: false, payload }, _) = parse_frame(&wire, MIN_MAX_FRAME_SIZE).unwrap() else { unreachable!() };
     assert!(SettingsIter::new(payload).map(Result::unwrap).any(|s| s == Setting { id: SettingId::EnableConnectProtocol, value: 1 }));
@@ -782,13 +751,29 @@ fn rfc8441_enable_connect_protocol_settings() {
     // RFC 8441 §3: disabling (1 -> 0) after enabling is a PROTOCOL_ERROR both inbound and outbound.
     let mut disable_wire = Vec::new();
     encode_settings(&[Setting { id: SettingId::EnableConnectProtocol, value: 0 }], &mut disable_wire).unwrap();
-    assert_eq!(cli.feed_frame(&disable_wire), Err(H2Error::ProtocolError));
-    assert_eq!(srv.send_settings(&[Setting { id: SettingId::EnableConnectProtocol, value: 0 }], &mut wire), Err(H2Error::ProtocolError));
-
-    // Sending 0 initially is valid; then enabling with 1 updates local state.
+    assert_eq!((cli.feed_frame(&disable_wire), srv.send_settings(&[Setting { id: SettingId::EnableConnectProtocol, value: 0 }], &mut wire)), (Err(H2Error::ProtocolError), Err(H2Error::ProtocolError)));
     let mut w = Vec::new();
     cli.send_settings(&[Setting { id: SettingId::EnableConnectProtocol, value: 0 }], &mut w).unwrap();
     assert!(!cli.local_enable_connect_protocol());
     cli.send_settings(&[Setting { id: SettingId::EnableConnectProtocol, value: 1 }], &mut w).unwrap();
     assert!(cli.local_enable_connect_protocol());
+
+    // Client still rejects malformed :protocol (non-CONNECT or empty) even when peer enabled it.
+    wire.clear();
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], false, &mut wire), Err(H2Error::InvalidPseudoHeader));
+    assert_eq!(cli.send_request(&[(b":method", b"CONNECT"), (b":protocol", b""), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")], false, &mut wire), Err(H2Error::InvalidPseudoHeader));
+
+    // Full client <-> server Extended CONNECT + 200 + bidirectional DATA tunnel roundtrip.
+    let sid = cli.send_request(ws_hdrs, false, &mut wire).unwrap();
+    cli.send_data(sid, b"ping-ws", true, &mut wire).unwrap();
+    let (ev_req, n1) = srv.feed_frame(&wire).unwrap();
+    assert!(matches!(ev_req, H2Event::RequestHeaders { stream_id: 1, head, end_stream: false } if head.protocol(srv.header_scratch()) == Some(b"websocket")));
+    assert_eq!(srv.feed_frame(&wire[n1..]).unwrap().0, H2Event::Data { stream_id: 1, data: b"ping-ws", end_stream: true });
+
+    let mut resp_wire = Vec::new();
+    srv.send_response(1, &[(b":status", b"200")], false, &mut resp_wire).unwrap();
+    srv.send_data(1, b"pong-ws", true, &mut resp_wire).unwrap();
+    let (ev_resp, rn1) = cli.feed_frame(&resp_wire).unwrap();
+    assert!(matches!(ev_resp, H2Event::Response { stream_id: 1, head, end_stream: false } if head.status == 200));
+    assert_eq!((cli.feed_frame(&resp_wire[rn1..]).unwrap().0, cli.stream_state(1), srv.stream_state(1)), (H2Event::Data { stream_id: 1, data: b"pong-ws", end_stream: true }, StreamState::Closed, StreamState::Closed));
 }

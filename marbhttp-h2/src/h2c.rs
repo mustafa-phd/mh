@@ -226,13 +226,11 @@ pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
                     has_conn_settings |= t.eq_ignore_ascii_case(b"http2-settings");
                 }
             }
-            10 if name.eq_ignore_ascii_case(b"keep-alive") => {}
             14 if name.eq_ignore_ascii_case(b"http2-settings") => {
                 ensure!(http2_settings.is_none(), H2Error::InvalidH2cUpgrade);
                 http2_settings = Some(trim_ows(value));
             }
-            16 if name.eq_ignore_ascii_case(b"proxy-connection") => {}
-            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {}
+            10 | 16 | 17 if name.eq_ignore_ascii_case(b"keep-alive") || name.eq_ignore_ascii_case(b"proxy-connection") || name.eq_ignore_ascii_case(b"transfer-encoding") => {}
             _ => {
                 let val = trim_ows(value);
                 let next = list_size.saturating_add(name.len() + val.len() + HPACK_ENTRY_OVERHEAD);
@@ -245,5 +243,5 @@ pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
     ensure!(has_conn_upgrade && has_conn_settings && has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
     ensure!(scratch.len() <= config.header_security.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
     settings_out.decode_from(http2_settings.ok_or(H2Error::InvalidH2cUpgrade)?, config.max_frame_size)?;
-    Ok(H2RequestHead { method: method_span, scheme: Some(scheme_span), authority: Some(authority_span), path: Some(path_span), host: None, content_length, regular_start: 4, header_count: scratch.len() })
+    Ok(H2RequestHead { method: method_span, scheme: Some(scheme_span), authority: Some(authority_span), path: Some(path_span), protocol: None, host: None, content_length, regular_start: 4, header_count: scratch.len() })
 }
