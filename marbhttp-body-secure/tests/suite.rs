@@ -48,5 +48,40 @@ fn framing_streaming_dos_resets_and_bounds() {
     let mut d = SecureBodyDecoder::from_secure_outcome(&mk!(@req None, true), rc).unwrap();
     marbhttp_body::_body_test_harness!(@eq framing_from_secure_outcome(&mk!(@req None, false)) => Ok(F::NoBody); framing_from_secure_outcome(&mk!(@req Some(7), false)) => Ok(F::ContentLength(7)); framing_from_secure_outcome(&mk!(@req Some(7), true)) => Err(E::FramingConflict); framing_from_secure_response_outcome(&mk!(@resp 200, None, true), M::Other) => Ok(F::Chunked); d.step(b"0\r\nX_Bad: 1\r\n\r\n") => Err(E::TrailerUnderscore); d.reset(F::Chunked) => Ok(()); drive_uni(&mut d, b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\n", 3, false).unwrap() => (b"hi".to_vec(), 21, b"X-Ok: 1\r\n".to_vec()); d.reset(F::ContentLength(99)) => Err(E::BodyTooLarge); d.framing() => F::NoBody; d.is_done() => true; SecureBodyDecoder::from_secure_response_outcome(&mk!(@resp 200, None, true), M::Other, rc).unwrap().framing() => F::Chunked; SecureBodyDecoder::from_secure_response_outcome(&mk!(@resp 200, None, true), M::Head, rc).unwrap().framing() => F::NoBody);
     marbhttp_body::_body_test_harness!(@disp E; Incomplete; BodyTooLarge; MalformedChunkSize; ChunkSizeOverflow; MalformedChunkExtension; MissingChunkTerminator; MalformedTrailer; TrailerFramingHeader; TrailerUnderscore; TrailerMalformedName; TrailerMalformedValue; FramingConflict; MalformedContentLength; OverheadTooLarge);
+    // Exhaustive BodyError -> SecureBodyError conversion (no silent Incomplete swallowing).
+    for (be, se) in [
+        (marbhttp_body::BodyError::Incomplete, E::Incomplete),
+        (marbhttp_body::BodyError::MalformedChunkSize, E::MalformedChunkSize),
+        (marbhttp_body::BodyError::ChunkSizeOverflow, E::ChunkSizeOverflow),
+        (marbhttp_body::BodyError::MalformedChunkExtension, E::MalformedChunkExtension),
+        (marbhttp_body::BodyError::MissingChunkTerminator, E::MissingChunkTerminator),
+        (marbhttp_body::BodyError::MalformedTrailer, E::MalformedTrailer),
+        (marbhttp_body::BodyError::BodyTooLarge, E::BodyTooLarge),
+        (marbhttp_body::BodyError::MalformedContentLength, E::MalformedContentLength),
+        (marbhttp_body::BodyError::FramingConflict, E::FramingConflict),
+        (marbhttp_body::BodyError::OverheadTooLarge, E::OverheadTooLarge),
+    ] {
+        assert_eq!(E::from(be), se);
+    }
+    // Single-pass secure trailer callback, valid tchar punctuation, HTAB/obs-text at all 8-byte lanes, exact max_trailer_line, and premature EOF.
+    let (mut body, mut trls) = (Vec::new(), Vec::new());
+    let sw = b"4\r\ntest\r\n0\r\n!#$%&'*+-.^`|~: \tok\x80\xff \r\nX-2: v\r\n\r\n";
+    assert_eq!(decode_secure_chunked_with_trailer_cb(sw, &c, |s| body.extend_from_slice(s), |t| trls.push(t)), Ok(sw.len()));
+    assert_eq!((body.as_slice(), trls), (b"test".as_slice(), vec![Trailer { name: b"!#$%&'*+-.^`|~", value: b"ok\x80\xff" }, Trailer { name: b"X-2", value: b"v" }]));
+    for valid in [b'\t', 0x80u8, 0xFF] {
+        for pos in 0..=16usize {
+            let mut raw = [b"X-Ok: ".as_slice(), &[b'a'; 24], b"\r\n"].concat();
+            raw[6 + pos] = valid;
+            assert_eq!(validate_trailers(&raw, &c), Ok(()));
+        }
+    }
+    assert_eq!((validate_trailers(b"X-T: 123\r\n", &C::new().with_max_trailer_line(8)), validate_trailers(b"X-T: 1234\r\n", &C::new().with_max_trailer_line(8))), (Ok(()), Err(E::MalformedTrailer)));
+    for partial in [b"".as_slice(), b"5\r\nhe", b"5\r\nhello", b"5\r\nhello\r\n0\r\nX-A: 1\r\n"] {
+        let (mut ch, mut ip, mut uni) = (SecureChunkedDecoder::new(c), SecureInPlaceChunkedDecoder::new(c), SecureBodyDecoder::new(F::Chunked, c).unwrap());
+        let _ = ch.step(partial);
+        let _ = ip.step(&mut partial.to_vec());
+        let _ = uni.step(partial);
+        assert_eq!((ch.finish_eof(), ip.finish_eof(), uni.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+    }
     assert!(core::mem::size_of::<SecureChunkedDecoder>() <= 104 && core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104 && core::mem::size_of::<SecureBodyDecoder>() < 144);
 }

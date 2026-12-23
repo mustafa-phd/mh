@@ -39,8 +39,8 @@
 //! ```
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
-use marbhttp_body::{_guard as g, response_has_no_body, trailer_step_parts, trim_ows, BodyError as BE, BodyPolicy};
-pub use marbhttp_body::{DecodedChunked, Frame, Framing, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};
+use marbhttp_body::{_guard as g, response_has_no_body, trailer_step_parts, trim_ows, BodyError as BE, BodyPolicy, TrailerStep};
+pub use marbhttp_body::{DecodedChunked, Framing, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17, NAME_HOST};
 use marbhttp_header_secure::{normalized_eq_security, stripped_eq_security, value_control_free, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
 use {Framing as SF, RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE};
@@ -53,7 +53,20 @@ marbhttp_body::_define_types! { @error #[doc = "Errors returned by secure HTTP b
     TrailerMalformedName => "malformed trailer header name", TrailerMalformedValue => "malformed trailer header value", FramingConflict => "conflicting HTTP body framing headers",
     MalformedContentLength => "malformed Content-Length header", OverheadTooLarge => "chunked framing overhead exceeds limit",
 } from BE { Incomplete, MalformedChunkSize, ChunkSizeOverflow, MalformedChunkExtension, MissingChunkTerminator, MalformedTrailer, BodyTooLarge, MalformedContentLength, FramingConflict, OverheadTooLarge } }
-marbhttp_body::_define_types! { @config #[doc = "Secure-by-default body decoding limits."] SecureBodyConfig { max_body: u64 = 16 * 1024 * 1024 => with_max_body, max_extension: usize = 1024 => with_max_extension, strict_crlf: bool = true => with_strict_crlf, strict_no_underscores: bool = true => with_strict_no_underscores, max_trailers: usize = 64 => with_max_trailers, max_trailer_line: usize = 8192 => with_max_trailer_line } }
+marbhttp_body::_define_types! { @config #[doc = "Secure-by-default body decoding limits."] SecureBodyConfig {
+    /// Maximum decoded body size in bytes (default: 16 MiB).
+    max_body: u64 = 16 * 1024 * 1024 => with_max_body,
+    /// Maximum chunk-extension byte length (default: 1024).
+    max_extension: usize = 1024 => with_max_extension,
+    /// Require strict `\r\n` line terminators (default: `true`).
+    strict_crlf: bool = true => with_strict_crlf,
+    /// Reject underscores `_` in trailer header names (default: `true`).
+    strict_no_underscores: bool = true => with_strict_no_underscores,
+    /// Maximum number of trailer header lines (default: 64).
+    max_trailers: usize = 64 => with_max_trailers,
+    /// Maximum byte length of a single trailer line (default: 8192).
+    max_trailer_line: usize = 8192 => with_max_trailer_line
+} }
 /// Body framing decided from a validated secure head outcome (alias for [`Framing`]).
 pub type SecureFraming = Framing;
 marbhttp_body::_define_types! { @items
@@ -65,7 +78,6 @@ marbhttp_body::_define_types! { @items
     const SWAR_HI: u64 = 0x8080_8080_8080_8080;
     const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
     const TCHAR_NO_UNDERSCORE: [bool; 256] = { let mut t = TE_TOKEN_CHARS; t[b'_' as usize] = false; t };
-    #[cold] #[inline(never)] fn value_control_free_slow(v: &[u8]) -> bool { value_control_free(v) }
 }
 
 #[cold]
@@ -84,11 +96,45 @@ fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usi
     Ok((st.after, st.colon, st.eol))
 }
 
-/// Bounded LUT name scan + 3-constant 8-byte SWAR value scan for one secure trailer line.
-#[inline(always)]
+/// Leaf 8-byte SWAR scan for trailer value EOL and RFC 9110 CTL detection (HTAB and obs-text stay hot).
+#[inline]
+fn scan_trl_val(v: &[u8]) -> (usize, bool) {
+    let (chunks, rem) = v.as_chunks::<8>();
+    let mut bad = false;
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let vw = u64::from_le_bytes(*chunk);
+        let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
+        if ctrl != 0 {
+            let mut j = (ctrl.trailing_zeros() >> 3) as usize;
+            while j < 8 {
+                let b = chunk[j];
+                if b == b'\r' || b == b'\n' {
+                    return (ci * 8 + j, bad);
+                }
+                if (b < 0x20 && b != b'\t') || b == 0x7F {
+                    bad = true;
+                }
+                j += 1;
+            }
+        }
+    }
+    let base = chunks.len() * 8;
+    for (i, &b) in rem.iter().enumerate() {
+        if b == b'\r' || b == b'\n' {
+            return (base + i, bad);
+        }
+        if (b < 0x20 && b != b'\t') || b == 0x7F {
+            bad = true;
+        }
+    }
+    (usize::MAX, bad)
+}
+
+/// Bounded LUT name scan + leaf SWAR value scan for one secure trailer line.
+#[inline]
 fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
     g!(@e count <= c.max_trailers, SE::MalformedTrailer);
-    let scan_end = s.len().min(c.max_trailer_line);
+    let scan_end = s.len().min(c.max_trailer_line.saturating_add(1));
     let (ns, mut col) = (&s[..scan_end.min(257)], 0usize);
     while col + 4 <= ns.len() && (TCHAR_NO_UNDERSCORE[ns[col] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 1] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 2] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 3] as usize]) {
         col += 4;
@@ -97,49 +143,22 @@ fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
         col += 1;
     }
     g!(col != 0 && col <= 256 && col < scan_end && s[col] == b':', scan_and_validate_trailer_line_slow(s, c));
-    let (chunks, rem) = s[col + 1..scan_end].as_chunks::<8>();
-    let (mut bad_ctrl, mut off, mut eol) = (0u8, col + 1, usize::MAX);
-    for chunk in chunks {
-        let vw = u64::from_le_bytes(*chunk);
-        let ctrl = (vw | vw.wrapping_add(SWAR_LO) | !vw.wrapping_add(SWAR_0X60)) & SWAR_HI;
-        if ctrl != 0 {
-            let mut j = (ctrl.trailing_zeros() >> 3) as usize;
-            if chunk[j] == b'\r' || chunk[j] == b'\n' {
-                eol = off + j;
-                break;
-            }
-            bad_ctrl = 1;
-            j += 1;
-            while j < 8 {
-                if chunk[j] == b'\r' || chunk[j] == b'\n' {
-                    eol = off + j;
-                    break;
-                }
-                j += 1;
-            }
-            if eol != usize::MAX {
-                break;
-            }
-        }
-        off += 8;
+    let (rel_eol, bad_ctrl) = scan_trl_val(&s[col + 1..scan_end]);
+    if rel_eol == usize::MAX {
+        return Err(if s.len() > c.max_trailer_line { SE::MalformedTrailer } else { SE::Incomplete });
     }
-    if eol == usize::MAX {
-        for (i, &b) in rem.iter().enumerate() {
-            if b == b'\r' || b == b'\n' {
-                eol = off + i;
-                break;
-            }
-            if !(0x20..=0x7E).contains(&b) {
-                bad_ctrl = 1;
-            }
-        }
-        g!(eol != usize::MAX, if scan_end >= s.len() { Err(SE::Incomplete) } else { scan_and_validate_trailer_line_slow(s, c) });
-    }
-    g!(eol + 1 < s.len() && s[eol] == b'\r' && s[eol + 1] == b'\n', scan_and_validate_trailer_line_slow(s, c));
+    let eol = col + 1 + rel_eol;
+    let after = if eol + 1 < s.len() && s[eol] == b'\r' && s[eol + 1] == b'\n' {
+        eol + 2
+    } else if !c.strict_crlf && s[eol] == b'\n' {
+        eol + 1
+    } else {
+        return scan_and_validate_trailer_line_slow(s, c);
+    };
     let name = &s[..col];
-    g!(@e !match col { 4 => ((u32::from_le_bytes(name.try_into().unwrap()) as u64) | 0x2020_2020) == NAME_HOST, 14 => is_content_length_14(name), 17 => is_transfer_encoding_17(name), _ => false }, SE::TrailerFramingHeader);
-    g!(@e bad_ctrl == 0 || value_control_free_slow(&s[col + 1..eol]), SE::TrailerMalformedValue);
-    Ok((eol + 2, col, eol))
+    g!(@e !match col { 4 => ((u32::from_le_bytes([name[0], name[1], name[2], name[3]]) as u64) | 0x2020_2020) == NAME_HOST, 14 => is_content_length_14(name), 17 => is_transfer_encoding_17(name), _ => false }, SE::TrailerFramingHeader);
+    g!(@e !bad_ctrl, SE::TrailerMalformedValue);
+    Ok((after, col, eol))
 }
 
 marbhttp_body::_define_trailer_iter! { #[doc = "Zero-allocation iterator over a raw HTTP trailer block with full [`SecureBodyConfig`] validation."] SecureTrailerIter, SecureBodyConfig, SecureBodyError, |raw, pos, count, c| { let line = &raw[pos..]; let (consumed, col, eol) = scan_trl_line(line, count + 1, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?; Ok((&line[..col], trim_ows(&line[col + 1..eol]), pos + consumed)) } }
@@ -147,7 +166,7 @@ marbhttp_body::_define_types! { @items
     #[doc = "Validates a raw trailer block against all [`SecureBodyConfig`] rules."] pub fn validate_trailers(raw: &[u8], c: &SC) -> R<()> { let (mut pos, mut count) = (0usize, 0usize); while pos < raw.len() { count += 1; pos += scan_trl_line(&raw[pos..], count, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0; } Ok(()) }
     impl BodyPolicy<SE> for SC {
         #[inline(always)] fn limits(&self) -> (u64, usize, bool) { (self.max_body, self.max_extension, self.strict_crlf) }
-        #[inline(always)] fn trailer_line(&self, b: &[u8], p: usize, nc: usize) -> R<Option<usize>> { match scan_trl_line(&b[p..], nc, self) { Ok((n, _, _)) => Ok(Some(p + n)), Err(SE::Incomplete) => Ok(None), Err(e) => Err(e) } }
+        #[inline(always)] fn trailer_line(&self, b: &[u8], p: usize, nc: usize) -> R<Option<TrailerStep>> { match scan_trl_line(&b[p..], nc, self) { Ok((n, col, eol)) => Ok(Some(TrailerStep { after: p + n, eol: p + eol, colon: col })), Err(SE::Incomplete) => Ok(None), Err(e) => Err(e) } }
     }
 }
 
@@ -155,6 +174,7 @@ marbhttp_body::_define_body_api! { SecureBodyConfig, SecureBodyError, Framing;
     #[doc = "Eager secure Content-Length decode: returns the first `content_length` bytes without copying."] decode_secure_cl,
     #[doc = "Eager secure chunked decode: calls `f` per chunk slice, validates trailers, and returns total consumed bytes."] decode_secure_chunked_with,
     #[doc = "Eager secure chunked decode returning total `consumed` bytes and validated raw `trailers` slice."] decode_secure_chunked_with_trailers,
+    #[doc = "Single-pass eager secure chunked decode invoking `f` per chunk slice and `on_trailer` per validated [`Trailer`]."] decode_secure_chunked_with_trailer_cb,
     #[doc = "One-shot in-place secure chunked decoder for a buffered `&mut [u8]` slice."] decode_secure_chunked_in_place;
     #[doc = "Zero-copy streaming / pull secure chunked decoder enforcing all [`SecureBodyConfig`] invariants."] SecureChunkedDecoder,
     #[doc = "Stateful, zero-allocation, safe in-place secure chunked decoder."] SecureInPlaceChunkedDecoder;
