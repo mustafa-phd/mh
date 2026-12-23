@@ -27,6 +27,8 @@ pub struct H2Config {
     pub initial_window_size: u32,
     /// HPACK `SETTINGS_HEADER_TABLE_SIZE` upper bound (default `4096`).
     pub header_table_size: usize,
+    /// Whether to accept cleartext HTTP/1.1 `Upgrade: h2c` requests (fail-closed default `false`).
+    pub allow_h2c_upgrade: bool,
     /// `marbhttp-header-secure` policy applied to decoded HTTP/2 headers.
     pub header_security: SecureConfig,
     /// `marbhttp-body-secure` policy applied to HTTP/2 `DATA` frames and `content-length`.
@@ -50,6 +52,7 @@ impl H2Config {
             max_rst_stream_per_conn: 100,
             initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
             header_table_size: DEFAULT_HEADER_TABLE_SIZE,
+            allow_h2c_upgrade: false,
             header_security: SecureConfig::new(),
             body_security: SecureBodyConfig::new(),
         }
@@ -100,6 +103,12 @@ impl H2Config {
     /// Sets HPACK `header_table_size`.
     pub const fn with_header_table_size(mut self, header_table_size: usize) -> Self {
         self.header_table_size = header_table_size;
+        self
+    }
+
+    /// Enables or disables cleartext HTTP/1.1 `Upgrade: h2c` requests (default `false`).
+    pub const fn with_allow_h2c_upgrade(mut self, allow_h2c_upgrade: bool) -> Self {
+        self.allow_h2c_upgrade = allow_h2c_upgrade;
         self
     }
 
@@ -276,6 +285,39 @@ impl H2Connection {
             config,
             preface_received: false,
         }
+    }
+
+    /// Transitions an HTTP/1.1 `Upgrade: h2c` request into an initialized [`H2Connection`].
+    ///
+    /// Validates the upgrade request with `marbhttp-header` and `marbhttp-header-secure`,
+    /// decodes and applies the peer's `HTTP2-Settings`, installs the upgraded request head
+    /// in [`Self::header_scratch`], and initializes **Stream 1** in
+    /// [`StreamState::HalfClosedRemote`].
+    ///
+    /// After sending [`crate::H2C_UPGRADE_RESPONSE`], the caller should feed the client's
+    /// 24-byte HTTP/2 connection preface into [`Self::feed_preface`] followed by frames via
+    /// [`Self::feed_frame`]. Returns `(connection, stream_1_head, bytes_consumed)`.
+    pub fn from_h2c_upgrade(buf: &[u8], config: H2Config) -> Result<(Self, H2RequestHead, usize), H2Error> {
+        let upgrade = crate::h2c::parse_h2c_upgrade(buf, &config)?;
+        if config.max_concurrent_streams == 0 {
+            return Err(H2Error::MaxConcurrentStreamsExceeded);
+        }
+        let mut conn = Self::new(config);
+        conn.apply_remote_settings(&upgrade.settings_payload)?;
+        conn.scratch = upgrade.scratch;
+        conn.last_remote_stream_id = 1;
+        conn.streams.insert(
+            1,
+            StreamEntry {
+                state: StreamState::HalfClosedRemote,
+                recv_window: conn.config.initial_window_size as i64,
+                send_window: conn.remote_initial_window_size as i64,
+                cl_decoder: None,
+                total_data_received: 0,
+                headers_received: true,
+            },
+        );
+        Ok((conn, upgrade.head, upgrade.consumed))
     }
 
     /// Returns the active [`H2Config`].

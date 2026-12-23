@@ -163,6 +163,12 @@ pub enum H2Error {
     InvalidHeaderValue,
     /// Received `DATA` length does not match `content-length` on `END_STREAM` or overflowed it.
     ContentLengthMismatch,
+    /// Cleartext HTTP/1.1 `Upgrade: h2c` was rejected by `H2Config::allow_h2c_upgrade`.
+    H2cUpgradeDisallowed,
+    /// Cleartext HTTP/1.1 `Upgrade: h2c` request is malformed or violates smuggling guards.
+    InvalidH2cUpgrade,
+    /// `HTTP2-Settings` header is missing, duplicated, invalid base64url, or invalid `SETTINGS`.
+    InvalidHttp2Settings,
     /// Error returned by `marbhttp-header-secure`.
     HeaderSecurity(SecureError),
     /// Error returned by `marbhttp-body-secure`.
@@ -231,6 +237,9 @@ impl fmt::Display for H2Error {
             Self::InvalidHeaderName => f.write_str("HTTP/2 invalid header name"),
             Self::InvalidHeaderValue => f.write_str("HTTP/2 invalid header value"),
             Self::ContentLengthMismatch => f.write_str("HTTP/2 DATA length does not match content-length"),
+            Self::H2cUpgradeDisallowed => f.write_str("cleartext HTTP/2 (h2c) upgrade is disallowed by configuration"),
+            Self::InvalidH2cUpgrade => f.write_str("invalid HTTP/1.1 h2c upgrade request"),
+            Self::InvalidHttp2Settings => f.write_str("invalid or missing HTTP2-Settings header"),
             Self::HeaderSecurity(e) => write!(f, "HTTP/2 header security error: {e}"),
             Self::Body(e) => write!(f, "HTTP/2 body security error: {e}"),
             Self::BufferTooSmall => f.write_str("destination buffer too small"),

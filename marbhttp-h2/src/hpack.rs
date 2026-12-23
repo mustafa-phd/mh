@@ -316,6 +316,21 @@ impl HeaderBlockScratch {
         self.headers.push(SpanHeader { name: Span { off: no, len: nl }, value: Span { off: vo, len: vl } });
         Ok(())
     }
+
+    /// Appends a `(name, value)` pair while ASCII-lowercasing `name` in-place in the scratch buffer.
+    pub(crate) fn push_raw_lowercase_name(&mut self, name: &[u8], value: &[u8]) -> Result<(), H2Error> {
+        let no = u32::try_from(self.buf.len()).map_err(|_| H2Error::HeaderListTooLarge)?;
+        let nl = u32::try_from(name.len()).map_err(|_| H2Error::HeaderListTooLarge)?;
+        self.buf.reserve(name.len().saturating_add(value.len()));
+        for &b in name {
+            self.buf.push(b.to_ascii_lowercase());
+        }
+        let vo = u32::try_from(self.buf.len()).map_err(|_| H2Error::HeaderListTooLarge)?;
+        let vl = u32::try_from(value.len()).map_err(|_| H2Error::HeaderListTooLarge)?;
+        self.buf.extend_from_slice(value);
+        self.headers.push(SpanHeader { name: Span { off: no, len: nl }, value: Span { off: vo, len: vl } });
+        Ok(())
+    }
 }
 
 /// RFC 7541 HPACK decoder with HPACK-bomb defense and reusable scratch decoding.

@@ -2,7 +2,9 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use bench::bench_ns_per_iter;
-use marbhttp_h2::{encode_frame, validate_h2_request, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder};
+use marbhttp_h2::{
+    detect_cleartext_protocol, encode_frame, validate_h2_request, CleartextProtocol, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, CLIENT_PREFACE,
+};
 use marbhttp_header_secure::SecureConfig;
 
 fn report(name: &str, bytes: usize, ns: f64) {
@@ -130,4 +132,27 @@ fn main() {
         }
     });
     report("e2e H2Connection (HEADERS+HPACK+sec+DATA)", stream_wire.len(), ns_e2e);
+
+    // 9. h2c prior-knowledge preface detection (24B)
+    let ns_h2c_detect = bench_ns_per_iter(warmup, round, rounds, batch * 16, || match detect_cleartext_protocol(black_box(CLIENT_PREFACE)) {
+        CleartextProtocol::Http2PriorKnowledge => 1usize,
+        _ => 0usize,
+    });
+    report("h2c prior-knowledge detect (24B preface)", CLIENT_PREFACE.len(), ns_h2c_detect);
+
+    // 10. h2c HTTP/1.1 Upgrade + base64url HTTP2-Settings + Stream 1 + preface transition
+    let h2c_upgrade_req = b"GET /v1/items HTTP/1.1\r\n\
+Host: api.example.com\r\n\
+Connection: Upgrade, HTTP2-Settings\r\n\
+Upgrade: h2c\r\n\
+HTTP2-Settings: AAMAAABkAAQAAP__\r\n\
+User-Agent: marbhttp-h2-bench/0.1\r\n\
+\r\n";
+    let h2c_cfg = H2Config::new().with_allow_h2c_upgrade(true);
+    let ns_h2c_upgrade = bench_ns_per_iter(warmup, round, rounds, batch, || {
+        let (mut conn, head, consumed) = H2Connection::from_h2c_upgrade(black_box(h2c_upgrade_req), h2c_cfg).unwrap();
+        let pref = conn.feed_preface(black_box(CLIENT_PREFACE)).unwrap();
+        consumed + pref + head.header_count
+    });
+    report("h2c HTTP/1.1 Upgrade + Stream 1 + preface", h2c_upgrade_req.len() + CLIENT_PREFACE.len(), ns_h2c_upgrade);
 }
