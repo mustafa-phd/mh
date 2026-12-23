@@ -109,7 +109,7 @@ const fn encode_long_packet_type(v: u32, canonical: u8) -> u8 {
 }
 
 /// Parses a QUIC Long Header or Short Header packet header from `buf`, returning `(QuicPacketHeader, bytes_consumed)`.
-#[inline]
+#[inline(always)]
 pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
     let &first = buf.first().ok_or(H3Error::Incomplete)?;
     if (first & 0x80) == 0 {
@@ -183,7 +183,7 @@ fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<
 }
 
 /// Encodes a [`QuicPacketHeader`] into `out`, returning the number of bytes written.
-#[inline]
+#[inline(always)]
 pub fn encode_quic_packet_header(header: &QuicPacketHeader<'_>, out: &mut Vec<u8>) -> Result<usize, H3Error> {
     let start = out.len();
     match *header {
