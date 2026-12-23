@@ -34,6 +34,16 @@ no trailing whitespace before CRLF, no trailer handling).
   or `SecureResponseOutcome` (responses, via
   `framing_from_secure_response_outcome`), with trailers carrying
   Content-Length / Transfer-Encoding / Host rejected.
+- `marbhttp-h2`: zero-dependency, `no_std`, `#![forbid(unsafe_code)]`
+  HTTP/2 (RFC 9113), HPACK (RFC 7541), client/server roles, `1xx`
+  informational responses, Extended CONNECT (RFC 8441), and `h2c`
+  upgrade codec integrated with `marbhttp-header` and
+  `marbhttp-header-secure`.
+- `marbhttp-h3`: zero-dependency, `no_std`, `#![forbid(unsafe_code)]`
+  HTTP/3 (RFC 9114), QPACK (RFC 9204), client/server roles, `1xx`
+  informational responses, Extended CONNECT (RFC 9220), QUIC
+  packet/lifecycle (RFC 9000/9001), and `H3TransportDriver` integrated
+  with `marbhttp-header` and `marbhttp-header-secure`.
 
 Two APIs live in this crate, and they are NOT the same parser:
 

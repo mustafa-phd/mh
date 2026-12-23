@@ -1,24 +1,36 @@
-# Verification (2026-10-27)
+# Verification
 
-Tree: generic header cap (`marbhttp_header::span::RequestN<N>`, `Request = RequestN<48>`, `ResponseN<N>`, `Response = ResponseN<48>`).
-Toolchains: stable rustc 1.99.0, nightly rustc 1.101.0 (2026-09-30) for Miri/ASan.
+Workspace crates: `marbhttp-header` (`RequestN<N>`, `Request = RequestN<48>`, `ResponseN<N>`, `Response = ResponseN<48>`), `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3` (plus `bench` harnesses and `marbhttp-header/fuzz`).
+Baseline toolchains: stable rustc 1.89+ (MSRV) / 1.100.1, nightly rustc for Miri/ASan.
 Zero memory errors and zero UB in every run below. No run reported
 an AddressSanitizer error, a Miri UB error, or a test failure.
 
-## Normal tests + differential fuzz
+## Workspace Verification Matrix
 
-- `cargo test --release` and `cargo test` (debug), all four library crates
-  (historical 2026-10-27 baseline before test consolidation; current suites
-  are consolidated across `cargo test --release --workspace`,
-  `cargo test --workspace --doc`, and `--no-default-features`).
+| Crate | `no_std` (`--no-default-features`) | `clippy -D warnings` | `rustdoc` (`--doc` & `-D warnings`) | Miri (scalar/safe) | Differential / Fuzz / Bench |
+|---|---|---|---|---|---|
+| `marbhttp-header` | `check` + `test` | `--no-deps --all-targets` | `--doc` + `cargo doc` | Scalar/SWAR unit & integration filters below | `difffuzz`, `sec_diff`, `competitors`, `allbench` |
+| `marbhttp-header-secure` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-header-secure`) | `sec_diff`, `competitors`, `allbench` |
+| `marbhttp-body` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-body`) | `bodybench`, `competitors` |
+| `marbhttp-body-secure` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-body-secure`) | `bodybench`, `competitors` |
+| `marbhttp-h2` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-h2`) | `h2bench` |
+| `marbhttp-h3` | `check` + `test` (`#![forbid(unsafe_code)]`) | `--no-deps --all-targets` | `--doc` + `cargo doc` | Full crate (`cargo miri test -p marbhttp-h3`) | `h3bench` |
+
+## Normal tests + differential fuzz + security parity
+
+- `cargo test --release --workspace` and `cargo test --workspace` (debug),
+  `cargo test --workspace --doc`, and `--no-default-features` across all 6 library crates.
 - `cargo run --release --bin difffuzz -p bench` (Normal vs reference oracle, 20000 random inputs):
   total=20000 agree=20000 unknown_diff=0.
+- `cargo run --release --bin sec_diff -p bench` (fused Secure path vs standalone `marbhttp-header-secure` parity).
+- `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`
+  (HTTP/2 HPACK/frame/connection and HTTP/3 QPACK/frame/QUIC/connection benchmarks with `--save-baseline` / `--compare-baseline` regression gating).
 
 ## AddressSanitizer (native SIMD tiers, tail loads)
 
-- `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test`
+- `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test --workspace`
   (debug, nightly, `ASAN_OPTIONS=detect_leaks=0`):
-  same 489 tests, 0 failed, 0 sanitizer reports.
+  0 failed, 0 sanitizer reports across all 6 library crates.
 - `difffuzz` under the same ASan flags: 20000/0, 0 sanitizer reports.
 - Tail coverage: the boundary test parses exact-size (`to_vec()`,
   capacity == length) prefixes at 0, 1, 15, 16, 17, 31, 32, 33, 63,
@@ -29,19 +41,26 @@ an AddressSanitizer error, a Miri UB error, or a test failure.
 ## Miri (scalar/SWAR paths; SIMD tiers are Miri-incompatible)
 
 Miri does not support AVX512/AVX2/SSE2/NEON intrinsics, so the SIMD
-tiers cannot run under it; they are covered by ASan above (native).
+tiers in `marbhttp-header` cannot run under it; they are covered by ASan above (native).
 Under Miri, feature detection returns false, so dispatch falls back
-to the scalar/SWAR path, which is what these runs exercise.
+to the scalar/SWAR path, which is what these runs exercise. The other 5
+library crates (`marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`,
+`marbhttp-h2`, and `marbhttp-h3`) are `#![forbid(unsafe_code)]` and run their
+full suites under Miri:
 
 - `cargo miri test -p marbhttp-header-secure`
-- `cargo miri test -p marbhttp-header span::tests::stale_reset_caps_tiers_and_tchar`
-  (generic caps, stale reset, boundary/tier parity)
-- `cargo miri test -p marbhttp-header span::tests::resume_request_response_headers_and_forged_cursors`
-  (resumable parsing and forged cursor bounds)
-- `cargo miri test -p marbhttp-header tests::request_response_and_config_matrix`
+- `cargo miri test -p marbhttp-header --lib span::tests::resume_cursor_internals_and_forged_cursors`
+  (resumable cursor internals and forged cursor bounds)
+- `cargo miri test -p marbhttp-header --test suite span_syntax_methods_and_stale_reset`
+  (generic caps, stale reset, syntax methods, and tchar checks)
+- `cargo miri test -p marbhttp-header --test suite span_resume_request_response_and_headers`
+  (resumable request/response parsing and headers, scalar path)
+- `cargo miri test -p marbhttp-header --test suite request_response_and_config_matrix`
   (strict request + response whitespace and config tests, scalar path)
-- `cargo miri test -p marbhttp-body` and `cargo miri test -p marbhttp-body-secure`
-  (both `#![forbid(unsafe_code)]`)
+- `cargo miri test -p marbhttp-body`
+- `cargo miri test -p marbhttp-body-secure`
+- `cargo miri test -p marbhttp-h2`
+- `cargo miri test -p marbhttp-h3`
 
 ## HTTP Garden: not run (no Docker on this machine)
 
@@ -65,7 +84,11 @@ errors. A Garden run remains open work for a machine with Docker.
 
 ## Reproduce
 
-- Normal: `RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`
-- `no_std`: `cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`
-- ASan (nightly): `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure` with `ASAN_OPTIONS=detect_leaks=0`
-- Miri (nightly, needs the `rust-src` component): `cargo miri test -p marbhttp-header-secure`, `cargo miri test -p marbhttp-body`, `cargo miri test -p marbhttp-body-secure`, and the `marbhttp-header` filters above.
+- Normal: `RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3`
+- `no_std`: `cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3` and `cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3`
+- Clippy: `cargo clippy --no-deps --workspace --all-targets -- -D warnings`
+- Rustdoc: `cargo test --workspace --doc` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+- Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
+- HTTP/2 & HTTP/3 benchmarks: `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`
+- ASan (nightly): `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3` with `ASAN_OPTIONS=detect_leaks=0`
+- Miri (nightly, needs the `rust-src` component): `cargo miri test -p marbhttp-header-secure`, `cargo miri test -p marbhttp-body`, `cargo miri test -p marbhttp-body-secure`, `cargo miri test -p marbhttp-h2`, `cargo miri test -p marbhttp-h3`, and the `marbhttp-header` `--lib` / `--test suite` filters above.
