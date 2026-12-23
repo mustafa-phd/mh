@@ -42,7 +42,8 @@ pub use marbhttp_body::{
     IntoHeaderPair, RequestMethod, SinkOverflow, SliceSink, Step, Trailer,
 };
 use marbhttp_body::{
-    decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, decode_cl_with_policy, response_has_no_body, scan_trailer_line, BodyError as BE,
+    decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, decode_cl_with_policy, response_has_no_body, scan_trailer_line,
+    scan_trailers_simd_with, BodyError as BE,
 };
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17, NAME_HOST};
 use marbhttp_header_secure::{normalized_eq_security, stripped_eq_security, value_control_free, FramingState, SecureConfig, SecureError, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
@@ -345,27 +346,23 @@ const FORBIDDEN_TRAILERS: &[&[u8]] = &[
     b"proxy-authentication-info",
 ];
 
-/// Bitmask of forbidden trailer first letters (`a`..=`z` -> bits `0..26`) indexed by name length `0..=25`.
-const FORBIDDEN_LEN_FIRST_MASK: [u32; 26] = {
-    let mut t = [0u32; 26];
+/// Bitmask of forbidden trailer lengths (`len` -> bit `len`) indexed by `first_byte & 0x1F`.
+const FORBIDDEN_FIRST_LEN_MASK: [u32; 32] = {
+    let mut t = [0u32; 32];
     let mut i = 0usize;
     while i < FORBIDDEN_TRAILERS.len() {
         let s = FORBIDDEN_TRAILERS[i];
-        t[s.len()] |= 1u32 << (s[0] - b'a');
+        t[(s[0] & 0x1F) as usize] |= 1u32 << s.len();
         i += 1;
     }
     t
 };
 
-/// O(1) length + first-byte bitmask prefilter for RFC 9110 §6.5.1 forbidden trailer names.
+/// O(1) first-byte + length bitmask prefilter for RFC 9110 §6.5.1 forbidden trailer names.
 #[inline(always)]
 fn is_forbidden_trailer_fast(name: &[u8]) -> bool {
     let len = name.len();
-    if len == 0 || len > 25 {
-        return false;
-    }
-    let idx = (name[0] | 0x20).wrapping_sub(b'a');
-    if idx >= 26 || ((FORBIDDEN_LEN_FIRST_MASK[len] >> idx) & 1) == 0 {
+    if len == 0 || len >= 32 || ((FORBIDDEN_FIRST_LEN_MASK[(name[0] & 0x1F) as usize] >> len) & 1) == 0 {
         return false;
     }
     is_forbidden_trailer_match(name)
@@ -436,7 +433,20 @@ fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usi
     Ok((after, colon, eol))
 }
 
-/// Leaf 8-byte SWAR scan for trailer value EOL; returns `usize::MAX` on missing EOL or CTL byte.
+/// Leaf 4-byte unrolled `TCHAR_NO_UNDERSCORE` LUT name scan (zero SWAR constant pressure).
+#[inline(always)]
+fn scan_trl_name(ns: &[u8]) -> usize {
+    let mut col = 0usize;
+    while col + 4 <= ns.len() && (TCHAR_NO_UNDERSCORE[ns[col] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 1] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 2] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 3] as usize]) {
+        col += 4;
+    }
+    while col < ns.len() && TCHAR_NO_UNDERSCORE[ns[col] as usize] {
+        col += 1;
+    }
+    col
+}
+
+/// Leaf 8-byte GPR SWAR scan for trailer value EOL; returns `usize::MAX` on missing EOL or CTL byte.
 #[inline(always)]
 fn scan_trl_val(v: &[u8]) -> usize {
     let (chunks, _) = v.as_chunks::<8>();
@@ -463,20 +473,14 @@ fn scan_trl_val(v: &[u8]) -> usize {
     usize::MAX
 }
 
-/// Bounded LUT name scan + leaf SWAR value scan for one secure trailer line.
+/// SWAR name scan + 16-byte unrolled SWAR value scan for one secure trailer line.
 #[inline(always)]
 fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
     if count > c.max_trailers {
         return Err(SE::MalformedTrailer);
     }
     let scan_end = s.len().min(c.max_trailer_line.saturating_add(1));
-    let (ns, mut col) = (&s[..scan_end.min(257)], 0usize);
-    while col + 4 <= ns.len() && (TCHAR_NO_UNDERSCORE[ns[col] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 1] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 2] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 3] as usize]) {
-        col += 4;
-    }
-    while col < ns.len() && TCHAR_NO_UNDERSCORE[ns[col] as usize] {
-        col += 1;
-    }
+    let col = scan_trl_name(&s[..scan_end.min(257)]);
     if col == 0 || col > 256 || col >= scan_end || s[col] != b':' {
         return scan_and_validate_trailer_line_slow(s, c);
     }
@@ -498,12 +502,53 @@ fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
     Ok((after, col, eol))
 }
 
+#[inline(always)]
+fn secure_trailer_name_fast_ok(name: &[u8]) -> bool {
+    name.len() <= 256 && !is_forbidden_trailer_fast(name) && !name.contains(&b'_')
+}
+
 /// Validates a raw trailer block against all [`SecureBodyConfig`] rules.
+#[inline]
 pub fn validate_trailers(raw: &[u8], c: &SC) -> R<()> {
-    let (mut pos, mut count) = (0usize, 0usize);
-    while pos < raw.len() {
-        count += 1;
-        pos += scan_trl_line(&raw[pos..], count, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0;
+    let (mut rem, mut left) = (raw, c.max_trailers);
+    if c.strict_crlf && raw.len() <= c.max_trailer_line {
+        while !rem.is_empty() {
+            if left == 0 {
+                return Err(SE::MalformedTrailer);
+            }
+            left -= 1;
+            let col = scan_trl_name(&rem[..rem.len().min(257)]);
+            if col == 0 || col > 256 || col >= rem.len() || rem[col] != b':' {
+                let n = scan_and_validate_trailer_line_slow(rem, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0;
+                rem = &rem[n..];
+                continue;
+            }
+            let rel_eol = scan_trl_val(&rem[col + 1..]);
+            if rel_eol == usize::MAX {
+                let n = scan_and_validate_trailer_line_slow(rem, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0;
+                rem = &rem[n..];
+                continue;
+            }
+            let eol = col + 1 + rel_eol;
+            if eol + 1 >= rem.len() || rem[eol] != b'\r' || rem[eol + 1] != b'\n' {
+                let n = scan_and_validate_trailer_line_slow(rem, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0;
+                rem = &rem[n..];
+                continue;
+            }
+            if is_forbidden_trailer_fast(&rem[..col]) {
+                return Err(SE::TrailerFramingHeader);
+            }
+            rem = &rem[eol + 2..];
+        }
+        return Ok(());
+    }
+    while !rem.is_empty() {
+        if left == 0 {
+            return Err(SE::MalformedTrailer);
+        }
+        left -= 1;
+        let n = scan_trl_line(rem, 0, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0;
+        rem = &rem[n..];
     }
     Ok(())
 }
@@ -528,6 +573,19 @@ impl BodyPolicy for SecureBodyConfig {
             Err(SE::Incomplete) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    #[inline(always)]
+    fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> {
+        if !self.strict_crlf || cnt != 0 {
+            return None;
+        }
+        let s = buf.get(pos..)?;
+        let (end, consumed) = scan_trailers_simd_with(s, self.max_trailers, self.max_trailer_line, secure_trailer_name_fast_ok)?;
+        if pos + consumed >= lim {
+            return None;
+        }
+        Some((pos + end, pos + consumed))
     }
 
     #[inline]
