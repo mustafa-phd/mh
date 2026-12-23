@@ -369,13 +369,26 @@ impl QuicLifecycle {
     }
 
     /// Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes).
+    ///
+    /// Unverified address tokens never bypass the RFC 9000 §8.1 3x anti-amplification limit;
+    /// call [`Self::validate_address`] or [`Self::on_client_initial_with_verified_token`] only
+    /// after cryptographically verifying the token.
     pub fn on_client_initial(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
+        self.on_client_initial_with_verified_token(datagram_len, header, false)
+    }
+
+    /// Processes an incoming client `Initial` packet datagram with an explicit token verification result.
+    ///
+    /// Marks the peer address as validated only when `token_verified` is `true` and the packet carries a non-empty token.
+    pub fn on_client_initial_with_verified_token(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>, token_verified: bool) -> Result<(), H3Error> {
         self.ensure_open()?;
         let QuicPacketHeader::Initial { token, .. } = header else { return Err(H3Error::InvalidEncryptionState) };
         bail_if!(datagram_len < MIN_INITIAL_DATAGRAM_LEN, H3Error::InitialDatagramTooSmall);
         if !self.address_validated {
             self.bytes_received_before_validation = self.bytes_received_before_validation.saturating_add(datagram_len as u64);
-            self.address_validated = !token.is_empty();
+            if token_verified && !token.is_empty() {
+                self.address_validated = true;
+            }
         }
         Ok(())
     }
