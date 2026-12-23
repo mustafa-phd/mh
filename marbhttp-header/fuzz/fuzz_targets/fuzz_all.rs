@@ -6,6 +6,7 @@ use marbhttp_body_secure::{
     decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, decode_secure_cl, Framing, InPlaceStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureClDecoder,
     SecureCloseDelimitedDecoder, SecureInPlaceChunkedDecoder, Step,
 };
+use marbhttp_header::range::{coalesce_byte_ranges, parse_byte_ranges_into, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, ContentRange, ResolvedByteRange};
 use marbhttp_header::span::{self, Error, ParseCursor, Request, Response, SecureConfig, SecureResponseStatus, SecureStatus};
 use marbhttp_header::{lazy, Status, EMPTY_HEADER};
 use marbhttp_header_secure::{validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, Header, Span};
@@ -36,11 +37,26 @@ def_items! {
             assert_eq!(span::parse_request(data, &mut out2), Ok(n)); eq_req(&out, &out2);
         }
     }
+    fn cfg_from_byte(flags: u8) -> SecureConfig {
+        let mut c = SecureConfig::default();
+        if flags & 1 != 0 { c = c.with_strict_no_underscores(false); }
+        if flags & 2 != 0 { c = c.with_allow_te_list(true); }
+        if flags & 4 != 0 { c = c.with_strict_crlf(false); }
+        if flags & 8 != 0 { c = c.with_allow_any_method(true); }
+        if flags & 16 != 0 { c = c.with_allow_spaces_after_header_name_in_responses(true); }
+        if flags & 32 != 0 { c = c.with_allow_relaxed_header_values(true); }
+        if flags & 64 != 0 { c = c.with_max_headers(8).with_max_value(64); }
+        c
+    }
     fn fuzz_parse_request_secure(data: &[u8]) {
         let (mut out, mut plain) = (Request::default(), Request::default());
         if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(data, &mut out) {
             assert_eq!((o.consumed, o.header_count), (span::parse_request(data, &mut plain).expect("secure accepted what the parser rejects"), plain.count));
             chk_spans(data, [o.host, o.upgrade]); assert!(o.content_length.is_none_or(|cl| cl <= i64::MAX as u64));
+        }
+        if let Some((&flags, rest)) = data.split_first() {
+            let cfg = cfg_from_byte(flags);
+            chk_resume!(rest, Request, Ok(SecureStatus::Partial), |r| matches!(r, Ok(SecureStatus::Partial)), |r: &Result<_, _>| matches!(r, Ok(SecureStatus::Complete(_))), eq_req, |o| span::parse_request_secure(rest, o, &cfg), |s, o, c| span::parse_request_secure_resume(s, o, c, &cfg));
         }
     }
     fn fuzz_parse_request_resume(data: &[u8]) {
@@ -145,11 +161,34 @@ def_items! {
         let _ = (cd.step(data), cd.finish_eof());
         if let Ok(mut u) = SecureBodyDecoder::new(Framing::ContentLength(cl), scfg) { let _ = (u.step(data), u.reset(Framing::CloseDelimited), u.step(data), u.finish_eof()); }
     }
-    const MODES: [fn(&[u8]); 10] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure];
+    fn fuzz_range(data: &[u8]) {
+        let mut specs = [ByteRangeSpec::From(0); 16];
+        let _ = parse_range_header(data);
+        if let Ok(n) = parse_byte_ranges_into(data, &mut specs) {
+            let total = data.first().map_or(0, |&b| (b as u64).wrapping_mul(17));
+            let mut res = [ResolvedByteRange { start: 0, end: 0 }; 16];
+            if let Ok(rn) = resolve_byte_ranges(&specs[..n], total, &mut res) {
+                for r in &res[..rn] {
+                    assert!(r.start <= r.end && r.end < total);
+                    let mut fbuf = [0u8; 64];
+                    let cr = r.content_range(Some(total));
+                    assert_eq!(cr.format_into(&mut fbuf), Some(cr.to_string().as_str()));
+                }
+                let mut res2 = res;
+                let cn = coalesce_byte_ranges(&mut res2[..rn]);
+                for w in res2[..cn].windows(2) { assert!(w[0].end.saturating_add(1) < w[1].start); }
+            }
+            let _ = resolve_byte_ranges_coalesced(&specs[..n], total, 8, &mut res);
+            let mut ubuf = [0u8; 64];
+            let unsat = ContentRange::Unsatisfied { complete_len: total };
+            assert_eq!(unsat.format_into(&mut ubuf), Some(unsat.to_string().as_str()));
+        }
+    }
+    const MODES: [fn(&[u8]); 11] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range];
 }
 
 fuzz_target!(|data: &[u8]| {
     if let Some((&sel, rest)) = data.split_first() {
-        MODES[(sel % 10) as usize](rest);
+        MODES[(sel as usize) % MODES.len()](rest);
     }
 });

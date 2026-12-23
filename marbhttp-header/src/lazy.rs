@@ -157,12 +157,12 @@ def_items! {
         macro_rules! eq_at { ($ty:ty, $forb:ident, $eq:ident, $off:expr) => {{
             // SAFETY: caller ensures `hay.len() >= len` and `$off + size_of::<$ty>() <= len`.
             let (wa, wb) = unsafe { (core::ptr::read_unaligned(hp.add($off) as *const $ty), core::ptr::read_unaligned(np.add($off) as *const $ty)) };
-            (!CHK || !$forb(wb)) && $eq(wa, wb)
+            $eq(wa, wb) && (!CHK || !$forb(wb))
         }}; }
         if len >= 8 { let mut i = 0; while i + 8 <= len { if !eq_at!(u64, has_forbidden_u64, swar_eq_ci_u64, i) { return false; } i += 8; } return i == len || eq_at!(u64, has_forbidden_u64, swar_eq_ci_u64, len - 8); }
         if len >= 4 { return eq_at!(u32, has_forbidden_u32, swar_eq_ci_u32, 0) && (len == 4 || eq_at!(u32, has_forbidden_u32, swar_eq_ci_u32, len - 4)); }
         // SAFETY: `i < len <= hay.len()`.
-        (0..len).all(|i| { let (a, b) = unsafe { (*hp.add(i), *np.add(i)) }; !(CHK && matches!(b, b':' | b'\r' | b'\n')) && (a == b || ((a ^ b) == 0x20 && (a | 0x20).wrapping_sub(b'a') <= 25)) })
+        (0..len).all(|i| { let (a, b) = unsafe { (*hp.add(i), *np.add(i)) }; (a == b || ((a ^ b) == 0x20 && (a | 0x20).wrapping_sub(b'a') <= 25)) && !(CHK && matches!(b, b':' | b'\r' | b'\n')) })
     }
     #[inline(always)] pub(crate) fn name_eq_ci_unchecked(hay: &[u8], name: &[u8]) -> bool { name_eq_ci_impl::<false>(hay, name) }
     #[inline(always)] unsafe fn trim_leading_ows(ptr: *const u8, mut vs: usize, he: usize) -> usize {
@@ -305,7 +305,7 @@ def_items! {
                 let pos = $base + c.trailing_zeros() as usize; c &= c - 1;
                 // SAFETY: `pos + nlen < he <= buf.len()`, so `pos..pos + nlen + 1` is in bounds.
                 if pos + $nlen < $he && unsafe { *$ptr.add(pos + $nlen) } == b':' && (unsafe { *$ptr.add(pos + $nlen - 1) } | $lf) == $lt && ($nlen <= 2 || name_eq_ci_unchecked(unsafe { core::slice::from_raw_parts($ptr.add(pos), $nlen) }, $name)) {
-                    let $vs = pos + $nlen + 1; return $on;
+                    let $vs = pos + $nlen + 1; $on;
                 }
             }
         }};
@@ -336,7 +336,7 @@ def_items! {
             let (tot, $ptr, nlen, (($fm0, $t0), (lf0, lt0))) = ($buf.len(), $buf.as_ptr(), $name.len(), (fold_byte($name[0]), fold_byte($name[$name.len() - 1])));
             let (($fv, $tv), mut bp) = ($setup, $hs);
             // SAFETY: `v0 <= he <= buf.len()` and caller enabled the SIMD feature for `$feol`.
-            macro_rules! chk { ($b:expr, $c:expr) => { check_candidates!($ptr, $b, $c, nlen, $he, $name, lf0, lt0, |v0| { let vs = unsafe { trim_leading_ows($ptr, v0, $he) }; Some(unsafe { finish_value_span($ptr, vs, $feol($ptr, vs, $he)) }) }); }; }
+            macro_rules! chk { ($b:expr, $c:expr) => { check_candidates!($ptr, $b, $c, nlen, $he, $name, lf0, lt0, |v0| { let vs = unsafe { trim_leading_ows($ptr, v0, $he) }; return Some(unsafe { finish_value_span($ptr, vs, $feol($ptr, vs, $he)) }); }); }; }
             while bp + $w <= $he {
                 let $at = bp; let d = $load; let $dm = d; let fm: $ty = $mfm;
                 if fm != 0 {
@@ -363,36 +363,48 @@ def_items! {
         let (cr, lf, fv, tv) = (_mm256_set1_epi8(13), _mm256_set1_epi8(10), _mm256_set1_epi8(fm0 as i8), _mm256_set1_epi8(t0 as i8));
         macro_rules! eolm { ($d:expr) => { _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8($d, lf), _mm256_cmpeq_epi8($d, cr))) as u32 }; }
         macro_rules! foldm { ($d:expr) => { _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256($d, fv), tv)) as u32 }; }
+        let v0 = 'hit: {
+            macro_rules! chk { ($b:expr, $c:expr) => { check_candidates!(ptr, $b, $c, nlen, he, name, lf0, lt0, |v| break 'hit v); }; }
+            let (mut bp, mut prev_eol) = (hs, 0u64);
+            while bp + 64 <= he {
+                // SAFETY: `bp + 64 <= he <= buf.len()`.
+                let (d0, d1) = (unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) }, unsafe { _mm256_loadu_si256(ptr.add(bp + 32) as *const __m256i) });
+                let fm = (foldm!(d0) as u64) | ((foldm!(d1) as u64) << 32);
+                let (em0, em1) = (eolm!(d0), eolm!(d1));
+                let em = (em0 as u64) | ((em1 as u64) << 32);
+                let cand = ((em << 1) | prev_eol) & fm;
+                if cand != 0 { chk!(bp, cand); }
+                prev_eol = (em1 >> 31) as u64;
+                bp += 64;
+            }
+            if bp + 32 <= he {
+                // SAFETY: `bp + 32 <= he <= buf.len()`.
+                let d = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
+                let (fm, em) = (foldm!(d), eolm!(d));
+                let cand = ((em << 1) | (prev_eol as u32)) & fm;
+                if cand != 0 { chk!(bp, cand); }
+                prev_eol = (em >> 31) as u64;
+                bp += 32;
+            }
+            if bp < he {
+                let (abp, vm) = if bp + 32 <= tot { (bp, (1u32 << (he - bp)) - 1) } else {
+                    let (abp, sb, eb) = (tot - 32, bp - (tot - 32) + usize::from(bp == hs), he - (tot - 32));
+                    if sb >= eb { return None; }
+                    (abp, (if eb >= 32 { u32::MAX } else { (1u32 << eb) - 1 }) & !((1u32 << sb) - 1))
+                };
+                // SAFETY: `abp + 32 <= tot == buf.len()`.
+                let d = unsafe { _mm256_loadu_si256(ptr.add(abp) as *const __m256i) };
+                let fm = foldm!(d) & vm;
+                if fm != 0 {
+                    let cand = ((eolm!(d) << 1) | (prev_eol as u32)) & fm;
+                    if cand != 0 { chk!(abp, cand); }
+                }
+            }
+            return None;
+        };
         // SAFETY: `v0 <= he <= buf.len()` and AVX2 is enabled on this function.
-        macro_rules! chk { ($b:expr, $c:expr) => { check_candidates!(ptr, $b, $c, nlen, he, name, lf0, lt0, |v0| { let vs = unsafe { trim_leading_ows(ptr, v0, he) }; Some(unsafe { finish_value_span(ptr, vs, find_eol_avx2(ptr, vs, he)) }) }); }; }
-        let mut bp = hs;
-        while bp + 64 <= he {
-            // SAFETY: `bp + 64 <= he <= buf.len()`.
-            let (d0, d1) = (unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) }, unsafe { _mm256_loadu_si256(ptr.add(bp + 32) as *const __m256i) });
-            let fm = (foldm!(d0) as u64) | ((foldm!(d1) as u64) << 32);
-            if fm != 0 {
-                let em = (eolm!(d0) as u64) | ((eolm!(d1) as u64) << 32);
-                // SAFETY: `bp > hs` guarantees `bp - 1` is in bounds of `buf`.
-                let pe = if bp > hs { matches!(unsafe { *ptr.add(bp - 1) }, b'\n' | b'\r') as u64 } else { 0 };
-                let cand = ((em << 1) | pe) & fm;
-                if cand != 0 { chk!(bp, cand); }
-            }
-            bp += 64;
-        }
-        if bp + 32 <= he {
-            // SAFETY: `bp + 32 <= he <= buf.len()`.
-            let d = unsafe { _mm256_loadu_si256(ptr.add(bp) as *const __m256i) };
-            let fm = foldm!(d);
-            if fm != 0 {
-                // SAFETY: `bp > hs` guarantees `bp - 1` is in bounds of `buf`.
-                let pe = if bp > hs { matches!(unsafe { *ptr.add(bp - 1) }, b'\n' | b'\r') as u32 } else { 0 };
-                let cand = ((eolm!(d) << 1) | pe) & fm;
-                if cand != 0 { chk!(bp, cand); }
-            }
-            bp += 32;
-        }
-        // SAFETY: `at + 32 <= tot == buf.len()`.
-        get_header_tail_check!(32, u32, ptr, bp, hs, he, tot, |at| unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) }, |d| foldm!(d), |d| eolm!(d), |b, c| chk!(b, c)); None
+        let vs = unsafe { trim_leading_ows(ptr, v0, he) };
+        Some(unsafe { finish_value_span(ptr, vs, find_eol_avx2(ptr, vs, he)) })
     });
     cfg_tier!(sse42 #[target_feature(enable = "sse4.2")] #[inline] unsafe fn get_header_sse42(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<Span> {
         use crate::simd::arch::*; let (cr, lf) = (_mm_set1_epi8(13), _mm_set1_epi8(10));
@@ -433,7 +445,7 @@ def_items! {
         Some(unsafe { finish_value_span(ptr, vs, le) })
     }
     /// Finds the first header matching `name` (ASCII case-insensitive) without validating other headers.
-    #[inline] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
+    #[inline(always)] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         if hs >= he || he > buf.len() { return None; }
         first_line_match_fast(buf, hs, he, name).or_else(|| get_header_slow(buf, hs, he, name))
