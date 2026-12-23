@@ -74,9 +74,6 @@ pub mod quic;
 pub mod transport;
 pub mod validate;
 
-#[cfg(test)]
-mod tests;
-
 pub use conn::{H3Config, H3Connection, H3Event, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, QuicTransportErrorCode};
 pub use frame::{encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};

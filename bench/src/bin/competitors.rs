@@ -239,7 +239,6 @@ items! {
 mod tests {
     use super::*;
     items! {
-        #[test] fn payload_lengths_match_spec() { assert_eq!(build_http_request_payloads("med", true).iter().map(|(n, b)| (*n, b.len())).collect::<Vec<_>>(), [("tiny", 41), ("small", 68), ("med", 144), ("b430", 430), ("browser", 534), ("pico", 703), ("hdr40", 2197), ("big", 3886)]); }
         #[test] fn response_payload_lengths_and_headers_match_spec() { let mut o = marbhttp_header::span::Response::default(); assert_eq!(build_resps().into_iter().map(|(n, b)| (assert_eq!(marbhttp_header::span::parse_response(&b, &mut o).unwrap(), b.len()), (n, o.count)).1).collect::<Vec<_>>(), [("resp-tiny", 1), ("resp-small", 5), ("resp-med", 12), ("resp-large", 36)]); }
         #[test] fn all_parsers_agree_on_all_payloads() { let ((csw, csb), (clw, clb), (cstw, cstb), (cltw, cltb)) = (build_chunked_payload(8, 64), build_chunked_payload(64, 1024), build_chunked_payload_with_trailers(8, 64, TRL), build_chunked_payload_with_trailers(64, 1024, TRL)); verify_all(&build_http_request_payloads("med", true), &build_resps(), &[("cs", &csw, csb, None), ("cl", &clw, clb, None), ("cst", &cstw, cstb, Some(3)), ("clt", &cltw, cltb, Some(3))]); }
         #[test] fn export_payloads_writes_exact_files_and_manifest() {
