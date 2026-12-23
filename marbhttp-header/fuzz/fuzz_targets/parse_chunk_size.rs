@@ -1,12 +1,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-
 fuzz_target!(|data: &[u8]| {
-    let config = marbhttp_body::BodyConfig::default();
-    if let Ok((size, consumed)) = marbhttp_body::parse_chunk_size_line(data, 0, &config) {
+    if let Ok((_, consumed)) = marbhttp_body::parse_chunk_size_line(data, 0, &marbhttp_body::BodyConfig::default()) {
         assert!(consumed > 0 && consumed <= data.len());
-        let digits = &data[..consumed];
-        let _ = size;
-        let _ = digits;
     }
 });
