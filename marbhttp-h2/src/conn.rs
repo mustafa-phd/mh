@@ -8,7 +8,7 @@ use marbhttp_header_secure::SecureConfig;
 
 use crate::error::{ErrorCode, H2Error};
 use crate::frame::{parse_frame, Frame, FrameType, PrioritySpec, SettingId, SettingsIter, DEFAULT_INITIAL_WINDOW_SIZE, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE};
-use crate::h2c::validate_and_extract_h2c_upgrade;
+use crate::h2c::{validate_and_extract_h2c_upgrade, SettingsBuf};
 use crate::hpack::{HeaderBlockScratch, HpackDecoder, DEFAULT_HEADER_TABLE_SIZE};
 use crate::validate::{validate_h2_request, validate_h2_trailers, H2RequestHead};
 
@@ -43,6 +43,12 @@ impl Default for H2Config {
     }
 }
 
+macro_rules! config_setters {
+    ($($(#[$doc:meta])* $method:ident($field:ident: $ty:ty);)*) => {
+        $($(#[$doc])* pub const fn $method(mut self, $field: $ty) -> Self { self.$field = $field; self })*
+    };
+}
+
 impl H2Config {
     /// Creates a fail-closed HTTP/2 configuration with RFC 9113 defaults and DoS guards.
     pub const fn new() -> Self {
@@ -72,58 +78,29 @@ impl H2Config {
         self
     }
 
-    /// Sets `max_header_list_size` (HPACK-bomb protection).
-    pub const fn with_max_header_list_size(mut self, max_header_list_size: usize) -> Self {
-        self.max_header_list_size = max_header_list_size;
-        self
-    }
-
-    /// Sets `max_concurrent_streams`.
-    pub const fn with_max_concurrent_streams(mut self, max_concurrent_streams: u32) -> Self {
-        self.max_concurrent_streams = max_concurrent_streams;
-        self
-    }
-
-    /// Sets `max_continuation_frames` (CONTINUATION flood protection).
-    pub const fn with_max_continuation_frames(mut self, max_continuation_frames: u32) -> Self {
-        self.max_continuation_frames = max_continuation_frames;
-        self
-    }
-
-    /// Sets `max_rst_stream_per_conn` (CVE-2023-44487 Rapid Reset guard).
-    pub const fn with_max_rst_stream_per_conn(mut self, max_rst_stream_per_conn: u32) -> Self {
-        self.max_rst_stream_per_conn = max_rst_stream_per_conn;
-        self
-    }
-
     /// Sets `initial_window_size`, clamped to `0..=2^31 - 1`.
     pub const fn with_initial_window_size(mut self, initial_window_size: u32) -> Self {
         self.initial_window_size = if initial_window_size > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { initial_window_size };
         self
     }
 
-    /// Sets HPACK `header_table_size`.
-    pub const fn with_header_table_size(mut self, header_table_size: usize) -> Self {
-        self.header_table_size = header_table_size;
-        self
-    }
-
-    /// Sets the `marbhttp-header-secure` [`SecureConfig`].
-    pub const fn with_header_security(mut self, header_security: SecureConfig) -> Self {
-        self.header_security = header_security;
-        self
-    }
-
-    /// Sets the `marbhttp-body-secure` [`SecureBodyConfig`].
-    pub const fn with_body_security(mut self, body_security: SecureBodyConfig) -> Self {
-        self.body_security = body_security;
-        self
-    }
-
-    /// Enables or disables HTTP/1.1 `Upgrade: h2c` cleartext upgrades.
-    pub const fn with_allow_h2c_upgrade(mut self, allow_h2c_upgrade: bool) -> Self {
-        self.allow_h2c_upgrade = allow_h2c_upgrade;
-        self
+    config_setters! {
+        /// Sets `max_header_list_size` (HPACK-bomb protection).
+        with_max_header_list_size(max_header_list_size: usize);
+        /// Sets `max_concurrent_streams`.
+        with_max_concurrent_streams(max_concurrent_streams: u32);
+        /// Sets `max_continuation_frames` (CONTINUATION flood protection).
+        with_max_continuation_frames(max_continuation_frames: u32);
+        /// Sets `max_rst_stream_per_conn` (CVE-2023-44487 Rapid Reset guard).
+        with_max_rst_stream_per_conn(max_rst_stream_per_conn: u32);
+        /// Sets HPACK `header_table_size`.
+        with_header_table_size(header_table_size: usize);
+        /// Sets the `marbhttp-header-secure` [`SecureConfig`].
+        with_header_security(header_security: SecureConfig);
+        /// Sets the `marbhttp-body-secure` [`SecureBodyConfig`].
+        with_body_security(body_security: SecureBodyConfig);
+        /// Enables or disables HTTP/1.1 `Upgrade: h2c` cleartext upgrades.
+        with_allow_h2c_upgrade(allow_h2c_upgrade: bool);
     }
 }
 
@@ -256,6 +233,9 @@ pub struct H2Connection {
     preface_received: bool,
     hpack: HpackDecoder,
     scratch: HeaderBlockScratch,
+    /// Inline fast-path slot for the primary active stream (avoids `BTreeMap` allocation for 1-stream traffic).
+    primary_stream: Option<(u32, StreamEntry)>,
+    /// Overflow storage for additional concurrent streams.
     streams: BTreeMap<u32, StreamEntry>,
     last_remote_stream_id: u32,
     conn_recv_window: i64,
@@ -271,12 +251,19 @@ impl Default for H2Connection {
     }
 }
 
+macro_rules! conn_getters {
+    ($($(#[$doc:meta])* $field:ident: $ty:ty;)*) => {
+        $($(#[$doc])* #[inline] pub const fn $field(&self) -> $ty { self.$field })*
+    };
+}
+
 impl H2Connection {
     /// Creates a new server-side [`H2Connection`] with the given [`H2Config`].
     pub fn new(config: H2Config) -> Self {
         Self {
             hpack: HpackDecoder::new(config.header_table_size),
             scratch: HeaderBlockScratch::new(),
+            primary_stream: None,
             streams: BTreeMap::new(),
             last_remote_stream_id: 0,
             conn_recv_window: DEFAULT_INITIAL_WINDOW_SIZE as i64,
@@ -310,12 +297,78 @@ impl H2Connection {
     /// Returns the number of currently active (non-closed) streams.
     #[inline]
     pub fn active_stream_count(&self) -> usize {
-        self.streams.len()
+        usize::from(self.primary_stream.is_some()) + self.streams.len()
+    }
+
+    #[inline]
+    fn get_stream(&self, stream_id: u32) -> Option<&StreamEntry> {
+        if let Some((id, entry)) = &self.primary_stream {
+            if *id == stream_id {
+                return Some(entry);
+            }
+        }
+        self.streams.get(&stream_id)
+    }
+
+    #[inline]
+    fn get_stream_mut(&mut self, stream_id: u32) -> Option<&mut StreamEntry> {
+        if let Some((id, entry)) = &mut self.primary_stream {
+            if *id == stream_id {
+                return Some(entry);
+            }
+        }
+        self.streams.get_mut(&stream_id)
+    }
+
+    #[inline]
+    fn insert_stream(&mut self, stream_id: u32, entry: StreamEntry) {
+        if self.primary_stream.is_none() {
+            self.primary_stream = Some((stream_id, entry));
+        } else {
+            self.streams.insert(stream_id, entry);
+        }
+    }
+
+    #[inline]
+    fn remove_stream(&mut self, stream_id: u32) {
+        if let Some((id, _)) = &self.primary_stream {
+            if *id == stream_id {
+                self.primary_stream = None;
+                return;
+            }
+        }
+        self.streams.remove(&stream_id);
+    }
+
+    #[inline]
+    fn close_stream_side(&mut self, stream_id: u32, expected_other: StreamState, next_state: StreamState) {
+        if let Some((id, entry)) = &mut self.primary_stream {
+            if *id == stream_id {
+                if entry.state == expected_other {
+                    self.primary_stream = None;
+                } else {
+                    entry.state = next_state;
+                }
+                return;
+            }
+        }
+        if let Some(entry) = self.streams.get_mut(&stream_id) {
+            if entry.state == expected_other {
+                self.streams.remove(&stream_id);
+            } else {
+                entry.state = next_state;
+            }
+        }
+    }
+
+    #[inline]
+    fn close_stream_remote(&mut self, stream_id: u32) {
+        self.close_stream_side(stream_id, StreamState::HalfClosedLocal, StreamState::HalfClosedRemote);
     }
 
     /// Returns the current [`StreamState`] of `stream_id`.
     pub fn stream_state(&self, stream_id: u32) -> StreamState {
-        if let Some(entry) = self.streams.get(&stream_id) {
+        if let Some(entry) = self.get_stream(stream_id) {
             entry.state
         } else if stream_id > 0 && stream_id <= self.last_remote_stream_id && (stream_id & 1) == 1 {
             StreamState::Closed
@@ -324,34 +377,17 @@ impl H2Connection {
         }
     }
 
-    /// Returns the current connection-level send window.
-    #[inline]
-    pub const fn conn_send_window(&self) -> i64 {
-        self.conn_send_window
-    }
-
-    /// Returns the current connection-level receive window.
-    #[inline]
-    pub const fn conn_recv_window(&self) -> i64 {
-        self.conn_recv_window
-    }
-
-    /// Returns the total number of `RST_STREAM` frames observed on this connection.
-    #[inline]
-    pub const fn rst_stream_count(&self) -> u32 {
-        self.rst_stream_count
-    }
-
-    /// Returns the peer's advertised `SETTINGS_INITIAL_WINDOW_SIZE`.
-    #[inline]
-    pub const fn remote_initial_window_size(&self) -> u32 {
-        self.remote_initial_window_size
-    }
-
-    /// Returns the highest client-initiated stream identifier processed so far.
-    #[inline]
-    pub const fn last_remote_stream_id(&self) -> u32 {
-        self.last_remote_stream_id
+    conn_getters! {
+        /// Returns the current connection-level send window.
+        conn_send_window: i64;
+        /// Returns the current connection-level receive window.
+        conn_recv_window: i64;
+        /// Returns the total number of `RST_STREAM` frames observed on this connection.
+        rst_stream_count: u32;
+        /// Returns the peer's advertised `SETTINGS_INITIAL_WINDOW_SIZE`.
+        remote_initial_window_size: u32;
+        /// Returns the highest client-initiated stream identifier processed so far.
+        last_remote_stream_id: u32;
     }
 
     /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
@@ -389,11 +425,11 @@ impl H2Connection {
             return Err(H2Error::MaxConcurrentStreamsExceeded);
         }
         let mut conn = Self::new(config);
-        let mut settings_payload = Vec::new();
-        let head = validate_and_extract_h2c_upgrade(raw, req, prevalidated_host, &conn.config, &mut settings_payload, &mut conn.scratch)?;
-        conn.apply_remote_settings(&settings_payload)?;
+        let mut settings_buf = SettingsBuf::new();
+        let head = validate_and_extract_h2c_upgrade(raw, req, prevalidated_host, &conn.config, &mut settings_buf, &mut conn.scratch)?;
+        conn.apply_remote_settings(settings_buf.as_slice())?;
         conn.last_remote_stream_id = 1;
-        conn.streams.insert(
+        conn.insert_stream(
             1,
             StreamEntry {
                 state: StreamState::HalfClosedRemote,
@@ -409,13 +445,7 @@ impl H2Connection {
 
     /// Marks `stream_id` as locally closed (e.g. after sending a response with `END_STREAM`).
     pub fn close_local(&mut self, stream_id: u32) {
-        if let Some(entry) = self.streams.get_mut(&stream_id) {
-            if entry.state == StreamState::HalfClosedRemote {
-                self.streams.remove(&stream_id);
-            } else {
-                entry.state = StreamState::HalfClosedLocal;
-            }
-        }
+        self.close_stream_side(stream_id, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal);
     }
 
     /// Verifies and consumes the 24-byte client connection preface from `buf`.
@@ -464,10 +494,7 @@ impl H2Connection {
                 self.handle_data(stream_id, end_stream, data, flow_len)?;
                 H2Event::Data { stream_id, data, end_stream }
             }
-            Frame::PushPromise { .. } => {
-                // Clients cannot send PUSH_PROMISE to a server (RFC 9113 §8.4).
-                return Err(H2Error::ProtocolError);
-            }
+            Frame::PushPromise { .. } => return Err(H2Error::ProtocolError),
             Frame::Unknown { header, .. } => H2Event::Ignored { frame_type: header.frame_type, stream_id: header.stream_id },
         };
 
@@ -480,6 +507,13 @@ impl H2Connection {
             if setting.id == SettingId::InitialWindowSize {
                 let delta = (setting.value as i64) - (self.remote_initial_window_size as i64);
                 self.remote_initial_window_size = setting.value;
+                if let Some((_, entry)) = &mut self.primary_stream {
+                    let next = entry.send_window + delta;
+                    if next > MAX_WINDOW_SIZE as i64 {
+                        return Err(H2Error::WindowOverflow);
+                    }
+                    entry.send_window = next;
+                }
                 for entry in self.streams.values_mut() {
                     let next = entry.send_window + delta;
                     if next > MAX_WINDOW_SIZE as i64 {
@@ -502,7 +536,7 @@ impl H2Connection {
             return Ok(());
         }
 
-        if let Some(entry) = self.streams.get_mut(&stream_id) {
+        if let Some(entry) = self.get_stream_mut(stream_id) {
             let next = entry.send_window + increment as i64;
             if next > MAX_WINDOW_SIZE as i64 {
                 return Err(H2Error::WindowOverflow);
@@ -510,10 +544,8 @@ impl H2Connection {
             entry.send_window = next;
             Ok(())
         } else if stream_id > self.last_remote_stream_id {
-            // RFC 9113 §5.1: WINDOW_UPDATE on an idle stream is a connection PROTOCOL_ERROR.
             Err(H2Error::ProtocolError)
         } else {
-            // Closed stream: ignore per RFC 9113 §5.1.
             Ok(())
         }
     }
@@ -526,18 +558,17 @@ impl H2Connection {
         if self.rst_stream_count > self.config.max_rst_stream_per_conn {
             return Err(H2Error::RapidResetLimitExceeded);
         }
-        self.streams.remove(&stream_id);
+        self.remove_stream(stream_id);
         Ok(())
     }
 
     fn handle_headers<'a>(&mut self, stream_id: u32, end_stream: bool, end_headers: bool, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
-        let is_trailers = if let Some(entry) = self.streams.get(&stream_id) {
+        let is_trailers = if let Some(entry) = self.get_stream(stream_id) {
             if entry.state == StreamState::HalfClosedRemote || entry.state == StreamState::Closed {
                 return Err(H2Error::StreamClosed);
             }
             if entry.headers_received {
                 if !end_stream {
-                    // RFC 9113 §8.1: Trailing HEADERS MUST carry END_STREAM.
                     return Err(H2Error::ProtocolError);
                 }
                 true
@@ -545,15 +576,14 @@ impl H2Connection {
                 false
             }
         } else {
-            // New client-initiated stream: must be odd and strictly monotonic.
             if (stream_id & 1) == 0 || stream_id <= self.last_remote_stream_id {
                 return Err(H2Error::InvalidStreamId);
             }
-            if self.streams.len() >= self.config.max_concurrent_streams as usize {
+            if self.active_stream_count() >= self.config.max_concurrent_streams as usize {
                 return Err(H2Error::MaxConcurrentStreamsExceeded);
             }
             self.last_remote_stream_id = stream_id;
-            self.streams.insert(
+            self.insert_stream(
                 stream_id,
                 StreamEntry {
                     state: StreamState::Open,
@@ -609,58 +639,54 @@ impl H2Connection {
 
         if is_trailers {
             validate_h2_trailers(&self.scratch, &self.config.header_security)?;
-            if let Some(entry) = self.streams.get_mut(&stream_id) {
+            if let Some(entry) = self.get_stream_mut(stream_id) {
                 if let Some(cl_dec) = entry.cl_decoder.as_mut() {
                     if cl_dec.finish_eof().is_err() {
                         return Err(H2Error::ContentLengthMismatch);
                     }
                 }
-                if entry.state == StreamState::HalfClosedLocal {
-                    self.streams.remove(&stream_id);
-                } else {
-                    entry.state = StreamState::HalfClosedRemote;
-                }
             }
+            self.close_stream_remote(stream_id);
             return Ok(H2Event::Trailers { stream_id });
         }
 
         let head = validate_h2_request(&self.scratch, &self.config.header_security)?;
-
-        if let Some(entry) = self.streams.get_mut(&stream_id) {
+        let body_sec = self.config.body_security;
+        if let Some(entry) = self.get_stream_mut(stream_id) {
             entry.headers_received = true;
             if let Some(cl) = head.content_length {
-                let mut dec = SecureClDecoder::new(cl, self.config.body_security)?;
+                let mut dec = SecureClDecoder::new(cl, body_sec)?;
                 if end_stream && dec.finish_eof().is_err() {
                     return Err(H2Error::ContentLengthMismatch);
                 }
                 entry.cl_decoder = Some(dec);
             }
-            if end_stream {
-                if entry.state == StreamState::HalfClosedLocal {
-                    self.streams.remove(&stream_id);
-                } else {
-                    entry.state = StreamState::HalfClosedRemote;
-                }
-            }
+        }
+        if end_stream {
+            self.close_stream_remote(stream_id);
         }
 
         Ok(H2Event::RequestHeaders { stream_id, head, end_stream })
     }
 
     fn handle_data(&mut self, stream_id: u32, end_stream: bool, data: &[u8], flow_len: i64) -> Result<(), H2Error> {
-        let state = self.stream_state(stream_id);
-        match state {
-            StreamState::Idle => return Err(H2Error::ProtocolError),
-            StreamState::HalfClosedRemote | StreamState::Closed => return Err(H2Error::StreamClosed),
-            StreamState::Open | StreamState::HalfClosedLocal => {}
-        }
-
         if flow_len > self.conn_recv_window {
-            return Err(H2Error::FlowControlError);
+            // Check stream state before returning flow control error on idle/closed streams.
+            match self.stream_state(stream_id) {
+                StreamState::Idle => return Err(H2Error::ProtocolError),
+                StreamState::HalfClosedRemote | StreamState::Closed => return Err(H2Error::StreamClosed),
+                StreamState::Open | StreamState::HalfClosedLocal => return Err(H2Error::FlowControlError),
+            }
         }
-        self.conn_recv_window -= flow_len;
 
-        let entry = self.streams.get_mut(&stream_id).ok_or(H2Error::StreamClosed)?;
+        let last_remote = self.last_remote_stream_id;
+        let max_body = self.config.body_security.max_body;
+        let Some(entry) = self.get_stream_mut(stream_id) else {
+            return if stream_id > 0 && stream_id <= last_remote && (stream_id & 1) == 1 { Err(H2Error::StreamClosed) } else { Err(H2Error::ProtocolError) };
+        };
+        if entry.state == StreamState::HalfClosedRemote || entry.state == StreamState::Closed {
+            return Err(H2Error::StreamClosed);
+        }
         if flow_len > entry.recv_window {
             return Err(H2Error::FlowControlError);
         }
@@ -676,20 +702,16 @@ impl H2Connection {
             }
         } else {
             let next_total = entry.total_data_received.saturating_add(data.len() as u64);
-            if next_total > self.config.body_security.max_body {
+            if next_total > max_body {
                 return Err(H2Error::Body(SecureBodyError::BodyTooLarge));
             }
             entry.total_data_received = next_total;
         }
 
+        self.conn_recv_window -= flow_len;
         if end_stream {
-            if entry.state == StreamState::HalfClosedLocal {
-                self.streams.remove(&stream_id);
-            } else {
-                entry.state = StreamState::HalfClosedRemote;
-            }
+            self.close_stream_remote(stream_id);
         }
-
         Ok(())
     }
 }

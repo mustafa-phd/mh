@@ -88,58 +88,66 @@ const B64URL_DEC: [u8; 256] = {
     t
 };
 
+/// Decodes unpadded base64url bytes into a caller-provided slice `dst` (which must have length `>= decoded_len`),
+/// returning `decoded_len`.
+#[inline]
+fn decode_base64url_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, H2Error> {
+    let mut w = 0usize;
+    let (chunks, tail) = input.as_chunks::<4>();
+    for &[c0, c1, c2, c3] in chunks {
+        let (a, b, c, d) = (B64URL_DEC[c0 as usize], B64URL_DEC[c1 as usize], B64URL_DEC[c2 as usize], B64URL_DEC[c3 as usize]);
+        if (a | b | c | d) == 0xFF {
+            return Err(H2Error::InvalidH2cUpgrade);
+        }
+        dst[w] = (a << 2) | (b >> 4);
+        dst[w + 1] = (b << 4) | (c >> 2);
+        dst[w + 2] = (c << 6) | d;
+        w += 3;
+    }
+    match tail {
+        [c0, c1] => {
+            let (a, b) = (B64URL_DEC[*c0 as usize], B64URL_DEC[*c1 as usize]);
+            if (a | b) == 0xFF || (b & 0x0F) != 0 {
+                return Err(H2Error::InvalidH2cUpgrade);
+            }
+            dst[w] = (a << 2) | (b >> 4);
+            w += 1;
+        }
+        [c0, c1, c2] => {
+            let (a, b, c) = (B64URL_DEC[*c0 as usize], B64URL_DEC[*c1 as usize], B64URL_DEC[*c2 as usize]);
+            if (a | b | c) == 0xFF || (c & 0x03) != 0 {
+                return Err(H2Error::InvalidH2cUpgrade);
+            }
+            dst[w] = (a << 2) | (b >> 4);
+            dst[w + 1] = (b << 4) | (c >> 2);
+            w += 2;
+        }
+        _ => {}
+    }
+    Ok(w)
+}
+
+#[inline]
+fn b64url_decoded_len(input_len: usize) -> Result<usize, H2Error> {
+    let rem = input_len & 3;
+    if rem == 1 {
+        return Err(H2Error::InvalidH2cUpgrade);
+    }
+    Ok((input_len / 4) * 3 + if rem == 0 { 0 } else { rem - 1 })
+}
+
 /// Decodes unpadded base64url bytes (RFC 4648 §5) into `out`, returning the number of bytes written.
 ///
 /// Rejects `=` padding, standard base64 `+`/`/`, whitespace, any non-base64url byte,
 /// invalid lengths (`len % 4 == 1`), and non-zero unused trailing bits.
 pub fn decode_base64url_no_pad(input: &[u8], out: &mut Vec<u8>) -> Result<usize, H2Error> {
-    let rem = input.len() & 3;
-    if rem == 1 {
-        return Err(H2Error::InvalidH2cUpgrade);
-    }
-
-    let full_groups = input.len() / 4;
-    let decoded_len = full_groups * 3 + if rem == 0 { 0 } else { rem - 1 };
+    let decoded_len = b64url_decoded_len(input.len())?;
     let start_len = out.len();
-    out.reserve(decoded_len);
-
-    let full_end = full_groups * 4;
-    let mut i = 0usize;
-    while i < full_end {
-        let a = B64URL_DEC[input[i] as usize];
-        let b = B64URL_DEC[input[i + 1] as usize];
-        let c = B64URL_DEC[input[i + 2] as usize];
-        let d = B64URL_DEC[input[i + 3] as usize];
-        if (a | b | c | d) == 0xFF {
-            out.truncate(start_len);
-            return Err(H2Error::InvalidH2cUpgrade);
-        }
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-        out.push((c << 6) | d);
-        i += 4;
+    out.resize(start_len + decoded_len, 0);
+    if let Err(err) = decode_base64url_into_slice(input, &mut out[start_len..]) {
+        out.truncate(start_len);
+        return Err(err);
     }
-
-    if rem == 2 {
-        let a = B64URL_DEC[input[full_end] as usize];
-        let b = B64URL_DEC[input[full_end + 1] as usize];
-        if (a | b) == 0xFF || (b & 0x0F) != 0 {
-            out.truncate(start_len);
-            return Err(H2Error::InvalidH2cUpgrade);
-        }
-        out.push((a << 2) | (b >> 4));
-    } else if rem == 3 {
-        let a = B64URL_DEC[input[full_end] as usize];
-        let b = B64URL_DEC[input[full_end + 1] as usize];
-        let c = B64URL_DEC[input[full_end + 2] as usize];
-        if (a | b | c) == 0xFF || (c & 0x03) != 0 {
-            out.truncate(start_len);
-            return Err(H2Error::InvalidH2cUpgrade);
-        }
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-    }
-
     Ok(decoded_len)
 }
 
@@ -212,10 +220,46 @@ fn push_checked(scratch: &mut HeaderBlockScratch, name: &[u8], value: &[u8], lis
     scratch.push_raw(name, value)
 }
 
+/// Stack-first buffer for decoded `HTTP2-Settings` payloads (avoids heap allocation for <= 60B settings).
+pub(crate) struct SettingsBuf {
+    stack: [u8; 64],
+    stack_len: usize,
+    heap: Vec<u8>,
+}
+
+impl SettingsBuf {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { stack: [0u8; 64], stack_len: 0, heap: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if !self.heap.is_empty() {
+            &self.heap
+        } else {
+            &self.stack[..self.stack_len]
+        }
+    }
+
+    fn decode_from(&mut self, input: &[u8], max_frame_size: u32) -> Result<(), H2Error> {
+        let decoded_len = b64url_decoded_len(input.len())?;
+        if decoded_len <= self.stack.len() && decoded_len <= max_frame_size as usize && decoded_len.is_multiple_of(6) {
+            self.stack_len = decode_base64url_into_slice(input, &mut self.stack)?;
+            for item in SettingsIter::new(&self.stack[..self.stack_len]) {
+                item?;
+            }
+            Ok(())
+        } else {
+            decode_http2_settings(input, max_frame_size, &mut self.heap)
+        }
+    }
+}
+
 /// Validates a pre-parsed HTTP/1.1 request using `marbhttp-header-secure`, verifies `h2c` upgrade
 /// invariants, decodes `HTTP2-Settings`, and translates the request head into `scratch`.
 pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
-    raw: &[u8], req: &RequestN<N>, prevalidated_host: Option<marbhttp_header_secure::Span>, config: &H2Config, settings_out: &mut Vec<u8>, scratch: &mut HeaderBlockScratch,
+    raw: &[u8], req: &RequestN<N>, prevalidated_host: Option<marbhttp_header_secure::Span>, config: &H2Config, settings_out: &mut SettingsBuf, scratch: &mut HeaderBlockScratch,
 ) -> Result<H2RequestHead, H2Error> {
     if !config.allow_h2c_upgrade {
         return Err(H2Error::H2cUpgradeDisabled);
@@ -278,7 +322,7 @@ pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
         return Err(H2Error::InvalidH2cUpgrade);
     }
     let settings_b64 = http2_settings.ok_or(H2Error::InvalidH2cUpgrade)?;
-    decode_http2_settings(settings_b64, config.max_frame_size, settings_out)?;
+    settings_out.decode_from(settings_b64, config.max_frame_size)?;
 
     // Translate the validated HTTP/1.1 request into an HTTP/2 header block in `scratch`.
     scratch.clear();

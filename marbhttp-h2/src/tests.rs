@@ -642,3 +642,118 @@ fn h2c_upgrade_round_trip_and_security_hardening() {
 
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &upgrade_req[..20]).unwrap_err(), H2Error::Incomplete);
 }
+
+#[test]
+fn huffman_edge_cases_slow_codes_padding_and_limits() {
+    // Long string mixing 5..=8-bit, 10..=12-bit, and 13..=30-bit codes across >64B staging flushes
+    let mut mixed = Vec::new();
+    for _ in 0..4 {
+        mixed.extend_from_slice(b"api.example.com/v1/users?q=a+b!~|\\\x00\x0a\x0d\x7f\x80\xff");
+    }
+    let mut enc = Vec::new();
+    huffman_encode(&mixed, &mut enc);
+    assert_eq!(enc.len(), huffman_encoded_len(&mixed));
+
+    let mut dec = Vec::new();
+    huffman_decode(&enc, &mut dec, mixed.len()).unwrap();
+    assert_eq!(dec, mixed);
+
+    // Tight max_out_len rejection (1 byte short) must leave `out` untouched
+    let mut tight = b"prefix:".to_vec();
+    let tight_limit = tight.len() + mixed.len() - 1;
+    assert_eq!(huffman_decode(&enc, &mut tight, tight_limit), Err(H2Error::HeaderListTooLarge));
+    assert_eq!(tight, b"prefix:");
+
+    // Valid 1..=7-bit 1-padding: '0' (00000) + 3 ones = 0x07 -> "0"
+    dec.clear();
+    huffman_decode(&[0x07], &mut dec, 8).unwrap();
+    assert_eq!(dec, b"0");
+
+    // Truncated 13-bit code (12 bits of 0x1ff8) -> InvalidHuffman
+    dec.clear();
+    assert_eq!(huffman_decode(&[0xFF, 0xC0], &mut dec, 16), Err(H2Error::InvalidHuffman));
+
+    // Embedded EOS after '0' (5 bits '00000' + 30 ones + 5 ones) -> InvalidHuffman
+    dec.clear();
+    assert_eq!(huffman_decode(&[0x07, 0xFF, 0xFF, 0xFF, 0xFF], &mut dec, 16), Err(H2Error::InvalidHuffman));
+}
+
+#[test]
+fn dynamic_table_compaction_and_multi_stream_spillover() {
+    // Exercise DynamicTable FIFO eviction + arena compaction across many insertions
+    let mut dt = DynamicTable::new(256);
+    for i in 0u32..80 {
+        let name = format!("x-hdr-{i:03}");
+        let val = format!("value-{i:04}-payload");
+        dt.insert(name.as_bytes(), val.as_bytes());
+        assert!(dt.size() <= 256);
+        assert_eq!(dt.get(0), Some((name.as_bytes(), val.as_bytes())));
+    }
+    // Verify all surviving entries remain intact after compaction
+    let mut expected_size = 0;
+    for idx in 0..dt.len() {
+        let (n, v) = dt.get(idx).unwrap();
+        let i = 79 - idx as u32;
+        assert_eq!(n, format!("x-hdr-{i:03}").as_bytes());
+        assert_eq!(v, format!("value-{i:04}-payload").as_bytes());
+        expected_size += n.len() + v.len() + HPACK_ENTRY_OVERHEAD;
+    }
+    assert_eq!(dt.size(), expected_size);
+
+    // Exercise H2Connection primary_stream + BTreeMap spillover + SETTINGS window delta
+    let mut enc = HpackEncoder::default();
+    let blk = encode_req(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/a/b/c/d/e/f/g")]);
+    let mut conn = H2Connection::new(H2Config::new());
+    let mut wire = Vec::new();
+    for sid in [1u32, 3, 5] {
+        wire.clear();
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &blk, pad_len: 0 }, &mut wire).unwrap();
+        assert!(matches!(conn.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+    }
+    assert_eq!(conn.active_stream_count(), 3);
+
+    // Apply SETTINGS InitialWindowSize across both primary and spillover streams
+    wire.clear();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 32_768 }], &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    assert_eq!(conn.remote_initial_window_size(), 32_768);
+
+    // Close primary stream (1) and spillover stream (3); stream 5 remains open
+    conn.close_local(1);
+    wire.clear();
+    encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: b"", pad_len: 0 }, &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    assert_eq!(conn.stream_state(1), StreamState::Closed);
+    assert_eq!(conn.active_stream_count(), 2);
+
+    wire.clear();
+    encode_frame(&Frame::RstStream { stream_id: 3, error_code: ErrorCode::Cancel }, &mut wire).unwrap();
+    conn.feed_frame(&wire).unwrap();
+    assert_eq!(conn.stream_state(3), StreamState::Closed);
+    assert_eq!(conn.stream_state(5), StreamState::Open);
+    assert_eq!(conn.active_stream_count(), 1);
+}
+
+#[test]
+fn swar_header_name_and_path_boundary_validation() {
+    let cfg = SecureConfig::new();
+    let check = |pairs: &[(&[u8], &[u8])]| {
+        let mut sc = HeaderBlockScratch::new();
+        for &(n, v) in pairs {
+            sc.push_raw(n, v).unwrap();
+        }
+        validate_h2_request(&sc, &cfg)
+    };
+
+    // >= 8B header names with '-', digits, and boundary invalid chars (',', 'A', 'Z', '_', 0x80)
+    assert!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/valid/path!~09"), (b"x-custom-hdr-123", b"ok")]).is_ok());
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-bad,header-name", b"ok")]), Err(H2Error::InvalidHeaderName));
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-bad-Header-name", b"ok")]), Err(H2Error::InvalidHeaderName));
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-bad_header-name", b"ok")]), Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-bad-\x80-name", b"ok")]), Err(H2Error::InvalidHeaderName));
+
+    // >= 8B paths with boundary bytes (0x20 SP, 0x7F DEL, 0x80 high-bit)
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/1234567 90")]), Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)));
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/1234567\x7f90")]), Err(H2Error::InvalidHeaderValue));
+    assert_eq!(check(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/1234567\x8090")]), Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)));
+}
