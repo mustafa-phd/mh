@@ -56,12 +56,19 @@ static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
     ctx->len = len;
 }
 
+static int warm_ctx(void *vctx, const unsigned char *buf, size_t len) {
+    bind_payload(vctx, buf, len);
+    return decode_once(vctx) > 0 ? 0 : 1;
+}
+
 static void cleanup_ctx(void *vctx) {
-    nghttp2_hd_inflate_del(((Nghttp2Ctx *)vctx)->inflater);
+    Nghttp2Ctx *ctx = (Nghttp2Ctx *)vctx;
+    nghttp2_hd_inflate_del(ctx->inflater);
+    ctx->inflater = NULL;
 }
 
 int main(int argc, char **argv) {
     Nghttp2Ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    return bench_run_codec_suite(argc, argv, "h2", "nghttp2", init_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    return bench_run_codec_suite(argc, argv, "h2", "nghttp2", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
 }

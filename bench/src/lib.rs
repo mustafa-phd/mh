@@ -126,11 +126,13 @@ items! {
         let pre = preload_baseline(&cli.base, binary).unwrap_or_else(die_arg);
         Some((cli, pre))
     }
-    pub fn export_manifest_payloads(dir: &Path, entries: &[(&str, &str, &str, &[u8], usize)]) -> Result<(), String> {
+    pub type ManifestPayload<'a> = (&'a str, &'a str, &'a str, &'a [u8], Option<&'a [u8]>, usize);
+    pub fn export_manifest_payloads(dir: &Path, entries: &[ManifestPayload<'_>]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir '{}': {e}", dir.display()))?;
         let mut man = String::from("kind\tname\tfilename\twire_bytes\texpected_count\n");
-        for &(kind, name, file, wire, expected) in entries {
+        for &(kind, name, file, wire, init, expected) in entries {
             std::fs::write(dir.join(file), wire).map_err(|e| format!("write '{file}': {e}"))?;
+            if let Some(init_bytes) = init { std::fs::write(dir.join(format!("{file}.init")), init_bytes).map_err(|e| format!("write '{file}.init': {e}"))?; }
             let _ = writeln!(man, "{kind}\t{name}\t{file}\t{}\t{expected}", wire.len());
         }
         std::fs::write(dir.join("manifest.tsv"), man).map_err(|e| format!("write manifest: {e}"))

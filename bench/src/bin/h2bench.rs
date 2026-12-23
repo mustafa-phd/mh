@@ -129,13 +129,23 @@ items! {
         r.run("h2c_detect_http1", "h2c detect_cleartext_protocol (HTTP/1.1)", HTTP1_UPGRADE.len(), 16, || usize::from(detect_cleartext_protocol(black_box(HTTP1_UPGRADE)) == CleartextProtocol::Http1));
         r.run("h2c_upgrade", "h2c upgrade e2e (HTTP/1.1 -> H2Connection)", HTTP1_UPGRADE.len(), 1, || { let (c, h, n) = H2Connection::from_h2c_upgrade(h2_cfg, black_box(HTTP1_UPGRADE)).unwrap(); n + h.header_count + c.remote_initial_window_size() as usize });
     }
+    fn export_h2_payloads(dir: &std::path::Path, p: &H2Payloads) -> Result<(), String> {
+        export_manifest_payloads(dir, &[
+            ("h2", "hpack-decode-req", "h2_hpack_decode_req.bin", &p.mixed_req_block, Some(&p.mixed_init), MIXED_INDEXED.len() + MIXED_LITERAL.len()),
+            ("h2", "hpack_static", "h2_hpack_static.bin", &p.indexed_block, None, 6),
+            ("h2", "hpack_literal_huffman", "h2_hpack_literal_huffman.bin", &p.lit_block, None, REQ_HEADERS.len()),
+            ("h2", "hpack_warm_dyn", "h2_hpack_warm_dyn.bin", &p.dyn_block, Some(&p.warm_init), REQ_HEADERS.len()),
+            ("h2-frame", "h2-frame-decode", "h2_frame_decode.bin", &p.frame_seq_wire, None, 4),
+            ("h2-frame", "frame_header_decode", "h2_frame_header.bin", &p.hdr_bytes, None, 1),
+            ("h2-conn", "e2e_h2_conn", "h2_e2e_conn.bin", &p.stream_wire, None, 2),
+            ("h2-conn", "h2_stress_multistream", "h2_stress_multistream.bin", &p.stress_wire, None, 16),
+        ])
+    }
     fn main() {
         let Some((cli, pre)) = init_proto_cli("h2bench") else { return };
         let (p, mut r) = (H2Payloads::build(), TableRunner::new("h2bench", !cli.tsv && !cli.base.json, 44, Duration::from_millis(120), Duration::from_millis(80), 7, 256));
         verify_all(&p);
-        if let Some(dir) = &cli.export_payloads {
-            export_manifest_payloads(dir, &[("h2", "hpack-decode-req", "h2_hpack_decode_req.bin", &p.lit_block, REQ_HEADERS.len()), ("h2", "hpack_static", "h2_hpack_static.bin", &p.indexed_block, 6)]).unwrap_or_else(die_arg);
-        }
+        if let Some(dir) = &cli.export_payloads { export_h2_payloads(dir, &p).unwrap_or_else(die_arg); }
         run_all(&mut r, &p);
         let tsv = cli.tsv.then(|| format_tsv_simple(&r.report));
         finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), tsv.as_deref());
@@ -147,6 +157,14 @@ mod tests {
     use super::*;
     items! {
         #[test] fn h2_payloads_verify_cleanly() { verify_all(&H2Payloads::build()); }
+        #[test] fn h2_export_payloads_writes_manifest_and_init_files() {
+            let dir = std::env::temp_dir().join(format!("marb_h2_export_{}", std::process::id()));
+            export_h2_payloads(&dir, &H2Payloads::build()).unwrap();
+            let man = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
+            assert!(man.contains("hpack-decode-req") && man.contains("hpack_warm_dyn") && man.contains("h2-frame-decode"));
+            assert!(dir.join("h2_hpack_decode_req.bin.init").exists() && dir.join("h2_hpack_warm_dyn.bin.init").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         #[test] fn h2bench_records_required_keys_and_valid_json() {
             let (p, mut r) = (H2Payloads::build(), TableRunner::new("h2bench", false, 44, Duration::ZERO, Duration::from_micros(100), 1, 1));
             run_all(&mut r, &p);
