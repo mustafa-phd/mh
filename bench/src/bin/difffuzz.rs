@@ -12,9 +12,10 @@ items! {
         const HT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b"\x00", b":", b" ", b"\t", b";"];
         const CT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b";ext=1", b"0\r\n\r\n", b" ", b"\t", b"X-Tr: v\r\n"];
         const RT: &[&[u8]] = &[b"bytes=", b",", b"-", b"0", b"99999", b" ", b"\t", b"18446744073709551615"];
+        const BT: &[&[u8]] = &[b"\x00", b"\x20", b"\x3f\xe1\x1f", b"\x40\x40", b"\x80", b"\x82", b"\xc0\x00", b"\xff\xff"];
         const CODES: &[&[u8]] = &[b"100", b"200", b"204", b"304", b"400", b"404", b"503"];
         const METHODS: &[&[u8]] = &[b"GET", b"POST", b"FOO", b"DELETE", b"HEAD", b"XYZ"];
-        let (mut v, toks, op) = (base.to_vec(), match kind { 2 => CT, 3 => RT, _ => HT }, rng.below(if kind >= 2 { 6 } else { 7 }));
+        let (mut v, toks, op) = (base.to_vec(), match kind { 2 => CT, 3 => RT, 4 => BT, _ => HT }, rng.below(7));
         match op {
             0 if !v.is_empty() => _ = v.remove(rng.below(v.len())),
             1 if !v.is_empty() => { let i = rng.below(v.len()); v[i] = rng.next() as u8; }
@@ -23,6 +24,7 @@ items! {
             4 if kind >= 2 && !v.is_empty() => v.truncate(rng.below(v.len())),
             5 if kind == 2 => v.extend_from_slice(b"GET /next HTTP/1.1\r\n"),
             5 if kind >= 3 => v.push(rng.next() as u8),
+            6 if kind >= 4 && !v.is_empty() => { let i = rng.below(v.len()); v[i] ^= 1u8 << (rng.next() & 7); }
             4 | 5 if kind < 2 => { let mut ls: Vec<&[u8]> = v.split(|&b| b == b'\n').collect(); if ls.len() > 3 { let idx = 1 + rng.below(ls.len() - 2); if op == 4 { ls.remove(idx); } else { ls.insert(idx, ls[idx]); } v = ls.join(&b'\n'); } }
             6 if kind == 1 && v.len() >= 12 && v.starts_with(b"HTTP/1.") => v[9..12].copy_from_slice(CODES[rng.below(CODES.len())]),
             6 if kind == 0 => if let Some(sp) = v.iter().position(|&b| b == b' ') { v = [METHODS[rng.below(METHODS.len())], &v[sp..]].concat(); },
@@ -65,8 +67,22 @@ items! {
         let resp: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n".split(|&b| b == b'|').collect();
         let chk: Vec<&[u8]> = b"0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n".split(|&b| b == b'|').collect();
         let rng_s: Vec<&[u8]> = b"bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5".split(|&b| b == b'|').collect();
-        let h2_s: &[&[u8]] = &[b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90", b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00", b"\x82\x87\x84\x41\x07api.com"];
-        let h3_s: &[&[u8]] = &[b"\x00\x05hello", b"\x01\x04\x00\x00\xd1\xd7", b"\x04\x02\x06\x40\x40", b"\x00\x00\xd1\xd7\xc1\x5f\x07example", b"\x40\x40\x01\x02\x03\x04\x05\x06\x07\x08\x00\x01"];
+        let h2_s: &[&[u8]] = &[
+            b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello",
+            b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90",
+            b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00",
+            b"\x82\x87\x84\x41\x07api.com",
+            b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe",
+        ];
+        let h3_s: &[&[u8]] = &[
+            b"\x00\x05hello",
+            b"\x01\x04\x00\x00\xd1\xd7",
+            b"\x04\x02\x06\x40\x40",
+            b"\x00\x00\xd1\xd7\xc1\x5f\x07example",
+            b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1",
+            b"\x02\x00\x80\x81",
+            b"\x40\x40\x01\x02\x03\x04\x05\x06\x07\x08\x00\x01",
+        ];
         let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
         run_http::<RequestOracle>(&mut rng, req_n, stride, &req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
         run_oracle_loop(&mut rng, chk_n, (2, 2, 4, "CHUNKED-DIFF"), &chk, verify_chunked_parity, &mut r);
@@ -75,8 +91,23 @@ items! {
         run_oracle_loop(&mut rng, extra_n, (4, 5, 9, "H3-INV-DIFF"), h3_s, verify_h3_invariants, &mut r);
         r
     }
+    fn parse_iters<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<Option<usize>, String> {
+        let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+        let (mut iters, mut i) = (None, 0);
+        while i < args.len() {
+            let a = args[i].as_str();
+            let val = if a == "--iters" { i += 1; args.get(i).map(String::as_str).ok_or("--iters requires a positive integer")? }
+            else if let Some(v) = a.strip_prefix("--iters=") { v }
+            else { return Err(format!("unknown argument '{a}'")); };
+            iters = Some(val.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid --iters '{val}'"))?);
+            i += 1;
+        }
+        Ok(iters)
+    }
     fn main() -> ExitCode {
-        let r = run_difffuzz(10_000, 5_000, 5_000, 2_000, 5);
+        let iters = match parse_iters(std::env::args().skip(1)) { Ok(v) => v, Err(e) => { eprintln!("error: {e}"); return ExitCode::from(2); } };
+        let (req_n, resp_n, chk_n, extra_n) = iters.map_or((10_000, 5_000, 5_000, 2_000), |n| (n, (n / 2).max(1), (n / 2).max(1), n));
+        let r = run_difffuzz(req_n, resp_n, chk_n, extra_n, 5);
         let (a, t, f) = (r.agrees, r.totals, r.fails);
         println!("req={}/{} resp={}/{} chunked={}/{} range={}/{} h2={}/{} h3={}/{} fails={f:?}", a[0], t[0], a[1], t[1], a[2], t[2], a[3], t[3], a[4], t[4], a[5], t[5]);
         r.exit_code()

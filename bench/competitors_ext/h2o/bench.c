@@ -1,0 +1,143 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bench_common.h"
+#include "h2o/hpack.h"
+#include "h2o/http2_common.h"
+
+typedef struct {
+    h2o_hpack_header_table_t table;
+    h2o_mem_pool_t pool;
+    const uint8_t *buf;
+    size_t len;
+} H2oHpackCtx;
+
+static size_t decode_once(void *vctx) {
+    H2oHpackCtx *ctx = (H2oHpackCtx *)vctx;
+    const uint8_t *p = ctx->buf;
+    const uint8_t *end = ctx->buf + ctx->len;
+    size_t acc = 0;
+
+    h2o_mem_clear_pool(&ctx->pool);
+    while (p < end) {
+        h2o_iovec_t *name = NULL;
+        h2o_iovec_t value = {NULL, 0};
+        const char *err_desc = NULL;
+        int rc = h2o_hpack_decode_header(&ctx->pool, &ctx->table, &name, &value, &p, end, &err_desc);
+        if (rc != 0 && rc != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
+            return 0;
+        }
+        if (name != NULL) {
+            acc += name->len + value.len;
+        }
+    }
+    return acc;
+}
+
+static int init_ctx(void *vctx) {
+    H2oHpackCtx *ctx = (H2oHpackCtx *)vctx;
+    memset(&ctx->table, 0, sizeof(ctx->table));
+    ctx->table.hpack_capacity = 4096;
+    ctx->table.hpack_max_capacity = 4096;
+    h2o_mem_init_pool(&ctx->pool);
+    return 0;
+}
+
+static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
+    H2oHpackCtx *ctx = (H2oHpackCtx *)vctx;
+    ctx->buf = buf;
+    ctx->len = len;
+}
+
+static int warm_ctx(void *vctx, const unsigned char *buf, size_t len) {
+    bind_payload(vctx, buf, len);
+    return decode_once(vctx) > 0 ? 0 : 1;
+}
+
+static void cleanup_ctx(void *vctx) {
+    H2oHpackCtx *ctx = (H2oHpackCtx *)vctx;
+    h2o_hpack_dispose_header_table(&ctx->table);
+    h2o_mem_clear_pool(&ctx->pool);
+}
+
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+} H2oFrameCtx;
+
+static void bind_frame_payload(void *vctx, const unsigned char *buf, size_t len) {
+    H2oFrameCtx *ctx = (H2oFrameCtx *)vctx;
+    ctx->buf = buf;
+    ctx->len = len;
+}
+
+static size_t decode_frames_once(void *vctx) {
+    H2oFrameCtx *ctx = (H2oFrameCtx *)vctx;
+    const uint8_t *p = ctx->buf;
+    size_t rem = ctx->len;
+    size_t acc = 0;
+    h2o_http2_settings_t settings = H2O_HTTP2_SETTINGS_DEFAULT;
+
+    while (rem > 0) {
+        h2o_http2_frame_t frame;
+        const char *err_desc = NULL;
+        ssize_t n = h2o_http2_decode_frame(&frame, p, rem, 16384, &err_desc);
+        if (n <= 0) {
+            return 0;
+        }
+        p += (size_t)n;
+        rem -= (size_t)n;
+        switch (frame.type) {
+            case H2O_HTTP2_FRAME_TYPE_DATA: {
+                h2o_http2_data_payload_t d;
+                if (h2o_http2_decode_data_payload(&d, &frame, &err_desc) != 0) {
+                    return 0;
+                }
+                acc += d.length;
+                break;
+            }
+            case H2O_HTTP2_FRAME_TYPE_HEADERS: {
+                h2o_http2_headers_payload_t h;
+                if (h2o_http2_decode_headers_payload(&h, &frame, &err_desc) != 0) {
+                    return 0;
+                }
+                acc += h.headers_len;
+                break;
+            }
+            case H2O_HTTP2_FRAME_TYPE_SETTINGS: {
+                if (h2o_http2_update_peer_settings(&settings, frame.payload, frame.length, &err_desc) != 0) {
+                    return 0;
+                }
+                acc += frame.length;
+                break;
+            }
+            case H2O_HTTP2_FRAME_TYPE_WINDOW_UPDATE: {
+                h2o_http2_window_update_payload_t wu;
+                int is_stream = 0;
+                if (h2o_http2_decode_window_update_payload(&wu, &frame, &err_desc, &is_stream) != 0) {
+                    return 0;
+                }
+                acc += (size_t)wu.window_size_increment;
+                break;
+            }
+            default:
+                acc += frame.length;
+                break;
+        }
+    }
+    return acc;
+}
+
+int main(int argc, char **argv) {
+    H2oHpackCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    int rc = bench_run_codec_suite(argc, argv, "h2", "h2o", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    if (rc != 0) {
+        return rc;
+    }
+    H2oFrameCtx fctx;
+    memset(&fctx, 0, sizeof(fctx));
+    return bench_run_named_payload(argc, argv, "h2-frame", "h2-frame-decode", "h2", "h2o", NULL, bind_frame_payload, decode_frames_once, NULL, &fctx);
+}

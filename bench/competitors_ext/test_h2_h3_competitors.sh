@@ -23,8 +23,8 @@ for comp in "${EXPECTED_H2[@]}" "${EXPECTED_H3[@]}"; do
     pass "sources.json pins ${comp} to ${sha:0:12}"
 done
 
-# Test 2: C harness sources exist and share bench_run_codec_suite
-for harness in ls-hpack/bench.c nghttp2/bench.c ls-qpack/bench.c nghttp3/bench.c; do
+# Test 2: C and Rust harness sources exist and cover codec + frame benchmarks
+for harness in ls-hpack/bench.c nghttp2/bench.c h2o/bench.c ls-qpack/bench.c nghttp3/bench.c; do
     if [[ ! -f "${SCRIPT_DIR}/${harness}" ]]; then
         fail "missing expected C harness: ${harness}"
     fi
@@ -34,11 +34,57 @@ for harness in ls-hpack/bench.c nghttp2/bench.c ls-qpack/bench.c nghttp3/bench.c
     pass "C harness uses shared runner: ${harness}"
 done
 
+for harness in nghttp2/bench.c h2o/bench.c nghttp3/bench.c; do
+    if ! grep -q 'bench_run_named_payload' "${SCRIPT_DIR}/${harness}"; then
+        fail "C harness ${harness} must benchmark frame payload via bench_run_named_payload"
+    fi
+    pass "C harness includes frame benchmark: ${harness}"
+done
+
+for comp in quiche hyperium-h3 hyperium-h2; do
+    if [[ ! -f "${SCRIPT_DIR}/${comp}/Cargo.toml" || ! -f "${SCRIPT_DIR}/${comp}/src/main.rs" ]]; then
+        fail "missing standalone Rust harness files for ${comp}"
+    fi
+    pass "Rust standalone harness present: ${comp}"
+done
+
 CC_BIN="$(detect_c_compiler)"
 if [[ -n "${CC_BIN}" ]]; then
     "${CC_BIN}" -fsyntax-only -Wall -Wextra -x c "${SCRIPT_DIR}/common/bench_common.h"
     pass "bench_common.h passes ${CC_BIN} -fsyntax-only -Wall -Wextra"
 fi
+
+# Test 2b: convert_marb_proto_json uses exact manifest wire_bytes (no float approximation)
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "${tmp_dir}"' EXIT
+cat > "${tmp_dir}/manifest.tsv" <<'EOF'
+kind	name	filename	wire_bytes	expected_count
+h3-frame	marb-h3-frame-data-large	h3_frame_data_large.bin	65780	7
+EOF
+cat > "${tmp_dir}/h3.json" <<'EOF'
+{"suite":"h3bench","results":[{"key":"marb-h3-frame-data-large","payload_bytes":65780,"ns_per_iter":46.4,"gib_s":1319.26,"role":"candidate"},{"key":"quic_varint_decode","payload_bytes":4,"ns_per_iter":4.3,"gib_s":0.87,"role":"candidate"}]}
+EOF
+convert_marb_proto_json "h3" "marb-h3" "${tmp_dir}/h3.json" "${tmp_dir}/manifest.tsv" "${tmp_dir}/out.tsv"
+if ! grep -q $'^h3\tmarb-h3-frame-data-large\tmarb-h3\t65780\t' "${tmp_dir}/out.tsv"; then
+    fail "convert_marb_proto_json did not preserve exact manifest wire_bytes 65780"
+fi
+if ! grep -q $'^h3\tquic_varint_decode\tmarb-h3\t4\t' "${tmp_dir}/out.tsv"; then
+    fail "convert_marb_proto_json did not fall back to exact JSON payload_bytes 4"
+fi
+pass "convert_marb_proto_json preserves exact wire_bytes from manifest and JSON"
+
+# Test 2c: run_h2_h3.sh builds marb h2bench/h3bench with -C target-cpu=native parity
+if ! grep -q 'target-cpu=native' "${SCRIPT_DIR}/run_h2_h3.sh"; then
+    fail "run_h2_h3.sh must compile marb baselines with -C target-cpu=native"
+fi
+pass "run_h2_h3.sh compiles marb baselines with -C target-cpu=native"
+
+# Test 2d: skip_h2_h3 emits well-formed 8-column skipped TSV rows
+skip_h2_h3 "h3" "quiche" "offline_cache_missing" "test skip" "${tmp_dir}/skip.tsv" 2>/dev/null
+if ! grep -q $'^h3\tmarb-h3-frame-data-large\tquiche\t0\t0.000\t0.0000\t0.0000\tskipped:offline_cache_missing$' "${tmp_dir}/skip.tsv"; then
+    fail "skip_h2_h3 did not emit expected skipped TSV row"
+fi
+pass "skip_h2_h3 emits structured skipped TSV rows"
 
 # Test 3: run_h2_h3.sh --help exits 0 and advertises required flags
 help_out="$(bash "${SCRIPT_DIR}/run_h2_h3.sh" --help)"
