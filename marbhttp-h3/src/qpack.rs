@@ -94,11 +94,7 @@ fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize,
 /// O(1) lookup of an RFC 9204 static table entry by 0-based index (`0..=98`).
 #[inline(always)]
 pub fn static_entry(idx: u64) -> Option<(&'static [u8], &'static [u8])> {
-    if idx < QPACK_STATIC_TABLE.len() as u64 {
-        Some(QPACK_STATIC_TABLE[idx as usize])
-    } else {
-        None
-    }
+    (idx < QPACK_STATIC_TABLE.len() as u64).then(|| QPACK_STATIC_TABLE[idx as usize])
 }
 
 #[inline(always)]
@@ -347,40 +343,22 @@ impl QpackScratch {
         "Returns the number of decoded headers." => pub fn len(&self) -> usize { if self.heap_headers.is_empty() { self.inline_hdr_len } else { self.heap_headers.len() } };
         "Returns `true` if no headers are stored." => pub fn is_empty(&self) -> bool { self.len() == 0 };
         "Internal static-table provenance bitmasks `(name_mask, val_mask)`." => pub(crate) fn static_masks(&self) -> (u64, u64) { (self.static_name_mask, self.static_val_mask) };
-    }
-
-    /// Returns `true` if the decoded header at `index` had the QPACK never-indexed (`N`) bit set.
-    #[inline]
-    pub fn is_never_indexed(&self, index: usize) -> bool {
-        if index < 64 {
-            (self.never_indexed_mask & (1u64 << index)) != 0
-        } else {
-            let word = (index - 64) >> 6;
-            let bit = (index - 64) & 63;
-            self.never_indexed_extra.get(word).is_some_and(|&w| (w & (1u64 << bit)) != 0)
-        }
-    }
-
-    /// Returns `(name, value)` byte slices for header index `index`.
-    #[inline]
-    pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
-        let h = self.headers().get(index)?;
-        let buf = self.buffer();
-        Some((h.name.as_slice(buf), h.value.as_slice(buf)))
-    }
-
-    /// Iterates over decoded `(name, value)` byte slices.
-    #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let buf = self.buffer();
-        self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf)))
-    }
-
-    /// Iterates over decoded `(name, value, never_indexed)` tuples.
-    #[inline]
-    pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
-        let buf = self.buffer();
-        self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i)))
+        "Returns `true` if the decoded header at `index` had the QPACK never-indexed (`N`) bit set." => pub fn is_never_indexed(&self, index: usize) -> bool {
+            if index < 64 { (self.never_indexed_mask & (1u64 << index)) != 0 } else { self.never_indexed_extra.get((index - 64) >> 6).is_some_and(|&w| (w & (1u64 << ((index - 64) & 63))) != 0) }
+        };
+        "Returns `(name, value)` byte slices for header index `index`." => pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+            let h = self.headers().get(index)?;
+            let buf = self.buffer();
+            Some((h.name.as_slice(buf), h.value.as_slice(buf)))
+        };
+        "Iterates over decoded `(name, value)` byte slices." => pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+            let buf = self.buffer();
+            self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf)))
+        };
+        "Iterates over decoded `(name, value, never_indexed)` tuples." => pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
+            let buf = self.buffer();
+            self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i)))
+        };
     }
 
     #[cold]
@@ -535,36 +513,14 @@ impl QpackScratch {
 
     #[inline(always)]
     fn push_packed_pair(&mut self, pair: &[u8], nl: usize, vl: usize) {
-        let total = nl + vl;
-        let (ns, vs) = if self.heap_buf.is_empty() && self.inline_buf_len + total <= INLINE_BUF_CAP {
-            let start = self.inline_buf_len;
-            self.inline_buf[start..start + total].copy_from_slice(pair);
-            self.inline_buf_len = start + total;
-            (Span { off: start as u32, len: nl as u32 }, Span { off: (start + nl) as u32, len: vl as u32 })
-        } else {
-            if self.heap_buf.is_empty() {
-                self.spill_buf(total);
-            }
-            let start = self.heap_buf.len();
-            self.heap_buf.extend_from_slice(pair);
-            (Span { off: start as u32, len: nl as u32 }, Span { off: (start + nl) as u32, len: vl as u32 })
-        };
-        self.push_span_header(SpanHeader { name: ns, value: vs }, false, false, false);
+        let start = self.append_bytes(pair).off;
+        self.push_span_header(SpanHeader { name: Span { off: start, len: nl as u32 }, value: Span { off: start + nl as u32, len: vl as u32 } }, false, false, false);
     }
 
     #[inline(always)]
     fn push_internal(&mut self, name: &[u8], value: &[u8], static_name: bool, static_val: bool, never_indexed: bool) {
-        let (nlen, vlen) = (name.len(), value.len());
-        let (name_span, value_span) = if self.heap_buf.is_empty() && self.inline_buf_len + nlen + vlen <= INLINE_BUF_CAP {
-            let (ns, vs) = (self.inline_buf_len, self.inline_buf_len + nlen);
-            self.inline_buf[ns..vs].copy_from_slice(name);
-            self.inline_buf[vs..vs + vlen].copy_from_slice(value);
-            self.inline_buf_len = vs + vlen;
-            (Span { off: ns as u32, len: nlen as u32 }, Span { off: vs as u32, len: vlen as u32 })
-        } else {
-            (self.append_bytes(name), self.append_bytes(value))
-        };
-        self.push_span_header(SpanHeader { name: name_span, value: value_span }, static_name, static_val, never_indexed);
+        let (ns, vs) = (self.append_bytes(name), self.append_bytes(value));
+        self.push_span_header(SpanHeader { name: ns, value: vs }, static_name, static_val, never_indexed);
     }
 
     /// Appends a `(name, value)` pair to the scratch buffer.
@@ -646,47 +602,15 @@ impl QpackDynamicTable {
         "Retrieves an entry by encoder-stream relative index (`abs = insert_count - rel - 1`)." => pub fn get_encoder_relative(&self, rel_idx: u64) -> Option<(&[u8], &[u8])> { self.get_absolute(self.insert_count.checked_sub(rel_idx.checked_add(1)?)?) };
         "Retrieves an entry by field-section relative index (`abs = base - rel - 1`)." => pub fn get_relative(&self, base: u64, rel_idx: u64) -> Option<(&[u8], &[u8])> { self.get_absolute(base.checked_sub(rel_idx.checked_add(1)?)?) };
         "Retrieves an entry by field-section post-base index (`abs = base + post_idx`, `< ric`)." => pub fn get_post_base(&self, base: u64, post_idx: u64, required_insert_count: u64) -> Option<(&[u8], &[u8])> { base.checked_add(post_idx).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute(a)) };
+        "Internal packed absolute lookup." => fn get_absolute_packed(&self, abs_idx: u64) -> Option<(&[u8], usize, usize)> { let e = self.entries.get(usize::try_from(abs_idx.checked_sub(self.dropped_count)?).ok()?)?; let (s, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize); Some((&self.buf[s..s + nl + vl], nl, vl)) };
+        "Internal packed relative lookup." => fn get_relative_packed(&self, base: u64, rel_idx: u64, ric: u64) -> Option<(&[u8], usize, usize)> { base.checked_sub(rel_idx.checked_add(1)?).filter(|&a| a < ric).and_then(|a| self.get_absolute_packed(a)) };
+        "Internal packed post-base lookup." => fn get_post_base_packed(&self, base: u64, post_idx: u64, ric: u64) -> Option<(&[u8], usize, usize)> { base.checked_add(post_idx).filter(|&a| a < ric).and_then(|a| self.get_absolute_packed(a)) };
+        "Internal exact entry matcher." => fn matches_exact(&self, abs_idx: u64, name: &[u8], value: &[u8]) -> bool { self.get_absolute(abs_idx).is_some_and(|(n, v)| n == name && v == value) };
     }
-
-    #[inline(always)]
-    fn get_absolute_packed(&self, abs_idx: u64) -> Option<(&[u8], usize, usize)> {
-        let rel = usize::try_from(abs_idx.checked_sub(self.dropped_count)?).ok()?;
-        let e = self.entries.get(rel)?;
-        let (start, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize);
-        Some((&self.buf[start..start + nl + vl], nl, vl))
-    }
-
-    #[inline(always)]
-    fn get_relative_checked(&self, base: u64, rel_idx: u64, required_insert_count: u64) -> Option<(&[u8], &[u8])> {
-        base.checked_sub(rel_idx.checked_add(1)?).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute(a))
-    }
-
-    #[inline(always)]
-    fn get_relative_packed(&self, base: u64, rel_idx: u64, required_insert_count: u64) -> Option<(&[u8], usize, usize)> {
-        base.checked_sub(rel_idx.checked_add(1)?).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute_packed(a))
-    }
-
-    #[inline(always)]
-    fn get_post_base_packed(&self, base: u64, post_idx: u64, required_insert_count: u64) -> Option<(&[u8], usize, usize)> {
-        base.checked_add(post_idx).filter(|&a| a < required_insert_count).and_then(|a| self.get_absolute_packed(a))
-    }
-
-    #[inline]
-    fn add_ref(&mut self, abs_idx: u64) {
-        if let Some(rel) = abs_idx.checked_sub(self.dropped_count).and_then(|r| usize::try_from(r).ok()) {
-            if let Some(e) = self.entries.get_mut(rel) {
-                e.ref_count = e.ref_count.saturating_add(1);
-            }
-        }
-    }
-
-    #[inline]
-    fn release_ref(&mut self, abs_idx: u64) {
-        if let Some(rel) = abs_idx.checked_sub(self.dropped_count).and_then(|r| usize::try_from(r).ok()) {
-            if let Some(e) = self.entries.get_mut(rel) {
-                e.ref_count = e.ref_count.saturating_sub(1);
-            }
-        }
+    pub_getters! {
+        "Internal mutable entry lookup." => fn entry_mut(&mut self, abs_idx: u64) -> Option<&mut DynamicEntry> { self.entries.get_mut(usize::try_from(abs_idx.checked_sub(self.dropped_count)?).ok()?) };
+        "Internal reference increment." => fn add_ref(&mut self, abs_idx: u64) { if let Some(e) = self.entry_mut(abs_idx) { e.ref_count = e.ref_count.saturating_add(1); } };
+        "Internal reference decrement." => fn release_ref(&mut self, abs_idx: u64) { if let Some(e) = self.entry_mut(abs_idx) { e.ref_count = e.ref_count.saturating_sub(1); } };
     }
 
     /// Updates the active table capacity, evicting oldest entries as needed.
@@ -809,21 +733,6 @@ impl QpackDynamicTable {
         next_drop > min_abs
     }
 
-    #[inline(always)]
-    fn matches_exact(&self, abs_idx: u64, name: &[u8], value: &[u8]) -> bool {
-        let Some(rel) = abs_idx.checked_sub(self.dropped_count).and_then(|r| usize::try_from(r).ok()) else {
-            return false;
-        };
-        let Some(e) = self.entries.get(rel) else {
-            return false;
-        };
-        if e.name_len as usize != name.len() || e.val_len as usize != value.len() {
-            return false;
-        }
-        let (start, mid) = (e.off as usize, e.off as usize + name.len());
-        &self.buf[start..mid] == name && &self.buf[mid..mid + value.len()] == value
-    }
-
     /// Searches resident dynamic entries from newest to oldest for `(name, value)`, returning `(abs_idx, exact_value_match)`.
     #[inline]
     pub fn find(&self, name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
@@ -831,12 +740,10 @@ impl QpackDynamicTable {
             return None;
         }
         if !self.exact_index.is_empty() {
-            let ways = self.exact_index[hash_pair(name, value) & (DYN_INDEX_BUCKETS - 1)];
-            if ways[0] != 0 && self.matches_exact(ways[0] - 1, name, value) {
-                return Some((ways[0] - 1, true));
-            }
-            if ways[1] != 0 && self.matches_exact(ways[1] - 1, name, value) {
-                return Some((ways[1] - 1, true));
+            for w in self.exact_index[hash_pair(name, value) & (DYN_INDEX_BUCKETS - 1)] {
+                if w != 0 && self.matches_exact(w - 1, name, value) {
+                    return Some((w - 1, true));
+                }
             }
         }
         let (nlen, vlen, buf, mut name_only) = (name.len() as u32, value.len() as u32, self.buf.as_slice(), None);
@@ -967,42 +874,36 @@ fn decode_required_insert_count(encoded_ric: u64, max_table_capacity: usize, tot
 fn encode_required_insert_count(ric: u64, max_table_capacity: usize) -> u64 {
     let max_entries = (max_table_capacity / QPACK_ENTRY_OVERHEAD) as u64;
     if ric == 0 || max_entries == 0 {
-        0
+        return 0;
+    }
+    let full_range = 2 * max_entries;
+    let rem = if ric < full_range {
+        ric
+    } else if full_range.is_power_of_two() {
+        ric & (full_range - 1)
     } else {
-        let full_range = 2 * max_entries;
-        let rem = if ric < full_range {
-            ric
-        } else if full_range.is_power_of_two() {
-            ric & (full_range - 1)
-        } else {
-            ric % full_range
-        };
-        rem + 1
+        ric % full_range
+    };
+    rem + 1
+}
+
+doc_enum! {
+    /// Per-header QPACK indexing policy (RFC 9204 §4.5).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum IndexingMode {
+        "Allow static or dynamic table indexing (default)." => #[default] Indexed;
+        "Do not insert into the dynamic table; allow intermediaries to index (`N = 0`)." => WithoutIndexing;
+        "Do not insert into the dynamic table and set the QPACK `N = 1` bit forbidding indexing." => NeverIndexed;
     }
 }
 
-/// Per-header QPACK indexing policy (RFC 9204 §4.5).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IndexingMode {
-    /// Allow static or dynamic table indexing (default).
-    #[default]
-    Indexed,
-    /// Do not insert into the dynamic table; allow intermediaries to index (`N = 0`).
-    WithoutIndexing,
-    /// Do not insert into the dynamic table and set the QPACK `N = 1` bit forbidding indexing.
-    NeverIndexed,
-}
-
-/// Result of stream-aware QPACK decoding when RFC 9204 blocked-stream buffering is enabled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QpackDecodeStatus {
-    /// Field section was decoded immediately with the given `Required Insert Count`.
-    Decoded(u64),
-    /// Field section requires dynamic table entries not yet received and was buffered.
-    Blocked {
-        /// `Required Insert Count` needed before this stream can unblock.
-        required_insert_count: u64,
-    },
+doc_enum! {
+    /// Result of stream-aware QPACK decoding when RFC 9204 blocked-stream buffering is enabled.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum QpackDecodeStatus {
+        "Field section was decoded immediately with the given `Required Insert Count`." => Decoded(u64);
+        "Field section requires dynamic table entries not yet received and was buffered." => Blocked { "`Required Insert Count` needed before this stream can unblock." => required_insert_count: u64 };
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1030,42 +931,25 @@ impl QpackDecoder {
         "Returns a reference to the underlying [`QpackDynamicTable`]." => pub const fn dynamic_table(&self) -> &QpackDynamicTable { &self.dynamic };
         "Returns the configured `SETTINGS_QPACK_BLOCKED_STREAMS` limit." => pub const fn max_blocked_streams(&self) -> u64 { self.max_blocked_streams };
     }
-
-    /// Returns the number of distinct streams currently buffered awaiting dynamic table inserts.
-    #[inline]
-    pub fn blocked_stream_count(&self) -> usize {
-        if self.blocked.is_empty() {
-            return 0;
-        }
-        let mut count = 0usize;
-        for (i, b) in self.blocked.iter().enumerate() {
-            if !self.blocked[..i].iter().any(|prev| prev.stream_id == b.stream_id) {
-                count += 1;
-            }
-        }
-        count
+    pub_getters! {
+        "Returns the number of distinct streams currently buffered awaiting dynamic table inserts." => pub fn blocked_stream_count(&self) -> usize {
+            self.blocked.iter().enumerate().filter(|(i, b)| !self.blocked[..*i].iter().any(|p| p.stream_id == b.stream_id)).count()
+        };
+        "Returns `true` if at least one buffered blocked header block can now be decoded." => pub fn has_unblocked(&self) -> bool {
+            self.blocked.iter().any(|b| b.required_insert_count <= self.dynamic.insert_count())
+        };
     }
-
-    /// Returns `true` if at least one buffered blocked header block can now be decoded.
-    #[inline]
-    pub fn has_unblocked(&self) -> bool {
-        !self.blocked.is_empty() && self.blocked.iter().any(|b| b.required_insert_count <= self.dynamic.insert_count())
-    }
-
-    /// Removes any buffered blocked header sections for `stream_id`, returning `true` if any existed.
-    #[inline]
-    pub fn cancel_stream(&mut self, stream_id: u64) -> bool {
-        let before = self.blocked.len();
-        self.blocked.retain(|b| b.stream_id != stream_id);
-        self.blocked.len() != before
-    }
-
-    /// Pops and decodes the next unblocked buffered header section into `scratch`, returning `(stream_id, required_insert_count)`.
-    pub fn pop_unblocked(&mut self, scratch: &mut QpackScratch) -> Option<Result<(u64, u64), H3Error>> {
-        let ic = self.dynamic.insert_count();
-        let idx = self.blocked.iter().position(|b| b.required_insert_count <= ic)?;
-        let entry = self.blocked.remove(idx);
-        Some(self.decode_field_section(&entry.block, scratch, entry.max_field_section_size).map(|ric| (entry.stream_id, ric)))
+    pub_getters! {
+        "Removes any buffered blocked header sections for `stream_id`, returning `true` if any existed." => pub fn cancel_stream(&mut self, stream_id: u64) -> bool {
+            let before = self.blocked.len();
+            self.blocked.retain(|b| b.stream_id != stream_id);
+            self.blocked.len() != before
+        };
+        "Pops and decodes the next unblocked buffered header section into `scratch`, returning `(stream_id, required_insert_count)`." => pub fn pop_unblocked(&mut self, scratch: &mut QpackScratch) -> Option<Result<(u64, u64), H3Error>> {
+            let idx = self.blocked.iter().position(|b| b.required_insert_count <= self.dynamic.insert_count())?;
+            let e = self.blocked.remove(idx);
+            Some(self.decode_field_section(&e.block, scratch, e.max_field_section_size).map(|ric| (e.stream_id, ric)))
+        };
     }
 
     /// Processes all complete QPACK encoder stream instructions in `buf`, returning bytes consumed.
@@ -1081,17 +965,16 @@ impl QpackDecoder {
             match inst {
                 QpackEncoderInstruction::SetDynamicTableCapacity(cap) => self.dynamic.set_capacity(usize::try_from(cap).map_err(|_| H3Error::QpackTableCapacityExceeded)?)?,
                 QpackEncoderInstruction::InsertWithNameRef { is_static: true, name_index, value } => {
-                    let name = static_entry(name_index).ok_or(H3Error::QpackEncoderStreamError)?.0;
-                    let _ = self.dynamic.insert(name, &value)?;
+                    self.dynamic.insert(static_entry(name_index).ok_or(H3Error::QpackEncoderStreamError)?.0, &value)?;
                 }
                 QpackEncoderInstruction::InsertWithNameRef { is_static: false, name_index, value } => {
-                    let _ = self.dynamic.insert_from_self(name_index, Some(&value))?;
+                    self.dynamic.insert_from_self(name_index, Some(&value))?;
                 }
                 QpackEncoderInstruction::InsertWithLiteralName { name, value } => {
-                    let _ = self.dynamic.insert(&name, &value)?;
+                    self.dynamic.insert(&name, &value)?;
                 }
                 QpackEncoderInstruction::Duplicate(rel_idx) => {
-                    let _ = self.dynamic.insert_from_self(rel_idx, None)?;
+                    self.dynamic.insert_from_self(rel_idx, None)?;
                 }
             }
             pos += consumed;
@@ -1113,18 +996,14 @@ impl QpackDecoder {
     #[inline]
     pub fn decode_field_section_or_block(&mut self, stream_id: u64, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<QpackDecodeStatus, H3Error> {
         bail_if!(block.len() < 2, H3Error::QpackDecompressionFailed);
-        if block[0] == 0 && block[1] == 0 {
-            return self.decode_field_section(block, scratch, max_field_section_size).map(QpackDecodeStatus::Decoded);
-        }
-        let (encoded_ric, _) = decode_prefixed_int(block, 8).map_err(|_| H3Error::QpackDecompressionFailed)?;
-        let ric = decode_required_insert_count(encoded_ric, self.dynamic.max_capacity(), self.dynamic.insert_count())?;
-        if ric > self.dynamic.insert_count() {
-            let already_blocked = self.blocked.iter().any(|b| b.stream_id == stream_id);
-            if !already_blocked && (self.blocked_stream_count() as u64) >= self.max_blocked_streams {
-                return Err(H3Error::QpackBlockedStreamLimit);
+        if block[0] != 0 || block[1] != 0 {
+            let (encoded_ric, _) = decode_prefixed_int(block, 8).map_err(|_| H3Error::QpackDecompressionFailed)?;
+            let ric = decode_required_insert_count(encoded_ric, self.dynamic.max_capacity(), self.dynamic.insert_count())?;
+            if ric > self.dynamic.insert_count() {
+                bail_if!(!self.blocked.iter().any(|b| b.stream_id == stream_id) && (self.blocked_stream_count() as u64) >= self.max_blocked_streams, H3Error::QpackBlockedStreamLimit);
+                self.blocked.push(BlockedSection { stream_id, required_insert_count: ric, block: block.to_vec(), max_field_section_size });
+                return Ok(QpackDecodeStatus::Blocked { required_insert_count: ric });
             }
-            self.blocked.push(BlockedSection { stream_id, required_insert_count: ric, block: block.to_vec(), max_field_section_size });
-            return Ok(QpackDecodeStatus::Blocked { required_insert_count: ric });
         }
         self.decode_field_section(block, scratch, max_field_section_size).map(QpackDecodeStatus::Decoded)
     }
@@ -1170,8 +1049,8 @@ impl QpackDecoder {
                     bail_if!(idx >= QPACK_STATIC_TABLE.len() as u64, H3Error::QpackDecompressionFailed);
                     pos += Self::decode_static_named_literal(idx as usize, never_indexed, &block[pos..], scratch, &mut section_size, max_field_section_size)?;
                 } else {
-                    let name = self.dynamic.get_relative_checked(base, idx, ric).ok_or(H3Error::QpackDecompressionFailed)?.0;
-                    pos += Self::decode_named_literal(name, false, never_indexed, &block[pos..], scratch, &mut section_size, max_field_section_size)?;
+                    let (pair, nl, _) = self.dynamic.get_relative_packed(base, idx, ric).ok_or(H3Error::QpackDecompressionFailed)?;
+                    pos += Self::decode_named_literal(&pair[..nl], never_indexed, &block[pos..], scratch, &mut section_size, max_field_section_size)?;
                 }
             } else if (b & 0x20) != 0 {
                 let never_indexed = (b & 0x10) != 0;
@@ -1193,8 +1072,8 @@ impl QpackDecoder {
                 let never_indexed = (b & 0x08) != 0;
                 let (post_idx, n1) = decode_prefixed_int(&block[pos..], 3).map_err(Self::map_int_err)?;
                 pos += n1;
-                let name = self.dynamic.get_post_base(base, post_idx, ric).ok_or(H3Error::QpackDecompressionFailed)?.0;
-                pos += Self::decode_named_literal(name, false, never_indexed, &block[pos..], scratch, &mut section_size, max_field_section_size)?;
+                let (pair, nl, _) = self.dynamic.get_post_base_packed(base, post_idx, ric).ok_or(H3Error::QpackDecompressionFailed)?;
+                pos += Self::decode_named_literal(&pair[..nl], never_indexed, &block[pos..], scratch, &mut section_size, max_field_section_size)?;
             }
         }
         Ok(ric)
@@ -1213,13 +1092,13 @@ impl QpackDecoder {
     }
 
     #[inline(always)]
-    fn decode_named_literal(name: &[u8], is_static: bool, never_indexed: bool, rest: &[u8], scratch: &mut QpackScratch, section_size: &mut usize, max_size: usize) -> Result<usize, H3Error> {
+    fn decode_named_literal(name: &[u8], never_indexed: bool, rest: &[u8], scratch: &mut QpackScratch, section_size: &mut usize, max_size: usize) -> Result<usize, H3Error> {
         let base_cost = section_size.saturating_add(name.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
         let val_budget = max_size.checked_sub(base_cost).ok_or(H3Error::FieldSectionTooLarge)?;
         let name_span = scratch.append_bytes(name);
         let (value_span, n) = scratch.decode_string_into(rest, 7, 0x80, val_budget)?;
         *section_size = base_cost + (value_span.len as usize);
-        scratch.push_span_header(SpanHeader { name: name_span, value: value_span }, is_static, false, never_indexed);
+        scratch.push_span_header(SpanHeader { name: name_span, value: value_span }, false, false, never_indexed);
         Ok(n)
     }
 
@@ -1256,17 +1135,9 @@ impl QpackEncoder {
         "Returns a reference to the encoder's [`QpackDynamicTable`]." => pub const fn dynamic_table(&self) -> &QpackDynamicTable { &self.dynamic };
         "Returns the peer's Known Received Count (RFC 9204 §2.1.4)." => pub const fn known_received_count(&self) -> u64 { self.known_received_count };
     }
-
-    /// Returns the total number of unacknowledged field sections currently tracked across all streams.
-    #[inline]
-    pub fn unacked_section_count(&self) -> usize {
-        self.stream_refs.values().map(VecDeque::len).sum()
-    }
-
-    /// Returns `true` if any unacknowledged field sections are currently tracked.
-    #[inline]
-    pub fn has_tracked_sections(&self) -> bool {
-        !self.stream_refs.is_empty()
+    pub_getters! {
+        "Returns the total number of unacknowledged field sections currently tracked across all streams." => pub fn unacked_section_count(&self) -> usize { self.stream_refs.values().map(VecDeque::len).sum() };
+        "Returns `true` if any unacknowledged field sections are currently tracked." => pub fn has_tracked_sections(&self) -> bool { !self.stream_refs.is_empty() };
     }
 
     /// Applies a single RFC 9204 §4.4 [`QpackDecoderInstruction`] from the peer's decoder stream,
@@ -1274,41 +1145,26 @@ impl QpackEncoder {
     pub fn apply_decoder_instruction(&mut self, inst: QpackDecoderInstruction) -> Result<(), H3Error> {
         match inst {
             QpackDecoderInstruction::SectionAck(stream_id) => {
-                let Some(queue) = self.stream_refs.get_mut(&stream_id) else {
-                    return Err(H3Error::QpackDecoderStreamError);
-                };
-                let Some(sec) = queue.pop_front() else {
-                    return Err(H3Error::QpackDecoderStreamError);
-                };
-                if queue.is_empty() {
+                let sec = self.stream_refs.get_mut(&stream_id).and_then(VecDeque::pop_front).ok_or(H3Error::QpackDecoderStreamError)?;
+                if self.stream_refs.get(&stream_id).is_some_and(VecDeque::is_empty) {
                     self.stream_refs.remove(&stream_id);
                 }
-                for abs in sec.refs {
-                    self.dynamic.release_ref(abs);
-                }
-                if sec.ric > self.known_received_count {
-                    self.known_received_count = sec.ric;
-                }
-                Ok(())
+                sec.refs.into_iter().for_each(|abs| self.dynamic.release_ref(abs));
+                self.known_received_count = self.known_received_count.max(sec.ric);
             }
             QpackDecoderInstruction::StreamCancellation(stream_id) => {
                 if let Some(queue) = self.stream_refs.remove(&stream_id) {
-                    for sec in queue {
-                        for abs in sec.refs {
-                            self.dynamic.release_ref(abs);
-                        }
-                    }
+                    queue.into_iter().flat_map(|s| s.refs).for_each(|abs| self.dynamic.release_ref(abs));
                 }
-                Ok(())
             }
             QpackDecoderInstruction::InsertCountIncrement(inc) => {
                 bail_if!(inc == 0, H3Error::QpackDecoderStreamError);
                 let next = self.known_received_count.checked_add(inc).ok_or(H3Error::QpackDecoderStreamError)?;
                 bail_if!(next > self.dynamic.insert_count(), H3Error::QpackDecoderStreamError);
                 self.known_received_count = next;
-                Ok(())
             }
         }
+        Ok(())
     }
 
     /// Decodes and applies all complete RFC 9204 §4.4 decoder stream instructions in `buf`, returning bytes consumed.
@@ -1328,28 +1184,11 @@ impl QpackEncoder {
         Ok(pos)
     }
 
-    /// Encodes `headers` into `field_section_out`, optionally appending dynamic-table insertions to `encoder_stream_out`.
-    #[inline]
-    pub fn encode_field_section(&mut self, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        self.encode_inner(None, headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), headers.len(), field_section_out, encoder_stream_out);
-    }
-
-    /// Encodes `headers` for `stream_id` with dynamic-table reference tracking so referenced entries are not evicted until acknowledged.
-    #[inline]
-    pub fn encode_field_section_for_stream(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        self.encode_inner(Some(stream_id), headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), headers.len(), field_section_out, encoder_stream_out);
-    }
-
-    /// Encodes `headers` with per-header [`IndexingMode`] controls (including `NeverIndexed` `N = 1`).
-    #[inline]
-    pub fn encode_field_section_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        self.encode_inner(None, headers.iter().copied(), headers.len(), field_section_out, encoder_stream_out);
-    }
-
-    /// Encodes `headers` for `stream_id` with both per-header [`IndexingMode`] and dynamic-table reference tracking.
-    #[inline]
-    pub fn encode_field_section_for_stream_with_modes(&mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) {
-        self.encode_inner(Some(stream_id), headers.iter().copied(), headers.len(), field_section_out, encoder_stream_out);
+    pub_getters! {
+        "Encodes `headers` into `field_section_out`, optionally appending dynamic-table insertions to `encoder_stream_out`." => pub fn encode_field_section(&mut self, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) { self.encode_inner(None, headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), headers.len(), field_section_out, encoder_stream_out); };
+        "Encodes `headers` for `stream_id` with dynamic-table reference tracking so referenced entries are not evicted until acknowledged." => pub fn encode_field_section_for_stream(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) { self.encode_inner(Some(stream_id), headers.iter().map(|&(n, v)| (n, v, IndexingMode::Indexed)), headers.len(), field_section_out, encoder_stream_out); };
+        "Encodes `headers` with per-header [`IndexingMode`] controls (including `NeverIndexed` `N = 1`)." => pub fn encode_field_section_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) { self.encode_inner(None, headers.iter().copied(), headers.len(), field_section_out, encoder_stream_out); };
+        "Encodes `headers` for `stream_id` with both per-header [`IndexingMode`] and dynamic-table reference tracking." => pub fn encode_field_section_for_stream_with_modes(&mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], field_section_out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) { self.encode_inner(Some(stream_id), headers.iter().copied(), headers.len(), field_section_out, encoder_stream_out); };
     }
 
     #[inline]
@@ -1393,31 +1232,32 @@ impl QpackEncoder {
         for (slot, (name, value, mode)) in plans.iter_mut().zip(headers.clone()) {
             let static_hit = static_lookup(name, value);
             if mode != IndexingMode::Indexed {
-                let nflag = if mode == IndexingMode::NeverIndexed { NEVER_BIT } else { 0 };
-                if let Some((s_idx, _)) = static_hit {
-                    *slot = (3 << TAG_SHIFT) | nflag | (s_idx as u64);
+                let nf = if mode == IndexingMode::NeverIndexed { NEVER_BIT } else { 0 };
+                *slot = if let Some((s, _)) = static_hit {
+                    (3 << TAG_SHIFT) | nf | (s as u64)
                 } else if let Some((abs, _)) = self.dynamic.find(name, value) {
-                    (ric, min_ref, *slot) = (ric.max(abs + 1), min_ref.min(abs), (4 << TAG_SHIFT) | nflag | abs);
+                    (ric, min_ref) = (ric.max(abs + 1), min_ref.min(abs));
+                    (4 << TAG_SHIFT) | nf | abs
                 } else {
-                    *slot = nflag;
-                }
+                    nf
+                };
                 continue;
             }
-            if let Some((s_idx, true)) = static_hit {
-                *slot = (1 << TAG_SHIFT) | (s_idx as u64);
+            if let Some((s, true)) = static_hit {
+                *slot = (1 << TAG_SHIFT) | (s as u64);
                 continue;
             }
             if let Some((abs, exact)) = self.dynamic.find(name, value) {
-                if exact {
-                    (ric, min_ref, *slot) = (ric.max(abs + 1), min_ref.min(abs), (2 << TAG_SHIFT) | abs);
-                    continue;
-                }
-                if !can_insert {
-                    if let Some((s_idx, _)) = static_hit {
-                        *slot = (3 << TAG_SHIFT) | (s_idx as u64);
+                if exact || !can_insert {
+                    *slot = if exact {
+                        (ric, min_ref) = (ric.max(abs + 1), min_ref.min(abs));
+                        (2 << TAG_SHIFT) | abs
+                    } else if let Some((s, _)) = static_hit {
+                        (3 << TAG_SHIFT) | (s as u64)
                     } else {
-                        (ric, min_ref, *slot) = (ric.max(abs + 1), min_ref.min(abs), (4 << TAG_SHIFT) | abs);
-                    }
+                        (ric, min_ref) = (ric.max(abs + 1), min_ref.min(abs));
+                        (4 << TAG_SHIFT) | abs
+                    };
                     continue;
                 }
             }
@@ -1425,10 +1265,9 @@ impl QpackEncoder {
             if can_insert && entry_size <= self.dynamic.capacity() && !self.dynamic.would_evict(entry_size, min_ref) {
                 if let Ok(abs) = self.dynamic.insert(name, value) {
                     if let Some(enc_out) = encoder_stream_out.as_deref_mut() {
-                        if let Some((s_idx, _)) = static_hit {
-                            encode_prefixed_int(s_idx as u64, 6, 0xc0, enc_out);
-                        } else {
-                            encode_string_prefixed(name, 5, 0x20, 0x40, self.use_huffman, enc_out);
+                        match static_hit {
+                            Some((s, _)) => encode_prefixed_int(s as u64, 6, 0xc0, enc_out),
+                            None => encode_string_prefixed(name, 5, 0x20, 0x40, self.use_huffman, enc_out),
                         }
                         encode_string_prefixed(value, 7, 0x80, 0x00, self.use_huffman, enc_out);
                     }
@@ -1436,40 +1275,36 @@ impl QpackEncoder {
                     continue;
                 }
             }
-            if let Some((s_idx, _)) = static_hit {
-                *slot = (3 << TAG_SHIFT) | (s_idx as u64);
+            if let Some((s, _)) = static_hit {
+                *slot = (3 << TAG_SHIFT) | (s as u64);
             }
         }
 
-        if let Some(sid) = stream_id {
-            if ric > 0 {
-                let mut refs = Vec::new();
-                for &plan in plans.iter() {
-                    let tag = plan >> TAG_SHIFT;
-                    if tag == 2 || tag == 4 {
-                        let abs = plan & VAL_MASK;
-                        self.dynamic.add_ref(abs);
-                        refs.push(abs);
-                    }
-                }
-                self.stream_refs.entry(sid).or_default().push_back(SectionRef { ric, refs });
-            }
+        if let Some(sid) = stream_id.filter(|_| ric > 0) {
+            let refs: Vec<u64> = plans
+                .iter()
+                .filter(|&&p| matches!(p >> TAG_SHIFT, 2 | 4))
+                .map(|&p| {
+                    let abs = p & VAL_MASK;
+                    self.dynamic.add_ref(abs);
+                    abs
+                })
+                .collect();
+            self.stream_refs.entry(sid).or_default().push_back(SectionRef { ric, refs });
         }
 
-        let base = ric;
         field_section_out.reserve(hdr_len * 2 + 4);
         encode_prefixed_int(encode_required_insert_count(ric, self.dynamic.max_capacity()), 8, 0x00, field_section_out);
         encode_prefixed_int(0, 7, 0x00, field_section_out);
         for (&plan, (name, value, _)) in plans.iter().zip(headers) {
-            let val = plan & VAL_MASK;
-            let never = (plan & NEVER_BIT) != 0;
+            let (val, never) = (plan & VAL_MASK, (plan & NEVER_BIT) != 0);
             match plan >> TAG_SHIFT {
                 1 => encode_prefixed_int(val, 6, 0xc0, field_section_out),
-                2 => encode_prefixed_int(base - val - 1, 6, 0x80, field_section_out),
+                2 => encode_prefixed_int(ric - val - 1, 6, 0x80, field_section_out),
                 tag => {
                     match tag {
                         3 => encode_prefixed_int(val, 4, if never { 0x70 } else { 0x50 }, field_section_out),
-                        4 => encode_prefixed_int(base - val - 1, 4, if never { 0x60 } else { 0x40 }, field_section_out),
+                        4 => encode_prefixed_int(ric - val - 1, 4, if never { 0x60 } else { 0x40 }, field_section_out),
                         _ => encode_string_prefixed(name, 3, 0x08, if never { 0x30 } else { 0x20 }, self.use_huffman, field_section_out),
                     }
                     encode_string_prefixed(value, 7, 0x80, 0x00, self.use_huffman, field_section_out);

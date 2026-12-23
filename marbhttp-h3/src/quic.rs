@@ -85,8 +85,7 @@ impl Iterator for VersionListIter<'_> {
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.data.len() / 4;
-        (rem, Some(rem))
+        (self.data.len() / 4, Some(self.data.len() / 4))
     }
 }
 impl ExactSizeIterator for VersionListIter<'_> {}
@@ -269,10 +268,7 @@ pub fn parse_connection_close(buf: &[u8]) -> Result<(ConnectionCloseFrame<'_>, u
     let reason_len = usize::try_from(reason_len_u64).map_err(|_| H3Error::InvalidConnectionClose)?;
     bail_if!(buf.len() < pos.saturating_add(reason_len), H3Error::Incomplete);
     let reason = &buf[pos..pos + reason_len];
-    let frame = match frame_type {
-        Some(frame_type) => ConnectionCloseFrame::Transport { error_code, frame_type, reason },
-        None => ConnectionCloseFrame::Application { error_code, reason },
-    };
+    let frame = frame_type.map_or(ConnectionCloseFrame::Application { error_code, reason }, |frame_type| ConnectionCloseFrame::Transport { error_code, frame_type, reason });
     Ok((frame, pos + reason_len))
 }
 
@@ -361,20 +357,44 @@ impl QuicLifecycle {
         "Internal closed check." => const fn ensure_open(&self) -> Result<(), H3Error> { if self.closed { Err(H3Error::ConnectionClosed) } else { Ok(()) } };
     }
     pub_getters! {
+        "Checks whether an HTTP method is allowed at the current encryption level." => pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> {
+            let ok = self.level != EncryptionLevel::ZeroRtt || match self.zero_rtt_policy { ZeroRttPolicy::AllowAll => true, ZeroRttPolicy::Disabled => false, ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method) };
+            if ok { Ok(()) } else { Err(H3Error::ZeroRttReplayRejected) }
+        };
+    }
+    pub_getters! {
         "Records `len` bytes received from an unvalidated peer to credit the 3x anti-amplification budget." => pub fn record_received_bytes(&mut self, len: usize) { if !self.address_validated { self.bytes_received_before_validation = self.bytes_received_before_validation.saturating_add(len as u64); } };
         "Marks the peer address as validated." => pub fn validate_address(&mut self) { self.address_validated = true; };
         "Records a `PATH_CHALLENGE` sent during RFC 9000 §9 connection migration." => pub fn on_path_challenge(&mut self) { self.path_challenges_pending = self.path_challenges_pending.saturating_add(1); };
         "Marks the connection closed after receiving a `CONNECTION_CLOSE` frame." => pub fn on_connection_close(&mut self, _frame: &ConnectionCloseFrame<'_>) { self.closed = true; };
         "Marks the connection closed after detecting a verified Stateless Reset." => pub fn on_stateless_reset(&mut self) { self.closed = true; };
-    }
-
-    /// Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes).
-    ///
-    /// Unverified address tokens never bypass the RFC 9000 §8.1 3x anti-amplification limit;
-    /// call [`Self::validate_address`] or [`Self::on_client_initial_with_verified_token`] only
-    /// after cryptographically verifying the token.
-    pub fn on_client_initial(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
-        self.on_client_initial_with_verified_token(datagram_len, header, false)
+        "Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes). Unverified tokens never bypass anti-amplification." => pub fn on_client_initial(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> { self.on_client_initial_with_verified_token(datagram_len, header, false) };
+        "Transitions to [`EncryptionLevel::ZeroRtt`] when a `0-RTT` early-data packet is accepted." => pub fn on_zero_rtt_packet(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
+            self.ensure_open()?;
+            bail_if!(!matches!(header, QuicPacketHeader::ZeroRtt { .. }) || !matches!(self.level, EncryptionLevel::Initial | EncryptionLevel::ZeroRtt), H3Error::InvalidEncryptionState);
+            bail_if!(self.zero_rtt_policy == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected);
+            self.level = EncryptionLevel::ZeroRtt;
+            Ok(())
+        };
+        "Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b\"h3\"`)." => pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
+            self.ensure_open()?;
+            bail_if!(alpn != ALPN_H3, H3Error::InvalidAlpn);
+            bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
+            (self.alpn_h3_negotiated, self.address_validated, self.level) = (true, true, EncryptionLevel::Handshake);
+            Ok(())
+        };
+        "Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`] to [`EncryptionLevel::OneRtt`]." => pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {
+            self.ensure_open()?;
+            bail_if!(!self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
+            (self.handshake_confirmed, self.address_validated, self.level) = (true, true, EncryptionLevel::OneRtt);
+            Ok(())
+        };
+        "Completes a pending `PATH_RESPONSE` and increments the connection migration counter." => pub fn on_path_response_migrated(&mut self) -> Result<(), H3Error> {
+            self.ensure_open()?;
+            bail_if!(self.path_challenges_pending == 0, H3Error::InvalidEncryptionState);
+            (self.path_challenges_pending, self.migrations_completed) = (self.path_challenges_pending - 1, self.migrations_completed.saturating_add(1));
+            Ok(())
+        };
     }
 
     /// Processes an incoming client `Initial` packet datagram with an explicit token verification result.
@@ -404,48 +424,6 @@ impl QuicLifecycle {
         Ok(())
     }
 
-    /// Transitions to [`EncryptionLevel::ZeroRtt`] when a `0-RTT` early-data packet is accepted.
-    pub fn on_zero_rtt_packet(&mut self, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(!matches!(header, QuicPacketHeader::ZeroRtt { .. }) || !matches!(self.level, EncryptionLevel::Initial | EncryptionLevel::ZeroRtt), H3Error::InvalidEncryptionState);
-        bail_if!(self.zero_rtt_policy == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected);
-        self.level = EncryptionLevel::ZeroRtt;
-        Ok(())
-    }
-
-    /// Checks whether an HTTP method is allowed at the current encryption level.
-    #[inline]
-    pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> {
-        let ok = self.level != EncryptionLevel::ZeroRtt
-            || match self.zero_rtt_policy {
-                ZeroRttPolicy::AllowAll => true,
-                ZeroRttPolicy::Disabled => false,
-                ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method),
-            };
-        if ok {
-            Ok(())
-        } else {
-            Err(H3Error::ZeroRttReplayRejected)
-        }
-    }
-
-    /// Advances the lifecycle into [`EncryptionLevel::Handshake`] upon TLS 1.3 ALPN negotiation (`b"h3"`).
-    pub fn on_handshake_alpn(&mut self, alpn: &[u8]) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(alpn != ALPN_H3, H3Error::InvalidAlpn);
-        bail_if!(self.level == EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-        (self.alpn_h3_negotiated, self.address_validated, self.level) = (true, true, EncryptionLevel::Handshake);
-        Ok(())
-    }
-
-    /// Confirms the TLS 1.3 handshake and transitions from [`EncryptionLevel::Handshake`] to [`EncryptionLevel::OneRtt`].
-    pub fn confirm_handshake(&mut self) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(!self.alpn_h3_negotiated || self.level != EncryptionLevel::Handshake, H3Error::InvalidEncryptionState);
-        (self.handshake_confirmed, self.address_validated, self.level) = (true, true, EncryptionLevel::OneRtt);
-        Ok(())
-    }
-
     /// Processes a `1-RTT` Short Header packet, returning `Ok(true)` if the key phase bit flipped.
     pub fn on_short_header(&mut self, header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> {
         self.ensure_open()?;
@@ -456,13 +434,5 @@ impl QuicLifecycle {
             (self.key_phase, self.key_updates) = (key_phase, self.key_updates.saturating_add(1));
         }
         Ok(flipped)
-    }
-
-    /// Completes a pending `PATH_RESPONSE` and increments the connection migration counter.
-    pub fn on_path_response_migrated(&mut self) -> Result<(), H3Error> {
-        self.ensure_open()?;
-        bail_if!(self.path_challenges_pending == 0, H3Error::InvalidEncryptionState);
-        (self.path_challenges_pending, self.migrations_completed) = (self.path_challenges_pending - 1, self.migrations_completed.saturating_add(1));
-        Ok(())
     }
 }
