@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::error::H3Error;
-use crate::varint::{decode_varint, encode_varint, encode_varint_vec};
+use crate::varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT};
 
 macro_rules! define_varint_enum {
     ($(#[$meta:meta])* pub enum $ty:ident { $($var:ident = $code:literal, $doc:literal;)* } $(reject $rej:pat => $err:expr;)?) => {
@@ -33,6 +33,8 @@ define_varint_enum! {
         CancelPush = 0x03, "`0x03`: Cancels a server push (`push_id`)."; Settings = 0x04, "`0x04`: Connection-level configuration parameters.";
         PushPromise = 0x05, "`0x05`: Initiates a server push (`push_id` + field section)."; GoAway = 0x07, "`0x07`: Graceful connection shutdown.";
         MaxPushId = 0x0d, "`0x0d`: Upper bound on server push IDs.";
+        PriorityUpdateRequest = 0x0f0700, "`0x0f0700`: RFC 9218 `PRIORITY_UPDATE` for a request stream.";
+        PriorityUpdatePush = 0x0f0701, "`0x0f0701`: RFC 9218 `PRIORITY_UPDATE` for a push stream.";
     }
     reject 0x02 | 0x06 | 0x08 | 0x09 => H3Error::FrameUnexpected;
 }
@@ -61,8 +63,23 @@ impl H3FrameHeader {
     #[inline(always)]
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> {
         let &first = buf.first().ok_or(H3Error::Incomplete)?;
-        let (raw_type, n1) = if first < 64 { (first as u64, 1) } else { decode_varint(buf)? };
-        let frame_type = H3FrameType::from_u64(raw_type)?;
+        let (frame_type, n1) = if first < 64 {
+            let ft = match first {
+                0x00 => H3FrameType::Data,
+                0x01 => H3FrameType::Headers,
+                0x02 | 0x06 | 0x08 | 0x09 => return Err(H3Error::FrameUnexpected),
+                0x03 => H3FrameType::CancelPush,
+                0x04 => H3FrameType::Settings,
+                0x05 => H3FrameType::PushPromise,
+                0x07 => H3FrameType::GoAway,
+                0x0d => H3FrameType::MaxPushId,
+                other => H3FrameType::Unknown(other as u64),
+            };
+            (ft, 1)
+        } else {
+            let (raw_type, n) = decode_varint(buf)?;
+            (H3FrameType::from_u64(raw_type)?, n)
+        };
         let (length, n2) = decode_varint(&buf[n1..])?;
         Ok((Self { frame_type, length }, n1 + n2))
     }
@@ -84,6 +101,7 @@ define_varint_enum! {
         QpackMaxTableCapacity = 0x01, "`0x01`: `SETTINGS_QPACK_MAX_TABLE_CAPACITY`.";
         MaxFieldSectionSize = 0x06, "`0x06`: `SETTINGS_MAX_FIELD_SECTION_SIZE`."; QpackBlockedStreams = 0x07, "`0x07`: `SETTINGS_QPACK_BLOCKED_STREAMS`.";
         EnableConnectProtocol = 0x08, "`0x08`: `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220).";
+        H3Datagram = 0x33, "`0x33`: `SETTINGS_H3_DATAGRAM` (RFC 9297).";
     }
     reject 0x02..=0x05 => H3Error::SettingsError;
 }
@@ -111,7 +129,7 @@ impl<'a> H3SettingsIter<'a> {
         let (raw_id, n1) = decode_varint(self.buf).map_err(|_| H3Error::FrameError)?;
         let id = H3SettingId::from_u64(raw_id)?;
         let (value, n2) = decode_varint(&self.buf[n1..]).map_err(|_| H3Error::FrameError)?;
-        bail_if!(id == H3SettingId::EnableConnectProtocol && value > 1, H3Error::SettingsError);
+        bail_if!(matches!(id, H3SettingId::EnableConnectProtocol | H3SettingId::H3Datagram) && value > 1, H3Error::SettingsError);
         self.buf = &self.buf[n1 + n2..];
         Ok(H3Setting { id, value })
     }
@@ -146,6 +164,8 @@ doc_enum! {
         "`PUSH_PROMISE` (`0x05`) frame." => PushPromise { "Promised push ID." => push_id: u64, "Encoded QPACK field section bytes." => encoded_field_section: &'a [u8] };
         "`GOAWAY` (`0x07`) frame." => GoAway { "Highest stream ID (from server) or push ID (from client)." => id: u64 };
         "`MAX_PUSH_ID` (`0x0d`) frame." => MaxPushId { "Maximum allowed push ID." => push_id: u64 };
+        "RFC 9218 `PRIORITY_UPDATE` (`0x0f0700`) frame for a request stream." => PriorityUpdateRequest { "Prioritized request stream ID." => element_id: u64, "Structured Fields Priority value." => priority_field_value: &'a [u8] };
+        "RFC 9218 `PRIORITY_UPDATE` (`0x0f0701`) frame for a push stream." => PriorityUpdatePush { "Prioritized push ID." => element_id: u64, "Structured Fields Priority value." => priority_field_value: &'a [u8] };
         "Unknown / GREASE extension frame to be ignored per RFC 9114 §7.2.8." => Unknown { "Raw frame type identifier." => frame_type: u64, "Raw payload bytes." => payload: &'a [u8] };
     }
 }
@@ -169,6 +189,17 @@ fn encode_varint_frame(frame_type: H3FrameType, val: u64, out: &mut Vec<u8>) -> 
     encode_raw_frame(frame_type, &tmp[..n], out)
 }
 
+#[inline]
+fn encode_varint_prefixed_frame(frame_type: H3FrameType, id: u64, tail: &[u8], out: &mut Vec<u8>) -> Result<(), H3Error> {
+    let mut tmp = [0u8; 8];
+    let n = encode_varint(id, &mut tmp)?;
+    let length = (n as u64).checked_add(tail.len() as u64).ok_or(H3Error::FrameTooLarge)?;
+    H3FrameHeader { frame_type, length }.encode(out)?;
+    out.extend_from_slice(&tmp[..n]);
+    out.extend_from_slice(tail);
+    Ok(())
+}
+
 /// Parses a single HTTP/3 frame from `buf`, enforcing `max_payload_len` and rejecting reserved H2 frame types.
 #[inline(always)]
 pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
@@ -189,6 +220,15 @@ pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>
         }
         H3FrameType::GoAway => H3Frame::GoAway { id: decode_single_varint(payload)? },
         H3FrameType::MaxPushId => H3Frame::MaxPushId { push_id: decode_single_varint(payload)? },
+        H3FrameType::PriorityUpdateRequest | H3FrameType::PriorityUpdatePush => {
+            let (element_id, n) = decode_varint(payload).map_err(|_| H3Error::FrameError)?;
+            let priority_field_value = &payload[n..];
+            if hdr.frame_type == H3FrameType::PriorityUpdateRequest {
+                H3Frame::PriorityUpdateRequest { element_id, priority_field_value }
+            } else {
+                H3Frame::PriorityUpdatePush { element_id, priority_field_value }
+            }
+        }
         H3FrameType::Unknown(frame_type) => H3Frame::Unknown { frame_type, payload },
     };
     Ok((frame, total))
@@ -204,14 +244,9 @@ pub fn encode_h3_frame(frame: &H3Frame<'_>, out: &mut Vec<u8>) -> Result<usize, 
         H3Frame::CancelPush { push_id } => encode_varint_frame(H3FrameType::CancelPush, push_id, out)?,
         H3Frame::GoAway { id } => encode_varint_frame(H3FrameType::GoAway, id, out)?,
         H3Frame::MaxPushId { push_id } => encode_varint_frame(H3FrameType::MaxPushId, push_id, out)?,
-        H3Frame::PushPromise { push_id, encoded_field_section } => {
-            let mut tmp = [0u8; 8];
-            let n = encode_varint(push_id, &mut tmp)?;
-            let length = (n as u64).checked_add(encoded_field_section.len() as u64).ok_or(H3Error::FrameTooLarge)?;
-            H3FrameHeader { frame_type: H3FrameType::PushPromise, length }.encode(out)?;
-            out.extend_from_slice(&tmp[..n]);
-            out.extend_from_slice(encoded_field_section);
-        }
+        H3Frame::PushPromise { push_id, encoded_field_section } => encode_varint_prefixed_frame(H3FrameType::PushPromise, push_id, encoded_field_section, out)?,
+        H3Frame::PriorityUpdateRequest { element_id, priority_field_value } => encode_varint_prefixed_frame(H3FrameType::PriorityUpdateRequest, element_id, priority_field_value, out)?,
+        H3Frame::PriorityUpdatePush { element_id, priority_field_value } => encode_varint_prefixed_frame(H3FrameType::PriorityUpdatePush, element_id, priority_field_value, out)?,
         H3Frame::Unknown { frame_type, payload } => {
             bail_if!(H3FrameType::is_reserved_h2(frame_type), H3Error::FrameUnexpected);
             encode_raw_frame(H3FrameType::Unknown(frame_type), payload, out)?;
@@ -244,4 +279,24 @@ impl UniStreamType {
     pub fn encode(self, out: &mut Vec<u8>) -> Result<usize, H3Error> {
         encode_varint_vec(self.as_u64(), out)
     }
+}
+
+/// Decodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + payload),
+/// returning `(client_bidi_stream_id, payload)`.
+#[inline]
+pub fn decode_h3_datagram(buf: &[u8]) -> Result<(u64, &[u8]), H3Error> {
+    let (quarter_id, n) = decode_varint(buf).map_err(|_| H3Error::FrameError)?;
+    let stream_id = quarter_id.checked_mul(4).filter(|&s| s <= MAX_VARINT).ok_or(H3Error::IdError)?;
+    Ok((stream_id, &buf[n..]))
+}
+
+/// Encodes an RFC 9297 §2.1 HTTP/3 Datagram (`Quarter Stream ID` VarInt + `payload`) for a
+/// client-initiated bidirectional `stream_id` (`stream_id % 4 == 0`), returning bytes written.
+#[inline]
+pub fn encode_h3_datagram(stream_id: u64, payload: &[u8], out: &mut Vec<u8>) -> Result<usize, H3Error> {
+    bail_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, H3Error::IdError);
+    let start = out.len();
+    encode_varint_vec(stream_id >> 2, out)?;
+    out.extend_from_slice(payload);
+    Ok(out.len() - start)
 }
