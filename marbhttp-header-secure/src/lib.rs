@@ -1,30 +1,18 @@
 //! Standalone, zero-dependency, `no_std`-capable HTTP/1.x head security validator.
 //!
-//! # Request validation, `SecureConfig`, and `ConnectionSignals`
 //! ```
-//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_request_headers_strict};
+//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_request_headers_strict, validate_response_headers};
+//! let sp = |off, len| Span { off, len };
 //! let raw = b"GET /ws HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive, upgrade\r\nUpgrade: websocket\r\n\r\n";
-//! let hs = [
-//!     Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 6 } },
-//!     Header { name: Span { off: 32, len: 10 }, value: Span { off: 44, len: 19 } },
-//!     Header { name: Span { off: 65, len: 7 }, value: Span { off: 74, len: 9 } },
-//! ];
+//! let hs = [Header { name: sp(18, 4), value: sp(24, 6) }, Header { name: sp(32, 10), value: sp(44, 19) }, Header { name: sp(65, 7), value: sp(74, 9) }];
 //! let cfg = SecureConfig::new().with_max_headers(32).with_max_content_length(1 << 20);
-//! let m = validate_request_headers_strict(raw, &hs, &cfg, Some(Span { off: 4, len: 3 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
+//! let m = validate_request_headers_strict(raw, &hs, &cfg, Some(sp(4, 3)), 1, Some(sp(0, 3))).unwrap();
 //! assert!(m.should_keep_alive_request(1) && m.is_protocol_upgrade());
-//! ```
-//!
-//! # Response validation and RFC 9110 framing
-//! ```
-//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_response_headers};
-//! let cfg = SecureConfig::new();
 //! let r = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone";
-//! let rh = [Header { name: Span { off: 17, len: 14 }, value: Span { off: 33, len: 1 } }];
-//! let rm = validate_response_headers(r, &rh, &cfg, 1, Some(200)).unwrap();
+//! let rm = validate_response_headers(r, &[Header { name: sp(17, 14), value: sp(33, 1) }], &cfg, 1, Some(200)).unwrap();
 //! assert_eq!((rm.content_length, rm.should_keep_alive_response(1, Some(200))), (Some(4), true));
 //! let r304 = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n";
-//! let rh304 = [Header { name: Span { off: 27, len: 14 }, value: Span { off: 43, len: 2 } }];
-//! let m304 = validate_response_headers(r304, &rh304, &cfg, 1, Some(304)).unwrap();
+//! let m304 = validate_response_headers(r304, &[Header { name: sp(27, 14), value: sp(43, 2) }], &cfg, 1, Some(304)).unwrap();
 //! assert_eq!((m304.content_length, m304.should_keep_alive_response(1, Some(304))), (Some(42), true));
 //! ```
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -215,22 +203,11 @@ pub mod _swar {
     );
 }
 
-/// The RFC 9110 tchar table, used for header-name validation.
-pub const TE_TOKEN_CHARS: [bool; 256] =
-    m!(tbl bool, false, |b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
-const HOST_FAST: [u8; 256] = m!(tbl u8, 0, |b| match b { b'.' => 2, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => 1, _ => 0 });
-const LEN_MASK: [[u8; 16]; 17] = {
-    let (mut t, mut l) = ([[0u8; 16]; 17], 0);
-    while l <= 16 {
-        let mut i = 0;
-        while i < l {
-            (t[l][i], i) = (0xff, i + 1);
-        }
-        l += 1;
-    }
-    t
-};
 m!(items
+    /// The RFC 9110 tchar table, used for header-name validation.
+    pub const TE_TOKEN_CHARS: [bool; 256] = m!(tbl bool, false, |b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
+    const HOST_FAST: [u8; 256] = m!(tbl u8, 0, |b| match b { b'.' => 2, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => 1, _ => 0 });
+    const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0); while l <= 16 { let mut i = 0; while i < l { (t[l][i], i) = (0xff, i + 1); } l += 1; } t };
     fn is_unres(b: u8) -> bool { matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=') }
     #[inline(always)] fn bad_alnum(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-')) }
     #[inline(always)] fn bad_host(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i].wrapping_sub(b'-').saturating_sub(1))) }
@@ -239,23 +216,15 @@ m!(items
     #[inline(always)] fn bad_pchar(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(0x26).saturating_sub(25) | u8::from((c[i] | 2) == b'>')).min(c[i] ^ b'_')) }
     #[inline(always)] fn scan_ge16(v: &[u8], f: fn(&[u8; 16]) -> [u8; 16]) -> bool {
         let l = v.len();
-        if l <= 32 {
-            return !m!(nz if l == 16 { f(m!(c16 v, 0)) } else { m!(or16 f(m!(c16 v, 0)), f(m!(c16 v, l - 16))) });
-        }
+        if l <= 32 { return !m!(nz if l == 16 { f(m!(c16 v, 0)) } else { m!(or16 f(m!(c16 v, 0)), f(m!(c16 v, l - 16))) }); }
         let mut s = v;
         while s.len() >= 64 {
             let (a, b, c, d) = (f(m!(c16 s, 0)), f(m!(c16 s, 16)), f(m!(c16 s, 32)), f(m!(c16 s, 48)));
             if m!(nz m!(or16 m!(or16 a, b), m!(or16 c, d))) { return false; }
             s = &s[64..];
         }
-        if s.len() >= 32 {
-            if m!(nz m!(or16 f(m!(c16 s, 0)), f(m!(c16 s, 16)))) { return false; }
-            s = &s[32..];
-        }
-        if s.len() >= 16 {
-            if m!(nz f(m!(c16 s, 0))) { return false; }
-            s = &s[16..];
-        }
+        if s.len() >= 32 { if m!(nz m!(or16 f(m!(c16 s, 0)), f(m!(c16 s, 16)))) { return false; } s = &s[32..]; }
+        if s.len() >= 16 { if m!(nz f(m!(c16 s, 0))) { return false; } s = &s[16..]; }
         s.is_empty() || !m!(nz f(m!(c16 v, l - 16)))
     }
     #[inline(always)] fn classify_name_kind(n: &[u8]) -> NameKind {
@@ -328,20 +297,11 @@ m!(items
     fn parse_port(p: &[u8]) -> bool { p.len() <= 5 && parse_cl_le19(p).is_some_and(|n| n <= 65_535) }
     /// Parses a Content-Length value (digits only, checked arithmetic; leading zeros accepted).
     #[inline] pub fn parse_content_length(v: &[u8]) -> Option<u64> {
-        match v.len() {
-            0 => None,
-            1..=19 => parse_cl_le19(v),
-            _ => v.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then(|| n.checked_mul(10)?.checked_add(d as u64)).flatten() }),
-        }
+        match v.len() { 0 => None, 1..=19 => parse_cl_le19(v), _ => v.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then(|| n.checked_mul(10)?.checked_add(d as u64)).flatten() }) }
     }
     /// Trims SP/TAB from both ends of a span; returns `(offset, length)`.
     #[doc(hidden)] #[inline(always)] pub fn trim_span(buf: &[u8], off: usize, len: usize) -> (usize, usize) { let (t, s) = trim_slice(&buf[off..off + len], off); (s, t.len()) }
-    #[cold] #[inline(never)] fn trim_slice_slow(sl: &[u8], off: usize) -> (&[u8], usize) {
-        let ows = |b: &u8| !matches!(b, b' ' | b'\t');
-        let s = sl.iter().position(ows).unwrap_or(sl.len());
-        let e = sl[s..].iter().rposition(ows).map_or(s, |i| s + i + 1);
-        (&sl[s..e], off + s)
-    }
+    #[cold] #[inline(never)] fn trim_slice_slow(sl: &[u8], off: usize) -> (&[u8], usize) { let ows = |b: &u8| !matches!(b, b' ' | b'\t'); let s = sl.iter().position(ows).unwrap_or(sl.len()); let e = sl[s..].iter().rposition(ows).map_or(s, |i| s + i + 1); (&sl[s..e], off + s) }
     #[inline(always)] fn trim_slice(mut sl: &[u8], mut off: usize) -> (&[u8], usize) {
         if let Some((&b' ', r)) = sl.split_first() { (sl, off) = (r, off + 1); }
         if sl.is_empty() { return (sl, off); }
@@ -350,410 +310,191 @@ m!(items
         (sl, off)
     }
     fn hex2_ok(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| x[0].is_ascii_hexdigit() && x[1].is_ascii_hexdigit()) }
+    fn ipv4_embedded(s: &[u8]) -> bool { let mut n = 0; (7..=15).contains(&s.len()) && s.split(|&b| b == b'.').all(|p| { n += 1; (1..=3).contains(&p.len()) && parse_cl_le19(p).is_some_and(|v| v <= 255) }) && n == 4 }
+    fn ipv6_valid(s: &[u8]) -> bool {
+        if s.is_empty() || s.contains(&b'%') { return false; }
+        let (l, r) = s.windows(2).position(|w| w == b"::").map_or((s, None), |p| (&s[..p], Some(&s[p + 2..])));
+        if r.is_some_and(|x| x.windows(2).any(|w| w == b"::")) { return false; }
+        let mut g = 0usize;
+        for (i, h) in [Some(l), r].into_iter().enumerate() {
+            let Some(h) = h.filter(|x| !x.is_empty()) else { continue };
+            let (lh, mut it) = (i == 1 || r.is_none(), h.split(|&b| b == b':').peekable());
+            while let Some(seg) = it.next() {
+                let v4 = lh && it.peek().is_none() && seg.contains(&b'.');
+                g += if v4 && ipv4_embedded(seg) { 2 } else if !v4 && (1..=4).contains(&seg.len()) && seg.iter().all(u8::is_ascii_hexdigit) { 1 } else { return false };
+            }
+        }
+        if r.is_some() { g < 8 } else { g == 8 }
+    }
+    #[inline(always)] fn parse_v4_oct(s: &[u8], i: &mut usize) -> bool {
+        let l = s.len();
+        if *i >= l { return false; }
+        let d0 = s[*i].wrapping_sub(b'0');
+        if d0 > 9 { return false; }
+        *i += 1;
+        if d0 == 0 || *i >= l || s[*i] == b'.' { return true; }
+        let d1 = s[*i].wrapping_sub(b'0');
+        if d1 > 9 { return false; }
+        let v = d0 as u32 * 10 + d1 as u32;
+        *i += 1;
+        if *i >= l || s[*i] == b'.' { return true; }
+        let d2 = s[*i].wrapping_sub(b'0');
+        if d2 > 9 || v * 10 + d2 as u32 > 255 { return false; }
+        *i += 1;
+        true
+    }
+    fn fast_canonical_ipv4(s: &[u8]) -> bool { let (l, mut i) = (s.len(), 0); (7..=15).contains(&l) && (0..3).all(|_| parse_v4_oct(s, &mut i) && i < l && s[i] == b'.' && { i += 1; true }) && parse_v4_oct(s, &mut i) && i == l }
+    #[inline(always)] fn host_fast_ok(v: &[u8]) -> bool {
+        let s = v.strip_suffix(b".").unwrap_or(v);
+        let sl = s.len();
+        if sl == 0 || v.len() > 63 || s[0] == b'.' || s[sl - 1] == b'.' { return false; }
+        let ls = if sl < 8 {
+            let (mut pd, mut ls) = (false, 0);
+            for (i, &b) in s.iter().enumerate() { let k = HOST_FAST[b as usize]; if k == 0 || (k == 2 && pd) { return false; } (pd, ls) = (k == 2, if k == 2 { i + 1 } else { ls }); }
+            ls
+        } else if sl < 16 {
+            let (a, b): (&[u8; 8], &[u8; 8]) = (s[..8].try_into().unwrap(), s[sl - 8..].try_into().unwrap());
+            let mut p = [0u8; 16];
+            p[..8].copy_from_slice(a); p[8..].copy_from_slice(b);
+            let (da, db) = (_swar::word_has_mask(u64::from_le_bytes(*a), b'.'), _swar::word_has_mask(u64::from_le_bytes(*b), b'.'));
+            if m!(nz bad_host(&p)) || ((da & (da >> 8)) | (db & (db >> 8))) != 0 { return false; }
+            let (d, e) = if db != 0 { (db, sl) } else { (da, 8) };
+            if d != 0 { e - (d.leading_zeros() as usize >> 3) } else { 0 }
+        } else {
+            let (mut i, mut ph, mut ld, mut le) = (0usize, 0u16, 0u16, 0usize);
+            loop {
+                let c = m!(c16 s, i);
+                let dots = dot_mask_16(c);
+                if m!(nz bad_host(c)) || ((dots & (dots >> 1)) | (ph & (dots & 1))) != 0 { return false; }
+                if dots != 0 { (ld, le) = (dots, i + 16); }
+                if i + 16 == sl { break; }
+                (ph, i) = if i + 32 <= sl { (dots >> 15, i + 16) } else { (0, sl - 16) };
+            }
+            if ld != 0 { le - ld.leading_zeros() as usize } else { 0 }
+        };
+        !s[ls].is_ascii_digit()
+    }
+    #[inline(never)] fn host_fast_ok_outline(v: &[u8]) -> bool { host_fast_ok(v) }
+    #[inline(never)] fn host_valid_digit_end(v: &[u8]) -> bool {
+        if v[0] == b'[' { return host_valid_slow(v); }
+        let (l, mut i, mut port, mut mul, mut col) = (v.len(), v.len(), 0u32, 1u32, None);
+        let b = l.saturating_sub(6);
+        while i > b {
+            i -= 1;
+            let c = v[i];
+            if c == b':' { col = Some(i); break; }
+            let d = c.wrapping_sub(b'0');
+            if d > 9 { break; }
+            (port, mul) = (port + (d as u32) * mul, mul * 10);
+        }
+        let h = match col { Some(c) if c == 0 || port > 65_535 => return host_valid_slow(v), Some(c) => &v[..c], None => v };
+        let hd = h.strip_suffix(b".").filter(|_| h.len() > 1).unwrap_or(h);
+        (h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(hd)) || host_fast_ok_outline(h) || host_valid_slow(v)
+    }
+    /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986.
+    #[inline] pub fn host_valid(v: &[u8]) -> bool { let l = v.len(); l > 0 && l <= 255 && if v[l - 1].is_ascii_digit() { host_valid_digit_end(v) } else { host_fast_ok(v) || host_valid_slow(v) } }
+    #[cold] #[inline(never)] fn host_valid_slow(v: &[u8]) -> bool {
+        if v[0] == b'[' {
+            let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false };
+            return v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) && ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..])));
+        }
+        let (hp, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
+        if pp.is_some_and(|p| !parse_port(p)) || hp.is_empty() { return false; }
+        let hp = hp.strip_suffix(b".").filter(|_| hp.len() > 1).unwrap_or(hp);
+        let (mut vals, mut n, mut num, mut dec, mut lnum) = ([0u64; 4], 0usize, true, true, false);
+        for l in hp.split(|&b| b == b'.') {
+            if !(1..=63).contains(&l.len()) { return false; }
+            let mut i = 0;
+            while i < l.len() { let b = l[i]; i += if b == b'%' && hex2_ok(l, i) { 3 } else if is_unres(b) { 1 } else { return false }; }
+            let hex = l.len() >= 2 && l[0] == b'0' && (l[1] | 0x20) == b'x';
+            let (r, d, id) = if hex { (16u32, &l[2..], false) } else if l.len() > 1 && l[0] == b'0' { (8, l, false) } else { (10, l, true) };
+            let p = (!d.is_empty()).then(|| d.iter().try_fold(0u64, |a, &b| a.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64))).flatten();
+            lnum = p.is_some() || l.iter().all(u8::is_ascii_digit) || hex;
+            if let Some(x) = p { if n < 4 { vals[n] = x; } dec &= id; } else { (num, dec) = (false, false); }
+            n += 1;
+        }
+        let aton = num && n <= 4 && vals[..n - 1].iter().all(|&x| x <= 255) && vals[n - 1] < 256u64.pow((5 - n) as u32);
+        let ok4 = n == 4 && num && dec && vals.iter().all(|&x| x <= 255);
+        !(aton && !(n == 4 && dec)) && !(lnum && !ok4)
+    }
+    /// True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`.
+    #[inline] pub fn te_chunked(v: &[u8], allow_list: bool) -> bool {
+        if !allow_list { return eq_ignore_case(v, b"chunked"); }
+        let (mut last, mut cnt) = (b"".as_slice(), 0usize);
+        let ok = v.split(|&b| b == b',').all(|p| { let t = trim_slice_slow(p, 0).0; cnt += usize::from(eq_ignore_case(t, b"chunked")); last = t; !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) });
+        !v.is_empty() && ok && cnt <= 1 && eq_ignore_case(last, b"chunked")
+    }
+    /// Compares `name` against `target` after replacing `_` with `-` and ASCII lower-casing.
+    #[doc(hidden)] pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool { n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| (if a == b'_' { b'-' } else { a.to_ascii_lowercase() }) == b.to_ascii_lowercase()) }
+    /// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
+    #[doc(hidden)] pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool { let mut ti = 0; n.iter().all(|&b| b == b'_' || (ti < t.len() && b.eq_ignore_ascii_case(&t[ti]) && { ti += 1; true })) && ti == t.len() }
+    #[inline(always)] fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize {
+        let b = pq[i];
+        if b == b'%' && hex2_ok(pq, i) { 3 } else if is_unres(b) || matches!(b, b':' | b'@' | b'/' | b'?') || (br && b"\"<>\\^`{|}[]".contains(&b)) { 1 } else { 0 }
+    }
+    #[cold] #[inline(never)] fn pchar_scalar(pq: &[u8], br: bool) -> bool { let mut i = 0; while i < pq.len() { let s = pchar_step(pq, i, br); if s == 0 { return false; } i += s; } true }
+    #[cold] #[inline(never)] fn pchar_hybrid(pq: &[u8], br: bool) -> bool {
+        let (mut i, len) = (0usize, pq.len());
+        while len - i >= 16 {
+            let bits = u128::from_le_bytes(bad_pchar(m!(c16 pq, i)));
+            if bits == 0 { i += 16; continue; }
+            i += (bits.trailing_zeros() >> 3) as usize;
+            let s = pchar_step(pq, i, br);
+            if s == 0 { return false; }
+            i += s;
+        }
+        i >= len || pchar_scalar(&pq[i..], br)
+    }
+    #[inline(always)] fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool { let pq = &buf[off..off + len]; if len < 16 { (buf.len() - off >= 16 && !m!(mnz bad_pchar(m!(c16 buf, off)), len)) || pchar_scalar(pq, br) } else { scan_ge16(pq, bad_pchar) || pchar_hybrid(pq, br) } }
+    fn strip_def_port<'a>(h: &'a [u8], sch: &[u8]) -> &'a [u8] {
+        let h = h.strip_suffix(b":").filter(|_| h.len() > 1).unwrap_or(h);
+        let p: &[u8] = if eq_ignore_case(sch, b"http") { b":80" } else if eq_ignore_case(sch, b"https") { b":443" } else { return h };
+        h.strip_suffix(p).filter(|r| !r.is_empty()).unwrap_or(h)
+    }
+    #[inline(always)] fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, max_t: usize, br: bool) -> Result<(), SecureError> {
+        let ps = span_bytes(buf, p)?;
+        m!(ok !ps.is_empty(), SecureError::MalformedRequestTarget);
+        m!(ok ps.len() <= max_t, SecureError::TargetTooLarge);
+        if ps[0] != b'/' { return validate_target_non_origin(buf, m, ps, hs, br); }
+        m!(ok !m!(eq7 m, b"conn", b"nect") && (ps.len() == 1 || (ps[1] != b'/' && pchar_in_buf(buf, p.off as usize, ps.len(), br))), SecureError::MalformedRequestTarget);
+        Ok(())
+    }
+    #[cold] fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
+        let bad = SecureError::MalformedRequestTarget;
+        if ps == b"*" { m!(ok eq_ignore_case(m, b"OPTIONS"), bad); return Ok(()); }
+        if let Some(ss) = ps.windows(3).position(|w| w == b"://") {
+            let sch = &ps[..ss];
+            m!(ok sch.first().is_some_and(u8::is_ascii_alphabetic) && sch.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'-' | b'.')) && !eq_ignore_case(m, b"CONNECT"), bad);
+            let ae = ps[ss + 3..].iter().position(|&b| b == b'/' || b == b'?').map_or(ps.len(), |d| ss + 3 + d);
+            let auth = &ps[ss + 3..ae];
+            m!(ok !auth.is_empty() && host_valid(auth), bad);
+            if let Some(h) = hs { m!(ok eq_ignore_case(strip_def_port(auth, sch), strip_def_port(span_bytes(buf, h)?, sch)), SecureError::HostAuthorityMismatch); }
+            m!(ok pchar_in_buf(&ps[ae..], 0, ps.len() - ae, br), bad);
+            return Ok(());
+        }
+        m!(ok !ps.contains(&b'/') && !ps.contains(&b'?') && eq_ignore_case(m, b"CONNECT") && host_valid(ps), bad);
+        let ci = if ps[0] == b'[' { ps.iter().position(|&b| b == b']').map(|c| c + 1) } else { ps.iter().position(|&b| b == b':') };
+        m!(ok ci.is_some_and(|c| ps.get(c) == Some(&b':') && c + 1 < ps.len()), bad);
+        if let Some(h) = hs { m!(ok eq_ignore_case(ps, span_bytes(buf, h)?), SecureError::HostAuthorityMismatch); }
+        Ok(())
+    }
+    #[cold] #[inline(never)] fn value_control_free_scalar(s: &[u8]) -> bool { s.iter().all(|&b| (b == 9 || b > 31) && b != 127) }
+    /// True when `value` contains no control bytes except TAB and no `0x7F`.
+    #[inline] pub fn value_control_free(v: &[u8]) -> bool {
+        let l = v.len();
+        if l >= 16 { return scan_ge16(v, bad_val) || value_control_free_scalar(v); }
+        if l >= 8 {
+            let (f, t, mut a): (&[u8; 8], &[u8; 8], _) = (v[..8].try_into().unwrap(), v[l - 8..].try_into().unwrap(), [0u8; 8]);
+            for i in 0..8 { a[i] = f[i].wrapping_sub(0x20).saturating_sub(0x5e) | t[i].wrapping_sub(0x20).saturating_sub(0x5e); }
+            return u64::from_ne_bytes(a) == 0 || value_control_free_scalar(v);
+        }
+        v.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 || value_control_free_scalar(v)
+    }
+    /// Pure header-name classifier: returns `(has_underscore, NameKind)`.
+    #[doc(hidden)] #[inline] pub fn classify_name(buf: &[u8], name: Span) -> (bool, NameKind) { let (o, l) = (name.off as usize, name.len as usize); if (o as u64 + l as u64) > buf.len() as u64 { (false, NameKind::Other) } else { classify_name_core::<false>(buf, o, l).unwrap_or((false, NameKind::Other)) } }
+    /// 16B auto-vectorized RFC 9110 tchar name validator with `TE_TOKEN_CHARS` fallback.
+    #[doc(hidden)] #[inline] pub fn tchar_name_valid(n: &[u8]) -> bool { (n.len() >= 16 && scan_ge16(n, bad_alnum)) || n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
 );
-
-fn ipv4_embedded(s: &[u8]) -> bool {
-    let mut n = 0;
-    let ok = s.split(|&b| b == b'.').all(|p| {
-        n += 1;
-        (1..=3).contains(&p.len()) && parse_cl_le19(p).is_some_and(|v| v <= 255)
-    });
-    (7..=15).contains(&s.len()) && ok && n == 4
-}
-fn ipv6_valid(s: &[u8]) -> bool {
-    if s.is_empty() || s.contains(&b'%') {
-        return false;
-    }
-    let (l, r) = s.windows(2).position(|w| w == b"::").map_or((s, None), |p| (&s[..p], Some(&s[p + 2..])));
-    if r.is_some_and(|x| x.windows(2).any(|w| w == b"::")) {
-        return false;
-    }
-    let mut g = 0usize;
-    for (i, h) in [Some(l), r].into_iter().enumerate() {
-        let Some(h) = h.filter(|x| !x.is_empty()) else { continue };
-        let (lh, mut it) = (i == 1 || r.is_none(), h.split(|&b| b == b':').peekable());
-        while let Some(seg) = it.next() {
-            let v4 = lh && it.peek().is_none() && seg.contains(&b'.');
-            let d = if v4 && ipv4_embedded(seg) {
-                2
-            } else if !v4 && (1..=4).contains(&seg.len()) && seg.iter().all(u8::is_ascii_hexdigit) {
-                1
-            } else {
-                return false;
-            };
-            g += d;
-        }
-    }
-    if r.is_some() {
-        g < 8
-    } else {
-        g == 8
-    }
-}
-#[inline(always)]
-fn parse_v4_oct(s: &[u8], i: &mut usize) -> bool {
-    let l = s.len();
-    if *i >= l {
-        return false;
-    }
-    let d0 = s[*i].wrapping_sub(b'0');
-    if d0 > 9 {
-        return false;
-    }
-    *i += 1;
-    if d0 == 0 || *i >= l || s[*i] == b'.' {
-        return true;
-    }
-    let d1 = s[*i].wrapping_sub(b'0');
-    if d1 > 9 {
-        return false;
-    }
-    let v = d0 as u32 * 10 + d1 as u32;
-    *i += 1;
-    if *i >= l || s[*i] == b'.' {
-        return true;
-    }
-    let d2 = s[*i].wrapping_sub(b'0');
-    if d2 > 9 || v * 10 + d2 as u32 > 255 {
-        return false;
-    }
-    *i += 1;
-    true
-}
-fn fast_canonical_ipv4(s: &[u8]) -> bool {
-    let (l, mut i) = (s.len(), 0);
-    (7..=15).contains(&l)
-        && (0..3).all(|_| {
-            parse_v4_oct(s, &mut i) && i < l && s[i] == b'.' && {
-                i += 1;
-                true
-            }
-        })
-        && parse_v4_oct(s, &mut i)
-        && i == l
-}
-#[inline(always)]
-fn host_fast_ok(v: &[u8]) -> bool {
-    let s = v.strip_suffix(b".").unwrap_or(v);
-    let sl = s.len();
-    if sl == 0 || v.len() > 63 || s[0] == b'.' || s[sl - 1] == b'.' {
-        return false;
-    }
-    let ls = if sl < 8 {
-        let (mut pd, mut ls) = (false, 0);
-        for (i, &b) in s.iter().enumerate() {
-            let k = HOST_FAST[b as usize];
-            if k == 0 || (k == 2 && pd) {
-                return false;
-            }
-            (pd, ls) = (k == 2, if k == 2 { i + 1 } else { ls });
-        }
-        ls
-    } else if sl < 16 {
-        let (a, b): (&[u8; 8], &[u8; 8]) = (s[..8].try_into().unwrap(), s[sl - 8..].try_into().unwrap());
-        let mut p = [0u8; 16];
-        p[..8].copy_from_slice(a);
-        p[8..].copy_from_slice(b);
-        let (da, db) = (_swar::word_has_mask(u64::from_le_bytes(*a), b'.'), _swar::word_has_mask(u64::from_le_bytes(*b), b'.'));
-        if m!(nz bad_host(&p)) || ((da & (da >> 8)) | (db & (db >> 8))) != 0 {
-            return false;
-        }
-        let (d, e) = if db != 0 { (db, sl) } else { (da, 8) };
-        if d != 0 {
-            e - (d.leading_zeros() as usize >> 3)
-        } else {
-            0
-        }
-    } else {
-        let (mut i, mut ph, mut ld, mut le) = (0usize, 0u16, 0u16, 0usize);
-        loop {
-            let c = m!(c16 s, i);
-            let dots = dot_mask_16(c);
-            if m!(nz bad_host(c)) || ((dots & (dots >> 1)) | (ph & (dots & 1))) != 0 {
-                return false;
-            }
-            if dots != 0 {
-                (ld, le) = (dots, i + 16);
-            }
-            if i + 16 == sl {
-                break;
-            }
-            (ph, i) = if i + 32 <= sl { (dots >> 15, i + 16) } else { (0, sl - 16) };
-        }
-        if ld != 0 {
-            le - ld.leading_zeros() as usize
-        } else {
-            0
-        }
-    };
-    !s[ls].is_ascii_digit()
-}
-#[inline(never)]
-fn host_fast_ok_outline(v: &[u8]) -> bool {
-    host_fast_ok(v)
-}
-#[inline(never)]
-fn host_valid_digit_end(v: &[u8]) -> bool {
-    if v[0] == b'[' {
-        return host_valid_slow(v);
-    }
-    let (l, mut i, mut port, mut mul, mut col) = (v.len(), v.len(), 0u32, 1u32, None);
-    let b = l.saturating_sub(6);
-    while i > b {
-        i -= 1;
-        let c = v[i];
-        if c == b':' {
-            col = Some(i);
-            break;
-        }
-        let d = c.wrapping_sub(b'0');
-        if d > 9 {
-            break;
-        }
-        port += (d as u32) * mul;
-        mul *= 10;
-    }
-    let h = match col {
-        Some(c) if c == 0 || port > 65_535 => return host_valid_slow(v),
-        Some(c) => &v[..c],
-        None => v,
-    };
-    let hd = h.strip_suffix(b".").filter(|_| h.len() > 1).unwrap_or(h);
-    (h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(hd)) || host_fast_ok_outline(h) || host_valid_slow(v)
-}
-/// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986.
-#[inline]
-pub fn host_valid(v: &[u8]) -> bool {
-    let l = v.len();
-    l > 0 && l <= 255 && if v[l - 1].is_ascii_digit() { host_valid_digit_end(v) } else { host_fast_ok(v) || host_valid_slow(v) }
-}
-#[cold]
-#[inline(never)]
-fn host_valid_slow(v: &[u8]) -> bool {
-    if v[0] == b'[' {
-        let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false };
-        let ok_p = c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..]));
-        return v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) && ipv6_valid(&v[1..c]) && ok_p;
-    }
-    let (hp, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
-    if pp.is_some_and(|p| !parse_port(p)) || hp.is_empty() {
-        return false;
-    }
-    let hp = hp.strip_suffix(b".").filter(|_| hp.len() > 1).unwrap_or(hp);
-    let (mut vals, mut n, mut num, mut dec, mut lnum) = ([0u64; 4], 0usize, true, true, false);
-    for l in hp.split(|&b| b == b'.') {
-        if !(1..=63).contains(&l.len()) {
-            return false;
-        }
-        let mut i = 0;
-        while i < l.len() {
-            let b = l[i];
-            i += if b == b'%' && hex2_ok(l, i) {
-                3
-            } else if is_unres(b) {
-                1
-            } else {
-                return false;
-            };
-        }
-        let hex = l.len() >= 2 && l[0] == b'0' && (l[1] | 0x20) == b'x';
-        let (r, d, id) = if hex {
-            (16u32, &l[2..], false)
-        } else if l.len() > 1 && l[0] == b'0' {
-            (8, l, false)
-        } else {
-            (10, l, true)
-        };
-        let p = (!d.is_empty()).then(|| d.iter().try_fold(0u64, |a, &b| a.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64))).flatten();
-        lnum = p.is_some() || l.iter().all(u8::is_ascii_digit) || hex;
-        if let Some(x) = p {
-            if n < 4 {
-                vals[n] = x;
-            }
-            dec &= id;
-        } else {
-            (num, dec) = (false, false);
-        }
-        n += 1;
-    }
-    let aton = num && n <= 4 && vals[..n - 1].iter().all(|&x| x <= 255) && vals[n - 1] < 256u64.pow((5 - n) as u32);
-    let ok4 = n == 4 && num && dec && vals.iter().all(|&x| x <= 255);
-    !(aton && !(n == 4 && dec)) && !(lnum && !ok4)
-}
-
-/// True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`.
-#[inline]
-pub fn te_chunked(v: &[u8], allow_list: bool) -> bool {
-    if !allow_list {
-        return eq_ignore_case(v, b"chunked");
-    }
-    let (mut last, mut cnt) = (b"".as_slice(), 0usize);
-    let ok = v.split(|&b| b == b',').all(|p| {
-        let t = trim_slice_slow(p, 0).0;
-        cnt += usize::from(eq_ignore_case(t, b"chunked"));
-        last = t;
-        !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize])
-    });
-    !v.is_empty() && ok && cnt <= 1 && eq_ignore_case(last, b"chunked")
-}
-/// Compares `name` against `target` after replacing `_` with `-` and ASCII lower-casing.
-#[doc(hidden)]
-pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool {
-    let norm = |a: u8| if a == b'_' { b'-' } else { a.to_ascii_lowercase() };
-    n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| norm(a) == b.to_ascii_lowercase())
-}
-/// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
-#[doc(hidden)]
-pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool {
-    let mut ti = 0;
-    let ok = n.iter().all(|&b| {
-        b == b'_'
-            || (ti < t.len() && b.eq_ignore_ascii_case(&t[ti]) && {
-                ti += 1;
-                true
-            })
-    });
-    ok && ti == t.len()
-}
-
-#[cold]
-#[inline(never)]
-fn pchar_scalar(pq: &[u8], br: bool) -> bool {
-    let mut i = 0;
-    while i < pq.len() {
-        let b = pq[i];
-        let ok = is_unres(b) || matches!(b, b':' | b'@' | b'/' | b'?') || (br && b"\"<>\\^`{|}[]".contains(&b));
-        i += if b == b'%' && hex2_ok(pq, i) {
-            3
-        } else if ok {
-            1
-        } else {
-            return false;
-        };
-    }
-    true
-}
-#[cold]
-#[inline(never)]
-fn pchar_hybrid(pq: &[u8], br: bool) -> bool {
-    let (mut i, len) = (0usize, pq.len());
-    while len - i >= 16 {
-        let bits = u128::from_le_bytes(bad_pchar(m!(c16 pq, i)));
-        if bits == 0 {
-            i += 16;
-            continue;
-        }
-        i += (bits.trailing_zeros() >> 3) as usize;
-        let b = pq[i];
-        let ok = is_unres(b) || matches!(b, b':' | b'@' | b'/' | b'?') || (br && b"\"<>\\^`{|}[]".contains(&b));
-        i += if b == b'%' && hex2_ok(pq, i) {
-            3
-        } else if ok {
-            1
-        } else {
-            return false;
-        };
-    }
-    i >= len || pchar_scalar(&pq[i..], br)
-}
-#[inline(always)]
-fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
-    let pq = &buf[off..off + len];
-    if len < 16 {
-        (buf.len() - off >= 16 && !m!(mnz bad_pchar(m!(c16 buf, off)), len)) || pchar_scalar(pq, br)
-    } else {
-        scan_ge16(pq, bad_pchar) || pchar_hybrid(pq, br)
-    }
-}
-fn strip_def_port<'a>(h: &'a [u8], sch: &[u8]) -> &'a [u8] {
-    let h = h.strip_suffix(b":").filter(|_| h.len() > 1).unwrap_or(h);
-    let p: &[u8] = if eq_ignore_case(sch, b"http") {
-        b":80"
-    } else if eq_ignore_case(sch, b"https") {
-        b":443"
-    } else {
-        return h;
-    };
-    h.strip_suffix(p).filter(|r| !r.is_empty()).unwrap_or(h)
-}
-#[inline(always)]
-fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, max_t: usize, br: bool) -> Result<(), SecureError> {
-    let ps = span_bytes(buf, p)?;
-    m!(ok !ps.is_empty(), SecureError::MalformedRequestTarget);
-    m!(ok ps.len() <= max_t, SecureError::TargetTooLarge);
-    if ps[0] != b'/' {
-        return validate_target_non_origin(buf, m, ps, hs, br);
-    }
-    let ok = !m!(eq7 m, b"conn", b"nect") && (ps.len() == 1 || (ps[1] != b'/' && pchar_in_buf(buf, p.off as usize, ps.len(), br)));
-    m!(ok ok, SecureError::MalformedRequestTarget);
-    Ok(())
-}
-#[cold]
-fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
-    let bad = SecureError::MalformedRequestTarget;
-    if ps == b"*" {
-        m!(ok eq_ignore_case(m, b"OPTIONS"), bad);
-        return Ok(());
-    }
-    if let Some(ss) = ps.windows(3).position(|w| w == b"://") {
-        let sch = &ps[..ss];
-        let sok = sch.first().is_some_and(u8::is_ascii_alphabetic) && sch.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'-' | b'.'));
-        m!(ok sok && !eq_ignore_case(m, b"CONNECT"), bad);
-        let ae = ps[ss + 3..].iter().position(|&b| b == b'/' || b == b'?').map_or(ps.len(), |d| ss + 3 + d);
-        let auth = &ps[ss + 3..ae];
-        m!(ok !auth.is_empty() && host_valid(auth), bad);
-        if let Some(h) = hs {
-            m!(ok eq_ignore_case(strip_def_port(auth, sch), strip_def_port(span_bytes(buf, h)?, sch)), SecureError::HostAuthorityMismatch);
-        }
-        m!(ok pchar_in_buf(&ps[ae..], 0, ps.len() - ae, br), bad);
-        return Ok(());
-    }
-    m!(ok !ps.contains(&b'/') && !ps.contains(&b'?') && eq_ignore_case(m, b"CONNECT") && host_valid(ps), bad);
-    let ci = if ps[0] == b'[' { ps.iter().position(|&b| b == b']').map(|c| c + 1) } else { ps.iter().position(|&b| b == b':') };
-    m!(ok ci.is_some_and(|c| ps.get(c) == Some(&b':') && c + 1 < ps.len()), bad);
-    if let Some(h) = hs {
-        m!(ok eq_ignore_case(ps, span_bytes(buf, h)?), SecureError::HostAuthorityMismatch);
-    }
-    Ok(())
-}
-
-#[cold]
-#[inline(never)]
-fn value_control_free_scalar(s: &[u8]) -> bool {
-    s.iter().all(|&b| (b == 9 || b > 31) && b != 127)
-}
-/// True when `value` contains no control bytes except TAB and no `0x7F`.
-#[inline]
-pub fn value_control_free(v: &[u8]) -> bool {
-    let l = v.len();
-    if l >= 16 {
-        return scan_ge16(v, bad_val) || value_control_free_scalar(v);
-    }
-    if l >= 8 {
-        let (f, t, mut a): (&[u8; 8], &[u8; 8], _) = (v[..8].try_into().unwrap(), v[l - 8..].try_into().unwrap(), [0u8; 8]);
-        for i in 0..8 {
-            a[i] = f[i].wrapping_sub(0x20).saturating_sub(0x5e) | t[i].wrapping_sub(0x20).saturating_sub(0x5e);
-        }
-        return u64::from_ne_bytes(a) == 0 || value_control_free_scalar(v);
-    }
-    v.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 || value_control_free_scalar(v)
-}
-/// Pure header-name classifier: returns `(has_underscore, NameKind)`.
-#[doc(hidden)]
-#[inline]
-pub fn classify_name(buf: &[u8], name: Span) -> (bool, NameKind) {
-    let (o, l) = (name.off as usize, name.len as usize);
-    if (o as u64 + l as u64) > buf.len() as u64 {
-        return (false, NameKind::Other);
-    }
-    classify_name_core::<false>(buf, o, l).unwrap_or((false, NameKind::Other))
-}
-/// 16B auto-vectorized RFC 9110 tchar name validator with `TE_TOKEN_CHARS` fallback.
-#[doc(hidden)]
-#[inline]
-pub fn tchar_name_valid(n: &[u8]) -> bool {
-    (n.len() >= 16 && scan_ge16(n, bad_alnum)) || n.iter().all(|&b| TE_TOKEN_CHARS[b as usize])
-}
 
 m!(bits FS_RESP=0, FS_NO_US=1, FS_TE_LIST=2, FS_BR=3, FS_CRLF=4, FS_CL=5, FS_TE=6, FS_HOST=7, FS_CHUNK=8, FS_H2=9, FS_H2C=10, FS_UPG=11, FS_HOST_U=12, FS_KA=13, FS_CLOSE=14, FS_CUPG=15);
 
@@ -799,6 +540,10 @@ impl FramingState {
                 Upgrade | Http2Settings => false,
             }
         }
+        #[inline(always)] fn try_fast_span(&mut self, buf: &[u8], val: Span, ver: u8, k: NameKind) -> bool {
+            let vb = if matches!(k, NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding) { val.get(buf) } else { Some(&[][..]) };
+            vb.is_some_and(|s| self.try_fast_slice(val, s, ver, k))
+        }
         /// Feeds one parsed header (value OWS-trimmed) and records the first framing error.
         #[inline(always)] pub fn header(&mut self, buf: &[u8], name: Span, value: Span, ver: u8, crlf: bool) {
             self.crlf_ok &= crlf;
@@ -806,12 +551,7 @@ impl FramingState {
             if name.len > self.max_name || value.len > self.max_value { self.header_slow(buf, name, value, ver); return; }
             let (no, nl) = (name.off as usize, name.len as usize);
             if (no as u64 + nl as u64) > buf.len() as u64 { self.error = Some(SecureError::Parse(ParseError::Invalid)); return; }
-            if nl == 0 { return; }
-            let ok = classify_name_trusted_with(buf, no, nl, |k| {
-                let vb = if matches!(k, NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding) { value.get(buf) } else { Some(&[][..]) };
-                vb.is_some_and(|s| self.try_fast_slice(value, s, ver, k))
-            });
-            if ok != Some(true) { self.header_slow(buf, name, value, ver); }
+            if nl != 0 && classify_name_trusted_with(buf, no, nl, |k| self.try_fast_span(buf, value, ver, k)) != Some(true) { self.header_slow(buf, name, value, ver); }
         }
         #[inline(always)] fn no_us_one(&mut self, buf: &[u8], h: Header, ver: u8, mn: u32, mv: u32) -> bool {
             if h.name.len > mn || h.value.len > mv { self.header_slow(buf, h.name, h.value, ver); return false; }
@@ -819,9 +559,7 @@ impl FramingState {
             if nl > 17 || ((Self::SEC_LEN_MASK >> nl) & 1) == 0 { return true; }
             let no = h.name.off as usize;
             if (no as u64 + nl as u64) > buf.len() as u64 { self.error = Some(SecureError::Parse(ParseError::Invalid)); return false; }
-            let k = classify_name_kind(&buf[no..no + nl]);
-            let vb = if matches!(k, NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding) { h.value.get(buf) } else { Some(&[][..]) };
-            if vb.is_some_and(|s| self.try_fast_slice(h.value, s, ver, k)) { return true; }
+            if self.try_fast_span(buf, h.value, ver, classify_name_kind(&buf[no..no + nl])) { return true; }
             self.header_slow(buf, h.name, h.value, ver);
             self.error.is_none()
         }
@@ -998,174 +736,58 @@ mod tests {
     #[cfg(not(feature = "std"))]
     use std::{vec, vec::Vec};
     use SecureError::*;
-
-    fn ref_ip_part(p: &[u8]) -> Option<(u64, bool)> {
-        let (r, d, dec) = if p.len() >= 2 && p[0] == b'0' && (p[1] | 0x20) == b'x' {
-            (16u32, &p[2..], false)
-        } else if p.len() > 1 && p[0] == b'0' {
-            (8, p, false)
-        } else {
-            (10, p, true)
-        };
-        (!d.is_empty()).then(|| d.iter().try_fold(0u64, |v, &b| v.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64)).map(|v| (v, dec))).flatten()
-    }
-    fn ref_host_valid(v: &[u8]) -> bool {
-        if v.is_empty() || v.len() > 255 || !v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) {
-            return false;
+    m!(items
+        fn ref_ip_part(p: &[u8]) -> Option<(u64, bool)> {
+            let (r, d, dec) = if p.len() >= 2 && p[0] == b'0' && (p[1] | 0x20) == b'x' { (16u32, &p[2..], false) } else if p.len() > 1 && p[0] == b'0' { (8, p, false) } else { (10, p, true) };
+            (!d.is_empty()).then(|| d.iter().try_fold(0u64, |v, &b| v.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64)).map(|v| (v, dec))).flatten()
         }
-        if v[0] == b'[' {
-            let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false };
-            return ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..])));
-        }
-        if v.iter().any(|&b| b == b'[' || b == b']') {
-            return false;
-        }
-        let (h, p) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
-        if p.is_some_and(|x| x.contains(&b':') || !parse_port(x)) || h.is_empty() {
-            return false;
-        }
-        let h = if h.len() > 1 && h[h.len() - 1] == b'.' { &h[..h.len() - 1] } else { h };
-        let parts: Vec<&[u8]> = h.split(|&b| b == b'.').collect();
-        if parts.len() <= 4 && !parts.iter().any(|x| x.is_empty()) {
-            if let Some(ps) = parts.iter().map(|x| ref_ip_part(x)).collect::<Option<Vec<_>>>() {
+        fn ref_host_valid(v: &[u8]) -> bool {
+            if v.is_empty() || v.len() > 255 || !v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) { return false; }
+            if v[0] == b'[' { let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false }; return ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..]))); }
+            if v.iter().any(|&b| b == b'[' || b == b']') { return false; }
+            let (h, p) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
+            if p.is_some_and(|x| x.contains(&b':') || !parse_port(x)) || h.is_empty() { return false; }
+            let h = if h.len() > 1 && h[h.len() - 1] == b'.' { &h[..h.len() - 1] } else { h };
+            let parts: Vec<&[u8]> = h.split(|&b| b == b'.').collect();
+            if let Some(ps) = (parts.len() <= 4 && !parts.iter().any(|x| x.is_empty())).then(|| parts.iter().map(|x| ref_ip_part(x)).collect::<Option<Vec<_>>>()).flatten() {
                 let (n, all_dec) = (ps.len(), ps.iter().all(|x| x.1));
-                if ps[..n - 1].iter().all(|x| x.0 <= 255) && ps[n - 1].0 < 256u64.pow((5 - n) as u32) && !(n == 4 && all_dec) {
-                    return false;
-                }
+                if ps[..n - 1].iter().all(|x| x.0 <= 255) && ps[n - 1].0 < 256u64.pow((5 - n) as u32) && !(n == 4 && all_dec) { return false; }
             }
+            let last = *parts.last().unwrap();
+            let ok4 = parts.len() == 4 && parts.iter().all(|x| (1..=3).contains(&x.len()) && x.iter().all(u8::is_ascii_digit) && (x.len() == 1 || x[0] != b'0') && x.iter().fold(0u32, |a, &b| a * 10 + (b - b'0') as u32) <= 255);
+            if (ref_ip_part(last).is_some() || (!last.is_empty() && last.iter().all(u8::is_ascii_digit)) || (last.len() >= 2 && last[0] == b'0' && (last[1] | 0x20) == b'x')) && !ok4 { return false; }
+            parts.iter().all(|l| (1..=63).contains(&l.len()) && { let mut i = 0; while i < l.len() { i += if l[i] == b'%' { if !hex2_ok(l, i) { return false; } 3 } else { 1 }; } true })
         }
-        let last = *parts.last().unwrap();
-        if (ref_ip_part(last).is_some() || (!last.is_empty() && last.iter().all(u8::is_ascii_digit)) || (last.len() >= 2 && last[0] == b'0' && (last[1] | 0x20) == b'x'))
-            && !(parts.len() == 4
-                && parts.iter().all(|x| (1..=3).contains(&x.len()) && x.iter().all(u8::is_ascii_digit) && (x.len() == 1 || x[0] != b'0') && x.iter().fold(0u32, |a, &b| a * 10 + (b - b'0') as u32) <= 255))
-        {
-            return false;
-        }
-        parts.iter().all(|l| {
-            (1..=63).contains(&l.len()) && {
-                let mut i = 0;
-                while i < l.len() {
-                    if l[i] == b'%' {
-                        if !hex2_ok(l, i) {
-                            return false;
-                        }
-                        i += 3;
-                    } else {
-                        i += 1;
-                    }
-                }
-                true
+        #[test] fn internal_host_pchar_swar_parity() {
+            for len in 1..=65usize { let mut h = vec![b'a'; len]; assert_eq!(host_valid(&h), ref_host_valid(&h)); h[len - 1] = b'.'; assert_eq!(host_valid(&h), ref_host_valid(&h)); }
+            for bd in [7usize, 15, 16, 23, 31, 32, 47, 59] {
+                let mut h = vec![b'a'; bd + 4];
+                (h[bd], h[bd + 1]) = (b'.', b'.');
+                assert!(!host_valid(&h) && !ref_host_valid(&h));
+                h[bd + 1..bd + 4].copy_from_slice(b"123");
+                assert!(!host_valid(&h) && !ref_host_valid(&h));
+                h.extend_from_slice(b":443");
+                assert!(!host_valid(&h) && !ref_host_valid(&h));
             }
-        })
-    }
-
-    #[test]
-    fn internal_host_pchar_swar_parity() {
-        for len in 1..=65usize {
-            let mut h = vec![b'a'; len];
-            assert_eq!(host_valid(&h), ref_host_valid(&h));
-            h[len - 1] = b'.';
-            assert_eq!(host_valid(&h), ref_host_valid(&h));
+            for b in [0x80u8, 0xae, 0xaf, 0xb0, 0xfe, 0xff] { for lane in 0..16 { let mut w = *b"abcdefghijklmnop"; w[lane] = b; assert_ne!(bad_host(&w), [0u8; 16]); } }
+            let (chars, mut st) = (b"0123456789abcdefxX.:[]%-_aAzZ", 0x243F6A8885A308D3u64);
+            let mut next = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (st >> 33) as usize };
+            for _ in 0..80_000 { let h: Vec<u8> = (0..next() % 40).map(|_| chars[next() % chars.len()]).collect(); assert_eq!(host_valid(&h), ref_host_valid(&h)); }
+            for len in [1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut v = vec![b'a'; len]; v[pos] = b; assert_eq!((pchar_in_buf(&v, 0, len, false), pchar_in_buf(&v, 0, len, true)), (pchar_scalar(&v, false), pchar_scalar(&v, true))); } } }
+            for (p, es, eb) in [(b"/0123456789abcdef%20ghijklmnop0123456789abcdef%C3%A9xyz".as_slice(), true, true), (b"/0123456789abcdef[0]ghijklmnop0123456789abcdef{1}", false, true), (b"/0123456789abcdef%20ghijklmnop0123456789abcdef%zz", false, false), (b"/0123456789abcdef%20ghijklmnop\r\nX: 1", false, false)] { assert_eq!((pchar_in_buf(p, 0, p.len(), false), pchar_in_buf(p, 0, p.len(), true)), (es, eb)); }
         }
-        for bd in [7usize, 15, 16, 23, 31, 32, 47, 59] {
-            let mut h = vec![b'a'; bd + 4];
-            (h[bd], h[bd + 1]) = (b'.', b'.');
-            assert!(!host_valid(&h) && !ref_host_valid(&h));
-            h[bd + 1..bd + 4].copy_from_slice(b"123");
-            assert!(!host_valid(&h) && !ref_host_valid(&h));
-            h.extend_from_slice(b":443");
-            assert!(!host_valid(&h) && !ref_host_valid(&h));
+        #[test] fn internal_classify_value_trim_and_swar() {
+            assert_eq!((classify_name_core::<true>(b"", 0, 0), classify_name_core::<false>(b"", 0, 0)), (Err(MalformedHeaderName), Ok((false, NameKind::Other))));
+            for len in [1, 4, 7, 8, 9, 10, 14, 15, 16, 17, 18, 24, 31, 32, 33] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut ex = vec![b'X'; len]; ex[pos] = b; let (pad, tc, us) = ([ex.as_slice(), b": v\r\n\r\n0123456789abcdef"].concat(), TE_TOKEN_CHARS[b as usize], b == b'_'); let es = if tc { Ok((us, NameKind::Other)) } else { Err(MalformedHeaderName) }; assert_eq!((classify_name_core::<false>(&pad, 0, len), classify_name_core::<true>(&pad, 0, len), classify_name_core::<true>(&ex, 0, len)), (Ok((us, NameKind::Other)), es, es)); } } }
+            for f in b"Content\rLength|content\rlength|HTTP2\rSettings|HTTP\x12-Settings|Transfer\rEncoding".split(|&b| b == b'|') { let p = [f, b": v\r\n\r\n0123456789abcdef"].concat(); assert_eq!((classify_name_core::<false>(&p, 0, f.len()), classify_name_core::<true>(&p, 0, f.len())), (Ok((false, NameKind::Other)), Err(MalformedHeaderName))); }
+            for len in (0..=16usize).chain([17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 217]) { let base = vec![b'a'; len]; assert!(value_control_free(&base)); for pos in (len > 0).then(|| [0, len / 2, len - 1]).into_iter().flatten() { for b in 0u8..=255 { let mut v = base.clone(); v[pos] = b; assert_eq!(value_control_free(&v), value_control_free_scalar(&v)); } } }
+            let alpha = b" \ta\r\n\x0b";
+            for len in 0..=4usize { for mut idx in 0..alpha.len().pow(len as u32) { let mut buf = vec![b'Z'; len + 2]; for i in 0..len { (buf[i + 1], idx) = (alpha[idx % alpha.len()], idx / alpha.len()); } let ((es, eo), (tr, off)) = (trim_slice_slow(&buf[1..1 + len], 1), trim_slice(&buf[1..1 + len], 1)); assert_eq!((trim_span(&buf, 1, len), (off, tr.len())), ((eo, es.len()), (eo, es.len()))); } }
+            assert!(b"keep-alive Keep-Alive KEEP-ALIVE close Close CLOSE".split(|&b| b == b' ').all(|x| match_conn_fast(x) != 0));
+            assert!(b"keep\ralive|KEEP\rALIVE|keep_alive|keep\x00alive|clos\x05|\x0blose|keep-alive | close".split(|&b| b == b'|').all(|x| match_conn_fast(x) == 0));
+            assert!(b"chunked CHUNKED ChUnKeD".split(|&b| b == b' ').all(|x| m!(eq7 x, b"chun", b"nked")) && b"connect CONNECT CoNnEcT".split(|&b| b == b' ').all(|x| m!(eq7 x, b"conn", b"nect")));
+            assert!(b"|chunke|chunkedx|connec|connectx|#hunked|c\x28unked|\x03onnect|connec\x34".split(|&b| b == b'|').all(|x| !m!(eq7 x, b"chun", b"nked") && !m!(eq7 x, b"conn", b"nect")));
+            for (t, a, b) in [(b"chunked", b"chun", b"nked"), (b"connect", b"conn", b"nect")] { for i in 0..7 { for ch in 0u8..=255 { let mut v = *t; v[i] = ch; assert_eq!(m!(eq7 & v, a, b), eq_ignore_case(&v, t)); } } }
         }
-        for b in [0x80u8, 0xae, 0xaf, 0xb0, 0xfe, 0xff] {
-            for lane in 0..16 {
-                let mut w = *b"abcdefghijklmnop";
-                w[lane] = b;
-                assert_ne!(bad_host(&w), [0u8; 16]);
-            }
-        }
-        let (chars, mut st) = (b"0123456789abcdefxX.:[]%-_aAzZ", 0x243F6A8885A308D3u64);
-        let mut next = || {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (st >> 33) as usize
-        };
-        for _ in 0..80_000 {
-            let h: Vec<u8> = (0..next() % 40).map(|_| chars[next() % chars.len()]).collect();
-            assert_eq!(host_valid(&h), ref_host_valid(&h));
-        }
-        for len in [1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65] {
-            for pos in [0, len / 2, len - 1] {
-                for b in 0u8..=255 {
-                    let mut v = vec![b'a'; len];
-                    v[pos] = b;
-                    assert_eq!((pchar_in_buf(&v, 0, len, false), pchar_in_buf(&v, 0, len, true)), (pchar_scalar(&v, false), pchar_scalar(&v, true)));
-                }
-            }
-        }
-        for (p, es, eb) in [
-            (b"/0123456789abcdef%20ghijklmnop0123456789abcdef%C3%A9xyz".as_slice(), true, true),
-            (b"/0123456789abcdef[0]ghijklmnop0123456789abcdef{1}", false, true),
-            (b"/0123456789abcdef%20ghijklmnop0123456789abcdef%zz", false, false),
-            (b"/0123456789abcdef%20ghijklmnop\r\nX: 1", false, false),
-        ] {
-            assert_eq!((pchar_in_buf(p, 0, p.len(), false), pchar_in_buf(p, 0, p.len(), true)), (es, eb));
-        }
-    }
-
-    #[test]
-    fn internal_classify_value_trim_and_swar() {
-        assert_eq!((classify_name_core::<true>(b"", 0, 0), classify_name_core::<false>(b"", 0, 0)), (Err(MalformedHeaderName), Ok((false, NameKind::Other))));
-        for len in [1, 4, 7, 8, 9, 10, 14, 15, 16, 17, 18, 24, 31, 32, 33] {
-            for pos in [0, len / 2, len - 1] {
-                for b in 0u8..=255 {
-                    let mut ex = vec![b'X'; len];
-                    ex[pos] = b;
-                    let pad = [ex.as_slice(), b": v\r\n\r\n0123456789abcdef"].concat();
-                    let (tc, us) = (TE_TOKEN_CHARS[b as usize], b == b'_');
-                    let es = if tc { Ok((us, NameKind::Other)) } else { Err(MalformedHeaderName) };
-                    assert_eq!((classify_name_core::<false>(&pad, 0, len), classify_name_core::<true>(&pad, 0, len), classify_name_core::<true>(&ex, 0, len)), (Ok((us, NameKind::Other)), es, es));
-                }
-            }
-        }
-        for f in b"Content\rLength|content\rlength|HTTP2\rSettings|HTTP\x12-Settings|Transfer\rEncoding".split(|&b| b == b'|') {
-            let p = [f, b": v\r\n\r\n0123456789abcdef"].concat();
-            assert_eq!((classify_name_core::<false>(&p, 0, f.len()), classify_name_core::<true>(&p, 0, f.len())), (Ok((false, NameKind::Other)), Err(MalformedHeaderName)));
-        }
-        for len in (0..=16usize).chain([17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 217]) {
-            let base = vec![b'a'; len];
-            assert!(value_control_free(&base));
-            for pos in (len > 0).then(|| [0, len / 2, len - 1]).into_iter().flatten() {
-                for b in 0u8..=255 {
-                    let mut v = base.clone();
-                    v[pos] = b;
-                    assert_eq!(value_control_free(&v), value_control_free_scalar(&v));
-                }
-            }
-        }
-        let alpha = [b' ', b'\t', b'a', b'\r', b'\n', 0x0b];
-        for len in 0..=4usize {
-            for mut idx in 0..alpha.len().pow(len as u32) {
-                let mut buf = vec![b'Z'; len + 2];
-                for i in 0..len {
-                    buf[i + 1] = alpha[idx % alpha.len()];
-                    idx /= alpha.len();
-                }
-                let ((es, eo), (tr, off)) = (trim_slice_slow(&buf[1..1 + len], 1), trim_slice(&buf[1..1 + len], 1));
-                assert_eq!((trim_span(&buf, 1, len), (off, tr.len())), ((eo, es.len()), (eo, es.len())));
-            }
-        }
-        assert!(b"keep-alive Keep-Alive KEEP-ALIVE close Close CLOSE".split(|&b| b == b' ').all(|x| match_conn_fast(x) != 0));
-        assert!(b"keep\ralive|KEEP\rALIVE|keep_alive|keep\x00alive|clos\x05|\x0blose|keep-alive | close".split(|&b| b == b'|').all(|x| match_conn_fast(x) == 0));
-        assert!(b"chunked CHUNKED ChUnKeD".split(|&b| b == b' ').all(|x| m!(eq7 x, b"chun", b"nked")));
-        assert!(b"connect CONNECT CoNnEcT".split(|&b| b == b' ').all(|x| m!(eq7 x, b"conn", b"nect")));
-        assert!(b"|chunke|chunkedx|connec|connectx|#hunked|c\x28unked|\x03onnect|connec\x34".split(|&b| b == b'|').all(|x| !m!(eq7 x, b"chun", b"nked") && !m!(eq7 x, b"conn", b"nect")));
-        for (t, a, b) in [(b"chunked", b"chun", b"nked"), (b"connect", b"conn", b"nect")] {
-            for i in 0..7 {
-                for ch in 0u8..=255 {
-                    let mut v = *t;
-                    v[i] = ch;
-                    assert_eq!(m!(eq7 & v, a, b), eq_ignore_case(&v, t));
-                }
-            }
-        }
-    }
+    );
 }
