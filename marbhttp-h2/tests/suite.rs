@@ -475,3 +475,22 @@ fn hpack_rfc7541_double_size_update_and_encoder_hash_sync() {
         assert_eq!(got, hdrs.iter().map(|&(n, v)| (n.to_vec(), v.to_vec())).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn contract_alignment_aliases_config_clamping_and_error_wording() {
+    let mut cfg = H2Config::new();
+    let _: u32 = cfg.max_concurrent_streams;
+    cfg.max_frame_size = 1;
+    cfg.initial_window_size = u32::MAX;
+    let c1 = H2Connection::new(cfg);
+    assert_eq!((c1.config().max_frame_size, c1.config().initial_window_size), (MIN_MAX_FRAME_SIZE, MAX_WINDOW_SIZE));
+    cfg.max_frame_size = u32::MAX;
+    assert_eq!(H2Connection::new(cfg).config().max_frame_size, MAX_MAX_FRAME_SIZE);
+    let msg = format!("{}", H2Error::BodyTooLarge);
+    assert!(!msg.contains("max_body") && msg.contains("maximum size"));
+    let _: H2ErrorCode = ErrorCode::NoError;
+    let _: H2FrameType = FrameType::Data;
+    let _: H2SettingId = SettingId::MaxFrameSize;
+    let _: H2Setting = Setting { id: H2SettingId::MaxFrameSize, value: MIN_MAX_FRAME_SIZE };
+    let _: H2Frame<'_> = Frame::Ping { ack: false, opaque_data: [0; 8] };
+}

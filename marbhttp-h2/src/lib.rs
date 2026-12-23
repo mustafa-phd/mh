@@ -85,3 +85,14 @@ pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_p
 pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
+
+/// Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`.
+pub type H2ErrorCode = ErrorCode;
+/// Alias for [`Frame`] matching `marbhttp-h3::H3Frame`.
+pub type H2Frame<'a> = Frame<'a>;
+/// Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`.
+pub type H2FrameType = FrameType;
+/// Alias for [`Setting`] matching `marbhttp-h3::H3Setting`.
+pub type H2Setting = Setting;
+/// Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`.
+pub type H2SettingId = SettingId;

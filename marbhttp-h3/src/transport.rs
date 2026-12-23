@@ -303,7 +303,7 @@ impl H3TransportDriver {
                         return Err(H3Error::FrameError);
                     }
                     bail_if!(rem.len() > max_buf, H3Error::FrameTooLarge);
-                    bail_if!(self.conn.active_stream_count() + self.bidi_bufs.len() >= self.conn.config().max_concurrent_streams, H3Error::MaxConcurrentStreamsExceeded);
+                    bail_if!(self.conn.active_stream_count() + self.bidi_bufs.len() >= self.conn.config().max_concurrent_streams as usize, H3Error::MaxConcurrentStreamsExceeded);
                     self.bidi_bufs.insert(stream_id, rem.to_vec());
                     return Ok(());
                 }

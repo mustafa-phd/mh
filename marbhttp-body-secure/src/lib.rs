@@ -3,15 +3,9 @@
 //! secure trailer validation, framing-header rejection, underscore policy, and EOF enforcement.
 //!
 //! ```
-//! use marbhttp_body_secure::{SecureBodyConfig, SecureBodyDecoder, Step};
-//! use marbhttp_header_secure::{ConnectionSignals, SecureOutcome, Span};
-//! let outcome = SecureOutcome {
-//!     consumed: 0, method: Span::default(), path: Span::default(), version: 1,
-//!     header_count: 1, content_length: None, is_chunked: true, host: None,
-//!     upgrade: None, h2c_upgrade: false, connection: ConnectionSignals::default(),
-//! };
+//! use marbhttp_body_secure::{Framing, SecureBodyConfig, SecureBodyDecoder, Step};
 //! let cfg = SecureBodyConfig::new().with_max_body(1024).with_max_trailers(8);
-//! let mut dec = SecureBodyDecoder::from_secure_outcome(&outcome, cfg).unwrap();
+//! let mut dec = SecureBodyDecoder::new(Framing::Chunked, cfg).unwrap();
 //! let wire = b"5\r\nhello\r\n0\r\nX-Digest: sha256\r\n\r\n";
 //! let Step::Data { data, consumed } = dec.step(wire).unwrap() else { unreachable!() };
 //! assert_eq!(data, b"hello");

@@ -328,6 +328,21 @@ impl QpackScratch {
         "Internal static-table provenance bitmasks `(name_mask, val_mask)`." => pub(crate) fn static_masks(&self) -> (u64, u64) { (self.static_name_mask, self.static_val_mask) };
     }
 
+    /// Returns `(name, value)` byte slices for header index `index`.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        let h = self.headers().get(index)?;
+        let buf = self.buffer();
+        Some((h.name.as_slice(buf), h.value.as_slice(buf)))
+    }
+
+    /// Iterates over decoded `(name, value)` byte slices.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let buf = self.buffer();
+        self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf)))
+    }
+
     #[cold]
     #[inline(never)]
     fn spill_buf(&mut self, extra: usize) {

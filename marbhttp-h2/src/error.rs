@@ -91,7 +91,7 @@ define_h2_errors! {
     InvalidHeaderName => ProtocolError, "HTTP/2 invalid header name", "Invalid HTTP/2 header name (uppercase, empty, or non-tchar).";
     InvalidHeaderValue => ProtocolError, "HTTP/2 invalid header value", "Invalid HTTP/2 header value (control characters or leading/trailing whitespace).";
     ContentLengthMismatch => ProtocolError, "HTTP/2 DATA length does not match content-length", "Received `DATA` length does not match `content-length` on `END_STREAM` or overflowed it.";
-    BodyTooLarge => ProtocolError, "HTTP/2 request body exceeds configured max_body", "Request body or `content-length` exceeded configured `max_body`.";
+    BodyTooLarge => ProtocolError, "HTTP/2 request body exceeds configured maximum size", "Request body or `content-length` exceeded configured maximum size.";
     BufferTooSmall => InternalError, "destination buffer too small", "Destination buffer is too small for encoding.";
     H2cUpgradeDisabled => ProtocolError, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].";
     InvalidH2cUpgrade => ProtocolError, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header.";

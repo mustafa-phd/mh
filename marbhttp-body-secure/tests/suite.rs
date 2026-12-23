@@ -1,5 +1,5 @@
 use marbhttp_body_secure::*;
-use marbhttp_header_secure::{SecureOutcome as SO, SecureResponseOutcome as SRO, Span};
+use marbhttp_header_secure::{SecureMetadata as SM, SecureOutcome as SO, SecureResponseOutcome as SRO, Span};
 use {RequestMethod as M, SecureBodyConfig as C, SecureBodyError as E, SecureFraming as F};
 
 marbhttp_body::_body_test_harness! {
@@ -9,8 +9,8 @@ marbhttp_body::_body_test_harness! {
 }
 
 macro_rules! mk {
-    (@req $cl:expr, $ch:expr) => { SO { consumed: 0, method: Span::default(), path: Span::default(), version: 1, header_count: 0, content_length: $cl, is_chunked: $ch, host: None, upgrade: None, h2c_upgrade: false, connection: Default::default() } };
-    (@resp $code:expr, $cl:expr, $ch:expr) => { SRO { consumed: 32, version: 1, code: $code, reason: Span { off: 13, len: 2 }, header_count: 1, content_length: $cl, is_chunked: $ch, upgrade: None, h2c_upgrade: false, connection: Default::default() } };
+    (@req $cl:expr, $ch:expr) => { SO::_from_meta(0, Span::default(), Span::default(), 1, 0, SM::_new($cl, $ch, None, None, false, Default::default())) };
+    (@resp $code:expr, $cl:expr, $ch:expr) => { SRO::_from_meta(32, 1, $code, Span { off: 13, len: 2 }, 1, SM::_new($cl, $ch, None, None, false, Default::default())) };
     (@rf $($code:expr, $cl:expr, $ch:expr, $m:ident => $e:expr);*) => { $(assert_eq!((framing_from_secure_response($cl, $ch, $code, M::$m), framing_from_secure_response_outcome(&mk!(@resp $code, $cl, $ch), M::$m)), ($e, $e));)* };
 }
 

@@ -3,6 +3,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use marbhttp_header::span::{parse_request_secure, Request as Http1Request, RequestN, SecureStatus};
+use marbhttp_header_secure::binary_http::BodyTracker;
 use marbhttp_header_secure::SecureConfig;
 
 use crate::error::{ErrorCode, H2Error};
@@ -11,63 +12,32 @@ use crate::h2c::{validate_and_extract_h2c_upgrade, SettingsBuf};
 use crate::hpack::{HeaderBlockScratch, HpackDecoder, DEFAULT_HEADER_TABLE_SIZE};
 use crate::validate::{validate_h2_request, validate_h2_trailers, H2RequestHead};
 
-doc_struct! {
-    /// Security-hardened configuration for an [`H2Connection`].
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct H2Config {
-        max_frame_size: u32 => "Maximum accepted frame payload size (`16_384..=16_777_215`, default `16_384`).";
-        max_header_list_size: usize => "Maximum decoded header list size in RFC 9113 §6.5.2 bytes (default `65_536`).";
-        max_concurrent_streams: u32 => "Maximum concurrent active remote streams (default `100`).";
-        max_continuation_frames: u32 => "Maximum `CONTINUATION` frames allowed per header block (flood protection, default `8`).";
-        max_rst_stream_per_conn: u32 => "Maximum `RST_STREAM` frames allowed per connection (CVE-2023-44487 Rapid Reset guard, default `100`).";
-        max_control_frames: u32 => "Maximum consecutive control or empty `DATA` frames allowed without productive request/data progress (default `1_000`).";
-        initial_window_size: u32 => "Initial stream flow-control window size (`0..=2^31 - 1`, default `65_535`).";
-        header_table_size: usize => "HPACK `SETTINGS_HEADER_TABLE_SIZE` upper bound (default `4096`).";
-        header_security: SecureConfig => "`marbhttp-header-secure` policy applied to decoded HTTP/2 headers.";
-        max_body: u64 => "Maximum allowed request body size in bytes across `DATA` frames (default `16 MiB`).";
-        allow_h2c_upgrade: bool => "Whether HTTP/1.1 `Upgrade: h2c` cleartext upgrades are permitted (default `true`).";
-    }
-}
-
-impl_default!(H2Config => Self::new());
-
-macro_rules! config_setters {
-    ($($method:ident($arg:ident: $ty:ty) => $field:ident = $val:expr, $doc:literal;)*) => {
-        $(#[doc = $doc] pub const fn $method(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
+macro_rules! define_h2_config {
+    ($($field:ident: $ty:ty = $default:expr, $setter:ident($arg:ident) = $val:expr, $doc:literal;)*) => {
+        /// Security-hardened configuration for an [`H2Connection`].
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct H2Config { $(#[doc = $doc] pub $field: $ty,)* }
+        impl H2Config {
+            /// Creates a fail-closed HTTP/2 configuration with RFC 9113 defaults and DoS guards.
+            pub const fn new() -> Self { Self { $($field: $default,)* } }
+            $(#[doc = $doc] pub const fn $setter(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
+        }
+        impl Default for H2Config { fn default() -> Self { Self::new() } }
     };
 }
 
-impl H2Config {
-    /// Creates a fail-closed HTTP/2 configuration with RFC 9113 defaults and DoS guards.
-    pub const fn new() -> Self {
-        Self {
-            max_frame_size: MIN_MAX_FRAME_SIZE,
-            max_header_list_size: 65_536,
-            max_concurrent_streams: 100,
-            max_continuation_frames: 8,
-            max_rst_stream_per_conn: 100,
-            max_control_frames: 1_000,
-            initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
-            header_table_size: DEFAULT_HEADER_TABLE_SIZE,
-            header_security: SecureConfig::new(),
-            max_body: 16 * 1024 * 1024,
-            allow_h2c_upgrade: true,
-        }
-    }
-
-    config_setters! {
-        with_max_frame_size(v: u32) => max_frame_size = match v { ..MIN_MAX_FRAME_SIZE => MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE.. => MAX_MAX_FRAME_SIZE, v => v }, "Sets `max_frame_size`, clamped to RFC 9113 bounds `16_384..=16_777_215`.";
-        with_initial_window_size(v: u32) => initial_window_size = if v > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { v }, "Sets `initial_window_size`, clamped to `0..=2^31 - 1`.";
-        with_max_header_list_size(v: usize) => max_header_list_size = v, "Sets `max_header_list_size` (HPACK-bomb protection).";
-        with_max_concurrent_streams(v: u32) => max_concurrent_streams = v, "Sets `max_concurrent_streams`.";
-        with_max_continuation_frames(v: u32) => max_continuation_frames = v, "Sets `max_continuation_frames` (CONTINUATION flood protection).";
-        with_max_rst_stream_per_conn(v: u32) => max_rst_stream_per_conn = v, "Sets `max_rst_stream_per_conn` (CVE-2023-44487 Rapid Reset guard).";
-        with_max_control_frames(v: u32) => max_control_frames = v, "Sets `max_control_frames` (PING/SETTINGS/PRIORITY/empty-DATA flood guard).";
-        with_header_table_size(v: usize) => header_table_size = v, "Sets HPACK `header_table_size`.";
-        with_header_security(v: SecureConfig) => header_security = v, "Sets the `marbhttp-header-secure` [`SecureConfig`].";
-        with_max_body(v: u64) => max_body = v, "Sets the maximum allowed request body size in bytes.";
-        with_allow_h2c_upgrade(v: bool) => allow_h2c_upgrade = v, "Enables or disables HTTP/1.1 `Upgrade: h2c` cleartext upgrades.";
-    }
+define_h2_config! {
+    max_frame_size: u32 = MIN_MAX_FRAME_SIZE, with_max_frame_size(v) = match v { ..MIN_MAX_FRAME_SIZE => MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE.. => MAX_MAX_FRAME_SIZE, v => v }, "Maximum accepted frame payload size (`16_384..=16_777_215`, default `16_384`).";
+    max_header_list_size: usize = 65_536, with_max_header_list_size(v) = v, "Maximum decoded header list size in RFC 9113 §6.5.2 bytes (default `65_536`).";
+    max_concurrent_streams: u32 = 100, with_max_concurrent_streams(v) = v, "Maximum concurrent active remote streams (default `100`).";
+    max_continuation_frames: u32 = 8, with_max_continuation_frames(v) = v, "Maximum `CONTINUATION` frames allowed per header block (flood protection, default `8`).";
+    max_rst_stream_per_conn: u32 = 100, with_max_rst_stream_per_conn(v) = v, "Maximum `RST_STREAM` frames allowed per connection (CVE-2023-44487 Rapid Reset guard, default `100`).";
+    max_control_frames: u32 = 1_000, with_max_control_frames(v) = v, "Maximum consecutive control or empty `DATA` frames allowed without productive request/data progress (default `1_000`).";
+    initial_window_size: u32 = DEFAULT_INITIAL_WINDOW_SIZE, with_initial_window_size(v) = if v > MAX_WINDOW_SIZE { MAX_WINDOW_SIZE } else { v }, "Initial stream flow-control window size (`0..=2^31 - 1`, default `65_535`).";
+    header_table_size: usize = DEFAULT_HEADER_TABLE_SIZE, with_header_table_size(v) = v, "HPACK `SETTINGS_HEADER_TABLE_SIZE` upper bound (default `4096`).";
+    header_security: SecureConfig = SecureConfig::new(), with_header_security(v) = v, "`marbhttp-header-secure` policy applied to decoded HTTP/2 headers.";
+    max_body: u64 = 16 * 1024 * 1024, with_max_body(v) = v, "Maximum allowed request body size in bytes across `DATA` frames (default `16 MiB`).";
+    allow_h2c_upgrade: bool = true, with_allow_h2c_upgrade(v) = v, "Whether HTTP/1.1 `Upgrade: h2c` cleartext upgrades are permitted (default `true`).";
 }
 
 doc_enum! {
@@ -79,44 +49,6 @@ doc_enum! {
         HalfClosedRemote => "Remote peer sent `END_STREAM`; no further `DATA` or `HEADERS` allowed from remote.";
         HalfClosedLocal => "Local peer sent `END_STREAM`.";
         Closed => "Stream is closed.";
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BodyTracker {
-    expected: Option<u64>,
-    received: u64,
-    max_body: u64,
-}
-
-impl BodyTracker {
-    #[inline(always)]
-    const fn new(expected: Option<u64>, max_body: u64) -> Result<Self, H2Error> {
-        if let Some(cl) = expected {
-            if cl > max_body {
-                return Err(H2Error::BodyTooLarge);
-            }
-        }
-        Ok(Self { expected, received: 0, max_body })
-    }
-
-    #[inline(always)]
-    fn push(&mut self, len: usize) -> Result<(), H2Error> {
-        let n = len as u64;
-        match self.expected {
-            Some(cl) => ensure!(n <= cl - self.received, H2Error::ContentLengthMismatch),
-            None => ensure!(n <= self.max_body - self.received, H2Error::BodyTooLarge),
-        }
-        self.received += n;
-        Ok(())
-    }
-
-    #[inline(always)]
-    const fn finish(&self) -> Result<(), H2Error> {
-        match self.expected {
-            Some(cl) if self.received != cl => Err(H2Error::ContentLengthMismatch),
-            _ => Ok(()),
-        }
     }
 }
 
@@ -185,7 +117,9 @@ fn add_window(win: &mut i64, delta: i64) -> Result<(), H2Error> {
 
 impl H2Connection {
     /// Creates a new server-side [`H2Connection`] with the given [`H2Config`].
-    pub fn new(config: H2Config) -> Self {
+    pub fn new(mut config: H2Config) -> Self {
+        config.max_frame_size = config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE);
+        config.initial_window_size = config.initial_window_size.min(MAX_WINDOW_SIZE);
         Self {
             hpack: HpackDecoder::new(config.header_table_size),
             scratch: HeaderBlockScratch::new(),
@@ -465,7 +399,7 @@ impl H2Connection {
             return Err(e);
         }
         if is_trailers {
-            let res = validate_h2_trailers(&self.scratch, &self.config.header_security).and_then(|()| self.get_stream_mut(stream_id).map_or(Ok(()), |e| e.body.finish()));
+            let res = validate_h2_trailers(&self.scratch, &self.config.header_security).and_then(|()| self.get_stream_mut(stream_id).map_or(Ok(()), |e| e.body.finish().map_err(H2Error::from)));
             if let Err(e) = res {
                 self.remove_stream(stream_id);
                 return Err(e);
@@ -502,7 +436,7 @@ impl H2Connection {
         self.conn_recv_window -= flow_len;
         if let Err(e) = body_res {
             self.remove_stream(stream_id);
-            return Err(e);
+            return Err(e.into());
         }
         if data.is_empty() && !end_stream {
             self.record_control_frame()?;
