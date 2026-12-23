@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 use marbhttp_header::span::{parse_request_secure, Request as Http1Request, SecureStatus};
-use marbhttp_header_secure::{host_valid, parse_content_length, validate_method, value_control_free, Header as SpanHeader, SecureConfig, SecureError, SecureOutcome, Span, TE_TOKEN_CHARS};
+use marbhttp_header_secure::{
+    host_valid, normalized_eq_security, parse_content_length, stripped_eq_security, validate_method, value_control_free, Header as SpanHeader, SecureConfig, SecureError, SecureOutcome, Span, TE_TOKEN_CHARS,
+};
 
 use crate::error::H2Error;
 use crate::hpack::HeaderBlockScratch;
@@ -38,6 +40,22 @@ doc_enum! {
         StreamDelimited => "Message body is delimited by stream `END_STREAM` (no `content-length` header).";
     }
 }
+
+const PATH_CHAR: [u8; 256] = {
+    let (mut t, mut b) = ([0u8; 256], 0usize);
+    while b < 256 {
+        t[b] = match b as u8 {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1,
+            b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2,
+            b'%' => 3,
+            _ => 0,
+        };
+        b += 1;
+    }
+    t
+};
+
+const OBSCURED_SEC_NAMES: [&[u8]; 9] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade", b"keep-alive", b"proxy-connection", b"te"];
 
 const H2_NAME_CHAR: [u8; 256] = {
     let (mut t, mut b) = ([0u8; 256], 0usize);
@@ -135,23 +153,60 @@ impl H2ResponseHead {
 
 #[inline]
 fn write_regular_http1(headers: &[SpanHeader], buf: &[u8], out: &mut Vec<u8>) {
+    let mut cookies = 0usize;
     for h in headers {
-        for s in [h.name.as_slice(buf), b": ", h.value.as_slice(buf), b"\r\n"] {
+        if h.name.as_slice(buf) == b"cookie" {
+            cookies += 1;
+        }
+    }
+    for h in headers {
+        let name = h.name.as_slice(buf);
+        if cookies > 1 && name == b"cookie" {
+            continue;
+        }
+        for s in [name, b": ", h.value.as_slice(buf), b"\r\n"] {
             out.extend_from_slice(s);
         }
+    }
+    if cookies > 1 {
+        out.extend_from_slice(b"cookie: ");
+        let mut first = true;
+        for h in headers {
+            if h.name.as_slice(buf) == b"cookie" {
+                if !first {
+                    out.extend_from_slice(b"; ");
+                }
+                out.extend_from_slice(h.value.as_slice(buf));
+                first = false;
+            }
+        }
+        out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
 }
 
+#[cold]
+#[inline(never)]
+fn check_obscured_security_name(name: &[u8]) -> Result<(), H2Error> {
+    if OBSCURED_SEC_NAMES.iter().any(|&t| normalized_eq_security(name, t) || stripped_eq_security(name, t)) {
+        return Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+    }
+    Ok(())
+}
+
 #[inline]
-fn validate_h2_name_bytes(bytes: &[u8], strict_no_underscores: bool) -> Result<(), H2Error> {
+fn validate_h2_name_bytes(bytes: &[u8], full_name: &[u8], strict_no_underscores: bool) -> Result<(), H2Error> {
+    let mut has_us = false;
     for &b in bytes {
         match H2_NAME_CHAR[b as usize] {
             1 => {}
-            2 if !strict_no_underscores => {}
+            2 if !strict_no_underscores => has_us = true,
             2 => return Err(H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)),
             _ => return Err(H2Error::InvalidHeaderName),
         }
+    }
+    if has_us {
+        check_obscured_security_name(full_name)?;
     }
     Ok(())
 }
@@ -171,9 +226,9 @@ fn validate_h2_name(name: &[u8], cfg: &SecureConfig) -> Result<(), H2Error> {
                 continue;
             }
         }
-        validate_h2_name_bytes(&chunk, cfg.strict_no_underscores)?;
+        validate_h2_name_bytes(&chunk, name, cfg.strict_no_underscores)?;
     }
-    validate_h2_name_bytes(rem, cfg.strict_no_underscores)
+    validate_h2_name_bytes(rem, name, cfg.strict_no_underscores)
 }
 
 #[inline]
@@ -212,23 +267,66 @@ fn scheme_valid(s: &[u8]) -> bool {
     s == b"https" || s == b"http" || s.first().is_some_and(u8::is_ascii_alphabetic) && s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-/// Validates an HTTP/2 `:path` pseudo-header value using a 64-bit SWAR fast path.
+#[inline(always)]
+fn bad_pchar16(c: &[u8; 16]) -> bool {
+    let mut acc = 0u8;
+    for &b in c {
+        let a = (b | 0x20).wrapping_sub(b'a').saturating_sub(25);
+        let d = b.wrapping_sub(0x26).saturating_sub(25) | u8::from((b | 2) == b'>');
+        acc |= a.min(d).min(b ^ b'_');
+    }
+    acc != 0
+}
+
+#[cold]
+#[inline(never)]
+fn path_valid_slow(path: &[u8], allow_browser: bool) -> Result<(), H2Error> {
+    let mut i = 1usize;
+    while i < path.len() {
+        match PATH_CHAR[path[i] as usize] {
+            1 => i += 1,
+            2 if allow_browser => i += 1,
+            3 if path.get(i + 1..i + 3).is_some_and(|h| h[0].is_ascii_hexdigit() && h[1].is_ascii_hexdigit()) => i += 3,
+            _ => return Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)),
+        }
+    }
+    Ok(())
+}
+
+/// Validates an HTTP/2 `:path` pseudo-header value against RFC 3986 pchar rules aligned with `marbhttp-header-secure`.
 #[inline]
-fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), H2Error> {
+pub(crate) fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), H2Error> {
     ensure!(!path.is_empty(), H2Error::InvalidPseudoHeader);
     ensure!(path.len() <= cfg.max_target, H2Error::HeaderSecurity(SecureError::TargetTooLarge));
     if path == b"*" {
         return if method == b"OPTIONS" { Ok(()) } else { Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)) };
     }
     ensure!(path[0] == b'/' && !(path.len() > 1 && path[1] == b'/'), H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
-    let (chunks, rem) = path.as_chunks::<8>();
-    for &chunk in chunks {
-        let w = u64::from_ne_bytes(chunk);
-        let ok = (w & 0x8080_8080_8080_8080) == 0 && ((w.wrapping_add(0x5F5F_5F5F_5F5F_5F5F) & !w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080;
-        ensure!(ok, H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+    if path.len() >= 16 {
+        let (chunks, _) = path.as_chunks::<16>();
+        let mut fast_ok = true;
+        for c in chunks {
+            if bad_pchar16(c) {
+                fast_ok = false;
+                break;
+            }
+        }
+        if fast_ok {
+            let tail: &[u8; 16] = path[path.len() - 16..].try_into().unwrap();
+            if !bad_pchar16(tail) {
+                return Ok(());
+            }
+        }
+    } else if path[1..].iter().all(|&b| PATH_CHAR[b as usize] == 1) {
+        return Ok(());
     }
-    ensure!(rem.iter().all(|&b| (0x21..=0x7E).contains(&b)), H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
-    Ok(())
+    path_valid_slow(path, cfg.allow_browser_target)
+}
+
+#[inline]
+fn has_non_empty_port(auth: &[u8]) -> bool {
+    let ci = if auth.first() == Some(&b'[') { auth.iter().position(|&b| b == b']').map(|c| c + 1) } else { auth.iter().position(|&b| b == b':') };
+    ci.is_some_and(|c| auth.get(c) == Some(&b':') && c + 1 < auth.len())
 }
 
 /// Validates an HPACK-decoded HTTP/2 request header block against RFC 9113 §8.2/§8.3.1
@@ -286,7 +384,9 @@ pub fn validate_h2_request(scratch: &HeaderBlockScratch, cfg: &SecureConfig) -> 
     let method_span = method.ok_or(H2Error::InvalidPseudoHeader)?;
     let method_bytes = method_span.as_slice(buf);
     if method_bytes == b"CONNECT" {
-        ensure!(authority.is_some() && scheme.is_none() && path.is_none(), H2Error::InvalidPseudoHeader);
+        let auth_span = authority.ok_or(H2Error::InvalidPseudoHeader)?;
+        ensure!(scheme.is_none() && path.is_none(), H2Error::InvalidPseudoHeader);
+        ensure!(has_non_empty_port(auth_span.as_slice(buf)), H2Error::HeaderSecurity(SecureError::MalformedHost));
         ensure!(content_length.is_none(), H2Error::HeaderSecurity(SecureError::UnexpectedBody));
     } else {
         ensure!(scheme.is_some(), H2Error::InvalidPseudoHeader);

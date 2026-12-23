@@ -305,3 +305,173 @@ fn h2c_detection_settings_upgrade_and_hardening() {
         upg[..20].to_vec() => H2Error::Incomplete;
     }
 }
+
+#[test]
+fn security_smuggling_h2c_path_and_validation_alignment() {
+    let upg = |start: &str, extra: &str| format!("{start}\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n{extra}\r\n\r\n").into_bytes();
+
+    // CWE-444: reject body-bearing h2c upgrades on both entry points; allow CL: 0.
+    for body_hdr in ["Content-Length: 5", "Transfer-Encoding: chunked"] {
+        let raw = upg("POST /submit HTTP/1.1", body_hdr);
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &raw).unwrap_err(), H2Error::InvalidH2cUpgrade);
+        let mut preq = marbhttp_header::span::Request::default();
+        marbhttp_header::span::parse_request(&raw, &mut preq).unwrap();
+        assert_eq!(H2Connection::from_h2c_upgrade_request(H2Config::new(), &raw, &preq).unwrap_err(), H2Error::InvalidH2cUpgrade);
+    }
+    let (_, cl0_head, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &upg("POST /ok HTTP/1.1", "Content-Length: 0")).unwrap();
+    assert_eq!(cl0_head.content_length, Some(0));
+
+    // Absolute-form h2c target-to-path must never promote query strings into :path.
+    check_table! { |target: &str| {
+            let raw = upg(&format!("GET {target} HTTP/1.1"), "X-Test: 1");
+            let (c, h, _) = H2Connection::from_h2c_upgrade(H2Config::new(), &raw).unwrap();
+            h.path(c.header_scratch()).unwrap().to_vec()
+        };
+        "http://ex.com?/admin/secret" => b"/?/admin/secret".to_vec();
+        "http://ex.com?a=1&b=2" => b"/?a=1&b=2".to_vec();
+        "http://ex.com" => b"/".to_vec();
+        "http://ex.com/v1/items?next=/admin" => b"/v1/items?next=/admin".to_vec();
+    }
+
+    // :path pchar alignment (fragments, malformed %, browser target toggle).
+    let (strict, browser) = (SecureConfig::new(), SecureConfig::new().with_allow_browser_target(true));
+    check_table! { |(p, cfg): (&[u8], &SecureConfig)| validate_h2_request(&scratch_of(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", p)]), cfg).map(|_| ());
+        (b"/ok%20path%C3%A9?a=1", &strict) => Ok(());
+        (b"/0123456789abcdef%20ghij", &strict) => Ok(());
+        (b"/a#frag", &strict) => Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        (b"/0123456789abcdef#frag", &strict) => Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        (b"/bad%ZZ", &strict) => Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        (b"/bad%2", &strict) => Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        (b"/bad%", &strict) => Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        (b"/items[0]", &strict) => Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        (b"/items[0]", &browser) => Ok(());
+        (b"/0123456789abcdef{1}", &strict) => Err(H2Error::HeaderSecurity(SecureError::MalformedRequestTarget));
+        (b"/0123456789abcdef{1}", &browser) => Ok(());
+    }
+
+    // Lenient underscore mode still rejects obscured security/connection headers.
+    let lenient_us = SecureConfig::new().with_strict_no_underscores(false);
+    assert!(validate_h2_request(&scratch_of(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x_custom_id", b"1")]), &lenient_us).is_ok());
+    check_table! { |n: &[u8]| validate_h2_request(&scratch_of(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (n, b"1")]), &lenient_us).unwrap_err();
+        b"content_length" => H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName);
+        b"transfer_encoding" => H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName);
+        b"h_o_s_t" => H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName);
+        b"keep_alive" => H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName);
+        b"proxy_connection" => H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName);
+        b"c_o_n_n_e_c_t_i_o_n" => H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName);
+        b"u_p_g_r_a_d_e" => H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName);
+    }
+
+    // CONNECT requires non-empty port on :authority; multiple cookies fold in HTTP/1.1 translation.
+    check_table! { |auth: &[u8]| validate_h2_request(&scratch_of(&[(b":method", b"CONNECT"), (b":authority", auth)]), &strict).map(|_| ());
+        b"ex.com:443" => Ok(());
+        b"[::1]:8443" => Ok(());
+        b"ex.com" => Err(H2Error::HeaderSecurity(SecureError::MalformedHost));
+        b"ex.com:" => Err(H2Error::HeaderSecurity(SecureError::MalformedHost));
+        b"[::1]" => Err(H2Error::HeaderSecurity(SecureError::MalformedHost));
+        b"[::1]:" => Err(H2Error::HeaderSecurity(SecureError::MalformedHost));
+    }
+    let csc = scratch_of(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/"), (b"cookie", b"a=1"), (b"x-a", b"2"), (b"cookie", b"b=3")]);
+    let (chead, mut h1) = (validate_h2_request(&csc, &strict).unwrap(), Vec::new());
+    chead.write_http1(&csc, &mut h1).unwrap();
+    assert_eq!(h1, b"GET / HTTP/1.1\r\nhost: ex.com\r\nx-a: 2\r\ncookie: a=1; b=3\r\n\r\n");
+}
+
+#[test]
+fn flow_control_replenishment_stream_leaks_and_flood_guards() {
+    // Receive window replenishment allows > 65 KiB without stalling + padded-0 DATA accounts 1 pad-len byte.
+    let mut enc = HpackEncoder::default();
+    let req_blk = encode_req(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/big")]);
+    let mut conn = H2Connection::new(H2Config::new());
+    conn.feed_frame(&hdr_f(1, false, true, &req_blk)).unwrap();
+    let df = data_f(1, false, &vec![b'x'; 16_384]);
+    for _ in 0..5 {
+        let (ev, _) = conn.feed_frame(&df).unwrap();
+        assert!(matches!(ev, H2Event::Data { stream_id: 1, data, end_stream: false } if data.len() == 16_384));
+        conn.replenish_recv_window(0, 16_384).unwrap();
+        conn.replenish_recv_window(1, 16_384).unwrap();
+    }
+    assert_eq!((conn.conn_recv_window(), conn.stream_recv_window(1), conn.stream_send_window(1)), (65_535, Some(65_535), Some(65_535)));
+    let padded_zero: [u8; 14] = [0, 0, 5, 0, FrameFlags::PADDED, 0, 0, 0, 1, 0, b'a', b'b', b'c', b'd'];
+    conn.feed_frame(&padded_zero).unwrap();
+    assert_eq!((conn.conn_recv_window(), conn.stream_recv_window(1)), (65_530, Some(65_530)));
+    check_table! { |(sid, inc)| conn.replenish_recv_window(sid, inc);
+        (0, 0) => Err(H2Error::WindowOverflow);
+        (0, MAX_WINDOW_SIZE) => Err(H2Error::WindowOverflow);
+        (2, 100) => Err(H2Error::ProtocolError);
+        (3, 100) => Err(H2Error::ProtocolError);
+    }
+    // Idle even stream WINDOW_UPDATE is a PROTOCOL_ERROR.
+    assert_eq!(conn.feed_frame(&enc_f(&Frame::WindowUpdate { stream_id: 2, increment: 10 })), Err(H2Error::ProtocolError));
+
+    // Rejected streams must not leak max_concurrent_streams slots or accept DATA.
+    let mut c1 = H2Connection::new(H2Config::new().with_max_concurrent_streams(1).with_max_continuation_frames(1));
+    let bad_blk = encode_req(&mut HpackEncoder::new(0), &[(b":method", b"GET"), (b":path", b"/")]);
+    for sid in [1u32, 3, 5] {
+        assert_eq!(c1.feed_frame(&hdr_f(sid, false, true, &bad_blk)), Err(H2Error::InvalidPseudoHeader));
+        assert_eq!((c1.active_stream_count(), c1.stream_state(sid)), (0, StreamState::Closed));
+        assert_eq!(c1.feed_frame(&data_f(sid, false, b"smuggled")), Err(H2Error::StreamClosed));
+    }
+    c1.feed_frame(&hdr_f(7, false, false, &req_blk[..4])).unwrap();
+    c1.feed_frame(&enc_f(&Frame::Continuation { stream_id: 7, end_headers: false, header_block: &[] })).unwrap();
+    assert_eq!(c1.feed_frame(&enc_f(&Frame::Continuation { stream_id: 7, end_headers: false, header_block: &[] })), Err(H2Error::ContinuationLimitExceeded));
+    assert_eq!((c1.active_stream_count(), c1.feed_frame(&data_f(7, false, b"x"))), (0, Err(H2Error::StreamClosed)));
+    assert!(matches!(c1.feed_frame(&hdr_f(9, true, true, &req_blk)).unwrap().0, H2Event::RequestHeaders { stream_id: 9, .. }));
+    assert_eq!(c1.replenish_recv_window(1, 10), Err(H2Error::StreamClosed));
+
+    // Control-frame & empty-DATA flood guards (PING, SETTINGS, PRIORITY, Unknown, empty DATA) + streak reset.
+    let flood_frames = [
+        enc_f(&Frame::Ping { ack: false, opaque_data: [1; 8] }),
+        enc_f(&Frame::Settings { ack: false, payload: &[] }),
+        enc_f(&Frame::Priority { stream_id: 1, priority: PrioritySpec { exclusive: false, dependency: 0, weight: 1 } }),
+        enc_f(&Frame::Unknown { header: FrameHeader { length: 0, frame_type: FrameType::Unknown(0xEE), flags: 0, stream_id: 0 }, payload: &[] }),
+    ];
+    for frame in &flood_frames {
+        let mut fc = H2Connection::new(H2Config::new().with_max_control_frames(3));
+        for _ in 0..3 {
+            fc.feed_frame(frame).unwrap();
+        }
+        let err = fc.feed_frame(frame).unwrap_err();
+        assert_eq!((err, err.error_code()), (H2Error::ControlFrameLimitExceeded, ErrorCode::EnhanceYourCalm));
+    }
+    let mut ed = H2Connection::new(H2Config::new().with_max_control_frames(2));
+    ed.feed_frame(&hdr_f(1, false, true, &req_blk)).unwrap();
+    ed.feed_frame(&data_f(1, false, b"")).unwrap();
+    ed.feed_frame(&data_f(1, false, b"")).unwrap();
+    ed.feed_frame(&data_f(1, false, b"x")).unwrap(); // productive DATA resets streak
+    ed.feed_frame(&data_f(1, false, b"")).unwrap();
+    ed.feed_frame(&data_f(1, false, b"")).unwrap();
+    assert_eq!(ed.feed_frame(&data_f(1, false, b"")), Err(H2Error::ControlFrameLimitExceeded));
+}
+
+#[test]
+fn hpack_rfc7541_double_size_update_and_encoder_hash_sync() {
+    // RFC 7541 §4.2: shrink then grow before next block must emit BOTH updates so decoder evicts and stays in sync.
+    let (mut enc, mut dec) = (HpackEncoder::default(), HpackDecoder::default());
+    let h1 = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/one"), (b"x-custom", b"val-1")];
+    let b1 = encode_req(&mut enc, &h1);
+    assert_eq!(decode_vec(&mut dec, &b1).len(), h1.len());
+    assert!(!dec.dynamic_table().is_empty());
+
+    enc.set_max_table_size(0);
+    enc.set_max_table_size(4096);
+    let h2 = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"b.example"), (b":path", b"/two"), (b"x-custom", b"val-2")];
+    let b2 = encode_req(&mut enc, &h2);
+    let decoded = decode_vec(&mut dec, &b2);
+    assert_eq!(decoded, h2.iter().map(|&(n, v)| (n.to_vec(), v.to_vec())).collect::<Vec<_>>());
+    assert_eq!((dec.dynamic_table().max_size(), dec.dynamic_table().len()), (4096, 3));
+
+    // Reject 3+ consecutive dynamic table size updates at start of block.
+    let mut sc = HeaderBlockScratch::new();
+    assert_eq!(dec.decode_into(&[0x20, 0x20, 0x20, 0x82], &mut sc, 4096), Err(H2Error::InvalidDynamicTableSizeUpdate));
+
+    // Stress O(1) encoder dynamic table hash lookup across evictions, name-only hits, exact hits, and non-compressible values.
+    let (mut e2, mut d2) = (HpackEncoder::new(512), HpackDecoder::new(512));
+    for i in 0u32..40 {
+        let (k, v) = (format!("x-hdr-{}", i % 10), format!("val-{i:02}-\x00\x01"));
+        let hdrs = [(b":method".as_slice(), b"POST".as_slice()), (b":scheme", b"https"), (b":path", b"/"), (k.as_bytes(), v.as_bytes())];
+        let blk = encode_req(&mut e2, &hdrs);
+        let got = decode_vec(&mut d2, &blk);
+        assert_eq!(got, hdrs.iter().map(|&(n, v)| (n.to_vec(), v.to_vec())).collect::<Vec<_>>());
+    }
+}

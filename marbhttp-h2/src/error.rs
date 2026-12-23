@@ -78,6 +78,7 @@ define_h2_errors! {
     UnexpectedContinuation => ProtocolError, "HTTP/2 unexpected CONTINUATION frame", "Received an unexpected `CONTINUATION` frame without an open header block.";
     ContinuationLimitExceeded => EnhanceYourCalm, "HTTP/2 CONTINUATION frame limit exceeded", "Exceeded configured `max_continuation_frames` flood limit.";
     RapidResetLimitExceeded => EnhanceYourCalm, "HTTP/2 RST_STREAM rate limit exceeded", "Exceeded configured `max_rst_stream_per_conn` Rapid Reset limit (CVE-2023-44487).";
+    ControlFrameLimitExceeded => EnhanceYourCalm, "HTTP/2 control frame flood limit exceeded", "Exceeded configured `max_control_frames` flood limit.";
     MaxConcurrentStreamsExceeded => RefusedStream, "HTTP/2 maximum concurrent streams exceeded", "Exceeded configured `max_concurrent_streams` limit.";
     HeaderListTooLarge => ProtocolError, "HTTP/2 header list exceeds configured limit", "Decoded header list size exceeded configured `max_header_list_size`.";
     CompressionError => CompressionError, "HPACK compression error", "HPACK decoding or compression state error.";

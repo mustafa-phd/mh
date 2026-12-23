@@ -3,13 +3,13 @@
 
 use alloc::vec::Vec;
 use marbhttp_header::span::RequestN;
-use marbhttp_header_secure::{validate_request_headers_strict, TE_TOKEN_CHARS};
+use marbhttp_header_secure::{validate_request_headers_strict, SecureError, Span, TE_TOKEN_CHARS};
 
 use crate::conn::H2Config;
 use crate::error::H2Error;
 use crate::frame::{SettingsIter, CLIENT_PREFACE};
 use crate::hpack::{HeaderBlockScratch, HPACK_ENTRY_OVERHEAD};
-use crate::validate::{validate_h2_request, H2RequestHead};
+use crate::validate::{path_valid, H2RequestHead};
 
 /// Standard HTTP/1.1 `101 Switching Protocols` response for accepted `h2c` upgrades (RFC 7540 §3.2).
 pub const H2C_UPGRADE_RESPONSE: &[u8; 71] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
@@ -128,21 +128,25 @@ fn trim_ows(s: &[u8]) -> &[u8] {
 }
 
 #[inline]
-fn http1_target_to_h2_path(target: &[u8]) -> &[u8] {
+fn http1_target_to_h2_path(target: &[u8]) -> (&[u8], &[u8]) {
     if target.len() >= 7 && target[..7].eq_ignore_ascii_case(b"http://") {
         let rest = &target[7..];
-        rest.iter().position(|&b| b == b'/').map_or(b"/".as_slice(), |p| &rest[p..])
+        match rest.iter().position(|&b| b == b'/' || b == b'?') {
+            Some(p) if rest[p] == b'/' => (b"", &rest[p..]),
+            Some(q) => (b"/", &rest[q..]),
+            None => (b"/", b""),
+        }
     } else {
-        target
+        (b"", target)
     }
 }
 
 #[inline]
-fn push_checked(scratch: &mut HeaderBlockScratch, name: &[u8], value: &[u8], list_size: &mut usize, max_list_size: usize) -> Result<(), H2Error> {
-    let next = list_size.saturating_add(name.len().saturating_add(value.len()).saturating_add(HPACK_ENTRY_OVERHEAD));
+fn push_checked(scratch: &mut HeaderBlockScratch, name: &[u8], val_prefix: &[u8], value: &[u8], list_size: &mut usize, max_list_size: usize) -> Result<Span, H2Error> {
+    let next = list_size.saturating_add(name.len() + val_prefix.len() + value.len() + HPACK_ENTRY_OVERHEAD);
     ensure!(next <= max_list_size, H2Error::HeaderListTooLarge);
     *list_size = next;
-    scratch.push_raw(name, value)
+    Ok(scratch.push_raw_prefixed(name, val_prefix, value)?.value)
 }
 
 /// Stack-first buffer for decoded `HTTP2-Settings` payloads (avoids heap allocation for <= 60B settings).
@@ -181,42 +185,32 @@ impl SettingsBuf {
 /// Validates a pre-parsed HTTP/1.1 request, verifies `h2c` upgrade invariants, decodes `HTTP2-Settings`,
 /// and translates the request head into `scratch`.
 pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
-    raw: &[u8], req: &RequestN<N>, prevalidated_host: Option<marbhttp_header_secure::Span>, config: &H2Config, settings_out: &mut SettingsBuf, scratch: &mut HeaderBlockScratch,
+    raw: &[u8], req: &RequestN<N>, prevalidated: Option<(Option<Span>, bool, Option<u64>)>, config: &H2Config, settings_out: &mut SettingsBuf, scratch: &mut HeaderBlockScratch,
 ) -> Result<H2RequestHead, H2Error> {
     ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
     ensure!(req.version == 1, H2Error::InvalidH2cUpgrade);
-    let host_span = match prevalidated_host {
-        Some(h) => h,
-        None => validate_request_headers_strict(raw, req.headers_slice(), &config.header_security, Some(req.path), req.version, Some(req.method))?.host.ok_or(H2Error::InvalidH2cUpgrade)?,
+    let (host_opt, is_chunked, content_length) = match prevalidated {
+        Some(v) => v,
+        None => {
+            let meta = validate_request_headers_strict(raw, req.headers_slice(), &config.header_security, Some(req.path), req.version, Some(req.method))?;
+            (meta.host, meta.is_chunked, meta.content_length)
+        }
     };
+    let host_span = host_opt.ok_or(H2Error::InvalidH2cUpgrade)?;
+    ensure!(!is_chunked && content_length.is_none_or(|cl| cl == 0), H2Error::InvalidH2cUpgrade);
     let method = req.method_slice(raw);
     ensure!(method != b"CONNECT", H2Error::InvalidH2cUpgrade);
 
-    let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings) = (false, false, false, None);
-    for (name, value) in req.headers_iter(raw) {
-        if name.eq_ignore_ascii_case(b"connection") {
-            for t in value.split(|&b| b == b',').map(trim_ows) {
-                has_conn_upgrade |= t.eq_ignore_ascii_case(b"upgrade");
-                has_conn_settings |= t.eq_ignore_ascii_case(b"http2-settings");
-            }
-        } else if name.eq_ignore_ascii_case(b"upgrade") {
-            for t in value.split(|&b| b == b',').map(trim_ows) {
-                ensure!(!t.eq_ignore_ascii_case(b"h2"), H2Error::InvalidH2cUpgrade);
-                has_upgrade_h2c |= t.eq_ignore_ascii_case(b"h2c");
-            }
-        } else if name.eq_ignore_ascii_case(b"http2-settings") {
-            ensure!(http2_settings.is_none(), H2Error::InvalidH2cUpgrade);
-            http2_settings = Some(trim_ows(value));
-        }
-    }
-    ensure!(has_conn_upgrade && has_conn_settings && has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
-    settings_out.decode_from(http2_settings.ok_or(H2Error::InvalidH2cUpgrade)?, config.max_frame_size)?;
-
     scratch.clear();
     let (mut list_size, max_list) = (0usize, config.max_header_list_size);
-    for (n, v) in [(b":method".as_slice(), method), (b":scheme", b"http"), (b":authority", host_span.as_slice(raw)), (b":path", http1_target_to_h2_path(req.path_slice(raw)))] {
-        push_checked(scratch, n, v, &mut list_size, max_list)?;
-    }
+    let method_span = push_checked(scratch, b":method", b"", method, &mut list_size, max_list)?;
+    let scheme_span = push_checked(scratch, b":scheme", b"", b"http", &mut list_size, max_list)?;
+    let authority_span = push_checked(scratch, b":authority", b"", host_span.as_slice(raw), &mut list_size, max_list)?;
+    let (path_pre, path_tail) = http1_target_to_h2_path(req.path_slice(raw));
+    let path_span = push_checked(scratch, b":path", path_pre, path_tail, &mut list_size, max_list)?;
+    path_valid(path_span.as_slice(scratch.buffer()), method, &config.header_security)?;
+
+    let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings) = (false, false, false, None);
     let (mut stack_name, mut heap_name) = ([0u8; 256], Vec::new());
     for (name, value) in req.headers_iter(raw) {
         let lower: &[u8] = if name.len() <= stack_name.len() {
@@ -229,17 +223,36 @@ pub(crate) fn validate_and_extract_h2c_upgrade<const N: usize>(
             heap_name.extend(name.iter().map(u8::to_ascii_lowercase));
             &heap_name
         };
-        if matches!(lower, b"connection" | b"upgrade" | b"http2-settings" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"host") {
-            continue;
-        }
-        let val = trim_ows(value);
-        if lower == b"te" {
-            if val.eq_ignore_ascii_case(b"trailers") {
-                push_checked(scratch, b"te", b"trailers", &mut list_size, max_list)?;
+        match lower {
+            b"connection" => {
+                for t in value.split(|&b| b == b',').map(trim_ows) {
+                    has_conn_upgrade |= t.eq_ignore_ascii_case(b"upgrade");
+                    has_conn_settings |= t.eq_ignore_ascii_case(b"http2-settings");
+                }
             }
-            continue;
+            b"upgrade" => {
+                for t in value.split(|&b| b == b',').map(trim_ows) {
+                    ensure!(!t.eq_ignore_ascii_case(b"h2"), H2Error::InvalidH2cUpgrade);
+                    has_upgrade_h2c |= t.eq_ignore_ascii_case(b"h2c");
+                }
+            }
+            b"http2-settings" => {
+                ensure!(http2_settings.is_none(), H2Error::InvalidH2cUpgrade);
+                http2_settings = Some(trim_ows(value));
+            }
+            b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"host" => {}
+            b"te" => {
+                if trim_ows(value).eq_ignore_ascii_case(b"trailers") {
+                    push_checked(scratch, b"te", b"", b"trailers", &mut list_size, max_list)?;
+                }
+            }
+            _ => {
+                push_checked(scratch, lower, b"", trim_ows(value), &mut list_size, max_list)?;
+            }
         }
-        push_checked(scratch, lower, val, &mut list_size, max_list)?;
     }
-    validate_h2_request(scratch, &config.header_security)
+    ensure!(has_conn_upgrade && has_conn_settings && has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
+    ensure!(scratch.len() <= config.header_security.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
+    settings_out.decode_from(http2_settings.ok_or(H2Error::InvalidH2cUpgrade)?, config.max_frame_size)?;
+    Ok(H2RequestHead { method: method_span, scheme: Some(scheme_span), authority: Some(authority_span), path: Some(path_span), host: None, content_length, regular_start: 4, header_count: scratch.len() })
 }

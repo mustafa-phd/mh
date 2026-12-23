@@ -103,6 +103,16 @@ const fn build_tables() -> HuffmanTables {
 
 static TABLES: HuffmanTables = build_tables();
 
+/// Packed `(code | (bits << 32))` table for single-lookup Huffman encoding.
+const HUFFMAN_ENC: [u64; 256] = {
+    let (mut t, mut i) = ([0u64; 256], 0usize);
+    while i < 256 {
+        t[i] = (HUFFMAN_CODES[i] as u64) | ((HUFFMAN_LENS[i] as u64) << 32);
+        i += 1;
+    }
+    t
+};
+
 /// Returns the exact byte length of `input` when RFC 7541 Huffman-encoded.
 #[inline]
 pub fn huffman_encoded_len(input: &[u8]) -> usize {
@@ -114,9 +124,10 @@ pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
     out.reserve(input.len());
     let (mut acc, mut acc_bits) = (0u64, 0u32);
     for &b in input {
-        let bits = HUFFMAN_LENS[b as usize];
-        acc = (acc << bits) | (HUFFMAN_CODES[b as usize] as u64);
-        acc_bits += bits as u32;
+        let entry = HUFFMAN_ENC[b as usize];
+        let bits = (entry >> 32) as u32;
+        acc = (acc << bits) | (entry & 0xFFFF_FFFF);
+        acc_bits += bits;
         if acc_bits >= 32 {
             acc_bits -= 32;
             out.extend_from_slice(&((acc >> acc_bits) as u32).to_be_bytes());
@@ -130,6 +141,44 @@ pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
         let pad = 8 - acc_bits;
         out.push(((acc << pad) | ((1u64 << pad) - 1)) as u8);
     }
+}
+
+/// Single-pass Huffman encoder that writes into `out` only if the encoded length is `< max_len`.
+/// Returns `Some(encoded_len)` on success, or `None` (rolling back `out`) if the encoded output reaches `max_len`.
+#[inline]
+pub(crate) fn huffman_encode_shorter(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let (start, limit) = (out.len(), input.len());
+    let mut written = 0usize;
+    let (mut acc, mut acc_bits) = (0u64, 0u32);
+    for &b in input {
+        let entry = HUFFMAN_ENC[b as usize];
+        let bits = (entry >> 32) as u32;
+        acc = (acc << bits) | (entry & 0xFFFF_FFFF);
+        acc_bits += bits;
+        if acc_bits >= 32 {
+            written += 4;
+            if written >= limit {
+                out.truncate(start);
+                return None;
+            }
+            acc_bits -= 32;
+            out.extend_from_slice(&((acc >> acc_bits) as u32).to_be_bytes());
+        }
+    }
+    let tail_bytes = (acc_bits as usize).div_ceil(8);
+    if written + tail_bytes >= limit {
+        out.truncate(start);
+        return None;
+    }
+    while acc_bits >= 8 {
+        acc_bits -= 8;
+        out.push((acc >> acc_bits) as u8);
+    }
+    if acc_bits > 0 {
+        let pad = 8 - acc_bits;
+        out.push(((acc << pad) | ((1u64 << pad) - 1)) as u8);
+    }
+    Some(written + tail_bytes)
 }
 
 #[cold]
