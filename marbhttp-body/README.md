@@ -36,29 +36,23 @@ yields).
   zero-allocation in-place chunked decoders compacting payloads into `&buf[..decoded_len]`
   while preserving trailers and pipelined bytes.
 - `ChunkedDecoder` / `ClDecoder` / `CloseDelimitedDecoder`: mode-specific pull (lazy) decoders, the
-  Normal lazy body API. Recommended entry point is `step(buf)`
-  returning `Result<Step<'a>, BodyError>` (`#[must_use]`), where
-  every non-fatal variant (`Step::Data { data, consumed }`,
-  `Step::End { trailers, consumed }`,
-  `Step::Incomplete { consumed }`) carries the exact input byte
-  count to advance the caller's cursor by, and `?` exits only on
-  fatal protocol errors. The deprecated `next_frame` / `last_advance()`
-  methods remain intact on `ChunkedDecoder` and `ClDecoder` for backward
-  compatibility (`CloseDelimitedDecoder` uses `step()` and `finish_eof()`
-  only; same buffer
-  model: keep ONE contiguous input buffer, pass `&buf[cursor..]`,
-  and advance by `consumed` / `last_advance()` after each frame
-  AND after `Incomplete`). State is
-  explicit scalars only: chunk remaining, total decoded,
-  trailer progress. Chunk data advances by the available
+  Normal lazy body API. Entry points are `step(buf)` returning
+  `Result<Step<'a>, BodyError>` (`#[must_use]`), where every non-fatal variant
+  (`Step::Data { data, consumed }`, `Step::End { trailers, consumed }`,
+  `Step::Incomplete { consumed }`) carries the exact input byte count to
+  advance the caller's cursor by, and `finish_eof(&mut self)` to finalize at
+  EOF (standardized across all decoders). Keep ONE contiguous input buffer,
+  pass `&buf[cursor..]`, and advance by `consumed` after each step
+  (including `Incomplete`). State is explicit scalars only: chunk remaining,
+  total decoded, trailer progress. Chunk data advances by the available
   slice; only small frames rescan (size line bounded by
   16 + 1 + `max_extension` + CRLF; terminator 2 bytes;
   trailer lines bounded by `max_trailers` x
   `max_trailer_line`). A chunk declaring more than the
   remaining `max_body` allowance is `BodyTooLarge` at its size
   line. No empty Data frame is ever yielded.
-- `Step<'a>` / `Frame<'a>`: pull API output enums (`Step` is
-  `#[must_use]` and carries `consumed: usize` on every variant).
+- `Step<'a>`: pull API output enum (`#[must_use]`, carrying `consumed: usize`
+  on every variant). `BodyError` and `BodyConfig` are `#[non_exhaustive]`.
 - `BodyConfig::new().with_*()`: `const fn` fluent builders
   (`with_max_body`, `with_max_extension`, `with_strict_crlf`,
   `with_max_trailers`, `with_max_trailer_line`) alongside the
@@ -74,8 +68,8 @@ yields).
   overhead reaching 100 KiB while decoded data stays below a
   quarter of input is `OverheadTooLarge` (per-piece caps bound
   each extension and trailer; this bounds their total).
-- `TrailerIter::new(raw, config)` and `for_each_trailer_line(raw, config, f)`:
-  zero-allocation iterator and visitor over a raw trailer block (syntax-level:
+- `TrailerIter::new(raw, config)`:
+  zero-allocation iterator over a raw trailer block (syntax-level:
   colon, non-empty name, OWS trimming, line and count limits). Secure trailer
   policy lives in `marbhttp-body-secure`, not here.
 

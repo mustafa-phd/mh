@@ -26,7 +26,7 @@ def! {
     fn run(data: &[u8]) {
         let (scfg, full, mut eb, mut ip, mut ips) = (SecureBodyConfig::default(), data.len().max(1), Vec::new(), data.to_vec(), data.to_vec());
         let eager = decode_secure_chunked_with_trailers(data, &scfg, |s| eb.extend_from_slice(s)).map(|d| (eb, d.trailers.to_vec(), d.consumed));
-        let (mut d1, mut d2, mut du) = (SecureChunkedDecoder::new(scfg), SecureChunkedDecoder::new(scfg), SecureBodyDecoder::new(SecureFraming::Chunked, scfg).unwrap());
+        let (mut d1, mut d2, mut du) = (SecureChunkedDecoder::new(scfg), SecureChunkedDecoder::new(scfg), SecureBodyDecoder::new(Framing::Chunked, scfg).unwrap());
         let ip_res = decode_secure_chunked_in_place(&mut ip, &scfg).map(|d| (d.body(&ip).to_vec(), d.trailers(&ip).to_vec(), d.consumed));
         let ips_res = match SecureInPlaceChunkedDecoder::new(scfg).step(&mut ips) {
             Ok(InPlaceStep::End { written, consumed, trailers_start, trailers_end }) => Ok((ips[..written].to_vec(), ips[trailers_start..trailers_end].to_vec(), consumed)),
@@ -48,7 +48,7 @@ def! {
         let (co, _, p) = pull(&mut cp, data, full, SecureClDecoder::step, |_| Ok(())).unwrap();
         assert_eq!((co.as_slice(), p), (decode_secure_cl(data, cl, &scfg).unwrap(), data.len()));
         let mut cd = SecureCloseDelimitedDecoder::new(scfg); let _ = (cd.step(data), cd.finish_eof());
-        if let Ok(mut u) = SecureBodyDecoder::new(SecureFraming::ContentLength(cl), scfg) { let _ = (u.step(data), u.reset(SecureFraming::CloseDelimited), u.step(data), u.finish_eof()); }
+        if let Ok(mut u) = SecureBodyDecoder::new(Framing::ContentLength(cl), scfg) { let _ = (u.step(data), u.reset(Framing::CloseDelimited), u.step(data), u.finish_eof()); }
     }
 }
 fuzz_target!(|data: &[u8]| run(data));

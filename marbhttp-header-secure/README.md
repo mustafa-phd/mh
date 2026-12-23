@@ -25,9 +25,6 @@ its spans to it.)
   request validation over spans already syntax-validated by
   `marbhttp-header`'s parser in the same call (skips redundant syntax
   re-checks; framing checks are never skipped).
-- `validate_request_headers(...)` *(deprecated)*: legacy shim forwarding to
-  `validate_request_headers_strict` (`trusted = false`) or
-  `validate_preparsed_request_headers` (`trusted = true`).
 - `validate_response_headers(buf, headers, config, version, status)` and
   `validate_preparsed_response_headers(buf, headers, config, version, status)`:
   fail-closed and preparsed response header validators.
@@ -37,15 +34,19 @@ its spans to it.)
   `should_keep_alive` / `should_keep_alive_request` /
   `should_keep_alive_response` / `should_keep_alive_without_body` and
   `is_protocol_upgrade`.
-- `SecureConfig` (`SecureConfig::new()` / `Default::default()` plus
-  `const fn with_*` fluent builders) defaults: `max_head` 65536, `max_headers`
-  48, `max_name` 256, `max_value` 65536, `strict_no_underscores`
-  true, `allow_te_list` false, `strict_crlf` true,
+- `SecureConfig` (`#[non_exhaustive]`, `SecureConfig::new()` /
+  `Default::default()` plus `const fn with_*` fluent builders) defaults:
+  `max_head` 65536, `max_headers` 48, `max_name` 256, `max_value` 65536,
+  `strict_no_underscores` true, `allow_te_list` false, `strict_crlf` true,
   `max_leading_empty_lines` 1, `max_content_length` 2^63 - 1,
-  `allow_any_method` false, `max_target` 65536,
-  `allow_browser_target` false. `marbhttp_header::span::parse_request_secure_default`
-  scales `max_headers` to the request's capacity N; an explicit
-  config's `max_headers` is clamped by N.
+  `allow_any_method` false, `max_target` 65536, `allow_browser_target` false,
+  plus opt-in response leniency flags aligned with `SpanConfig`
+  (`allow_spaces_after_header_name_in_responses`,
+  `allow_multiple_spaces_in_response_status_delimiters`,
+  `allow_relaxed_header_values`, all `false` by default).
+  `marbhttp_header::span::parse_request_secure_default` scales `max_headers`
+  to the request's capacity N; an explicit config's `max_headers` is clamped
+  by N. `SecureError` and `ParseError` are `#[non_exhaustive]`.
 
 ## Security contract
 
