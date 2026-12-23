@@ -37,9 +37,9 @@ no trailing whitespace before CRLF, no trailer handling).
 
 Two APIs live in this crate, and they are NOT the same parser:
 
-1. Strict API: `marbhttp_header::Request`, `marbhttp_header::Response`, `marbhttp_header::Header`,
-   `marbhttp_header::ParserConfig`, `marbhttp_header::parse_headers`, `marbhttp_header::parse_chunk_size`.
-   Stable types, errors, and Partial semantics. Use it as `use marbhttp_header::{Request, EMPTY_HEADER, Status};`.
+1. Strict API: `marbhttp_header::Request`, `marbhttp_header::Response` (including `parse_with_uninit_headers` on both), `marbhttp_header::Header`,
+   `marbhttp_header::ParserConfig` (both `&mut self` setters and `const fn with_*` builders plus getters), `marbhttp_header::parse_headers`, `marbhttp_header::parse_chunk_size`.
+   Stable types, `#[non_exhaustive]` errors, and Partial semantics. Use it as `use marbhttp_header::{Request, EMPTY_HEADER, Status};`.
 
 2. Span API: `marbhttp_header::span::parse_request(buf, &mut Request)` and
    `marbhttp_header::span::parse_response(buf, &mut Response)` (plus
@@ -87,7 +87,7 @@ secure mode.
   on truncation; only clean truncation is `Incomplete`);
   count == 0 on error; head >1 MiB rejected (buffer may be
   larger); 49th header is
-  `Invalid` in syntax. Normal does NOT do framing
+  `TooManyHeaders` in syntax. Normal does NOT do framing
   (duplicates, CL/TE, Host, target, known-method whitelist,
   strict CRLF) — that is Secure only, or Normal would cost
   what Secure costs.
@@ -243,13 +243,11 @@ Read `SECURITY.md` for the full threat model. Short version:
   CL/TE, CL+TE, HTTP/1.0 TE rejection, underscore rules, and RFC 9112
   §6.3 status checks (`1xx`, `204`, `304` with `Content-Length` or
   `Transfer-Encoding` return `SecureError::UnexpectedBody`), resetting
-  `ResponseN<N>` on any error. Pass `&SecureResponseOutcome` directly
-  to `marbhttp_body_secure::framing_from_secure_response_outcome` to
-  determine body framing (`1xx`/`204`/`304` -> `NoBody`, else `Chunked`,
-  `ContentLength`, or `CloseDelimited`). Note that responses to `HEAD`
-  requests and `2xx` responses to `CONNECT` requests also have no
-  message body per RFC 9112 §6.3; because the response head alone does
-  not carry the request method, callers must handle those cases.
+  `ResponseN<N>` on any error. Pass `&SecureResponseOutcome` and the
+  originating `RequestMethod` directly to
+  `marbhttp_body_secure::framing_from_secure_response_outcome(&outcome, method)`
+  to determine body framing (`HEAD`, `2xx` `CONNECT`, and `1xx`/`204`/`304`
+  -> `NoBody`, else `Chunked`, `ContentLength`, or `CloseDelimited`).
 
   ```rust
   use marbhttp_header::span::{
@@ -263,8 +261,8 @@ Read `SECURITY.md` for the full threat model. Short version:
           assert_eq!(outcome.code, 200);
           assert_eq!(outcome.content_length, Some(5));
           assert_eq!(resp.reason_slice(raw), b"OK");
-          // Pass `&outcome` to `marbhttp_body_secure::framing_from_secure_response_outcome(&outcome)`
-          // (remembering that HEAD and 2xx CONNECT responses never carry a body).
+          // Pass `&outcome` and the request method to
+          // `marbhttp_body_secure::framing_from_secure_response_outcome(&outcome, RequestMethod::Other)`.
       }
       SecureResponseStatus::Partial => { /* read more bytes */ }
   }
@@ -324,9 +322,9 @@ assert!(matches!(parse_request_secure_default_resume(raw, &mut req, &mut cur)?, 
   phrase, header name, and header value),
   so a single huge line trickled byte by byte is scanned
   once across all calls, not once per call.
-- Parser-produced cursors only: a forged cursor is memory-safe
-  (all reads bounds-checked, count validated against the cap)
-  but its verdicts are unspecified.
+- Opaque cursor: `ParseCursor` encapsulates its internal state
+  (construct with `ParseCursor::new()` / `Default::default()`, reset with
+  `cur.reset()`), so callers cannot forge internal offsets.
 
 ## SIMD support matrix
 

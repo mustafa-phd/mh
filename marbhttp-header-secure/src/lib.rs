@@ -82,24 +82,27 @@ macro_rules! pub_enums {
 }
 pub_enums! {
     /// Syntax-parse failure, mirroring `marbhttp-header::Error`.
-    enum ParseError { Incomplete, Invalid, TooManyHeaders }
+    #[non_exhaustive]
+    enum ParseError { Incomplete, Invalid }
     /// Result of `parse_request_secure`.
     enum SecureStatus { Complete(SecureOutcome), Partial }
     /// Result of `parse_response_secure`.
     enum SecureResponseStatus { Complete(SecureResponseOutcome), Partial }
     /// Security-relevant header-name classification returned by [`classify_name`].
+    #[doc(hidden)]
     enum NameKind { Other, Host, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
 }
 
 macro_rules! define_secure_config {
     ($($f:ident: $t:ty = $d:expr, $w:ident, $doc:literal;)*) => {
         /// Tunable fail-closed configuration for secure HTTP/1.x head validation.
+        #[non_exhaustive]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureConfig { $(#[doc = $doc] pub $f: $t,)* }
         impl SecureConfig {
             /// Creates a fail-closed configuration with default security limits.
             pub const fn new() -> Self { Self { $($f: $d,)* } }
             /// Returns `true` if any response leniency option is enabled.
-            pub const fn has_response_leniency(&self) -> bool { self.allow_spaces_after_response_header_name || self.allow_multiple_spaces_in_response_status || self.allow_relaxed_response_header_values }
+            pub const fn has_response_leniency(&self) -> bool { self.allow_spaces_after_header_name_in_responses || self.allow_multiple_spaces_in_response_status_delimiters || self.allow_relaxed_header_values }
             $(#[doc = $doc] pub const fn $w(mut self, $f: $t) -> Self { self.$f = $f; self })*
         }
         impl Default for SecureConfig { fn default() -> Self { Self::new() } }
@@ -118,17 +121,17 @@ define_secure_config! {
     allow_any_method: bool = false, with_allow_any_method, "Accept any token method instead of the nine known methods (default false).";
     max_target: usize = 65_536, with_max_target, "Maximum request-target length in bytes (default 65,536).";
     allow_browser_target: bool = false, with_allow_browser_target, "Accept extra unencoded printable browser target chars (default false).";
-    allow_spaces_after_response_header_name: bool = false, with_allow_spaces_after_response_header_name, "Accept spaces/tabs before `:` in responses (default false).";
-    allow_multiple_spaces_in_response_status: bool = false, with_allow_multiple_spaces_in_response_status, "Accept multiple SP in response status lines (default false).";
-    allow_relaxed_response_header_values: bool = false, with_allow_relaxed_response_header_values, "Accept non-dangerous control bytes in response values (default false).";
+    allow_spaces_after_header_name_in_responses: bool = false, with_allow_spaces_after_header_name_in_responses, "Accept spaces/tabs before `:` in responses (default false).";
+    allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters, "Accept multiple SP in response status lines (default false).";
+    allow_relaxed_header_values: bool = false, with_allow_relaxed_header_values, "Accept non-dangerous control bytes in response values (default false).";
 }
 
 macro_rules! define_secure_error {
     ($($(#[$a:meta])* $v:ident => $msg:literal;)*) => {
         /// Granular rejection error from secure HTTP/1.x head validation.
+        #[non_exhaustive]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SecureError { Parse(ParseError), $($(#[$a])* $v,)* }
         impl core::fmt::Display for SecureError {
-            #[allow(deprecated)]
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 match self { Self::Parse(e) => core::fmt::Display::fmt(e, f), $(Self::$v => f.write_str($msg),)* }
             }
@@ -143,8 +146,6 @@ define_secure_error! {
     ContentLengthAndTransferEncoding => "conflicting Content-Length and Transfer-Encoding headers";
     DuplicateHost => "duplicate Host header";
     MissingHost => "missing Host header";
-    #[deprecated(since = "0.1.1", note = "unused variant; no parser or validator constructs it")]
-    MissingBodyLength => "missing body length header";
     UnknownMethod => "unknown HTTP method";
     MalformedMethod => "malformed HTTP method";
     HostAuthorityMismatch => "Host header does not match request-target authority";
@@ -179,7 +180,7 @@ macro_rules! m {
 }
 
 m!(items
-    impl core::fmt::Display for ParseError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { Self::Incomplete => "incomplete HTTP message", Self::Invalid => "invalid HTTP syntax", Self::TooManyHeaders => "too many HTTP headers" }) } }
+    impl core::fmt::Display for ParseError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { Self::Incomplete => "incomplete HTTP message", Self::Invalid => "invalid HTTP syntax" }) } }
     impl core::error::Error for ParseError {}
     /// 1-byte bitfield of `Connection` header tokens observed during validation.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ConnectionSignals(u8);
@@ -194,7 +195,7 @@ m!(items
     }
     #[inline] const fn no_body_status(c: u16) -> bool { c < 200 || c == 204 || c == 304 }
     /// Case-insensitive ASCII byte equality.
-    #[inline] pub fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool { a.eq_ignore_ascii_case(b) }
+    #[doc(hidden)] #[inline] pub fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool { a.eq_ignore_ascii_case(b) }
 );
 
 /// Canonical internal SWAR helpers shared across workspace crates.
@@ -333,7 +334,7 @@ m!(items
         }
     }
     /// Trims SP/TAB from both ends of a span; returns `(offset, length)`.
-    #[inline(always)] pub fn trim_span(buf: &[u8], off: usize, len: usize) -> (usize, usize) { let (t, s) = trim_slice(&buf[off..off + len], off); (s, t.len()) }
+    #[doc(hidden)] #[inline(always)] pub fn trim_span(buf: &[u8], off: usize, len: usize) -> (usize, usize) { let (t, s) = trim_slice(&buf[off..off + len], off); (s, t.len()) }
     #[cold] #[inline(never)] fn trim_slice_slow(sl: &[u8], off: usize) -> (&[u8], usize) {
         let ows = |b: &u8| !matches!(b, b' ' | b'\t');
         let s = sl.iter().position(ows).unwrap_or(sl.len());
@@ -595,11 +596,13 @@ pub fn te_chunked(v: &[u8], allow_list: bool) -> bool {
     !v.is_empty() && ok && cnt <= 1 && eq_ignore_case(last, b"chunked")
 }
 /// Compares `name` against `target` after replacing `_` with `-` and ASCII lower-casing.
+#[doc(hidden)]
 pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool {
     let norm = |a: u8| if a == b'_' { b'-' } else { a.to_ascii_lowercase() };
     n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| norm(a) == b.to_ascii_lowercase())
 }
 /// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
+#[doc(hidden)]
 pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool {
     let mut ti = 0;
     let ok = n.iter().all(|&b| {
@@ -735,6 +738,7 @@ pub fn value_control_free(v: &[u8]) -> bool {
     v.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 || value_control_free_scalar(v)
 }
 /// Pure header-name classifier: returns `(has_underscore, NameKind)`.
+#[doc(hidden)]
 #[inline]
 pub fn classify_name(buf: &[u8], name: Span) -> (bool, NameKind) {
     let (o, l) = (name.off as usize, name.len as usize);
@@ -754,7 +758,7 @@ m!(bits FS_RESP=0, FS_NO_US=1, FS_TE_LIST=2, FS_BR=3, FS_CRLF=4, FS_CL=5, FS_TE=
 
 m!(items
     /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
-    #[derive(Clone, Debug)] pub struct FramingState { crlf_ok: bool, error: Option<SecureError>, flags: u16, max_name: u32, max_value: u32, max_cl: u64, max_target: usize, cl_value: u64, host_span: Span, upgrade_span: Span }
+    #[doc(hidden)] #[derive(Clone, Debug)] pub struct FramingState { crlf_ok: bool, error: Option<SecureError>, flags: u16, max_name: u32, max_value: u32, max_cl: u64, max_target: usize, cl_value: u64, host_span: Span, upgrade_span: Span }
     #[inline(always)] fn match_conn_fast(v: &[u8]) -> u16 {
         const L4: u32 = 0x2020_2020;
         match v.len() {
@@ -953,7 +957,7 @@ m!(items
                 continue;
             }
             let (vb, s) = trim_slice(&buf[vo..vo + vl], vo);
-            let ok = if resp && cfg.allow_relaxed_response_header_values { !vb.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) }
+            let ok = if resp && cfg.allow_relaxed_header_values { !vb.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) }
                 else if vb.len() <= 16 { (s + 16 <= buf.len() && !m!(mnz bad_val(m!(c16 buf, s)), vb.len())) || value_control_free_scalar(vb) }
                 else { scan_ge16(vb, bad_val) || value_control_free_scalar(vb) };
             chk!(ok, SecureError::MalformedHeaderValue);
@@ -979,9 +983,6 @@ pub_validators! {
     fn validate_response_headers(b: &[u8], h: &[Header], c: &SecureConfig, v: u8, s: Option<u16>) => validate_headers_loop::<false>(b, h, c, v, Err(s));
     /// Response framing validator over spans already syntax-validated by `marbhttp-header`.
     fn validate_preparsed_response_headers(b: &[u8], h: &[Header], c: &SecureConfig, v: u8, s: Option<u16>) => validate_headers_loop::<true>(b, h, c, v, Err(s));
-    /// Deprecated request validator shim; use `validate_request_headers_strict` or `validate_preparsed_request_headers`.
-    #[deprecated(since = "0.1.1", note = "use validate_request_headers_strict or validate_preparsed_request_headers")]
-    fn validate_request_headers(b: &[u8], h: &[Header], c: &SecureConfig, p: Option<Span>, v: u8, m: Option<Span>, t: bool) => if t { validate_headers_loop::<true>(b, h, c, v, Ok((m, p))) } else { validate_headers_loop::<false>(b, h, c, v, Ok((m, p))) };
     /// Fail-closed request header validator over already-parsed spans.
     fn validate_request_headers_strict(b: &[u8], h: &[Header], c: &SecureConfig, p: Option<Span>, v: u8, m: Option<Span>) => validate_headers_loop::<false>(b, h, c, v, Ok((m, p)));
     /// Request framing validator over spans already syntax-validated by `marbhttp-header`.
@@ -1090,18 +1091,17 @@ mod tests {
             for n in toks(b"Con_nection _Connection HTTP2_Settings Up_grade Content_Length Transfer_Encoding H_ost") { let b = qhdr(&[n, b": val\r\n"].concat()); assert_eq!((req(&b, &lus, 1, false), feed(&b, &lus, 1, None)), (Err(UnderscoreInHeaderName), Err(UnderscoreInHeaderName))); };
             for len in (0..=16usize).chain([17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 217]) { let base = vec![b'a'; len]; assert!(value_control_free(&base)); for pos in (len > 0).then(|| [0, len / 2, len - 1]).into_iter().flatten() { for b in 0u8..=255 { let mut v = base.clone(); v[pos] = b; assert_eq!(value_control_free(&v), value_control_free_scalar(&v)); } } };
             for len in [0, 1, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65] { for tr in [b"\x00\x7f\x01\r\n\r\n                ".as_slice(), b""] { let (rb, qb) = ([b"X-Val: ".as_slice(), &vec![b'a'; len], tr].concat(), [b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Val: ".as_slice(), &vec![b'a'; len], tr].concat()); let (rhs, qhs) = ([hdr(0, 5, 7, len as u32)], [hdr(16, 4, 22, 5), hdr(29, 5, 36, len as u32)]); assert!(validate_response_headers(&rb, &rhs, &rel, 1, Some(200)).is_ok() && validate_request_headers_strict(&qb, &qhs, &rel, p0, 1, m0).is_ok()); if len > 0 { for b in [0u8, 9, 10, 13, 31, 32, 126, 127, 128, 255] { let (exp, mut r2, mut q2) = ((b == 9 || b > 31) && b != 127, rb.clone(), qb.clone()); (r2[7 + len - 1], q2[36 + len - 1]) = (b, b); assert_eq!((validate_response_headers(&r2, &rhs, &rel, 1, Some(200)).is_ok(), validate_request_headers_strict(&q2, &qhs, &rel, p0, 1, m0).is_ok()), (exp, exp)); } } } };
-            for inj in pipes(b"a\r\nX-Inj: 1|a\nX-Inj: 1|a\rX-Inj: 1|a\x00b") { let (qb, rb) = ([b"GET / HTTP/1.1\r\nHost: a.com\r\nX-V: ".as_slice(), inj, b"\r\n\r\n"].concat(), [b"HTTP/1.1 200 OK\r\nX-V: ".as_slice(), inj, b"\r\n\r\n"].concat()); let (qhs, rhs) = ([hdr(16, 4, 22, 5), hdr(29, 3, 34, inj.len() as u32)], [hdr(17, 3, 22, inj.len() as u32)]); assert_eq!(validate_request_headers_strict(&qb, &qhs, &c, p0, 1, m0), Err(MalformedHeaderValue)); assert_eq!(validate_response_headers(&rb, &rhs, &c, 1, Some(200)), Err(MalformedHeaderValue)); assert_eq!(validate_response_headers(&rb, &rhs, &c.with_allow_relaxed_response_header_values(true), 1, Some(200)), Err(MalformedHeaderValue)); };
+            for inj in pipes(b"a\r\nX-Inj: 1|a\nX-Inj: 1|a\rX-Inj: 1|a\x00b") { let (qb, rb) = ([b"GET / HTTP/1.1\r\nHost: a.com\r\nX-V: ".as_slice(), inj, b"\r\n\r\n"].concat(), [b"HTTP/1.1 200 OK\r\nX-V: ".as_slice(), inj, b"\r\n\r\n"].concat()); let (qhs, rhs) = ([hdr(16, 4, 22, 5), hdr(29, 3, 34, inj.len() as u32)], [hdr(17, 3, 22, inj.len() as u32)]); assert_eq!(validate_request_headers_strict(&qb, &qhs, &c, p0, 1, m0), Err(MalformedHeaderValue)); assert_eq!(validate_response_headers(&rb, &rhs, &c, 1, Some(200)), Err(MalformedHeaderValue)); assert_eq!(validate_response_headers(&rb, &rhs, &c.with_allow_relaxed_header_values(true), 1, Some(200)), Err(MalformedHeaderValue)); };
             let alpha = [b' ', b'\t', b'a', b'\r', b'\n', 0x0b];
             for len in 0..=4usize { for mut idx in 0..alpha.len().pow(len as u32) { let mut buf = vec![b'Z'; len + 2]; for i in 0..len { buf[i + 1] = alpha[idx % alpha.len()]; idx /= alpha.len(); } let ((es, eo), (tr, off)) = (trim_slice_slow(&buf[1..1 + len], 1), trim_slice(&buf[1..1 + len], 1)); assert_eq!((trim_span(&buf, 1, len), (off, tr.len())), ((eo, es.len()), (eo, es.len()))); } };
         );
     }
 
     #[test]
-    #[allow(deprecated)]
     fn framing_crlf_limits_signals_and_config() {
         th!(run
             let c = SecureConfig::default();
-            let (ate, lcrlf, rr, lim, clim) = (c.with_allow_te_list(true), c.with_strict_crlf(false), c.with_allow_relaxed_response_header_values(true), c.with_max_headers(2), c.with_max_name(8).with_max_value(10).with_max_target(6));
+            let (ate, lcrlf, rr, lim, clim) = (c.with_allow_te_list(true), c.with_strict_crlf(false), c.with_allow_relaxed_header_values(true), c.with_max_headers(2), c.with_max_name(8).with_max_value(10).with_max_target(6));
             let (r1, rcl, base, inv, p2, m2) = (|x: &[u8]| req(x, &c, 1, false), |x: &[u8]| req(x, &clim, 1, false), b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", Err(Parse(ParseError::Invalid)), sp(4, 2), sp(0, 3));
             let (qchk, rc) = (|h: &[u8]| { let r = qhdr(h); let a = r1(&r); assert_eq!(a, feed(&r, &c, 1, None)); a }, |b, hs: &[Header], p, m| validate_request_headers_strict(b, hs, &c, Some(p), 1, Some(m)));
             for n in [1, 4, 7, 10, 14, 16, 17, 24, 32, 48] { parity(&[b"GET / HTTP/1.1\r\nHost: ex.com\r\n".as_slice(), &vec![b'a'; n], b": v\r\n\r\n"].concat(), 1, &c); };
@@ -1112,9 +1112,8 @@ mod tests {
             for t in pipes(b"Host: ok.com\r\n|Content-Length: 128\r\n|Content-Length: 1\r\nContent-Length: 2\r\n|Content-Length: 9999999999999999999\r\n|Content-Length: \r\n|Content-Length: abc\r\n|Transfer-Encoding: chunked\r\n|Transfer-Encoding: gzip\r\n|Content-Length: 5\r\nTransfer-Encoding: chunked\r\n|Upgrade: websocket\r\n|Connection: host\r\n|Bad;Name: ok\r\n|X-Ctrl: \x01\r\n|X-Bare: ok\n") { assert_eq!(r1(&[b"GET /x HTTP/1.1\r\nHost: bad..host\r\n".as_slice(), t, b"\r\n"].concat()), Err(MalformedHost)); };
             for (s, so, lo) in [(b"chunked|CHUNKED".as_slice(), true, true), (b"gzip, chunked|deflate, gzip, chunked|  gzip , \t chunked  |br,chunked", false, true), (b"|gzip|chunked, gzip|chunked, chunked|gzip, chunked, chunked|, chunked|gzip, , chunked|gzip, chunked,|gz;ip, chunked|gz ip, chunked", false, false)] { for v in pipes(s) { let (qb, rb) = ([b"POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: ".as_slice(), v, b"\r\n\r\n"].concat(), [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ".as_slice(), v, b"\r\n\r\n"].concat()); assert_eq!((te_chunked(v, false), te_chunked(v, true), req(&qb, &ate, 1, false).is_ok(), resp(&rb, &ate, 1, Some(200), false).is_ok()), (so, lo, lo, lo)); } };
             for (b, v) in [(b"GET /x HTTP/1.1\nHost: a.com\r\n\r\n".as_slice(), 1u8), (b"GET /x HTTP/1.0\n\r\n", 0), (b"GET /x HTTP/1.1\r\nHost: a.com\nX: y\r\n\r\n", 1), (b"GET /x HTTP/1.1\r\nHost: a.com  \n\r\n", 1), (b"GET /x HTTP/1.1\r\nHost: a.com\r\n\n", 1), (b"GET /x HTTP/1.0\r\n\n", 0)] {
-                let ((m, p), hs) = (rline(b), split(b, true));
-                assert_eq!((req(b, &c, v, false), req(b, &c, v, true), validate_request_headers(b, &hs, &c, Some(p), v, Some(m), true)), (Err(BareLineEnding), Err(BareLineEnding), Err(BareLineEnding)));
-                assert!(req(b, &lcrlf, v, false).is_ok() && req(b, &lcrlf, v, true).is_ok() && validate_request_headers(b, &hs, &lcrlf, Some(p), v, Some(m), true).is_ok());
+                assert_eq!((req(b, &c, v, false), req(b, &c, v, true)), (Err(BareLineEnding), Err(BareLineEnding)));
+                assert!(req(b, &lcrlf, v, false).is_ok() && req(b, &lcrlf, v, true).is_ok());
             };
             for b in pipes(b"HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5  \n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n|HTTP/1.1 204 No Content\n\r\n|HTTP/1.1 204 No Content\n\n|HTTP/1.1 204 No Content\r\n\n") {
                 assert_eq!((resp(b, &c, 1, Some(200), false), resp(b, &c, 1, Some(200), true)), (Err(BareLineEnding), Err(BareLineEnding)));
@@ -1123,17 +1122,17 @@ mod tests {
             for (s, cl_ok, te_ok) in [(None, true, true), (Some(100), false, false), (Some(101), false, false), (Some(200), true, true), (Some(204), false, false), (Some(304), true, false)] { assert_eq!((resp(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &c, 1, s, false).is_ok(), resp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, s, false).is_ok()), (cl_ok, te_ok)); };
             assert_eq!(resp(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false), Err(ContentLengthAndTransferEncoding));
             assert_eq!(resp(b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false), Err(UnexpectedBody));
-            for pe in [ParseError::Incomplete, ParseError::Invalid, ParseError::TooManyHeaders] { let (msg, w) = (format!("{pe}"), Parse(pe)); assert!(!msg.is_empty() && msg != format!("{pe:?}") && core::error::Error::source(&pe).is_none()); assert_eq!((format!("{w}"), format!("{}", core::error::Error::source(&w).unwrap())), (msg.clone(), msg)); };
-            let (bm, bp, hs) = (rline(base).0, rline(base).1, split(base, false));
+            for pe in [ParseError::Incomplete, ParseError::Invalid] { let (msg, w) = (format!("{pe}"), Parse(pe)); assert!(!msg.is_empty() && msg != format!("{pe:?}") && core::error::Error::source(&pe).is_none()); assert_eq!((format!("{w}"), format!("{}", core::error::Error::source(&w).unwrap())), (msg.clone(), msg)); };
+            let (bm, bp) = (rline(base).0, rline(base).1);
         );
         th!(err qchk; b"Content-Length: 10\r\nContent-Length: 10\r\n|Content-Length: 5\r\nContent-Length: 10\r\n" => DuplicateContentLength, b"Content-Length: \r\n|Content-Length: 12a\r\n|Content-Length: +5\r\n|Content-Length: 5, 5\r\n|Content-Length: -5\r\n|Content-Length: 999999999999999999999999\r\n" => MalformedContentLength, b"Content-Length: 9223372036854775808\r\n|Content-Length: 18446744073709551615\r\n" => ContentLengthTooLarge, b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n" => DuplicateTransferEncoding, b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n" => ContentLengthAndTransferEncoding, b"Connection: Content-Length\r\n|Connection: Transfer-Encoding\r\n|Connection: keep-alive, Content-Length\r\n|Connection: Host\r\n|Connection: keep-alive, host\r\n" => ConnectionListsFramingHeader);
         th!(err rcl; b"GET /12345 HTTP/1.1\r\nHost: a.com\r\nX-1234567:v\r\n\r\n|GET /12345 HTTP/1.1\r\nHost: a.com\r\nX-1:0123456789a\r\n\r\n" => TooLarge, b"GET /123456 HTTP/1.1\r\nHost: a.com\r\n\r\n" => TargetTooLarge);
         th!(all toks(b"keep-alive Keep-Alive KEEP-ALIVE close Close CLOSE").all(|x| match_conn_fast(x) != 0); pipes(b"keep\ralive|KEEP\rALIVE|keep_alive|keep\x00alive|clos\x05|\x0blose|keep-alive | close").all(|x| match_conn_fast(x) == 0); !format!("{:?}", FramingState::new(&c).clone()).is_empty(););
-        th!(eq parse_content_length(b"") => None; parse_content_length(b"0") => Some(0); parse_content_length(b"18446744073709551615") => Some(u64::MAX); parse_content_length(b"18446744073709551616") => None; parse_content_length(b"0000000000000000000042") => Some(42); req(b"GET /x HTTP/1.1\r\nHost: a.com\r\nA: 1\r\nB: 2\r\n\r\n", &lim, 1, false) => Err(TooLarge); rcl(b"GET /12345 HTTP/1.1\r\nHost: a.com\r\nX-123456:0123456789\r\n\r\n").is_ok() => true; validate_request_headers_strict(base, &[hdr(999, 4, 23, 5)], &c, Some(bp), 1, Some(bm)) => inv; validate_response_headers(base, &[hdr(17, 4, 23, 999)], &c, 1, Some(200)) => inv; rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Fold: a\r\n b\r\n\r\n", &[hdr(17, 4, 22, 6), hdr(30, 6, 37, 6)], p2, m2) => Err(MalformedHeaderValue); rc(b"GET /x HTTP/1.1\rHost: a.com\r\n\r\n", &[hdr(16, 4, 21, 6)], p2, m2) => Err(BareLineEnding); rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r", &[hdr(17, 4, 22, 6)], p2, m2) => Err(BareLineEnding); rc(b"\r\nGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(19, 4, 24, 6)], sp(6, 2), sp(2, 3)).is_ok() => true; rc(b"\rGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(18, 4, 23, 6)], sp(5, 2), sp(1, 3)) => Err(BareLineEnding); validate_response_headers(b"HTTP/1.1 204 No Content\r\r\n", &[], &c, 1, Some(204)) => Err(BareLineEnding); (rr.has_response_leniency(), c.has_response_leniency()) => (true, false); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01\x7fb\r\n\r\n", &rr, 1, Some(200), false).is_ok() => true; resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x00b\r\n\r\n", &rr, 1, Some(200), false) => Err(MalformedHeaderValue); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01b\r\n\r\n", &c, 1, Some(200), false) => Err(MalformedHeaderValue); validate_request_headers(base, &hs, &c, Some(p2), 1, Some(m2), false) => validate_request_headers_strict(base, &hs, &c, Some(p2), 1, Some(m2)); validate_request_headers(base, &hs, &c, Some(p2), 1, Some(m2), true) => validate_preparsed_request_headers(base, &hs, &c, Some(p2), 1, Some(m2)); (sp(4, 6).is_empty(), sp(4, 6).as_range()) => (false, 4..10); (sp(4, 6).as_slice(base), sp(u32::MAX, 1).get(base)) => (b"/x HTT".as_slice(), None););
+        th!(eq parse_content_length(b"") => None; parse_content_length(b"0") => Some(0); parse_content_length(b"18446744073709551615") => Some(u64::MAX); parse_content_length(b"18446744073709551616") => None; parse_content_length(b"0000000000000000000042") => Some(42); req(b"GET /x HTTP/1.1\r\nHost: a.com\r\nA: 1\r\nB: 2\r\n\r\n", &lim, 1, false) => Err(TooLarge); rcl(b"GET /12345 HTTP/1.1\r\nHost: a.com\r\nX-123456:0123456789\r\n\r\n").is_ok() => true; validate_request_headers_strict(base, &[hdr(999, 4, 23, 5)], &c, Some(bp), 1, Some(bm)) => inv; validate_response_headers(base, &[hdr(17, 4, 23, 999)], &c, 1, Some(200)) => inv; rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Fold: a\r\n b\r\n\r\n", &[hdr(17, 4, 22, 6), hdr(30, 6, 37, 6)], p2, m2) => Err(MalformedHeaderValue); rc(b"GET /x HTTP/1.1\rHost: a.com\r\n\r\n", &[hdr(16, 4, 21, 6)], p2, m2) => Err(BareLineEnding); rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r", &[hdr(17, 4, 22, 6)], p2, m2) => Err(BareLineEnding); rc(b"\r\nGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(19, 4, 24, 6)], sp(6, 2), sp(2, 3)).is_ok() => true; rc(b"\rGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(18, 4, 23, 6)], sp(5, 2), sp(1, 3)) => Err(BareLineEnding); validate_response_headers(b"HTTP/1.1 204 No Content\r\r\n", &[], &c, 1, Some(204)) => Err(BareLineEnding); (rr.has_response_leniency(), c.has_response_leniency()) => (true, false); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01\x7fb\r\n\r\n", &rr, 1, Some(200), false).is_ok() => true; resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x00b\r\n\r\n", &rr, 1, Some(200), false) => Err(MalformedHeaderValue); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01b\r\n\r\n", &c, 1, Some(200), false) => Err(MalformedHeaderValue); (sp(4, 6).is_empty(), sp(4, 6).as_range()) => (false, 4..10); (sp(4, 6).as_slice(base), sp(u32::MAX, 1).get(base)) => (b"/x HTT".as_slice(), None););
         th!(qsig c; b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n", 1, true, false; b"GET / HTTP/1.0\r\n\r\n", 0, false, false; b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", 0, true, false; b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, close\r\n\r\n", 1, false, false; b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n", 1, true, true;);
         th!(rsig c; b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 1, 200, true, true, false; b"HTTP/1.1 200 OK\r\n\r\n", 1, 200, false, true, false; b"HTTP/1.1 204 No Content\r\n\r\n", 1, 204, true, true, false; b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", 1, 304, true, true, false; b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n", 1, 304, false, false, false; b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", 0, 200, true, true, false; b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", 1, 101, true, true, true;);
-        let cu = th!(cfg c => with_max_head(16_384), with_max_headers(32), with_max_name(128), with_max_value(8_192), with_strict_no_underscores(false), with_allow_te_list(true), with_strict_crlf(false), with_max_leading_empty_lines(3), with_max_content_length(1 << 20), with_allow_any_method(true), with_max_target(4_096), with_allow_browser_target(true), with_allow_spaces_after_response_header_name(true), with_allow_multiple_spaces_in_response_status(true), with_allow_relaxed_response_header_values(true));
+        let cu = th!(cfg c => with_max_head(16_384), with_max_headers(32), with_max_name(128), with_max_value(8_192), with_strict_no_underscores(false), with_allow_te_list(true), with_strict_crlf(false), with_max_leading_empty_lines(3), with_max_content_length(1 << 20), with_allow_any_method(true), with_max_target(4_096), with_allow_browser_target(true), with_allow_spaces_after_header_name_in_responses(true), with_allow_multiple_spaces_in_response_status_delimiters(true), with_allow_relaxed_header_values(true));
         assert!(cu.has_response_leniency() && cu.max_head == 16_384 && cu.max_target == 4_096);
-        th!(disp TooLarge, DuplicateContentLength, DuplicateTransferEncoding, ContentLengthAndTransferEncoding, DuplicateHost, MissingHost, MissingBodyLength, UnknownMethod, MalformedMethod, HostAuthorityMismatch, UnderscoreInHeaderName, MalformedContentLength, ContentLengthTooLarge, MalformedTransferEncoding, MalformedHost, MalformedRequestTarget, MalformedHeaderName, MalformedHeaderValue, BareLineEnding, UnexpectedBody, TooManyLeadingEmptyLines, ConnectionListsFramingHeader, TargetTooLarge);
+        th!(disp TooLarge, DuplicateContentLength, DuplicateTransferEncoding, ContentLengthAndTransferEncoding, DuplicateHost, MissingHost, UnknownMethod, MalformedMethod, HostAuthorityMismatch, UnderscoreInHeaderName, MalformedContentLength, ContentLengthTooLarge, MalformedTransferEncoding, MalformedHost, MalformedRequestTarget, MalformedHeaderName, MalformedHeaderValue, BareLineEnding, UnexpectedBody, TooManyLeadingEmptyLines, ConnectionListsFramingHeader, TargetTooLarge);
     }
 }

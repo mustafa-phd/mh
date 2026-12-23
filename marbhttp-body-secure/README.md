@@ -17,20 +17,20 @@ models).
 
 ## API
 
+- `Framing` (re-exported from `marbhttp-body`, with `pub type SecureFraming = Framing;`):
+  unified framing enum (`NoBody`, `ContentLength(u64)`, `Chunked`, `CloseDelimited`).
 - `framing_from_secure_outcome(outcome)`:
   `NoBody` / `ContentLength(u64)` / `Chunked`. A hand-built
   outcome with both CL and chunked is `FramingConflict`
   (a real secure head outcome can never carry both).
-- `framing_from_secure_response(content_length, is_chunked, status)`,
-  `framing_from_secure_response_outcome(outcome)`, and
-  `framing_from_secure_response_outcome_for_method(outcome, method)`:
+- `framing_from_secure_response(content_length, is_chunked, status, method)` and
+  `framing_from_secure_response_outcome(outcome, method)`:
   RFC 9112 section 6.3: `HEAD`, `2xx` `CONNECT`, and `1xx`/`204`/`304` are
   `NoBody` (status/method wins); else `Chunked`, else `ContentLength`, else
   `CloseDelimited`.
 - `SecureBodyDecoder`: unified, stack-allocated streaming secure decoder
   (`new`, `from_secure_outcome`, `from_secure_response_outcome`,
-  `from_secure_response_outcome_for_method`, `step`, `finish_eof`, and
-  config-preserving `reset`).
+  `step`, `finish_eof(&mut self)`, and config-preserving `reset`).
 - `decode_secure_cl(buf, content_length, config)`: exact
   length, short is `Incomplete`, over `max_body` is
   `BodyTooLarge`.
@@ -46,28 +46,27 @@ models).
   zero-allocation in-place secure chunked decoders with identical trailer
   validation and overhead enforcement.
 - `SecureClDecoder`: zero-copy streaming/pull Content-Length
-  decoder (`new`, `reset`, `step`, `finish_eof`, `remaining`,
-  `total_decoded`, `is_done`, plus deprecated `next_frame` / `last_advance`).
-  Prefer `step()` returning `Result<Step<'a>, SecureBodyError>` so every
-  non-fatal arm carries `consumed` directly. Enforces `max_body` up front and
-  never presents a truncated body as `End`.
+  decoder (`new`, `reset`, `step`, `finish_eof(&mut self)`, `remaining`,
+  `total_decoded`, `is_done`). Returns `Result<Step<'a>, SecureBodyError>` so
+  every non-fatal arm carries `consumed` directly. Enforces `max_body` up
+  front and never presents a truncated body as `End`.
 - `SecureCloseDelimitedDecoder`: zero-copy streaming decoder for
-  close-delimited HTTP response bodies (`new`, `reset`, `step`, `finish_eof`,
-  `total_decoded`, `is_done`). Enforces `max_body` incrementally and
-  completes on explicit `finish_eof()`.
+  close-delimited HTTP response bodies (`new`, `reset`, `step`,
+  `finish_eof(&mut self)`, `total_decoded`, `is_done`). Enforces `max_body`
+  incrementally and completes on explicit `finish_eof()`.
 - `SecureChunkedDecoder`: zero-copy streaming/pull chunked
-  decoder (`new`, `reset`, `step`, `finish_eof`,
-  `total_decoded`, `total_read`, `is_done`, plus deprecated `next_frame` /
-  `last_advance`), matching
+  decoder (`new`, `reset`, `step`, `finish_eof(&mut self)`,
+  `total_decoded`, `total_read`, `is_done`), matching
   `marbhttp-body`'s buffer contract while enforcing all
   `SecureBodyConfig` invariants incrementally (strict CRLF,
   16-digit chunk size overflow, `max_body`, `max_extension`,
   `max_trailers`, `max_trailer_line`, `overhead_exceeded`, O(N)
   incremental trailer cursor, and SWAR framing/tchar/control
-  trailer validation before returning `Step::End` / `Frame::End`).
-- `Step` / `Frame`: re-exported from `marbhttp-body` (`Step` is
-  `#[must_use]` with `Data { data, consumed }`,
-  `End { trailers, consumed }`, and `Incomplete { consumed }`).
+  trailer validation before returning `Step::End`).
+- `Step`: re-exported from `marbhttp-body` (`#[must_use]` with
+  `Data { data, consumed }`, `End { trailers, consumed }`, and
+  `Incomplete { consumed }`). `SecureBodyError` and `SecureBodyConfig` are
+  `#[non_exhaustive]`.
 - `SecureBodyConfig::new().with_*()`: `const fn` fluent builders
   (`with_max_body`, `with_max_extension`, `with_strict_crlf`,
   `with_strict_no_underscores`, `with_max_trailers`,

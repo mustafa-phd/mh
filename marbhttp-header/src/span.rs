@@ -141,6 +141,7 @@ def_items! {
     macro_rules! define_span_config {
         ($($f:ident / $s:ident),*; $e:ident / $es:ident) => {
             /// Opt-in leniency flags for the span HTTP/1.x parser APIs.
+            #[non_exhaustive]
             #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SpanConfig { $(pub $f: bool,)* pub $e: bool }
             impl SpanConfig {
                 /// Creates a strict `SpanConfig` with all leniency flags disabled.
@@ -152,7 +153,7 @@ def_items! {
                 #[inline(always)] const fn has_resp_hdr_flags(&self) -> bool { self.allow_spaces_after_header_name_in_responses || self.allow_obsolete_multiline_headers_in_responses || self.ignore_invalid_headers_in_responses }
                 #[inline(always)] const fn has_header_body_leniency(&self, r: bool) -> bool { self.allow_relaxed_header_values || if r { self.has_resp_hdr_flags() } else { self.ignore_invalid_headers_in_requests } }
                 #[inline(always)] const fn ignores_invalid_headers(&self, r: bool) -> bool { if r { self.ignore_invalid_headers_in_responses } else { self.ignore_invalid_headers_in_requests } }
-                #[inline(always)] const fn from_secure_response(c: &SecureConfig) -> Self { Self::new().with_allow_spaces_after_header_name_in_responses(c.allow_spaces_after_response_header_name).with_allow_multiple_spaces_in_response_status_delimiters(c.allow_multiple_spaces_in_response_status).with_allow_relaxed_header_values(c.allow_relaxed_response_header_values) }
+                #[inline(always)] const fn from_secure_response(c: &SecureConfig) -> Self { Self::new().with_allow_spaces_after_header_name_in_responses(c.allow_spaces_after_header_name_in_responses).with_allow_multiple_spaces_in_response_status_delimiters(c.allow_multiple_spaces_in_response_status_delimiters).with_allow_relaxed_header_values(c.allow_relaxed_header_values) }
             }
             impl From<&crate::ParserConfig> for SpanConfig { #[inline] fn from(c: &crate::ParserConfig) -> Self { Self { $($f: c.$f,)* $e: false } } }
         };
@@ -170,6 +171,7 @@ pub mod diagnostic {
     def_items! {
         macro_rules! def_syntax_errors {
             ($($v:ident => ($m:literal, $c:ident)),* $(,)?) => {
+                #[non_exhaustive]
                 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SyntaxErrorKind { $($v,)* }
                 impl fmt::Display for SyntaxErrorKind { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
                 impl DiagOutcome {
@@ -722,7 +724,7 @@ def_items! {
                 match $sraw(b, h, hs, g) { Ok($St::Complete(o)) => { assert!(h.count <= cap); Ok(($St::Complete(o), unsafe { core::slice::from_raw_parts(hs.as_ptr().cast(), h.count) })) } Ok($St::Partial) => { $rh(h); Ok(($St::Partial, &[])) } Err(e) => { $rh(h); Err(e) } }
             }
             /// Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings.
-            #[inline] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { $sec(b, o, &SecureConfig { max_headers: N, ..Default::default() }) }
+            #[inline] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { $sec(b, o, &SecureConfig::new().with_max_headers(N)) }
             /// Incrementally parses and security-validates an HTTP/1.x message head into `h` and `hs`.
             pub fn $srwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
                 let res = (|| {
@@ -738,7 +740,7 @@ def_items! {
             /// Incrementally parses and security-validates an HTTP/1.x message head into inline storage `o`.
             pub fn $sres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { let mut h = o.head(); let r = $srwh(b, &mut h, &mut o.headers, c, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
             /// Incrementally parses and security-validates an HTTP/1.x message head using default `SecureConfig`.
-            pub fn $sdres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<$St, SecureError> { $sres(b, o, c, &SecureConfig { max_headers: N, ..Default::default() }) }
+            pub fn $sdres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<$St, SecureError> { $sres(b, o, c, &SecureConfig::new().with_max_headers(N)) }
         };
     }
     define_msg_pipeline! { RequestHead, RequestN, SecureStatus, reset_request_head, reset_request, dispatch_parse, crate::simd::dispatch_parse_fused, scalar_parse_request_resume, parse_req_cfg_inner, FramingState::new, secure_complete, parse_request, parse_request_with_headers, parse_request_with_uninit_headers, parse_request_internal_fused, parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config, parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config, secure_req_raw, parse_request_secure, parse_request_secure_with_headers, parse_request_secure_with_uninit_headers, parse_request_secure_default, parse_request_secure_resume, parse_request_secure_resume_with_headers, parse_request_secure_default_resume }
@@ -862,18 +864,18 @@ mod tests {
             for (h, w) in [("Content-Length: 5\r\nContent-Length: 5\r\n", SE::DuplicateContentLength), ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", SE::DuplicateTransferEncoding), ("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", SE::ContentLengthAndTransferEncoding), ("Host: b\r\n", SE::DuplicateHost), ("Transfer-Encoding: gzip\r\n", SE::MalformedTransferEncoding), ("Transfer-Encoding: chunked, identity\r\n", SE::MalformedTransferEncoding), ("Transfer-Encoding: gzip, chunked\r\n", SE::MalformedTransferEncoding), ("X_Forwarded_For: 1.2.3.4\r\n", SE::UnderscoreInHeaderName), ("Content_Length: 5\r\n", SE::UnderscoreInHeaderName)] { assert_eq!(sec_err(&g(h)), w); }
             for &(b, w) in &[("GET / HTTP/1.1\r\nX: y\r\n\r\n", SE::MissingHost), ("GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", SE::MalformedTransferEncoding), ("GET http://a.example/path HTTP/1.1\r\nHost: b.example\r\n\r\n", SE::HostAuthorityMismatch), ("CONNECT a.corp:443 HTTP/1.1\r\nHost: b.com:443\r\n\r\n", SE::HostAuthorityMismatch), ("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:8443\r\n\r\n", SE::HostAuthorityMismatch), ("CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n", SE::MalformedRequestTarget), ("GET * HTTP/1.1\r\nHost: a\r\n\r\n", SE::MalformedRequestTarget), ("GET //evil.com/path HTTP/1.1\r\nHost: a\r\n\r\n", SE::MalformedRequestTarget), ("GET http:/evil.com HTTP/1.1\r\nHost: a\r\n\r\n", SE::MalformedRequestTarget), ("GET /path#frag HTTP/1.1\r\nHost: a\r\n\r\n", SE::MalformedRequestTarget), ("CONNECT /path HTTP/1.1\r\nHost: a\r\n\r\n", SE::MalformedRequestTarget), ("GET http://user@evil.com/ HTTP/1.0\r\n\r\n", SE::MalformedRequestTarget), ("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 5\r\n\r\n", SE::UnexpectedBody), ("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked\r\n\r\n", SE::UnexpectedBody), ("GET / HTTP/1.1\nHost: a\n\n", SE::BareLineEnding), ("GET / HTTP/1.1\r\nHost: a\nX: y\r\n\r\n", SE::BareLineEnding), ("\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", SE::TooManyLeadingEmptyLines)] { assert_eq!(sec_err(b.as_bytes()), w); }
             for v in "+5|5 5|5,5||99999999999999999999999999".split('|') { assert_eq!(sec_err(&g(&format!("Content-Length: {v}\r\n"))), SE::MalformedContentLength); }
-            let (def, te) = (SecureConfig::default(), SecureConfig { allow_te_list: true, ..SecureConfig::default() });
+            let (def, te) = (SecureConfig::default(), SecureConfig::new().with_allow_te_list(true));
             assert!(sec_c_ok(&g("Transfer-Encoding: gzip, chunked\r\n"), &te)); assert_eq!(sec_c(&g("Transfer-Encoding: chunked, chunked\r\n"), &te), Err(SE::MalformedTransferEncoding));
             for h in "evil.com@legit.com|legit.com/a|legit.com:80:8080|legit.com:abc|[::1||.a.com|a..com|a[0].com|a%zz.com|[:::::::]|[::1%eth0]|[1:2:3:4:5:6:7:8:9]|[12345::1]|[:::]|[1::2::3]|[:1]|[:::1]|[1:::2]|[1::2:3:4:5:6:7:8]|[1:2:3:4:5:6:7]".split('|') { assert_eq!(sec_err(format!("GET / HTTP/1.1\r\nHost: {h}\r\n\r\n").as_bytes()), SE::MalformedHost, "{h}"); }
             for h in "legit.com:|[::1]:8080|example.com:80|example.com.|[::]|[::1]|[1::]|[1::2]|[2001:db8::1]|[1::2:3:4:5:6:7]|[1:2:3:4:5:6:7:8]|[::ffff:192.0.2.1]|[1:2:3:4:5:6:192.0.2.1]|a%20b.example".split('|') { assert!(sec_ok(format!("GET / HTTP/1.1\r\nHost: {h}\r\n\r\n").as_bytes()), "{h}"); }
             for ok in "GET /path?q=1 HTTP/1.1\r\nHost: a\r\n\r\n|GET http://a.example/path HTTP/1.1\r\nHost: a.example\r\n\r\n|OPTIONS * HTTP/1.1\r\nHost: a.example\r\n\r\n|CONNECT Example.COM:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n|\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n".split('|') { assert!(sec_ok(ok.as_bytes())); }
-            let (us, lead) = (SecureConfig { strict_no_underscores: false, ..def }, SecureConfig { max_leading_empty_lines: 4, ..def });
+            let (us, lead) = (def.with_strict_no_underscores(false), def.with_max_leading_empty_lines(4));
             assert!(sec_c_ok(&g("X_Foo: v\r\n"), &us)); for nm in ["H_ost", "_Host", "Host_", "Content_Length"] { assert_eq!(sec_c(&g(&format!("{nm}: v\r\n")), &us), Err(SE::UnderscoreInHeaderName)); }
-            assert!(sec_c_ok(b"GET / HTTP/1.1\nHost: a\n\n", &SecureConfig { strict_crlf: false, ..def }) && sec_c_ok(b"\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", &lead));
+            assert!(sec_c_ok(b"GET / HTTP/1.1\nHost: a\n\n", &def.with_strict_crlf(false)) && sec_c_ok(b"\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", &lead));
             assert_eq!(sec_c(b"\r\n\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", &lead), Err(SE::TooManyLeadingEmptyLines));
             assert!(matches!(sec(&pad(b"POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 2000000\r\n\r\n", 2_000_000, b'a', b"")), Ok(SecureStatus::Complete(o)) if o.content_length == Some(2_000_000)));
-            assert_eq!((sec_err(&pad(b"GET / HTTP/1.1\r\nHost: a\r\nX: ", 70_000, b'a', b"")), sec(b"GET / HTTP/1.1\r\nHost: a"), sec_c(&pad(b"GET / HTTP/1.1\r\nHost: a\r\nX: ", 20_000, b'a', b"\r\n\r\n"), &SecureConfig { max_head: 16_384, ..def })), (SE::TooLarge, Ok(SecureStatus::Partial), Err(SE::TooLarge)));
-            let (cv, gp, vx, tight) = (SecureConfig { max_value: 128, ..def }, |n, c, s| pad(b"GET / HTTP/1.1\r\nHost: a.com\r\n", n, c, s), |n| pad(b"GET / HTTP/1.1\r\nHost: a.com\r\nX: ", n, b'v', b"\r\n\r\n"), SecureConfig { max_headers: 1, ..def });
+            assert_eq!((sec_err(&pad(b"GET / HTTP/1.1\r\nHost: a\r\nX: ", 70_000, b'a', b"")), sec(b"GET / HTTP/1.1\r\nHost: a"), sec_c(&pad(b"GET / HTTP/1.1\r\nHost: a\r\nX: ", 20_000, b'a', b"\r\n\r\n"), &def.with_max_head(16_384))), (SE::TooLarge, Ok(SecureStatus::Partial), Err(SE::TooLarge)));
+            let (cv, gp, vx, tight) = (def.with_max_value(128), |n, c, s| pad(b"GET / HTTP/1.1\r\nHost: a.com\r\n", n, c, s), |n| pad(b"GET / HTTP/1.1\r\nHost: a.com\r\nX: ", n, b'v', b"\r\n\r\n"), def.with_max_headers(1));
             assert!(matches!(parse_request_secure_default(&gp(256, b'A', b": v\r\n\r\n"), &mut Request::default()), Ok(SecureStatus::Complete(_))));
             assert_eq!((parse_request_secure_default(&gp(257, b'A', b": v\r\n\r\n"), &mut Request::default()), sec_c_ok(&vx(128), &cv), sec_c(&vx(129), &cv)), (Err(SE::TooLarge), true, Err(SE::TooLarge)));
             for (b, c, e) in [(pad(b"GET / HTTP/1.1\r\nHost: bad..host\r\n", 300, b'A', b": v\r\n\r\n"), def, SE::MalformedHost), (pad(b"GET / HTTP/1.1\r\nHost: a.com\r\nX: ", 200, b'v', b"\r\nX-B: 1\n\r\n"), cv, SE::BareLineEnding), (pad(b"FOOBAR / HTTP/1.1\r\nHost: a.com\r\nX: ", 200, b'v', b"\r\n\r\n"), cv, SE::UnknownMethod), (b"FOOBAR / HTTP/1.1\nHost: a\r\nX-2: 2\r\n\r\n".to_vec(), tight, SE::BareLineEnding), (b"FOOBAR / HTTP/1.1\r\nHost: a\r\nX-2: 2\r\n\r\n".to_vec(), tight, SE::UnknownMethod)] {
@@ -899,7 +901,7 @@ mod tests {
             assert_eq!((parse_request(&b100, &mut r128).unwrap(), r128.count, r128.header_slice(&b100, 99)), (b100.len(), 100, (b"X98".as_slice(), b"v".as_slice())));
             assert_eq!((parse_request(&rw(129), &mut RequestN::<128>::default()), parse_request(b"GET / HTTP/1.1\r\n\r\n", &mut RequestN::<0>::default()), parse_request(&rw(1), &mut RequestN::<0>::default()), all_req_tiers(&rw(49), true).0, sec_err(&rw(49))), (Err(Error::TooManyHeaders), Ok(18), Err(Error::TooManyHeaders), Err(Error::TooManyHeaders), SE::TooLarge));
             assert!(matches!(parse_request_secure_default(&b100, &mut RequestN::<128>::default()), Ok(SecureStatus::Complete(o)) if o.header_count == 100));
-            assert_eq!((parse_request_secure(&b100, &mut RequestN::<128>::default(), &SecureConfig { max_headers: 48, ..cfg }), sec_err(&req_hdrs(b"GET / HTTP/1.1\r\nHost: a\r\nBad Name: x\r\n", 70, b"\r\n"))), (Err(SE::TooLarge), SE::Parse(PErr::Invalid)));
+            assert_eq!((parse_request_secure(&b100, &mut RequestN::<128>::default(), &cfg.with_max_headers(48)), sec_err(&req_hdrs(b"GET / HTTP/1.1\r\nHost: a\r\nBad Name: x\r\n", 70, b"\r\n"))), (Err(SE::TooLarge), SE::Parse(PErr::Invalid)));
             for first in [b" Fold: v\r\n\r\n".as_slice(), b"\tFold: v\r\n\r\n", b"\x00bad: v\r\n\r\n"] { let b = req_hdrs(b"GET / HTTP/1.1\r\nHost: a\r\n", 47, first); assert_eq!((all_req_tiers(&b, true).0, sec_err(&b)), (Err(Error::Invalid), SE::Parse(PErr::Invalid))); }
             for nlen in [1usize, 7, 8, 9, 15, 16, 17, 20, 63, 64, 65] { for vlen in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65] { let _ = all_req_tiers(&[b"GET / HTTP/1.1\r\n".as_slice(), &vec![b'X'; nlen], b": ", &vec![b'v'; vlen], b"\r\n\r\n"].concat(), false); } }
             let base = b"GET /cookies HTTP/1.1\r\nHost: a.example\r\nCookie: name=wookie\r\n\r\n";
@@ -1055,7 +1057,7 @@ mod tests {
                 let (mut r1, mut r2, mut c) = (Response::default(), Response::default(), ParseCursor::default());
                 assert_eq!((resp(b), parse_response_with_config(b, &mut r1, &sc), r1.count, d_resp_cfg(b, MAX_HEADERS, &sc), tr_err(b, |p| parse_response_resume_with_config(p, &mut r2, &mut c, &sc)), r2.count, c), (Err(Error::Invalid), Ok(b.len()), cnt, None, Ok(b.len()), cnt, ParseCursor::default()));
             }
-            let sc = SecureConfig::new().with_allow_spaces_after_response_header_name(true).with_allow_multiple_spaces_in_response_status(true).with_allow_relaxed_response_header_values(true);
+            let sc = SecureConfig::new().with_allow_spaces_after_header_name_in_responses(true).with_allow_multiple_spaces_in_response_status_delimiters(true).with_allow_relaxed_header_values(true);
             let SecureResponseStatus::Complete(o) = sresp_c(b"HTTP/1.1  200  OK\r\nContent-Length : 5\r\nX-Ctrl: a\x01\x7fb\r\nConnection: keep-alive\r\n\r\n", &sc).unwrap() else { panic!() };
             assert_eq!((o.code, o.content_length, o.should_keep_alive(), o.connection.has_keep_alive(), sresp_c(&r2("Content-Length : 1\r\nContent-Length : 2\r\n"), &sc)), (200, Some(5), true, true, Err(SE::DuplicateContentLength)));
             let SecureStatus::Complete(ro) = sec(b"GET /ws HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap() else { panic!() };

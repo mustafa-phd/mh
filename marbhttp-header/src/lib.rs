@@ -26,6 +26,7 @@ def_items! {
     macro_rules! def_err_enum {
         ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
             $(#[$meta])*
+            #[non_exhaustive]
             #[derive(Copy, Clone, PartialEq, Eq, Debug)] $v enum $n { $($k,)* }
             impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
             impl core::error::Error for $n {}
@@ -87,15 +88,19 @@ def_items! {
 }
 
 macro_rules! def_parser_config {
-    (set: $($s:ident),*; get: $($g:ident => $f:ident),* $(,)?) => {
+    ($($s:ident / $w:ident / $g:ident),* $(,)?) => {
         /// Configuration for opt-in HTTP/1.x leniency in the compatibility parser APIs.
         #[derive(Clone, Debug, Default, PartialEq, Eq)]
         pub struct ParserConfig { $(pub(crate) $s: bool,)* }
         impl ParserConfig {
-            $(/// Sets the corresponding parser leniency option.
-            pub fn $s(&mut self, value: bool) -> &mut Self { self.$s = value; self })*
-            $(/// Returns whether the corresponding parser leniency option is enabled.
-            pub fn $g(&self) -> bool { self.$f })*
+            /// Creates a strict `ParserConfig` with all leniency options disabled.
+            #[inline(always)] pub const fn new() -> Self { Self { $($s: false,)* } }
+            $(/// Sets the corresponding parser leniency option in place.
+            pub fn $s(&mut self, value: bool) -> &mut Self { self.$s = value; self }
+            /// Consuming builder setter for the corresponding parser leniency option.
+            #[inline(always)] pub const fn $w(mut self, value: bool) -> Self { self.$s = value; self }
+            /// Returns whether the corresponding parser leniency option is enabled.
+            #[inline(always)] pub const fn $g(&self) -> bool { self.$s })*
             /// Parses an HTTP/1.x request using this configuration.
             pub fn parse_request<'b>(&self, req: &mut Request<'_, 'b>, buf: &'b [u8]) -> Result<usize> { req.parse_cfg(buf, &span::SpanConfig::from(self)) }
             /// Parses an HTTP/1.x request into uninitialized header storage using this configuration.
@@ -108,12 +113,17 @@ macro_rules! def_parser_config {
     };
 }
 def_parser_config!(
-    set: allow_spaces_after_header_name_in_responses, allow_obsolete_multiline_headers_in_responses, allow_multiple_spaces_in_request_line_delimiters, allow_multiple_spaces_in_response_status_delimiters, allow_space_before_first_header_name, ignore_invalid_headers_in_responses, ignore_invalid_headers_in_requests;
-    get: multiple_spaces_in_request_line_delimiters_are_allowed => allow_multiple_spaces_in_request_line_delimiters, multiple_spaces_in_response_status_delimiters_are_allowed => allow_multiple_spaces_in_response_status_delimiters, obsolete_multiline_headers_in_responses_are_allowed => allow_obsolete_multiline_headers_in_responses, space_before_first_header_name_are_allowed => allow_space_before_first_header_name,
+    allow_spaces_after_header_name_in_responses / with_allow_spaces_after_header_name_in_responses / spaces_after_header_name_in_responses_are_allowed,
+    allow_obsolete_multiline_headers_in_responses / with_allow_obsolete_multiline_headers_in_responses / obsolete_multiline_headers_in_responses_are_allowed,
+    allow_multiple_spaces_in_request_line_delimiters / with_allow_multiple_spaces_in_request_line_delimiters / multiple_spaces_in_request_line_delimiters_are_allowed,
+    allow_multiple_spaces_in_response_status_delimiters / with_allow_multiple_spaces_in_response_status_delimiters / multiple_spaces_in_response_status_delimiters_are_allowed,
+    allow_space_before_first_header_name / with_allow_space_before_first_header_name / space_before_first_header_name_is_allowed,
+    ignore_invalid_headers_in_responses / with_ignore_invalid_headers_in_responses / invalid_headers_in_responses_are_ignored,
+    ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored,
 );
 
 macro_rules! def_strict_msg {
-    ($doc:literal, $ty:ident, $Head:ty, $disp:path, ($($f:ident : $ft:ty),*), $is_resp:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr $(, $uninit:ident)?) => {
+    ($doc:literal, $ty:ident, $Head:ty, $disp:path, ($($f:ident : $ft:ty),*), $is_resp:expr, |$fs:ident, $fb:ident, $fc:ident, $fh:ident| $fast:expr, |$s:ident, $b:ident, $c:ident| $line:expr) => {
         #[doc = $doc]
         #[derive(Debug, Eq, PartialEq)]
         pub struct $ty<'headers, 'buf> { $(pub $f: Option<$ft>,)* pub headers: &'headers mut [Header<'buf>] }
@@ -169,8 +179,8 @@ macro_rules! def_strict_msg {
             }
             /// Parses an HTTP/1.x message from `buf` using default strict rules.
             #[inline] pub fn parse(&mut self, buf: &'b [u8]) -> Result<usize> { self.parse_cfg(buf, &span::SpanConfig::new()) }
-            $(/// Parses an HTTP/1.x message into uninitialized header storage using default strict rules.
-            #[inline] pub fn $uninit(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) })?
+            /// Parses an HTTP/1.x message into uninitialized header storage using default strict rules.
+            #[inline] pub fn parse_with_uninit_headers(&mut self, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { self.parse_uninit_cfg(buf, &span::SpanConfig::new(), h) }
         }
     };
 }
@@ -184,8 +194,7 @@ def_strict_msg!(
         // SAFETY: `scalar_req_line` validates ASCII method and valid UTF-8 path.
         (r.method, r.path, r.version) = (Some(unsafe { str::from_utf8_unchecked(ms.as_slice(b)) }), Some(unsafe { str::from_utf8_unchecked(ps.as_slice(b)) }), Some(v));
         p
-    }),
-    parse_with_uninit_headers
+    })
 );
 def_strict_msg!(
     "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response, (version: u8, code: u16, reason: &'buf str), true,
@@ -393,9 +402,26 @@ mod tests {
             let (raw, mut dst) = (b"Host: example.com\r\nX-Test:  val \t\r\n\r\ntrailing", [EMPTY_HEADER; N]);
             assert!(matches!(crate::parse_headers(raw, &mut dst), Ok(Status::Complete((37, h))) if h.len() == 2));
             assert_eq!(crate::parse_headers(raw, &mut [EMPTY_HEADER; 1]), Err(Error::TooManyHeaders));
-            let (mut u, mut r, mut u2, mut p) = ([MaybeUninit::uninit(); 4], Request::new(&mut []), [MaybeUninit::uninit(); 4], Response::new(&mut []));
-            assert_eq!((r.parse_with_uninit_headers(b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", &mut u), ParserConfig::default().parse_response_with_uninit_headers(&mut p, b"HTTP/1.1 200 OK\r\nS: 1\r\n\r\n", &mut u2)), (Ok(Status::Complete(29)), Ok(Status::Complete(25))));
-            chk_h(r.headers, &[("Host", b"a")]); chk_h(p.headers, &[("S", b"1")]);
+            let (mut u, mut r, mut u2, mut p, mut u3, mut p2) = ([MaybeUninit::uninit(); 4], Request::new(&mut []), [MaybeUninit::uninit(); 4], Response::new(&mut []), [MaybeUninit::uninit(); 4], Response::new(&mut []));
+            assert_eq!((r.parse_with_uninit_headers(b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", &mut u), ParserConfig::default().parse_response_with_uninit_headers(&mut p, b"HTTP/1.1 200 OK\r\nS: 1\r\n\r\n", &mut u2), p2.parse_with_uninit_headers(b"HTTP/1.1 200 OK\r\nS: 1\r\n\r\n", &mut u3)), (Ok(Status::Complete(29)), Ok(Status::Complete(25)), Ok(Status::Complete(25))));
+            chk_h(r.headers, &[("Host", b"a")]); chk_h(p.headers, &[("S", b"1")]); chk_h(p2.headers, &[("S", b"1")]);
+            let pc_all = ParserConfig::new()
+                .with_allow_spaces_after_header_name_in_responses(true)
+                .with_allow_obsolete_multiline_headers_in_responses(true)
+                .with_allow_multiple_spaces_in_request_line_delimiters(true)
+                .with_allow_multiple_spaces_in_response_status_delimiters(true)
+                .with_allow_space_before_first_header_name(true)
+                .with_ignore_invalid_headers_in_responses(true)
+                .with_ignore_invalid_headers_in_requests(true);
+            assert!(
+                pc_all.spaces_after_header_name_in_responses_are_allowed()
+                    && pc_all.obsolete_multiline_headers_in_responses_are_allowed()
+                    && pc_all.multiple_spaces_in_request_line_delimiters_are_allowed()
+                    && pc_all.multiple_spaces_in_response_status_delimiters_are_allowed()
+                    && pc_all.space_before_first_header_name_is_allowed()
+                    && pc_all.invalid_headers_in_responses_are_ignored()
+                    && pc_all.invalid_headers_in_requests_are_ignored()
+            );
             let mut b = crate::Bytes::new(b"GET /hello HTTP/1.1\r\n");
             assert_eq!((b.pos(), b.len(), b.peek_n::<3>(), unsafe { b.peek_ahead(0) }), (0, 21, Some(*b"GET"), Some(b'G')));
             assert_eq!((crate::parse_method(&mut b), crate::parse_uri(&mut b), crate::parse_version(&mut b)), (Ok(Status::Complete("GET")), Ok(Status::Complete("/hello")), Ok(Status::Complete(1))));
