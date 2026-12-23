@@ -9,11 +9,6 @@ import tempfile
 import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, SCRIPT_DIR)
-
-import merge_report  # noqa: E402
-
 MERGE_PY = os.path.join(SCRIPT_DIR, "merge_report.py")
 RUN_ALL_SH = os.path.join(SCRIPT_DIR, "run_all.sh")
 

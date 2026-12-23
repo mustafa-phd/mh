@@ -11,6 +11,7 @@ typedef struct {
     nghttp3_qpack_stream_context *sctx;
     const uint8_t *buf;
     size_t len;
+    size_t expected_count;
 } Nghttp3Ctx;
 
 static size_t decode_once(void *vctx) {
@@ -19,6 +20,7 @@ static size_t decode_once(void *vctx) {
     const uint8_t *p = ctx->buf;
     size_t rem = ctx->len;
     size_t acc = 0;
+    size_t hdrs = 0;
 
     for (;;) {
         nghttp3_qpack_nv nv;
@@ -33,6 +35,7 @@ static size_t decode_once(void *vctx) {
             acc += nghttp3_rcbuf_get_buf(nv.name).len + nghttp3_rcbuf_get_buf(nv.value).len;
             nghttp3_rcbuf_decref(nv.name);
             nghttp3_rcbuf_decref(nv.value);
+            hdrs++;
         }
         if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) {
             break;
@@ -45,6 +48,9 @@ static size_t decode_once(void *vctx) {
         uint8_t dec_bytes[64];
         nghttp3_buf dbuf = {dec_bytes, dec_bytes + sizeof(dec_bytes), dec_bytes, dec_bytes};
         nghttp3_qpack_decoder_write_decoder(ctx->dec, &dbuf);
+    }
+    if (ctx->expected_count != 0 && hdrs != ctx->expected_count) {
+        return 0;
     }
     return acc;
 }
@@ -76,10 +82,11 @@ static int warm_ctx(void *vctx, const unsigned char *buf, size_t len) {
     return (rv < 0 || (size_t)rv != len) ? 1 : 0;
 }
 
-static void bind_payload(void *vctx, const unsigned char *buf, size_t len) {
+static void bind_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     Nghttp3Ctx *ctx = (Nghttp3Ctx *)vctx;
     ctx->buf = buf;
     ctx->len = len;
+    ctx->expected_count = expected_count;
 }
 
 static void cleanup_ctx(void *vctx) {
@@ -136,7 +143,8 @@ static int init_frame_ctx(void *vctx) {
     return 0;
 }
 
-static void bind_frame_payload(void *vctx, const unsigned char *buf, size_t len) {
+static void bind_frame_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
+    (void)expected_count;
     Nghttp3FrameCtx *ctx = (Nghttp3FrameCtx *)vctx;
     ctx->buf = buf;
     ctx->len = len;
@@ -170,13 +178,27 @@ static size_t decode_frames_once(void *vctx) {
 }
 
 int main(int argc, char **argv) {
-    Nghttp3Ctx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    int rc = bench_run_codec_suite(argc, argv, "h3", "nghttp3", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    BenchPayload payloads[BENCH_MAX_PAYLOADS];
+    size_t count = 0;
+    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
     if (rc != 0) {
         return rc;
     }
-    Nghttp3FrameCtx fctx;
-    memset(&fctx, 0, sizeof(fctx));
-    return bench_run_named_payload(argc, argv, "h3-frame", "marb-h3-frame-data-large", "h3", "nghttp3", init_frame_ctx, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &fctx);
+    bench_print_header();
+
+    Nghttp3Ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    rc = bench_run_codec_suite_loaded(payloads, count, "h3", "nghttp3", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    if (rc == 0) {
+        Nghttp3FrameCtx fctx;
+        memset(&fctx, 0, sizeof(fctx));
+        rc = bench_run_named_payload_loaded(payloads, count, "h3-frame", "marb-h3-frame-data-large", "h3", "nghttp3", init_frame_ctx, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &fctx);
+    }
+    if (rc == 0) {
+        Nghttp3FrameCtx cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        rc = bench_run_named_payload_loaded(payloads, count, "h3-conn", "e2e_h3_conn", "h3", "nghttp3", init_frame_ctx, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &cctx);
+    }
+    bench_free_payloads(payloads, count);
+    return rc;
 }
