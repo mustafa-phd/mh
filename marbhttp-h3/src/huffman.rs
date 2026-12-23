@@ -1,4 +1,4 @@
-//! RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit/8-bit/nibble-DFA decoder.
+//! RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit 2-symbol bit-buffer decoder.
 
 use alloc::vec::Vec;
 
@@ -26,122 +26,87 @@ const HUFFMAN_LENS: [u8; 257] = [
     25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30,
 ];
 
-const TRIE_EMPTY: u16 = 0xFFFF;
-const LEAF_BASE: u16 = 256;
-const EOS_LEAF: u16 = 512;
-const FLAG_EMIT: u32 = 1 << 16;
-const FLAG_FAIL: u32 = 1 << 17;
+/// Packed encoder lookup table: `(code << 8) | bit_len` for single-load encoding.
+const HUFFMAN_ENC: [u64; 256] = {
+    let (mut t, mut i) = ([0u64; 256], 0usize);
+    while i < 256 {
+        t[i] = ((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64);
+        i += 1;
+    }
+    t
+};
 
-struct NibbleDfa {
-    trie: [[u16; 2]; 256],
-    table: [[u32; 16]; 256],
+/// 12-bit 2-symbol fast lookup table (`sym0 | sym1<<8 | len0<<16 | count<<20 | len_total<<24`) + canonical slow table.
+struct HuffmanTables {
     fast12: [u32; 4096],
-    fast8: [u16; 256],
-    eos_ok: [bool; 256],
+    first_code: [u32; 31],
+    end_code: [u32; 31],
+    base_off: [u16; 31],
+    slow_syms: [u16; 173],
 }
 
-const fn build_dfa() -> NibbleDfa {
-    let (mut trie, mut node_count, mut kraft_sum, mut sym) = ([[TRIE_EMPTY; 2]; 256], 1usize, 0u64, 0usize);
+const fn build_tables() -> HuffmanTables {
+    let (mut one, mut kraft, mut counts, mut first_code, mut end_code) = ([(0u8, 0u8); 4096], 0u64, [0u16; 31], [u32::MAX; 31], [0u32; 31]);
+    let mut sym = 0;
     while sym < 257 {
-        let (code, mut b) = (HUFFMAN_CODES[sym], HUFFMAN_LENS[sym]);
-        kraft_sum += 1u64 << (30 - b as u32);
-        let mut node = 0usize;
-        while b > 1 {
-            b -= 1;
-            let bit = ((code >> b) & 1) as usize;
-            let next = trie[node][bit];
-            if next == TRIE_EMPTY {
-                assert!(node_count < 256);
-                (trie[node][bit], node, node_count) = (node_count as u16, node_count, node_count + 1);
-            } else {
-                assert!(next < LEAF_BASE);
-                node = next as usize;
+        let (code, bits) = (HUFFMAN_CODES[sym], HUFFMAN_LENS[sym]);
+        kraft += 1u64 << (30 - bits as u32);
+        let b = bits as usize;
+        counts[b] += 1;
+        if code < first_code[b] {
+            first_code[b] = code;
+        }
+        if code + 1 > end_code[b] {
+            end_code[b] = code + 1;
+        }
+        if bits <= 12 {
+            let (start, span) = ((code as usize) << (12 - bits), 1usize << (12 - bits));
+            let mut i = 0;
+            while i < span {
+                assert!(one[start + i].1 == 0);
+                one[start + i] = (sym as u8, bits);
+                i += 1;
             }
         }
-        assert!(trie[node][(code & 1) as usize] == TRIE_EMPTY);
-        trie[node][(code & 1) as usize] = LEAF_BASE + sym as u16;
         sym += 1;
     }
-    assert!(node_count == 256 && kraft_sum == (1u64 << 30));
+    assert!(kraft == (1u64 << 30));
 
-    let (mut table, mut state) = ([[0u32; 16]; 256], 0usize);
-    while state < 256 {
-        let mut nib = 0usize;
-        while nib < 16 {
-            let (mut cur, mut entry, mut shift) = (state, 0u32, 4u32);
-            while shift > 0 {
-                shift -= 1;
-                let next = trie[cur][(nib >> shift) & 1];
-                if next == EOS_LEAF {
-                    (entry, cur) = (entry | FLAG_FAIL, 0);
-                    break;
-                } else if next >= LEAF_BASE {
-                    (entry, cur) = (entry | FLAG_EMIT | (((next - LEAF_BASE) as u32) << 8), 0);
-                } else {
-                    cur = next as usize;
-                }
-            }
-            table[state][nib] = entry | (cur as u32);
-            nib += 1;
-        }
-        state += 1;
-    }
-
-    // 12-bit dual-symbol lookup: consumed | (count << 8) | (sym0 << 16) | (sym1 << 24).
+    // 12-bit 2-symbol lookup: len_total | (len0 << 8) | (count_m1 << 12) | (sym0 << 16) | (sym1 << 24).
     let (mut fast12, mut idx) = ([0u32; 4096], 0usize);
     while idx < 4096 {
-        let (mut cur, mut count, mut sym0, mut sym1, mut consumed, mut bit_idx) = (0usize, 0u32, 0u32, 0u32, 0u32, 0u32);
-        while bit_idx < 12 {
-            let next = trie[cur][(idx >> (11 - bit_idx)) & 1];
-            if next == EOS_LEAF {
-                break;
-            } else if next >= LEAF_BASE {
-                let s = (next - LEAF_BASE) as u32;
-                consumed = bit_idx + 1;
-                if count == 0 {
-                    (sym0, count, cur) = (s, 1, 0);
-                } else {
-                    (sym1, count) = (s, 2);
-                    break;
-                }
-            } else {
-                cur = next as usize;
-            }
-            bit_idx += 1;
-        }
-        if count > 0 {
-            fast12[idx] = consumed | (count << 8) | (sym0 << 16) | (sym1 << 24);
+        let (s0, l0) = one[idx];
+        if l0 != 0 {
+            let rem = 12 - l0;
+            let (s1, l1) = if rem >= 5 { one[(idx << l0) & 0xFFF] } else { (0, 0) };
+            fast12[idx] = if l1 != 0 && l1 <= rem { ((l0 + l1) as u32) | ((l0 as u32) << 8) | (1u32 << 12) | ((s0 as u32) << 16) | ((s1 as u32) << 24) } else { (l0 as u32) | ((l0 as u32) << 8) | ((s0 as u32) << 16) };
         }
         idx += 1;
     }
 
-    // 8-bit single-symbol tail lookup: sym | (bits_consumed << 8).
-    let (mut fast8, mut i8) = ([0u16; 256], 0usize);
-    while i8 < 256 {
-        let (mut cur, mut bit_idx) = (0usize, 0u16);
-        while bit_idx < 8 {
-            let next = trie[cur][(i8 >> (7 - bit_idx)) & 1];
-            if next >= LEAF_BASE {
-                if next != EOS_LEAF {
-                    fast8[i8] = (next - LEAF_BASE) | ((bit_idx + 1) << 8);
-                }
-                break;
-            }
-            (cur, bit_idx) = (next as usize, bit_idx + 1);
+    let (mut base_off, mut slow_syms, mut off, mut bits) = ([0u16; 31], [0u16; 173], 0usize, 13usize);
+    while bits <= 30 {
+        if counts[bits] > 0 {
+            assert!(end_code[bits] - first_code[bits] == counts[bits] as u32);
+            base_off[bits] = off as u16;
+            off += counts[bits] as usize;
         }
-        i8 += 1;
+        bits += 1;
     }
+    assert!(off == 173);
 
-    let (mut eos_ok, mut node, mut depth) = ([false; 256], 0usize, 0usize);
-    eos_ok[0] = true;
-    while depth < 7 && trie[node][1] < LEAF_BASE {
-        (node, depth) = (trie[node][1] as usize, depth + 1);
-        eos_ok[node] = true;
+    let mut sym = 0;
+    while sym < 257 {
+        let (code, bits) = (HUFFMAN_CODES[sym], HUFFMAN_LENS[sym]);
+        if bits >= 13 {
+            slow_syms[(base_off[bits as usize] as usize) + (code - first_code[bits as usize]) as usize] = sym as u16;
+        }
+        sym += 1;
     }
-    NibbleDfa { trie, table, fast12, fast8, eos_ok }
+    HuffmanTables { fast12, first_code, end_code, base_off, slow_syms }
 }
 
-static DFA: NibbleDfa = build_dfa();
+static TABLES: HuffmanTables = build_tables();
 
 /// Returns the exact byte length of `input` when RFC 7541/9204 Huffman-encoded.
 #[inline]
@@ -149,14 +114,44 @@ pub fn huffman_encoded_len(input: &[u8]) -> usize {
     (input.iter().map(|&b| HUFFMAN_LENS[b as usize] as usize).sum::<usize>() + 7) >> 3
 }
 
+/// Encodes `input` into `dst` if the result fits in `dst.len()`, returning bytes written or `None`.
+#[inline]
+pub(crate) fn huffman_encode_into_slice(input: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let (mut pos, mut acc, mut acc_bits) = (0usize, 0u64, 0u32);
+    for &b in input {
+        let entry = HUFFMAN_ENC[b as usize];
+        let bits = (entry & 0xff) as u32;
+        acc = (acc << bits) | (entry >> 8);
+        acc_bits += bits;
+        if acc_bits >= 32 {
+            acc_bits -= 32;
+            let chunk = dst.get_mut(pos..pos + 4)?;
+            chunk.copy_from_slice(&((acc >> acc_bits) as u32).to_be_bytes());
+            pos += 4;
+        }
+    }
+    while acc_bits >= 8 {
+        acc_bits -= 8;
+        *dst.get_mut(pos)? = (acc >> acc_bits) as u8;
+        pos += 1;
+    }
+    if acc_bits > 0 {
+        let pad = 8 - acc_bits;
+        *dst.get_mut(pos)? = ((acc << pad) | ((1u64 << pad) - 1)) as u8;
+        pos += 1;
+    }
+    Some(pos)
+}
+
 /// Encodes `input` using the RFC 7541/9204 static Huffman code, appending to `out`.
 #[inline]
 pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
     let (mut tmp, mut pos, mut acc, mut acc_bits) = ([0u8; 128], 0usize, 0u64, 0u32);
     for &b in input {
-        let (code, bits) = (HUFFMAN_CODES[b as usize], HUFFMAN_LENS[b as usize]);
-        acc = (acc << bits) | (code as u64);
-        acc_bits += bits as u32;
+        let entry = HUFFMAN_ENC[b as usize];
+        let bits = (entry & 0xff) as u32;
+        acc = (acc << bits) | (entry >> 8);
+        acc_bits += bits;
         if acc_bits >= 32 {
             acc_bits -= 32;
             if pos + 4 > tmp.len() {
@@ -184,105 +179,130 @@ pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&tmp[..pos]);
 }
 
+#[cold]
+#[inline(never)]
+fn decode_slow(bits: u64, avail: u32) -> Result<(u8, u32), H3Error> {
+    let top32 = (bits >> 32) as u32;
+    for len in 13..=30 {
+        let end = TABLES.end_code[len];
+        if end != 0 {
+            let code = top32 >> (32 - len);
+            if code < end {
+                bail_if!((len as u32) > avail, H3Error::InvalidHuffman);
+                let sym = TABLES.slow_syms[(TABLES.base_off[len] as usize) + (code - TABLES.first_code[len]) as usize];
+                return if sym == 256 { Err(H3Error::InvalidHuffman) } else { Ok((sym as u8, len as u32)) };
+            }
+        }
+    }
+    Err(H3Error::InvalidHuffman)
+}
+
 /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written.
 #[inline]
 pub(crate) fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, H3Error> {
-    let (mut acc, mut avail, mut in_pos, mut out_pos, mut hit_long) = (0u64, 0u32, 0usize, 0usize, false);
-    let fast = &DFA.fast12;
-    'fast: loop {
-        if avail < 24 && in_pos < input.len() {
-            if let Some(&chunk) = input[in_pos..].first_chunk::<8>() {
-                let free_bytes = ((64 - avail) >> 3) as usize;
-                let shift_bits = (free_bytes as u32) << 3;
-                acc |= (u64::from_be_bytes(chunk) & (!0u64 << (64 - shift_bits))) >> avail;
-                (in_pos, avail) = (in_pos + free_bytes, avail + shift_bits);
-            } else {
-                while avail <= 56 && in_pos < input.len() {
-                    acc |= (input[in_pos] as u64) << (56 - avail);
-                    (avail, in_pos) = (avail + 8, in_pos + 1);
-                }
-            }
-        }
-        while avail >= 12 {
-            let entry = fast[(acc >> 52) as usize];
-            if entry == 0 {
-                hit_long = true;
-                break 'fast;
-            }
-            let (consumed, count, syms) = ((entry as u8) as u32, ((entry >> 8) & 0xFF) as usize, (entry >> 16) as u16);
-            if let Some(pair) = dst.get_mut(out_pos..out_pos + 2) {
-                pair.copy_from_slice(&syms.to_le_bytes());
-            } else {
-                bail_if!(out_pos + count > dst.len(), H3Error::FieldSectionTooLarge);
-                dst[out_pos] = syms as u8;
-                if count == 2 {
-                    dst[out_pos + 1] = (syms >> 8) as u8;
-                }
-            }
-            (out_pos, acc, avail) = (out_pos + count, acc << consumed, avail - consumed);
-        }
-        if in_pos >= input.len() {
-            break;
-        }
+    let (fast12, mut bits, mut avail, mut rem, mut out_pos) = (&TABLES.fast12, 0u64, 0u32, input, 0usize);
+    if let Some((chunk, next)) = rem.split_first_chunk::<8>() {
+        (bits, avail, rem) = (u64::from_be_bytes(*chunk), 64, next);
     }
 
-    if !hit_long {
-        let fast8 = &DFA.fast8;
-        while avail >= 5 {
-            let e8 = fast8[(acc >> 56) as usize];
-            let consumed = (e8 >> 8) as u32;
-            if consumed == 0 || consumed > avail {
+    loop {
+        if avail <= 32 {
+            if let Some((chunk, next)) = rem.split_first_chunk::<4>() {
+                bits |= (u32::from_be_bytes(*chunk) as u64) << (32 - avail);
+                avail += 32;
+                rem = next;
+            }
+        }
+        while avail <= 56 {
+            let Some((&b, next)) = rem.split_first() else { break };
+            bits |= (b as u64) << (56 - avail);
+            avail += 8;
+            rem = next;
+        }
+        let mut hit_long = false;
+        while avail >= 24 && out_pos + 4 <= dst.len() {
+            let e1 = fast12[(bits >> 52) as usize];
+            if e1 == 0 {
+                hit_long = true;
                 break;
             }
-            bail_if!(out_pos >= dst.len(), H3Error::FieldSectionTooLarge);
-            dst[out_pos] = e8 as u8;
-            (out_pos, acc, avail) = (out_pos + 1, acc << consumed, avail - consumed);
-        }
-        if avail <= 7 {
-            return if avail == 0 || (acc >> (64 - avail)) == ((1u64 << avail) - 1) { Ok(out_pos) } else { Err(H3Error::InvalidHuffman) };
-        }
-    }
-    huffman_decode_slow(input, in_pos, acc, avail, dst, out_pos)
-}
-
-#[cold]
-#[inline(never)]
-fn huffman_decode_slow(input: &[u8], mut in_pos: usize, mut acc: u64, mut avail: u32, dst: &mut [u8], mut out_pos: usize) -> Result<usize, H3Error> {
-    let (mut state, table) = (0usize, &DFA.table);
-    loop {
-        while avail >= 4 {
-            let e = table[state][(acc >> 60) as usize];
-            bail_if!((e & FLAG_FAIL) != 0, H3Error::InvalidHuffman);
-            if (e & FLAG_EMIT) != 0 {
-                bail_if!(out_pos >= dst.len(), H3Error::FieldSectionTooLarge);
-                dst[out_pos] = (e >> 8) as u8;
-                out_pos += 1;
+            let s1 = (e1 as u8) as u32;
+            bits <<= s1;
+            avail -= s1;
+            dst[out_pos..out_pos + 2].copy_from_slice(&((e1 >> 16) as u16).to_le_bytes());
+            out_pos += (((e1 >> 12) & 1) + 1) as usize;
+            let e2 = fast12[(bits >> 52) as usize];
+            if e2 == 0 {
+                hit_long = true;
+                break;
             }
-            (state, acc, avail) = ((e & 0xFF) as usize, acc << 4, avail - 4);
+            let s2 = (e2 as u8) as u32;
+            bits <<= s2;
+            avail -= s2;
+            dst[out_pos..out_pos + 2].copy_from_slice(&((e2 >> 16) as u16).to_le_bytes());
+            out_pos += (((e2 >> 12) & 1) + 1) as usize;
         }
-        if in_pos >= input.len() {
+        if !hit_long && !rem.is_empty() && avail < 24 && out_pos + 4 <= dst.len() {
+            continue;
+        }
+        while avail >= 12 {
+            let e = fast12[(bits >> 52) as usize];
+            if e != 0 {
+                let count = (((e >> 12) & 1) + 1) as usize;
+                bail_if!(out_pos + count > dst.len(), H3Error::FieldSectionTooLarge);
+                dst[out_pos] = (e >> 16) as u8;
+                if count == 2 {
+                    dst[out_pos + 1] = (e >> 24) as u8;
+                }
+                out_pos += count;
+                let shift = (e as u8) as u32;
+                bits <<= shift;
+                avail -= shift;
+            } else {
+                if avail < 30 && !rem.is_empty() {
+                    break;
+                }
+                let (sym, shift) = decode_slow(bits, avail)?;
+                bail_if!(out_pos >= dst.len(), H3Error::FieldSectionTooLarge);
+                dst[out_pos] = sym;
+                out_pos += 1;
+                bits <<= shift;
+                avail -= shift;
+            }
+        }
+        if rem.is_empty() {
             break;
         }
-        acc |= (input[in_pos] as u64) << (56 - avail);
-        (avail, in_pos) = (avail + 8, in_pos + 1);
     }
-    while avail > 0 {
-        let next = DFA.trie[state][(acc >> 63) as usize];
-        (acc, avail) = (acc << 1, avail - 1);
-        bail_if!(next == EOS_LEAF, H3Error::InvalidHuffman);
-        if next >= LEAF_BASE {
+
+    while avail >= 5 {
+        let e = fast12[(bits >> 52) as usize];
+        let (lt, l0) = ((e as u8) as u32, ((e >> 8) & 0xF));
+        if lt != 0 && lt <= avail {
+            let count = (((e >> 12) & 1) + 1) as usize;
+            bail_if!(out_pos + count > dst.len(), H3Error::FieldSectionTooLarge);
+            dst[out_pos] = (e >> 16) as u8;
+            if count == 2 {
+                dst[out_pos + 1] = (e >> 24) as u8;
+            }
+            out_pos += count;
+            bits <<= lt;
+            avail -= lt;
+        } else if l0 != 0 && l0 <= avail {
             bail_if!(out_pos >= dst.len(), H3Error::FieldSectionTooLarge);
-            dst[out_pos] = (next - LEAF_BASE) as u8;
-            (out_pos, state) = (out_pos + 1, 0);
+            dst[out_pos] = (e >> 16) as u8;
+            out_pos += 1;
+            bits <<= l0;
+            avail -= l0;
         } else {
-            state = next as usize;
+            break;
         }
     }
-    if DFA.eos_ok[state] {
-        Ok(out_pos)
-    } else {
-        Err(H3Error::InvalidHuffman)
+
+    if avail > 7 || (avail > 0 && (bits >> (64 - avail)) != ((1u64 << avail) - 1)) {
+        return Err(H3Error::InvalidHuffman);
     }
+    Ok(out_pos)
 }
 
 /// Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.

@@ -155,25 +155,39 @@ const fn swar_in_ascii_range(w: u64, lo_splat: u64) -> bool {
 }
 
 #[inline(always)]
-fn validate_h3_name(name: &[u8], cfg: &SecureConfig) -> Result<(), H3Error> {
-    bail_if!(name.is_empty(), H3Error::InvalidHeaderName);
-    bail_if!(name.len() > cfg.max_name, H3Error::HeaderSecurity(SecureError::TooLarge));
-    let (mut acc, (chunks, rem)) = (0u8, name.as_chunks::<4>());
-    for c in chunks {
-        acc |= H3_NAME_LUT[c[0] as usize] | H3_NAME_LUT[c[1] as usize] | H3_NAME_LUT[c[2] as usize] | H3_NAME_LUT[c[3] as usize];
-    }
-    for &b in rem {
+fn validate_h3_name_bytes(bytes: &[u8], strict_no_underscores: bool) -> Result<(), H3Error> {
+    let mut acc = 0u8;
+    for &b in bytes {
         acc |= H3_NAME_LUT[b as usize];
     }
     if acc == 0 {
         return Ok(());
     }
     bail_if!((acc & 2) != 0, H3Error::InvalidHeaderName);
-    if cfg.strict_no_underscores {
+    if strict_no_underscores {
         Err(H3Error::HeaderSecurity(SecureError::UnderscoreInHeaderName))
     } else {
         Ok(())
     }
+}
+
+#[inline(always)]
+fn validate_h3_name(name: &[u8], cfg: &SecureConfig) -> Result<(), H3Error> {
+    bail_if!(name.is_empty(), H3Error::InvalidHeaderName);
+    bail_if!(name.len() > cfg.max_name, H3Error::HeaderSecurity(SecureError::TooLarge));
+    let (chunks, rem) = name.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        if (w & 0x8080_8080_8080_8080) == 0 {
+            let is_lower = w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505);
+            let is_dash = !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+            if ((is_lower | is_dash) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080 {
+                continue;
+            }
+        }
+        validate_h3_name_bytes(&chunk, cfg.strict_no_underscores)?;
+    }
+    validate_h3_name_bytes(rem, cfg.strict_no_underscores)
 }
 
 #[inline(always)]
@@ -183,7 +197,7 @@ fn validate_h3_value(value: &[u8], cfg: &SecureConfig) -> Result<(), H3Error> {
         bail_if!(matches!(first, b' ' | b'\t') || matches!(last, b' ' | b'\t'), H3Error::InvalidHeaderValue);
     }
     let (chunks, rem) = value.as_chunks::<8>();
-    if chunks.iter().all(|&c| swar_in_ascii_range(u64::from_ne_bytes(c), 0x2020_2020_2020_2020)) && rem.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 {
+    if chunks.iter().all(|&c| swar_in_ascii_range(u64::from_ne_bytes(c), 0x2020_2020_2020_2020)) && rem.iter().all(|&b| b.wrapping_sub(0x20) < 0x5f) {
         return Ok(());
     }
     if value_control_free(value) {
@@ -225,24 +239,53 @@ fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), H3Er
     }
     bail_if!(path.len() > 1 && path[1] == b'/', H3Error::HeaderSecurity(SecureError::MalformedRequestTarget));
     let (chunks, rem) = path.as_chunks::<8>();
-    bail_if!(
-        !chunks.iter().all(|&c| swar_in_ascii_range(u64::from_ne_bytes(c), 0x2121_2121_2121_2121)) || rem.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x21).saturating_sub(0x5d)) != 0,
-        H3Error::HeaderSecurity(SecureError::MalformedRequestTarget)
-    );
+    bail_if!(!chunks.iter().all(|&c| swar_in_ascii_range(u64::from_ne_bytes(c), 0x2121_2121_2121_2121)) || !rem.iter().all(|&b| b.wrapping_sub(0x21) < 0x5e), H3Error::HeaderSecurity(SecureError::MalformedRequestTarget));
     Ok(())
 }
 
 #[inline(always)]
-fn validate_regular_header(name: &[u8], value: &[u8], cfg: &SecureConfig) -> Result<(), H3Error> {
-    validate_h3_name(name, cfg)?;
-    validate_h3_value(value, cfg)?;
-    check_forbidden_h3_header(name, value)
+fn validate_regular_header(name: &[u8], value: &[u8], static_name: bool, static_val: bool, cfg: &SecureConfig) -> Result<(), H3Error> {
+    if static_name {
+        bail_if!(name.len() > cfg.max_name, H3Error::HeaderSecurity(SecureError::TooLarge));
+    } else {
+        validate_h3_name(name, cfg)?;
+        check_forbidden_h3_header(name, value)?;
+    }
+    if static_val {
+        bail_if!(value.len() > cfg.max_value, H3Error::HeaderSecurity(SecureError::TooLarge));
+        Ok(())
+    } else {
+        validate_h3_value(value, cfg)
+    }
+}
+
+#[inline(always)]
+fn fast_host_valid(value: &[u8]) -> bool {
+    let n = value.len();
+    if n == 0 || !matches!(value[0], b'a'..=b'z' | b'0'..=b'9') || !matches!(value[n - 1], b'a'..=b'z' | b'0'..=b'9') {
+        return host_valid(value);
+    }
+    let mut prev_dot = false;
+    for &b in value {
+        if matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
+            prev_dot = false;
+        } else if b == b'.' && !prev_dot {
+            prev_dot = true;
+        } else {
+            return host_valid(value);
+        }
+    }
+    true
 }
 
 #[inline(always)]
 fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig) -> Result<(), H3Error> {
     bail_if!(current.is_some(), H3Error::HeaderSecurity(SecureError::DuplicateContentLength));
-    let cl = parse_content_length(value).ok_or(H3Error::HeaderSecurity(SecureError::MalformedContentLength))?;
+    let cl = if !value.is_empty() && value.len() <= 18 && value.iter().all(u8::is_ascii_digit) {
+        value.iter().fold(0u64, |acc, &b| acc * 10 + (b - b'0') as u64)
+    } else {
+        parse_content_length(value).ok_or(H3Error::HeaderSecurity(SecureError::MalformedContentLength))?
+    };
     bail_if!(cl > cfg.max_content_length, H3Error::HeaderSecurity(SecureError::ContentLengthTooLarge));
     *current = Some(cl);
     Ok(())
@@ -251,58 +294,68 @@ fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig)
 /// Validates a QPACK-decoded HTTP/3 request field section against RFC 9114 §4.2/§4.3.1 and `marbhttp-header-secure`.
 #[inline]
 pub fn validate_h3_request(scratch: &QpackScratch, cfg: &SecureConfig) -> Result<H3RequestHead, H3Error> {
-    let (headers, buf) = (scratch.headers(), scratch.buffer());
+    let (headers, buf, (s_name, s_val)) = (scratch.headers(), scratch.buffer(), scratch.static_masks());
     bail_if!(headers.len() > cfg.max_headers, H3Error::HeaderSecurity(SecureError::TooLarge));
     let (mut method, mut scheme, mut authority, mut path, mut host, mut content_length) = (None, None, None, None, None, None);
-    let (mut in_pseudo, mut regular_start) = (true, headers.len());
-    for (idx, h) in headers.iter().enumerate() {
-        let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf));
-        if name.first() == Some(&b':') {
-            bail_if!(!in_pseudo, H3Error::InvalidPseudoHeader);
-            match name {
-                b":method" if method.is_none() => {
-                    if !matches!(value, b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT") || value.len() > cfg.max_value {
-                        validate_h3_value(value, cfg)?;
-                        validate_method(buf, h.value, cfg)?;
-                    }
-                    method = Some(h.value);
+    let mut idx = 0usize;
+    while idx < headers.len() {
+        let h = headers[idx];
+        let name = h.name.as_slice(buf);
+        if name.first() != Some(&b':') {
+            break;
+        }
+        let value = h.value.as_slice(buf);
+        match name {
+            b":method" if method.is_none() => {
+                if !matches!(value, b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" | b"CONNECT") || value.len() > cfg.max_value {
+                    validate_h3_value(value, cfg)?;
+                    validate_method(buf, h.value, cfg)?;
                 }
-                b":scheme" if scheme.is_none() => {
-                    if (value != b"https" && value != b"http") || value.len() > cfg.max_value {
-                        validate_h3_value(value, cfg)?;
-                        bail_if!(!scheme_valid(value), H3Error::InvalidPseudoHeader);
-                    }
-                    scheme = Some(h.value);
-                }
-                b":authority" if authority.is_none() => {
-                    bail_if!(value.len() > cfg.max_value, H3Error::HeaderSecurity(SecureError::TooLarge));
-                    if !host_valid(value) {
-                        validate_h3_value(value, cfg)?;
-                        return Err(H3Error::HeaderSecurity(SecureError::MalformedHost));
-                    }
-                    authority = Some(h.value);
-                }
-                b":path" if path.is_none() => {
-                    bail_if!(value.len() > cfg.max_value, H3Error::HeaderSecurity(SecureError::TooLarge));
-                    path = Some(h.value);
-                }
-                _ => return Err(H3Error::InvalidPseudoHeader),
+                method = Some(h.value);
             }
-            continue;
+            b":scheme" if scheme.is_none() => {
+                if (value != b"https" && value != b"http") || value.len() > cfg.max_value {
+                    validate_h3_value(value, cfg)?;
+                    bail_if!(!scheme_valid(value), H3Error::InvalidPseudoHeader);
+                }
+                scheme = Some(h.value);
+            }
+            b":authority" if authority.is_none() => {
+                bail_if!(value.len() > cfg.max_value, H3Error::HeaderSecurity(SecureError::TooLarge));
+                if !fast_host_valid(value) {
+                    validate_h3_value(value, cfg)?;
+                    return Err(H3Error::HeaderSecurity(SecureError::MalformedHost));
+                }
+                authority = Some(h.value);
+            }
+            b":path" if path.is_none() => {
+                bail_if!(value.len() > cfg.max_value, H3Error::HeaderSecurity(SecureError::TooLarge));
+                path = Some(h.value);
+            }
+            _ => return Err(H3Error::InvalidPseudoHeader),
         }
-        if in_pseudo {
-            (in_pseudo, regular_start) = (false, idx);
+        idx += 1;
+    }
+    let regular_start = idx;
+    while idx < headers.len() {
+        let h = headers[idx];
+        let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf));
+        let bit = if idx < 64 { 1u64 << idx } else { 0 };
+        let is_sn = (s_name & bit) != 0;
+        if !is_sn {
+            bail_if!(name.first() == Some(&b':'), H3Error::InvalidPseudoHeader);
         }
-        validate_regular_header(name, value, cfg)?;
+        validate_regular_header(name, value, is_sn, (s_val & bit) != 0, cfg)?;
         match (name.len(), name[0]) {
             (4, b'h') if name == b"host" => {
                 bail_if!(host.is_some(), H3Error::HeaderSecurity(SecureError::DuplicateHost));
-                bail_if!(!host_valid(value), H3Error::HeaderSecurity(SecureError::MalformedHost));
+                bail_if!(!fast_host_valid(value), H3Error::HeaderSecurity(SecureError::MalformedHost));
                 host = Some(h.value);
             }
             (14, b'c') if name == b"content-length" => parse_cl_checked(value, &mut content_length, cfg)?,
             _ => {}
         }
+        idx += 1;
     }
     let method_span = method.ok_or(H3Error::InvalidPseudoHeader)?;
     let method_bytes = method_span.as_slice(buf);
@@ -329,7 +382,7 @@ fn parse_status(v: &[u8]) -> Option<u16> {
 /// Validates a QPACK-decoded HTTP/3 response field section against RFC 9114 §4.2/§4.3.2 and `marbhttp-header-secure`.
 #[inline]
 pub fn validate_h3_response(scratch: &QpackScratch, cfg: &SecureConfig) -> Result<H3ResponseHead, H3Error> {
-    let (headers, buf) = (scratch.headers(), scratch.buffer());
+    let (headers, buf, (s_name, s_val)) = (scratch.headers(), scratch.buffer(), scratch.static_masks());
     bail_if!(headers.len() > cfg.max_headers, H3Error::HeaderSecurity(SecureError::TooLarge));
     let (mut status, mut content_length, mut in_pseudo, mut regular_start) = (None, None, true, headers.len());
     for (idx, h) in headers.iter().enumerate() {
@@ -343,7 +396,8 @@ pub fn validate_h3_response(scratch: &QpackScratch, cfg: &SecureConfig) -> Resul
         if in_pseudo {
             (in_pseudo, regular_start) = (false, idx);
         }
-        validate_regular_header(name, value, cfg)?;
+        let bit = if idx < 64 { 1u64 << idx } else { 0 };
+        validate_regular_header(name, value, (s_name & bit) != 0, (s_val & bit) != 0, cfg)?;
         if name == b"content-length" {
             parse_cl_checked(value, &mut content_length, cfg)?;
         }
@@ -356,12 +410,13 @@ pub fn validate_h3_response(scratch: &QpackScratch, cfg: &SecureConfig) -> Resul
 /// Validates a QPACK-decoded HTTP/3 trailing header block (RFC 9114 §4.1).
 #[inline]
 pub fn validate_h3_trailers(scratch: &QpackScratch, cfg: &SecureConfig) -> Result<(), H3Error> {
-    let (headers, buf) = (scratch.headers(), scratch.buffer());
+    let (headers, buf, (s_name, s_val)) = (scratch.headers(), scratch.buffer(), scratch.static_masks());
     bail_if!(headers.len() > cfg.max_headers, H3Error::HeaderSecurity(SecureError::TooLarge));
-    for h in headers {
+    for (idx, h) in headers.iter().enumerate() {
         let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf));
         bail_if!(name.first() == Some(&b':'), H3Error::InvalidPseudoHeader);
-        validate_regular_header(name, value, cfg)?;
+        let bit = if idx < 64 { 1u64 << idx } else { 0 };
+        validate_regular_header(name, value, (s_name & bit) != 0, (s_val & bit) != 0, cfg)?;
         bail_if!(matches!(name, b"host" | b"content-length"), H3Error::ForbiddenHeader);
     }
     Ok(())
