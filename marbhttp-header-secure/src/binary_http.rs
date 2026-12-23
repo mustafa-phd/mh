@@ -109,7 +109,7 @@ bh_items! {
         }
     }
     /// Validated binary HTTP request head spans.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BinaryRequestHead { pub method: Span, pub scheme: Option<Span>, pub authority: Option<Span>, pub path: Option<Span>, pub host: Option<Span>, pub content_length: Option<u64>, pub regular_start: usize, pub header_count: usize }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BinaryRequestHead { pub method: Span, pub scheme: Option<Span>, pub authority: Option<Span>, pub path: Option<Span>, pub protocol: Option<Span>, pub host: Option<Span>, pub content_length: Option<u64>, pub regular_start: usize, pub header_count: usize }
     /// Validated binary HTTP response head spans.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BinaryResponseHead { pub status: u16, pub content_length: Option<u64>, pub regular_start: usize, pub header_count: usize }
 
@@ -225,7 +225,7 @@ bh_items! {
     /// Validates a decoded HTTP/2 or HTTP/3 request header block.
     #[inline] pub fn validate_request<const STATIC_MASKS: bool, const CHECK_PATH_VALUE: bool>(headers: &[Header], buf: &[u8], static_masks: (u64, u64), cfg: &SecureConfig) -> Result<BinaryRequestHead, BinaryHttpError> {
         bail!(headers.len() > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-        let (mut method, mut scheme, mut authority, mut path, mut host, mut content_length, mut idx) = (None, None, None, None, None, None, 0usize);
+        let (mut method, mut scheme, mut authority, mut path, mut protocol, mut host, mut content_length, mut idx) = (None, None, None, None, None, None, None, 0usize);
         while idx < headers.len() {
             let h = headers[idx];
             let name = h.name.as_slice(buf);
@@ -246,6 +246,11 @@ bh_items! {
                     authority = Some(h.value);
                 }
                 b":path" if path.is_none() => { bail!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); path = Some(h.value); }
+                b":protocol" if cfg.allow_extended_connect && protocol.is_none() => {
+                    bail!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+                    bail!(value.is_empty() || !value.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), BinaryHttpError::InvalidPseudoHeader);
+                    protocol = Some(h.value);
+                }
                 _ => return Err(BinaryHttpError::InvalidPseudoHeader),
             }
             idx += 1;
@@ -267,16 +272,22 @@ bh_items! {
         let method_bytes = method_span.as_slice(buf);
         if method_bytes == b"CONNECT" {
             let auth_span = authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?;
-            bail!(scheme.is_some() || path.is_some(), BinaryHttpError::InvalidPseudoHeader);
-            bail!(!has_non_empty_port(auth_span.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
             bail!(content_length.is_some(), BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
+            if protocol.is_some() {
+                bail!(scheme.is_none(), BinaryHttpError::InvalidPseudoHeader);
+                let p = path.ok_or(BinaryHttpError::InvalidPseudoHeader)?.as_slice(buf);
+                if let Err(e) = path_valid(p, method_bytes, cfg) { if CHECK_PATH_VALUE { validate_value(p, cfg)?; } return Err(e); }
+            } else {
+                bail!(scheme.is_some() || path.is_some(), BinaryHttpError::InvalidPseudoHeader);
+                bail!(!has_non_empty_port(auth_span.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+            }
         } else {
-            bail!(scheme.is_none(), BinaryHttpError::InvalidPseudoHeader);
+            bail!(protocol.is_some() || scheme.is_none(), BinaryHttpError::InvalidPseudoHeader);
             let p = path.ok_or(BinaryHttpError::InvalidPseudoHeader)?.as_slice(buf);
             if let Err(e) = path_valid(p, method_bytes, cfg) { if CHECK_PATH_VALUE { validate_value(p, cfg)?; } return Err(e); }
         }
         if let (Some(a), Some(h)) = (authority, host) { bail!(!a.as_slice(buf).eq_ignore_ascii_case(h.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch)); }
-        Ok(BinaryRequestHead { method: method_span, scheme, authority, path, host, content_length, regular_start, header_count: headers.len() })
+        Ok(BinaryRequestHead { method: method_span, scheme, authority, path, protocol, host, content_length, regular_start, header_count: headers.len() })
     }
     /// Validates a decoded HTTP/2 or HTTP/3 response header block.
     #[inline] pub fn validate_response<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], static_masks: (u64, u64), cfg: &SecureConfig) -> Result<BinaryResponseHead, BinaryHttpError> {
