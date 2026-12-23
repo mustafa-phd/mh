@@ -1,6 +1,34 @@
 //! marbhttp-body: zero-copy, zero-dependency, `no_std`-capable syntax-level HTTP/1.1 body decoder
 //! coupled directly to `marbhttp-header` spans (CL slices, chunked pull/buffered/in-place, close-delimited).
 //! Secure policy checks live exclusively in `marbhttp-body-secure`.
+//!
+//! # Unified streaming `BodyDecoder` with `reset`
+//! ```
+//! use marbhttp_body::{BodyConfig, BodyDecoder, Framing, Step};
+//!
+//! let cfg = BodyConfig::new().with_max_body(1024);
+//! let mut dec = BodyDecoder::new(Framing::ContentLength(5), cfg).unwrap();
+//! assert_eq!(dec.step(b"hello"), Ok(Step::Data { data: b"hello", consumed: 5 }));
+//! assert!(matches!(dec.step(b""), Ok(Step::End { consumed: 0, .. })));
+//!
+//! dec.reset(Framing::Chunked).unwrap();
+//! let wire = b"3\r\nabc\r\n0\r\n\r\n";
+//! let Step::Data { data, consumed } = dec.step(wire).unwrap() else { unreachable!() };
+//! assert_eq!(data, b"abc");
+//! assert!(matches!(dec.step(&wire[consumed..]), Ok(Step::End { .. })));
+//! ```
+//!
+//! # In-place chunked decoding and `TrailerIter`
+//! ```
+//! use marbhttp_body::{BodyConfig, Trailer, TrailerIter, decode_chunked_in_place};
+//!
+//! let cfg = BodyConfig::new();
+//! let mut buf = *b"5\r\nhello\r\n0\r\nX-Check: ok\r\n\r\n";
+//! let dec = decode_chunked_in_place(&mut buf, &cfg).unwrap();
+//! assert_eq!(dec.body(&buf), b"hello");
+//! let mut it = TrailerIter::new(dec.trailers(&buf), cfg);
+//! assert_eq!(it.next(), Some(Ok(Trailer { name: b"X-Check", value: b"ok" })));
+//! ```
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 use marbhttp_header::span::{RequestN, ResponseN};

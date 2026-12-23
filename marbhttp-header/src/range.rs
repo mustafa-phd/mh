@@ -1,4 +1,16 @@
 //! Zero-allocation `no_std` RFC 9110 §14.1.2 HTTP `Range` header parser.
+//!
+//! ```
+//! use marbhttp_header::range::{
+//!     parse_byte_ranges_into, resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange,
+//! };
+//!
+//! let mut specs = [ByteRangeSpec::From(0); 4];
+//! let n = parse_byte_ranges_into(b"bytes=0-9, -5", &mut specs).unwrap();
+//! let mut out = [ResolvedByteRange { start: 0, end: 0 }; 4];
+//! let m = resolve_byte_ranges(&specs[..n], 100, &mut out).unwrap();
+//! assert_eq!((m, out[0].start, out[0].end, out[1].start, out[1].end), (2, 0, 9, 95, 99));
+//! ```
 
 use core::fmt;
 

@@ -2,6 +2,31 @@
 //! Owns the single source of truth for framing validation (Content-Length,
 //! Transfer-Encoding, Host, request-target, tchar/underscore names, value controls,
 //! CRLF, and limits) over caller-supplied buffers and parsed `Span`s.
+//!
+//! # Request validation, `SecureConfig`, and `ConnectionSignals`
+//! ```
+//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_request_headers_strict};
+//!
+//! let raw = b"GET /ws HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive, upgrade\r\nUpgrade: websocket\r\n\r\n";
+//! let hs = [
+//!     Header { name: Span { off: 18, len: 4 }, value: Span { off: 24, len: 6 } },
+//!     Header { name: Span { off: 32, len: 10 }, value: Span { off: 44, len: 19 } },
+//!     Header { name: Span { off: 65, len: 7 }, value: Span { off: 74, len: 9 } },
+//! ];
+//! let cfg = SecureConfig::new().with_max_headers(32).with_max_content_length(1 << 20);
+//! let meta = validate_request_headers_strict(raw, &hs, &cfg, Some(Span { off: 4, len: 3 }), 1, Some(Span { off: 0, len: 3 })).unwrap();
+//! assert!(meta.should_keep_alive_request(1) && meta.is_protocol_upgrade());
+//! ```
+//!
+//! # Response validation
+//! ```
+//! use marbhttp_header_secure::{Header, SecureConfig, Span, validate_response_headers};
+//!
+//! let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone";
+//! let hs = [Header { name: Span { off: 17, len: 14 }, value: Span { off: 33, len: 1 } }];
+//! let meta = validate_response_headers(raw, &hs, &SecureConfig::new(), 1, Some(200)).unwrap();
+//! assert_eq!((meta.content_length, meta.should_keep_alive_response(1, Some(200))), (Some(4), true));
+//! ```
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 

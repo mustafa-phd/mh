@@ -25,6 +25,67 @@
 //! not as 32-byte &str/&[u8] pairs, so the store per header is halved.
 //! The AVX512 path processes 64 bytes per block with direct mask compares
 //! (AVX512BW _mm512_cmp_epu8_mask), no movemask, no shuffle, no table.
+//!
+//! # Normal span request & response parsing
+//! ```
+//! use marbhttp_header::span::{parse_request, parse_response, Request, Response};
+//!
+//! let req_raw = b"GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n";
+//! let mut req = Request::default();
+//! assert_eq!(parse_request(req_raw, &mut req), Ok(req_raw.len()));
+//! assert_eq!((req.method_slice(req_raw), req.path_slice(req_raw)), (b"GET".as_slice(), b"/health".as_slice()));
+//!
+//! let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+//! let mut resp = Response::default();
+//! assert_eq!(parse_response(resp_raw, &mut resp), Ok(resp_raw.len() - 2));
+//! assert_eq!((resp.code, resp.reason_slice(resp_raw)), (200, b"OK".as_slice()));
+//! ```
+//!
+//! # Opt-in leniency with `SpanConfig`
+//! ```
+//! use marbhttp_header::span::{parse_response_with_config, Response, SpanConfig};
+//!
+//! let raw = b"HTTP/1.1 200 OK\r\nServer : upstream\r\n\r\n";
+//! let cfg = SpanConfig::new().with_allow_spaces_after_header_name_in_responses(true);
+//! let mut resp = Response::default();
+//! assert_eq!(parse_response_with_config(raw, &mut resp, &cfg), Ok(raw.len()));
+//! assert_eq!(resp.get_header(raw, b"Server"), Some(b"upstream".as_slice()));
+//! ```
+//!
+//! # Secure request & response parsing (untrusted input)
+//! ```
+//! use marbhttp_header::span::{
+//!     parse_request_secure_default, parse_response_secure_default,
+//!     Request, Response, SecureResponseStatus, SecureStatus,
+//! };
+//!
+//! let req_raw = b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\n\r\nhello";
+//! let mut req = Request::default();
+//! let SecureStatus::Complete(ro) = parse_request_secure_default(req_raw, &mut req).unwrap() else { unreachable!() };
+//! assert_eq!((ro.content_length, ro.should_keep_alive()), (Some(5), true));
+//!
+//! let resp_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+//! let mut resp = Response::default();
+//! let SecureResponseStatus::Complete(so) = parse_response_secure_default(resp_raw, &mut resp).unwrap() else { unreachable!() };
+//! assert_eq!((so.code, so.is_chunked), (200, true));
+//! ```
+//!
+//! # Resumable parsing across fragmented reads
+//! ```
+//! use marbhttp_header::span::{
+//!     parse_request_resume, parse_request_secure_default_resume,
+//!     Error, ParseCursor, Request, SecureStatus,
+//! };
+//!
+//! let raw = b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n";
+//! let (mut req, mut cur) = (Request::default(), ParseCursor::default());
+//! assert_eq!(parse_request_resume(&raw[..14], &mut req, &mut cur), Err(Error::Incomplete));
+//! assert_eq!(parse_request_resume(raw, &mut req, &mut cur), Ok(raw.len()));
+//!
+//! let (mut sreq, mut scur) = (Request::default(), ParseCursor::default());
+//! assert_eq!(parse_request_secure_default_resume(&raw[..14], &mut sreq, &mut scur), Ok(SecureStatus::Partial));
+//! assert!(matches!(parse_request_secure_default_resume(raw, &mut sreq, &mut scur), Ok(SecureStatus::Complete(_))));
+//! ```
 
 /// An offset and length into the buffer passed to the parser.
 /// Slices are obtained with the `*_slice` methods on `RequestN`.

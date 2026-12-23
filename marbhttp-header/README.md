@@ -154,9 +154,9 @@ secure mode.
 
 ## Tests
 
-Strict API tests, plus span/lazy/secure
-tests authored in the `src/span/` and `src/lazy.rs` test modules
-(run `cargo test --release`). Span API correctness is covered by
+Strict API tests, plus span/lazy/secure/range
+tests authored in `src/span.rs`, `src/lazy.rs`, and `src/range.rs`
+(run `cargo test --release` and `cargo test --doc`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,
 truncations, empty names at <64/=64/>64 bytes, CONNECT/Host/
 IPv6/framing cases, TRUST vs full validation), not only by
@@ -172,6 +172,24 @@ case-insensitive via `to_ascii_lowercase` per byte.
 Lazy numbers are HEAD-ONLY, never full-parse numbers (see Modes).
 Lazy is not a replacement for a bench that counts all 9 headers, it is
 a replacement for a server that only needs 1-2 headers.
+
+## Range header parsing
+
+`marbhttp_header::range` provides a zero-allocation `no_std` RFC 9110 §14.1.2
+`Range` header parser (`parse_range_header`, `parse_byte_ranges_into`,
+`resolve_byte_ranges`):
+
+```rust
+use marbhttp_header::range::{
+    parse_byte_ranges_into, resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange,
+};
+
+let mut specs = [ByteRangeSpec::From(0); 4];
+let n = parse_byte_ranges_into(b"bytes=0-9, -5", &mut specs)?;
+let mut out = [ResolvedByteRange { start: 0, end: 0 }; 4];
+let m = resolve_byte_ranges(&specs[..n], 100, &mut out)?;
+assert_eq!((m, out[0].start, out[0].end, out[1].start, out[1].end), (2, 0, 9, 95, 99));
+```
 
 ## Security
 
@@ -203,12 +221,18 @@ Read `SECURITY.md` for the full threat model. Short version:
   Transfer-Encoding, or Host, ANY header name
   containing '_' by default, and absolute-form authority
   != Host (after scheme default-port stripping). It requires Host for HTTP/1.1 requests only.
-  Config: `SecureConfig` (default max_head 64 KiB,
-  max_headers 48, max_name 256, max_value 64 KiB,
-  strict_no_underscores true, allow_te_list false,
-  max_content_length 2^63 - 1, allow_any_method false,
-  max_target 64 KiB, allow_browser_target false).
-  With RequestN<N>, parse_request_secure_default allows N headers; an explicit config's max_headers is clamped by N.
+  Config: `SecureConfig` — prefer `SecureConfig::new().with_*()` `const fn`
+  fluent builders (e.g. `with_max_head`, `with_max_headers`, `with_max_name`,
+  `with_max_value`, `with_strict_no_underscores`, `with_allow_te_list`,
+  `with_strict_crlf`, `with_max_leading_empty_lines`, `with_max_content_length`,
+  `with_allow_any_method`, `with_max_target`, `with_allow_browser_target`,
+  plus opt-in response leniency flags). Defaults: `max_head` 64 KiB,
+  `max_headers` 48, `max_name` 256, `max_value` 64 KiB,
+  `strict_no_underscores` true, `allow_te_list` false,
+  `max_content_length` 2^63 - 1, `allow_any_method` false,
+  `max_target` 64 KiB, `allow_browser_target` false.
+  With `RequestN<N>` / `ResponseN<N>`, `parse_request_secure_default` and
+  `parse_response_secure_default` allow `N` headers; an explicit config's `max_headers` is clamped by `N`.
   The max_head limit is on header consumed length `n`,
   not on `buf.len()`, so a 2 MiB body with 500-byte
   headers passes.
@@ -245,10 +269,11 @@ Read `SECURITY.md` for the full threat model. Short version:
       SecureResponseStatus::Partial => { /* read more bytes */ }
   }
   ```
-- `marbhttp_header::span::parse_request` and `span::parse_response` alone
-  are syntax-validated but NOT framing decisions: use them for trusted
-  hot paths, or pair with `parse_request_secure` / `parse_response_secure`
-  for untrusted input.
+- `marbhttp_header::span::parse_request` and `span::parse_response` (plus
+  `parse_request_with_config` / `parse_response_with_config` with
+  `SpanConfig::new().with_*()` for opt-in lenient syntax) are syntax-validated
+  but NOT framing decisions: use them for trusted hot paths, or pair with
+  `parse_request_secure` / `parse_response_secure` for untrusted input.
 - Strict (`marbhttp_header::Request`/`Response`) is kept for
   strict parsing, with full token/URI/value
   tables and all `ParserConfig` options OFF by default.
@@ -263,11 +288,24 @@ Read `SECURITY.md` for the full threat model. Short version:
   framing decisions, prefer Secure mode.
 ## Resumable parsing (fragmented input)
 
-Not a fourth mode: `parse_request_resume` and
-`parse_request_secure_resume` are the resumable forms of Normal
+Not a fourth mode: `parse_request_resume`, `parse_request_secure_resume`,
+`parse_request_secure_default_resume` (and their response counterparts
+`parse_response_resume`, `parse_response_secure_resume`,
+`parse_response_secure_default_resume`) are the resumable forms of Normal
 and Secure, for callers feeding a growing buffer. The caller
 keeps the same `out` across calls, only extends the buffer, and
 carries a `ParseCursor` (fresh is the default cursor):
+
+```rust
+use marbhttp_header::span::{
+    parse_request_secure_default_resume, ParseCursor, Request, SecureStatus,
+};
+
+let raw = b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n";
+let (mut req, mut cur) = (Request::default(), ParseCursor::default());
+assert_eq!(parse_request_secure_default_resume(&raw[..14], &mut req, &mut cur)?, SecureStatus::Partial);
+assert!(matches!(parse_request_secure_default_resume(raw, &mut req, &mut cur)?, SecureStatus::Complete(_)));
+```
 
 - `Incomplete` leaves the validated prefix in `out` and the
   cursor inside the first unparsed line, so completed lines are

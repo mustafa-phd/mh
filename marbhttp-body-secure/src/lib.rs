@@ -1,6 +1,24 @@
 //! marbhttp-body-secure: zero-copy, zero-dependency, `no_std`-capable secure HTTP/1.1 body decoder
 //! coupled to `marbhttp-header-secure` outcomes. Shares chunk syntax with `marbhttp-body` and adds
 //! secure trailer validation, framing-header rejection, underscore policy, and EOF enforcement.
+//!
+//! ```
+//! use marbhttp_body_secure::{SecureBodyConfig, SecureBodyDecoder, Step};
+//! use marbhttp_header_secure::{ConnectionSignals, SecureOutcome, Span};
+//!
+//! let outcome = SecureOutcome {
+//!     consumed: 0, method: Span::default(), path: Span::default(), version: 1,
+//!     header_count: 1, content_length: None, is_chunked: true, host: None,
+//!     upgrade: None, h2c_upgrade: false, connection: ConnectionSignals::default(),
+//! };
+//! let cfg = SecureBodyConfig::new().with_max_body(1024).with_max_trailers(8);
+//! let mut dec = SecureBodyDecoder::from_secure_outcome(&outcome, cfg).unwrap();
+//! let wire = b"5\r\nhello\r\n0\r\nX-Digest: sha256\r\n\r\n";
+//! let Step::Data { data, consumed } = dec.step(wire).unwrap() else { unreachable!() };
+//! assert_eq!(data, b"hello");
+//! let Step::End { trailers, .. } = dec.step(&wire[consumed..]).unwrap() else { unreachable!() };
+//! assert_eq!(trailers, b"X-Digest: sha256\r\n");
+//! ```
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 pub use marbhttp_body::{DecodedChunked, Frame, InPlaceDecoded, InPlaceStep, RequestMethod, Step, Trailer};

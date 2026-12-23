@@ -6,10 +6,11 @@ dependencies, MSRV 1.89, `no_std` when the `std` feature is off.
 ## What it is
 
 The secure implementation lives ONLY here. `marbhttp-header` depends on
-this crate and re-exports its API (`SecureConfig`,
-`SecureOutcome`, `SecureError`, `SecureStatus`,
-`ParseError`) for callers of
-`marbhttp_header::span::parse_request_secure`. (Cargo forbids
+this crate and re-exports its API (`SecureConfig`, `SecureOutcome`,
+`SecureResponseOutcome`, `SecureMetadata`, `ConnectionSignals`,
+`SecureError`, `SecureStatus`, `SecureResponseStatus`, `ParseError`) for
+callers of `marbhttp_header::span::parse_request_secure` and
+`parse_response_secure`. (Cargo forbids
 mutual dependencies, so the reverse direction — this crate
 depending on `marbhttp-header` — is impossible; this crate is
 dependency-free and span-based, and `marbhttp-header` adapts
@@ -24,13 +25,18 @@ its spans to it.)
   request validation over spans already syntax-validated by
   `marbhttp-header`'s parser in the same call (skips redundant syntax
   re-checks; framing checks are never skipped).
-- `validate_request_headers(buf, headers, config, path, version, method, trusted)`:
-  framing validation over spans from a syntax parse.
-  `trusted = true` ONLY for headers directly from marbhttp-header's
-  syntax parser in the same call (trim, value-control, and
-  name-token re-checks are skipped there because syntax already
-  ran them); framing checks are never skipped.
-- `validate_response_headers(buf, headers, config, version, status)`.
+- `validate_request_headers(...)` *(deprecated)*: legacy shim forwarding to
+  `validate_request_headers_strict` (`trusted = false`) or
+  `validate_preparsed_request_headers` (`trusted = true`).
+- `validate_response_headers(buf, headers, config, version, status)` and
+  `validate_preparsed_response_headers(buf, headers, config, version, status)`:
+  fail-closed and preparsed response header validators.
+- `ConnectionSignals` (embedded in `SecureMetadata`, `SecureOutcome`, and
+  `SecureResponseOutcome`): compact 1-byte bitfield of observed `Connection`
+  tokens (`has_keep_alive`, `has_close`, `has_upgrade`), backing
+  `should_keep_alive` / `should_keep_alive_request` /
+  `should_keep_alive_response` / `should_keep_alive_without_body` and
+  `is_protocol_upgrade`.
 - `SecureConfig` (`SecureConfig::new()` / `Default::default()` plus
   `const fn with_*` fluent builders) defaults: `max_head` 65536, `max_headers`
   48, `max_name` 256, `max_value` 65536, `strict_no_underscores`

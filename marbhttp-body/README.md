@@ -19,17 +19,23 @@ yields).
 
 ## API
 
-- `framing_from_request(buf, req)`: scan parsed spans once.
-  Duplicate CL, CL+TE, duplicate TE, or non-chunked TE is
+- `framing_from_request(buf, req)` / `framing_from_response(buf, resp, method)`:
+  scan parsed spans once. Duplicate CL, CL+TE, duplicate TE, or non-chunked TE is
   `FramingConflict`; malformed CL is `MalformedContentLength`.
+- `BodyDecoder`: unified, stack-allocated streaming decoder across `NoBody`,
+  `ContentLength`, `Chunked`, and `CloseDelimited` (`new`, `from_request`,
+  `from_response`, `step`, `finish_eof`, and config-preserving `reset`).
 - `decode_cl(buf, content_length, config)` (alias `cl_slice`):
   exactly the first `content_length` bytes; short buffer is
   `Incomplete`, never a truncated body; over `max_body` is
   `BodyTooLarge` before any byte is returned.
-- `decode_chunked_with(buf, config, f)`: buffered chunked
-  decode, one zero-copy data slice per `f` call, returns total
-  consumed (framing + data + trailers + final CRLF).
-- `ChunkedDecoder` / `ClDecoder`: pull (lazy) decoders, the
+- `decode_chunked_with(buf, config, f)` / `decode_chunked_with_trailers(buf, config, f)`:
+  buffered chunked decode, one zero-copy data slice per `f` call, returning total
+  consumed (and raw trailer slice for `_with_trailers`).
+- `decode_chunked_in_place(buf, config)` / `InPlaceChunkedDecoder`:
+  zero-allocation in-place chunked decoders compacting payloads into `&buf[..decoded_len]`
+  while preserving trailers and pipelined bytes.
+- `ChunkedDecoder` / `ClDecoder` / `CloseDelimitedDecoder`: mode-specific pull (lazy) decoders, the
   Normal lazy body API. Recommended entry point is `step(buf)`
   returning `Result<Step<'a>, BodyError>` (`#[must_use]`), where
   every non-fatal variant (`Step::Data { data, consumed }`,
@@ -66,10 +72,10 @@ yields).
   overhead reaching 100 KiB while decoded data stays below a
   quarter of input is `OverheadTooLarge` (per-piece caps bound
   each extension and trailer; this bounds their total).
-- `for_each_trailer_line(raw, config, f)`: visitor over a raw
-  trailer block (syntax-level: colon, non-empty name, line and
-  count limits). Secure trailer policy lives in
-  `marbhttp-body-secure`, not here.
+- `TrailerIter::new(raw, config)` and `for_each_trailer_line(raw, config, f)`:
+  zero-allocation iterator and visitor over a raw trailer block (syntax-level:
+  colon, non-empty name, OWS trimming, line and count limits). Secure trailer
+  policy lives in `marbhttp-body-secure`, not here.
 
 ## Defaults (`BodyConfig`)
 
@@ -91,9 +97,11 @@ untrusted bodies.
 
 ## Tests
 
-13 tests: CL exact/short/over-limit, CL pull slices, chunked
-simple/extensions/trailers, byte-by-byte pull matching
-buffered decode, chunk error variants, LF-only and bare-CR
-rejection, extension over-limit, trailer without colon,
-declared-over-max_body, split data across buffers, framing
-from spans, chunk-size parity with strict `parse_chunk_size`.
+Tests cover: CL exact/short/over-limit, CL pull slices, chunked
+simple/extensions/trailers, in-place chunked decoding, `TrailerIter`
+parity, unified `BodyDecoder` + `reset`, `CloseDelimitedDecoder`,
+byte-by-byte pull matching buffered decode, chunk error variants,
+LF-only and bare-CR rejection, extension over-limit, trailer without
+colon, declared-over-`max_body`, split data across buffers, framing
+from request and response spans, and chunk-size parity with strict
+`parse_chunk_size`.

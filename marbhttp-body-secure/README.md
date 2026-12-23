@@ -21,23 +21,32 @@ models).
   `NoBody` / `ContentLength(u64)` / `Chunked`. A hand-built
   outcome with both CL and chunked is `FramingConflict`
   (a real secure head outcome can never carry both).
-- `framing_from_secure_response(content_length, is_chunked, status)`:
-  RFC 9112 section 6.3: 1xx/204/304 are `NoBody` (status
-  wins); else `Chunked`, else `ContentLength`, else
+- `framing_from_secure_response(content_length, is_chunked, status)`,
+  `framing_from_secure_response_outcome(outcome)`, and
+  `framing_from_secure_response_outcome_for_method(outcome, method)`:
+  RFC 9112 section 6.3: `HEAD`, `2xx` `CONNECT`, and `1xx`/`204`/`304` are
+  `NoBody` (status/method wins); else `Chunked`, else `ContentLength`, else
   `CloseDelimited`.
+- `SecureBodyDecoder`: unified, stack-allocated streaming secure decoder
+  (`new`, `from_secure_outcome`, `from_secure_response_outcome`,
+  `from_secure_response_outcome_for_method`, `step`, `finish_eof`, and
+  config-preserving `reset`).
 - `decode_secure_cl(buf, content_length, config)`: exact
   length, short is `Incomplete`, over `max_body` is
   `BodyTooLarge`.
-- `decode_secure_chunked_with(buf, config, f)`: eager secure
-  chunked decode; trailers validated at the last chunk.
+- `decode_secure_chunked_with(buf, config, f)` / `decode_secure_chunked_with_trailers(buf, config, f)`:
+  eager secure chunked decode; trailers validated at the last chunk.
   The shared chunked overhead guard applies here too
   (`OverheadTooLarge` at 100 KiB overhead with data below a
   quarter of input).
   Precedence is byte order: a chunk-size/extension/
   terminator error beats a trailer error; `BodyTooLarge` at a
   size line beats a trailer error.
-- `SecureClDecoder`: zero-copy streaming/pull Content-Length
-  decoder (`new`, `step`, `next_frame`, `last_advance`, `remaining`,
+- `decode_secure_chunked_in_place(buf, config)` / `SecureInPlaceChunkedDecoder`:
+  zero-allocation in-place secure chunked decoders with identical trailer
+  validation and overhead enforcement.
+- `SecureClDecoder` / `SecureCloseDelimitedDecoder`: zero-copy streaming/pull Content-Length
+  and close-delimited decoders (`new`, `step`, `next_frame`, `last_advance`, `remaining`,
   `total_decoded`, `is_done`). Prefer `step()` returning
   `Result<Step<'a>, SecureBodyError>` so every non-fatal arm
   carries `consumed` directly. Enforces `max_body` up front and
@@ -59,8 +68,8 @@ models).
   `with_strict_no_underscores`, `with_max_trailers`,
   `with_max_trailer_line`) alongside existing public fields and
   `Default`.
-- `validate_trailers(raw, config)`: the shared SWAR-accelerated
-  trailer validator. Per line: 8-byte SWAR scan for CRLF, colon,
+- `SecureTrailerIter::new(raw, config)` and `validate_trailers(raw, config)`:
+  the shared SWAR-accelerated secure trailer iterator and validator. Per line: 8-byte SWAR scan for CRLF, colon,
   and printable ASCII control filtering; colon with non-empty
   name (else `MalformedTrailer`), line/count limits (else
   `MalformedTrailer`), framing names rejected
@@ -92,11 +101,12 @@ with identical security verdicts.
 
 ## Tests
 
-14 tests: secure CL exact/short/over-limit, trailer CL/TE/Host rejection, obscured framing
-rejection under both models and in lenient mode, underscore
-strict vs lenient, trailer tchar/value control, trailer
-folding rejection, duplicate non-framing trailers allowed,
-End-implies-valid trailers, precedence (extension beats
-trailer, over-limit beats trailer), chunk overflow and strict
-CRLF, framing from outcome and from response status,
-lazy trailer error at End only, lazy finish truncated.
+Tests cover: secure CL exact/short/over-limit, unified `SecureBodyDecoder`
++ `reset`, in-place secure chunked decoding, `SecureTrailerIter` parity,
+trailer CL/TE/Host rejection, obscured framing rejection under both models
+and in lenient mode, underscore strict vs lenient, trailer tchar/value
+control, trailer folding rejection, duplicate non-framing trailers allowed,
+End-implies-valid trailers, precedence (extension beats trailer, over-limit
+beats trailer), chunk overflow and strict CRLF, framing from request and
+response outcomes (including `HEAD` / `CONNECT`), lazy trailer error at
+End only, and lazy finish truncated.
