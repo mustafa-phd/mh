@@ -11,7 +11,8 @@ run_step() {
 
 run_step cargo test --release --workspace
 run_step cargo test --workspace --doc
-run_step cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
+run_step cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+run_step cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
 run_step bash bench/competitors_ext/test_llhttp_sha256.sh
 run_step bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 run_step bash bench/competitors_ext/test_h2_h3_competitors.sh

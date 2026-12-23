@@ -3,7 +3,7 @@
 High-performance, zero-dependency HTTP/1.x, HTTP/2, and HTTP/3 parsing, security validation, and body decoding workspace in Rust.
 
 - **MSRV**: Rust 1.89 (AVX-512 intrinsics in `marbhttp-header` stabilized in 1.89)
-- **`no_std`**: all 6 library crates support `--no-default-features` (`no_std`)
+- **`no_std`**: all 6 library crates support `--no-default-features` (`no_std`: pure alloc-free for the 4 HTTP/1.x crates; `no_std` + `alloc` for `marbhttp-h2` and `marbhttp-h3`)
 - **Zero third-party runtime dependencies** across all 6 library crates
 - **`#![forbid(unsafe_code)]`** in `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3`
 
@@ -11,12 +11,12 @@ High-performance, zero-dependency HTTP/1.x, HTTP/2, and HTTP/3 parsing, security
 
 | Crate | Role |
 |---|---|
-| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, and `Range` parser. |
-| `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits). Zero dependencies. |
-| `marbhttp-body` | Zero-copy Content-Length and chunked body decoder tightly coupled to `marbhttp-header` spans. |
+| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, multi-value header lookup (`get_all`/`headers_all`), and RFC 9110 `Range` / `Content-Range` / `If-Range` parsers. |
+| `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits) plus shared `ByteSink`/`SliceSink` and binary HTTP codec primitives. Zero dependencies. |
+| `marbhttp-body` | Zero-copy Content-Length, chunked, and close-delimited body decoder plus outbound `BodyEncoder`/`ChunkedEncoder`/`ClEncoder` tightly coupled to `marbhttp-header` spans. |
 | `marbhttp-body-secure` | Secure Content-Length, chunked, and trailer body decoder driven by `marbhttp-header-secure` outcomes. |
-| `marbhttp-h2` | Zero-dependency, `no_std`, `#![forbid(unsafe_code)]` HTTP/2 (RFC 9113), HPACK (RFC 7541), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 8441), and `h2c` upgrade codec. |
-| `marbhttp-h3` | Zero-dependency, `no_std`, `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 9220), QUIC packet/lifecycle (RFC 9000/9001), and `QuicTransport` / `H3TransportDriver`. |
+| `marbhttp-h2` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/2 (RFC 9113), HPACK (RFC 7541), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 8441), `PRIORITY_UPDATE` (RFC 9218), two-phase `GOAWAY`, `ErrorScope`, `ByteSink`/`SliceSink`, and `h2c` upgrade codec. |
+| `marbhttp-h3` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), `PRIORITY_UPDATE` (RFC 9218), Extended CONNECT (RFC 9220), Datagrams (RFC 9297), QUIC packet/lifecycle (RFC 9000/9001), `ByteSink`/`SliceSink`, and `QuicTransport` / `H3TransportDriver`. |
 | `bench` | Workspace benchmark harnesses, differential fuzzers (`difffuzz`, `sec_diff`), and competitor comparisons (not a published library crate). |
 
 See each crate's `README.md` for API details and security contracts.
@@ -121,16 +121,28 @@ assert_eq!((data, fin), (b"hello".as_slice(), true));
 
 | Scenario | Crate(s) | Entry Point(s) | Security / Notes |
 |---|---|---|---|
-| **Untrusted requests or responses** (default choice) | `marbhttp-header` (+ `marbhttp-body-secure`) | `span::parse_request_secure*`, `span::parse_response_secure*`, `SecureBodyDecoder::from_secure_outcome` | Full syntax + RFC 9112 framing, `Host`, target, `ConnectionSignals`, limits, and trailer policy. |
+| **Untrusted requests or responses** (default choice) | `marbhttp-header` (+ `marbhttp-body-secure`) | `span::parse_request_secure*`, `span::parse_response_secure*`, `SecureBodyDecoder::from_secure_outcome` | Full syntax + RFC 9112 framing (`1xx`/`204` reject CL/TE; `304` rejects TE and allows CL as representation metadata with `NoBody` framing), `Host`, target, `ConnectionSignals`, limits, and trailer policy. |
 | **Standalone secure validation** over existing spans | `marbhttp-header-secure` | `validate_request_headers_strict`, `validate_response_headers`, `SecureConfig::new().with_*()` | Zero dependencies; reuse when you already have `Span` headers. |
-| **Trusted full head parsing** (syntax-only) | `marbhttp-header` (+ `marbhttp-body`) | `span::parse_request`, `span::parse_response`, `BodyDecoder`, `decode_chunked_in_place`, `TrailerIter` | SIMD/SWAR full parse (`RequestN<N>` / `ResponseN<N>`); no framing security policy. |
+| **Trusted full head parsing & multi-value lookup** (syntax-only) | `marbhttp-header` (+ `marbhttp-body`) | `span::parse_request`, `span::parse_response`, `Request::get_all` / `headers_all`, `BodyDecoder`, `decode_chunked_in_place`, `TrailerIter` | SIMD/SWAR full parse (`RequestN<N>` / `ResponseN<N>`); no framing security policy. |
+| **Outbound HTTP/1.1 body encoding** | `marbhttp-body` | `BodyEncoder`, `ChunkedEncoder`, `ClEncoder`, `encode_chunk`, `ByteSink` / `SliceSink` | Allocation-free `no_std` chunked and Content-Length wire encoders with trailer support. |
 | **Lenient upstream responses** (opt-in syntax quirks) | `marbhttp-header` | `span::parse_response_with_config` with `SpanConfig::new().with_*()` | Default strict SIMD fast path; opt-in leniency only when enabled. |
 | **Fragmented / streaming head reads** | `marbhttp-header` | `span::parse_request_resume`, `span::parse_request_secure_default_resume` (+ `ParseCursor`) | Resumable Normal or Secure parsing without rescanning completed lines. |
 | **Head-only + 1–2 on-demand headers** (trusted) | `marbhttp-header` | `lazy::parse_head`, `lazy::get_header_checked` | Skips upfront header parsing; never use raw `get_header` for security framing. |
 | **Drop-in strict `httparse`-style API** | `marbhttp-header` | `Request::parse`, `Response::parse`, `ParserConfig::parse_request` | Familiar `&str`/`&[u8]` `Header` slices and `Status::Partial` semantics. |
-| **HTTP `Range` header parsing** | `marbhttp-header` | `range::parse_byte_ranges_into`, `range::resolve_byte_ranges` | Zero-allocation `no_std` RFC 9110 §14.1.2 byte-range parser. |
-| **HTTP/2 server & client, HPACK, `1xx`, RFC 8441, `h2c`** | `marbhttp-h2` | `H2Connection::new` / `new_client`, `send_request` / `send_informational_response` / `send_response`, `HpackDecoder`, `validate_h2_request` | `no_std`, `#![forbid(unsafe_code)]`, RFC 9113 / RFC 7541 / RFC 8441 codec + DoS guards + `marbhttp-header-secure` validation. |
-| **HTTP/3 server & client, QPACK, `1xx`, RFC 9220, QUIC driver** | `marbhttp-h3` | `H3Connection::new_established` / `new_client_established`, `H3TransportDriver`, `QuicTransport`, `QpackDecoder`, `QuicLifecycle` | `no_std`, `#![forbid(unsafe_code)]`, RFC 9114 / RFC 9204 / RFC 9220 / RFC 9000 codec + zero-dep transport adapter. |
+| **HTTP `Range` / `Content-Range` / `If-Range` parsing** | `marbhttp-header` | `range::parse_byte_ranges_into`, `range::resolve_byte_ranges_coalesced`, `range::parse_content_range`, `range::parse_if_range` | Zero-allocation `no_std` RFC 9110 §13.1.5 / §14.1.2 / §14.4 range parsers & formatters. |
+| **HTTP/2 server & client, HPACK, `1xx`, RFC 8441/9218, `h2c`** | `marbhttp-h2` | `H2Connection::new` / `new_client`, `send_request` / `send_response`, `send_priority_update`, `begin_graceful_shutdown` / `finish_graceful_shutdown`, `H2Error::scope`, `ByteSink` / `SliceSink` | `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`, RFC 9113 / 7541 / 8441 / 9218 codec + DoS guards + `marbhttp-header-secure` validation. |
+| **HTTP/3 server & client, QPACK, `1xx`, RFC 9218/9220/9297, QUIC driver** | `marbhttp-h3` | `H3Connection::new_established` / `new_client_established`, `H3TransportDriver`, `QuicTransport`, `encode_priority_update`, `encode_graceful_goaway_initial`, `encode_h3_datagram`, `ByteSink` / `SliceSink` | `no_std` (+ `alloc`), `#![forbid(unsafe_code)]`, RFC 9000 / 9114 / 9204 / 9218 / 9220 / 9297 codec + zero-dep transport adapter. |
+
+## Runnable Examples
+
+Each protocol crate includes a self-contained runnable example:
+
+```bash
+cargo run --example parse_request -p marbhttp-header
+cargo run --example chunked_roundtrip -p marbhttp-body
+cargo run --example h2_roundtrip -p marbhttp-h2
+cargo run --example h3_roundtrip -p marbhttp-h3
+```
 
 ## Local Verification & Benchmarks
 
@@ -152,9 +164,11 @@ cargo test --release --workspace
 cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# Verify no_std compilation and unit tests across all 6 library crates
-cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3
+# Verify no_std compilation and unit tests (split so H2/H3 `alloc` does not unify onto HTTP/1.x)
+cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
+cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
 
 # Run Clippy with zero warnings across all workspace crates, targets, and fuzz crate
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
