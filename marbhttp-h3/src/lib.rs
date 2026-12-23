@@ -54,8 +54,8 @@ macro_rules! doc_struct {
     };
 }
 macro_rules! doc_enum {
-    ($(#[$meta:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($vdoc:literal => $var:ident $({ $($fdoc:literal => $f:ident: $ft:ty),* $(,)? })? $(($($tt:ty),*))?;)* }) => {
-        $(#[$meta])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var $({ $(#[doc = $fdoc] $f: $ft,)* })? $(($($tt,)*))?,)* }
+    ($(#[$meta:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($vdoc:literal => $(#[$vmeta:meta])* $var:ident $({ $($fdoc:literal => $f:ident: $ft:ty),* $(,)? })? $(($($tt:ty),*))?;)* }) => {
+        $(#[$meta])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $(#[$vmeta])* $var $({ $(#[doc = $fdoc] $f: $ft,)* })? $(($($tt,)*))?,)* }
     };
 }
 macro_rules! impl_default { ($($ty:ty => $expr:expr;)*) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })* }; }
