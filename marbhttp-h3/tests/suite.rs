@@ -1,22 +1,5 @@
-use alloc::vec;
-use alloc::vec::Vec;
+use marbhttp_h3::*;
 use marbhttp_header_secure::{SecureConfig, SecureError};
-
-use crate::conn::{H3Config, H3Connection, H3Event};
-use crate::error::{H3Error, H3ErrorCode, QuicTransportErrorCode};
-use crate::frame::{encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Setting, H3SettingId, UniStreamType};
-use crate::huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
-use crate::qpack::{
-    decode_decoder_instruction, decode_encoder_instruction, encode_decoder_instruction, encode_encoder_instruction, static_entry, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder,
-    QpackEncoderInstruction, QpackScratch, QPACK_STATIC_TABLE,
-};
-use crate::quic::{
-    detect_stateless_reset, encode_connection_close, encode_quic_packet_header, parse_connection_close, parse_quic_packet_header, ConnectionCloseFrame, EncryptionLevel, QuicLifecycle, QuicPacketHeader, ZeroRttPolicy,
-    MIN_INITIAL_DATAGRAM_LEN, QUIC_VERSION_1, QUIC_VERSION_2,
-};
-use crate::transport::{H3TransportDriver, QuicTransport, TransportEvent};
-use crate::validate::{validate_h3_request, validate_h3_response, Framing, RequestMethod};
-use crate::varint::{decode_varint, decode_varint_minimal, encode_varint, varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
 
 // ---------------------------------------------------------------------------
 // 1. QUIC VarInt boundary & minimal-length tests (RFC 9000 §16)
@@ -499,12 +482,12 @@ fn transport_driver_routes_uni_and_bidi_streams() {
 #[test]
 fn qpack_static_lookup_and_scratch_spill() {
     for (i, &(name, value)) in QPACK_STATIC_TABLE.iter().enumerate() {
-        assert_eq!(crate::static_lookup(name, value), Some((i, true)));
-        let (idx, exact) = crate::static_lookup(name, b"__non_matching_val__").unwrap();
+        assert_eq!(static_lookup(name, value), Some((i, true)));
+        let (idx, exact) = static_lookup(name, b"__non_matching_val__").unwrap();
         assert!(!exact);
         assert_eq!(QPACK_STATIC_TABLE[idx].0, name);
     }
-    assert_eq!(crate::static_lookup(b"x-definitely-not-static", b"val"), None);
+    assert_eq!(static_lookup(b"x-definitely-not-static", b"val"), None);
 
     // Exercise QpackScratch inline -> heap spill (>24 headers and >512 bytes) and clear/reuse.
     let mut scratch = QpackScratch::new();

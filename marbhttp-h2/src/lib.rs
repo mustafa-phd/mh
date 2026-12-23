@@ -71,9 +71,6 @@ pub mod hpack;
 pub mod huffman;
 pub mod validate;
 
-#[cfg(test)]
-mod tests;
-
 pub use conn::{H2Config, H2Connection, H2Event, StreamState};
 pub use error::{ErrorCode, H2Error};
 pub use frame::{
