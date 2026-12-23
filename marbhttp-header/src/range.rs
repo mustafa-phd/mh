@@ -2,11 +2,9 @@
 //!
 //! ```
 //! use marbhttp_header::range::{parse_byte_ranges_into, resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange};
-//! let mut specs = [ByteRangeSpec::From(0); 4];
+//! let (mut specs, mut out) = ([ByteRangeSpec::From(0); 4], [ResolvedByteRange { start: 0, end: 0 }; 4]);
 //! let n = parse_byte_ranges_into(b"bytes=0-9, -5", &mut specs).unwrap();
-//! let mut out = [ResolvedByteRange { start: 0, end: 0 }; 4];
-//! let m = resolve_byte_ranges(&specs[..n], 100, &mut out).unwrap();
-//! assert_eq!((m, out[0].start, out[0].end, out[1].start, out[1].end), (2, 0, 9, 95, 99));
+//! assert_eq!((resolve_byte_ranges(&specs[..n], 100, &mut out).unwrap(), out[0], out[1]), (2, ResolvedByteRange { start: 0, end: 9 }, ResolvedByteRange { start: 95, end: 99 }));
 //! ```
 
 use crate::{def_err_enum, def_items, ensure};
@@ -32,10 +30,7 @@ def_items! {
             Some(ResolvedByteRange { start, end })
         }
     }
-    #[inline(always)] fn skip_ows(b: &[u8], mut i: usize) -> usize {
-        while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; }
-        i
-    }
+    #[inline(always)] fn skip_ows(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
     #[inline(always)] fn parse_digits(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
         const SAFE_MAX: u64 = (u64::MAX - 9) / 10;
         let (start, len, mut val) = (*i, b.len(), 0u64);
@@ -50,31 +45,25 @@ def_items! {
     }
     /// Streaming iterator over byte range specs in a `Range` header value.
     #[derive(Clone, Debug)] pub struct ByteRangeIter<'a> { rest: &'a [u8], done: bool }
-    impl Iterator for ByteRangeIter<'_> {
-        type Item = Result<ByteRangeSpec, RangeError>;
-        #[inline] fn next(&mut self) -> Option<Self::Item> {
-            if self.done { return None; }
+    impl ByteRangeIter<'_> {
+        #[inline(always)] fn parse_one(&mut self) -> Result<ByteRangeSpec, RangeError> {
             let (b, len) = (self.rest, self.rest.len());
             let mut i = skip_ows(b, 0);
-            if i >= len { self.done = true; return Some(Err(RangeError::InvalidSyntax)); }
-            let spec = if b[i] == b'-' {
+            ensure!(i < len, RangeError::InvalidSyntax);
+            let spec = if b[i] == b'-' { i += 1; ByteRangeSpec::Suffix(parse_digits(b, &mut i)?) } else {
+                let start = parse_digits(b, &mut i)?;
+                ensure!(i < len && b[i] == b'-', RangeError::InvalidSyntax);
                 i += 1;
-                match parse_digits(b, &mut i) { Ok(n) => ByteRangeSpec::Suffix(n), Err(e) => { self.done = true; return Some(Err(e)); } }
-            } else {
-                let start = match parse_digits(b, &mut i) { Ok(v) => v, Err(e) => { self.done = true; return Some(Err(e)); } };
-                if i >= len || b[i] != b'-' { self.done = true; return Some(Err(RangeError::InvalidSyntax)); }
-                i += 1;
-                if i < len && b[i].is_ascii_digit() {
-                    let end = match parse_digits(b, &mut i) { Ok(v) => v, Err(e) => { self.done = true; return Some(Err(e)); } };
-                    if start > end { self.done = true; return Some(Err(RangeError::InvalidBounds)); }
-                    ByteRangeSpec::FromTo(start, end)
-                } else { ByteRangeSpec::From(start) }
+                if i < len && b[i].is_ascii_digit() { let end = parse_digits(b, &mut i)?; ensure!(start <= end, RangeError::InvalidBounds); ByteRangeSpec::FromTo(start, end) } else { ByteRangeSpec::From(start) }
             };
             i = skip_ows(b, i);
-            if i == len { self.done = true; self.rest = b""; Some(Ok(spec)) }
-            else if b[i] == b',' { self.rest = &b[i + 1..]; Some(Ok(spec)) }
-            else { self.done = true; Some(Err(RangeError::InvalidSyntax)) }
+            if i == len { self.done = true; self.rest = b""; } else { ensure!(b[i] == b',', RangeError::InvalidSyntax); self.rest = &b[i + 1..]; }
+            Ok(spec)
         }
+    }
+    impl Iterator for ByteRangeIter<'_> {
+        type Item = Result<ByteRangeSpec, RangeError>;
+        #[inline] fn next(&mut self) -> Option<Self::Item> { (!self.done).then(|| self.parse_one().inspect_err(|_| self.done = true)) }
     }
     impl core::iter::FusedIterator for ByteRangeIter<'_> {}
     /// Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs.
