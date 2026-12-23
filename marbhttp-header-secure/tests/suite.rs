@@ -10,7 +10,7 @@ macro_rules! th {
     (eq $($a:expr => $b:expr;)*) => { $(assert_eq!($a, $b);)* };
     (all $($e:expr;)*) => { $(assert!($e);)* };
     (qsig $c:expr; $($raw:expr, $v:expr, $ka:expr, $upg:expr;)*) => { $(let (m, mp, mf) = (req($raw, &$c, $v, false).unwrap(), req($raw, &$c, $v, true).unwrap(), feed($raw, &$c, $v, None).unwrap()); let ro = SecureOutcome::_from_meta($raw.len(), sp(0, 3), sp(4, 1), $v, 0, m); assert_eq!((m, mp, m.should_keep_alive_request($v), m.is_protocol_upgrade(), ro.should_keep_alive(), ro.is_protocol_upgrade()), (mf, mf, $ka, $upg, $ka, $upg)); assert_ne!(SecureStatus::Complete(ro), SecureStatus::Partial);)* };
-    (rsig $c:expr; $($raw:expr, $v:expr, $cd:expr, $ka:expr, $nb:expr, $upg:expr;)*) => { $(let (m, mp, mf) = (resp($raw, &$c, $v, Some($cd), false).unwrap(), resp($raw, &$c, $v, Some($cd), true).unwrap(), feed($raw, &$c, $v, Some(Some($cd))).unwrap()); let ro = SecureResponseOutcome::_from_meta($raw.len(), $v, $cd, sp(13, 2), 0, m); assert_eq!((m, mp, m.should_keep_alive_response($v, Some($cd)), ro.should_keep_alive(), ro.should_keep_alive_without_body(), ro.is_protocol_upgrade()), (mf, mf, $ka, $ka, $nb, $upg)); assert_ne!(SecureResponseStatus::Complete(ro), SecureResponseStatus::Partial);)* };
+    (rsig $c:expr; $($raw:expr, $v:expr, $cd:expr, $ka:expr, $nb:expr, $upg:expr;)*) => { $(let (m, mp, mf) = (resp($raw, &$c, $v, Some($cd), false).unwrap(), resp($raw, &$c, $v, Some($cd), true).unwrap(), feed($raw, &$c, $v, Some(Some($cd))).unwrap()); let ro = SecureResponseOutcome::_from_meta($raw.len(), $v, $cd, sp(13, 2), 0, m); assert_eq!((m, mp, m.should_keep_alive_response($v, Some($cd)), ro.should_keep_alive_for_method(RequestMethod::Other), ro.should_keep_alive_without_body(), ro.is_protocol_upgrade()), (mf, mf, $ka, $ka, $nb, $upg)); assert_ne!(SecureResponseStatus::Complete(ro), SecureResponseStatus::Partial);)* };
     (cfg $c:expr => $($m:ident($v:expr)),*) => {{ let mut x = $c; $(x = x.$m($v);)* x }};
 }
 
@@ -29,7 +29,12 @@ th!(items
             if line.is_empty() { break; }
             if let Some(c) = (pos > 0).then(|| line.iter().position(|&b| b == b':')).flatten() {
                 let (mut vo, mut vl) = (pos + c + 1, line.len() - c - 1);
-                if trim { (vo, vl) = trim_span(buf, vo, vl); }
+                if trim {
+                    let sl = &buf[vo..vo + vl];
+                    let s = sl.iter().position(|b| !matches!(b, b' ' | b'\t')).unwrap_or(sl.len());
+                    let e = sl[s..].iter().rposition(|b| !matches!(b, b' ' | b'\t')).map_or(s, |i| s + i + 1);
+                    (vo, vl) = (vo + s, e - s);
+                }
                 out.push(hdr(pos as u32, c as u32, vo as u32, vl as u32));
             }
             pos = (lf + 1).min(buf.len());
@@ -84,11 +89,8 @@ th!(items
 
     #[test] fn name_value_and_injection_matrix() {
         let (c, lus, rel, p0, m0) = (SecureConfig::default(), SecureConfig::default().with_strict_no_underscores(false), SecureConfig::default().with_strict_crlf(false), Some(sp(4, 1)), Some(sp(0, 3)));
-        use NameKind::*;
-        let cn = |n: &[u8]| classify_name(&[n, b": v\r\n\r\n"].concat(), sp(0, n.len() as u32));
-        th!(eq cn(b"Host") => (false, Host); cn(b"hOsT") => (false, Host); cn(b"Upgrade") => (false, Upgrade); cn(b"Connection") => (false, Connection); cn(b"Content-Length") => (false, ContentLength); cn(b"HTTP2-Settings") => (false, Http2Settings); cn(b"Transfer-Encoding") => (false, TransferEncoding); req(&qhdr(b"X_Custom_Id: 123\r\n"), &lus, 1, false).is_ok() => true; req(&qhdr(b"X_Custom_Id: 123\r\n"), &c, 1, false) => Err(UnderscoreInHeaderName););
+        th!(eq req(&qhdr(b"X_Custom_Id: 123\r\n"), &lus, 1, false).is_ok() => true; req(&qhdr(b"X_Custom_Id: 123\r\n"), &c, 1, false) => Err(UnderscoreInHeaderName););
         th!(all toks(b"content-length Content-Length CONTENT-LENGTH").all(_swar::is_content_length_14); pipes(b"content\rlength|content_length|content-lengt|content-lengthx").all(|x| !_swar::is_content_length_14(x)); toks(b"transfer-encoding Transfer-Encoding TRANSFER-ENCODING").all(_swar::is_transfer_encoding_17); pipes(b"transfer\rencoding|transfer_encoding|transfer-encodin|transfer-encodingx").all(|x| !_swar::is_transfer_encoding_17(x)); normalized_eq_security(b"Content_Length", b"content-length"); !normalized_eq_security(b"H_ost", b"host"); stripped_eq_security(b"_Host_", b"host"); !stripped_eq_security(b"Content_Length", b"content-length"););
-        for len in [1, 4, 7, 8, 9, 10, 14, 15, 16, 17, 18, 24, 31, 32, 33] { for pos in [0, len / 2, len - 1] { for b in 0u8..=255 { let mut ex = vec![b'X'; len]; ex[pos] = b; assert_eq!(tchar_name_valid(&ex), TE_TOKEN_CHARS[b as usize]); } } }
         for n in toks(b"Con_nection _Connection HTTP2_Settings Up_grade Content_Length Transfer_Encoding H_ost") { let b = qhdr(&[n, b": val\r\n"].concat()); assert_eq!((req(&b, &lus, 1, false), feed(&b, &lus, 1, None)), (Err(UnderscoreInHeaderName), Err(UnderscoreInHeaderName))); }
         for len in [0, 1, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
             for tr in [b"\x00\x7f\x01\r\n\r\n                ".as_slice(), b""] {
@@ -128,7 +130,7 @@ th!(items
         let (bm, bp) = rline(base);
         th!(eq resp(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false) => Err(ContentLengthAndTransferEncoding); resp(b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, Some(304), false) => Err(UnexpectedBody); !format!("{:?}", FramingState::new(&c).clone()).is_empty() => true; parse_content_length(b"") => None; parse_content_length(b"0") => Some(0); parse_content_length(b"18446744073709551615") => Some(u64::MAX); parse_content_length(b"18446744073709551616") => None; parse_content_length(b"0000000000000000000042") => Some(42); req(b"GET /x HTTP/1.1\r\nHost: a.com\r\nA: 1\r\nB: 2\r\n\r\n", &lim, 1, false) => Err(TooLarge); rcl(b"GET /12345 HTTP/1.1\r\nHost: a.com\r\nX-123456:0123456789\r\n\r\n").is_ok() => true; validate_request_headers_strict(base, &[hdr(999, 4, 23, 5)], &c, Some(bp), 1, Some(bm)) => inv; validate_response_headers(base, &[hdr(17, 4, 23, 999)], &c, 1, Some(200)) => inv; rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\nX-Fold: a\r\n b\r\n\r\n", &[hdr(17, 4, 22, 6), hdr(30, 6, 37, 6)], p2, m2) => Err(MalformedHeaderValue); rc(b"GET /x HTTP/1.1\rHost: a.com\r\n\r\n", &[hdr(16, 4, 21, 6)], p2, m2) => Err(BareLineEnding); rc(b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r", &[hdr(17, 4, 22, 6)], p2, m2) => Err(BareLineEnding); rc(b"\r\nGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(19, 4, 24, 6)], sp(6, 2), sp(2, 3)).is_ok() => true; rc(b"\rGET /x HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(18, 4, 23, 6)], sp(5, 2), sp(1, 3)) => Err(BareLineEnding); validate_response_headers(b"HTTP/1.1 204 No Content\r\r\n", &[], &c, 1, Some(204)) => Err(BareLineEnding); (rr.has_response_leniency(), c.has_response_leniency()) => (true, false); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01\x7fb\r\n\r\n", &rr, 1, Some(200), false).is_ok() => true; resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x00b\r\n\r\n", &rr, 1, Some(200), false) => Err(MalformedHeaderValue); resp(b"HTTP/1.1 200 OK\r\nX-Ctrl: a\x01b\r\n\r\n", &c, 1, Some(200), false) => Err(MalformedHeaderValue); (sp(4, 6).is_empty(), sp(4, 6).as_range()) => (false, 4..10); (sp(4, 6).as_slice(base), sp(u32::MAX, 1).get(base)) => (b"/x HTT".as_slice(), None););
         th!(qsig c; b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n", 1, true, false; b"GET / HTTP/1.0\r\n\r\n", 0, false, false; b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", 0, true, false; b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, close\r\n\r\n", 1, false, false; b"GET / HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n", 1, true, true;);
-        th!(rsig c; b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 1, 200, true, true, false; b"HTTP/1.1 200 OK\r\n\r\n", 1, 200, false, true, false; b"HTTP/1.1 204 No Content\r\n\r\n", 1, 204, true, true, false; b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", 1, 304, true, true, false; b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n", 1, 304, false, false, false; b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", 0, 200, true, true, false; b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", 1, 101, true, true, true;);
+        th!(rsig c; b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", 1, 200, true, true, false; b"HTTP/1.1 200 OK\r\n\r\n", 1, 200, false, true, false; b"HTTP/1.1 204 No Content\r\n\r\n", 1, 204, true, true, false; b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", 1, 304, true, true, false; b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n", 1, 304, false, false, false; b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", 0, 200, true, true, false; b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", 1, 101, false, true, true;);
         let cu = th!(cfg c => with_max_head(16_384), with_max_headers(32), with_max_name(128), with_max_value(8_192), with_strict_no_underscores(false), with_allow_te_list(true), with_strict_crlf(false), with_max_leading_empty_lines(3), with_max_content_length(1 << 20), with_allow_any_method(true), with_max_target(4_096), with_allow_browser_target(true), with_allow_spaces_after_header_name_in_responses(true), with_allow_multiple_spaces_in_response_status_delimiters(true), with_allow_relaxed_header_values(true), with_allow_extended_connect(true));
         assert!(cu.has_response_leniency() && cu.allow_extended_connect && cu.max_head == 16_384 && cu.max_target == 4_096);
         th!(disp TooLarge, DuplicateContentLength, DuplicateTransferEncoding, ContentLengthAndTransferEncoding, DuplicateHost, MissingHost, UnknownMethod, MalformedMethod, HostAuthorityMismatch, UnderscoreInHeaderName, MalformedContentLength, ContentLengthTooLarge, MalformedTransferEncoding, MalformedHost, MalformedRequestTarget, MalformedHeaderName, MalformedHeaderValue, BareLineEnding, UnexpectedBody, TooManyLeadingEmptyLines, ConnectionListsFramingHeader, TargetTooLarge);
@@ -208,11 +210,7 @@ th!(items
         assert_eq!(resp(b"HTTP/1.1 200 OK\r\nX-A: 1\nContent-Length: abc\r\n\r\n", &c, 1, Some(200), true), Err(BareLineEnding));
         // 5. Robustness: malformed caller spans, overflows, ver >= 2, method=None + bad path
         let base = b"GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n";
-        assert_eq!(trim_span(base, 999, 5), (base.len(), 0));
-        assert_eq!(trim_span(base, usize::MAX, 1), (base.len(), 0));
-        assert_eq!(trim_span(base, 0, base.len() + 1), (0, 0));
-        assert_eq!(classify_name(base, sp(u32::MAX, 4)), (false, NameKind::Other));
-        assert_eq!(classify_name(base, sp(999, 4)), (false, NameKind::Other));
+        let _ = sp(u32::MAX, u32::MAX).as_range();
         assert_eq!(validate_request_headers_strict(base, &[hdr(17, 4, 23, 5)], &c, Some(sp(4, 2)), 2, Some(sp(0, 3))), Err(Parse(ParseError::Invalid)));
         assert_eq!(validate_response_headers(b"HTTP/1.1 200 OK\r\n\r\n", &[], &c, 2, Some(200)), Err(Parse(ParseError::Invalid)));
         assert_eq!(validate_request_headers_strict(b"GET //evil HTTP/1.1\r\nHost: a.com\r\n\r\n", &[hdr(21, 4, 27, 5)], &c, Some(sp(4, 6)), 1, None), Err(MalformedRequestTarget));
@@ -324,5 +322,201 @@ th!(items
         }
         let (tbuf, ths) = mk(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com")]);
         assert_eq!(validate_request::<false, true>(&ths, &tbuf, (0, 0), &ext.with_max_value(5)), Err(BHE::HeaderSecurity(TooLarge)));
+
+        // Extended CONNECT MUST NOT be silently downgraded to raw TCP HTTP/1.1 CONNECT!
+        let (ebuf, ehs) = mk(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/chat"), (b":authority", b"server.example.com")]);
+        let ehead = validate_request::<false, true>(&ehs, &ebuf, (0, 0), &ext).unwrap();
+        let mut h1 = Vec::new();
+        assert_eq!(binary_http::write_http1_request_head(&ehead, &ehs[ehead.regular_start..], &ebuf, &mut h1), Err(BHE::InvalidPseudoHeader));
+        assert_eq!(binary_http::write_http1_request(ehead.method, ehead.authority, ehead.path, ehead.host, &ehs[ehead.regular_start..], &ebuf, &mut h1), Err(BHE::InvalidPseudoHeader));
+        assert!(h1.is_empty());
+
+        // Plain CONNECT with valid host:port translates cleanly; plain CONNECT without port or bad host is rejected.
+        let chead = validate_request::<false, true>(&chs, &cbuf, (0, 0), &ext).unwrap();
+        binary_http::write_http1_request_head(&chead, &chs[chead.regular_start..], &cbuf, &mut h1).unwrap();
+        assert_eq!(h1, b"CONNECT a.example:443 HTTP/1.1\r\nhost: a.example:443\r\n\r\n");
+        let (bad_cbuf, bad_chs) = mk(&[(b":method", b"CONNECT"), (b":authority", b"a.example")]);
+        let mut h1_bad = Vec::new();
+        assert_eq!(binary_http::write_http1_request(bad_chs[0].value, Some(bad_chs[1].value), None, None, &[], &bad_cbuf, &mut h1_bad), Err(BHE::HeaderSecurity(MalformedHost)));
+        let (bad_hbuf, bad_hhs) = mk(&[(b":method", b"CONNECT"), (b":authority", b"0177.0.0.1:443")]);
+        assert_eq!(binary_http::write_http1_request(bad_hhs[0].value, Some(bad_hhs[1].value), None, None, &[], &bad_hbuf, &mut h1_bad), Err(BHE::HeaderSecurity(MalformedHost)));
+    }
+
+    #[test] fn binary_http_ssrf_hosts_spans_and_full_coverage() {
+        use binary_http::{http1_target_to_path, is_forbidden_header_name, response_framing, validate_request, validate_response, validate_trailers, write_http1_response, BinaryHttpError as BHE, BodyTracker, BodyTrackerError, Framing};
+        let mk = |pairs: &[(&[u8], &[u8])]| {
+            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+            for &(n, v) in pairs {
+                let no = buf.len() as u32; buf.extend_from_slice(n);
+                let vo = buf.len() as u32; buf.extend_from_slice(v);
+                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
+            }
+            (buf, hs)
+        };
+        let cfg = SecureConfig::default();
+        let label64 = [[b'a'; 64].as_slice(), b".com"].concat();
+        let host256 = [[b'a'; 63].as_slice(), b".", &[b'b'; 63], b".", &[b'c'; 63], b".", &[b'd'; 64]].concat();
+        for bad_host in [
+            b"0177.0.0.1".as_slice(), b"0x7f.0.0.1", b"0x7f000001", b"2130706433", b"127.1", b"127.0.1",
+            b"127.0.0.01", b"example.123", b"foo.999", b"a.0x10", label64.as_slice(), host256.as_slice(),
+        ] {
+            let (buf_a, hs_a) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", bad_host)]);
+            assert_eq!(validate_request::<false, true>(&hs_a, &buf_a, (0, 0), &cfg), Err(BHE::HeaderSecurity(MalformedHost)), "authority should reject {}", String::from_utf8_lossy(bad_host));
+            let (buf_h, hs_h) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"host", bad_host)]);
+            assert_eq!(validate_request::<false, true>(&hs_h, &buf_h, (0, 0), &cfg), Err(BHE::HeaderSecurity(MalformedHost)), "host should reject {}", String::from_utf8_lossy(bad_host));
+        }
+        // Out-of-bounds spans must return Parse(Invalid), never panic.
+        let oob = [hdr(999, 4, 0, 1)];
+        assert_eq!(validate_request::<false, true>(&oob, b"abc", (0, 0), &cfg), Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))));
+        assert_eq!(validate_response::<false>(&oob, b"abc", (0, 0), &cfg), Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))));
+        assert_eq!(validate_trailers::<false>(&oob, b"abc", (0, 0), &cfg), Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))));
+
+        // Response & trailers & BodyTracker & HTTP/1.1 helpers.
+        let (rbuf, rhs) = mk(&[(b":status", b"200"), (b"content-length", b"5"), (b"x-a", b"1")]);
+        let rh = validate_response::<false>(&rhs, &rbuf, (0, 0), &cfg).unwrap();
+        assert_eq!((rh.status, rh.content_length, response_framing(rh.status, rh.content_length, RequestMethod::Other), response_framing(rh.status, rh.content_length, RequestMethod::Head), response_framing(200, Some(5), RequestMethod::Connect)), (200, Some(5), Framing::ContentLength(5), Framing::NoBody, Framing::NoBody));
+        let mut out = Vec::new();
+        write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, &mut out);
+        assert_eq!(out, b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-a: 1\r\n\r\n");
+        let (tbuf, ths) = mk(&[(b"x-checksum", b"abc")]);
+        assert!(validate_trailers::<false>(&ths, &tbuf, (0, 0), &cfg).is_ok());
+        let (btbuf, bths) = mk(&[(b"host", b"a.com")]);
+        assert_eq!(validate_trailers::<false>(&bths, &btbuf, (0, 0), &cfg), Err(BHE::ForbiddenHeader));
+        assert!(is_forbidden_header_name(b"connection") && is_forbidden_header_name(b"transfer-encoding") && !is_forbidden_header_name(b"x-ok"));
+        assert_eq!(http1_target_to_path(b"http://a.com/p?q=1"), (b"".as_slice(), b"/p?q=1".as_slice()));
+        assert_eq!(http1_target_to_path(b"http://a.com?q=1"), (b"/".as_slice(), b"?q=1".as_slice()));
+        assert_eq!(http1_target_to_path(b"http://a.com"), (b"/".as_slice(), b"".as_slice()));
+        let mut bt = BodyTracker::new(Some(4), 10).unwrap();
+        assert!(bt.push(2).is_ok() && bt.push(2).is_ok() && bt.finish().is_ok());
+        assert_eq!(bt.push(1), Err(BodyTrackerError::ContentLengthMismatch));
+        assert_eq!(BodyTracker::new(Some(11), 10).err(), Some(BodyTrackerError::BodyTooLarge));
+    }
+
+    #[test] fn te_whitespace_expect_101_and_method_response_framing() {
+        let cfg = SecureConfig::default();
+        // Consistent TE OWS handling whether allow_te_list is false or true.
+        for v in [b"chunked".as_slice(), b" chunked ", b"\tCHUNKED\t", b"  ChUnKeD\t "] {
+            assert!(te_chunked(v, false) && te_chunked(v, true));
+        }
+        for v in [b"".as_slice(), b"   ", b"\t", b"gzip", b" gzip ", b"chunked, chunked"] {
+            assert!(!te_chunked(v, false) && !te_chunked(v, true));
+        }
+        // Expect: 100-continue classification across strict, preparsed, and FramingState.
+        for raw in [
+            b"POST /up HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n".as_slice(),
+            b"POST /up HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nEXPECT:  100-CONTINUE \r\n\r\n",
+        ] {
+            let (m1, m2, m3) = (req(raw, &cfg, 1, false).unwrap(), req(raw, &cfg, 1, true).unwrap(), feed(raw, &cfg, 1, None).unwrap());
+            assert!(m1.has_expect_100_continue() && m2.has_expect_100_continue() && m3.has_expect_100_continue());
+            let o = SecureOutcome::_from_meta(raw.len(), sp(0, 4), sp(5, 3), 1, 3, m1);
+            assert!(o.has_expect_100_continue());
+            parity(raw, 1, &cfg);
+        }
+        for raw in [
+            b"POST /up HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nExpect: something-else\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n",
+        ] {
+            let (m1, m2, m3) = (req(raw, &cfg, 1, false).unwrap(), req(raw, &cfg, 1, true).unwrap(), feed(raw, &cfg, 1, None).unwrap());
+            assert!(!m1.has_expect_100_continue() && !m2.has_expect_100_continue() && !m3.has_expect_100_continue());
+        }
+        // 101 keep-alive & method-aware ResponseFraming (HEAD, CONNECT, Other).
+        let m101 = resp(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", &cfg, 1, Some(101), false).unwrap();
+        let o101 = SecureResponseOutcome::_from_meta(76, 1, 101, sp(13, 2), 2, m101);
+        assert!(!m101.should_keep_alive_response(1, Some(101)));
+        assert!(!m101.should_keep_alive_response_for_method(1, Some(101), RequestMethod::Other));
+        assert!(!o101.should_keep_alive_for_method(RequestMethod::Other));
+        assert_eq!(o101.response_framing(RequestMethod::Other), ResponseFraming::NoBody);
+
+        let m200_cl = resp(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", &cfg, 1, Some(200), false).unwrap();
+        let o200_cl = SecureResponseOutcome::_from_meta(39, 1, 200, sp(13, 2), 1, m200_cl);
+        assert_eq!(o200_cl.response_framing(RequestMethod::Other), ResponseFraming::ContentLength(10));
+        assert_eq!(o200_cl.response_framing(RequestMethod::Head), ResponseFraming::NoBody);
+        assert_eq!(o200_cl.response_framing(RequestMethod::Connect), ResponseFraming::NoBody);
+        assert!(o200_cl.should_keep_alive_for_method(RequestMethod::Other));
+        assert!(o200_cl.should_keep_alive_for_method(RequestMethod::Head));
+        assert!(!o200_cl.should_keep_alive_for_method(RequestMethod::Connect));
+
+        let m200_eof = resp(b"HTTP/1.1 200 OK\r\n\r\n", &cfg, 1, Some(200), false).unwrap();
+        let o200_eof = SecureResponseOutcome::_from_meta(19, 1, 200, sp(13, 2), 0, m200_eof);
+        assert_eq!(o200_eof.response_framing(RequestMethod::Other), ResponseFraming::CloseDelimited);
+        assert_eq!(o200_eof.response_framing(RequestMethod::Head), ResponseFraming::NoBody);
+        assert!(!o200_eof.should_keep_alive_for_method(RequestMethod::Other));
+        assert!(o200_eof.should_keep_alive_for_method(RequestMethod::Head));
+
+        let m200_ch = resp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg, 1, Some(200), false).unwrap();
+        assert_eq!(m200_ch.response_framing(Some(200), RequestMethod::Other), ResponseFraming::Chunked);
+        assert_eq!(m200_ch.response_framing(Some(200), RequestMethod::Head), ResponseFraming::NoBody);
+        assert_eq!(m200_cl.response_framing(Some(403), RequestMethod::Connect), ResponseFraming::ContentLength(10));
+        assert!(m200_cl.should_keep_alive_response_for_method(1, Some(403), RequestMethod::Connect));
+    }
+
+    #[test] fn huffman_and_prefixed_int_and_shared_tables() {
+        use huffman::{huffman_decode, huffman_decode_into_slice, huffman_encode, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
+        use prefixed_int::{decode, encode, encoded_len, PrefixedIntError};
+
+        // Shared TOKEN_MAP / HEX_LUT
+        assert_eq!(TOKEN_MAP, TE_TOKEN_CHARS);
+        assert_eq!((HEX_LUT[b'0' as usize], HEX_LUT[b'a' as usize], HEX_LUT[b'F' as usize], HEX_LUT[b'g' as usize]), (0, 10, 15, 0xFF));
+
+        // Huffman round-trips across empty, short, medium, long, and high-byte inputs
+        let long_ascii = b"https://api.example.com/v1/resources/items?page=1&limit=100&sort=desc&filter=active&token=abcdef0123456789".repeat(3);
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        for input in [b"".as_slice(), b"a", b"www.example.com", b"no-cache", b"custom-key", b"/sample/path", long_ascii.as_slice(), all_bytes.as_slice()] {
+            let mut enc = Vec::new();
+            huffman_encode(input, &mut enc);
+            assert_eq!(enc.len(), huffman_encoded_len(input));
+            let mut slice_buf = vec![0u8; enc.len()];
+            assert_eq!(huffman_encode_into_slice(input, &mut slice_buf), Some(enc.len()));
+            assert_eq!(slice_buf, enc);
+            let mut dec = Vec::new();
+            huffman_decode(&enc, &mut dec, input.len() + 16).unwrap();
+            assert_eq!(dec, input);
+            let mut dec_slice = vec![0u8; input.len()];
+            assert_eq!(huffman_decode_into_slice(&enc, &mut dec_slice), Ok(input.len()));
+            assert_eq!(dec_slice, input);
+        }
+        let mut shorter = Vec::new();
+        assert!(huffman_encode_shorter(b"www.example.com", &mut shorter).is_some());
+        let before = shorter.len();
+        assert_eq!(huffman_encode_shorter(&[0u8; 8], &mut shorter), None);
+        assert_eq!(shorter.len(), before);
+        // Huffman errors: EOS, bad padding, >7 padding bits, OutputTooLarge
+        let mut err_out = Vec::new();
+        assert_eq!(huffman_decode(&[0xff, 0xff, 0xff, 0xff], &mut err_out, 64), Err(HuffmanError::InvalidCode));
+        assert_eq!(huffman_decode(&[0xff], &mut err_out, 64), Err(HuffmanError::InvalidCode));
+        let mut enc_ex = Vec::new();
+        huffman_encode(b"www.example.com", &mut enc_ex);
+        assert_eq!(huffman_decode(&enc_ex, &mut err_out, 4), Err(HuffmanError::OutputTooLarge));
+        assert!(err_out.is_empty());
+
+        // Prefixed int RFC 7541 Appendix C.1 vectors & edge cases
+        let mut buf = Vec::new();
+        encode(10, 5, 0x00, &mut buf);
+        assert_eq!(buf, [10]);
+        assert_eq!(decode(&buf, 5), Ok((10, 1)));
+        buf.clear();
+        encode(1337, 5, 0x00, &mut buf);
+        assert_eq!(buf, [31, 154, 10]);
+        assert_eq!(decode(&buf, 5), Ok((1337, 3)));
+        buf.clear();
+        encode(42, 8, 0x00, &mut buf);
+        assert_eq!(buf, [42]);
+        assert_eq!(decode(&buf, 8), Ok((42, 1)));
+        for bits in 1u8..=8 {
+            let mask = ((1u16 << bits) - 1) as u64;
+            for val in [0, 1, mask.saturating_sub(1), mask, mask + 1, 127, 128, 16384, u32::MAX as u64, u64::MAX] {
+                buf.clear();
+                encode(val, bits, 0, &mut buf);
+                assert_eq!(buf.len(), encoded_len(val, bits));
+                assert_eq!(decode(&buf, bits), Ok((val, buf.len())));
+            }
+        }
+        assert_eq!(decode(&[], 5), Err(PrefixedIntError::Incomplete));
+        assert_eq!(decode(&[0x1f], 5), Err(PrefixedIntError::Incomplete));
+        assert_eq!(decode(&[0x1f, 0x80], 5), Err(PrefixedIntError::Incomplete));
+        assert_eq!(decode(&[0x1f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], 5), Err(PrefixedIntError::Overflow));
+        assert_eq!(decode(&[0x00], 0), Err(PrefixedIntError::Overflow));
+        assert_eq!(decode(&[0x00], 9), Err(PrefixedIntError::Overflow));
+        assert!(!format!("{}", PrefixedIntError::Incomplete).is_empty() && !format!("{}", PrefixedIntError::Overflow).is_empty());
     }
 );

@@ -11,20 +11,25 @@ macro_rules! bail {
     };
 }
 macro_rules! encode_bits {
-    ($input:expr, $b4:ident => $emit4:expr, $tail:ident => $pre_tail:expr, $b1:ident => $emit1:expr) => {{
-        let (mut acc, mut acc_bits) = (0u64, 0u32);
+    ($input:expr, $b8:ident => $emit8:expr, $b4:ident => $emit4:expr, $tail:ident => $pre_tail:expr, $b1:ident => $emit1:expr) => {{
+        let (mut acc, mut acc_bits) = (0u128, 0u32);
         for &b in $input {
             let e = HUFFMAN_ENC[b as usize];
             let bits = (e & 0xff) as u32;
-            (acc, acc_bits) = ((acc << bits) | (e >> 8), acc_bits + bits);
-            if acc_bits >= 32 {
-                acc_bits -= 32;
-                let $b4 = ((acc >> acc_bits) as u32).to_be_bytes();
-                $emit4
+            (acc, acc_bits) = ((acc << bits) | ((e >> 8) as u128), acc_bits + bits);
+            if acc_bits >= 64 {
+                acc_bits -= 64;
+                let $b8 = ((acc >> acc_bits) as u64).to_be_bytes();
+                $emit8
             }
         }
         let $tail = (acc_bits as usize).div_ceil(8);
         $pre_tail
+        if acc_bits >= 32 {
+            acc_bits -= 32;
+            let $b4 = ((acc >> acc_bits) as u32).to_be_bytes();
+            $emit4
+        }
         while acc_bits >= 8 {
             acc_bits -= 8;
             let $b1 = (acc >> acc_bits) as u8;
@@ -32,7 +37,7 @@ macro_rules! encode_bits {
         }
         if acc_bits > 0 {
             let p = 8 - acc_bits;
-            let $b1 = ((acc << p) | ((1u64 << p) - 1)) as u8;
+            let $b1 = ((acc << p) | ((1u128 << p) - 1)) as u8;
             $emit1
         }
     }};
@@ -124,7 +129,8 @@ huff_items! {
     #[inline] pub fn huffman_encode_into_slice(input: &[u8], dst: &mut [u8]) -> Option<usize> {
         let (mut pos, len) = (0usize, dst.len());
         encode_bits!(input,
-            b4 => { if pos + 4 > len { return None; } dst[pos..pos + 4].copy_from_slice(&b4); pos += 4; },
+            b8 => { if pos + 8 > len { return None; } dst[pos..pos + 8].copy_from_slice(&b8); pos += 8; },
+            b4 => { dst[pos..pos + 4].copy_from_slice(&b4); pos += 4; },
             tail => if pos + tail > len { return None; },
             b1 => { (dst[pos], pos) = (b1, pos + 1); }
         );
@@ -134,7 +140,7 @@ huff_items! {
     /// Encodes `input` using the RFC 7541/9204 static Huffman code, appending to `out`.
     #[inline] pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
         out.reserve(input.len());
-        encode_bits!(input, b4 => out.extend_from_slice(&b4), _tail => {}, b1 => out.push(b1));
+        encode_bits!(input, b8 => out.extend_from_slice(&b8), b4 => out.extend_from_slice(&b4), _tail => {}, b1 => out.push(b1));
     }
 
     /// Single-pass Huffman encoder that writes into `out` only if the encoded length is `< input.len()`.
@@ -144,7 +150,8 @@ huff_items! {
         let (start, mut written) = (out.len(), 0usize);
         out.reserve(limit);
         encode_bits!(input,
-            b4 => { written += 4; if written >= limit { out.truncate(start); return None; } out.extend_from_slice(&b4); },
+            b8 => { written += 8; if written >= limit { out.truncate(start); return None; } out.extend_from_slice(&b8); },
+            b4 => out.extend_from_slice(&b4),
             tail => { written += tail; if written >= limit { out.truncate(start); return None; } },
             b1 => out.push(b1)
         );
@@ -168,7 +175,7 @@ huff_items! {
     }
 
     /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written.
-    #[inline(always)] pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> {
+    #[inline] pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> {
         let (fast12, mut bits, mut avail, mut rem, mut out_pos) = (&TABLES.fast12, 0u64, 0u32, input, 0usize);
         if let Some((chunk, next)) = rem.split_first_chunk::<8>() {
             (bits, avail, rem) = (u64::from_be_bytes(*chunk), 64, next);
@@ -234,23 +241,107 @@ huff_items! {
         Ok(out_pos)
     }
 
-    #[cold] #[inline(never)] fn huffman_decode_large(input: &[u8], out: &mut Vec<u8>, rem_limit: usize, max_possible: usize) -> Result<(), HuffmanError> {
-        let old_len = out.len();
-        out.resize(old_len + max_possible.min(rem_limit), 0);
-        let res = huffman_decode_into_slice(input, &mut out[old_len..]);
-        out.truncate(old_len + res.unwrap_or(0));
-        res.map(|_| ())
+    #[inline(never)] fn huffman_decode_chunked(input: &[u8], out: &mut Vec<u8>, rem_limit: usize) -> Result<(), HuffmanError> {
+        let (fast12, mut bits, mut avail, mut rem) = (&TABLES.fast12, 0u64, 0u32, input);
+        if let Some((chunk, next)) = rem.split_first_chunk::<8>() {
+            (bits, avail, rem) = (u64::from_be_bytes(*chunk), 64, next);
+        } else {
+            while let Some((&b, next)) = rem.split_first() { (bits, avail, rem) = (bits | ((b as u64) << (56 - avail)), avail + 8, next); }
+        }
+        let (mut buf, mut pos, mut written) = ([0u8; 64], 0usize, 0usize);
+        macro_rules! flush_if_near {
+            () => {
+                if pos >= 60 {
+                    out.extend_from_slice(&buf[..pos]);
+                    pos = 0;
+                }
+            };
+        }
+        macro_rules! emit_checked {
+            ($e:expr, $shift:expr) => {{
+                let count = 1 + ((($e >> 20) & 1) as usize);
+                bail!(written + count > rem_limit, HuffmanError::OutputTooLarge);
+                buf[pos] = $e as u8;
+                if count == 2 { buf[pos + 1] = ($e >> 8) as u8; }
+                (pos, written, bits, avail) = (pos + count, written + count, bits << $shift, avail - $shift);
+                flush_if_near!();
+            }};
+        }
+        loop {
+            let mut hit_long = false;
+            while avail >= 24 && pos + 4 <= 64 && written + 4 <= rem_limit {
+                let d = &mut buf[pos..pos + 4];
+                let e1 = fast12[(bits >> 52) as usize];
+                if e1 == 0 { hit_long = true; break; }
+                let (s1, c1) = (e1 >> 24, 1 + (((e1 >> 20) & 1) as usize));
+                (bits, avail, d[0], d[1]) = (bits << s1, avail - s1, e1 as u8, (e1 >> 8) as u8);
+                let e2 = fast12[(bits >> 52) as usize];
+                if e2 == 0 { pos += c1; written += c1; hit_long = true; break; }
+                let (s2, c2) = (e2 >> 24, 1 + (((e2 >> 20) & 1) as usize));
+                (bits, avail, d[c1], d[c1 + 1]) = (bits << s2, avail - s2, e2 as u8, (e2 >> 8) as u8);
+                pos += c1 + c2;
+                written += c1 + c2;
+            }
+            if pos >= 60 {
+                out.extend_from_slice(&buf[..pos]);
+                pos = 0;
+            }
+            if !rem.is_empty() && avail <= 56 {
+                if let Some(chunk) = rem.first_chunk::<8>() {
+                    let next8 = u64::from_be_bytes(*chunk);
+                    if avail == 0 { (bits, avail, rem) = (next8, 64, &rem[8..]); } else {
+                        let consume = ((64 - avail) >> 3) as usize;
+                        let add_bits = (consume as u32) << 3;
+                        (bits, avail, rem) = (bits | ((next8 & (!0u64 << (64 - add_bits))) >> avail), avail + add_bits, &rem[consume..]);
+                    }
+                } else {
+                    if avail <= 32 { if let Some((c, n)) = rem.split_first_chunk::<4>() { (bits, avail, rem) = (bits | ((u32::from_be_bytes(*c) as u64) << (32 - avail)), avail + 32, n); } }
+                    while avail <= 56 { let Some((&b, n)) = rem.split_first() else { break }; (bits, avail, rem) = (bits | ((b as u64) << (56 - avail)), avail + 8, n); }
+                }
+                if !hit_long && avail >= 24 && pos + 4 <= 64 && written + 4 <= rem_limit { continue; }
+            }
+            while avail >= 12 {
+                let e = fast12[(bits >> 52) as usize];
+                if e != 0 { emit_checked!(e, e >> 24); } else {
+                    if avail < 30 && !rem.is_empty() { break; }
+                    let (sym, shift) = decode_slow(bits, avail)?;
+                    bail!(written >= rem_limit, HuffmanError::OutputTooLarge);
+                    (buf[pos], pos, written, bits, avail) = (sym, pos + 1, written + 1, bits << shift, avail - shift);
+                    flush_if_near!();
+                }
+            }
+            if rem.is_empty() { break; }
+        }
+        while avail >= 5 {
+            let e = fast12[(bits >> 52) as usize];
+            let (lt, l0) = (e >> 24, (e >> 16) & 0xF);
+            if lt != 0 && lt <= avail { emit_checked!(e, lt); }
+            else if l0 != 0 && l0 <= avail {
+                bail!(written >= rem_limit, HuffmanError::OutputTooLarge);
+                (buf[pos], pos, written, bits, avail) = (e as u8, pos + 1, written + 1, bits << l0, avail - l0);
+                flush_if_near!();
+            }
+            else { break; }
+        }
+        bail!(avail > 7 || (avail > 0 && (bits | (u64::MAX >> avail)) != u64::MAX), HuffmanError::InvalidCode);
+        if pos > 0 { out.extend_from_slice(&buf[..pos]); }
+        Ok(())
     }
 
     /// Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
     #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError> {
-        let (rem_limit, max_possible) = (max_out_len.saturating_sub(out.len()), input.len().saturating_mul(8) / 5);
-        if max_possible <= 96 && rem_limit >= max_possible {
-            let mut tmp = [0u8; 96];
+        let old_len = out.len();
+        let rem_limit = max_out_len.saturating_sub(old_len);
+        let max_possible = input.len().saturating_mul(8) / 5;
+        if max_possible <= 32 && rem_limit >= max_possible {
+            let mut tmp = [0u8; 32];
             let n = huffman_decode_into_slice(input, &mut tmp)?;
             out.extend_from_slice(&tmp[..n]);
             return Ok(());
         }
-        huffman_decode_large(input, out, rem_limit, max_possible)
+        out.reserve(max_possible.min(rem_limit));
+        let res = huffman_decode_chunked(input, out, rem_limit);
+        if res.is_err() { out.truncate(old_len); }
+        res
     }
 }
