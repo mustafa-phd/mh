@@ -48,32 +48,48 @@ def_items! {
         (@load avx512, $ptr:expr, $bp:expr) => { unsafe { _mm512_loadu_si512(($ptr).add($bp) as *const __m512i) } };
         (@load avx2, $ptr:expr, $bp:expr) => { unsafe { _mm256_loadu_si256(($ptr).add($bp) as *const __m256i) } };
         (@load sse42, $ptr:expr, $bp:expr) => { unsafe { _mm_loadu_si128(($ptr).add($bp) as *const __m128i) } };
-        (@ensure_name $isa:ident, $w:literal, $sc:ident, $ptr:expr, $total:expr, $p:expr, $be:ident, $bn:ident, $ms:ident) => {{
-            if !($p < $be) { let bp = if $total - $p >= $w { $p } else { $total - $w }; $be = bp + $w; simd_block_scanner!(@load_blk $isa, $sc, $ptr, bp); $bn = simd_block_scanner!(@blk_name $isa, $sc); $ms = ($ms & 4) | 1; }
-            else if ($ms & 1) == 0 { $bn = simd_block_scanner!(@blk_name $isa, $sc); $ms |= 1; }
-        }};
-        (@ensure_value $isa:ident, $w:literal, $sc:ident, $ptr:expr, $total:expr, $p:ident, $be:ident, $bv:ident, $ms:ident) => {{
-            if !($p < $be) {
-                loop {
-                    let full = $total - $p >= $w; let bp = if full { $p } else { $total - $w };
-                    simd_block_scanner!(@load_blk $isa, $sc, $ptr, bp); let m = simd_block_scanner!(@blk_val $isa, $sc);
-                    if full && m == 0 { $p += $w; if $p >= $total { return Err(Error::Incomplete); } continue; }
-                    $be = bp + $w; $bv = m; $ms = ($ms & 4) | 2; break;
-                }
-            } else if ($ms & 2) == 0 { $bv = simd_block_scanner!(@blk_val $isa, $sc); $ms |= 2; }
-        }};
         (@load_blk avx2_64, $sc:ident, $ptr:expr, $bp:expr) => { $sc.7 = simd_block_scanner!(@load avx2, $ptr, $bp); $sc.8 = simd_block_scanner!(@load avx2, $ptr, $bp + 32); };
         (@load_blk $isa:ident, $sc:ident, $ptr:expr, $bp:expr) => { $sc.7 = simd_block_scanner!(@load $isa, $ptr, $bp); };
         (@blk_name avx2_64, $sc:ident) => { (simd_block_scanner!(@name_mask avx2, $sc, $sc.7) as u64) | ((simd_block_scanner!(@name_mask avx2, $sc, $sc.8) as u64) << 32) };
         (@blk_name $isa:ident, $sc:ident) => { simd_block_scanner!(@name_mask $isa, $sc, $sc.7) };
         (@blk_val avx2_64, $sc:ident) => { (simd_block_scanner!(@val_mask avx2, $sc, $sc.7) as u64) | ((simd_block_scanner!(@val_mask avx2, $sc, $sc.8) as u64) << 32) };
         (@blk_val $isa:ident, $sc:ident) => { simd_block_scanner!(@val_mask $isa, $sc, $sc.7) };
+        (@scan_name $isa:ident, $w:literal, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bn:ident, $ms:ident, $eof_err:expr) => {
+            loop {
+                if !($sp < $be) { let bp = if $total - $sp >= $w { $sp } else { $total - $w }; $be = bp + $w; simd_block_scanner!(@load_blk $isa, $sc, $ptr, bp); $bn = simd_block_scanner!(@blk_name $isa, $sc); $ms = ($ms & 4) | 1; }
+                else if ($ms & 1) == 0 { $bn = simd_block_scanner!(@blk_name $isa, $sc); $ms |= 1; }
+                let comb = $bn >> ($w - ($be - $sp));
+                if comb == 0 { if $be >= $total { return Err($eof_err); } $sp = $be; continue; }
+                break $sp + comb.trailing_zeros() as usize;
+            }
+        };
+        (@scan_value $isa:ident, $w:literal, $sc:ident, $ptr:expr, $total:expr, $sp:ident, $be:ident, $bv:ident, $ms:ident, $eof_err:expr) => {
+            loop {
+                if !($sp < $be) {
+                    loop {
+                        let full = $total - $sp >= $w; let bp = if full { $sp } else { $total - $w };
+                        simd_block_scanner!(@load_blk $isa, $sc, $ptr, bp); let m = simd_block_scanner!(@blk_val $isa, $sc);
+                        if full && m == 0 { $sp += $w; if $sp >= $total { return Err($eof_err); } continue; }
+                        $be = bp + $w; $bv = m; $ms = ($ms & 4) | 2; break;
+                    }
+                } else if ($ms & 2) == 0 { $bv = simd_block_scanner!(@blk_val $isa, $sc); $ms |= 2; }
+                let comb = $bv >> ($w - ($be - $sp));
+                if comb == 0 { if $be >= $total { return Err($eof_err); } $sp = $be; continue; }
+                let at = $sp + comb.trailing_zeros() as usize;
+                if at + 1 < $total {
+                    let w = unsafe { core::ptr::read_unaligned($ptr.add(at) as *const u16) }.to_le();
+                    if w == u16::from_le_bytes(*b"\r\n") { break (at, true, at + 2); }
+                    if (w as u8) == b'\n' { break (at, false, at + 1); }
+                    return Err(Error::Invalid);
+                }
+                match unsafe { *$ptr.add(at) } { b'\n' => break (at, false, at + 1), b'\r' => return Err($eof_err), _ => return Err(Error::Invalid) }
+            }
+        };
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     macro_rules! define_packed_headers_into {
         ($(#[$attr:meta])* $vis:vis fn $name:ident, $isa:ident, $w:tt) => {
             $(#[$attr])* $vis unsafe fn $name<const FUSED: bool>(buf: &[u8], mut pos: usize, headers: &mut [MaybeUninit<Header>]) -> u64 {
-                const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
                 let (total, ptr, tchar_a_ptr) = (buf.len(), buf.as_ptr(), if FUSED { TCHAR_A_NO_US.as_ptr() } else { TCHAR_A.as_ptr() });
                 simd_block_scanner!(@init $isa, sc, tchar_a_ptr, block_end, bad_name_mask, bad_val_mask, mask_state);
                 let res: Result<(usize, usize, bool, bool), Error> = (|| 'tier: {
@@ -89,48 +105,24 @@ def_items! {
                         }
                         if hcur >= hend { return Err(if b0 == b' ' { Error::Invalid } else { Error::TooManyHeaders }); }
                         let (nstart, mut sp) = (pos, pos);
-                        let colon_pos = loop {
-                            simd_block_scanner!(@ensure_name $isa, $w, sc, ptr, total, sp, block_end, bad_name_mask, mask_state);
-                            let comb = bad_name_mask >> ($w - (block_end - sp));
-                            if comb == 0 { if block_end >= total { return Err(Error::Incomplete); } sp = block_end; continue; }
-                            let at = sp + comb.trailing_zeros() as usize;
-                            let b = unsafe { *buf.get_unchecked(at) };
-                            if b == b':' { break at; }
+                        let colon_pos = simd_block_scanner!(@scan_name $isa, $w, sc, ptr, total, sp, block_end, bad_name_mask, mask_state, Error::Incomplete);
+                        let b = unsafe { *buf.get_unchecked(colon_pos) };
+                        if b != b':' {
                             if FUSED && b == b'_' { break 'tier unsafe { fused_underscore_tail(buf, nstart, hcur, hend, (mask_state & 4) != 0) }.map(|(p, hc, ac, us)| (p, unsafe { hc.offset_from(hptr) as usize }, ac, us)); }
                             return Err(Error::Invalid);
-                        };
+                        }
                         if colon_pos == nstart { return Err(Error::Invalid); }
                         if colon_pos + 1 >= total { return Err(Error::Incomplete); }
                         let name_packed = (nstart as u32 as u64) | (((colon_pos - nstart) as u32 as u64) << 32);
                         let mut sp = colon_pos + 1;
-                        let (eol_pos, is_cr, next_pos) = loop {
-                            simd_block_scanner!(@ensure_value $isa, $w, sc, ptr, total, sp, block_end, bad_val_mask, mask_state);
-                            let comb = bad_val_mask >> ($w - (block_end - sp));
-                            if comb == 0 { if block_end >= total { return Err(Error::Incomplete); } sp = block_end; continue; }
-                            let at = sp + comb.trailing_zeros() as usize;
-                            if at + 1 < total {
-                                // SAFETY: `at + 1 < total`, so reading 2 bytes at `ptr.add(at)` is in-bounds.
-                                let w = unsafe { core::ptr::read_unaligned(ptr.add(at) as *const u16) }.to_le();
-                                if w == CRLF { break (at, true, at + 2); }
-                                if (w as u8) == b'\n' { break (at, false, at + 1); }
-                                return Err(Error::Invalid);
-                            }
-                            // SAFETY: `at < total` because `comb` only has bits within `block_end <= total`.
-                            match unsafe { *buf.get_unchecked(at) } { b'\n' => break (at, false, at + 1), b'\r' => return Err(Error::Incomplete), _ => return Err(Error::Invalid) }
-                        };
+                        let (eol_pos, is_cr, next_pos) = simd_block_scanner!(@scan_value $isa, $w, sc, ptr, total, sp, block_end, bad_val_mask, mask_state, Error::Incomplete);
                         let mut vstart = colon_pos + 1;
-                        // SAFETY: `vstart < total` and `eol_pos < total`.
                         vstart += (unsafe { *buf.get_unchecked(vstart) } == b' ') as usize;
                         while vstart < eol_pos && unsafe { *buf.get_unchecked(vstart) } <= b' ' { vstart += 1; }
                         let mut vend = eol_pos;
                         while vend > vstart && unsafe { *buf.get_unchecked(vend - 1) } <= 32 { vend -= 1; }
                         pos = next_pos;
-                        // SAFETY: `hcur < hend`, so writing both 8-byte spans of `Header` at `hcur` is in-bounds.
-                        unsafe {
-                            let p = hcur as *mut u64;
-                            core::ptr::write_unaligned(p, name_packed);
-                            core::ptr::write_unaligned(p.add(1), (vstart as u32 as u64) | (((vend - vstart) as u32 as u64) << 32));
-                        }
+                        unsafe { let p = hcur as *mut u64; core::ptr::write_unaligned(p, name_packed); core::ptr::write_unaligned(p.add(1), (vstart as u32 as u64) | (((vend - vstart) as u32 as u64) << 32)); }
                         if FUSED { mask_state &= !((!is_cr as u8) << 2); }
                         hcur = unsafe { hcur.add(1) };
                     }
@@ -226,7 +218,6 @@ def_items! {
         #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
         { let mut b = (std::is_x86_feature_detected!("sse4.2") as u8) | ((std::is_x86_feature_detected!("avx2") as u8) * 2); #[cfg(target_arch = "x86_64")] if std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512f") { b |= 4; } b }
         #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
-        // SAFETY: `cpuid` and `xgetbv` (guarded by OSXSAVE) are architectural x86_64 instructions.
         unsafe {
             let l1 = __cpuid_count(1, 0); let mut b = ((l1.ecx >> 20) & 1) as u8;
             if ((l1.ecx >> 27) & 3) == 3 && (_xgetbv(0) & 6) == 6 { let (xcr0, l7) = (_xgetbv(0), __cpuid_count(7, 0)); b |= (((l7.ebx >> 5) & 1) as u8) * 2; if (xcr0 & 0xe6) == 0xe6 && ((l7.ebx >> 16) & 1 == 1) && ((l7.ebx >> 30) & 1 == 1) { b |= 4; } }
@@ -234,12 +225,9 @@ def_items! {
         }
         #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"), all(target_arch = "x86_64", not(feature = "std")))))] { 0 }
     }
-    #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
-    pub(crate) fn has_sse42() -> bool { cfg!(target_feature = "sse4.2") || (feature_bits() & FEAT_SSE42 != 0) }
-    #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
-    pub(crate) fn has_avx2() -> bool { cfg!(target_feature = "avx2") || (feature_bits() & FEAT_AVX2 != 0) }
-    #[cfg(all(test, target_arch = "x86_64"))]
-    pub(crate) fn has_avx512() -> bool { cfg!(all(target_feature = "avx512f", target_feature = "avx512bw")) || (feature_bits() & FEAT_AVX512 != 0) }
+    #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))] pub(crate) fn has_sse42() -> bool { cfg!(target_feature = "sse4.2") || (feature_bits() & FEAT_SSE42 != 0) }
+    #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))] pub(crate) fn has_avx2() -> bool { cfg!(target_feature = "avx2") || (feature_bits() & FEAT_AVX2 != 0) }
+    #[cfg(all(test, target_arch = "x86_64"))] pub(crate) fn has_avx512() -> bool { cfg!(all(target_feature = "avx512f", target_feature = "avx512bw")) || (feature_bits() & FEAT_AVX512 != 0) }
     macro_rules! define_dispatch {
         (@guard $buf:ident, $scalar:path, ($($arg:ident),*), ) => {};
         (@guard $buf:ident, $scalar:path, ($($arg:ident),*), $min:expr) => { #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] if $buf.len() < $min { return unsafe { $scalar($buf $(, $arg)*) }; } };
@@ -297,52 +285,21 @@ def_items! {
     macro_rules! define_checked_lookup {
         ($(#[$attr:meta])* $fn:ident, $isa:ident, $w:tt) => {
             $(#[$attr])* pub(crate) unsafe fn $fn(sl: &[u8], hs: usize, name: &[u8]) -> Result<Option<Span>, Error> {
-                const CRLF: u16 = u16::from_le_bytes(*b"\r\n");
                 let (total, ptr, nlen, mut pos, mut found) = (sl.len(), sl.as_ptr(), name.len(), hs, None);
                 simd_block_scanner!(@init $isa, sc, TCHAR_A.as_ptr(), block_end, bad_name_mask, bad_val_mask, mask_state);
-                (|| {
-                    while pos < total {
-                        // SAFETY: `pos < total`.
-                        if unsafe { *sl.get_unchecked(pos) } <= 32 { return Err(Error::Invalid); }
-                        let (nstart, mut sp) = (pos, pos);
-                        let colon_pos = loop {
-                            simd_block_scanner!(@ensure_name $isa, $w, sc, ptr, total, sp, block_end, bad_name_mask, mask_state);
-                            let comb = bad_name_mask >> ($w - (block_end - sp));
-                            if comb == 0 { if block_end >= total { return Err(Error::Invalid); } sp = block_end; continue; }
-                            let at = sp + comb.trailing_zeros() as usize;
-                            // SAFETY: `at < block_end <= total`.
-                            if unsafe { *sl.get_unchecked(at) } == b':' { break at; }
-                            return Err(Error::Invalid);
-                        };
-                        if colon_pos == nstart || colon_pos + 1 >= total { return Err(Error::Invalid); }
-                        let mut sp = colon_pos + 1;
-                        let (eol_pos, next_pos) = loop {
-                            simd_block_scanner!(@ensure_value $isa, $w, sc, ptr, total, sp, block_end, bad_val_mask, mask_state);
-                            let comb = bad_val_mask >> ($w - (block_end - sp));
-                            if comb == 0 { if block_end >= total { return Err(Error::Invalid); } sp = block_end; continue; }
-                            let at = sp + comb.trailing_zeros() as usize;
-                            if at + 1 < total {
-                                // SAFETY: `at + 1 < total`.
-                                let w = unsafe { core::ptr::read_unaligned(ptr.add(at) as *const u16) }.to_le();
-                                if w == CRLF { break (at, at + 2); }
-                                if (w as u8) == b'\n' { break (at, at + 1); }
-                                return Err(Error::Invalid);
-                            }
-                            // SAFETY: `at < total`.
-                            if unsafe { *sl.get_unchecked(at) } == b'\n' { break (at, at + 1); }
-                            return Err(Error::Invalid);
-                        };
-                        if found.is_none() && colon_pos - nstart == nlen && crate::lazy::name_eq_ci_unchecked(&sl[nstart..colon_pos], name) {
-                            let (mut vs, mut ve) = (colon_pos + 1, eol_pos);
-                            // SAFETY: `vs <= eol_pos < total`.
-                            while vs < ve && matches!(unsafe { *sl.get_unchecked(vs) }, b' ' | b'\t') { vs += 1; }
-                            while ve > vs && matches!(unsafe { *sl.get_unchecked(ve - 1) }, b' ' | b'\t') { ve -= 1; }
-                            found = Some(Span { off: vs as u32, len: (ve - vs) as u32 });
-                        }
-                        pos = next_pos;
+                while pos < total {
+                    if unsafe { *sl.get_unchecked(pos) } <= 32 { return Err(Error::Invalid); }
+                    let (nstart, mut sp) = (pos, pos);
+                    let colon_pos = simd_block_scanner!(@scan_name $isa, $w, sc, ptr, total, sp, block_end, bad_name_mask, mask_state, Error::Invalid);
+                    if unsafe { *sl.get_unchecked(colon_pos) } != b':' || colon_pos == nstart || colon_pos + 1 >= total { return Err(Error::Invalid); }
+                    let mut sp = colon_pos + 1;
+                    let (eol_pos, _, next_pos) = simd_block_scanner!(@scan_value $isa, $w, sc, ptr, total, sp, block_end, bad_val_mask, mask_state, Error::Invalid);
+                    if found.is_none() && colon_pos - nstart == nlen && crate::lazy::name_eq_ci_unchecked(&sl[nstart..colon_pos], name) {
+                        let (vs, ve) = trim_ows(sl, colon_pos + 1, eol_pos); found = Some(Span { off: vs as u32, len: (ve - vs) as u32 });
                     }
-                    Ok(found)
-                })().map_err(|_| Error::Invalid)
+                    pos = next_pos;
+                }
+                Ok(found)
             }
         };
     }
@@ -361,10 +318,7 @@ def_items! {
             ensure!(cp != pos, Error::Invalid);
             let SwarValueScan::Eol(le, cr) = (unsafe { NeonHeaderScanner::scan_value(sl, cp + 1) }) else { return Err(Error::Invalid) };
             ensure!(!cr || (le + 1 < he && sl[le + 1] == b'\n'), Error::Invalid);
-            if found.is_none() && cp - pos == nlen && crate::lazy::name_eq_ci_unchecked(&sl[pos..cp], name) {
-                let (vs, ve) = trim_ows(sl, cp + 1, le);
-                found = Some(Span { off: vs as u32, len: (ve - vs) as u32 });
-            }
+            if found.is_none() && cp - pos == nlen && crate::lazy::name_eq_ci_unchecked(&sl[pos..cp], name) { let (vs, ve) = trim_ows(sl, cp + 1, le); found = Some(Span { off: vs as u32, len: (ve - vs) as u32 }); }
             pos = le + 1 + usize::from(cr);
         }
         Ok(found)
@@ -396,7 +350,6 @@ def_items! {
             if q + 32 <= tot {
                 let (sp, del) = (_mm256_set1_epi8(0x20), _mm256_set1_epi8(0x7f));
                 while q + 32 <= tot {
-                    // SAFETY: `q + 32 <= tot`.
                     let d = unsafe { _mm256_loadu_si256(ptr.add(q) as *const __m256i) };
                     let s = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(_mm256_min_epu8(d, sp), d), _mm256_cmpeq_epi8(_mm256_max_epu8(d, del), d))) as u32;
                     if s != 0 { let at = q + s.trailing_zeros() as usize; return if unsafe { *ptr.add(at) } == b' ' { crate::span::PathScan::Space(at) } else { crate::span::PathScan::Invalid }; }
