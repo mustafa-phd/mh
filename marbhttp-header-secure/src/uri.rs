@@ -35,9 +35,8 @@ compact_items! {
     const fn is_unres(b: u8) -> bool {
         matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
     }
-    /// Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `[A-Za-z0-9-.]`.
-    #[doc(hidden)] #[inline(always)]
-    pub const fn _swar_bad_host8(w: u64) -> u64 { (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080 }
+    #[inline(always)]
+    const fn swar_bad_host8(w: u64) -> u64 { (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080 }
     #[inline(always)]
     pub(crate) const fn swar_bad_path_fast8(w: u64) -> u64 { (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'9'))) & 0x8080_8080_8080_8080 }
     #[inline(always)]
@@ -49,7 +48,7 @@ compact_items! {
         r
     }
     #[inline(always)]
-    fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 {
+    pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 {
         let mut m = 0u16;
         for (i, &b) in c.iter().enumerate() { m |= u16::from(b == target) << i; }
         m
@@ -276,7 +275,7 @@ compact_items! {
             ls
         } else if sl < 16 {
             let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, sl - 8));
-            if (_swar_bad_host8(w0) | _swar_bad_host8(w1)) != 0 { return false; }
+            if (swar_bad_host8(w0) | swar_bad_host8(w1)) != 0 { return false; }
             let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
             if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) != 0 { return false; }
             if d1 != 0 { sl - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 }
@@ -375,7 +374,8 @@ compact_items! {
             Err(false) => None,
         }
     }
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn host_valid_impl(value: &[u8]) -> bool {
         match split_host_fast(value) {
             Ok((_, _, true)) => true,
@@ -454,17 +454,28 @@ compact_items! {
         false
     }
     #[inline(always)]
+    fn pchar_fast_ge16(buf: &[u8], off: usize, len: usize) -> bool {
+        let (mut acc, mut p, end) = ([0u8; 16], off, off + len);
+        while p + 16 <= end {
+            acc = or16(acc, bad_pchar(chunk16(buf, p)));
+            p += 16;
+        }
+        acc = or16(acc, bad_pchar(chunk16(buf, end - 16)));
+        !is_nonzero16(acc)
+    }
+    #[inline(always)]
     fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
-        if len == 0 || pchar_fast_no_query(buf, off, len) { return true; }
-        let pq = &buf[off..off + len];
-        if len < 16 { pchar_scalar_scan::<false>(pq, br, None, 0).is_some() } else { pchar_long_scan::<false>(pq, br).is_some() }
+        if len >= 16 {
+            if pchar_fast_ge16(buf, off, len) { return true; }
+            return pchar_hybrid_scan::<false>(&buf[off..off + len], 0, br, None).is_some();
+        }
+        len == 0 || pchar_fast_no_query(buf, off, len) || pchar_scalar_scan::<false>(&buf[off..off + len], br, None, 0).is_some()
     }
     #[inline]
     pub(crate) fn pchar_valid(pq: &[u8], br: bool) -> bool {
         let l = pq.len();
-        if l >= 16 { return pchar_long_scan::<false>(pq, br).is_some(); }
-        if pchar_fast_no_query(pq, 0, l) || (l < 4 && pq.iter().all(|&b| PCHAR_LUT[b as usize] == 1)) { return true; }
-        pchar_scalar_scan::<false>(pq, br, None, 0).is_some()
+        if l >= 16 { return pchar_fast_ge16(pq, 0, l) || pchar_hybrid_scan::<false>(pq, 0, br, None).is_some(); }
+        pchar_fast_no_query(pq, 0, l) || (l < 4 && pq.iter().all(|&b| PCHAR_LUT[b as usize] == 1)) || pchar_scalar_scan::<false>(pq, br, None, 0).is_some()
     }
     #[inline(always)]
     pub(crate) fn scheme_valid(s: &[u8]) -> bool {
@@ -523,6 +534,10 @@ compact_items! {
         if let Some(pq) = scan_pq_fast(buf, off, len, base_off) { return Ok(pq); }
         let q = if len >= 16 { pchar_long_scan::<true>(&buf[off..off + len], br) } else { pchar_scalar_scan::<true>(&buf[off..off + len], br, None, 0) }.ok_or(SecureError::MalformedRequestTarget)?;
         Ok(_make_pq(base_off, len, q))
+    }
+    #[inline(always)]
+    pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
+        len == 1 || (buf[off + 1] != b'/' && if len >= 16 { pchar_fast_ge16(buf, off, len) } else { pchar_fast_no_query(buf, off, len) })
     }
     #[inline(always)]
     pub(crate) fn origin_target_valid(buf: &[u8], off: usize, len: usize, br: bool) -> bool { len == 1 || (buf[off + 1] != b'/' && pchar_in_buf(buf, off, len, br)) }
@@ -941,9 +956,8 @@ compact_items! {
         }
         Ok(((dirty != usize::MAX).then_some(dirty), (sm >> 15) != 0))
     }
-    /// SIMD/scalar scanner for NUL, `%`, and (when `NORM` is true) `//` or `.`/`..` dot-segments.
-    #[doc(hidden)] #[inline(always)]
-    pub fn _scan_path_swar<const NORM: bool>(path: &[u8], mut prev_sl: bool) -> Result<Option<usize>, UriNormalizeError> {
+    #[inline(always)]
+    fn scan_path_swar<const NORM: bool>(path: &[u8], mut prev_sl: bool) -> Result<Option<usize>, UriNormalizeError> {
         let len = path.len();
         if len >= 16 {
             let ((chunks, rem), mut i) = (path.as_chunks::<16>(), 0usize);
@@ -975,7 +989,7 @@ compact_items! {
         Ok(None)
     }
     #[inline(always)]
-    fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> { _scan_path_swar::<false>(input, false) }
+    fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> { scan_path_swar::<false>(input, false) }
     #[cold]
     #[inline(never)]
     fn percent_decode_slow<S: ByteSink + ?Sized>(input: &[u8], first_pct: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
@@ -1019,7 +1033,7 @@ compact_items! {
     fn path_is_clean_swar(path: &[u8]) -> Result<bool, UriNormalizeError> {
         if path.is_empty() { return Ok(true); }
         bail_if!(path[0] == 0, UriNormalizeError::EmbeddedNul);
-        if path[0] == b'.' || _scan_path_swar::<true>(path, false)?.is_some() { return Ok(false); }
+        if path[0] == b'.' || scan_path_swar::<true>(path, false)?.is_some() { return Ok(false); }
         if path.len() >= MAX_NORMALIZE_DEPTH * 2 - 1 {
             let segs = path.iter().filter(|&&b| b == b'/').count() + usize::from(path[0] != b'/') - usize::from(path[path.len() - 1] == b'/');
             bail_if!(segs > MAX_NORMALIZE_DEPTH, UriNormalizeError::PathTooDeep);
