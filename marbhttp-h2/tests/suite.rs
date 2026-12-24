@@ -2377,3 +2377,58 @@ fn cycle19_wave4_stream_level_bdp_auto_tuning() {
     assert_eq!(srv.stream_recv_window(1), Some(MAX_WINDOW_SIZE as i64));
     assert_eq!(srv.config().initial_window_size, 131_070 + 1_000);
 }
+
+#[test]
+fn hpack_short_block_leading_table_size_updates() {
+    let mut sc = HeaderBlockScratch::new();
+    let large_limit = 1usize << 20;
+
+    // 1. Leading size-0 update on a short block evicts dynamic entries and still decodes following indexed headers.
+    let mut dec = HpackDecoder::new(4096);
+    let seed = hex("4003 782d 6101 31"); // literal incremental: x-a: 1
+    dec.decode_into(&seed, &mut sc, large_limit).unwrap();
+    assert_eq!(dec.dynamic_table().len(), 1);
+    dec.decode_into(&[0x20, 0x82, 0x86], &mut sc, large_limit).unwrap();
+    assert_eq!((dec.dynamic_table().max_size(), dec.dynamic_table().len()), (0, 0));
+    assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"http")]);
+    // Dynamic index 62 (0xBE) was evicted by size-0 update.
+    assert_eq!(dec.decode_into(&[0xBE], &mut sc, large_limit), Err(H2Error::InvalidTableIndex));
+
+    // Size-0-only block evicts dynamic entries and decodes zero headers.
+    let mut dec0 = HpackDecoder::new(4096);
+    dec0.decode_into(&seed, &mut sc, large_limit).unwrap();
+    assert_eq!(dec0.dynamic_table().len(), 1);
+    dec0.decode_into(&[0x20], &mut sc, large_limit).unwrap();
+    assert_eq!((dec0.dynamic_table().max_size(), dec0.dynamic_table().len(), sc.len()), (0, 0, 0));
+
+    // 2. Leading size-shrink-then-grow sequence (0 -> 4096) on a short block evicts prior entries and restores capacity.
+    let mut dec_sg = HpackDecoder::new(4096);
+    dec_sg.decode_into(&seed, &mut sc, large_limit).unwrap();
+    assert_eq!(dec_sg.dynamic_table().len(), 1);
+    let mut shrink_grow = Vec::new();
+    encode_int(0, 5, 0x20, &mut shrink_grow);
+    encode_int(4096, 5, 0x20, &mut shrink_grow);
+    shrink_grow.extend_from_slice(&[0x82, 0x84]);
+    dec_sg.decode_into(&shrink_grow, &mut sc, large_limit).unwrap();
+    assert_eq!((dec_sg.dynamic_table().max_size(), dec_sg.dynamic_table().len()), (4096, 0));
+    assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b":method".as_slice(), b"GET".as_slice()), (b":path", b"/")]);
+
+    // 3. Short block with leading size update + indexed + Huffman literal (nghttp2-16384-4096/story_00 case 0).
+    let mut dec_ng = HpackDecoder::new(16_384);
+    let ng_block = hex("3fe11f82864188f439ce75c875fa5784");
+    dec_ng.decode_into(&ng_block, &mut sc, 65_536).unwrap();
+    assert_eq!(dec_ng.dynamic_table().max_size(), 4096);
+    assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"http"), (b":authority", b"yahoo.co.jp"), (b":path", b"/")]);
+
+    // 4. Mid-block dynamic table size updates, over-limit updates, and 3+ leading updates are rejected on short blocks.
+    let mut dec_err = HpackDecoder::new(256);
+    let mut over_limit = Vec::new();
+    encode_int(512, 5, 0x20, &mut over_limit);
+    over_limit.push(0x82);
+    check_table! { |inp: &[u8]| dec_err.decode_into(inp, &mut sc, large_limit);
+        &[0x82, 0x20] => Err(H2Error::InvalidDynamicTableSizeUpdate);
+        &[0x20, 0x82, 0x20] => Err(H2Error::InvalidDynamicTableSizeUpdate);
+        &[0x20, 0x20, 0x20, 0x82] => Err(H2Error::InvalidDynamicTableSizeUpdate);
+        &over_limit => Err(H2Error::InvalidDynamicTableSizeUpdate);
+    }
+}
