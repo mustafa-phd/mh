@@ -658,7 +658,7 @@ impl H2Connection {
         }
         #[inline] fn encode_and_write_headers(&mut self, stream_id: u32, end_stream: bool, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
             let max_f = self.remote_max_frame_size;
-            let fast_fits = if out.prefers_extend() {
+            let fast_fits = if out.is_unbounded() {
                 true
             } else {
                 let (max_encoded, start) = (list_size.saturating_add(24), out.len());

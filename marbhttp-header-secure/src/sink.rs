@@ -35,6 +35,13 @@ pub trait ByteSink {
     #[inline(always)]
     fn reserve(&mut self, _additional: usize) {}
 
+    /// Returns `true` if this sink grows dynamically without a fixed capacity bound
+    /// (for example `Vec<u8>`), allowing callers to skip fixed-capacity pre-flight probes.
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        false
+    }
+
     /// Claims a contiguous writable slice of `len` bytes at the end of the sink, advancing `self.len()`, or returns `None` if unsupported or out of capacity.
     #[inline(always)]
     fn try_claim_slice(&mut self, _len: usize) -> Option<&mut [u8]> {
@@ -173,6 +180,11 @@ impl ByteSink for alloc::vec::Vec<u8> {
     #[inline(always)]
     fn reserve(&mut self, additional: usize) {
         self.reserve(additional);
+    }
+
+    #[inline(always)]
+    fn is_unbounded(&self) -> bool {
+        true
     }
 
     #[inline(always)]

@@ -302,8 +302,25 @@ fn set_cookie_response_header_parsing_and_rejection() {
 
 #[test]
 fn byte_sink_slice_and_vec_no_zero_fill() {
+    struct CustomBoundedSink;
+    impl ByteSink for CustomBoundedSink {
+        fn try_push(&mut self, _byte: u8) -> Result<(), marbhttp_header_secure::SinkOverflow> {
+            Err(marbhttp_header_secure::SinkOverflow)
+        }
+        fn try_extend_from_slice(&mut self, _bytes: &[u8]) -> Result<(), marbhttp_header_secure::SinkOverflow> {
+            Err(marbhttp_header_secure::SinkOverflow)
+        }
+        fn len(&self) -> usize {
+            0
+        }
+        fn truncate(&mut self, _len: usize) {}
+    }
+
+    assert!(!CustomBoundedSink.is_unbounded());
+
     let mut backing = [0u8; 128];
     let mut slice_sink = SliceSink::new(&mut backing);
+    assert!(!slice_sink.is_unbounded());
     assert!(slice_sink.try_claim_slice(8).is_some());
     assert_eq!(slice_sink.len(), 8);
     assert!(slice_sink.try_claim_slice(200).is_none());
@@ -319,6 +336,7 @@ fn byte_sink_slice_and_vec_no_zero_fill() {
     {
         extern crate alloc;
         let mut vec_sink = alloc::vec::Vec::new();
+        assert!(vec_sink.is_unbounded());
         // Vec<u8> must NOT zero-fill via try_claim_slice.
         assert!(vec_sink.try_claim_slice(16).is_none());
         assert!(vec_sink.is_empty());
