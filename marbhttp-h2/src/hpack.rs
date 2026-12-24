@@ -6,7 +6,9 @@ use marbhttp_header_secure::binary_http::{
     copy_short_padded, encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, BinaryRequestHead,
     DynamicArena, FieldBlock, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
 };
-use marbhttp_header_secure::huffman::{huffman_decode_into_slice_checked, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE};
+use marbhttp_header_secure::huffman::{
+    huffman_decode_into_slice_checked, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR,
+};
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
 use marbhttp_header_secure::{host_valid, parse_content_length, Header as SpanHeader, SecureConfig, Span};
 
@@ -41,6 +43,7 @@ pub const STATIC_TABLE: [(&[u8], &[u8]); 61] = static_tbl! {
 compact_items! {
     const STATIC_FAST_CAP: usize = 6; const DYN_META_IS_PRIORITY: u8 = 1 << 7; const SPAN_NONE: Span = Span { off: u32::MAX, len: 0 };
     const HASH_INIT_CAP: usize = 256; const HUFF_SETS: usize = 64; const HUFF_RAW_MAX: usize = 44; const HUFF_DEC_MAX: usize = 80; const HF_HOST: u8 = 1 << 7;
+    const _: () = { let bits = [HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_LOWER_TCHAR, HF_HOST]; let (mut seen, mut i) = (0u8, 0usize); while i < bits.len() { assert!(bits[i].is_power_of_two() && (seen & bits[i]) == 0); seen |= bits[i]; i += 1; } };
     const RK_REG: u8 = 0; const RK_METHOD: u8 = 1; const RK_SCHEME: u8 = 2; const RK_AUTH: u8 = 3; const RK_PATH: u8 = 4; const RK_CL: u8 = 5; const RK_OTHER: u8 = 6;
     const SENSITIVE_STATIC_MASK: u64 = (1u64 << 23) | (1u64 << 32) | (1u64 << 49) | (1u64 << 55);
     const VOLATILE_STATIC_MASK: u64 = (1u64 << 21) | (1u64 << 33) | (1u64 << 34) | (1u64 << 36) | (1u64 << 40) | (1u64 << 41) | (1u64 << 44) | (1u64 << 46) | (1u64 << 53);
@@ -257,23 +260,24 @@ impl HpackDecoder {
             if max_size > self.dynamic.max_size() { self.dynamic.set_max_size(max_size); }
         }
         #[cold] #[inline(never)] fn alloc_huff_cache(slot: &mut Option<Box<HuffCache>>) -> &mut HuffCache { slot.insert(alloc::vec![EMPTY_HUFF_SLOT; HUFF_SETS * 2].into_boxed_slice().try_into().ok().unwrap()) }
-        #[cold] #[inline(never)] fn huff_decode_slow(cache: Option<(&mut HuffCache, usize)>, raw: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<(usize, u8)>, H2Error> {
+        #[cold] #[inline(never)] fn huff_decode_slow(cache: Option<(&mut HuffCache, usize)>, raw: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize, check_host: bool) -> Result<Option<(usize, u8)>, H2Error> {
             let (dlen, mut flags) = match huffman_decode_into_slice_checked(raw, &mut dst[buf_len..FIELD_BLOCK_INLINE_BUF]) { Ok(v) => v, Err(HuffmanError::OutputTooLarge) => return Ok(None), Err(HuffmanError::InvalidCode) => return Err(H2Error::InvalidHuffman) };
-            if host_valid(&dst[buf_len..buf_len + dlen]) { flags |= HF_HOST; }
+            if check_host && host_valid(&dst[buf_len..buf_len + dlen]) { flags |= HF_HOST; }
             if let Some((c, base)) = cache && dlen <= 64 { c.swap(base, base + 1); let s = &mut c[base]; (s.raw_len, s.dec_len, s.flags) = (raw.len() as u8, dlen as u8, flags); s.raw[..raw.len()].copy_from_slice(raw); s.dec[..dlen].copy_from_slice(&dst[buf_len..buf_len + dlen]); }
             Ok(Some((dlen, flags)))
         }
-        #[inline(always)] fn huff_decode_cached(cache: &mut HuffCache, raw: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<(usize, u8)>, H2Error> {
+        #[inline(always)] fn huff_decode_cached(huff_cache: &mut Option<Box<HuffCache>>, raw: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize, check_host: bool) -> Result<Option<(usize, u8)>, H2Error> {
             let rlen = raw.len();
             if rlen <= HUFF_RAW_MAX {
+                let cache = match huff_cache.as_deref_mut() { Some(c) => c, None => Self::alloc_huff_cache(huff_cache) };
                 let base = huff_set(raw) << 1;
-                let s = { let s0 = &cache[base]; if s0.raw_len as usize == rlen && eq_bytes(&s0.raw[..rlen], raw) { s0 } else { let s1 = &cache[base + 1]; if s1.raw_len as usize == rlen && eq_bytes(&s1.raw[..rlen], raw) { s1 } else { return Self::huff_decode_slow(Some((cache, base)), raw, dst, buf_len); } } };
+                let s = { let s0 = &cache[base]; if s0.raw_len as usize == rlen && eq_bytes(&s0.raw[..rlen], raw) { s0 } else { let s1 = &cache[base + 1]; if s1.raw_len as usize == rlen && eq_bytes(&s1.raw[..rlen], raw) { s1 } else { return Self::huff_decode_slow(Some((cache, base)), raw, dst, buf_len, check_host); } } };
                 let dlen = s.dec_len as usize; if buf_len + dlen > FIELD_BLOCK_INLINE_BUF { return Ok(None); }
                 copy_32_padded(dst, buf_len, &s.dec, 0, dlen); return Ok(Some((dlen, s.flags)));
             }
-            Self::huff_decode_slow(None, raw, dst, buf_len)
+            Self::huff_decode_slow(None, raw, dst, buf_len, check_host)
         }
-        #[inline(never)] fn huff_decode_name(cache: &mut HuffCache, raw: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<(usize, u8)>, H2Error> { Self::huff_decode_cached(cache, raw, dst, buf_len) }
+        #[inline(never)] fn huff_decode_name(huff_cache: &mut Option<Box<HuffCache>>, raw: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<(usize, u8)>, H2Error> { Self::huff_decode_cached(huff_cache, raw, dst, buf_len, false) }
         #[inline(always)] fn decode_indexed_nonzero(&self, index: usize, list_size: &mut usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
             let (padded, off, total, nlen, meta) = if index <= STATIC_TABLE.len() {
                 let m = STATIC_META_U32[index]; (&STATIC_PACKED.0[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8)
@@ -355,7 +359,6 @@ impl HpackDecoder {
             let Some(parts) = scratch.block.inline_parts_mut() else { return self.decode_loop_slow(block, (pos, bpos + hpos * HPACK_ENTRY_OVERHEAD, max_list), scratch); };
             let (ibuf, ibuf_len, ihdrs, ihdr_len, iprov) = (parts.buf, parts.buf_len, parts.headers, parts.hdr_len, parts.prov_packed);
             let Self { dynamic, huff_cache, has_dyn_priority, .. } = self;
-            let cache = match huff_cache.as_deref_mut() { Some(c) => c, None => Self::alloc_huff_cache(huff_cache) };
             let (mut ni_mask, mut prio_val) = (0u16, SPAN_NONE);
             while pos < block.len() && hpos < 16 {
                 let b = block[pos];
@@ -385,7 +388,7 @@ impl HpackDecoder {
                 } else if index == 0 {
                     let (il, rl, is_huff) = split_hpack_str(&block[pos + n_idx..])?;
                     let (dlen, nf) = if !is_huff { if rl > FIELD_BLOCK_INLINE_BUF - bpos { break; } ibuf[bpos..bpos + rl].copy_from_slice(&block[pos + n_idx + il..pos + n_idx + il + rl]); (rl, 0u8) }
-                        else if rl == 0 { (0, 0) } else { let Some(res) = Self::huff_decode_name(cache, &block[pos + n_idx + il..pos + n_idx + il + rl], ibuf, bpos)? else { break }; res };
+                        else if rl == 0 { (0, 0) } else { let Some(res) = Self::huff_decode_name(huff_cache, &block[pos + n_idx + il..pos + n_idx + il + rl], ibuf, bpos)? else { break }; res };
                     let (nb, clean_n) = (&ibuf[bpos..bpos + dlen], (nf & HUFF_FLAG_CLEAN_NAME) != 0);
                     let non_forb = clean_n && dlen > 0 && { let f = nb[0].wrapping_sub(b'a'); (f >= 26 || (FORBIDDEN_FIRST & (1u32 << f)) == 0) || (nb != b"te" && !is_forbidden_header_name(nb)) };
                     let rk = if non_forb { if dlen == 4 && nb == b"host" { RK_OTHER } else if dlen == 14 && nb == b"content-length" { RK_CL } else { RK_REG } } else { RK_OTHER };
@@ -397,7 +400,7 @@ impl HpackDecoder {
                 };
                 let vpos = pos + n_idx + n_name; let (il_v, rl_v, v_huff) = split_hpack_str(&block[vpos..])?; let vstart = name_off + nlen;
                 let (vlen, vf) = if !v_huff { if rl_v > FIELD_BLOCK_INLINE_BUF - vstart { break; } ibuf[vstart..vstart + rl_v].copy_from_slice(&block[vpos + il_v..vpos + il_v + rl_v]); (rl_v, 0u8) }
-                    else if rl_v == 0 { (0, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR) } else { let Some(res) = Self::huff_decode_cached(cache, &block[vpos + il_v..vpos + il_v + rl_v], ibuf, vstart)? else { break }; res };
+                    else if rl_v == 0 { (0, HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR) } else { let Some(res) = Self::huff_decode_cached(huff_cache, &block[vpos + il_v..vpos + il_v + rl_v], ibuf, vstart, rk == RK_AUTH)? else { break }; res };
                 let (name_span, val_span) = (Span { off: name_off as u32, len: nlen as u32 }, Span { off: vstart as u32, len: vlen as u32 });
                 ihdrs[hpos] = SpanHeader { name: name_span, value: val_span };
                 let flags = name_prov | ((vf & 1) << 1) | if rk == RK_AUTH { (vf & HF_HOST) >> 4 } else { (vf & 4) << 1 };
