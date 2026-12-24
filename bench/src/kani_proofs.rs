@@ -8,10 +8,12 @@ use marbhttp_body_secure::{SecureBodyConfig, SecureClDecoder, Step};
 use marbhttp_h2::{FrameHeader, FrameType, H2Error, MAX_MAX_FRAME_SIZE};
 use marbhttp_h3::{decode_prefixed_int, decode_varint, decode_varint_minimal, encode_varint, varint_len, H3FrameHeader, H3FrameType, UniStreamType, MAX_VARINT};
 use marbhttp_header::range::{resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange};
+use marbhttp_header::span::Span as HeaderSpan;
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
 use marbhttp_header_secure::{parse_content_length, ByteSink, SinkOverflow, Span};
 
 const H2_STREAM_ID_MASK: u32 = 0x7fff_ffff;
+const HEADER_MAX_TOTAL: usize = 1_048_576;
 
 struct ArraySink<const N: usize> {
     buf: [u8; N],
@@ -238,6 +240,75 @@ fn kani_span_get_slice_bounds() {
         }
         None => {
             assert!(end.is_none_or(|e| e > len));
+        }
+    }
+}
+
+#[kani::proof]
+fn kani_header_span_offset_and_max_total_bounds() {
+    // 1. Scalar MAX_TOTAL = 1_048_576 offset/length invariants:
+    // Any span within a buffer capped at HEADER_MAX_TOTAL fits losslessly in u32
+    // and never overflows u32 or usize arithmetic.
+    let total_len: usize = kani::any();
+    let off: usize = kani::any();
+    let len: usize = kani::any();
+    kani::assume(total_len <= HEADER_MAX_TOTAL);
+    kani::assume(off <= total_len);
+    kani::assume(len <= total_len - off);
+
+    assert!(off <= u32::MAX as usize);
+    assert!(len <= u32::MAX as usize);
+    let end = off.checked_add(len).expect("off + len within MAX_TOTAL cannot overflow");
+    assert!(end <= total_len && end <= HEADER_MAX_TOTAL);
+
+    let capped = HeaderSpan { off: off as u32, len: len as u32 };
+    assert_eq!(capped.off as usize, off);
+    assert_eq!(capped.len as usize, len);
+    assert_eq!(capped.is_empty(), len == 0);
+    let capped_range = capped.as_range();
+    assert_eq!(capped_range.start, off);
+    assert_eq!(capped_range.end, end);
+    assert!(capped_range.start <= capped_range.end && capped_range.end <= HEADER_MAX_TOTAL);
+
+    // 2. Arbitrary u32 scalar Span::as_range never panics or wraps on overflow.
+    let arb = HeaderSpan { off: kani::any(), len: kani::any() };
+    let arb_range = arb.as_range();
+    assert_eq!(arb_range.start, arb.off as usize);
+    assert!(arb_range.start <= arb_range.end);
+    assert_eq!(arb_range.end, (arb.off as usize).saturating_add(arb.len as usize));
+
+    // 3. Bounded buffer Span::as_slice / Span::get non-panicking & exact-slice invariants.
+    let buf: [u8; 32] = kani::any();
+    let cap: usize = kani::any();
+    kani::assume(cap <= buf.len());
+    let input = &buf[..cap];
+
+    let b_off: usize = kani::any();
+    let b_len: usize = kani::any();
+    kani::assume(b_off <= cap && b_len <= cap - b_off);
+    let valid = HeaderSpan { off: b_off as u32, len: b_len as u32 };
+    let slice = valid.as_slice(input);
+    assert_eq!(slice.len(), b_len);
+    assert_eq!(slice.is_empty(), valid.is_empty());
+    let got = valid.get(input).expect("in-bounds span must return Some");
+    assert_eq!(got.len(), slice.len());
+    assert_eq!(got.as_ptr(), slice.as_ptr());
+    if b_len > 0 {
+        assert_eq!(slice[0], input[b_off]);
+        assert_eq!(slice[b_len - 1], input[b_off + b_len - 1]);
+    }
+
+    let arb_end = (arb.off as usize).checked_add(arb.len as usize);
+    match arb.get(input) {
+        Some(sub) => {
+            assert!(arb_end.is_some_and(|e| e <= cap));
+            let direct = arb.as_slice(input);
+            assert_eq!(sub.len(), arb.len as usize);
+            assert_eq!(direct.len(), sub.len());
+            assert_eq!(direct.as_ptr(), sub.as_ptr());
+        }
+        None => {
+            assert!(arb_end.is_none_or(|e| e > cap));
         }
     }
 }
