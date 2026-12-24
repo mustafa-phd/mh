@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -279,30 +279,86 @@ items! {
         println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c={h2_checks}/{h2_checks}, grammar_seeds={seed_count}, qlog_bytes={qlog_bytes})");
         Ok(())
     }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ProtoCmd {
+        Help,
+        SelfTest,
+        Stdin(String),
+        TcpServer(String),
+        H2TcpServer(String),
+        EmitQlog(PathBuf),
+        DumpGrammarSeeds(PathBuf),
+    }
+    fn parse_cli_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCmd, String> {
+        let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+        if args.is_empty() { return Ok(ProtoCmd::Help); }
+        let (fl, inl) = args[0].split_once('=').map_or((args[0].as_str(), None), |(f, v)| (f, Some(v)));
+        let no_extra = |consumed: usize| -> Result<(), String> {
+            if let Some(extra) = args.get(consumed) { return Err(format!("unexpected trailing argument '{extra}'")); }
+            Ok(())
+        };
+        let req_val = |flag: &str, desc: &str| -> Result<String, String> {
+            let (v, consumed) = match inl {
+                Some(v) => (v, 1),
+                None => (args.get(1).map(String::as_str).ok_or_else(|| format!("{flag} requires {desc}"))?, 2),
+            };
+            if v.is_empty() { return Err(format!("{flag} value cannot be empty")); }
+            no_extra(consumed)?;
+            Ok(v.to_string())
+        };
+        let opt_addr = |flag: &str, default: &str| -> Result<String, String> {
+            match inl {
+                Some("") => Err(format!("{flag} address cannot be empty")),
+                Some(v) => { no_extra(1)?; Ok(v.to_string()) }
+                None => match args.get(1).map(String::as_str) {
+                    None => Ok(default.to_string()),
+                    Some(v) if v.is_empty() || v.starts_with('-') => Err(format!("unexpected argument '{v}'")),
+                    Some(v) => { no_extra(2)?; Ok(v.to_string()) }
+                },
+            }
+        };
+        match fl {
+            "-h" | "--help" if inl.is_none() => { no_extra(1)?; Ok(ProtoCmd::Help) }
+            "--self-test" if inl.is_none() => { no_extra(1)?; Ok(ProtoCmd::SelfTest) }
+            "--stdin" => {
+                let mode = req_val("--stdin", "a mode (h1|h2|h3|uri|range|chunked)")?;
+                if !matches!(mode.as_str(), "h1" | "h2" | "h3" | "uri" | "range" | "chunked") {
+                    return Err(format!("unknown --stdin mode '{mode}' (expected h1|h2|h3|uri|range|chunked)"));
+                }
+                Ok(ProtoCmd::Stdin(mode))
+            }
+            "--tcp-server" => Ok(ProtoCmd::TcpServer(opt_addr("--tcp-server", "127.0.0.1:18080")?)),
+            "--h2-tcp-server" => Ok(ProtoCmd::H2TcpServer(opt_addr("--h2-tcp-server", "127.0.0.1:18082")?)),
+            "--emit-qlog" => Ok(ProtoCmd::EmitQlog(PathBuf::from(req_val("--emit-qlog", "an output path")?))),
+            "--dump-grammar-seeds" => Ok(ProtoCmd::DumpGrammarSeeds(PathBuf::from(req_val("--dump-grammar-seeds", "an output directory")?))),
+            _ => Err(format!("unknown argument '{}'", args[0])),
+        }
+    }
+    fn run_stdin_bytes(mode: &str, buf: &[u8]) -> ExitCode {
+        match handle_stdin_mode(mode, buf) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err("unknown_mode") => { eprintln!("error: unknown stdin mode '{mode}'"); ExitCode::from(2) }
+            Err(reason) => { eprintln!("proto_harness: stdin {mode} invalid: {reason}"); ExitCode::FAILURE }
+        }
+    }
     fn run_res(res: Result<(), String>) -> ExitCode { match res { Ok(()) => ExitCode::SUCCESS, Err(e) => { eprintln!("proto_harness: {e}"); ExitCode::FAILURE } } }
     fn main() -> ExitCode {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") { usage(); return ExitCode::SUCCESS; }
-        match args[0].as_str() {
-            "--self-test" => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
-            "--stdin" => {
-                let Some(mode) = args.get(1) else { eprintln!("error: --stdin requires a mode (h1|h2|h3|uri|range|chunked)"); return ExitCode::from(2); };
+        let cmd = match parse_cli_args(std::env::args().skip(1)) {
+            Ok(c) => c,
+            Err(e) => { eprintln!("error: {e}"); return ExitCode::from(2); }
+        };
+        match cmd {
+            ProtoCmd::Help => { usage(); ExitCode::SUCCESS }
+            ProtoCmd::SelfTest => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
+            ProtoCmd::Stdin(mode) => {
                 let mut buf = Vec::new();
                 if std::io::stdin().read_to_end(&mut buf).is_err() { return ExitCode::FAILURE; }
-                let _ = handle_stdin_mode(mode, &buf);
-                ExitCode::SUCCESS
+                run_stdin_bytes(&mode, &buf)
             }
-            "--tcp-server" => run_res(run_tcp_server(args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18080"))),
-            "--h2-tcp-server" => run_res(run_h2_tcp_server(args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18082"))),
-            "--emit-qlog" => {
-                let Some(path) = args.get(1) else { eprintln!("error: --emit-qlog requires an output path"); return ExitCode::from(2); };
-                run_res(emit_qlog_trace(Path::new(path)).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {path}")))
-            }
-            "--dump-grammar-seeds" => {
-                let Some(dir) = args.get(1) else { eprintln!("error: --dump-grammar-seeds requires an output directory"); return ExitCode::from(2); };
-                run_res(dump_grammar_seeds(Path::new(dir)).map(|n| println!("proto_harness: wrote {n} grammar seed files to {dir}")))
-            }
-            other => { eprintln!("error: unknown argument '{other}'"); ExitCode::from(2) }
+            ProtoCmd::TcpServer(addr) => run_res(run_tcp_server(&addr)),
+            ProtoCmd::H2TcpServer(addr) => run_res(run_h2_tcp_server(&addr)),
+            ProtoCmd::EmitQlog(path) => run_res(emit_qlog_trace(&path).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {}", path.display()))),
+            ProtoCmd::DumpGrammarSeeds(dir) => run_res(dump_grammar_seeds(&dir).map(|n| println!("proto_harness: wrote {n} grammar seed files to {}", dir.display()))),
         }
     }
 }
@@ -313,5 +369,58 @@ mod tests {
     #[test]
     fn proto_harness_self_test_passes() {
         run_self_test().unwrap();
+    }
+    #[test]
+    fn proto_harness_cli_supports_inline_and_separate_flags() {
+        assert_eq!(parse_cli_args::<[&str; 0], _>([]), Ok(ProtoCmd::Help));
+        assert_eq!(parse_cli_args(["-h"]), Ok(ProtoCmd::Help));
+        assert_eq!(parse_cli_args(["--help"]), Ok(ProtoCmd::Help));
+        assert_eq!(parse_cli_args(["--self-test"]), Ok(ProtoCmd::SelfTest));
+        assert_eq!(parse_cli_args(["--stdin", "h1"]), Ok(ProtoCmd::Stdin("h1".into())));
+        assert_eq!(parse_cli_args(["--stdin=h3"]), Ok(ProtoCmd::Stdin("h3".into())));
+        assert_eq!(parse_cli_args(["--tcp-server"]), Ok(ProtoCmd::TcpServer("127.0.0.1:18080".into())));
+        assert_eq!(parse_cli_args(["--tcp-server", "127.0.0.1:9000"]), Ok(ProtoCmd::TcpServer("127.0.0.1:9000".into())));
+        assert_eq!(parse_cli_args(["--tcp-server=127.0.0.1:9001"]), Ok(ProtoCmd::TcpServer("127.0.0.1:9001".into())));
+        assert_eq!(parse_cli_args(["--h2-tcp-server"]), Ok(ProtoCmd::H2TcpServer("127.0.0.1:18082".into())));
+        assert_eq!(parse_cli_args(["--h2-tcp-server=127.0.0.1:9002"]), Ok(ProtoCmd::H2TcpServer("127.0.0.1:9002".into())));
+        assert_eq!(parse_cli_args(["--emit-qlog=/tmp/a.sqlog"]), Ok(ProtoCmd::EmitQlog(PathBuf::from("/tmp/a.sqlog"))));
+        assert_eq!(parse_cli_args(["--dump-grammar-seeds", "/tmp/seeds"]), Ok(ProtoCmd::DumpGrammarSeeds(PathBuf::from("/tmp/seeds"))));
+        assert_eq!(parse_cli_args(["--dump-grammar-seeds=/tmp/seeds"]), Ok(ProtoCmd::DumpGrammarSeeds(PathBuf::from("/tmp/seeds"))));
+    }
+    #[test]
+    fn proto_harness_cli_rejects_unknown_and_trailing_flags() {
+        let bads: &[&[&str]] = &[
+            &["--unknown"],
+            &["--self-test", "--extra"],
+            &["--self-test=1"],
+            &["--help", "--extra"],
+            &["--stdin"],
+            &["--stdin="],
+            &["--stdin=bogus"],
+            &["--stdin", "h1", "--extra"],
+            &["--stdin=h1", "extra"],
+            &["--emit-qlog"],
+            &["--emit-qlog="],
+            &["--emit-qlog", "a.sqlog", "extra"],
+            &["--dump-grammar-seeds"],
+            &["--dump-grammar-seeds="],
+            &["--dump-grammar-seeds=/tmp/s", "--extra"],
+            &["--tcp-server="],
+            &["--tcp-server", "--extra"],
+            &["--h2-tcp-server="],
+            &["--h2-tcp-server", "--extra"],
+        ];
+        for &bad in bads {
+            assert!(parse_cli_args(bad.iter().copied()).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn proto_harness_stdin_mode_returns_nonzero_on_invalid_input() {
+        assert_eq!(run_stdin_bytes("h1", b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), ExitCode::SUCCESS);
+        assert_eq!(run_stdin_bytes("h1", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), ExitCode::FAILURE);
+        assert_eq!(run_stdin_bytes("uri", b"http://evil.com\\@good.com/"), ExitCode::FAILURE);
+        assert_eq!(run_stdin_bytes("range", b"items=0-1"), ExitCode::FAILURE);
+        assert_eq!(run_stdin_bytes("chunked", b"ZZ\r\n"), ExitCode::FAILURE);
+        assert_eq!(run_stdin_bytes("bogus", b""), ExitCode::from(2));
     }
 }

@@ -8,10 +8,12 @@ use marbhttp_body_secure::{SecureBodyConfig, SecureClDecoder, Step};
 use marbhttp_h2::{FrameHeader, FrameType, H2Error, MAX_MAX_FRAME_SIZE};
 use marbhttp_h3::{decode_prefixed_int, decode_varint, decode_varint_minimal, encode_varint, varint_len, H3FrameHeader, H3FrameType, UniStreamType, MAX_VARINT};
 use marbhttp_header::range::{resolve_byte_ranges, ByteRangeSpec, ResolvedByteRange};
+use marbhttp_header::span::{Header as SpanHeader, RequestN, Span as HeaderSpan};
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
 use marbhttp_header_secure::{parse_content_length, ByteSink, SinkOverflow, Span};
 
 const H2_STREAM_ID_MASK: u32 = 0x7fff_ffff;
+const HEADER_MAX_TOTAL: usize = 1_048_576;
 
 struct ArraySink<const N: usize> {
     buf: [u8; N],
@@ -366,6 +368,80 @@ fn kani_secure_cl_decoder_bounds_and_no_panic() {
                 Step::Incomplete { consumed } => {
                     assert_eq!(consumed, 0);
                 }
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn kani_header_span_max_total_no_overflow() {
+    let off: u32 = kani::any();
+    let len: u32 = kani::any();
+    let span = HeaderSpan { off, len };
+
+    // Arbitrary u32 offsets/lengths must never panic or wrap in as_range().
+    let range = span.as_range();
+    assert_eq!(range.start, off as usize);
+    assert_eq!(range.end, (off as usize).saturating_add(len as usize));
+    assert!(range.start <= range.end);
+    assert_eq!(span.is_empty(), len == 0);
+
+    // Within marbhttp-header's MAX_TOTAL = 1_048_576 cap, end never overflows u32 or usize.
+    if (off as usize) <= HEADER_MAX_TOTAL && (len as usize) <= HEADER_MAX_TOTAL - (off as usize) {
+        let checked_end = (off as usize).checked_add(len as usize);
+        assert_eq!(checked_end, Some(range.end));
+        assert!(range.end <= HEADER_MAX_TOTAL);
+        assert!(range.end <= u32::MAX as usize);
+        let u32_end = off.checked_add(len);
+        assert_eq!(u32_end.map(|e| e as usize), Some(range.end));
+    }
+}
+
+#[kani::proof]
+fn kani_header_span_as_slice_non_panicking() {
+    let buf: [u8; 16] = kani::any();
+    let buf_len: usize = kani::any();
+    kani::assume(buf_len <= buf.len());
+    let off: u32 = kani::any();
+    let len: u32 = kani::any();
+    kani::assume((off as usize) <= buf_len);
+    kani::assume((len as usize) <= buf_len - (off as usize));
+
+    let span = HeaderSpan { off, len };
+    let view = &buf[..buf_len];
+    let sliced = span.as_slice(view);
+    let got = span.get(view).expect("in-bounds span must return Some");
+    assert_eq!(sliced.len(), len as usize);
+    assert_eq!(sliced.is_empty(), span.is_empty());
+    assert_eq!(sliced.as_ptr(), got.as_ptr());
+    assert_eq!(sliced.len(), got.len());
+}
+
+#[kani::proof]
+fn kani_header_request_slice_checked_bounds() {
+    let buf: [u8; 16] = kani::any();
+    let buf_len: usize = kani::any();
+    kani::assume(buf_len <= buf.len());
+    let mut req = RequestN::<2>::default();
+    req.count = kani::any();
+    req.headers[0] = SpanHeader { name: HeaderSpan { off: kani::any(), len: kani::any() }, value: HeaderSpan { off: kani::any(), len: kani::any() } };
+    req.headers[1] = SpanHeader { name: HeaderSpan { off: kani::any(), len: kani::any() }, value: HeaderSpan { off: kani::any(), len: kani::any() } };
+    let idx: usize = kani::any();
+
+    let view = &buf[..buf_len];
+    match req.header_slice_checked(view, idx) {
+        Some((name, val)) => {
+            assert!(idx < req.count && idx < 2);
+            let h = req.headers[idx];
+            let exp_n = h.name.as_slice(view);
+            let exp_v = h.value.as_slice(view);
+            assert_eq!((name.as_ptr(), name.len()), (exp_n.as_ptr(), exp_n.len()));
+            assert_eq!((val.as_ptr(), val.len()), (exp_v.as_ptr(), exp_v.len()));
+        }
+        None => {
+            if req.count <= 2 && idx < req.count {
+                let h = req.headers[idx];
+                assert!(h.name.get(view).is_none() || h.value.get(view).is_none());
             }
         }
     }

@@ -39,7 +39,7 @@ items! {
     #[inline] fn hp_resp(b: &[u8]) -> usize { let mut h = [httparse::EMPTY_HEADER; 64]; let mut r = httparse::Response::new(&mut h); match r.parse(b) { Ok(httparse::Status::Complete(n)) => n + r.headers.len(), _ => 0 } }
     #[inline] fn marb_resp(b: &[u8], out: &mut marbhttp_header::span::Response) -> usize { marbhttp_header::span::parse_response(b, out).map_or(0, |n| n + out.count) }
     #[inline] fn marb_resp_sec(b: &[u8], out: &mut marbhttp_header::span::Response, cfg: &SecureConfig) -> usize { match marbhttp_header::span::parse_response_secure(b, out, cfg) { Ok(marbhttp_header::span::SecureResponseStatus::Complete(o)) => (black_box(o), o.consumed + o.header_count).1, _ => 0 } }
-    #[inline] fn hp_range(b: &[u8]) -> usize { let mut h = [httparse::EMPTY_HEADER; 16]; let mut r = httparse::Request::new(&mut h); matches!(r.parse(b), Ok(httparse::Status::Complete(_))).then(|| r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("Range")).map_or(0, |h| http_range_header::parse_range_header(std::str::from_utf8(h.value).unwrap()).map_or(0, |x| x.len()))).unwrap_or(0) }
+    #[inline] fn hp_range(b: &[u8]) -> usize { let mut h = [httparse::EMPTY_HEADER; 16]; let mut r = httparse::Request::new(&mut h); matches!(r.parse(b), Ok(httparse::Status::Complete(_))).then(|| r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("Range")).map_or(0, |h| http_range_header::parse_range_header(std::str::from_utf8(h.value).unwrap()).map_or(0, |x| { let _ = black_box(&x); x.len() }))).unwrap_or(0) }
     #[inline] fn dec_hp_ct(b: &[u8]) -> (usize, usize) { chunk_loop(b, sz!(httparse), |b, p, t| { let mut tr = [httparse::EMPTY_HEADER; 16]; match httparse::parse_headers(&b[p..], &mut tr) { Ok(httparse::Status::Complete((c, ps))) if p + c == b.len() => (black_box(ps), (t, ps.len())).1, _ => (0, 0) } }) }
     #[inline] fn dec_nx_ct(b: &[u8]) -> (usize, usize) { chunk_loop(b, sz!(ntex_httparse), |b, p, t| match ntex_hdrs::<16>(b, p) { Some((end, cnt)) if end == b.len() => (t, cnt), _ => (0, 0) }) }
     #[inline] fn ntex_hdrs<const N: usize>(b: &[u8], mut pos: usize) -> Option<(usize, usize)> {
@@ -215,7 +215,7 @@ items! {
         let chumsky_range_p = chumsky_range_parser();
         let val_rows = [
             rb("marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))),
-            rb("http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| x.len())),
+            rb("http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| { let _ = black_box(&x); x.len() })),
             rb("nom-range", rvl, rf, || parse_nom_range(black_box(rval.as_bytes()))),
             rb("winnow-range", rvl, rf, || parse_winnow_range(black_box(rval.as_bytes()))),
             rb("pest-range", rvl, rf, || parse_pest_range(black_box(rval.as_bytes()))),
@@ -235,8 +235,8 @@ items! {
             assert!(fast.is_ok() && fast == marbhttp_header_secure::uri::parse_target_bytes(ubytes), "{ulbl}");
             assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_usize_with(&chumsky_uri_p, ubytes)), (ul, ul, ul, ul), "{ulbl}");
             let urows = [
-                rb("marb-uri", ul, g, || usize::from(marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
-                rb("marb-uri-sec", ul, g, || usize::from(marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
+                rb("marb-uri", ul, g, || marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })),
+                rb("marb-uri-sec", ul, g, || marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })),
                 rb("nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))),
                 rb("winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))),
                 rb("pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))),
