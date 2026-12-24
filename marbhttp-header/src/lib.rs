@@ -168,16 +168,15 @@ def_items! {
         /// Unwraps `Status::Complete(t)`, panicking on `Status::Partial`.
         #[inline] pub fn unwrap(self) -> T { match self { Self::Complete(t) => t, Self::Partial => panic!("Tried to unwrap Status::Partial") } }
     }
-    struct SliceSink<'b>(*mut Header<'b>, usize);
-    impl<'b> HeaderSink<'b> for SliceSink<'b> {
-        fn cap(&self) -> usize { self.1 }
+    struct SliceSink<'a, 'b>(&'a mut [MaybeUninit<Header<'b>>]);
+    impl<'b> HeaderSink<'b> for SliceSink<'_, 'b> {
+        fn cap(&self) -> usize { self.0.len() }
         fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) {
-            // SAFETY: `idx < self.1` and `n` was validated against `TOKEN_MAP` (pure ASCII).
-            unsafe { self.0.add(idx).write(Header { name: str::from_utf8_unchecked(n.as_slice(buf)), value: v.as_slice(buf) }) };
+            self.0[idx].write(Header { name: simd::ascii_or_empty(n.as_slice(buf)), value: v.as_slice(buf) });
         }
         fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
-            // SAFETY: `idx < cnt <= self.1` was previously initialized by `push`.
-            let prev = unsafe { &mut (*self.0.add(idx)).value };
+            // SAFETY: `idx < cnt <= self.0.len()` was previously initialized by `push`.
+            let prev = &mut unsafe { self.0[idx].assume_init_mut() }.value;
             if prev.is_empty() { while pos < vend && matches!(buf[pos], b' ' | b'\t') { pos += 1; } *prev = &buf[pos..vend]; }
             else { let off = prev.as_ptr() as usize - buf.as_ptr() as usize; if vend > off { *prev = &buf[off..vend]; } }
         }
@@ -225,37 +224,34 @@ def_items! {
             impl<'h, 'b> $ty<'h, 'b> {
                 /// Creates a new message backed by `headers`.
                 #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
-                #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
-                    $(self.$f = None;)* let ($s, mut sink) = (self, SliceSink(dst.0, dst.1));
+                #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
+                    $(self.$f = None;)* let ($s, mut sink) = (self, SliceSink(dst));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None)))
                 }
-                #[inline(always)] fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
+                #[inline(always)] fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
                     if $fb.len() <= simd::MAX_TOTAL {
                         let mut $fh = <$Head>::default();
-                        // SAFETY: `dst` points to `dst.1` writable `Header<'b>` slots (valid as `MaybeUninit<Header<'b>>`).
-                        let out = unsafe { core::slice::from_raw_parts_mut(dst.0.cast::<MaybeUninit<Header<'b>>>(), dst.1) };
-                        // SAFETY: `$disp` validates ASCII syntax and initializes `$fh.count <= dst.1` headers directly into `out`.
-                        match unsafe { ($disp)($fb, &mut $fh, out) } {
+                        match ($disp)($fb, &mut $fh, out) {
                             Ok(pos) => { let $fs = self; $fast; return Ok(Status::Complete((pos, $fh.count))); }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); }
                             Err(span::Error::Invalid | span::Error::TooManyHeaders) => {}
                         }
                     }
-                    self.parse_core_slow($fb, $fc, dst)
+                    self.parse_core_slow($fb, $fc, out)
                 }
                 #[inline] fn parse_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig) -> Result<usize> {
-                    let (p, l) = (self.headers.as_mut_ptr(), self.headers.len());
-                    match self.parse_core(buf, cfg, (p, l))? {
-                        // SAFETY: `c <= l == o.len()`.
-                        Status::Complete((pos, c)) => { let o = core::mem::take(&mut self.headers); self.headers = unsafe { o.get_unchecked_mut(..c) }; Ok(Status::Complete(pos)) }
-                        Status::Partial => Ok(Status::Partial),
+                    let o = core::mem::take(&mut self.headers);
+                    let res = self.parse_core(buf, cfg, simd::slice_as_uninit_mut(o));
+                    match res {
+                        Ok(Status::Complete((pos, c))) => { self.headers = &mut o[..c]; Ok(Status::Complete(pos)) }
+                        Ok(Status::Partial) => { self.headers = o; Ok(Status::Partial) }
+                        Err(e) => { self.headers = o; Err(e) }
                     }
                 }
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
-                    let (p, l) = (h.as_mut_ptr() as *mut Header<'b>, h.len());
-                    match self.parse_core(buf, cfg, (p, l))? {
-                        // SAFETY: `c <= l` elements starting at `p` were initialized by `parse_core`.
-                        Status::Complete((pos, c)) => { self.headers = unsafe { &mut *core::ptr::slice_from_raw_parts_mut(p, c) }; Ok(Status::Complete(pos)) }
+                    match self.parse_core(buf, cfg, h)? {
+                        // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
+                        Status::Complete((pos, c)) => { self.headers = unsafe { simd::assume_init_slice_mut(h, c) }; Ok(Status::Complete(pos)) }
                         Status::Partial => Ok(Status::Partial),
                     }
                 }
@@ -270,17 +266,14 @@ def_items! {
         "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse_out::<simd::CompatOut>,
         ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), false,
         // SAFETY: `h.method` and `h.path` passed ASCII token/printable validation in `$disp`.
-        |r, b, _c, h| { (r.method, r.path, r.version) = (Some(unsafe { str::from_utf8_unchecked(h.method.as_slice(b)) }), Some(unsafe { str::from_utf8_unchecked(h.path.as_slice(b)) }), Some(h.version)); },
-        // SAFETY: `ms` passed ASCII `TOKEN_MAP` validation and `ps` passed `str::from_utf8` validation in `scalar_req_line`.
-        |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(unsafe { str::from_utf8_unchecked(ms.as_slice(b)) }), Some(unsafe { str::from_utf8_unchecked(ps.as_slice(b)) }), Some(v)); p })
+        |r, b, _c, h| { (r.method, r.path, r.version) = (Some(unsafe { simd::ascii_str_unchecked(h.method.as_slice(b)) }), Some(unsafe { simd::ascii_str_unchecked(h.path.as_slice(b)) }), Some(h.version)); },
+        |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
     );
     def_strict_msg!(
         "Parsed HTTP/1.x response referencing slices of the input buffer.", Response, span::ResponseHead, simd::dispatch_parse_response_out::<simd::CompatOut>,
         ("HTTP/1.x minor version (`0` or `1`).", version: u8, "Three-digit HTTP status code (e.g. `200`).", code: u16, "ASCII reason phrase (empty if non-ASCII).", reason: &'buf str), true,
-        // SAFETY: `sl.is_ascii()` guarantees valid UTF-8.
-        |r, b, c, h| { let mut sl = h.reason.as_slice(b); if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } } (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(if sl.is_ascii() { unsafe { str::from_utf8_unchecked(sl) } } else { "" })); },
-        // SAFETY: `sl.is_ascii()` guarantees valid UTF-8.
-        |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| { let sl = rs.as_slice(b); (r.version, r.code, r.reason) = (Some(v), Some(co), Some(if sl.is_ascii() { unsafe { str::from_utf8_unchecked(sl) } } else { "" })); p })
+        |r, b, c, h| { let mut sl = h.reason.as_slice(b); if c.allow_multiple_spaces_in_response_status_delimiters { while let Some(rest) = sl.strip_prefix(b" ") { sl = rest; } } (r.version, r.code, r.reason) = (Some(h.version), Some(h.code), Some(simd::ascii_or_empty(sl))); },
+        |r, b, c| scalar_resp_line(b, c.allow_multiple_spaces_in_response_status_delimiters, false, false).map(|(v, co, rs, p)| { (r.version, r.code, r.reason) = (Some(v), Some(co), Some(simd::ascii_or_empty(rs.as_slice(b)))); p })
     );
     /// A single parsed HTTP header name and raw value slice.
     #[derive(Copy, Clone, Eq, PartialEq)]
@@ -299,16 +292,13 @@ def_items! {
     /// Empty sentinel header for initializing fixed-size header arrays.
     pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
     #[cold] #[inline(never)] fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
-        let mut sink = SliceSink(dst.as_mut_ptr(), dst.len());
+        let mut sink = SliceSink(simd::slice_as_uninit_mut(dst));
         match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? { Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))), Status::Partial => Ok(Status::Partial) }
     }
     /// Parses an HTTP/1.x header block (or chunked trailer block) into `dst` using SIMD acceleration.
     #[inline] pub fn parse_headers<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
         if src.len() <= simd::MAX_TOTAL {
-            // SAFETY: `dst` is uniquely borrowed and `Header<'b>` is `Copy`, so viewing as `MaybeUninit<Header<'b>>` for overwrites is sound.
-            let out = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<Header<'b>>>(), dst.len()) };
-            // SAFETY: `dispatch_parse_headers_out` validates ASCII header names and writes `count <= dst.len()` headers directly into `out`.
-            match unsafe { simd::dispatch_parse_headers_out::<simd::CompatOut>(src, out) } {
+            match simd::dispatch_parse_headers_out::<simd::CompatOut>(src, simd::slice_as_uninit_mut(dst)) {
                 Ok((pos, count)) => return Ok(Status::Complete((pos, &dst[..count]))),
                 Err(span::Error::Incomplete) => return Ok(Status::Partial),
                 Err(span::Error::Invalid | span::Error::TooManyHeaders) => {}
@@ -466,8 +456,7 @@ pub mod range {
                     }
                     Self::Unsatisfied { complete_len } => { n += write_bytes(b"*/", &mut buf[n..])?; n += write_u64_dec(complete_len, &mut buf[n..])?; }
                 }
-                // SAFETY: only ASCII bytes (`"bytes "`, digits, `-`, `/`, `*`) were written to `buf[..n]`.
-                Some(unsafe { core::str::from_utf8_unchecked(&buf[..n]) })
+                core::str::from_utf8(&buf[..n]).ok()
             }
         }
         impl fmt::Display for ContentRange {
@@ -524,19 +513,17 @@ pub mod range {
             let t2 = (t1.wrapping_mul(0x0064_0001) >> 16) & 0x0000_ffff_0000_ffff;
             t2.wrapping_mul(0x0000_2710_0000_0001) >> 32
         }
-        #[inline(always)] fn parse_u8_leaf(ptr: *const u8, len: usize, i: &mut usize) -> Option<u64> {
-            let p = *i;
+        #[inline(always)] fn parse_u8_leaf(b: &[u8], i: &mut usize) -> Option<u64> {
+            let (p, len) = (*i, b.len());
             if p + 8 <= len {
-                // SAFETY: `p + 8 <= len`.
-                let d = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le().wrapping_sub(0x3030_3030_3030_3030);
+                let d = crate::simd::read_le_u64(b, p).wrapping_sub(0x3030_3030_3030_3030);
                 let n = (((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0).trailing_zeros() >> 3) as usize;
                 if n == 0 { return None; }
                 *i = p + n;
                 return Some(swar_dec8_le(d << ((8 - n) << 3)));
             }
             if p + 4 <= len {
-                // SAFETY: `p + 4 <= len`.
-                let d = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le().wrapping_sub(0x3030_3030);
+                let d = crate::simd::read_le_u32(b, p).wrapping_sub(0x3030_3030);
                 let n = (((d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0).trailing_zeros() >> 3) as usize;
                 if n == 0 { return None; }
                 *i = p + n;
@@ -546,7 +533,7 @@ pub mod range {
         }
         #[inline(always)] fn parse_digits_fast(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
             let p = *i;
-            if let Some(val) = parse_u8_leaf(b.as_ptr(), b.len(), i) {
+            if let Some(val) = parse_u8_leaf(b, i) {
                 let np = *i;
                 if (np - p == 8 || np - p == 4) && np < b.len() && b[np].is_ascii_digit() {
                     let (v, ep) = parse_digits_slow(b, np, val, false)?;
@@ -621,51 +608,33 @@ pub mod range {
             }
         }
         #[cfg(target_arch = "x86_64")] #[inline(always)]
-        unsafe fn parse_u8_exact(ptr: *const u8, at: usize, n: usize) -> u64 {
+        fn parse_u8_exact(b: &[u8], at: usize, n: usize) -> u64 {
             if n <= 4 {
-                // SAFETY: caller guarantees `at >= 6`, `1 <= n <= 4`, and `at + n <= len`, so `at + n - 4 >= 3`.
-                let raw = unsafe { core::ptr::read_unaligned(ptr.add(at + n - 4) as *const u32) }.to_le();
+                let raw = crate::simd::read_le_u32(b, at + n - 4);
                 return swar_dec4_le(raw & (0x0f0f_0f0fu32 << ((4 - n) << 3)));
             }
-            // SAFETY: caller guarantees `at >= 6`, `5 <= n <= 8`, and `at + n <= len`, so `at + n - 8 >= 3`.
-            let raw = unsafe { core::ptr::read_unaligned(ptr.add(at + n - 8) as *const u64) }.to_le();
+            let raw = crate::simd::read_le_u64(b, at + n - 8);
             swar_dec8_le(raw & (0x0f0f_0f0f_0f0f_0f0fu64 << ((8 - n) << 3)))
         }
         /// Parses a `Range` header value into `out`, returning the number of specs written.
         #[inline(always)] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-            let (len, ptr) = (input.len(), input.as_ptr());
-            // SAFETY: `len >= 8` checked before unaligned `u64` prefix load.
-            if len < 8 || ((unsafe { core::ptr::read_unaligned(ptr as *const u64) }.to_le() & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) != u64::from_le_bytes(*b"bytes=\0\0") {
+            let len = input.len();
+            if len < 8 || ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) != u64::from_le_bytes(*b"bytes=\0\0") {
                 return parse_byte_ranges_slow(input, 0, 0, out);
             }
             #[cfg(target_arch = "x86_64")]
             if (22..=38).contains(&len) {
-                use crate::simd::arch::*;
                 let (rem, cap, mut count, mut pos) = (len - 6, out.len(), 0usize, 0usize);
-                let sh = 32 - rem;
-                // SAFETY: SSE2 is baseline on x86_64 and `22 <= len <= 38`, so `[6..22]` and `[len-16..len]` are in bounds.
-                let (nd, dash, comma, sp) = unsafe {
-                    let (v0, v1) = (_mm_loadu_si128(ptr.add(6) as *const __m128i), _mm_loadu_si128(ptr.add(len - 16) as *const __m128i));
-                    let (v80, vm119, vdash, vcomma, vsp) = (_mm_set1_epi8(80), _mm_set1_epi8(-119), _mm_set1_epi8(b'-' as i8), _mm_set1_epi8(b',' as i8), _mm_set1_epi8(b' ' as i8));
-                    macro_rules! m32 { ($a:expr, $b:expr) => { ((_mm_movemask_epi8($a) as u32 as u64) | ((((_mm_movemask_epi8($b) as u32) >> sh) as u64) << 16)) }; }
-                    (
-                        m32!(_mm_cmpgt_epi8(_mm_add_epi8(v0, v80), vm119), _mm_cmpgt_epi8(_mm_add_epi8(v1, v80), vm119)) | (1u64 << rem),
-                        m32!(_mm_cmpeq_epi8(v0, vdash), _mm_cmpeq_epi8(v1, vdash)),
-                        m32!(_mm_cmpeq_epi8(v0, vcomma), _mm_cmpeq_epi8(v1, vcomma)),
-                        m32!(_mm_cmpeq_epi8(v0, vsp), _mm_cmpeq_epi8(v1, vsp)),
-                    )
-                };
+                let (nd, dash, comma, sp) = crate::simd::range_masks_sse2(input);
                 loop {
                     let n1 = (nd >> pos).trailing_zeros() as usize;
                     if n1 == 0 || n1 > 8 || ((dash >> (pos + n1)) & 1) == 0 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
                     let p2 = pos + n1 + 1;
                     let n2 = (nd >> p2).trailing_zeros() as usize;
                     if n2 == 0 || n2 > 8 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
-                    // SAFETY: `6 + pos >= 6`, `1 <= n1, n2 <= 8`, and `6 + p2 + n2 <= len`.
-                    let (start, end) = unsafe { (parse_u8_exact(ptr, 6 + pos, n1), parse_u8_exact(ptr, 6 + p2, n2)) };
+                    let (start, end) = (parse_u8_exact(input, 6 + pos, n1), parse_u8_exact(input, 6 + p2, n2));
                     if start > end || count >= cap { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
-                    // SAFETY: `count < cap == out.len()`.
-                    unsafe { *out.get_unchecked_mut(count) = ByteRangeSpec::FromTo(start, end); }
+                    out[count] = ByteRangeSpec::FromTo(start, end);
                     count += 1;
                     let after = p2 + n2;
                     if after == rem { return Ok(count); }
@@ -676,21 +645,17 @@ pub mod range {
             let (mut i, mut count, cap) = (6usize, 0usize, out.len());
             loop {
                 let save_i = i;
-                let Some(start) = parse_u8_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
-                // SAFETY: `i < len` checked before dereference.
-                if i >= len || unsafe { *ptr.add(i) } != b'-' { return parse_byte_ranges_slow(input, save_i, count, out); }
+                let Some(start) = parse_u8_leaf(input, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
+                if i >= len || input[i] != b'-' { return parse_byte_ranges_slow(input, save_i, count, out); }
                 i += 1;
-                let Some(end) = parse_u8_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
+                let Some(end) = parse_u8_leaf(input, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
                 if start > end || count >= cap { return parse_byte_ranges_slow(input, save_i, count, out); }
-                // SAFETY: `count < cap == out.len()`.
-                unsafe { *out.get_unchecked_mut(count) = ByteRangeSpec::FromTo(start, end); }
+                out[count] = ByteRangeSpec::FromTo(start, end);
                 count += 1;
                 if i == len { return Ok(count); }
-                // SAFETY: `i < len`.
-                if unsafe { *ptr.add(i) } != b',' { return parse_byte_ranges_slow(input, save_i, count - 1, out); }
+                if input[i] != b',' { return parse_byte_ranges_slow(input, save_i, count - 1, out); }
                 i += 1;
-                // SAFETY: `i < len` checked before dereference.
-                if i < len && unsafe { *ptr.add(i) } == b' ' { i += 1; }
+                if i < len && input[i] == b' ' { i += 1; }
             }
         }
         /// Parses an RFC 9110 §14.4 `Content-Range` header value (`bytes start-end/len|*` or `bytes */len`).
@@ -801,7 +766,7 @@ pub mod range {
 /// ```
 pub mod cond {
     use core::fmt;
-    use marbhttp_header_secure::{trim_ows, TOKEN_MAP};
+    use marbhttp_header_secure::trim_ows;
 
     def_items! {
         def_err_enum!(
@@ -883,8 +848,7 @@ pub mod cond {
                     MONTHS_4[mi], MONTHS_4[mi + 1], MONTHS_4[mi + 2], MONTHS_4[mi + 3], y0, y1, y2, y3, b' ',
                     h0, h1, b':', m0, m1, b':', s0, s1, b' ', b'G', b'M', b'T',
                 ]);
-                // SAFETY: all 29 bytes written to `buf[..29]` are ASCII.
-                Some(unsafe { core::str::from_utf8_unchecked(&buf[..29]) })
+                core::str::from_utf8(&buf[..29]).ok()
             }
         }
         impl fmt::Display for HttpDate { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
@@ -929,33 +893,10 @@ pub mod cond {
         #[inline(always)] fn parse_etag_at(b: &[u8]) -> Result<(EntityTag<'_>, usize), CondError> {
             let (weak, start) = if b.len() >= 3 && b[0] == b'W' && b[1] == b'/' { (true, 2usize) } else { (false, 0usize) };
             ensure!(b.get(start) == Some(&b'"'), CondError::InvalidETag);
-            let (tag_start, len, ptr, mut i) = (start + 1, b.len(), b.as_ptr(), start + 1);
-            #[cfg(target_arch = "x86_64")]
-            if i + 16 <= len {
-                use core::arch::x86_64::*;
-                // SAFETY: SSE2 is baseline on x86_64 and loop condition guarantees `i + 16 <= len`.
-                let (v20, v22, v7f) = unsafe { (_mm_set1_epi8(0x20), _mm_set1_epi8(b'"' as i8), _mm_set1_epi8(0x7f)) };
-                while i + 16 <= len {
-                    // SAFETY: SSE2 is baseline on x86_64 and `i + 16 <= len`.
-                    let m = unsafe { let d = _mm_loadu_si128(ptr.add(i) as *const __m128i); _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8(d, v20), d), _mm_cmpeq_epi8(d, v22)), _mm_cmpeq_epi8(d, v7f))) as u32 };
-                    if m != 0 { let pos = i + m.trailing_zeros() as usize; return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) }; }
-                    i += 16;
-                }
-            }
-            while i + 8 <= len {
-                // SAFETY: `i + 8 <= len`.
-                let w = unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u64) }.to_le();
-                let bad = (w.wrapping_sub(0x2121_2121_2121_2121) & !w & 0x8080_8080_8080_8080) | marbhttp_header_secure::_swar::word_has_mask(w, b'"') | marbhttp_header_secure::_swar::word_has_mask(w, 0x7f);
-                if bad != 0 { let pos = i + ((bad.trailing_zeros() as usize) >> 3); return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) }; }
-                i += 8;
-            }
-            while i < len {
-                // SAFETY: `i < len`.
-                let c = unsafe { *ptr.add(i) };
-                if c == b'"' { return Ok((EntityTag { weak, tag: &b[tag_start..i] }, i + 1)); }
-                ensure!(c >= 0x21 && c != 0x7f, CondError::InvalidETag); i += 1;
-            }
-            Err(CondError::InvalidETag)
+            let tag_start = start + 1;
+            let pos = crate::simd::find_etag_stop(b, tag_start).ok_or(CondError::InvalidETag)?;
+            ensure!(b[pos] == b'"', CondError::InvalidETag);
+            Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1))
         }
         /// Parses a single RFC 9110 §8.8.3 `ETag` header value.
         #[inline] pub fn parse_etag(input: &[u8]) -> Result<EntityTag<'_>, CondError> { let b = trim_ows(input); let (et, end) = parse_etag_at(b)?; ensure!(end == b.len(), CondError::InvalidETag); Ok(et) }
@@ -1053,21 +994,6 @@ pub mod cond {
             }
             parse_delta_seconds_long(b)
         }
-        #[inline(always)] fn scan_cc_token(input: &[u8], mut i: usize) -> usize {
-            let (len, ptr) = (input.len(), input.as_ptr());
-            while i + 4 <= len {
-                // SAFETY: `i + 4 <= len`.
-                let ok = unsafe { TOKEN_MAP[*ptr.add(i) as usize] & TOKEN_MAP[*ptr.add(i + 1) as usize] & TOKEN_MAP[*ptr.add(i + 2) as usize] & TOKEN_MAP[*ptr.add(i + 3) as usize] };
-                if !ok { break; }
-                i += 4;
-            }
-            while i < len {
-                // SAFETY: `i < len`.
-                if !TOKEN_MAP[unsafe { *ptr.add(i) } as usize] { break; }
-                i += 1;
-            }
-            i
-        }
         #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], mut i: usize) -> Result<(&[u8], usize), CondError> {
             let (len, vs) = (input.len(), i);
             while i < len {
@@ -1079,39 +1005,32 @@ pub mod cond {
             }
             Err(CondError::InvalidCacheControl)
         }
-        // SAFETY: caller ensures `off + size_of::<T>() <= b.len()`.
-        #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u64) }.to_le() | 0x2020_2020_2020_2020 }
-        // SAFETY: caller ensures `off + 4 <= b.len()`.
-        #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 { unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u32) }.to_le() | 0x2020_2020 }
+        #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { crate::simd::read_le_u64(b, off) | 0x2020_2020_2020_2020 }
+        #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 { crate::simd::read_le_u32(b, off) | 0x2020_2020 }
         /// Parses an RFC 9111 §5.2 `Cache-Control` header value in O(N) time and O(1) stack space.
         pub fn parse_cache_control(input: &[u8]) -> Result<CacheControl, CondError> {
             const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) }
             const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
-            let (mut cc, mut i, len, ptr) = (CacheControl::default(), 0usize, input.len(), input.as_ptr());
+            let (mut cc, mut i, len) = (CacheControl::default(), 0usize, input.len());
             while i < len {
-                // SAFETY: `i < len`.
-                while i < len && matches!(unsafe { *ptr.add(i) }, b' ' | b'\t' | b',') { i += 1; }
+                while i < len && matches!(input[i], b' ' | b'\t' | b',') { i += 1; }
                 if i >= len { break; }
                 let ns = i;
-                i = scan_cc_token(input, i);
+                i = crate::simd::scan_token_end(input, i);
                 ensure!(i > ns, CondError::InvalidCacheControl);
                 let (name, mut val) = (&input[ns..i], None);
-                // SAFETY: `i < len` checked before dereference.
-                if i < len && unsafe { *ptr.add(i) } == b'=' {
+                if i < len && input[i] == b'=' {
                     i += 1; ensure!(i < len, CondError::InvalidCacheControl);
-                    // SAFETY: `i < len`.
-                    if unsafe { *ptr.add(i) } == b'"' {
+                    if input[i] == b'"' {
                         let (q, ni) = parse_cc_quoted(input, i + 1)?;
                         val = Some(q); i = ni;
                     } else {
-                        let vs = i; i = scan_cc_token(input, i); ensure!(i > vs, CondError::InvalidCacheControl);
+                        let vs = i; i = crate::simd::scan_token_end(input, i); ensure!(i > vs, CondError::InvalidCacheControl);
                         val = Some(&input[vs..i]);
                     }
                 }
-                // SAFETY: `i < len`.
-                while i < len && matches!(unsafe { *ptr.add(i) }, b' ' | b'\t') { i += 1; }
-                // SAFETY: `i < len` checked before dereference.
-                if i < len { ensure!(unsafe { *ptr.add(i) } == b',', CondError::InvalidCacheControl); i += 1; }
+                while i < len && matches!(input[i], b' ' | b'\t') { i += 1; }
+                if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
                 let num_slot: Option<&mut Option<u32>> = match name.len() {
                     6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => { cc.flags |= CC_PUBLIC; None }
                     7 => match (lo_u32(name, 0), lo_u32(name, 3)) {
