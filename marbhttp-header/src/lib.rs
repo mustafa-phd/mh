@@ -250,9 +250,7 @@ def_items! {
                                 $fast;
                                 let c = $fh.count;
                                 let o = core::mem::take(&mut $fs.headers);
-                                debug_assert!(c <= o.len());
-                                // SAFETY: `$disp` initialized `c <= o.len()` headers within `o`, and `o` is consumed here.
-                                $fs.headers = unsafe { core::slice::from_raw_parts_mut(o.as_mut_ptr(), c) };
+                                $fs.headers = &mut o[..c];
                                 return Ok(Status::Complete(pos));
                             }
                             Err(span::Error::Incomplete) => { $(self.$f = None;)* return Ok(Status::Partial); }
@@ -285,11 +283,10 @@ def_items! {
         "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse_out::<simd::CompatOut>,
         ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), false,
         |r, b, _c, h| {
-            let ptr = b.as_ptr();
-            // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`, so both slices are valid UTF-8.
+            // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
             (r.method, r.path, r.version) = (
-                Some(unsafe { simd::ascii_str_unchecked(core::slice::from_raw_parts(ptr.add(h.method.off as usize), h.method.len as usize)) }),
-                Some(unsafe { simd::ascii_str_unchecked(core::slice::from_raw_parts(ptr.add(h.path.off as usize), h.path.len as usize)) }),
+                Some(unsafe { simd::ascii_str_unchecked(h.method.as_slice(b)) }),
+                Some(unsafe { simd::ascii_str_unchecked(h.path.as_slice(b)) }),
                 Some(h.version),
             );
         },
@@ -458,27 +455,26 @@ pub mod range {
         }
         pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
         #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
-            let (mut tmp, mut k) = ([core::mem::MaybeUninit::<u8>::uninit(); 20], 20usize);
+            let (mut tmp, mut k) = ([0u8; 20], 20usize);
             while v >= 100 {
                 let r = ((v % 100) as usize) * 2;
                 v /= 100;
                 k -= 2;
-                tmp[k].write(DEC_PAIRS[r]);
-                tmp[k + 1].write(DEC_PAIRS[r + 1]);
+                tmp[k] = DEC_PAIRS[r];
+                tmp[k + 1] = DEC_PAIRS[r + 1];
             }
             if v >= 10 {
                 let r = (v as usize) * 2;
                 k -= 2;
-                tmp[k].write(DEC_PAIRS[r]);
-                tmp[k + 1].write(DEC_PAIRS[r + 1]);
+                tmp[k] = DEC_PAIRS[r];
+                tmp[k + 1] = DEC_PAIRS[r + 1];
             } else {
                 k -= 1;
-                tmp[k].write(b'0' + v as u8);
+                tmp[k] = b'0' + v as u8;
             }
             let n = 20 - k;
             if dst.len() < n { return None; }
-            // SAFETY: `tmp[k..20]` was fully initialized above, `n <= dst.len()`, and stack-local `tmp` does not overlap `dst`.
-            unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr().add(k).cast::<u8>(), dst.as_mut_ptr(), n); }
+            dst[..n].copy_from_slice(&tmp[k..]);
             Some(n)
         }
         #[inline(always)] fn write_bytes(src: &[u8], dst: &mut [u8]) -> Option<usize> {
@@ -510,8 +506,7 @@ pub mod range {
                     }
                     Self::Unsatisfied { complete_len } => { n += write_bytes(b"*/", &mut buf[n..])?; n += write_u64_dec(complete_len, &mut buf[n..])?; }
                 }
-                // SAFETY: `buf[..n]` contains only ASCII literals ("bytes ", "-", "/", "*") and ASCII decimal digits.
-                Some(unsafe { core::str::from_utf8_unchecked(&buf[..n]) })
+                core::str::from_utf8(&buf[..n]).ok()
             }
         }
         impl fmt::Display for ContentRange {
@@ -682,11 +677,12 @@ pub mod range {
         }
         #[cfg(target_arch = "x86_64")] #[inline(always)]
         fn parse_u8_exact(b: &[u8], at: usize, n: usize) -> u64 {
+            let end = at + n;
             if n <= 4 {
-                let raw = crate::simd::read_le_u32(b, at + n - 4);
+                let raw = u32::from_le_bytes(b[end - 4..end].try_into().unwrap());
                 return swar_dec4_le(raw & (0x0f0f_0f0fu32 << ((4 - n) << 3)));
             }
-            let raw = crate::simd::read_le_u64(b, at + n - 8);
+            let raw = u64::from_le_bytes(b[end - 8..end].try_into().unwrap());
             swar_dec8_le(raw & (0x0f0f_0f0f_0f0f_0f0fu64 << ((8 - n) << 3)))
         }
         /// Parses a `Range` header value into `out`, returning the number of specs written.
@@ -925,8 +921,7 @@ pub mod cond {
                 (out[12], out[13], out[14], out[15], out[16]) = (y0, y1, y2, y3, b' ');
                 (out[17], out[18], out[19], out[20], out[21], out[22], out[23], out[24]) = (h0, h1, b':', m0, m1, b':', s0, s1);
                 out[25..29].copy_from_slice(b" GMT");
-                // SAFETY: `out` contains only ASCII day/month names, decimal digits, spaces, colons, comma, and "GMT".
-                Some(unsafe { core::str::from_utf8_unchecked(out) })
+                core::str::from_utf8(out).ok()
             }
         }
         impl fmt::Display for HttpDate { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
@@ -972,29 +967,19 @@ pub mod cond {
             let len = a.len();
             if len != b.len() { return false; }
             if len <= 32 {
-                let (ap, bp) = (a.as_ptr(), b.as_ptr());
                 if len >= 16 {
-                    // SAFETY: `16 <= len <= 32` and `a.len() == b.len() == len`, so `[0..8]`, `[8..16]`, `[len-16..len-8]`, and `[len-8..len]` are in bounds for unaligned `u64` reads.
-                    return unsafe {
-                        core::ptr::read_unaligned(ap as *const u64) == core::ptr::read_unaligned(bp as *const u64)
-                            && core::ptr::read_unaligned(ap.add(8) as *const u64) == core::ptr::read_unaligned(bp.add(8) as *const u64)
-                            && core::ptr::read_unaligned(ap.add(len - 16) as *const u64) == core::ptr::read_unaligned(bp.add(len - 16) as *const u64)
-                            && core::ptr::read_unaligned(ap.add(len - 8) as *const u64) == core::ptr::read_unaligned(bp.add(len - 8) as *const u64)
-                    };
+                    return crate::simd::read_le_u64(a, 0) == crate::simd::read_le_u64(b, 0)
+                        && crate::simd::read_le_u64(a, 8) == crate::simd::read_le_u64(b, 8)
+                        && crate::simd::read_le_u64(a, len - 16) == crate::simd::read_le_u64(b, len - 16)
+                        && crate::simd::read_le_u64(a, len - 8) == crate::simd::read_le_u64(b, len - 8);
                 }
                 if len >= 8 {
-                    // SAFETY: `8 <= len < 16` and `a.len() == b.len() == len`, so `[0..8]` and `[len-8..len]` are in bounds for unaligned `u64` reads.
-                    return unsafe {
-                        core::ptr::read_unaligned(ap as *const u64) == core::ptr::read_unaligned(bp as *const u64)
-                            && core::ptr::read_unaligned(ap.add(len - 8) as *const u64) == core::ptr::read_unaligned(bp.add(len - 8) as *const u64)
-                    };
+                    return crate::simd::read_le_u64(a, 0) == crate::simd::read_le_u64(b, 0)
+                        && crate::simd::read_le_u64(a, len - 8) == crate::simd::read_le_u64(b, len - 8);
                 }
                 if len >= 4 {
-                    // SAFETY: `4 <= len < 8` and `a.len() == b.len() == len`, so `[0..4]` and `[len-4..len]` are in bounds for unaligned `u32` reads.
-                    return unsafe {
-                        core::ptr::read_unaligned(ap as *const u32) == core::ptr::read_unaligned(bp as *const u32)
-                            && core::ptr::read_unaligned(ap.add(len - 4) as *const u32) == core::ptr::read_unaligned(bp.add(len - 4) as *const u32)
-                    };
+                    return crate::simd::read_le_u32(a, 0) == crate::simd::read_le_u32(b, 0)
+                        && crate::simd::read_le_u32(a, len - 4) == crate::simd::read_le_u32(b, len - 4);
                 }
                 return match len { 0 => true, 1 => a[0] == b[0], 2 => a[0] == b[0] && a[1] == b[1], _ => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] };
             }
