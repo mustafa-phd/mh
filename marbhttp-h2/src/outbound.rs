@@ -21,12 +21,12 @@ compact_items! {
         for &b in n { ensure!(TE_TOKEN_CHARS[b as usize] && !b.is_ascii_uppercase(), H2Error::InvalidHeaderName); has_us |= b == b'_'; }
         ensure!(!has_us || !(strict_no_underscores || matches_obfuscated_header(n, OBF_FRAMING)), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName)); Ok(())
     }
-    #[inline(always)] fn validate_name(n: &[u8], strict_no_underscores: bool) -> Result<(), H2Error> { ensure!(!n.is_empty(), H2Error::InvalidHeaderName); if is_valid_strict_header_name(n) { Ok(()) } else { validate_name_slow(n, strict_no_underscores) } }
+    #[inline(always)] pub(crate) fn validate_name(n: &[u8], strict_no_underscores: bool) -> Result<(), H2Error> { ensure!(!n.is_empty(), H2Error::InvalidHeaderName); if is_valid_strict_header_name(n) { Ok(()) } else { validate_name_slow(n, strict_no_underscores) } }
     #[cold] #[inline(never)] fn validate_value_slow(v: &[u8]) -> Result<(), H2Error> {
         if let (Some(&f), Some(&l)) = (v.first(), v.last()) { ensure!(!matches!(f, b' ' | b'\t') && !matches!(l, b' ' | b'\t'), H2Error::InvalidHeaderValue); }
         ensure!(value_control_free(v), H2Error::InvalidHeaderValue); Ok(())
     }
-    #[inline(always)] fn validate_value(v: &[u8]) -> Result<(), H2Error> { if is_valid_strict_header_value(v) { Ok(()) } else { validate_value_slow(v) } }
+    #[inline(always)] pub(crate) fn validate_value(v: &[u8]) -> Result<(), H2Error> { if is_valid_strict_header_value(v) { Ok(()) } else { validate_value_slow(v) } }
     #[inline(always)] fn is_forbidden_regular(n: &[u8], v: &[u8]) -> bool { (n == b"te" && v != b"trailers") || is_forbidden_header_name(n) }
     #[inline] fn scheme_valid(s: &[u8]) -> bool { s == b"https" || s == b"http" || (s.first().is_some_and(u8::is_ascii_alphabetic) && s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))) }
     #[inline] fn has_non_empty_port(h: &[u8]) -> bool {
@@ -107,19 +107,5 @@ compact_items! {
             while !rem.is_empty() { let (chunk, next) = rem.split_at(rem.len().min(max_f)); encode_frame(&Frame::Continuation { stream_id, end_headers: next.is_empty(), header_block: chunk }, out)?; rem = next; }
             Ok(())
         })
-    }
-    #[inline(always)] fn is_sensitive_header_name(n: &[u8]) -> bool { match n.len() { 6 => n == b"cookie", 10 => n == b"set-cookie", 13 => n == b"authorization", 19 => n == b"proxy-authorization", _ => false } }
-    #[inline(always)] fn effective_mode(n: &[u8], m: IndexingMode) -> IndexingMode { if m == IndexingMode::WithoutIndexing && is_sensitive_header_name(n) { IndexingMode::NeverIndexed } else { m } }
-    #[inline] pub(crate) fn encode_headers_modes(hpack: &mut HpackEncoder, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) {
-        if headers.iter().any(|&(n, _, m)| m == IndexingMode::WithoutIndexing && is_sensitive_header_name(n)) { for &(n, v, m) in headers { hpack.encode_header_with_mode(n, v, effective_mode(n, m), out); } }
-        else { hpack.encode_headers_with_modes(headers, out); }
-    }
-    #[cold] #[inline(never)] pub(crate) fn encode_headers_modes_stateless(hpack: &HpackEncoder, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) {
-        if !headers.iter().any(|&(n, _, m)| m == IndexingMode::WithoutIndexing && is_sensitive_header_name(n)) { hpack.encode_headers_with_modes_stateless(headers, out); return; }
-        if headers.len() <= 32 {
-            let mut stack = [(b"".as_slice(), b"".as_slice(), IndexingMode::Indexed); 32];
-            for (dst, &(n, v, m)) in stack.iter_mut().zip(headers.iter()) { *dst = (n, v, effective_mode(n, m)); }
-            hpack.encode_headers_with_modes_stateless(&stack[..headers.len()], out);
-        } else { let upgraded: Vec<_> = headers.iter().map(|&(n, v, m)| (n, v, effective_mode(n, m))).collect(); hpack.encode_headers_with_modes_stateless(&upgraded, out); }
     }
 }
