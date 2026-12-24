@@ -106,9 +106,8 @@ def_items! {
         out[..first].copy_from_slice(&raw[..first]);
         let (mut i, mut w, len) = (first, first, raw.len());
         while i < len {
-            let c = if raw[i] == b'\\' { i += 1; if i >= len { return None; } raw[i] } else { raw[i] };
-            if w >= out.len() { return None; }
-            out[w] = c; w += 1; i += 1;
+            let c = if raw[i] == b'\\' { i += 1; *raw.get(i)? } else { raw[i] };
+            *out.get_mut(w)? = c; w += 1; i += 1;
         }
         Some(&out[..w])
     }
@@ -121,7 +120,7 @@ def_items! {
         /// Returns a zero-copy iterator over all `(name, value)` parameters in this media-type (surrounding `"` stripped; raw `quoted-pair` escapes preserved).
         #[inline(always)] pub const fn params(&self) -> MediaParamsIter<'a> { MediaParamsIter { rest: self.params } }
         /// Looks up the first parameter matching `name` (ASCII case-insensitive), returning the raw slice with surrounding `"` stripped (use [`Self::param_unescaped`] to unescape RFC 9110 `\"` / `\\` pairs).
-        #[inline] pub fn param(&self, name: &[u8]) -> Option<&'a [u8]> { self.params().find(|&(k, _)| k.len() == name.len() && crate::simd::name_eq_ci_unchecked(k, name)).map(|(_, v)| v) }
+        #[inline] pub fn param(&self, name: &[u8]) -> Option<&'a [u8]> { self.params().find(|&(k, _)| crate::simd::eq_ci(k, name)).map(|(_, v)| v) }
         /// Looks up the first parameter matching `name` (ASCII case-insensitive) and unescapes RFC 9110 §5.6.4 `quoted-pair` (`\"`, `\\`) escapes into `out` (zero-copy if no backslash is present).
         #[inline] pub fn param_unescaped<'b>(&self, name: &[u8], out: &'b mut [u8]) -> Option<&'b [u8]> where 'a: 'b { unescape_quoted_param(self.param(name)?, out) }
         /// Returns the raw `charset` parameter value, if present.
@@ -129,7 +128,7 @@ def_items! {
         /// Returns the raw `boundary` parameter value, if present.
         #[inline] pub fn boundary(&self) -> Option<&'a [u8]> { self.params().find(|&(k, _)| k.len() == 8 && eq_ascii_8(k, 0, b"boundary")).map(|(_, v)| v) }
         /// Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive).
-        #[inline] pub fn is_type(&self, ty: &[u8], subtype: &[u8]) -> bool { self.ty.len() == ty.len() && self.subtype.len() == subtype.len() && crate::simd::name_eq_ci_unchecked(self.ty, ty) && crate::simd::name_eq_ci_unchecked(self.subtype, subtype) }
+        #[inline] pub fn is_type(&self, ty: &[u8], subtype: &[u8]) -> bool { crate::simd::eq_ci(self.ty, ty) && crate::simd::eq_ci(self.subtype, subtype) }
     }
     #[inline(always)] fn scan_one_param(b: &[u8], mut i: usize) -> Result<usize, MediaError> {
         let (len, ns) = (b.len(), i); i = crate::simd::scan_token_end(b, i);
@@ -144,19 +143,11 @@ def_items! {
         #[inline] fn next(&mut self) -> Option<Self::Item> {
             let (b, len) = (self.rest, self.rest.len());
             let i = skip_ows_sep(b, 0, b';');
-            if i >= len { self.rest = b""; return None; }
-            let Some(eq) = crate::simd::find_byte_fast(b, i, b'=') else { self.rest = b""; return None; };
-            let vi = eq + 1;
-            if vi >= len { self.rest = b""; return None; }
-            let name = &b[i..eq];
-            let (val, ni) = if b[vi] == b'"' {
-                let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; };
-                (&b[vi + 1..end], end + 1)
-            } else {
-                let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(len);
-                (trim_ows(&b[vi..ve]), ve)
-            };
-            self.rest = &b[ni..]; Some((name, val))
+            let Some(eq) = (i < len).then(|| crate::simd::find_byte_fast(b, i, b'=')).flatten() else { self.rest = b""; return None; };
+            let vi = eq + 1; if vi >= len { self.rest = b""; return None; }
+            let (val, ni) = if b[vi] == b'"' { let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; }; (&b[vi + 1..end], end + 1) }
+            else { let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(len); (trim_ows(&b[vi..ve]), ve) };
+            self.rest = &b[ni..]; Some((&b[i..eq], val))
         }
     }
     impl core::iter::FusedIterator for MediaParamsIter<'_> {}
@@ -170,12 +161,7 @@ def_items! {
         if i == len { return Ok(MediaType { ty, subtype, params: b"" }); }
         ensure!(b[i] == b';', MediaError::InvalidMediaType);
         let params_start = i;
-        while i < len {
-            i = skip_ows(b, i); if i >= len { break; }
-            ensure!(b[i] == b';', MediaError::InvalidParameter);
-            i = skip_ows(b, i + 1); if i >= len || b[i] == b';' { continue; }
-            i = scan_one_param(b, i)?;
-        }
+        while i < len { i = skip_ows(b, i); if i >= len { break; } ensure!(b[i] == b';', MediaError::InvalidParameter); i = skip_ows(b, i + 1); if i < len && b[i] != b';' { i = scan_one_param(b, i)?; } }
         Ok(MediaType { ty, subtype, params: &b[params_start..] })
     }
 }

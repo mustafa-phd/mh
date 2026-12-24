@@ -87,14 +87,14 @@ def_items! {
     impl<const N: usize> ResponseN<N> { #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."] #[inline] pub const fn status_code(&self) -> Option<crate::StatusCode> { crate::StatusCode::from_u16(self.code) } }
     #[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Proxy-Connection`)."]
     #[inline] pub fn is_hop_by_hop_header(name: &[u8]) -> bool {
-        let eq = |lit: &[u8]| name.len() == lit.len() && crate::simd::name_eq_ci_unchecked(name, lit);
+        let eq = |lit: &[u8]| crate::simd::eq_ci(name, lit);
         match name.len() { 2 => eq(b"te"), 7 => eq(b"trailer") || eq(b"upgrade"), 10 => eq(b"connection") || eq(b"keep-alive"), 16 => eq(b"proxy-connection"), 17 => eq(b"transfer-encoding"), 18 => eq(b"proxy-authenticate"), 19 => eq(b"proxy-authorization"), _ => false }
     }
     #[doc = "Returns `true` if `name` is nominated as a comma-separated token in a `Connection` header value (ASCII case-insensitive)."]
-    #[inline] pub fn is_connection_option(connection_header: &[u8], name: &[u8]) -> bool { !name.is_empty() && connection_header.split(|&b| b == b',').any(|p| { let t = marbhttp_header_secure::trim_ows(p); t.len() == name.len() && crate::simd::name_eq_ci_unchecked(t, name) }) }
+    #[inline] pub fn is_connection_option(connection_header: &[u8], name: &[u8]) -> bool { !name.is_empty() && connection_header.split(|&b| b == b',').any(|p| crate::simd::eq_ci(marbhttp_header_secure::trim_ows(p), name)) }
     #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping (ASCII case-insensitive)."]
     #[inline] pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
-        let eq = |lit: &[u8]| name.len() == lit.len() && crate::simd::name_eq_ci_unchecked(name, lit);
+        let eq = |lit: &[u8]| crate::simd::eq_ci(name, lit);
         match name.len() { 9 => eq(b"forwarded"), 15 => eq(b"x-forwarded-for"), 16 => eq(b"x-forwarded-host"), 17 => eq(b"x-forwarded-proto"), _ => false }
     }
     #[doc = "Double-ended iterator over `(name, value)` byte slices of parsed headers."] #[derive(Clone, Debug)] pub struct HeadersIter<'a> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8] }
@@ -400,25 +400,16 @@ def_items! {
                 let (ms, ps, lead_crlf, known) = match c.phase {
                     5 => { let (m, lc) = skip_leading_empty_lines_resume(b, c)?; if !lc { c.flags |= CUR_NON_CRLF; } let (ms, ps, km) = request_line_method_from(b, m, m, c)?; (ms, ps, lc, km) }
                     6 => { let (tot, ms, sc, lc) = (b.len(), c.offset as usize, c.scan as usize, (c.flags & CUR_NON_CRLF) == 0); ensure!(c.count == 0 && c.aux == 0 && ms < tot && sc > ms && sc <= tot && (ms == 0 || b[ms - 1] == b'\n') && crate::TOKEN_MAP[b[ms] as usize] && crate::TOKEN_MAP[b[sc - 1] as usize], Error::Invalid); let (mspan, ps, km) = request_line_method_from(b, ms, sc, c)?; (mspan, ps, lc, km) }
-                    _ => {
-                        ensure!(c.is_fresh(), Error::Invalid);
-                        reset_request_head(o);
-                        let (m, lc) = if b.first().is_some_and(|&ch| ch != b'\r' && ch != b'\n') { (0, true) } else { let (p, lc, _) = skip_crlf_loop_meta(b, 0, Some(c))?; (p, lc) };
-                        if !lc { c.flags |= CUR_NON_CRLF; }
-                        let (ms, ps, km) = request_line_method_from(b, m, m, c)?;
-                        (ms, ps, lc, km)
-                    }
+                    _ => { ensure!(c.is_fresh(), Error::Invalid); reset_request_head(o); let (m, lc) = if b.first().is_some_and(|&ch| ch != b'\r' && ch != b'\n') { (0, true) } else { let (p, lc, _) = skip_crlf_loop_meta(b, 0, Some(c))?; (p, lc) }; if !lc { c.flags |= CUR_NON_CRLF; } let (ms, ps, km) = request_line_method_from(b, m, m, c)?; (ms, ps, lc, km) }
                 };
-                let fl = (u8::from(!lead_crlf) * CUR_NON_CRLF) | (u8::from(known) * CUR_KNOWN_METHOD);
-                *c = ParseCursor { offset: ps as u32, count: 0, scan: ps as u32, aux: ms.off, phase: 3, flags: fl };
+                *c = ParseCursor { offset: ps as u32, count: 0, scan: ps as u32, aux: ms.off, phase: 3, flags: (u8::from(!lead_crlf) * CUR_NON_CRLF) | (u8::from(known) * CUR_KNOWN_METHOD) };
             }
             let (total, pstart, moff, scan) = (b.len(), c.offset as usize, c.aux as usize, c.scan as usize);
             ensure!(c.count == 0 && pstart > moff && pstart <= total && scan >= pstart && scan <= total, Error::Invalid);
             let pos = match crate::simd::path_scan(b, scan) { crate::simd::PathScan::Space(p) if p > pstart => p, crate::simd::PathScan::Eof => { c.scan = total as u32; return Err(Error::Incomplete); } _ => return Err(Error::Invalid) };
             c.scan = pos as u32; let (ver, end, line_crlf) = version_and_crlf_meta(b, pos + 1)?;
-            let fl = c.flags | (u8::from(!line_crlf) * CUR_NON_CRLF);
             (o.method, o.path, o.version) = (Span { off: c.aux, len: c.offset - c.aux - 1 }, Span { off: pstart as u32, len: (pos - pstart) as u32 }, ver);
-            return finish_resume_headers::<FUSED>(b, end, hs, c, 0, &mut o.count, Some(fl));
+            return finish_resume_headers::<FUSED>(b, end, hs, c, 0, &mut o.count, Some(c.flags | (u8::from(!line_crlf) * CUR_NON_CRLF)));
         }
         finish_resume_headers::<FUSED>(b, c.offset as usize, hs, c, c.count as usize, &mut o.count, None)
     }
@@ -426,24 +417,15 @@ def_items! {
         ensure!(c.count as usize <= hs.len() && c.phase != 3 && c.phase <= 5 && c.flags <= 7, Error::Invalid);
         if matches!(c.phase, 4 | 5) || c.offset == 0 {
             let (v, co, r, pos, fl) = if c.phase == 4 {
-                let lc = (c.flags & CUR_NON_CRLF) == 0;
-                let (v, co, r, pos, rc) = response_line_reason_resume(b, c)?;
+                let (lc, (v, co, r, pos, rc)) = ((c.flags & CUR_NON_CRLF) == 0, response_line_reason_resume(b, c)?);
                 (v, co, r, pos, u8::from(!(lc & rc)) * CUR_NON_CRLF)
             } else {
-                let (st, lc) = if c.phase == 5 { skip_leading_empty_lines_resume(b, c)? } else {
-                    ensure!(c.is_fresh(), Error::Invalid);
-                    reset_response_head(o);
-                    if b.first().is_some_and(|&ch| ch != b'\r' && ch != b'\n') { (0, true) } else { let (p, lc, _) = skip_crlf_loop_meta(b, 0, Some(c))?; (p, lc) }
-                };
+                let (st, lc) = if c.phase == 5 { skip_leading_empty_lines_resume(b, c)? } else { ensure!(c.is_fresh(), Error::Invalid); reset_response_head(o); if b.first().is_some_and(|&ch| ch != b'\r' && ch != b'\n') { (0, true) } else { let (p, lc, _) = skip_crlf_loop_meta(b, 0, Some(c))?; (p, lc) } };
                 let lfl = u8::from(!lc) * CUR_NON_CRLF;
                 if st > 0 { *c = ParseCursor { offset: 0, count: 0, scan: st as u32, aux: 0, phase: 5, flags: lfl }; }
                 match response_line_prefix_after_empty_lines(b, st)? {
                     ResponseLinePrefix::Done(v, co, r, p, cr) => (v, co, r, p, lfl | (u8::from(!cr) * CUR_NON_CRLF)),
-                    ResponseLinePrefix::Reason(v, co, rs) => {
-                        *c = ParseCursor { offset: rs as u32, count: 0, scan: rs as u32, aux: (((v as usize) << 16) | co as usize) as u32, phase: 4, flags: lfl };
-                        let (v, co, r, p, rc) = response_line_reason_resume(b, c)?;
-                        (v, co, r, p, lfl | (u8::from(!rc) * CUR_NON_CRLF))
-                    }
+                    ResponseLinePrefix::Reason(v, co, rs) => { *c = ParseCursor { offset: rs as u32, count: 0, scan: rs as u32, aux: (((v as usize) << 16) | co as usize) as u32, phase: 4, flags: lfl }; let (v, co, r, p, rc) = response_line_reason_resume(b, c)?; (v, co, r, p, lfl | (u8::from(!rc) * CUR_NON_CRLF)) }
                 }
             };
             (o.version, o.code, o.reason) = (v, co, r);
@@ -573,12 +555,13 @@ def_items! {
             b'\r' if b13 == b'\n' => done(12, 14, true), b'\n' => done(12, 13, false), _ => Err(Error::Invalid),
         }
     }
+    #[inline(always)] fn is_200_ok_17(buf: &[u8], pos: usize) -> bool {
+        buf.len().saturating_sub(pos) >= 17 && crate::simd::read_le_u64(buf, pos) == u64::from_le_bytes(*b"HTTP/1.1") && crate::simd::read_le_u64(buf, pos + 8) == u64::from_le_bytes(*b" 200 OK\r") && buf[pos + 16] == b'\n'
+    }
     #[inline(always)] fn try_resp_prefix_17(buf: &[u8], pos: usize) -> Option<Result<ResponseLinePrefix, Error>> {
+        if is_200_ok_17(buf, pos) { return Some(Ok(ResponseLinePrefix::Done(1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, true))); }
         if buf.len().saturating_sub(pos) < 17 { return None; }
         let (lo, hi) = (crate::simd::read_le_u64(buf, pos), crate::simd::read_le_u64(buf, pos + 8));
-        if lo == u64::from_le_bytes(*b"HTTP/1.1") && hi == u64::from_le_bytes(*b" 200 OK\r") && buf[pos + 16] == b'\n' {
-            return Some(Ok(ResponseLinePrefix::Done(1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, true)));
-        }
         (!matches!(lo as u8, b'\r' | b'\n')).then(|| parse_status_prefix_w16(pos, lo, hi))
     }
     #[cold] #[inline(never)] fn response_line_prefix_slow(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> { let (st, lc, ln) = skip_leading_empty_lines_meta(buf, pos)?; Ok((response_line_prefix_after_empty_lines(buf, st)?, lc, ln)) }
@@ -606,13 +589,7 @@ def_items! {
         Ok((v, c, r, nx, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lc & cr, ln)))
     }
     #[inline(always)] pub(crate) fn parse_response_line_meta(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize, HeadMeta), Error> {
-        if buf.len().saturating_sub(pos) >= 17
-            && crate::simd::read_le_u64(buf, pos) == u64::from_le_bytes(*b"HTTP/1.1")
-            && crate::simd::read_le_u64(buf, pos + 8) == u64::from_le_bytes(*b" 200 OK\r")
-            && buf[pos + 16] == b'\n'
-        {
-            return Ok((1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0)));
-        }
+        if is_200_ok_17(buf, pos) { return Ok((1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0))); }
         parse_response_line_meta_slow(buf, pos)
     }
     #[inline(always)] fn prepare_secure_prefix<'a>(b: &'a [u8], cfg: &SecureConfig) -> Result<(&'a [u8], usize), SecureError> {
@@ -637,13 +614,10 @@ def_items! {
     }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn host_valid_fallback(b: &[u8]) -> bool { marbhttp_header_secure::host_valid(b) }
     #[cfg(target_arch = "x86_64")] #[inline(never)] fn finish_secure_req_masked(b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, host_span: Option<Span>, (cl_val, fl, ver_crlf): (u64, u8, u8), g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
-        let (ver, mut f) = (ver_crlf & 0x7f, FramingState::new(g));
-        f.record_crlf((ver_crlf & 0x80) != 0);
+        let (ver, mut f) = (ver_crlf & 0x7f, FramingState::new(g)); f.record_crlf((ver_crlf & 0x80) != 0);
         while sec_mask != 0 { let i = sec_mask.trailing_zeros() as usize; sec_mask &= sec_mask - 1; f.header_no_underscores(pre, init[i].name, init[i].value, ver, true); }
-        let mut m = f.finish(b, None, None, 0, None)?;
-        m.host = host_span;
-        if (fl & 4) != 0 { m.content_length = Some(cl_val); }
-        if (fl & 8) != 0 { m.is_chunked = true; }
+        let mut m = f.finish(b, None, None, 0, None)?; m.host = host_span;
+        if (fl & 4) != 0 { m.content_length = Some(cl_val); } m.is_chunked |= (fl & 8) != 0;
         if (fl & 3) != 0 { m.connection = ConnectionSignals::_from_bits((fl & 3) | u8::from(m.connection.has_keep_alive()) | (u8::from(m.connection.has_close()) << 1) | (u8::from(m.connection.has_upgrade()) << 2)); }
         Ok(m)
     }
@@ -692,22 +666,17 @@ def_items! {
         Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m)))
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)] fn clear_tail_if(h: &mut [Header], from: usize, to: usize) { if to > from { clear_headers_tail(&mut h[from..to]); } }
-    #[cfg(target_arch = "x86_64")] #[inline(never)]
-    fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Option<Span>, code: Option<u16>, g: &SecureConfig) -> Option<SecureMetadata> {
+    #[cfg(target_arch = "x86_64")] #[inline(never)] fn finish_short_secure_headers(buf: &[u8], hdrs: &[Header], host: Option<Span>, code: Option<u16>, g: &SecureConfig) -> Option<SecureMetadata> {
         let (mut cl, mut sf) = (None, 0u8);
         for h in hdrs {
             let (name, val) = (h.name.as_slice(buf), h.value.as_slice(buf));
             if name.len() == 10 && name.eq_ignore_ascii_case(b"connection") {
-                if val.eq_ignore_ascii_case(b"keep-alive") { sf |= 1; }
-                else if val.eq_ignore_ascii_case(b"close") { sf |= 2; }
-                else { return None; }
+                if val.eq_ignore_ascii_case(b"keep-alive") { sf |= 1; } else if val.eq_ignore_ascii_case(b"close") { sf |= 2; } else { return None; }
             } else if name.len() == 14 {
                 if marbhttp_header_secure::_swar::is_content_length_14(name) {
                     if cl.is_some() || !(1..=19).contains(&val.len()) || code.is_some_and(|c| c < 200 || c == 204) { return None; }
-                    let mut v = 0u64;
-                    for &b in val { let d = b.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u64; }
-                    if v > g.max_content_length { return None; }
-                    cl = Some(v);
+                    let mut v = 0u64; for &b in val { let d = b.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u64; }
+                    if v > g.max_content_length { return None; } cl = Some(v);
                 } else if (name[0] | 0x20) == b'h' { return None; }
             }
         }
@@ -747,14 +716,8 @@ def_items! {
                     let host = (hp != 0).then(|| Span { off: hp as u32, len: (hp >> 32) as u32 });
                     if cnt <= $g.max_headers && (ver == 0 || hp != 0) && (hok || host.is_none_or(|hs| host_valid_fallback(hs.as_slice($b)))) {
                         let (m, p) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen });
-                        if !has_sec {
-                            ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev);
-                            return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default()))));
-                        }
-                        if let Some(meta) = finish_short_secure_headers($b, &$o.headers[..cnt], host, None, $g) {
-                            ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev);
-                            return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, meta)));
-                        }
+                        if !has_sec { ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default())))); }
+                        if let Some(meta) = finish_short_secure_headers($b, &$o.headers[..cnt], host, None, $g) { ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, meta))); }
                     }
                     clear_tail_if(&mut $o.headers, prev, cnt);
                 } else { clear_tail_if(&mut $o.headers, prev, r as usize); }
@@ -768,14 +731,8 @@ def_items! {
                     let (pos, cnt, code, ver, roff, rlen, has_sec) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize, ((r >> 16) & 0x3ff) as u16, ((r >> 26) & 1) as u8, ((r >> 27) & 0x7f) as u32, ((r >> 34) & 0x7f) as u32, ((r >> 41) & 1) != 0);
                     if cnt <= $g.max_headers {
                         let reason = Span { off: roff, len: rlen };
-                        if !has_sec {
-                            ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev);
-                            return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default()))));
-                        }
-                        if let Some(meta) = finish_short_secure_headers($b, &$o.headers[..cnt], None, Some(code), $g) {
-                            ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev);
-                            return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, meta)));
-                        }
+                        if !has_sec { ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default())))); }
+                        if let Some(meta) = finish_short_secure_headers($b, &$o.headers[..cnt], None, Some(code), $g) { ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, meta))); }
                     }
                     clear_tail_if(&mut $o.headers, prev, cnt);
                 } else { clear_tail_if(&mut $o.headers, prev, r as usize); }
