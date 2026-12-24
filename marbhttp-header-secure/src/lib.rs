@@ -205,7 +205,15 @@ compact_items! {
     };
     pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
-    const OBSCURED_SECURITY_HEADERS: [&[u8]; 9] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade", b"keep-alive", b"proxy-connection", b"te"];
+    pub(crate) const LEN_MASK_U64: [(u64, u64); 16] = {
+        let (mut t, mut i) = ([(0u64, 0u64); 16], 0usize);
+        while i < 16 {
+            let l = i + 1;
+            t[i] = if l <= 8 { (u64::MAX >> (64 - 8 * l), 0) } else { (u64::MAX, u64::MAX >> (128 - 8 * l)) };
+            i += 1;
+        }
+        t
+    };
 
     #[inline(always)] pub(crate) const fn is_ctl_byte(b: u8) -> bool { (b < 0x20 && b != b'\t') || b == 0x7f }
     #[inline(always)] pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { const B: u64 = 0x0101_0101_0101_0101; !((w | 0x8080_8080_8080_8080).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B) }
@@ -217,7 +225,6 @@ compact_items! {
     #[inline(always)] const fn swar_bad_vchar4(w: u32) -> u32 { (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080 }
     #[inline(always)] fn bad_val_byte(b: u8) -> u8 { 0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f) }
     #[inline(always)] pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = bad_val_byte(c[i]); } r }
-    #[inline(always)] fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e); } r }
     #[inline(always)] pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool { let mut eq = [0u8; 16]; for i in 0..16 { eq[i] = if c[i] == b'_' { 0xff } else { 0 }; } masked_nonzero16(eq, nl) }
 
     #[inline(always)]
@@ -252,7 +259,14 @@ compact_items! {
             _ => Other,
         }
     }
-    #[cold] #[inline(never)] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> { ensure!(n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName); Ok(n.contains(&b'_')) }
+    #[cold] #[inline(never)] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> {
+        let mut has_us = false;
+        for &b in n {
+            ensure!(TE_TOKEN_CHARS[b as usize], SecureError::MalformedHeaderName);
+            has_us |= b == b'_';
+        }
+        Ok(has_us)
+    }
     #[inline(always)]
     pub(crate) fn name_has_no_us_fast(b: &[u8], no: usize, nl: usize) -> bool {
         if nl == 0 || nl > 32 { return false; }
@@ -324,21 +338,57 @@ compact_items! {
     #[doc(hidden)] pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool { n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| (if a == b'_' { b'-' } else { a.to_ascii_lowercase() }) == b.to_ascii_lowercase()) }
     /// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
     #[doc(hidden)] pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool { let mut ti = 0; n.iter().all(|&b| b == b'_' || (ti < t.len() && b.eq_ignore_ascii_case(&t[ti]) && { ti += 1; true })) && ti == t.len() }
-    #[inline(always)] pub(crate) fn is_obscured_security_name(name: &[u8]) -> bool { OBSCURED_SECURITY_HEADERS.iter().any(|&t| (normalized_eq_security(name, t) || stripped_eq_security(name, t)) && !name.eq_ignore_ascii_case(t)) }
+    #[inline(always)]
+    fn is_security_target_lower(s: &[u8]) -> bool {
+        match (s.len(), s.first().copied().unwrap_or(0)) {
+            (2, b't') => s == b"te",
+            (4, b'h') => s == b"host",
+            (7, b'u') => s == b"upgrade",
+            (10, b'c') => s == b"connection",
+            (10, b'k') => s == b"keep-alive",
+            (14, b'c') => s == b"content-length",
+            (14, b'h') => s == b"http2-settings",
+            (16, b'p') => s == b"proxy-connection",
+            (17, b't') => s == b"transfer-encoding",
+            _ => false,
+        }
+    }
+    #[cold] #[inline(never)]
+    pub(crate) fn is_obscured_security_name(name: &[u8]) -> bool {
+        let (mut norm, mut strip, mut nl, mut sl, mut has_us) = ([0u8; 17], [0u8; 17], 0usize, 0usize, false);
+        for &b in name {
+            if b == b'_' {
+                has_us = true;
+                if nl < 17 { norm[nl] = b'-'; }
+                nl += 1;
+            } else {
+                let lo = b.to_ascii_lowercase();
+                if nl < 17 { norm[nl] = lo; }
+                nl += 1;
+                if sl >= 17 { return false; }
+                strip[sl] = lo;
+                sl += 1;
+            }
+        }
+        has_us && ((nl <= 17 && is_security_target_lower(&norm[..nl])) || is_security_target_lower(&strip[..sl]))
+    }
     #[inline(always)] pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores: bool) -> Result<(), SecureError> { ensure!(!(strict_no_underscores || is_obscured_security_name(name)), SecureError::UnderscoreInHeaderName); Ok(()) }
 
     #[inline(always)]
     pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
         let l = value.len();
         if l >= 32 {
-            let main_len = l & !31;
-            let main_bad = value[..main_len].iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e));
-            let mut acc = bad_val_fast(chunk16(value, l - 16));
-            if l - main_len > 16 { acc = or16(acc, bad_val_fast(chunk16(value, main_len))); }
-            main_bad == 0 && !is_nonzero16(acc)
-        } else if l >= 16 { !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16)))) }
-        else if l >= 8 { (swar_bad_vchar8(u64::from_ne_bytes(value[..8].try_into().unwrap())) | swar_bad_vchar8(u64::from_ne_bytes(value[l - 8..].try_into().unwrap()))) == 0 }
-        else if l >= 4 { (swar_bad_vchar4(u32::from_ne_bytes(value[..4].try_into().unwrap())) | swar_bad_vchar4(u32::from_ne_bytes(value[l - 4..].try_into().unwrap()))) == 0 }
+            let (mut acc, mut i) = (0u64, 0usize);
+            while i + 32 <= l {
+                acc |= swar_bad_vchar8(read_le_u64(value, i)) | swar_bad_vchar8(read_le_u64(value, i + 8)) | swar_bad_vchar8(read_le_u64(value, i + 16)) | swar_bad_vchar8(read_le_u64(value, i + 24));
+                i += 32;
+            }
+            while i + 8 <= l { acc |= swar_bad_vchar8(read_le_u64(value, i)); i += 8; }
+            (acc | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0
+        } else if l >= 16 {
+            (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, 8)) | swar_bad_vchar8(read_le_u64(value, l - 16)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0
+        } else if l >= 8 { (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0 }
+        else if l >= 4 { (swar_bad_vchar4(read_le_u32(value, 0)) | swar_bad_vchar4(read_le_u32(value, l - 4))) == 0 }
         else { value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 }
     }
     #[cold] #[inline(never)] fn value_control_free_slow(value: &[u8]) -> bool { value.iter().all(|&b| !is_ctl_byte(b)) }

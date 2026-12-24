@@ -8,7 +8,7 @@
 //! assert_eq!((sc.name, sc.value, sc.path, sc.max_age, sc.secure, sc.http_only, sc.same_site, sc.partitioned), (b"sid".as_slice(), b"abc123".as_slice(), Some(b"/".as_slice()), Some(3600), true, true, Some(SameSite::Strict), true));
 //! ```
 
-use crate::{bail_if, compact_items, doc_enum, ensure, trim_ows, TE_TOKEN_CHARS};
+use crate::{_swar, bail_if, compact_items, doc_enum, ensure, is_all_vchar_sp, read_le_u64, trim_ows, TE_TOKEN_CHARS};
 
 doc_enum! {
     /// Error returned when parsing a `Cookie` or `Set-Cookie` header fails RFC 6265 validation.
@@ -87,15 +87,29 @@ compact_items! {
 
     #[inline(always)]
     fn split_semi(s: &[u8]) -> (&[u8], Option<&[u8]>) {
-        match s.iter().position(|&b| b == b';') { Some(i) => (&s[..i], Some(&s[i + 1..])), None => (s, None) }
+        let mut i = 0usize;
+        while i + 8 <= s.len() {
+            let m = _swar::word_has_mask(read_le_u64(s, i), b';');
+            if m != 0 {
+                let p = i + (m.trailing_zeros() >> 3) as usize;
+                return (&s[..p], Some(&s[p + 1..]));
+            }
+            i += 8;
+        }
+        while i < s.len() { if s[i] == b';' { return (&s[..i], Some(&s[i + 1..])); } i += 1; }
+        (s, None)
     }
 
     #[inline(always)]
     fn parse_cookie_pair(seg: &[u8]) -> Result<(&[u8], &[u8]), CookieError> {
-        let eq = seg.iter().position(|&b| b == b'=').ok_or(CookieError::MissingEquals)?;
-        let (name, val) = (&seg[..eq], &seg[eq + 1..]);
-        ensure!(!name.is_empty(), CookieError::EmptyName);
-        ensure!(name.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), CookieError::InvalidName);
+        let mut i = 0usize;
+        while i < seg.len() && TE_TOKEN_CHARS[seg[i] as usize] { i += 1; }
+        if i >= seg.len() { return Err(CookieError::MissingEquals); }
+        if seg[i] != b'=' {
+            return Err(if seg[i + 1..].contains(&b'=') { CookieError::InvalidName } else { CookieError::MissingEquals });
+        }
+        ensure!(i > 0, CookieError::EmptyName);
+        let (name, val) = (&seg[..i], &seg[i + 1..]);
         let inner = if val.first() == Some(&b'"') {
             ensure!(val.len() >= 2 && val[val.len() - 1] == b'"', CookieError::InvalidValue);
             &val[1..val.len() - 1]
@@ -131,7 +145,7 @@ compact_items! {
     /// Parses an RFC 6265 §4.2.1 `Cookie` request header value into a zero-copy [`CookieIter`].
     #[inline] pub const fn parse_cookies(header: &[u8]) -> CookieIter<'_> { CookieIter::new(header) }
 
-    #[inline(always)] fn is_valid_av(val: &[u8]) -> bool { !val.is_empty() && val.iter().all(|&b| (COOKIE_BYTE_LUT[b as usize] & 2) != 0) }
+    #[inline(always)] fn is_valid_av(val: &[u8]) -> bool { !val.is_empty() && is_all_vchar_sp(val) }
     #[inline(always)]
     fn parse_max_age(val: &[u8]) -> Result<i64, CookieError> {
         let (neg, digits) = if let Some(d) = val.strip_prefix(b"-") { (true, d) } else { (false, val) };
@@ -164,11 +178,17 @@ compact_items! {
                 rest = next_rem;
                 let attr = trim_ows(attr_raw);
                 bail_if!(attr.is_empty(), CookieError::InvalidAttribute);
-                let (aname, aval) = match attr.iter().position(|&b| b == b'=') {
-                    Some(eq) => (trim_ows(&attr[..eq]), Some(trim_ows(&attr[eq + 1..]))),
-                    None => (attr, None),
+                let mut i = 0usize;
+                while i < attr.len() && TE_TOKEN_CHARS[attr[i] as usize] { i += 1; }
+                ensure!(i > 0, CookieError::InvalidAttribute);
+                let aname = &attr[..i];
+                let aval = if i == attr.len() {
+                    None
+                } else {
+                    while i < attr.len() && matches!(attr[i], b' ' | b'\t') { i += 1; }
+                    ensure!(i < attr.len() && attr[i] == b'=', CookieError::InvalidAttribute);
+                    Some(trim_ows(&attr[i + 1..]))
                 };
-                ensure!(!aname.is_empty() && aname.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), CookieError::InvalidAttribute);
                 let req_av = || aval.filter(|v| is_valid_av(v)).ok_or(CookieError::InvalidAttribute);
                 let req_flag = || { bail_if!(aval.is_some(), CookieError::InvalidAttribute); Ok::<_, CookieError>(true) };
                 match (aname.len(), aname[0] | 0x20) {
@@ -180,7 +200,7 @@ compact_items! {
                     (8, b'h') if aname.eq_ignore_ascii_case(b"httponly") => sc.http_only = req_flag()?,
                     (8, b's') if aname.eq_ignore_ascii_case(b"samesite") => sc.same_site = Some(parse_same_site(aval.ok_or(CookieError::InvalidAttribute)?)?),
                     (11, b'p') if aname.eq_ignore_ascii_case(b"partitioned") => sc.partitioned = req_flag()?,
-                    _ => { if let Some(v) = aval { ensure!(v.iter().all(|&b| (COOKIE_BYTE_LUT[b as usize] & 2) != 0), CookieError::InvalidAttribute); } }
+                    _ => { if let Some(v) = aval { ensure!(v.is_empty() || is_all_vchar_sp(v), CookieError::InvalidAttribute); } }
                 }
             }
             Ok(sc)

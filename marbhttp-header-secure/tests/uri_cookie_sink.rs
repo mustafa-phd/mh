@@ -169,4 +169,29 @@ compact_items! {
             assert!(n_resp == vec_sink.len() && vec_sink.starts_with(b"HTTP/1.1 200 OK\r\nX-Pad: ") && vec_sink.ends_with(b"\r\nContent-Length: 0\r\n\r\n"));
         }
     }
+
+    #[test]
+    fn cycle20_wave4_uri_depth_and_host_regressions() {
+        use marbhttp_header_secure::uri;
+        let mut out = [0u8; 2048];
+        let mut p256 = [0u8; 512];
+        for i in 0..256 { (p256[2 * i], p256[2 * i + 1]) = (b'/', b'a'); }
+        assert_eq!(uri::normalize_path(&p256, &mut SliceSink::new(&mut out)), Ok(uri::Decoded::Borrowed(&p256)));
+        let mut p257 = [0u8; 514];
+        for i in 0..257 { (p257[2 * i], p257[2 * i + 1]) = (b'/', b'a'); }
+        assert_eq!(uri::normalize_path(&p257, &mut SliceSink::new(&mut out)), Err(uri::UriNormalizeError::PathTooDeep));
+        let deep_dirty = b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s19/../%7320/./ok";
+        let mut sink = SliceSink::new(&mut out);
+        assert!(matches!(uri::normalize_path(deep_dirty, &mut sink), Ok(uri::Decoded::Written(_))));
+        assert_eq!(sink.as_slice(), b"/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/s16/s17/s18/s20/ok");
+        for trav in [b"/../a".as_slice(), b"/a/../../b", b"/%2e%2e/x"] {
+            assert_eq!(uri::normalize_path(trav, &mut SliceSink::new(&mut out)), Err(uri::UriNormalizeError::PathTraversal));
+        }
+        for ok_uri in [b"https://api.example.com:8443/v1/items?a=1&b=2".as_slice(), b"http://[2001:db8::1]:8080/health?check=full", b"http://[2001:db8::]:8080/p", b"http://[::ffff:192.0.2.1]:443/p"] {
+            assert!(uri::parse_target_bytes(ok_uri).is_ok(), "should accept {ok_uri:?}");
+        }
+        for bad_uri in [b"http://[::1:]/p".as_slice(), b"http://a..b/p", b"http://a.1/p"] {
+            assert!(uri::parse_target_bytes(bad_uri).is_err(), "should reject {bad_uri:?}");
+        }
+    }
 }

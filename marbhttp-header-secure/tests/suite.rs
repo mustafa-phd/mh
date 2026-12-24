@@ -1364,4 +1364,63 @@ th!(items
             assert_eq!(encode_http1_response_head(200, &[(name, val)], &lax_us, &mut sink), Err(Http1EncodeError::Security(UnderscoreInHeaderName)));
         }
     }
+    #[test] fn cycle20_wave4_correctness_and_huffman_swar_regressions() {
+        use binary_http::{write_http1_request, BinaryHttpError as BHE};
+        let mut out = [0u8; 512];
+        let mk_req = |method: &[u8], target: Option<&[u8]>, authority: Option<&[u8]>, host: Option<&[u8]>, regular: &[(&[u8], &[u8])]| {
+            let mut buf = Vec::new();
+            let mut add = |s: &[u8]| { let o = buf.len() as u32; buf.extend_from_slice(s); sp(o, s.len() as u32) };
+            let (m, t, a, h) = (add(method), target.map(&mut add), authority.map(&mut add), host.map(&mut add));
+            let hs: Vec<_> = regular.iter().map(|&(n, v)| Header { name: add(n), value: add(v) }).collect();
+            (buf, m, a, t, h, hs)
+        };
+        for (auth, host, reg, expected) in [
+            (None, None, [].as_slice(), Err(BHE::HeaderSecurity(MissingHost))),
+            (None, Some(b"a.com".as_slice()), [].as_slice(), Err(BHE::HeaderSecurity(MissingHost))),
+            (None, Some(b"a.com".as_slice()), [(b"host".as_slice(), b"b.com".as_slice())].as_slice(), Err(BHE::HeaderSecurity(HostAuthorityMismatch))),
+            (Some(b"a.com".as_slice()), Some(b"b.com".as_slice()), [(b"host".as_slice(), b"b.com".as_slice())].as_slice(), Err(BHE::HeaderSecurity(HostAuthorityMismatch))),
+            (Some(b"a.com".as_slice()), Some(b"a.com".as_slice()), [].as_slice(), Err(BHE::HeaderSecurity(MissingHost))),
+            (Some(b"A.COM".as_slice()), Some(b"a.com".as_slice()), [(b"host".as_slice(), b"a.com".as_slice())].as_slice(), Ok(())),
+        ] {
+            let (b, m, a, t, h, hs) = mk_req(b"GET", Some(b"/"), auth, host, reg);
+            let res = write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)).map(|_| ());
+            assert_eq!(res, expected, "auth={auth:?} host={host:?} reg={reg:?}");
+        }
+        for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 97, 130] {
+            let mut v = vec![b'a'; len];
+            assert!(value_control_free(&v));
+            if len > 0 {
+                for bad in [0x00u8, 0x0a, 0x0d, 0x1f, 0x7f] {
+                    for pos in [0, len / 2, len - 1] {
+                        v[pos] = bad;
+                        assert!(!value_control_free(&v), "len={len} pos={pos} bad={bad:#x}");
+                        v[pos] = b'a';
+                    }
+                }
+                v[len / 2] = b'\t';
+                assert!(value_control_free(&v));
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            use binary_http::{decode_string_prefixed, encode_string_prefixed, encode_string_prefixed_vec, StringCodecError};
+            let mut dst = Vec::new();
+            for bad_bits in [0u8, 9, 16, 255] {
+                assert_eq!(decode_string_prefixed(&[0x01, b'a'], bad_bits, 0x80, &mut dst, 64), Err(StringCodecError::IntegerOverflow));
+            }
+            for s in [
+                b"".as_slice(), b"a", b"ab", b"no-cache", b"api.example.com",
+                b"application/json; charset=utf-8", b"/v1/orders/2026/summary?limit=50&currency=USD",
+                b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0",
+                &[b'x'; 135], &[0x80, 0xff, b'a', b'b', 0x01, 0x7f, b'z'],
+            ] {
+                let (mut v1, mut v2, mut dec) = (Vec::new(), Vec::new(), Vec::new());
+                encode_string_prefixed(s, 7, 0x80, 0, true, &mut v1).unwrap();
+                encode_string_prefixed_vec(s, 7, 0x80, 0, true, &mut v2);
+                assert_eq!(v1, v2, "vec vs sink mismatch for len={}", s.len());
+                let consumed = decode_string_prefixed(&v1, 7, 0x80, &mut dec, s.len() + 16).unwrap();
+                assert_eq!((consumed, dec.as_slice()), (v1.len(), s));
+            }
+        }
+    }
 );

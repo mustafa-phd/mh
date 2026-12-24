@@ -2,8 +2,8 @@
 
 use crate::{
     _swar, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, compact_items, ensure, eq_ascii_4, eq_ascii_7, has_us_le16, host_valid, is_connection_name_10, is_host_name_4,
-    is_nonzero16, masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line,
-    trim_slice, trim_slice_slow, uri, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
+    masked_nonzero16, name_has_no_us_fast, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice,
+    trim_slice_slow, uri, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK_U64, SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
 };
 
 /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
@@ -357,24 +357,26 @@ compact_items! {
         let no0 = hs[0].name.off as usize;
         if no0 < 2 || no0 > blen || read_le_u16(buf, no0 - 2) != u16::from_le_bytes(*b"\r\n") || (method.is_none() && matches!(buf[0], b'\n' | b'\r')) { return None; }
         let (lim16, lim2) = (blen.checked_sub(16)?, blen - 2);
-        let (mut flags, mut host_span, mut crlf_diff, mut us_acc, mut last_ve) = (0u32, Span::default(), 0u32, [0u8; 16], 0usize);
+        let (mut flags, mut host_span, mut crlf_diff, mut us_acc, mut last_ve) = (0u32, Span::default(), 0u32, 0u64, 0usize);
         for h in hs {
             let (no, nl, vo, vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
             let (nm1, ve) = (nl.wrapping_sub(1), vo.wrapping_add(vl));
             if ((no > lim16) | (ve > lim2)) | ((nm1 >= 16) | (vl > mv)) { return None; }
             crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
             last_ve = ve;
-            let (c, mut masked_us, idx) = (chunk16(buf, no), [0u8; 16], nm1 & 15);
-            let mask = LEN_MASK[idx + 1];
-            for i in 0..16 { masked_us[i] = if c[i] == b'_' { mask[i] } else { 0 }; }
-            us_acc = or16(us_acc, masked_us);
-            if ((SEC_FIRST_MASK_M1[idx] >> (c[0] & 31)) & 1) != 0 {
-                if nl == 4 && is_host_name_4(buf, no) && (flags & FS_HOST) == 0 { (flags, host_span) = (flags | FS_HOST, h.value); continue; }
-                if nl == 10 && is_connection_name_10(buf, no) { let b = match_conn_fast(&buf[vo..ve]); if b != 0 { flags |= b; continue; } }
+            let (w0, w1, idx) = (read_le_u64(buf, no), read_le_u64(buf, no + 8), nm1 & 15);
+            let (m0, m1) = LEN_MASK_U64[idx];
+            us_acc |= (_swar::word_has_mask(w0, b'_') & m0) | (_swar::word_has_mask(w1, b'_') & m1);
+            if ((SEC_FIRST_MASK_M1[idx] >> ((w0 as u8) & 31)) & 1) != 0 {
+                if nl == 4 && ((w0 as u32) | 0x2020_2020) == u32::from_le_bytes(*b"host") && (flags & FS_HOST) == 0 { (flags, host_span) = (flags | FS_HOST, h.value); continue; }
+                if nl == 10 && (w0 | _swar::LOWER) == _swar::pack8(b"connecti", 0) && ((w1 as u16) | 0x2020) == u16::from_le_bytes(*b"on") {
+                    let b = match_conn_fast(&buf[vo..ve]);
+                    if b != 0 { flags |= b; continue; }
+                }
                 return None;
             }
         }
-        if is_nonzero16(us_acc) || crlf_diff != 0 || last_ve + 4 > blen || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n") { return None; }
+        if us_acc != 0 || crlf_diff != 0 || last_ve + 4 > blen || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n") { return None; }
         let has_host = (flags & FS_HOST) != 0;
         if (ver == 1 && !has_host) || (has_host && !host_valid(&buf[host_span.off as usize..host_span.off as usize + host_span.len as usize])) { return None; }
         if let Some(p) = path {
