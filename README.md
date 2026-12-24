@@ -146,9 +146,16 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 
 ## Local Verification & Benchmarks
 
+`.githooks/pre-commit` enforces three blocking structural guardrails alongside `no_std` (`--no-default-features`), `#![forbid(unsafe_code)]`, rustfmt, and Clippy checks:
+
+- **Production file-count cap**: at most 16 `.rs` files across `marbhttp-*/src`.
+- **Zero forbidden attributes**: no `#[allow(...)]`, `#[ignore]`, or `#[rustfmt::skip]` in `marbhttp-*` or `bench`.
+- **Zero inline `#[cfg(test)]` modules**: no inline `#[cfg(*test*)]` blocks in `src/` across any of the 6 `marbhttp-*` library crates.
+
 ```bash
 # Enable versioned repository Git hooks once per clone
-# (.githooks/pre-commit runs workspace + fuzz fmt, 6-crate no_std check, and workspace + fuzz Clippy;
+# (.githooks/pre-commit runs the 3 structural guardrails above, workspace + fuzz fmt, 6-crate no_std check,
+#  and workspace + fuzz Clippy;
 #  .githooks/pre-push runs release tests, doc-tests, warning-free rustdoc, 6-crate no_std unit tests,
 #  shell syntax checks, bench/competitors_ext offline tests, and fuzz rustfmt + check)
 git config core.hooksPath .githooks
