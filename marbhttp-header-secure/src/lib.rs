@@ -48,7 +48,9 @@ pub use known_header::{classify_known_header, HeaderIndex, IndexedHeaderValuesIt
 pub use priority::ExtensiblePriority;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
 pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
-pub use validate::{validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};
+pub use validate::{is_forbidden_trailer_name, validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};
+#[doc(hidden)]
+pub use validate::{matches_obfuscated_header, OBF_CONN, OBF_FRAMING, OBF_TRAILER};
 
 pub(crate) use http1_encode::{http1_status_prefix, write_http1_head};
 pub(crate) use types::{is_connect_2xx, is_no_body_response};

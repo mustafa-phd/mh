@@ -27,7 +27,10 @@ use marbhttp_body::{
 };
 use marbhttp_header_secure::_swar::{is_content_length_14, is_host_w4, is_transfer_encoding_17};
 pub use marbhttp_header_secure::KnownHeader;
-use marbhttp_header_secure::{bail_if, classify_known_header, compact_items, host_valid, impl_default, trim_ows, value_control_free, SecureOutcome as SO, SecureResponseOutcome as SRO};
+use marbhttp_header_secure::{
+    bail_if, classify_known_header, compact_items, host_valid, impl_default, is_forbidden_trailer_name as is_forbidden_trailer_fast, matches_obfuscated_header as matches_obfuscated, trim_ows, value_control_free,
+    SecureOutcome as SO, SecureResponseOutcome as SRO, OBF_CONN, OBF_FRAMING, OBF_TRAILER,
+};
 
 use {Framing as SF, RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE};
 
@@ -81,8 +84,6 @@ compact_items! {
     #[doc = "Zero-copy streaming decoder for close-delimited secure HTTP response bodies."] pub type SecureCloseDelimitedDecoder = marbhttp_body::CloseDelimitedDecoder<SecureBodyConfig>;
     #[doc = "Unified, stack-allocated streaming secure HTTP/1.1 body decoder with config-preserving [`Self::reset`]."] pub type SecureBodyDecoder = marbhttp_body::BodyDecoder<SecureBodyConfig>;
 
-    const OBF_TRAILER: u8 = 1; pub(crate) const OBF_FRAMING: u8 = 2; const OBF_CONN: u8 = 4; const OBF_F: u8 = OBF_TRAILER | OBF_FRAMING; const OBF_C: u8 = OBF_TRAILER | OBF_FRAMING | OBF_CONN;
-
     #[inline(always)] fn is_host_4(n: &[u8]) -> bool { n.len() == 4 && is_host_w4(u32::from_le_bytes([n[0], n[1], n[2], n[3]]) | 0x2020_2020) }
     #[cold] #[inline(never)] fn parse_and_validate_connection(val: &[u8], acc: &mut FramingAccum) -> R<()> {
         for tok in val.split(|&b| b == b',').map(trim_ows) {
@@ -110,60 +111,6 @@ compact_items! {
         }
         bail_if!(require_host && version == 1 && !host_seen, SE::FramingConflict);
         Ok(acc.finish_with_keep_alive_and_expect(version, response_status, default)?)
-    }
-
-    // Single source of truth for RFC 9110 §6.5.1 forbidden trailer field names, O(1) exact matcher, and O(1) perfect-hash obfuscated table.
-    macro_rules! define_forbidden_trailers {
-        ($(($l:literal, $c:literal => $($lit:literal : $mask:ident)|+)),* $(,)?) => {
-            const FORBIDDEN_TRAILERS: &[(&[u8], u8)] = &[$($(($lit, $mask),)+)*];
-            #[cold] #[inline(never)] fn is_forbidden_trailer_match(name: &[u8]) -> bool {
-                match (name.len(), name[0] | 0x20) { $(($l, $c) => $(name.eq_ignore_ascii_case($lit))||+,)* _ => false }
-            }
-        };
-    }
-    define_forbidden_trailers!(
-        (2, b't' => b"te": OBF_F), (3, b'a' => b"age": OBF_TRAILER), (3, b'v' => b"via": OBF_TRAILER), (4, b'd' => b"date": OBF_TRAILER), (4, b'h' => b"host": OBF_C), (4, b'v' => b"vary": OBF_TRAILER),
-        (5, b'r' => b"range": OBF_TRAILER), (6, b'c' => b"cookie": OBF_TRAILER), (6, b'e' => b"expect": OBF_TRAILER), (6, b'p' => b"pragma": OBF_TRAILER), (7, b'e' => b"expires": OBF_TRAILER),
-        (7, b't' => b"trailer": OBF_TRAILER), (7, b'u' => b"upgrade": OBF_F), (7, b'w' => b"warning": OBF_TRAILER), (8, b'i' => b"if-match": OBF_TRAILER | b"if-range": OBF_TRAILER), (8, b'l' => b"location": OBF_TRAILER),
-        (9, b'f' => b"forwarded": OBF_TRAILER), (10, b'c' => b"connection": OBF_F), (10, b'k' => b"keep-alive": OBF_F), (10, b's' => b"set-cookie": OBF_TRAILER), (11, b'r' => b"retry-after": OBF_TRAILER),
-        (12, b'c' => b"content-type": OBF_TRAILER), (12, b'm' => b"max-forwards": OBF_TRAILER), (13, b'a' => b"authorization": OBF_TRAILER), (13, b'c' => b"cache-control": OBF_TRAILER | b"content-range": OBF_TRAILER),
-        (13, b'i' => b"if-none-match": OBF_TRAILER), (14, b'c' => b"content-length": OBF_C), (14, b'h' => b"http2-settings": OBF_F), (16, b'c' => b"content-encoding": OBF_TRAILER | b"content-location": OBF_TRAILER),
-        (16, b'p' => b"proxy-connection": OBF_F), (16, b'w' => b"www-authenticate": OBF_TRAILER), (17, b'i' => b"if-modified-since": OBF_TRAILER), (17, b't' => b"transfer-encoding": OBF_C),
-        (18, b'p' => b"proxy-authenticate": OBF_TRAILER), (19, b'a' => b"authentication-info": OBF_TRAILER), (19, b'i' => b"if-unmodified-since": OBF_TRAILER), (19, b'p' => b"proxy-authorization": OBF_TRAILER),
-        (25, b'p' => b"proxy-authentication-info": OBF_TRAILER),
-    );
-    const FORBIDDEN_LEN_MASKS: ([u32; 32], [u32; 32]) = {
-        let (mut f, mut l, mut i) = ([0u32; 32], [0u32; 32], 0usize);
-        while i < FORBIDDEN_TRAILERS.len() { let s = FORBIDDEN_TRAILERS[i].0; let bit = 1u32 << s.len(); (f[(s[0] & 0x1F) as usize], l[(s[s.len() - 1] & 0x1F) as usize], i) = (f[(s[0] & 0x1F) as usize] | bit, l[(s[s.len() - 1] & 0x1F) as usize] | bit, i + 1); }
-        (f, l)
-    };
-    type ObfEntry = ([u8; 24], u8, u8);
-    // Compile-time zero-collision 256-slot perfect hash table over all 41 hyphen-stripped forbidden names.
-    const OBF_TABLE: ([ObfEntry; FORBIDDEN_TRAILERS.len()], [u8; 256]) = {
-        let (mut entries, mut idx, mut i) = ([([0u8; 24], 0u8, 0u8); FORBIDDEN_TRAILERS.len()], [0xFFu8; 256], 0usize);
-        while i < FORBIDDEN_TRAILERS.len() {
-            let ((s, mask), mut bytes, mut len, mut h, mut j) = (FORBIDDEN_TRAILERS[i], [0u8; 24], 0usize, 0u8, 0usize);
-            while j < s.len() { let b = s[j]; if b != b'-' { (bytes[len], len, h) = (b, len + 1, (h ^ b).wrapping_mul(131)); } j += 1; }
-            assert!(idx[h as usize] == 0xFF, "obfuscated forbidden trailer hash collision"); (entries[i], idx[h as usize], i) = ((bytes, len as u8, mask), i as u8, i + 1);
-        }
-        (entries, idx)
-    };
-
-    /// O(1) first-byte + last-byte + length bitmask prefilter for RFC 9110 §6.5.1 forbidden trailer names.
-    #[inline(always)] fn is_forbidden_trailer_fast(name: &[u8]) -> bool {
-        let len = name.len();
-        len != 0 && len < 32 && (((FORBIDDEN_LEN_MASKS.0[(name[0] & 0x1F) as usize] & FORBIDDEN_LEN_MASKS.1[(name[len - 1] & 0x1F) as usize]) >> len) & 1) != 0 && is_forbidden_trailer_match(name)
-    }
-
-    /// O(1) perfect-hash lookup checking if an underscore-containing `name` matches any target in `kind` after stripping `_` and `-`.
-    #[cold] #[inline(never)] pub(crate) fn matches_obfuscated(name: &[u8], kind: u8) -> bool {
-        let (mut buf, mut len, mut h) = ([0u8; 24], 0usize, 0u8);
-        for &b in name {
-            if b == b'_' || b == b'-' { continue; } else if len >= buf.len() { return false; }
-            let lo = b.to_ascii_lowercase(); (buf[len], len, h) = (lo, len + 1, (h ^ lo).wrapping_mul(131));
-        }
-        let idx = OBF_TABLE.1[h as usize] as usize; if len == 0 || idx >= OBF_TABLE.0.len() { return false; }
-        let (ref bytes, slen, mask) = OBF_TABLE.0[idx]; (mask & kind) != 0 && slen as usize == len && bytes[..len] == buf[..len]
     }
 
     #[cold] #[inline(never)] fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usize)> {
