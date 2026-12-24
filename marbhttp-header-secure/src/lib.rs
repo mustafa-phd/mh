@@ -624,7 +624,7 @@ compact_items! {
     }
     #[inline(always)] pub(crate) fn span_bytes(buf: &[u8], s: Span) -> Result<&[u8], SecureError> { s.get(buf).ok_or(SecureError::Parse(ParseError::Invalid)) }
     #[inline(always)] pub(crate) fn parse_cl_le19(v: &[u8]) -> Option<u64> { v.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then_some(n * 10 + d as u64) }) }
-    /// Parses a Content-Length value (digits only, checked arithmetic; leading zeros accepted).
+    /// Parses an RFC 9110 §8.6 `Content-Length` value (`1*DIGIT`, checked arithmetic; leading zeros such as `0042` normalize to `42` while duplicate `Content-Length` headers are always rejected).
     #[inline] pub fn parse_content_length(value: &[u8]) -> Option<u64> {
         match value.len() { 0 => None, 1..=19 => parse_cl_le19(value), _ => value.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then(|| n.checked_mul(10)?.checked_add(d as u64)).flatten() }) }
     }
@@ -638,7 +638,7 @@ compact_items! {
         if (a == b' ') | (a == b'\t') | (b == b' ') | (b == b'\t') { return trim_slice_slow(sl, off); }
         (sl, off)
     }
-    /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986.
+    /// Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3 (empty port `host:` is accepted as `None`; `CONNECT` authority-form requires a non-empty port).
     #[inline] pub fn host_valid(value: &[u8]) -> bool { uri::host_valid_impl(value) }
     #[inline] fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize);
@@ -880,7 +880,7 @@ impl FramingState {
         }
         #[cold] #[inline(never)] fn apply_cold(&mut self, nb: &[u8], vb: &[u8], vs: Span, ver: u8, (us, kind): (bool, NameKind)) -> Result<(), SecureError> {
             use {NameKind::*, SecureError::*};
-            ensure!(!(us && ((self.flags & FS_NO_US) != 0 || is_obscured_security_name(nb, &OBSCURED_SECURITY_HEADERS[..6]))), UnderscoreInHeaderName);
+            ensure!(!(us && ((self.flags & FS_NO_US) != 0 || is_obscured_security_name(nb, &OBSCURED_SECURITY_HEADERS))), UnderscoreInHeaderName);
             match kind {
                 Host if (self.flags & FS_RESP) == 0 => { ensure!((self.flags & FS_HOST) == 0, DuplicateHost); self.flags |= FS_HOST; ensure!(host_valid(vb), MalformedHost); self.host_span = vs; }
                 Expect if (self.flags & FS_RESP) == 0 => { if vb.eq_ignore_ascii_case(b"100-continue") { self.flags |= FS_EXPECT_100; } }
@@ -943,12 +943,8 @@ impl FramingState {
 compact_items! {
     #[cold] fn check_eol_slow(buf: &[u8], mut j: usize, blank: bool) -> Result<(), SecureError> {
         while matches!(buf.get(j), Some(b' ' | b'\t')) { j += 1; }
-        if buf.get(j..j + 2) == Some(b"\r\n") {
-            let a = j + 2;
-            ensure!(!(blank && (buf.get(a) == Some(&b'\n') || (buf.get(a) == Some(&b'\r') && buf.get(a + 1) != Some(&b'\n')))), SecureError::BareLineEnding);
-            return Ok(());
-        }
-        ensure!(blank || !matches!(buf.get(j), Some(b'\n' | b'\r')), SecureError::BareLineEnding);
+        ensure!(buf.get(j..j + 2) == Some(b"\r\n"), SecureError::BareLineEnding);
+        if blank { ensure!(buf.get(j + 2..j + 4) == Some(b"\r\n"), SecureError::BareLineEnding); }
         Ok(())
     }
     #[cold] #[inline(never)] fn check_eols_slow(buf: &[u8], hs: &[Header], check_last_blank: bool) -> Result<(), SecureError> {
@@ -974,8 +970,9 @@ compact_items! {
             let bare = no > 0 && buf.get(no.wrapping_sub(2)..no) != Some(b"\r\n") && matches!(buf[no - 1], b'\n' | b'\r');
             ensure!(!bare && (method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r')) || lead(&buf[..no])), BareLineEnding);
         } else {
-            let st = match path { Some(p) => (p.off as usize).checked_add(p.len as usize).filter(|&e| e <= buf.len()).ok_or(Parse(ParseError::Invalid))?, None => 0 };
-            if let Some(d) = buf[st..].iter().position(|&b| b == b'\r' || b == b'\n') { ensure!(buf.get(st + d..st + d + 2) == Some(b"\r\n"), BareLineEnding); return check_eol_slow(buf, st + d, true); }
+            let st = match path.or(method) { Some(p) => (p.off as usize).checked_add(p.len as usize).filter(|&e| e <= buf.len()).ok_or(Parse(ParseError::Invalid))?, None => 0 };
+            let d = buf[st..].iter().position(|&b| b == b'\r' || b == b'\n').ok_or(BareLineEnding)?;
+            return check_eol_slow(buf, st + d, true);
         }
         Ok(())
     }
