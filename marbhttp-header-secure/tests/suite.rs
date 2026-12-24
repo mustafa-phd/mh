@@ -1423,4 +1423,25 @@ th!(items
             }
         }
     }
+    #[test] fn forbidden_trailer_name_41_entry_rfc9110_matcher() {
+        const ALL_41: &[&[u8]] = &[
+            b"te", b"age", b"via", b"date", b"host", b"vary", b"range", b"cookie", b"expect", b"pragma", b"expires",
+            b"trailer", b"upgrade", b"warning", b"if-match", b"if-range", b"location", b"forwarded", b"connection",
+            b"keep-alive", b"set-cookie", b"retry-after", b"content-type", b"max-forwards", b"authorization",
+            b"cache-control", b"content-range", b"if-none-match", b"content-length", b"http2-settings",
+            b"content-encoding", b"content-location", b"proxy-connection", b"www-authenticate", b"if-modified-since",
+            b"transfer-encoding", b"proxy-authenticate", b"authentication-info", b"if-unmodified-since",
+            b"proxy-authorization", b"proxy-authentication-info",
+        ];
+        assert_eq!(ALL_41.len(), 41);
+        for &name in ALL_41 {
+            assert!(is_forbidden_trailer_name(name));
+            let upper: Vec<u8> = name.iter().map(u8::to_ascii_uppercase).collect();
+            let mixed: Vec<u8> = name.iter().enumerate().map(|(i, &b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b }).collect();
+            assert!(is_forbidden_trailer_name(&upper) && is_forbidden_trailer_name(&mixed));
+        }
+        for allowed in [b"".as_slice(), b"grpc-status", b"grpc-message", b"etag", b"digest", b"server-timing", b"x-checksum", b"content-md5"] {
+            assert!(!is_forbidden_trailer_name(allowed));
+        }
+    }
 );

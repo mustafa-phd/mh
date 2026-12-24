@@ -173,7 +173,7 @@ compact_items! {
         /// Validates a decoded HTTP/2 trailing header block against RFC 9113 §8.1 and RFC 9110 §6.5.1 forbidden trailer rules.
         #[inline] pub fn validate_h2_trailers(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), crate::error::H2Error> {
             inner::validate_h2_trailers_inner(sc, cfg)?;
-            for (name, _) in sc.iter() { ensure!(!crate::outbound::is_forbidden_trailer_name(name), crate::error::H2Error::ForbiddenHeader); }
+            for (name, _) in sc.iter() { ensure!(!marbhttp_header_secure::is_forbidden_trailer_name(name), crate::error::H2Error::ForbiddenHeader); }
             Ok(())
         }
     }
