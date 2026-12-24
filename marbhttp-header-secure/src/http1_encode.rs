@@ -24,7 +24,6 @@ compact_items! {
     impl core::error::Error for Http1EncodeError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { if let Self::Security(e) = self { Some(e) } else { None } } }
     impl From<SecureError> for Http1EncodeError { #[inline(always)] fn from(e: SecureError) -> Self { Self::Security(e) } }
     impl From<SinkOverflow> for Http1EncodeError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
-
     /// Returns the canonical RFC 9110 reason phrase for standard HTTP status codes, or `""` for unknown codes.
     #[inline]
     pub const fn canonical_reason(status: u16) -> &'static str {
@@ -41,7 +40,6 @@ compact_items! {
             _ => "",
         }
     }
-
     #[inline(always)]
     fn validate_outbound_headers<'a>(headers: &[(&'a [u8], &'a [u8])], fr: &mut FramingState, cfg: &SecureConfig, is_req: bool) -> Result<(usize, Option<&'a [u8]>), SecureError> {
         ensure!(headers.len() <= cfg.max_headers, SecureError::TooLarge);
@@ -68,12 +66,10 @@ compact_items! {
         }
         Ok((total, host_val))
     }
-
     #[inline(always)]
     pub(crate) const fn http1_status_prefix(status: u16) -> [u8; 13] {
         [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' ']
     }
-
     #[inline]
     fn write_http1_head_extend<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
         write_atomic(out, |o| {
@@ -83,7 +79,6 @@ compact_items! {
         })?;
         Ok(())
     }
-
     #[inline(always)]
     fn write_http1_head_slice<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>>(start_line: &[&[u8]], headers: I, dst: &mut [u8]) {
         let mut p = 0usize;
@@ -96,7 +91,6 @@ compact_items! {
         }
         (dst[p], dst[p + 1]) = (b'\r', b'\n');
     }
-
     #[inline(always)]
     pub(crate) fn write_http1_head<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], total: usize, headers: I, out: &mut S) -> Result<(), SinkOverflow> {
         if let Some(dst) = out.try_claim_slice(total) { write_http1_head_slice(start_line, headers, dst); return Ok(()); }
@@ -104,7 +98,6 @@ compact_items! {
         out.reserve(total);
         write_http1_head_extend(start_line, headers, out)
     }
-
     /// Validates and encodes an outbound HTTP/1.1 request head into `out` in a single allocation-free claim, returning bytes written.
     pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
         validate_method_slice(method, cfg)?;
@@ -125,7 +118,6 @@ compact_items! {
         write_http1_head(&[method, b" ", target, b" HTTP/1.1\r\n"], total, headers.iter().copied(), out)?;
         Ok(total)
     }
-
     /// Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out`, returning bytes written.
     pub fn encode_http1_response_head<S: ByteSink + ?Sized>(status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
         ensure!((100..=599).contains(&status), Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid)));
