@@ -324,7 +324,7 @@ pub mod range {
             /// Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`).
             HttpDate(&'a [u8]),
         }
-        const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+        pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
         #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
             let (mut tmp, mut k) = (core::mem::MaybeUninit::<[u8; 20]>::uninit(), 20usize);
             let tp = tmp.as_mut_ptr().cast::<u8>();
@@ -683,45 +683,130 @@ pub mod cond {
             /// Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110).
             pub second: u8,
         }
-        const DAYS_3: [&[u8; 3]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
-        const MONTHS_3: [&[u8; 3]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
+        const DAYS_4: &[u8; 28] = b"Sun,Mon,Tue,Wed,Thu,Fri,Sat,";
+        const MONTHS_4: &[u8; 48] = b"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec ";
         const DAYS_LONG: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
+        #[inline(always)] const fn day_hash(b0: u8, b1: u8) -> usize { ((b0 as usize) ^ ((b1 as usize) << 1)) & 15 }
+        #[inline(always)] const fn month_hash(b1: u8, b2: u8) -> usize { ((b1 as usize).wrapping_mul(17).wrapping_add(b2 as usize)) & 31 }
+        const DAY_LUT: [u32; 16] = {
+            let mut lut = [0u32; 16];
+            let mut i = 0usize;
+            while i < 7 {
+                let (b0, b1, b2) = (DAYS_4[i * 4], DAYS_4[i * 4 + 1], DAYS_4[i * 4 + 2]);
+                let h = day_hash(b0, b1);
+                assert!(lut[h] == 0);
+                lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000;
+                i += 1;
+            }
+            lut
+        };
+        const MONTH_LUT: [u32; 32] = {
+            let mut lut = [0u32; 32];
+            let mut i = 0usize;
+            while i < 12 {
+                let (b0, b1, b2) = (MONTHS_4[i * 4], MONTHS_4[i * 4 + 1], MONTHS_4[i * 4 + 2]);
+                let h = month_hash(b1, b2);
+                assert!(lut[h] == 0);
+                lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24);
+                i += 1;
+            }
+            lut
+        };
+        #[inline(always)] fn is_day3(b: &[u8]) -> bool {
+            let key = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | 0x0100_0000;
+            DAY_LUT[day_hash(b[0], b[1])] == key
+        }
         #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then_some(d0 * 10 + d1) }
-        #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> { Some(dec2(&b[..2])? as u16 * 100 + dec2(&b[2..4])? as u16) }
-        #[inline(always)] fn parse_month(b: &[u8]) -> Option<u8> { MONTHS_3.iter().position(|&m| *m == [b[0], b[1], b[2]]).map(|i| i as u8 + 1) }
+        #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> {
+            let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(0x3030_3030);
+            if ((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) != 0 { return None; }
+            Some(((w & 0xf) * 1000 + ((w >> 8) & 0xf) * 100 + ((w >> 16) & 0xf) * 10 + ((w >> 24) & 0xf)) as u16)
+        }
+        #[inline(always)] fn parse_month(b: &[u8]) -> Option<u8> {
+            let e = MONTH_LUT[month_hash(b[1], b[2])];
+            let key = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
+            ((e & 0x00ff_ffff) == key).then_some((e >> 24) as u8)
+        }
         #[inline(always)] fn days_in_month(y: u16, m: u8) -> u8 {
             let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
             match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + u8::from(leap), _ => 0 }
         }
         #[inline(always)] fn parse_hms(b: &[u8]) -> Option<(u8, u8, u8)> {
-            if b[2] != b':' || b[5] != b':' { return None; }
-            let (h, m, s) = (dec2(&b[0..2])?, dec2(&b[3..5])?, dec2(&b[6..8])?);
+            let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            if (w & 0x0000_ff00_00ff_0000) != 0x0000_3a00_003a_0000 { return None; }
+            let d = ((w & !0x0000_ff00_00ff_0000) | 0x0000_3000_0030_0000).wrapping_sub(0x3030_3030_3030_3030);
+            if ((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0) != 0 { return None; }
+            let h = ((d & 0xf) * 10 + ((d >> 8) & 0xf)) as u8;
+            let m = (((d >> 24) & 0xf) * 10 + ((d >> 32) & 0xf)) as u8;
+            let s = (((d >> 48) & 0xf) * 10 + ((d >> 56) & 0xf)) as u8;
             (h <= 23 && m <= 59 && s <= 60).then_some((h, m, s))
         }
         #[inline(always)] fn build_date(year: u16, month: u8, day: u8, (hour, minute, second): (u8, u8, u8)) -> Result<HttpDate, CondError> {
-            ensure!(day >= 1 && day <= days_in_month(year, month), CondError::InvalidDate);
+            ensure!(day >= 1 && (day <= 28 || day <= days_in_month(year, month)), CondError::InvalidDate);
             Ok(HttpDate { year, month, day, hour, minute, second })
         }
-        #[inline(always)] fn days_from_civil(y: i64, m: u8, d: u8) -> i64 {
-            let y = y - i64::from(m <= 2);
-            let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-            let doy = (153 * (m as i64 + if m > 2 { -3 } else { 9 }) + 2) / 5 + d as i64 - 1;
-            era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+        #[inline(always)] fn civil_era_doe(year: u16, m: u8, d: u8) -> (u32, u32) {
+            let y = (year as u32) + 400 - u32::from(m <= 2);
+            let era = y / 400;
+            let yoe = y - era * 400;
+            let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u32 + 2) / 5 + d as u32 - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            (era, doe)
+        }
+        #[inline(always)] fn days_from_civil(year: u16, m: u8, d: u8) -> i64 {
+            let (era, doe) = civil_era_doe(year, m, d);
+            (era as i64) * 146_097 + (doe as i64) - 865_565
         }
         impl HttpDate {
             /// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`).
             #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_http_date(input) }
             /// Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1).
-            #[inline] pub fn to_unix_secs(self) -> i64 { days_from_civil(self.year as i64, self.month, self.day) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
+            #[inline] pub fn to_unix_secs(self) -> i64 { days_from_civil(self.year, self.month, self.day) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
             /// Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29`.
             #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
                 if buf.len() < 29 || !(1..=12).contains(&self.month) { return None; }
-                let (d, m) = (DAYS_3[(days_from_civil(self.year as i64, self.month, self.day) + 4).rem_euclid(7) as usize], MONTHS_3[(self.month - 1) as usize]);
-                let p2 = |v: u8| [b'0' + (v / 10) % 10, b'0' + v % 10];
-                let (dd, hh, mm, ss, y0, y1) = (p2(self.day), p2(self.hour), p2(self.minute), p2(self.second), p2((self.year / 100) as u8), p2((self.year % 100) as u8));
-                let out: [u8; 29] = [d[0], d[1], d[2], b',', b' ', dd[0], dd[1], b' ', m[0], m[1], m[2], b' ', y0[0], y0[1], y1[0], y1[1], b' ', hh[0], hh[1], b':', mm[0], mm[1], b':', ss[0], ss[1], b' ', b'G', b'M', b'T'];
-                buf[..29].copy_from_slice(&out);
-                // SAFETY: `out` contains only ASCII bytes.
+                let (_, doe) = civil_era_doe(self.year, self.month, self.day);
+                let di = ((doe + 3) % 7) as usize * 4;
+                let mi = (self.month - 1) as usize * 4;
+                let pairs = crate::range::DEC_PAIRS;
+                let pair = |v: u8| { let i = (if v < 100 { v } else { v % 100 }) as usize * 2; (pairs[i], pairs[i + 1]) };
+                let (d0, d1) = pair(self.day);
+                let (y0, y1) = pair((self.year / 100) as u8);
+                let (y2, y3) = pair((self.year % 100) as u8);
+                let (h0, h1) = pair(self.hour);
+                let (m0, m1) = pair(self.minute);
+                let (s0, s1) = pair(self.second);
+                let out = &mut buf[..29];
+                out[0] = DAYS_4[di];
+                out[1] = DAYS_4[di + 1];
+                out[2] = DAYS_4[di + 2];
+                out[3] = DAYS_4[di + 3];
+                out[4] = b' ';
+                out[5] = d0;
+                out[6] = d1;
+                out[7] = b' ';
+                out[8] = MONTHS_4[mi];
+                out[9] = MONTHS_4[mi + 1];
+                out[10] = MONTHS_4[mi + 2];
+                out[11] = MONTHS_4[mi + 3];
+                out[12] = y0;
+                out[13] = y1;
+                out[14] = y2;
+                out[15] = y3;
+                out[16] = b' ';
+                out[17] = h0;
+                out[18] = h1;
+                out[19] = b':';
+                out[20] = m0;
+                out[21] = m1;
+                out[22] = b':';
+                out[23] = s0;
+                out[24] = s1;
+                out[25] = b' ';
+                out[26] = b'G';
+                out[27] = b'M';
+                out[28] = b'T';
+                // SAFETY: all 29 bytes written to `buf[..29]` are ASCII.
                 Some(unsafe { core::str::from_utf8_unchecked(&buf[..29]) })
             }
         }
@@ -729,15 +814,22 @@ pub mod cond {
         /// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`).
         #[inline] pub fn parse_http_date(input: &[u8]) -> Result<HttpDate, CondError> {
             let b = trim_ows(input);
-            if b.len() == 29 && b[3] == b',' && b[4] == b' ' && b[7] == b' ' && b[11] == b' ' && b[16] == b' ' && &b[25..29] == b" GMT" {
-                ensure!(DAYS_3.iter().any(|&d| *d == [b[0], b[1], b[2]]), CondError::InvalidDate);
-                return build_date(dec4(&b[12..16]).ok_or(CondError::InvalidDate)?, parse_month(&b[8..11]).ok_or(CondError::InvalidDate)?, dec2(&b[5..7]).ok_or(CondError::InvalidDate)?, parse_hms(&b[17..25]).ok_or(CondError::InvalidDate)?);
+            if b.len() == 29 {
+                let sep_bad = (u16::from_le_bytes([b[3], b[4]]) ^ u16::from_le_bytes(*b", ")) as u32
+                    | (b[7] ^ b' ') as u32
+                    | (b[11] ^ b' ') as u32
+                    | (b[16] ^ b' ') as u32
+                    | (u32::from_le_bytes([b[25], b[26], b[27], b[28]]) ^ u32::from_le_bytes(*b" GMT"));
+                if sep_bad == 0 {
+                    ensure!(is_day3(b), CondError::InvalidDate);
+                    return build_date(dec4(&b[12..16]).ok_or(CondError::InvalidDate)?, parse_month(&b[8..11]).ok_or(CondError::InvalidDate)?, dec2(&b[5..7]).ok_or(CondError::InvalidDate)?, parse_hms(&b[17..25]).ok_or(CondError::InvalidDate)?);
+                }
             }
             parse_http_date_obs(b)
         }
         #[cold] #[inline(never)] fn parse_http_date_obs(b: &[u8]) -> Result<HttpDate, CondError> {
             if b.len() == 24 && b[3] == b' ' && b[7] == b' ' && b[10] == b' ' && b[19] == b' ' {
-                ensure!(DAYS_3.iter().any(|&d| *d == [b[0], b[1], b[2]]), CondError::InvalidDate);
+                ensure!(is_day3(b), CondError::InvalidDate);
                 let day = if b[8] == b' ' { let d1 = b[9].wrapping_sub(b'0'); ensure!(d1 <= 9, CondError::InvalidDate); d1 } else { dec2(&b[8..10]).ok_or(CondError::InvalidDate)? };
                 return build_date(dec4(&b[20..24]).ok_or(CondError::InvalidDate)?, parse_month(&b[4..7]).ok_or(CondError::InvalidDate)?, day, parse_hms(&b[11..19]).ok_or(CondError::InvalidDate)?);
             }
@@ -748,7 +840,6 @@ pub mod cond {
             let y2 = dec2(&r[8..10]).ok_or(CondError::InvalidDate)? as u16;
             build_date(if y2 >= 70 { 1900 + y2 } else { 2000 + y2 }, parse_month(&r[4..7]).ok_or(CondError::InvalidDate)?, dec2(&r[1..3]).ok_or(CondError::InvalidDate)?, parse_hms(&r[11..19]).ok_or(CondError::InvalidDate)?)
         }
-        #[inline(always)] pub(crate) fn is_etagc(c: u8) -> bool { c == 0x21 || (0x23..=0x7e).contains(&c) || c >= 0x80 }
         /// Parsed RFC 9110 §8.8.3 HTTP `ETag` (`"opaque-tag"` or `W/"opaque-tag"`).
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub struct EntityTag<'a> {
@@ -768,9 +859,49 @@ pub mod cond {
         #[inline(always)] fn parse_etag_at(b: &[u8]) -> Result<(EntityTag<'_>, usize), CondError> {
             let (weak, start) = if b.len() >= 3 && b[0] == b'W' && b[1] == b'/' { (true, 2usize) } else { (false, 0usize) };
             ensure!(b.get(start) == Some(&b'"'), CondError::InvalidETag);
-            for (i, &c) in b.iter().enumerate().skip(start + 1) {
-                if c == b'"' { return Ok((EntityTag { weak, tag: &b[start + 1..i] }, i + 1)); }
-                ensure!(is_etagc(c), CondError::InvalidETag);
+            let (tag_start, len, ptr) = (start + 1, b.len(), b.as_ptr());
+            let mut i = tag_start;
+            #[cfg(target_arch = "x86_64")]
+            if i + 16 <= len {
+                use core::arch::x86_64::*;
+                // SAFETY: SSE2 is baseline on x86_64 and loop condition guarantees `i + 16 <= len`.
+                let (v20, v22, v7f) = unsafe { (_mm_set1_epi8(0x20), _mm_set1_epi8(b'"' as i8), _mm_set1_epi8(0x7f)) };
+                while i + 16 <= len {
+                    // SAFETY: SSE2 is baseline on x86_64 and `i + 16 <= len`.
+                    let m = unsafe {
+                        let d = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                        let le20 = _mm_cmpeq_epi8(_mm_min_epu8(d, v20), d);
+                        let stop = _mm_or_si128(_mm_or_si128(le20, _mm_cmpeq_epi8(d, v22)), _mm_cmpeq_epi8(d, v7f));
+                        _mm_movemask_epi8(stop) as u32
+                    };
+                    if m != 0 {
+                        let pos = i + m.trailing_zeros() as usize;
+                        // SAFETY: `pos < i + 16 <= len`.
+                        return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) };
+                    }
+                    i += 16;
+                }
+            }
+            if i + 8 <= len {
+                while i + 8 <= len {
+                    // SAFETY: `i + 8 <= len`.
+                    let w = unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u64) }.to_le();
+                    let lt21 = w.wrapping_sub(0x2121_2121_2121_2121) & !w & 0x8080_8080_8080_8080;
+                    let bad = lt21 | marbhttp_header_secure::_swar::word_has_mask(w, b'"') | marbhttp_header_secure::_swar::word_has_mask(w, 0x7f);
+                    if bad != 0 {
+                        let pos = i + ((bad.trailing_zeros() as usize) >> 3);
+                        // SAFETY: `pos < i + 8 <= len`.
+                        return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) };
+                    }
+                    i += 8;
+                }
+            }
+            while i < len {
+                // SAFETY: `i < len`.
+                let c = unsafe { *ptr.add(i) };
+                if c == b'"' { return Ok((EntityTag { weak, tag: &b[tag_start..i] }, i + 1)); }
+                ensure!(c >= 0x21 && c != 0x7f, CondError::InvalidETag);
+                i += 1;
             }
             Err(CondError::InvalidETag)
         }
@@ -787,17 +918,21 @@ pub mod cond {
             type Item = Result<EntityTag<'a>, CondError>;
             #[inline] fn next(&mut self) -> Option<Self::Item> {
                 if self.done { return None; }
-                let mut b = self.rest;
-                loop {
-                    b = trim_ows(b);
-                    if b.is_empty() { self.done = true; return None; }
-                    if b[0] == b',' { b = &b[1..]; continue; }
-                    break;
-                }
-                match parse_etag_at(b) {
-                    Ok((et, end)) => {
-                        let tail = trim_ows(&b[end..]);
-                        if tail.is_empty() { (self.done, self.rest) = (true, b""); } else if tail[0] == b',' { self.rest = &tail[1..]; } else { self.done = true; return Some(Err(CondError::InvalidETag)); }
+                let (b, len, mut i) = (self.rest, self.rest.len(), 0usize);
+                while i < len && matches!(b[i], b' ' | b'\t' | b',') { i += 1; }
+                if i == len { self.done = true; return None; }
+                match parse_etag_at(&b[i..]) {
+                    Ok((et, consumed)) => {
+                        i += consumed;
+                        while i < len && matches!(b[i], b' ' | b'\t') { i += 1; }
+                        if i == len {
+                            (self.done, self.rest) = (true, b"");
+                        } else if b[i] == b',' {
+                            self.rest = &b[i + 1..];
+                        } else {
+                            self.done = true;
+                            return Some(Err(CondError::InvalidETag));
+                        }
                         Some(Ok(et))
                     }
                     Err(e) => { self.done = true; Some(Err(e)) }
@@ -887,7 +1022,55 @@ pub mod cond {
             "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale => CC_MAX_STALE,
         );
         #[inline(always)] fn parse_delta_seconds(b: &[u8]) -> Option<u32> {
-            (!b.is_empty()).then(|| b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) })).flatten()
+            let len = b.len();
+            if len == 0 { return None; }
+            if len <= 9 {
+                let mut v = 0u32;
+                for &c in b {
+                    let d = c.wrapping_sub(b'0');
+                    if d > 9 { return None; }
+                    v = v * 10 + d as u32;
+                }
+                return Some(v);
+            }
+            b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) })
+        }
+        #[inline(always)] fn scan_cc_token(input: &[u8], mut i: usize) -> usize {
+            let len = input.len();
+            #[cfg(target_arch = "x86_64")]
+            if i + 16 <= len {
+                use core::arch::x86_64::*;
+                let ptr = input.as_ptr();
+                // SAFETY: SSE2 is baseline on x86_64 and loop condition guarantees `i + 16 <= len`.
+                let (v20, v31, vm103, v80, vm119, vdash) = unsafe {
+                    (_mm_set1_epi8(0x20), _mm_set1_epi8(31), _mm_set1_epi8(-103), _mm_set1_epi8(80), _mm_set1_epi8(-119), _mm_set1_epi8(b'-' as i8))
+                };
+                while i + 16 <= len {
+                    // SAFETY: SSE2 is baseline on x86_64 and `i + 16 <= len`.
+                    let m = unsafe {
+                        let d = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                        let bad_a = _mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(d, v20), v31), vm103);
+                        let bad_d = _mm_cmpgt_epi8(_mm_add_epi8(d, v80), vm119);
+                        let stop = _mm_andnot_si128(_mm_cmpeq_epi8(d, vdash), _mm_and_si128(bad_a, bad_d));
+                        _mm_movemask_epi8(stop) as u32
+                    };
+                    if m != 0 {
+                        i += m.trailing_zeros() as usize;
+                        break;
+                    }
+                    i += 16;
+                }
+            }
+            while i < len && TOKEN_MAP[input[i] as usize] { i += 1; }
+            i
+        }
+        #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 {
+            // SAFETY: caller ensures `off + 8 <= b.len()`.
+            unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u64) }.to_le() | 0x2020_2020_2020_2020
+        }
+        #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 {
+            // SAFETY: caller ensures `off + 4 <= b.len()`.
+            unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u32) }.to_le() | 0x2020_2020
         }
         /// Parses an RFC 9111 §5.2 `Cache-Control` header value in O(N) time and O(1) stack space.
         pub fn parse_cache_control(input: &[u8]) -> Result<CacheControl, CondError> {
@@ -896,7 +1079,7 @@ pub mod cond {
                 while i < len && matches!(input[i], b' ' | b'\t' | b',') { i += 1; }
                 if i >= len { break; }
                 let ns = i;
-                while i < len && TOKEN_MAP[input[i] as usize] { i += 1; }
+                i = scan_cc_token(input, i);
                 ensure!(i > ns, CondError::InvalidCacheControl);
                 let (name, mut val) = (&input[ns..i], None);
                 if i < len && input[i] == b'=' {
@@ -917,30 +1100,55 @@ pub mod cond {
                         i += 1;
                     } else {
                         let vs = i;
-                        while i < len && TOKEN_MAP[input[i] as usize] { i += 1; }
+                        i = scan_cc_token(input, i);
                         ensure!(i > vs, CondError::InvalidCacheControl);
                         val = Some(&input[vs..i]);
                     }
                 }
                 while i < len && matches!(input[i], b' ' | b'\t') { i += 1; }
                 if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
+                const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) }
+                const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
                 match name.len() {
-                    6 if name.eq_ignore_ascii_case(b"public") => cc.flags |= CC_PUBLIC,
-                    7 if name.eq_ignore_ascii_case(b"private") => cc.flags |= CC_PRIVATE,
-                    7 if name.eq_ignore_ascii_case(b"max-age") => cc.max_age = val.and_then(parse_delta_seconds).or(cc.max_age),
-                    8 if name.eq_ignore_ascii_case(b"no-cache") => cc.flags |= CC_NO_CACHE,
-                    8 if name.eq_ignore_ascii_case(b"no-store") => cc.flags |= CC_NO_STORE,
-                    8 if name.eq_ignore_ascii_case(b"s-maxage") => cc.s_maxage = val.and_then(parse_delta_seconds).or(cc.s_maxage),
-                    9 if name.eq_ignore_ascii_case(b"immutable") => cc.flags |= CC_IMMUTABLE,
-                    9 if name.eq_ignore_ascii_case(b"min-fresh") => cc.min_fresh = val.and_then(parse_delta_seconds).or(cc.min_fresh),
-                    9 if name.eq_ignore_ascii_case(b"max-stale") => { cc.flags |= CC_MAX_STALE; cc.max_stale = val.and_then(parse_delta_seconds).or(cc.max_stale); }
-                    12 if name.eq_ignore_ascii_case(b"no-transform") => cc.flags |= CC_NO_TRANSFORM,
-                    14 if name.eq_ignore_ascii_case(b"only-if-cached") => cc.flags |= CC_ONLY_IF_CACHED,
-                    14 if name.eq_ignore_ascii_case(b"stale-if-error") => cc.stale_if_error = val.and_then(parse_delta_seconds).or(cc.stale_if_error),
-                    15 if name.eq_ignore_ascii_case(b"must-revalidate") => cc.flags |= CC_MUST_REVALIDATE,
-                    15 if name.eq_ignore_ascii_case(b"must-understand") => cc.flags |= CC_MUST_UNDERSTAND,
-                    16 if name.eq_ignore_ascii_case(b"proxy-revalidate") => cc.flags |= CC_PROXY_REVALIDATE,
-                    22 if name.eq_ignore_ascii_case(b"stale-while-revalidate") => cc.stale_while_revalidate = val.and_then(parse_delta_seconds).or(cc.stale_while_revalidate),
+                    6 => {
+                        if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 { cc.flags |= CC_PUBLIC; }
+                    }
+                    7 => {
+                        let (a, b) = (lo_u32(name, 0), lo_u32(name, 3));
+                        if a == w4(b"priv") && b == w4(b"vate") { cc.flags |= CC_PRIVATE; }
+                        else if a == w4(b"max-") && b == w4(b"-age") { cc.max_age = val.and_then(parse_delta_seconds).or(cc.max_age); }
+                    }
+                    8 => match lo_u64(name, 0) {
+                        x if x == w8(b"no-cache") => cc.flags |= CC_NO_CACHE,
+                        x if x == w8(b"no-store") => cc.flags |= CC_NO_STORE,
+                        x if x == w8(b"s-maxage") => cc.s_maxage = val.and_then(parse_delta_seconds).or(cc.s_maxage),
+                        _ => {}
+                    },
+                    9 => {
+                        let (w0, last) = (lo_u64(name, 0), name[8] | 0x20);
+                        if w0 == w8(b"immutabl") && last == b'e' { cc.flags |= CC_IMMUTABLE; }
+                        else if w0 == w8(b"min-fres") && last == b'h' { cc.min_fresh = val.and_then(parse_delta_seconds).or(cc.min_fresh); }
+                        else if w0 == w8(b"max-stal") && last == b'e' { cc.flags |= CC_MAX_STALE; cc.max_stale = val.and_then(parse_delta_seconds).or(cc.max_stale); }
+                    }
+                    12 => {
+                        if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") { cc.flags |= CC_NO_TRANSFORM; }
+                    }
+                    14 => {
+                        let (w0, w1) = (lo_u64(name, 0), lo_u64(name, 6));
+                        if w0 == w8(b"only-if-") && w1 == w8(b"f-cached") { cc.flags |= CC_ONLY_IF_CACHED; }
+                        else if w0 == w8(b"stale-if") && w1 == w8(b"if-error") { cc.stale_if_error = val.and_then(parse_delta_seconds).or(cc.stale_if_error); }
+                    }
+                    15 => {
+                        let (w0, w1) = (lo_u64(name, 0), lo_u64(name, 7));
+                        if w0 == w8(b"must-rev") && w1 == w8(b"validate") { cc.flags |= CC_MUST_REVALIDATE; }
+                        else if w0 == w8(b"must-und") && w1 == w8(b"derstand") { cc.flags |= CC_MUST_UNDERSTAND; }
+                    }
+                    16 => {
+                        if lo_u64(name, 0) == w8(b"proxy-re") && lo_u64(name, 8) == w8(b"validate") { cc.flags |= CC_PROXY_REVALIDATE; }
+                    }
+                    22 if lo_u64(name, 0) == w8(b"stale-wh") && lo_u64(name, 8) == w8(b"ile-reva") && lo_u64(name, 14) == w8(b"validate") => {
+                        cc.stale_while_revalidate = val.and_then(parse_delta_seconds).or(cc.stale_while_revalidate);
+                    }
                     _ => {}
                 }
             }
