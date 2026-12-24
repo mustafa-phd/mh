@@ -44,11 +44,7 @@ def_items! {
             Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)),
         };
         let ver_hs = (hs as u64) | ((version as u64) << 32);
-        let end = if hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')) {
-            Some(hs)
-        } else {
-            crate::simd::find_blank_line(head, hs)
-        };
+        let end = crate::simd::find_blank_line(head, hs);
         finish_head(head, buf.len(), method, path, ver_hs, end)
     }
     /// Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds.

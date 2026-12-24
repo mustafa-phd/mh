@@ -657,9 +657,9 @@ def_items! {
         Ok((ver, next, crlf))
     }
     #[inline(always)] pub(crate) fn version_and_crlf_meta(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
-        if buf.len() - pos >= 10 {
-            let ver = parse_http_version_u64(crate::simd::read_le_u64(buf, pos))?;
-            let nl = crate::simd::read_le_u16(buf, pos + 8);
+        if let Some(w) = buf.get(pos..pos + 10) {
+            let ver = parse_http_version_u64(u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]))?;
+            let nl = u16::from_le_bytes([w[8], w[9]]);
             if nl == u16::from_le_bytes(*b"\r\n") { return Ok((ver, pos + 10, true)); }
             if (nl as u8) == b'\n' { return Ok((ver, pos + 9, false)); }
             return Err(Error::Invalid);
@@ -768,7 +768,7 @@ def_items! {
         }
     }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn host_valid_fallback(b: &[u8]) -> bool { marbhttp_header_secure::host_valid(b) }
-    #[cfg(target_arch = "x86_64")] #[inline]
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
     fn finish_secure_req_masked((b, pre): (&[u8], &[u8]), init: &[Header], mut sec_mask: u64, host_span: Option<Span>, (ver, strict_crlf): (u8, bool), g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
         let mut f = FramingState::new(g);
         f.record_crlf(strict_crlf);
@@ -791,11 +791,13 @@ def_items! {
             let nl_u32 = hdr.name.len;
             if (nl_u32.wrapping_sub(1) >= max_name) | (hdr.value.len > max_value) { return None; }
             let (nl, off) = (nl_u32 as usize, hdr.name.off as usize);
-            if nl == 4 && crate::simd::get_le_u32(pre, off).is_some_and(|w| marbhttp_header_secure::_swar::is_host_w4(w | 0x2020_2020)) {
-                if host_span.is_some() { return None; }
-                host_span = Some(hdr.value);
-            } else if nl <= 17 && pre.get(off).is_some_and(|&f0| marbhttp_header_secure::_swar::maybe_security_header_first(nl, f0)) {
-                sec_mask |= 1u64 << i;
+            if nl == 4 {
+                if crate::simd::get_le_u32(pre, off).is_some_and(|w| marbhttp_header_secure::_swar::is_host_w4(w | 0x2020_2020)) {
+                    if host_span.is_some() { return None; }
+                    host_span = Some(hdr.value);
+                }
+            } else if let Some(&f0) = pre.get(off) {
+                sec_mask |= (marbhttp_header_secure::_swar::maybe_security_header_first(nl, f0) as u64) << i;
             }
         }
         if h.version == 1 && host_span.is_none() { return (sec_mask == 0).then_some(Err(SecureError::MissingHost)); }
