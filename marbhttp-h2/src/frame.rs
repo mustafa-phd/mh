@@ -274,7 +274,9 @@ compact_items! {
         buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + N].copy_from_slice(body); out.try_extend_from_slice(&buf[..FRAME_HEADER_LEN + N])?; Ok(())
     }
     #[inline] fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
-        let payload_len = prefix.len() + body.len() + if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+        let pad_extra = if pad_len > 0 { 1 + pad_len as usize } else { 0 };
+        let payload_len = prefix.len().checked_add(body.len()).and_then(|n| n.checked_add(pad_extra)).ok_or(H2Error::FrameSizeError)?;
+        ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
         out.reserve(FRAME_HEADER_LEN + payload_len);
         write_hdr(payload_len, frame_type, flags | flag_if!(pad_len > 0, FrameFlags::PADDED), sid, out)?;
         if pad_len > 0 { out.try_push(pad_len)?; }
@@ -307,7 +309,9 @@ compact_items! {
     /// Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`].
     pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
         settings.iter().try_for_each(Setting::validate)?;
-        out.reserve(FRAME_HEADER_LEN + settings.len() * 6);
-        write_atomic(out, |out| { write_hdr(settings.len() * 6, FrameType::Settings, 0, 0, out)?; for s in settings { let (id, v) = (s.id.as_u16().to_be_bytes(), s.value.to_be_bytes()); out.try_extend_from_slice(&[id[0], id[1], v[0], v[1], v[2], v[3]])?; } Ok(()) })
+        let payload_len = settings.len().checked_mul(6).ok_or(H2Error::FrameSizeError)?;
+        ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
+        out.reserve(FRAME_HEADER_LEN + payload_len);
+        write_atomic(out, |out| { write_hdr(payload_len, FrameType::Settings, 0, 0, out)?; for s in settings { let (id, v) = (s.id.as_u16().to_be_bytes(), s.value.to_be_bytes()); out.try_extend_from_slice(&[id[0], id[1], v[0], v[1], v[2], v[3]])?; } Ok(()) })
     }
 }

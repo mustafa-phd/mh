@@ -133,6 +133,8 @@ pub mod error {
         BufferTooSmall => InternalError, Local, "destination buffer too small", "Destination buffer is too small for encoding.";
         H2cUpgradeDisabled => ProtocolError, Connection, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].";
         InvalidH2cUpgrade => ProtocolError, Connection, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header.";
+        SettingsTimeout => SettingsTimeout, Connection, "HTTP/2 SETTINGS ACK timeout", "Peer failed to acknowledge local `SETTINGS` within configured timeout.";
+        KeepAliveTimeout => NoError, Connection, "HTTP/2 keep-alive PING ACK timeout", "Peer failed to acknowledge keep-alive `PING` within configured timeout.";
     }
 }
 
@@ -160,9 +162,15 @@ compact_items! {
     /// RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`.
     pub mod validate {
         pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
-        mod inner { marbhttp_header_secure::define_binary_http_validate!("HTTP/2", H2RequestHead, H2ResponseHead, crate::hpack::HeaderBlockScratch, crate::error::H2Error, true, true, validate_h2_request, validate_h2_response, validate_h2_trailers, crate::hpack::HeaderBlockScratch::validation_provenance); }
+        mod inner { marbhttp_header_secure::define_binary_http_validate!("HTTP/2", H2RequestHead, H2ResponseHead, crate::hpack::HeaderBlockScratch, crate::error::H2Error, true, true, validate_h2_request, validate_h2_response, validate_h2_trailers_inner, crate::hpack::HeaderBlockScratch::validation_provenance); }
         pub(crate) use inner::map_err;
-        pub use inner::{validate_h2_request, validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead};
+        pub use inner::{validate_h2_request, validate_h2_response, H2RequestHead, H2ResponseHead};
+        /// Validates a decoded HTTP/2 trailing header block against RFC 9113 §8.1 and RFC 9110 §6.5.1 forbidden trailer rules.
+        #[inline] pub fn validate_h2_trailers(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), crate::error::H2Error> {
+            inner::validate_h2_trailers_inner(sc, cfg)?;
+            for (name, _) in sc.iter() { ensure!(!crate::outbound::is_forbidden_trailer_name(name), crate::error::H2Error::ForbiddenHeader); }
+            Ok(())
+        }
     }
 }
 
