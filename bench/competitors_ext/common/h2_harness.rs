@@ -40,14 +40,6 @@ macro_rules! define_h2_harness {
             let head = $head_parse(&buf[..9]);
             len + (u32::from(head.stream_id()) as usize) + (head.flag() as usize) + 1
         }
-        fn encode_h2_frame_header_once(buf: &[u8], dst: &mut $bytes_mut) -> usize {
-            if buf.len() < 9 { return 0; }
-            let len = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | (buf[2] as usize);
-            let head = $head_parse(&buf[..9]);
-            dst.clear();
-            head.encode(len, dst);
-            if dst.len() < 9 { 0 } else { (dst[0] as usize) + (dst[8] as usize) + dst.len() }
-        }
         fn validate_hpack_once($vd: &mut hpack::Decoder, $vr: &[u8], $vs: &mut $bytes_mut, $ve: usize) -> usize {
             $val_hpack
         }
@@ -87,8 +79,15 @@ macro_rules! define_h2_harness {
                     }
                     ("h2-frame", "frame_header_decode") => timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || decode_h2_frame_header_once(std::hint::black_box(&p.raw))),
                     ("h2-frame", "frame_header_encode") => {
+                        if p.raw.len() < 9 { eprintln!("FRAME HEADER PARSE FAIL [{}] on {}", $parser, p.name); std::process::exit(1); }
+                        let len = ((p.raw[0] as usize) << 16) | ((p.raw[1] as usize) << 8) | (p.raw[2] as usize);
+                        let head = $head_parse(&p.raw[..9]);
                         let mut dst = <$bytes_mut>::with_capacity(16);
-                        timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || encode_h2_frame_header_once(std::hint::black_box(&p.raw), &mut dst));
+                        timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || {
+                            dst.clear();
+                            std::hint::black_box(&head).encode(std::hint::black_box(len), &mut dst);
+                            if dst.len() < 9 { 0 } else { (dst[0] as usize) + (dst[8] as usize) + dst.len() }
+                        });
                     }
                     _ => {}
                 }

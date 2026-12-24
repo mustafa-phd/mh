@@ -26,3 +26,6 @@ marbhttp-body = { path = "../marbhttp-body" }
 marbhttp-body-secure = { path = "../marbhttp-body-secure" }
 marbhttp-h2 = { path = "../marbhttp-h2" }
 marbhttp-h3 = { path = "../marbhttp-h3" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
