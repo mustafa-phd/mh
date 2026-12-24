@@ -1,8 +1,6 @@
 mod timing;
 
-fn main() {
-    runner::run(&timing::init_ext_bench("faf-bench"));
-}
+fn main() { runner::run(&timing::init_ext_bench("faf-bench")); }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
 #[path = "."]
@@ -18,15 +16,7 @@ mod runner {
     }
 
     pub fn run(payloads: &[ExtPayload]) {
-        let padded: Vec<_> = payloads
-            .iter()
-            .filter(|p| p.kind == "head")
-            .map(|p| {
-                let mut b = p.raw.clone();
-                b.resize(p.wire_bytes + 64, 0);
-                (p, b)
-            })
-            .collect();
+        let padded: Vec<_> = payloads.iter().filter(|p| p.kind == "head").map(|p| { let mut b = p.raw.clone(); b.resize(p.wire_bytes + 64, 0); (p, b) }).collect();
         for (p, b) in &padded {
             let (c, ml, pl) = parse_once(b, p.wire_bytes);
             if c != p.wire_bytes as isize || ml != 3 || pl == 0 {
@@ -34,9 +24,7 @@ mod runner {
                 std::process::exit(1);
             }
         }
-        for (p, b) in &padded {
-            timing::run_ext_row("head", &p.name, "faf", p.wire_bytes, || parse_once(black_box(b), p.wire_bytes).0 as usize);
-        }
+        for (p, b) in &padded { timing::run_ext_row("head", &p.name, "faf", p.wire_bytes, || parse_once(black_box(b), p.wire_bytes).0 as usize); }
     }
 }
 

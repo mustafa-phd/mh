@@ -65,11 +65,19 @@ if ! grep -q 'bench_parse_kv_headers' "${SCRIPT_DIR}/common/bench_common.h"; the
 fi
 pass "bench_common.h removes dead wrappers and provides bench_parse_kv_headers"
 
-for harness in nghttp2/bench.c ls-hpack/bench.c hyperium-h2/src/main.rs ntex-h2/src/main.rs xitca-web/src/main.rs; do
+for harness in nghttp2/bench.c ls-hpack/bench.c common/h2_harness.rs; do
     if ! grep -q 'h2-encode' "${SCRIPT_DIR}/${harness}"; then
         fail "H2 harness ${harness} must benchmark h2-encode HPACK encoding payloads"
     fi
 done
+for harness in hyperium-h2/src/main.rs ntex-h2/src/main.rs xitca-web/src/main.rs; do
+    if ! grep -q 'define_h2_harness!' "${SCRIPT_DIR}/${harness}"; then
+        fail "H2 harness ${harness} must use shared common/h2_harness.rs define_h2_harness!"
+    fi
+done
+if ! grep -q 'common/h2_harness.rs' "${SCRIPT_DIR}/run_h2_h3.sh"; then
+    fail "run_h2_h3.sh must copy common/h2_harness.rs into standalone H2-fork crates"
+fi
 if grep -q 'h2o_hpack_flatten_request' "${SCRIPT_DIR}/h2o/bench.c" || ! grep -q 'framed_request_only' "${SCRIPT_DIR}/h2o/bench.c"; then
     fail "h2o/bench.c must exclude framed h2o_hpack_flatten_request() from raw h2-encode rows"
 fi
@@ -84,7 +92,7 @@ for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/s
         fail "H3 harness ${harness} must benchmark h3-encode QPACK encoding payloads"
     fi
 done
-for harness in h2o/bench.c hyperium-h2/src/main.rs ntex-h2/src/main.rs xitca-web/src/main.rs; do
+for harness in h2o/bench.c common/h2_harness.rs; do
     if ! grep -q 'frame_header_decode' "${SCRIPT_DIR}/${harness}"; then
         fail "H2 harness ${harness} must benchmark 9-byte frame_header_decode"
     fi
