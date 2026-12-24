@@ -461,6 +461,13 @@ compact_items! {
     /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written.
     #[inline] pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> { huffman_decode_into_slice_checked(input, dst).map(|(n, _)| n) }
     #[cfg(feature = "alloc")] #[inline(never)]
+    fn huffman_decode_mid(input: &[u8], out: &mut Vec<u8>) -> Result<(), HuffmanError> {
+        let mut tmp = [0u8; 1032];
+        let n = huffman_decode_into_slice(input, &mut tmp)?;
+        out.extend_from_slice(&tmp[..n]);
+        Ok(())
+    }
+    #[cfg(feature = "alloc")] #[inline(never)]
     fn huffman_decode_chunked(input: &[u8], out: &mut Vec<u8>, rem_limit: usize) -> Result<(), HuffmanError> {
         let mut buf = [0u8; 64];
         decode_core::<true>(input, &mut buf, rem_limit, |chunk| out.extend_from_slice(chunk)).map(|_| ())
@@ -470,11 +477,14 @@ compact_items! {
     pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError> {
         let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
         let rem_limit = max_out_len.saturating_sub(old_len);
-        if max_possible <= 256 && rem_limit >= max_possible {
-            let mut tmp = [0u8; 256];
-            let n = huffman_decode_into_slice(input, &mut tmp)?;
-            out.extend_from_slice(&tmp[..n]);
-            return Ok(());
+        if rem_limit >= max_possible {
+            if max_possible <= 256 {
+                let mut tmp = [0u8; 264];
+                let n = huffman_decode_into_slice(input, &mut tmp)?;
+                out.extend_from_slice(&tmp[..n]);
+                return Ok(());
+            }
+            if max_possible <= 1024 { return huffman_decode_mid(input, out); }
         }
         out.reserve(max_possible.min(rem_limit));
         write_atomic(out, |o| huffman_decode_chunked(input, o, rem_limit)).map(|_| ())

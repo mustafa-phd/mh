@@ -228,8 +228,33 @@ compact_items! {
             let (ns, vs) = (self.append_bytes(name), self.append_bytes(value));
             self.push_span_header(Header { name: ns, value: vs }, static_name, static_val, never_indexed);
         }
+        #[cold]
+        #[inline(never)]
+        fn push_slow(&mut self, name: &[u8], value: &[u8]) {
+            let (ns, vs) = (self.append_bytes(name), self.append_bytes(value));
+            let hdr = Header { name: ns, value: vs };
+            let i = self.inline_hdr_len;
+            if self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
+                (self.inline_headers[i], self.inline_hdr_len) = (hdr, i + 1);
+            } else {
+                if self.heap_headers.is_empty() { self.spill_headers(); }
+                self.heap_headers.push(hdr);
+            }
+        }
         /// Appends a `(name, value)` pair with default (non-static, indexable) flags.
-        #[inline] pub fn push(&mut self, name: &[u8], value: &[u8]) { self.push_with_flags(name, value, false, false, false); }
+        #[inline]
+        pub fn push(&mut self, name: &[u8], value: &[u8]) {
+            let (nl, vl, start, i) = (name.len(), value.len(), self.inline_buf_len, self.inline_hdr_len);
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && let Some(total) = nl.checked_add(vl) && start + total <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
+                let voff = start + nl;
+                if nl <= 32 { copy_short_inline(&mut self.inline_buf[start..voff], name); } else { self.inline_buf[start..voff].copy_from_slice(name); }
+                if vl <= 32 { copy_short_inline(&mut self.inline_buf[voff..start + total], value); } else { self.inline_buf[voff..start + total].copy_from_slice(value); }
+                (self.inline_buf_len, self.inline_hdr_len) = (start + total, i + 1);
+                self.inline_headers[i] = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: voff as u32, len: vl as u32 } };
+                return;
+            }
+            self.push_slow(name, value);
+        }
         #[cold]
         #[inline(never)]
         fn push_packed_pair_slow(&mut self, pair: &[u8], name_len: usize, flags: u8) {
@@ -726,23 +751,110 @@ compact_items! {
             Ok(())
         }
     }
+    #[inline(always)]
+    const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize {
+        let r = ((key ^ seed) as u128).wrapping_mul(seed as u128);
+        (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask
+    }
+    #[inline(always)]
+    fn find_key_slot(keys: &[u64], seed: u64, key: u64) -> Option<usize> {
+        if keys.is_empty() { return None; }
+        let mask = keys.len() - 1;
+        let mut i = int_bucket(key, seed, mask);
+        loop {
+            let k = keys[i];
+            if k == key { return Some(i); }
+            if k == INTMAP_EMPTY { return None; }
+            i = (i + 1) & mask;
+        }
+    }
     /// Lazily allocated O(1) open-addressed integer set keyed by `u64`.
     #[derive(Clone, Debug, Default)]
-    pub struct IntSet { inner: IntMap<()> }
+    pub struct IntSet { keys: Vec<u64>, has_max: bool, len: usize, seed: u64 }
     impl IntSet {
         /// Creates an empty [`IntSet`].
-        #[inline(always)] pub const fn new() -> Self { Self { inner: IntMap::new() } }
+        #[inline(always)] pub const fn new() -> Self { Self { keys: Vec::new(), has_max: false, len: 0, seed: 0 } }
         /// Creates an empty [`IntSet`] with an explicit deterministic `seed`.
-        #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { inner: IntMap::with_seed(seed) } }
+        #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), has_max: false, len: 0, seed: splitmix64(seed) | 1 } }
         /// Returns the number of keys in this set.
-        #[inline(always)] pub const fn len(&self) -> usize { self.inner.len() }
+        #[inline(always)] pub const fn len(&self) -> usize { self.len }
         /// Returns `true` if this set is empty.
-        #[inline(always)] pub const fn is_empty(&self) -> bool { self.inner.is_empty() }
+        #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
         /// Returns `true` if `key` is in this set.
-        #[inline(always)] pub fn contains(&self, key: u64) -> bool { self.inner.contains_key(key) }
+        #[inline(always)]
+        pub fn contains(&self, key: u64) -> bool {
+            if self.len == 0 { return false; }
+            if key == INTMAP_EMPTY { return self.has_max; }
+            find_key_slot(&self.keys, self.seed, key).is_some()
+        }
+        #[cold]
+        #[inline(never)]
+        fn grow(&mut self) {
+            if self.seed == 0 { self.seed = next_intmap_seed(); }
+            let new_cap = (self.keys.len() * 2).max(16);
+            let (mut next_keys, mask, seed) = (vec![INTMAP_EMPTY; new_cap], new_cap - 1, self.seed);
+            for &k in &self.keys {
+                if k != INTMAP_EMPTY {
+                    let mut i = int_bucket(k, seed, mask);
+                    while next_keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
+                    next_keys[i] = k;
+                }
+            }
+            self.keys = next_keys;
+        }
         /// Inserts `key`, returning `true` if it was newly added.
-        #[inline] pub fn insert(&mut self, key: u64) -> bool { self.inner.insert(key, ()).is_none() }
+        #[inline]
+        pub fn insert(&mut self, key: u64) -> bool {
+            if key == INTMAP_EMPTY {
+                if self.has_max { return false; }
+                (self.has_max, self.len) = (true, self.len + 1);
+                return true;
+            }
+            if !self.keys.is_empty() {
+                let mask = self.keys.len() - 1;
+                let mut i = int_bucket(key, self.seed, mask);
+                loop {
+                    let k = self.keys[i];
+                    if k == key { return false; }
+                    if k == INTMAP_EMPTY {
+                        if (self.len + 1) * 4 <= self.keys.len() * 3 {
+                            (self.keys[i], self.len) = (key, self.len + 1);
+                            return true;
+                        }
+                        break;
+                    }
+                    i = (i + 1) & mask;
+                }
+            }
+            self.grow();
+            let mask = self.keys.len() - 1;
+            let mut i = int_bucket(key, self.seed, mask);
+            while self.keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
+            (self.keys[i], self.len) = (key, self.len + 1);
+            true
+        }
         /// Removes `key`, returning `true` if it was present.
-        #[inline] pub fn remove(&mut self, key: u64) -> bool { self.inner.remove(key).is_some() }
+        #[inline]
+        pub fn remove(&mut self, key: u64) -> bool {
+            if key == INTMAP_EMPTY {
+                if !self.has_max { return false; }
+                (self.has_max, self.len) = (false, self.len - 1);
+                return true;
+            }
+            let Some(i) = find_key_slot(&self.keys, self.seed, key) else { return false };
+            let (mask, seed) = (self.keys.len() - 1, self.seed);
+            (self.keys[i], self.len) = (INTMAP_EMPTY, self.len - 1);
+            let (mut hole, mut cur) = (i, (i + 1) & mask);
+            while self.keys[cur] != INTMAP_EMPTY {
+                let k = self.keys[cur];
+                let home = int_bucket(k, seed, mask);
+                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                    (self.keys[hole], self.keys[cur]) = (k, INTMAP_EMPTY);
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            true
+        }
     }
 }

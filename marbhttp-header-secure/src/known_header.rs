@@ -67,64 +67,60 @@ pub struct IndexedHeaderValuesIter<'a> {
 }
 
 compact_items! {
-    #[inline(always)] fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
+    const PHF_EMPTY: u16 = 0xFFFF;
+    const PHF_MUL: u32 = 0x9e37_88b5;
+    #[inline(always)]
+    const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
+        let k = (len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24);
+        (k.wrapping_mul(PHF_MUL) >> 24) as usize
+    }
+    struct KnownTable {
+        phf: [u16; 256],
+        rows: [[u8; 32]; KnownHeader::COUNT],
+    }
+    const KNOWN_TABLE: KnownTable = {
+        let (mut phf, mut rows, mut id) = ([PHF_EMPTY; 256], [[0u8; 32]; KnownHeader::COUNT], 0usize);
+        while id < KnownHeader::COUNT {
+            let b = KnownHeader::NAMES[id].as_bytes();
+            let len = b.len();
+            assert!(len >= 2 && len <= 32);
+            let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]);
+            assert!(phf[slot] == PHF_EMPTY);
+            phf[slot] = (id as u16) | ((len as u16) << 8);
+            let mut j = 0;
+            while j < len { (rows[id][j], j) = (b[j], j + 1); }
+            id += 1;
+        }
+        KnownTable { phf, rows }
+    };
+    #[inline(always)] fn eq_known_lower8(a: &[u8], b: &[u8; 32], off: usize) -> bool {
         let (wa, wb) = (u64::from_ne_bytes(a[off..off + 8].try_into().unwrap()), u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()));
         (wa | ((wb & 0x4040_4040_4040_4040) >> 1)) == wb
     }
-    #[inline(always)] fn eq_known_lower4(a: &[u8], b: &[u8], off: usize) -> bool {
+    #[inline(always)] fn eq_known_lower4(a: &[u8], b: &[u8; 32], off: usize) -> bool {
         let (wa, wb) = (u32::from_ne_bytes(a[off..off + 4].try_into().unwrap()), u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()));
         (wa | ((wb & 0x4040_4040) >> 1)) == wb
     }
-    #[inline(always)] fn eq_known_lower(a: &[u8], b: &[u8]) -> bool {
-        let len = b.len();
+    #[inline(always)] fn eq_known_lower_row(a: &[u8], row: &[u8; 32], len: usize) -> bool {
         if len >= 8 {
-            if len <= 16 { eq_known_lower8(a, b, 0) & eq_known_lower8(a, b, len - 8) }
-            else if len <= 24 { eq_known_lower8(a, b, 0) & eq_known_lower8(a, b, 8) & eq_known_lower8(a, b, len - 8) }
-            else { eq_known_lower8(a, b, 0) & eq_known_lower8(a, b, 8) & eq_known_lower8(a, b, 16) & eq_known_lower8(a, b, len - 8) }
-        } else if len >= 4 { eq_known_lower4(a, b, 0) & eq_known_lower4(a, b, len - 4) }
-        else { ((a[0] | 0x20) == b[0]) & ((a[1] | 0x20) == b[1]) & ((a[len - 1] | 0x20) == b[len - 1]) }
+            if len <= 16 { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, len - 8) }
+            else if len <= 24 { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, len - 8) }
+            else { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, 16) & eq_known_lower8(a, row, len - 8) }
+        } else if len >= 4 { eq_known_lower4(a, row, 0) & eq_known_lower4(a, row, len - 4) }
+        else { ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1]) }
     }
 
     /// Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive).
     #[inline]
     pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
-        use KnownHeader::*;
-        let cand = match name.len() {
-            2 => Te,
-            3 => match name[0] | 0x20 { b'a' => Age, b'v' => Via, _ => return None },
-            4 => return match u32::from_le_bytes(name[..4].try_into().unwrap()) | 0x2020_2020 {
-                x if x == u32::from_le_bytes(*b"host") => Some(Host), x if x == u32::from_le_bytes(*b"date") => Some(Date),
-                x if x == u32::from_le_bytes(*b"etag") => Some(ETag), x if x == u32::from_le_bytes(*b"from") => Some(From),
-                x if x == u32::from_le_bytes(*b"link") => Some(Link), x if x == u32::from_le_bytes(*b"vary") => Some(Vary),
-                _ => None,
-            },
-            5 => match name[0] | 0x20 { b'a' => Allow, b'r' => Range, _ => return None },
-            6 => match name[0] | 0x20 { b'a' => Accept, b'c' => Cookie, b'e' => Expect, b'o' => Origin, b'p' => Pragma, b's' => Server, _ => return None },
-            7 => match name[0] | 0x20 { b'a' => AltSvc, b'e' => Expires, b'r' => Referer, b't' => Trailer, b'u' => Upgrade, _ => return None },
-            8 => match name[3] | 0x20 { b'a' => Location, b'm' => IfMatch, b'r' => IfRange, _ => return None },
-            9 => Forwarded,
-            10 => match name[0] | 0x20 { b'c' => Connection, b's' => SetCookie, b'u' => UserAgent, _ => return None },
-            11 => RetryAfter,
-            12 => match name[0] | 0x20 { b'c' => ContentType, b'm' => MaxForwards, _ => return None },
-            13 => match (name[0] | 0x20, name[1] | 0x20) {
-                (b'a', b'c') => AcceptRanges, (b'a', b'u') => Authorization, (b'c', b'a') => CacheControl,
-                (b'c', b'o') => ContentRange, (b'i', b'f') => IfNoneMatch, (b'l', b'a') => LastModified, _ => return None,
-            },
-            14 => match name[0] | 0x20 { b'a' => AcceptCharset, b'c' => ContentLength, b'h' => Http2Settings, _ => return None },
-            15 => match name[7] | 0x20 { b'e' => AcceptEncoding, b'l' => AcceptLanguage, b'r' => XForwardedFor, _ => return None },
-            16 => match (name[0] | 0x20, name[8] | 0x20, name[9] | 0x20) {
-                (b'c', b'e', b'n') => ContentEncoding, (b'c', b'l', b'a') => ContentLanguage, (b'c', b'l', b'o') => ContentLocation, (b'w', b'e', b'n') => WwwAuthenticate, _ => return None,
-            },
-            17 => match name[0] | 0x20 { b'i' => IfModifiedSince, b't' => TransferEncoding, b'x' => XForwardedProto, _ => return None },
-            18 => ProxyAuthenticate,
-            19 => match name[0] | 0x20 { b'c' => ContentDisposition, b'i' => IfUnmodifiedSince, b'p' => ProxyAuthorization, _ => return None },
-            22 => AccessControlMaxAge, 25 => StrictTransportSecurity, 27 => AccessControlAllowOrigin,
-            28 => match name[21] | 0x20 { b'h' => AccessControlAllowHeaders, b'm' => AccessControlAllowMethods, _ => return None },
-            29 => match name[15] | 0x20 { b'e' => AccessControlExposeHeaders, b'r' => AccessControlRequestMethod, _ => return None },
-            30 => AccessControlRequestHeaders, 32 => AccessControlAllowCredentials,
-            _ => return None,
-        };
-        eq_known_lower(name, cand.as_bytes()).then_some(cand)
+        let len = name.len();
+        if !(2..=32).contains(&len) { return None; }
+        let tail2 = u16::from_le_bytes(name[len - 2..].try_into().unwrap()) | 0x2020;
+        let k = (len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16);
+        let entry = KNOWN_TABLE.phf[(k.wrapping_mul(PHF_MUL) >> 24) as usize];
+        if (entry >> 8) as usize != len { return None; }
+        let id = (entry & 0x3F) as usize;
+        eq_known_lower_row(name, &KNOWN_TABLE.rows[id], len).then_some(KnownHeader::ALL[id])
     }
 
     impl HeaderIndex {
