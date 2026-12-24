@@ -3,6 +3,30 @@
 Standalone secure HEAD validation for marbhttp-header. Zero runtime
 dependencies, MSRV 1.89, `no_std` when the `std` feature is off.
 
+## Quickstart
+
+```rust
+use marbhttp_header_secure::{validate_request_headers_strict, Header, SecureConfig, Span};
+
+let raw = b"POST /v1/orders HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 12\r\n\r\n";
+let headers = [
+    Header { name: Span { off: 26, len: 4 }, value: Span { off: 32, len: 15 } },
+    Header { name: Span { off: 49, len: 14 }, value: Span { off: 65, len: 2 } },
+];
+let cfg = SecureConfig::new();
+let meta = validate_request_headers_strict(
+    raw,
+    &headers,
+    &cfg,
+    Some(Span { off: 5, len: 10 }),
+    1,
+    Some(Span { off: 0, len: 4 }),
+).unwrap();
+assert_eq!(meta.content_length, Some(12));
+assert!(!meta.is_chunked);
+assert!(meta.should_keep_alive_request(1));
+```
+
 ## What it is
 
 The secure implementation lives ONLY here. `marbhttp-header` depends on

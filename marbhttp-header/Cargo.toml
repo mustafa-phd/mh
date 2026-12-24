@@ -16,12 +16,15 @@ edition = "2024"
 # use an older crate version.
 rust-version = "1.89"
 
+[package.metadata.docs.rs]
+features = ["std"]
+
 [features]
 default = ["std"]
 std = ["marbhttp-header-secure/std"]
 
 [dependencies]
-marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1.0", default-features = false }
+marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false }
 
 [lib]
 bench = false

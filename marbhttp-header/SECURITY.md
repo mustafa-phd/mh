@@ -51,10 +51,9 @@ mislabelled.
 
 ### NORMAL = `span::parse_request`, syntax-only full parse
 
-Normal parses ALL headers into spans. Its checklist, each
-covered by a test in `span/mod.rs` (`secure_and_tier_tests::
-normal_mode_checklist` and the
-differential tests around it):
+Normal parses ALL headers into spans (`marbhttp-header/src/span.rs`).
+Its checklist, each covered by tests in `marbhttp-header/tests/suite.rs`
+(and the differential tests around it):
 
 - Method: any token method (tchar bytes ended by one
   space). The 9-method whitelist (GET POST HEAD PUT

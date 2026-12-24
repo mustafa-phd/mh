@@ -4,6 +4,22 @@ Secure body decoder for marbhttp-header ONLY. Zero runtime
 dependencies beyond `marbhttp-body` and `marbhttp-header-secure`,
 MSRV 1.89, `no_std` when the `std` feature is off.
 
+## Quickstart
+
+```rust
+use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
+
+let cfg = SecureBodyConfig::new().with_max_body(1 << 20);
+let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Digest: sha256=ok\r\n\r\n";
+let mut body = Vec::new();
+let res = decode_secure_chunked_with_trailers(wire, &cfg, |chunk| body.extend_from_slice(chunk)).unwrap();
+assert_eq!(body, b"hello world");
+assert_eq!(res.trailers, b"X-Digest: sha256=ok\r\n");
+
+// Smuggled framing headers in trailers are rejected.
+assert!(decode_secure_chunked_with_trailers(b"0\r\nContent-Length: 5\r\n\r\n", &cfg, |_| {}).is_err());
+```
+
 ## What it is
 
 The Secure analogue of `marbhttp-body`. It takes a

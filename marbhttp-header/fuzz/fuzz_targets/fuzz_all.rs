@@ -106,12 +106,12 @@ def_items! {
     fn fuzz_parse_headers(data: &[u8]) {
         let (mut h1, mut h2, mut sh) = ([EMPTY_HEADER; 16], [EMPTY_HEADER; 16], [span::Header::default(); 16]);
         let mut req = marbhttp_header::Request::new(&mut h1);
-        if let Ok(Status::Complete(n)) = req.parse(data) {
-            if req.path.is_some_and(str::is_ascii) {
-                let mut sreq = span::RequestN::<16>::default();
-                assert_eq!((span::parse_request(data, &mut sreq), sreq.count), (Ok(n), req.headers.len()));
-                for (i, h) in req.headers.iter().enumerate() { assert_eq!(sreq.header_slice(data, i), (h.name.as_bytes(), h.value)); }
-            }
+        if let Ok(Status::Complete(n)) = req.parse(data)
+            && req.path.is_some_and(str::is_ascii)
+        {
+            let mut sreq = span::RequestN::<16>::default();
+            assert_eq!((span::parse_request(data, &mut sreq), sreq.count), (Ok(n), req.headers.len()));
+            for (i, h) in req.headers.iter().enumerate() { assert_eq!(sreq.header_slice(data, i), (h.name.as_bytes(), h.value)); }
         }
         if let Ok(Status::Complete((n, hs))) = marbhttp_header::parse_headers(data, &mut h2) {
             assert_eq!(span::parse_headers(data, &mut sh), Ok((n, hs.len())));
@@ -373,12 +373,12 @@ def_items! {
         if let Ok((qh, n)) = parse_quic_packet_header(data, 8) { assert!(n <= data.len()); chk_enc_rt!(|b: &mut Vec<u8>| encode_quic_packet_header(&qh, b), |s| encode_quic_packet_header(&qh, s), |b| parse_quic_packet_header(b, 8), qh); }
         if let Ok((ref f, c)) = parse_h3_frame(data, 65_536) {
             assert!(c > 0 && c <= data.len());
-            if let H3Frame::Settings { payload } = *f {
-                if let Ok(settings) = H3SettingsIter::new(payload).collect::<Result<Vec<_>, _>>() {
-                    let mut senc = Vec::new(); encode_h3_settings(&settings, &mut senc).unwrap();
-                    let (H3Frame::Settings { payload: rp }, _) = parse_h3_frame(&senc, 65_536).unwrap() else { unreachable!() };
-                    assert_eq!(H3SettingsIter::new(rp).collect::<Result<Vec<_>, _>>().unwrap(), settings);
-                }
+            if let H3Frame::Settings { payload } = *f
+                && let Ok(settings) = H3SettingsIter::new(payload).collect::<Result<Vec<_>, _>>()
+            {
+                let mut senc = Vec::new(); encode_h3_settings(&settings, &mut senc).unwrap();
+                let (H3Frame::Settings { payload: rp }, _) = parse_h3_frame(&senc, 65_536).unwrap() else { unreachable!() };
+                assert_eq!(H3SettingsIter::new(rp).collect::<Result<Vec<_>, _>>().unwrap(), settings);
             }
             chk_enc_rt!(|b: &mut Vec<u8>| encode_h3_frame(f, b), |s| encode_h3_frame(f, s), |b| parse_h3_frame(b, 65_536), *f);
         }
