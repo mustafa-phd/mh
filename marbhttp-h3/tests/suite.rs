@@ -659,8 +659,8 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     let saved = PeerSettings::new().with_qpack_max_table_capacity(4096).with_max_field_section_size(Some(16_384)).with_qpack_blocked_streams(8).with_enable_connect_protocol(true).with_h3_datagram(true);
     zcli.restore_zero_rtt_settings(saved).unwrap(); assert!(zcli.zero_rtt_peer_settings() == Some(saved) && !zcli.remote_settings_received() && zcli.peer_settings() == saved);
     for downgrade in [mk_settings_5(2048, 16_384, 8, 1, 1), mk_settings_5(4096, 8192, 8, 1, 1), mk_settings_5(4096, 16_384, 4, 1, 1), mk_settings_5(4096, 16_384, 8, 0, 1), mk_settings_5(4096, 16_384, 8, 1, 0)] { let mut c = cli();
-    c.restore_zero_rtt_settings(saved).unwrap(); err_code!(c.feed_control_frame(&downgrade), H3Error::SettingsError, H3ErrorCode::SettingsError); } zcli.feed_control_frame(&mk_settings_5(8192, 32_768, 16, 1, 1)).unwrap();
-    assert!(zcli.remote_settings_received() && zcli.peer_settings().qpack_max_table_capacity == 8192); err_code!(zcli.restore_zero_rtt_settings(saved), H3Error::SettingsError, H3ErrorCode::SettingsError);
+    c.restore_zero_rtt_settings(saved).unwrap(); err_code!(c.feed_control_frame(&downgrade), H3Error::SettingsError, H3ErrorCode::SettingsError); } zcli.feed_control_frame(&mk_settings_5(4096, 32_768, 16, 1, 1)).unwrap();
+    assert!(zcli.remote_settings_received() && zcli.peer_settings().qpack_max_table_capacity == 4096); err_code!(zcli.restore_zero_rtt_settings(saved), H3Error::SettingsError, H3ErrorCode::SettingsError);
     let (mut dg_wire, mut srv_dg) = (Vec::new(), srv_cfg(H3Config::new().with_enable_h3_datagram(true))); encode_h3_datagram(0, b"early-dg", &mut dg_wire).unwrap();
     assert!(!srv_dg.remote_settings_received() && srv_dg.feed_datagram(&dg_wire).unwrap() == H3Event::Datagram { stream_id: 0, payload: b"early-dg" }); srv_dg.feed_control_frame(&mk_settings(&[])).unwrap();
     err_code!(srv_dg.feed_datagram(&dg_wire), H3Error::SettingsError, H3ErrorCode::SettingsError); err_code!(srv().feed_datagram(&dg_wire), H3Error::SettingsError, H3ErrorCode::SettingsError);
@@ -748,7 +748,7 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     for bad in [&[0x02u8, 0x00, 0xd1][..], &[0x03, 0x00, 0x81]] { err_code!(warm_dec.decode_field_section(bad, &mut sc, 16_384), H3Error::QpackDecompressionFailed, H3ErrorCode::QpackDecompressionFailed); }
     assert_eq!(warm_dec.decode_field_section(&[0x03, 0x00, 0x80], &mut sc, 16_384).unwrap(), 2); let mut c0 = H3Connection::new(H3Config::new().with_role(H3Role::Client).with_qpack_max_table_capacity(4096));
     c0.lifecycle_mut().on_handshake_alpn(ALPN_H3).unwrap(); c0.lifecycle_mut().on_zero_rtt_packet(&QuicPacketHeader::ZeroRtt { version: QUIC_VERSION_1, dcid: b"\x01", scid: b"\x02", payload_len: 10, pn_len: 1 }).unwrap();
-    c0.restore_zero_rtt_settings(PeerSettings::default().with_qpack_max_table_capacity(1024)).unwrap(); assert_eq!(c0.encoder().dynamic_table().capacity(), 1024); c0.lifecycle_mut().confirm_handshake().unwrap();
+    c0.restore_zero_rtt_settings(PeerSettings::default().with_qpack_max_table_capacity(0)).unwrap(); assert_eq!(c0.encoder().dynamic_table().capacity(), 0); c0.lifecycle_mut().confirm_handshake().unwrap();
     c0.feed_control_frame(&mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, 4096)])).unwrap(); assert_eq!(c0.encoder().dynamic_table().capacity(), 4096); let (mut drv, mut tr) = drv_tr(c0); drv.set_local_qpack_encoder_stream(6);
     drv.send_request(&mut tr, 0, &hdrs, None, true).unwrap(); let qenc_bytes = tr.uni_bytes(6); let mut peer_dec = QpackDecoder::new(4096, 4); peer_dec.feed_encoder_stream(&qenc_bytes[1..]).unwrap();
     assert!(!qenc_bytes.is_empty() && qenc_bytes[0] == 0x02 && peer_dec.dynamic_table().capacity() == 4096); }
