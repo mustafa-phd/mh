@@ -1090,12 +1090,13 @@ fn p1_error_latching_premature_eof_and_rfc9112_response_framing() {
     }
 
     // 2. Premature EOF latches Incomplete terminally on ChunkedDecoder, InPlaceChunkedDecoder, and BodyDecoder.
-    for partial in [b"".as_slice(), b"5\r\nhel", b"0\r\nX-A: 1\r\n"] {
+    for partial in [b"".as_slice(), b"5\r\nhel", b"5\r\nhello", b"0\r\nX-A: 1\r\n"] {
         let (mut ch, mut ip, mut bd) = (ChunkedDecoder::new(cfg), InPlaceChunkedDecoder::new(cfg), BodyDecoder::new(F::Chunked, cfg).unwrap());
         let (_, _, _) = (ch.step(partial), ip.step(&mut partial.to_vec()), bd.step(partial));
         assert_eq!((ch.finish_eof(), ip.finish_eof(), bd.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
         assert_eq!((ch.step(b"0\r\n\r\n"), ip.step(&mut b"0\r\n\r\n".to_vec()), bd.step(b"0\r\n\r\n")), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
         assert_eq!((ch.finish_eof(), ip.finish_eof(), bd.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+        assert!(!ch.is_done() && !ip.is_done() && !bd.is_done() && bd.is_errored() && !bd.can_keep_alive());
         ch.reset();
         ip.reset();
         bd.reset(F::Chunked).unwrap();
@@ -1108,11 +1109,15 @@ fn p1_error_latching_premature_eof_and_rfc9112_response_framing() {
     let cl_h = [marbhttp_header::Header { name: "Content-Length", value: b"5" }];
     let te_h = [marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }];
     for code in [100u16, 101, 103, 199, 204] {
+        assert_eq!(framing_from_response_headers(&[], 1, code, M::Other), Ok(F::NoBody));
         assert_eq!(framing_from_response_headers(&cl_h, 1, code, M::Other), Err(E::FramingConflict));
         assert_eq!(framing_from_response_headers(&te_h, 1, code, M::Other), Err(E::FramingConflict));
+        assert_eq!(BodyDecoder::from_response_headers(&cl_h, 1, code, M::Other, cfg).unwrap_err(), E::FramingConflict);
+        assert_eq!(BodyDecoder::from_response_headers(&te_h, 1, code, M::Other, cfg).unwrap_err(), E::FramingConflict);
     }
     assert_eq!(framing_from_response_headers(&cl_h, 1, 304, M::Other), Ok(F::NoBody));
     assert_eq!(framing_from_response_headers(&te_h, 1, 304, M::Other), Err(E::FramingConflict));
+    assert_eq!(BodyDecoder::from_response_headers(&te_h, 1, 304, M::Other, cfg).unwrap_err(), E::FramingConflict);
     let mut r304_te = marbhttp_header::span::Response::default();
     let raw304_te = b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n";
     marbhttp_header::span::parse_response(raw304_te, &mut r304_te).unwrap();

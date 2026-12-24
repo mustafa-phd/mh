@@ -503,12 +503,14 @@ fn cycle16_wave2_secure_hardening_and_regressions() {
         (b"0\r\nX_Under: 1\r\n\r\n", E::TrailerUnderscore),
         (b"0\r\nBad;Name: 1\r\n\r\n", E::TrailerMalformedName),
         (b"0\r\nX-Val: a\x01b\r\n\r\n", E::TrailerMalformedValue),
+        (b"0\r\nnocolon\r\n\r\n", E::MalformedTrailer),
         (b"Z\r\n", E::MalformedChunkSize),
     ] {
         let mut sc = SecureChunkedDecoder::new(strict);
         assert_eq!(sc.step(wire), Err(expected));
         assert!(!sc.is_done());
         assert_eq!(sc.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(sc.step_with_trailers(b"0\r\n\r\n", |_| {}), Err(expected));
         assert_eq!(sc.finish_eof(), Err(expected));
         sc.reset();
         assert_eq!(sc.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
@@ -521,15 +523,38 @@ fn cycle16_wave2_secure_hardening_and_regressions() {
         let mut sbd = SecureBodyDecoder::new(F::Chunked, strict).unwrap();
         assert_eq!(sbd.step(wire), Err(expected));
         assert_eq!(sbd.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(sbd.step_with_trailers(b"0\r\n\r\n", |_| {}), Err(expected));
         assert_eq!(sbd.finish_eof(), Err(expected));
     }
-    // Premature EOF latches Incomplete terminally on SecureChunkedDecoder and SecureInPlaceChunkedDecoder.
-    let (mut sc_eof, mut sip_eof) = (SecureChunkedDecoder::new(strict), SecureInPlaceChunkedDecoder::new(strict));
+    let mut sip_term = SecureInPlaceChunkedDecoder::new(strict);
+    assert_eq!(sip_term.step(&mut b"5\r\nhelloXX".to_vec()), Err(E::MissingChunkTerminator));
+    assert_eq!(sip_term.step(&mut b"0\r\n\r\n".to_vec()), Err(E::MissingChunkTerminator));
+    assert_eq!(sip_term.finish_eof(), Err(E::MissingChunkTerminator));
+
+    // Premature EOF latches Incomplete terminally on SecureChunkedDecoder, SecureInPlaceChunkedDecoder, and SecureBodyDecoder.
+    let (mut sc_eof, mut sip_eof, mut sbd_eof) = (SecureChunkedDecoder::new(strict), SecureInPlaceChunkedDecoder::new(strict), SecureBodyDecoder::new(F::Chunked, strict).unwrap());
     assert_eq!(sc_eof.step(b"5\r\nhel"), Ok(Step::Data { data: b"hel", consumed: 6 }));
     assert_eq!(sip_eof.step(&mut b"5\r\nhel".to_vec()), Ok(InPlaceStep::Incomplete { written: 3, consumed: 6 }));
-    assert_eq!((sc_eof.finish_eof(), sip_eof.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete)));
-    assert_eq!((sc_eof.step(b"lo\r\n0\r\n\r\n"), sip_eof.step(&mut b"lo\r\n0\r\n\r\n".to_vec())), (Err(E::Incomplete), Err(E::Incomplete)));
-    assert_eq!((sc_eof.finish_eof(), sip_eof.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete)));
+    assert_eq!(sbd_eof.step(b"5\r\nhel"), Ok(Step::Data { data: b"hel", consumed: 6 }));
+    assert_eq!((sc_eof.finish_eof(), sip_eof.finish_eof(), sbd_eof.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+    assert_eq!((sc_eof.step(b"lo\r\n0\r\n\r\n"), sip_eof.step(&mut b"lo\r\n0\r\n\r\n".to_vec()), sbd_eof.step(b"lo\r\n0\r\n\r\n")), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+    assert_eq!((sc_eof.finish_eof(), sip_eof.finish_eof(), sbd_eof.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+
+    // O(1) obfuscated lookup: every forbidden trailer with scattered underscores is blocked; scope separation preserved.
+    let lenient = C::new().with_strict_no_underscores(false);
+    for &name in ALL_FORBIDDEN {
+        let mut scattered = Vec::with_capacity(name.len() * 2 + 2);
+        scattered.push(b'_');
+        for &b in name {
+            scattered.push(b);
+            scattered.push(b'_');
+        }
+        assert_eq!(validate_trailers(&[scattered.as_slice(), b": v\r\n"].concat(), &lenient), Err(E::TrailerFramingHeader));
+    }
+    assert_eq!(framing_from_secure_headers([(b"C_o_o_k_i_e".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient), Ok(F::NoBody));
+    assert_eq!(framing_from_secure_headers([(b"___".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient), Ok(F::NoBody));
+    assert_eq!(validate_trailers(b"___: 1\r\n", &lenient), Ok(()));
+    assert_eq!(validate_trailers(b"X_Very_Long_Custom_Trailer_Name_Exceeding_24_Chars: 1\r\n", &lenient), Ok(()));
 
     let empty_hdrs: [(&[u8], &[u8]); 0] = [];
     let d101 = SecureBodyDecoder::from_response_headers(empty_hdrs, 1, 101, M::Other, strict).unwrap();

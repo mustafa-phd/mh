@@ -52,37 +52,24 @@ items! {
         }
     }
     const STRESS_RESET_ITERS: usize = 64;
-    struct StressRunner { conn: H2Connection, cfg: H2Config, wire: Vec<u8>, stream_slots: Vec<(usize, u32)>, iters: usize, next_sid: u32 }
+    struct StressRunner { conn: H2Connection, cfg: H2Config, wire: Vec<u8>, stream_slots: Vec<(usize, u32)>, reset_iters: usize, sid_stride: u32, iters: usize, next_sid: u32 }
     impl StressRunner {
-        fn new(wire: &[u8], cfg: H2Config) -> Self {
-            let cfg = if cfg.max_concurrent_streams < (STRESS_RESET_ITERS * 8) as u32 {
-                cfg.with_max_concurrent_streams((STRESS_RESET_ITERS * 8) as u32)
-            } else {
-                cfg
-            };
+        fn new(wire: &[u8], cfg: H2Config, reset_iters: usize, sid_stride: u32) -> Self {
+            let min_s = (reset_iters * (sid_stride as usize / 2)) as u32;
+            let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg };
             let (mut pos, mut slots) = (0usize, Vec::with_capacity(16));
             while pos + 9 <= wire.len() {
                 let h = FrameHeader::decode(&wire[pos..pos + 9]).unwrap();
-                if h.stream_id != 0 {
-                    slots.push((pos + 5, (h.stream_id - 1) / 2));
-                }
+                if h.stream_id != 0 { slots.push((pos + 5, (h.stream_id - 1) / 2)); }
                 pos += 9 + h.length as usize;
             }
-            Self { conn: H2Connection::new(cfg), cfg, wire: wire.to_vec(), stream_slots: slots, iters: 0, next_sid: 1 }
+            Self { conn: H2Connection::new(cfg), cfg, wire: wire.to_vec(), stream_slots: slots, reset_iters, sid_stride, iters: 0, next_sid: 1 }
         }
         fn step(&mut self) -> usize {
-            if self.iters >= STRESS_RESET_ITERS {
-                self.conn = H2Connection::new(self.cfg);
-                self.iters = 0;
-                self.next_sid = 1;
-            }
+            if self.iters >= self.reset_iters { (self.conn, self.iters, self.next_sid) = (H2Connection::new(self.cfg), 0, 1); }
             let base = self.next_sid;
-            for &(off, slot) in &self.stream_slots {
-                let sid = (base + slot * 2) & 0x7fff_ffff;
-                self.wire[off..off + 4].copy_from_slice(&sid.to_be_bytes());
-            }
-            self.next_sid += 16;
-            self.iters += 1;
+            for &(off, slot) in &self.stream_slots { self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes()); }
+            (self.next_sid, self.iters) = (self.next_sid + self.sid_stride, self.iters + 1);
             let (mut pos, mut acc) = (0, 0usize);
             while pos < self.wire.len() {
                 let (ev, n) = self.conn.feed_frame(black_box(&self.wire[pos..])).unwrap();
@@ -92,7 +79,7 @@ items! {
             pos + acc
         }
     }
-    fn run_stress_conn(wire: &[u8], cfg: H2Config) -> usize { StressRunner::new(wire, cfg).step() }
+    fn run_stress_conn(wire: &[u8], cfg: H2Config) -> usize { StressRunner::new(wire, cfg, STRESS_RESET_ITERS, 16).step() }
     fn decode_frame_seq(wire: &[u8]) -> usize {
         let (mut pos, mut acc) = (0, 0usize);
         while pos < wire.len() {
@@ -150,24 +137,8 @@ items! {
         r.run("hpack_encode_warm_dyn", "hpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_buf.clear(); enc_dyn.encode_into(black_box(REQ_HEADERS), &mut enc_buf); enc_buf.len() });
         let (sec_cfg, h2_cfg) = (SecureConfig::new(), H2Config::new());
         r.run("hpack_validate", "hpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || { dec_lit.decode_into(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); let h = validate_h2_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.content_length.unwrap_or(0) as usize });
-        let e2e_cfg = h2_cfg.with_max_concurrent_streams(256);
-        let (mut e2e_conn, mut e2e_wire, data_off, mut e2e_iters, mut e2e_sid) = (H2Connection::new(e2e_cfg), p.stream_wire.clone(), 9 + p.lit_block.len(), 0usize, 1u32);
-        r.run("e2e_h2_conn", "e2e H2Connection (HEADERS+HPACK+sec+DATA)", p.stream_wire.len(), 1, || {
-            if e2e_iters >= 256 {
-                e2e_conn = H2Connection::new(e2e_cfg);
-                e2e_iters = 0;
-                e2e_sid = 1;
-            }
-            let sid_bytes = (e2e_sid & 0x7fff_ffff).to_be_bytes();
-            e2e_wire[5..9].copy_from_slice(&sid_bytes);
-            e2e_wire[data_off + 5..data_off + 9].copy_from_slice(&sid_bytes);
-            e2e_sid += 2;
-            e2e_iters += 1;
-            let (ev1, n1) = e2e_conn.feed_frame(black_box(&e2e_wire)).unwrap();
-            let (ev2, n2) = e2e_conn.feed_frame(black_box(&e2e_wire[n1..])).unwrap();
-            match (ev1, ev2) { (H2Event::RequestHeaders { head, .. }, H2Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() }
-        });
-        let mut stress_runner = StressRunner::new(&p.stress_wire, h2_cfg);
+        let (mut e2e_runner, mut stress_runner) = (StressRunner::new(&p.stream_wire, h2_cfg, 256, 2), StressRunner::new(&p.stress_wire, h2_cfg, STRESS_RESET_ITERS, 16));
+        r.run("e2e_h2_conn", "e2e H2Connection (HEADERS+HPACK+sec+DATA)", p.stream_wire.len(), 1, || e2e_runner.step());
         r.run("h2_stress_multistream", "stress 8-stream interleaved H2Connection", p.stress_wire.len(), 1, || stress_runner.step());
         r.run("h2c_detect_preface", "h2c detect_cleartext_protocol (preface)", CLIENT_PREFACE.len(), 16, || usize::from(detect_cleartext_protocol(black_box(CLIENT_PREFACE)) == CleartextProtocol::H2cPriorKnowledge));
         r.run("h2c_detect_http1", "h2c detect_cleartext_protocol (HTTP/1.1)", HTTP1_UPGRADE.len(), 16, || usize::from(detect_cleartext_protocol(black_box(HTTP1_UPGRADE)) == CleartextProtocol::Http1));
@@ -209,7 +180,7 @@ mod tests {
         #[test] fn h2_stress_runner_resets_every_64_iterations() {
             let p = H2Payloads::build();
             let exp = p.stress_wire.len() + 8 * (REQ_HEADERS.len() + 64);
-            let mut sr = StressRunner::new(&p.stress_wire, H2Config::new());
+            let mut sr = StressRunner::new(&p.stress_wire, H2Config::new(), STRESS_RESET_ITERS, 16);
             for _ in 0..(STRESS_RESET_ITERS + 2) {
                 assert_eq!(sr.step(), exp);
             }

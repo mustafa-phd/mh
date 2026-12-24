@@ -34,7 +34,17 @@ def_items! {
         };
     }
     pub(crate) use def_err_enum;
-    pub(crate) static URI_MAP: [bool; 256] = { let (mut lut, mut i) = ([false; 256], 0usize); while i < 256 { lut[i] = (i >= 0x21 && i != 0x7f) || i >= 0x80; i += 1; } lut };
+    macro_rules! impl_req_target_methods {
+        () => {
+            /// Returns the typed HTTP [`Method`](crate::Method) if `self.method` is a standard HTTP method.
+            #[inline] pub fn method_enum(&self, buf: &[u8]) -> Option<crate::Method> { self.method.get(buf).and_then(crate::Method::from_bytes) }
+            /// Parses `self.path` into a zero-copy [`crate::uri::ParsedTarget`] using strict RFC 3986 rules.
+            #[inline] pub fn parse_target(&self, buf: &[u8]) -> core::result::Result<crate::uri::ParsedTarget, marbhttp_header_secure::SecureError> { crate::uri::parse_target(buf, self.path) }
+            /// Parses `self.path` into a zero-copy [`crate::uri::ParsedTarget`] with configurable browser-target leniency.
+            #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> core::result::Result<crate::uri::ParsedTarget, marbhttp_header_secure::SecureError> { crate::uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+        };
+    }
+    pub(crate) use impl_req_target_methods;
     def_err_enum!(
         /// Syntax error returned by the compatibility HTTP/1.x parser APIs.
         pub enum Error {
@@ -133,16 +143,8 @@ def_items! {
         #[inline] pub const fn is_server_error(self) -> bool { self.0 >= 500 }
         /// Returns the canonical IANA/RFC 9110 reason phrase for common status codes.
         #[inline] pub const fn canonical_reason(self) -> Option<&'static str> {
-            Some(match self.0 {
-                100 => "Continue", 101 => "Switching Protocols", 103 => "Early Hints",
-                200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
-                301 => "Moved Permanently", 302 => "Found", 304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
-                400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
-                408 => "Request Timeout", 409 => "Conflict", 412 => "Precondition Failed", 413 => "Content Too Large",
-                416 => "Range Not Satisfiable", 426 => "Upgrade Required", 429 => "Too Many Requests",
-                500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout",
-                _ => return None,
-            })
+            let r = marbhttp_header_secure::canonical_reason(self.0);
+            if r.is_empty() { None } else { Some(r) }
         }
     }
     impl fmt::Display for StatusCode { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}", self.0) } }
@@ -504,7 +506,7 @@ pub mod range {
             ensure!(!need_one || i > start, RangeError::InvalidSyntax);
             Ok((val, i))
         }
-        #[inline(always)] fn swar_dec4_le(d: u32) -> u64 {
+        #[inline(always)] pub(crate) fn swar_dec4_le(d: u32) -> u64 {
             let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff;
             (t.wrapping_mul(0x0064_0001) >> 16) as u64
         }
@@ -625,21 +627,23 @@ pub mod range {
             #[cfg(target_arch = "x86_64")]
             if (22..=38).contains(&len) {
                 let (rem, cap, mut count, mut pos) = (len - 6, out.len(), 0usize, 0usize);
-                let (nd, dash, comma, sp) = crate::simd::range_masks_sse2(input);
+                let nd = crate::simd::range_nondigit_mask_sse2(input);
                 loop {
                     let n1 = (nd >> pos).trailing_zeros() as usize;
-                    if n1 == 0 || n1 > 8 || ((dash >> (pos + n1)) & 1) == 0 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
-                    let p2 = pos + n1 + 1;
+                    let d1 = pos + n1;
+                    if n1.wrapping_sub(1) >= 8 || d1 >= rem || input[6 + d1] != b'-' { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
+                    let p2 = d1 + 1;
                     let n2 = (nd >> p2).trailing_zeros() as usize;
-                    if n2 == 0 || n2 > 8 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
+                    if n2.wrapping_sub(1) >= 8 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
                     let (start, end) = (parse_u8_exact(input, 6 + pos, n1), parse_u8_exact(input, 6 + p2, n2));
                     if start > end || count >= cap { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
                     out[count] = ByteRangeSpec::FromTo(start, end);
                     count += 1;
                     let after = p2 + n2;
                     if after == rem { return Ok(count); }
-                    if ((comma >> after) & 1) == 0 { return parse_byte_ranges_slow(input, 6 + pos, count - 1, out); }
-                    pos = after + 1 + (((sp >> (after + 1)) & 1) as usize);
+                    if input[6 + after] != b',' { return parse_byte_ranges_slow(input, 6 + pos, count - 1, out); }
+                    let nxt = after + 1;
+                    pos = nxt + usize::from(nxt < rem && input[6 + nxt] == b' ');
                 }
             }
             let (mut i, mut count, cap) = (6usize, 0usize, out.len());
@@ -811,7 +815,7 @@ pub mod cond {
         #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then(|| d0 * 10 + d1) }
         #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> {
             let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(0x3030_3030);
-            (((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) == 0).then(|| ((w & 0xf) * 1000 + ((w >> 8) & 0xf) * 100 + ((w >> 16) & 0xf) * 10 + ((w >> 24) & 0xf)) as u16)
+            (((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) == 0).then(|| crate::range::swar_dec4_le(w) as u16)
         }
         #[inline(always)] fn parse_month(b: &[u8]) -> Option<u8> { let e = MONTH_LUT[month_hash(b[1], b[2])]; ((e & 0x00ff_ffff) == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16))).then_some((e >> 24) as u8) }
         #[inline(always)] fn days_in_month(y: u16, m: u8) -> u8 { match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + u8::from((y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)), _ => 0 } }

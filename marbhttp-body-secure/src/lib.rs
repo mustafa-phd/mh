@@ -171,9 +171,7 @@ compact_items! {
         chunks.iter().any(|c| word_has_mask(u64::from_le_bytes(*c), b'_') != 0) || rem.contains(&b'_')
     }
 
-    #[inline(always)] const fn fnv_step(h: u32, b: u8) -> u32 { (h ^ b as u32).wrapping_mul(0x0100_0193) }
-
-    // Single source of truth for RFC 9110 §6.5.1 forbidden trailer field names, O(1) exact matcher, and O(1) obfuscated hash table.
+    // Single source of truth for RFC 9110 §6.5.1 forbidden trailer field names, O(1) exact matcher, and O(1) perfect-hash obfuscated table.
     macro_rules! define_forbidden_trailers {
         ($(($l:literal, $c:literal => $($lit:literal : $mask:ident)|+)),* $(,)?) => {
             const FORBIDDEN_TRAILERS: &[(&[u8], u8)] = &[$($(($lit, $mask),)+)*];
@@ -203,22 +201,21 @@ compact_items! {
         (f, l)
     };
     type ObfEntry = ([u8; 24], u8, u8);
-    const OBF_INDEX: ([ObfEntry; FORBIDDEN_TRAILERS.len()], [u8; 128]) = {
-        let (mut entries, mut hash, mut i) = ([([0u8; 24], 0u8, 0u8); FORBIDDEN_TRAILERS.len()], [0u8; 128], 0usize);
+    // Compile-time zero-collision 256-slot perfect hash table over all 41 hyphen-stripped forbidden names.
+    const OBF_TABLE: ([ObfEntry; FORBIDDEN_TRAILERS.len()], [u8; 256]) = {
+        let (mut entries, mut idx, mut i) = ([([0u8; 24], 0u8, 0u8); FORBIDDEN_TRAILERS.len()], [0xFFu8; 256], 0usize);
         while i < FORBIDDEN_TRAILERS.len() {
             let (s, mask) = FORBIDDEN_TRAILERS[i];
-            let (mut bytes, mut len, mut h, mut j) = ([0u8; 24], 0usize, 0x811c_9dc5u32, 0usize);
+            let (mut bytes, mut len, mut h, mut j) = ([0u8; 24], 0usize, 0u8, 0usize);
             while j < s.len() {
-                if s[j] != b'-' { (bytes[len], h, len) = (s[j], fnv_step(h, s[j]), len + 1); }
+                let b = s[j];
+                if b != b'-' { (bytes[len], len, h) = (b, len + 1, (h ^ b).wrapping_mul(131)); }
                 j += 1;
             }
-            entries[i] = (bytes, len as u8, mask);
-            let mut slot = (h as usize) & 127;
-            while hash[slot] != 0 { slot = (slot + 1) & 127; }
-            hash[slot] = (i + 1) as u8;
-            i += 1;
+            assert!(idx[h as usize] == 0xFF, "obfuscated forbidden trailer hash collision");
+            (entries[i], idx[h as usize], i) = ((bytes, len as u8, mask), i as u8, i + 1);
         }
-        (entries, hash)
+        (entries, idx)
     };
 
     /// O(1) first-byte + last-byte + length bitmask prefilter for RFC 9110 §6.5.1 forbidden trailer names.
@@ -227,22 +224,19 @@ compact_items! {
         len != 0 && len < 32 && (((FORBIDDEN_LEN_MASKS.0[(name[0] & 0x1F) as usize] & FORBIDDEN_LEN_MASKS.1[(name[len - 1] & 0x1F) as usize]) >> len) & 1) != 0 && is_forbidden_trailer_match(name)
     }
 
-    /// O(1) compile-time hash lookup checking if an underscore-containing `name` matches any target in `kind` after stripping `_` and `-`.
+    /// O(1) perfect-hash lookup checking if an underscore-containing `name` matches any target in `kind` after stripping `_` and `-`.
     #[cold] #[inline(never)] fn matches_obfuscated(name: &[u8], kind: u8) -> bool {
-        let (mut buf, mut len, mut h) = ([0u8; 24], 0usize, 0x811c_9dc5u32);
-        for &b in name.iter().filter(|&&b| b != b'_' && b != b'-') {
+        let (mut buf, mut len, mut h) = ([0u8; 24], 0usize, 0u8);
+        for &b in name {
+            if b == b'_' || b == b'-' { continue; }
             if len >= buf.len() { return false; }
-            let lc = b.to_ascii_lowercase();
-            (buf[len], h, len) = (lc, fnv_step(h, lc), len + 1);
+            let lo = b.to_ascii_lowercase();
+            (buf[len], len, h) = (lo, len + 1, (h ^ lo).wrapping_mul(131));
         }
-        if len == 0 { return false; }
-        let mut slot = (h as usize) & 127;
-        while OBF_INDEX.1[slot] != 0 {
-            let (ref bytes, slen, mask) = OBF_INDEX.0[(OBF_INDEX.1[slot] - 1) as usize];
-            if slen as usize == len && bytes[..len] == buf[..len] { return (mask & kind) != 0; }
-            slot = (slot + 1) & 127;
-        }
-        false
+        let idx = OBF_TABLE.1[h as usize] as usize;
+        if len == 0 || idx >= OBF_TABLE.0.len() { return false; }
+        let (ref bytes, slen, mask) = OBF_TABLE.0[idx];
+        (mask & kind) != 0 && slen as usize == len && bytes[..len] == buf[..len]
     }
 
     #[cold] #[inline(never)] fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usize)> {
