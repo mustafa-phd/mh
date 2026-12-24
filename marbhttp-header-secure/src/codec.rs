@@ -185,7 +185,14 @@ compact_items! {
     #[inline(always)] fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
         let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
         let (is_huff, mask) = ((first & h_bit_mask) != 0, if prefix_bits == 8 { 0xff } else { (1u8 << prefix_bits) - 1 });
-        let (len, int_len) = if (first & mask) < mask { ((first & mask) as usize, 1) } else {
+        let low = first & mask;
+        let (len, int_len) = if low < mask {
+            let end = 1 + (low as usize);
+            bail_if!(buf.len() < end, StringCodecError::Incomplete);
+            return Ok((&buf[1..end], end, is_huff));
+        } else if buf.len() >= 2 && buf[1] < 0x80 {
+            ((mask as usize) + (buf[1] as usize), 2)
+        } else {
             let (len_u64, n) = prefixed_int::decode(buf, prefix_bits)?;
             (usize::try_from(len_u64).map_err(|_| StringCodecError::TooLarge)?, n)
         };
@@ -263,10 +270,13 @@ compact_items! {
     /// Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 32-byte chunks when both buffers have 32-byte tail padding.
     #[inline(always)] pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
         if len <= 32 {
-            dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]);
+            let a = *src[src_off..src_off + 32].first_chunk::<32>().unwrap();
+            dst[dst_off..dst_off + 32].copy_from_slice(&a);
         } else if len <= 64 {
-            dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]);
-            dst[dst_off + len - 32..dst_off + len].copy_from_slice(&src[src_off + len - 32..src_off + len]);
+            let a = *src[src_off..src_off + 32].first_chunk::<32>().unwrap();
+            let b = *src[src_off + len - 32..src_off + len].first_chunk::<32>().unwrap();
+            dst[dst_off..dst_off + 32].copy_from_slice(&a);
+            dst[dst_off + len - 32..dst_off + len].copy_from_slice(&b);
         } else {
             copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
         }
@@ -420,7 +430,7 @@ compact_items! {
         #[inline(always)] fn set_prov_flags(&mut self, i: usize, flags: u8) {
             if i < 16 {
                 self.inline_prov_packed |= PROV_PACK[(flags & 0x0F) as usize] << i;
-                if (flags & 16) != 0 { self.never_indexed_mask |= 1u64 << i; }
+                self.never_indexed_mask |= (((flags as u64) & 16) >> 4) << i;
             } else {
                 self.set_prov_masks_hi(i, flags);
             }
@@ -533,11 +543,13 @@ compact_items! {
             let start = self.inline_buf_len;
             if self.heap_buf.is_empty() && start.saturating_add(bound) <= FIELD_BLOCK_INLINE_BUF {
                 let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
-                let res = huffman::huffman_decode_fast_u64(raw, &mut self.inline_buf[start..start + cap]);
+                let res = huffman::huffman_decode_fast_u64(raw, &mut self.inline_buf[start..]);
                 if res != u64::MAX {
-                    let (n, flags) = ((res >> 8) as usize, res as u8);
-                    self.inline_buf_len = start + n;
-                    return Ok(Some((Span { off: start as u32, len: n as u32 }, flags)));
+                    let n = (res >> 8) as usize;
+                    if n <= cap {
+                        self.inline_buf_len = start + n;
+                        return Ok(Some((Span { off: start as u32, len: n as u32 }, res as u8)));
+                    }
                 }
                 let (n, flags) = huffman::huffman_decode_slice_fallback(raw, &mut self.inline_buf[start..start + cap])?;
                 self.inline_buf_len = start + n;
@@ -557,7 +569,22 @@ compact_items! {
         #[inline(always)] pub fn decode_string_with_flags<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), StringCodecError> {
             let (raw, end, is_huff) = split_prefixed_string(buf, PREFIX_BITS, H_BIT_MASK)?;
             if !is_huff { bail_if!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, 0)); }
-            let (span, flags) = match self.decode_huffman_inline(raw, max_add, raw.len().saturating_mul(2).min(max_add))? { Some(r) => r, None => self.decode_huffman_slow(raw, max_add)? };
+            let start = self.inline_buf_len;
+            if self.heap_buf.is_empty() && raw.len() <= ((FIELD_BLOCK_INLINE_BUF - start) >> 1) {
+                let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
+                let res = huffman::huffman_decode_fast_u64(raw, &mut self.inline_buf[start..]);
+                if res != u64::MAX {
+                    let n = (res >> 8) as usize;
+                    if n <= cap {
+                        self.inline_buf_len = start + n;
+                        return Ok((Span { off: start as u32, len: n as u32 }, end, res as u8));
+                    }
+                }
+                let (n, flags) = huffman::huffman_decode_slice_fallback(raw, &mut self.inline_buf[start..start + cap])?;
+                self.inline_buf_len = start + n;
+                return Ok((Span { off: start as u32, len: n as u32 }, end, flags));
+            }
+            let (span, flags) = self.decode_huffman_slow(raw, max_add)?;
             Ok((span, end, flags))
         }
         /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed)`.

@@ -1917,5 +1917,67 @@ th!(items
             let items: Vec<_> = fb.iter_with_flags().collect();
             assert_eq!(items, vec![(b":path".as_slice(), b"/ok".as_slice(), false), (b"authorization".as_slice(), b"Bearer tok".as_slice(), true)]);
         }
+
+        // 4. 13-bit 4x Huffman fast path (exact-sized slice, flags, 256B Vec decode) & FieldBlock 2-byte prefixed string
+        {
+            use huffman::{
+                huffman_decode_into_slice_checked, huffman_encode_into, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR,
+            };
+            let samples: &[(&[u8], u8)] = &[
+                (b"", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
+                (b"x-custom-hdr", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
+                (b"x_under_score", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_HAS_UNDERSCORE | HUFF_FLAG_LOWER_TCHAR),
+                (b"gzip, deflate, br", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_HAS_OWS),
+                (b" leading-space", HUFF_FLAG_HAS_OWS),
+                (b"trailing-space ", HUFF_FLAG_HAS_OWS),
+                (b"/api/v2/items/12345?filter=active&sort=asc&limit=50", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
+            ];
+            for &(plain, exp_flags) in samples {
+                let mut enc_buf = [0u8; 128];
+                let mut sink = SliceSink::new(&mut enc_buf);
+                huffman_encode_into(plain, &mut sink).unwrap();
+                let enc = sink.as_slice();
+                // Exact-sized slice (exercises 1x/tail fallback when out.len() < 2)
+                let mut exact = [0u8; 128];
+                let (n, f) = huffman_decode_into_slice_checked(enc, &mut exact[..plain.len()]).unwrap();
+                assert_eq!((&exact[..n], f), (plain, exp_flags), "exact mismatch for {plain:?}");
+                // Padded slice (exercises full fast path)
+                let mut padded = [0u8; 160];
+                let (n2, f2) = huffman_decode_into_slice_checked(enc, &mut padded).unwrap();
+                assert_eq!((&padded[..n2], f2), (plain, exp_flags), "padded mismatch for {plain:?}");
+            }
+            #[cfg(feature = "alloc")]
+            {
+                use binary_http::{FieldBlock, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED, PROV_VALID_NAME, PROV_VALID_VALUE};
+                // 200B ASCII string hits the 256B fast path in huffman_decode and 2-byte prefixed int in FieldBlock
+                let long_val = b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 ".repeat(2);
+                let mut wire = Vec::new();
+                binary_http::encode_string_prefixed(&long_val, 7, 0x80, 0, true, &mut wire).unwrap();
+                assert!(wire.len() > 100);
+                let mut dec = Vec::new();
+                let mut enc_only = Vec::new();
+                huffman::huffman_encode(&long_val, &mut enc_only);
+                huffman::huffman_decode(&enc_only, &mut dec, long_val.len()).unwrap();
+                assert_eq!(dec, long_val);
+
+                let mut fb = FieldBlock::new();
+                let (sp, consumed, fl) = fb.decode_string_with_flags::<7, 0x80>(&wire, 512).unwrap();
+                assert_eq!((consumed, sp.as_slice(fb.buffer()), (fl & HUFF_FLAG_CLEAN_VALUE) != 0), (wire.len(), long_val.as_slice(), false));
+
+                // 2-byte raw prefixed string (len >= 127)
+                let raw_150 = vec![b'a'; 150];
+                let mut raw_wire = Vec::new();
+                binary_http::encode_string_prefixed(&raw_150, 7, 0x80, 0, false, &mut raw_wire).unwrap();
+                let (sp2, c2, f2) = fb.decode_string_with_flags::<7, 0x80>(&raw_wire, 512).unwrap();
+                assert_eq!((c2, sp2.as_slice(fb.buffer()), f2), (raw_wire.len(), raw_150.as_slice(), 0));
+
+                // push_packed_pair_padded with branchless PROV_NEVER_INDEXED
+                let mut fb2 = FieldBlock::new();
+                let mut src_pad = b"cookiea=1".to_vec();
+                src_pad.resize(src_pad.len() + FIELD_BLOCK_INLINE_PAD, 0);
+                fb2.push_packed_pair_padded(&src_pad, 0, 9, 6, PROV_VALID_NAME | PROV_VALID_VALUE | PROV_NEVER_INDEXED);
+                assert_eq!((fb2.get(0), fb2.is_never_indexed(0)), (Some((b"cookie".as_slice(), b"a=1".as_slice())), true));
+            }
+        }
     }
 );
