@@ -9,7 +9,7 @@
 //! ```
 
 use crate::{
-    bail_if, compact_items, doc_enum, ensure, eq_ascii_4, is_all_vchar_sp, is_ctl_byte,
+    bail_if, compact_items, doc_enum, ensure, eq_ascii_4, is_ctl_byte,
     sink::write_atomic,
     trim_ows,
     uri::{self, Authority},
@@ -428,7 +428,7 @@ compact_items! {
     pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> {
         write_atomic(out, |s| {
             if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
-                ensure!(is_all_vchar_sp(ex), ForwardedError::InvalidSyntax);
+                for el in parse_forwarded(ex) { el?; }
                 s.try_extend_from_slice(ex)?;
                 s.try_extend_from_slice(b", ")?;
             }
@@ -499,7 +499,7 @@ compact_items! {
         ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
         write_atomic(out, |s| {
             if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
-                ensure!(is_all_vchar_sp(ex), ForwardedError::InvalidSyntax);
+                for prev in parse_x_forwarded_for(ex) { prev?; }
                 s.try_extend_from_slice(ex)?;
                 s.try_extend_from_slice(b", ")?;
             }
@@ -666,7 +666,7 @@ compact_items! {
     pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> {
         write_atomic(out, |s| {
             if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
-                ensure!(is_all_vchar_sp(ex), ForwardedError::InvalidVia);
+                for prev in parse_via(ex) { prev?; }
                 s.try_extend_from_slice(ex)?;
                 s.try_extend_from_slice(b", ")?;
             }
