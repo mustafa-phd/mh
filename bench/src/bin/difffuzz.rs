@@ -2,14 +2,14 @@ use std::process::ExitCode;
 
 use bench::diff_oracle::{
     log_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_request_framing_parity, verify_response_framing_parity,
-    HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
+    verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
 };
 use bench::{die_arg, items, DiffReport};
 
 items! {
     struct Rng(u64);
     impl Rng { fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 } fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize } }
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct DiffFuzzReport { totals: [usize; 8], agrees: [usize; 8], fails: [usize; 12] }
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct DiffFuzzReport { totals: [usize; 9], agrees: [usize; 9], fails: [usize; 13] }
     impl DiffReport for DiffFuzzReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
     fn mutate(rng: &mut Rng, base: &[u8], kind: u8) -> Vec<u8> {
         const HT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b"\x00", b":", b" ", b"\t", b";"];
@@ -103,6 +103,7 @@ items! {
             b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40",
         ];
         let body_s: &[&[u8]] = &[b"", b"hello", b"0123456789abcdef0123456789abcdef", b"\x00\r\n\xffbinary\r\nbody"];
+        let uri_s: Vec<&[u8]> = b"/v1/items?a=1&b=2&empty=&flag|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*".split(|&b| b == b'|').collect();
         let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
         run_http::<RequestOracle>(&mut rng, req_n, stride, &req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
         run_oracle_loop(&mut rng, chk_n, (2, 2, 4, "CHUNKED-DIFF"), &chk, verify_chunked_parity, &mut r);
@@ -111,6 +112,7 @@ items! {
         run_oracle_loop(&mut rng, extra_n, (4, 5, 9, "H3-INV-DIFF"), h3_s, verify_h3_invariants, &mut r);
         run_oracle_loop(&mut rng, extra_n, (4, 6, 10, "BODY-FRAME-DIFF"), body_s, verify_body_framing_parity, &mut r);
         run_oracle_loop(&mut rng, extra_n, (5, 7, 11, "COND-INV-DIFF"), &cond_s, verify_cond_invariants, &mut r);
+        run_oracle_loop(&mut rng, extra_n, (5, 8, 12, "URI-INV-DIFF"), &uri_s, verify_uri_invariants, &mut r);
         r
     }
     fn parse_iters<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<(Option<usize>, bool), String> {
@@ -133,7 +135,7 @@ items! {
         let (req_n, resp_n, chk_n, extra_n) = iters.map_or((10_000, 5_000, 5_000, 2_000), |n| (n, (n / 2).max(1), (n / 2).max(1), n));
         let r = run_difffuzz(req_n, resp_n, chk_n, extra_n, 5);
         let (a, t, f) = (r.agrees, r.totals, r.fails);
-        println!("req={}/{} resp={}/{} chunked={}/{} range={}/{} h2={}/{} h3={}/{} body={}/{} cond={}/{} fails={f:?}", a[0], t[0], a[1], t[1], a[2], t[2], a[3], t[3], a[4], t[4], a[5], t[5], a[6], t[6], a[7], t[7]);
+        println!("req={}/{} resp={}/{} chunked={}/{} range={}/{} h2={}/{} h3={}/{} body={}/{} cond={}/{} uri={}/{} fails={f:?}", a[0], t[0], a[1], t[1], a[2], t[2], a[3], t[3], a[4], t[4], a[5], t[5], a[6], t[6], a[7], t[7], a[8], t[8]);
         r.exit_code()
     }
 }
@@ -145,11 +147,11 @@ mod tests {
         #[test] fn difffuzz_suite_and_report_flags() {
             let (rq, rs, ch, ex, st) = if cfg!(debug_assertions) { (600, 300, 300, 150, 4) } else { (3_000, 1_500, 1_500, 400, 3) };
             let r = run_difffuzz(rq, rs, ch, ex, st);
-            assert_eq!((r.totals, r.agrees), ([rq, rs, ch, ex, ex, ex, ex, ex], [rq, rs, ch, ex, ex, ex, ex, ex]));
+            assert_eq!((r.totals, r.agrees), ([rq, rs, ch, ex, ex, ex, ex, ex, ex], [rq, rs, ch, ex, ex, ex, ex, ex, ex]));
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
-            let clean = DiffFuzzReport { totals: [10; 8], agrees: [10; 8], fails: [0; 12] };
+            let clean = DiffFuzzReport { totals: [10; 9], agrees: [10; 9], fails: [0; 13] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
-            (0..12).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
+            (0..13).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
             assert_eq!(parse_iters(["--help"]).unwrap(), (None, true));
             assert_eq!(parse_iters(["--iters=50"]).unwrap(), (Some(50), false));
             assert!(parse_iters(["--iters=0"]).is_err() && parse_iters(["--bad"]).is_err());

@@ -21,8 +21,11 @@ SAMPLE_TSV = "\n".join(
         "head\ttiny\thparse\t41\t0.000\t0.0000\t0.0000\tskipped:missing_zig_compiler",
         "chunked\tchunk-small\tmarb-body-eager\t561\t80.000\t12.5000\t6.5309\tok",
         "chunked\tchunk-small\tllhttp-chunked\t561\t120.000\t8.3333\t4.3539\tok",
-        "range\trange-req\tmarb-norm+range\t142\t40.000\t25.0000\t3.3062\tok",
-        "range\trange-req\thttp-range-header\t31\t18.000\t55.5556\t1.6039\tok",
+        "range\trange-req\tmarb-norm+range\t134\t40.000\t25.0000\t3.1200\tok",
+        "range\trange-req\tmarb-lazy+range\t134\t32.000\t31.2500\t3.9000\tok",
+        "range\trange-req\thttparse+range\t134\t80.000\t12.5000\t1.5600\tok",
+        "range\trange-val\tmarb-range\t31\t15.000\t66.6667\t1.9247\tok",
+        "range\trange-val\thttp-range-header\t31\t30.000\t33.3333\t0.9624\tok",
     ]
 ) + "\n"
 
@@ -73,17 +76,23 @@ class MergeReportBaselineTests(unittest.TestCase):
                     "chunked/chunk-small/marb-body-eager",
                     "chunked/chunk-small/llhttp-chunked",
                     "range/range-req/marb-norm+range",
-                    "range/range-req/http-range-header",
+                    "range/range-req/marb-lazy+range",
+                    "range/range-req/httparse+range",
+                    "range/range-val/marb-range",
+                    "range/range-val/http-range-header",
                 ],
             )
             roles = {e["key"]: e["role"] for e in data["results"]}
             self.assertEqual(roles["head/tiny/marb-normal"], "gated")
             self.assertEqual(roles["chunked/chunk-small/marb-body-eager"], "gated")
             self.assertEqual(roles["range/range-req/marb-norm+range"], "gated")
+            self.assertEqual(roles["range/range-req/marb-lazy+range"], "gated")
+            self.assertEqual(roles["range/range-val/marb-range"], "gated")
             self.assertEqual(roles["head/tiny/httparse"], "reference")
             self.assertEqual(roles["head/tiny/picohttpparser"], "reference")
             self.assertEqual(roles["chunked/chunk-small/llhttp-chunked"], "reference")
-            self.assertEqual(roles["range/range-req/http-range-header"], "reference")
+            self.assertEqual(roles["range/range-req/httparse+range"], "reference")
+            self.assertEqual(roles["range/range-val/http-range-header"], "reference")
 
     def test_competitor_noise_passes_by_default_and_fails_with_gate_all(self):
         with tempfile.TemporaryDirectory() as td:
@@ -231,6 +240,41 @@ class MergeReportBaselineTests(unittest.TestCase):
             ["bash", RUN_ALL_SH, "--save-baseline"], capture_output=True, text=True, check=False
         )
         self.assertEqual(bad_res.returncode, 2)
+
+    def test_run_all_native_codegen_parity(self):
+        with open(RUN_ALL_SH, "r", encoding="utf-8") as fh:
+            script = fh.read()
+        self.assertIn("-C target-cpu=native", script)
+        self.assertIn("CARGO_TARGET_DIR=\"${native_target}\"", script)
+        self.assertIn("COMPETITORS_BIN=\"${native_target}/release/competitors\"", script)
+        self.assertNotIn("COMPETITORS_BIN=\"${REPO_ROOT}/target/release/competitors\"", script)
+
+    def test_split_range_request_and_value_tables(self):
+        with tempfile.TemporaryDirectory() as td:
+            tsv = self._write(td, "range.tsv", SAMPLE_TSV)
+            res = self._run_merge(tsv)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = res.stdout
+
+            req_sec = out.split("### Range Request Parsing (134B)", 1)[1].split("### ", 1)[0]
+            self.assertIn("vs marb-norm+range", req_sec)
+            self.assertIn("| marb-norm+range", req_sec)
+            self.assertIn("1.00x (base)", req_sec)
+            self.assertIn("| marb-lazy+range", req_sec)
+            self.assertIn("0.80x", req_sec)
+            self.assertIn("| httparse+range", req_sec)
+            self.assertIn("2.00x", req_sec)
+            self.assertNotIn("| marb-range", req_sec)
+            self.assertNotIn("| http-range-header", req_sec)
+
+            val_sec = out.split("### Range Header Value Parsing (31B)", 1)[1].split("## ", 1)[0]
+            self.assertIn("vs marb-range", val_sec)
+            self.assertIn("| marb-range", val_sec)
+            self.assertIn("1.00x (base)", val_sec)
+            self.assertIn("| http-range-header", val_sec)
+            self.assertIn("2.00x", val_sec)
+            self.assertLess(val_sec.index("| marb-range"), val_sec.index("| http-range-header"))
+            self.assertNotIn("| marb-norm+range", val_sec)
 
     def test_h2_and_h3_merge_and_baseline_gating(self):
         h2_h3_tsv = "\n".join(

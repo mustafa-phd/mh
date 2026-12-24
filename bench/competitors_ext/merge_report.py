@@ -16,6 +16,7 @@ DEFAULT_MIN_DELTA_NS = 1.5
 
 HEAD_PAYLOAD_ORDER = ["tiny", "small", "med", "b430", "browser", "pico", "hdr40", "big"]
 CHUNK_PAYLOAD_ORDER = ["chunk-small", "chunk-large"]
+RANGE_PAYLOAD_ORDER = ["range-req", "range-val"]
 H2_PAYLOAD_ORDER = [
     "hpack-decode-req", "hpack_static", "hpack_literal_huffman", "hpack_warm_dyn",
     "hpack_encode_literal_huffman", "hpack_encode_warm_dyn", "hpack_validate",
@@ -37,12 +38,12 @@ CHUNK_PARSER_ORDER = [
     "marb-body-eager", "marb-body-lazy", "marb-body-secure", "marb-body-sec-pull",
     "httparse-chunked", "ntex-chunked", "llhttp-chunked",
 ]
-RANGE_PARSER_ORDER = ["marb-norm+range", "marb-lazy+range", "httparse+range", "http-range-header"]
+RANGE_PARSER_ORDER = ["marb-norm+range", "marb-lazy+range", "httparse+range", "marb-range", "http-range-header"]
 H2_PARSER_ORDER = ["marb-h2", "nghttp2", "ls-hpack", "h2o", "hyperium-h2", "ntex-h2", "xitca-web"]
 H3_PARSER_ORDER = ["marb-h3", "nghttp3", "ls-qpack", "quiche", "hyperium-h3", "h2o-h3", "quicly", "ngtcp2", "lsquic", "quinn", "s2n-quic"]
 
 KIND_ORDER = ["head", "chunked", "range", "h2", "h3"]
-PAYLOAD_ORDERS = {"head": HEAD_PAYLOAD_ORDER, "chunked": CHUNK_PAYLOAD_ORDER, "h2": H2_PAYLOAD_ORDER, "h3": H3_PAYLOAD_ORDER}
+PAYLOAD_ORDERS = {"head": HEAD_PAYLOAD_ORDER, "chunked": CHUNK_PAYLOAD_ORDER, "range": RANGE_PAYLOAD_ORDER, "h2": H2_PAYLOAD_ORDER, "h3": H3_PAYLOAD_ORDER}
 PARSER_ORDERS = {"head": HEAD_PARSER_ORDER, "chunked": CHUNK_PARSER_ORDER, "range": RANGE_PARSER_ORDER, "h2": H2_PARSER_ORDER, "h3": H3_PARSER_ORDER}
 
 
@@ -322,7 +323,15 @@ def print_markdown_report(rows):
     range_rows = [r for r in rows if r["kind"] == "range"]
     if range_rows:
         print("\n## 3. Range Request Parsing (marbhttp vs httparse + http-range-header)")
-        print_detail_table("Range Request Parsing", range_rows, "marb-norm+range", "marb-range", RANGE_PARSER_ORDER)
+        for payload, prows in group_rows_by_payload(range_rows, RANGE_PAYLOAD_ORDER).items():
+            wb = prows[0]["wire_bytes"]
+            if payload in ("range-val", "range-header") or (
+                any(r["parser"] == "marb-range" for r in prows)
+                and not any(r["parser"] == "marb-norm+range" for r in prows)
+            ):
+                print_detail_table(f"Range Header Value Parsing ({wb}B)", prows, "marb-range", "marb-range", RANGE_PARSER_ORDER)
+            else:
+                print_detail_table(f"Range Request Parsing ({wb}B)", prows, "marb-norm+range", "marb-norm+range", RANGE_PARSER_ORDER)
 
     for kind, heading, base_p, p_order, c_order in (
         ("h2", "## 4. HTTP/2 Frame & HPACK Decoding", "marb-h2", H2_PAYLOAD_ORDER, H2_PARSER_ORDER),

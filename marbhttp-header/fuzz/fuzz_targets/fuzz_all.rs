@@ -6,9 +6,12 @@ use marbhttp_body_secure::{
     decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, decode_secure_cl, Framing, InPlaceStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureClDecoder,
     SecureCloseDelimitedDecoder, SecureInPlaceChunkedDecoder, Step,
 };
-use marbhttp_header::range::{coalesce_byte_ranges, parse_byte_ranges_into, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, ContentRange, ResolvedByteRange};
+use marbhttp_header::range::{
+    coalesce_byte_ranges, parse_byte_ranges_into, parse_content_range, parse_if_range, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, ContentRange, IfRange, RangeError,
+    ResolvedByteRange,
+};
 use marbhttp_header::span::{self, Error, ParseCursor, Request, Response, SecureConfig, SecureResponseStatus, SecureStatus};
-use marbhttp_header::{lazy, Status, EMPTY_HEADER};
+use marbhttp_header::{classify_known_header, lazy, uri, HeaderIndex, KnownHeader, Status, EMPTY_HEADER};
 use marbhttp_header_secure::{validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, Header, Span};
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
@@ -68,10 +71,30 @@ def_items! {
             assert!(head.headers_start <= head.headers_end && (n == he + 2 || n == he + 1));
             if let Ok(m) = span::parse_request(data, &mut out) {
                 assert_eq!(n, m);
+                let (sidx, lidx) = (HeaderIndex::from_headers(data, out.headers_slice()), lazy::build_header_index(data, &head));
+                let mut ihdrs = [span::Header::default(); 64];
+                let (iidx, islice) = lazy::index_headers(data, &head, &mut ihdrs).expect("lazy index_headers failed");
+                assert_eq!((iidx, islice), (sidx, out.headers_slice()));
+                assert!(!lazy::has_folded_line(data, &head));
+                for kh in KnownHeader::ALL {
+                    assert_eq!((lidx.contains(kh), lidx.has_multiple(kh)), (sidx.contains(kh), sidx.has_multiple(kh)));
+                }
                 let mut seen: Vec<Vec<u8>> = Vec::new();
                 for h in out.headers_slice() {
                     let (name, lower) = (h.name.as_slice(data), h.name.as_slice(data).iter().map(u8::to_ascii_lowercase).collect::<Vec<_>>());
-                    if !seen.contains(&lower) { seen.push(lower); assert_eq!(lazy::get_header(data, &head, name).expect("lazy lookup lost a parsed header"), h.value); }
+                    if !seen.contains(&lower) {
+                        seen.push(lower);
+                        assert_eq!(lazy::get_header(data, &head, name).expect("lazy lookup lost a parsed header"), h.value);
+                        assert_eq!(lazy::get_header_checked(data, &head, name).expect("lazy checked failed"), Some(h.value));
+                        let exp_all: Vec<_> = out.get_all(data, name).collect();
+                        let lzy_all: Vec<_> = lazy::get_all(data, &head, name).map(|sp| sp.as_slice(data)).collect();
+                        assert_eq!(lzy_all, exp_all);
+                        if let Some(kh) = classify_known_header(name) {
+                            assert_eq!(sidx.get(kh, data, out.headers_slice()), Some(h.value.as_slice(data)));
+                            let idx_all: Vec<_> = sidx.get_all(kh, data, out.headers_slice()).collect();
+                            assert_eq!(idx_all, exp_all);
+                        }
+                    }
                 }
             }
         }
@@ -112,9 +135,10 @@ def_items! {
     fn fuzz_validate_headers_secure(data: &[u8]) {
         let (cfg, mut req, mut resp) = (SecureConfig::default(), Request::default(), Response::default());
         if span::parse_request(data, &mut req).is_ok() {
-            let (_m, h) = (validate_method(data, req.method, &cfg), req.headers_slice());
+            let (mres, h) = (validate_method(data, req.method, &cfg), req.headers_slice());
             let r = validate_request_headers_strict(data, h, &cfg, Some(req.path), req.version, Some(req.method));
             assert_eq!(r, validate_preparsed_request_headers(data, h, &cfg, Some(req.path), req.version, Some(req.method)));
+            if mres.is_err() { assert!(r.is_err()); }
             if let Ok(m) = r { chk_spans(data, [m.host, m.upgrade]); assert!(m.content_length.is_none_or(|cl| cl <= cfg.max_content_length)); }
         }
         if span::parse_response(data, &mut resp).is_ok() {
@@ -128,7 +152,13 @@ def_items! {
                 let (no, vo) = ((c[0] as usize) % data.len(), (c[2] as usize) % data.len());
                 Header { name: Span { off: no as u32, len: ((c[1] as usize) % (data.len() - no + 1)) as u32 }, value: Span { off: vo as u32, len: ((c[3] as usize) % (data.len() - vo + 1)) as u32 } }
             }).collect();
-            let _ = (validate_request_headers_strict(data, &raw, &cfg, None, data[0] & 1, None), validate_response_headers(data, &raw, &cfg, data[0] & 1, Some(100 + ((data[1] as u16) % 500))));
+            if let Ok(m) = validate_request_headers_strict(data, &raw, &cfg, None, data[0] & 1, None) {
+                chk_spans(data, [m.host, m.upgrade]);
+                assert!(m.content_length.is_none_or(|cl| cl <= cfg.max_content_length));
+            }
+            if let Ok(m) = validate_response_headers(data, &raw, &cfg, data[0] & 1, Some(100 + ((data[1] as u16) % 500))) {
+                assert!(m.content_length.is_none_or(|cl| cl <= cfg.max_content_length));
+            }
         }
     }
     fn pull<D>(dec: &mut D, data: &[u8], cap: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, SecureBodyError>, fin: impl FnOnce(&mut D) -> Result<(), SecureBodyError>) -> Result<(Vec<u8>, Vec<u8>, usize), SecureBodyError> {
@@ -154,17 +184,33 @@ def_items! {
         if let Ok((sb, st, sc)) = eager {
             let mut nb = Vec::new(); let n = decode_chunked_with_trailers(data, &BodyConfig::default(), |s| nb.extend_from_slice(s)).unwrap();
             assert_eq!((nb, n.trailers, n.consumed), (sb, st.as_slice(), sc));
+            for tr in marbhttp_body::TrailerIter::new(&st, BodyConfig::default()) {
+                assert!(!tr.expect("TrailerIter failed on decoded trailers").name.is_empty());
+            }
         }
         let (cl, mut cp, mut cd) = (data.len() as u64, SecureClDecoder::new(data.len() as u64, scfg).unwrap(), SecureCloseDelimitedDecoder::new(scfg));
         let (co, _, p) = pull(&mut cp, data, full, SecureClDecoder::step, |_| Ok(())).unwrap();
         assert_eq!((co.as_slice(), p), (decode_secure_cl(data, cl, &scfg).unwrap(), data.len()));
-        let _ = (cd.step(data), cd.finish_eof());
-        if let Ok(mut u) = SecureBodyDecoder::new(Framing::ContentLength(cl), scfg) { let _ = (u.step(data), u.reset(Framing::CloseDelimited), u.step(data), u.finish_eof()); }
+        if !data.is_empty() {
+            assert!(matches!(cd.step(data), Ok(Step::Data { data: d, consumed }) if d == data && consumed == data.len()));
+        }
+        assert!(cd.finish_eof().is_ok());
+        let mut u = SecureBodyDecoder::new(Framing::ContentLength(cl), scfg).unwrap();
+        assert!(u.step(data).is_ok());
+        u.reset(Framing::CloseDelimited).unwrap();
+        assert!(u.step(data).is_ok() && u.finish_eof().is_ok());
     }
     fn fuzz_range(data: &[u8]) {
         let mut specs = [ByteRangeSpec::From(0); 16];
-        let _ = parse_range_header(data);
-        if let Ok(n) = parse_byte_ranges_into(data, &mut specs) {
+        let slice_res = parse_byte_ranges_into(data, &mut specs);
+        let iter_res: Result<Vec<ByteRangeSpec>, RangeError> = parse_range_header(data).and_then(|it| it.collect());
+        match (&slice_res, &iter_res) {
+            (Ok(n), Ok(v)) => assert_eq!(&specs[..*n], v.as_slice()),
+            (Err(RangeError::TooManyRanges), Ok(v)) => assert!(v.len() > specs.len()),
+            (Err(_), Err(_)) => {}
+            (a, b) => panic!("range slice vs iter mismatch: {a:?} vs {b:?}"),
+        }
+        if let Ok(n) = slice_res {
             let total = data.first().map_or(0, |&b| (b as u64).wrapping_mul(17));
             let mut res = [ResolvedByteRange { start: 0, end: 0 }; 16];
             if let Ok(rn) = resolve_byte_ranges(&specs[..n], total, &mut res) {
@@ -177,12 +223,46 @@ def_items! {
                 let mut res2 = res;
                 let cn = coalesce_byte_ranges(&mut res2[..rn]);
                 for w in res2[..cn].windows(2) { assert!(w[0].end.saturating_add(1) < w[1].start); }
+                if let Ok(rcn) = resolve_byte_ranges_coalesced(&specs[..n], total, 8, &mut res) {
+                    assert!(rcn <= rn);
+                    for w in res[..rcn].windows(2) { assert!(w[0].end.saturating_add(1) < w[1].start); }
+                }
             }
-            let _ = resolve_byte_ranges_coalesced(&specs[..n], total, 8, &mut res);
             let mut ubuf = [0u8; 64];
             let unsat = ContentRange::Unsatisfied { complete_len: total };
             assert_eq!(unsat.format_into(&mut ubuf), Some(unsat.to_string().as_str()));
         }
+        if let Ok(cr) = parse_content_range(data) {
+            if let ContentRange::Bytes { start, end, complete_len } = cr { assert!(start <= end && complete_len.is_none_or(|l| end < l)); }
+            let mut fbuf = [0u8; 96];
+            let s = cr.format_into(&mut fbuf).expect("ContentRange format_into");
+            assert_eq!(parse_content_range(s.as_bytes()), Ok(cr));
+        }
+        if let Ok(ir) = parse_if_range(data) {
+            match ir {
+                IfRange::EntityTag(b) => assert!(!marbhttp_header::cond::parse_etag(b).expect("IfRange etag").weak),
+                IfRange::HttpDate(b) => { marbhttp_header::cond::parse_http_date(b).expect("IfRange date"); }
+            }
+        }
+    }
+    fn fuzz_uri(data: &[u8]) {
+        if let Ok(len) = u32::try_from(data.len()) {
+            let sp = Span { off: 0, len };
+            let strict = uri::parse_target_bytes(data);
+            let browser = uri::parse_target_with_browser(data, sp, true);
+            if let Ok(t) = strict {
+                assert_eq!(browser, Ok(t));
+                if let Some(a) = t.authority() { assert!(!a.host_unbracketed(data).is_empty()); }
+                if let Some(q) = t.query_slice(data) { assert!(t.query_pairs(data).all(|(k, v)| k.len() + v.len() <= q.len())); }
+            } else if let Ok(bt) = browser {
+                let _ = bt.query_pairs(data).count();
+            }
+            if let Ok(pq) = uri::parse_path_and_query(data, sp) {
+                assert!(!pq.path_slice(data).is_empty());
+                let _ = pq.query_pairs(data).count();
+            }
+        }
+        if let Ok(a) = uri::parse_authority_bytes(data) { assert!(!a.host_slice(data).is_empty() && !a.host_unbracketed(data).is_empty()); }
     }
     fn chk_slice_sink<E>(expected: &[u8], f: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>) {
         let mut exact = vec![0u8; expected.len()];
@@ -213,7 +293,11 @@ def_items! {
             assert_eq!(if_match(data, Some(&et)), Ok(!et.weak));
             assert_eq!(if_none_match(data, Some(&et)), Ok(false));
         }
-        let _ = (parse_etag_list(data).take(16).count(), if_match(data, None), if_none_match(data, None));
+        for et in parse_etag_list(data).take(16).flatten() {
+            assert!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak);
+        }
+        assert!(!matches!(if_match(data, None), Ok(true)));
+        assert!(!matches!(if_none_match(data, None), Ok(false)));
         let c = parse_cache_control(data);
         assert_eq!(c, CacheControl::parse(data));
         if let Ok(cc) = c { let mut m = cc; m.merge(cc); assert_eq!(m, cc); }
@@ -296,8 +380,13 @@ def_items! {
         }
     }
     fn fuzz_h2(data: &[u8]) {
-        use marbhttp_h2::{detect_cleartext_protocol, encode_frame, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
-        let _ = (detect_cleartext_protocol(data), H2Connection::from_h2c_upgrade(H2Config::new(), data));
+        use marbhttp_h2::{detect_cleartext_protocol, encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
+        let _proto = detect_cleartext_protocol(data);
+        if let Ok((_, _, n)) = H2Connection::from_h2c_upgrade(H2Config::new(), data) { assert!(n <= data.len()); }
+        let (mut huf_enc, mut huf_dec) = (Vec::new(), Vec::new());
+        huffman_encode(data, &mut huf_enc);
+        huffman_decode(&huf_enc, &mut huf_dec, data.len().saturating_add(16)).unwrap();
+        assert_eq!(huf_dec, data);
         if let Ok(h) = FrameHeader::decode(data) {
             let mut out = [0u8; 9];
             h.encode(&mut out).unwrap();
@@ -314,7 +403,10 @@ def_items! {
         }
         let (mut dec, mut sc, cfg) = (HpackDecoder::default(), HeaderBlockScratch::new(), SecureConfig::new());
         if dec.decode_into(data, &mut sc, 65_536).is_ok() {
-            let _ = (validate_h2_request(&sc, &cfg), validate_h2_response(&sc, &cfg), validate_h2_trailers(&sc, &cfg));
+            let (vreq, vresp, vtrl) = (validate_h2_request(&sc, &cfg), validate_h2_response(&sc, &cfg), validate_h2_trailers(&sc, &cfg));
+            if let Ok(ref h) = vreq { assert!(!h.method(&sc).is_empty() && vtrl.is_err()); }
+            if let Ok(ref h) = vresp { assert!((100..=599).contains(&h.status) && vtrl.is_err()); }
+            if vtrl.is_ok() { assert!(vreq.is_err() && vresp.is_err()); }
             let pairs: Vec<(Vec<u8>, Vec<u8>)> = sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
             let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
             let (mut enc, mut eb, mut dec2, mut sc2) = (HpackEncoder::default(), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
@@ -323,14 +415,16 @@ def_items! {
             let rt: Vec<(Vec<u8>, Vec<u8>)> = sc2.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
             assert_eq!(pairs, rt);
         }
-        let _ = (H2Connection::new(H2Config::new()).feed_frame(data), H2Connection::new_client(H2Config::new()).feed_frame(data));
+        for mut conn in [H2Connection::new(H2Config::new()), H2Connection::new_client(H2Config::new())] {
+            if let Ok((_, n)) = conn.feed_frame(data) { assert!(n <= data.len()); }
+        }
     }
     fn fuzz_h3(data: &[u8]) {
-        use marbhttp_h3::{decode_h3_datagram, decode_varint, encode_h3_datagram, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
+        use marbhttp_h3::{decode_h3_datagram, decode_varint, decode_varint_minimal, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
         if let Ok((v, n)) = decode_varint(data) {
             let mut tmp = [0u8; 8];
             let m = encode_varint(v, &mut tmp).unwrap();
-            assert!(m <= n && decode_varint(&tmp[..m]).unwrap() == (v, m));
+            assert!(m <= n && decode_varint(&tmp[..m]).unwrap() == (v, m) && decode_varint_minimal(data).is_ok() == (m == n));
         }
         if let Ok((ust, n)) = UniStreamType::decode(data) {
             assert!(n <= data.len());
@@ -356,16 +450,27 @@ def_items! {
         }
         if let Ok((ref f, c)) = parse_h3_frame(data, 65_536) {
             assert!(c > 0 && c <= data.len());
+            if let H3Frame::Settings { payload } = *f {
+                if let Ok(settings) = H3SettingsIter::new(payload).collect::<Result<Vec<_>, _>>() {
+                    let mut senc = Vec::new();
+                    encode_h3_settings(&settings, &mut senc).unwrap();
+                    let (H3Frame::Settings { payload: rp }, _) = parse_h3_frame(&senc, 65_536).unwrap() else { unreachable!() };
+                    assert_eq!(H3SettingsIter::new(rp).collect::<Result<Vec<_>, _>>().unwrap(), settings);
+                }
+            }
             let mut enc = Vec::new();
             if encode_h3_frame(f, &mut enc).is_ok() {
                 chk_slice_sink(&enc, |s| encode_h3_frame(f, s));
                 assert_eq!(parse_h3_frame(&enc, 65_536).unwrap(), (*f, enc.len()));
             }
         }
-        let _ = QpackDecoder::new(4096, 0).feed_encoder_stream(data);
+        if let Err(e) = QpackDecoder::new(4096, 0).feed_encoder_stream(data) { let _ = e.scope(); }
         let (mut dec, mut sc, cfg) = (QpackDecoder::new(4096, 0), QpackScratch::new(), SecureConfig::new());
         if dec.decode_field_section(data, &mut sc, 65_536).is_ok() {
-            let _ = (validate_h3_request(&sc, &cfg), validate_h3_response(&sc, &cfg), validate_h3_trailers(&sc, &cfg));
+            let (vreq, vresp, vtrl) = (validate_h3_request(&sc, &cfg), validate_h3_response(&sc, &cfg), validate_h3_trailers(&sc, &cfg));
+            if let Ok(ref h) = vreq { assert!(!h.method(&sc).is_empty() && vtrl.is_err()); }
+            if let Ok(ref h) = vresp { assert!((100..=599).contains(&h.status) && vtrl.is_err()); }
+            if vtrl.is_ok() { assert!(vreq.is_err() && vresp.is_err()); }
             let b = sc.buffer();
             let pairs: Vec<(Vec<u8>, Vec<u8>)> = sc.headers().iter().map(|h| (h.name.as_slice(b).to_vec(), h.value.as_slice(b).to_vec())).collect();
             let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
@@ -376,9 +481,11 @@ def_items! {
             let rt: Vec<(Vec<u8>, Vec<u8>)> = sc2.headers().iter().map(|h| (h.name.as_slice(b2).to_vec(), h.value.as_slice(b2).to_vec())).collect();
             assert_eq!(pairs, rt);
         }
-        let _ = (H3Connection::new(H3Config::new()).feed_control_frame(data), H3Connection::new_established(H3Config::new()).feed_request_frame(0, data, true), H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, data, true));
+        if let Ok((_, n)) = H3Connection::new(H3Config::new()).feed_control_frame(data) { assert!(n <= data.len()); }
+        if let Ok((_, n)) = H3Connection::new_established(H3Config::new()).feed_request_frame(0, data, true) { assert!(n <= data.len()); }
+        if let Ok((_, n)) = H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, data, true) { assert!(n <= data.len()); }
     }
-    const MODES: [fn(&[u8]); 16] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range, fuzz_cond, fuzz_bytesink_encoders, fuzz_framing_single_pass, fuzz_h2, fuzz_h3];
+    const MODES: [fn(&[u8]); 17] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range, fuzz_uri, fuzz_cond, fuzz_bytesink_encoders, fuzz_framing_single_pass, fuzz_h2, fuzz_h3];
 }
 
 fuzz_target!(|data: &[u8]| {

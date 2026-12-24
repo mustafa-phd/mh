@@ -397,14 +397,35 @@ pub mod diff_oracle {
             |b, o, c| MsgSnapshot::new(c, o.version, 0, o.method_slice(b), o.path_slice(b), o.headers_iter(b).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()),
             |b, r, c, h| MsgSnapshot::new(c, r.version, 0, &b[r.method.start..r.method.end], &b[r.path.start..r.path.end], h), |_s| 0;
             fn verify_lazy(b: &[u8], s: &MsgSnapshot) -> Result<(), String> {
+                use marbhttp_header::{classify_known_header, HeaderIndex, KnownHeader};
                 let (h, ln) = lazy::parse_head(b).map_err(|e| format!("lazy: {e:?}"))?;
                 ceq("lazy core", &(ln, h.version), &(s.consumed, s.version))?; cbytes("lazy method", h.method.as_slice(b), &s.a)?; cbytes("lazy path", h.path.as_slice(b), &s.b)?;
+                let mut sreq = SpanReq::default();
+                span::parse_request(b, &mut sreq).map_err(|e| format!("span reparse: {e:?}"))?;
+                let (sidx, lidx) = (HeaderIndex::from_headers(b, sreq.headers_slice()), lazy::build_header_index(b, &h));
+                let mut ihdrs = [SpanHeader::default(); ORACLE_MAX_HEADERS];
+                let (iidx, islice) = lazy::index_headers(b, &h, &mut ihdrs).map_err(|e| format!("lazy index_headers: {e:?}"))?;
+                ceq("lazy index_headers slice", islice, sreq.headers_slice())?;
+                ceq("lazy index_headers idx", &iidx, &sidx)?;
+                ensure!(!lazy::has_folded_line(b, &h), "valid parsed head must not report obs-fold");
+                for kh in KnownHeader::ALL {
+                    ceq("lazy idx contains", &lidx.contains(kh), &sidx.contains(kh))?;
+                    ceq("lazy idx multi", &lidx.has_multiple(kh), &sidx.has_multiple(kh))?;
+                    if sidx.contains(kh) {
+                        let exp_all: Vec<&[u8]> = sreq.get_all(b, kh.as_bytes()).collect();
+                        let idx_all: Vec<&[u8]> = sidx.get_all(kh, b, sreq.headers_slice()).collect();
+                        let lzy_all: Vec<&[u8]> = lazy::get_all(b, &h, kh.as_bytes()).map(|sp| sp.as_slice(b)).collect();
+                        ceq("idx get_all", &idx_all, &exp_all)?; ceq("lazy get_all", &lzy_all, &exp_all)?;
+                    }
+                }
                 for (nm, _) in &s.headers {
                     let (exp, fl): (_, Vec<u8>) = (s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(nm)).map(|(_, v)| &v[..]), nm.iter().map(|&x| if x.is_ascii_alphabetic() { x ^ 0x20 } else { x }).collect());
                     for q in [&nm[..], &fl[..]] { ceq("lazy get", &lazy::get_header(b, &h, q).map(|x| x.as_slice(b)), &exp)?; ceq("lazy chk", &lazy::get_header_checked(b, &h, q).map_err(|e| format!("chk {e:?}"))?.map(|x| x.as_slice(b)), &exp)?; }
+                    if let Some(kh) = classify_known_header(nm) { ceq("known idx get", &sidx.get(kh, b, sreq.headers_slice()), &exp)?; }
                 }
                 let abs = b"X-Marb-Diff-Oracle-Absent-Header";
-                ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None))), "lazy absent"); Ok(())
+                ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None)) && lazy::get_all(b, &h, abs).next().is_none()), "lazy absent");
+                Ok(())
             }
             fn lazy_consumed(b: &[u8]) -> Option<usize> { lazy::parse_head(b).ok().map(|(_, n)| n) }
         }
@@ -421,6 +442,49 @@ pub mod diff_oracle {
             if a != b { record_capped(mism, lim, || format!("{}-{ctx} marb={a:?} up={b:?}", M::TAG)); }
             if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, M::parse_ntex(buf)) { if let Err(e) = M::matches_ntex(ms, &ns) { record_capped(ntex_mism, lim, || format!("{}-NTEX-{ctx} {e}", M::TAG)); } }
         }
+        fn is_ref_tchar(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') }
+        fn ref_chunk_ext(buf: &[u8], mut i: usize, max_ext: usize) -> Result<usize, ReferenceChunkedVerdict> {
+            use ReferenceChunkedVerdict::{Incomplete, Invalid};
+            let n = buf.len();
+            if i >= n { return Err(Incomplete); }
+            if matches!(buf[i], b'\r' | b'\n') { return Ok(i); }
+            if matches!(buf[i], b' ' | b'\t') {
+                let end = n.min(i.saturating_add(max_ext));
+                while i < end && matches!(buf[i], b' ' | b'\t') { i += 1; }
+                if i >= n { return Err(Incomplete); }
+            }
+            if buf[i] != b';' { return Err(Invalid); }
+            let lim = n.min((i + 1).saturating_add(max_ext));
+            let next_b = |p: usize| if p < lim { Ok(buf[p]) } else if p >= n { Err(Incomplete) } else { Err(Invalid) };
+            let scan = |p: &mut usize, pred: fn(u8) -> bool| -> Result<bool, ReferenceChunkedVerdict> {
+                let st = *p;
+                while *p < lim && pred(buf[*p]) { *p += 1; }
+                if *p >= lim && *p < n && pred(buf[*p]) { return Err(Invalid); }
+                Ok(*p > st)
+            };
+            let bws = |p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t'));
+            let tok = |p: &mut usize| -> Result<(), ReferenceChunkedVerdict> { if scan(p, is_ref_tchar)? { Ok(()) } else { next_b(*p)?; Err(Invalid) } };
+            let mut pos = i;
+            loop {
+                pos += 1; bws(&mut pos)?; tok(&mut pos)?;
+                let mut had = bws(&mut pos)?;
+                let b = if pos < n && matches!(buf[pos], b'\r' | b'\n') { buf[pos] } else { next_b(pos)? };
+                if b == b'=' {
+                    pos += 1; bws(&mut pos)?;
+                    if next_b(pos)? == b'"' {
+                        pos += 1;
+                        loop {
+                            let q = next_b(pos)?; pos += 1;
+                            if q == b'"' { break; }
+                            let c = if q == b'\\' { let e = next_b(pos)?; pos += 1; e } else { q };
+                            if !(c == b'\t' || (0x20..0x7f).contains(&c) || c >= 0x80) { return Err(Invalid); }
+                        }
+                    } else { tok(&mut pos)?; }
+                    had = bws(&mut pos)?;
+                }
+                match *buf.get(pos).ok_or(Incomplete)? { b';' if pos < lim => continue, b'\r' | b'\n' if !had => return Ok(pos), _ => return Err(Invalid) }
+            }
+        }
         pub fn reference_decode_chunked(buf: &[u8], cfg: &BodyConfig) -> ReferenceChunkedVerdict {
             use ReferenceChunkedVerdict::{Complete, Incomplete, Invalid};
             macro_rules! chk { ($c:expr, $e:expr) => { if !($c) { return Err($e); } }; }
@@ -431,17 +495,16 @@ pub mod diff_oracle {
                 loop {
                     chk!(pos < buf.len(), Incomplete);
                     let (mut sz, mut dig) = (0u64, 0usize);
-                    while let Some(v) = buf.get(pos).and_then(|&b| (b as char).to_digit(16)) { (dig, pos) = (dig + 1, pos + 1); sz = sz.checked_mul(16).and_then(|s| s.checked_add(u64::from(v))).ok_or(Invalid)?; }
+                    while let Some(v) = buf.get(pos).and_then(|&b| (b as char).to_digit(16)) { (dig, pos) = (dig + 1, pos + 1); chk!(dig <= 16, Invalid); sz = sz.checked_mul(16).and_then(|s| s.checked_add(u64::from(v))).ok_or(Invalid)?; }
                     chk!(dig > 0, Invalid);
-                    let e = find_eol(pos, cfg.max_extension)?; let ext = &buf[pos..e];
-                    chk!(ext.is_empty() || matches!(ext.iter().position(|&b| b != b' ' && b != b'\t'), Some(j) if ext[j] == b';' && !ext[j..].iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F)), Invalid);
-                    pos = eol(e)?;
+                    pos = eol(ref_chunk_ext(buf, pos, cfg.max_extension)?)?;
                     if sz == 0 {
                         let (ts, mut tc) = (pos, 0);
                         loop {
                             match buf.get(pos) { None => return Err(Incomplete), Some(b'\r' | b'\n') => return Ok(ChunkedOutcome { body, trailers: buf[ts..pos].to_vec(), consumed: eol(pos)? }), Some(_) => {} }
                             let le = find_eol(pos, cfg.max_trailer_line)?; tc += 1;
-                            chk!(tc <= cfg.max_trailers && matches!(buf[pos..le].iter().position(|&b| b == b':'), Some(c) if c > 0), Invalid); pos = eol(le)?;
+                            chk!(tc <= cfg.max_trailers && matches!(buf[pos..le].iter().position(|&b| b == b':'), Some(c) if c > 0), Invalid);
+                            pos = eol(le)?;
                         }
                     }
                     tot = tot.checked_add(sz).filter(|&t| t <= cfg.max_body).ok_or(Invalid)?;
@@ -481,7 +544,20 @@ pub mod diff_oracle {
             let ((eager, ip), u, ips) = (eager_ip!(buf, cfg, decode_chunked_with_trailers, decode_chunked_in_place), BodyDecoder::new(Framing::Chunked, cfg).and_then(|d| step_c!(d, buf, full, BodyError)), run_ip(InPlaceChunkedDecoder::new(cfg), buf, 5, BodyError::Incomplete, |d, w| d.step(w), |d| d.finish_eof()));
             [("pull", step_c!(ChunkedDecoder::new(cfg), buf, full, BodyError)), ("trickle", step_c!(ChunkedDecoder::new(cfg), buf, 7, BodyError)), ("unified", u), ("in_place", ip), ("ip_stream", ips)].iter().try_for_each(|(l, o)| ceq(l, &eager, o))?;
             let rv = reference_decode_chunked(buf, &cfg);
-            match (&eager, &rv) { (Ok(m), ReferenceChunkedVerdict::Complete(r)) => ceq("chunked vs ref", m, r)?, (Err(BodyError::Incomplete), ReferenceChunkedVerdict::Incomplete) => {} (Err(e), ReferenceChunkedVerdict::Invalid) if *e != BodyError::Incomplete => {} (Ok(_), _) => return Err(format!("marb accepted ref-rejected: {eager:?} vs {rv:?}")), (Err(_), ReferenceChunkedVerdict::Complete(_)) if !buf.contains(&b';') => return Err(format!("marb rejected ref-valid: {eager:?} vs {rv:?}")), _ => {} }
+            match (&eager, &rv) {
+                (Ok(m), ReferenceChunkedVerdict::Complete(r)) => {
+                    ceq("chunked vs ref", m, r)?;
+                    for t in marbhttp_body::TrailerIter::new(&m.trailers, cfg) {
+                        let t = t.map_err(|e| format!("TrailerIter rejected decoded trailer: {e:?}"))?;
+                        ensure!(!t.name.is_empty(), "TrailerIter yielded empty name");
+                    }
+                }
+                (Err(BodyError::Incomplete), ReferenceChunkedVerdict::Incomplete) => {}
+                (Err(e), ReferenceChunkedVerdict::Invalid) if *e != BodyError::Incomplete => {}
+                (Ok(_), _) => return Err(format!("marb accepted ref-rejected: {eager:?} vs {rv:?}")),
+                (Err(_), ReferenceChunkedVerdict::Complete(_)) => return Err(format!("marb rejected ref-valid: {eager:?} vs {rv:?}")),
+                _ => {}
+            }
             let scfg = SecureBodyConfig::default();
             let ((se, sip), sips, su) = (eager_ip!(buf, scfg, decode_secure_chunked_with_trailers, decode_secure_chunked_in_place), run_ip(SecureInPlaceChunkedDecoder::new(scfg), buf, full, SecureBodyError::Incomplete, |d, w| d.step(w), |_| Ok(())), SecureBodyDecoder::new(SecureFraming::Chunked, scfg).and_then(|d| step_c!(d, buf, full, SecureBodyError)));
             [("sec_pull", step_c!(SecureChunkedDecoder::new(scfg), buf, full, SecureBodyError)), ("sec_uni", su), ("sec_ip", sip), ("sec_ip_s", sips)].iter().try_for_each(|(l, o)| ceq(l, &se, o))?;
@@ -548,7 +624,61 @@ pub mod diff_oracle {
                 }
                 (a, b) => return Err(format!("range slice vs iter mismatch: {a:?} vs {b:?}")),
             }
-            let _ = (marbhttp_header::range::parse_content_range(input), marbhttp_header::range::parse_if_range(input));
+            if let Ok(cr) = marbhttp_header::range::parse_content_range(input) {
+                if let marbhttp_header::range::ContentRange::Bytes { start, end, complete_len } = cr {
+                    ensure!(start <= end && complete_len.is_none_or(|l| end < l), "bad ContentRange bounds: {cr:?}");
+                }
+                let mut fbuf = [0u8; 96];
+                let s = cr.format_into(&mut fbuf).ok_or("ContentRange format_into failed")?;
+                ceq("content_range display", s, &cr.to_string())?;
+                ceq("content_range rt", &marbhttp_header::range::parse_content_range(s.as_bytes()), &Ok(cr))?;
+            }
+            if let Ok(ir) = marbhttp_header::range::parse_if_range(input) {
+                match ir {
+                    marbhttp_header::range::IfRange::EntityTag(b) => {
+                        let et = marbhttp_header::cond::parse_etag(b).map_err(|e| format!("IfRange etag: {e:?}"))?;
+                        ensure!(!et.weak, "IfRange accepted weak ETag: {b:?}");
+                    }
+                    marbhttp_header::range::IfRange::HttpDate(b) => {
+                        marbhttp_header::cond::parse_http_date(b).map_err(|e| format!("IfRange date: {e:?}"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        pub fn verify_uri_invariants(input: &[u8]) -> Result<(), String> {
+            use marbhttp_header::uri::{parse_authority_bytes, parse_path_and_query, parse_target_bytes, parse_target_with_browser, TargetForm};
+            use marbhttp_header_secure::Span;
+            if let Ok(len) = u32::try_from(input.len()) {
+                let sp = Span { off: 0, len };
+                let strict = parse_target_bytes(input);
+                let browser = parse_target_with_browser(input, sp, true);
+                if let Ok(t) = strict {
+                    ceq("uri browser monotonic", &browser, &Ok(t))?;
+                    match t.form() {
+                        TargetForm::Origin => ensure!(t.scheme_slice(input).is_none() && t.authority().is_none() && t.path_slice(input).is_some_and(|p| p.starts_with(b"/")), "bad origin form"),
+                        TargetForm::Absolute => ensure!(t.scheme_slice(input).is_some_and(|s| !s.is_empty()) && t.authority().is_some(), "bad absolute form"),
+                        TargetForm::Authority => ensure!(t.authority().is_some() && t.path_slice(input).is_none(), "bad authority form"),
+                        TargetForm::Asterisk => ensure!(input == b"*" && t.authority().is_none() && t.path_slice(input).is_none(), "bad asterisk form"),
+                    }
+                    if let Some(a) = t.authority() {
+                        ensure!(!a.host_unbracketed(input).is_empty(), "empty target host");
+                    }
+                    if let Some(q) = t.query_slice(input) {
+                        let pairs: Vec<_> = t.query_pairs(input).collect();
+                        ensure!(pairs.iter().all(|(k, v)| k.len() + v.len() <= q.len()), "bad query pair len");
+                    }
+                } else if let Ok(bt) = browser {
+                    let _ = bt.query_pairs(input).count();
+                }
+                if let Ok(pq) = parse_path_and_query(input, sp) {
+                    ensure!(!input.is_empty() && pq.query_slice(input).map_or_else(|| pq.path_slice(input) == input, |q| pq.path_slice(input).len() + 1 + q.len() == input.len()), "bad path_and_query");
+                    let _ = pq.query_pairs(input).count();
+                }
+            }
+            if let Ok(auth) = parse_authority_bytes(input) {
+                ensure!(!auth.host_slice(input).is_empty() && !auth.host_unbracketed(input).is_empty(), "empty authority host");
+            }
             Ok(())
         }
         fn run_close<D, E: std::fmt::Debug>(mut d: D, buf: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, finish: impl FnOnce(&mut D) -> Result<(), E>) -> Result<Vec<u8>, String> {
@@ -594,7 +724,11 @@ pub mod diff_oracle {
                 ceq("cond if_match star", &if_match(b"*", Some(&et)), &Ok(true))?;
                 ceq("cond if_none_match star", &if_none_match(b"*", Some(&et)), &Ok(false))?;
             }
-            let _ = (parse_etag_list(input).take(16).count(), if_match(input, None), if_none_match(input, None));
+            for et in parse_etag_list(input).take(16).flatten() {
+                ensure!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak, "cond etag list eq");
+            }
+            ensure!(!matches!(if_match(input, None), Ok(true)), "if_match(None) must never match");
+            ensure!(!matches!(if_none_match(input, None), Ok(false)), "if_none_match(None) must never reject");
             let c = parse_cache_control(input);
             ceq("cond cc parse", &c, &CacheControl::parse(input))?;
             if let Ok(cc) = c {
@@ -728,14 +862,20 @@ pub mod diff_oracle {
         fn hpack_pairs(s: &marbhttp_h2::HeaderBlockScratch) -> HeaderPairs { s.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect() }
         fn qpack_pairs(s: &marbhttp_h3::QpackScratch) -> HeaderPairs { let b = s.buffer(); s.headers().iter().map(|h| (h.name.as_slice(b).to_vec(), h.value.as_slice(b).to_vec())).collect() }
         pub fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h2::{detect_cleartext_protocol, encode_frame, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
-            let _ = detect_cleartext_protocol(buf);
+            use marbhttp_h2::{detect_cleartext_protocol, encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
+            let _proto = detect_cleartext_protocol(buf);
             if let Ok((_, _, n)) = H2Connection::from_h2c_upgrade(H2Config::new(), buf) { ensure!(n <= buf.len(), "h2c upgrade bad consumed {n} > {}", buf.len()); }
             if let Ok(h) = FrameHeader::decode(buf) {
                 let mut out = [0u8; 9];
                 h.encode(&mut out).map_err(|e| format!("h2 hdr re-encode: {e:?}"))?;
                 ensure!(out[..5] == buf[..5] && (out[5] & 0x7f) == (buf[5] & 0x7f) && out[6..] == buf[6..9], "h2 hdr rt mismatch");
             }
+            let (mut huf_enc, mut huf_dec) = (Vec::new(), Vec::new());
+            huffman_encode(buf, &mut huf_enc);
+            huffman_decode(&huf_enc, &mut huf_dec, buf.len().saturating_add(16)).map_err(|e| format!("h2 huffman rt: {e:?}"))?;
+            cbytes("h2 huffman rt", &huf_dec, buf)?;
+            huf_dec.clear();
+            if let Err(e) = huffman_decode(buf, &mut huf_dec, 65_536) { let _ = e.scope(); }
             let parsed_frame = parse_frame(buf, MIN_MAX_FRAME_SIZE);
             if let Ok((ref f, c)) = parsed_frame {
                 ensure!(c >= 9 && c <= buf.len(), "h2 frame bad consumed {c} > {}", buf.len());
@@ -748,7 +888,16 @@ pub mod diff_oracle {
             }
             let (mut dec, mut scratch, sec_cfg) = (HpackDecoder::default(), HeaderBlockScratch::new(), SecureConfig::new());
             if dec.decode_into(buf, &mut scratch, 65_536).is_ok() {
-                let _ = (validate_h2_request(&scratch, &sec_cfg), validate_h2_response(&scratch, &sec_cfg), validate_h2_trailers(&scratch, &sec_cfg));
+                let (vreq, vresp, vtrl) = (validate_h2_request(&scratch, &sec_cfg), validate_h2_response(&scratch, &sec_cfg), validate_h2_trailers(&scratch, &sec_cfg));
+                if let Ok(ref h) = vreq {
+                    ensure!(!h.method(&scratch).is_empty() && h.content_length.is_none_or(|cl| cl <= sec_cfg.max_content_length), "bad h2 req head");
+                    ensure!(vtrl.is_err(), "h2 req block accepted as trailers");
+                }
+                if let Ok(ref h) = vresp {
+                    ensure!((100..=599).contains(&h.status) && h.content_length.is_none_or(|cl| cl <= sec_cfg.max_content_length), "bad h2 resp head");
+                    ensure!(vtrl.is_err(), "h2 resp block accepted as trailers");
+                }
+                if vtrl.is_ok() { ensure!(vreq.is_err() && vresp.is_err(), "h2 trailers accepted as req/resp"); }
                 let pairs = hpack_pairs(&scratch);
                 let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
                 let (mut enc, mut enc0, mut enc_buf, mut dec2, mut scratch2) = (HpackEncoder::default(), HpackEncoder::new(0), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
@@ -764,24 +913,28 @@ pub mod diff_oracle {
             }
             let (mut warm_enc, mut warm_buf, mut warm_dec) = (HpackEncoder::default(), Vec::new(), HpackDecoder::default());
             warm_enc.encode_into(&[(b":authority", b"api.example.com"), (b"x-trace", b"dyn-1")], &mut warm_buf);
-            let _ = warm_dec.decode_into(&warm_buf, &mut scratch, 65_536);
-            let _ = warm_dec.decode_into(buf, &mut scratch, 65_536);
+            warm_dec.decode_into(&warm_buf, &mut scratch, 65_536).map_err(|e| format!("hpack warm seed: {e:?}"))?;
+            if let Err(e) = warm_dec.decode_into(buf, &mut scratch, 65_536) { let _ = e.scope(); }
             for mut conn in [H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new())] {
-                if let Ok((_, n)) = conn.feed_frame(buf) {
-                    ensure!(n <= buf.len(), "h2 conn bad consumed {n} > {}", buf.len());
-                    if let Ok((_, c)) = parsed_frame { ceq("h2 conn vs frame consumed", &n, &c)?; }
+                match conn.feed_frame(buf) {
+                    Ok((_, n)) => {
+                        ensure!(n <= buf.len(), "h2 conn bad consumed {n} > {}", buf.len());
+                        if let Ok((_, c)) = parsed_frame { ceq("h2 conn vs frame consumed", &n, &c)?; }
+                    }
+                    Err(e) => { let _ = e.scope(); }
                 }
             }
             Ok(())
         }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h3::{decode_h3_datagram, decode_varint, encode_h3_datagram, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
+            use marbhttp_h3::{decode_h3_datagram, decode_varint, decode_varint_minimal, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
             if let Ok((v, n)) = decode_varint(buf) {
                 ensure!(matches!(n, 1 | 2 | 4 | 8) && n <= buf.len() && v < (1u64 << 62), "varint bounds v={v} n={n}");
                 let mut tmp = [0u8; 8];
                 let m = encode_varint(v, &mut tmp).map_err(|e| format!("varint enc: {e:?}"))?;
                 ensure!(m <= n, "varint non-minimal enc {m} > {n}");
                 ceq("varint rt", &decode_varint(&tmp[..m]).map_err(|e| format!("varint rt: {e:?}"))?, &(v, m))?;
+                ceq("varint minimal", &decode_varint_minimal(buf).is_ok(), &(m == n))?;
             }
             if let Ok((ust, n)) = UniStreamType::decode(buf) {
                 ensure!(n <= buf.len(), "uni stream bad consumed {n} > {}", buf.len());
@@ -809,6 +962,15 @@ pub mod diff_oracle {
             let parsed_h3 = parse_h3_frame(buf, 65_536);
             if let Ok((ref f, c)) = parsed_h3 {
                 ensure!(c > 0 && c <= buf.len(), "h3 frame bad consumed {c} > {}", buf.len());
+                if let H3Frame::Settings { payload } = *f {
+                    if let Ok(settings) = H3SettingsIter::new(payload).collect::<Result<Vec<_>, _>>() {
+                        let mut senc = Vec::new();
+                        encode_h3_settings(&settings, &mut senc).map_err(|e| format!("h3 settings enc: {e:?}"))?;
+                        let (H3Frame::Settings { payload: rp }, _) = parse_h3_frame(&senc, 65_536).map_err(|e| format!("h3 settings rt: {e:?}"))? else { return Err("h3 settings rt not Settings".into()); };
+                        let rt: Vec<_> = H3SettingsIter::new(rp).collect::<Result<Vec<_>, _>>().map_err(|e| format!("h3 settings iter rt: {e:?}"))?;
+                        ceq("h3 settings rt", &rt, &settings)?;
+                    }
+                }
                 let mut enc = Vec::new();
                 if encode_h3_frame(f, &mut enc).is_ok() {
                     check_slice_sink("h3 frame", &enc, |s| encode_h3_frame(f, s))?;
@@ -816,10 +978,19 @@ pub mod diff_oracle {
                     ceq("h3 frame rt", &(f2, c2), &(*f, enc.len()))?;
                 }
             }
-            let _ = QpackDecoder::new(4096, 0).feed_encoder_stream(buf);
+            if let Err(e) = QpackDecoder::new(4096, 0).feed_encoder_stream(buf) { let _ = e.scope(); }
             let (mut dec, mut scratch, sec_cfg) = (QpackDecoder::new(4096, 0), QpackScratch::new(), SecureConfig::new());
             if dec.decode_field_section(buf, &mut scratch, 65_536).is_ok() {
-                let _ = (validate_h3_request(&scratch, &sec_cfg), validate_h3_response(&scratch, &sec_cfg), validate_h3_trailers(&scratch, &sec_cfg));
+                let (vreq, vresp, vtrl) = (validate_h3_request(&scratch, &sec_cfg), validate_h3_response(&scratch, &sec_cfg), validate_h3_trailers(&scratch, &sec_cfg));
+                if let Ok(ref h) = vreq {
+                    ensure!(!h.method(&scratch).is_empty() && h.content_length.is_none_or(|cl| cl <= sec_cfg.max_content_length), "bad h3 req head");
+                    ensure!(vtrl.is_err(), "h3 req block accepted as trailers");
+                }
+                if let Ok(ref h) = vresp {
+                    ensure!((100..=599).contains(&h.status) && h.content_length.is_none_or(|cl| cl <= sec_cfg.max_content_length), "bad h3 resp head");
+                    ensure!(vtrl.is_err(), "h3 resp block accepted as trailers");
+                }
+                if vtrl.is_ok() { ensure!(vreq.is_err() && vresp.is_err(), "h3 trailers accepted as req/resp"); }
                 let pairs = qpack_pairs(&scratch);
                 let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
                 let (mut enc_buf, mut dec2, mut scratch2) = (Vec::new(), QpackDecoder::new(4096, 0), QpackScratch::new());
@@ -834,8 +1005,8 @@ pub mod diff_oracle {
             }
             let (mut warm_stream, mut warm_blk, mut warm_dec) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 0));
             QpackEncoder::new(4096, true).encode_field_section(&[(b":authority", b"api.example.com"), (b"x-qpack", b"dyn-1")], &mut warm_blk, Some(&mut warm_stream));
-            let _ = warm_dec.feed_encoder_stream(&warm_stream);
-            let _ = warm_dec.decode_field_section(buf, &mut scratch, 65_536);
+            warm_dec.feed_encoder_stream(&warm_stream).map_err(|e| format!("qpack warm seed: {e:?}"))?;
+            if let Err(e) = warm_dec.decode_field_section(buf, &mut scratch, 65_536) { let _ = e.scope(); }
             if let Ok((_, n)) = H3Connection::new(H3Config::new()).feed_control_frame(buf) { ensure!(n <= buf.len(), "h3 ctrl bad consumed {n} > {}", buf.len()); }
             if let Ok((_, n)) = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true)).feed_request_frame(0, buf, true) {
                 ensure!(n <= buf.len(), "h3 conn bad consumed {n} > {}", buf.len());
@@ -873,7 +1044,19 @@ mod tests {
             assert_oracle::<ResponseOracle>(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nX-Trace: abc\r\n\r\n");
         }
         #[test] fn chunked_oracle_agrees_with_all_decoders() {
-            [&b"0\r\n\r\n"[..], b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n", b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Checksum: abc\r\n\r\n", b"5\r\nhel", b"ZZ\r\n", b"0\r\nContent-Length: 5\r\n\r\n"].iter().for_each(|c| verify_chunked_parity(c).unwrap());
+            [
+                &b"0\r\n\r\n"[..],
+                b"5\r\nhe;lo\r\n6;ext=\"a;b\\\"c\"\r\n world\r\n0\r\n\r\n",
+                b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Checksum: a;b=1\r\n\r\n",
+                b"4;bad ext\r\nWiki\r\n0\r\n\r\n",
+                b"4;a=\"unterminated\r\nWiki\r\n0\r\n\r\n",
+                b"5\r\nhel",
+                b"ZZ\r\n",
+                b"0\r\nContent-Length: 5\r\n\r\n",
+            ].iter().for_each(|c| verify_chunked_parity(c).unwrap());
+            for u in [&b"/v1/items?a=1&b=2"[..], b"https://api.example.com:8443/x?q=1", b"[::1]:443", b"*", b"bad host"] {
+                crate::diff_oracle::verify_uri_invariants(u).unwrap();
+            }
         }
         #[test] fn ntex_matchers_detect_field_mismatches() {
             let rq = snap(27, 1, 0, b"GET", b"/", vec![(b"Host".into(), b"example.com".into())]);
