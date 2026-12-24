@@ -15,12 +15,16 @@ mod timing;
 
 use proto::{frame, hpack};
 
+fn parse_h2_head(b: &[u8]) -> frame::head::Head {
+    frame::head::Head::parse(&b[3..9])
+}
+
 define_h2_harness! {
     parser: "xitca-web",
     bytes: Bytes,
     bytes_mut: BytesMut,
     header_name: HeaderName,
-    head_parse: frame::head::Head::parse,
+    head_parse: parse_h2_head,
     decode_mode: cursor,
     new_header: |k, v| hpack::Header::new(Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)),
     load_frame: |head, payload_slice, payload_bytes, len| match head.kind() {
@@ -31,7 +35,7 @@ define_h2_harness! {
         _ => Some(len),
     },
     validate_hpack: |dec, raw, scratch, expected_count| {
-        let head = frame::head::Head::parse(&[0, 0, 0, 1, 0x04, 0, 0, 0, 1]);
+        let head = parse_h2_head(&[0, 0, 0, 1, 0x04, 0, 0, 0, 1]);
         let Ok((mut hdrs, _)) = frame::headers::Headers::<frame::headers::Pseudo>::load(head, BytesMut::new()) else { return 0 };
         scratch.clear();
         scratch.extend_from_slice(raw);

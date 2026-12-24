@@ -15,11 +15,11 @@
 //! ```
 
 use crate::{
-    bail_if, classify_known_header, compact_items, doc_enum, ensure,
+    _swar, bail_if, classify_known_header, compact_items, doc_enum, ensure, read_le_u32, read_le_u64,
     sink::write_atomic,
-    trim_ows,
+    tchar_name_valid, trim_ows,
     uri::{self, HostKind},
-    ByteSink, KnownHeader, SinkOverflow, TE_TOKEN_CHARS,
+    ByteSink, KnownHeader, SinkOverflow,
 };
 
 doc_enum! {
@@ -163,7 +163,7 @@ compact_items! {
     impl core::error::Error for CorsError {}
     impl From<SinkOverflow> for CorsError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
 
-    #[inline(always)] fn is_tchar_token(s: &[u8]) -> bool { !s.is_empty() && s.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
+    #[inline(always)] fn is_tchar_token(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) }
 
     #[inline(always)]
     fn write_u64_sink<S: ByteSink + ?Sized>(mut v: u64, out: &mut S) -> Result<(), SinkOverflow> {
@@ -178,28 +178,49 @@ compact_items! {
     }
 
     #[inline(always)]
-    fn split_comma(s: &[u8]) -> (&[u8], &[u8]) {
-        match s.iter().position(|&b| b == b',') {
-            Some(i) => (&s[..i], &s[i + 1..]),
-            None => (s, b""),
+    fn split_comma_opt(s: &[u8]) -> (&[u8], Option<&[u8]>) {
+        let mut i = 0usize;
+        while i + 8 <= s.len() {
+            let m = _swar::word_has_mask(read_le_u64(s, i), b',');
+            if m != 0 {
+                let p = i + (m.trailing_zeros() >> 3) as usize;
+                return (&s[..p], Some(&s[p + 1..]));
+            }
+            i += 8;
         }
+        while i < s.len() {
+            if s[i] == b',' { return (&s[..i], Some(&s[i + 1..])); }
+            i += 1;
+        }
+        (s, None)
     }
 
     impl<'a> Origin<'a> {
+        #[inline]
+        fn parse_tuple_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
+            let (scheme, auth) = if s.len() >= 8 && read_le_u64(s, 0) == u64::from_le_bytes(*b"https://") {
+                (&s[..5], &s[8..])
+            } else if s.len() >= 7 && read_le_u32(s, 0) == u32::from_le_bytes(*b"http") && &s[4..7] == b"://" {
+                (&s[..4], &s[7..])
+            } else {
+                let col = s.iter().position(|&b| b == b':').ok_or(CorsError::InvalidOrigin)?;
+                ensure!(s.get(col..col + 3) == Some(b"://"), CorsError::InvalidOrigin);
+                let scheme = &s[..col];
+                ensure!(uri::scheme_valid(scheme), CorsError::InvalidOrigin);
+                (scheme, &s[col + 3..])
+            };
+            ensure!(!auth.is_empty() && auth.last() != Some(&b':'), CorsError::InvalidOrigin);
+            let parsed = uri::parse_authority_bytes(auth).map_err(|_| CorsError::InvalidOrigin)?;
+            Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() })
+        }
+
         /// Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`).
         #[inline]
         pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
             let s = trim_ows(input);
             ensure!(!s.is_empty(), CorsError::Empty);
             if s == b"null" { return Ok(Self::Null); }
-            let col = s.iter().position(|&b| b == b':').ok_or(CorsError::InvalidOrigin)?;
-            ensure!(s.get(col..col + 3) == Some(b"://"), CorsError::InvalidOrigin);
-            let scheme = &s[..col];
-            ensure!(uri::scheme_valid(scheme), CorsError::InvalidOrigin);
-            let auth = &s[col + 3..];
-            ensure!(!auth.is_empty() && auth.last() != Some(&b':'), CorsError::InvalidOrigin);
-            let parsed = uri::parse_authority_bytes(auth).map_err(|_| CorsError::InvalidOrigin)?;
-            Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() })
+            Self::parse_tuple_trimmed(s)
         }
 
         /// Transactionally serializes this [`Origin`] into `out`.
@@ -235,7 +256,7 @@ compact_items! {
             ensure!(!s.is_empty(), CorsError::Empty);
             if s == b"*" { return Ok(Self::Any); }
             if s == b"null" { return Ok(Self::Null); }
-            Ok(Self::Origin(Origin::parse(s)?))
+            Ok(Self::Origin(Origin::parse_tuple_trimmed(s)?))
         }
 
         /// Transactionally serializes this `Access-Control-Allow-Origin` value into `out`.
@@ -310,8 +331,9 @@ compact_items! {
         pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
             let s = trim_ows(input);
             ensure!(!s.is_empty(), CorsError::Empty);
-            ensure!(is_tchar_token(s), CorsError::InvalidMethod);
-            Ok(Self::classify_token(s))
+            let m = Self::classify_token(s);
+            if matches!(m, Self::Other(_)) { ensure!(is_tchar_token(s), CorsError::InvalidMethod); }
+            Ok(m)
         }
 
         /// Returns the wire byte representation of this method.
@@ -338,7 +360,7 @@ compact_items! {
         #[inline]
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
             let b = self.as_bytes();
-            ensure!(is_tchar_token(b), CorsError::InvalidMethod);
+            if matches!(*self, Self::Other(_)) { ensure!(is_tchar_token(b), CorsError::InvalidMethod); }
             write_atomic(out, |s| Ok(s.try_extend_from_slice(b)?))
         }
     }
@@ -366,8 +388,8 @@ compact_items! {
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
             while !self.rest.is_empty() {
-                let (part, next) = split_comma(self.rest);
-                self.rest = next;
+                let (part, next) = split_comma_opt(self.rest);
+                self.rest = next.unwrap_or(b"");
                 let tok = trim_ows(part);
                 if !tok.is_empty() { return Some(CorsMethod::classify_token(tok)); }
             }
@@ -383,15 +405,20 @@ compact_items! {
             let s = trim_ows(input);
             ensure!(!s.is_empty(), CorsError::Empty);
             if s == b"*" { return Ok(Self::Any); }
-            let (mut standard, mut has_custom, mut count) = (CorsMethodMask::EMPTY, false, 0usize);
-            for part in s.split(|&b| b == b',') {
+            let (mut standard, mut has_custom, mut rest) = (CorsMethodMask::EMPTY, false, s);
+            loop {
+                let (part, next) = split_comma_opt(rest);
                 let tok = trim_ows(part);
-                ensure!(is_tchar_token(tok), CorsError::InvalidMethod);
                 let m = CorsMethod::classify_token(tok);
-                if m.bit() != 0 { standard.insert(m); } else { has_custom = true; }
-                count += 1;
+                let bit = m.bit();
+                if bit != 0 {
+                    standard.0 |= bit;
+                } else {
+                    ensure!(is_tchar_token(tok), CorsError::InvalidMethod);
+                    has_custom = true;
+                }
+                match next { Some(r) => rest = r, None => break }
             }
-            ensure!(count > 0, CorsError::Empty);
             Ok(Self::List { raw: s, standard, has_custom })
         }
 
@@ -465,8 +492,8 @@ compact_items! {
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
             while !self.rest.is_empty() {
-                let (part, next) = split_comma(self.rest);
-                self.rest = next;
+                let (part, next) = split_comma_opt(self.rest);
+                self.rest = next.unwrap_or(b"");
                 let tok = trim_ows(part);
                 if !tok.is_empty() { return Some(tok); }
             }
@@ -476,20 +503,29 @@ compact_items! {
     impl core::iter::FusedIterator for CorsHeaderIter<'_> {}
 
     impl<'a> CorsRequestHeaders<'a> {
+        #[inline]
+        fn parse_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
+            let (mut known, mut has_custom, mut rest) = (KnownHeaderMask::EMPTY, false, s);
+            loop {
+                let (part, next) = split_comma_opt(rest);
+                let tok = trim_ows(part);
+                if let Some(kh) = classify_known_header(tok) {
+                    known.insert(kh);
+                } else {
+                    ensure!(is_tchar_token(tok), CorsError::InvalidHeaderName);
+                    has_custom = true;
+                }
+                match next { Some(r) => rest = r, None => break }
+            }
+            Ok(Self { raw: s, known, has_custom })
+        }
+
         /// Parses `Access-Control-Request-Headers` into a zero-copy list and O(1) [`KnownHeaderMask`].
         #[inline]
         pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
             let s = trim_ows(input);
             ensure!(!s.is_empty(), CorsError::Empty);
-            let (mut known, mut has_custom, mut count) = (KnownHeaderMask::EMPTY, false, 0usize);
-            for part in s.split(|&b| b == b',') {
-                let tok = trim_ows(part);
-                ensure!(is_tchar_token(tok), CorsError::InvalidHeaderName);
-                if let Some(kh) = classify_known_header(tok) { known.insert(kh); } else { has_custom = true; }
-                count += 1;
-            }
-            ensure!(count > 0, CorsError::Empty);
-            Ok(Self { raw: s, known, has_custom })
+            Self::parse_trimmed(s)
         }
 
         /// Returns the O(1) [`KnownHeaderMask`] of all recognized standard headers in the list.
@@ -534,7 +570,7 @@ compact_items! {
             let s = trim_ows(input);
             ensure!(!s.is_empty(), CorsError::Empty);
             if s == b"*" { return Ok(Self::Any); }
-            Ok(Self::List(CorsRequestHeaders::parse(s)?))
+            Ok(Self::List(CorsRequestHeaders::parse_trimmed(s)?))
         }
 
         /// Returns `true` in O(1) if `header` is allowed/exposed.

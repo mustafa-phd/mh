@@ -1567,6 +1567,88 @@ fn cycle20_wave4b_hpack_hash_fused_validation_and_single_frame_outbound() {
         assert_eq!(c.remote_max_concurrent_streams(), Some(limit));
     }
 }
+#[test] fn p2_security_perf_insights_regressions() {
+    // 1. decode_http2_settings validates bounds and 6-byte alignment before allocating.
+    let mut out = Vec::new();
+    assert_eq!(decode_http2_settings(&[b'A'; 1024], 60, &mut out), Err(H2Error::FrameSizeError));
+    assert_eq!(out.capacity(), 0);
+    let mut out2 = Vec::new();
+    assert_eq!(decode_http2_settings(b"AAAA", MIN_MAX_FRAME_SIZE, &mut out2), Err(H2Error::FrameSizeError));
+    assert_eq!(out2.capacity(), 0);
+    // 2. encode_frame validates RFC 9113 SETTINGS parameter values.
+    let mut enc_out = Vec::new();
+    for (payload, expected) in [
+        ([0, 2, 0, 0, 0, 2], H2Error::ProtocolError),
+        ([0, 4, 0x80, 0, 0, 0], H2Error::FlowControlError),
+        ([0, 5, 0, 0, 0x3F, 0xFF], H2Error::ProtocolError),
+        ([0, 5, 0x01, 0, 0, 0], H2Error::ProtocolError),
+        ([0, 8, 0, 0, 0, 2], H2Error::ProtocolError),
+        ([0, 9, 0, 0, 0, 2], H2Error::ProtocolError),
+    ] {
+        enc_out.clear();
+        assert_eq!(encode_frame(&Frame::Settings { ack: false, payload: &payload }, &mut enc_out), Err(expected));
+        assert!(enc_out.is_empty());
+    }
+    assert!(encode_frame(&Frame::Settings { ack: false, payload: &[0, 3, 0, 0, 0, 100] }, &mut enc_out).is_ok());
+    // 3. Shared 41-entry forbidden trailer matcher rejects all 5 newly covered headers inbound and outbound.
+    let (mut c_tr, mut s_tr, mut wire) = (cli(), srv(), Vec::new());
+    let sid = c_tr.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/t")], false, &mut wire).unwrap();
+    s_tr.feed_frame(&wire).unwrap();
+    for name in [b"via".as_slice(), b"forwarded", b"http2-settings", b"authentication-info", b"proxy-authentication-info"] {
+        assert_eq!(validate_h2_trailers(&scratch_of(&[(name, b"v")]), &SecureConfig::new()), Err(H2Error::ForbiddenHeader));
+        wire.clear();
+        assert_eq!(c_tr.send_trailers(sid, &[(name, b"v")], &mut wire), Err(H2Error::ForbiddenHeader));
+        assert!(wire.is_empty());
+    }
+    // 4. Connection window coalescing threshold clamped to half active_conn_recv_window prevents deadlock.
+    let mut fc = H2Connection::new(H2Config::new().with_window_update_threshold(100_000));
+    let blk = std_req(b"POST", b"/upload");
+    fc.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
+    let half = (DEFAULT_INITIAL_WINDOW_SIZE / 2) as usize;
+    fc.feed_frame(&data_f(1, false, &vec![b'a'; 16_384])).unwrap();
+    fc.feed_frame(&data_f(1, false, &vec![b'b'; half - 16_384])).unwrap();
+    let mut wu_out = Vec::new();
+    let n = fc.release_capacity(1, half as u32, &mut wu_out).unwrap();
+    assert_eq!(n, 26); // 2 x 13-byte WINDOW_UPDATE frames (conn + stream)
+    let (f0, c0) = pf(&wu_out);
+    let (f1, _) = pf(&wu_out[c0..]);
+    assert_eq!((f0, f1), (Frame::WindowUpdate { stream_id: 0, increment: half as u32 }, Frame::WindowUpdate { stream_id: 1, increment: half as u32 }));
+    // 5. Outbound validation enforces remote_max_header_list_size upfront without emitting partial output.
+    let (mut c_lim, mut s_lim, mut w) = (cli(), srv(), Vec::new());
+    c_lim.feed_frame(&set_f(&[Setting { id: SettingId::MaxHeaderListSize, value: 200 }])).unwrap();
+    s_lim.feed_frame(&set_f(&[Setting { id: SettingId::MaxHeaderListSize, value: 200 }])).unwrap();
+    let big = [b'x'; 200];
+    assert_eq!(c_lim.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-big", &big)], true, &mut w), Err(H2Error::HeaderListTooLarge));
+    assert!(w.is_empty());
+    let ok_sid = c_lim.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/")], false, &mut w).unwrap();
+    s_lim.feed_frame(&w).unwrap();
+    w.clear();
+    assert_eq!(s_lim.send_informational_response(ok_sid, &[(b":status", b"103"), (b"x-big", &big)], &mut w), Err(H2Error::HeaderListTooLarge));
+    assert_eq!(s_lim.send_response(ok_sid, &[(b":status", b"200"), (b"x-big", &big)], true, &mut w), Err(H2Error::HeaderListTooLarge));
+    assert_eq!(c_lim.send_trailers(ok_sid, &[(b"x-big", &big)], &mut w), Err(H2Error::HeaderListTooLarge));
+    assert!(w.is_empty());
+    // 6. StreamTable >8 concurrent streams overflow, backward-shift delete, and slot reuse.
+    let mut ms = H2Connection::new(H2Config::new().with_max_concurrent_streams(64));
+    for i in 0..32u32 {
+        let s_id = i * 2 + 1;
+        ms.feed_frame(&hdr_f(s_id, false, true, &blk)).unwrap();
+        ms.feed_frame(&data_f(s_id, false, b"hi")).unwrap();
+    }
+    assert_eq!(ms.active_stream_count(), 32);
+    for i in (0..32u32).step_by(2) {
+        let s_id = i * 2 + 1;
+        ms.feed_frame(&data_f(s_id, true, b"")).unwrap();
+        w.clear();
+        ms.send_response(s_id, &[(b":status", b"200")], true, &mut w).unwrap();
+    }
+    assert_eq!(ms.active_stream_count(), 16);
+    for i in 32..48u32 {
+        let s_id = i * 2 + 1;
+        ms.feed_frame(&hdr_f(s_id, false, true, &blk)).unwrap();
+        assert_eq!(ms.stream_state(s_id), StreamState::Open);
+    }
+    assert_eq!(ms.active_stream_count(), 32);
+}
 #[test] fn hpack_eviction_roundtrip_and_warm_dyn_parity() {
     let (mut enc, mut dec, mut sc, mut wire) = (HpackEncoder::new(256), HpackDecoder::new(256), HeaderBlockScratch::new(), Vec::new());
     for i in 0u32..80 {

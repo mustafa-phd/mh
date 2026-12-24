@@ -58,6 +58,103 @@ macro_rules! define_h2_harness {
             }
             if pos != buf.len() || frames != expected_frames { 0 } else { acc }
         }
+        struct H2ConnRunner {
+            dec: hpack::Decoder,
+            scratch: $bytes_mut,
+            wire: Vec<u8>,
+            stream_slots: Vec<(usize, u32)>,
+            open_streams: Vec<u32>,
+            reset_iters: usize,
+            sid_stride: u32,
+            iters: usize,
+            next_sid: u32,
+            last_sid: u32,
+            conn_window: usize,
+            expected_frames: usize,
+        }
+        impl H2ConnRunner {
+            fn new(wire: &[u8], reset_iters: usize, expected_frames: usize) -> Self {
+                let (mut pos, mut slots, mut max_slot) = (0usize, Vec::with_capacity(16), 0u32);
+                while pos + 9 <= wire.len() {
+                    let fl = ((wire[pos] as usize) << 16) | ((wire[pos + 1] as usize) << 8) | (wire[pos + 2] as usize);
+                    let sid = (((wire[pos + 5] & 0x7f) as u32) << 24) | ((wire[pos + 6] as u32) << 16) | ((wire[pos + 7] as u32) << 8) | (wire[pos + 8] as u32);
+                    if sid != 0 {
+                        let slot = (sid - 1) / 2;
+                        slots.push((pos + 5, slot));
+                        if slot > max_slot { max_slot = slot; }
+                    }
+                    pos += 9 + fl;
+                }
+                Self {
+                    dec: hpack::Decoder::new(4096),
+                    scratch: <$bytes_mut>::with_capacity(256),
+                    wire: wire.to_vec(),
+                    stream_slots: slots,
+                    open_streams: Vec::with_capacity(16),
+                    reset_iters,
+                    sid_stride: (max_slot + 1) * 2,
+                    iters: 0,
+                    next_sid: 1,
+                    last_sid: 0,
+                    conn_window: 65_535,
+                    expected_frames,
+                }
+            }
+            fn step(&mut self) -> usize {
+                if self.iters >= self.reset_iters {
+                    self.dec = hpack::Decoder::new(4096);
+                    self.open_streams.clear();
+                    self.iters = 0;
+                    self.next_sid = 1;
+                    self.last_sid = 0;
+                    self.conn_window = 65_535;
+                }
+                let base = self.next_sid;
+                for &(off, slot) in &self.stream_slots {
+                    self.wire[off..off + 4].copy_from_slice(&((base + slot * 2) & 0x7fff_ffff).to_be_bytes());
+                }
+                self.next_sid += self.sid_stride;
+                self.iters += 1;
+                let (mut pos, mut acc, mut frames) = (0usize, 0usize, 0usize);
+                while pos + 9 <= self.wire.len() {
+                    let $fl = ((self.wire[pos] as usize) << 16) | ((self.wire[pos + 1] as usize) << 8) | (self.wire[pos + 2] as usize);
+                    let ftype = self.wire[pos + 3];
+                    let flags = self.wire[pos + 4];
+                    let $fh = $head_parse(&self.wire[pos..pos + 9]);
+                    let sid = u32::from($fh.stream_id());
+                    pos += 9;
+                    if pos + $fl > self.wire.len() || $fl > 16_384 { return 0; }
+                    let $ps = &self.wire[pos..pos + $fl];
+                    pos += $fl;
+                    match ftype {
+                        0x01 => {
+                            if sid == 0 || (sid & 1) == 0 || sid <= self.last_sid { return 0; }
+                            self.last_sid = sid;
+                            let v = validate_hpack_once(&mut self.dec, $ps, &mut self.scratch, 0);
+                            if v == 0 { return 0; }
+                            if (flags & 0x01) == 0 { self.open_streams.push(sid); }
+                            acc += v;
+                        }
+                        0x00 => {
+                            let Some(idx) = self.open_streams.iter().position(|&s| s == sid) else { return 0 };
+                            if $fl > self.conn_window { return 0; }
+                            self.conn_window -= $fl;
+                            if (flags & 0x01) != 0 { self.open_streams.swap_remove(idx); }
+                            let $pb = <$bytes>::copy_from_slice($ps);
+                            let Some(v) = ($load_frame) else { return 0 };
+                            acc += v;
+                        }
+                        _ => {
+                            let $pb = <$bytes>::copy_from_slice($ps);
+                            let Some(v) = ($load_frame) else { return 0 };
+                            acc += v;
+                        }
+                    }
+                    frames += 1;
+                }
+                if pos != self.wire.len() || frames != self.expected_frames || !self.open_streams.is_empty() { 0 } else { pos + acc }
+            }
+        }
         fn main() {
             let payloads = timing::init_ext_bench(concat!($parser, "-bench"));
             for p in &payloads {
@@ -88,6 +185,14 @@ macro_rules! define_h2_harness {
                             std::hint::black_box(&head).encode(std::hint::black_box(len), &mut dst);
                             if dst.len() < 9 { 0 } else { (dst[0] as usize) + (dst[8] as usize) + dst.len() }
                         });
+                    }
+                    ("h2-conn", "e2e_h2_conn") => {
+                        let mut runner = H2ConnRunner::new(&p.raw, 256, p.expected_count);
+                        timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || runner.step());
+                    }
+                    ("h2-conn", "h2_stress_multistream") => {
+                        let mut runner = H2ConnRunner::new(&p.raw, 64, p.expected_count);
+                        timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || runner.step());
                     }
                     _ => {}
                 }

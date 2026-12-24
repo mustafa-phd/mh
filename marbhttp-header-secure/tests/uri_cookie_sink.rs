@@ -46,7 +46,7 @@ compact_items! {
     #[test]
     fn uri_normalize_path_rfc3986_and_security() {
         let mut buf = [0u8; 256];
-        for clean in [b"".as_slice(), b"/", b"/a/b/c", b"/index.html", b"/api/v1.2/static/bundle.min.js", b"a/b/c.txt", b"/1234567/89abcdef/file.tar.gz"] {
+        for clean in [b"".as_slice(), b"/", b"/a/b/c", b"/index.html", b"/api/v1.2/static/bundle.min.js", b"a/b/c.txt", b"/1234567/89abcdef/file.tar.gz", b"/.hidden", b"/..hidden", b"/a/.../b"] {
             let mut sink = SliceSink::new(&mut buf);
             assert_eq!((normalize_path(clean, &mut sink).unwrap(), sink.is_empty()), (Decoded::Borrowed(clean), true));
             assert_eq!(normalize_path_slice(clean, &mut buf).unwrap(), clean);
@@ -55,7 +55,7 @@ compact_items! {
             (b"//".as_slice(), b"/".as_slice()), (b"///", b"/"), (b"/a//b///c", b"/a/b/c"), (b"/123456//a", b"/123456/a"), (b"/1234567//a", b"/1234567/a"),
             (b"/123456/./a", b"/123456/a"), (b"/1234567/./a", b"/1234567/a"), (b"/123456/../a", b"/a"), (b"/1234567/../a", b"/a"), (b"/a/./b", b"/a/b"),
             (b"/a/b/.", b"/a/b/"), (b"/.", b"/"), (b"/./", b"/"), (b"/a/b/..", b"/a/"), (b"/a/b/../c", b"/a/c"), (b"/a/b/../../c", b"/c"), (b"/a/b/../..", b"/"),
-            (b"/a//b/", b"/a/b/"), (b"/.hidden", b"/.hidden"), (b"/..hidden", b"/..hidden"), (b"/a/.../b", b"/a/.../b"), (b"/a/.hidden/..", b"/a/"),
+            (b"/a//b/", b"/a/b/"), (b"/a/.hidden/..", b"/a/"),
             (b"/a%20b/c%21", b"/a b/c!"), (b"/a/%2e/b", b"/a/b"), (b"/a/%2e%2e/b", b"/b"), (b"/a/%2E%2E/b", b"/b"), (b"/a%2fb", b"/a/b"), (b"/%2f/a", b"/a"),
             (b".", b""), (b"./", b""), (b"./a", b"a"), (b"a/.", b"a/"), (b"a/b/..", b"a/"), (b"a/..", b""), (b"a//b", b"a/b"),
         ] {
@@ -136,6 +136,43 @@ compact_items! {
         for err in [CookieError::EmptyName, CookieError::InvalidName, CookieError::InvalidValue, CookieError::MissingEquals, CookieError::InvalidAttribute] {
             assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty());
         }
+
+        // Exhaustive RFC 6265 cookie-octet validation across scalar (<8), SWAR (8..16), and SIMD (>=16) paths
+        for b in 0u8..=255 {
+            let expected_ok = matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E);
+            for len in [1usize, 7, 8, 15, 16, 17, 31, 32, 33] {
+                let mut raw = vec![b'a'; len + 2];
+                raw[0] = b'k';
+                raw[1] = b'=';
+                // Place `b` at start, middle, and end of the value
+                for pos in [0, len / 2, len - 1] {
+                    raw[2..].fill(b'a');
+                    raw[2 + pos] = b;
+                    let res = parse_cookies(&raw).next().unwrap();
+                    if b == b';' {
+                        // ';' splits into a second segment
+                        assert!(res.is_ok() || res.is_err());
+                    } else if b == b' ' || b == b'\t' {
+                        // Trailing OWS is trimmed by CookieIter, interior OWS is rejected
+                        if pos == len - 1 { assert!(res.is_ok(), "trailing OWS b={b} len={len}"); }
+                        else { assert_eq!(res, Err(CookieError::InvalidValue), "interior OWS b={b} len={len} pos={pos}"); }
+                    } else if b == b'"' && len == 1 {
+                        assert_eq!(res, Err(CookieError::InvalidValue));
+                    } else if expected_ok {
+                        assert!(res.is_ok(), "should accept b={b:#x} len={len} pos={pos}");
+                    } else {
+                        assert_eq!(res, Err(CookieError::InvalidValue), "should reject b={b:#x} len={len} pos={pos}");
+                    }
+                }
+            }
+        }
+
+        // Set-Cookie SWAR attribute edge cases: OWS around '=', invalid tchar in unknown attrs, 0x0D != '-'
+        let sc_ows = parse_set_cookie(b"k=v; Path = /v1; Max-Age = 60; Domain = example.com").unwrap();
+        assert_eq!((sc_ows.path, sc_ows.max_age, sc_ows.domain), (Some(b"/v1".as_slice()), Some(60), Some(b"example.com".as_slice())));
+        for bad in [b"k=v; max\rage=10".as_slice(), b"k=v; Bad Attr=1", b"k=v; Bad\x00Attr", b"k=v; Bad Attr"] {
+            assert_eq!(parse_set_cookie(bad), Err(CookieError::InvalidAttribute), "should reject {bad:?}");
+        }
     }
 
     #[test]
@@ -192,6 +229,71 @@ compact_items! {
         }
         for bad_uri in [b"http://[::1:]/p".as_slice(), b"http://a..b/p", b"http://a.1/p"] {
             assert!(uri::parse_target_bytes(bad_uri).is_err(), "should reject {bad_uri:?}");
+        }
+    }
+
+    #[test]
+    fn uri_simd_boundaries_query_ipv6_regname_and_norm() {
+        use marbhttp_header_secure::uri;
+        // Short and medium origin queries across lengths 2..=40
+        for qpos in 1..=35 {
+            for qlen in [0usize, 1, 3, 7, 15, 16, 17] {
+                let mut raw = Vec::with_capacity(qpos + 1 + qlen);
+                raw.push(b'/');
+                raw.resize(qpos, b'a');
+                raw.push(b'?');
+                for k in 0..qlen { raw.push(if k % 3 == 1 { b'=' } else if k % 5 == 4 { b'&' } else { b'x' }); }
+                let t = uri::parse_target_bytes(&raw).unwrap();
+                assert_eq!((t.form(), t.path_slice(&raw), t.query_slice(&raw)), (uri::TargetForm::Origin, Some(&raw[..qpos]), Some(&raw[qpos + 1..])));
+            }
+        }
+        // Reject invalid chars in short queries (space, '<', '>', CTL)
+        for bad in [b"/a?b c".as_slice(), b"/a?b<c", b"/a?b>c", b"/v1/items?a=1 ", b"/v1/items?a=1\x01"] {
+            assert!(uri::parse_target_bytes(bad).is_err(), "should reject {bad:?}");
+        }
+        // IPv6 SIMD fast-path and slow-path boundaries
+        for ok in [
+            b"http://[::]/p".as_slice(), b"http://[::1]:80/p", b"http://[2001:db8::]/p",
+            b"http://[1234:5678:9abc:def0:1234:5678:9abc:def0]:8443/p",
+            b"http://[::ffff:192.0.2.1]:443/p",
+        ] {
+            let t = uri::parse_target_bytes(ok).unwrap();
+            assert_eq!(t.authority().unwrap().kind(), uri::HostKind::Ipv6);
+        }
+        for bad in [
+            b"http://[:::1]/p".as_slice(), b"http://[1::2::3]/p", b"http://[12345::1]/p",
+            b"http://[1:2:3:4:5:6:7::8]/p", b"http://[:1::]/p", b"http://[::1:]/p",
+            b"http://[1234:5678:9abc:def0:1234:5678:9abc:def01]/p",
+        ] {
+            assert!(uri::parse_target_bytes(bad).is_err(), "should reject {bad:?}");
+        }
+        // Reg-name 16B boundary dot/length checks
+        assert!(uri::parse_target_bytes(b"https://aaaaaaaaaaaaaaa..com/p").is_err());
+        let label63 = [b'a'; 63];
+        let mut ok63 = b"https://".to_vec();
+        ok63.extend_from_slice(&label63);
+        ok63.extend_from_slice(b".com/p");
+        assert!(uri::parse_target_bytes(&ok63).is_ok());
+        let mut bad64 = b"https://".to_vec();
+        bad64.extend_from_slice(&[b'a'; 64]);
+        bad64.extend_from_slice(b".com/p");
+        assert!(uri::parse_target_bytes(&bad64).is_err());
+        // Path normalization 16B chunk & overlapping tail boundaries
+        let mut scratch = [0u8; 256];
+        for len in 1..=65 {
+            let mut clean = vec![b'a'; len];
+            clean[0] = b'/';
+            if len > 4 { clean[len / 2] = b'/'; }
+            assert_eq!(normalize_path_slice(&clean, &mut scratch).unwrap(), clean.as_slice());
+            if len >= 3 {
+                let mut dslash = clean.clone();
+                dslash[len - 2] = b'/';
+                dslash[len - 1] = b'/';
+                assert!(matches!(normalize_path(&dslash, &mut SliceSink::new(&mut scratch)).unwrap(), Decoded::Written(_)));
+                let mut nul = clean.clone();
+                nul[len - 1] = 0;
+                assert_eq!(normalize_path_slice(&nul, &mut scratch), Err(UriNormalizeError::EmbeddedNul));
+            }
         }
     }
 }

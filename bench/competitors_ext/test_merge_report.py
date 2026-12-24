@@ -364,11 +364,19 @@ class MergeReportBaselineTests(unittest.TestCase):
         tsv_text = "\n".join(
             [
                 "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus",
+                "h2\thpack_warm_dyn\tmarb-h2\t9\t90.000\t11.1111\t0.0931\tok",
+                "h2\thpack_dyn_eviction\tmarb-h2\t120\t740.000\t1.3514\t0.1510\tok",
+                "h2\thpack_dyn_eviction\tnghttp2\t120\t1420.000\t0.7042\t0.0787\tok",
                 "h2\thpack_validate\tmarb-h2\t124\t600.000\t1.6667\t0.1925\tok",
                 "h2\thpack_validate\txitca-web\t124\t950.000\t1.0526\t0.1216\tok",
                 "h2\thpack_validate\tntex-h2\t124\t880.000\t1.1364\t0.1312\tok",
                 "h2\tframe_header_encode\tmarb-h2\t9\t2.000\t500.0000\t4.1910\tok",
                 "h2\tframe_header_encode\th2o\t9\t4.000\t250.0000\t2.0955\tok",
+                "h2\te2e_h2_conn\tmarb-h2\t206\t750.000\t1.3333\t0.2558\tok",
+                "h2\te2e_h2_conn\tnghttp2\t206\t1930.000\t0.5181\t0.0994\tok",
+                "h2\te2e_h2_conn\th2o\t206\t1340.000\t0.7463\t0.1432\tok",
+                "h2\te2e_h2_conn\thyperium-h2\t206\t1850.000\t0.5405\t0.1037\tok",
+                "h2\te2e_h2_conn\tls-hpack\t206\t0.000\t0.0000\t0.0000\tskipped:hpack_codec_only",
                 "h3\tmarb-h3-qpack-req-secure\tmarb-h3\t180\t900.000\t1.1111\t0.1863\tok",
                 "h3\tqpack_req_secure_raw\tmarb-h3\t180\t400.000\t2.5000\t0.4191\tok",
                 "h3\tqpack_req_secure_raw\th2o-h3\t180\t650.000\t1.5385\t0.2579\tok",
@@ -387,8 +395,13 @@ class MergeReportBaselineTests(unittest.TestCase):
             res = self._run_merge("--save-baseline", base_json, tsv)
             self.assertEqual(res.returncode, 0, res.stderr)
             out = res.stdout
+            self.assertIn("### hpack_dyn_eviction (120B)", out)
+            self.assertLess(out.index("### hpack_warm_dyn (9B)"), out.index("### hpack_dyn_eviction (120B)"))
+            self.assertLess(out.index("### hpack_dyn_eviction (120B)"), out.index("### hpack_validate (124B)"))
             self.assertIn("### hpack_validate (124B)", out)
             self.assertIn("### frame_header_encode (9B)", out)
+            self.assertIn("### e2e_h2_conn (206B)", out)
+            self.assertIn("skip: hpack_codec_only", out)
             self.assertIn("### qpack_req_secure_raw (180B)", out)
             self.assertIn("### h3_stress_multistream (1408B)", out)
             self.assertLess(out.index("| ntex-h2"), out.index("| xitca-web"))
