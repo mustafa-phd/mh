@@ -1664,8 +1664,8 @@ compact_items! {
         #[inline(always)] fn step_slow_tx<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
             let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
             if self.state == PS::Size && self.read - self.total < 102_390 {
-                if let Some((sz, hdr)) = parse_chunk_size_hex4(buf) {
-                    if (sz as u64) <= mb - self.total {
+                if let Some((sz, hdr)) = parse_chunk_size_hex4(buf)
+                    && (sz as u64) <= mb - self.total {
                         (self.trailer_cursor, self.trailer_count) = if self.total >= (self.read >> 2) { pack_hdr_cache(buf, hdr, sz) } else { (0, 0) };
                         let after = &buf[hdr..];
                         if sz <= after.len() {
@@ -1680,7 +1680,6 @@ compact_items! {
                         self.remaining = sz as u64;
                         return Ok(Step::Incomplete { consumed: buf.len() });
                     }
-                }
                 if buf.len() >= 3 && buf[0] == b'0' && starts_with_crlf(&buf[1..]) {
                     (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.state) = (0, 0, 0, 0, PS::Trailers);
                     return self.pull_trailers_inner::<STREAM, true, P, F>(policy, buf, 3, on_trailer);
@@ -2066,7 +2065,7 @@ compact_items! {
         }
         /// Advances decoding on `buf`, returning the next [`Step`] and bytes consumed.
         #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
-            if let BodyDecoderInner::Chunked(c) = &mut self.inner { if let Some(step) = c.step_fast_cached(buf, self.config.max_body()) { return Ok(step); } }
+            if let BodyDecoderInner::Chunked(c) = &mut self.inner && let Some(step) = c.step_fast_cached(buf, self.config.max_body()) { return Ok(step); }
             self.step_slow(buf)
         }
         /// Advances decoding on `buf`, delivering complete chunked trailer lines incrementally to `on_trailer` with constant memory.

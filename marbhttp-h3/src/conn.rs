@@ -308,12 +308,11 @@ impl H3Connection {
             H3Frame::MaxPushId { push_id } => { bail_if!(self.config.role == H3Role::Client, H3Error::FrameUnexpected); bail_if!(self.peer_max_push_id.is_some_and(|p| push_id < p), H3Error::IdError); self.peer_max_push_id = Some(push_id); H3Event::MaxPushId { push_id } }
             H3Frame::PriorityUpdateRequest { element_id, priority_field_value } => {
                 bail_if!(self.config.role == H3Role::Client, H3Error::FrameUnexpected); bail_if!((element_id & 0x03) != 0, H3Error::IdError);
-                if self.local_goaway_id.is_none_or(|gid| element_id < gid) {
-                    if let Some(prio) = H3Priority::parse(priority_field_value) {
+                if self.local_goaway_id.is_none_or(|gid| element_id < gid)
+                    && let Some(prio) = H3Priority::parse(priority_field_value) {
                         let cap = self.metadata_cap();
                         self.streams.record_priority(element_id, prio, true, cap, self.qpack.is_stream_blocked(element_id));
                     }
-                }
                 H3Event::PriorityUpdate { is_push: false, element_id, priority_field_value }
             }
             H3Frame::PriorityUpdatePush { element_id, priority_field_value } => {
@@ -418,7 +417,7 @@ impl H3Connection {
     }
     #[cold] #[inline(never)] fn record_blocked_headers<'a>(&mut self, stream_id: u64, fin: bool, level: EncryptionLevel, is_trailers: bool) -> H3Event<'a> {
         if self.config.role == H3Role::Server && !is_trailers { self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id))); }
-        if is_trailers { if let Some(e) = self.streams.get_mut(stream_id) { e.trailers_pending = true; } }
+        if is_trailers && let Some(e) = self.streams.get_mut(stream_id) { e.trailers_pending = true; }
         self.streams.push_blocked(stream_id, BlockedStreamMeta { fin, level, is_trailers });
         H3Event::HeadersBlocked { stream_id }
     }
@@ -497,11 +496,10 @@ impl H3Connection {
     #[inline] fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
         if data.is_empty() && !fin { self.note_control_frame()?; }
         else if self.control_frame_streak > 0 && data.len() >= 64 { self.control_frame_streak = self.control_frame_streak.saturating_sub((data.len() >> 6).min(u32::MAX as usize) as u32); }
-        if fin {
-            if let Some(mut st) = self.streams.take_fast_fin(stream_id, self.config.role, self.qpack.is_stream_blocked(stream_id)) {
+        if fin
+            && let Some(mut st) = self.streams.take_fast_fin(stream_id, self.config.role, self.qpack.is_stream_blocked(stream_id)) {
                 st.body.push(data.len())?; st.body.finish()?; return Ok(());
             }
-        }
         let Some(entry) = self.streams.get_mut(stream_id) else { return Err(H3Error::FrameUnexpected) };
         let had_pending_trl = entry.trailers_pending;
         let res = if entry.trailers_received || had_pending_trl || entry.awaiting_final_response { Err(H3Error::FrameUnexpected) } else { entry.body.push(data.len()).and_then(|()| if fin { entry.body.finish() } else { Ok(()) }).map_err(Into::into) };

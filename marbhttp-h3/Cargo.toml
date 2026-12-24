@@ -8,7 +8,7 @@ readme = "README.md"
 description = "marbhttp-h3: zero-dependency, no_std-capable HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), and QUIC header/lifecycle state-machine crate with optional tokio-quiche adapter."
 keywords = ["http3", "quic", "qpack", "no_std", "security"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 
 [package.metadata.docs.rs]

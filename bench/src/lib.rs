@@ -685,13 +685,12 @@ pub mod diff_oracle {
                 }
                 (Err(RangeError::TooManyRanges), Ok(v)) => ensure!(v.len() > specs.len(), "spurious TooManyRanges"),
                 (Err(e), Err(_)) => {
-                    if let Ok(s) = std::str::from_utf8(input) {
-                        if let Ok(vr) = http_range_header::parse_range_header(s).and_then(|hr| hr.validate(10_000)) {
+                    if let Ok(s) = std::str::from_utf8(input)
+                        && let Ok(vr) = http_range_header::parse_range_header(s).and_then(|hr| hr.validate(10_000)) {
                             let known_diff = *e == RangeError::Overflow
                                 || (*e == RangeError::InvalidSyntax && s.get(6..).is_some_and(|rest| rest.split(',').any(|p| p.trim().is_empty())));
                             ensure!(known_diff, "range one-way mismatch: marb rejected {e:?}, http-range-header accepted {vr:?}");
                         }
-                    }
                 }
                 (a, b) => return Err(format!("range slice vs iter mismatch: {a:?} vs {b:?}")),
             }
@@ -1037,15 +1036,14 @@ pub mod diff_oracle {
             let parsed_h3 = parse_h3_frame(buf, 65_536);
             if let Ok((ref f, c)) = parsed_h3 {
                 ensure!(c > 0 && c <= buf.len(), "h3 frame bad consumed {c} > {}", buf.len());
-                if let H3Frame::Settings { payload } = *f {
-                    if let Ok(settings) = H3SettingsIter::new(payload).collect::<Result<Vec<_>, _>>() {
+                if let H3Frame::Settings { payload } = *f
+                    && let Ok(settings) = H3SettingsIter::new(payload).collect::<Result<Vec<_>, _>>() {
                         let mut senc = Vec::new();
                         encode_h3_settings(&settings, &mut senc).map_err(|e| format!("h3 settings enc: {e:?}"))?;
                         let (H3Frame::Settings { payload: rp }, _) = parse_h3_frame(&senc, 65_536).map_err(|e| format!("h3 settings rt: {e:?}"))? else { return Err("h3 settings rt not Settings".into()); };
                         let rt: Vec<_> = H3SettingsIter::new(rp).collect::<Result<Vec<_>, _>>().map_err(|e| format!("h3 settings iter rt: {e:?}"))?;
                         ceq("h3 settings rt", &rt, &settings)?;
                     }
-                }
                 check_enc_rt!("h3 frame", *f, |v| encode_h3_frame(f, v), |s| encode_h3_frame(f, s), |b| parse_h3_frame(b, 65_536));
             }
             if let Err(e) = QpackDecoder::new(4096, 0).feed_encoder_stream(buf) { let _ = e.scope(); }

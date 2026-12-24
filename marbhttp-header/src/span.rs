@@ -362,14 +362,13 @@ pub mod diagnostic {
             let (tot, cap) = (b.len(), sink.cap());
             let (skip_ows, trim_r) = (|mut q: usize| { while q < tot && matches!(b[q], b' ' | b'\t') { q += 1; } q }, |s: usize, mut e: usize| { while e > s && matches!(b[e - 1], b' ' | b'\t') { e -= 1; } e });
             if cnt == 0 && cfg.allow_space_before_first_header_name { pos = skip_ows(pos); if matches!(*b.get(pos).ok_or(DiagOutcome::Incomplete)?, b'\r' | b'\n') { return Ok((expect_eol(b, pos, SyntaxErrorKind::NewLine, SyntaxErrorKind::NewLine)?, 0)); } }
-            if !cfg.has_header_body_leniency(is_resp) && cursor.is_none() && cnt == 0 {
-                if let Some(d) = sink.span_dst() {
+            if !cfg.has_header_body_leniency(is_resp) && cursor.is_none() && cnt == 0
+                && let Some(d) = sink.span_dst() {
                     let (se, n) = super::dispatch_parse_headers(&b[pos..], d).map_err(|e| match e { Error::Incomplete => DiagOutcome::Incomplete, Error::TooManyHeaders => err(SyntaxErrorKind::TooManyHeaders, pos), Error::Invalid => err(SyntaxErrorKind::HeaderName, pos) })?;
                     // SAFETY: `n <= d.len()` elements were initialized by `dispatch_parse_headers`.
                     if pos > 0 { for h in unsafe { crate::simd::assume_init_slice_mut(d, n) } { h.name.off += pos as u32; h.value.off += pos as u32; } }
                     return Ok((pos + se, n));
                 }
-            }
             let (sp_a, fold, ign, rel) = (is_resp && cfg.allow_spaces_after_header_name_in_responses, is_resp && cfg.allow_obsolete_multiline_headers_in_responses, cfg.ignores_invalid_headers(is_resp), cfg.allow_relaxed_header_values);
             let bcr = if S::IS_DIAG { SyntaxErrorKind::NewLine } else { SyntaxErrorKind::HeaderValue };
             let skip_ln = |p, k| scan_until(b, p, k, SyntaxErrorKind::NewLine, |c| c != 0).map(|(_, nx)| nx);
@@ -422,7 +421,7 @@ def_items! {
             let (p, cnt) = match c.as_deref() { None => (line(head)?, 0), Some(k) if k.is_fresh() => (line(head)?, 0), Some(k) if k.phase == 1 && (k.count as usize) <= dst.len() && (k.offset as usize) <= head.len() => (k.offset as usize, k.count as usize), Some(_) => return Err(Error::Invalid) };
             diagnostic::scalar_headers(head, (p, cnt), &mut diagnostic::SpanSink(dst), cfg, is_resp, c.as_deref_mut()).map_err(diagnostic::DiagOutcome::into_err)
         })();
-        if !matches!(r, Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL) { if let Some(k) = c { *k = ParseCursor::default(); } }
+        if !matches!(r, Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL) && let Some(k) = c { *k = ParseCursor::default(); }
         r.map_err(|e| cap_inc(e, b.len() > crate::simd::MAX_TOTAL))
     }
     #[cold] #[inline(never)] fn parse_msg_cfg<H: Copy + Default>(b: &[u8], head: &mut H, hs: &mut [MaybeUninit<Header>], mut c: Option<&mut ParseCursor>, (cfg, is_resp): (&SpanConfig, bool), set_c: fn(&mut H, usize), line: impl FnOnce(&[u8], &mut H) -> Result<usize, Error>) -> Result<usize, Error> {
@@ -597,7 +596,7 @@ def_items! {
         let (tot, mut all_crlf, mut n) = (b.len(), true, 0u16);
         loop {
             if p >= tot || (b[p] == b'\r' && p + 1 >= tot) {
-                if p > 0 { if let Some(k) = c.as_deref_mut() { *k = ParseCursor { offset: 0, count: 0, scan: p as u32, aux: 0, phase: 5, flags: k.flags | (u8::from(!all_crlf) * CUR_NON_CRLF) }; } }
+                if p > 0 && let Some(k) = c.as_deref_mut() { *k = ParseCursor { offset: 0, count: 0, scan: p as u32, aux: 0, phase: 5, flags: k.flags | (u8::from(!all_crlf) * CUR_NON_CRLF) }; }
                 return Err(Error::Incomplete);
             }
             match b[p] {
@@ -898,11 +897,10 @@ def_items! {
         let simple_only = rem_mask == 0 && (flags & 15) == 0;
         if h.version == 1 && !has_host { return simple_only.then_some(Err(SecureError::MissingHost)); }
         let host_span = has_host.then_some(Span { off: host_packed as u32, len: (host_packed >> 32) as u32 });
-        if let Some(hs) = host_span {
-            if !(crate::simd::host_valid_fast_sse2(pre, hs) || host_valid_fallback(hs.as_slice(pre))) {
+        if let Some(hs) = host_span
+            && !(crate::simd::host_valid_fast_sse2(pre, hs) || host_valid_fallback(hs.as_slice(pre))) {
                 return simple_only.then_some(Err(SecureError::MalformedHost));
             }
-        }
         let cl = has_cl.then_some(cl_val);
         let m = if rem_mask == 0 {
             #[cfg(feature = "std")]

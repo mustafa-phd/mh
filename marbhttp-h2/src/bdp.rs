@@ -110,14 +110,14 @@ compact_items! {
                 let safe = clamp_stream_window_target(desired, base_iws, active_iws, table);
                 (safe > base_iws).then_some(safe)
             });
-            if let Some(st) = stream_iws { if conn_target.is_none() && st > snap.current_target { conn_target = Some(st.min(cap)); } }
+            if let Some(st) = stream_iws && conn_target.is_none() && st > snap.current_target { conn_target = Some(st.min(cap)); }
             Self { conn: conn_target.map(|t| plan_conn_window_update(t, snap)), stream_iws }
         }
         /// Emits all planned frames atomically into `out`, rolling back `out` on `BufferTooSmall`.
         #[inline] pub(crate) fn write_frames(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
             if self.conn.is_none() && self.stream_iws.is_none() { return Ok(()); }
             write_atomic(out, |out| -> Result<(), H2Error> {
-                if let Some(c) = self.conn { if c.increment > 0 { encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: c.increment }, out)?; } }
+                if let Some(c) = self.conn && c.increment > 0 { encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: c.increment }, out)?; }
                 if let Some(st) = self.stream_iws { encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: st }], out)?; }
                 Ok(())
             })?;

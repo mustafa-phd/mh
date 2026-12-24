@@ -564,10 +564,8 @@ fn finish_trailing_crlf(buf: &[u8], hs: &[Header], checked_up_to: usize, mut crl
         let j = last.value.off as usize + last.value.len as usize;
         crlf_bad |= j + 4 > buf.len() || read_le_u32(buf, j) != u32::from_le_bytes(*b"\r\n\r\n");
     }
-    if crlf_bad {
-        if let Err(e) = check_eols_slow(buf, &hs[checked_up_to..], hs.last()) {
-            return fr.fail(buf, e);
-        }
+    if crlf_bad && let Err(e) = check_eols_slow(buf, &hs[checked_up_to..], hs.last()) {
+        return fr.fail(buf, e);
     }
     Ok(())
 }
@@ -747,10 +745,8 @@ fn validate_preparsed_req_entry(buf: &[u8], hs: &[Header], cfg: &SecureConfig, p
 #[cold]
 #[inline(never)]
 fn fail_with_eol<T>(buf: &[u8], hs: &[Header], crlf_bad: bool, fr: &mut FramingState, err: SecureError) -> Result<T, SecureError> {
-    if crlf_bad {
-        if let Err(ce) = check_eols_slow(buf, hs, None) {
-            return fr.fail(buf, ce);
-        }
+    if crlf_bad && let Err(ce) = check_eols_slow(buf, hs, None) {
+        return fr.fail(buf, ce);
     }
     fr.fail(buf, err)
 }
@@ -828,10 +824,8 @@ fn scan_trusted_headers<const RESP: bool>(buf: &[u8], hs: &[Header], fr: &mut Fr
 
 #[inline(never)]
 fn validate_headers_loop<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
-    if !RESP {
-        if let Some(ms) = method {
-            validate_method(buf, ms, cfg)?;
-        }
+    if !RESP && let Some(ms) = method {
+        validate_method(buf, ms, cfg)?;
     }
     ensure!(ver <= 1, SecureError::Parse(ParseError::Invalid));
     ensure!(hs.len() <= cfg.max_headers, SecureError::TooLarge);
@@ -882,10 +876,11 @@ fn validate_headers_loop<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Head
             Err(e) => return fail_with_eol(buf, &hs[..idx + 1], crlf_bad, &mut fr, e),
         };
         let vs = Span { off: s as u32, len: vb.len() as u32 };
-        if (nk != NameKind::Other || us) && (us || !fr.try_fast_slice(vs, vb, ver, nk)) {
-            if let Err(e) = fr.apply_cold(&buf[no..no + nl], vb, vs, ver, (us, nk)) {
-                return fail_with_eol(buf, &hs[..idx + 1], crlf_bad, &mut fr, e);
-            }
+        if (nk != NameKind::Other || us)
+            && (us || !fr.try_fast_slice(vs, vb, ver, nk))
+            && let Err(e) = fr.apply_cold(&buf[no..no + nl], vb, vs, ver, (us, nk))
+        {
+            return fail_with_eol(buf, &hs[..idx + 1], crlf_bad, &mut fr, e);
         }
     }
     if crlf {

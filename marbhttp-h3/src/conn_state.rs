@@ -58,8 +58,8 @@ compact_items! {
             self.entries.get(stream_id).map_or(H3Priority::DEFAULT, |e| e.prio)
         }
         #[inline] fn unlink_inactive(&mut self, prev: Option<u64>, next: Option<u64>) {
-            if let Some(p) = prev { if let Some(pe) = self.entries.get_mut(p) { pe.next = next; } }
-            if let Some(n) = next { if let Some(ne) = self.entries.get_mut(n) { ne.prev = prev; } }
+            if let Some(p) = prev && let Some(pe) = self.entries.get_mut(p) { pe.next = next; }
+            if let Some(n) = next && let Some(ne) = self.entries.get_mut(n) { ne.prev = prev; }
             match (prev, next) {
                 (None, None) => self.inactive = None,
                 (None, Some(n)) => if let Some(h) = self.inactive.as_mut() { h.0 = n; },
@@ -90,11 +90,9 @@ compact_items! {
             self.unlink_inactive(prev, next);
         }
         #[inline] pub(crate) fn remove(&mut self, stream_id: u64) {
-            if !self.entries.is_empty() {
-                if let Some(e) = self.entries.remove(stream_id) {
-                    if e.in_inactive { self.unlink_inactive(e.prev, e.next); }
-                }
-            }
+            if !self.entries.is_empty()
+                && let Some(e) = self.entries.remove(stream_id)
+                    && e.in_inactive { self.unlink_inactive(e.prev, e.next); }
         }
         #[inline] pub(crate) fn record(&mut self, stream_id: u64, prio: H3Priority, override_existing: bool, is_active: bool, cap: usize) {
             if let Some(e) = self.entries.get_mut(stream_id) { if override_existing { e.prio = prio; } return; }
@@ -150,11 +148,9 @@ compact_items! {
             self.priorities.mark_active(id);
         }
         #[inline] pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) {
-            if self.get(id).is_none() && !self.blocked_meta.is_empty() {
-                if let Some(bm) = self.blocked_meta.get_mut(id) {
-                    if bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }
-                }
-            }
+            if self.get(id).is_none() && !self.blocked_meta.is_empty()
+                && let Some(bm) = self.blocked_meta.get_mut(id)
+                    && bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }
             match self.fast_stream {
                 Some((fid, ref mut st)) if fid == id => *st = state,
                 None if self.streams.is_empty() || !self.streams.contains_key(id) => self.fast_stream = Some((id, state)),
@@ -201,9 +197,8 @@ compact_items! {
         /// Signals stream `FIN`: preserves `fin = true` on QPACK-blocked streams so trailers/headers
         /// still receive FIN upon unblock, otherwise validates body completion on active streams.
         #[inline] pub(crate) fn finish_stream(&mut self, stream_id: u64, role: H3Role, qpack_blocked: bool) -> Result<(), H3Error> {
-            if let Some(bm) = self.blocked_meta.get_mut(stream_id) {
-                if let Some(last) = bm.queue.back_mut() { last.fin = true; return Ok(()); }
-            }
+            if let Some(bm) = self.blocked_meta.get_mut(stream_id)
+                && let Some(last) = bm.queue.back_mut() { last.fin = true; return Ok(()); }
             if let Some(entry) = self.remove(stream_id, role, qpack_blocked) {
                 bail_if!(entry.awaiting_final_response, H3Error::FrameUnexpected);
                 entry.body.finish()?;

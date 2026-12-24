@@ -5,7 +5,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mustafa-phd/mh"
 readme = "README.md"
 description = "Workspace benchmark harnesses, differential fuzzers, and competitor comparisons for marbhttp."
-edition = "2021"
+edition = "2024"
 publish = false
 
 [lib]

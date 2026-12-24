@@ -239,10 +239,10 @@ impl HeaderIndex {
     pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
         let mut idx = Self::empty();
         for (i, h) in headers.iter().enumerate() {
-            if let Some(name) = h.name.get(buf).filter(|_| h.value.get(buf).is_some()) {
-                if let Some(kh) = classify_known_header(name) {
-                    idx.record_slot(kh, i);
-                }
+            if let Some(name) = h.name.get(buf).filter(|_| h.value.get(buf).is_some())
+                && let Some(kh) = classify_known_header(name)
+            {
+                idx.record_slot(kh, i);
             }
         }
         idx
@@ -321,10 +321,11 @@ impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
         while self.pos < self.headers.len() {
             let h = &self.headers[self.pos];
             self.pos += 1;
-            if h.name.len as usize == self.target.len() && h.name.get(self.buf).is_some_and(|n| n.eq_ignore_ascii_case(self.target)) {
-                if let Some(v) = h.value.get(self.buf) {
-                    return Some(v);
-                }
+            if h.name.len as usize == self.target.len()
+                && h.name.get(self.buf).is_some_and(|n| n.eq_ignore_ascii_case(self.target))
+                && let Some(v) = h.value.get(self.buf)
+            {
+                return Some(v);
             }
         }
         None

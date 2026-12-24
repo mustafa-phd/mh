@@ -72,8 +72,8 @@ compact_items! {
         #[inline] const fn total_bytes(&self) -> usize { self.total_bytes }
         #[inline] fn has_queued_fin(&self, stream_id: u64) -> bool { self.entries.get(stream_id).is_some_and(|e| e.fin) }
         #[inline] fn unlink_prio(&mut self, u: usize, prev: Option<u64>, next: Option<u64>) {
-            if let Some(p) = prev { if let Some(pe) = self.entries.get_mut(p) { pe.next = next; } }
-            if let Some(n) = next { if let Some(ne) = self.entries.get_mut(n) { ne.prev = prev; } }
+            if let Some(p) = prev && let Some(pe) = self.entries.get_mut(p) { pe.next = next; }
+            if let Some(n) = next && let Some(ne) = self.entries.get_mut(n) { ne.prev = prev; }
             match (prev, next) {
                 (None, None) => { self.prio_heads[u] = None; self.prio_mask &= !(1u8 << u); }
                 (None, Some(n)) => if let Some(h) = self.prio_heads[u].as_mut() { h.0 = n; },
@@ -91,9 +91,8 @@ compact_items! {
             Some(e)
         }
         #[inline] fn remove(&mut self, stream_id: u64) {
-            if let Some(e) = self.take_entry(stream_id) {
-                if e.in_prio_queue { self.unlink_prio(e.queued_urgency as usize, e.prev, e.next); }
-            }
+            if let Some(e) = self.take_entry(stream_id)
+                && e.in_prio_queue { self.unlink_prio(e.queued_urgency as usize, e.prev, e.next); }
         }
         #[inline] fn push_prio(&mut self, u: usize, stream_id: u64) {
             let old_tail = self.prio_heads[u].map(|(_, t)| t);

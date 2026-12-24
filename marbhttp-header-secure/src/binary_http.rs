@@ -893,10 +893,10 @@ pub fn validate_request<const STATIC_MASKS: bool, const CHECK_PATH_VALUE: bool>(
             }
         }
     }
-    if let (Some(a), Some(h)) = (authority, host) {
-        if !host_eq_auth {
-            bail_if!(!eq_ascii_ci_fast(a.as_slice(buf), h.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch));
-        }
+    if let (Some(a), Some(h)) = (authority, host)
+        && !host_eq_auth
+    {
+        bail_if!(!eq_ascii_ci_fast(a.as_slice(buf), h.as_slice(buf)), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch));
     }
     Ok(BinaryRequestHead { method: method_span, scheme, authority, path, protocol, host, priority, content_length, regular_start, header_count: headers.len() })
 }
@@ -905,10 +905,10 @@ pub fn validate_request<const STATIC_MASKS: bool, const CHECK_PATH_VALUE: bool>(
 fn validate_response_status_slow(h0: Header, buf: &[u8], cfg: &SecureConfig) -> Result<u16, BinaryHttpError> {
     let (name, value) = (span_bytes(buf, h0.name)?, span_bytes(buf, h0.value)?);
     bail_if!(name != b":status", BinaryHttpError::InvalidPseudoHeader);
-    if let Some(c) = parse_status(value) {
-        if 3 <= cfg.max_value {
-            return Ok(c);
-        }
+    if let Some(c) = parse_status(value)
+        && 3 <= cfg.max_value
+    {
+        return Ok(c);
     }
     validate_value_cold(value, cfg)?;
     Err(BinaryHttpError::InvalidPseudoHeader)

@@ -311,9 +311,8 @@ impl HpackDecoder {
             *list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD);
             ensure!(*list_size <= max_list, H2Error::HeaderListTooLarge);
             scratch.block.push_packed_pair_padded(padded, off, total, nlen, meta & 0x0F);
-            if self.has_dyn_priority && (meta & DYN_META_IS_PRIORITY) != 0 && scratch.priority_val.off == u32::MAX {
-                if let Some(h) = scratch.block.headers().last() { scratch.priority_val = h.value; }
-            }
+            if self.has_dyn_priority && (meta & DYN_META_IS_PRIORITY) != 0 && scratch.priority_val.off == u32::MAX
+                && let Some(h) = scratch.block.headers().last() { scratch.priority_val = h.value; }
             Ok(())
         }
         /// Decodes an HPACK header block into `scratch` without per-header heap allocations.
@@ -380,9 +379,8 @@ impl HpackDecoder {
                 lsz = lsz.saturating_add(total + HPACK_ENTRY_OVERHEAD);
                 ensure!(lsz <= max_list, H2Error::HeaderListTooLarge);
                 scratch.block.push_packed_pair_indexed(padded, off, total, nlen, meta & 0x0F);
-                if has_prio && (meta & DYN_META_IS_PRIORITY) != 0 && scratch.priority_val.off == u32::MAX {
-                    if let Some(h) = scratch.block.headers().last() { scratch.priority_val = h.value; }
-                }
+                if has_prio && (meta & DYN_META_IS_PRIORITY) != 0 && scratch.priority_val.off == u32::MAX
+                    && let Some(h) = scratch.block.headers().last() { scratch.priority_val = h.value; }
             }
             (*pos, *list_size) = (p, lsz);
             Ok(())
@@ -395,8 +393,8 @@ impl HpackDecoder {
             while pos < block.len() {
                 let b = block[pos];
                 if b > 0x80 && b < 0xFF {
-                    if !self.has_dyn_priority {
-                        if let Some(parts) = scratch.block.inline_parts_mut() {
+                    if !self.has_dyn_priority
+                        && let Some(parts) = scratch.block.inline_parts_mut() {
                             let (ibuf, ibuf_len, ihdrs, ihdr_len, iprov) = (parts.buf, parts.buf_len, parts.headers, parts.hdr_len, parts.prov_packed);
                             let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
                             let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
@@ -433,7 +431,6 @@ impl HpackDecoder {
                             (*ibuf_len, *ihdr_len, *iprov) = (bpos, hpos, prov);
                             if pos == block.len() || block[pos] <= 0x80 || block[pos] == 0xFF { continue; }
                         }
-                    }
                     self.decode_indexed_run_slow(block, &mut pos, &mut list_size, max_list, scratch)?;
                     continue;
                 }
@@ -514,17 +511,15 @@ impl HpackEncoder {
         #[inline] pub(crate) fn peek_pending_size_updates(&self, out: &mut Vec<u8>) {
             if let Some(min_sz) = self.pending_min_size {
                 encode_int(min_sz, 5, 0x20, out);
-                if let Some(final_sz) = self.pending_final_size {
-                    if final_sz != min_sz { encode_int(final_sz, 5, 0x20, out); }
-                }
+                if let Some(final_sz) = self.pending_final_size
+                    && final_sz != min_sz { encode_int(final_sz, 5, 0x20, out); }
             }
         }
         #[inline] pub(crate) fn commit_pending_size_updates(&mut self) {
             if let Some(min_sz) = self.pending_min_size.take() {
                 self.announced_size = min_sz;
-                if let Some(final_sz) = self.pending_final_size.take() {
-                    if final_sz != min_sz { self.announced_size = final_sz; }
-                }
+                if let Some(final_sz) = self.pending_final_size.take()
+                    && final_sz != min_sz { self.announced_size = final_sz; }
             }
         }
         #[inline] fn encode_header_stateless(&self, name: &[u8], value: &[u8], mode: IndexingMode, dyn_active: bool, out: &mut Vec<u8>) {
@@ -592,12 +587,11 @@ impl HpackEncoder {
         #[inline(always)] fn find_dyn_exact_custom_in(&self, buf: &[u8], h_exact: usize, name: &[u8], value: &[u8]) -> Option<usize> {
             let [t0, t1] = self.exact_slots.get(h_exact);
             if t0 != 0 {
-                if let Some((idx, e)) = self.dynamic.get_meta_by_tag_nonzero(t0) {
-                    if e.meta == 0 && e.name_len as usize == name.len() && e.val_len as usize == value.len() {
+                if let Some((idx, e)) = self.dynamic.get_meta_by_tag_nonzero(t0)
+                    && e.meta == 0 && e.name_len as usize == name.len() && e.val_len as usize == value.len() {
                         let (start, vs) = (e.off as usize, e.off as usize + name.len());
                         if eq_bytes(&buf[vs..vs + value.len()], value) && eq_bytes(&buf[start..vs], name) { return Some(idx); }
                     }
-                }
                 if t1 != 0 { return self.check_dyn_custom_tag(buf, t1, name, value); }
             }
             None
@@ -612,9 +606,8 @@ impl HpackEncoder {
             let buf = self.dynamic.arena.buffer();
             for tag in self.name_slots.get(h_name) {
                 if tag == 0 { break; }
-                if let Some((idx, e)) = self.dynamic.get_meta_by_tag_nonzero(tag) {
-                    if e.meta == 0 && e.name_len as usize == name.len() && eq_bytes(&buf[e.off as usize..e.off as usize + name.len()], name) { return Some(idx); }
-                }
+                if let Some((idx, e)) = self.dynamic.get_meta_by_tag_nonzero(tag)
+                    && e.meta == 0 && e.name_len as usize == name.len() && eq_bytes(&buf[e.off as usize..e.off as usize + name.len()], name) { return Some(idx); }
             }
             None
         }

@@ -362,15 +362,15 @@ impl<'a> BitReader<'a> {
             self.refill_chunk8(chunk);
             return;
         }
-        if self.avail <= 32 {
-            if let Some((c, n)) = self.rem.split_first_chunk::<4>() {
-                (self.bits, self.avail, self.rem) = (self.bits | ((u32::from_be_bytes(*c) as u64) << (32 - self.avail)), self.avail + 32, n);
-            }
+        if self.avail <= 32
+            && let Some((c, n)) = self.rem.split_first_chunk::<4>()
+        {
+            (self.bits, self.avail, self.rem) = (self.bits | ((u32::from_be_bytes(*c) as u64) << (32 - self.avail)), self.avail + 32, n);
         }
-        if self.avail <= 48 {
-            if let Some((c, n)) = self.rem.split_first_chunk::<2>() {
-                (self.bits, self.avail, self.rem) = (self.bits | ((u16::from_be_bytes(*c) as u64) << (48 - self.avail)), self.avail + 16, n);
-            }
+        if self.avail <= 48
+            && let Some((c, n)) = self.rem.split_first_chunk::<2>()
+        {
+            (self.bits, self.avail, self.rem) = (self.bits | ((u16::from_be_bytes(*c) as u64) << (48 - self.avail)), self.avail + 16, n);
         }
         while self.avail <= 56 {
             let Some((&b, n)) = self.rem.split_first() else { break };

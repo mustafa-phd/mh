@@ -1030,11 +1030,9 @@ pub mod cond {
                 if i == len { break; }
                 let (et, next_i) = parse_etag_from(b, i)?;
                 saw_any = true;
-                if !matched {
-                    if let Some(cur) = current {
-                        if (!strong || (!cur.weak && !et.weak)) && etag_bytes_eq(cur.tag, et.tag) { matched = true; }
-                    }
-                }
+                if !matched
+                    && let Some(cur) = current
+                        && (!strong || (!cur.weak && !et.weak)) && etag_bytes_eq(cur.tag, et.tag) { matched = true; }
                 i = next_i;
                 while i < len && matches!(b[i], b' ' | b'\t') { i += 1; }
                 if i == len { break; }
@@ -1256,7 +1254,7 @@ pub mod uri {
         /// Validates and splits a path-and-query span in `buf` into [`PathAndQuery`].
         #[inline] pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, SecureError> {
             let ps = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
-            if !ps.is_empty() { if let Some(pq) = crate::simd::scan_pq_fast(ps, span.off) { return Ok(pq); } }
+            if !ps.is_empty() && let Some(pq) = crate::simd::scan_pq_fast(ps, span.off) { return Ok(pq); }
             parse_pq_slow(buf, span)
         }
         crate::def_err_enum!(

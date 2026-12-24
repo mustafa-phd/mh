@@ -975,8 +975,8 @@ impl QpackDecoder {
             scratch.clear();
             let dyn_buf = self.dynamic.arena.buffer();
             let max_fast_entry = (dyn_buf.len() + QPACK_ENTRY_OVERHEAD).max(MAX_STATIC_FAST_ENTRY_SIZE);
-            if !dyn_buf.is_empty() && dyn_buf.len() <= 384 && tail.len() <= 16 && max_field_section_size >= tail.len().saturating_mul(max_fast_entry) {
-                if let Some(parts) = scratch.block.inline_parts_mut() {
+            if !dyn_buf.is_empty() && dyn_buf.len() <= 384 && tail.len() <= 16 && max_field_section_size >= tail.len().saturating_mul(max_fast_entry)
+                && let Some(parts) = scratch.block.inline_parts_mut() {
                     parts.buf[..dyn_buf.len()].copy_from_slice(dyn_buf);
                     let (mut buf_len, mut hdr_i, mut sn_m, mut sv_m, mut nf_m, mut pv_m, max_rel, mut tracker) = (dyn_buf.len(), 0usize, 0u64, 0u64, 0u64, 0u64, base.min(ric), RicTracker::new(ric));
                     for (p, &b) in tail.iter().enumerate() {
@@ -1014,7 +1014,6 @@ impl QpackDecoder {
                     (*parts.buf_len, *parts.hdr_len, *parts.prov_packed) = (buf_len, hdr_i, sn_m | (sv_m << 16) | (nf_m << 32) | (pv_m << 48));
                     return Ok(self.note_decoded(verified_ric));
                 }
-            }
             let res = self.decode_general(tail, base, RicTracker::new(ric), 0, scratch, max_field_section_size)?;
             Ok(self.note_decoded(res))
         }

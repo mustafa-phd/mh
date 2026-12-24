@@ -631,9 +631,8 @@ items! {
                 let mut sc = HeaderBlockScratch::new();
                 let mut story_ok = true;
                 for c in cases {
-                    if let Some(JVal::Num(sz)) = c.get("header_table_size") {
-                        if *sz >= 0 { dec.set_protocol_max_table_size(*sz as usize); }
-                    }
+                    if let Some(JVal::Num(sz)) = c.get("header_table_size")
+                        && *sz >= 0 { dec.set_protocol_max_table_size(*sz as usize); }
                     let Some(wire_hex) = c.get("wire").and_then(JVal::as_str) else { continue };
                     let Some(hdrs) = c.get("headers").and_then(JVal::as_arr) else { continue };
                     let Ok(wire) = decode_hex(wire_hex) else { story_ok = false; break; };
@@ -802,9 +801,8 @@ items! {
         if let Ok(entries) = fs::read_dir(root) {
             for e in entries.flatten() {
                 let p = e.path();
-                if matches!(p.extension().and_then(|x| x.to_str()), Some("raw" | "http")) {
-                    if let Ok(raw) = fs::read(&p) { vectors.push(raw); }
-                }
+                if matches!(p.extension().and_then(|x| x.to_str()), Some("raw" | "http"))
+                    && let Ok(raw) = fs::read(&p) { vectors.push(raw); }
             }
         }
         if vectors.is_empty() { return; }
@@ -813,12 +811,11 @@ items! {
             let mut sp_req = SpanReq::default();
             let sp_res = span::parse_request(v, &mut sp_req);
             let mut sec_req = SpanReq::default();
-            if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(v, &mut sec_req) {
-                if !matches!(sp_res, Ok(c) if c == o.consumed && sp_req.count == o.header_count) {
+            if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(v, &mut sec_req)
+                && !matches!(sp_res, Ok(c) if c == o.consumed && sp_req.count == o.header_count) {
                     all_ok = false;
                     break;
                 }
-            }
         }
         r.check(s, "http_garden_monotonic_security", all_ok, "HTTP Garden vector violated span/secure monotonicity");
         println!("  [corpora] http-garden: vectors={}", vectors.len());

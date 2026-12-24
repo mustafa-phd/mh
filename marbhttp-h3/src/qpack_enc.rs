@@ -112,11 +112,10 @@ compact_items! {
             if input.len() < mask {
                 if self.pos + 1 + input.len() > self.buf.len() { self.flush()?; }
                 let p = self.pos;
-                if use_huff && input.len() > 1 {
-                    if let Some(hlen) = shared_huff::huffman_encode_into_slice(input, &mut self.buf[p + 1..p + input.len()]) {
+                if use_huff && input.len() > 1
+                    && let Some(hlen) = shared_huff::huffman_encode_into_slice(input, &mut self.buf[p + 1..p + input.len()]) {
                         self.buf[p] = pfx | h_bit | (hlen as u8); self.pos = p + 1 + hlen; return Ok(());
                     }
-                }
                 self.buf[p] = pfx | (input.len() as u8);
                 self.buf[p + 1..p + 1 + input.len()].copy_from_slice(input);
                 self.pos = p + 1 + input.len();
@@ -125,8 +124,8 @@ compact_items! {
             if input.len() < mask + 128 && 2 + input.len() <= self.buf.len() {
                 if self.pos + 2 + input.len() > self.buf.len() { self.flush()?; }
                 let p = self.pos;
-                if use_huff && input.len() > 1 {
-                    if let Some(hlen) = shared_huff::huffman_encode_into_slice(input, &mut self.buf[p + 2..p + 1 + input.len()]) {
+                if use_huff && input.len() > 1
+                    && let Some(hlen) = shared_huff::huffman_encode_into_slice(input, &mut self.buf[p + 2..p + 1 + input.len()]) {
                         if hlen >= mask {
                             self.buf[p] = pfx | h_bit | (mask as u8); self.buf[p + 1] = (hlen - mask) as u8; self.pos = p + 2 + hlen;
                         } else {
@@ -134,7 +133,6 @@ compact_items! {
                         }
                         return Ok(());
                     }
-                }
                 self.buf[p] = pfx | (mask as u8); self.buf[p + 1] = (input.len() - mask) as u8;
                 self.buf[p + 2..p + 2 + input.len()].copy_from_slice(input);
                 self.pos = p + 2 + input.len();
@@ -352,11 +350,9 @@ impl QpackEncoder {
                 && headers.len() <= 16
                 && !tx.enc.needs_capacity_announcement()
                 && (stream_id.is_none() || tx.enc.total_unacked_sections < tx.enc.max_tracked_sections)
-            {
-                if let Some(res) = tx.enc.try_encode_warm_indexed_inner(stream_id, headers, field_section_out, tx.enc_out.is_some()) {
+                && let Some(res) = tx.enc.try_encode_warm_indexed_inner(stream_id, headers, field_section_out, tx.enc_out.is_some()) {
                     return res;
                 }
-            }
             Self::encode_inner_tx(tx, stream_id, headers.iter().map(|&(n, v)| (n, v, default_indexing_mode(n))), headers.len(), field_section_out)
         }
 
@@ -469,9 +465,8 @@ impl QpackEncoder {
                             let esz = name.len().saturating_add(value.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
                             if esz * 2 <= tx.enc.dynamic.capacity() && !tx.enc.dynamic.would_evict(esz, min_ref.min(abs)) && tx.enc_out.is_some() {
                                 tx.checkpoint_dynamic();
-                                if let Some(enc_out) = tx.enc_out.as_deref_mut() {
-                                    if let Ok(na) = tx.enc.duplicate(abs, enc_out) { if na < max_ref_abs { abs = na; } }
-                                }
+                                if let Some(enc_out) = tx.enc_out.as_deref_mut()
+                                    && let Ok(na) = tx.enc.duplicate(abs, enc_out) && na < max_ref_abs { abs = na; }
                             }
                         }
                         (ric, min_ref, *slot) = (ric.max(abs + 1), min_ref.min(abs), (2 << TAG_SHIFT) | abs); continue;
