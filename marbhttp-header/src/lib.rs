@@ -57,37 +57,12 @@ def_items! {
                 #[doc = "Returns `true` if the method is idempotent per RFC 9110 §9.2.2 (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`)."] #[inline] pub const fn is_idempotent(self) -> bool { matches!(self, Self::Get | Self::Head | Self::Put | Self::Delete | Self::Options | Self::Trace) }
             }
             impl fmt::Display for Method { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+            impl From<Method> for marbhttp_header_secure::RequestMethod { #[inline] fn from(m: Method) -> Self { match m { Method::Head => Self::Head, Method::Connect => Self::Connect, _ => Self::Other } } }
+            impl From<Method> for cors::CorsMethod<'static> { #[inline] fn from(m: Method) -> Self { match m { $(Method::$v => Self::$v,)* } } }
+            impl<'a> TryFrom<cors::CorsMethod<'a>> for Method { type Error = cors::CorsError; #[inline] fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> { match m { $(cors::CorsMethod::$v => Ok(Self::$v),)* cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod) } } }
         };
     }
     def_methods!(Get => "GET", Head => "HEAD", Post => "POST", Put => "PUT", Delete => "DELETE", Connect => "CONNECT", Options => "OPTIONS", Trace => "TRACE", Patch => "PATCH");
-    impl From<Method> for marbhttp_header_secure::RequestMethod {
-        #[inline]
-        fn from(m: Method) -> Self {
-            match m { Method::Head => Self::Head, Method::Connect => Self::Connect, _ => Self::Other }
-        }
-    }
-    impl From<Method> for cors::CorsMethod<'static> {
-        #[inline]
-        fn from(m: Method) -> Self {
-            match m {
-                Method::Get => Self::Get, Method::Head => Self::Head, Method::Post => Self::Post, Method::Put => Self::Put,
-                Method::Delete => Self::Delete, Method::Connect => Self::Connect, Method::Options => Self::Options,
-                Method::Trace => Self::Trace, Method::Patch => Self::Patch,
-            }
-        }
-    }
-    impl<'a> TryFrom<cors::CorsMethod<'a>> for Method {
-        type Error = cors::CorsError;
-        #[inline]
-        fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> {
-            match m {
-                cors::CorsMethod::Get => Ok(Self::Get), cors::CorsMethod::Head => Ok(Self::Head), cors::CorsMethod::Post => Ok(Self::Post),
-                cors::CorsMethod::Put => Ok(Self::Put), cors::CorsMethod::Delete => Ok(Self::Delete), cors::CorsMethod::Connect => Ok(Self::Connect),
-                cors::CorsMethod::Options => Ok(Self::Options), cors::CorsMethod::Trace => Ok(Self::Trace), cors::CorsMethod::Patch => Ok(Self::Patch),
-                cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod),
-            }
-        }
-    }
     #[doc = "Validated RFC 9110 HTTP status code (`100..=599`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct StatusCode(u16);
     macro_rules! def_status_consts {
         ($($c:ident = $v:literal => $doc:literal),* $(,)?) => {
@@ -313,29 +288,14 @@ pub mod range {
             #[doc = "Builds a `206 Partial Content` [`ContentRange`] header value for this resolved byte range."] #[inline] pub const fn content_range(self, complete_len: Option<u64>) -> ContentRange { ContentRange::bytes(self, complete_len) }
         }
         #[doc = "RFC 9110 §14.4 `Content-Range` header value for `206 Partial Content` or `416 Range Not Satisfiable`."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-        pub enum ContentRange {
-            #[doc = "Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`)."] Bytes { #[doc = "Inclusive start byte offset."] start: u64, #[doc = "Inclusive end byte offset."] end: u64, #[doc = "Complete representation length, or `None` for `*`."] complete_len: Option<u64> },
-            #[doc = "Unsatisfied range: `bytes */<complete_len>` (`416 Range Not Satisfiable`)."] Unsatisfied { #[doc = "Complete representation length."] complete_len: u64 },
-        }
+        pub enum ContentRange { #[doc = "Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`)."] Bytes { #[doc = "Inclusive start byte offset."] start: u64, #[doc = "Inclusive end byte offset."] end: u64, #[doc = "Complete representation length, or `None` for `*`."] complete_len: Option<u64> }, #[doc = "Unsatisfied range: `bytes */<complete_len>` (`416 Range Not Satisfiable`)."] Unsatisfied { #[doc = "Complete representation length."] complete_len: u64 } }
         #[doc = "Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
-        pub(crate) const DEC_PAIRS_128: [[u8; 2]; 128] = {
-            let mut t = [*b"00"; 128];
-            let mut i = 0usize;
-            while i < 100 { t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]; i += 1; }
-            t
-        };
-        const POW10: [u64; 20] = [
-            0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
-            10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
-            1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000,
-            10_000_000_000_000_000_000,
-        ];
+        pub(crate) const DEC_PAIRS_128: [[u8; 2]; 128] = { let (mut t, mut i) = ([*b"00"; 128], 0usize); while i < 100 { t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]; i += 1; } t };
+        const POW10: [u64; 20] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000];
         #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
-            let t = ((63 - (v | 1).leading_zeros() as usize) * 1233) >> 12;
-            let n = t + 1 + usize::from(v >= POW10[t + 1]);
-            let out = dst.get_mut(..n)?;
-            let mut k = n;
+            let t = ((63 - (v | 1).leading_zeros() as usize) * 1233) >> 12; let n = t + 1 + usize::from(v >= POW10[t + 1]);
+            let (out, mut k) = (dst.get_mut(..n)?, n);
             while v >= 100 { let p = DEC_PAIRS_128[((v % 100) as usize) & 127]; v /= 100; k -= 2; (out[k], out[k + 1]) = (p[0], p[1]); }
             if v >= 10 { let p = DEC_PAIRS_128[(v as usize) & 127]; (out[0], out[1]) = (p[0], p[1]); } else { out[0] = b'0' + v as u8; }
             Some(n)
@@ -358,12 +318,7 @@ pub mod range {
                 Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) })
             }
         }
-        impl fmt::Display for ContentRange {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if !self.is_valid() { return Err(fmt::Error); }
-                match *self { Self::Bytes { start, end, complete_len: Some(len) } => write!(f, "bytes {start}-{end}/{len}"), Self::Bytes { start, end, complete_len: None } => write!(f, "bytes {start}-{end}/*"), Self::Unsatisfied { complete_len } => write!(f, "bytes */{complete_len}") }
-            }
-        }
+        impl fmt::Display for ContentRange { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { if !self.is_valid() { return Err(fmt::Error); } match *self { Self::Bytes { start, end, complete_len: Some(len) } => write!(f, "bytes {start}-{end}/{len}"), Self::Bytes { start, end, complete_len: None } => write!(f, "bytes {start}-{end}/*"), Self::Unsatisfied { complete_len } => write!(f, "bytes */{complete_len}") } } }
         #[doc = "Formats a `206 Partial Content` `Content-Range` header value into `buf` without allocation."] #[inline] pub fn format_content_range(range: ResolvedByteRange, complete_len: Option<u64>, buf: &mut [u8]) -> Option<&str> { ContentRange::bytes(range, complete_len).format_into(buf) }
         #[doc = "Formats a `416 Range Not Satisfiable` `Content-Range` header value (`bytes */<complete_len>`) into `buf`."] #[inline] pub fn format_unsatisfied_content_range(complete_len: u64, buf: &mut [u8]) -> Option<&str> { ContentRange::unsatisfied(complete_len).format_into(buf) }
         impl ByteRangeSpec {
@@ -383,73 +338,29 @@ pub mod range {
             Ok((val, i))
         }
         #[inline(always)] pub(crate) fn swar_dec4_le(d: u32) -> u64 { let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff; (t.wrapping_mul(0x0064_0001) >> 16) as u64 }
-        #[inline(always)] fn swar_dec8_le(d: u64) -> u64 {
-            let t1 = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff_00ff_00ff;
-            let t2 = (t1.wrapping_mul(0x0064_0001) >> 16) & 0x0000_ffff_0000_ffff;
-            t2.wrapping_mul(0x0000_2710_0000_0001) >> 32
-        }
-        #[inline(always)] fn parse_u8_leaf(b: &[u8], i: &mut usize) -> Option<u64> {
-            let (p, len) = (*i, b.len());
-            if p + 8 <= len {
-                let d = crate::simd::read_le_u64(b, p).wrapping_sub(0x3030_3030_3030_3030);
-                let n = (((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0).trailing_zeros() >> 3) as usize;
-                if n == 0 { return None; }
-                *i = p + n; return Some(swar_dec8_le(d << ((8 - n) << 3)));
-            }
-            if p + 4 <= len {
-                let d = crate::simd::read_le_u32(b, p).wrapping_sub(0x3030_3030);
-                let n = (((d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0).trailing_zeros() >> 3) as usize;
-                if n == 0 { return None; }
-                *i = p + n; return Some(swar_dec4_le(d << ((4 - n) << 3)));
-            }
-            let d0 = b.get(p)?.wrapping_sub(b'0');
-            if d0 > 9 { return None; }
-            let (mut v, mut q) = (d0 as u64, p + 1);
-            while q < len { let d = b[q].wrapping_sub(b'0'); if d > 9 { break; } v = v * 10 + d as u64; q += 1; }
-            *i = q; Some(v)
-        }
-        #[inline(always)] fn parse_digits_fast(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
-            let p = *i;
-            if let Some(val) = parse_u8_leaf(b, i) {
-                let np = *i;
-                if (np - p == 8 || np - p == 4) && np < b.len() && b[np].is_ascii_digit() { let (v, ep) = parse_digits_slow(b, np, val, false)?; *i = ep; return Ok(v); }
-                return Ok(val);
-            }
-            let (v, ep) = parse_digits_slow(b, p, 0, true)?; *i = ep; Ok(v)
-        }
-        #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> { let v = parse_digits_fast(b, &mut i)?; Ok((v, i)) }
+        #[inline(always)] fn parse_digits(b: &[u8], i: usize) -> Result<(u64, usize), RangeError> { parse_digits_slow(b, i, 0, true) }
         #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool { (u32::from_le_bytes(p[..4].try_into().unwrap()) | 0x2020_2020) == u32::from_le_bytes(*b"byte") && (p[4] | 0x20) == b's' }
         #[inline(always)] fn parse_prefix(input: &[u8]) -> Result<usize, RangeError> {
-            let i = skip_ows(input, 0);
-            let p = input.get(i..i + 6).ok_or(RangeError::InvalidUnit)?;
+            let i = skip_ows(input, 0); let p = input.get(i..i + 6).ok_or(RangeError::InvalidUnit)?;
             ensure!(is_bytes_unit(p) && p[5] == b'=', RangeError::InvalidUnit);
-            let i = skip_ows(input, i + 6);
-            ensure!(i < input.len(), RangeError::Empty); Ok(i)
+            let i = skip_ows(input, i + 6); ensure!(i < input.len(), RangeError::Empty); Ok(i)
         }
         #[inline] fn parse_one_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, Option<usize>), RangeError> {
             let len = b.len(); ensure!(i < len, RangeError::InvalidSyntax);
-            let spec = if b[i] == b'-' { i += 1; ByteRangeSpec::Suffix(parse_digits_fast(b, &mut i)?) } else {
-                let start = parse_digits_fast(b, &mut i)?;
-                ensure!(i < len && b[i] == b'-', RangeError::InvalidSyntax); i += 1;
-                if i < len && b[i].is_ascii_digit() { let end = parse_digits_fast(b, &mut i)?; ensure!(start <= end, RangeError::InvalidBounds); ByteRangeSpec::FromTo(start, end) }
+            let spec = if b[i] == b'-' { let (v, ni) = parse_digits(b, i + 1)?; i = ni; ByteRangeSpec::Suffix(v) } else {
+                let (start, ni) = parse_digits(b, i)?; ensure!(ni < len && b[ni] == b'-', RangeError::InvalidSyntax); i = ni + 1;
+                if i < len && b[i].is_ascii_digit() { let (end, ni) = parse_digits(b, i)?; i = ni; ensure!(start <= end, RangeError::InvalidBounds); ByteRangeSpec::FromTo(start, end) }
                 else { ByteRangeSpec::From(start) }
             };
             i = skip_ows(b, i);
-            if i == len { Ok((spec, None)) } else {
-                ensure!(b[i] == b',', RangeError::InvalidSyntax);
-                let mut ni = i + 1; if ni < len && b[ni] == b' ' { ni += 1; }
-                Ok((spec, Some(skip_ows(b, ni))))
-            }
+            if i == len { Ok((spec, None)) } else { ensure!(b[i] == b',', RangeError::InvalidSyntax); Ok((spec, Some(skip_ows(b, i + 1)))) }
         }
         /// Streaming iterator over byte range specs in a `Range` header value.
         #[derive(Clone, Debug)] pub struct ByteRangeIter<'a> { rest: &'a [u8], done: bool }
         impl Iterator for ByteRangeIter<'_> {
             type Item = Result<ByteRangeSpec, RangeError>;
             #[inline(always)] fn next(&mut self) -> Option<Self::Item> {
-                (!self.done).then(|| parse_one_at(self.rest, 0).map(|(spec, next)| {
-                    match next { None => (self.done, self.rest) = (true, b""), Some(ni) => self.rest = &self.rest[ni..] }
-                    spec
-                }).inspect_err(|_| self.done = true))
+                (!self.done).then(|| parse_one_at(self.rest, 0).map(|(spec, next)| { match next { None => (self.done, self.rest) = (true, b""), Some(ni) => self.rest = &self.rest[ni..] } spec }).inspect_err(|_| self.done = true))
             }
         }
         impl core::iter::FusedIterator for ByteRangeIter<'_> {}
@@ -457,66 +368,25 @@ pub mod range {
         #[inline(always)] pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> { Ok(ByteRangeIter { rest: &input[parse_prefix(input)?..], done: false }) }
         #[cold] #[inline(never)] fn parse_byte_ranges_slow(input: &[u8], mut i: usize, mut count: usize, out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
             i = if count == 0 { parse_prefix(input)? } else { skip_ows(input, i) };
-            loop {
-                let (spec, next) = parse_one_at(input, i)?;
-                ensure!(count < out.len(), RangeError::TooManyRanges);
-                out[count] = spec; count += 1;
-                match next { Some(ni) => i = ni, None => return Ok(count) }
-            }
-        }
-        #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_u8_exact(b: &[u8], at: usize, n: usize) -> u64 {
-            let end = at + n;
-            if n <= 4 { return swar_dec4_le(u32::from_le_bytes(b[end - 4..end].try_into().unwrap()) & (0x0f0f_0f0fu32 << ((4 - n) << 3))); }
-            swar_dec8_le(u64::from_le_bytes(b[end - 8..end].try_into().unwrap()) & (0x0f0f_0f0f_0f0f_0f0fu64 << ((8 - n) << 3)))
+            loop { let (spec, next) = parse_one_at(input, i)?; ensure!(count < out.len(), RangeError::TooManyRanges); out[count] = spec; count += 1; match next { Some(ni) => i = ni, None => return Ok(count) } }
         }
         /// Parses a `Range` header value into `out`, returning the number of specs written.
         #[inline(always)] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-            let len = input.len();
-            if len < 8 || ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) != u64::from_le_bytes(*b"bytes=\0\0") {
-                return parse_byte_ranges_slow(input, 0, 0, out);
-            }
             #[cfg(target_arch = "x86_64")]
-            if (22..=38).contains(&len) {
-                let (rem, cap, mut count, mut pos, nd) = (len - 6, out.len(), 0usize, 0usize, crate::simd::range_nondigit_mask_sse2(input));
-                loop {
-                    let n1 = (nd >> pos).trailing_zeros() as usize; let d1 = pos + n1;
-                    if n1.wrapping_sub(1) >= 8 || d1 >= rem || input[6 + d1] != b'-' { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
-                    let p2 = d1 + 1; let n2 = (nd >> p2).trailing_zeros() as usize;
-                    if n2.wrapping_sub(1) >= 8 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
-                    let (start, end) = (parse_u8_exact(input, 6 + pos, n1), parse_u8_exact(input, 6 + p2, n2));
-                    if start > end || count >= cap { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
-                    out[count] = ByteRangeSpec::FromTo(start, end); count += 1;
-                    let after = p2 + n2;
-                    if after == rem { return Ok(count); }
-                    if input[6 + after] != b',' { return parse_byte_ranges_slow(input, 6 + pos, count - 1, out); }
-                    let nxt = after + 1; pos = nxt + usize::from(nxt < rem && input[6 + nxt] == b' ');
-                }
+            if (16..=38).contains(&input.len()) && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
+                return match crate::simd::parse_byte_ranges_fast_x86(input, out) { Ok(n) => Ok(n), Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out) };
             }
-            let (mut i, mut count, cap) = (6usize, 0usize, out.len());
-            loop {
-                let save_i = i;
-                let Some(start) = parse_u8_leaf(input, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
-                if i >= len || input[i] != b'-' { return parse_byte_ranges_slow(input, save_i, count, out); }
-                i += 1;
-                let Some(end) = parse_u8_leaf(input, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
-                if start > end || count >= cap { return parse_byte_ranges_slow(input, save_i, count, out); }
-                out[count] = ByteRangeSpec::FromTo(start, end); count += 1;
-                if i == len { return Ok(count); }
-                if input[i] != b',' { return parse_byte_ranges_slow(input, save_i, count - 1, out); }
-                i += 1; if i < len && input[i] == b' ' { i += 1; }
-            }
+            parse_byte_ranges_slow(input, 0, 0, out)
         }
         /// Parses an RFC 9110 §14.4 `Content-Range` header value (`bytes start-end/len|*` or `bytes */len`).
         #[inline] pub fn parse_content_range(input: &[u8]) -> Result<ContentRange, RangeError> {
-            let b = trim_ows(input);
-            let p = b.get(..6).ok_or(RangeError::InvalidUnit)?;
+            let b = trim_ows(input); let p = b.get(..6).ok_or(RangeError::InvalidUnit)?;
             ensure!(is_bytes_unit(p) && p[5] == b' ', RangeError::InvalidUnit);
             let r = &b[6..]; ensure!(!r.is_empty(), RangeError::InvalidSyntax);
             if r.starts_with(b"*/") { let (complete_len, ni) = parse_digits(r, 2)?; ensure!(ni == r.len(), RangeError::InvalidSyntax); return Ok(ContentRange::Unsatisfied { complete_len }); }
             let (start, i) = parse_digits(r, 0)?; ensure!(r.get(i) == Some(&b'-'), RangeError::InvalidSyntax);
             let (end, i) = parse_digits(r, i + 1)?; ensure!(start <= end, RangeError::InvalidBounds); ensure!(r.get(i) == Some(&b'/'), RangeError::InvalidSyntax);
-            let tail = &r[i + 1..];
-            if tail == b"*" { return Ok(ContentRange::Bytes { start, end, complete_len: None }); }
+            let tail = &r[i + 1..]; if tail == b"*" { return Ok(ContentRange::Bytes { start, end, complete_len: None }); }
             let (len, ni) = parse_digits(tail, 0)?; ensure!(ni == tail.len(), RangeError::InvalidSyntax); ensure!(end < len, RangeError::InvalidBounds);
             Ok(ContentRange::Bytes { start, end, complete_len: Some(len) })
         }
@@ -527,38 +397,22 @@ pub mod range {
             crate::cond::parse_http_date(b).map_err(|_| RangeError::InvalidSyntax)?; Ok(IfRange::HttpDate(b))
         }
         /// Resolves parsed `specs` against `entity_len` into `out`, returning the satisfiable count.
-        #[inline] pub fn resolve_byte_ranges(specs: &[ByteRangeSpec], entity_len: u64, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> {
-            let mut n = 0;
-            for &spec in specs { if let Some(r) = spec.resolve(entity_len) { ensure!(n < out.len(), RangeError::TooManyRanges); out[n] = r; n += 1; } }
-            Ok(n)
-        }
+        #[inline] pub fn resolve_byte_ranges(specs: &[ByteRangeSpec], entity_len: u64, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> { let mut n = 0; for &spec in specs { if let Some(r) = spec.resolve(entity_len) { ensure!(n < out.len(), RangeError::TooManyRanges); out[n] = r; n += 1; } } Ok(n) }
         #[inline(always)] fn coalesce_sorted(s: &mut [ResolvedByteRange], max_overlaps: Option<usize>) -> Result<usize, RangeError> {
             if s.len() <= 1 { return Ok(s.len()); }
-            if !s.windows(2).all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end)) {
-                if s.len() <= 16 { for i in 1..s.len() { let (key, mut j) = (s[i], i); while j > 0 && (s[j - 1].start, s[j - 1].end) > (key.start, key.end) { s[j] = s[j - 1]; j -= 1; } s[j] = key; } }
-                else { s.sort_unstable_by_key(|r| (r.start, r.end)); }
-            }
+            if !s.windows(2).all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end)) { s.sort_unstable_by_key(|r| (r.start, r.end)); }
             let (mut w, mut overlaps) = (0usize, 0usize);
             for i in 1..s.len() {
                 let r = s[i];
-                if r.start <= s[w].end {
-                    if let Some(lim) = max_overlaps { overlaps += 1; ensure!(overlaps <= lim, RangeError::TooManyOverlaps); }
-                    s[w].end = s[w].end.max(r.end);
-                } else if r.start == s[w].end.saturating_add(1) { s[w].end = r.end; } else { w += 1; s[w] = r; }
+                if r.start <= s[w].end { if let Some(lim) = max_overlaps { overlaps += 1; ensure!(overlaps <= lim, RangeError::TooManyOverlaps); } s[w].end = s[w].end.max(r.end); }
+                else if r.start == s[w].end.saturating_add(1) { s[w].end = r.end; } else { w += 1; s[w] = r; }
             }
             Ok(w + 1)
         }
         /// Sorts and coalesces overlapping or adjacent resolved byte ranges in place (dropping empty/inverted ranges).
-        pub fn coalesce_byte_ranges(ranges: &mut [ResolvedByteRange]) -> usize {
-            let mut valid = 0usize;
-            for i in 0..ranges.len() { if !ranges[i].is_empty() { ranges[valid] = ranges[i]; valid += 1; } }
-            coalesce_sorted(&mut ranges[..valid], None).unwrap_or(valid)
-        }
+        pub fn coalesce_byte_ranges(ranges: &mut [ResolvedByteRange]) -> usize { let mut v = 0usize; for i in 0..ranges.len() { if !ranges[i].is_empty() { ranges[v] = ranges[i]; v += 1; } } coalesce_sorted(&mut ranges[..v], None).unwrap_or(v) }
         /// Resolves and coalesces `specs` against `entity_len` into `out`, rejecting when overlapping ranges exceed `max_overlaps`.
-        pub fn resolve_byte_ranges_coalesced(specs: &[ByteRangeSpec], entity_len: u64, max_overlaps: usize, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> {
-            let n = resolve_byte_ranges(specs, entity_len, out)?;
-            coalesce_sorted(&mut out[..n], Some(max_overlaps))
-        }
+        pub fn resolve_byte_ranges_coalesced(specs: &[ByteRangeSpec], entity_len: u64, max_overlaps: usize, out: &mut [ResolvedByteRange]) -> Result<usize, RangeError> { let n = resolve_byte_ranges(specs, entity_len, out)?; coalesce_sorted(&mut out[..n], Some(max_overlaps)) }
     }
     def_err_enum!(
         /// Errors returned when parsing or resolving an HTTP `Range`, `Content-Range`, or `If-Range` header.
@@ -596,23 +450,12 @@ pub mod cond {
             #[doc = "Hour of day (`0`..=`23`)."] pub hour: u8, #[doc = "Minute of hour (`0`..=`59`)."] pub minute: u8, #[doc = "Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110)."] pub second: u8,
         }
         const DAYS_4: [[u8; 4]; 8] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,", *b"Sun,"];
-        const MONTHS_4: [[u8; 4]; 16] = [
-            *b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ",
-            *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec ", *b"Jan ", *b"Jan ", *b"Jan ", *b"Jan ",
-        ];
+        const MONTHS_4: [[u8; 4]; 16] = [*b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ", *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec ", *b"Jan ", *b"Jan ", *b"Jan ", *b"Jan "];
         const DAYS_LONG: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
         #[inline(always)] const fn day_hash(b0: u8, b1: u8) -> usize { ((b0 as usize) ^ ((b1 as usize) << 1)) & 15 }
         #[inline(always)] const fn month_hash(b1: u8, b2: u8) -> usize { ((b1 as usize).wrapping_mul(17).wrapping_add(b2 as usize)) & 31 }
-        const DAY_LUT: [u32; 16] = {
-            let (mut lut, mut i) = ([0u32; 16], 0usize);
-            while i < 7 { let (b0, b1, b2) = (DAYS_4[i][0], DAYS_4[i][1], DAYS_4[i][2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; }
-            lut
-        };
-        const MONTH_LUT: [u32; 32] = {
-            let (mut lut, mut i) = ([0u32; 32], 0usize);
-            while i < 12 { let (b0, b1, b2) = (MONTHS_4[i][0], MONTHS_4[i][1], MONTHS_4[i][2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; }
-            lut
-        };
+        const DAY_LUT: [u32; 16] = { let (mut lut, mut i) = ([0u32; 16], 0usize); while i < 7 { let (b0, b1, b2) = (DAYS_4[i][0], DAYS_4[i][1], DAYS_4[i][2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; } lut };
+        const MONTH_LUT: [u32; 32] = { let (mut lut, mut i) = ([0u32; 32], 0usize); while i < 12 { let (b0, b1, b2) = (MONTHS_4[i][0], MONTHS_4[i][1], MONTHS_4[i][2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; } lut };
         #[inline(always)] fn is_day3(b: &[u8]) -> bool { DAY_LUT[day_hash(b[0], b[1])] == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | 0x0100_0000) }
         #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then(|| d0 * 10 + d1) }
         #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> {
@@ -643,15 +486,10 @@ pub mod cond {
             /// Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid.
             #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
                 if !self.is_valid() { return None; }
-                let out = buf.first_chunk_mut::<29>()?;
-                let (di, mi, pairs) = (((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7, ((self.month - 1) as usize) & 15, &crate::range::DEC_PAIRS_128);
+                let (out, pairs) = (buf.first_chunk_mut::<29>()?, &crate::range::DEC_PAIRS_128);
+                let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7], MONTHS_4[((self.month - 1) as usize) & 15]);
                 let (d, y_hi, y_lo, h, m, s) = (pairs[(self.day as usize) & 127], pairs[((self.year / 100) as usize) & 127], pairs[((self.year % 100) as usize) & 127], pairs[(self.hour as usize) & 127], pairs[(self.minute as usize) & 127], pairs[(self.second as usize) & 127]);
-                let (day4, mon4) = (DAYS_4[di], MONTHS_4[mi]);
-                *out = [
-                    day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ',
-                    mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ',
-                    h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T',
-                ];
+                *out = [day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T'];
                 // SAFETY: `out` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
                 Some(unsafe { crate::simd::ascii_str_unchecked(out) })
             }
@@ -686,24 +524,12 @@ pub mod cond {
             #[doc = "RFC 9110 §8.8.3.2 strong comparison: both tags must be strong and byte-equal."] #[inline(always)] pub fn strong_eq(&self, other: &Self) -> bool { !self.weak && !other.weak && self.tag == other.tag }
             #[doc = "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness."] #[inline(always)] pub fn weak_eq(&self, other: &Self) -> bool { self.tag == other.tag }
         }
-        #[inline(always)] fn etag_bytes_eq(a: &[u8], b: &[u8]) -> bool {
-            let len = a.len();
-            if len != b.len() { return false; }
-            if (16..=32).contains(&len) {
-                return crate::simd::read_le_u64(a, 0) == crate::simd::read_le_u64(b, 0) && crate::simd::read_le_u64(a, 8) == crate::simd::read_le_u64(b, 8)
-                    && crate::simd::read_le_u64(a, len - 16) == crate::simd::read_le_u64(b, len - 16) && crate::simd::read_le_u64(a, len - 8) == crate::simd::read_le_u64(b, len - 8);
-            }
-            if (8..16).contains(&len) { return crate::simd::read_le_u64(a, 0) == crate::simd::read_le_u64(b, 0) && crate::simd::read_le_u64(a, len - 8) == crate::simd::read_le_u64(b, len - 8); }
-            if (4..8).contains(&len) { return crate::simd::read_le_u32(a, 0) == crate::simd::read_le_u32(b, 0) && crate::simd::read_le_u32(a, len - 4) == crate::simd::read_le_u32(b, len - 4); }
-            a == b
-        }
         #[inline(always)] fn parse_etag_from(b: &[u8], i: usize) -> Result<(EntityTag<'_>, usize), CondError> {
             let (weak, start) = if i + 3 <= b.len() && b[i] == b'W' && b[i + 1] == b'/' { (true, i + 2) } else { (false, i) };
             ensure!(b.get(start) == Some(&b'"'), CondError::InvalidETag);
-            let tag_start = start + 1;
-            let pos = crate::simd::find_etag_stop(b, tag_start).ok_or(CondError::InvalidETag)?;
+            let pos = crate::simd::find_etag_stop(b, start + 1).ok_or(CondError::InvalidETag)?;
             ensure!(b[pos] == b'"', CondError::InvalidETag);
-            Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1))
+            Ok((EntityTag { weak, tag: &b[start + 1..pos] }, pos + 1))
         }
         /// Parses a single RFC 9110 §8.8.3 `ETag` header value.
         #[inline] pub fn parse_etag(input: &[u8]) -> Result<EntityTag<'_>, CondError> { let b = trim_ows(input); let (et, end) = parse_etag_from(b, 0)?; ensure!(end == b.len(), CondError::InvalidETag); Ok(et) }
@@ -713,15 +539,10 @@ pub mod cond {
             type Item = Result<EntityTag<'a>, CondError>;
             #[inline] fn next(&mut self) -> Option<Self::Item> {
                 if self.done { return None; }
-                let (b, len) = (self.rest, self.rest.len());
-                let i = crate::skip_ows_sep(b, 0, b',');
+                let (b, len, i) = (self.rest, self.rest.len(), crate::skip_ows_sep(self.rest, 0, b','));
                 if i == len { self.done = true; return None; }
                 match parse_etag_from(b, i) {
-                    Ok((et, next_i)) => {
-                        let i = crate::skip_ows(b, next_i);
-                        if i == len { (self.done, self.rest) = (true, b""); } else if b[i] == b',' { self.rest = &b[i + 1..]; } else { self.done = true; return Some(Err(CondError::InvalidETag)); }
-                        Some(Ok(et))
-                    }
+                    Ok((et, ni)) => { let i = crate::skip_ows(b, ni); if i == len { (self.done, self.rest) = (true, b""); } else if b[i] == b',' { self.rest = &b[i + 1..]; } else { self.done = true; return Some(Err(CondError::InvalidETag)); } Some(Ok(et)) }
                     Err(e) => { self.done = true; Some(Err(e)) }
                 }
             }
@@ -734,12 +555,10 @@ pub mod cond {
             if len == 1 && b[0] == b'*' { return Ok(if strong { current.is_some() } else { current.is_none() }); }
             let (mut i, mut saw_any, mut matched) = (0usize, false, false);
             loop {
-                i = crate::skip_ows_sep(b, i, b',');
-                if i == len { break; }
+                i = crate::skip_ows_sep(b, i, b','); if i == len { break; }
                 let (et, next_i) = parse_etag_from(b, i)?; saw_any = true;
-                if !matched && let Some(cur) = current && (!strong || (!cur.weak && !et.weak)) && etag_bytes_eq(cur.tag, et.tag) { matched = true; }
-                i = crate::skip_ows(b, next_i);
-                if i == len { break; }
+                if !matched && let Some(cur) = current && (!strong || (!cur.weak && !et.weak)) && cur.tag == et.tag { matched = true; }
+                i = crate::skip_ows(b, next_i); if i == len { break; }
                 ensure!(b[i] == b',', CondError::InvalidETag); i += 1;
             }
             ensure!(saw_any, CondError::InvalidETag); Ok(if strong { matched } else { !matched })
@@ -786,10 +605,7 @@ pub mod cond {
             if b.len() <= 9 { let mut v = 0u32; for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; } return Some(v); }
             parse_delta_seconds_long(b)
         }
-        #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], i: usize) -> Result<(&[u8], usize), CondError> {
-            let end = crate::simd::scan_quoted_string_end(input, i).ok_or(CondError::InvalidCacheControl)?;
-            Ok((&input[i..end], end + 1))
-        }
+        #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], i: usize) -> Result<(&[u8], usize), CondError> { let end = crate::simd::scan_quoted_string_end(input, i).ok_or(CondError::InvalidCacheControl)?; Ok((&input[i..end], end + 1)) }
         #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { crate::simd::read_le_u64(b, off) | 0x2020_2020_2020_2020 }
         #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 { crate::simd::read_le_u32(b, off) | 0x2020_2020 }
         #[inline(always)] fn scan_cc_val(input: &[u8], mut i: usize) -> Result<(Option<u32>, bool, usize), CondError> {
@@ -881,13 +697,7 @@ pub mod uri {
         #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
             crate::ensure!(!input.is_empty(), PathNormError::Empty); crate::ensure!(input[0] == b'/', PathNormError::InvalidPath);
             match crate::simd::scan_path_fast(input) {
-                crate::simd::PathScanResult::Clean => {
-                    if input.len() > MAX_NORMALIZE_DEPTH * 2 {
-                        let segs = input.iter().filter(|&&b| b == b'/').count().saturating_sub(usize::from(input.last() == Some(&b'/')));
-                        crate::ensure!(segs <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep);
-                    }
-                    Ok(NormalizedPath::Borrowed(input))
-                }
+                crate::simd::PathScanResult::Clean => { if input.len() > MAX_NORMALIZE_DEPTH * 2 { let segs = input.iter().filter(|&&b| b == b'/').count().saturating_sub(usize::from(input.last() == Some(&b'/'))); crate::ensure!(segs <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); } Ok(NormalizedPath::Borrowed(input)) }
                 crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul),
                 crate::simd::PathScanResult::NeedsNorm(_) => normalize_path_slow(input, out),
             }

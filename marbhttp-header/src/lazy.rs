@@ -15,25 +15,13 @@ use marbhttp_header_secure::{classify_known_header, HeaderIndex, IndexedHeaderVa
 def_items! {
     /// Parsed request line and byte bounds of the raw header block for lazy lookup.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct LazyHead {
-        /// Span of the HTTP request method.
-        pub method: Span,
-        /// Span of the HTTP request target/path.
-        pub path: Span,
-        /// HTTP/1.x minor version (`0` or `1`).
-        pub version: u8,
-        /// Byte offset where the raw header block starts.
-        pub headers_start: u32,
-        /// Byte offset where the terminating blank line starts.
-        pub headers_end: u32,
-    }
+    pub struct LazyHead { #[doc = "Span of the HTTP request method."] pub method: Span, #[doc = "Span of the HTTP request target/path."] pub path: Span, #[doc = "HTTP/1.x minor version (`0` or `1`)."] pub version: u8, #[doc = "Byte offset where the raw header block starts."] pub headers_start: u32, #[doc = "Byte offset where the terminating blank line starts."] pub headers_end: u32 }
     #[cold] #[inline(never)] fn parse_head_err(e: Error, over: bool) -> Error { if matches!(e, Error::Incomplete) && over { Error::Invalid } else { e } }
     /// Parses the HTTP/1.x request line and locates the terminating blank line without eagerly parsing headers.
     #[inline(always)] pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
-        let tot = buf.len().min(crate::simd::MAX_TOTAL); let head = &buf[..tot];
+        let head = &buf[..buf.len().min(crate::simd::MAX_TOTAL)];
         let (method, path, version, hs, end) = match crate::simd::parse_lazy_head(head) { Ok(v) => v, Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)) };
-        let consumed = end + 1 + usize::from(end + 1 < head.len() && head[end] == b'\r');
-        Ok((LazyHead { method, path, version, headers_start: hs as u32, headers_end: end as u32 }, consumed))
+        Ok((LazyHead { method, path, version, headers_start: hs as u32, headers_end: end as u32 }, end + 1 + usize::from(end + 1 < head.len() && head[end] == b'\r')))
     }
     /// Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds.
     pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool { crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize) }
@@ -56,9 +44,8 @@ def_items! {
         type Item = Span;
         #[inline] fn next(&mut self) -> Option<Span> {
             if self.pos >= self.end { return None; }
-            let Some((sp, le)) = crate::simd::first_line_match_fast::<false>(self.buf, self.pos, self.end, self.name)
-                .or_else(|| crate::simd::get_header_slow::<false>(self.buf, self.pos, self.end, self.name)) else { self.pos = self.end; return None; };
-            self.pos = advance_eol(self.buf, le, self.end);
+            let Some((sp, le)) = crate::simd::first_line_match_fast::<false>(self.buf, self.pos, self.end, self.name).or_else(|| crate::simd::get_header_slow::<false>(self.buf, self.pos, self.end, self.name)) else { self.pos = self.end; return None; };
+            self.pos = if le >= self.end { self.end } else { le + 1 + usize::from(self.buf[le] == b'\r' && le + 1 < self.end && self.buf[le + 1] == b'\n') };
             Some(sp)
         }
     }
@@ -69,36 +56,19 @@ def_items! {
         let (pos, end) = if hs < he && he <= buf.len() && !name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n')) { (hs, he) } else { (0, 0) };
         LazyHeaderValuesIter { buf, pos, end, name }
     }
-    #[inline(always)] fn advance_eol(buf: &[u8], le: usize, he: usize) -> usize {
-        if le >= he { he } else { le + 1 + usize::from(buf[le] == b'\r' && le + 1 < he && buf[le + 1] == b'\n') }
-    }
     /// Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`].
-    pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex {
-        crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize)
-    }
+    pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex { crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     /// Scans and RFC 9110/9112-validates a [`LazyHead`] header block once into `out`, returning `(HeaderIndex, active_headers)` for O(1) standard header access.
     pub fn index_headers<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         ensure!(hs <= he && he <= buf.len(), Error::Invalid);
         if hs == he { return Ok((HeaderIndex::empty(), &[])); }
-        let blank_len = if he < buf.len() && buf[he] == b'\n' { 1 } else if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else { 0 };
-        if blank_len != 0 && he - hs >= 32 {
-            let (consumed, cnt) = crate::simd::dispatch_parse_headers(&buf[hs..he + blank_len], crate::simd::slice_as_uninit_mut(out))?;
-            ensure!(consumed == (he - hs) + blank_len, Error::Invalid);
-            let mut idx = HeaderIndex::empty();
-            for (slot, h) in out[..cnt].iter_mut().enumerate() {
-                (h.name.off, h.value.off) = (h.name.off + hs as u32, h.value.off + hs as u32);
-                if let Some(kh) = classify_known_header(h.name.as_slice(buf)) { idx.record_slot(kh, slot); }
-            }
-            return Ok((idx, &out[..cnt]));
-        }
         let (sl, mut slot, mut idx) = (&buf[..he], 0usize, HeaderIndex::empty());
         crate::simd::for_each_checked_header_swar(sl, hs, |name, value| {
             ensure!(slot < out.len(), Error::TooManyHeaders);
             out[slot] = Header { name, value };
             if let Some(kh) = classify_known_header(name.as_slice(sl)) { idx.record_slot(kh, slot); }
-            slot += 1;
-            Ok(())
+            slot += 1; Ok(())
         })?;
         Ok((idx, &out[..slot]))
     }
