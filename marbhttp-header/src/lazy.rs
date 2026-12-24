@@ -39,12 +39,12 @@ def_items! {
         if hs == he { Ok(None) } else { crate::simd::checked_lookup(buf, hs, he, name) }
     }
     /// Zero-allocation iterator yielding every [`Span`] matching a header name in a [`LazyHead`].
-    #[derive(Clone, Debug)] pub struct LazyHeaderValuesIter<'a, 'n> { buf: &'a [u8], pos: usize, end: usize, name: &'n [u8] }
+    #[derive(Clone, Debug)] pub struct LazyHeaderValuesIter<'a, 'n> { buf: &'a [u8], pos: usize, end: usize, name: &'n [u8], pre: (u8, u8, u8, u8) }
     impl Iterator for LazyHeaderValuesIter<'_, '_> {
         type Item = Span;
         #[inline] fn next(&mut self) -> Option<Span> {
             if self.pos >= self.end { return None; }
-            let Some((sp, le)) = crate::simd::first_line_match_fast::<false>(self.buf, self.pos, self.end, self.name).or_else(|| crate::simd::get_header_slow::<false>(self.buf, self.pos, self.end, self.name)) else { self.pos = self.end; return None; };
+            let Some((sp, le)) = crate::simd::next_header_match(self.buf, self.pos, self.end, self.name, self.pre) else { self.pos = self.end; return None; };
             self.pos = if le >= self.end { self.end } else { le + 1 + usize::from(self.buf[le] == b'\r' && le + 1 < self.end && self.buf[le + 1] == b'\n') };
             Some(sp)
         }
@@ -54,7 +54,8 @@ def_items! {
     #[inline] pub fn get_all<'a, 'n>(buf: &'a [u8], head: &LazyHead, name: &'n [u8]) -> LazyHeaderValuesIter<'a, 'n> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         let (pos, end) = if hs < he && he <= buf.len() && !name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n')) { (hs, he) } else { (0, 0) };
-        LazyHeaderValuesIter { buf, pos, end, name }
+        let pre = if name.is_empty() { (0, 0, 0, 0) } else { let ((a, b), (c, d)) = (crate::simd::fold_byte(name[0]), crate::simd::fold_byte(name[name.len() - 1])); (a, b, c, d) };
+        LazyHeaderValuesIter { buf, pos, end, name, pre }
     }
     /// Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`].
     pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex { crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize) }
@@ -63,6 +64,18 @@ def_items! {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         ensure!(hs <= he && he <= buf.len(), Error::Invalid);
         if hs == he { return Ok((HeaderIndex::empty(), &[])); }
+        let term = if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else if he < buf.len() && buf[he] == b'\n' { 1 } else { 0 };
+        if term != 0 {
+            let end = he + term;
+            let (consumed, cnt) = crate::simd::dispatch_parse_headers(&buf[hs..end], crate::simd::slice_as_uninit_mut(out)).map_err(|e| if e == Error::TooManyHeaders { e } else { Error::Invalid })?;
+            ensure!(consumed == end - hs, Error::Invalid);
+            let mut idx = HeaderIndex::empty();
+            for (slot, h) in out[..cnt].iter_mut().enumerate() {
+                h.name.off += hs as u32; h.value.off += hs as u32;
+                if let Some(kh) = classify_known_header(h.name.as_slice(buf)) { idx.record_slot(kh, slot); }
+            }
+            return Ok((idx, &out[..cnt]));
+        }
         let (sl, mut slot, mut idx) = (&buf[..he], 0usize, HeaderIndex::empty());
         crate::simd::for_each_checked_header_swar(sl, hs, |name, value| {
             ensure!(slot < out.len(), Error::TooManyHeaders);

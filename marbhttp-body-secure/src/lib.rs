@@ -162,7 +162,7 @@ compact_items! {
     }
     #[inline(always)] fn validate_trailers_inner(rem: &[u8], c: &SC, allow: Option<&TrailerAllowlist<'_>>) -> R<()> {
         bail_if!(rem.len() > c.max_total_trailer_bytes, SE::MalformedTrailer);
-        let (pos, cnt) = c.trailer_crlf_content_limit().map_or((0, 0), |mc| scan_standalone_trailers_fast::<false, true, _, _>(rem, c.strict_crlf, (c.max_trailers, mc, c.max_total_trailer_bytes), |n| secure_trailer_name_fast_ok(n, c.max_trailer_name, allow), |_| {}));
+        let (pos, cnt) = scan_standalone_trailers_fast::<false, true, _, _>(rem, c.strict_crlf, (c.max_trailers, c.max_trailer_line, c.max_total_trailer_bytes), |n| secure_trailer_name_fast_ok(n, c.max_trailer_name, allow), |_| {});
         if pos == rem.len() { Ok(()) } else { validate_trailers_slow(&rem[pos..], cnt, pos, c, allow) }
     }
     /// Validates a raw trailer block against all [`SecureBodyConfig`] rules.

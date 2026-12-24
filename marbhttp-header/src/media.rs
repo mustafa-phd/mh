@@ -142,11 +142,20 @@ def_items! {
     impl<'a> Iterator for MediaParamsIter<'a> {
         type Item = (&'a [u8], &'a [u8]);
         #[inline] fn next(&mut self) -> Option<Self::Item> {
-            let (b, i) = (self.rest, skip_ows_sep(self.rest, 0, b';'));
-            let Some(eq) = (i < b.len()).then(|| crate::simd::find_byte_fast(b, i, b'=')).flatten().filter(|&e| e + 1 < b.len()) else { self.rest = b""; return None; };
-            let (name, vi) = (&b[i..eq], eq + 1);
-            let (val, ni) = if b[vi] == b'"' { let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; }; (&b[vi + 1..end], end + 1) }
-            else { let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(b.len()); (trim_ows(&b[vi..ve]), ve) };
+            let (b, len) = (self.rest, self.rest.len());
+            let i = skip_ows_sep(b, 0, b';');
+            if i >= len { self.rest = b""; return None; }
+            let Some(eq) = crate::simd::find_byte_fast(b, i, b'=') else { self.rest = b""; return None; };
+            let vi = eq + 1;
+            if vi >= len { self.rest = b""; return None; }
+            let name = &b[i..eq];
+            let (val, ni) = if b[vi] == b'"' {
+                let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; };
+                (&b[vi + 1..end], end + 1)
+            } else {
+                let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(len);
+                (trim_ows(&b[vi..ve]), ve)
+            };
             self.rest = &b[ni..]; Some((name, val))
         }
     }
