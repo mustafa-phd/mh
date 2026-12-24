@@ -80,7 +80,7 @@ use core::mem::MaybeUninit;
 use marbhttp_header::span::{parse_headers_uninit, Header as SpanHeader, RequestN, ResponseN};
 use marbhttp_header::Header as SliceHeader;
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17};
-use marbhttp_header_secure::{bail_if, compact_items, doc_enum, doc_struct, doc_struct_enum, parse_content_length, te_chunked, trim_ows, SecureOutcome, SecureResponseOutcome, HEX_LUT, TE_TOKEN_CHARS};
+use marbhttp_header_secure::{bail_if, compact_items, doc_enum, doc_struct, doc_struct_enum, trim_ows, FramingState, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome, HEX_LUT, TE_TOKEN_CHARS};
 
 pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
@@ -108,14 +108,14 @@ compact_items! {
         };
     }
     #[doc(hidden)] #[macro_export] macro_rules! impl_body_policy {
-        ($cfg:ty, $err:ty, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr $(, encode: $enc:expr, decode: $dec:expr)?) => {
+        ($cfg:ty, $err:ty, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, |$s4:ident, $nm:ident| $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr $(, encode: $enc:expr, decode: $dec:expr)?) => {
             impl $crate::BodyPolicy for $cfg {
                 type Error = $err;
                 #[inline(always)] fn limits(&self) -> (u64, usize, bool) { (self.max_body, self.max_extension, self.strict_crlf) }
                 #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { (self.max_trailers, self.max_trailer_line) }
                 #[inline(always)] fn trailer_line(&self, $b: &[u8], $p: usize, $nc: usize) -> Result<Option<(usize, usize, usize)>, $err> { let $s1 = self; $trl }
-                #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<false, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, |_| {}) }
-                #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<true, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, on_trl) }
+                #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<false, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), |$nm| { let $s4 = self; $fast_ok }, |_| {}) }
+                #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<true, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), |$nm| { let $s4 = self; $fast_ok }, on_trl) }
                 #[inline] fn framing_from_request_headers<'a, I: IntoIterator>(&self, $h1: I, $v1: u8) -> Result<$crate::Framing, $err> where I::Item: $crate::IntoHeaderPair<'a> { let $s2 = self; $req }
                 #[inline] fn framing_from_response_headers<'a, I: IntoIterator>(&self, $h2: I, $v2: u8, $code: u16, $m: $crate::RequestMethod) -> Result<$crate::Framing, $err> where I::Item: $crate::IntoHeaderPair<'a> { let $s3 = self; $resp }
                 $(#[inline(always)] fn encode_error(err: &$err) -> u8 { ($enc)(err) }
@@ -533,7 +533,7 @@ define_config_builders!(
         strict_crlf: bool = true => with_strict_crlf,
         /// Maximum number of trailer header lines (default: 64).
         max_trailers: usize = 64 => with_max_trailers,
-        /// Maximum byte length of a single trailer line (default: 8192).
+        /// Maximum byte length of a single trailer line excluding the trailing `\r\n` (or `\n` when `!strict_crlf`) terminator (default: 8192).
         max_trailer_line: usize = 8192 => with_max_trailer_line,
         /// Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).
         allow_te_list: bool = false => with_allow_te_list,
@@ -617,7 +617,7 @@ impl_body_policy!(
     BodyConfig,
     BodyError,
     |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) },
-    |_| true,
+    |_s, _n| true,
     |s, headers, version| framing_from_request_headers_with_config(headers, version, s),
     |s, headers, version, code, method| framing_from_response_headers_with_config(headers, version, code, method, s),
     encode: |e: &BodyError| *e as u8,
@@ -1367,55 +1367,35 @@ compact_items! {
         }
     }
 
-    #[inline(always)] fn is_chunked_7(v: &[u8]) -> bool {
-        v.len() == 7 && (u32::from_le_bytes([v[0], v[1], v[2], v[3]]) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (u32::from_le_bytes([v[3], v[4], v[5], v[6]]) | 0x2020_2020) == u32::from_le_bytes(*b"nked")
+    #[inline(always)] fn map_framing_err(e: SecureError) -> BE {
+        match e { SecureError::MalformedContentLength => BE::MalformedContentLength, SecureError::ContentLengthTooLarge => BE::BodyTooLarge, _ => BE::FramingConflict }
     }
 
-    #[cold] #[inline(never)] fn apply_te_slow(v: &[u8], version: u8, allow_te_list: bool, te_seen: &mut bool, is_chunked: &mut bool) -> R<()> {
-        if !allow_te_list {
-            bail_if!(*te_seen || version == 0 || !te_chunked(v, false), BE::FramingConflict);
-            (*te_seen, *is_chunked) = (true, true);
-            return Ok(());
-        }
-        *te_seen = true;
-        bail_if!(version == 0 || *is_chunked || v.is_empty(), BE::FramingConflict);
-        if te_chunked(v, true) { *is_chunked = true; return Ok(()); }
-        bail_if!(v.split(|&b| b == b',').map(trim_ows).any(|t| validate_token_name(t).is_none() || is_chunked_7(t)), BE::FramingConflict);
-        Ok(())
-    }
-
-    /// Shared Content-Length / Transfer-Encoding accumulator used by both syntax and secure framing classifiers.
-    #[doc(hidden)] #[derive(Default)] pub struct FramingAccum { cl: Option<u64>, te_seen: bool, is_chunked: bool }
+    /// Shared Content-Length / Transfer-Encoding accumulator delegating to [`FramingState`].
+    #[doc(hidden)] pub struct FramingAccum { inner: FramingState }
     impl FramingAccum {
-        /// Returns `true` if any `Transfer-Encoding` header was seen.
-        #[inline(always)] pub const fn te_seen(&self) -> bool { self.te_seen }
+        /// Creates a new framing accumulator with the given `allow_te_list` and `max_body` limits.
+        #[inline(always)] pub fn new(allow_te_list: bool, max_body: u64) -> Self {
+            Self { inner: FramingState::new(&SecureConfig::new().with_allow_te_list(allow_te_list).with_max_content_length(max_body).with_max_value(usize::MAX)) }
+        }
         /// Processes one header `(name, val)` if it is `Content-Length` or `Transfer-Encoding`.
-        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8, allow_te_list: bool, max_body: u64) -> R<()> {
-            match name.len() {
-                14 if is_content_length_14(name) => {
-                    bail_if!(self.cl.is_some(), BE::FramingConflict);
-                    let n = parse_content_length(trim_ows(val)).ok_or(BE::MalformedContentLength)?;
-                    bail_if!(n > max_body, BE::BodyTooLarge);
-                    self.cl = Some(n);
-                }
-                17 if is_transfer_encoding_17(name) => {
-                    let v = trim_ows(val);
-                    if version == 1 && !self.te_seen && is_chunked_7(v) { (self.te_seen, self.is_chunked) = (true, true); } else { apply_te_slow(v, version, allow_te_list, &mut self.te_seen, &mut self.is_chunked)?; }
-                }
-                _ => {}
+        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> {
+            if (name.len() == 14 && is_content_length_14(name)) || (name.len() == 17 && is_transfer_encoding_17(name)) {
+                self.inner.header_pair(name, val, version);
+                if let Some(e) = self.inner.error() { return Err(map_framing_err(e)); }
             }
             Ok(())
         }
         /// Finalizes RFC 9112 framing after all headers have been accumulated.
         #[inline(always)] pub fn finish(self, version: u8, default: Framing) -> R<Framing> {
-            bail_if!(version > 1 || (self.te_seen && (self.cl.is_some() || !self.is_chunked)), BE::FramingConflict);
-            Ok(if self.is_chunked { Framing::Chunked } else { self.cl.map_or(default, Framing::ContentLength) })
+            let (cl, chunked) = self.inner.finish_framing(version, None).map_err(map_framing_err)?;
+            Ok(if chunked { Framing::Chunked } else { cl.map_or(default, Framing::ContentLength) })
         }
     }
 
     #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
-        let mut acc = FramingAccum::default();
-        for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version, allow_te_list, max_body)?; }
+        let mut acc = FramingAccum::new(allow_te_list, max_body);
+        for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version)?; }
         acc.finish(version, default)
     }
 
