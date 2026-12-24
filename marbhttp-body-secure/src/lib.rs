@@ -41,10 +41,7 @@ pub use marbhttp_body::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyPolicy, ByteSink, ClEncoder, DecodedChunked, DrainStep,
     EncodeError, Framing, InPlaceDecoded, InPlaceStep, IntoHeaderPair, RequestMethod, SinkOverflow, SliceSink, Step, Trailer, VectoredChunk,
 };
-use marbhttp_body::{
-    decide_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, decode_cl_with_policy, response_has_no_body, scan_trailer_line,
-    scan_trailers_fast_with, starts_with_crlf, swar_find_word_hit, BodyError as BE,
-};
+use marbhttp_body::{decide_framing, decide_response_framing, response_has_no_body, scan_trailer_line, scan_trailers_fast_with, starts_with_crlf, swar_find_word_hit, validate_token_name, BodyError as BE};
 use marbhttp_header_secure::_swar::word_has_mask;
 use marbhttp_header_secure::{trim_ows, value_control_free, FramingState, SecureConfig, SecureError, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
 
@@ -174,16 +171,7 @@ fn framing_from_secure_pairs<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'
     let mut fs = if response_status.is_some() { FramingState::new_response(&scfg) } else { FramingState::new(&scfg) };
     let mut host_seen = false;
     for (name, val) in headers {
-        if name.is_empty() {
-            return Err(SE::FramingConflict);
-        }
-        let mut has_us = false;
-        for &b in name {
-            if !TE_TOKEN_CHARS[b as usize] {
-                return Err(SE::FramingConflict);
-            }
-            has_us |= b == b'_';
-        }
+        let has_us = validate_token_name(name).ok_or(SE::FramingConflict)?;
         if !value_control_free(val) {
             return Err(SE::FramingConflict);
         }
@@ -216,14 +204,7 @@ pub fn framing_from_secure_outcome(o: &SO) -> R<SF> {
 /// Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`].
 #[inline]
 pub fn framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> {
-    if !(100..=999).contains(&st) {
-        return Err(SE::FramingConflict);
-    }
-    let f = decide_framing::<SE>(cl, ch, SF::CloseDelimited)?;
-    if matches!(m, RM::Connect) && (200..300).contains(&st) && (cl.is_some() || ch) {
-        return Err(SE::FramingConflict);
-    }
-    Ok(if response_has_no_body(st, m) { SF::NoBody } else { f })
+    decide_response_framing(cl, ch, st, m)
 }
 
 /// Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`].
@@ -390,13 +371,6 @@ fn matches_obfuscated(name: &[u8], list: &[&[u8]]) -> bool {
     })
 }
 
-/// Forbidden check for underscore-obfuscated trailer names (handles combined `_`/`-` and >=32-byte names).
-#[cold]
-#[inline(never)]
-fn is_forbidden_trailer_obfuscated(name: &[u8]) -> bool {
-    matches_obfuscated(name, FORBIDDEN_TRAILERS)
-}
-
 #[cold]
 #[inline(never)]
 fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usize)> {
@@ -409,7 +383,7 @@ fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usi
         return Err(SE::TrailerFramingHeader);
     }
     if has_underscore(name) {
-        if is_forbidden_trailer_obfuscated(name) {
+        if matches_obfuscated(name, FORBIDDEN_TRAILERS) {
             return Err(SE::TrailerFramingHeader);
         }
         if c.strict_no_underscores {
@@ -555,54 +529,20 @@ impl BodyPolicy for SecureBodyConfig {
     }
 }
 
-/// Eager secure Content-Length decode: returns the first `content_length` bytes without copying.
-#[inline(always)]
-pub fn decode_secure_cl<'a>(buf: &'a [u8], cl: u64, c: &SC) -> R<&'a [u8]> {
-    decode_cl_with_policy(buf, cl, c)
-}
-
-/// Eager secure chunked decode: calls `f` per chunk slice, validates trailers, and returns total consumed bytes.
-#[inline(always)]
-pub fn decode_secure_chunked_with<F: FnMut(&[u8])>(buf: &[u8], c: &SC, f: F) -> R<usize> {
-    decode_chunked_with_policy(buf, c, f)
-}
-
-/// Eager secure chunked decode returning total `consumed` bytes and validated raw `trailers` slice.
-#[inline(always)]
-pub fn decode_secure_chunked_with_trailers<'a, F: FnMut(&'a [u8])>(buf: &'a [u8], c: &SC, f: F) -> R<DecodedChunked<'a>> {
-    decode_chunked_with_trailers_policy(buf, c, f)
-}
-
-/// Single-pass eager secure chunked decode invoking `f` per chunk slice and `on_trailer` per validated [`Trailer`].
-#[inline(always)]
-pub fn decode_secure_chunked_with_trailer_cb<'a, F: FnMut(&'a [u8]), T: FnMut(Trailer<'a>)>(buf: &'a [u8], c: &SC, f: F, on_trailer: T) -> R<usize> {
-    decode_chunked_with_trailer_cb_policy(buf, c, f, on_trailer)
-}
-
-/// One-shot in-place secure chunked decoder for a buffered `&mut [u8]` slice.
-#[inline(always)]
-pub fn decode_secure_chunked_in_place(buf: &mut [u8], c: &SC) -> R<InPlaceDecoded> {
-    decode_chunked_in_place_policy(buf, c)
-}
+marbhttp_body::define_decode_wrappers!(SC, SE, decode_secure_cl, decode_secure_chunked_with, decode_secure_chunked_with_trailers, decode_secure_chunked_with_trailer_cb, decode_secure_chunked_in_place);
 
 #[inline]
 fn check_outbound_trailer(count: usize, name: &[u8], value: &[u8], has_us: bool, cfg: &SC, allowlist: Option<&[&[u8]]>) -> Result<(), EncodeError> {
     if name.len() > 256 {
         return Err(EncodeError::InvalidTrailerName);
     }
-    if count > cfg.max_trailers || name.len().saturating_add(2).saturating_add(value.len()) > cfg.max_trailer_line {
+    if count > cfg.max_trailers
+        || name.len().saturating_add(2).saturating_add(value.len()) > cfg.max_trailer_line
+        || is_forbidden_trailer_fast(name)
+        || (has_us && (matches_obfuscated(name, FORBIDDEN_TRAILERS) || cfg.strict_no_underscores))
+        || allowlist.is_some_and(|allowed| !allowed.iter().any(|&a| name.eq_ignore_ascii_case(a)))
+    {
         return Err(EncodeError::ForbiddenTrailer);
-    }
-    if is_forbidden_trailer_fast(name) {
-        return Err(EncodeError::ForbiddenTrailer);
-    }
-    if has_us && (is_forbidden_trailer_obfuscated(name) || cfg.strict_no_underscores) {
-        return Err(EncodeError::ForbiddenTrailer);
-    }
-    if let Some(allowed) = allowlist {
-        if !allowed.iter().any(|&a| name.eq_ignore_ascii_case(a)) {
-            return Err(EncodeError::ForbiddenTrailer);
-        }
     }
     Ok(())
 }
@@ -682,6 +622,16 @@ macro_rules! impl_secure_encoder_common {
             pub const fn is_finished(&self) -> bool {
                 self.0.is_finished()
             }
+            /// Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes.
+            #[inline]
+            pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
+                self.0.frame_chunk(payload)
+            }
+            /// Frames the final `payload` coalesced with `0\r\n\r\n` (when chunked) as a zero-copy [`VectoredChunk`], marking the encoder finished.
+            #[inline]
+            pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
+                self.0.frame_final_chunk(payload)
+            }
             /// Finishes the body (writing `0\r\n\r\n` for chunked, or checking `Content-Length` completion).
             #[inline]
             pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EncodeError> {
@@ -726,16 +676,6 @@ impl ChunkedEncoder {
     #[inline(always)]
     pub fn reset(&mut self) {
         self.0.reset();
-    }
-    /// Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes.
-    #[inline]
-    pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-        self.0.frame_chunk(payload)
-    }
-    /// Frames the final `payload` coalesced with `0\r\n\r\n` as a zero-copy [`VectoredChunk`], marking the encoder finished.
-    #[inline]
-    pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-        self.0.frame_final_chunk(payload)
     }
     /// Encodes `data` as one chunk frame into `out`, returning wire bytes written.
     #[inline]
@@ -799,16 +739,6 @@ impl BodyEncoder {
     #[inline(always)]
     pub const fn framing(&self) -> Framing {
         self.0.framing()
-    }
-    /// Frames `payload` as a zero-copy [`VectoredChunk`] according to the active [`Framing`] mode.
-    #[inline]
-    pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-        self.0.frame_chunk(payload)
-    }
-    /// Frames the final `payload` as a zero-copy [`VectoredChunk`] (coalescing `0\r\n\r\n` when chunked) and marks the encoder finished.
-    #[inline]
-    pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-        self.0.frame_final_chunk(payload)
     }
     /// Writes `data` into `out` according to the active [`Framing`] mode, returning wire bytes written.
     #[inline]
