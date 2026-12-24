@@ -41,7 +41,10 @@ pub use marbhttp_body::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyPolicy, ByteSink, ClEncoder, DecodedChunked, DrainStep,
     EncodeError, Framing, InPlaceDecoded, InPlaceStep, IntoHeaderPair, RequestMethod, SinkOverflow, SliceSink, Step, Trailer, VectoredChunk,
 };
-use marbhttp_body::{decide_framing, decide_response_framing, scan_trailer_line, starts_with_crlf, swar_find_word_hit, validate_token_name, wrap_response_framing, BodyError as BE, FramingAccum, SWAR_HI, SWAR_LO};
+use marbhttp_body::{
+    decide_framing, decide_response_framing, scan_standalone_trailers_fast, scan_trailer_line, starts_with_crlf, swar_find_word_hit, validate_token_name, wrap_response_framing, BodyError as BE, FramingAccum, SWAR_HI,
+    SWAR_LO,
+};
 use marbhttp_header_secure::_swar::{is_content_length_14, is_host_w4, is_transfer_encoding_17, word_has_mask};
 use marbhttp_header_secure::{bail_if, compact_items, host_valid, impl_default, trim_ows, value_control_free, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
 
@@ -169,8 +172,18 @@ compact_items! {
 
     /// Branchless 8-byte SWAR scan for `_`.
     #[inline(always)] fn has_underscore(s: &[u8]) -> bool {
-        let (chunks, rem) = s.as_chunks::<8>();
-        chunks.iter().any(|c| word_has_mask(u64::from_le_bytes(*c), b'_') != 0) || rem.contains(&b'_')
+        let len = s.len();
+        if len >= 8 {
+            let e = len - 8;
+            let mut m = word_has_mask(u64::from_le_bytes([s[e], s[e + 1], s[e + 2], s[e + 3], s[e + 4], s[e + 5], s[e + 6], s[e + 7]]), b'_');
+            if len <= 16 {
+                m |= word_has_mask(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]), b'_');
+            } else {
+                for c in s.as_chunks::<8>().0 { m |= word_has_mask(u64::from_le_bytes(*c), b'_'); }
+            }
+            return m != 0;
+        }
+        s.contains(&b'_')
     }
 
     // Single source of truth for RFC 9110 §6.5.1 forbidden trailer field names, O(1) exact matcher, and O(1) perfect-hash obfuscated table.
@@ -289,13 +302,20 @@ compact_items! {
 
     #[inline(always)] fn secure_trailer_name_fast_ok(name: &[u8], max_name: usize) -> bool { name.len() <= max_name && !is_forbidden_trailer_fast(name) && !has_underscore(name) }
 
-    /// Validates a raw trailer block against all [`SecureBodyConfig`] rules.
-    #[inline] pub fn validate_trailers(mut rem: &[u8], c: &SC) -> R<()> {
-        for _ in 0..c.max_trailers {
+    #[cold] #[inline(never)] fn validate_trailers_slow(mut rem: &[u8], cnt: usize, c: &SC) -> R<()> {
+        for _ in cnt..c.max_trailers {
             if rem.is_empty() { return Ok(()); }
             rem = &rem[scan_trl_line(rem, 0, c).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0..];
         }
         rem.is_empty().then_some(()).ok_or(SE::MalformedTrailer)
+    }
+    /// Validates a raw trailer block against all [`SecureBodyConfig`] rules.
+    #[inline] pub fn validate_trailers(rem: &[u8], c: &SC) -> R<()> {
+        let (pos, cnt) = match c.trailer_crlf_content_limit() {
+            Some(max_content) => scan_standalone_trailers_fast::<false, true, _, _>(rem, c.strict_crlf, (c.max_trailers, max_content), |name| name.len() <= c.max_trailer_name && !is_forbidden_trailer_fast(name), |_| {}),
+            None => (0, 0),
+        };
+        if pos == rem.len() { Ok(()) } else { validate_trailers_slow(&rem[pos..], cnt, c) }
     }
 
     #[inline] fn check_outbound_trailer(count: usize, name: &[u8], value: &[u8], has_us: bool, cfg: &SC, allowlist: Option<&[&[u8]]>) -> Result<(), EncodeError> {
@@ -349,57 +369,20 @@ pub_fns!(
     encode_chunk_end_with_trailers_config['a, S: ByteSink + ?Sized](trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, cfg: &SC, allowlist: Option<&[&[u8]]>, out: &mut S) -> Result<usize, EncodeError> => marbhttp_body::encode::encode_chunk_end_with_trailers_checked(trailers, out, |n, name, val, has_us| check_outbound_trailer(n, name, val, has_us, cfg, allowlist));
 );
 
-impl BodyPolicy for SecureBodyConfig {
-    type Error = SecureBodyError;
-    #[inline(always)]
-    fn limits(&self) -> (u64, usize, bool) {
-        (self.max_body, self.max_extension, self.strict_crlf)
-    }
-    #[inline(always)]
-    fn encode_error(err: &SecureBodyError) -> u8 {
-        err._to_u8()
-    }
-    #[inline(always)]
-    fn decode_error(code: u8) -> SecureBodyError {
-        SecureBodyError::_from_u8(code).unwrap_or(SE::FramingConflict)
-    }
-    #[inline(always)]
-    fn trailer_limits(&self) -> (usize, usize) {
-        (self.max_trailers, self.max_trailer_line)
-    }
-    #[inline(always)]
-    fn trailer_line(&self, b: &[u8], p: usize, nc: usize) -> R<Option<(usize, usize, usize)>> {
-        match scan_trl_line(&b[p..], nc, self) {
-            Ok((n, col, eol)) => Ok(Some((col, p + eol, p + n))),
-            Err(SE::Incomplete) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-    #[inline(always)]
-    fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> {
-        let max_content = self.max_trailer_line.checked_sub(2)?;
-        marbhttp_body::scan_trailers_fast_with::<false, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, max_content), |n| secure_trailer_name_fast_ok(n, self.max_trailer_name), |_| {})
-    }
-    #[inline(always)]
-    fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, on_trl: &mut dyn FnMut(Trailer<'a>)) -> Option<(usize, usize)> {
-        let max_content = self.max_trailer_line.checked_sub(2)?;
-        marbhttp_body::scan_trailers_fast_with::<true, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, max_content), |n| secure_trailer_name_fast_ok(n, self.max_trailer_name), on_trl)
-    }
-    #[inline]
-    fn framing_from_request_headers<'a, I: IntoIterator>(&self, headers: I, version: u8) -> R<Framing>
-    where
-        I::Item: IntoHeaderPair<'a>,
-    {
-        framing_from_secure_request_headers(headers, version, self)
-    }
-    #[inline]
-    fn framing_from_response_headers<'a, I: IntoIterator>(&self, headers: I, version: u8, code: u16, method: RequestMethod) -> R<Framing>
-    where
-        I::Item: IntoHeaderPair<'a>,
-    {
-        framing_from_secure_response_headers(headers, version, code, method, self)
-    }
-}
+marbhttp_body::impl_body_policy!(
+    SecureBodyConfig,
+    SecureBodyError,
+    |s, b, p, nc| match scan_trl_line(&b[p..], nc, s) {
+        Ok((n, col, eol)) => Ok(Some((col, p + eol, p + n))),
+        Err(SE::Incomplete) => Ok(None),
+        Err(e) => Err(e),
+    },
+    |s, name| secure_trailer_name_fast_ok(name, s.max_trailer_name),
+    |s, headers, version| framing_from_secure_request_headers(headers, version, s),
+    |s, headers, version, code, method| framing_from_secure_response_headers(headers, version, code, method, s),
+    ctl: true,
+    crlf_line: |s| s.max_trailer_line.checked_sub(2)
+);
 
 marbhttp_body::define_decode_wrappers!(SC, SE, decode_secure_cl, decode_secure_chunked_with, decode_secure_chunked_with_trailers, decode_secure_chunked_with_trailer_cb, decode_secure_chunked_in_place);
 
