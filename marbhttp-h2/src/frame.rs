@@ -326,7 +326,7 @@ compact_items! {
                 ensure!(payload.len() >= 8, H2Error::FrameSizeError);
                 Ok(Frame::GoAway { last_stream_id: be_u32(payload) & STREAM_ID_MASK, error_code: ErrorCode::from_u32(be_u32(&payload[4..8])), debug_data: &payload[8..] })
             }
-            FrameType::WindowUpdate => Err(if payload.len() != 4 { H2Error::FrameSizeError } else if sid == 0 { H2Error::WindowOverflow } else { H2Error::StreamProtocolError }),
+            FrameType::WindowUpdate => Err(if payload.len() != 4 { H2Error::FrameSizeError } else if sid == 0 { H2Error::ProtocolError } else { H2Error::StreamProtocolError }),
             FrameType::Continuation => Ok(Frame::Continuation { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, header_block: payload }),
             FrameType::PriorityUpdate | FrameType::PriorityUpdatePush => {
                 ensure!(payload.len() >= 4, H2Error::FrameSizeError);
