@@ -214,42 +214,30 @@ bh_items! {
         /// or an unclosed quoted string. Unknown dictionary members, parameters, or out-of-range values are ignored per RFC 9218 §4.
         #[inline] pub fn parse(input: &[u8]) -> Option<Self> {
             if input.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) { return None; }
-            let mut out = Self::DEFAULT;
-            let (mut start, mut i, mut in_quote) = (0usize, 0usize, false);
+            let (mut out, mut start, mut i, mut in_quote) = (Self::DEFAULT, 0usize, 0usize, false);
             while i <= input.len() {
                 if i < input.len() {
                     let b = input[i];
                     if in_quote {
-                        if b == b'\\' {
-                            if i + 1 >= input.len() { return None; }
-                            i += 2;
-                            continue;
-                        }
+                        if b == b'\\' { if i + 1 >= input.len() { return None; } i += 2; continue; }
                         if b == b'"' { in_quote = false; }
-                        i += 1;
-                        continue;
+                        i += 1; continue;
                     }
                     if b == b'"' { in_quote = true; i += 1; continue; }
                     if b != b',' { i += 1; continue; }
-                } else if in_quote {
-                    return None;
-                }
+                } else if in_quote { return None; }
                 let item = trim_ows(&input[start..i]);
-                start = i + 1;
-                i += 1;
+                (start, i) = (i + 1, i + 1);
                 if item.is_empty() { continue; }
                 let bare = trim_ows(item.split(|&b| b == b';').next().unwrap_or(item));
                 if let Some(eq) = bare.iter().position(|&b| b == b'=') {
-                    let (k, v) = (trim_ows(&bare[..eq]), trim_ows(&bare[eq + 1..]));
-                    match k {
-                        b"u" if v.len() == 1 && (b'0'..=b'7').contains(&v[0]) => out.urgency = v[0] - b'0',
-                        b"i" if v == b"?1" => out.incremental = true,
-                        b"i" if v == b"?0" => out.incremental = false,
+                    match (trim_ows(&bare[..eq]), trim_ows(&bare[eq + 1..])) {
+                        (b"u", v) if v.len() == 1 && (b'0'..=b'7').contains(&v[0]) => out.urgency = v[0] - b'0',
+                        (b"i", b"?1") => out.incremental = true,
+                        (b"i", b"?0") => out.incremental = false,
                         _ => {}
                     }
-                } else if bare == b"i" {
-                    out.incremental = true;
-                }
+                } else if bare == b"i" { out.incremental = true; }
             }
             Some(out)
         }
@@ -257,8 +245,7 @@ bh_items! {
         ///
         /// Omits default fields (`u=3`, `i=?0`) so the default priority encodes as 0 bytes.
         #[inline] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
-            let u = self.urgency.min(7);
-            let mut buf = [0u8; 6];
+            let (u, mut buf) = (self.urgency.min(7), [0u8; 6]);
             let len = match (u != Self::DEFAULT.urgency, self.incremental) {
                 (false, false) => 0,
                 (true, false) => { buf[..3].copy_from_slice(&[b'u', b'=', b'0' + u]); 3 }
@@ -269,74 +256,55 @@ bh_items! {
             Ok(len)
         }
     }
+    #[inline(always)] fn check_crlf_at(s: &[u8], i: usize) -> Result<usize, SecureError> {
+        if s[i] == b'\r' && s.get(i + 1) == Some(&b'\n') { Ok(i) } else { Err(SecureError::BareLineEnding) }
+    }
     #[inline(always)] fn find_crlf_swar(s: &[u8], mut i: usize) -> Result<usize, SecureError> {
-        let len = s.len();
-        while i + 8 <= len {
+        while i + 8 <= s.len() {
             let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
             let m = _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n');
-            if m != 0 {
-                let idx = i + (m.trailing_zeros() >> 3) as usize;
-                return if s[idx] == b'\r' && s.get(idx + 1) == Some(&b'\n') { Ok(idx) } else { Err(SecureError::BareLineEnding) };
-            }
+            if m != 0 { return check_crlf_at(s, i + (m.trailing_zeros() >> 3) as usize); }
             i += 8;
         }
-        while i < len {
-            let b = s[i];
-            if b == b'\r' {
-                return if s.get(i + 1) == Some(&b'\n') { Ok(i) } else { Err(SecureError::BareLineEnding) };
-            }
-            bail!(b == b'\n', SecureError::BareLineEnding);
+        while i < s.len() {
+            if matches!(s[i], b'\r' | b'\n') { return check_crlf_at(s, i); }
             i += 1;
         }
         Err(SecureError::Parse(ParseError::Invalid))
     }
     #[inline(always)] fn find_colon_or_eol_swar(s: &[u8], mut i: usize) -> Result<usize, SecureError> {
-        let len = s.len();
-        while i + 8 <= len {
+        while i + 8 <= s.len() {
             let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
             let m = _swar::word_has_mask(w, b':') | _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n');
             if m != 0 {
                 let idx = i + (m.trailing_zeros() >> 3) as usize;
-                let b = s[idx];
-                if b == b':' { return Ok(idx); }
-                return Err(if b == b'\r' && s.get(idx + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding });
+                if s[idx] == b':' { return Ok(idx); }
+                return Err(if check_crlf_at(s, idx).is_ok() { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding });
             }
             i += 8;
         }
-        while i < len {
-            let b = s[i];
-            if b == b':' { return Ok(i); }
-            if b == b'\r' || b == b'\n' {
-                return Err(if b == b'\r' && s.get(i + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding });
-            }
+        while i < s.len() {
+            if s[i] == b':' { return Ok(i); }
+            if matches!(s[i], b'\r' | b'\n') { return Err(if check_crlf_at(s, i).is_ok() { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding }); }
             i += 1;
         }
         Err(SecureError::Parse(ParseError::Invalid))
     }
     #[inline(always)] fn scan_val_crlf_swar(s: &[u8], mut i: usize) -> Result<(usize, bool), SecureError> {
-        let (len, mut val_bad) = (s.len(), false);
-        while i + 8 <= len {
+        let mut val_bad = false;
+        while i + 8 <= s.len() {
             let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
             let bad = (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080;
-            if bad == 0 {
-                i += 8;
-                continue;
-            }
+            if bad == 0 { i += 8; continue; }
             let idx = i + (bad.trailing_zeros() >> 3) as usize;
             let b = s[idx];
-            if b == b'\r' {
-                return if s.get(idx + 1) == Some(&b'\n') { Ok((idx, val_bad)) } else { Err(SecureError::BareLineEnding) };
-            }
-            bail!(b == b'\n', SecureError::BareLineEnding);
+            if matches!(b, b'\r' | b'\n') { return check_crlf_at(s, idx).map(|p| (p, val_bad)); }
             if b != b'\t' && b < 0x80 { val_bad = true; }
             i = idx + 1;
         }
-        while i < len {
+        while i < s.len() {
             let b = s[i];
-            if b == b'\r' {
-                return if s.get(i + 1) == Some(&b'\n') { Ok((i, val_bad)) } else { Err(SecureError::BareLineEnding) };
-            }
-            bail!(b == b'\n', SecureError::BareLineEnding);
+            if matches!(b, b'\r' | b'\n') { return check_crlf_at(s, i).map(|p| (p, val_bad)); }
             if (b < 0x20 && b != b'\t') || b == 0x7f { val_bad = true; }
             i += 1;
         }
@@ -586,16 +554,13 @@ bh_items! {
     #[inline(always)] fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool {
         (name == b"te" && value != b"trailers") || is_forbidden_header_name(name)
     }
+    #[inline(always)] fn validate_name_checked(name: &[u8], static_name: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+        if static_name { bail!(name.is_empty(), BinaryHttpError::InvalidHeaderName); bail!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); Ok(()) }
+        else { validate_name(name, cfg) }
+    }
     #[inline(always)] fn validate_regular_header(name: &[u8], value: &[u8], static_name: bool, static_val: bool, non_forbidden: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-        if static_name {
-            bail!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
-            bail!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-        } else {
-            validate_name(name, cfg)?;
-        }
-        if !non_forbidden {
-            bail!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader);
-        }
+        validate_name_checked(name, static_name, cfg)?;
+        if !non_forbidden { bail!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader); }
         if static_val { bail!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); Ok(()) } else { validate_value(value, cfg) }
     }
     #[inline(always)] fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
@@ -679,12 +644,7 @@ bh_items! {
             let h = headers[idx];
             let ((name, value), (is_sn, is_sv, is_nf, _)) = ((span_slice(buf, h.name)?, span_slice(buf, h.value)?), provenance_flags::<STATIC_MASKS>(idx, prov));
             bail!(name.first() == Some(&b':'), BinaryHttpError::InvalidPseudoHeader);
-            if is_sn {
-                bail!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
-                bail!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-            } else {
-                validate_name(name, cfg)?;
-            }
+            validate_name_checked(name, is_sn, cfg)?;
             match (name.len(), name[0]) {
                 (4, b'h') if name == b"host" => {
                     bail!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
@@ -746,15 +706,9 @@ bh_items! {
             }
             if in_pseudo { (in_pseudo, regular_start) = (false, idx); }
             let (is_sn, is_sv, is_nf, _) = provenance_flags::<STATIC_MASKS>(idx, prov);
-            if is_sn {
-                bail!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
-                bail!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-            } else {
-                validate_name(name, cfg)?;
-            }
-            if name.len() == 14 && name == b"content-length" {
-                parse_cl_checked(value, &mut content_length, cfg)?;
-            } else {
+            validate_name_checked(name, is_sn, cfg)?;
+            if name.len() == 14 && name == b"content-length" { parse_cl_checked(value, &mut content_length, cfg)?; }
+            else {
                 if !is_nf { bail!(is_forbidden_regular(name, value), BinaryHttpError::ForbiddenHeader); }
                 if is_sv { bail!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); } else { validate_value(value, cfg)?; }
             }
@@ -792,73 +746,46 @@ bh_items! {
         }
     }
     #[cold] #[inline(never)] fn write_http1_multi_cookie<S: ByteSink + ?Sized>(prefix: &[&[u8]], headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
-        let saved = out.len();
-        let res = (|| {
-            for s in prefix { out.try_extend_from_slice(s)?; }
-            for h in headers {
-                let (Some(name), Some(val)) = (h.name.get(buf), h.value.get(buf)) else { continue };
-                if name == b"cookie" { continue; }
-                for s in [name, b": ", val, b"\r\n"] { out.try_extend_from_slice(s)?; }
-            }
-            out.try_extend_from_slice(b"cookie: ")?;
+        write_atomic(out, |o| {
+            for s in prefix { o.try_extend_from_slice(s)?; }
+            for h in headers { if let (Some(n), Some(v)) = (h.name.get(buf), h.value.get(buf)) { if n != b"cookie" { for s in [n, b": ", v, b"\r\n"] { o.try_extend_from_slice(s)?; } } } }
+            o.try_extend_from_slice(b"cookie: ")?;
             let mut first = true;
             for h in headers {
                 if h.name.get(buf) == Some(b"cookie".as_slice()) {
-                    if let Some(val) = h.value.get(buf) {
-                        if !first { out.try_extend_from_slice(b"; ")?; }
-                        out.try_extend_from_slice(val)?;
-                        first = false;
-                    }
+                    if let Some(v) = h.value.get(buf) { if !first { o.try_extend_from_slice(b"; ")?; } o.try_extend_from_slice(v)?; first = false; }
                 }
             }
-            out.try_extend_from_slice(b"\r\n\r\n")
-        })();
-        if res.is_err() { out.truncate(saved); }
-        res
+            o.try_extend_from_slice(b"\r\n\r\n")
+        }).map(|_| ())
     }
     #[cold] #[inline(never)] fn write_http1_fallback<S: ByteSink + ?Sized>(prefix: &[&[u8]], headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
-        let saved = out.len();
-        let res = (|| {
-            for s in prefix { out.try_extend_from_slice(s)?; }
-            for h in headers {
-                let (Some(name), Some(val)) = (h.name.get(buf), h.value.get(buf)) else { continue };
-                for s in [name, b": ", val, b"\r\n"] { out.try_extend_from_slice(s)?; }
-            }
-            out.try_extend_from_slice(b"\r\n")
-        })();
-        if res.is_err() { out.truncate(saved); }
-        res
+        write_atomic(out, |o| {
+            for s in prefix { o.try_extend_from_slice(s)?; }
+            for h in headers { if let (Some(n), Some(v)) = (h.name.get(buf), h.value.get(buf)) { for s in [n, b": ", v, b"\r\n"] { o.try_extend_from_slice(s)?; } } }
+            o.try_extend_from_slice(b"\r\n")
+        }).map(|_| ())
     }
     #[inline(always)] fn write_http1_block<S: ByteSink + ?Sized>(prefix: &[&[u8]], prefix_len: usize, headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
         let (mut total, mut cookies) = (prefix_len + 2, 0usize);
         for h in headers {
             let (Some(name), Some(val)) = (h.name.get(buf), h.value.get(buf)) else { continue };
-            if name.len() == 6 && name == b"cookie" {
-                cookies += 1;
-                if cookies > 1 { return write_http1_multi_cookie(prefix, headers, buf, out); }
-            }
+            if name.len() == 6 && name == b"cookie" { cookies += 1; if cookies > 1 { return write_http1_multi_cookie(prefix, headers, buf, out); } }
             total = total.checked_add(name.len() + val.len() + 4).ok_or(SinkOverflow)?;
         }
         if let Some(dst) = out.try_claim_slice(total) {
             let mut p = 0usize;
-            for s in prefix {
-                copy_short_inline(&mut dst[p..p + s.len()], s);
-                p += s.len();
-            }
+            for s in prefix { copy_short_inline(&mut dst[p..p + s.len()], s); p += s.len(); }
             for h in headers {
-                let (Some(name), Some(val)) = (h.name.get(buf), h.value.get(buf)) else { continue };
-                copy_short_inline(&mut dst[p..p + name.len()], name);
-                p += name.len();
+                let (Some(n), Some(v)) = (h.name.get(buf), h.value.get(buf)) else { continue };
+                copy_short_inline(&mut dst[p..p + n.len()], n); p += n.len();
                 dst[p] = b':'; dst[p + 1] = b' '; p += 2;
-                copy_short_inline(&mut dst[p..p + val.len()], val);
-                p += val.len();
+                copy_short_inline(&mut dst[p..p + v.len()], v); p += v.len();
                 dst[p] = b'\r'; dst[p + 1] = b'\n'; p += 2;
             }
             dst[p] = b'\r'; dst[p + 1] = b'\n';
             Ok(())
-        } else {
-            write_http1_fallback(prefix, headers, buf, out)
-        }
+        } else { write_http1_fallback(prefix, headers, buf, out) }
     }
     /// Serializes a validated binary HTTP request head into an HTTP/1.1 request wire block.
     ///
@@ -920,24 +847,12 @@ pub mod huffman {
                 let e = HUFFMAN_ENC[b as usize];
                 let bits = (e & 0xff) as u32;
                 (acc, acc_bits) = ((acc << bits) | (e >> 8), acc_bits + bits);
-                if acc_bits >= 32 {
-                    acc_bits -= 32;
-                    let $b4 = ((acc >> acc_bits) as u32).to_be_bytes();
-                    $emit4
-                }
+                if acc_bits >= 32 { acc_bits -= 32; let $b4 = ((acc >> acc_bits) as u32).to_be_bytes(); $emit4 }
             }
             let $tail = (acc_bits as usize).div_ceil(8);
             $pre_tail
-            while acc_bits >= 8 {
-                acc_bits -= 8;
-                let $b1 = (acc >> acc_bits) as u8;
-                $emit1
-            }
-            if acc_bits > 0 {
-                let p = 8 - acc_bits;
-                let $b1 = ((acc << p) | ((1u64 << p) - 1)) as u8;
-                $emit1
-            }
+            while acc_bits >= 8 { acc_bits -= 8; let $b1 = (acc >> acc_bits) as u8; $emit1 }
+            if acc_bits > 0 { let p = 8 - acc_bits; let $b1 = ((acc << p) | ((1u64 << p) - 1)) as u8; $emit1 }
         }};
     }
 
@@ -1090,53 +1005,35 @@ pub mod huffman {
             out.reserve(input.len());
             let (mut tmp, mut pos) = ([0u8; 64], 0usize);
             encode_bits!(input,
-                b4 => {
-                    tmp[pos..pos + 4].copy_from_slice(&b4);
-                    pos += 4;
-                    if pos == 64 {
-                        out.try_extend_from_slice(&tmp)?;
-                        pos = 0;
-                    }
-                },
+                b4 => { tmp[pos..pos + 4].copy_from_slice(&b4); pos += 4; if pos == 64 { out.try_extend_from_slice(&tmp)?; pos = 0; } },
                 _tail => {},
                 b1 => { (tmp[pos], pos) = (b1, pos + 1); }
             );
             if pos > 0 { out.try_extend_from_slice(&tmp[..pos])?; }
             Ok(())
         }
-
         /// Encodes `input` into `out` using RFC 7541/9204 Huffman only if encoded length is `<= max_len`,
         /// returning `Some(written)` on success or `None` (leaving `out` truncated back) if it would exceed `max_len`.
         #[cfg(feature = "alloc")]
         #[inline] pub fn huffman_encode_into_vec_bounded(input: &[u8], max_len: usize, out: &mut Vec<u8>) -> Option<usize> {
-            let start = out.len();
+            let (start, mut pos) = (out.len(), 0usize);
             out.reserve(max_len);
-            let mut pos = 0usize;
             encode_bits!(input,
-                b4 => {
-                    if pos + 4 > max_len { out.truncate(start); return None; }
-                    out.extend_from_slice(&b4);
-                    pos += 4;
-                },
+                b4 => { if pos + 4 > max_len { out.truncate(start); return None; } out.extend_from_slice(&b4); pos += 4; },
                 tail => if pos + tail > max_len { out.truncate(start); return None; },
                 b1 => { out.push(b1); pos += 1; }
             );
             Some(pos)
         }
-
         /// Encodes `input` using the RFC 7541/9204 static Huffman code, appending to `out`.
         #[cfg(feature = "alloc")]
-        #[inline] pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) {
-            let _ = huffman_encode_into(input, out);
-        }
-
+        #[inline] pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) { let _ = huffman_encode_into(input, out); }
         #[cold] #[inline(never)] fn huffman_encode_shorter_mid<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
             let mut tmp = [0u8; 512];
             let hlen = huffman_encode_into_slice(input, &mut tmp[..input.len() - 1])?;
             out.try_extend_from_slice(&tmp[..hlen]).ok()?;
             Some(hlen)
         }
-
         /// Single-pass Huffman encoder that writes into `out` only if the encoded length is `< input.len()`.
         #[inline] pub fn huffman_encode_shorter<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
             let limit = input.len();
@@ -1148,39 +1045,23 @@ pub mod huffman {
                 return Some(hlen);
             }
             if limit <= 512 { return huffman_encode_shorter_mid(input, out); }
-            let start = out.len();
-            if let Some(dst) = out.try_claim_slice(limit - 1) {
-                if let Some(hlen) = huffman_encode_into_slice(input, dst) {
-                    out.truncate(start + hlen);
-                    return Some(hlen);
-                }
-                out.truncate(start);
-                return None;
+            let (start, max_out) = (out.len(), limit - 1);
+            if let Some(dst) = out.try_claim_slice(max_out) {
+                return match huffman_encode_into_slice(input, dst) { Some(hlen) => { out.truncate(start + hlen); Some(hlen) } None => { out.truncate(start); None } };
             }
-            let max_out = limit - 1;
-            let (mut tmp, mut pos, mut total) = ([0u8; 64], 0usize, 0usize);
-            let mut ok = true;
+            let (mut tmp, mut pos, mut total, mut ok) = ([0u8; 64], 0usize, 0usize, true);
             encode_bits!(input,
                 b4 => {
                     if total + pos + 4 > max_out { ok = false; break; }
-                    tmp[pos..pos + 4].copy_from_slice(&b4);
-                    pos += 4;
-                    if pos == 64 {
-                        if out.try_extend_from_slice(&tmp).is_err() { ok = false; break; }
-                        total += 64;
-                        pos = 0;
-                    }
+                    tmp[pos..pos + 4].copy_from_slice(&b4); pos += 4;
+                    if pos == 64 { if out.try_extend_from_slice(&tmp).is_err() { ok = false; break; } (total, pos) = (total + 64, 0); }
                 },
                 tail => if !ok || total + pos + tail > max_out { out.truncate(start); return None; },
                 b1 => { (tmp[pos], pos) = (b1, pos + 1); }
             );
-            if pos > 0 && out.try_extend_from_slice(&tmp[..pos]).is_err() {
-                out.truncate(start);
-                return None;
-            }
+            if pos > 0 && out.try_extend_from_slice(&tmp[..pos]).is_err() { out.truncate(start); return None; }
             Some(total + pos)
         }
-
         #[cold] #[inline(never)] fn decode_slow(bits: u64, avail: u32) -> Result<(u8, u32, u32), HuffmanError> {
             let top32 = (bits >> 32) as u32;
             for len in (FAST_BITS as usize + 1)..=30 {
@@ -1190,36 +1071,22 @@ pub mod huffman {
                     if code < end {
                         hbail!((len as u32) > avail, HuffmanError::InvalidCode);
                         let sym = TABLES.slow_syms[(TABLES.base_off[len] as usize) + (code - TABLES.first_code[len]) as usize];
-                        return if sym == 256 {
-                            Err(HuffmanError::InvalidCode)
-                        } else {
-                            let b = sym as u8;
-                            let mut cc = CC_SLOW_ALL;
-                            if b == b'\t' { cc |= CC_OWS; }
-                            Ok((b, len as u32, cc))
-                        };
+                        hbail!(sym == 256, HuffmanError::InvalidCode);
+                        let b = sym as u8;
+                        return Ok((b, len as u32, CC_SLOW_ALL | if b == b'\t' { CC_OWS } else { 0 }));
                     }
                 }
             }
             Err(HuffmanError::InvalidCode)
         }
-
         struct BitReader<'a> { bits: u64, avail: u32, rem: &'a [u8] }
         impl<'a> BitReader<'a> {
             #[inline(always)] fn new(input: &'a [u8]) -> Self {
+                if let Some((c, n)) = input.split_first_chunk::<8>() { return Self { bits: u64::from_be_bytes(*c), avail: 64, rem: n }; }
                 let (mut bits, mut avail, mut rem) = (0u64, 0u32, input);
-                if let Some((c, n)) = rem.split_first_chunk::<8>() {
-                    return Self { bits: u64::from_be_bytes(*c), avail: 64, rem: n };
-                }
-                if let Some((c, n)) = rem.split_first_chunk::<4>() {
-                    (bits, avail, rem) = ((u32::from_be_bytes(*c) as u64) << 32, 32, n);
-                }
-                if let Some((c, n)) = rem.split_first_chunk::<2>() {
-                    (bits, avail, rem) = (bits | ((u16::from_be_bytes(*c) as u64) << (48 - avail)), avail + 16, n);
-                }
-                if let Some((&b, n)) = rem.split_first() {
-                    (bits, avail, rem) = (bits | ((b as u64) << (56 - avail)), avail + 8, n);
-                }
+                if let Some((c, n)) = rem.split_first_chunk::<4>() { (bits, avail, rem) = ((u32::from_be_bytes(*c) as u64) << 32, 32, n); }
+                if let Some((c, n)) = rem.split_first_chunk::<2>() { (bits, avail, rem) = (bits | ((u16::from_be_bytes(*c) as u64) << (48 - avail)), avail + 16, n); }
+                if let Some((&b, n)) = rem.split_first() { (bits, avail, rem) = (bits | ((b as u64) << (56 - avail)), avail + 8, n); }
                 Self { bits, avail, rem }
             }
             #[inline(always)] fn refill(&mut self) {
@@ -1230,107 +1097,58 @@ pub mod huffman {
                     (self.bits, self.avail, self.rem) = (self.bits | (next8 >> self.avail), self.avail + add_bits, &self.rem[consume..]);
                     return;
                 }
-                if self.avail <= 32 {
-                    if let Some((c, n)) = self.rem.split_first_chunk::<4>() {
-                        (self.bits, self.avail, self.rem) = (self.bits | ((u32::from_be_bytes(*c) as u64) << (32 - self.avail)), self.avail + 32, n);
-                    }
-                }
-                if self.avail <= 48 {
-                    if let Some((c, n)) = self.rem.split_first_chunk::<2>() {
-                        (self.bits, self.avail, self.rem) = (self.bits | ((u16::from_be_bytes(*c) as u64) << (48 - self.avail)), self.avail + 16, n);
-                    }
-                }
-                while self.avail <= 56 {
-                    let Some((&b, n)) = self.rem.split_first() else { break };
-                    (self.bits, self.avail, self.rem) = (self.bits | ((b as u64) << (56 - self.avail)), self.avail + 8, n);
-                }
+                if self.avail <= 32 { if let Some((c, n)) = self.rem.split_first_chunk::<4>() { (self.bits, self.avail, self.rem) = (self.bits | ((u32::from_be_bytes(*c) as u64) << (32 - self.avail)), self.avail + 32, n); } }
+                if self.avail <= 48 { if let Some((c, n)) = self.rem.split_first_chunk::<2>() { (self.bits, self.avail, self.rem) = (self.bits | ((u16::from_be_bytes(*c) as u64) << (48 - self.avail)), self.avail + 16, n); } }
+                while self.avail <= 56 { let Some((&b, n)) = self.rem.split_first() else { break }; (self.bits, self.avail, self.rem) = (self.bits | ((b as u64) << (56 - self.avail)), self.avail + 8, n); }
             }
         }
-
         #[inline(always)] fn decode_core<const CHUNKED: bool>(input: &[u8], dst: &mut [u8], mut rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
-            let (fast, mut br, max_chunk) = (&TABLES.fast, BitReader::new(input), dst.len());
-            let mut cc_acc = 0u32;
+            let (fast, mut br, max_chunk, mut cc_acc) = (&TABLES.fast, BitReader::new(input), dst.len(), 0u32);
             let mut limit = if CHUNKED { max_chunk.min(rem_limit) } else { max_chunk };
             let mut out = &mut dst[..limit];
-            macro_rules! maybe_flush {
-                () => {
-                    if CHUNKED && out.len() <= 4 {
-                        let written = limit - out.len();
-                        on_flush(&dst[..written]);
-                        rem_limit -= written;
-                        limit = max_chunk.min(rem_limit);
-                        out = &mut dst[..limit];
-                    }
-                };
+            macro_rules! do_flush { () => {{ let w = limit - out.len(); on_flush(&dst[..w]); rem_limit -= w; limit = max_chunk.min(rem_limit); out = &mut dst[..limit]; }}; }
+            macro_rules! maybe_flush { () => { if CHUNKED && out.len() <= 4 { do_flush!(); } }; }
+            macro_rules! emit_slow {
+                () => {{
+                    if !br.rem.is_empty() && br.avail < 30 { br.refill(); }
+                    let (sym, s, cc) = decode_slow(br.bits, br.avail)?;
+                    cc_acc |= cc;
+                    hbail!(out.is_empty(), HuffmanError::OutputTooLarge);
+                    out[0] = sym;
+                    (out, br.bits, br.avail) = (&mut out[1..], br.bits << s, br.avail - s);
+                }};
             }
             loop {
                 while br.avail >= 2 * FAST_BITS && out.len() >= 4 {
                     let e1 = fast[(br.bits >> FAST_SHIFT) as usize];
                     if e1 != 0 {
-                        let s1 = e1 & 0xF;
-                        let c1 = ((e1 >> 4) & 3) as usize;
-                        out[0] = (e1 >> 16) as u8;
-                        out[1] = (e1 >> 24) as u8;
-                        cc_acc |= e1;
-                        br.bits <<= s1;
-                        br.avail -= s1;
+                        let (s1, c1) = (e1 & 0xF, ((e1 >> 4) & 3) as usize);
+                        (out[0], out[1], cc_acc, br.bits, br.avail) = ((e1 >> 16) as u8, (e1 >> 24) as u8, cc_acc | e1, br.bits << s1, br.avail - s1);
                         let e2 = fast[(br.bits >> FAST_SHIFT) as usize];
                         if e2 != 0 {
-                            let s2 = e2 & 0xF;
-                            let c2 = ((e2 >> 4) & 3) as usize;
-                            out[c1] = (e2 >> 16) as u8;
-                            out[c1 + 1] = (e2 >> 24) as u8;
-                            cc_acc |= e2;
-                            out = &mut out[c1 + c2..];
-                            br.bits <<= s2;
-                            br.avail -= s2;
+                            let (s2, c2) = (e2 & 0xF, ((e2 >> 4) & 3) as usize);
+                            (out[c1], out[c1 + 1]) = ((e2 >> 16) as u8, (e2 >> 24) as u8);
+                            (cc_acc, out, br.bits, br.avail) = (cc_acc | e2, &mut out[c1 + c2..], br.bits << s2, br.avail - s2);
                             maybe_flush!();
                             continue;
                         }
                         out = &mut out[c1..];
                         maybe_flush!();
                     }
-                    if !br.rem.is_empty() && br.avail < 30 { br.refill(); }
-                    let (sym, s, cc) = decode_slow(br.bits, br.avail)?;
-                    cc_acc |= cc;
-                    hbail!(out.is_empty(), HuffmanError::OutputTooLarge);
-                    out[0] = sym;
-                    out = &mut out[1..];
-                    (br.bits, br.avail) = (br.bits << s, br.avail - s);
+                    emit_slow!();
                     maybe_flush!();
                 }
-                if !br.rem.is_empty() && br.avail < 2 * FAST_BITS {
-                    br.refill();
-                    if br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; }
-                }
-                if CHUNKED && out.len() < limit && out.len() < 4 {
-                    let written = limit - out.len();
-                    on_flush(&dst[..written]);
-                    rem_limit -= written;
-                    limit = max_chunk.min(rem_limit);
-                    out = &mut dst[..limit];
-                    if br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; }
-                }
+                if !br.rem.is_empty() && br.avail < 2 * FAST_BITS { br.refill(); if br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; } }
+                if CHUNKED && out.len() < limit && out.len() < 4 { do_flush!(); if br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; } }
                 if br.avail < FAST_BITS { break; }
                 let e = fast[(br.bits >> FAST_SHIFT) as usize];
                 if e != 0 {
-                    let count = ((e >> 4) & 3) as usize;
+                    let (count, s) = (((e >> 4) & 3) as usize, e & 0xF);
                     hbail!(out.len() < count, HuffmanError::OutputTooLarge);
                     out[0] = (e >> 16) as u8;
                     if count == 2 { out[1] = (e >> 24) as u8; }
-                    out = &mut out[count..];
-                    cc_acc |= e;
-                    let s = e & 0xF;
-                    (br.bits, br.avail) = (br.bits << s, br.avail - s);
-                } else {
-                    if !br.rem.is_empty() && br.avail < 30 { br.refill(); }
-                    let (sym, s, cc) = decode_slow(br.bits, br.avail)?;
-                    cc_acc |= cc;
-                    hbail!(out.is_empty(), HuffmanError::OutputTooLarge);
-                    out[0] = sym;
-                    out = &mut out[1..];
-                    (br.bits, br.avail) = (br.bits << s, br.avail - s);
-                }
+                    (out, cc_acc, br.bits, br.avail) = (&mut out[count..], cc_acc | e, br.bits << s, br.avail - s);
+                } else { emit_slow!(); }
                 maybe_flush!();
                 if br.rem.is_empty() && br.avail < FAST_BITS { break; }
             }
@@ -1342,71 +1160,37 @@ pub mod huffman {
                     hbail!(out.len() < count, HuffmanError::OutputTooLarge);
                     out[0] = (e >> 16) as u8;
                     if count == 2 { out[1] = (e >> 24) as u8; }
-                    out = &mut out[count..];
-                    cc_acc |= e;
-                    (br.bits, br.avail) = (br.bits << lt, br.avail - lt);
+                    (out, cc_acc, br.bits, br.avail) = (&mut out[count..], cc_acc | e, br.bits << lt, br.avail - lt);
                 } else if l0 != 0 && l0 <= br.avail {
                     hbail!(out.is_empty(), HuffmanError::OutputTooLarge);
                     let s0 = (e >> 16) as u8;
                     out[0] = s0;
-                    out = &mut out[1..];
-                    cc_acc |= byte_char_class_u32(s0);
-                    (br.bits, br.avail) = (br.bits << l0, br.avail - l0);
-                } else {
-                    break;
-                }
+                    (out, cc_acc, br.bits, br.avail) = (&mut out[1..], cc_acc | byte_char_class_u32(s0), br.bits << l0, br.avail - l0);
+                } else { break; }
                 maybe_flush!();
             }
             hbail!(br.avail > 7 || (br.avail > 0 && (br.bits | (u64::MAX >> br.avail)) != u64::MAX), HuffmanError::InvalidCode);
             let pos = limit - out.len();
             if CHUNKED && pos > 0 { on_flush(&dst[..pos]); }
-            let all_vchar = (cc_acc & CC_NOT_VCHAR) == 0;
-            let has_ows = (cc_acc & CC_OWS) != 0;
+            let (all_vchar, has_ows, lower_tchar, has_us) = ((cc_acc & CC_NOT_VCHAR) == 0, (cc_acc & CC_OWS) != 0, pos > 0 && (cc_acc & CC_NOT_LOWER_TCHAR) == 0, (cc_acc & CC_UNDERSCORE) != 0);
             let clean_val = all_vchar && (!has_ows || pos == 0 || (!matches!(dst[0], b' ' | b'\t') && !matches!(dst[pos - 1], b' ' | b'\t')));
-            let lower_tchar = pos > 0 && (cc_acc & CC_NOT_LOWER_TCHAR) == 0;
-            let has_us = (cc_acc & CC_UNDERSCORE) != 0;
-            let clean_name = lower_tchar && !has_us;
-            let clean_pchar = (cc_acc & CC_NOT_PCHAR) == 0;
-            let flags = u8::from(clean_val)
-                | (u8::from(clean_name) << 1)
-                | (u8::from(clean_pchar) << 2)
-                | (u8::from(has_us) << 3)
-                | (u8::from(has_ows) << 4)
-                | (u8::from(lower_tchar) << 5);
+            let flags = u8::from(clean_val) | (u8::from(lower_tchar && !has_us) << 1) | (u8::from((cc_acc & CC_NOT_PCHAR) == 0) << 2) | (u8::from(has_us) << 3) | (u8::from(has_ows) << 4) | (u8::from(lower_tchar) << 5);
             Ok((pos, flags))
         }
-
         /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning `(bytes_written, flags)` where
         /// flags combine [`HUFF_FLAG_CLEAN_VALUE`], [`HUFF_FLAG_CLEAN_NAME`], [`HUFF_FLAG_CLEAN_PCHAR`],
         /// [`HUFF_FLAG_HAS_UNDERSCORE`], [`HUFF_FLAG_HAS_OWS`], and [`HUFF_FLAG_LOWER_TCHAR`].
-        #[inline(never)] pub fn huffman_decode_into_slice_checked(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), HuffmanError> {
-            let cap = dst.len();
-            decode_core::<false>(input, dst, cap, |_| {})
-        }
-
+        #[inline(never)] pub fn huffman_decode_into_slice_checked(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), HuffmanError> { let cap = dst.len(); decode_core::<false>(input, dst, cap, |_| {}) }
         /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written.
-        #[inline] pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> {
-            huffman_decode_into_slice_checked(input, dst).map(|(n, _)| n)
-        }
-
+        #[inline] pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> { huffman_decode_into_slice_checked(input, dst).map(|(n, _)| n) }
         #[cfg(feature = "alloc")]
-        #[inline(never)] fn huffman_decode_chunked(input: &[u8], out: &mut Vec<u8>, rem_limit: usize) -> Result<(), HuffmanError> {
-            let mut buf = [0u8; 64];
-            decode_core::<true>(input, &mut buf, rem_limit, |chunk| out.extend_from_slice(chunk)).map(|_| ())
-        }
-
+        #[inline(never)] fn huffman_decode_chunked(input: &[u8], out: &mut Vec<u8>, rem_limit: usize) -> Result<(), HuffmanError> { let mut buf = [0u8; 64]; decode_core::<true>(input, &mut buf, rem_limit, |chunk| out.extend_from_slice(chunk)).map(|_| ()) }
         /// Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
         #[cfg(feature = "alloc")]
         #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), HuffmanError> {
-            let old_len = out.len();
+            let (old_len, max_possible) = (out.len(), input.len().saturating_mul(8) / 5);
             let rem_limit = max_out_len.saturating_sub(old_len);
-            let max_possible = input.len().saturating_mul(8) / 5;
-            if max_possible <= 96 && rem_limit >= max_possible {
-                let mut tmp = [0u8; 96];
-                let n = huffman_decode_into_slice(input, &mut tmp)?;
-                out.extend_from_slice(&tmp[..n]);
-                return Ok(());
-            }
+            if max_possible <= 96 && rem_limit >= max_possible { let mut tmp = [0u8; 96]; let n = huffman_decode_into_slice(input, &mut tmp)?; out.extend_from_slice(&tmp[..n]); return Ok(()); }
             out.reserve(max_possible.min(rem_limit));
             let res = huffman_decode_chunked(input, out, rem_limit);
             if res.is_err() { out.truncate(old_len); }
@@ -1415,233 +1199,150 @@ pub mod huffman {
     }
 }
 
-/// Per-header HPACK / QPACK indexing policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum IndexingMode {
-    /// Allow static/dynamic table lookup and incremental indexing.
-    #[default]
-    Indexed,
-    /// Encode as literal without updating the dynamic table.
-    WithoutIndexing,
-    /// Encode as literal never-indexed; intermediaries must preserve non-indexing.
-    NeverIndexed,
-}
-
-/// Error returned by shared HPACK / QPACK prefixed-string codecs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StringCodecError {
-    /// Input ended before the length prefix or string payload completed.
-    Incomplete,
-    /// Length prefix overflowed `u64` or `usize`.
-    IntegerOverflow,
-    /// Decoded string exceeded the caller-supplied maximum byte length.
-    TooLarge,
-    /// Huffman payload contained an invalid code, EOS symbol, or invalid padding.
-    InvalidHuffman,
-}
-
-impl core::fmt::Display for StringCodecError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match *self {
-            Self::Incomplete => "incomplete prefixed string",
-            Self::IntegerOverflow => "prefixed string integer overflow",
-            Self::TooLarge => "prefixed string exceeds maximum length",
-            Self::InvalidHuffman => "invalid Huffman string encoding",
-        })
+bh_items! {
+    /// Per-header HPACK / QPACK indexing policy.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum IndexingMode {
+        /// Allow static/dynamic table lookup and incremental indexing.
+        #[default] Indexed,
+        /// Encode as literal without updating the dynamic table.
+        WithoutIndexing,
+        /// Encode as literal never-indexed; intermediaries must preserve non-indexing.
+        NeverIndexed,
     }
-}
-
-impl core::error::Error for StringCodecError {}
-
-/// Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`].
-#[inline]
-pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
-    if use_huffman && input.len() > 1 {
-        if input.len() <= 32 {
-            let mut buf = [0u8; 32];
-            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[..input.len() - 1]) {
-                prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, out)?;
-                return out.try_extend_from_slice(&buf[..hlen]);
-            }
-        } else if input.len() <= 128 {
-            let mut buf = [0u8; 128];
-            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[..input.len() - 1]) {
-                prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, out)?;
-                return out.try_extend_from_slice(&buf[..hlen]);
-            }
-        } else {
-            let hlen = huffman::huffman_encoded_len(input);
-            if hlen < input.len() {
-                prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, out)?;
-                return huffman::huffman_encode_into(input, out);
-            }
+    /// Error returned by shared HPACK / QPACK prefixed-string codecs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum StringCodecError {
+        /// Input ended before the length prefix or string payload completed.
+        Incomplete,
+        /// Length prefix overflowed `u64` or `usize`.
+        IntegerOverflow,
+        /// Decoded string exceeded the caller-supplied maximum byte length.
+        TooLarge,
+        /// Huffman payload contained an invalid code, EOS symbol, or invalid padding.
+        InvalidHuffman,
+    }
+    #[cfg(feature = "alloc")]
+    impl StringCodecError {
+        #[inline(always)] const fn from_int(e: prefixed_int::PrefixedIntError) -> Self { match e { prefixed_int::PrefixedIntError::Incomplete => Self::Incomplete, prefixed_int::PrefixedIntError::Overflow => Self::IntegerOverflow } }
+        #[inline(always)] const fn from_huff(e: huffman::HuffmanError) -> Self { match e { huffman::HuffmanError::InvalidCode => Self::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => Self::TooLarge } }
+    }
+    impl core::fmt::Display for StringCodecError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(match *self { Self::Incomplete => "incomplete prefixed string", Self::IntegerOverflow => "prefixed string integer overflow", Self::TooLarge => "prefixed string exceeds maximum length", Self::InvalidHuffman => "invalid Huffman string encoding" })
         }
     }
-    prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, out)?;
-    out.try_extend_from_slice(input)
-}
-
-/// Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass with zero
-/// stack-buffer zeroing for strings whose length fits in the 1-byte prefix (`input.len() < (1 << prefix_bits) - 1`).
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
-    let max_1b = ((1u16 << prefix_bits) - 1) as usize;
-    if use_huffman && input.len() > 1 && input.len() < max_1b {
-        let len_pos = out.len();
-        out.push(0);
-        if let Some(hlen) = huffman::huffman_encode_into_vec_bounded(input, input.len() - 1, out) {
-            out[len_pos] = first_byte_prefix | h_bit_mask | (hlen as u8);
+    impl core::error::Error for StringCodecError {}
+    /// Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`].
+    #[inline] pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
+        macro_rules! try_huff {
+            ($n:expr) => {{
+                let mut buf = [0u8; $n];
+                if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[..input.len() - 1]) {
+                    prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, out)?;
+                    return out.try_extend_from_slice(&buf[..hlen]);
+                }
+            }};
+        }
+        if use_huffman && input.len() > 1 {
+            if input.len() <= 32 { try_huff!(32); } else if input.len() <= 128 { try_huff!(128); } else {
+                let hlen = huffman::huffman_encoded_len(input);
+                if hlen < input.len() { prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, out)?; return huffman::huffman_encode_into(input, out); }
+            }
+        }
+        prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, out)?;
+        out.try_extend_from_slice(input)
+    }
+    /// Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass with zero
+    /// stack-buffer zeroing for strings whose length fits in the 1-byte prefix (`input.len() < (1 << prefix_bits) - 1`).
+    #[cfg(feature = "alloc")]
+    #[inline] pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
+        if use_huffman && input.len() > 1 && input.len() < ((1u16 << prefix_bits) - 1) as usize {
+            let len_pos = out.len();
+            out.push(0);
+            if let Some(hlen) = huffman::huffman_encode_into_vec_bounded(input, input.len() - 1, out) { out[len_pos] = first_byte_prefix | h_bit_mask | (hlen as u8); return; }
+            out[len_pos] = first_byte_prefix | (input.len() as u8);
+            out.extend_from_slice(input);
             return;
         }
-        out[len_pos] = first_byte_prefix | (input.len() as u8);
-        out.extend_from_slice(input);
-        return;
+        let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
     }
-    let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
-}
-
-/// Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed.
-#[cfg(feature = "alloc")]
-#[inline]
-pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError> {
-    let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
-    let (len_u64, int_len) = prefixed_int::decode(buf, prefix_bits).map_err(|e| match e {
-        prefixed_int::PrefixedIntError::Incomplete => StringCodecError::Incomplete,
-        prefixed_int::PrefixedIntError::Overflow => StringCodecError::IntegerOverflow,
-    })?;
-    let len = usize::try_from(len_u64).map_err(|_| StringCodecError::TooLarge)?;
-    let end = int_len.checked_add(len).ok_or(StringCodecError::TooLarge)?;
-    bail!(buf.len() < end, StringCodecError::Incomplete);
-    let raw = &buf[int_len..end];
-    if (first & h_bit_mask) != 0 {
-        huffman::huffman_decode(raw, out, max_out_len).map_err(|e| match e {
-            huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman,
-            huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge,
-        })?;
-    } else {
-        bail!(out.len().saturating_add(raw.len()) > max_out_len, StringCodecError::TooLarge);
-        out.extend_from_slice(raw);
+    /// Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed.
+    #[cfg(feature = "alloc")]
+    #[inline] pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError> {
+        let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
+        let (len_u64, int_len) = prefixed_int::decode(buf, prefix_bits).map_err(StringCodecError::from_int)?;
+        let end = int_len.checked_add(usize::try_from(len_u64).map_err(|_| StringCodecError::TooLarge)?).ok_or(StringCodecError::TooLarge)?;
+        bail!(buf.len() < end, StringCodecError::Incomplete);
+        let raw = &buf[int_len..end];
+        if (first & h_bit_mask) != 0 { huffman::huffman_decode(raw, out, max_out_len).map_err(StringCodecError::from_huff)?; }
+        else { bail!(out.len().saturating_add(raw.len()) > max_out_len, StringCodecError::TooLarge); out.extend_from_slice(raw); }
+        Ok(end)
     }
-    Ok(end)
-}
-
-/// Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables.
-#[inline(always)]
-pub const fn fast_hash_slice(s: &[u8]) -> u64 {
-    let len = s.len();
-    let w = if len >= 8 {
-        let a = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-        let o = len - 8;
-        let b = u64::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6], s[o + 7]]);
-        a ^ b
-    } else if len >= 4 {
-        let a = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64;
-        let o = len - 4;
-        let b = u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]) as u64;
-        a ^ (b << 32)
-    } else if len > 0 {
-        (s[0] as u64) | ((s[len - 1] as u64) << 8)
-    } else {
-        0
-    };
-    let h = (w ^ (len as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    h ^ (h >> 32)
-}
-
-/// Fast non-cryptographic 64-bit hash over a `(name, value)` pair for HPACK/QPACK exact lookup tables.
-#[inline(always)]
-pub const fn fast_hash_pair(name: &[u8], value: &[u8]) -> u64 {
-    let (nl, vl) = (name.len(), value.len());
-    let mut h = (nl as u64) | ((vl as u64) << 16);
-    if nl > 0 {
-        h ^= ((name[0] as u64) << 32) ^ ((name[nl - 1] as u64) << 40);
-    }
-    if vl > 0 {
-        h ^= ((value[0] as u64) << 48) ^ ((value[vl - 1] as u64) << 56);
-        if vl >= 4 {
-            h ^= u32::from_le_bytes([value[0], value[1], value[vl - 2], value[vl - 1]]) as u64;
-        }
-    }
-    let m = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    m ^ (m >> 32)
-}
-
-/// RFC 7541 §4.1 / RFC 9204 §3.2.1 per-entry dynamic table overhead in bytes.
-pub const DYNAMIC_ENTRY_OVERHEAD: usize = 32;
-
-/// Inline byte buffer capacity for [`FieldBlock`] (plus 32-byte padding = 544 bytes total).
-#[cfg(feature = "alloc")]
-pub const FIELD_BLOCK_INLINE_BUF: usize = 512;
-/// Padding tail in [`FieldBlock`]'s inline buffer for branchless 16/32-byte padded copies.
-#[cfg(feature = "alloc")]
-pub const FIELD_BLOCK_INLINE_PAD: usize = 32;
-/// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: name is guaranteed valid lowercase non-underscore `tchar`.
-#[cfg(feature = "alloc")]
-pub const PROV_VALID_NAME: u8 = 1 << 0;
-/// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: value is guaranteed control-free with no leading/trailing OWS.
-#[cfg(feature = "alloc")]
-pub const PROV_VALID_VALUE: u8 = 1 << 1;
-/// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: name is guaranteed not to be an HTTP/2 or HTTP/3 forbidden header.
-#[cfg(feature = "alloc")]
-pub const PROV_NON_FORBIDDEN: u8 = 1 << 2;
-/// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: value consists exclusively of strict RFC 3986 `pchar` bytes.
-#[cfg(feature = "alloc")]
-pub const PROV_VALID_PCHAR: u8 = 1 << 3;
-/// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: header had the never-indexed flag set.
-#[cfg(feature = "alloc")]
-pub const PROV_NEVER_INDEXED: u8 = 1 << 4;
-
-/// Inline header span capacity for [`FieldBlock`].
-#[cfg(feature = "alloc")]
-pub const FIELD_BLOCK_INLINE_HDRS: usize = 24;
-
-#[cold]
-#[inline(never)]
-fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
-    let len = src.len();
-    if len <= 64 {
-        dst[..32].copy_from_slice(&src[..32]);
-        dst[len - 32..len].copy_from_slice(&src[len - 32..len]);
-    } else {
-        dst[..len].copy_from_slice(src);
-    }
-}
-
-/// Copies `src` into `dst[..src.len()]` using inline fixed-width overlapping copies for `<= 32` bytes,
-/// avoiding `memcpy@PLT` calls and caller-saved register clobbers in hot loops.
-#[inline(always)]
-pub(crate) fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
-    let len = src.len();
-    if len <= 16 {
-        if len >= 8 {
-            dst[..8].copy_from_slice(&src[..8]);
-            dst[len - 8..len].copy_from_slice(&src[len - 8..len]);
+    /// Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables.
+    #[inline(always)] pub const fn fast_hash_slice(s: &[u8]) -> u64 {
+        let len = s.len();
+        let w = if len >= 8 {
+            let o = len - 8;
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) ^ u64::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6], s[o + 7]])
         } else if len >= 4 {
-            dst[..4].copy_from_slice(&src[..4]);
-            dst[len - 4..len].copy_from_slice(&src[len - 4..len]);
-        } else if len > 0 {
-            dst[0] = src[0];
-            dst[len >> 1] = src[len >> 1];
-            dst[len - 1] = src[len - 1];
-        }
-    } else if len <= 32 {
-        dst[..16].copy_from_slice(&src[..16]);
-        dst[len - 16..len].copy_from_slice(&src[len - 16..len]);
-    } else {
-        copy_long_cold(dst, src);
+            let o = len - 4;
+            (u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64) ^ ((u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]) as u64) << 32)
+        } else if len > 0 { (s[0] as u64) | ((s[len - 1] as u64) << 8) } else { 0 };
+        let h = (w ^ (len as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^ (h >> 32)
     }
-}
-
-/// Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 16/32-byte chunks when both buffers have 32-byte tail padding.
-#[inline(always)]
-pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
-    if len <= 16 {
-        dst[dst_off..dst_off + 16].copy_from_slice(&src[src_off..src_off + 16]);
-    } else if len <= 32 {
-        dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]);
-    } else {
-        copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+    /// Fast non-cryptographic 64-bit hash over a `(name, value)` pair for HPACK/QPACK exact lookup tables.
+    #[inline(always)] pub const fn fast_hash_pair(name: &[u8], value: &[u8]) -> u64 {
+        let (nl, vl) = (name.len(), value.len());
+        let mut h = (nl as u64) | ((vl as u64) << 16);
+        if nl > 0 { h ^= ((name[0] as u64) << 32) ^ ((name[nl - 1] as u64) << 40); }
+        if vl > 0 {
+            h ^= ((value[0] as u64) << 48) ^ ((value[vl - 1] as u64) << 56);
+            if vl >= 4 { h ^= u32::from_le_bytes([value[0], value[1], value[vl - 2], value[vl - 1]]) as u64; }
+        }
+        let m = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        m ^ (m >> 32)
+    }
+    /// RFC 7541 §4.1 / RFC 9204 §3.2.1 per-entry dynamic table overhead in bytes.
+    pub const DYNAMIC_ENTRY_OVERHEAD: usize = 32;
+    /// Inline byte buffer capacity for [`FieldBlock`] (plus 32-byte padding = 544 bytes total).
+    #[cfg(feature = "alloc")] pub const FIELD_BLOCK_INLINE_BUF: usize = 512;
+    /// Padding tail in [`FieldBlock`]'s inline buffer for branchless 16/32-byte padded copies.
+    #[cfg(feature = "alloc")] pub const FIELD_BLOCK_INLINE_PAD: usize = 32;
+    /// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: name is guaranteed valid lowercase non-underscore `tchar`.
+    #[cfg(feature = "alloc")] pub const PROV_VALID_NAME: u8 = 1 << 0;
+    /// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: value is guaranteed control-free with no leading/trailing OWS.
+    #[cfg(feature = "alloc")] pub const PROV_VALID_VALUE: u8 = 1 << 1;
+    /// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: name is guaranteed not to be an HTTP/2 or HTTP/3 forbidden header.
+    #[cfg(feature = "alloc")] pub const PROV_NON_FORBIDDEN: u8 = 1 << 2;
+    /// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: value consists exclusively of strict RFC 3986 `pchar` bytes.
+    #[cfg(feature = "alloc")] pub const PROV_VALID_PCHAR: u8 = 1 << 3;
+    /// Provenance flag bit for [`FieldBlock::push_packed_pair_padded`]: header had the never-indexed flag set.
+    #[cfg(feature = "alloc")] pub const PROV_NEVER_INDEXED: u8 = 1 << 4;
+    /// Inline header span capacity for [`FieldBlock`].
+    #[cfg(feature = "alloc")] pub const FIELD_BLOCK_INLINE_HDRS: usize = 24;
+    #[cold] #[inline(never)] fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
+        let len = src.len();
+        if len <= 64 { dst[..32].copy_from_slice(&src[..32]); dst[len - 32..len].copy_from_slice(&src[len - 32..len]); }
+        else { dst[..len].copy_from_slice(src); }
+    }
+    /// Copies `src` into `dst[..src.len()]` using inline fixed-width overlapping copies for `<= 32` bytes,
+    /// avoiding `memcpy@PLT` calls and caller-saved register clobbers in hot loops.
+    #[inline(always)] pub(crate) fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
+        let len = src.len();
+        if len <= 16 {
+            if len >= 8 { dst[..8].copy_from_slice(&src[..8]); dst[len - 8..len].copy_from_slice(&src[len - 8..len]); }
+            else if len >= 4 { dst[..4].copy_from_slice(&src[..4]); dst[len - 4..len].copy_from_slice(&src[len - 4..len]); }
+            else if len > 0 { (dst[0], dst[len >> 1], dst[len - 1]) = (src[0], src[len >> 1], src[len - 1]); }
+        } else if len <= 32 { dst[..16].copy_from_slice(&src[..16]); dst[len - 16..len].copy_from_slice(&src[len - 16..len]); }
+        else { copy_long_cold(dst, src); }
+    }
+    /// Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 16/32-byte chunks when both buffers have 32-byte tail padding.
+    #[inline(always)] pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
+        if len <= 16 { dst[dst_off..dst_off + 16].copy_from_slice(&src[src_off..src_off + 16]); }
+        else if len <= 32 { dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]); }
+        else { copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]); }
     }
 }
 
@@ -1746,28 +1447,23 @@ bh_items! {
             }
             self.append_bytes_heap(&src_padded[src_off..src_off + len])
         }
+        #[inline(always)] fn set_prov_masks(&mut self, i: usize, sn: bool, sv: bool, nf: bool, vp: bool, ni: bool) {
+            (self.static_name_mask, self.static_val_mask, self.non_forbidden_mask, self.pchar_val_mask, self.never_indexed_mask) = (
+                self.static_name_mask | (u64::from(sn) << i), self.static_val_mask | (u64::from(sv) << i),
+                self.non_forbidden_mask | (u64::from(nf) << i), self.pchar_val_mask | (u64::from(vp) << i), self.never_indexed_mask | (u64::from(ni) << i),
+            );
+        }
         #[cold] #[inline(never)] fn push_span_header_slow(&mut self, hdr: Header, static_name: bool, static_val: bool, non_forbidden: bool, valid_pchar: bool, never_indexed: bool) {
             let idx = if self.heap_headers.is_empty() { let i = self.inline_hdr_len; self.spill_headers(); self.heap_headers.push(hdr); i } else { let i = self.heap_headers.len(); self.heap_headers.push(hdr); i };
-            if idx < 64 {
-                self.static_name_mask |= u64::from(static_name) << idx;
-                self.static_val_mask |= u64::from(static_val) << idx;
-                self.non_forbidden_mask |= u64::from(non_forbidden) << idx;
-                self.pchar_val_mask |= u64::from(valid_pchar) << idx;
-                self.never_indexed_mask |= u64::from(never_indexed) << idx;
-            } else if never_indexed {
-                self.mark_never_indexed_extra(idx);
-            }
+            if idx < 64 { self.set_prov_masks(idx, static_name, static_val, non_forbidden, valid_pchar, never_indexed); }
+            else if never_indexed { self.mark_never_indexed_extra(idx); }
         }
         /// Appends a pre-built [`Header`] span and updates full provenance and never-indexed bitmasks.
         #[inline(always)] pub fn push_span_header_provenance(&mut self, hdr: Header, static_name: bool, static_val: bool, non_forbidden: bool, valid_pchar: bool, never_indexed: bool) {
             let i = self.inline_hdr_len;
             if self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
                 (self.inline_headers[i], self.inline_hdr_len) = (hdr, i + 1);
-                self.static_name_mask |= u64::from(static_name) << i;
-                self.static_val_mask |= u64::from(static_val) << i;
-                self.non_forbidden_mask |= u64::from(non_forbidden) << i;
-                self.pchar_val_mask |= u64::from(valid_pchar) << i;
-                self.never_indexed_mask |= u64::from(never_indexed) << i;
+                self.set_prov_masks(i, static_name, static_val, non_forbidden, valid_pchar, never_indexed);
                 return;
             }
             self.push_span_header_slow(hdr, static_name, static_val, non_forbidden, valid_pchar, never_indexed);
@@ -1788,11 +1484,7 @@ bh_items! {
             let (val_len, start) = (pair.len() - name_len, self.append_bytes(pair).off);
             self.push_span_header_provenance(
                 Header { name: Span { off: start, len: name_len as u32 }, value: Span { off: start + name_len as u32, len: val_len as u32 } },
-                (flags & PROV_VALID_NAME) != 0,
-                (flags & PROV_VALID_VALUE) != 0,
-                (flags & PROV_NON_FORBIDDEN) != 0,
-                (flags & PROV_VALID_PCHAR) != 0,
-                (flags & PROV_NEVER_INDEXED) != 0,
+                (flags & PROV_VALID_NAME) != 0, (flags & PROV_VALID_VALUE) != 0, (flags & PROV_NON_FORBIDDEN) != 0, (flags & PROV_VALID_PCHAR) != 0, (flags & PROV_NEVER_INDEXED) != 0,
             );
         }
         /// Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`].
@@ -1800,15 +1492,9 @@ bh_items! {
             let (val_len, i, start) = (len - name_len, self.inline_hdr_len, self.inline_buf_len);
             if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF && self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
                 copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len);
-                self.inline_buf_len = start + len;
+                (self.inline_buf_len, self.inline_hdr_len) = (start + len, i + 1);
                 self.inline_headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: val_len as u32 } };
-                self.inline_hdr_len = i + 1;
-                let f = flags as u64;
-                self.static_name_mask |= (f & 1) << i;
-                self.static_val_mask |= ((f >> 1) & 1) << i;
-                self.non_forbidden_mask |= ((f >> 2) & 1) << i;
-                self.pchar_val_mask |= ((f >> 3) & 1) << i;
-                self.never_indexed_mask |= ((f >> 4) & 1) << i;
+                self.set_prov_masks(i, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0, (flags & 16) != 0);
                 return;
             }
             self.push_packed_pair_slow(&src_padded[src_off..src_off + len], name_len, flags);
@@ -1818,21 +1504,17 @@ bh_items! {
             let (len, val_len, i, start) = (pair.len(), pair.len() - name_len, self.inline_hdr_len, self.inline_buf_len);
             if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF && self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
                 copy_short_inline(&mut self.inline_buf[start..start + len], pair);
-                self.inline_buf_len = start + len;
+                (self.inline_buf_len, self.inline_hdr_len) = (start + len, i + 1);
                 self.inline_headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: val_len as u32 } };
-                self.inline_hdr_len = i + 1;
-                self.static_name_mask |= u64::from(static_name) << i;
-                self.static_val_mask |= u64::from(static_val) << i;
-                self.never_indexed_mask |= u64::from(never_indexed) << i;
+                self.set_prov_masks(i, static_name, static_val, false, false, never_indexed);
                 return;
             }
-            let flags = u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(never_indexed) << 4);
-            self.push_packed_pair_slow(pair, name_len, flags);
+            self.push_packed_pair_slow(pair, name_len, u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(never_indexed) << 4));
         }
         /// Appends `(name, val_prefix || value)` directly into the backing buffer.
         #[inline] pub fn push_prefixed(&mut self, name: &[u8], val_prefix: &[u8], value: &[u8]) -> Header {
             let ns = self.append_bytes(name);
-            let vs = if val_prefix.is_empty() { self.append_bytes(value) } else { let p = self.append_bytes(val_prefix); let v = self.append_bytes(value); Span { off: p.off, len: p.len + v.len } };
+            let vs = if val_prefix.is_empty() { self.append_bytes(value) } else { let (p, v) = (self.append_bytes(val_prefix), self.append_bytes(value)); Span { off: p.off, len: p.len + v.len } };
             let hdr = Header { name: ns, value: vs };
             self.push_span_header(hdr, false, false, false);
             hdr
@@ -1845,49 +1527,37 @@ bh_items! {
             self.push_span_header(hdr, false, false, false);
             hdr
         }
-        #[cold] #[inline(never)] fn decode_huffman_heap(&mut self, raw: &[u8], max_add: usize, max_possible: usize) -> Result<Span, StringCodecError> {
-            if self.heap_buf.is_empty() { self.spill_buf(max_possible.min(max_add)); }
-            let start = self.heap_buf.len();
-            huffman::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add)).map_err(|e| match e { huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge })?;
-            Ok(Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 })
+        #[inline(always)] fn decode_huffman_inline(&mut self, raw: &[u8], max_add: usize, bound: usize) -> Result<Option<(Span, u8)>, StringCodecError> {
+            let start = self.inline_buf_len;
+            if self.heap_buf.is_empty() && start.saturating_add(bound) <= FIELD_BLOCK_INLINE_BUF {
+                let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
+                let (n, flags) = huffman::huffman_decode_into_slice_checked(raw, &mut self.inline_buf[start..start + cap]).map_err(StringCodecError::from_huff)?;
+                self.inline_buf_len = start + n;
+                return Ok(Some((Span { off: start as u32, len: n as u32 }, flags)));
+            }
+            Ok(None)
         }
         #[cold] #[inline(never)] fn decode_huffman_slow(&mut self, raw: &[u8], max_add: usize) -> Result<(Span, u8), StringCodecError> {
             let max_possible = raw.len().saturating_mul(8) / 5;
-            if self.heap_buf.is_empty() {
-                let start = self.inline_buf_len;
-                if start.saturating_add(max_possible.min(max_add)) <= FIELD_BLOCK_INLINE_BUF {
-                    let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
-                    let (n, flags) = huffman::huffman_decode_into_slice_checked(raw, &mut self.inline_buf[start..start + cap]).map_err(|e| match e { huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge })?;
-                    self.inline_buf_len = start + n;
-                    return Ok((Span { off: start as u32, len: n as u32 }, flags));
-                }
-            }
-            Ok((self.decode_huffman_heap(raw, max_add, max_possible)?, 0))
+            if let Some(res) = self.decode_huffman_inline(raw, max_add, max_possible.min(max_add))? { return Ok(res); }
+            if self.heap_buf.is_empty() { self.spill_buf(max_possible.min(max_add)); }
+            let start = self.heap_buf.len();
+            huffman::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add)).map_err(StringCodecError::from_huff)?;
+            Ok((Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 }, 0))
         }
         /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed, huffman_flags)`.
         #[inline(always)] pub fn decode_string_with_flags<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), StringCodecError> {
             let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
             let (is_huff, mask) = ((first & H_BIT_MASK) != 0, if PREFIX_BITS == 8 { 0xff } else { (1u8 << PREFIX_BITS) - 1 });
-            let low = first & mask;
-            let (len, int_len) = if low < mask { (low as usize, 1) } else {
-                let (len_u64, n) = prefixed_int::decode(buf, PREFIX_BITS).map_err(|e| match e { prefixed_int::PrefixedIntError::Incomplete => StringCodecError::Incomplete, prefixed_int::PrefixedIntError::Overflow => StringCodecError::IntegerOverflow })?;
+            let (len, int_len) = if (first & mask) < mask { ((first & mask) as usize, 1) } else {
+                let (len_u64, n) = prefixed_int::decode(buf, PREFIX_BITS).map_err(StringCodecError::from_int)?;
                 (usize::try_from(len_u64).map_err(|_| StringCodecError::TooLarge)?, n)
             };
             let end = int_len.checked_add(len).ok_or(StringCodecError::TooLarge)?;
             bail!(buf.len() < end, StringCodecError::Incomplete);
             let raw = &buf[int_len..end];
             if !is_huff { bail!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, 0)); }
-            if self.heap_buf.is_empty() {
-                let start = self.inline_buf_len;
-                let fast_bound = raw.len().saturating_mul(2).min(max_add);
-                if start + fast_bound <= FIELD_BLOCK_INLINE_BUF {
-                    let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
-                    let (n, flags) = huffman::huffman_decode_into_slice_checked(raw, &mut self.inline_buf[start..start + cap]).map_err(|e| match e { huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge })?;
-                    self.inline_buf_len = start + n;
-                    return Ok((Span { off: start as u32, len: n as u32 }, end, flags));
-                }
-            }
-            let (span, flags) = self.decode_huffman_slow(raw, max_add)?;
+            let (span, flags) = match self.decode_huffman_inline(raw, max_add, raw.len().saturating_mul(2).min(max_add))? { Some(r) => r, None => self.decode_huffman_slow(raw, max_add)? };
             Ok((span, end, flags))
         }
         /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed, clean_name, clean_val)`.
@@ -1903,10 +1573,9 @@ bh_items! {
         }
         /// Sets the 4 provenance bitmasks directly in one store (used by bulk-copy warm dynamic loops).
         #[inline(always)] pub fn or_provenance_masks(&mut self, valid_name: u64, valid_value: u64, non_forbidden: u64, valid_pchar: u64) {
-            self.static_name_mask |= valid_name;
-            self.static_val_mask |= valid_value;
-            self.non_forbidden_mask |= non_forbidden;
-            self.pchar_val_mask |= valid_pchar;
+            (self.static_name_mask, self.static_val_mask, self.non_forbidden_mask, self.pchar_val_mask) = (
+                self.static_name_mask | valid_name, self.static_val_mask | valid_value, self.non_forbidden_mask | non_forbidden, self.pchar_val_mask | valid_pchar,
+            );
         }
     }
     /// Entry metadata stored inside [`DynamicArena`]'s power-of-2 ring buffer.
