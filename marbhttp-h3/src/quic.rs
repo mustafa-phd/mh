@@ -33,7 +33,7 @@ doc_enum! {
 
 doc_enum! {
     /// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
     pub enum ZeroRttPolicy {
         "Reject non-idempotent / unsafe HTTP methods on `0-RTT`; allow safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`)." => #[default] RejectNonIdempotent;
         "Explicitly permit all HTTP methods on `0-RTT` (application handles replay protection)." => AllowAll;

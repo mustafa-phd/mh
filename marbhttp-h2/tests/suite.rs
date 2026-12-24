@@ -1558,4 +1558,13 @@ fn cycle20_wave4b_hpack_hash_fused_validation_and_single_frame_outbound() {
     assert!(matches!(svr.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 5, end_stream: true, .. }));
     assert_eq!(svr.header_scratch().get(4), Some((&b"x-new-hdr"[..], &b"rollback-check"[..])));
 }
+#[test] fn cycle20_remote_max_concurrent_streams_getter() {
+    let mut c = cli();
+    assert_eq!(c.remote_max_concurrent_streams(), None);
+    for limit in [64u32, 128, 0] {
+        let f = set_f(&[Setting { id: SettingId::MaxConcurrentStreams, value: limit }]);
+        assert_eq!(c.feed_frame(&f).unwrap().0, H2Event::Settings { ack: false });
+        assert_eq!(c.remote_max_concurrent_streams(), Some(limit));
+    }
+}
 }
