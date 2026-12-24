@@ -109,7 +109,6 @@ compact_items! {
         } else if len >= 4 { eq_known_lower4(a, row, 0) & eq_known_lower4(a, row, len - 4) }
         else { ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1]) }
     }
-
     /// Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive).
     #[inline]
     pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
@@ -122,7 +121,6 @@ compact_items! {
         let id = (entry & 0xFF) as usize;
         eq_known_lower_row(name, &KNOWN_TABLE.rows[id], len).then_some(KnownHeader::ALL[id])
     }
-
     impl HeaderIndex {
         /// Creates an empty [`HeaderIndex`] with no headers recorded.
         #[inline] pub const fn empty() -> Self { Self { slots: [INDEX_EMPTY; KnownHeader::COUNT], multi: 0 } }

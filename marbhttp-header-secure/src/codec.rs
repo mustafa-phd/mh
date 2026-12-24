@@ -127,7 +127,6 @@ compact_items! {
         Incomplete => "incomplete prefixed string", IntegerOverflow => "prefixed string integer overflow",
         TooLarge => "prefixed string exceeds maximum length", InvalidHuffman => "invalid Huffman string encoding",
     });
-
     #[cold] #[inline(never)]
     fn encode_string_prefixed_long_huff<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, out: &mut S) -> Result<bool, SinkOverflow> {
         let max_huff = input.len() - 1;
@@ -153,7 +152,6 @@ compact_items! {
         }
         Ok(false)
     }
-
     /// Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`].
     #[inline]
     pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
@@ -182,7 +180,6 @@ compact_items! {
         write_atomic(out, |o| { prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, o)?; o.try_extend_from_slice(input) })?;
         Ok(())
     }
-
     #[cfg(feature = "alloc")] #[inline(never)]
     fn encode_string_prefixed_vec_stack<const N: usize>(input: &[u8], prefix_h: u8, prefix_raw: u8, out: &mut Vec<u8>) {
         let mut tmp = [0u8; N];
@@ -197,7 +194,6 @@ compact_items! {
         out.push(prefix_raw | (input.len() as u8));
         out.extend_from_slice(input);
     }
-
     /// Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass.
     #[cfg(feature = "alloc")] #[inline]
     pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
@@ -211,7 +207,6 @@ compact_items! {
         }
         let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
     }
-
     #[cfg(feature = "alloc")] #[inline(always)]
     pub(crate) fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
         bail_if!(prefix_bits == 0 || prefix_bits > 8, StringCodecError::IntegerOverflow);
@@ -232,7 +227,6 @@ compact_items! {
         bail_if!(buf.len() < end, StringCodecError::Incomplete);
         Ok((&buf[int_len..end], end, is_huff))
     }
-
     /// Decodes an RFC 7541/9204 prefixed string from `buf` into `out`, enforcing `max_out_len` and returning bytes consumed.
     #[cfg(feature = "alloc")] #[inline]
     pub fn decode_string_prefixed(buf: &[u8], prefix_bits: u8, h_bit_mask: u8, out: &mut Vec<u8>, max_out_len: usize) -> Result<usize, StringCodecError> {
@@ -241,7 +235,6 @@ compact_items! {
         else { bail_if!(out.len().saturating_add(raw.len()) > max_out_len, StringCodecError::TooLarge); out.extend_from_slice(raw); }
         Ok(end)
     }
-
     /// Fast non-cryptographic 64-bit hash over a byte slice for HPACK/QPACK lookup tables.
     #[inline(always)]
     pub const fn fast_hash_slice(s: &[u8]) -> u64 {
@@ -256,7 +249,6 @@ compact_items! {
         let h = (w ^ (len as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         h ^ (h >> 32)
     }
-
     /// Fast non-cryptographic 64-bit hash over a `(name, value)` pair for HPACK/QPACK exact lookup tables.
     #[inline(always)]
     pub const fn fast_hash_pair(name: &[u8], value: &[u8]) -> u64 {
@@ -270,14 +262,12 @@ compact_items! {
         let m = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         m ^ (m >> 32)
     }
-
     #[cold] #[inline(never)]
     fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
         let len = src.len();
         if len <= 64 { dst[..32].copy_from_slice(&src[..32]); dst[len - 32..len].copy_from_slice(&src[len - 32..len]); }
         else { dst[..len].copy_from_slice(src); }
     }
-
     /// Copies `src` into `dst[..src.len()]` using inline fixed-width overlapping copies for `<= 32` bytes.
     #[inline(always)]
     pub(crate) fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
@@ -289,7 +279,6 @@ compact_items! {
         } else if len <= 32 { dst[..16].copy_from_slice(&src[..16]); dst[len - 16..len].copy_from_slice(&src[len - 16..len]); }
         else { copy_long_cold(dst, src); }
     }
-
     /// Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 32-byte chunks when both buffers have 32-byte tail padding.
     #[inline(always)]
     pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {

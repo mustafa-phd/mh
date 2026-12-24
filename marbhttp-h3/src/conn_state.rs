@@ -22,15 +22,8 @@ compact_items! {
     impl PriorityTable {
         #[inline] pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
         #[inline] pub(crate) fn get(&self, id: u64) -> H3Priority { self.entries.get(id).map_or(H3Priority::DEFAULT, |e| e.prio) }
-        #[inline] pub(crate) fn mark_inactive(&mut self, id: u64) {
-            let old_tail = self.inactive.tail_link(); let Some(e) = self.entries.get_mut(id) else { return }; if e.in_inactive { return; }
-            (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None }); let _ = self.inactive.link_tail(id, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link));
-        }
-        #[inline] pub(crate) fn mark_active(&mut self, id: u64) {
-            if let Some(link) = (!self.entries.is_empty()).then(|| self.entries.get_mut(id).and_then(|e| e.in_inactive.then(|| { e.in_inactive = false; core::mem::replace(&mut e.link, IntrusiveLink::EMPTY) }))).flatten() {
-                self.inactive.unlink_links(link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link));
-            }
-        }
+        #[inline] pub(crate) fn mark_inactive(&mut self, id: u64) { let old_tail = self.inactive.tail_link(); let Some(e) = self.entries.get_mut(id) else { return }; if e.in_inactive { return; } (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None }); let _ = self.inactive.link_tail(id, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link)); }
+        #[inline] pub(crate) fn mark_active(&mut self, id: u64) { if let Some(link) = (!self.entries.is_empty()).then(|| self.entries.get_mut(id).and_then(|e| e.in_inactive.then(|| { e.in_inactive = false; core::mem::replace(&mut e.link, IntrusiveLink::EMPTY) }))).flatten() { self.inactive.unlink_links(link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link)); } }
         #[inline] pub(crate) fn remove(&mut self, id: u64) { if !self.entries.is_empty() && let Some(e) = self.entries.remove(id) && e.in_inactive { self.inactive.unlink_links(e.link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link)); } }
         #[inline] pub(crate) fn record(&mut self, id: u64, prio: H3Priority, override_existing: bool, is_active: bool, cap: usize) {
             if let Some(e) = self.entries.get_mut(id) { if override_existing { e.prio = prio; } return; }
@@ -39,8 +32,7 @@ compact_items! {
         }
     }
 
-    #[derive(Clone, Debug, Default)]
-    pub(crate) struct StreamRegistry { fast_stream: Option<(u64, RequestStreamState)>, streams: IntMap<RequestStreamState>, request_methods: IntMap<RequestMethod>, blocked_meta: IntMap<BlockedMetaQueue>, blocked_unstarted: usize, priorities: PriorityTable }
+    #[derive(Clone, Debug, Default)] pub(crate) struct StreamRegistry { fast_stream: Option<(u64, RequestStreamState)>, streams: IntMap<RequestStreamState>, request_methods: IntMap<RequestMethod>, blocked_meta: IntMap<BlockedMetaQueue>, blocked_unstarted: usize, priorities: PriorityTable }
     impl StreamRegistry {
         #[inline] pub(crate) fn new() -> Self { Self::default() }
         #[inline(always)] pub(crate) fn active_count(&self) -> usize { self.streams.len() + usize::from(self.fast_stream.is_some()) }
@@ -59,44 +51,25 @@ compact_items! {
             if self.fast_stream.is_none() { self.fast_stream = Some((id, state)); } else { self.streams.insert(id, state); }
             if !self.priorities.is_empty() { self.priorities.mark_active(id); }
         }
-        #[inline] pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) {
-            if self.get(id).is_none() && !self.blocked_meta.is_empty() && let Some(bm) = self.blocked_meta.get_mut(id) && bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }
-            match self.fast_stream { Some((fid, ref mut st)) if fid == id => *st = state, None if self.streams.is_empty() || !self.streams.contains_key(id) => self.fast_stream = Some((id, state)), _ => { self.streams.insert(id, state); } }
-            self.priorities.mark_active(id);
-        }
+        #[inline] pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) { if self.get(id).is_none() && !self.blocked_meta.is_empty() && let Some(bm) = self.blocked_meta.get_mut(id) && bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); } match self.fast_stream { Some((fid, ref mut st)) if fid == id => *st = state, None if self.streams.is_empty() || !self.streams.contains_key(id) => self.fast_stream = Some((id, state)), _ => { self.streams.insert(id, state); } } self.priorities.mark_active(id); }
         #[inline] fn release_stream_meta(&mut self, id: u64, role: H3Role, qpack_blocked: bool) {
             if !self.request_methods.is_empty() { self.request_methods.remove(id); }
             if !self.priorities.is_empty() { if role == H3Role::Client { self.priorities.remove(id); } else if !qpack_blocked { self.priorities.mark_inactive(id); } }
         }
-        #[inline] pub(crate) fn take_fast_fin(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
-            let (fid, st) = self.fast_stream.filter(|&(fid, ref st)| fid == id && !st.trailers_received && !st.trailers_pending && !st.awaiting_final_response)?;
-            self.fast_stream = None; self.release_stream_meta(fid, role, qpack_blocked); Some(st)
-        }
-        #[inline] pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> {
-            let removed = if self.fast_stream.as_ref().is_some_and(|(fid, _)| *fid == id) { self.fast_stream.take().map(|(_, st)| st) } else if self.streams.is_empty() { None } else { self.streams.remove(id) };
-            self.release_stream_meta(id, role, qpack_blocked); removed
-        }
-        #[inline] pub(crate) fn push_blocked(&mut self, id: u64, meta: BlockedStreamMeta) {
-            if let Some(bm) = self.blocked_meta.get_mut(id) { bm.queue.push_back(meta); return; }
-            let counted_unstarted = self.get(id).is_none(); if counted_unstarted { self.blocked_unstarted += 1; }
-            let mut queue = VecDeque::new(); queue.push_back(meta); self.blocked_meta.insert(id, BlockedMetaQueue { queue, counted_unstarted }); self.priorities.mark_active(id);
-        }
+        #[inline] pub(crate) fn take_fast_fin(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> { let (fid, st) = self.fast_stream.filter(|&(fid, ref st)| fid == id && !st.trailers_received && !st.trailers_pending && !st.awaiting_final_response)?; self.fast_stream = None; self.release_stream_meta(fid, role, qpack_blocked); Some(st) }
+        #[inline] pub(crate) fn remove(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Option<RequestStreamState> { let removed = if self.fast_stream.as_ref().is_some_and(|(fid, _)| *fid == id) { self.fast_stream.take().map(|(_, st)| st) } else if self.streams.is_empty() { None } else { self.streams.remove(id) }; self.release_stream_meta(id, role, qpack_blocked); removed }
+        #[inline] pub(crate) fn push_blocked(&mut self, id: u64, meta: BlockedStreamMeta) { if let Some(bm) = self.blocked_meta.get_mut(id) { bm.queue.push_back(meta); return; } let counted_unstarted = self.get(id).is_none(); if counted_unstarted { self.blocked_unstarted += 1; } let mut queue = VecDeque::new(); queue.push_back(meta); self.blocked_meta.insert(id, BlockedMetaQueue { queue, counted_unstarted }); self.priorities.mark_active(id); }
         #[inline] pub(crate) fn remove_blocked(&mut self, id: u64, qpack_blocked: bool) {
             if let Some(bm) = self.blocked_meta.remove(id) {
                 if bm.counted_unstarted { self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }
                 if !self.priorities.is_empty() && self.get(id).is_none() && !qpack_blocked { self.priorities.mark_inactive(id); }
             }
         }
-        #[inline] pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> {
-            let (meta, empty) = { let bm = self.blocked_meta.get_mut(id)?; (bm.queue.pop_front(), bm.queue.is_empty()) }; if empty { self.remove_blocked(id, qpack_blocked); } meta
-        }
+        #[inline] pub(crate) fn pop_blocked(&mut self, id: u64, qpack_blocked: bool) -> Option<BlockedStreamMeta> { let (meta, empty) = { let bm = self.blocked_meta.get_mut(id)?; (bm.queue.pop_front(), bm.queue.is_empty()) }; if empty { self.remove_blocked(id, qpack_blocked); } meta }
         #[inline] pub(crate) fn finish_stream(&mut self, id: u64, role: H3Role, qpack_blocked: bool) -> Result<(), H3Error> {
             if let Some(bm) = self.blocked_meta.get_mut(id) && let Some(last) = bm.queue.back_mut() { last.fin = true; return Ok(()); }
             if let Some(entry) = self.remove(id, role, qpack_blocked) { bail_if!(entry.awaiting_final_response, H3Error::FrameUnexpected); entry.body.finish()?; } Ok(())
         }
-        #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>) -> bool {
-            let cancelled = qpack.cancel_stream(id); self.remove(id, role, false); self.priorities.remove(id); self.remove_blocked(id, false);
-            if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(id), decoder_out); return true; } false
-        }
+        #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>) -> bool { let cancelled = qpack.cancel_stream(id); self.remove(id, role, false); self.priorities.remove(id); self.remove_blocked(id, false); if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(id), decoder_out); return true; } false }
     }
 }

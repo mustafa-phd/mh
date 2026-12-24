@@ -90,6 +90,10 @@ items! {
             b"Wed, 21 Oct 2015 07:28:00 GMT", b"Thu, 29 Feb 2024 12:00:00 GMT", b"Sun Nov  6 08:49:37 1994", b"\"v1\"", b"W/\"v1\"",
             b"\"a\", W/\"b\", \"c\"", b"*", b"public, max-age=3600, immutable", b"private=\"Set-Cookie\", no-cache, no-store", b"max-age=0, s-maxage=60",
             b"a=1; b=\"2\"", b"sid=abc; Path=/; HttpOnly; Secure; Max-Age=60; SameSite=Strict", b"zstd, br;q=0.9, gzip;q=0", b"application/json; charset=utf-8",
+            b"https://api.example.com:8443", b"true", b"86400", b"GET, POST, OPTIONS", b"Authorization, X-Custom",
+            b"for=192.0.2.60;proto=http;by=203.0.113.43", b"203.0.113.195, 70.41.3.18", b"1.1 vegur, 2.0 edge",
+            b"Basic dXNlcjpwYXNz", b"Bearer tok.123-abc", b"Digest username=\"Mufasa\", realm=\"test\"",
+            b"u=1, i", b"u=5, i=?0", b"\"hello\\\"world\";a=1", b"a=(1 2), b=:AQID:",
         ];
         rng.pick(SAMPLES).to_vec()
     }
@@ -97,7 +101,7 @@ items! {
     fn gen_uri(rng: &mut Rng) -> Vec<u8> {
         const SCHEMES: &[&[u8]] = &[b"http://", b"https://"];
         const HOSTS: &[&[u8]] = &[b"example.com", b"api.example.com:8443", b"[::1]:8080", b"[2001:db8::1]:443", b"127.0.0.1:80", b"example.com:65536", b"evil.com\\@good.com", b"a@b@c.com"];
-        const PATHS: &[&[u8]] = &[b"/", b"/v1/items", b"/a/b/../c", b"/a%20b%2Fc", b"/bad%ZZ", b"/a b", b"/a\x00b"];
+        const PATHS: &[&[u8]] = &[b"/", b"/v1/items", b"/a/b/../c", b"/a/./b/../c", b"/a//b/..", b"/%2e%2e/x", b"/a%20b%2Fc", b"/bad%ZZ", b"/a b", b"/a\x00b"];
         const QUERIES: &[&[u8]] = &[b"", b"?a=1&b=2", b"?empty=&flag", b"?k=%2F"];
         match rng.below(4) {
             0 => [*rng.pick(PATHS), *rng.pick(QUERIES)].concat(),
@@ -145,6 +149,11 @@ items! {
     fn gen_structured(rng: &mut Rng, kind: u8) -> Vec<u8> {
         match kind {
             0 => gen_http1_req(rng), 1 => gen_http1_resp(rng), 2 => gen_chunked(rng), 3 => gen_range(rng), 4 => gen_h2(rng), 5 => gen_cond(rng), 6 => gen_h3(rng), 8 => gen_uri(rng),
+            7 if rng.below(2) == 0 => rng.pick(&[
+                &b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n"[..],
+                b"--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n01234\r\n--bnd--\r\n",
+                b"form-data; name=\"f\"; filename=\"a.txt\"",
+            ]).to_vec(),
             _ => { let len = rng.below(48); (0..len).map(|_| rng.next() as u8).collect() }
         }
     }
@@ -154,7 +163,7 @@ items! {
         const CT: &[&[u8]] = &[b"\r\n", b"\r", b"\n", b";ext=1", b"0\r\n\r\n", b" ", b"\t", b"X-Tr: v\r\n"];
         const RT: &[&[u8]] = &[b"bytes=", b",", b"-", b"0", b"99999", b" ", b"\t", b"18446744073709551615"];
         const BT: &[&[u8]] = &[b"\x00", b"\x20", b"\x3f\xe1\x1f", b"\x40\x40", b"\x80", b"\x82", b"\xc0\x00", b"\xff\xff"];
-        const KDT: &[&[u8]] = &[b" GMT", b"W/", b"\"", b", ", b"max-age=60", b"no-cache", b"*", b" "];
+        const KDT: &[&[u8]] = &[b" GMT", b"W/", b"\"", b", ", b"max-age=60", b"for=", b"Basic ", b"Bearer ", b"u=1, i", b"https://"];
         const UT: &[&[u8]] = &[b"/", b"\\", b"@", b":", b"?", b"%", b"[::1]", b".."];
         const CODES: &[&[u8]] = &[b"100", b"200", b"204", b"304", b"400", b"404", b"503"];
         const METHODS: &[&[u8]] = &[b"GET", b"POST", b"FOO", b"DELETE", b"HEAD", b"XYZ"];
@@ -220,7 +229,7 @@ items! {
         let resp: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n".split(|&b| b == b'|').collect();
         let chk: Vec<&[u8]> = b"0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n".split(|&b| b == b'|').collect();
         let rng_s: Vec<&[u8]> = b"bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"".split(|&b| b == b'|').collect();
-        let cond_s: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|a=1; b=2|sid=x; Secure; SameSite=None|gzip, br;q=0.8, deflate;q=0|text/plain; charset=utf-8".split(|&b| b == b'|').collect();
+        let cond_s: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|a=1; b=2|sid=x; Secure; SameSite=None|gzip, br;q=0.8, deflate;q=0|text/plain; charset=utf-8|https://example.com:8443|GET, POST, DELETE|for=192.0.2.60;proto=https|203.0.113.195, 70.41.3.18|1.1 vegur|Basic dXNlcjpwYXNz|Bearer tok.123|Digest realm=\"r\", qop=\"auth\"|u=1, i|\"abc\";k=1".split(|&b| b == b'|').collect();
         let h2_s: &[&[u8]] = &[
             b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80",
             b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00", b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00",
@@ -232,8 +241,12 @@ items! {
             b"\x00\x00\xd1\xd7\xc1\x5f\x07example", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81",
             b"\x40\x40\x01\x02\x03\x04\x05\x06\x07\x08\x00\x01", b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40",
         ];
-        let body_s: &[&[u8]] = &[b"", b"hello", b"0123456789abcdef0123456789abcdef", b"\x00\r\n\xffbinary\r\nbody"];
-        let uri_s: Vec<&[u8]> = b"/v1/items?a=1&b=2&empty=&flag|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*".split(|&b| b == b'|').collect();
+        let body_s: &[&[u8]] = &[
+            b"", b"hello", b"0123456789abcdef0123456789abcdef", b"\x00\r\n\xffbinary\r\nbody",
+            b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n",
+            b"form-data; name=\"f\"; filename=\"a.txt\"",
+        ];
+        let uri_s: Vec<&[u8]> = b"/v1/items?a=1&b=2&empty=&flag|/a/b/../c/./d|/%2e%2e/etc/passwd|https://api.example.com:8443/path?k=v|http://[::1]:8080/x|http://evil.com\\@good.com/|example.com:443|[2001:db8::1]:443|127.0.0.1:80|*".split(|&b| b == b'|').collect();
         let (mut rng, mut r) = (Rng(0x9E37_79B9_7F4A_7C15), DiffFuzzReport::default());
         run_http::<RequestOracle>(&mut rng, req_n, stride, req, &mut r); run_http::<ResponseOracle>(&mut rng, resp_n, stride, &resp, &mut r);
         for (n, meta, seeds, f) in [

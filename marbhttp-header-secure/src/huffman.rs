@@ -163,10 +163,8 @@ compact_items! {
         HuffmanTables { fast, first_code, end_code, base_off, slow_syms }
     }
     static TABLES: HuffmanTables = build_tables();
-
     /// Returns the exact byte length of `input` when RFC 7541/9204 Huffman-encoded.
     #[inline] pub fn huffman_encoded_len(input: &[u8]) -> usize { (input.iter().map(|&b| HUFFMAN_LENS[b as usize] as usize).sum::<usize>() + 7) >> 3 }
-
     /// Encodes `input` into a padded destination `dst` (`dst.len() >= max_out + 4`) with branch-free 32-bit flushing.
     #[inline(always)]
     pub(crate) fn huffman_encode_into_slice_padded(input: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
@@ -184,7 +182,6 @@ compact_items! {
         );
         (rem_dst.len() >= 4).then_some(max_out + 4 - rem_dst.len())
     }
-
     /// Encodes `input` into `dst` if the result fits in `dst.len()`, returning bytes written or `None`.
     #[inline(always)]
     pub fn huffman_encode_into_slice(input: &[u8], mut dst: &mut [u8]) -> Option<usize> {
@@ -206,7 +203,6 @@ compact_items! {
         );
         Some(init_len - dst.len())
     }
-
     /// Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`].
     #[inline]
     pub fn huffman_encode_into<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
@@ -223,7 +219,6 @@ compact_items! {
         if pos > 0 { out.try_extend_from_slice(&tmp[..pos])?; }
         Ok(())
     }
-
     /// Encodes `input` using the RFC 7541/9204 static Huffman code, appending to `out`.
     #[cfg(feature = "alloc")] #[inline] pub fn huffman_encode(input: &[u8], out: &mut Vec<u8>) { let _ = huffman_encode_into(input, out); }
     #[inline(always)] fn encode_shorter_stack<const N: usize, S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
@@ -233,7 +228,6 @@ compact_items! {
         Some(hlen)
     }
     #[cold] #[inline(never)] fn encode_shorter_mid<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> { encode_shorter_stack::<516, S>(input, out) }
-
     /// Single-pass Huffman encoder that writes into `out` only if the encoded length is `< input.len()`.
     #[inline]
     pub fn huffman_encode_shorter<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -> Option<usize> {
@@ -253,7 +247,6 @@ compact_items! {
         out.reserve(hlen);
         write_atomic(out, |o| huffman_encode_into(input, o)).ok()
     }
-
     #[cold] #[inline(never)]
     fn decode_slow(bits: u64, avail: u32) -> Result<(u8, u32, u32), HuffmanError> {
         let top32 = (bits >> 32) as u32;
@@ -272,7 +265,6 @@ compact_items! {
         }
         Err(HuffmanError::InvalidCode)
     }
-
     struct BitReader<'a> { bits: u64, avail: u32, rem: &'a [u8] }
     impl<'a> BitReader<'a> {
         #[inline(always)]
@@ -304,7 +296,6 @@ compact_items! {
             self.refill_tail();
         }
     }
-
     #[inline(always)]
     fn finalize_flags(dst: &[u8], pos: usize, cc_acc: u32, all_vchar: bool) -> u8 {
         if pos == 0 { return HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR; }
@@ -312,7 +303,6 @@ compact_items! {
         let clean_val = all_vchar && (!has_ows || (!matches!(dst[0], b' ' | b'\t') && !matches!(dst[pos - 1], b' ' | b'\t')));
         CC_TO_FLAGS[(((cc_acc >> CC_SHIFT) & 0xF) as usize) | (usize::from(clean_val) << 4)]
     }
-
     #[inline(always)]
     fn decode_core<const CHUNKED: bool>(input: &[u8], dst: &mut [u8], mut rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
         let (fast, mut br, max_chunk, mut cc_acc, mut all_vchar) = (&TABLES.fast, BitReader::new(input), dst.len(), 0u32, true);
@@ -383,10 +373,8 @@ compact_items! {
         if CHUNKED && pos > 0 { on_flush(&dst[..pos]); }
         Ok((pos, finalize_flags(dst, pos, cc_acc, all_vchar)))
     }
-
     #[cold] #[inline(never)]
     pub(crate) fn huffman_decode_slice_fallback(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), HuffmanError> { let cap = dst.len(); decode_core::<false>(input, dst, cap, |_| {}) }
-
     /// Fast-path Huffman decoder returning `(bytes_written << 8) | flags` in a single register, or `u64::MAX` on fallback.
     #[inline(never)]
     pub(crate) fn huffman_decode_fast_u64(input: &[u8], dst: &mut [u8]) -> u64 {
@@ -456,7 +444,6 @@ compact_items! {
         if avail > 7 || (avail > 0 && (bits | (u64::MAX >> avail)) != u64::MAX) { return u64::MAX; }
         ((out_pos as u64) << 8) | (finalize_flags(dst, out_pos, cc, true) as u64)
     }
-
     /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning `(bytes_written, flags)`.
     #[inline]
     pub fn huffman_decode_into_slice_checked(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), HuffmanError> {

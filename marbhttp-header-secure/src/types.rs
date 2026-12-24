@@ -69,7 +69,6 @@ impl HeadMeta {
         #[inline(always)] pub const fn is_connect(self) -> bool { self.known_method == Self::METHOD_CONNECT }
     }
 }
-
 doc_struct! {
     /// Byte span (`off`, `len`) into the caller's buffer (8 bytes, `#[repr(C)]`).
     #[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,11 +151,9 @@ doc_enum! {
         CloseDelimited => "Response body is delimited by connection close (EOF).";
     }
 }
-
 /// 1-byte bitfield of `Connection` header tokens observed during validation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionSignals(pub(crate) u8);
-
 compact_items! {
     impl Span {
         /// Returns the byte slice covered by this span in `buf`.
@@ -248,7 +245,6 @@ compact_items! {
     impl core::fmt::Display for ParseError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { Self::Invalid => "invalid HTTP syntax" }) } }
     impl core::error::Error for ParseError {}
 }
-
 define_secure_config! {
     max_head: usize = 65_536, with_max_head => "Maximum consumed header length in bytes (default 65,536).";
     max_headers: usize = 48, with_max_headers => "Maximum header count (default 48).";
@@ -268,7 +264,6 @@ define_secure_config! {
     allow_extended_connect: bool = false, with_allow_extended_connect => "Accept RFC 8441 / RFC 9220 Extended CONNECT (`:protocol`) in binary HTTP requests (default false).";
     require_authority_or_host: bool = false, with_require_authority_or_host => "Reject http/https binary-HTTP requests missing both `:authority` and `host` headers (default false).";
 }
-
 define_secure_error! {
     TooLarge => "HTTP header section exceeds configured limit.", "HTTP header section exceeds configured limit";
     DuplicateContentLength => "Duplicate Content-Length header.", "duplicate Content-Length header";

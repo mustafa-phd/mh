@@ -108,9 +108,14 @@ items! {
             (b"-5\r\nhello\r\n0\r\n\r\n", false), (b"0x5\r\nhello\r\n0\r\n\r\n", false), (b" 5\r\nhello\r\n0\r\n\r\n", false),
             (b"5;ext=\"a\rb\"\r\nhello\r\n0\r\n\r\n", false), (b"5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED", true), (b"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: evil\r\n\r\n", true),
         ];
-        let body_c: &[&[u8]] = &[b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef"];
+        let body_c: &[&[u8]] = &[
+            b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef",
+            b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n",
+            b"--bnd\r\nBad Header: 1\r\n\r\nbody\r\n--bnd--\r\n",
+            b"form-data; name=\"f\"; filename=\"x.bin\"",
+        ];
         let rng_c: Vec<&[u8]> = b"bytes=0-0|bytes=-0|bytes=10-5|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20|bytes 0-499/1234|bytes */1234|\"etag\"".split(|&b| b == b'|').collect();
-        let cond_c: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, immutable, must-revalidate|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8".split(|&b| b == b'|').collect();
+        let cond_c: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, immutable, must-revalidate|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=http;by=203.0.113.43|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1".split(|&b| b == b'|').collect();
         let uri_c: &[(&[u8], bool)] = &[
             (b"/", true), (b"*", true), (b"/a/b?k=v&x=&=y", true), (b"/a/b/../c?k=%2F", true), (b"http://[::1]:8080/x", true),
             (b"http://evil.com\\@good.com/", false), (b"http://a@b@c.com/", false), (b"example.com:443", true), (b"example.com:080", true),
@@ -135,7 +140,7 @@ items! {
         let mut h3_c: Vec<&[u8]> = vec![
             b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x01\x05\x00\x00\xd1\xd7\xc1\x00\x05hello", b"\x04\x00\x07\x01\x04",
             b"\x40\x00", b"\x80\x00\x00\x3f", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0",
-            b"\x00hello-dgram", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81",
+            b"\x00hello-dgram", b"\x00\x05hello\x21\x03ext", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81",
             b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40",
         ];
         h3_c.extend_from_slice(h3_res); h3_c.extend_from_slice(h3_smug);
