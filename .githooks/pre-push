@@ -9,6 +9,11 @@ run_step() {
     fi
 }
 
+check_lockfile() {
+    cargo metadata --locked --format-version 1 >/dev/null
+}
+
+run_step check_lockfile
 run_step cargo test --workspace --exclude bench --lib --tests
 run_step cargo test --release --workspace
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -27,6 +32,7 @@ case "$(uname -m)" in
 esac
 run_step sh -n .githooks/pre-commit .githooks/pre-push
 run_step bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+run_step bash -n bench/verify/run_security_verify.sh
 run_step bash bench/competitors_ext/test_llhttp_sha256.sh
 run_step bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 run_step bash bench/competitors_ext/test_h2_h3_competitors.sh

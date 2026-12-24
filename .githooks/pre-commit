@@ -33,9 +33,14 @@ check_inline_tests() {
     fi
 }
 
+check_lockfile() {
+    cargo metadata --locked --format-version 1 >/dev/null
+}
+
 run_step check_src_file_count
 run_step check_forbidden_attrs
 run_step check_inline_tests
+run_step check_lockfile
 run_step cargo fmt --all -- --check
 run_step rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 run_step cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure

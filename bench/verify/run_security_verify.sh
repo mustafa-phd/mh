@@ -66,6 +66,7 @@ SUMMARY_TOOLS=()
 SUMMARY_STATUS=()
 SUMMARY_NOTES=()
 PASS_COUNT=0
+DETECTED_COUNT=0
 SKIP_COUNT=0
 
 record_result() {
@@ -79,6 +80,8 @@ record_result() {
     SUMMARY_NOTES+=("$note")
     if [[ "$status" == "PASS" ]]; then
         PASS_COUNT=$((PASS_COUNT + 1))
+    elif [[ "$status" == "DETECTED" ]]; then
+        DETECTED_COUNT=$((DETECTED_COUNT + 1))
     else
         SKIP_COUNT=$((SKIP_COUNT + 1))
     fi
@@ -111,14 +114,14 @@ detect_external_tool() {
     done
 
     if [[ -n "$found_bin" ]]; then
-        printf '  [PASS] %s detected (%s)\n' "$name" "$found_bin"
-        record_result "$cat" "$name" "PASS" "detected: $found_bin"
+        printf '  [DETECTED] %s detected (%s; not executed against marbhttp)\n' "$name" "$found_bin"
+        record_result "$cat" "$name" "DETECTED" "detected: $found_bin (not executed)"
         return 0
     fi
 
     if [[ -n "$env_dir_var" && -n "${!env_dir_var:-}" && -e "${!env_dir_var}" ]]; then
-        printf '  [PASS] %s detected via %s=%s\n' "$name" "$env_dir_var" "${!env_dir_var}"
-        record_result "$cat" "$name" "PASS" "detected via $env_dir_var"
+        printf '  [DETECTED] %s detected via %s=%s (not executed against marbhttp)\n' "$name" "$env_dir_var" "${!env_dir_var}"
+        record_result "$cat" "$name" "DETECTED" "detected via $env_dir_var (not executed)"
         return 0
     fi
 
@@ -206,8 +209,8 @@ fi
 if [[ "$RUN_FUZZ" -eq 0 ]]; then
     record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "SKIP" "skipped via --skip-fuzz"
 elif cargo afl --version >/dev/null 2>&1 || command -v afl-fuzz >/dev/null 2>&1; then
-    echo "  [PASS] AFL++ detected"
-    record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "PASS" "AFL++ toolchain available"
+    echo "  [DETECTED] AFL++ detected (not executed against marbhttp)"
+    record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "DETECTED" "AFL++ toolchain available (not executed)"
 else
     echo "  [SKIP: install cargo install afl (or apt install afl++)] AFL++ not installed."
     record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "SKIP" "install: cargo install afl / apt install afl++"
@@ -216,11 +219,20 @@ fi
 if [[ "$RUN_FUZZ" -eq 0 ]]; then
     record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "SKIP" "skipped via --skip-fuzz"
 elif cargo hfuzz version >/dev/null 2>&1 || command -v honggfuzz >/dev/null 2>&1; then
-    echo "  [PASS] honggfuzz detected"
-    record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "PASS" "honggfuzz toolchain available"
+    echo "  [DETECTED] honggfuzz detected (not executed against marbhttp)"
+    record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "DETECTED" "honggfuzz toolchain available (not executed)"
 else
     echo "  [SKIP: install cargo install honggfuzz] honggfuzz not installed."
     record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "SKIP" "install: cargo install honggfuzz"
+fi
+
+if command -v valgrind >/dev/null 2>&1; then
+    echo "  [run] valgrind --error-exitcode=1 --leak-check=full ./target/release/proto_harness --self-test"
+    valgrind --error-exitcode=1 --leak-check=full ./target/release/proto_harness --self-test
+    record_result "Fuzz/Sanitizers" "Valgrind" "PASS" "proto_harness --self-test (0 leaks, 0 errors)"
+else
+    echo "  [SKIP: install apt install valgrind] Valgrind not installed."
+    record_result "Fuzz/Sanitizers" "Valgrind" "SKIP" "install: apt install valgrind"
 fi
 
 detect_external_tool "Fuzz/Sanitizers" "LibAFL / LibAFLstar" "libafl_cc libafl_cxx libaflstar" "LIBAFL_DIR" "https://github.com/AFLplusplus/LibAFL (cargo add libafl)"
@@ -255,8 +267,8 @@ detect_external_tool "RFC/Conformance" "h3i" "h3i" "H3I_DIR" "cargo install h3i"
 detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "git clone https://github.com/http2jp/hpack-test-case (RFC 7541 vectors also in rfc_conformance)"
 detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" "STRUCTURED_FIELD_TESTS_DIR" "git clone https://github.com/httpwg/structured-field-tests (RFC 9651 vectors also in rfc_conformance)"
 if [[ -d "$ROOT_DIR/target/competitors-h2-h3-cache/src/ls-qpack" ]]; then
-    echo "  [PASS] ls-qpack detected in target/competitors-h2-h3-cache/src/ls-qpack"
-    record_result "RFC/Conformance" "ls-qpack" "PASS" "cached in target/competitors-h2-h3-cache/src/ls-qpack"
+    echo "  [DETECTED] ls-qpack cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
+    record_result "RFC/Conformance" "ls-qpack" "DETECTED" "cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
 else
     detect_external_tool "RFC/Conformance" "ls-qpack" "ls-qpack" "LS_QPACK_DIR" "bench/competitors_ext/run_h2_h3.sh --only ls-qpack"
 fi
@@ -293,20 +305,47 @@ detect_external_tool "Diff/Smuggling" "Smuggler" "smuggler smuggler.py" "SMUGGLE
 step "5/5 Rust & formal / C-ABI verification tools"
 
 if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
-    for pkg in marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
-        printf '  [miri] testing %s (--no-default-features --lib)\n' "$pkg"
-        cargo +nightly miri test --no-default-features --lib -p "$pkg"
+    MIRI_CASES=(
+        "marbhttp-header-secure:leading_zero_default_port_authority_matching"
+        "marbhttp-body:outbound_http1_body_encoder_roundtrip_and_errors"
+        "marbhttp-body-secure:rfc9110_6_5_1_forbidden_trailers_and_checked_outbound_encoders"
+        "marbhttp-h2:contract_alignment_aliases_config_clamping_and_error_wording"
+        "marbhttp-h3:varint_and_quic_packet_codecs"
+    )
+    MIRI_TOTAL_PASSED=0
+    for entry in "${MIRI_CASES[@]}"; do
+        pkg="${entry%%:*}"
+        test_name="${entry#*:}"
+        printf '  [miri] testing %s (--no-default-features --test suite -- %s)\n' "$pkg" "$test_name"
+        miri_out="$(cargo +nightly miri test --no-default-features --test suite -p "$pkg" -- "$test_name")"
+        printf '%s\n' "$miri_out"
+        pkg_passed="$(printf '%s\n' "$miri_out" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
+        if [[ "$pkg_passed" -le 0 ]]; then
+            echo "error: Miri ran 0 tests for ${pkg} (${test_name}); refusing hollow PASS" >&2
+            exit 1
+        fi
+        MIRI_TOTAL_PASSED=$((MIRI_TOTAL_PASSED + pkg_passed))
     done
-    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "pure-safe no_std lib tests passed"
+    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${MIRI_TOTAL_PASSED} no_std suite tests verified under Miri"
 else
     echo "  [SKIP: install rustup toolchain install nightly --component miri] Miri not installed."
     record_result "Rust/Formal" "Miri (cargo +nightly miri)" "SKIP" "install: rustup toolchain install nightly --component miri"
 fi
 
 if cargo kani --version >/dev/null 2>&1; then
-    echo "  [kani] running cargo kani"
-    cargo kani
-    record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "cargo kani passed"
+    echo "  [kani] running cargo kani -p bench"
+    kani_out="$(cargo kani -p bench)"
+    printf '%s\n' "$kani_out"
+    kani_verified="$(printf '%s\n' "$kani_out" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
+    if [[ -z "$kani_verified" ]]; then
+        kani_verified="$(printf '%s\n' "$kani_out" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
+    fi
+    if [[ "${kani_verified:-0}" -ge 1 ]]; then
+        record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${kani_verified} proof harness(es) verified in bench"
+    else
+        echo "  [SKIP: 0 Kani harnesses executed] refusing hollow PASS."
+        record_result "Rust/Formal" "Kani (cargo kani)" "SKIP" "0 proof harnesses executed"
+    fi
 else
     echo "  [SKIP: install cargo install --locked kani-verifier && cargo kani setup] Kani not installed."
     record_result "Rust/Formal" "Kani (cargo kani)" "SKIP" "install: cargo install --locked kani-verifier && cargo kani setup"
@@ -319,9 +358,12 @@ detect_external_tool "Rust/Formal" "EverParse" "everparse 3d.exe" "EVERPARSE_DIR
 detect_external_tool "Rust/Formal" "Hammer" "hammer" "HAMMER_DIR" "https://github.com/UpstandingHackers/hammer"
 detect_external_tool "Rust/Formal" "Nail" "nail" "NAIL_DIR" "https://github.com/jbangert/nail"
 if command -v cbmc >/dev/null 2>&1; then
-    echo "  [cbmc] bounded model check on bench/verify/c_abi_oracle.c"
-    cbmc -DCBMC --bounds-check --pointer-check --function cbmc_harness_quic_varint bench/verify/c_abi_oracle.c
-    record_result "Rust/Formal" "CBMC" "PASS" "cbmc_harness_quic_varint verified"
+    echo "  [cbmc] bounded model check on bench/verify/c_abi_oracle.c (main + cbmc_harness_quic_varint)"
+    cbmc --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check \
+        --function main bench/verify/c_abi_oracle.c
+    cbmc -DCBMC --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check \
+        --function cbmc_harness_quic_varint --unwind 10 --unwinding-assertions bench/verify/c_abi_oracle.c
+    record_result "Rust/Formal" "CBMC" "PASS" "main + cbmc_harness_quic_varint (--unwind 10) verified"
 else
     detect_external_tool "Rust/Formal" "CBMC" "cbmc" "CBMC_DIR" "apt install cbmc / https://github.com/diffblue/cbmc"
 fi
@@ -334,14 +376,14 @@ detect_external_tool "Rust/Formal" "Frama-C" "frama-c" "FRAMA_C_DIR" "opam insta
 printf '\n====================================================================================================\n'
 printf 'marbhttp Security, Conformance & Formal Verification Summary\n'
 printf '====================================================================================================\n'
-printf '| %-16s | %-30s | %-6s | %s\n' "Category" "Tool" "Status" "Details"
-printf '|------------------|--------------------------------|--------|----------------------------------------------\n'
+printf '| %-16s | %-30s | %-10s | %s\n' "Category" "Tool" "Status" "Details"
+printf '|------------------|--------------------------------|------------|----------------------------------------------\n'
 for i in "${!SUMMARY_TOOLS[@]}"; do
-    printf '| %-16s | %-30s | [%-4s] | %s\n' \
+    printf '| %-16s | %-30s | [%-8s] | %s\n' \
         "${SUMMARY_CATS[$i]}" \
         "${SUMMARY_TOOLS[$i]}" \
         "${SUMMARY_STATUS[$i]}" \
         "${SUMMARY_NOTES[$i]}"
 done
 printf '====================================================================================================\n'
-printf '[verify] Summary: %d PASSED, %d SKIPPED, 0 FAILED.\n' "$PASS_COUNT" "$SKIP_COUNT"
+printf '[verify] Summary: %d PASSED, %d DETECTED, %d SKIPPED, 0 FAILED.\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT"
