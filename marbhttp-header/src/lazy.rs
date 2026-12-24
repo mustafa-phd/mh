@@ -101,11 +101,14 @@ def_items! {
         if hs >= he || he > buf.len() { return HeaderIndex::empty(); }
         let (mut pos, mut slot, mut idx) = (hs, 0usize, HeaderIndex::empty());
         while pos < he {
-            let le = crate::simd::find_eol_swar_slice(buf, pos, he);
-            if let Some(c) = crate::simd::find_colon_swar_slice(buf, pos, le) {
-                if let Some(kh) = classify_known_header(&buf[pos..pos + c]) { idx.record_slot(kh, slot); }
+            let (at, is_colon) = crate::simd::find_colon_or_eol_swar_slice(buf, pos, he);
+            let le = if is_colon {
+                if let Some(kh) = classify_known_header(&buf[pos..at]) { idx.record_slot(kh, slot); }
                 slot += 1;
-            }
+                crate::simd::find_eol_swar_slice(buf, at + 1, he)
+            } else {
+                at
+            };
             pos = advance_eol(buf, le, he);
         }
         idx

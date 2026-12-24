@@ -267,8 +267,10 @@ def_items! {
     def_strict_msg!(
         "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse_out::<simd::CompatOut>,
         ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), false,
-        // SAFETY: `h.method` and `h.path` passed ASCII token/printable validation in `$disp`.
-        |r, b, _c, h| { (r.method, r.path, r.version) = (Some(unsafe { simd::ascii_str_unchecked(h.method.as_slice(b)) }), Some(unsafe { simd::ascii_str_unchecked(h.path.as_slice(b)) }), Some(h.version)); },
+        |r, b, _c, h| {
+            // SAFETY: `h.method` and `h.path` passed ASCII token/printable validation in `$disp`.
+            (r.method, r.path, r.version) = (Some(unsafe { simd::ascii_str_unchecked(h.method.as_slice(b)) }), Some(unsafe { simd::ascii_str_unchecked(h.path.as_slice(b)) }), Some(h.version));
+        },
         |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
     );
     def_strict_msg!(
@@ -339,8 +341,7 @@ def_items! {
             match *s.get(pos).ok_or(E::Incomplete)? { b';' if pos < lim => continue, b'\r' | b'\n' if !had => return Ok(pos), _ => return Err(E::MalformedExt) }
         }
     }
-    /// Parses a chunked transfer-coding size line (`hex[;ext]\r\n`), returning `(consumed, size)`.
-    pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
+    #[inline(always)] fn parse_chunk_size_inner(buf: &[u8], max_ext: Option<usize>) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
         let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
         let lim = len.min(16);
         while pos < lim {
@@ -352,9 +353,20 @@ def_items! {
         if pos >= len { return Ok(Status::Partial); }
         ensure!(pos != 0 && !(pos == 16 && HEX_LUT[buf[pos] as usize] != 0xFF), InvalidChunkSize);
         if pos + 1 < len && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Ok(Status::Complete((pos + 2, size))); }
-        if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, None) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
+        if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, max_ext) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
         match buf.get(pos + 1) { None => Ok(Status::Partial), Some(b'\n') => Ok(Status::Complete((pos + 2, size))), Some(_) => Err(InvalidChunkSize) }
     }
+    /// Parses a chunked transfer-coding size line (`hex[;ext]\r\n`), returning `(consumed, size)`.
+    ///
+    /// Chunk extension length is unbounded (limited only by `buf.len()`) for `httparse` / RFC 9112
+    /// compatibility. For untrusted input, prefer [`parse_chunk_size_with_max_ext`] to bound
+    /// extension scanning and prevent unbounded line buffering.
+    pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> { parse_chunk_size_inner(buf, None) }
+    /// Parses a chunked transfer-coding size line (`hex[;ext]\r\n`), capping chunk extensions to `max_ext` bytes.
+    ///
+    /// Returns `Err(InvalidChunkSize)` as soon as leading BWS before `;` or the chunk-extension
+    /// payload after `;` exceeds `max_ext` bytes (even if the line is not yet terminated by `\r\n`).
+    pub fn parse_chunk_size_with_max_ext(buf: &[u8], max_ext: usize) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> { parse_chunk_size_inner(buf, Some(max_ext)) }
 }
 
 /// Zero-allocation `no_std` RFC 9110 §14 HTTP `Range`, `Content-Range`, and `If-Range` parsers and formatters.
