@@ -506,3 +506,173 @@ fn cond_http_date_etag_and_cache_control() {
         assert_eq!(parse_cache_control(bad), Err(CondError::InvalidCacheControl), "bad cc {:?}", core::str::from_utf8(bad));
     }
 }
+
+#[test]
+fn short_request_avx2_tiny_and_stale_slot_parity() {
+    let cfg = SecureConfig::default();
+    let cases: &[&[u8]] = &[
+        // 16..32B (parse_request_short_tiny)
+        b"GET / HTTP/1.0\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n",
+        // 32..=48B (1 AVX2 load)
+        b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: ex.com\r\nCookie: k=v\r\n\r\n",
+        // 49..=64B (2 AVX2 loads / SSE2 cap)
+        b"GET /api/v1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: ex.com\r\nAuthorization: Bearer abc\r\n\r\n",
+        b"GET /a HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n",
+        // 65..=80B (2 AVX2 loads, > SSE2 64B cap)
+        b"GET /api/v1/items HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nCookie: a=1\r\n\r\n",
+        b"GET /p HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\nAuthorization: tok\r\n\r\n",
+        b"GET /p HTTP/1.1\r\nHost: example.com\r\nX-Custom-Header: 1234567890123456789\r\n\r\n",
+    ];
+    for &buf in cases {
+        assert!((16..=80).contains(&buf.len()), "expected 16..=80B, got {}", buf.len());
+        let mut r_norm = SRequest::default();
+        let n = span::parse_request(buf, &mut r_norm).unwrap();
+        assert_eq!(n, buf.len());
+
+        // Stale-slot reuse: pre-populate with 5 headers, then parse shorter request (both Ok and fallback paths).
+        let seed = b"GET / HTTP/1.1\r\nHost: s\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\n\r\n";
+        let mut r_reuse = SRequest::default();
+        span::parse_request(seed, &mut r_reuse).unwrap();
+        assert_eq!(r_reuse.count, 5);
+        assert_eq!(span::parse_request(buf, &mut r_reuse).unwrap(), n);
+        assert_eq!(r_reuse.headers_slice(), r_norm.headers_slice());
+        for h in &r_reuse.headers[r_reuse.count..5] {
+            assert_eq!((h.name.off, h.name.len, h.value.off, h.value.len), (0, 0, 0, 0));
+        }
+
+        // Secure parity + stale-slot reuse.
+        let mut r_sec = SRequest::default();
+        span::parse_request(seed, &mut r_sec).unwrap();
+        let got = span::parse_request_secure(buf, &mut r_sec, &cfg);
+        let exp = sv_req(buf, r_norm.headers_slice(), &cfg, Some(r_norm.path), r_norm.version, Some(r_norm.method));
+        match (got, exp) {
+            (Ok(SecureStatus::Complete(o)), Ok(em)) => {
+                assert_eq!((o.consumed, o.header_count, o.host), (n, r_norm.count, em.host));
+                assert_eq!(r_sec.headers_slice(), r_norm.headers_slice());
+                for h in &r_sec.headers[r_sec.count..5] {
+                    assert_eq!((h.name.off, h.name.len, h.value.off, h.value.len), (0, 0, 0, 0));
+                }
+            }
+            (Err(ge), Err(ee)) => assert_eq!(ge, ee),
+            (g, e) => panic!("secure mismatch for {:?}: got={g:?} exp={e:?}", core::str::from_utf8(buf)),
+        }
+
+        // Lazy head + header lookup parity.
+        let (lh, ln) = lazy::parse_head(buf).unwrap();
+        assert_eq!((ln, lh.method, lh.path, lh.version), (n, r_norm.method, r_norm.path, r_norm.version));
+        for h in r_norm.headers_slice() {
+            let name = h.name.as_slice(buf);
+            let upper: Vec<u8> = name.iter().map(u8::to_ascii_uppercase).collect();
+            assert_eq!(lazy::get_header(buf, &lh, &upper).map(|s| s.as_slice(buf)), Some(h.value.as_slice(buf)));
+        }
+    }
+
+    // Multi-block (>256B) lazy lookup: 1B, 2B, and >2B names + first/last-byte near-miss collisions.
+    let mut big = Vec::from(&b"GET /big HTTP/1.1\r\n"[..]);
+    for i in 0..16 {
+        big.extend_from_slice(format!("H-NearMiss-{i:02}t: val-{i:02}\r\n").as_bytes());
+    }
+    big.extend_from_slice(b"A: one\r\nTE: trailers\r\nHost: target.example\r\nX-Tail: ok\r\n\r\n");
+    let (lh, _) = lazy::parse_head(&big).unwrap();
+    assert_eq!(lazy::get_header(&big, &lh, b"a").map(|s| s.as_slice(&big)), Some(&b"one"[..]));
+    assert_eq!(lazy::get_header(&big, &lh, b"te").map(|s| s.as_slice(&big)), Some(&b"trailers"[..]));
+    assert_eq!(lazy::get_header(&big, &lh, b"HOST").map(|s| s.as_slice(&big)), Some(&b"target.example"[..]));
+    assert_eq!(lazy::get_header(&big, &lh, b"x-tail").map(|s| s.as_slice(&big)), Some(&b"ok"[..]));
+    assert_eq!(lazy::get_header(&big, &lh, b"H-NearMiss-15t").map(|s| s.as_slice(&big)), Some(&b"val-15"[..]));
+    assert_eq!(lazy::get_header(&big, &lh, b"H-NearMiss-99t"), None);
+}
+
+#[test]
+fn cond_simd_swar_lut_edge_cases() {
+    // ETag lengths 0..=64 (strong + weak + obs-text + boundary etagc 0x21/0x23/0x7e/0x80/0xff).
+    let valid_alphabet = [b'!', b'#', b'a', b'~', 0x80u8, 0xffu8];
+    for len in 0..=64usize {
+        let mut raw = Vec::with_capacity(len + 6);
+        raw.push(b'"');
+        for i in 0..len {
+            raw.push(valid_alphabet[i % valid_alphabet.len()]);
+        }
+        raw.push(b'"');
+        let et = parse_etag(&raw).unwrap();
+        assert!(!et.weak && et.tag.len() == len && et.tag == &raw[1..1 + len]);
+
+        let mut weak_raw = Vec::with_capacity(len + 8);
+        weak_raw.extend_from_slice(b" \tW/");
+        weak_raw.extend_from_slice(&raw);
+        weak_raw.extend_from_slice(b"\t ");
+        let wet = parse_etag(&weak_raw).unwrap();
+        assert!(wet.weak && wet.tag == et.tag);
+    }
+
+    // Invalid etagc bytes at SSE2, 8B SWAR, and scalar tail offsets.
+    for &bad_byte in &[0x00u8, 0x1f, 0x20, 0x22, 0x7f] {
+        for &pos in &[0usize, 3, 7, 8, 15, 16, 23, 31, 32, 47] {
+            let mut raw = vec![b'a'; pos + 4];
+            raw[0] = b'"';
+            let last = raw.len() - 1;
+            raw[last] = b'"';
+            raw[pos + 1] = bad_byte;
+            assert_eq!(parse_etag(&raw), Err(CondError::InvalidETag), "bad_byte={bad_byte:#x} pos={pos}");
+        }
+    }
+
+    // EntityTagListIter edge cases: empty, commas-only, missing comma, trailing garbage.
+    assert_eq!(parse_etag_list(b"").count(), 0);
+    assert_eq!(parse_etag_list(b" , , \t , ").count(), 0);
+    assert!(parse_etag_list(b"\"a\" \"b\"").collect::<Result<Vec<_>, _>>().is_err());
+    assert!(parse_etag_list(b"\"a\" junk").collect::<Result<Vec<_>, _>>().is_err());
+
+    // HttpDate: all 7 weekdays, all 12 months, leap second 60, leap/non-leap years, year 0 & 9999.
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut dbuf = [0u8; 29];
+    for (m_idx, m_name) in months.iter().enumerate() {
+        let s = format!("Mon, 15 {m_name} 2024 12:34:56 GMT");
+        let parsed = parse_http_date(s.as_bytes()).unwrap();
+        assert_eq!(parsed.month, (m_idx + 1) as u8);
+        let canon = parsed.format_into(&mut dbuf).unwrap();
+        let reparsed = parse_http_date(canon.as_bytes()).unwrap();
+        assert_eq!(reparsed, parsed);
+    }
+    let leap_sec = parse_http_date(b"Thu, 31 Dec 1998 23:59:60 GMT").unwrap();
+    assert_eq!((leap_sec.hour, leap_sec.minute, leap_sec.second), (23, 59, 60));
+    assert_eq!(leap_sec.format_into(&mut dbuf), Some("Thu, 31 Dec 1998 23:59:60 GMT"));
+    let y0 = HttpDate { year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+    assert_eq!(y0.format_into(&mut dbuf), Some("Sat, 01 Jan 0000 00:00:00 GMT"));
+    let y9999 = HttpDate { year: 9999, month: 12, day: 31, hour: 23, minute: 59, second: 59 };
+    assert_eq!(y9999.format_into(&mut dbuf), Some("Fri, 31 Dec 9999 23:59:59 GMT"));
+    assert_eq!(parse_http_date(b"Fri, 31 Dec 9999 23:59:59 GMT").unwrap(), y9999);
+    assert_eq!(HttpDate { year: 2024, month: 0, day: 1, hour: 0, minute: 0, second: 0 }.format_into(&mut dbuf), None);
+    assert_eq!(HttpDate { year: 2024, month: 13, day: 1, hour: 0, minute: 0, second: 0 }.format_into(&mut dbuf), None);
+
+    // Cache-Control: mixed-case all directives, delta-seconds 9/10-digit/overflow boundaries, quoted escapes.
+    let cc_mix = parse_cache_control(
+        b"PUBLIC, PRIVATE, NO-CACHE, NO-STORE, NO-TRANSFORM, MUST-REVALIDATE, PROXY-REVALIDATE, IMMUTABLE, ONLY-IF-CACHED, MUST-UNDERSTAND, MAX-AGE=999999999, S-MAXAGE=1000000000, MAX-STALE=4294967295, MIN-FRESH=4294967296, STALE-WHILE-REVALIDATE=0000000042, STALE-IF-ERROR=0",
+    )
+    .unwrap();
+    assert!(
+        cc_mix.public()
+            && cc_mix.private()
+            && cc_mix.no_cache()
+            && cc_mix.no_store()
+            && cc_mix.no_transform()
+            && cc_mix.must_revalidate()
+            && cc_mix.proxy_revalidate()
+            && cc_mix.immutable()
+            && cc_mix.only_if_cached()
+            && cc_mix.must_understand()
+            && cc_mix.has_max_stale()
+    );
+    assert_eq!(cc_mix.max_age, Some(999_999_999));
+    assert_eq!(cc_mix.s_maxage, Some(1_000_000_000));
+    assert_eq!(cc_mix.max_stale, Some(u32::MAX));
+    assert_eq!(cc_mix.min_fresh, Some(u32::MAX));
+    assert_eq!(cc_mix.stale_while_revalidate, Some(42));
+    assert_eq!(cc_mix.stale_if_error, Some(0));
+    assert!(parse_cache_control(b"ext=\"ok\\t\\\\\\\"\\x80\"").is_ok());
+    assert_eq!(parse_cache_control(b"ext=\"bad\\\x01\""), Err(CondError::InvalidCacheControl));
+    assert_eq!(parse_cache_control(b"ext=\"dangling\\"), Err(CondError::InvalidCacheControl));
+}
