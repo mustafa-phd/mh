@@ -5,8 +5,8 @@
 use alloc::{vec, vec::Vec};
 
 use crate::{
-    has_non_empty_port, host_valid, normalized_eq_security, parse_content_length, pchar_valid, scheme_valid, stripped_eq_security, trim_ows, validate_method, value_control_free, ByteSink, FramingState, Header,
-    ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, TE_TOKEN_CHARS,
+    _swar, has_non_empty_port, host_valid, normalized_eq_security, parse_content_length, pchar_valid, scheme_valid, stripped_eq_security, tchar_name_valid_no_us, trim_ows, validate_method, value_control_free, ByteSink,
+    FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, TE_TOKEN_CHARS,
 };
 
 macro_rules! bh_items { ($($i:item)*) => { $($i)* }; }
@@ -210,13 +210,33 @@ bh_items! {
         #[inline(always)] pub const fn new(urgency: u8, incremental: bool) -> Self { Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental } }
         /// Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload).
         ///
-        /// Returns `None` if `input` contains forbidden ASCII control characters (`< 0x20` except `HTAB`, or `0x7f`).
-        /// Unknown dictionary members, parameters, or out-of-range values are ignored per RFC 9218 §4.
+        /// Returns `None` if `input` contains forbidden ASCII control characters (`< 0x20` except `HTAB`, or `0x7f`)
+        /// or an unclosed quoted string. Unknown dictionary members, parameters, or out-of-range values are ignored per RFC 9218 §4.
         #[inline] pub fn parse(input: &[u8]) -> Option<Self> {
             if input.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) { return None; }
             let mut out = Self::DEFAULT;
-            for part in input.split(|&b| b == b',') {
-                let item = trim_ows(part);
+            let (mut start, mut i, mut in_quote) = (0usize, 0usize, false);
+            while i <= input.len() {
+                if i < input.len() {
+                    let b = input[i];
+                    if in_quote {
+                        if b == b'\\' {
+                            if i + 1 >= input.len() { return None; }
+                            i += 2;
+                            continue;
+                        }
+                        if b == b'"' { in_quote = false; }
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'"' { in_quote = true; i += 1; continue; }
+                    if b != b',' { i += 1; continue; }
+                } else if in_quote {
+                    return None;
+                }
+                let item = trim_ows(&input[start..i]);
+                start = i + 1;
+                i += 1;
                 if item.is_empty() { continue; }
                 let bare = trim_ows(item.split(|&b| b == b';').next().unwrap_or(item));
                 if let Some(eq) = bare.iter().position(|&b| b == b'=') {
@@ -249,19 +269,83 @@ bh_items! {
             Ok(len)
         }
     }
+    #[inline(always)] fn find_crlf_swar(s: &[u8], mut i: usize) -> Result<usize, SecureError> {
+        let len = s.len();
+        while i + 8 <= len {
+            let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+            let m = _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n');
+            if m != 0 {
+                let idx = i + (m.trailing_zeros() >> 3) as usize;
+                return if s[idx] == b'\r' && s.get(idx + 1) == Some(&b'\n') { Ok(idx) } else { Err(SecureError::BareLineEnding) };
+            }
+            i += 8;
+        }
+        while i < len {
+            let b = s[i];
+            if b == b'\r' {
+                return if s.get(i + 1) == Some(&b'\n') { Ok(i) } else { Err(SecureError::BareLineEnding) };
+            }
+            bail!(b == b'\n', SecureError::BareLineEnding);
+            i += 1;
+        }
+        Err(SecureError::Parse(ParseError::Invalid))
+    }
+    #[inline(always)] fn find_colon_or_eol_swar(s: &[u8], mut i: usize) -> Result<usize, SecureError> {
+        let len = s.len();
+        while i + 8 <= len {
+            let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+            let m = _swar::word_has_mask(w, b':') | _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n');
+            if m != 0 {
+                let idx = i + (m.trailing_zeros() >> 3) as usize;
+                let b = s[idx];
+                if b == b':' { return Ok(idx); }
+                return Err(if b == b'\r' && s.get(idx + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding });
+            }
+            i += 8;
+        }
+        while i < len {
+            let b = s[i];
+            if b == b':' { return Ok(i); }
+            if b == b'\r' || b == b'\n' {
+                return Err(if b == b'\r' && s.get(i + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding });
+            }
+            i += 1;
+        }
+        Err(SecureError::Parse(ParseError::Invalid))
+    }
+    #[inline(always)] fn scan_val_crlf_swar(s: &[u8], mut i: usize) -> Result<(usize, bool), SecureError> {
+        let (len, mut val_bad) = (s.len(), false);
+        while i + 8 <= len {
+            let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+            let bad = (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080;
+            if bad == 0 {
+                i += 8;
+                continue;
+            }
+            let idx = i + (bad.trailing_zeros() >> 3) as usize;
+            let b = s[idx];
+            if b == b'\r' {
+                return if s.get(idx + 1) == Some(&b'\n') { Ok((idx, val_bad)) } else { Err(SecureError::BareLineEnding) };
+            }
+            bail!(b == b'\n', SecureError::BareLineEnding);
+            if b != b'\t' && b < 0x80 { val_bad = true; }
+            i = idx + 1;
+        }
+        while i < len {
+            let b = s[i];
+            if b == b'\r' {
+                return if s.get(i + 1) == Some(&b'\n') { Ok((i, val_bad)) } else { Err(SecureError::BareLineEnding) };
+            }
+            bail!(b == b'\n', SecureError::BareLineEnding);
+            if (b < 0x20 && b != b'\t') || b == 0x7f { val_bad = true; }
+            i += 1;
+        }
+        Err(SecureError::Parse(ParseError::Invalid))
+    }
     /// Parses and validates a serialized HTTP/1.1 request head in pure safe `#![forbid(unsafe_code)]` Rust.
     pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
         bail!(raw.len() > cfg.max_head, SecureError::TooLarge);
-        let find_crlf = |s: &[u8], from: usize| -> Result<usize, SecureError> {
-            let mut i = from;
-            while i + 1 < s.len() {
-                if s[i] == b'\r' && s[i + 1] == b'\n' { return Ok(i); }
-                bail!(s[i] == b'\r' || s[i] == b'\n', SecureError::BareLineEnding);
-                i += 1;
-            }
-            Err(SecureError::Parse(ParseError::Invalid))
-        };
-        let line_end = find_crlf(raw, 0)?;
+        let line_end = find_crlf_swar(raw, 0)?;
         let line = &raw[..line_end];
         let sp1 = line.iter().position(|&b| b == b' ').ok_or(SecureError::Parse(ParseError::Invalid))?;
         let sp2 = line[sp1 + 1..].iter().position(|&b| b == b' ').map(|p| sp1 + 1 + p).ok_or(SecureError::Parse(ParseError::Invalid))?;
@@ -277,17 +361,24 @@ bh_items! {
                 pos += 2;
                 break;
             }
-            let eol = find_crlf(raw, pos)?;
             count += 1;
             bail!(count > cfg.max_headers, SecureError::TooLarge);
-            let colon = raw[pos..eol].iter().position(|&b| b == b':').map(|p| pos + p).ok_or(SecureError::MalformedHeaderName)?;
+            let colon = find_colon_or_eol_swar(raw, pos)?;
             let name_bytes = &raw[pos..colon];
-            bail!(name_bytes.is_empty() || !name_bytes.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName);
-            let (mut vs, mut ve) = (colon + 1, eol);
-            while vs < ve && matches!(raw[vs], b' ' | b'\t') { vs += 1; }
+            bail!(name_bytes.is_empty(), SecureError::MalformedHeaderName);
+            let has_us = tchar_name_valid_no_us(name_bytes)?;
+            let mut vs = colon + 1;
+            while vs < raw.len() && matches!(raw[vs], b' ' | b'\t') { vs += 1; }
+            let (eol, val_bad) = scan_val_crlf_swar(raw, vs)?;
+            bail!(val_bad, SecureError::Parse(ParseError::Invalid));
+            let mut ve = eol;
             while ve > vs && matches!(raw[ve - 1], b' ' | b'\t') { ve -= 1; }
-            bail!(!value_control_free(&raw[vs..ve]), SecureError::Parse(ParseError::Invalid));
-            framing.header(raw, Span { off: pos as u32, len: (colon - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 }, ver, true);
+            let (ns, vs_span) = (Span { off: pos as u32, len: (colon - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 });
+            if !has_us {
+                framing.header_no_us(raw, ns, vs_span, ver);
+            } else {
+                framing.header(raw, ns, vs_span, ver, true);
+            }
             pos = eol + 2;
         }
         let meta = framing.finish(raw, Some(method), Some(path), ver, None)?;
@@ -400,8 +491,12 @@ bh_items! {
         s.get(buf).ok_or(BinaryHttpError::HeaderSecurity(SecureError::Parse(ParseError::Invalid)))
     }
     #[inline(always)] const fn swar_in_ascii_range(w: u64, lo_splat: u64) -> bool { ((w & 0x8080_8080_8080_8080) | (w.wrapping_sub(lo_splat) & 0x8080_8080_8080_8080) | (w.wrapping_add(0x0101_0101_0101_0101) & 0x8080_8080_8080_8080)) == 0 }
+    #[inline(always)] const fn swar_in_ascii_range4(w: u32, lo_splat: u32) -> bool { ((w & 0x8080_8080) | (w.wrapping_sub(lo_splat) & 0x8080_8080) | (w.wrapping_add(0x0101_0101) & 0x8080_8080)) == 0 }
     #[inline(always)] const fn swar_lower_name8(w: u64) -> bool {
         (w & 0x8080_8080_8080_8080) == 0 && (((w.wrapping_add(0x1f1f_1f1f_1f1f_1f1f) & !w.wrapping_add(0x0505_0505_0505_0505)) | !(w ^ 0x2d2d_2d2d_2d2d_2d2d).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)) & 0x8080_8080_8080_8080) == 0x8080_8080_8080_8080
+    }
+    #[inline(always)] const fn swar_lower_name4(w: u32) -> bool {
+        (w & 0x8080_8080) == 0 && (((w.wrapping_add(0x1f1f_1f1f) & !w.wrapping_add(0x0505_0505)) | !(w ^ 0x2d2d_2d2d).wrapping_add(0x7f7f_7f7f)) & 0x8080_8080) == 0x8080_8080
     }
     #[inline(always)] fn bad_vchar16(c: &[u8; 16]) -> bool {
         let mut acc = 0u8;
@@ -440,6 +535,10 @@ bh_items! {
             let (w0, w1) = (u64::from_ne_bytes(name[..8].try_into().unwrap()), u64::from_ne_bytes(name[len - 8..].try_into().unwrap()));
             return if swar_lower_name8(w0) && swar_lower_name8(w1) { Ok(()) } else { validate_name_slow(name, cfg.strict_no_underscores) };
         }
+        if len >= 4 {
+            let (w0, w1) = (u32::from_ne_bytes(name[..4].try_into().unwrap()), u32::from_ne_bytes(name[len - 4..].try_into().unwrap()));
+            return if swar_lower_name4(w0) && swar_lower_name4(w1) { Ok(()) } else { validate_name_slow(name, cfg.strict_no_underscores) };
+        }
         validate_name_bytes(name, name, cfg.strict_no_underscores)
     }
     #[cold] #[inline(never)] fn validate_value_slow(value: &[u8]) -> Result<(), BinaryHttpError> {
@@ -462,6 +561,10 @@ bh_items! {
         if len >= 8 {
             let (w0, w1) = (u64::from_ne_bytes(value[..8].try_into().unwrap()), u64::from_ne_bytes(value[len - 8..].try_into().unwrap()));
             return if swar_in_ascii_range(w0, 0x2020_2020_2020_2020) && swar_in_ascii_range(w1, 0x2020_2020_2020_2020) { Ok(()) } else { validate_value_slow(value) };
+        }
+        if len >= 4 {
+            let (w0, w1) = (u32::from_ne_bytes(value[..4].try_into().unwrap()), u32::from_ne_bytes(value[len - 4..].try_into().unwrap()));
+            return if swar_in_ascii_range4(w0, 0x2020_2020) && swar_in_ascii_range4(w1, 0x2020_2020) { Ok(()) } else { validate_value_slow(value) };
         }
         if value.iter().all(|&b| b.wrapping_sub(0x20) <= 0x5e) { Ok(()) } else { validate_value_slow(value) }
     }
@@ -788,6 +891,7 @@ bh_items! {
     }
     /// Serializes a validated binary HTTP response head into an HTTP/1.1 response wire block.
     #[inline] pub fn write_http1_response<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
+        bail!(!(100..=599).contains(&status), BinaryHttpError::InvalidPseudoHeader);
         let head = [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' ', b'\r', b'\n'];
         write_http1_block(&[head.as_slice()], head.len(), regular, buf, out)?;
         Ok(())
