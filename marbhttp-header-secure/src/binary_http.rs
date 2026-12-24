@@ -2,7 +2,7 @@
 //! HTTP/1.1 translation, and HPACK/QPACK arena/scratch primitives.
 
 #[cfg(feature = "alloc")]
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 
 use crate::{
     _swar, has_non_empty_port, host_valid, normalized_eq_security, parse_content_length, pchar_valid, scheme_valid, stripped_eq_security, tchar_name_valid_no_us, trim_ows, validate_method, value_control_free, ByteSink,
@@ -841,18 +841,52 @@ pub mod huffman {
         };
     }
     macro_rules! encode_bits {
-        ($input:expr, $b4:ident => $emit4:expr, $tail:ident => $pre_tail:expr, $b1:ident => $emit1:expr) => {{
+        ($input:expr, $b4:ident => $emit4:expr, ($tb:ident, $tail:ident) => $emit_tail:expr) => {{
             let (mut acc, mut acc_bits) = (0u64, 0u32);
-            for &b in $input {
+            let (pairs, rem) = $input.as_chunks::<2>();
+            for &[b0, b1] in pairs {
+                let (e0, e1) = (HUFFMAN_ENC[b0 as usize], HUFFMAN_ENC[b1 as usize]);
+                let (l0, l1) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32);
+                let pair_bits = l0 + l1;
+                let next = acc_bits + pair_bits;
+                if next < 64 {
+                    let pair_code = ((e0 >> 8) << l1) | (e1 >> 8);
+                    (acc, acc_bits) = ((acc << pair_bits) | pair_code, next);
+                    if acc_bits >= 32 {
+                        acc_bits -= 32;
+                        let $b4 = ((acc >> acc_bits) as u32).to_be_bytes();
+                        $emit4
+                    }
+                } else {
+                    (acc, acc_bits) = ((acc << l0) | (e0 >> 8), acc_bits + l0);
+                    if acc_bits >= 32 {
+                        acc_bits -= 32;
+                        let $b4 = ((acc >> acc_bits) as u32).to_be_bytes();
+                        $emit4
+                    }
+                    (acc, acc_bits) = ((acc << l1) | (e1 >> 8), acc_bits + l1);
+                    if acc_bits >= 32 {
+                        acc_bits -= 32;
+                        let $b4 = ((acc >> acc_bits) as u32).to_be_bytes();
+                        $emit4
+                    }
+                }
+            }
+            if let Some(&b) = rem.first() {
                 let e = HUFFMAN_ENC[b as usize];
                 let bits = (e & 0xff) as u32;
                 (acc, acc_bits) = ((acc << bits) | (e >> 8), acc_bits + bits);
-                if acc_bits >= 32 { acc_bits -= 32; let $b4 = ((acc >> acc_bits) as u32).to_be_bytes(); $emit4 }
+                if acc_bits >= 32 {
+                    acc_bits -= 32;
+                    let $b4 = ((acc >> acc_bits) as u32).to_be_bytes();
+                    $emit4
+                }
             }
-            let $tail = (acc_bits as usize).div_ceil(8);
-            $pre_tail
-            while acc_bits >= 8 { acc_bits -= 8; let $b1 = (acc >> acc_bits) as u8; $emit1 }
-            if acc_bits > 0 { let p = 8 - acc_bits; let $b1 = ((acc << p) | ((1u64 << p) - 1)) as u8; $emit1 }
+            if acc_bits > 0 {
+                let $tail = (acc_bits as usize).div_ceil(8);
+                let $tb = (((acc << (32 - acc_bits)) | ((u32::MAX as u64) >> acc_bits)) as u32).to_be_bytes();
+                $emit_tail
+            }
         }};
     }
 
@@ -990,14 +1024,17 @@ pub mod huffman {
         #[inline] pub fn huffman_encoded_len(input: &[u8]) -> usize { (input.iter().map(|&b| HUFFMAN_LENS[b as usize] as usize).sum::<usize>() + 7) >> 3 }
 
         /// Encodes `input` into `dst` if the result fits in `dst.len()`, returning bytes written or `None`.
-        #[inline] pub fn huffman_encode_into_slice(input: &[u8], dst: &mut [u8]) -> Option<usize> {
-            let (mut pos, len) = (0usize, dst.len());
+        #[inline(always)] pub fn huffman_encode_into_slice(input: &[u8], mut dst: &mut [u8]) -> Option<usize> {
+            let init_len = dst.len();
             encode_bits!(input,
-                b4 => { if pos + 4 > len { return None; } dst[pos..pos + 4].copy_from_slice(&b4); pos += 4; },
-                tail => if pos + tail > len { return None; },
-                b1 => { (dst[pos], pos) = (b1, pos + 1); }
+                b4 => { let (chunk, rest) = dst.split_first_chunk_mut::<4>()?; *chunk = b4; dst = rest; },
+                (tb, tail) => {
+                    if tail > dst.len() { return None; }
+                    if let Some(chunk) = dst.first_chunk_mut::<4>() { *chunk = tb; } else { for (d, &s) in dst[..tail].iter_mut().zip(&tb[..tail]) { *d = s; } }
+                    dst = &mut dst[tail..];
+                }
             );
-            Some(pos)
+            Some(init_len - dst.len())
         }
 
         /// Encodes `input` using the RFC 7541/9204 static Huffman code into any [`ByteSink`].
@@ -1006,24 +1043,39 @@ pub mod huffman {
             let (mut tmp, mut pos) = ([0u8; 64], 0usize);
             encode_bits!(input,
                 b4 => { tmp[pos..pos + 4].copy_from_slice(&b4); pos += 4; if pos == 64 { out.try_extend_from_slice(&tmp)?; pos = 0; } },
-                _tail => {},
-                b1 => { (tmp[pos], pos) = (b1, pos + 1); }
+                (tb, tail) => { tmp[pos..pos + 4].copy_from_slice(&tb); pos += tail; }
             );
             if pos > 0 { out.try_extend_from_slice(&tmp[..pos])?; }
             Ok(())
         }
+        #[cfg(feature = "alloc")]
+        #[inline(never)] fn huffman_encode_into_vec_128(input: &[u8], max_len: usize, out: &mut Vec<u8>) -> Option<usize> {
+            let mut tmp = [0u8; 128];
+            let hlen = huffman_encode_into_slice(input, &mut tmp[..max_len])?;
+            let start = out.len();
+            out.extend_from_slice(&tmp);
+            out.truncate(start + hlen);
+            Some(hlen)
+        }
         /// Encodes `input` into `out` using RFC 7541/9204 Huffman only if encoded length is `<= max_len`,
         /// returning `Some(written)` on success or `None` (leaving `out` truncated back) if it would exceed `max_len`.
         #[cfg(feature = "alloc")]
-        #[inline] pub fn huffman_encode_into_vec_bounded(input: &[u8], max_len: usize, out: &mut Vec<u8>) -> Option<usize> {
-            let (start, mut pos) = (out.len(), 0usize);
-            out.reserve(max_len);
-            encode_bits!(input,
-                b4 => { if pos + 4 > max_len { out.truncate(start); return None; } out.extend_from_slice(&b4); pos += 4; },
-                tail => if pos + tail > max_len { out.truncate(start); return None; },
-                b1 => { out.push(b1); pos += 1; }
-            );
-            Some(pos)
+        #[inline(never)] pub fn huffman_encode_into_vec_bounded(input: &[u8], max_len: usize, out: &mut Vec<u8>) -> Option<usize> {
+            if max_len <= 32 {
+                let mut tmp = [0u8; 32];
+                let hlen = huffman_encode_into_slice(input, &mut tmp[..max_len])?;
+                let start = out.len();
+                out.extend_from_slice(&tmp);
+                out.truncate(start + hlen);
+                return Some(hlen);
+            }
+            if max_len <= 128 { return huffman_encode_into_vec_128(input, max_len, out); }
+            let start = out.len();
+            out.resize(start + max_len, 0);
+            match huffman_encode_into_slice(input, &mut out[start..start + max_len]) {
+                Some(hlen) => { out.truncate(start + hlen); Some(hlen) }
+                None => { out.truncate(start); None }
+            }
         }
         /// Encodes `input` using the RFC 7541/9204 static Huffman code, appending to `out`.
         #[cfg(feature = "alloc")]
@@ -1049,15 +1101,17 @@ pub mod huffman {
             if let Some(dst) = out.try_claim_slice(max_out) {
                 return match huffman_encode_into_slice(input, dst) { Some(hlen) => { out.truncate(start + hlen); Some(hlen) } None => { out.truncate(start); None } };
             }
-            let (mut tmp, mut pos, mut total, mut ok) = ([0u8; 64], 0usize, 0usize, true);
+            let (mut tmp, mut pos, mut total) = ([0u8; 64], 0usize, 0usize);
             encode_bits!(input,
                 b4 => {
-                    if total + pos + 4 > max_out { ok = false; break; }
+                    if total + pos + 4 > max_out { out.truncate(start); return None; }
                     tmp[pos..pos + 4].copy_from_slice(&b4); pos += 4;
-                    if pos == 64 { if out.try_extend_from_slice(&tmp).is_err() { ok = false; break; } (total, pos) = (total + 64, 0); }
+                    if pos == 64 { if out.try_extend_from_slice(&tmp).is_err() { out.truncate(start); return None; } (total, pos) = (total + 64, 0); }
                 },
-                tail => if !ok || total + pos + tail > max_out { out.truncate(start); return None; },
-                b1 => { (tmp[pos], pos) = (b1, pos + 1); }
+                (tb, tail) => {
+                    if total + pos + tail > max_out { out.truncate(start); return None; }
+                    tmp[pos..pos + 4].copy_from_slice(&tb); pos += tail;
+                }
             );
             if pos > 0 && out.try_extend_from_slice(&tmp[..pos]).is_err() { out.truncate(start); return None; }
             Some(total + pos)
@@ -1122,12 +1176,13 @@ pub mod huffman {
                 while br.avail >= 2 * FAST_BITS && out.len() >= 4 {
                     let e1 = fast[(br.bits >> FAST_SHIFT) as usize];
                     if e1 != 0 {
-                        let (s1, c1) = (e1 & 0xF, ((e1 >> 4) & 3) as usize);
-                        (out[0], out[1], cc_acc, br.bits, br.avail) = ((e1 >> 16) as u8, (e1 >> 24) as u8, cc_acc | e1, br.bits << s1, br.avail - s1);
+                        let (s1, c1) = (e1 & 0xF, 1 + ((e1 >> 5) & 1) as usize);
+                        out[..2].copy_from_slice(&((e1 >> 16) as u16).to_le_bytes());
+                        (cc_acc, br.bits, br.avail) = (cc_acc | e1, br.bits << s1, br.avail - s1);
                         let e2 = fast[(br.bits >> FAST_SHIFT) as usize];
                         if e2 != 0 {
-                            let (s2, c2) = (e2 & 0xF, ((e2 >> 4) & 3) as usize);
-                            (out[c1], out[c1 + 1]) = ((e2 >> 16) as u8, (e2 >> 24) as u8);
+                            let (s2, c2) = (e2 & 0xF, 1 + ((e2 >> 5) & 1) as usize);
+                            out[c1..c1 + 2].copy_from_slice(&((e2 >> 16) as u16).to_le_bytes());
                             (cc_acc, out, br.bits, br.avail) = (cc_acc | e2, &mut out[c1 + c2..], br.bits << s2, br.avail - s2);
                             maybe_flush!();
                             continue;
@@ -1253,16 +1308,51 @@ bh_items! {
         prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, out)?;
         out.try_extend_from_slice(input)
     }
-    /// Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass with zero
-    /// stack-buffer zeroing for strings whose length fits in the 1-byte prefix (`input.len() < (1 << prefix_bits) - 1`).
+    #[cfg(feature = "alloc")]
+    #[inline(never)] fn encode_string_prefixed_vec_mid(input: &[u8], prefix_h: u8, prefix_raw: u8, out: &mut Vec<u8>) {
+        if input.len() <= 64 {
+            let mut tmp = [0u8; 64];
+            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut tmp[1..input.len()]) {
+                tmp[0] = prefix_h | (hlen as u8);
+                let start = out.len();
+                out.extend_from_slice(&tmp);
+                out.truncate(start + 1 + hlen);
+                return;
+            }
+        } else {
+            let mut tmp = [0u8; 128];
+            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut tmp[1..input.len()]) {
+                tmp[0] = prefix_h | (hlen as u8);
+                let start = out.len();
+                out.extend_from_slice(&tmp);
+                out.truncate(start + 1 + hlen);
+                return;
+            }
+        }
+        out.reserve(1 + input.len());
+        out.push(prefix_raw | (input.len() as u8));
+        out.extend_from_slice(input);
+    }
+    #[cfg(feature = "alloc")]
+    #[inline(never)] fn encode_string_prefixed_vec_32(input: &[u8], prefix_h: u8, prefix_raw: u8, out: &mut Vec<u8>) {
+        let mut tmp = [0u8; 32];
+        if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut tmp[1..input.len()]) {
+            tmp[0] = prefix_h | (hlen as u8);
+            let start = out.len();
+            out.extend_from_slice(&tmp);
+            out.truncate(start + 1 + hlen);
+            return;
+        }
+        out.reserve(1 + input.len());
+        out.push(prefix_raw | (input.len() as u8));
+        out.extend_from_slice(input);
+    }
+    /// Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass.
     #[cfg(feature = "alloc")]
     #[inline] pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
-        if use_huffman && input.len() > 1 && input.len() < ((1u16 << prefix_bits) - 1) as usize {
-            let len_pos = out.len();
-            out.push(0);
-            if let Some(hlen) = huffman::huffman_encode_into_vec_bounded(input, input.len() - 1, out) { out[len_pos] = first_byte_prefix | h_bit_mask | (hlen as u8); return; }
-            out[len_pos] = first_byte_prefix | (input.len() as u8);
-            out.extend_from_slice(input);
+        if use_huffman && input.len() > 1 && input.len() < ((1u16 << prefix_bits) - 1) as usize && input.len() <= 127 {
+            if input.len() <= 32 { encode_string_prefixed_vec_32(input, first_byte_prefix | h_bit_mask, first_byte_prefix, out); }
+            else { encode_string_prefixed_vec_mid(input, first_byte_prefix | h_bit_mask, first_byte_prefix, out); }
             return;
         }
         let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
@@ -1738,82 +1828,202 @@ bh_items! {
         /// Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty).
         #[inline(always)] pub fn get(&self, hash: usize) -> [u64; 2] { if self.buckets.is_empty() { [0, 0] } else { self.buckets[hash & (self.bucket_count - 1)] } }
     }
-    /// Lazily allocated O(1) open-addressed integer map keyed by `u64` (avalanche hashing, linear probing, backward-shift deletion, zero tombstones).
+    const INTMAP_EMPTY: u64 = u64::MAX;
+    static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    #[inline(always)] const fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    #[cold] #[inline(never)] fn next_intmap_seed() -> u64 {
+        use core::sync::atomic::Ordering;
+        let prev = INTMAP_SEED.load(Ordering::Relaxed);
+        if prev == 0 {
+            let entropy = 0x243f_6a88_85a3_08d3u64 ^ ((&prev as *const u64 as usize) as u64);
+            #[cfg(feature = "std")]
+            let entropy = {
+                use core::hash::{BuildHasher, Hasher};
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u64(entropy);
+                entropy ^ h.finish()
+            };
+            let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        let cur = INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        splitmix64(cur) | 1
+    }
+    /// Lazily allocated O(1) open-addressed integer map keyed by `u64` (per-instance keyed hashing, cache-line-compact key array, backward-shift deletion, zero tombstones).
     #[derive(Clone, Debug)]
-    pub struct IntMap<V> { slots: Vec<Option<(u64, V)>>, len: usize }
+    pub struct IntMap<V> { keys: Vec<u64>, vals: Vec<Option<V>>, max_val: Option<Box<V>>, len: usize, seed: u64 }
     impl<V> Default for IntMap<V> { #[inline] fn default() -> Self { Self::new() } }
     impl<V> IntMap<V> {
-        /// Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert).
-        #[inline(always)] pub const fn new() -> Self { Self { slots: Vec::new(), len: 0 } }
+        /// Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert; keyed per instance on first allocation).
+        #[inline(always)] pub const fn new() -> Self { Self { keys: Vec::new(), vals: Vec::new(), max_val: None, len: 0, seed: 0 } }
+        /// Creates an empty, lazily allocated [`IntMap`] with an explicit deterministic `seed`.
+        #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), vals: Vec::new(), max_val: None, len: 0, seed: splitmix64(seed) | 1 } }
         /// Returns the number of entries stored in this map.
         #[inline(always)] pub const fn len(&self) -> usize { self.len }
         /// Returns `true` if this map contains no entries.
         #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
+        /// Returns the allocated hash-table slot capacity.
+        #[inline(always)] pub fn capacity(&self) -> usize { self.keys.len() }
         /// Clears all entries while retaining backing slot capacity.
-        #[inline] pub fn clear(&mut self) { if self.len > 0 { for s in &mut self.slots { *s = None; } self.len = 0; } }
-        #[inline(always)] const fn bucket(key: u64, mask: usize) -> usize { (((key ^ (key >> 30)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize) & mask }
+        #[inline] pub fn clear(&mut self) {
+            if self.len > 0 {
+                for (k, v) in self.keys.iter_mut().zip(&mut self.vals) {
+                    if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); }
+                }
+                self.max_val = None;
+                self.len = 0;
+            }
+        }
+        #[inline(always)] const fn bucket(key: u64, seed: u64, mask: usize) -> usize {
+            let r = ((key ^ seed) as u128).wrapping_mul(seed as u128);
+            (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask
+        }
+        #[cold] #[inline(never)] fn get_max(&self) -> Option<&V> { self.max_val.as_deref() }
+        #[cold] #[inline(never)] fn get_mut_max(&mut self) -> Option<&mut V> { self.max_val.as_deref_mut() }
+        #[cold] #[inline(never)] fn insert_max(&mut self, value: V) -> Option<V> {
+            match &mut self.max_val { Some(b) => Some(core::mem::replace(b, value)), None => { self.max_val = Some(Box::new(value)); self.len += 1; None } }
+        }
+        #[cold] #[inline(never)] fn remove_max(&mut self) -> Option<V> {
+            let prev = self.max_val.take().map(|b| *b);
+            if prev.is_some() { self.len -= 1; }
+            prev
+        }
         #[inline(always)] fn find_slot(&self, key: u64) -> Option<usize> {
-            if self.len == 0 { return None; }
-            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.slots.len() - 1));
-            while let Some((k, _)) = &self.slots[i] { if *k == key { return Some(i); } i = (i + 1) & mask; }
-            None
+            let keys = self.keys.as_slice();
+            if keys.is_empty() { return None; }
+            let mask = keys.len() - 1;
+            let mut i = Self::bucket(key, self.seed, mask);
+            loop {
+                let k = keys[i];
+                if k == key { return Some(i); }
+                if k == INTMAP_EMPTY { return None; }
+                i = (i + 1) & mask;
+            }
         }
         /// Returns a shared reference to the value for `key`, if present.
-        #[inline(always)] pub fn get(&self, key: u64) -> Option<&V> { self.find_slot(key).and_then(|i| self.slots[i].as_ref().map(|(_, v)| v)) }
+        #[inline(always)] pub fn get(&self, key: u64) -> Option<&V> {
+            if self.len == 0 { return None; }
+            if key == INTMAP_EMPTY { return self.get_max(); }
+            self.find_slot(key).and_then(|i| self.vals.get(i)?.as_ref())
+        }
         /// Returns `true` if `key` is present in this map.
-        #[inline(always)] pub fn contains_key(&self, key: u64) -> bool { self.find_slot(key).is_some() }
+        #[inline(always)] pub fn contains_key(&self, key: u64) -> bool {
+            if self.len == 0 { return false; }
+            if key == INTMAP_EMPTY { return self.max_val.is_some(); }
+            self.find_slot(key).is_some()
+        }
         /// Returns a mutable reference to the value for `key`, if present.
-        #[inline(always)] pub fn get_mut(&mut self, key: u64) -> Option<&mut V> { let i = self.find_slot(key)?; self.slots[i].as_mut().map(|(_, v)| v) }
+        #[inline(always)] pub fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+            if self.len == 0 { return None; }
+            if key == INTMAP_EMPTY { return self.get_mut_max(); }
+            let i = self.find_slot(key)?;
+            self.vals.get_mut(i)?.as_mut()
+        }
         #[cold] #[inline(never)] fn grow(&mut self) {
-            let new_cap = (self.slots.len() * 2).max(16);
-            let mut next: Vec<Option<(u64, V)>> = Vec::with_capacity(new_cap);
-            next.resize_with(new_cap, || None);
-            let mask = new_cap - 1;
-            for (k, v) in self.slots.drain(..).flatten() {
-                let mut i = Self::bucket(k, mask);
-                while next[i].is_some() { i = (i + 1) & mask; }
-                next[i] = Some((k, v));
+            if self.seed == 0 { self.seed = next_intmap_seed(); }
+            let new_cap = (self.keys.len() * 2).max(16);
+            let mut next_keys = vec![INTMAP_EMPTY; new_cap];
+            let mut next_vals: Vec<Option<V>> = Vec::with_capacity(new_cap);
+            next_vals.resize_with(new_cap, || None);
+            let (mask, seed) = (new_cap - 1, self.seed);
+            for (k, v) in self.keys.drain(..).zip(self.vals.drain(..)) {
+                if k != INTMAP_EMPTY {
+                    let mut i = Self::bucket(k, seed, mask);
+                    while next_keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
+                    (next_keys[i], next_vals[i]) = (k, v);
+                }
             }
-            self.slots = next;
+            (self.keys, self.vals) = (next_keys, next_vals);
         }
         /// Inserts `(key, value)`, returning the previous value if `key` was already present.
         #[inline] pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
-            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 { self.grow(); }
-            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.slots.len() - 1));
-            while let Some((k, v)) = &mut self.slots[i] { if *k == key { return Some(core::mem::replace(v, value)); } i = (i + 1) & mask; }
-            self.slots[i] = Some((key, value));
-            self.len += 1;
+            if key == INTMAP_EMPTY { return self.insert_max(value); }
+            if !self.keys.is_empty() {
+                let mask = self.keys.len() - 1;
+                let mut i = Self::bucket(key, self.seed, mask);
+                loop {
+                    let k = self.keys[i];
+                    if k == key { return self.vals[i].replace(value); }
+                    if k == INTMAP_EMPTY {
+                        if (self.len + 1) * 4 <= self.keys.len() * 3 { (self.keys[i], self.vals[i], self.len) = (key, Some(value), self.len + 1); return None; }
+                        break;
+                    }
+                    i = (i + 1) & mask;
+                }
+            }
+            self.grow();
+            let mask = self.keys.len() - 1;
+            let mut i = Self::bucket(key, self.seed, mask);
+            while self.keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
+            (self.keys[i], self.vals[i], self.len) = (key, Some(value), self.len + 1);
             None
         }
         /// Returns a mutable reference to the entry for `key`, inserting `f()` if absent.
         #[inline] pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
-            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 { self.grow(); }
-            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.slots.len() - 1));
-            loop {
-                match &self.slots[i] {
-                    Some((k, _)) if *k == key => return self.slots[i].as_mut().map(|(_, v)| v).unwrap(),
-                    Some(_) => i = (i + 1) & mask,
-                    None => { self.slots[i] = Some((key, f())); self.len += 1; return self.slots[i].as_mut().map(|(_, v)| v).unwrap(); }
+            if key == INTMAP_EMPTY {
+                if self.max_val.is_none() { self.max_val = Some(Box::new(f())); self.len += 1; }
+                return self.max_val.as_deref_mut().unwrap();
+            }
+            if !self.keys.is_empty() {
+                let mask = self.keys.len() - 1;
+                let mut i = Self::bucket(key, self.seed, mask);
+                loop {
+                    let k = self.keys[i];
+                    if k == key { return self.vals[i].as_mut().unwrap(); }
+                    if k == INTMAP_EMPTY {
+                        if (self.len + 1) * 4 <= self.keys.len() * 3 {
+                            (self.keys[i], self.vals[i], self.len) = (key, Some(f()), self.len + 1);
+                            return self.vals[i].as_mut().unwrap();
+                        }
+                        break;
+                    }
+                    i = (i + 1) & mask;
                 }
             }
+            self.grow();
+            let mask = self.keys.len() - 1;
+            let mut i = Self::bucket(key, self.seed, mask);
+            while self.keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
+            (self.keys[i], self.vals[i], self.len) = (key, Some(f()), self.len + 1);
+            self.vals[i].as_mut().unwrap()
         }
         /// Removes `key` using backward-shift deletion (zero tombstones), returning its value if present.
         #[inline] pub fn remove(&mut self, key: u64) -> Option<V> {
+            if key == INTMAP_EMPTY { return self.remove_max(); }
             let i = self.find_slot(key)?;
-            let (removed, mask) = (self.slots[i].take().map(|(_, v)| v), self.slots.len() - 1);
-            self.len -= 1;
+            let (removed, mask, seed) = (self.vals[i].take(), self.keys.len() - 1, self.seed);
+            (self.keys[i], self.len) = (INTMAP_EMPTY, self.len - 1);
             let (mut hole, mut cur) = (i, (i + 1) & mask);
-            while let Some((k, _)) = &self.slots[cur] {
-                let home = Self::bucket(*k, mask);
-                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) { self.slots[hole] = self.slots[cur].take(); hole = cur; }
+            while self.keys[cur] != INTMAP_EMPTY {
+                let k = self.keys[cur];
+                let home = Self::bucket(k, seed, mask);
+                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                    (self.keys[hole], self.vals[hole], self.keys[cur]) = (k, self.vals[cur].take(), INTMAP_EMPTY);
+                    hole = cur;
+                }
                 cur = (cur + 1) & mask;
             }
             removed
         }
         /// Visits every `(key, &mut value)` entry in arbitrary order.
-        #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) { for (k, v) in self.slots.iter_mut().flatten() { f(*k, v); } }
+        #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) {
+            if let Some(v) = self.max_val.as_deref_mut() { f(INTMAP_EMPTY, v); }
+            for (&k, v) in self.keys.iter().zip(&mut self.vals) {
+                if k != INTMAP_EMPTY { if let Some(val) = v.as_mut() { f(k, val); } }
+            }
+        }
         /// Fallibly visits every `(key, &mut value)` entry in arbitrary order.
-        #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> { for (k, v) in self.slots.iter_mut().flatten() { f(*k, v)?; } Ok(()) }
+        #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> {
+            if let Some(v) = self.max_val.as_deref_mut() { f(INTMAP_EMPTY, v)?; }
+            for (&k, v) in self.keys.iter().zip(&mut self.vals) {
+                if k != INTMAP_EMPTY { if let Some(val) = v.as_mut() { f(k, val)?; } }
+            }
+            Ok(())
+        }
     }
     /// Lazily allocated O(1) open-addressed integer set keyed by `u64`.
     #[derive(Clone, Debug, Default)]
@@ -1821,6 +2031,8 @@ bh_items! {
     impl IntSet {
         /// Creates an empty [`IntSet`].
         #[inline(always)] pub const fn new() -> Self { Self { inner: IntMap::new() } }
+        /// Creates an empty [`IntSet`] with an explicit deterministic `seed`.
+        #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { inner: IntMap::with_seed(seed) } }
         /// Returns the number of keys in this set.
         #[inline(always)] pub const fn len(&self) -> usize { self.inner.len() }
         /// Returns `true` if this set is empty.

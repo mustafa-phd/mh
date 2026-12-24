@@ -1398,4 +1398,124 @@ th!(items
             th!(eq (big_idx.contains(kh), big_idx.has_multiple(kh), big_idx.get(kh, &big_buf, &big_hs)) => (true, mult, Some(first)); big_idx.get_all(kh, &big_buf, &big_hs).collect::<Vec<_>>() => all;);
         }
     }
+
+    #[test] fn leading_zero_default_port_authority_matching() {
+        let cfg = SecureConfig::default();
+        for ok in [
+            b"GET http://example.com:080/ HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(),
+            b"GET http://example.com:0080/ HTTP/1.1\r\nHost: example.com:80\r\n\r\n",
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com:080\r\n\r\n",
+            b"GET https://example.com:0443/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET https://example.com/ HTTP/1.1\r\nHost: example.com:00443\r\n\r\n",
+            b"GET http://[::1]:080/ HTTP/1.1\r\nHost: [::1]\r\n\r\n",
+            b"GET http://example.com:08080/ HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",
+        ] {
+            assert!(req(ok, &cfg, 1, false).is_ok(), "expected ok for {:?}", core::str::from_utf8(ok));
+        }
+        for bad in [
+            b"GET http://example.com:0443/ HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(),
+            b"GET https://example.com:080/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET http://example.com:08080/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        ] {
+            assert_eq!(req(bad, &cfg, 1, false), Err(HostAuthorityMismatch), "expected mismatch for {:?}", core::str::from_utf8(bad));
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test] fn intmap_intset_crud_growth_deletion_and_dos_resistance() {
+        use marbhttp_header_secure::binary_http::{IntMap, IntSet};
+
+        // 1. Lazy empty map & u64::MAX sentinel edge case
+        let mut m: IntMap<u32> = IntMap::new();
+        assert!(m.is_empty() && m.capacity() == 0);
+        assert_eq!(m.get(0), None);
+        assert_eq!(m.insert(u64::MAX, 99), None);
+        assert_eq!((m.len(), m.capacity(), m.get(u64::MAX), m.get(0)), (1, 0, Some(&99), None));
+        assert_eq!(m.insert(u64::MAX, 100), Some(99));
+        *m.get_mut(u64::MAX).unwrap() += 1;
+        assert_eq!(m.get(u64::MAX), Some(&101));
+        assert_eq!(*m.get_or_insert_with(u64::MAX, || 0), 101);
+        assert_eq!(m.remove(u64::MAX), Some(101));
+        assert!(m.is_empty() && !m.contains_key(u64::MAX));
+
+        // 2. Updates at exact 75% load-factor boundary must NOT grow capacity
+        let mut m2 = IntMap::with_seed(0);
+        for k in 0..12u64 { assert_eq!(m2.insert(k, k as u32), None); }
+        let cap_at_12 = m2.capacity();
+        assert_eq!((m2.len(), cap_at_12), (12, 16));
+        for k in 0..12u64 {
+            assert_eq!(m2.insert(k, (k as u32) + 10), Some(k as u32));
+            assert_eq!(*m2.get_or_insert_with(k, || 999), (k as u32) + 10);
+        }
+        assert_eq!(m2.capacity(), cap_at_12);
+        assert_eq!(m2.insert(12, 120), None);
+        assert_eq!(m2.capacity(), 32);
+        for k in 13..24u64 { assert_eq!(m2.insert(k, k as u32), None); }
+        assert_eq!((m2.len(), m2.capacity()), (24, 32));
+        for k in 0..24u64 { assert!(m2.insert(k, (k as u32) + 100).is_some()); }
+        assert_eq!(m2.capacity(), 32);
+
+        // 3. Backward-shift deletion chains, for_each_mut, try_for_each_mut, and clear
+        let mut m3 = IntMap::with_seed(42);
+        for k in 0..64u64 { assert_eq!(m3.insert(k, k * 2), None); }
+        assert_eq!(m3.insert(u64::MAX, 7), None);
+        for k in (0..64u64).step_by(2) { assert_eq!(m3.remove(k), Some(k * 2)); }
+        assert_eq!(m3.len(), 33);
+        for k in 0..64u64 { assert_eq!(m3.get(k).copied(), if k % 2 == 1 { Some(k * 2) } else { None }); }
+        let mut visited = 0usize;
+        m3.for_each_mut(|_, v| { *v += 1; visited += 1; });
+        assert_eq!(visited, 33);
+        assert_eq!(m3.get(u64::MAX), Some(&8));
+        let err = m3.try_for_each_mut::<u8>(|k, _| if k == 1 { Err(1) } else { Ok(()) });
+        assert_eq!(err, Err(1));
+        for k in (1..64usize).step_by(2).rev() { let k = k as u64; assert_eq!(m3.remove(k), Some(k * 2 + 1)); }
+        assert_eq!(m3.remove(u64::MAX), Some(8));
+        assert!(m3.is_empty());
+        assert_eq!(m3.insert(123, 456), None);
+        m3.clear();
+        assert!(m3.is_empty() && m3.get(123).is_none());
+
+        // 4. IntSet CRUD + with_seed + u64::MAX
+        let mut s = IntSet::with_seed(7);
+        assert!(s.is_empty());
+        for k in [0u64, 1, 42, u64::MAX] {
+            assert!(s.insert(k));
+            assert!(!s.insert(k));
+            assert!(s.contains(k));
+        }
+        assert_eq!(s.len(), 4);
+        for k in [u64::MAX, 42, 0, 1] {
+            assert!(s.remove(k));
+            assert!(!s.remove(k));
+            assert!(!s.contains(k));
+        }
+        assert!(s.is_empty());
+
+        // 5. Per-instance seeding & adversarial key distributions (sequential, strided, pow2 multiples, old-multiplier inverse)
+        let (mut a, mut b) = (IntMap::new(), IntMap::new());
+        for k in 0..32u64 { a.insert(k, k); b.insert(k, k); }
+        let (mut ord_a, mut ord_b) = (Vec::new(), Vec::new());
+        a.for_each_mut(|k, _| ord_a.push(k));
+        b.for_each_mut(|k, _| ord_b.push(k));
+        assert_ne!(ord_a, ord_b, "distinct IntMap::new() instances must use distinct per-instance seeds");
+
+        const N: u64 = 4096;
+        let patterns: [fn(u64) -> u64; 5] = [
+            |i| i,
+            |i| i.wrapping_mul(64),
+            |i| i.wrapping_mul(4096),
+            |i| i.wrapping_shl(32),
+            // Keys that collided into bucket 0 under the old unkeyed multiplier 0x9e37_79b9_7f4a_7c15
+            |i| (i << 32).wrapping_mul(0xf1de_83e1_9937_733d),
+        ];
+        for gen in patterns {
+            let mut map = IntMap::new();
+            for i in 0..N { assert_eq!(map.insert(gen(i), i as u32), None); }
+            assert_eq!(map.len(), N as usize);
+            for i in 0..N { assert_eq!(map.get(gen(i)), Some(&(i as u32))); }
+            for i in (0..N).step_by(2) { assert_eq!(map.remove(gen(i)), Some(i as u32)); }
+            assert_eq!(map.len(), (N / 2) as usize);
+            for i in (1..N).step_by(2) { assert_eq!(map.get(gen(i)), Some(&(i as u32))); }
+        }
+    }
 );
