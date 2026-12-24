@@ -50,6 +50,9 @@ define_builder_struct! {
         zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
         header_security: SecureConfig = SecureConfig::new(), with_header_security, "`marbhttp-header-secure` validation policy.";
         max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
+        max_control_frames: u32 = 1_000, with_max_control_frames, "Maximum consecutive control, unknown/GREASE, empty non-FIN `DATA`, or `1xx` frames before closing with `ControlFrameLimitExceeded` (default `1_000`).";
+        max_informational_responses: u32 = 8, with_max_informational_responses, "Maximum consecutive `1xx` informational responses permitted per stream before rejecting with `ControlFrameLimitExceeded` (default `8`).";
+        max_total_buffered_bytes: usize = 4 * 1024 * 1024, with_max_total_buffered_bytes, "Maximum aggregate bytes buffered across all inbound and outbound bidirectional streams in `H3TransportDriver` (default `4 MiB`).";
     }
 }
 
@@ -88,9 +91,10 @@ doc_enum! {
 }
 
 compact_items! {
-#[derive(Clone, Copy, Debug)] struct RequestStreamState { body: BodyTracker, trailers_received: bool, trailers_pending: bool, awaiting_final_response: bool }
+#[derive(Clone, Copy, Debug)] struct RequestStreamState { body: BodyTracker, trailers_received: bool, trailers_pending: bool, awaiting_final_response: bool, informational_count: u32 }
 #[derive(Clone, Copy, Debug)] struct BlockedStreamMeta { fin: bool, level: EncryptionLevel, is_trailers: bool }
 #[derive(Clone, Debug, Default)] struct BlockedMetaQueue { queue: VecDeque<BlockedStreamMeta>, counted_unstarted: bool }
+#[derive(Clone, Copy, Debug)] struct PriorityEntry { prio: H3Priority, in_inactive: bool, prev: Option<u64>, next: Option<u64> }
 
 /// RFC 9114 HTTP/3 connection engine (server or client) integrating [`QuicLifecycle`],
 /// QPACK, `marbhttp-header-secure`, RFC 9218 priorities, and `content-length` / `max_body` enforcement.
@@ -98,8 +102,8 @@ compact_items! {
 pub struct H3Connection {
     config: H3Config, effective_header_sec: SecureConfig, lifecycle: QuicLifecycle, qpack: QpackDecoder, encoder: QpackEncoder, scratch: QpackScratch, decoder_stream_out: Vec<u8>, hdr_enc_buf: Vec<u8>,
     control_stream_id: Option<u64>, qpack_encoder_stream_id: Option<u64>, qpack_decoder_stream_id: Option<u64>, remote_settings_received: bool, peer_settings: PeerSettings, zero_rtt_peer_settings: Option<PeerSettings>,
-    peer_goaway_id: Option<u64>, local_goaway_id: Option<u64>, peer_max_push_id: Option<u64>, max_received_stream_id: Option<u64>, fast_stream: Option<(u64, RequestStreamState)>,
-    streams: IntMap<RequestStreamState>, request_methods: IntMap<RequestMethod>, stream_priorities: IntMap<H3Priority>, prio_order: VecDeque<u64>, blocked_meta: IntMap<BlockedMetaQueue>, blocked_unstarted: usize,
+    peer_goaway_id: Option<u64>, local_goaway_id: Option<u64>, peer_max_push_id: Option<u64>, max_received_stream_id: Option<u64>, control_frame_streak: u32, fast_stream: Option<(u64, RequestStreamState)>,
+    streams: IntMap<RequestStreamState>, request_methods: IntMap<RequestMethod>, stream_priorities: IntMap<PriorityEntry>, inactive_prio_list: Option<(u64, u64)>, blocked_meta: IntMap<BlockedMetaQueue>, blocked_unstarted: usize,
 }
 }
 
@@ -124,8 +128,8 @@ impl H3Connection {
             effective_header_sec: config.header_security.with_allow_extended_connect(config.enable_connect_protocol),
             qpack: QpackDecoder::new(config.qpack_max_table_capacity, config.qpack_blocked_streams), encoder, scratch: QpackScratch::new(), decoder_stream_out: Vec::new(), hdr_enc_buf: Vec::new(),
             lifecycle, config, control_stream_id: None, qpack_encoder_stream_id: None, qpack_decoder_stream_id: None, remote_settings_received: false,
-            peer_settings: PeerSettings::default(), zero_rtt_peer_settings: None, peer_goaway_id: None, local_goaway_id: None, peer_max_push_id: None, max_received_stream_id: None, fast_stream: None,
-            streams: IntMap::new(), request_methods: IntMap::new(), stream_priorities: IntMap::new(), prio_order: VecDeque::new(), blocked_meta: IntMap::new(), blocked_unstarted: 0,
+            peer_settings: PeerSettings::default(), zero_rtt_peer_settings: None, peer_goaway_id: None, local_goaway_id: None, peer_max_push_id: None, max_received_stream_id: None, control_frame_streak: 0, fast_stream: None,
+            streams: IntMap::new(), request_methods: IntMap::new(), stream_priorities: IntMap::new(), inactive_prio_list: None, blocked_meta: IntMap::new(), blocked_unstarted: 0,
         }
     }
     /// Creates a new [`H3Connection`] starting at [`EncryptionLevel::Initial`].
@@ -166,7 +170,7 @@ impl H3Connection {
         "Returns the number of currently active bidirectional request streams." => pub fn active_stream_count(&self) -> usize { self.streams.len() + usize::from(self.fast_stream.is_some()) };
         "Returns `true` if `stream_id` is currently tracked as an active bidirectional stream." => pub fn has_active_stream(&self, stream_id: u64) -> bool { self.get_stream(stream_id).is_some() };
         "Returns `true` if `stream_id` currently has a QPACK-blocked header block." => pub fn is_stream_blocked(&self, stream_id: u64) -> bool { self.qpack.is_stream_blocked(stream_id) };
-        "Returns the effective RFC 9218 [`H3Priority`] for `stream_id` (defaulting to [`H3Priority::DEFAULT`])." => pub fn stream_priority(&self, stream_id: u64) -> H3Priority { self.stream_priorities.get(stream_id).copied().unwrap_or(H3Priority::DEFAULT) };
+        "Returns the effective RFC 9218 [`H3Priority`] for `stream_id` (defaulting to [`H3Priority::DEFAULT`])." => pub fn stream_priority(&self, stream_id: u64) -> H3Priority { self.stream_priorities.get(stream_id).map_or(H3Priority::DEFAULT, |e| e.prio) };
         "Notifies the connection that a peer unidirectional stream was closed or reset, returning [`H3Error::ClosedCriticalStream`] for critical streams." => pub fn close_uni_stream(&self, stream_id: u64) -> Result<(), H3Error> { bail_if!([self.control_stream_id, self.qpack_encoder_stream_id, self.qpack_decoder_stream_id].contains(&Some(stream_id)), H3Error::ClosedCriticalStream); Ok(()) };
         "Internal closed check." => fn ensure_open(&self) -> Result<(), H3Error> { if self.lifecycle.is_closed() { Err(H3Error::ConnectionClosed) } else { Ok(()) } };
         "Internal stream lookup." => fn get_stream(&self, id: u64) -> Option<&RequestStreamState> { match self.fast_stream { Some((fid, ref st)) if fid == id => Some(st), _ if self.streams.is_empty() => None, _ => self.streams.get(id) } };
@@ -224,20 +228,25 @@ impl H3Connection {
         "Signals stream `FIN` on a bidirectional stream without an accompanying frame payload." => pub fn finish_request_stream(&mut self, stream_id: u64) -> Result<(), H3Error> { if let Some(entry) = self.remove_stream(stream_id) { bail_if!(entry.awaiting_final_response, H3Error::FrameUnexpected); entry.body.finish()?; } Ok(()) };
         "Processes a peer stream reset (`RESET_STREAM` / `STOP_SENDING`), releasing stream & QPACK blocked state and returning [`H3Event::StreamReset`]." => pub fn on_stream_reset(&mut self, stream_id: u64, error_code: H3ErrorCode) -> H3Event<'static> { self.reset_request_stream(stream_id); H3Event::StreamReset { stream_id, error_code } };
         "Releases state for a reset or aborted bidirectional stream without checking `content-length`, emitting a QPACK `StreamCancellation` if the stream was blocked." => pub fn reset_request_stream(&mut self, stream_id: u64) { self.remove_stream(stream_id); self.clear_stream_priority(stream_id); self.remove_blocked_meta(stream_id); if self.qpack.cancel_stream(stream_id) { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(stream_id), &mut self.decoder_stream_out); } };
-        "Releases stored RFC 9218 [`H3Priority`] metadata for `stream_id` once response scheduling is complete or the stream closes." => pub fn clear_stream_priority(&mut self, stream_id: u64) { if !self.stream_priorities.is_empty() { self.stream_priorities.remove(stream_id); } };
+        "Releases stored RFC 9218 [`H3Priority`] metadata for `stream_id` once response scheduling is complete or the stream closes." => pub fn clear_stream_priority(&mut self, stream_id: u64) { self.remove_stream_priority(stream_id); };
         "Drains the next QPACK-unblocked stream header block (if any), validating it and returning its [`H3Event`]." => pub fn poll_unblocked(&mut self) -> Option<Result<H3Event<'static>, H3Error>> { self.poll_unblocked_with_stream().map(|(_, res)| res) };
         "Internal mutable stream lookup." => fn get_stream_mut(&mut self, id: u64) -> Option<&mut RequestStreamState> { match self.fast_stream { Some((fid, ref mut st)) if fid == id => Some(st), _ if self.streams.is_empty() => None, _ => self.streams.get_mut(id) } };
         "Internal stream insertion (known-new fast path)." => fn insert_new_stream(&mut self, id: u64, state: RequestStreamState) {
             if self.fast_stream.is_none() { self.fast_stream = Some((id, state)); } else { self.streams.insert(id, state); }
+            if !self.stream_priorities.is_empty() { self.mark_prio_active(id); }
         };
         "Internal stream insertion." => fn insert_stream(&mut self, id: u64, state: RequestStreamState) {
             if self.get_stream(id).is_none() && !self.blocked_meta.is_empty() { if let Some(bm) = self.blocked_meta.get_mut(id) { if bm.counted_unstarted { bm.counted_unstarted = false; self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); } } }
             match self.fast_stream { Some((fid, ref mut st)) if fid == id => *st = state, None if self.streams.is_empty() || !self.streams.contains_key(id) => self.fast_stream = Some((id, state)), _ => { self.streams.insert(id, state); } }
+            if !self.stream_priorities.is_empty() { self.mark_prio_active(id); }
         };
         "Internal stream removal." => fn remove_stream(&mut self, id: u64) -> Option<RequestStreamState> {
             if !self.request_methods.is_empty() { self.request_methods.remove(id); }
-            if self.config.role == H3Role::Client && !self.stream_priorities.is_empty() { self.stream_priorities.remove(id); }
-            if self.fast_stream.as_ref().is_some_and(|(fid, _)| *fid == id) { self.fast_stream.take().map(|(_, st)| st) } else if self.streams.is_empty() { None } else { self.streams.remove(id) }
+            let removed = if self.fast_stream.as_ref().is_some_and(|(fid, _)| *fid == id) { self.fast_stream.take().map(|(_, st)| st) } else if self.streams.is_empty() { None } else { self.streams.remove(id) };
+            if !self.stream_priorities.is_empty() {
+                if self.config.role == H3Role::Client { self.remove_stream_priority(id); } else { self.mark_prio_inactive_if_unused(id); }
+            }
+            removed
         };
         "Internal push to blocked_meta." => fn push_blocked_meta(&mut self, stream_id: u64, meta: BlockedStreamMeta) {
             if let Some(bm) = self.blocked_meta.get_mut(stream_id) { bm.queue.push_back(meta); return; }
@@ -246,7 +255,12 @@ impl H3Connection {
             let mut queue = VecDeque::new(); queue.push_back(meta);
             self.blocked_meta.insert(stream_id, BlockedMetaQueue { queue, counted_unstarted });
         };
-        "Internal remove blocked_meta." => fn remove_blocked_meta(&mut self, stream_id: u64) { if let Some(bm) = self.blocked_meta.remove(stream_id) { if bm.counted_unstarted { self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); } } };
+        "Internal remove blocked_meta." => fn remove_blocked_meta(&mut self, stream_id: u64) {
+            if let Some(bm) = self.blocked_meta.remove(stream_id) {
+                if bm.counted_unstarted { self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1); }
+                if !self.stream_priorities.is_empty() { self.mark_prio_inactive_if_unused(stream_id); }
+            }
+        };
         "Internal pop blocked_meta." => fn pop_blocked_meta(&mut self, stream_id: u64) -> Option<BlockedStreamMeta> {
             let (meta, empty) = { let bm = self.blocked_meta.get_mut(stream_id)?; (bm.queue.pop_front(), bm.queue.is_empty()) };
             if empty { self.remove_blocked_meta(stream_id); }
@@ -293,20 +307,63 @@ impl H3Connection {
         if let Some(slot) = slot { bail_if!(slot.is_some(), H3Error::DuplicateCriticalStream); *slot = Some(stream_id); }
         Ok((stream_type, consumed))
     }
+    #[inline] fn note_control_frame(&mut self) -> Result<(), H3Error> {
+        let next = self.control_frame_streak.saturating_add(1);
+        bail_if!(next > self.config.max_control_frames, H3Error::ControlFrameLimitExceeded);
+        self.control_frame_streak = next;
+        Ok(())
+    }
+    #[inline] fn unlink_inactive_prio(&mut self, prev: Option<u64>, next: Option<u64>) {
+        if let Some(p) = prev { if let Some(pe) = self.stream_priorities.get_mut(p) { pe.next = next; } }
+        if let Some(n) = next { if let Some(ne) = self.stream_priorities.get_mut(n) { ne.prev = prev; } }
+        match (prev, next) {
+            (None, None) => self.inactive_prio_list = None,
+            (None, Some(n)) => if let Some(h) = self.inactive_prio_list.as_mut() { h.0 = n; },
+            (Some(p), None) => if let Some(h) = self.inactive_prio_list.as_mut() { h.1 = p; },
+            _ => {}
+        }
+    }
+    #[inline] fn push_inactive_prio(&mut self, stream_id: u64) {
+        let old_tail = self.inactive_prio_list.map(|(_, t)| t);
+        let Some(e) = self.stream_priorities.get_mut(stream_id) else { return };
+        if e.in_inactive { return; }
+        (e.in_inactive, e.prev, e.next) = (true, old_tail, None);
+        if let Some(t) = old_tail {
+            if let Some(te) = self.stream_priorities.get_mut(t) { te.next = Some(stream_id); }
+            self.inactive_prio_list.as_mut().unwrap().1 = stream_id;
+        } else {
+            self.inactive_prio_list = Some((stream_id, stream_id));
+        }
+    }
+    #[inline] fn mark_prio_active(&mut self, stream_id: u64) {
+        let Some((prev, next)) = self.stream_priorities.get_mut(stream_id).and_then(|e| {
+            if !e.in_inactive { return None; }
+            let links = (e.prev, e.next);
+            (e.in_inactive, e.prev, e.next) = (false, None, None);
+            Some(links)
+        }) else { return };
+        self.unlink_inactive_prio(prev, next);
+    }
+    #[inline] fn mark_prio_inactive_if_unused(&mut self, stream_id: u64) {
+        if self.get_stream(stream_id).is_none() && !self.is_stream_blocked(stream_id) { self.push_inactive_prio(stream_id); }
+    }
+    #[inline] fn remove_stream_priority(&mut self, stream_id: u64) {
+        if !self.stream_priorities.is_empty() {
+            if let Some(e) = self.stream_priorities.remove(stream_id) {
+                if e.in_inactive { self.unlink_inactive_prio(e.prev, e.next); }
+            }
+        }
+    }
     #[inline] fn record_stream_priority(&mut self, stream_id: u64, prio: H3Priority, override_existing: bool) {
         let cap = self.metadata_cap();
-        if self.stream_priorities.contains_key(stream_id) { if override_existing { self.stream_priorities.insert(stream_id, prio); } return; }
+        if let Some(e) = self.stream_priorities.get_mut(stream_id) { if override_existing { e.prio = prio; } return; }
         if self.stream_priorities.len() >= cap {
-            for _ in 0..self.prio_order.len() {
-                let Some(old_id) = self.prio_order.pop_front() else { break };
-                if !self.stream_priorities.contains_key(old_id) { continue; }
-                if self.get_stream(old_id).is_some() || self.is_stream_blocked(old_id) { self.prio_order.push_back(old_id); } else { self.stream_priorities.remove(old_id); break; }
-            }
-            if self.stream_priorities.len() >= cap { return; }
+            let Some((evict_id, _)) = self.inactive_prio_list else { return };
+            self.remove_stream_priority(evict_id);
         }
-        self.stream_priorities.insert(stream_id, prio);
-        if self.prio_order.len() > cap.saturating_mul(2) { self.prio_order.retain(|id| self.stream_priorities.contains_key(*id)); }
-        self.prio_order.push_back(stream_id);
+        let inactive = self.get_stream(stream_id).is_none() && !self.is_stream_blocked(stream_id);
+        self.stream_priorities.insert(stream_id, PriorityEntry { prio, in_inactive: false, prev: None, next: None });
+        if inactive { self.push_inactive_prio(stream_id); }
     }
     /// Processes a single HTTP/3 frame from the peer's Control stream (`0x00`), enforcing RFC 9114 §6.2.1 & role rules.
     pub fn feed_control_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H3Event<'a>, usize), H3Error> {
@@ -319,6 +376,7 @@ impl H3Connection {
             self.remote_settings_received = true;
             return Ok((H3Event::Settings(settings), consumed));
         }
+        self.note_control_frame()?;
         let event = match frame {
             H3Frame::Settings { .. } | H3Frame::Data { .. } | H3Frame::Headers { .. } | H3Frame::PushPromise { .. } => return Err(H3Error::FrameUnexpected),
             H3Frame::GoAway { id } => { bail_if!((self.config.role == H3Role::Client && (id & 0x03) != 0) || self.peer_goaway_id.is_some_and(|p| id > p), H3Error::IdError); self.peer_goaway_id = Some(id); H3Event::GoAway { id } }
@@ -372,35 +430,36 @@ impl H3Connection {
         if res.is_err() { self.reset_request_stream(stream_id); }
         Some((stream_id, res))
     }
+    #[inline(always)] fn check_bidi_stream(&self, stream_id: u64) -> Result<EncryptionLevel, H3Error> {
+        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
+        self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)
+    }
     /// Processes a single HTTP/3 frame from a client-initiated bidirectional stream (`stream_id % 4 == 0`).
     /// For [`H3Role::Server`] this decodes requests; for [`H3Role::Client`] this decodes 1xx/final responses.
     #[inline] pub fn feed_request_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
-        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
-        let level = self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)?;
+        let level = self.check_bidi_stream(stream_id)?;
         let (frame, consumed) = match parse_h3_request_frame(buf, self.config.max_frame_payload_size) { Ok(v) => v, Err(H3Error::Incomplete) => return Err(H3Error::Incomplete), Err(e) => { self.remove_stream(stream_id); return Err(e); } };
-        let is_last = fin && consumed == buf.len();
-        let event = match frame {
-            H3Frame::Headers { encoded_field_section } => self.handle_request_headers(stream_id, encoded_field_section, is_last, level)?,
-            H3Frame::Data { payload } => { self.handle_request_data(stream_id, payload, is_last)?; H3Event::Data { stream_id, data: payload, fin: is_last } }
-            H3Frame::Unknown { frame_type, .. } => { if is_last { self.finish_request_stream(stream_id)?; } H3Event::Ignored { frame_type, stream_id } }
-            _ => { self.remove_stream(stream_id); return Err(H3Error::FrameUnexpected); }
+        let (ft, payload) = match frame {
+            H3Frame::Headers { encoded_field_section } => (H3FrameType::Headers, encoded_field_section), H3Frame::Data { payload } => (H3FrameType::Data, payload),
+            H3Frame::Unknown { frame_type, payload } => (H3FrameType::Unknown(frame_type), payload), _ => { self.remove_stream(stream_id); return Err(H3Error::FrameUnexpected); }
         };
-        Ok((event, consumed))
+        Ok((self.dispatch_request_frame(stream_id, ft, payload, fin && consumed == buf.len(), level)?, consumed))
     }
-    #[inline] pub(crate) fn feed_request_frame_parsed<'a>(&mut self, stream_id: u64, frame_type: H3FrameType, payload: &'a [u8], is_last: bool) -> Result<H3Event<'a>, H3Error> {
-        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
-        let level = self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)?;
+    #[inline(always)] fn dispatch_request_frame<'a>(&mut self, stream_id: u64, frame_type: H3FrameType, payload: &'a [u8], is_last: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
         match frame_type {
             H3FrameType::Headers => self.handle_request_headers(stream_id, payload, is_last, level),
             H3FrameType::Data => { self.handle_request_data(stream_id, payload, is_last)?; Ok(H3Event::Data { stream_id, data: payload, fin: is_last }) }
-            H3FrameType::Unknown(frame_type) => { if is_last { self.finish_request_stream(stream_id)?; } Ok(H3Event::Ignored { frame_type, stream_id }) }
+            H3FrameType::Unknown(frame_type) => { self.note_control_frame()?; if is_last { self.finish_request_stream(stream_id)?; } Ok(H3Event::Ignored { frame_type, stream_id }) }
             _ => { self.remove_stream(stream_id); Err(H3Error::FrameUnexpected) }
         }
     }
+    #[inline] pub(crate) fn feed_request_frame_parsed<'a>(&mut self, stream_id: u64, frame_type: H3FrameType, payload: &'a [u8], is_last: bool) -> Result<H3Event<'a>, H3Error> {
+        let level = self.check_bidi_stream(stream_id)?;
+        self.dispatch_request_frame(stream_id, frame_type, payload, is_last, level)
+    }
     /// Delivers an incremental `DATA` frame payload chunk on a bidirectional stream without buffering the full frame.
     #[inline] pub fn feed_request_data_chunk<'a>(&mut self, stream_id: u64, data: &'a [u8], fin: bool) -> Result<H3Event<'a>, H3Error> {
-        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
-        let _ = self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)?;
+        let _ = self.check_bidi_stream(stream_id)?;
         self.handle_request_data(stream_id, data, fin)?;
         Ok(H3Event::Data { stream_id, data, fin })
     }
@@ -421,6 +480,7 @@ impl H3Connection {
         if self.config.role == H3Role::Server && !is_trailers { self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id))); }
         if is_trailers { if let Some(e) = self.get_stream_mut(stream_id) { e.trailers_pending = true; } }
         self.push_blocked_meta(stream_id, BlockedStreamMeta { fin, level, is_trailers });
+        if !self.stream_priorities.is_empty() { self.mark_prio_active(stream_id); }
         H3Event::HeadersBlocked { stream_id }
     }
     #[cold] #[inline(never)] fn emit_section_ack_cold(&mut self, stream_id: u64) { encode_decoder_instruction(QpackDecoderInstruction::SectionAck(stream_id), &mut self.decoder_stream_out); }
@@ -438,11 +498,21 @@ impl H3Connection {
         let head = validate_h3_response(&self.scratch, &self.config.header_security).inspect_err(|_| { self.remove_stream(stream_id); })?;
         if (100..200).contains(&head.status) {
             if fin { self.remove_stream(stream_id); return Err(H3Error::FrameUnexpected); }
-            if self.get_stream(stream_id).is_none() { self.insert_stream(stream_id, RequestStreamState { body: BodyTracker::new(None, self.config.max_body)?, trailers_received: false, trailers_pending: false, awaiting_final_response: true }); }
+            self.note_control_frame()?;
+            let max_info = self.config.max_informational_responses;
+            if let Some(entry) = self.get_stream_mut(stream_id) {
+                let next = entry.informational_count.saturating_add(1);
+                if next > max_info { self.remove_stream(stream_id); return Err(H3Error::ControlFrameLimitExceeded); }
+                entry.informational_count = next;
+            } else {
+                bail_if!(max_info == 0, H3Error::ControlFrameLimitExceeded);
+                self.insert_stream(stream_id, RequestStreamState { body: BodyTracker::new(None, self.config.max_body)?, trailers_received: false, trailers_pending: false, awaiting_final_response: true, informational_count: 1 });
+            }
             return Ok(H3Event::InformationalResponse { stream_id, head });
         }
+        self.control_frame_streak = 0;
         let body = BodyTracker::new(expected_response_body_len(head.status, head.content_length, self.request_methods.get(stream_id).copied().unwrap_or(RequestMethod::Other)), self.config.max_body).map_err(H3Error::from).inspect_err(|_| { self.remove_stream(stream_id); })?;
-        if fin { self.remove_stream(stream_id); body.finish()?; } else if let Some(e) = self.get_stream_mut(stream_id) { (e.body, e.trailers_received, e.trailers_pending, e.awaiting_final_response) = (body, false, false, false); } else { self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false }); }
+        if fin { self.remove_stream(stream_id); body.finish()?; } else if let Some(e) = self.get_stream_mut(stream_id) { (e.body, e.trailers_received, e.trailers_pending, e.awaiting_final_response) = (body, false, false, false); } else { self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false, informational_count: 0 }); }
         Ok(H3Event::Response { stream_id, head, fin })
     }
     #[inline(never)] fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
@@ -469,13 +539,26 @@ impl H3Connection {
         let body = BodyTracker::new(head.content_length, self.config.max_body)?;
         if fin { body.finish()?; }
         if let Some(prio_span) = priority { self.record_header_priority_cold(stream_id, prio_span); }
+        self.control_frame_streak = 0;
         if !fin {
-            let st = RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false };
+            let st = RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false, informational_count: 0 };
             if is_new { self.insert_new_stream(stream_id, st); } else { self.insert_stream(stream_id, st); }
         }
         Ok(H3Event::RequestHeaders { stream_id, head, fin, level })
     }
     #[inline] fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+        if data.is_empty() && !fin { self.note_control_frame()?; }
+        else if self.control_frame_streak > 0 && data.len() >= 64 { self.control_frame_streak = self.control_frame_streak.saturating_sub((data.len() >> 6).min(u32::MAX as usize) as u32); }
+        if fin {
+            if let Some((fid, mut st)) = self.fast_stream.filter(|&(fid, ref st)| fid == stream_id && !st.trailers_received && !st.trailers_pending && !st.awaiting_final_response) {
+                self.fast_stream = None;
+                if !self.request_methods.is_empty() { self.request_methods.remove(fid); }
+                if !self.stream_priorities.is_empty() {
+                    if self.config.role == H3Role::Client { self.remove_stream_priority(fid); } else { self.mark_prio_inactive_if_unused(fid); }
+                }
+                st.body.push(data.len())?; st.body.finish()?; return Ok(());
+            }
+        }
         let Some(entry) = self.get_stream_mut(stream_id) else { return Err(H3Error::FrameUnexpected) };
         let had_pending_trl = entry.trailers_pending;
         let res = if entry.trailers_received || had_pending_trl || entry.awaiting_final_response { Err(H3Error::FrameUnexpected) } else { entry.body.push(data.len()).and_then(|()| if fin { entry.body.finish() } else { Ok(()) }).map_err(Into::into) };
@@ -575,7 +658,7 @@ pub mod transport {
     #[derive(Clone, Debug)]
     pub struct H3TransportDriver {
         conn: H3Connection, unknown_uni_streams: IntSet, pending_uni_types: IntMap<([u8; 8], u8)>,
-        control_buf: CursorBuf, qpack_enc_buf: CursorBuf, qpack_dec_buf: CursorBuf, bidi_streams: IntMap<BidiStreamState>, unstarted_bidi: usize,
+        control_buf: CursorBuf, qpack_enc_buf: CursorBuf, qpack_dec_buf: CursorBuf, bidi_streams: IntMap<BidiStreamState>, unstarted_bidi: usize, total_stream_buf_bytes: usize,
         pending_control_out: CursorBuf, pending_encoder_out: CursorBuf, pending_decoder_out: CursorBuf, pending_bidi_out: IntMap<PendingBidiOut>,
         prio_heads: [Option<(u64, u64)>; 8], prio_mask: u8, stalled_buf: Vec<(u8, u64)>, unblocked_buf: Vec<u64>, tx_wire_buf: Vec<u8>, tx_enc_buf: Vec<u8>,
         local_control_stream_id: Option<u64>, local_qpack_encoder_stream_id: Option<u64>, local_qpack_encoder_opened: bool,
@@ -587,7 +670,7 @@ pub mod transport {
         pub fn new(conn: H3Connection) -> Self {
             Self {
                 conn, unknown_uni_streams: IntSet::new(), pending_uni_types: IntMap::new(), control_buf: CursorBuf::default(), qpack_enc_buf: CursorBuf::default(), qpack_dec_buf: CursorBuf::default(),
-                bidi_streams: IntMap::new(), unstarted_bidi: 0, pending_control_out: CursorBuf::default(), pending_encoder_out: CursorBuf::default(), pending_decoder_out: CursorBuf::default(),
+                bidi_streams: IntMap::new(), unstarted_bidi: 0, total_stream_buf_bytes: 0, pending_control_out: CursorBuf::default(), pending_encoder_out: CursorBuf::default(), pending_decoder_out: CursorBuf::default(),
                 pending_bidi_out: IntMap::new(), prio_heads: [None; 8], prio_mask: 0, stalled_buf: Vec::new(), unblocked_buf: Vec::new(), tx_wire_buf: Vec::new(), tx_enc_buf: Vec::new(), local_control_stream_id: None,
                 local_qpack_encoder_stream_id: None, local_qpack_encoder_opened: false, local_qpack_decoder_stream_id: None, local_qpack_decoder_opened: false,
             }
@@ -597,11 +680,13 @@ pub mod transport {
             "Returns the configured local Control stream ID, if set." => pub const fn local_control_stream_id(&self) -> Option<u64> { self.local_control_stream_id };
             "Returns the configured local QPACK encoder stream ID, if set." => pub const fn local_qpack_encoder_stream_id(&self) -> Option<u64> { self.local_qpack_encoder_stream_id };
             "Returns the configured local QPACK decoder stream ID, if set." => pub const fn local_qpack_decoder_stream_id(&self) -> Option<u64> { self.local_qpack_decoder_stream_id };
+            "Returns the aggregate bytes currently buffered across all inbound and outbound bidirectional streams." => pub const fn buffered_stream_bytes(&self) -> usize { self.total_stream_buf_bytes };
         }
         pub_getters! {
             "Returns the number of currently tracked non-critical/pending unidirectional streams." => pub fn tracked_uni_stream_count(&self) -> usize { self.unknown_uni_streams.len() + self.pending_uni_types.len() };
             "Returns `true` if any outbound control, QPACK, or bidirectional stream bytes are queued awaiting QUIC flow control." => pub fn has_pending_writes(&self) -> bool { !self.pending_control_out.is_empty() || !self.pending_encoder_out.is_empty() || !self.pending_decoder_out.is_empty() || !self.pending_bidi_out.is_empty() };
             "Internal frame buffer limit." => fn max_frame_buf(&self) -> usize { self.conn.config().max_frame_payload_size.saturating_add(FRAME_HEADER_OVERHEAD) };
+            "Internal aggregate bidirectional stream buffer limit." => fn max_total_stream_buf(&self) -> usize { self.conn.config().max_total_buffered_bytes };
             "Internal QPACK encoder buffer limit." => fn max_qpack_buf(&self) -> usize { self.conn.config().qpack_max_table_capacity.max(4096).saturating_mul(2).saturating_add(FRAME_HEADER_OVERHEAD) };
             "Internal unstarted buffered bidi stream count in O(1)." => fn unstarted_bidi_count(&self) -> usize { self.unstarted_bidi };
             "Internal known uni stream lookup." => fn known_uni_type(&self, stream_id: u64) -> Option<UniStreamType> {
@@ -627,7 +712,16 @@ pub mod transport {
             if let Some(n) = next { if let Some(ne) = self.pending_bidi_out.get_mut(n) { ne.prev = prev; } }
             match (prev, next) { (None, None) => { self.prio_heads[u] = None; self.prio_mask &= !(1u8 << u); } (None, Some(n)) => if let Some(h) = self.prio_heads[u].as_mut() { h.0 = n; }, (Some(p), None) => if let Some(h) = self.prio_heads[u].as_mut() { h.1 = p; }, _ => {} }
         }
-        #[inline] fn remove_pending_bidi_out(&mut self, stream_id: u64) { if let Some(e) = self.pending_bidi_out.remove(stream_id) { if e.in_prio_queue { self.unlink_prio(e.queued_urgency as usize, e.prev, e.next); } } }
+        #[inline] fn insert_pending_bidi_out(&mut self, stream_id: u64, entry: PendingBidiOut) {
+            self.total_stream_buf_bytes = self.total_stream_buf_bytes.saturating_add(entry.buf.len());
+            if let Some(prev) = self.pending_bidi_out.insert(stream_id, entry) { self.total_stream_buf_bytes = self.total_stream_buf_bytes.saturating_sub(prev.buf.len()); }
+        }
+        #[inline] fn take_pending_bidi_out(&mut self, stream_id: u64) -> Option<PendingBidiOut> {
+            let e = self.pending_bidi_out.remove(stream_id)?;
+            self.total_stream_buf_bytes = self.total_stream_buf_bytes.saturating_sub(e.buf.len());
+            Some(e)
+        }
+        #[inline] fn remove_pending_bidi_out(&mut self, stream_id: u64) { if let Some(e) = self.take_pending_bidi_out(stream_id) { if e.in_prio_queue { self.unlink_prio(e.queued_urgency as usize, e.prev, e.next); } } }
         #[inline] fn push_prio(&mut self, u: usize, stream_id: u64) {
             let old_tail = self.prio_heads[u].map(|(_, t)| t);
             let Some(e) = self.pending_bidi_out.get_mut(stream_id) else { return };
@@ -637,7 +731,7 @@ pub mod transport {
             self.prio_mask |= 1u8 << u;
         }
         #[inline] fn pop_prio(&mut self, u: usize) -> Option<(u64, PendingBidiOut)> {
-            let (sid, _) = self.prio_heads[u]?; let mut e = self.pending_bidi_out.remove(sid)?;
+            let (sid, _) = self.prio_heads[u]?; let mut e = self.take_pending_bidi_out(sid)?;
             self.unlink_prio(u, e.prev, e.next); (e.in_prio_queue, e.prev, e.next) = (false, None, None); Some((sid, e))
         }
         #[inline] fn requeue_stalled(&mut self) { let mut s = core::mem::take(&mut self.stalled_buf); for &(u, id) in &s { self.push_prio(u as usize, id); } s.clear(); self.stalled_buf = s; }
@@ -645,12 +739,21 @@ pub mod transport {
             let unstarted = !self.conn.has_active_stream(stream_id);
             st.counted_unstarted = unstarted;
             if unstarted { self.unstarted_bidi += 1; }
-            if let Some(prev) = self.bidi_streams.insert(stream_id, st) { if prev.counted_unstarted { self.unstarted_bidi = self.unstarted_bidi.saturating_sub(1); } }
+            self.total_stream_buf_bytes = self.total_stream_buf_bytes.saturating_add(st.buf.len());
+            if let Some(prev) = self.bidi_streams.insert(stream_id, st) {
+                if prev.counted_unstarted { self.unstarted_bidi = self.unstarted_bidi.saturating_sub(1); }
+                self.total_stream_buf_bytes = self.total_stream_buf_bytes.saturating_sub(prev.buf.len());
+            }
         }
         #[inline] fn remove_bidi_stream(&mut self, stream_id: u64) -> Option<BidiStreamState> {
             let prev = self.bidi_streams.remove(stream_id)?;
             if prev.counted_unstarted { self.unstarted_bidi = self.unstarted_bidi.saturating_sub(1); }
+            self.total_stream_buf_bytes = self.total_stream_buf_bytes.saturating_sub(prev.buf.len());
             Some(prev)
+        }
+        #[inline] fn check_stream_buf_cap(&self, cur_len: usize, add_len: usize) -> Result<(), H3Error> {
+            bail_if!(self.total_stream_buf_bytes.saturating_add(cur_len).saturating_add(add_len) > self.max_total_stream_buf(), H3Error::FrameTooLarge);
+            Ok(())
         }
         #[inline] fn enqueue_prio(&mut self, stream_id: u64) { let u = self.conn.stream_priority(stream_id).urgency.min(7) as usize; self.push_prio(u, stream_id); }
         fn flush_uni_queue<T: QuicTransport>(transport: &mut T, stream_id: u64, queue: &mut CursorBuf) -> Result<usize, H3Error> {
@@ -680,14 +783,14 @@ pub mod transport {
         }
         fn send_or_queue_bidi<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, data: &[u8], fin: bool, error_on_zero_fresh: bool) -> Result<usize, H3Error> {
             let max_buf = self.max_frame_buf();
-            if let Some(mut entry) = self.pending_bidi_out.remove(stream_id) {
+            if let Some(mut entry) = self.take_pending_bidi_out(stream_id) {
                 if entry.in_prio_queue { self.unlink_prio(entry.queued_urgency as usize, entry.prev, entry.next); (entry.in_prio_queue, entry.prev, entry.next) = (false, None, None); }
-                let total = match Self::flush_bidi_entry(transport, stream_id, &mut entry.buf, &mut entry.fin) { Ok(n) => n, Err(e) => { self.pending_bidi_out.insert(stream_id, entry); self.enqueue_prio(stream_id); return Err(e); } };
+                let total = match Self::flush_bidi_entry(transport, stream_id, &mut entry.buf, &mut entry.fin) { Ok(n) => n, Err(e) => { self.insert_pending_bidi_out(stream_id, entry); self.enqueue_prio(stream_id); return Err(e); } };
                 if !entry.buf.is_empty() || entry.fin {
-                    if let Err(e) = entry.buf.append(data, max_buf) { self.pending_bidi_out.insert(stream_id, entry); self.enqueue_prio(stream_id); return Err(e); }
+                    if let Err(e) = self.check_stream_buf_cap(entry.buf.len(), data.len()).and_then(|()| entry.buf.append(data, max_buf)) { self.insert_pending_bidi_out(stream_id, entry); self.enqueue_prio(stream_id); return Err(e); }
                     entry.fin |= fin;
                     let flush_res = Self::flush_bidi_entry(transport, stream_id, &mut entry.buf, &mut entry.fin);
-                    if !entry.buf.is_empty() || entry.fin { self.pending_bidi_out.insert(stream_id, entry); self.enqueue_prio(stream_id); } else if fin { self.conn.clear_stream_priority(stream_id); }
+                    if !entry.buf.is_empty() || entry.fin { self.insert_pending_bidi_out(stream_id, entry); self.enqueue_prio(stream_id); } else if fin { self.conn.clear_stream_priority(stream_id); }
                     return Ok(total + flush_res?);
                 }
             }
@@ -697,8 +800,9 @@ pub mod transport {
                 match transport.send_bidi_stream(stream_id, &data[sent..], fin) {
                     Ok(0) => {
                         bail_if!(sent == 0 && error_on_zero_fresh, H3Error::BufferTooSmall); bail_if!(self.pending_bidi_out.len() >= self.conn.metadata_cap(), H3Error::MaxConcurrentStreamsExceeded);
+                        self.check_stream_buf_cap(0, data.len() - sent)?;
                         let mut q = CursorBuf::default(); q.append(&data[sent..], max_buf)?;
-                        self.pending_bidi_out.insert(stream_id, PendingBidiOut { buf: q, fin, in_prio_queue: false, queued_urgency: 0, prev: None, next: None });
+                        self.insert_pending_bidi_out(stream_id, PendingBidiOut { buf: q, fin, in_prio_queue: false, queued_urgency: 0, prev: None, next: None });
                         self.enqueue_prio(stream_id); break;
                     }
                     Ok(n) => sent = sent.saturating_add(n).min(data.len()), Err(_) => return Err(H3Error::ConnectionClosed),
@@ -719,13 +823,13 @@ pub mod transport {
                     let u = self.prio_mask.trailing_zeros() as usize;
                     let Some((sid, mut entry)) = self.pop_prio(u) else { self.prio_mask &= !(1u8 << u); continue; };
                     let prio = self.conn.stream_priority(sid); let actual_u = prio.urgency.min(7) as usize;
-                    if actual_u != u { self.pending_bidi_out.insert(sid, entry); self.push_prio(actual_u, sid); continue; }
+                    if actual_u != u { self.insert_pending_bidi_out(sid, entry); self.push_prio(actual_u, sid); continue; }
                     let had_fin = entry.fin;
                     let step = if prio.incremental { Self::flush_bidi_step(transport, sid, &mut entry.buf, &mut entry.fin) } else { Self::flush_bidi_entry(transport, sid, &mut entry.buf, &mut entry.fin).map(|n| (n, false)) };
                     let remaining = !entry.buf.is_empty() || entry.fin;
                     match step {
-                        Ok((n, progressed)) => { total += n; if remaining { self.pending_bidi_out.insert(sid, entry); if progressed { self.push_prio(u, sid); } else { self.stalled_buf.push((u as u8, sid)); } } else if had_fin { self.conn.clear_stream_priority(sid); } }
-                        Err(e) => { if remaining { self.pending_bidi_out.insert(sid, entry); self.stalled_buf.push((u as u8, sid)); } self.requeue_stalled(); return Err(e); }
+                        Ok((n, progressed)) => { total += n; if remaining { self.insert_pending_bidi_out(sid, entry); if progressed { self.push_prio(u, sid); } else { self.stalled_buf.push((u as u8, sid)); } } else if had_fin { self.conn.clear_stream_priority(sid); } }
+                        Err(e) => { if remaining { self.insert_pending_bidi_out(sid, entry); self.stalled_buf.push((u as u8, sid)); } self.requeue_stalled(); return Err(e); }
                     }
                 }
                 self.requeue_stalled();
@@ -847,14 +951,14 @@ pub mod transport {
         fn drain_bidi_state<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, stream_id: u64, mut st: BidiStreamState, data: &[u8], fin: bool, on_event: &mut F) -> Result<(), H3Error> {
             let max_buf = self.max_frame_buf();
             if self.conn.is_stream_blocked(stream_id) {
-                if !data.is_empty() { st.buf.append(data, max_buf).inspect_err(|_| self.conn.reset_request_stream(stream_id))?; }
+                if !data.is_empty() { self.check_stream_buf_cap(st.buf.len(), data.len()).and_then(|()| st.buf.append(data, max_buf)).inspect_err(|_| self.conn.reset_request_stream(stream_id))?; }
                 st.pending_fin |= fin; self.insert_bidi_stream(stream_id, st); return Ok(());
             }
             let use_buf = !st.buf.is_empty();
-            if use_buf { st.buf.append(data, max_buf).inspect_err(|_| self.conn.reset_request_stream(stream_id))?; }
+            if use_buf { self.check_stream_buf_cap(st.buf.len(), data.len()).and_then(|()| st.buf.append(data, max_buf)).inspect_err(|_| self.conn.reset_request_stream(stream_id))?; }
             let had_data = !data.is_empty() || use_buf;
             let (pos, blocked) = Self::drain_bidi_slice(&mut self.conn, stream_id, if use_buf { st.buf.as_slice() } else { data }, fin, &mut st.remaining_data, on_event).inspect_err(|_| self.conn.reset_request_stream(stream_id))?;
-            if use_buf { st.buf.consume(pos); } else if pos < data.len() { st.buf.append(&data[pos..], max_buf).inspect_err(|_| self.conn.reset_request_stream(stream_id))?; }
+            if use_buf { st.buf.consume(pos); } else if pos < data.len() { self.check_stream_buf_cap(0, data.len() - pos).and_then(|()| st.buf.append(&data[pos..], max_buf)).inspect_err(|_| self.conn.reset_request_stream(stream_id))?; }
             if blocked { st.pending_fin = fin; self.insert_bidi_stream(stream_id, st); return Ok(()); }
             if !st.buf.is_empty() || st.remaining_data > 0 { if fin { self.conn.reset_request_stream(stream_id); return Err(H3Error::FrameError); } self.insert_bidi_stream(stream_id, st); }
             else if fin && !had_data { self.conn.finish_request_stream(stream_id)?; }

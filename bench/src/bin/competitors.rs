@@ -1,22 +1,20 @@
 use std::hint::black_box;
 use std::io::Write as _;
-use std::time::Duration;
 
 use bench::parser_competitors::{
-    bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser, chumsky_range_parser, chumsky_uri_parser, parse_chumsky_range_with, parse_chumsky_uri_with, parse_nom_range, parse_nom_uri,
-    parse_pest_range, parse_pest_uri, parse_winnow_range, parse_winnow_uri,
+    bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser, chumsky_range_parser, chumsky_uri_parser, parse_chumsky_usize_with, parse_nom_range, parse_nom_uri, parse_pest_range, parse_pest_uri,
+    parse_winnow_range, parse_winnow_uri,
 };
+use bench::timing::{print_tsv_row, EXT_BATCH, EXT_ROUND, EXT_ROUNDS, EXT_WARMUP, TSV_HEADER};
 use bench::{
     baseline_usage_options, bench_ns_per_iter, build_chunked_payload, build_chunked_payload_with_trailers, build_http_request_payloads, die_arg, eager_chunked_len as eager_c, eager_secure_chunked_len as eager_sc,
-    export_manifest_payloads, finish_or_exit, gib_per_sec, items, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, parse_proto_args, preload_baseline, run_step_full,
-    BenchReport, BenchRole, ManifestPayload, ProtoCli,
+    export_manifest_payloads, finish_or_exit, gib_per_sec, items, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_range as marb_range, parse_marb_secure, parse_proto_args,
+    preload_baseline, run_step_full, BenchReport, BenchRole, ManifestPayload, ProtoCli,
 };
 use marbhttp_body::{decode_chunked_with, BodyConfig, ChunkedDecoder};
 use marbhttp_body_secure::{decode_secure_chunked_with, validate_trailers, SecureBodyConfig, SecureChunkedDecoder};
 use marbhttp_header_secure::SecureConfig;
 
-const WU: Duration = Duration::from_millis(30);
-const RD: Duration = Duration::from_millis(60);
 const TRL: &[u8] =
     b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nX-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\nServer-Timing: db;dur=53, app;dur=47.2\r\n";
 
@@ -35,13 +33,12 @@ dec_c!(dec_hp_c => httparse; dec_nx_c => ntex_httparse);
 
 items! {
     struct Res { name: &'static str, ns: f64, mr: f64, gib: f64, role: BenchRole }
-    fn rb(name: &'static str, pb: usize, role: BenchRole, f: impl FnMut() -> usize) -> Res { let ns = bench_ns_per_iter(WU, RD, 5, 64, f); Res { name, ns, mr: 1e3 / ns, gib: gib_per_sec(pb, ns), role } }
+    fn rb(name: &'static str, pb: usize, role: BenchRole, f: impl FnMut() -> usize) -> Res { let ns = bench_ns_per_iter(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, f); Res { name, ns, mr: 1e3 / ns, gib: gib_per_sec(pb, ns), role } }
     #[derive(Clone, Copy, PartialEq, Eq)] enum Mode { Tsv, Md, Json }
     struct Sink { mode: Mode, report: BenchReport }
     #[inline] fn hp_resp(b: &[u8]) -> usize { let mut h = [httparse::EMPTY_HEADER; 64]; let mut r = httparse::Response::new(&mut h); match r.parse(b) { Ok(httparse::Status::Complete(n)) => n + r.headers.len(), _ => 0 } }
     #[inline] fn marb_resp(b: &[u8], out: &mut marbhttp_header::span::Response) -> usize { marbhttp_header::span::parse_response(b, out).map_or(0, |n| n + out.count) }
     #[inline] fn marb_resp_sec(b: &[u8], out: &mut marbhttp_header::span::Response, cfg: &SecureConfig) -> usize { match marbhttp_header::span::parse_response_secure(b, out, cfg) { Ok(marbhttp_header::span::SecureResponseStatus::Complete(o)) => (black_box(o), o.consumed + o.header_count).1, _ => 0 } }
-    #[inline] fn marb_range(v: &[u8]) -> usize { let mut sp = [marbhttp_header::range::ByteRangeSpec::From(0); 8]; marbhttp_header::range::parse_byte_ranges_into(v, &mut sp).unwrap_or(0) }
     #[inline] fn hp_range(b: &[u8]) -> usize { let mut h = [httparse::EMPTY_HEADER; 16]; let mut r = httparse::Request::new(&mut h); matches!(r.parse(b), Ok(httparse::Status::Complete(_))).then(|| r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("Range")).map_or(0, |h| http_range_header::parse_range_header(std::str::from_utf8(h.value).unwrap()).map_or(0, |x| x.len()))).unwrap_or(0) }
     #[inline] fn dec_hp_ct(b: &[u8]) -> (usize, usize) { chunk_loop(b, sz!(httparse), |b, p, t| { let mut tr = [httparse::EMPTY_HEADER; 16]; match httparse::parse_headers(&b[p..], &mut tr) { Ok(httparse::Status::Complete((c, ps))) if p + c == b.len() => (black_box(ps), (t, ps.len())).1, _ => (0, 0) } }) }
     #[inline] fn dec_nx_ct(b: &[u8]) -> (usize, usize) { chunk_loop(b, sz!(ntex_httparse), |b, p, t| match ntex_hdrs::<16>(b, p) { Some((end, cnt)) if end == b.len() => (t, cnt), _ => (0, 0) }) }
@@ -75,7 +72,7 @@ items! {
     impl Sink {
         fn u(&mut self, meta: [&str; 5], wb: usize, rows: &[Res]) {
             let [k, l, kp, hdr, base_l] = meta;
-            if self.mode == Mode::Tsv { return rows.iter().for_each(|r| println!("{k}\t{l}\t{}\t{wb}\t{:.3}\t{:.4}\t{:.4}\tok", r.name, r.ns, r.mr, r.gib)); }
+            if self.mode == Mode::Tsv { return rows.iter().for_each(|r| print_tsv_row(k, l, r.name, wb, r.ns)); }
             rows.iter().for_each(|r| self.report.push_with_role(format!("{kp}/{}", r.name), wb, r.ns, r.role));
             if self.mode == Mode::Md {
                 let base = rows[0].ns;
@@ -151,8 +148,8 @@ items! {
         verify_all(&reqs, &resps, &[("chunk-small", &csw, csb, None), ("chunk-large", &clw, clb, None), ("chunk-small-trailers", &cstw, cstb, Some(3)), ("chunk-large-trailers", &cltw, cltb, Some(3))]);
         let mode = if cli.tsv { Mode::Tsv } else if cli.base.json { Mode::Json } else { Mode::Md };
         let mut sink = Sink { mode, report: BenchReport::new("competitors") };
-        if mode == Mode::Tsv { println!("{}", bench::timing::TSV_HEADER); }
-        else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + 5 rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", WU.as_millis(), RD.as_millis()); }
+        if mode == Mode::Tsv { println!("{TSV_HEADER}"); }
+        else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + {EXT_ROUNDS} rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", EXT_WARMUP.as_millis(), EXT_ROUND.as_millis()); }
         let (g, rf, mut sum, mut comb_sum) = (BenchRole::Gated, BenchRole::Reference, Vec::new(), Vec::new());
         let chumsky_p = chumsky_http1_parser();
         for (lbl, buf) in &reqs {
@@ -222,7 +219,7 @@ items! {
             rb("nom-range", rvl, rf, || parse_nom_range(black_box(rval.as_bytes()))),
             rb("winnow-range", rvl, rf, || parse_winnow_range(black_box(rval.as_bytes()))),
             rb("pest-range", rvl, rf, || parse_pest_range(black_box(rval.as_bytes()))),
-            rb("chumsky-range", rvl, rf, || parse_chumsky_range_with(&chumsky_range_p, black_box(rval.as_bytes()))),
+            rb("chumsky-range", rvl, rf, || parse_chumsky_usize_with(&chumsky_range_p, black_box(rval.as_bytes()))),
         ];
         sink.u(["range", "range-val", "range/range-val", &format!("Range Header Value Parsing ({rvl}B)"), "marb-range"], rvl, &val_rows);
         if mode == Mode::Md { println!("\n## 6. URI / Authority Parsing (marbhttp vs nom / winnow / pest / chumsky)"); }
@@ -236,14 +233,14 @@ items! {
             let ul = ubytes.len();
             let fast = marbhttp_header::uri::parse_target_bytes(ubytes);
             assert!(fast.is_ok() && fast == marbhttp_header_secure::uri::parse_target_bytes(ubytes), "{ulbl}");
-            assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_uri_with(&chumsky_uri_p, ubytes)), (ul, ul, ul, ul), "{ulbl}");
+            assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_usize_with(&chumsky_uri_p, ubytes)), (ul, ul, ul, ul), "{ulbl}");
             let urows = [
                 rb("marb-uri", ul, g, || usize::from(marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
                 rb("marb-uri-sec", ul, g, || usize::from(marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
                 rb("nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))),
                 rb("winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))),
                 rb("pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))),
-                rb("chumsky-uri", ul, rf, || parse_chumsky_uri_with(&chumsky_uri_p, black_box(ubytes))),
+                rb("chumsky-uri", ul, rf, || parse_chumsky_usize_with(&chumsky_uri_p, black_box(ubytes))),
             ];
             sink.u(["uri", ulbl, &format!("uri/{ulbl}"), &format!("{ulbl} ({ul}B)"), "marb-uri"], ul, &urows);
         }

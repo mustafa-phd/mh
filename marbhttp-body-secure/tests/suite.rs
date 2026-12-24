@@ -1,86 +1,54 @@
+#[path = "../../marbhttp-body/tests/common/mod.rs"]
+mod common;
+
+use common::*;
 use marbhttp_body_secure::*;
 use marbhttp_header_secure::{SecureMetadata as SM, SecureOutcome as SO, SecureResponseOutcome as SRO, Span};
 use {RequestMethod as M, SecureBodyConfig as C, SecureBodyError as E, SecureFraming as F};
 
-type Run = (Vec<u8>, usize, Vec<u8>);
-
-fn drive<D>(d: &mut D, w: &[u8], rs: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, mut eof: impl FnMut(&mut D) -> Result<(), E>) -> Result<Run, E> {
-    let (mut cur, mut avail, mut body) = (0, if rs == 1 { 0 } else { rs.min(w.len()) }, Vec::new());
-    loop {
-        match step(d, &w[cur..avail])? {
-            Step::Data { data, consumed } => {
-                body.extend_from_slice(data);
-                (cur, avail) = (cur + consumed, avail.max(cur + consumed));
-            }
-            Step::End { trailers, consumed } => return Ok((body, cur + consumed, trailers.to_vec())),
-            Step::Incomplete { consumed } => {
-                (cur, avail) = (cur + consumed, avail.max(cur + consumed));
-                if consumed == 0 {
-                    if avail >= w.len() {
-                        eof(d)?;
-                        return Ok((body, cur, Vec::new()));
-                    }
-                    avail = avail.saturating_add(rs).min(w.len());
-                }
-            }
-        }
-    }
-}
-
-fn drive_ch(w: &[u8], c: C, rs: usize) -> Result<Run, E> {
-    let mut d = SecureChunkedDecoder::new(c);
-    let r = drive(&mut d, w, rs, SecureChunkedDecoder::step, |_| Err(E::Incomplete))?;
-    assert!(d.is_done() && d.wire_read() == r.1 as u64 && d.total_read() == r.1 as u64 && d.finish_eof() == Ok(()));
-    Ok(r)
-}
-
-fn drive_uni(d: &mut SecureBodyDecoder, w: &[u8], rs: usize, eof: bool) -> Result<Run, E> {
-    let r = drive(d, w, rs, SecureBodyDecoder::step, |d| if eof { d.finish_eof() } else { Err(E::Incomplete) })?;
-    assert!(d.is_done() && d.total_decoded() == r.0.len() as u64 && d.wire_read() == r.1 as u64 && d.remaining() == Some(0) && !d.needs_eof() && d.finish_eof() == Ok(()));
-    Ok(r)
-}
-
-fn drive_ip(w: &[u8], c: C, rs: usize) -> Result<Run, E> {
-    let (mut d, mut work, mut body, mut src, mut tot) = (SecureInPlaceChunkedDecoder::new(c), Vec::new(), Vec::new(), 0, 0);
-    loop {
-        if src < w.len() {
-            let n = (src + rs).min(w.len());
-            work.extend_from_slice(&w[src..n]);
-            src = n;
-        }
-        match d.step(&mut work)? {
-            InPlaceStep::Incomplete { written, consumed } => {
-                body.extend_from_slice(&work[..written]);
-                work.drain(..consumed);
-                tot += consumed;
-                if src >= w.len() && consumed == 0 {
-                    return Err(E::Incomplete);
-                }
-            }
-            InPlaceStep::End { written, consumed, trailers_start: ts, trailers_end: te } => {
-                assert!(written <= ts && ts <= te && te <= consumed && d.is_done() && d.finish_eof() == Ok(()));
-                body.extend_from_slice(&work[..written]);
-                return Ok((body, tot + consumed, work[ts..te].to_vec()));
-            }
-        }
-    }
-}
-
-fn all_err(w: &[u8], c: C, e: E) {
-    let mut u = SecureBodyDecoder::new(F::Chunked, c).unwrap();
-    assert_eq!(
-        [
-            decode_secure_chunked_with(w, &c, |_| {}).unwrap_err(),
-            decode_secure_chunked_with_trailers(w, &c, |_| {}).unwrap_err(),
-            drive_ch(w, c, usize::MAX).unwrap_err(),
-            drive_ch(w, c, 1).unwrap_err(),
-            decode_secure_chunked_in_place(&mut w.to_vec(), &c).unwrap_err(),
-            drive_ip(w, c, 1).unwrap_err(),
-            drive_uni(&mut u, w, usize::MAX, false).unwrap_err(),
-        ],
-        [e; 7]
-    );
-}
+const ALL_FORBIDDEN: &[&[u8]] = &[
+    b"TE",
+    b"Age",
+    b"Via",
+    b"Date",
+    b"Host",
+    b"Vary",
+    b"Range",
+    b"Cookie",
+    b"Expect",
+    b"Pragma",
+    b"Expires",
+    b"Trailer",
+    b"Upgrade",
+    b"Warning",
+    b"If-Match",
+    b"If-Range",
+    b"Location",
+    b"Forwarded",
+    b"Connection",
+    b"Keep-Alive",
+    b"Set-Cookie",
+    b"Retry-After",
+    b"Content-Type",
+    b"Max-Forwards",
+    b"Authorization",
+    b"Cache-Control",
+    b"Content-Range",
+    b"If-None-Match",
+    b"Content-Length",
+    b"HTTP2-Settings",
+    b"Content-Encoding",
+    b"Content-Location",
+    b"Proxy-Connection",
+    b"WWW-Authenticate",
+    b"If-Modified-Since",
+    b"Transfer-Encoding",
+    b"Proxy-Authenticate",
+    b"Authentication-Info",
+    b"If-Unmodified-Since",
+    b"Proxy-Authorization",
+    b"Proxy-Authentication-Info",
+];
 
 fn mk_req(cl: Option<u64>, ch: bool) -> SO {
     SO::_from_meta(0, Span::default(), Span::default(), 1, 0, SM::_new(cl, ch, None, None, false, Default::default()))
@@ -158,41 +126,8 @@ fn policy_precedence_swar_simd_trailers_and_iter() {
 #[test]
 fn rfc9110_6_5_1_forbidden_trailers_and_checked_outbound_encoders() {
     let (strict, lenient) = (C::default(), C::new().with_strict_no_underscores(false));
-    let forbidden: &[&[u8]] = &[
-        b"TE",
-        b"Host",
-        b"Range",
-        b"Cookie",
-        b"Expect",
-        b"Pragma",
-        b"Trailer",
-        b"Upgrade",
-        b"If-Match",
-        b"If-Range",
-        b"Connection",
-        b"Keep-Alive",
-        b"Set-Cookie",
-        b"Content-Type",
-        b"Max-Forwards",
-        b"Authorization",
-        b"Cache-Control",
-        b"Content-Range",
-        b"If-None-Match",
-        b"Content-Length",
-        b"HTTP2-Settings",
-        b"Content-Encoding",
-        b"Proxy-Connection",
-        b"WWW-Authenticate",
-        b"If-Modified-Since",
-        b"Transfer-Encoding",
-        b"Proxy-Authenticate",
-        b"Authentication-Info",
-        b"If-Unmodified-Since",
-        b"Proxy-Authorization",
-        b"Proxy-Authentication-Info",
-    ];
     let mut enc_buf = [0u8; 128];
-    for &hdr in forbidden {
+    for &hdr in ALL_FORBIDDEN {
         let raw = [hdr, b": val\r\n"].concat();
         assert_eq!((validate_trailers(&raw, &strict), SecureTrailerIter::new(&raw, strict).next().unwrap()), (Err(E::TrailerFramingHeader), Err(E::TrailerFramingHeader)));
         all_err(&[b"0\r\n".as_slice(), &raw, b"\r\n"].concat(), strict, E::TrailerFramingHeader);
@@ -251,10 +186,16 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     let abusive_150: Vec<u8> = (0..150).flat_map(|_| [b"1;".as_slice(), &[b'e'; 1024], b"\r\nX\r\n"].concat()).chain(*b"0\r\n\r\n").collect();
     assert_eq!(decode_secure_chunked_with(&abusive_150, &c, |_| {}), Err(E::OverheadTooLarge));
     for &(code, cl, ch, m, expected) in &[
-        (100u16, Some(5u64), false, M::Other, Ok(F::NoBody)),
+        (100u16, None, false, M::Other, Ok(F::NoBody)),
+        (100, Some(5u64), false, M::Other, Err(E::FramingConflict)),
+        (100, None, true, M::Other, Err(E::FramingConflict)),
         (100, Some(5), true, M::Other, Err(E::FramingConflict)),
-        (204, Some(5), false, M::Other, Ok(F::NoBody)),
+        (204, None, false, M::Other, Ok(F::NoBody)),
+        (204, Some(5), false, M::Other, Err(E::FramingConflict)),
+        (204, None, true, M::Other, Err(E::FramingConflict)),
         (204, Some(5), true, M::Other, Err(E::FramingConflict)),
+        (304, Some(5), false, M::Other, Ok(F::NoBody)),
+        (304, None, true, M::Other, Err(E::FramingConflict)),
         (304, Some(5), true, M::Other, Err(E::FramingConflict)),
         (200, Some(9), false, M::Head, Ok(F::NoBody)),
         (200, Some(9), true, M::Head, Err(E::FramingConflict)),
@@ -426,17 +367,7 @@ fn followup_security_hardening_and_edges() {
         }
     }
 
-    // 3. All newly blocked RFC 9110 §6.5.1 forbidden trailers (exact & underscore-obfuscated), inbound & outbound.
-    let new_forbidden: &[&[u8]] = &[b"Age", b"Date", b"Expires", b"Location", b"Retry-After", b"Vary", b"Warning", b"Via", b"Forwarded", b"Content-Location"];
-    for &name in new_forbidden {
-        let wire = [b"0\r\n".as_slice(), name, b": val\r\n\r\n"].concat();
-        assert_eq!(decode_secure_chunked_with(&wire, &strict, |_| {}), Err(E::TrailerFramingHeader));
-        assert_eq!(validate_trailers(&wire[3..wire.len() - 2], &strict), Err(E::TrailerFramingHeader));
-        let mut ip = wire.clone();
-        assert_eq!(decode_secure_chunked_in_place(&mut ip, &strict), Err(E::TrailerFramingHeader));
-        let mut out = SliceSink::new(&mut scratch);
-        assert_eq!(encode_chunk_end_with_trailers_config([(name, b"val".as_slice())], &strict, Some(&[name]), &mut out), Err(EncodeError::ForbiddenTrailer));
-    }
+    // 3. Underscore-obfuscated RFC 9110 §6.5.1 forbidden trailers, inbound & outbound.
     for obf in [b"R_e_t_r_y_A_f_t_e_r".as_slice(), b"__________________Location", b"C_o_n_t_e_n_t_L_o_c_a_t_i_o_n"] {
         let wire = [b"0\r\n".as_slice(), obf, b": 1\r\n\r\n"].concat();
         assert_eq!(decode_secure_chunked_with(&wire, &lenient, |_| {}), Err(E::TrailerFramingHeader));
@@ -534,50 +465,8 @@ fn cycle16_wave2_secure_hardening_and_regressions() {
     let strict = SecureBodyConfig::new();
 
     // 1. All 41 RFC 9110 §6.5.1 forbidden trailers rejected (case-insensitive) + RFC 9530 allowed trailers accepted.
-    let all_forbidden: &[&[u8]] = &[
-        b"TE",
-        b"Age",
-        b"Via",
-        b"Date",
-        b"Host",
-        b"Vary",
-        b"Range",
-        b"Cookie",
-        b"Expect",
-        b"Pragma",
-        b"Expires",
-        b"Trailer",
-        b"Upgrade",
-        b"Warning",
-        b"If-Match",
-        b"If-Range",
-        b"Location",
-        b"Forwarded",
-        b"Connection",
-        b"Keep-Alive",
-        b"Set-Cookie",
-        b"Retry-After",
-        b"Content-Type",
-        b"Max-Forwards",
-        b"Authorization",
-        b"Cache-Control",
-        b"Content-Range",
-        b"If-None-Match",
-        b"Content-Length",
-        b"HTTP2-Settings",
-        b"Content-Encoding",
-        b"Content-Location",
-        b"Proxy-Connection",
-        b"WWW-Authenticate",
-        b"If-Modified-Since",
-        b"Transfer-Encoding",
-        b"Proxy-Authenticate",
-        b"Authentication-Info",
-        b"If-Unmodified-Since",
-        b"Proxy-Authorization",
-        b"Proxy-Authentication-Info",
-    ];
-    for &name in all_forbidden {
+    assert_eq!(ALL_FORBIDDEN.len(), 41);
+    for &name in ALL_FORBIDDEN {
         let wire = [b"0\r\n".as_slice(), name, b": v\r\n\r\n"].concat();
         assert_eq!(decode_secure_chunked_with(&wire, &strict, |_| {}), Err(E::TrailerFramingHeader), "expected forbidden: {}", core::str::from_utf8(name).unwrap());
         let lower: Vec<u8> = name.iter().map(|b| b.to_ascii_lowercase()).collect();
@@ -608,14 +497,64 @@ fn cycle16_wave2_secure_hardening_and_regressions() {
     bad65.extend_from_slice(b"Authorization: Bearer x\r\n\r\n");
     assert_eq!(decode_secure_chunked_with(&bad65, &strict.with_max_trailers(4096), |_| {}), Err(E::TrailerFramingHeader));
 
-    // 3. Terminal error latching on SecureChunkedDecoder and SecureBodyDecoder + 101/2xx CONNECT keep-alive=false.
-    let mut sc = SecureChunkedDecoder::new(strict);
-    assert_eq!(sc.step(b"0\r\nHost: evil\r\n\r\n"), Err(E::TrailerFramingHeader));
-    assert!(!sc.is_done());
-    assert!(sc.step(b"0\r\n\r\n").is_err());
-    assert!(sc.finish_eof().is_err());
-    sc.reset();
-    assert_eq!(sc.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
+    // 3. Terminal error latching on SecureChunkedDecoder, SecureInPlaceChunkedDecoder, and SecureBodyDecoder + 101/2xx CONNECT keep-alive=false.
+    for &(wire, expected) in &[
+        (b"0\r\nHost: evil\r\n\r\n".as_slice(), E::TrailerFramingHeader),
+        (b"0\r\nX_Under: 1\r\n\r\n", E::TrailerUnderscore),
+        (b"0\r\nBad;Name: 1\r\n\r\n", E::TrailerMalformedName),
+        (b"0\r\nX-Val: a\x01b\r\n\r\n", E::TrailerMalformedValue),
+        (b"0\r\nnocolon\r\n\r\n", E::MalformedTrailer),
+        (b"Z\r\n", E::MalformedChunkSize),
+    ] {
+        let mut sc = SecureChunkedDecoder::new(strict);
+        assert_eq!(sc.step(wire), Err(expected));
+        assert!(!sc.is_done());
+        assert_eq!(sc.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(sc.step_with_trailers(b"0\r\n\r\n", |_| {}), Err(expected));
+        assert_eq!(sc.finish_eof(), Err(expected));
+        sc.reset();
+        assert_eq!(sc.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
+
+        let mut sip = SecureInPlaceChunkedDecoder::new(strict);
+        assert_eq!(sip.step(&mut wire.to_vec()), Err(expected));
+        assert_eq!(sip.step(&mut b"0\r\n\r\n".to_vec()), Err(expected));
+        assert_eq!(sip.finish_eof(), Err(expected));
+
+        let mut sbd = SecureBodyDecoder::new(F::Chunked, strict).unwrap();
+        assert_eq!(sbd.step(wire), Err(expected));
+        assert_eq!(sbd.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(sbd.step_with_trailers(b"0\r\n\r\n", |_| {}), Err(expected));
+        assert_eq!(sbd.finish_eof(), Err(expected));
+    }
+    let mut sip_term = SecureInPlaceChunkedDecoder::new(strict);
+    assert_eq!(sip_term.step(&mut b"5\r\nhelloXX".to_vec()), Err(E::MissingChunkTerminator));
+    assert_eq!(sip_term.step(&mut b"0\r\n\r\n".to_vec()), Err(E::MissingChunkTerminator));
+    assert_eq!(sip_term.finish_eof(), Err(E::MissingChunkTerminator));
+
+    // Premature EOF latches Incomplete terminally on SecureChunkedDecoder, SecureInPlaceChunkedDecoder, and SecureBodyDecoder.
+    let (mut sc_eof, mut sip_eof, mut sbd_eof) = (SecureChunkedDecoder::new(strict), SecureInPlaceChunkedDecoder::new(strict), SecureBodyDecoder::new(F::Chunked, strict).unwrap());
+    assert_eq!(sc_eof.step(b"5\r\nhel"), Ok(Step::Data { data: b"hel", consumed: 6 }));
+    assert_eq!(sip_eof.step(&mut b"5\r\nhel".to_vec()), Ok(InPlaceStep::Incomplete { written: 3, consumed: 6 }));
+    assert_eq!(sbd_eof.step(b"5\r\nhel"), Ok(Step::Data { data: b"hel", consumed: 6 }));
+    assert_eq!((sc_eof.finish_eof(), sip_eof.finish_eof(), sbd_eof.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+    assert_eq!((sc_eof.step(b"lo\r\n0\r\n\r\n"), sip_eof.step(&mut b"lo\r\n0\r\n\r\n".to_vec()), sbd_eof.step(b"lo\r\n0\r\n\r\n")), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+    assert_eq!((sc_eof.finish_eof(), sip_eof.finish_eof(), sbd_eof.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+
+    // O(1) obfuscated lookup: every forbidden trailer with scattered underscores is blocked; scope separation preserved.
+    let lenient = C::new().with_strict_no_underscores(false);
+    for &name in ALL_FORBIDDEN {
+        let mut scattered = Vec::with_capacity(name.len() * 2 + 2);
+        scattered.push(b'_');
+        for &b in name {
+            scattered.push(b);
+            scattered.push(b'_');
+        }
+        assert_eq!(validate_trailers(&[scattered.as_slice(), b": v\r\n"].concat(), &lenient), Err(E::TrailerFramingHeader));
+    }
+    assert_eq!(framing_from_secure_headers([(b"C_o_o_k_i_e".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient), Ok(F::NoBody));
+    assert_eq!(framing_from_secure_headers([(b"___".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient), Ok(F::NoBody));
+    assert_eq!(validate_trailers(b"___: 1\r\n", &lenient), Ok(()));
+    assert_eq!(validate_trailers(b"X_Very_Long_Custom_Trailer_Name_Exceeding_24_Chars: 1\r\n", &lenient), Ok(()));
 
     let empty_hdrs: [(&[u8], &[u8]); 0] = [];
     let d101 = SecureBodyDecoder::from_response_headers(empty_hdrs, 1, 101, M::Other, strict).unwrap();
@@ -626,24 +565,7 @@ fn cycle16_wave2_secure_hardening_and_regressions() {
     // 4. Incremental step_with_trailers on SecureChunkedDecoder and SecureBodyDecoder.
     let wire = b"3\r\nabc\r\n0\r\nContent-Digest: sha-256=:ok:\r\n\r\n";
     let mut sd = SecureBodyDecoder::new(F::Chunked, strict).unwrap();
-    let (mut pos, mut have, mut body, mut trls) = (0usize, 4usize.min(wire.len()), Vec::new(), Vec::new());
-    loop {
-        match sd.step_with_trailers(&wire[pos..have], |t| trls.push((t.name.to_vec(), t.value.to_vec()))).unwrap() {
-            Step::Data { data, consumed } => {
-                body.extend_from_slice(data);
-                pos += consumed;
-            }
-            Step::Incomplete { consumed } => {
-                pos += consumed;
-                assert!(have < wire.len());
-                have = (have + 4).min(wire.len());
-            }
-            Step::End { consumed, .. } => {
-                pos += consumed;
-                break;
-            }
-        }
-    }
+    let (body, pos, trls) = drive_trl(&mut sd, wire, 4, |d, b, cb| d.step_with_trailers(b, cb));
     assert_eq!((pos, body.as_slice(), trls), (wire.len(), b"abc".as_slice(), vec![(b"Content-Digest".to_vec(), b"sha-256=:ok:".to_vec())]));
 }
 
@@ -683,4 +605,146 @@ fn unified_request_method_into_header_pair_secure_framing_and_non_chunked_traile
         assert_eq!(be.finish_with_trailers(empty_trl, &mut sink), Ok(0));
         assert!(be.is_finished());
     }
+}
+#[test]
+fn secure_exact_error_latching_eof_latching_and_o1_obfuscated_lookup() {
+    let (strict, lenient) = (C::new(), C::new().with_strict_no_underscores(false));
+
+    // 1. Exact secure trailer errors preserved on subsequent step(), step_with_trailers(), in-place step(), and finish_eof().
+    for &(wire, expected) in &[
+        (b"0\r\nHost: evil\r\n\r\n".as_slice(), E::TrailerFramingHeader),
+        (b"0\r\nX_Custom: 1\r\n\r\n", E::TrailerUnderscore),
+        (b"0\r\nBad;Name: 1\r\n\r\n", E::TrailerMalformedName),
+        (b"0\r\nX-Ok: bad\x01val\r\n\r\n", E::TrailerMalformedValue),
+        (b"0\r\nnocolon\r\n\r\n", E::MalformedTrailer),
+    ] {
+        let mut sc = SecureChunkedDecoder::new(strict);
+        assert_eq!(sc.step(wire), Err(expected));
+        assert_eq!(sc.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(sc.step_with_trailers(b"0\r\n\r\n", |_| {}), Err(expected));
+        assert_eq!(sc.finish_eof(), Err(expected));
+
+        let mut sip = SecureInPlaceChunkedDecoder::new(strict);
+        assert_eq!(sip.step(&mut wire.to_vec()), Err(expected));
+        assert_eq!(sip.step(&mut b"0\r\n\r\n".to_vec()), Err(expected));
+        assert_eq!(sip.finish_eof(), Err(expected));
+
+        let mut sbd = SecureBodyDecoder::new(F::Chunked, strict).unwrap();
+        assert_eq!(sbd.step(wire), Err(expected));
+        assert_eq!(sbd.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(sbd.step_with_trailers(b"0\r\n\r\n", |_| {}), Err(expected));
+        assert_eq!(sbd.finish_eof(), Err(expected));
+    }
+
+    // 2. SecureInPlaceChunkedDecoder preserves exact chunk error (never downgraded to FramingConflict).
+    let mut sip = SecureInPlaceChunkedDecoder::new(strict);
+    assert_eq!(sip.step(&mut b"5\r\nhelloXX".to_vec()), Err(E::MissingChunkTerminator));
+    assert_eq!(sip.step(&mut b"0\r\n\r\n".to_vec()), Err(E::MissingChunkTerminator));
+    assert_eq!(sip.finish_eof(), Err(E::MissingChunkTerminator));
+
+    // 3. Premature EOF latches Incomplete on SecureChunkedDecoder, SecureInPlaceChunkedDecoder, and SecureBodyDecoder.
+    let (mut sc, mut sip, mut sbd) = (SecureChunkedDecoder::new(strict), SecureInPlaceChunkedDecoder::new(strict), SecureBodyDecoder::new(F::Chunked, strict).unwrap());
+    let (_, _, _) = (sc.step(b"5\r\nhe"), sip.step(&mut b"5\r\nhe".to_vec()), sbd.step(b"5\r\nhe"));
+    assert_eq!((sc.finish_eof(), sip.finish_eof(), sbd.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+    assert_eq!((sc.step(b"0\r\n\r\n"), sip.step(&mut b"0\r\n\r\n".to_vec()), sbd.step(b"0\r\n\r\n")), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+    assert_eq!((sc.finish_eof(), sip.finish_eof(), sbd.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+
+    // 4. O(1) obfuscated lookup: every forbidden trailer with scattered underscores is blocked; scope separation preserved.
+    for &name in ALL_FORBIDDEN {
+        let mut scattered = Vec::with_capacity(name.len() * 2 + 2);
+        scattered.push(b'_');
+        for &b in name {
+            scattered.push(b);
+            scattered.push(b'_');
+        }
+        assert_eq!(validate_trailers(&[scattered.as_slice(), b": v\r\n"].concat(), &lenient), Err(E::TrailerFramingHeader));
+    }
+    // Non-framing forbidden trailers (e.g. Cookie) with underscores are allowed as regular headers when strict_no_underscores=false,
+    // and non-connection framing headers (e.g. Upgrade) are allowed as Connection tokens when obfuscated.
+    assert_eq!(framing_from_secure_headers([(b"C_o_o_k_i_e".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient), Ok(F::NoBody));
+    assert_eq!(framing_from_secure_headers([(b"___".as_slice(), b"1".as_slice())], 1, F::NoBody, &lenient), Ok(F::NoBody));
+    assert_eq!(validate_trailers(b"___: 1\r\n", &lenient), Ok(()));
+    assert_eq!(validate_trailers(b"X_Very_Long_Custom_Trailer_Name_Exceeding_24_Chars: 1\r\n", &lenient), Ok(()));
+}
+
+#[test]
+fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
+    assert_eq!(C::new().max_trailer_name, 256);
+    // 1. Configurable max_trailer_name (< 256, > 256, and 0) across inbound SWAR, SIMD >=32B, streaming, framing, and outbound encoders.
+    let small_name = C::new().with_max_trailer_name(8);
+    let ok8 = b"0\r\nX-Name08: 012345678901234567890123\r\n\r\n"; // >= 32B trailer block, name len == 8
+    let bad9 = b"0\r\nX-Name009: 012345678901234567890123\r\n\r\n"; // >= 32B trailer block, name len == 9
+    assert_eq!(decode_secure_chunked_with(ok8, &small_name, |_| {}), Ok(ok8.len()));
+    assert_eq!(validate_trailers(&ok8[3..ok8.len() - 2], &small_name), Ok(()));
+    assert_eq!(drive_ch(ok8, small_name, 5).unwrap().1, ok8.len());
+    assert_eq!(drive_ip(ok8, small_name, 5).unwrap().1, ok8.len());
+    all_err(bad9, small_name, E::TrailerMalformedName);
+    assert_eq!(validate_trailers(&bad9[3..bad9.len() - 2], &small_name), Err(E::TrailerMalformedName));
+    assert_eq!(SecureTrailerIter::new(&bad9[3..bad9.len() - 2], small_name).next(), Some(Err(E::TrailerMalformedName)));
+
+    // Outbound encoders respect cfg.max_trailer_name.
+    let mut enc_buf = [0u8; 512];
+    assert!(encode_chunk_end_with_trailers_config([(b"X-Name08".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)).is_ok());
+    assert_eq!(encode_chunk_end_with_trailers_config([(b"X-Name009".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
+    let mut enc = ChunkedEncoder::with_config(small_name);
+    assert_eq!(enc.finish_with_trailers([(b"X-Name009".as_slice(), b"v".as_slice())], &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
+    assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name08", b"1")], 1, &small_name), Ok(F::NoBody));
+    assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name009", b"1")], 1, &small_name), Err(E::FramingConflict));
+
+    // Larger custom max_trailer_name (> 256) allows names up to configured limit and rejects +1.
+    let big_name = C::new().with_max_trailer_name(300);
+    let n300 = vec![b'X'; 300];
+    let n301 = vec![b'X'; 301];
+    let w300 = [b"0\r\n".as_slice(), &n300, b": v\r\n\r\n"].concat();
+    let w301 = [b"0\r\n".as_slice(), &n301, b": v\r\n\r\n"].concat();
+    assert_eq!(decode_secure_chunked_with(&w300, &big_name, |_| {}), Ok(w300.len()));
+    assert_eq!(validate_trailers(&w300[3..w300.len() - 2], &big_name), Ok(()));
+    assert_eq!(drive_ch(&w300, big_name, 17).unwrap().1, w300.len());
+    all_err(&w301, big_name, E::TrailerMalformedName);
+    assert!(encode_chunk_end_with_trailers_config([(n300.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)).is_ok());
+    assert_eq!(encode_chunk_end_with_trailers_config([(n301.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
+
+    // Zero max_trailer_name rejects any 1-byte trailer name.
+    let zero_name = C::new().with_max_trailer_name(0);
+    all_err(b"0\r\nX: v\r\n\r\n", zero_name, E::TrailerMalformedName);
+    assert_eq!(encode_chunk_end_with_trailers_config([(b"X".as_slice(), b"v".as_slice())], &zero_name, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
+
+    // 2. Exact max_trailer_line accounting for trailing 2 \r\n bytes (outbound + inbound SWAR + inbound SIMD >=32B + lenient LF).
+    // "X-A: 123\r\n" is 3 + 2 + 3 + 2 = 10 wire bytes (8 content bytes + 2 \r\n bytes).
+    let (lim10, lim9, lim8) = (C::new().with_max_trailer_line(10), C::new().with_max_trailer_line(9), C::new().with_max_trailer_line(8));
+    let mut sink = SliceSink::new(&mut enc_buf);
+    assert_eq!(encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &lim10, None, &mut sink), Ok(15));
+    assert_eq!(sink.as_slice(), b"0\r\nX-A: 123\r\n\r\n");
+    // Exact round-trip: encoded wire with max_trailer_line(10) decodes cleanly with max_trailer_line(10).
+    assert_eq!(decode_secure_chunked_with(sink.as_slice(), &lim10, |_| {}), Ok(15));
+    assert_eq!(validate_trailers(b"X-A: 123\r\n", &lim10), Ok(()));
+    assert_eq!(drive_ch(sink.as_slice(), lim10, 1).unwrap().2, b"X-A: 123\r\n");
+    assert_eq!(drive_ip(sink.as_slice(), lim10, 1).unwrap().2, b"X-A: 123\r\n");
+    // Off-by-1 and off-by-2 (\r\n) must fail on BOTH outbound and inbound!
+    for tight in [lim9, lim8] {
+        assert_eq!(encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &tight, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::ForbiddenTrailer));
+        let mut be = BodyEncoder::with_config(F::Chunked, tight);
+        assert_eq!(be.finish_with_trailers([(b"X-A".as_slice(), b"123".as_slice())], &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::ForbiddenTrailer));
+        all_err(b"0\r\nX-A: 123\r\n\r\n", tight, E::MalformedTrailer);
+        assert_eq!(validate_trailers(b"X-A: 123\r\n", &tight), Err(E::MalformedTrailer));
+    }
+
+    // >=32B SIMD fast path exact boundary including \r\n:
+    // "X-Exact-Line: 0123456789012345678\r\n" is 33 content bytes + 2 \r\n bytes = 35 wire bytes.
+    let line35_wire = b"0\r\nX-Exact-Line: 0123456789012345678\r\n\r\n";
+    let mut seen_cb = 0usize;
+    assert_eq!(decode_secure_chunked_with(line35_wire, &C::new().with_max_trailer_line(35), |_| {}), Ok(line35_wire.len()));
+    assert_eq!(decode_secure_chunked_with_trailer_cb(line35_wire, &C::new().with_max_trailer_line(35), |_| {}, |_| seen_cb += 1), Ok(line35_wire.len()));
+    assert_eq!(seen_cb, 1);
+    for tight in [34usize, 33] {
+        let cfg = C::new().with_max_trailer_line(tight);
+        all_err(line35_wire, cfg, E::MalformedTrailer);
+        assert_eq!(decode_secure_chunked_with_trailer_cb(line35_wire, &cfg, |_| {}, |_| {}), Err(E::MalformedTrailer));
+    }
+
+    // Lenient LF mode (strict_crlf = false): 1-byte \n vs 2-byte \r\n accounted accurately.
+    let lf10 = C::new().with_strict_crlf(false).with_max_trailer_line(10);
+    assert_eq!(validate_trailers(b"X-A: 1234\n", &lf10), Ok(())); // 9 + 1 = 10
+    assert_eq!(validate_trailers(b"X-A: 1234\r\n", &lf10), Err(E::MalformedTrailer)); // 9 + 2 = 11 > 10
+    assert_eq!(validate_trailers(b"X-A: 123\r\n", &lf10), Ok(())); // 8 + 2 = 10
 }
