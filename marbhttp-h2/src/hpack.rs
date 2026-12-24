@@ -584,10 +584,11 @@ impl HpackEncoder {
         #[inline] pub fn encode_header_with_mode(&mut self, name: &[u8], value: &[u8], mode: IndexingMode, out: &mut Vec<u8>) { self.encode_headers_with_modes(&[(name, value, mode)], out); }
         /// Encodes a slice of `(name, value, IndexingMode)` headers into `out`.
         pub fn encode_headers_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) {
-            self.flush_pending_size_updates(out); out.reserve(headers.len()); let mut dyn_active = !self.dynamic.is_empty();
+            if self.pending_min_size.is_some() { self.flush_pending_size_updates(out); }
+            out.reserve(headers.len()); let mut dyn_active = !self.dynamic.is_empty();
             for &(name, value, mode) in headers { match mode { IndexingMode::Indexed => { self.encode_indexed_header(name, value, dyn_active, out); dyn_active = !self.dynamic.is_empty(); } IndexingMode::WithoutIndexing => self.encode_literal_no_index(name, value, 0x00, out), IndexingMode::NeverIndexed => self.encode_literal_no_index(name, value, 0x10, out) } }
         }
-        /// Encodes a single sensitive header with the Never-Indexed representation (RFC 7541 §6.2.3).
-        pub fn encode_never_indexed(&self, name: &[u8], value: &[u8], out: &mut Vec<u8>) { self.encode_literal_no_index(name, value, 0x10, out); }
+        /// Encodes a single sensitive header as Never-Indexed (RFC 7541 §6.2.3), flushing any pending RFC 7541 §4.2 dynamic table size updates first.
+        #[inline] pub fn encode_never_indexed(&mut self, name: &[u8], value: &[u8], out: &mut Vec<u8>) { if self.pending_min_size.is_some() { self.flush_pending_size_updates(out); } self.encode_literal_no_index(name, value, 0x10, out); }
     }
 }

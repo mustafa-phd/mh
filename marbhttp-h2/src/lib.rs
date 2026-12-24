@@ -129,7 +129,7 @@ pub mod error {
         InvalidHeaderName => ProtocolError, Stream, "HTTP/2 invalid header name", "Invalid HTTP/2 header name.";
         InvalidHeaderValue => ProtocolError, Stream, "HTTP/2 invalid header value", "Invalid HTTP/2 header value.";
         ContentLengthMismatch => ProtocolError, Stream, "HTTP/2 DATA length does not match content-length", "Received `DATA` length does not match `content-length`.";
-        BodyTooLarge => ProtocolError, Stream, "HTTP/2 request body exceeds configured maximum size", "Request body or `content-length` exceeded configured maximum size.";
+        BodyTooLarge => ProtocolError, Stream, "HTTP/2 message body exceeds configured maximum size", "Request or response body or `content-length` exceeded configured maximum size.";
         BufferTooSmall => InternalError, Local, "destination buffer too small", "Destination buffer is too small for encoding.";
         H2cUpgradeDisabled => ProtocolError, Connection, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].";
         InvalidH2cUpgrade => ProtocolError, Connection, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header.";
