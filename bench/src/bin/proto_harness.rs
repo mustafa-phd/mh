@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
+use std::time::Duration;
 
 use bench::items;
-use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig};
-use marbhttp_h2::{parse_frame, Frame, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
+use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig, SecureBodyDecoder, Step};
+use marbhttp_h2::{parse_frame, ErrorCode, Frame, FrameHeader, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
 use marbhttp_h3::{decode_varint, encode_h3_frame, encode_varint, parse_h3_frame, H3Frame, QpackDecoder, QpackEncoder, QpackScratch};
 use marbhttp_header::span::{parse_request_secure_default, Request, SecureStatus};
 use marbhttp_header_secure::uri::parse_target_bytes;
@@ -18,12 +20,13 @@ items! {
     fn usage() {
         println!(
             "Usage: proto_harness [OPTIONS]\n\n\
-             Lightweight stdin, loopback TCP, qlog/qvis trace, and ABNF seed-corpus harness\n\
+             Lightweight stdin, loopback TCP (HTTP/1.1 + h2c), qlog/qvis trace, and ABNF seed-corpus harness\n\
              for external coverage-guided, grammar-aware, stateful, and QUIC/H3 fuzzers.\n\n\
              Options:\n\
-               --self-test                  Run deterministic in-memory + loopback TCP + qlog verification.\n\
+               --self-test                  Run deterministic in-memory + loopback TCP (H1 + h2c) + qlog verification.\n\
                --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n\
                --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n\
+               --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n\
                --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n\
                --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n\
                -h, --help                   Show this help message and exit."
@@ -32,7 +35,25 @@ items! {
 
     fn handle_h1_bytes(buf: &[u8]) -> Result<usize, &'static str> {
         let mut req = Request::default();
-        match parse_request_secure_default(buf, &mut req) { Ok(SecureStatus::Complete(out)) => Ok(out.consumed), Ok(SecureStatus::Partial) => Err("incomplete"), Err(_) => Err("rejected") }
+        match parse_request_secure_default(buf, &mut req) {
+            Ok(SecureStatus::Complete(out)) => {
+                let mut dec = SecureBodyDecoder::from_secure_outcome(&out, SecureBodyConfig::default()).map_err(|_| "bad_body_cfg")?;
+                let mut body_len = 0usize;
+                let mut pos = out.consumed;
+                loop {
+                    match dec.step(&buf[pos..]).map_err(|_| "bad_body")? {
+                        Step::Data { data, consumed } => {
+                            body_len += data.len();
+                            pos += consumed;
+                        }
+                        Step::End { .. } => return Ok(body_len),
+                        Step::Incomplete { .. } => return Err("incomplete_body"),
+                    }
+                }
+            }
+            Ok(SecureStatus::Partial) => Err("incomplete"),
+            Err(_) => Err("rejected"),
+        }
     }
     fn handle_h2_bytes(buf: &[u8]) -> Result<usize, &'static str> {
         let (frame, consumed) = parse_frame(buf, MIN_MAX_FRAME_SIZE).map_err(|_| "bad_h2_frame")?;
@@ -64,16 +85,83 @@ items! {
         }
     }
     fn serve_one_tcp_connection(mut stream: TcpStream) {
-        let mut buf = [0u8; 8192];
-        let Ok(n) = stream.read(&mut buf) else { return };
-        if n == 0 { return; }
-        let resp: &[u8] = if handle_h1_bytes(&buf[..n]).is_ok() { b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK" } else { b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD" };
-        let _ = stream.write_all(resp);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        if stream.read_to_end(&mut buf).is_err() || buf.is_empty() { return; }
+        let resp = match handle_h1_bytes(&buf) {
+            Ok(body_len) => {
+                let body = format!("OK:{body_len}");
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+            }
+            Err(_) => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD".to_vec(),
+        };
+        let _ = stream.write_all(&resp);
     }
     fn run_tcp_server(addr: &str) -> Result<(), String> {
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
         eprintln!("[proto_harness] listening on {}", listener.local_addr().map_err(|e| e.to_string())?);
         for incoming in listener.incoming() { serve_one_tcp_connection(incoming.map_err(|e| format!("accept error: {e}"))?); }
+        Ok(())
+    }
+    fn read_h2_frame(stream: &mut TcpStream, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        let mut hdr_bytes = [0u8; 9];
+        stream.read_exact(&mut hdr_bytes).map_err(|e| format!("read h2 header: {e}"))?;
+        let hdr = FrameHeader::decode(&hdr_bytes).map_err(|e| format!("decode h2 header: {e:?}"))?;
+        out.extend_from_slice(&hdr_bytes);
+        let payload_len = hdr.length as usize;
+        if payload_len > 0 {
+            out.resize(9 + payload_len, 0);
+            stream.read_exact(&mut out[9..]).map_err(|e| format!("read h2 payload: {e}"))?;
+        }
+        Ok(())
+    }
+    fn serve_one_h2_tcp_connection(mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut preface = [0u8; CLIENT_PREFACE.len()];
+        if stream.read_exact(&mut preface).is_err() { return; }
+        let mut conn = H2Connection::new(H2Config::new());
+        if conn.feed_preface(&preface).is_err() { return; }
+        let mut out = Vec::new();
+        if conn.send_local_settings(&mut out).is_err() || stream.write_all(&out).is_err() { return; }
+        let mut frame_buf = Vec::new();
+        let mut bodies: HashMap<u32, Vec<u8>> = HashMap::new();
+        while read_h2_frame(&mut stream, &mut frame_buf).is_ok() {
+            out.clear();
+            match conn.feed_frame(&frame_buf) {
+                Ok((H2Event::Settings { ack: false }, _)) => { let _ = conn.send_settings_ack(&mut out); }
+                Ok((H2Event::Ping { ack: false, opaque_data }, _)) => { let _ = conn.send_ping(opaque_data, true, &mut out); }
+                Ok((H2Event::RequestHeaders { stream_id, end_stream, .. }, _)) => {
+                    bodies.insert(stream_id, Vec::new());
+                    if end_stream {
+                        let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out);
+                        let _ = conn.send_data(stream_id, b"ok", true, &mut out);
+                        bodies.remove(&stream_id);
+                    }
+                }
+                Ok((H2Event::Data { stream_id, data, end_stream }, _)) => {
+                    if let Some(b) = bodies.get_mut(&stream_id) { b.extend_from_slice(data); }
+                    if end_stream {
+                        let payload = bodies.remove(&stream_id).unwrap_or_default();
+                        let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out);
+                        let _ = conn.send_data(stream_id, &payload, true, &mut out);
+                    }
+                }
+                Ok((H2Event::GoAway { .. }, _)) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = conn.send_goaway(0, ErrorCode::ProtocolError, b"proto", &mut out);
+                    let _ = stream.write_all(&out);
+                    break;
+                }
+            }
+            if !out.is_empty() && stream.write_all(&out).is_err() { break; }
+        }
+    }
+    fn run_h2_tcp_server(addr: &str) -> Result<(), String> {
+        let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+        eprintln!("[proto_harness] h2c listening on {}", listener.local_addr().map_err(|e| e.to_string())?);
+        for incoming in listener.incoming() { serve_one_h2_tcp_connection(incoming.map_err(|e| format!("accept error: {e}"))?); }
         Ok(())
     }
     fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
@@ -116,13 +204,54 @@ items! {
         for (name, bytes) in seeds { fs::write(dir.join(name), bytes).map_err(|e| format!("write {name}: {e}"))?; }
         Ok(seeds.len())
     }
-    fn tcp_exchange(addr: SocketAddr, req: &[u8], expected_prefix: &[u8]) -> Result<(), String> {
+    fn tcp_exchange(addr: SocketAddr, req: &[u8], expected_prefix: &[u8], expected_suffix: &[u8]) -> Result<(), String> {
         let mut c = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
         c.write_all(req).map_err(|e| e.to_string())?;
+        c.shutdown(Shutdown::Write).map_err(|e| e.to_string())?;
         let mut resp = Vec::new();
         c.read_to_end(&mut resp).map_err(|e| e.to_string())?;
-        if !resp.starts_with(expected_prefix) { return Err(format!("expected {:?}, got {:?}", String::from_utf8_lossy(expected_prefix), String::from_utf8_lossy(&resp))); }
+        if !resp.starts_with(expected_prefix) || !resp.ends_with(expected_suffix) {
+            return Err(format!("expected prefix {:?} suffix {:?}, got {:?}", String::from_utf8_lossy(expected_prefix), String::from_utf8_lossy(expected_suffix), String::from_utf8_lossy(&resp)));
+        }
         Ok(())
+    }
+    fn run_h2_loopback_self_test() -> Result<usize, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind h2 loopback: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let srv = thread::spawn(move || { if let Ok((s, _)) = listener.accept() { serve_one_h2_tcp_connection(s); } });
+        let mut c = TcpStream::connect(addr).map_err(|e| format!("connect h2: {e}"))?;
+        c.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+        let (mut client, mut wire, mut rbuf) = (H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new());
+        client.write_client_preface(&mut wire).map_err(|e| format!("preface: {e:?}"))?;
+        client.send_local_settings(&mut wire).map_err(|e| format!("settings: {e:?}"))?;
+        c.write_all(&wire).map_err(|e| e.to_string())?;
+        read_h2_frame(&mut c, &mut rbuf)?;
+        if !matches!(client.feed_frame(&rbuf), Ok((H2Event::Settings { ack: false }, _))) { return Err("expected server SETTINGS".into()); }
+        wire.clear();
+        client.send_settings_ack(&mut wire).map_err(|e| format!("settings ack: {e:?}"))?;
+        client.send_ping(*b"mh2probe", false, &mut wire).map_err(|e| format!("ping: {e:?}"))?;
+        let s1 = client.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/health")], true, &mut wire).map_err(|e| format!("get: {e:?}"))?;
+        let s3 = client.send_request(&[(b":method", b"POST"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/echo")], false, &mut wire).map_err(|e| format!("post: {e:?}"))?;
+        client.send_data(s3, b"loopback-h2c-payload", true, &mut wire).map_err(|e| format!("data: {e:?}"))?;
+        c.write_all(&wire).map_err(|e| e.to_string())?;
+        let (mut got_settings_ack, mut got_ping_ack, mut got_s1_ok, mut got_s3_echo) = (false, false, false, false);
+        while !(got_settings_ack && got_ping_ack && got_s1_ok && got_s3_echo) {
+            read_h2_frame(&mut c, &mut rbuf)?;
+            match client.feed_frame(&rbuf).map_err(|e| format!("client feed: {e:?}"))?.0 {
+                H2Event::Settings { ack: true } => got_settings_ack = true,
+                H2Event::Ping { ack: true, opaque_data } if opaque_data == *b"mh2probe" => got_ping_ack = true,
+                H2Event::Response { stream_id, head, .. } if (stream_id == s1 || stream_id == s3) && head.status == 200 => {}
+                H2Event::Data { stream_id, data, end_stream: true } if stream_id == s1 && data == b"ok" => got_s1_ok = true,
+                H2Event::Data { stream_id, data, end_stream: true } if stream_id == s3 && data == b"loopback-h2c-payload" => got_s3_echo = true,
+                other => return Err(format!("unexpected h2 event: {other:?}")),
+            }
+        }
+        wire.clear();
+        client.send_goaway(0, ErrorCode::NoError, &[], &mut wire).map_err(|e| format!("goaway: {e:?}"))?;
+        c.write_all(&wire).map_err(|e| e.to_string())?;
+        drop(c);
+        srv.join().map_err(|_| "h2 tcp server thread panicked".to_string())?;
+        Ok(4)
     }
     fn run_self_test() -> Result<(), String> {
         assert!(handle_stdin_mode("h1", b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").is_ok());
@@ -132,10 +261,13 @@ items! {
         assert_eq!((handle_stdin_mode("range", b"bytes=0-499, 500-999"), handle_stdin_mode("chunked", b"4\r\nWiki\r\n0\r\n\r\n")), (Ok(2), Ok(4)));
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind loopback: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let srv = thread::spawn(move || { for _ in 0..2 { if let Ok((s, _)) = listener.accept() { serve_one_tcp_connection(s); } } });
-        tcp_exchange(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", b"HTTP/1.1 200 OK\r\n")?;
-        tcp_exchange(addr, b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n")?;
+        let srv = thread::spawn(move || { for _ in 0..4 { if let Ok((s, _)) = listener.accept() { serve_one_tcp_connection(s); } } });
+        tcp_exchange(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:0")?;
+        tcp_exchange(addr, b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD")?;
+        tcp_exchange(addr, b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Check: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:5")?;
+        tcp_exchange(addr, b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Fold: 1\r\n 2\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD")?;
         srv.join().map_err(|_| "tcp server thread panicked".to_string())?;
+        let h2_checks = run_h2_loopback_self_test()?;
         let tmp = std::env::temp_dir().join(format!("marbhttp_proto_harness_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let seed_count = dump_grammar_seeds(&tmp.join("seeds"))?;
@@ -144,7 +276,7 @@ items! {
         let qlog_bytes = emit_qlog_trace(&tmp.join("trace.sqlog"))?;
         assert!(qlog_bytes > 100);
         let _ = fs::remove_dir_all(&tmp);
-        println!("proto_harness: PASS (stdin=6 modes, loopback_tcp=2/2, grammar_seeds={seed_count}, qlog_bytes={qlog_bytes})");
+        println!("proto_harness: PASS (stdin=6 modes, loopback_h1=4/4, loopback_h2c={h2_checks}/{h2_checks}, grammar_seeds={seed_count}, qlog_bytes={qlog_bytes})");
         Ok(())
     }
     fn run_res(res: Result<(), String>) -> ExitCode { match res { Ok(()) => ExitCode::SUCCESS, Err(e) => { eprintln!("proto_harness: {e}"); ExitCode::FAILURE } } }
@@ -161,6 +293,7 @@ items! {
                 ExitCode::SUCCESS
             }
             "--tcp-server" => run_res(run_tcp_server(args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18080"))),
+            "--h2-tcp-server" => run_res(run_h2_tcp_server(args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18082"))),
             "--emit-qlog" => {
                 let Some(path) = args.get(1) else { eprintln!("error: --emit-qlog requires an output path"); return ExitCode::from(2); };
                 run_res(emit_qlog_trace(Path::new(path)).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {path}")))
