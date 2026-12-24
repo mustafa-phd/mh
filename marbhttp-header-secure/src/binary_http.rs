@@ -449,12 +449,6 @@ bh_items! {
         pub header_count: usize,
     }
 
-    const OBSCURED_SEC_NAMES: [&[u8]; 9] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade", b"keep-alive", b"proxy-connection", b"te"];
-    const LOWER_NAME_LUT: [u8; 256] = {
-        let (mut t, mut i) = ([2u8; 256], 0);
-        while i < 256 { if TE_TOKEN_CHARS[i] && !(i >= b'A' as usize && i <= b'Z' as usize) { t[i] = if i == b'_' as usize { 1 } else { 0 }; } i += 1; }
-        t
-    };
     #[inline(always)] fn span_slice(buf: &[u8], s: Span) -> Result<&[u8], BinaryHttpError> {
         s.get(buf).ok_or(BinaryHttpError::HeaderSecurity(SecureError::Parse(ParseError::Invalid)))
     }
@@ -476,8 +470,13 @@ bh_items! {
         for &b in c { acc |= b.wrapping_sub(b'a').saturating_sub(25).min(b ^ b'-'); }
         acc != 0
     }
+    const LOWER_NAME_LUT: [u8; 256] = {
+        let (mut t, mut i) = ([2u8; 256], 0);
+        while i < 256 { if TE_TOKEN_CHARS[i] && !(i >= b'A' as usize && i <= b'Z' as usize) { t[i] = if i == b'_' as usize { 1 } else { 0 }; } i += 1; }
+        t
+    };
     #[cold] #[inline(never)] fn check_obscured_security_name(name: &[u8]) -> Result<(), BinaryHttpError> {
-        bail!(OBSCURED_SEC_NAMES.iter().any(|&t| normalized_eq_security(name, t) || stripped_eq_security(name, t)), BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+        bail!(crate::OBSCURED_SECURITY_HEADERS.iter().any(|&t| normalized_eq_security(name, t) || stripped_eq_security(name, t)), BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName));
         Ok(())
     }
     #[inline(always)] fn validate_name_bytes(bytes: &[u8], full_name: &[u8], strict_no_underscores: bool) -> Result<(), BinaryHttpError> {
@@ -590,7 +589,9 @@ bh_items! {
     #[inline] fn parse_status(v: &[u8]) -> Option<u16> {
         let &[a, b, c] = v else { return None };
         let (d0, d1, d2) = (a.wrapping_sub(b'0'), b.wrapping_sub(b'0'), c.wrapping_sub(b'0'));
-        (d0 != 0 && d0 <= 5 && d1 <= 9 && d2 <= 9).then_some((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16))
+        if d0 == 0 || d0 > 5 || d1 > 9 || d2 > 9 { return None; }
+        let code = (d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16);
+        (code != 101).then_some(code)
     }
     #[inline(always)] const fn provenance_flags<const STATIC_MASKS: bool>(idx: usize, prov: ValidationProvenance) -> (bool, bool, bool, bool) {
         if STATIC_MASKS && idx < 64 {
@@ -726,7 +727,7 @@ bh_items! {
             bail!(name.first() == Some(&b':'), BinaryHttpError::InvalidPseudoHeader);
             let (is_sn, is_sv, is_nf, _) = provenance_flags::<STATIC_MASKS>(idx, prov);
             validate_regular_header(name, value, is_sn, is_sv, is_nf, cfg)?;
-            bail!(matches!(name, b"host" | b"content-length"), BinaryHttpError::ForbiddenHeader);
+            bail!(matches!(name, b"host" | b"content-length" | b"te"), BinaryHttpError::ForbiddenHeader);
         }
         Ok(())
     }
@@ -745,39 +746,60 @@ bh_items! {
             None => (b"/", b""),
         }
     }
-    #[cold] #[inline(never)] fn write_http1_multi_cookie<S: ByteSink + ?Sized>(prefix: &[&[u8]], headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
+    #[inline(always)] fn write_h1_header_line<S: ByteSink + ?Sized>(o: &mut S, n: &[u8], v: &[u8]) -> Result<(), SinkOverflow> {
+        for s in [n, b": ", v, b"\r\n"] { o.try_extend_from_slice(s)?; }
+        Ok(())
+    }
+    #[cold] #[inline(never)] fn write_http1_multi_cookie<S: ByteSink + ?Sized>(prefix: &[&[u8]], headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
         write_atomic(out, |o| {
             for s in prefix { o.try_extend_from_slice(s)?; }
-            for h in headers { if let (Some(n), Some(v)) = (h.name.get(buf), h.value.get(buf)) { if n != b"cookie" { for s in [n, b": ", v, b"\r\n"] { o.try_extend_from_slice(s)?; } } } }
+            for h in headers {
+                let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf));
+                if n != b"cookie" { write_h1_header_line(o, n, v)?; }
+            }
             o.try_extend_from_slice(b"cookie: ")?;
             let mut first = true;
             for h in headers {
-                if h.name.get(buf) == Some(b"cookie".as_slice()) {
-                    if let Some(v) = h.value.get(buf) { if !first { o.try_extend_from_slice(b"; ")?; } o.try_extend_from_slice(v)?; first = false; }
+                if h.name.as_slice(buf) == b"cookie" {
+                    if !first { o.try_extend_from_slice(b"; ")?; }
+                    o.try_extend_from_slice(h.value.as_slice(buf))?;
+                    first = false;
                 }
             }
             o.try_extend_from_slice(b"\r\n\r\n")
-        }).map(|_| ())
+        })?;
+        Ok(())
     }
-    #[cold] #[inline(never)] fn write_http1_fallback<S: ByteSink + ?Sized>(prefix: &[&[u8]], headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
+    #[cold] #[inline(never)] fn write_http1_fallback<S: ByteSink + ?Sized>(prefix: &[&[u8]], headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
         write_atomic(out, |o| {
             for s in prefix { o.try_extend_from_slice(s)?; }
-            for h in headers { if let (Some(n), Some(v)) = (h.name.get(buf), h.value.get(buf)) { for s in [n, b": ", v, b"\r\n"] { o.try_extend_from_slice(s)?; } } }
+            for h in headers { write_h1_header_line(o, h.name.as_slice(buf), h.value.as_slice(buf))?; }
             o.try_extend_from_slice(b"\r\n")
-        }).map(|_| ())
+        })?;
+        Ok(())
     }
-    #[inline(always)] fn write_http1_block<S: ByteSink + ?Sized>(prefix: &[&[u8]], prefix_len: usize, headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), SinkOverflow> {
+    #[inline(always)] fn validate_h1_emit_header(name: &[u8], val: &[u8]) -> Result<(), BinaryHttpError> {
+        bail!(name.first() == Some(&b':'), BinaryHttpError::InvalidPseudoHeader);
+        bail!(name.is_empty() || name.iter().any(|&b| LOWER_NAME_LUT[b as usize] == 2), BinaryHttpError::InvalidHeaderName);
+        bail!(is_forbidden_regular(name, val), BinaryHttpError::ForbiddenHeader);
+        if let (Some(&f), Some(&l)) = (val.first(), val.last()) { bail!(matches!(f, b' ' | b'\t') || matches!(l, b' ' | b'\t'), BinaryHttpError::InvalidHeaderValue); }
+        bail!(!value_control_free(val), BinaryHttpError::InvalidHeaderValue);
+        Ok(())
+    }
+    #[inline(always)] fn write_http1_block<S: ByteSink + ?Sized>(prefix: &[&[u8]], prefix_len: usize, headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
         let (mut total, mut cookies) = (prefix_len + 2, 0usize);
         for h in headers {
-            let (Some(name), Some(val)) = (h.name.get(buf), h.value.get(buf)) else { continue };
-            if name.len() == 6 && name == b"cookie" { cookies += 1; if cookies > 1 { return write_http1_multi_cookie(prefix, headers, buf, out); } }
-            total = total.checked_add(name.len() + val.len() + 4).ok_or(SinkOverflow)?;
+            let (name, val) = (span_slice(buf, h.name)?, span_slice(buf, h.value)?);
+            validate_h1_emit_header(name, val)?;
+            if name.len() == 6 && name == b"cookie" { cookies += 1; }
+            total = total.checked_add(name.len() + val.len() + 4).ok_or(BinaryHttpError::BufferTooSmall)?;
         }
+        if cookies > 1 { return write_http1_multi_cookie(prefix, headers, buf, out); }
         if let Some(dst) = out.try_claim_slice(total) {
             let mut p = 0usize;
             for s in prefix { copy_short_inline(&mut dst[p..p + s.len()], s); p += s.len(); }
             for h in headers {
-                let (Some(n), Some(v)) = (h.name.get(buf), h.value.get(buf)) else { continue };
+                let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf));
                 copy_short_inline(&mut dst[p..p + n.len()], n); p += n.len();
                 dst[p] = b':'; dst[p + 1] = b' '; p += 2;
                 copy_short_inline(&mut dst[p..p + v.len()], v); p += v.len();
@@ -789,27 +811,42 @@ bh_items! {
     }
     /// Serializes a validated binary HTTP request head into an HTTP/1.1 request wire block.
     ///
-    /// Rejects Extended `CONNECT` (`CONNECT` with `:path`) and plain `CONNECT` without a valid `host:port` authority.
+    /// Rejects Extended `CONNECT` (`CONNECT` with `:path`), Host-less requests, invalid headers,
+    /// and plain `CONNECT` without a valid `host:port` authority.
     #[inline] pub fn write_http1_request<S: ByteSink + ?Sized>(method: Span, authority: Option<Span>, path: Option<Span>, host: Option<Span>, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
         let m = span_slice(buf, method)?;
+        bail!(m.is_empty() || !m.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), BinaryHttpError::HeaderSecurity(SecureError::MalformedMethod));
         let target = if m == b"CONNECT" {
             bail!(path.is_some(), BinaryHttpError::InvalidPseudoHeader);
             let auth = span_slice(buf, authority.ok_or(BinaryHttpError::InvalidPseudoHeader)?)?;
             bail!(!host_valid(auth) || !has_non_empty_port(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
             auth
         } else {
-            span_slice(buf, path.ok_or(BinaryHttpError::InvalidPseudoHeader)?)?
+            let t = span_slice(buf, path.ok_or(BinaryHttpError::InvalidPseudoHeader)?)?;
+            bail!(t.is_empty() || !t.iter().all(|&b| b > 0x20 && b < 0x7f), BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget));
+            t
         };
-        let auth_bytes = match (host, authority) { (None, Some(a)) => Some(span_slice(buf, a)?), _ => None };
+        let auth_bytes = match (host, authority) {
+            (None, Some(a)) => {
+                let auth = span_slice(buf, a)?;
+                bail!(!host_valid(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+                Some(auth)
+            }
+            (Some(h), _) => {
+                let hv = span_slice(buf, h)?;
+                bail!(!host_valid(hv), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
+                None
+            }
+            (None, None) => return Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)),
+        };
         let base_len = m.len() + 1 + target.len() + 11;
         if let Some(auth) = auth_bytes {
             let prefix = [m, b" ", target, b" HTTP/1.1\r\nhost: ", auth, b"\r\n"];
-            write_http1_block(&prefix, base_len + 8 + auth.len(), regular, buf, out)?;
+            write_http1_block(&prefix, base_len + 8 + auth.len(), regular, buf, out)
         } else {
             let prefix = [m, b" ", target, b" HTTP/1.1\r\n"];
-            write_http1_block(&prefix, base_len, regular, buf, out)?;
+            write_http1_block(&prefix, base_len, regular, buf, out)
         }
-        Ok(())
     }
     /// Serializes a [`BinaryRequestHead`] into an HTTP/1.1 request wire block, explicitly rejecting Extended `CONNECT`.
     #[inline] pub fn write_http1_request_head<S: ByteSink + ?Sized>(head: &BinaryRequestHead, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
@@ -818,10 +855,9 @@ bh_items! {
     }
     /// Serializes a validated binary HTTP response head into an HTTP/1.1 response wire block.
     #[inline] pub fn write_http1_response<S: ByteSink + ?Sized>(status: u16, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
-        bail!(!(100..=599).contains(&status), BinaryHttpError::InvalidPseudoHeader);
+        bail!(!(100..=599).contains(&status) || status == 101, BinaryHttpError::InvalidPseudoHeader);
         let head = [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' ', b'\r', b'\n'];
-        write_http1_block(&[head.as_slice()], head.len(), regular, buf, out)?;
-        Ok(())
+        write_http1_block(&[head.as_slice()], head.len(), regular, buf, out)
     }
 }
 
@@ -1143,12 +1179,15 @@ pub mod huffman {
                 if let Some((&b, n)) = rem.split_first() { (bits, avail, rem) = (bits | ((b as u64) << (56 - avail)), avail + 8, n); }
                 Self { bits, avail, rem }
             }
+            #[inline(always)] fn refill_chunk8(&mut self, chunk: &[u8; 8]) {
+                let consume = ((64 - self.avail) >> 3) as usize;
+                let add_bits = (consume as u32) << 3;
+                let next8 = u64::from_be_bytes(*chunk) & (!0u64 << (64 - add_bits));
+                (self.bits, self.avail, self.rem) = (self.bits | (next8 >> self.avail), self.avail + add_bits, &self.rem[consume..]);
+            }
             #[inline(always)] fn refill(&mut self) {
                 if let Some(chunk) = self.rem.first_chunk::<8>() {
-                    let consume = ((64 - self.avail) >> 3) as usize;
-                    let add_bits = (consume as u32) << 3;
-                    let next8 = u64::from_be_bytes(*chunk) & (!0u64 << (64 - add_bits));
-                    (self.bits, self.avail, self.rem) = (self.bits | (next8 >> self.avail), self.avail + add_bits, &self.rem[consume..]);
+                    self.refill_chunk8(chunk);
                     return;
                 }
                 if self.avail <= 32 { if let Some((c, n)) = self.rem.split_first_chunk::<4>() { (self.bits, self.avail, self.rem) = (self.bits | ((u32::from_be_bytes(*c) as u64) << (32 - self.avail)), self.avail + 32, n); } }
@@ -1173,21 +1212,27 @@ pub mod huffman {
                 }};
             }
             loop {
-                while br.avail >= 2 * FAST_BITS && out.len() >= 4 {
+                while let Some(dst4) = out.first_chunk_mut::<4>() {
+                    if br.avail < 2 * FAST_BITS {
+                        let Some(chunk) = br.rem.first_chunk::<8>() else { break };
+                        br.refill_chunk8(chunk);
+                    }
                     let e1 = fast[(br.bits >> FAST_SHIFT) as usize];
                     if e1 != 0 {
                         let (s1, c1) = (e1 & 0xF, 1 + ((e1 >> 5) & 1) as usize);
-                        out[..2].copy_from_slice(&((e1 >> 16) as u16).to_le_bytes());
                         (cc_acc, br.bits, br.avail) = (cc_acc | e1, br.bits << s1, br.avail - s1);
                         let e2 = fast[(br.bits >> FAST_SHIFT) as usize];
                         if e2 != 0 {
                             let (s2, c2) = (e2 & 0xF, 1 + ((e2 >> 5) & 1) as usize);
-                            out[c1..c1 + 2].copy_from_slice(&((e2 >> 16) as u16).to_le_bytes());
-                            (cc_acc, out, br.bits, br.avail) = (cc_acc | e2, &mut out[c1 + c2..], br.bits << s2, br.avail - s2);
+                            let packed = (e1 >> 16) | ((e2 >> 16) << ((c1 as u32) << 3));
+                            *dst4 = packed.to_le_bytes();
+                            (cc_acc, out, br.bits, br.avail) = (cc_acc | e2, &mut out[(c1 + c2).min(4)..], br.bits << s2, br.avail - s2);
                             maybe_flush!();
                             continue;
                         }
-                        out = &mut out[c1..];
+                        let b1 = ((e1 >> 16) as u16).to_le_bytes();
+                        (dst4[0], dst4[1]) = (b1[0], b1[1]);
+                        out = &mut out[c1.min(2)..];
                         maybe_flush!();
                     }
                     emit_slow!();
@@ -1288,6 +1333,15 @@ bh_items! {
         }
     }
     impl core::error::Error for StringCodecError {}
+    #[cold] #[inline(never)] fn encode_string_prefixed_mid<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, out: &mut S) -> Result<bool, SinkOverflow> {
+        let mut buf = [0u8; 512];
+        if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[..input.len() - 1]) {
+            prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, out)?;
+            out.try_extend_from_slice(&buf[..hlen])?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     /// Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`].
     #[inline] pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
         macro_rules! try_huff {
@@ -1300,7 +1354,11 @@ bh_items! {
             }};
         }
         if use_huffman && input.len() > 1 {
-            if input.len() <= 32 { try_huff!(32); } else if input.len() <= 128 { try_huff!(128); } else {
+            if input.len() <= 32 { try_huff!(32); }
+            else if input.len() <= 128 { try_huff!(128); }
+            else if input.len() <= 512 {
+                if encode_string_prefixed_mid(input, prefix_bits, h_bit_mask, first_byte_prefix, out)? { return Ok(()); }
+            } else {
                 let hlen = huffman::huffman_encoded_len(input);
                 if hlen < input.len() { prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, out)?; return huffman::huffman_encode_into(input, out); }
             }
@@ -1705,11 +1763,11 @@ bh_items! {
         /// Returns the active backing byte arena (excluding readable tail padding).
         #[inline(always)] pub fn buffer(&self) -> &[u8] { &self.buf[..self.data_len] }
         /// Returns the full backing byte arena including 32 bytes of readable tail padding when non-empty.
-        #[inline(always)] pub fn padded_buffer(&self) -> &[u8] { &self.buf }
+        #[inline(always)] pub fn padded_buffer(&self) -> &[u8] { if self.data_len == 0 { &[] } else { &self.buf[..self.data_len + FIELD_BLOCK_INLINE_PAD] } }
         /// Updates `capacity` and evicts oldest entries until `size <= new_capacity`.
         #[inline] pub fn set_capacity(&mut self, new_capacity: usize) { self.capacity = new_capacity; self.evict_to(new_capacity); }
         /// Clears all resident entries while keeping `capacity` and monotonic `inserted` count.
-        #[inline] pub fn clear(&mut self) { self.dropped += self.count as u64; (self.count, self.head, self.size, self.data_len) = (0, 0, 0, 0); self.buf.clear(); }
+        #[inline] pub fn clear(&mut self) { self.dropped += self.count as u64; (self.count, self.head, self.size, self.data_len) = (0, 0, 0, 0); }
         /// Looks up metadata by newest-first index (`0` = most recently inserted, HPACK style).
         #[inline(always)] pub fn get_newest_meta(&self, newest_idx: usize) -> Option<ArenaEntry<M>> { if newest_idx >= self.count { return None; } Some(self.entries[self.head.wrapping_add(self.count - 1 - newest_idx) & (self.entries.len() - 1)]) }
         /// Looks up `(name, value)` by newest-first index (`0` = most recently inserted, HPACK style).
@@ -1737,11 +1795,17 @@ bh_items! {
             }
             (self.entries, self.head) = (next, 0);
         }
+        #[cold] #[inline(never)] fn ensure_buf_len(&mut self, needed: usize) {
+            let target = if self.buf.is_empty() {
+                needed.max(self.capacity.min(512) + FIELD_BLOCK_INLINE_PAD)
+            } else {
+                needed.max(self.buf.len().saturating_mul(2))
+            };
+            self.buf.resize(target, 0);
+        }
         #[cold] #[inline(never)] fn compact(&mut self, dead: usize) {
             self.buf.copy_within(dead..self.data_len, 0);
             self.data_len -= dead;
-            self.buf.truncate(self.data_len);
-            self.buf.resize(self.data_len + FIELD_BLOCK_INLINE_PAD, 0);
             let mask = self.entries.len() - 1;
             for i in 0..self.count { self.entries[self.head.wrapping_add(i) & mask].off -= dead as u32; }
         }
@@ -1752,8 +1816,8 @@ bh_items! {
                 (self.head, self.count, self.size, self.dropped) = (self.head.wrapping_add(1) & mask, self.count - 1, self.size - old.size(), self.dropped + 1);
             }
         }
-        /// Evicts oldest entries until `self.size <= limit`, clearing the arena buffer if empty.
-        pub fn evict_to(&mut self, limit: usize) { self.evict_entries_to(limit); if self.count == 0 { self.buf.clear(); self.data_len = 0; self.head = 0; } }
+        /// Evicts oldest entries until `self.size <= limit`, resetting the arena write cursor if empty.
+        pub fn evict_to(&mut self, limit: usize) { self.evict_entries_to(limit); if self.count == 0 { self.data_len = 0; self.head = 0; } }
         #[inline] fn push_entry(&mut self, off: u32, name_len: usize, val_len: usize, entry_size: usize, meta: M) -> u64 {
             if self.count == self.entries.len() { self.grow_entries(); }
             let slot = self.head.wrapping_add(self.count) & (self.entries.len() - 1);
@@ -1768,17 +1832,15 @@ bh_items! {
             if entry_size > self.capacity { if clear_on_oversize { self.clear(); } return None; }
             if self.size + entry_size > self.capacity { self.evict_to(self.capacity - entry_size); }
             if self.count > 0 { let dead = self.entries[self.head].off as usize; if dead >= self.capacity && dead > 0 { self.compact(dead); } }
-            if u32::try_from(self.data_len).is_err() || u32::try_from(name.len()).is_err() || u32::try_from(value.len()).is_err() { return None; }
-            if self.buf.capacity() == 0 { self.buf.reserve(self.capacity.min(512) + FIELD_BLOCK_INLINE_PAD); }
-            let off = self.data_len as u32;
+            let off = self.data_len;
             let add = name.len() + value.len();
-            self.buf.truncate(self.data_len);
-            self.buf.reserve(add + FIELD_BLOCK_INLINE_PAD);
-            self.buf.extend_from_slice(name);
-            self.buf.extend_from_slice(value);
-            self.data_len += add;
-            self.buf.resize(self.data_len + FIELD_BLOCK_INLINE_PAD, 0);
-            Some(self.push_entry(off, name.len(), value.len(), entry_size, meta))
+            if u32::try_from(off).is_err() || u32::try_from(name.len()).is_err() || u32::try_from(value.len()).is_err() { return None; }
+            let needed = off + add + FIELD_BLOCK_INLINE_PAD;
+            if needed > self.buf.len() { self.ensure_buf_len(needed); }
+            copy_short_inline(&mut self.buf[off..off + name.len()], name);
+            copy_short_inline(&mut self.buf[off + name.len()..off + add], value);
+            self.data_len = off + add;
+            Some(self.push_entry(off as u32, name.len(), value.len(), entry_size, meta))
         }
         /// Inserts a new entry copying name (and optionally value) from an existing resident entry at encoder-relative index `rel_idx`.
         pub fn insert_from_self(&mut self, rel_idx: u64, override_val: Option<&[u8]>, meta: M) -> Option<u64> {
@@ -1787,17 +1849,19 @@ bh_items! {
             let entry_size = name_len.saturating_add(val_len).saturating_add(DYNAMIC_ENTRY_OVERHEAD);
             if entry_size > self.capacity || u32::try_from(name_len).is_err() || u32::try_from(val_len).is_err() { return None; }
             let (src_start, dst_off) = (src.off as usize, self.data_len);
-            self.buf.truncate(self.data_len);
-            self.buf.reserve(name_len + val_len + FIELD_BLOCK_INLINE_PAD);
-            self.buf.extend_from_within(src_start..src_start + name_len);
-            match override_val { Some(v) => self.buf.extend_from_slice(v), None => self.buf.extend_from_within(src_start + name_len..src_start + name_len + val_len) }
-            self.data_len += name_len + val_len;
+            let add = name_len + val_len;
+            let needed = dst_off + add + FIELD_BLOCK_INLINE_PAD;
+            if needed > self.buf.len() { self.ensure_buf_len(needed); }
+            self.buf.copy_within(src_start..src_start + name_len, dst_off);
+            match override_val {
+                Some(v) => copy_short_inline(&mut self.buf[dst_off + name_len..dst_off + add], v),
+                None => self.buf.copy_within(src_start + name_len..src_start + add, dst_off + name_len),
+            }
+            self.data_len = dst_off + add;
             self.evict_entries_to(self.capacity - entry_size);
             let new_off = if self.count == 0 {
                 self.buf.copy_within(dst_off..self.data_len, 0);
-                self.data_len = name_len + val_len;
-                self.buf.truncate(self.data_len);
-                self.buf.resize(self.data_len + FIELD_BLOCK_INLINE_PAD, 0);
+                self.data_len = add;
                 self.head = 0;
                 0
             } else {
@@ -1806,7 +1870,6 @@ bh_items! {
                     self.compact(dead);
                     dst_off - dead
                 } else {
-                    self.buf.resize(self.data_len + FIELD_BLOCK_INLINE_PAD, 0);
                     dst_off
                 }
             };
