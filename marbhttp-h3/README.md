@@ -89,11 +89,25 @@ assert_eq!(statuses, [103, 200]);
 
 ## Integrating with `tokio-quiche`
 
-`marbhttp-h3` ships with zero third-party runtime dependencies so it compiles offline and in `#![no_std]` environments. To plug into `tokio-quiche` (or `quiche`) in an online environment with BoringSSL build tools (`cmake`, `clang`, `perl`, `go`):
+`marbhttp-h3` ships with zero third-party runtime dependencies by default so it compiles offline and in `#![no_std]` environments.
 
-1. Implement `marbhttp_h3::transport::QuicTransport` for your `tokio-quiche` connection/stream handle.
-2. Wrap your `H3Connection` in `H3TransportDriver::new(conn)`.
-3. Feed stream reads as `TransportEvent::UniStreamData` / `TransportEvent::BidiStreamData` into `H3TransportDriver::process_event`, and emit requests/responses via `H3TransportDriver::send_request` / `send_response`.
+`H3TransportDriver::process_event` enforces RFC 9114 error propagation automatically:
+- Connection-scoped `H3Error`s call `QuicTransport::close_connection` with the matching `H3ErrorCode` before returning `Err(err)`.
+- Stream-scoped `H3Error`s on bidirectional streams clean up stream state and call `QuicTransport::reset_stream` and `QuicTransport::stop_sending` with the matching `H3ErrorCode`.
+- QPACK decoder stream write failures during `process_event` or `reset_stream` propagate `Err(H3Error::ConnectionClosed)` instead of being silently dropped.
+
+To plug directly into `tokio-quiche` in an environment with BoringSSL build tools (`cmake`, `clang`, `perl`, `go`), enable the opt-in `tokio-quiche` feature:
+
+```toml
+[dependencies]
+marbhttp-h3 = { version = "0.1", features = ["tokio-quiche"] }
+```
+
+Then wrap your `&mut tokio_quiche::quic::QuicheConnection` in `TokioQuicheTransport::new(qconn)` (re-exported at the crate root and `marbhttp_h3::transport::TokioQuicheTransport`):
+
+1. Wrap your `H3Connection` in `H3TransportDriver::new(conn)`.
+2. In your `ApplicationOverQuic::process_reads`, call `TokioQuicheTransport::new(qconn).poll_readable(&mut driver, &mut scratch, |ev, conn| { ... })` for O(1) unidirectional/bidirectional stream dispatch.
+3. Emit requests/responses via `driver.send_request(&mut TokioQuicheTransport::new(qconn), ...)` / `send_response` and flush backpressured writes via `driver.flush_pending(&mut TokioQuicheTransport::new(qconn))`.
 
 ## License
 

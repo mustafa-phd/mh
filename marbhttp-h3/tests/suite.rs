@@ -264,6 +264,7 @@ struct MockTransport {
     resets: Vec<(u64, H3ErrorCode)>,
     stopped: Vec<(u64, H3ErrorCode)>,
     closed: Vec<H3ErrorCode>,
+    fail_uni: bool,
     fail_bidi: bool,
     stall_bidi: bool,
     max_chunk: Option<usize>,
@@ -296,6 +297,9 @@ impl MockTransport {
 impl QuicTransport for MockTransport {
     type Error = ();
     fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, ()> {
+        if self.fail_uni {
+            return Err(());
+        }
         let n = self.take_len(data.len(), self.max_chunk);
         if n > 0 {
             self.uni.push((id, data[..n].to_vec()));
@@ -1955,4 +1959,83 @@ fn wave2_h3_state_leaks_priority_fin_ack_ic_and_stream_tracked_encoder() {
     enc_st.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(0)).unwrap();
     assert_eq!(enc_st.unacked_section_count(), 0);
     assert_eq!(enc_st.known_received_count(), ric);
+}
+
+#[test]
+fn transport_driver_hardened_error_propagation_and_decoder_flush_failures() {
+    // (a) Connection-scoped errors call close_connection with exact H3ErrorCode across uni, bidi, and lifecycle events.
+    let mut drv_conn = H3TransportDriver::new(srv());
+    let mut tr_conn = MockTransport::default();
+    assert_eq!(drv_conn.process_event(&mut tr_conn, TransportEvent::HandshakeAlpn { alpn: b"h2" }, |_, _| {}), Err(H3Error::InvalidAlpn));
+    assert_eq!(tr_conn.closed, vec![H3ErrorCode::GeneralProtocolError]);
+    assert!(tr_conn.resets.is_empty() && tr_conn.stopped.is_empty());
+
+    // Control stream missing initial SETTINGS (DATA on control stream) calls close_connection(MissingSettings).
+    let mut drv_ctrl = H3TransportDriver::new(srv());
+    let mut tr_ctrl = MockTransport::default();
+    let bad_ctrl = mk_uni(UniStreamType::Control, &mk_frame(H3Frame::Data { payload: b"x" }));
+    assert_eq!(feed_uni(&mut drv_ctrl, &mut tr_ctrl, 2, &bad_ctrl, false, |_, _| {}), Err(H3Error::MissingSettings));
+    assert_eq!(tr_ctrl.closed, vec![H3ErrorCode::MissingSettings]);
+
+    // Closing a critical unidirectional stream calls close_connection(ClosedCriticalStream).
+    let mut drv_crit = H3TransportDriver::new(srv());
+    let mut tr_crit = MockTransport::default();
+    let ok_ctrl = mk_uni(UniStreamType::Control, &mk_settings(&[]));
+    feed_uni(&mut drv_crit, &mut tr_crit, 2, &ok_ctrl, false, |_, _| {}).unwrap();
+    assert_eq!(drv_crit.process_event(&mut tr_crit, TransportEvent::UniStreamClosed { stream_id: 2 }, |_, _| {}), Err(H3Error::ClosedCriticalStream));
+    assert_eq!(tr_crit.closed, vec![H3ErrorCode::ClosedCriticalStream]);
+
+    // (b) Stream-scoped errors on bidirectional streams call reset_stream + stop_sending with exact H3ErrorCode,
+    // clean up pending outbound/priority state, and never close the connection.
+    let mut drv_stream = H3TransportDriver::new(srv());
+    let mut tr_stream = MockTransport { stall_bidi: true, ..MockTransport::default() };
+    feed_uni(&mut drv_stream, &mut tr_stream, 2, &ok_ctrl, false, |_, _| {}).unwrap();
+    let bad_hdrs = mk_hdr_frame(&mut QpackEncoder::new(0, false), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"err.example"), (b":path", b"/"), (b"connection", b"keep-alive")]);
+    drv_stream.send_response(&mut tr_stream, 0, &[(b":status", b"200")], None, false).unwrap();
+    assert!(drv_stream.has_pending_writes());
+    assert_eq!(feed_bidi(&mut drv_stream, &mut tr_stream, 0, &bad_hdrs, true, |_, _| {}), Err(H3Error::ForbiddenHeader));
+    assert_eq!(tr_stream.resets, vec![(0, H3ErrorCode::MessageError)]);
+    assert_eq!(tr_stream.stopped, vec![(0, H3ErrorCode::MessageError)]);
+    assert!(tr_stream.closed.is_empty());
+    assert!(!drv_stream.has_pending_writes());
+
+    // (c) Transport write failures in flush_decoder_out_inner propagate Err(H3Error::ConnectionClosed)
+    // from process_event (UniStreamData, BidiStreamData, BidiStreamReset) and reset_stream.
+    let mut enc = QpackEncoder::new(4096, true);
+    let (mut enc_inst, mut fs0, mut fs4, mut fs8) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"flush.example"), (b":path", b"/a"), (b"x-a", b"1")], &mut fs0, Some(&mut enc_inst));
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"flush.example"), (b":path", b"/b"), (b"x-b", b"2")], &mut fs4, Some(&mut enc_inst));
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"flush.example"), (b":path", b"/c"), (b"x-c", b"3")], &mut fs8, Some(&mut enc_inst));
+
+    // c1: UniStreamData (QPACK encoder inserts trigger InsertCountIncrement flush failure).
+    let mut drv_f1 = H3TransportDriver::new(srv());
+    drv_f1.set_local_qpack_decoder_stream(11);
+    let mut tr_f1 = MockTransport { fail_uni: true, ..MockTransport::default() };
+    assert_eq!(feed_uni(&mut drv_f1, &mut tr_f1, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false, |_, _| {}), Err(H3Error::ConnectionClosed));
+    assert!(tr_f1.closed.is_empty());
+
+    // c2: BidiStreamData (QPACK SectionAck flush failure returns ConnectionClosed without resetting stream).
+    let mut drv_f2 = H3TransportDriver::new(srv());
+    drv_f2.set_local_qpack_decoder_stream(11);
+    let mut tr_f2 = MockTransport::default();
+    feed_uni(&mut drv_f2, &mut tr_f2, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false, |_, _| {}).unwrap();
+    tr_f2.fail_uni = true;
+    assert_eq!(feed_bidi(&mut drv_f2, &mut tr_f2, 0, &mk_frame(H3Frame::Headers { encoded_field_section: &fs0 }), true, |_, _| {}), Err(H3Error::ConnectionClosed));
+    assert!(tr_f2.resets.is_empty() && tr_f2.stopped.is_empty() && tr_f2.closed.is_empty());
+
+    // c3: BidiStreamReset (QPACK StreamCancellation flush failure returns ConnectionClosed).
+    let mut drv_f3 = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_qpack_blocked_streams(4)));
+    drv_f3.set_local_qpack_decoder_stream(11);
+    let mut tr_f3 = MockTransport::default();
+    feed_bidi(&mut drv_f3, &mut tr_f3, 4, &mk_frame(H3Frame::Headers { encoded_field_section: &fs4 }), true, |_, _| {}).unwrap();
+    tr_f3.fail_uni = true;
+    assert_eq!(drv_f3.process_event(&mut tr_f3, TransportEvent::BidiStreamReset { stream_id: 4, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}), Err(H3Error::ConnectionClosed));
+
+    // c4: reset_stream (QPACK StreamCancellation flush failure returns ConnectionClosed).
+    let mut drv_f4 = H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_qpack_blocked_streams(4)));
+    drv_f4.set_local_qpack_decoder_stream(11);
+    let mut tr_f4 = MockTransport::default();
+    feed_bidi(&mut drv_f4, &mut tr_f4, 8, &mk_frame(H3Frame::Headers { encoded_field_section: &fs8 }), true, |_, _| {}).unwrap();
+    tr_f4.fail_uni = true;
+    assert_eq!(drv_f4.reset_stream(&mut tr_f4, 8, H3ErrorCode::RequestCancelled), Err(H3Error::ConnectionClosed));
 }
