@@ -182,7 +182,7 @@ compact_items! {
                 }
             }};
         }
-        if use_huffman && input.len() > 1 {
+        if use_huffman && input.len() > 2 {
             if input.len() <= 28 { try_huff!(32); }
             else if input.len() <= 60 { try_huff!(64); }
             else if input.len() <= 124 { try_huff!(128); }
@@ -198,11 +198,9 @@ compact_items! {
         let mut tmp = [0u8; N];
         if let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut tmp[1..], input.len() - 1) {
             tmp[0] = prefix_h | (hlen as u8);
-            let (n, start) = (1 + hlen, out.len());
-            if n <= 16 { out.extend_from_slice(&tmp[..16]); out.truncate(start + n); }
-            else if n <= 32 { out.extend_from_slice(&tmp[..32]); out.truncate(start + n); }
-            else if N >= 64 && n <= 64 { out.extend_from_slice(&tmp[..64]); out.truncate(start + n); }
-            else { out.extend_from_slice(&tmp[..n]); }
+            let start = out.len();
+            out.extend_from_slice(&tmp);
+            out.truncate(start + 1 + hlen);
             return;
         }
         out.reserve(1 + input.len());
@@ -213,10 +211,11 @@ compact_items! {
     /// Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass.
     #[cfg(feature = "alloc")] #[inline]
     pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
-        if use_huffman && (1..=8).contains(&prefix_bits) && input.len() > 1 && input.len() < ((1u16 << prefix_bits) - 1) as usize && input.len() <= 127 {
+        if use_huffman && (1..=8).contains(&prefix_bits) && input.len() > 2 && input.len() < ((1u16 << prefix_bits) - 1) as usize && input.len() <= 127 {
             let (ph, pr) = (first_byte_prefix | h_bit_mask, first_byte_prefix);
-            if input.len() <= 31 { encode_string_prefixed_vec_stack::<36>(input, ph, pr, out); }
-            else if input.len() <= 63 { encode_string_prefixed_vec_stack::<68>(input, ph, pr, out); }
+            if input.len() <= 28 { encode_string_prefixed_vec_stack::<32>(input, ph, pr, out); }
+            else if input.len() <= 60 { encode_string_prefixed_vec_stack::<64>(input, ph, pr, out); }
+            else if input.len() <= 124 { encode_string_prefixed_vec_stack::<128>(input, ph, pr, out); }
             else { encode_string_prefixed_vec_stack::<132>(input, ph, pr, out); }
             return;
         }
