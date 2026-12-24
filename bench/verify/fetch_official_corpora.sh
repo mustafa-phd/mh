@@ -1,92 +1,221 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CORPORA_DIR="${MH_CORPORA_DIR:-/tmp/mh_corpora}"
+CORPORA_DIR="${MH_CORPORA_DIR:-}"
 REFRESH=0
+STAGE_DIR=""
+FETCHED=0
+CACHED=0
+FAILED=0
 
 usage() {
     cat <<'EOF'
 Usage: bench/verify/fetch_official_corpora.sh [OPTIONS]
 
-Idempotently downloads official upstream HTTP/HPACK/QPACK/Structured-Field/URL/Smuggling
-test corpora into a local cache directory (default: $MH_CORPORA_DIR or /tmp/mh_corpora)
+Idempotently downloads pinned official upstream HTTP/HPACK/QPACK/Structured-Field/URL/Smuggling
+test corpora into a private user-owned local cache directory
+(default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora)
 without ever dirtying the git working tree.
 
-Fetched corpora:
-  1. http2jp/hpack-test-case      (RFC 7541 HPACK wire test vectors)
+Fetched corpora (pinned to verified commit SHAs / SHA-256 digests):
+  1. http2jp/hpack-test-case       (RFC 7541 HPACK wire test vectors)
   2. httpwg/structured-field-tests (RFC 9651 / RFC 9218 Priority structured fields)
-  3. WPT urltestdata.json         (WHATWG / RFC 3986 URI/URL edge cases)
-  4. qpackers/qifs                (RFC 9204 QPACK interop vectors)
-  5. narfindustries/http-garden   (HTTP Garden smuggling & differential vectors)
+  3. WPT urltestdata.json          (WHATWG / RFC 3986 URI/URL edge cases)
+  4. qpackers/qifs                 (RFC 9204 QPACK interop vectors)
+  5. narfindustries/http-garden    (HTTP Garden smuggling & differential vectors)
 
 Options:
-  --dir <path>   Destination cache directory (default: $MH_CORPORA_DIR or /tmp/mh_corpora).
+  --dir <path>   Destination cache directory (default: $MH_CORPORA_DIR or ${XDG_CACHE_HOME:-$HOME/.cache}/mh_corpora).
   --refresh      Re-fetch corpora even if already cached.
   -h, --help     Show this help message and exit.
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --dir)
-            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --dir requires a non-empty path" >&2; exit 2; }
-            CORPORA_DIR="$2"
-            shift 2
-            ;;
-        --dir=*)
-            CORPORA_DIR="${1#--dir=}"
-            [[ -n "$CORPORA_DIR" ]] || { echo "error: --dir cannot be empty" >&2; exit 2; }
-            shift
-            ;;
-        --refresh)
-            REFRESH=1
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            echo "error: unknown argument '$1'" >&2
-            exit 2
-            ;;
-    esac
-done
+cleanup_stage() {
+    if [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]]; then
+        rm -rf "$STAGE_DIR"
+    fi
+}
 
-mkdir -p "$CORPORA_DIR"
+normalize_hex() {
+    printf '%s' "$1" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
+}
 
-FETCHED=0
-CACHED=0
-FAILED=0
+strip_trailing_slashes() {
+    local p="$1"
+    while [[ "$p" != "/" && "$p" == */ ]]; do
+        p="${p%/}"
+    done
+    printf '%s' "$p"
+}
+
+resolve_default_corpora_dir() {
+    if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+        printf '%s/mh_corpora' "$(strip_trailing_slashes "$XDG_CACHE_HOME")"
+    elif [[ -n "${HOME:-}" ]]; then
+        printf '%s/.cache/mh_corpora' "$(strip_trailing_slashes "$HOME")"
+    else
+        local tmp_dir
+        tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/mh_corpora.XXXXXX")"
+        chmod 0700 "$tmp_dir"
+        printf '%s' "$tmp_dir"
+    fi
+}
+
+validate_corpora_dir() {
+    local dir
+    dir="$(strip_trailing_slashes "$1")"
+    if [[ -z "$dir" ]]; then
+        echo "[corpora] [ERROR] corpora directory path cannot be empty" >&2
+        return 1
+    fi
+    if [[ -L "$dir" ]]; then
+        echo "[corpora] [ERROR] corpora directory '$dir' must not be a symlink" >&2
+        return 1
+    fi
+    if [[ -e "$dir" && ! -d "$dir" ]]; then
+        echo "[corpora] [ERROR] corpora path '$dir' exists and is not a directory" >&2
+        return 1
+    fi
+    if [[ ! -d "$dir" ]]; then
+        mkdir -p -m 0700 "$dir"
+    fi
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        echo "[corpora] [ERROR] corpora path '$dir' is not a valid directory" >&2
+        return 1
+    fi
+    if [[ ! -O "$dir" ]]; then
+        echo "[corpora] [ERROR] corpora directory '$dir' is not owned by the current user" >&2
+        return 1
+    fi
+    CORPORA_DIR="$dir"
+}
+
+init_stage_dir() {
+    STAGE_DIR="$(mktemp -d "$CORPORA_DIR/.stage.XXXXXX")"
+    chmod 0700 "$STAGE_DIR"
+    trap cleanup_stage EXIT
+}
+
+compute_sha256() {
+    local file_path="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file_path" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file_path" | awk '{print tolower($1)}'
+    else
+        echo "[corpora] [ERROR] neither 'sha256sum' nor 'shasum' found in PATH" >&2
+        return 1
+    fi
+}
+
+verify_sha256() {
+    local file_path="$1"
+    local expected_sha256="$2"
+    if [[ ! "$expected_sha256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "[corpora] [ERROR] malformed expected SHA-256 digest '$expected_sha256'" >&2
+        return 1
+    fi
+    if [[ -L "$file_path" || ! -f "$file_path" ]]; then
+        echo "[corpora] [ERROR] expected regular file for SHA-256 verification: '$file_path'" >&2
+        return 1
+    fi
+    local actual_sha256 expected_lower
+    actual_sha256="$(compute_sha256 "$file_path")" || return 1
+    expected_lower="$(normalize_hex "$expected_sha256")"
+    if [[ "$actual_sha256" != "$expected_lower" ]]; then
+        echo "[corpora] [ERROR] SHA-256 mismatch for '$file_path': expected ${expected_lower}, got ${actual_sha256}" >&2
+        return 1
+    fi
+}
+
+verify_git_checkout_sha() {
+    local repo_dir="$1"
+    local expected_sha="$2"
+    if [[ -L "$repo_dir" || ! -d "$repo_dir" ]]; then
+        echo "[corpora] [ERROR] git checkout '$repo_dir' is missing or is a symlink" >&2
+        return 1
+    fi
+    if [[ -L "$repo_dir/.git" || ! -d "$repo_dir/.git" ]]; then
+        echo "[corpora] [ERROR] '$repo_dir' is not a standalone git repository (missing .git directory)" >&2
+        return 1
+    fi
+    local actual_sha
+    actual_sha="$(git --git-dir="$repo_dir/.git" --work-tree="$repo_dir" rev-parse --verify HEAD 2>/dev/null || true)"
+    actual_sha="$(normalize_hex "$actual_sha")"
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+        echo "[corpora] [ERROR] git HEAD mismatch for '$repo_dir': expected ${expected_sha}, got ${actual_sha:-<none>}" >&2
+        return 1
+    fi
+}
 
 fetch_git_repo() {
     local name="$1"
     local url="$2"
+    local pinned_sha="$3"
     local dest="$CORPORA_DIR/$name"
 
-    if [[ "$REFRESH" -eq 1 && -d "$dest" ]]; then
+    if [[ ! "$pinned_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        echo "[corpora] [ERROR] $name: malformed pinned commit SHA '$pinned_sha'" >&2
+        return 1
+    fi
+    local expected_sha
+    expected_sha="$(normalize_hex "$pinned_sha")"
+
+    if [[ "$REFRESH" -eq 1 && ( -e "$dest" || -L "$dest" ) ]]; then
         rm -rf "$dest"
     fi
-    if [[ -d "$dest/.git" || ( -d "$dest" && -n "$(ls -A "$dest" 2>/dev/null || true)" ) ]]; then
-        printf '[corpora] [CACHED] %s -> %s\n' "$name" "$dest"
+
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if [[ -L "$dest" || ! -d "$dest" ]]; then
+            echo "[corpora] [ERROR] $name: refusing unsafe cached path '$dest'" >&2
+            return 1
+        fi
+        if ! command -v git >/dev/null 2>&1; then
+            echo "[corpora] [ERROR] $name: cannot verify cached git commit without 'git' in PATH" >&2
+            return 1
+        fi
+        if [[ -L "$dest/.pinned_ref" || ! -f "$dest/.pinned_ref" ]]; then
+            echo "[corpora] [ERROR] $name: cached directory '$dest' is missing valid .pinned_ref marker (pass --refresh to re-fetch)" >&2
+            return 1
+        fi
+        local marker_sha
+        marker_sha="$(normalize_hex "$(cat "$dest/.pinned_ref")")"
+        if [[ "$marker_sha" != "$expected_sha" ]]; then
+            echo "[corpora] [ERROR] $name: .pinned_ref mismatch in '$dest': expected ${expected_sha}, got ${marker_sha:-<empty>} (pass --refresh to re-fetch)" >&2
+            return 1
+        fi
+        verify_git_checkout_sha "$dest" "$expected_sha" || return 1
+        printf '[corpora] [CACHED] %s @ %s -> %s\n' "$name" "${expected_sha:0:12}" "$dest"
         CACHED=$((CACHED + 1))
         return 0
     fi
+
     if ! command -v git >/dev/null 2>&1; then
         printf '[corpora] [SKIP]   %s (git not installed)\n' "$name" >&2
         FAILED=$((FAILED + 1))
         return 0
     fi
-    printf '[corpora] [FETCH]  %s from %s\n' "$name" "$url"
-    local tmp_dest="${dest}.tmp.$$"
-    rm -rf "$tmp_dest"
-    if git clone --depth 1 --quiet "$url" "$tmp_dest" 2>/dev/null; then
-        rm -rf "$dest"
+
+    printf '[corpora] [FETCH]  %s @ %s from %s\n' "$name" "${expected_sha:0:12}" "$url"
+    local tmp_dest
+    tmp_dest="$(mktemp -d "$STAGE_DIR/${name}.XXXXXX")"
+    chmod 0700 "$tmp_dest"
+
+    if git -C "$tmp_dest" init -q \
+        && git -C "$tmp_dest" remote add origin "$url" \
+        && git -C "$tmp_dest" fetch --depth 1 -q origin "$expected_sha" 2>/dev/null \
+        && git -C "$tmp_dest" checkout -q FETCH_HEAD 2>/dev/null; then
+        if ! verify_git_checkout_sha "$tmp_dest" "$expected_sha"; then
+            rm -rf "$tmp_dest"
+            return 1
+        fi
+        printf '%s\n' "$expected_sha" > "$tmp_dest/.pinned_ref"
         mv "$tmp_dest" "$dest"
         FETCHED=$((FETCHED + 1))
     else
         rm -rf "$tmp_dest"
-        printf '[corpora] [WARN]   failed to fetch %s (offline or unreachable)\n' "$name" >&2
+        printf '[corpora] [WARN]   failed to fetch %s @ %s (offline or unreachable)\n' "$name" "${expected_sha:0:12}" >&2
         FAILED=$((FAILED + 1))
     fi
 }
@@ -95,25 +224,53 @@ fetch_file() {
     local name="$1"
     local url="$2"
     local rel_path="$3"
+    local expected_sha256="$4"
     local dest="$CORPORA_DIR/$rel_path"
+    local dest_dir
+    dest_dir="$(dirname "$dest")"
 
-    if [[ "$REFRESH" -eq 1 && -f "$dest" ]]; then
+    if [[ ! "$expected_sha256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "[corpora] [ERROR] $name: malformed expected SHA-256 digest '$expected_sha256'" >&2
+        return 1
+    fi
+    local expected_lower
+    expected_lower="$(normalize_hex "$expected_sha256")"
+
+    if [[ "$REFRESH" -eq 1 && ( -e "$dest" || -L "$dest" ) ]]; then
         rm -f "$dest"
     fi
-    if [[ -s "$dest" ]]; then
-        printf '[corpora] [CACHED] %s -> %s\n' "$name" "$dest"
+
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        if [[ -L "$dest" || ! -f "$dest" ]]; then
+            echo "[corpora] [ERROR] $name: refusing unsafe cached file path '$dest'" >&2
+            return 1
+        fi
+        verify_sha256 "$dest" "$expected_lower" || return 1
+        printf '[corpora] [CACHED] %s (sha256:%s) -> %s\n' "$name" "${expected_lower:0:12}" "$dest"
         CACHED=$((CACHED + 1))
         return 0
     fi
+
     if ! command -v curl >/dev/null 2>&1; then
         printf '[corpora] [SKIP]   %s (curl not installed)\n' "$name" >&2
         FAILED=$((FAILED + 1))
         return 0
     fi
-    mkdir -p "$(dirname "$dest")"
+
+    if [[ -L "$dest_dir" ]]; then
+        echo "[corpora] [ERROR] $name: destination directory '$dest_dir' must not be a symlink" >&2
+        return 1
+    fi
+    mkdir -p -m 0700 "$dest_dir"
+
     printf '[corpora] [FETCH]  %s from %s\n' "$name" "$url"
-    local tmp_dest="${dest}.tmp.$$"
+    local tmp_dest
+    tmp_dest="$(mktemp "$STAGE_DIR/${name}.XXXXXX")"
     if curl -fsSL --connect-timeout 10 --max-time 60 "$url" -o "$tmp_dest" 2>/dev/null; then
+        if ! verify_sha256 "$tmp_dest" "$expected_lower"; then
+            rm -f "$tmp_dest"
+            return 1
+        fi
         mv "$tmp_dest" "$dest"
         FETCHED=$((FETCHED + 1))
     else
@@ -123,11 +280,62 @@ fetch_file() {
     fi
 }
 
-fetch_git_repo "hpack-test-case" "https://github.com/http2jp/hpack-test-case.git"
-fetch_git_repo "structured-field-tests" "https://github.com/httpwg/structured-field-tests.git"
-fetch_file "wpt-urltestdata" "https://raw.githubusercontent.com/web-platform-tests/wpt/master/url/resources/urltestdata.json" "wpt-url/urltestdata.json"
-fetch_git_repo "qifs" "https://github.com/qpackers/qifs.git"
-fetch_git_repo "http-garden" "https://github.com/narfindustries/http-garden.git"
+main() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dir)
+                [[ $# -ge 2 && -n "$2" ]] || { echo "error: --dir requires a non-empty path" >&2; exit 2; }
+                CORPORA_DIR="$2"
+                shift 2
+                ;;
+            --dir=*)
+                CORPORA_DIR="${1#--dir=}"
+                [[ -n "$CORPORA_DIR" ]] || { echo "error: --dir cannot be empty" >&2; exit 2; }
+                shift
+                ;;
+            --refresh)
+                REFRESH=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo "error: unknown argument '$1'" >&2
+                exit 2
+                ;;
+        esac
+    done
 
-printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
-printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"
+    if [[ -z "$CORPORA_DIR" ]]; then
+        CORPORA_DIR="$(resolve_default_corpora_dir)"
+    fi
+
+    validate_corpora_dir "$CORPORA_DIR"
+    init_stage_dir
+
+    fetch_git_repo "hpack-test-case" \
+        "https://github.com/http2jp/hpack-test-case.git" \
+        "8a1406e7d14bfcb6c046021f13cc15cfb162726d"
+    fetch_git_repo "structured-field-tests" \
+        "https://github.com/httpwg/structured-field-tests.git" \
+        "d2631437ac370a3a231be9f1d71aa8bfbf91a007"
+    fetch_file "wpt-urltestdata" \
+        "https://raw.githubusercontent.com/web-platform-tests/wpt/a505199f312a5d26a26cc9e79c6d054240ba142b/url/resources/urltestdata.json" \
+        "wpt-url/urltestdata.json" \
+        "3a3b289969b327a7801c62cc05001a441bb4b8acd64ef33c4b8b761f04640af3"
+    fetch_git_repo "qifs" \
+        "https://github.com/qpackers/qifs.git" \
+        "da52cd936b3e34dac7ac12aa8066fc57676af106"
+    fetch_git_repo "http-garden" \
+        "https://github.com/narfindustries/http-garden.git" \
+        "b417e806c1b15e8ea0b9312f81a91fbdcbc7a83e"
+
+    printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
+    printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

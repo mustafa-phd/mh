@@ -7,6 +7,18 @@ cd "$ROOT_DIR"
 ITERS=5000
 FUZZ_SECS=10
 RUN_FUZZ=1
+ORACLE_TMP_DIR=""
+H2_SRV_PID=""
+
+cleanup() {
+    if [[ -n "${H2_SRV_PID:-}" ]]; then
+        kill "$H2_SRV_PID" 2>/dev/null || true
+    fi
+    if [[ -n "${ORACLE_TMP_DIR:-}" && -d "$ORACLE_TMP_DIR" ]]; then
+        rm -rf "$ORACLE_TMP_DIR"
+    fi
+}
+trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
@@ -184,10 +196,13 @@ elif command -v clang >/dev/null 2>&1; then
     CC_BIN="clang"
 fi
 if [[ -n "$CC_BIN" ]]; then
-    ORACLE_BIN="/tmp/marbhttp_c_abi_oracle_$$"
+    ORACLE_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marbhttp_c_abi_oracle.XXXXXX")"
+    chmod 0700 "$ORACLE_TMP_DIR"
+    ORACLE_BIN="${ORACLE_TMP_DIR}/c_abi_oracle"
     "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -o "$ORACLE_BIN" bench/verify/c_abi_oracle.c
     "$ORACLE_BIN"
-    rm -f "$ORACLE_BIN"
+    rm -rf "$ORACLE_TMP_DIR"
+    ORACLE_TMP_DIR=""
     record_result "Rust/Formal" "c_abi_oracle.c ($CC_BIN)" "PASS" "C11 wire-invariant & ACSL oracle passed"
 else
     echo "  [SKIP: install gcc or clang] C-ABI oracle (bench/verify/c_abi_oracle.c) skipped."
@@ -286,14 +301,13 @@ if [[ -n "$H2SPEC_BIN" ]]; then
     H2_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18082)"
     ./target/release/proto_harness --h2-tcp-server "127.0.0.1:${H2_PORT}" >/dev/null 2>&1 &
     H2_SRV_PID=$!
-    trap 'kill "$H2_SRV_PID" 2>/dev/null || true' EXIT
     sleep 0.3
     printf '  [run] h2spec against proto_harness --h2-tcp-server 127.0.0.1:%s\n' "$H2_PORT"
     h2_rc=0
     "$H2SPEC_BIN" -h 127.0.0.1 -p "$H2_PORT" -o 2 || h2_rc=$?
     kill "$H2_SRV_PID" 2>/dev/null || true
     wait "$H2_SRV_PID" 2>/dev/null || true
-    trap - EXIT
+    H2_SRV_PID=""
     if [[ "$h2_rc" -ne 0 ]]; then
         echo "error: h2spec failed (exit $h2_rc)" >&2
         exit "$h2_rc"
