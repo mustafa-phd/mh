@@ -39,7 +39,7 @@ use crate::def_items;
 def_items! {
     use crate::{def_err_enum, ensure};
     use core::{fmt, mem::MaybeUninit};
-    pub use marbhttp_header_secure::{Header, Span};
+    pub use marbhttp_header_secure::{classify_known_header, uri, Header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader, Span};
     pub(crate) const MAX_HEADERS: usize = 48;
     macro_rules! def_msg_types {
         ($H:ident, $C:ident, $Alias:ident, $reset:ident, $reset_h:ident, ($($fdoc:literal, $f:ident : $ty:ty = $def:expr),*), ($($sl:ident : $sf:ident),*)) => {
@@ -73,6 +73,8 @@ def_items! {
                 #[inline] pub fn get_all<'a, 'n>(&'a self, buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { get_headers_in(self.headers_slice(), buf, name) }
                 /// Alias for [`Self::get_all`] iterating over all header values matching `name` (ASCII case-insensitive).
                 #[inline] pub fn headers_all<'a, 'n>(&'a self, buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { self.get_all(buf, name) }
+                /// Builds a stack-allocated O(1) [`HeaderIndex`] over the parsed headers referencing `buf`.
+                #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { HeaderIndex::from_headers(buf, self.headers_slice()) }
                 /// Returns `(name, value)` byte slices for active header `i`, panicking if `i >= self.count`.
                 pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) { let h = self.headers[..self.count][i]; (h.name.as_slice(buf), h.value.as_slice(buf)) }
                 /// Checked variant of [`Self::header_slice`] returning `None` if `i >= self.count` or spans are out of bounds.
@@ -89,6 +91,23 @@ def_items! {
     }
     #[cold] #[inline(never)] fn clear_headers_tail(s: &mut [Header]) { s.fill(Header::default()); }
     def_msg_types!(RequestHead, RequestN, Request, reset_request, reset_request_head, ("Span of the HTTP request method.", method: Span = Span::default(), "Span of the HTTP request target/path.", path: Span = Span::default(), "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (method_slice: method, path_slice: path));
+    impl RequestHead {
+        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] using strict RFC 3986 rules.
+        #[inline] pub fn parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target(buf, self.path) }
+        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] with configurable browser-target leniency.
+        #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+    }
+    impl<const N: usize> RequestN<N> {
+        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] using strict RFC 3986 rules.
+        #[inline] pub fn parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target(buf, self.path) }
+        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] with configurable browser-target leniency.
+        #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+        /// Finds the first `Host` header span and parses it into a zero-copy [`uri::Authority`].
+        #[inline] pub fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> {
+            let h = self.headers_slice().iter().find(|h| h.name.len == 4 && h.name.get(buf).is_some_and(|n| n.eq_ignore_ascii_case(b"host")))?;
+            Some(uri::parse_authority(buf, h.value))
+        }
+    }
     def_msg_types!(ResponseHead, ResponseN, Response, reset_response, reset_response_head, ("Span of the HTTP response reason phrase.", reason: Span = Span::default(), "Three-digit HTTP status code.", code: u16 = 0, "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (reason_slice: reason));
     /// Double-ended iterator over `(name, value)` byte slices of parsed headers.
     #[derive(Clone, Debug)] pub struct HeadersIter<'a> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8] }
