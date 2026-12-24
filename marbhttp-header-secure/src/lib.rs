@@ -1205,7 +1205,7 @@ compact_items! {
     #[inline(always)] pub(crate) const fn http1_status_prefix(status: u16) -> [u8; 13] {
         [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' ']
     }
-    #[cold] #[inline(never)] fn write_http1_head_fallback<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
+    #[inline] fn write_http1_head_extend<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
         binary_http::write_atomic(out, |o| {
             for s in start_line { o.try_extend_from_slice(s)?; }
             for (n, v) in headers { for s in [n, b": ", v, b"\r\n"] { o.try_extend_from_slice(s)?; } }
@@ -1229,7 +1229,7 @@ compact_items! {
             }
         }
         out.reserve(total);
-        write_http1_head_fallback(start_line, headers, out)
+        write_http1_head_extend(start_line, headers, out)
     }
     /// Validates and encodes an outbound HTTP/1.1 request head into `out` in a single allocation-free claim.
     ///

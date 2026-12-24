@@ -614,7 +614,8 @@ compact_items! {
             None => (b"/", b""),
         }
     }
-    #[cold] #[inline(never)] fn write_http1_multi_cookie<S: ByteSink + ?Sized>(prefix: &[&[u8]], headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
+    #[cold] #[inline(never)] fn write_http1_multi_cookie<S: ByteSink + ?Sized>(prefix: &[&[u8]], total: usize, headers: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
+        out.reserve(total);
         write_atomic(out, |o| {
             for s in prefix { o.try_extend_from_slice(s)?; }
             for h in headers {
@@ -648,7 +649,7 @@ compact_items! {
             if name.len() == 6 && name == b"cookie" { cookies += 1; }
             total = total.checked_add(name.len() + val.len() + 4).ok_or(BinaryHttpError::BufferTooSmall)?;
         }
-        if cookies > 1 { return write_http1_multi_cookie(prefix, headers, buf, out); }
+        if cookies > 1 { return write_http1_multi_cookie(prefix, total, headers, buf, out); }
         write_http1_head(prefix, total, headers.iter().map(|h| (h.name.as_slice(buf), h.value.as_slice(buf))), out)?;
         Ok(())
     }
