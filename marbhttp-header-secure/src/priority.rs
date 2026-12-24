@@ -1,6 +1,6 @@
 //! RFC 9218 §4 HTTP Extensible Priority parser and encoder.
 
-use crate::{is_ctl_byte, trim_ows, ByteSink, SinkOverflow};
+use crate::{ByteSink, SinkOverflow, TE_TOKEN_CHARS};
 
 /// Canonical RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,6 +18,216 @@ impl Default for ExtensiblePriority {
     }
 }
 
+enum SfVal {
+    Int(i64),
+    Bool(bool),
+    Other,
+}
+
+#[inline(always)]
+fn sf_skip_sp(s: &[u8], i: &mut usize) {
+    while *i < s.len() && s[*i] == b' ' {
+        *i += 1;
+    }
+}
+
+#[inline(always)]
+fn sf_skip_ows(s: &[u8], i: &mut usize) {
+    while *i < s.len() && matches!(s[*i], b' ' | b'\t') {
+        *i += 1;
+    }
+}
+
+fn sf_parse_key<'a>(s: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+    let start = *i;
+    let &b0 = s.get(start)?;
+    if !(b0.is_ascii_lowercase() || b0 == b'*') {
+        return None;
+    }
+    *i += 1;
+    while let Some(&b) = s.get(*i) {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(&s[start..*i])
+}
+
+fn sf_parse_int_or_dec(s: &[u8], i: &mut usize, allow_dec: bool) -> Option<SfVal> {
+    let neg = s.get(*i) == Some(&b'-');
+    if neg {
+        *i += 1;
+    }
+    let (mut val, mut int_digits) = (0i64, 0u8);
+    while let Some(&b) = s.get(*i) {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        int_digits += 1;
+        if int_digits > 15 {
+            return None;
+        }
+        val = val * 10 + d as i64;
+        *i += 1;
+    }
+    if int_digits == 0 {
+        return None;
+    }
+    if s.get(*i) == Some(&b'.') {
+        if !allow_dec || int_digits > 12 {
+            return None;
+        }
+        *i += 1;
+        let mut frac = 0u8;
+        while let Some(&b) = s.get(*i) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            frac += 1;
+            if frac > 3 {
+                return None;
+            }
+            *i += 1;
+        }
+        if frac == 0 {
+            return None;
+        }
+        return Some(SfVal::Other);
+    }
+    Some(SfVal::Int(if neg { -val } else { val }))
+}
+
+fn sf_parse_bare_item(s: &[u8], i: &mut usize) -> Option<SfVal> {
+    let &b = s.get(*i)?;
+    match b {
+        b'-' | b'0'..=b'9' => sf_parse_int_or_dec(s, i, true),
+        b'?' => {
+            *i += 1;
+            let res = match *s.get(*i)? {
+                b'0' => SfVal::Bool(false),
+                b'1' => SfVal::Bool(true),
+                _ => return None,
+            };
+            *i += 1;
+            Some(res)
+        }
+        b'"' => {
+            *i += 1;
+            while let Some(&c) = s.get(*i) {
+                if c == b'\\' {
+                    *i += 1;
+                    if !matches!(s.get(*i), Some(b'"' | b'\\')) {
+                        return None;
+                    }
+                    *i += 1;
+                } else if c == b'"' {
+                    *i += 1;
+                    return Some(SfVal::Other);
+                } else if !(0x20..=0x7e).contains(&c) {
+                    return None;
+                } else {
+                    *i += 1;
+                }
+            }
+            None
+        }
+        b':' => {
+            *i += 1;
+            while let Some(&c) = s.get(*i) {
+                if c == b':' {
+                    *i += 1;
+                    return Some(SfVal::Other);
+                }
+                if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')) {
+                    return None;
+                }
+                *i += 1;
+            }
+            None
+        }
+        b'@' => {
+            *i += 1;
+            sf_parse_int_or_dec(s, i, false)?;
+            Some(SfVal::Other)
+        }
+        b'%' => {
+            *i += 1;
+            if s.get(*i) != Some(&b'"') {
+                return None;
+            }
+            *i += 1;
+            while let Some(&c) = s.get(*i) {
+                if c == b'"' {
+                    *i += 1;
+                    return Some(SfVal::Other);
+                }
+                if c == b'%' {
+                    let h = s.get(*i + 1..*i + 3)?;
+                    if !h.iter().all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)) {
+                        return None;
+                    }
+                    *i += 3;
+                } else if !(0x20..=0x7e).contains(&c) {
+                    return None;
+                } else {
+                    *i += 1;
+                }
+            }
+            None
+        }
+        b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
+            *i += 1;
+            while let Some(&c) = s.get(*i) {
+                if TE_TOKEN_CHARS[c as usize] || matches!(c, b':' | b'/') {
+                    *i += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(SfVal::Other)
+        }
+        _ => None,
+    }
+}
+
+fn sf_parse_params(s: &[u8], i: &mut usize) -> Option<()> {
+    while s.get(*i) == Some(&b';') {
+        *i += 1;
+        sf_skip_sp(s, i);
+        sf_parse_key(s, i)?;
+        if s.get(*i) == Some(&b'=') {
+            *i += 1;
+            sf_parse_bare_item(s, i)?;
+        }
+    }
+    Some(())
+}
+
+fn sf_parse_inner_list(s: &[u8], i: &mut usize) -> Option<()> {
+    *i += 1;
+    sf_skip_sp(s, i);
+    while s.get(*i) != Some(&b')') {
+        sf_parse_bare_item(s, i)?;
+        sf_parse_params(s, i)?;
+        let mut sp = false;
+        while s.get(*i) == Some(&b' ') {
+            *i += 1;
+            sp = true;
+        }
+        if s.get(*i) == Some(&b')') {
+            break;
+        }
+        if !sp {
+            return None;
+        }
+    }
+    *i += 1;
+    sf_parse_params(s, i)
+}
+
 impl ExtensiblePriority {
     /// Default RFC 9218 priority (`urgency = 3`, `incremental = false`).
     pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
@@ -28,67 +238,83 @@ impl ExtensiblePriority {
         Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental }
     }
 
+    /// Parses an RFC 9218 §4 / RFC 9651 §4.2.2 Structured Fields Dictionary into `self` in a single O(n) pass.
+    fn parse_into(&mut self, input: &[u8]) -> Option<()> {
+        let mut i = 0usize;
+        sf_skip_ows(input, &mut i);
+        if i == input.len() {
+            return Some(());
+        }
+        loop {
+            let key = sf_parse_key(input, &mut i)?;
+            let val = if input.get(i) == Some(&b'=') {
+                i += 1;
+                if input.get(i) == Some(&b'(') {
+                    sf_parse_inner_list(input, &mut i)?;
+                    SfVal::Other
+                } else {
+                    let v = sf_parse_bare_item(input, &mut i)?;
+                    sf_parse_params(input, &mut i)?;
+                    v
+                }
+            } else {
+                sf_parse_params(input, &mut i)?;
+                SfVal::Bool(true)
+            };
+            if key == b"u" {
+                self.urgency = match val {
+                    SfVal::Int(n) if (0..=7).contains(&n) => n as u8,
+                    _ => Self::DEFAULT.urgency,
+                };
+            } else if key == b"i" {
+                self.incremental = match val {
+                    SfVal::Bool(b) => b,
+                    _ => Self::DEFAULT.incremental,
+                };
+            }
+            sf_skip_ows(input, &mut i);
+            if i == input.len() {
+                return Some(());
+            }
+            if input[i] != b',' {
+                return None;
+            }
+            i += 1;
+            sf_skip_ows(input, &mut i);
+            if i == input.len() {
+                return None;
+            }
+        }
+    }
+
     /// Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass.
     ///
-    /// Returns `None` if `input` contains forbidden ASCII control characters (`< 0x20` except `HTAB`, or `0x7f`)
-    /// or an unclosed quoted string. Unknown dictionary members, parameters, or out-of-range values are ignored per RFC 9218 §4.
+    /// Returns `None` if `input` violates RFC 9651 §4.2.2 Structured Field Dictionary syntax.
+    /// Unknown dictionary members, parameters, or out-of-range values are ignored per RFC 9218 §4,
+    /// while later duplicate keys overwrite earlier ones (resetting to defaults if invalid).
     #[inline]
     pub fn parse(input: &[u8]) -> Option<Self> {
         let mut out = Self::DEFAULT;
-        let mut start = 0usize;
-        let mut i = 0usize;
-        let mut in_quote = false;
-        while i <= input.len() {
-            if i < input.len() {
-                let b = input[i];
-                if is_ctl_byte(b) {
-                    return None;
-                }
-                if in_quote {
-                    if b == b'\\' {
-                        if is_ctl_byte(*input.get(i + 1)?) {
-                            return None;
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if b == b'"' {
-                        in_quote = false;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if b == b'"' {
-                    in_quote = true;
-                    i += 1;
-                    continue;
-                }
-                if b != b',' {
-                    i += 1;
-                    continue;
-                }
-            } else if in_quote {
-                return None;
-            }
-            let item = trim_ows(&input[start..i]);
-            start = i + 1;
-            i += 1;
-            if item.is_empty() {
-                continue;
-            }
-            let bare = trim_ows(item.split(|&b| b == b';').next().unwrap_or(item));
-            if let Some(eq) = bare.iter().position(|&b| b == b'=') {
-                match (trim_ows(&bare[..eq]), trim_ows(&bare[eq + 1..])) {
-                    (b"u", v) if v.len() == 1 && (b'0'..=b'7').contains(&v[0]) => out.urgency = v[0] - b'0',
-                    (b"i", b"?1") => out.incremental = true,
-                    (b"i", b"?0") => out.incremental = false,
-                    _ => {}
-                }
-            } else if bare == b"i" {
-                out.incremental = true;
-            }
+        out.parse_into(input)?;
+        Some(out)
+    }
+
+    /// Parses multiple `Priority` header field values in order per RFC 9110 §5.3 / RFC 9651 §4.2.
+    ///
+    /// Returns `None` if any header value violates RFC 9651 Dictionary syntax.
+    #[inline]
+    pub fn parse_headers<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Option<Self> {
+        let mut out = Self::DEFAULT;
+        for v in values {
+            out.parse_into(v)?;
         }
         Some(out)
+    }
+
+    /// Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed.
+    #[inline]
+    pub fn parse_headers_or_default<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Self {
+        Self::parse_headers(values).unwrap_or_default()
     }
 
     /// Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`.

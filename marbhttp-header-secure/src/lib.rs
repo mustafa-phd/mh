@@ -540,7 +540,7 @@ pub(crate) fn parse_cl_le19(v: &[u8]) -> Option<u64> {
     })
 }
 
-/// Parses a Content-Length value (digits only, checked arithmetic; leading zeros accepted).
+/// Parses an RFC 9110 §8.6 `Content-Length` value (`1*DIGIT`, checked arithmetic; leading zeros such as `0042` normalize to `42` while duplicate `Content-Length` headers are always rejected).
 #[inline]
 pub fn parse_content_length(value: &[u8]) -> Option<u64> {
     match value.len() {
@@ -585,7 +585,7 @@ pub(crate) fn trim_slice(mut sl: &[u8], mut off: usize) -> (&[u8], usize) {
     (sl, off)
 }
 
-/// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986.
+/// Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3 (empty port `host:` is accepted as `None`; `CONNECT` authority-form requires a non-empty port).
 #[inline]
 pub fn host_valid(value: &[u8]) -> bool {
     uri::host_valid_impl(value)

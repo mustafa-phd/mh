@@ -44,6 +44,36 @@ define_known_headers! {
     Vary => "vary", Via => "via", WwwAuthenticate => "www-authenticate", XForwardedFor => "x-forwarded-for", XForwardedProto => "x-forwarded-proto",
 }
 
+#[inline(always)]
+fn eq_known_lower8(a: &[u8], b: &[u8], off: usize) -> bool {
+    let (wa, wb) = (u64::from_ne_bytes(a[off..off + 8].try_into().unwrap()), u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()));
+    (wa | ((wb & 0x4040_4040_4040_4040) >> 1)) == wb
+}
+
+#[inline(always)]
+fn eq_known_lower4(a: &[u8], b: &[u8], off: usize) -> bool {
+    let (wa, wb) = (u32::from_ne_bytes(a[off..off + 4].try_into().unwrap()), u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()));
+    (wa | ((wb & 0x4040_4040) >> 1)) == wb
+}
+
+#[inline(always)]
+fn eq_known_lower(a: &[u8], b: &[u8]) -> bool {
+    let len = b.len();
+    if len >= 8 {
+        if len <= 16 {
+            eq_known_lower8(a, b, 0) & eq_known_lower8(a, b, len - 8)
+        } else if len <= 24 {
+            eq_known_lower8(a, b, 0) & eq_known_lower8(a, b, 8) & eq_known_lower8(a, b, len - 8)
+        } else {
+            eq_known_lower8(a, b, 0) & eq_known_lower8(a, b, 8) & eq_known_lower8(a, b, 16) & eq_known_lower8(a, b, len - 8)
+        }
+    } else if len >= 4 {
+        eq_known_lower4(a, b, 0) & eq_known_lower4(a, b, len - 4)
+    } else {
+        ((a[0] | 0x20) == b[0]) & ((a[1] | 0x20) == b[1]) & ((a[len - 1] | 0x20) == b[len - 1])
+    }
+}
+
 /// Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive).
 ///
 /// Uses length-bucketed constant-time candidate selection followed by exact ASCII case-insensitive
@@ -168,7 +198,7 @@ pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
         32 => AccessControlAllowCredentials,
         _ => return None,
     };
-    name.eq_ignore_ascii_case(cand.as_bytes()).then_some(cand)
+    eq_known_lower(name, cand.as_bytes()).then_some(cand)
 }
 const INDEX_EMPTY: u8 = 0xFF;
 const INDEX_OVERFLOW: u8 = 0xFE;

@@ -426,7 +426,7 @@ impl FramingState {
     #[inline(never)]
     pub(crate) fn apply_cold(&mut self, nb: &[u8], vb: &[u8], vs: Span, ver: u8, (us, kind): (bool, NameKind)) -> Result<(), SecureError> {
         use {NameKind::*, SecureError::*};
-        ensure!(!(us && ((self.flags & FS_NO_US) != 0 || is_obscured_security_name(nb, &OBSCURED_SECURITY_HEADERS[..6]))), UnderscoreInHeaderName);
+        ensure!(!(us && ((self.flags & FS_NO_US) != 0 || is_obscured_security_name(nb, &OBSCURED_SECURITY_HEADERS))), UnderscoreInHeaderName);
         match kind {
             Host if (self.flags & FS_RESP) == 0 => {
                 ensure!((self.flags & FS_HOST) == 0, DuplicateHost);
@@ -537,12 +537,10 @@ fn check_eol_slow(buf: &[u8], mut j: usize, blank: bool) -> Result<(), SecureErr
     while matches!(buf.get(j), Some(b' ' | b'\t')) {
         j += 1;
     }
-    if buf.get(j..j + 2) == Some(b"\r\n") {
-        let a = j + 2;
-        ensure!(!(blank && (buf.get(a) == Some(&b'\n') || (buf.get(a) == Some(&b'\r') && buf.get(a + 1) != Some(&b'\n')))), SecureError::BareLineEnding);
-        return Ok(());
+    ensure!(buf.get(j..j + 2) == Some(b"\r\n"), SecureError::BareLineEnding);
+    if blank {
+        ensure!(buf.get(j + 2..j + 4) == Some(b"\r\n"), SecureError::BareLineEnding);
     }
-    ensure!(blank || !matches!(buf.get(j), Some(b'\n' | b'\r')), SecureError::BareLineEnding);
     Ok(())
 }
 
@@ -588,14 +586,12 @@ fn check_head_crlf(buf: &[u8], hs: &[Header], method: Option<Span>, path: Option
         let bare = no > 0 && buf.get(no.wrapping_sub(2)..no) != Some(b"\r\n") && matches!(buf[no - 1], b'\n' | b'\r');
         ensure!(!bare && (method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r')) || lead(&buf[..no])), BareLineEnding);
     } else {
-        let st = match path {
+        let st = match path.or(method) {
             Some(p) => (p.off as usize).checked_add(p.len as usize).filter(|&e| e <= buf.len()).ok_or(Parse(ParseError::Invalid))?,
             None => 0,
         };
-        if let Some(d) = buf[st..].iter().position(|&b| b == b'\r' || b == b'\n') {
-            ensure!(buf.get(st + d..st + d + 2) == Some(b"\r\n"), BareLineEnding);
-            return check_eol_slow(buf, st + d, true);
-        }
+        let d = buf[st..].iter().position(|&b| b == b'\r' || b == b'\n').ok_or(BareLineEnding)?;
+        return check_eol_slow(buf, st + d, true);
     }
     Ok(())
 }

@@ -1880,6 +1880,214 @@ th!(items
             assert_eq!(p_slice.as_slice(), p_vec.as_slice());
         }
     }
+    #[test] fn cycle19_wave3_security_correctness_and_swar_regressions() {
+        use binary_http::{write_http1_request, write_http1_response, BinaryHttpError as BHE, ExtensiblePriority, is_valid_strict_pchar};
+        let cfg = SecureConfig::new();
+
+        // 1a. write_http1_request rejects malformed targets and duplicate Host headers
+        let mut out = [0u8; 512];
+        let mk_req = |method: &[u8], target: Option<&[u8]>, authority: Option<&[u8]>, host: Option<&[u8]>, regular: &[(&[u8], &[u8])]| {
+            let mut buf = Vec::new();
+            let mut add = |s: &[u8]| { let o = buf.len() as u32; buf.extend_from_slice(s); sp(o, s.len() as u32) };
+            let m = add(method);
+            let t = target.map(&mut add);
+            let a = authority.map(&mut add);
+            let h = host.map(&mut add);
+            let mut hs = Vec::with_capacity(regular.len());
+            for &(n, v) in regular { let (ns, vs) = (add(n), add(v)); hs.push(Header { name: ns, value: vs }); }
+            (buf, m, a, t, h, hs)
+        };
+        for (method, target, authority) in [
+            (b"GET".as_slice(), b"//evil.com/path".as_slice(), Some(b"a.com".as_slice())),
+            (b"GET", b"relative/path", Some(b"a.com")),
+            (b"GET", b"*", Some(b"a.com")),
+            (b"GET", b"/bad%ZZpct", Some(b"a.com")),
+            (b"GET", b"/frag#no", Some(b"a.com")),
+            (b"GET", b"/sp ace", Some(b"a.com")),
+            (b"GET", b"http://bad host/p", Some(b"a.com")),
+        ] {
+            let (b, m, a, t, h, hs) = mk_req(method, Some(target), authority, None, &[]);
+            let mut sink = SliceSink::new(&mut out);
+            assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut sink), Err(BHE::HeaderSecurity(MalformedRequestTarget)), "should reject target {target:?} for {method:?}");
+        }
+        // CONNECT with :path is rejected as InvalidPseudoHeader
+        {
+            let (b, m, a, t, h, hs) = mk_req(b"CONNECT", Some(b"/not-authority"), Some(b"a.com:443"), None, &[]);
+            assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)), Err(BHE::InvalidPseudoHeader));
+        }
+        // Valid targets succeed
+        for (method, target, authority) in [
+            (b"GET".as_slice(), Some(b"/ok/path?q=1".as_slice()), Some(b"a.com".as_slice())),
+            (b"OPTIONS", Some(b"*"), Some(b"a.com")),
+            (b"CONNECT", None, Some(b"example.com:443")),
+        ] {
+            let (b, m, a, t, h, hs) = mk_req(method, target, authority, None, &[]);
+            assert!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)).is_ok());
+        }
+        // Duplicate Host prevention across authority, explicit host, and regular headers
+        {
+            let (b, m, a, t, h, hs) = mk_req(b"GET", Some(b"/"), Some(b"a.com"), None, &[(b"host", b"b.com")]);
+            assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)), Err(BHE::HeaderSecurity(DuplicateHost)));
+            let (b, m, a, t, h, hs) = mk_req(b"GET", Some(b"/"), None, Some(b"a.com"), &[(b"host", b"a.com"), (b"host", b"b.com")]);
+            assert_eq!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)), Err(BHE::HeaderSecurity(DuplicateHost)));
+            // Single host in regular with host=Some is allowed
+            let (b, m, a, t, h, hs) = mk_req(b"GET", Some(b"/"), None, Some(b"a.com"), &[(b"host", b"a.com")]);
+            assert!(write_http1_request(m, a, t, h, &hs, &b, &mut SliceSink::new(&mut out)).is_ok());
+        }
+
+        // 1b. write_http1_response rejects Content-Length on 1xx and 204
+        for status in [100u16, 102, 103, 204] {
+            let (b, hs) = mk_pairs(&[(b"content-length", b"0")]);
+            assert_eq!(
+                write_http1_response(status, &hs, &b, &mut SliceSink::new(&mut out)),
+                Err(BHE::HeaderSecurity(UnexpectedBody)),
+                "should reject Content-Length on {status}"
+            );
+            let (b, hs) = mk_pairs(&[(b"x-ok", b"1")]);
+            assert!(write_http1_response(status, &hs, &b, &mut SliceSink::new(&mut out)).is_ok());
+        }
+        for status in [200u16, 201, 304, 404] {
+            let (b, hs) = mk_pairs(&[(b"content-length", b"5")]);
+            assert!(write_http1_response(status, &hs, &b, &mut SliceSink::new(&mut out)).is_ok());
+        }
+
+        // 1c. RFC 9651 ExtensiblePriority duplicate key reset, strict grammar, and multi-header parsing
+        assert_eq!(ExtensiblePriority::parse(b"u=1, u=9"), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"u=1, u=?1"), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"u=1, u"), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"u=1, u=\"1\""), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"i, i=42"), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"i=?1, i=\"x\""), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"i=?1, i=?0"), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"u=1, i, u=5"), Some(ExtensiblePriority { urgency: 5, incremental: true }));
+        assert_eq!(
+            ExtensiblePriority::parse(b"u=2;foo=bar, i=?1;baz=\"hello\\\"\", x=(1 2 \"a\"), b=:AQID:, d=1.5, t=foo/bar"),
+            Some(ExtensiblePriority { urgency: 2, incremental: true })
+        );
+        for bad in [
+            b"u=1,".as_slice(), b", u=1", b"u=1, , i", b"u = 1", b"u= 1", b"u =1", b"u=1 ;a=1",
+            b"U=1", b"I=?1", b"x=\"\\a\"", b"x=\"unterm", b"i=?2", b"i=?", b"u=1a", b"u=",
+            b"u=--1", b"u=1.2.3", b"u=1;=1", b"b=:abc", b"b=:ab!:", b"l=(1 2",
+        ] {
+            assert_eq!(ExtensiblePriority::parse(bad), None, "should reject invalid RFC 9651 dictionary {bad:?}");
+        }
+        assert_eq!(ExtensiblePriority::parse_headers([b"u=1".as_slice(), b"i".as_slice()]), Some(ExtensiblePriority { urgency: 1, incremental: true }));
+        assert_eq!(ExtensiblePriority::parse_headers([b"u=1".as_slice(), b"u=9".as_slice()]), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse_headers([b"u=1".as_slice(), b"u=1,".as_slice()]), None);
+        assert_eq!(ExtensiblePriority::parse_headers_or_default([b"u=1".as_slice(), b"u=1,".as_slice()]), ExtensiblePriority::DEFAULT);
+        assert_eq!(ExtensiblePriority::parse_headers(core::iter::empty::<&[u8]>()), Some(ExtensiblePriority::DEFAULT));
+
+        // 1d. Huffman encoder never clobbers trailing bytes past encoded output length
+        let corpus = b"GET /v1/users/profile?include=roles&lang=en-US&enc=br HTTP/1.1\r\nHost: api.example.com";
+        for len in 0..=64 {
+            let input = &corpus[..len];
+            let elen = huffman::huffman_encoded_len(input);
+            for extra in [0usize, 1, 2, 3, 4, 8, 16] {
+                let mut buf = vec![0xA5u8; elen + extra];
+                let written = huffman::huffman_encode_into_slice(input, &mut buf).unwrap();
+                assert_eq!(written, elen);
+                assert!(buf[written..].iter().all(|&b| b == 0xA5), "clobbered trailing bytes for len={len} extra={extra}");
+                #[cfg(feature = "alloc")]
+                {
+                    let mut dec = Vec::new();
+                    huffman::huffman_decode(&buf[..written], &mut dec, len + 8).unwrap();
+                    assert_eq!(dec.as_slice(), input);
+                }
+            }
+            if elen > 0 {
+                let mut short = vec![0xA5u8; elen - 1];
+                assert_eq!(huffman::huffman_encode_into_slice(input, &mut short), None);
+            }
+        }
+
+        // 1e. verify_http1_request_head parity (trailing body > max_head & bare LF)
+        let small_cfg = cfg.with_max_head(64);
+        let head = b"GET / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 100\r\n\r\n";
+        assert!(head.len() <= 64);
+        let mut with_body = head.to_vec();
+        with_body.extend(core::iter::repeat_n(b'x', 100));
+        assert!(with_body.len() > 64);
+        let vo = binary_http::verify_http1_request_head(&with_body, &small_cfg).unwrap();
+        assert_eq!(vo.consumed, head.len());
+        assert_eq!(vo.content_length, Some(100));
+
+        let too_big = b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n";
+        assert!(too_big.len() > 64);
+        assert_eq!(binary_http::verify_http1_request_head(too_big, &small_cfg), Err(TooLarge));
+
+        let lax_cfg = cfg.with_strict_crlf(false);
+        for bare_lf in [
+            b"GET / HTTP/1.1\nHost: a.com\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: a.com\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a.com\r\n\n",
+            b"GET / HTTP/1.1\nHost: a.com\n\n",
+        ] {
+            assert_eq!(binary_http::verify_http1_request_head(bare_lf, &cfg), Err(BareLineEnding));
+            let v_lax = binary_http::verify_http1_request_head(bare_lf, &lax_cfg).unwrap();
+            assert_eq!(v_lax.consumed, bare_lf.len());
+            assert_eq!(v_lax.version, 1);
+        }
+
+        // 2. Vectorized is_valid_strict_pchar exhaustive equivalence across lengths 0..=64 and all 256 byte values
+        let pchar_oracle = |s: &[u8]| s.iter().all(|&b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?'));
+        for len in 0..=64 {
+            let mut s = vec![b'a'; len];
+            assert!(is_valid_strict_pchar(&s));
+            if len > 0 {
+                let mut positions = vec![0, len - 1, len / 2];
+                for p in [3, 4, 7, 8, 15, 16, 31, 32] { if p < len { positions.push(p); } }
+                positions.sort_unstable();
+                positions.dedup();
+                for &pos in &positions {
+                    for b in 0u8..=255 {
+                        s[pos] = b;
+                        assert_eq!(is_valid_strict_pchar(&s), pchar_oracle(&s), "pchar mismatch at len={len} pos={pos} b=0x{b:02x}");
+                    }
+                    s[pos] = b'a';
+                }
+            }
+        }
+
+        // 3. SWAR classify_known_header exactness (case-insensitivity + no '-'/'2' control-char false positives)
+        for kh in KnownHeader::ALL {
+            let lower = kh.as_str().as_bytes();
+            assert_eq!(classify_known_header(lower), Some(kh));
+            let upper: Vec<u8> = lower.iter().map(|b| b.to_ascii_uppercase()).collect();
+            assert_eq!(classify_known_header(&upper), Some(kh));
+            let mixed: Vec<u8> = lower.iter().enumerate().map(|(i, b)| if i & 1 == 0 { b.to_ascii_uppercase() } else { *b }).collect();
+            assert_eq!(classify_known_header(&mixed), Some(kh));
+        }
+        for bad in [
+            b"content\rlength".as_slice(),
+            b"http\x12-settings",
+            b"x\rforwarded\rfor",
+            b"accept\rencoding",
+            b"transfer\rencoding",
+        ] {
+            assert_eq!(classify_known_header(bad), None, "SWAR false positive on {bad:?}");
+        }
+
+        // 4. Fast absolute-form & bracketed IPv6 URI/host validation parity
+        for (raw, expect_ok) in [
+            (b"https://api.example.com:8443/v1/items?a=1".as_slice(), true),
+            (b"http://example.com/path", true),
+            (b"https://[2001:db8::1]:8443/v1/items", true),
+            (b"http://[::1]/", true),
+            (b"http://[::ffff:192.0.2.1]:8080/x", true),
+            (b"https://[::1", false),
+            (b"https://[gggg::1]/", false),
+            (b"https://[::1]:99999/", false),
+            (b"ws://example.com/chat", true),
+        ] {
+            assert_eq!(uri::parse_target_bytes(raw).is_ok(), expect_ok, "parse_target_bytes mismatch for {raw:?}");
+        }
+        assert!(host_valid(b"[2001:db8::1]:443"));
+        assert!(host_valid(b"[::1]"));
+        assert!(!host_valid(b"[::1"));
+        assert!(!host_valid(b"[::1]:70000"));
+        assert!(!host_valid(b"[gggg::1]"));
+    }
+
     #[test]
     fn single_pass_uri_and_field_block_ergonomics() {
         // 1. Single-pass path/query parsing across every length tier (2..=80) and '?' position
@@ -2014,6 +2222,88 @@ th!(items
                 fb2.push_packed_pair_padded(&src_pad, 0, 9, 6, PROV_VALID_NAME | PROV_VALID_VALUE | PROV_NEVER_INDEXED);
                 assert_eq!((fb2.get(0), fb2.is_never_indexed(0)), (Some((b"cookie".as_slice(), b"a=1".as_slice())), true));
             }
+        }
+    }
+
+    #[test]
+    fn security_missing_final_crlf_obscured_headers_and_parsing_audit() {
+        let cfg = SecureConfig::new();
+        let lax_us = cfg.with_strict_no_underscores(false);
+
+        // 1. Truncated request & response header blocks (missing final \r\n\r\n blank line) must ALWAYS be rejected
+        //    across both strict and preparsed validators (with non-empty and empty header lists).
+        for raw in [
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: example.com",
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Extra: 1\r\n",
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX",
+            b"GET / HTTP/1.1\r\nHost: example.com  \r\n",
+        ] {
+            assert_eq!(req(raw, &cfg, 1, false), Err(BareLineEnding), "strict req should reject truncated {raw:?}");
+            assert_eq!(req(raw, &cfg, 1, true), Err(BareLineEnding), "preparsed req should reject truncated {raw:?}");
+        }
+        // Empty-header truncated HTTP/1.0 requests
+        for raw in [b"GET / HTTP/1.0\r\n".as_slice(), b"GET / HTTP/1.0"] {
+            assert_eq!(req(raw, &cfg, 0, false), Err(BareLineEnding), "strict empty-hdr req should reject {raw:?}");
+            assert_eq!(req(raw, &cfg, 0, true), Err(BareLineEnding), "preparsed empty-hdr req should reject {raw:?}");
+        }
+        // Truncated responses (non-empty and empty headers)
+        for (raw, status) in [
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n".as_slice(), Some(200)),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4", Some(200)),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX", Some(200)),
+            (b"HTTP/1.1 204 No Content\r\n", Some(204)),
+            (b"HTTP/1.1 204 No Content", Some(204)),
+        ] {
+            assert_eq!(resp(raw, &cfg, 1, status, false), Err(BareLineEnding), "strict resp should reject truncated {raw:?}");
+            assert_eq!(resp(raw, &cfg, 1, status, true), Err(BareLineEnding), "preparsed resp should reject truncated {raw:?}");
+        }
+        // Complete heads with trailing body bytes immediately after \r\n\r\n remain valid
+        assert_eq!(req(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody", &cfg, 1, false).unwrap().content_length, Some(4));
+        assert_eq!(resp(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone", &cfg, 1, Some(200), false).unwrap().content_length, Some(4));
+        assert!(resp(b"HTTP/1.1 204 No Content\r\n\r\n", &cfg, 1, Some(204), false).is_ok());
+
+        // 2. Full OBSCURED_SECURITY_HEADERS check even when strict_no_underscores = false
+        for obscured in [
+            b"T_E: trailers\r\n".as_slice(),
+            b"_TE: trailers\r\n",
+            b"TE_: trailers\r\n",
+            b"Keep_Alive: timeout=5\r\n",
+            b"keep_alive: timeout=5\r\n",
+            b"Proxy_Connection: keep-alive\r\n",
+            b"proxy_connection: keep-alive\r\n",
+            b"Content_Length: 5\r\n",
+            b"Transfer_Encoding: chunked\r\n",
+            b"H_ost: evil.com\r\n",
+            b"Con_nection: close\r\n",
+            b"HTTP2_Settings: AAMAAABkAAQAAP__\r\n",
+            b"Up_grade: websocket\r\n",
+        ] {
+            let raw_req = qhdr(obscured);
+            assert_eq!(req(&raw_req, &lax_us, 1, false), Err(UnderscoreInHeaderName), "strict req should reject {obscured:?}");
+            assert_eq!(req(&raw_req, &lax_us, 1, true), Err(UnderscoreInHeaderName), "preparsed req should reject {obscured:?}");
+            assert_eq!(feed(&raw_req, &lax_us, 1, None), Err(UnderscoreInHeaderName), "FramingState should reject {obscured:?}");
+            let raw_resp = [b"HTTP/1.1 200 OK\r\n".as_slice(), obscured, b"\r\n"].concat();
+            assert_eq!(resp(&raw_resp, &lax_us, 1, Some(200), false), Err(UnderscoreInHeaderName), "strict resp should reject {obscured:?}");
+            assert_eq!(resp(&raw_resp, &lax_us, 1, Some(200), true), Err(UnderscoreInHeaderName), "preparsed resp should reject {obscured:?}");
+        }
+        // Benign custom underscore header still allowed when strict_no_underscores = false
+        assert!(req(&qhdr(b"X_Custom_Header: ok\r\n"), &lax_us, 1, false).is_ok());
+
+        // 3a. Secondary audit: parse_content_length leading-zero normalization & duplicate rejection
+        assert_eq!(parse_content_length(b"0042"), Some(42));
+        assert_eq!(req(&qhdr(b"Content-Length: 0042\r\n"), &cfg, 1, false).unwrap().content_length, Some(42));
+        assert_eq!(req(&qhdr(b"Content-Length: 0042\r\nContent-Length: 42\r\n"), &cfg, 1, false), Err(DuplicateContentLength));
+
+        // 3b. Secondary audit: RFC 3986 empty port accepted in Host/authority as None, rejected in CONNECT authority-form
+        for (raw, kind, host) in [
+            (b"example.com:".as_slice(), uri::HostKind::RegName, b"example.com".as_slice()),
+            (b"[::1]:", uri::HostKind::Ipv6, b"[::1]"),
+        ] {
+            assert!(host_valid(raw));
+            let a = uri::parse_authority_bytes(raw).unwrap();
+            assert_eq!((a.kind(), a.host_slice(raw), a.port()), (kind, host, None));
+            assert_eq!(uri::parse_target_bytes(raw), Err(MalformedRequestTarget));
         }
     }
 );
