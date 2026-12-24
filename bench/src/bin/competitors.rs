@@ -130,7 +130,7 @@ items! {
     }
     fn main() {
         let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.base.help { return eprintln!("Usage: competitors [--export-payloads <dir>] [--tsv] [OPTIONS]\n\nOptions:\n  --export-payloads <dir>       Export exact head and chunked payloads + manifest.tsv and exit.\n  --tsv                         Emit structured TSV rows instead of Markdown tables.\n{}", baseline_usage_options()); }
+        if cli.base.help { return println!("Usage: competitors [--export-payloads <dir>] [--tsv] [OPTIONS]\n\nOptions:\n  --export-payloads <dir>       Export exact head and chunked payloads + manifest.tsv and exit.\n  --tsv                         Emit structured TSV rows instead of Markdown tables.\n{}", baseline_usage_options()); }
         let pre = (cli.export_payloads.is_none() && !cli.tsv).then(|| preload_baseline(&cli.base, "competitors").unwrap_or_else(die_arg)).flatten();
         let ((reqs, resps), ((csw, csb), (clw, clb), (cstw, cstb), (cltw, cltb))) = ((build_http_request_payloads("med", true), build_resps()), (build_chunked_payload(8, 64), build_chunked_payload(64, 1024), build_chunked_payload_with_trailers(8, 64, TRL), build_chunked_payload_with_trailers(64, 1024, TRL)));
         if let Some(dir) = &cli.export_payloads { return export_payloads(dir, &reqs, (&csw, csb), (&clw, clb)).unwrap_or_else(|e| { eprintln!("error: failed to export payloads to '{}': {e}", dir.display()); std::process::exit(1); }); }

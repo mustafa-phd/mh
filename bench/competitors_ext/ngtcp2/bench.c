@@ -10,20 +10,36 @@
 typedef struct {
     const uint8_t *buf;
     size_t len;
+    size_t expected_count;
 } Ngtcp2Ctx;
 
 static void bind_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
-    (void)expected_count;
     Ngtcp2Ctx *ctx = (Ngtcp2Ctx *)vctx;
     ctx->buf = buf;
     ctx->len = len;
+    ctx->expected_count = expected_count;
 }
 
 static size_t decode_varint_once(void *vctx) {
     Ngtcp2Ctx *ctx = (Ngtcp2Ctx *)vctx;
-    int64_t val = 0;
-    const uint8_t *next = ngtcp2_get_varint(&val, ctx->buf);
-    return (size_t)val + (size_t)(next - ctx->buf);
+    const uint8_t *p = ctx->buf;
+    const uint8_t *end = ctx->buf + ctx->len;
+    size_t acc = 0, count = 0;
+    while (p < end) {
+        size_t need = (size_t)1u << (p[0] >> 6);
+        if ((size_t)(end - p) < need) {
+            return 0;
+        }
+        int64_t val = 0;
+        const uint8_t *next = ngtcp2_get_varint(&val, p);
+        acc += (size_t)val + (size_t)(next - p);
+        p = next;
+        count++;
+    }
+    if (ctx->expected_count != 0 && count != ctx->expected_count) {
+        return 0;
+    }
+    return acc;
 }
 
 static size_t decode_long_hdr_once(void *vctx) {

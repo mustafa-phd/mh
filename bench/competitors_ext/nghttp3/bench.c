@@ -272,11 +272,7 @@ int main(int argc, char **argv) {
         memset(&ectx, 0, sizeof(ectx));
         rc = bench_run_loaded_payloads(payloads, count, "h3-encode", NULL, "h3", "nghttp3", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
     }
-    if (rc == 0) {
-        Nghttp3FrameCtx fctx;
-        memset(&fctx, 0, sizeof(fctx));
-        rc = bench_run_named_payload_loaded(payloads, count, "h3-frame", "marb-h3-frame-data-large", "h3", "nghttp3", init_frame_ctx, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &fctx);
-    }
+    /* Note: nghttp3_conn_read_stream2() is stateful (connection + QPACK inflation), so it is excluded from stateless marb-h3-frame-data-large. */
     if (rc == 0) {
         Nghttp3FrameCtx cctx;
         memset(&cctx, 0, sizeof(cctx));

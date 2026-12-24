@@ -129,7 +129,7 @@ items! {
     }
     fn main() -> ExitCode {
         let (iters, help) = parse_iters(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if help { eprintln!("Usage: difffuzz [--iters <N>]\n\nOptions:\n  --iters <N>    Base fuzz iteration count (default: 10000).\n  -h, --help     Print this help message and exit."); return ExitCode::SUCCESS; }
+        if help { println!("Usage: difffuzz [--iters <N>]\n\nOptions:\n  --iters <N>    Base fuzz iteration count (default: 10000).\n  -h, --help     Print this help message and exit."); return ExitCode::SUCCESS; }
         let (req_n, resp_n, chk_n, extra_n) = iters.map_or((10_000, 5_000, 5_000, 2_000), |n| (n, (n / 2).max(1), (n / 2).max(1), n));
         let r = run_difffuzz(req_n, resp_n, chk_n, extra_n, 5);
         let (a, t, f) = (r.agrees, r.totals, r.fails);

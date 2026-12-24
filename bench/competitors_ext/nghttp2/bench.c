@@ -85,6 +85,7 @@ typedef struct {
     uint32_t next_stream_id;
     size_t data_bytes_since_reset;
     size_t iters_since_reset;
+    size_t max_iters_before_reset;
     int validate_http;
 } Nghttp2FrameCtx;
 
@@ -185,7 +186,8 @@ static size_t decode_frames_once(void *vctx) {
     if (!ctx->work_buf || !ctx->session) {
         return 0;
     }
-    if (ctx->iters_since_reset >= 256 || ctx->data_bytes_since_reset >= 32768) {
+    size_t reset_limit = ctx->max_iters_before_reset ? ctx->max_iters_before_reset : 256;
+    if (ctx->iters_since_reset >= reset_limit || ctx->data_bytes_since_reset >= 32768) {
         if (reset_nghttp2_session(ctx) != 0) {
             return 0;
         }
@@ -353,12 +355,14 @@ int main(int argc, char **argv) {
         Nghttp2FrameCtx cctx;
         memset(&cctx, 0, sizeof(cctx));
         cctx.validate_http = 1;
+        cctx.max_iters_before_reset = 256;
         rc = bench_run_named_payload_loaded(payloads, count, "h2-conn", "e2e_h2_conn", "h2", "nghttp2", init_frame_ctx, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &cctx);
     }
     if (rc == 0) {
         Nghttp2FrameCtx sctx;
         memset(&sctx, 0, sizeof(sctx));
         sctx.validate_http = 1;
+        sctx.max_iters_before_reset = 64;
         rc = bench_run_named_payload_loaded(payloads, count, "h2-conn", "h2_stress_multistream", "h2", "nghttp2", init_frame_ctx, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &sctx);
     }
     bench_free_payloads(payloads, count);

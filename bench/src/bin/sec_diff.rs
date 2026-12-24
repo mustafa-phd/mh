@@ -97,7 +97,7 @@ items! {
     }
     fn main() -> ExitCode {
         if parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg) {
-            eprintln!("Usage: sec_diff [OPTIONS]\n\nOptions:\n  -h, --help    Print this help message and exit.");
+            println!("Usage: sec_diff [OPTIONS]\n\nOptions:\n  -h, --help    Print this help message and exit.");
             return ExitCode::SUCCESS;
         }
         run_sec_diff().exit_code()

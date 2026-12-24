@@ -1,0 +1,15 @@
+[package]
+name = "s2n-quic-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+s2n-codec = { path = "common/s2n-codec", default-features = false, features = ["alloc"] }
+s2n-quic-core = { path = "quic/s2n-quic-core", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[workspace]

@@ -150,6 +150,21 @@ static size_t decode_frame_header_once(void *vctx) {
     return (size_t)frame.length + (size_t)frame.stream_id;
 }
 
+static size_t encode_frame_header_once(void *vctx) {
+    H2oFrameCtx *ctx = (H2oFrameCtx *)vctx;
+    if (ctx->len < 9) {
+        return 0;
+    }
+    size_t length = ((size_t)ctx->buf[0] << 16) | ((size_t)ctx->buf[1] << 8) | (size_t)ctx->buf[2];
+    uint8_t type = ctx->buf[3];
+    uint8_t flags = ctx->buf[4];
+    int32_t stream_id = (int32_t)((((uint32_t)(ctx->buf[5] & 0x7f)) << 24) | ((uint32_t)ctx->buf[6] << 16) |
+                                  ((uint32_t)ctx->buf[7] << 8) | (uint32_t)ctx->buf[8]);
+    uint8_t out[9];
+    uint8_t *end = h2o_http2_encode_frame_header(out, length, type, flags, stream_id);
+    return (size_t)(end - out) + (size_t)out[0] + (size_t)out[8];
+}
+
 int main(int argc, char **argv) {
     BenchPayload payloads[BENCH_MAX_PAYLOADS];
     size_t count = 0;
@@ -179,6 +194,11 @@ int main(int argc, char **argv) {
         H2oFrameCtx hctx;
         memset(&hctx, 0, sizeof(hctx));
         rc = bench_run_named_payload_loaded(payloads, count, "h2-frame", "frame_header_decode", "h2", "h2o", NULL, bind_frame_payload, decode_frame_header_once, NULL, &hctx);
+    }
+    if (rc == 0) {
+        H2oFrameCtx ehctx;
+        memset(&ehctx, 0, sizeof(ehctx));
+        rc = bench_run_named_payload_loaded(payloads, count, "h2-frame", "frame_header_encode", "h2", "h2o", NULL, bind_frame_payload, encode_frame_header_once, NULL, &ehctx);
     }
     bench_free_payloads(payloads, count);
     return rc;

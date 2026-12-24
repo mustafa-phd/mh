@@ -41,10 +41,16 @@ fn decode_h3_frame_header_once(buf: &[u8]) -> usize {
     (ty.into_inner() as usize) + (len.into_inner() as usize) + (cur.position() as usize)
 }
 
-fn decode_quic_varint_once(buf: &[u8]) -> usize {
+fn decode_quic_varint_once(buf: &[u8], expected_count: usize) -> usize {
     use proto::coding::Decode;
-    let mut cur = Cursor::new(buf);
-    proto::varint::VarInt::decode(&mut cur).map_or(0, |v| (v.into_inner() as usize) + (cur.position() as usize))
+    let (mut cur, mut acc, mut count) = (Cursor::new(buf), 0usize, 0usize);
+    while (cur.position() as usize) < buf.len() {
+        let start = cur.position() as usize;
+        let Ok(v) = proto::varint::VarInt::decode(&mut cur) else { return 0 };
+        acc = acc.wrapping_add(v.into_inner() as usize).wrapping_add((cur.position() as usize) - start);
+        count += 1;
+    }
+    if expected_count != 0 && count != expected_count { 0 } else { acc }
 }
 
 fn decode_h3_frames_once(buf: &Bytes, expected_frames: usize) -> usize {
@@ -89,7 +95,7 @@ fn main() {
                 timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_h3_frames_once(black_box(&bytes), p.expected_count));
             }
             ("h3-frame", "h3_frame_header_decode") => timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_h3_frame_header_once(black_box(&p.raw))),
-            ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_quic_varint_once(black_box(&p.raw))),
+            ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "hyperium-h3", p.wire_bytes, || decode_quic_varint_once(black_box(&p.raw), p.expected_count)),
             _ => {}
         }
     }

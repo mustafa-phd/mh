@@ -52,7 +52,7 @@ class MergeReportBaselineTests(unittest.TestCase):
             r2 = self._run_merge("--save-baseline", out2, tsv)
             self.assertEqual(r1.returncode, 0, r1.stderr)
             self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertIn("# marbhttp vs All 10 Competitors Unified Benchmark", r1.stdout)
+            self.assertIn("# marbhttp Unified Competitor Benchmark", r1.stdout)
 
             with open(out1, "r", encoding="utf-8") as fh1, open(out2, "r", encoding="utf-8") as fh2:
                 raw1, raw2 = fh1.read(), fh2.read()
@@ -323,14 +323,18 @@ class MergeReportBaselineTests(unittest.TestCase):
                 "h2\thpack_validate\tmarb-h2\t124\t600.000\t1.6667\t0.1925\tok",
                 "h2\thpack_validate\txitca-web\t124\t950.000\t1.0526\t0.1216\tok",
                 "h2\thpack_validate\tntex-h2\t124\t880.000\t1.1364\t0.1312\tok",
+                "h2\tframe_header_encode\tmarb-h2\t9\t2.000\t500.0000\t4.1910\tok",
+                "h2\tframe_header_encode\th2o\t9\t4.000\t250.0000\t2.0955\tok",
                 "h3\tmarb-h3-qpack-req-secure\tmarb-h3\t180\t900.000\t1.1111\t0.1863\tok",
                 "h3\tqpack_req_secure_raw\tmarb-h3\t180\t400.000\t2.5000\t0.4191\tok",
                 "h3\tqpack_req_secure_raw\th2o-h3\t180\t650.000\t1.5385\t0.2579\tok",
-                "h3\tquic_initial_header_decode\tmarb-h3\t26\t12.000\t83.3333\t2.0179\tok",
-                "h3\tquic_initial_header_decode\tquinn\t26\t28.000\t35.7143\t0.8648\tok",
-                "h3\tquic_initial_header_decode\tlsquic\t26\t24.000\t41.6667\t1.0089\tok",
-                "h3\tquic_initial_header_decode\tngtcp2\t26\t22.000\t45.4545\t1.1007\tok",
-                "h3\tquic_initial_header_decode\tquicly\t26\t26.000\t38.4615\t0.9313\tok",
+                "h3\tquic_initial_header_decode\tmarb-h3\t1196\t12.000\t83.3333\t2.0179\tok",
+                "h3\tquic_initial_header_decode\ts2n-quic\t1196\t30.000\t33.3333\t0.8071\tok",
+                "h3\tquic_initial_header_decode\tquinn\t1196\t28.000\t35.7143\t0.8648\tok",
+                "h3\tquic_initial_header_decode\tlsquic\t1196\t24.000\t41.6667\t1.0089\tok",
+                "h3\tquic_initial_header_decode\tngtcp2\t1196\t22.000\t45.4545\t1.1007\tok",
+                "h3\tquic_initial_header_decode\tquicly\t1196\t26.000\t38.4615\t0.9313\tok",
+                "h3\th3_stress_multistream\tmarb-h3\t1408\t2500.000\t0.4000\t0.5245\tok",
             ]
         ) + "\n"
         with tempfile.TemporaryDirectory() as td:
@@ -340,13 +344,16 @@ class MergeReportBaselineTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             out = res.stdout
             self.assertIn("### hpack_validate (124B)", out)
+            self.assertIn("### frame_header_encode (9B)", out)
             self.assertIn("### qpack_req_secure_raw (180B)", out)
+            self.assertIn("### h3_stress_multistream (1408B)", out)
             self.assertLess(out.index("| ntex-h2"), out.index("| xitca-web"))
             self.assertLess(out.index("### marb-h3-qpack-req-secure (180B)"), out.index("### qpack_req_secure_raw (180B)"))
-            quic_sec = out.split("### quic_initial_header_decode (26B)", 1)[1]
+            quic_sec = out.split("### quic_initial_header_decode (1196B)", 1)[1].split("### ", 1)[0]
             self.assertLess(quic_sec.index("| quicly"), quic_sec.index("| ngtcp2"))
             self.assertLess(quic_sec.index("| ngtcp2"), quic_sec.index("| lsquic"))
             self.assertLess(quic_sec.index("| lsquic"), quic_sec.index("| quinn"))
+            self.assertLess(quic_sec.index("| quinn"), quic_sec.index("| s2n-quic"))
 
 
 if __name__ == "__main__":

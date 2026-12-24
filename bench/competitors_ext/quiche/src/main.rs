@@ -31,9 +31,15 @@ fn decode_h3_frame_header_once(buf: &[u8]) -> usize {
     (ty as usize) + (len as usize) + b.off()
 }
 
-fn decode_quic_varint_once(buf: &[u8]) -> usize {
-    let mut b = octets::Octets::with_slice(buf);
-    b.get_varint().map_or(0, |v| (v as usize) + b.off())
+fn decode_quic_varint_once(buf: &[u8], expected_count: usize) -> usize {
+    let (mut b, mut acc, mut count) = (octets::Octets::with_slice(buf), 0usize, 0usize);
+    while b.cap() > 0 {
+        let start = b.off();
+        let Ok(v) = b.get_varint() else { return 0 };
+        acc = acc.wrapping_add(v as usize).wrapping_add(b.off() - start);
+        count += 1;
+    }
+    if expected_count != 0 && count != expected_count { 0 } else { acc }
 }
 
 fn decode_quic_header_once(buf: &mut [u8], dcid_len: usize) -> usize {
@@ -74,7 +80,7 @@ fn main() {
             }
             ("h3-frame", "marb-h3-frame-data-large") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frames_once(black_box(&p.raw), p.expected_count)),
             ("h3-frame", "h3_frame_header_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frame_header_once(black_box(&p.raw))),
-            ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_varint_once(black_box(&p.raw))),
+            ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_varint_once(black_box(&p.raw), p.expected_count)),
             ("quic", "quic_initial_header_decode") => { let mut s = p.raw.clone(); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_header_once(black_box(&mut s), 0)); }
             ("quic", "quic_short_header_decode") => { let mut s = p.raw.clone(); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_header_once(black_box(&mut s), 8)); }
             _ => {}

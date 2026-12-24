@@ -3,7 +3,8 @@ macro_rules! define_h2_harness {
         parser: $parser:literal, bytes: $bytes:ty, bytes_mut: $bytes_mut:ty, header_name: $hdr_name:ty,
         head_parse: $head_parse:path, decode_mode: $mode:ident,
         new_header: |$nk:ident, $nv:ident| $new_hdr:expr,
-        load_frame: |$fh:ident, $ps:ident, $pb:ident, $fl:ident| $load_frame:expr $(,)?
+        load_frame: |$fh:ident, $ps:ident, $pb:ident, $fl:ident| $load_frame:expr,
+        validate_hpack: |$vd:ident, $vr:ident, $vs:ident, $ve:ident| $val_hpack:expr $(,)?
     ) => {
         fn parse_h2_headers(raw: &[u8]) -> Vec<hpack::Header<Option<$hdr_name>>> {
             timing::parse_kv_headers(raw).into_iter().map(|($nk, $nv)| {
@@ -39,6 +40,17 @@ macro_rules! define_h2_harness {
             let head = $head_parse(&buf[..9]);
             len + (u32::from(head.stream_id()) as usize) + (head.flag() as usize) + 1
         }
+        fn encode_h2_frame_header_once(buf: &[u8], dst: &mut $bytes_mut) -> usize {
+            if buf.len() < 9 { return 0; }
+            let len = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | (buf[2] as usize);
+            let head = $head_parse(&buf[..9]);
+            dst.clear();
+            head.encode(len, dst);
+            if dst.len() < 9 { 0 } else { (dst[0] as usize) + (dst[8] as usize) + dst.len() }
+        }
+        fn validate_hpack_once($vd: &mut hpack::Decoder, $vr: &[u8], $vs: &mut $bytes_mut, $ve: usize) -> usize {
+            $val_hpack
+        }
         define_h2_harness!(@decode $mode, $bytes, $bytes_mut);
         fn decode_h2_frames_once(buf: &$bytes, expected_frames: usize) -> usize {
             let (mut pos, mut acc, mut frames) = (0usize, 0usize, 0usize);
@@ -58,7 +70,11 @@ macro_rules! define_h2_harness {
             let payloads = timing::init_ext_bench(concat!($parser, "-bench"));
             for p in &payloads {
                 match (p.kind.as_str(), p.name.as_str()) {
-                    ("h2", _) | ("h2-validate", "hpack_validate") => define_h2_harness!(@run_decode $mode, $parser, $bytes, $bytes_mut, p),
+                    ("h2", _) => define_h2_harness!(@run_decode $mode, $parser, $bytes, $bytes_mut, p),
+                    ("h2-validate", "hpack_validate") => {
+                        let (mut dec, mut scratch) = (hpack::Decoder::new(4096), <$bytes_mut>::with_capacity(p.wire_bytes + 64));
+                        timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || validate_hpack_once(&mut dec, std::hint::black_box(&p.raw), &mut scratch, p.expected_count));
+                    }
                     ("h2-encode", _) => {
                         let headers = parse_h2_headers(&p.raw);
                         let (mut enc, mut dst) = (if p.init.is_some() { hpack::Encoder::new(4096, 4096) } else { hpack::Encoder::new(0, 0) }, <$bytes_mut>::with_capacity(1024));
@@ -70,6 +86,10 @@ macro_rules! define_h2_harness {
                         timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || decode_h2_frames_once(std::hint::black_box(&wire), p.expected_count));
                     }
                     ("h2-frame", "frame_header_decode") => timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || decode_h2_frame_header_once(std::hint::black_box(&p.raw))),
+                    ("h2-frame", "frame_header_encode") => {
+                        let mut dst = <$bytes_mut>::with_capacity(16);
+                        timing::run_ext_row("h2", &p.name, $parser, p.wire_bytes, || encode_h2_frame_header_once(std::hint::black_box(&p.raw), &mut dst));
+                    }
                     _ => {}
                 }
             }

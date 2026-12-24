@@ -13,6 +13,7 @@ typedef struct {
     size_t padded_len;
     const uint8_t *raw;
     size_t raw_len;
+    size_t expected_count;
 } QuiclyCtx;
 
 static int init_ctx(void *vctx) {
@@ -23,21 +24,30 @@ static int init_ctx(void *vctx) {
 }
 
 static void bind_varint(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
-    (void)expected_count;
     QuiclyCtx *ctx = (QuiclyCtx *)vctx;
     ctx->raw = buf;
     ctx->raw_len = len;
+    ctx->expected_count = expected_count;
 }
 
 static size_t decode_varint_once(void *vctx) {
     QuiclyCtx *ctx = (QuiclyCtx *)vctx;
     const uint8_t *p = ctx->raw;
     const uint8_t *end = ctx->raw + ctx->raw_len;
-    uint64_t val = ptls_decode_quicint(&p, end);
-    if (val == UINT64_MAX) {
+    size_t acc = 0, count = 0;
+    while (p < end) {
+        const uint8_t *start = p;
+        uint64_t val = ptls_decode_quicint(&p, end);
+        if (val == UINT64_MAX) {
+            return 0;
+        }
+        acc += (size_t)val + (size_t)(p - start);
+        count++;
+    }
+    if (ctx->expected_count != 0 && count != ctx->expected_count) {
         return 0;
     }
-    return (size_t)val + (size_t)(p - ctx->raw);
+    return acc;
 }
 
 static void bind_packet(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
@@ -46,8 +56,7 @@ static void bind_packet(void *vctx, const unsigned char *buf, size_t len, size_t
     memset(ctx->padded, 0, sizeof(ctx->padded));
     size_t copy_len = len < sizeof(ctx->padded) ? len : sizeof(ctx->padded);
     memcpy(ctx->padded, buf, copy_len);
-    /* Initial header carries payload_len=1170; pad datagram so quicly_decode_packet validates full length. */
-    ctx->padded_len = (len > 0 && (buf[0] & 0x80) != 0) ? (copy_len + 1170 < sizeof(ctx->padded) ? copy_len + 1170 : sizeof(ctx->padded)) : (copy_len < 32 ? 32 : copy_len);
+    ctx->padded_len = copy_len;
     ctx->raw = buf;
     ctx->raw_len = len;
 }
