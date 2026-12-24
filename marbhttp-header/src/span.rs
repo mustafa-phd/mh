@@ -857,16 +857,18 @@ def_items! {
         (@short_fast , $b:ident, $o:ident) => {
             #[cfg(target_arch = "x86_64")]
             if (16..=80).contains(&$b.len()) {
-                let prev = $o.count.min($o.headers.len());
                 // SAFETY: SSE2 is baseline on x86_64 and `16 <= $b.len() <= 80`.
-                match unsafe { crate::simd::parse_request_short_fast::<false, crate::simd::SpanOut>($b, headers_as_uninit_mut(&mut $o.headers)) } {
-                    Ok((pos, plen, ver, cnt, _, _)) => {
-                        ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen }, ver, cnt);
-                        if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); }
-                        return Ok(pos);
-                    }
-                    Err(written) if written > prev => clear_headers_tail(&mut $o.headers[prev..written]),
-                    Err(_) => {}
+                let (r, _) = unsafe { crate::simd::parse_request_short_fast::<false, crate::simd::SpanOut>($b, headers_as_uninit_mut(&mut $o.headers)) };
+                if (r & crate::simd::SHORT_OK_BIT) != 0 {
+                    let (pos, plen, ver, cnt) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 24) & 0xff) as usize);
+                    let prev = $o.count.min($o.headers.len());
+                    ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen }, ver, cnt);
+                    if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); }
+                    return Ok(pos);
+                } else {
+                    let written = r as usize;
+                    let prev = $o.count.min($o.headers.len());
+                    if written > prev { clear_headers_tail(&mut $o.headers[prev..written]); }
                 }
             }
         };
@@ -889,15 +891,15 @@ def_items! {
         (@short_fast_secure , $b:ident, $o:ident, $g:ident) => {
             #[cfg(target_arch = "x86_64")]
             if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= 7 && $g.max_value >= $b.len() && $g.max_target >= 15 {
-                let prev = $o.count.min($o.headers.len());
                 // SAFETY: SSE2 is baseline on x86_64 and `16 <= $b.len() <= 80`.
-                match unsafe { crate::simd::parse_request_short_fast::<true, crate::simd::SpanOut>($b, headers_as_uninit_mut(&mut $o.headers)) } {
-                    Ok((pos, plen, ver, cnt, host_packed, host_ok))
-                        if cnt <= $g.max_headers && (ver == 0 || host_packed != 0) && (host_ok || host_packed == 0 || {
-                            let hs = Span { off: host_packed as u32, len: (host_packed >> 32) as u32 };
-                            host_valid_fallback(hs.as_slice($b))
-                        }) =>
-                    {
+                let (r, host_packed) = unsafe { crate::simd::parse_request_short_fast::<true, crate::simd::SpanOut>($b, headers_as_uninit_mut(&mut $o.headers)) };
+                if (r & crate::simd::SHORT_OK_BIT) != 0 {
+                    let (pos, plen, ver, cnt, host_ok) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 24) & 0xff) as usize, ((r >> 32) & 1) != 0);
+                    if cnt <= $g.max_headers && (ver == 0 || host_packed != 0) && (host_ok || host_packed == 0 || {
+                        let hs = Span { off: host_packed as u32, len: (host_packed >> 32) as u32 };
+                        host_valid_fallback(hs.as_slice($b))
+                    }) {
+                        let prev = $o.count.min($o.headers.len());
                         let (method, path) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen });
                         ($o.method, $o.path, $o.version, $o.count) = (method, path, ver, cnt);
                         if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); }
@@ -905,8 +907,12 @@ def_items! {
                         let m = SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default());
                         return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, method, path, ver, cnt, m)));
                     }
-                    Ok((_, _, _, written, _, _)) | Err(written) if written > prev => clear_headers_tail(&mut $o.headers[prev..written]),
-                    Ok(_) | Err(_) => {}
+                    let prev = $o.count.min($o.headers.len());
+                    if cnt > prev { clear_headers_tail(&mut $o.headers[prev..cnt]); }
+                } else {
+                    let written = r as usize;
+                    let prev = $o.count.min($o.headers.len());
+                    if written > prev { clear_headers_tail(&mut $o.headers[prev..written]); }
                 }
             }
         };
