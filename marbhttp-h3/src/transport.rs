@@ -3,7 +3,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use marbhttp_header_secure::binary_http::{IntMap, IntSet};
+use marbhttp_header_secure::binary_http::{IntMap, IntSet, IntrusiveLink, UrgencyBuckets};
 #[cfg(feature = "tokio-quiche")]
 use tokio_quiche::quiche::{Error as Qe, Shutdown as Qs};
 
@@ -31,7 +31,7 @@ compact_items! {
         #[inline] fn append(&mut self, data: &[u8], max_buf: usize) -> Result<(), H3Error> { bail_if!(self.len().saturating_add(data.len()) > max_buf, H3Error::FrameTooLarge); if self.pos > 0 && self.buf.len().saturating_add(data.len()) > max_buf { self.compact(); } self.buf.extend_from_slice(data); Ok(()) }
     }
     #[derive(Clone, Debug, Default)] struct BidiStreamState { buf: CursorBuf, remaining_data: u64, pending_fin: bool, counted_unstarted: bool }
-    #[derive(Clone, Debug, Default)] struct PendingBidiOut { buf: CursorBuf, fin: bool, in_prio_queue: bool, queued_urgency: u8, prev: Option<u64>, next: Option<u64> }
+    #[derive(Clone, Debug, Default)] struct PendingBidiOut { buf: CursorBuf, fin: bool, in_prio_queue: bool, queued_urgency: u8, link: IntrusiveLink<u64> }
     #[derive(Clone, Debug, Default)] struct BidiInTable { streams: IntMap<BidiStreamState>, unstarted: usize, total_bytes: usize }
     impl BidiInTable {
         #[inline] const fn unstarted_count(&self) -> usize { self.unstarted } #[inline] const fn total_bytes(&self) -> usize { self.total_bytes } #[inline] fn contains(&self, sid: u64) -> bool { self.streams.contains_key(sid) }
@@ -41,26 +41,20 @@ compact_items! {
         }
         #[inline] fn remove(&mut self, sid: u64) -> Option<BidiStreamState> { let prev = self.streams.remove(sid)?; if prev.counted_unstarted { self.unstarted = self.unstarted.saturating_sub(1); } self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len()); Some(prev) }
     }
-    #[derive(Clone, Debug, Default)] struct BidiOutQueue { entries: IntMap<PendingBidiOut>, prio_heads: [Option<(u64, u64)>; 8], prio_mask: u8, stalled_buf: Vec<(u8, u64)>, total_bytes: usize }
+    #[derive(Clone, Debug, Default)] struct BidiOutQueue { entries: IntMap<PendingBidiOut>, prio: UrgencyBuckets<u64>, stalled_buf: Vec<(u8, u64)>, total_bytes: usize }
     impl BidiOutQueue {
         #[inline] fn is_empty(&self) -> bool { self.entries.is_empty() } #[inline] fn len(&self) -> usize { self.entries.len() } #[inline] const fn total_bytes(&self) -> usize { self.total_bytes } #[inline] fn has_queued_fin(&self, sid: u64) -> bool { self.entries.get(sid).is_some_and(|e| e.fin) }
-        #[inline] fn unlink_prio(&mut self, u: usize, prev: Option<u64>, next: Option<u64>) {
-            if let Some(p) = prev && let Some(pe) = self.entries.get_mut(p) { pe.next = next; }
-            if let Some(n) = next && let Some(ne) = self.entries.get_mut(n) { ne.prev = prev; }
-            match (prev, next) { (None, None) => { self.prio_heads[u] = None; self.prio_mask &= !(1u8 << u); } (None, Some(n)) => if let Some(h) = self.prio_heads[u].as_mut() { h.0 = n; }, (Some(p), None) => if let Some(h) = self.prio_heads[u].as_mut() { h.1 = p; }, _ => {} }
-        }
         #[inline] fn insert_entry(&mut self, sid: u64, entry: PendingBidiOut) { self.total_bytes = self.total_bytes.saturating_add(entry.buf.len()); if let Some(prev) = self.entries.insert(sid, entry) { self.total_bytes = self.total_bytes.saturating_sub(prev.buf.len()); } }
         #[inline] fn take_entry(&mut self, sid: u64) -> Option<PendingBidiOut> { let e = self.entries.remove(sid)?; self.total_bytes = self.total_bytes.saturating_sub(e.buf.len()); Some(e) }
-        #[inline] fn remove(&mut self, sid: u64) { if let Some(e) = self.take_entry(sid) && e.in_prio_queue { self.unlink_prio(e.queued_urgency as usize, e.prev, e.next); } }
+        #[inline] fn remove(&mut self, sid: u64) { if let Some(e) = self.take_entry(sid) && e.in_prio_queue { self.prio.unlink_links(e.queued_urgency as usize, e.link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link)); } }
         #[inline] fn push_prio(&mut self, u: usize, sid: u64) {
-            let old_tail = self.prio_heads[u].map(|(_, t)| t); let Some(e) = self.entries.get_mut(sid) else { return }; if e.in_prio_queue { return; }
-            (e.in_prio_queue, e.queued_urgency, e.prev, e.next) = (true, u as u8, old_tail, None);
-            if let Some(t) = old_tail { if let Some(te) = self.entries.get_mut(t) { te.next = Some(sid); } self.prio_heads[u].as_mut().unwrap().1 = sid; } else { self.prio_heads[u] = Some((sid, sid)); }
-            self.prio_mask |= 1u8 << u;
+            let old_tail = self.prio.tail_link(u); let Some(e) = self.entries.get_mut(sid) else { return }; if e.in_prio_queue { return; }
+            (e.in_prio_queue, e.queued_urgency, e.link) = (true, u as u8, IntrusiveLink { prev: old_tail, next: None });
+            let _ = self.prio.link_tail(u, sid, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link));
         }
         #[inline] fn insert_and_enqueue(&mut self, sid: u64, entry: PendingBidiOut, urgency: u8) { self.insert_entry(sid, entry); self.push_prio(urgency.min(7) as usize, sid); }
-        #[inline] fn take_unlinked(&mut self, sid: u64) -> Option<PendingBidiOut> { let mut e = self.take_entry(sid)?; if e.in_prio_queue { self.unlink_prio(e.queued_urgency as usize, e.prev, e.next); (e.in_prio_queue, e.prev, e.next) = (false, None, None); } Some(e) }
-        #[inline] fn pop_prio(&mut self, u: usize) -> Option<(u64, PendingBidiOut)> { let (sid, _) = self.prio_heads[u]?; let mut e = self.take_entry(sid)?; self.unlink_prio(u, e.prev, e.next); (e.in_prio_queue, e.prev, e.next) = (false, None, None); Some((sid, e)) }
+        #[inline] fn take_unlinked(&mut self, sid: u64) -> Option<PendingBidiOut> { let mut e = self.take_entry(sid)?; if e.in_prio_queue { self.prio.unlink_links(e.queued_urgency as usize, e.link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link)); (e.in_prio_queue, e.link) = (false, IntrusiveLink::EMPTY); } Some(e) }
+        #[inline] fn pop_prio(&mut self, u: usize) -> Option<(u64, PendingBidiOut)> { let sid = self.prio.head(u)?; let mut e = self.take_entry(sid)?; self.prio.unlink_links(u, e.link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link)); (e.in_prio_queue, e.link) = (false, IntrusiveLink::EMPTY); Some((sid, e)) }
         #[inline] fn requeue_stalled(&mut self) { let mut s = core::mem::take(&mut self.stalled_buf); for &(u, id) in &s { self.push_prio(u as usize, id); } s.clear(); self.stalled_buf = s; }
         #[inline] fn map_tx_err<T: QuicTransport>(transport: &T, e: T::Error) -> H3Error { if transport.is_stream_error(&e) { H3Error::StreamStopped } else { H3Error::ConnectionClosed } }
         fn flush_step<T: QuicTransport>(transport: &mut T, sid: u64, buf: &mut CursorBuf, pending_fin: &mut bool) -> Result<(usize, bool), H3Error> {
@@ -73,8 +67,8 @@ compact_items! {
         }
         fn flush_all<T: QuicTransport>(&mut self, transport: &mut T, conn: &mut H3Connection) -> Result<usize, H3Error> {
             if self.entries.is_empty() { return Ok(0); } let (mut total, mut first_err) = (0usize, None); self.stalled_buf.clear();
-            while self.prio_mask != 0 {
-                let u = self.prio_mask.trailing_zeros() as usize; let Some((sid, mut entry)) = self.pop_prio(u) else { self.prio_mask &= !(1u8 << u); continue; };
+            while let Some(u) = self.prio.highest_urgency() {
+                let Some((sid, mut entry)) = self.pop_prio(u) else { break; };
                 let prio = conn.stream_priority(sid); let actual_u = prio.urgency.min(7) as usize; if actual_u != u { self.insert_and_enqueue(sid, entry, actual_u as u8); continue; }
                 let had_fin = entry.fin; let step = if prio.incremental { Self::flush_step(transport, sid, &mut entry.buf, &mut entry.fin) } else { Self::flush_entry(transport, sid, &mut entry.buf, &mut entry.fin).map(|n| (n, false)) };
                 let remaining = !entry.buf.is_empty() || entry.fin;

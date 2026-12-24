@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 pub use marbhttp_header_secure::binary_http::IndexingMode;
 use marbhttp_header_secure::binary_http::{
     copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value,
-    is_valid_strict_pchar, DynamicArena, FieldBlock, IntMap, StringCodecError, TwoWayIndex, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED,
-    PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+    is_valid_strict_pchar, DynamicArena, FieldBlock, IntMap, IntrusiveLink, IntrusiveList, StringCodecError, TwoWayIndex, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD,
+    PROV_NEVER_INDEXED, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
 };
 use marbhttp_header_secure::huffman::{self as shared_huff, HUFF_FLAG_CLEAN_NAME as HF_NAME, HUFF_FLAG_CLEAN_PCHAR as HF_PCHAR, HUFF_FLAG_CLEAN_VALUE as HF_VAL};
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
@@ -354,12 +354,12 @@ compact_items! {
     }
 
     #[derive(Clone, Debug)] struct BlockedSection { required_insert_count: u64, wait_ric: u64, base: u64, block: Vec<u8>, max_field_section_size: usize }
-    #[derive(Clone, Debug)] struct BlockedStreamState { sections: VecDeque<BlockedSection>, wait_ric: u64, prev: Option<u64>, next: Option<u64> }
+    #[derive(Clone, Debug)] struct BlockedStreamState { sections: VecDeque<BlockedSection>, wait_ric: u64, link: IntrusiveLink<u64> }
     const MAX_BLOCKED_SECTIONS_PER_STREAM: usize = 8; const DEFAULT_MAX_BLOCKED_BYTES_PER_STREAM: usize = 65_536; const MAX_DEFAULT_BLOCKED_BYTES: usize = 4 * 1024 * 1024;
     /// RFC 9204 QPACK decoder with dynamic table (starting at capacity 0), O(1) blocked-stream wakeup, and bomb guards.
     #[derive(Clone, Debug)] pub struct QpackDecoder {
         dynamic: QpackDynamicTable, max_blocked_streams: u64, max_blocked_bytes: usize, blocked_bytes: usize, total_blocked_sections: usize,
-        blocked_by_stream: IntMap<BlockedStreamState>, waiters_by_ric: IntMap<(u64, u64)>, ready_list: Option<(u64, u64)>, ready_count: usize, acknowledged_insert_count: u64,
+        blocked_by_stream: IntMap<BlockedStreamState>, waiters_by_ric: IntMap<IntrusiveList<u64>>, ready_list: IntrusiveList<u64>, ready_count: usize, acknowledged_insert_count: u64,
         enc_name_buf: Vec<u8>, enc_val_buf: Vec<u8>,
     }
     impl_default! { QpackDynamicTable => Self::new(DEFAULT_QPACK_TABLE_CAPACITY); QpackDecoder => Self::new(DEFAULT_QPACK_TABLE_CAPACITY, 0); QpackEncoder => Self::new(DEFAULT_QPACK_TABLE_CAPACITY, true); }
@@ -382,7 +382,7 @@ impl QpackDecoder {
         /// Creates a new [`QpackDecoder`] with `max_table_capacity` (initial active capacity `0`) and `max_blocked_streams`.
         pub fn new(max_table_capacity: usize, max_blocked_streams: u64) -> Self {
             let max_blocked_bytes = usize::try_from(max_blocked_streams).unwrap_or(usize::MAX).saturating_mul(DEFAULT_MAX_BLOCKED_BYTES_PER_STREAM).min(MAX_DEFAULT_BLOCKED_BYTES);
-            Self { dynamic: QpackDynamicTable::new_decoder(max_table_capacity), max_blocked_streams, max_blocked_bytes, blocked_bytes: 0, total_blocked_sections: 0, blocked_by_stream: IntMap::new(), waiters_by_ric: IntMap::new(), ready_list: None, ready_count: 0, acknowledged_insert_count: 0, enc_name_buf: Vec::new(), enc_val_buf: Vec::new() }
+            Self { dynamic: QpackDynamicTable::new_decoder(max_table_capacity), max_blocked_streams, max_blocked_bytes, blocked_bytes: 0, total_blocked_sections: 0, blocked_by_stream: IntMap::new(), waiters_by_ric: IntMap::new(), ready_list: IntrusiveList::EMPTY, ready_count: 0, acknowledged_insert_count: 0, enc_name_buf: Vec::new(), enc_val_buf: Vec::new() }
         }
         /// Overrides the maximum total buffered bytes permitted across all QPACK-blocked streams.
         #[inline] pub const fn with_max_blocked_bytes(mut self, max_blocked_bytes: usize) -> Self { self.max_blocked_bytes = max_blocked_bytes; self }
@@ -394,30 +394,27 @@ impl QpackDecoder {
         /// Removes any buffered blocked header sections for `stream_id` in O(1), returning `true` if any existed.
         #[inline] pub fn cancel_stream(&mut self, stream_id: u64) -> bool {
             let Some(st) = self.blocked_by_stream.remove(stream_id) else { return false };
-            self.unlink_waiter(st.wait_ric, st.prev, st.next);
+            self.unlink_waiter(st.wait_ric, st.link);
             self.blocked_bytes = self.blocked_bytes.saturating_sub(st.sections.iter().map(|b| b.block.len()).sum::<usize>());
             self.total_blocked_sections = self.total_blocked_sections.saturating_sub(st.sections.len()); true
         }
-        #[inline] fn unlink_waiter(&mut self, wait_ric: u64, prev: Option<u64>, next: Option<u64>) {
-            if let Some(p) = prev { self.blocked_by_stream.get_mut(p).unwrap().next = next; }
-            if let Some(n) = next { self.blocked_by_stream.get_mut(n).unwrap().prev = prev; }
-            if wait_ric == 0 { self.ready_count = self.ready_count.saturating_sub(1); match (prev, next) { (None, None) => self.ready_list = None, (None, Some(n)) => self.ready_list.as_mut().unwrap().0 = n, (Some(p), None) => self.ready_list.as_mut().unwrap().1 = p, _ => {} } }
-            else { match (prev, next) { (None, None) => { self.waiters_by_ric.remove(wait_ric); } (None, Some(n)) => self.waiters_by_ric.get_mut(wait_ric).unwrap().0 = n, (Some(p), None) => self.waiters_by_ric.get_mut(wait_ric).unwrap().1 = p, _ => {} } }
+        #[inline] fn unlink_waiter(&mut self, wait_ric: u64, link: IntrusiveLink<u64>) {
+            if wait_ric == 0 { self.ready_count = self.ready_count.saturating_sub(1); self.ready_list.unlink_links(link, &mut self.blocked_by_stream, |m, k| m.get_mut(k).map(|s| &mut s.link)); }
+            else if let Some(list) = self.waiters_by_ric.get_mut(wait_ric) && list.unlink_links(link, &mut self.blocked_by_stream, |m, k| m.get_mut(k).map(|s| &mut s.link)) { self.waiters_by_ric.remove(wait_ric); }
         }
         #[inline] fn enqueue_front_waiter(&mut self, stream_id: u64, ric: u64) {
-            let (wait_ric, old_tail) = if ric <= self.dynamic.insert_count() { let ot = self.ready_list.map(|(_, t)| t); if ot.is_some() { self.ready_list.as_mut().unwrap().1 = stream_id; } else { self.ready_list = Some((stream_id, stream_id)); } self.ready_count += 1; (0, ot) }
-            else { (ric, if let Some((_, t)) = self.waiters_by_ric.get_mut(ric) { let prev = *t; *t = stream_id; Some(prev) } else { self.waiters_by_ric.insert(ric, (stream_id, stream_id)); None }) };
-            if let Some(t) = old_tail { self.blocked_by_stream.get_mut(t).unwrap().next = Some(stream_id); }
-            let st = self.blocked_by_stream.get_mut(stream_id).unwrap(); (st.wait_ric, st.prev, st.next) = (wait_ric, old_tail, None);
+            let (wait_ric, link) = if ric <= self.dynamic.insert_count() { self.ready_count += 1; (0, self.ready_list.link_tail(stream_id, &mut self.blocked_by_stream, |m, k| m.get_mut(k).map(|s| &mut s.link))) }
+            else { (ric, self.waiters_by_ric.get_or_insert_with(ric, IntrusiveList::default).link_tail(stream_id, &mut self.blocked_by_stream, |m, k| m.get_mut(k).map(|s| &mut s.link))) };
+            let st = self.blocked_by_stream.get_mut(stream_id).unwrap(); (st.wait_ric, st.link) = (wait_ric, link);
         }
         #[inline] fn wake_for_insert_count(&mut self, ic: u64) {
-            let Some((head, tail)) = self.waiters_by_ric.remove(ic) else { return };
-            let mut cur = Some(head); while let Some(sid) = cur { let st = self.blocked_by_stream.get_mut(sid).unwrap(); st.wait_ric = 0; self.ready_count += 1; cur = st.next; }
-            if let Some((_, old_tail)) = self.ready_list { self.blocked_by_stream.get_mut(old_tail).unwrap().next = Some(head); self.blocked_by_stream.get_mut(head).unwrap().prev = Some(old_tail); self.ready_list.as_mut().unwrap().1 = tail; } else { self.ready_list = Some((head, tail)); }
+            let Some(woken) = self.waiters_by_ric.remove(ic) else { return };
+            let mut cur = woken.head(); while let Some(sid) = cur { let st = self.blocked_by_stream.get_mut(sid).unwrap(); st.wait_ric = 0; self.ready_count += 1; cur = st.link.next; }
+            self.ready_list.append_list(woken, &mut self.blocked_by_stream, |m, k| m.get_mut(k).map(|s| &mut s.link));
         }
         pub(crate) fn pop_unblocked_with_stream(&mut self, scratch: &mut QpackScratch) -> Option<(u64, Result<u64, H3Error>)> {
-            let (stream_id, _) = self.ready_list?;
-            let (wait_ric, prev, next) = { let st = self.blocked_by_stream.get(stream_id)?; (st.wait_ric, st.prev, st.next) }; self.unlink_waiter(wait_ric, prev, next);
+            let stream_id = self.ready_list.head()?;
+            let (wait_ric, link) = { let st = self.blocked_by_stream.get(stream_id)?; (st.wait_ric, st.link) }; self.unlink_waiter(wait_ric, link);
             let (e, next_ric) = { let st = self.blocked_by_stream.get_mut(stream_id)?; (st.sections.pop_front()?, st.sections.front().map(|n| n.wait_ric)) };
             self.blocked_bytes = self.blocked_bytes.saturating_sub(e.block.len()); self.total_blocked_sections = self.total_blocked_sections.saturating_sub(1);
             if let Some(nric) = next_ric { self.enqueue_front_waiter(stream_id, nric); } else { self.blocked_by_stream.remove(stream_id); }
@@ -461,7 +458,7 @@ impl QpackDecoder {
             let max_entries = usize::try_from(self.max_blocked_streams).unwrap_or(usize::MAX).saturating_mul(MAX_BLOCKED_SECTIONS_PER_STREAM);
             bail_if!((per_stream == 0 && (self.blocked_by_stream.len() as u64) >= self.max_blocked_streams) || per_stream >= MAX_BLOCKED_SECTIONS_PER_STREAM || self.total_blocked_sections >= max_entries || self.blocked_bytes.saturating_add(body.len()) > self.max_blocked_bytes, H3Error::QpackBlockedStreamLimit);
             self.blocked_bytes += body.len(); self.total_blocked_sections += 1;
-            self.blocked_by_stream.get_or_insert_with(stream_id, || BlockedStreamState { sections: VecDeque::new(), wait_ric: 0, prev: None, next: None }).sections.push_back(BlockedSection { required_insert_count: ric, wait_ric: eff_ric, base, block: body.to_vec(), max_field_section_size });
+            self.blocked_by_stream.get_or_insert_with(stream_id, || BlockedStreamState { sections: VecDeque::new(), wait_ric: 0, link: IntrusiveLink::EMPTY }).sections.push_back(BlockedSection { required_insert_count: ric, wait_ric: eff_ric, base, block: body.to_vec(), max_field_section_size });
             if per_stream == 0 { self.enqueue_front_waiter(stream_id, eff_ric); }
             Ok(QpackDecodeStatus::Blocked { required_insert_count: eff_ric })
         }

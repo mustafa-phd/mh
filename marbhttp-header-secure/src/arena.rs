@@ -857,4 +857,51 @@ compact_items! {
             true
         }
     }
+    /// Key/link handle representation for zero-overhead intrusive doubly-linked lists (`u32` uses `u32::MAX` sentinel; `u64` uses `Option<u64>`).
+    pub trait IntrusiveKey: Copy + Eq { #[doc = "Stored link handle type."] type Link: Copy + Eq + core::fmt::Debug; #[doc = "Empty link sentinel."] const NONE: Self::Link; #[doc = "Wraps a key into a non-empty link handle."] fn to_link(self) -> Self::Link; #[doc = "Unwraps a link handle, returning `None` if empty."] fn from_link(link: Self::Link) -> Option<Self>; }
+    impl IntrusiveKey for u32 { type Link = u32; const NONE: u32 = u32::MAX; #[inline(always)] fn to_link(self) -> u32 { self } #[inline(always)] fn from_link(link: u32) -> Option<u32> { (link != u32::MAX).then_some(link) } }
+    impl IntrusiveKey for u64 { type Link = Option<u64>; const NONE: Option<u64> = None; #[inline(always)] fn to_link(self) -> Option<u64> { Some(self) } #[inline(always)] fn from_link(link: Option<u64>) -> Option<u64> { link } }
+    /// Intrusive doubly-linked node pointers for key type `K`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct IntrusiveLink<K: IntrusiveKey> { #[doc = "Previous node link or `K::NONE`."] pub prev: K::Link, #[doc = "Next node link or `K::NONE`."] pub next: K::Link }
+    impl<K: IntrusiveKey> IntrusiveLink<K> { #[doc = "Unlinked empty link pair."] pub const EMPTY: Self = Self { prev: K::NONE, next: K::NONE }; }
+    impl<K: IntrusiveKey> Default for IntrusiveLink<K> { #[inline(always)] fn default() -> Self { Self::EMPTY } }
+    /// O(1) intrusive doubly-linked list head/tail pair for key type `K`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct IntrusiveList<K: IntrusiveKey> { head: K::Link, tail: K::Link }
+    impl<K: IntrusiveKey> Default for IntrusiveList<K> { #[inline(always)] fn default() -> Self { Self::EMPTY } }
+    impl<K: IntrusiveKey> IntrusiveList<K> {
+        #[doc = "Empty list constant."] pub const EMPTY: Self = Self { head: K::NONE, tail: K::NONE };
+        #[doc = "Returns the head key, if non-empty."] #[inline(always)] pub fn head(&self) -> Option<K> { K::from_link(self.head) }
+        #[doc = "Returns the tail key, if non-empty."] #[inline(always)] pub fn tail(&self) -> Option<K> { K::from_link(self.tail) }
+        #[doc = "Returns the raw tail link handle (`K::NONE` if empty)."] #[inline(always)] pub const fn tail_link(&self) -> K::Link { self.tail }
+        #[doc = "Appends `key` at the tail, updating previous tail via `link_of`, and returns `key`'s new [`IntrusiveLink`]."] #[inline(always)] pub fn link_tail<S>(&mut self, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> IntrusiveLink<K> {
+            let (old_tail, k) = (self.tail, key.to_link()); if let Some(t) = K::from_link(old_tail) { if let Some(tl) = link_of(store, t) { tl.next = k; } } else { self.head = k; }
+            self.tail = k; IntrusiveLink { prev: old_tail, next: K::NONE }
+        }
+        #[doc = "Appends `key` at the tail, updating both `key` and previous tail via `link_of`."] #[inline(always)] pub fn push_back<S>(&mut self, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) { let l = self.link_tail(key, store, &mut link_of); if let Some(n) = link_of(store, key) { *n = l; } }
+        #[doc = "Unlinks detached `link`, updating neighbors and `head`/`tail`; returns `true` if empty."] #[inline(always)] pub fn unlink_links<S>(&mut self, link: IntrusiveLink<K>, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> bool {
+            if let Some(p) = K::from_link(link.prev) { if let Some(pl) = link_of(store, p) { pl.next = link.next; } } else { self.head = link.next; }
+            if let Some(n) = K::from_link(link.next) { if let Some(nl) = link_of(store, n) { nl.prev = link.prev; } } else { self.tail = link.prev; }
+            self.head == K::NONE
+        }
+        #[doc = "Splices all nodes of `other` onto the tail of `self` in O(1)."] #[inline(always)] pub fn append_list<S>(&mut self, other: Self, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) {
+            let Some(oh) = K::from_link(other.head) else { return };
+            if let Some(ot) = K::from_link(self.tail) { let _ = (link_of(store, ot).map(|tl| tl.next = other.head), link_of(store, oh).map(|hl| hl.prev = self.tail)); self.tail = other.tail; } else { *self = other; }
+        }
+    }
+    /// 8-bucket (`0..=7`) O(1) RFC 9218 intrusive urgency queue with a non-empty bitmask.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct UrgencyBuckets<K: IntrusiveKey> { buckets: [IntrusiveList<K>; 8], mask: u8 }
+    impl<K: IntrusiveKey> Default for UrgencyBuckets<K> { #[inline(always)] fn default() -> Self { Self::EMPTY } }
+    impl<K: IntrusiveKey> UrgencyBuckets<K> {
+        #[doc = "Empty 8-bucket urgency queue constant."] pub const EMPTY: Self = Self { buckets: [IntrusiveList::EMPTY; 8], mask: 0 };
+        #[doc = "Returns the 8-bit non-empty bucket bitmask."] #[inline(always)] pub const fn mask(&self) -> u8 { self.mask }
+        #[doc = "Returns the lowest-numbered (highest-priority) non-empty urgency bucket, if any."] #[inline(always)] pub fn highest_urgency(&self) -> Option<usize> { (self.mask != 0).then(|| self.mask.trailing_zeros() as usize) }
+        #[doc = "Returns the head key of bucket `u`, if non-empty."] #[inline(always)] pub fn head(&self, u: usize) -> Option<K> { self.buckets[u].head() }
+        #[doc = "Returns the tail key of bucket `u`, if non-empty."] #[inline(always)] pub fn tail(&self, u: usize) -> Option<K> { self.buckets[u].tail() }
+        #[doc = "Returns the raw tail link handle of bucket `u`."] #[inline(always)] pub const fn tail_link(&self, u: usize) -> K::Link { self.buckets[u].tail_link() }
+        #[doc = "Returns the head key of the highest-priority non-empty bucket, if any."] #[inline(always)] pub fn peek_highest(&self) -> Option<K> { self.buckets[self.highest_urgency()?].head() }
+        #[doc = "Appends `key` to bucket `u` updating previous tail, sets bit `u`, and returns `key`'s new link."] #[inline(always)] pub fn link_tail<S>(&mut self, u: usize, key: K, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) -> IntrusiveLink<K> { self.mask |= 1u8 << u; self.buckets[u].link_tail(key, store, link_of) }
+        #[doc = "Appends `key` to bucket `u` updating both `key` and previous tail, and sets bit `u`."] #[inline(always)] pub fn push_back<S>(&mut self, u: usize, key: K, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) { self.buckets[u].push_back(key, store, link_of); self.mask |= 1u8 << u; }
+        #[doc = "Unlinks detached `link` from bucket `u`, clearing bit `u` if empty."] #[inline(always)] pub fn unlink_links<S>(&mut self, u: usize, link: IntrusiveLink<K>, store: &mut S, link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) { if self.buckets[u].unlink_links(link, store, link_of) { self.mask &= !(1u8 << u); } }
+        #[doc = "Unlinks `key` from bucket `u`, resetting `key`'s link to [`IntrusiveLink::EMPTY`], and clears bit `u` if empty."] #[inline(always)] pub fn unlink<S>(&mut self, u: usize, key: K, store: &mut S, mut link_of: impl FnMut(&mut S, K) -> Option<&mut IntrusiveLink<K>>) { if let Some(l) = link_of(store, key) { let link = core::mem::replace(l, IntrusiveLink::EMPTY); self.unlink_links(u, link, store, link_of); } }
+    }
 }
