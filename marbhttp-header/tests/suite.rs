@@ -548,4 +548,97 @@ def_items! {
         let cfg2 = cfg1;
         assert_eq!(cfg1, cfg2);
     }
+
+    #[test] fn uri_and_header_index_integration() {
+        use marbhttp_header::span::get_headers_in;
+        use marbhttp_header::uri::{HostKind, TargetForm};
+        use marbhttp_header::{classify_known_header, HeaderIndex, KnownHeader};
+
+        // 1. Span RequestN, RequestHead, SecureOutcome, and LazyHead URI convenience methods
+        let raw = b"GET /v2/orders?status=open&limit=25 HTTP/1.1\r\nHost: shop.example.com:8443\r\nAuthorization: Bearer tok\r\nCookie: a=1\r\nUser-Agent: marb/1.0\r\nCookie: b=2\r\nAccept-Encoding: gzip, br\r\n\r\n";
+        let mut req = SRequest::default();
+        let SecureStatus::Complete(out) = span::parse_request_secure_default(raw, &mut req).unwrap() else { panic!("expected complete") };
+        let t_req = req.parse_target(raw).unwrap();
+        let t_out = out.parse_target(raw).unwrap();
+        assert_eq!(t_req, t_out);
+        assert_eq!((t_req.form(), t_req.path_slice(raw), t_req.query_slice(raw)), (TargetForm::Origin, Some(b"/v2/orders".as_slice()), Some(b"status=open&limit=25".as_slice())));
+        assert_eq!(t_req.query_pairs(raw).collect::<Vec<_>>(), vec![(b"status".as_slice(), b"open".as_slice()), (b"limit", b"25")]);
+
+        let a_req = req.parse_host(raw).unwrap().unwrap();
+        let a_out = out.parse_host(raw).unwrap().unwrap();
+        assert_eq!(a_req, a_out);
+        assert_eq!((a_req.host_slice(raw), a_req.port(), a_req.kind()), (b"shop.example.com".as_slice(), Some(8443), HostKind::RegName));
+
+        let mut head = RequestHead::default();
+        let mut dyn_hdrs = [SHeader::default(); 16];
+        let _ = span::parse_request_with_headers(raw, &mut head, &mut dyn_hdrs).unwrap();
+        assert_eq!(head.parse_target(raw).unwrap(), t_req);
+
+        // CONNECT authority-form & OPTIONS asterisk-form
+        let conn_raw = b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n";
+        let mut creq = SRequest::default();
+        let SecureStatus::Complete(cout) = span::parse_request_secure_default(conn_raw, &mut creq).unwrap() else { panic!("expected complete") };
+        let ct = cout.parse_target(conn_raw).unwrap();
+        let ca = ct.authority().unwrap();
+        assert_eq!((ct.form(), ca.kind(), ca.host_slice(conn_raw), ca.host_unbracketed(conn_raw), ca.port()), (TargetForm::Authority, HostKind::Ipv6, b"[::1]".as_slice(), b"::1".as_slice(), Some(443)));
+
+        let opt_raw = b"OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut oreq = SRequest::default();
+        span::parse_request(opt_raw, &mut oreq).unwrap();
+        assert_eq!(oreq.parse_target(opt_raw).unwrap().form(), TargetForm::Asterisk);
+
+        // 2. HeaderIndex equivalence with get_header_in / get_headers_in across all 64 KnownHeaders
+        let idx = req.header_index(raw);
+        for &kh in &KnownHeader::ALL {
+            assert_eq!(classify_known_header(kh.as_bytes()), Some(kh));
+            assert_eq!(idx.get(kh, raw, req.headers_slice()), get_header_in(req.headers_slice(), raw, kh.as_bytes()));
+            let via_idx: Vec<_> = idx.get_all(kh, raw, req.headers_slice()).collect();
+            let via_lin: Vec<_> = get_headers_in(req.headers_slice(), raw, kh.as_bytes()).collect();
+            assert_eq!(via_idx, via_lin);
+            assert_eq!(idx.contains(kh), !via_lin.is_empty());
+            assert_eq!(idx.has_multiple(kh), via_lin.len() > 1);
+        }
+
+        // ResponseN::header_index
+        let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: s=1\r\nSet-Cookie: s=2\r\nETag: \"v1\"\r\n\r\n";
+        let mut resp = SResponse::default();
+        span::parse_response(resp_raw, &mut resp).unwrap();
+        let ridx = resp.header_index(resp_raw);
+        assert_eq!(ridx.get(KnownHeader::ContentType, resp_raw, resp.headers_slice()), Some(b"application/json".as_slice()));
+        assert_eq!(ridx.get(KnownHeader::ETag, resp_raw, resp.headers_slice()), Some(b"\"v1\"".as_slice()));
+        assert_eq!(ridx.get_all(KnownHeader::SetCookie, resp_raw, resp.headers_slice()).collect::<Vec<_>>(), vec![b"s=1".as_slice(), b"s=2"]);
+
+        // 3. >254 slots equivalence between HeaderIndex and get_header_in / get_headers_in
+        let mut big_raw = b"GET / HTTP/1.1\r\nHost: a.com\r\nCookie: c0\r\n".to_vec();
+        for i in 0..260 { big_raw.extend_from_slice(format!("X-H{i}: v{i}\r\n").as_bytes()); }
+        big_raw.extend_from_slice(b"Cookie: c1\r\nReferer: https://late.example\r\nReferer: https://late2.example\r\nRange: bytes=0-9\r\n\r\n");
+        let mut big_head = RequestHead::default();
+        let mut big_hdrs = vec![SHeader::default(); 300];
+        span::parse_request_with_headers(&big_raw, &mut big_head, &mut big_hdrs).unwrap();
+        let active = &big_hdrs[..big_head.count];
+        let big_idx = HeaderIndex::from_headers(&big_raw, active);
+        for &kh in &KnownHeader::ALL {
+            assert_eq!(big_idx.get(kh, &big_raw, active), get_header_in(active, &big_raw, kh.as_bytes()));
+            assert_eq!(big_idx.get_all(kh, &big_raw, active).collect::<Vec<_>>(), get_headers_in(active, &big_raw, kh.as_bytes()).collect::<Vec<_>>());
+        }
+
+        // 4. LazyHead URI + HeaderIndex + index_headers equivalence
+        let (lhead, _) = lazy::parse_head(raw).unwrap();
+        assert_eq!(lhead.parse_target(raw).unwrap(), t_req);
+        let lidx = lhead.header_index(raw);
+        let mut lbuf = [SHeader::default(); 16];
+        let (lidx2, lhdrs) = lhead.index_headers(raw, &mut lbuf).unwrap();
+        assert_eq!(lidx, lidx2);
+        assert_eq!(lhdrs.len(), req.count);
+        for &kh in &KnownHeader::ALL {
+            assert_eq!(lidx2.get(kh, raw, lhdrs), get_header_in(req.headers_slice(), raw, kh.as_bytes()));
+            assert_eq!(lhead.get_indexed(raw, &lidx, kh).map(|s| s.as_slice(raw)), lazy::get_header(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)));
+            let l_all: Vec<_> = lhead.get_all_indexed(raw, &lidx, kh).map(|s| s.as_slice(raw)).collect();
+            let raw_all: Vec<_> = lazy::get_all(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)).collect();
+            assert_eq!(l_all, raw_all);
+        }
+        // TooManyHeaders when output buffer is too small
+        let mut tiny_buf = [SHeader::default(); 2];
+        assert_eq!(lhead.index_headers(raw, &mut tiny_buf), Err(SErr::TooManyHeaders));
+    }
 }

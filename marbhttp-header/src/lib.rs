@@ -17,6 +17,7 @@ mod simd;
 pub mod span;
 use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
+pub use marbhttp_header_secure::{classify_known_header, uri, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }

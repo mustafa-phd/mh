@@ -9,9 +9,10 @@
 //! assert_eq!(get_header_checked(raw, &head, b"x-trace").unwrap().unwrap().as_slice(raw), b"42");
 //! ```
 use crate::simd::dispatch_simd;
-use crate::span::{parse_request_line, Error, Span};
+use crate::span::{parse_request_line, Error, Header, Span};
 use crate::{def_items, ensure};
 use marbhttp_header_secure::_swar::word_has_mask;
+use marbhttp_header_secure::{classify_known_header, uri, HeaderIndex, KnownHeader, SecureError};
 
 def_items! {
     /// Parsed request line and byte bounds of the raw header block for lazy lookup.
@@ -653,5 +654,66 @@ def_items! {
         let valid = hs < he && he <= buf.len() && !name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n'));
         let (pos, end) = if valid { (hs, he) } else { (0, 0) };
         LazyHeaderValuesIter { buf, pos, end, name }
+    }
+    /// Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`].
+    pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex {
+        let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
+        if hs >= he || he > buf.len() { return HeaderIndex::empty(); }
+        let (ptr, mut pos, mut slot, mut idx) = (buf.as_ptr(), hs, 0usize, HeaderIndex::empty());
+        while pos < he {
+            // SAFETY: `pos < he <= buf.len()`.
+            let le = unsafe { find_eol_swar(ptr, pos, he) };
+            if let Some(c) = buf[pos..le].iter().position(|&b| b == b':') {
+                if let Some(kh) = classify_known_header(&buf[pos..pos + c]) { idx.record_slot(kh, slot); }
+                slot += 1;
+            }
+            if le >= he { break; }
+            pos = le + 1 + usize::from(buf[le] == b'\r' && le + 1 < he && buf[le + 1] == b'\n');
+        }
+        idx
+    }
+    /// Scans a [`LazyHead`] header block once into `out` and returns `(HeaderIndex, active_headers)` for O(1) standard header access.
+    pub fn index_headers<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
+        let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
+        ensure!(hs <= he && he <= buf.len(), Error::Invalid);
+        if hs == he { return Ok((HeaderIndex::empty(), &[])); }
+        let (ptr, mut pos, mut slot, mut idx) = (buf.as_ptr(), hs, 0usize, HeaderIndex::empty());
+        while pos < he {
+            // SAFETY: `pos < he <= buf.len()`.
+            let le = unsafe { find_eol_swar(ptr, pos, he) };
+            let Some(c) = buf[pos..le].iter().position(|&b| b == b':') else { return Err(Error::Invalid); };
+            ensure!(c > 0, Error::Invalid);
+            ensure!(slot < out.len(), Error::TooManyHeaders);
+            // SAFETY: `pos + c + 1 <= le <= he <= buf.len()`.
+            let vs = unsafe { trim_leading_ows(ptr, pos + c + 1, le) };
+            // SAFETY: `vs <= le <= he <= buf.len()`.
+            let value = unsafe { finish_value_span(ptr, vs, le) };
+            out[slot] = Header { name: Span { off: pos as u32, len: c as u32 }, value };
+            if let Some(kh) = classify_known_header(&buf[pos..pos + c]) { idx.record_slot(kh, slot); }
+            slot += 1;
+            if le >= he { break; }
+            pos = le + 1 + usize::from(buf[le] == b'\r' && le + 1 < he && buf[le + 1] == b'\n');
+        }
+        Ok((idx, &out[..slot]))
+    }
+    impl LazyHead {
+        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] using strict RFC 3986 rules.
+        #[inline] pub fn parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target(buf, self.path) }
+        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] with configurable browser-target leniency.
+        #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+        /// Builds a stack-allocated [`HeaderIndex`] over this lazy head's header block.
+        #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { build_header_index(buf, self) }
+        /// Scans this lazy head's header block into `out` and returns `(HeaderIndex, active_headers)` for O(1) lookups.
+        #[inline] pub fn index_headers<'h>(&self, buf: &[u8], out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> { index_headers(buf, self, out) }
+        /// Looks up a [`KnownHeader`] using a prebuilt `index`, returning `None` in O(1) if absent.
+        #[inline] pub fn get_indexed(&self, buf: &[u8], index: &HeaderIndex, header: KnownHeader) -> Option<Span> {
+            if !index.contains(header) { return None; }
+            get_header(buf, self, header.as_bytes())
+        }
+        /// Iterates over all values of a [`KnownHeader`] using a prebuilt `index`, returning immediately in O(1) if absent.
+        #[inline] pub fn get_all_indexed<'a>(&self, buf: &'a [u8], index: &HeaderIndex, header: KnownHeader) -> LazyHeaderValuesIter<'a, 'static> {
+            if !index.contains(header) { return LazyHeaderValuesIter { buf, pos: 0, end: 0, name: header.as_bytes() }; }
+            get_all(buf, self, header.as_bytes())
+        }
     }
 }

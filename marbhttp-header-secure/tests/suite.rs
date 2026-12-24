@@ -1269,4 +1269,213 @@ th!(items
         let (b4_bad, h4_bad) = build_req(&[(b"ETag", b"abcd")]);
         assert_eq!(validate_request::<false, true>(&h4_bad, &b4_bad, ValidationProvenance::default(), &cfg), Err(BinaryHttpError::InvalidHeaderName));
     }
+
+    #[test] fn uri_target_authority_and_query_suite() {
+        use marbhttp_header_secure::uri::{parse_authority, parse_authority_bytes, parse_path_and_query, parse_target, parse_target_bytes, parse_target_with_browser, HostKind, QueryIter, TargetForm};
+
+        // Struct layout invariants
+        assert_eq!(core::mem::size_of::<Header>(), 16);
+        assert!(core::mem::size_of::<HeaderIndex>() <= 96);
+
+        // 1. Origin-form targets
+        let t1_buf = b"/items/42?sort=asc&limit=10";
+        let t1 = parse_target_bytes(t1_buf).unwrap();
+        assert_eq!((t1.form(), t1.scheme_slice(t1_buf), t1.authority(), t1.host_slice(t1_buf), t1.port()), (TargetForm::Origin, None, None, None, None));
+        assert_eq!((t1.path_slice(t1_buf), t1.query_slice(t1_buf)), (Some(b"/items/42".as_slice()), Some(b"sort=asc&limit=10".as_slice())));
+        let pairs: Vec<_> = t1.query_pairs(t1_buf).collect();
+        assert_eq!(pairs, vec![(b"sort".as_slice(), b"asc".as_slice()), (b"limit", b"10")]);
+
+        let t_root = parse_target_bytes(b"/").unwrap();
+        assert_eq!((t_root.form(), t_root.path_slice(b"/"), t_root.query_slice(b"/")), (TargetForm::Origin, Some(b"/".as_slice()), None));
+        assert_eq!(t_root.query_pairs(b"/").next(), None);
+
+        let t_empty_q = parse_target_bytes(b"/empty?").unwrap();
+        assert_eq!((t_empty_q.path_slice(b"/empty?"), t_empty_q.query_slice(b"/empty?")), (Some(b"/empty".as_slice()), Some(b"".as_slice())));
+        assert_eq!(t_empty_q.query_pairs(b"/empty?").next(), None);
+
+        // Browser target leniency
+        let br_buf = b"/search?q=a[0]";
+        assert_eq!(parse_target_bytes(br_buf), Err(MalformedRequestTarget));
+        let t_br = parse_target_with_browser(br_buf, sp(0, br_buf.len() as u32), true).unwrap();
+        assert_eq!((t_br.form(), t_br.path_slice(br_buf), t_br.query_slice(br_buf)), (TargetForm::Origin, Some(b"/search".as_slice()), Some(b"q=a[0]".as_slice())));
+
+        // 2. Absolute-form targets
+        let abs1 = b"https://api.example.com:8443/v1/users?active=true";
+        let ta1 = parse_target_bytes(abs1).unwrap();
+        assert_eq!((ta1.form(), ta1.scheme_slice(abs1), ta1.host_slice(abs1), ta1.port()), (TargetForm::Absolute, Some(b"https".as_slice()), Some(b"api.example.com".as_slice()), Some(8443)));
+        assert_eq!(ta1.authority().unwrap().kind(), HostKind::RegName);
+        assert_eq!((ta1.path_slice(abs1), ta1.query_slice(abs1)), (Some(b"/v1/users".as_slice()), Some(b"active=true".as_slice())));
+
+        let abs_v6 = b"HTTP://[2001:db8::1]:8080/ws?k=v";
+        let ta_v6 = parse_target_bytes(abs_v6).unwrap();
+        let a_v6 = ta_v6.authority().unwrap();
+        assert_eq!((ta_v6.form(), ta_v6.scheme_slice(abs_v6), a_v6.kind(), a_v6.host_slice(abs_v6), a_v6.host_unbracketed(abs_v6), a_v6.port()), (TargetForm::Absolute, Some(b"HTTP".as_slice()), HostKind::Ipv6, b"[2001:db8::1]".as_slice(), b"2001:db8::1".as_slice(), Some(8080)));
+        assert_eq!((ta_v6.path_slice(abs_v6), ta_v6.query_slice(abs_v6)), (Some(b"/ws".as_slice()), Some(b"k=v".as_slice())));
+
+        let abs_no_path = b"http://127.0.0.1";
+        let ta_np = parse_target_bytes(abs_no_path).unwrap();
+        assert_eq!((ta_np.form(), ta_np.authority().unwrap().kind(), ta_np.host_slice(abs_no_path), ta_np.port(), ta_np.path_and_query()), (TargetForm::Absolute, HostKind::Ipv4, Some(b"127.0.0.1".as_slice()), None, None));
+
+        let abs_q_only = b"http://example.com?x=1";
+        let ta_qo = parse_target_bytes(abs_q_only).unwrap();
+        assert_eq!((ta_qo.path_slice(abs_q_only), ta_qo.query_slice(abs_q_only)), (Some(b"".as_slice()), Some(b"x=1".as_slice())));
+
+        let abs_empty_port = b"http://example.com:/x";
+        let ta_ep = parse_target_bytes(abs_empty_port).unwrap();
+        assert_eq!((ta_ep.host_slice(abs_empty_port), ta_ep.port(), ta_ep.path_slice(abs_empty_port)), (Some(b"example.com".as_slice()), None, Some(b"/x".as_slice())));
+
+        // 3. Authority-form targets (CONNECT)
+        for (raw, exp_kind, exp_host, exp_unb, exp_port) in [
+            (b"example.com:443".as_slice(), HostKind::RegName, b"example.com".as_slice(), b"example.com".as_slice(), 443u16),
+            (b"127.0.0.1:8080", HostKind::Ipv4, b"127.0.0.1", b"127.0.0.1", 8080),
+            (b"[::1]:443", HostKind::Ipv6, b"[::1]", b"::1", 443),
+            (b"[::ffff:192.0.2.1]:443", HostKind::Ipv6, b"[::ffff:192.0.2.1]", b"::ffff:192.0.2.1", 443),
+        ] {
+            let t = parse_target_bytes(raw).unwrap();
+            let a = t.authority().unwrap();
+            assert_eq!((t.form(), t.scheme_slice(raw), t.path_and_query(), a.kind(), a.host_slice(raw), a.host_unbracketed(raw), a.port()), (TargetForm::Authority, None, None, exp_kind, exp_host, exp_unb, Some(exp_port)));
+        }
+
+        // 4. Asterisk-form target (OPTIONS *)
+        let t_ast = parse_target_bytes(b"*").unwrap();
+        assert_eq!((t_ast.form(), t_ast.scheme_slice(b"*"), t_ast.authority(), t_ast.path_and_query()), (TargetForm::Asterisk, None, None, None));
+
+        // 5. Malformed targets & OOB spans
+        for bad in [b"".as_slice(), b"//evil.com/x", b"/a#frag", b"/a%zz", b"http:///x", b"http://0177.0.0.1/", b"1bad://a.com/", b"example.com", b"example.com:", b"example.com:65536", b"example.com:443/p", b"example.com:443?q=1"] {
+            assert_eq!(parse_target_bytes(bad), Err(MalformedRequestTarget), "expected error for {:?}", core::str::from_utf8(bad));
+        }
+        assert_eq!(parse_target(b"GET /", sp(99, 1)), Err(Parse(ParseError::Invalid)));
+        assert_eq!(parse_authority(b"Host", sp(99, 1)), Err(Parse(ParseError::Invalid)));
+        assert_eq!(parse_path_and_query(b"/a?b=1", sp(0, 6)).unwrap().query_slice(b"/a?b=1"), Some(b"b=1".as_slice()));
+        assert_eq!(parse_path_and_query(b"", sp(0, 0)), Err(MalformedRequestTarget));
+        assert_eq!(parse_path_and_query(b"/a#b", sp(0, 4)), Err(MalformedRequestTarget));
+
+        // 6. Authority parity with host_valid across all security test vectors
+        let ok_h = b"a a.b api.io localhost example.com dead.beef sub-1.Example.COM 123.example.com example.123.com a. example.com. example.com.:80 example.com.: a.com: example.com:0 example.com:65535 0.0.0.0 0.0.0.0:0 1.2.3.4:8080 10.0.0.1:00080 127.0.0.1 127.0.0.1: [::] [::1] [::1]: [::1]:443 [2001:db8::1] [::ffff:192.0.2.1]:443 foo_bar.example.com foo%20bar.example.com foo%2Fbar.com:8080";
+        let bad_h = b". .. .example.com example..com : :80 example.com:65536 example.com:000080 example.com:abc 0 0177.0.0.1 127.0.0.1. 127.0.0.256 0x7f.0.0.1 127.1 [ ] [] [::1]x [::1]:65536 [::1%eth0] [1::2::3] example.com/path user@example.com foo%00.com";
+        for h in toks(ok_h) {
+            assert!(host_valid(h));
+            let a = parse_authority_bytes(h).unwrap();
+            assert!(!a.host_slice(h).is_empty());
+        }
+        for h in toks(bad_h) {
+            assert!(!host_valid(h));
+            assert_eq!(parse_authority_bytes(h), Err(MalformedHost));
+        }
+        // Specific authority edge cases: trailing dot + empty port vs explicit port
+        let td_empty = parse_authority_bytes(b"example.com.:").unwrap();
+        assert_eq!((td_empty.host_slice(b"example.com.:"), td_empty.port(), td_empty.kind()), (b"example.com.".as_slice(), None, HostKind::RegName));
+        let td_port = parse_authority_bytes(b"example.com.:80").unwrap();
+        assert_eq!((td_port.host_slice(b"example.com.:80"), td_port.port(), td_port.kind()), (b"example.com.".as_slice(), Some(80), HostKind::RegName));
+        let v4_empty = parse_authority_bytes(b"127.0.0.1:").unwrap();
+        assert_eq!((v4_empty.host_slice(b"127.0.0.1:"), v4_empty.port(), v4_empty.kind()), (b"127.0.0.1".as_slice(), None, HostKind::Ipv4));
+        let v6_empty = parse_authority_bytes(b"[::1]:").unwrap();
+        assert_eq!((v6_empty.host_slice(b"[::1]:"), v6_empty.host_unbracketed(b"[::1]:"), v6_empty.port(), v6_empty.kind()), (b"[::1]".as_slice(), b"::1".as_slice(), None, HostKind::Ipv6));
+
+        // 7. QueryIter edge cases
+        fn qv(s: &[u8]) -> Vec<(&[u8], &[u8])> { QueryIter::new(s).collect() }
+        assert_eq!(qv(b""), vec![]);
+        assert_eq!(qv(b"&"), vec![]);
+        assert_eq!(qv(b"&&&"), vec![]);
+        assert_eq!(qv(b"flag"), vec![(b"flag".as_slice(), b"".as_slice())]);
+        assert_eq!(qv(b"a="), vec![(b"a".as_slice(), b"".as_slice())]);
+        assert_eq!(qv(b"=val"), vec![(b"".as_slice(), b"val".as_slice())]);
+        assert_eq!(qv(b"="), vec![(b"".as_slice(), b"".as_slice())]);
+        assert_eq!(qv(b"a=b=c"), vec![(b"a".as_slice(), b"b=c".as_slice())]);
+        assert_eq!(qv(b"&a=1&&flag&b=&=v&"), vec![(b"a".as_slice(), b"1".as_slice()), (b"flag", b""), (b"b", b""), (b"", b"v")]);
+        let mut qi = QueryIter::new(b"x=1");
+        assert_eq!(qi.next(), Some((b"x".as_slice(), b"1".as_slice())));
+        assert_eq!(qi.next(), None);
+        assert_eq!(qi.next(), None);
+
+        // 8. Convenience methods on SecureMetadata and SecureOutcome
+        let raw = b"GET /api/v1?x=1 HTTP/1.1\r\nHost: api.example.com:8443\r\n\r\n";
+        let cfg = SecureConfig::default();
+        let meta = req(raw, &cfg, 1, false).unwrap();
+        let ah = meta.parse_host(raw).unwrap().unwrap();
+        assert_eq!((ah.host_slice(raw), ah.port(), ah.kind()), (b"api.example.com".as_slice(), Some(8443), HostKind::RegName));
+        let (ms, ps) = rline(raw);
+        let outcome = SecureOutcome::_from_meta(raw.len(), ms, ps, 1, 1, meta);
+        let ot = outcome.parse_target(raw).unwrap();
+        assert_eq!((ot.form(), ot.path_slice(raw), ot.query_slice(raw)), (TargetForm::Origin, Some(b"/api/v1".as_slice()), Some(b"x=1".as_slice())));
+        assert_eq!(outcome.parse_host(raw).unwrap().unwrap(), ah);
+    }
+
+    #[test] fn known_header_classifier_and_index_suite() {
+        assert_eq!(KnownHeader::COUNT, 64);
+        assert_eq!(KnownHeader::ALL.len(), 64);
+
+        // 1. Round-trip every KnownHeader in lowercase, uppercase, and mixed case + mutation resistance
+        let mut seen = [false; KnownHeader::COUNT];
+        for &kh in &KnownHeader::ALL {
+            let idx = kh.index();
+            assert!(!seen[idx]);
+            seen[idx] = true;
+            let lower = kh.as_bytes();
+            let upper: Vec<u8> = lower.iter().map(u8::to_ascii_uppercase).collect();
+            let mixed: Vec<u8> = lower.iter().enumerate().map(|(i, &b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b }).collect();
+            assert_eq!(classify_known_header(lower), Some(kh));
+            assert_eq!(classify_known_header(&upper), Some(kh));
+            assert_eq!(classify_known_header(&mixed), Some(kh));
+
+            // Single-byte mutation at every position must NOT match
+            for pos in 0..lower.len() {
+                let mut mutated = lower.to_vec();
+                mutated[pos] = if lower[pos] == b'-' { b'\r' } else if lower[pos] == b'2' { 0x12 } else if lower[pos] == b'z' { b'y' } else { b'z' };
+                assert_ne!(classify_known_header(&mutated), Some(kh), "false positive on {:?}", mutated);
+            }
+        }
+        assert!(seen.iter().all(|&x| x));
+
+        // 2. Non-matching names across lengths and bit-5 collision candidates
+        for bad in [
+            b"".as_slice(), b"x", b"tx", b"agx", b"hosx", b"h\x0fst", b"rangx", b"accepX", b"upgradx", b"if\rmatch", b"forwardex",
+            b"connectiox", b"retry\rafter", b"content\rtype", b"authorizatiox", b"content\rlength", b"http\x12-settings",
+            b"accept\rencoding", b"content\rencoding", b"transfer\rencoding", b"proxy\rauthenticate", b"content\rdisposition",
+            b"x-custom-very-long-header-name-over-32-bytes",
+        ] {
+            assert_eq!(classify_known_header(bad), None, "unexpected match for {:?}", bad);
+        }
+
+        // 3. HeaderIndex: single, absent, duplicates, and >254 slots
+        let (buf, hs) = mk_pairs(&[
+            (b"Host", b"example.com"),
+            (b"Cookie", b"a=1"),
+            (b"X-Custom", b"foo"),
+            (b"cookie", b"b=2"),
+            (b"User-Agent", b"marb/1"),
+            (b"COOKIE", b"c=3"),
+        ]);
+        let idx = HeaderIndex::from_headers(&buf, &hs);
+        assert!(idx.contains(KnownHeader::Host) && !idx.has_multiple(KnownHeader::Host));
+        assert!(idx.contains(KnownHeader::Cookie) && idx.has_multiple(KnownHeader::Cookie));
+        assert!(!idx.contains(KnownHeader::Authorization) && !idx.has_multiple(KnownHeader::Authorization));
+        assert_eq!(idx.get(KnownHeader::Host, &buf, &hs), Some(b"example.com".as_slice()));
+        assert_eq!(idx.get(KnownHeader::Cookie, &buf, &hs), Some(b"a=1".as_slice()));
+        assert_eq!(idx.get(KnownHeader::UserAgent, &buf, &hs), Some(b"marb/1".as_slice()));
+        assert_eq!(idx.get(KnownHeader::Authorization, &buf, &hs), None);
+        assert_eq!(idx.get_all(KnownHeader::Host, &buf, &hs).collect::<Vec<_>>(), vec![b"example.com".as_slice()]);
+        assert_eq!(idx.get_all(KnownHeader::Cookie, &buf, &hs).collect::<Vec<_>>(), vec![b"a=1".as_slice(), b"b=2", b"c=3"]);
+        assert_eq!(idx.get_all(KnownHeader::Authorization, &buf, &hs).next(), None);
+
+        // 4. >254 slots: first occurrence at >=254, duplicate spanning <254 and >=254, and multiple >=254
+        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(275);
+        pairs.push((b"Accept", b"text/html"));
+        for _ in 0..255 { pairs.push((b"X-Pad", b"0")); }
+        pairs.push((b"Accept", b"application/json")); // slot 256 (dup of slot 0)
+        pairs.push((b"Referer", b"https://first.example")); // slot 257 (first >= 254)
+        pairs.push((b"Range", b"bytes=0-10")); // slot 258 (single >= 254)
+        pairs.push((b"Referer", b"https://second.example")); // slot 259 (dup >= 254)
+        let (big_buf, big_hs) = mk_pairs(&pairs);
+        let big_idx = HeaderIndex::from_headers(&big_buf, &big_hs);
+        assert!(big_idx.contains(KnownHeader::Accept) && big_idx.has_multiple(KnownHeader::Accept));
+        assert!(big_idx.contains(KnownHeader::Referer) && big_idx.has_multiple(KnownHeader::Referer));
+        assert!(big_idx.contains(KnownHeader::Range) && !big_idx.has_multiple(KnownHeader::Range));
+        assert_eq!(big_idx.get(KnownHeader::Accept, &big_buf, &big_hs), Some(b"text/html".as_slice()));
+        assert_eq!(big_idx.get_all(KnownHeader::Accept, &big_buf, &big_hs).collect::<Vec<_>>(), vec![b"text/html".as_slice(), b"application/json"]);
+        assert_eq!(big_idx.get(KnownHeader::Referer, &big_buf, &big_hs), Some(b"https://first.example".as_slice()));
+        assert_eq!(big_idx.get_all(KnownHeader::Referer, &big_buf, &big_hs).collect::<Vec<_>>(), vec![b"https://first.example".as_slice(), b"https://second.example"]);
+        assert_eq!(big_idx.get(KnownHeader::Range, &big_buf, &big_hs), Some(b"bytes=0-10".as_slice()));
+        assert_eq!(big_idx.get_all(KnownHeader::Range, &big_buf, &big_hs).collect::<Vec<_>>(), vec![b"bytes=0-10".as_slice()]);
+    }
 );

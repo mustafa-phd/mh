@@ -213,6 +213,8 @@ pub_structs! {
         }
         /// Returns `true` when both `Upgrade` and `Connection: upgrade` are present.
         pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
+        /// Parses the validated `Host` header span into an [`uri::Authority`], if present.
+        #[inline] pub fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> { self.host.map(|h| uri::parse_authority(buf, h)) }
     }
     /// `Complete` payload of `parse_request_secure`.
     #[non_exhaustive] struct SecureOutcome {
@@ -248,6 +250,12 @@ pub_structs! {
         pub const fn should_keep_alive(&self) -> bool { self.connection.persists(self.version) }
         /// Returns `true` when both `Upgrade` and `Connection: upgrade` are present.
         pub const fn is_protocol_upgrade(&self) -> bool { self.upgrade.is_some() && self.connection.has_upgrade() }
+        /// Parses the request-target span (`self.path`) into a zero-copy [`uri::ParsedTarget`].
+        #[inline] pub fn parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target(buf, self.path) }
+        /// Parses the request-target span (`self.path`) with configurable browser-target leniency.
+        #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+        /// Parses the validated `Host` header span into an [`uri::Authority`], if present.
+        #[inline] pub fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> { self.host.map(|h| uri::parse_authority(buf, h)) }
     }
     /// `Complete` payload of `parse_response_secure`.
     #[non_exhaustive] struct SecureResponseOutcome {
@@ -646,7 +654,10 @@ m!(items
     }
     #[inline(always)] fn span_bytes(buf: &[u8], s: Span) -> Result<&[u8], SecureError> { s.get(buf).ok_or(SecureError::Parse(ParseError::Invalid)) }
     #[inline(always)] fn parse_cl_le19(v: &[u8]) -> Option<u64> { v.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then_some(n * 10 + d as u64) }) }
-    fn parse_port(p: &[u8]) -> bool { p.len() <= 5 && parse_cl_le19(p).is_some_and(|n| n <= 65_535) }
+    #[inline] fn parse_port_opt(p: &[u8]) -> Option<Option<u16>> {
+        if p.is_empty() { return Some(None); }
+        (p.len() <= 5).then(|| parse_cl_le19(p).filter(|&n| n <= 65_535).map(|n| Some(n as u16))).flatten()
+    }
     /// Parses a Content-Length value (digits only, checked arithmetic; leading zeros accepted).
     #[inline] pub fn parse_content_length(value: &[u8]) -> Option<u64> {
         match value.len() { 0 => None, 1..=19 => parse_cl_le19(value), _ => value.iter().try_fold(0u64, |n, &b| { let d = b.wrapping_sub(b'0'); (d <= 9).then(|| n.checked_mul(10)?.checked_add(d as u64)).flatten() }) }
@@ -763,7 +774,7 @@ m!(items
         };
         !s[ls].is_ascii_digit()
     }
-    #[inline(never)] fn host_valid_digit_end(value: &[u8]) -> bool {
+    #[inline(never)] fn host_valid_digit_end(value: &[u8]) -> Option<(usize, Option<u16>, uri::HostKind)> {
         let l = value.len();
         if value[0] == b'[' { return host_valid_slow(value); }
         let (mut i, mut port, mut mul, mut col) = (l, 0u32, 1u32, None);
@@ -776,31 +787,37 @@ m!(items
             if d > 9 { break; }
             (port, mul) = (port + (d as u32) * mul, mul * 10);
         }
-        let h = match col { Some(c) if c == 0 || port > 65_535 => return false, Some(c) => &value[..c], None => value };
-        if h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(h) { return true; }
-        host_fast_ok(h) || host_valid_slow(value)
+        let (h, p) = match col { Some(c) if c == 0 || port > 65_535 => return None, Some(c) => (&value[..c], Some(port as u16)), None => (value, None) };
+        if h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(h) { return Some((h.len(), p, uri::HostKind::Ipv4)); }
+        if host_fast_ok(h) { return Some((h.len(), p, uri::HostKind::RegName)); }
+        host_valid_slow(value)
+    }
+    #[inline(always)] fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, uri::HostKind)> {
+        let l = value.len();
+        if l == 0 || l > 255 { return None; }
+        if value[l - 1].is_ascii_digit() { return host_valid_digit_end(value); }
+        if host_fast_ok(value) { return Some((l, None, uri::HostKind::RegName)); }
+        host_valid_slow(value)
     }
     /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986.
-    #[inline(never)] pub fn host_valid(value: &[u8]) -> bool {
-        let l = value.len();
-        if l == 0 || l > 255 { return false; }
-        if value[l - 1].is_ascii_digit() { return host_valid_digit_end(value); }
-        host_fast_ok(value) || host_valid_slow(value)
-    }
-    #[cold] #[inline(never)] fn host_valid_slow(v: &[u8]) -> bool {
+    #[inline(never)] pub fn host_valid(value: &[u8]) -> bool { parse_host_parts(value).is_some() }
+    #[cold] #[inline(never)] fn host_valid_slow(v: &[u8]) -> Option<(usize, Option<u16>, uri::HostKind)> {
         if v[0] == b'[' {
-            let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false };
-            return ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..])));
+            let c = v.iter().position(|&b| b == b']').filter(|&c| c > 1)?;
+            if !ipv6_valid(&v[1..c]) { return None; }
+            let port = if c + 1 == v.len() { None } else if v[c + 1] == b':' { parse_port_opt(&v[c + 2..])? } else { return None };
+            return Some((c + 1, port, uri::HostKind::Ipv6));
         }
-        let (hp, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
-        if pp.is_some_and(|p| !parse_port(p)) || hp.is_empty() { return false; }
-        let has_trailing_dot = hp.len() > 1 && hp.ends_with(b".");
-        let hp = if has_trailing_dot { &hp[..hp.len() - 1] } else { hp };
+        let (hp_orig, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
+        let port = match pp { Some(p) => parse_port_opt(p)?, None => None };
+        if hp_orig.is_empty() { return None; }
+        let has_trailing_dot = hp_orig.len() > 1 && hp_orig.ends_with(b".");
+        let hp = if has_trailing_dot { &hp_orig[..hp_orig.len() - 1] } else { hp_orig };
         let (mut vals, mut n, mut num, mut dec, mut lnum) = ([0u64; 4], 0usize, true, true, false);
         for l in hp.split(|&b| b == b'.') {
-            if !(1..=63).contains(&l.len()) { return false; }
+            if !(1..=63).contains(&l.len()) { return None; }
             let mut i = 0;
-            while i < l.len() { let b = l[i]; i += if b == b'%' && hex2_non_ctl(l, i) { 3 } else if is_unres(b) { 1 } else { return false }; }
+            while i < l.len() { let b = l[i]; i += if b == b'%' && hex2_non_ctl(l, i) { 3 } else if is_unres(b) { 1 } else { return None }; }
             let hex = l.len() >= 2 && l[0] == b'0' && (l[1] | 0x20) == b'x';
             let (r, d, id) = if hex { (16u32, &l[2..], false) } else if l.len() > 1 && l[0] == b'0' { (8, l, false) } else { (10, l, true) };
             let p = (!d.is_empty()).then(|| d.iter().try_fold(0u64, |a, &b| a.checked_mul(r as u64)?.checked_add((b as char).to_digit(r)? as u64))).flatten();
@@ -810,7 +827,7 @@ m!(items
         }
         let aton = num && n <= 4 && vals[..n - 1].iter().all(|&x| x <= 255) && vals[n - 1] < 256u64.pow((5 - n) as u32);
         let ok4 = !has_trailing_dot && n == 4 && num && dec && vals.iter().all(|&x| x <= 255);
-        !(aton && !(n == 4 && dec)) && !(lnum && !ok4)
+        (!(aton && !(n == 4 && dec)) && !(lnum && !ok4)).then_some((hp_orig.len(), port, if ok4 { uri::HostKind::Ipv4 } else { uri::HostKind::RegName }))
     }
     #[inline] fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize);
@@ -892,29 +909,81 @@ m!(items
         let p: &[u8] = if sch.eq_ignore_ascii_case(b"http") { b":80" } else if sch.eq_ignore_ascii_case(b"https") { b":443" } else { return h };
         h.strip_suffix(p).filter(|r| !r.is_empty()).unwrap_or(h)
     }
+    #[inline(always)] fn split_pq_unchecked(s: &[u8], base_off: u32) -> uri::PathAndQuery {
+        match s.iter().position(|&b| b == b'?') {
+            Some(q) => uri::PathAndQuery { path: Span { off: base_off, len: q as u32 }, query: Some(Span { off: base_off + q as u32 + 1, len: (s.len() - q - 1) as u32 }) },
+            None => uri::PathAndQuery { path: Span { off: base_off, len: s.len() as u32 }, query: None },
+        }
+    }
+    #[inline(always)] fn origin_target_valid(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
+        len == 1 || (buf[off + 1] != b'/' && pchar_in_buf(buf, off, len, br))
+    }
+    #[cold] #[inline(never)] fn parse_target_non_origin(ps: &[u8], base_off: u32, br: bool) -> Result<(uri::ParsedTarget, usize, usize), SecureError> {
+        let bad = SecureError::MalformedRequestTarget;
+        if ps == b"*" {
+            return Ok((uri::ParsedTarget { form: uri::TargetForm::Asterisk, scheme: None, authority: None, path_and_query: None }, 0, 0));
+        }
+        if let Some(ss) = ps.windows(3).position(|w| w == b"://") {
+            let sch = &ps[..ss];
+            m!(ok scheme_valid(sch), bad);
+            let a_start = ss + 3;
+            let a_end = ps[a_start..].iter().position(|&b| b == b'/' || b == b'?').map_or(ps.len(), |d| a_start + d);
+            let auth = &ps[a_start..a_end];
+            let (host_len, port, kind) = parse_host_parts(auth).ok_or(bad)?;
+            let rest = &ps[a_end..];
+            m!(ok pchar_in_buf(rest, 0, rest.len(), br), bad);
+            let pq = (!rest.is_empty()).then(|| split_pq_unchecked(rest, base_off + a_end as u32));
+            return Ok((
+                uri::ParsedTarget {
+                    form: uri::TargetForm::Absolute,
+                    scheme: Some(Span { off: base_off, len: ss as u32 }),
+                    authority: Some(uri::Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }),
+                    path_and_query: pq,
+                },
+                a_start,
+                a_end,
+            ));
+        }
+        m!(ok !ps.contains(&b'/') && !ps.contains(&b'?'), bad);
+        let (host_len, port, kind) = parse_host_parts(ps).ok_or(bad)?;
+        m!(ok port.is_some(), bad);
+        Ok((
+            uri::ParsedTarget {
+                form: uri::TargetForm::Authority,
+                scheme: None,
+                authority: Some(uri::Authority { host: Span { off: base_off, len: host_len as u32 }, port, kind }),
+                path_and_query: None,
+            },
+            0,
+            ps.len(),
+        ))
+    }
     #[inline(always)] fn validate_target(buf: &[u8], m: &[u8], p: Span, hs: Option<Span>, max_t: usize, br: bool) -> Result<(), SecureError> {
         let ps = span_bytes(buf, p)?;
         m!(ok !ps.is_empty(), SecureError::MalformedRequestTarget);
         m!(ok ps.len() <= max_t, SecureError::TargetTooLarge);
         if ps[0] != b'/' { return validate_target_non_origin(buf, m, ps, hs, br); }
-        m!(ok m != b"CONNECT" && (ps.len() == 1 || (ps[1] != b'/' && pchar_in_buf(buf, p.off as usize, ps.len(), br))), SecureError::MalformedRequestTarget);
+        m!(ok m != b"CONNECT" && origin_target_valid(buf, p.off as usize, ps.len(), br), SecureError::MalformedRequestTarget);
         Ok(())
     }
     #[cold] #[inline(never)] fn validate_target_non_origin(buf: &[u8], m: &[u8], ps: &[u8], hs: Option<Span>, br: bool) -> Result<(), SecureError> {
         let bad = SecureError::MalformedRequestTarget;
-        if ps == b"*" { m!(ok m == b"OPTIONS", bad); return Ok(()); }
-        if let Some(ss) = ps.windows(3).position(|w| w == b"://") {
-            let sch = &ps[..ss];
-            m!(ok scheme_valid(sch) && m != b"CONNECT", bad);
-            let ae = ps[ss + 3..].iter().position(|&b| b == b'/' || b == b'?').map_or(ps.len(), |d| ss + 3 + d);
-            let auth = &ps[ss + 3..ae];
-            m!(ok !auth.is_empty() && host_valid(auth), bad);
-            if let Some(h) = hs { m!(ok strip_def_port(auth, sch).eq_ignore_ascii_case(strip_def_port(span_bytes(buf, h)?, sch)), SecureError::HostAuthorityMismatch); }
-            m!(ok pchar_in_buf(&ps[ae..], 0, ps.len() - ae, br), bad);
-            return Ok(());
+        let (parsed, a_start, a_end) = parse_target_non_origin(ps, 0, br)?;
+        match parsed.form {
+            uri::TargetForm::Asterisk => { m!(ok m == b"OPTIONS", bad); }
+            uri::TargetForm::Absolute => {
+                m!(ok m != b"CONNECT", bad);
+                if let Some(h) = hs {
+                    let sch = parsed.scheme.map_or(b"".as_slice(), |s| s.as_slice(ps));
+                    m!(ok strip_def_port(&ps[a_start..a_end], sch).eq_ignore_ascii_case(strip_def_port(span_bytes(buf, h)?, sch)), SecureError::HostAuthorityMismatch);
+                }
+            }
+            uri::TargetForm::Authority => {
+                m!(ok m == b"CONNECT", bad);
+                if let Some(h) = hs { m!(ok ps.eq_ignore_ascii_case(span_bytes(buf, h)?), SecureError::HostAuthorityMismatch); }
+            }
+            uri::TargetForm::Origin => {}
         }
-        m!(ok !ps.contains(&b'/') && !ps.contains(&b'?') && m == b"CONNECT" && host_valid(ps) && has_non_empty_port(ps), bad);
-        if let Some(h) = hs { m!(ok ps.eq_ignore_ascii_case(span_bytes(buf, h)?), SecureError::HostAuthorityMismatch); }
         Ok(())
     }
     #[cold] #[inline(never)] fn value_control_free_slow(value: &[u8]) -> bool {
@@ -1480,3 +1549,630 @@ hs_items! {
         Ok(total)
     }
 }
+
+/// Zero-copy, allocation-free RFC 9112 §3.2 request-target and RFC 3986 authority parser.
+///
+/// ```
+/// use marbhttp_header_secure::uri::{parse_authority_bytes, parse_target_bytes, HostKind, TargetForm};
+/// let t = parse_target_bytes(b"/items/42?sort=asc&limit=10").unwrap();
+/// assert_eq!((t.form(), t.path_slice(b"/items/42?sort=asc&limit=10"), t.query_slice(b"/items/42?sort=asc&limit=10")), (TargetForm::Origin, Some(b"/items/42".as_slice()), Some(b"sort=asc&limit=10".as_slice())));
+/// let a = parse_authority_bytes(b"[::1]:8443").unwrap();
+/// assert_eq!((a.kind(), a.host_slice(b"[::1]:8443"), a.host_unbracketed(b"[::1]:8443"), a.port()), (HostKind::Ipv6, b"[::1]".as_slice(), b"::1".as_slice(), Some(8443)));
+/// ```
+pub mod uri {
+    use crate::{origin_target_valid, parse_host_parts, parse_target_non_origin, pchar_in_buf, span_bytes, split_pq_unchecked, SecureError, Span};
+
+    /// RFC 9112 §3.2 HTTP/1.1 request-target syntax form.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TargetForm {
+        /// Origin-form request-target (e.g. `/path?query`).
+        Origin,
+        /// Absolute-form request-target (e.g. `http://example.com:8080/path?query`).
+        Absolute,
+        /// Authority-form request-target for `CONNECT` (e.g. `example.com:443`).
+        Authority,
+        /// Asterisk-form request-target for `OPTIONS` (`*`).
+        Asterisk,
+    }
+
+    /// Classification of an RFC 3986 authority host component.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HostKind {
+        /// Bracketed IPv6 literal (e.g. `[::1]`).
+        Ipv6,
+        /// Canonical dotted-quad IPv4 address (e.g. `127.0.0.1`).
+        Ipv4,
+        /// Registered domain name or percent-encoded reg-name (e.g. `example.com`).
+        RegName,
+    }
+
+    /// Zero-copy parsed RFC 3986 authority (`host[:port]`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Authority {
+        /// Span of the host component (includes `[` and `]` for [`HostKind::Ipv6`]).
+        pub host: Span,
+        /// Optional parsed 16-bit TCP port (`None` when absent or empty `host:`).
+        pub port: Option<u16>,
+        /// Syntax classification of `host`.
+        pub kind: HostKind,
+    }
+
+    impl Authority {
+        /// Returns the host byte slice from `buf` (includes brackets for IPv6 literals).
+        #[inline]
+        pub fn host_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+            self.host.as_slice(buf)
+        }
+        /// Returns the host byte slice with surrounding `[` and `]` stripped for [`HostKind::Ipv6`].
+        #[inline]
+        pub fn host_unbracketed<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+            let s = self.host.as_slice(buf);
+            if matches!(self.kind, HostKind::Ipv6) && s.len() >= 2 {
+                &s[1..s.len() - 1]
+            } else {
+                s
+            }
+        }
+        /// Returns the parsed 16-bit port number, if present.
+        #[inline]
+        pub const fn port(&self) -> Option<u16> {
+            self.port
+        }
+        /// Returns the [`HostKind`] classification of this authority.
+        #[inline]
+        pub const fn kind(&self) -> HostKind {
+            self.kind
+        }
+    }
+
+    /// Zero-copy split of a validated path and optional query string (excluding `?`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PathAndQuery {
+        /// Span of the path component before `?` (or the entire slice when no `?` is present).
+        pub path: Span,
+        /// Span of the query component after `?`, if `?` was present.
+        pub query: Option<Span>,
+    }
+
+    impl PathAndQuery {
+        /// Returns the path byte slice from `buf`.
+        #[inline]
+        pub fn path_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+            self.path.as_slice(buf)
+        }
+        /// Returns the raw query byte slice (without leading `?`) from `buf`, if present.
+        #[inline]
+        pub fn query_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> {
+            self.query.map(|q| q.as_slice(buf))
+        }
+        /// Returns a zero-allocation iterator over `(key, value)` byte slice pairs in the query string.
+        #[inline]
+        pub fn query_pairs<'a>(&self, buf: &'a [u8]) -> QueryIter<'a> {
+            QueryIter::new(self.query_slice(buf).unwrap_or(b""))
+        }
+    }
+
+    /// Zero-copy parsed RFC 9112 §3.2 HTTP/1.1 request-target.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ParsedTarget {
+        /// Classified RFC 9112 request-target form.
+        pub form: TargetForm,
+        /// Scheme span for [`TargetForm::Absolute`] (e.g. `http` or `https`).
+        pub scheme: Option<Span>,
+        /// Authority component for [`TargetForm::Absolute`] and [`TargetForm::Authority`].
+        pub authority: Option<Authority>,
+        /// Path and optional query component for [`TargetForm::Origin`] and [`TargetForm::Absolute`].
+        pub path_and_query: Option<PathAndQuery>,
+    }
+
+    impl ParsedTarget {
+        /// Returns the classified [`TargetForm`].
+        #[inline]
+        pub const fn form(&self) -> TargetForm {
+            self.form
+        }
+        /// Returns the scheme byte slice from `buf` for [`TargetForm::Absolute`].
+        #[inline]
+        pub fn scheme_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> {
+            self.scheme.map(|s| s.as_slice(buf))
+        }
+        /// Returns the parsed [`Authority`], if present.
+        #[inline]
+        pub const fn authority(&self) -> Option<Authority> {
+            self.authority
+        }
+        /// Returns the host byte slice from `buf`, if an authority is present.
+        #[inline]
+        pub fn host_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> {
+            self.authority.map(|a| a.host_slice(buf))
+        }
+        /// Returns the parsed port number, if an authority with a port is present.
+        #[inline]
+        pub const fn port(&self) -> Option<u16> {
+            match self.authority {
+                Some(a) => a.port,
+                None => None,
+            }
+        }
+        /// Returns the [`PathAndQuery`] view, if present.
+        #[inline]
+        pub const fn path_and_query(&self) -> Option<PathAndQuery> {
+            self.path_and_query
+        }
+        /// Returns the path byte slice from `buf`, if a path component is present.
+        #[inline]
+        pub fn path_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> {
+            self.path_and_query.map(|pq| pq.path_slice(buf))
+        }
+        /// Returns the raw query byte slice (without leading `?`) from `buf`, if present.
+        #[inline]
+        pub fn query_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> {
+            self.path_and_query.and_then(|pq| pq.query_slice(buf))
+        }
+        /// Returns a zero-allocation iterator over `(key, value)` byte slice pairs in the query string.
+        #[inline]
+        pub fn query_pairs<'a>(&self, buf: &'a [u8]) -> QueryIter<'a> {
+            QueryIter::new(self.query_slice(buf).unwrap_or(b""))
+        }
+    }
+
+    /// Zero-allocation iterator yielding raw `(key, value)` byte slice pairs from an `&`-delimited query string.
+    ///
+    /// Skips empty segments caused by leading, trailing, or consecutive `&` delimiters.
+    /// Pairs without `=` yield `(pair, b"")`; pairs starting with `=` yield `(b"", value)`.
+    #[derive(Clone, Debug)]
+    pub struct QueryIter<'a> {
+        rest: &'a [u8],
+    }
+
+    impl<'a> QueryIter<'a> {
+        /// Creates a [`QueryIter`] over a raw query byte slice (without leading `?`).
+        #[inline]
+        pub const fn new(query: &'a [u8]) -> Self {
+            Self { rest: query }
+        }
+    }
+
+    impl<'a> Iterator for QueryIter<'a> {
+        type Item = (&'a [u8], &'a [u8]);
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            loop {
+                if self.rest.is_empty() {
+                    return None;
+                }
+                let (seg, next) = match self.rest.iter().position(|&b| b == b'&') {
+                    Some(i) => (&self.rest[..i], &self.rest[i + 1..]),
+                    None => (self.rest, b"".as_slice()),
+                };
+                self.rest = next;
+                if seg.is_empty() {
+                    continue;
+                }
+                return Some(match seg.iter().position(|&b| b == b'=') {
+                    Some(eq) => (&seg[..eq], &seg[eq + 1..]),
+                    None => (seg, b"".as_slice()),
+                });
+            }
+        }
+    }
+    impl core::iter::FusedIterator for QueryIter<'_> {}
+
+    /// Parses and validates an RFC 3986 authority (`Host` header or URI authority) at `span` in `buf`.
+    #[inline]
+    pub fn parse_authority(buf: &[u8], span: Span) -> Result<Authority, SecureError> {
+        let s = span_bytes(buf, span)?;
+        let (host_len, port, kind) = parse_host_parts(s).ok_or(SecureError::MalformedHost)?;
+        Ok(Authority { host: Span { off: span.off, len: host_len as u32 }, port, kind })
+    }
+
+    /// Convenience wrapper around [`parse_authority`] for a standalone byte slice (`off = 0`).
+    #[inline]
+    pub fn parse_authority_bytes(bytes: &[u8]) -> Result<Authority, SecureError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedHost)?;
+        parse_authority(bytes, Span { off: 0, len })
+    }
+
+    /// Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency.
+    #[inline]
+    pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
+        let ps = span_bytes(buf, span)?;
+        if ps.is_empty() {
+            return Err(SecureError::MalformedRequestTarget);
+        }
+        if ps[0] == b'/' {
+            if !origin_target_valid(buf, span.off as usize, ps.len(), allow_browser_target) {
+                return Err(SecureError::MalformedRequestTarget);
+            }
+            return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(split_pq_unchecked(ps, span.off)) });
+        }
+        parse_target_non_origin(ps, span.off, allow_browser_target).map(|(t, _, _)| t)
+    }
+
+    /// Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules.
+    #[inline]
+    pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> {
+        parse_target_with_browser(buf, span, false)
+    }
+
+    /// Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`).
+    #[inline]
+    pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)?;
+        parse_target(bytes, Span { off: 0, len })
+    }
+
+    /// Validates and splits a path-and-query span in `buf` into [`PathAndQuery`].
+    #[inline]
+    pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, SecureError> {
+        let ps = span_bytes(buf, span)?;
+        if ps.is_empty() || !pchar_in_buf(buf, span.off as usize, ps.len(), false) {
+            return Err(SecureError::MalformedRequestTarget);
+        }
+        Ok(split_pq_unchecked(ps, span.off))
+    }
+}
+
+macro_rules! define_known_headers {
+    ($($v:ident => $name:literal),* $(,)?) => {
+        /// Standard RFC 9110 HTTP request and response header names for O(1) indexed lookup via [`HeaderIndex`].
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum KnownHeader {
+            $(#[doc = concat!("The `", $name, "` header.")] $v,)*
+        }
+        impl KnownHeader {
+            /// Total number of [`KnownHeader`] variants (`64`).
+            pub const COUNT: usize = [$(Self::$v,)*].len();
+            /// All [`KnownHeader`] variants in discriminant order.
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
+            const NAMES: [&'static str; Self::COUNT] = [$($name,)*];
+            /// Returns the canonical lowercase HTTP header name as a `&'static str`.
+            #[inline(always)] pub const fn as_str(self) -> &'static str { Self::NAMES[self as usize] }
+            /// Returns the canonical lowercase HTTP header name as a byte slice.
+            #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { self.as_str().as_bytes() }
+            /// Returns the compact `0..64` table index for this header.
+            #[inline(always)] pub const fn index(self) -> usize { self as usize }
+        }
+    };
+}
+
+define_known_headers! {
+    Host => "host",
+    Connection => "connection",
+    ContentLength => "content-length",
+    TransferEncoding => "transfer-encoding",
+    Upgrade => "upgrade",
+    Expect => "expect",
+    Http2Settings => "http2-settings",
+    Accept => "accept",
+    AcceptCharset => "accept-charset",
+    AcceptEncoding => "accept-encoding",
+    AcceptLanguage => "accept-language",
+    AcceptRanges => "accept-ranges",
+    AccessControlAllowCredentials => "access-control-allow-credentials",
+    AccessControlAllowHeaders => "access-control-allow-headers",
+    AccessControlAllowMethods => "access-control-allow-methods",
+    AccessControlAllowOrigin => "access-control-allow-origin",
+    AccessControlExposeHeaders => "access-control-expose-headers",
+    AccessControlMaxAge => "access-control-max-age",
+    AccessControlRequestHeaders => "access-control-request-headers",
+    AccessControlRequestMethod => "access-control-request-method",
+    Age => "age",
+    Allow => "allow",
+    AltSvc => "alt-svc",
+    Authorization => "authorization",
+    CacheControl => "cache-control",
+    ContentDisposition => "content-disposition",
+    ContentEncoding => "content-encoding",
+    ContentLanguage => "content-language",
+    ContentLocation => "content-location",
+    ContentRange => "content-range",
+    ContentType => "content-type",
+    Cookie => "cookie",
+    Date => "date",
+    ETag => "etag",
+    Expires => "expires",
+    Forwarded => "forwarded",
+    From => "from",
+    IfMatch => "if-match",
+    IfModifiedSince => "if-modified-since",
+    IfNoneMatch => "if-none-match",
+    IfRange => "if-range",
+    IfUnmodifiedSince => "if-unmodified-since",
+    LastModified => "last-modified",
+    Link => "link",
+    Location => "location",
+    MaxForwards => "max-forwards",
+    Origin => "origin",
+    Pragma => "pragma",
+    ProxyAuthenticate => "proxy-authenticate",
+    ProxyAuthorization => "proxy-authorization",
+    Range => "range",
+    Referer => "referer",
+    RetryAfter => "retry-after",
+    Server => "server",
+    SetCookie => "set-cookie",
+    StrictTransportSecurity => "strict-transport-security",
+    Te => "te",
+    Trailer => "trailer",
+    UserAgent => "user-agent",
+    Vary => "vary",
+    Via => "via",
+    WwwAuthenticate => "www-authenticate",
+    XForwardedFor => "x-forwarded-for",
+    XForwardedProto => "x-forwarded-proto",
+}
+
+/// Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive).
+///
+/// Uses length-bucketed constant-time candidate selection followed by exact ASCII case-insensitive
+/// verification so non-matching names of the same length never produce false positives.
+#[inline]
+pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
+    use KnownHeader::*;
+    let cand = match name.len() {
+        2 => Te,
+        3 => match name[0] | 0x20 {
+            b'a' => Age,
+            b'v' => Via,
+            _ => return None,
+        },
+        4 => {
+            let w = m!(le u32, name, 0) | 0x2020_2020;
+            return match w {
+                x if x == u32::from_le_bytes(*b"host") => Some(Host),
+                x if x == u32::from_le_bytes(*b"date") => Some(Date),
+                x if x == u32::from_le_bytes(*b"etag") => Some(ETag),
+                x if x == u32::from_le_bytes(*b"from") => Some(From),
+                x if x == u32::from_le_bytes(*b"link") => Some(Link),
+                x if x == u32::from_le_bytes(*b"vary") => Some(Vary),
+                _ => None,
+            };
+        }
+        5 => match name[0] | 0x20 {
+            b'a' => Allow,
+            b'r' => Range,
+            _ => return None,
+        },
+        6 => match name[0] | 0x20 {
+            b'a' => Accept,
+            b'c' => Cookie,
+            b'e' => Expect,
+            b'o' => Origin,
+            b'p' => Pragma,
+            b's' => Server,
+            _ => return None,
+        },
+        7 => match name[0] | 0x20 {
+            b'a' => AltSvc,
+            b'e' => Expires,
+            b'r' => Referer,
+            b't' => Trailer,
+            b'u' => Upgrade,
+            _ => return None,
+        },
+        8 => match name[3] | 0x20 {
+            b'a' => Location,
+            b'm' => IfMatch,
+            b'r' => IfRange,
+            _ => return None,
+        },
+        9 => Forwarded,
+        10 => match name[0] | 0x20 {
+            b'c' => Connection,
+            b's' => SetCookie,
+            b'u' => UserAgent,
+            _ => return None,
+        },
+        11 => RetryAfter,
+        12 => match name[0] | 0x20 {
+            b'c' => ContentType,
+            b'm' => MaxForwards,
+            _ => return None,
+        },
+        13 => match (name[0] | 0x20, name[1] | 0x20) {
+            (b'a', b'c') => AcceptRanges,
+            (b'a', b'u') => Authorization,
+            (b'c', b'a') => CacheControl,
+            (b'c', b'o') => ContentRange,
+            (b'i', b'f') => IfNoneMatch,
+            (b'l', b'a') => LastModified,
+            _ => return None,
+        },
+        14 => match name[0] | 0x20 {
+            b'a' => AcceptCharset,
+            b'c' => ContentLength,
+            b'h' => Http2Settings,
+            _ => return None,
+        },
+        15 => match name[7] | 0x20 {
+            b'e' => AcceptEncoding,
+            b'l' => AcceptLanguage,
+            b'r' => XForwardedFor,
+            _ => return None,
+        },
+        16 => match (name[0] | 0x20, name[8] | 0x20, name[9] | 0x20) {
+            (b'c', b'e', b'n') => ContentEncoding,
+            (b'c', b'l', b'a') => ContentLanguage,
+            (b'c', b'l', b'o') => ContentLocation,
+            (b'w', b'e', b'n') => WwwAuthenticate,
+            _ => return None,
+        },
+        17 => match name[0] | 0x20 {
+            b'i' => IfModifiedSince,
+            b't' => TransferEncoding,
+            b'x' => XForwardedProto,
+            _ => return None,
+        },
+        18 => ProxyAuthenticate,
+        19 => match name[0] | 0x20 {
+            b'c' => ContentDisposition,
+            b'i' => IfUnmodifiedSince,
+            b'p' => ProxyAuthorization,
+            _ => return None,
+        },
+        22 => AccessControlMaxAge,
+        25 => StrictTransportSecurity,
+        27 => AccessControlAllowOrigin,
+        28 => match name[21] | 0x20 {
+            b'h' => AccessControlAllowHeaders,
+            b'm' => AccessControlAllowMethods,
+            _ => return None,
+        },
+        29 => match name[15] | 0x20 {
+            b'e' => AccessControlExposeHeaders,
+            b'r' => AccessControlRequestMethod,
+            _ => return None,
+        },
+        30 => AccessControlRequestHeaders,
+        32 => AccessControlAllowCredentials,
+        _ => return None,
+    };
+    name.eq_ignore_ascii_case(cand.as_bytes()).then_some(cand)
+}
+
+const INDEX_EMPTY: u8 = 0xFF;
+const INDEX_OVERFLOW: u8 = 0xFE;
+
+/// Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values (72 bytes).
+///
+/// Stores the first slot index (`0..=253`, `0xFE` when first occurrence is at slot `>= 254`, or
+/// `0xFF` when absent) for each of the 64 [`KnownHeader`] variants, plus a 64-bit duplicate mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderIndex {
+    slots: [u8; KnownHeader::COUNT],
+    multi: u64,
+}
+
+impl Default for HeaderIndex {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl HeaderIndex {
+    /// Creates an empty [`HeaderIndex`] with no headers recorded.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { slots: [INDEX_EMPTY; KnownHeader::COUNT], multi: 0 }
+    }
+
+    /// Records a [`KnownHeader`] occurrence at slot `slot_idx`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
+        let k = header.index();
+        if self.slots[k] == INDEX_EMPTY {
+            self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW };
+        } else {
+            self.multi |= 1u64 << k;
+        }
+    }
+
+    /// Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`.
+    #[inline]
+    pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
+        let mut idx = Self::empty();
+        for (i, h) in headers.iter().enumerate() {
+            if let Some(name) = h.name.get(buf) {
+                if h.value.get(buf).is_some() {
+                    if let Some(kh) = classify_known_header(name) {
+                        idx.record_slot(kh, i);
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    /// Returns `true` in O(1) if `header` was observed at least once.
+    #[inline(always)]
+    pub const fn contains(&self, header: KnownHeader) -> bool {
+        self.slots[header as usize] != INDEX_EMPTY
+    }
+
+    /// Returns `true` in O(1) if `header` was observed two or more times.
+    #[inline(always)]
+    pub const fn has_multiple(&self, header: KnownHeader) -> bool {
+        (self.multi & (1u64 << (header as u8))) != 0
+    }
+
+    /// Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow).
+    #[inline]
+    pub fn get_span(&self, header: KnownHeader, buf: &[u8], headers: &[Header]) -> Option<Span> {
+        let slot = self.slots[header.index()];
+        if slot == INDEX_EMPTY {
+            return None;
+        }
+        if slot < INDEX_OVERFLOW {
+            let h = headers.get(slot as usize)?;
+            return h.value.get(buf).map(|_| h.value);
+        }
+        let target = header.as_bytes();
+        headers
+            .get(INDEX_OVERFLOW as usize..)?
+            .iter()
+            .find_map(|h| (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| n.eq_ignore_ascii_case(target)) && h.value.get(buf).is_some()).then_some(h.value))
+    }
+
+    /// Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow).
+    #[inline]
+    pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> {
+        self.get_span(header, buf, headers).and_then(|s| s.get(buf))
+    }
+
+    /// Returns a zero-allocation iterator over all value byte slices matching `header`.
+    ///
+    /// Absent headers terminate in O(1); single-occurrence headers at slot `< 254` yield in O(1)
+    /// without scanning; duplicate headers start scanning directly from the first known slot.
+    #[inline]
+    pub fn get_all<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
+        let slot = self.slots[header.index()];
+        if slot == INDEX_EMPTY {
+            return IndexedHeaderValuesIter { buf, headers, pos: headers.len(), target: header.as_bytes(), scan_rest: false, first_direct: false };
+        }
+        if slot < INDEX_OVERFLOW {
+            return IndexedHeaderValuesIter { buf, headers, pos: slot as usize, target: header.as_bytes(), scan_rest: self.has_multiple(header), first_direct: true };
+        }
+        IndexedHeaderValuesIter { buf, headers, pos: (INDEX_OVERFLOW as usize).min(headers.len()), target: header.as_bytes(), scan_rest: true, first_direct: false }
+    }
+}
+
+/// Zero-allocation iterator yielding all header value slices matching a [`KnownHeader`] via [`HeaderIndex`].
+#[derive(Clone, Debug)]
+pub struct IndexedHeaderValuesIter<'a> {
+    buf: &'a [u8],
+    headers: &'a [Header],
+    pos: usize,
+    target: &'static [u8],
+    scan_rest: bool,
+    first_direct: bool,
+}
+
+impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
+    type Item = &'a [u8];
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.first_direct {
+            self.first_direct = false;
+            let val = self.headers.get(self.pos).and_then(|h| h.value.get(self.buf));
+            self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() };
+            if val.is_some() {
+                return val;
+            }
+        }
+        while self.pos < self.headers.len() {
+            let h = &self.headers[self.pos];
+            self.pos += 1;
+            if h.name.len as usize == self.target.len() && h.name.get(self.buf).is_some_and(|n| n.eq_ignore_ascii_case(self.target)) {
+                if let Some(v) = h.value.get(self.buf) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+}
+impl core::iter::FusedIterator for IndexedHeaderValuesIter<'_> {}
