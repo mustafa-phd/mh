@@ -303,7 +303,7 @@ compact_items! {
             Frame::WindowUpdate { stream_id, increment } => { ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId); ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow); write_small(FrameType::WindowUpdate, 0, stream_id, &increment.to_be_bytes(), out) }
             Frame::Continuation { stream_id, end_headers, header_block } => { check_sid!(stream_id); write_padded(FrameType::Continuation, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, &[], header_block, 0, out) }
             Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value } => { ensure!(prioritized_element_id != 0 && prioritized_element_id <= STREAM_ID_MASK && ((prioritized_element_id & 1) == 0) == push, H2Error::InvalidStreamId); write_padded(if push { FrameType::PriorityUpdatePush } else { FrameType::PriorityUpdate }, 0, 0, &prioritized_element_id.to_be_bytes(), priority_field_value, 0, out) }
-            Frame::Unknown { header, payload } => { ensure!(header.length as usize == payload.len(), H2Error::FrameSizeError); write_padded(header.frame_type, header.flags, header.stream_id, &[], payload, 0, out) }
+            Frame::Unknown { header, payload } => { ensure!(header.stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId); ensure!(header.length as usize == payload.len(), H2Error::FrameSizeError); write_padded(header.frame_type, header.flags, header.stream_id, &[], payload, 0, out) }
         })
     }
     /// Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`].
