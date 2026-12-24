@@ -276,11 +276,9 @@ compact_items! {
         #[inline(always)]
         fn new(input: &'a [u8]) -> Self {
             if let Some((c, n)) = input.split_first_chunk::<8>() { return Self { bits: u64::from_be_bytes(*c), avail: 64, rem: n }; }
-            let (mut bits, mut avail, mut rem) = (0u64, 0u32, input);
-            if let Some((c, n)) = rem.split_first_chunk::<4>() { (bits, avail, rem) = ((u32::from_be_bytes(*c) as u64) << 32, 32, n); }
-            if let Some((c, n)) = rem.split_first_chunk::<2>() { (bits, avail, rem) = (bits | ((u16::from_be_bytes(*c) as u64) << (48 - avail)), avail + 16, n); }
-            if let Some((&b, n)) = rem.split_first() { (bits, avail, rem) = (bits | ((b as u64) << (56 - avail)), avail + 8, n); }
-            Self { bits, avail, rem }
+            let mut br = Self { bits: 0, avail: 0, rem: input };
+            br.refill_tail();
+            br
         }
         #[inline(always)]
         fn refill_chunk8(&mut self, chunk: &[u8; 8]) {
@@ -290,14 +288,18 @@ compact_items! {
             (self.bits, self.avail, self.rem) = (self.bits | (next8 >> self.avail), self.avail + add_bits, &self.rem[consume..]);
         }
         #[inline(always)]
-        fn refill(&mut self) {
-            if let Some(chunk) = self.rem.first_chunk::<8>() { self.refill_chunk8(chunk); return; }
+        fn refill_tail(&mut self) {
             if self.avail <= 32 && let Some((c, n)) = self.rem.split_first_chunk::<4>() { (self.bits, self.avail, self.rem) = (self.bits | ((u32::from_be_bytes(*c) as u64) << (32 - self.avail)), self.avail + 32, n); }
             if self.avail <= 48 && let Some((c, n)) = self.rem.split_first_chunk::<2>() { (self.bits, self.avail, self.rem) = (self.bits | ((u16::from_be_bytes(*c) as u64) << (48 - self.avail)), self.avail + 16, n); }
             while self.avail <= 56 {
                 let Some((&b, n)) = self.rem.split_first() else { break };
                 (self.bits, self.avail, self.rem) = (self.bits | ((b as u64) << (56 - self.avail)), self.avail + 8, n);
             }
+        }
+        #[inline(always)]
+        fn refill(&mut self) {
+            if let Some(chunk) = self.rem.first_chunk::<8>() { self.refill_chunk8(chunk); return; }
+            self.refill_tail();
         }
     }
 

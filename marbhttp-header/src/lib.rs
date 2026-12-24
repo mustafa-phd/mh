@@ -43,6 +43,8 @@ def_items! {
         };
     }
     pub(crate) use impl_req_target_methods;
+    #[inline(always)] pub(crate) fn skip_ows(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
+    #[inline(always)] pub(crate) fn skip_ows_sep(b: &[u8], mut i: usize, sep: u8) -> usize { while i < b.len() && (matches!(b[i], b' ' | b'\t') || b[i] == sep) { i += 1; } i }
     def_err_enum!(#[doc = "Syntax error returned by the compatibility HTTP/1.x parser APIs."] pub enum Error { HeaderName => "invalid header name", HeaderValue => "invalid header value", NewLine => "invalid new line", Status => "invalid response status", Token => "invalid token", TooManyHeaders => "too many headers", Version => "invalid HTTP version" });
     macro_rules! def_methods {
         ($($v:ident => $s:literal),* $(,)?) => {
@@ -98,7 +100,7 @@ def_items! {
         fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
             // SAFETY: `idx < cnt <= self.0.len()` was previously initialized by `push`.
             let prev = &mut unsafe { self.0[idx].assume_init_mut() }.value;
-            if prev.is_empty() { while pos < vend && matches!(buf[pos], b' ' | b'\t') { pos += 1; } *prev = &buf[pos..vend]; }
+            if prev.is_empty() { pos = skip_ows(&buf[..vend], pos); *prev = &buf[pos..vend]; }
             else { let off = prev.as_ptr() as usize - buf.as_ptr() as usize; if vend > off { *prev = &buf[off..vend]; } }
         }
     }
@@ -212,35 +214,39 @@ def_items! {
         }
         parse_headers_slow(src, dst)
     }
-    #[doc(hidden)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ChunkExtError { Incomplete, MalformedSize, MalformedExt }
-    #[doc(hidden)] #[inline(never)] pub fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result::Result<usize, ChunkExtError> {
-        use ChunkExtError as E;
-        let total = s.len(); ensure!(i < total, E::Incomplete);
-        if matches!(s[i], b'\r' | b'\n') { return Ok(i); }
-        if matches!(s[i], b' ' | b'\t') { let end = max_ext.map_or(total, |m| total.min(i.saturating_add(m))); while i < end && matches!(s[i], b' ' | b'\t') { i += 1; } ensure!(i < total, E::Incomplete); }
-        ensure!(s[i] == b';', E::MalformedSize);
+    #[inline(never)] fn validate_chunk_ext(s: &[u8], mut i: usize, max_ext: Option<usize>) -> result::Result<Option<usize>, InvalidChunkSize> {
+        let total = s.len();
+        if i >= total { return Ok(None); }
+        if matches!(s[i], b'\r' | b'\n') { return Ok(Some(i)); }
+        if matches!(s[i], b' ' | b'\t') {
+            i = skip_ows(&s[..max_ext.map_or(total, |m| total.min(i.saturating_add(m)))], i);
+            if i >= total { return Ok(None); }
+        }
+        ensure!(s[i] == b';', InvalidChunkSize);
         let lim = max_ext.map_or(total, |m| total.min((i + 1).saturating_add(m)));
-        let nb = |p| if p < lim { Ok(s[p]) } else if p >= total { Err(E::Incomplete) } else { Err(E::MalformedExt) };
-        let scan = |p: &mut usize, pred: fn(u8) -> bool| -> result::Result<bool, E> { let st = *p; while *p < lim && pred(s[*p]) { *p += 1; } ensure!(!(*p >= lim && *p < total && pred(s[*p])), E::MalformedExt); Ok(*p > st) };
-        let (bws, tok) = (|p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t')), |p: &mut usize| { if scan(p, |c| TOKEN_MAP[c as usize])? { return Ok(()); } nb(*p)?; Err(E::MalformedExt) });
+        let nb = |p| if p < lim { Ok(Some(s[p])) } else if p >= total { Ok(None) } else { Err(InvalidChunkSize) };
+        let scan = |p: &mut usize, pred: fn(u8) -> bool| -> result::Result<bool, InvalidChunkSize> { let st = *p; while *p < lim && pred(s[*p]) { *p += 1; } ensure!(!(*p >= lim && *p < total && pred(s[*p])), InvalidChunkSize); Ok(*p > st) };
+        let bws = |p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t'));
+        let tok = |p: &mut usize| -> result::Result<Option<()>, InvalidChunkSize> { if scan(p, |c| TOKEN_MAP[c as usize])? { Ok(Some(())) } else if nb(*p)?.is_none() { Ok(None) } else { Err(InvalidChunkSize) } };
         let mut pos = i;
         loop {
-            pos += 1; bws(&mut pos)?; tok(&mut pos)?;
+            pos += 1; bws(&mut pos)?; if tok(&mut pos)?.is_none() { return Ok(None); }
             let mut had = bws(&mut pos)?;
-            let b = if pos < total && matches!(s[pos], b'\r' | b'\n') { s[pos] } else { nb(pos)? };
+            let b = if pos < total && matches!(s[pos], b'\r' | b'\n') { s[pos] } else { let Some(c) = nb(pos)? else { return Ok(None); }; c };
             if b == b'=' {
                 pos += 1; bws(&mut pos)?;
-                if nb(pos)? == b'"' {
+                let Some(v0) = nb(pos)? else { return Ok(None); };
+                if v0 == b'"' {
                     pos += 1;
                     loop {
-                        let q = nb(pos)?; pos += 1; if q == b'"' { break; }
-                        let c = if q == b'\\' { let e = nb(pos)?; pos += 1; e } else { q };
-                        ensure!(c == b'\t' || (0x20..0x7f).contains(&c) || c >= 0x80, E::MalformedExt);
+                        let Some(q) = nb(pos)? else { return Ok(None); }; pos += 1; if q == b'"' { break; }
+                        let c = if q == b'\\' { let Some(e) = nb(pos)? else { return Ok(None); }; pos += 1; e } else { q };
+                        ensure!(c == b'\t' || (0x20..0x7f).contains(&c) || c >= 0x80, InvalidChunkSize);
                     }
-                } else { tok(&mut pos)?; }
+                } else if tok(&mut pos)?.is_none() { return Ok(None); }
                 had = bws(&mut pos)?;
             }
-            match *s.get(pos).ok_or(E::Incomplete)? { b';' if pos < lim => continue, b'\r' | b'\n' if !had => return Ok(pos), _ => return Err(E::MalformedExt) }
+            match s.get(pos) { None => return Ok(None), Some(b';') if pos < lim => continue, Some(b'\r' | b'\n') if !had => return Ok(Some(pos)), _ => return Err(InvalidChunkSize) }
         }
     }
     #[inline(always)] fn parse_chunk_size_inner(buf: &[u8], max_ext: Option<usize>) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
@@ -249,7 +255,7 @@ def_items! {
         if pos >= len { return Ok(Status::Partial); }
         ensure!(pos != 0 && !(pos == 16 && HEX_LUT[buf[pos] as usize] != 0xFF), InvalidChunkSize);
         if pos + 1 < len && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Ok(Status::Complete((pos + 2, size))); }
-        if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, max_ext) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
+        if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, max_ext)? { Some(p) if buf[p] == b'\r' => p, None => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
         match buf.get(pos + 1) { None => Ok(Status::Partial), Some(b'\n') => Ok(Status::Complete((pos + 2, size))), Some(_) => Err(InvalidChunkSize) }
     }
     #[doc = "Parses a chunked transfer-coding size line (`hex[;ext]\\r\\n`), returning `(consumed, size)`. Prefer [`parse_chunk_size_with_max_ext`] for untrusted input to bound extension scanning."] pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> { parse_chunk_size_inner(buf, None) }
@@ -341,8 +347,7 @@ pub mod range {
                 Some(ResolvedByteRange { start, end })
             }
         }
-        #[cold] #[inline(never)] fn skip_ows_slow(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
-        #[inline(always)] fn skip_ows(b: &[u8], i: usize) -> usize { if i < b.len() && matches!(b[i], b' ' | b'\t') { skip_ows_slow(b, i + 1) } else { i } }
+        #[inline(always)] fn skip_ows(b: &[u8], i: usize) -> usize { crate::skip_ows(b, i) }
         #[cold] #[inline(never)] fn parse_digits_slow(b: &[u8], mut i: usize, mut val: u64, need_one: bool) -> Result<(u64, usize), RangeError> {
             let start = i;
             while i < b.len() { let d = b[i].wrapping_sub(b'0'); if d > 9 { break; } val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?; i += 1; }
@@ -680,12 +685,12 @@ pub mod cond {
             type Item = Result<EntityTag<'a>, CondError>;
             #[inline] fn next(&mut self) -> Option<Self::Item> {
                 if self.done { return None; }
-                let (b, len, mut i) = (self.rest, self.rest.len(), 0usize);
-                while i < len && matches!(b[i], b' ' | b'\t' | b',') { i += 1; }
+                let (b, len) = (self.rest, self.rest.len());
+                let i = crate::skip_ows_sep(b, 0, b',');
                 if i == len { self.done = true; return None; }
                 match parse_etag_from(b, i) {
                     Ok((et, next_i)) => {
-                        i = next_i; while i < len && matches!(b[i], b' ' | b'\t') { i += 1; }
+                        let i = crate::skip_ows(b, next_i);
                         if i == len { (self.done, self.rest) = (true, b""); } else if b[i] == b',' { self.rest = &b[i + 1..]; } else { self.done = true; return Some(Err(CondError::InvalidETag)); }
                         Some(Ok(et))
                     }
@@ -701,11 +706,11 @@ pub mod cond {
             if len == 1 && b[0] == b'*' { return Ok(if strong { current.is_some() } else { current.is_none() }); }
             let (mut i, mut saw_any, mut matched) = (0usize, false, false);
             loop {
-                while i < len && matches!(b[i], b' ' | b'\t' | b',') { i += 1; }
+                i = crate::skip_ows_sep(b, i, b',');
                 if i == len { break; }
                 let (et, next_i) = parse_etag_from(b, i)?; saw_any = true;
                 if !matched && let Some(cur) = current && (!strong || (!cur.weak && !et.weak)) && etag_bytes_eq(cur.tag, et.tag) { matched = true; }
-                i = next_i; while i < len && matches!(b[i], b' ' | b'\t') { i += 1; }
+                i = crate::skip_ows(b, next_i);
                 if i == len { break; }
                 ensure!(b[i] == b',', CondError::InvalidETag); i += 1;
             }
@@ -775,12 +780,12 @@ pub mod cond {
             let (mut flags, mut i, len) = (0u16, 0usize, input.len());
             let (mut max_age, mut s_maxage, mut max_stale, mut min_fresh, mut swr, mut sie) = (None, None, None, None, None, None);
             while i < len {
-                while i < len && matches!(input[i], b' ' | b'\t' | b',') { i += 1; }
+                i = crate::skip_ows_sep(input, i, b',');
                 if i >= len { break; }
                 let ns = i; i = crate::simd::scan_token_end(input, i); ensure!(i > ns, CondError::InvalidCacheControl);
                 let name = &input[ns..i];
                 let (num_val, has_val) = if i < len && input[i] == b'=' { let (nv, hv, ni) = scan_cc_val(input, i + 1)?; i = ni; (nv, hv) } else { (None, false) };
-                while i < len && matches!(input[i], b' ' | b'\t') { i += 1; }
+                i = crate::skip_ows(input, i);
                 if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
                 match name.len() {
                     6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => flags |= CC_PUBLIC,
@@ -828,68 +833,21 @@ pub mod uri {
         }
         #[doc = "Fast SWAR/SSE2 check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
         #[inline] pub fn is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && crate::simd::scan_path_fast(path) == crate::simd::PathScanResult::Clean }
+        #[inline(always)] fn map_norm_err(e: UriNormalizeError) -> PathNormError {
+            match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep }
+        }
         #[cold] #[inline(never)] fn percent_decode_slow<'a>(input: &'a [u8], prefix: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
             crate::ensure!(out.len() >= prefix, PathNormError::BufferTooSmall);
             if prefix > 0 { out[..prefix].copy_from_slice(&input[..prefix]); }
-            let n = marbhttp_header_secure::uri::percent_decode_slice(&input[prefix..], &mut out[prefix..]).map_err(|e| match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, _ => PathNormError::InvalidPath })?.len();
+            let n = marbhttp_header_secure::uri::percent_decode_slice(&input[prefix..], &mut out[prefix..]).map_err(map_norm_err)?.len();
             Ok(NormalizedPath::Normalized(&out[..prefix + n]))
         }
         #[doc = "Percent-decodes `input` with a zero-copy SWAR/SSE2 fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."]
         #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
             match crate::simd::scan_percent_or_nul(input) { crate::simd::PathScanResult::Clean => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm(p) => percent_decode_slow(input, p, out) }
         }
-        #[inline(always)] fn decode_next_byte(input: &[u8], i: &mut usize) -> Result<Option<u8>, PathNormError> {
-            let Some(&b) = input.get(*i) else { return Ok(None); };
-            if b == 0 { return Err(PathNormError::EmbeddedNul); }
-            if b == b'%' {
-                let hex = input.get(*i + 1..*i + 3).ok_or(PathNormError::InvalidPercentEncoding)?;
-                let (hi, lo) = (crate::HEX_LUT[hex[0] as usize], crate::HEX_LUT[hex[1] as usize]);
-                if (hi | lo) == 0xFF { return Err(PathNormError::InvalidPercentEncoding); }
-                let d = (hi << 4) | lo; if d == 0 { return Err(PathNormError::EmbeddedNul); }
-                *i += 3; return Ok(Some(d));
-            }
-            *i += 1; Ok(Some(b))
-        }
-        #[inline(always)] fn push_byte(out: &mut [u8], w: &mut usize, b: u8) -> Result<(), PathNormError> { crate::ensure!(*w < out.len(), PathNormError::BufferTooSmall); out[*w] = b; *w += 1; Ok(()) }
-        #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], prefix: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            let mut cut = prefix;
-            while cut > 0 && input[cut - 1] != b'/' { cut -= 1; }
-            let cut = cut.saturating_sub(1);
-            let (mut w, mut i, mut depth, mut trailing_slash) = if cut > 0 && cut <= out.len() {
-                let d = input[..cut].iter().filter(|&&b| b == b'/').count();
-                crate::ensure!(d <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep);
-                out[..cut].copy_from_slice(&input[..cut]);
-                (cut, cut + 1, d, true)
-            } else {
-                let mut w = 0usize;
-                push_byte(out, &mut w, b'/')?;
-                (w, 1usize, 0usize, false)
-            };
-            let sep = |o: &mut [u8], w: &mut usize| -> Result<(), PathNormError> { if *w > 1 && o[*w - 1] != b'/' { push_byte(o, w, b'/')?; } Ok(()) };
-            let pop = |o: &[u8], w: &mut usize, depth: &mut usize| -> Result<(), PathNormError> {
-                crate::ensure!(*depth > 0, PathNormError::PathTraversal);
-                *depth -= 1;
-                while *w > 1 && o[*w - 1] == b'/' { *w -= 1; }
-                while *w > 1 && o[*w - 1] != b'/' { *w -= 1; }
-                Ok(())
-            };
-            loop {
-                let mut b0 = loop { match decode_next_byte(input, &mut i)? { Some(b'/') => trailing_slash = true, Some(b) => break b, None => { if trailing_slash { sep(out, &mut w)?; } return Ok(NormalizedPath::Normalized(&out[..w])); } } };
-                if b0 == b'.' {
-                    match decode_next_byte(input, &mut i)? {
-                        None => { sep(out, &mut w)?; return Ok(NormalizedPath::Normalized(&out[..w])); }
-                        Some(b'/') => { trailing_slash = true; continue; }
-                        Some(b'.') => match decode_next_byte(input, &mut i)? {
-                            None => { pop(out, &mut w, &mut depth)?; sep(out, &mut w)?; return Ok(NormalizedPath::Normalized(&out[..w])); }
-                            Some(b'/') => { pop(out, &mut w, &mut depth)?; trailing_slash = true; continue; }
-                            Some(b2) => { crate::ensure!(depth < MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); depth += 1; sep(out, &mut w)?; push_byte(out, &mut w, b'.')?; push_byte(out, &mut w, b'.')?; b0 = b2; }
-                        },
-                        Some(b1) => { crate::ensure!(depth < MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); depth += 1; sep(out, &mut w)?; push_byte(out, &mut w, b'.')?; b0 = b1; }
-                    }
-                } else { crate::ensure!(depth < MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); depth += 1; sep(out, &mut w)?; }
-                push_byte(out, &mut w, b0)?;
-                loop { match decode_next_byte(input, &mut i)? { None => return Ok(NormalizedPath::Normalized(&out[..w])), Some(b'/') => { trailing_slash = true; break; } Some(b) => push_byte(out, &mut w, b)? } }
-            }
+        #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            marbhttp_header_secure::uri::_normalize_path_slice_slow(input, out).map(NormalizedPath::Normalized).map_err(map_norm_err)
         }
         #[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) with a zero-copy SWAR/SSE2 fast path."]
         #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
@@ -903,7 +861,7 @@ pub mod uri {
                     Ok(NormalizedPath::Borrowed(input))
                 }
                 crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul),
-                crate::simd::PathScanResult::NeedsNorm(p) => normalize_path_slow(input, p, out),
+                crate::simd::PathScanResult::NeedsNorm(_) => normalize_path_slow(input, out),
             }
         }
     }

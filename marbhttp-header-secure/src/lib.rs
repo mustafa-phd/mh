@@ -154,6 +154,16 @@ pub mod _swar {
             let f = first_byte | 0x20;
             (f == super::SEC_FIRST_BYTE[len]) | ((len == 14) & (f == b'h'))
         }
+        /// Returns a SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`.
+        #[inline(always)] pub const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { super::swar_out8(w, lo, hi) }
+        /// Returns a 4-byte SWAR bitmask with bit 7 set in each byte of `w` outside `lo..=hi`.
+        #[inline(always)] pub const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 { super::swar_out4(w, lo, hi) }
+        /// Returns a SWAR bitmask with bit 7 set in each byte of `w` that is not ASCII `[A-Za-z0-9-]`.
+        #[inline(always)] pub const fn swar_bad_alnum8(w: u64) -> u64 { super::swar_bad_alnum8(w) }
+        /// Returns `true` if the 4 bytes at `s[off..off + 4]` ASCII case-insensitively equal `lower4`.
+        #[inline(always)] pub fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { super::eq_ascii_4(s, off, lower4) }
+        /// Returns `true` if the 8 bytes at `s[off..off + 8]` ASCII case-insensitively equal `lower8`.
+        #[inline(always)] pub fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { super::eq_ascii_8(s, off, lower8) }
     }
 }
 
