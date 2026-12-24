@@ -112,7 +112,7 @@ const fn encode_long_packet_type(v: u32, canonical: u8) -> u8 {
 pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> Result<(QuicPacketHeader<'_>, usize), H3Error> {
     let &first = buf.first().ok_or(H3Error::Incomplete)?;
     if (first & 0x80) == 0 {
-        bail_if!((first & 0x40) == 0 || expected_short_dcid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket);
+        bail_if!((first & 0x40) == 0 || (first & 0x18) != 0 || expected_short_dcid_len > MAX_CID_LEN, H3Error::InvalidQuicPacket);
         let header_len = 1 + expected_short_dcid_len;
         bail_if!(buf.len() < header_len, H3Error::Incomplete);
         return Ok((QuicPacketHeader::ShortOneRtt { spin_bit: (first & 0x20) != 0, key_phase: (first & 0x04) != 0, pn_len: (first & 0x03) + 1, dcid: &buf[1..header_len] }, header_len));
@@ -139,6 +139,7 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
     let (pkt_type, pn_len) = (decode_long_packet_type(version, (first >> 4) & 0x03), (first & 0x03) + 1);
     match pkt_type {
         0 => {
+            bail_if!((first & 0x0c) != 0, H3Error::InvalidQuicPacket);
             let (token_len_u64, n1) = decode_varint(&buf[pos..])?;
             pos += n1;
             let token_len = usize::try_from(token_len_u64).map_err(|_| H3Error::InvalidQuicPacket)?;
@@ -149,6 +150,7 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
             Ok((QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len }, pos + n2))
         }
         1 | 2 => {
+            bail_if!((first & 0x0c) != 0, H3Error::InvalidQuicPacket);
             let (payload_len, n) = decode_varint(&buf[pos..])?;
             let hdr = if pkt_type == 1 { QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } } else { QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } };
             Ok((hdr, pos + n))
@@ -156,6 +158,7 @@ pub fn parse_quic_packet_header(buf: &[u8], expected_short_dcid_len: usize) -> R
         _ => {
             bail_if!(buf.len() < pos + RETRY_INTEGRITY_TAG_LEN, H3Error::Incomplete);
             let tag_start = buf.len() - RETRY_INTEGRITY_TAG_LEN;
+            bail_if!(tag_start == pos, H3Error::InvalidQuicPacket);
             let mut integrity_tag = [0u8; RETRY_INTEGRITY_TAG_LEN];
             integrity_tag.copy_from_slice(&buf[tag_start..]);
             Ok((QuicPacketHeader::Retry { version, dcid, scid, retry_token: &buf[pos..tag_start], integrity_tag }, buf.len()))
@@ -184,37 +187,43 @@ fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<
 /// Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written.
 #[inline(always)]
 pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
-    let start = out.len();
     match *header {
         QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => {
             bail_if!(dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
+            let start = out.len();
             out.reserve(1 + dcid.len());
             if out.try_push(0x40 | if spin_bit { 0x20 } else { 0 } | if key_phase { 0x04 } else { 0 } | (pn_len - 1)).is_err() || out.try_extend_from_slice(dcid).is_err() {
                 out.truncate(start);
                 return Err(H3Error::BufferTooSmall);
             }
+            Ok(1 + dcid.len())
         }
         QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } => {
             check_long_hdr(version, dcid, scid, pn_len)?;
             let mut hdr = [0u8; 64];
             let mut pos = write_long_prefix(0xc0 | (encode_long_packet_type(version, 0) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr);
+            if token.is_empty() {
+                hdr[pos] = 0;
+                pos += 1;
+                pos += encode_varint(payload_len, &mut hdr[pos..])?;
+                out.try_extend_from_slice(&hdr[..pos])?;
+                return Ok(pos);
+            }
             pos += encode_varint(token.len() as u64, &mut hdr[pos..])?;
             if pos + token.len() + 8 <= hdr.len() {
-                if !token.is_empty() {
-                    hdr[pos..pos + token.len()].copy_from_slice(token);
-                    pos += token.len();
-                }
+                hdr[pos..pos + token.len()].copy_from_slice(token);
+                pos += token.len();
                 pos += encode_varint(payload_len, &mut hdr[pos..])?;
-                if out.try_extend_from_slice(&hdr[..pos]).is_err() {
-                    out.truncate(start);
-                    return Err(H3Error::BufferTooSmall);
-                }
+                out.try_extend_from_slice(&hdr[..pos])?;
+                Ok(pos)
             } else {
-                out.reserve(pos + token.len() + 8);
-                if out.try_extend_from_slice(&hdr[..pos]).is_err() || out.try_extend_from_slice(token).is_err() || encode_varint_vec(payload_len, out).is_err() {
-                    out.truncate(start);
-                    return Err(H3Error::BufferTooSmall);
-                }
+                crate::write_atomic(out, |out| {
+                    out.reserve(pos + token.len() + 8);
+                    out.try_extend_from_slice(&hdr[..pos])?;
+                    out.try_extend_from_slice(token)?;
+                    encode_varint_vec(payload_len, out)?;
+                    Ok(())
+                })
             }
         }
         QuicPacketHeader::ZeroRtt { version, dcid, scid, payload_len, pn_len } | QuicPacketHeader::Handshake { version, dcid, scid, payload_len, pn_len } => {
@@ -223,35 +232,33 @@ pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader
             let mut hdr = [0u8; 64];
             let mut pos = write_long_prefix(0xc0 | (encode_long_packet_type(version, canonical) << 4) | (pn_len - 1), version, dcid, scid, &mut hdr);
             pos += encode_varint(payload_len, &mut hdr[pos..])?;
-            if out.try_extend_from_slice(&hdr[..pos]).is_err() {
-                out.truncate(start);
-                return Err(H3Error::BufferTooSmall);
-            }
+            out.try_extend_from_slice(&hdr[..pos])?;
+            Ok(pos)
         }
         QuicPacketHeader::Retry { version, dcid, scid, retry_token, integrity_tag } => {
             check_long_hdr(version, dcid, scid, 1)?;
+            bail_if!(retry_token.is_empty(), H3Error::InvalidQuicPacket);
             let mut hdr = [0u8; 64];
             let pos = write_long_prefix(0xc0 | (encode_long_packet_type(version, 3) << 4), version, dcid, scid, &mut hdr);
-            out.reserve(pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN);
-            for part in [&hdr[..pos], retry_token, &integrity_tag] {
-                if out.try_extend_from_slice(part).is_err() {
-                    out.truncate(start);
-                    return Err(H3Error::BufferTooSmall);
+            crate::write_atomic(out, |out| {
+                out.reserve(pos + retry_token.len() + RETRY_INTEGRITY_TAG_LEN);
+                for part in [&hdr[..pos], retry_token, &integrity_tag] {
+                    out.try_extend_from_slice(part)?;
                 }
-            }
+                Ok(())
+            })
         }
         QuicPacketHeader::VersionNegotiation { dcid, scid, versions } => {
             bail_if!(dcid.len() > 255 || scid.len() > 255 || versions.is_empty() || (versions.len() & 3) != 0, H3Error::InvalidQuicPacket);
-            out.reserve(7 + dcid.len() + scid.len() + versions.len());
-            for part in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] {
-                if out.try_extend_from_slice(part).is_err() {
-                    out.truncate(start);
-                    return Err(H3Error::BufferTooSmall);
+            crate::write_atomic(out, |out| {
+                out.reserve(7 + dcid.len() + scid.len() + versions.len());
+                for part in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] {
+                    out.try_extend_from_slice(part)?;
                 }
-            }
+                Ok(())
+            })
         }
     }
-    Ok(out.len() - start)
 }
 
 /// Detects an RFC 9000 §10.3 Stateless Reset datagram in constant time over the trailing 16-byte token.
@@ -293,12 +300,11 @@ pub fn parse_connection_close(buf: &[u8]) -> Result<(ConnectionCloseFrame<'_>, u
 
 /// Encodes an RFC 9000 §19.19 `CONNECTION_CLOSE` frame into any [`ByteSink`].
 pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFrame<'_>, out: &mut S) -> Result<usize, H3Error> {
-    let start = out.len();
     let (ty, error_code, frame_type, reason) = match *frame {
         ConnectionCloseFrame::Transport { error_code, frame_type, reason } => (FRAME_CONNECTION_CLOSE_TRANSPORT, error_code, Some(frame_type), reason),
         ConnectionCloseFrame::Application { error_code, reason } => (FRAME_CONNECTION_CLOSE_APP, error_code, None, reason),
     };
-    let res = (|| -> Result<usize, H3Error> {
+    crate::write_atomic(out, |out| {
         encode_varint_vec(ty, out)?;
         encode_varint_vec(error_code, out)?;
         if let Some(ft) = frame_type {
@@ -306,12 +312,8 @@ pub fn encode_connection_close<S: ByteSink + ?Sized>(frame: &ConnectionCloseFram
         }
         encode_varint_vec(reason.len() as u64, out)?;
         out.try_extend_from_slice(reason)?;
-        Ok(out.len() - start)
-    })();
-    if res.is_err() {
-        out.truncate(start);
-    }
-    res
+        Ok(())
+    })
 }
 
 /// Returns `true` if `method` is an RFC 9110 §9.2.1 safe HTTP method permitted on `0-RTT`.
