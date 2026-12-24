@@ -29,6 +29,28 @@ th!(items
         }
         (buf, hs)
     }
+    fn vreq(pairs: &[(&[u8], &[u8])], cfg: &SecureConfig) -> Result<binary_http::BinaryRequestHead, binary_http::BinaryHttpError> {
+        let (b, h) = mk_pairs(pairs); binary_http::validate_request::<false, true>(&h, &b, (0, 0), cfg)
+    }
+    fn vresp(pairs: &[(&[u8], &[u8])], cfg: &SecureConfig) -> Result<binary_http::BinaryResponseHead, binary_http::BinaryHttpError> {
+        let (b, h) = mk_pairs(pairs); binary_http::validate_response::<false>(&h, &b, (0, 0), cfg)
+    }
+    fn vtrail(pairs: &[(&[u8], &[u8])], cfg: &SecureConfig) -> Result<(), binary_http::BinaryHttpError> {
+        let (b, h) = mk_pairs(pairs); binary_http::validate_trailers::<false>(&h, &b, (0, 0), cfg)
+    }
+    fn vreq_static(pairs: &[(&[u8], &[u8])], cfg: &SecureConfig) -> Result<binary_http::BinaryRequestHead, binary_http::BinaryHttpError> {
+        let (b, h) = mk_pairs(pairs); binary_http::validate_request::<true, true>(&h, &b, (u64::MAX, u64::MAX), cfg)
+    }
+    fn with_sink<const N: usize, R>(f: impl FnOnce(&mut SliceSink<'_>) -> R) -> (R, Vec<u8>) {
+        let mut buf = [0u8; N]; let mut s = SliceSink::new(&mut buf); let r = f(&mut s); (r, s.as_slice().to_vec())
+    }
+    struct NoClaimSink { buf: Vec<u8>, cap: usize }
+    impl ByteSink for NoClaimSink {
+        fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { if self.buf.len() >= self.cap { return Err(SinkOverflow); } self.buf.push(byte); Ok(()) }
+        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { if self.buf.len() + bytes.len() > self.cap { return Err(SinkOverflow); } self.buf.extend_from_slice(bytes); Ok(()) }
+        fn len(&self) -> usize { self.buf.len() }
+        fn truncate(&mut self, len: usize) { self.buf.truncate(len); }
+    }
     fn rline(b: &[u8]) -> (Span, Span) { let s1 = b.iter().position(|&x| x == b' ').unwrap(); let s2 = b[s1 + 1..].iter().position(|&x| x == b' ').unwrap() + s1 + 1; (sp(0, s1 as u32), sp((s1 + 1) as u32, (s2 - s1 - 1) as u32)) }
     fn split(buf: &[u8], trim: bool) -> Vec<Header> {
         let (mut out, mut pos) = (Vec::new(), 0);
@@ -287,20 +309,19 @@ th!(items
 
     #[test] fn binary_http_extended_connect_matrix() {
         use binary_http::{validate_request, BinaryHttpError as BHE};
-        let mk = mk_pairs;
         let (def, ext) = (SecureConfig::default(), SecureConfig::default().with_allow_extended_connect(true));
         for (pairs, want_proto) in [
             (&[(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/chat"), (b":authority", b"server.example.com")][..], b"websocket".as_slice()),
             (&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":path", b"/wt?room=1"), (b":authority", b"wt.example.com:443"), (b"host", b"wt.example.com:443")], b"webtransport"),
             (&[(b":method", b"CONNECT"), (b":protocol", b"connect-udp"), (b":scheme", b"https"), (b":path", b"/.well-known/masque/udp/192.0.2.6/443/"), (b":authority", b"proxy.example.org")], b"connect-udp"),
         ] {
-            let (buf, hs) = mk(pairs);
+            let (buf, hs) = mk_pairs(pairs);
             assert_eq!(validate_request::<false, true>(&hs, &buf, (0, 0), &def), Err(BHE::InvalidPseudoHeader));
             let head = validate_request::<false, true>(&hs, &buf, (0, 0), &ext).unwrap();
             assert_eq!(head.protocol.map(|s| s.as_slice(&buf)), Some(want_proto));
             assert!(head.scheme.is_some() && head.path.is_some() && head.authority.is_some());
         }
-        let (cbuf, chs) = mk(&[(b":method", b"CONNECT"), (b":authority", b"a.example:443")]);
+        let (cbuf, chs) = mk_pairs(&[(b":method", b"CONNECT"), (b":authority", b"a.example:443")]);
         assert_eq!(validate_request::<false, true>(&chs, &cbuf, (0, 0), &ext).unwrap().protocol, None);
         for (pairs, exp) in [
             (&[(b":method".as_slice(), b"GET".as_slice()), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com")][..], BHE::InvalidPseudoHeader),
@@ -318,36 +339,29 @@ th!(items
             (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com"), (b"content-length", b"0")], BHE::HeaderSecurity(UnexpectedBody)),
             (&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com"), (b"host", b"b.com")], BHE::HeaderSecurity(HostAuthorityMismatch)),
         ] {
-            let (buf, hs) = mk(pairs);
-            assert_eq!(validate_request::<false, true>(&hs, &buf, (0, 0), &ext), Err(exp));
+            assert_eq!(vreq(pairs, &ext), Err(exp));
         }
-        let (tbuf, ths) = mk(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com")]);
-        assert_eq!(validate_request::<false, true>(&ths, &tbuf, (0, 0), &ext.with_max_value(5)), Err(BHE::HeaderSecurity(TooLarge)));
+        assert_eq!(vreq(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com")], &ext.with_max_value(5)), Err(BHE::HeaderSecurity(TooLarge)));
 
         // Extended CONNECT MUST NOT be silently downgraded to raw TCP HTTP/1.1 CONNECT!
-        let (ebuf, ehs) = mk(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/chat"), (b":authority", b"server.example.com")]);
+        let (ebuf, ehs) = mk_pairs(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/chat"), (b":authority", b"server.example.com")]);
         let ehead = validate_request::<false, true>(&ehs, &ebuf, (0, 0), &ext).unwrap();
-        let mut h1_arr = [0u8; 256];
-        let mut h1 = SliceSink::new(&mut h1_arr);
-        assert_eq!(binary_http::write_http1_request_head(&ehead, &ehs[ehead.regular_start..], &ebuf, &mut h1), Err(BHE::InvalidPseudoHeader));
-        assert_eq!(binary_http::write_http1_request(ehead.method, ehead.authority, ehead.path, ehead.host, &ehs[ehead.regular_start..], &ebuf, &mut h1), Err(BHE::InvalidPseudoHeader));
-        assert!(h1.is_empty());
+        let (r1, w1) = with_sink::<256, _>(|s| binary_http::write_http1_request_head(&ehead, &ehs[ehead.regular_start..], &ebuf, s));
+        let (r2, w2) = with_sink::<256, _>(|s| binary_http::write_http1_request(ehead.method, ehead.authority, ehead.path, ehead.host, &ehs[ehead.regular_start..], &ebuf, s));
+        th!(eq (r1, w1.is_empty()) => (Err(BHE::InvalidPseudoHeader), true); (r2, w2.is_empty()) => (Err(BHE::InvalidPseudoHeader), true););
 
         // Plain CONNECT with valid host:port translates cleanly; plain CONNECT without port or bad host is rejected.
         let chead = validate_request::<false, true>(&chs, &cbuf, (0, 0), &ext).unwrap();
-        binary_http::write_http1_request_head(&chead, &chs[chead.regular_start..], &cbuf, &mut h1).unwrap();
-        assert_eq!(h1.as_slice(), b"CONNECT a.example:443 HTTP/1.1\r\nhost: a.example:443\r\n\r\n");
-        let (bad_cbuf, bad_chs) = mk(&[(b":method", b"CONNECT"), (b":authority", b"a.example")]);
-        let mut h1_bad_arr = [0u8; 128];
-        let mut h1_bad = SliceSink::new(&mut h1_bad_arr);
-        assert_eq!(binary_http::write_http1_request(bad_chs[0].value, Some(bad_chs[1].value), None, None, &[], &bad_cbuf, &mut h1_bad), Err(BHE::HeaderSecurity(MalformedHost)));
-        let (bad_hbuf, bad_hhs) = mk(&[(b":method", b"CONNECT"), (b":authority", b"0177.0.0.1:443")]);
-        assert_eq!(binary_http::write_http1_request(bad_hhs[0].value, Some(bad_hhs[1].value), None, None, &[], &bad_hbuf, &mut h1_bad), Err(BHE::HeaderSecurity(MalformedHost)));
+        let (rc, wc) = with_sink::<256, _>(|s| binary_http::write_http1_request_head(&chead, &chs[chead.regular_start..], &cbuf, s));
+        assert_eq!((rc, wc.as_slice()), (Ok(()), b"CONNECT a.example:443 HTTP/1.1\r\nhost: a.example:443\r\n\r\n".as_slice()));
+        for bad_auth in [b"a.example".as_slice(), b"0177.0.0.1:443"] {
+            let (bb, bh) = mk_pairs(&[(b":method", b"CONNECT"), (b":authority", bad_auth)]);
+            assert_eq!(with_sink::<128, _>(|s| binary_http::write_http1_request(bh[0].value, Some(bh[1].value), None, None, &[], &bb, s)).0, Err(BHE::HeaderSecurity(MalformedHost)));
+        }
     }
 
     #[test] fn binary_http_ssrf_hosts_spans_and_full_coverage() {
         use binary_http::{http1_target_to_path, is_forbidden_header_name, response_framing, validate_request, validate_response, validate_trailers, write_http1_response, BinaryHttpError as BHE, BodyTracker, BodyTrackerError, Framing};
-        let mk = mk_pairs;
         let cfg = SecureConfig::default();
         let label64 = [[b'a'; 64].as_slice(), b".com"].concat();
         let host256 = [[b'a'; 63].as_slice(), b".", &[b'b'; 63], b".", &[b'c'; 63], b".", &[b'd'; 64]].concat();
@@ -355,36 +369,22 @@ th!(items
             b"0177.0.0.1".as_slice(), b"0x7f.0.0.1", b"0x7f000001", b"2130706433", b"127.1", b"127.0.1",
             b"127.0.0.01", b"example.123", b"foo.999", b"a.0x10", label64.as_slice(), host256.as_slice(),
         ] {
-            let (buf_a, hs_a) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", bad_host)]);
-            assert_eq!(validate_request::<false, true>(&hs_a, &buf_a, (0, 0), &cfg), Err(BHE::HeaderSecurity(MalformedHost)), "authority should reject {}", String::from_utf8_lossy(bad_host));
-            let (buf_h, hs_h) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"host", bad_host)]);
-            assert_eq!(validate_request::<false, true>(&hs_h, &buf_h, (0, 0), &cfg), Err(BHE::HeaderSecurity(MalformedHost)), "host should reject {}", String::from_utf8_lossy(bad_host));
+            assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", bad_host)], &cfg), Err(BHE::HeaderSecurity(MalformedHost)));
+            assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"host", bad_host)], &cfg), Err(BHE::HeaderSecurity(MalformedHost)));
         }
-        // Out-of-bounds spans must return Parse(Invalid), never panic.
         let oob = [hdr(999, 4, 0, 1)];
-        assert_eq!(validate_request::<false, true>(&oob, b"abc", (0, 0), &cfg), Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))));
-        assert_eq!(validate_response::<false>(&oob, b"abc", (0, 0), &cfg), Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))));
-        assert_eq!(validate_trailers::<false>(&oob, b"abc", (0, 0), &cfg), Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))));
+        th!(eq validate_request::<false, true>(&oob, b"abc", (0, 0), &cfg) => Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))); validate_response::<false>(&oob, b"abc", (0, 0), &cfg) => Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))); validate_trailers::<false>(&oob, b"abc", (0, 0), &cfg) => Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))););
 
-        // Response & trailers & BodyTracker & HTTP/1.1 helpers.
-        let (rbuf, rhs) = mk(&[(b":status", b"200"), (b"content-length", b"5"), (b"x-a", b"1")]);
+        let (rbuf, rhs) = mk_pairs(&[(b":status", b"200"), (b"content-length", b"5"), (b"x-a", b"1")]);
         let rh = validate_response::<false>(&rhs, &rbuf, (0, 0), &cfg).unwrap();
         assert_eq!((rh.status, rh.content_length, response_framing(rh.status, rh.content_length, RequestMethod::Other), response_framing(rh.status, rh.content_length, RequestMethod::Head), response_framing(200, Some(5), RequestMethod::Connect)), (200, Some(5), Framing::ContentLength(5), Framing::NoBody, Framing::NoBody));
-        let mut out_arr = [0u8; 128];
-        let mut out = SliceSink::new(&mut out_arr);
-        write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, &mut out).unwrap();
-        assert_eq!(out.as_slice(), b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-a: 1\r\n\r\n");
-        let mut tiny_arr = [0u8; 8];
-        let mut tiny = SliceSink::new(&mut tiny_arr);
-        assert_eq!(write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, &mut tiny), Err(BHE::BufferTooSmall));
-        let (tbuf, ths) = mk(&[(b"x-checksum", b"abc")]);
-        assert!(validate_trailers::<false>(&ths, &tbuf, (0, 0), &cfg).is_ok());
-        let (btbuf, bths) = mk(&[(b"host", b"a.com")]);
-        assert_eq!(validate_trailers::<false>(&bths, &btbuf, (0, 0), &cfg), Err(BHE::ForbiddenHeader));
+        let (r_ok, w_ok) = with_sink::<128, _>(|s| write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, s));
+        assert_eq!((r_ok, w_ok.as_slice()), (Ok(()), b"HTTP/1.1 200 \r\ncontent-length: 5\r\nx-a: 1\r\n\r\n".as_slice()));
+        assert_eq!(with_sink::<8, _>(|s| write_http1_response(rh.status, &rhs[rh.regular_start..], &rbuf, s)).0, Err(BHE::BufferTooSmall));
+        assert!(vtrail(&[(b"x-checksum", b"abc")], &cfg).is_ok());
+        assert_eq!(vtrail(&[(b"host", b"a.com")], &cfg), Err(BHE::ForbiddenHeader));
         assert!(is_forbidden_header_name(b"connection") && is_forbidden_header_name(b"transfer-encoding") && !is_forbidden_header_name(b"x-ok"));
-        assert_eq!(http1_target_to_path(b"http://a.com/p?q=1"), (b"".as_slice(), b"/p?q=1".as_slice()));
-        assert_eq!(http1_target_to_path(b"http://a.com?q=1"), (b"/".as_slice(), b"?q=1".as_slice()));
-        assert_eq!(http1_target_to_path(b"http://a.com"), (b"/".as_slice(), b"".as_slice()));
+        th!(eq http1_target_to_path(b"http://a.com/p?q=1") => (b"".as_slice(), b"/p?q=1".as_slice()); http1_target_to_path(b"http://a.com?q=1") => (b"/".as_slice(), b"?q=1".as_slice()); http1_target_to_path(b"http://a.com") => (b"/".as_slice(), b"".as_slice()););
         let mut bt = BodyTracker::new(Some(4), 10).unwrap();
         assert!(bt.push(2).is_ok() && bt.push(2).is_ok() && bt.finish().is_ok());
         assert_eq!(bt.push(1), Err(BodyTrackerError::ContentLengthMismatch));
@@ -623,67 +623,43 @@ th!(items
     }
 
     #[test] fn binary_http_vectorized_boundaries_and_host_short_circuit() {
-        use binary_http::{validate_request, validate_response, validate_trailers, BinaryHttpError as BHE};
-        let mk = mk_pairs;
-        let cfg = SecureConfig::default();
-        let lus = cfg.with_strict_no_underscores(false);
-        // Header names & values across lengths 0..=40 (crossing 7, 8, 15, 16, 17, 31, 32 boundaries)
+        use binary_http::BinaryHttpError as BHE;
+        let (cfg, lus) = (SecureConfig::default(), SecureConfig::default().with_strict_no_underscores(false));
         for len in 1..=40usize {
-            let name = vec![b'a'; len];
-            let val = vec![b'v'; len];
-            let (b1, h1) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com"), (&name, &val)]);
-            assert!(validate_request::<false, true>(&h1, &b1, (0, 0), &cfg).is_ok());
-            // Leading / trailing SP and HTAB must be rejected on values of any length >= 1
+            let (name, val) = (vec![b'a'; len], vec![b'v'; len]);
+            assert!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com"), (&name, &val)], &cfg).is_ok());
             for &ows in b" \t" {
-                let mut lead = val.clone(); lead[0] = ows;
-                let (bl, hl) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &lead)]);
-                assert_eq!(validate_request::<false, true>(&hl, &bl, (0, 0), &cfg), Err(BHE::InvalidHeaderValue));
-                let mut trail = val.clone(); trail[len - 1] = ows;
-                let (bt, ht) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &trail)]);
-                assert_eq!(validate_request::<false, true>(&ht, &bt, (0, 0), &cfg), Err(BHE::InvalidHeaderValue));
+                let (mut lead, mut trail) = (val.clone(), val.clone());
+                (lead[0], trail[len - 1]) = (ows, ows);
+                assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &lead)], &cfg), Err(BHE::InvalidHeaderValue));
+                assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &trail)], &cfg), Err(BHE::InvalidHeaderValue));
             }
-            // Uppercase byte in header name rejected at any position
-            let mut up = name.clone(); up[len / 2] = b'A';
-            let (bu, hu) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&up, b"1")]);
-            assert_eq!(validate_request::<false, true>(&hu, &bu, (0, 0), &cfg), Err(BHE::InvalidHeaderName));
-            // Underscore in header name rejected under strict, allowed under lenient if non-security
-            let mut us = name.clone(); us[len - 1] = b'_';
-            let (bs, hs) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&us, b"1")]);
-            assert_eq!(validate_request::<false, true>(&hs, &bs, (0, 0), &cfg), Err(BHE::HeaderSecurity(UnderscoreInHeaderName)));
-            assert!(validate_request::<false, true>(&hs, &bs, (0, 0), &lus).is_ok());
-            // Embedded HTAB and obs-text valid in middle of value when len >= 3
+            let (mut up, mut us) = (name.clone(), name.clone());
+            (up[len / 2], us[len - 1]) = (b'A', b'_');
+            assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&up, b"1")], &cfg), Err(BHE::InvalidHeaderName));
+            assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&us, b"1")], &cfg), Err(BHE::HeaderSecurity(UnderscoreInHeaderName)));
+            assert!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&us, b"1")], &lus).is_ok());
             if len >= 3 {
                 for &okb in &[b'\t', 0x80u8, 0xff] {
                     let mut mv = val.clone(); mv[len / 2] = okb;
-                    let (bm, hm) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &mv)]);
-                    assert!(validate_request::<false, true>(&hm, &bm, (0, 0), &cfg).is_ok());
+                    assert!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (&name, &mv)], &cfg).is_ok());
                 }
             }
         }
-        // Empty value allowed
-        let (be, he) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-empty", b"")]);
-        assert!(validate_request::<false, true>(&he, &be, (0, 0), &cfg).is_ok());
-        // Obscured security name rejected even with strict_no_underscores=false
-        let (bo, ho) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"content_length", b"5")]);
-        assert_eq!(validate_request::<false, true>(&ho, &bo, (0, 0), &lus), Err(BHE::HeaderSecurity(UnderscoreInHeaderName)));
-        // Matching, case-differing, and mismatching :authority + host pairs, plus IPv6 and boundary dots
+        assert!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-empty", b"")], &cfg).is_ok());
+        assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"content_length", b"5")], &lus), Err(BHE::HeaderSecurity(UnderscoreInHeaderName)));
         for (auth, host, ok) in [
             (b"api.example.com:443".as_slice(), b"api.example.com:443".as_slice(), true),
             (b"api.example.com:443", b"API.EXAMPLE.COM:443", true),
             (b"[2001:db8::1]:8443", b"[2001:db8::1]:8443", true),
             (b"api.example.com", b"other.example.com", false),
         ] {
-            let (b, h) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", auth), (b"host", host)]);
-            assert_eq!(validate_request::<false, true>(&h, &b, (0, 0), &cfg).is_ok(), ok);
+            assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", auth), (b"host", host)], &cfg).is_ok(), ok);
         }
-        let (bd, hd) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a23456789012345..com")]);
-        assert_eq!(validate_request::<false, true>(&hd, &bd, (0, 0), &cfg), Err(BHE::HeaderSecurity(MalformedHost)));
-        // Response & trailers with long values
+        assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a23456789012345..com")], &cfg), Err(BHE::HeaderSecurity(MalformedHost)));
         let long_v = vec![b'z'; 40];
-        let (rb, rh) = mk(&[(b":status", b"200"), (b"x-long-header-name-0123", &long_v)]);
-        assert!(validate_response::<false>(&rh, &rb, (0, 0), &cfg).is_ok());
-        let (tb, th) = mk(&[(b"x-trailer-name-01234567", &long_v)]);
-        assert!(validate_trailers::<false>(&th, &tb, (0, 0), &cfg).is_ok());
+        assert!(vresp(&[(b":status", b"200"), (b"x-long-header-name-0123", &long_v)], &cfg).is_ok());
+        assert!(vtrail(&[(b"x-trailer-name-01234567", &long_v)], &cfg).is_ok());
     }
 
     #[test] fn bytesink_headmeta_and_framing_pair_api() {
@@ -800,39 +776,24 @@ th!(items
     }
 
     #[test] fn wave_12b0_regressions_static_mask_101_host_and_huffman() {
-        use binary_http::{validate_request, validate_response, validate_trailers, BinaryHttpError as BHE};
+        use binary_http::{validate_response, validate_trailers, BinaryHttpError as BHE};
         use marbhttp_header_secure::huffman::{huffman_decode_into_slice, huffman_encode_into, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
 
         // 1. P1 static_name_mask MUST NEVER skip forbidden/hop-by-hop header checks or pseudo-header placement
-        let mk = mk_pairs;
-        let cfg = SecureConfig::default();
-        let all_static = (u64::MAX, u64::MAX);
+        let (cfg, all_static) = (SecureConfig::default(), (u64::MAX, u64::MAX));
         for &(bad_name, bad_val) in &[
-            (b"transfer-encoding".as_slice(), b"chunked".as_slice()),
-            (b"connection", b"keep-alive"),
-            (b"keep-alive", b"timeout=5"),
-            (b"proxy-connection", b"keep-alive"),
-            (b"upgrade", b"h2c"),
-            (b"te", b"gzip"),
-            (b"te", b"trailers, deflate"),
-            (b"te", b""),
+            (b"transfer-encoding".as_slice(), b"chunked".as_slice()), (b"connection", b"keep-alive"), (b"keep-alive", b"timeout=5"),
+            (b"proxy-connection", b"keep-alive"), (b"upgrade", b"h2c"), (b"te", b"gzip"), (b"te", b"trailers, deflate"), (b"te", b""),
         ] {
-            let (rb, rh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (bad_name, bad_val)]);
-            assert_eq!(validate_request::<true, true>(&rh, &rb, all_static, &cfg), Err(BHE::ForbiddenHeader));
-            let (sb, sh) = mk(&[(b":status", b"200"), (bad_name, bad_val)]);
+            assert_eq!(vreq_static(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (bad_name, bad_val)], &cfg), Err(BHE::ForbiddenHeader));
+            let (sb, sh) = mk_pairs(&[(b":status", b"200"), (bad_name, bad_val)]);
             assert_eq!(validate_response::<true>(&sh, &sb, all_static, &cfg), Err(BHE::ForbiddenHeader));
-            let (tb, th) = mk(&[(bad_name, bad_val)]);
+            let (tb, th) = mk_pairs(&[(bad_name, bad_val)]);
             assert_eq!(validate_trailers::<true>(&th, &tb, all_static, &cfg), Err(BHE::ForbiddenHeader));
         }
-        // `te: trailers` remains allowed even with static_name_mask set
-        let (okb, okh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"te", b"trailers")]);
-        assert!(validate_request::<true, true>(&okh, &okb, all_static, &cfg).is_ok());
-        // Pseudo-header after regular header rejected even when static_name_mask bit is set
-        let (pb, ph) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"1"), (b":authority", b"example.com")]);
-        assert_eq!(validate_request::<true, true>(&ph, &pb, all_static, &cfg), Err(BHE::InvalidPseudoHeader));
-        // Empty regular header name rejected even when static_name_mask bit is set
-        let (eb, eh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"", b"v")]);
-        assert_eq!(validate_request::<true, true>(&eh, &eb, all_static, &cfg), Err(BHE::InvalidHeaderName));
+        assert!(vreq_static(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"te", b"trailers")], &cfg).is_ok());
+        assert_eq!(vreq_static(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"x-a", b"1"), (b":authority", b"example.com")], &cfg), Err(BHE::InvalidPseudoHeader));
+        assert_eq!(vreq_static(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"", b"v")], &cfg), Err(BHE::InvalidHeaderName));
 
         // 2. SecureResponseOutcome::should_keep_alive returns false for 101 Switching Protocols
         let r101_11 = b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
@@ -952,48 +913,31 @@ th!(items
         assert_eq!(http1_target_to_path(b"https://a.com"), (b"/".as_slice(), b"".as_slice()));
 
         // 2. Mandatory authority/Host enforcement when enabled
-        let mk = mk_pairs;
         let strict_auth = SecureConfig::default().with_require_authority_or_host(true);
-        let (nb, nh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")]);
-        assert_eq!(validate_request::<false, true>(&nh, &nb, (0, 0), &strict_auth), Err(BHE::HeaderSecurity(MissingHost)));
-        let (nb2, nh2) = mk(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/")]);
-        assert_eq!(validate_request::<false, true>(&nh2, &nb2, (0, 0), &strict_auth), Err(BHE::HeaderSecurity(MissingHost)));
-        let (hb, hh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"host", b"example.com")]);
-        assert!(validate_request::<false, true>(&hh, &hb, (0, 0), &strict_auth).is_ok());
-        let (ab, ah) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com")]);
-        assert!(validate_request::<false, true>(&ah, &ab, (0, 0), &strict_auth).is_ok());
+        assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], &strict_auth), Err(BHE::HeaderSecurity(MissingHost)));
+        assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/")], &strict_auth), Err(BHE::HeaderSecurity(MissingHost)));
+        assert!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"host", b"example.com")], &strict_auth).is_ok());
+        assert!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com")], &strict_auth).is_ok());
 
         // 3. prefixed_int::encode_into edge & atomicity checks
         let mut tiny_pi = [0u8; 1];
         let mut s_pi = SliceSink::new(&mut tiny_pi);
-        assert_eq!(prefixed_int::encode_into(1337, 5, 0, &mut s_pi), Err(SinkOverflow));
-        assert!(s_pi.is_empty());
-        assert_eq!(prefixed_int::encode_into(1, 0, 0, &mut s_pi), Err(SinkOverflow));
-        assert_eq!(prefixed_int::encode_into(1, 9, 0, &mut s_pi), Err(SinkOverflow));
-        assert_eq!(prefixed_int::encoded_len(1, 0), 0);
-        assert_eq!(prefixed_int::encoded_len(1, 9), 0);
+        th!(eq prefixed_int::encode_into(1337, 5, 0, &mut s_pi) => Err(SinkOverflow); s_pi.is_empty() => true; prefixed_int::encode_into(1, 0, 0, &mut s_pi) => Err(SinkOverflow); prefixed_int::encode_into(1, 9, 0, &mut s_pi) => Err(SinkOverflow); prefixed_int::encoded_len(1, 0) => 0; prefixed_int::encoded_len(1, 9) => 0;);
 
         // 4. ByteSink::try_claim_slice object safety & write_http1_request/response (single + multi-cookie + overflow)
         let mut claim_arr = [0u8; 16];
         let mut claim_sink = SliceSink::new(&mut claim_arr);
         let dyn_sink: &mut dyn ByteSink = &mut claim_sink;
         dyn_sink.try_claim_slice(4).unwrap().copy_from_slice(b"test");
-        assert_eq!(dyn_sink.len(), 4);
-        assert!(dyn_sink.try_claim_slice(20).is_none());
-        let (cb, ch) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"cookie", b"a=1"), (b"x-k", b"v"), (b"cookie", b"b=2")]);
+        assert!(dyn_sink.len() == 4 && dyn_sink.try_claim_slice(20).is_none());
+        let (cb, ch) = mk_pairs(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"cookie", b"a=1"), (b"x-k", b"v"), (b"cookie", b"b=2")]);
         let head = validate_request::<false, true>(&ch, &cb, (0, 0), &strict_auth).unwrap();
-        let mut mc_arr = [0u8; 128];
-        let mut mc_out = SliceSink::new(&mut mc_arr);
-        write_http1_request(head.method, head.authority, head.path, head.host, &ch[head.regular_start..], &cb, &mut mc_out).unwrap();
-        assert_eq!(mc_out.as_slice(), b"GET / HTTP/1.1\r\nhost: a.com\r\nx-k: v\r\ncookie: a=1; b=2\r\n\r\n");
-        let mut short_buf = [0u8; 10];
-        let mut short_sink = SliceSink::new(&mut short_buf);
-        assert_eq!(write_http1_request(head.method, head.authority, head.path, head.host, &ch[head.regular_start..], &cb, &mut short_sink), Err(BHE::BufferTooSmall));
-        assert!(short_sink.is_empty());
-        let mut resp_arr = [0u8; 128];
-        let mut resp_out = SliceSink::new(&mut resp_arr);
-        write_http1_response(200, &ch[head.regular_start..], &cb, &mut resp_out).unwrap();
-        assert_eq!(resp_out.as_slice(), b"HTTP/1.1 200 \r\nx-k: v\r\ncookie: a=1; b=2\r\n\r\n");
+        let (r_mc, w_mc) = with_sink::<128, _>(|s| write_http1_request(head.method, head.authority, head.path, head.host, &ch[head.regular_start..], &cb, s));
+        assert_eq!((r_mc, w_mc.as_slice()), (Ok(()), b"GET / HTTP/1.1\r\nhost: a.com\r\nx-k: v\r\ncookie: a=1; b=2\r\n\r\n".as_slice()));
+        let (r_sh, w_sh) = with_sink::<10, _>(|s| write_http1_request(head.method, head.authority, head.path, head.host, &ch[head.regular_start..], &cb, s));
+        assert_eq!((r_sh, w_sh.is_empty()), (Err(BHE::BufferTooSmall), true));
+        let (r_rp, w_rp) = with_sink::<128, _>(|s| write_http1_response(200, &ch[head.regular_start..], &cb, s));
+        assert_eq!((r_rp, w_rp.as_slice()), (Ok(()), b"HTTP/1.1 200 \r\nx-k: v\r\ncookie: a=1; b=2\r\n\r\n".as_slice()));
 
         // 5. Outbound HTTP/1.1 head encoders & canonical_reason
         let cfg = SecureConfig::default();
@@ -1521,77 +1465,36 @@ th!(items
 
     #[test] fn cycle16_wave3_binary_http_host_huffman_arena_and_framing() {
         use binary_http::{
-            encode_string_prefixed, huffman, validate_request, validate_response, validate_trailers, write_http1_request, write_http1_response, BinaryHttpError as BHE,
+            encode_string_prefixed, huffman, validate_request, write_http1_request, write_http1_response, BinaryHttpError as BHE,
         };
         let cfg = SecureConfig::default();
 
         // 1. validate_response: reject forbidden :status 101, malformed statuses, duplicate/late pseudo, forbidden headers, 1xx/204 CL
-        for bad_status in [b"101".as_slice(), b"099", b"600", b"20", b"2000", b"20a", b""] {
-            let (b, h) = mk_pairs(&[(b":status", bad_status)]);
-            assert_eq!(validate_response::<false>(&h, &b, (0, 0), &cfg), Err(BHE::InvalidPseudoHeader), "status {:?}", bad_status);
-        }
-        let (b_dup, h_dup) = mk_pairs(&[(b":status", b"200"), (b":status", b"200")]);
-        assert_eq!(validate_response::<false>(&h_dup, &b_dup, (0, 0), &cfg), Err(BHE::InvalidPseudoHeader));
-        let (b_late, h_late) = mk_pairs(&[(b"x-a", b"1"), (b":status", b"200")]);
-        assert_eq!(validate_response::<false>(&h_late, &b_late, (0, 0), &cfg), Err(BHE::InvalidPseudoHeader));
-        let (b_miss, h_miss) = mk_pairs(&[(b"x-a", b"1")]);
-        assert_eq!(validate_response::<false>(&h_miss, &b_miss, (0, 0), &cfg), Err(BHE::InvalidPseudoHeader));
-        for st in [b"100".as_slice(), b"103", b"204"] {
-            let (b, h) = mk_pairs(&[(b":status", st), (b"content-length", b"0")]);
-            assert_eq!(validate_response::<false>(&h, &b, (0, 0), &cfg), Err(BHE::HeaderSecurity(UnexpectedBody)));
-        }
-        for (k, v) in [
-            (b"connection".as_slice(), b"keep-alive".as_slice()), (b"transfer-encoding", b"chunked"),
-            (b"keep-alive", b"timeout=5"), (b"proxy-connection", b"keep-alive"), (b"upgrade", b"h2c"), (b"te", b"gzip"),
-        ] {
-            let (b, h) = mk_pairs(&[(b":status", b"200"), (k, v)]);
-            assert_eq!(validate_response::<false>(&h, &b, (0, 0), &cfg), Err(BHE::ForbiddenHeader));
+        for bad_status in [b"101".as_slice(), b"099", b"600", b"20", b"2000", b"20a", b""] { assert_eq!(vresp(&[(b":status", bad_status)], &cfg), Err(BHE::InvalidPseudoHeader)); }
+        for bad in [&[(b":status".as_slice(), b"200".as_slice()), (b":status", b"200")][..], &[(b"x-a", b"1"), (b":status", b"200")], &[(b"x-a", b"1")]] { assert_eq!(vresp(bad, &cfg), Err(BHE::InvalidPseudoHeader)); }
+        for st in [b"100".as_slice(), b"103", b"204"] { assert_eq!(vresp(&[(b":status", st), (b"content-length", b"0")], &cfg), Err(BHE::HeaderSecurity(UnexpectedBody))); }
+        for (k, v) in [(b"connection".as_slice(), b"keep-alive".as_slice()), (b"transfer-encoding", b"chunked"), (b"keep-alive", b"timeout=5"), (b"proxy-connection", b"keep-alive"), (b"upgrade", b"h2c"), (b"te", b"gzip")] {
+            assert_eq!(vresp(&[(b":status", b"200"), (k, v)], &cfg), Err(BHE::ForbiddenHeader));
         }
 
         // 2. validate_trailers: reject te: trailers as well as host, content-length, and pseudo-headers
-        for (k, v, exp) in [
-            (b"te".as_slice(), b"trailers".as_slice(), BHE::ForbiddenHeader),
-            (b"host", b"example.com", BHE::ForbiddenHeader),
-            (b"content-length", b"0", BHE::ForbiddenHeader),
-            (b":status", b"200", BHE::InvalidPseudoHeader),
-        ] {
-            let (b, h) = mk_pairs(&[(k, v)]);
-            assert_eq!(validate_trailers::<false>(&h, &b, (0, 0), &cfg), Err(exp));
+        for (k, v, exp) in [(b"te".as_slice(), b"trailers".as_slice(), BHE::ForbiddenHeader), (b"host", b"example.com", BHE::ForbiddenHeader), (b"content-length", b"0", BHE::ForbiddenHeader), (b":status", b"200", BHE::InvalidPseudoHeader)] {
+            assert_eq!(vtrail(&[(k, v)], &cfg), Err(exp));
         }
 
         // 3. write_http1_response & write_http1_request negative, boundary, and fallback sink tests
         let mut out_arr = [0u8; 256];
         assert_eq!(write_http1_response(101, &[], &[], &mut SliceSink::new(&mut out_arr)), Err(BHE::InvalidPseudoHeader));
         assert_eq!(write_http1_response(200, &[hdr(99, 4, 0, 1)], b"abc", &mut SliceSink::new(&mut out_arr)), Err(BHE::HeaderSecurity(Parse(ParseError::Invalid))));
-        for (k, v, exp) in [
-            (b":pseudo".as_slice(), b"1".as_slice(), BHE::InvalidPseudoHeader),
-            (b"X-Upper", b"1", BHE::InvalidHeaderName),
-            (b"", b"1", BHE::InvalidHeaderName),
-            (b"connection", b"close", BHE::ForbiddenHeader),
-            (b"transfer-encoding", b"chunked", BHE::ForbiddenHeader),
-            (b"x-crlf", b"a\r\nb", BHE::InvalidHeaderValue),
-            (b"x-ows", b" val", BHE::InvalidHeaderValue),
-            (b"x-ows2", b"val\t", BHE::InvalidHeaderValue),
-        ] {
+        for (k, v, exp) in [(b":pseudo".as_slice(), b"1".as_slice(), BHE::InvalidPseudoHeader), (b"X-Upper", b"1", BHE::InvalidHeaderName), (b"", b"1", BHE::InvalidHeaderName), (b"connection", b"close", BHE::ForbiddenHeader), (b"transfer-encoding", b"chunked", BHE::ForbiddenHeader), (b"x-crlf", b"a\r\nb", BHE::InvalidHeaderValue), (b"x-ows", b" val", BHE::InvalidHeaderValue), (b"x-ows2", b"val\t", BHE::InvalidHeaderValue)] {
             let (b, h) = mk_pairs(&[(k, v)]);
             assert_eq!(write_http1_response(200, &h, &b, &mut SliceSink::new(&mut out_arr)), Err(exp));
         }
-        // Host-less write_http1_request rejected with MissingHost; bad method/target/authority rejected
         let (nb, nh) = mk_pairs(&[(b":method", b"GET"), (b":path", b"/")]);
         assert_eq!(write_http1_request(nh[0].value, None, Some(nh[1].value), None, &[], &nb, &mut SliceSink::new(&mut out_arr)), Err(BHE::HeaderSecurity(MissingHost)));
-        let (bm, bmh) = mk_pairs(&[(b":method", b"GE T"), (b":path", b"/"), (b":authority", b"a.com")]);
-        assert_eq!(write_http1_request(bmh[0].value, Some(bmh[2].value), Some(bmh[1].value), None, &[], &bm, &mut SliceSink::new(&mut out_arr)), Err(BHE::HeaderSecurity(MalformedMethod)));
-        let (bt, bth) = mk_pairs(&[(b":method", b"GET"), (b":path", b"/a\r\nb"), (b":authority", b"a.com")]);
-        assert_eq!(write_http1_request(bth[0].value, Some(bth[2].value), Some(bth[1].value), None, &[], &bt, &mut SliceSink::new(&mut out_arr)), Err(BHE::HeaderSecurity(MalformedRequestTarget)));
-        let (ba, bah) = mk_pairs(&[(b":method", b"GET"), (b":path", b"/"), (b":authority", b"bad host")]);
-        assert_eq!(write_http1_request(bah[0].value, Some(bah[2].value), Some(bah[1].value), None, &[], &ba, &mut SliceSink::new(&mut out_arr)), Err(BHE::HeaderSecurity(MalformedHost)));
-        // Fallback ByteSink (try_claim_slice returns None) with normal + overflow rollback
-        struct NoClaimSink { buf: Vec<u8>, cap: usize }
-        impl ByteSink for NoClaimSink {
-            fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { if self.buf.len() >= self.cap { return Err(SinkOverflow); } self.buf.push(byte); Ok(()) }
-            fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { if self.buf.len() + bytes.len() > self.cap { return Err(SinkOverflow); } self.buf.extend_from_slice(bytes); Ok(()) }
-            fn len(&self) -> usize { self.buf.len() }
-            fn truncate(&mut self, len: usize) { self.buf.truncate(len); }
+        for (m, p, a, exp) in [(b"GE T".as_slice(), b"/".as_slice(), b"a.com".as_slice(), MalformedMethod), (b"GET", b"/a\r\nb", b"a.com", MalformedRequestTarget), (b"GET", b"/", b"bad host", MalformedHost)] {
+            let (b, h) = mk_pairs(&[(b":method", m), (b":path", p), (b":authority", a)]);
+            assert_eq!(write_http1_request(h[0].value, Some(h[2].value), Some(h[1].value), None, &[], &b, &mut SliceSink::new(&mut out_arr)), Err(BHE::HeaderSecurity(exp)));
         }
         let (okb, okh) = mk_pairs(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/p"), (b"x-a", b"1")]);
         let ok_head = validate_request::<false, true>(&okh, &okb, (0, 0), &cfg).unwrap();
@@ -1706,5 +1609,48 @@ th!(items
         let mut fr_oob = FramingState::new(&cfg);
         fr_oob.header_no_underscores(raw, sp(9999, 4), sp(0, 1), 1, true);
         assert_eq!(fr_oob.error(), Some(Parse(ParseError::Invalid)));
+
+        // 8. Cycle 17 Wave 1: pub strict header name/value/pchar validators & single-pass >128B Huffman encoding
+        use binary_http::{is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar};
+        assert!(!is_valid_strict_header_name(b"") && is_valid_strict_header_value(b"") && is_valid_strict_pchar(b""));
+        for len in 1..=40usize {
+            let (n, v) = (vec![b'a'; len], vec![b'x'; len]);
+            assert!(is_valid_strict_header_name(&n) && is_valid_strict_header_value(&v) && is_valid_strict_pchar(&v));
+            let (mut up, mut us, mut ctl) = (n.clone(), n.clone(), v.clone());
+            (up[len / 2], us[len - 1], ctl[len / 2]) = (b'Z', b'_', 0x7f);
+            assert!(!is_valid_strict_header_name(&up) && !is_valid_strict_header_name(&us) && !is_valid_strict_header_value(&ctl));
+            let (mut sp_l, mut sp_r) = (v.clone(), v.clone());
+            (sp_l[0], sp_r[len - 1]) = (b' ', b'\t');
+            assert!(!is_valid_strict_header_value(&sp_l) && !is_valid_strict_header_value(&sp_r));
+        }
+        assert!(is_valid_strict_header_name(b"x-v2!#$%&'*+.^`|~") && !is_valid_strict_pchar(b"/a%20b") && is_valid_strict_pchar(b"/v1/items?a=1&b=2"));
+        // Single-pass >128B & >512B Huffman encoding: varint boundary crossing (140B->~100B), >512B, tight SliceSink, NoClaimSink, incompressible
+        let h140 = b"a".repeat(140);
+        let h600 = b"https://api.example.com/v1/items?page=1&limit=100&token=0123456789abcdef".repeat(9);
+        let incomp = vec![0x00u8; 200];
+        for src in [h140.as_slice(), h600.as_slice(), incomp.as_slice()] {
+            let mut ref_buf = vec![0u8; src.len() + 16];
+            let mut ref_sink = SliceSink::new(&mut ref_buf);
+            let hlen = huffman::huffman_encoded_len(src);
+            if hlen < src.len() { prefixed_int::encode_into(hlen as u64, 7, 0x80, &mut ref_sink).unwrap(); huffman::huffman_encode_into(src, &mut ref_sink).unwrap(); }
+            else { prefixed_int::encode_into(src.len() as u64, 7, 0x00, &mut ref_sink).unwrap(); ref_sink.try_extend_from_slice(src).unwrap(); }
+            let expected = ref_sink.as_slice();
+            let mut gen_buf = vec![0u8; src.len() + 16];
+            let mut gen_sink = SliceSink::new(&mut gen_buf);
+            encode_string_prefixed(src, 7, 0x80, 0x00, true, &mut gen_sink).unwrap();
+            assert_eq!(gen_sink.as_slice(), expected);
+            // Tight SliceSink sized exactly to compressed output (triggers cold fallback when expected.len() < max_int + max_huff)
+            let mut tight_buf = vec![0u8; expected.len()];
+            let mut tight_sink = SliceSink::new(&mut tight_buf);
+            encode_string_prefixed(src, 7, 0x80, 0x00, true, &mut tight_sink).unwrap();
+            assert_eq!(tight_sink.as_slice(), expected);
+            // NoClaimSink + atomic overflow rollback
+            let mut nc = NoClaimSink { buf: Vec::new(), cap: expected.len() };
+            encode_string_prefixed(src, 7, 0x80, 0x00, true, &mut nc).unwrap();
+            assert_eq!(nc.buf.as_slice(), expected);
+            let mut nc_ov = NoClaimSink { buf: b"pre".to_vec(), cap: 3 + expected.len() - 1 };
+            assert_eq!(encode_string_prefixed(src, 7, 0x80, 0x00, true, &mut nc_ov), Err(SinkOverflow));
+            assert_eq!(nc_ov.buf, b"pre");
+        }
     }
 );
