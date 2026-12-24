@@ -5,11 +5,11 @@ use alloc::vec::Vec;
 pub use crate::arena::*;
 #[cfg(feature = "alloc")]
 use crate::bail_if;
-use crate::{compact_items, doc_enum, huffman, pub_consts, sink::write_atomic, ByteSink, SinkOverflow, SliceSink};
+use crate::{compact_items, doc_enum, huffman, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow, SliceSink};
 
 /// Shared RFC 7541 §5.1 / RFC 9204 §4.1.1 variable-length prefixed integer codec.
 pub mod prefixed_int {
-    use crate::{compact_items, doc_enum, ByteSink, SinkOverflow};
+    use crate::{compact_items, doc_enum, impl_error_display, ByteSink, SinkOverflow};
     #[cfg(feature = "alloc")]
     use alloc::vec::Vec;
     doc_enum! {
@@ -22,12 +22,7 @@ pub mod prefixed_int {
         }
     }
     compact_items! {
-        impl core::fmt::Display for PrefixedIntError {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(match *self { Self::Incomplete => "incomplete prefixed integer", Self::Overflow => "prefixed integer overflow" })
-            }
-        }
-        impl core::error::Error for PrefixedIntError {}
+        impl_error_display!(PrefixedIntError { Incomplete => "incomplete prefixed integer", Overflow => "prefixed integer overflow" });
         #[cold] #[inline(never)]
         fn decode_multi(buf: &[u8], mut val: u64) -> Result<(u64, usize), PrefixedIntError> {
             let (mut shift, mut pos) = (0u32, 1usize);
@@ -128,15 +123,10 @@ compact_items! {
     impl From<huffman::HuffmanError> for StringCodecError {
         #[inline(always)] fn from(e: huffman::HuffmanError) -> Self { match e { huffman::HuffmanError::InvalidCode => Self::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => Self::TooLarge } }
     }
-    impl core::fmt::Display for StringCodecError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str(match *self {
-                Self::Incomplete => "incomplete prefixed string", Self::IntegerOverflow => "prefixed string integer overflow",
-                Self::TooLarge => "prefixed string exceeds maximum length", Self::InvalidHuffman => "invalid Huffman string encoding",
-            })
-        }
-    }
-    impl core::error::Error for StringCodecError {}
+    impl_error_display!(StringCodecError {
+        Incomplete => "incomplete prefixed string", IntegerOverflow => "prefixed string integer overflow",
+        TooLarge => "prefixed string exceeds maximum length", InvalidHuffman => "invalid Huffman string encoding",
+    });
 
     #[cold] #[inline(never)]
     fn encode_string_prefixed_long_huff<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, out: &mut S) -> Result<bool, SinkOverflow> {

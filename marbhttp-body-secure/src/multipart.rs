@@ -30,20 +30,39 @@ compact_items! {
     }
 
     #[doc = "Policy-enforcing streaming multipart decoder delegating to [`MultipartDecoder`]."]
-    #[derive(Clone, Debug)] pub struct SecureMultipartDecoder { inner: MultipartDecoder, strict_no_underscores: bool, max_header_name: usize, latched: Option<MultipartError> }
+    #[derive(Clone, Debug)] pub struct SecureMultipartDecoder { inner: MultipartDecoder, config: SecureMultipartConfig, latched: Option<MultipartError> }
     impl SecureMultipartDecoder {
-        #[doc = "Creates a new hardened multipart decoder for `boundary` and `config`."] pub fn new(boundary: &[u8], config: SecureMultipartConfig) -> Result<Self, MultipartError> { Ok(Self { inner: MultipartDecoder::new(boundary, config.inner.with_strict_crlf(true))?, strict_no_underscores: config.strict_no_underscores, max_header_name: config.max_header_name, latched: None }) }
+        #[doc = "Creates a new hardened multipart decoder for `boundary` and `config`."] pub fn new(boundary: &[u8], mut config: SecureMultipartConfig) -> Result<Self, MultipartError> { config.inner = config.inner.with_strict_crlf(true); Ok(Self { inner: MultipartDecoder::new(boundary, config.inner)?, config, latched: None }) }
         #[doc = "Resets the decoder for reuse while preserving boundary and policy."] #[inline] pub fn reset(&mut self) { self.inner.reset(); self.latched = None; }
+        #[doc = "Returns the validated boundary bytes."] #[inline(always)] pub fn boundary(&self) -> &[u8] { self.inner.boundary() }
+        #[doc = "Returns the effective underlying [`MultipartConfig`] limits."] #[inline(always)] pub const fn config(&self) -> &MultipartConfig { &self.config.inner }
         #[doc = "Advances decoding on `buf`, enforcing part header control-byte and underscore policies."] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<MultipartStep<'a>, MultipartError> {
             if let Some(e) = self.latched { return Err(e); }
             let step = self.inner.step(buf)?;
-            if let MultipartStep::Header { name, value, .. } = step && let Err(e) = check_part_header(name, value, self.strict_no_underscores, self.max_header_name) { self.latched = Some(e); return Err(e); }
+            if let MultipartStep::Header { name, value, .. } = step && let Err(e) = check_part_header(name, value, self.config.strict_no_underscores, self.config.max_header_name) { self.latched = Some(e); return Err(e); }
             Ok(step)
         }
         #[doc = "Verifies that the multipart stream reached its closing `--boundary--` before EOF."] #[inline] pub fn finish_eof(&mut self) -> Result<(), MultipartError> { if let Some(e) = self.latched { Err(e) } else { self.inner.finish_eof() } }
         #[doc = "Returns `true` once the closing `--boundary--` delimiter has been reached cleanly."] #[inline(always)] pub const fn is_done(&self) -> bool { self.latched.is_none() && self.inner.is_done() }
         #[doc = "Returns the number of parts started so far."] #[inline(always)] pub const fn part_count(&self) -> usize { self.inner.part_count() }
         #[doc = "Returns cumulative part payload bytes emitted so far."] #[inline(always)] pub const fn total_body_bytes(&self) -> u64 { self.inner.total_body_bytes() }
+    }
+
+    #[inline(always)] const fn u64_dec_len(mut n: u64) -> u64 { let mut l = 1u64; while n >= 10 { n /= 10; l += 1; } l }
+    #[inline(always)] const fn is_valid_boundary_const(b: &[u8]) -> bool {
+        if b.is_empty() || b.len() > 70 || b[b.len() - 1] == b' ' { return false; }
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if !(c.is_ascii_alphanumeric() || matches!(c, b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?' | b' ')) { return false; }
+            i += 1;
+        }
+        true
+    }
+    #[inline(always)] const fn is_val_ctl_free_const(s: &[u8]) -> bool {
+        let mut i = 0;
+        while i < s.len() { if (s[i] < 0x20 && s[i] != b'\t') || s[i] == 0x7F { return false; } i += 1; }
+        true
     }
 
     #[doc = "Policy-enforcing streaming multipart encoder delegating to [`MultipartEncoder`]."]
@@ -59,5 +78,28 @@ compact_items! {
         #[doc = "Starts a `multipart/byteranges` part with `Content-Type` and `Content-Range`."] #[inline] pub fn start_byterange_part<S: ByteSink + ?Sized>(&mut self, content_type: &[u8], start: u64, end: u64, total: u64, out: &mut S) -> Result<usize, MultipartError> { self.inner.start_byterange_part(content_type, start, end, total, out) }
         #[doc = "Writes part payload bytes directly into `out`."] #[inline] pub fn write_body<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, MultipartError> { self.inner.write_body(data, out) }
         #[doc = "Writes the closing `--boundary--\\r\\n` delimiter into `out`."] #[inline] pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, MultipartError> { self.inner.finish(out) }
+        #[doc = "Computes the exact checked wire `Content-Length` for a `multipart/byteranges` response."]
+        pub const fn byteranges_wire_len(boundary: &[u8], content_type: &[u8], total: u64, ranges: &[(u64, u64)]) -> Option<u64> {
+            if !is_valid_boundary_const(boundary) || content_type.is_empty() || !is_val_ctl_free_const(content_type) { return None; }
+            let Some(ct_hdr) = 16u64.checked_add(content_type.len() as u64) else { return None };
+            let (blen, total_digits, mut wire, mut i) = (boundary.len() as u64, u64_dec_len(total), 0u64, 0usize);
+            while i < ranges.len() {
+                let (start, end) = ranges[i];
+                if start > end || end >= total { return None; }
+                let Some(delim) = blen.checked_add(if i == 0 { 4 } else { 6 }) else { return None };
+                let Some(cr0) = 25u64.checked_add(u64_dec_len(start)) else { return None };
+                let Some(cr1) = cr0.checked_add(u64_dec_len(end)) else { return None };
+                let Some(cr_hdr) = cr1.checked_add(total_digits) else { return None };
+                let Some(body_len) = (end - start).checked_add(1) else { return None };
+                let Some(w0) = wire.checked_add(delim) else { return None };
+                let Some(w1) = w0.checked_add(ct_hdr) else { return None };
+                let Some(w2) = w1.checked_add(cr_hdr) else { return None };
+                let Some(w3) = w2.checked_add(2) else { return None };
+                let Some(w4) = w3.checked_add(body_len) else { return None };
+                (wire, i) = (w4, i + 1);
+            }
+            let Some(close) = blen.checked_add(if ranges.is_empty() { 6 } else { 8 }) else { return None };
+            wire.checked_add(close)
+        }
     }
 }

@@ -4,7 +4,7 @@ use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
 
 /// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
 pub mod sfv {
-    use crate::{compact_items, doc_enum, ensure, sink::write_atomic, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
+    use crate::{compact_items, doc_enum, ensure, impl_error_display, sink::write_atomic, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
 
     const MAX_INT: i64 = 999_999_999_999_999;
 
@@ -126,18 +126,11 @@ pub mod sfv {
             t
         };
 
-        impl core::fmt::Display for SfvError {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(match *self {
-                    Self::InvalidSyntax => "invalid RFC 9651 Structured Field syntax",
-                    Self::NumberOutOfRange => "RFC 9651 number out of range",
-                    Self::InvalidKey => "invalid RFC 9651 key",
-                    Self::InvalidValue => "invalid RFC 9651 bare item value",
-                    Self::Overflow => "Structured Field sink overflow",
-                })
-            }
-        }
-        impl core::error::Error for SfvError {}
+        impl_error_display!(SfvError {
+            InvalidSyntax => "invalid RFC 9651 Structured Field syntax", NumberOutOfRange => "RFC 9651 number out of range",
+            InvalidKey => "invalid RFC 9651 key", InvalidValue => "invalid RFC 9651 bare item value",
+            Overflow => "Structured Field sink overflow",
+        });
         impl From<SinkOverflow> for SfvError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
 
         #[inline(always)] fn skip_sp(s: &[u8], i: &mut usize) { while *i < s.len() && s[*i] == b' ' { *i += 1; } }

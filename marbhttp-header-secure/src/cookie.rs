@@ -9,8 +9,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, is_all_vchar_sp, is_nonzero16, read_le_u16, read_le_u32, read_le_u64, sink::write_atomic, tchar_name_valid, trim_ows,
-    ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+    _swar, bail_if, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, is_nonzero16, read_le_u16, read_le_u32, read_le_u64, sink::write_atomic,
+    split_byte_swar, tchar_name_valid, trim_ows, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
 };
 
 doc_enum! {
@@ -79,37 +79,15 @@ compact_items! {
         t
     };
 
-    impl core::fmt::Display for CookieError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str(match *self {
-                Self::EmptyName => "empty cookie name",
-                Self::InvalidName => "invalid cookie name",
-                Self::InvalidValue => "invalid cookie value",
-                Self::MissingEquals => "missing '=' in cookie pair",
-                Self::InvalidAttribute => "invalid Set-Cookie attribute",
-                Self::InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants",
-                Self::SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute",
-                Self::Overflow => "cookie sink overflow",
-            })
-        }
-    }
-    impl core::error::Error for CookieError {}
+    impl_error_display!(CookieError {
+        EmptyName => "empty cookie name", InvalidName => "invalid cookie name",
+        InvalidValue => "invalid cookie value", MissingEquals => "missing '=' in cookie pair",
+        InvalidAttribute => "invalid Set-Cookie attribute", InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants",
+        SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute", Overflow => "cookie sink overflow",
+    });
     impl From<SinkOverflow> for CookieError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
 
-    #[inline(always)]
-    fn split_semi(s: &[u8]) -> (&[u8], Option<&[u8]>) {
-        let mut i = 0usize;
-        while i + 8 <= s.len() {
-            let m = _swar::word_has_mask(read_le_u64(s, i), b';');
-            if m != 0 {
-                let p = i + (m.trailing_zeros() >> 3) as usize;
-                return (&s[..p], Some(&s[p + 1..]));
-            }
-            i += 8;
-        }
-        while i < s.len() { if s[i] == b';' { return (&s[..i], Some(&s[i + 1..])); } i += 1; }
-        (s, None)
-    }
+    #[inline(always)] fn split_semi(s: &[u8]) -> (&[u8], Option<&[u8]>) { split_byte_swar(s, b';') }
 
     #[inline(always)]
     fn bad_cookie_octet16(c: &[u8; 16]) -> [u8; 16] {

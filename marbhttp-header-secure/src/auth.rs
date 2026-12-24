@@ -17,7 +17,7 @@
 
 use core::fmt;
 
-use crate::{bail_if, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, is_ctl_byte, read_le_u16, sink::write_atomic, trim_ows, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
+use crate::{bail_if, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar, read_le_u16, sink::write_atomic, skip_ows, trim_ows, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
 
 doc_enum! {
     /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
@@ -123,22 +123,13 @@ pub struct ChallengeIter<'a> {
 }
 
 compact_items! {
-    impl fmt::Display for AuthError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(match *self {
-                Self::Empty => "empty authentication header",
-                Self::InvalidScheme => "invalid authentication scheme",
-                Self::InvalidToken68 => "invalid token68",
-                Self::InvalidParam => "invalid auth-param",
-                Self::InvalidBase64 => "invalid Basic base64 payload",
-                Self::MissingColon => "missing ':' in Basic credentials",
-                Self::InvalidControlByte => "forbidden control byte in auth header",
-                Self::BufferTooSmall => "output buffer too small",
-                Self::InvalidSyntax => "invalid authentication header syntax",
-            })
-        }
-    }
-    impl core::error::Error for AuthError {}
+    impl_error_display!(AuthError {
+        Empty => "empty authentication header", InvalidScheme => "invalid authentication scheme",
+        InvalidToken68 => "invalid token68", InvalidParam => "invalid auth-param",
+        InvalidBase64 => "invalid Basic base64 payload", MissingColon => "missing ':' in Basic credentials",
+        InvalidControlByte => "forbidden control byte in auth header", BufferTooSmall => "output buffer too small",
+        InvalidSyntax => "invalid authentication header syntax",
+    });
     impl From<SinkOverflow> for AuthError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
 
     impl fmt::Debug for AuthParam<'_> {
@@ -174,7 +165,6 @@ compact_items! {
         }
     }
 
-    #[inline(always)] fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && s.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
     #[inline(always)] fn is_token68_body(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/') }
     #[inline(always)]
     fn bad_token68_body(c: &[u8; 16]) -> [u8; 16] {
@@ -213,8 +203,6 @@ compact_items! {
         }
         body.iter().all(|&b| is_token68_body(b))
     }
-
-    #[inline(always)] fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i }
 
     fn scan_quoted(s: &[u8], start: usize) -> Result<(&[u8], usize), AuthError> {
         let mut i = start + 1;
@@ -524,18 +512,18 @@ compact_items! {
         type Item = Result<Challenge<'a>, AuthError>;
         fn next(&mut self) -> Option<Self::Item> {
             if self.done { return None; }
-            if !self.started {
+            let first = !self.started;
+            if first {
                 self.started = true;
                 if self.rest.iter().any(|&b| is_ctl_byte(b)) {
                     self.done = true;
                     return Some(Err(AuthError::InvalidControlByte));
                 }
                 self.rest = trim_ows(self.rest);
-                if self.rest.is_empty() { self.done = true; return Some(Err(AuthError::Empty)); }
             }
             let mut i = 0usize;
             while i < self.rest.len() && (matches!(self.rest[i], b' ' | b'\t') || self.rest[i] == b',') { i += 1; }
-            if i == self.rest.len() { self.done = true; return None; }
+            if i == self.rest.len() { self.done = true; return if first { Some(Err(AuthError::Empty)) } else { None }; }
             let ss = i;
             while i < self.rest.len() && TE_TOKEN_CHARS[self.rest[i] as usize] { i += 1; }
             if i == ss { self.done = true; return Some(Err(AuthError::InvalidScheme)); }

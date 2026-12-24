@@ -7,7 +7,7 @@ pub use crate::priority::ExtensiblePriority;
 pub use crate::sink::write_atomic;
 
 use crate::{
-    _swar, bail_if, compact_items, doc_enum, doc_struct, host_valid, http1_status_prefix, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response, parse_content_length, read_le_u64,
+    _swar, bail_if, compact_items, doc_enum, doc_struct, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response, parse_content_length, read_le_u64,
     reject_if_forbidden_underscore, span_bytes,
     uri::{bad_pchar, has_non_empty_port, pchar_valid, scheme_valid, swar_bad_path_fast4, swar_bad_path_fast8},
     validate_method, value_control_free, write_http1_head, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, PCHAR_LUT, TE_TOKEN_CHARS,
@@ -28,6 +28,7 @@ macro_rules! define_binary_http_validate {
                 E::InvalidHeaderValue => <$err>::InvalidHeaderValue,
                 E::BufferTooSmall => <$err>::BufferTooSmall,
                 E::HeaderSecurity(se) => <$err>::HeaderSecurity(se),
+                _ => <$err>::InvalidPseudoHeader,
             }
         }
         impl From<$crate::binary_http::BodyTrackerError> for $err {
@@ -36,6 +37,7 @@ macro_rules! define_binary_http_validate {
                 match e {
                     $crate::binary_http::BodyTrackerError::BodyTooLarge => Self::BodyTooLarge,
                     $crate::binary_http::BodyTrackerError::ContentLengthMismatch => Self::ContentLengthMismatch,
+                    _ => Self::ContentLengthMismatch,
                 }
             }
         }
@@ -212,6 +214,7 @@ doc_enum! {
 }
 doc_enum! {
     /// Validation or serialization failure returned by shared binary HTTP helpers.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BinaryHttpError {
         InvalidPseudoHeader => "Missing, duplicate, unknown, out-of-order, or syntactically invalid pseudo-header.";
@@ -224,6 +227,7 @@ doc_enum! {
 }
 doc_enum! {
     /// Error returned by [`BodyTracker`] when received `DATA` violates `content-length` or `max_body`.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BodyTrackerError {
         BodyTooLarge => "Body exceeded the configured `max_body` limit.";
@@ -294,6 +298,22 @@ compact_items! {
         if is_connect_2xx(Some(status), method) { return None; }
         match response_framing(status, content_length, method) { Framing::NoBody => Some(0), Framing::ContentLength(cl) => Some(cl), Framing::StreamDelimited => None }
     }
+    impl core::fmt::Display for BinaryHttpError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::InvalidPseudoHeader => f.write_str("invalid binary HTTP pseudo-header"),
+                Self::ForbiddenHeader => f.write_str("forbidden binary HTTP header"),
+                Self::InvalidHeaderName => f.write_str("invalid binary HTTP header name"),
+                Self::InvalidHeaderValue => f.write_str("invalid binary HTTP header value"),
+                Self::BufferTooSmall => f.write_str("destination byte sink overflow"),
+                Self::HeaderSecurity(e) => core::fmt::Display::fmt(e, f),
+            }
+        }
+    }
+    impl core::error::Error for BinaryHttpError {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { if let Self::HeaderSecurity(e) = self { Some(e) } else { None } }
+    }
+    impl_error_display!(BodyTrackerError { BodyTooLarge => "body exceeded maximum allowed length", ContentLengthMismatch => "body length did not match content-length" });
     impl From<SecureError> for BinaryHttpError { #[inline(always)] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } }
     impl From<SinkOverflow> for BinaryHttpError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
     impl From<(u64, u64)> for ValidationProvenance { #[inline(always)] fn from((valid_name, valid_value): (u64, u64)) -> Self { Self { valid_name, valid_value, non_forbidden: 0, valid_pchar: 0 } } }

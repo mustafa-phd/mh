@@ -3,7 +3,7 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use crate::{bail_if, compact_items, doc_enum, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};
+use crate::{bail_if, compact_items, doc_enum, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow};
 
 macro_rules! encode_bits_bf32 {
     ($input:expr, ($b4:ident, $do_flush:ident) => $emit4:expr, ($tb:ident, $tail:ident) => $emit_tail:expr) => {{
@@ -88,6 +88,7 @@ const HUFFMAN_LENS: [u8; 257] = [
 ];
 
 compact_items! {
+    impl_error_display!(HuffmanError { InvalidCode => "invalid Huffman code or padding", OutputTooLarge => "Huffman decoded output exceeded maximum length" });
     const HUFFMAN_ENC: [u64; 256] = { let (mut t, mut i) = ([0u64; 256], 0); while i < 256 { (t[i], i) = (((HUFFMAN_CODES[i] as u64) << 8) | (HUFFMAN_LENS[i] as u64), i + 1); } t };
     const FAST_BITS: u32 = 13;
     const FAST_SINGLE_MAX_BITS: u32 = 12;
