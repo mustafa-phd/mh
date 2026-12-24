@@ -125,6 +125,7 @@ compact_items! {
         }
         let hlen = huffman::huffman_encoded_len(input);
         if hlen < input.len() {
+            out.reserve(prefixed_int::encoded_len(hlen as u64, prefix_bits) + hlen);
             write_atomic(out, |o| {
                 prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, o)?;
                 huffman::huffman_encode_into(input, o)
@@ -145,6 +146,7 @@ compact_items! {
                         buf[0] = first_byte_prefix | h_bit_mask | (hlen as u8);
                         out.try_extend_from_slice(&buf[..1 + hlen])?;
                     } else {
+                        out.reserve(prefixed_int::encoded_len(hlen as u64, prefix_bits) + hlen);
                         write_atomic(out, |o| { prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, o)?; o.try_extend_from_slice(&buf[1..1 + hlen]) })?;
                     }
                     return Ok(());
@@ -157,6 +159,7 @@ compact_items! {
             else if input.len() <= 128 { try_huff!(128); }
             else if encode_string_prefixed_long_huff(input, prefix_bits, h_bit_mask, first_byte_prefix, out)? { return Ok(()); }
         }
+        out.reserve(prefixed_int::encoded_len(input.len() as u64, prefix_bits) + input.len());
         write_atomic(out, |o| { prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, o)?; o.try_extend_from_slice(input) })?;
         Ok(())
     }
@@ -372,6 +375,11 @@ compact_items! {
         #[inline] pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> { let h = self.headers().get(index)?; let buf = self.buffer(); Some((h.name.as_slice(buf), h.value.as_slice(buf))) }
         /// Iterates over decoded `(name, value)` byte slices.
         #[inline] pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> { let buf = self.buffer(); self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf))) }
+        /// Iterates over decoded `(name, value, never_indexed)` tuples.
+        #[inline] pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
+            let buf = self.buffer();
+            self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i)))
+        }
         #[cold] #[inline(never)] fn spill_buf(&mut self, extra: usize) { self.heap_buf.reserve(self.inline_buf_len + extra); self.heap_buf.extend_from_slice(&self.inline_buf[..self.inline_buf_len]); }
         #[cold] #[inline(never)] fn spill_headers(&mut self) { self.heap_headers.reserve(FIELD_BLOCK_INLINE_HDRS * 2); self.heap_headers.extend_from_slice(&self.inline_headers[..self.inline_hdr_len]); }
         #[cold] #[inline(never)] fn mark_never_indexed_extra(&mut self, idx: usize) {
@@ -435,9 +443,8 @@ compact_items! {
             if idx < 64 { self.set_prov_flags(idx, flags); }
             else if (flags & 16) != 0 { self.mark_never_indexed_extra(idx); }
         }
-        /// Appends a pre-built [`Header`] span and updates full provenance and never-indexed bitmasks.
-        #[inline(always)] pub fn push_span_header_provenance(&mut self, hdr: Header, static_name: bool, static_val: bool, non_forbidden: bool, valid_pchar: bool, never_indexed: bool) {
-            let flags = u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(non_forbidden) << 2) | (u8::from(valid_pchar) << 3) | (u8::from(never_indexed) << 4);
+        /// Appends a pre-built [`Header`] span and updates provenance/never-indexed bitmasks from packed `PROV_*` `flags`.
+        #[inline(always)] pub fn push_span_header_flags(&mut self, hdr: Header, flags: u8) {
             let i = self.inline_hdr_len;
             if self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
                 (self.inline_headers[i], self.inline_hdr_len) = (hdr, i + 1);
@@ -445,6 +452,11 @@ compact_items! {
                 return;
             }
             self.push_span_header_slow(hdr, flags);
+        }
+        /// Appends a pre-built [`Header`] span and updates full provenance and never-indexed bitmasks.
+        #[inline(always)] pub fn push_span_header_provenance(&mut self, hdr: Header, static_name: bool, static_val: bool, non_forbidden: bool, valid_pchar: bool, never_indexed: bool) {
+            let flags = u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(non_forbidden) << 2) | (u8::from(valid_pchar) << 3) | (u8::from(never_indexed) << 4);
+            self.push_span_header_flags(hdr, flags);
         }
         /// Appends a pre-built [`Header`] span and updates static/never-indexed provenance masks.
         #[inline(always)] pub fn push_span_header(&mut self, hdr: Header, static_name: bool, static_val: bool, never_indexed: bool) {
@@ -460,14 +472,11 @@ compact_items! {
         #[inline] pub fn push(&mut self, name: &[u8], value: &[u8]) { self.push_with_flags(name, value, false, false, false); }
         #[cold] #[inline(never)] fn push_packed_pair_slow(&mut self, pair: &[u8], name_len: usize, flags: u8) {
             let (val_len, start) = (pair.len() - name_len, self.append_bytes(pair).off);
-            self.push_span_header_provenance(
-                Header { name: Span { off: start, len: name_len as u32 }, value: Span { off: start + name_len as u32, len: val_len as u32 } },
-                (flags & PROV_VALID_NAME) != 0, (flags & PROV_VALID_VALUE) != 0, (flags & PROV_NON_FORBIDDEN) != 0, (flags & PROV_VALID_PCHAR) != 0, (flags & PROV_NEVER_INDEXED) != 0,
-            );
+            self.push_span_header_flags(Header { name: Span { off: start, len: name_len as u32 }, value: Span { off: start + name_len as u32, len: val_len as u32 } }, flags);
         }
         /// Returns mutable references to inline storage when neither buffer nor header list has spilled to heap.
         #[inline(always)] pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-            if self.heap_buf.is_empty() && self.heap_headers.is_empty() {
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 {
                 Some(FieldBlockInlineParts {
                     buf: &mut self.inline_buf,
                     buf_len: &mut self.inline_buf_len,
@@ -482,7 +491,7 @@ compact_items! {
         /// Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer for an indexed header (never `never_indexed`).
         #[inline(always)] pub fn push_packed_pair_indexed(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
             let (i, start) = (self.inline_hdr_len, self.inline_buf_len);
-            if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF && self.heap_headers.is_empty() && i < 16 {
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < 16 {
                 copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len);
                 (self.inline_buf_len, self.inline_hdr_len) = (start + len, i + 1);
                 self.inline_headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: (len - name_len) as u32 } };

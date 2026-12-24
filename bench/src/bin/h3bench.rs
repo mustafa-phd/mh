@@ -67,16 +67,30 @@ items! {
         }
         (cnt, acc)
     }
-    fn run_stress_h3_conn(stream_wire: &[u8], cfg: H3Config) -> usize {
-        let (mut conn, mut acc) = (H3Connection::new_established(cfg), 0usize);
-        for i in 0..8u64 {
-            let sid = i * 4;
-            let (ev1, n1) = conn.feed_request_frame(sid, stream_wire, true).unwrap();
-            let (ev2, n2) = conn.feed_request_frame(sid, &stream_wire[n1..], true).unwrap();
-            acc += match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() };
+    const STRESS_RESET_ITERS: usize = 64;
+    struct H3StressRunner { conn: H3Connection, cfg: H3Config, reset_iters: usize, streams_per_iter: u64, iters: usize, next_sid: u64 }
+    impl H3StressRunner {
+        fn new(cfg: H3Config, reset_iters: usize, streams_per_iter: u64) -> Self {
+            let min_s = (reset_iters as u64 * streams_per_iter) as u32;
+            let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg };
+            Self { conn: H3Connection::new_established(cfg), cfg, reset_iters, streams_per_iter, iters: 0, next_sid: 0 }
         }
-        acc
+        fn step(&mut self, stream_wire: &[u8]) -> usize {
+            if self.iters >= self.reset_iters {
+                (self.conn, self.iters, self.next_sid) = (H3Connection::new_established(self.cfg), 0, 0);
+            }
+            let (base, mut acc) = (self.next_sid, 0usize);
+            (self.next_sid, self.iters) = (self.next_sid + self.streams_per_iter * 4, self.iters + 1);
+            for i in 0..self.streams_per_iter {
+                let sid = base + i * 4;
+                let (ev1, n1) = self.conn.feed_request_frame(sid, black_box(stream_wire), true).unwrap();
+                let (ev2, n2) = self.conn.feed_request_frame(sid, black_box(&stream_wire[n1..]), true).unwrap();
+                acc += match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() };
+            }
+            acc
+        }
     }
+    fn run_stress_h3_conn(stream_wire: &[u8], cfg: H3Config) -> usize { H3StressRunner::new(cfg, STRESS_RESET_ITERS, 8).step(stream_wire) }
     fn demux_h3_frame_stream(wire: &[u8]) -> usize {
         let (mut pos, mut acc) = (0, 0usize);
         while pos < wire.len() {
@@ -130,36 +144,25 @@ items! {
             total
         });
         r.run("quic_initial_header_decode", "quic Initial Long Header decode", p.init_hdr_len, 1, || match parse_quic_packet_header(black_box(&p.init_wire), 8).unwrap() { (QuicPacketHeader::Initial { payload_len, .. }, n) => (payload_len as usize) + n, _ => unreachable!() });
-        r.run("quic_initial_header_encode", "quic Initial Long Header encode", p.init_hdr_len, 1, || { enc_pkt_buf.clear(); encode_quic_packet_header(black_box(&p.init_hdr), &mut enc_pkt_buf).unwrap() });
+        r.run("quic_initial_header_encode", "quic Initial Long Header encode", p.init_hdr_len, 1, || { enc_pkt_buf.clear(); let n = encode_quic_packet_header(black_box(&p.init_hdr), &mut enc_pkt_buf).unwrap(); let _ = black_box(enc_pkt_buf.as_slice()); n });
         r.run("quic_short_header_decode", "quic 1-RTT Short Header decode", p.short_hdr_len, 1, || match parse_quic_packet_header(black_box(&p.short_wire), 8).unwrap() { (QuicPacketHeader::ShortOneRtt { pn_len, .. }, n) => (pn_len as usize) + n, _ => unreachable!() });
-        r.run("quic_short_header_encode", "quic 1-RTT Short Header encode", p.short_hdr_len, 1, || { enc_pkt_buf.clear(); encode_quic_packet_header(black_box(&p.short_hdr), &mut enc_pkt_buf).unwrap() });
+        r.run("quic_short_header_encode", "quic 1-RTT Short Header encode", p.short_hdr_len, 1, || { enc_pkt_buf.clear(); let n = encode_quic_packet_header(black_box(&p.short_hdr), &mut enc_pkt_buf).unwrap(); let _ = black_box(enc_pkt_buf.as_slice()); n });
         r.run("h3_frame_header_decode", "h3 frame_header decode", p.fh_wire.len(), 1, || { let (h, n) = H3FrameHeader::decode(black_box(&p.fh_wire)).unwrap(); (h.length as usize) + n });
-        r.run("h3_frame_header_encode", "h3 frame_header encode", p.fh_wire.len(), 1, || { enc_pkt_buf.clear(); black_box(p.fh).encode(&mut enc_pkt_buf).unwrap() });
+        r.run("h3_frame_header_encode", "h3 frame_header encode", p.fh_wire.len(), 1, || { enc_pkt_buf.clear(); let n = black_box(p.fh).encode(&mut enc_pkt_buf).unwrap(); let _ = black_box(enc_pkt_buf.as_slice()); n });
         let (mut dec_static, mut dec_lit, mut dec_dyn) = (QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 0));
         r.run("qpack_static", "qpack decode (6 static indexed)", p.static_block.len(), 1, || { dec_static.decode_field_section(black_box(&p.static_block), &mut scratch, 65_536).unwrap(); scratch.len() });
         r.run("qpack_literal_huffman", "qpack decode (literal + Huffman)", p.lit_block.len(), 1, || { dec_lit.decode_field_section(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); scratch.buffer().len() });
         dec_dyn.feed_encoder_stream(&p.enc_stream).unwrap();
         r.run("qpack_warm_dyn", "qpack decode (warm dynamic table)", p.dyn_block.len(), 1, || { dec_dyn.decode_field_section(black_box(&p.dyn_block), &mut scratch, 65_536).unwrap(); scratch.len() });
         let (mut enc_out, mut enc_lit, mut enc_dyn, mut enc_dyn_stream) = (Vec::with_capacity(256), QpackEncoder::new(0, true), QpackEncoder::new(4096, true), Vec::with_capacity(256));
-        r.run("qpack_encode_literal_huffman", "qpack encode (literal + Huffman)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_lit.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, None); enc_out.len() });
+        r.run("qpack_encode_literal_huffman", "qpack encode (literal + Huffman)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_lit.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, None); black_box(enc_out.as_slice()).len() });
         enc_dyn.encode_field_section(REQ_HEADERS, &mut enc_out, Some(&mut enc_dyn_stream));
-        r.run("qpack_encode_warm_dyn", "qpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_dyn_stream.clear(); enc_dyn.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, Some(&mut enc_dyn_stream)); enc_out.len() + enc_dyn_stream.len() });
+        r.run("qpack_encode_warm_dyn", "qpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_dyn_stream.clear(); enc_dyn.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, Some(&mut enc_dyn_stream)); black_box(enc_out.as_slice()).len() + black_box(enc_dyn_stream.as_slice()).len() });
         r.run("qpack_validate", "qpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || { dec_lit.decode_field_section(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); let h = validate_h3_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.content_length.unwrap_or(0) as usize });
         let h3_cfg = H3Config::new();
-        let e2e_cfg = h3_cfg.with_max_concurrent_streams(256);
-        let (mut e2e_conn, mut e2e_sid) = (H3Connection::new_established(e2e_cfg), 0u64);
-        r.run("e2e_h3_conn", "e2e 1-RTT H3Connection (HDR+QPACK+sec+DATA)", p.stream_wire.len(), 1, || {
-            if e2e_sid >= 1024 {
-                e2e_conn = H3Connection::new_established(e2e_cfg);
-                e2e_sid = 0;
-            }
-            let sid = e2e_sid;
-            e2e_sid += 4;
-            let (ev1, n1) = e2e_conn.feed_request_frame(sid, black_box(&p.stream_wire), true).unwrap();
-            let (ev2, n2) = e2e_conn.feed_request_frame(sid, black_box(&p.stream_wire[n1..]), true).unwrap();
-            match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() }
-        });
-        r.run("h3_stress_multistream", "stress 8-stream H3Connection", p.stream_wire.len() * 8, 1, || run_stress_h3_conn(black_box(&p.stream_wire), h3_cfg));
+        let (mut e2e_runner, mut stress_runner) = (H3StressRunner::new(h3_cfg, 256, 1), H3StressRunner::new(h3_cfg, STRESS_RESET_ITERS, 8));
+        r.run("e2e_h3_conn", "e2e 1-RTT H3Connection (HDR+QPACK+sec+DATA)", p.stream_wire.len(), 1, || e2e_runner.step(&p.stream_wire));
+        r.run("h3_stress_multistream", "stress 8-stream H3Connection", p.stream_wire.len() * 8, 1, || stress_runner.step(&p.stream_wire));
     }
     fn export_h3_payloads(dir: &std::path::Path, p: &H3Payloads) -> Result<(), String> {
         export_manifest_payloads(dir, &[
@@ -189,6 +192,15 @@ mod tests {
     use std::time::Duration;
     items! {
         #[test] fn h3_payloads_verify_cleanly() { verify_all(&H3Payloads::build()); }
+        #[test] fn h3_stress_runner_resets_every_64_iterations() {
+            let p = H3Payloads::build();
+            let exp = 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64);
+            let mut sr = H3StressRunner::new(H3Config::new(), STRESS_RESET_ITERS, 8);
+            for _ in 0..(STRESS_RESET_ITERS + 2) {
+                assert_eq!(sr.step(&p.stream_wire), exp);
+            }
+            assert_eq!(sr.iters, 2);
+        }
         #[test] fn h3_export_payloads_writes_manifest_and_init_files() {
             let dir = std::env::temp_dir().join(format!("marb_h3_export_{}", std::process::id()));
             export_h3_payloads(&dir, &H3Payloads::build()).unwrap();

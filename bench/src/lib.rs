@@ -53,7 +53,7 @@ items! {
     #[inline] pub fn parse_marb_secure(b: &[u8], o: &mut marbhttp_header::span::Request) -> usize { if let Ok(marbhttp_header::span::SecureStatus::Complete(s)) = marbhttp_header::span::parse_request_secure_default(b, o) { s.consumed + s.header_count } else { 0 } }
     #[inline] pub fn parse_marb_lazy(b: &[u8]) -> usize { marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| n + h.headers_end as usize) }
     #[inline] pub fn parse_marb_lazy_host(b: &[u8]) -> usize { marbhttp_header::lazy::parse_head(b).map_or(0, |(h, n)| n + marbhttp_header::lazy::get_header(b, &h, b"Host").map_or(0, |s| s.len as usize)) }
-    #[inline] pub fn parse_marb_range(v: &[u8]) -> usize { let mut sp = [marbhttp_header::range::ByteRangeSpec::From(0); 8]; marbhttp_header::range::parse_byte_ranges_into(v, &mut sp).unwrap_or(0) }
+    #[inline] pub fn parse_marb_range(v: &[u8]) -> usize { let mut sp = [marbhttp_header::range::ByteRangeSpec::From(0); 8]; marbhttp_header::range::parse_byte_ranges_into(v, &mut sp).map_or(0, |n| { let _ = black_box(&sp[..n]); n }) }
     #[inline] pub fn parse_httparse(b: &[u8]) -> usize { let mut hs = [httparse::EMPTY_HEADER; 64]; let mut r = httparse::Request::new(&mut hs); if let Ok(httparse::Status::Complete(n)) = r.parse(b) { n + r.headers.len() } else { 0 } }
     #[inline] pub fn run_step_full<D: StepDecoder>(mut d: D, b: &[u8]) -> (usize, usize, &[u8]) { run_step_full_mut::<false, D>(&mut d, b) }
     #[inline] pub fn run_step_full_mut<'a, const E: bool, D: StepDecoder>(d: &mut D, b: &'a [u8]) -> (usize, usize, &'a [u8]) {

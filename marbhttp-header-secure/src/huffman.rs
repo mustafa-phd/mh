@@ -233,7 +233,9 @@ compact_items! {
                 return match huffman_encode_into_slice(input, dst) { Some(hlen) => { out.truncate(start + hlen); Some(hlen) } None => { out.truncate(start); None } };
             }
         }
-        if huffman_encoded_len(input) >= limit { return None; }
+        let hlen = huffman_encoded_len(input);
+        if hlen >= limit { return None; }
+        out.reserve(hlen);
         write_atomic(out, |o| huffman_encode_into(input, o)).ok()
     }
     #[cold] #[inline(never)] fn decode_slow(bits: u64, avail: u32) -> Result<(u8, u32, u32), HuffmanError> {

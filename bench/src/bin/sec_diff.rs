@@ -18,20 +18,35 @@ const H3_SAMPLE: &[u8] = b"\x01\x06\x00\x00\xd1\xd7\xc1\x5f";
 items! {
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 11], fails: [usize; 16] }
     impl DiffReport for SecDiffReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
-    fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[&[u8]], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
+    fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
         let (mut tm, mut cm) = (0, 0);
         let check_frame = |buf: &[u8], ctx: &str, fail: &mut usize| {
             if let Err(e) = M::verify_framing_parity(buf) { record_capped(fail, 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG)); }
+        };
+        let check_sec_bounds = |buf: &[u8], info: Option<(usize, usize, usize, u16)>, ctx: &str, fail: &mut usize| {
+            if let Some((c, hc, oc, _)) = info {
+                if c > buf.len() || hc > 64 || oc > 64 {
+                    record_capped(fail, 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len()));
+                }
+                if M::parse_span(buf).is_err() {
+                    record_capped(fail, 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG));
+                }
+            }
         };
         for len in 0..=sample.len() {
             let buf = &sample[..len];
             check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut tm, &mut r.fails[2]);
             assert!((M::parse_span(buf).is_ok_and(|s| s.consumed <= len && s.headers.len() <= 64) || M::parse_span(buf).is_err()) && M::lazy_consumed(buf).is_none_or(|n| n <= len));
-            if let Some((c, hc, oc, _)) = M::parse_secure_info(buf).filter(|&(c, hc, oc, _)| c > len || hc > 64 || oc > 64) { record_capped(&mut r.fails[6], 5, || format!("SECURE-{}-OOB trunc={len} c={c} hc={hc} oc={oc}", M::TAG)); }
+            check_sec_bounds(buf, M::parse_secure_info(buf), &format!("trunc={len}"), &mut r.fails[6]);
             check_frame(buf, &format!("TRUNC {len}"), &mut r.fails[13]);
         }
-        for (i, &buf) in hand.iter().enumerate() {
+        for (i, &(buf, expect_secure_accept)) in hand.iter().enumerate() {
             check_strict_and_ntex::<M>(buf, &format!("CASE {i}"), usize::MAX, &mut cm, &mut r.fails[2]);
+            let sec_info = M::parse_secure_info(buf);
+            check_sec_bounds(buf, sec_info, &format!("CASE {i}"), &mut r.fails[6]);
+            if sec_info.is_some() != expect_secure_accept {
+                record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VERDICT CASE {i} expected_accept={expect_secure_accept} got={sec_info:?}", M::TAG));
+            }
             if let Err(e) = M::verify_resume(buf, i) { record_capped(&mut r.fails[8], usize::MAX, || format!("{}-CASE-RESUME-DIFF {i} {e}", M::TAG)); }
             check_frame(buf, &format!("CASE {i}"), &mut r.fails[13]);
         }
@@ -39,6 +54,11 @@ items! {
             match (M::parse_span(buf), M::parse_strict(buf)) {
                 (Ok(s), ParseVerdict::Complete(st)) if s == st => if let Err(e) = M::verify_lazy(buf, &s) { record_capped(&mut r.fails[7], usize::MAX, || format!("FAST-VS-LAZY-DIFF {i} {e}")); },
                 (a, b) => record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF {i} fast={a:?} strict={b:?}", M::TAG)),
+            }
+            let sec_info = M::parse_secure_info(buf);
+            check_sec_bounds(buf, sec_info, &format!("VALID {i}"), &mut r.fails[6]);
+            if sec_info.is_none() {
+                record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VALID-REJECT {i}", M::TAG));
             }
             if let Err(e) = M::verify_resume(buf, i) { record_capped(&mut r.fails[8], usize::MAX, || format!("FAST-{}-RESUME-DIFF {i} {e}", M::TAG)); }
             check_frame(buf, &format!("VALID {i}"), &mut r.fails[13]);
@@ -51,75 +71,75 @@ items! {
         sample.len() + 1
     }
     fn run_sec_diff() -> SecDiffReport {
-        let req_c: Vec<&[u8]> = [
+        let req_c: Vec<(&[u8], bool)> = [
             // Baseline + PortSwigger CL.TE / TE.CL / TE.TE obfuscation
-            &b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-            b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 05\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\t: chunked\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0b: chunked\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0c: chunked\r\n\r\n",
+            (&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], true),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 05\r\n\r\n", true),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\t: chunked\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0b: chunked\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0c: chunked\r\n\r\n", false),
             // HTTP Garden / http-desync-guardian / T-Reqs / HDiff obs-fold, bare CR/LF, NUL, whitespace/version confusion
-            b"GET / HTTP/1.1\r\nHost: a\r\n Content-Length: 5\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\n\tContent-Length: 5\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHo\x00st: a\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n",
-            b"GET / HTTP/1.1\rX: y\r\n\r\n",
-            b"GET / HTTP/1.1\nHost: a\n\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\n\r\nEXTRA",
-            b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
-            b"FOO / HTTP/1.1\r\nHost: a\r\n\r\n",
-            b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
-            b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
-            b"GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n",
-            b"GET / HTTP/1.9\r\nHost: a\r\n\r\n",
-            b"GET / HTTP/2.0\r\nHost: a\r\n\r\n",
-            b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nX: \xff\xfe\r\n\r\n",
+            (b"GET / HTTP/1.1\r\nHost: a\r\n Content-Length: 5\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\n\tContent-Length: 5\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHo\x00st: a\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n", false),
+            (b"GET / HTTP/1.1\rX: y\r\n\r\n", false),
+            (b"GET / HTTP/1.1\nHost: a\n\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\n\r\nEXTRA", true),
+            (b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n", true),
+            (b"FOO / HTTP/1.1\r\nHost: a\r\n\r\n", false),
+            (b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n", false),
+            (b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n", false),
+            (b"GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n", false),
+            (b"GET / HTTP/1.9\r\nHost: a\r\n\r\n", false),
+            (b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", false),
+            (b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nX: \xff\xfe\r\n\r\n", true),
             // h2csmuggler hop-by-hop Connection / Upgrade: h2c / HTTP2-Settings
-            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n",
-            b"GET /admin HTTP/1.1\r\nHost: a\r\nConnection: close, X-Forwarded-For, Upgrade\r\nUpgrade: h2c\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n",
+            (b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n", true),
+            (b"GET /admin HTTP/1.1\r\nHost: a\r\nConnection: close, X-Forwarded-For, Upgrade\r\nUpgrade: h2c\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n", true),
             // Mecone / Gudifu / Prism / HDHUNTER / Narcissus / PulseParse / HTTPWookiee / smugglex / Smuggler
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: cow\r\nTransfer-Encoding: chunked\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \"chunked\"\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer_Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 \r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nX-Inject: 1\rX-Inject2: 2\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nX-Ctl: \x7f\r\n\r\n",
-            b"GET / HTTP/0.9\r\nHost: a\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: cow\r\nTransfer-Encoding: chunked\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \"chunked\"\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer_Encoding: chunked\r\nContent-Length: 5\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n", false),
+            (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 \r\n\r\n", true),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nX-Inject: 1\rX-Inject2: 2\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nX-Ctl: \x7f\r\n\r\n", false),
+            (b"GET / HTTP/0.9\r\nHost: a\r\n\r\n", false),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
         ]
         .to_vec();
-        let resp_c: Vec<&[u8]> = [
-            &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
-            b"HTTP/1.1 204 No Content\r\n\r\n",
-            b"HTTP/1.0 200 OK\r\nServer: a\r\n\r\n",
-            b"HTTP/1.1 200 \r\nX: 1\r\n\r\n",
-            b"HTTP/1.1 200\r\nX: 1\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nBad Name: v\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nX: 1\r\n 2\r\n\r\n",
-            b"HTTP/1.1 200 OK\nX: 1\n\n",
-            b"HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n",
-            b"HTTP/1.1 999 Custom\r\nX: 1\r\n\r\nEXTRA",
-            b"HTTP/1.1 20a OK\r\nX: 1\r\n\r\n",
-            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        let resp_c: Vec<(&[u8], bool)> = [
+            (&b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..], true),
+            (b"HTTP/1.1 204 No Content\r\n\r\n", true),
+            (b"HTTP/1.0 200 OK\r\nServer: a\r\n\r\n", true),
+            (b"HTTP/1.1 200 \r\nX: 1\r\n\r\n", true),
+            (b"HTTP/1.1 200\r\nX: 1\r\n\r\n", true),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nBad Name: v\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nX: 1\r\n 2\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\nX: 1\n\n", false),
+            (b"HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n", true),
+            (b"HTTP/1.1 999 Custom\r\nX: 1\r\n\r\nEXTRA", false),
+            (b"HTTP/1.1 20a OK\r\nX: 1\r\n\r\n", false),
+            (b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n", true),
         ]
         .to_vec();
         let chk_c: Vec<&[u8]> = [

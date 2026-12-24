@@ -159,9 +159,12 @@ pub mod error {
     }
 }
 
+mod bdp;
 pub mod conn;
 pub mod frame;
 pub mod hpack;
+mod outbound;
+mod sched;
 
 pub use conn::h2c;
 
