@@ -183,6 +183,184 @@ static size_t encode_frame_header_once(void *vctx) {
     return (size_t)(end - ctx->out) + (size_t)ctx->out[0] + (size_t)ctx->out[8];
 }
 
+typedef struct {
+    h2o_hpack_header_table_t table;
+    h2o_mem_pool_t pool;
+    uint8_t *work_buf;
+    size_t len;
+    size_t expected_frames;
+    size_t stream_offsets[32];
+    uint32_t stream_slots[32];
+    size_t num_stream_frames;
+    uint32_t stream_stride;
+    uint32_t next_stream_id;
+    uint32_t last_stream_id;
+    uint32_t open_streams[32];
+    size_t num_open_streams;
+    size_t conn_window;
+    size_t iters_since_reset;
+    size_t max_iters_before_reset;
+} H2oConnCtx;
+
+static void reset_h2o_conn(H2oConnCtx *ctx) {
+    h2o_hpack_dispose_header_table(&ctx->table);
+    memset(&ctx->table, 0, sizeof(ctx->table));
+    ctx->table.hpack_capacity = 4096;
+    ctx->table.hpack_max_capacity = 4096;
+    ctx->next_stream_id = 1;
+    ctx->last_stream_id = 0;
+    ctx->num_open_streams = 0;
+    ctx->conn_window = 65535;
+    ctx->iters_since_reset = 0;
+}
+
+static int init_conn_ctx(void *vctx) {
+    H2oConnCtx *ctx = (H2oConnCtx *)vctx;
+    memset(&ctx->table, 0, sizeof(ctx->table));
+    ctx->table.hpack_capacity = 4096;
+    ctx->table.hpack_max_capacity = 4096;
+    h2o_mem_init_pool(&ctx->pool);
+    ctx->next_stream_id = 1;
+    ctx->last_stream_id = 0;
+    ctx->num_open_streams = 0;
+    ctx->conn_window = 65535;
+    ctx->iters_since_reset = 0;
+    return 0;
+}
+
+static void bind_conn_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
+    H2oConnCtx *ctx = (H2oConnCtx *)vctx;
+    free(ctx->work_buf);
+    ctx->work_buf = (uint8_t *)malloc(len);
+    if (ctx->work_buf) {
+        memcpy(ctx->work_buf, buf, len);
+    }
+    ctx->len = len;
+    ctx->expected_frames = expected_count;
+    ctx->num_stream_frames = 0;
+    uint32_t max_slot = 0;
+    size_t pos = 0;
+    while (pos + 9 <= len) {
+        size_t flen = ((size_t)buf[pos] << 16) | ((size_t)buf[pos + 1] << 8) | (size_t)buf[pos + 2];
+        uint32_t sid = (((uint32_t)(buf[pos + 5] & 0x7f)) << 24) | ((uint32_t)buf[pos + 6] << 16) |
+                       ((uint32_t)buf[pos + 7] << 8) | (uint32_t)buf[pos + 8];
+        if (sid != 0 && ctx->num_stream_frames < 32) {
+            uint32_t slot = (sid - 1) / 2;
+            ctx->stream_offsets[ctx->num_stream_frames] = pos + 5;
+            ctx->stream_slots[ctx->num_stream_frames] = slot;
+            ctx->num_stream_frames++;
+            if (slot > max_slot) {
+                max_slot = slot;
+            }
+        }
+        pos += 9 + flen;
+    }
+    ctx->stream_stride = (max_slot + 1) * 2;
+    reset_h2o_conn(ctx);
+}
+
+static size_t decode_conn_once(void *vctx) {
+    H2oConnCtx *ctx = (H2oConnCtx *)vctx;
+    if (!ctx->work_buf) {
+        return 0;
+    }
+    size_t reset_limit = ctx->max_iters_before_reset ? ctx->max_iters_before_reset : 256;
+    if (ctx->iters_since_reset >= reset_limit) {
+        reset_h2o_conn(ctx);
+    }
+    uint32_t base_sid = ctx->next_stream_id;
+    for (size_t i = 0; i < ctx->num_stream_frames; i++) {
+        uint32_t sid = base_sid + ctx->stream_slots[i] * 2;
+        size_t off = ctx->stream_offsets[i];
+        ctx->work_buf[off] = (uint8_t)((sid >> 24) & 0x7f);
+        ctx->work_buf[off + 1] = (uint8_t)((sid >> 16) & 0xff);
+        ctx->work_buf[off + 2] = (uint8_t)((sid >> 8) & 0xff);
+        ctx->work_buf[off + 3] = (uint8_t)(sid & 0xff);
+    }
+    ctx->next_stream_id += ctx->stream_stride;
+    ctx->iters_since_reset++;
+
+    h2o_mem_clear_pool(&ctx->pool);
+    const uint8_t *p = ctx->work_buf;
+    size_t rem = ctx->len;
+    size_t acc = 0;
+    size_t frames = 0;
+    while (rem > 0) {
+        h2o_http2_frame_t frame;
+        const char *err_desc = NULL;
+        ssize_t n = h2o_http2_decode_frame(&frame, p, rem, 16384, &err_desc);
+        if (n <= 0) {
+            return 0;
+        }
+        p += (size_t)n;
+        rem -= (size_t)n;
+        if (frame.type == H2O_HTTP2_FRAME_TYPE_HEADERS) {
+            h2o_http2_headers_payload_t h;
+            if (h2o_http2_decode_headers_payload(&h, &frame, &err_desc) != 0) {
+                return 0;
+            }
+            if (frame.stream_id == 0 || (frame.stream_id & 1) == 0 || frame.stream_id <= ctx->last_stream_id) {
+                return 0;
+            }
+            ctx->last_stream_id = frame.stream_id;
+            h2o_iovec_t method = {NULL, 0}, authority = {NULL, 0}, path = {NULL, 0}, protocol = {NULL, 0};
+            h2o_iovec_t expect = {NULL, 0}, datagram_flow_id = {NULL, 0};
+            const h2o_url_scheme_t *scheme = NULL;
+            h2o_headers_t headers = {NULL, 0, 0};
+            int pseudo_map = 0;
+            size_t content_length = SIZE_MAX;
+            if (h2o_hpack_parse_request(
+                    &ctx->pool, h2o_hpack_decode_header, &ctx->table, &method, &scheme, &authority, &path, &protocol,
+                    &headers, &pseudo_map, &content_length, &expect, &datagram_flow_id, h.headers, h.headers_len, &err_desc
+                ) != 0) {
+                return 0;
+            }
+            if ((frame.flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) == 0) {
+                if (ctx->num_open_streams >= 32) {
+                    return 0;
+                }
+                ctx->open_streams[ctx->num_open_streams++] = frame.stream_id;
+            }
+            acc += headers.size + (method.base != NULL) + (scheme != NULL) + (authority.base != NULL) + (path.base != NULL);
+        } else if (frame.type == H2O_HTTP2_FRAME_TYPE_DATA) {
+            h2o_http2_data_payload_t d;
+            if (h2o_http2_decode_data_payload(&d, &frame, &err_desc) != 0) {
+                return 0;
+            }
+            size_t found = ctx->num_open_streams;
+            for (size_t i = 0; i < ctx->num_open_streams; i++) {
+                if (ctx->open_streams[i] == frame.stream_id) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found == ctx->num_open_streams || d.length > ctx->conn_window) {
+                return 0;
+            }
+            ctx->conn_window -= d.length;
+            if (frame.flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) {
+                ctx->open_streams[found] = ctx->open_streams[--ctx->num_open_streams];
+            }
+            acc += d.length;
+        } else {
+            acc += frame.length;
+        }
+        frames++;
+    }
+    if ((ctx->expected_frames != 0 && frames != ctx->expected_frames) || ctx->num_open_streams != 0) {
+        return 0;
+    }
+    return ctx->len + acc;
+}
+
+static void cleanup_conn_ctx(void *vctx) {
+    H2oConnCtx *ctx = (H2oConnCtx *)vctx;
+    free(ctx->work_buf);
+    ctx->work_buf = NULL;
+    h2o_hpack_dispose_header_table(&ctx->table);
+    h2o_mem_clear_pool(&ctx->pool);
+}
+
 int main(int argc, char **argv) {
     BenchPayload payloads[BENCH_MAX_PAYLOADS];
     size_t count = 0;
@@ -217,6 +395,18 @@ int main(int argc, char **argv) {
         H2oEncodeFrameHeaderCtx ehctx;
         memset(&ehctx, 0, sizeof(ehctx));
         rc = bench_run_named_payload_loaded(payloads, count, "h2-frame", "frame_header_encode", "h2", "h2o", NULL, bind_encode_frame_header_payload, encode_frame_header_once, NULL, &ehctx);
+    }
+    if (rc == 0) {
+        H2oConnCtx cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.max_iters_before_reset = 256;
+        rc = bench_run_named_payload_loaded(payloads, count, "h2-conn", "e2e_h2_conn", "h2", "h2o", init_conn_ctx, bind_conn_payload, decode_conn_once, cleanup_conn_ctx, &cctx);
+    }
+    if (rc == 0) {
+        H2oConnCtx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        sctx.max_iters_before_reset = 64;
+        rc = bench_run_named_payload_loaded(payloads, count, "h2-conn", "h2_stress_multistream", "h2", "h2o", init_conn_ctx, bind_conn_payload, decode_conn_once, cleanup_conn_ctx, &sctx);
     }
     bench_free_payloads(payloads, count);
     return rc;

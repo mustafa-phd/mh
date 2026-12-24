@@ -3,7 +3,11 @@ use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread;
 use std::time::Duration;
 
@@ -33,12 +37,15 @@ items! {
     type PrioCase<'a> = (&'a str, &'a [u8], Option<(u8, bool)>);
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-    struct ConformanceReport { passed: usize, failed: usize }
+    struct ConformanceReport { passed: usize, failed: usize, skipped: usize }
     impl ConformanceReport {
         fn check(&mut self, suite: &str, name: &str, cond: bool, detail: &str) {
             if cond { self.passed += 1; } else { self.failed += 1; eprintln!("[FAIL] {suite}::{name}: {detail}"); }
         }
         fn check_all(&mut self, suite: &str, cases: &[(&str, bool, &str)]) { cases.iter().for_each(|&(n, c, d)| self.check(suite, n, c, d)); }
+        fn skip(&mut self, suite: &str, name: &str, detail: &str, strict: bool) {
+            if strict { self.check(suite, name, false, detail); } else { self.skipped += 1; eprintln!("[SKIP] {suite}::{name}: {detail}"); }
+        }
     }
     impl DiffReport for ConformanceReport { fn has_failures(&self) -> bool { self.failed > 0 } }
 
@@ -331,19 +338,20 @@ items! {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    struct ConformanceCli { help: bool, corpora_dir: Option<PathBuf> }
+    struct ConformanceCli { help: bool, strict: bool, corpora_dir: Option<PathBuf> }
     fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ConformanceCli, String> {
-        let (args, mut help, mut corpora_dir, mut i): (Vec<String>, _, _, _) = (args.into_iter().map(|s| s.as_ref().to_string()).collect(), false, None, 0);
+        let (args, mut help, mut strict, mut corpora_dir, mut i): (Vec<String>, _, _, _, _) = (args.into_iter().map(|s| s.as_ref().to_string()).collect(), false, false, None, 0);
         while i < args.len() {
             let (fl, inl) = split_flag(&args[i]);
             match fl {
                 "-h" | "--help" if inl.is_none() => help = true,
+                "--strict" if inl.is_none() => strict = true,
                 "--corpora-dir" => corpora_dir = Some(PathBuf::from(take_flag_val(&args, &mut i, fl, inl)?)),
                 _ => return Err(format!("unknown argument '{}'", args[i])),
             }
             i += 1;
         }
-        Ok(ConformanceCli { help, corpora_dir })
+        Ok(ConformanceCli { help, strict, corpora_dir })
     }
 
     fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> { parse_json_value(std::str::from_utf8(raw).map_err(|_| "utf8")?) }
@@ -358,7 +366,7 @@ items! {
         v.sort(); v
     }
 
-    fn run_hpack_test_case_corpus(r: &mut ConformanceReport, root: &Path) {
+    fn run_hpack_test_case_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, mut stories, mut cases_ok, mut rt_stories, mut rt_cases) = ("corpora_hpack_test_case", 0usize, 0usize, 0usize, 0usize);
         fn extract_hdrs(hdrs: &[JVal]) -> Vec<(&[u8], &[u8])> {
             hdrs.iter().filter_map(|h| if let Some([(k, JVal::Str(v))]) = h.as_obj() { Some((k.as_bytes(), v.as_bytes())) } else { None }).collect()
@@ -400,8 +408,9 @@ items! {
             }
         }
         if stories > 0 || rt_stories > 0 { println!("  [corpora] hpack-test-case: stories={stories} cases={cases_ok} raw_rt_stories={rt_stories} raw_rt_cases={rt_cases}"); }
+        stories + rt_stories
     }
-    fn run_structured_fields_corpus(r: &mut ConformanceReport, root: &Path) {
+    fn run_structured_fields_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, mut checked) = ("corpora_structured_fields", 0usize);
         for fname in ["dictionary.json", "param-dict.json"] {
             let Ok(raw) = fs::read(root.join(fname)) else { continue };
@@ -421,11 +430,12 @@ items! {
             r.check(s, fname, ok, "structured-field-tests Priority mismatch");
         }
         if checked > 0 { println!("  [corpora] structured-field-tests: cases={checked}"); }
+        checked
     }
-    fn run_wpt_url_corpus(r: &mut ConformanceReport, path: &Path) {
-        let (s, Ok(raw)) = ("corpora_wpt_url", fs::read(path)) else { return };
-        let Ok(val) = parse_json_bytes(&raw) else { r.check(s, "parse_urltestdata_json", false, "bad WPT JSON"); return };
-        let Some(arr) = val.as_arr() else { return };
+    fn run_wpt_url_corpus(r: &mut ConformanceReport, path: &Path) -> usize {
+        let (s, Ok(raw)) = ("corpora_wpt_url", fs::read(path)) else { return 0 };
+        let Ok(val) = parse_json_bytes(&raw) else { r.check(s, "parse_urltestdata_json", false, "bad WPT JSON"); return 0 };
+        let Some(arr) = val.as_arr() else { return 0 };
         let (mut checked, mut ok) = (0usize, true);
         for b in arr.iter().filter_map(|it| it.get("input").and_then(JVal::as_str)).map(str::as_bytes) {
             let fast = parse_target_bytes(b);
@@ -434,6 +444,7 @@ items! {
         }
         r.check(s, "wpt_urltestdata_parity", checked > 0 && ok, "WPT urltestdata parity failed");
         if checked > 0 { println!("  [corpora] wpt-url: cases={checked}"); }
+        checked
     }
     type QifsBlock = Vec<(Vec<u8>, Vec<u8>)>;
     fn decode_qifs_interop_stream(raw: &[u8], cap: usize, max_blocked: u64, expected: &[QifsBlock]) -> bool {
@@ -465,7 +476,7 @@ items! {
         }
         pos == raw.len() && decoded == expected.len() && dec.blocked_stream_count() == 0
     }
-    fn run_qifs_corpus(r: &mut ConformanceReport, root: &Path) {
+    fn run_qifs_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, qdir, mut blocks_ok, mut files_ok, mut interop_ok) = ("corpora_qifs", if root.join("qifs").is_dir() { root.join("qifs") } else { root.to_path_buf() }, 0usize, 0usize, 0usize);
         let mut expected_by_stem: HashMap<String, Vec<QifsBlock>> = HashMap::new();
         for f in sorted_paths(&qdir, |p| p.extension().and_then(|x| x.to_str()) == Some("qif")) {
@@ -504,6 +515,7 @@ items! {
             }
         }
         if files_ok > 0 || interop_ok > 0 { println!("  [corpora] qifs: files={files_ok} blocks={blocks_ok} interop_streams={interop_ok}"); }
+        files_ok + interop_ok
     }
     fn extract_py_byte_literals(src: &str) -> Vec<Vec<u8>> {
         let (b, mut i, mut out) = (src.as_bytes(), 0usize, Vec::new());
@@ -523,29 +535,89 @@ items! {
         }
         out
     }
-    fn run_http_garden_corpus(r: &mut ConformanceReport, root: &Path) {
+    fn run_http_garden_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let mut vecs: Vec<Vec<u8>> = ["tools/probe_quirks.py", "tools/mutations.py"].iter().filter_map(|rel| fs::read_to_string(root.join(rel)).ok()).flat_map(|s| extract_py_byte_literals(&s)).collect();
         vecs.extend(sorted_paths(root, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("raw" | "http"))).into_iter().filter_map(|p| fs::read(p).ok()));
-        if vecs.is_empty() { return; }
+        if vecs.is_empty() { return 0; }
         let ok = vecs.iter().all(|v| { let (mut sp, mut sec) = (SpanReq::default(), SpanReq::default()); let sp_res = span::parse_request(v, &mut sp); !matches!(span::parse_request_secure_default(v, &mut sec), Ok(SecureStatus::Complete(o)) if !matches!(sp_res, Ok(c) if c == o.consumed && sp.count == o.header_count)) });
         r.check("corpora_http_garden", "http_garden_monotonic_security", ok, "HTTP Garden monotonicity failed");
         println!("  [corpora] http-garden: vectors={}", vecs.len());
+        vecs.len()
     }
-    fn run_official_corpora(r: &mut ConformanceReport, dir: &Path) {
+    fn is_executable_file(p: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            p.is_file() && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file()
+        }
+    }
+    fn find_h2spec_bin() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("H2SPEC_DIR").filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(dir).join("h2spec");
+            if is_executable_file(&cand) { return Some(cand); }
+        }
+        std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join("h2spec")).find(|p| is_executable_file(p)))
+    }
+    fn run_external_h2spec(r: &mut ConformanceReport, h2spec_bin: Option<&Path>, strict: bool) {
+        let Some(bin) = h2spec_bin else {
+            r.skip("external_tools", "h2spec", "binary not found in PATH or H2SPEC_DIR (install: go install github.com/summerwind/h2spec/cmd/h2spec@latest)", strict);
+            return;
+        };
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { r.check("external_tools", "h2spec", false, "failed to bind loopback H2 listener"); return; };
+        let Ok(addr) = listener.local_addr() else { r.check("external_tools", "h2spec", false, "failed to read loopback address"); return; };
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !srv_stop.load(Ordering::SeqCst) {
+                let Ok((st, _)) = listener.accept() else { break };
+                if srv_stop.load(Ordering::SeqCst) { break; }
+                thread::spawn(move || serve_h2_conn(st, b"ok", b"proto"));
+            }
+        });
+        let status = Command::new(bin).args(["-h", "127.0.0.1", "-p", &addr.port().to_string(), "-o", "2"]).status();
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = srv.join();
+        r.check("external_tools", "h2spec", status.as_ref().is_ok_and(|s| s.success()), &format!("h2spec execution failed: {status:?}"));
+    }
+    fn run_official_corpora(r: &mut ConformanceReport, dir: &Path, strict: bool) {
         if !dir.is_dir() { r.check("external_corpora", "corpora_dir_exists", false, &format!("not found: {}", dir.display())); return; }
-        for (p, f) in [(dir.join("hpack-test-case"), run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path)), (dir.join("structured-field-tests"), run_structured_fields_corpus), (dir.join("qifs"), run_qifs_corpus), (dir.join("http-garden"), run_http_garden_corpus)] { if p.is_dir() { f(r, &p); } }
-        let wpt = dir.join("wpt-url").join("urltestdata.json"); if wpt.is_file() { run_wpt_url_corpus(r, &wpt); }
+        for (name, p, f) in [
+            ("hpack-test-case", dir.join("hpack-test-case"), run_hpack_test_case_corpus as fn(&mut ConformanceReport, &Path) -> usize),
+            ("structured-field-tests", dir.join("structured-field-tests"), run_structured_fields_corpus),
+            ("qifs", dir.join("qifs"), run_qifs_corpus),
+            ("http-garden", dir.join("http-garden"), run_http_garden_corpus),
+        ] {
+            if !p.is_dir() { r.skip("external_corpora", name, &format!("missing corpus directory: {}", p.display()), strict); }
+            else if f(r, &p) == 0 { r.skip("external_corpora", name, &format!("no test vectors found in {}", p.display()), strict); }
+        }
+        let wpt = dir.join("wpt-url").join("urltestdata.json");
+        if !wpt.is_file() { r.skip("external_corpora", "wpt-url", &format!("missing corpus file: {}", wpt.display()), strict); }
+        else if run_wpt_url_corpus(r, &wpt) == 0 { r.skip("external_corpora", "wpt-url", &format!("no test vectors found in {}", wpt.display()), strict); }
     }
-    fn run_all_conformance(corpora_dir: Option<&Path>) -> ConformanceReport {
+    fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport {
         let mut r = ConformanceReport::default();
         run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_uri_authority(&mut r); run_rfc9651_structured_fields(&mut r); run_loopback_tcp_conformance(&mut r);
-        if let Some(dir) = corpora_dir { run_official_corpora(&mut r, dir); }
-        println!("rfc_conformance passed={} failed={}", r.passed, r.failed); r
+        match corpora_dir {
+            Some(dir) => run_official_corpora(&mut r, dir, strict),
+            None => r.skip("external_corpora", "corpora_dir", "not configured (pass --corpora-dir or set MH_CORPORA_DIR)", strict),
+        }
+        run_external_h2spec(&mut r, h2spec_bin, strict);
+        println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); r
     }
     fn main() -> ExitCode {
         let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.help { println!("Usage: rfc_conformance [OPTIONS]\n\nOptions:\n  --corpora-dir <path>   Run optional official upstream corpora cached at <path> (or set MH_CORPORA_DIR).\n  -h, --help             Print this help message and exit."); return ExitCode::SUCCESS; }
-        run_all_conformance(cli.corpora_dir.or_else(|| std::env::var_os("MH_CORPORA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)).as_deref()).exit_code()
+        if cli.help {
+            println!("Usage: rfc_conformance [OPTIONS]\n\nOptions:\n  --corpora-dir <path>   Run official upstream corpora cached at <path> (or set MH_CORPORA_DIR).\n  --strict               Fail (non-zero exit) if any external corpus or external tool (h2spec) is missing.\n  -h, --help             Print this help message and exit.");
+            return ExitCode::SUCCESS;
+        }
+        let corpora_dir = cli.corpora_dir.or_else(|| std::env::var_os("MH_CORPORA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
+        let h2spec_bin = find_h2spec_bin();
+        run_all_conformance_with(corpora_dir.as_deref(), h2spec_bin.as_deref(), cli.strict).exit_code()
     }
 }
 
@@ -554,11 +626,13 @@ mod tests {
     use super::*;
     items! {
         #[test] fn rfc_conformance_all_vectors_pass() {
-            let r = run_all_conformance(None);
-            assert!(r.passed >= 80 && !r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
-            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, corpora_dir: None }, ConformanceCli { help: true, corpora_dir: None }, ConformanceCli { help: false, corpora_dir: None }));
-            assert_eq!((parse_cli(["--corpora-dir", "/tmp/c"]).unwrap(), parse_cli(["--corpora-dir=/tmp/c2"]).unwrap()), (ConformanceCli { help: false, corpora_dir: Some("/tmp/c".into()) }, ConformanceCli { help: false, corpora_dir: Some("/tmp/c2".into()) }));
-            [&["--unknown"][..], &["--corpora-dir"], &["--corpora-dir="], &["--help=1"]].iter().for_each(|bad| assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}"));
+            let r = run_all_conformance_with(None, None, false);
+            assert!(r.passed >= 80 && !r.has_failures() && r.skipped == 2 && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
+            let r_strict = run_all_conformance_with(None, None, true);
+            assert!(r_strict.has_failures() && r_strict.failed == 2 && r_strict.skipped == 0 && r_strict.exit_code() == ExitCode::FAILURE, "strict: {r_strict:?}");
+            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: false, strict: false, corpora_dir: None }));
+            assert_eq!((parse_cli(["--corpora-dir", "/tmp/c", "--strict"]).unwrap(), parse_cli(["--corpora-dir=/tmp/c2"]).unwrap()), (ConformanceCli { help: false, strict: true, corpora_dir: Some("/tmp/c".into()) }, ConformanceCli { help: false, strict: false, corpora_dir: Some("/tmp/c2".into()) }));
+            [&["--unknown"][..], &["--corpora-dir"], &["--corpora-dir="], &["--help=1"], &["--strict=1"]].iter().for_each(|bad| assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}"));
         }
         #[test] fn rfc_conformance_runs_synthetic_official_corpora_offline() {
             let dir = std::env::temp_dir().join(format!("marb_corpora_test_{}", std::process::id()));
@@ -580,8 +654,30 @@ mod tests {
             let qp = dir.join("qifs/encoded/qpack-05/marb/sample.out.4096.100.0");
             fs::create_dir_all(qp.parent().unwrap()).unwrap(); fs::write(qp, &stream).unwrap();
             let (mut r, mut missing) = (ConformanceReport::default(), ConformanceReport::default());
-            run_official_corpora(&mut r, &dir); run_official_corpora(&mut missing, &dir.join("nonexistent"));
-            assert!(r.passed >= 7 && !r.has_failures() && missing.has_failures(), "synthetic corpora: {r:?}");
+            run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false);
+            assert!(r.passed >= 7 && !r.has_failures() && r.skipped == 0 && missing.has_failures(), "synthetic corpora: {r:?}");
+            let empty_dir = dir.join("empty_corpora");
+            fs::create_dir_all(&empty_dir).unwrap();
+            let (mut partial_default, mut partial_strict) = (ConformanceReport::default(), ConformanceReport::default());
+            run_official_corpora(&mut partial_default, &empty_dir, false);
+            run_official_corpora(&mut partial_strict, &empty_dir, true);
+            assert!(!partial_default.has_failures() && partial_default.skipped == 5, "partial default: {partial_default:?}");
+            assert!(partial_strict.has_failures() && partial_strict.failed == 5 && partial_strict.skipped == 0, "partial strict: {partial_strict:?}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mock_ok = dir.join("mock_h2spec_ok.sh");
+                let mock_fail = dir.join("mock_h2spec_fail.sh");
+                fs::write(&mock_ok, "#!/bin/sh\nexit 0\n").unwrap();
+                fs::write(&mock_fail, "#!/bin/sh\nexit 1\n").unwrap();
+                fs::set_permissions(&mock_ok, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::set_permissions(&mock_fail, fs::Permissions::from_mode(0o755)).unwrap();
+                let full_strict = run_all_conformance_with(Some(&dir), Some(&mock_ok), true);
+                assert!(!full_strict.has_failures() && full_strict.skipped == 0 && full_strict.exit_code() == ExitCode::SUCCESS, "full strict: {full_strict:?}");
+                let mut fail_h2spec = ConformanceReport::default();
+                run_external_h2spec(&mut fail_h2spec, Some(&mock_fail), true);
+                assert!(fail_h2spec.has_failures(), "failing h2spec must fail");
+            }
             let _ = fs::remove_dir_all(&dir);
         }
     }
