@@ -219,7 +219,7 @@ pub mod diagnostic {
             fn fold(&mut self, b: &'b [u8], i: usize, mut p: usize, ve: usize) {
                 // SAFETY: `i == cnt - 1` was previously initialized by `push`.
                 let prev = &mut unsafe { self.0[i].assume_init_mut() }.value;
-                if prev.len == 0 { while p < ve && matches!(b[p], b' ' | b'\t') { p += 1; } *prev = Span { off: p as u32, len: (ve - p) as u32 }; }
+                if prev.len == 0 { p = crate::skip_ows(&b[..ve], p); *prev = Span { off: p as u32, len: (ve - p) as u32 }; }
                 else if ve > prev.off as usize { prev.len = (ve - prev.off as usize) as u32; }
             }
             fn span_dst(&mut self) -> Option<&mut [MaybeUninit<Header>]> { Some(self.0) }
@@ -267,7 +267,7 @@ pub mod diagnostic {
         }
         pub(crate) fn scalar_headers<'b, S: HeaderSink<'b>>(b: &'b [u8], (mut pos, mut cnt): (usize, usize), sink: &mut S, cfg: &SpanConfig, is_resp: bool, mut cursor: Option<&mut ParseCursor>) -> Result<(usize, usize), DiagOutcome> {
             let (tot, cap) = (b.len(), sink.cap());
-            let (skip_ows, trim_r) = (|mut q: usize| { while q < tot && matches!(b[q], b' ' | b'\t') { q += 1; } q }, |s: usize, mut e: usize| { while e > s && matches!(b[e - 1], b' ' | b'\t') { e -= 1; } e });
+            let (skip_ows, trim_r) = (|q: usize| crate::skip_ows(b, q), |s: usize, mut e: usize| { while e > s && matches!(b[e - 1], b' ' | b'\t') { e -= 1; } e });
             if cnt == 0 && cfg.allow_space_before_first_header_name { pos = skip_ows(pos); if matches!(*b.get(pos).ok_or(DiagOutcome::Incomplete)?, b'\r' | b'\n') { return Ok((expect_eol(b, pos, SyntaxErrorKind::NewLine, SyntaxErrorKind::NewLine)?, 0)); } }
             if !cfg.has_header_body_leniency(is_resp) && cursor.is_none() && cnt == 0
                 && let Some(d) = sink.span_dst() {
@@ -631,83 +631,22 @@ def_items! {
         }
     }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn host_valid_fallback(b: &[u8]) -> bool { marbhttp_header_secure::host_valid(b) }
-    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[cold] #[inline(never)] fn build_conn_signals_table() -> [ConnectionSignals; 4] {
-        let (g, mk) = (SecureConfig::new(), |raw: &[u8], val: Span| { let mut f = FramingState::new_response(&SecureConfig::new()); f.header_no_underscores(raw, Span { off: 0, len: 10 }, val, 1, true); f.finish(raw, None, None, 1, Some(200)).map_or(ConnectionSignals::default(), |m| m.connection) });
-        let _ = g; [ConnectionSignals::default(), mk(b"connectionkeep-alive", Span { off: 10, len: 10 }), mk(b"connectionclose", Span { off: 10, len: 5 }), mk(b"connectionkeep-alive, close", Span { off: 10, len: 17 })]
-    }
-    #[cfg(target_arch = "x86_64")] #[inline(always)] fn resolve_conn_signals(bits: u8) -> ConnectionSignals {
-        #[cfg(feature = "std")] { static T: std::sync::OnceLock<[ConnectionSignals; 4]> = std::sync::OnceLock::new(); if bits == 0 { ConnectionSignals::default() } else { T.get_or_init(build_conn_signals_table)[(bits & 3) as usize] } }
-        #[cfg(not(feature = "std"))] { let _ = bits; ConnectionSignals::default() }
-    }
-    #[cfg(target_arch = "x86_64")] #[inline(always)] fn is_connection_10(n: &[u8]) -> bool { n.len() == 10 && crate::simd::eq_lo8(n, 0, b"connecti") && (crate::simd::read_le_u16(n, 8) | 0x2020) == u16::from_le_bytes(*b"on") }
-    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[inline(always)] fn is_keep_alive_10(v: &[u8]) -> bool { v.len() == 10 && (crate::simd::read_le_u64(v, 0) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali") && (crate::simd::read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve") }
-    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[inline(always)] fn is_close_5(v: &[u8]) -> bool { v.len() == 5 && crate::simd::eq_lo4(v, 0, b"clos") && (v[4] | 0x20) == b'e' }
-    #[cfg(target_arch = "x86_64")] #[inline(always)] fn is_chunked_7(v: &[u8]) -> bool { v.len() == 7 && crate::simd::eq_lo4(v, 0, b"chun") && crate::simd::eq_lo4(v, 3, b"nked") }
-    #[cfg(target_arch = "x86_64")] #[inline(always)] fn is_upgrade_7(n: &[u8]) -> bool { n.len() == 7 && crate::simd::eq_lo4(n, 0, b"upgr") && crate::simd::eq_lo4(n, 3, b"rade") }
-    #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_cl_fast(v: &[u8]) -> Option<u64> {
-        if v.is_empty() || v.len() > 19 { return None; }
-        let mut n = 0u64;
-        for &b in v { let d = b.wrapping_sub(b'0'); if d > 9 { return None; } n = n * 10 + d as u64; }
-        Some(n)
-    }
-    #[cfg(target_arch = "x86_64")] const REQ_SEC_HDR_LEN_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
-    #[cfg(target_arch = "x86_64")] const RESP_SEC_HDR_LEN_MASK: u32 = (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn finish_secure_req_masked(b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, host_span: Option<Span>, ver_crlf: u8, g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
         let (ver, mut f) = (ver_crlf & 0x7f, FramingState::new(g));
         f.record_crlf((ver_crlf & 0x80) != 0);
         while sec_mask != 0 { let i = sec_mask.trailing_zeros() as usize; sec_mask &= sec_mask - 1; f.header_no_underscores(pre, init[i].name, init[i].value, ver, true); }
         let mut m = f.finish(b, None, None, 0, None)?; m.host = host_span; Ok(m)
     }
-    #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn scan_sec_hdrs<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
-        let mask: u32 = if IS_RESP { RESP_SEC_HDR_LEN_MASK } else { REQ_SEC_HDR_LEN_MASK };
-        let (max_n, max_v) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32);
-        let (mut or_lens, mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u64, 0u8);
-        for (idx, &hdr) in init.iter().enumerate() {
-            let (nl, vl) = (hdr.name.len, hdr.value.len);
-            or_lens |= (nl as u64) | ((vl as u64) << 32);
-            if nl <= 17 && ((mask >> nl) & 1) != 0 {
-                let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
-                if !IS_RESP && nl == 4 {
-                    if marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(ns, 0) | 0x2020_2020) {
-                        if (fl & 16) != 0 { return None; }
-                        fl |= 16; host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
-                    }
-                } else if nl == 14 {
-                    if marbhttp_header_secure::_swar::is_content_length_14(ns) {
-                        if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) { return None; }
-                        let v = parse_cl_fast(vs)?; if v > g.max_content_length { return None; }
-                        fl |= 4; cl_val = v;
-                    } else if (ns[0] | 0x20) == b'h' { if IS_RESP { return None; } rem |= 1u64 << idx; }
-                } else if nl == 10 {
-                    if is_connection_10(ns) {
-                        #[cfg(feature = "std")] { if is_keep_alive_10(vs) { fl |= 1; } else if is_close_5(vs) { fl |= 2; } else if IS_RESP { return None; } else { rem |= 1u64 << idx; } }
-                        #[cfg(not(feature = "std"))] { let _ = vs; if IS_RESP { return None; } rem |= 1u64 << idx; }
-                    }
-                } else if nl == 17 {
-                    if marbhttp_header_secure::_swar::is_transfer_encoding_17(ns) {
-                        if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) || !is_chunked_7(vs) { return None; }
-                        fl |= 8;
-                    }
-                } else if IS_RESP {
-                    if is_upgrade_7(ns) { return None; }
-                } else if marbhttp_header_secure::_swar::maybe_security_header_first(nl as usize, ns[0]) {
-                    rem |= 1u64 << idx;
-                }
-            }
-        }
-        (((or_lens as u32) <= max_n) & (((or_lens >> 32) as u32) <= max_v) && (fl & 12) != 12).then_some((host_p, cl_val, rem, fl))
-    }
     #[cfg(target_arch = "x86_64")] #[inline(never)]
     fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
         let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
         if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || !path_ok || (h.path.len as usize) > g.max_target || init.len() > 64 { return None; }
-        let (host_p, cl_val, rem, fl) = scan_sec_hdrs::<false>(pre, init, h.version, 0, g)?;
+        let (host_p, cl_val, rem, fl) = FramingState::_scan_fused_fast::<false>(pre, init, h.version, 0, g)?;
         let (simple, has_host) = (rem == 0 && (fl & 15) == 0, (fl & 16) != 0);
         if h.version == 1 && !has_host { return simple.then_some(Err(SecureError::MissingHost)); }
         let host = has_host.then_some(Span { off: host_p as u32, len: (host_p >> 32) as u32 });
         if let Some(hs) = host && !(crate::simd::host_valid_fast_sse2(pre, hs) || host_valid_fallback(hs.as_slice(pre))) { return simple.then_some(Err(SecureError::MalformedHost)); }
-        let m = if rem == 0 { SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, host, None, false, resolve_conn_signals(fl & 3)) }
+        let m = if rem == 0 { SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, host, None, false, ConnectionSignals::_from_bits(fl & 3)) }
             else if (fl & 15) == 0 { match finish_secure_req_masked(b, pre, init, rem, host, (h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), g) { Ok(m) => m, Err(e) => return Some(Err(e)) } }
             else { return None; };
         Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m))))
@@ -716,8 +655,8 @@ def_items! {
     fn try_secure_resp_fast(pre: &[u8], h: &ResponseHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
         let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
         if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || h.code.wrapping_sub(100) >= 500 || init.len() > 64 { return None; }
-        let (_, cl_val, _, fl) = scan_sec_hdrs::<true>(pre, init, h.version, h.code, g)?;
-        let m = SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, None, None, false, resolve_conn_signals(fl & 3));
+        let (_, cl_val, _, fl) = FramingState::_scan_fused_fast::<true>(pre, init, h.version, h.code, g)?;
+        let m = SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, None, None, false, ConnectionSignals::_from_bits(fl & 3));
         Some(Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m))))
     }
     #[cold] #[inline(never)] fn feed_us_tail(buf: &[u8], hdrs: &[Header], ver: u8, crlf: bool, f: &mut FramingState) { for &h in hdrs { f.header(buf, h.name, h.value, ver, crlf); } }

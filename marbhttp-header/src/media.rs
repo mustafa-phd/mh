@@ -8,9 +8,12 @@
 //! assert_eq!((mt.ty, mt.subtype, mt.boundary(), mt.charset()), (b"multipart".as_slice(), b"form-data".as_slice(), Some(b"----abc;123".as_slice()), Some(b"utf-8".as_slice())));
 //! ```
 
-use crate::{def_err_enum, def_items, ensure, TOKEN_MAP};
+use crate::{def_err_enum, def_items, ensure, skip_ows, skip_ows_sep, TOKEN_MAP};
 use core::fmt;
-use marbhttp_header_secure::trim_ows;
+use marbhttp_header_secure::{
+    _swar::{eq_ascii_4, eq_ascii_8},
+    trim_ows,
+};
 
 def_items! {
     def_err_enum!(
@@ -55,17 +58,15 @@ def_items! {
         IDENTITY = 1 << 4, "Bitmask flag for `identity`."; identity, "Returns `true` if `identity` was explicitly listed with `q > 0` and not rejected.";
         WILDCARD = 1 << 5, "Bitmask flag for `*` (wildcard)."; wildcard, "Returns `true` if `*` was listed with `q > 0` and not rejected.";
     );
-    #[inline(always)] fn skip_ows(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
-    #[inline(always)] fn skip_ows_sep(b: &[u8], mut i: usize, sep: u8) -> usize { while i < b.len() && (matches!(b[i], b' ' | b'\t') || b[i] == sep) { i += 1; } i }
     #[inline(always)] fn classify_coding(tok: &[u8]) -> u8 {
         match tok.len() {
             1 if tok[0] == b'*' => AcceptEncoding::WILDCARD,
             2 if (crate::simd::read_le_u16(tok, 0) | 0x2020) == u16::from_le_bytes(*b"br") => AcceptEncoding::BR,
-            4 if crate::simd::eq_lo4(tok, 0, b"gzip") => AcceptEncoding::GZIP,
-            4 if crate::simd::eq_lo4(tok, 0, b"zstd") => AcceptEncoding::ZSTD,
-            6 if (tok[0] | 0x20) == b'x' && tok[1] == b'-' && crate::simd::eq_lo4(tok, 2, b"gzip") => AcceptEncoding::GZIP,
-            7 if crate::simd::eq_lo4(tok, 0, b"defl") && crate::simd::eq_lo4(tok, 3, b"late") => AcceptEncoding::DEFLATE,
-            8 if crate::simd::eq_lo8(tok, 0, b"identity") => AcceptEncoding::IDENTITY,
+            4 if eq_ascii_4(tok, 0, b"gzip") => AcceptEncoding::GZIP,
+            4 if eq_ascii_4(tok, 0, b"zstd") => AcceptEncoding::ZSTD,
+            6 if (tok[0] | 0x20) == b'x' && tok[1] == b'-' && eq_ascii_4(tok, 2, b"gzip") => AcceptEncoding::GZIP,
+            7 if eq_ascii_4(tok, 0, b"defl") && eq_ascii_4(tok, 3, b"late") => AcceptEncoding::DEFLATE,
+            8 if eq_ascii_8(tok, 0, b"identity") => AcceptEncoding::IDENTITY,
             _ => 0,
         }
     }
@@ -148,9 +149,9 @@ def_items! {
         /// Looks up the first parameter matching `name` (ASCII case-insensitive) and unescapes RFC 9110 §5.6.4 `quoted-pair` (`\"`, `\\`) escapes into `out` (zero-copy if no backslash is present).
         #[inline] pub fn param_unescaped<'b>(&self, name: &[u8], out: &'b mut [u8]) -> Option<&'b [u8]> where 'a: 'b { unescape_quoted_param(self.param(name)?, out) }
         /// Returns the raw `charset` parameter value, if present.
-        #[inline] pub fn charset(&self) -> Option<&'a [u8]> { self.params().find(|&(k, _)| k.len() == 7 && crate::simd::eq_lo4(k, 0, b"char") && crate::simd::eq_lo4(k, 3, b"rset")).map(|(_, v)| v) }
+        #[inline] pub fn charset(&self) -> Option<&'a [u8]> { self.params().find(|&(k, _)| k.len() == 7 && eq_ascii_4(k, 0, b"char") && eq_ascii_4(k, 3, b"rset")).map(|(_, v)| v) }
         /// Returns the raw `boundary` parameter value, if present.
-        #[inline] pub fn boundary(&self) -> Option<&'a [u8]> { self.params().find(|&(k, _)| k.len() == 8 && crate::simd::eq_lo8(k, 0, b"boundary")).map(|(_, v)| v) }
+        #[inline] pub fn boundary(&self) -> Option<&'a [u8]> { self.params().find(|&(k, _)| k.len() == 8 && eq_ascii_8(k, 0, b"boundary")).map(|(_, v)| v) }
         /// Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive).
         #[inline] pub fn is_type(&self, ty: &[u8], subtype: &[u8]) -> bool {
             self.ty.len() == ty.len() && self.subtype.len() == subtype.len() && crate::simd::name_eq_ci_unchecked(self.ty, ty) && crate::simd::name_eq_ci_unchecked(self.subtype, subtype)

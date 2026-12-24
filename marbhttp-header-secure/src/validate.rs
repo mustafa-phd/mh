@@ -201,6 +201,40 @@ compact_items! {
             Ok((cl.then_some(self.cl_value), has(FS_CHUNK)))
         }
 
+        /// Fast fused header framing scan for SIMD-validated underscore-free headers (works identically in `std` and `no_std`).
+        #[doc(hidden)] #[inline(always)]
+        pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+            let mask: u32 = if IS_RESP { (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17) } else { (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17) };
+            let (max_n, max_v) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32);
+            let (mut or_lens, mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u64, 0u8);
+            for (idx, &hdr) in init.iter().enumerate() {
+                let (nl, vl) = (hdr.name.len, hdr.value.len);
+                or_lens |= (nl as u64) | ((vl as u64) << 32);
+                if nl <= 17 && ((mask >> nl) & 1) != 0 {
+                    let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
+                    match nl {
+                        4 if !IS_RESP => if is_host_name_4(ns, 0) { if (fl & 16) != 0 { return None; } fl |= 16; host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32); }
+                        14 => if _swar::is_content_length_14(ns) {
+                            if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) || !(1..=19).contains(&vs.len()) { return None; }
+                            let v = parse_cl_le19(vs)?; if v > g.max_content_length { return None; }
+                            (fl, cl_val) = (fl | 4, v);
+                        } else if (ns[0] | 0x20) == b'h' { if IS_RESP { return None; } rem |= 1u64 << idx; }
+                        10 => if is_connection_name_10(ns, 0) {
+                            let cb = (match_conn_fast(vs) >> 13) as u8;
+                            if (cb & 3) != 0 { fl |= cb; } else if IS_RESP { return None; } else { rem |= 1u64 << idx; }
+                        }
+                        17 => if _swar::is_transfer_encoding_17(ns) {
+                            if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) || !eq_ascii_7(vs, b"chun", b"nked") { return None; }
+                            fl |= 8;
+                        }
+                        _ if IS_RESP => if nl == 7 && eq_ascii_7(ns, b"upgr", b"rade") { return None; }
+                        _ => if _swar::maybe_security_header_first(nl as usize, ns[0]) { rem |= 1u64 << idx; }
+                    }
+                }
+            }
+            (((or_lens as u32) <= max_n) & (((or_lens >> 32) as u32) <= max_v) && (fl & 12) != 12).then_some((host_p, cl_val, rem, fl))
+        }
+
         #[cold] #[inline(never)]
         fn fail<T>(&mut self, buf: &[u8], fallback: SecureError) -> Result<T, SecureError> {
             if (self.flags & FS_HOST_U) != 0 {

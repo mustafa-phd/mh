@@ -169,6 +169,8 @@ compact_items! {
         #[inline] pub const fn as_range(self) -> core::ops::Range<usize> { let s = self.off as usize; s..s.saturating_add(self.len as usize) }
     }
     impl ConnectionSignals {
+        /// Constructs `ConnectionSignals` directly from raw bitflags (`1` = keep-alive, `2` = close, `4` = upgrade).
+        #[doc(hidden)] #[inline(always)] pub const fn _from_bits(bits: u8) -> Self { Self(bits & 0x7) }
         /// Returns `true` if `Connection` included `keep-alive`.
         #[inline] pub const fn has_keep_alive(self) -> bool { (self.0 & 1) != 0 }
         /// Returns `true` if `Connection` included `close`.
