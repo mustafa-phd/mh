@@ -1667,9 +1667,15 @@ th!(items
         #[cfg(feature = "alloc")]
         {
             let mut arena: binary_http::DynamicArena<u32> = binary_http::DynamicArena::new(160);
-            assert!(arena.padded_buffer().is_empty());
+            assert_eq!(arena.padded_buffer(), &[0u8; binary_http::FIELD_BLOCK_INLINE_PAD]);
+            // Empty (b"", b"") entry keeps buffer() empty while padded_buffer() stays 32-byte readable.
+            let id_empty = arena.insert(b"", b"", 0, true).unwrap();
+            assert_eq!((id_empty, arena.len(), arena.size(), arena.buffer().len(), arena.get_newest(0)), (0, 1, binary_http::DYNAMIC_ENTRY_OVERHEAD, 0, Some((b"".as_slice(), b"".as_slice()))));
+            assert_eq!(arena.padded_buffer(), &[0u8; binary_http::FIELD_BLOCK_INLINE_PAD]);
+            arena.clear();
+            assert!(arena.is_empty() && arena.padded_buffer() == [0u8; binary_http::FIELD_BLOCK_INLINE_PAD]);
             let id0 = arena.insert(b"content-type", b"application/json", 1, true).unwrap();
-            assert_eq!(id0, 0);
+            assert_eq!(id0, 1);
             assert_eq!(arena.padded_buffer().len(), arena.buffer().len() + binary_http::FIELD_BLOCK_INLINE_PAD);
             let id1 = arena.insert_from_self(0, Some(b"text/plain"), 2).unwrap();
             assert_eq!(arena.get_absolute(id1), Some((b"content-type".as_slice(), b"text/plain".as_slice())));
@@ -1681,11 +1687,11 @@ th!(items
                 assert_eq!(arena.padded_buffer().len(), arena.buffer().len() + binary_http::FIELD_BLOCK_INLINE_PAD);
             }
             arena.clear();
-            assert!(arena.is_empty() && arena.padded_buffer().is_empty());
+            assert!(arena.is_empty() && arena.padded_buffer() == [0u8; binary_http::FIELD_BLOCK_INLINE_PAD]);
             let id_after = arena.insert(b"host", b"example.com", 9, true).unwrap();
             assert_eq!(arena.get_absolute(id_after), Some((b"host".as_slice(), b"example.com".as_slice())));
             assert!(arena.insert(b"too-big", &[b'x'; 200], 0, true).is_none());
-            assert!(arena.is_empty() && arena.padded_buffer().is_empty());
+            assert!(arena.is_empty() && arena.padded_buffer() == [0u8; binary_http::FIELD_BLOCK_INLINE_PAD]);
         }
 
         // 7. FramingState::header_no_underscores & validate_preparsed_request_headers with 17..=32B names

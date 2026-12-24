@@ -1762,8 +1762,8 @@ bh_items! {
         #[inline(always)] pub const fn dropped_count(&self) -> u64 { self.dropped }
         /// Returns the active backing byte arena (excluding readable tail padding).
         #[inline(always)] pub fn buffer(&self) -> &[u8] { &self.buf[..self.data_len] }
-        /// Returns the full backing byte arena including 32 bytes of readable tail padding when non-empty.
-        #[inline(always)] pub fn padded_buffer(&self) -> &[u8] { if self.data_len == 0 { &[] } else { &self.buf[..self.data_len + FIELD_BLOCK_INLINE_PAD] } }
+        /// Returns the full backing byte arena including 32 bytes of readable tail padding.
+        #[inline(always)] pub fn padded_buffer(&self) -> &[u8] { if self.data_len == 0 { &[0u8; FIELD_BLOCK_INLINE_PAD] } else { &self.buf[..self.data_len + FIELD_BLOCK_INLINE_PAD] } }
         /// Updates `capacity` and evicts oldest entries until `size <= new_capacity`.
         #[inline] pub fn set_capacity(&mut self, new_capacity: usize) { self.capacity = new_capacity; self.evict_to(new_capacity); }
         /// Clears all resident entries while keeping `capacity` and monotonic `inserted` count.

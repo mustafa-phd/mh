@@ -200,6 +200,7 @@ compact_items! {
     #[cold] #[inline(never)] fn copy_long_inline(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) { dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]); }
     #[inline(always)] fn copy_32(dst: &mut [u8], doff: usize, src: &[u8], soff: usize) { let a: [u8; 32] = *src[soff..soff + 32].first_chunk::<32>().unwrap(); dst[doff..doff + 32].copy_from_slice(&a); }
     #[inline(always)] fn copy_padded_inline(dst: &mut [u8; INLINE_BUF_CAP + FIELD_BLOCK_INLINE_PAD], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
+        if len == 0 { return; }
         if len <= 32 { copy_32(dst, dst_off, src, src_off); }
         else if len <= 64 { copy_32(dst, dst_off, src, src_off); copy_32(dst, dst_off + len - 32, src, src_off + len - 32); }
         else { copy_long_inline(dst, dst_off, src, src_off, len); }
