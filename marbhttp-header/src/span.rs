@@ -462,13 +462,18 @@ def_items! {
             use super::*;
             macro_rules! def_scalar_pair {
                 ($p:ident, $f:ident, $a:ident, $H:ty, $r:ident, $l:ident, ($x:ident, $y:ident, $z:ident, $pos:ident, $meta:ident) => |$o:ident| $s:block) => {
+                    #[cold] #[inline(never)] pub(crate) unsafe fn $p<'b, O: crate::simd::HeaderOut<'b>>(b: &'b [u8], o: &mut $H, h: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> {
+                        // SAFETY: scalar SWAR fallback requires no CPU target features.
+                        let v = unsafe { $a::<false, O>(b, o, h) };
+                        if (v & crate::simd::FUSED_ERR_BIT) == 0 { Ok(v as usize) } else { Err(crate::simd::unpack_fused_err(v)) }
+                    }
                     // SAFETY: scalar SWAR fallback requires no CPU target features.
-                    #[cold] #[inline(never)] pub(crate) unsafe fn $p<'b, O: crate::simd::HeaderOut<'b>>(b: &'b [u8], o: &mut $H, h: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> { unsafe { $a::<false, O>(b, o, h) }.map(|(e, _, _, _)| e) }
-                    // SAFETY: scalar SWAR fallback requires no CPU target features.
-                    #[cold] #[inline(never)] pub(crate) unsafe fn $f(b: &[u8], o: &mut $H, h: &mut [MaybeUninit<Header>]) -> Result<(usize, usize, bool, HeadMeta), Error> { unsafe { $a::<true, crate::simd::SpanOut>(b, o, h) } }
-                    #[inline(always)] unsafe fn $a<'b, const F: bool, O: crate::simd::HeaderOut<'b>>(b: &'b [u8], out: &mut $H, h: &mut [MaybeUninit<O::Item>]) -> Result<(usize, usize, bool, HeadMeta), Error> {
-                        let r = (|| { let ($x, $y, $z, $pos, mut $meta) = $l(b, 0)?; let $o = &mut *out; let _ = $s; let (e, c, crlf, us_idx) = crate::simd::swar_parse_headers_into_const::<O>(b, $pos, h)?; $o.count = c; if F { $meta.strict_crlf &= crlf; } Ok((e, us_idx, false, $meta)) })();
-                        if r.is_err() { $r(out); } r
+                    #[cold] #[inline(never)] pub(crate) unsafe fn $f(b: &[u8], o: &mut $H, h: &mut [MaybeUninit<Header>]) -> u64 { unsafe { $a::<true, crate::simd::SpanOut>(b, o, h) } }
+                    #[inline(always)] unsafe fn $a<'b, const F: bool, O: crate::simd::HeaderOut<'b>>(b: &'b [u8], out: &mut $H, h: &mut [MaybeUninit<O::Item>]) -> u64 {
+                        match (|| { let ($x, $y, $z, $pos, mut $meta) = $l(b, 0)?; let $o = &mut *out; let _ = $s; let (e, c, crlf, us_idx) = crate::simd::swar_parse_headers_into_const::<O>(b, $pos, h)?; $o.count = c; if F { $meta.strict_crlf &= crlf; Ok(crate::simd::pack_fused(e, us_idx, false, $meta)) } else { Ok(e as u64) } })() {
+                            Ok(v) => v,
+                            Err(e) => { $r(out); crate::simd::pack_fused_err(e) }
+                        }
                     }
                 };
             }
@@ -549,7 +554,7 @@ def_items! {
         ensure!(cursor.count == 0 && (cursor.aux >> 17) == 0 && code <= 999 && rs >= 13 && rs <= total && scan >= rs && scan <= total && buf[rs - 1] == b' ', Error::Invalid);
         let (reason, next, cr) = scan_reason_line(buf, rs, scan, Some(cursor))?; Ok((ver, code, reason, next, cr))
     }
-    pub(crate) fn count_leading_empty_lines(buf: &[u8], limit: usize) -> usize {
+    #[cold] #[inline(never)] pub(crate) fn count_leading_empty_lines(buf: &[u8], limit: usize) -> usize {
         let (mut pos, mut n) = (0usize, 0usize);
         while pos < buf.len() && n <= limit { match buf[pos] { b'\r' if buf.get(pos + 1) == Some(&b'\n') => { n += 1; pos += 2; } b'\n' => { n += 1; pos += 1; } _ => break } }
         n
@@ -826,13 +831,14 @@ def_items! {
         ensure!(b.is_empty() || !matches!(b[0], b'\r' | b'\n') || count_leading_empty_lines(b, cfg.max_leading_empty_lines) <= cfg.max_leading_empty_lines, SecureError::TooManyLeadingEmptyLines);
         let mh = cfg.max_head.min(crate::simd::MAX_TOTAL); Ok((&b[..if b.len() > mh { (mh + 1).min(crate::simd::MAX_TOTAL) } else { b.len() }], mh))
     }
-    #[cold] fn map_secure_err<S>(e: Error, len: usize, mh: usize, partial: S) -> Result<S, SecureError> {
+    #[cold] #[inline(never)] fn map_secure_err<S>(e: Error, len: usize, mh: usize, partial: S) -> Result<S, SecureError> {
         match e { Error::Incomplete if len > mh => Err(SecureError::TooLarge), Error::Incomplete => Ok(partial), Error::TooManyHeaders => Err(SecureError::TooLarge), Error::Invalid => Err(SecureError::Parse(ParseError::Invalid)) }
     }
     #[cold] #[inline(never)] fn try_lenient_resp(b: &[u8], pre: &[u8], h: &mut ResponseHead, hs: &mut [MaybeUninit<Header>], c: Option<&mut ParseCursor>, cfg: &SecureConfig, mh: usize) -> Result<SecureResponseStatus, SecureError> {
         match parse_resp_cfg_inner(pre, h, hs, c, &SpanConfig::from_secure_response(cfg)) {
             Ok(n) => {
                 ensure!(n <= mh && h.count <= cfg.max_headers, SecureError::TooLarge);
+                ensure!((100..=599).contains(&h.code), SecureError::Parse(ParseError::Invalid));
                 // SAFETY: `parse_resp_cfg_inner` initialized `h.count <= hs.len()` headers.
                 let init = unsafe { core::slice::from_raw_parts(hs.as_ptr().cast(), h.count) };
                 let m = marbhttp_header_secure::validate_preparsed_response_headers(b, init, cfg, h.version, Some(h.code))?;
@@ -849,17 +855,24 @@ def_items! {
         if us_idx > 0 { f.headers_no_underscores(buf, &init[..us_idx], ver); }
         if us_idx < init.len() { feed_us_tail(buf, &init[us_idx..], ver, crlf, f); }
     }
+    #[cold] #[inline(never)] fn validate_method_cold(b: &[u8], method: Span, cfg: &SecureConfig) -> Result<(), SecureError> {
+        marbhttp_header_secure::validate_method(b, method, cfg)
+    }
+    #[cold] #[inline(never)] fn finish_request_target_slow(b: &[u8], h: &RequestHead, f: &FramingState) -> Result<SecureMetadata, SecureError> {
+        f.finish(b, Some(h.method), Some(h.path), h.version, None)
+    }
     #[inline(always)] fn secure_complete(b: &[u8], h: &RequestHead, n: usize, cfg: &SecureConfig, mh: usize, f: &FramingState, (meta, path_ok): (HeadMeta, bool)) -> Result<SecureStatus, SecureError> {
         ensure!(n <= mh, SecureError::TooLarge);
         if cfg.strict_crlf { ensure!(f.crlf_ok(), SecureError::BareLineEnding); }
-        if !meta.is_known_method() { marbhttp_header_secure::validate_method(b, h.method, cfg)?; }
+        if !meta.is_known_method() { validate_method_cold(b, h.method, cfg)?; }
         ensure!(h.count <= cfg.max_headers, SecureError::TooLarge);
         let skip_target = path_ok && meta.is_known_method() && !meta.is_connect() && (h.path.len as usize) <= cfg.max_target;
-        let m = if skip_target { f.finish(b, None, None, h.version, None)? } else { f.finish(b, Some(h.method), Some(h.path), h.version, None)? };
+        let m = if skip_target { f.finish(b, None, None, h.version, None)? } else { finish_request_target_slow(b, h, f)? };
         Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m)))
     }
     #[inline(always)] fn secure_complete_response(b: &[u8], h: &ResponseHead, n: usize, cfg: &SecureConfig, mh: usize, f: &FramingState, _: (HeadMeta, bool)) -> Result<SecureResponseStatus, SecureError> {
         ensure!(n <= mh && h.count <= cfg.max_headers, SecureError::TooLarge);
+        ensure!((100..=599).contains(&h.code), SecureError::Parse(ParseError::Invalid));
         if cfg.strict_crlf { ensure!(f.crlf_ok(), SecureError::BareLineEnding); }
         let m = f.finish(b, None, None, h.version, Some(h.code))?;
         Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m)))
@@ -987,16 +1000,17 @@ def_items! {
             #[inline(never)] fn $sraw(b: &[u8], h: &mut $H, hs: &mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<$St, SecureError> {
                 let (pre, mh) = prepare_secure_prefix(b, g)?; $( if g.has_response_leniency() { return $len(b, pre, h, hs, None, g, mh); } )?
                 // SAFETY: `$df` verifies CPU features and respects `pre` and `hs` bounds.
-                match unsafe { $df(pre, h, hs) } {
-                    Ok((n, us_idx, path_ok, meta)) => {
-                        let mut f = $fnew(g);
-                        f.record_crlf(meta.strict_crlf);
-                        // SAFETY: `$df` initialized the first `h.count <= hs.len()` elements of `hs`.
-                        let init = unsafe { core::slice::from_raw_parts(hs.as_ptr().cast(), h.count) };
-                        feed_fused_headers(pre, init, us_idx, h.version, meta.strict_crlf, &mut f);
-                        $comp(b, h, n, g, mh, &f, (meta, path_ok))
-                    }
-                    Err(e) => map_secure_err(e, b.len(), mh, $St::Partial),
+                let packed = unsafe { $df(pre, h, hs) };
+                if (packed & crate::simd::FUSED_ERR_BIT) == 0 {
+                    let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
+                    let mut f = $fnew(g);
+                    f.record_crlf(meta.strict_crlf);
+                    // SAFETY: `$df` initialized the first `h.count <= hs.len()` elements of `hs`.
+                    let init = unsafe { core::slice::from_raw_parts(hs.as_ptr().cast(), h.count) };
+                    feed_fused_headers(pre, init, us_idx, h.version, meta.strict_crlf, &mut f);
+                    $comp(b, h, n, g, mh, &f, (meta, path_ok))
+                } else {
+                    map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial)
                 }
             }
             /// Parses and security-validates an HTTP/1.x message head into inline storage `o`.
