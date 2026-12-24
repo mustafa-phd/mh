@@ -1479,4 +1479,83 @@ fn check_sink(cap: usize, mut f: impl FnMut(&mut SliceSink<'_>) -> Result<usize,
     assert_eq!(t_conn.poll_timers(30_000, &mut tout).unwrap(), 17);
     assert_eq!(t_conn.poll_timers(32_000, &mut tout), Err(H2Error::KeepAliveTimeout));
 }
+
+#[test]
+fn cycle20_wave4b_hpack_hash_fused_validation_and_single_frame_outbound() {
+    // 1. Full 4096-byte HPACK dynamic table (100+ live entries): 100% indexed hits, zero silent evictions, exact round-trip decode.
+    let owned: Vec<(Vec<u8>, Vec<u8>)> = (0..104u8).map(|i| (format!("x-{i:02}").into_bytes(), format!("v{i:02}").into_bytes())).collect();
+    let pairs: Vec<(&[u8], &[u8])> = owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    let (mut enc, mut dec, mut sc) = (HpackEncoder::new(DEFAULT_HEADER_TABLE_SIZE), HpackDecoder::new(DEFAULT_HEADER_TABLE_SIZE), HeaderBlockScratch::new());
+    let (mut cold_blk, mut warm_blk) = (Vec::new(), Vec::new());
+    enc.encode_into(&pairs, &mut cold_blk);
+    assert_eq!(enc.dynamic_table().len(), 104);
+    dec.decode_into(&cold_blk, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.len(), 104);
+    enc.encode_into(&pairs, &mut warm_blk);
+    // All 104 entries must hit indexed representation (1 byte for idx < 127, 2 bytes for idx >= 127).
+    assert!(warm_blk.len() <= 104 * 2, "expected 100% indexed hits, got {} bytes", warm_blk.len());
+    dec.decode_into(&warm_blk, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), pairs);
+    // 2. Fused request validation parity (warm dyn table, raw & Huffman content-length, host, priority, invalid pchar, tight limits, >16 headers).
+    let (mut e2, mut d2, mut s2) = (HpackEncoder::default(), HpackDecoder::default(), HeaderBlockScratch::new());
+    let mut b = Vec::new();
+    let base_req: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example"), (b":path", b"/v1/items"), (b"content-length", b"64"), (b"x-req", b"abc")];
+    for huff in [false, true] {
+        e2.set_use_huffman(huff);
+        for _ in 0..2 {
+            b.clear(); e2.encode_into(base_req, &mut b);
+            d2.decode_into(&b, &mut s2, 65_536).unwrap();
+            let head = validate_h2_request(&s2, &SecureConfig::default()).unwrap();
+            assert_eq!((head.content_length, head.regular_start, head.header_count), (Some(64), 4, 6));
+            let mut cfg = SecureConfig::default(); cfg.max_target = 4; assert!(validate_h2_request(&s2, &cfg).is_err());
+            let mut cfg = SecureConfig::default(); cfg.max_name = 4; assert!(validate_h2_request(&s2, &cfg).is_err());
+            let mut cfg = SecureConfig::default(); cfg.max_headers = 5; assert!(validate_h2_request(&s2, &cfg).is_err());
+            let mut cfg = SecureConfig::default(); cfg.max_value = 2; assert!(validate_h2_request(&s2, &cfg).is_err());
+        }
+    }
+    let bad_cases: &[&[(&[u8], &[u8])]] = &[
+        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"10"), (b"content-length", b"10")],
+        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"10"), (b"content-length", b"20")],
+        &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"content-length", b"abc")],
+        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"host", b"b.test")],
+        &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/bad\x7fpath")],
+    ];
+    for (idx, req) in bad_cases.iter().enumerate() {
+        b.clear(); e2.encode_into(req, &mut b);
+        d2.decode_into(&b, &mut s2, 65_536).unwrap();
+        assert!(validate_h2_request(&s2, &SecureConfig::default()).is_err(), "case {idx} should fail");
+    }
+    // Valid matching host + priority + >16 headers fallback
+    let mut big_req: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/ok"), (b"host", b"a.test"), (b"priority", b"u=1, i")];
+    for (k, v) in &pairs[..14] { big_req.push((k, v)); }
+    b.clear(); e2.encode_into(&big_req, &mut b);
+    d2.decode_into(&b, &mut s2, 65_536).unwrap();
+    let big_head = validate_h2_request(&s2, &SecureConfig::default()).unwrap();
+    assert_eq!((big_head.header_count, big_head.regular_start), (20, 4));
+    // 3. Zero-double-buffer single-frame encode_and_write_headers with Vec<u8> and SliceSink + rollback HPACK sync.
+    let (mut cli, mut svr) = (H2Connection::new_client(H2Config::new()), srv());
+    let req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fast.example"), (b":path", b"/ping"), (b"x-client", b"mh")];
+    let mut wire = Vec::new();
+    let s1 = cli.send_request(req, true, &mut wire).unwrap();
+    assert_eq!(s1, 1);
+    assert!(matches!(svr.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 1, end_stream: true, .. }));
+    // Second request hits warm indexed fast path directly into exact-fit SliceSink (9-byte header + 5 indexed bytes = 14 bytes).
+    let mut small = [0u8; 13];
+    assert_eq!(cli.send_request(req, true, &mut SliceSink::new(&mut small)), Err(H2Error::BufferTooSmall));
+    let mut exact = [0u8; 14];
+    let mut sink = SliceSink::new(&mut exact);
+    let s3 = cli.send_request(req, true, &mut sink).unwrap();
+    let written = sink.into_written();
+    assert_eq!((s3, written.len()), (3, 14));
+    assert!(matches!(svr.feed_frame(written).unwrap().0, H2Event::RequestHeaders { stream_id: 3, end_stream: true, .. }));
+    // Verify dynamic table stayed synced after rollback on cold miss into too-small SliceSink.
+    let req2: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"fast.example"), (b":path", b"/ping2"), (b"x-new-hdr", b"rollback-check")];
+    let mut tiny = [0u8; 12];
+    assert_eq!(cli.send_request(req2, true, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    wire.clear();
+    let s5 = cli.send_request(req2, true, &mut wire).unwrap();
+    assert_eq!(s5, 5);
+    assert!(matches!(svr.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 5, end_stream: true, .. }));
+    assert_eq!(svr.header_scratch().get(4), Some((&b"x-new-hdr"[..], &b"rollback-check"[..])));
+}
 }
