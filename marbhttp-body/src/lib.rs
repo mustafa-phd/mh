@@ -112,7 +112,7 @@ compact_items! {
         };
     }
     #[doc(hidden)] #[macro_export] macro_rules! impl_body_policy {
-        ($cfg:ty, $err:ty, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr) => {
+        ($cfg:ty, $err:ty, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, |$s4:ident, $nm:ident| $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr) => {
             impl $crate::BodyPolicy for $cfg {
                 type Error = $err;
                 #[inline(always)] fn limits(&self) -> (u64, usize, bool) { (self.max_body, self.max_extension, self.strict_crlf) }
@@ -120,8 +120,8 @@ compact_items! {
                 #[inline(always)] fn decode_error(code: u8) -> $err { <$err>::_from_u8(code).unwrap_or_else(|| <$err>::from($crate::BodyError::FramingConflict)) }
                 #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { (self.max_trailers, self.max_trailer_line) }
                 #[inline(always)] fn trailer_line(&self, $b: &[u8], $p: usize, $nc: usize) -> Result<Option<(usize, usize, usize)>, $err> { let $s1 = self; $trl }
-                #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<false, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, |_| {}) }
-                #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<true, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, on_trl) }
+                #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<false, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), |$nm| { let $s4 = self; $fast_ok }, |_| {}) }
+                #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<true, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), |$nm| { let $s4 = self; $fast_ok }, on_trl) }
                 #[inline] fn framing_from_request_headers<'a, I: IntoIterator>(&self, $h1: I, $v1: u8) -> Result<$crate::Framing, $err> where I::Item: $crate::IntoHeaderPair<'a> { let $s2 = self; $req }
                 #[inline] fn framing_from_response_headers<'a, I: IntoIterator>(&self, $h2: I, $v2: u8, $code: u16, $m: $crate::RequestMethod) -> Result<$crate::Framing, $err> where I::Item: $crate::IntoHeaderPair<'a> { let $s3 = self; $resp }
             }
@@ -537,7 +537,7 @@ define_config_builders!(
         strict_crlf: bool = true => with_strict_crlf,
         /// Maximum number of trailer header lines (default: 64).
         max_trailers: usize = 64 => with_max_trailers,
-        /// Maximum byte length of a single trailer line (default: 8192).
+        /// Maximum byte length of a single trailer line excluding the trailing `\r\n` (or `\n` when `!strict_crlf`) terminator (default: 8192).
         max_trailer_line: usize = 8192 => with_max_trailer_line,
         /// Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).
         allow_te_list: bool = false => with_allow_te_list,
@@ -621,7 +621,7 @@ impl_body_policy!(
     BodyConfig,
     BodyError,
     |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) },
-    |_| true,
+    |_s, _n| true,
     |s, headers, version| framing_from_request_headers_with_config(headers, version, s),
     |s, headers, version, code, method| framing_from_response_headers_with_config(headers, version, code, method, s)
 );

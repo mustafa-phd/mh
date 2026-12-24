@@ -1726,4 +1726,122 @@ th!(items
         assert_eq!(encode_http1_request_head(b"GET", b"/", &[(b"Host", b"ex.com")], &SecureConfig::new(), &mut SliceSink::new(&mut tiny)), Err(Http1EncodeError::BufferTooSmall));
         assert_eq!(encode_http1_response_head(200, &[], &SecureConfig::new(), &mut SliceSink::new(&mut tiny)), Err(Http1EncodeError::BufferTooSmall));
     }
+    #[test] fn security_case_insensitive_trusted_host_port_len_and_sink_regressions() {
+        let cfg = SecureConfig::default();
+        let parse_hdrs = |raw: &[u8]| -> (Span, Span, Vec<Header>) {
+            let sp1 = raw.iter().position(|&b| b == b' ').unwrap();
+            let sp2 = raw[sp1 + 1..].iter().position(|&b| b == b' ').unwrap() + sp1 + 1;
+            let mut pos = raw[sp2..].windows(2).position(|w| w == b"\r\n").unwrap() + sp2 + 2;
+            let mut hs = Vec::new();
+            while pos + 2 <= raw.len() && &raw[pos..pos + 2] != b"\r\n" {
+                let col = raw[pos..].iter().position(|&b| b == b':').unwrap() + pos;
+                let eol = raw[col..].windows(2).position(|w| w == b"\r\n").unwrap() + col;
+                let mut vs = col + 1;
+                while vs < eol && matches!(raw[vs], b' ' | b'\t') { vs += 1; }
+                let mut ve = eol;
+                while ve > vs && matches!(raw[ve - 1], b' ' | b'\t') { ve -= 1; }
+                hs.push(hdr(pos as u32, (col - pos) as u32, vs as u32, (ve - vs) as u32));
+                pos = eol + 2;
+            }
+            (sp(0, sp1 as u32), sp((sp1 + 1) as u32, (sp2 - sp1 - 1) as u32), hs)
+        };
+        let check_both = |raw: &[u8]| {
+            let (m, p, hs) = parse_hdrs(raw);
+            let r_trusted = validate_preparsed_request_headers(raw, &hs, &cfg, Some(p), 1, Some(m));
+            let r_strict = validate_request_headers_strict(raw, &hs, &cfg, Some(p), 1, Some(m));
+            assert_eq!(r_trusted, r_strict, "trusted vs strict mismatch on {:?}", core::str::from_utf8(raw));
+            r_trusted
+        };
+
+        // 1. Mixed-case Host & security-critical headers on trusted & strict paths
+        for name in ["Host", "HOST", "hOsT", "HoSt", "host"] {
+            let raw = format!("GET / HTTP/1.1\r\n{name}: example.com\r\n\r\n");
+            let meta = check_both(raw.as_bytes()).unwrap();
+            assert_eq!(meta.host.unwrap().get(raw.as_bytes()), Some(b"example.com".as_slice()));
+        }
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: a.com\r\nhOsT: b.com\r\n\r\n"), Err(DuplicateHost));
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nHOST: a.com\r\nhost: a.com\r\n\r\n"), Err(DuplicateHost));
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nhOsT: bad host\r\n\r\n"), Err(MalformedHost));
+        let meta_conn = check_both(b"GET / HTTP/1.1\r\nhOsT: example.com\r\ncOnNeCtIoN: keep-alive\r\n\r\n").unwrap();
+        assert!(meta_conn.connection.has_keep_alive());
+        let meta_close = check_both(b"GET / HTTP/1.1\r\nHOST: example.com\r\nCONNECTION: close\r\n\r\n").unwrap();
+        assert!(meta_close.connection.has_close());
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\ncOnNeCtIoN: host\r\n\r\n"), Err(ConnectionListsFramingHeader));
+        let meta_cl = check_both(b"POST / HTTP/1.1\r\nHost: example.com\r\ncOnTeNt-LeNgTh: 12\r\n\r\n").unwrap();
+        assert_eq!(meta_cl.content_length, Some(12));
+        let meta_te = check_both(b"POST / HTTP/1.1\r\nHost: example.com\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n").unwrap();
+        assert!(meta_te.is_chunked);
+        assert_eq!(check_both(b"POST / HTTP/1.1\r\nHost: example.com\r\ncOnTeNt-LeNgTh: 5\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n"), Err(ContentLengthAndTransferEncoding));
+        let meta_h2c = check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\ncOnNeCtIoN: Upgrade, HTTP2-Settings\r\nuPgRaDe: h2c\r\nhTtP2-sEtTiNgS: AAMAAABkAAQAAP__\r\n\r\n").unwrap();
+        assert!(meta_h2c.h2c_upgrade && meta_h2c.upgrade.is_some());
+        let meta_exp = check_both(b"POST / HTTP/1.1\r\nHost: example.com\r\neXpEcT: 100-continue\r\n\r\n").unwrap();
+        assert!(meta_exp.expect_100_continue);
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\nContent_Length: 5\r\n\r\n"), Err(UnderscoreInHeaderName));
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Custom: 1\r\n\r\n"), Err(UnderscoreInHeaderName));
+
+        // 2. host_valid & parse_authority_bytes: hostname <= 255 validated separately from :port
+        let mk_host = |len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                let rem = len - out.len();
+                let seg = if rem <= 63 { rem } else { 62.min(rem - 2) };
+                out.extend(core::iter::repeat_n(b'a', seg));
+                if out.len() < len { out.push(b'.'); }
+            }
+            assert_eq!(out.len(), len);
+            out
+        };
+        for (hlen, port, expect_ok, expect_port) in [
+            (253usize, ":65535", true, Some(65535u16)),
+            (255, ":65535", true, Some(65535)),
+            (255, ":", true, None),
+            (255, "", true, None),
+            (255, ":65536", false, None),
+            (256, "", false, None),
+            (256, ":80", false, None),
+            (256, ":", false, None),
+        ] {
+            let mut v = mk_host(hlen);
+            v.extend_from_slice(port.as_bytes());
+            assert_eq!(host_valid(&v), expect_ok, "host_valid failed for hlen={hlen} port={port:?}");
+            let pa = uri::parse_authority_bytes(&v);
+            assert_eq!(pa.is_ok(), expect_ok, "parse_authority_bytes failed for hlen={hlen} port={port:?}");
+            if let Ok(a) = pa {
+                assert_eq!((a.host_slice(&v).len(), a.port()), (hlen, expect_port));
+            }
+        }
+
+        // 3. ByteSink Vec<u8> vs SliceSink parity (no zero-fill regression)
+        #[cfg(feature = "alloc")]
+        {
+            let mut sbuf = [0u8; 256];
+            let mut ss = SliceSink::new(&mut sbuf);
+            let mut vv = Vec::new();
+            let hdrs = [(b"Host".as_slice(), b"api.example.com".as_slice()), (b"Accept", b"application/json")];
+            let n1 = encode_http1_request_head(b"GET", b"/v1/items", &hdrs, &cfg, &mut ss).unwrap();
+            let n2 = encode_http1_request_head(b"GET", b"/v1/items", &hdrs, &cfg, &mut vv).unwrap();
+            assert_eq!((n1, ss.as_slice()), (n2, vv.as_slice()));
+
+            let mut rbuf = [0u8; 256];
+            let mut rs = SliceSink::new(&mut rbuf);
+            let mut rv = Vec::new();
+            let rn1 = encode_http1_response_head(200, &[(b"Content-Type", b"text/plain")], &cfg, &mut rs).unwrap();
+            let rn2 = encode_http1_response_head(200, &[(b"Content-Type", b"text/plain")], &cfg, &mut rv).unwrap();
+            assert_eq!((rn1, rs.as_slice()), (rn2, rv.as_slice()));
+
+            let long_val = b"https://cdn.example.com/assets/app/bundle-0123456789abcdef.js?v=42&lang=en-US&enc=br".repeat(8);
+            let mut h_slice_buf = [0u8; 1024];
+            let mut h_slice = SliceSink::new(&mut h_slice_buf);
+            let mut h_vec = Vec::new();
+            assert_eq!(huffman::huffman_encode_shorter(&long_val, &mut h_slice), huffman::huffman_encode_shorter(&long_val, &mut h_vec));
+            assert_eq!(h_slice.as_slice(), h_vec.as_slice());
+
+            let mut p_slice_buf = [0u8; 1024];
+            let mut p_slice = SliceSink::new(&mut p_slice_buf);
+            let mut p_vec = Vec::new();
+            binary_http::encode_string_prefixed(&long_val, 7, 0x80, 0, true, &mut p_slice).unwrap();
+            binary_http::encode_string_prefixed(&long_val, 7, 0x80, 0, true, &mut p_vec).unwrap();
+            assert_eq!(p_slice.as_slice(), p_vec.as_slice());
+        }
+    }
 );

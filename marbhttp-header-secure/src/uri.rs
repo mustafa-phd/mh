@@ -144,17 +144,18 @@ compact_items! {
             let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
             if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | if sl == 16 { (d0 >> 56) & d1 } else { 0 }) != 0 { return false; }
             if d1 != 0 { sl - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 }
+        } else if sl <= 24 {
+            let (w0, w1, w2) = (le!(u64, s, 0), le!(u64, s, 8), le!(u64, s, sl - 8));
+            if (swar_bad_host8(w0) | swar_bad_host8(w1) | swar_bad_host8(w2)) != 0 { return false; }
+            let (d0, d1, d2) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'), _swar::word_has_mask(w2, b'.'));
+            if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | (d2 & (d2 >> 8)) | ((d0 >> 56) & d1) | if sl == 24 { (d1 >> 56) & d2 } else { 0 }) != 0 { return false; }
+            if d2 != 0 { sl - (d2.leading_zeros() as usize >> 3) } else if d1 != 0 { 16 - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 }
         } else if sl <= 32 {
-            let (w0, w1, w2, w3) = (le!(u64, s, 0), le!(u64, s, 8), le!(u64, s, sl - 16), le!(u64, s, sl - 8));
-            if (swar_bad_host8(w0) | swar_bad_host8(w1) | swar_bad_host8(w2) | swar_bad_host8(w3)) != 0 { return false; }
-            let (d0, d1, d2, d3) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'), _swar::word_has_mask(w2, b'.'), _swar::word_has_mask(w3, b'.'));
-            let adj = (d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | (d2 & (d2 >> 8)) | (d3 & (d3 >> 8)) | ((d0 >> 56) & d1) | ((d2 >> 56) & d3) | if sl == 32 { (d1 >> 56) & d2 } else { 0 };
-            if adj != 0 { return false; }
-            if d3 != 0 { sl - (d3.leading_zeros() as usize >> 3) }
-            else if d2 != 0 { sl - 8 - (d2.leading_zeros() as usize >> 3) }
-            else if d1 != 0 { 16 - (d1.leading_zeros() as usize >> 3) }
-            else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) }
-            else { 0 }
+            let (c0, c1) = (c16!(s, 0), c16!(s, sl - 16));
+            if (u128::from_ne_bytes(bad_host(c0)) | u128::from_ne_bytes(bad_host(c1))) != 0 { return false; }
+            let (d0, d1) = (dot_mask_16(c0), dot_mask_16(c1));
+            if ((d0 & (d0 >> 1)) | (d1 & (d1 >> 1)) | if sl == 32 { (d0 >> 15) & (d1 & 1) } else { 0 }) != 0 { return false; }
+            if d1 != 0 { sl - d1.leading_zeros() as usize } else if d0 != 0 { 16 - d0.leading_zeros() as usize } else { 0 }
         } else {
             return host_fast_long(s);
         };
@@ -190,7 +191,7 @@ compact_items! {
         if v[0] == b'[' { return parse_ipv6_authority(v); }
         let (hp_orig, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
         let port = match pp { Some(p) => parse_port_opt(p)?, None => None };
-        if hp_orig.is_empty() { return None; }
+        if hp_orig.is_empty() || hp_orig.len() > 255 { return None; }
         let has_trailing_dot = hp_orig.len() > 1 && hp_orig.ends_with(b".");
         let hp = if has_trailing_dot { &hp_orig[..hp_orig.len() - 1] } else { hp_orig };
         let (mut vals, mut n, mut num, mut dec, mut lnum) = ([0u64; 4], 0usize, true, true, false);
@@ -212,13 +213,15 @@ compact_items! {
     #[cold] #[inline(never)] fn host_valid_slow_bool(v: &[u8]) -> bool { host_valid_slow(v).is_some() }
     #[inline(always)] fn split_host_fast(value: &[u8]) -> Result<(&[u8], Option<u16>, bool), bool> {
         let l = value.len();
-        if l == 0 || l > 255 { return Err(false); }
+        if l == 0 || l > 261 { return Err(false); }
         if value[l - 1].is_ascii_digit() {
             if value[0] == b'[' { return Err(true); }
             let Some((h, p)) = split_digit_end_port(value) else { return Err(false) };
+            if h.len() > 255 { return Err(false); }
             let is_v4 = h[h.len() - 1].is_ascii_digit() && fast_canonical_ipv4(h);
             return Ok((h, p, is_v4));
         }
+        if l > 255 && !(l == 256 && value[255] == b':') { return Err(false); }
         Ok((value, None, false))
     }
     #[inline(always)] fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
@@ -282,9 +285,25 @@ compact_items! {
         let (a, b) = (bad_pchar(c16!(buf, off)), bad_pchar(c16!(buf, off + len - 16)));
         (u128::from_ne_bytes(a) | u128::from_ne_bytes(b)) == 0
     }
+    #[inline(always)] fn bad_path_fast_32(c: &[u8; 32]) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        for i in 0..32 {
+            let b = c[i];
+            r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12));
+        }
+        r
+    }
+    #[inline(always)] fn pchar_33_to_64_fast_ok(buf: &[u8], off: usize, len: usize) -> bool {
+        let a = bad_path_fast_32(buf[off..off + 32].try_into().unwrap());
+        let b = bad_path_fast_32(buf[off + len - 32..off + len].try_into().unwrap());
+        let mut or = [0u8; 32];
+        for i in 0..32 { or[i] = a[i] | b[i]; }
+        (u128::from_ne_bytes(or[..16].try_into().unwrap()) | u128::from_ne_bytes(or[16..].try_into().unwrap())) == 0
+    }
     #[inline(always)] fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
         if len == 0 || pchar_fast_no_query(buf, off, len) { return true; }
         if (17..=32).contains(&len) && pchar_17_to_32_ok(buf, off, len) { return true; }
+        if (33..=64).contains(&len) && pchar_33_to_64_fast_ok(buf, off, len) { return true; }
         let pq = &buf[off..off + len];
         if len < 16 { pchar_scalar(pq, br) } else { pchar_long(pq, br) }
     }

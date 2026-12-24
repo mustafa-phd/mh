@@ -1124,3 +1124,37 @@ fn p1_error_latching_premature_eof_and_rfc9112_response_framing() {
     assert_eq!(framing_from_response(raw304_te, &r304_te, M::Other), Err(E::FramingConflict));
     assert_eq!(BodyDecoder::from_response(raw304_te, &r304_te, M::Other, cfg).unwrap_err(), E::FramingConflict);
 }
+
+#[test]
+fn max_trailer_line_boundary_accounting() {
+    for limit in [12usize, 40] {
+        let cfg = BodyConfig::new().with_max_trailer_line(limit);
+        let ns = cfg.with_strict_crlf(false);
+        for len in [limit - 1, limit, limit + 1] {
+            let val = vec![b'v'; len - 5]; // "X-T: " is 5 bytes; total excluding EOL is `len`
+            let trl_crlf = [b"X-T: ".as_slice(), &val, b"\r\n"].concat();
+            let wire_crlf = [b"1\r\na\r\n0\r\n".as_slice(), &trl_crlf, b"\r\n"].concat();
+            let trl_lf = [b"X-T: ".as_slice(), &val, b"\n"].concat();
+            let wire_lf = [b"1\na\n0\n".as_slice(), &trl_lf, b"\n"].concat();
+            if len <= limit {
+                let dec = decode_chunked_with_trailers(&wire_crlf, &cfg, |_| {}).unwrap();
+                let mut seen = Vec::new();
+                assert_eq!(decode_chunked_with_trailer_cb(&wire_crlf, &cfg, |_| {}, |t| seen.push(t)), Ok(wire_crlf.len()));
+                let mut ip = wire_crlf.clone();
+                let ipr = decode_chunked_in_place(&mut ip, &cfg).unwrap();
+                assert_eq!(
+                    (dec.consumed, dec.trailers, seen, ipr.trailers(&ip), drive_ch(&wire_crlf, cfg, 1).unwrap().2, drive_ip(&wire_crlf, cfg, 1).unwrap().2),
+                    (wire_crlf.len(), trl_crlf.as_slice(), vec![Trailer { name: b"X-T", value: &val }], trl_crlf.as_slice(), trl_crlf.clone(), trl_crlf.clone())
+                );
+                assert_eq!(TrailerIter::new(&trl_crlf, cfg).collect::<Result<Vec<_>, _>>(), Ok(vec![Trailer { name: b"X-T", value: &val }]));
+                assert_eq!(drive_ch(&wire_lf, ns, 1).unwrap().2, trl_lf);
+                assert_eq!(TrailerIter::new(&trl_lf, ns).collect::<Result<Vec<_>, _>>(), Ok(vec![Trailer { name: b"X-T", value: &val }]));
+            } else {
+                all_err(&wire_crlf, cfg, E::MalformedTrailer);
+                assert_eq!(TrailerIter::new(&trl_crlf, cfg).next(), Some(Err(E::MalformedTrailer)));
+                all_err(&wire_lf, ns, E::MalformedTrailer);
+                assert_eq!(TrailerIter::new(&trl_lf, ns).next(), Some(Err(E::MalformedTrailer)));
+            }
+        }
+    }
+}

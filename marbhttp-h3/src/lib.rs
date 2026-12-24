@@ -1,6 +1,11 @@
-//! Zero-dependency, `no_std`-capable HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC
-//! packet & encryption-level lifecycle (RFC 9000 / RFC 9001) engine integrated with
-//! `marbhttp-header-secure`.
+//! Zero-dependency, `no_std`-capable HTTP/3 framing (RFC 9114), QPACK (RFC 9204),
+//! and QUIC packet-header / encryption-level state-machine layer (RFC 9000 / RFC 9001)
+//! integrated with `marbhttp-header-secure`.
+//!
+//! This crate provides the protocol framing, header compression, header validation,
+//! and QUIC packet-header/state-machine layer rather than a standalone TLS/AEAD QUIC
+//! transport stack; enable the optional `tokio-quiche` feature for full QUIC transport
+//! integration via `TokioQuicheTransport` and [`H3TransportDriver`].
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
@@ -141,6 +146,7 @@ pub mod error {
         InvalidPseudoHeader => (MessageError, Stream, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, Stream, "invalid HTTP/3 header name");
         InvalidHeaderValue => (MessageError, Stream, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, Stream, "forbidden HTTP/1.1 connection-specific header");
         ContentLengthMismatch => (MessageError, Stream, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, Stream, "HTTP/3 request body exceeds configured maximum size");
+        ControlFrameLimitExceeded => (ExcessiveLoad, Connection, "HTTP/3 control, empty DATA, or informational response flood limit exceeded");
         ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed");
     }
 
@@ -415,7 +421,7 @@ pub mod frame {
     }
 }
 
-/// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit 2-symbol bit-buffer decoder.
+/// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman codec delegating to `marbhttp-header-secure`'s shared encoder and table-driven decoder.
 pub mod huffman {
     use alloc::vec::Vec;
     use marbhttp_header_secure::huffman as shared;
