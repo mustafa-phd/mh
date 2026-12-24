@@ -632,13 +632,154 @@ def_items! {
         assert_eq!(lhdrs.len(), req.count);
         for &kh in &KnownHeader::ALL {
             assert_eq!(lidx2.get(kh, raw, lhdrs), get_header_in(req.headers_slice(), raw, kh.as_bytes()));
-            assert_eq!(lhead.get_indexed(raw, &lidx, kh).map(|s| s.as_slice(raw)), lazy::get_header(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)));
-            let l_all: Vec<_> = lhead.get_all_indexed(raw, &lidx, kh).map(|s| s.as_slice(raw)).collect();
+            assert_eq!(lhead.get_indexed(raw, &lidx2, lhdrs, kh).map(|s| s.as_slice(raw)), lazy::get_header(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)));
+            let l_all: Vec<_> = lhead.get_all_indexed(raw, &lidx2, lhdrs, kh).collect();
             let raw_all: Vec<_> = lazy::get_all(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)).collect();
             assert_eq!(l_all, raw_all);
         }
         // TooManyHeaders when output buffer is too small
         let mut tiny_buf = [SHeader::default(); 2];
         assert_eq!(lhead.index_headers(raw, &mut tiny_buf), Err(SErr::TooManyHeaders));
+    }
+
+    #[test]
+    fn fused_simd_large_head_over_256kib_regression() {
+        let cfg = SecureConfig::new().with_max_head(512 * 1024).with_max_value(512 * 1024).with_max_headers(64);
+        let pad_len = 264_000usize;
+        let mut req_clean = Vec::with_capacity(pad_len + 128);
+        req_clean.extend_from_slice(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ");
+        req_clean.resize(req_clean.len() + pad_len, b'a');
+        req_clean.extend_from_slice(b"\r\nX-Tail: ok\r\n\r\n");
+        assert!(req_clean.len() >= 262_144);
+        let mut head = RequestHead::default();
+        let mut hdrs = [SHeader::default(); 16];
+        let st = span::parse_request_secure_with_headers(&req_clean, &mut head, &mut hdrs, &cfg).unwrap();
+        assert!(matches!(st, SecureStatus::Complete(m) if m.consumed == req_clean.len()));
+        assert_eq!(head.count, 3);
+        assert_eq!(hdrs[2].value.as_slice(&req_clean), b"ok");
+
+        let mut req_us = req_clean[..req_clean.len() - 2].to_vec();
+        req_us.extend_from_slice(b"X_Bad: 1\r\n\r\n");
+        let err = span::parse_request_secure_with_headers(&req_us, &mut head, &mut hdrs, &cfg).unwrap_err();
+        assert_eq!(err, SE::UnderscoreInHeaderName);
+
+        let mut resp_clean = Vec::with_capacity(pad_len + 128);
+        resp_clean.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-Pad: ");
+        resp_clean.resize(resp_clean.len() + pad_len, b'b');
+        resp_clean.extend_from_slice(b"\r\nX-Tail: done\r\n\r\n");
+        assert!(resp_clean.len() >= 262_144);
+        let mut rhead = ResponseHead::default();
+        let rst = span::parse_response_secure_with_headers(&resp_clean, &mut rhead, &mut hdrs, &cfg).unwrap();
+        assert!(matches!(rst, SecureResponseStatus::Complete(m) if m.consumed == resp_clean.len()));
+        assert_eq!(rhead.count, 2);
+        assert_eq!(hdrs[1].value.as_slice(&resp_clean), b"done");
+    }
+
+    #[test]
+    fn fragmented_resume_and_index_headers_validation() {
+        let req = b"POST /items HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\n\r\nhello";
+        let mut head = RequestHead::default();
+        let mut hdrs = [SHeader::default(); 8];
+        let mut st = ParseCursor::default();
+        assert_eq!(span::parse_request_resume_with_headers(&req[..20], &mut head, &mut hdrs, &mut st), Err(SErr::Incomplete));
+        assert_eq!(span::parse_request_resume_with_headers(&req[..45], &mut head, &mut hdrs, &mut st), Err(SErr::Incomplete));
+        let n = span::parse_request_resume_with_headers(req, &mut head, &mut hdrs, &mut st).unwrap();
+        assert_eq!(n, req.len() - 5);
+        assert_eq!(head.count, 2);
+
+        let cfg = SecureConfig::new();
+        let mut sst = ParseCursor::default();
+        assert!(matches!(span::parse_request_secure_resume_with_headers(&req[..18], &mut head, &mut hdrs, &mut sst, &cfg), Ok(SecureStatus::Partial)));
+        let sn = span::parse_request_secure_resume_with_headers(req, &mut head, &mut hdrs, &mut sst, &cfg).unwrap();
+        assert!(matches!(sn, SecureStatus::Complete(m) if m.consumed == req.len() - 5));
+
+        let resp = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nX-Req: 123\r\n\r\n";
+        let mut rhead = ResponseHead::default();
+        let mut rst = ParseCursor::default();
+        assert_eq!(span::parse_response_resume_with_headers(&resp[..24], &mut rhead, &mut hdrs, &mut rst), Err(SErr::Incomplete));
+        assert_eq!(span::parse_response_resume_with_headers(resp, &mut rhead, &mut hdrs, &mut rst).unwrap(), resp.len());
+
+        // index_headers validation on both short (<32B) and SIMD (>=32B) blocks
+        let invalid_cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nBad Name: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\n: empty\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\x07b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\rX-Evil: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nNoColonLine\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: long-example-host.example.com\r\nBad Name: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: long-example-host.example.com\r\nX-A: ok\r\n folded\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: long-example-host.example.com\r\nX-B: a\rX-Smuggle: 1\r\n\r\n",
+        ];
+        let mut out = [SHeader::default(); 8];
+        for &raw in invalid_cases {
+            if let Ok((lh, _)) = lazy::parse_head(raw) {
+                assert_eq!(lh.index_headers(raw, &mut out), Err(SErr::Invalid), "expected Invalid for {:?}", String::from_utf8_lossy(raw));
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_http_and_uri_matrix_and_helpers() {
+        // Bare CR must not split headers in lazy::get_header
+        let bare_cr = b"GET / HTTP/1.1\r\nX-One: a\rHost: evil.com\r\nHost: real.com\r\n\r\n";
+        let (lh, _) = lazy::parse_head(bare_cr).unwrap();
+        assert_eq!(lazy::get_header(bare_cr, &lh, b"host").map(|s| s.as_slice(bare_cr)), Some(&b"real.com"[..]));
+        assert_eq!(lazy::get_header_checked(bare_cr, &lh, b"host"), Err(SErr::Invalid));
+
+        // Folded header detection
+        let folded = b"GET / HTTP/1.1\r\nX-A: 1\r\n cont\r\nHost: ok\r\n\r\n";
+        let (lf, _) = lazy::parse_head(folded).unwrap();
+        assert!(lazy::has_folded_line(folded, &lf));
+        assert_eq!(lazy::get_header_checked(folded, &lf, b"host"), Err(SErr::Invalid));
+
+        // URI target & host matrix
+        let target_cases: &[(&[u8], bool, bool)] = &[
+            (b"GET /a/b/c?k=v HTTP/1.1\r\nHost: sub.example.com:8443\r\n\r\n", false, true),
+            (b"OPTIONS * HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", false, true),
+            (b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", false, true),
+            (b"GET http://example.com/path?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n", false, true),
+            (b"GET /a|b HTTP/1.1\r\nHost: example.com\r\n\r\n", false, false),
+            (b"GET /a|b HTTP/1.1\r\nHost: example.com\r\n\r\n", true, true),
+        ];
+        for &(raw, browser, ok) in target_cases {
+            let (h, _) = lazy::parse_head(raw).unwrap();
+            assert_eq!(h.parse_target_with_browser(raw, browser).is_ok(), ok);
+            let mut req = RequestN::<8>::default();
+            let _ = span::parse_request(raw, &mut req).unwrap();
+            assert!(req.parse_host(raw).unwrap().is_ok());
+        }
+
+        // Method, StatusCode, and hop-by-hop helpers
+        assert_eq!(lh.method_enum(bare_cr), Some(marbhttp_header::Method::Get));
+        assert_eq!(marbhttp_header::Method::from_bytes(b"DELETE"), Some(marbhttp_header::Method::Delete));
+        assert_eq!(marbhttp_header::Method::from_bytes(b"CUSTOM"), None);
+        assert_eq!(marbhttp_header::Method::Post.as_str(), "POST");
+
+        let mut resp = ResponseN::<8>::default();
+        span::parse_response(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive, x-custom-hop\r\n\r\n", &mut resp).unwrap();
+        let sc = resp.status_code().unwrap();
+        assert_eq!(sc, marbhttp_header::StatusCode::NO_CONTENT);
+        assert!(sc.is_success());
+        assert!(!sc.is_client_error());
+        assert!(marbhttp_header::is_hop_by_hop_header(b"Connection"));
+        assert!(marbhttp_header::is_hop_by_hop_header(b"Proxy-Authenticate"));
+        assert!(!marbhttp_header::is_hop_by_hop_header(b"Content-Type"));
+        assert!(marbhttp_header::is_connection_option(b"keep-alive, x-custom-hop", b"X-Custom-Hop"));
+        assert!(!marbhttp_header::is_connection_option(b"keep-alive, te", b"host"));
+
+        // Range 5..=8 digit offsets and Cache-Control
+        let mut ranges = [ByteRangeSpec::From(0); 4];
+        let rn = parse_byte_ranges_into(b"bytes=123456-78901234, 10000000-20000000, -50000000", &mut ranges).unwrap();
+        assert_eq!(rn, 3);
+        assert_eq!(ranges[0], ByteRangeSpec::FromTo(123_456, 78_901_234));
+        assert_eq!(ranges[1], ByteRangeSpec::FromTo(10_000_000, 20_000_000));
+        assert_eq!(ranges[2], ByteRangeSpec::Suffix(50_000_000));
+
+        let cc = marbhttp_header::cond::parse_cache_control(b"public, max-age=86400, s-maxage=12345678901, no-cache=\"Set-Cookie, X-Foo\", stale-while-revalidate=60").unwrap();
+        assert!(cc.public() && cc.no_cache());
+        assert_eq!(cc.max_age, Some(86_400));
+        assert_eq!(cc.s_maxage, Some(u32::MAX));
+        assert_eq!(cc.stale_while_revalidate, Some(60));
     }
 }
