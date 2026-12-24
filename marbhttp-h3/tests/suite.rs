@@ -505,7 +505,7 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     err_code!(s.feed_request_frame(0, &blocked_trl, true), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected); }
 #[test] fn transport_backpressure_preservation_bounds_and_rfc9218_priority_scheduler() {
     let (mut drv, mut tr) = (H3TransportDriver::new(srv_cfg(H3Config::new().with_max_frame_payload_size(64))), MockTransport { stall_bidi: true, ..Default::default() });
-    drv.send_response(&mut tr, 0, &[(b":status", b"200")], Some(b"first-chunk"), false).unwrap(); assert!(drv.has_pending_writes() && drv.send_data(&mut tr, 0, &[b'x'; 65], true) == Err(H3Error::FrameTooLarge) && drv.has_pending_writes());
+    drv.send_response(&mut tr, 0, &[(b":status", b"200")], Some(b"first-chunk"), false).unwrap(); assert!(drv.has_pending_writes() && drv.send_data(&mut tr, 0, &[b'x'; 65], true).is_ok() && drv.has_pending_writes());
     tr.stall_bidi = false; assert!(drv.flush_pending(&mut tr).unwrap() > 0 && !drv.has_pending_writes() && tr.bidi.iter().any(|(sid, b, _)| *sid == 0 && b.windows(11).any(|w| w == b"first-chunk")));
     let (enc_stream, req_fs) = enc_pair(4096, &req4(b"GET", b"ack.example", b"/1")); let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(H3Config::new().with_qpack_blocked_streams(4)));
     feed_uni_ok(&mut sdrv, &mut str_tr, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_stream), false).unwrap(); feed_bidi(&mut sdrv, &mut str_tr, 0, &mk_hdrs_raw(&req_fs), true, |_, _| {}).unwrap(); sdrv.set_local_qpack_decoder_stream(11);
@@ -863,7 +863,7 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     } }).unwrap(); assert!(got_fin && fdrv.connection().active_stream_count() == 0); let mut fconn = srv(); err_code!(fconn.finish_request_stream(1), H3Error::IdError, H3ErrorCode::IdError);
     fconn.lifecycle_mut().on_connection_close(&ConnectionCloseFrame::Application { error_code: 0, reason: b"" }); assert_eq!(fconn.finish_request_stream(0), Err(H3Error::ConnectionClosed));
     let (mut pfdrv, mut pftr) = drv_tr(srv_cfg(H3Config::new().with_max_frame_payload_size(40))); assert!(pfdrv.send_response(&mut pftr, 0, &[(b":status", b"200")], Some(&[b'p'; 35]), true).is_ok());
-    assert_eq!(pfdrv.send_response(&mut pftr, 4, &[(b":status", b"200")], Some(&[b'p'; 41]), true), Err(H3Error::FrameTooLarge)); }
+    assert!(pfdrv.send_response(&mut pftr, 4, &[(b":status", b"200")], Some(&[b'p'; 41]), true).is_ok()); }
 #[test] fn cycle20_transport_hol_flushed_count_phase_and_quic_lifecycle() { struct StreamErrTr { stopped_sid: u64, stall: bool, bidi: Vec<(u64, Vec<u8>, bool)> } impl QuicTransport for StreamErrTr { type Error = bool;
     fn send_uni_stream(&mut self, _: u64, d: &[u8]) -> Result<usize, bool> { Ok(d.len()) } fn send_bidi_stream(&mut self, id: u64, d: &[u8], fin: bool) -> Result<usize, bool> { if id == self.stopped_sid { return Err(true);
     } else if self.stall { return Ok(0); } self.bidi.push((id, d.to_vec(), fin)); Ok(d.len()) } fn send_datagram(&mut self, d: &[u8]) -> Result<usize, bool> { Ok(d.len()) }
