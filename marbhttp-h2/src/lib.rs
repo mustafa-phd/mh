@@ -165,16 +165,19 @@ pub mod hpack;
 
 pub use conn::h2c;
 
-/// RFC 7541 Appendix B static Huffman encoder and 13-bit 2-symbol bit-buffer decoder.
+/// RFC 7541 Appendix B static Huffman encoder and 13-bit 2-symbol bit-buffer decoder backed by [`marbhttp_header_secure::huffman`].
 pub mod huffman {
     use crate::error::H2Error;
     use alloc::vec::Vec;
     use marbhttp_header_secure::huffman as shared;
     pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
     compact_items! {
+        #[inline(always)] pub(crate) const fn map_huff_err(e: shared::HuffmanError) -> H2Error {
+            match e { shared::HuffmanError::InvalidCode => H2Error::InvalidHuffman, shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge }
+        }
         /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
         #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> {
-            shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::InvalidCode => H2Error::InvalidHuffman, shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge })
+            shared::huffman_decode(input, out, max_out_len).map_err(map_huff_err)
         }
     }
 }
@@ -198,15 +201,7 @@ pub mod validate {
         );
     }
     pub(crate) use inner::map_err;
-    pub use inner::{validate_h2_request, validate_h2_trailers, H2RequestHead, H2ResponseHead};
-    compact_items! {
-        /// Validates a decoded HTTP/2 response header block against RFC 9113 §8.3.2 (rejecting forbidden `:status: 101`).
-        #[inline] pub fn validate_h2_response(scratch: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2ResponseHead, crate::error::H2Error> {
-            let head = inner::validate_h2_response(scratch, cfg)?;
-            ensure!(head.status != 101, crate::error::H2Error::InvalidPseudoHeader);
-            Ok(head)
-        }
-    }
+    pub use inner::{validate_h2_request, validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead};
 }
 
 pub use conn::{H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
