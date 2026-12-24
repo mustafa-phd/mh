@@ -2412,6 +2412,255 @@ fn cycle19_h3_rfc_validation_priority_push_blocked_fin_dgram_and_frame_len() {
     assert_eq!(parse_h3_frame(&big_frame, 65_536), Err(H3Error::FrameTooLarge));
 }
 
+#[test]
+fn unbounded_established_connect_tunnels_exceeding_max_body() {
+    let mut enc = QpackEncoder::new(0, true);
+    let chunk = vec![0xABu8; 1024 * 1024]; // 1 MiB chunk
+    let data_1mib = mk_data(&chunk);
+
+    // 1) Server-side plain CONNECT exceeds default 16 MiB max_body (17 MiB total) without BodyTooLarge.
+    let mut s = srv();
+    s.feed_control_frame(&mk_settings(&[])).unwrap();
+    let connect_req = mk_hdr_frame(&mut enc, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443")]);
+    assert!(matches!(s.feed_request_frame(0, &connect_req, false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, fin: false, .. }));
+    let mut total_rx = 0usize;
+    for i in 0..17 {
+        let fin = i == 16;
+        let (ev, n) = s.feed_request_frame(0, &data_1mib, fin).unwrap();
+        assert_eq!(n, data_1mib.len());
+        match ev {
+            H3Event::Data { stream_id: 0, data, fin: ev_fin } => {
+                total_rx += data.len();
+                assert_eq!(ev_fin, fin);
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+    }
+    assert_eq!(total_rx, 17 * 1024 * 1024);
+
+    // 2) Server-side RFC 9220 Extended CONNECT (connect-udp / websocket / webtransport) exceeds custom small max_body.
+    let small_cfg = H3Config::new().with_enable_connect_protocol(true).with_max_body(1024);
+    let mut s_ext = srv_cfg(small_cfg);
+    s_ext.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1)])).unwrap();
+    for (idx, proto) in [b"connect-udp".as_slice(), b"websocket", b"webtransport"].into_iter().enumerate() {
+        let sid = (idx as u64) * 4;
+        let ext_req = mk_hdr_frame(&mut enc, &[(b":method", b"CONNECT"), (b":protocol", proto), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", b"/.well-known/masque/udp/192.0.2.1/443/")]);
+        assert!(matches!(s_ext.feed_request_frame(sid, &ext_req, false).unwrap().0, H3Event::RequestHeaders { .. }));
+        let d_2k = mk_data(&[0x5Au8; 2048]);
+        for j in 0..10 {
+            let (ev, _) = s_ext.feed_request_frame(sid, &d_2k, j == 9).unwrap();
+            assert!(matches!(ev, H3Event::Data { data, .. } if data.len() == 2048));
+        }
+    }
+    // Non-CONNECT POST on the same server config MUST still enforce max_body (1024 bytes).
+    let post_req = mk_hdr_frame(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"proxy.example"), (b":path", b"/upload")]);
+    assert!(matches!(s_ext.feed_request_frame(12, &post_req, false).unwrap().0, H3Event::RequestHeaders { stream_id: 12, .. }));
+    assert_eq!(s_ext.feed_request_frame(12, &mk_data(&[0x11u8; 1025]), false), Err(H3Error::BodyTooLarge));
+
+    // 3) Client-side 2xx CONNECT & Extended CONNECT responses (including after 100 Continue) exceed 16 MiB.
+    let mut c = cli_cfg(H3Config::new().with_enable_connect_protocol(true));
+    c.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1)])).unwrap();
+    let mut wire = Vec::new();
+    c.encode_headers(0, &[(b":method", b"CONNECT"), (b":authority", b"tunnel.example:443")], &mut wire, None).unwrap();
+    let resp_100 = mk_hdr_frame(&mut enc, &[(b":status", b"100")]);
+    let resp_200 = mk_hdr_frame(&mut enc, &[(b":status", b"200")]);
+    assert!(matches!(c.feed_response_frame(0, &resp_100, false).unwrap().0, H3Event::InformationalResponse { stream_id: 0, head } if head.status == 100));
+    assert!(matches!(c.feed_response_frame(0, &resp_200, false).unwrap().0, H3Event::Response { stream_id: 0, .. }));
+    let mut cli_rx = 0usize;
+    for i in 0..17 {
+        let (ev, _) = c.feed_response_frame(0, &data_1mib, i == 16).unwrap();
+        assert!(matches!(ev, H3Event::Data { stream_id: 0, data, .. } if { cli_rx += data.len(); data.len() == 1024 * 1024 }));
+    }
+    assert_eq!(cli_rx, 17 * 1024 * 1024);
+
+    // 4) Client-side non-2xx CONNECT response (403) and regular GET 200 response STILL enforce max_body.
+    let mut c_small = cli_cfg(small_cfg);
+    c_small.feed_control_frame(&mk_settings(&[setting(H3SettingId::EnableConnectProtocol, 1)])).unwrap();
+    wire.clear();
+    c_small.encode_headers(0, &[(b":method", b"CONNECT"), (b":authority", b"denied.example:443")], &mut wire, None).unwrap();
+    let resp_403 = mk_hdr_frame(&mut enc, &[(b":status", b"403")]);
+    assert!(matches!(c_small.feed_response_frame(0, &resp_403, false).unwrap().0, H3Event::Response { stream_id: 0, .. }));
+    assert_eq!(c_small.feed_response_frame(0, &mk_data(&[0x22u8; 1025]), false), Err(H3Error::BodyTooLarge));
+    wire.clear();
+    c_small.encode_headers(4, &req4(b"GET", b"denied.example", b"/"), &mut wire, None).unwrap();
+    assert!(matches!(c_small.feed_response_frame(4, &resp_200, false).unwrap().0, H3Event::Response { stream_id: 4, .. }));
+    assert_eq!(c_small.feed_response_frame(4, &mk_data(&[0x33u8; 1025]), false), Err(H3Error::BodyTooLarge));
+
+    // 5) H3TransportDriver end-to-end >16 MiB CONNECT tunnel.
+    let (mut drv, mut tr) = drv_tr(srv());
+    feed_uni_ok(&mut drv, &mut tr, 2, &mk_uni(UniStreamType::Control, &mk_settings(&[])), false).unwrap();
+    feed_bidi_ok(&mut drv, &mut tr, 0, &connect_req, false).unwrap();
+    let mut drv_rx = 0usize;
+    for i in 0..17 {
+        feed_bidi(&mut drv, &mut tr, 0, &data_1mib, i == 16, |ev, _| {
+            if let H3Event::Data { data, .. } = ev {
+                drv_rx += data.len();
+            }
+        })
+        .unwrap();
+    }
+    assert_eq!(drv_rx, 17 * 1024 * 1024);
+}
+
+#[test]
+fn rfc9297_http_capsule_codec_roundtrip_unknown_and_dos_bounds() {
+    // 1) DATAGRAM capsule (type 0x00): empty and non-empty roundtrip.
+    assert_eq!(CAPSULE_TYPE_DATAGRAM, 0x00);
+    for payload in [b"".as_slice(), b"hello-rfc9297-datagram", &[0xEEu8; 300]] {
+        let cap = Capsule::Datagram { payload };
+        assert_eq!((cap.capsule_type(), cap.payload(), cap.is_unknown()), (0x00, payload, false));
+        let mut wire = Vec::new();
+        let written = encode_capsule(&cap, &mut wire).unwrap();
+        assert_eq!(written, wire.len());
+        let (decoded, consumed) = decode_capsule(&wire, 1024).unwrap();
+        assert_eq!((decoded, consumed), (cap, wire.len()));
+    }
+
+    // 2) Unknown capsule types (RFC 9297 §3.2): skip or forward cleanly alongside DATAGRAM in a single DATA stream.
+    let mut stream = Vec::new();
+    let c1 = Capsule::Unknown { capsule_type: 0x21, value: b"ext-meta" };
+    let c2 = Capsule::Datagram { payload: b"\x00udp-payload" };
+    let c3 = Capsule::Unknown { capsule_type: 0x3fff_0001, value: b"" };
+    assert_eq!((c1.capsule_type(), c1.payload(), c1.is_unknown()), (0x21, b"ext-meta".as_slice(), true));
+    encode_capsule(&c1, &mut stream).unwrap();
+    encode_capsule(&c2, &mut stream).unwrap();
+    encode_capsule(&c3, &mut stream).unwrap();
+
+    // Wrap the concatenated capsules inside an HTTP/3 DATA frame on a CONNECT stream and demux them.
+    let mut s = srv();
+    s.feed_control_frame(&mk_settings(&[])).unwrap();
+    let mut enc = QpackEncoder::new(0, true);
+    let creq = mk_hdr_frame(&mut enc, &[(b":method", b"CONNECT"), (b":authority", b"cap.example:443")]);
+    s.feed_request_frame(0, &creq, false).unwrap();
+    let cap_data_frame = mk_data(&stream);
+    let (ev, _) = s.feed_request_frame(0, &cap_data_frame, true).unwrap();
+    let data = match ev {
+        H3Event::Data { data, .. } => data,
+        other => panic!("expected Data, got {other:?}"),
+    };
+    let (mut pos, mut parsed) = (0usize, Vec::new());
+    while pos < data.len() {
+        let (cap, n) = decode_capsule(&data[pos..], 1024).unwrap();
+        parsed.push(cap);
+        pos += n;
+    }
+    assert_eq!((pos, parsed), (data.len(), vec![c1, c2, c3]));
+
+    // 3) max_capsule_len DoS protection (including 64-bit length overflow).
+    let mut big_cap = Vec::new();
+    encode_capsule(&Capsule::Datagram { payload: &[0x42u8; 65] }, &mut big_cap).unwrap();
+    assert_eq!(decode_capsule(&big_cap, 64), Err(H3Error::FrameTooLarge));
+    assert!(decode_capsule(&big_cap, 65).is_ok());
+    let mut huge_hdr = Vec::new();
+    encode_varint_vec(CAPSULE_TYPE_DATAGRAM, &mut huge_hdr).unwrap();
+    encode_varint_vec(1u64 << 33, &mut huge_hdr).unwrap();
+    assert_eq!(decode_capsule(&huge_hdr, 65_536), Err(H3Error::FrameTooLarge));
+
+    // 4) Truncated capsule header or payload -> Incomplete.
+    assert_eq!(decode_capsule(&[], 1024), Err(H3Error::Incomplete));
+    assert_eq!(decode_capsule(&[0x00], 1024), Err(H3Error::Incomplete));
+    assert_eq!(decode_capsule(&[0x00, 0x05, b'a', b'b'], 1024), Err(H3Error::Incomplete));
+
+    // 5) Encode VarIntOverflow and SliceSink atomic rollback on BufferTooSmall.
+    assert_eq!(encode_capsule(&Capsule::Unknown { capsule_type: MAX_VARINT + 1, value: b"" }, &mut Vec::new()), Err(H3Error::VarIntOverflow));
+    let mut tiny = [0u8; 5];
+    let mut sink = SliceSink::new(&mut tiny);
+    sink.push_slice(b"ab").unwrap();
+    assert_eq!(encode_capsule(&Capsule::Datagram { payload: b"1234" }, &mut sink), Err(H3Error::BufferTooSmall));
+    assert_eq!(sink.as_slice(), b"ab");
+}
+
+#[test]
+fn zero_copy_payload_streaming_send_data_and_headers_backpressure() {
+    let payload_small = [0x11u8; 128];
+    let payload_large: Vec<u8> = (0..4096usize).map(|i| (i & 0xff) as u8).collect();
+
+    // 1) Small payload (<= 256B) coalesces header+payload into 1 send_bidi_stream call; large (> 256B) streams zero-copy in 2 slices without copying into tx_wire_buf.
+    let (mut drv, mut tr) = drv_tr(srv());
+    drv.send_data(&mut tr, 0, &payload_small, true).unwrap();
+    assert_eq!(tr.bidi.len(), 1);
+    let expected_small = mk_data(&payload_small);
+    assert_eq!((tr.bidi[0].1.as_slice(), tr.bidi[0].2), (expected_small.as_slice(), true));
+
+    tr.bidi.clear();
+    drv.send_data(&mut tr, 4, &payload_large, true).unwrap();
+    assert_eq!(tr.bidi.len(), 2);
+    assert!(!tr.bidi[0].2 && tr.bidi[1].2);
+    let mut wire_large = Vec::new();
+    wire_large.extend_from_slice(&tr.bidi[0].1);
+    wire_large.extend_from_slice(&tr.bidi[1].1);
+    assert_eq!(wire_large, mk_data(&payload_large));
+
+    // 2) send_request & send_response with large (> 256B) body stream headers+DATA header then zero-copy body, round-tripping through H3Connection.
+    let (mut cdrv, mut ctr) = drv_tr(cli_cfg(H3Config::new()));
+    cdrv.send_request(&mut ctr, 0, &req4(b"POST", b"zc.example", b"/upload"), Some(&payload_large), true).unwrap();
+    assert_eq!(ctr.bidi.len(), 2);
+    assert!(!ctr.bidi[0].2 && ctr.bidi[1].2);
+    let mut req_wire = Vec::new();
+    for (_, chunk, _) in &ctr.bidi {
+        req_wire.extend_from_slice(chunk);
+    }
+    let mut peer_srv = srv();
+    let (ev_h, n_h) = peer_srv.feed_request_frame(0, &req_wire, false).unwrap();
+    let (ev_d, n_d) = peer_srv.feed_request_frame(0, &req_wire[n_h..], true).unwrap();
+    assert!(matches!(ev_h, H3Event::RequestHeaders { stream_id: 0, .. }));
+    assert!(matches!(ev_d, H3Event::Data { stream_id: 0, data, fin: true } if data == payload_large.as_slice()));
+    assert_eq!(n_h + n_d, req_wire.len());
+
+    // 3) Partial-write backpressure on large zero-copy send_data & send_response:
+    //    (a) send_data with complete stall (0 bytes written on fresh stream) returns BufferTooSmall without queuing.
+    let (mut stall_drv, mut stall_tr) = drv_tr(srv());
+    stall_tr.stall_bidi = true;
+    assert_eq!(stall_drv.send_data(&mut stall_tr, 8, &payload_large, true), Err(H3Error::BufferTooSmall));
+    assert!(!stall_drv.has_pending_writes());
+
+    //    (b) send_data with partial header write (2B) or full header + partial payload write (64B) queues remaining bytes & flushes intact.
+    for budget in [Some(2), Some(64)] {
+        let (mut pdrv, mut ptr) = drv_tr(srv());
+        ptr.budget = budget;
+        pdrv.send_data(&mut ptr, 8, &payload_large, true).unwrap();
+        assert!(pdrv.has_pending_writes());
+        ptr.budget = None;
+        pdrv.flush_pending(&mut ptr).unwrap();
+        assert!(!pdrv.has_pending_writes());
+        let mut got = Vec::new();
+        let mut saw_fin = false;
+        for (sid, chunk, fin) in &ptr.bidi {
+            assert_eq!(*sid, 8);
+            got.extend_from_slice(chunk);
+            saw_fin |= *fin;
+        }
+        assert!(saw_fin);
+        assert_eq!(got, mk_data(&payload_large));
+    }
+
+    //    (c) send_response with complete stall queues headers + DATA header + zero-copy body & flushes intact.
+    let (mut rdrv, mut rtr) = drv_tr(srv());
+    rtr.stall_bidi = true;
+    rdrv.send_response(&mut rtr, 0, &[(b":status", b"200")], Some(&payload_large), true).unwrap();
+    assert!(rdrv.has_pending_writes());
+    rtr.stall_bidi = false;
+    rdrv.flush_pending(&mut rtr).unwrap();
+    assert!(!rdrv.has_pending_writes());
+    let mut resp_wire = Vec::new();
+    for (_, chunk, _) in &rtr.bidi {
+        resp_wire.extend_from_slice(chunk);
+    }
+    let mut peer_cli = cli_cfg(H3Config::new());
+    peer_cli.encode_headers(0, &req4(b"GET", b"zc.example", b"/"), &mut Vec::new(), None).unwrap();
+    let (ev_rh, n_rh) = peer_cli.feed_response_frame(0, &resp_wire, false).unwrap();
+    let (ev_rd, n_rd) = peer_cli.feed_response_frame(0, &resp_wire[n_rh..], true).unwrap();
+    assert!(matches!(ev_rh, H3Event::Response { stream_id: 0, head, .. } if head.status == 200));
+    assert!(matches!(ev_rd, H3Event::Data { stream_id: 0, data, fin: true } if data == payload_large.as_slice()));
+    assert_eq!(n_rh + n_rd, resp_wire.len());
+
+    // 4) Aggregate stream buffer cap enforced when zero-copy payload tail cannot be written immediately.
+    let (mut cap_drv, mut cap_tr) = drv_tr(srv_cfg(H3Config::new().with_max_total_buffered_bytes(512)));
+    cap_tr.stall_bidi = true;
+    assert_eq!(cap_drv.send_response(&mut cap_tr, 0, &[(b":status", b"200")], Some(&payload_large), true), Err(H3Error::FrameTooLarge));
+    assert!(!cap_drv.has_pending_writes());
+}
+
 #[cfg(feature = "tokio-quiche")]
 #[test]
 fn cycle16_tokio_quiche_transport_api_surface() {

@@ -453,7 +453,9 @@ impl H3Connection {
             return Ok(H3Event::InformationalResponse { stream_id, head });
         }
         self.control_frame_streak = 0;
-        let body = BodyTracker::new(expected_response_body_len(head.status, head.content_length, self.streams.request_method(stream_id)), self.config.max_body).map_err(H3Error::from).inspect_err(|_| { self.remove_stream(stream_id); })?;
+        let req_method = self.streams.request_method(stream_id);
+        let body_limit = if req_method == RequestMethod::Connect && (200..300).contains(&head.status) { u64::MAX } else { self.config.max_body };
+        let body = BodyTracker::new(expected_response_body_len(head.status, head.content_length, req_method), body_limit).map_err(H3Error::from).inspect_err(|_| { self.remove_stream(stream_id); })?;
         if fin { self.remove_stream(stream_id); body.finish()?; } else if let Some(e) = self.streams.get_mut(stream_id) { (e.body, e.trailers_received, e.trailers_pending, e.awaiting_final_response) = (body, false, false, false); } else { self.streams.insert(stream_id, RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false, informational_count: 0 }); }
         Ok(H3Event::Response { stream_id, head, fin })
     }
@@ -478,9 +480,11 @@ impl H3Connection {
         if !is_new { bail_if!(self.streams.has_active(stream_id), H3Error::FrameUnexpected); }
         let scratch = self.header_scratch();
         let (head, priority) = validate_h3_request_with_priority(scratch, &self.effective_header_sec)?;
-        self.lifecycle.check_method_allowed_at_level(level, head.method(scratch))?;
+        let method = head.method(scratch);
+        self.lifecycle.check_method_allowed_at_level(level, method)?;
+        let body_limit = if head.content_length.is_none() && RequestMethod::from_bytes(method) == RequestMethod::Connect { u64::MAX } else { self.config.max_body };
         self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id)));
-        let body = BodyTracker::new(head.content_length, self.config.max_body)?;
+        let body = BodyTracker::new(head.content_length, body_limit)?;
         if fin { body.finish()?; }
         if let Some(prio_span) = priority { self.record_header_priority_cold(stream_id, prio_span); }
         self.control_frame_streak = 0;
