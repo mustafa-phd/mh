@@ -243,27 +243,43 @@ const FORBIDDEN_TRAILERS: &[&[u8]] = bytes_list! {
     b"proxy-authentication-info"
 };
 
-const FORBIDDEN_FIRST_LEN_MASK: [u32; 32] = {
-    let (mut t, mut i) = ([0u32; 32], 0usize);
+const FORBIDDEN_LEN_MASKS: ([u32; 32], [u32; 32]) = {
+    let (mut f, mut l, mut i) = ([0u32; 32], [0u32; 32], 0usize);
     while i < FORBIDDEN_TRAILERS.len() {
         let s = FORBIDDEN_TRAILERS[i];
-        t[(s[0] & 0x1F) as usize] |= 1u32 << s.len();
+        let bit = 1u32 << s.len();
+        f[(s[0] & 0x1F) as usize] |= bit;
+        l[(s[s.len() - 1] & 0x1F) as usize] |= bit;
         i += 1;
     }
-    t
+    (f, l)
 };
 
+/// O(1) exact RFC 9110 §6.5.1 forbidden trailer matcher (at most 2 comparisons per `(len, first_byte)` bucket).
 #[cold]
 #[inline(never)]
 fn is_forbidden_trailer_match(name: &[u8]) -> bool {
-    FORBIDDEN_TRAILERS.iter().any(|&lit| name.eq_ignore_ascii_case(lit))
+    macro_rules! fb {
+        ($(($l:literal, $c:literal => $($lit:literal)|+),)*) => {
+            match (name.len(), name[0] | 0x20) { $(($l, $c) => $(name.eq_ignore_ascii_case($lit))||+,)* _ => false }
+        };
+    }
+    fb!(
+        (2, b't' => b"te"), (3, b'a' => b"age"), (3, b'v' => b"via"), (4, b'd' => b"date"), (4, b'h' => b"host"), (4, b'v' => b"vary"), (5, b'r' => b"range"),
+        (6, b'c' => b"cookie"), (6, b'e' => b"expect"), (6, b'p' => b"pragma"), (7, b'e' => b"expires"), (7, b't' => b"trailer"), (7, b'u' => b"upgrade"), (7, b'w' => b"warning"),
+        (8, b'i' => b"if-match" | b"if-range"), (8, b'l' => b"location"), (9, b'f' => b"forwarded"), (10, b'c' => b"connection"), (10, b'k' => b"keep-alive"), (10, b's' => b"set-cookie"),
+        (11, b'r' => b"retry-after"), (12, b'c' => b"content-type"), (12, b'm' => b"max-forwards"), (13, b'a' => b"authorization"), (13, b'c' => b"cache-control" | b"content-range"),
+        (13, b'i' => b"if-none-match"), (14, b'c' => b"content-length"), (14, b'h' => b"http2-settings"), (16, b'c' => b"content-encoding" | b"content-location"),
+        (16, b'p' => b"proxy-connection"), (16, b'w' => b"www-authenticate"), (17, b'i' => b"if-modified-since"), (17, b't' => b"transfer-encoding"), (18, b'p' => b"proxy-authenticate"),
+        (19, b'a' => b"authentication-info"), (19, b'i' => b"if-unmodified-since"), (19, b'p' => b"proxy-authorization"), (25, b'p' => b"proxy-authentication-info"),
+    )
 }
 
-/// O(1) first-byte + length bitmask prefilter for RFC 9110 §6.5.1 forbidden trailer names.
+/// O(1) first-byte + last-byte + length bitmask prefilter for RFC 9110 §6.5.1 forbidden trailer names.
 #[inline(always)]
 fn is_forbidden_trailer_fast(name: &[u8]) -> bool {
     let len = name.len();
-    len != 0 && len < 32 && ((FORBIDDEN_FIRST_LEN_MASK[(name[0] & 0x1F) as usize] >> len) & 1) != 0 && is_forbidden_trailer_match(name)
+    len != 0 && len < 32 && (((FORBIDDEN_LEN_MASKS.0[(name[0] & 0x1F) as usize] & FORBIDDEN_LEN_MASKS.1[(name[len - 1] & 0x1F) as usize]) >> len) & 1) != 0 && is_forbidden_trailer_match(name)
 }
 
 /// Checks if an underscore-containing `name` matches any target in `list` after stripping `_` and `-` (any input length).

@@ -13,7 +13,8 @@ rust-version = "1.89"
 
 [features]
 default = ["std"]
-std = ["marbhttp-header/std", "marbhttp-header-secure/std"]
+alloc = ["marbhttp-header-secure/alloc"]
+std = ["alloc", "marbhttp-header/std", "marbhttp-header-secure/std"]
 
 [dependencies]
 marbhttp-header = { version = "0.1", path = "../marbhttp-header", default-features = false }
