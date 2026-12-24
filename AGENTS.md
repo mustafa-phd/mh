@@ -31,8 +31,13 @@ cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n bench/competitors_ext/*.sh
+bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash bench/competitors_ext/test_llhttp_sha256.sh
+bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
+bash bench/competitors_ext/test_h2_h3_competitors.sh
+python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
+cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 

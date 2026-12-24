@@ -49,12 +49,10 @@ library crates (`marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure
 full suites under Miri:
 
 - `cargo miri test -p marbhttp-header-secure`
-- `cargo miri test -p marbhttp-header --lib span::tests::resume_cursor_internals_and_forged_cursors`
-  (resumable cursor internals and forged cursor bounds)
 - `cargo miri test -p marbhttp-header --test suite span_syntax_methods_and_stale_reset`
   (generic caps, stale reset, syntax methods, and tchar checks)
 - `cargo miri test -p marbhttp-header --test suite span_resume_request_response_and_headers`
-  (resumable request/response parsing and headers, scalar path)
+  (resumable request/response parsing, cursor bounds, and headers, scalar path)
 - `cargo miri test -p marbhttp-header --test suite request_response_and_config_matrix`
   (strict request + response whitespace and config tests, scalar path)
 - `cargo miri test -p marbhttp-body`
@@ -84,11 +82,30 @@ errors. A Garden run remains open work for a machine with Docker.
 
 ## Reproduce
 
-- Normal: `RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3`
-- `no_std` (split so H2/H3 `alloc` does not unify onto HTTP/1.x): `cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`, `cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3`, `cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure`, and `cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3`
-- Clippy: `cargo clippy --no-deps --workspace --all-targets -- -D warnings`
-- Rustdoc: `cargo test --workspace --doc` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+Matches `.githooks/pre-commit` and `.githooks/pre-push`:
+
+```bash
+cargo fmt --all -- --check
+rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+cargo test --release --workspace
+cargo test --workspace --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
+cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
+sh -n .githooks/pre-commit .githooks/pre-push
+bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash bench/competitors_ext/test_llhttp_sha256.sh
+bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
+bash bench/competitors_ext/test_h2_h3_competitors.sh
+python3 -B -m unittest bench/competitors_ext/test_merge_report.py
+cargo clippy --no-deps --workspace --all-targets -- -D warnings
+cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets
+cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
+```
+
 - Differential & security parity: `cargo run --release --bin difffuzz -p bench` and `cargo run --release --bin sec_diff -p bench`
 - HTTP/2 & HTTP/3 benchmarks: `cargo run --release --bin h2bench -p bench` and `cargo run --release --bin h3bench -p bench`
 - ASan (nightly): `RUSTFLAGS="-Zsanitizer=address -C target-cpu=native" cargo test -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 -p marbhttp-h3` with `ASAN_OPTIONS=detect_leaks=0`
-- Miri (nightly, needs the `rust-src` component): `cargo miri test -p marbhttp-header-secure`, `cargo miri test -p marbhttp-body`, `cargo miri test -p marbhttp-body-secure`, `cargo miri test -p marbhttp-h2`, `cargo miri test -p marbhttp-h3`, and the `marbhttp-header` `--lib` / `--test suite` filters above.
+- Miri (nightly, needs the `rust-src` component): `cargo miri test -p marbhttp-header-secure`, `cargo miri test -p marbhttp-body`, `cargo miri test -p marbhttp-body-secure`, `cargo miri test -p marbhttp-h2`, `cargo miri test -p marbhttp-h3`, and the `marbhttp-header --test suite` filters above.
