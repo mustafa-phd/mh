@@ -399,6 +399,39 @@ class MergeReportBaselineTests(unittest.TestCase):
             self.assertLess(quic_sec.index("| lsquic"), quic_sec.index("| quinn"))
             self.assertLess(quic_sec.index("| quinn"), quic_sec.index("| s2n-quic"))
 
+    def test_duplicate_ok_rows_take_minimum_ns_and_reject_wire_bytes_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            base_tsv = self._write(td, "base.tsv", SAMPLE_TSV)
+            baseline_json = os.path.join(td, "base.json")
+            self.assertEqual(self._run_merge("--save-baseline", baseline_json, base_tsv).returncode, 0)
+
+            spiked_tsv = self._write(
+                td,
+                "spiked.tsv",
+                SAMPLE_TSV.replace(
+                    "head\ttiny\tmarb-normal\t41\t10.000",
+                    "head\ttiny\tmarb-normal\t41\t18.000",
+                ),
+            )
+            confirm_tsv = self._write(
+                td,
+                "confirm.tsv",
+                "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus\n"
+                "head\ttiny\tmarb-normal\t41\t10.200\t98.0392\t3.7435\tok\n",
+            )
+            res = self._run_merge("--compare-baseline", baseline_json, spiked_tsv, confirm_tsv)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Baseline check PASSED", res.stdout)
+
+            bad_wb_tsv = self._write(
+                td,
+                "bad_wb.tsv",
+                "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus\n"
+                "head\ttiny\tmarb-normal\t99\t10.200\t98.0392\t3.7435\tok\n",
+            )
+            bad_res = self._run_merge("--compare-baseline", baseline_json, spiked_tsv, bad_wb_tsv)
+            self.assertEqual(bad_res.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

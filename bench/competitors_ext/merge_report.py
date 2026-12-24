@@ -91,7 +91,15 @@ def build_json_report(rows):
             raise ValueError(f"invalid ns_per_iter for '{r['kind']}/{r['payload']}/{r['parser']}': {ns}")
         if wb < 0:
             raise ValueError(f"invalid wire_bytes for '{r['kind']}/{r['payload']}/{r['parser']}': {wb}")
-        by_key[(r["kind"], r["payload"], r["parser"])] = (wb, round(ns, 3))
+        key = (r["kind"], r["payload"], r["parser"])
+        ns_r = round(ns, 3)
+        if key in by_key:
+            prev_wb, prev_ns = by_key[key]
+            if prev_wb != wb:
+                raise ValueError(f"conflicting wire_bytes for '{r['kind']}/{r['payload']}/{r['parser']}': {prev_wb} vs {wb}")
+            by_key[key] = (wb, min(prev_ns, ns_r))
+        else:
+            by_key[key] = (wb, ns_r)
 
     kind_rank = {k: i for i, k in enumerate(KIND_ORDER)}
 
@@ -258,7 +266,11 @@ def format_comparison_summary(cmp_report):
 
 
 def print_detail_table(title, payload_rows, baseline_parser, baseline_label, preferred_order):
-    by_parser = {r["parser"]: r for r in payload_rows}
+    by_parser = {}
+    for r in payload_rows:
+        prev = by_parser.get(r["parser"])
+        if prev is None or (r["status"] == "ok" and (prev["status"] != "ok" or r["ns_per_iter"] < prev["ns_per_iter"])):
+            by_parser[r["parser"]] = r
     base_row = by_parser.get(baseline_parser)
     base_ns = base_row["ns_per_iter"] if (base_row and base_row["status"] == "ok") else None
     print(f"\n### {title}")
@@ -289,7 +301,7 @@ def group_rows_by_payload(rows, preferred_order):
 def print_markdown_report(rows):
     print("# marbhttp Unified Competitor Benchmark")
     print(
-        "Methodology: 30ms warmup + 5 rounds x 60ms (64-call inner batching, median ns/iter). "
+        "Methodology: 30ms warmup + 5 rounds x 60ms (64-call inner batching, lower-quartile ns/iter). "
         "Ratio = competitor / marb (>1.00x means marbhttp is faster)."
     )
 

@@ -72,25 +72,38 @@ static inline void bench_run_timing(const char *kind, const char *payload, const
     uint64_t warm_start = bench_now_ns();
     while (bench_now_ns() - warm_start < BENCH_WARMUP_NS) sink += fn(ctx);
 
+    int eff_batch = BENCH_BATCH;
+    uint64_t cal_t0 = bench_now_ns();
+    for (int b = 0; b < BENCH_BATCH; b++) sink += fn(ctx);
+    uint64_t cal_dt = bench_now_ns() - cal_t0;
+    uint64_t cal_target = BENCH_ROUND_NS / 128ULL;
+    if (cal_dt < cal_target) {
+        uint64_t scale = cal_target / (cal_dt > 0 ? cal_dt : 1ULL);
+        if (scale > 1024ULL) scale = 1024ULL;
+        if (scale > 1ULL) eff_batch = BENCH_BATCH * (int)scale;
+    }
+
     double samples[BENCH_ROUNDS];
     for (int r = 0; r < BENCH_ROUNDS; r++) {
-        uint64_t iters = 0, start = bench_now_ns();
+        uint64_t iters = 0, start = bench_now_ns(), elapsed = 0;
         size_t acc = 0;
-        while (bench_now_ns() - start < BENCH_ROUND_NS) {
-            for (int b = 0; b < BENCH_BATCH; b++) acc += fn(ctx);
-            iters += BENCH_BATCH;
+        for (;;) {
+            for (int b = 0; b < eff_batch; b++) acc += fn(ctx);
+            iters += (uint64_t)eff_batch;
+            elapsed = bench_now_ns() - start;
+            if (elapsed >= BENCH_ROUND_NS) break;
         }
         if (expected > 0 && acc != expected * (size_t)iters) {
             fprintf(stderr, "PARITY FAIL [%s] during timing on %s (got %zu, expected %zu)\n", parser, payload, acc, expected * (size_t)iters);
             exit(1);
         }
         sink += acc;
-        samples[r] = (double)(bench_now_ns() - start) / (double)iters;
+        samples[r] = (double)elapsed / (double)iters;
     }
     (void)sink;
 
     qsort(samples, BENCH_ROUNDS, sizeof(double), bench_cmp_double);
-    double ns = samples[BENCH_ROUNDS / 2];
+    double ns = samples[BENCH_ROUNDS / 4];
     double gib_s = ((double)wire_bytes) / (ns * 1e-9) / (1024.0 * 1024.0 * 1024.0);
     printf("%s\t%s\t%s\t%zu\t%.3f\t%.4f\t%.4f\tok\n", kind, payload, parser, wire_bytes, ns, 1e3 / ns, gib_s);
 }

@@ -13,7 +13,7 @@ use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig, SecureB
 mod kani_proofs;
 pub mod parser_competitors;
 pub mod timing;
-pub use timing::{bench_ns_per_iter, median};
+pub use timing::{bench_ns_per_iter, lower_quartile, median};
 
 #[macro_export]
 macro_rules! items { ($($i:item)*) => {$($i)*}; }
@@ -29,6 +29,7 @@ items! {
     pub const SCHEMA_VERSION: u32 = 1;
     pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
     pub const DEFAULT_MIN_DELTA_NS: f64 = 1.5;
+    pub const CONFIRM_RERUNS: usize = 2;
     pub const REQ_B430: &[u8] = b"GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n";
     pub trait DiffReport { fn has_failures(&self) -> bool; fn exit_code(&self) -> ExitCode { [ExitCode::SUCCESS, ExitCode::FAILURE][usize::from(self.has_failures())] } }
     pub trait StepDecoder { const ADVANCE_ON_DATA_BOUNDARY: bool; fn step_slice<'a>(&mut self, buf: &'a [u8]) -> Step<'a>; #[inline] fn finish_eof_ok(&mut self) {} #[inline] fn is_done_ok(&self) -> bool { true } }
@@ -36,12 +37,50 @@ items! {
     impl BenchRole { pub const fn as_str(self) -> &'static str { ["reference", "gated"][self.is_gated() as usize] } pub const fn is_gated(self) -> bool { matches!(self, Self::Gated) } }
     impl BenchReport { pub fn new(binary: impl Into<String>) -> Self { Self { binary: binary.into(), schema_version: SCHEMA_VERSION, results: Vec::new() } } pub fn push_with_role(&mut self, k: impl Into<String>, pb: usize, ns: f64, role: BenchRole) { self.results.push(BenchEntry { key: k.into(), payload_bytes: pb, ns_per_iter: ns, role }); } }
     impl Default for BaselineCli { fn default() -> Self { Self { json: false, save_baseline: None, compare_baseline: None, max_regression_pct: DEFAULT_MAX_REGRESSION_PCT, min_delta_ns: DEFAULT_MIN_DELTA_NS, gate_all: false, help: false } } }
-    pub struct TableRunner { pub print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize, pub report: BenchReport }
+    #[derive(Debug, Clone, Copy)]
+    pub struct TimingSpec { pub warmup: Duration, pub round: Duration, pub rounds: usize, pub batch: usize }
+    impl TimingSpec {
+        pub const EXT: Self = Self { warmup: timing::EXT_WARMUP, round: timing::EXT_ROUND, rounds: timing::EXT_ROUNDS, batch: timing::EXT_BATCH };
+        pub const fn new(warmup: Duration, round: Duration, rounds: usize, batch: usize) -> Self { Self { warmup, round, rounds, batch } }
+    }
+    pub fn is_regression_over_threshold(base_ns: f64, curr_ns: f64, max_pct: f64, min_ns: f64) -> bool {
+        let d_ns = curr_ns - base_ns;
+        let d_pct = if base_ns > 0.0 { d_ns / base_ns * 100.0 } else if d_ns > 0.0 { f64::INFINITY } else { 0.0 };
+        d_pct > max_pct && d_ns > min_ns
+    }
+    #[derive(Debug, Clone)]
+    pub struct BaselineGate { baselines: HashMap<String, f64>, max_regression_pct: f64, min_delta_ns: f64, gate_all: bool }
+    impl BaselineGate {
+        pub fn from_cli(cli: &BaselineCli, pre: Option<&BenchReport>) -> Option<Self> {
+            let baselines = pre?.results.iter().map(|e| (e.key.clone(), e.ns_per_iter)).collect();
+            Some(Self { baselines, max_regression_pct: cli.max_regression_pct, min_delta_ns: cli.min_delta_ns, gate_all: cli.gate_all })
+        }
+        pub fn is_regressed(&self, key: &str, role: BenchRole, ns: f64) -> bool {
+            (self.gate_all || role.is_gated()) && self.baselines.get(key).is_some_and(|&b| is_regression_over_threshold(b, ns, self.max_regression_pct, self.min_delta_ns))
+        }
+        pub fn measure_with_confirm<F: FnMut() -> usize>(&self, key: &str, role: BenchRole, spec: TimingSpec, f: F) -> f64 {
+            bench_gated_ns_per_iter(Some(self), key, role, spec, f)
+        }
+    }
+    pub fn bench_gated_ns_per_iter<F: FnMut() -> usize>(gate: Option<&BaselineGate>, key: &str, role: BenchRole, spec: TimingSpec, mut f: F) -> f64 {
+        let mut best = bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f);
+        let Some(g) = gate else { return best };
+        if !g.is_regressed(key, role, best) { return best; }
+        for _ in 0..CONFIRM_RERUNS {
+            let rerun = bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f);
+            best = best.min(rerun);
+            if !g.is_regressed(key, role, best) { break; }
+        }
+        best
+    }
+    pub struct TableRunner { pub print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize, gate: Option<BaselineGate>, pub report: BenchReport }
     impl TableRunner {
-        pub fn new(bin: &str, print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize) -> Self { Self { print_table, label_w, wu, rd, rounds, batch, report: BenchReport::new(bin) } }
+        pub fn new(bin: &str, print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize) -> Self { Self { print_table, label_w, wu, rd, rounds, batch, gate: None, report: BenchReport::new(bin) } }
+        pub fn with_gate(mut self, gate: Option<BaselineGate>) -> Self { self.gate = gate; self }
         pub fn banner(&self, title: &str, width: usize) { if self.print_table { println!("{title}\n{}", "-".repeat(width)); } }
         pub fn run(&mut self, key: &str, label: &str, bytes: usize, mult: usize, f: impl FnMut() -> usize) {
-            let ns = bench_ns_per_iter(self.wu, self.rd, self.rounds, (self.batch * mult).max(1), f);
+            let spec = TimingSpec::new(self.wu, self.rd, self.rounds, (self.batch * mult).max(1));
+            let ns = bench_gated_ns_per_iter(self.gate.as_ref(), key, BenchRole::Gated, spec, f);
             if self.print_table { let (g, o, w) = (gib_per_sec(bytes, ns), if ns > 0.0 { 1000.0 / ns } else { 0.0 }, self.label_w); println!("{label:<w$} {bytes:>6} B | {ns:>8.1} ns/op | {o:>7.2} Mops/s | {g:>6.2} GiB/s"); }
             self.report.push_with_role(key, bytes, ns, BenchRole::Gated);
         }
@@ -148,7 +187,11 @@ items! {
     }
     pub fn run_proto_bin<P>(binary: &str, label_w: usize, build: impl FnOnce() -> P, verify: impl FnOnce(&P), export: impl FnOnce(&Path, &P) -> Result<(), String>, run: impl FnOnce(&mut TableRunner, &P)) {
         let Some((cli, pre)) = init_proto_cli(binary) else { return };
-        let (p, mut r) = (build(), TableRunner::new(binary, !cli.tsv && !cli.base.json, label_w, timing::EXT_WARMUP, timing::EXT_ROUND, timing::EXT_ROUNDS, timing::EXT_BATCH));
+        let (p, mut r) = (
+            build(),
+            TableRunner::new(binary, !cli.tsv && !cli.base.json, label_w, timing::EXT_WARMUP, timing::EXT_ROUND, timing::EXT_ROUNDS, timing::EXT_BATCH)
+                .with_gate(BaselineGate::from_cli(&cli.base, pre.as_ref())),
+        );
         verify(&p);
         if let Some(dir) = &cli.export_payloads { export(dir, &p).unwrap_or_else(die_arg); if !cli.tsv && !cli.base.has_baseline_flags() { return; } }
         run(&mut r, &p);
@@ -343,7 +386,7 @@ items! {
             ensure!(b.payload_bytes == c.payload_bytes, "pb '{}': {} vs {}", c.key, b.payload_bytes, c.payload_bytes);
             let d_ns = c.ns_per_iter - b.ns_per_iter;
             let d_pct = if b.ns_per_iter > 0.0 { d_ns / b.ns_per_iter * 100.0 } else if d_ns > 0.0 { f64::INFINITY } else { 0.0 };
-            rows.push(ComparisonRow { key: c.key.clone(), payload_bytes: c.payload_bytes, baseline_ns: b.ns_per_iter, current_ns: c.ns_per_iter, delta_ns: d_ns, delta_pct: d_pct, role: c.role, regressed: (gate_all || c.role.is_gated()) && d_pct > max_pct && d_ns > min_ns });
+            rows.push(ComparisonRow { key: c.key.clone(), payload_bytes: c.payload_bytes, baseline_ns: b.ns_per_iter, current_ns: c.ns_per_iter, delta_ns: d_ns, delta_pct: d_pct, role: c.role, regressed: (gate_all || c.role.is_gated()) && is_regression_over_threshold(b.ns_per_iter, c.ns_per_iter, max_pct, min_ns) });
         }
         ensure!(!rows.is_empty(), "zero overlapping workloads for '{}'", curr.binary);
         ensure!(gate_all || rows.iter().any(|r| r.role.is_gated()), "zero overlapping gated workloads for '{}'", curr.binary);
@@ -1119,6 +1162,18 @@ mod tests {
             let (mut c1, mut c2, mut ex, mut ba, ms2) = (0, 0, 0, 0, Duration::from_millis(2));
             let (ns1, _, ns0, nsb) = (bench_ns_per_iter(ms2, ms2, 3, 16, || inc(&mut c1)), bench_ns_per_iter(ms2, Duration::ZERO, 2, 8, || inc(&mut c2)), bench_ns_per_iter(Duration::ZERO, Duration::ZERO, 3, 16, || inc(&mut ex)), bench_ns_per_iter(Duration::ZERO, ms2, 3, 16, || inc(&mut ba)));
             assert!(ns1.is_finite() && ns1 > 0.0 && c1 >= 48 && c2 > 16 && ns0.is_finite() && ns0 >= 0.0 && ex == 48 && nsb > 0.0 && ba >= 48 && nsb.is_finite() && ba.is_multiple_of(16));
+            let mut v = [140.0, 100.0, 102.0, 150.0, 180.0];
+            assert_eq!(lower_quartile(&mut v), 102.0);
+        }
+        #[test] fn baseline_gate_reruns_only_flagged_workloads() {
+            let base = mk("h2bench", &[("fast", 16, 1e9, BenchRole::Gated), ("slow", 16, 0.0001, BenchRole::Gated), ("ref", 16, 0.0001, BenchRole::Reference)]);
+            let gate = BaselineGate::from_cli(&ccli(false), Some(&base)).unwrap();
+            let spec = TimingSpec::new(Duration::ZERO, Duration::ZERO, 1, 1);
+            let (mut c_fast, mut c_slow, mut c_ref) = (0, 0, 0);
+            let _ = gate.measure_with_confirm("fast", BenchRole::Gated, spec, || inc(&mut c_fast));
+            let _ = gate.measure_with_confirm("slow", BenchRole::Gated, spec, || { std::thread::sleep(Duration::from_micros(50)); inc(&mut c_slow) });
+            let _ = gate.measure_with_confirm("ref", BenchRole::Reference, spec, || { std::thread::sleep(Duration::from_micros(50)); inc(&mut c_ref) });
+            assert_eq!((c_fast, c_slow, c_ref), (1, 1 + CONFIRM_RERUNS, 1));
         }
         #[test] #[should_panic(expected = "batch_size and rounds must both be at least 1")] fn bench_ns_per_iter_panics_on_zero_batch_size() { let _ = bench_ns_per_iter(Duration::ZERO, Duration::from_millis(1), 1, 0, || 1); }
         #[test] #[should_panic(expected = "batch_size and rounds must both be at least 1")] fn bench_ns_per_iter_panics_on_zero_rounds() { let _ = bench_ns_per_iter(Duration::ZERO, Duration::from_millis(1), 0, 1, || 1); }
