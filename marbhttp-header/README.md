@@ -168,8 +168,8 @@ secure mode.
 ## Tests
 
 Strict API tests, plus span/lazy/secure/range
-tests authored in `src/span.rs`, `src/lazy.rs`, and `src/range.rs`
-(run `cargo test --release` and `cargo test --doc`). Span API correctness is covered by
+tests authored in `tests/suite.rs`
+(run `cargo test --release -p marbhttp-header` and `cargo test --doc -p marbhttp-header`). Span API correctness is covered by
 differential tests (tight == scalar on method/path/headers,
 truncations, empty names at <64/=64/>64 bytes, CONNECT/Host/
 IPv6/framing cases, TRUST vs full validation), not only by

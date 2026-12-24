@@ -16,10 +16,26 @@ typedef struct {
     size_t expected_count;
 } QuiclyCtx;
 
+static size_t bench_decrypt_cid(quicly_cid_encryptor_t *self, quicly_cid_plaintext_t *plaintext, const void *encrypted, size_t len) {
+    (void)self;
+    (void)encrypted;
+    if (plaintext != NULL) {
+        memset(plaintext, 0, sizeof(*plaintext));
+    }
+    return len == 0 ? 8 : len;
+}
+
+static quicly_cid_encryptor_t BENCH_CID_ENCRYPTOR = {
+    .encrypt_cid = NULL,
+    .decrypt_cid = bench_decrypt_cid,
+    .generate_stateless_reset_token = NULL,
+};
+
 static int init_ctx(void *vctx) {
     QuiclyCtx *ctx = (QuiclyCtx *)vctx;
     memset(ctx, 0, sizeof(*ctx));
     ctx->qctx.transport_params.max_udp_payload_size = 1200;
+    ctx->qctx.cid_encryptor = &BENCH_CID_ENCRYPTOR;
     return 0;
 }
 
@@ -66,7 +82,7 @@ static size_t decode_packet_once(void *vctx) {
     quicly_decoded_packet_t pkt;
     size_t off = 0;
     size_t n = quicly_decode_packet(&ctx->qctx, &pkt, ctx->padded, ctx->padded_len, &off);
-    if (n == SIZE_MAX) {
+    if (n == SIZE_MAX || pkt.cid.dest.encrypted.len != 8) {
         return 0;
     }
     return pkt.cid.dest.encrypted.len + pkt.cid.src.len + (size_t)pkt.version + 1;

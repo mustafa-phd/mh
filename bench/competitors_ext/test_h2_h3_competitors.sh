@@ -9,7 +9,7 @@ source "${SCRIPT_DIR}/run_h2_h3.sh"
 
 # Test 1: sources.json pins valid 40-hex commit SHAs for all H2 & H3 competitors
 EXPECTED_H2=(nghttp2 ls-hpack h2o hyperium-h2 ntex-h2 xitca-web)
-EXPECTED_H3=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn s2n-quic)
+EXPECTED_H3=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn s2n-quic msquic)
 
 for comp in "${EXPECTED_H2[@]}" "${EXPECTED_H3[@]}"; do
     src_key="${comp}"
@@ -30,10 +30,11 @@ python3 -B - "${SCRIPT_DIR}/sources.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 deferred = {d["name"]: d for d in data.get("deferred_competitors", [])}
-for req in ("pingora", "uWebSockets-h2", "google-quiche", "proxygen", "msquic", "mvfst"):
+for req in ("pingora", "uWebSockets-h2", "google-quiche", "proxygen", "mvfst"):
     assert req in deferred, f"missing deferred_competitors entry: {req}"
     assert deferred[req].get("reason") and deferred[req].get("notes"), f"incomplete deferral rationale for {req}"
 assert "s2n-quic" not in deferred, "s2n-quic should be promoted out of deferred_competitors"
+assert "msquic" not in deferred, "msquic should be promoted out of deferred_competitors"
 PY
 pass "sources.json documents explicit deferral rationale for H2 & Wave-2 H3 stacks"
 
@@ -48,7 +49,7 @@ for harness in ls-hpack/bench.c nghttp2/bench.c h2o/bench.c ls-qpack/bench.c ngh
     pass "C harness uses shared runner: ${harness}"
 done
 
-for harness in nghttp2/bench.c h2o/bench.c nghttp3/bench.c h2o-h3/bench.c quicly/bench.c ngtcp2/bench.c lsquic/bench.c; do
+for harness in nghttp2/bench.c h2o/bench.c nghttp3/bench.c h2o-h3/bench.c quicly/bench.c ngtcp2/bench.c lsquic/bench.c msquic/bench.c; do
     if [[ ! -f "${SCRIPT_DIR}/${harness}" ]]; then
         fail "missing expected C harness: ${harness}"
     fi
@@ -115,11 +116,23 @@ for harness in hyperium-h2/src/main.rs ntex-h2/src/main.rs xitca-web/src/main.rs
         fail "H2 harness ${harness} must invoke upstream load_hpack for RFC 9113 hpack_validate parity"
     fi
 done
-for harness in quiche/src/main.rs quinn/src/main.rs quicly/bench.c ngtcp2/bench.c lsquic/bench.c s2n-quic/src/main.rs; do
+for harness in quiche/src/main.rs quinn/src/main.rs quicly/bench.c ngtcp2/bench.c lsquic/bench.c s2n-quic/src/main.rs msquic/bench.c; do
     if ! grep -q 'quic_initial_header_decode' "${SCRIPT_DIR}/${harness}" || ! grep -q 'quic_short_header_decode' "${SCRIPT_DIR}/${harness}"; then
         fail "QUIC harness ${harness} must benchmark quic_initial_header_decode and quic_short_header_decode"
     fi
 done
+if ! grep -q 'lsqpack_enc_decoder_in' "${SCRIPT_DIR}/ls-qpack/bench.c" || ! grep -q 'LSQPACK_ENC_OPT_IX_AGGR' "${SCRIPT_DIR}/ls-qpack/bench.c"; then
+    fail "ls-qpack/bench.c must enable aggressive dynamic indexing and acknowledge warmup stream via lsqpack_enc_decoder_in"
+fi
+if ! grep -q 'cid_encryptor' "${SCRIPT_DIR}/quicly/bench.c" || ! grep -q 'encrypted.len != 8' "${SCRIPT_DIR}/quicly/bench.c"; then
+    fail "quicly/bench.c must wire cid_encryptor and assert 8-byte DCID decoding"
+fi
+if ! grep -q 'DATA_FRAME_TYPE_ID => payload.len()' "${SCRIPT_DIR}/quiche/src/main.rs"; then
+    fail "quiche/src/main.rs must decode DATA_FRAME_TYPE_ID zero-copy without Frame::from_bytes heap allocation"
+fi
+if ! grep -q 'QuicVarIntDecode' "${SCRIPT_DIR}/msquic/bench.c" || ! grep -q 'QuicPacketValidateLongHeaderV1' "${SCRIPT_DIR}/msquic/bench.c"; then
+    fail "msquic/bench.c must invoke upstream QuicVarIntDecode and QuicPacketValidate* validators"
+fi
 if grep -q 'fn decode_header(' "${SCRIPT_DIR}/quinn/src/main.rs" || ! grep -q 'packet_hdr::Header::decode' "${SCRIPT_DIR}/quinn/src/main.rs"; then
     fail "quinn/src/main.rs must invoke upstream packet_hdr::Header::decode (no hand-written stub)"
 fi
@@ -190,18 +203,33 @@ trap 'rm -rf "${tmp_dir}"' EXIT
 cat > "${tmp_dir}/manifest.tsv" <<'EOF'
 kind	name	filename	wire_bytes	expected_count
 h3-frame	marb-h3-frame-data-large	h3_frame_data_large.bin	65780	7
+quic	quic_initial_header_decode	quic_initial_hdr.bin	1196	1
+quic	quic_short_header_decode	quic_short_hdr.bin	29	1
 EOF
 cat > "${tmp_dir}/h3.json" <<'EOF'
-{"suite":"h3bench","results":[{"key":"marb-h3-frame-data-large","payload_bytes":65780,"ns_per_iter":46.4,"gib_s":1319.26,"role":"candidate"},{"key":"quic_varint_decode","payload_bytes":4,"ns_per_iter":4.3,"gib_s":0.87,"role":"candidate"}]}
+{"suite":"h3bench","results":[{"key":"marb-h3-frame-data-large","payload_bytes":65780,"ns_per_iter":46.4,"gib_s":1319.26,"role":"candidate"},{"key":"quic_varint_decode","payload_bytes":4,"ns_per_iter":4.3,"gib_s":0.87,"role":"candidate"},{"key":"quic_initial_header_decode","payload_bytes":26,"ns_per_iter":5.0,"gib_s":4.84,"role":"candidate"},{"key":"quic_short_header_decode","payload_bytes":9,"ns_per_iter":1.0,"gib_s":8.38,"role":"candidate"}]}
 EOF
 convert_marb_proto_json "h3" "marb-h3" "${tmp_dir}/h3.json" "${tmp_dir}/manifest.tsv" "${tmp_dir}/out.tsv"
 if ! grep -q $'^h3\tmarb-h3-frame-data-large\tmarb-h3\t65780\t' "${tmp_dir}/out.tsv"; then
-    fail "convert_marb_proto_json did not preserve exact manifest wire_bytes 65780"
+    fail "convert_marb_proto_json did not preserve exact wire_bytes 65780"
 fi
 if ! grep -q $'^h3\tquic_varint_decode\tmarb-h3\t4\t' "${tmp_dir}/out.tsv"; then
-    fail "convert_marb_proto_json did not fall back to exact JSON payload_bytes 4"
+    fail "convert_marb_proto_json did not preserve exact JSON payload_bytes 4"
 fi
-pass "convert_marb_proto_json preserves exact wire_bytes from manifest and JSON"
+if ! grep -q $'^h3\tquic_initial_header_decode\tmarb-h3\t26\t' "${tmp_dir}/out.tsv" || ! grep -q $'^h3\tquic_short_header_decode\tmarb-h3\t9\t' "${tmp_dir}/out.tsv"; then
+    fail "convert_marb_proto_json must use parsed QUIC header bytes (26/9) instead of padded manifest sizes (1196/29)"
+fi
+cat > "${tmp_dir}/ext.tsv" <<'EOF'
+kind	payload	parser	wire_bytes	ns_per_iter	m_req_s	gib_s	status
+h3	quic_initial_header_decode	quicly	1196	10.000	100.0000	111.3862	ok
+h3	quic_short_header_decode	quicly	29	2.000	500.0000	13.5042	ok
+EOF
+normalize_quic_header_tsv "${tmp_dir}/ext.tsv"
+if ! grep -q $'^h3\tquic_initial_header_decode\tquicly\t26\t10.000\t100.0000\t2.4214\tok$' "${tmp_dir}/ext.tsv" || \
+   ! grep -q $'^h3\tquic_short_header_decode\tquicly\t9\t2.000\t500.0000\t4.1910\tok$' "${tmp_dir}/ext.tsv"; then
+    fail "normalize_quic_header_tsv did not normalize padded QUIC header wire_bytes and GiB/s"
+fi
+pass "convert_marb_proto_json and normalize_quic_header_tsv preserve exact parsed QUIC header bytes (26B/9B)"
 
 # Test 2c: run_h2_h3.sh builds marb h2bench/h3bench with -C target-cpu=native parity
 if ! grep -q 'target-cpu=native' "${SCRIPT_DIR}/run_h2_h3.sh"; then

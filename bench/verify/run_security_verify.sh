@@ -138,6 +138,20 @@ printf '  [run] cargo test --release -p bench\n'
 cargo test --release -p bench
 record_result "Core" "cargo test -p bench" "PASS" "all bench unit & parity tests passed"
 
+printf '  [run] alloc feature tests (marbhttp-header-secure, marbhttp-body, marbhttp-body-secure)\n'
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed"
+
+case "$(uname -m)" in
+    x86_64|amd64)
+        printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3)\n'
+        RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --test suite --target-dir target/simd-scalar
+        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --test suite --target-dir target/simd-v2
+        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --test suite --target-dir target/simd-v3
+        record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3 suite tests passed"
+        ;;
+esac
+
 printf '  [run] rfc_conformance (RFC 9110/9111/9112/9113/9114/9651/3986)\n'
 cargo run --release -p bench --bin rfc_conformance
 record_result "RFC/Conformance" "rfc_conformance" "PASS" "built-in RFC 9110/9111/9112/9113/9114/9651/3986 suite"
@@ -272,6 +286,7 @@ else
     detect_external_tool "RFC/Conformance" "ls-qpack" "ls-qpack" "LS_QPACK_DIR" "bench/competitors_ext/run_h2_h3.sh --only ls-qpack"
 fi
 detect_external_tool "RFC/Conformance" "quic-go" "quic-go" "QUIC_GO_DIR" "go get github.com/quic-go/quic-go"
+detect_external_tool "RFC/Conformance" "tokio-quiche" "tokio-quiche" "TOKIO_QUICHE_DIR" "https://github.com/cloudflare/quiche/tree/master/tokio-quiche"
 
 # =============================================================================
 # 4. Differential & Smuggling Suites
@@ -305,6 +320,7 @@ step "5/5 Rust & formal / C-ABI verification tools"
 
 if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
     MIRI_CASES=(
+        "marbhttp-header:request_response_and_config_matrix"
         "marbhttp-header-secure:leading_zero_default_port_authority_matching"
         "marbhttp-body:outbound_http1_body_encoder_roundtrip_and_errors"
         "marbhttp-body-secure:secure_chunked_pull_fast_path_datacrlf_terminal_and_overhead_boundaries"

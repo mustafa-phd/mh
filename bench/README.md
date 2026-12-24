@@ -27,7 +27,7 @@ cargo run --release --bin h3bench -p bench -- --tsv
 
 ## Opt-in Multi-Language Competitor Runner (`bench/competitors_ext/`)
 
-To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصادر.txt` (`httparse`, `ntex-httparse`, `http-range-header`, `picohttpparser`, `picohttpparser-avx2`, `llhttp`, `h3`, `uWebSockets`, `hparse`, and `faf`) as well as pinned HTTP/2 (`nghttp2`, `ls-hpack`, `h2o`, `hyperium-h2`, `ntex-h2`, `xitca-web` from `مصادر2.txt`) and HTTP/3/QUIC (`nghttp3`, `ls-qpack`, `quiche`, `hyperium-h3`, `h2o-h3`, `quicly`, `ngtcp2`, `lsquic`, `quinn`, `s2n-quic` from `مصادر3.txt`) competitors without adding native build dependencies to Cargo:
+To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصادر.txt` (`httparse`, `ntex-httparse`, `http-range-header`, `picohttpparser`, `picohttpparser-avx2`, `llhttp`, `h3`, `uWebSockets`, `hparse`, and `faf`) as well as pinned HTTP/2 (`nghttp2`, `ls-hpack`, `h2o`, `hyperium-h2`, `ntex-h2`, `xitca-web` from `مصادر2.txt`) and HTTP/3/QUIC (`nghttp3`, `ls-qpack`, `quiche`, `hyperium-h3`, `h2o-h3`, `quicly`, `ngtcp2`, `lsquic`, `quinn`, `s2n-quic`, `msquic` from `مصادر3.txt`) competitors without adding native build dependencies to Cargo:
 
 - **HTTP/2 (`run_h2_h3.sh --protocol h2`)**: HPACK decoding (`hpack-decode-req`, `hpack_static`, `hpack_literal_huffman`, `hpack_warm_dyn`), HPACK encoding (`hpack_encode_literal_huffman`, `hpack_encode_warm_dyn`), HPACK + RFC 9113 request validation (`hpack_validate`), frame & 9-byte frame-header decoding/encoding (`h2-frame-decode`, `frame_header_decode`, `frame_header_encode`), and end-to-end session parsing (`e2e_h2_conn`, `h2_stress_multistream`).
 - **HTTP/3 (`run_h2_h3.sh --protocol h3`)**: QPACK decoding (`qpack_req_secure_raw`, `qpack_static`, `qpack_literal_huffman`, `qpack_warm_dyn`), QPACK encoding (`qpack_encode_literal_huffman`, `qpack_encode_warm_dyn`), QPACK + RFC 9114 request validation (`marb-h3-qpack-req-secure`, `qpack_validate`), frame & frame-header decoding (`marb-h3-frame-data-large`, `h3_frame_header_decode`), multi-width QUIC varint & packet-header parsing (`quic_varint_decode`, `quic_initial_header_decode`, `quic_short_header_decode`), and end-to-end connection parsing (`e2e_h3_conn`, `h3_stress_multistream`).
@@ -106,7 +106,7 @@ bash bench/verify/run_security_verify.sh
 - **Built-in**: `rfc_conformance` (deterministic RFC 9110/9111/9112/9113/9114/9651/3986 vectors)
 - **HTTP/1.x**: **h1spec** (`H1SPEC_DIR`), **Http11Probe** (`HTTP11PROBE_DIR`)
 - **HTTP/2 & HPACK**: **h2spec** (`go install github.com/summerwind/h2spec/cmd/h2spec@latest`), **hpack-test-case** (`HPACK_TEST_CASE_DIR`)
-- **HTTP/3, QPACK & QUIC**: **h3spec** (`H3SPEC_DIR`), **h3i** (`cargo install h3i`), **ls-qpack** (`LS_QPACK_DIR` or cached via `run_h2_h3.sh --only ls-qpack`), **quic-go** (`QUIC_GO_DIR`)
+- **HTTP/3, QPACK & QUIC**: **h3spec** (`H3SPEC_DIR`), **h3i** (`cargo install h3i`), **ls-qpack** (`LS_QPACK_DIR` or cached via `run_h2_h3.sh --only ls-qpack`), **quic-go** (`QUIC_GO_DIR`), **tokio-quiche** (`TOKIO_QUICHE_DIR`)
 - **Structured Fields**: **structured-field-tests** (`STRUCTURED_FIELD_TESTS_DIR`)
 
 #### 3. Differential & Smuggling Suites
@@ -117,11 +117,11 @@ bash bench/verify/run_security_verify.sh
 - **Miri (`cargo +nightly miri test`)**:
   ```bash
   rustup toolchain install nightly --component miri
-  for pkg in marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
-      cargo +nightly miri test --no-default-features --lib -p "$pkg"
+  for pkg in marbhttp-header marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
+      cargo +nightly miri test --no-default-features --test suite -p "$pkg"
   done
   ```
-- **Kani (`cargo kani`)**: `cargo install --locked kani-verifier && cargo kani setup && cargo kani`
+- **Kani (`cargo kani -p bench`)**: `cargo install --locked kani-verifier && cargo kani setup && cargo kani -p bench`
 - **Rust deductive / specification verifiers**: **Verus** (`VERUS_DIR` / `verus`), **Prusti** (`PRUSTI_DIR` / `cargo-prusti`)
 - **Format-verified parser generators / comparison baselines**: **DaeDaLus** (`DAEDALUS_DIR`), **EverParse** (`EVERPARSE_DIR`), **Hammer** (`HAMMER_DIR`), **Nail** (`NAIL_DIR`)
 - **C-ABI model checking / symbolic execution / static verification** (`bench/verify/c_abi_oracle.c`): **CBMC** (`cbmc -DCBMC --bounds-check --pointer-check --function cbmc_harness_quic_varint bench/verify/c_abi_oracle.c`), **KLEE** (`klee`), **Frama-C** (`frama-c -wp bench/verify/c_abi_oracle.c`)

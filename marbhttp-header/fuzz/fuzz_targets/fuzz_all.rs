@@ -418,6 +418,19 @@ def_items! {
         for mut conn in [H2Connection::new(H2Config::new()), H2Connection::new_client(H2Config::new())] {
             if let Ok((_, n)) = conn.feed_frame(data) { assert!(n <= data.len()); }
         }
+        let mut srv_est = H2Connection::new(H2Config::new().with_enable_connect_protocol(true));
+        let _ = srv_est.feed_preface(marbhttp_h2::CLIENT_PREFACE);
+        let mut s_wire = Vec::new();
+        let _ = encode_frame(&marbhttp_h2::Frame::Settings { ack: false, payload: &[] }, &mut s_wire);
+        let _ = srv_est.feed_frame(&s_wire);
+        let mut pos = 0usize;
+        for _ in 0..8 {
+            if pos >= data.len() { break; }
+            match srv_est.feed_frame(&data[pos..]) {
+                Ok((_, n)) => { assert!(n > 0 && pos + n <= data.len()); pos += n; }
+                Err(_) => break,
+            }
+        }
     }
     fn fuzz_h3(data: &[u8]) {
         use marbhttp_h3::{decode_h3_datagram, decode_varint, decode_varint_minimal, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
@@ -484,6 +497,14 @@ def_items! {
         if let Ok((_, n)) = H3Connection::new(H3Config::new()).feed_control_frame(data) { assert!(n <= data.len()); }
         if let Ok((_, n)) = H3Connection::new_established(H3Config::new()).feed_request_frame(0, data, true) { assert!(n <= data.len()); }
         if let Ok((_, n)) = H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, data, true) { assert!(n <= data.len()); }
+        let (mut h3_srv, mut p_srv) = (H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true)), 0usize);
+        for _ in 0..8 {
+            if p_srv >= data.len() { break; }
+            match h3_srv.feed_request_frame(0, &data[p_srv..], false) {
+                Ok((_, n)) => { assert!(n > 0 && p_srv + n <= data.len()); p_srv += n; }
+                Err(_) => break,
+            }
+        }
     }
     const MODES: [fn(&[u8]); 17] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range, fuzz_uri, fuzz_cond, fuzz_bytesink_encoders, fuzz_framing_single_pass, fuzz_h2, fuzz_h3];
 }

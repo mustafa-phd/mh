@@ -1,8 +1,8 @@
 use std::process::ExitCode;
 
 use bench::diff_oracle::{
-    log_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict,
-    RequestOracle, ResponseOracle,
+    log_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_ntex_two_way, verify_range_parity, verify_uri_invariants, HttpMessageOracle,
+    ParseVerdict, RequestOracle, ResponseOracle,
 };
 use bench::{die_arg, items, DiffReport};
 
@@ -143,24 +143,26 @@ items! {
     fn gen_h2(rng: &mut Rng) -> Vec<u8> {
         let mut out = Vec::with_capacity(48);
         if rng.below(2) == 0 {
-            // Structured 9-byte H2 frame + payload
+            // Structured 9-byte H2 frame(s) + payload (1..=3 frames for stateful connection testing)
             const TYPES: &[u8] = &[0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x10];
-            let ftype = *rng.pick(TYPES);
-            let flags = [0x00u8, 0x01, 0x04, 0x05, 0x08, 0x20][rng.below(6)];
-            let sid: u32 = [0, 1, 2, 3, 5][rng.below(5)];
-            let payload: &[u8] = match ftype {
-                0x00 => b"hello",
-                0x01 | 0x09 => b"\x82\x87\x84",
-                0x04 => b"\x00\x03\x00\x00\x00\x80",
-                0x06 => b"12345678",
-                0x08 => b"\x00\x00\x01\x00",
-                0x10 => b"\x00\x00\x00\x01u=1, i",
-                _ => b"\x00\x00\x00\x00",
-            };
-            let len = payload.len() as u32;
-            out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, ftype, flags]);
-            out.extend_from_slice(&sid.to_be_bytes());
-            out.extend_from_slice(payload);
+            for _ in 0..1 + rng.below(3) {
+                let ftype = *rng.pick(TYPES);
+                let flags = [0x00u8, 0x01, 0x04, 0x05, 0x08, 0x20][rng.below(6)];
+                let sid: u32 = [0, 1, 2, 3, 5][rng.below(5)];
+                let payload: &[u8] = match ftype {
+                    0x00 => b"hello",
+                    0x01 | 0x09 => b"\x82\x87\x84",
+                    0x04 => b"\x00\x03\x00\x00\x00\x80",
+                    0x06 => b"12345678",
+                    0x08 => b"\x00\x00\x01\x00",
+                    0x10 => b"\x00\x00\x00\x01u=1, i",
+                    _ => b"\x00\x00\x00\x00",
+                };
+                let len = payload.len() as u32;
+                out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, ftype, flags]);
+                out.extend_from_slice(&sid.to_be_bytes());
+                out.extend_from_slice(payload);
+            }
         } else {
             // Structured HPACK header block with smuggling/edge productions
             if rng.below(4) == 0 { out.extend_from_slice(&[0x3f, 0xe1, 0x1f]); } // dynamic table size update
@@ -180,19 +182,21 @@ items! {
         let mut out = Vec::with_capacity(48);
         match rng.below(3) {
             0 => {
-                // Structured H3 frame (including reserved H2 IDs 0x02, 0x06, 0x08, 0x09)
-                let ftype: u64 = [0x00, 0x01, 0x02, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0d, 0x0f0700][rng.below(10)];
-                let payload: &[u8] = match ftype {
-                    0x00 => b"hello",
-                    0x01 => b"\x00\x00\xd1\xd7\xc1",
-                    0x04 => b"\x06\x40\x40",
-                    0x07 => b"\x04",
-                    0x0f0700 => b"\x00u=1, i",
-                    _ => b"",
-                };
-                push_varint(rng, &mut out, ftype);
-                push_varint(rng, &mut out, payload.len() as u64);
-                out.extend_from_slice(payload);
+                // Structured H3 frame(s) (1..=3 frames including reserved H2 IDs 0x02, 0x06, 0x08, 0x09)
+                for _ in 0..1 + rng.below(3) {
+                    let ftype: u64 = [0x00, 0x01, 0x02, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0d, 0x0f0700][rng.below(10)];
+                    let payload: &[u8] = match ftype {
+                        0x00 => b"hello",
+                        0x01 => b"\x00\x00\xd1\xd7\xc1",
+                        0x04 => b"\x06\x40\x40",
+                        0x07 => b"\x04",
+                        0x0f0700 => b"\x00u=1, i",
+                        _ => b"",
+                    };
+                    push_varint(rng, &mut out, ftype);
+                    push_varint(rng, &mut out, payload.len() as u64);
+                    out.extend_from_slice(payload);
+                }
             }
             1 => {
                 // Structured QPACK field section
@@ -266,7 +270,7 @@ items! {
             macro_rules! fail { ($fi:expr, $($a:tt)+) => {{ ok = false; log_capped(&mut r.fails[$fi], &mut shown, 5, || format!("{}-{} buf={:?}", M::TAG, format!($($a)+), String::from_utf8_lossy(&buf))); }}; }
             if st != hp { fail!(idx, "STRICT-DIFF strict={st:?} hp={hp:?}"); }
             match (&sp, &hp) { (Ok(s), ParseVerdict::Complete(h)) => if let Err(e) = M::span_matches_httparse(s, h) { fail!(idx, "SPAN-DIFF {e}"); }, (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {} _ => fail!(idx, "SPAN-VERDICT-DIFF span={sp:?} hp={hp:?}") }
-            if let (Ok(s), ParseVerdict::Complete(n)) = (&sp, &nx) { if let Err(e) = M::matches_ntex(s, n) { fail!(idx, "NTEX-DIFF {e}"); } }
+            if let Err(e) = verify_ntex_two_way::<M>(&buf, &st, &nx) { fail!(idx, "NTEX-DIFF {e}"); }
             if let Ok(s) = &sp {
                 if s.consumed > buf.len() || M::parse_span(&buf[..s.consumed]).as_ref() != Ok(s) { (r.fails[6], ok) = (r.fails[6] + 1, false); }
                 if let Err(e) = M::verify_lazy(&buf, s) { fail!(2, "LAZY-DIFF {e}"); }

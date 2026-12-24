@@ -112,7 +112,13 @@ static int ensure_lsqpack_enc(LsQpackEncCtx *ctx) {
     }
     unsigned char tsu[16];
     size_t tsu_sz = sizeof(tsu);
-    if (lsqpack_enc_init(&ctx->enc, NULL, ctx->cap, ctx->cap, 0, LSQPACK_ENC_OPT_STAGE_2, tsu, &tsu_sz) != 0) {
+    enum lsqpack_enc_opts opts = LSQPACK_ENC_OPT_STAGE_2;
+    unsigned max_risked = 0;
+    if (ctx->cap > 0) {
+        opts = (enum lsqpack_enc_opts)(LSQPACK_ENC_OPT_STAGE_2 | LSQPACK_ENC_OPT_IX_AGGR);
+        max_risked = 1;
+    }
+    if (lsqpack_enc_init(&ctx->enc, NULL, ctx->cap, ctx->cap, max_risked, opts, tsu, &tsu_sz) != 0) {
         return 1;
     }
     ctx->initialized = 1;
@@ -142,8 +148,10 @@ static size_t encode_once(void *vctx) {
     if (ctx->hdr_count == 0 || ensure_lsqpack_enc(ctx) != 0) {
         return 0;
     }
-    uint64_t sid = ctx->next_sid;
-    ctx->next_sid += 4;
+    uint64_t sid = ctx->cap > 0 ? 0 : ctx->next_sid;
+    if (ctx->cap == 0) {
+        ctx->next_sid += 4;
+    }
     if (lsqpack_enc_start_header(&ctx->enc, sid, 0) != 0) {
         return 0;
     }
@@ -165,6 +173,12 @@ static size_t encode_once(void *vctx) {
     ssize_t pref_sz = lsqpack_enc_end_header(&ctx->enc, pref_buf, sizeof(pref_buf), NULL);
     if (pref_sz <= 0) {
         return 0;
+    }
+    if (ctx->cap > 0) {
+        const unsigned char section_ack[1] = {0x80};
+        if (lsqpack_enc_decoder_in(&ctx->enc, section_ack, sizeof(section_ack)) != 0) {
+            return 0;
+        }
     }
     return (size_t)pref_sz + hdr_total;
 }

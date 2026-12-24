@@ -46,7 +46,7 @@ RANGE_PARSER_ORDER = [
 ]
 URI_PARSER_ORDER = ["marb-uri", "marb-uri-sec", "nom-uri", "winnow-uri", "pest-uri", "chumsky-uri"]
 H2_PARSER_ORDER = ["marb-h2", "nghttp2", "ls-hpack", "h2o", "hyperium-h2", "ntex-h2", "xitca-web"]
-H3_PARSER_ORDER = ["marb-h3", "nghttp3", "ls-qpack", "quiche", "hyperium-h3", "h2o-h3", "quicly", "ngtcp2", "lsquic", "quinn", "s2n-quic"]
+H3_PARSER_ORDER = ["marb-h3", "nghttp3", "ls-qpack", "quiche", "hyperium-h3", "h2o-h3", "quicly", "ngtcp2", "lsquic", "quinn", "s2n-quic", "msquic"]
 
 KIND_ORDER = ["head", "chunked", "range", "uri", "h2", "h3"]
 PAYLOAD_ORDERS = {"head": HEAD_PAYLOAD_ORDER, "chunked": CHUNK_PAYLOAD_ORDER, "range": RANGE_PAYLOAD_ORDER, "uri": URI_PAYLOAD_ORDER, "h2": H2_PAYLOAD_ORDER, "h3": H3_PAYLOAD_ORDER}
