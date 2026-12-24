@@ -1,9 +1,10 @@
 //! HTTP/1.x security validation, incremental framing state machine, and trusted/strict header scanners.
 
 use crate::{
-    _swar, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, compact_items, ensure, eq_ascii_4, eq_ascii_7, has_us_le16, host_valid, is_all_vchar_sp, is_connection_name_10,
-    is_host_name_4, masked_nonzero16, name_has_no_us_fast, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, swar_bad_alnum8, tchar_name_valid,
-    te_list_line, trim_slice, trim_slice_slow, uri, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK_U64, SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
+    _swar, bad_alnum_mask16, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, compact_items, ensure, eq_ascii_4, eq_ascii_7, has_us_le16, host_valid, is_all_vchar_sp,
+    is_connection_name_10, is_host_name_4, is_nonzero16, masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore,
+    span_bytes, tchar_name_valid, te_list_line, trim_slice, trim_slice_slow, uri, us_mask16, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK,
+    SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
 };
 
 /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
@@ -378,44 +379,6 @@ compact_items! {
     /// Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).
     #[inline(always)] pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> { validate_method_slice(span_bytes(buf, method)?, config) }
 
-    #[cold]
-    #[inline(never)]
-    fn try_fast_header_ext<const TRUSTED: bool, const RESP: bool>(
-        buf: &[u8], h: Header, ver: u8, max_cl: u64, flags: &mut u32, host_span: &mut Span, cl_value: &mut u64,
-    ) -> bool {
-        let (blen, no, nl, vo, vl) = (buf.len(), h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
-        if no.checked_add(nl).is_none_or(|e| e > blen) { return false; }
-        let name = &buf[no..no + nl];
-        if TRUSTED {
-            if !name_has_no_us_fast(buf, no, nl) && name.contains(&b'_') { return false; }
-        } else if crate::tchar_name_valid_no_us(name) != Ok(false) {
-            return false;
-        }
-        let val = &buf[vo..vo + vl];
-        if nl == 17 && _swar::is_transfer_encoding_17(name) {
-            if ver == 1 && (*flags & FS_TE) == 0 && eq_ascii_7(val, b"chun", b"nked") { *flags |= FS_TE | FS_CHUNK; return true; }
-            return false;
-        }
-        if nl <= 16 && _swar::maybe_security_header_first(nl, buf[no]) {
-            if nl == 4 && is_host_name_4(buf, no) {
-                if RESP { return true; }
-                if (*flags & FS_HOST) == 0 { (*flags, *host_span) = (*flags | FS_HOST, h.value); return true; }
-                return false;
-            }
-            if nl == 10 && is_connection_name_10(buf, no) {
-                let b = match_conn_fast(val);
-                if b != 0 { *flags |= b; return true; }
-                return false;
-            }
-            if nl == 14 && _swar::is_content_length_14(name) {
-                if (*flags & FS_CL) == 0 && (1..=19).contains(&vl) && let Some(cl) = parse_cl_le19(val) && cl <= max_cl { (*flags, *cl_value) = (*flags | FS_CL, cl); return true; }
-                return false;
-            }
-            if classify_name_kind(name) != NameKind::Other { return false; }
-        }
-        true
-    }
-
     #[inline(always)]
     fn try_validate_fast<const TRUSTED: bool, const RESP: bool>(
         buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>,
@@ -431,45 +394,43 @@ compact_items! {
         let no0 = hs[0].name.off as usize;
         if no0 < 2 || no0 > blen || read_le_u16(buf, no0 - 2) != u16::from_le_bytes(*b"\r\n") || ((RESP || method.is_none()) && matches!(buf[0], b'\n' | b'\r')) { return None; }
         let (lim16, lim2) = (blen.checked_sub(16)?, blen - 2);
-        let (mut flags, mut host_span, mut cl_value, mut crlf_diff, mut name_acc, mut last_ve) = (0u32, Span::default(), 0u64, 0u32, 0u64, 0usize);
+        if mn < 16 || mv < lim2 { return None; }
+        let (mut flags, mut host_span, mut cl_value, mut crlf_diff, mut name_acc, mut last_ve) = (0u32, Span::default(), 0u64, 0u32, [0u8; 16], 0usize);
         for h in hs {
             let (no, nl, mut vo, mut vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
             let (nm1, ve) = (nl.wrapping_sub(1), vo.wrapping_add(vl));
-            if (ve < vo) | (ve > lim2) | (vl > mv) | (nm1 >= mn) { return None; }
+            if ve < vo || ve > lim2 || no > lim16 || nm1 >= 16 { return None; }
             crlf_diff |= (read_le_u16(buf, ve) ^ u16::from_le_bytes(*b"\r\n")) as u32;
             last_ve = ve;
             if !TRUSTED && vl > 0 {
-                if buf[vo] == b' ' { (vo, vl) = (vo + 1, vl - 1); }
-                if vl > 0 && (buf[vo] <= b' ' || buf[ve - 1] <= b' ' || !is_all_vchar_sp(&buf[vo..ve])) { return None; }
+                let sp = usize::from(buf[vo] == b' ');
+                (vo, vl) = (vo + sp, vl - sp);
+                if vl > 0 && (!is_all_vchar_sp(&buf[vo..ve]) || (buf[vo] == b' ') | (buf[ve - 1] == b' ')) { return None; }
             }
             let h_val = if TRUSTED { h.value } else { Span { off: vo as u32, len: vl as u32 } };
-            if (no <= lim16) & (nm1 < 16) {
-                let (w0, w1, idx) = (read_le_u64(buf, no), read_le_u64(buf, no + 8), nm1 & 15);
-                let (m0, m1) = LEN_MASK_U64[idx];
-                name_acc |= if TRUSTED { (_swar::word_has_mask(w0, b'_') & m0) | (_swar::word_has_mask(w1, b'_') & m1) } else { (swar_bad_alnum8(w0) & m0) | (swar_bad_alnum8(w1) & m1) };
-                if ((SEC_FIRST_MASK_M1[idx] >> ((w0 as u8) & 31)) & 1) != 0 {
-                    if nl == 4 && ((w0 as u32) | 0x2020_2020) == u32::from_le_bytes(*b"host") {
-                        if RESP { continue; }
-                        if (flags & FS_HOST) == 0 { (flags, host_span) = (flags | FS_HOST, h_val); continue; }
-                        return None;
-                    }
-                    if nl == 10 && (w0 | _swar::LOWER) == _swar::pack8(b"connecti", 0) && ((w1 as u16) | 0x2020) == u16::from_le_bytes(*b"on") {
-                        let b = match_conn_fast(&buf[vo..ve]);
-                        if b != 0 { flags |= b; continue; }
-                        return None;
-                    }
-                    if nl == 14 && (w0 | 0x0020_2020_2020_2020) == _swar::pack8(b"content-", 0) && ((w1 & 0x0000_FFFF_FFFF_FFFF) | 0x0000_2020_2020_2020) == _swar::pack8(b"length", 0) {
-                        if (flags & FS_CL) == 0 && (1..=19).contains(&vl) && let Some(cl) = parse_cl_le19(&buf[vo..ve]) && cl <= max_cl { (flags, cl_value) = (flags | FS_CL, cl); continue; }
-                        return None;
-                    }
-                    if nl == 6 || nl == 7 || nl == 14 { return None; }
+            let (c, idx) = (chunk16(buf, no), nm1 & 15);
+            let mask = &LEN_MASK[idx + 1];
+            name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alnum_mask16(c, mask) });
+            if ((SEC_FIRST_MASK_M1[idx] >> (buf[no] & 31)) & 1) != 0 {
+                if nl == 4 && is_host_name_4(buf, no) {
+                    if RESP { continue; }
+                    if (flags & FS_HOST) == 0 { (flags, host_span) = (flags | FS_HOST, h_val); continue; }
+                    return None;
                 }
-            } else if !try_fast_header_ext::<TRUSTED, RESP>(buf, Header { name: h.name, value: h_val }, ver, max_cl, &mut flags, &mut host_span, &mut cl_value) {
-                return None;
+                if nl == 10 && is_connection_name_10(buf, no) {
+                    let b = match_conn_fast(&buf[vo..ve]);
+                    if b != 0 { flags |= b; continue; }
+                    return None;
+                }
+                if nl == 14 && _swar::is_content_length_14(&buf[no..no + 14]) {
+                    if (flags & FS_CL) == 0 && (1..=19).contains(&vl) && let Some(cl) = parse_cl_le19(&buf[vo..ve]) && cl <= max_cl { (flags, cl_value) = (flags | FS_CL, cl); continue; }
+                    return None;
+                }
+                if nl == 6 || nl == 7 || nl == 14 { return None; }
             }
         }
-        let (has_cl, has_te) = ((flags & FS_CL) != 0, (flags & FS_TE) != 0);
-        if name_acc != 0 || crlf_diff != 0 || (has_cl && has_te) || last_ve + 4 > blen || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n") { return None; }
+        let has_cl = (flags & FS_CL) != 0;
+        if is_nonzero16(name_acc) || crlf_diff != 0 || last_ve + 4 > blen || read_le_u32(buf, last_ve) != u32::from_le_bytes(*b"\r\n\r\n") { return None; }
         if !RESP {
             let has_host = (flags & FS_HOST) != 0;
             if (ver == 1 && !has_host) || (has_host && !host_valid(&buf[host_span.off as usize..host_span.off as usize + host_span.len as usize])) { return None; }
@@ -477,10 +438,10 @@ compact_items! {
                 let (po, pl) = (p.off as usize, p.len as usize);
                 if pl == 0 || po + pl > blen || pl > cfg.max_target || buf[po] != b'/' || !uri::origin_target_valid(buf, po, pl, cfg.allow_browser_target) { return None; }
             }
-            Some(SecureMetadata { content_length: has_cl.then_some(cl_value), is_chunked: has_te, host: has_host.then_some(host_span), upgrade: None, h2c_upgrade: false, connection: ConnectionSignals(((flags >> 13) & 0x7) as u8), expect_100_continue: false })
+            Some(SecureMetadata { content_length: has_cl.then_some(cl_value), is_chunked: false, host: has_host.then_some(host_span), upgrade: None, h2c_upgrade: false, connection: ConnectionSignals(((flags >> 13) & 0x7) as u8), expect_100_continue: false })
         } else {
-            if matches!(status, Some(s) if ((s < 200 || s == 204) && (has_cl || has_te)) || (s == 304 && has_te)) { return None; }
-            Some(SecureMetadata { content_length: has_cl.then_some(cl_value), is_chunked: has_te, host: None, upgrade: None, h2c_upgrade: false, connection: ConnectionSignals(((flags >> 13) & 0x7) as u8), expect_100_continue: false })
+            if matches!(status, Some(s) if (s < 200 || s == 204) && has_cl) { return None; }
+            Some(SecureMetadata { content_length: has_cl.then_some(cl_value), is_chunked: false, host: None, upgrade: None, h2c_upgrade: false, connection: ConnectionSignals(((flags >> 13) & 0x7) as u8), expect_100_continue: false })
         }
     }
 

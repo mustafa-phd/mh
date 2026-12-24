@@ -218,26 +218,20 @@ compact_items! {
     };
     pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
-    pub(crate) const LEN_MASK_U64: [(u64, u64); 16] = {
-        let (mut t, mut i) = ([(0u64, 0u64); 16], 0usize);
-        while i < 16 {
-            let l = i + 1;
-            t[i] = if l <= 8 { (u64::MAX >> (64 - 8 * l), 0) } else { (u64::MAX, u64::MAX >> (128 - 8 * l)) };
-            i += 1;
-        }
-        t
-    };
 
     #[inline(always)] pub(crate) const fn is_ctl_byte(b: u8) -> bool { (b < 0x20 && b != b'\t') || b == 0x7f }
     #[inline(always)] pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { const B: u64 = 0x0101_0101_0101_0101; !((w | 0x8080_8080_8080_8080).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B) }
     #[inline(always)] pub(crate) const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 { const B: u32 = 0x0101_0101; !((w | 0x8080_8080).wrapping_sub(lo as u32 * B)) | w.wrapping_add((127 - hi) as u32 * B) }
     #[inline(always)] pub(crate) const fn swar_bad_alnum8(w: u64) -> u64 { (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080 }
     #[inline(always)] const fn swar_bad_alnum4(w: u32) -> u32 { let z = w ^ 0x2d2d_2d2d; (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'0', b'9') & !(z.wrapping_sub(0x0101_0101) & !z & 0x8080_8080))) & 0x8080_8080 }
-    #[inline(always)] fn bad_alnum(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-'); } r }
+    #[inline(always)] pub(crate) fn bad_alnum(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-'); } r }
     #[inline(always)] pub(crate) const fn swar_bad_vchar8(w: u64) -> u64 { (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080 }
     #[inline(always)] const fn swar_bad_vchar4(w: u32) -> u32 { (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080 }
     #[inline(always)] fn bad_val_byte(b: u8) -> u8 { 0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f) }
     #[inline(always)] pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = bad_val_byte(c[i]); } r }
+    #[inline(always)] fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e); } r }
+    #[inline(always)] pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] { let b = bad_alnum(c); let mut r = [0u8; 16]; for i in 0..16 { r[i] = b[i] & mask[i]; } r }
+    #[inline(always)] pub(crate) fn us_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = (if c[i] == b'_' { 0xff } else { 0 }) & mask[i]; } r }
     #[inline(always)] pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool { let mut eq = [0u8; 16]; for i in 0..16 { eq[i] = if c[i] == b'_' { 0xff } else { 0 }; } masked_nonzero16(eq, nl) }
 
     #[inline(always)]
@@ -331,8 +325,24 @@ compact_items! {
         if (a == b' ') | (a == b'\t') | (b == b' ') | (b == b'\t') { return trim_slice_slow(sl, off); }
         (sl, off)
     }
+    #[inline(always)]
+    fn host_alpha_16_31(v: &[u8]) -> bool {
+        let l = v.len();
+        if !(16..=31).contains(&l) || v[0] == b'.' || v[l - 1] == b'.' { return false; }
+        let (c0, c1) = (chunk16(v, 0), chunk16(v, l - 16));
+        let (mut bad, mut d0, mut d1) = ([0u8; 16], [0u8; 16], [0u8; 16]);
+        for i in 0..16 {
+            let (a, b) = (c0[i], c1[i]);
+            bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a ^ b'.').min(a ^ b'-')
+                | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b ^ b'.').min(b ^ b'-');
+            d0[i] = if a == b'.' { 0xff } else { 0 };
+            d1[i] = if b == b'.' { 0xff } else { 0 };
+        }
+        let (u0, u1) = (u128::from_le_bytes(d0), u128::from_le_bytes(d1));
+        (u128::from_ne_bytes(bad) | (u0 & (u0 >> 8)) | (u1 & (u1 >> 8))) == 0
+    }
     /// Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3.
-    #[inline] pub fn host_valid(value: &[u8]) -> bool { uri::host_valid_impl(value) }
+    #[inline] pub fn host_valid(value: &[u8]) -> bool { host_alpha_16_31(value) || uri::host_valid_impl(value) }
     #[inline]
     pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize);
@@ -391,15 +401,16 @@ compact_items! {
     pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
         let l = value.len();
         if l >= 32 {
-            let (mut acc, mut i) = (0u64, 0usize);
-            while i + 32 <= l {
-                acc |= swar_bad_vchar8(read_le_u64(value, i)) | swar_bad_vchar8(read_le_u64(value, i + 8)) | swar_bad_vchar8(read_le_u64(value, i + 16)) | swar_bad_vchar8(read_le_u64(value, i + 24));
-                i += 32;
+            let mut acc = [0u8; 32];
+            let (chunks, _) = value.as_chunks::<32>();
+            for ch in chunks {
+                for i in 0..32 { acc[i] |= ch[i].wrapping_sub(0x20).saturating_sub(0x5e); }
             }
-            while i + 8 <= l { acc |= swar_bad_vchar8(read_le_u64(value, i)); i += 8; }
-            (acc | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0
+            let tail: &[u8; 32] = value[l - 32..].try_into().unwrap();
+            for i in 0..32 { acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e); }
+            !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
         } else if l >= 16 {
-            (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, 8)) | swar_bad_vchar8(read_le_u64(value, l - 16)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0
+            !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16))))
         } else if l >= 8 { (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0 }
         else if l >= 4 { (swar_bad_vchar4(read_le_u32(value, 0)) | swar_bad_vchar4(read_le_u32(value, l - 4))) == 0 }
         else { value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 }
