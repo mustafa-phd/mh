@@ -120,8 +120,11 @@ def_items! {
         let off = h.name.off as usize;
         if off.checked_add(nlen)? > buf.len() { return None; }
         // SAFETY: `off + nlen <= buf.len()` and `nlen >= 1`.
-        let nb = unsafe { buf.get_unchecked(off..off + nlen) };
-        if (unsafe { *nb.get_unchecked(nlen - 1) } | lf) != lt { return None; }
+        let (nb, last) = unsafe {
+            let nb = buf.get_unchecked(off..off + nlen);
+            (nb, *nb.get_unchecked(nlen - 1))
+        };
+        if (last | lf) != lt { return None; }
         if nlen > 1 && !crate::lazy::name_eq_ci_unchecked(nb, name) { return None; }
         h.value.get(buf)
     }
@@ -730,9 +733,11 @@ def_items! {
     #[inline(always)] fn response_line_prefix_meta(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> {
         if buf.len().saturating_sub(pos) >= 17 {
             // SAFETY: `buf.len() - pos >= 17`, so reading 16 bytes + 1 byte at `pos` is in bounds.
-            let p = unsafe { buf.as_ptr().add(pos) };
-            let w16 = unsafe { core::ptr::read_unaligned(p as *const u128) }.to_le();
-            if w16 == u128::from_le_bytes(*b"HTTP/1.1 200 OK\r") && unsafe { *p.add(16) } == b'\n' {
+            let (w16, b16) = unsafe {
+                let p = buf.as_ptr().add(pos);
+                (core::ptr::read_unaligned(p as *const u128).to_le(), *p.add(16))
+            };
+            if w16 == u128::from_le_bytes(*b"HTTP/1.1 200 OK\r") && b16 == b'\n' {
                 return Ok((ResponseLinePrefix::Done(1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, true), true, 0));
             }
             let b0 = w16 as u8;
@@ -744,18 +749,24 @@ def_items! {
         let total = buf.len();
         if total - pos >= 17 {
             // SAFETY: `total - pos >= 17`, so reading 16 bytes + 1 byte at `pos` is in bounds.
-            let p = unsafe { buf.as_ptr().add(pos) };
-            let w16 = unsafe { core::ptr::read_unaligned(p as *const u128) }.to_le();
-            if w16 == u128::from_le_bytes(*b"HTTP/1.1 200 OK\r") && unsafe { *p.add(16) } == b'\n' {
+            let (w16, b16) = unsafe {
+                let p = buf.as_ptr().add(pos);
+                (core::ptr::read_unaligned(p as *const u128).to_le(), *p.add(16))
+            };
+            if w16 == u128::from_le_bytes(*b"HTTP/1.1 200 OK\r") && b16 == b'\n' {
                 return Ok(ResponseLinePrefix::Done(1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, true));
             }
             return parse_status_prefix_w16(pos, w16);
         }
         let (pos, version, code, b) = if total - pos >= 13 {
+            let ver = parse_http_version_ge8(buf, pos)?;
             // SAFETY: `total - pos >= 13`, so `p.add(8..=12)` are all in bounds.
-            let (ver, p) = (parse_http_version_ge8(buf, pos)?, unsafe { buf.as_ptr().add(pos) });
-            if unsafe { *p.add(8) } != b' ' { return Err(Error::Invalid); }
-            (pos + 12, ver, unsafe { parse_status_code_3(*p.add(9), *p.add(10), *p.add(11)) }.ok_or(Error::Invalid)?, unsafe { *p.add(12) })
+            let (sp8, d0, d1, d2, b12) = unsafe {
+                let p = buf.as_ptr().add(pos);
+                (*p.add(8), *p.add(9), *p.add(10), *p.add(11), *p.add(12))
+            };
+            if sp8 != b' ' { return Err(Error::Invalid); }
+            (pos + 12, ver, parse_status_code_3(d0, d1, d2).ok_or(Error::Invalid)?, b12)
         } else {
             let (ver, p) = (parse_http_version(buf, pos)?, pos + 8);
             if *buf.get(p).ok_or(Error::Incomplete)? != b' ' { return Err(Error::Invalid); }

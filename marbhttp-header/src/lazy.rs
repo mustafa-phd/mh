@@ -105,12 +105,23 @@ def_items! {
     }
     #[inline(always)] fn find_blank_line(head: &[u8], hs: usize) -> Option<usize> {
         let tot = head.len();
-        // SAFETY: `dispatch_simd!` checks CPU feature availability and `tot >= 64/32/16`; `hs >= 1` from `parse_request_line`.
         dispatch_simd!(tot,
-            avx512: return unsafe { blank_search_avx512(head, hs, tot) },
-            avx2: return unsafe { blank_search_avx2(head, hs, tot) },
-            sse42: return unsafe { blank_search_sse42(head, hs, tot) },
-            neon: return unsafe { blank_search_neon(head, hs, tot) }
+            avx512: {
+                // SAFETY: `dispatch_simd!` verified AVX-512 support and `tot >= 64`; `hs >= 1`.
+                return unsafe { blank_search_avx512(head, hs, tot) };
+            },
+            avx2: {
+                // SAFETY: `dispatch_simd!` verified AVX2 support and `tot >= 32`; `hs >= 1`.
+                return unsafe { blank_search_avx2(head, hs, tot) };
+            },
+            sse42: {
+                // SAFETY: `dispatch_simd!` verified SSE4.2 support and `tot >= 16`; `hs >= 1`.
+                return unsafe { blank_search_sse42(head, hs, tot) };
+            },
+            neon: {
+                // SAFETY: `dispatch_simd!` verified aarch64 NEON and `tot >= 16`; `hs >= 1`.
+                return unsafe { blank_search_neon(head, hs, tot) };
+            }
         );
         blank_search_swar(head, hs)
     }
@@ -230,8 +241,21 @@ def_items! {
             });
         };
     }
-    // SAFETY: SIMD loads in `define_has_folded!` are guarded by `pos + width <= he <= buf.len()`.
-    define_has_folded!(avx512, target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl"), has_folded_avx512, 64, 63, u64, let (lf, sp, tab) = (_mm512_set1_epi8(10), _mm512_set1_epi8(32), _mm512_set1_epi8(9)), |p, i| unsafe { _mm512_loadu_si512(p.add(i) as *const __m512i) }, |d| _mm512_cmpeq_epu8_mask(d, lf), |d| _mm512_cmpeq_epu8_mask(d, sp) | _mm512_cmpeq_epu8_mask(d, tab));
+    define_has_folded!(
+        avx512,
+        target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl"),
+        has_folded_avx512,
+        64,
+        63,
+        u64,
+        let (lf, sp, tab) = (_mm512_set1_epi8(10), _mm512_set1_epi8(32), _mm512_set1_epi8(9)),
+        |p, i| {
+            // SAFETY: loop guard ensures `i + 64 <= he <= buf.len()`.
+            unsafe { _mm512_loadu_si512(p.add(i) as *const __m512i) }
+        },
+        |d| _mm512_cmpeq_epu8_mask(d, lf),
+        |d| _mm512_cmpeq_epu8_mask(d, sp) | _mm512_cmpeq_epu8_mask(d, tab)
+    );
     cfg_tier!(avx2 #[target_feature(enable = "avx2")] #[inline] unsafe fn has_folded_avx2(ptr: *const u8, mut pos: usize, he: usize) -> bool {
         use crate::simd::arch::*;
         let (lf, sp, tab, mut prev) = (_mm256_set1_epi8(10), _mm256_set1_epi8(32), _mm256_set1_epi8(9), 0u64);
@@ -257,8 +281,21 @@ def_items! {
         // SAFETY: `pos <= he <= buf.len()`.
         unsafe { has_folded_tail(ptr, pos, he) }
     });
-    // SAFETY: SIMD loads in `define_has_folded!` are guarded by `pos + width <= he <= buf.len()`.
-    define_has_folded!(sse42, target_feature(enable = "sse4.2"), has_folded_sse42, 16, 15, u16, let (lf, sp, tab) = (_mm_set1_epi8(10), _mm_set1_epi8(32), _mm_set1_epi8(9)), |p, i| unsafe { _mm_loadu_si128(p.add(i) as *const __m128i) }, |d| _mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u16, |d| _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d, sp), _mm_cmpeq_epi8(d, tab))) as u16);
+    define_has_folded!(
+        sse42,
+        target_feature(enable = "sse4.2"),
+        has_folded_sse42,
+        16,
+        15,
+        u16,
+        let (lf, sp, tab) = (_mm_set1_epi8(10), _mm_set1_epi8(32), _mm_set1_epi8(9)),
+        |p, i| {
+            // SAFETY: loop guard ensures `i + 16 <= he <= buf.len()`.
+            unsafe { _mm_loadu_si128(p.add(i) as *const __m128i) }
+        },
+        |d| _mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u16,
+        |d| _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d, sp), _mm_cmpeq_epi8(d, tab))) as u16
+    );
     // SAFETY: NEON loads are guarded by `pos + 16 <= he <= buf.len()`.
     define_has_folded!(neon, target_feature(enable = "neon"), has_folded_neon, 16, 15, u16, let (bm, lf, sp, tab) = (unsafe { vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr()) }, vdupq_n_u8(10), vdupq_n_u8(32), vdupq_n_u8(9)), |p, i| unsafe { vld1q_u8(p.add(i)) }, |d| { let v = vceqq_u8(d, lf); if vmaxvq_u8(v) != 0 { unsafe { neon_movemask(v, bm) } } else { 0 } }, |d| unsafe { neon_movemask(vorrq_u8(vceqq_u8(d, sp), vceqq_u8(d, tab)), bm) });
     cfg_tier!(neon #[target_feature(enable = "neon")] #[inline] unsafe fn neon_movemask(v: crate::simd::arch::uint8x16_t, bm: crate::simd::arch::uint8x16_t) -> u16 {
@@ -358,8 +395,19 @@ def_items! {
         ($w:literal, $ty:ty, $buf:expr, $hs:expr, $he:expr, $name:expr, $feol:ident, |$fm0:ident, $t0:ident, $ptr:ident| ($fv:ident, $tv:ident) = $setup:expr, |$at:ident| $load:expr, |$dm:ident| $mfm:expr, |$dt:ident| $tfm:expr, |$de:ident| $eolm:expr) => {{
             let (tot, $ptr, nlen, (($fm0, $t0), (lf0, lt0))) = ($buf.len(), $buf.as_ptr(), $name.len(), (fold_byte($name[0]), fold_byte($name[$name.len() - 1])));
             let (($fv, $tv), mut bp) = ($setup, $hs);
-            // SAFETY: `v0 <= he <= buf.len()` and caller enabled the SIMD feature for `$feol`.
-            macro_rules! chk { ($b:expr, $c:expr) => { check_candidates!($ptr, $b, $c, nlen, $he, $name, lf0, lt0, |v0| { let vs = unsafe { trim_leading_ows($ptr, v0, $he) }; let le = unsafe { $feol($ptr, vs, $he) }; return Some((unsafe { finish_value_span($ptr, vs, le) }, le)); }); }; }
+            macro_rules! chk {
+                ($b:expr, $c:expr) => {
+                    check_candidates!($ptr, $b, $c, nlen, $he, $name, lf0, lt0, |v0| {
+                        // SAFETY: `v0 <= he <= buf.len()` and caller enabled the SIMD feature for `$feol`.
+                        let (span, le) = unsafe {
+                            let vs = trim_leading_ows($ptr, v0, $he);
+                            let le = $feol($ptr, vs, $he);
+                            (finish_value_span($ptr, vs, le), le)
+                        };
+                        return Some((span, le));
+                    });
+                };
+            }
             while bp + $w <= $he {
                 let $at = bp; let d = $load; let $dm = d; let fm: $ty = $mfm;
                 if fm != 0 {
@@ -387,8 +435,12 @@ def_items! {
         macro_rules! hit32_ptr {
             ($p:expr, $off:expr) => {{
                 // SAFETY: caller ensures `$p.offset($off - 1) >= ptr` and `$p.offset($off + 32) <= ptr.add(he)`.
-                let prev = unsafe { _mm256_loadu_si256($p.offset($off - 1) as *const __m256i) };
-                let d = unsafe { _mm256_loadu_si256($p.offset($off) as *const __m256i) };
+                let (prev, d) = unsafe {
+                    (
+                        _mm256_loadu_si256($p.offset($off - 1) as *const __m256i),
+                        _mm256_loadu_si256($p.offset($off) as *const __m256i),
+                    )
+                };
                 _mm256_and_si256(_mm256_or_si256(_mm256_cmpeq_epi8(prev, lf), _mm256_cmpeq_epi8(prev, cr)), _mm256_cmpeq_epi8(_mm256_or_si256(d, fv), tv))
             }};
         }
@@ -454,9 +506,11 @@ def_items! {
             return None;
         };
         // SAFETY: `v0 <= he <= buf.len()` and AVX2 is enabled on this function.
-        let vs = unsafe { trim_leading_ows(ptr, v0, he) };
-        let le = unsafe { find_eol_avx2(ptr, vs, he) };
-        Some((unsafe { finish_value_span(ptr, vs, le) }, le))
+        Some(unsafe {
+            let vs = trim_leading_ows(ptr, v0, he);
+            let le = find_eol_avx2(ptr, vs, he);
+            (finish_value_span(ptr, vs, le), le)
+        })
     });
     cfg_tier!(sse42 #[target_feature(enable = "sse4.2")] #[inline] unsafe fn get_header_sse42(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
         use crate::simd::arch::*; let (cr, lf) = (_mm_set1_epi8(13), _mm_set1_epi8(10));

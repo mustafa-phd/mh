@@ -174,6 +174,20 @@ fn fused_secure_request_and_response_headmeta_parity() {
     }
 }
 
+fn check_resume_chunks<T: PartialEq + core::fmt::Debug>(buf: &[u8], whole: &T, mut step_fn: impl FnMut(&[u8], &mut ParseCursor) -> Option<T>) {
+    for chunk in [1usize, 7, 17, 33, 65, 129] {
+        let (mut cur, mut end) = (ParseCursor::new(), 0usize);
+        let got = loop {
+            end = (end + chunk).min(buf.len());
+            if let Some(res) = step_fn(&buf[..end], &mut cur) {
+                break res;
+            }
+            assert!(end < buf.len());
+        };
+        assert_eq!(&got, whole, "resume chunk={chunk}");
+    }
+}
+
 #[test]
 fn fused_secure_resume_parity() {
     let req_cases: &[(&[u8], SecureConfig)] = &[
@@ -186,17 +200,14 @@ fn fused_secure_resume_parity() {
     ];
     for (buf, cfg) in req_cases {
         let whole = span::parse_request_secure(buf, &mut SRequest::default(), cfg);
-        for chunk in [1usize, 7, 17, 33, 65, 129] {
-            let (mut cur, mut r, mut end) = (ParseCursor::new(), SRequest::default(), 0usize);
-            let got = loop {
-                end = (end + chunk).min(buf.len());
-                match span::parse_request_secure_resume(&buf[..end], &mut r, &mut cur, cfg) {
-                    Ok(SecureStatus::Partial) if end < buf.len() => continue,
-                    other => break other,
-                }
-            };
-            assert_eq!(got, whole, "req resume chunk={chunk}");
-        }
+        let mut r = SRequest::default();
+        check_resume_chunks(buf, &whole, |s, cur| match span::parse_request_secure_resume(s, &mut r, cur, cfg) {
+            Ok(SecureStatus::Partial) => None,
+            other => {
+                r = SRequest::default();
+                Some(other)
+            }
+        });
     }
 
     let resp_cases: &[(&[u8], SecureConfig)] = &[
@@ -209,17 +220,14 @@ fn fused_secure_resume_parity() {
     ];
     for (buf, cfg) in resp_cases {
         let whole = span::parse_response_secure(buf, &mut SResponse::default(), cfg);
-        for chunk in [1usize, 7, 17, 33, 65, 129] {
-            let (mut cur, mut r, mut end) = (ParseCursor::new(), SResponse::default(), 0usize);
-            let got = loop {
-                end = (end + chunk).min(buf.len());
-                match span::parse_response_secure_resume(&buf[..end], &mut r, &mut cur, cfg) {
-                    Ok(SecureResponseStatus::Partial) if end < buf.len() => continue,
-                    other => break other,
-                }
-            };
-            assert_eq!(got, whole, "resp resume chunk={chunk}");
-        }
+        let mut r = SResponse::default();
+        check_resume_chunks(buf, &whole, |s, cur| match span::parse_response_secure_resume(s, &mut r, cur, cfg) {
+            Ok(SecureResponseStatus::Partial) => None,
+            other => {
+                r = SResponse::default();
+                Some(other)
+            }
+        });
     }
 }
 
@@ -381,23 +389,21 @@ fn forged_count_short_fast_no_panic() {
         b"GET /a HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\n\r\n",
         b"GET /a HTTP/1.1\r\nHost: a\r\nX_Bad: 1\r\n\r\n",
     ];
-    macro_rules! check_req_n {
-        ($N:literal) => {
-            for &b in reqs {
-                let mut r = RequestN::<$N>::default();
+    macro_rules! check_forged {
+        ($Ty:ident, $parse:path, $parse_sec:path, $cases:expr, $($N:literal),+) => {
+            $(for &b in $cases {
+                let mut r = $Ty::<$N>::default();
                 r.count = 999;
-                let _ = span::parse_request(b, &mut r);
+                let _ = $parse(b, &mut r);
                 assert!(r.count <= $N);
-                let mut rs = RequestN::<$N>::default();
+                let mut rs = $Ty::<$N>::default();
                 rs.count = 999;
-                let _ = span::parse_request_secure(b, &mut rs, &cfg);
+                let _ = $parse_sec(b, &mut rs, &cfg);
                 assert!(rs.count <= $N);
-            }
+            })+
         };
     }
-    check_req_n!(0);
-    check_req_n!(4);
-    check_req_n!(48);
+    check_forged!(RequestN, span::parse_request, span::parse_request_secure, reqs, 0, 4, 48);
 
     let resps: &[&[u8]] = &[
         b"HTTP/1.1 200 OK\r\n\r\n",
@@ -406,23 +412,7 @@ fn forged_count_short_fast_no_panic() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: 1\r\nX-B: 2\r\n\r\nhello",
         b"HTTP/1.1 200 OK\r\nX_Bad: 1\r\n\r\n",
     ];
-    macro_rules! check_resp_n {
-        ($N:literal) => {
-            for &b in resps {
-                let mut r = ResponseN::<$N>::default();
-                r.count = 999;
-                let _ = span::parse_response(b, &mut r);
-                assert!(r.count <= $N);
-                let mut rs = ResponseN::<$N>::default();
-                rs.count = 999;
-                let _ = span::parse_response_secure(b, &mut rs, &cfg);
-                assert!(rs.count <= $N);
-            }
-        };
-    }
-    check_resp_n!(0);
-    check_resp_n!(4);
-    check_resp_n!(48);
+    check_forged!(ResponseN, span::parse_response, span::parse_response_secure, resps, 0, 4, 48);
 }
 
 #[test]
@@ -569,6 +559,43 @@ fn short_request_avx2_tiny_and_stale_slot_parity() {
             let upper: Vec<u8> = name.iter().map(u8::to_ascii_uppercase).collect();
             assert_eq!(lazy::get_header(buf, &lh, &upper).map(|s| s.as_slice(buf)), Some(h.value.as_slice(buf)));
         }
+    }
+
+    // Exact short-fast boundary lengths (31/32/48/49/64/65/76/77/80/81B) and strict CRLF fallback.
+    for target_len in [31usize, 32, 48, 49, 64, 65, 80, 81] {
+        let prefix = b"GET / HTTP/1.1\r\nHost: ";
+        let pad = target_len - prefix.len() - 4;
+        let mut msg = Vec::with_capacity(target_len);
+        msg.extend_from_slice(prefix);
+        msg.resize(msg.len() + pad, b'a');
+        msg.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(msg.len(), target_len);
+        let mut r = SRequest::default();
+        assert_eq!(span::parse_request(&msg, &mut r), Ok(target_len));
+        assert!(matches!(span::parse_request_secure(&msg, &mut SRequest::default(), &cfg), Ok(SecureStatus::Complete(o)) if o.consumed == target_len));
+        let mut bare_lf = msg.clone();
+        bare_lf[target_len - 2] = b'\n';
+        bare_lf.pop();
+        assert_eq!(span::parse_request_secure(&bare_lf, &mut SRequest::default(), &cfg), Err(SE::BareLineEnding));
+    }
+    for target_len in [19usize, 31, 32, 64, 76, 77] {
+        let prefix = b"HTTP/1.1 200 OK\r\n";
+        let mut msg = Vec::with_capacity(target_len);
+        msg.extend_from_slice(prefix);
+        if target_len > prefix.len() + 2 {
+            msg.extend_from_slice(b"X: ");
+            msg.resize(target_len - 4, b'z');
+            msg.extend_from_slice(b"\r\n");
+        }
+        msg.extend_from_slice(b"\r\n");
+        assert_eq!(msg.len(), target_len);
+        let mut r = SResponse::default();
+        assert_eq!(span::parse_response(&msg, &mut r), Ok(target_len));
+        assert!(matches!(span::parse_response_secure(&msg, &mut SResponse::default(), &cfg), Ok(SecureResponseStatus::Complete(o)) if o.consumed == target_len));
+        let mut bare_lf = msg.clone();
+        bare_lf[target_len - 2] = b'\n';
+        bare_lf.pop();
+        assert_eq!(span::parse_response_secure(&bare_lf, &mut SResponse::default(), &cfg), Err(SE::BareLineEnding));
     }
 
     // Multi-block (>256B) lazy lookup: 1B, 2B, and >2B names + first/last-byte near-miss collisions.
