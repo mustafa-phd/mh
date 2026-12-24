@@ -3,8 +3,8 @@
 
 use alloc::vec::Vec;
 use marbhttp_header_secure::binary_http::{
-    encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, ArenaEntry, DynamicArena, FieldBlock,
-    StringCodecError, TwoWayIndex, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+    copy_short_padded, encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, ArenaEntry, DynamicArena,
+    FieldBlock, StringCodecError, TwoWayIndex, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
 };
 use marbhttp_header_secure::huffman::{HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE};
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
@@ -359,20 +359,38 @@ impl HpackDecoder {
             if is_prio { self.has_dyn_priority = true; }
             self.dynamic.insert_with_meta(nb, vb, meta);
         }
-        #[cold] #[inline(never)] fn push_indexed_long(scratch: &mut HeaderBlockScratch, bytes: &[u8], nlen: usize, flags: u8) {
-            let sp = scratch.block.append_bytes(bytes);
-            scratch.block.push_span_header_provenance(
-                SpanHeader { name: Span { off: sp.off, len: nlen as u32 }, value: Span { off: sp.off + nlen as u32, len: (bytes.len() - nlen) as u32 } },
-                (flags & PROV_VALID_NAME) != 0,
-                (flags & PROV_VALID_VALUE) != 0,
-                (flags & PROV_NON_FORBIDDEN) != 0,
-                (flags & PROV_VALID_PCHAR) != 0,
-                false,
-            );
+        #[cold] #[inline(never)] fn decode_indexed_run_slow(&self, block: &[u8], pos: &mut usize, list_size: &mut usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
+            let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
+            let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
+            let (mut p, mut lsz, has_prio) = (*pos, *list_size, self.has_dyn_priority);
+            while p < block.len() {
+                let bx = block[p];
+                if bx <= 0x80 || bx == 0xFF { break; }
+                p += 1;
+                let index = (bx & 0x7F) as usize;
+                let (padded, off, total, nlen, meta) = if index <= STATIC_TABLE.len() {
+                    let m = STATIC_META_U32[index];
+                    (&STATIC_PACKED.0[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8)
+                } else {
+                    let dyn_idx = index - STATIC_TABLE.len() - 1;
+                    ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
+                    let e = entries[top.wrapping_sub(dyn_idx) & mask];
+                    (dyn_buf, e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta)
+                };
+                lsz = lsz.saturating_add(total + HPACK_ENTRY_OVERHEAD);
+                ensure!(lsz <= max_list, H2Error::HeaderListTooLarge);
+                scratch.block.push_packed_pair_indexed(padded, off, total, nlen, meta & 0x0F);
+                if has_prio && (meta & DYN_META_IS_PRIORITY) != 0 && scratch.priority_val.off == u32::MAX {
+                    if let Some(h) = scratch.block.headers().last() { scratch.priority_val = h.value; }
+                }
+            }
+            (*pos, *list_size) = (p, lsz);
+            Ok(())
         }
         #[inline(never)] fn decode_loop(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
             if self.required_table_size_update.is_none() && !self.has_dyn_priority && (self.dynamic.size() <= 4096) && (block.len() <= (max_list >> 12)) {
-                let dyn_buf = self.dynamic.arena.padded_buffer();
+                let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
+                let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
                 for (pos, &bx) in block.iter().enumerate() {
                     let idx0 = bx.wrapping_sub(0x81);
                     if idx0 >= 126 {
@@ -383,14 +401,12 @@ impl HpackDecoder {
                         let m = STATIC_META_U32[idx];
                         (&STATIC_PACKED.0[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8)
                     } else {
-                        let e = self.dynamic.arena.get_newest_meta(idx - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
+                        let dyn_idx = idx - STATIC_TABLE.len() - 1;
+                        ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
+                        let e = entries[top.wrapping_sub(dyn_idx) & mask];
                         (dyn_buf, e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta & 0x0F)
                     };
-                    if total <= 32 {
-                        scratch.block.push_packed_pair_padded(padded, off, total, nlen, flags);
-                    } else {
-                        Self::push_indexed_long(scratch, &padded[off..off + total], nlen, flags);
-                    }
+                    scratch.block.push_packed_pair_indexed(padded, off, total, nlen, flags);
                 }
                 return Ok(());
             }
@@ -404,12 +420,46 @@ impl HpackDecoder {
             while pos < block.len() {
                 let b = block[pos];
                 if b > 0x80 && b < 0xFF {
-                    while pos < block.len() {
-                        let bx = block[pos];
-                        if bx <= 0x80 || bx == 0xFF { break; }
-                        pos += 1;
-                        self.decode_indexed_nonzero((bx & 0x7F) as usize, &mut list_size, max_list, scratch)?;
+                    if !self.has_dyn_priority {
+                        if let Some(parts) = scratch.block.inline_parts_mut() {
+                            let (ibuf, ibuf_len, ihdrs, ihdr_len, iprov) = (parts.buf, parts.buf_len, parts.headers, parts.hdr_len, parts.prov_packed);
+                            let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
+                            let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
+                            let (start_bpos, start_hpos) = (*ibuf_len, *ihdr_len);
+                            let (mut bpos, mut hpos, mut prov) = (start_bpos, start_hpos, *iprov);
+                            let fast_budget = hpos <= 16 && list_size.saturating_add(FIELD_BLOCK_INLINE_BUF - start_bpos + (16 - start_hpos) * HPACK_ENTRY_OVERHEAD) <= max_list;
+                            while pos < block.len() && hpos < 16 {
+                                let bx = block[pos];
+                                if bx <= 0x80 || bx == 0xFF { break; }
+                                let idx = (bx & 0x7F) as usize;
+                                let (total, nlen, flags) = if idx <= STATIC_TABLE.len() {
+                                    let m = STATIC_META_U32[idx];
+                                    let total = ((m >> 18) & 0x3F) as usize;
+                                    if total > FIELD_BLOCK_INLINE_BUF - bpos { break; }
+                                    if !fast_budget { list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD); ensure!(list_size <= max_list, H2Error::HeaderListTooLarge); }
+                                    let o = (m & 0xFFF) as usize;
+                                    ibuf[bpos..bpos + 32].copy_from_slice(&STATIC_PACKED.0[o..o + 32]);
+                                    (total, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8)
+                                } else {
+                                    let dyn_idx = idx - STATIC_TABLE.len() - 1;
+                                    ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
+                                    let e = entries[top.wrapping_sub(dyn_idx) & mask];
+                                    let total = (e.name_len + e.val_len) as usize;
+                                    if total > FIELD_BLOCK_INLINE_BUF - bpos { break; }
+                                    if !fast_budget { list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD); ensure!(list_size <= max_list, H2Error::HeaderListTooLarge); }
+                                    copy_short_padded(ibuf, bpos, dyn_buf, e.off as usize, total);
+                                    (total, e.name_len as usize, e.meta & 0x0F)
+                                };
+                                ihdrs[hpos] = SpanHeader { name: Span { off: bpos as u32, len: nlen as u32 }, value: Span { off: (bpos + nlen) as u32, len: (total - nlen) as u32 } };
+                                prov |= PROV_PACK[(flags & 0x0F) as usize] << hpos;
+                                bpos += total; hpos += 1; pos += 1;
+                            }
+                            if fast_budget { list_size += (bpos - start_bpos) + (hpos - start_hpos) * HPACK_ENTRY_OVERHEAD; }
+                            (*ibuf_len, *ihdr_len, *iprov) = (bpos, hpos, prov);
+                            if pos == block.len() || block[pos] <= 0x80 || block[pos] == 0xFF { continue; }
+                        }
                     }
+                    self.decode_indexed_run_slow(block, &mut pos, &mut list_size, max_list, scratch)?;
                     continue;
                 }
                 if (b & 0x80) != 0 {
@@ -433,7 +483,7 @@ impl HpackDecoder {
                     let (off, nlen, _) = STATIC_PACKED.1[index];
                     let nl = nlen as usize;
                     ensure!(nl <= max_kv_bytes, H2Error::HeaderListTooLarge);
-                    (scratch.block.append_bytes(&STATIC_PACKED.0[off as usize..off as usize + nl]), STATIC_PROV_FLAGS[index] & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), false)
+                    (scratch.block.append_bytes_padded(&STATIC_PACKED.0, off as usize, nl), STATIC_PROV_FLAGS[index] & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), false)
                 } else if index == 0 {
                     let (span, n, nf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv_bytes).map_err(map_str_err)?;
                     pos += n;
@@ -445,7 +495,7 @@ impl HpackDecoder {
                 } else {
                     let (padded, off, _, nlen, meta) = self.dynamic.get_entry_padded(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
                     ensure!(nlen <= max_kv_bytes, H2Error::HeaderListTooLarge);
-                    (scratch.block.append_bytes(&padded[off..off + nlen]), meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), (meta & DYN_META_IS_PRIORITY) != 0)
+                    (scratch.block.append_bytes_padded(padded, off, nlen), meta & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), (meta & DYN_META_IS_PRIORITY) != 0)
                 };
                 let (val_span, n, vf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv_bytes - name_span.len as usize).map_err(map_str_err)?;
                 pos += n;
