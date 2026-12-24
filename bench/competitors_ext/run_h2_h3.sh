@@ -10,7 +10,7 @@ BUILD_DIR="${CACHE_DIR}/build"
 RESULT_DIR="${CACHE_DIR}/results"
 
 H2_COMPETITORS=(nghttp2 ls-hpack h2o hyperium-h2 ntex-h2 xitca-web)
-H3_COMPETITORS=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn)
+H3_COMPETITORS=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn s2n-quic)
 ALL_COMPETITORS=("${H2_COMPETITORS[@]}" "${H3_COMPETITORS[@]}")
 
 PROTOCOL="all"
@@ -30,7 +30,7 @@ Options:
   --protocol <h2|h3|all>      Protocol suite to run (default: all).
   --only <csv>                Comma-separated subset of external competitors.
                               Valid H2: nghttp2,ls-hpack,h2o,hyperium-h2,ntex-h2,xitca-web
-                              Valid H3: nghttp3,ls-qpack,quiche,hyperium-h3,h2o-h3,quicly,ngtcp2,lsquic,quinn
+                              Valid H3: nghttp3,ls-qpack,quiche,hyperium-h3,h2o-h3,quicly,ngtcp2,lsquic,quinn,s2n-quic
   --offline                   Reuse previously fetched sources without network access.
   --save-baseline <path>      Write deterministic JSON baseline snapshot to <path>.
   --compare-baseline <path>   Compare current run against baseline JSON at <path>.
@@ -47,7 +47,7 @@ source "${SCRIPT_DIR}/common.sh"
 competitor_protocol() {
     case "$1" in
         nghttp2|ls-hpack|h2o|hyperium-h2|ntex-h2|xitca-web) echo "h2" ;;
-        nghttp3|ls-qpack|quiche|hyperium-h3|h2o-h3|quicly|ngtcp2|lsquic|quinn) echo "h3" ;;
+        nghttp3|ls-qpack|quiche|hyperium-h3|h2o-h3|quicly|ngtcp2|lsquic|quinn|s2n-quic) echo "h3" ;;
         *) return 1 ;;
     esac
 }
@@ -146,18 +146,32 @@ build_and_run_c_h2_h3() {
             ;;
         h2o-h3)
             local ptls_qint="${BUILD_DIR}/h2o_ptls_quicint.c"
-            "${PYTHON_BIN}" - "${src}/deps/picotls/lib/picotls.c" "${ptls_qint}" <<'PY'
+            local h3_frame_c="${BUILD_DIR}/h2o_h3_read_frame.c"
+            "${PYTHON_BIN}" - "${src}/deps/picotls/lib/picotls.c" "${ptls_qint}" "${src}/lib/http3/common.c" "${h3_frame_c}" <<'PY'
 import sys
-text = open(sys.argv[1], "r", encoding="utf-8").read()
-start = text.index("uint64_t ptls_decode_quicint(")
-end = text.index("\n}\n", start) + 3
-open(sys.argv[2], "w", encoding="utf-8").write(f'#include "picotls.h"\n{text[start:end]}')
+ptext = open(sys.argv[1], "r", encoding="utf-8").read()
+pstart = ptext.index("uint64_t ptls_decode_quicint(")
+pend = ptext.index("\n}\n", pstart) + 3
+open(sys.argv[2], "w", encoding="utf-8").write(f'#include "picotls.h"\n{ptext[pstart:pend]}')
+ctext = open(sys.argv[3], "r", encoding="utf-8").read()
+fstart = ctext.index("int h2o_http3_read_frame(")
+fend = ctext.index("\n}\n", fstart) + 3
+open(sys.argv[4], "w", encoding="utf-8").write(
+    '#include "h2o/http3_common.h"\n'
+    '#include "picotls.h"\n'
+    '#include "quicly.h"\n'
+    '#define H2O_PROBE(...) ((void)0)\n'
+    '#undef PTLS_LOG\n'
+    '#define PTLS_LOG(...) ((void)0)\n'
+    'const char h2o_http3_err_frame_too_large[] = "HTTP/3 frame is too large";\n'
+    + ctext[fstart:fend]
+)
 PY
             echo "[build] h2o-h3 (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -I"${SCRIPT_DIR}/common" -I"${src}/include" \
                 -I"${src}/deps/klib" -I"${src}/deps/picotls/include" -I"${src}/deps/quicly/include" \
                 -I"${src}/deps/picohttpparser" -I"${src}/deps/yrmcds" -I"${src}/deps/cloexec" -I"${src}/deps/golombset" \
-                "${SCRIPT_DIR}/h2o-h3/bench.c" "${ptls_qint}" "${src}/lib/http3/qpack.c" "${src}/lib/http2/hpack.c" \
+                "${SCRIPT_DIR}/h2o-h3/bench.c" "${ptls_qint}" "${h3_frame_c}" "${src}/lib/http3/qpack.c" "${src}/lib/http2/hpack.c" \
                 "${src}/lib/http2/frame.c" "${src}/lib/common/memory.c" "${src}/lib/common/string.c" \
                 "${src}/lib/common/token.c" "${src}/lib/common/url.c" "${src}/lib/common/file.c" \
                 "${src}/lib/core/headers.c" -o "${bin}"
@@ -218,9 +232,43 @@ PY
                 "${src}/lib/ngtcp2_pcg.c" "${src}/lib/ngtcp2_unreachable.c" "${src}/lib/ngtcp2_vec.c" -o "${bin}"
             ;;
         lsquic)
+            local lsquic_hdr_c="${BUILD_DIR}/lsquic_ietf_v1_hdr.c"
+            "${PYTHON_BIN}" - "${src}/src/liblsquic/lsquic_parse_ietf_v1.c" "${lsquic_hdr_c}" <<'PY'
+import sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+b2h_start = text.index("static const enum header_type bits2ht[4]")
+b2h_end = text.index("\n};\n", text.index("static const enum header_type bits2ht_v2[4]", b2h_start)) + 4
+long_start = text.index("int\nlsquic_ietf_v1_parse_packet_in_long_begin")
+long_end = text.index("\n}\n", long_start) + 3
+short_start = text.index("int\nlsquic_ietf_v1_parse_packet_in_short_begin")
+short_end = text.index("\n}\n", short_start) + 3
+out = f"""/* Auto-extracted from pinned litespeedtech/lsquic (lsquic_parse_ietf_v1.c), zero BoringSSL deps. */
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/queue.h>
+#include "lsquic.h"
+#include "lsquic_types.h"
+#include "lsquic_int_types.h"
+#include "lsquic_packet_common.h"
+#include "lsquic_packet_ietf.h"
+#include "lsquic_packet_in.h"
+#include "lsquic_parse.h"
+#include "lsquic_parse_common.h"
+#include "lsquic_varint.h"
+#include "lsquic_version.h"
+#define MIN_INITIAL_DCID_LEN 8
+#define vint_read lsquic_varint_read
+{text[b2h_start:b2h_end]}
+{text[long_start:long_end]}
+{text[short_start:short_end]}
+"""
+open(sys.argv[2], "w", encoding="utf-8").write(out)
+PY
             echo "[build] lsquic (${CC_BIN} -O3 -march=native)..." >&2
             "${CC_BIN}" -O3 -march=native -I"${SCRIPT_DIR}/common" -I"${src}/src/liblsquic" -I"${src}/include" \
-                "${SCRIPT_DIR}/lsquic/bench.c" "${src}/src/liblsquic/lsquic_varint.c" -o "${bin}"
+                "${SCRIPT_DIR}/lsquic/bench.c" "${lsquic_hdr_c}" "${src}/src/liblsquic/lsquic_varint.c" \
+                "${src}/src/liblsquic/lsquic_version.c" -o "${bin}"
             ;;
         nghttp2|nghttp3)
             if [[ -z "${CMAKE_BIN}" ]]; then
@@ -339,44 +387,83 @@ PY
             "${PYTHON_BIN}" - "${src}/quinn-proto/src/packet.rs" "${proj}/src/packet_hdr.rs" <<'PY'
 import sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
-start = text.index("    /// Decode a plain header from given buffer")
-end = text.index("\n            match LongHeaderType::from_byte(first)? {", start)
-end = text.index("\n                LongHeaderType::Retry =>", end)
-decode_snippet = text[start:end]
-module = """// Auto-extracted QUIC header decode from pinned quinn-rs/quinn (quinn-proto/src/packet.rs), zero TLS deps.
-use std::io::Cursor;
+hdr_dec_start = text.index("    /// Decode a plain header from given buffer")
+hdr_dec_end = text.index("\n/// Header of an Initial packet, before decryption", hdr_dec_start)
+hdr_decode_impl = text[hdr_dec_start:hdr_dec_end]
+pih_start = hdr_dec_end
+pih_end = text.index("\n#[derive(Clone, Debug)]\npub(crate) struct InitialHeader", pih_start)
+pih_struct = text[pih_start:pih_end]
+cid_parser_start = text.index("pub struct FixedLengthConnectionIdParser")
+cid_parser_end = text.index("\n/// Long packet type including non-uniform cases", cid_parser_start)
+cid_parser_block = text[cid_parser_start:cid_parser_end]
+lht_start = cid_parser_end
+lht_end = text.index("\n/// Packet decode error", lht_start)
+lht_block = text[lht_start:lht_end]
+module = f"""// Auto-extracted upstream QUIC header decode from pinned quinn-rs/quinn (quinn-proto/src/packet.rs), zero TLS deps.
+use std::io;
+use std::ops::Range;
 use bytes::Buf;
-use crate::coding::BufExt;
+use crate::coding::{{BufExt, UnexpectedEnd}};
+
 const LONG_HEADER_FORM: u8 = 0x80;
 const FIXED_BIT: u8 = 0x40;
 const SPIN_BIT: u8 = 0x20;
-pub fn decode_header(buf: &mut Cursor<&[u8]>, short_cid_len: usize) -> Result<usize, ()> {
-    let first = buf.get::<u8>().map_err(|_| ())?;
-    if first & FIXED_BIT == 0 { return Err(()); }
-    if first & LONG_HEADER_FORM == 0 {
-        let spin = usize::from(first & SPIN_BIT != 0);
-        if buf.remaining() < short_cid_len { return Err(()); }
-        buf.advance(short_cid_len);
-        Ok(1 + short_cid_len + spin)
-    } else {
-        let version = buf.get::<u32>().map_err(|_| ())?;
-        let dcid_len = buf.get::<u8>().map_err(|_| ())? as usize;
-        if buf.remaining() < dcid_len { return Err(()); }
-        buf.advance(dcid_len);
-        let scid_len = buf.get::<u8>().map_err(|_| ())? as usize;
-        if buf.remaining() < scid_len { return Err(()); }
-        buf.advance(scid_len);
-        let token_len = buf.get_var().map_err(|_| ())? as usize;
-        if token_len > buf.remaining() { return Err(()); }
-        buf.advance(token_len);
-        let len = buf.get_var().map_err(|_| ())? as usize;
-        Ok((version as usize).wrapping_add(dcid_len).wrapping_add(scid_len).wrapping_add(len).wrapping_add(1))
-    }
-}
+const MAX_CID_SIZE: usize = 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionId {{
+    len: u8,
+    bytes: [u8; MAX_CID_SIZE],
+}}
+impl ConnectionId {{
+    pub fn len(&self) -> usize {{ self.len as usize }}
+    pub fn from_buf(buf: &mut dyn Buf, len: usize) -> Self {{
+        debug_assert!(len <= MAX_CID_SIZE);
+        let mut res = Self {{ len: len as u8, bytes: [0; MAX_CID_SIZE] }};
+        buf.copy_to_slice(&mut res.bytes[..len]);
+        res
+    }}
+    pub fn decode_long(r: &mut impl Buf) -> Option<Self> {{
+        let len = usize::from(r.get::<u8>().ok()?);
+        if len > MAX_CID_SIZE || r.remaining() < len {{
+            return None;
+        }}
+        Some(Self::from_buf(r, len))
+    }}
+}}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum PacketDecodeError {{
+    UnsupportedVersion {{ src_cid: ConnectionId, dst_cid: ConnectionId, version: u32 }},
+    InvalidHeader(&'static str),
+}}
+impl From<UnexpectedEnd> for PacketDecodeError {{
+    fn from(_: UnexpectedEnd) -> Self {{ Self::InvalidHeader("unexpected end of packet") }}
+}}
+
+#[derive(Clone, Debug)]
+pub enum Header {{
+    Initial(ProtectedInitialHeader),
+    Long {{ ty: LongType, dst_cid: ConnectionId, src_cid: ConnectionId, len: u64, version: u32 }},
+    Retry {{ dst_cid: ConnectionId, src_cid: ConnectionId, version: u32 }},
+    Short {{ spin: bool, dst_cid: ConnectionId }},
+    VersionNegotiate {{ random: u8, dst_cid: ConnectionId, src_cid: ConnectionId }},
+}}
+
+impl Header {{
+{hdr_decode_impl}
+{pih_struct}
+{cid_parser_block}
+{lht_block}
 """
-assert "LONG_HEADER_FORM" in decode_snippet and "get_var()" in decode_snippet
 open(sys.argv[2], "w", encoding="utf-8").write(module)
 PY
+            [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
+            ;;
+        s2n-quic)
+            mkdir -p "${proj}/common" "${proj}/quic"
+            cp -R "${src}/common/s2n-codec" "${proj}/common/s2n-codec"
+            cp -R "${src}/quic/s2n-quic-core" "${proj}/quic/s2n-quic-core"
             [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
             ;;
     esac
@@ -458,7 +545,7 @@ main() {
         fi
         case "${comp}" in
             ls-hpack|ls-qpack|h2o|h2o-h3|nghttp2|nghttp3|quicly|ngtcp2|lsquic) build_and_run_c_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
-            quiche|hyperium-h3|hyperium-h2|ntex-h2|xitca-web|quinn) build_and_run_rust_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
+            quiche|hyperium-h3|hyperium-h2|ntex-h2|xitca-web|quinn|s2n-quic) build_and_run_rust_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
         esac
     done
 

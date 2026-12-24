@@ -103,7 +103,7 @@ items! {
     }
     pub fn init_baseline_cli(binary: &str) -> Option<(BaselineCli, Option<BenchReport>)> {
         let cli = parse_baseline_args(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.help { return (eprintln!("Usage: {binary} [OPTIONS]\n\nOptions:\n{}", baseline_usage_options()), None).1; }
+        if cli.help { return (println!("Usage: {binary} [OPTIONS]\n\nOptions:\n{}", baseline_usage_options()), None).1; }
         Some((cli.clone(), preload_baseline(&cli, binary).unwrap_or_else(die_arg)))
     }
     #[derive(Debug, Clone, Default)] pub struct ProtoCli { pub tsv: bool, pub export_payloads: Option<PathBuf>, pub base: BaselineCli }
@@ -122,7 +122,7 @@ items! {
     }
     pub fn init_proto_cli(binary: &str) -> Option<(ProtoCli, Option<BenchReport>)> {
         let cli = parse_proto_args(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.base.help { return (eprintln!("Usage: {binary} [OPTIONS]\n\nOptions:\n  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n  --export-payloads <dir>       Export binary wire payloads + manifest.tsv to <dir>.\n{}", baseline_usage_options()), None).1; }
+        if cli.base.help { return (println!("Usage: {binary} [OPTIONS]\n\nOptions:\n  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n  --export-payloads <dir>       Export binary wire payloads + manifest.tsv to <dir>.\n{}", baseline_usage_options()), None).1; }
         let pre = preload_baseline(&cli.base, binary).unwrap_or_else(die_arg);
         Some((cli, pre))
     }
@@ -130,7 +130,12 @@ items! {
         let Some((cli, pre)) = init_proto_cli(binary) else { return };
         let (p, mut r) = (build(), TableRunner::new(binary, !cli.tsv && !cli.base.json, label_w, timing::EXT_WARMUP, timing::EXT_ROUND, timing::EXT_ROUNDS, timing::EXT_BATCH));
         verify(&p);
-        if let Some(dir) = &cli.export_payloads { export(dir, &p).unwrap_or_else(die_arg); }
+        if let Some(dir) = &cli.export_payloads {
+            export(dir, &p).unwrap_or_else(die_arg);
+            if !cli.tsv && !cli.base.has_baseline_flags() {
+                return;
+            }
+        }
         run(&mut r, &p);
         let tsv = cli.tsv.then(|| format_tsv_simple(&r.report));
         finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), tsv.as_deref());

@@ -9,7 +9,7 @@ source "${SCRIPT_DIR}/run_h2_h3.sh"
 
 # Test 1: sources.json pins valid 40-hex commit SHAs for all H2 & H3 competitors
 EXPECTED_H2=(nghttp2 ls-hpack h2o hyperium-h2 ntex-h2 xitca-web)
-EXPECTED_H3=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn)
+EXPECTED_H3=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn s2n-quic)
 
 for comp in "${EXPECTED_H2[@]}" "${EXPECTED_H3[@]}"; do
     src_key="${comp}"
@@ -30,9 +30,10 @@ python3 -B - "${SCRIPT_DIR}/sources.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 deferred = {d["name"]: d for d in data.get("deferred_competitors", [])}
-for req in ("pingora", "uWebSockets-h2", "google-quiche", "proxygen", "msquic", "mvfst", "s2n-quic"):
+for req in ("pingora", "uWebSockets-h2", "google-quiche", "proxygen", "msquic", "mvfst"):
     assert req in deferred, f"missing deferred_competitors entry: {req}"
     assert deferred[req].get("reason") and deferred[req].get("notes"), f"incomplete deferral rationale for {req}"
+assert "s2n-quic" not in deferred, "s2n-quic should be promoted out of deferred_competitors"
 PY
 pass "sources.json documents explicit deferral rationale for H2 & Wave-2 H3 stacks"
 
@@ -96,16 +97,52 @@ for harness in h2o/bench.c common/h2_harness.rs; do
     if ! grep -q 'frame_header_decode' "${SCRIPT_DIR}/${harness}"; then
         fail "H2 harness ${harness} must benchmark 9-byte frame_header_decode"
     fi
+    if ! grep -q 'frame_header_encode' "${SCRIPT_DIR}/${harness}"; then
+        fail "H2 harness ${harness} must benchmark 9-byte frame_header_encode"
+    fi
 done
-for harness in quiche/src/main.rs quinn/src/main.rs quicly/bench.c ngtcp2/bench.c lsquic/bench.c; do
+if ! grep -q 'h2o_http2_encode_frame_header' "${SCRIPT_DIR}/h2o/bench.c"; then
+    fail "h2o/bench.c must invoke upstream h2o_http2_encode_frame_header for frame_header_encode"
+fi
+if grep -q '16_384' "${SCRIPT_DIR}/hyperium-h2/src/main.rs"; then
+    fail "hyperium-h2/src/main.rs must not pass 16_384 HeaderMap capacity to frame::Headers::load"
+fi
+if ! grep -q 'h2-validate' "${SCRIPT_DIR}/common/h2_harness.rs" || ! grep -q 'val_hpack' "${SCRIPT_DIR}/common/h2_harness.rs"; then
+    fail "common/h2_harness.rs must route h2-validate / hpack_validate through RFC 9113 validator"
+fi
+for harness in hyperium-h2/src/main.rs ntex-h2/src/main.rs xitca-web/src/main.rs; do
+    if ! grep -q 'load_hpack' "${SCRIPT_DIR}/${harness}"; then
+        fail "H2 harness ${harness} must invoke upstream load_hpack for RFC 9113 hpack_validate parity"
+    fi
+done
+for harness in quiche/src/main.rs quinn/src/main.rs quicly/bench.c ngtcp2/bench.c lsquic/bench.c s2n-quic/src/main.rs; do
     if ! grep -q 'quic_initial_header_decode' "${SCRIPT_DIR}/${harness}" || ! grep -q 'quic_short_header_decode' "${SCRIPT_DIR}/${harness}"; then
         fail "QUIC harness ${harness} must benchmark quic_initial_header_decode and quic_short_header_decode"
     fi
 done
-pass "H2/H3 harnesses enforce workload parity and cover encode, frame header, and QUIC header rows"
+if grep -q 'fn decode_header(' "${SCRIPT_DIR}/quinn/src/main.rs" || ! grep -q 'packet_hdr::Header::decode' "${SCRIPT_DIR}/quinn/src/main.rs"; then
+    fail "quinn/src/main.rs must invoke upstream packet_hdr::Header::decode (no hand-written stub)"
+fi
+if ! grep -q 'lsquic_ietf_v1_parse_packet_in_long_begin' "${SCRIPT_DIR}/lsquic/bench.c" || \
+   ! grep -q 'lsquic_ietf_v1_parse_packet_in_short_begin' "${SCRIPT_DIR}/lsquic/bench.c"; then
+    fail "lsquic/bench.c must invoke upstream lsquic_ietf_v1_parse_packet_in_{long,short}_begin"
+fi
+if grep -q 'bench_run_named_payload_loaded.*"marb-h3-frame-data-large"' "${SCRIPT_DIR}/nghttp3/bench.c"; then
+    fail "nghttp3/bench.c must not run stateful nghttp3_conn_read_stream2() on stateless marb-h3-frame-data-large"
+fi
+if ! grep -q 'h2o_http3_read_frame' "${SCRIPT_DIR}/h2o-h3/bench.c" || ! grep -q '"h3-validate"' "${SCRIPT_DIR}/h2o-h3/bench.c"; then
+    fail "h2o-h3/bench.c must use upstream h2o_http3_read_frame and restrict h2o_qpack_parse_request to h3-validate"
+fi
+if ! grep -q '(end - p) < need' "${SCRIPT_DIR}/ngtcp2/bench.c"; then
+    fail "ngtcp2/bench.c must bounds-check varint width before calling ngtcp2_get_varint"
+fi
+if ! grep -q 'VarInt::decode' "${SCRIPT_DIR}/s2n-quic/src/main.rs" || ! grep -q 'ProtectedPacket::decode' "${SCRIPT_DIR}/s2n-quic/src/main.rs"; then
+    fail "s2n-quic/src/main.rs must invoke upstream VarInt::decode and ProtectedPacket::decode"
+fi
+pass "H2/H3 harnesses enforce workload parity, anti-stub checks, and cover encode, frame header, and QUIC header rows"
 
 # Test 2a: All standalone Rust harnesses match root [profile.release] (opt-level=3, lto="fat", codegen-units=1)
-for comp in quiche hyperium-h3 hyperium-h2 ntex-h2 xitca-web quinn; do
+for comp in quiche hyperium-h3 hyperium-h2 ntex-h2 xitca-web quinn s2n-quic; do
     if [[ ! -f "${SCRIPT_DIR}/${comp}/Cargo.toml" || ! -f "${SCRIPT_DIR}/${comp}/src/main.rs" ]]; then
         fail "missing standalone Rust harness files for ${comp}"
     fi
@@ -128,14 +165,16 @@ for sym in 'frame::Data::load' 'frame::Headers::load' 'frame::Settings::load' 'f
 done
 pass "hyperium-h2 copies and invokes upstream frame payload decoders"
 
-# Test 2a3: h2bench exports hpack_validate and h3bench exports qpack_req_secure_raw
-if ! grep -q '"hpack_validate"' "${SCRIPT_DIR}/../src/bin/h2bench.rs"; then
-    fail "h2bench.rs must export hpack_validate"
+# Test 2a3: h2bench exports hpack_validate & frame_header_encode; h3bench exports qpack_req_secure_raw & h3-validate
+if ! grep -q '"hpack_validate"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+   ! grep -q '"frame_header_encode"' "${SCRIPT_DIR}/../src/bin/h2bench.rs"; then
+    fail "h2bench.rs must export hpack_validate and frame_header_encode"
 fi
 if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"marb-h3-qpack-req-secure"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"h3-validate"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"marb-h3-frame-data-large"' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
-    fail "h3bench.rs must export qpack_req_secure_raw while preserving marb-h3-qpack-req-secure and marb-h3-frame-data-large"
+    fail "h3bench.rs must export qpack_req_secure_raw (h3), marb-h3-qpack-req-secure (h3-validate), and marb-h3-frame-data-large"
 fi
 pass "h2bench.rs and h3bench.rs export required parity payloads"
 

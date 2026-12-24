@@ -228,6 +228,17 @@
       "language": "rust",
       "capabilities": ["quic-varint", "quic-header"],
       "notes": "Quinn pure-Rust QUIC implementation from مصادر3.txt (benchmarked via standalone zero-TLS quinn/ harness)."
+    },
+    {
+      "name": "s2n-quic",
+      "protocol": "h3",
+      "repo": "aws/s2n-quic",
+      "url": "https://github.com/aws/s2n-quic.git",
+      "ref": "21651ab57b6030b52120c57754f3425a88ee9fb6",
+      "fetch_mode": "git",
+      "language": "rust",
+      "capabilities": ["quic-varint", "quic-header"],
+      "notes": "AWS s2n-quic pure-Rust QUIC codec (quic/s2n-quic-core + common/s2n-codec, zero crypto/TLS deps) from مصادر3.txt."
     }
   ],
   "deferred_competitors": [
@@ -279,14 +290,6 @@
       "url": "https://github.com/meta/mvfst.git",
       "reason": "wave2_heavy_cpp_folly_stack",
       "notes": "Deferred (Wave-2): requires C++20, folly, fizz, and heavy Meta build dependencies."
-    },
-    {
-      "name": "s2n-quic",
-      "protocol": "h3",
-      "repo": "aws/s2n-quic",
-      "url": "https://github.com/aws/s2n-quic.git",
-      "reason": "wave2_heavy_crypto_workspace",
-      "notes": "Deferred (Wave-2): tightly coupled multi-crate QUIC workspace with aws-lc-rs/s2n-tls crypto dependencies."
     }
   ]
 }

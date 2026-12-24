@@ -19,13 +19,13 @@ CHUNK_PAYLOAD_ORDER = ["chunk-small", "chunk-large"]
 H2_PAYLOAD_ORDER = [
     "hpack-decode-req", "hpack_static", "hpack_literal_huffman", "hpack_warm_dyn",
     "hpack_encode_literal_huffman", "hpack_encode_warm_dyn", "hpack_validate",
-    "h2-frame-decode", "frame_header_decode", "e2e_h2_conn", "h2_stress_multistream",
+    "h2-frame-decode", "frame_header_decode", "frame_header_encode", "e2e_h2_conn", "h2_stress_multistream",
 ]
 H3_PAYLOAD_ORDER = [
     "marb-h3-qpack-req-secure", "qpack_req_secure_raw", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn",
     "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate",
     "marb-h3-frame-data-large", "h3_frame_header_decode",
-    "quic_varint_decode", "quic_initial_header_decode", "quic_short_header_decode", "e2e_h3_conn",
+    "quic_varint_decode", "quic_initial_header_decode", "quic_short_header_decode", "e2e_h3_conn", "h3_stress_multistream",
 ]
 
 HEAD_PARSER_ORDER = [
@@ -39,7 +39,7 @@ CHUNK_PARSER_ORDER = [
 ]
 RANGE_PARSER_ORDER = ["marb-norm+range", "marb-lazy+range", "httparse+range", "http-range-header"]
 H2_PARSER_ORDER = ["marb-h2", "nghttp2", "ls-hpack", "h2o", "hyperium-h2", "ntex-h2", "xitca-web"]
-H3_PARSER_ORDER = ["marb-h3", "nghttp3", "ls-qpack", "quiche", "hyperium-h3", "h2o-h3", "quicly", "ngtcp2", "lsquic", "quinn"]
+H3_PARSER_ORDER = ["marb-h3", "nghttp3", "ls-qpack", "quiche", "hyperium-h3", "h2o-h3", "quicly", "ngtcp2", "lsquic", "quinn", "s2n-quic"]
 
 KIND_ORDER = ["head", "chunked", "range", "h2", "h3"]
 PAYLOAD_ORDERS = {"head": HEAD_PAYLOAD_ORDER, "chunked": CHUNK_PAYLOAD_ORDER, "h2": H2_PAYLOAD_ORDER, "h3": H3_PAYLOAD_ORDER}
@@ -280,7 +280,7 @@ def group_rows_by_payload(rows, preferred_order):
 
 
 def print_markdown_report(rows):
-    print("# marbhttp vs All 10 Competitors Unified Benchmark")
+    print("# marbhttp Unified Competitor Benchmark")
     print(
         "Methodology: 30ms warmup + 5 rounds x 60ms (64-call inner batching, median ns/iter). "
         "Ratio = competitor / marb (>1.00x means marbhttp is faster)."

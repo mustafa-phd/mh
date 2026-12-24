@@ -51,15 +51,48 @@ items! {
             Self { hdr, hdr_bytes, indexed_block, lit_block, warm_init, dyn_block, mixed_init, mixed_req_block, req_headers_kv: encode_kv_headers(REQ_HEADERS), frame_seq_wire, stream_wire, stress_wire }
         }
     }
-    fn run_stress_conn(wire: &[u8], cfg: H2Config) -> usize {
-        let (mut conn, mut pos, mut acc) = (H2Connection::new(cfg), 0, 0usize);
-        while pos < wire.len() {
-            let (ev, n) = conn.feed_frame(&wire[pos..]).unwrap();
-            pos += n;
-            acc += match ev { H2Event::RequestHeaders { head, .. } => head.header_count, H2Event::Data { data, .. } => data.len(), _ => unreachable!() };
+    const STRESS_RESET_ITERS: usize = 64;
+    struct StressRunner { conn: H2Connection, cfg: H2Config, wire: Vec<u8>, stream_slots: Vec<(usize, u32)>, iters: usize, next_sid: u32 }
+    impl StressRunner {
+        fn new(wire: &[u8], cfg: H2Config) -> Self {
+            let cfg = if cfg.max_concurrent_streams < (STRESS_RESET_ITERS * 8) as u32 {
+                cfg.with_max_concurrent_streams((STRESS_RESET_ITERS * 8) as u32)
+            } else {
+                cfg
+            };
+            let (mut pos, mut slots) = (0usize, Vec::with_capacity(16));
+            while pos + 9 <= wire.len() {
+                let h = FrameHeader::decode(&wire[pos..pos + 9]).unwrap();
+                if h.stream_id != 0 {
+                    slots.push((pos + 5, (h.stream_id - 1) / 2));
+                }
+                pos += 9 + h.length as usize;
+            }
+            Self { conn: H2Connection::new(cfg), cfg, wire: wire.to_vec(), stream_slots: slots, iters: 0, next_sid: 1 }
         }
-        pos + acc
+        fn step(&mut self) -> usize {
+            if self.iters >= STRESS_RESET_ITERS {
+                self.conn = H2Connection::new(self.cfg);
+                self.iters = 0;
+                self.next_sid = 1;
+            }
+            let base = self.next_sid;
+            for &(off, slot) in &self.stream_slots {
+                let sid = (base + slot * 2) & 0x7fff_ffff;
+                self.wire[off..off + 4].copy_from_slice(&sid.to_be_bytes());
+            }
+            self.next_sid += 16;
+            self.iters += 1;
+            let (mut pos, mut acc) = (0, 0usize);
+            while pos < self.wire.len() {
+                let (ev, n) = self.conn.feed_frame(black_box(&self.wire[pos..])).unwrap();
+                pos += n;
+                acc += match ev { H2Event::RequestHeaders { head, .. } => head.header_count, H2Event::Data { data, .. } => data.len(), _ => unreachable!() };
+            }
+            pos + acc
+        }
     }
+    fn run_stress_conn(wire: &[u8], cfg: H2Config) -> usize { StressRunner::new(wire, cfg).step() }
     fn decode_frame_seq(wire: &[u8]) -> usize {
         let (mut pos, mut acc) = (0, 0usize);
         while pos < wire.len() {
@@ -134,7 +167,8 @@ items! {
             let (ev2, n2) = e2e_conn.feed_frame(black_box(&e2e_wire[n1..])).unwrap();
             match (ev1, ev2) { (H2Event::RequestHeaders { head, .. }, H2Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() }
         });
-        r.run("h2_stress_multistream", "stress 8-stream interleaved H2Connection", p.stress_wire.len(), 1, || run_stress_conn(black_box(&p.stress_wire), h2_cfg));
+        let mut stress_runner = StressRunner::new(&p.stress_wire, h2_cfg);
+        r.run("h2_stress_multistream", "stress 8-stream interleaved H2Connection", p.stress_wire.len(), 1, || stress_runner.step());
         r.run("h2c_detect_preface", "h2c detect_cleartext_protocol (preface)", CLIENT_PREFACE.len(), 16, || usize::from(detect_cleartext_protocol(black_box(CLIENT_PREFACE)) == CleartextProtocol::H2cPriorKnowledge));
         r.run("h2c_detect_http1", "h2c detect_cleartext_protocol (HTTP/1.1)", HTTP1_UPGRADE.len(), 16, || usize::from(detect_cleartext_protocol(black_box(HTTP1_UPGRADE)) == CleartextProtocol::Http1));
         r.run("h2c_upgrade", "h2c upgrade e2e (HTTP/1.1 -> H2Connection)", HTTP1_UPGRADE.len(), 1, || { let (c, h, n) = H2Connection::from_h2c_upgrade(h2_cfg, black_box(HTTP1_UPGRADE)).unwrap(); n + h.header_count + c.remote_initial_window_size() as usize });
@@ -150,6 +184,7 @@ items! {
             ("h2-encode", "hpack_encode_warm_dyn", "h2_hpack_encode_dyn.bin", &p.req_headers_kv, Some(&p.req_headers_kv), REQ_HEADERS.len()),
             ("h2-frame", "h2-frame-decode", "h2_frame_decode.bin", &p.frame_seq_wire, None, 4),
             ("h2-frame", "frame_header_decode", "h2_frame_header.bin", &p.hdr_bytes, None, 1),
+            ("h2-frame", "frame_header_encode", "h2_frame_header_encode.bin", &p.hdr_bytes, None, 1),
             ("h2-conn", "e2e_h2_conn", "h2_e2e_conn.bin", &p.stream_wire, None, 2),
             ("h2-conn", "h2_stress_multistream", "h2_stress_multistream.bin", &p.stress_wire, None, 16),
         ])
@@ -167,9 +202,18 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("marb_h2_export_{}", std::process::id()));
             export_h2_payloads(&dir, &H2Payloads::build()).unwrap();
             let man = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
-            assert!(man.contains("hpack-decode-req") && man.contains("hpack_warm_dyn") && man.contains("hpack_validate") && man.contains("h2-frame-decode"));
-            assert!(dir.join("h2_hpack_decode_req.bin.init").exists() && dir.join("h2_hpack_warm_dyn.bin.init").exists() && dir.join("h2_hpack_validate.bin").exists());
+            assert!(man.contains("hpack-decode-req") && man.contains("hpack_warm_dyn") && man.contains("hpack_validate") && man.contains("h2-frame-decode") && man.contains("frame_header_encode"));
+            assert!(dir.join("h2_hpack_decode_req.bin.init").exists() && dir.join("h2_hpack_warm_dyn.bin.init").exists() && dir.join("h2_hpack_validate.bin").exists() && dir.join("h2_frame_header_encode.bin").exists());
             let _ = std::fs::remove_dir_all(&dir);
+        }
+        #[test] fn h2_stress_runner_resets_every_64_iterations() {
+            let p = H2Payloads::build();
+            let exp = p.stress_wire.len() + 8 * (REQ_HEADERS.len() + 64);
+            let mut sr = StressRunner::new(&p.stress_wire, H2Config::new());
+            for _ in 0..(STRESS_RESET_ITERS + 2) {
+                assert_eq!(sr.step(), exp);
+            }
+            assert_eq!(sr.iters, 2);
         }
         #[test] fn h2bench_records_required_keys_and_valid_json() {
             let (p, mut r) = (H2Payloads::build(), TableRunner::new("h2bench", false, 44, Duration::ZERO, Duration::from_micros(100), 1, 1));

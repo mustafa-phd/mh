@@ -110,12 +110,12 @@ static size_t decode_h3_frame_header_once(void *vctx) {
     H2oH3FrameCtx *ctx = (H2oH3FrameCtx *)vctx;
     const uint8_t *src = ctx->buf;
     const uint8_t *end = ctx->buf + ctx->len;
-    uint64_t ty = ptls_decode_quicint(&src, end);
-    uint64_t flen = ptls_decode_quicint(&src, end);
-    if (ty == UINT64_MAX || flen == UINT64_MAX) {
+    h2o_http3_read_frame_t frame;
+    const char *err_desc = NULL;
+    if (h2o_http3_read_frame(&frame, 0, H2O_HTTP3_STREAM_TYPE_REQUEST, 65536, &src, end, &err_desc) != 0) {
         return 0;
     }
-    return (size_t)ty + (size_t)flen + (size_t)(src - ctx->buf);
+    return (size_t)frame.type + (size_t)frame.length + (size_t)(src - ctx->buf);
 }
 
 static size_t decode_h3_frames_once(void *vctx) {
@@ -124,13 +124,18 @@ static size_t decode_h3_frames_once(void *vctx) {
     const uint8_t *end = ctx->buf + ctx->len;
     size_t acc = 0, frames = 0;
     while (src < end) {
-        uint64_t ty = ptls_decode_quicint(&src, end);
-        uint64_t flen = ptls_decode_quicint(&src, end);
-        if (ty == UINT64_MAX || flen == UINT64_MAX || (uint64_t)(end - src) < flen) {
+        h2o_http3_read_frame_t frame;
+        const char *err_desc = NULL;
+        if (h2o_http3_read_frame(&frame, 0, H2O_HTTP3_STREAM_TYPE_REQUEST, 65536, &src, end, &err_desc) != 0) {
             return 0;
         }
-        src += flen;
-        acc += (size_t)ty + (size_t)flen;
+        if (frame.type == H2O_HTTP3_FRAME_TYPE_DATA) {
+            if ((uint64_t)(end - src) < frame.length) {
+                return 0;
+            }
+            src += frame.length;
+        }
+        acc += (size_t)frame.type + (size_t)frame.length;
         frames++;
     }
     if (ctx->expected_frames != 0 && frames != ctx->expected_frames) {
@@ -150,12 +155,9 @@ int main(int argc, char **argv) {
 
     H2oQpackCtx qctx;
     memset(&qctx, 0, sizeof(qctx));
+    /* h2o_qpack_parse_request() performs full RFC 9114 request validation; run it strictly on validated h3-validate rows. */
     for (size_t i = 0; i < count; i++) {
-        if (strcmp(payloads[i].kind, "h3") != 0 && strcmp(payloads[i].kind, "h3-validate") != 0) {
-            continue;
-        }
-        if (strcmp(payloads[i].name, "qpack_static") == 0) {
-            bench_emit_skipped("h3", payloads[i].name, "h2o-h3", payloads[i].wire_bytes, "requires_authority_pseudo");
+        if (strcmp(payloads[i].kind, "h3-validate") != 0) {
             continue;
         }
         if (init_qpack_ctx(&qctx) != 0) {
