@@ -113,7 +113,7 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     for win in [1usize, 3, 7, 17] {
         eq!(drive_ch(ch_w, c, win).unwrap() => exp.clone(); drive_ip(ch_w, c, win).unwrap() => exp.clone(); drive_uni(&mut SecureBodyDecoder::new(F::Chunked, c).unwrap(), ch_w, win, false).unwrap() => exp.clone());
     }
-    let abusive_150: Vec<u8> = (0..150).flat_map(|_| [b"1;".as_slice(), &[b'e'; 1024], b"\r\nX\r\n"].concat()).chain(*b"0\r\n\r\n").collect();
+    let abusive_150: Vec<u8> = (0..150).flat_map(|_| [b"1;".as_slice(), &[b'e'; 1023], b"\r\nX\r\n"].concat()).chain(*b"0\r\n\r\n").collect();
     let cl33 = [(b"Content-Length".as_slice(), b"33".as_slice())];
     eq!(
         decode_secure_chunked_with(&abusive_150, &c, |_| {}) => Err(E::MalformedChunkExtension);
@@ -395,14 +395,16 @@ fn secure_no_duplicate_trailer_cb_and_combined_ext_budget() {
     let mut sdec = SecureBodyDecoder::new(Framing::Chunked, cfg).unwrap();
     let (serr, sseen) = drive_trl_err(&mut sdec, &wire, |d, b, cb| d.step_with_trailers(b, cb));
     assert_unique_names(&sseen);
-    let (cfg8, ok8) = (C::new().with_max_extension(8), b"5    ;1234\r\nhello\r\n0\r\n\r\n");
+    let (cfg8, ok8) = (C::new().with_max_extension(8), b"5    ;123\r\nhello\r\n0\r\n\r\n");
     eq!(
         serr => E::OverheadTooLarge; sdec.step_with_trailers(b"0\r\n\r\n", |_| panic!("latched error must not invoke callback")) => Err(E::OverheadTooLarge);
         decode_secure_chunked_with(ok8, &cfg8, |_| {}) => Ok(ok8.len()); drive_ch(ok8, cfg8, 1).unwrap().0.as_slice() => b"hello".as_slice(); drive_ip(ok8, cfg8, 1).unwrap().0.as_slice() => b"hello".as_slice();
         SecureTrailerIter::new(b"X-Ok: 1\r\nX-Ctl: \x01\r\n", cfg).collect::<Result<Vec<_>, _>>() => Err(E::TrailerMalformedValue);
     );
-    all_err(b"5    ;12345\r\nhello\r\n0\r\n\r\n", cfg8, E::MalformedChunkExtension);
+    all_err(b"5    ;1234\r\nhello\r\n0\r\n\r\n", cfg8, E::MalformedChunkExtension);
     all_err(b"5    ;a\r\nhello\r\n0\r\n\r\n", C::new().with_max_extension(4), E::MalformedChunkExtension);
+    all_err(b"1;\r\nX\r\n0\r\n\r\n", C::new().with_max_extension(0), E::MalformedChunkExtension);
+    all_err(b"1;a\r\nX\r\n0\r\n\r\n", C::new().with_max_extension(1), E::MalformedChunkExtension);
     for_cases!(
         |raw: &[u8], exp| { assert_eq!(validate_trailers(raw, &cfg), exp); };
         b"", Ok(()); b"X-Very-Long-Trailer-Name-2026: ok\r\nX-Bang!Dot.Star*: ok\r\n", Ok(()); b"X-Short: ok\r\nX-Tail-Ctl: a\x07b\r\n", Err(E::TrailerMalformedValue);
@@ -464,4 +466,44 @@ fn cycle20_wave1_secure_budgets_o1_allowlist_size_hint_keepalive_and_resumable()
         SecureBodyDecoder::from_response_headers([(b"Connection".as_slice(), b"close".as_slice())], 1, 204, M::Other, def).unwrap().can_keep_alive() => false;
         SecureBodyDecoder::from_response_headers([(b"Connection".as_slice(), b"keep-alive".as_slice())], 0, 204, M::Other, def).unwrap().can_keep_alive() => true;
     );
+}
+
+#[test]
+fn cycle20_wave4_security_parity_allowlist_overflow_inplace_and_expect100() {
+    let (def, lenient) = (C::new(), C::new().with_strict_no_underscores(false));
+    for bad in [b"T_E".as_slice(), b"Keep_Alive", b"Proxy_Connection"] {
+        eq!(framing_from_secure_request_headers([(bad, b"1".as_slice())], 1, &lenient) => Err(E::FramingConflict); validate_trailers(&[bad, b": 1\r\n"].concat(), &lenient) => Err(E::TrailerFramingHeader));
+    }
+    const TOO_MANY: &[&[u8]] = &[b"X-A00", b"X-A01", b"X-A02", b"X-A03", b"X-A04", b"X-A05", b"X-A06", b"X-A07", b"X-A08", b"X-A09", b"X-A10", b"X-A11", b"X-A12", b"X-A13", b"X-A14", b"X-A15", b"X-A16"];
+    const WITH_ETAG: &[&[u8]] = &[b"ETag", b"X-A00", b"X-A01", b"X-A02", b"X-A03", b"X-A04", b"X-A05", b"X-A06", b"X-A07", b"X-A08", b"X-A09", b"X-A10", b"X-A11", b"X-A12", b"X-A13", b"X-A14", b"X-A15", b"X-A16"];
+    let (ov, mut buf, mut buf2) = (TrailerAllowlist::from_slice(WITH_ETAG), [0u8; 64], [0u8; 64]);
+    let (pairs, mut s) = ([(b"ETag".as_slice(), b"ok".as_slice()), (b"X-Forbidden".as_slice(), b"no".as_slice())], SliceSink::new(&mut buf));
+    let mut rt = ChunkedEncoder::with_config(def).with_compiled_allowlist(TrailerAllowlist::try_from_slice(&[b"ETag".as_slice()]).unwrap()).resumable_trailers(&pairs).unwrap();
+    assert!(ov.is_overflowed() && !ov.contains(b"ETag") && !ov.contains(b"X-A00"));
+    eq!(
+        SecureEncodePolicy::new(def).try_with_trailer_allowlist(TOO_MANY) => Err(EE::ForbiddenTrailer); ChunkedEncoder::with_config(def).try_with_trailer_allowlist(TOO_MANY).map(|_| ()) => Err(EE::ForbiddenTrailer);
+        BodyEncoder::with_config(F::Chunked, def).try_with_trailer_allowlist(TOO_MANY).map(|_| ()) => Err(EE::ForbiddenTrailer);
+        ChunkedEncoder::with_config(def).with_trailer_allowlist(WITH_ETAG).finish_with_trailers([(b"ETag".as_slice(), b"1".as_slice())], &mut SliceSink::new(&mut buf2)) => Err(EE::ForbiddenTrailer);
+        rt.step(&mut s) => Err(EE::ForbiddenTrailer); s.as_slice().len() => 0; rt.wire_written() => 0;
+    );
+    let (trl_wire, ip_wire) = (b"0\r\nX-A: 1234567890\r\nX-B: 1234567890\r\n\r\n", b"5\r\nhello\r\n0\r\nETag: 1111111111\r\nX-Two: 2222222222\r\n\r\n");
+    for win in [1usize, 4, 9, usize::MAX] {
+        eq!(drive_ch(trl_wire, C::new().with_max_trailer_line(16), win) => Err(E::MalformedTrailer); drive_ch(trl_wire, C::new().with_max_total_trailer_bytes(30), win) => Err(E::MalformedTrailer));
+    }
+    eq!(
+        drive_ip_trl(ip_wire, def, 20) => (b"hello".to_vec(), ip_wire.len(), vec![(b"ETag".to_vec(), b"1111111111".to_vec()), (b"X-Two".to_vec(), b"2222222222".to_vec())]);
+        SecureInPlaceChunkedDecoder::new(def).step_with_trailers(&mut b"0\r\nContent-Length: 1\r\n\r\n".to_vec(), |_| {}) => Err(E::TrailerFramingHeader);
+    );
+    let mut d = SecureBodyDecoder::from_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Content-Length", b"5"), (b"Expect", b"100-Continue")], 1, def).unwrap();
+    assert!(d.expects_100_continue() && d.needs_100_continue());
+    d.mark_100_continue_sent();
+    let mut d2 = SecureBodyDecoder::from_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Content-Length", b"5"), (b"Expect", b"100-continue")], 1, def).unwrap();
+    eq!(d.expects_100_continue() => true; d.needs_100_continue() => false; d2.step(b"he") => Ok(Step::Data { data: b"he", consumed: 2 }); d2.expects_100_continue() => true; d2.needs_100_continue() => false);
+    let mut req100 = mk_req(Some(4), false);
+    req100.expect_100_continue = true;
+    let (d3, d4) = (
+        SecureBodyDecoder::from_secure_outcome(&req100, def).unwrap(),
+        SecureBodyDecoder::from_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Content-Length", b"5"), (b"Expect", b"100-continue")], 0, def).unwrap(),
+    );
+    assert!(d3.expects_100_continue() && d3.needs_100_continue() && !d4.expects_100_continue() && !d4.needs_100_continue());
 }

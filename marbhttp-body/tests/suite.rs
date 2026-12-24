@@ -29,7 +29,7 @@ fn parse_raw_http_head(raw: &[u8]) -> (u8, u16, Vec<SpanHeader>, usize) {
 }
 
 fn abusive(n: usize, term: bool) -> Vec<u8> {
-    let mut b: Vec<u8> = (0..n).flat_map(|_| [b"1;".as_slice(), &[b'e'; 1024], b"\r\nX\r\n"].concat()).collect();
+    let mut b: Vec<u8> = (0..n).flat_map(|_| [b"1;".as_slice(), &[b'e'; 1023], b"\r\nX\r\n"].concat()).collect();
     if term {
         b.extend_from_slice(b"0\r\n\r\n");
     }
@@ -211,7 +211,7 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         }
         [v.as_slice(), &pad_trl(t - 11 - v.len()), b"\r\n"].concat()
     };
-    let (mut d, pad, mut cur) = (ChunkedDecoder::new(c_ov), [abusive(99, false).as_slice(), b"1;", &[b'e'; 419], b"\r\nX\r\n"].concat(), 0);
+    let (mut d, pad, mut cur) = (ChunkedDecoder::new(c_ov), [abusive(99, false).as_slice(), b"1;", &[b'e'; 518], b"\r\nX\r\n"].concat(), 0);
     while cur < pad.len() {
         match d.step(&pad[cur..]).unwrap() {
             Step::Data { consumed, .. } | Step::Incomplete { consumed } => cur += consumed,
@@ -688,10 +688,14 @@ fn no_duplicate_trailer_cb_on_overhead_error() {
 
 #[test]
 fn chunk_extension_combined_bws_budget() {
-    let (cfg8, ok8) = (BodyConfig::new().with_max_extension(8), b"5    ;1234\r\nhello\r\n0\r\n\r\n");
+    let (cfg8, ok8) = (BodyConfig::new().with_max_extension(8), b"5    ;123\r\nhello\r\n0\r\n\r\n");
     eq!(decode_chunked_with(ok8, &cfg8, |_| {}) => Ok(ok8.len()); drive_ch(ok8, cfg8, 1).unwrap().0.as_slice() => b"hello".as_slice(); drive_ip(ok8, cfg8, 1).unwrap().0.as_slice() => b"hello".as_slice(); decode_chunked_in_place(&mut ok8.to_vec(), &cfg8).unwrap().decoded_len => 5);
-    all_err(b"5    ;12345\r\nhello\r\n0\r\n\r\n", cfg8, E::MalformedChunkExtension);
+    all_err(b"5    ;1234\r\nhello\r\n0\r\n\r\n", cfg8, E::MalformedChunkExtension);
     all_err(b"5    ;a\r\nhello\r\n0\r\n\r\n", BodyConfig::new().with_max_extension(4), E::MalformedChunkExtension);
+    all_err(b"1;\r\nX\r\n0\r\n\r\n", BodyConfig::new().with_max_extension(0), E::MalformedChunkExtension);
+    all_err(b"1;a\r\nX\r\n0\r\n\r\n", BodyConfig::new().with_max_extension(1), E::MalformedChunkExtension);
+    all_err(b"1;a\r\nX\r\n1;a\r\nY\r\n0\r\n\r\n", BodyConfig::new().with_max_extension(2).with_max_total_ext_bytes(3), E::MalformedChunkExtension);
+    assert_eq!(decode_chunked_with(b"1;a\r\nX\r\n0\r\n\r\n", &BodyConfig::new().with_max_extension(2), |_| {}), Ok(13));
 }
 
 #[test]
@@ -851,4 +855,30 @@ fn cycle20_wave1_authoritative_keep_alive_and_resumable_trailers() {
         eq!(wire.as_slice() => b"5\r\nhello\r\n0\r\nX-One: 1111\r\nX-Two: 222222\r\n\r\n".as_slice(); rt.wire_written() => 33; enc.is_finished() => true; drive_ch(&wire, BodyConfig::new(), 5).unwrap().0 => b"hello".to_vec());
     }
     assert_eq!(BodyEncoder::new(F::ContentLength(0)).resumable_trailers(&trls).err(), Some(EncodeError::InvalidFraming));
+}
+
+#[test]
+fn cycle20_wave4_atomic_resumable_split_trl_inplace_and_expect100() {
+    let (bad_trls, mut buf) = ([(b"X-Ok".as_slice(), b"good".as_slice()), (b"X-Bad\r\n".as_slice(), b"v".as_slice())], [0u8; 64]);
+    let (mut rt1, mut rt2, mut s) = (ResumableTrailerEncoder::new(&bad_trls), ResumableTrailerEncoder::new(&bad_trls), SliceSink::new(&mut buf));
+    eq!(rt1.step(&mut s) => Err(EE::InvalidTrailerName); s.as_slice().len() => 0; rt1.wire_written() => 0; rt2.next_vectored().map(|_| ()) => Err(EE::InvalidTrailerName); rt2.wire_written() => 0);
+    let (trl_wire, cfg_line, cfg_tot) = (b"0\r\nX-A: 1234567890\r\nX-B: 1234567890\r\n\r\n", BodyConfig::new().with_max_trailer_line(14), BodyConfig::new().with_max_total_trailer_bytes(30));
+    for win in [1usize, 3, 7, 15, usize::MAX] {
+        eq!(drive_ch(trl_wire, cfg_line, win) => Err(E::MalformedTrailer); drive_ch(trl_wire, cfg_tot, win) => Err(E::MalformedTrailer));
+    }
+    let ip_wire = b"5\r\nhello\r\n0\r\nX-One: 1111111111\r\nX-Two: 2222222222\r\nX-Three: 3333333\r\n\r\n";
+    let exp_trls = vec![(b"X-One".to_vec(), b"1111111111".to_vec()), (b"X-Two".to_vec(), b"2222222222".to_vec()), (b"X-Three".to_vec(), b"3333333".to_vec())];
+    for cap in [20usize, 24, 32, 128] {
+        assert_eq!(drive_ip_trl(ip_wire, BodyConfig::new(), cap), (b"hello".to_vec(), ip_wire.len(), exp_trls.clone()));
+    }
+    let (cfg, raw100) = (BodyConfig::new(), b"POST / HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
+    let mut d = BodyDecoder::from_request_headers([("Content-Length", b"5".as_slice()), ("Expect", b"100-Continue")], 1, cfg).unwrap();
+    assert!(d.expects_100_continue() && d.needs_100_continue());
+    d.mark_100_continue_sent();
+    let mut d2 = BodyDecoder::from_request_headers([("Content-Length", b"5".as_slice()), ("Expect", b"100-continue")], 1, cfg).unwrap();
+    eq!(d.expects_100_continue() => true; d.needs_100_continue() => false; d2.step(b"he") => Ok(Step::Data { data: b"he", consumed: 2 }); d2.expects_100_continue() => true; d2.needs_100_continue() => false);
+    d2.reset(F::ContentLength(5)).unwrap();
+    let (v, _, h, _) = parse_raw_http_head(raw100);
+    let (d3, d4) = (BodyDecoder::from_request_span_headers(raw100, &h, v, cfg).unwrap(), BodyDecoder::from_request_headers([("Content-Length", b"5".as_slice()), ("Expect", b"100-continue")], 0, cfg).unwrap());
+    assert!(!d2.expects_100_continue() && !d2.needs_100_continue() && d3.expects_100_continue() && d3.needs_100_continue() && !d4.expects_100_continue() && !d4.needs_100_continue());
 }

@@ -165,3 +165,26 @@ pub fn overhead_trl_wire() -> Vec<u8> {
     w.extend_from_slice(b"0\r\nX-Alpha: 0123456789abcdef\r\nX-Beta: 0123456789abcdef\r\n\r\n");
     w
 }
+
+pub fn drive_ip_trl<P: BodyPolicy<Error: Debug>>(w: &[u8], c: P, cap: usize) -> TrlRun {
+    let (mut d, mut work, mut body, mut trls, mut src, mut tot) = (InPlaceChunkedDecoder::new(c), Vec::new(), Vec::new(), Vec::new(), 0, 0);
+    loop {
+        if src < w.len() && work.len() < cap {
+            let n = (src + cap - work.len()).min(w.len());
+            work.extend_from_slice(&w[src..n]);
+            src = n;
+        }
+        match d.step_with_trailers(&mut work, |t| trls.push((t.name.to_vec(), t.value.to_vec()))).unwrap() {
+            InPlaceStep::Incomplete { written, consumed } => {
+                body.extend_from_slice(&work[..written]);
+                work.drain(..consumed);
+                tot += consumed;
+            }
+            InPlaceStep::End { written, consumed, trailers_start, trailers_end } => {
+                assert_eq!(trailers_start, trailers_end);
+                body.extend_from_slice(&work[..written]);
+                return (body, tot + consumed, trls);
+            }
+        }
+    }
+}
