@@ -80,7 +80,7 @@ use core::mem::MaybeUninit;
 use marbhttp_header::span::{parse_headers_uninit, Header as SpanHeader, RequestN, ResponseN};
 use marbhttp_header::Header as SliceHeader;
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17};
-use marbhttp_header_secure::{bail_if, compact_items, doc_enum, doc_struct, doc_struct_enum, parse_content_length, te_chunked, trim_ows, SecureOutcome, SecureResponseOutcome, HEX_LUT, TE_TOKEN_CHARS};
+use marbhttp_header_secure::{bail_if, compact_items, doc_enum, doc_struct, doc_struct_enum, trim_ows, FramingState, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome, HEX_LUT, TE_TOKEN_CHARS};
 
 pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
@@ -92,6 +92,10 @@ compact_items! {
     #[doc(hidden)] #[macro_export] macro_rules! define_body_error {
         ($(#[$em:meta])* $name:ident { $($(#[$vm:meta])* $v:ident => $msg:literal),* $(,)? }) => {
             $(#[$em])* #[repr(u8)] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum $name { $($(#[$vm])* $v),* }
+            impl $name {
+                #[doc(hidden)] #[inline(always)] pub const fn _to_u8(self) -> u8 { self as u8 }
+                #[doc(hidden)] #[inline(always)] pub const fn _from_u8(v: u8) -> Option<Self> { const T: &[$name] = &[$($name::$v),*]; if (v as usize) < T.len() { Some(T[v as usize]) } else { None } }
+            }
             impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$v => $msg),* }) } }
             impl core::error::Error for $name {}
         };
@@ -112,6 +116,8 @@ compact_items! {
             impl $crate::BodyPolicy for $cfg {
                 type Error = $err;
                 #[inline(always)] fn limits(&self) -> (u64, usize, bool) { (self.max_body, self.max_extension, self.strict_crlf) }
+                #[inline(always)] fn encode_error(err: &$err) -> u8 { err._to_u8() }
+                #[inline(always)] fn decode_error(code: u8) -> $err { <$err>::_from_u8(code).unwrap_or_else(|| <$err>::from($crate::BodyError::FramingConflict)) }
                 #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { (self.max_trailers, self.max_trailer_line) }
                 #[inline(always)] fn trailer_line(&self, $b: &[u8], $p: usize, $nc: usize) -> Result<Option<(usize, usize, usize)>, $err> { let $s1 = self; $trl }
                 #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<false, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, |_| {}) }
@@ -644,10 +650,7 @@ macro_rules! define_chunked_wrapper {
             /// Returns a copy of the decoder's configuration.
             #[inline(always)] pub const fn config(&self) -> P { self.config }
             /// Verifies that the body has reached a valid end-of-stream state on EOF.
-            #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> {
-                if self.core.is_errored() { return Err(P::Error::from(self.core.latched_error())); }
-                self.is_done().then_some(()).ok_or_else(|| P::Error::from(BE::Incomplete))
-            }
+            #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { self.core.finish_eof::<P>() }
             $($step)*
         }
     };
@@ -695,7 +698,6 @@ compact_items! {
     const SZ_HEX: u8 = 0; const SZ_PRE_SEMI_BWS: u8 = 1; const SZ_EXT_PRE_NAME: u8 = 2; const SZ_EXT_NAME: u8 = 3;
     const SZ_EXT_POST_NAME_BWS: u8 = 4; const SZ_EXT_PRE_VAL: u8 = 5; const SZ_EXT_VAL_TOK: u8 = 6; const SZ_EXT_QUOTED: u8 = 7;
     const SZ_EXT_QUOTED_ESC: u8 = 8; const SZ_EXT_POST_QUOTED: u8 = 9; const SZ_EXT_POST_VAL_BWS: u8 = 10; const SZ_CR: u8 = 11;
-    const BE_TABLE: [BE; 10] = [BE::Incomplete, BE::MalformedChunkSize, BE::ChunkSizeOverflow, BE::MalformedChunkExtension, BE::MissingChunkTerminator, BE::MalformedTrailer, BE::BodyTooLarge, BE::MalformedContentLength, BE::FramingConflict, BE::OverheadTooLarge];
 
     #[doc(hidden)] #[inline(always)] pub const fn starts_with_crlf(s: &[u8]) -> bool { s.len() >= 2 && u16::from_le_bytes([s[0], s[1]]) == CRLF_U16 }
     /// Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`.
@@ -750,6 +752,10 @@ compact_items! {
         #[inline(always)] fn scan_trailers_fast(&self, _buf: &[u8], _pos: usize, _cnt: usize, _lim: usize) -> Option<(usize, usize)> { None }
         /// Optional SIMD fast path validating a complete trailer block and delivering parsed trailers to `on_trl`.
         #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, _buf: &'a [u8], _pos: usize, _cnt: usize, _lim: usize, _on_trl: &mut dyn FnMut(Trailer<'a>)) -> Option<(usize, usize)> { None }
+        /// Encodes a policy error as a compact `u8` tag for terminal latching.
+        #[doc(hidden)] #[inline(always)] fn encode_error(_err: &Self::Error) -> u8 { BE::MalformedTrailer as u8 }
+        /// Decodes a latched `u8` tag back into `Self::Error`.
+        #[doc(hidden)] #[inline(always)] fn decode_error(code: u8) -> Self::Error { Self::Error::from(BE::_from_u8(code).unwrap_or(BE::FramingConflict)) }
     }
 
     /// Shared SIMD trailer fast-path wrapper checking `strict_crlf`, `cnt == 0`, and overhead `lim`.
@@ -1023,7 +1029,6 @@ compact_items! {
     }
 
     #[derive(Clone, Debug)] struct ChunkedPullCore { remaining: u64, total: u64, read: u64, trailer_cursor: u32, trailer_count: u32, state: ChunkPullState, scan_phase: u8, hex_digits: u8 }
-    #[inline(always)] const fn u8_to_be(v: u8) -> BE { if (v as usize) < BE_TABLE.len() { BE_TABLE[v as usize] } else { BE::FramingConflict } }
     #[inline(always)] fn pack_hdr_cache(buf: &[u8], hdr: usize, sz: usize) -> u64 {
         if (4..=6).contains(&hdr) && (0x10..=0xFFFF).contains(&sz) && buf.len() >= 4 { (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64) | (((hdr - 4) as u64) << 32) | ((sz as u64) << 34) } else { 0 }
     }
@@ -1033,10 +1038,12 @@ compact_items! {
         #[inline(always)] fn reset(&mut self) { *self = Self::new(); }
         #[inline(always)] fn is_done(&self) -> bool { self.state == PS::Done }
         #[inline(always)] fn is_errored(&self) -> bool { self.state == PS::Errored }
-        #[inline(always)] fn latched_error(&self) -> BE { u8_to_be(self.scan_phase) }
-        #[inline(always)] fn pull_trailers<'a, P: BodyPolicy>(&mut self, policy: &P, buf: &'a [u8], ts: usize) -> Result<Step<'a>, P::Error> { self.pull_trailers_inner::<false, P, _>(policy, buf, ts, |_| {}) }
+        #[inline(always)] fn latched_error<P: BodyPolicy>(&self) -> P::Error { P::decode_error(self.scan_phase) }
+        #[inline(always)] fn finish_eof<P: BodyPolicy>(&mut self) -> Result<(), P::Error> {
+            if self.is_errored() { Err(self.latched_error::<P>()) } else if self.is_done() { Ok(()) } else { Err(self.latch_be::<P>(BE::Incomplete)) }
+        }
         #[inline(always)] fn pull_trailers_in_place<P: BodyPolicy>(&mut self, policy: &P, b: &[u8], w: usize, read: usize, ds: usize) -> Result<InPlaceStep, P::Error> {
-            Ok(match self.pull_trailers(policy, &b[read..], ds - read)? {
+            Ok(match self.pull_trailers_inner::<false, P, _>(policy, &b[read..], ds - read, |_| {})? {
                 Step::End { trailers, consumed } => InPlaceStep::End { written: w, consumed: read + consumed, trailers_start: ds, trailers_end: ds + trailers.len() },
                 Step::Incomplete { consumed } => InPlaceStep::Incomplete { written: w, consumed: read + consumed },
                 Step::Data { .. } => unreachable!(),
@@ -1051,8 +1058,8 @@ compact_items! {
             if let Some(step) = self.step_fast(buf, policy.max_body()) { return Ok(step); }
             self.step_slow_inner::<true, P, F>(buf, policy, on_trailer)
         }
-        #[cold] #[inline(never)] fn latch_be<E: From<BE>>(&mut self, e: BE) -> E { (self.state, self.scan_phase) = (PS::Errored, e as u8); E::from(e) }
-        #[cold] #[inline(never)] fn latch_err<E>(&mut self, e: E, fallback: BE) -> E { (self.state, self.scan_phase) = (PS::Errored, fallback as u8); e }
+        #[cold] #[inline(never)] fn latch_err<P: BodyPolicy>(&mut self, e: P::Error) -> P::Error { (self.state, self.scan_phase) = (PS::Errored, P::encode_error(&e)); e }
+        #[inline(always)] fn latch_be<P: BodyPolicy>(&mut self, e: BE) -> P::Error { self.latch_err::<P>(P::Error::from(e)) }
 
         /// Strict O(n) incremental chunk-size + chunk-extension scanner for fragmented streaming feeds.
         #[cold] #[inline(never)] fn scan_size_incremental<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
@@ -1111,12 +1118,12 @@ compact_items! {
         }
         #[inline(always)] fn commit_advance(&mut self, adv: usize) -> R<usize> { self.read += adv as u64; (!overhead_exceeded(self.read, self.total)).then_some(adv).ok_or(BE::OverheadTooLarge) }
         #[inline(always)] fn finish_crlf(&mut self, base: usize, after: &[u8]) -> usize { let hit = starts_with_crlf(after); self.state = if hit { PS::Size } else { PS::DataCrlf }; base + usize::from(hit) * 2 }
-        #[inline(always)] fn crlf_step<'a, P: BodyPolicy>(&mut self, s: &'a [u8], st: bool) -> Result<Option<&'a [u8]>, P::Error> {
+        #[inline(always)] fn crlf_step<'a>(&mut self, s: &'a [u8], st: bool) -> R<Option<&'a [u8]>> {
             match consume_crlf(s, st) {
                 Ok(rest) => { self.state = PS::Size; Ok(Some(rest)) }
-                Err(true) if overhead_exceeded(self.read.saturating_add(s.len() as u64), self.total) => Err(P::Error::from(BE::OverheadTooLarge)),
+                Err(true) if overhead_exceeded(self.read.saturating_add(s.len() as u64), self.total) => Err(BE::OverheadTooLarge),
                 Err(true) => Ok(None),
-                Err(false) => Err(P::Error::from(BE::MissingChunkTerminator)),
+                Err(false) => Err(BE::MissingChunkTerminator),
             }
         }
 
@@ -1124,13 +1131,13 @@ compact_items! {
             let lim = trailer_overhead_limit(self.read.saturating_add(buf.len() as u64), self.total, self.read);
             let done_end = |s: &mut Self, te, consumed| {
                 let nr = s.read.saturating_add(consumed as u64);
-                if overhead_exceeded(nr, s.total) { return Err(s.latch_be(BE::OverheadTooLarge)); }
+                if overhead_exceeded(nr, s.total) { return Err(s.latch_be::<P>(BE::OverheadTooLarge)); }
                 (s.trailer_cursor, s.trailer_count, s.remaining, s.read, s.state) = (0, 0, 0, nr, PS::Done);
                 Ok(Step::End { trailers: if STREAM { &[] } else { &buf[ts..te] }, consumed })
             };
             let done_inc = |s: &mut Self, adv: usize, rem: u64, cur: usize, cnt: usize| {
                 let nr = s.read.saturating_add(adv as u64);
-                if overhead_exceeded(nr.saturating_add((buf.len() - adv) as u64), s.total) { return Err(s.latch_be(BE::OverheadTooLarge)); }
+                if overhead_exceeded(nr.saturating_add((buf.len() - adv) as u64), s.total) { return Err(s.latch_be::<P>(BE::OverheadTooLarge)); }
                 (s.trailer_cursor, s.trailer_count, s.remaining, s.read) = (cur as u32, cnt as u32, rem, nr);
                 Ok(Step::Incomplete { consumed: adv })
             };
@@ -1144,14 +1151,14 @@ compact_items! {
                 let from = (self.remaining as usize).min(lim_s.len());
                 let rel = scan_bytes_swar::<false>(&lim_s[from..]);
                 let (adv, cur) = if STREAM { (pos, 0) } else { (ts, self.trailer_cursor as usize) };
-                if rel == usize::MAX { return if s.len() > max_line { Err(self.latch_be(BE::MalformedTrailer)) } else { done_inc(self, adv, lim_s.len() as u64, cur, cnt) }; }
+                if rel == usize::MAX { return if s.len() > max_line { Err(self.latch_be::<P>(BE::MalformedTrailer)) } else { done_inc(self, adv, lim_s.len() as u64, cur, cnt) }; }
                 match consume_crlf(&s[from + rel..], st) {
                     Ok(_) => self.remaining = 0,
                     Err(true) => return done_inc(self, adv, (from + rel) as u64, cur, cnt),
-                    Err(false) => return Err(self.latch_be(BE::MalformedTrailer)),
+                    Err(false) => return Err(self.latch_be::<P>(BE::MalformedTrailer)),
                 }
             }
-            let (done, next_pos, next_cnt) = match scan_trailers(policy, buf, pos, cnt, lim, &mut on_trailer) { Ok(v) => v, Err(e) => return Err(self.latch_err(e, BE::MalformedTrailer)) };
+            let (done, next_pos, next_cnt) = match scan_trailers(policy, buf, pos, cnt, lim, &mut on_trailer) { Ok(v) => v, Err(e) => return Err(self.latch_err::<P>(e)) };
             match done {
                 Some((te, consumed)) => done_end(self, te, consumed),
                 None => {
@@ -1168,27 +1175,26 @@ compact_items! {
         }
         #[inline] fn in_place_step_with<P: BodyPolicy>(&mut self, b: &mut [u8], policy: &P) -> Result<InPlaceStep, P::Error> {
             let rw = match self.state {
-                PS::Errored => return Err(P::Error::from(self.latched_error())),
+                PS::Errored => return Err(self.latched_error::<P>()),
                 PS::Size | PS::SizeCont => (0usize, 0usize),
                 PS::Data | PS::DataCrlf => {
                     let take = if self.state == PS::Data {
                         if b.is_empty() { return Ok(InPlaceStep::Incomplete { written: 0, consumed: 0 }); }
                         let t = usize::try_from(self.remaining).map_or(b.len(), |r| b.len().min(r));
                         (self.remaining, self.total) = (self.remaining - t as u64, self.total + t as u64);
-                        if self.remaining != 0 { self.commit_advance(t).map_err(|e| self.latch_be(e))?; return Ok(InPlaceStep::Incomplete { written: t, consumed: t }); }
+                        if self.remaining != 0 { self.commit_advance(t).map_err(|e| self.latch_be::<P>(e))?; return Ok(InPlaceStep::Incomplete { written: t, consumed: t }); }
                         t
                     } else { 0 };
-                    match self.crlf_step::<P>(&b[take..], policy.limits().2).map_err(|e| self.latch_err(e, BE::MissingChunkTerminator))? {
-                        Some(rest) => { let n = b.len() - rest.len(); self.commit_advance(n).map_err(|e| self.latch_be(e))?; (n, take) }
-                        None => { self.state = PS::DataCrlf; if take != 0 { self.commit_advance(take).map_err(|e| self.latch_be(e))?; } return Ok(InPlaceStep::Incomplete { written: take, consumed: take }); }
+                    match self.crlf_step(&b[take..], policy.limits().2).map_err(|e| self.latch_be::<P>(e))? {
+                        Some(rest) => { let n = b.len() - rest.len(); self.commit_advance(n).map_err(|e| self.latch_be::<P>(e))?; (n, take) }
+                        None => { self.state = PS::DataCrlf; if take != 0 { self.commit_advance(take).map_err(|e| self.latch_be::<P>(e))?; } return Ok(InPlaceStep::Incomplete { written: take, consumed: take }); }
                     }
                 }
                 PS::Trailers => return self.pull_trailers_in_place(policy, b, 0, 0, 0),
                 PS::Done => return Ok(InPlaceStep::End { written: 0, consumed: 0, trailers_start: 0, trailers_end: 0 }),
             };
             let res = if (self.read - self.total).saturating_add(b.len() as u64) < 102_400 { self.in_place_size_loop::<false, false, P>(b, rw, policy) } else { self.in_place_size_loop_checked::<false, P>(b, rw, policy) };
-            if res.is_err() && self.state != PS::Errored { (self.state, self.scan_phase) = (PS::Errored, BE::FramingConflict as u8); }
-            res
+            res.map_err(|e| if self.state != PS::Errored { self.latch_err::<P>(e) } else { e })
         }
 
         #[inline(never)] fn step_slow_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
@@ -1212,17 +1218,17 @@ compact_items! {
                 }
             }
             let rem = match self.state {
-                PS::Errored => return Err(P::Error::from(self.latched_error())),
+                PS::Errored => return Err(self.latched_error::<P>()),
                 PS::Data if buf.is_empty() => return Ok(Step::Incomplete { consumed: 0 }),
                 PS::Data => {
                     let take = usize::try_from(self.remaining).map_or(buf.len(), |r| buf.len().min(r));
                     let (data, after) = buf.split_at(take);
                     (self.remaining, self.total) = (self.remaining - take as u64, self.total + take as u64);
                     let adv = if self.remaining != 0 { take } else { self.finish_crlf(take, after) };
-                    return Ok(Step::Data { data, consumed: self.commit_advance(adv).map_err(|e| self.latch_be(e))? });
+                    return Ok(Step::Data { data, consumed: self.commit_advance(adv).map_err(|e| self.latch_be::<P>(e))? });
                 }
                 PS::Size | PS::SizeCont => buf,
-                PS::DataCrlf => match self.crlf_step::<P>(buf, st) { Ok(Some(rest)) => rest, Ok(None) => return Ok(Step::Incomplete { consumed: 0 }), Err(e) => return Err(self.latch_err(e, BE::MissingChunkTerminator)) },
+                PS::DataCrlf => match self.crlf_step(buf, st) { Ok(Some(rest)) => rest, Ok(None) => return Ok(Step::Incomplete { consumed: 0 }), Err(e) => return Err(self.latch_be::<P>(e)) },
                 PS::Trailers => return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 0, on_trailer),
                 PS::Done => return Ok(Step::End { trailers: &[], consumed: 0 }),
             };
@@ -1231,17 +1237,17 @@ compact_items! {
                 Err(BE::Incomplete) => {
                     let pos = buf.len() - rem.len();
                     self.read += pos as u64;
-                    if overhead_exceeded(self.read.saturating_add(rem.len() as u64), self.total) { return Err(self.latch_be(BE::OverheadTooLarge)); }
+                    if overhead_exceeded(self.read.saturating_add(rem.len() as u64), self.total) { return Err(self.latch_be::<P>(BE::OverheadTooLarge)); }
                     return Ok(Step::Incomplete { consumed: pos });
                 }
-                Err(e) => return Err(self.latch_be(e)),
+                Err(e) => return Err(self.latch_be::<P>(e)),
             };
-            if sz > mb - self.total { return Err(self.latch_be(BE::BodyTooLarge)); }
+            if sz > mb - self.total { return Err(self.latch_be::<P>(BE::BodyTooLarge)); }
             let hdr = buf.len() - after_hdr.len();
             if sz == 0 {
                 (self.trailer_cursor, self.trailer_count, self.remaining) = (0, 0, 0);
                 if starts_with_crlf(after_hdr) {
-                    let consumed = self.commit_advance(hdr + 2).map_err(|e| self.latch_be(e))?;
+                    let consumed = self.commit_advance(hdr + 2).map_err(|e| self.latch_be::<P>(e))?;
                     self.state = PS::Done;
                     return Ok(Step::End { trailers: &[], consumed });
                 }
@@ -1250,7 +1256,7 @@ compact_items! {
             }
             let (data, adv) = if sz > after_hdr.len() as u64 {
                 let av = after_hdr.len();
-                if av == 0 { (self.remaining, self.state) = (sz, PS::Data); return Ok(Step::Incomplete { consumed: self.commit_advance(buf.len()).map_err(|e| self.latch_be(e))? }); }
+                if av == 0 { (self.remaining, self.state) = (sz, PS::Data); return Ok(Step::Incomplete { consumed: self.commit_advance(buf.len()).map_err(|e| self.latch_be::<P>(e))? }); }
                 (self.remaining, self.state, self.total) = (sz - av as u64, PS::Data, self.total + av as u64);
                 (after_hdr, buf.len())
             } else {
@@ -1258,7 +1264,7 @@ compact_items! {
                 self.total += rsz as u64;
                 (data, self.finish_crlf(hdr + rsz, after_data))
             };
-            Ok(Step::Data { data, consumed: self.commit_advance(adv).map_err(|e| self.latch_be(e))? })
+            Ok(Step::Data { data, consumed: self.commit_advance(adv).map_err(|e| self.latch_be::<P>(e))? })
         }
 
         #[inline(always)] fn step_fast<'a>(&mut self, buf: &'a [u8], mb: u64) -> Option<Step<'a>> {
@@ -1308,7 +1314,7 @@ compact_items! {
                         set!(read = base + read as u64, total = mb - rem_max);
                         bail_if!(e != BE::Incomplete, P::Error::from(e));
                         if !ONESHOT && read < len && self.state != PS::SizeCont {
-                            if let Err(se) = self.scan_size_incremental(&buf[read..], me, st) { if se != BE::Incomplete { return Err(self.latch_be(se)); } }
+                            if let Err(se) = self.scan_size_incremental(&buf[read..], me, st) { if se != BE::Incomplete { return Err(self.latch_be::<P>(se)); } }
                         }
                         chk_ovh!(base + len as u64, mb - rem_max);
                         return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceStep::Incomplete { written: w, consumed: read }) };
@@ -1358,67 +1364,42 @@ compact_items! {
         }
     }
 
-    #[inline(always)] fn is_chunked_7(v: &[u8]) -> bool {
-        v.len() == 7 && (u32::from_le_bytes([v[0], v[1], v[2], v[3]]) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (u32::from_le_bytes([v[3], v[4], v[5], v[6]]) | 0x2020_2020) == u32::from_le_bytes(*b"nked")
+    #[inline(always)] const fn map_sec_framing_err(e: SecureError) -> BE {
+        match e { SecureError::MalformedContentLength => BE::MalformedContentLength, SecureError::ContentLengthTooLarge => BE::BodyTooLarge, _ => BE::FramingConflict }
     }
 
-    #[cold] #[inline(never)] fn apply_te_slow(v: &[u8], version: u8, allow_te_list: bool, te_seen: &mut bool, is_chunked: &mut bool) -> R<()> {
-        if !allow_te_list {
-            bail_if!(*te_seen || version == 0 || !te_chunked(v, false), BE::FramingConflict);
-            (*te_seen, *is_chunked) = (true, true);
-            return Ok(());
-        }
-        *te_seen = true;
-        bail_if!(version == 0 || *is_chunked || v.is_empty(), BE::FramingConflict);
-        let (mut last, mut cnt) = (b"".as_slice(), 0usize);
-        for t in v.split(|&b| b == b',').map(trim_ows) {
-            bail_if!(t.is_empty() || !t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), BE::FramingConflict);
-            (cnt, last) = (cnt + usize::from(is_chunked_7(t)), t);
-        }
-        let last_chunked = is_chunked_7(last);
-        bail_if!(cnt > 1 || (cnt == 1 && !last_chunked), BE::FramingConflict);
-        *is_chunked |= last_chunked;
-        Ok(())
-    }
-
-    /// Shared Content-Length / Transfer-Encoding accumulator used by both syntax and secure framing classifiers.
-    #[doc(hidden)] #[derive(Default)] pub struct FramingAccum { cl: Option<u64>, te_seen: bool, is_chunked: bool }
+    /// Shared Content-Length / Transfer-Encoding accumulator backed by `marbhttp-header-secure::FramingState`.
+    #[doc(hidden)] pub struct FramingAccum(FramingState);
     impl FramingAccum {
-        /// Returns `true` if any `Transfer-Encoding` header was seen.
-        #[inline(always)] pub const fn te_seen(&self) -> bool { self.te_seen }
+        /// Creates a framing accumulator for request (`!response`) or response (`response`) headers.
+        #[inline(always)] pub fn new(response: bool, allow_te_list: bool, max_body: u64) -> Self {
+            let cfg = SecureConfig::new().with_allow_te_list(allow_te_list).with_max_content_length(max_body).with_strict_no_underscores(false).with_max_name(usize::MAX).with_max_value(usize::MAX);
+            Self(if response { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) })
+        }
         /// Processes one header `(name, val)` if it is `Content-Length` or `Transfer-Encoding`.
-        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8, allow_te_list: bool, max_body: u64) -> R<()> {
-            match name.len() {
-                14 if is_content_length_14(name) => {
-                    bail_if!(self.cl.is_some(), BE::FramingConflict);
-                    let n = parse_content_length(trim_ows(val)).ok_or(BE::MalformedContentLength)?;
-                    bail_if!(n > max_body, BE::BodyTooLarge);
-                    self.cl = Some(n);
-                }
-                17 if is_transfer_encoding_17(name) => {
-                    let v = trim_ows(val);
-                    if version == 1 && !self.te_seen && is_chunked_7(v) { (self.te_seen, self.is_chunked) = (true, true); } else { apply_te_slow(v, version, allow_te_list, &mut self.te_seen, &mut self.is_chunked)?; }
-                }
-                _ => {}
+        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> {
+            if is_content_length_14(name) || is_transfer_encoding_17(name) {
+                self.0.header_pair(name, val, version);
+                if let Some(e) = self.0.error() { return Err(map_sec_framing_err(e)); }
             }
             Ok(())
         }
         /// Finalizes RFC 9112 framing after all headers have been accumulated.
-        #[inline(always)] pub fn finish(self, version: u8, default: Framing) -> R<Framing> {
-            bail_if!(version > 1 || (self.te_seen && (self.cl.is_some() || !self.is_chunked)), BE::FramingConflict);
-            Ok(if self.is_chunked { Framing::Chunked } else { self.cl.map_or(default, Framing::ContentLength) })
+        #[inline(always)] pub fn finish(self, version: u8, status: Option<u16>, default: Framing) -> R<Framing> {
+            let (cl, ch) = self.0.finish_framing(version, status).map_err(map_sec_framing_err)?;
+            decide_framing(cl, ch, default)
         }
     }
 
-    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
-        let mut acc = FramingAccum::default();
-        for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version, allow_te_list, max_body)?; }
-        acc.finish(version, default)
+    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
+        let mut acc = FramingAccum::new(status.is_some(), allow_te_list, max_body);
+        for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version)?; }
+        acc.finish(version, status, default)
     }
 
-    #[inline] fn framing_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
+    #[inline] fn framing_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
         let span = |s: marbhttp_header::span::Span| (s.off as usize).checked_add(s.len as usize).and_then(|e| buf.get(s.off as usize..e)).ok_or(BE::Incomplete);
-        framing_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, default, allow_te_list, max_body)
+        framing_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, status, default, allow_te_list, max_body)
     }
 
     /// Shared RFC 9112 response framing wrapper validating status range, no-body status/method rules, and `CONNECT` 2xx framing.
@@ -1426,22 +1407,22 @@ compact_items! {
         bail_if!(!(100..=999).contains(&code), E::from(BE::FramingConflict));
         let no_body = response_has_no_body(code, method);
         let res = f(if no_body { u64::MAX } else { max_body })?;
-        bail_if!((code < 200 || code == 204 || (matches!(method, RequestMethod::Connect) && code < 300)) && res != Framing::CloseDelimited, E::from(BE::FramingConflict));
+        bail_if!(((code < 200 || code == 204 || (matches!(method, RequestMethod::Connect) && code < 300)) && res != Framing::CloseDelimited) || (code == 304 && res == Framing::Chunked), E::from(BE::FramingConflict));
         Ok(if no_body { Framing::NoBody } else { res })
     }
 
     /// Determines HTTP request body framing from a parsed fixed-capacity span [`RequestN`].
     pub fn framing_from_request<const N: usize>(b: &[u8], r: &RequestN<N>) -> R<Framing> { framing_from_request_with_config(b, r, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP request body framing from a parsed fixed-capacity span [`RequestN`] under `cfg`.
-    pub fn framing_from_request_with_config<const N: usize>(b: &[u8], r: &RequestN<N>, cfg: &BodyConfig) -> R<Framing> { framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::NoBody, cfg.allow_te_list, cfg.max_body) }
+    pub fn framing_from_request_with_config<const N: usize>(b: &[u8], r: &RequestN<N>, cfg: &BodyConfig) -> R<Framing> { framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, None, Framing::NoBody, cfg.allow_te_list, cfg.max_body) }
     /// Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`] and request method.
     pub fn framing_from_response<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod) -> R<Framing> { framing_from_response_with_config(b, r, m, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`], request method, and `cfg`.
-    pub fn framing_from_response_with_config<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod, cfg: &BodyConfig) -> R<Framing> { let hdrs = r.headers.get(..r.count).ok_or(BE::Incomplete)?; wrap_response_framing(r.code, m, cfg.max_body, |lim| framing_from_span_headers_inner(b, hdrs, r.version, Framing::CloseDelimited, cfg.allow_te_list, lim)) }
+    pub fn framing_from_response_with_config<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod, cfg: &BodyConfig) -> R<Framing> { let hdrs = r.headers.get(..r.count).ok_or(BE::Incomplete)?; wrap_response_framing(r.code, m, cfg.max_body, |lim| framing_from_span_headers_inner(b, hdrs, r.version, Some(r.code), Framing::CloseDelimited, cfg.allow_te_list, lim)) }
     /// Determines HTTP body framing from header pairs (`&[Header]` or `(name, value)` iterators), HTTP minor `version`, and fallback `default`.
     pub fn framing_from_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: Framing) -> R<Framing> { framing_from_headers_with_config(headers, version, default, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP body framing from header pairs (`&[Header]` or `(name, value)` iterators), HTTP minor `version`, fallback `default`, and `cfg`.
-    pub fn framing_from_headers_with_config<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, default, cfg.allow_te_list, cfg.max_body) }
+    pub fn framing_from_headers_with_config<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, default, cfg.allow_te_list, cfg.max_body) }
     /// Determines HTTP request body framing from header pairs (`&[Header]` or `(name, value)` iterators) and HTTP minor `version`.
     pub fn framing_from_request_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8) -> R<Framing> { framing_from_headers_with_config(headers, version, Framing::NoBody, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP request body framing from header pairs (`&[Header]` or `(name, value)` iterators), HTTP minor `version`, and `cfg`.
@@ -1449,11 +1430,11 @@ compact_items! {
     /// Determines HTTP response body framing from header pairs (`&[Header]` or `(name, value)` iterators), `version`, status `code`, and `method`.
     pub fn framing_from_response_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RequestMethod) -> R<Framing> { framing_from_response_headers_with_config(headers, version, code, method, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP response body framing from header pairs (`&[Header]` or `(name, value)` iterators), `version`, status `code`, `method`, and `cfg`.
-    pub fn framing_from_response_headers_with_config<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RequestMethod, cfg: &BodyConfig) -> R<Framing> { wrap_response_framing(code, method, cfg.max_body, |lim| framing_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Framing::CloseDelimited, cfg.allow_te_list, lim)) }
+    pub fn framing_from_response_headers_with_config<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RequestMethod, cfg: &BodyConfig) -> R<Framing> { wrap_response_framing(code, method, cfg.max_body, |lim| framing_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, cfg.allow_te_list, lim)) }
     /// Determines HTTP body framing from a raw buffer and dynamic `&[span::Header]` slice.
     pub fn framing_from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing) -> R<Framing> { framing_from_span_headers_with_config(buf, headers, version, default, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP body framing from a raw buffer, dynamic `&[span::Header]` slice, and `cfg`.
-    pub fn framing_from_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_span_headers_inner(buf, headers, version, default, cfg.allow_te_list, cfg.max_body) }
+    pub fn framing_from_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_span_headers_inner(buf, headers, version, None, default, cfg.allow_te_list, cfg.max_body) }
 
     /// Policy-generic buffered Content-Length decode: returns the first `cl` bytes without copying.
     #[inline(always)] pub fn decode_cl_with_policy<'a, P: BodyPolicy>(buf: &'a [u8], cl: u64, policy: &P) -> Result<&'a [u8], P::Error> {
@@ -1563,7 +1544,7 @@ compact_items! {
                 BodyDecoderInner::NoBody => Ok(()),
                 BodyDecoderInner::CloseDelimited(c) => c.finish_eof(),
                 BodyDecoderInner::ContentLength(c) => c.finish_eof(),
-                BodyDecoderInner::Chunked(c) => if c.is_errored() { Err(P::Error::from(c.latched_error())) } else if c.is_done() { Ok(()) } else { Err(c.latch_be(BE::Incomplete)) },
+                BodyDecoderInner::Chunked(c) => c.finish_eof::<P>(),
             }
         }
         /// Returns `true` when the connection can safely be kept alive (reused) based on body state.
@@ -1640,7 +1621,7 @@ compact_items! {
     #[doc(hidden)] #[inline] pub fn decide_response_framing<E: From<BE>>(cl: Option<u64>, ch: bool, st: u16, m: RequestMethod) -> Result<Framing, E> {
         bail_if!(!(100..=999).contains(&st), E::from(BE::FramingConflict));
         let f = decide_framing(cl, ch, Framing::CloseDelimited)?;
-        bail_if!(matches!(m, RequestMethod::Connect) && (200..300).contains(&st) && (cl.is_some() || ch), E::from(BE::FramingConflict));
+        bail_if!(((st < 200 || st == 204 || (matches!(m, RequestMethod::Connect) && st < 300)) && (cl.is_some() || ch)) || (st == 304 && ch), E::from(BE::FramingConflict));
         Ok(if response_has_no_body(st, m) { Framing::NoBody } else { f })
     }
 }
