@@ -149,8 +149,8 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 ```bash
 # Enable versioned repository Git hooks once per clone
 # (.githooks/pre-commit runs workspace + fuzz fmt, 6-crate no_std check, and workspace + fuzz Clippy;
-#  .githooks/pre-push runs release tests, doc-tests, 6-crate no_std unit tests,
-#  bench/competitors_ext offline tests, and fuzz rustfmt + check)
+#  .githooks/pre-push runs release tests, doc-tests, warning-free rustdoc, 6-crate no_std unit tests,
+#  shell syntax checks, bench/competitors_ext offline tests, and fuzz rustfmt + check)
 git config core.hooksPath .githooks
 
 # Verify rustfmt formatting across all workspace crates and fuzz targets
@@ -197,3 +197,12 @@ cargo run --release --bin h2bench -p bench -- --compare-baseline /tmp/h2bench.js
 cargo run --release --bin h3bench -p bench -- --save-baseline /tmp/h3bench.json
 cargo run --release --bin h3bench -p bench -- --compare-baseline /tmp/h3bench.json --max-regression-pct 5.0 --min-delta-ns 1.5
 ```
+
+## License
+
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

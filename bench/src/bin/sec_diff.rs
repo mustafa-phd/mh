@@ -47,16 +47,18 @@ items! {
         let resp_c: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n|HTTP/1.1 204 No Content\r\n\r\n|HTTP/1.0 200 OK\r\nServer: a\r\n\r\n|HTTP/1.1 200 \r\nX: 1\r\n\r\n|HTTP/1.1 200\r\nX: 1\r\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n|HTTP/1.1 200 OK\r\nBad Name: v\r\n\r\n|HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n|HTTP/1.1 200 OK\nX: 1\n\n|HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n|HTTP/1.1 999 Custom\r\nX: 1\r\n\r\nEXTRA|HTTP/1.1 20a OK\r\nX: 1\r\n\r\n".split(|&b| b == b'|').collect();
         let chk_c: Vec<&[u8]> = b"0\r\n\r\n|0\r\nContent-Length: 5\r\n\r\n|0\r\nTransfer-Encoding: chunked\r\n\r\n|0\r\nHost: evil.com\r\n\r\n|0\r\nX_Under: 1\r\n\r\n|5\nhello\n0\n\n|ffffffffffffffff\r\n|10000000000000000\r\n|5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED".split(|&b| b == b'|').collect();
         let body_c: &[&[u8]] = &[b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef"];
-        let rng_c: Vec<&[u8]> = b"bytes=0-0|bytes=-0|bytes=10-5|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20".split(|&b| b == b'|').collect();
+        let rng_c: Vec<&[u8]> = b"bytes=0-0|bytes=-0|bytes=10-5|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20|bytes 0-499/1234|bytes */1234|\"etag\"".split(|&b| b == b'|').collect();
         let h2_c: &[&[u8]] = &[
             b"", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80",
             b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\xff\xff\xff\x00\x00\x00\x00\x00\x01",
+            b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1",
             b"\x82\x87\x84\x00\x01a\x01b", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x80",
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
         ];
         let h3_c: &[&[u8]] = &[
             b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x02\x00", b"\x04\x02\x06\x40\x40",
-            b"\x07\x01\x04", b"\x21\x04test", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json",
+            b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram",
+            b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json",
             b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81",
             b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40",
         ];

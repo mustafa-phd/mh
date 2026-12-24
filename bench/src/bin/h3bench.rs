@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use bench::{export_manifest_payloads, items, run_proto_bin, TableRunner};
+use bench::{encode_kv_headers, export_manifest_payloads, items, run_proto_bin, TableRunner};
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType,
     QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QUIC_VERSION_1,
@@ -22,7 +22,7 @@ items! {
     const SCID: &[u8] = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22";
     struct H3Payloads {
         vi_buf: [u8; 8], vi_len: usize, init_hdr: QuicPacketHeader<'static>, init_wire: Vec<u8>, short_hdr: QuicPacketHeader<'static>, short_wire: Vec<u8>,
-        fh: H3FrameHeader, fh_wire: Vec<u8>, static_block: Vec<u8>, lit_block: Vec<u8>, secure_12_block: Vec<u8>, enc_stream: Vec<u8>, dyn_block: Vec<u8>, frame_data_large_wire: Vec<u8>, stream_wire: Vec<u8>,
+        fh: H3FrameHeader, fh_wire: Vec<u8>, static_block: Vec<u8>, lit_block: Vec<u8>, secure_12_block: Vec<u8>, enc_stream: Vec<u8>, dyn_block: Vec<u8>, req_headers_kv: Vec<u8>, frame_data_large_wire: Vec<u8>, stream_wire: Vec<u8>,
     }
     impl H3Payloads {
         fn build() -> Self {
@@ -45,7 +45,7 @@ items! {
             let (payload, mut stream_wire) = ([b'a'; 64], Vec::new());
             encode_h3_frame(&H3Frame::Headers { encoded_field_section: &lit_block }, &mut stream_wire).unwrap();
             encode_h3_frame(&H3Frame::Data { payload: &payload }, &mut stream_wire).unwrap();
-            Self { vi_buf, vi_len, init_hdr, init_wire, short_hdr, short_wire, fh, fh_wire, static_block, lit_block, secure_12_block, enc_stream, dyn_block, frame_data_large_wire, stream_wire }
+            Self { vi_buf, vi_len, init_hdr, init_wire, short_hdr, short_wire, fh, fh_wire, static_block, lit_block, secure_12_block, enc_stream, dyn_block, req_headers_kv: encode_kv_headers(REQ_HEADERS), frame_data_large_wire, stream_wire }
         }
     }
     fn run_stress_h3_conn(stream_wire: &[u8], cfg: H3Config) -> usize {
@@ -94,25 +94,25 @@ items! {
         r.banner("marbhttp-h3 benchmark (zero external runtime deps, #![forbid(unsafe_code)])", 98);
         let (sec_cfg, mut scratch, mut dec_sec12) = (SecureConfig::new(), QpackScratch::new(), QpackDecoder::new(4096, 0));
         r.run("marb-h3-qpack-req-secure", "marb-h3-qpack-req-secure (12 hdrs + RFC9114)", p.secure_12_block.len(), 1, || { dec_sec12.decode_field_section(black_box(&p.secure_12_block), &mut scratch, 65_536).unwrap(); let h = validate_h3_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.regular_start });
-        r.run("marb-h3-frame-data-large", "marb-h3-frame-data-large (DATA+HDR+GREASE)", p.frame_data_large_wire.len(), 4, || demux_h3_frame_stream(black_box(&p.frame_data_large_wire)));
+        r.run("marb-h3-frame-data-large", "marb-h3-frame-data-large (DATA+HDR+GREASE)", p.frame_data_large_wire.len(), 1, || demux_h3_frame_stream(black_box(&p.frame_data_large_wire)));
         let (vi_slice, mut enc_pkt_buf) = (&p.vi_buf[..p.vi_len], Vec::with_capacity(64));
-        r.run("quic_varint_decode", "quic varint decode (4B)", p.vi_len, 16, || { let (v, n) = decode_varint(black_box(vi_slice)).unwrap(); (v as usize) + n });
-        r.run("quic_varint_encode", "quic varint encode (4B)", p.vi_len, 16, || { let mut out = [0u8; 8]; let n = encode_varint(black_box(1_000_000), &mut out).unwrap(); out[0] as usize + n });
-        r.run("quic_initial_header_decode", "quic Initial Long Header decode", p.init_wire.len(), 8, || match parse_quic_packet_header(black_box(&p.init_wire), 8).unwrap() { (QuicPacketHeader::Initial { payload_len, .. }, n) => (payload_len as usize) + n, _ => unreachable!() });
-        r.run("quic_initial_header_encode", "quic Initial Long Header encode", p.init_wire.len(), 8, || { enc_pkt_buf.clear(); encode_quic_packet_header(black_box(&p.init_hdr), &mut enc_pkt_buf).unwrap() });
-        r.run("quic_short_header_decode", "quic 1-RTT Short Header decode", p.short_wire.len(), 16, || match parse_quic_packet_header(black_box(&p.short_wire), 8).unwrap() { (QuicPacketHeader::ShortOneRtt { pn_len, .. }, n) => (pn_len as usize) + n, _ => unreachable!() });
-        r.run("quic_short_header_encode", "quic 1-RTT Short Header encode", p.short_wire.len(), 16, || { enc_pkt_buf.clear(); encode_quic_packet_header(black_box(&p.short_hdr), &mut enc_pkt_buf).unwrap() });
-        r.run("h3_frame_header_decode", "h3 frame_header decode", p.fh_wire.len(), 16, || { let (h, n) = H3FrameHeader::decode(black_box(&p.fh_wire)).unwrap(); (h.length as usize) + n });
-        r.run("h3_frame_header_encode", "h3 frame_header encode", p.fh_wire.len(), 16, || { enc_pkt_buf.clear(); black_box(p.fh).encode(&mut enc_pkt_buf).unwrap() });
+        r.run("quic_varint_decode", "quic varint decode (4B)", p.vi_len, 1, || { let (v, n) = decode_varint(black_box(vi_slice)).unwrap(); (v as usize) + n });
+        r.run("quic_varint_encode", "quic varint encode (4B)", p.vi_len, 1, || { let mut out = [0u8; 8]; let n = encode_varint(black_box(1_000_000), &mut out).unwrap(); out[0] as usize + n });
+        r.run("quic_initial_header_decode", "quic Initial Long Header decode", p.init_wire.len(), 1, || match parse_quic_packet_header(black_box(&p.init_wire), 8).unwrap() { (QuicPacketHeader::Initial { payload_len, .. }, n) => (payload_len as usize) + n, _ => unreachable!() });
+        r.run("quic_initial_header_encode", "quic Initial Long Header encode", p.init_wire.len(), 1, || { enc_pkt_buf.clear(); encode_quic_packet_header(black_box(&p.init_hdr), &mut enc_pkt_buf).unwrap() });
+        r.run("quic_short_header_decode", "quic 1-RTT Short Header decode", p.short_wire.len(), 1, || match parse_quic_packet_header(black_box(&p.short_wire), 8).unwrap() { (QuicPacketHeader::ShortOneRtt { pn_len, .. }, n) => (pn_len as usize) + n, _ => unreachable!() });
+        r.run("quic_short_header_encode", "quic 1-RTT Short Header encode", p.short_wire.len(), 1, || { enc_pkt_buf.clear(); encode_quic_packet_header(black_box(&p.short_hdr), &mut enc_pkt_buf).unwrap() });
+        r.run("h3_frame_header_decode", "h3 frame_header decode", p.fh_wire.len(), 1, || { let (h, n) = H3FrameHeader::decode(black_box(&p.fh_wire)).unwrap(); (h.length as usize) + n });
+        r.run("h3_frame_header_encode", "h3 frame_header encode", p.fh_wire.len(), 1, || { enc_pkt_buf.clear(); black_box(p.fh).encode(&mut enc_pkt_buf).unwrap() });
         let (mut dec_static, mut dec_lit, mut dec_dyn) = (QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 0));
-        r.run("qpack_static", "qpack decode (6 static indexed)", p.static_block.len(), 4, || { dec_static.decode_field_section(black_box(&p.static_block), &mut scratch, 65_536).unwrap(); scratch.len() });
+        r.run("qpack_static", "qpack decode (6 static indexed)", p.static_block.len(), 1, || { dec_static.decode_field_section(black_box(&p.static_block), &mut scratch, 65_536).unwrap(); scratch.len() });
         r.run("qpack_literal_huffman", "qpack decode (literal + Huffman)", p.lit_block.len(), 1, || { dec_lit.decode_field_section(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); scratch.buffer().len() });
         dec_dyn.feed_encoder_stream(&p.enc_stream).unwrap();
-        r.run("qpack_warm_dyn", "qpack decode (warm dynamic table)", p.dyn_block.len(), 4, || { dec_dyn.decode_field_section(black_box(&p.dyn_block), &mut scratch, 65_536).unwrap(); scratch.len() });
-        let (mut enc_out, mut enc_dyn, mut dummy) = (Vec::with_capacity(256), QpackEncoder::new(4096, true), Vec::new());
-        r.run("qpack_encode_literal_huffman", "qpack encode (literal + Huffman)", p.lit_block.len(), 1, || { enc_out.clear(); QpackEncoder::new(0, true).encode_field_section(black_box(REQ_HEADERS), &mut enc_out, None); enc_out.len() });
+        r.run("qpack_warm_dyn", "qpack decode (warm dynamic table)", p.dyn_block.len(), 1, || { dec_dyn.decode_field_section(black_box(&p.dyn_block), &mut scratch, 65_536).unwrap(); scratch.len() });
+        let (mut enc_out, mut enc_lit, mut enc_dyn, mut dummy) = (Vec::with_capacity(256), QpackEncoder::new(0, true), QpackEncoder::new(4096, true), Vec::new());
+        r.run("qpack_encode_literal_huffman", "qpack encode (literal + Huffman)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_lit.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, None); enc_out.len() });
         enc_dyn.encode_field_section(REQ_HEADERS, &mut enc_out, Some(&mut dummy));
-        r.run("qpack_encode_warm_dyn", "qpack encode (warm dynamic table)", p.dyn_block.len(), 4, || { enc_out.clear(); enc_dyn.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, None); enc_out.len() });
+        r.run("qpack_encode_warm_dyn", "qpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_dyn.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, None); enc_out.len() });
         r.run("qpack_validate", "qpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || { dec_lit.decode_field_section(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); let h = validate_h3_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.content_length.unwrap_or(0) as usize });
         let h3_cfg = H3Config::new();
         r.run("e2e_h3_conn", "e2e 1-RTT H3Connection (HDR+QPACK+sec+DATA)", p.stream_wire.len(), 1, || {
@@ -129,6 +129,8 @@ items! {
             ("h3", "qpack_static", "h3_qpack_static.bin", &p.static_block, None, STATIC_HEADERS.len()),
             ("h3", "qpack_literal_huffman", "h3_qpack_literal_huffman.bin", &p.lit_block, None, REQ_HEADERS.len()),
             ("h3", "qpack_warm_dyn", "h3_qpack_warm_dyn.bin", &p.dyn_block, Some(&p.enc_stream), REQ_HEADERS.len()),
+            ("h3-encode", "qpack_encode_literal_huffman", "h3_qpack_encode_lit.bin", &p.req_headers_kv, None, REQ_HEADERS.len()),
+            ("h3-encode", "qpack_encode_warm_dyn", "h3_qpack_encode_dyn.bin", &p.req_headers_kv, Some(&p.req_headers_kv), REQ_HEADERS.len()),
             ("h3-frame", "marb-h3-frame-data-large", "h3_frame_data_large.bin", &p.frame_data_large_wire, None, 7),
             ("h3-frame", "h3_frame_header_decode", "h3_frame_header.bin", &p.fh_wire, None, 1),
             ("h3-conn", "e2e_h3_conn", "h3_e2e_conn.bin", &p.stream_wire, None, 2),

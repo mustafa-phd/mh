@@ -72,11 +72,19 @@ static void cleanup_ctx(void *vctx) {
 typedef struct {
     nghttp2_session_callbacks *cbs;
     nghttp2_option *opt;
-    const uint8_t *buf;
+    nghttp2_session *session;
+    uint8_t *work_buf;
     size_t len;
     size_t expected_frames;
     size_t acc;
     size_t frames;
+    size_t stream_offsets[32];
+    uint32_t stream_slots[32];
+    size_t num_stream_frames;
+    uint32_t stream_stride;
+    uint32_t next_stream_id;
+    size_t data_bytes_since_reset;
+    size_t iters_since_reset;
     int validate_http;
 } Nghttp2FrameCtx;
 
@@ -95,6 +103,28 @@ static int on_data_chunk_recv(nghttp2_session *session, uint8_t flags, int32_t s
     (void)data;
     Nghttp2FrameCtx *ctx = (Nghttp2FrameCtx *)user_data;
     ctx->acc += len;
+    ctx->data_bytes_since_reset += len;
+    return 0;
+}
+
+static int reset_nghttp2_session(Nghttp2FrameCtx *ctx) {
+    if (ctx->session) {
+        nghttp2_session_del(ctx->session);
+        ctx->session = NULL;
+    }
+    if (nghttp2_session_server_new2(&ctx->session, ctx->cbs, ctx, ctx->opt) != 0) {
+        return 1;
+    }
+    static const uint8_t empty_settings[9] = {0, 0, 0, 4, 0, 0, 0, 0, 0};
+    nghttp2_ssize s_rv = nghttp2_session_mem_recv2(ctx->session, empty_settings, sizeof(empty_settings));
+    if (s_rv != (nghttp2_ssize)sizeof(empty_settings)) {
+        nghttp2_session_del(ctx->session);
+        ctx->session = NULL;
+        return 1;
+    }
+    ctx->next_stream_id = 1;
+    ctx->data_bytes_since_reset = 0;
+    ctx->iters_since_reset = 0;
     return 0;
 }
 
@@ -116,34 +146,64 @@ static int init_frame_ctx(void *vctx) {
     if (!ctx->validate_http) {
         nghttp2_option_set_no_http_messaging(ctx->opt, 1);
     }
-    return 0;
+    return reset_nghttp2_session(ctx);
 }
 
 static void bind_frame_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     Nghttp2FrameCtx *ctx = (Nghttp2FrameCtx *)vctx;
-    ctx->buf = buf;
+    free(ctx->work_buf);
+    ctx->work_buf = (uint8_t *)malloc(len);
+    if (ctx->work_buf) {
+        memcpy(ctx->work_buf, buf, len);
+    }
     ctx->len = len;
     ctx->expected_frames = expected_count;
+    ctx->num_stream_frames = 0;
+    uint32_t max_slot = 0;
+    size_t pos = 0;
+    while (pos + 9 <= len) {
+        size_t flen = ((size_t)buf[pos] << 16) | ((size_t)buf[pos + 1] << 8) | (size_t)buf[pos + 2];
+        uint32_t sid = (((uint32_t)(buf[pos + 5] & 0x7f)) << 24) | ((uint32_t)buf[pos + 6] << 16) |
+                       ((uint32_t)buf[pos + 7] << 8) | (uint32_t)buf[pos + 8];
+        if (sid != 0 && ctx->num_stream_frames < 32) {
+            uint32_t slot = (sid - 1) / 2;
+            ctx->stream_offsets[ctx->num_stream_frames] = pos + 5;
+            ctx->stream_slots[ctx->num_stream_frames] = slot;
+            ctx->num_stream_frames++;
+            if (slot > max_slot) {
+                max_slot = slot;
+            }
+        }
+        pos += 9 + flen;
+    }
+    ctx->stream_stride = (max_slot + 1) * 2;
+    reset_nghttp2_session(ctx);
 }
 
 static size_t decode_frames_once(void *vctx) {
     Nghttp2FrameCtx *ctx = (Nghttp2FrameCtx *)vctx;
-    nghttp2_session *session = NULL;
-    if (nghttp2_session_server_new2(&session, ctx->cbs, ctx, ctx->opt) != 0) {
+    if (!ctx->work_buf || !ctx->session) {
         return 0;
     }
-    ctx->acc = 0;
-    ctx->frames = 0;
-    static const uint8_t empty_settings[9] = {0, 0, 0, 4, 0, 0, 0, 0, 0};
-    nghttp2_ssize s_rv = nghttp2_session_mem_recv2(session, empty_settings, sizeof(empty_settings));
-    if (s_rv != (nghttp2_ssize)sizeof(empty_settings)) {
-        nghttp2_session_del(session);
-        return 0;
+    if (ctx->iters_since_reset >= 256 || ctx->data_bytes_since_reset >= 32768) {
+        if (reset_nghttp2_session(ctx) != 0) {
+            return 0;
+        }
     }
+    uint32_t base_sid = ctx->next_stream_id;
+    for (size_t i = 0; i < ctx->num_stream_frames; i++) {
+        uint32_t sid = base_sid + ctx->stream_slots[i] * 2;
+        size_t off = ctx->stream_offsets[i];
+        ctx->work_buf[off] = (uint8_t)((sid >> 24) & 0x7f);
+        ctx->work_buf[off + 1] = (uint8_t)((sid >> 16) & 0xff);
+        ctx->work_buf[off + 2] = (uint8_t)((sid >> 8) & 0xff);
+        ctx->work_buf[off + 3] = (uint8_t)(sid & 0xff);
+    }
+    ctx->next_stream_id += ctx->stream_stride;
+    ctx->iters_since_reset++;
     ctx->acc = 0;
     ctx->frames = 0;
-    nghttp2_ssize rv = nghttp2_session_mem_recv2(session, ctx->buf, ctx->len);
-    nghttp2_session_del(session);
+    nghttp2_ssize rv = nghttp2_session_mem_recv2(ctx->session, ctx->work_buf, ctx->len);
     if (rv != (nghttp2_ssize)ctx->len) {
         return 0;
     }
@@ -155,6 +215,12 @@ static size_t decode_frames_once(void *vctx) {
 
 static void cleanup_frame_ctx(void *vctx) {
     Nghttp2FrameCtx *ctx = (Nghttp2FrameCtx *)vctx;
+    free(ctx->work_buf);
+    ctx->work_buf = NULL;
+    if (ctx->session) {
+        nghttp2_session_del(ctx->session);
+        ctx->session = NULL;
+    }
     if (ctx->opt) {
         nghttp2_option_del(ctx->opt);
         ctx->opt = NULL;
@@ -162,6 +228,64 @@ static void cleanup_frame_ctx(void *vctx) {
     if (ctx->cbs) {
         nghttp2_session_callbacks_del(ctx->cbs);
         ctx->cbs = NULL;
+    }
+}
+
+typedef struct {
+    nghttp2_hd_deflater *deflater;
+    nghttp2_nv nva[32];
+    size_t nvlen;
+    uint8_t out_buf[4096];
+} Nghttp2EncCtx;
+
+static int init_enc_ctx(void *vctx) {
+    Nghttp2EncCtx *ctx = (Nghttp2EncCtx *)vctx;
+    if (nghttp2_hd_deflate_new(&ctx->deflater, 4096) != 0) {
+        return 1;
+    }
+    if (nghttp2_hd_deflate_change_table_size(ctx->deflater, 0) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void bind_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
+    Nghttp2EncCtx *ctx = (Nghttp2EncCtx *)vctx;
+    BenchKvHeader kvs[32];
+    size_t n = bench_parse_kv_headers(buf, len, kvs, 32);
+    ctx->nvlen = (expected_count != 0 && n != expected_count) ? 0 : n;
+    for (size_t i = 0; i < ctx->nvlen; i++) {
+        ctx->nva[i].name = (uint8_t *)kvs[i].name;
+        ctx->nva[i].namelen = kvs[i].name_len;
+        ctx->nva[i].value = (uint8_t *)kvs[i].value;
+        ctx->nva[i].valuelen = kvs[i].value_len;
+        ctx->nva[i].flags = NGHTTP2_NV_FLAG_NONE;
+    }
+}
+
+static size_t encode_once(void *vctx) {
+    Nghttp2EncCtx *ctx = (Nghttp2EncCtx *)vctx;
+    if (ctx->nvlen == 0) {
+        return 0;
+    }
+    nghttp2_ssize rv = nghttp2_hd_deflate_hd2(ctx->deflater, ctx->out_buf, sizeof(ctx->out_buf), ctx->nva, ctx->nvlen);
+    return rv > 0 ? (size_t)rv : 0;
+}
+
+static int warm_enc_ctx(void *vctx, const unsigned char *buf, size_t len) {
+    Nghttp2EncCtx *ctx = (Nghttp2EncCtx *)vctx;
+    if (nghttp2_hd_deflate_change_table_size(ctx->deflater, 4096) != 0) {
+        return 1;
+    }
+    bind_enc_payload(ctx, buf, len, 0);
+    return encode_once(ctx) > 0 ? 0 : 1;
+}
+
+static void cleanup_enc_ctx(void *vctx) {
+    Nghttp2EncCtx *ctx = (Nghttp2EncCtx *)vctx;
+    if (ctx->deflater) {
+        nghttp2_hd_deflate_del(ctx->deflater);
+        ctx->deflater = NULL;
     }
 }
 
@@ -177,6 +301,11 @@ int main(int argc, char **argv) {
     Nghttp2Ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     rc = bench_run_codec_suite_loaded(payloads, count, "h2", "nghttp2", init_ctx, NULL, bind_payload, decode_once, cleanup_ctx, &ctx);
+    if (rc == 0) {
+        Nghttp2EncCtx ectx;
+        memset(&ectx, 0, sizeof(ectx));
+        rc = bench_run_loaded_payloads(payloads, count, "h2-encode", NULL, "h2", "nghttp2", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
+    }
     if (rc == 0) {
         Nghttp2FrameCtx fctx;
         memset(&fctx, 0, sizeof(fctx));

@@ -177,6 +177,84 @@ static size_t decode_frames_once(void *vctx) {
     return ctx->acc;
 }
 
+typedef struct {
+    nghttp3_qpack_encoder *enc;
+    nghttp3_nv nva[32];
+    size_t nvlen;
+    nghttp3_buf pbuf;
+    nghttp3_buf rbuf;
+    nghttp3_buf ebuf;
+    int64_t next_sid;
+} Nghttp3EncCtx;
+
+static int init_enc_ctx(void *vctx) {
+    Nghttp3EncCtx *ctx = (Nghttp3EncCtx *)vctx;
+    if (nghttp3_qpack_encoder_new(&ctx->enc, 4096, nghttp3_mem_default()) != 0) {
+        return 1;
+    }
+    nghttp3_buf_init(&ctx->pbuf);
+    nghttp3_buf_init(&ctx->rbuf);
+    nghttp3_buf_init(&ctx->ebuf);
+    ctx->next_sid = 0;
+    return 0;
+}
+
+static void bind_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
+    Nghttp3EncCtx *ctx = (Nghttp3EncCtx *)vctx;
+    BenchKvHeader kvs[32];
+    size_t n = bench_parse_kv_headers(buf, len, kvs, 32);
+    ctx->nvlen = (expected_count != 0 && n != expected_count) ? 0 : n;
+    for (size_t i = 0; i < ctx->nvlen; i++) {
+        ctx->nva[i].name = (uint8_t *)kvs[i].name;
+        ctx->nva[i].namelen = kvs[i].name_len;
+        ctx->nva[i].value = (uint8_t *)kvs[i].value;
+        ctx->nva[i].valuelen = kvs[i].value_len;
+        ctx->nva[i].flags = NGHTTP3_NV_FLAG_NONE;
+    }
+}
+
+static size_t encode_once(void *vctx) {
+    Nghttp3EncCtx *ctx = (Nghttp3EncCtx *)vctx;
+    if (ctx->nvlen == 0) {
+        return 0;
+    }
+    nghttp3_buf_reset(&ctx->pbuf);
+    nghttp3_buf_reset(&ctx->rbuf);
+    nghttp3_buf_reset(&ctx->ebuf);
+    int rv = nghttp3_qpack_encoder_encode(ctx->enc, &ctx->pbuf, &ctx->rbuf, &ctx->ebuf, ctx->next_sid, ctx->nva, ctx->nvlen);
+    ctx->next_sid += 4;
+    if ((ctx->next_sid & 255) == 0) {
+        nghttp3_qpack_encoder_ack_everything(ctx->enc);
+    }
+    if (rv != 0) {
+        return 0;
+    }
+    return nghttp3_buf_len(&ctx->pbuf) + nghttp3_buf_len(&ctx->rbuf);
+}
+
+static int warm_enc_ctx(void *vctx, const unsigned char *buf, size_t len) {
+    Nghttp3EncCtx *ctx = (Nghttp3EncCtx *)vctx;
+    nghttp3_qpack_encoder_set_max_dtable_capacity(ctx->enc, 4096);
+    nghttp3_qpack_encoder_set_max_blocked_streams(ctx->enc, 100);
+    bind_enc_payload(ctx, buf, len, 0);
+    if (encode_once(ctx) == 0) {
+        return 1;
+    }
+    nghttp3_qpack_encoder_ack_everything(ctx->enc);
+    return 0;
+}
+
+static void cleanup_enc_ctx(void *vctx) {
+    Nghttp3EncCtx *ctx = (Nghttp3EncCtx *)vctx;
+    nghttp3_buf_free(&ctx->pbuf, nghttp3_mem_default());
+    nghttp3_buf_free(&ctx->rbuf, nghttp3_mem_default());
+    nghttp3_buf_free(&ctx->ebuf, nghttp3_mem_default());
+    if (ctx->enc) {
+        nghttp3_qpack_encoder_del(ctx->enc);
+        ctx->enc = NULL;
+    }
+}
+
 int main(int argc, char **argv) {
     BenchPayload payloads[BENCH_MAX_PAYLOADS];
     size_t count = 0;
@@ -189,6 +267,11 @@ int main(int argc, char **argv) {
     Nghttp3Ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     rc = bench_run_codec_suite_loaded(payloads, count, "h3", "nghttp3", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    if (rc == 0) {
+        Nghttp3EncCtx ectx;
+        memset(&ectx, 0, sizeof(ectx));
+        rc = bench_run_loaded_payloads(payloads, count, "h3-encode", NULL, "h3", "nghttp3", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
+    }
     if (rc == 0) {
         Nghttp3FrameCtx fctx;
         memset(&fctx, 0, sizeof(fctx));

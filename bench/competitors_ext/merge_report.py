@@ -56,7 +56,10 @@ H2_PAYLOAD_ORDER = [
     "hpack_static",
     "hpack_literal_huffman",
     "hpack_warm_dyn",
+    "hpack_encode_literal_huffman",
+    "hpack_encode_warm_dyn",
     "h2-frame-decode",
+    "frame_header_decode",
     "e2e_h2_conn",
     "h2_stress_multistream",
 ]
@@ -74,7 +77,13 @@ H3_PAYLOAD_ORDER = [
     "qpack_static",
     "qpack_literal_huffman",
     "qpack_warm_dyn",
+    "qpack_encode_literal_huffman",
+    "qpack_encode_warm_dyn",
     "marb-h3-frame-data-large",
+    "h3_frame_header_decode",
+    "quic_varint_decode",
+    "quic_initial_header_decode",
+    "quic_short_header_decode",
     "e2e_h3_conn",
 ]
 

@@ -66,7 +66,7 @@ items! {
         let req: Vec<&[u8]> = b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n|GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n|GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html\r\nCookie: name=wookie\r\n\r\n|POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n|POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n|POST /x HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n|GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n|GET / HTTP/1.1\r\nHost: a.com\r\nX_Bad: v\r\n\r\n".split(|&b| b == b'|').collect();
         let resp: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n".split(|&b| b == b'|').collect();
         let chk: Vec<&[u8]> = b"0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n".split(|&b| b == b'|').collect();
-        let rng_s: Vec<&[u8]> = b"bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5".split(|&b| b == b'|').collect();
+        let rng_s: Vec<&[u8]> = b"bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"".split(|&b| b == b'|').collect();
         let h2_s: &[&[u8]] = &[
             b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello",
             b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90",
@@ -74,6 +74,7 @@ items! {
             b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678",
             b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00",
             b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00",
+            b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1",
             b"\x82\x87\x84\x41\x07api.com",
             b"\x88\x5f\x10application/json",
             b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe",
@@ -85,6 +86,8 @@ items! {
             b"\x04\x02\x06\x40\x40",
             b"\x07\x01\x04",
             b"\x21\x04test",
+            b"\x80\x0f\x07\x00\x04\x00u=0",
+            b"\x00hello-dgram",
             b"\x00\x00\xd1\xd7\xc1\x5f\x07example",
             b"\x00\x00\xd9\x5f\x04json",
             b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1",
@@ -132,8 +135,9 @@ mod tests {
     use super::*;
     items! {
         #[test] fn difffuzz_suite_and_report_flags() {
-            let r = run_difffuzz(3_000, 1_500, 1_500, 400, 3);
-            assert_eq!((r.totals, r.agrees), ([3_000, 1_500, 1_500, 400, 400, 400, 400], [3_000, 1_500, 1_500, 400, 400, 400, 400]));
+            let (rq, rs, ch, ex, st) = if cfg!(debug_assertions) { (600, 300, 300, 150, 4) } else { (3_000, 1_500, 1_500, 400, 3) };
+            let r = run_difffuzz(rq, rs, ch, ex, st);
+            assert_eq!((r.totals, r.agrees), ([rq, rs, ch, ex, ex, ex, ex], [rq, rs, ch, ex, ex, ex, ex]));
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
             let clean = DiffFuzzReport { totals: [10; 7], agrees: [10; 7], fails: [0; 11] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);

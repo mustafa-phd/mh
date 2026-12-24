@@ -90,8 +90,120 @@ static void cleanup_ctx(void *vctx) {
     lsqpack_dec_cleanup(&((LsQpackCtx *)vctx)->dec);
 }
 
+typedef struct {
+    struct lsqpack_enc enc;
+    struct lsxpack_header hdrs[32];
+    size_t hdr_count;
+    unsigned cap;
+    int initialized;
+    uint64_t next_sid;
+} LsQpackEncCtx;
+
+static int init_enc_ctx(void *vctx) {
+    LsQpackEncCtx *ctx = (LsQpackEncCtx *)vctx;
+    memset(ctx, 0, sizeof(*ctx));
+    lsqpack_enc_preinit(&ctx->enc, NULL);
+    return 0;
+}
+
+static int ensure_lsqpack_enc(LsQpackEncCtx *ctx) {
+    if (ctx->initialized) {
+        return 0;
+    }
+    unsigned char tsu[16];
+    size_t tsu_sz = sizeof(tsu);
+    if (lsqpack_enc_init(&ctx->enc, NULL, ctx->cap, ctx->cap, 0, LSQPACK_ENC_OPT_STAGE_2, tsu, &tsu_sz) != 0) {
+        return 1;
+    }
+    ctx->initialized = 1;
+    return 0;
+}
+
+static void bind_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
+    LsQpackEncCtx *ctx = (LsQpackEncCtx *)vctx;
+    BenchKvHeader kvs[32];
+    size_t n = bench_parse_kv_headers(buf, len, kvs, 32);
+    ctx->hdr_count = (expected_count != 0 && n != expected_count) ? 0 : n;
+    for (size_t i = 0; i < ctx->hdr_count; i++) {
+        memset(&ctx->hdrs[i], 0, sizeof(ctx->hdrs[i]));
+        lsxpack_header_set_offset2(
+            &ctx->hdrs[i],
+            (const char *)buf,
+            (size_t)(kvs[i].name - (const char *)buf),
+            kvs[i].name_len,
+            (size_t)(kvs[i].value - (const char *)buf),
+            kvs[i].value_len
+        );
+    }
+}
+
+static size_t encode_once(void *vctx) {
+    LsQpackEncCtx *ctx = (LsQpackEncCtx *)vctx;
+    if (ctx->hdr_count == 0 || ensure_lsqpack_enc(ctx) != 0) {
+        return 0;
+    }
+    uint64_t sid = ctx->next_sid;
+    ctx->next_sid += 4;
+    if (lsqpack_enc_start_header(&ctx->enc, sid, 0) != 0) {
+        return 0;
+    }
+    unsigned char enc_buf[4096];
+    unsigned char hdr_buf[4096];
+    size_t hdr_total = 0;
+    for (size_t i = 0; i < ctx->hdr_count; i++) {
+        size_t enc_sz = sizeof(enc_buf);
+        size_t hdr_sz = sizeof(hdr_buf) - hdr_total;
+        enum lsqpack_enc_status st = lsqpack_enc_encode(
+            &ctx->enc, enc_buf, &enc_sz, hdr_buf + hdr_total, &hdr_sz, &ctx->hdrs[i], (enum lsqpack_enc_flags)0
+        );
+        if (st != LQES_OK) {
+            return 0;
+        }
+        hdr_total += hdr_sz;
+    }
+    unsigned char pref_buf[32];
+    ssize_t pref_sz = lsqpack_enc_end_header(&ctx->enc, pref_buf, sizeof(pref_buf), NULL);
+    if (pref_sz <= 0) {
+        return 0;
+    }
+    return (size_t)pref_sz + hdr_total;
+}
+
+static int warm_enc_ctx(void *vctx, const unsigned char *buf, size_t len) {
+    LsQpackEncCtx *ctx = (LsQpackEncCtx *)vctx;
+    ctx->cap = 4096;
+    if (ensure_lsqpack_enc(ctx) != 0) {
+        return 1;
+    }
+    bind_enc_payload(ctx, buf, len, 0);
+    return encode_once(ctx) > 0 ? 0 : 1;
+}
+
+static void cleanup_enc_ctx(void *vctx) {
+    LsQpackEncCtx *ctx = (LsQpackEncCtx *)vctx;
+    if (ctx->initialized) {
+        lsqpack_enc_cleanup(&ctx->enc);
+        ctx->initialized = 0;
+    }
+}
+
 int main(int argc, char **argv) {
+    BenchPayload payloads[BENCH_MAX_PAYLOADS];
+    size_t count = 0;
+    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
+    if (rc != 0) {
+        return rc;
+    }
+    bench_print_header();
+
     LsQpackCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    return bench_run_codec_suite(argc, argv, "h3", "ls-qpack", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    rc = bench_run_codec_suite_loaded(payloads, count, "h3", "ls-qpack", init_ctx, warm_ctx, bind_payload, decode_once, cleanup_ctx, &ctx);
+    if (rc == 0) {
+        LsQpackEncCtx ectx;
+        memset(&ectx, 0, sizeof(ectx));
+        rc = bench_run_loaded_payloads(payloads, count, "h3-encode", NULL, "h3", "ls-qpack", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
+    }
+    bench_free_payloads(payloads, count);
+    return rc;
 }

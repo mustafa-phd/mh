@@ -12,7 +12,7 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` runs workspace + fuzz formatting, 6-crate `no_std` check, and workspace + fuzz Clippy; `.githooks/pre-push` runs release tests, doc-tests, `no_std` tests, offline competitor tests, and fuzz check):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` runs workspace + fuzz formatting, 6-crate `no_std` check, and workspace + fuzz Clippy; `.githooks/pre-push` runs release tests, doc-tests, warning-free rustdoc, `no_std` tests, shell syntax checks, offline competitor tests, and fuzz check):
 
 ```bash
 git config core.hooksPath .githooks
@@ -25,10 +25,13 @@ cargo fmt --all -- --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 cargo test --release --workspace
 cargo test --workspace --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
+sh -n .githooks/pre-commit .githooks/pre-push
+bash -n bench/competitors_ext/*.sh
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
