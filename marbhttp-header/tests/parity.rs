@@ -174,6 +174,20 @@ fn fused_secure_request_and_response_headmeta_parity() {
     }
 }
 
+fn check_resume_chunks<T: PartialEq + core::fmt::Debug>(buf: &[u8], whole: &T, mut step_fn: impl FnMut(&[u8], &mut ParseCursor) -> Option<T>) {
+    for chunk in [1usize, 7, 17, 33, 65, 129] {
+        let (mut cur, mut end) = (ParseCursor::new(), 0usize);
+        let got = loop {
+            end = (end + chunk).min(buf.len());
+            if let Some(res) = step_fn(&buf[..end], &mut cur) {
+                break res;
+            }
+            assert!(end < buf.len());
+        };
+        assert_eq!(&got, whole, "resume chunk={chunk}");
+    }
+}
+
 #[test]
 fn fused_secure_resume_parity() {
     let req_cases: &[(&[u8], SecureConfig)] = &[
@@ -186,17 +200,14 @@ fn fused_secure_resume_parity() {
     ];
     for (buf, cfg) in req_cases {
         let whole = span::parse_request_secure(buf, &mut SRequest::default(), cfg);
-        for chunk in [1usize, 7, 17, 33, 65, 129] {
-            let (mut cur, mut r, mut end) = (ParseCursor::new(), SRequest::default(), 0usize);
-            let got = loop {
-                end = (end + chunk).min(buf.len());
-                match span::parse_request_secure_resume(&buf[..end], &mut r, &mut cur, cfg) {
-                    Ok(SecureStatus::Partial) if end < buf.len() => continue,
-                    other => break other,
-                }
-            };
-            assert_eq!(got, whole, "req resume chunk={chunk}");
-        }
+        let mut r = SRequest::default();
+        check_resume_chunks(buf, &whole, |s, cur| match span::parse_request_secure_resume(s, &mut r, cur, cfg) {
+            Ok(SecureStatus::Partial) => None,
+            other => {
+                r = SRequest::default();
+                Some(other)
+            }
+        });
     }
 
     let resp_cases: &[(&[u8], SecureConfig)] = &[
@@ -209,17 +220,14 @@ fn fused_secure_resume_parity() {
     ];
     for (buf, cfg) in resp_cases {
         let whole = span::parse_response_secure(buf, &mut SResponse::default(), cfg);
-        for chunk in [1usize, 7, 17, 33, 65, 129] {
-            let (mut cur, mut r, mut end) = (ParseCursor::new(), SResponse::default(), 0usize);
-            let got = loop {
-                end = (end + chunk).min(buf.len());
-                match span::parse_response_secure_resume(&buf[..end], &mut r, &mut cur, cfg) {
-                    Ok(SecureResponseStatus::Partial) if end < buf.len() => continue,
-                    other => break other,
-                }
-            };
-            assert_eq!(got, whole, "resp resume chunk={chunk}");
-        }
+        let mut r = SResponse::default();
+        check_resume_chunks(buf, &whole, |s, cur| match span::parse_response_secure_resume(s, &mut r, cur, cfg) {
+            Ok(SecureResponseStatus::Partial) => None,
+            other => {
+                r = SResponse::default();
+                Some(other)
+            }
+        });
     }
 }
 
@@ -381,23 +389,21 @@ fn forged_count_short_fast_no_panic() {
         b"GET /a HTTP/1.1\r\nHost: a\r\nX-1: 1\r\nX-2: 2\r\nX-3: 3\r\n\r\n",
         b"GET /a HTTP/1.1\r\nHost: a\r\nX_Bad: 1\r\n\r\n",
     ];
-    macro_rules! check_req_n {
-        ($N:literal) => {
-            for &b in reqs {
-                let mut r = RequestN::<$N>::default();
+    macro_rules! check_forged {
+        ($Ty:ident, $parse:path, $parse_sec:path, $cases:expr, $($N:literal),+) => {
+            $(for &b in $cases {
+                let mut r = $Ty::<$N>::default();
                 r.count = 999;
-                let _ = span::parse_request(b, &mut r);
+                let _ = $parse(b, &mut r);
                 assert!(r.count <= $N);
-                let mut rs = RequestN::<$N>::default();
+                let mut rs = $Ty::<$N>::default();
                 rs.count = 999;
-                let _ = span::parse_request_secure(b, &mut rs, &cfg);
+                let _ = $parse_sec(b, &mut rs, &cfg);
                 assert!(rs.count <= $N);
-            }
+            })+
         };
     }
-    check_req_n!(0);
-    check_req_n!(4);
-    check_req_n!(48);
+    check_forged!(RequestN, span::parse_request, span::parse_request_secure, reqs, 0, 4, 48);
 
     let resps: &[&[u8]] = &[
         b"HTTP/1.1 200 OK\r\n\r\n",
@@ -406,23 +412,7 @@ fn forged_count_short_fast_no_panic() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: 1\r\nX-B: 2\r\n\r\nhello",
         b"HTTP/1.1 200 OK\r\nX_Bad: 1\r\n\r\n",
     ];
-    macro_rules! check_resp_n {
-        ($N:literal) => {
-            for &b in resps {
-                let mut r = ResponseN::<$N>::default();
-                r.count = 999;
-                let _ = span::parse_response(b, &mut r);
-                assert!(r.count <= $N);
-                let mut rs = ResponseN::<$N>::default();
-                rs.count = 999;
-                let _ = span::parse_response_secure(b, &mut rs, &cfg);
-                assert!(rs.count <= $N);
-            }
-        };
-    }
-    check_resp_n!(0);
-    check_resp_n!(4);
-    check_resp_n!(48);
+    check_forged!(ResponseN, span::parse_response, span::parse_response_secure, resps, 0, 4, 48);
 }
 
 #[test]
@@ -571,6 +561,43 @@ fn short_request_avx2_tiny_and_stale_slot_parity() {
         }
     }
 
+    // Exact short-fast boundary lengths (31/32/48/49/64/65/76/77/80/81B) and strict CRLF fallback.
+    for target_len in [31usize, 32, 48, 49, 64, 65, 80, 81] {
+        let prefix = b"GET / HTTP/1.1\r\nHost: ";
+        let pad = target_len - prefix.len() - 4;
+        let mut msg = Vec::with_capacity(target_len);
+        msg.extend_from_slice(prefix);
+        msg.resize(msg.len() + pad, b'a');
+        msg.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(msg.len(), target_len);
+        let mut r = SRequest::default();
+        assert_eq!(span::parse_request(&msg, &mut r), Ok(target_len));
+        assert!(matches!(span::parse_request_secure(&msg, &mut SRequest::default(), &cfg), Ok(SecureStatus::Complete(o)) if o.consumed == target_len));
+        let mut bare_lf = msg.clone();
+        bare_lf[target_len - 2] = b'\n';
+        bare_lf.pop();
+        assert_eq!(span::parse_request_secure(&bare_lf, &mut SRequest::default(), &cfg), Err(SE::BareLineEnding));
+    }
+    for target_len in [19usize, 31, 32, 64, 76, 77] {
+        let prefix = b"HTTP/1.1 200 OK\r\n";
+        let mut msg = Vec::with_capacity(target_len);
+        msg.extend_from_slice(prefix);
+        if target_len > prefix.len() + 2 {
+            msg.extend_from_slice(b"X: ");
+            msg.resize(target_len - 4, b'z');
+            msg.extend_from_slice(b"\r\n");
+        }
+        msg.extend_from_slice(b"\r\n");
+        assert_eq!(msg.len(), target_len);
+        let mut r = SResponse::default();
+        assert_eq!(span::parse_response(&msg, &mut r), Ok(target_len));
+        assert!(matches!(span::parse_response_secure(&msg, &mut SResponse::default(), &cfg), Ok(SecureResponseStatus::Complete(o)) if o.consumed == target_len));
+        let mut bare_lf = msg.clone();
+        bare_lf[target_len - 2] = b'\n';
+        bare_lf.pop();
+        assert_eq!(span::parse_response_secure(&bare_lf, &mut SResponse::default(), &cfg), Err(SE::BareLineEnding));
+    }
+
     // Multi-block (>256B) lazy lookup: 1B, 2B, and >2B names + first/last-byte near-miss collisions.
     let mut big = Vec::from(&b"GET /big HTTP/1.1\r\n"[..]);
     for i in 0..16 {
@@ -675,4 +702,135 @@ fn cond_simd_swar_lut_edge_cases() {
     assert!(parse_cache_control(b"ext=\"ok\\t\\\\\\\"\\x80\"").is_ok());
     assert_eq!(parse_cache_control(b"ext=\"bad\\\x01\""), Err(CondError::InvalidCacheControl));
     assert_eq!(parse_cache_control(b"ext=\"dangling\\"), Err(CondError::InvalidCacheControl));
+}
+
+#[test]
+fn rfc_and_formatter_edge_cases() {
+    use core::fmt::Write as _;
+    use marbhttp_header::cond::{parse_cache_control, HttpDate};
+    use marbhttp_header::range::{format_content_range, ContentRange, ResolvedByteRange};
+    use marbhttp_header::span::{
+        parse_response_secure, parse_response_secure_default, parse_response_secure_resume, parse_response_secure_with_headers, parse_response_secure_with_uninit_headers, Header, ParseCursor, ParseError, ResponseHead,
+        ResponseN, SecureConfig, SecureError, SecureResponseStatus,
+    };
+
+    // 1. parse_response_secure*: reject invalid status codes 000..=099 and 600..=999 across all paths.
+    let lenient_cfg = SecureConfig::new().with_allow_multiple_spaces_in_response_status_delimiters(true);
+    let def_cfg = SecureConfig::new();
+    for code in ["000", "001", "099", "600", "601", "999"] {
+        let short_raw = format!("HTTP/1.1 {code} Bad\r\nX-A: 1\r\n\r\n");
+        let long_raw = format!("HTTP/1.1 {code} Bad\r\nX-Padding-Header: {}\r\n\r\n", "a".repeat(80));
+        for raw in [short_raw.as_bytes(), long_raw.as_bytes()] {
+            let mut resp = ResponseN::<16>::default();
+            assert_eq!(parse_response_secure_default(raw, &mut resp), Err(SecureError::Parse(ParseError::Invalid)), "default code={code}");
+            assert_eq!(parse_response_secure(raw, &mut resp, &lenient_cfg), Err(SecureError::Parse(ParseError::Invalid)), "lenient code={code}");
+
+            let mut head = ResponseHead::default();
+            let mut hdrs = [Header::default(); 16];
+            assert_eq!(parse_response_secure_with_headers(raw, &mut head, &mut hdrs, &def_cfg), Err(SecureError::Parse(ParseError::Invalid)));
+
+            let mut uhdrs = [const { core::mem::MaybeUninit::uninit() }; 16];
+            assert_eq!(parse_response_secure_with_uninit_headers(raw, &mut head, &mut uhdrs, &def_cfg), Err(SecureError::Parse(ParseError::Invalid)));
+
+            let mut cur = ParseCursor::new();
+            let mut res_err = None;
+            for i in 1..=raw.len() {
+                match parse_response_secure_resume(&raw[..i], &mut resp, &mut cur, &def_cfg) {
+                    Ok(SecureResponseStatus::Partial) => {}
+                    other => {
+                        res_err = Some(other);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(res_err, Some(Err(SecureError::Parse(ParseError::Invalid))), "resume code={code}");
+        }
+    }
+    // Valid boundary status codes 100..=599 are accepted on both short-fast and general paths.
+    for code in ["100", "101", "200", "204", "304", "400", "500", "599"] {
+        let short_raw = format!("HTTP/1.1 {code} OK\r\nX-A: 1\r\n\r\n");
+        let long_raw = format!("HTTP/1.1 {code} OK\r\nX-Padding-Header: {}\r\n\r\n", "a".repeat(80));
+        for raw in [short_raw.as_bytes(), long_raw.as_bytes()] {
+            let mut resp = ResponseN::<16>::default();
+            assert!(matches!(parse_response_secure_default(raw, &mut resp), Ok(SecureResponseStatus::Complete(_))), "valid code={code}");
+        }
+    }
+
+    // 2. HttpDate formatters: reject out-of-range and invalid calendar fields in both format_into and Display.
+    let mut dbuf = [0u8; 29];
+    let invalid_dates = [
+        HttpDate { year: 10_000, month: 1, day: 1, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: u16::MAX, month: 1, day: 1, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 0, day: 1, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 13, day: 1, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 1, day: 0, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 1, day: 32, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2023, month: 2, day: 29, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 1900, month: 2, day: 29, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 2, day: 30, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 4, day: 31, hour: 0, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 1, day: 1, hour: 24, minute: 0, second: 0 },
+        HttpDate { year: 2024, month: 1, day: 1, hour: 0, minute: 60, second: 0 },
+        HttpDate { year: 2024, month: 1, day: 1, hour: 0, minute: 0, second: 61 },
+        HttpDate { year: 2024, month: 1, day: 1, hour: 255, minute: 255, second: 255 },
+    ];
+    for d in invalid_dates {
+        assert_eq!(d.format_into(&mut dbuf), None, "format_into should reject {d:?}");
+        let mut s = String::new();
+        assert!(write!(&mut s, "{d}").is_err(), "Display should reject {d:?}");
+    }
+    let valid_leap = HttpDate { year: 2024, month: 2, day: 29, hour: 23, minute: 59, second: 60 };
+    assert_eq!(valid_leap.format_into(&mut dbuf), Some("Thu, 29 Feb 2024 23:59:60 GMT"));
+
+    // 3. ContentRange formatters: reject inverted or out-of-bounds ranges in format_into, format_content_range, and Display.
+    let mut rbuf = [0u8; 64];
+    let invalid_ranges = [
+        ContentRange::Bytes { start: 10, end: 5, complete_len: None },
+        ContentRange::Bytes { start: 10, end: 5, complete_len: Some(100) },
+        ContentRange::Bytes { start: 0, end: 100, complete_len: Some(100) },
+        ContentRange::Bytes { start: 0, end: 101, complete_len: Some(100) },
+        ContentRange::Bytes { start: 0, end: 0, complete_len: Some(0) },
+    ];
+    for cr in invalid_ranges {
+        assert_eq!(cr.format_into(&mut rbuf), None, "format_into should reject {cr:?}");
+        let mut s = String::new();
+        assert!(write!(&mut s, "{cr}").is_err(), "Display should reject {cr:?}");
+    }
+    assert_eq!(format_content_range(ResolvedByteRange { start: 5, end: 4 }, Some(10), &mut rbuf), None);
+    assert_eq!(format_content_range(ResolvedByteRange { start: 0, end: 10 }, Some(10), &mut rbuf), None);
+    assert_eq!(ContentRange::Bytes { start: 0, end: 0, complete_len: Some(1) }.format_into(&mut rbuf), Some("bytes 0-0/1"));
+    assert_eq!(ContentRange::Bytes { start: 0, end: 0, complete_len: None }.format_into(&mut rbuf), Some("bytes 0-0/*"));
+    assert_eq!(ContentRange::Unsatisfied { complete_len: 0 }.format_into(&mut rbuf), Some("bytes */0"));
+
+    // 4. CacheControl: bare max-stale clears prior bounded max-stale=<delta> in both parse and merge.
+    let cc_bare_after = parse_cache_control(b"max-stale=60, max-stale").unwrap();
+    assert!(cc_bare_after.has_max_stale());
+    assert_eq!(cc_bare_after.max_stale, None);
+
+    let cc_bare_after_mixed = parse_cache_control(b"max-stale=60, no-cache, MAX-STALE").unwrap();
+    assert!(cc_bare_after_mixed.has_max_stale() && cc_bare_after_mixed.no_cache());
+    assert_eq!(cc_bare_after_mixed.max_stale, None);
+
+    let cc_bounded_after = parse_cache_control(b"max-stale, max-stale=60").unwrap();
+    assert!(cc_bounded_after.has_max_stale());
+    assert_eq!(cc_bounded_after.max_stale, Some(60));
+
+    let cc_invalid_after = parse_cache_control(b"max-stale=60, max-stale=bogus").unwrap();
+    assert!(cc_invalid_after.has_max_stale());
+    assert_eq!(cc_invalid_after.max_stale, Some(60));
+
+    let mut merged_bare = parse_cache_control(b"max-stale=60").unwrap();
+    merged_bare.merge(parse_cache_control(b"max-stale").unwrap());
+    assert!(merged_bare.has_max_stale());
+    assert_eq!(merged_bare.max_stale, None);
+
+    let mut merged_unrelated = parse_cache_control(b"max-stale=60").unwrap();
+    merged_unrelated.merge(parse_cache_control(b"no-cache").unwrap());
+    assert!(merged_unrelated.has_max_stale() && merged_unrelated.no_cache());
+    assert_eq!(merged_unrelated.max_stale, Some(60));
+
+    let mut merged_override = parse_cache_control(b"max-stale").unwrap();
+    merged_override.merge(parse_cache_control(b"max-stale=30").unwrap());
+    assert!(merged_override.has_max_stale());
+    assert_eq!(merged_override.max_stale, Some(30));
 }

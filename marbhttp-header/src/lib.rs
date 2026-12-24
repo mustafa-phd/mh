@@ -363,8 +363,17 @@ pub mod range {
             #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
             /// Parses an RFC 9110 §14.4 `Content-Range` header value.
             #[inline] pub fn parse(input: &[u8]) -> Result<Self, RangeError> { parse_content_range(input) }
-            /// Formats this `Content-Range` value into `buf` without allocation, returning `None` if `buf` is too small.
+            /// Returns `true` if the byte-range bounds are valid per RFC 9110 §14.4 (`start <= end` and, when present, `end < complete_len`).
+            #[inline(always)] const fn is_valid(self) -> bool {
+                match self {
+                    Self::Bytes { start, end, complete_len: Some(len) } => start <= end && end < len,
+                    Self::Bytes { start, end, complete_len: None } => start <= end,
+                    Self::Unsatisfied { .. } => true,
+                }
+            }
+            /// Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small.
             #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
+                if !self.is_valid() { return None; }
                 let mut n = write_bytes(b"bytes ", buf)?;
                 match *self {
                     Self::Bytes { start, end, complete_len } => {
@@ -385,6 +394,7 @@ pub mod range {
         }
         impl fmt::Display for ContentRange {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                if !self.is_valid() { return Err(fmt::Error); }
                 match *self {
                     Self::Bytes { start, end, complete_len: Some(len) } => write!(f, "bytes {start}-{end}/{len}"),
                     Self::Bytes { start, end, complete_len: None } => write!(f, "bytes {start}-{end}/*"),
@@ -762,14 +772,24 @@ pub mod cond {
             #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_http_date(input) }
             /// Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1).
             #[inline] pub fn to_unix_secs(self) -> i64 { days_from_civil(self.year, self.month, self.day) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
-            /// Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29`.
+            /// Returns `true` if all date/time fields are within valid RFC 9110 ranges (`year <= 9999`, valid calendar `month`/`day`, `hour <= 23`, `minute <= 59`, `second <= 60`).
+            #[inline(always)] fn is_valid(self) -> bool {
+                self.year <= 9999
+                    && (1..=12).contains(&self.month)
+                    && self.day >= 1
+                    && (self.day <= 28 || self.day <= days_in_month(self.year, self.month))
+                    && self.hour <= 23
+                    && self.minute <= 59
+                    && self.second <= 60
+            }
+            /// Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid.
             #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-                if buf.len() < 29 || !(1..=12).contains(&self.month) { return None; }
+                if buf.len() < 29 || !self.is_valid() { return None; }
                 let (_, doe) = civil_era_doe(self.year, self.month, self.day);
                 let di = ((doe + 3) % 7) as usize * 4;
                 let mi = (self.month - 1) as usize * 4;
                 let pairs = crate::range::DEC_PAIRS;
-                let pair = |v: u8| { let i = (if v < 100 { v } else { v % 100 }) as usize * 2; (pairs[i], pairs[i + 1]) };
+                let pair = |v: u8| { let i = (v as usize) * 2; (pairs[i], pairs[i + 1]) };
                 let (d0, d1) = pair(self.day);
                 let (y0, y1) = pair((self.year / 100) as u8);
                 let (y2, y3) = pair((self.year % 100) as u8);
@@ -1000,7 +1020,7 @@ pub mod cond {
                         self.flags |= other.flags;
                         self.max_age = other.max_age.or(self.max_age);
                         self.s_maxage = other.s_maxage.or(self.s_maxage);
-                        self.max_stale = other.max_stale.or(self.max_stale);
+                        self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) };
                         self.min_fresh = other.min_fresh.or(self.min_fresh);
                         self.stale_while_revalidate = other.stale_while_revalidate.or(self.stale_while_revalidate);
                         self.stale_if_error = other.stale_if_error.or(self.stale_if_error);
@@ -1128,7 +1148,10 @@ pub mod cond {
                         let (w0, last) = (lo_u64(name, 0), name[8] | 0x20);
                         if w0 == w8(b"immutabl") && last == b'e' { cc.flags |= CC_IMMUTABLE; }
                         else if w0 == w8(b"min-fres") && last == b'h' { cc.min_fresh = val.and_then(parse_delta_seconds).or(cc.min_fresh); }
-                        else if w0 == w8(b"max-stal") && last == b'e' { cc.flags |= CC_MAX_STALE; cc.max_stale = val.and_then(parse_delta_seconds).or(cc.max_stale); }
+                        else if w0 == w8(b"max-stal") && last == b'e' {
+                            cc.flags |= CC_MAX_STALE;
+                            cc.max_stale = match val { None => None, Some(v) => parse_delta_seconds(v).or(cc.max_stale) };
+                        }
                     }
                     12 => {
                         if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") { cc.flags |= CC_NO_TRANSFORM; }
