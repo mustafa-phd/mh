@@ -335,9 +335,13 @@ cannot make for a downstream; the caller must handle them:
    the parser already did.
 5. **Chunk extensions.** `parse_chunk_size` enforces RFC 9112 §7.1.1
    chunk-extension grammar (`*( BWS ";" BWS token [ BWS "=" BWS
-   (token / quoted-string) ] )`) and rejects trailing whitespace before
-   `CRLF`. Extension payloads are still skipped rather than parsed into
-   application semantics.
+   (token / quoted-string) ] )`), rejects trailing whitespace before
+   `CRLF`, and caps both leading BWS before `;` and the extension payload
+   after `;` at `DEFAULT_MAX_CHUNK_EXT` (**1024 bytes** by default,
+   matching `marbhttp-body` and `marbhttp-body-secure`). Use
+   `parse_chunk_size_with_limit(buf, max_ext)` when a stricter (e.g., `0`)
+   or custom extension bound is needed. Extension payloads are still
+   skipped rather than parsed into application semantics.
 6. **Different buffers for span slices.** `Request` spans are
    offsets into the buffer that was parsed. Calling
    `method_slice` / `path_slice` / `header_slice` with a different

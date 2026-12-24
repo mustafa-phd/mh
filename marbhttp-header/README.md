@@ -10,9 +10,11 @@ after the consumed head are untouched by the parser: it does not read,
 decode, or validate them. Secure returns `content_length` / `is_chunked`
 metadata so the caller can frame the body, but framing the body is the
 caller's job, done by the companion crates below. The ONLY exception is
-the strict API's `parse_chunk_size`: it parses ONE chunk-size line (up
-to 16 hex digits, RFC 9112 §7.1.1 chunk-extension grammar validated,
-no trailing whitespace before CRLF, no trailer handling).
+the strict API's `parse_chunk_size` (and `parse_chunk_size_with_limit`):
+it parses ONE chunk-size line (up to 16 hex digits, RFC 9112 §7.1.1
+chunk-extension grammar validated and bounded to `DEFAULT_MAX_CHUNK_EXT`
+= 1024 bytes by default, no trailing whitespace before CRLF, no trailer
+handling).
 
 ## Companion crates (workspace `marbhttp`)
 

@@ -167,17 +167,26 @@ def_items! {
         /// Unwraps `Status::Complete(t)`, panicking on `Status::Partial`.
         #[inline] pub fn unwrap(self) -> T { match self { Self::Complete(t) => t, Self::Partial => panic!("Tried to unwrap Status::Partial") } }
     }
-    struct SliceSink<'a, 'b>(&'a mut [MaybeUninit<Header<'b>>]);
+    struct SliceSink<'a, 'b> { dst: &'a mut [MaybeUninit<Header<'b>>], last: Option<(usize, Header<'b>)> }
+    impl<'a, 'b> SliceSink<'a, 'b> {
+        #[inline(always)] fn new(dst: &'a mut [MaybeUninit<Header<'b>>]) -> Self { Self { dst, last: None } }
+    }
     impl<'b> HeaderSink<'b> for SliceSink<'_, 'b> {
-        fn cap(&self) -> usize { self.0.len() }
+        fn cap(&self) -> usize { self.dst.len() }
         fn push(&mut self, buf: &'b [u8], idx: usize, n: span::Span, v: span::Span) {
-            self.0[idx].write(Header { name: simd::ascii_or_empty(n.as_slice(buf)), value: v.as_slice(buf) });
+            let hdr = Header { name: simd::ascii_or_empty(n.as_slice(buf)), value: v.as_slice(buf) };
+            self.dst[idx].write(hdr);
+            self.last = Some((idx, hdr));
         }
         fn fold(&mut self, buf: &'b [u8], idx: usize, mut pos: usize, vend: usize) {
-            // SAFETY: `idx < cnt <= self.0.len()` was previously initialized by `push`.
-            let prev = &mut unsafe { self.0[idx].assume_init_mut() }.value;
-            if prev.is_empty() { while pos < vend && matches!(buf[pos], b' ' | b'\t') { pos += 1; } *prev = &buf[pos..vend]; }
-            else { let off = prev.as_ptr() as usize - buf.as_ptr() as usize; if vend > off { *prev = &buf[off..vend]; } }
+            if let Some((last_idx, mut hdr)) = self.last {
+                if last_idx == idx {
+                    if hdr.value.is_empty() { while pos < vend && matches!(buf[pos], b' ' | b'\t') { pos += 1; } hdr.value = &buf[pos..vend]; }
+                    else { let off = hdr.value.as_ptr() as usize - buf.as_ptr() as usize; if vend > off { hdr.value = &buf[off..vend]; } }
+                    self.dst[idx].write(hdr);
+                    self.last = Some((idx, hdr));
+                }
+            }
         }
     }
     macro_rules! def_parser_config {
@@ -224,7 +233,7 @@ def_items! {
                 /// Creates a new message backed by `headers`.
                 #[inline] pub fn new(headers: &'h mut [Header<'b>]) -> Self { Self { $($f: None,)* headers } }
                 #[cold] #[inline(never)] fn parse_core_slow(&mut self, $b: &'b [u8], $c: &span::SpanConfig, dst: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
-                    $(self.$f = None;)* let ($s, mut sink) = (self, SliceSink(dst));
+                    $(self.$f = None;)* let ($s, mut sink) = (self, SliceSink::new(dst));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None)))
                 }
                 #[inline(always)] fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, out: &mut [MaybeUninit<Header<'b>>]) -> Result<(usize, usize)> {
@@ -249,7 +258,7 @@ def_items! {
                 }
                 #[inline] fn parse_uninit_cfg(&mut self, buf: &'b [u8], cfg: &span::SpanConfig, h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> {
                     match self.parse_core(buf, cfg, h)? {
-                        // SAFETY: `c <= h.len()` elements were initialized by `parse_core`.
+                        // SAFETY: `parse_core` initializes `h[..c]` with `c <= h.len()` whenever it returns `Status::Complete((_, c))`.
                         Status::Complete((pos, c)) => { self.headers = unsafe { simd::assume_init_slice_mut(h, c) }; Ok(Status::Complete(pos)) }
                         Status::Partial => Ok(Status::Partial),
                     }
@@ -264,8 +273,7 @@ def_items! {
     def_strict_msg!(
         "Parsed HTTP/1.x request referencing slices of the input buffer.", Request, span::RequestHead, simd::dispatch_parse_out::<simd::CompatOut>,
         ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), false,
-        // SAFETY: `h.method` and `h.path` passed ASCII token/printable validation in `$disp`.
-        |r, b, _c, h| { (r.method, r.path, r.version) = (Some(unsafe { simd::ascii_str_unchecked(h.method.as_slice(b)) }), Some(unsafe { simd::ascii_str_unchecked(h.path.as_slice(b)) }), Some(h.version)); },
+        |r, b, _c, h| { (r.method, r.path, r.version) = (Some(str::from_utf8(h.method.as_slice(b)).unwrap_or("")), Some(str::from_utf8(h.path.as_slice(b)).unwrap_or("")), Some(h.version)); },
         |r, b, c| scalar_req_line(b, c.allow_multiple_spaces_in_request_line_delimiters, true).map(|(ms, ps, v, p)| { (r.method, r.path, r.version) = (Some(simd::ascii_or_empty(ms.as_slice(b))), Some(str::from_utf8(ps.as_slice(b)).unwrap_or("")), Some(v)); p })
     );
     def_strict_msg!(
@@ -291,7 +299,7 @@ def_items! {
     /// Empty sentinel header for initializing fixed-size header arrays.
     pub const EMPTY_HEADER: Header<'static> = Header { name: "", value: b"" };
     #[cold] #[inline(never)] fn parse_headers_slow<'b: 'h, 'h>(src: &'b [u8], dst: &'h mut [Header<'b>]) -> Result<(usize, &'h [Header<'b>])> {
-        let mut sink = SliceSink(simd::slice_as_uninit_mut(dst));
+        let mut sink = SliceSink::new(simd::slice_as_uninit_mut(dst));
         match DiagOutcome::into_compat(scalar_headers(src, (0, 0), &mut sink, &span::SpanConfig::new(), false, None))? { Status::Complete((pos, count)) => Ok(Status::Complete((pos, &dst[..count]))), Status::Partial => Ok(Status::Partial) }
     }
     /// Parses an HTTP/1.x header block (or chunked trailer block) into `dst` using SIMD acceleration.
@@ -336,8 +344,22 @@ def_items! {
             match *s.get(pos).ok_or(E::Incomplete)? { b';' if pos < lim => continue, b'\r' | b'\n' if !had => return Ok(pos), _ => return Err(E::MalformedExt) }
         }
     }
+    /// Default maximum chunk-extension byte budget enforced by [`parse_chunk_size`] (1024 bytes, matching `marbhttp-body` and `marbhttp-body-secure`).
+    ///
+    /// Bounds both optional leading BWS before `;` and the extension payload after `;`.
+    pub const DEFAULT_MAX_CHUNK_EXT: usize = 1024;
     /// Parses a chunked transfer-coding size line (`hex[;ext]\r\n`), returning `(consumed, size)`.
-    pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
+    ///
+    /// Enforces RFC 9112 §7.1.1 chunk-extension syntax with a default extension limit of [`DEFAULT_MAX_CHUNK_EXT`] (1024 bytes).
+    /// Use [`parse_chunk_size_with_limit`] to specify a custom extension byte limit.
+    #[inline] pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
+        parse_chunk_size_with_limit(buf, DEFAULT_MAX_CHUNK_EXT)
+    }
+    /// Parses a chunked transfer-coding size line (`hex[;ext]\r\n`) with an explicit `max_ext` byte limit on chunk extensions.
+    ///
+    /// Both leading BWS before `;` and the extension payload after `;` are bounded to at most `max_ext` bytes;
+    /// inputs exceeding `max_ext` return `Err(InvalidChunkSize)`. Pass `0` to reject any chunk extension.
+    pub fn parse_chunk_size_with_limit(buf: &[u8], max_ext: usize) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
         let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
         let lim = len.min(16);
         while pos < lim {
@@ -349,7 +371,7 @@ def_items! {
         if pos >= len { return Ok(Status::Partial); }
         ensure!(pos != 0 && !(pos == 16 && HEX_LUT[buf[pos] as usize] != 0xFF), InvalidChunkSize);
         if pos + 1 < len && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Ok(Status::Complete((pos + 2, size))); }
-        if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, None) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
+        if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, Some(max_ext)) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
         match buf.get(pos + 1) { None => Ok(Status::Partial), Some(b'\n') => Ok(Status::Complete((pos + 2, size))), Some(_) => Err(InvalidChunkSize) }
     }
 }
