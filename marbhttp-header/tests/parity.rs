@@ -977,3 +977,49 @@ fn simd_tier_parity() {
         }
     }
 }
+
+#[test]
+fn cond_http_date_non_digit_bytes_no_overflow() {
+    const NON_DIGITS: [u8; 8] = [0x00, 0x20, 0x2F, 0x3A, 0x4A, 0x7F, 0x80, 0xFF];
+    let imf_base = *b"Sun, 06 Nov 1994 08:49:37 GMT";
+    for pos in [5, 6, 12, 13, 14, 15, 17, 18, 20, 21, 23, 24] {
+        for &byte in &NON_DIGITS {
+            let mut buf = imf_base;
+            buf[pos] = byte;
+            assert_eq!(parse_http_date(&buf), Err(CondError::InvalidDate), "imf pos={pos} byte=0x{byte:02x}");
+        }
+    }
+    let rfc850_base = *b"Sunday, 06-Nov-94 08:49:37 GMT";
+    for pos in [8, 9, 15, 16, 18, 19, 21, 22, 24, 25] {
+        for &byte in &NON_DIGITS {
+            let mut buf = rfc850_base;
+            buf[pos] = byte;
+            assert_eq!(parse_http_date(&buf), Err(CondError::InvalidDate), "rfc850 pos={pos} byte=0x{byte:02x}");
+        }
+    }
+    let asctime_base = *b"Sun Nov 16 08:49:37 1994";
+    for pos in [8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22, 23] {
+        for &byte in &NON_DIGITS {
+            if pos == 8 && byte == b' ' {
+                continue;
+            }
+            let mut buf = asctime_base;
+            buf[pos] = byte;
+            assert_eq!(parse_http_date(&buf), Err(CondError::InvalidDate), "asctime pos={pos} byte=0x{byte:02x}");
+        }
+    }
+    for &byte in &NON_DIGITS {
+        let mut cc_short = *b"max-age=\"00\"";
+        cc_short[9] = byte;
+        match parse_cache_control(&cc_short) {
+            Ok(cc) => assert_eq!(cc.max_age, None),
+            Err(e) => assert_eq!(e, CondError::InvalidCacheControl),
+        }
+        let mut cc_long = *b"max-age=\"0000000000\"";
+        cc_long[9] = byte;
+        match parse_cache_control(&cc_long) {
+            Ok(cc) => assert_eq!(cc.max_age, None),
+            Err(e) => assert_eq!(e, CondError::InvalidCacheControl),
+        }
+    }
+}

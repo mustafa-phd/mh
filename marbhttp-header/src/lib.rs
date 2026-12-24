@@ -843,7 +843,7 @@ pub mod cond {
             let key = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | 0x0100_0000;
             DAY_LUT[day_hash(b[0], b[1])] == key
         }
-        #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then_some(d0 * 10 + d1) }
+        #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then(|| d0 * 10 + d1) }
         #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> {
             let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(0x3030_3030);
             (((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) == 0).then(|| ((w & 0xf) * 1000 + ((w >> 8) & 0xf) * 100 + ((w >> 16) & 0xf) * 10 + ((w >> 24) & 0xf)) as u16)
