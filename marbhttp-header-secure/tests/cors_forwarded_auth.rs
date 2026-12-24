@@ -231,6 +231,62 @@ fn forwarded_xff_proto_host_and_via() {
         let _ = parse_forwarded(&fbuf[..len]).take(32).count();
         let _ = parse_via(&fbuf[..len]).take(32).count();
     }
+
+    // Bare IPv6, single-pass XFF, and fused Forwarded/Via edge cases
+    for ok_ip in [b"::".as_slice(), b"::1", b"2001:db8::", b"::ffff:192.0.2.1", b"1:2:3:4:5:6:192.0.2.1", b"1:2:3:4:5:6:7:8", b"[::1]", b"[2001:db8::1]"] {
+        assert_eq!(resolve_x_forwarded_for_client(ok_ip, 0), Ok(Some(ok_ip)), "should accept ip: {:?}", ok_ip);
+    }
+    for bad_ip in [
+        b":".as_slice(),
+        b":::",
+        b"::1:",
+        b":1::",
+        b"1::2::3",
+        b"1:2:3:4:5:6:7:8:9",
+        b"1:2:3:4:5:6:7:192.0.2.1",
+        b"::1:2:3:4:5:6:192.0.2.1",
+        b"12345::1",
+        b"1:2:3:4:5:6:7:8::",
+        b"::.1.2.3",
+        b"[::1",
+        b"::1]",
+        b"192.0.2.01",
+        b"1::g",
+    ] {
+        assert_eq!(resolve_x_forwarded_for_client(bad_ip, 0), Err(ForwardedError::InvalidNode), "should reject ip: {:?}", bad_ip);
+    }
+    assert_eq!(resolve_x_forwarded_for_client(b"bogus, 192.0.2.1", 0), Err(ForwardedError::InvalidNode));
+    assert_eq!(resolve_x_forwarded_for_client(b"   ", 0), Err(ForwardedError::Empty));
+    for bad_xff in [b", 192.0.2.1".as_slice(), b"192.0.2.1,", b"192.0.2.1, , 10.0.0.1"] {
+        assert_eq!(resolve_x_forwarded_for_client(bad_xff, 0), Err(ForwardedError::InvalidNode));
+    }
+
+    let fwd_q = parse_forwarded(br#"FoR=192.0.2.1;By=10.0.0.1;HoSt=example.com;PrOtO=https;ext="a,b", for=10.0.0.2"#).collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(fwd_q.len(), 2);
+    assert_eq!(fwd_q[0].extensions(), &[(b"ext".as_slice(), b"a,b".as_slice())]);
+    for bad_fwd in [b"for=192.0.2.1, ".as_slice(), b", for=192.0.2.1", b"for=192.0.2.1, , for=10.0.0.1", b"for=192.0.2.1; , for=10.0.0.1", b"for=192.0.2.1;ext=\"a\x01b\""] {
+        assert!(parse_forwarded(bad_fwd).any(|r| r.is_err()), "should reject forwarded: {:?}", bad_fwd);
+    }
+
+    let via_esc = parse_via(br#"1.1 p1 (a \(b\), (c, d)), HTTP/2 p2"#).collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(via_esc.len(), 2);
+    assert_eq!(via_esc[0].comment, Some(br#"(a \(b\), (c, d))"#.as_slice()));
+    for bad_via in [b"1.1 p1, ".as_slice(), b", 1.1 p1", b"1.1 p1, , 1.1 p2", b"1.1 p1 (ok) extra", b"1.1 p1 )", b"1.1 p1 ((((((((()))))))))"] {
+        assert!(parse_via(bad_via).any(|r| r.is_err()), "should reject via: {:?}", bad_via);
+    }
+
+    // CORS prefix fast-paths, SWAR comma boundaries, and classification edge cases
+    assert_eq!(parse_origin(b"HTTPS://example.com").unwrap(), Origin::Tuple { scheme: b"HTTPS", host: b"example.com", host_kind: HostKind::RegName, port: None });
+    assert_eq!(parse_origin(b"app+v1://host:1234").unwrap(), Origin::Tuple { scheme: b"app+v1", host: b"host", host_kind: HostKind::RegName, port: Some(1234) });
+    assert!(parse_origin(b"https://").is_err() && parse_origin(b"http://").is_err());
+    assert!(parse_allow_origin(b"https://").is_err() && parse_allow_origin(b"http://").is_err());
+    assert!(parse_allow_methods(b"GET, POST, BAD METHOD").is_err());
+    assert!(parse_allow_methods(b"GET, ").is_err());
+    assert!(parse_request_headers(b"Accept, Content-Type, Bad Header").is_err());
+    assert!(parse_allow_headers(b"Authorization, X-Custom-1, ").is_err());
+    let wide = parse_request_headers(b"Accept, Origin, Host, Authorization, Content-Type, X-Trace-Id, Cache-Control").unwrap();
+    assert_eq!(wide.iter().count(), 7);
+    assert!(wide.contains_known(KnownHeader::CacheControl) && wide.contains(b"x-trace-id"));
 }
 
 #[test]

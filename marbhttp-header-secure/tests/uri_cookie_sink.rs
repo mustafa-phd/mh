@@ -136,6 +136,43 @@ compact_items! {
         for err in [CookieError::EmptyName, CookieError::InvalidName, CookieError::InvalidValue, CookieError::MissingEquals, CookieError::InvalidAttribute] {
             assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty());
         }
+
+        // Exhaustive RFC 6265 cookie-octet validation across scalar (<8), SWAR (8..16), and SIMD (>=16) paths
+        for b in 0u8..=255 {
+            let expected_ok = matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E);
+            for len in [1usize, 7, 8, 15, 16, 17, 31, 32, 33] {
+                let mut raw = vec![b'a'; len + 2];
+                raw[0] = b'k';
+                raw[1] = b'=';
+                // Place `b` at start, middle, and end of the value
+                for pos in [0, len / 2, len - 1] {
+                    raw[2..].fill(b'a');
+                    raw[2 + pos] = b;
+                    let res = parse_cookies(&raw).next().unwrap();
+                    if b == b';' {
+                        // ';' splits into a second segment
+                        assert!(res.is_ok() || res.is_err());
+                    } else if b == b' ' || b == b'\t' {
+                        // Trailing OWS is trimmed by CookieIter, interior OWS is rejected
+                        if pos == len - 1 { assert!(res.is_ok(), "trailing OWS b={b} len={len}"); }
+                        else { assert_eq!(res, Err(CookieError::InvalidValue), "interior OWS b={b} len={len} pos={pos}"); }
+                    } else if b == b'"' && len == 1 {
+                        assert_eq!(res, Err(CookieError::InvalidValue));
+                    } else if expected_ok {
+                        assert!(res.is_ok(), "should accept b={b:#x} len={len} pos={pos}");
+                    } else {
+                        assert_eq!(res, Err(CookieError::InvalidValue), "should reject b={b:#x} len={len} pos={pos}");
+                    }
+                }
+            }
+        }
+
+        // Set-Cookie SWAR attribute edge cases: OWS around '=', invalid tchar in unknown attrs, 0x0D != '-'
+        let sc_ows = parse_set_cookie(b"k=v; Path = /v1; Max-Age = 60; Domain = example.com").unwrap();
+        assert_eq!((sc_ows.path, sc_ows.max_age, sc_ows.domain), (Some(b"/v1".as_slice()), Some(60), Some(b"example.com".as_slice())));
+        for bad in [b"k=v; max\rage=10".as_slice(), b"k=v; Bad Attr=1", b"k=v; Bad\x00Attr", b"k=v; Bad Attr"] {
+            assert_eq!(parse_set_cookie(bad), Err(CookieError::InvalidAttribute), "should reject {bad:?}");
+        }
     }
 
     #[test]
