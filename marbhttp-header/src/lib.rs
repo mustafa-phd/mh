@@ -12,6 +12,7 @@
 //! assert_eq!((req.method, req.path, req.headers[0].name), (Some("GET"), Some("/items"), "Host"));
 //! ```
 use core::{fmt, mem::MaybeUninit, result, str};
+pub mod cond;
 pub mod lazy;
 mod simd;
 pub mod span;
@@ -123,7 +124,7 @@ def_items! {
                     $(self.$f = None;)* let ($s, mut sink) = (self, SliceSink(dst.0, dst.1));
                     DiagOutcome::into_compat($line.and_then(|pos| scalar_headers($b, (pos, 0), &mut sink, $c, $is_resp, None)))
                 }
-                #[inline] fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
+                #[inline(always)] fn parse_core(&mut self, $fb: &'b [u8], $fc: &span::SpanConfig, dst: (*mut Header<'b>, usize)) -> Result<(usize, usize)> {
                     if $fb.len() <= simd::MAX_TOTAL {
                         let mut $fh = <$Head>::default();
                         // SAFETY: `dst` points to `dst.1` writable `Header<'b>` slots (valid as `MaybeUninit<Header<'b>>`).
@@ -243,10 +244,17 @@ def_items! {
     }
     /// Parses a chunked transfer-coding size line (`hex[;ext]\r\n`), returning `(consumed, size)`.
     pub fn parse_chunk_size(buf: &[u8]) -> result::Result<Status<(usize, u64)>, InvalidChunkSize> {
-        let (mut pos, mut size) = (0usize, 0u64);
-        while pos < buf.len() && HEX_LUT[buf[pos] as usize] != 0xFF { ensure!(pos <= 15, InvalidChunkSize); size = (size << 4) | (HEX_LUT[buf[pos] as usize] as u64); pos += 1; }
-        if pos >= buf.len() { return Ok(Status::Partial); }
-        ensure!(pos != 0, InvalidChunkSize);
+        let (len, mut pos, mut size) = (buf.len(), 0usize, 0u64);
+        let lim = len.min(16);
+        while pos < lim {
+            let d = HEX_LUT[buf[pos] as usize];
+            if d == 0xFF { break; }
+            size = (size << 4) | (d as u64);
+            pos += 1;
+        }
+        if pos >= len { return Ok(Status::Partial); }
+        ensure!(pos != 0 && !(pos == 16 && HEX_LUT[buf[pos] as usize] != 0xFF), InvalidChunkSize);
+        if pos + 1 < len && buf[pos] == b'\r' && buf[pos + 1] == b'\n' { return Ok(Status::Complete((pos + 2, size))); }
         if buf[pos] != b'\r' { pos = match validate_chunk_ext(buf, pos, None) { Ok(p) if buf[p] == b'\r' => p, Err(ChunkExtError::Incomplete) => return Ok(Status::Partial), _ => return Err(InvalidChunkSize) }; }
         match buf.get(pos + 1) { None => Ok(Status::Partial), Some(b'\n') => Ok(Status::Complete((pos + 2, size))), Some(_) => Err(InvalidChunkSize) }
     }
@@ -319,26 +327,29 @@ pub mod range {
         }
         const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
         #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
-            let (mut tmp, mut k) = ([0u8; 20], 20usize);
+            let (mut tmp, mut k) = (core::mem::MaybeUninit::<[u8; 20]>::uninit(), 20usize);
+            let tp = tmp.as_mut_ptr().cast::<u8>();
             while v >= 100 {
                 let r = ((v % 100) as usize) * 2;
                 v /= 100;
                 k -= 2;
-                tmp[k] = DEC_PAIRS[r];
-                tmp[k + 1] = DEC_PAIRS[r + 1];
+                // SAFETY: `k` starts at 20 and decrements by 2 at most 9 times (`k >= 2`), so `k..k + 2` is in bounds of `tmp`.
+                unsafe { tp.add(k).write(DEC_PAIRS[r]); tp.add(k + 1).write(DEC_PAIRS[r + 1]); }
             }
             if v >= 10 {
                 let r = (v as usize) * 2;
                 k -= 2;
-                tmp[k] = DEC_PAIRS[r];
-                tmp[k + 1] = DEC_PAIRS[r + 1];
+                // SAFETY: `k >= 0` and `k + 1 < 20`.
+                unsafe { tp.add(k).write(DEC_PAIRS[r]); tp.add(k + 1).write(DEC_PAIRS[r + 1]); }
             } else {
                 k -= 1;
-                tmp[k] = b'0' + v as u8;
+                // SAFETY: `k < 20`.
+                unsafe { tp.add(k).write(b'0' + v as u8); }
             }
             let n = 20 - k;
             if dst.len() < n { return None; }
-            dst[..n].copy_from_slice(&tmp[k..]);
+            // SAFETY: `tmp[k..20]` was fully initialized above and `dst.len() >= n`.
+            unsafe { core::ptr::copy_nonoverlapping(tp.add(k), dst.as_mut_ptr(), n); }
             Some(n)
         }
         #[inline(always)] fn write_bytes(src: &[u8], dst: &mut [u8]) -> Option<usize> {
@@ -423,33 +434,51 @@ pub mod range {
             Some(((v & 0x0000_ffff_0000_0000) >> 32) + ((v & 0x0000_0000_ffff_ffff) * 10_000))
         }
         #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
-            let len = b.len();
+            let (len, ptr) = (b.len(), b.as_ptr());
             if i >= len { return Err(RangeError::InvalidSyntax); }
-            let d0 = b[i].wrapping_sub(b'0');
+            // SAFETY: `i < len`.
+            let d0 = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
             if d0 > 9 { return Err(RangeError::InvalidSyntax); }
-            let (start, fast_end, mut val) = (i, len.min(i + 19), d0 as u64);
+            let mut val = d0 as u64;
             i += 1;
-            let short_end = fast_end.min(start + 4);
-            while i < short_end {
-                let d = b[i].wrapping_sub(b'0');
-                if d > 9 { return Ok((val, i)); }
-                val = val * 10 + d as u64;
-                i += 1;
+            if i + 3 <= len {
+                // SAFETY: `i + 3 <= len`, so `i..i + 3` are in bounds.
+                let (d1, d2, d3) = unsafe { ((*ptr.add(i)).wrapping_sub(b'0'), (*ptr.add(i + 1)).wrapping_sub(b'0'), (*ptr.add(i + 2)).wrapping_sub(b'0')) };
+                if d1 > 9 { return Ok((val, i)); }
+                val = val * 10 + d1 as u64;
+                if d2 > 9 { return Ok((val, i + 1)); }
+                val = val * 10 + d2 as u64;
+                if d3 > 9 { return Ok((val, i + 2)); }
+                val = val * 10 + d3 as u64;
+                i += 3;
+            } else {
+                while i < len {
+                    // SAFETY: `i < len`.
+                    let d = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
+                    if d > 9 { return Ok((val, i)); }
+                    val = val * 10 + d as u64;
+                    i += 1;
+                }
+                return Ok((val, i));
             }
-            if i == start + 4 && i + 8 <= fast_end {
-                let w0 = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let fast_end = len.min(i + 15);
+            if i + 8 <= fast_end {
+                // SAFETY: `i + 8 <= fast_end <= len`.
+                let w0 = unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u64) }.to_le();
                 if let Some(c0) = swar_digits_8(w0) {
                     val = val * 100_000_000 + c0;
                     i += 8;
                 }
             }
             while i < fast_end {
-                let d = b[i].wrapping_sub(b'0');
+                // SAFETY: `i < fast_end <= len`.
+                let d = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
                 if d > 9 { break; }
                 val = val * 10 + d as u64;
                 i += 1;
             }
-            if i == fast_end && i < len && b[i].is_ascii_digit() { return parse_digits_overflow(b, i, val); }
+            // SAFETY: `i < len` is checked before dereferencing `ptr.add(i)`.
+            if i == fast_end && i < len && unsafe { *ptr.add(i) }.is_ascii_digit() { return parse_digits_overflow(b, i, val); }
             Ok((val, i))
         }
         #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool {
@@ -546,12 +575,11 @@ pub mod range {
             let b = trim_ows(input);
             ensure!(!b.is_empty(), RangeError::Empty);
             if b[0] == b'"' {
-                ensure!(b.len() >= 2 && b[b.len() - 1] == b'"', RangeError::InvalidSyntax);
-                ensure!(b[1..b.len() - 1].iter().all(|&c| c == 0x21 || (0x23..=0x7e).contains(&c) || c >= 0x80), RangeError::InvalidSyntax);
+                let et = crate::cond::parse_etag(b).map_err(|_| RangeError::InvalidSyntax)?;
+                ensure!(!et.weak, RangeError::InvalidSyntax);
                 return Ok(IfRange::EntityTag(b));
             }
-            ensure!(!(b.len() >= 2 && (b[0] | 0x20) == b'w' && b[1] == b'/'), RangeError::InvalidSyntax);
-            ensure!(b.len() >= 20 && b.iter().all(|&c| (0x20..=0x7e).contains(&c) && c != b'"') && b.contains(&b' ') && b.contains(&b':'), RangeError::InvalidSyntax);
+            crate::cond::parse_http_date(b).map_err(|_| RangeError::InvalidSyntax)?;
             Ok(IfRange::HttpDate(b))
         }
         /// Resolves parsed `specs` against `entity_len` into `out`, returning the satisfiable count.
