@@ -273,4 +273,55 @@ pass "run_h2_h3.sh rejects unknown --only competitor"
 assert_cmd_fails "missing --compare-baseline value was unexpectedly accepted" bash "${SCRIPT_DIR}/run_h2_h3.sh" --compare-baseline
 pass "run_h2_h3.sh rejects --compare-baseline without path"
 
+# Test 5: C and Rust runner functions complete cleanly in HTTP/2 mode under set -euo pipefail
+mock_dir="${tmp_dir}/mock_h2"
+mkdir -p "${mock_dir}/bin" "${mock_dir}/src/ls-hpack" "${mock_dir}/src/ntex-h2/src/frame" "${mock_dir}/src/ntex-h2/src/hpack" \
+         "${mock_dir}/build" "${mock_dir}/payloads/h2" "${mock_dir}/results"
+cat > "${mock_dir}/bin/mock_cc" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-o" ]]; then out="$2"; shift 2; else shift; fi
+done
+cat > "${out}" <<'BIN'
+#!/usr/bin/env bash
+printf 'kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus\n'
+printf 'h2\thpack-decode-req\tls-hpack\t128\t100.000\t10.0000\t1.1921\tok\n'
+BIN
+chmod +x "${out}"
+EOF
+chmod +x "${mock_dir}/bin/mock_cc"
+
+cat > "${mock_dir}/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${CARGO_TARGET_DIR}/release"
+cat > "${CARGO_TARGET_DIR}/release/ntex-h2-bench" <<'BIN'
+#!/usr/bin/env bash
+printf 'kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus\n'
+printf 'h2\thpack-decode-req\tntex-h2\t128\t95.000\t10.5263\t1.2548\tok\n'
+BIN
+chmod +x "${CARGO_TARGET_DIR}/release/ntex-h2-bench"
+EOF
+chmod +x "${mock_dir}/bin/cargo"
+
+(
+    set -euo pipefail
+    SRC_DIR="${mock_dir}/src"
+    BUILD_DIR="${mock_dir}/build"
+    PAYLOAD_DIR="${mock_dir}/payloads"
+    CC_BIN="${mock_dir}/bin/mock_cc"
+    OFFLINE=1
+    build_and_run_c_h2_h3 "ls-hpack" "h2" "${mock_dir}/results/10_ls-hpack.tsv" 2>/dev/null
+    PATH="${mock_dir}/bin:${PATH}" build_and_run_rust_h2_h3 "ntex-h2" "h2" "${mock_dir}/results/10_ntex-h2.tsv" 2>/dev/null
+)
+if ! grep -q $'^h2\thpack-decode-req\tls-hpack\t128\t100.000\t' "${mock_dir}/results/10_ls-hpack.tsv"; then
+    fail "build_and_run_c_h2_h3 did not produce expected H2 TSV output"
+fi
+if ! grep -q $'^h2\thpack-decode-req\tntex-h2\t128\t95.000\t' "${mock_dir}/results/10_ntex-h2.tsv"; then
+    fail "build_and_run_rust_h2_h3 did not produce expected H2 TSV output"
+fi
+pass "build_and_run_c_h2_h3 and build_and_run_rust_h2_h3 complete cleanly in mocked HTTP/2 mode"
+
 echo "All ${pass_count} H2/H3 competitor offline tests passed."

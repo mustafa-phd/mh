@@ -488,7 +488,9 @@ PY
     esac
     echo "[run]   ${comp}..." >&2
     "${bin}" "${pdir}" > "${out_tsv}"
-    [[ "${proto}" == "h3" ]] && normalize_quic_header_tsv "${out_tsv}"
+    if [[ "${proto}" == "h3" ]]; then
+        normalize_quic_header_tsv "${out_tsv}"
+    fi
 }
 
 build_and_run_rust_h2_h3() {
@@ -671,7 +673,9 @@ PY
     fi
     echo "[run]   ${comp}..." >&2
     "${target_dir}/release/${bin_name}" "${pdir}" > "${out_tsv}"
-    [[ "${proto}" == "h3" ]] && normalize_quic_header_tsv "${out_tsv}"
+    if [[ "${proto}" == "h3" ]]; then
+        normalize_quic_header_tsv "${out_tsv}"
+    fi
 }
 
 main() {

@@ -14,16 +14,32 @@ items! {
     pub struct ExtPayload { pub kind: String, pub name: String, pub wire_bytes: usize, pub expected_count: usize, pub raw: Vec<u8>, pub init: Option<Vec<u8>> }
 
     pub fn median(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 2] }
+    pub fn lower_quartile(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 4] }
     pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, mut f: F) -> f64 {
         assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
         if !warmup.is_zero() { let t = Instant::now(); while t.elapsed() < warmup { black_box(f()); } }
+        let eff_batch = if round_dur.is_zero() {
+            batch_size
+        } else {
+            let target = (round_dur / 128).max(Duration::from_micros(50));
+            let (mut acc, t0) = (0usize, Instant::now());
+            (0..batch_size).for_each(|_| acc = acc.wrapping_add(black_box(f())));
+            black_box(acc);
+            let dt = t0.elapsed();
+            if dt < target { batch_size.saturating_mul((target.as_nanos() / dt.as_nanos().max(1)).clamp(1, 1024) as usize) } else { batch_size }
+        };
         let mut samples: Vec<f64> = (0..rounds).map(|_| {
             let (mut iters, mut acc, start) = (0u64, 0usize, Instant::now());
-            loop { (0..batch_size).for_each(|_| acc = acc.wrapping_add(black_box(f()))); iters += batch_size as u64; if start.elapsed() >= round_dur { break; } }
+            let elapsed = loop {
+                (0..eff_batch).for_each(|_| acc = acc.wrapping_add(black_box(f())));
+                iters += eff_batch as u64;
+                let e = start.elapsed();
+                if e >= round_dur { break e; }
+            };
             black_box(acc);
-            start.elapsed().as_secs_f64() / iters as f64 * 1e9
+            elapsed.as_secs_f64() / iters as f64 * 1e9
         }).collect();
-        median(&mut samples)
+        lower_quartile(&mut samples)
     }
     pub fn load_manifest(dir: &Path) -> Vec<ExtPayload> {
         std::fs::read_to_string(dir.join("manifest.tsv")).expect("read manifest.tsv").lines().skip(1).filter(|l| !l.is_empty()).map(|l| {

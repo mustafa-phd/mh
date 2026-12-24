@@ -2,8 +2,8 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use bench::{
-    bench_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, finish_or_exit, init_baseline_cli,
-    items, run_step_full, run_step_full_mut, BenchReport, BenchRole, StepDecoder,
+    bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, finish_or_exit,
+    init_baseline_cli, items, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec,
 };
 use marbhttp_body::{
     decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, decode_cl, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step,
@@ -24,10 +24,11 @@ items! {
     trait IpDec { fn step_ip(&mut self, b: &mut [u8]) -> InPlaceStep; }
     struct BodyPayloads { cs: (Vec<u8>, usize), cl: (Vec<u8>, usize), cst: (Vec<u8>, usize), clt: (Vec<u8>, usize), cl_s: Vec<u8>, cl_l: Vec<u8> }
     impl BodyPayloads { fn build() -> Self { Self { cs: chunked(8, 64), cl: chunked(64, 1024), cst: chunked_trl(8, 64, TRL_S), clt: chunked_trl(64, 1024, TRL_L), cl_s: vec![b'x'; 512], cl_l: vec![b'x'; 65536] } } }
-    struct Runner { print: bool, wu: Duration, rd: Duration, rounds: usize, batch: usize, report: BenchReport }
+    struct Runner { print: bool, spec: TimingSpec, gate: Option<BaselineGate>, report: BenchReport }
     impl Runner {
-        fn new(print: bool, wu: Duration, rd: Duration, rounds: usize, batch: usize) -> Self { Self { print, wu, rd, rounds, batch, report: BenchReport::new("bodybench") } }
-        fn rr(&mut self, k: &str, i: usize, b: usize, r: BenchRole, f: impl FnMut() -> usize) { let ns = bench_ns_per_iter(self.wu, self.rd, self.rounds, self.batch, f); if self.print { println!("{k:<34} in={i:<6} body={b:<6} {ns:>9.1}ns"); } self.report.push_with_role(k, i, ns, r); }
+        fn new(print: bool, wu: Duration, rd: Duration, rounds: usize, batch: usize) -> Self { Self { print, spec: TimingSpec::new(wu, rd, rounds, batch), gate: None, report: BenchReport::new("bodybench") } }
+        fn with_gate(mut self, gate: Option<BaselineGate>) -> Self { self.gate = gate; self }
+        fn rr(&mut self, k: &str, i: usize, b: usize, r: BenchRole, f: impl FnMut() -> usize) { let ns = bench_gated_ns_per_iter(self.gate.as_ref(), k, r, self.spec, f); if self.print { println!("{k:<34} in={i:<6} body={b:<6} {ns:>9.1}ns"); } self.report.push_with_role(k, i, ns, r); }
         fn g(&mut self, k: &str, i: usize, b: usize, f: impl FnMut() -> usize) { self.rr(k, i, b, BenchRole::Gated, f); }
     }
     #[inline] fn sf<const E: bool, D: StepDecoder>(mut d: D, b: &[u8]) -> usize { run_step_full_mut::<E, _>(&mut d, black_box(b)).0 }
@@ -143,7 +144,12 @@ items! {
     }
     fn main() {
         let Some((cli, pre)) = init_baseline_cli("bodybench") else { return };
-        let (fc, sc, mut p, mut r) = (BodyConfig::default(), SecureBodyConfig::default(), BodyPayloads::build(), Runner::new(!cli.json, bench::timing::EXT_WARMUP, bench::timing::EXT_ROUND, bench::timing::EXT_ROUNDS, bench::timing::EXT_BATCH));
+        let (fc, sc, mut p, mut r) = (
+            BodyConfig::default(),
+            SecureBodyConfig::default(),
+            BodyPayloads::build(),
+            Runner::new(!cli.json, bench::timing::EXT_WARMUP, bench::timing::EXT_ROUND, bench::timing::EXT_ROUNDS, bench::timing::EXT_BATCH).with_gate(BaselineGate::from_cli(&cli, pre.as_ref())),
+        );
         verify_all(fc, sc, &p); run_all(&mut r, fc, sc, &mut p); finish_or_exit(&cli, &r.report, pre.as_ref());
     }
 }
