@@ -48,9 +48,20 @@ items! {
     pub fn print_tsv_skipped(kind: &str, name: &str, parser: &str, wire_bytes: usize, reason: &str) {
         println!("{kind}\t{name}\t{parser}\t{wire_bytes}\t0.000\t0.0000\t0.0000\tskipped:{reason}");
     }
+    pub fn parse_kv_headers(raw: &[u8]) -> Vec<(&[u8], &[u8])> {
+        raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| {
+            let tab = l.iter().position(|&b| b == b'\t').expect("malformed kv header line");
+            (&l[..tab], &l[tab + 1..])
+        }).collect()
+    }
     pub fn run_ext_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, mut f: impl FnMut() -> usize) {
-        if f() == 0 { eprintln!("PARITY FAIL [{parser}] on {name}"); std::process::exit(1); }
-        let ns = bench_ns_per_iter(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, f);
+        let expected = f();
+        if expected == 0 { eprintln!("PARITY FAIL [{parser}] on {name}"); std::process::exit(1); }
+        let ns = bench_ns_per_iter(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, || {
+            let got = f();
+            if got != expected { eprintln!("PARITY FAIL [{parser}] during timing on {name} (got {got}, expected {expected})"); std::process::exit(1); }
+            got
+        });
         print_tsv_row(kind, name, parser, wire_bytes, ns);
     }
 }

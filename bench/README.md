@@ -19,11 +19,14 @@ cargo run --release --bin h3bench -p bench -- --tsv
 - `--export-payloads <dir>`: writes the exact 8 HTTP/1.x request head payloads (`head_*.bin`), 2 trailer-free chunked payloads (`chunk_small.bin`, `chunk_large.bin`), and `manifest.tsv` to `<dir>`.
 - `--tsv`: emits structured TSV rows instead of Markdown tables.
 
-`h2bench` and `h3bench` also support `--save-baseline <path>` and `--compare-baseline <path>` regression gating (`h2bench` supports `--json`; `h3bench` supports `--tsv` and `--json`).
+`h2bench` and `h3bench` both support `--tsv`, `--json`, `--export-payloads <dir>`, `--save-baseline <path>`, `--compare-baseline <path>`, `--max-regression-pct <f64>`, `--min-delta-ns <f64>`, and `--gate-all` regression gating, using the same 30ms warmup + 5 rounds x 60ms (64-call inner batching) methodology as external harnesses.
 
 ## Opt-in Multi-Language Competitor Runner (`bench/competitors_ext/`)
 
 To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصادر.txt` (`httparse`, `ntex-httparse`, `http-range-header`, `picohttpparser`, `picohttpparser-avx2`, `llhttp`, `h3`, `uWebSockets`, `hparse`, and `faf`) as well as pinned HTTP/2 (`nghttp2`, `ls-hpack`, `h2o`, `hyperium-h2` from `مصادر2.txt`) and HTTP/3 (`nghttp3`, `ls-qpack`, `quiche`, `hyperium-h3` from `مصادر3.txt`) competitors without adding native build dependencies to Cargo:
+
+- **HTTP/2 (`run_h2_h3.sh --protocol h2`)**: HPACK decoding (`hpack-decode-req`, `hpack_static`, `hpack_literal_huffman`, `hpack_warm_dyn`), HPACK encoding (`hpack_encode_literal_huffman`, `hpack_encode_warm_dyn`), frame & 9-byte frame-header decoding (`h2-frame-decode`, `frame_header_decode`), and end-to-end session parsing (`e2e_h2_conn`, `h2_stress_multistream`).
+- **HTTP/3 (`run_h2_h3.sh --protocol h3`)**: QPACK decoding (`marb-h3-qpack-req-secure`, `qpack_static`, `qpack_literal_huffman`, `qpack_warm_dyn`), QPACK encoding (`qpack_encode_literal_huffman`, `qpack_encode_warm_dyn`), frame & frame-header decoding (`marb-h3-frame-data-large`, `h3_frame_header_decode`), QUIC varint & packet-header parsing (`quic_varint_decode`, `quic_initial_header_decode`, `quic_short_header_decode`), and end-to-end connection parsing (`e2e_h3_conn`).
 
 ```bash
 # Full HTTP/1.x run (fetches pinned sources into gitignored target/competitors-cache/)

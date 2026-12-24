@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use bench::{export_manifest_payloads, items, run_proto_bin, TableRunner};
+use bench::{encode_kv_headers, export_manifest_payloads, items, run_proto_bin, TableRunner};
 use marbhttp_h2::{
     detect_cleartext_protocol, encode_frame, encode_settings, parse_frame, validate_h2_request, CleartextProtocol, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event, HeaderBlockScratch, HpackDecoder,
     HpackEncoder, Setting, SettingId, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
@@ -22,7 +22,7 @@ items! {
         (b"x-request-id", b"req-0192837465abcdef"),
     ];
     const HTTP1_UPGRADE: &[u8] = b"GET /v1/users/profile?include=roles&lang=en HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAgAA\r\nUser-Agent: marbhttp-h2-bench/0.1\r\nAccept: application/json\r\n\r\n";
-    struct H2Payloads { hdr: FrameHeader, hdr_bytes: [u8; 9], indexed_block: [u8; 6], lit_block: Vec<u8>, warm_init: Vec<u8>, dyn_block: Vec<u8>, mixed_init: Vec<u8>, mixed_req_block: Vec<u8>, frame_seq_wire: Vec<u8>, stream_wire: Vec<u8>, stress_wire: Vec<u8> }
+    struct H2Payloads { hdr: FrameHeader, hdr_bytes: [u8; 9], indexed_block: [u8; 6], lit_block: Vec<u8>, warm_init: Vec<u8>, dyn_block: Vec<u8>, mixed_init: Vec<u8>, mixed_req_block: Vec<u8>, req_headers_kv: Vec<u8>, frame_seq_wire: Vec<u8>, stream_wire: Vec<u8>, stress_wire: Vec<u8> }
     impl H2Payloads {
         fn build() -> Self {
             let (hdr, mut hdr_bytes, indexed_block) = (FrameHeader { length: 16_384, frame_type: FrameType::Data, flags: 0x01, stream_id: 1 }, [0u8; 9], [0x82, 0x87, 0x84, 0x85, 0x88, 0x90]);
@@ -48,7 +48,7 @@ items! {
             let mut frame_seq_wire = stream_wire.clone();
             encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 128 }, Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut frame_seq_wire).unwrap();
             encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: 65_536 }, &mut frame_seq_wire).unwrap();
-            Self { hdr, hdr_bytes, indexed_block, lit_block, warm_init, dyn_block, mixed_init, mixed_req_block, frame_seq_wire, stream_wire, stress_wire }
+            Self { hdr, hdr_bytes, indexed_block, lit_block, warm_init, dyn_block, mixed_init, mixed_req_block, req_headers_kv: encode_kv_headers(REQ_HEADERS), frame_seq_wire, stream_wire, stress_wire }
         }
     }
     fn run_stress_conn(wire: &[u8], cfg: H2Config) -> usize {
@@ -101,20 +101,20 @@ items! {
     }
     fn run_all(r: &mut TableRunner, p: &H2Payloads) {
         r.banner("marbhttp-h2 benchmark (zero external runtime deps, #![forbid(unsafe_code)])", 96);
-        r.run("h2-frame-decode", "h2-frame-decode (HDR+DATA+SET+WU)", p.frame_seq_wire.len(), 4, || decode_frame_seq(black_box(&p.frame_seq_wire)));
+        r.run("h2-frame-decode", "h2-frame-decode (HDR+DATA+SET+WU)", p.frame_seq_wire.len(), 1, || decode_frame_seq(black_box(&p.frame_seq_wire)));
         let (mut scratch, mut dec_mix, mut dec_static, mut dec_lit, mut dec_dyn) = (HeaderBlockScratch::new(), HpackDecoder::default(), HpackDecoder::default(), HpackDecoder::default(), HpackDecoder::default());
         dec_mix.decode_into(&p.mixed_init, &mut scratch, 65_536).unwrap();
         r.run("hpack-decode-req", "hpack-decode-req (static+dyn+Huffman)", p.mixed_req_block.len(), 1, || { dec_mix.decode_into(black_box(&p.mixed_req_block), &mut scratch, 65_536).unwrap(); scratch.buffer().len() });
-        r.run("frame_header_decode", "frame_header decode (9B)", 9, 16, || { let h = FrameHeader::decode(black_box(&p.hdr_bytes)).unwrap(); h.length as usize + h.stream_id as usize });
-        r.run("frame_header_encode", "frame_header encode (9B)", 9, 16, || { let mut out = [0u8; 9]; black_box(p.hdr).encode(&mut out).unwrap(); out[0] as usize + out[8] as usize });
-        r.run("hpack_static", "hpack decode (6 static indexed)", p.indexed_block.len(), 4, || { dec_static.decode_into(black_box(&p.indexed_block), &mut scratch, 65_536).unwrap(); scratch.len() });
+        r.run("frame_header_decode", "frame_header decode (9B)", 9, 1, || { let h = FrameHeader::decode(black_box(&p.hdr_bytes)).unwrap(); h.length as usize + h.stream_id as usize });
+        r.run("frame_header_encode", "frame_header encode (9B)", 9, 1, || { let mut out = [0u8; 9]; black_box(p.hdr).encode(&mut out).unwrap(); out[0] as usize + out[8] as usize });
+        r.run("hpack_static", "hpack decode (6 static indexed)", p.indexed_block.len(), 1, || { dec_static.decode_into(black_box(&p.indexed_block), &mut scratch, 65_536).unwrap(); scratch.len() });
         r.run("hpack_literal_huffman", "hpack decode (literal + Huffman)", p.lit_block.len(), 1, || { dec_lit.decode_into(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); scratch.buffer().len() });
         dec_dyn.decode_into(&p.warm_init, &mut scratch, 65_536).unwrap();
-        r.run("hpack_warm_dyn", "hpack decode (warm dynamic table)", p.dyn_block.len(), 4, || { dec_dyn.decode_into(black_box(&p.dyn_block), &mut scratch, 65_536).unwrap(); scratch.len() });
-        let (mut enc_buf, mut enc_dyn) = (Vec::with_capacity(256), HpackEncoder::default());
-        r.run("hpack_encode_literal_huffman", "hpack encode (literal + Huffman)", p.lit_block.len(), 1, || { enc_buf.clear(); HpackEncoder::new(0).encode_into(black_box(REQ_HEADERS), &mut enc_buf); enc_buf.len() });
+        r.run("hpack_warm_dyn", "hpack decode (warm dynamic table)", p.dyn_block.len(), 1, || { dec_dyn.decode_into(black_box(&p.dyn_block), &mut scratch, 65_536).unwrap(); scratch.len() });
+        let (mut enc_buf, mut enc_lit, mut enc_dyn) = (Vec::with_capacity(256), HpackEncoder::new(0), HpackEncoder::default());
+        r.run("hpack_encode_literal_huffman", "hpack encode (literal + Huffman)", p.req_headers_kv.len(), 1, || { enc_buf.clear(); enc_lit.encode_into(black_box(REQ_HEADERS), &mut enc_buf); enc_buf.len() });
         enc_dyn.encode_into(REQ_HEADERS, &mut enc_buf);
-        r.run("hpack_encode_warm_dyn", "hpack encode (warm dynamic table)", p.dyn_block.len(), 4, || { enc_buf.clear(); enc_dyn.encode_into(black_box(REQ_HEADERS), &mut enc_buf); enc_buf.len() });
+        r.run("hpack_encode_warm_dyn", "hpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_buf.clear(); enc_dyn.encode_into(black_box(REQ_HEADERS), &mut enc_buf); enc_buf.len() });
         let (sec_cfg, h2_cfg) = (SecureConfig::new(), H2Config::new());
         r.run("hpack_validate", "hpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || { dec_lit.decode_into(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); let h = validate_h2_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.content_length.unwrap_or(0) as usize });
         r.run("e2e_h2_conn", "e2e H2Connection (HEADERS+HPACK+sec+DATA)", p.stream_wire.len(), 1, || {
@@ -134,6 +134,8 @@ items! {
             ("h2", "hpack_static", "h2_hpack_static.bin", &p.indexed_block, None, 6),
             ("h2", "hpack_literal_huffman", "h2_hpack_literal_huffman.bin", &p.lit_block, None, REQ_HEADERS.len()),
             ("h2", "hpack_warm_dyn", "h2_hpack_warm_dyn.bin", &p.dyn_block, Some(&p.warm_init), REQ_HEADERS.len()),
+            ("h2-encode", "hpack_encode_literal_huffman", "h2_hpack_encode_lit.bin", &p.req_headers_kv, None, REQ_HEADERS.len()),
+            ("h2-encode", "hpack_encode_warm_dyn", "h2_hpack_encode_dyn.bin", &p.req_headers_kv, Some(&p.req_headers_kv), REQ_HEADERS.len()),
             ("h2-frame", "h2-frame-decode", "h2_frame_decode.bin", &p.frame_seq_wire, None, 4),
             ("h2-frame", "frame_header_decode", "h2_frame_header.bin", &p.hdr_bytes, None, 1),
             ("h2-conn", "e2e_h2_conn", "h2_e2e_conn.bin", &p.stream_wire, None, 2),

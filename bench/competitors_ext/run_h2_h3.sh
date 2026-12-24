@@ -283,6 +283,103 @@ EOF
             cp -R "${src}/octets/src" "${proj}/octets/src"
             cp "${src}/quiche/src/h3/frame.rs" "${proj}/src/h3/frame.rs"
             cp -R "${src}/quiche/src/h3/qpack" "${proj}/src/h3/qpack"
+            "${PYTHON_BIN}" - "${src}/quiche/src/packet.rs" "${proj}/src/quic_hdr.rs" <<'PY'
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, "r", encoding="utf-8") as fh:
+    text = fh.read()
+
+start = text.index("    #[inline]\n    pub fn from_slice<")
+end = text.index("\n    pub(crate) fn to_bytes(", start)
+methods = text[start:end]
+
+module = f"""// Auto-extracted from pinned quiche/quiche/src/packet.rs (Header::from_slice / from_bytes)
+// with zero BoringSSL dependencies.
+use std::ops::Deref;
+
+const FORM_BIT: u8 = 0x80;
+const TYPE_MASK: u8 = 0x30;
+pub const MAX_CID_LEN: u8 = 20;
+
+struct RetryAlg;
+impl RetryAlg {{
+    const fn tag_len(&self) -> usize {{ 16 }}
+}}
+const RETRY_AEAD_ALG: RetryAlg = RetryAlg;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {{
+    BufferTooShort,
+    InvalidPacket,
+}}
+
+impl From<octets::BufferTooShortError> for Error {{
+    fn from(_: octets::BufferTooShortError) -> Self {{
+        Error::BufferTooShort
+    }}
+}}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+mod crate_shim {{
+    pub fn version_is_supported(version: u32) -> bool {{
+        version == 0x0000_0001 || version == 0x6b33_43cf
+    }}
+}}
+use crate_shim as crate_ver;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {{
+    Initial,
+    Retry,
+    Handshake,
+    ZeroRTT,
+    VersionNegotiation,
+    Short,
+}}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ConnectionId<'a>(std::borrow::Cow<'a, [u8]>);
+
+impl<'a> From<Vec<u8>> for ConnectionId<'a> {{
+    fn from(v: Vec<u8>) -> Self {{
+        Self(std::borrow::Cow::Owned(v))
+    }}
+}}
+
+impl Deref for ConnectionId<'_> {{
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {{
+        &self.0
+    }}
+}}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header<'a> {{
+    pub ty: Type,
+    pub version: u32,
+    pub dcid: ConnectionId<'a>,
+    pub scid: ConnectionId<'a>,
+    pub pkt_num: u64,
+    pub pkt_num_len: usize,
+    pub token: Option<Vec<u8>>,
+    pub versions: Option<Vec<u32>>,
+    pub key_phase: bool,
+}}
+
+impl<'a> Header<'a> {{
+    fn is_long(b: u8) -> bool {{
+        b & FORM_BIT != 0
+    }}
+
+{methods.replace("crate::version_is_supported", "crate_ver::version_is_supported")}
+}}
+"""
+
+with open(dst_path, "w", encoding="utf-8") as out:
+    out.write(module)
+PY
             cargo_extra+=(--offline)
             ;;
         hyperium-h3)
@@ -424,9 +521,6 @@ main() {
                 ;;
             quiche|hyperium-h3|hyperium-h2)
                 build_and_run_rust_h2_h3 "${comp}" "${proto}" "${out_tsv}"
-                ;;
-            *)
-                skip_h2_h3 "${proto}" "${comp}" "no_standalone_harness" "pinned source fetched to ${SRC_DIR}/${comp}; standalone harness not yet wired" "${out_tsv}"
                 ;;
         esac
     done

@@ -288,6 +288,49 @@ static inline int bench_run_head_suite(
     return 0;
 }
 
+typedef struct {
+    const char *name;
+    size_t name_len;
+    const char *value;
+    size_t value_len;
+} BenchKvHeader;
+
+static inline size_t bench_parse_kv_headers(
+    const unsigned char *buf,
+    size_t len,
+    BenchKvHeader *out,
+    size_t max_out
+) {
+    size_t count = 0;
+    size_t pos = 0;
+    while (pos < len && count < max_out) {
+        size_t line_start = pos;
+        while (pos < len && buf[pos] != '\n') {
+            pos++;
+        }
+        size_t line_end = pos;
+        if (pos < len && buf[pos] == '\n') {
+            pos++;
+        }
+        if (line_end == line_start) {
+            continue;
+        }
+        size_t tab = line_start;
+        while (tab < line_end && buf[tab] != '\t') {
+            tab++;
+        }
+        if (tab >= line_end) {
+            return 0;
+        }
+        out[count].name = (const char *)(buf + line_start);
+        out[count].name_len = tab - line_start;
+        out[count].value = (const char *)(buf + tab + 1);
+        out[count].value_len = line_end - (tab + 1);
+        count++;
+    }
+    return count;
+}
+
 typedef int (*bench_codec_init_fn_t)(void *ctx);
 typedef int (*bench_codec_warm_fn_t)(void *ctx, const unsigned char *buf, size_t len);
 typedef void (*bench_codec_bind_fn_t)(void *ctx, const unsigned char *buf, size_t len, size_t expected_count);
@@ -409,34 +452,6 @@ static inline int bench_run_codec_suite(
     rc = bench_run_codec_suite_loaded(
         payloads, count, kind, parser_name,
         init_fn, warm_fn, bind_fn, decode_fn, cleanup_fn, ctx
-    );
-    bench_free_payloads(payloads, count);
-    return rc;
-}
-
-static inline int bench_run_named_payload(
-    int argc,
-    char **argv,
-    const char *manifest_kind,
-    const char *payload_name,
-    const char *emit_kind,
-    const char *parser_name,
-    bench_codec_init_fn_t init_fn,
-    bench_codec_bind_fn_t bind_fn,
-    bench_fn_t decode_fn,
-    bench_codec_cleanup_fn_t cleanup_fn,
-    void *ctx
-) {
-    BenchPayload payloads[BENCH_MAX_PAYLOADS];
-    size_t count = 0;
-    int rc = bench_init_cli(argc, argv, payloads, BENCH_MAX_PAYLOADS, &count);
-    if (rc != 0) {
-        return rc;
-    }
-
-    rc = bench_run_named_payload_loaded(
-        payloads, count, manifest_kind, payload_name, emit_kind, parser_name,
-        init_fn, bind_fn, decode_fn, cleanup_fn, ctx
     );
     bench_free_payloads(payloads, count);
     return rc;

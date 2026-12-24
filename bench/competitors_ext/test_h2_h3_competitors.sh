@@ -35,11 +35,39 @@ for harness in ls-hpack/bench.c nghttp2/bench.c h2o/bench.c ls-qpack/bench.c ngh
 done
 
 for harness in nghttp2/bench.c h2o/bench.c nghttp3/bench.c; do
-    if ! grep -q 'bench_run_named_payload' "${SCRIPT_DIR}/${harness}"; then
-        fail "C harness ${harness} must benchmark frame payload via bench_run_named_payload"
+    if ! grep -q 'bench_run_named_payload_loaded' "${SCRIPT_DIR}/${harness}"; then
+        fail "C harness ${harness} must benchmark frame payload via bench_run_named_payload_loaded"
     fi
     pass "C harness includes frame benchmark: ${harness}"
 done
+
+if grep -qE 'bench_run_named_payload\s*\(' "${SCRIPT_DIR}/common/bench_common.h"; then
+    fail "bench_common.h must not retain dead bench_run_named_payload helper"
+fi
+if ! grep -q 'bench_parse_kv_headers' "${SCRIPT_DIR}/common/bench_common.h"; then
+    fail "bench_common.h must provide bench_parse_kv_headers helper"
+fi
+pass "bench_common.h removes dead helper and provides bench_parse_kv_headers"
+
+for harness in nghttp2/bench.c ls-hpack/bench.c h2o/bench.c hyperium-h2/src/main.rs; do
+    if ! grep -q 'h2-encode' "${SCRIPT_DIR}/${harness}"; then
+        fail "H2 harness ${harness} must benchmark h2-encode HPACK encoding payloads"
+    fi
+done
+for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs; do
+    if ! grep -q 'h3-encode' "${SCRIPT_DIR}/${harness}"; then
+        fail "H3 harness ${harness} must benchmark h3-encode QPACK encoding payloads"
+    fi
+done
+for harness in h2o/bench.c hyperium-h2/src/main.rs; do
+    if ! grep -q 'frame_header_decode' "${SCRIPT_DIR}/${harness}"; then
+        fail "H2 harness ${harness} must benchmark 9-byte frame_header_decode"
+    fi
+done
+if ! grep -q 'quic_initial_header_decode' "${SCRIPT_DIR}/quiche/src/main.rs" || ! grep -q 'quic_short_header_decode' "${SCRIPT_DIR}/quiche/src/main.rs"; then
+    fail "quiche harness must benchmark quic_initial_header_decode and quic_short_header_decode"
+fi
+pass "H2/H3 harnesses cover encode, frame header, and QUIC header rows"
 
 for comp in quiche hyperium-h3 hyperium-h2; do
     if [[ ! -f "${SCRIPT_DIR}/${comp}/Cargo.toml" || ! -f "${SCRIPT_DIR}/${comp}/src/main.rs" ]]; then
