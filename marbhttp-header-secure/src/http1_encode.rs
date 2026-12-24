@@ -1,11 +1,12 @@
-//! Outbound HTTP/1.1 request and response head validation and wire encoding.
+//! Outbound HTTP/1.1 request and response head validation and encoding.
 
-use crate::binary_http;
-use crate::codec;
-use crate::headers::{tchar_name_valid_no_us, validate_method_slice, value_control_free, ParseError, SecureConfig, SecureError, Span};
-use crate::sink::{ByteSink, SinkOverflow};
-use crate::uri;
-use crate::validate::FramingState;
+use crate::{
+    _swar, classify_name_kind, codec, ensure, host_valid,
+    sink::write_atomic,
+    tchar_name_valid_no_us, trim_slice, uri,
+    validate::{validate_method_slice, FramingState, NameKind, FS_HOST},
+    value_control_free, ByteSink, ParseError, SecureConfig, SecureError, SinkOverflow, Span,
+};
 
 /// Error returned by outbound HTTP/1.1 head encoders.
 #[non_exhaustive]
@@ -122,24 +123,27 @@ pub const fn canonical_reason(status: u16) -> &'static str {
 
 #[inline(always)]
 fn validate_outbound_headers<'a>(headers: &[(&'a [u8], &'a [u8])], fr: &mut FramingState, cfg: &SecureConfig, is_req: bool) -> Result<(usize, Option<&'a [u8]>), SecureError> {
-    if headers.len() > cfg.max_headers {
-        return Err(SecureError::TooLarge);
-    }
+    ensure!(headers.len() <= cfg.max_headers, SecureError::TooLarge);
     let mut total = 0usize;
     let mut host_val = None;
     for &(name, value) in headers {
-        if name.is_empty() {
-            return Err(SecureError::MalformedHeaderName);
-        }
-        if name.len() > cfg.max_name || value.len() > cfg.max_value {
-            return Err(SecureError::TooLarge);
-        }
-        let has_us = tchar_name_valid_no_us(name)?;
-        if !value_control_free(value) {
-            return Err(SecureError::MalformedHeaderValue);
-        }
-        if let Some(h) = fr.feed_outbound_header(name, value, has_us, is_req)? {
-            host_val = Some(h);
+        ensure!(!name.is_empty(), SecureError::MalformedHeaderName);
+        ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, SecureError::TooLarge);
+        let us = tchar_name_valid_no_us(name)?;
+        ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
+        if us || _swar::maybe_security_header_first(name.len(), name[0]) {
+            let kind = if us { NameKind::Other } else { classify_name_kind(name) };
+            if us || kind != NameKind::Other {
+                let vb = trim_slice(value, 0).0;
+                if !us && kind == NameKind::Host && is_req {
+                    ensure!((fr.flags & FS_HOST) == 0, SecureError::DuplicateHost);
+                    ensure!(host_valid(vb), SecureError::MalformedHost);
+                    fr.flags |= FS_HOST;
+                    host_val = Some(vb);
+                } else if us || !fr.try_fast_slice(Span::default(), vb, 1, kind) {
+                    fr.apply_cold(name, vb, Span::default(), 1, (us, kind))?;
+                }
+            }
         }
         total = total.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).and_then(|n| n.checked_add(4)).ok_or(SecureError::TooLarge)?;
     }
@@ -153,7 +157,7 @@ pub(crate) const fn http1_status_prefix(status: u16) -> [u8; 13] {
 
 #[inline]
 fn write_http1_head_extend<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
-    binary_http::write_atomic(out, |o| {
+    write_atomic(out, |o| {
         for s in start_line {
             o.try_extend_from_slice(s)?;
         }
@@ -205,29 +209,20 @@ pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[
     let mut fr = FramingState::new(cfg);
     let (hdr_bytes, host_val) = validate_outbound_headers(headers, &mut fr, cfg, true)?;
     let (cl, te) = fr.finish_framing(1, None)?;
-    let Some(hv) = host_val else {
-        return Err(Http1EncodeError::Security(SecureError::MissingHost));
-    };
+    ensure!(host_val.is_some(), Http1EncodeError::Security(SecureError::MissingHost));
     if (cl.is_some() || te) && method == b"CONNECT" {
         return Err(Http1EncodeError::Security(SecureError::UnexpectedBody));
     }
-    if target.is_empty() {
-        return Err(Http1EncodeError::Security(SecureError::MalformedRequestTarget));
-    }
-    if target.len() > cfg.max_target {
-        return Err(Http1EncodeError::Security(SecureError::TargetTooLarge));
-    }
+    ensure!(!target.is_empty(), Http1EncodeError::Security(SecureError::MalformedRequestTarget));
+    ensure!(target.len() <= cfg.max_target, Http1EncodeError::Security(SecureError::TargetTooLarge));
     if target[0] == b'/' {
-        if method == b"CONNECT" || !uri::origin_target_valid(target, 0, target.len(), cfg.allow_browser_target) {
-            return Err(Http1EncodeError::Security(SecureError::MalformedRequestTarget));
-        }
+        ensure!(method != b"CONNECT" && uri::origin_target_valid(target, 0, target.len(), cfg.allow_browser_target), Http1EncodeError::Security(SecureError::MalformedRequestTarget));
     } else {
+        let hv = host_val.unwrap();
         uri::validate_target_non_origin(hv, method, target, Some(Span { off: 0, len: hv.len() as u32 }), cfg.allow_browser_target)?;
     }
     let total = method.len().checked_add(1).and_then(|n| n.checked_add(target.len())).and_then(|n| n.checked_add(13)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-    if total > cfg.max_head {
-        return Err(Http1EncodeError::Security(SecureError::TooLarge));
-    }
+    ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
     write_http1_head(&[method, b" ", target, b" HTTP/1.1\r\n"], total, headers.iter().copied(), out)?;
     Ok(total)
 }
@@ -236,18 +231,14 @@ pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[
 ///
 /// Enforces RFC 9112 CRLF/token/framing rules and [`SecureConfig`] limits, returning bytes written.
 pub fn encode_http1_response_head<S: ByteSink + ?Sized>(status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
-    if !(100..=599).contains(&status) {
-        return Err(Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid)));
-    }
+    ensure!((100..=599).contains(&status), Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid)));
     let mut fr = FramingState::new_response(cfg);
     let (hdr_bytes, _) = validate_outbound_headers(headers, &mut fr, cfg, false)?;
     fr.finish_framing(1, Some(status))?;
     let reason = canonical_reason(status).as_bytes();
     let prefix = http1_status_prefix(status);
     let total = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
-    if total > cfg.max_head {
-        return Err(Http1EncodeError::Security(SecureError::TooLarge));
-    }
+    ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
     write_http1_head(&[prefix.as_slice(), reason, b"\r\n"], total, headers.iter().copied(), out)?;
     Ok(total)
 }

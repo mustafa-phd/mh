@@ -1,4 +1,4 @@
-//! Zero-cost byte output sink abstractions for `no_std` stack slices and growable buffers.
+//! Zero-cost byte output sink abstractions (`ByteSink`, `SliceSink`, `SinkOverflow`, `write_atomic`).
 
 use crate::codec;
 
@@ -18,13 +18,10 @@ impl core::error::Error for SinkOverflow {}
 pub trait ByteSink {
     /// Appends a single byte, returning [`SinkOverflow`] if capacity is exhausted.
     fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow>;
-
     /// Appends all bytes from `bytes`, returning [`SinkOverflow`] if capacity is exhausted.
     fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow>;
-
     /// Returns the number of bytes currently written to this sink.
     fn len(&self) -> usize;
-
     /// Truncates the sink to `len` bytes if `len < self.len()`.
     fn truncate(&mut self, len: usize);
 
@@ -38,15 +35,13 @@ pub trait ByteSink {
     #[inline(always)]
     fn reserve(&mut self, _additional: usize) {}
 
-    /// Claims a contiguous writable slice of `len` bytes at the end of the sink, advancing
-    /// `self.len()`, or returns `None` if unsupported or out of capacity.
+    /// Claims a contiguous writable slice of `len` bytes at the end of the sink, advancing `self.len()`, or returns `None` if unsupported or out of capacity.
     #[inline(always)]
     fn try_claim_slice(&mut self, _len: usize) -> Option<&mut [u8]> {
         None
     }
 
-    /// Returns `true` when the sink prefers `reserve` + `try_extend_from_slice` over
-    /// `try_claim_slice` (e.g. growable buffers avoiding zero-fill).
+    /// Returns `true` when the sink prefers `reserve` + `try_extend_from_slice` over `try_claim_slice` (e.g. growable buffers avoiding zero-fill).
     #[doc(hidden)]
     #[inline(always)]
     fn prefers_extend(&self) -> bool {
@@ -143,10 +138,10 @@ impl ByteSink for SliceSink<'_> {
 
     #[inline(always)]
     fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        let start = self.pos;
-        let end = start.checked_add(len).filter(|&e| e <= self.buf.len())?;
-        self.pos = end;
-        Some(&mut self.buf[start..end])
+        let s = self.pos;
+        let e = s.checked_add(len).filter(|&e| e <= self.buf.len())?;
+        self.pos = e;
+        Some(&mut self.buf[s..e])
     }
 
     #[inline(always)]
@@ -189,10 +184,10 @@ impl ByteSink for alloc::vec::Vec<u8> {
 
     #[inline(always)]
     fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        let start = self.len();
-        let end = start.checked_add(len)?;
-        self.resize(end, 0);
-        Some(&mut self[start..end])
+        let s = self.len();
+        let e = s.checked_add(len)?;
+        self.resize(e, 0);
+        Some(&mut self[s..e])
     }
 
     #[inline(always)]
@@ -208,5 +203,18 @@ impl ByteSink for alloc::vec::Vec<u8> {
     #[inline(always)]
     fn truncate(&mut self, len: usize) {
         self.truncate(len);
+    }
+}
+
+/// Executes `f(out)` transactionally, rolling `out` back to its initial length on error and returning bytes written on success.
+#[inline(always)]
+pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>(out: &mut S, f: F) -> Result<usize, E> {
+    let start = out.len();
+    match f(out) {
+        Ok(()) => Ok(out.len() - start),
+        Err(e) => {
+            out.truncate(start);
+            Err(e)
+        }
     }
 }

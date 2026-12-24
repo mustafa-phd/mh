@@ -1779,6 +1779,23 @@ th!(items
         assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\nContent_Length: 5\r\n\r\n"), Err(UnderscoreInHeaderName));
         assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Custom: 1\r\n\r\n"), Err(UnderscoreInHeaderName));
 
+        // 1b. Force scan_trusted_headers (bypassing try_validate_trusted_req_fast via >16B header name and strict_crlf=false)
+        let cfg_relaxed_crlf = cfg.with_strict_crlf(false);
+        for name in ["Host", "HOST", "hOsT", "HoSt", "host"] {
+            let raw = format!("GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\n{name}: example.com\r\ncOnNeCtIoN: keep-alive\r\n\r\n");
+            let meta = check_both(raw.as_bytes()).unwrap();
+            assert_eq!(meta.host.unwrap().get(raw.as_bytes()), Some(b"example.com".as_slice()));
+            assert!(meta.connection.has_keep_alive());
+            let (m, p, hs) = parse_hdrs(raw.as_bytes());
+            let r_t = validate_preparsed_request_headers(raw.as_bytes(), &hs, &cfg_relaxed_crlf, Some(p), 1, Some(m));
+            let r_s = validate_request_headers_strict(raw.as_bytes(), &hs, &cfg_relaxed_crlf, Some(p), 1, Some(m));
+            assert_eq!(r_t, r_s);
+            assert_eq!(r_t.unwrap().host.unwrap().get(raw.as_bytes()), Some(b"example.com".as_slice()));
+        }
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\nHost: a.com\r\nhOsT: b.com\r\n\r\n"), Err(DuplicateHost));
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\nhOsT: bad host\r\n\r\n"), Err(MalformedHost));
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\nHOST: example.com\r\ncOnNeCtIoN: host\r\n\r\n"), Err(ConnectionListsFramingHeader));
+
         // 2. host_valid & parse_authority_bytes: hostname <= 255 validated separately from :port
         let mk_host = |len: usize| -> Vec<u8> {
             let mut out = Vec::with_capacity(len);
@@ -1810,6 +1827,25 @@ th!(items
                 assert_eq!((a.host_slice(&v).len(), a.port()), (hlen, expect_port));
             }
         }
+        // 253B host with trailing dot (254B) + :65535, percent-encoded 253B host + :65535, and request-target forms
+        let mut h253_dot = mk_host(253);
+        h253_dot.extend_from_slice(b".:65535");
+        assert!(host_valid(&h253_dot));
+        assert_eq!(uri::parse_authority_bytes(&h253_dot).unwrap().port(), Some(65535));
+        let mut h253_pct = mk_host(253);
+        h253_pct[..3].copy_from_slice(b"%2d");
+        h253_pct.extend_from_slice(b":65535");
+        assert!(host_valid(&h253_pct));
+        assert_eq!(uri::parse_authority_bytes(&h253_pct).unwrap().port(), Some(65535));
+        let mut auth_target = mk_host(253);
+        auth_target.extend_from_slice(b":65535");
+        let parsed_auth = uri::parse_target_bytes(&auth_target).unwrap();
+        assert_eq!((parsed_auth.form(), parsed_auth.port()), (uri::TargetForm::Authority, Some(65535)));
+        let mut abs_target = b"http://".to_vec();
+        abs_target.extend_from_slice(&auth_target);
+        abs_target.extend_from_slice(b"/ok");
+        let parsed_abs = uri::parse_target_bytes(&abs_target).unwrap();
+        assert_eq!((parsed_abs.form(), parsed_abs.port(), parsed_abs.path_slice(&abs_target)), (uri::TargetForm::Absolute, Some(65535), Some(b"/ok".as_slice())));
 
         // 3. ByteSink Vec<u8> vs SliceSink parity (no zero-fill regression)
         #[cfg(feature = "alloc")]
@@ -2124,6 +2160,68 @@ th!(items
             assert_eq!((prov.valid_name, prov.valid_value, prov.non_forbidden, prov.valid_pchar), (0b11, 0b11, 0b10, 0b01));
             let items: Vec<_> = fb.iter_with_flags().collect();
             assert_eq!(items, vec![(b":path".as_slice(), b"/ok".as_slice(), false), (b"authorization".as_slice(), b"Bearer tok".as_slice(), true)]);
+        }
+
+        // 4. 13-bit 4x Huffman fast path (exact-sized slice, flags, 256B Vec decode) & FieldBlock 2-byte prefixed string
+        {
+            use huffman::{
+                huffman_decode_into_slice_checked, huffman_encode_into, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR,
+            };
+            let samples: &[(&[u8], u8)] = &[
+                (b"", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
+                (b"x-custom-hdr", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
+                (b"x_under_score", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_HAS_UNDERSCORE | HUFF_FLAG_LOWER_TCHAR),
+                (b"gzip, deflate, br", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_HAS_OWS),
+                (b" leading-space", HUFF_FLAG_HAS_OWS),
+                (b"trailing-space ", HUFF_FLAG_HAS_OWS),
+                (b"/api/v2/items/12345?filter=active&sort=asc&limit=50", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
+            ];
+            for &(plain, exp_flags) in samples {
+                let mut enc_buf = [0u8; 128];
+                let mut sink = SliceSink::new(&mut enc_buf);
+                huffman_encode_into(plain, &mut sink).unwrap();
+                let enc = sink.as_slice();
+                // Exact-sized slice (exercises 1x/tail fallback when out.len() < 2)
+                let mut exact = [0u8; 128];
+                let (n, f) = huffman_decode_into_slice_checked(enc, &mut exact[..plain.len()]).unwrap();
+                assert_eq!((&exact[..n], f), (plain, exp_flags), "exact mismatch for {plain:?}");
+                // Padded slice (exercises full fast path)
+                let mut padded = [0u8; 160];
+                let (n2, f2) = huffman_decode_into_slice_checked(enc, &mut padded).unwrap();
+                assert_eq!((&padded[..n2], f2), (plain, exp_flags), "padded mismatch for {plain:?}");
+            }
+            #[cfg(feature = "alloc")]
+            {
+                use binary_http::{FieldBlock, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED, PROV_VALID_NAME, PROV_VALID_VALUE};
+                // 200B ASCII string hits the 256B fast path in huffman_decode and 2-byte prefixed int in FieldBlock
+                let long_val = b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 ".repeat(2);
+                let mut wire = Vec::new();
+                binary_http::encode_string_prefixed(&long_val, 7, 0x80, 0, true, &mut wire).unwrap();
+                assert!(wire.len() > 100);
+                let mut dec = Vec::new();
+                let mut enc_only = Vec::new();
+                huffman::huffman_encode(&long_val, &mut enc_only);
+                huffman::huffman_decode(&enc_only, &mut dec, long_val.len()).unwrap();
+                assert_eq!(dec, long_val);
+
+                let mut fb = FieldBlock::new();
+                let (sp, consumed, fl) = fb.decode_string_with_flags::<7, 0x80>(&wire, 512).unwrap();
+                assert_eq!((consumed, sp.as_slice(fb.buffer()), (fl & HUFF_FLAG_CLEAN_VALUE) != 0), (wire.len(), long_val.as_slice(), false));
+
+                // 2-byte raw prefixed string (len >= 127)
+                let raw_150 = vec![b'a'; 150];
+                let mut raw_wire = Vec::new();
+                binary_http::encode_string_prefixed(&raw_150, 7, 0x80, 0, false, &mut raw_wire).unwrap();
+                let (sp2, c2, f2) = fb.decode_string_with_flags::<7, 0x80>(&raw_wire, 512).unwrap();
+                assert_eq!((c2, sp2.as_slice(fb.buffer()), f2), (raw_wire.len(), raw_150.as_slice(), 0));
+
+                // push_packed_pair_padded with branchless PROV_NEVER_INDEXED
+                let mut fb2 = FieldBlock::new();
+                let mut src_pad = b"cookiea=1".to_vec();
+                src_pad.resize(src_pad.len() + FIELD_BLOCK_INLINE_PAD, 0);
+                fb2.push_packed_pair_padded(&src_pad, 0, 9, 6, PROV_VALID_NAME | PROV_VALID_VALUE | PROV_NEVER_INDEXED);
+                assert_eq!((fb2.get(0), fb2.is_never_indexed(0)), (Some((b"cookie".as_slice(), b"a=1".as_slice())), true));
+            }
         }
     }
 

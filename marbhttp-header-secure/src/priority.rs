@@ -1,7 +1,6 @@
-//! RFC 9218 Extensible Priority and RFC 9651 Structured Fields Dictionary parser.
+//! RFC 9218 §4 HTTP Extensible Priority parser and encoder.
 
-use crate::headers::TE_TOKEN_CHARS;
-use crate::sink::{ByteSink, SinkOverflow};
+use crate::{ByteSink, SinkOverflow, TE_TOKEN_CHARS};
 
 /// Canonical RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,8 +60,7 @@ fn sf_parse_int_or_dec(s: &[u8], i: &mut usize, allow_dec: bool) -> Option<SfVal
     if neg {
         *i += 1;
     }
-    let mut val = 0i64;
-    let mut int_digits = 0u8;
+    let (mut val, mut int_digits) = (0i64, 0u8);
     while let Some(&b) = s.get(*i) {
         let d = b.wrapping_sub(b'0');
         if d > 9 {

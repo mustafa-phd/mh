@@ -392,27 +392,30 @@ impl HpackDecoder {
             Ok(())
         }
         #[inline(never)] fn decode_loop(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-            if self.required_table_size_update.is_none() && !self.has_dyn_priority && (self.dynamic.size() <= 4096) && (block.len() <= (max_list >> 12)) {
-                let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
-                let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
-                for (pos, &bx) in block.iter().enumerate() {
-                    let idx0 = bx.wrapping_sub(0x81);
-                    if idx0 >= 126 {
-                        return self.decode_loop_from(block, pos, max_list, scratch);
+            'fast: {
+                if self.required_table_size_update.is_none() && !self.has_dyn_priority && (self.dynamic.size() <= 4096) && (block.len() <= (max_list >> 12)) {
+                    let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
+                    let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
+                    for (pos, &bx) in block.iter().enumerate() {
+                        let idx0 = bx.wrapping_sub(0x81);
+                        if idx0 >= 126 {
+                            if pos == 0 { break 'fast; }
+                            return self.decode_loop_from(block, pos, max_list, scratch);
+                        }
+                        let idx = (idx0 + 1) as usize;
+                        let (padded, off, total, nlen, flags) = if idx <= STATIC_TABLE.len() {
+                            let m = STATIC_META_U32[idx];
+                            (&STATIC_PACKED.0[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8)
+                        } else {
+                            let dyn_idx = idx - STATIC_TABLE.len() - 1;
+                            ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
+                            let e = entries[top.wrapping_sub(dyn_idx) & mask];
+                            (dyn_buf, e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta & 0x0F)
+                        };
+                        scratch.block.push_packed_pair_indexed(padded, off, total, nlen, flags);
                     }
-                    let idx = (idx0 + 1) as usize;
-                    let (padded, off, total, nlen, flags) = if idx <= STATIC_TABLE.len() {
-                        let m = STATIC_META_U32[idx];
-                        (&STATIC_PACKED.0[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8)
-                    } else {
-                        let dyn_idx = idx - STATIC_TABLE.len() - 1;
-                        ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
-                        let e = entries[top.wrapping_sub(dyn_idx) & mask];
-                        (dyn_buf, e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta & 0x0F)
-                    };
-                    scratch.block.push_packed_pair_indexed(padded, off, total, nlen, flags);
+                    return Ok(());
                 }
-                return Ok(());
             }
             let pos = if self.required_table_size_update.is_some() || block.first().is_some_and(|&b| (b & 0xE0) == 0x20) {
                 self.decode_leading_size_updates(block)?

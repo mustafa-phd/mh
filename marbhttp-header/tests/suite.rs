@@ -1356,12 +1356,41 @@ def_items! {
 
         // Authority equivalence
         let auths: &[&[u8]] = &[
-            b"api.example.com:8443", b"example.com", b"example.com:", b"sub.domain.example.co.uk:65535",
-            b"[2001:db8::1]:8080", b"[::1]", b"[::]:80", b"[2001:0db8:85a3:0000:0000:8a2e:0370:7334]",
-            b"[::ffff:192.0.2.1]:443", b"127.0.0.1:80", b"", b"bad_host", b"example.com:65536", b"[:::]:80", b"[::1]x", b"example.com/slash",
+            b"api.example.com:8443", b"example.com", b"example.com:", b"example.com.:", b"sub.domain.example.co.uk:65535",
+            b"[2001:db8::1]:8080", b"[2001:db8::1]:", b"[2001:0db8:85a3::1]:", b"[::1]", b"[::1]:", b"[::]:80",
+            b"[2001:0db8:85a3:0000:0000:8a2e:0370:7334]", b"[::ffff:192.0.2.1]:443", b"127.0.0.1:80", b"127.0.0.1:",
+            b"", b":", b"bad_host", b"example.com::", b"[::1]::", b"example.com:65536", b"[:::]:80", b"[::1]x", b"example.com/slash",
         ];
         for &a in auths {
             assert_eq!(fast_uri::parse_authority_bytes(a), ref_uri::parse_authority_bytes(a), "auth mismatch for {:?}", core::str::from_utf8(a));
+        }
+
+        // Explicit RFC 3986 §3.2.3 (`port = *DIGIT`) empty-port assertions matching marbhttp-header-secure
+        for &(raw, host, unbr, kind) in &[
+            (b"example.com:".as_slice(), b"example.com".as_slice(), b"example.com".as_slice(), fast_uri::HostKind::RegName),
+            (b"example.com.:", b"example.com.", b"example.com.", fast_uri::HostKind::RegName),
+            (b"127.0.0.1:", b"127.0.0.1", b"127.0.0.1", fast_uri::HostKind::Ipv4),
+            (b"[::1]:", b"[::1]", b"::1", fast_uri::HostKind::Ipv6),
+            (b"[2001:0db8:85a3::1]:", b"[2001:0db8:85a3::1]", b"2001:0db8:85a3::1", fast_uri::HostKind::Ipv6),
+        ] {
+            let a = fast_uri::parse_authority_bytes(raw).unwrap();
+            assert_eq!((a.host_slice(raw), a.host_unbracketed(raw), a.port(), a.kind()), (host, unbr, None, kind));
+            assert_eq!(Ok(a), ref_uri::parse_authority_bytes(raw));
+        }
+        for &(raw, host, path, query) in &[
+            (b"http://example.com:/x".as_slice(), b"example.com".as_slice(), b"/x".as_slice(), None),
+            (b"http://example.com:?q=1", b"example.com", b"", Some(b"q=1".as_slice())),
+            (b"http://[::1]:/x", b"[::1]", b"/x", None),
+            (b"http://[2001:0db8:85a3::1]:/x", b"[2001:0db8:85a3::1]", b"/x", None),
+        ] {
+            let t = fast_uri::parse_target_bytes(raw).unwrap();
+            assert_eq!((t.host_slice(raw), t.port(), t.path_slice(raw), t.query_slice(raw)), (Some(host), None, Some(path), query));
+            assert_eq!(Ok(t), ref_uri::parse_target_bytes(raw));
+        }
+        // RFC 9112 §3.2.3 authority-form requires a non-empty numeric port
+        for &bad_auth_target in &[b"example.com:".as_slice(), b"[::1]:"] {
+            assert!(fast_uri::parse_target_bytes(bad_auth_target).is_err());
+            assert_eq!(fast_uri::parse_target_bytes(bad_auth_target), ref_uri::parse_target_bytes(bad_auth_target));
         }
 
         // Out-of-bounds span returns Parse(Invalid) identically

@@ -821,21 +821,11 @@ def_items! {
         }
         Some(n)
     }
-    #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn scan_sec_mask_fallback(pre: &[u8], init: &[Header], max_name: u32, max_value: u32) -> Option<u64> {
-        let mut mask = 0u64;
-        for (i, &hdr) in init.iter().enumerate() {
-            let nl = hdr.name.len;
-            if (nl.wrapping_sub(1) >= max_name) | (hdr.value.len > max_value) { return None; }
-            let off = hdr.name.off as usize;
-            if nl <= 17 && pre.get(off).is_some_and(|&f0| marbhttp_header_secure::_swar::maybe_security_header_first(nl as usize, f0)) {
-                mask |= 1u64 << i;
-            }
-        }
-        Some(mask)
-    }
-    #[cfg(target_arch = "x86_64")] #[inline]
-    fn finish_secure_req_masked((b, pre): (&[u8], &[u8]), init: &[Header], mut sec_mask: u64, host_span: Option<Span>, (ver, strict_crlf): (u8, bool), g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
+    #[cfg(target_arch = "x86_64")]
+    const SEC_HDR_LEN_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
+    #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)]
+    fn finish_secure_req_masked(b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, host_span: Option<Span>, ver_crlf: u8, g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
+        let (ver, strict_crlf) = (ver_crlf & 0x7f, (ver_crlf & 0x80) != 0);
         let mut f = FramingState::new(g);
         f.record_crlf(strict_crlf);
         while sec_mask != 0 {
@@ -849,121 +839,127 @@ def_items! {
         Ok(m)
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn try_secure_req_fast((b, pre): (&[u8], &[u8]), h: &RequestHead, init: &[Header], (n, us_idx, path_ok, meta, mh): (usize, usize, bool, HeadMeta, usize), hints: (u64, u64), g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
+    fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
+        let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
         if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || !path_ok || (h.path.len as usize) > g.max_target || init.len() > 64 { return None; }
         let (max_name, max_value) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32);
-        let mut mask = if hints.1 != 0 {
-            if ((hints.1 as u32) > max_name) | (((hints.1 >> 32) as u32) > max_value) { return None; }
-            hints.0
-        } else {
-            scan_sec_mask_fallback(pre, init, max_name, max_value)?
-        };
-        let (mut host_span, mut cl, mut chunked, mut conn_bits, mut rem_mask) = (None::<Span>, None::<u64>, false, 0u8, 0u64);
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let hdr = init[idx];
-            let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
-            match ns.len() {
-                4 => if marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(ns, 0) | 0x2020_2020) {
-                    if host_span.is_some() { return None; }
-                    host_span = Some(hdr.value);
-                },
-                10 => if is_connection_10(ns) {
-                    #[cfg(feature = "std")]
-                    {
-                        if is_keep_alive_10(vs) { conn_bits |= 1; }
-                        else if is_close_5(vs) { conn_bits |= 2; }
-                        else { rem_mask |= 1u64 << idx; }
+        // flags: bit 0 = keep-alive, bit 1 = close, bit 2 = has_cl, bit 3 = chunked, bit 4 = has_host
+        let (mut or_lens, mut host_packed, mut cl_val, mut rem_mask, mut flags) = (0u64, 0u64, 0u64, 0u64, 0u8);
+        for (idx, &hdr) in init.iter().enumerate() {
+            let (nl, vl) = (hdr.name.len, hdr.value.len);
+            or_lens |= (nl as u64) | ((vl as u64) << 32);
+            if nl <= 17 && ((SEC_HDR_LEN_MASK >> nl) & 1) != 0 {
+                let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
+                match nl {
+                    4 => if marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(ns, 0) | 0x2020_2020) {
+                        if (flags & 16) != 0 { return None; }
+                        flags |= 16;
+                        host_packed = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
+                    },
+                    6 | 7 => if marbhttp_header_secure::_swar::maybe_security_header_first(nl as usize, ns[0]) {
+                        rem_mask |= 1u64 << idx;
+                    },
+                    10 => if is_connection_10(ns) {
+                        #[cfg(feature = "std")]
+                        {
+                            if is_keep_alive_10(vs) { flags |= 1; }
+                            else if is_close_5(vs) { flags |= 2; }
+                            else { rem_mask |= 1u64 << idx; }
+                        }
+                        #[cfg(not(feature = "std"))]
+                        { let _ = vs; rem_mask |= 1u64 << idx; }
+                    },
+                    14 => if marbhttp_header_secure::_swar::is_content_length_14(ns) {
+                        if (flags & 4) != 0 { return None; }
+                        let v = parse_cl_fast(vs)?;
+                        if v > g.max_content_length { return None; }
+                        flags |= 4;
+                        cl_val = v;
+                    } else if (ns[0] | 0x20) == b'h' {
+                        rem_mask |= 1u64 << idx;
+                    },
+                    17 if marbhttp_header_secure::_swar::is_transfer_encoding_17(ns) => {
+                        if (flags & 8) != 0 || h.version != 1 || !is_chunked_7(vs) { return None; }
+                        flags |= 8;
                     }
-                    #[cfg(not(feature = "std"))]
-                    { let _ = (vs, &mut conn_bits); rem_mask |= 1u64 << idx; }
-                },
-                14 => if marbhttp_header_secure::_swar::is_content_length_14(ns) {
-                    if cl.is_some() { return None; }
-                    let v = parse_cl_fast(vs)?;
-                    if v > g.max_content_length { return None; }
-                    cl = Some(v);
-                } else if (ns[0] | 0x20) == b'h' {
-                    rem_mask |= 1u64 << idx;
-                },
-                17 => if marbhttp_header_secure::_swar::is_transfer_encoding_17(ns) {
-                    if chunked || h.version != 1 || !is_chunked_7(vs) { return None; }
-                    chunked = true;
-                },
-                _ => { rem_mask |= 1u64 << idx; }
+                    _ => {}
+                }
             }
         }
-        if cl.is_some() && chunked { return None; }
-        let simple_only = rem_mask == 0 && cl.is_none() && !chunked && conn_bits == 0;
-        if h.version == 1 && host_span.is_none() { return simple_only.then_some(Err(SecureError::MissingHost)); }
+        let (or_nl, or_vl) = (or_lens as u32, (or_lens >> 32) as u32);
+        if (or_nl > max_name) | (or_vl > max_value) || (flags & 12) == 12 { return None; }
+        let (conn_bits, has_cl, chunked, has_host) = (flags & 3, (flags & 4) != 0, (flags & 8) != 0, (flags & 16) != 0);
+        let simple_only = rem_mask == 0 && (flags & 15) == 0;
+        if h.version == 1 && !has_host { return simple_only.then_some(Err(SecureError::MissingHost)); }
+        let host_span = has_host.then_some(Span { off: host_packed as u32, len: (host_packed >> 32) as u32 });
         if let Some(hs) = host_span {
             if !(crate::simd::host_valid_fast_sse2(pre, hs) || host_valid_fallback(hs.as_slice(pre))) {
                 return simple_only.then_some(Err(SecureError::MalformedHost));
             }
         }
+        let cl = has_cl.then_some(cl_val);
         let m = if rem_mask == 0 {
             #[cfg(feature = "std")]
             let conn = if conn_bits == 0 { ConnectionSignals::default() } else { cached_conn_signals(conn_bits) };
             #[cfg(not(feature = "std"))]
-            let conn = ConnectionSignals::default();
+            let conn = { let _ = conn_bits; ConnectionSignals::default() };
             SecureMetadata::_new(cl, chunked, host_span, None, false, conn)
-        } else if cl.is_none() && !chunked && conn_bits == 0 {
-            match finish_secure_req_masked((b, pre), init, rem_mask, host_span, (h.version, meta.strict_crlf), g) { Ok(m) => m, Err(e) => return Some(Err(e)) }
+        } else if (flags & 15) == 0 {
+            let ver_crlf = (h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7);
+            match finish_secure_req_masked(b, pre, init, rem_mask, host_span, ver_crlf, g) { Ok(m) => m, Err(e) => return Some(Err(e)) }
         } else {
             return None;
         };
         Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m))))
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn try_secure_resp_fast(pre: &[u8], h: &ResponseHead, init: &[Header], (n, us_idx, meta, mh): (usize, usize, HeadMeta, usize), hints: (u64, u64), g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
+    fn try_secure_resp_fast(pre: &[u8], h: &ResponseHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
+        let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
         if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || h.code.wrapping_sub(100) >= 500 || init.len() > 64 { return None; }
         let (max_name, max_value) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32);
-        let mut mask = if hints.1 != 0 {
-            if ((hints.1 as u32) > max_name) | (((hints.1 >> 32) as u32) > max_value) { return None; }
-            hints.0
-        } else {
-            scan_sec_mask_fallback(pre, init, max_name, max_value)?
-        };
-        let (mut cl, mut chunked, mut conn_bits) = (None::<u64>, false, 0u8);
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let hdr = init[idx];
-            let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
-            match ns.len() {
-                4 | 6 => {} // Host and Expect are ignored for responses.
-                7 if is_upgrade_7(ns) => return None,
-                10 if is_connection_10(ns) => {
-                    #[cfg(feature = "std")]
-                    {
-                        if is_keep_alive_10(vs) { conn_bits |= 1; }
-                        else if is_close_5(vs) { conn_bits |= 2; }
-                        else { return None; }
+        let (mut or_lens, mut cl_val, mut flags) = (0u64, 0u64, 0u8);
+        for &hdr in init {
+            let (nl, vl) = (hdr.name.len, hdr.value.len);
+            or_lens |= (nl as u64) | ((vl as u64) << 32);
+            if nl <= 17 && ((SEC_HDR_LEN_MASK >> nl) & 1) != 0 {
+                let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
+                match nl {
+                    4 | 6 => {}
+                    7 if is_upgrade_7(ns) => return None,
+                    10 if is_connection_10(ns) => {
+                        #[cfg(feature = "std")]
+                        {
+                            if is_keep_alive_10(vs) { flags |= 1; }
+                            else if is_close_5(vs) { flags |= 2; }
+                            else { return None; }
+                        }
+                        #[cfg(not(feature = "std"))]
+                        { let _ = vs; return None; }
                     }
-                    #[cfg(not(feature = "std"))]
-                    { let _ = (vs, &mut conn_bits); return None; }
+                    14 => if marbhttp_header_secure::_swar::is_content_length_14(ns) {
+                        if (flags & 4) != 0 || h.code < 200 || h.code == 204 { return None; }
+                        let v = parse_cl_fast(vs)?;
+                        if v > g.max_content_length { return None; }
+                        flags |= 4;
+                        cl_val = v;
+                    } else if (ns[0] | 0x20) == b'h' {
+                        return None;
+                    },
+                    17 if marbhttp_header_secure::_swar::is_transfer_encoding_17(ns) => {
+                        if (flags & 8) != 0 || h.version != 1 || h.code < 200 || h.code == 204 || h.code == 304 || !is_chunked_7(vs) { return None; }
+                        flags |= 8;
+                    }
+                    _ => {}
                 }
-                14 => if marbhttp_header_secure::_swar::is_content_length_14(ns) {
-                    if cl.is_some() || h.code < 200 || h.code == 204 { return None; }
-                    let v = parse_cl_fast(vs)?;
-                    if v > g.max_content_length { return None; }
-                    cl = Some(v);
-                } else if (ns[0] | 0x20) == b'h' {
-                    return None;
-                },
-                17 if marbhttp_header_secure::_swar::is_transfer_encoding_17(ns) => {
-                    if chunked || h.version != 1 || h.code < 200 || h.code == 204 || h.code == 304 || !is_chunked_7(vs) { return None; }
-                    chunked = true;
-                }
-                _ => {}
             }
         }
-        if cl.is_some() && chunked { return None; }
+        let (or_nl, or_vl) = (or_lens as u32, (or_lens >> 32) as u32);
+        if (or_nl > max_name) | (or_vl > max_value) || (flags & 12) == 12 { return None; }
+        let (conn_bits, cl, chunked) = (flags & 3, ((flags & 4) != 0).then_some(cl_val), (flags & 8) != 0);
         #[cfg(feature = "std")]
         let conn = if conn_bits == 0 { ConnectionSignals::default() } else { cached_conn_signals(conn_bits) };
         #[cfg(not(feature = "std"))]
-        let conn = ConnectionSignals::default();
+        let conn = { let _ = conn_bits; ConnectionSignals::default() };
         let m = SecureMetadata::_new(cl, chunked, None, None, false, conn);
         Some(Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m))))
     }
@@ -1057,15 +1053,15 @@ def_items! {
         };
         (@dispatch_inline , $d:path) => { crate::simd::dispatch_parse_simd };
         (@dispatch_inline $len:ident, $d:path) => { crate::simd::dispatch_parse_response_simd };
-        (@secure_req_fast , $b:ident, $pre:ident, $h:ident, $init:ident, $n:ident, $us:ident, $pok:ident, $meta:ident, $mh:ident, $hints:ident, $g:ident) => {
+        (@secure_req_fast , $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $mh:ident, $g:ident) => {
             #[cfg(target_arch = "x86_64")]
-            if let Some(res) = try_secure_req_fast(($b, $pre), $h, $init, ($n, $us, $pok, $meta, $mh), $hints, $g) {
+            if let Some(res) = try_secure_req_fast($b, $pre, $h, $init, $packed, $mh, $g) {
                 return res;
             }
         };
-        (@secure_req_fast $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $n:ident, $us:ident, $pok:ident, $meta:ident, $mh:ident, $hints:ident, $g:ident) => {
+        (@secure_req_fast $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $mh:ident, $g:ident) => {
             #[cfg(target_arch = "x86_64")]
-            if let Some(res) = try_secure_resp_fast($pre, $h, $init, ($n, $us, $meta, $mh), $hints, $g) {
+            if let Some(res) = try_secure_resp_fast($pre, $h, $init, $packed, $mh, $g) {
                 return res;
             }
         };
@@ -1122,22 +1118,21 @@ def_items! {
             pub fn $crwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { $cfgin(b, h, slice_as_uninit_mut(hs), Some(c), g) }
             /// Incrementally parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency.
             pub fn $cr<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { let mut h = o.head(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), Some(c), g); if matches!(r, Err(Error::Invalid | Error::TooManyHeaders)) { $rc(o); } else { o.apply_head_clear(h); } r }
-            #[cold] #[inline(never)] fn $sraw_slow(b: &[u8], pre: &[u8], h: &$H, init: &[Header], (n, us_idx, path_ok, meta, mh): (usize, usize, bool, HeadMeta, usize), g: &SecureConfig) -> Result<$St, SecureError> {
+            #[cold] #[inline(never)] fn $sraw_slow(b: &[u8], pre: &[u8], h: &$H, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Result<$St, SecureError> {
+                let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
                 let mut f = $fnew(g);
                 f.record_crlf(meta.strict_crlf);
                 feed_fused_headers(pre, init, us_idx, h.version, meta.strict_crlf, &mut f);
                 $comp(b, h, n, g, mh, &f, (meta, path_ok))
             }
-            #[inline(never)] fn $sraw(b: &[u8], h: &mut $H, hs: &mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<$St, SecureError> {
+            #[inline] fn $sraw(b: &[u8], h: &mut $H, hs: &mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<$St, SecureError> {
                 let (pre, mh) = prepare_secure_prefix(b, g)?; $( if g.has_response_leniency() { return $len(b, pre, h, hs, None, g, mh); } )?
-                let mut hints = (0u64, 0u64);
-                let packed = $df(pre, h, hs, &mut hints);
+                let packed = $df(pre, h, hs);
                 if (packed & crate::simd::FUSED_ERR_BIT) == 0 {
-                    let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
                     // SAFETY: `$df` initialized the first `h.count <= hs.len()` elements of `hs`.
                     let init = unsafe { crate::simd::assume_init_slice(hs, h.count) };
-                    define_msg_pipeline!(@secure_req_fast $($len)?, b, pre, h, init, n, us_idx, path_ok, meta, mh, hints, g);
-                    $sraw_slow(b, pre, h, init, (n, us_idx, path_ok, meta, mh), g)
+                    define_msg_pipeline!(@secure_req_fast $($len)?, b, pre, h, init, packed, mh, g);
+                    $sraw_slow(b, pre, h, init, packed, mh, g)
                 } else {
                     map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial)
                 }

@@ -22,31 +22,686 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-mod macros;
-
+#[cfg(feature = "alloc")]
+mod arena;
 #[doc(hidden)]
 pub mod binary_http;
 mod codec;
-mod headers;
-mod host;
-mod http1;
+mod http1_encode;
 #[doc(hidden)]
 pub mod huffman;
 mod known_header;
 mod priority;
 mod sink;
+mod types;
 pub mod uri;
 mod validate;
 
 pub use binary_http::RequestMethod;
 pub use codec::prefixed_int;
-pub use headers::{
-    _swar, normalized_eq_security, parse_content_length, stripped_eq_security, te_chunked, trim_ows, validate_method, value_control_free, ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig,
-    SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span, HEX_LUT, TE_TOKEN_CHARS, TOKEN_MAP,
-};
-pub use host::host_valid;
-pub use http1::{canonical_reason, encode_http1_request_head, encode_http1_response_head, Http1EncodeError};
+pub use http1_encode::{canonical_reason, encode_http1_request_head, encode_http1_response_head, Http1EncodeError};
 pub use known_header::{classify_known_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 pub use priority::ExtensiblePriority;
 pub use sink::{ByteSink, SinkOverflow, SliceSink};
-pub use validate::{validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};
+pub use types::{ConnectionSignals, HeadMeta, Header, ParseError, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus, Span};
+pub use validate::{validate_method, validate_preparsed_request_headers, validate_preparsed_response_headers, validate_request_headers_strict, validate_response_headers, FramingState};
+
+pub(crate) use http1_encode::{http1_status_prefix, write_http1_head};
+pub(crate) use types::{is_connect_2xx, is_no_body_response};
+use validate::NameKind;
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! compact_items { ($($i:item)*) => { $($i)* }; }
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! ensure {
+    ($cond:expr, $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! doc_struct {
+    ($(#[$m:meta])* pub struct $name:ident { $($f:ident: $t:ty => $d:literal;)* }) => { $(#[$m])* pub struct $name { $(#[doc = $d] pub $f: $t,)* } };
+    ($(#[$meta:meta])* pub struct $name:ident { $($fdoc:literal => $fvis:vis $f:ident: $ft:ty),* $(,)? }) => { $(#[$meta])* pub struct $name { $(#[doc = $fdoc] $fvis $f: $ft,)* } };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! doc_enum {
+    ($(#[$m:meta])* pub enum $name:ident { $($v:ident $(($($t:ty),*))? => $d:literal;)* }) => { $(#[$m])* pub enum $name { $(#[doc = $d] $v $(($($t),*))?,)* } };
+    ($(#[$meta:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($vdoc:literal => $(#[$vmeta:meta])* $var:ident $({ $($fdoc:literal => $f:ident: $ft:ty),* $(,)? })? $(($($tt:ty),*))?;)* }) => {
+        $(#[$meta])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $(#[$vmeta])* $var $({ $(#[doc = $fdoc] $f: $ft,)* })? $(($($tt,)*))?,)* }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! pub_consts {
+    ($($doc:literal => $name:ident: $ty:ty = $val:expr;)*) => { $(#[doc = $doc] pub const $name: $ty = $val;)* };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_default {
+    ($ty:ty => $expr:expr) => { impl Default for $ty { #[inline] fn default() -> Self { $expr } } };
+    ($($ty:ty => $expr:expr;)+) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })+ };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! doc_struct_enum {
+    ($(#[$m:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($var:ident => $vdoc:literal { $($field:ident: $ty:ty => $fdoc:literal,)* })* }) => {
+        $(#[$m])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var { $(#[doc = $fdoc] $field: $ty,)* },)* }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! pub_getters {
+    () => {};
+    ($(#[$a:meta])* const $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub const fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
+        $crate::pub_getters!($($rest)*);
+    };
+    ($(#[$a:meta])* $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
+        #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
+        $crate::pub_getters!($($rest)*);
+    };
+    ($($doc:literal => $vis:vis fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => {
+        $(#[doc = $doc] #[inline] $vis fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+
+    };
+    ($($doc:literal => $vis:vis const fn $name:ident(&$this:ident $(, $arg:ident: $aty:ty)*) -> $ret:ty { $($body:tt)* };)+) => {
+        $(#[doc = $doc] #[inline] $vis const fn $name(&$this $(, $arg: $aty)*) -> $ret { $($body)* })+
+    };
+    ($($doc:literal => $vis:vis fn $name:ident(&mut $this:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? { $($body:tt)* };)+) => {
+        $(#[doc = $doc] #[inline] $vis fn $name(&mut $this $(, $arg: $aty)*) $(-> $ret)? { $($body)* })+
+    };
+}
+
+#[inline(always)]
+pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes(s[off..off + 2].try_into().unwrap())
+}
+
+#[inline(always)]
+pub(crate) fn read_le_u32(s: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(s[off..off + 4].try_into().unwrap())
+}
+
+#[inline(always)]
+pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(s[off..off + 8].try_into().unwrap())
+}
+
+#[inline(always)]
+pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] {
+    s[off..off + 16].try_into().unwrap()
+}
+
+#[inline(always)]
+pub(crate) fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = a[i] | b[i];
+    }
+    r
+}
+
+#[inline(always)]
+pub(crate) fn is_nonzero16(a: [u8; 16]) -> bool {
+    u128::from_ne_bytes(a) != 0
+}
+
+#[inline(always)]
+pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool {
+    let mask = LEN_MASK[len];
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = a[i] & mask[i];
+    }
+    is_nonzero16(r)
+}
+
+/// ASCII case-insensitive 4-byte comparison against lowercase ASCII letters `lower4`.
+#[inline(always)]
+pub(crate) fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool {
+    (read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4)
+}
+
+/// ASCII case-insensitive 7-byte comparison against overlapping lowercase 4-byte chunks `(a, b)`.
+#[inline(always)]
+pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool {
+    s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b)
+}
+
+/// ASCII case-insensitive 8-byte comparison against lowercase ASCII letters `lower8`.
+#[inline(always)]
+pub(crate) fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool {
+    (read_le_u64(s, off) | _swar::LOWER) == _swar::pack8(lower8, 0)
+}
+
+/// Returns `true` when `&s[off..off + 4]` matches `"host"` ASCII case-insensitively.
+#[inline(always)]
+pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool {
+    eq_ascii_4(s, off, b"host")
+}
+
+/// Returns `true` when `&s[off..off + 10]` matches `"connection"` ASCII case-insensitively.
+#[inline(always)]
+pub(crate) fn is_connection_name_10(s: &[u8], off: usize) -> bool {
+    eq_ascii_8(s, off, b"connecti") && (read_le_u16(s, off + 8) | 0x2020) == u16::from_le_bytes(*b"on")
+}
+
+/// Canonical internal SWAR helpers shared across workspace crates.
+#[doc(hidden)]
+pub mod _swar {
+    use super::read_le_u64;
+
+    /// Packs up to 8 bytes starting at `at` into a little-endian `u64`.
+    pub const fn pack8(s: &[u8], at: usize) -> u64 {
+        let mut w = 0u64;
+        let mut i = 0usize;
+        while i < 8 {
+            if at + i < s.len() {
+                w |= (s[at + i] as u64) << (8 * i);
+            }
+            i += 1;
+        }
+        w
+    }
+
+    const CL: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 6));
+    const TE: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 9));
+    pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020;
+    const H8: u64 = 0x8080_8080_8080_8080;
+
+    /// Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`.
+    #[inline(always)]
+    pub const fn word_has_mask(w: u64, c: u8) -> u64 {
+        let z = w ^ (c as u64 * 0x0101_0101_0101_0101);
+        z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8
+    }
+
+    /// Returns `true` when `n` is ASCII case-insensitively `"content-length"`.
+    #[inline(always)]
+    pub fn is_content_length_14(n: &[u8]) -> bool {
+        n.len() == 14 && (read_le_u64(n, 0) | 0x0020_2020_2020_2020) == CL.0 && (read_le_u64(n, 6) | 0x2020_2020_2020_0020) == CL.1
+    }
+
+    /// Returns `true` when `n` is ASCII case-insensitively `"transfer-encoding"`.
+    #[inline(always)]
+    pub fn is_transfer_encoding_17(n: &[u8]) -> bool {
+        n.len() == 17 && n[8] == b'-' && (read_le_u64(n, 0) | LOWER) == TE.0 && (read_le_u64(n, 9) | LOWER) == TE.1
+    }
+
+    /// Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `"host"`.
+    #[inline(always)]
+    pub const fn is_host_w4(w4_lower: u32) -> bool {
+        w4_lower == u32::from_le_bytes(*b"host")
+    }
+
+    /// Returns `true` if a header name of length `len` starting with `first_byte` could match any HTTP/1.x security/framing header.
+    #[inline(always)]
+    pub const fn maybe_security_header_first(len: usize, first_byte: u8) -> bool {
+        if len > 17 {
+            return false;
+        }
+        let f = first_byte | 0x20;
+        (f == super::SEC_FIRST_BYTE[len]) | ((len == 14) & (f == b'h'))
+    }
+}
+
+/// The RFC 9110 tchar table, used for header-name validation.
+pub const TE_TOKEN_CHARS: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        );
+        i += 1;
+    }
+    t
+};
+
+/// Shared RFC 9110 tchar lookup table alias for sibling crates.
+#[doc(hidden)]
+pub const TOKEN_MAP: [bool; 256] = TE_TOKEN_CHARS;
+
+/// Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes).
+#[doc(hidden)]
+pub const HEX_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0xFF,
+        };
+        i += 1;
+    }
+    t
+};
+
+pub(crate) const PCHAR_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = match b {
+            b'%' => 3,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1,
+            b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2,
+            _ => 0,
+        };
+        i += 1;
+    }
+    t
+};
+
+pub(crate) const LEN_MASK: [[u8; 16]; 17] = {
+    let mut t = [[0u8; 16]; 17];
+    let mut l = 0usize;
+    while l <= 16 {
+        let mut i = 0usize;
+        while i < l {
+            t[l][i] = 0xff;
+            i += 1;
+        }
+        l += 1;
+    }
+    t
+};
+
+pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
+
+pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
+
+const OBSCURED_SECURITY_HEADERS: [&[u8]; 9] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade", b"keep-alive", b"proxy-connection", b"te"];
+
+#[inline(always)]
+pub(crate) const fn is_ctl_byte(b: u8) -> bool {
+    (b < 0x20 && b != b'\t') || b == 0x7f
+}
+
+#[inline(always)]
+pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 {
+    const B: u64 = 0x0101_0101_0101_0101;
+    !((w | 0x8080_8080_8080_8080).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B)
+}
+
+#[inline(always)]
+pub(crate) const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 {
+    const B: u32 = 0x0101_0101;
+    !((w | 0x8080_8080).wrapping_sub(lo as u32 * B)) | w.wrapping_add((127 - hi) as u32 * B)
+}
+
+#[inline(always)]
+const fn swar_bad_alnum8(w: u64) -> u64 {
+    (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-'))) & 0x8080_8080_8080_8080
+}
+
+#[inline(always)]
+const fn swar_bad_alnum4(w: u32) -> u32 {
+    let z = w ^ 0x2d2d_2d2d;
+    (w | (swar_out4(w | 0x2020_2020, b'a', b'z') & swar_out4(w, b'0', b'9') & !(z.wrapping_sub(0x0101_0101) & !z & 0x8080_8080))) & 0x8080_8080
+}
+
+#[inline(always)]
+fn bad_alnum(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = (c[i] | 0x20).wrapping_sub(b'a').saturating_sub(25).min(c[i].wrapping_sub(b'0').saturating_sub(9)).min(c[i] ^ b'-');
+    }
+    r
+}
+
+#[inline(always)]
+pub(crate) const fn swar_bad_vchar8(w: u64) -> u64 {
+    (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080
+}
+
+#[inline(always)]
+const fn swar_bad_vchar4(w: u32) -> u32 {
+    (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080
+}
+
+#[inline(always)]
+fn bad_val_byte(b: u8) -> u8 {
+    0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f)
+}
+
+#[inline(always)]
+pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = bad_val_byte(c[i]);
+    }
+    r
+}
+
+#[inline(always)]
+fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    for i in 0..16 {
+        r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e);
+    }
+    r
+}
+
+#[inline(always)]
+pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool {
+    let mut eq = [0u8; 16];
+    for i in 0..16 {
+        eq[i] = if c[i] == b'_' { 0xff } else { 0 };
+    }
+    masked_nonzero16(eq, nl)
+}
+
+#[inline(always)]
+pub(crate) fn scan_ge16_pos(v: &[u8], f: fn(&[u8; 16]) -> [u8; 16]) -> usize {
+    let l = v.len();
+    if l <= 32 {
+        if is_nonzero16(f(chunk16(v, 0))) {
+            return 0;
+        }
+        return if l == 16 || !is_nonzero16(f(chunk16(v, l - 16))) { l } else { l - 16 };
+    }
+    let (chunks64, _) = v.as_chunks::<64>();
+    let mut off = 0usize;
+    for ch in chunks64 {
+        let a = f(chunk16(ch, 0));
+        let b = f(chunk16(ch, 16));
+        let c = f(chunk16(ch, 32));
+        let d = f(chunk16(ch, 48));
+        if is_nonzero16(or16(or16(a, b), or16(c, d))) {
+            return off;
+        }
+        off += 64;
+    }
+    if l - off >= 32 {
+        if is_nonzero16(or16(f(chunk16(v, off)), f(chunk16(v, off + 16)))) {
+            return off;
+        }
+        off += 32;
+    }
+    if l - off >= 16 {
+        if is_nonzero16(f(chunk16(v, off))) {
+            return off;
+        }
+        off += 16;
+    }
+    if off == l || !is_nonzero16(f(chunk16(v, l - 16))) {
+        l
+    } else {
+        l - 16
+    }
+}
+
+#[inline(always)]
+fn scan_ge16(v: &[u8], f: fn(&[u8; 16]) -> [u8; 16]) -> bool {
+    scan_ge16_pos(v, f) == v.len()
+}
+
+#[inline(always)]
+pub(crate) fn classify_name_kind(n: &[u8]) -> NameKind {
+    use NameKind::*;
+    match n.len() {
+        4 if is_host_name_4(n, 0) => Host,
+        6 if eq_ascii_4(n, 0, b"expe") && (read_le_u16(n, 4) | 0x2020) == u16::from_le_bytes(*b"ct") => Expect,
+        7 if eq_ascii_4(n, 0, b"upgr") && eq_ascii_4(n, 3, b"rade") => Upgrade,
+        10 if is_connection_name_10(n, 0) => Connection,
+        14 if _swar::is_content_length_14(n) => ContentLength,
+        14 if n[4] == b'2' && n[5] == b'-' && eq_ascii_4(n, 0, b"http") && eq_ascii_8(n, 6, b"settings") => Http2Settings,
+        17 if _swar::is_transfer_encoding_17(n) => TransferEncoding,
+        _ => Other,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> {
+    ensure!(n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName);
+    Ok(n.contains(&b'_'))
+}
+
+#[inline(always)]
+pub(crate) fn name_has_no_us_fast(b: &[u8], no: usize, nl: usize) -> bool {
+    if nl == 0 || nl > 32 {
+        return false;
+    }
+    if nl <= 8 {
+        no + 8 <= b.len() && _swar::word_has_mask(read_le_u64(b, no) & (u64::MAX >> (64 - 8 * nl)), b'_') == 0
+    } else if nl <= 16 {
+        (_swar::word_has_mask(read_le_u64(b, no), b'_') | _swar::word_has_mask(read_le_u64(b, no + nl - 8), b'_')) == 0
+    } else {
+        (_swar::word_has_mask(read_le_u64(b, no), b'_')
+            | _swar::word_has_mask(read_le_u64(b, no + 8), b'_')
+            | _swar::word_has_mask(read_le_u64(b, no + nl - 16), b'_')
+            | _swar::word_has_mask(read_le_u64(b, no + nl - 8), b'_'))
+            == 0
+    }
+}
+
+#[inline(always)]
+pub(crate) fn classify_name_trusted(b: &[u8], no: usize, nl: usize) -> (bool, NameKind) {
+    if name_has_no_us_fast(b, no, nl) {
+        return (false, if _swar::maybe_security_header_first(nl, b[no]) { classify_name_kind(&b[no..no + nl]) } else { NameKind::Other });
+    }
+    let n = &b[no..no + nl];
+    let us = n.contains(&b'_');
+    (us, if us || nl > 17 { NameKind::Other } else { classify_name_kind(n) })
+}
+
+#[inline(always)]
+pub(crate) fn classify_name_untrusted(b: &[u8], no: usize, nl: usize) -> Result<(bool, NameKind), SecureError> {
+    let n = &b[no..no + nl];
+    let us = if nl <= 16 && no + 16 <= b.len() {
+        masked_nonzero16(bad_alnum(chunk16(b, no)), nl) && validate_tchar_slow(n)?
+    } else if (17..=32).contains(&nl) {
+        is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) && validate_tchar_slow(n)?
+    } else {
+        validate_tchar_slow(n)?
+    };
+    Ok((us, if us || nl > 17 { NameKind::Other } else { classify_name_kind(n) }))
+}
+
+#[inline(always)]
+pub(crate) fn span_bytes(buf: &[u8], s: Span) -> Result<&[u8], SecureError> {
+    s.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))
+}
+
+#[inline(always)]
+pub(crate) fn parse_cl_le19(v: &[u8]) -> Option<u64> {
+    v.iter().try_fold(0u64, |n, &b| {
+        let d = b.wrapping_sub(b'0');
+        (d <= 9).then_some(n * 10 + d as u64)
+    })
+}
+
+/// Parses an RFC 9110 §8.6 `Content-Length` value (`1*DIGIT`, checked arithmetic; leading zeros such as `0042` normalize to `42` while duplicate `Content-Length` headers are always rejected).
+#[inline]
+pub fn parse_content_length(value: &[u8]) -> Option<u64> {
+    match value.len() {
+        0 => None,
+        1..=19 => parse_cl_le19(value),
+        _ => value.iter().try_fold(0u64, |n, &b| {
+            let d = b.wrapping_sub(b'0');
+            (d <= 9).then(|| n.checked_mul(10)?.checked_add(d as u64)).flatten()
+        }),
+    }
+}
+
+/// Trims leading and trailing HTTP OWS (`SP` / `HTAB`) from `value`.
+#[doc(hidden)]
+#[inline(always)]
+pub fn trim_ows(value: &[u8]) -> &[u8] {
+    trim_slice(value, 0).0
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn trim_slice_slow(sl: &[u8], off: usize) -> (&[u8], usize) {
+    let ows = |b: &u8| !matches!(b, b' ' | b'\t');
+    let s = sl.iter().position(ows).unwrap_or(sl.len());
+    let e = sl[s..].iter().rposition(ows).map_or(s, |i| s + i + 1);
+    (&sl[s..e], off + s)
+}
+
+#[inline(always)]
+pub(crate) fn trim_slice(mut sl: &[u8], mut off: usize) -> (&[u8], usize) {
+    if let Some((&b' ', r)) = sl.split_first() {
+        sl = r;
+        off += 1;
+    }
+    if sl.is_empty() {
+        return (sl, off);
+    }
+    let (a, b) = (sl[0], sl[sl.len() - 1]);
+    if (a == b' ') | (a == b'\t') | (b == b' ') | (b == b'\t') {
+        return trim_slice_slow(sl, off);
+    }
+    (sl, off)
+}
+
+/// Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3 (empty port `host:` is accepted as `None`; `CONNECT` authority-form requires a non-empty port).
+#[inline]
+pub fn host_valid(value: &[u8]) -> bool {
+    uri::host_valid_impl(value)
+}
+
+#[inline]
+pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
+    let mut last = b"".as_slice();
+    let mut cnt = 0usize;
+    let ok = !value.is_empty()
+        && value.split(|&b| b == b',').all(|p| {
+            let t = trim_slice_slow(p, 0).0;
+            cnt += usize::from(t.eq_ignore_ascii_case(b"chunked"));
+            last = t;
+            !t.is_empty() && t.iter().all(|&b| TE_TOKEN_CHARS[b as usize])
+        });
+    let last_chunked = last.eq_ignore_ascii_case(b"chunked");
+    (ok && (cnt == 0 || (cnt == 1 && last_chunked))).then_some(last_chunked)
+}
+
+/// True when `value` is `chunked`, or (with `allow_list`) a tchar token list ending in a single `chunked`.
+#[inline]
+pub fn te_chunked(value: &[u8], allow_list: bool) -> bool {
+    if !allow_list {
+        trim_slice(value, 0).0.eq_ignore_ascii_case(b"chunked")
+    } else {
+        te_list_line(value) == Some(true)
+    }
+}
+
+/// Compares `name` against `target` after replacing `_` with `-` and ASCII lower-casing.
+#[doc(hidden)]
+pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool {
+    n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| (if a == b'_' { b'-' } else { a.to_ascii_lowercase() }) == b.to_ascii_lowercase())
+}
+
+/// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
+#[doc(hidden)]
+pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool {
+    let mut ti = 0;
+    n.iter().all(|&b| {
+        b == b'_'
+            || (ti < t.len() && b.eq_ignore_ascii_case(&t[ti]) && {
+                ti += 1;
+                true
+            })
+    }) && ti == t.len()
+}
+
+#[inline(always)]
+pub(crate) fn is_obscured_security_name(name: &[u8]) -> bool {
+    OBSCURED_SECURITY_HEADERS.iter().any(|&t| (normalized_eq_security(name, t) || stripped_eq_security(name, t)) && !name.eq_ignore_ascii_case(t))
+}
+
+/// Single-source-of-truth underscore policy shared across HTTP/1.x, HTTP/2, and HTTP/3.
+#[inline(always)]
+pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores: bool) -> Result<(), SecureError> {
+    if strict_no_underscores || is_obscured_security_name(name) {
+        return Err(SecureError::UnderscoreInHeaderName);
+    }
+    Ok(())
+}
+
+/// Returns `true` when every byte in `value` is printable ASCII (`0x20..=0x7E`).
+#[inline(always)]
+pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
+    let l = value.len();
+    if l >= 32 {
+        let main_len = l & !31;
+        let main_bad = value[..main_len].iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e));
+        let mut acc = bad_val_fast(chunk16(value, l - 16));
+        if l - main_len > 16 {
+            acc = or16(acc, bad_val_fast(chunk16(value, main_len)));
+        }
+        main_bad == 0 && !is_nonzero16(acc)
+    } else if l >= 16 {
+        !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16))))
+    } else if l >= 8 {
+        (swar_bad_vchar8(u64::from_ne_bytes(value[..8].try_into().unwrap())) | swar_bad_vchar8(u64::from_ne_bytes(value[l - 8..].try_into().unwrap()))) == 0
+    } else if l >= 4 {
+        (swar_bad_vchar4(u32::from_ne_bytes(value[..4].try_into().unwrap())) | swar_bad_vchar4(u32::from_ne_bytes(value[l - 4..].try_into().unwrap()))) == 0
+    } else {
+        value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn value_control_free_slow(value: &[u8]) -> bool {
+    value.iter().all(|&b| !is_ctl_byte(b))
+}
+
+/// True when `value` contains no control bytes except TAB and no `0x7F`.
+#[inline]
+pub fn value_control_free(value: &[u8]) -> bool {
+    is_all_vchar_sp(value) || value_control_free_slow(value)
+}
+
+#[inline(always)]
+pub(crate) fn tchar_name_valid_no_us(n: &[u8]) -> Result<bool, SecureError> {
+    let l = n.len();
+    if l >= 16 {
+        if scan_ge16(n, bad_alnum) {
+            return Ok(false);
+        }
+    } else if l >= 8 {
+        if (swar_bad_alnum8(read_le_u64(n, 0)) | swar_bad_alnum8(read_le_u64(n, l - 8))) == 0 {
+            return Ok(false);
+        }
+    } else if l >= 4 && (swar_bad_alnum4(read_le_u32(n, 0)) | swar_bad_alnum4(read_le_u32(n, l - 4))) == 0 {
+        return Ok(false);
+    }
+    validate_tchar_slow(n)
+}
+
+#[inline]
+pub(crate) fn tchar_name_valid(n: &[u8]) -> bool {
+    tchar_name_valid_no_us(n).is_ok()
+}
