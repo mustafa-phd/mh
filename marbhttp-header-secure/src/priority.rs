@@ -4,7 +4,7 @@ use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
 
 /// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
 pub mod sfv {
-    use crate::{compact_items, doc_enum, ensure, impl_error_display, sink::write_atomic, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
+    use crate::{auth::ct_b64_val, compact_items, doc_enum, ensure, impl_error_display, sink::write_atomic, write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
 
     const MAX_INT: i64 = 999_999_999_999_999;
 
@@ -134,9 +134,36 @@ pub mod sfv {
         impl From<SinkOverflow> for SfvError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
 
         #[inline(always)] fn skip_sp(s: &[u8], i: &mut usize) { while *i < s.len() && s[*i] == b' ' { *i += 1; } }
-        #[inline(always)] fn skip_ows(s: &[u8], i: &mut usize) { while *i < s.len() && matches!(s[*i], b' ' | b'\t') { *i += 1; } }
+        #[inline(always)] fn skip_ows(s: &[u8], i: &mut usize) { *i = crate::skip_ows(s, *i); }
         #[inline(always)] fn is_key_start(b: u8) -> bool { b.is_ascii_lowercase() || b == b'*' }
         #[inline(always)] fn is_valid_key(k: &[u8]) -> bool { !k.is_empty() && is_key_start(k[0]) && k[1..].iter().all(|&b| (SFV_LUT[b as usize] & 1) != 0) }
+        #[inline]
+        fn is_valid_sfv_base64(b: &[u8]) -> bool {
+            let len = b.len();
+            if len == 0 { return true; }
+            if !len.is_multiple_of(4) { return false; }
+            let pad = usize::from(b[len - 1] == b'=') + usize::from(b[len - 2] == b'=');
+            if pad == 1 && b[len - 2] == b'=' { return false; }
+            if b[..len - pad].iter().any(|&c| ct_b64_val(c).1 != 0) { return false; }
+            if pad == 2 { (ct_b64_val(b[len - 3]).0 & 0x0F) == 0 }
+            else if pad == 1 { (ct_b64_val(b[len - 2]).0 & 0x03) == 0 }
+            else { true }
+        }
+        #[inline]
+        fn finish_member_delim(raw: &[u8], pos: &mut usize) -> Result<bool, SfvError> {
+            let mut after_sp = *pos;
+            skip_sp(raw, &mut after_sp);
+            if after_sp == raw.len() {
+                *pos = after_sp;
+                return Ok(true);
+            }
+            skip_ows(raw, pos);
+            if *pos == raw.len() || raw[*pos] != b',' { return Err(SfvError::InvalidSyntax); }
+            *pos += 1;
+            skip_ows(raw, pos);
+            ensure!(*pos < raw.len(), SfvError::InvalidSyntax);
+            Ok(false)
+        }
 
         #[inline]
         fn parse_key<'a>(s: &'a [u8], i: &mut usize) -> Result<&'a [u8], SfvError> {
@@ -206,7 +233,12 @@ pub mod sfv {
                     *i += 1;
                     let start = *i;
                     while let Some(&c) = s.get(*i) {
-                        if c == b':' { let out = &s[start..*i]; *i += 1; return Ok(BareItem::ByteSequence(out)); }
+                        if c == b':' {
+                            let out = &s[start..*i];
+                            ensure!(is_valid_sfv_base64(out), SfvError::InvalidSyntax);
+                            *i += 1;
+                            return Ok(BareItem::ByteSequence(out));
+                        }
                         ensure!((SFV_LUT[c as usize] & 4) != 0, SfvError::InvalidSyntax);
                         *i += 1;
                     }
@@ -282,13 +314,6 @@ pub mod sfv {
             }
         }
 
-        #[inline(always)]
-        fn write_u64_sink<S: ByteSink + ?Sized>(mut u: u64, out: &mut S) -> Result<(), SinkOverflow> {
-            let (mut buf, mut i) = ([0u8; 20], 20usize);
-            loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
-            out.try_extend_from_slice(&buf[i..])
-        }
-
         fn write_bare_item<S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
             match bare {
                 BareItem::Integer(n) => {
@@ -322,7 +347,7 @@ pub mod sfv {
                     out.try_extend_from_slice(t)?;
                 }
                 BareItem::ByteSequence(b) => {
-                    ensure!(b.iter().all(|&c| (SFV_LUT[c as usize] & 4) != 0), SfvError::InvalidValue);
+                    ensure!(is_valid_sfv_base64(b), SfvError::InvalidValue);
                     out.try_push(b':')?;
                     out.try_extend_from_slice(b)?;
                     out.try_push(b':')?;
@@ -434,10 +459,10 @@ pub mod sfv {
             #[inline]
             pub fn parse(input: &'a [u8]) -> Result<Self, SfvError> {
                 let mut i = 0usize;
-                skip_ows(input, &mut i);
+                skip_sp(input, &mut i);
                 let bare = parse_bare_item(input, &mut i)?;
                 let params = if input.get(i) == Some(&b';') { parse_params(input, &mut i)? } else { Params::EMPTY };
-                skip_ows(input, &mut i);
+                skip_sp(input, &mut i);
                 ensure!(i == input.len(), SfvError::InvalidSyntax);
                 Ok(Self { bare, params })
             }
@@ -456,23 +481,22 @@ pub mod sfv {
                 if self.done { return None; }
                 if !self.started {
                     self.started = true;
-                    skip_ows(self.raw, &mut self.pos);
+                    skip_sp(self.raw, &mut self.pos);
                     if self.pos == self.raw.len() { self.done = true; return None; }
+                    if self.raw[self.pos] == b'\t' {
+                        let mut j = self.pos;
+                        skip_ows(self.raw, &mut j);
+                        if j == self.raw.len() { self.done = true; return None; }
+                    }
                 }
                 let member = match parse_member(self.raw, &mut self.pos) {
                     Ok(m) => m,
                     Err(e) => { self.done = true; return Some(Err(e)); }
                 };
-                skip_ows(self.raw, &mut self.pos);
-                if self.pos == self.raw.len() {
-                    self.done = true;
-                    return Some(Ok(member));
+                match finish_member_delim(self.raw, &mut self.pos) {
+                    Ok(done) => { self.done = done; Some(Ok(member)) }
+                    Err(e) => { self.done = true; Some(Err(e)) }
                 }
-                if self.raw[self.pos] != b',' { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
-                self.pos += 1;
-                skip_ows(self.raw, &mut self.pos);
-                if self.pos == self.raw.len() { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
-                Some(Ok(member))
             }
         }
         impl core::iter::FusedIterator for ListIter<'_> {}
@@ -484,7 +508,7 @@ pub mod sfv {
                 if self.done { return None; }
                 if !self.started {
                     self.started = true;
-                    skip_ows(self.raw, &mut self.pos);
+                    skip_sp(self.raw, &mut self.pos);
                     if self.pos == self.raw.len() { self.done = true; return None; }
                 }
                 let key = match parse_key(self.raw, &mut self.pos) {
@@ -504,16 +528,10 @@ pub mod sfv {
                     };
                     ListMember::Item(Item { bare: BareItem::Boolean(true), params })
                 };
-                skip_ows(self.raw, &mut self.pos);
-                if self.pos == self.raw.len() {
-                    self.done = true;
-                    return Some(Ok((key, member)));
+                match finish_member_delim(self.raw, &mut self.pos) {
+                    Ok(done) => { self.done = done; Some(Ok((key, member))) }
+                    Err(e) => { self.done = true; Some(Err(e)) }
                 }
-                if self.raw[self.pos] != b',' { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
-                self.pos += 1;
-                skip_ows(self.raw, &mut self.pos);
-                if self.pos == self.raw.len() { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
-                Some(Ok((key, member)))
             }
         }
         impl core::iter::FusedIterator for DictIter<'_> {}
