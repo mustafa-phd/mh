@@ -484,3 +484,46 @@ fn followup_security_hardening_and_edges() {
     assert_eq!(decode_secure_chunked_with(b"0\r\nX-A: 1\r\n\r\n", &z, |_| {}), Err(E::MalformedTrailer));
     assert!(core::mem::size_of::<SecureBodyEncoder>() <= core::mem::size_of::<SecureChunkedEncoder>() + 16);
 }
+
+#[test]
+fn secure_chunked_pull_fast_path_datacrlf_terminal_and_overhead_boundaries() {
+    let cfg = SecureBodyConfig::new();
+
+    // 1. Split PS::DataCrlf boundary + inline 0\r\n\r\n across SecureChunkedDecoder and SecureBodyDecoder.
+    for use_bd in [false, true] {
+        let mut cd = SecureChunkedDecoder::new(cfg);
+        let mut bd = SecureBodyDecoder::new(F::Chunked, cfg).unwrap();
+        macro_rules! do_step {
+            ($buf:expr) => {
+                if use_bd {
+                    bd.step($buf)
+                } else {
+                    cd.step($buf)
+                }
+            };
+        }
+        assert_eq!(do_step!(b"5\r\nhello"), Ok(Step::Data { data: b"hello", consumed: 8 }));
+        assert_eq!(do_step!(b"\r\n5\r\nworld"), Ok(Step::Data { data: b"world", consumed: 10 }));
+        assert_eq!(do_step!(b"\r\n0\r\n\r\nNEXT"), Ok(Step::End { trailers: &[], consumed: 7 }));
+        assert_eq!(if use_bd { (bd.is_done(), bd.total_decoded(), bd.wire_read()) } else { (cd.is_done(), cd.total_decoded(), cd.wire_read()) }, (true, 10, 25));
+
+        // 0 with extensions / allowed trailer / forbidden trailer must fall back to step_slow_with.
+        cd.reset();
+        bd.reset(F::Chunked).unwrap();
+        assert_eq!(do_step!(b"0;ext=ok\r\nX-Digest: sha256\r\n\r\n"), Ok(Step::End { trailers: b"X-Digest: sha256\r\n", consumed: 30 }));
+        cd.reset();
+        bd.reset(F::Chunked).unwrap();
+        assert_eq!(do_step!(b"0\r\nContent-Length: 5\r\n\r\n"), Err(E::TrailerFramingHeader));
+        if use_bd {
+            assert!(bd.is_errored());
+        }
+    }
+
+    // 2. Exact OverheadTooLarge boundary (102,400) via SecureChunkedDecoder on DataCrlf + 0\r\n\r\n.
+    let mut d = SecureChunkedDecoder::new(cfg);
+    for _ in 0..20_478 {
+        assert_eq!(d.step(b"1\r\na\r\n"), Ok(Step::Data { data: b"a", consumed: 6 }));
+    }
+    assert_eq!(d.step(b"1\r\na"), Ok(Step::Data { data: b"a", consumed: 4 }));
+    assert_eq!(d.step(b"\r\n0\r\n\r\n"), Err(E::OverheadTooLarge));
+}

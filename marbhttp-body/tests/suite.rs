@@ -853,3 +853,81 @@ fn followup_rollback_simd_and_limit_edges() {
     assert_eq!((bd0.is_done(), bd0.drain(b"", 0)), (true, Ok(DrainStep::Done { consumed: 0 })));
     assert!(core::mem::size_of::<BodyEncoder<()>>() <= 32);
 }
+
+#[test]
+fn chunked_pull_fast_path_datacrlf_terminal_and_overhead_boundaries() {
+    let cfg = BodyConfig::new();
+
+    // 1. Split PS::DataCrlf boundary: \r\n followed by next chunk or terminal 0\r\n\r\n in same step().
+    for use_bd in [false, true] {
+        let mut cd = ChunkedDecoder::new(cfg);
+        let mut bd = BodyDecoder::new(F::Chunked, cfg).unwrap();
+        macro_rules! do_step {
+            ($buf:expr) => {
+                if use_bd {
+                    bd.step($buf)
+                } else {
+                    cd.step($buf)
+                }
+            };
+        }
+        assert_eq!(do_step!(b"5\r\nhello"), Ok(Step::Data { data: b"hello", consumed: 8 }));
+        assert_eq!(do_step!(b"\r\n5\r\nworld"), Ok(Step::Data { data: b"world", consumed: 10 }));
+        assert_eq!(do_step!(b"\r\n0\r\n\r\nEXTRA"), Ok(Step::End { trailers: &[], consumed: 7 }));
+        assert_eq!(if use_bd { (bd.is_done(), bd.total_decoded(), bd.wire_read()) } else { (cd.is_done(), cd.total_decoded(), cd.wire_read()) }, (true, 10, 25));
+        assert_eq!(do_step!(b"EXTRA"), Ok(Step::End { trailers: &[], consumed: 0 }));
+
+        // DataCrlf with partial next payload, incomplete \r, invalid terminator, and lenient \n.
+        cd.reset();
+        bd.reset(F::Chunked).unwrap();
+        assert_eq!(do_step!(b"3\r\nabc"), Ok(Step::Data { data: b"abc", consumed: 6 }));
+        assert_eq!(do_step!(b"\r\n4\r\nde"), Ok(Step::Data { data: b"de", consumed: 7 }));
+        assert_eq!(do_step!(b"fg"), Ok(Step::Data { data: b"fg", consumed: 2 }));
+        assert_eq!(do_step!(b"\r"), Ok(Step::Incomplete { consumed: 0 }));
+        assert_eq!(do_step!(b"\r\n0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 7 }));
+
+        cd.reset();
+        bd.reset(F::Chunked).unwrap();
+        assert_eq!(do_step!(b"1\r\nx"), Ok(Step::Data { data: b"x", consumed: 4 }));
+        assert_eq!(do_step!(b"XX0\r\n\r\n"), Err(E::MissingChunkTerminator));
+    }
+    let lenient = BodyConfig::new().with_strict_crlf(false);
+    let mut lcd = ChunkedDecoder::new(lenient);
+    assert_eq!(lcd.step(b"2\r\nhi"), Ok(Step::Data { data: b"hi", consumed: 5 }));
+    assert_eq!(lcd.step(b"\n0\n\n"), Ok(Step::End { trailers: &[], consumed: 4 }));
+
+    // 2. Inline 0\r\n\r\n (standalone, max_body=0) vs slow-path fallbacks (extensions, trailers, 00, incomplete).
+    let mut d0 = ChunkedDecoder::new(BodyConfig::new().with_max_body(0));
+    assert_eq!(d0.step(b"0\r\n\r\nPIPE"), Ok(Step::End { trailers: &[], consumed: 5 }));
+    assert_eq!((d0.is_done(), d0.wire_read()), (true, 5));
+
+    let mut dext = ChunkedDecoder::new(cfg);
+    assert_eq!(dext.step(b"0;ext=1\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 11 }));
+    let mut dtrl = ChunkedDecoder::new(cfg);
+    assert_eq!(dtrl.step(b"0\r\nX-A: 1\r\n\r\n"), Ok(Step::End { trailers: b"X-A: 1\r\n", consumed: 13 }));
+    let mut d00 = ChunkedDecoder::new(cfg);
+    assert_eq!(d00.step(b"00\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 6 }));
+    let mut dinc = ChunkedDecoder::new(cfg);
+    assert_eq!(dinc.step(b"0\r\n\r"), Ok(Step::Incomplete { consumed: 3 }));
+    assert_eq!(dinc.step(b"\r\n"), Ok(Step::End { trailers: &[], consumed: 2 }));
+
+    // 3. Exact OverheadTooLarge boundary (102,400 overhead bytes) across DataCrlf and terminal 0\r\n\r\n.
+    // 1-byte chunk "1\r\na\r\n" has 5 overhead bytes (6 wire, 1 payload).
+    // 20,478 chunks => read=122,868, total=20,478, overhead=102,390 (enters slow path for exact 102,400 check).
+    let mut d_ok = ChunkedDecoder::new(cfg);
+    for _ in 0..20_478 {
+        assert_eq!(d_ok.step(b"1\r\na\r\n"), Ok(Step::Data { data: b"a", consumed: 6 }));
+    }
+    // +5 overhead from 0\r\n\r\n => overhead = 102,395 < 102,400 => succeeds.
+    assert_eq!(d_ok.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
+    assert_eq!((d_ok.wire_read() - d_ok.total_decoded(), d_ok.is_done()), (102_395, true));
+
+    // 20,479 chunks => overhead = 102,395; then split DataCrlf + 0\r\n\r\n (+7 overhead => 102,402 >= 102,400) => OverheadTooLarge.
+    let mut d_over = ChunkedDecoder::new(cfg);
+    for _ in 0..20_478 {
+        assert_eq!(d_over.step(b"1\r\na\r\n"), Ok(Step::Data { data: b"a", consumed: 6 }));
+    }
+    assert_eq!(d_over.step(b"1\r\na"), Ok(Step::Data { data: b"a", consumed: 4 }));
+    // overhead is now 102,393; "\r\n0\r\n\r\n" adds 7 => 102,400 >= 102,400 and total < read/4 => OverheadTooLarge!
+    assert_eq!(d_over.step(b"\r\n0\r\n\r\n"), Err(E::OverheadTooLarge));
+}
