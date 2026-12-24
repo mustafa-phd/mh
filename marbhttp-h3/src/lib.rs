@@ -1,6 +1,7 @@
-//! Zero-dependency, `no_std`-capable HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC
-//! packet & encryption-level lifecycle (RFC 9000 / RFC 9001) engine integrated with
-//! `marbhttp-header-secure`.
+//! Zero-dependency, `no_std`-capable HTTP/3 (RFC 9114) framing, QPACK (RFC 9204),
+//! and QUIC packet-header & encryption-level state-machine crate with an optional
+//! `tokio-quiche` transport adapter (not a full standalone QUIC transport/TLS stack),
+//! integrated with `marbhttp-header-secure`.
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
@@ -366,9 +367,11 @@ pub mod frame {
                     (v, 2usize, u64::from_be_bytes([c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]]))
                 } else { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len); };
                 let n2 = 1usize << (len_raw >> 62);
-                let payload_len = ((len_raw & 0x3fff_ffff_ffff_ffff) >> (64 - (n2 << 3))) as usize;
+                let raw_len = (len_raw & 0x3fff_ffff_ffff_ffff) >> (64 - (n2 << 3));
                 let hdr_len = n1 + n2;
-                if payload_len > max_payload_len.min(buf.len() - hdr_len) { return Err(if payload_len > max_payload_len { H3Error::FrameTooLarge } else { H3Error::Incomplete }); }
+                if raw_len > (max_payload_len as u64) { return Err(H3Error::FrameTooLarge); }
+                let payload_len = raw_len as usize;
+                if payload_len > buf.len() - hdr_len { return Err(H3Error::Incomplete); }
                 let (total, payload) = (hdr_len + payload_len, &buf[hdr_len..hdr_len + payload_len]);
                 return Ok((match raw { 0 => H3Frame::Data { payload }, 1 => H3Frame::Headers { encoded_field_section: payload }, _ => H3Frame::Unknown { frame_type: raw, payload } }, total));
             }
@@ -416,7 +419,7 @@ pub mod frame {
     }
 }
 
-/// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit 2-symbol bit-buffer decoder.
+/// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 13-bit 2-symbol bit-buffer decoder.
 pub mod huffman {
     use alloc::vec::Vec;
     use marbhttp_header_secure::huffman as shared;
