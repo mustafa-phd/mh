@@ -300,18 +300,20 @@ impl H3Connection {
             }
         };
         "Encodes a trailing `HEADERS` frame for `stream_id` into `out`." => pub fn encode_trailers(&mut self, stream_id: u64, trailers: &[(&[u8], &[u8])], out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
-            self.encode_headers_raw(stream_id, out, |enc, buf| enc.encode_field_section_for_stream(stream_id, trailers, buf, encoder_stream_out))
+            let est = self.check_outbound_headers(stream_id, false, trailers.iter().copied())?;
+            self.encode_headers_raw(stream_id, est, out, |enc, buf| enc.encode_field_section_for_stream(stream_id, trailers, buf, encoder_stream_out))
         };
         "Encodes a trailing `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => pub fn encode_trailers_with_modes(&mut self, stream_id: u64, trailers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
-            self.encode_headers_raw(stream_id, out, |enc, buf| enc.encode_field_section_for_stream_with_modes(stream_id, trailers, buf, encoder_stream_out))
+            let est = self.check_outbound_headers(stream_id, false, trailers.iter().map(|&(k, v, _)| (k, v)))?;
+            self.encode_headers_raw(stream_id, est, out, |enc, buf| enc.encode_field_section_for_stream_with_modes(stream_id, trailers, buf, encoder_stream_out))
         };
-        "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY` and RFC 9220 `:protocol` gating for client requests)." => pub fn encode_headers(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
-            self.check_client_request_headers(stream_id, headers.iter().copied())?;
-            self.encode_headers_raw(stream_id, out, |enc, buf| enc.encode_field_section_for_stream(stream_id, headers, buf, encoder_stream_out))
+        "Encodes a `HEADERS` frame for `stream_id` into `out` (enforcing peer `GOAWAY`, `SETTINGS_MAX_FIELD_SECTION_SIZE`, and RFC 9220 `:protocol` gating)." => pub fn encode_headers(&mut self, stream_id: u64, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
+            let est = self.check_outbound_headers(stream_id, true, headers.iter().copied())?;
+            self.encode_headers_raw(stream_id, est, out, |enc, buf| enc.encode_field_section_for_stream(stream_id, headers, buf, encoder_stream_out))
         };
         "Encodes a `HEADERS` frame for `stream_id` with per-header [`IndexingMode`] controls." => pub fn encode_headers_with_modes(&mut self, stream_id: u64, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
-            self.check_client_request_headers(stream_id, headers.iter().map(|&(k, v, _)| (k, v)))?;
-            self.encode_headers_raw(stream_id, out, |enc, buf| enc.encode_field_section_for_stream_with_modes(stream_id, headers, buf, encoder_stream_out))
+            let est = self.check_outbound_headers(stream_id, true, headers.iter().map(|&(k, v, _)| (k, v)))?;
+            self.encode_headers_raw(stream_id, est, out, |enc, buf| enc.encode_field_section_for_stream_with_modes(stream_id, headers, buf, encoder_stream_out))
         };
         "Feeds QPACK encoder stream bytes (`0x02`) into the internal [`QpackDecoder`]. Call [`Self::poll_unblocked`] afterwards to drain any streams unblocked by new inserts." => pub fn feed_qpack_encoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> { self.ensure_open()?; self.qpack.feed_encoder_stream(buf) };
         "Signals stream `FIN` on a bidirectional stream without an accompanying frame payload." => pub fn finish_request_stream(&mut self, stream_id: u64) -> Result<(), H3Error> { if let Some(entry) = self.remove_stream(stream_id) { bail_if!(entry.awaiting_final_response, H3Error::FrameUnexpected); entry.body.finish()?; } Ok(()) };
@@ -326,7 +328,7 @@ impl H3Connection {
         };
         "Internal stream insertion." => fn insert_stream(&mut self, id: u64, state: RequestStreamState) {
             let was_active = self.get_stream(id).is_some();
-            if !was_active && self.blocked_meta.contains_key(id) {
+            if !was_active && !self.blocked_meta.is_empty() && self.blocked_meta.contains_key(id) {
                 self.blocked_unstarted = self.blocked_unstarted.saturating_sub(1);
             }
             match self.fast_stream {
@@ -371,43 +373,66 @@ impl H3Connection {
     }
 
     #[inline]
-    fn encode_headers_raw<F: FnOnce(&mut QpackEncoder, &mut Vec<u8>)>(&mut self, stream_id: u64, out: &mut Vec<u8>, encode_fn: F) -> Result<usize, H3Error> {
+    fn encode_headers_raw<F: FnOnce(&mut QpackEncoder, &mut Vec<u8>)>(&mut self, stream_id: u64, est_bytes: usize, out: &mut Vec<u8>, encode_fn: F) -> Result<usize, H3Error> {
         self.ensure_open()?;
         bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
         let start = out.len();
-        out.extend_from_slice(&[0x01, 0x00]);
+        let pre_2b = est_bytes > 80;
+        if pre_2b {
+            out.extend_from_slice(&[0x01, 0x00, 0x00]);
+        } else {
+            out.extend_from_slice(&[0x01, 0x00]);
+        }
         let payload_start = out.len();
         encode_fn(&mut self.encoder, out);
         let payload_len = out.len() - payload_start;
-        if payload_len <= 63 {
-            out[payload_start - 1] = payload_len as u8;
+        let slot_len = if pre_2b { 2 } else { 1 };
+        let len_pos = payload_start - slot_len;
+        if payload_len <= 63 && !pre_2b {
+            out[len_pos] = payload_len as u8;
+        } else if (64..=16_383).contains(&payload_len) && pre_2b {
+            out[len_pos..len_pos + 2].copy_from_slice(&((payload_len as u16) | 0x4000).to_be_bytes());
+        } else if payload_len <= 63 {
+            out[len_pos] = payload_len as u8;
+            out.copy_within(payload_start..payload_start + payload_len, len_pos + 1);
+            out.truncate(len_pos + 1 + payload_len);
         } else {
             let mut tmp = [0u8; 8];
             let n = encode_varint(payload_len as u64, &mut tmp)?;
-            let extra = n - 1;
+            let extra = n - slot_len;
             out.resize(payload_start + payload_len + extra, 0);
             out.copy_within(payload_start..payload_start + payload_len, payload_start + extra);
-            out[payload_start - 1..payload_start - 1 + n].copy_from_slice(&tmp[..n]);
+            out[len_pos..len_pos + n].copy_from_slice(&tmp[..n]);
         }
         Ok(out.len() - start)
     }
 
-    fn check_client_request_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&mut self, stream_id: u64, headers: I) -> Result<(), H3Error> {
-        if self.config.role != H3Role::Client {
-            return Ok(());
+    fn check_outbound_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&mut self, stream_id: u64, is_request: bool, headers: I) -> Result<usize, H3Error> {
+        let is_client_req = is_request && self.config.role == H3Role::Client;
+        if is_client_req {
+            bail_if!(self.peer_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
         }
-        bail_if!(self.peer_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
-        let mut method = RequestMethod::Other;
+        let peer_max = self.peer_settings.max_field_section_size;
+        let (mut total_size, mut est_bytes, mut method) = (0u64, 0usize, RequestMethod::Other);
         for (k, v) in headers {
-            if k == b":protocol" && !self.peer_settings.enable_connect_protocol {
-                return Err(H3Error::InvalidPseudoHeader);
+            total_size = total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
+            if let Some(limit) = peer_max {
+                bail_if!(total_size > limit, H3Error::FieldSectionTooLarge);
             }
-            if k == b":method" {
-                method = RequestMethod::from_bytes(v);
+            est_bytes = est_bytes.saturating_add(k.len()).saturating_add(v.len());
+            if is_client_req {
+                if k == b":protocol" && !self.peer_settings.enable_connect_protocol {
+                    return Err(H3Error::InvalidPseudoHeader);
+                }
+                if k == b":method" {
+                    method = RequestMethod::from_bytes(v);
+                }
             }
         }
-        self.register_request_method(stream_id, method);
-        Ok(())
+        if is_client_req {
+            self.register_request_method(stream_id, method);
+        }
+        Ok(est_bytes)
     }
 
     /// Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`].
@@ -563,28 +588,17 @@ impl H3Connection {
 
     /// Drains the next QPACK-unblocked stream header block (if any), validating it and returning its [`H3Event`].
     pub fn poll_unblocked(&mut self) -> Option<Result<H3Event<'static>, H3Error>> {
+        self.poll_unblocked_with_stream().map(|(_, res)| res)
+    }
+
+    pub(crate) fn poll_unblocked_with_stream(&mut self) -> Option<(u64, Result<H3Event<'static>, H3Error>)> {
         let (stream_id, decode_res) = self.qpack.pop_unblocked_with_stream(&mut self.scratch)?;
         let meta = self.pop_blocked_meta(stream_id).unwrap_or(BlockedStreamMeta { fin: false, level: self.lifecycle.app_data_level().unwrap_or(self.lifecycle.level()), is_trailers: false });
-        let ric = match decode_res {
-            Ok(ric) => ric,
-            Err(e) => {
-                self.remove_stream(stream_id);
-                self.remove_blocked_meta(stream_id);
-                if self.qpack.cancel_stream(stream_id) {
-                    encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(stream_id), &mut self.decoder_stream_out);
-                }
-                return Some(Err(e));
-            }
-        };
-        let res = self.finalize_decoded_headers(stream_id, ric, meta.fin, meta.level, meta.is_trailers);
+        let res = decode_res.and_then(|ric| self.finalize_decoded_headers(stream_id, ric, meta.fin, meta.level, meta.is_trailers));
         if res.is_err() {
-            self.remove_stream(stream_id);
-            self.remove_blocked_meta(stream_id);
-            if self.qpack.cancel_stream(stream_id) {
-                encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(stream_id), &mut self.decoder_stream_out);
-            }
+            self.reset_request_stream(stream_id);
         }
-        Some(res)
+        Some((stream_id, res))
     }
 
     /// Feeds QPACK decoder stream bytes (`0x03`), enforcing RFC 9204 §4.4 semantic checks unconditionally
@@ -768,7 +782,7 @@ impl H3Connection {
 
     #[inline(never)]
     fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
-        let is_trailers = if self.blocked_meta.contains_key(stream_id) {
+        let is_trailers = if !self.blocked_meta.is_empty() && self.blocked_meta.contains_key(stream_id) {
             self.check_blocked_stream_trailers(stream_id)?
         } else if self.get_stream(stream_id).is_some() {
             self.check_existing_stream_trailers(stream_id)?
@@ -1424,25 +1438,31 @@ pub mod transport {
                         let max_buf = self.max_qpack_buf();
                         Self::feed_qpack_stream(true, &mut self.conn, &mut self.qpack_enc_buf, rem, max_buf)?;
                         let mut unblocked_ids = Vec::new();
-                        while let Some(res) = self.conn.poll_unblocked() {
-                            let ev = res?;
-                            let sid = match ev {
-                                H3Event::RequestHeaders { stream_id, .. } | H3Event::InformationalResponse { stream_id, .. } | H3Event::Response { stream_id, .. } | H3Event::Trailers { stream_id } => Some(stream_id),
-                                _ => None,
-                            };
-                            on_event(ev, &self.conn);
-                            if let Some(id) = sid {
-                                if self.bidi_streams.contains_key(id) {
-                                    unblocked_ids.push(id);
+                        while let Some((sid, res)) = self.conn.poll_unblocked_with_stream() {
+                            match res {
+                                Ok(ev) => {
+                                    on_event(ev, &self.conn);
+                                    if self.bidi_streams.contains_key(sid) {
+                                        unblocked_ids.push(sid);
+                                    }
                                 }
+                                Err(e) if e.is_stream_error() => self.isolate_bidi_stream_error(transport, sid, e),
+                                Err(e) => return Err(e),
                             }
                         }
                         for sid in unblocked_ids {
                             if let Some(st) = self.remove_bidi_stream(sid) {
                                 let pfin = st.pending_fin;
-                                self.drain_bidi_state(sid, st, &[], pfin, on_event)?;
+                                if let Err(e) = self.drain_bidi_state(sid, st, &[], pfin, on_event) {
+                                    if e.is_stream_error() {
+                                        self.isolate_bidi_stream_error(transport, sid, e);
+                                    } else {
+                                        return Err(e);
+                                    }
+                                }
                             }
                         }
+                        self.conn.emit_qpack_insert_count_increment();
                     }
                     UniStreamType::QpackDecoder => {
                         Self::feed_qpack_stream(false, &mut self.conn, &mut self.qpack_dec_buf, rem, MAX_QPACK_DECODER_BUF)?;
@@ -1572,22 +1592,33 @@ pub mod transport {
             self.drain_bidi_state(stream_id, st, data, fin, on_event)
         }
 
-        /// Processes a [`TransportEvent`], invoking `on_event` for every decoded [`H3Event`]
-        /// and flushing any generated QPACK decoder instructions to `transport`.
+        fn isolate_bidi_stream_error<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, err: H3Error) {
+            self.reset_bidi_stream(stream_id);
+            let code = err.h3_error_code();
+            let _ = transport.reset_stream(stream_id, code);
+            let _ = transport.stop_sending(stream_id, code);
+        }
+
+        /// Processes a [`TransportEvent`], invoking `on_event` for every decoded [`H3Event`],
+        /// flushing any generated QPACK decoder instructions, and propagating connection-level
+        /// errors to `close_connection` and stream-level errors to `reset_stream` / `stop_sending`.
         pub fn process_event<T: QuicTransport, F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, transport: &mut T, event: TransportEvent<'_>, mut on_event: F) -> Result<(), H3Error> {
-            match event {
-                TransportEvent::UniStreamClosed { stream_id } => {
-                    self.conn.close_uni_stream(stream_id)?;
+            let mut err_stream_id = None;
+            let res = match event {
+                TransportEvent::UniStreamClosed { stream_id } => self.conn.close_uni_stream(stream_id).map(|()| {
                     self.unknown_uni_streams.remove(stream_id);
                     self.pending_uni_types.remove(stream_id);
-                }
+                }),
                 TransportEvent::UniStreamData { stream_id, data, fin } => {
-                    self.handle_uni_data(transport, stream_id, data, fin, &mut on_event)?;
+                    let r = self.handle_uni_data(transport, stream_id, data, fin, &mut on_event);
                     self.flush_decoder_out(transport);
+                    r
                 }
                 TransportEvent::BidiStreamData { stream_id, data, fin } => {
-                    self.handle_bidi_data(stream_id, data, fin, &mut on_event)?;
+                    err_stream_id = Some(stream_id);
+                    let r = self.handle_bidi_data(stream_id, data, fin, &mut on_event);
                     self.flush_decoder_out(transport);
+                    r
                 }
                 TransportEvent::BidiStreamReset { stream_id, error_code } => {
                     self.remove_bidi_stream(stream_id);
@@ -1595,17 +1626,35 @@ pub mod transport {
                     let ev = self.conn.on_stream_reset(stream_id, error_code);
                     on_event(ev, &self.conn);
                     self.flush_decoder_out(transport);
+                    Ok(())
                 }
-                TransportEvent::Datagram { data } => {
-                    let ev = self.conn.feed_datagram(data)?;
-                    on_event(ev, &self.conn);
+                TransportEvent::Datagram { data } => self.conn.feed_datagram(data).map(|ev| on_event(ev, &self.conn)),
+                TransportEvent::HandshakeAlpn { alpn } => self.conn.lifecycle_mut().on_handshake_alpn(alpn),
+                TransportEvent::HandshakeConfirmed => self.conn.lifecycle_mut().confirm_handshake(),
+                TransportEvent::AddressValidated => {
+                    self.conn.lifecycle_mut().validate_address();
+                    Ok(())
                 }
-                TransportEvent::HandshakeAlpn { alpn } => self.conn.lifecycle_mut().on_handshake_alpn(alpn)?,
-                TransportEvent::HandshakeConfirmed => self.conn.lifecycle_mut().confirm_handshake()?,
-                TransportEvent::AddressValidated => self.conn.lifecycle_mut().validate_address(),
-                TransportEvent::ZeroRttPacket { header } => self.conn.lifecycle_mut().on_zero_rtt_packet(&header)?,
-                TransportEvent::ConnectionClose { frame } => self.conn.lifecycle_mut().on_connection_close(&frame),
-                TransportEvent::StatelessReset => self.conn.lifecycle_mut().on_stateless_reset(),
+                TransportEvent::ZeroRttPacket { header } => self.conn.lifecycle_mut().on_zero_rtt_packet(&header),
+                TransportEvent::ConnectionClose { frame } => {
+                    self.conn.lifecycle_mut().on_connection_close(&frame);
+                    Ok(())
+                }
+                TransportEvent::StatelessReset => {
+                    self.conn.lifecycle_mut().on_stateless_reset();
+                    Ok(())
+                }
+            };
+            if let Err(e) = res {
+                if let Some(sid) = err_stream_id.filter(|_| e.is_stream_error()) {
+                    self.pending_bidi_out.remove(sid);
+                    let code = e.h3_error_code();
+                    let _ = transport.reset_stream(sid, code);
+                    let _ = transport.stop_sending(sid, code);
+                } else if e.is_connection_error() && e != H3Error::ConnectionClosed {
+                    let _ = transport.close_connection(e.h3_error_code(), &[]);
+                }
+                return Err(e);
             }
             Ok(())
         }
@@ -1627,40 +1676,32 @@ pub mod transport {
             Self::send_or_queue_uni(transport, stream_id, &mut self.pending_control_out, &self.tx_wire_buf, max_buf)
         }
 
-        /// Sends a graceful `GOAWAY` frame on the local Control stream, enforcing monotonic IDs.
-        pub fn send_goaway<T: QuicTransport>(&mut self, transport: &mut T, id: u64) -> Result<usize, H3Error> {
+        fn send_control_frame<T: QuicTransport, F: FnOnce(&mut H3Connection, &mut Vec<u8>) -> Result<usize, H3Error>>(&mut self, transport: &mut T, encode: F) -> Result<usize, H3Error> {
             let ctrl_id = self.local_control_stream_id.ok_or(H3Error::IdError)?;
             self.tx_wire_buf.clear();
-            self.conn.encode_goaway(id, &mut self.tx_wire_buf)?;
+            encode(&mut self.conn, &mut self.tx_wire_buf)?;
             let max_buf = self.max_frame_buf();
             Self::send_or_queue_uni(transport, ctrl_id, &mut self.pending_control_out, &self.tx_wire_buf, max_buf)
+        }
+
+        /// Sends a graceful `GOAWAY` frame on the local Control stream, enforcing monotonic IDs.
+        pub fn send_goaway<T: QuicTransport>(&mut self, transport: &mut T, id: u64) -> Result<usize, H3Error> {
+            self.send_control_frame(transport, |c, buf| c.encode_goaway(id, buf))
         }
 
         /// Sends RFC 9114 §5.2 Phase-1 graceful `GOAWAY` on the local Control stream.
         pub fn send_graceful_goaway_initial<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-            let ctrl_id = self.local_control_stream_id.ok_or(H3Error::IdError)?;
-            self.tx_wire_buf.clear();
-            self.conn.encode_graceful_goaway_initial(&mut self.tx_wire_buf)?;
-            let max_buf = self.max_frame_buf();
-            Self::send_or_queue_uni(transport, ctrl_id, &mut self.pending_control_out, &self.tx_wire_buf, max_buf)
+            self.send_control_frame(transport, |c, buf| c.encode_graceful_goaway_initial(buf))
         }
 
         /// Sends RFC 9114 §5.2 Phase-2 graceful `GOAWAY` on the local Control stream.
         pub fn send_graceful_goaway_final<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
-            let ctrl_id = self.local_control_stream_id.ok_or(H3Error::IdError)?;
-            self.tx_wire_buf.clear();
-            self.conn.encode_graceful_goaway_final(&mut self.tx_wire_buf)?;
-            let max_buf = self.max_frame_buf();
-            Self::send_or_queue_uni(transport, ctrl_id, &mut self.pending_control_out, &self.tx_wire_buf, max_buf)
+            self.send_control_frame(transport, |c, buf| c.encode_graceful_goaway_final(buf))
         }
 
         /// Sends an RFC 9218 `PRIORITY_UPDATE` frame on the local Control stream (client role only).
         pub fn send_priority_update<T: QuicTransport>(&mut self, transport: &mut T, is_push: bool, element_id: u64, priority_field_value: &[u8]) -> Result<usize, H3Error> {
-            let ctrl_id = self.local_control_stream_id.ok_or(H3Error::IdError)?;
-            self.tx_wire_buf.clear();
-            self.conn.encode_priority_update(is_push, element_id, priority_field_value, &mut self.tx_wire_buf)?;
-            let max_buf = self.max_frame_buf();
-            Self::send_or_queue_uni(transport, ctrl_id, &mut self.pending_control_out, &self.tx_wire_buf, max_buf)
+            self.send_control_frame(transport, |c, buf| c.encode_priority_update(is_push, element_id, priority_field_value, buf))
         }
 
         /// Encodes and sends an RFC 9297 HTTP/3 Datagram associated with client-initiated bidirectional `stream_id`.

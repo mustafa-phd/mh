@@ -812,21 +812,8 @@ m!(items
         i >= len || pchar_scalar(&pq[i..], br)
     }
     #[inline(never)] fn pchar_long(pq: &[u8], br: bool) -> bool {
-        let l = pq.len();
-        if l <= 32 {
-            if !m!(nz m!(or16 bad_pchar(m!(c16 pq, 0)), bad_pchar(m!(c16 pq, l - 16)))) { return true; }
-            return pchar_hybrid(pq, 0, br);
-        }
-        let (chunks64, _) = pq.as_chunks::<64>();
-        let mut off = 0usize;
-        for ch in chunks64 {
-            let (a, b, c, d) = (bad_pchar(m!(c16 ch, 0)), bad_pchar(m!(c16 ch, 16)), bad_pchar(m!(c16 ch, 32)), bad_pchar(m!(c16 ch, 48)));
-            if m!(nz m!(or16 m!(or16 a, b), m!(or16 c, d))) { return pchar_hybrid(pq, off, br); }
-            off += 64;
-        }
-        if l - off >= 32 { if m!(nz m!(or16 bad_pchar(m!(c16 pq, off)), bad_pchar(m!(c16 pq, off + 16)))) { return pchar_hybrid(pq, off, br); } off += 32; }
-        if l - off >= 16 { if m!(nz bad_pchar(m!(c16 pq, off))) { return pchar_hybrid(pq, off, br); } off += 16; }
-        off == l || !m!(nz bad_pchar(m!(c16 pq, l - 16))) || pchar_hybrid(pq, l - 16, br)
+        let pos = scan_ge16_pos(pq, bad_pchar);
+        pos == pq.len() || pchar_hybrid(pq, pos, br)
     }
     #[inline(always)] fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
         if len == 0 { return true; }
@@ -1199,13 +1186,15 @@ m!(items
     }
     #[cold] #[inline(never)] fn known_method_other(m: &[u8]) -> bool { matches!(m, b"PATCH" | b"TRACE" | b"DELETE" | b"OPTIONS" | b"CONNECT") }
     #[cold] #[inline(never)] fn validate_any_method(m: &[u8]) -> Result<(), SecureError> { m!(ok !m.is_empty() && tchar_name_valid(m), SecureError::MalformedMethod); Ok(()) }
-    /// Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).
-    #[inline(always)] pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> {
-        let m = span_bytes(buf, method)?;
+    #[inline(always)] fn validate_method_slice(m: &[u8], config: &SecureConfig) -> Result<(), SecureError> {
         if config.allow_any_method { return validate_any_method(m); }
         let ok = match m.len() { 3 => m == b"GET" || m == b"PUT", 4 => { let w = m!(le u32, m, 0); w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD") } _ => known_method_other(m) };
         m!(ok ok, SecureError::UnknownMethod);
         Ok(())
+    }
+    /// Validates a request method against the 9-method whitelist (or tchar token syntax if `allow_any_method`).
+    #[inline(always)] pub fn validate_method(buf: &[u8], method: Span, config: &SecureConfig) -> Result<(), SecureError> {
+        validate_method_slice(span_bytes(buf, method)?, config)
     }
     #[inline(never)] fn validate_headers_loop<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
         if !RESP { if let Some(ms) = method { validate_method(buf, ms, cfg)?; } }
@@ -1310,16 +1299,19 @@ hs_items! {
         for &(name, value) in headers {
             m!(ok !name.is_empty(), SecureError::MalformedHeaderName);
             m!(ok name.len() <= cfg.max_name && value.len() <= cfg.max_value, SecureError::TooLarge);
-            m!(ok tchar_name_valid(name), SecureError::MalformedHeaderName);
+            let (us, kind) = classify_name_untrusted(name, 0, name.len())?;
             m!(ok value_control_free(value), SecureError::MalformedHeaderValue);
-            if is_req && name.len() == 4 && m!(eq4 name, 0, b"host") {
-                let trimmed = trim_slice(value, 0).0;
-                m!(ok host_val.is_none(), SecureError::DuplicateHost);
-                m!(ok host_valid(trimmed), SecureError::MalformedHost);
-                host_val = Some(trimmed);
+            if us || kind != NameKind::Other {
+                let vb = trim_slice(value, 0).0;
+                if !us && kind == NameKind::Host && is_req {
+                    m!(ok (fr.flags & FS_HOST) == 0, SecureError::DuplicateHost);
+                    m!(ok host_valid(vb), SecureError::MalformedHost);
+                    fr.flags |= FS_HOST;
+                    host_val = Some(vb);
+                } else if us || !fr.try_fast_slice(Span::default(), vb, 1, kind) {
+                    fr.apply_cold(name, vb, Span::default(), 1, (us, kind))?;
+                }
             }
-            fr.header_pair(name, value, 1);
-            if let Some(e) = fr.error { return Err(e); }
             total = total.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).and_then(|n| n.checked_add(4)).ok_or(SecureError::TooLarge)?;
         }
         Ok((total, host_val))
@@ -1349,10 +1341,7 @@ hs_items! {
     ///
     /// Enforces RFC 9112 CRLF/token/target/framing rules and [`SecureConfig`] limits, returning bytes written.
     pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
-        if cfg.allow_any_method { validate_any_method(method)?; } else {
-            let ok = match method.len() { 3 => method == b"GET" || method == b"PUT", 4 => method == b"POST" || method == b"HEAD", _ => known_method_other(method) };
-            m!(ok ok, Http1EncodeError::Security(SecureError::UnknownMethod));
-        }
+        validate_method_slice(method, cfg)?;
         let mut fr = FramingState::new(cfg);
         let (hdr_bytes, host_val) = validate_outbound_headers(headers, &mut fr, cfg, true)?;
         let (cl, te) = fr.finish_framing(1, None)?;

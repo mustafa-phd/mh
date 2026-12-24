@@ -20,6 +20,15 @@ th!(items
     fn toks(s: &[u8]) -> impl Iterator<Item = &[u8]> { s.split(|&b| b == b' ').filter(|x| !x.is_empty()) }
     fn pipes(s: &[u8]) -> impl Iterator<Item = &[u8]> { s.split(|&b| b == b'|') }
     fn qhdr(h: &[u8]) -> Vec<u8> { [b"GET /x HTTP/1.1\r\nHost: a.com\r\n".as_slice(), h, b"\r\n"].concat() }
+    fn mk_pairs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<Header>) {
+        let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+        for &(n, v) in pairs {
+            let no = buf.len() as u32; buf.extend_from_slice(n);
+            let vo = buf.len() as u32; buf.extend_from_slice(v);
+            hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
+        }
+        (buf, hs)
+    }
     fn rline(b: &[u8]) -> (Span, Span) { let s1 = b.iter().position(|&x| x == b' ').unwrap(); let s2 = b[s1 + 1..].iter().position(|&x| x == b' ').unwrap() + s1 + 1; (sp(0, s1 as u32), sp((s1 + 1) as u32, (s2 - s1 - 1) as u32)) }
     fn split(buf: &[u8], trim: bool) -> Vec<Header> {
         let (mut out, mut pos) = (Vec::new(), 0);
@@ -278,15 +287,7 @@ th!(items
 
     #[test] fn binary_http_extended_connect_matrix() {
         use binary_http::{validate_request, BinaryHttpError as BHE};
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let (def, ext) = (SecureConfig::default(), SecureConfig::default().with_allow_extended_connect(true));
         for (pairs, want_proto) in [
             (&[(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/chat"), (b":authority", b"server.example.com")][..], b"websocket".as_slice()),
@@ -346,15 +347,7 @@ th!(items
 
     #[test] fn binary_http_ssrf_hosts_spans_and_full_coverage() {
         use binary_http::{http1_target_to_path, is_forbidden_header_name, response_framing, validate_request, validate_response, validate_trailers, write_http1_response, BinaryHttpError as BHE, BodyTracker, BodyTrackerError, Framing};
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let cfg = SecureConfig::default();
         let label64 = [[b'a'; 64].as_slice(), b".com"].concat();
         let host256 = [[b'a'; 63].as_slice(), b".", &[b'b'; 63], b".", &[b'c'; 63], b".", &[b'd'; 64]].concat();
@@ -630,15 +623,7 @@ th!(items
 
     #[test] fn binary_http_vectorized_boundaries_and_host_short_circuit() {
         use binary_http::{validate_request, validate_response, validate_trailers, BinaryHttpError as BHE};
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let cfg = SecureConfig::default();
         let lus = cfg.with_strict_no_underscores(false);
         // Header names & values across lengths 0..=40 (crossing 7, 8, 15, 16, 17, 31, 32 boundaries)
@@ -839,15 +824,7 @@ th!(items
         use marbhttp_header_secure::huffman::{huffman_decode_into_slice, huffman_encode_into, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
 
         // 1. P1 static_name_mask MUST NEVER skip forbidden/hop-by-hop header checks or pseudo-header placement
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let cfg = SecureConfig::default();
         let all_static = (u64::MAX, u64::MAX);
         for &(bad_name, bad_val) in &[
@@ -995,15 +972,7 @@ th!(items
         assert_eq!(http1_target_to_path(b"https://a.com"), (b"/".as_slice(), b"".as_slice()));
 
         // 2. Mandatory authority/Host enforcement when enabled
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let strict_auth = SecureConfig::default().with_require_authority_or_host(true);
         let (nb, nh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")]);
         assert_eq!(validate_request::<false, true>(&nh, &nb, (0, 0), &strict_auth), Err(BHE::HeaderSecurity(MissingHost)));
@@ -1171,7 +1140,7 @@ th!(items
             },
             path_valid, validate_request, BinaryHttpError, ValidationProvenance,
         };
-        use marbhttp_header_secure::{Header, SecureConfig, SecureError, SliceSink, Span};
+        use marbhttp_header_secure::{SecureConfig, SecureError, SliceSink};
 
         // 1. Fused Huffman character-class flags
         let flag_cases: &[(&[u8], u8)] = &[
@@ -1222,17 +1191,10 @@ th!(items
         assert_eq!(path_valid(b"/a%ZZb", b"GET", &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)));
 
         // 3. BinaryRequestHead::priority capture (absent, single, duplicate first-wins, invalid value)
-        let build_req = |extra: &[(&[u8], &[u8])]| -> (Vec<u8>, Vec<Header>) {
-            let mut buf = Vec::new();
-            let mut hdrs = Vec::new();
-            for &(n, v) in [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/p")].iter().chain(extra.iter()) {
-                let no = buf.len() as u32;
-                buf.extend_from_slice(n);
-                let vo = buf.len() as u32;
-                buf.extend_from_slice(v);
-                hdrs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
-            }
-            (buf, hdrs)
+        let build_req = |extra: &[(&[u8], &[u8])]| {
+            let mut all: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/p")];
+            all.extend_from_slice(extra);
+            mk_pairs(&all)
         };
         let (b0, h0) = build_req(&[]);
         assert_eq!(validate_request::<true, false>(&h0, &b0, ValidationProvenance::default(), &cfg).unwrap().priority, None);
@@ -1266,5 +1228,21 @@ th!(items
             }
             assert_eq!(fb.len(), arena.len());
         }
+
+        // 5. Single-pass outbound HTTP/1.1 header validation edge cases
+        let mut out = [0u8; 512];
+        assert_eq!(
+            encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"Host", b"b.example")], &cfg, &mut SliceSink::new(&mut out)),
+            Err(Http1EncodeError::Security(SecureError::DuplicateHost))
+        );
+        assert_eq!(
+            encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg, &mut SliceSink::new(&mut out)),
+            Err(Http1EncodeError::Security(SecureError::UnderscoreInHeaderName))
+        );
+        assert!(encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg.with_strict_no_underscores(false), &mut SliceSink::new(&mut out)).is_ok());
+        assert_eq!(
+            encode_http1_response_head(200, &[(b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")], &cfg, &mut SliceSink::new(&mut out)),
+            Err(Http1EncodeError::Security(SecureError::ContentLengthAndTransferEncoding))
+        );
     }
 );
