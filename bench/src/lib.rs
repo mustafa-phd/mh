@@ -816,16 +816,14 @@ pub mod diff_oracle {
             Ok(())
         }
         pub fn verify_request_framing_parity(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_body::{framing_from_request, framing_from_request_headers, framing_from_span_headers};
+            use marbhttp_body::{framing_from_request_headers, framing_from_request_span_headers, framing_from_span_headers};
             use marbhttp_body_secure::{framing_from_secure_outcome, framing_from_secure_request_headers};
             let mut sreq = SpanReq::default();
             if span::parse_request(buf, &mut sreq).is_ok() {
-                let f_req = framing_from_request(buf, &sreq);
+                let f_req = framing_from_request_span_headers(buf, sreq.headers_slice(), sreq.version);
                 let f_span = framing_from_span_headers(buf, sreq.headers_slice(), sreq.version, Framing::NoBody);
                 ceq("req framing vs span_headers", &f_req, &f_span)?;
-                if let Ok(sh) = sreq.headers_iter(buf).map(|(n, v)| std::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>() {
-                    ceq("req framing vs slice_headers", &f_req, &framing_from_request_headers(&sh, sreq.version))?;
-                }
+                ceq("req framing vs pair_headers", &f_req, &framing_from_request_headers(sreq.headers_iter(buf), sreq.version))?;
                 let (mut sec_req, sec_cfg) = (SpanReq::default(), SecureBodyConfig::default());
                 if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(buf, &mut sec_req) {
                     let f_out = framing_from_secure_outcome(&o);
@@ -837,16 +835,15 @@ pub mod diff_oracle {
             Ok(())
         }
         pub fn verify_response_framing_parity(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_body::{framing_from_response, framing_from_response_headers, RequestMethod};
+            use marbhttp_body::{framing_from_response_headers, framing_from_response_span_headers, RequestMethod};
             use marbhttp_body_secure::{framing_from_secure_response_headers, framing_from_secure_response_outcome};
             let mut sresp = SpanResp::default();
             if span::parse_response(buf, &mut sresp).is_ok() {
-                let sh_opt = sresp.headers_iter(buf).map(|(n, v)| std::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>().ok();
                 let (mut sec_resp, sec_cfg) = (SpanResp::default(), SecureBodyConfig::default());
                 let sec_done = match span::parse_response_secure_default(buf, &mut sec_resp) { Ok(SecureResponseStatus::Complete(o)) => Some(o), _ => None };
                 for method in [RequestMethod::Other, RequestMethod::Head, RequestMethod::Connect] {
-                    let f_resp = framing_from_response(buf, &sresp, method);
-                    if let Some(sh) = &sh_opt { ceq("resp framing vs slice_headers", &f_resp, &framing_from_response_headers(sh, sresp.version, sresp.code, method))?; }
+                    let f_resp = framing_from_response_span_headers(buf, sresp.headers_slice(), sresp.version, sresp.code, method);
+                    ceq("resp framing vs pair_headers", &f_resp, &framing_from_response_headers(sresp.headers_iter(buf), sresp.version, sresp.code, method))?;
                     if let Some(o) = &sec_done {
                         let f_out = framing_from_secure_response_outcome(o, method);
                         let f_hdr = framing_from_secure_response_headers(sec_resp.headers_iter(buf), sec_resp.version, sec_resp.code, method, &sec_cfg);
