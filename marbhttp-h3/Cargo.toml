@@ -12,20 +12,23 @@ edition = "2021"
 rust-version = "1.89"
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["std"]
 
 [features]
 default = ["std"]
 std = [
     "marbhttp-header-secure/std",
 ]
-# Optional transport integration note:
-# To integrate with `tokio-quiche` in an online environment with BoringSSL build tools
-# (`cmake`, `clang`, `perl`, `go`), implement `marbhttp_h3::transport::QuicTransport`
-# for your `tokio_quiche` connection/stream wrapper (see `README.md` and `transport.rs`).
+# Opt-in `tokio-quiche` transport adapter (`TokioQuicheTransport` in `conn::transport`).
+# Requires BoringSSL build tools (`cmake`, `clang`, `perl`, `go`) when enabled.
+tokio-quiche = [
+    "std",
+    "dep:tokio-quiche",
+]
 
 [dependencies]
 marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }
+tokio-quiche = { version = "0.23", optional = true, default-features = false }
 
 [lib]
 bench = false

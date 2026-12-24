@@ -1392,8 +1392,8 @@ pub mod transport {
             Ok(total)
         }
 
-        fn flush_decoder_out<T: QuicTransport>(&mut self, transport: &mut T) {
-            let _ = self.flush_decoder_out_inner(transport);
+        fn flush_decoder_out<T: QuicTransport>(&mut self, transport: &mut T) -> Result<(), H3Error> {
+            self.flush_decoder_out_inner(transport).map(|_| ())
         }
 
         fn drain_buffered<F: FnMut(&[u8]) -> (usize, Option<H3Error>)>(buf: &mut CursorBuf, data: &[u8], max_buf: usize, mut drain: F) -> Result<(), H3Error> {
@@ -1665,22 +1665,25 @@ pub mod transport {
                 }),
                 TransportEvent::UniStreamData { stream_id, data, fin } => {
                     let r = self.handle_uni_data(transport, stream_id, data, fin, &mut on_event);
-                    self.flush_decoder_out(transport);
-                    r
+                    let flush_res = self.flush_decoder_out(transport);
+                    r.and(flush_res)
                 }
                 TransportEvent::BidiStreamData { stream_id, data, fin } => {
                     err_stream_id = Some(stream_id);
                     let r = self.handle_bidi_data(stream_id, data, fin, &mut on_event);
-                    self.flush_decoder_out(transport);
-                    r
+                    let flush_res = self.flush_decoder_out(transport);
+                    r.and(flush_res)
                 }
                 TransportEvent::BidiStreamReset { stream_id, error_code } => {
                     self.remove_bidi_stream(stream_id);
-                    self.pending_bidi_out.remove(stream_id);
+                    if let Some(entry) = self.pending_bidi_out.remove(stream_id) {
+                        if entry.in_prio_queue {
+                            self.remove_prio(stream_id, entry.queued_urgency as usize);
+                        }
+                    }
                     let ev = self.conn.on_stream_reset(stream_id, error_code);
                     on_event(ev, &self.conn);
-                    self.flush_decoder_out(transport);
-                    Ok(())
+                    self.flush_decoder_out(transport)
                 }
                 TransportEvent::Datagram { data } => self.conn.feed_datagram(data).map(|ev| on_event(ev, &self.conn)),
                 TransportEvent::HandshakeAlpn { alpn } => self.conn.lifecycle_mut().on_handshake_alpn(alpn),
@@ -1701,10 +1704,7 @@ pub mod transport {
             };
             if let Err(e) = res {
                 if let Some(sid) = err_stream_id.filter(|_| e.is_stream_error()) {
-                    self.pending_bidi_out.remove(sid);
-                    let code = e.h3_error_code();
-                    let _ = transport.reset_stream(sid, code);
-                    let _ = transport.stop_sending(sid, code);
+                    self.isolate_bidi_stream_error(transport, sid, e);
                 } else if e.is_connection_error() && e != H3Error::ConnectionClosed {
                     let _ = transport.close_connection(e.h3_error_code(), &[]);
                 }
@@ -1872,8 +1872,120 @@ pub mod transport {
         /// Resets `stream_id` locally and notifies `transport` with `error_code`, flushing any QPACK cancellation.
         pub fn reset_stream<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, error_code: H3ErrorCode) -> Result<(), H3Error> {
             self.reset_bidi_stream(stream_id);
-            self.flush_decoder_out(transport);
+            self.flush_decoder_out(transport)?;
             transport.reset_stream(stream_id, error_code).map_err(|_| H3Error::ConnectionClosed)
+        }
+    }
+
+    /// Minimal [`QuicTransport`] adapter wrapping a mutable [`tokio_quiche::quic::QuicheConnection`]
+    /// with O(1) stream dispatch.
+    #[cfg(feature = "tokio-quiche")]
+    pub struct TokioQuicheTransport<'a> {
+        conn: &'a mut tokio_quiche::quic::QuicheConnection,
+    }
+
+    #[cfg(feature = "tokio-quiche")]
+    impl<'a> TokioQuicheTransport<'a> {
+        /// Wraps a mutable `tokio-quiche` connection handle.
+        #[inline]
+        pub fn new(conn: &'a mut tokio_quiche::quic::QuicheConnection) -> Self {
+            Self { conn }
+        }
+
+        /// Returns a shared reference to the underlying `tokio-quiche` connection.
+        #[inline]
+        pub fn connection(&self) -> &tokio_quiche::quic::QuicheConnection {
+            self.conn
+        }
+
+        /// Returns a mutable reference to the underlying `tokio-quiche` connection.
+        #[inline]
+        pub fn connection_mut(&mut self) -> &mut tokio_quiche::quic::QuicheConnection {
+            self.conn
+        }
+
+        /// Drains all currently readable QUIC streams into `driver` using `scratch`,
+        /// dispatching unidirectional vs. bidirectional streams in O(1) via RFC 9000 §2.1 stream-ID bits.
+        pub fn poll_readable<F: FnMut(H3Event<'_>, &H3Connection)>(&mut self, driver: &mut H3TransportDriver, scratch: &mut [u8], mut on_event: F) -> Result<(), H3Error> {
+            bail_if!(scratch.is_empty(), H3Error::BufferTooSmall);
+            for stream_id in self.conn.readable() {
+                let is_uni = (stream_id & 0x02) != 0;
+                loop {
+                    match self.conn.stream_recv(stream_id, scratch) {
+                        Ok((len, fin)) => {
+                            let ev = if is_uni { TransportEvent::UniStreamData { stream_id, data: &scratch[..len], fin } } else { TransportEvent::BidiStreamData { stream_id, data: &scratch[..len], fin } };
+                            driver.process_event(self, ev, &mut on_event)?;
+                            if fin {
+                                break;
+                            }
+                        }
+                        Err(tokio_quiche::quiche::Error::Done) => break,
+                        Err(tokio_quiche::quiche::Error::StreamReset(code)) => {
+                            let ev = if is_uni { TransportEvent::UniStreamClosed { stream_id } } else { TransportEvent::BidiStreamReset { stream_id, error_code: H3ErrorCode::from_u64(code) } };
+                            driver.process_event(self, ev, &mut on_event)?;
+                            break;
+                        }
+                        Err(_) => return Err(H3Error::ConnectionClosed),
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "tokio-quiche")]
+    impl QuicTransport for TokioQuicheTransport<'_> {
+        type Error = tokio_quiche::quiche::Error;
+
+        #[inline]
+        fn send_uni_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<usize, Self::Error> {
+            match self.conn.stream_send(stream_id, data, false) {
+                Ok(n) => Ok(n),
+                Err(tokio_quiche::quiche::Error::Done) => Ok(0),
+                Err(e) => Err(e),
+            }
+        }
+
+        #[inline]
+        fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, Self::Error> {
+            match self.conn.stream_send(stream_id, data, fin) {
+                Ok(n) => Ok(n),
+                Err(tokio_quiche::quiche::Error::Done) => Ok(0),
+                Err(e) => Err(e),
+            }
+        }
+
+        #[inline]
+        fn close_connection(&mut self, error_code: H3ErrorCode, reason: &[u8]) -> Result<(), Self::Error> {
+            match self.conn.close(true, error_code.as_u64(), reason) {
+                Ok(()) | Err(tokio_quiche::quiche::Error::Done) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+
+        #[inline]
+        fn reset_stream(&mut self, stream_id: u64, error_code: H3ErrorCode) -> Result<(), Self::Error> {
+            match self.conn.stream_shutdown(stream_id, tokio_quiche::quiche::Shutdown::Write, error_code.as_u64()) {
+                Ok(()) | Err(tokio_quiche::quiche::Error::Done) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+
+        #[inline]
+        fn stop_sending(&mut self, stream_id: u64, error_code: H3ErrorCode) -> Result<(), Self::Error> {
+            match self.conn.stream_shutdown(stream_id, tokio_quiche::quiche::Shutdown::Read, error_code.as_u64()) {
+                Ok(()) | Err(tokio_quiche::quiche::Error::Done) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+
+        #[inline]
+        fn send_datagram(&mut self, data: &[u8]) -> Result<usize, Self::Error> {
+            match self.conn.dgram_send(data) {
+                Ok(()) => Ok(data.len()),
+                Err(tokio_quiche::quiche::Error::Done) => Ok(0),
+                Err(e) => Err(e),
+            }
         }
     }
 }
