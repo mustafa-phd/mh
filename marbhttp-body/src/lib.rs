@@ -1514,13 +1514,10 @@ fn parse_size_cont(s: &[u8], mut i: usize, mut sz: u64, me: usize, st: bool) -> 
 }
 
 macro_rules! step_hex_digit0 {
-    ($b:expr, $reject_zero:expr, $on_bad:expr) => {{
+    ($b:expr, $on_bad:expr) => {{
         let b0 = $b;
         let d0 = b0.wrapping_sub(b'0');
         if d0 < 10 {
-            if $reject_zero && d0 == 0 {
-                return $on_bad;
-            }
             d0 as u64
         } else {
             let h0 = (b0 | 0x20).wrapping_sub(b'a');
@@ -1556,7 +1553,7 @@ fn parse_chunk_size_slice(s: &[u8], me: usize, st: bool) -> R<(u64, &[u8])> {
     if s.len() < 5 {
         return parse_chunk_size_slice_short(s, me, st);
     }
-    let v0 = step_hex_digit0!(s[0], false, Err(BE::MalformedChunkSize));
+    let v0 = step_hex_digit0!(s[0], Err(BE::MalformedChunkSize));
     let v1 = step_hex_digit!(s, 1, v0, true, Ok((v0, &s[3..])), parse_chunk_size_after_hex(s, 1, v0, me, st));
     let v2 = step_hex_digit!(s, 2, v1, true, Ok((v1, &s[4..])), parse_chunk_size_after_hex(s, 2, v1, me, st));
     let v3 = step_hex_digit!(s, 3, v2, true, Ok((v2, &s[5..])), parse_chunk_size_after_hex(s, 3, v2, me, st));
@@ -1757,18 +1754,6 @@ fn dispatch_chunked<'a, Out, P: BodyPolicy>(
     } else {
         decode_chunked_driver_checked(buf, mb, me, st, on_data, on_empty, on_trl)
     }
-}
-
-#[inline(always)]
-fn parse_fast_size(s: &[u8]) -> Option<(usize, u64)> {
-    if s.len() < 6 {
-        return None;
-    }
-    let v0 = step_hex_digit0!(s[0], true, None);
-    let v1 = step_hex_digit!(s, 1, v0, true, Some((3, v0)), None);
-    let v2 = step_hex_digit!(s, 2, v1, true, Some((4, v1)), None);
-    let v3 = step_hex_digit!(s, 3, v2, true, Some((5, v2)), None);
-    (u16::from_le_bytes([s[4], s[5]]) == CRLF_U16).then_some((6, v3))
 }
 
 const SZ_HEX: u8 = 0;
@@ -2135,61 +2120,89 @@ impl ChunkedPullCore {
         Ok(Step::Data { data, consumed: self.commit_advance(adv).map_err(P::Error::from)? })
     }
 
-    /// Register-packed fast path returning `((hdr << 1) | crlf, take)` in `rax:rdx`; `(0, 0)` => slow path.
-    fn step_fast_data(&mut self, s: &[u8], mb: u64) -> (usize, usize) {
-        if self.read >= 102_392 && self.read - self.total >= 102_392 {
-            return (0, 0);
+    #[inline(always)]
+    fn step_fast<'a>(&mut self, buf: &'a [u8], mb: u64) -> Option<Step<'a>> {
+        if self.read - self.total >= 102_390 {
+            return None;
         }
-        let (hdr, want) = if self.state == PS::Size {
-            let Some((h, sz)) = parse_fast_size(s) else { return (0, 0) };
-            if sz > mb - self.total {
-                return (0, 0);
-            }
-            (h, sz)
-        } else if self.state == PS::Data {
-            (0usize, self.remaining)
+        let state = self.state;
+        let (hdr, after, want) = if state == PS::Data {
+            (0usize, buf, self.remaining)
         } else {
-            return (0, 0);
+            let (off, rem) = if state == PS::Size {
+                (0usize, buf)
+            } else if state == PS::DataCrlf {
+                let [a, b, rest @ ..] = buf else { return None };
+                if u16::from_le_bytes([*a, *b]) != CRLF_U16 {
+                    return None;
+                }
+                (2usize, rest)
+            } else {
+                return None;
+            };
+            let [b0, b1, b2, b3, b4, ..] = rem else { return None };
+            let w = u32::from_le_bytes([*b1, *b2, *b3, *b4]);
+            if *b0 == b'0' {
+                if w == u32::from_le_bytes(*b"\r\n\r\n") {
+                    let consumed = off + 5;
+                    self.read += consumed as u64;
+                    self.state = PS::Done;
+                    return Some(Step::End { trailers: &[], consumed });
+                }
+                return None;
+            }
+            let d0 = b0.wrapping_sub(b'0');
+            if d0.wrapping_sub(1) >= 9 {
+                return None;
+            }
+            let (mut sz, mut sh) = (d0 as u64, 0u32);
+            let d1 = b1.wrapping_sub(b'0');
+            if d1 < 10 {
+                sz = (sz << 4) | d1 as u64;
+                sh = 8;
+                let d2 = b2.wrapping_sub(b'0');
+                if d2 < 10 {
+                    sz = (sz << 4) | d2 as u64;
+                    sh = 16;
+                }
+            }
+            if (((w >> sh) as u16) != CRLF_U16) | (sz > mb - self.total) {
+                return None;
+            }
+            let h = 3 + (sh >> 3) as usize;
+            (off + h, rem.split_at(h).1, sz)
         };
-        let after = &s[hdr..];
-        if after.len() >= 2 && want <= (after.len() - 2) as u64 {
+        let (data, consumed, rem_want, ns) = if want <= after.len() as u64 {
             let rsz = want as usize;
-            if u16::from_le_bytes([after[rsz], after[rsz + 1]]) != CRLF_U16 {
-                return (0, 0);
+            let (d, rest) = after.split_at(rsz);
+            if starts_with_crlf(rest) {
+                (d, hdr + rsz + 2, 0u64, PS::Size)
+            } else {
+                (d, hdr + rsz, 0u64, PS::DataCrlf)
             }
-            self.remaining = 0;
-            self.total += rsz as u64;
-            self.read += (hdr + rsz + 2) as u64;
-            self.state = PS::Size;
-            ((hdr << 1) | 1, rsz)
+        } else if !after.is_empty() {
+            (after, hdr + after.len(), want - after.len() as u64, PS::Data)
         } else {
-            let av = after.len();
-            if av == 0 {
-                return (0, 0);
-            }
-            let (take, adv, ns) = if want <= av as u64 { (want as usize, hdr + want as usize, PS::DataCrlf) } else { (av, s.len(), PS::Data) };
-            self.remaining = want - take as u64;
-            self.total += take as u64;
-            self.read += adv as u64;
-            self.state = ns;
-            (hdr << 1, take)
-        }
+            return None;
+        };
+        self.remaining = rem_want;
+        self.total += data.len() as u64;
+        self.read += consumed as u64;
+        self.state = ns;
+        Some(Step::Data { data, consumed })
     }
 
     #[inline(always)]
     fn step_with<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> {
-        let (w0, take) = self.step_fast_data(buf, policy.max_body());
-        if take != 0 {
-            let hdr = w0 >> 1;
-            let end = hdr.wrapping_add(take);
-            if let Some(data) = buf.get(hdr..end) {
-                return Ok(Step::Data { data, consumed: end + ((w0 & 1) << 1) });
-            }
-        }
-        if buf.is_empty() && self.state != PS::Done && self.read < 102_400 {
-            return Ok(Step::Incomplete { consumed: 0 });
+        if let Some(step) = self.step_fast(buf, policy.max_body()) {
+            return Ok(step);
         }
         self.step_slow_with(buf, policy)
+    }
+
+    #[inline(never)]
+    fn step_with_body<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> {
+        self.step_with(buf, policy)
     }
 
     #[inline(always)]
@@ -2758,24 +2771,16 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     /// Advances decoding on `buf`, returning the next [`Step`] and bytes consumed.
     #[inline(always)]
     pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
-        match &mut self.inner {
-            BodyDecoderInner::ContentLength(c) => c.step(buf),
-            BodyDecoderInner::NoBody => Ok(Step::End { trailers: &[], consumed: 0 }),
-            BodyDecoderInner::Chunked(c) => {
-                let res = c.step_with(buf, &self.config);
-                if res.is_err() {
-                    self.errored = true;
-                }
-                res
-            }
-            BodyDecoderInner::CloseDelimited(c) => {
-                let res = c.step(buf);
-                if res.is_err() {
-                    self.errored = true;
-                }
-                res
-            }
+        let res = match &mut self.inner {
+            BodyDecoderInner::ContentLength(c) => return c.step(buf),
+            BodyDecoderInner::NoBody => return Ok(Step::End { trailers: &[], consumed: 0 }),
+            BodyDecoderInner::Chunked(c) => c.step_with_body(buf, &self.config),
+            BodyDecoderInner::CloseDelimited(c) => c.step(buf),
+        };
+        if res.is_err() {
+            self.errored = true;
         }
+        res
     }
 
     /// Verifies end-of-stream state on connection EOF (or completes a close-delimited body).
