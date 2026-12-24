@@ -507,7 +507,7 @@ def_items! {
                     Ok((end, count, crlf, us_idx)) => {
                         out.count = count;
                         if FUSED {
-                            let hb = { #[allow(unused_variables)] let h = head_bits; $( let h = $hbits; )? h };
+                            let hb = define_tier_pair!(@hb head_bits $(, $hbits)?);
                             let bits = if crlf { hb } else { hb & !(1u64 << 37) };
                             (end as u64) | ((us_idx as u64) << 18) | bits
                         } else {
@@ -518,6 +518,8 @@ def_items! {
                 }
             }
         };
+        (@hb $default:expr) => { $default };
+        (@hb $_default:expr, $hbits:ident) => { $hbits };
     }
     macro_rules! simd_cfg_dispatch {
         (@arms $($c:meta => $e:expr),* $(,)?) => {{ $(#[$c] { $e })* }};
