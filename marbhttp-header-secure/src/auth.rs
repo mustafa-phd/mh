@@ -373,7 +373,7 @@ compact_items! {
 
     // Constant-time base64 decoding helper: pure 8-bit arithmetic/bitwise, zero secret-dependent table lookups.
     #[inline(always)]
-    fn ct_b64_val(b: u8) -> (u8, u8) {
+    pub(crate) fn ct_b64_val(b: u8) -> (u8, u8) {
         let m_up = 0u8.wrapping_sub(u8::from(b.wrapping_sub(b'A') <= 25));
         let m_lo = 0u8.wrapping_sub(u8::from(b.wrapping_sub(b'a') <= 25));
         let m_dg = 0u8.wrapping_sub(u8::from(b.wrapping_sub(b'0') <= 9));

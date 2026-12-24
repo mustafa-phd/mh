@@ -13,7 +13,7 @@ use crate::{
     sink::write_atomic,
     skip_ows, trim_ows,
     uri::{self, Authority},
-    write_u64_sink, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
+    write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -128,58 +128,7 @@ compact_items! {
     impl From<SinkOverflow> for ForwardedError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
 
     #[inline(always)] fn is_obf(s: &[u8]) -> bool { s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) }
-
-    #[inline(always)]
-    fn parse_port_u16(s: &[u8]) -> Option<u16> {
-        if s.is_empty() || s.len() > 5 { return None; }
-        let mut p = 0u32;
-        for &b in s {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 { return None; }
-            p = p * 10 + d as u32;
-        }
-        (p <= 65_535).then_some(p as u16)
-    }
-
-    #[inline]
-    fn is_bare_ipv6(s: &[u8]) -> bool {
-        let len = s.len();
-        if !(2..=45).contains(&len) { return false; }
-        let (mut i, mut groups, mut seen_dc) = (0usize, 0u8, false);
-        if s[0] == b':' {
-            if s[1] != b':' { return false; }
-            (seen_dc, i) = (true, 2);
-            if i == len { return true; }
-        }
-        while i < len {
-            let (seg, mut digits) = (i, 0u8);
-            while i < len && digits < 4 && HEX_LUT[s[i] as usize] != 0xFF { (i, digits) = (i + 1, digits + 1); }
-            if i == len {
-                if digits == 0 || groups >= 8 { return false; }
-                groups += 1;
-                break;
-            }
-            match s[i] {
-                b':' => {
-                    if digits == 0 || groups >= 8 { return false; }
-                    (groups, i) = (groups + 1, i + 1);
-                    if i >= len { return false; }
-                    if s[i] == b':' {
-                        if seen_dc { return false; }
-                        (seen_dc, i) = (true, i + 1);
-                        if i == len { break; }
-                    }
-                }
-                b'.' => {
-                    if !uri::_fast_canonical_ipv4(&s[seg..]) { return false; }
-                    groups += 2;
-                    break;
-                }
-                _ => return false,
-            }
-        }
-        if seen_dc { groups < 8 } else { groups == 8 }
-    }
+    #[inline(always)] fn is_bad_ascii_qbyte(b: u8) -> bool { is_ctl_byte(b) || !b.is_ascii() }
 
     #[inline]
     fn is_valid_host_no_empty_port(s: &[u8]) -> bool {
@@ -187,7 +136,7 @@ compact_items! {
     }
 
     fn parse_node_port(p: &[u8]) -> Result<NodePort<'_>, ForwardedError> {
-        if let Some(n) = parse_port_u16(p) { Ok(NodePort::Numeric(n)) }
+        if let Some(n) = uri::parse_port_u16(p) { Ok(NodePort::Numeric(n)) }
         else if is_obf(p) { Ok(NodePort::Obfuscated(p)) }
         else { Err(ForwardedError::InvalidNode) }
     }
@@ -198,7 +147,7 @@ compact_items! {
         if s[0] == b'[' {
             let close = s.iter().position(|&b| b == b']').ok_or(ForwardedError::InvalidNode)?;
             let ip = &s[1..close];
-            ensure!(is_bare_ipv6(ip), ForwardedError::InvalidNode);
+            ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode);
             let id = NodeId::Ipv6(ip);
             let rest = &s[close + 1..];
             if rest.is_empty() { return Ok(Node { id, port: None }); }
@@ -224,13 +173,13 @@ compact_items! {
             if b == b'\\' {
                 p += 1;
                 let &c = s.get(p).ok_or(ForwardedError::InvalidSyntax)?;
-                bail_if!(is_ctl_byte(c), ForwardedError::InvalidSyntax);
+                bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidSyntax);
                 escaped = true;
                 p += 1;
             } else if b == b'"' {
                 return Ok((&s[i + 1..p], p + 1, escaped));
             } else {
-                bail_if!(is_ctl_byte(b), ForwardedError::InvalidSyntax);
+                bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
                 p += 1;
             }
         }
@@ -334,7 +283,7 @@ compact_items! {
                     s.try_extend_from_slice(proto)?;
                 }
                 for &(k, v) in self.extensions() {
-                    ensure!(is_tchar(k) && !v.iter().any(|&b| is_ctl_byte(b)), ForwardedError::InvalidSyntax);
+                    ensure!(is_tchar(k) && !v.iter().any(|&b| is_bad_ascii_qbyte(b)), ForwardedError::InvalidSyntax);
                     sep(s)?;
                     s.try_extend_from_slice(k)?;
                     s.try_push(b'=')?;
@@ -353,7 +302,7 @@ compact_items! {
         }
         out.try_push(b'"')?;
         for &b in val {
-            bail_if!(is_ctl_byte(b), ForwardedError::InvalidSyntax);
+            bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
             if b == b'"' || b == b'\\' { out.try_push(b'\\')?; }
             out.try_push(b)?;
         }
@@ -366,7 +315,7 @@ compact_items! {
         if needs_quote { out.try_push(b'"')?; }
         match node.id {
             NodeId::Ipv4(ip) => { ensure!(uri::_fast_canonical_ipv4(ip), ForwardedError::InvalidNode); out.try_extend_from_slice(ip)?; }
-            NodeId::Ipv6(ip) => { ensure!(is_bare_ipv6(ip), ForwardedError::InvalidNode); out.try_push(b'[')?; out.try_extend_from_slice(ip)?; out.try_push(b']')?; }
+            NodeId::Ipv6(ip) => { ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode); out.try_push(b'[')?; out.try_extend_from_slice(ip)?; out.try_push(b']')?; }
             NodeId::Unknown => { out.try_extend_from_slice(b"unknown")?; }
             NodeId::Obfuscated(id) => { ensure!(is_obf(id), ForwardedError::InvalidNode); out.try_extend_from_slice(id)?; }
         }
@@ -423,8 +372,8 @@ compact_items! {
     #[inline]
     fn is_valid_xff_ip(s: &[u8]) -> bool {
         if s.is_empty() { return false; }
-        if s[0] == b'[' { return s.len() >= 4 && s[s.len() - 1] == b']' && is_bare_ipv6(&s[1..s.len() - 1]); }
-        uri::_fast_canonical_ipv4(s) || is_bare_ipv6(s)
+        if s[0] == b'[' { return s.len() >= 4 && s[s.len() - 1] == b']' && uri::is_bare_ipv6(&s[1..s.len() - 1]); }
+        uri::_fast_canonical_ipv4(s) || uri::is_bare_ipv6(s)
     }
 
     impl<'a> Iterator for XForwardedForIter<'a> {
@@ -533,7 +482,7 @@ compact_items! {
             if b == b'\\' {
                 i += 1;
                 let &c = s.get(i).ok_or(ForwardedError::InvalidVia)?;
-                bail_if!(is_ctl_byte(c), ForwardedError::InvalidVia);
+                bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidVia);
                 i += 1;
             } else if b == b'(' {
                 depth += 1;
@@ -543,7 +492,7 @@ compact_items! {
                 depth -= 1;
                 i += 1;
             } else {
-                bail_if!(is_ctl_byte(b), ForwardedError::InvalidVia);
+                bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidVia);
                 i += 1;
             }
         }
