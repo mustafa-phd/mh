@@ -96,7 +96,6 @@ typedef struct {
     size_t hdr_count;
     unsigned cap;
     int initialized;
-    uint64_t next_sid;
 } LsQpackEncCtx;
 
 static int init_enc_ctx(void *vctx) {
@@ -148,9 +147,7 @@ static size_t encode_once(void *vctx) {
     if (ctx->hdr_count == 0 || ensure_lsqpack_enc(ctx) != 0) {
         return 0;
     }
-    uint64_t sid = ctx->next_sid;
-    ctx->next_sid += 4;
-    if (lsqpack_enc_start_header(&ctx->enc, sid, 0) != 0) {
+    if (lsqpack_enc_start_header(&ctx->enc, 0, 0) != 0) {
         return 0;
     }
     unsigned char enc_buf[4096];
@@ -172,6 +169,12 @@ static size_t encode_once(void *vctx) {
     if (pref_sz <= 0) {
         return 0;
     }
+    if (pref_buf[0] != 0) {
+        static const unsigned char section_ack[1] = {0x80};
+        if (lsqpack_enc_decoder_in(&ctx->enc, section_ack, sizeof(section_ack)) != 0) {
+            return 0;
+        }
+    }
     return (size_t)pref_sz + hdr_total;
 }
 
@@ -182,11 +185,7 @@ static int warm_enc_ctx(void *vctx, const unsigned char *buf, size_t len) {
         return 1;
     }
     bind_enc_payload(ctx, buf, len, 0);
-    if (encode_once(ctx) == 0) {
-        return 1;
-    }
-    const unsigned char section_ack[1] = {0x80};
-    return lsqpack_enc_decoder_in(&ctx->enc, section_ack, sizeof(section_ack)) == 0 ? 0 : 1;
+    return encode_once(ctx) == 0 ? 1 : 0;
 }
 
 static void cleanup_enc_ctx(void *vctx) {

@@ -15,7 +15,7 @@ items! {
 
     pub fn median(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 2] }
     pub fn lower_quartile(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 4] }
-    pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, mut f: F) -> f64 {
+    fn bench_ns_checked<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, parity: Option<(&str, &str, usize)>, mut f: F) -> f64 {
         assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
         if !warmup.is_zero() { let t = Instant::now(); while t.elapsed() < warmup { black_box(f()); } }
         let eff_batch = if round_dur.is_zero() {
@@ -37,9 +37,16 @@ items! {
                 if e >= round_dur { break e; }
             };
             black_box(acc);
+            if let Some((parser, name, expected)) = parity {
+                let want = expected.wrapping_mul(iters as usize);
+                if acc != want { eprintln!("PARITY FAIL [{parser}] during timing on {name} (got {acc}, expected {want})"); std::process::exit(1); }
+            }
             elapsed.as_secs_f64() / iters as f64 * 1e9
         }).collect();
         lower_quartile(&mut samples)
+    }
+    pub fn bench_ns_per_iter<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, f: F) -> f64 {
+        bench_ns_checked(warmup, round_dur, rounds, batch_size, None, f)
     }
     pub fn load_manifest(dir: &Path) -> Vec<ExtPayload> {
         std::fs::read_to_string(dir.join("manifest.tsv")).expect("read manifest.tsv").lines().skip(1).filter(|l| !l.is_empty()).map(|l| {
@@ -73,11 +80,7 @@ items! {
     pub fn run_ext_row(kind: &str, name: &str, parser: &str, wire_bytes: usize, mut f: impl FnMut() -> usize) {
         let expected = f();
         if expected == 0 { eprintln!("PARITY FAIL [{parser}] on {name}"); std::process::exit(1); }
-        let ns = bench_ns_per_iter(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, || {
-            let got = f();
-            if got != expected { eprintln!("PARITY FAIL [{parser}] during timing on {name} (got {got}, expected {expected})"); std::process::exit(1); }
-            got
-        });
+        let ns = bench_ns_checked(EXT_WARMUP, EXT_ROUND, EXT_ROUNDS, EXT_BATCH, Some((parser, name, expected)), f);
         print_tsv_row(kind, name, parser, wire_bytes, ns);
     }
 }

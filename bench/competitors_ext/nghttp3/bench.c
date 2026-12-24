@@ -103,6 +103,7 @@ typedef struct {
     size_t len;
     int64_t next_stream_id;
     size_t acc;
+    size_t data_bytes;
     size_t saw_hdr;
     size_t saw_data;
 } Nghttp3FrameCtx;
@@ -126,6 +127,7 @@ static int on_h3_recv_data(nghttp3_conn *conn, int64_t stream_id, const uint8_t 
     (void)stream_user_data;
     Nghttp3FrameCtx *ctx = (Nghttp3FrameCtx *)user_data;
     ctx->acc += datalen;
+    ctx->data_bytes += datalen;
     ctx->saw_data = 1;
     return 0;
 }
@@ -173,11 +175,12 @@ static size_t decode_frames_once(void *vctx) {
     int64_t sid = ctx->next_stream_id;
     ctx->next_stream_id += 4;
     ctx->acc = 0;
+    ctx->data_bytes = 0;
     ctx->saw_hdr = 0;
     ctx->saw_data = 0;
     nghttp3_ssize rv = nghttp3_conn_read_stream2(ctx->conn, sid, ctx->buf, ctx->len, 1, 0);
     nghttp3_conn_close_stream(ctx->conn, sid, 0);
-    if (rv != (nghttp3_ssize)ctx->len || !ctx->saw_hdr || !ctx->saw_data) {
+    if (rv < 0 || (size_t)rv + ctx->data_bytes != ctx->len || !ctx->saw_hdr || !ctx->saw_data) {
         return 0;
     }
     return ctx->acc;
@@ -190,7 +193,6 @@ typedef struct {
     nghttp3_buf pbuf;
     nghttp3_buf rbuf;
     nghttp3_buf ebuf;
-    int64_t next_sid;
 } Nghttp3EncCtx;
 
 static int init_enc_ctx(void *vctx) {
@@ -201,7 +203,6 @@ static int init_enc_ctx(void *vctx) {
     nghttp3_buf_init(&ctx->pbuf);
     nghttp3_buf_init(&ctx->rbuf);
     nghttp3_buf_init(&ctx->ebuf);
-    ctx->next_sid = 0;
     return 0;
 }
 
@@ -227,10 +228,15 @@ static size_t encode_once(void *vctx) {
     nghttp3_buf_reset(&ctx->pbuf);
     nghttp3_buf_reset(&ctx->rbuf);
     nghttp3_buf_reset(&ctx->ebuf);
-    int rv = nghttp3_qpack_encoder_encode(ctx->enc, &ctx->pbuf, &ctx->rbuf, &ctx->ebuf, ctx->next_sid, ctx->nva, ctx->nvlen);
-    ctx->next_sid += 4;
+    int rv = nghttp3_qpack_encoder_encode(ctx->enc, &ctx->pbuf, &ctx->rbuf, &ctx->ebuf, 0, ctx->nva, ctx->nvlen);
     if (rv != 0) {
         return 0;
+    }
+    if (nghttp3_buf_len(&ctx->pbuf) > 0 && ctx->pbuf.pos[0] != 0) {
+        static const uint8_t section_ack[1] = {0x80};
+        if (nghttp3_qpack_encoder_read_decoder(ctx->enc, section_ack, sizeof(section_ack)) != (nghttp3_ssize)sizeof(section_ack)) {
+            return 0;
+        }
     }
     return nghttp3_buf_len(&ctx->pbuf) + nghttp3_buf_len(&ctx->rbuf);
 }
