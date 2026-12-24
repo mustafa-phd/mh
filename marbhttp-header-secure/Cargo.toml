@@ -8,7 +8,7 @@ readme = "README.md"
 description = "marbhttp-header-secure: standalone secure HTTP/1.x head validation (framing, Host, request-target, tchar, limits). Zero dependencies."
 keywords = ["http", "parser", "no_std", "security"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 
 [features]

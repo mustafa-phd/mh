@@ -277,7 +277,7 @@ items! {
             } else if M::lazy_consumed(&buf).is_some_and(|n| n > buf.len()) { (r.fails[6], ok) = (r.fails[6] + 1, false); }
             if !M::secure_monotonic_ok(&buf, &sp) { (r.fails[5], ok) = (r.fails[5] + 1, false); }
             if let Err(e) = M::verify_framing_parity(&buf) { fail!(10, "FRAMING-DIFF {e}"); }
-            if it % stride == 0 { if let Err(e) = M::verify_resume(&buf, it) { fail!(3, "RESUME-DIFF {e}"); } }
+            if it % stride == 0 && let Err(e) = M::verify_resume(&buf, it) { fail!(3, "RESUME-DIFF {e}"); }
             r.agrees[idx] += usize::from(ok);
         }
     }

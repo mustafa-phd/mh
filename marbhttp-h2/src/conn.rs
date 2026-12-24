@@ -384,7 +384,7 @@ compact_items! {
         #[inline(always)] fn contains(&self, sid: u32) -> bool { self.set.get(sid as u64).is_some() }
         #[cold] #[inline(never)] fn insert(&mut self, sid: u32, cap: usize) {
             if self.set.get(sid as u64).is_some() { return; }
-            if self.queue.len() >= cap { if let Some(old) = self.queue.pop_front() { self.set.remove(old as u64); } }
+            if self.queue.len() >= cap && let Some(old) = self.queue.pop_front() { self.set.remove(old as u64); }
             self.queue.push_back(sid);
             self.set.insert(sid as u64, ());
         }
@@ -635,7 +635,7 @@ impl H2Connection {
             let (pmin, pfin) = (self.outbound_pending_min.take(), self.outbound_pending_final.take());
             self.outbound.get_or_insert_with(|| {
                 let mut hpack = HpackEncoder::new(if pmin.is_some() { default_cap } else { cap });
-                if let Some(m) = pmin { hpack.queue_size_update(m as usize); if let Some(f) = pfin { if f != m { hpack.queue_size_update(f as usize); } } }
+                if let Some(m) = pmin { hpack.queue_size_update(m as usize); if let Some(f) = pfin && f != m { hpack.queue_size_update(f as usize); } }
                 Box::new(OutboundEncoder { hpack, buf: Vec::new() })
             })
         }
@@ -805,7 +805,7 @@ impl H2Connection {
             })?;
             self.active_conn_recv_window -= absorb;
             if emit_conn { (self.conn_recv_window, self.pending_conn_release) = (self.conn_recv_window + replenish_conn as i64, 0); } else { self.pending_conn_release = replenish_conn; }
-            if stream_can_recv { if let Some(e) = self.get_stream_mut(stream_id) { if emit_stream { (e.recv_window, e.pending_release) = (e.recv_window + total_stream as i32, 0); } else { e.pending_release = total_stream; } } }
+            if stream_can_recv && let Some(e) = self.get_stream_mut(stream_id) { if emit_stream { (e.recv_window, e.pending_release) = (e.recv_window + total_stream as i32, 0); } else { e.pending_release = total_stream; } }
             Ok(written)
         }
         fn send_request_inner(&mut self, end_stream: bool, method: RequestMethod, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
@@ -898,7 +898,7 @@ impl H2Connection {
             let written = encode_settings(settings, out)?;
             (self.config.enable_connect_protocol, self.config.header_security.allow_extended_connect, self.local_no_rfc7540_priorities) = (enable_connect, enable_connect, no_prio);
             if let Some(v) = no_prio { self.config.no_rfc7540_priorities = v; }
-            if let Some(sz) = pending.header_table_size { if sz > self.hpack.protocol_max_table_size() { self.hpack.set_protocol_max_table_size(sz); } }
+            if let Some(sz) = pending.header_table_size && sz > self.hpack.protocol_max_table_size() { self.hpack.set_protocol_max_table_size(sz); }
             if let Some(v) = pending.max_frame_size { self.active_max_frame_size = self.active_max_frame_size.max(v); }
             if let Some(v) = pending.max_concurrent_streams { self.active_max_concurrent_streams = self.active_max_concurrent_streams.max(v); }
             if let Some(v) = pending.max_header_list_size { self.active_max_header_list_size = self.active_max_header_list_size.max(v); }
@@ -975,7 +975,7 @@ impl H2Connection {
                 Err(err) => return Err(self.handle_parse_error(buf, err)),
             };
             if self.config.require_preface && !self.remote_settings_received && !matches!(frame, Frame::Settings { ack: false, .. }) { return Err(self.reject_pre_frame(H2Error::ProtocolError)); }
-            if let Some(cont) = &self.continuation { if !matches!(frame, Frame::Continuation { stream_id, .. } if stream_id == cont.stream_id) { return Err(self.reject_pre_frame(H2Error::ContinuationRequired)); } }
+            if let Some(cont) = &self.continuation && !matches!(frame, Frame::Continuation { stream_id, .. } if stream_id == cont.stream_id) { return Err(self.reject_pre_frame(H2Error::ContinuationRequired)); }
             self.last_consumed_frame_len = consumed as u32;
             let mut frame_sid = 0u32;
             let res = match frame {
@@ -1004,7 +1004,7 @@ impl H2Connection {
                 Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value } => {
                     ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
                     self.record_control_frame()?;
-                    if !push { if let Some(prio) = StreamPriority::try_parse(priority_field_value) { if !self.set_stream_priority(prioritized_element_id, prio) && !self.is_known_closed(prioritized_element_id) { self.record_pending_priority(prioritized_element_id, prio); } } }
+                    if !push && let Some(prio) = StreamPriority::try_parse(priority_field_value) && !self.set_stream_priority(prioritized_element_id, prio) && !self.is_known_closed(prioritized_element_id) { self.record_pending_priority(prioritized_element_id, prio); }
                     Ok(H2Event::PriorityUpdate { push, prioritized_element_id, priority_field_value })
                 }
                 Frame::WindowUpdate { stream_id, increment } => { *frame_sid = stream_id; self.record_control_frame()?; self.apply_window_update(stream_id, increment).map(|()| H2Event::WindowUpdate { stream_id, increment }) }

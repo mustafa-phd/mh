@@ -8,7 +8,7 @@ readme = "README.md"
 description = "marbhttp-h2: zero-dependency, no_std-capable HTTP/2 (RFC 9113) & HPACK (RFC 7541) codec integrated with marbhttp-*."
 keywords = ["http2", "hpack", "http", "no_std", "security"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 
 [features]

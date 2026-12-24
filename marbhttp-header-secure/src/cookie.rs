@@ -308,10 +308,10 @@ impl<'a> SetCookie<'a> {
                     sc.partitioned = true;
                 }
                 _ => {
-                    if let Some(v) = aval {
-                        if !v.iter().all(|&b| (COOKIE_BYTE_LUT[b as usize] & 2) != 0) {
-                            return Err(CookieError::InvalidAttribute);
-                        }
+                    if let Some(v) = aval
+                        && !v.iter().all(|&b| (COOKIE_BYTE_LUT[b as usize] & 2) != 0)
+                    {
+                        return Err(CookieError::InvalidAttribute);
                     }
                 }
             }

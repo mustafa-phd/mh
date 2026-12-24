@@ -8,7 +8,7 @@ readme = "README.md"
 description = "marbhttp-body: fast, pure-safe HTTP/1.1 body decoder and encoder (CL slices, chunked pull/buffered/in-place, close-delimited, vectored/resumable trailers). Zero transitive unsafe code; depends only on marbhttp-header-secure."
 keywords = ["http", "body", "chunked", "no_std"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 
 [features]

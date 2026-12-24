@@ -73,7 +73,6 @@ dependencies = [
 name = "marbhttp-body"
 version = "0.1.0"
 dependencies = [
- "marbhttp-header",
  "marbhttp-header-secure",
 ]
 

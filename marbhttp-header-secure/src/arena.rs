@@ -1084,10 +1084,10 @@ impl<V> IntMap<V> {
             f(INTMAP_EMPTY, v)?;
         }
         for (&k, v) in self.keys.iter().zip(&mut self.vals) {
-            if k != INTMAP_EMPTY {
-                if let Some(val) = v.as_mut() {
-                    f(k, val)?;
-                }
+            if k != INTMAP_EMPTY
+                && let Some(val) = v.as_mut()
+            {
+                f(k, val)?;
             }
         }
         Ok(())
