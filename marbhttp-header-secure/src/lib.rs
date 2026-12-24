@@ -27,6 +27,7 @@ mod arena;
 #[doc(hidden)]
 pub mod binary_http;
 mod codec;
+pub mod cookie;
 mod http1_encode;
 #[doc(hidden)]
 pub mod huffman;

@@ -7,7 +7,7 @@ pub use crate::priority::ExtensiblePriority;
 pub use crate::sink::write_atomic;
 
 use crate::{
-    _swar, bail_if, host_valid, http1_status_prefix, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response, parse_content_length, reject_if_forbidden_underscore, span_bytes, swar_bad_vchar8,
+    _swar, bail_if, host_valid, http1_status_prefix, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response, parse_content_length, read_le_u64, reject_if_forbidden_underscore, span_bytes, swar_bad_vchar8,
     tchar_name_valid_no_us,
     uri::{bad_pchar, has_non_empty_port, pchar_valid, scheme_valid, swar_bad_path_fast4, swar_bad_path_fast8},
     validate_method, value_control_free, write_http1_head, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, PCHAR_LUT, TE_TOKEN_CHARS,
@@ -265,7 +265,7 @@ fn check_eol_at(s: &[u8], i: usize, strict_crlf: bool) -> Result<(usize, usize, 
 #[inline(always)]
 fn find_eol_swar(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, usize, bool), SecureError> {
     while i + 8 <= s.len() {
-        let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+        let w = read_le_u64(s, i);
         let m = _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n');
         if m != 0 {
             return check_eol_at(s, i + (m.trailing_zeros() >> 3) as usize, strict_crlf);
@@ -283,7 +283,7 @@ fn find_eol_swar(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: boo
 #[inline(always)]
 fn find_colon_or_eol_swar(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<usize, SecureError> {
     while i + 8 <= s.len() {
-        let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+        let w = read_le_u64(s, i);
         let m = _swar::word_has_mask(w, b':') | _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n');
         if m != 0 {
             let idx = i + (m.trailing_zeros() >> 3) as usize;
@@ -309,7 +309,7 @@ fn find_colon_or_eol_swar(s: &[u8], mut i: usize, strict_crlf: bool, truncated_l
 fn scan_val_eol_swar(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, usize, bool, bool), SecureError> {
     let mut val_bad = false;
     while i + 8 <= s.len() {
-        let w = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+        let w = read_le_u64(s, i);
         let bad = swar_bad_vchar8(w);
         if bad == 0 {
             i += 8;

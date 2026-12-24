@@ -41,13 +41,6 @@ pub trait ByteSink {
         None
     }
 
-    /// Returns `true` when the sink prefers `reserve` + `try_extend_from_slice` over `try_claim_slice` (e.g. growable buffers avoiding zero-fill).
-    #[doc(hidden)]
-    #[inline(always)]
-    fn prefers_extend(&self) -> bool {
-        false
-    }
-
     /// Appends `count` zero bytes, returning [`SinkOverflow`] if capacity is exhausted.
     #[inline(always)]
     fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
@@ -180,19 +173,6 @@ impl ByteSink for alloc::vec::Vec<u8> {
     #[inline(always)]
     fn reserve(&mut self, additional: usize) {
         self.reserve(additional);
-    }
-
-    #[inline(always)]
-    fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> {
-        let s = self.len();
-        let e = s.checked_add(len)?;
-        self.resize(e, 0);
-        Some(&mut self[s..e])
-    }
-
-    #[inline(always)]
-    fn prefers_extend(&self) -> bool {
-        true
     }
 
     #[inline(always)]
