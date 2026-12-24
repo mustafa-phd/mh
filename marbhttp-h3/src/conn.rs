@@ -3,13 +3,13 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use marbhttp_header_secure::binary_http::{expected_response_body_len, BodyTracker};
-use marbhttp_header_secure::{ByteSink, SecureConfig};
+use marbhttp_header_secure::binary_http::{expected_response_body_len, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, BodyTracker};
+use marbhttp_header_secure::{is_forbidden_trailer_name, parse_content_length, ByteSink, SecureConfig, SliceSink};
 
 use crate::conn_state::{BlockedStreamMeta, RequestStreamState, StreamRegistry};
 use crate::error::{H3Error, H3ErrorCode};
 use crate::frame::{decode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, parse_h3_request_frame, H3Frame, H3FrameType, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
-use crate::qpack::{encode_decoder_instruction, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY};
+use crate::qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY};
 use crate::quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy};
 pub use crate::transport;
 use crate::validate::{validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod};
@@ -109,6 +109,7 @@ macro_rules! define_encode_hdr_methods {
 
 compact_items! {
     static EMPTY_SCRATCH: QpackScratch = QpackScratch::new();
+    #[inline] pub(crate) fn push_decoder_inst_bounded(inst: QpackDecoderInstruction, out: &mut Vec<u8>, max_buf: usize) -> bool { let mut tmp = [0u8; 16]; let Ok(n) = encode_decoder_instruction_into(inst, &mut SliceSink::new(&mut tmp)) else { return false; }; if out.len().saturating_add(n) > max_buf { return false; } out.extend_from_slice(&tmp[..n]); true }
 
     #[doc = "RFC 9114 HTTP/3 connection engine (server or client) integrating [`QuicLifecycle`], QPACK, `marbhttp-header-secure`, RFC 9218 priorities, and `content-length` / `max_body` enforcement."]
     #[derive(Clone, Debug)] pub struct H3Connection {
@@ -158,34 +159,34 @@ compact_items! {
             "Returns the effective RFC 9218 [`H3Priority`] for `stream_id` (defaulting to [`H3Priority::DEFAULT`])." => pub fn stream_priority(&self, stream_id: u64) -> H3Priority { self.streams.stream_priority(stream_id) };
             "Notifies the connection that a peer unidirectional stream was closed or reset, returning [`H3Error::ClosedCriticalStream`] for critical streams." => pub fn close_uni_stream(&self, stream_id: u64) -> Result<(), H3Error> { bail_if!([self.control_stream_id, self.qpack_encoder_stream_id, self.qpack_decoder_stream_id].contains(&Some(stream_id)), H3Error::ClosedCriticalStream); Ok(()) };
             "Internal closed check." => fn ensure_open(&self) -> Result<(), H3Error> { if self.lifecycle.is_closed() { Err(H3Error::ConnectionClosed) } else { Ok(()) } };
+            "Internal app-data encryption check." => fn ensure_app_data(&self) -> Result<EncryptionLevel, H3Error> { self.ensure_open()?; self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState) };
             "Internal metadata cap." => pub(crate) fn metadata_cap(&self) -> usize { (self.config.max_concurrent_streams as usize).saturating_mul(2).max(64) };
+            "Internal decoder stream buffer cap." => pub(crate) fn max_decoder_buf(&self) -> usize { self.config.qpack_max_table_capacity.max(4096).saturating_mul(2).saturating_add(16).min(self.config.max_total_buffered_bytes) };
             "Internal decoder stream pending check." => pub(crate) fn has_decoder_stream_bytes(&self) -> bool { !self.decoder_stream_out.is_empty() };
+            "Internal decoder stream slice." => pub(crate) fn decoder_stream_out_slice(&self) -> &[u8] { &self.decoder_stream_out };
         }
         pub_getters! {
             "Returns a mutable reference to the [`QuicLifecycle`] state machine." => pub fn lifecycle_mut(&mut self) -> &mut QuicLifecycle { &mut self.lifecycle };
             "Returns a mutable reference to the [`QpackEncoder`]." => pub fn encoder_mut(&mut self) -> &mut QpackEncoder { &mut self.encoder };
             "Registers the originating [`RequestMethod`] for client-role response framing (e.g. `HEAD` or `CONNECT`)." => pub fn register_request_method(&mut self, stream_id: u64, method: RequestMethod) { let cap = self.metadata_cap(); self.streams.register_request_method(stream_id, method, cap); };
-            "Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into the outgoing QPACK decoder stream buffer if unacknowledged inserts exist." => pub fn emit_qpack_insert_count_increment(&mut self) -> u64 { self.qpack.emit_insert_count_increment(&mut self.decoder_stream_out) };
+            "Emits an RFC 9204 §4.4.3 `InsertCountIncrement` instruction into the outgoing QPACK decoder stream buffer if unacknowledged inserts exist." => pub fn emit_qpack_insert_count_increment(&mut self) -> u64 { let (ic, ack) = (self.qpack.dynamic_table().insert_count(), self.qpack.acknowledged_insert_count()); if ic <= ack { return 0; } let mut tmp = [0u8; 16]; let mut sink = SliceSink::new(&mut tmp); if let Ok(n) = encode_decoder_instruction_into(QpackDecoderInstruction::InsertCountIncrement(ic - ack), &mut sink) && self.decoder_stream_out.len().saturating_add(n) <= self.max_decoder_buf() { self.qpack.emit_insert_count_increment(&mut self.decoder_stream_out) } else { 0 } };
             "Returns queued outgoing QPACK decoder stream instruction bytes (e.g. `SectionAck`)." => pub fn take_decoder_stream_bytes(&mut self) -> Vec<u8> { core::mem::take(&mut self.decoder_stream_out) };
-            "Restores unsent QPACK decoder stream bytes back to the front of the outgoing queue." => pub(crate) fn restore_decoder_stream_bytes(&mut self, bytes: Vec<u8>) { let mut bytes = bytes; if !self.decoder_stream_out.is_empty() { bytes.extend_from_slice(&self.decoder_stream_out); } self.decoder_stream_out = bytes; };
-            "Feeds QPACK encoder stream bytes (`0x02`) into the internal [`QpackDecoder`]." => pub fn feed_qpack_encoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> { self.ensure_open()?; self.qpack.feed_encoder_stream(buf) };
-            "Feeds QPACK decoder stream bytes (`0x03`), enforcing RFC 9204 §4.4 semantic checks and updating [`QpackEncoder`] KRC and references." => pub fn feed_qpack_decoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> { self.ensure_open()?; self.encoder.feed_decoder_stream(buf) };
+            "Consumes `n` leading bytes from the outgoing QPACK decoder stream buffer." => pub(crate) fn consume_decoder_stream_bytes(&mut self, n: usize) { if n >= self.decoder_stream_out.len() { self.decoder_stream_out.clear(); } else if n > 0 { self.decoder_stream_out.drain(..n); } };
+            "Feeds QPACK encoder stream bytes (`0x02`) into the internal [`QpackDecoder`]." => pub fn feed_qpack_encoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> { self.ensure_app_data()?; self.qpack.feed_encoder_stream(buf) };
+            "Feeds QPACK decoder stream bytes (`0x03`), enforcing RFC 9204 §4.4 semantic checks and updating [`QpackEncoder`] KRC and references." => pub fn feed_qpack_decoder_stream(&mut self, buf: &[u8]) -> Result<usize, H3Error> { self.ensure_app_data()?; self.encoder.feed_decoder_stream(buf) };
             "Signals stream `FIN` on a bidirectional stream without an accompanying frame payload." => pub fn finish_request_stream(&mut self, stream_id: u64) -> Result<(), H3Error> { self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError); self.streams.finish_stream(stream_id, self.config.role, self.qpack.is_stream_blocked(stream_id)) };
             "Processes a peer stream reset (`RESET_STREAM` / `STOP_SENDING`), releasing state and returning [`H3Event::StreamReset`]." => pub fn on_stream_reset(&mut self, stream_id: u64, error_code: H3ErrorCode) -> H3Event<'static> { self.reset_request_stream(stream_id); H3Event::StreamReset { stream_id, error_code } };
-            "Releases state for a reset or aborted bidirectional stream, emitting QPACK `StreamCancellation` if blocked." => pub fn reset_request_stream(&mut self, stream_id: u64) { self.streams.abort_stream(stream_id, self.config.role, &mut self.qpack, &mut self.decoder_stream_out); };
+            "Releases state for a reset or aborted bidirectional stream, emitting QPACK `StreamCancellation` if blocked." => pub fn reset_request_stream(&mut self, stream_id: u64) { let cap = self.max_decoder_buf(); self.streams.abort_stream(stream_id, self.config.role, &mut self.qpack, &mut self.decoder_stream_out, cap); };
             "Releases stored RFC 9218 [`H3Priority`] metadata for `stream_id`." => pub fn clear_stream_priority(&mut self, stream_id: u64) { self.streams.clear_priority(stream_id); };
             "Drains the next QPACK-unblocked stream header block (if any), validating it and returning its [`H3Event`]." => pub fn poll_unblocked(&mut self) -> Option<Result<H3Event<'static>, H3Error>> { self.poll_unblocked_with_stream().map(|(_, res)| res) };
         }
 
-        #[doc = "Encodes `payload` into one or more bounded `DATA` frames (auto-chunked to `max_frame_payload_size`) into any [`ByteSink`]."] #[inline] pub fn encode_data<S: ByteSink + ?Sized>(&self, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
-            self.ensure_open()?; let max = self.config.max_frame_payload_size; if payload.len() <= max { return encode_h3_frame(&H3Frame::Data { payload }, out); }
-            bail_if!(max == 0, H3Error::FrameTooLarge); crate::write_atomic(out, |out| { for chunk in payload.chunks(max) { encode_h3_frame(&H3Frame::Data { payload: chunk }, out)?; } Ok(()) })
-        }
-        #[doc = "Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only)."] #[inline] pub fn encode_priority_update<S: ByteSink + ?Sized>(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut S) -> Result<usize, H3Error> { self.ensure_open()?; bail_if!(self.config.role == H3Role::Server, H3Error::FrameUnexpected); bail_if!(!is_push && (element_id & 0x03) != 0, H3Error::IdError); encode_h3_frame(&if is_push { H3Frame::PriorityUpdatePush { element_id, priority_field_value } } else { H3Frame::PriorityUpdateRequest { element_id, priority_field_value } }, out) }
+        #[doc = "Encodes `payload` into one or more bounded `DATA` frames (auto-chunked to `max_frame_payload_size`) into any [`ByteSink`]."] #[inline] pub fn encode_data<S: ByteSink + ?Sized>(&self, payload: &[u8], out: &mut S) -> Result<usize, H3Error> { self.ensure_open()?; let max = self.config.max_frame_payload_size; if payload.len() <= max { return encode_h3_frame(&H3Frame::Data { payload }, out); } bail_if!(max == 0, H3Error::FrameTooLarge); crate::write_atomic(out, |out| { for chunk in payload.chunks(max) { encode_h3_frame(&H3Frame::Data { payload: chunk }, out)?; } Ok(()) }) }
+        #[doc = "Encodes an RFC 9218 `PRIORITY_UPDATE` frame for a request or push stream into any [`ByteSink`] (client role only)."] #[inline] pub fn encode_priority_update<S: ByteSink + ?Sized>(&self, is_push: bool, element_id: u64, priority_field_value: &[u8], out: &mut S) -> Result<usize, H3Error> { self.ensure_app_data()?; bail_if!(self.config.role == H3Role::Server, H3Error::FrameUnexpected); bail_if!(!is_push && (element_id & 0x03) != 0, H3Error::IdError); encode_h3_frame(&if is_push { H3Frame::PriorityUpdatePush { element_id, priority_field_value } } else { H3Frame::PriorityUpdateRequest { element_id, priority_field_value } }, out) }
         fn apply_peer_settings(&mut self, settings: PeerSettings) { self.peer_settings = settings; self.encoder.set_max_blocked_streams(settings.qpack_blocked_streams); let peer_cap = usize::try_from(settings.qpack_max_table_capacity).unwrap_or(usize::MAX); self.encoder.set_max_table_capacity(peer_cap.min(self.config.qpack_max_table_capacity), None); self.encoder.set_peer_max_table_capacity(peer_cap); }
         #[doc = "Restores remembered 0-RTT [`PeerSettings`] prior to receiving the peer's 1-RTT `SETTINGS` frame per RFC 9114 §7.2.4.2."] pub fn restore_zero_rtt_settings(&mut self, remembered: PeerSettings) -> Result<(), H3Error> { self.ensure_open()?; bail_if!(self.remote_settings_received, H3Error::SettingsError); self.zero_rtt_peer_settings = Some(remembered); self.apply_peer_settings(remembered); Ok(()) }
-        #[doc = "Decodes an incoming RFC 9297 HTTP/3 Datagram, returning [`H3Event::Datagram`]."] pub fn feed_datagram<'a>(&self, buf: &'a [u8]) -> Result<H3Event<'a>, H3Error> { self.ensure_open()?; bail_if!(self.lifecycle.app_data_level().is_none(), H3Error::InvalidEncryptionState); bail_if!(!self.config.enable_h3_datagram || (self.remote_settings_received && !self.peer_settings.h3_datagram), H3Error::SettingsError); let (stream_id, payload) = decode_h3_datagram(buf)?; Ok(H3Event::Datagram { stream_id, payload }) }
-        #[doc = "Records and encodes a graceful `GOAWAY` frame for the local Control stream, enforcing monotonic non-increasing IDs."] pub fn encode_goaway<S: ByteSink + ?Sized>(&mut self, id: u64, out: &mut S) -> Result<usize, H3Error> { self.ensure_open()?; bail_if!((self.config.role == H3Role::Server && (id & 0x03) != 0) || self.local_goaway_id.is_some_and(|prev| id > prev), H3Error::IdError); let written = encode_h3_frame(&H3Frame::GoAway { id }, out)?; self.local_goaway_id = Some(id); Ok(written) }
+        #[doc = "Decodes an incoming RFC 9297 HTTP/3 Datagram, returning [`H3Event::Datagram`]."] pub fn feed_datagram<'a>(&self, buf: &'a [u8]) -> Result<H3Event<'a>, H3Error> { self.ensure_app_data()?; bail_if!(!self.config.enable_h3_datagram || (self.remote_settings_received && !self.peer_settings.h3_datagram), H3Error::SettingsError); let (stream_id, payload) = decode_h3_datagram(buf)?; Ok(H3Event::Datagram { stream_id, payload }) }
+        #[doc = "Records and encodes a graceful `GOAWAY` frame for the local Control stream, enforcing monotonic non-increasing IDs."] pub fn encode_goaway<S: ByteSink + ?Sized>(&mut self, id: u64, out: &mut S) -> Result<usize, H3Error> { self.ensure_app_data()?; bail_if!((self.config.role == H3Role::Server && (id & 0x03) != 0) || self.local_goaway_id.is_some_and(|prev| id > prev), H3Error::IdError); let written = encode_h3_frame(&H3Frame::GoAway { id }, out)?; self.local_goaway_id = Some(id); Ok(written) }
         #[doc = "Encodes RFC 9114 §5.2 Phase-1 graceful `GOAWAY` (`MAX_CLIENT_BIDI_STREAM_ID` on server, `MAX_VARINT` on client)."] pub fn encode_graceful_goaway_initial<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, H3Error> { self.encode_goaway(if self.config.role == H3Role::Server { MAX_CLIENT_BIDI_STREAM_ID } else { MAX_VARINT }, out) }
         #[doc = "Encodes RFC 9114 §5.2 Phase-2 graceful `GOAWAY` (`next_goaway_stream_id()` on server, `0` on client)."] pub fn encode_graceful_goaway_final<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, H3Error> { self.encode_goaway(if self.config.role == H3Role::Server { self.next_goaway_stream_id() } else { 0 }, out) }
 
@@ -198,34 +199,49 @@ compact_items! {
 
         #[inline] fn remove_stream(&mut self, id: u64) -> Option<RequestStreamState> { self.streams.remove(id, self.config.role, self.qpack.is_stream_blocked(id)) }
         #[inline] fn cleanup_stream_on_err(&mut self, sid: u64) { if self.streams.has_blocked(sid) { self.reset_request_stream(sid); } else { self.remove_stream(sid); } }
-        fn check_outbound_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&self, stream_id: u64, is_trailers: bool, headers: I) -> Result<(Option<RequestMethod>, Option<u64>, bool), H3Error> {
-            let is_client_req = !is_trailers && self.config.role == H3Role::Client;
-            bail_if!(is_client_req && self.peer_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
-            let (peer_max, mut total_size, mut sc) = (self.peer_settings.max_field_section_size, 0u64, QpackScratch::new());
-            for (k, v) in headers { total_size = total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32)); bail_if!(peer_max.is_some_and(|limit| total_size > limit), H3Error::FieldSectionTooLarge); sc.push(k, v); }
+        #[cold] #[inline(never)] fn check_outbound_headers_slow<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&self, stream_id: u64, is_trailers: bool, is_client_req: bool, headers: I) -> Result<(Option<RequestMethod>, Option<u64>, bool), H3Error> {
+            let mut sc = QpackScratch::new(); for (k, v) in headers { sc.push(k, v); }
             if is_trailers { validate_h3_trailers(&sc, &self.config.header_security)?; Ok((None, None, false)) }
             else if is_client_req { let cfg = self.config.header_security.with_allow_extended_connect(self.peer_settings.enable_connect_protocol); let head = validate_h3_request(&sc, &cfg)?; Ok((Some(head.request_method(&sc)), head.content_length, false)) }
             else { let head = validate_h3_response(&sc, &self.config.header_security)?; Ok((None, expected_response_body_len(head.status, head.content_length, self.streams.request_method(stream_id)), (100..200).contains(&head.status))) }
         }
+        #[inline] fn check_outbound_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])> + Clone>(&self, stream_id: u64, is_trailers: bool, headers: I) -> Result<(Option<RequestMethod>, Option<u64>, bool), H3Error> {
+            let is_client_req = !is_trailers && self.config.role == H3Role::Client; bail_if!(is_client_req && self.peer_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
+            let (peer_max, cfg, mut total_size, mut count, mut cl, mut in_reg, mut status, mut method, mut scheme, mut has_auth, mut has_path, mut ok) = (self.peer_settings.max_field_section_size, &self.config.header_security, 0u64, 0usize, None::<u64>, is_trailers, None::<u16>, None::<RequestMethod>, false, false, false, true);
+            for (k, v) in headers.clone() {
+                total_size = total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32)); bail_if!(peer_max.is_some_and(|limit| total_size > limit), H3Error::FieldSectionTooLarge); count += 1;
+                if !ok || count > cfg.max_headers || k.is_empty() || k.len() > cfg.max_name || v.len() > cfg.max_value { ok = false; continue; }
+                if !in_reg && k[0] == b':' {
+                    if is_client_req { match k { b":method" if method.is_none() => match v { b"GET" | b"POST" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH" => method = Some(RequestMethod::Other), b"HEAD" => method = Some(RequestMethod::Head), _ => ok = false }, b":scheme" if !scheme && (v == b"https" || v == b"http") => scheme = true, b":authority" if !has_auth && !v.is_empty() && v.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b':')) && v[0] != b'.' && v[0] != b'-' && v[v.len() - 1] != b'-' && v[v.len() - 1] != b':' => has_auth = true, b":path" if !has_path && !v.is_empty() && v[0] == b'/' && (v.len() == 1 || v[1] != b'/') && v.len() <= cfg.max_target && is_valid_strict_pchar(v) => has_path = true, _ => ok = false } }
+                    else if k == b":status" && status.is_none() && v.len() == 3 && v.iter().all(u8::is_ascii_digit) { let c = ((v[0] - b'0') as u16) * 100 + ((v[1] - b'0') as u16) * 10 + ((v[2] - b'0') as u16); if (100..=599).contains(&c) { status = Some(c); } else { ok = false; } } else { ok = false; }
+                    continue;
+                }
+                in_reg = true; if k[0] == b':' || !is_valid_strict_header_name(k) || !is_valid_strict_header_value(v) || is_forbidden_header_name(k) || k == b"te" || (is_trailers && is_forbidden_trailer_name(k)) || (is_client_req && k == b"host") { ok = false; continue; }
+                if !is_trailers && k == b"content-length" { if let Some(n) = parse_content_length(v).filter(|&n| n <= cfg.max_content_length && cl.is_none_or(|p| p == n)) { cl = Some(n); } else { ok = false; } }
+            }
+            if ok {
+                if is_trailers { return Ok((None, None, false)); }
+                if is_client_req { if let Some(m) = method && scheme && has_path && (has_auth || !cfg.require_authority_or_host) { return Ok((Some(m), cl, false)); } }
+                else if let Some(c) = status && !((c < 200 || c == 204) && cl.is_some()) { return Ok((None, expected_response_body_len(c, cl, self.streams.request_method(stream_id)), (100..200).contains(&c))); }
+            }
+            self.check_outbound_headers_slow(stream_id, is_trailers, is_client_req, headers)
+        }
         #[doc = "Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`]."] pub fn encode_local_control_stream<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
-            self.ensure_open()?;
-            crate::write_atomic(out, |out| {
+            self.ensure_app_data()?; crate::write_atomic(out, |out| {
                 UniStreamType::Control.encode(out)?;
                 let mut s = [H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: self.config.qpack_max_table_capacity as u64 }, H3Setting { id: H3SettingId::MaxFieldSectionSize, value: self.config.max_field_section_size as u64 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: self.config.qpack_blocked_streams }, H3Setting { id: H3SettingId::H3Datagram, value: 1 }, H3Setting { id: H3SettingId::H3Datagram, value: 1 }];
-                let mut len = 3; if self.config.enable_connect_protocol { s[len].id = H3SettingId::EnableConnectProtocol; len += 1; }
-                if self.config.enable_h3_datagram { len += 1; }
-                encode_h3_settings(&s[..len], out)?; Ok(())
+                let mut len = 3;
+                if self.config.enable_connect_protocol { s[len].id = H3SettingId::EnableConnectProtocol; len += 1; }
+                if self.config.enable_h3_datagram { len += 1; } encode_h3_settings(&s[..len], out)?; Ok(())
             })
         }
-        #[doc = "Registers a peer-initiated unidirectional stream by decoding its stream type VarInt."] pub fn open_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(UniStreamType, usize), H3Error> {
-            self.ensure_open()?; bail_if!((stream_id & 0x03) != if self.config.role == H3Role::Server { 0x02 } else { 0x03 }, H3Error::IdError);
-            let (stream_type, consumed) = UniStreamType::decode(buf)?; bail_if!(stream_type == UniStreamType::Push && self.config.role == H3Role::Server, H3Error::StreamCreationError);
-            let slot = match stream_type { UniStreamType::Control => Some(&mut self.control_stream_id), UniStreamType::QpackEncoder => Some(&mut self.qpack_encoder_stream_id), UniStreamType::QpackDecoder => Some(&mut self.qpack_decoder_stream_id), _ => None };
-            if let Some(slot) = slot { bail_if!(slot.is_some(), H3Error::DuplicateCriticalStream); *slot = Some(stream_id); } Ok((stream_type, consumed))
-        }
+        #[doc = "Registers a peer-initiated unidirectional stream by decoding its stream type VarInt."] pub fn open_uni_stream(&mut self, stream_id: u64, buf: &[u8]) -> Result<(UniStreamType, usize), H3Error> { self.ensure_app_data()?; bail_if!((stream_id & 0x03) != if self.config.role == H3Role::Server { 0x02 } else { 0x03 }, H3Error::IdError); let (stream_type, consumed) = UniStreamType::decode(buf)?; bail_if!(stream_type == UniStreamType::Push && self.config.role == H3Role::Server, H3Error::StreamCreationError); let slot = match stream_type { UniStreamType::Control => Some(&mut self.control_stream_id), UniStreamType::QpackEncoder => Some(&mut self.qpack_encoder_stream_id), UniStreamType::QpackDecoder => Some(&mut self.qpack_decoder_stream_id), _ => None }; if let Some(slot) = slot { bail_if!(slot.is_some(), H3Error::DuplicateCriticalStream); *slot = Some(stream_id); } Ok((stream_type, consumed)) }
         #[inline] fn note_control_frame(&mut self) -> Result<(), H3Error> { let next = self.control_frame_streak.saturating_add(1); bail_if!(next > self.config.max_control_frames, H3Error::ControlFrameLimitExceeded); self.control_frame_streak = next; Ok(()) }
         #[doc = "Processes a single HTTP/3 frame from the peer's Control stream (`0x00`), enforcing RFC 9114 §6.2.1 & role rules."] pub fn feed_control_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H3Event<'a>, usize), H3Error> {
-            self.ensure_open()?; let (frame, consumed) = parse_h3_frame(buf, self.config.max_frame_payload_size)?;
+            self.ensure_open()?;
+            let allow_init_client_settings = self.config.role == H3Role::Client && self.lifecycle.level() == EncryptionLevel::Initial && self.control_stream_id.is_none() && !self.remote_settings_received && buf.first() == Some(&0x04);
+            bail_if!(self.lifecycle.app_data_level().is_none() && !allow_init_client_settings, H3Error::InvalidEncryptionState);
+            let (frame, consumed) = parse_h3_frame(buf, self.config.max_frame_payload_size)?;
             let control_id = self.control_stream_id.unwrap_or(if self.config.role == H3Role::Server { 2 } else { 3 });
             if !self.remote_settings_received { let H3Frame::Settings { payload } = frame else { return Err(H3Error::MissingSettings) }; let settings = self.parse_and_apply_settings(payload)?; self.remote_settings_received = true; return Ok((H3Event::Settings(settings), consumed)); }
             self.note_control_frame()?;
@@ -260,10 +276,10 @@ compact_items! {
             let _ = self.scratch_mut(); let (stream_id, decode_res) = self.qpack.pop_unblocked_with_stream(self.scratch.as_deref_mut().unwrap())?;
             let meta = self.streams.pop_blocked(stream_id, self.qpack.is_stream_blocked(stream_id)).unwrap_or(BlockedStreamMeta { fin: false, level: self.lifecycle.app_data_level().unwrap_or(self.lifecycle.level()), is_trailers: false });
             let decode_err = decode_res.is_err(); let res = decode_res.and_then(|ric| self.finalize_decoded_headers(stream_id, ric, meta.fin, meta.level, meta.is_trailers, false));
-            if res.is_err() { let cancelled = self.streams.abort_stream(stream_id, self.config.role, &mut self.qpack, &mut self.decoder_stream_out); if decode_err && !cancelled { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(stream_id), &mut self.decoder_stream_out); } }
+            if res.is_err() { let cap = self.max_decoder_buf(); let cancelled = self.streams.abort_stream(stream_id, self.config.role, &mut self.qpack, &mut self.decoder_stream_out, cap); if decode_err && !cancelled { push_decoder_inst_bounded(QpackDecoderInstruction::StreamCancellation(stream_id), &mut self.decoder_stream_out, cap); } }
             Some((stream_id, res))
         }
-        #[inline(always)] fn check_bidi_stream(&self, stream_id: u64) -> Result<EncryptionLevel, H3Error> { self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError); self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState) }
+        #[inline(always)] fn check_bidi_stream(&self, stream_id: u64) -> Result<EncryptionLevel, H3Error> { let level = self.ensure_app_data()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError); Ok(level) }
         #[doc = "Processes a single HTTP/3 frame from a client-initiated bidirectional stream (`stream_id % 4 == 0`)."] #[inline] pub fn feed_request_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
             let level = self.check_bidi_stream(stream_id)?;
             if buf.len() >= 2 && buf[0] <= 1 && buf[1] < 0x80 {
@@ -290,27 +306,15 @@ compact_items! {
         #[doc = "Delivers an incremental `DATA` frame payload chunk on a bidirectional stream without buffering the full frame."] #[inline] pub fn feed_request_data_chunk<'a>(&mut self, stream_id: u64, data: &'a [u8], fin: bool) -> Result<H3Event<'a>, H3Error> { let _ = self.check_bidi_stream(stream_id)?; self.handle_request_data(stream_id, data, fin)?; Ok(H3Event::Data { stream_id, data, fin }) }
         #[doc = "Client-role alias for [`Self::feed_request_frame`] to process incoming response `HEADERS`/`DATA`/trailers frames."] #[inline] pub fn feed_response_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> { self.feed_request_frame(stream_id, buf, fin) }
 
-        #[cold] #[inline(never)] fn check_blocked_stream_trailers(&self, stream_id: u64) -> Result<bool, H3Error> {
-            let q = self.streams.blocked_queue(stream_id).unwrap();
-            bail_if!(q.back().is_some_and(|m| m.fin) || q.iter().any(|m| m.is_trailers) || self.streams.get(stream_id).is_some_and(|e| e.is_connect_tunnel), H3Error::FrameUnexpected);
-            Ok(self.config.role == H3Role::Server || self.streams.get(stream_id).is_some_and(|e| !e.awaiting_final_response))
-        }
-        #[cold] #[inline(never)] fn check_existing_stream_trailers(&mut self, stream_id: u64) -> Result<bool, H3Error> {
-            let entry = self.streams.get(stream_id).unwrap();
-            if entry.trailers_received || entry.trailers_pending || entry.is_connect_tunnel { if entry.trailers_pending { self.reset_request_stream(stream_id); } else { self.remove_stream(stream_id); } return Err(H3Error::FrameUnexpected); }
-            Ok(!entry.awaiting_final_response)
-        }
+        #[cold] #[inline(never)] fn check_blocked_stream_trailers(&self, stream_id: u64) -> Result<bool, H3Error> { let q = self.streams.blocked_queue(stream_id).unwrap(); bail_if!(q.back().is_some_and(|m| m.fin) || q.iter().any(|m| m.is_trailers) || self.streams.get(stream_id).is_some_and(|e| e.is_connect_tunnel), H3Error::FrameUnexpected); Ok(self.config.role == H3Role::Server || self.streams.get(stream_id).is_some_and(|e| !e.awaiting_final_response)) }
+        #[cold] #[inline(never)] fn check_existing_stream_trailers(&mut self, stream_id: u64) -> Result<bool, H3Error> { let entry = self.streams.get(stream_id).unwrap(); if entry.trailers_received || entry.trailers_pending || entry.is_connect_tunnel { if entry.trailers_pending { self.reset_request_stream(stream_id); } else { self.remove_stream(stream_id); } return Err(H3Error::FrameUnexpected); } Ok(!entry.awaiting_final_response) }
         #[cold] #[inline(never)] fn record_blocked_headers<'a>(&mut self, stream_id: u64, fin: bool, level: EncryptionLevel, is_trailers: bool) -> H3Event<'a> {
             if self.config.role == H3Role::Server && !is_trailers { self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id))); }
-            if is_trailers && let Some(e) = self.streams.get_mut(stream_id) { e.trailers_pending = true; }
-            self.streams.push_blocked(stream_id, BlockedStreamMeta { fin, level, is_trailers }); H3Event::HeadersBlocked { stream_id }
+            if is_trailers && let Some(e) = self.streams.get_mut(stream_id) { e.trailers_pending = true; } self.streams.push_blocked(stream_id, BlockedStreamMeta { fin, level, is_trailers }); H3Event::HeadersBlocked { stream_id }
         }
-        #[cold] #[inline(never)] fn emit_section_ack_cold(&mut self, stream_id: u64) { encode_decoder_instruction(QpackDecoderInstruction::SectionAck(stream_id), &mut self.decoder_stream_out); }
+        #[cold] #[inline(never)] fn emit_section_ack_cold(&mut self, stream_id: u64) -> Result<(), H3Error> { let cap = self.max_decoder_buf(); bail_if!(!push_decoder_inst_bounded(QpackDecoderInstruction::SectionAck(stream_id), &mut self.decoder_stream_out, cap), H3Error::FrameTooLarge); Ok(()) }
         #[cold] #[inline(never)] fn record_header_priority_cold(&mut self, stream_id: u64, prio_span: marbhttp_header_secure::Span) { if let Some(prio) = H3Priority::parse(prio_span.as_slice(self.header_scratch().buffer())) { let cap = self.metadata_cap(); self.streams.record_priority(stream_id, prio, false, cap, self.qpack.is_stream_blocked(stream_id)); } }
-        #[cold] #[inline(never)] fn finalize_trailers<'a>(&mut self, stream_id: u64, fin: bool) -> Result<H3Event<'a>, H3Error> {
-            let res = if !self.streams.has_active(stream_id) { Err(H3Error::FrameUnexpected) } else { validate_h3_trailers(self.header_scratch(), &self.config.header_security).and_then(|()| { if let Some(e) = self.streams.get_mut(stream_id) { bail_if!(e.trailers_received || e.is_connect_tunnel, H3Error::FrameUnexpected); e.body.finish()?; (e.trailers_pending, e.trailers_received) = (false, true); } Ok(()) }) };
-            if res.is_err() || fin { self.remove_stream(stream_id); } res?; Ok(H3Event::Trailers { stream_id })
-        }
+        #[cold] #[inline(never)] fn finalize_trailers<'a>(&mut self, stream_id: u64, fin: bool) -> Result<H3Event<'a>, H3Error> { let res = if !self.streams.has_active(stream_id) { Err(H3Error::FrameUnexpected) } else { validate_h3_trailers(self.header_scratch(), &self.config.header_security).and_then(|()| { if let Some(e) = self.streams.get_mut(stream_id) { bail_if!(e.trailers_received || e.is_connect_tunnel, H3Error::FrameUnexpected); e.body.finish()?; (e.trailers_pending, e.trailers_received) = (false, true); } Ok(()) }) }; if res.is_err() || fin { self.remove_stream(stream_id); } res?; Ok(H3Event::Trailers { stream_id }) }
         #[cold] #[inline(never)] fn finalize_client_response<'a>(&mut self, stream_id: u64, fin: bool) -> Result<H3Event<'a>, H3Error> {
             if self.streams.get(stream_id).is_some_and(|e| !e.awaiting_final_response) { return self.finalize_trailers(stream_id, fin); }
             let head = validate_h3_response(self.header_scratch(), &self.config.header_security).inspect_err(|_| { self.remove_stream(stream_id); })?;
@@ -339,7 +343,7 @@ compact_items! {
             self.finalize_decoded_headers(stream_id, ric, fin, level, is_trailers, is_new)
         }
         #[inline] fn finalize_decoded_headers<'a>(&mut self, stream_id: u64, ric: u64, fin: bool, level: EncryptionLevel, is_trailers: bool, is_new: bool) -> Result<H3Event<'a>, H3Error> {
-            if ric > 0 { self.emit_section_ack_cold(stream_id); }
+            if ric > 0 { self.emit_section_ack_cold(stream_id)?; }
             if is_trailers { return self.finalize_trailers(stream_id, fin); }
             if self.config.role == H3Role::Client { return self.finalize_client_response(stream_id, fin); }
             if !is_new { bail_if!(self.streams.has_active(stream_id), H3Error::FrameUnexpected); }

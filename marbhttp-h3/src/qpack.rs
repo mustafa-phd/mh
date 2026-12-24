@@ -78,21 +78,18 @@ compact_items! {
         }
         StaticData { blob, meta, spans, regular_mask_lo, exact_ht, name_ht }
     };
-    #[inline(always)] pub(crate) fn static_exact_lookup_hashed(pair_hash: u64, name: &[u8], value: &[u8]) -> Option<usize> { let mut h_ex = (pair_hash >> 56) as usize; loop { let slot = STATIC.exact_ht[h_ex]; if slot == 0 { return None; } let idx = (slot - 1) as usize; if QPACK_STATIC_TABLE[idx] == (name, value) { return Some(idx); } h_ex = (h_ex + 1) & 255; } }
+    #[inline(always)] pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
+        let n = a.len(); if n != b.len() { return false; }
+        if n >= 8 { if read_u64_ne(a, 0) != read_u64_ne(b, 0) || read_u64_ne(a, n - 8) != read_u64_ne(b, n - 8) { return false; } let mut i = 8; while i + 8 < n { if read_u64_ne(a, i) != read_u64_ne(b, i) { return false; } i += 8; } return true; }
+        if n >= 4 { return read_u32_ne(a, 0) == read_u32_ne(b, 0) && read_u32_ne(a, n - 4) == read_u32_ne(b, n - 4); }
+        match n { 0 => true, 1 => a[0] == b[0], 2 => a[0] == b[0] && a[1] == b[1], _ => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] }
+    }
+    #[inline(always)] pub(crate) fn static_exact_lookup_hashed(pair_hash: u64, name: &[u8], value: &[u8]) -> Option<usize> { let mut h_ex = (pair_hash >> 56) as usize; loop { let slot = STATIC.exact_ht[h_ex]; if slot == 0 { return None; } let idx = (slot - 1) as usize; let (sn, sv) = QPACK_STATIC_TABLE[idx]; if eq_bytes_fast(sn, name) && eq_bytes_fast(sv, value) { return Some(idx); } h_ex = (h_ex + 1) & 255; } }
     #[doc = "O(1) lookup of an RFC 9204 static table entry by 0-based index (`0..=98`)."] #[inline(always)] pub fn static_entry(idx: u64) -> Option<(&'static [u8], &'static [u8])> { (idx < QPACK_STATIC_TABLE.len() as u64).then(|| QPACK_STATIC_TABLE[idx as usize]) }
     #[doc = "Searches the QPACK static table for `(name, value)`, returning `(index, exact_value_match)`."] #[inline] pub fn static_lookup(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
         if name.len() < 3 { return None; }
         if name[0] == b':' {
-            return match name.len() {
-                5 if name == b":path" => Some((1, value == b"/")),
-                7 => match name[1] {
-                    b'm' if name == b":method" => Some(match value { b"GET" => (17, true), b"POST" => (20, true), b"HEAD" => (18, true), b"PUT" => (21, true), b"DELETE" => (16, true), b"OPTIONS" => (19, true), b"CONNECT" => (15, true), _ => (15, false) }),
-                    b's' if name == b":scheme" => Some(match value { b"https" => (23, true), b"http" => (22, true), _ => (22, false) }),
-                    b's' if name == b":status" => Some(match value { b"200" => (25, true), b"304" => (26, true), b"404" => (27, true), b"503" => (28, true), b"103" => (24, true), b"100" => (63, true), b"204" => (64, true), b"206" => (65, true), b"302" => (66, true), b"400" => (67, true), b"403" => (68, true), b"421" => (69, true), b"425" => (70, true), b"500" => (71, true), _ => (24, false) }),
-                    _ => None,
-                },
-                10 if name == b":authority" => Some((0, value.is_empty())), _ => None,
-            };
+            return match name.len() { 5 if name == b":path" => Some((1, value == b"/")), 7 => match name[1] { b'm' if name == b":method" => Some(match value { b"GET" => (17, true), b"POST" => (20, true), b"HEAD" => (18, true), b"PUT" => (21, true), b"DELETE" => (16, true), b"OPTIONS" => (19, true), b"CONNECT" => (15, true), _ => (15, false) }), b's' if name == b":scheme" => Some(match value { b"https" => (23, true), b"http" => (22, true), _ => (22, false) }), b's' if name == b":status" => Some(match value { b"200" => (25, true), b"304" => (26, true), b"404" => (27, true), b"503" => (28, true), b"103" => (24, true), b"100" => (63, true), b"204" => (64, true), b"206" => (65, true), b"302" => (66, true), b"400" => (67, true), b"403" => (68, true), b"421" => (69, true), b"425" => (70, true), b"500" => (71, true), _ => (24, false) }), _ => None }, 10 if name == b":authority" => Some((0, value.is_empty())), _ => None };
         }
         let mut h_nm = (fast_hash_slice(name) >> 56) as usize;
         let (first_idx, multi) = loop { let slot = STATIC.name_ht[h_nm]; if slot == 0 { return None; } let idx = ((slot & 0x7f) - 1) as usize; let (sn, sv) = QPACK_STATIC_TABLE[idx]; if sn == name { if sv == value { return Some((idx, true)); } break (idx, (slot & 0x80) != 0); } h_nm = (h_nm + 1) & 255; };
@@ -127,17 +124,8 @@ compact_items! {
         #[doc = "Returns `true` if no headers are stored."] #[inline(always)] pub fn is_empty(&self) -> bool { self.len() == 0 }
         #[doc = "Returns validation provenance bitmasks `(valid_name_mask, valid_val_mask)`."] #[inline(always)] pub const fn static_masks(&self) -> (u64, u64) { if self.fast_hdr_len != 0 { (self.fast_prov & 0xFFFF, (self.fast_prov >> 16) & 0xFFFF) } else if self.static_len != 0 { let m = self.static_mask as u64; (m, m) } else { self.block.static_masks() } }
         #[doc = "Returns full per-header validation provenance bitmasks for zero-rescan validation."] #[inline(always)] pub const fn validation_provenance(&self) -> ValidationProvenance { if self.fast_hdr_len != 0 { let p = self.fast_prov; ValidationProvenance { valid_name: p & 0xFFFF, valid_value: (p >> 16) & 0xFFFF, non_forbidden: (p >> 32) & 0xFFFF, valid_pchar: p >> 48 } } else if self.static_len != 0 { let m = self.static_mask as u64; ValidationProvenance { valid_name: m, valid_value: m, non_forbidden: m, valid_pchar: 0 } } else { self.block.validation_provenance() } }
-        #[inline(always)] fn is_simple_ascii_host(s: &[u8]) -> bool {
-            let n = s.len(); if n == 0 || n > 253 { return false; } let (mut prev_dot, mut has_alpha, mut label_len) = (true, false, 0usize);
-            for &b in s { if b == b'.' { if prev_dot || label_len > 63 { return false; } (prev_dot, label_len) = (true, 0); } else if b.is_ascii_lowercase() || b.is_ascii_digit() { has_alpha |= b.is_ascii_lowercase(); prev_dot = false; label_len += 1; } else if b == b'-' && !prev_dot { label_len += 1; } else { return false; } }
-            has_alpha && !prev_dot && label_len <= 63 && s[n - 1] != b'-'
-        }
-        #[inline(always)] pub(crate) fn try_fast_request(&self, cfg: &marbhttp_header_secure::SecureConfig) -> Option<marbhttp_header_secure::binary_http::BinaryRequestHead> {
-            if !self.fast_req.valid { return None; } let (f, hdr_len, fast) = (self.fast_req, self.fast_hdr_len as usize, self.fast.as_deref()?);
-            if hdr_len > cfg.max_headers || (f.max_name_len as usize) > cfg.max_name || (fast.buf_len - STATIC_BLOB_LEN).max(MAX_STATIC_VAL_LEN) > cfg.max_value || (f.path.len as usize) > cfg.max_target { return None; }
-            let content_length = if f.has_cl { Some(parse_content_length(f.cl.as_slice(&fast.buf[..fast.buf_len])).filter(|&v| v <= cfg.max_content_length)?) } else { None };
-            Some(marbhttp_header_secure::binary_http::BinaryRequestHead { method: f.method, scheme: Some(f.scheme), authority: Some(f.authority), path: Some(f.path), protocol: None, host: None, priority: None, content_length, regular_start: f.regular_start as usize, header_count: hdr_len })
-        }
+        #[inline(always)] fn is_simple_ascii_host(s: &[u8]) -> bool { let n = s.len(); if n == 0 || n > 253 { return false; } let (mut prev_dot, mut has_alpha, mut label_len) = (true, false, 0usize); for &b in s { if b == b'.' { if prev_dot || label_len > 63 { return false; } (prev_dot, label_len) = (true, 0); } else if b.is_ascii_lowercase() || b.is_ascii_digit() { has_alpha |= b.is_ascii_lowercase(); prev_dot = false; label_len += 1; } else if b == b'-' && !prev_dot { label_len += 1; } else { return false; } } has_alpha && !prev_dot && label_len <= 63 && s[n - 1] != b'-' }
+        #[inline(always)] pub(crate) fn try_fast_request(&self, cfg: &marbhttp_header_secure::SecureConfig) -> Option<marbhttp_header_secure::binary_http::BinaryRequestHead> { let (f, hdr_len, fast) = (self.fast_req, self.fast_hdr_len as usize, if self.fast_req.valid { self.fast.as_deref()? } else { return None }); if hdr_len > cfg.max_headers || (f.max_name_len as usize) > cfg.max_name || (fast.buf_len - STATIC_BLOB_LEN).max(MAX_STATIC_VAL_LEN) > cfg.max_value || (f.path.len as usize) > cfg.max_target { return None; } let content_length = if f.has_cl { Some(parse_content_length(f.cl.as_slice(&fast.buf[..fast.buf_len])).filter(|&v| v <= cfg.max_content_length)?) } else { None }; Some(marbhttp_header_secure::binary_http::BinaryRequestHead { method: f.method, scheme: Some(f.scheme), authority: Some(f.authority), path: Some(f.path), protocol: None, host: None, priority: None, content_length, regular_start: f.regular_start as usize, header_count: hdr_len }) }
         #[doc = "Returns `true` if the decoded header at `index` had the never-indexed flag set."] #[inline] pub fn is_never_indexed(&self, index: usize) -> bool { self.fast_hdr_len == 0 && self.static_len == 0 && self.block.is_never_indexed(index) }
         #[doc = "Returns `(name, value)` byte slices for header `index`."] #[inline] pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> { let (h, buf) = (self.headers().get(index)?, self.buffer()); Some((h.name.as_slice(buf), h.value.as_slice(buf))) }
         #[doc = "Iterates over decoded `(name, value)` byte slices."] #[inline] pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> { let buf = self.buffer(); self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf))) }
@@ -179,24 +167,24 @@ impl QpackDynamicTable {
         #[inline(always)] pub(crate) fn add_ref(&mut self, abs_idx: u64) { if let Some(m) = self.arena.meta_mut_absolute(abs_idx) { *m = (*m & SAFE_META_MASK) | ((*m & REF_COUNT_MASK).saturating_add(1).min(REF_COUNT_MASK)); } }
         #[inline(always)] pub(crate) fn release_ref(&mut self, abs_idx: u64) { if let Some(m) = self.arena.meta_mut_absolute(abs_idx) { *m = (*m & SAFE_META_MASK) | (*m & REF_COUNT_MASK).saturating_sub(1); } }
         #[inline] pub(crate) fn try_set_max_capacity(&mut self, max_capacity: usize) -> bool { let prev = self.max_capacity; self.max_capacity = max_capacity; if self.set_capacity(max_capacity).is_err() { self.max_capacity = prev; return false; } true }
-        #[doc = "Updates the active table capacity, evicting oldest entries as needed (RFC 9204 §3.2.2 forbids evicting referenced entries)."] pub fn set_capacity(&mut self, new_capacity: usize) -> Result<(), H3Error> {
-            bail_if!(new_capacity > self.max_capacity, H3Error::QpackTableCapacityExceeded);
-            if new_capacity < self.size() { let mut rem = self.size(); for e in self.arena.iter_oldest_to_newest() { if rem <= new_capacity { break; } bail_if!((e.meta & REF_COUNT_MASK) > 0, H3Error::QpackEncoderStreamError); rem -= e.size(); } }
-            self.arena.set_capacity(new_capacity); if self.indexed && self.arena.is_empty() { self.exact_index.clear(); self.name_index.clear(); } Ok(())
-        }
+        #[doc = "Updates the active table capacity, evicting oldest entries as needed (RFC 9204 §3.2.2 forbids evicting referenced entries)."] pub fn set_capacity(&mut self, new_capacity: usize) -> Result<(), H3Error> { bail_if!(new_capacity > self.max_capacity, H3Error::QpackTableCapacityExceeded); if new_capacity < self.size() { let mut rem = self.size(); for e in self.arena.iter_oldest_to_newest() { if rem <= new_capacity { break; } bail_if!((e.meta & REF_COUNT_MASK) > 0, H3Error::QpackEncoderStreamError); rem -= e.size(); } } self.arena.set_capacity(new_capacity); if self.indexed && self.arena.is_empty() { self.exact_index.clear(); self.name_index.clear(); } Ok(()) }
         #[inline] fn index_entry(&mut self, abs_idx: u64) { if self.indexed && let Some((name, val)) = self.arena.get_absolute(abs_idx) { let tag = abs_idx + 1; self.exact_index.insert(fast_hash_pair(name, val) as usize, tag); self.name_index.insert(fast_hash_slice(name) as usize, tag); } }
         #[inline] fn insert_with_meta(&mut self, name: &[u8], value: &[u8], meta: u32) -> Result<u64, H3Error> { let abs = self.arena.insert(name, value, meta, false).ok_or(H3Error::QpackEncoderStreamError)?; self.index_entry(abs); Ok(abs) }
         #[inline] fn val_meta(is_path: bool, value: &[u8]) -> u32 { (if is_valid_strict_header_value(value) { SAFE_VAL_BIT } else { 0 }) | (if is_path && is_valid_strict_pchar(value) { SAFE_PCHAR_BIT } else { 0 }) }
         #[doc = "Inserts `(name, value)` into the dynamic table, returning its absolute index."] pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<u64, H3Error> { self.insert_with_meta(name, value, if is_valid_strict_header_name(name) { SAFE_STATIC_NAME_BIT | if !is_forbidden_header_name(name) && name != b"te" { SAFE_NON_FORBIDDEN_BIT } else { 0 } } else { 0 } | Self::val_meta(name == b":path", value)) }
         #[inline] pub(crate) fn insert_unvalidated_hashed(&mut self, name: &[u8], value: &[u8], pair_hash: u64) -> Result<u64, H3Error> { let abs = self.arena.insert(name, value, 0, false).ok_or(H3Error::QpackEncoderStreamError)?; if self.indexed { let tag = abs + 1; self.exact_index.insert(pair_hash as usize, tag); self.name_index.insert(fast_hash_slice(name) as usize, tag); } Ok(abs) }
         fn insert_static_name(&mut self, name: &[u8], value: &[u8], is_safe_regular: bool, is_path: bool) -> Result<u64, H3Error> { self.insert_with_meta(name, value, if is_safe_regular { SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT } else { 0 } | Self::val_meta(is_path, value)) }
-        pub(crate) fn insert_from_self(&mut self, rel_idx: u64, override_val: Option<&[u8]>) -> Result<u64, H3Error> {
-            let src_entry = self.insert_count().checked_sub(rel_idx.checked_add(1).ok_or(H3Error::QpackEncoderStreamError)?).and_then(|a| self.arena.get_absolute_meta(a));
-            let src_meta = src_entry.map_or(0, |e| e.meta & SAFE_META_MASK);
-            let meta = match override_val { Some(v) => (src_meta & (SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT)) | Self::val_meta(src_entry.is_some_and(|e| &self.arena.buffer()[e.off as usize..e.off as usize + e.name_len as usize] == b":path"), v), None => src_meta };
-            let abs = self.arena.insert_from_self(rel_idx, override_val, meta).ok_or(H3Error::QpackEncoderStreamError)?; self.index_entry(abs); Ok(abs)
-        }
+        pub(crate) fn insert_from_self(&mut self, rel_idx: u64, override_val: Option<&[u8]>) -> Result<u64, H3Error> { let src_entry = self.insert_count().checked_sub(rel_idx.checked_add(1).ok_or(H3Error::QpackEncoderStreamError)?).and_then(|a| self.arena.get_absolute_meta(a)); let src_meta = src_entry.map_or(0, |e| e.meta & SAFE_META_MASK); let meta = match override_val { Some(v) => (src_meta & (SAFE_STATIC_NAME_BIT | SAFE_NON_FORBIDDEN_BIT)) | Self::val_meta(src_entry.is_some_and(|e| &self.arena.buffer()[e.off as usize..e.off as usize + e.name_len as usize] == b":path"), v), None => src_meta }; let abs = self.arena.insert_from_self(rel_idx, override_val, meta).ok_or(H3Error::QpackEncoderStreamError)?; self.index_entry(abs); Ok(abs) }
         #[inline] pub(crate) fn would_evict(&self, entry_size: usize, min_abs: u64) -> bool { if self.size().saturating_add(entry_size) <= self.capacity() { return false; } let (target, mut rem, mut next_drop) = (self.capacity() - entry_size, self.size(), self.dropped_count()); for e in self.arena.iter_oldest_to_newest() { if rem <= target { break; } else if (e.meta & REF_COUNT_MASK) > 0 || next_drop >= min_abs { return true; } rem -= e.size(); next_drop += 1; } next_drop > min_abs }
+        #[inline(always)] pub(crate) fn plan_warm_headers(&self, headers: &[(&[u8], &[u8])], plans: &mut [u64; 16], max_abs: u64, drain_before: u64, sens_mask: u128) -> Option<u64> {
+            let (dropped, (entries, buf, head, _)) = (self.dropped_count(), self.arena.ring_parts()); let (mask, mut ric) = (entries.len().wrapping_sub(1), 0u64);
+            for (slot, &(name, value)) in plans[..headers.len()].iter_mut().zip(headers) {
+                let h = fast_hash_pair(name, value); if let Some(s) = static_exact_lookup_hashed(h, name, value) { if ((sens_mask >> s) & 1) != 0 { return None; } *slot = (1u64 << 63) | (s as u64); continue; }
+                if max_abs <= dropped { return None; } let mut found = None;
+                for tag in self.exact_index.get(h as usize) { if tag == 0 { break; } let abs = tag - 1; if abs >= dropped && abs < max_abs { let e = entries[head.wrapping_add((abs - dropped) as usize) & mask]; let s = e.off as usize; if (e.name_len as usize) == name.len() && (e.val_len as usize) == value.len() && eq_bytes_fast(&buf[s..s + name.len()], name) && eq_bytes_fast(&buf[s + name.len()..s + name.len() + value.len()], value) { found = (abs >= drain_before).then_some(abs); break; } } }
+                let abs = found?; (ric, *slot) = (ric.max(abs + 1), abs);
+            } Some(ric)
+        }
         #[inline(always)] pub(crate) fn find_exact_fast_hashed(&self, pair_hash: u64, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> { let dropped = self.dropped_count(); if max_abs_exclusive <= dropped { return None; } for tag in self.exact_index.get(pair_hash as usize) { if tag == 0 { break; } let abs = tag - 1; if abs >= dropped && abs < max_abs_exclusive && self.matches_exact(abs, name, value) { return Some(abs); } } None }
         #[inline(always)] pub(crate) fn find_exact_fast(&self, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> { self.find_exact_fast_hashed(fast_hash_pair(name, value), name, value, max_abs_exclusive) }
         #[inline(always)] pub(crate) fn find_name_fast(&self, name: &[u8], max_abs_exclusive: u64) -> Option<u64> { let dropped = self.dropped_count(); if max_abs_exclusive <= dropped { return None; } for tag in self.name_index.get(fast_hash_slice(name) as usize) { if tag == 0 { break; } let abs = tag - 1; if abs >= dropped && abs < max_abs_exclusive && self.matches_name(abs, name) { return Some(abs); } } None }
@@ -205,8 +193,7 @@ impl QpackDynamicTable {
             if self.is_empty() { return None; }
             if !self.indexed {
                 let mut name_hit = None;
-                for rel in 0..self.len() { let abs = self.insert_count() - 1 - rel as u64; if self.matches_exact(abs, name, value) { return Some((abs, true)); }
-                    if name_hit.is_none() && self.matches_name(abs, name) { name_hit = Some(abs); } }
+                for rel in 0..self.len() { let abs = self.insert_count() - 1 - rel as u64; if self.matches_exact(abs, name, value) { return Some((abs, true)); } else if name_hit.is_none() && self.matches_name(abs, name) { name_hit = Some(abs); } }
                 return name_hit.map(|a| (a, false));
             }
             if let Some(abs) = self.find_exact_fast(name, value, u64::MAX) { return Some((abs, true)); }
@@ -403,7 +390,7 @@ impl QpackDecoder {
             else { let (post_idx, n) = decode_prefixed_int(cur, 3).map_err(Self::map_int_err)?; (false, base.checked_add(post_idx).ok_or(H3Error::QpackDecompressionFailed)?, n, 0x08u8) };
             let (padded, off, total, nl, meta) = self.dynamic.get_padded_abs(abs, tracker.ric).ok_or(H3Error::QpackDecompressionFailed)?; tracker.record(abs);
             if is_idx { Self::account_size(section_size, nl, total - nl, max_size)?; scratch.block_used = true; scratch.block.push_packed_pair_padded(padded, off, total, nl, Self::meta_to_prov_flags(meta)); Ok(n1) }
-            else { Ok(n1 + Self::decode_named_literal_padded(padded, (off, nl), Self::meta_to_prov_flags(meta) | if (b & never_bit) != 0 { PROV_NEVER_INDEXED } else { 0 }, &cur[n1..], scratch, section_size, max_size)?) }
+            else { Ok(n1 + Self::decode_named_literal_padded(padded, (off, nl), (Self::meta_to_prov_flags(meta) & (PROV_VALID_NAME | PROV_NON_FORBIDDEN)) | if (b & never_bit) != 0 { PROV_NEVER_INDEXED } else { 0 }, &cur[n1..], scratch, section_size, max_size)?) }
         }
         #[doc = "Decodes a QPACK-encoded HTTP/3 field section into `scratch`, returning `Required Insert Count`."] #[inline] pub fn decode_field_section(&mut self, block: &[u8], scratch: &mut QpackScratch, max_field_section_size: usize) -> Result<u64, H3Error> {
             bail_if!(block.len() < 2, H3Error::QpackDecompressionFailed);
