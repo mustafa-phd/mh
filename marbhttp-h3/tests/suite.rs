@@ -2012,6 +2012,174 @@ fn cycle18_wave2b_priority_non_exhaustive_derives_and_slicesink_rollback() {
     check_prefix_rollback(&|c, s| c.encode_trailers_with_modes(0, &trl_modes, s, None));
 }
 
+#[test]
+fn qpack_fast_huffman_and_unindexed_decoder_table_regressions() {
+    // 1) 13-bit fast Huffman parity across short, long, OWS, non-ASCII fallback, and invalid padding.
+    let mut enc = QpackEncoder::new(0, true);
+    let hdrs: &[(&[u8], &[u8])] = &[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"api.example.com"),
+        (b":path", b"/v1/orders/2026/summary?limit=50&currency=USD"),
+        (b"x-short", b"ok"),
+        (b"x-long", b"abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;="),
+        (b"x-high-bit", b"latin1-\xe9-\xff"),
+    ];
+    let mut wire = Vec::new();
+    enc.encode_field_section(hdrs, &mut wire, None);
+    let (mut dec, mut sc) = (QpackDecoder::new(4096, 0), QpackScratch::new());
+    assert_eq!(dec.decode_field_section(&wire, &mut sc, 65_536).unwrap(), 0);
+    assert_eq!(sc.len(), hdrs.len());
+    for (i, &(k, v)) in hdrs.iter().enumerate() {
+        assert_eq!(sc.get(i), Some((k, v)));
+    }
+    // OWS value must still be rejected by RFC 9114 validation (never false-accepted by fast_req).
+    let mut ows_wire = Vec::new();
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-ows", b" bad ")], &mut ows_wire, None);
+    dec.decode_field_section(&ows_wire, &mut sc, 65_536).unwrap();
+    assert!(validate_h3_request(&sc, &SecureConfig::new()).is_err());
+    // Invalid Huffman padding (non-1 trailing bits) must fail with InvalidHuffman.
+    let bad_huff = [0x00, 0x00, 0x5f, 0x00, 0x81, 0x00]; // static name 15, 1-byte Huffman 0x00 (all 0s -> invalid pad)
+    assert_eq!(dec.decode_field_section(&bad_huff, &mut sc, 65_536), Err(H3Error::InvalidHuffman));
+
+    // 2) QpackDecoder unindexed dynamic table + zero-Vec-alloc feed_encoder_stream (static, dyn, literal, duplicate, raw & Huffman).
+    let mut enc_stream = Vec::new();
+    encode_encoder_instruction(&QpackEncoderInstruction::SetDynamicTableCapacity(2048), true, &mut enc_stream);
+    encode_encoder_instruction(&QpackEncoderInstruction::InsertWithNameRef { is_static: true, name_index: 0, value: b"dyn.example.com".to_vec() }, true, &mut enc_stream);
+    encode_encoder_instruction(&QpackEncoderInstruction::InsertWithLiteralName { name: b"x-custom-huff".to_vec(), value: b"val-huff-123".to_vec() }, true, &mut enc_stream);
+    encode_encoder_instruction(&QpackEncoderInstruction::InsertWithLiteralName { name: b"x-custom-raw".to_vec(), value: b"val-raw-456".to_vec() }, false, &mut enc_stream);
+    encode_encoder_instruction(&QpackEncoderInstruction::InsertWithNameRef { is_static: false, name_index: 1, value: b"val-dyn-ref".to_vec() }, true, &mut enc_stream);
+    encode_encoder_instruction(&QpackEncoderInstruction::Duplicate(0), true, &mut enc_stream);
+    let mut dyn_dec = QpackDecoder::new(2048, 0);
+    assert_eq!(dyn_dec.feed_encoder_stream(&enc_stream).unwrap(), enc_stream.len());
+    assert_eq!(dyn_dec.dynamic_table().insert_count(), 5);
+    assert_eq!(dyn_dec.dynamic_table().get_absolute(0), Some((b":authority".as_slice(), b"dyn.example.com".as_slice())));
+    assert_eq!(dyn_dec.dynamic_table().get_absolute(1), Some((b"x-custom-huff".as_slice(), b"val-huff-123".as_slice())));
+    assert_eq!(dyn_dec.dynamic_table().get_absolute(2), Some((b"x-custom-raw".as_slice(), b"val-raw-456".as_slice())));
+    assert_eq!(dyn_dec.dynamic_table().get_absolute(3), Some((b"x-custom-huff".as_slice(), b"val-dyn-ref".as_slice())));
+    assert_eq!(dyn_dec.dynamic_table().get_absolute(4), Some((b"x-custom-huff".as_slice(), b"val-dyn-ref".as_slice())));
+    // Linear fallback on unindexed decoder dynamic table still finds exact & name matches accurately.
+    assert_eq!(dyn_dec.dynamic_table().find(b"x-custom-raw", b"val-raw-456"), Some((2, true)));
+    assert_eq!(dyn_dec.dynamic_table().find(b"x-custom-huff", b"other"), Some((4, false)));
+    assert_eq!(dyn_dec.dynamic_table().find(b"x-missing", b"v"), None);
+}
+
+#[test]
+fn h3_conn_dos_flood_limits_and_o1_priority_eviction() {
+    // 1) Control stream flood (Unknown/GREASE & PRIORITY_UPDATE) hits ControlFrameLimitExceeded -> ExcessiveLoad.
+    let mut s = srv_cfg(H3Config::new().with_max_control_frames(4));
+    let mut settings_wire = Vec::new();
+    encode_h3_settings(&[], &mut settings_wire).unwrap();
+    assert!(matches!(s.feed_control_frame(&settings_wire).unwrap().0, H3Event::Settings(_)));
+    let mut grease_ctrl = Vec::new();
+    encode_h3_frame(&H3Frame::Unknown { frame_type: 0x21, payload: b"" }, &mut grease_ctrl).unwrap();
+    for _ in 0..4 {
+        assert!(matches!(s.feed_control_frame(&grease_ctrl).unwrap().0, H3Event::Ignored { frame_type: 0x21, .. }));
+    }
+    err_code!(s.feed_control_frame(&grease_ctrl), H3Error::ControlFrameLimitExceeded, H3ErrorCode::ExcessiveLoad);
+    assert!(H3Error::ControlFrameLimitExceeded.is_connection_error());
+
+    // 2) Request stream GREASE flood and empty non-FIN DATA flood + streak reset on productive headers/DATA.
+    let mut s2 = srv_cfg(H3Config::new().with_max_control_frames(3));
+    let hdr_frame = mk_req(b"POST", b"dos.example.com", b"/upload");
+    assert!(matches!(s2.feed_request_frame(0, &hdr_frame, false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, .. }));
+    let mut empty_data = Vec::new();
+    encode_h3_frame(&H3Frame::Data { payload: b"" }, &mut empty_data).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(s2.feed_request_frame(0, &empty_data, false).unwrap().0, H3Event::Data { stream_id: 0, data: b"", fin: false }));
+    }
+    // Productive DATA (>= 64 B) decays the streak so subsequent empty DATA is allowed again.
+    let mut real_data = Vec::new();
+    encode_h3_frame(&H3Frame::Data { payload: &[b'x'; 128] }, &mut real_data).unwrap();
+    assert!(matches!(s2.feed_request_frame(0, &real_data, false).unwrap().0, H3Event::Data { stream_id: 0, .. }));
+    assert!(matches!(s2.feed_request_frame(0, &empty_data, false).unwrap().0, H3Event::Data { .. }));
+    assert!(matches!(s2.feed_request_frame(0, &empty_data, false).unwrap().0, H3Event::Data { .. }));
+    err_code!(s2.feed_request_frame(0, &empty_data, false), H3Error::ControlFrameLimitExceeded, H3ErrorCode::ExcessiveLoad);
+
+    let mut s3 = srv_cfg(H3Config::new().with_max_control_frames(2));
+    assert!(matches!(s3.feed_request_frame(0, &grease_ctrl, false).unwrap().0, H3Event::Ignored { .. }));
+    assert!(matches!(s3.feed_request_frame(0, &grease_ctrl, false).unwrap().0, H3Event::Ignored { .. }));
+    // Productive RequestHeaders resets streak to 0.
+    assert!(matches!(s3.feed_request_frame(4, &hdr_frame, true).unwrap().0, H3Event::RequestHeaders { stream_id: 4, .. }));
+    assert!(matches!(s3.feed_request_frame(0, &grease_ctrl, false).unwrap().0, H3Event::Ignored { .. }));
+    assert!(matches!(s3.feed_request_frame(0, &grease_ctrl, false).unwrap().0, H3Event::Ignored { .. }));
+    err_code!(s3.feed_request_frame(0, &grease_ctrl, false), H3Error::ControlFrameLimitExceeded, H3ErrorCode::ExcessiveLoad);
+
+    // 3) Client 1xx informational response flood cap.
+    let mut cli = cli_cfg(H3Config::new().with_max_informational_responses(2).with_max_control_frames(10));
+    let info_frame = mk_hdr_frame(&mut QpackEncoder::new(0, true), &[(b":status".as_slice(), b"103".as_slice()), (b"link", b"</a.css>; rel=preload")]);
+    assert!(matches!(cli.feed_response_frame(0, &info_frame, false).unwrap().0, H3Event::InformationalResponse { stream_id: 0, .. }));
+    assert!(matches!(cli.feed_response_frame(0, &info_frame, false).unwrap().0, H3Event::InformationalResponse { stream_id: 0, .. }));
+    err_code!(cli.feed_response_frame(0, &info_frame, false), H3Error::ControlFrameLimitExceeded, H3ErrorCode::ExcessiveLoad);
+
+    // 4) O(1) intrusive inactive_prio_list eviction in record_stream_priority:
+    // metadata_cap() = max(max_concurrent_streams * 2, 64) = 64.
+    let mut pconn = srv_cfg(H3Config::new().with_max_concurrent_streams(16).with_max_control_frames(1_000));
+    pconn.feed_control_frame(&settings_wire).unwrap();
+    let send_pu = |c: &mut H3Connection, sid: u64, val: &[u8]| {
+        let mut f = Vec::new();
+        encode_h3_frame(&H3Frame::PriorityUpdateRequest { element_id: sid, priority_field_value: val }, &mut f).unwrap();
+        c.feed_control_frame(&f).unwrap();
+    };
+    // Start active stream 0 and assign it priority u=0.
+    pconn.feed_request_frame(0, &hdr_frame, false).unwrap();
+    send_pu(&mut pconn, 0, b"u=0");
+    // Fill remaining 63 slots (streams 4, 8, ..., 252) with inactive priorities u=1.
+    for i in 1..64u64 {
+        send_pu(&mut pconn, i * 4, b"u=1");
+    }
+    assert_eq!(pconn.stream_priority(0), H3Priority::new(0, false));
+    assert_eq!(pconn.stream_priority(4), H3Priority::new(1, false));
+    // Adding stream 256 must evict oldest inactive (stream 4), NOT active stream 0!
+    send_pu(&mut pconn, 256, b"u=2");
+    assert_eq!(pconn.stream_priority(0), H3Priority::new(0, false));
+    assert_eq!(pconn.stream_priority(4), H3Priority::DEFAULT);
+    assert_eq!(pconn.stream_priority(8), H3Priority::new(1, false));
+    assert_eq!(pconn.stream_priority(256), H3Priority::new(2, false));
+    // Closing stream 0 makes it inactive (at tail of inactive list), still retaining its priority until evicted or cleared.
+    pconn.finish_request_stream(0).unwrap();
+    assert_eq!(pconn.stream_priority(0), H3Priority::new(0, false));
+    pconn.clear_stream_priority(0);
+    assert_eq!(pconn.stream_priority(0), H3Priority::DEFAULT);
+}
+
+#[test]
+fn h3_transport_driver_aggregate_stream_buffer_cap() {
+    // Aggregate cap = 256 B across all bidi rx/tx streams while per-stream max_frame_payload_size = 4096 B.
+    let cfg = H3Config::new().with_max_frame_payload_size(4096).with_max_total_buffered_bytes(256);
+    let (mut drv, mut tr) = drv_tr(srv_cfg(cfg));
+    assert_eq!(drv.buffered_stream_bytes(), 0);
+    // Construct an incomplete HEADERS frame (frame header says length=200, only deliver 100 bytes per stream).
+    let mut partial_hdr = Vec::new();
+    encode_varint_vec(H3FrameType::Headers.as_u64(), &mut partial_hdr).unwrap();
+    encode_varint_vec(200, &mut partial_hdr).unwrap();
+    partial_hdr.resize(100, 0x00);
+
+    // Stream 0 buffers 100 B, stream 4 buffers 100 B -> total 200 B <= 256 B.
+    drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &partial_hdr, fin: false }, |_, _| {}).unwrap();
+    drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 4, data: &partial_hdr, fin: false }, |_, _| {}).unwrap();
+    assert_eq!(drv.buffered_stream_bytes(), 200);
+    // Stream 8 trying to buffer 100 B -> 300 B > 256 B -> FrameTooLarge!
+    assert_eq!(drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 8, data: &partial_hdr, fin: false }, |_, _| {}), Err(H3Error::FrameTooLarge));
+    assert_eq!(drv.buffered_stream_bytes(), 200);
+    // Resetting streams 0 and 4 returns aggregate buffered bytes to 0.
+    drv.reset_bidi_stream(0);
+    drv.reset_bidi_stream(4);
+    assert_eq!(drv.buffered_stream_bytes(), 0);
+
+    // Outbound backpressure across multiple streams also enforces max_total_buffered_bytes.
+    let mut blocked_tr = MockTransport { stall_bidi: true, ..MockTransport::default() };
+    let body_150 = [b'a'; 150];
+    drv.send_response(&mut blocked_tr, 12, &[(b":status", b"200")], Some(&body_150), true).unwrap();
+    assert!(drv.buffered_stream_bytes() > 150 && drv.buffered_stream_bytes() <= 256);
+    // Second stream response would exceed 256 B aggregate cap.
+    assert_eq!(drv.send_response(&mut blocked_tr, 16, &[(b":status", b"200")], Some(&body_150), true), Err(H3Error::FrameTooLarge));
+    // Unblocking transport and flushing drains aggregate buffered bytes back to 0.
+    blocked_tr.stall_bidi = false;
+    drv.flush_pending(&mut blocked_tr).unwrap();
+    assert_eq!(drv.buffered_stream_bytes(), 0);
+}
+
 #[cfg(feature = "tokio-quiche")]
 #[test]
 fn cycle16_tokio_quiche_transport_api_surface() {
