@@ -551,9 +551,103 @@ pub mod diff_oracle {
             while p < buf.len() { let e = (p + split).min(buf.len()); if let Step::Data { data, consumed } = step(&mut d, &buf[p..e]).map_err(|e| format!("{e:?}"))? { out.extend_from_slice(data); p += consumed; } else { break; } }
             finish(&mut d).map_err(|e| format!("{e:?}"))?; Ok(out)
         }
+        fn check_slice_sink<E: std::fmt::Debug>(ctx: &str, expected: &[u8], f: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>) -> Result<(), String> {
+            use marbhttp_header_secure::SliceSink;
+            let mut exact = vec![0u8; expected.len()];
+            let mut sink = SliceSink::new(&mut exact);
+            let n = f(&mut sink).map_err(|e| format!("{ctx} slice sink exact: {e:?}"))?;
+            ceq(&format!("{ctx} slice sink len"), &n, &expected.len())?;
+            cbytes(&format!("{ctx} slice sink bytes"), sink.as_slice(), expected)?;
+            if !expected.is_empty() {
+                let mut short = vec![0u8; expected.len() - 1];
+                let mut short_sink = SliceSink::new(&mut short);
+                ensure!(f(&mut short_sink).is_err(), "{ctx} slice sink did not overflow on 1-byte-short buffer");
+            }
+            Ok(())
+        }
+        pub fn verify_cond_invariants(input: &[u8]) -> Result<(), String> {
+            use marbhttp_header::cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, CacheControl, EntityTag, HttpDate};
+            let d = parse_http_date(input);
+            ceq("cond date parse", &d, &HttpDate::parse(input))?;
+            if let Ok(dt) = d {
+                let mut small = [0u8; 28];
+                ensure!(dt.format_into(&mut small).is_none(), "cond date short buf should fail");
+                let mut buf29 = [0u8; 29];
+                let fmt_s = dt.format_into(&mut buf29).ok_or("cond date format_into failed")?;
+                ceq("cond date display", fmt_s, &dt.to_string())?;
+                let rt = parse_http_date(fmt_s.as_bytes()).map_err(|e| format!("cond date rt: {e:?}"))?;
+                ceq("cond date rt", &(rt, rt.to_unix_secs()), &(dt, dt.to_unix_secs()))?;
+            }
+            let e = parse_etag(input);
+            ceq("cond etag parse", &e, &EntityTag::parse(input))?;
+            if let Ok(et) = e {
+                ensure!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak, "cond etag eq invariants");
+                let listed: Result<Vec<_>, _> = parse_etag_list(input).collect();
+                ceq("cond etag list single", &listed, &Ok(vec![et]))?;
+                ceq("cond if_match self", &if_match(input, Some(&et)), &Ok(!et.weak))?;
+                ceq("cond if_none_match self", &if_none_match(input, Some(&et)), &Ok(false))?;
+                ceq("cond if_match star", &if_match(b"*", Some(&et)), &Ok(true))?;
+                ceq("cond if_none_match star", &if_none_match(b"*", Some(&et)), &Ok(false))?;
+            }
+            let _ = (parse_etag_list(input).take(16).count(), if_match(input, None), if_none_match(input, None));
+            let c = parse_cache_control(input);
+            ceq("cond cc parse", &c, &CacheControl::parse(input))?;
+            if let Ok(cc) = c {
+                let (mut m1, mut m2) = (cc, CacheControl::default());
+                m1.merge(cc); m2.merge(cc);
+                ceq("cond cc merge self", &m1, &cc)?; ceq("cond cc merge default", &m2, &cc)?;
+            }
+            Ok(())
+        }
+        pub fn verify_request_framing_parity(buf: &[u8]) -> Result<(), String> {
+            use marbhttp_body::{framing_from_request, framing_from_request_headers, framing_from_span_headers};
+            use marbhttp_body_secure::{framing_from_secure_outcome, framing_from_secure_request_headers};
+            let mut sreq = SpanReq::default();
+            if span::parse_request(buf, &mut sreq).is_ok() {
+                let f_req = framing_from_request(buf, &sreq);
+                let f_span = framing_from_span_headers(buf, sreq.headers_slice(), sreq.version, Framing::NoBody);
+                ceq("req framing vs span_headers", &f_req, &f_span)?;
+                if let Ok(sh) = sreq.headers_iter(buf).map(|(n, v)| std::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>() {
+                    ceq("req framing vs slice_headers", &f_req, &framing_from_request_headers(&sh, sreq.version))?;
+                }
+                let (mut sec_req, sec_cfg) = (SpanReq::default(), SecureBodyConfig::default());
+                if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(buf, &mut sec_req) {
+                    let f_out = framing_from_secure_outcome(&o);
+                    let f_hdr = framing_from_secure_request_headers(sec_req.headers_iter(buf), sec_req.version, &sec_cfg);
+                    ceq("req sec framing outcome vs headers", &f_out, &f_hdr)?;
+                    if let Ok(sf) = f_out { ceq("req sec framing vs normal", &f_req, &Ok(sf))?; }
+                }
+            }
+            Ok(())
+        }
+        pub fn verify_response_framing_parity(buf: &[u8]) -> Result<(), String> {
+            use marbhttp_body::{framing_from_response, framing_from_response_headers, RequestMethod};
+            use marbhttp_body_secure::{framing_from_secure_response_headers, framing_from_secure_response_outcome};
+            let mut sresp = SpanResp::default();
+            if span::parse_response(buf, &mut sresp).is_ok() {
+                let sh_opt = sresp.headers_iter(buf).map(|(n, v)| std::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>().ok();
+                let (mut sec_resp, sec_cfg) = (SpanResp::default(), SecureBodyConfig::default());
+                let sec_done = matches!(span::parse_response_secure_default(buf, &mut sec_resp), Ok(SecureResponseStatus::Complete(_))).then(|| {
+                    let mut tmp = SpanResp::default();
+                    match span::parse_response_secure_default(buf, &mut tmp) { Ok(SecureResponseStatus::Complete(o)) => o, _ => unreachable!() }
+                });
+                for method in [RequestMethod::Other, RequestMethod::Head, RequestMethod::Connect] {
+                    let f_resp = framing_from_response(buf, &sresp, method);
+                    if let Some(sh) = &sh_opt { ceq("resp framing vs slice_headers", &f_resp, &framing_from_response_headers(sh, sresp.version, sresp.code, method))?; }
+                    if let Some(o) = &sec_done {
+                        let f_out = framing_from_secure_response_outcome(o, method);
+                        let f_hdr = framing_from_secure_response_headers(sec_resp.headers_iter(buf), sec_resp.version, sec_resp.code, method, &sec_cfg);
+                        ceq("resp sec framing outcome vs headers", &f_out, &f_hdr)?;
+                        if let Ok(sf) = f_out { ceq("resp sec framing vs normal", &f_resp, &Ok(sf))?; }
+                    }
+                }
+            }
+            Ok(())
+        }
         pub fn verify_body_framing_parity(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_body::{decode_cl, ClDecoder, CloseDelimitedDecoder};
-            use marbhttp_body_secure::{decode_secure_cl, SecureClDecoder, SecureCloseDelimitedDecoder};
+            use marbhttp_body::{decode_cl, BodyEncoder, ChunkedEncoder, ClDecoder, ClEncoder, CloseDelimitedDecoder};
+            use marbhttp_body_secure::{decode_secure_cl, SecureBodyEncoder, SecureChunkedEncoder, SecureClDecoder, SecureCloseDelimitedDecoder};
+            use marbhttp_header_secure::{encode_http1_request_head, encode_http1_response_head};
             let (fc, sc, n) = (BodyConfig::default(), SecureBodyConfig::default(), buf.len() as u64);
             let split = (buf.len() / 3).max(1);
             cbytes("cl slice", decode_cl(buf, n, &fc).map_err(|e| format!("cl: {e:?}"))?, buf)?;
@@ -572,7 +666,59 @@ pub mod diff_oracle {
             let mut scl = SecureClDecoder::new(n, sc).map_err(|e| format!("{e:?}"))?;
             let (mut p, mut cl_out) = (0, Vec::with_capacity(buf.len()));
             loop { match scl.step(&buf[p..]).map_err(|e| format!("{e:?}"))? { Step::Data { data, consumed } => { cl_out.extend_from_slice(data); p += consumed; } Step::End { consumed, .. } => { p += consumed; break; } Step::Incomplete { .. } => return Err("sec cl incomplete".into()), } }
-            ceq("sec cl full", &(cl_out.as_slice(), p), &(buf, buf.len()))
+            ceq("sec cl full", &(cl_out.as_slice(), p), &(buf, buf.len()))?;
+            let (p0, p1) = buf.split_at(buf.len() / 2);
+            let mut cw = Vec::new();
+            let mut cenc = ChunkedEncoder::new();
+            cenc.write_chunk(p0, &mut cw).map_err(|e| format!("cenc0: {e:?}"))?;
+            cenc.write_chunk(p1, &mut cw).map_err(|e| format!("cenc1: {e:?}"))?;
+            cenc.finish(&mut cw).map_err(|e| format!("cenc fin: {e:?}"))?;
+            check_slice_sink("chunked enc", &cw, |s| { let mut e = ChunkedEncoder::new(); Ok::<_, marbhttp_body::EncodeError>(e.write_chunk(p0, s)? + e.write_chunk(p1, s)? + e.finish(s)?) })?;
+            let mut dec_b = Vec::new();
+            let dc = decode_chunked_with_trailers(&cw, &fc, |s| dec_b.extend_from_slice(s)).map_err(|e| format!("cenc rt: {e:?}"))?;
+            ceq("chunked enc rt", &(dec_b.as_slice(), dc.consumed), &(buf, cw.len()))?;
+            let mut sw = Vec::new();
+            let mut senc = SecureChunkedEncoder::new();
+            senc.write_chunk(p0, &mut sw).map_err(|e| format!("senc0: {e:?}"))?;
+            senc.write_chunk(p1, &mut sw).map_err(|e| format!("senc1: {e:?}"))?;
+            senc.finish(&mut sw).map_err(|e| format!("senc fin: {e:?}"))?;
+            check_slice_sink("sec chunked enc", &sw, |s| { let mut e = SecureChunkedEncoder::new(); Ok::<_, marbhttp_body::EncodeError>(e.write_chunk(p0, s)? + e.write_chunk(p1, s)? + e.finish(s)?) })?;
+            let mut sdec_b = Vec::new();
+            let sdc = decode_secure_chunked_with_trailers(&sw, &sc, |s| sdec_b.extend_from_slice(s)).map_err(|e| format!("senc rt: {e:?}"))?;
+            ceq("sec chunked enc rt", &(sdec_b.as_slice(), sdc.consumed), &(buf, sw.len()))?;
+            let mut clw = Vec::new();
+            let mut cle = ClEncoder::new(n);
+            cle.write(buf, &mut clw).map_err(|e| format!("cle: {e:?}"))?;
+            cle.finish().map_err(|e| format!("cle fin: {e:?}"))?;
+            check_slice_sink("cl enc", &clw, |s| { let mut e = ClEncoder::new(n); let w = e.write(buf, s)?; e.finish()?; Ok::<_, marbhttp_body::EncodeError>(w) })?;
+            cbytes("cl enc rt", &clw, buf)?;
+            let mut bw = Vec::new();
+            let mut be = BodyEncoder::new(Framing::Chunked);
+            be.write(buf, &mut bw).map_err(|e| format!("be: {e:?}"))?;
+            be.finish(&mut bw).map_err(|e| format!("be fin: {e:?}"))?;
+            let mut sbw = Vec::new();
+            let mut sbe = SecureBodyEncoder::new(SecureFraming::Chunked);
+            sbe.write(buf, &mut sbw).map_err(|e| format!("sbe: {e:?}"))?;
+            sbe.finish(&mut sbw).map_err(|e| format!("sbe fin: {e:?}"))?;
+            cbytes("body enc vs sec body enc", &bw, &sbw)?;
+            let sec_cfg = SecureConfig::default();
+            let mut req_wire = Vec::new();
+            let req_hdrs: [(&[u8], &[u8]); 2] = [(b"host", b"example.com"), (b"x-val", buf)];
+            if let Ok(rn) = encode_http1_request_head(b"GET", b"/v", &req_hdrs, &sec_cfg, &mut req_wire) {
+                ceq("h1 req enc len", &rn, &req_wire.len())?;
+                check_slice_sink("h1 req enc", &req_wire, |s| encode_http1_request_head(b"GET", b"/v", &req_hdrs, &sec_cfg, s))?;
+                let mut pr = SpanReq::default();
+                ensure!(matches!(span::parse_request_secure_default(&req_wire, &mut pr), Ok(SecureStatus::Complete(o)) if o.consumed == req_wire.len()), "h1 req enc rt parse failed");
+            }
+            let mut resp_wire = Vec::new();
+            let resp_hdrs: [(&[u8], &[u8]); 2] = [(b"content-length", b"0"), (b"x-val", buf)];
+            if let Ok(rn) = encode_http1_response_head(200, &resp_hdrs, &sec_cfg, &mut resp_wire) {
+                ceq("h1 resp enc len", &rn, &resp_wire.len())?;
+                check_slice_sink("h1 resp enc", &resp_wire, |s| encode_http1_response_head(200, &resp_hdrs, &sec_cfg, s))?;
+                let mut ps = SpanResp::default();
+                ensure!(matches!(span::parse_response_secure_default(&resp_wire, &mut ps), Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_wire.len()), "h1 resp enc rt parse failed");
+            }
+            Ok(())
         }
         fn hpack_pairs(s: &marbhttp_h2::HeaderBlockScratch) -> HeaderPairs { s.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect() }
         fn qpack_pairs(s: &marbhttp_h3::QpackScratch) -> HeaderPairs { let b = s.buffer(); s.headers().iter().map(|h| (h.name.as_slice(b).to_vec(), h.value.as_slice(b).to_vec())).collect() }
@@ -590,6 +736,7 @@ pub mod diff_oracle {
                 ensure!(c >= 9 && c <= buf.len(), "h2 frame bad consumed {c} > {}", buf.len());
                 let mut enc = Vec::new();
                 if encode_frame(f, &mut enc).is_ok() {
+                    check_slice_sink("h2 frame", &enc, |s| encode_frame(f, s))?;
                     let (f2, c2) = parse_frame(&enc, MIN_MAX_FRAME_SIZE).map_err(|e| format!("h2 frame rt parse: {e:?}"))?;
                     ceq("h2 frame rt", &(f2, c2), &(*f, enc.len()))?;
                 }
@@ -635,11 +782,13 @@ pub mod diff_oracle {
                 ensure!(n <= buf.len(), "uni stream bad consumed {n} > {}", buf.len());
                 let mut uenc = Vec::new();
                 ust.encode(&mut uenc).map_err(|e| format!("uni stream enc: {e:?}"))?;
+                check_slice_sink("h3 uni stream", &uenc, |s| ust.encode(s))?;
                 ceq("uni stream rt", &UniStreamType::decode(&uenc).map_err(|e| format!("uni stream rt: {e:?}"))?, &(ust, uenc.len()))?;
             }
             if let Ok((sid, payload)) = decode_h3_datagram(buf) {
                 let mut denc = Vec::new();
                 if encode_h3_datagram(sid, payload, &mut denc).is_ok() {
+                    check_slice_sink("h3 dgram", &denc, |s| encode_h3_datagram(sid, payload, s))?;
                     ceq("h3 dgram rt", &decode_h3_datagram(&denc).map_err(|e| format!("h3 dgram rt: {e:?}"))?, &(sid, payload))?;
                 }
             }
@@ -647,6 +796,7 @@ pub mod diff_oracle {
                 ensure!(n <= buf.len(), "quic hdr bad consumed {n} > {}", buf.len());
                 let mut qenc = Vec::new();
                 if encode_quic_packet_header(&qh, &mut qenc).is_ok() {
+                    check_slice_sink("quic hdr", &qenc, |s| encode_quic_packet_header(&qh, s))?;
                     let (qh2, n2) = parse_quic_packet_header(&qenc, 8).map_err(|e| format!("quic hdr rt: {e:?}"))?;
                     ceq("quic hdr rt", &(qh2, n2), &(qh, qenc.len()))?;
                 }
@@ -656,6 +806,7 @@ pub mod diff_oracle {
                 ensure!(c > 0 && c <= buf.len(), "h3 frame bad consumed {c} > {}", buf.len());
                 let mut enc = Vec::new();
                 if encode_h3_frame(f, &mut enc).is_ok() {
+                    check_slice_sink("h3 frame", &enc, |s| encode_h3_frame(f, s))?;
                     let (f2, c2) = parse_h3_frame(&enc, 65_536).map_err(|e| format!("h3 frame rt parse: {e:?}"))?;
                     ceq("h3 frame rt", &(f2, c2), &(*f, enc.len()))?;
                 }

@@ -8,6 +8,9 @@ description = "Workspace benchmark harnesses, differential fuzzers, and competit
 edition = "2021"
 publish = false
 
+[lib]
+doctest = false
+
 [dependencies]
 httparse = "1.10.1"
 ntex-httparse = "=2.2.0"

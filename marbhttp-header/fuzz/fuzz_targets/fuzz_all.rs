@@ -184,7 +184,201 @@ def_items! {
             assert_eq!(unsat.format_into(&mut ubuf), Some(unsat.to_string().as_str()));
         }
     }
-    const MODES: [fn(&[u8]); 11] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range];
+    fn chk_slice_sink<E>(expected: &[u8], f: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>) {
+        let mut exact = vec![0u8; expected.len()];
+        let mut sink = marbhttp_header_secure::SliceSink::new(&mut exact);
+        assert_eq!(f(&mut sink).ok(), Some(expected.len()));
+        assert_eq!(sink.as_slice(), expected);
+        if !expected.is_empty() {
+            let mut short = vec![0u8; expected.len() - 1];
+            let mut short_sink = marbhttp_header_secure::SliceSink::new(&mut short);
+            assert!(f(&mut short_sink).is_err());
+        }
+    }
+    fn fuzz_cond(data: &[u8]) {
+        use marbhttp_header::cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, CacheControl, EntityTag, HttpDate};
+        let d = parse_http_date(data);
+        assert_eq!(d, HttpDate::parse(data));
+        if let Ok(dt) = d {
+            let mut buf29 = [0u8; 29];
+            let s = dt.format_into(&mut buf29).unwrap();
+            assert_eq!(s, dt.to_string());
+            let rt = parse_http_date(s.as_bytes()).unwrap();
+            assert_eq!((rt, rt.to_unix_secs()), (dt, dt.to_unix_secs()));
+        }
+        let e = parse_etag(data);
+        assert_eq!(e, EntityTag::parse(data));
+        if let Ok(et) = e {
+            assert!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak);
+            assert_eq!(if_match(data, Some(&et)), Ok(!et.weak));
+            assert_eq!(if_none_match(data, Some(&et)), Ok(false));
+        }
+        let _ = (parse_etag_list(data).take(16).count(), if_match(data, None), if_none_match(data, None));
+        let c = parse_cache_control(data);
+        assert_eq!(c, CacheControl::parse(data));
+        if let Ok(cc) = c { let mut m = cc; m.merge(cc); assert_eq!(m, cc); }
+    }
+    fn fuzz_bytesink_encoders(data: &[u8]) {
+        use marbhttp_body::{BodyEncoder, ChunkedEncoder, ClEncoder};
+        use marbhttp_body_secure::{SecureBodyEncoder, SecureChunkedEncoder};
+        use marbhttp_header_secure::{encode_http1_request_head, encode_http1_response_head};
+        let (fc, sc, scfg) = (BodyConfig::default(), SecureBodyConfig::default(), SecureConfig::default());
+        let (p0, p1) = data.split_at(data.len() / 2);
+        let (mut cw, mut ce) = (Vec::new(), ChunkedEncoder::new());
+        if ce.write_chunk(p0, &mut cw).is_ok() && ce.write_chunk(p1, &mut cw).is_ok() && ce.finish(&mut cw).is_ok() {
+            chk_slice_sink(&cw, |s| { let mut e = ChunkedEncoder::new(); Ok::<_, marbhttp_body::EncodeError>(e.write_chunk(p0, s)? + e.write_chunk(p1, s)? + e.finish(s)?) });
+            let mut dec = Vec::new();
+            let r = decode_chunked_with_trailers(&cw, &fc, |s| dec.extend_from_slice(s)).unwrap();
+            assert_eq!((dec.as_slice(), r.consumed), (data, cw.len()));
+        }
+        let (mut sw, mut se) = (Vec::new(), SecureChunkedEncoder::new());
+        if se.write_chunk(p0, &mut sw).is_ok() && se.write_chunk(p1, &mut sw).is_ok() && se.finish(&mut sw).is_ok() {
+            chk_slice_sink(&sw, |s| { let mut e = SecureChunkedEncoder::new(); Ok::<_, marbhttp_body::EncodeError>(e.write_chunk(p0, s)? + e.write_chunk(p1, s)? + e.finish(s)?) });
+            let mut dec = Vec::new();
+            let r = decode_secure_chunked_with_trailers(&sw, &sc, |s| dec.extend_from_slice(s)).unwrap();
+            assert_eq!((dec.as_slice(), r.consumed), (data, sw.len()));
+        }
+        let (mut clw, mut cle) = (Vec::new(), ClEncoder::new(data.len() as u64));
+        if cle.write(data, &mut clw).is_ok() && cle.finish().is_ok() {
+            chk_slice_sink(&clw, |s| { let mut e = ClEncoder::new(data.len() as u64); let w = e.write(data, s)?; e.finish()?; Ok::<_, marbhttp_body::EncodeError>(w) });
+            assert_eq!(clw.as_slice(), data);
+        }
+        let (mut bw, mut sbw) = (Vec::new(), Vec::new());
+        let (mut be, mut sbe) = (BodyEncoder::new(marbhttp_body::Framing::Chunked), SecureBodyEncoder::new(Framing::Chunked));
+        if be.write(data, &mut bw).is_ok() && be.finish(&mut bw).is_ok() && sbe.write(data, &mut sbw).is_ok() && sbe.finish(&mut sbw).is_ok() { assert_eq!(bw, sbw); }
+        let mut rw = Vec::new();
+        let rh: [(&[u8], &[u8]); 2] = [(b"host", b"example.com"), (b"x-val", data)];
+        if let Ok(n) = encode_http1_request_head(b"GET", b"/v", &rh, &scfg, &mut rw) {
+            assert_eq!(n, rw.len());
+            chk_slice_sink(&rw, |s| encode_http1_request_head(b"GET", b"/v", &rh, &scfg, s));
+            let mut pr = Request::default();
+            assert!(matches!(span::parse_request_secure_default(&rw, &mut pr), Ok(SecureStatus::Complete(o)) if o.consumed == rw.len()));
+        }
+        let mut sw2 = Vec::new();
+        let sh: [(&[u8], &[u8]); 2] = [(b"content-length", b"0"), (b"x-val", data)];
+        if let Ok(n) = encode_http1_response_head(200, &sh, &scfg, &mut sw2) {
+            assert_eq!(n, sw2.len());
+            chk_slice_sink(&sw2, |s| encode_http1_response_head(200, &sh, &scfg, s));
+            let mut ps = Response::default();
+            assert!(matches!(span::parse_response_secure_default(&sw2, &mut ps), Ok(SecureResponseStatus::Complete(o)) if o.consumed == sw2.len()));
+        }
+    }
+    fn fuzz_framing_single_pass(data: &[u8]) {
+        use marbhttp_body::{framing_from_request, framing_from_request_headers, framing_from_response, framing_from_response_headers, framing_from_span_headers, RequestMethod};
+        use marbhttp_body_secure::{framing_from_secure_outcome, framing_from_secure_request_headers, framing_from_secure_response_headers, framing_from_secure_response_outcome};
+        let (mut req, mut resp, cfg) = (Request::default(), Response::default(), SecureBodyConfig::default());
+        if span::parse_request(data, &mut req).is_ok() {
+            let f_req = framing_from_request(data, &req);
+            assert_eq!(f_req, framing_from_span_headers(data, req.headers_slice(), req.version, marbhttp_body::Framing::NoBody));
+            if let Ok(sh) = req.headers_iter(data).map(|(n, v)| core::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>() {
+                assert_eq!(f_req, framing_from_request_headers(&sh, req.version));
+            }
+            let mut sreq = Request::default();
+            if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(data, &mut sreq) {
+                let fo = framing_from_secure_outcome(&o);
+                assert_eq!(fo, framing_from_secure_request_headers(sreq.headers_iter(data), sreq.version, &cfg));
+                if let Ok(sf) = fo { assert_eq!(f_req, Ok(sf)); }
+            }
+        }
+        if span::parse_response(data, &mut resp).is_ok() {
+            let sh = resp.headers_iter(data).map(|(n, v)| core::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>().ok();
+            let mut sresp = Response::default();
+            let sec = match span::parse_response_secure_default(data, &mut sresp) { Ok(SecureResponseStatus::Complete(o)) => Some(o), _ => None };
+            for m in [RequestMethod::Other, RequestMethod::Head, RequestMethod::Connect] {
+                let fr = framing_from_response(data, &resp, m);
+                if let Some(h) = &sh { assert_eq!(fr, framing_from_response_headers(h, resp.version, resp.code, m)); }
+                if let Some(o) = &sec {
+                    let fo = framing_from_secure_response_outcome(o, m);
+                    assert_eq!(fo, framing_from_secure_response_headers(sresp.headers_iter(data), sresp.version, sresp.code, m, &cfg));
+                    if let Ok(sf) = fo { assert_eq!(fr, Ok(sf)); }
+                }
+            }
+        }
+    }
+    fn fuzz_h2(data: &[u8]) {
+        use marbhttp_h2::{detect_cleartext_protocol, encode_frame, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, MIN_MAX_FRAME_SIZE};
+        let _ = (detect_cleartext_protocol(data), H2Connection::from_h2c_upgrade(H2Config::new(), data));
+        if let Ok(h) = FrameHeader::decode(data) {
+            let mut out = [0u8; 9];
+            h.encode(&mut out).unwrap();
+            assert_eq!((&out[..5], out[5] & 0x7f, &out[6..]), (&data[..5], data[5] & 0x7f, &data[6..9]));
+        }
+        let pf = parse_frame(data, MIN_MAX_FRAME_SIZE);
+        if let Ok((ref f, c)) = pf {
+            assert!(c >= 9 && c <= data.len());
+            let mut enc = Vec::new();
+            if encode_frame(f, &mut enc).is_ok() {
+                chk_slice_sink(&enc, |s| encode_frame(f, s));
+                assert_eq!(parse_frame(&enc, MIN_MAX_FRAME_SIZE).unwrap(), (*f, enc.len()));
+            }
+        }
+        let (mut dec, mut sc, cfg) = (HpackDecoder::default(), HeaderBlockScratch::new(), SecureConfig::new());
+        if dec.decode_into(data, &mut sc, 65_536).is_ok() {
+            let _ = (validate_h2_request(&sc, &cfg), validate_h2_response(&sc, &cfg), validate_h2_trailers(&sc, &cfg));
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = sc.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+            let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let (mut enc, mut eb, mut dec2, mut sc2) = (HpackEncoder::default(), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
+            enc.encode_into(&refs, &mut eb);
+            dec2.decode_into(&eb, &mut sc2, 65_536).unwrap();
+            let rt: Vec<(Vec<u8>, Vec<u8>)> = sc2.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+            assert_eq!(pairs, rt);
+        }
+        let _ = (H2Connection::new(H2Config::new()).feed_frame(data), H2Connection::new_client(H2Config::new()).feed_frame(data));
+    }
+    fn fuzz_h3(data: &[u8]) {
+        use marbhttp_h3::{decode_h3_datagram, decode_varint, encode_h3_datagram, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
+        if let Ok((v, n)) = decode_varint(data) {
+            let mut tmp = [0u8; 8];
+            let m = encode_varint(v, &mut tmp).unwrap();
+            assert!(m <= n && decode_varint(&tmp[..m]).unwrap() == (v, m));
+        }
+        if let Ok((ust, n)) = UniStreamType::decode(data) {
+            assert!(n <= data.len());
+            let mut uenc = Vec::new();
+            ust.encode(&mut uenc).unwrap();
+            chk_slice_sink(&uenc, |s| ust.encode(s));
+            assert_eq!(UniStreamType::decode(&uenc).unwrap(), (ust, uenc.len()));
+        }
+        if let Ok((sid, payload)) = decode_h3_datagram(data) {
+            let mut denc = Vec::new();
+            if encode_h3_datagram(sid, payload, &mut denc).is_ok() {
+                chk_slice_sink(&denc, |s| encode_h3_datagram(sid, payload, s));
+                assert_eq!(decode_h3_datagram(&denc).unwrap(), (sid, payload));
+            }
+        }
+        if let Ok((qh, n)) = parse_quic_packet_header(data, 8) {
+            assert!(n <= data.len());
+            let mut qenc = Vec::new();
+            if encode_quic_packet_header(&qh, &mut qenc).is_ok() {
+                chk_slice_sink(&qenc, |s| encode_quic_packet_header(&qh, s));
+                assert_eq!(parse_quic_packet_header(&qenc, 8).unwrap(), (qh, qenc.len()));
+            }
+        }
+        if let Ok((ref f, c)) = parse_h3_frame(data, 65_536) {
+            assert!(c > 0 && c <= data.len());
+            let mut enc = Vec::new();
+            if encode_h3_frame(f, &mut enc).is_ok() {
+                chk_slice_sink(&enc, |s| encode_h3_frame(f, s));
+                assert_eq!(parse_h3_frame(&enc, 65_536).unwrap(), (*f, enc.len()));
+            }
+        }
+        let _ = QpackDecoder::new(4096, 0).feed_encoder_stream(data);
+        let (mut dec, mut sc, cfg) = (QpackDecoder::new(4096, 0), QpackScratch::new(), SecureConfig::new());
+        if dec.decode_field_section(data, &mut sc, 65_536).is_ok() {
+            let _ = (validate_h3_request(&sc, &cfg), validate_h3_response(&sc, &cfg), validate_h3_trailers(&sc, &cfg));
+            let b = sc.buffer();
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = sc.headers().iter().map(|h| (h.name.as_slice(b).to_vec(), h.value.as_slice(b).to_vec())).collect();
+            let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let (mut eb, mut dec2, mut sc2) = (Vec::new(), QpackDecoder::new(4096, 0), QpackScratch::new());
+            QpackEncoder::new(0, true).encode_field_section(&refs, &mut eb, None);
+            dec2.decode_field_section(&eb, &mut sc2, 65_536).unwrap();
+            let b2 = sc2.buffer();
+            let rt: Vec<(Vec<u8>, Vec<u8>)> = sc2.headers().iter().map(|h| (h.name.as_slice(b2).to_vec(), h.value.as_slice(b2).to_vec())).collect();
+            assert_eq!(pairs, rt);
+        }
+        let _ = (H3Connection::new(H3Config::new()).feed_control_frame(data), H3Connection::new_established(H3Config::new()).feed_request_frame(0, data, true), H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, data, true));
+    }
+    const MODES: [fn(&[u8]); 16] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range, fuzz_cond, fuzz_bytesink_encoders, fuzz_framing_single_pass, fuzz_h2, fuzz_h3];
 }
 
 fuzz_target!(|data: &[u8]| {
