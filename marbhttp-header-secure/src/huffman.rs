@@ -17,29 +17,30 @@ macro_rules! encode_bits {
                 }
             };
         }
-        let (pairs, rem) = $input.as_chunks::<2>();
-        for &[b0, b1] in pairs {
-            let (e0, e1) = (HUFFMAN_ENC[b0 as usize], HUFFMAN_ENC[b1 as usize]);
-            let (l0, l1) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32);
-            let pair_bits = l0 + l1;
-            let next = acc_bits + pair_bits;
+        macro_rules! push1 {
+            ($e:expr) => {{
+                let bits = ($e & 0xff) as u32;
+                (acc, acc_bits) = ((acc << bits) | ($e >> 8), acc_bits + bits);
+                flush32!();
+            }};
+        }
+        let (quads, rem) = $input.as_chunks::<4>();
+        for &q in quads {
+            let (e0, e1, e2, e3) = (HUFFMAN_ENC[q[0] as usize], HUFFMAN_ENC[q[1] as usize], HUFFMAN_ENC[q[2] as usize], HUFFMAN_ENC[q[3] as usize]);
+            let (l0, l1, l2, l3) = ((e0 & 0xff) as u32, (e1 & 0xff) as u32, (e2 & 0xff) as u32, (e3 & 0xff) as u32);
+            let (l01, l23) = (l0 + l1, l2 + l3);
+            let tot = l01 + l23;
+            let next = acc_bits + tot;
             if next < 64 {
-                let pair_code = ((e0 >> 8) << l1) | (e1 >> 8);
-                (acc, acc_bits) = ((acc << pair_bits) | pair_code, next);
+                let c01 = ((e0 >> 8) << l1) | (e1 >> 8);
+                let c23 = ((e2 >> 8) << l3) | (e3 >> 8);
+                (acc, acc_bits) = ((acc << tot) | ((c01 << l23) | c23), next);
                 flush32!();
             } else {
-                (acc, acc_bits) = ((acc << l0) | (e0 >> 8), acc_bits + l0);
-                flush32!();
-                (acc, acc_bits) = ((acc << l1) | (e1 >> 8), acc_bits + l1);
-                flush32!();
+                for b in q { push1!(HUFFMAN_ENC[b as usize]); }
             }
         }
-        if let Some(&b) = rem.first() {
-            let e = HUFFMAN_ENC[b as usize];
-            let bits = (e & 0xff) as u32;
-            (acc, acc_bits) = ((acc << bits) | (e >> 8), acc_bits + bits);
-            flush32!();
-        }
+        for &b in rem { push1!(HUFFMAN_ENC[b as usize]); }
         if acc_bits > 0 {
             let $tail = (acc_bits as usize).div_ceil(8);
             let $tb = (((acc << (32 - acc_bits)) | ((u32::MAX as u64) >> acc_bits)) as u32).to_be_bytes();
@@ -187,7 +188,12 @@ compact_items! {
             b4 => { let (chunk, rest) = dst.split_first_chunk_mut::<4>()?; *chunk = b4; dst = rest; },
             (tb, tail) => {
                 if tail > dst.len() { return None; }
-                if let Some(chunk) = dst.first_chunk_mut::<4>() { *chunk = tb; } else { for (d, &s) in dst[..tail].iter_mut().zip(&tb[..tail]) { *d = s; } }
+                let d = &mut dst[..tail];
+                if tail == 4 { d.copy_from_slice(&tb); }
+                else {
+                    if tail >= 2 { d[0] = tb[0]; d[1] = tb[1]; }
+                    d[tail - 1] = tb[tail - 1];
+                }
                 dst = &mut dst[tail..];
             }
         );
