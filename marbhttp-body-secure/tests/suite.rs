@@ -371,7 +371,7 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     assert_eq!((framing_from_secure_outcome(&mk_req(Some(7), true)), d.step(b"0\r\nX_Bad: 1\r\n\r\n"), d.is_errored(), d.can_keep_alive()), (Err(E::FramingConflict), Err(E::TrailerUnderscore), true, false));
     assert_eq!(d.reset(F::Chunked), Ok(()));
     assert_eq!((d.is_errored(), d.drain(b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\nNEXT", 32), d.can_keep_alive()), (false, Ok(DrainStep::Done { consumed: 21 }), true));
-    assert_eq!((d.reset(F::ContentLength(99)), d.framing(), d.is_done()), (Err(E::BodyTooLarge), F::NoBody, true));
+    assert_eq!((d.reset(F::ContentLength(99)), d.framing(), d.is_done(), d.is_errored(), d.can_keep_alive()), (Err(E::BodyTooLarge), F::ContentLength(0), false, true, false));
     let (mut body, mut trls, sw) = (Vec::new(), Vec::new(), b"4\r\ntest\r\n0\r\n!#$%&'*+-.^`|~: \tok\x80\xff \r\nX-2: v\r\n\r\n");
     assert_eq!(decode_secure_chunked_with_trailer_cb(sw, &c, |s| body.extend_from_slice(s), |t| trls.push(t)), Ok(sw.len()));
     assert_eq!(
@@ -526,4 +526,122 @@ fn secure_chunked_pull_fast_path_datacrlf_terminal_and_overhead_boundaries() {
     }
     assert_eq!(d.step(b"1\r\na"), Ok(Step::Data { data: b"a", consumed: 4 }));
     assert_eq!(d.step(b"\r\n0\r\n\r\n"), Err(E::OverheadTooLarge));
+}
+
+#[test]
+fn cycle16_wave2_secure_hardening_and_regressions() {
+    let strict = SecureBodyConfig::new();
+
+    // 1. All 41 RFC 9110 §6.5.1 forbidden trailers rejected (case-insensitive) + RFC 9530 allowed trailers accepted.
+    let all_forbidden: &[&[u8]] = &[
+        b"TE",
+        b"Age",
+        b"Via",
+        b"Date",
+        b"Host",
+        b"Vary",
+        b"Range",
+        b"Cookie",
+        b"Expect",
+        b"Pragma",
+        b"Expires",
+        b"Trailer",
+        b"Upgrade",
+        b"Warning",
+        b"If-Match",
+        b"If-Range",
+        b"Location",
+        b"Forwarded",
+        b"Connection",
+        b"Keep-Alive",
+        b"Set-Cookie",
+        b"Retry-After",
+        b"Content-Type",
+        b"Max-Forwards",
+        b"Authorization",
+        b"Cache-Control",
+        b"Content-Range",
+        b"If-None-Match",
+        b"Content-Length",
+        b"HTTP2-Settings",
+        b"Content-Encoding",
+        b"Content-Location",
+        b"Proxy-Connection",
+        b"WWW-Authenticate",
+        b"If-Modified-Since",
+        b"Transfer-Encoding",
+        b"Proxy-Authenticate",
+        b"Authentication-Info",
+        b"If-Unmodified-Since",
+        b"Proxy-Authorization",
+        b"Proxy-Authentication-Info",
+    ];
+    for &name in all_forbidden {
+        let wire = [b"0\r\n".as_slice(), name, b": v\r\n\r\n"].concat();
+        assert_eq!(decode_secure_chunked_with(&wire, &strict, |_| {}), Err(E::TrailerFramingHeader), "expected forbidden: {}", core::str::from_utf8(name).unwrap());
+        let lower: Vec<u8> = name.iter().map(|b| b.to_ascii_lowercase()).collect();
+        let wire_lo = [b"0\r\n".as_slice(), &lower, b": v\r\n\r\n"].concat();
+        assert_eq!(validate_trailers(&wire_lo[3..wire_lo.len() - 2], &strict), Err(E::TrailerFramingHeader));
+    }
+    for &allowed in &[b"Content-Digest".as_slice(), b"Repr-Digest", b"Cache-Status", b"X-Checksum", b"Server-Timing"] {
+        let wire = [b"0\r\n".as_slice(), allowed, b": ok\r\n\r\n"].concat();
+        assert_eq!(decode_secure_chunked_with(&wire, &strict, |_| {}), Ok(wire.len()));
+    }
+
+    // 2. Wide SIMD secure trailer validation across 31, 32, 33, 64, 65 trailers (including forbidden at index 64).
+    for &n in &[31usize, 32, 33, 64, 65] {
+        let mut wire = b"1\r\na\r\n0\r\n".to_vec();
+        for i in 0..n {
+            wire.extend_from_slice(format!("X-S{i}: v{i}\r\n").as_bytes());
+        }
+        wire.extend_from_slice(b"\r\n");
+        let c = strict.with_max_trailers(n * 20);
+        let mut seen = 0usize;
+        assert_eq!(decode_secure_chunked_with_trailer_cb(&wire, &c, |_| {}, |_| seen += 1), Ok(wire.len()));
+        assert_eq!(seen, n);
+    }
+    let mut bad65 = b"1\r\na\r\n0\r\n".to_vec();
+    for i in 0..64 {
+        bad65.extend_from_slice(format!("X-S{i}: v\r\n").as_bytes());
+    }
+    bad65.extend_from_slice(b"Authorization: Bearer x\r\n\r\n");
+    assert_eq!(decode_secure_chunked_with(&bad65, &strict.with_max_trailers(4096), |_| {}), Err(E::TrailerFramingHeader));
+
+    // 3. Terminal error latching on SecureChunkedDecoder and SecureBodyDecoder + 101/2xx CONNECT keep-alive=false.
+    let mut sc = SecureChunkedDecoder::new(strict);
+    assert_eq!(sc.step(b"0\r\nHost: evil\r\n\r\n"), Err(E::TrailerFramingHeader));
+    assert!(!sc.is_done());
+    assert!(sc.step(b"0\r\n\r\n").is_err());
+    assert!(sc.finish_eof().is_err());
+    sc.reset();
+    assert_eq!(sc.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
+
+    let empty_hdrs: [(&[u8], &[u8]); 0] = [];
+    let d101 = SecureBodyDecoder::from_response_headers(empty_hdrs, 1, 101, M::Other, strict).unwrap();
+    assert_eq!((d101.framing(), d101.can_keep_alive()), (F::NoBody, false));
+    let d_conn = SecureBodyDecoder::from_response_headers(empty_hdrs, 1, 200, M::Connect, strict).unwrap();
+    assert_eq!((d_conn.framing(), d_conn.can_keep_alive()), (F::NoBody, false));
+
+    // 4. Incremental step_with_trailers on SecureChunkedDecoder and SecureBodyDecoder.
+    let wire = b"3\r\nabc\r\n0\r\nContent-Digest: sha-256=:ok:\r\n\r\n";
+    let mut sd = SecureBodyDecoder::new(F::Chunked, strict).unwrap();
+    let (mut pos, mut have, mut body, mut trls) = (0usize, 4usize.min(wire.len()), Vec::new(), Vec::new());
+    loop {
+        match sd.step_with_trailers(&wire[pos..have], |t| trls.push((t.name.to_vec(), t.value.to_vec()))).unwrap() {
+            Step::Data { data, consumed } => {
+                body.extend_from_slice(data);
+                pos += consumed;
+            }
+            Step::Incomplete { consumed } => {
+                pos += consumed;
+                assert!(have < wire.len());
+                have = (have + 4).min(wire.len());
+            }
+            Step::End { consumed, .. } => {
+                pos += consumed;
+                break;
+            }
+        }
+    }
+    assert_eq!((pos, body.as_slice(), trls), (wire.len(), b"abc".as_slice(), vec![(b"Content-Digest".to_vec(), b"sha-256=:ok:".to_vec())]));
 }
