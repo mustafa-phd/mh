@@ -36,8 +36,8 @@
 //! let mut hdrs = [EMPTY_HEADER; 8];
 //! let mut req = Request::new(&mut hdrs);
 //! let head_len = req.parse(raw).unwrap().unwrap();
-//! assert_eq!(framing_from_request_headers(req.headers, req.version.unwrap()), Ok(Framing::ContentLength(5)));
-//! let mut dec = BodyDecoder::from_request_headers(req.headers, req.version.unwrap(), BodyConfig::new()).unwrap();
+//! assert_eq!(framing_from_request_headers(&*req.headers, req.version.unwrap()), Ok(Framing::ContentLength(5)));
+//! let mut dec = BodyDecoder::from_request_headers(&*req.headers, req.version.unwrap(), BodyConfig::new()).unwrap();
 //! assert_eq!(dec.step(&raw[head_len..]), Ok(Step::Data { data: b"hello", consumed: 5 }));
 //! ```
 //!
@@ -161,7 +161,7 @@ pub mod encode {
             InvalidTrailerValue => "invalid HTTP trailer header value",
             /// Trailer header is forbidden by security policy (RFC 9110 §6.5.1, underscore policy, limits, or allowlist).
             ForbiddenTrailer => "forbidden HTTP trailer header",
-            /// Outbound framing parameters violate RFC 9112 (e.g., invalid HTTP version/status, HTTP/1.0 chunked, or CL+chunked conflict).
+            /// Outbound framing parameters violate RFC 9112 (e.g., invalid HTTP version/status, HTTP/1.0 chunked, CL+chunked conflict, or trailers on non-chunked framing).
             InvalidFraming => "invalid outbound HTTP body framing",
         }
     );
@@ -249,8 +249,8 @@ pub mod encode {
             #[inline(always)] pub const fn wire_len(&self) -> usize { (18 - self.hdr_start as usize).saturating_add(self.payload.len()).saturating_add(self.suffix().len()) }
             /// Advances this frame's cursor by `n` written bytes in O(1) for zero-copy resumption across short `write_vectored` calls.
             #[inline(always)] pub const fn advance(&mut self, mut n: usize) {
-                let (p, tp) = (18 - self.hdr_start as usize, if n < 18 - self.hdr_start as usize { n } else { 18 - self.hdr_start as usize });
-                let _ = p;
+                let p = 18 - self.hdr_start as usize;
+                let tp = if n < p { n } else { p };
                 self.hdr_start += tp as u8;
                 n -= tp;
                 if n > 0 { let b = self.payload.len(); let tb = if n < b { n } else { b }; self.payload = self.payload.split_at(tb).1; n -= tb; }
@@ -488,7 +488,7 @@ pub mod encode {
                 bail_if!(self.finished, EncodeError::AlreadyFinished);
                 match &mut self.inner {
                     BodyEncoderInner::Chunked(c) => { let n = c.finish_with_trailers_checked(trailers, out, check)?; self.finished = true; Ok(n) }
-                    _ if trailers.into_iter().next().is_some() => Err(EncodeError::InvalidTrailerName),
+                    _ if trailers.into_iter().next().is_some() => Err(EncodeError::InvalidFraming),
                     _ => self.finish(out),
                 }
             }
@@ -633,14 +633,8 @@ impl_body_policy!(
     BodyError,
     |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) },
     |_| true,
-    |s, headers, version| framing_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Framing::NoBody, s.allow_te_list, s.max_body),
-    |s, headers, version, code, method| wrap_response_framing(code, method, s.max_body, |lim| framing_from_pairs(
-        headers.into_iter().map(|h| Ok(h.into_header_pair())),
-        version,
-        Framing::CloseDelimited,
-        s.allow_te_list,
-        lim
-    ))
+    |s, headers, version| framing_from_request_headers_with_config(headers, version, s),
+    |s, headers, version, code, method| framing_from_response_headers_with_config(headers, version, code, method, s)
 );
 
 define_decode_wrappers!(BodyConfig, BodyError, decode_cl, decode_chunked_with, decode_chunked_with_trailers, decode_chunked_with_trailer_cb, decode_chunked_in_place);
@@ -1459,18 +1453,18 @@ compact_items! {
     pub fn framing_from_response<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod) -> R<Framing> { framing_from_response_with_config(b, r, m, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`], request method, and `cfg`.
     pub fn framing_from_response_with_config<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod, cfg: &BodyConfig) -> R<Framing> { let hdrs = r.headers.get(..r.count).ok_or(BE::Incomplete)?; wrap_response_framing(r.code, m, cfg.max_body, |lim| framing_from_span_headers_inner(b, hdrs, r.version, Framing::CloseDelimited, cfg.allow_te_list, lim)) }
-    /// Determines HTTP body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, and fallback `default`.
-    pub fn framing_from_headers(headers: &[SliceHeader<'_>], version: u8, default: Framing) -> R<Framing> { framing_from_headers_with_config(headers, version, default, &UNBOUNDED_FRAMING_CFG) }
-    /// Determines HTTP body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, fallback `default`, and `cfg`.
-    pub fn framing_from_headers_with_config(headers: &[SliceHeader<'_>], version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, default, cfg.allow_te_list, cfg.max_body) }
-    /// Determines HTTP request body framing from a dynamic header slice (`&[Header]`) and HTTP minor `version`.
-    pub fn framing_from_request_headers(headers: &[SliceHeader<'_>], version: u8) -> R<Framing> { framing_from_headers_with_config(headers, version, Framing::NoBody, &UNBOUNDED_FRAMING_CFG) }
-    /// Determines HTTP request body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, and `cfg`.
-    pub fn framing_from_request_headers_with_config(headers: &[SliceHeader<'_>], version: u8, cfg: &BodyConfig) -> R<Framing> { framing_from_headers_with_config(headers, version, Framing::NoBody, cfg) }
-    /// Determines HTTP response body framing from a dynamic header slice (`&[Header]`), `version`, status `code`, and `method`.
-    pub fn framing_from_response_headers(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod) -> R<Framing> { framing_from_response_headers_with_config(headers, version, code, method, &UNBOUNDED_FRAMING_CFG) }
-    /// Determines HTTP response body framing from a dynamic header slice (`&[Header]`), `version`, status `code`, `method`, and `cfg`.
-    pub fn framing_from_response_headers_with_config(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod, cfg: &BodyConfig) -> R<Framing> { wrap_response_framing(code, method, cfg.max_body, |lim| framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, Framing::CloseDelimited, cfg.allow_te_list, lim)) }
+    /// Determines HTTP body framing from header pairs (`&[Header]` or `(name, value)` iterators), HTTP minor `version`, and fallback `default`.
+    pub fn framing_from_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: Framing) -> R<Framing> { framing_from_headers_with_config(headers, version, default, &UNBOUNDED_FRAMING_CFG) }
+    /// Determines HTTP body framing from header pairs (`&[Header]` or `(name, value)` iterators), HTTP minor `version`, fallback `default`, and `cfg`.
+    pub fn framing_from_headers_with_config<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: Framing, cfg: &BodyConfig) -> R<Framing> { framing_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, default, cfg.allow_te_list, cfg.max_body) }
+    /// Determines HTTP request body framing from header pairs (`&[Header]` or `(name, value)` iterators) and HTTP minor `version`.
+    pub fn framing_from_request_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8) -> R<Framing> { framing_from_headers_with_config(headers, version, Framing::NoBody, &UNBOUNDED_FRAMING_CFG) }
+    /// Determines HTTP request body framing from header pairs (`&[Header]` or `(name, value)` iterators), HTTP minor `version`, and `cfg`.
+    pub fn framing_from_request_headers_with_config<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, cfg: &BodyConfig) -> R<Framing> { framing_from_headers_with_config(headers, version, Framing::NoBody, cfg) }
+    /// Determines HTTP response body framing from header pairs (`&[Header]` or `(name, value)` iterators), `version`, status `code`, and `method`.
+    pub fn framing_from_response_headers<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RequestMethod) -> R<Framing> { framing_from_response_headers_with_config(headers, version, code, method, &UNBOUNDED_FRAMING_CFG) }
+    /// Determines HTTP response body framing from header pairs (`&[Header]` or `(name, value)` iterators), `version`, status `code`, `method`, and `cfg`.
+    pub fn framing_from_response_headers_with_config<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RequestMethod, cfg: &BodyConfig) -> R<Framing> { wrap_response_framing(code, method, cfg.max_body, |lim| framing_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Framing::CloseDelimited, cfg.allow_te_list, lim)) }
     /// Determines HTTP body framing from a raw buffer and dynamic `&[span::Header]` slice.
     pub fn framing_from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing) -> R<Framing> { framing_from_span_headers_with_config(buf, headers, version, default, &UNBOUNDED_FRAMING_CFG) }
     /// Determines HTTP body framing from a raw buffer, dynamic `&[span::Header]` slice, and `cfg`.

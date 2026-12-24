@@ -685,7 +685,7 @@ fn outbound_http1_body_encoder_roundtrip_and_errors() {
             be.write(b"", &mut buf),
             be.finish_with_trailers([(b"X-T".as_slice(), b"1".as_slice())], &mut buf)
         ),
-        (Err(EncodeError::InvalidTrailerName), Ok(0), true, Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished))
+        (Err(EncodeError::InvalidFraming), Ok(0), true, Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished))
     );
     be.reset(F::ContentLength(0));
     assert_eq!((be.is_finished(), be.finish(&mut buf), be.is_finished()), (false, Ok(0), true));
@@ -1133,5 +1133,41 @@ fn cycle16_wave2_hardening_and_regressions() {
             }
         }
         assert_eq!((upos, ubody.as_slice(), utrls), (wire.len(), b"hello".as_slice(), vec![(b"X-One".to_vec(), b"1".to_vec()), (b"X-Two".to_vec(), b"2".to_vec())]));
+    }
+}
+
+#[test]
+fn unified_request_method_into_header_pair_framing_and_non_chunked_trailers() {
+    fn assert_same_type<T>(_: T, _: T) {}
+    assert_same_type(RequestMethod::Head, marbhttp_header_secure::binary_http::RequestMethod::Head);
+    assert_same_type(RequestMethod::Connect, marbhttp_header_secure::binary_http::RequestMethod::Connect);
+    assert_same_type(RequestMethod::Other, marbhttp_header_secure::binary_http::RequestMethod::Other);
+
+    let cfg = BodyConfig::new().with_max_body(64);
+    let slice_cl = [marbhttp_header::Header { name: "Content-Length", value: b"12" }];
+    let pair_cl = [(b"Content-Length".as_slice(), b"12".as_slice())];
+    assert_eq!(framing_from_headers(&slice_cl, 1, F::NoBody), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_headers(pair_cl, 1, F::NoBody), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_headers_with_config(&slice_cl, 1, F::NoBody, &cfg), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_headers_with_config(pair_cl, 1, F::NoBody, &cfg), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_request_headers(&slice_cl, 1), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_request_headers(pair_cl, 1), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_request_headers_with_config(&slice_cl, 1, &cfg), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_request_headers_with_config(pair_cl, 1, &cfg), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_response_headers(&slice_cl, 1, 200, M::Other), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_response_headers(pair_cl, 1, 200, M::Other), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_response_headers(pair_cl, 1, 200, M::Head), Ok(F::NoBody));
+    assert_eq!(framing_from_response_headers_with_config(&slice_cl, 1, 200, M::Other, &cfg), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_response_headers_with_config(pair_cl, 1, 200, M::Other, &cfg), Ok(F::ContentLength(12)));
+
+    let mut raw = [0u8; 64];
+    let mut sink = SliceSink::new(&mut raw);
+    for framing in [F::NoBody, F::ContentLength(0), F::CloseDelimited] {
+        let mut be = BodyEncoder::new(framing);
+        assert_eq!(be.finish_with_trailers([(b"X-Checksum".as_slice(), b"ok".as_slice())], &mut sink), Err(EncodeError::InvalidFraming));
+        assert!(!be.is_finished());
+        let empty_trl: [(&[u8], &[u8]); 0] = [];
+        assert_eq!(be.finish_with_trailers(empty_trl, &mut sink), Ok(0));
+        assert!(be.is_finished());
     }
 }
