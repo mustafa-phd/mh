@@ -247,6 +247,15 @@ def_items! {
             }
         }
         if let Ok(a) = uri::parse_authority_bytes(data) { assert!(!a.host_slice(data).is_empty() && !a.host_unbracketed(data).is_empty()); }
+        let (mut b1, mut b2, mut p1, mut p2) = (vec![0u8; data.len()], vec![0u8; data.len()], vec![0u8; data.len()], vec![0u8; data.len()]);
+        let (np1, np2) = (uri::normalize_path(data, &mut b1), marbhttp_header_secure::uri::normalize_path_slice(data, &mut b2));
+        if data.starts_with(b"/") {
+            assert_eq!(np1.as_ref().ok().map(|p| p.as_bytes()), np2.ok());
+            if let Ok(n) = np2 { let mut id = vec![0u8; n.len()]; assert_eq!(marbhttp_header_secure::uri::normalize_path_slice(n, &mut id), Ok(n)); }
+        } else {
+            assert!(np1.is_err());
+        }
+        assert_eq!(uri::percent_decode(data, &mut p1).ok().map(|p| p.as_bytes()), marbhttp_header_secure::uri::percent_decode_slice(data, &mut p2).ok());
     }
     fn fuzz_cond(data: &[u8]) {
         use marbhttp_header::cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, CacheControl, EntityTag, HttpDate};
@@ -363,6 +372,8 @@ def_items! {
         let (mut srv_est, mut s_wire) = (H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), Vec::new());
         let _ = (srv_est.feed_preface(marbhttp_h2::CLIENT_PREFACE), encode_frame(&marbhttp_h2::Frame::Settings { ack: false, payload: &[] }, &mut s_wire), srv_est.feed_frame(&s_wire));
         drive_frames(data, |s| srv_est.feed_frame(s).map(|(_, n)| n));
+        if let Ok(mut bt) = marbhttp_header_secure::binary_http::BodyTracker::new(data.first().map(|&b| u64::from(b)), 65_536) { let _ = (bt.push(data.len()), bt.finish()); }
+        let _ = (marbhttp_header_secure::binary_http::is_valid_strict_header_name(data), marbhttp_header_secure::binary_http::is_valid_strict_header_value(data), marbhttp_header_secure::binary_http::is_forbidden_header_name(data));
     }
     fn fuzz_h3(data: &[u8]) {
         use marbhttp_h3::{decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
@@ -370,6 +381,12 @@ def_items! {
         if let Ok((ust, n)) = UniStreamType::decode(data) { assert!(n <= data.len()); chk_enc_rt!(|b: &mut Vec<u8>| ust.encode(b), |s| ust.encode(s), UniStreamType::decode, ust); }
         if let Ok((sid, payload)) = decode_h3_datagram(data) { let mut denc = Vec::new(); if encode_h3_datagram(sid, payload, &mut denc).is_ok() { chk_slice_sink(&denc, |s| encode_h3_datagram(sid, payload, s)); assert_eq!(decode_h3_datagram(&denc).unwrap(), (sid, payload)); } }
         if let Ok((cap, n)) = decode_capsule(data, 65_536) { assert!(n <= data.len()); chk_enc_rt!(|b: &mut Vec<u8>| encode_capsule(&cap, b), |s| encode_capsule(&cap, s), |b| decode_capsule(b, 65_536), cap); }
+        let (mut cr_full, mut cr_split) = (marbhttp_h3::CapsuleReader::new(65_536), marbhttp_h3::CapsuleReader::new(65_536));
+        let (mut cf, mut cs, mut sr) = (Vec::new(), Vec::new(), Ok(()));
+        let fr = cr_full.feed(data, |c| cf.push((c.capsule_type(), c.payload().to_vec()))).and_then(|_| cr_full.finish());
+        for ch in data.chunks(3) { if let Err(e) = cr_split.feed(ch, |c| cs.push((c.capsule_type(), c.payload().to_vec()))) { sr = Err(e); break; } }
+        if sr.is_ok() { sr = cr_split.finish(); }
+        assert_eq!((fr.is_ok(), cf), (sr.is_ok(), cs));
         if let Ok((qh, n)) = parse_quic_packet_header(data, 8) { assert!(n <= data.len()); chk_enc_rt!(|b: &mut Vec<u8>| encode_quic_packet_header(&qh, b), |s| encode_quic_packet_header(&qh, s), |b| parse_quic_packet_header(b, 8), qh); }
         if let Ok((ref f, c)) = parse_h3_frame(data, 65_536) {
             assert!(c > 0 && c <= data.len());
@@ -404,7 +421,76 @@ def_items! {
         let mut h3_srv = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true));
         drive_frames(data, |s| h3_srv.feed_request_frame(0, s, false).map(|(_, n)| n));
     }
-    const MODES: [fn(&[u8]); 17] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range, fuzz_uri, fuzz_cond, fuzz_bytesink_encoders, fuzz_framing_single_pass, fuzz_h2, fuzz_h3];
+    fn fuzz_ext_headers(data: &[u8]) {
+        use marbhttp_header_secure::{auth, cors, forwarded, sfv, ExtensiblePriority};
+        if let Ok(o) = cors::parse_origin(data) { let mut w = Vec::new(); o.encode(&mut w).unwrap(); chk_slice_sink(&w, |s| o.encode(s)); assert_eq!(cors::parse_origin(&w), Ok(o)); }
+        if let Ok(ao) = cors::parse_allow_origin(data) { let mut w = Vec::new(); ao.encode(&mut w).unwrap(); chk_slice_sink(&w, |s| ao.encode(s)); assert_eq!(cors::parse_allow_origin(&w), Ok(ao)); }
+        if let Ok(c) = cors::parse_allow_credentials(data) { assert!(c); }
+        if let Ok(ma) = cors::parse_max_age(data) { let mut w = Vec::new(); cors::encode_max_age(ma, &mut w).unwrap(); assert_eq!(cors::parse_max_age(&w), Ok(ma)); }
+        if let Ok(ms) = cors::parse_allow_methods(data) { for m in ms.iter() { assert!(ms.allows(m)); } }
+        if let Ok(rh) = cors::parse_request_headers(data) { for h in rh.iter() { assert!(rh.contains(h)); } }
+        if let Ok(ah) = cors::parse_allow_headers(data) { for h in ah.iter() { assert!(ah.allows(h)); } }
+        if let Ok(els) = forwarded::parse_forwarded(data).collect::<Result<Vec<_>, _>>() {
+            for el in &els { let mut w = Vec::new(); el.encode(&mut w).unwrap(); assert_eq!(forwarded::ForwardedElement::parse(&w), Ok(*el)); }
+        }
+        let xff: Result<Vec<_>, _> = forwarded::parse_x_forwarded_for(data).collect();
+        if let Ok(ips) = xff { assert_eq!(forwarded::resolve_x_forwarded_for_client(data, 0), Ok(ips.last().copied())); }
+        let _ = (forwarded::parse_x_forwarded_proto(data), forwarded::parse_x_forwarded_host(data), forwarded::parse_via(data).take(16).count());
+        if let Ok(cred) = auth::parse_authorization(data) {
+            assert!(format!("{cred:?}").contains("<redacted>"));
+            match cred {
+                auth::Credentials::Basic(b64) => {
+                    let mut dec = vec![0u8; b64.len() + 4];
+                    if let Ok(bc) = auth::decode_basic_into(b64, &mut dec) { let mut enc = Vec::new(); auth::encode_basic(bc.user_id, bc.password, &mut enc).unwrap(); assert!(matches!(auth::parse_authorization(&enc), Ok(auth::Credentials::Basic(_)))); }
+                }
+                auth::Credentials::Bearer(tok) => { let mut enc = Vec::new(); auth::encode_bearer(tok, &mut enc).unwrap(); assert_eq!(auth::parse_authorization(&enc), Ok(auth::Credentials::Bearer(tok))); }
+                auth::Credentials::Digest(it) => { let _ = it.take(16).count(); }
+                auth::Credentials::Other { payload: auth::AuthPayload::Params(it), .. } => { let _ = it.take(16).count(); }
+                auth::Credentials::Other { .. } => {}
+            }
+        }
+        let _ = auth::parse_challenges(data).take(16).count();
+        let (ep, h2p, h3p) = (ExtensiblePriority::parse(data), marbhttp_h2::StreamPriority::try_parse(data), marbhttp_h3::H3Priority::parse(data));
+        assert_eq!((ep.map(|p| (p.urgency, p.incremental)), h2p.map(|p| (p.urgency, p.incremental))), (h3p.map(|p| (p.urgency, p.incremental)), h3p.map(|p| (p.urgency, p.incremental))));
+        if let Ok(it) = sfv::parse_item(data) {
+            let mut u = Vec::new();
+            let norm = match it.bare { sfv::BareItem::String(raw) => { sfv::unescape_string(raw, &mut u).unwrap(); sfv::Item { bare: sfv::BareItem::String(&u), params: it.params } } _ => it };
+            let mut w = Vec::new(); norm.encode(&mut w).unwrap(); assert_eq!(sfv::parse_item(&w).map(|x| x.bare), Ok(it.bare));
+        }
+        let _ = (sfv::parse_list(data).take(16).count(), sfv::parse_dict(data).take(16).count());
+    }
+    fn fuzz_multipart(data: &[u8]) {
+        use marbhttp_body::multipart::{parse_content_disposition, MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartStep};
+        use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+        let _ = parse_content_disposition(data);
+        fn drive(buf: &[u8], cap: usize, sec: bool) -> Result<Vec<Vec<u8>>, marbhttp_body::multipart::MultipartError> {
+            let (mut md, mut sd) = (MultipartDecoder::new(b"bnd", MultipartConfig::default())?, SecureMultipartDecoder::new(b"bnd", SecureMultipartConfig::default())?);
+            let (mut pos, mut av, mut parts, mut cur) = (0usize, cap.min(buf.len()), Vec::new(), Vec::new());
+            for _ in 0..buf.len().saturating_mul(4) + 64 {
+                match if sec { sd.step(&buf[pos..av])? } else { md.step(&buf[pos..av])? } {
+                    MultipartStep::PartStart { consumed } => { pos += consumed; cur.clear(); }
+                    MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } => pos += consumed,
+                    MultipartStep::Body { data, consumed } => { cur.extend_from_slice(data); pos += consumed; }
+                    MultipartStep::PartEnd { consumed } => { parts.push(core::mem::take(&mut cur)); pos += consumed; }
+                    MultipartStep::Done { .. } => { if sec { sd.finish_eof()?; } else { md.finish_eof()?; } return Ok(parts); }
+                    MultipartStep::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { if sec { sd.finish_eof()?; } else { md.finish_eof()?; } return Ok(parts); } }
+                }
+            }
+            Err(marbhttp_body::multipart::MultipartError::PrematureEof)
+        }
+        let split = (data.len() / 3).max(1);
+        assert_eq!(drive(data, data.len().max(1), false), drive(data, split, false));
+        let sr = drive(data, split, true);
+        assert_eq!(drive(data, data.len().max(1), true), sr);
+        if let Ok(p) = sr { assert_eq!(drive(data, split, false), Ok(p)); }
+        let ((mut w1, mut w2), (mut e1, mut e2)) = ((Vec::new(), Vec::new()), (MultipartEncoder::new(b"bnd").unwrap(), SecureMultipartEncoder::new(b"bnd", SecureMultipartConfig::default()).unwrap()));
+        if e1.start_form_part(b"f", None, None, [], &mut w1).and_then(|_| e1.write_body(data, &mut w1)).and_then(|_| e1.finish(&mut w1)).is_ok()
+            && e2.start_form_part(b"f", None, None, [], &mut w2).and_then(|_| e2.write_body(data, &mut w2)).and_then(|_| e2.finish(&mut w2)).is_ok()
+        {
+            assert_eq!(w1, w2);
+        }
+    }
+    const MODES: [fn(&[u8]); 19] = [fuzz_parse_request, fuzz_parse_request_secure, fuzz_parse_request_resume, fuzz_parse_head_lazy, fuzz_parse_chunk_size, fuzz_parse_headers, fuzz_parse_response, fuzz_parse_response_resume, fuzz_validate_headers_secure, fuzz_decode_body_secure, fuzz_range, fuzz_uri, fuzz_cond, fuzz_bytesink_encoders, fuzz_framing_single_pass, fuzz_h2, fuzz_h3, fuzz_ext_headers, fuzz_multipart];
 }
 
 fuzz_target!(|data: &[u8]| {

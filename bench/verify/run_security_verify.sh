@@ -146,9 +146,11 @@ detect_external_tool() {
 # =============================================================================
 step "1/5 Built-in fast local verification gates"
 
+printf '  [run] cargo test -p bench --lib --bins (debug)\n'
+cargo test -p bench --lib --bins
 printf '  [run] cargo test --release -p bench\n'
 cargo test --release -p bench
-record_result "Core" "cargo test -p bench" "PASS" "all bench unit & parity tests passed"
+record_result "Core" "cargo test -p bench" "PASS" "all bench debug & release unit/parity tests passed"
 
 printf '  [run] alloc feature tests (marbhttp-header-secure, marbhttp-body, marbhttp-body-secure)\n'
 cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
