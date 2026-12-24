@@ -65,29 +65,34 @@ To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصا
 `bench` includes deterministic RFC conformance, HTTP smuggling/desync differential verification, grammar-aware differential fuzzing, a stateful/loopback/stdin/qlog protocol harness (`proto_harness`), an ABNF grammar specification (`bench/verify/http_grammar.abnf`), and a C11 C-ABI/formal oracle (`bench/verify/c_abi_oracle.c`) — all strictly inside `bench/**` without modifying any `marbhttp-*` library crate:
 
 ```bash
-# Deterministic RFC 9110/9111/9112/9113/9114/3986/9651 conformance suite
+# Deterministic RFC 9110/9111/9112/9113/9114/3986/9297/9651 conformance suite
+# (plus optional --corpora-dir for hpack-test-case decode + HpackEncoder round-trip,
+#  QIFS raw + encoded/qpack-05 interop streams, and structured-field-tests)
 cargo run --release -p bench --bin rfc_conformance
 
-# Smuggling/desync differential corpus (45 H1 + 18 URI + 21 H2 + 20 H3 vectors)
+# Smuggling/desync differential corpus (H1, Cookie/Set-Cookie, MediaType/Accept-Encoding, URI, H2, H3)
 cargo run --release -p bench --bin sec_diff
 
 # ABNF grammar-aware structured differential fuzzer across all parsers & codecs
 cargo run --release -p bench --bin difffuzz -- --iters 5000
 
-# Lightweight stdin / loopback TCP / qlog / ABNF seed-corpus harness
+# Lightweight stdin / loopback TCP (H1 & H2) / qlog / ABNF seed-corpus harness
 cargo run --release -p bench --bin proto_harness -- --self-test
 cargo run --release -p bench --bin proto_harness -- --dump-grammar-seeds /tmp/mh_seeds
 cargo run --release -p bench --bin proto_harness -- --emit-qlog /tmp/mh_trace.sqlog
 
-# All-in-one local verification runner (runs fast local gates + proto_harness + C-ABI oracle,
-# auto-detects all optional fuzzers, RFC suites, differential/smuggling tools, and formal verifiers,
-# and prints a [PASS]/[SKIP] summary table)
+# Fetch official HPACK / QIFS / Structured Fields corpora into /tmp/mh_corpora
+bash bench/verify/fetch_official_corpora.sh /tmp/mh_corpora
+
+# All-in-one local verification runner (runs fast local gates, x86_64 SIMD --tests including
+# non-BMI AVX2, proto_harness + C-ABI oracle, live h2spec against proto_harness --h2-tcp-server
+# when h2spec is installed, auto-detects optional tools, and prints a [PASS]/[SKIP] summary table)
 bash bench/verify/run_security_verify.sh
 ```
 
 ### Full Verification Tooling Matrix (`bench/verify/run_security_verify.sh`)
 
-`bench/verify/run_security_verify.sh` always runs the fast built-in gates (`cargo test --release -p bench`, `rfc_conformance`, `sec_diff`, `difffuzz --iters 5000`, `proto_harness --self-test`, `bench/verify/c_abi_oracle.c`, and `bench/verify/http_grammar.abnf`) and automatically detects or provides install guidance for every tool across all 4 verification categories:
+`bench/verify/run_security_verify.sh` always runs the fast built-in gates (`cargo test --release -p bench`, x86_64 SIMD `--tests` across scalar/`x86-64-v2`/`x86-64-v3`/`+avx2,-bmi1,-bmi2`, `rfc_conformance`, `sec_diff`, `difffuzz --iters 5000`, `proto_harness --self-test`, `bench/verify/c_abi_oracle.c`, and `bench/verify/http_grammar.abnf`), executes `h2spec` live against `proto_harness --h2-tcp-server` when `h2spec` is installed, and automatically detects or provides install guidance for every tool across all 4 verification categories:
 
 #### 1. Coverage-Guided, Grammar & Stateful Fuzzers + Sanitizers
 - **libFuzzer (`cargo-fuzz`) + ASan/UBSan (`-Zsanitizer=address,undefined`)**:

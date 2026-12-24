@@ -144,11 +144,12 @@ record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests pass
 
 case "$(uname -m)" in
     x86_64|amd64)
-        printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3)\n'
-        RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --test suite --target-dir target/simd-scalar
-        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --test suite --target-dir target/simd-v2
-        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --test suite --target-dir target/simd-v3
-        record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3 suite tests passed"
+        printf '  [run] x86_64 SIMD tier tests (scalar, x86-64-v2, x86-64-v3, avx2-nobmi)\n'
+        RUSTFLAGS="-D warnings -C target-feature=-sse4.2,-avx2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-scalar
+        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v2
+        RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" cargo test --release -p marbhttp-header --tests --target-dir target/simd-v3
+        RUSTFLAGS="-D warnings -C target-feature=+avx2,-bmi1,-bmi2" cargo test --release -p marbhttp-header --tests --target-dir target/simd-avx2-nobmi
+        record_result "Core" "x86_64 SIMD tiers" "PASS" "scalar, x86-64-v2, x86-64-v3, avx2-nobmi integration tests passed"
         ;;
 esac
 
@@ -274,7 +275,33 @@ step "3/5 RFC & conformance suites"
 
 detect_external_tool "RFC/Conformance" "h1spec" "h1spec" "H1SPEC_DIR" "h1spec (RFC 9112 vectors also in rfc_conformance)"
 detect_external_tool "RFC/Conformance" "Http11Probe" "http11probe Http11Probe" "HTTP11PROBE_DIR" "Http11Probe (RFC 9112 vectors also in rfc_conformance)"
-detect_external_tool "RFC/Conformance" "h2spec" "h2spec" "H2SPEC_DIR" "go install github.com/summerwind/h2spec/cmd/h2spec@latest"
+H2SPEC_BIN=""
+if command -v h2spec >/dev/null 2>&1; then
+    H2SPEC_BIN="$(command -v h2spec)"
+elif [[ -n "${H2SPEC_DIR:-}" && -x "${H2SPEC_DIR}/h2spec" ]]; then
+    H2SPEC_BIN="${H2SPEC_DIR}/h2spec"
+fi
+if [[ -n "$H2SPEC_BIN" ]]; then
+    cargo build --release -p bench --bin proto_harness >/dev/null
+    H2_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18082)"
+    ./target/release/proto_harness --h2-tcp-server "127.0.0.1:${H2_PORT}" >/dev/null 2>&1 &
+    H2_SRV_PID=$!
+    trap 'kill "$H2_SRV_PID" 2>/dev/null || true' EXIT
+    sleep 0.3
+    printf '  [run] h2spec against proto_harness --h2-tcp-server 127.0.0.1:%s\n' "$H2_PORT"
+    h2_rc=0
+    "$H2SPEC_BIN" -h 127.0.0.1 -p "$H2_PORT" -o 2 || h2_rc=$?
+    kill "$H2_SRV_PID" 2>/dev/null || true
+    wait "$H2_SRV_PID" 2>/dev/null || true
+    trap - EXIT
+    if [[ "$h2_rc" -ne 0 ]]; then
+        echo "error: h2spec failed (exit $h2_rc)" >&2
+        exit "$h2_rc"
+    fi
+    record_result "RFC/Conformance" "h2spec" "PASS" "executed against proto_harness --h2-tcp-server (port ${H2_PORT})"
+else
+    detect_external_tool "RFC/Conformance" "h2spec" "h2spec" "H2SPEC_DIR" "go install github.com/summerwind/h2spec/cmd/h2spec@latest"
+fi
 detect_external_tool "RFC/Conformance" "h3spec" "h3spec" "H3SPEC_DIR" "https://github.com/kazu-yamamoto/h3spec"
 detect_external_tool "RFC/Conformance" "h3i" "h3i" "H3I_DIR" "cargo install h3i"
 detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "git clone https://github.com/http2jp/hpack-test-case (RFC 7541 vectors also in rfc_conformance)"

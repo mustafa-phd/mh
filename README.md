@@ -11,12 +11,12 @@ High-performance, zero-dependency HTTP/1.x, HTTP/2, and HTTP/3 parsing, security
 
 | Crate | Role |
 |---|---|
-| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, multi-value header lookup (`get_all`/`headers_all`), O(1) `KnownHeader`/`HeaderIndex`, zero-copy `uri` parsing, conditional/Cache-Control (`cond`), and RFC 9110 `Range` / `Content-Range` / `If-Range` parsers. |
-| `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits), zero-copy `uri` + `KnownHeader`/`HeaderIndex`, plus shared `ByteSink`/`SliceSink` and binary HTTP codec primitives. Zero dependencies. |
-| `marbhttp-body` | Zero-copy Content-Length, chunked, and close-delimited body decoder plus outbound `BodyEncoder`/`ChunkedEncoder`/`ClEncoder` tightly coupled to `marbhttp-header` spans. |
+| `marbhttp-header` | HTTP/1.x head parser with SIMD tiers (AVX2, AVX-512, NEON, scalar), strict + span APIs, multi-value header lookup (`get_all`/`headers_all`), O(1) `KnownHeader`/`HeaderIndex`, zero-copy `uri` parsing, conditional/Cache-Control (`cond`), `media` (`Accept-Encoding`/`MediaType`), and RFC 9110 `Range` / `Content-Range` / `If-Range` parsers. |
+| `marbhttp-header-secure` | Standalone secure HTTP/1.x head validation (framing, `Host`, request-target, `tchar`, limits), zero-copy `uri`, `cookie` (`Cookie`/`Set-Cookie`), and `KnownHeader`/`HeaderIndex`, plus shared `ByteSink`/`SliceSink` and binary HTTP codec primitives. Zero dependencies. |
+| `marbhttp-body` | Standalone, zero-dependency, zero-copy Content-Length, chunked (with cumulative extension/trailer budgets), and close-delimited body decoder plus outbound `BodyEncoder`/`ChunkedEncoder`/`ClEncoder`. |
 | `marbhttp-body-secure` | Secure Content-Length, chunked, and trailer body decoder driven by `marbhttp-header-secure` outcomes. |
 | `marbhttp-h2` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/2 (RFC 9113), HPACK (RFC 7541), client/server roles, `1xx` informational responses, Extended CONNECT (RFC 8441), `PRIORITY_UPDATE` (RFC 9218), two-phase `GOAWAY`, `ErrorScope`, `ByteSink`/`SliceSink`, and `h2c` upgrade codec. |
-| `marbhttp-h3` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), `PRIORITY_UPDATE` (RFC 9218), Extended CONNECT (RFC 9220), Datagrams (RFC 9297), QUIC packet/lifecycle (RFC 9000/9001), `ByteSink`/`SliceSink`, and `QuicTransport` / `H3TransportDriver`. |
+| `marbhttp-h3` | Zero-dependency, `no_std` (+ `alloc`), `#![forbid(unsafe_code)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), `PRIORITY_UPDATE` (RFC 9218), Extended CONNECT (RFC 9220), Datagrams & Capsules (RFC 9297), QUIC packet/lifecycle (RFC 9000/9001), `ByteSink`/`SliceSink`, and `QuicTransport` / `H3TransportDriver`. |
 | `bench` | Workspace benchmark harnesses, differential fuzzers (`difffuzz`, `sec_diff`), and competitor comparisons (not a published library crate). |
 
 See each crate's `README.md` for API details and security contracts.
@@ -156,10 +156,10 @@ cargo run --example h3_roundtrip -p marbhttp-h3
 ```bash
 # Enable versioned repository Git hooks once per clone
 # (.githooks/pre-commit runs the structural guardrails above, workspace + fuzz fmt, 6-crate no_std check,
-#  and workspace + fuzz Clippy;
+#  locked fuzz metadata, and workspace + optional-feature + fuzz Clippy;
 #  .githooks/pre-push runs fast debug library tests + doctests, release workspace tests, warning-free rustdoc,
-#  6-crate no_std unit tests + doctests, --features alloc tests, x86_64 SIMD tier tests, optional Miri,
-#  shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check)
+#  6-crate no_std unit tests + doctests, --features alloc tests, x86_64 SIMD tier --tests (including non-BMI AVX2),
+#  optional Miri, shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check)
 git config core.hooksPath .githooks
 
 # Verify rustfmt formatting across all workspace crates and fuzz targets
@@ -179,19 +179,21 @@ cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -
 cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 
 # Verify shell syntax and run offline competitor harness & report tests
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
 bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 
-# Run Clippy with zero warnings across all workspace crates, targets, and fuzz crate
+# Run Clippy with zero warnings across workspace, optional features, and fuzz crate
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
-cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets
+cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
+cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 
 # Run differential fuzzers & security parity checks

@@ -28,22 +28,6 @@ static int init_qpack_ctx(void *vctx) {
     return 0;
 }
 
-static int warm_qpack_ctx(void *vctx, const unsigned char *buf, size_t len) {
-    H2oQpackCtx *ctx = (H2oQpackCtx *)vctx;
-    const uint8_t *src = buf;
-    const uint8_t *end = buf + len;
-    int64_t unblocked = 0;
-    const char *err_desc = NULL;
-    if (len > 0 && (buf[0] & 0xe0) != 0x20) {
-        static const uint8_t set_cap_4096[3] = {0x3f, 0xe1, 0x1f};
-        const uint8_t *cs = set_cap_4096;
-        if (h2o_qpack_decoder_handle_input(ctx->dec, &unblocked, &cs, set_cap_4096 + sizeof(set_cap_4096), &err_desc) != 0) {
-            return 1;
-        }
-    }
-    return h2o_qpack_decoder_handle_input(ctx->dec, &unblocked, &src, end, &err_desc) == 0 ? 0 : 1;
-}
-
 static void bind_qpack_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
     H2oQpackCtx *ctx = (H2oQpackCtx *)vctx;
     ctx->buf = buf;
@@ -75,6 +59,10 @@ static size_t decode_qpack_once(void *vctx) {
         0, &blocked_ref, &stats, outbuf, &outbufsize, ctx->buf, ctx->len, &err_desc
     );
     if (rc != 0) {
+        return 0;
+    }
+    size_t total_hdrs = headers.size + (method.base != NULL) + (scheme != NULL) + (authority.base != NULL) + (path.base != NULL) + (protocol.base != NULL);
+    if (ctx->expected_count != 0 && total_hdrs != ctx->expected_count) {
         return 0;
     }
     size_t acc = method.len + authority.len + path.len + protocol.len + (scheme ? scheme->name.len : 0);
@@ -163,14 +151,6 @@ int main(int argc, char **argv) {
         if (init_qpack_ctx(&qctx) != 0) {
             bench_free_payloads(payloads, count);
             return 1;
-        }
-        if (payloads[i].init_buf && payloads[i].init_bytes > 0) {
-            if (warm_qpack_ctx(&qctx, payloads[i].init_buf, payloads[i].init_bytes) != 0) {
-                fprintf(stderr, "WARM FAIL [h2o-h3] on %s\n", payloads[i].name);
-                cleanup_qpack_ctx(&qctx);
-                bench_free_payloads(payloads, count);
-                return 1;
-            }
         }
         bind_qpack_payload(&qctx, payloads[i].buf, payloads[i].wire_bytes, payloads[i].expected_count);
         if (decode_qpack_once(&qctx) == 0) {

@@ -29,10 +29,10 @@ items! {
         fn build() -> Self {
             let (mut vi_wire, mut tmp) = (Vec::with_capacity(16), [0u8; 8]);
             for &v in QUIC_VARINTS { let n = encode_varint(v, &mut tmp).unwrap(); vi_wire.extend_from_slice(&tmp[..n]); }
-            let (init_hdr, short_hdr, fh) = (QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: DCID, scid: SCID, token: b"", payload_len: 1170, pn_len: 2 }, QuicPacketHeader::ShortOneRtt { spin_bit: true, key_phase: false, pn_len: 2, dcid: DCID }, H3FrameHeader { frame_type: H3FrameType::Data, length: 16_384 });
+            let (init_hdr, short_hdr, fh) = (QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: DCID, scid: SCID, token: b"", payload_len: 1174, pn_len: 2 }, QuicPacketHeader::ShortOneRtt { spin_bit: true, key_phase: false, pn_len: 2, dcid: DCID }, H3FrameHeader { frame_type: H3FrameType::Data, length: 16_384 });
             let (mut init_wire, mut short_wire, mut fh_wire) = (Vec::with_capacity(1200), Vec::with_capacity(32), Vec::new());
             let (init_hdr_len, short_hdr_len) = (encode_quic_packet_header(&init_hdr, &mut init_wire).unwrap(), encode_quic_packet_header(&short_hdr, &mut short_wire).unwrap());
-            init_wire.resize(init_wire.len() + 1170, 0x00); short_wire.resize(short_wire.len() + 20, 0x00); fh.encode(&mut fh_wire).unwrap();
+            init_wire.resize(init_wire.len() + 1174, 0x00); short_wire.resize(short_wire.len() + 20, 0x00); fh.encode(&mut fh_wire).unwrap();
             let enc0 = |hs: &[(&[u8], &[u8])]| { let mut v = Vec::new(); QpackEncoder::new(0, true).encode_field_section(hs, &mut v, None); v };
             let (static_block, lit_block, secure_12_block) = (enc0(STATIC_HEADERS), enc0(REQ_HEADERS), enc0(SECURE_REQ_12));
             let (mut enc_stream, mut dyn_block) = (Vec::new(), Vec::new());
@@ -88,7 +88,7 @@ items! {
     fn verify_all(p: &H3Payloads) {
         assert_eq!(p.vi_wire.len(), 15);
         assert_eq!(decode_varints(&p.vi_wire).0, QUIC_VARINTS.len());
-        assert!(p.init_wire.len() >= 1196);
+        assert!(p.init_wire.len() >= 1200);
         assert_eq!((p.init_hdr_len, parse_quic_packet_header(&p.init_wire, DCID.len()).unwrap().1), (26, 26));
         assert_eq!((p.short_hdr_len, parse_quic_packet_header(&p.short_wire, DCID.len()).unwrap().1), (9, 9));
         let (mut scratch, mut dec) = (QpackScratch::new(), QpackDecoder::new(4096, 0));

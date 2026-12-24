@@ -89,6 +89,7 @@ items! {
         const SAMPLES: &[&[u8]] = &[
             b"Wed, 21 Oct 2015 07:28:00 GMT", b"Thu, 29 Feb 2024 12:00:00 GMT", b"Sun Nov  6 08:49:37 1994", b"\"v1\"", b"W/\"v1\"",
             b"\"a\", W/\"b\", \"c\"", b"*", b"public, max-age=3600, immutable", b"private=\"Set-Cookie\", no-cache, no-store", b"max-age=0, s-maxage=60",
+            b"a=1; b=\"2\"", b"sid=abc; Path=/; HttpOnly; Secure; Max-Age=60; SameSite=Strict", b"zstd, br;q=0.9, gzip;q=0", b"application/json; charset=utf-8",
         ];
         rng.pick(SAMPLES).to_vec()
     }
@@ -219,7 +220,7 @@ items! {
         let resp: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n|HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n|HTTP/1.0 404 Not Found\r\nServer: mh\r\nConnection: close\r\n\r\n|HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nX-Trace: 123\r\n\r\n|HTTP/1.1 100 Continue\r\n\r\n|HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n|HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n".split(|&b| b == b'|').collect();
         let chk: Vec<&[u8]> = b"0\r\n\r\n|5\r\nhello\r\n0\r\n\r\n|4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n|a\r\n0123456789\r\n0\r\nX-Checksum: abc123\r\nX-Sig: def456\r\n\r\n|3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n|2\r\nhi\r\n0\r\nX_Under: val\r\n\r\n".split(|&b| b == b'|').collect();
         let rng_s: Vec<&[u8]> = b"bytes=0-499|bytes=500-999, 1000-1499|bytes=-500|bytes=9500-|bytes=0-0, -1|BYTES=10-20, 30-|bytes=99999-100000|bytes=10-5|items=0-5|bytes 0-499/1234|bytes */1234|\"etag-v1\"".split(|&b| b == b'|').collect();
-        let cond_s: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5".split(|&b| b == b'|').collect();
+        let cond_s: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|\"v1\"|W/\"v1\"|\"a\", W/\"b\", \"c\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, max-stale=10, must-revalidate, immutable|private=\"Set-Cookie\", s-maxage=120, min-fresh=5|a=1; b=2|sid=x; Secure; SameSite=None|gzip, br;q=0.8, deflate;q=0|text/plain; charset=utf-8".split(|&b| b == b'|').collect();
         let h2_s: &[&[u8]] = &[
             b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80",
             b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x04\x08\x00\x00\x00\x00\x00\x00\x01\x00\x00", b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00",

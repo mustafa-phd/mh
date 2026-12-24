@@ -203,7 +203,7 @@ trap 'rm -rf "${tmp_dir}"' EXIT
 cat > "${tmp_dir}/manifest.tsv" <<'EOF'
 kind	name	filename	wire_bytes	expected_count
 h3-frame	marb-h3-frame-data-large	h3_frame_data_large.bin	65780	7
-quic	quic_initial_header_decode	quic_initial_hdr.bin	1196	1
+quic	quic_initial_header_decode	quic_initial_hdr.bin	1200	1
 quic	quic_short_header_decode	quic_short_hdr.bin	29	1
 EOF
 cat > "${tmp_dir}/h3.json" <<'EOF'
@@ -217,11 +217,11 @@ if ! grep -q $'^h3\tquic_varint_decode\tmarb-h3\t4\t' "${tmp_dir}/out.tsv"; then
     fail "convert_marb_proto_json did not preserve exact JSON payload_bytes 4"
 fi
 if ! grep -q $'^h3\tquic_initial_header_decode\tmarb-h3\t26\t' "${tmp_dir}/out.tsv" || ! grep -q $'^h3\tquic_short_header_decode\tmarb-h3\t9\t' "${tmp_dir}/out.tsv"; then
-    fail "convert_marb_proto_json must use parsed QUIC header bytes (26/9) instead of padded manifest sizes (1196/29)"
+    fail "convert_marb_proto_json must use parsed QUIC header bytes (26/9) instead of padded manifest sizes (1200/29)"
 fi
 cat > "${tmp_dir}/ext.tsv" <<'EOF'
 kind	payload	parser	wire_bytes	ns_per_iter	m_req_s	gib_s	status
-h3	quic_initial_header_decode	quicly	1196	10.000	100.0000	111.3862	ok
+h3	quic_initial_header_decode	quicly	1200	10.000	100.0000	111.7587	ok
 h3	quic_short_header_decode	quicly	29	2.000	500.0000	13.5042	ok
 EOF
 normalize_quic_header_tsv "${tmp_dir}/ext.tsv"

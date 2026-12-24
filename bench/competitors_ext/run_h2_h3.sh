@@ -104,7 +104,7 @@ PY
 }
 
 # Normalize QUIC header rows in external TSV outputs to parsed header byte lengths
-# (Initial = 26B, Short = 9B) rather than padded UDP datagram sizes (1196B / 29B).
+# (Initial = 26B, Short = 9B) rather than padded UDP datagram sizes (1200B / 29B).
 normalize_quic_header_tsv() {
     local tsv_path="$1"
     local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"

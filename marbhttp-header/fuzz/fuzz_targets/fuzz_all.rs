@@ -183,6 +183,10 @@ def_items! {
             let mut nb = Vec::new(); let n = decode_chunked_with_trailers(data, &BodyConfig::default(), |s| nb.extend_from_slice(s)).unwrap();
             assert_eq!((nb, n.trailers, n.consumed), (sb, st.as_slice(), sc));
             for tr in marbhttp_body::TrailerIter::new(&st, BodyConfig::default()) { assert!(!tr.expect("TrailerIter failed on decoded trailers").name.is_empty()); }
+            if !st.is_empty() {
+                let tight = st.len().saturating_sub(1);
+                assert!(decode_secure_chunked_with_trailers(data, &scfg.with_max_total_trailer_bytes(tight), |_| {}).is_err());
+            }
         }
         let (cl, mut cp, mut cd) = (data.len() as u64, SecureClDecoder::new(data.len() as u64, scfg).unwrap(), SecureCloseDelimitedDecoder::new(scfg));
         let (co, _, p) = pull(&mut cp, data, full, SecureClDecoder::step, |_| Ok(())).unwrap();
@@ -262,6 +266,14 @@ def_items! {
         let c = parse_cache_control(data);
         assert_eq!(c, CacheControl::parse(data));
         if let Ok(cc) = c { let mut m = cc; m.merge(cc); assert_eq!(m, cc); }
+        use marbhttp_header::media::{parse_accept_encoding, parse_media_type, AcceptEncoding, MediaType};
+        use marbhttp_header_secure::cookie::{parse_cookies, parse_set_cookie, SetCookie};
+        let (ae, mt, sck) = (parse_accept_encoding(data), parse_media_type(data), parse_set_cookie(data));
+        assert_eq!((ae, mt, sck), (AcceptEncoding::parse(data), MediaType::parse(data), SetCookie::parse(data)));
+        if let Ok(a) = ae { let mut m = a; m.merge(a); assert_eq!(m, a); }
+        if let Ok(m) = mt { assert!(!m.ty.is_empty() && !m.subtype.is_empty() && m.is_type(m.ty, m.subtype)); let _ = (m.charset(), m.boundary()); }
+        if let Ok(sc) = sck { assert!(!sc.name.is_empty()); }
+        for pair in parse_cookies(data).take(16).flatten() { assert!(!pair.0.is_empty()); }
     }
     fn fuzz_bytesink_encoders(data: &[u8]) {
         use marbhttp_body::{BodyEncoder, ChunkedEncoder, ClEncoder};
@@ -353,10 +365,11 @@ def_items! {
         drive_frames(data, |s| srv_est.feed_frame(s).map(|(_, n)| n));
     }
     fn fuzz_h3(data: &[u8]) {
-        use marbhttp_h3::{decode_h3_datagram, decode_varint, decode_varint_minimal, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
+        use marbhttp_h3::{decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
         if let Ok((v, n)) = decode_varint(data) { let mut tmp = [0u8; 8]; let m = encode_varint(v, &mut tmp).unwrap(); assert!(m <= n && decode_varint(&tmp[..m]).unwrap() == (v, m) && decode_varint_minimal(data).is_ok() == (m == n)); }
         if let Ok((ust, n)) = UniStreamType::decode(data) { assert!(n <= data.len()); chk_enc_rt!(|b: &mut Vec<u8>| ust.encode(b), |s| ust.encode(s), UniStreamType::decode, ust); }
         if let Ok((sid, payload)) = decode_h3_datagram(data) { let mut denc = Vec::new(); if encode_h3_datagram(sid, payload, &mut denc).is_ok() { chk_slice_sink(&denc, |s| encode_h3_datagram(sid, payload, s)); assert_eq!(decode_h3_datagram(&denc).unwrap(), (sid, payload)); } }
+        if let Ok((cap, n)) = decode_capsule(data, 65_536) { assert!(n <= data.len()); chk_enc_rt!(|b: &mut Vec<u8>| encode_capsule(&cap, b), |s| encode_capsule(&cap, s), |b| decode_capsule(b, 65_536), cap); }
         if let Ok((qh, n)) = parse_quic_packet_header(data, 8) { assert!(n <= data.len()); chk_enc_rt!(|b: &mut Vec<u8>| encode_quic_packet_header(&qh, b), |s| encode_quic_packet_header(&qh, s), |b| parse_quic_packet_header(b, 8), qh); }
         if let Ok((ref f, c)) = parse_h3_frame(data, 65_536) {
             assert!(c > 0 && c <= data.len());
@@ -370,7 +383,8 @@ def_items! {
             chk_enc_rt!(|b: &mut Vec<u8>| encode_h3_frame(f, b), |s| encode_h3_frame(f, s), |b| parse_h3_frame(b, 65_536), *f);
         }
         if let Err(e) = QpackDecoder::new(4096, 0).feed_encoder_stream(data) { let _ = e.scope(); }
-        let (mut dec, mut sc, cfg) = (QpackDecoder::new(4096, 0), QpackScratch::new(), SecureConfig::new());
+        let (mut dec, mut bdec, mut sc, cfg) = (QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 4), QpackScratch::new(), SecureConfig::new());
+        if let Ok(QpackDecodeStatus::Blocked { .. }) = bdec.decode_field_section_or_block(4, data, &mut sc, 65_536) { let _ = bdec.cancel_stream(4); }
         if dec.decode_field_section(data, &mut sc, 65_536).is_ok() {
             let (vreq, vresp, vtrl) = (validate_h3_request(&sc, &cfg), validate_h3_response(&sc, &cfg), validate_h3_trailers(&sc, &cfg));
             assert!(vreq.as_ref().is_ok_and(|h| !h.method(&sc).is_empty() && vtrl.is_err()) || vreq.is_err());
