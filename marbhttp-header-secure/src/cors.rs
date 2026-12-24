@@ -272,7 +272,7 @@ compact_items! {
                 let (part, next) = split_comma_opt(rest);
                 let tok = trim_ows(part);
                 let bit = CorsMethod::classify_token(tok).bit();
-                if bit != 0 { standard.0 |= bit; } else { ensure!(is_tchar_token(tok), CorsError::InvalidMethod); has_custom = true; }
+                if bit != 0 { standard.0 |= bit; } else { ensure!(is_tchar_token(tok) && tok != b"*", CorsError::InvalidMethod); has_custom = true; }
                 match next { Some(r) => rest = r, None => break }
             }
             Ok(Self::List { raw: s, standard, has_custom })
@@ -287,7 +287,7 @@ compact_items! {
         #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
             write_atomic(out, |s| match *self {
                 Self::Any => Ok(s.try_push(b'*')?),
-                Self::List { .. } => { let mut first = true; for m in self.iter() { if !first { s.try_extend_from_slice(b", ")?; } first = false; m.encode(s)?; } ensure!(!first, CorsError::Empty); Ok(()) }
+                Self::List { .. } => { let mut first = true; for m in self.iter() { bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod); if !first { s.try_extend_from_slice(b", ")?; } first = false; m.encode(s)?; } ensure!(!first, CorsError::Empty); Ok(()) }
             })
         }
     }
@@ -296,7 +296,7 @@ compact_items! {
     /// Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`.
     #[inline] pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> {
         ensure!(!methods.is_empty(), CorsError::Empty);
-        write_atomic(out, |s| { for (i, m) in methods.iter().enumerate() { if i > 0 { s.try_extend_from_slice(b", ")?; } m.encode(s)?; } Ok(()) })
+        write_atomic(out, |s| { for (i, m) in methods.iter().enumerate() { bail_if!(matches!(*m, CorsMethod::Other(b"*")) && methods.len() > 1, CorsError::InvalidMethod); if i > 0 { s.try_extend_from_slice(b", ")?; } m.encode(s)?; } Ok(()) })
     }
     impl KnownHeaderMask {
         /// Empty header bitmask.

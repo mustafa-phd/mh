@@ -660,7 +660,7 @@ compact_items! {
         if is_valid_strict_header_value(val) { Ok(()) } else { validate_value_slow(val) }
     }
     #[inline(always)] fn write_http1_block<S: ByteSink + ?Sized>(prefix: &[&[u8]], prefix_len: usize, headers: &[Header], buf: &[u8], forbid_cl: bool, (max_hosts, expect_host): (usize, Option<&[u8]>), out: &mut S) -> Result<(), BinaryHttpError> {
-        let (mut total, mut cookies, mut hosts) = (prefix_len + 2, 0usize, 0usize);
+        let (mut total, mut cookies, mut hosts, mut cl_seen) = (prefix_len + 2, 0usize, 0usize, false);
         for h in headers {
             let (name, val) = (span_bytes(buf, h.name)?, span_bytes(buf, h.value)?);
             validate_h1_emit_header(name, val)?;
@@ -669,8 +669,12 @@ compact_items! {
                 bail_if!(hosts > max_hosts, BinaryHttpError::HeaderSecurity(SecureError::DuplicateHost));
                 bail_if!(!host_valid(val), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
                 if let Some(exp) = expect_host { bail_if!(!eq_ascii_ci_fast(val, exp), BinaryHttpError::HeaderSecurity(SecureError::HostAuthorityMismatch)); }
-            } else if forbid_cl && name.len() == 14 && name == b"content-length" { return Err(BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody)); }
-            else if name.len() == 6 && name == b"cookie" { cookies += 1; }
+            } else if name.len() == 14 && name == b"content-length" {
+                bail_if!(forbid_cl, BinaryHttpError::HeaderSecurity(SecureError::UnexpectedBody));
+                bail_if!(cl_seen, BinaryHttpError::HeaderSecurity(SecureError::DuplicateContentLength));
+                bail_if!(parse_content_length(val).is_none(), BinaryHttpError::HeaderSecurity(SecureError::MalformedContentLength));
+                cl_seen = true;
+            } else if name.len() == 6 && name == b"cookie" { cookies += 1; }
             total = total.checked_add(name.len() + val.len() + 4).ok_or(BinaryHttpError::BufferTooSmall)?;
         }
         bail_if!(expect_host.is_some() && hosts == 0, BinaryHttpError::HeaderSecurity(SecureError::MissingHost));
