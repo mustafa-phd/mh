@@ -168,7 +168,7 @@ compact_items! {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct QuicLifecycle {
         level: EncryptionLevel, zero_rtt_accepted: bool, alpn_h3_negotiated: bool, handshake_confirmed: bool, address_validated: bool,
-        bytes_received_before_validation: u64, bytes_sent_before_validation: u64, key_phase: bool, key_updates: u32,
+        bytes_received_before_validation: u64, bytes_sent_before_validation: u64, key_phase: bool, key_updates: u32, highest_pn_by_phase: [Option<u64>; 2],
         zero_rtt_policy: ZeroRttPolicy, path_challenges_pending: u32, migrations_completed: u32, closed: bool,
     }
     impl_default! { QuicLifecycle => Self::new(ZeroRttPolicy::RejectNonIdempotent); }
@@ -176,7 +176,7 @@ compact_items! {
     impl QuicLifecycle {
         /// Creates a new [`QuicLifecycle`] starting at [`EncryptionLevel::Initial`].
         pub const fn new(zero_rtt_policy: ZeroRttPolicy) -> Self {
-            Self { level: EncryptionLevel::Initial, zero_rtt_accepted: false, alpn_h3_negotiated: false, handshake_confirmed: false, address_validated: false, bytes_received_before_validation: 0, bytes_sent_before_validation: 0, key_phase: false, key_updates: 0, zero_rtt_policy, path_challenges_pending: 0, migrations_completed: 0, closed: false }
+            Self { level: EncryptionLevel::Initial, zero_rtt_accepted: false, alpn_h3_negotiated: false, handshake_confirmed: false, address_validated: false, bytes_received_before_validation: 0, bytes_sent_before_validation: 0, key_phase: false, key_updates: 0, highest_pn_by_phase: [None, None], zero_rtt_policy, path_challenges_pending: 0, migrations_completed: 0, closed: false }
         }
         /// Creates a [`QuicLifecycle`] already confirmed at [`EncryptionLevel::OneRtt`].
         pub const fn established(zero_rtt_policy: ZeroRttPolicy) -> Self {
@@ -204,15 +204,21 @@ compact_items! {
         }
         pub_getters! {
             "Checks whether an HTTP method is allowed at a specific [`EncryptionLevel`]." => pub fn check_method_allowed_at_level(&self, level: EncryptionLevel, method: &[u8]) -> Result<(), H3Error> {
-                let ok = level != EncryptionLevel::ZeroRtt || match self.zero_rtt_policy { ZeroRttPolicy::AllowAll => true, ZeroRttPolicy::Disabled => false, ZeroRttPolicy::RejectNonIdempotent => is_safe_zero_rtt_method(method) };
-                if ok { Ok(()) } else { Err(H3Error::ZeroRttReplayRejected) }
+                match level {
+                    EncryptionLevel::OneRtt => Ok(()),
+                    EncryptionLevel::ZeroRtt => match self.zero_rtt_policy { ZeroRttPolicy::AllowAll => Ok(()), ZeroRttPolicy::Disabled => Err(H3Error::ZeroRttReplayRejected), ZeroRttPolicy::RejectNonIdempotent => if is_safe_zero_rtt_method(method) { Ok(()) } else { Err(H3Error::ZeroRttReplayRejected) } },
+                    EncryptionLevel::Initial | EncryptionLevel::Handshake => Err(H3Error::InvalidEncryptionState),
+                }
             };
             "Checks whether an HTTP method is allowed at the current encryption level." => pub fn check_method_allowed(&self, method: &[u8]) -> Result<(), H3Error> { self.check_method_allowed_at_level(self.app_data_level().unwrap_or(self.level), method) };
         }
         pub_getters! {
             "Records `len` bytes received from an unvalidated peer to credit the 3x anti-amplification budget." => pub fn record_received_bytes(&mut self, len: usize) { if !self.address_validated { self.bytes_received_before_validation = self.bytes_received_before_validation.saturating_add(len as u64); } };
             "Marks the peer address as validated." => pub fn validate_address(&mut self) { self.address_validated = true; };
-            "Records a `PATH_CHALLENGE` sent during RFC 9000 §9 connection migration." => pub fn on_path_challenge(&mut self) { self.path_challenges_pending = self.path_challenges_pending.saturating_add(1); };
+            "Records a `PATH_CHALLENGE` sent during RFC 9000 §9 connection migration, resetting per-path anti-amplification state." => pub fn on_path_challenge(&mut self) -> Result<(), H3Error> {
+                self.ensure_open()?; (self.address_validated, self.bytes_received_before_validation, self.bytes_sent_before_validation) = (false, 0, 0);
+                self.path_challenges_pending = self.path_challenges_pending.saturating_add(1); Ok(())
+            };
             "Marks the connection closed after receiving a `CONNECTION_CLOSE` frame." => pub fn on_connection_close(&mut self, _frame: &ConnectionCloseFrame<'_>) { self.closed = true; };
             "Marks the connection closed after detecting a verified Stateless Reset." => pub fn on_stateless_reset(&mut self) { self.closed = true; };
             "Processes an incoming client `Initial` packet datagram, enforcing RFC 9000 §14.1 (`>= 1200` bytes)." => pub fn on_client_initial(&mut self, datagram_len: usize, header: &QuicPacketHeader<'_>) -> Result<(), H3Error> { self.on_client_initial_with_verified_token(datagram_len, header, false) };
@@ -235,7 +241,8 @@ compact_items! {
             };
             "Completes a pending `PATH_RESPONSE` and increments the connection migration counter." => pub fn on_path_response_migrated(&mut self) -> Result<(), H3Error> {
                 self.ensure_open()?; bail_if!(self.path_challenges_pending == 0, H3Error::InvalidEncryptionState);
-                (self.path_challenges_pending, self.migrations_completed) = (self.path_challenges_pending - 1, self.migrations_completed.saturating_add(1)); Ok(())
+                (self.path_challenges_pending, self.migrations_completed) = (self.path_challenges_pending - 1, self.migrations_completed.saturating_add(1));
+                if self.path_challenges_pending == 0 { self.address_validated = true; } Ok(())
             };
         }
         /// Processes an incoming client `Initial` packet datagram with an explicit token verification result.
@@ -252,13 +259,21 @@ compact_items! {
             if !self.address_validated { let next = self.bytes_sent_before_validation.saturating_add(len as u64); bail_if!(next > self.bytes_received_before_validation.saturating_mul(ANTI_AMPLIFICATION_FACTOR), H3Error::AntiAmplificationLimit); self.bytes_sent_before_validation = next; }
             Ok(())
         }
-        /// Processes a `1-RTT` Short Header packet, returning `Ok(true)` if the key phase bit flipped.
-        pub fn on_short_header(&mut self, header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> {
+        /// Processes a `1-RTT` Short Header packet with its decoded packet number per RFC 9001 §6.1, returning `Ok(true)` if the key phase flipped.
+        pub fn on_short_header_with_pn(&mut self, header: &QuicPacketHeader<'_>, packet_number: u64) -> Result<bool, H3Error> {
             self.ensure_open()?;
             let QuicPacketHeader::ShortOneRtt { key_phase, .. } = *header else { return Err(H3Error::InvalidEncryptionState) };
             bail_if!(self.level != EncryptionLevel::OneRtt, H3Error::InvalidEncryptionState);
-            let flipped = key_phase != self.key_phase; if flipped { (self.key_phase, self.key_updates) = (key_phase, self.key_updates.saturating_add(1)); }
+            let (cur, next) = (usize::from(self.key_phase), usize::from(key_phase));
+            let flipped = key_phase != self.key_phase && self.highest_pn_by_phase[cur].is_none_or(|hi| packet_number > hi);
+            self.highest_pn_by_phase[next] = Some(self.highest_pn_by_phase[next].map_or(packet_number, |hi| hi.max(packet_number)));
+            if flipped { (self.key_phase, self.key_updates) = (key_phase, self.key_updates.saturating_add(1)); }
             Ok(flipped)
+        }
+        /// Processes a `1-RTT` Short Header packet in monotonic order, returning `Ok(true)` if the key phase bit flipped.
+        pub fn on_short_header(&mut self, header: &QuicPacketHeader<'_>) -> Result<bool, H3Error> {
+            let next_pn = self.highest_pn_by_phase[usize::from(self.key_phase)].map_or(0, |hi| hi.saturating_add(1));
+            self.on_short_header_with_pn(header, next_pn)
         }
     }
 }

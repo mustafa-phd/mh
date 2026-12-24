@@ -143,6 +143,7 @@ pub mod error {
         InvalidHeaderValue => (MessageError, Stream, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, Stream, "forbidden HTTP/1.1 connection-specific header");
         ContentLengthMismatch => (MessageError, Stream, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, Stream, "HTTP/3 request body exceeds configured maximum size");
         ControlFrameLimitExceeded => (ExcessiveLoad, Connection, "HTTP/3 control, empty DATA, or informational response flood limit exceeded"); ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed");
+        StreamStopped => (RequestCancelled, Stream, "peer stopped sending on QUIC stream");
     }
 
     compact_items! {
