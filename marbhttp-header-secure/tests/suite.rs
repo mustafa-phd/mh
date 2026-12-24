@@ -1779,6 +1779,23 @@ th!(items
         assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\nContent_Length: 5\r\n\r\n"), Err(UnderscoreInHeaderName));
         assert_eq!(check_both(b"GET / HTTP/1.1\r\nHost: example.com\r\nX_Custom: 1\r\n\r\n"), Err(UnderscoreInHeaderName));
 
+        // 1b. Force scan_trusted_headers (bypassing try_validate_trusted_req_fast via >16B header name and strict_crlf=false)
+        let cfg_relaxed_crlf = cfg.with_strict_crlf(false);
+        for name in ["Host", "HOST", "hOsT", "HoSt", "host"] {
+            let raw = format!("GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\n{name}: example.com\r\ncOnNeCtIoN: keep-alive\r\n\r\n");
+            let meta = check_both(raw.as_bytes()).unwrap();
+            assert_eq!(meta.host.unwrap().get(raw.as_bytes()), Some(b"example.com".as_slice()));
+            assert!(meta.connection.has_keep_alive());
+            let (m, p, hs) = parse_hdrs(raw.as_bytes());
+            let r_t = validate_preparsed_request_headers(raw.as_bytes(), &hs, &cfg_relaxed_crlf, Some(p), 1, Some(m));
+            let r_s = validate_request_headers_strict(raw.as_bytes(), &hs, &cfg_relaxed_crlf, Some(p), 1, Some(m));
+            assert_eq!(r_t, r_s);
+            assert_eq!(r_t.unwrap().host.unwrap().get(raw.as_bytes()), Some(b"example.com".as_slice()));
+        }
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\nHost: a.com\r\nhOsT: b.com\r\n\r\n"), Err(DuplicateHost));
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\nhOsT: bad host\r\n\r\n"), Err(MalformedHost));
+        assert_eq!(check_both(b"GET / HTTP/1.1\r\nX-Long-Header-Name-123: ok\r\nHOST: example.com\r\ncOnNeCtIoN: host\r\n\r\n"), Err(ConnectionListsFramingHeader));
+
         // 2. host_valid & parse_authority_bytes: hostname <= 255 validated separately from :port
         let mk_host = |len: usize| -> Vec<u8> {
             let mut out = Vec::with_capacity(len);
@@ -1810,6 +1827,25 @@ th!(items
                 assert_eq!((a.host_slice(&v).len(), a.port()), (hlen, expect_port));
             }
         }
+        // 253B host with trailing dot (254B) + :65535, percent-encoded 253B host + :65535, and request-target forms
+        let mut h253_dot = mk_host(253);
+        h253_dot.extend_from_slice(b".:65535");
+        assert!(host_valid(&h253_dot));
+        assert_eq!(uri::parse_authority_bytes(&h253_dot).unwrap().port(), Some(65535));
+        let mut h253_pct = mk_host(253);
+        h253_pct[..3].copy_from_slice(b"%2d");
+        h253_pct.extend_from_slice(b":65535");
+        assert!(host_valid(&h253_pct));
+        assert_eq!(uri::parse_authority_bytes(&h253_pct).unwrap().port(), Some(65535));
+        let mut auth_target = mk_host(253);
+        auth_target.extend_from_slice(b":65535");
+        let parsed_auth = uri::parse_target_bytes(&auth_target).unwrap();
+        assert_eq!((parsed_auth.form(), parsed_auth.port()), (uri::TargetForm::Authority, Some(65535)));
+        let mut abs_target = b"http://".to_vec();
+        abs_target.extend_from_slice(&auth_target);
+        abs_target.extend_from_slice(b"/ok");
+        let parsed_abs = uri::parse_target_bytes(&abs_target).unwrap();
+        assert_eq!((parsed_abs.form(), parsed_abs.port(), parsed_abs.path_slice(&abs_target)), (uri::TargetForm::Absolute, Some(65535), Some(b"/ok".as_slice())));
 
         // 3. ByteSink Vec<u8> vs SliceSink parity (no zero-fill regression)
         #[cfg(feature = "alloc")]
