@@ -1,6 +1,7 @@
 use marbhttp_h3::{
-    decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event,
-    H3Frame, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QuicTransport, RequestMethod, SliceSink, TransportEvent, QUIC_VERSION_1, QUIC_VERSION_2,
+    decode_varint, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, H3Config,
+    H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QuicTransport, RequestMethod, SliceSink,
+    TransportEvent, QUIC_VERSION_1, QUIC_VERSION_2,
 };
 use marbhttp_header_secure::SecureConfig;
 
@@ -353,4 +354,60 @@ fn quic_varint_and_initial_header_codec_roundtrip() {
         let (parsed, m) = parse_quic_packet_header(sink.as_slice(), 8).unwrap();
         assert_eq!((parsed, m), (hdr, 26));
     }
+}
+
+fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> {
+    let mut huff = Vec::new();
+    huffman_encode(authority, &mut huff);
+    // Prefix (RIC=0, DeltaBase=0), static :method=GET (17), static :scheme=https (23),
+    // literal with static name :authority (0, N=0, T=1 -> 0x50) + Huffman value, static :path=/ (1).
+    let mut block = vec![0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0x50];
+    encode_prefixed_int(huff.len() as u64, 7, 0x80, &mut block);
+    block.extend_from_slice(&huff);
+    block.push(0xc0 | 1);
+    block
+}
+
+#[test]
+fn huffman_authority_with_underscore_and_crlf_nul_or_userinfo_is_rejected() {
+    let cfg = SecureConfig::new();
+    let payloads: &[(&str, &[u8])] = &[
+        ("underscore+crlf", b"evil_host\r\nX-Injected: 1"),
+        ("short underscore+crlf", b"a_b\r\nc"),
+        ("underscore+nul", b"evil_host\0.example.com"),
+        ("underscore+userinfo", b"user@evil_host"),
+        ("underscore+userinfo+port", b"admin:pass@evil_host:443"),
+    ];
+
+    for &(label, authority) in payloads {
+        let block = encode_forced_huffman_authority_section(authority);
+
+        // 1. QPACK fast-path decoder + validate_h3_request (both cold miss and warm FieldCache hit)
+        let mut dec = QpackDecoder::new(0, 0);
+        let mut sc = QpackScratch::new();
+        for pass in ["cold", "warm"] {
+            dec.decode_field_section(&block, &mut sc, 65_536).unwrap();
+            assert_eq!(sc.get(2).unwrap(), (b":authority".as_slice(), authority));
+            assert!(validate_h3_request(&sc, &cfg).is_err(), "{label} ({pass}) must be rejected by validate_h3_request");
+        }
+
+        // 2. Default H3Connection server (both cold and warm stream)
+        let mut frame = Vec::new();
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &block }, &mut frame).unwrap();
+        let mut srv = H3Connection::new_established(H3Config::new());
+        for (sid, pass) in [(0u64, "cold"), (4u64, "warm")] {
+            assert!(srv.feed_request_frame(sid, &frame, true).is_err(), "{label} ({pass}) must be rejected by default H3 server");
+        }
+    }
+
+    // Sanity: valid Huffman-encoded :authority still succeeds on both QPACK fast path and H3Connection
+    let ok_block = encode_forced_huffman_authority_section(b"api.example.com");
+    let mut dec = QpackDecoder::new(0, 0);
+    let mut sc = QpackScratch::new();
+    dec.decode_field_section(&ok_block, &mut sc, 65_536).unwrap();
+    assert!(validate_h3_request(&sc, &cfg).is_ok());
+    let mut ok_frame = Vec::new();
+    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &ok_block }, &mut ok_frame).unwrap();
+    let mut srv = H3Connection::new_established(H3Config::new());
+    assert!(srv.feed_request_frame(0, &ok_frame, true).is_ok());
 }
