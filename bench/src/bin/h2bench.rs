@@ -39,14 +39,8 @@ items! {
             let (payload, mut stream_wire, mut stress_wire) = ([b'a'; 64], Vec::new(), Vec::with_capacity(2048));
             encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stream_wire).unwrap();
             encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: &payload, pad_len: 0 }, &mut stream_wire).unwrap();
-            for i in 0..8u32 {
-                let sid = i * 2 + 1;
-                encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stress_wire).unwrap();
-            }
-            for i in 0..8u32 {
-                let sid = i * 2 + 1;
-                encode_frame(&Frame::Data { stream_id: sid, end_stream: true, data: &payload, pad_len: 0 }, &mut stress_wire).unwrap();
-            }
+            for i in 0..8u32 { encode_frame(&Frame::Headers { stream_id: i * 2 + 1, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stress_wire).unwrap(); }
+            for i in 0..8u32 { encode_frame(&Frame::Data { stream_id: i * 2 + 1, end_stream: true, data: &payload, pad_len: 0 }, &mut stress_wire).unwrap(); }
             let mut frame_seq_wire = stream_wire.clone();
             encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 128 }, Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut frame_seq_wire).unwrap();
             encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: 65_536 }, &mut frame_seq_wire).unwrap();
@@ -114,12 +108,8 @@ items! {
         let head = validate_h2_request(&scratch, &SecureConfig::new()).unwrap();
         assert_eq!((head.header_count, head.content_length), (REQ_HEADERS.len(), Some(64)));
         let mut dec_evict = HpackDecoder::new(EVICT_TABLE_SIZE);
-        for _ in 0..2 {
-            dec_evict.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap();
-            assert_eq!(scratch.len(), REQ_HEADERS.len());
-        }
-        let bench_cfg = H2Config::new().with_require_preface(false);
-        let mut conn = H2Connection::new(bench_cfg);
+        for _ in 0..2 { dec_evict.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len()); }
+        let (bench_cfg, mut conn) = (H2Config::new().with_require_preface(false), H2Connection::new(H2Config::new().with_require_preface(false)));
         let (ev1, n1) = conn.feed_frame(&p.stream_wire).unwrap();
         let (ev2, n2) = conn.feed_frame(&p.stream_wire[n1..]).unwrap();
         assert!(n1 + n2 == p.stream_wire.len() && matches!(ev1, H2Event::RequestHeaders { .. }) && matches!(ev2, H2Event::Data { data, .. } if data.len() == 64));

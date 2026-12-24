@@ -27,31 +27,21 @@ items! {
     }
     impl H3Payloads {
         fn build() -> Self {
-            let mut vi_wire = Vec::with_capacity(16);
-            let mut tmp = [0u8; 8];
-            for &v in QUIC_VARINTS {
-                let n = encode_varint(v, &mut tmp).unwrap();
-                vi_wire.extend_from_slice(&tmp[..n]);
-            }
-            let init_hdr = QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: DCID, scid: SCID, token: b"", payload_len: 1170, pn_len: 2 };
-            let short_hdr = QuicPacketHeader::ShortOneRtt { spin_bit: true, key_phase: false, pn_len: 2, dcid: DCID };
-            let fh = H3FrameHeader { frame_type: H3FrameType::Data, length: 16_384 };
+            let (mut vi_wire, mut tmp) = (Vec::with_capacity(16), [0u8; 8]);
+            for &v in QUIC_VARINTS { let n = encode_varint(v, &mut tmp).unwrap(); vi_wire.extend_from_slice(&tmp[..n]); }
+            let (init_hdr, short_hdr, fh) = (QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: DCID, scid: SCID, token: b"", payload_len: 1170, pn_len: 2 }, QuicPacketHeader::ShortOneRtt { spin_bit: true, key_phase: false, pn_len: 2, dcid: DCID }, H3FrameHeader { frame_type: H3FrameType::Data, length: 16_384 });
             let (mut init_wire, mut short_wire, mut fh_wire) = (Vec::with_capacity(1200), Vec::with_capacity(32), Vec::new());
-            let init_hdr_len = encode_quic_packet_header(&init_hdr, &mut init_wire).unwrap();
-            init_wire.resize(init_wire.len() + 1170, 0x00);
-            let short_hdr_len = encode_quic_packet_header(&short_hdr, &mut short_wire).unwrap();
-            short_wire.resize(short_wire.len() + 20, 0x00);
-            fh.encode(&mut fh_wire).unwrap();
+            let (init_hdr_len, short_hdr_len) = (encode_quic_packet_header(&init_hdr, &mut init_wire).unwrap(), encode_quic_packet_header(&short_hdr, &mut short_wire).unwrap());
+            init_wire.resize(init_wire.len() + 1170, 0x00); short_wire.resize(short_wire.len() + 20, 0x00); fh.encode(&mut fh_wire).unwrap();
             let enc0 = |hs: &[(&[u8], &[u8])]| { let mut v = Vec::new(); QpackEncoder::new(0, true).encode_field_section(hs, &mut v, None); v };
             let (static_block, lit_block, secure_12_block) = (enc0(STATIC_HEADERS), enc0(REQ_HEADERS), enc0(SECURE_REQ_12));
             let (mut enc_stream, mut dyn_block) = (Vec::new(), Vec::new());
             QpackEncoder::new(4096, true).encode_field_section(REQ_HEADERS, &mut dyn_block, Some(&mut enc_stream));
-            let (mut frame_data_large_wire, data_chunk, grease) = (Vec::with_capacity(70_000), vec![b'd'; 16_384], [0x5Au8; 24]);
+            let (mut frame_data_large_wire, data_chunk, grease, payload, mut stream_wire) = (Vec::with_capacity(70_000), vec![b'd'; 16_384], [0x5Au8; 24], [b'a'; 64], Vec::new());
             encode_h3_frame(&H3Frame::Headers { encoded_field_section: &secure_12_block }, &mut frame_data_large_wire).unwrap();
             encode_h3_frame(&H3Frame::Unknown { frame_type: 0x21, payload: &grease }, &mut frame_data_large_wire).unwrap();
             (0..4).for_each(|_| _ = encode_h3_frame(&H3Frame::Data { payload: &data_chunk }, &mut frame_data_large_wire).unwrap());
             encode_h3_frame(&H3Frame::Unknown { frame_type: 0x40, payload: &grease }, &mut frame_data_large_wire).unwrap();
-            let (payload, mut stream_wire) = ([b'a'; 64], Vec::new());
             encode_h3_frame(&H3Frame::Headers { encoded_field_section: &lit_block }, &mut stream_wire).unwrap();
             encode_h3_frame(&H3Frame::Data { payload: &payload }, &mut stream_wire).unwrap();
             Self { vi_wire, init_hdr, init_hdr_len, init_wire, short_hdr, short_hdr_len, short_wire, fh, fh_wire, static_block, lit_block, secure_12_block, enc_stream, dyn_block, req_headers_kv: encode_kv_headers(REQ_HEADERS), frame_data_large_wire, stream_wire }
@@ -59,12 +49,7 @@ items! {
     }
     fn decode_varints(wire: &[u8]) -> (usize, usize) {
         let (mut pos, mut cnt, mut acc) = (0usize, 0usize, 0usize);
-        while pos < wire.len() {
-            let (v, n) = decode_varint(&wire[pos..]).unwrap();
-            pos += n;
-            cnt += 1;
-            acc = acc.wrapping_add(v as usize).wrapping_add(n);
-        }
+        while pos < wire.len() { let (v, n) = decode_varint(&wire[pos..]).unwrap(); pos += n; cnt += 1; acc = acc.wrapping_add(v as usize).wrapping_add(n); }
         (cnt, acc)
     }
     const STRESS_RESET_ITERS: usize = 64;
@@ -136,12 +121,8 @@ items! {
         let mut enc_pkt_buf = Vec::with_capacity(64);
         r.run("quic_varint_decode", "quic varint decode (1/2/4/8B)", p.vi_wire.len(), 1, || decode_varints(black_box(&p.vi_wire)).1);
         r.run("quic_varint_encode", "quic varint encode (1/2/4/8B)", p.vi_wire.len(), 1, || {
-            let (mut out, mut total) = ([0u8; 8], 0usize);
-            for &v in black_box(QUIC_VARINTS) {
-                let n = encode_varint(v, &mut out).unwrap();
-                total += (out[0] as usize) + n;
-            }
-            total
+            let mut out = [0u8; 8];
+            black_box(QUIC_VARINTS).iter().map(|&v| { let n = encode_varint(v, &mut out).unwrap(); (out[0] as usize) + n }).sum()
         });
         r.run("quic_initial_header_decode", "quic Initial Long Header decode", p.init_hdr_len, 1, || match parse_quic_packet_header(black_box(&p.init_wire), 8).unwrap() { (QuicPacketHeader::Initial { payload_len, .. }, n) => (payload_len as usize) + n, _ => unreachable!() });
         r.run("quic_initial_header_encode", "quic Initial Long Header encode", p.init_hdr_len, 1, || { enc_pkt_buf.clear(); let n = encode_quic_packet_header(black_box(&p.init_hdr), &mut enc_pkt_buf).unwrap(); let _ = black_box(enc_pkt_buf.as_slice()); n });
