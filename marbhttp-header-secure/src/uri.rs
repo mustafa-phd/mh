@@ -138,23 +138,18 @@ compact_items! {
             let (mut pd, mut ls) = (false, 0);
             for (i, &b) in s.iter().enumerate() { let k = HOST_FAST[b as usize]; if k == 0 || (k == 2 && pd) { return false; } (pd, ls) = (k == 2, if k == 2 { i + 1 } else { ls }); }
             ls
-        } else if sl <= 16 {
+        } else if sl < 16 {
             let (w0, w1) = (le!(u64, s, 0), le!(u64, s, sl - 8));
             if (swar_bad_host8(w0) | swar_bad_host8(w1)) != 0 { return false; }
             let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
-            if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | if sl == 16 { (d0 >> 56) & d1 } else { 0 }) != 0 { return false; }
+            if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) != 0 { return false; }
             if d1 != 0 { sl - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 }
         } else if sl <= 32 {
-            let (w0, w1, w2, w3) = (le!(u64, s, 0), le!(u64, s, 8), le!(u64, s, sl - 16), le!(u64, s, sl - 8));
-            if (swar_bad_host8(w0) | swar_bad_host8(w1) | swar_bad_host8(w2) | swar_bad_host8(w3)) != 0 { return false; }
-            let (d0, d1, d2, d3) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'), _swar::word_has_mask(w2, b'.'), _swar::word_has_mask(w3, b'.'));
-            let adj = (d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | (d2 & (d2 >> 8)) | (d3 & (d3 >> 8)) | ((d0 >> 56) & d1) | ((d2 >> 56) & d3) | if sl == 32 { (d1 >> 56) & d2 } else { 0 };
-            if adj != 0 { return false; }
-            if d3 != 0 { sl - (d3.leading_zeros() as usize >> 3) }
-            else if d2 != 0 { sl - 8 - (d2.leading_zeros() as usize >> 3) }
-            else if d1 != 0 { 16 - (d1.leading_zeros() as usize >> 3) }
-            else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) }
-            else { 0 }
+            let (c0, c1) = (c16!(s, 0), c16!(s, sl - 16));
+            if (u128::from_ne_bytes(bad_host(c0)) | u128::from_ne_bytes(bad_host(c1))) != 0 { return false; }
+            let (d0, d1) = (dot_mask_16(c0), dot_mask_16(c1));
+            if ((d0 & (d0 >> 1)) | (d1 & (d1 >> 1)) | if sl == 32 { (d0 >> 15) & d1 } else { 0 }) != 0 { return false; }
+            if d1 != 0 { sl - (d1.leading_zeros() as usize) } else if d0 != 0 { 16 - (d0.leading_zeros() as usize) } else { 0 }
         } else {
             return host_fast_long(s);
         };
@@ -282,9 +277,14 @@ compact_items! {
         let (a, b) = (bad_pchar(c16!(buf, off)), bad_pchar(c16!(buf, off + len - 16)));
         (u128::from_ne_bytes(a) | u128::from_ne_bytes(b)) == 0
     }
+    #[inline(always)] fn pchar_33_to_64_ok(buf: &[u8], off: usize, len: usize) -> bool {
+        let (a, b, c, d) = (bad_pchar(c16!(buf, off)), bad_pchar(c16!(buf, off + 16)), bad_pchar(c16!(buf, off + len - 32)), bad_pchar(c16!(buf, off + len - 16)));
+        (u128::from_ne_bytes(a) | u128::from_ne_bytes(b) | u128::from_ne_bytes(c) | u128::from_ne_bytes(d)) == 0
+    }
     #[inline(always)] fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
         if len == 0 || pchar_fast_no_query(buf, off, len) { return true; }
         if (17..=32).contains(&len) && pchar_17_to_32_ok(buf, off, len) { return true; }
+        if (33..=64).contains(&len) && pchar_33_to_64_ok(buf, off, len) { return true; }
         let pq = &buf[off..off + len];
         if len < 16 { pchar_scalar(pq, br) } else { pchar_long(pq, br) }
     }

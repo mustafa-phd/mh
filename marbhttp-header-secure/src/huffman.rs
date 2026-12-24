@@ -101,13 +101,22 @@ compact_items! {
     const FAST_SIZE: usize = 1 << FAST_BITS;
     const FAST_MASK: usize = FAST_SIZE - 1;
     const FAST_SHIFT: u32 = 64 - FAST_BITS;
-    const CC_SHIFT: u32 = 10;
+    const CC_SHIFT: u32 = 7;
     const CC_NOT_LOWER_TCHAR: u32 = 1 << CC_SHIFT;
     const CC_UNDERSCORE: u32 = 1 << (CC_SHIFT + 1);
     const CC_OWS: u32 = 1 << (CC_SHIFT + 2);
     const CC_NOT_PCHAR: u32 = 1 << (CC_SHIFT + 3);
     const CC_NOT_VCHAR: u32 = 1 << (CC_SHIFT + 4);
     const CC_SLOW_ALL: u32 = CC_NOT_VCHAR | CC_NOT_LOWER_TCHAR | CC_NOT_PCHAR;
+    const CC_TO_FLAGS: [u8; 32] = {
+        let (mut t, mut i) = ([0u8; 32], 0usize);
+        while i < 32 {
+            let (not_lt, has_us, has_ows, not_pchar, not_vchar) = ((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) != 0, (i & 16) != 0);
+            t[i] = (!not_vchar as u8) | (((!not_lt && !has_us) as u8) << 1) | ((!not_pchar as u8) << 2) | ((has_us as u8) << 3) | ((has_ows as u8) << 4) | ((!not_lt as u8) << 5);
+            i += 1;
+        }
+        t
+    };
     struct HuffmanTables {
         fast: [u32; FAST_SIZE],
         first_code: [u32; 31],
@@ -156,9 +165,9 @@ compact_items! {
                 let (s1, l1) = if rem >= 5 { one[(idx << l0) & FAST_MASK] } else { (0, 0) };
                 fast[idx] = if l1 != 0 && l1 <= rem {
                     let cc = cc0 | byte_char_class_u32(s1);
-                    ((l0 + l1) as u32) | (2u32 << 4) | ((l0 as u32) << 6) | cc | ((s0 as u32) << 16) | ((s1 as u32) << 24)
+                    ((l0 + l1) as u32) | (1u32 << 6) | cc | ((l0 as u32) << 12) | ((s0 as u32) << 16) | ((s1 as u32) << 24)
                 } else {
-                    (l0 as u32) | (1u32 << 4) | ((l0 as u32) << 6) | cc0 | ((s0 as u32) << 16)
+                    (l0 as u32) | cc0 | ((l0 as u32) << 12) | ((s0 as u32) << 16)
                 };
             }
             idx += 1;
@@ -246,6 +255,7 @@ compact_items! {
         }
         Err(HuffmanError::InvalidCode)
     }
+    const TAIL_MASK: [u64; 8] = [!0u64, !0u64 << 7, !0u64 << 6, !0u64 << 5, !0u64 << 4, !0u64 << 3, !0u64 << 2, !0u64 << 1];
     struct BitReader<'a> { bits: u64, avail: u32, rem: &'a [u8] }
     impl<'a> BitReader<'a> {
         #[inline(always)] fn new(input: &'a [u8]) -> Self {
@@ -258,9 +268,8 @@ compact_items! {
         }
         #[inline(always)] fn refill_chunk8(&mut self, chunk: &[u8; 8]) {
             let consume = ((64 - self.avail) >> 3) as usize;
-            let add_bits = (consume as u32) << 3;
-            let next8 = u64::from_be_bytes(*chunk) & (!0u64 << (64 - add_bits));
-            (self.bits, self.avail, self.rem) = (self.bits | (next8 >> self.avail), self.avail + add_bits, &self.rem[consume..]);
+            let next = (u64::from_be_bytes(*chunk) >> self.avail) & TAIL_MASK[(self.avail & 7) as usize];
+            (self.bits, self.avail, self.rem) = (self.bits | next, self.avail + ((consume as u32) << 3), &self.rem[consume..]);
         }
         #[inline(always)] fn refill(&mut self) {
             if let Some(chunk) = self.rem.first_chunk::<8>() {
@@ -280,11 +289,11 @@ compact_items! {
         macro_rules! maybe_flush { () => { if CHUNKED && out.len() <= 4 { do_flush!(); } }; }
         macro_rules! emit_fast_entry {
             ($e:expr, $s:expr) => {{
-                let count = (($e >> 4) & 3) as usize;
+                let count = 1 + (($e >> 6) & 1) as usize;
                 bail_if!(out.len() < count, HuffmanError::OutputTooLarge);
                 out[0] = ($e >> 16) as u8;
                 if count == 2 { out[1] = ($e >> 24) as u8; }
-                (out, cc_acc, br.bits, br.avail) = (&mut out[count..], cc_acc | $e, br.bits << $s, br.avail - $s);
+                (out, cc_acc, br.bits, br.avail) = (&mut out[count..], cc_acc | $e, br.bits.wrapping_shl($e), br.avail - $s);
             }};
         }
         macro_rules! emit_slow {
@@ -304,21 +313,27 @@ compact_items! {
                     br.refill_chunk8(chunk);
                 }
                 let e1 = fast[(br.bits >> FAST_SHIFT) as usize];
+                let b1 = br.bits.wrapping_shl(e1);
+                let e2 = fast[(b1 >> FAST_SHIFT) as usize];
+                if e2 != 0 {
+                    let c1 = 1 + ((e1 >> 6) & 1) as usize;
+                    let c2 = 1 + ((e2 >> 6) & 1) as usize;
+                    let packed = (e1 >> 16) | ((e2 >> 16) << ((c1 as u32) << 3));
+                    *dst4 = packed.to_le_bytes();
+                    (cc_acc, out, br.bits, br.avail) = (
+                        cc_acc | e1 | e2,
+                        &mut out[(c1 + c2).min(4)..],
+                        b1.wrapping_shl(e2),
+                        br.avail - (e1.wrapping_add(e2) & 63),
+                    );
+                    maybe_flush!();
+                    continue;
+                }
                 if e1 != 0 {
-                    let (s1, c1) = (e1 & 0xF, 1 + ((e1 >> 5) & 1) as usize);
-                    (cc_acc, br.bits, br.avail) = (cc_acc | e1, br.bits << s1, br.avail - s1);
-                    let e2 = fast[(br.bits >> FAST_SHIFT) as usize];
-                    if e2 != 0 {
-                        let (s2, c2) = (e2 & 0xF, 1 + ((e2 >> 5) & 1) as usize);
-                        let packed = (e1 >> 16) | ((e2 >> 16) << ((c1 as u32) << 3));
-                        *dst4 = packed.to_le_bytes();
-                        (cc_acc, out, br.bits, br.avail) = (cc_acc | e2, &mut out[(c1 + c2).min(4)..], br.bits << s2, br.avail - s2);
-                        maybe_flush!();
-                        continue;
-                    }
-                    let b1 = ((e1 >> 16) as u16).to_le_bytes();
-                    (dst4[0], dst4[1]) = (b1[0], b1[1]);
-                    out = &mut out[c1.min(2)..];
+                    let c1 = 1 + ((e1 >> 6) & 1) as usize;
+                    let w1 = ((e1 >> 16) as u16).to_le_bytes();
+                    (dst4[0], dst4[1]) = (w1[0], w1[1]);
+                    (cc_acc, out, br.bits, br.avail) = (cc_acc | e1, &mut out[c1.min(2)..], b1, br.avail - (e1 & 0xF));
                     maybe_flush!();
                 }
                 emit_slow!();
@@ -334,7 +349,7 @@ compact_items! {
         }
         while br.avail >= 5 {
             let e = fast[(br.bits >> FAST_SHIFT) as usize];
-            let (lt, l0) = (e & 0xF, (e >> 6) & 0xF);
+            let (lt, l0) = (e & 0xF, (e >> 12) & 0xF);
             if lt != 0 && lt <= br.avail {
                 emit_fast_entry!(e, lt);
             } else if l0 != 0 && l0 <= br.avail {
@@ -342,15 +357,20 @@ compact_items! {
                 let s0 = (e >> 16) as u8;
                 out[0] = s0;
                 (out, cc_acc, br.bits, br.avail) = (&mut out[1..], cc_acc | byte_char_class_u32(s0), br.bits << l0, br.avail - l0);
-            } else { break; }
+            } else {
+                break;
+            }
             maybe_flush!();
         }
         bail_if!(br.avail > 7 || (br.avail > 0 && (br.bits | (u64::MAX >> br.avail)) != u64::MAX), HuffmanError::InvalidCode);
         let pos = limit - out.len();
         if CHUNKED && pos > 0 { on_flush(&dst[..pos]); }
-        let (all_vchar, has_ows, lower_tchar, has_us) = ((cc_acc & CC_NOT_VCHAR) == 0, (cc_acc & CC_OWS) != 0, pos > 0 && (cc_acc & CC_NOT_LOWER_TCHAR) == 0, (cc_acc & CC_UNDERSCORE) != 0);
-        let clean_val = all_vchar && (!has_ows || pos == 0 || (!matches!(dst[0], b' ' | b'\t') && !matches!(dst[pos - 1], b' ' | b'\t')));
-        let flags = u8::from(clean_val) | (u8::from(lower_tchar && !has_us) << 1) | (u8::from((cc_acc & CC_NOT_PCHAR) == 0) << 2) | (u8::from(has_us) << 3) | (u8::from(has_ows) << 4) | (u8::from(lower_tchar) << 5);
+        let mut flags = CC_TO_FLAGS[((cc_acc >> CC_SHIFT) & 0x1F) as usize];
+        if pos == 0 {
+            flags &= !(HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_LOWER_TCHAR);
+        } else if (flags & HUFF_FLAG_HAS_OWS) != 0 && (matches!(dst[0], b' ' | b'\t') || matches!(dst[pos - 1], b' ' | b'\t')) {
+            flags &= !HUFF_FLAG_CLEAN_VALUE;
+        }
         Ok((pos, flags))
     }
     /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning `(bytes_written, flags)` where
