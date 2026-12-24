@@ -424,8 +424,9 @@ pub mod range {
                 Some(ResolvedByteRange { start, end })
             }
         }
-        #[inline(always)] fn skip_ows(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
-        #[cold] #[inline(never)] fn parse_digits_overflow(b: &[u8], mut i: usize, mut val: u64) -> Result<(u64, usize), RangeError> {
+        #[cold] #[inline(never)] fn skip_ows_slow(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
+        #[inline(always)] fn skip_ows(b: &[u8], i: usize) -> usize { if i < b.len() && matches!(b[i], b' ' | b'\t') { skip_ows_slow(b, i + 1) } else { i } }
+        #[cold] #[inline(never)] fn parse_digits_long(b: &[u8], mut i: usize, mut val: u64) -> Result<(u64, usize), RangeError> {
             let len = b.len();
             while i < len {
                 let d = b[i].wrapping_sub(b'0');
@@ -435,60 +436,56 @@ pub mod range {
             }
             Ok((val, i))
         }
-        #[inline(always)] fn swar_digits_8(w: u64) -> Option<u64> {
-            let d = w.wrapping_sub(0x3030_3030_3030_3030);
-            if ((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0) != 0 { return None; }
-            let v = ((d & 0x0f00_0f00_0f00_0f00) >> 8) + ((d & 0x000f_000f_000f_000f) * 10);
-            let v = ((v & 0x00ff_0000_00ff_0000) >> 16) + ((v & 0x0000_00ff_0000_00ff) * 100);
-            Some(((v & 0x0000_ffff_0000_0000) >> 32) + ((v & 0x0000_0000_ffff_ffff) * 10_000))
-        }
-        #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
-            let (len, ptr) = (b.len(), b.as_ptr());
+        #[cold] #[inline(never)] fn parse_digits_tail3(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
+            let len = b.len();
             if i >= len { return Err(RangeError::InvalidSyntax); }
-            // SAFETY: `i < len`.
-            let d0 = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
+            let d0 = b[i].wrapping_sub(b'0');
             if d0 > 9 { return Err(RangeError::InvalidSyntax); }
             let mut val = d0 as u64;
             i += 1;
-            if i + 3 <= len {
-                // SAFETY: `i + 3 <= len`, so `i..i + 3` are in bounds.
-                let (d1, d2, d3) = unsafe { ((*ptr.add(i)).wrapping_sub(b'0'), (*ptr.add(i + 1)).wrapping_sub(b'0'), (*ptr.add(i + 2)).wrapping_sub(b'0')) };
-                if d1 > 9 { return Ok((val, i)); }
-                val = val * 10 + d1 as u64;
-                if d2 > 9 { return Ok((val, i + 1)); }
-                val = val * 10 + d2 as u64;
-                if d3 > 9 { return Ok((val, i + 2)); }
-                val = val * 10 + d3 as u64;
-                i += 3;
-            } else {
-                while i < len {
-                    // SAFETY: `i < len`.
-                    let d = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
-                    if d > 9 { return Ok((val, i)); }
-                    val = val * 10 + d as u64;
-                    i += 1;
-                }
-                return Ok((val, i));
-            }
-            let fast_end = len.min(i + 15);
-            if i + 8 <= fast_end {
-                // SAFETY: `i + 8 <= fast_end <= len`.
-                let w0 = unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u64) }.to_le();
-                if let Some(c0) = swar_digits_8(w0) {
-                    val = val * 100_000_000 + c0;
-                    i += 8;
-                }
-            }
-            while i < fast_end {
-                // SAFETY: `i < fast_end <= len`.
-                let d = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
+            while i < len {
+                let d = b[i].wrapping_sub(b'0');
                 if d > 9 { break; }
                 val = val * 10 + d as u64;
                 i += 1;
             }
-            // SAFETY: `i < len` is checked before dereferencing `ptr.add(i)`.
-            if i == fast_end && i < len && unsafe { *ptr.add(i) }.is_ascii_digit() { return parse_digits_overflow(b, i, val); }
             Ok((val, i))
+        }
+        #[inline(always)] fn swar_dec4_le(d: u32) -> u64 {
+            let v = ((d & 0x0f00_0f00) >> 8) + ((d & 0x000f_000f) * 10);
+            (((v >> 16) + (v & 0xffff) * 100) & 0xffff) as u64
+        }
+        #[inline(always)] fn parse_digits_fast(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
+            let (len, ptr, p) = (b.len(), b.as_ptr(), *i);
+            if p + 4 <= len {
+                // SAFETY: `p + 4 <= len`.
+                let w = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le();
+                let d = w.wrapping_sub(0x3030_3030);
+                let non_digit = (d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0;
+                if non_digit != 0 {
+                    let n = (non_digit.trailing_zeros() >> 3) as usize;
+                    if n == 0 { return Err(RangeError::InvalidSyntax); }
+                    *i = p + n;
+                    return Ok(swar_dec4_le(d << ((4 - n) << 3)));
+                }
+                let val = swar_dec4_le(d);
+                let np = p + 4;
+                // SAFETY: `np < len` checked before dereference.
+                if np < len && unsafe { *ptr.add(np) }.is_ascii_digit() {
+                    let (v, ep) = parse_digits_long(b, np, val)?;
+                    *i = ep;
+                    return Ok(v);
+                }
+                *i = np;
+                return Ok(val);
+            }
+            let (v, ep) = parse_digits_tail3(b, p)?;
+            *i = ep;
+            Ok(v)
+        }
+        #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
+            let v = parse_digits_fast(b, &mut i)?;
+            Ok((v, i))
         }
         #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool {
             (u32::from_le_bytes(p[..4].try_into().unwrap()) | 0x2020_2020) == u32::from_le_bytes(*b"byte") && (p[4] | 0x20) == b's'
@@ -501,27 +498,37 @@ pub mod range {
             ensure!(i < input.len(), RangeError::Empty);
             Ok(i)
         }
-        #[inline(always)] fn parse_one_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, Option<usize>), RangeError> {
+        #[cold] #[inline(never)] fn parse_suffix_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, usize), RangeError> {
+            i += 1;
+            let suf = parse_digits_fast(b, &mut i)?;
+            Ok((ByteRangeSpec::Suffix(suf), i))
+        }
+        #[inline] fn parse_one_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, Option<usize>), RangeError> {
             let len = b.len();
             ensure!(i < len, RangeError::InvalidSyntax);
             let spec = if b[i] == b'-' {
-                let (suf, ni) = parse_digits(b, i + 1)?;
+                let (spec, ni) = parse_suffix_at(b, i)?;
                 i = ni;
-                ByteRangeSpec::Suffix(suf)
+                spec
             } else {
-                let (start, ni) = parse_digits(b, i)?;
-                i = ni;
+                let start = parse_digits_fast(b, &mut i)?;
                 ensure!(i < len && b[i] == b'-', RangeError::InvalidSyntax);
                 i += 1;
                 if i < len && b[i].is_ascii_digit() {
-                    let (end, ni) = parse_digits(b, i)?;
-                    i = ni;
+                    let end = parse_digits_fast(b, &mut i)?;
                     ensure!(start <= end, RangeError::InvalidBounds);
                     ByteRangeSpec::FromTo(start, end)
                 } else { ByteRangeSpec::From(start) }
             };
             i = skip_ows(b, i);
-            if i == len { Ok((spec, None)) } else { ensure!(b[i] == b',', RangeError::InvalidSyntax); Ok((spec, Some(skip_ows(b, i + 1)))) }
+            if i == len {
+                Ok((spec, None))
+            } else {
+                ensure!(b[i] == b',', RangeError::InvalidSyntax);
+                let mut ni = i + 1;
+                if ni < len && b[ni] == b' ' { ni += 1; }
+                Ok((spec, Some(skip_ows(b, ni))))
+            }
         }
         /// Streaming iterator over byte range specs in a `Range` header value.
         #[derive(Clone, Debug)] pub struct ByteRangeIter<'a> { rest: &'a [u8], done: bool }
@@ -542,15 +549,69 @@ pub mod range {
             let i = parse_prefix(input)?;
             Ok(ByteRangeIter { rest: &input[i..], done: false })
         }
-        /// Parses a `Range` header value into `out`, returning the number of specs written.
-        #[inline] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-            let (mut i, mut count) = (parse_prefix(input)?, 0usize);
+        #[inline(always)] fn parse_u4_leaf(ptr: *const u8, len: usize, i: &mut usize) -> Option<u64> {
+            let p = *i;
+            if p + 4 > len { return None; }
+            // SAFETY: `p + 4 <= len`.
+            let w = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le();
+            let d = w.wrapping_sub(0x3030_3030);
+            let non_digit = (d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0;
+            if non_digit != 0 {
+                let n = (non_digit.trailing_zeros() >> 3) as usize;
+                if n == 0 { return None; }
+                *i = p + n;
+                return Some(swar_dec4_le(d << ((4 - n) << 3)));
+            }
+            let np = p + 4;
+            // SAFETY: `np < len` checked before dereference.
+            if np < len && unsafe { *ptr.add(np) }.is_ascii_digit() { return None; }
+            *i = np;
+            Some(swar_dec4_le(d))
+        }
+        #[cold] #[inline(never)] fn parse_byte_ranges_slow(input: &[u8], mut i: usize, mut count: usize, out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
+            if count == 0 { i = parse_prefix(input)?; } else { i = skip_ows(input, i); }
             loop {
                 let (spec, next) = parse_one_at(input, i)?;
                 ensure!(count < out.len(), RangeError::TooManyRanges);
                 out[count] = spec;
                 count += 1;
                 match next { Some(ni) => i = ni, None => return Ok(count) }
+            }
+        }
+        /// Parses a `Range` header value into `out`, returning the number of specs written.
+        #[inline] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
+            let (len, ptr) = (input.len(), input.as_ptr());
+            if len < 7 || !is_bytes_unit(input) || input[5] != b'=' {
+                return parse_byte_ranges_slow(input, 0, 0, out);
+            }
+            let (mut i, mut count, cap) = (6usize, 0usize, out.len());
+            loop {
+                let save_i = i;
+                let Some(start) = parse_u4_leaf(ptr, len, &mut i) else {
+                    return parse_byte_ranges_slow(input, save_i, count, out);
+                };
+                // SAFETY: `i < len` checked before dereference.
+                if i >= len || unsafe { *ptr.add(i) } != b'-' {
+                    return parse_byte_ranges_slow(input, save_i, count, out);
+                }
+                i += 1;
+                let Some(end) = parse_u4_leaf(ptr, len, &mut i) else {
+                    return parse_byte_ranges_slow(input, save_i, count, out);
+                };
+                if start > end || count >= cap {
+                    return parse_byte_ranges_slow(input, save_i, count, out);
+                }
+                // SAFETY: `count < cap == out.len()`.
+                unsafe { *out.get_unchecked_mut(count) = ByteRangeSpec::FromTo(start, end); }
+                count += 1;
+                if i == len { return Ok(count); }
+                // SAFETY: `i < len`.
+                if unsafe { *ptr.add(i) } != b',' {
+                    return parse_byte_ranges_slow(input, save_i, count - 1, out);
+                }
+                i += 1;
+                // SAFETY: `i < len` checked before dereference.
+                if i < len && unsafe { *ptr.add(i) } == b' ' { i += 1; }
             }
         }
         /// Parses an RFC 9110 §14.4 `Content-Range` header value (`bytes start-end/len|*` or `bytes */len`).

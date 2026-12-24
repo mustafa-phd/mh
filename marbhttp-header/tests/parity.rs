@@ -834,3 +834,296 @@ fn rfc_and_formatter_edge_cases() {
     assert!(merged_override.has_max_stale());
     assert_eq!(merged_override.max_stale, Some(30));
 }
+
+#[test]
+fn short_fast_hyphenated_and_long_names_parity() {
+    let cfg = SecureConfig::default();
+    let reqs: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\nHost: a\r\nX-Id: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nContent-Length: 0\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ex.com\r\nUser-Agent: curl/8\r\nX-Request-Id: ab\r\n\r\n",
+        b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nX-Very-Long-Hyphenated-Header-Name: ok\r\n\r\n",
+    ];
+    for &raw in reqs {
+        assert!(raw.len() <= 80, "expected short request, got {}", raw.len());
+        let mut sreq = RequestN::<16>::default();
+        let sn = span::parse_request(raw, &mut sreq).unwrap();
+        assert_eq!(sn, raw.len());
+
+        let mut hs = [EMPTY_HEADER; 16];
+        let mut r = Request::new(&mut hs);
+        assert_eq!(r.parse(raw), Ok(Status::Complete(raw.len())));
+        assert_eq!(r.headers.len(), sreq.headers_slice().len());
+        for (a, b) in r.headers.iter().zip(sreq.headers_slice()) {
+            assert_eq!(a.name.as_bytes(), b.name.as_slice(raw));
+            assert_eq!(a.value, b.value.as_slice(raw));
+        }
+
+        let mut sec_req = RequestN::<16>::default();
+        let SecureStatus::Complete(out) = span::parse_request_secure(raw, &mut sec_req, &cfg).unwrap() else { panic!("expected complete secure req") };
+        assert_eq!(out.consumed, raw.len());
+        let ref_meta = sv_req(raw, sreq.headers_slice(), &cfg, Some(sreq.path), sreq.version, Some(sreq.method)).unwrap();
+        assert_eq!((out.content_length, out.host, out.connection), (ref_meta.content_length, ref_meta.host, ref_meta.connection));
+    }
+
+    // Custom small max_name must still reject >=8B names on short secure requests.
+    let small_name_cfg = mk_cfg(|c| c.max_name = 6);
+    let mut sreq = RequestN::<16>::default();
+    assert_eq!(span::parse_request_secure(b"GET / HTTP/1.1\r\nHost: a\r\nUser-Agent: x\r\n\r\n", &mut sreq, &small_name_cfg), Err(SE::TooLarge));
+
+    // Invalid tchar bytes in short hyphenated header names must still be rejected.
+    for bad in [b"GET / HTTP/1.1\r\nHost: a\r\nX-Bad Name: 1\r\n\r\n".as_slice(), b"GET / HTTP/1.1\r\nHost: a\r\nX-Bad(1): 1\r\n\r\n".as_slice(), b"HTTP/1.1 200 OK\r\nX-Bad/1: 1\r\n\r\n".as_slice()] {
+        if bad.starts_with(b"HTTP/") {
+            let mut sresp = ResponseN::<16>::default();
+            assert!(span::parse_response(bad, &mut sresp).is_err());
+            let mut hs = [EMPTY_HEADER; 16];
+            let mut rr = Response::new(&mut hs);
+            assert!(rr.parse(bad).is_err());
+        } else {
+            let mut sreq = RequestN::<16>::default();
+            assert!(span::parse_request(bad, &mut sreq).is_err());
+        }
+    }
+
+    // Short responses (16..=76B) across span, compat Response::parse, parse_response_with_headers, and secure.
+    let resps: &[&[u8]] = &[
+        b"HTTP/1.1 200 OK\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nX-Request-Id: 42\r\nConnection: close\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nX-A-B-C: 1\r\n\r\n",
+    ];
+    for &raw in resps {
+        assert!(raw.len() <= 76, "expected short response, got {}", raw.len());
+        let mut sresp = ResponseN::<16>::default();
+        assert_eq!(span::parse_response(raw, &mut sresp).unwrap(), raw.len());
+
+        let mut hs = [EMPTY_HEADER; 16];
+        let mut rr = Response::new(&mut hs);
+        assert_eq!(rr.parse(raw), Ok(Status::Complete(raw.len())));
+        assert_eq!(rr.code, Some(sresp.code));
+        assert_eq!(rr.headers.len(), sresp.headers_slice().len());
+        for (a, b) in rr.headers.iter().zip(sresp.headers_slice()) {
+            assert_eq!(a.name.as_bytes(), b.name.as_slice(raw));
+            assert_eq!(a.value, b.value.as_slice(raw));
+        }
+
+        let mut span_hs = [span::Header::default(); 16];
+        let mut sh = span::ResponseHead::default();
+        let n = span::parse_response_with_headers(raw, &mut sh, &mut span_hs).unwrap();
+        assert_eq!((n, sh.count, sh.code), (raw.len(), sresp.headers_slice().len(), sresp.code));
+
+        let mut sec_resp = ResponseN::<16>::default();
+        let SecureResponseStatus::Complete(out) = span::parse_response_secure(raw, &mut sec_resp, &cfg).unwrap() else { panic!("expected complete secure resp") };
+        assert_eq!(out.consumed, raw.len());
+        let ref_meta = sv_resp(raw, sresp.headers_slice(), &cfg, sresp.version, Some(sresp.code)).unwrap();
+        assert_eq!((out.content_length, out.connection), (ref_meta.content_length, ref_meta.connection));
+    }
+}
+
+#[test]
+fn secure_host_sse2_parity() {
+    let cfg = SecureConfig::default();
+    let hosts: &[&[u8]] = &[
+        b"",
+        b"a",
+        b"localhost",
+        b"example.com",
+        b"Example-01.Sub-Domain.COM",
+        b"example.com.",
+        b".example.com",
+        b"example..com",
+        b"a.b.123",
+        b"127.0.0.1",
+        b"127.0.0.1:8080",
+        b"example.com:443",
+        b"example.com:65535",
+        b"example.com:65536",
+        b"example.com:",
+        b"[::1]",
+        b"[::1]:443",
+        b"[::1]:",
+        b"[2001:db8::1]:8443",
+        b"[bad",
+        b"a_b.com",
+        b"a%20b.com",
+        b"a b.com",
+        b"a@b.com",
+        b"a/b.com",
+        b"a:b:c",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",      // 63B
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",     // 64B
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",  // 67B
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com.", // 68B
+    ];
+    let pad = "x".repeat(80);
+    for &h in hosts {
+        let mut raw = Vec::with_capacity(140 + h.len());
+        raw.extend_from_slice(b"GET /p HTTP/1.1\r\nHost: ");
+        raw.extend_from_slice(h);
+        raw.extend_from_slice(b"\r\nX-Pad: ");
+        raw.extend_from_slice(pad.as_bytes());
+        raw.extend_from_slice(b"\r\n\r\n");
+
+        let mut sreq = RequestN::<16>::default();
+        let fast = span::parse_request_secure(&raw, &mut sreq, &cfg);
+
+        let mut base_req = RequestN::<16>::default();
+        assert_eq!(span::parse_request(&raw, &mut base_req).unwrap(), raw.len());
+        let ref_res = sv_req(&raw, base_req.headers_slice(), &cfg, Some(base_req.path), base_req.version, Some(base_req.method));
+
+        match (fast, ref_res) {
+            (Ok(SecureStatus::Complete(o)), Ok(ref_meta)) => {
+                assert_eq!(o.consumed, raw.len());
+                assert_eq!(o.host, ref_meta.host, "host mismatch for {:?}", core::str::from_utf8(h));
+            }
+            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "error mismatch for {:?}", core::str::from_utf8(h)),
+            (a, b) => panic!("parity mismatch for {:?}: fast={a:?} ref={b:?}", core::str::from_utf8(h)),
+        }
+    }
+
+    // Error precedence and security header parity on >80B requests.
+    let err_cases: &[&[u8]] = &[
+        b"GET /p HTTP/1.1\r\nHost: bad host\r\nContent-Length: 1\r\nContent-Length: 2\r\nX-Pad: 012345678901234567890123456789\r\n\r\n",
+        b"POST /p HTTP/1.1\r\nHost: ex.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nX-Pad: 012345678901234567890123456789\r\n\r\n",
+        b"GET /p HTTP/1.1\r\nHost: ex.com\r\nHost: ex.com\r\nX-Pad: 0123456789012345678901234567890123456789\r\n\r\n",
+        b"POST /p HTTP/1.1\r\nHost: ex.com\r\nExpect: 100-continue\r\nConnection: keep-alive\r\nX-Pad: 012345678901234567890123456789\r\n\r\n",
+    ];
+    for &raw in err_cases {
+        let mut sreq = RequestN::<16>::default();
+        let fast = span::parse_request_secure(raw, &mut sreq, &cfg);
+        let mut base_req = RequestN::<16>::default();
+        assert_eq!(span::parse_request(raw, &mut base_req).unwrap(), raw.len());
+        let ref_res = sv_req(raw, base_req.headers_slice(), &cfg, Some(base_req.path), base_req.version, Some(base_req.method));
+        match (fast, ref_res) {
+            (Ok(SecureStatus::Complete(o)), Ok(ref_meta)) => {
+                assert_eq!(o.consumed, raw.len());
+                assert_eq!((o.host, o.content_length, o.connection), (ref_meta.host, ref_meta.content_length, ref_meta.connection));
+            }
+            (Err(e1), Err(e2)) => assert_eq!(e1, e2),
+            (a, b) => panic!("precedence mismatch: fast={a:?} ref={b:?}"),
+        }
+    }
+}
+
+#[test]
+fn resumable_fresh_and_chunked_parity() {
+    let cfg = SecureConfig::default();
+    let reqs: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\nHost: a\r\nX-Id: 1\r\n\r\n",
+        b"GET /api/v1/items?a=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent:   marb/1.0  \r\nAccept: */*\r\nX-Trace-Id: abcdef0123456789\r\nConnection: keep-alive\r\n\r\n",
+    ];
+    for &raw in reqs {
+        let mut base = RequestN::<16>::default();
+        assert_eq!(span::parse_request(raw, &mut base).unwrap(), raw.len());
+
+        // Fresh one-shot resume.
+        let mut cur = ParseCursor::new();
+        let mut out = RequestN::<16>::default();
+        assert_eq!(span::parse_request_resume(raw, &mut out, &mut cur).unwrap(), raw.len());
+        assert_eq!(out.headers_slice(), base.headers_slice());
+
+        // Fresh one-shot resume_with_headers.
+        let mut cur_h = ParseCursor::new();
+        let mut head = span::RequestHead::default();
+        let mut hs = [span::Header::default(); 16];
+        let n = span::parse_request_resume_with_headers(raw, &mut head, &mut hs, &mut cur_h).unwrap();
+        assert_eq!((n, &hs[..head.count]), (raw.len(), base.headers_slice()));
+
+        // Fresh one-shot secure resume.
+        let mut cur_s = ParseCursor::new();
+        let mut s_out = RequestN::<16>::default();
+        assert!(matches!(span::parse_request_secure_resume(raw, &mut s_out, &mut cur_s, &cfg).unwrap(), SecureStatus::Complete(o) if o.consumed == raw.len()));
+
+        // 1-byte incremental resume parity.
+        let mut cur_inc = ParseCursor::new();
+        let mut out_inc = RequestN::<16>::default();
+        let mut cur_sinc = ParseCursor::new();
+        let mut out_sinc = RequestN::<16>::default();
+        for end in 1..raw.len() {
+            assert_eq!(span::parse_request_resume(&raw[..end], &mut out_inc, &mut cur_inc), Err(span::Error::Incomplete));
+            assert!(matches!(span::parse_request_secure_resume(&raw[..end], &mut out_sinc, &mut cur_sinc, &cfg).unwrap(), SecureStatus::Partial));
+        }
+        assert_eq!(span::parse_request_resume(raw, &mut out_inc, &mut cur_inc).unwrap(), raw.len());
+        assert_eq!(out_inc.headers_slice(), base.headers_slice());
+        assert!(matches!(span::parse_request_secure_resume(raw, &mut out_sinc, &mut cur_sinc, &cfg).unwrap(), SecureStatus::Complete(o) if o.consumed == raw.len()));
+
+        // parse_headers_resume fresh & 1-byte incremental on header block.
+        let start = raw.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let hdr_raw = &raw[start..];
+        let mut hcur = ParseCursor::new();
+        let mut hbuf = [span::Header::default(); 16];
+        assert_eq!(span::parse_headers_resume(hdr_raw, &mut hbuf, &mut hcur).unwrap(), (hdr_raw.len(), base.headers_slice().len()));
+
+        let mut hcur2 = ParseCursor::new();
+        let mut hbuf2 = [span::Header::default(); 16];
+        for end in 1..hdr_raw.len() {
+            assert_eq!(span::parse_headers_resume(&hdr_raw[..end], &mut hbuf2, &mut hcur2), Err(span::Error::Incomplete));
+        }
+        assert_eq!(span::parse_headers_resume(hdr_raw, &mut hbuf2, &mut hcur2).unwrap(), (hdr_raw.len(), base.headers_slice().len()));
+        assert_eq!(&hbuf2[..base.headers_slice().len()], &hbuf[..base.headers_slice().len()]);
+    }
+
+    let resps: &[&[u8]] = &[b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Type:  application/json \r\nContent-Length: 123\r\nX-Request-Id: 0123456789abcdef\r\n\r\n"];
+    for &raw in resps {
+        let mut base = ResponseN::<16>::default();
+        assert_eq!(span::parse_response(raw, &mut base).unwrap(), raw.len());
+
+        let mut cur = ParseCursor::new();
+        let mut out = ResponseN::<16>::default();
+        assert_eq!(span::parse_response_resume(raw, &mut out, &mut cur).unwrap(), raw.len());
+        assert_eq!(out.headers_slice(), base.headers_slice());
+
+        let mut cur_s = ParseCursor::new();
+        let mut s_out = ResponseN::<16>::default();
+        assert!(matches!(span::parse_response_secure_resume(raw, &mut s_out, &mut cur_s, &cfg).unwrap(), SecureResponseStatus::Complete(o) if o.consumed == raw.len()));
+
+        let mut cur_inc = ParseCursor::new();
+        let mut out_inc = ResponseN::<16>::default();
+        for end in 1..raw.len() {
+            assert_eq!(span::parse_response_resume(&raw[..end], &mut out_inc, &mut cur_inc), Err(span::Error::Incomplete));
+        }
+        assert_eq!(span::parse_response_resume(raw, &mut out_inc, &mut cur_inc).unwrap(), raw.len());
+        assert_eq!(out_inc.headers_slice(), base.headers_slice());
+    }
+}
+
+#[test]
+fn range_parser_swar_and_slow_path_parity() {
+    let mut out = [ByteRangeSpec::Suffix(0); 8];
+
+    // 1..=4 digit hot SWAR path & multi-range.
+    let n = parse_byte_ranges_into(b"bytes=0-0,1-9,10-99,100-999,1000-9999", &mut out).unwrap();
+    assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(0, 0), ByteRangeSpec::FromTo(1, 9), ByteRangeSpec::FromTo(10, 99), ByteRangeSpec::FromTo(100, 999), ByteRangeSpec::FromTo(1000, 9999),]);
+
+    // 5..=20 digit bounds including u64::MAX, open-ended, and suffix.
+    let n = parse_byte_ranges_into(b"bytes=10000-12345678, 0-18446744073709551615, 999999999-, -500", &mut out).unwrap();
+    assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(10_000, 12_345_678), ByteRangeSpec::FromTo(0, u64::MAX), ByteRangeSpec::From(999_999_999), ByteRangeSpec::Suffix(500),]);
+
+    // OWS/HTAB around prefix, comma, and trailing (including RFC 9110 suffix-length = 0).
+    let n = parse_byte_ranges_into(b"  \tBYTES= 0-1 , \t 2-3\t , -10 , -0 \t ", &mut out).unwrap();
+    assert_eq!(&out[..n], &[ByteRangeSpec::FromTo(0, 1), ByteRangeSpec::FromTo(2, 3), ByteRangeSpec::Suffix(10), ByteRangeSpec::Suffix(0)]);
+
+    // Overflow & invalid syntax.
+    for bad in [
+        b"bytes=18446744073709551616-".as_slice(),
+        b"bytes=0-18446744073709551616".as_slice(),
+        b"bytes=-18446744073709551616".as_slice(),
+        b"bytes=10-5".as_slice(),
+        b"bytes=-".as_slice(),
+        b"bytes=".as_slice(),
+        b"bytes=0-1,".as_slice(),
+        b"bytes=,0-1".as_slice(),
+        b"bytes=0-1,,2-3".as_slice(),
+        b"bytes=0 -1".as_slice(),
+        b"bytes=0- 1".as_slice(),
+        b"items=0-1".as_slice(),
+    ] {
+        assert!(parse_byte_ranges_into(bad, &mut out).is_err(), "should reject {:?}", core::str::from_utf8(bad));
+    }
+
+    // TooManyRanges.
+    let mut small = [ByteRangeSpec::Suffix(0); 2];
+    assert_eq!(parse_byte_ranges_into(b"bytes=0-1,2-3,4-5", &mut small), Err(RangeError::TooManyRanges));
+}

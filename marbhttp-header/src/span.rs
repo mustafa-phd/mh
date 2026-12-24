@@ -202,6 +202,13 @@ def_items! {
     #[inline] pub fn parse_headers_uninit<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(o, |h| parse_headers_raw(b, h)) }
     /// Incrementally parses a standalone HTTP/1.x header block across fragmented reads.
     pub fn parse_headers_resume(b: &[u8], o: &mut [Header], c: &mut ParseCursor) -> Result<(usize, usize), Error> {
+        if c.is_fresh() {
+            match parse_headers(b, o) {
+                Ok(r) => return Ok(r),
+                Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {}
+                Err(e) => return Err(e),
+            }
+        }
         match crate::simd::dispatch_parse_headers_resume::<false>(capped_head(b), c.offset as usize, o, c, c.count as usize) { Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => Err(Error::Incomplete), r => { *c = ParseCursor::default(); r.map_err(|e| cap_inc(e, true)) } }
     }
     macro_rules! define_span_config {
@@ -848,6 +855,87 @@ def_items! {
         }
     }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn host_valid_fallback(b: &[u8]) -> bool { marbhttp_header_secure::host_valid(b) }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn try_secure_req_fast(
+        (b, pre): (&[u8], &[u8]),
+        h: &RequestHead,
+        init: &[Header],
+        (n, us_idx, path_ok, meta, mh): (usize, usize, bool, HeadMeta, usize),
+        g: &SecureConfig,
+    ) -> Option<Result<SecureStatus, SecureError>> {
+        if us_idx != init.len()
+            || n > mh
+            || h.count > g.max_headers
+            || (g.strict_crlf && !meta.strict_crlf)
+            || !meta.is_known_method()
+            || meta.is_connect()
+            || !path_ok
+            || (h.path.len as usize) > g.max_target
+        {
+            return None;
+        }
+        let (max_name, max_value, ptr) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32, pre.as_ptr());
+        let mut host_span: Option<Span> = None;
+        let mut has_other_sec = false;
+        let mut f = FramingState::new_response(g);
+        for hdr in init {
+            let nl_u32 = hdr.name.len;
+            if (nl_u32.wrapping_sub(1) >= max_name) | (hdr.value.len > max_value) {
+                return None;
+            }
+            let nl = nl_u32 as usize;
+            if nl == 4 {
+                let no = hdr.name.off as usize;
+                // SAFETY: `hdr.name` was produced by the SIMD parser within `pre` and `nl == 4`.
+                let w4 = unsafe { core::ptr::read_unaligned(ptr.add(no) as *const u32) }.to_le() | 0x2020_2020;
+                if marbhttp_header_secure::_swar::is_host_w4(w4) {
+                    if host_span.is_some() {
+                        return None;
+                    }
+                    host_span = Some(hdr.value);
+                }
+            } else if nl <= 17 {
+                // SAFETY: `hdr.name` was produced by the SIMD parser within `pre` and `nl >= 1`.
+                let f0 = unsafe { *ptr.add(hdr.name.off as usize) };
+                if marbhttp_header_secure::_swar::maybe_security_header_first(nl, f0) {
+                    if nl == 6 && (f0 | 0x20) == b'e' {
+                        return None;
+                    }
+                    has_other_sec = true;
+                    f.header(pre, hdr.name, hdr.value, h.version, true);
+                }
+            }
+        }
+        if h.version == 1 && host_span.is_none() {
+            if has_other_sec {
+                return None;
+            }
+            return Some(Err(SecureError::MissingHost));
+        }
+        if let Some(hs) = host_span {
+            // SAFETY: SSE2 is baseline on x86_64 and `hs` is within `pre`.
+            let ok = unsafe { crate::simd::host_valid_fast_sse2(pre, hs) } || host_valid_fallback(hs.as_slice(pre));
+            if !ok {
+                if has_other_sec {
+                    return None;
+                }
+                return Some(Err(SecureError::MalformedHost));
+            }
+        }
+        let m = if !has_other_sec {
+            SecureMetadata::_new(None, false, host_span, None, false, ConnectionSignals::default())
+        } else {
+            f.record_crlf(meta.strict_crlf);
+            let mut m = match f.finish(b, None, None, h.version, None) {
+                Ok(m) => m,
+                Err(e) => return Some(Err(e)),
+            };
+            m.host = host_span;
+            m
+        };
+        Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m))))
+    }
     #[cold] #[inline(never)] fn feed_us_tail(buf: &[u8], hdrs: &[Header], ver: u8, crlf: bool, f: &mut FramingState) {
         for &h in hdrs { f.header(buf, h.name, h.value, ver, crlf); }
     }
@@ -914,7 +1002,7 @@ def_items! {
         };
         (@short_fast_secure , $b:ident, $o:ident, $g:ident) => {
             #[cfg(target_arch = "x86_64")]
-            if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= 7 && $g.max_value >= $b.len() && $g.max_target >= 15 {
+            if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() && $g.max_target >= 15 {
                 // SAFETY: SSE2 is baseline on x86_64 and `16 <= $b.len() <= 80`.
                 let (r, host_packed) = unsafe { crate::simd::parse_request_short_fast::<true, crate::simd::SpanOut>($b, headers_as_uninit_mut(&mut $o.headers)) };
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
@@ -942,7 +1030,7 @@ def_items! {
         };
         (@short_fast_secure $len:ident, $b:ident, $o:ident, $g:ident) => {
             #[cfg(target_arch = "x86_64")]
-            if (16..=76).contains(&$b.len()) && !$g.has_response_leniency() && $b.len() <= $g.max_head && $g.max_name >= 7 && $g.max_value >= $b.len() {
+            if (16..=76).contains(&$b.len()) && !$g.has_response_leniency() && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() {
                 let prev = $o.count.min($o.headers.len());
                 // SAFETY: SSE2 is baseline on x86_64 and `16 <= $b.len() <= 76`.
                 match unsafe { crate::simd::parse_response_short_fast::<true, crate::simd::SpanOut>($b, headers_as_uninit_mut(&mut $o.headers)) } {
@@ -959,6 +1047,13 @@ def_items! {
         };
         (@dispatch_inline , $d:path) => { crate::simd::dispatch_parse_simd };
         (@dispatch_inline $len:ident, $d:path) => { crate::simd::dispatch_parse_response_simd };
+        (@secure_req_fast , $b:ident, $pre:ident, $h:ident, $init:ident, $n:ident, $us:ident, $pok:ident, $meta:ident, $mh:ident, $g:ident) => {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(res) = try_secure_req_fast(($b, $pre), $h, $init, ($n, $us, $pok, $meta, $mh), $g) {
+                return res;
+            }
+        };
+        (@secure_req_fast $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $n:ident, $us:ident, $pok:ident, $meta:ident, $mh:ident, $g:ident) => {};
         ($H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $scr:ident, $cfgin:ident, $fnew:path, $comp:ident,
          $parse:ident, $wh:ident, $wu:ident, $res:ident, $rwh:ident, $cf:ident, $cfwh:ident, $cfwu:ident, $cr:ident, $crwh:ident,
          $sraw:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $sdres:ident $(, $len:ident)?) => {
@@ -983,10 +1078,26 @@ def_items! {
             #[inline] pub fn $wu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| parse_capped(b, h, |bx, o| unsafe { $d(bx, o, x) }, $rh).map(|n| (n, h.count))) }
             /// Incrementally parses an HTTP/1.x message head into `h` and `hs` across fragmented reads.
             pub fn $rwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor) -> Result<usize, Error> {
+                if c.is_fresh() {
+                    match $wh(b, h, hs) {
+                        Ok(n) => return Ok(n),
+                        Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 run_capped_resume(b, h, c, $rh, |x, o, k| $scr::<false>(x, o, hs, k)).map(|(n, _)| n)
             }
             /// Incrementally parses an HTTP/1.x message head into inline storage `o`.
-            pub fn $res<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<usize, Error> { let mut h = o.head(); let r = $rwh(b, &mut h, &mut o.headers, c); if matches!(r, Ok(_) | Err(Error::Incomplete)) { o.apply_head_clear(h); } else { $rc(o); } r }
+            pub fn $res<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<usize, Error> {
+                if c.is_fresh() {
+                    match $parse(b, o) {
+                        Ok(n) => return Ok(n),
+                        Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let mut h = o.head(); let r = $rwh(b, &mut h, &mut o.headers, c); if matches!(r, Ok(_) | Err(Error::Incomplete)) { o.apply_head_clear(h); } else { $rc(o); } r
+            }
             /// Parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency.
             #[inline] pub fn $cf<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SpanConfig) -> Result<usize, Error> { let mut h = <$H>::default(); let r = $cfgin(b, &mut h, headers_as_uninit_mut(&mut o.headers), None, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
             /// Parses an HTTP/1.x message head into `h` and `hs` with `SpanConfig` leniency.
@@ -1003,10 +1114,11 @@ def_items! {
                 let packed = unsafe { $df(pre, h, hs) };
                 if (packed & crate::simd::FUSED_ERR_BIT) == 0 {
                     let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
-                    let mut f = $fnew(g);
-                    f.record_crlf(meta.strict_crlf);
                     // SAFETY: `$df` initialized the first `h.count <= hs.len()` elements of `hs`.
                     let init = unsafe { core::slice::from_raw_parts(hs.as_ptr().cast(), h.count) };
+                    define_msg_pipeline!(@secure_req_fast $($len)?, b, pre, h, init, n, us_idx, path_ok, meta, mh, g);
+                    let mut f = $fnew(g);
+                    f.record_crlf(meta.strict_crlf);
                     feed_fused_headers(pre, init, us_idx, h.version, meta.strict_crlf, &mut f);
                     $comp(b, h, n, g, mh, &f, (meta, path_ok))
                 } else {
@@ -1033,6 +1145,13 @@ def_items! {
             #[inline(always)] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { $sec(b, o, &const { SecureConfig::new().with_max_headers(N) }) }
             /// Incrementally parses and security-validates an HTTP/1.x message head into `h` and `hs`.
             pub fn $srwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
+                if c.is_fresh() {
+                    match $swh(b, h, hs, g) {
+                        Ok($St::Complete(out)) => return Ok($St::Complete(out)),
+                        Ok($St::Partial) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let res = (|| {
                     let (pre, mh) = prepare_secure_prefix(b, g)?; $( if g.has_response_leniency() { return $len(b, pre, h, headers_as_uninit_mut(hs), Some(c), g, mh); } )?
                     match run_capped_resume(pre, h, c, $rh, |x, o, k| $scr::<true>(x, o, hs, k)) {
@@ -1049,7 +1168,16 @@ def_items! {
                 if res.is_err() { $rh(h); *c = ParseCursor::default(); } res
             }
             /// Incrementally parses and security-validates an HTTP/1.x message head into inline storage `o`.
-            pub fn $sres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { let mut h = o.head(); let r = $srwh(b, &mut h, &mut o.headers, c, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
+            pub fn $sres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
+                if c.is_fresh() {
+                    match $sec(b, o, g) {
+                        Ok($St::Complete(out)) => return Ok($St::Complete(out)),
+                        Ok($St::Partial) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let mut h = o.head(); let r = $srwh(b, &mut h, &mut o.headers, c, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r
+            }
             /// Incrementally parses and security-validates an HTTP/1.x message head using default `SecureConfig`.
             pub fn $sdres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<$St, SecureError> { $sres(b, o, c, &const { SecureConfig::new().with_max_headers(N) }) }
         };
