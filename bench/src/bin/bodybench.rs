@@ -143,7 +143,7 @@ items! {
     }
     fn main() {
         let Some((cli, pre)) = init_baseline_cli("bodybench") else { return };
-        let (fc, sc, mut p, mut r) = (BodyConfig::default(), SecureBodyConfig::default(), BodyPayloads::build(), Runner::new(!cli.json, Duration::from_millis(30), Duration::from_millis(60), 5, 64));
+        let (fc, sc, mut p, mut r) = (BodyConfig::default(), SecureBodyConfig::default(), BodyPayloads::build(), Runner::new(!cli.json, bench::timing::EXT_WARMUP, bench::timing::EXT_ROUND, bench::timing::EXT_ROUNDS, bench::timing::EXT_BATCH));
         verify_all(fc, sc, &p); run_all(&mut r, fc, sc, &mut p); finish_or_exit(&cli, &r.report, pre.as_ref());
     }
 }

@@ -1,8 +1,8 @@
 use std::process::ExitCode;
 
 use bench::diff_oracle::{
-    log_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_request_framing_parity, verify_response_framing_parity,
-    verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
+    log_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict,
+    RequestOracle, ResponseOracle,
 };
 use bench::{die_arg, items, DiffReport};
 
@@ -251,12 +251,16 @@ items! {
         }
         v
     }
+    fn next_fuzz_buf(rng: &mut Rng, it: usize, kind: u8, seeds: &[&[u8]]) -> Vec<u8> {
+        let mut buf = if it.is_multiple_of(2) { gen_structured(rng, kind) } else { seeds[rng.below(seeds.len())].to_vec() };
+        let muts = if it.is_multiple_of(2) { rng.below(2) } else { 1 + rng.below(3) };
+        (0..muts).for_each(|_| buf = mutate(rng, &buf, kind));
+        buf
+    }
     fn run_http<M: HttpMessageOracle>(rng: &mut Rng, iters: usize, stride: usize, seeds: &[&[u8]], r: &mut DiffFuzzReport) {
         let (mut shown, idx) = (0usize, usize::from(M::IS_RESPONSE));
         for it in 0..iters {
-            let mut buf = if it % 2 == 0 { gen_structured(rng, idx as u8) } else { seeds[rng.below(seeds.len())].to_vec() };
-            let muts = if it % 2 == 0 { rng.below(2) } else { 1 + rng.below(3) };
-            (0..muts).for_each(|_| buf = mutate(rng, &buf, idx as u8));
+            let buf = next_fuzz_buf(rng, it, idx as u8, seeds);
             r.totals[idx] += 1;
             let ((st, hp, sp, nx), mut ok) = ((M::parse_strict(&buf), M::parse_httparse(&buf), M::parse_span(&buf), M::parse_ntex(&buf)), true);
             macro_rules! fail { ($fi:expr, $($a:tt)+) => {{ ok = false; log_capped(&mut r.fails[$fi], &mut shown, 5, || format!("{}-{} buf={:?}", M::TAG, format!($($a)+), String::from_utf8_lossy(&buf))); }}; }
@@ -268,8 +272,7 @@ items! {
                 if let Err(e) = M::verify_lazy(&buf, s) { fail!(2, "LAZY-DIFF {e}"); }
             } else if M::lazy_consumed(&buf).is_some_and(|n| n > buf.len()) { (r.fails[6], ok) = (r.fails[6] + 1, false); }
             if !M::secure_monotonic_ok(&buf, &sp) { (r.fails[5], ok) = (r.fails[5] + 1, false); }
-            let fr = if M::IS_RESPONSE { verify_response_framing_parity(&buf) } else { verify_request_framing_parity(&buf) };
-            if let Err(e) = fr { fail!(10, "FRAMING-DIFF {e}"); }
+            if let Err(e) = M::verify_framing_parity(&buf) { fail!(10, "FRAMING-DIFF {e}"); }
             if it % stride == 0 { if let Err(e) = M::verify_resume(&buf, it) { fail!(3, "RESUME-DIFF {e}"); } }
             r.agrees[idx] += usize::from(ok);
         }
@@ -278,9 +281,7 @@ items! {
         let (kind, tidx, fidx, tag) = meta;
         let mut shown = 0usize;
         for it in 0..iters {
-            let mut buf = if it % 2 == 0 { gen_structured(rng, kind) } else { seeds[rng.below(seeds.len())].to_vec() };
-            let muts = if it % 2 == 0 { rng.below(2) } else { 1 + rng.below(3) };
-            (0..muts).for_each(|_| buf = mutate(rng, &buf, kind));
+            let buf = next_fuzz_buf(rng, it, kind, seeds);
             r.totals[tidx] += 1;
             match f(&buf) { Ok(()) => r.agrees[tidx] += 1, Err(e) => log_capped(&mut r.fails[fidx], &mut shown, 5, || format!("{tag} {e} buf={buf:?}")) }
         }
