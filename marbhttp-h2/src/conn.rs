@@ -657,10 +657,15 @@ impl H2Connection {
             }
         }
         #[inline] fn encode_and_write_headers(&mut self, stream_id: u32, end_stream: bool, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
-            let (max_f, max_encoded, start) = (self.remote_max_frame_size, list_size.saturating_add(24), out.len());
-            let max_wire = max_encoded.div_ceil(max_f as usize).max(1).saturating_mul(FRAME_HEADER_LEN).saturating_add(max_encoded);
-            if out.try_claim_slice(max_wire).is_some() {
-                out.truncate(start);
+            let max_f = self.remote_max_frame_size;
+            let fast_fits = if out.prefers_extend() {
+                true
+            } else {
+                let (max_encoded, start) = (list_size.saturating_add(24), out.len());
+                let max_wire = max_encoded.div_ceil(max_f as usize).max(1).saturating_mul(FRAME_HEADER_LEN).saturating_add(max_encoded);
+                if out.try_claim_slice(max_wire).is_some() { out.truncate(start); true } else { false }
+            };
+            if fast_fits {
                 let ob = self.ensure_outbound();
                 ob.buf.clear();
                 match headers {
