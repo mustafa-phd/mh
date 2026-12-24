@@ -802,7 +802,7 @@ th!(items
     }
 
     #[test] fn known_header_classifier_and_index_suite() {
-        assert_eq!((KnownHeader::COUNT, KnownHeader::ALL.len()), (64, 64));
+        assert_eq!((KnownHeader::COUNT, KnownHeader::ALL.len()), (65, 65));
         let mut seen = [false; KnownHeader::COUNT];
         for &kh in &KnownHeader::ALL {
             assert!(!seen[kh.index()]);

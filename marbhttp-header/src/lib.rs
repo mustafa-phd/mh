@@ -18,9 +18,9 @@ mod simd;
 pub mod span;
 use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
-pub use marbhttp_header_secure::{classify_known_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
+pub use marbhttp_header_secure::{auth, classify_known_header, cors, forwarded, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
-pub use span::{is_connection_option, is_hop_by_hop_header};
+pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
 pub(crate) use def_items;
@@ -60,6 +60,34 @@ def_items! {
         };
     }
     def_methods!(Get => "GET", Head => "HEAD", Post => "POST", Put => "PUT", Delete => "DELETE", Connect => "CONNECT", Options => "OPTIONS", Trace => "TRACE", Patch => "PATCH");
+    impl From<Method> for marbhttp_header_secure::RequestMethod {
+        #[inline]
+        fn from(m: Method) -> Self {
+            match m { Method::Head => Self::Head, Method::Connect => Self::Connect, _ => Self::Other }
+        }
+    }
+    impl From<Method> for cors::CorsMethod<'static> {
+        #[inline]
+        fn from(m: Method) -> Self {
+            match m {
+                Method::Get => Self::Get, Method::Head => Self::Head, Method::Post => Self::Post, Method::Put => Self::Put,
+                Method::Delete => Self::Delete, Method::Connect => Self::Connect, Method::Options => Self::Options,
+                Method::Trace => Self::Trace, Method::Patch => Self::Patch,
+            }
+        }
+    }
+    impl<'a> TryFrom<cors::CorsMethod<'a>> for Method {
+        type Error = cors::CorsError;
+        #[inline]
+        fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> {
+            match m {
+                cors::CorsMethod::Get => Ok(Self::Get), cors::CorsMethod::Head => Ok(Self::Head), cors::CorsMethod::Post => Ok(Self::Post),
+                cors::CorsMethod::Put => Ok(Self::Put), cors::CorsMethod::Delete => Ok(Self::Delete), cors::CorsMethod::Connect => Ok(Self::Connect),
+                cors::CorsMethod::Options => Ok(Self::Options), cors::CorsMethod::Trace => Ok(Self::Trace), cors::CorsMethod::Patch => Ok(Self::Patch),
+                cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod),
+            }
+        }
+    }
     #[doc = "Validated RFC 9110 HTTP status code (`100..=599`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct StatusCode(u16);
     macro_rules! def_status_consts {
         ($($c:ident = $v:literal => $doc:literal),* $(,)?) => {
@@ -834,7 +862,7 @@ pub mod uri {
         #[doc = "Fast SWAR/SSE2 check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
         #[inline] pub fn is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && crate::simd::scan_path_fast(path) == crate::simd::PathScanResult::Clean }
         #[inline(always)] fn map_norm_err(e: UriNormalizeError) -> PathNormError {
-            match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep }
+            match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep, _ => PathNormError::InvalidPath }
         }
         #[cold] #[inline(never)] fn percent_decode_slow<'a>(input: &'a [u8], prefix: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
             crate::ensure!(out.len() >= prefix, PathNormError::BufferTooSmall);

@@ -92,6 +92,11 @@ def_items! {
     }
     #[doc = "Returns `true` if `name` is nominated as a comma-separated token in a `Connection` header value (ASCII case-insensitive)."]
     #[inline] pub fn is_connection_option(connection_header: &[u8], name: &[u8]) -> bool { !name.is_empty() && connection_header.split(|&b| b == b',').any(|p| { let t = marbhttp_header_secure::trim_ows(p); t.len() == name.len() && crate::simd::name_eq_ci_unchecked(t, name) }) }
+    #[doc = "Returns `true` if `name` is a proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto`) that must be protected from client `Connection` header stripping (ASCII case-insensitive)."]
+    #[inline] pub fn is_protected_forwarding_header(name: &[u8]) -> bool {
+        let eq = |lit: &[u8]| name.len() == lit.len() && crate::simd::name_eq_ci_unchecked(name, lit);
+        match name.len() { 9 => eq(b"forwarded"), 15 => eq(b"x-forwarded-for"), 16 => eq(b"x-forwarded-host"), 17 => eq(b"x-forwarded-proto"), _ => false }
+    }
     #[doc = "Double-ended iterator over `(name, value)` byte slices of parsed headers."] #[derive(Clone, Debug)] pub struct HeadersIter<'a> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8] }
     impl<'a> HeadersIter<'a> { #[doc = "Creates a [`HeadersIter`] over a dynamic slice of parsed [`Header`] spans referencing `buf`."] #[inline] pub fn new(headers: &'a [Header], buf: &'a [u8]) -> Self { Self { headers: headers.iter(), buf } } }
     impl<'a> Iterator for HeadersIter<'a> {

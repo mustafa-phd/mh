@@ -24,10 +24,13 @@ extern crate alloc;
 
 #[cfg(feature = "alloc")]
 mod arena;
+pub mod auth;
 #[doc(hidden)]
 pub mod binary_http;
 mod codec;
 pub mod cookie;
+pub mod cors;
+pub mod forwarded;
 mod http1_encode;
 #[doc(hidden)]
 pub mod huffman;
