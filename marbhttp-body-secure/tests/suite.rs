@@ -622,6 +622,7 @@ fn secure_exact_error_latching_eof_latching_and_o1_obfuscated_lookup() {
 
 #[test]
 fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
+    assert_eq!(C::new().max_trailer_name, 256);
     // 1. Configurable max_trailer_name (< 256, > 256, and 0) across inbound SWAR, SIMD >=32B, streaming, framing, and outbound encoders.
     let small_name = C::new().with_max_trailer_name(8);
     let ok8 = b"0\r\nX-Name08: 012345678901234567890123\r\n\r\n"; // >= 32B trailer block, name len == 8

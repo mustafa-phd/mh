@@ -155,7 +155,7 @@ compact_items! {
 
     /// Single-pass O(1) length/prefix framing classifier: inspects each header name at most once.
     #[inline] fn framing_from_secure_pairs<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, is_response: bool, require_host: bool, default: SF, max_cl: u64, cfg: &SC) -> R<SF> {
-        let (mut acc, mut host_seen) = (FramingAccum::default(), false);
+        let (mut acc, mut host_seen) = (FramingAccum::new(cfg.allow_te_list, max_cl), false);
         for h in headers {
             let (name, val) = h.into_header_pair();
             bail_if!(name.len() > cfg.max_trailer_name || val.len() > 8192 || !value_control_free(val), SE::FramingConflict);
@@ -163,7 +163,7 @@ compact_items! {
             match name.len() {
                 4 if is_host_4(name) => { bail_if!(!is_response && (host_seen || !host_valid(trim_ows(val))), SE::FramingConflict); host_seen = true; }
                 10 if is_connection_10(name) => validate_connection_tokens(val)?,
-                _ => acc.push_header(name, val, version, cfg.allow_te_list, max_cl)?,
+                _ => acc.push_header(name, val, version)?,
             }
         }
         bail_if!(require_host && version == 1 && !host_seen, SE::FramingConflict);

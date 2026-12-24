@@ -372,24 +372,22 @@ impl H3Connection {
         if res.is_err() { self.reset_request_stream(stream_id); }
         Some((stream_id, res))
     }
+    #[inline(always)] fn check_bidi_stream(&self, stream_id: u64) -> Result<EncryptionLevel, H3Error> {
+        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
+        self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)
+    }
     /// Processes a single HTTP/3 frame from a client-initiated bidirectional stream (`stream_id % 4 == 0`).
     /// For [`H3Role::Server`] this decodes requests; for [`H3Role::Client`] this decodes 1xx/final responses.
     #[inline] pub fn feed_request_frame<'a>(&mut self, stream_id: u64, buf: &'a [u8], fin: bool) -> Result<(H3Event<'a>, usize), H3Error> {
-        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
-        let level = self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)?;
+        let level = self.check_bidi_stream(stream_id)?;
         let (frame, consumed) = match parse_h3_request_frame(buf, self.config.max_frame_payload_size) { Ok(v) => v, Err(H3Error::Incomplete) => return Err(H3Error::Incomplete), Err(e) => { self.remove_stream(stream_id); return Err(e); } };
-        let is_last = fin && consumed == buf.len();
-        let event = match frame {
-            H3Frame::Headers { encoded_field_section } => self.handle_request_headers(stream_id, encoded_field_section, is_last, level)?,
-            H3Frame::Data { payload } => { self.handle_request_data(stream_id, payload, is_last)?; H3Event::Data { stream_id, data: payload, fin: is_last } }
-            H3Frame::Unknown { frame_type, .. } => { if is_last { self.finish_request_stream(stream_id)?; } H3Event::Ignored { frame_type, stream_id } }
-            _ => { self.remove_stream(stream_id); return Err(H3Error::FrameUnexpected); }
+        let (ft, payload) = match frame {
+            H3Frame::Headers { encoded_field_section } => (H3FrameType::Headers, encoded_field_section), H3Frame::Data { payload } => (H3FrameType::Data, payload),
+            H3Frame::Unknown { frame_type, payload } => (H3FrameType::Unknown(frame_type), payload), _ => { self.remove_stream(stream_id); return Err(H3Error::FrameUnexpected); }
         };
-        Ok((event, consumed))
+        Ok((self.dispatch_request_frame(stream_id, ft, payload, fin && consumed == buf.len(), level)?, consumed))
     }
-    #[inline] pub(crate) fn feed_request_frame_parsed<'a>(&mut self, stream_id: u64, frame_type: H3FrameType, payload: &'a [u8], is_last: bool) -> Result<H3Event<'a>, H3Error> {
-        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
-        let level = self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)?;
+    #[inline(always)] fn dispatch_request_frame<'a>(&mut self, stream_id: u64, frame_type: H3FrameType, payload: &'a [u8], is_last: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
         match frame_type {
             H3FrameType::Headers => self.handle_request_headers(stream_id, payload, is_last, level),
             H3FrameType::Data => { self.handle_request_data(stream_id, payload, is_last)?; Ok(H3Event::Data { stream_id, data: payload, fin: is_last }) }
@@ -397,10 +395,13 @@ impl H3Connection {
             _ => { self.remove_stream(stream_id); Err(H3Error::FrameUnexpected) }
         }
     }
+    #[inline] pub(crate) fn feed_request_frame_parsed<'a>(&mut self, stream_id: u64, frame_type: H3FrameType, payload: &'a [u8], is_last: bool) -> Result<H3Event<'a>, H3Error> {
+        let level = self.check_bidi_stream(stream_id)?;
+        self.dispatch_request_frame(stream_id, frame_type, payload, is_last, level)
+    }
     /// Delivers an incremental `DATA` frame payload chunk on a bidirectional stream without buffering the full frame.
     #[inline] pub fn feed_request_data_chunk<'a>(&mut self, stream_id: u64, data: &'a [u8], fin: bool) -> Result<H3Event<'a>, H3Error> {
-        self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
-        let _ = self.lifecycle.app_data_level().ok_or(H3Error::InvalidEncryptionState)?;
+        let _ = self.check_bidi_stream(stream_id)?;
         self.handle_request_data(stream_id, data, fin)?;
         Ok(H3Event::Data { stream_id, data, fin })
     }
@@ -476,6 +477,14 @@ impl H3Connection {
         Ok(H3Event::RequestHeaders { stream_id, head, fin, level })
     }
     #[inline] fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+        if fin {
+            if let Some((fid, mut st)) = self.fast_stream.filter(|&(fid, ref st)| fid == stream_id && !st.trailers_received && !st.trailers_pending && !st.awaiting_final_response) {
+                self.fast_stream = None;
+                if !self.request_methods.is_empty() { self.request_methods.remove(fid); }
+                if self.config.role == H3Role::Client && !self.stream_priorities.is_empty() { self.stream_priorities.remove(fid); }
+                st.body.push(data.len())?; st.body.finish()?; return Ok(());
+            }
+        }
         let Some(entry) = self.get_stream_mut(stream_id) else { return Err(H3Error::FrameUnexpected) };
         let had_pending_trl = entry.trailers_pending;
         let res = if entry.trailers_received || had_pending_trl || entry.awaiting_final_response { Err(H3Error::FrameUnexpected) } else { entry.body.push(data.len()).and_then(|()| if fin { entry.body.finish() } else { Ok(()) }).map_err(Into::into) };

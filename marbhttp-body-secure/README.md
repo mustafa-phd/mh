@@ -70,8 +70,8 @@ models).
 - `SecureBodyConfig::new().with_*()`: `const fn` fluent builders
   (`with_max_body`, `with_max_extension`, `with_strict_crlf`,
   `with_strict_no_underscores`, `with_max_trailers`,
-  `with_max_trailer_line`, `with_max_trailer_name`) alongside existing public fields and
-  `Default`.
+  `with_max_trailer_line`, `with_max_trailer_name`, `with_allow_te_list`)
+  alongside existing public fields and `Default`.
 - `SecureTrailerIter::new(raw, config)` and `validate_trailers(raw, config)`:
   the shared SWAR-accelerated secure trailer iterator and validator. Per line: 8-byte SWAR scan for CRLF, colon,
   and printable ASCII control filtering; colon with non-empty

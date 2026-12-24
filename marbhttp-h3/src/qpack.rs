@@ -6,15 +6,16 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 pub use marbhttp_header_secure::binary_http::IndexingMode;
 use marbhttp_header_secure::binary_http::{
-    copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, fast_hash_pair, fast_hash_slice as shared_hash_slice, is_forbidden_header_name, is_valid_strict_header_name,
-    is_valid_strict_header_value, is_valid_strict_pchar, DynamicArena, IntMap, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD,
-    PROV_NEVER_INDEXED, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+    copy_short_padded, decode_string_prefixed as shared_decode_string, encode_string_prefixed, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value,
+    is_valid_strict_pchar, DynamicArena, IntMap, StringCodecError, TwoWayIndex, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_HDRS, FIELD_BLOCK_INLINE_PAD, PROV_NEVER_INDEXED,
+    PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
 };
 use marbhttp_header_secure::huffman::{self as shared_huff, HUFF_FLAG_CLEAN_NAME as HF_NAME, HUFF_FLAG_CLEAN_PCHAR as HF_PCHAR, HUFF_FLAG_CLEAN_VALUE as HF_VAL};
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
-use marbhttp_header_secure::{ByteSink, Header as SpanHeader, SliceSink, Span};
+use marbhttp_header_secure::{parse_content_length, ByteSink, Header as SpanHeader, SliceSink, Span};
 
 use crate::error::H3Error;
+use crate::huffman::{huffman_decode, map_huff_err};
 
 pub_consts! {
     "RFC 9204 §3.2.1 per-entry size overhead (`32` bytes)." => QPACK_ENTRY_OVERHEAD: usize = DYNAMIC_ENTRY_OVERHEAD;
@@ -24,8 +25,14 @@ pub_consts! {
 compact_items! {
     const SAFE_STATIC_NAME_BIT: u32 = 1u32 << 31; const SAFE_VAL_BIT: u32 = 1u32 << 30; const SAFE_NON_FORBIDDEN_BIT: u32 = 1u32 << 29; const SAFE_PCHAR_BIT: u32 = 1u32 << 28;
     const SAFE_META_MASK: u32 = SAFE_STATIC_NAME_BIT | SAFE_VAL_BIT | SAFE_NON_FORBIDDEN_BIT | SAFE_PCHAR_BIT; const REF_COUNT_MASK: u32 = (1u32 << 28) - 1;
-    #[inline(always)] fn huff_decode_fast(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), H3Error> {
-        shared_huff::huffman_decode_into_slice_checked(input, dst).map_err(|e| match e { shared_huff::HuffmanError::InvalidCode => H3Error::InvalidHuffman, shared_huff::HuffmanError::OutputTooLarge => H3Error::FieldSectionTooLarge })
+    #[inline(always)] fn huff_decode_fast(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), H3Error> { shared_huff::huffman_decode_into_slice_checked(input, dst).map_err(map_huff_err) }
+    #[inline(always)] fn split_qpack_str(buf: &[u8], prefix_bits: u8, h_bit: u8) -> Result<(&[u8], usize, bool), H3Error> {
+        let &first = buf.first().ok_or(H3Error::QpackDecompressionFailed)?;
+        let (mask, low) = ((1u8 << prefix_bits) - 1, first & ((1u8 << prefix_bits) - 1));
+        let (len, int_len) = if low < mask { (low as usize, 1) } else if buf.len() >= 2 && buf[1] < 0x80 { ((mask as usize) + (buf[1] as usize), 2) } else { let (v, n) = decode_prefixed_int(buf, prefix_bits).map_err(|e| if e == H3Error::Incomplete { H3Error::QpackDecompressionFailed } else { e })?; (usize::try_from(v).map_err(|_| H3Error::FieldSectionTooLarge)?, n) };
+        let end = int_len.checked_add(len).ok_or(H3Error::FieldSectionTooLarge)?;
+        bail_if!(buf.len() < end, H3Error::QpackDecompressionFailed);
+        Ok((&buf[int_len..end], end, (first & h_bit) != 0))
     }
 }
 
@@ -60,10 +67,6 @@ compact_items! {
     const STATIC_BLOB_LEN: usize = { let (mut t, mut i) = (0usize, 0usize); while i < QPACK_STATIC_TABLE.len() { t += QPACK_STATIC_TABLE[i].0.len() + QPACK_STATIC_TABLE[i].1.len(); i += 1; } t };
     const MAX_STATIC_FAST_ENTRY_SIZE: usize = { let (mut m, mut i) = (0usize, 0usize); while i < 63 { let s = QPACK_STATIC_TABLE[i].0.len() + QPACK_STATIC_TABLE[i].1.len() + QPACK_ENTRY_OVERHEAD; if s > m { m = s; } i += 1; } m };
     struct StaticData { blob: [u8; STATIC_BLOB_LEN + FIELD_BLOCK_INLINE_PAD], meta: [(u16, u8, u8); 99], spans: [SpanHeader; 99], regular_mask_lo: u64, exact_ht: [u8; 256], name_ht: [u8; 256] }
-    #[inline(always)] const fn static_hash_slice(s: &[u8]) -> u64 {
-        let n = s.len();
-        if n == 0 { 0 } else { ((n as u64) | ((s[0] as u64) << 8) | ((s[n - 1] as u64) << 16) | ((s[n >> 1] as u64) << 24) | ((s[n >> 2] as u64) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
-    }
     #[inline(always)] const fn const_eq(a: &[u8], b: &[u8]) -> bool { if a.len() != b.len() { return false; } let mut i = 0; while i < a.len() { if a[i] != b[i] { return false; } i += 1; } true }
     const STATIC: StaticData = {
         let z = SpanHeader { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } };
@@ -79,11 +82,10 @@ compact_items! {
             if is_reg && i < 64 { regular_mask_lo |= 1u64 << i; }
             meta[i] = (start as u16, (n.len() as u8) | if is_reg { 0x80 } else { 0 }, v.len() as u8);
             spans[i] = SpanHeader { name: Span { off: start as u32, len: n.len() as u32 }, value: Span { off: (start + n.len()) as u32, len: v.len() as u32 } };
-            let hn = static_hash_slice(n);
-            let mut h_ex = ((hn ^ static_hash_slice(v).wrapping_mul(0x517c_c1b7_2722_0a95)) >> 56) as usize;
+            let mut h_ex = (fast_hash_pair(n, v) >> 56) as usize;
             while exact_ht[h_ex] != 0 { h_ex = (h_ex + 1) & 255; }
             exact_ht[h_ex] = (i + 1) as u8;
-            let mut h_nm = (hn >> 56) as usize;
+            let mut h_nm = (fast_hash_slice(n) >> 56) as usize;
             while name_ht[h_nm] != 0 { if const_eq(QPACK_STATIC_TABLE[((name_ht[h_nm] & 0x7f) - 1) as usize].0, n) { name_ht[h_nm] |= 0x80; break; } h_nm = (h_nm + 1) & 255; }
             if name_ht[h_nm] == 0 { name_ht[h_nm] = (i + 1) as u8; }
             i += 1;
@@ -108,7 +110,7 @@ compact_items! {
                 _ => None,
             };
         }
-        let (hn, mut h_nm) = (static_hash_slice(name), (static_hash_slice(name) >> 56) as usize);
+        let mut h_nm = (fast_hash_slice(name) >> 56) as usize;
         let (first_idx, multi) = loop {
             let slot = STATIC.name_ht[h_nm]; if slot == 0 { return None; }
             let idx = ((slot & 0x7f) - 1) as usize;
@@ -117,7 +119,7 @@ compact_items! {
             h_nm = (h_nm + 1) & 255;
         };
         if !multi { return Some((first_idx, false)); }
-        let mut h_ex = ((hn ^ static_hash_slice(value).wrapping_mul(0x517c_c1b7_2722_0a95)) >> 56) as usize;
+        let mut h_ex = (fast_hash_pair(name, value) >> 56) as usize;
         loop {
             let slot = STATIC.exact_ht[h_ex]; if slot == 0 { return Some((first_idx, false)); }
             let idx = (slot - 1) as usize;
@@ -198,21 +200,16 @@ compact_items! {
             let max_possible = raw.len().saturating_mul(8) / 5;
             if self.heap_buf.is_empty() { self.spill_buf(max_possible.min(max_add)); }
             let start = self.heap_buf.len();
-            shared_huff::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add)).map_err(|e| match e { shared_huff::HuffmanError::InvalidCode => H3Error::InvalidHuffman, shared_huff::HuffmanError::OutputTooLarge => H3Error::FieldSectionTooLarge })?;
+            huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add))?;
             Ok(Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 })
         }
         #[inline] fn decode_str_general<const PREFIX_BITS: u8, const H_BIT: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), H3Error> {
-            let &first = buf.first().ok_or(H3Error::QpackDecompressionFailed)?;
-            let (mask, low) = ((1u8 << PREFIX_BITS) - 1, first & ((1u8 << PREFIX_BITS) - 1));
-            let (len, int_len) = if low < mask { (low as usize, 1) } else { let (v, n) = decode_prefixed_int(buf, PREFIX_BITS).map_err(|e| if e == H3Error::Incomplete { H3Error::QpackDecompressionFailed } else { e })?; (usize::try_from(v).map_err(|_| H3Error::FieldSectionTooLarge)?, n) };
-            let end = int_len.checked_add(len).ok_or(H3Error::FieldSectionTooLarge)?;
-            bail_if!(buf.len() < end, H3Error::QpackDecompressionFailed);
-            let raw = &buf[int_len..end];
-            if (first & H_BIT) == 0 { bail_if!(raw.len() > max_add, H3Error::FieldSectionTooLarge); return Ok((self.append_bytes(raw), end, 0)); }
+            let (raw, end, is_huff) = split_qpack_str(buf, PREFIX_BITS, H_BIT)?;
+            if !is_huff { bail_if!(raw.len() > max_add, H3Error::FieldSectionTooLarge); return Ok((self.append_bytes(raw), end, 0)); }
             if self.heap_buf.is_empty() {
                 let (start, max_possible) = (self.buf_len, raw.len().saturating_mul(8) / 5);
                 if max_possible <= max_add && start + max_possible <= FIELD_BLOCK_INLINE_BUF {
-                    let (n, flags) = huff_decode_fast(raw, &mut self.inline_buf[start..start + max_possible + 8])?;
+                    let (n, flags) = huff_decode_fast(raw, &mut self.inline_buf[start..FIELD_BLOCK_INLINE_BUF])?;
                     self.buf_len = start + n; return Ok((Span { off: start as u32, len: n as u32 }, end, flags));
                 }
             }
@@ -245,11 +242,7 @@ compact_items! {
             if self.hdr_len > cfg.max_headers || (f.max_name_len as usize) > cfg.max_name || self.buf_len > cfg.max_value || (f.path.len as usize) > cfg.max_target { return None; }
             let buf = &self.inline_buf[..self.buf_len]; let (auth, path) = (f.authority.as_slice(buf), f.path.as_slice(buf));
             if path.first() != Some(&b'/') || path.get(1) == Some(&b'/') || !marbhttp_header_secure::host_valid(auth) { return None; }
-            let content_length = if f.has_cl {
-                let s = f.cl.as_slice(buf); if s.is_empty() || s.len() > 19 { return None; }
-                let mut v = 0u64; for &b in s { let d = b.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u64; }
-                if v > cfg.max_content_length { return None; } Some(v)
-            } else { None };
+            let content_length = if f.has_cl { Some(parse_content_length(f.cl.as_slice(buf)).filter(|&v| v <= cfg.max_content_length)?) } else { None };
             Some(marbhttp_header_secure::binary_http::BinaryRequestHead { method: f.method, scheme: Some(f.scheme), authority: Some(f.authority), path: Some(f.path), protocol: None, host: None, priority: None, content_length, regular_start: f.regular_start as usize, header_count: self.hdr_len })
         }
         /// Returns `true` if the decoded header at `index` had the never-indexed flag set.
@@ -286,30 +279,9 @@ compact_items! {
             StringCodecError::TooLarge => H3Error::FieldSectionTooLarge, StringCodecError::InvalidHuffman => H3Error::InvalidHuffman,
         })
     }
-    #[derive(Clone, Debug, Default)] struct DynHashIndex { slots: Vec<(u64, u64)>, len: usize }
-    impl DynHashIndex {
-        #[inline(always)] const fn new() -> Self { Self { slots: Vec::new(), len: 0 } }
-        #[inline(always)] const fn len(&self) -> usize { self.len }
-        #[inline(always)] const fn is_empty(&self) -> bool { self.len == 0 }
-        #[inline] fn clear(&mut self) { self.slots.clear(); self.len = 0; }
-        #[cold] #[inline(never)] fn grow(&mut self) {
-            let cap = (self.slots.len() * 2).max(16); let mut next = alloc::vec![(0u64, 0u64); cap]; let mask = cap - 1;
-            for &(h, v) in &self.slots { if v != 0 { let mut i = (h as usize) & mask; while next[i].1 != 0 { i = (i + 1) & mask; } next[i] = (h, v); } }
-            self.slots = next;
-        }
-        #[inline] fn insert(&mut self, hash: u64, abs: u64) {
-            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 { self.grow(); }
-            let (mask, mut i) = (self.slots.len() - 1, (hash as usize) & (self.slots.len() - 1));
-            loop { let (k, v) = self.slots[i]; if v == 0 { self.slots[i] = (hash, abs + 1); self.len += 1; return; } else if k == hash { self.slots[i].1 = abs + 1; return; } i = (i + 1) & mask; }
-        }
-        #[inline(always)] fn get(&self, hash: u64) -> Option<u64> {
-            if self.len == 0 { return None; }
-            let (mask, mut i) = (self.slots.len() - 1, (hash as usize) & (self.slots.len() - 1));
-            loop { let (k, v) = self.slots[i]; if v == 0 { return None; } else if k == hash { return Some(v - 1); } i = (i + 1) & mask; }
-        }
-    }
-    /// Flat-arena RFC 9204 §3.2 QPACK FIFO dynamic table backed by shared [`DynamicArena`] and lazily allocated O(1) hash tables.
-    #[derive(Clone, Debug)] pub struct QpackDynamicTable { arena: DynamicArena<u32>, exact_index: DynHashIndex, name_index: DynHashIndex, max_capacity: usize }
+    const DYN_INDEX_SETS: usize = 64;
+    /// Flat-arena RFC 9204 §3.2 QPACK FIFO dynamic table backed by shared [`DynamicArena`] and lazily allocated O(1) [`TwoWayIndex`] tables.
+    #[derive(Clone, Debug)] pub struct QpackDynamicTable { arena: DynamicArena<u32>, exact_index: TwoWayIndex, name_index: TwoWayIndex, max_capacity: usize }
 }
 
 impl QpackDynamicTable {
@@ -330,8 +302,8 @@ impl QpackDynamicTable {
     }
     compact_items! {
         /// Creates a new [`QpackDynamicTable`] with `max_capacity` (and initial capacity `max_capacity`, zero heap allocations until first insert).
-        #[inline] pub fn new(max_capacity: usize) -> Self { Self { arena: DynamicArena::new(max_capacity), exact_index: DynHashIndex::new(), name_index: DynHashIndex::new(), max_capacity } }
-        #[inline] fn new_zero_capacity(max_capacity: usize) -> Self { let mut arena = DynamicArena::new(max_capacity); arena.set_capacity(0); Self { arena, exact_index: DynHashIndex::new(), name_index: DynHashIndex::new(), max_capacity } }
+        #[inline] pub const fn new(max_capacity: usize) -> Self { Self { arena: DynamicArena::new(max_capacity), exact_index: TwoWayIndex::new(DYN_INDEX_SETS), name_index: TwoWayIndex::new(DYN_INDEX_SETS), max_capacity } }
+        #[inline] fn new_zero_capacity(max_capacity: usize) -> Self { let mut arena = DynamicArena::new(max_capacity); arena.set_capacity(0); Self { arena, exact_index: TwoWayIndex::new(DYN_INDEX_SETS), name_index: TwoWayIndex::new(DYN_INDEX_SETS), max_capacity } }
         #[inline(always)] fn matches_exact(&self, abs_idx: u64, name: &[u8], value: &[u8]) -> bool {
             self.arena.get_absolute_meta(abs_idx).is_some_and(|e| { let (s, buf) = (e.off as usize, self.arena.buffer()); (e.name_len as usize) == name.len() && (e.val_len as usize) == value.len() && &buf[s..s + name.len()] == name && &buf[s + name.len()..s + name.len() + value.len()] == value })
         }
@@ -352,19 +324,8 @@ impl QpackDynamicTable {
             if self.arena.is_empty() { self.exact_index.clear(); self.name_index.clear(); }
             Ok(())
         }
-        #[cold] #[inline(never)] fn rebuild_indices(&mut self) {
-            self.exact_index.clear(); self.name_index.clear();
-            let (dropped, buf) = (self.dropped_count(), self.arena.buffer());
-            for (i, e) in self.arena.iter_oldest_to_newest().enumerate() {
-                let (abs, s, nl, vl) = (dropped + i as u64, e.off as usize, e.name_len as usize, e.val_len as usize);
-                let (name, val) = (&buf[s..s + nl], &buf[s + nl..s + nl + vl]);
-                self.exact_index.insert(fast_hash_pair(name, val), abs); self.name_index.insert(shared_hash_slice(name), abs);
-            }
-        }
         #[inline] fn index_entry(&mut self, abs_idx: u64) {
-            let cap = self.len().saturating_mul(2) + 16;
-            if self.exact_index.len() > cap || self.name_index.len() > cap { self.rebuild_indices(); return; }
-            if let Some((name, val)) = self.arena.get_absolute(abs_idx) { let (eh, nh) = (fast_hash_pair(name, val), shared_hash_slice(name)); self.exact_index.insert(eh, abs_idx); self.name_index.insert(nh, abs_idx); }
+            if let Some((name, val)) = self.arena.get_absolute(abs_idx) { let tag = abs_idx + 1; self.exact_index.insert(fast_hash_pair(name, val) as usize, tag); self.name_index.insert(fast_hash_slice(name) as usize, tag); }
         }
         #[inline] fn insert_with_meta(&mut self, name: &[u8], value: &[u8], meta: u32) -> Result<u64, H3Error> { let abs = self.arena.insert(name, value, meta, false).ok_or(H3Error::QpackEncoderStreamError)?; self.index_entry(abs); Ok(abs) }
         #[inline] fn val_meta(is_path: bool, value: &[u8]) -> u32 { (if is_valid_strict_header_value(value) { SAFE_VAL_BIT } else { 0 }) | (if is_path && is_valid_strict_pchar(value) { SAFE_PCHAR_BIT } else { 0 }) }
@@ -389,12 +350,22 @@ impl QpackDynamicTable {
             next_drop > min_abs
         }
         #[inline(always)] fn find_exact_fast(&self, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-            let dropped = self.dropped_count(); if self.exact_index.is_empty() || max_abs_exclusive <= dropped { return None; }
-            let abs = self.exact_index.get(fast_hash_pair(name, value))?; (abs >= dropped && abs < max_abs_exclusive && self.matches_exact(abs, name, value)).then_some(abs)
+            let dropped = self.dropped_count(); if max_abs_exclusive <= dropped { return None; }
+            for tag in self.exact_index.get(fast_hash_pair(name, value) as usize) {
+                if tag == 0 { break; }
+                let abs = tag - 1;
+                if abs >= dropped && abs < max_abs_exclusive && self.matches_exact(abs, name, value) { return Some(abs); }
+            }
+            None
         }
         #[inline(always)] fn find_name_fast(&self, name: &[u8], max_abs_exclusive: u64) -> Option<u64> {
-            let dropped = self.dropped_count(); if self.name_index.is_empty() || max_abs_exclusive <= dropped { return None; }
-            let abs = self.name_index.get(shared_hash_slice(name))?; (abs >= dropped && abs < max_abs_exclusive && self.matches_name(abs, name)).then_some(abs)
+            let dropped = self.dropped_count(); if max_abs_exclusive <= dropped { return None; }
+            for tag in self.name_index.get(fast_hash_slice(name) as usize) {
+                if tag == 0 { break; }
+                let abs = tag - 1;
+                if abs >= dropped && abs < max_abs_exclusive && self.matches_name(abs, name) { return Some(abs); }
+            }
+            None
         }
         #[inline(always)] fn is_draining(&self, abs: u64) -> bool { let len = self.len() as u64; len >= 4 && self.size().saturating_mul(4) >= self.capacity().saturating_mul(3) && abs.saturating_sub(self.dropped_count()) < (len >> 2) }
         /// Searches resident dynamic entries in O(1) for `(name, value)`, returning `(abs_idx, exact_value_match)`.
@@ -708,20 +679,15 @@ impl QpackDecoder {
             self.decode_with_prefix(block, scratch, max_field_section_size)
         }
         #[inline(always)] fn decode_str_fast(rest: &[u8], prefix_bits: u8, h_bit: u8, buf: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], off: usize) -> Result<Option<(Span, usize, u8)>, H3Error> {
-            let &first = rest.first().ok_or(H3Error::QpackDecompressionFailed)?;
-            let (mask, low) = ((1u8 << prefix_bits) - 1, first & ((1u8 << prefix_bits) - 1));
-            let (len, int_len) = if low < mask { (low as usize, 1) } else if rest.len() >= 2 && rest[1] < 0x80 { ((mask as usize) + (rest[1] as usize), 2) } else { let (v, n) = decode_prefixed_int(rest, prefix_bits).map_err(Self::map_int_err)?; (usize::try_from(v).map_err(|_| H3Error::FieldSectionTooLarge)?, n) };
-            let end = int_len.checked_add(len).ok_or(H3Error::FieldSectionTooLarge)?;
-            bail_if!(rest.len() < end, H3Error::QpackDecompressionFailed);
-            let raw = &rest[int_len..end];
-            if (first & h_bit) == 0 { if off + raw.len() > FIELD_BLOCK_INLINE_BUF { return Ok(None); } buf[off..off + raw.len()].copy_from_slice(raw); return Ok(Some((Span { off: off as u32, len: raw.len() as u32 }, end, 0))); }
-            let max_possible = raw.len().saturating_mul(8) / 5;
-            if off + max_possible > FIELD_BLOCK_INLINE_BUF { return Ok(None); }
-            let (n, flags) = huff_decode_fast(raw, &mut buf[off..off + max_possible + 8])?;
+            let (raw, end, is_huff) = split_qpack_str(rest, prefix_bits, h_bit)?;
+            if !is_huff { if off + raw.len() > FIELD_BLOCK_INLINE_BUF { return Ok(None); } buf[off..off + raw.len()].copy_from_slice(raw); return Ok(Some((Span { off: off as u32, len: raw.len() as u32 }, end, 0))); }
+            if off + raw.len().saturating_mul(8) / 5 > FIELD_BLOCK_INLINE_BUF { return Ok(None); }
+            let (n, flags) = huff_decode_fast(raw, &mut buf[off..FIELD_BLOCK_INLINE_BUF])?;
             Ok(Some((Span { off: off as u32, len: n as u32 }, end, flags)))
         }
-        #[cold] #[inline(never)] fn spill_static_literal(&mut self, tail: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
-            let used: usize = scratch.inline_hdrs[..scratch.hdr_len].iter().map(|h| (h.name.len + h.value.len) as usize + QPACK_ENTRY_OVERHEAD).sum();
+        #[cold] #[inline(never)] fn spill_static_literal(&mut self, tail: &[u8], scratch: &mut QpackScratch, buf_len: usize, hdr_len: usize, max_size: usize) -> Result<u64, H3Error> {
+            (scratch.buf_len, scratch.hdr_len) = (buf_len, hdr_len);
+            let used: usize = scratch.inline_hdrs[..hdr_len].iter().map(|h| (h.name.len + h.value.len) as usize + QPACK_ENTRY_OVERHEAD).sum();
             self.decode_general(tail, 0, 0, used, scratch, max_size)
         }
         #[inline(never)] fn decode_static_literal(&mut self, body: &[u8], scratch: &mut QpackScratch, max_size: usize) -> Result<u64, H3Error> {
@@ -729,12 +695,12 @@ impl QpackDecoder {
             if max_size < FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_HDRS * QPACK_ENTRY_OVERHEAD { return self.decode_general(body, 0, 0, 0, scratch, max_size); }
             let (mut pos, mut buf_len, mut hdr_len, mut f_state) = (0usize, 0usize, 0usize, (1u32 << 5) | (1u32 << 6));
             while pos < body.len() {
-                if hdr_len == FIELD_BLOCK_INLINE_HDRS { (scratch.buf_len, scratch.hdr_len) = (buf_len, hdr_len); return self.spill_static_literal(&body[pos..], scratch, max_size); }
+                if hdr_len == FIELD_BLOCK_INLINE_HDRS { return self.spill_static_literal(&body[pos..], scratch, buf_len, hdr_len, max_size); }
                 let (b, bit) = (body[pos], 1u64 << hdr_len);
                 if (b & 0xc0) == 0xc0 {
                     let (idx, n) = if (b & 0x3f) < 0x3f { ((b & 0x3f) as usize, 1) } else if pos + 1 < body.len() && body[pos + 1] < 36 { (63 + body[pos + 1] as usize, 2) } else { let (v, n) = decode_prefixed_int(&body[pos..], 6).map_err(Self::map_int_err)?; bail_if!(v >= QPACK_STATIC_TABLE.len() as u64, H3Error::QpackDecompressionFailed); (v as usize, n) };
                     let (off, nf, vl) = STATIC.meta[idx]; let (nl, total) = ((nf & 0x7f) as usize, ((nf & 0x7f) as usize) + (vl as usize));
-                    if buf_len + total > FIELD_BLOCK_INLINE_BUF { (scratch.buf_len, scratch.hdr_len) = (buf_len, hdr_len); return self.spill_static_literal(&body[pos..], scratch, max_size); }
+                    if buf_len + total > FIELD_BLOCK_INLINE_BUF { return self.spill_static_literal(&body[pos..], scratch, buf_len, hdr_len, max_size); }
                     copy_short_padded(&mut scratch.inline_buf, buf_len, &STATIC.blob, off as usize, total);
                     let vs = Span { off: (buf_len + nl) as u32, len: vl as u32 };
                     scratch.inline_hdrs[hdr_len] = SpanHeader { name: Span { off: buf_len as u32, len: nl as u32 }, value: vs };
@@ -752,7 +718,7 @@ impl QpackDecoder {
                 let (name_span, n1, never, kind) = if (b & 0x50) == 0x50 {
                     let (idx, n1) = if (b & 0x0f) < 0x0f { ((b & 0x0f) as usize, 1) } else if pos + 1 < body.len() && body[pos + 1] < 84 { (15 + body[pos + 1] as usize, 2) } else { let (v, n) = decode_prefixed_int(&body[pos..], 4).map_err(Self::map_int_err)?; bail_if!(v >= QPACK_STATIC_TABLE.len() as u64, H3Error::QpackDecompressionFailed); (v as usize, n) };
                     let (off, nf, _) = STATIC.meta[idx]; let nl = (nf & 0x7f) as usize;
-                    if buf_len + nl > FIELD_BLOCK_INLINE_BUF { (scratch.buf_len, scratch.hdr_len) = (buf_len, hdr_len); return self.spill_static_literal(&body[pos..], scratch, max_size); }
+                    if buf_len + nl > FIELD_BLOCK_INLINE_BUF { return self.spill_static_literal(&body[pos..], scratch, buf_len, hdr_len, max_size); }
                     copy_short_padded(&mut scratch.inline_buf, buf_len, &STATIC.blob, off as usize, nl);
                     let kind = if (nf & 0x80) != 0 {
                         scratch.valid_name_mask |= bit; scratch.non_forbidden_mask |= bit; if (nl as u32) > (f_state >> 16) { f_state = (f_state & 0xffff) | ((nl as u32) << 16); }
@@ -760,7 +726,7 @@ impl QpackDecoder {
                     } else if idx == 0 { 1u8 } else if idx == 1 { 2u8 } else { 3u8 };
                     (Span { off: buf_len as u32, len: nl as u32 }, n1, (b & 0x20) != 0, kind)
                 } else if (b & 0x60) == 0x20 {
-                    let Some((ns, n1, nflags)) = Self::decode_str_fast(&body[pos..], 3, 0x08, &mut scratch.inline_buf, buf_len)? else { (scratch.buf_len, scratch.hdr_len) = (buf_len, hdr_len); return self.spill_static_literal(&body[pos..], scratch, max_size); };
+                    let Some((ns, n1, nflags)) = Self::decode_str_fast(&body[pos..], 3, 0x08, &mut scratch.inline_buf, buf_len)? else { return self.spill_static_literal(&body[pos..], scratch, buf_len, hdr_len, max_size); };
                     let mut kind = 3u8;
                     if (nflags & HF_NAME) != 0 {
                         scratch.valid_name_mask |= bit;
@@ -774,7 +740,7 @@ impl QpackDecoder {
                     (ns, n1, (b & 0x10) != 0, kind)
                 } else { return Err(H3Error::QpackDecompressionFailed); };
                 let val_off = buf_len + name_span.len as usize;
-                let Some((val_span, n2, vflags)) = Self::decode_str_fast(&body[pos + n1..], 7, 0x80, &mut scratch.inline_buf, val_off)? else { (scratch.buf_len, scratch.hdr_len) = (buf_len, hdr_len); return self.spill_static_literal(&body[pos..], scratch, max_size); };
+                let Some((val_span, n2, vflags)) = Self::decode_str_fast(&body[pos + n1..], 7, 0x80, &mut scratch.inline_buf, val_off)? else { return self.spill_static_literal(&body[pos..], scratch, buf_len, hdr_len, max_size); };
                 scratch.inline_hdrs[hdr_len] = SpanHeader { name: name_span, value: val_span };
                 if (vflags & HF_VAL) != 0 { scratch.valid_val_mask |= bit; }
                 if (vflags & HF_PCHAR) != 0 { scratch.pchar_val_mask |= bit; }
@@ -1098,7 +1064,7 @@ impl QpackEncoder {
                         tag => { match tag { 3 => encode_prefixed_int_into(val, 4, if never { 0x70 } else { 0x50 }, out)?, 4 => encode_prefixed_int_into(ric - val - 1, 4, if never { 0x60 } else { 0x40 }, out)?, _ => encode_string_prefixed(name, 3, 0x08, if never { 0x30 } else { 0x20 }, self.use_huffman, out)? } encode_string_prefixed(value, 7, 0x80, 0x00, self.use_huffman, out)?; }
                     }
                 }
-                Ok(())
+                Ok::<(), H3Error>(())
             })?;
             if let Some(sid) = stream_id.filter(|_| ric > 0) { let mut sec = SectionRef::new(ric); for &p in plans.iter() { if matches!(p >> TAG_SHIFT, 2 | 4) { let abs = p & VAL_MASK; self.dynamic.add_ref(abs); sec.push(abs); } } self.record_section_refs(sid, ric, sec); }
             Ok(written)
