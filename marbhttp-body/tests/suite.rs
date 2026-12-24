@@ -1146,3 +1146,110 @@ fn max_trailer_line_boundary_accounting() {
         }
     }
 }
+
+#[test]
+fn no_duplicate_trailer_cb_on_overhead_error() {
+    // Build a wire stream where overhead is just below 102,400 before a >=32B trailer block,
+    // so the trailer block triggers OverheadTooLarge inside the SIMD trailer fast path.
+    let mut wire = Vec::with_capacity(140_000);
+    // Each "1\r\na\r\n" has 6 wire bytes and 1 decoded byte (5 overhead bytes).
+    // 20,475 chunks => 122,850 wire, 20,475 decoded, overhead = 102,375 (just under 102,400) and 20,475 < 122,850/4.
+    for _ in 0..20_475 {
+        wire.extend_from_slice(b"1\r\na\r\n");
+    }
+    let trl = b"0\r\nX-Alpha: 0123456789abcdef\r\nX-Beta: 0123456789abcdef\r\n\r\n";
+    wire.extend_from_slice(trl);
+    let cfg = BodyConfig::new();
+    let mut seen = Vec::new();
+    assert_eq!(decode_chunked_with_trailer_cb(&wire, &cfg, |_| {}, |t| seen.push(t.name.to_vec())), Err(E::OverheadTooLarge));
+    // Every trailer name observed before the error must appear at most once (no duplicate callback!).
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(seen.len(), unique.len(), "duplicate trailer callback fired: {seen:?}");
+
+    // Same check on streaming ChunkedDecoder::step_with_trailers (full buffer).
+    let mut dec = ChunkedDecoder::new(cfg);
+    let mut pos = 0usize;
+    let mut stream_seen = Vec::new();
+    let err = loop {
+        match dec.step_with_trailers(&wire[pos..], |t| stream_seen.push(t.name.to_vec())) {
+            Ok(Step::Data { consumed, .. }) | Ok(Step::Incomplete { consumed }) => pos += consumed,
+            Ok(Step::End { .. }) => panic!("expected OverheadTooLarge"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err, E::OverheadTooLarge);
+    let mut stream_unique = stream_seen.clone();
+    stream_unique.sort();
+    stream_unique.dedup();
+    assert_eq!(stream_seen.len(), stream_unique.len(), "duplicate streaming trailer callback: {stream_seen:?}");
+}
+
+#[test]
+fn chunk_extension_combined_bws_budget() {
+    // Pre-semicolon BWS and post-semicolon extension share a single `max_extension` byte budget.
+    let cfg8 = BodyConfig::new().with_max_extension(8);
+    // 4 spaces + 4 post-semicolon bytes = 8 bytes (exact limit) -> accepted on every decoder including 1-byte split.
+    let ok8 = b"5    ;1234\r\nhello\r\n0\r\n\r\n";
+    assert_eq!(decode_chunked_with(ok8, &cfg8, |_| {}), Ok(ok8.len()));
+    assert_eq!(drive_ch(ok8, cfg8, 1).unwrap().0, b"hello");
+    assert_eq!(drive_ip(ok8, cfg8, 1).unwrap().0, b"hello");
+    let mut ip_ok = ok8.to_vec();
+    assert_eq!(decode_chunked_in_place(&mut ip_ok, &cfg8).unwrap().decoded_len, 5);
+
+    // 4 spaces + 5 post-semicolon bytes = 9 bytes (> 8) -> rejected as MalformedChunkExtension everywhere.
+    let bad9 = b"5    ;12345\r\nhello\r\n0\r\n\r\n";
+    all_err(bad9, cfg8, E::MalformedChunkExtension);
+
+    // 4 spaces + ";a" = 6 bytes with max_extension = 4 -> rejected everywhere.
+    let cfg4 = BodyConfig::new().with_max_extension(4);
+    let bad6 = b"5    ;a\r\nhello\r\n0\r\n\r\n";
+    all_err(bad6, cfg4, E::MalformedChunkExtension);
+}
+
+#[test]
+fn swar_validate_token_name_exhaustive() {
+    let is_tchar = |b: u8| matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z');
+    assert_eq!(marbhttp_body::validate_token_name(b""), None);
+    // All 256 byte values across all lengths 1..=32 (covering scalar, 4..=7, 8..=16, >16 SWAR paths).
+    for len in 1..=32usize {
+        for b in 0u8..=255 {
+            let mut buf = vec![b'a'; len];
+            for pos in [0, len / 2, len - 1] {
+                buf.fill(b'a');
+                buf[pos] = b;
+                let expected = is_tchar(b).then_some(b == b'_');
+                assert_eq!(marbhttp_body::validate_token_name(&buf), expected, "len={len} pos={pos} b=0x{b:02x}");
+            }
+        }
+    }
+    // Adjacent-byte borrow/carry stress test across 8-byte words.
+    for a in [0x00u8, 0x1F, 0x20, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x39, 0x3A, 0x40, 0x41, 0x5A, 0x5B, 0x5F, 0x60, 0x61, 0x7A, 0x7B, 0x7F, 0x80, 0xFF] {
+        for b in [0x00u8, 0x2D, 0x30, 0x39, 0x41, 0x5A, 0x5F, 0x61, 0x7A, 0x7F, 0x80, 0xFF] {
+            let pair = [a, b, b'X', b'-', b'9', b'z', b'A', b'0'];
+            let expected = (is_tchar(a) && is_tchar(b)).then_some(a == b'_' || b == b'_');
+            assert_eq!(marbhttp_body::validate_token_name(&pair), expected, "a=0x{a:02x} b=0x{b:02x}");
+        }
+    }
+}
+
+#[test]
+fn large_buffered_chunked_over_100kib_dos_budget() {
+    // Valid 132 KiB payload (132 x 1024B chunks) exercises the CHK == true fast path.
+    let mut wire = Vec::with_capacity(140_000);
+    for _ in 0..132 {
+        wire.extend_from_slice(b"400\r\n");
+        wire.extend_from_slice(&[b'x'; 1024]);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    let cfg = BodyConfig::new();
+    let mut total = 0usize;
+    assert_eq!(decode_chunked_with(&wire, &cfg, |s| total += s.len()), Ok(wire.len()));
+    assert_eq!(total, 132 * 1024);
+
+    // Same payload with max_body just below 132 KiB must still return BodyTooLarge.
+    let tight = BodyConfig::new().with_max_body(132 * 1024 - 1);
+    assert_eq!(decode_chunked_with(&wire, &tight, |_| {}), Err(E::BodyTooLarge));
+}

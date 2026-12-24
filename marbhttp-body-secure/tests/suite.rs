@@ -735,3 +735,37 @@ fn configurable_max_trailer_name_and_line_boundary_parity() {
         }
     }
 }
+
+#[test]
+fn secure_no_duplicate_trailer_cb_and_combined_ext_budget() {
+    let cfg = C::new();
+    let mut wire = Vec::with_capacity(140_000);
+    for _ in 0..20_475 {
+        wire.extend_from_slice(b"1\r\na\r\n");
+    }
+    wire.extend_from_slice(b"0\r\nX-Alpha: 0123456789abcdef\r\nX-Beta: 0123456789abcdef\r\n\r\n");
+    let mut seen = Vec::new();
+    assert_eq!(decode_secure_chunked_with_trailer_cb(&wire, &cfg, |_| {}, |t| seen.push(t.name.to_vec())), Err(E::OverheadTooLarge));
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(seen.len(), unique.len(), "duplicate secure trailer callback fired: {seen:?}");
+
+    // Combined pre-semicolon BWS + post-semicolon extension budget on secure decoders.
+    let cfg8 = C::new().with_max_extension(8);
+    let ok8 = b"5    ;1234\r\nhello\r\n0\r\n\r\n";
+    assert_eq!(decode_secure_chunked_with(ok8, &cfg8, |_| {}), Ok(ok8.len()));
+    assert_eq!(drive_ch(ok8, cfg8, 1).unwrap().0, b"hello");
+    assert_eq!(drive_ip(ok8, cfg8, 1).unwrap().0, b"hello");
+    all_err(b"5    ;12345\r\nhello\r\n0\r\n\r\n", cfg8, E::MalformedChunkExtension);
+    all_err(b"5    ;a\r\nhello\r\n0\r\n\r\n", C::new().with_max_extension(4), E::MalformedChunkExtension);
+
+    // Standalone validate_trailers & SecureTrailerIter edge cases (CTL in tail, non-alnum tchar, >16B name, forbidden).
+    assert_eq!(validate_trailers(b"", &cfg), Ok(()));
+    assert_eq!(validate_trailers(b"X-Very-Long-Trailer-Name-2026: ok\r\nX-Bang!Dot.Star*: ok\r\n", &cfg), Ok(()));
+    assert_eq!(validate_trailers(b"X-Short: ok\r\nX-Tail-Ctl: a\x07b\r\n", &cfg), Err(E::TrailerMalformedValue));
+    assert_eq!(validate_trailers(b"X-Pad-To-Force-32-Byte-Simd: 0123456789abcdef\r\nX-Bad: a\x7fb\r\n", &cfg), Err(E::TrailerMalformedValue));
+    assert_eq!(validate_trailers(b"X-Ok: 1\r\nContent-Length: 5\r\n", &cfg), Err(E::TrailerFramingHeader));
+    assert_eq!(validate_trailers(b"X-Ok: 1\r\nX_Under: 2\r\n", &cfg), Err(E::TrailerUnderscore));
+    assert_eq!(SecureTrailerIter::new(b"X-Ok: 1\r\nX-Ctl: \x01\r\n", cfg).collect::<Result<Vec<_>, _>>(), Err(E::TrailerMalformedValue));
+}
