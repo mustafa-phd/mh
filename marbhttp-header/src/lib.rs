@@ -19,6 +19,7 @@ use marbhttp_header_secure::HEX_LUT;
 pub(crate) use marbhttp_header_secure::TOKEN_MAP;
 pub use marbhttp_header_secure::{classify_known_header, uri, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
+pub use span::{is_connection_option, is_hop_by_hop_header};
 
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
 pub(crate) use def_items;
@@ -41,6 +42,110 @@ def_items! {
             Status => "invalid response status", Token => "invalid token", TooManyHeaders => "too many headers", Version => "invalid HTTP version",
         }
     );
+    /// Standard RFC 9110 / RFC 5789 HTTP request method.
+    #[non_exhaustive] #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    pub enum Method {
+        /// `GET`
+        Get,
+        /// `HEAD`
+        Head,
+        /// `POST`
+        Post,
+        /// `PUT`
+        Put,
+        /// `DELETE`
+        Delete,
+        /// `CONNECT`
+        Connect,
+        /// `OPTIONS`
+        Options,
+        /// `TRACE`
+        Trace,
+        /// `PATCH`
+        Patch,
+    }
+    impl Method {
+        /// Parses a standard HTTP method token (case-sensitive per RFC 9110 §9.1).
+        #[inline] pub const fn from_bytes(b: &[u8]) -> Option<Self> {
+            match b {
+                b"GET" => Some(Self::Get), b"HEAD" => Some(Self::Head), b"POST" => Some(Self::Post),
+                b"PUT" => Some(Self::Put), b"DELETE" => Some(Self::Delete), b"CONNECT" => Some(Self::Connect),
+                b"OPTIONS" => Some(Self::Options), b"TRACE" => Some(Self::Trace), b"PATCH" => Some(Self::Patch),
+                _ => None,
+            }
+        }
+        /// Returns the canonical uppercase method name as `&'static str`.
+        #[inline] pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Get => "GET", Self::Head => "HEAD", Self::Post => "POST", Self::Put => "PUT",
+                Self::Delete => "DELETE", Self::Connect => "CONNECT", Self::Options => "OPTIONS", Self::Trace => "TRACE", Self::Patch => "PATCH",
+            }
+        }
+        /// Returns the canonical uppercase method name as `&'static [u8]`.
+        #[inline] pub const fn as_bytes(self) -> &'static [u8] { self.as_str().as_bytes() }
+        /// Returns `true` if the method is safe per RFC 9110 §9.2.1 (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
+        #[inline] pub const fn is_safe(self) -> bool { matches!(self, Self::Get | Self::Head | Self::Options | Self::Trace) }
+        /// Returns `true` if the method is idempotent per RFC 9110 §9.2.2 (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`).
+        #[inline] pub const fn is_idempotent(self) -> bool { matches!(self, Self::Get | Self::Head | Self::Put | Self::Delete | Self::Options | Self::Trace) }
+    }
+    impl fmt::Display for Method { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+    /// Validated RFC 9110 HTTP status code (`100..=599`).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct StatusCode(u16);
+    impl StatusCode {
+        /// `200 OK`
+        pub const OK: Self = Self(200);
+        /// `201 Created`
+        pub const CREATED: Self = Self(201);
+        /// `204 No Content`
+        pub const NO_CONTENT: Self = Self(204);
+        /// `206 Partial Content`
+        pub const PARTIAL_CONTENT: Self = Self(206);
+        /// `304 Not Modified`
+        pub const NOT_MODIFIED: Self = Self(304);
+        /// `400 Bad Request`
+        pub const BAD_REQUEST: Self = Self(400);
+        /// `401 Unauthorized`
+        pub const UNAUTHORIZED: Self = Self(401);
+        /// `403 Forbidden`
+        pub const FORBIDDEN: Self = Self(403);
+        /// `404 Not Found`
+        pub const NOT_FOUND: Self = Self(404);
+        /// `500 Internal Server Error`
+        pub const INTERNAL_SERVER_ERROR: Self = Self(500);
+        /// `502 Bad Gateway`
+        pub const BAD_GATEWAY: Self = Self(502);
+        /// `503 Service Unavailable`
+        pub const SERVICE_UNAVAILABLE: Self = Self(503);
+        /// Validates and constructs a [`StatusCode`] if `code` is in `100..=599`.
+        #[inline] pub const fn from_u16(code: u16) -> Option<Self> { if code >= 100 && code <= 599 { Some(Self(code)) } else { None } }
+        /// Returns the numeric status code (`100..=599`).
+        #[inline] pub const fn as_u16(self) -> u16 { self.0 }
+        /// Returns `true` for `1xx` informational status codes.
+        #[inline] pub const fn is_informational(self) -> bool { self.0 < 200 }
+        /// Returns `true` for `2xx` success status codes.
+        #[inline] pub const fn is_success(self) -> bool { self.0 >= 200 && self.0 < 300 }
+        /// Returns `true` for `3xx` redirection status codes.
+        #[inline] pub const fn is_redirection(self) -> bool { self.0 >= 300 && self.0 < 400 }
+        /// Returns `true` for `4xx` client error status codes.
+        #[inline] pub const fn is_client_error(self) -> bool { self.0 >= 400 && self.0 < 500 }
+        /// Returns `true` for `5xx` server error status codes.
+        #[inline] pub const fn is_server_error(self) -> bool { self.0 >= 500 }
+        /// Returns the canonical IANA/RFC 9110 reason phrase for common status codes.
+        #[inline] pub const fn canonical_reason(self) -> Option<&'static str> {
+            Some(match self.0 {
+                100 => "Continue", 101 => "Switching Protocols", 103 => "Early Hints",
+                200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
+                301 => "Moved Permanently", 302 => "Found", 304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
+                400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+                408 => "Request Timeout", 409 => "Conflict", 412 => "Precondition Failed", 413 => "Content Too Large",
+                416 => "Range Not Satisfiable", 426 => "Upgrade Required", 429 => "Too Many Requests",
+                500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout",
+                _ => return None,
+            })
+        }
+    }
+    impl fmt::Display for StatusCode { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}", self.0) } }
     /// Error returned by [`parse_chunk_size`] when a chunk-size line is malformed.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct InvalidChunkSize;
     impl fmt::Display for InvalidChunkSize { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("invalid chunk size") } }
@@ -414,21 +519,36 @@ pub mod range {
             let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff;
             (t.wrapping_mul(0x0064_0001) >> 16) as u64
         }
-        #[inline(always)] fn parse_u4_leaf(ptr: *const u8, len: usize, i: &mut usize) -> Option<u64> {
+        #[inline(always)] fn swar_dec8_le(d: u64) -> u64 {
+            let t1 = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff_00ff_00ff;
+            let t2 = (t1.wrapping_mul(0x0064_0001) >> 16) & 0x0000_ffff_0000_ffff;
+            t2.wrapping_mul(0x0000_2710_0000_0001) >> 32
+        }
+        #[inline(always)] fn parse_u8_leaf(ptr: *const u8, len: usize, i: &mut usize) -> Option<u64> {
             let p = *i;
-            if p + 4 > len { return None; }
-            // SAFETY: `p + 4 <= len`.
-            let d = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le().wrapping_sub(0x3030_3030);
-            let n = (((d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0).trailing_zeros() >> 3) as usize;
-            if n == 0 { return None; }
-            *i = p + n;
-            Some(swar_dec4_le(d << ((4 - n) << 3)))
+            if p + 8 <= len {
+                // SAFETY: `p + 8 <= len`.
+                let d = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le().wrapping_sub(0x3030_3030_3030_3030);
+                let n = (((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0).trailing_zeros() >> 3) as usize;
+                if n == 0 { return None; }
+                *i = p + n;
+                return Some(swar_dec8_le(d << ((8 - n) << 3)));
+            }
+            if p + 4 <= len {
+                // SAFETY: `p + 4 <= len`.
+                let d = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le().wrapping_sub(0x3030_3030);
+                let n = (((d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0).trailing_zeros() >> 3) as usize;
+                if n == 0 { return None; }
+                *i = p + n;
+                return Some(swar_dec4_le(d << ((4 - n) << 3)));
+            }
+            None
         }
         #[inline(always)] fn parse_digits_fast(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
             let p = *i;
-            if let Some(val) = parse_u4_leaf(b.as_ptr(), b.len(), i) {
+            if let Some(val) = parse_u8_leaf(b.as_ptr(), b.len(), i) {
                 let np = *i;
-                if np == p + 4 && np < b.len() && b[np].is_ascii_digit() {
+                if (np - p == 8 || np - p == 4) && np < b.len() && b[np].is_ascii_digit() {
                     let (v, ep) = parse_digits_slow(b, np, val, false)?;
                     *i = ep;
                     return Ok(v);
@@ -501,10 +621,15 @@ pub mod range {
             }
         }
         #[cfg(target_arch = "x86_64")] #[inline(always)]
-        unsafe fn parse_u4_exact(ptr: *const u8, at: usize, n: usize) -> u64 {
-            // SAFETY: caller guarantees `at >= 6`, `1 <= n <= 4`, and `at + n <= len`, so `at + n - 4 >= 3` and `at + n <= len`.
-            let raw = unsafe { core::ptr::read_unaligned(ptr.add(at + n - 4) as *const u32) }.to_le();
-            swar_dec4_le(raw & (0x0f0f_0f0fu32 << ((4 - n) << 3)))
+        unsafe fn parse_u8_exact(ptr: *const u8, at: usize, n: usize) -> u64 {
+            if n <= 4 {
+                // SAFETY: caller guarantees `at >= 6`, `1 <= n <= 4`, and `at + n <= len`, so `at + n - 4 >= 3`.
+                let raw = unsafe { core::ptr::read_unaligned(ptr.add(at + n - 4) as *const u32) }.to_le();
+                return swar_dec4_le(raw & (0x0f0f_0f0fu32 << ((4 - n) << 3)));
+            }
+            // SAFETY: caller guarantees `at >= 6`, `5 <= n <= 8`, and `at + n <= len`, so `at + n - 8 >= 3`.
+            let raw = unsafe { core::ptr::read_unaligned(ptr.add(at + n - 8) as *const u64) }.to_le();
+            swar_dec8_le(raw & (0x0f0f_0f0f_0f0f_0f0fu64 << ((8 - n) << 3)))
         }
         /// Parses a `Range` header value into `out`, returning the number of specs written.
         #[inline(always)] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
@@ -532,12 +657,12 @@ pub mod range {
                 };
                 loop {
                     let n1 = (nd >> pos).trailing_zeros() as usize;
-                    if n1 == 0 || n1 > 4 || ((dash >> (pos + n1)) & 1) == 0 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
+                    if n1 == 0 || n1 > 8 || ((dash >> (pos + n1)) & 1) == 0 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
                     let p2 = pos + n1 + 1;
                     let n2 = (nd >> p2).trailing_zeros() as usize;
-                    if n2 == 0 || n2 > 4 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
-                    // SAFETY: `6 + pos >= 6`, `1 <= n1, n2 <= 4`, and `6 + p2 + n2 <= len`.
-                    let (start, end) = unsafe { (parse_u4_exact(ptr, 6 + pos, n1), parse_u4_exact(ptr, 6 + p2, n2)) };
+                    if n2 == 0 || n2 > 8 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
+                    // SAFETY: `6 + pos >= 6`, `1 <= n1, n2 <= 8`, and `6 + p2 + n2 <= len`.
+                    let (start, end) = unsafe { (parse_u8_exact(ptr, 6 + pos, n1), parse_u8_exact(ptr, 6 + p2, n2)) };
                     if start > end || count >= cap { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
                     // SAFETY: `count < cap == out.len()`.
                     unsafe { *out.get_unchecked_mut(count) = ByteRangeSpec::FromTo(start, end); }
@@ -551,11 +676,11 @@ pub mod range {
             let (mut i, mut count, cap) = (6usize, 0usize, out.len());
             loop {
                 let save_i = i;
-                let Some(start) = parse_u4_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
+                let Some(start) = parse_u8_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
                 // SAFETY: `i < len` checked before dereference.
                 if i >= len || unsafe { *ptr.add(i) } != b'-' { return parse_byte_ranges_slow(input, save_i, count, out); }
                 i += 1;
-                let Some(end) = parse_u4_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
+                let Some(end) = parse_u8_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
                 if start > end || count >= cap { return parse_byte_ranges_slow(input, save_i, count, out); }
                 // SAFETY: `count < cap == out.len()`.
                 unsafe { *out.get_unchecked_mut(count) = ByteRangeSpec::FromTo(start, end); }
@@ -916,6 +1041,9 @@ pub mod cond {
             "Returns `true` if `must-understand` was present.", must_understand => CC_MUST_UNDERSTAND = 1 << 9,
             "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale => CC_MAX_STALE = 1 << 10,
         );
+        #[cold] #[inline(never)] fn parse_delta_seconds_long(b: &[u8]) -> Option<u32> {
+            b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) })
+        }
         #[inline(always)] fn parse_delta_seconds(b: &[u8]) -> Option<u32> {
             if b.is_empty() { return None; }
             if b.len() <= 9 {
@@ -923,30 +1051,33 @@ pub mod cond {
                 for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; }
                 return Some(v);
             }
-            b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) })
+            parse_delta_seconds_long(b)
         }
         #[inline(always)] fn scan_cc_token(input: &[u8], mut i: usize) -> usize {
-            let len = input.len();
-            #[cfg(target_arch = "x86_64")]
-            if i + 16 <= len {
-                use core::arch::x86_64::*;
-                let ptr = input.as_ptr();
-                // SAFETY: SSE2 is baseline on x86_64 and loop condition guarantees `i + 16 <= len`.
-                let (v20, v31, vm103, v80, vm119, vdash) = unsafe { (_mm_set1_epi8(0x20), _mm_set1_epi8(31), _mm_set1_epi8(-103), _mm_set1_epi8(80), _mm_set1_epi8(-119), _mm_set1_epi8(b'-' as i8)) };
-                while i + 16 <= len {
-                    // SAFETY: SSE2 is baseline on x86_64 and `i + 16 <= len`.
-                    let m = unsafe {
-                        let d = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-                        let bad_a = _mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(d, v20), v31), vm103);
-                        let bad_d = _mm_cmpgt_epi8(_mm_add_epi8(d, v80), vm119);
-                        _mm_movemask_epi8(_mm_andnot_si128(_mm_cmpeq_epi8(d, vdash), _mm_and_si128(bad_a, bad_d))) as u32
-                    };
-                    if m != 0 { i += m.trailing_zeros() as usize; break; }
-                    i += 16;
-                }
+            let (len, ptr) = (input.len(), input.as_ptr());
+            while i + 4 <= len {
+                // SAFETY: `i + 4 <= len`.
+                let ok = unsafe { TOKEN_MAP[*ptr.add(i) as usize] & TOKEN_MAP[*ptr.add(i + 1) as usize] & TOKEN_MAP[*ptr.add(i + 2) as usize] & TOKEN_MAP[*ptr.add(i + 3) as usize] };
+                if !ok { break; }
+                i += 4;
             }
-            while i < len && TOKEN_MAP[input[i] as usize] { i += 1; }
+            while i < len {
+                // SAFETY: `i < len`.
+                if !TOKEN_MAP[unsafe { *ptr.add(i) } as usize] { break; }
+                i += 1;
+            }
             i
+        }
+        #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], mut i: usize) -> Result<(&[u8], usize), CondError> {
+            let (len, vs) = (input.len(), i);
+            while i < len {
+                let c = input[i];
+                if c == b'"' { return Ok((&input[vs..i], i + 1)); }
+                let chk = if c == b'\\' { i += 1; ensure!(i < len, CondError::InvalidCacheControl); input[i] } else { c };
+                ensure!(chk == b'\t' || (0x20..0x7f).contains(&chk) || chk >= 0x80, CondError::InvalidCacheControl);
+                i += 1;
+            }
+            Err(CondError::InvalidCacheControl)
         }
         // SAFETY: caller ensures `off + size_of::<T>() <= b.len()`.
         #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u64) }.to_le() | 0x2020_2020_2020_2020 }
@@ -956,69 +1087,71 @@ pub mod cond {
         pub fn parse_cache_control(input: &[u8]) -> Result<CacheControl, CondError> {
             const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) }
             const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
-            let (mut cc, mut i, len) = (CacheControl::default(), 0usize, input.len());
+            let (mut cc, mut i, len, ptr) = (CacheControl::default(), 0usize, input.len(), input.as_ptr());
             while i < len {
-                while i < len && matches!(input[i], b' ' | b'\t' | b',') { i += 1; }
+                // SAFETY: `i < len`.
+                while i < len && matches!(unsafe { *ptr.add(i) }, b' ' | b'\t' | b',') { i += 1; }
                 if i >= len { break; }
                 let ns = i;
                 i = scan_cc_token(input, i);
                 ensure!(i > ns, CondError::InvalidCacheControl);
                 let (name, mut val) = (&input[ns..i], None);
-                if i < len && input[i] == b'=' {
+                // SAFETY: `i < len` checked before dereference.
+                if i < len && unsafe { *ptr.add(i) } == b'=' {
                     i += 1; ensure!(i < len, CondError::InvalidCacheControl);
-                    if input[i] == b'"' {
-                        i += 1; let (vs, mut closed) = (i, false);
-                        while i < len {
-                            let c = input[i];
-                            if c == b'"' { closed = true; break; }
-                            let chk = if c == b'\\' { i += 1; ensure!(i < len, CondError::InvalidCacheControl); input[i] } else { c };
-                            ensure!(chk == b'\t' || (0x20..0x7f).contains(&chk) || chk >= 0x80, CondError::InvalidCacheControl);
-                            i += 1;
-                        }
-                        ensure!(closed, CondError::InvalidCacheControl);
-                        val = Some(&input[vs..i]); i += 1;
+                    // SAFETY: `i < len`.
+                    if unsafe { *ptr.add(i) } == b'"' {
+                        let (q, ni) = parse_cc_quoted(input, i + 1)?;
+                        val = Some(q); i = ni;
                     } else {
                         let vs = i; i = scan_cc_token(input, i); ensure!(i > vs, CondError::InvalidCacheControl);
                         val = Some(&input[vs..i]);
                     }
                 }
-                while i < len && matches!(input[i], b' ' | b'\t') { i += 1; }
-                if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
-                match name.len() {
-                    6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => cc.flags |= CC_PUBLIC,
+                // SAFETY: `i < len`.
+                while i < len && matches!(unsafe { *ptr.add(i) }, b' ' | b'\t') { i += 1; }
+                // SAFETY: `i < len` checked before dereference.
+                if i < len { ensure!(unsafe { *ptr.add(i) } == b',', CondError::InvalidCacheControl); i += 1; }
+                let num_slot: Option<&mut Option<u32>> = match name.len() {
+                    6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => { cc.flags |= CC_PUBLIC; None }
                     7 => match (lo_u32(name, 0), lo_u32(name, 3)) {
-                        (a, b) if a == w4(b"priv") && b == w4(b"vate") => cc.flags |= CC_PRIVATE,
-                        (a, b) if a == w4(b"max-") && b == w4(b"-age") => cc.max_age = val.and_then(parse_delta_seconds).or(cc.max_age),
-                        _ => {}
+                        (a, b) if a == w4(b"priv") && b == w4(b"vate") => { cc.flags |= CC_PRIVATE; None }
+                        (a, b) if a == w4(b"max-") && b == w4(b"-age") => Some(&mut cc.max_age),
+                        _ => None,
                     },
                     8 => match lo_u64(name, 0) {
-                        x if x == w8(b"no-cache") => cc.flags |= CC_NO_CACHE,
-                        x if x == w8(b"no-store") => cc.flags |= CC_NO_STORE,
-                        x if x == w8(b"s-maxage") => cc.s_maxage = val.and_then(parse_delta_seconds).or(cc.s_maxage),
-                        _ => {}
+                        x if x == w8(b"no-cache") => { cc.flags |= CC_NO_CACHE; None }
+                        x if x == w8(b"no-store") => { cc.flags |= CC_NO_STORE; None }
+                        x if x == w8(b"s-maxage") => Some(&mut cc.s_maxage),
+                        _ => None,
                     },
                     9 => match (lo_u64(name, 0), name[8] | 0x20) {
-                        (w0, b'e') if w0 == w8(b"immutabl") => cc.flags |= CC_IMMUTABLE,
-                        (w0, b'h') if w0 == w8(b"min-fres") => cc.min_fresh = val.and_then(parse_delta_seconds).or(cc.min_fresh),
-                        (w0, b'e') if w0 == w8(b"max-stal") => { cc.flags |= CC_MAX_STALE; cc.max_stale = val.and_then(|v| parse_delta_seconds(v).or(cc.max_stale)); }
-                        _ => {}
+                        (w0, b'e') if w0 == w8(b"immutabl") => { cc.flags |= CC_IMMUTABLE; None }
+                        (w0, b'h') if w0 == w8(b"min-fres") => Some(&mut cc.min_fresh),
+                        (w0, b'e') if w0 == w8(b"max-stal") => {
+                            cc.flags |= CC_MAX_STALE;
+                            if let Some(v) = val { if let Some(d) = parse_delta_seconds(v) { cc.max_stale = Some(d); } } else { cc.max_stale = None; }
+                            None
+                        }
+                        _ => None,
                     },
-                    12 if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") => cc.flags |= CC_NO_TRANSFORM,
+                    12 if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") => { cc.flags |= CC_NO_TRANSFORM; None }
                     14 => match (lo_u64(name, 0), lo_u64(name, 6)) {
-                        (w0, w1) if w0 == w8(b"only-if-") && w1 == w8(b"f-cached") => cc.flags |= CC_ONLY_IF_CACHED,
-                        (w0, w1) if w0 == w8(b"stale-if") && w1 == w8(b"if-error") => cc.stale_if_error = val.and_then(parse_delta_seconds).or(cc.stale_if_error),
-                        _ => {}
+                        (w0, w1) if w0 == w8(b"only-if-") && w1 == w8(b"f-cached") => { cc.flags |= CC_ONLY_IF_CACHED; None }
+                        (w0, w1) if w0 == w8(b"stale-if") && w1 == w8(b"if-error") => Some(&mut cc.stale_if_error),
+                        _ => None,
                     },
                     15 => match (lo_u64(name, 0), lo_u64(name, 7)) {
-                        (w0, w1) if w0 == w8(b"must-rev") && w1 == w8(b"validate") => cc.flags |= CC_MUST_REVALIDATE,
-                        (w0, w1) if w0 == w8(b"must-und") && w1 == w8(b"derstand") => cc.flags |= CC_MUST_UNDERSTAND,
-                        _ => {}
+                        (w0, w1) if w0 == w8(b"must-rev") && w1 == w8(b"validate") => { cc.flags |= CC_MUST_REVALIDATE; None }
+                        (w0, w1) if w0 == w8(b"must-und") && w1 == w8(b"derstand") => { cc.flags |= CC_MUST_UNDERSTAND; None }
+                        _ => None,
                     },
-                    16 if lo_u64(name, 0) == w8(b"proxy-re") && lo_u64(name, 8) == w8(b"validate") => cc.flags |= CC_PROXY_REVALIDATE,
-                    22 if lo_u64(name, 0) == w8(b"stale-wh") && lo_u64(name, 8) == w8(b"ile-reva") && lo_u64(name, 14) == w8(b"validate") => {
-                        cc.stale_while_revalidate = val.and_then(parse_delta_seconds).or(cc.stale_while_revalidate);
-                    }
-                    _ => {}
+                    16 if lo_u64(name, 0) == w8(b"proxy-re") && lo_u64(name, 8) == w8(b"validate") => { cc.flags |= CC_PROXY_REVALIDATE; None }
+                    22 if lo_u64(name, 0) == w8(b"stale-wh") && lo_u64(name, 8) == w8(b"ile-reva") && lo_u64(name, 14) == w8(b"validate") => Some(&mut cc.stale_while_revalidate),
+                    _ => None,
+                };
+                if let (Some(slot), Some(v)) = (num_slot, val) {
+                    if let Some(d) = parse_delta_seconds(v) { *slot = Some(d); }
                 }
             }
             Ok(cc)
