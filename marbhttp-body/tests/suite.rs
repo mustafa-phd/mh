@@ -21,13 +21,11 @@ fn drive<D, Err>(d: &mut D, w: &[u8], rs: usize, mut step: impl for<'a> FnMut(&m
         match step(d, &w[cur..avail])? {
             Step::Data { data, consumed } => {
                 body.extend_from_slice(data);
-                cur += consumed;
-                avail = avail.max(cur);
+                (cur, avail) = (cur + consumed, avail.max(cur + consumed));
             }
             Step::End { trailers, consumed } => return Ok((body, cur + consumed, trailers.to_vec())),
             Step::Incomplete { consumed } => {
-                cur += consumed;
-                avail = avail.max(cur);
+                (cur, avail) = (cur + consumed, avail.max(cur + consumed));
                 if consumed == 0 {
                     if avail >= w.len() {
                         eof(d)?;
@@ -96,58 +94,7 @@ fn all_err(w: &[u8], c: BodyConfig, e: E) {
     );
 }
 
-fn check_iter_fold(cases: &[(&[u8], BodyConfig)]) {
-    for &(raw, conf) in cases {
-        let (mut it, mut f_out) = (TrailerIter::new(raw, conf), Vec::new());
-        let n_out: Vec<_> = it.by_ref().collect();
-        TrailerIter::new(raw, conf).for_each(|v| f_out.push(v));
-        assert_eq!((f_out, it.next()), (n_out, None));
-    }
-}
-
 fn assert_copy<T: Copy>(_: T) {}
-
-type SharedTeCase<'a> = (&'a [(&'a str, &'a [u8])], u8, Result<F, E>, Result<F, E>);
-
-fn shared_te_and_ows_cases() -> &'static [SharedTeCase<'static>] {
-    &[
-        (&[("Transfer-Encoding", b"chunked")], 1, Ok(F::Chunked), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"chunked ")], 1, Ok(F::Chunked), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"chunked\t")], 1, Ok(F::Chunked), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b" \tchunked \t")], 1, Ok(F::Chunked), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"   ")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"chunked\x0b")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Content-Length", b"5 ")], 1, Ok(F::ContentLength(5)), Ok(F::ContentLength(5))),
-        (&[("Content-Length", b"5\t ")], 1, Ok(F::ContentLength(5)), Ok(F::ContentLength(5))),
-        (&[("Content-Length", b" \t42\t ")], 1, Ok(F::ContentLength(42)), Ok(F::ContentLength(42))),
-        (&[("Content-Length", b"5 0")], 1, Err(E::MalformedContentLength), Err(E::MalformedContentLength)),
-        (&[("Content-Length", b"5\x0b")], 1, Err(E::MalformedContentLength), Err(E::MalformedContentLength)),
-        (&[("Content-Length", b"   ")], 1, Err(E::MalformedContentLength), Err(E::MalformedContentLength)),
-        (&[("Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"gzip, deflate, CHUNKED")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"x-gzip, compress, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b" gzip , \t chunked ")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"gzip, deflate"), ("Transfer-Encoding", b"compress, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
-        (&[("Transfer-Encoding", b"chunked, gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, deflate")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b", chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, , chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked,")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b""), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"bad token, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip;q=1, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked")], 0, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Transfer-Encoding", b"gzip, chunked"), ("Content-Length", b"5")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-        (&[("Content-Length", b"5"), ("Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
-    ]
-}
 
 #[test]
 fn chunk_size_extensions_cwe444_and_nonstrict_matrix() {
@@ -188,16 +135,21 @@ fn chunk_size_extensions_cwe444_and_nonstrict_matrix() {
         assert_eq!(parse_chunk_size_line(w, 0, &cf), Err(e));
     }
     assert!(matches!(marbhttp_header::parse_chunk_size(b"5 ;ext\r\n").unwrap(), marbhttp_header::Status::Complete((8, 5))));
-    assert_eq!(parse_chunk_size_line(b"10000\nD", 0, &c), Err(E::MalformedChunkSize));
-    assert_eq!(parse_chunk_size_line(b"10000\nD", 0, &ns), Ok((0x10000, 6)));
-    for w in
-        [b"5;ext\r\nhello\r\n0\r\n\r\n".as_slice(), b"5;ext=\"a;b\"\r\nhello\r\n0\r\n\r\n", b"5 ;a=1;b=2;flag\r\nhello\r\n0\r\n\r\n", b"5\t;ext=\tval\r\nhello\r\n0;final=yes\r\n\r\n", b"000000005\r\nhello\r\n0\r\n\r\n"]
-    {
+    assert_eq!((parse_chunk_size_line(b"10000\nD", 0, &c), parse_chunk_size_line(b"10000\nD", 0, &ns)), (Err(E::MalformedChunkSize), Ok((0x10000, 6))));
+    for w in [
+        b"5;ext\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"5;ext=\"a;b\"\r\nhello\r\n0\r\n\r\n",
+        b"5;ext=\"a\\\"b;c\"\r\nhello\r\n0\r\n\r\n",
+        b"5 ;a=1;b=2;flag\r\nhello\r\n0\r\n\r\n",
+        b"5\t;ext=\tval\r\nhello\r\n0;final=yes\r\n\r\n",
+        b"000000005\r\nhello\r\n0\r\n\r\n",
+    ] {
         let (mut out, mut ip) = (Vec::new(), w.to_vec());
-        assert_eq!(decode_chunked_with(w, &c, |s| out.extend_from_slice(s)), Ok(w.len()));
-        assert_eq!(out.as_slice(), b"hello");
-        assert_eq!(drive_ch(w, c, 3).unwrap().0.as_slice(), b"hello");
-        assert_eq!(decode_chunked_in_place(&mut ip, &c).unwrap().body(&ip), b"hello");
+        assert_eq!((decode_chunked_with(w, &c, |s| out.extend_from_slice(s)), out.as_slice()), (Ok(w.len()), b"hello".as_slice()));
+        assert_eq!(
+            (drive_ch(w, c, 3).unwrap().0.as_slice(), drive_ch(w, c, 1).unwrap().0.as_slice(), decode_chunked_in_place(&mut ip, &c).unwrap().body(&ip)),
+            (b"hello".as_slice(), b"hello".as_slice(), b"hello".as_slice())
+        );
     }
     all_err(b"1;123456789\r\nx\r\n0\r\n\r\n", b8, E::MalformedChunkExtension);
     all_err(b"5\r\nhello\r\n0\r\n\r\n", c.with_max_body(4), E::BodyTooLarge);
@@ -205,10 +157,7 @@ fn chunk_size_extensions_cwe444_and_nonstrict_matrix() {
     all_err(b"0\r\nX-1: a\r\nX-2: b\r\nX-3: c", c.with_max_trailers(2), E::MalformedTrailer);
     let (lf, mut ip) = (b"5\nhello\n0\nX-T: v\nX-U: w\n\n", b"5\nhello\n0\nX-T: v\nX-U: w\n\n".to_vec());
     let (dec, ipr) = (decode_chunked_with_trailers(lf, &ns, |_| {}).unwrap(), decode_chunked_in_place(&mut ip, &ns).unwrap());
-    assert_eq!(dec.consumed, lf.len());
-    assert_eq!(dec.trailers, b"X-T: v\nX-U: w\n");
-    assert_eq!(ipr.body(&ip), b"hello");
-    assert_eq!(ipr.trailers(&ip), b"X-T: v\nX-U: w\n");
+    assert_eq!((dec.consumed, dec.trailers, ipr.body(&ip), ipr.trailers(&ip)), (lf.len(), b"X-T: v\nX-U: w\n".as_slice(), b"hello".as_slice(), b"X-T: v\nX-U: w\n".as_slice()));
     assert_eq!(drive_ch(lf, ns, 1).unwrap(), (b"hello".to_vec(), lf.len(), b"X-T: v\nX-U: w\n".to_vec()));
     assert_eq!(TrailerIter::new(dec.trailers, ns).map(Result::unwrap).collect::<Vec<_>>(), vec![Trailer { name: b"X-T", value: b"v" }, Trailer { name: b"X-U", value: b"w" }]);
 }
@@ -255,6 +204,27 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
             (b"0123456789".to_vec(), b"close-stream-payload".to_vec())
         );
     }
+    // P1 streaming quadratic-rescan DoS regression: 8 KiB chunk extension & 8 KiB trailer line fed 1 byte at a time.
+    {
+        let c8k = BodyConfig::new().with_max_extension(8192).with_max_trailer_line(8192);
+        let ext_wire = [b"5;e=".as_slice(), &[b'x'; 8180], b"\r\nhello\r\n0\r\n\r\n"].concat();
+        let trl_line = [b"X-Long: ".as_slice(), &[b'v'; 8180], b"\r\n"].concat();
+        let trl_wire = [b"5\r\nhello\r\n0\r\n".as_slice(), &trl_line, b"\r\n"].concat();
+        assert_eq!(
+            (drive_ch(&ext_wire, c8k, 1).unwrap().0, drive_ip(&ext_wire, c8k, 1).unwrap().0, drive_uni(&mut BodyDecoder::new(F::Chunked, c8k).unwrap(), &ext_wire, 1, false).unwrap().0),
+            (b"hello".to_vec(), b"hello".to_vec(), b"hello".to_vec())
+        );
+        assert_eq!(
+            (drive_ch(&trl_wire, c8k, 1).unwrap().2, drive_ip(&trl_wire, c8k, 1).unwrap().2, drive_uni(&mut BodyDecoder::new(F::Chunked, c8k).unwrap(), &trl_wire, 1, false).unwrap().2),
+            (trl_line.clone(), trl_line.clone(), trl_line)
+        );
+        all_err(&[b"5;e=".as_slice(), &[b'x'; 8191], b"\r\nhello\r\n0\r\n\r\n"].concat(), c8k, E::MalformedChunkExtension);
+        all_err(&[b"0\r\nX-Long: ".as_slice(), &[b'v'; 8190], b"\r\n\r\n"].concat(), c8k, E::MalformedTrailer);
+        let mut d = ChunkedDecoder::new(c8k);
+        assert_eq!(d.step(b"5;ext=abc"), Ok(Step::Incomplete { consumed: 0 }));
+        d.reset();
+        assert_eq!(drive_ch(b"2\r\nok\r\n0\r\n\r\n", c8k, 1).unwrap().0, b"ok");
+    }
     for &(hex, sz, win) in &[(b"10000".as_slice(), 0x10000usize, 4096usize), (b"40000", 0x40000, 16384), (b"00010000", 0x10000, 7919)] {
         let pay: Vec<u8> = (0..sz).map(|i| (i & 0xFF) as u8).collect();
         let wire = [hex, b"\r\n", &pay, b"\r\n0\r\nX-Sz: ok\r\n\r\n"].concat();
@@ -267,16 +237,13 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         let (mut big_w, mut big_b) = (Vec::new(), Vec::new());
         for i in 0..160usize {
             let chunk = vec![(i as u8).wrapping_mul(31); 1024];
-            big_w.extend_from_slice(b"400\r\n");
-            big_w.extend_from_slice(&chunk);
-            big_w.extend_from_slice(b"\r\n");
+            big_w.extend_from_slice(&[b"400\r\n".as_slice(), &chunk, b"\r\n"].concat());
             big_b.extend_from_slice(&chunk);
         }
         big_w.extend_from_slice(b"0\r\nX-Big: ok\r\n\r\n");
         let exp_big = (big_b, big_w.len(), b"X-Big: ok\r\n".to_vec());
         for win in [64usize, 1000, 1024, 4096, usize::MAX] {
-            assert_eq!(drive_ch(&big_w, c4m, win).unwrap(), exp_big);
-            assert_eq!(drive_uni(&mut BodyDecoder::new(F::Chunked, c4m).unwrap(), &big_w, win, false).unwrap(), exp_big);
+            assert_eq!((drive_ch(&big_w, c4m, win).unwrap(), drive_uni(&mut BodyDecoder::new(F::Chunked, c4m).unwrap(), &big_w, win, false).unwrap()), (exp_big.clone(), exp_big.clone()));
         }
         assert_eq!(drive_ip(&big_w, c4m, 1000).unwrap(), exp_big);
     }
@@ -340,22 +307,18 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
     }
     // Reset safety after mid-stream errors.
     let (mut ch_d, mut ip_d, mut u_d) = (ChunkedDecoder::new(cr), InPlaceChunkedDecoder::new(cr), BodyDecoder::new(F::Chunked, cr).unwrap());
-    assert_eq!(ch_d.step(b"5\r\nhel"), Ok(Step::Data { data: b"hel", consumed: 6 }));
-    assert_eq!(ch_d.step(b"loXX"), Ok(Step::Data { data: b"lo", consumed: 2 }));
-    assert_eq!(ch_d.step(b"XX"), Err(E::MissingChunkTerminator));
+    assert_eq!((ch_d.step(b"5\r\nhel"), ch_d.step(b"loXX"), ch_d.step(b"XX")), (Ok(Step::Data { data: b"hel", consumed: 6 }), Ok(Step::Data { data: b"lo", consumed: 2 }), Err(E::MissingChunkTerminator)));
     ch_d.reset();
-    assert_eq!((ch_d.total_decoded(), ch_d.total_read(), ch_d.is_done()), (0, 0, false));
-    assert_eq!(ch_d.step(b"3\r\nabc\r\n0\r\n\r\n"), Ok(Step::Data { data: b"abc", consumed: 8 }));
-    let mut bad_ip = b"5\r\nhel".to_vec();
-    assert!(matches!(ip_d.step(&mut bad_ip), Ok(InPlaceStep::Incomplete { written: 3, consumed: 6 })));
+    assert_eq!((ch_d.total_decoded(), ch_d.total_read(), ch_d.is_done(), ch_d.step(b"3\r\nabc\r\n0\r\n\r\n")), (0, 0, false, Ok(Step::Data { data: b"abc", consumed: 8 })));
+    assert!(matches!(ip_d.step(&mut b"5\r\nhel".to_vec()), Ok(InPlaceStep::Incomplete { written: 3, consumed: 6 })));
     assert_eq!(ip_d.step(&mut b"loXX".to_vec()), Err(E::MissingChunkTerminator));
     ip_d.reset();
     let mut ok_ip = b"3\r\nabc\r\n0\r\n\r\n".to_vec();
-    assert!(matches!(ip_d.step(&mut ok_ip), Ok(InPlaceStep::End { written: 3, consumed: 13, .. })));
-    assert_eq!(&ok_ip[..3], b"abc");
+    assert!(matches!(ip_d.step(&mut ok_ip), Ok(InPlaceStep::End { written: 3, consumed: 13, .. })) && &ok_ip[..3] == b"abc");
     assert_eq!(u_d.step(b"0\r\nbadtrailer\r\n\r\n"), Err(E::MalformedTrailer));
     u_d.reset(F::Chunked).unwrap();
     assert_eq!(drive_uni(&mut u_d, b"2\r\nok\r\n0\r\n\r\n", 2, false).unwrap().0, b"ok");
+    // Differential fuzz against streaming decoder.
     let mut st = 0x12345678u64;
     let mut next = || {
         st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -373,7 +336,7 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         let (inp, mut b) = (&full[..(next() % (full.len() as u64 + 1)) as usize], Vec::new());
         assert_eq!(decode_chunked_with(inp, &c, |s| b.extend_from_slice(s)).map(|n| (b, n)), drive_ch(inp, c, usize::MAX).map(|(b, n, _)| (b, n)));
     }
-
+    // Pipelined bytes, overhead ratio boundary, and 102,392..102,400 boundary.
     let mut piped = b"5\r\nhello\r\n0\r\nX-A: 1\r\n\r\n".to_vec();
     let piped_n = piped.len();
     piped.resize(110_000, b'P');
@@ -384,40 +347,32 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         }
         [v.as_slice(), &pad_trl(t - 11 - v.len()), b"\r\n"].concat()
     };
-    assert_eq!(decode_chunked_with(&piped, &c, |_| {}), Ok(piped_n));
-    assert_eq!(decode_chunked_in_place(&mut piped.clone(), &c).unwrap().consumed, piped_n);
-    assert_eq!(decode_chunked_with(&ratio(136_535), &c, |_| {}), Ok(136_535));
-    assert_eq!(decode_chunked_with(&ratio(136_536), &c, |_| {}), Err(E::OverheadTooLarge));
-    // Overhead DoS guard right at the 102,392..102,400 boundary in ChunkedDecoder::step_fast_data.
+    assert_eq!((decode_chunked_with(&piped, &c, |_| {}), decode_chunked_in_place(&mut piped.clone(), &c).unwrap().consumed), (Ok(piped_n), piped_n));
+    assert_eq!((decode_chunked_with(&ratio(136_535), &c, |_| {}), decode_chunked_with(&ratio(136_536), &c, |_| {})), (Ok(136_535), Err(E::OverheadTooLarge)));
     {
-        let mut d = ChunkedDecoder::new(c);
-        let mut pad = abusive(99, false); // 99 * 1031 = 102_069 wire, 99 payload -> overhead = 101_970
-        let ext_pad = [b"1;".as_slice(), &[b'e'; 419], b"\r\nX\r\n"].concat(); // +426 wire, +1 payload -> overhead = 102_395
-        pad.extend_from_slice(&ext_pad);
-        let mut cur = 0;
+        let (mut d, mut pad, mut cur) = (ChunkedDecoder::new(c), [abusive(99, false).as_slice(), b"1;", &[b'e'; 419], b"\r\nX\r\n"].concat(), 0);
         while cur < pad.len() {
             match d.step(&pad[cur..]).unwrap() {
                 Step::Data { consumed, .. } | Step::Incomplete { consumed } => cur += consumed,
                 Step::End { .. } => panic!(),
             }
         }
-        assert!(d.wire_read() - d.total_decoded() >= 102_392 && d.wire_read() - d.total_decoded() < 102_400);
-        assert_eq!(d.step(b"1\r\na\r\n0\r\n\r\n"), Err(E::OverheadTooLarge));
+        pad.clear();
+        assert!(d.wire_read() - d.total_decoded() >= 102_392 && d.wire_read() - d.total_decoded() < 102_400 && d.step(b"1\r\na\r\n0\r\n\r\n") == Err(E::OverheadTooLarge));
     }
-    // SIMD fast trailer path (>= 32 bytes complete trailer block).
+    // SIMD fast trailer path (>= 32B) including one-shot decode_chunked_in_place.
     {
         let fast_trl = b"5\r\nhello\r\n0\r\nX-Checksum: sha256=0123456789abcdef\r\nServer-Timing: db;dur=5\r\n\r\n";
         let exp_trl = b"X-Checksum: sha256=0123456789abcdef\r\nServer-Timing: db;dur=5\r\n";
-        let dec = decode_chunked_with_trailers(fast_trl, &c, |_| {}).unwrap();
-        assert_eq!((dec.consumed, dec.trailers), (fast_trl.len(), exp_trl.as_slice()));
-        assert_eq!(drive_ch(fast_trl, c, usize::MAX).unwrap().2, exp_trl);
-        let mut ip = fast_trl.to_vec();
+        let (dec, mut ip) = (decode_chunked_with_trailers(fast_trl, &c, |_| {}).unwrap(), fast_trl.to_vec());
         let ipr = decode_chunked_in_place(&mut ip, &c).unwrap();
-        assert_eq!((ipr.body(&ip), ipr.trailers(&ip)), (b"hello".as_slice(), exp_trl.as_slice()));
+        assert_eq!(
+            (dec.consumed, dec.trailers, drive_ch(fast_trl, c, usize::MAX).unwrap().2.as_slice(), ipr.body(&ip), ipr.trailers(&ip)),
+            (fast_trl.len(), exp_trl.as_slice(), exp_trl.as_slice(), b"hello".as_slice(), exp_trl.as_slice())
+        );
     }
-
-    // Relocated SWAR trailer scanner coverage + matrix.
-    for &(line, exp_colon, exp_eol, exp_after) in &[
+    // SWAR trailer scanner coverage + single-pass callback + TrailerIter fold parity.
+    for &(line, ec, ee, ea) in &[
         (b"a\tb:v\r\n".as_slice(), 3usize, 5usize, 7usize),
         (b"a\x00b:v\r\n", 3, 5, 7),
         (b"a:\x80\xff\r\n", 1, 4, 6),
@@ -426,27 +381,23 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         (b"0123\t5:7\r\n", 6, 8, 10),
         (b"0123\x00567:abcdef\x80\xff\r\n", 8, 17, 19),
     ] {
-        assert_eq!(scan_trailer_line(line, 0, true, 8192), Ok(Some((exp_colon, exp_eol, exp_after))));
+        assert_eq!(scan_trailer_line(line, 0, true, 8192), Ok(Some((ec, ee, ea))));
     }
-    assert_eq!(scan_trailer_line(b"0123456789abcdef", 0, true, 8192), Ok(None));
-    assert_eq!(scan_trailer_line(b"0123456789abcdef\r\n", 0, true, 8192), Err(E::MalformedTrailer));
-    (1..=20).for_each(|n| {
-        (0..=20).for_each(|v| {
-            assert_eq!(scan_trailer_line(&[vec![b'N'; n].as_slice(), b":", &vec![b'v'; v], b"\r\n"].concat(), 0, true, 8192), Ok(Some((n, n + 1 + v, n + 3 + v))));
-        });
-    });
-
-    // Single-pass trailer callback matches TrailerIter without double-scanning.
+    assert_eq!((scan_trailer_line(b"0123456789abcdef", 0, true, 8192), scan_trailer_line(b"0123456789abcdef\r\n", 0, true, 8192)), (Ok(None), Err(E::MalformedTrailer)));
+    (1..=20).for_each(|n| (0..=20).for_each(|v| assert_eq!(scan_trailer_line(&[vec![b'N'; n].as_slice(), b":", &vec![b'v'; v], b"\r\n"].concat(), 0, true, 8192), Ok(Some((n, n + 1 + v, n + 3 + v))))));
     {
-        let w = b"5\r\nhello\r\n0\r\nX-T:  v \t\r\nX-U: w\r\n\r\n";
-        let (mut body, mut trls) = (Vec::new(), Vec::new());
+        let (w, mut body, mut trls) = (b"5\r\nhello\r\n0\r\nX-T:  v \t\r\nX-U: w\r\n\r\n", Vec::new(), Vec::new());
         assert_eq!(decode_chunked_with_trailer_cb(w, &c, |s| body.extend_from_slice(s), |t| trls.push(t)), Ok(w.len()));
         assert_eq!((body.as_slice(), trls), (b"hello".as_slice(), vec![Trailer { name: b"X-T", value: b"v" }, Trailer { name: b"X-U", value: b"w" }]));
         assert_eq!(decode_chunked_with_trailer_cb(b"3\r\nabc\r\n0\r\n\r\n", &c, |_| {}, |_| panic!("unexpected trailer")), Ok(13));
     }
-    check_iter_fold(&[(b"", c), (b"X-A: \t 1 \r\nX-B: 2\r\n", c), (b"X-A: 1\r\nbad\r\nX-C: 3\r\n", c), (b"X-A: 1\r\nX-B: 2\r\n", c.with_max_trailers(1)), (b"X-A: 123456\r\n", c8)]);
-
-    // CWE-444 framing conflict & out-of-bounds SpanHeader / RequestN non-panic matrix.
+    for &(raw, conf) in &[(b"".as_slice(), c), (b"X-A: \t 1 \r\nX-B: 2\r\n", c), (b"X-A: 1\r\nbad\r\nX-C: 3\r\n", c), (b"X-A: 1\r\nX-B: 2\r\n", c.with_max_trailers(1)), (b"X-A: 123456\r\n", c8)] {
+        let (mut it, mut f_out) = (TrailerIter::new(raw, conf), Vec::new());
+        let n_out: Vec<_> = it.by_ref().collect();
+        TrailerIter::new(raw, conf).for_each(|v| f_out.push(v));
+        assert_eq!((f_out, it.next()), (n_out, None));
+    }
+    // CWE-444 framing conflict, SpanHeader non-panic, and response framing matrix.
     for &(raw, expected) in &[
         (b"POST /x HTTP/1.1\r\nContent-Length: 7\r\n\r\n".as_slice(), Ok(F::ContentLength(7))),
         (b"POST /x HTTP/1.1\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n", Err(E::FramingConflict)),
@@ -459,13 +410,16 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         marbhttp_header::span::parse_request(raw, &mut q).unwrap();
         assert_eq!(framing_from_request(raw, &q), expected);
     }
-    {
-        let bad_span = marbhttp_header::span::Header { name: marbhttp_header::span::Span { off: 0, len: 99 }, value: marbhttp_header::span::Span { off: 0, len: 1 } };
-        let ovf_span = marbhttp_header::span::Header { name: marbhttp_header::span::Span { off: u32::MAX, len: 5 }, value: marbhttp_header::span::Span { off: 0, len: 0 } };
-        assert_eq!((framing_from_span_headers(b"abc", &[bad_span], 1, F::NoBody), framing_from_span_headers(b"abc", &[ovf_span], 1, F::NoBody)), (Err(E::Incomplete), Err(E::Incomplete)));
-        let bad_req = marbhttp_header::span::RequestN::<4> { count: 99, ..Default::default() };
-        assert_eq!(framing_from_request(b"abc", &bad_req), Err(E::Incomplete));
-    }
+    let bad_span = marbhttp_header::span::Header { name: marbhttp_header::span::Span { off: 0, len: 99 }, value: marbhttp_header::span::Span { off: 0, len: 1 } };
+    let ovf_span = marbhttp_header::span::Header { name: marbhttp_header::span::Span { off: u32::MAX, len: 5 }, value: marbhttp_header::span::Span { off: 0, len: 0 } };
+    assert_eq!(
+        (
+            framing_from_span_headers(b"abc", &[bad_span], 1, F::NoBody),
+            framing_from_span_headers(b"abc", &[ovf_span], 1, F::NoBody),
+            framing_from_request(b"abc", &marbhttp_header::span::RequestN::<4> { count: 99, ..Default::default() })
+        ),
+        (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete))
+    );
     for &(raw, method, expected) in &[
         (b"HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\n".as_slice(), M::Other, Ok(F::NoBody)),
         (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", M::Other, Ok(F::NoBody)),
@@ -486,19 +440,20 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         marbhttp_header::span::parse_response(raw, &mut q).unwrap();
         assert_eq!(framing_from_response(raw, &q, method), expected);
     }
-    // Raw header framing respects cfg.max_body on _with_config helpers (and allows HEAD/304 representation CL).
-    {
-        let small = BodyConfig::new().with_max_body(10);
-        let big_cl = [marbhttp_header::Header { name: "Content-Length", value: b"11" }];
-        assert_eq!(framing_from_request_headers_with_config(&big_cl, 1, &small), Err(E::BodyTooLarge));
-        assert_eq!(framing_from_response_headers_with_config(&big_cl, 1, 200, M::Other, &small), Err(E::BodyTooLarge));
-        assert_eq!(framing_from_response_headers_with_config(&big_cl, 1, 200, M::Head, &small), Ok(F::NoBody));
-        assert_eq!(framing_from_response_headers_with_config(&big_cl, 1, 304, M::Other, &small), Ok(F::NoBody));
-        let conflict = [marbhttp_header::Header { name: "Content-Length", value: b"5" }, marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }];
-        assert_eq!(framing_from_response_headers(&conflict, 1, 204, M::Other), Err(E::FramingConflict));
-        assert_eq!(framing_from_response_headers_with_config(&conflict, 1, 200, M::Head, &small), Err(E::FramingConflict));
-    }
-
+    let small = BodyConfig::new().with_max_body(10);
+    let big_cl = [marbhttp_header::Header { name: "Content-Length", value: b"11" }];
+    let conflict = [marbhttp_header::Header { name: "Content-Length", value: b"5" }, marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }];
+    assert_eq!(
+        (
+            framing_from_request_headers_with_config(&big_cl, 1, &small),
+            framing_from_response_headers_with_config(&big_cl, 1, 200, M::Other, &small),
+            framing_from_response_headers_with_config(&big_cl, 1, 200, M::Head, &small),
+            framing_from_response_headers_with_config(&big_cl, 1, 304, M::Other, &small),
+            framing_from_response_headers(&conflict, 1, 204, M::Other),
+            framing_from_response_headers_with_config(&conflict, 1, 200, M::Head, &small),
+        ),
+        (Err(E::BodyTooLarge), Err(E::BodyTooLarge), Ok(F::NoBody), Ok(F::NoBody), Err(E::FramingConflict), Err(E::FramingConflict))
+    );
     let (mut d, req_raw, resp_raw, mut req, mut resp) = (
         BodyDecoder::new(F::Chunked, cr).unwrap(),
         b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
@@ -507,18 +462,13 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         marbhttp_header::span::Response::default(),
     );
     let (hl, rhl) = (marbhttp_header::span::parse_request(req_raw, &mut req).unwrap(), marbhttp_header::span::parse_response(resp_raw, &mut resp).unwrap());
-    let mut sh = [marbhttp_header::EMPTY_HEADER; 4];
-    let mut sreq = marbhttp_header::Request::new(&mut sh);
-    let shl = sreq.parse(req_raw).unwrap().unwrap();
-    let mut rsh = [marbhttp_header::EMPTY_HEADER; 4];
-    let mut sresp = marbhttp_header::Response::new(&mut rsh);
-    let srhl = sresp.parse(resp_raw).unwrap().unwrap();
-    assert_eq!(M::from_bytes(b"HEAD"), M::Head);
-    assert_eq!(M::from_bytes(b"CONNECT"), M::Connect);
-    assert_eq!(M::from_bytes(b"head"), M::Other);
-    assert_eq!(d.reset(F::ContentLength(99)), Err(E::BodyTooLarge));
-    assert_eq!(d.framing(), F::NoBody);
-    assert!(d.is_done());
+    let (mut sh, mut rsh) = ([marbhttp_header::EMPTY_HEADER; 4], [marbhttp_header::EMPTY_HEADER; 4]);
+    let (mut sreq, mut sresp) = (marbhttp_header::Request::new(&mut sh), marbhttp_header::Response::new(&mut rsh));
+    let (shl, srhl) = (sreq.parse(req_raw).unwrap().unwrap(), sresp.parse(resp_raw).unwrap().unwrap());
+    assert_eq!(
+        (M::from_bytes(b"HEAD"), M::from_bytes(b"CONNECT"), M::from_bytes(b"head"), d.reset(F::ContentLength(99)), d.framing(), d.is_done()),
+        (M::Head, M::Connect, M::Other, Err(E::BodyTooLarge), F::NoBody, true)
+    );
     assert_eq!(drive_uni(&mut BodyDecoder::from_request(req_raw, &req, cr).unwrap(), &req_raw[hl..], 3, false).unwrap().0, b"hello");
     assert_eq!(drive_uni(&mut BodyDecoder::from_response(resp_raw, &resp, M::Other, cr).unwrap(), &resp_raw[rhl..], 3, false).unwrap().0, b"abc");
     assert_eq!(drive_uni(&mut BodyDecoder::from_request_headers(sreq.headers, sreq.version.unwrap(), cr).unwrap(), &req_raw[shl..], 3, false).unwrap().0, b"hello");
@@ -543,21 +493,17 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
     for &(hex, sz, win) in &[(b"a".as_slice(), 0xausize, 3usize), (b"1F", 0x1f, 7), (b"3ff", 0x3ff, 64), (b"1000", 0x1000, 1024), (b"1a2B", 0x1a2b, 512), (b"4000", 0x4000, 1024), (b"10000", 0x10000, 4096)] {
         let pay: Vec<u8> = (0..sz).map(|i| (i & 0xFF) as u8).collect();
         let wire = [hex, b"\r\n", &pay, b"\r\n0\r\n\r\n"].concat();
-        assert_eq!(drive_ch(&wire, c4m, win).unwrap().0, pay);
-        assert_eq!(drive_uni(&mut BodyDecoder::new(F::Chunked, c4m).unwrap(), &wire, win, false).unwrap().0, pay);
-        assert_eq!(drive_ip(&wire, c4m, win).unwrap().0, pay);
+        assert_eq!((drive_ch(&wire, c4m, win).unwrap().0, drive_uni(&mut BodyDecoder::new(F::Chunked, c4m).unwrap(), &wire, win, false).unwrap().0, drive_ip(&wire, c4m, win).unwrap().0), (pay.clone(), pay.clone(), pay));
     }
     for partial in [b"".as_slice(), b"5", b"5\r\nhe", b"5\r\nhello", b"5\r\nhello\r", b"5\r\nhello\r\n0\r\n", b"5\r\nhello\r\n0\r\nX-A: 1\r\n"] {
         let (mut ch, mut ip, mut uni) = (ChunkedDecoder::new(c), InPlaceChunkedDecoder::new(c), BodyDecoder::new(F::Chunked, c).unwrap());
-        let _ = ch.step(partial);
-        let _ = ip.step(&mut partial.to_vec());
-        let _ = uni.step(partial);
+        let (_, _, _) = (ch.step(partial), ip.step(&mut partial.to_vec()), uni.step(partial));
         assert_eq!((ch.finish_eof(), ip.finish_eof(), uni.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
     }
 }
 
 #[test]
-fn decoder_accessors_and_stacked_te_framing() {
+fn decoder_accessors_drain_keepalive_and_stacked_te_framing() {
     let cfg = BodyConfig::new().with_max_body(64);
     assert_copy(cfg);
     assert!(!cfg.allow_te_list);
@@ -565,60 +511,144 @@ fn decoder_accessors_and_stacked_te_framing() {
     assert_eq!((ch.config(), ch.wire_read(), ip.config(), ip.wire_read(), cl.wire_read(), cd.wire_read()), (cfg, 0, cfg, 0, 0, 0));
     assert_eq!((cl.step(b"ab"), cd.step(b"xyz"), cl.wire_read(), cd.wire_read()), (Ok(Step::Data { data: b"ab", consumed: 2 }), Ok(Step::Data { data: b"xyz", consumed: 3 }), 2, 3));
     let mut d = BodyDecoder::new(F::NoBody, cfg).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.config()), (Some(0), 0, false, cfg));
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.config(), d.can_keep_alive(), d.is_errored(), d.drain(b"NEXT", 16)), (Some(0), 0, false, cfg, true, false, Ok(DrainStep::Done { consumed: 0 })));
     d.reset(F::ContentLength(5)).unwrap();
+    assert!(!d.can_keep_alive());
     assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.step(b"hel"), d.remaining(), d.wire_read()), (Some(5), 0, false, Ok(Step::Data { data: b"hel", consumed: 3 }), Some(2), 3));
-    assert_eq!((d.step(b"lo"), d.remaining(), d.wire_read(), d.needs_eof()), (Ok(Step::Data { data: b"lo", consumed: 2 }), Some(0), 5, false));
+    assert_eq!(
+        (d.drain(b"loPIPELINED", 1), d.can_keep_alive(), d.drain(b"oPIPELINED", 8), d.can_keep_alive(), d.remaining(), d.wire_read()),
+        (Ok(DrainStep::LimitExceeded { consumed: 1 }), false, Ok(DrainStep::Done { consumed: 1 }), true, Some(0), 5)
+    );
     d.reset(F::Chunked).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.step(b"5\r\nhel")), (None, 0, false, Ok(Step::Data { data: b"hel", consumed: 6 })));
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.can_keep_alive(), d.step(b"5\r\nhel")), (None, 0, false, false, Ok(Step::Data { data: b"hel", consumed: 6 })));
     assert_eq!((d.remaining(), d.wire_read(), d.total_decoded(), d.step(b"lo\r\n0\r\nX-T: 1\r\n\r\n")), (None, 6, 3, Ok(Step::Data { data: b"lo", consumed: 4 })));
-    assert_eq!((d.step(b"0\r\nX-T: 1\r\n\r\n"), d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof()), (Ok(Step::End { trailers: b"X-T: 1\r\n", consumed: 13 }), Some(0), 23, 5, false));
+    assert_eq!(
+        (d.step(b"0\r\nX-T: 1\r\n\r\n"), d.remaining(), d.wire_read(), d.total_decoded(), d.needs_eof(), d.can_keep_alive()),
+        (Ok(Step::End { trailers: b"X-T: 1\r\n", consumed: 13 }), Some(0), 23, 5, false, true)
+    );
+    // Bounded chunked drain leaving pipelined bytes untouched + partial + budget exceeded + error state.
+    d.reset(F::Chunked).unwrap();
+    assert_eq!((d.drain(b"3\r\nabc\r\n0\r\n\r\nNEXT", 32), d.can_keep_alive(), d.total_decoded(), d.wire_read()), (Ok(DrainStep::Done { consumed: 13 }), true, 3, 13));
+    d.reset(F::Chunked).unwrap();
+    assert_eq!(
+        (d.drain(b"5\r\nhe", 32), d.drain(b"llo\r\n0\r\n\r\n", 2), d.drain(b"o\r\n0\r\n\r\nNEXT", 16), d.can_keep_alive()),
+        (Ok(DrainStep::Incomplete { consumed: 5 }), Ok(DrainStep::LimitExceeded { consumed: 2 }), Ok(DrainStep::Done { consumed: 8 }), true)
+    );
+    d.reset(F::Chunked).unwrap();
+    assert_eq!((d.drain(b"ZZ\r\n", 16), d.is_errored(), d.can_keep_alive(), d.drain(b"0\r\n\r\n", 16)), (Err(E::MalformedChunkSize), true, false, Ok(DrainStep::LimitExceeded { consumed: 0 })));
+    // CloseDelimited is never keep-alive eligible and drain immediately returns LimitExceeded.
     d.reset(F::CloseDelimited).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.step(b"abc"), d.remaining(), d.wire_read(), d.needs_eof()), (None, 0, true, Ok(Step::Data { data: b"abc", consumed: 3 }), None, 3, true));
-    assert_eq!((d.finish_eof(), d.remaining(), d.wire_read(), d.needs_eof()), (Ok(()), Some(0), 3, false));
+    assert_eq!(
+        (d.remaining(), d.wire_read(), d.needs_eof(), d.can_keep_alive(), d.drain(b"abc", 16), d.step(b"abc")),
+        (None, 0, true, false, Ok(DrainStep::LimitExceeded { consumed: 0 }), Ok(Step::Data { data: b"abc", consumed: 3 }))
+    );
+    assert_eq!((d.finish_eof(), d.remaining(), d.wire_read(), d.needs_eof(), d.can_keep_alive()), (Ok(()), Some(0), 3, false, false));
+    d.reset(F::ContentLength(5)).unwrap();
+    assert_eq!((d.finish_eof(), d.is_errored(), d.can_keep_alive()), (Err(E::Incomplete), true, false));
     d.reset(F::NoBody).unwrap();
-    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof()), (Some(0), 0, false));
+    assert_eq!((d.remaining(), d.wire_read(), d.needs_eof(), d.is_errored(), d.can_keep_alive()), (Some(0), 0, false, false, true));
 
+    // Stacked TE & OWS matrix.
     let (strict, stacked) = (BodyConfig::new(), BodyConfig::new().with_allow_te_list(true));
     assert!(stacked.allow_te_list);
-    for &(pairs, ver, exp_strict, exp_stacked) in shared_te_and_ows_cases() {
+    type TeCase<'a> = (&'a [(&'a str, &'a [u8])], u8, Result<F, E>, Result<F, E>);
+    let te_cases: &[TeCase<'_>] = &[
+        (&[("Transfer-Encoding", b"chunked")], 1, Ok(F::Chunked), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"chunked ")], 1, Ok(F::Chunked), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"chunked\t")], 1, Ok(F::Chunked), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b" \tchunked \t")], 1, Ok(F::Chunked), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"   ")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"chunked\x0b")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Content-Length", b"5 ")], 1, Ok(F::ContentLength(5)), Ok(F::ContentLength(5))),
+        (&[("Content-Length", b"5\t ")], 1, Ok(F::ContentLength(5)), Ok(F::ContentLength(5))),
+        (&[("Content-Length", b" \t42\t ")], 1, Ok(F::ContentLength(42)), Ok(F::ContentLength(42))),
+        (&[("Content-Length", b"5 0")], 1, Err(E::MalformedContentLength), Err(E::MalformedContentLength)),
+        (&[("Content-Length", b"5\x0b")], 1, Err(E::MalformedContentLength), Err(E::MalformedContentLength)),
+        (&[("Content-Length", b"   ")], 1, Err(E::MalformedContentLength), Err(E::MalformedContentLength)),
+        (&[("Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"gzip, deflate, CHUNKED")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"x-gzip, compress, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b" gzip , \t chunked ")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"gzip, deflate"), ("Transfer-Encoding", b"compress, chunked")], 1, Err(E::FramingConflict), Ok(F::Chunked)),
+        (&[("Transfer-Encoding", b"chunked, gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"chunked"), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip, chunked, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip, deflate")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b", chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip, , chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip, chunked,")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip"), ("Transfer-Encoding", b""), ("Transfer-Encoding", b"chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"bad token, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip;q=1, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip, chunked")], 0, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Transfer-Encoding", b"gzip, chunked"), ("Content-Length", b"5")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+        (&[("Content-Length", b"5"), ("Transfer-Encoding", b"gzip, chunked")], 1, Err(E::FramingConflict), Err(E::FramingConflict)),
+    ];
+    for &(pairs, ver, exp_strict, exp_stacked) in te_cases {
         let hdrs: Vec<_> = pairs.iter().map(|&(name, value)| marbhttp_header::Header { name, value }).collect();
-        assert_eq!(framing_from_request_headers(&hdrs, ver), exp_strict);
-        assert_eq!(framing_from_request_headers_with_config(&hdrs, ver, &strict), exp_strict);
-        assert_eq!(framing_from_request_headers_with_config(&hdrs, ver, &stacked), exp_stacked);
-        assert_eq!(framing_from_response_headers_with_config(&hdrs, ver, 200, M::Other, &stacked), exp_stacked);
-        assert_eq!(BodyDecoder::from_request_headers(&hdrs, ver, strict).map(|u| u.framing()), exp_strict);
-        assert_eq!(BodyDecoder::from_request_headers(&hdrs, ver, stacked).map(|u| u.framing()), exp_stacked);
-        assert_eq!(BodyDecoder::from_response_headers(&hdrs, ver, 200, M::Other, stacked).map(|u| u.framing()), exp_stacked);
+        assert_eq!(
+            (
+                framing_from_request_headers(&hdrs, ver),
+                framing_from_request_headers_with_config(&hdrs, ver, &strict),
+                framing_from_request_headers_with_config(&hdrs, ver, &stacked),
+                framing_from_response_headers_with_config(&hdrs, ver, 200, M::Other, &stacked)
+            ),
+            (exp_strict, exp_strict, exp_stacked, exp_stacked)
+        );
+        assert_eq!(
+            (
+                BodyDecoder::from_request_headers(&hdrs, ver, strict).map(|u| u.framing()),
+                BodyDecoder::from_request_headers(&hdrs, ver, stacked).map(|u| u.framing()),
+                BodyDecoder::from_response_headers(&hdrs, ver, 200, M::Other, stacked).map(|u| u.framing())
+            ),
+            (exp_strict, exp_stacked, exp_stacked)
+        );
     }
-    let req_raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked \r\n\r\n3\r\nabc\r\n0\r\n\r\n";
-    let resp_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\t\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+    let (req_raw, resp_raw) =
+        (b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked \r\n\r\n3\r\nabc\r\n0\r\n\r\n", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\t\r\n\r\n2\r\nok\r\n0\r\n\r\n");
     let (mut req, mut resp) = (marbhttp_header::span::Request::default(), marbhttp_header::span::Response::default());
     let (hl, rhl) = (marbhttp_header::span::parse_request(req_raw, &mut req).unwrap(), marbhttp_header::span::parse_response(resp_raw, &mut resp).unwrap());
     assert_eq!((framing_from_request(req_raw, &req), framing_from_response(resp_raw, &resp, M::Other)), (Err(E::FramingConflict), Err(E::FramingConflict)));
-    assert_eq!((framing_from_request_with_config(req_raw, &req, &stacked), framing_from_response_with_config(resp_raw, &resp, M::Other, &stacked)), (Ok(F::Chunked), Ok(F::Chunked)));
-    assert_eq!(framing_from_span_headers_with_config(req_raw, &req.headers[..req.count], req.version, F::NoBody, &stacked), Ok(F::Chunked));
+    assert_eq!(
+        (
+            framing_from_request_with_config(req_raw, &req, &stacked),
+            framing_from_response_with_config(resp_raw, &resp, M::Other, &stacked),
+            framing_from_span_headers_with_config(req_raw, &req.headers[..req.count], req.version, F::NoBody, &stacked)
+        ),
+        (Ok(F::Chunked), Ok(F::Chunked), Ok(F::Chunked))
+    );
     assert_eq!(framing_from_response_headers_with_config(&[marbhttp_header::Header { name: "Transfer-Encoding", value: b"gzip, chunked" }], 1, 204, M::Other, &stacked), Ok(F::NoBody));
-    assert_eq!(drive_uni(&mut BodyDecoder::from_request(req_raw, &req, stacked).unwrap(), &req_raw[hl..], 3, false).unwrap().0, b"abc");
-    assert_eq!(drive_uni(&mut BodyDecoder::from_response(resp_raw, &resp, M::Other, stacked).unwrap(), &resp_raw[rhl..], 3, false).unwrap().0, b"ok");
-
-    // HTTP/1.0, invalid version, mixed-case headers, and TE+CL error precedence.
+    assert_eq!(
+        (
+            drive_uni(&mut BodyDecoder::from_request(req_raw, &req, stacked).unwrap(), &req_raw[hl..], 3, false).unwrap().0,
+            drive_uni(&mut BodyDecoder::from_response(resp_raw, &resp, M::Other, stacked).unwrap(), &resp_raw[rhl..], 3, false).unwrap().0
+        ),
+        (b"abc".to_vec(), b"ok".to_vec())
+    );
     let h_te_bad_cl = [marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }, marbhttp_header::Header { name: "Content-Length", value: b"abc" }];
     let h_te_big_cl = [marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }, marbhttp_header::Header { name: "Content-Length", value: b"99" }];
     let h_mixed = [marbhttp_header::Header { name: "cOnTeNt-LeNgTh", value: b" \t12\t " }];
-    assert_eq!(framing_from_request_headers(&h_te_bad_cl, 1), Err(E::MalformedContentLength));
-    assert_eq!(framing_from_request_headers_with_config(&h_te_big_cl, 1, &cfg), Err(E::BodyTooLarge));
-    assert_eq!(framing_from_request_headers(&h_mixed, 0), Ok(F::ContentLength(12)));
-    assert_eq!(framing_from_request_headers(&[], 0), Ok(F::NoBody));
-    assert_eq!(framing_from_response_headers(&[], 0, 200, M::Other), Ok(F::CloseDelimited));
-    assert_eq!(framing_from_request_headers(&h_mixed, 2), Err(E::FramingConflict));
+    assert_eq!(
+        (
+            framing_from_request_headers(&h_te_bad_cl, 1),
+            framing_from_request_headers_with_config(&h_te_big_cl, 1, &cfg),
+            framing_from_request_headers(&h_mixed, 0),
+            framing_from_request_headers(&[], 0),
+            framing_from_response_headers(&[], 0, 200, M::Other),
+            framing_from_request_headers(&h_mixed, 2)
+        ),
+        (Err(E::MalformedContentLength), Err(E::BodyTooLarge), Ok(F::ContentLength(12)), Ok(F::NoBody), Ok(F::CloseDelimited), Err(E::FramingConflict))
+    );
 }
 
 #[test]
 fn outbound_http1_body_encoder_roundtrip_and_errors() {
     assert_eq!((chunk_encoded_len(0), chunk_encoded_len(5), chunk_encoded_len(16), chunk_encoded_len(255), chunk_encoded_len(256)), (0, 10, 22, 261, 263));
-
-    // ChunkedEncoder with SliceSink (no_std stack buffer) + round-trip decode.
     let (mut stack, mut enc) = ([0u8; 128], ChunkedEncoder::new());
     let mut sink = SliceSink::new(&mut stack);
     assert_eq!(
@@ -628,24 +658,19 @@ fn outbound_http1_body_encoder_roundtrip_and_errors() {
     assert_eq!((enc.is_finished(), enc.total_payload(), enc.wire_written(), enc.write_chunk(b"x", &mut sink), enc.finish(&mut sink)), (true, 12, 48, Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished)));
     let wire = sink.as_slice();
     assert_eq!(wire, b"5\r\nhello\r\n7\r\n world!\r\n0\r\nX-Digest: sha256=ok\r\n\r\n");
-    let (decoded, consumed, trls) = drive_ch(wire, BodyConfig::new(), 7).unwrap();
-    assert_eq!((decoded.as_slice(), consumed, trls.as_slice()), (b"hello world!".as_slice(), wire.len(), b"X-Digest: sha256=ok\r\n".as_slice()));
+    assert_eq!(drive_ch(wire, BodyConfig::new(), 7).unwrap(), (b"hello world!".to_vec(), wire.len(), b"X-Digest: sha256=ok\r\n".to_vec()));
 
-    // Atomic rollback on SliceSink overflow and invalid trailers.
     let (mut small, mut trl_buf) = ([0u8; 9], [0u8; 64]);
     let (mut ss, mut ts) = (SliceSink::new(&mut small), SliceSink::new(&mut trl_buf));
     assert_eq!((encode_chunk(b"hello", &mut ss), ss.len()), (Err(EncodeError::SinkOverflow), 0));
     for (n, v, err) in [(b"".as_slice(), b"v".as_slice(), EncodeError::InvalidTrailerName), (b"Bad Name", b"v", EncodeError::InvalidTrailerName), (b"X-Bad", b"val\r\nInject: 1", EncodeError::InvalidTrailerValue)] {
         assert_eq!((encode_chunk_end_with_trailers([(n, v)], &mut ts), ts.len()), (Err(err), 0));
     }
-
-    // ClEncoder exact length enforcement (no_std SliceSink).
     let (mut cl_raw, mut cl) = ([0u8; 32], ClEncoder::new(5));
     let mut out = SliceSink::new(&mut cl_raw);
     assert_eq!((cl.write(b"", &mut out), cl.write(b"hel", &mut out), cl.remaining(), cl.total_written(), cl.is_finished()), (Ok(0), Ok(3), 2, 3, false));
     assert_eq!((cl.finish(), cl.write(b"lo!", &mut out), cl.write(b"lo", &mut out), cl.finish(), out.as_slice()), (Err(EncodeError::IncompleteBody), Err(EncodeError::LengthOverflow), Ok(2), Ok(()), b"hello".as_slice()));
 
-    // Unified BodyEncoder across all 4 Framing modes + reset + finish edge cases.
     let (mut be, mut buf_raw) = (BodyEncoder::new(F::NoBody), [0u8; 64]);
     let mut buf = SliceSink::new(&mut buf_raw);
     assert_eq!((be.framing(), be.is_finished(), be.write(b"x", &mut buf)), (F::NoBody, true, Err(EncodeError::LengthOverflow)));
@@ -674,18 +699,72 @@ fn outbound_http1_body_encoder_roundtrip_and_errors() {
         (Ok(8), Ok(0), Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished), b"eof-data".as_slice())
     );
 
-    // Zero-copy VectoredChunk framing helper + ChunkedEncoder::frame_chunk.
-    let (empty_v, mut venc) = (frame_chunk_vectored(b""), ChunkedEncoder::new());
-    assert!(empty_v.is_empty() && empty_v.wire_len() == 0 && empty_v.slices() == [b"".as_slice(), b"", b""]);
+    // Zero-copy VectoredChunk + coalesced final chunk + unified BodyEncoder vectored framing.
+    let (empty_v, fin_empty, fin_pay, mut venc) = (frame_chunk_vectored(b""), frame_final_chunk_vectored(b""), frame_final_chunk_vectored(b"bye"), ChunkedEncoder::new());
+    assert!(empty_v.is_empty() && !empty_v.is_final() && empty_v.wire_len() == 0 && empty_v.slices() == [b"".as_slice(), b"", b""]);
+    assert!(fin_empty.is_final() && fin_empty.slices() == [b"".as_slice(), b"", b"0\r\n\r\n"] && fin_empty.wire_len() == 5);
+    assert!(fin_pay.is_final() && fin_pay.slices() == [b"3\r\n".as_slice(), b"bye", b"\r\n0\r\n\r\n"] && fin_pay.wire_len() == 13);
     let v1 = venc.frame_chunk(b"hello world").unwrap();
     assert_eq!((v1.prefix(), v1.payload(), v1.suffix(), v1.wire_len(), venc.total_payload(), venc.wire_written()), (b"b\r\n".as_slice(), b"hello world".as_slice(), b"\r\n".as_slice(), 16, 11, 16));
+    let vf = venc.frame_final_chunk(b"!").unwrap();
+    assert_eq!(
+        (vf.slices(), vf.wire_len(), vf.is_final(), venc.is_finished(), venc.total_payload(), venc.wire_written(), venc.frame_chunk(b"x")),
+        ([b"1\r\n".as_slice(), b"!", b"\r\n0\r\n\r\n"], 11, true, true, 12, 27, Err(EncodeError::AlreadyFinished))
+    );
     #[cfg(feature = "std")]
     {
         use std::io::Write;
-        let (mut vw, mut vec_sink) = (Vec::new(), Vec::new());
-        assert_eq!((vw.write_vectored(&v1.io_slices()).unwrap(), vw.as_slice()), (16, b"b\r\nhello world\r\n".as_slice()));
-        venc.finish_with_trailers([], &mut vec_sink).unwrap();
-        assert_eq!(vec_sink, b"0\r\n\r\n");
+        let mut vw = Vec::new();
+        assert_eq!((vw.write_vectored(&v1.io_slices()).unwrap(), vw.write_vectored(&vf.io_slices()).unwrap()), (16, 11));
+        assert_eq!(drive_ch(&vw, BodyConfig::new(), 5).unwrap().0, b"hello world!");
+    }
+    be.reset(F::Chunked);
+    let bvf = be.frame_final_chunk(b"done").unwrap();
+    assert_eq!((bvf.slices(), be.is_finished(), be.total_payload(), be.wire_written()), ([b"4\r\n".as_slice(), b"done", b"\r\n0\r\n\r\n"], true, 4, 14));
+    be.reset(F::ContentLength(5));
+    assert_eq!(
+        (be.frame_chunk(b"he").unwrap().slices(), be.frame_final_chunk(b"l"), be.frame_final_chunk(b"llo").unwrap().slices(), be.is_finished()),
+        ([b"".as_slice(), b"he", b""], Err(EncodeError::IncompleteBody), [b"".as_slice(), b"llo", b""], true)
+    );
+    be.reset(F::CloseDelimited);
+    assert_eq!(
+        (be.frame_chunk(b"ab").unwrap().slices(), be.frame_final_chunk(b"cd").unwrap().slices(), be.is_finished(), be.frame_chunk(b"e")),
+        ([b"".as_slice(), b"ab", b""], [b"".as_slice(), b"cd", b""], true, Err(EncodeError::AlreadyFinished))
+    );
+    be.reset(F::NoBody);
+    assert_eq!((be.frame_chunk(b"x"), be.frame_final_chunk(b"").unwrap().wire_len(), be.frame_final_chunk(b"")), (Err(EncodeError::LengthOverflow), 0, Err(EncodeError::AlreadyFinished)));
+
+    // Outbound RFC 9112 framing derivation (preventing HTTP/1.0 chunked and invalid combinations).
+    for &(ver, status, method, cl, exp) in &[
+        (1u8, 200u16, M::Other, None, Ok(F::Chunked)),
+        (0, 200, M::Other, None, Ok(F::CloseDelimited)),
+        (0, 200, M::Other, Some(5), Ok(F::ContentLength(5))),
+        (1, 200, M::Other, Some(5), Ok(F::ContentLength(5))),
+        (1, 100, M::Other, None, Ok(F::NoBody)),
+        (1, 100, M::Other, Some(0), Err(EncodeError::InvalidFraming)),
+        (1, 204, M::Other, None, Ok(F::NoBody)),
+        (1, 204, M::Other, Some(5), Err(EncodeError::InvalidFraming)),
+        (1, 304, M::Other, Some(9), Ok(F::NoBody)),
+        (1, 200, M::Head, Some(9), Ok(F::NoBody)),
+        (1, 200, M::Connect, Some(9), Ok(F::NoBody)),
+        (1, 407, M::Connect, Some(9), Ok(F::ContentLength(9))),
+        (2, 200, M::Other, None, Err(EncodeError::InvalidFraming)),
+        (1, 99, M::Other, None, Err(EncodeError::InvalidFraming)),
+        (1, 1000, M::Other, None, Err(EncodeError::InvalidFraming)),
+    ] {
+        assert_eq!((outbound_response_framing(ver, status, method, cl), BodyEncoder::for_response(ver, status, method, cl).map(|e| e.framing())), (exp, exp));
+    }
+    for &(ver, cl, ch, exp) in &[
+        (1u8, None, true, Ok(F::Chunked)),
+        (0, None, true, Err(EncodeError::InvalidFraming)),
+        (1, Some(5), true, Err(EncodeError::InvalidFraming)),
+        (1, Some(5), false, Ok(F::ContentLength(5))),
+        (0, Some(5), false, Ok(F::ContentLength(5))),
+        (1, None, false, Ok(F::NoBody)),
+        (0, None, false, Ok(F::NoBody)),
+        (2, None, false, Err(EncodeError::InvalidFraming)),
+    ] {
+        assert_eq!((outbound_request_framing(ver, cl, ch), BodyEncoder::for_request(ver, cl, ch).map(|e| e.framing())), (exp, exp));
     }
     for e in [
         EncodeError::SinkOverflow,
@@ -695,6 +774,7 @@ fn outbound_http1_body_encoder_roundtrip_and_errors() {
         EncodeError::InvalidTrailerName,
         EncodeError::InvalidTrailerValue,
         EncodeError::ForbiddenTrailer,
+        EncodeError::InvalidFraming,
     ] {
         assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
     }
