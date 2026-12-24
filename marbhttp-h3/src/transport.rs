@@ -18,6 +18,7 @@ use crate::varint::varint_len;
 compact_items! {
     const FRAME_HEADER_OVERHEAD: usize = 16; const MAX_QPACK_DECODER_BUF: usize = 1024;
     const OUT_PHASE_INFO: u8 = 1; const OUT_PHASE_HEADERS: u8 = 2; const OUT_PHASE_FINISHED: u8 = 3;
+    #[derive(Clone, Copy, Debug, Default)] struct OutStreamState { phase: u8, expected_body: Option<u64>, sent_body: u64 }
     #[derive(Clone, Debug, Default)] struct CursorBuf { buf: Vec<u8>, pos: usize }
     impl CursorBuf {
         #[inline] fn as_slice(&self) -> &[u8] { &self.buf[self.pos..] } #[inline] fn len(&self) -> usize { self.buf.len() - self.pos } #[inline] fn is_empty(&self) -> bool { self.pos == self.buf.len() } #[inline] fn clear(&mut self) { self.buf.clear(); self.pos = 0; }
@@ -59,7 +60,7 @@ compact_items! {
             match transport.send_bidi_stream(sid, slice, *pending_fin) { Ok(0) => Ok((0, false)), Ok(n) => { let adv = n.min(slice.len()); if *pending_fin && adv == slice.len() { *pending_fin = false; } buf.consume(adv); Ok((adv, true)) } Err(e) => Err(Self::map_tx_err(transport, e)) }
         }
         fn flush_entry<T: QuicTransport>(transport: &mut T, sid: u64, buf: &mut CursorBuf, pending_fin: &mut bool) -> Result<usize, H3Error> { let mut total = 0usize; while !buf.is_empty() || *pending_fin { let (adv, progressed) = Self::flush_step(transport, sid, buf, pending_fin)?; total += adv; if !progressed { break; } } Ok(total) }
-        fn flush_all<T: QuicTransport>(&mut self, transport: &mut T, conn: &mut H3Connection, out_phase: &mut IntMap<u8>) -> Result<usize, H3Error> {
+        fn flush_all<T: QuicTransport>(&mut self, transport: &mut T, conn: &mut H3Connection, out_state: &mut IntMap<OutStreamState>) -> Result<usize, H3Error> {
             if self.entries.is_empty() { return Ok(0); } let (mut total, mut first_err) = (0usize, None); self.stalled_buf.clear();
             while let Some(u) = self.prio.highest_urgency() {
                 let Some((sid, mut entry)) = self.pop_prio(u) else { break; };
@@ -68,7 +69,7 @@ compact_items! {
                 let remaining = !entry.buf.is_empty() || entry.fin;
                 match step {
                     Ok((n, progressed)) => { total += n; if remaining { self.insert_entry(sid, entry); if progressed { self.push_prio(u, sid); } else { self.stalled_buf.push((u as u8, sid)); } } else if had_fin { conn.clear_stream_priority(sid); } }
-                    Err(e) if e.is_stream_error() => { out_phase.remove(sid); conn.reset_request_stream(sid); let _ = conn.encoder_mut().apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(sid)); if first_err.is_none() { first_err = Some(e); } }
+                    Err(e) if e.is_stream_error() => { out_state.remove(sid); conn.reset_request_stream(sid); let _ = conn.encoder_mut().apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(sid)); if first_err.is_none() { first_err = Some(e); } }
                     Err(e) => { if remaining { self.insert_entry(sid, entry); self.stalled_buf.push((u as u8, sid)); } first_err = Some(e); break; }
                 }
             }
@@ -97,10 +98,11 @@ doc_enum! {
 }
 
 macro_rules! define_send_hdr_methods {
-    ($($doc:literal => $fn_name:ident($(@role $role:ident,)? $($arg:ident: $ty:ty),+) => ($body_expr:expr, $fin_expr:expr, $is_trl:expr, $is_info:expr, $enc_m:ident, $hdr_arg:ident);)*) => {
+    ($($doc:literal => $fn_name:ident($(@role $role:ident,)? $($arg:ident: $ty:ty),+) => ($body_expr:expr, $fin_expr:expr, $is_trl:expr, $enc_m:ident, $hdr_arg:ident);)*) => {
         $(#[doc = $doc] pub fn $fn_name<T: QuicTransport>(&mut self, transport: &mut T, stream_id: u64, $($arg: $ty),+) -> Result<usize, H3Error> {
             $(bail_if!(self.conn.role() != H3Role::$role, H3Error::FrameUnexpected);)?
-            self.send_headers_inner(transport, stream_id, $body_expr, ($fin_expr, $is_trl, ($is_info)(self.conn.role())), |c, w, e| c.$enc_m(stream_id, $hdr_arg, w, e))
+            let (body, fin) = ($body_expr, $fin_expr); let blen = body.map_or(0, <[u8]>::len);
+            self.send_headers_inner(transport, stream_id, body, (fin, $is_trl), |c, w, e| c.$enc_m(stream_id, $hdr_arg, blen, fin, w, e))
         })*
     };
 }
@@ -123,7 +125,7 @@ compact_items! {
     #[derive(Clone, Debug)] pub struct H3TransportDriver {
         conn: H3Connection, unknown_uni_streams: IntSet, pending_uni_types: IntMap<([u8; 8], u8)>,
         control_buf: CursorBuf, qpack_enc_buf: CursorBuf, qpack_dec_buf: CursorBuf,
-        bidi_in: BidiInTable, bidi_out: BidiOutQueue, bidi_out_phase: IntMap<u8>, finished_out_order: VecDeque<u64>, active_out_order: VecDeque<u64>,
+        bidi_in: BidiInTable, bidi_out: BidiOutQueue, bidi_out_state: IntMap<OutStreamState>, finished_out_order: VecDeque<u64>, active_out_order: VecDeque<u64>,
         pending_control_out: CursorBuf, pending_encoder_out: CursorBuf, pending_decoder_out: CursorBuf,
         unblocked_buf: Vec<u64>, tx_wire_buf: Vec<u8>, tx_enc_buf: Vec<u8>,
         local_control_stream_id: Option<u64>, local_qpack_encoder_stream_id: Option<u64>, local_qpack_encoder_opened: bool,
@@ -131,7 +133,7 @@ compact_items! {
     }
 
     impl H3TransportDriver {
-        #[doc = "Wraps an [`H3Connection`] in a transport driver."] pub fn new(conn: H3Connection) -> Self { Self { conn, unknown_uni_streams: IntSet::new(), pending_uni_types: IntMap::new(), control_buf: CursorBuf::default(), qpack_enc_buf: CursorBuf::default(), qpack_dec_buf: CursorBuf::default(), bidi_in: BidiInTable::default(), bidi_out: BidiOutQueue::default(), bidi_out_phase: IntMap::new(), finished_out_order: VecDeque::new(), active_out_order: VecDeque::new(), pending_control_out: CursorBuf::default(), pending_encoder_out: CursorBuf::default(), pending_decoder_out: CursorBuf::default(), unblocked_buf: Vec::new(), tx_wire_buf: Vec::new(), tx_enc_buf: Vec::new(), local_control_stream_id: None, local_qpack_encoder_stream_id: None, local_qpack_encoder_opened: false, local_qpack_decoder_stream_id: None, local_qpack_decoder_opened: false } }
+        #[doc = "Wraps an [`H3Connection`] in a transport driver."] pub fn new(conn: H3Connection) -> Self { Self { conn, unknown_uni_streams: IntSet::new(), pending_uni_types: IntMap::new(), control_buf: CursorBuf::default(), qpack_enc_buf: CursorBuf::default(), qpack_dec_buf: CursorBuf::default(), bidi_in: BidiInTable::default(), bidi_out: BidiOutQueue::default(), bidi_out_state: IntMap::new(), finished_out_order: VecDeque::new(), active_out_order: VecDeque::new(), pending_control_out: CursorBuf::default(), pending_encoder_out: CursorBuf::default(), pending_decoder_out: CursorBuf::default(), unblocked_buf: Vec::new(), tx_wire_buf: Vec::new(), tx_enc_buf: Vec::new(), local_control_stream_id: None, local_qpack_encoder_stream_id: None, local_qpack_encoder_opened: false, local_qpack_decoder_stream_id: None, local_qpack_decoder_opened: false } }
         pub_getters! {
             "Returns a shared reference to the underlying [`H3Connection`]." => pub const fn connection(&self) -> &H3Connection { &self.conn };
             "Returns the configured local Control stream ID, if set." => pub const fn local_control_stream_id(&self) -> Option<u64> { self.local_control_stream_id };
@@ -152,7 +154,7 @@ compact_items! {
             "Sets the local QPACK encoder unidirectional stream ID used to flush dynamic table instructions." => pub fn set_local_qpack_encoder_stream(&mut self, stream_id: u64) { if self.local_qpack_encoder_stream_id != Some(stream_id) { self.local_qpack_encoder_stream_id = Some(stream_id); self.local_qpack_encoder_opened = false; self.pending_encoder_out.clear(); self.tx_enc_buf.clear(); } };
             "Sets the local QPACK decoder unidirectional stream ID used to flush `SectionAck` / `StreamCancellation`." => pub fn set_local_qpack_decoder_stream(&mut self, stream_id: u64) { if self.local_qpack_decoder_stream_id != Some(stream_id) { self.local_qpack_decoder_stream_id = Some(stream_id); self.local_qpack_decoder_opened = false; self.pending_decoder_out.clear(); } };
             "Returns a mutable reference to the underlying [`H3Connection`]." => pub fn connection_mut(&mut self) -> &mut H3Connection { &mut self.conn };
-            "Releases buffered bytes and connection state for a reset bidirectional request stream." => pub fn reset_bidi_stream(&mut self, stream_id: u64) { self.bidi_in.remove(stream_id); self.bidi_out.remove(stream_id); self.bidi_out_phase.remove(stream_id); self.conn.reset_request_stream(stream_id); };
+            "Releases buffered bytes and connection state for a reset bidirectional request stream." => pub fn reset_bidi_stream(&mut self, stream_id: u64) { self.bidi_in.remove(stream_id); self.bidi_out.remove(stream_id); self.bidi_out_state.remove(stream_id); self.conn.reset_request_stream(stream_id); };
         }
 
         #[inline] fn release_uni_stream(&mut self, sid: u64) { self.unknown_uni_streams.remove(sid); self.pending_uni_types.remove(sid); }
@@ -162,20 +164,24 @@ compact_items! {
             let mut total = Self::flush_uni_queue(transport, sid, queue)?; if !queue.is_empty() { queue.append(data, max_buf)?; return Ok(total); }
             let mut sent = 0usize; while sent < data.len() { match transport.send_uni_stream(sid, &data[sent..]) { Ok(0) => { queue.append(&data[sent..], max_buf)?; break; } Ok(n) => { let a = n.min(data.len() - sent); sent += a; total += a; } Err(_) => return Err(H3Error::ConnectionClosed) } } Ok(total)
         }
-        #[inline] fn on_bidi_stream_stopped(&mut self, sid: u64) { self.bidi_out_phase.remove(sid); self.conn.reset_request_stream(sid); let _ = self.conn.encoder_mut().apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(sid)); }
-        #[cfg(feature = "tokio-quiche")] fn clear_on_close(&mut self) { self.unknown_uni_streams.clear(); self.pending_uni_types.clear(); self.control_buf.clear(); self.qpack_enc_buf.clear(); self.qpack_dec_buf.clear(); self.bidi_in = BidiInTable::default(); self.bidi_out = BidiOutQueue::default(); self.bidi_out_phase.clear(); self.finished_out_order.clear(); self.active_out_order.clear(); self.pending_control_out.clear(); self.pending_encoder_out.clear(); self.pending_decoder_out.clear(); self.tx_enc_buf.clear(); }
-        #[inline] fn record_out_phase(&mut self, sid: u64, phase: u8) {
-            let prev = self.bidi_out_phase.insert(sid, phase); let cap = self.conn.metadata_cap();
-            if phase == OUT_PHASE_FINISHED { self.finished_out_order.push_back(sid); } else if prev.is_none() { self.active_out_order.push_back(sid); }
-            while self.finished_out_order.len() > cap || (self.bidi_out_phase.len() > cap && !self.finished_out_order.is_empty()) {
-                if let Some(old) = self.finished_out_order.pop_front() && old != sid && self.bidi_out_phase.get(old) == Some(&OUT_PHASE_FINISHED) { self.bidi_out_phase.remove(old); }
+        #[inline] fn on_bidi_stream_stopped(&mut self, sid: u64) { self.bidi_out_state.remove(sid); self.conn.reset_request_stream(sid); let _ = self.conn.encoder_mut().apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(sid)); }
+        #[cfg(feature = "tokio-quiche")] fn clear_on_close(&mut self) { self.unknown_uni_streams.clear(); self.pending_uni_types.clear(); self.control_buf.clear(); self.qpack_enc_buf.clear(); self.qpack_dec_buf.clear(); self.bidi_in = BidiInTable::default(); self.bidi_out = BidiOutQueue::default(); self.bidi_out_state.clear(); self.finished_out_order.clear(); self.active_out_order.clear(); self.pending_control_out.clear(); self.pending_encoder_out.clear(); self.pending_decoder_out.clear(); self.tx_enc_buf.clear(); }
+        #[inline] fn record_out_state(&mut self, sid: u64, st: OutStreamState) {
+            let prev = self.bidi_out_state.insert(sid, st); let cap = self.conn.metadata_cap();
+            if st.phase == OUT_PHASE_FINISHED { self.finished_out_order.push_back(sid); } else if prev.is_none() { self.active_out_order.push_back(sid); }
+            while self.finished_out_order.len() > cap || (self.bidi_out_state.len() > cap && !self.finished_out_order.is_empty()) {
+                if let Some(old) = self.finished_out_order.pop_front() && old != sid && self.bidi_out_state.get(old).is_some_and(|s| s.phase == OUT_PHASE_FINISHED) { self.bidi_out_state.remove(old); }
             }
-            while self.bidi_out_phase.len() > cap || self.active_out_order.len() > cap.saturating_mul(2) {
+            while self.bidi_out_state.len() > cap || self.active_out_order.len() > cap.saturating_mul(2) {
                 let Some(old) = self.active_out_order.pop_front() else { break; };
-                if old != sid && self.bidi_out_phase.get(old).is_some_and(|&p| p != OUT_PHASE_FINISHED) && self.bidi_out_phase.len() > cap { self.bidi_out_phase.remove(old); }
+                if old != sid && self.bidi_out_state.get(old).is_some_and(|s| s.phase != OUT_PHASE_FINISHED) && self.bidi_out_state.len() > cap { self.bidi_out_state.remove(old); }
             }
         }
-        #[inline] fn is_info_status<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(role: H3Role, headers: I) -> bool { role == H3Role::Server && headers.into_iter().next().is_some_and(|(k, v)| k == b":status" && v.len() == 3 && v[0] == b'1') }
+        #[inline] fn data_frames_wire_len(body_len: usize, max_payload: usize) -> Result<usize, H3Error> {
+            if body_len == 0 { return Ok(0); } bail_if!(max_payload == 0, H3Error::FrameTooLarge); let (full, rem) = (body_len / max_payload, body_len % max_payload);
+            let mut total = if full > 0 { full.checked_mul(1usize.saturating_add(varint_len(max_payload as u64).ok_or(H3Error::FrameTooLarge)?).saturating_add(max_payload)).ok_or(H3Error::FrameTooLarge)? } else { 0 };
+            if rem > 0 { total = total.checked_add(1usize.saturating_add(varint_len(rem as u64).ok_or(H3Error::FrameTooLarge)?).saturating_add(rem)).ok_or(H3Error::FrameTooLarge)?; } Ok(total)
+        }
         fn send_or_queue_bidi_parts<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, head: &[u8], tail: &[u8], fin: bool, error_on_zero_fresh: bool) -> Result<usize, H3Error> {
             let (max_q, urgency, total_len, mut prior_flushed) = (self.max_total_stream_buf(), self.conn.stream_priority(sid).urgency, head.len().saturating_add(tail.len()), 0usize);
             if let Some(mut entry) = self.bidi_out.take_unlinked(sid) {
@@ -213,7 +219,7 @@ compact_items! {
             if let Some(id) = self.local_control_stream_id { total += Self::flush_uni_queue(transport, id, &mut self.pending_control_out)?; }
             if let Some(id) = self.local_qpack_encoder_stream_id { total += Self::flush_uni_queue(transport, id, &mut self.pending_encoder_out)?; }
             if self.local_qpack_decoder_stream_id.is_some() { total += self.flush_decoder_out_inner(transport)?; }
-            Ok(total + self.bidi_out.flush_all(transport, &mut self.conn, &mut self.bidi_out_phase)?)
+            Ok(total + self.bidi_out.flush_all(transport, &mut self.conn, &mut self.bidi_out_state)?)
         }
         fn flush_decoder_out_inner<T: QuicTransport>(&mut self, transport: &mut T) -> Result<usize, H3Error> {
             let Some(id) = self.local_qpack_decoder_stream_id else { return Ok(0) };
@@ -310,7 +316,7 @@ compact_items! {
                 TransportEvent::UniStreamClosed { stream_id } => self.conn.close_uni_stream(stream_id).map(|()| self.release_uni_stream(stream_id)),
                 TransportEvent::UniStreamData { stream_id, data, fin } => self.handle_uni_data(transport, stream_id, data, fin, &mut on_event).and_then(|()| self.flush_decoder_out(transport)),
                 TransportEvent::BidiStreamData { stream_id, data, fin } => { err_stream_id = Some(stream_id); self.handle_bidi_data(stream_id, data, fin, &mut on_event) }
-                TransportEvent::BidiStreamReset { stream_id, error_code } => { self.bidi_in.remove(stream_id); self.bidi_out.remove(stream_id); self.bidi_out_phase.remove(stream_id); let ev = self.conn.on_stream_reset(stream_id, error_code); on_event(ev, &self.conn); self.flush_decoder_out(transport) }
+                TransportEvent::BidiStreamReset { stream_id, error_code } => { self.bidi_in.remove(stream_id); self.bidi_out.remove(stream_id); self.bidi_out_state.remove(stream_id); let ev = self.conn.on_stream_reset(stream_id, error_code); on_event(ev, &self.conn); self.flush_decoder_out(transport) }
                 TransportEvent::Datagram { data } => self.conn.feed_datagram(data).map(|ev| on_event(ev, &self.conn)),
                 TransportEvent::HandshakeAlpn { alpn } => self.conn.lifecycle_mut().on_handshake_alpn(alpn),
                 TransportEvent::HandshakeConfirmed => self.conn.lifecycle_mut().confirm_handshake(),
@@ -353,44 +359,49 @@ compact_items! {
             Self::send_or_queue_uni(transport, id, &mut self.pending_encoder_out, &self.tx_enc_buf, cap)?;
             self.local_qpack_encoder_opened = true; self.tx_enc_buf.clear(); Ok(())
         }
-        fn send_headers_inner<T: QuicTransport, F: FnOnce(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<usize, H3Error>>(&mut self, transport: &mut T, sid: u64, body: Option<&[u8]>, (fin, is_trailers, is_info): (bool, bool, bool), encode: F) -> Result<usize, H3Error> {
+        fn send_headers_inner<T: QuicTransport, F: FnOnce(&mut H3Connection, &mut BoundedVecSink<'_>, Option<&mut Vec<u8>>) -> Result<(usize, Option<u64>, bool), H3Error>>(&mut self, transport: &mut T, sid: u64, body: Option<&[u8]>, (fin, is_trailers): (bool, bool), encode: F) -> Result<usize, H3Error> {
             const SMALL_COALESCE_LIMIT: usize = 256;
             bail_if!(self.conn.lifecycle().is_closed(), H3Error::ConnectionClosed); bail_if!(self.conn.lifecycle().app_data_level().is_none(), H3Error::InvalidEncryptionState);
             bail_if!((sid & 0x03) != 0x00, H3Error::IdError); bail_if!(self.bidi_out.has_queued_fin(sid), H3Error::FrameUnexpected);
-            let phase = self.bidi_out_phase.get(sid).copied().unwrap_or(0);
-            if is_trailers { bail_if!(phase != OUT_PHASE_HEADERS, H3Error::FrameUnexpected); } else { bail_if!(phase == OUT_PHASE_FINISHED || phase == OUT_PHASE_HEADERS || (is_info && (fin || body.is_some_and(|b| !b.is_empty()))), H3Error::FrameUnexpected); }
-            let body_len = body.map_or(0, <[u8]>::len); bail_if!(body_len > self.conn.config().max_frame_payload_size, H3Error::FrameTooLarge);
+            let st = self.bidi_out_state.get(sid).copied().unwrap_or_default();
+            if is_trailers { bail_if!(st.phase != OUT_PHASE_HEADERS, H3Error::FrameUnexpected); if let Some(exp) = st.expected_body { bail_if!(st.sent_body != exp, H3Error::ContentLengthMismatch); } }
+            else { bail_if!(st.phase == OUT_PHASE_FINISHED || st.phase == OUT_PHASE_HEADERS, H3Error::FrameUnexpected); }
+            let (body_len, max_payload) = (body.map_or(0, <[u8]>::len), self.conn.config().max_frame_payload_size);
             if !self.bidi_out.entries.contains_key(sid) { bail_if!(self.bidi_out.len() >= self.conn.metadata_cap(), H3Error::MaxConcurrentStreamsExceeded); }
-            let avail = self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes());
-            let data_wire_len = if body_len == 0 { 0 } else { 1usize.saturating_add(varint_len(body_len as u64).ok_or(H3Error::FrameTooLarge)?).saturating_add(body_len) };
+            let (avail, data_wire_len) = (self.max_total_stream_buf().saturating_sub(self.buffered_stream_bytes()), Self::data_frames_wire_len(body_len, max_payload)?);
             bail_if!(data_wire_len > avail, H3Error::FrameTooLarge);
             let (max_hdr_wire, prev_enc_len) = (avail - data_wire_len, self.tx_enc_buf.len());
             let enc_id = self.prepare_qpack_encoder_stream(); self.tx_wire_buf.clear();
             let enc_res = { let mut sink = BoundedVecSink { buf: &mut self.tx_wire_buf, limit: max_hdr_wire }; encode(&mut self.conn, &mut sink, enc_id.map(|_| &mut self.tx_enc_buf)) };
-            if let Err(e) = enc_res { if prev_enc_len == 0 && !self.local_qpack_encoder_opened && self.tx_enc_buf.len() <= 1 { self.tx_enc_buf.clear(); } return Err(if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e }); }
-            let tail = match body.filter(|p| !p.is_empty()) { Some(p) if p.len() <= SMALL_COALESCE_LIMIT => { self.conn.encode_data(p, &mut self.tx_wire_buf)?; &[] } Some(p) => { H3FrameHeader { frame_type: H3FrameType::Data, length: p.len() as u64 }.encode(&mut self.tx_wire_buf)?; p } None => &[] };
+            let (_, expected_body, is_info) = match enc_res { Ok(v) => v, Err(e) => { if prev_enc_len == 0 && !self.local_qpack_encoder_opened && self.tx_enc_buf.len() <= 1 { self.tx_enc_buf.clear(); } return Err(if e == H3Error::BufferTooSmall { H3Error::FrameTooLarge } else { e }); } };
+            let tail = match body.filter(|p| !p.is_empty()) { Some(p) if p.len() <= SMALL_COALESCE_LIMIT || p.len() > max_payload => { self.conn.encode_data(p, &mut self.tx_wire_buf)?; &[] } Some(p) => { H3FrameHeader { frame_type: H3FrameType::Data, length: p.len() as u64 }.encode(&mut self.tx_wire_buf)?; p } None => &[] };
             let wire = core::mem::take(&mut self.tx_wire_buf); let res = self.send_or_queue_bidi_parts(transport, sid, &wire, tail, fin, false); self.tx_wire_buf = wire; let sent = res?;
             self.flush_qpack_encoder_stream(transport, enc_id)?;
-            self.record_out_phase(sid, if fin || is_trailers { OUT_PHASE_FINISHED } else if is_info { OUT_PHASE_INFO } else { OUT_PHASE_HEADERS }); Ok(sent)
+            let phase = if fin || is_trailers { OUT_PHASE_FINISHED } else if is_info { OUT_PHASE_INFO } else { OUT_PHASE_HEADERS };
+            self.record_out_state(sid, OutStreamState { phase, expected_body: if is_trailers || is_info { None } else { expected_body }, sent_body: body_len as u64 }); Ok(sent)
         }
         define_send_hdr_methods! {
-            "Encodes and sends a `HEADERS` frame on bidirectional `stream_id`." => send_headers(headers: &[(&[u8], &[u8])], fin: bool) => (None, fin, false, |r| Self::is_info_status(r, headers.iter().copied()), encode_headers, headers);
-            "Encodes and sends a `HEADERS` frame on bidirectional `stream_id` with per-header [`IndexingMode`] controls." => send_headers_with_modes(headers: &[(&[u8], &[u8], IndexingMode)], fin: bool) => (None, fin, false, |r| Self::is_info_status(r, headers.iter().map(|&(k, v, _)| (k, v))), encode_headers_with_modes, headers);
-            "Encodes an HTTP/3 request (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (client role only)." => send_request(@role Client, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, |_| false, encode_headers, headers);
-            "Encodes an HTTP/3 request with per-header [`IndexingMode`] controls and sends it on `stream_id` (client role only)." => send_request_with_modes(@role Client, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, |_| false, encode_headers_with_modes, headers);
-            "Encodes an HTTP/3 response (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (server role only)." => send_response(@role Server, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, |r| Self::is_info_status(r, headers.iter().copied()), encode_headers, headers);
-            "Encodes an HTTP/3 response with per-header [`IndexingMode`] controls and sends it on `stream_id` (server role only)." => send_response_with_modes(@role Server, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, |r| Self::is_info_status(r, headers.iter().map(|&(k, v, _)| (k, v))), encode_headers_with_modes, headers);
-            "Sends a trailing `HEADERS` frame on `stream_id` with `FIN = true`." => send_trailers(trailers: &[(&[u8], &[u8])]) => (None, true, true, |_| false, encode_trailers, trailers);
-            "Sends a trailing `HEADERS` frame on `stream_id` with per-header [`IndexingMode`] controls and `FIN = true`." => send_trailers_with_modes(trailers: &[(&[u8], &[u8], IndexingMode)]) => (None, true, true, |_| false, encode_trailers_with_modes, trailers);
+            "Encodes and sends a `HEADERS` frame on bidirectional `stream_id`." => send_headers(headers: &[(&[u8], &[u8])], fin: bool) => (None, fin, false, encode_headers_checked, headers);
+            "Encodes and sends a `HEADERS` frame on bidirectional `stream_id` with per-header [`IndexingMode`] controls." => send_headers_with_modes(headers: &[(&[u8], &[u8], IndexingMode)], fin: bool) => (None, fin, false, encode_headers_with_modes_checked, headers);
+            "Encodes an HTTP/3 request (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (client role only)." => send_request(@role Client, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
+            "Encodes an HTTP/3 request with per-header [`IndexingMode`] controls and sends it on `stream_id` (client role only)." => send_request_with_modes(@role Client, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_with_modes_checked, headers);
+            "Encodes an HTTP/3 response (`HEADERS` frame plus optional `DATA` frame) and sends it on `stream_id` (server role only)." => send_response(@role Server, headers: &[(&[u8], &[u8])], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_checked, headers);
+            "Encodes an HTTP/3 response with per-header [`IndexingMode`] controls and sends it on `stream_id` (server role only)." => send_response_with_modes(@role Server, headers: &[(&[u8], &[u8], IndexingMode)], body: Option<&[u8]>, fin: bool) => (body, fin, false, encode_headers_with_modes_checked, headers);
+            "Sends a trailing `HEADERS` frame on `stream_id` with `FIN = true`." => send_trailers(trailers: &[(&[u8], &[u8])]) => (None, true, true, encode_trailers_checked, trailers);
+            "Sends a trailing `HEADERS` frame on `stream_id` with per-header [`IndexingMode`] controls and `FIN = true`." => send_trailers_with_modes(trailers: &[(&[u8], &[u8], IndexingMode)]) => (None, true, true, encode_trailers_with_modes_checked, trailers);
         }
-        #[doc = "Sends a streaming `DATA` frame chunk on `stream_id` without copying `payload` into an intermediate heap staging buffer."] pub fn send_data<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> {
+        #[doc = "Sends a streaming `DATA` frame chunk (auto-chunked to `max_frame_payload_size`) on `stream_id` without copying single-frame payloads into an intermediate heap staging buffer."] pub fn send_data<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, payload: &[u8], fin: bool) -> Result<usize, H3Error> {
             const SMALL_COALESCE_LIMIT: usize = 256;
-            bail_if!(self.conn.lifecycle().is_closed(), H3Error::ConnectionClosed); bail_if!(self.conn.lifecycle().app_data_level().is_none(), H3Error::InvalidEncryptionState);
-            bail_if!((sid & 0x03) != 0x00, H3Error::IdError); bail_if!(self.bidi_out_phase.get(sid).copied() != Some(OUT_PHASE_HEADERS), H3Error::FrameUnexpected); bail_if!(payload.len() > self.conn.config().max_frame_payload_size, H3Error::FrameTooLarge);
+            bail_if!(self.conn.lifecycle().is_closed(), H3Error::ConnectionClosed); bail_if!(self.conn.lifecycle().app_data_level().is_none(), H3Error::InvalidEncryptionState); bail_if!((sid & 0x03) != 0x00, H3Error::IdError);
+            let mut st = self.bidi_out_state.get(sid).copied().unwrap_or_default(); bail_if!(st.phase != OUT_PHASE_HEADERS, H3Error::FrameUnexpected);
+            let next_sent = st.sent_body.checked_add(payload.len() as u64).ok_or(H3Error::ContentLengthMismatch)?;
+            if let Some(exp) = st.expected_body { bail_if!(next_sent > exp || (fin && next_sent != exp), H3Error::ContentLengthMismatch); }
+            let max_payload = self.conn.config().max_frame_payload_size;
             let sent = if payload.is_empty() { self.send_or_queue_bidi_parts(transport, sid, &[], &[], fin, false)? }
+            else if payload.len() > max_payload { bail_if!(Self::data_frames_wire_len(payload.len(), max_payload)? > self.max_total_stream_buf(), H3Error::FrameTooLarge); self.tx_wire_buf.clear(); self.conn.encode_data(payload, &mut self.tx_wire_buf)?; let wire = core::mem::take(&mut self.tx_wire_buf); let res = self.send_or_queue_bidi_parts(transport, sid, &wire, &[], fin, true); self.tx_wire_buf = wire; res? }
             else if payload.len() <= SMALL_COALESCE_LIMIT { let mut stack_buf = [0u8; SMALL_COALESCE_LIMIT + 16]; let mut sink = marbhttp_header_secure::SliceSink::new(&mut stack_buf); self.conn.encode_data(payload, &mut sink)?; self.send_or_queue_bidi_parts(transport, sid, sink.as_slice(), &[], fin, true)? }
             else { let mut hdr = [0u8; 16]; let mut sink = marbhttp_header_secure::SliceSink::new(&mut hdr); H3FrameHeader { frame_type: H3FrameType::Data, length: payload.len() as u64 }.encode(&mut sink)?; self.send_or_queue_bidi_parts(transport, sid, sink.as_slice(), payload, fin, true)? };
-            if fin { self.record_out_phase(sid, OUT_PHASE_FINISHED); } Ok(sent)
+            st.sent_body = next_sent; if fin { st.phase = OUT_PHASE_FINISHED; } self.record_out_state(sid, st); Ok(sent)
         }
         #[doc = "Resets `stream_id` locally and notifies `transport` with `error_code`, flushing any QPACK cancellation."] pub fn reset_stream<T: QuicTransport>(&mut self, transport: &mut T, sid: u64, code: H3ErrorCode) -> Result<(), H3Error> { self.reset_bidi_stream(sid); self.flush_decoder_out(transport)?; transport.reset_stream(sid, code).map_err(|_| H3Error::ConnectionClosed) }
     }
