@@ -170,7 +170,7 @@ compact_items! {
         macro_rules! try_huff {
             ($n:expr) => {{
                 let mut buf = [0u8; $n];
-                if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut buf[1..input.len()]) {
+                if let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut buf[1..], input.len() - 1) {
                     if hlen < max_1b { buf[0] = first_byte_prefix | h_bit_mask | (hlen as u8); out.try_extend_from_slice(&buf[..1 + hlen])?; }
                     else {
                         out.reserve(prefixed_int::encoded_len(hlen as u64, prefix_bits) + hlen);
@@ -181,9 +181,9 @@ compact_items! {
             }};
         }
         if use_huffman && input.len() > 1 {
-            if input.len() <= 32 { try_huff!(32); }
-            else if input.len() <= 64 { try_huff!(64); }
-            else if input.len() <= 128 { try_huff!(128); }
+            if input.len() <= 28 { try_huff!(32); }
+            else if input.len() <= 60 { try_huff!(64); }
+            else if input.len() <= 124 { try_huff!(128); }
             else if encode_string_prefixed_long_huff(input, prefix_bits, h_bit_mask, first_byte_prefix, out)? { return Ok(()); }
         }
         out.reserve(prefixed_int::encoded_len(input.len() as u64, prefix_bits) + input.len());
@@ -194,11 +194,13 @@ compact_items! {
     #[cfg(feature = "alloc")] #[inline(never)]
     fn encode_string_prefixed_vec_stack<const N: usize>(input: &[u8], prefix_h: u8, prefix_raw: u8, out: &mut Vec<u8>) {
         let mut tmp = [0u8; N];
-        if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut tmp[1..input.len()]) {
+        if let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut tmp[1..], input.len() - 1) {
             tmp[0] = prefix_h | (hlen as u8);
-            let start = out.len();
-            out.extend_from_slice(&tmp);
-            out.truncate(start + 1 + hlen);
+            let (n, start) = (1 + hlen, out.len());
+            if n <= 16 { out.extend_from_slice(&tmp[..16]); out.truncate(start + n); }
+            else if n <= 32 { out.extend_from_slice(&tmp[..32]); out.truncate(start + n); }
+            else if N >= 64 && n <= 64 { out.extend_from_slice(&tmp[..64]); out.truncate(start + n); }
+            else { out.extend_from_slice(&tmp[..n]); }
             return;
         }
         out.reserve(1 + input.len());
@@ -211,9 +213,9 @@ compact_items! {
     pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
         if use_huffman && (1..=8).contains(&prefix_bits) && input.len() > 1 && input.len() < ((1u16 << prefix_bits) - 1) as usize && input.len() <= 127 {
             let (ph, pr) = (first_byte_prefix | h_bit_mask, first_byte_prefix);
-            if input.len() <= 32 { encode_string_prefixed_vec_stack::<32>(input, ph, pr, out); }
-            else if input.len() <= 64 { encode_string_prefixed_vec_stack::<64>(input, ph, pr, out); }
-            else { encode_string_prefixed_vec_stack::<128>(input, ph, pr, out); }
+            if input.len() <= 31 { encode_string_prefixed_vec_stack::<36>(input, ph, pr, out); }
+            else if input.len() <= 63 { encode_string_prefixed_vec_stack::<68>(input, ph, pr, out); }
+            else { encode_string_prefixed_vec_stack::<132>(input, ph, pr, out); }
             return;
         }
         let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out);
@@ -221,8 +223,9 @@ compact_items! {
 
     #[cfg(feature = "alloc")] #[inline(always)]
     pub(crate) fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
+        bail_if!(prefix_bits == 0 || prefix_bits > 8, StringCodecError::IntegerOverflow);
         let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
-        let (is_huff, mask) = ((first & h_bit_mask) != 0, if prefix_bits == 8 { 0xff } else { (1u8 << prefix_bits) - 1 });
+        let (is_huff, mask) = ((first & h_bit_mask) != 0, ((1u16 << prefix_bits) - 1) as u8);
         let low = first & mask;
         let (len, int_len) = if low < mask {
             let end = 1 + (low as usize);
