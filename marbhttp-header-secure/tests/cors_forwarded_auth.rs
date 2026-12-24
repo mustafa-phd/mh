@@ -10,7 +10,7 @@ use marbhttp_header_secure::{
         resolve_x_forwarded_for_client, ForwardedElement, ForwardedError, Node, NodeId, NodePort, ViaHop,
     },
     uri::HostKind,
-    Header, HeaderIndex, KnownHeader, SliceSink, Span,
+    ByteSink, Header, HeaderIndex, KnownHeader, SliceSink, Span,
 };
 
 #[test]
@@ -434,4 +434,47 @@ fn auth_simd_token68_and_chunked_basic_boundaries() {
     dec[..16].fill(0xAA);
     assert_eq!(decode_basic_into(b"YWJj", &mut dec), Err(AuthError::MissingColon));
     assert_eq!(&dec[..3], &[0, 0, 0]);
+}
+
+#[test]
+fn proxy_header_appenders_reject_malformed_existing() {
+    let mut hop = ForwardedElement::empty();
+    hop.for_node = Some(Node { id: NodeId::Ipv4(b"10.0.0.1"), port: None });
+    let via_hop = ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"edge1", comment: None };
+    let mut buf = [0u8; 128];
+
+    // append_forwarded rejects unterminated quotes, trailing commas, CTLs, invalid nodes, and duplicate params
+    for bad in [b"for=\"unclosed".as_slice(), b"for=192.0.2.1,", b"for=192.0.2.1\r\n", b"for=not-an-ip", b"for=1.1.1.1;for=2.2.2.2", b"for=192.0.2.1;ext=\"a\x00b\""] {
+        let mut sink = SliceSink::new(&mut buf);
+        sink.try_extend_from_slice(b"keep").unwrap();
+        assert!(append_forwarded(Some(bad), &hop, &mut sink).is_err(), "should reject existing Forwarded: {bad:?}");
+        assert_eq!(sink.as_slice(), b"keep");
+    }
+
+    // append_x_forwarded_for rejects malformed IPs, trailing commas, quotes, and CTLs
+    for bad in [b"bogus".as_slice(), b"192.0.2.1,", b"192.0.2.1, bogus", b"\"unclosed", b"192.0.2.1\r\n", b"192.0.2.1, , 10.0.0.2"] {
+        let mut sink = SliceSink::new(&mut buf);
+        sink.try_extend_from_slice(b"keep").unwrap();
+        assert!(append_x_forwarded_for(Some(bad), b"10.0.0.1", &mut sink).is_err(), "should reject existing XFF: {bad:?}");
+        assert_eq!(sink.as_slice(), b"keep");
+    }
+
+    // append_via rejects unterminated comments, trailing commas, missing received-by, and CTLs
+    for bad in [b"1.1 proxy (unclosed".as_slice(), b"1.1 proxy,", b"1.1", b"1.1 proxy\r\n", b"1.1 proxy (ok) extra"] {
+        let mut sink = SliceSink::new(&mut buf);
+        sink.try_extend_from_slice(b"keep").unwrap();
+        assert!(append_via(Some(bad), &via_hop, &mut sink).is_err(), "should reject existing Via: {bad:?}");
+        assert_eq!(sink.as_slice(), b"keep");
+    }
+
+    // OWS-only existing behaves as absent; valid multi-hop existing succeeds
+    let mut sink = SliceSink::new(&mut buf);
+    append_forwarded(Some(b" \t "), &hop, &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"for=10.0.0.1");
+    sink.clear();
+    append_x_forwarded_for(Some(b"   "), b"10.0.0.1", &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"10.0.0.1");
+    sink.clear();
+    append_via(Some(b" \t "), &via_hop, &mut sink).unwrap();
+    assert_eq!(sink.as_slice(), b"HTTP/2 edge1");
 }

@@ -296,4 +296,191 @@ compact_items! {
             }
         }
     }
+
+    #[test]
+    fn set_cookie_encode_and_rfc6265bis_invariants() {
+        let mut buf = [0u8; 256];
+        let full = SetCookie {
+            name: b"__Host-sid",
+            value: b"\"tok_123\"",
+            expires: Some(b"Wed, 21 Oct 2015 07:28:00 GMT"),
+            max_age: Some(3600),
+            domain: None,
+            path: Some(b"/"),
+            secure: true,
+            http_only: true,
+            same_site: Some(SameSite::None),
+            partitioned: true,
+        };
+        let mut sink = SliceSink::new(&mut buf);
+        let n = full.write_to(&mut sink).unwrap();
+        assert_eq!(n, sink.len());
+        assert_eq!(sink.as_slice(), b"__Host-sid=\"tok_123\"; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=None; Partitioned");
+        let reparsed = parse_set_cookie(sink.as_slice()).unwrap();
+        assert_eq!(reparsed, full);
+        assert_eq!(reparsed.validate_security(), Ok(()));
+
+        // Max-Age boundary values (0, -1, i64::MIN, i64::MAX)
+        for ma in [0i64, -1, i64::MIN, i64::MAX] {
+            let mut sc = SetCookie::new(b"k", b"v");
+            sc.max_age = Some(ma);
+            sink.clear();
+            sc.encode(&mut sink).unwrap();
+            assert_eq!(parse_set_cookie(sink.as_slice()).unwrap().max_age, Some(ma));
+        }
+
+        // RFC 6265bis __Secure-, __Host-, and SameSite=None invariants (case-insensitive prefixes)
+        for &(raw, expected) in &[
+            (b"__Secure-a=1; Secure".as_slice(), Ok(())),
+            (b"__secure-a=1".as_slice(), Err(CookieError::InsecurePrefix)),
+            (b"__SECURE-a=1; Path=/".as_slice(), Err(CookieError::InsecurePrefix)),
+            (b"__Host-a=1; Path=/; Secure".as_slice(), Ok(())),
+            (b"__host-a=1; Path=/".as_slice(), Err(CookieError::InsecurePrefix)),
+            (b"__HOST-a=1; Secure".as_slice(), Err(CookieError::InsecurePrefix)),
+            (b"__Host-a=1; Path=/app; Secure".as_slice(), Err(CookieError::InsecurePrefix)),
+            (b"__Host-a=1; Path=/; Domain=example.com; Secure".as_slice(), Err(CookieError::InsecurePrefix)),
+            (b"s=1; SameSite=None".as_slice(), Err(CookieError::SameSiteNoneWithoutSecure)),
+            (b"s=1; SameSite=None; Secure".as_slice(), Ok(())),
+            (b"_regular=1; SameSite=Lax".as_slice(), Ok(())),
+        ] {
+            let parsed = parse_set_cookie(raw).unwrap();
+            assert_eq!(parsed.validate_security(), expected, "raw={raw:?}");
+            sink.clear();
+            sink.try_extend_from_slice(b"keep").unwrap();
+            if let Err(e) = expected {
+                assert_eq!((parsed.encode(&mut sink), sink.as_slice()), (Err(e), b"keep".as_slice()));
+            } else {
+                assert!(parsed.encode(&mut sink).is_ok());
+            }
+        }
+
+        // Injection rejection in write_to / encode (CRLF, CTL, semicolon delimiter, bad name/value)
+        let bad_cases = [
+            (SetCookie::new(b"", b"v"), CookieError::EmptyName),
+            (SetCookie::new(b"bad\r\nname", b"v"), CookieError::InvalidName),
+            (SetCookie::new(b"bad;name", b"v"), CookieError::InvalidName),
+            (SetCookie::new(b"k", b"val\r\nX-Evil: 1"), CookieError::InvalidValue),
+            (SetCookie::new(b"k", b"val; Secure"), CookieError::InvalidValue),
+            (SetCookie::new(b"k", b"\"unclosed"), CookieError::InvalidValue),
+            (SetCookie { path: Some(b"/; Secure"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute),
+            (SetCookie { domain: Some(b"ex.com\r\n"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute),
+            (SetCookie { expires: Some(b""), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute),
+            (SetCookie { expires: Some(b"Mon; HttpOnly"), ..SetCookie::new(b"k", b"v") }, CookieError::InvalidAttribute),
+        ];
+        for (sc, err) in bad_cases {
+            sink.clear();
+            sink.try_extend_from_slice(b"keep").unwrap();
+            assert_eq!((sc.write_to(&mut sink), sink.as_slice()), (Err(err), b"keep".as_slice()));
+        }
+
+        // Atomic overflow rollback
+        let mut tiny = [0u8; 8];
+        let mut tsink = SliceSink::new(&mut tiny);
+        tsink.try_extend_from_slice(b"ab").unwrap();
+        assert_eq!((full.write_to(&mut tsink), tsink.as_slice()), (Err(CookieError::Overflow), b"ab".as_slice()));
+
+        for err in [CookieError::InsecurePrefix, CookieError::SameSiteNoneWithoutSecure, CookieError::Overflow] {
+            assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty());
+        }
+    }
+
+    #[test]
+    fn sfv_rfc9651_parse_and_encode() {
+        use marbhttp_header_secure::sfv::{
+            encode_dict, encode_inner_list, encode_item, encode_list, encode_params, parse_dict, parse_item, parse_list, unescape_string, BareItem, Item, ListMember, Params, SfvError,
+        };
+
+        // Bare items & parameters
+        assert_eq!(parse_item(b"42").unwrap().bare, BareItem::Integer(42));
+        assert_eq!(parse_item(b"-999999999999999").unwrap().bare, BareItem::Integer(-999_999_999_999_999));
+        assert_eq!(parse_item(b"1.5").unwrap().bare, BareItem::Decimal(1_500));
+        assert_eq!(parse_item(b"-0.25").unwrap().bare, BareItem::Decimal(-250));
+        assert_eq!(parse_item(b"12.005").unwrap().bare, BareItem::Decimal(12_005));
+        assert_eq!(parse_item(b"0.0").unwrap().bare, BareItem::Decimal(0));
+        assert_eq!(parse_item(b"?1").unwrap().bare, BareItem::Boolean(true));
+        assert_eq!(parse_item(b"?0").unwrap().bare, BareItem::Boolean(false));
+        assert_eq!(parse_item(b"foo/bar:1").unwrap().bare, BareItem::Token(b"foo/bar:1"));
+        assert_eq!(parse_item(b":cHJldGVuZA==:").unwrap().bare, BareItem::ByteSequence(b"cHJldGVuZA=="));
+        assert_eq!(parse_item(b"@1659578233").unwrap().bare, BareItem::Date(1_659_578_233));
+        assert_eq!(parse_item(b"%\"hello%20world\"").unwrap().bare, BareItem::DisplayString(b"hello%20world"));
+
+        let s_item = parse_item(br#""a\"b\\c";k=1;flag;k=2"#).unwrap();
+        assert_eq!(s_item.bare, BareItem::String(br#"a\"b\\c"#));
+        assert_eq!(s_item.params.get(b"k"), Some(BareItem::Integer(2)));
+        assert_eq!(s_item.params.get(b"flag"), Some(BareItem::Boolean(true)));
+        assert_eq!(s_item.params.get(b"missing"), None);
+        let mut buf = [0u8; 256];
+        let mut sink = SliceSink::new(&mut buf);
+        unescape_string(br#"a\"b\\c"#, &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), br#"a"b\c"#);
+
+        // List & InnerList
+        assert_eq!(parse_list(b"  \t ").count(), 0);
+        let members: Vec<_> = parse_list(b"1, (foo \"bar\";a=?0);b=3.5, :AQID:").collect::<Result<_, _>>().unwrap();
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0], ListMember::Item(Item { bare: BareItem::Integer(1), params: Params::EMPTY }));
+        let ListMember::InnerList(il) = members[1] else { panic!("expected inner list") };
+        let il_items: Vec<_> = il.iter().collect();
+        assert_eq!(il_items.len(), 2);
+        assert_eq!(il_items[0].bare, BareItem::Token(b"foo"));
+        assert_eq!(il_items[1].bare, BareItem::String(b"bar"));
+        assert_eq!(il_items[1].params.get(b"a"), Some(BareItem::Boolean(false)));
+        assert_eq!(il.params.get(b"b"), Some(BareItem::Decimal(3_500)));
+
+        // Dictionary
+        assert_eq!(parse_dict(b"").count(), 0);
+        let dict: Vec<_> = parse_dict(b"a=?0, b, c=(1 2);p=tok, d=-0.5").collect::<Result<_, _>>().unwrap();
+        assert_eq!(dict.len(), 4);
+        assert_eq!(dict[0].0, b"a");
+        assert_eq!(dict[1], (b"b".as_slice(), ListMember::Item(Item { bare: BareItem::Boolean(true), params: Params::EMPTY })));
+        assert_eq!(dict[3], (b"d".as_slice(), ListMember::Item(Item { bare: BareItem::Decimal(-500), params: Params::EMPTY })));
+
+        // Zero-alloc encoders & round-trip
+        sink.clear();
+        encode_dict(&[(b"u", BareItem::Integer(2), &[]), (b"i", BareItem::Boolean(true), &[(b"q", BareItem::Decimal(-250))])], &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"u=2, i;q=-0.25");
+        assert_eq!(parse_dict(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
+
+        sink.clear();
+        encode_list(&[(BareItem::String(br#"hi "x""#), &[(b"ok", BareItem::Boolean(true))]), (BareItem::ByteSequence(b"AQID"), &[])], &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), br#""hi \"x\"";ok, :AQID:"#);
+        assert_eq!(parse_list(sink.as_slice()).collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
+
+        sink.clear();
+        encode_inner_list(&[(BareItem::Token(b"a"), &[]), (BareItem::Decimal(1_000), &[])], &[(b"k", BareItem::Date(10))], &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"(a 1.0);k=@10");
+
+        sink.clear();
+        encode_item(BareItem::DisplayString(b"ok%20!"), &[(b"p", BareItem::Boolean(false))], &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"%\"ok%20!\";p=?0");
+        assert_eq!(parse_item(sink.as_slice()).unwrap().bare, BareItem::DisplayString(b"ok%20!"));
+
+        sink.clear();
+        encode_params(&[(b"a", BareItem::Boolean(true)), (b"b", BareItem::Integer(7))], &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b";a;b=7");
+
+        // Error & range rejection + atomic overflow rollback
+        assert_eq!(parse_item(b"1000000000000000"), Err(SfvError::NumberOutOfRange));
+        assert_eq!(parse_item(b"1000000000000.0"), Err(SfvError::NumberOutOfRange));
+        assert_eq!(parse_item(b"1.2345"), Err(SfvError::InvalidSyntax));
+        assert_eq!(parse_item(b"1."), Err(SfvError::InvalidSyntax));
+        assert_eq!(parse_item(b"1 trailing"), Err(SfvError::InvalidSyntax));
+        assert!(parse_list(b"1, ").any(|r| r.is_err()));
+        assert!(parse_dict(b"Upper=1").any(|r| r == Err(SfvError::InvalidKey)));
+        assert!(parse_dict(b"a=1, ").any(|r| r.is_err()));
+        assert_eq!(BareItem::Integer(1_000_000_000_000_000).encode(&mut sink), Err(SfvError::NumberOutOfRange));
+        assert_eq!(BareItem::String(b"bad\r\n").encode(&mut sink), Err(SfvError::InvalidValue));
+        assert_eq!(BareItem::Token(b"1bad").encode(&mut sink), Err(SfvError::InvalidValue));
+        assert_eq!(BareItem::ByteSequence(b"not base64!").encode(&mut sink), Err(SfvError::InvalidValue));
+        assert_eq!(encode_params(&[(b"BadKey", BareItem::Integer(1))], &mut sink), Err(SfvError::InvalidKey));
+
+        let mut tiny = [0u8; 4];
+        let mut tsink = SliceSink::new(&mut tiny);
+        tsink.try_extend_from_slice(b"ab").unwrap();
+        assert_eq!((BareItem::Token(b"abcdef").encode(&mut tsink), tsink.as_slice()), (Err(SfvError::Overflow), b"ab".as_slice()));
+
+        for err in [SfvError::InvalidSyntax, SfvError::NumberOutOfRange, SfvError::InvalidKey, SfvError::InvalidValue, SfvError::Overflow] {
+            assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty());
+        }
+    }
 }

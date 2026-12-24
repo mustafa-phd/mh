@@ -1,6 +1,607 @@
-//! RFC 9218 §4 HTTP Extensible Priority parser and encoder.
+//! RFC 9651 Structured Field Values (`sfv`) and RFC 9218 §4 HTTP Extensible Priority parser and encoder.
 
-use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
+use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
+
+/// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
+pub mod sfv {
+    use crate::{compact_items, doc_enum, ensure, sink::write_atomic, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
+
+    const MAX_INT: i64 = 999_999_999_999_999;
+
+    doc_enum! {
+        /// Error returned when parsing or serializing an RFC 9651 Structured Field Value.
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum SfvError {
+            InvalidSyntax => "Structured Field violated RFC 9651 syntax.";
+            NumberOutOfRange => "Structured Field integer or decimal exceeded RFC 9651 range.";
+            InvalidKey => "Structured Field key or parameter name was invalid.";
+            InvalidValue => "Structured Field bare item value was invalid for serialization.";
+            Overflow => "Destination [`ByteSink`] overflowed.";
+        }
+    }
+
+    /// Zero-copy RFC 9651 §3.3 Bare Item.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum BareItem<'a> {
+        /// RFC 9651 §3.3.1 Integer (`-999_999_999_999_999..=999_999_999_999_999`).
+        Integer(i64),
+        /// RFC 9651 §3.3.2 Decimal scaled by `1000` (thousandths, e.g. `1.5` => `1500`, `-0.25` => `-250`).
+        Decimal(i64),
+        /// RFC 9651 §3.3.3 String (borrowed raw bytes inside `"..."`).
+        String(&'a [u8]),
+        /// RFC 9651 §3.3.4 Token.
+        Token(&'a [u8]),
+        /// RFC 9651 §3.3.5 Byte Sequence (borrowed base64 bytes inside `:...:`).
+        ByteSequence(&'a [u8]),
+        /// RFC 9651 §3.3.6 Boolean (`?0` / `?1`).
+        Boolean(bool),
+        /// RFC 9651 §3.3.7 Date (`@<integer>`).
+        Date(i64),
+        /// RFC 9651 §3.3.8 Display String (borrowed bytes inside `%"..."`).
+        DisplayString(&'a [u8]),
+    }
+
+    /// Validated zero-copy RFC 9651 §3.1.2 Parameters slice (`;k=v;k2`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Params<'a>(&'a [u8]);
+
+    /// Zero-copy iterator over validated [`Params`] `(key, BareItem)` entries.
+    #[derive(Clone, Debug)]
+    pub struct ParamsIter<'a> {
+        raw: &'a [u8],
+        pos: usize,
+    }
+
+    /// Zero-copy RFC 9651 §3.3 Item (`bare` item plus [`Params`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Item<'a> {
+        /// Bare item value.
+        pub bare: BareItem<'a>,
+        /// Associated parameters.
+        pub params: Params<'a>,
+    }
+
+    /// Zero-copy RFC 9651 §3.1.1 Inner List (`(item1 item2);params`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct InnerList<'a> {
+        inner: &'a [u8],
+        /// Parameters attached to the inner list.
+        pub params: Params<'a>,
+    }
+
+    /// Zero-copy iterator over [`Item`] elements of an [`InnerList`].
+    #[derive(Clone, Debug)]
+    pub struct InnerListIter<'a> {
+        raw: &'a [u8],
+        pos: usize,
+    }
+
+    /// Member of an RFC 9651 List or Dictionary value (either an [`Item`] or an [`InnerList`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum ListMember<'a> {
+        /// Single structured item with optional parameters.
+        Item(Item<'a>),
+        /// Parenthesized inner list of items with optional parameters.
+        InnerList(InnerList<'a>),
+    }
+
+    /// Zero-copy streaming iterator over RFC 9651 §3.1 List members.
+    #[derive(Clone, Debug)]
+    pub struct ListIter<'a> {
+        raw: &'a [u8],
+        pos: usize,
+        started: bool,
+        done: bool,
+    }
+
+    /// Zero-copy streaming iterator over RFC 9651 §3.2 Dictionary `(key, ListMember)` entries.
+    #[derive(Clone, Debug)]
+    pub struct DictIter<'a> {
+        raw: &'a [u8],
+        pos: usize,
+        started: bool,
+        done: bool,
+    }
+
+    /// Parameter `(key, value)` pair for RFC 9651 serialization.
+    pub type ParamEntry<'a> = (&'a [u8], BareItem<'a>);
+    /// Item `(bare, params)` pair for RFC 9651 list and inner-list serialization.
+    pub type ItemEntry<'a> = (BareItem<'a>, &'a [ParamEntry<'a>]);
+    /// Dictionary `(key, bare, params)` entry for RFC 9651 dictionary serialization.
+    pub type DictEntry<'a> = (&'a [u8], BareItem<'a>, &'a [ParamEntry<'a>]);
+
+    compact_items! {
+        /// Bit 0: key continuation char; bit 1: token continuation char; bit 2: base64 char.
+        const SFV_LUT: [u8; 256] = {
+            let (mut t, mut i) = ([0u8; 256], 0usize);
+            while i < 256 {
+                let b = i as u8;
+                let key = (b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*')) as u8;
+                let tok = (TE_TOKEN_CHARS[i] || matches!(b, b':' | b'/')) as u8;
+                let b64 = (b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) as u8;
+                t[i] = key | (tok << 1) | (b64 << 2);
+                i += 1;
+            }
+            t
+        };
+
+        impl core::fmt::Display for SfvError {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(match *self {
+                    Self::InvalidSyntax => "invalid RFC 9651 Structured Field syntax",
+                    Self::NumberOutOfRange => "RFC 9651 number out of range",
+                    Self::InvalidKey => "invalid RFC 9651 key",
+                    Self::InvalidValue => "invalid RFC 9651 bare item value",
+                    Self::Overflow => "Structured Field sink overflow",
+                })
+            }
+        }
+        impl core::error::Error for SfvError {}
+        impl From<SinkOverflow> for SfvError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
+
+        #[inline(always)] fn skip_sp(s: &[u8], i: &mut usize) { while *i < s.len() && s[*i] == b' ' { *i += 1; } }
+        #[inline(always)] fn skip_ows(s: &[u8], i: &mut usize) { while *i < s.len() && matches!(s[*i], b' ' | b'\t') { *i += 1; } }
+        #[inline(always)] fn is_key_start(b: u8) -> bool { b.is_ascii_lowercase() || b == b'*' }
+        #[inline(always)] fn is_valid_key(k: &[u8]) -> bool { !k.is_empty() && is_key_start(k[0]) && k[1..].iter().all(|&b| (SFV_LUT[b as usize] & 1) != 0) }
+
+        #[inline]
+        fn parse_key<'a>(s: &'a [u8], i: &mut usize) -> Result<&'a [u8], SfvError> {
+            let start = *i;
+            let &b0 = s.get(start).ok_or(SfvError::InvalidSyntax)?;
+            ensure!(is_key_start(b0), SfvError::InvalidKey);
+            *i += 1;
+            while let Some(&b) = s.get(*i) {
+                if (SFV_LUT[b as usize] & 1) != 0 { *i += 1; } else { break; }
+            }
+            Ok(&s[start..*i])
+        }
+
+        fn parse_int_or_dec<'a>(s: &'a [u8], i: &mut usize, allow_dec: bool) -> Result<BareItem<'a>, SfvError> {
+            let neg = s.get(*i) == Some(&b'-');
+            if neg { *i += 1; }
+            let (mut val, mut int_digits) = (0i64, 0u8);
+            while let Some(&b) = s.get(*i) {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 { break; }
+                int_digits += 1;
+                ensure!(int_digits <= 15, SfvError::NumberOutOfRange);
+                (val, *i) = (val * 10 + d as i64, *i + 1);
+            }
+            ensure!(int_digits > 0, SfvError::InvalidSyntax);
+            if s.get(*i) == Some(&b'.') {
+                ensure!(allow_dec, SfvError::InvalidSyntax);
+                ensure!(int_digits <= 12, SfvError::NumberOutOfRange);
+                *i += 1;
+                let (mut frac_val, mut frac) = (0i64, 0u8);
+                while let Some(&b) = s.get(*i) {
+                    let d = b.wrapping_sub(b'0');
+                    if d > 9 { break; }
+                    frac += 1;
+                    ensure!(frac <= 3, SfvError::InvalidSyntax);
+                    (frac_val, *i) = (frac_val * 10 + d as i64, *i + 1);
+                }
+                ensure!(frac > 0, SfvError::InvalidSyntax);
+                let scale = match frac { 1 => 100, 2 => 10, _ => 1 };
+                let total = val * 1000 + frac_val * scale;
+                return Ok(BareItem::Decimal(if neg { -total } else { total }));
+            }
+            Ok(BareItem::Integer(if neg { -val } else { val }))
+        }
+
+        fn parse_bare_item<'a>(s: &'a [u8], i: &mut usize) -> Result<BareItem<'a>, SfvError> {
+            match *s.get(*i).ok_or(SfvError::InvalidSyntax)? {
+                b'-' | b'0'..=b'9' => parse_int_or_dec(s, i, true),
+                b'?' => {
+                    *i += 1;
+                    let res = match *s.get(*i).ok_or(SfvError::InvalidSyntax)? { b'0' => false, b'1' => true, _ => return Err(SfvError::InvalidSyntax) };
+                    *i += 1;
+                    Ok(BareItem::Boolean(res))
+                }
+                b'"' => {
+                    *i += 1;
+                    let start = *i;
+                    while let Some(&c) = s.get(*i) {
+                        if c == b'\\' { *i += 1; ensure!(matches!(s.get(*i), Some(b'"' | b'\\')), SfvError::InvalidSyntax); *i += 1; }
+                        else if c == b'"' { let out = &s[start..*i]; *i += 1; return Ok(BareItem::String(out)); }
+                        else if !(0x20..=0x7e).contains(&c) { return Err(SfvError::InvalidSyntax); }
+                        else { *i += 1; }
+                    }
+                    Err(SfvError::InvalidSyntax)
+                }
+                b':' => {
+                    *i += 1;
+                    let start = *i;
+                    while let Some(&c) = s.get(*i) {
+                        if c == b':' { let out = &s[start..*i]; *i += 1; return Ok(BareItem::ByteSequence(out)); }
+                        ensure!((SFV_LUT[c as usize] & 4) != 0, SfvError::InvalidSyntax);
+                        *i += 1;
+                    }
+                    Err(SfvError::InvalidSyntax)
+                }
+                b'@' => {
+                    *i += 1;
+                    match parse_int_or_dec(s, i, false)? { BareItem::Integer(n) => Ok(BareItem::Date(n)), _ => Err(SfvError::InvalidSyntax) }
+                }
+                b'%' => {
+                    *i += 1;
+                    ensure!(s.get(*i) == Some(&b'"'), SfvError::InvalidSyntax);
+                    *i += 1;
+                    let start = *i;
+                    while let Some(&c) = s.get(*i) {
+                        if c == b'"' { let out = &s[start..*i]; *i += 1; return Ok(BareItem::DisplayString(out)); }
+                        if c == b'%' {
+                            let hex = s.get(*i + 1..*i + 3).ok_or(SfvError::InvalidSyntax)?;
+                            ensure!(hex.iter().all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)), SfvError::InvalidSyntax);
+                            *i += 3;
+                        } else if !(0x20..=0x7e).contains(&c) { return Err(SfvError::InvalidSyntax); }
+                        else { *i += 1; }
+                    }
+                    Err(SfvError::InvalidSyntax)
+                }
+                b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
+                    let start = *i;
+                    *i += 1;
+                    while let Some(&c) = s.get(*i) { if (SFV_LUT[c as usize] & 2) != 0 { *i += 1; } else { break; } }
+                    Ok(BareItem::Token(&s[start..*i]))
+                }
+                _ => Err(SfvError::InvalidSyntax),
+            }
+        }
+
+        fn parse_params<'a>(s: &'a [u8], i: &mut usize) -> Result<Params<'a>, SfvError> {
+            let start = *i;
+            while s.get(*i) == Some(&b';') {
+                *i += 1;
+                skip_sp(s, i);
+                parse_key(s, i)?;
+                if s.get(*i) == Some(&b'=') { *i += 1; parse_bare_item(s, i)?; }
+            }
+            Ok(Params(&s[start..*i]))
+        }
+
+        fn parse_inner_list<'a>(s: &'a [u8], i: &mut usize) -> Result<InnerList<'a>, SfvError> {
+            *i += 1;
+            skip_sp(s, i);
+            let inner_start = *i;
+            while s.get(*i) != Some(&b')') {
+                parse_bare_item(s, i)?;
+                if s.get(*i) == Some(&b';') { parse_params(s, i)?; }
+                let mut sp = false;
+                while s.get(*i) == Some(&b' ') { (*i, sp) = (*i + 1, true); }
+                if s.get(*i) == Some(&b')') { break; }
+                ensure!(sp, SfvError::InvalidSyntax);
+            }
+            let inner = &s[inner_start..*i];
+            *i += 1;
+            let params = if s.get(*i) == Some(&b';') { parse_params(s, i)? } else { Params::EMPTY };
+            Ok(InnerList { inner, params })
+        }
+
+        #[inline]
+        fn parse_member<'a>(s: &'a [u8], i: &mut usize) -> Result<ListMember<'a>, SfvError> {
+            if s.get(*i) == Some(&b'(') {
+                Ok(ListMember::InnerList(parse_inner_list(s, i)?))
+            } else {
+                let bare = parse_bare_item(s, i)?;
+                let params = if s.get(*i) == Some(&b';') { parse_params(s, i)? } else { Params::EMPTY };
+                Ok(ListMember::Item(Item { bare, params }))
+            }
+        }
+
+        #[inline(always)]
+        fn write_u64_sink<S: ByteSink + ?Sized>(mut u: u64, out: &mut S) -> Result<(), SinkOverflow> {
+            let (mut buf, mut i) = ([0u8; 20], 20usize);
+            loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
+            out.try_extend_from_slice(&buf[i..])
+        }
+
+        fn write_bare_item<S: ByteSink + ?Sized>(bare: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
+            match bare {
+                BareItem::Integer(n) => {
+                    ensure!((-MAX_INT..=MAX_INT).contains(&n), SfvError::NumberOutOfRange);
+                    if n < 0 { out.try_push(b'-')?; }
+                    write_u64_sink(n.unsigned_abs(), out)?;
+                }
+                BareItem::Decimal(scaled) => {
+                    ensure!((-MAX_INT..=MAX_INT).contains(&scaled), SfvError::NumberOutOfRange);
+                    if scaled < 0 { out.try_push(b'-')?; }
+                    let abs = scaled.unsigned_abs();
+                    write_u64_sink(abs / 1000, out)?;
+                    out.try_push(b'.')?;
+                    let f = (abs % 1000) as u16;
+                    let (d0, d1, d2) = ((f / 100) as u8, ((f / 10) % 10) as u8, (f % 10) as u8);
+                    let digits = [b'0' + d0, b'0' + d1, b'0' + d2];
+                    let flen = if d2 != 0 { 3 } else if d1 != 0 { 2 } else { 1 };
+                    out.try_extend_from_slice(&digits[..flen])?;
+                }
+                BareItem::String(s) => {
+                    out.try_push(b'"')?;
+                    for &b in s {
+                        ensure!((0x20..=0x7e).contains(&b), SfvError::InvalidValue);
+                        if b == b'"' || b == b'\\' { out.try_push(b'\\')?; }
+                        out.try_push(b)?;
+                    }
+                    out.try_push(b'"')?;
+                }
+                BareItem::Token(t) => {
+                    ensure!(!t.is_empty() && (t[0].is_ascii_alphabetic() || t[0] == b'*') && t[1..].iter().all(|&b| (SFV_LUT[b as usize] & 2) != 0), SfvError::InvalidValue);
+                    out.try_extend_from_slice(t)?;
+                }
+                BareItem::ByteSequence(b) => {
+                    ensure!(b.iter().all(|&c| (SFV_LUT[c as usize] & 4) != 0), SfvError::InvalidValue);
+                    out.try_push(b':')?;
+                    out.try_extend_from_slice(b)?;
+                    out.try_push(b':')?;
+                }
+                BareItem::Boolean(b) => out.try_extend_from_slice(if b { b"?1" } else { b"?0" })?,
+                BareItem::Date(n) => {
+                    ensure!((-MAX_INT..=MAX_INT).contains(&n), SfvError::NumberOutOfRange);
+                    out.try_push(b'@')?;
+                    if n < 0 { out.try_push(b'-')?; }
+                    write_u64_sink(n.unsigned_abs(), out)?;
+                }
+                BareItem::DisplayString(s) => {
+                    let mut idx = 0usize;
+                    while idx < s.len() {
+                        let c = s[idx];
+                        if c == b'%' {
+                            let hex = s.get(idx + 1..idx + 3).ok_or(SfvError::InvalidValue)?;
+                            ensure!(hex.iter().all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)), SfvError::InvalidValue);
+                            idx += 3;
+                        } else if !(0x20..=0x7e).contains(&c) || c == b'"' {
+                            return Err(SfvError::InvalidValue);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    out.try_extend_from_slice(b"%\"")?;
+                    out.try_extend_from_slice(s)?;
+                    out.try_push(b'"')?;
+                }
+            }
+            Ok(())
+        }
+
+        fn write_params<S: ByteSink + ?Sized>(params: &[(&[u8], BareItem<'_>)], out: &mut S) -> Result<(), SfvError> {
+            for &(k, v) in params {
+                ensure!(is_valid_key(k), SfvError::InvalidKey);
+                out.try_push(b';')?;
+                out.try_extend_from_slice(k)?;
+                if v != BareItem::Boolean(true) {
+                    out.try_push(b'=')?;
+                    write_bare_item(v, out)?;
+                }
+            }
+            Ok(())
+        }
+
+        impl<'a> Params<'a> {
+            /// Empty parameter set.
+            pub const EMPTY: Self = Self(b"");
+            /// Returns the validated raw wire bytes of these parameters.
+            #[inline] pub const fn as_bytes(&self) -> &'a [u8] { self.0 }
+            /// Returns `true` when no parameters are present.
+            #[inline] pub const fn is_empty(&self) -> bool { self.0.is_empty() }
+            /// Returns a zero-copy iterator over `(key, BareItem)` parameters.
+            #[inline] pub const fn iter(&self) -> ParamsIter<'a> { ParamsIter { raw: self.0, pos: 0 } }
+            /// Looks up `key`, returning the last value per RFC 9651 §3.1.2 overwrite rules.
+            #[inline]
+            pub fn get(&self, key: &[u8]) -> Option<BareItem<'a>> {
+                let mut found = None;
+                for (k, v) in self.iter() { if k == key { found = Some(v); } }
+                found
+            }
+        }
+
+        impl<'a> Iterator for ParamsIter<'a> {
+            type Item = (&'a [u8], BareItem<'a>);
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.raw.get(self.pos) != Some(&b';') { return None; }
+                self.pos += 1;
+                skip_sp(self.raw, &mut self.pos);
+                let key = parse_key(self.raw, &mut self.pos).ok()?;
+                let val = if self.raw.get(self.pos) == Some(&b'=') {
+                    self.pos += 1;
+                    parse_bare_item(self.raw, &mut self.pos).ok()?
+                } else {
+                    BareItem::Boolean(true)
+                };
+                Some((key, val))
+            }
+        }
+        impl core::iter::FusedIterator for ParamsIter<'_> {}
+
+        impl<'a> InnerList<'a> {
+            /// Returns a zero-copy iterator over [`Item`] members of this inner list.
+            #[inline] pub const fn iter(&self) -> InnerListIter<'a> { InnerListIter { raw: self.inner, pos: 0 } }
+        }
+
+        impl<'a> Iterator for InnerListIter<'a> {
+            type Item = Item<'a>;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                skip_sp(self.raw, &mut self.pos);
+                if self.pos >= self.raw.len() { return None; }
+                let bare = parse_bare_item(self.raw, &mut self.pos).ok()?;
+                let params = if self.raw.get(self.pos) == Some(&b';') { parse_params(self.raw, &mut self.pos).ok()? } else { Params::EMPTY };
+                Some(Item { bare, params })
+            }
+        }
+        impl core::iter::FusedIterator for InnerListIter<'_> {}
+
+        impl BareItem<'_> {
+            /// Transactionally serializes this [`BareItem`] into `out`.
+            #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> { write_atomic(out, |s| write_bare_item(*self, s)) }
+        }
+
+        impl<'a> Item<'a> {
+            /// Parses an RFC 9651 §4.2.3 Structured Field Item.
+            #[inline]
+            pub fn parse(input: &'a [u8]) -> Result<Self, SfvError> {
+                let mut i = 0usize;
+                skip_ows(input, &mut i);
+                let bare = parse_bare_item(input, &mut i)?;
+                let params = if input.get(i) == Some(&b';') { parse_params(input, &mut i)? } else { Params::EMPTY };
+                skip_ows(input, &mut i);
+                ensure!(i == input.len(), SfvError::InvalidSyntax);
+                Ok(Self { bare, params })
+            }
+
+            /// Transactionally serializes this [`Item`] and its parameters into `out`.
+            #[inline]
+            pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, SfvError> {
+                write_atomic(out, |s| { write_bare_item(self.bare, s)?; s.try_extend_from_slice(self.params.as_bytes())?; Ok(()) })
+            }
+        }
+
+        impl<'a> Iterator for ListIter<'a> {
+            type Item = Result<ListMember<'a>, SfvError>;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.done { return None; }
+                if !self.started {
+                    self.started = true;
+                    skip_ows(self.raw, &mut self.pos);
+                    if self.pos == self.raw.len() { self.done = true; return None; }
+                }
+                let member = match parse_member(self.raw, &mut self.pos) {
+                    Ok(m) => m,
+                    Err(e) => { self.done = true; return Some(Err(e)); }
+                };
+                skip_ows(self.raw, &mut self.pos);
+                if self.pos == self.raw.len() {
+                    self.done = true;
+                    return Some(Ok(member));
+                }
+                if self.raw[self.pos] != b',' { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
+                self.pos += 1;
+                skip_ows(self.raw, &mut self.pos);
+                if self.pos == self.raw.len() { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
+                Some(Ok(member))
+            }
+        }
+        impl core::iter::FusedIterator for ListIter<'_> {}
+
+        impl<'a> Iterator for DictIter<'a> {
+            type Item = Result<(&'a [u8], ListMember<'a>), SfvError>;
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.done { return None; }
+                if !self.started {
+                    self.started = true;
+                    skip_ows(self.raw, &mut self.pos);
+                    if self.pos == self.raw.len() { self.done = true; return None; }
+                }
+                let key = match parse_key(self.raw, &mut self.pos) {
+                    Ok(k) => k,
+                    Err(e) => { self.done = true; return Some(Err(e)); }
+                };
+                let member = if self.raw.get(self.pos) == Some(&b'=') {
+                    self.pos += 1;
+                    match parse_member(self.raw, &mut self.pos) {
+                        Ok(m) => m,
+                        Err(e) => { self.done = true; return Some(Err(e)); }
+                    }
+                } else {
+                    let params = match if self.raw.get(self.pos) == Some(&b';') { parse_params(self.raw, &mut self.pos) } else { Ok(Params::EMPTY) } {
+                        Ok(p) => p,
+                        Err(e) => { self.done = true; return Some(Err(e)); }
+                    };
+                    ListMember::Item(Item { bare: BareItem::Boolean(true), params })
+                };
+                skip_ows(self.raw, &mut self.pos);
+                if self.pos == self.raw.len() {
+                    self.done = true;
+                    return Some(Ok((key, member)));
+                }
+                if self.raw[self.pos] != b',' { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
+                self.pos += 1;
+                skip_ows(self.raw, &mut self.pos);
+                if self.pos == self.raw.len() { self.done = true; return Some(Err(SfvError::InvalidSyntax)); }
+                Some(Ok((key, member)))
+            }
+        }
+        impl core::iter::FusedIterator for DictIter<'_> {}
+
+        /// Parses an RFC 9651 §4.2.3 Structured Field Item.
+        #[inline] pub fn parse_item(input: &[u8]) -> Result<Item<'_>, SfvError> { Item::parse(input) }
+        /// Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`].
+        #[inline] pub const fn parse_list(input: &[u8]) -> ListIter<'_> { ListIter { raw: input, pos: 0, started: false, done: false } }
+        /// Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`].
+        #[inline] pub const fn parse_dict(input: &[u8]) -> DictIter<'_> { DictIter { raw: input, pos: 0, started: false, done: false } }
+
+        /// Unescapes a parsed [`BareItem::String`] slice (`\"` and `\\`) into `out` without heap allocation.
+        pub fn unescape_string<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, SfvError> {
+            write_atomic(out, |s| {
+                let mut i = 0usize;
+                while i < raw.len() {
+                    let b = raw[i];
+                    if b == b'\\' {
+                        i += 1;
+                        let &c = raw.get(i).ok_or(SfvError::InvalidSyntax)?;
+                        ensure!(matches!(c, b'"' | b'\\'), SfvError::InvalidSyntax);
+                        s.try_push(c)?;
+                    } else {
+                        ensure!((0x20..=0x7e).contains(&b) && b != b'"', SfvError::InvalidSyntax);
+                        s.try_push(b)?;
+                    }
+                    i += 1;
+                }
+                Ok(())
+            })
+        }
+
+        /// Transactionally serializes RFC 9651 parameters into `out` (omitting `=?1` for boolean `true`).
+        #[inline] pub fn encode_params<S: ByteSink + ?Sized>(params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> { write_atomic(out, |s| write_params(params, s)) }
+        /// Transactionally serializes an RFC 9651 Item (`bare` + `params`) into `out`.
+        #[inline]
+        pub fn encode_item<S: ByteSink + ?Sized>(bare: BareItem<'_>, params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
+            write_atomic(out, |s| { write_bare_item(bare, s)?; write_params(params, s) })
+        }
+        /// Transactionally serializes an RFC 9651 Inner List into `out`.
+        pub fn encode_inner_list<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
+            write_atomic(out, |s| {
+                s.try_push(b'(')?;
+                for (idx, &(bare, iparams)) in items.iter().enumerate() {
+                    if idx > 0 { s.try_push(b' ')?; }
+                    write_bare_item(bare, s)?;
+                    write_params(iparams, s)?;
+                }
+                s.try_push(b')')?;
+                write_params(params, s)
+            })
+        }
+        /// Transactionally serializes an RFC 9651 List of items into `out`.
+        pub fn encode_list<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
+            write_atomic(out, |s| {
+                for (idx, &(bare, params)) in items.iter().enumerate() {
+                    if idx > 0 { s.try_extend_from_slice(b", ")?; }
+                    write_bare_item(bare, s)?;
+                    write_params(params, s)?;
+                }
+                Ok(())
+            })
+        }
+        /// Transactionally serializes an RFC 9651 Dictionary of `(key, bare, params)` entries into `out`.
+        pub fn encode_dict<S: ByteSink + ?Sized>(entries: &[DictEntry<'_>], out: &mut S) -> Result<usize, SfvError> {
+            write_atomic(out, |s| {
+                for (idx, &(k, bare, params)) in entries.iter().enumerate() {
+                    ensure!(is_valid_key(k), SfvError::InvalidKey);
+                    if idx > 0 { s.try_extend_from_slice(b", ")?; }
+                    s.try_extend_from_slice(k)?;
+                    if bare != BareItem::Boolean(true) {
+                        s.try_push(b'=')?;
+                        write_bare_item(bare, s)?;
+                    }
+                    write_params(params, s)?;
+                }
+                Ok(())
+            })
+        }
+    }
+}
 
 doc_struct! {
     /// Canonical RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
@@ -13,129 +614,6 @@ doc_struct! {
 impl_default!(ExtensiblePriority => Self::DEFAULT);
 
 compact_items! {
-    enum SfVal { Int(i64), Bool(bool), Other }
-
-    #[inline(always)] fn sf_skip_sp(s: &[u8], i: &mut usize) { while *i < s.len() && s[*i] == b' ' { *i += 1; } }
-    #[inline(always)] fn sf_skip_ows(s: &[u8], i: &mut usize) { while *i < s.len() && matches!(s[*i], b' ' | b'\t') { *i += 1; } }
-
-    fn sf_parse_key<'a>(s: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
-        let start = *i;
-        let &b0 = s.get(start)?;
-        if !(b0.is_ascii_lowercase() || b0 == b'*') { return None; }
-        *i += 1;
-        while let Some(&b) = s.get(*i) {
-            if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') { *i += 1; } else { break; }
-        }
-        Some(&s[start..*i])
-    }
-
-    fn sf_parse_int_or_dec(s: &[u8], i: &mut usize, allow_dec: bool) -> Option<SfVal> {
-        let neg = s.get(*i) == Some(&b'-');
-        if neg { *i += 1; }
-        let (mut val, mut int_digits) = (0i64, 0u8);
-        while let Some(&b) = s.get(*i) {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 { break; }
-            int_digits += 1;
-            if int_digits > 15 { return None; }
-            (val, *i) = (val * 10 + d as i64, *i + 1);
-        }
-        if int_digits == 0 { return None; }
-        if s.get(*i) == Some(&b'.') {
-            if !allow_dec || int_digits > 12 { return None; }
-            *i += 1;
-            let mut frac = 0u8;
-            while let Some(&b) = s.get(*i) {
-                if !b.is_ascii_digit() { break; }
-                frac += 1;
-                if frac > 3 { return None; }
-                *i += 1;
-            }
-            return (frac > 0).then_some(SfVal::Other);
-        }
-        Some(SfVal::Int(if neg { -val } else { val }))
-    }
-
-    fn sf_parse_bare_item(s: &[u8], i: &mut usize) -> Option<SfVal> {
-        match *s.get(*i)? {
-            b'-' | b'0'..=b'9' => sf_parse_int_or_dec(s, i, true),
-            b'?' => {
-                *i += 1;
-                let res = match *s.get(*i)? { b'0' => SfVal::Bool(false), b'1' => SfVal::Bool(true), _ => return None };
-                *i += 1;
-                Some(res)
-            }
-            b'"' => {
-                *i += 1;
-                while let Some(&c) = s.get(*i) {
-                    if c == b'\\' { *i += 1; if !matches!(s.get(*i), Some(b'"' | b'\\')) { return None; } *i += 1; }
-                    else if c == b'"' { *i += 1; return Some(SfVal::Other); }
-                    else if !(0x20..=0x7e).contains(&c) { return None; }
-                    else { *i += 1; }
-                }
-                None
-            }
-            b':' => {
-                *i += 1;
-                while let Some(&c) = s.get(*i) {
-                    if c == b':' { *i += 1; return Some(SfVal::Other); }
-                    if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')) { return None; }
-                    *i += 1;
-                }
-                None
-            }
-            b'@' => { *i += 1; sf_parse_int_or_dec(s, i, false)?; Some(SfVal::Other) }
-            b'%' => {
-                *i += 1;
-                if s.get(*i) != Some(&b'"') { return None; }
-                *i += 1;
-                while let Some(&c) = s.get(*i) {
-                    if c == b'"' { *i += 1; return Some(SfVal::Other); }
-                    if c == b'%' {
-                        if !s.get(*i + 1..*i + 3)?.iter().all(|&x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)) { return None; }
-                        *i += 3;
-                    } else if !(0x20..=0x7e).contains(&c) { return None; }
-                    else { *i += 1; }
-                }
-                None
-            }
-            b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
-                *i += 1;
-                while let Some(&c) = s.get(*i) { if TE_TOKEN_CHARS[c as usize] || matches!(c, b':' | b'/') { *i += 1; } else { break; } }
-                Some(SfVal::Other)
-            }
-            _ => None,
-        }
-    }
-
-    #[cold] #[inline(never)]
-    fn sf_parse_params(s: &[u8], i: &mut usize) -> Option<()> {
-        while s.get(*i) == Some(&b';') {
-            *i += 1;
-            sf_skip_sp(s, i);
-            sf_parse_key(s, i)?;
-            if s.get(*i) == Some(&b'=') { *i += 1; sf_parse_bare_item(s, i)?; }
-        }
-        Some(())
-    }
-
-    #[cold] #[inline(never)]
-    fn sf_parse_inner_list(s: &[u8], i: &mut usize) -> Option<()> {
-        *i += 1;
-        sf_skip_sp(s, i);
-        while s.get(*i) != Some(&b')') {
-            sf_parse_bare_item(s, i)?;
-            if s.get(*i) == Some(&b';') { sf_parse_params(s, i)?; }
-            let mut sp = false;
-            while s.get(*i) == Some(&b' ') { (*i, sp) = (*i + 1, true); }
-            if s.get(*i) == Some(&b')') { break; }
-            if !sp { return None; }
-        }
-        *i += 1;
-        if s.get(*i) == Some(&b';') { sf_parse_params(s, i)?; }
-        Some(())
-    }
-
     impl ExtensiblePriority {
         /// Default RFC 9218 priority (`urgency = 3`, `incremental = false`).
         pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
@@ -145,32 +623,21 @@ compact_items! {
 
         #[cold] #[inline(never)]
         fn parse_into_slow(&mut self, input: &[u8]) -> Option<()> {
-            let mut i = 0usize;
-            sf_skip_ows(input, &mut i);
-            if i == input.len() { return Some(()); }
-            loop {
-                let key = sf_parse_key(input, &mut i)?;
-                let val = if input.get(i) == Some(&b'=') {
-                    i += 1;
-                    if input.get(i) == Some(&b'(') { sf_parse_inner_list(input, &mut i)?; SfVal::Other }
-                    else {
-                        let v = sf_parse_bare_item(input, &mut i)?;
-                        if input.get(i) == Some(&b';') { sf_parse_params(input, &mut i)?; }
-                        v
-                    }
-                } else {
-                    if input.get(i) == Some(&b';') { sf_parse_params(input, &mut i)?; }
-                    SfVal::Bool(true)
-                };
-                if key == b"u" { self.urgency = match val { SfVal::Int(n) if (0..=7).contains(&n) => n as u8, _ => Self::DEFAULT.urgency }; }
-                else if key == b"i" { self.incremental = match val { SfVal::Bool(b) => b, _ => Self::DEFAULT.incremental }; }
-                sf_skip_ows(input, &mut i);
-                if i == input.len() { return Some(()); }
-                if input[i] != b',' { return None; }
-                i += 1;
-                sf_skip_ows(input, &mut i);
-                if i == input.len() { return None; }
+            for entry in sfv::parse_dict(input) {
+                let (key, member) = entry.ok()?;
+                if key == b"u" {
+                    self.urgency = match member {
+                        sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Integer(n), .. }) if (0..=7).contains(&n) => n as u8,
+                        _ => Self::DEFAULT.urgency,
+                    };
+                } else if key == b"i" {
+                    self.incremental = match member {
+                        sfv::ListMember::Item(sfv::Item { bare: sfv::BareItem::Boolean(b), .. }) => b,
+                        _ => Self::DEFAULT.incremental,
+                    };
+                }
             }
+            Some(())
         }
 
         #[inline(always)]
