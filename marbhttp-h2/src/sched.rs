@@ -1,7 +1,7 @@
 //! O(1) RFC 9218 priority scheduling, slot-indexed slab stream table, and intrusive dual stream queues.
 
 use alloc::vec::Vec;
-use marbhttp_header_secure::binary_http::{IntMap, RequestMethod};
+use marbhttp_header_secure::binary_http::{IntMap, IntrusiveKey, IntrusiveLink, RequestMethod, UrgencyBuckets};
 
 use crate::conn::{H2Connection, StreamState};
 use crate::error::H2Error;
@@ -10,29 +10,18 @@ use crate::frame::StreamPriority;
 compact_items! {
     pub(crate) const SLOT_NONE: u32 = u32::MAX;
     const INLINE_SLOTS: usize = 8;
-    #[derive(Clone, Copy, Debug)] struct SchedNode { sid: u32, prev: u32, next: u32, urgency: u8 }
+    #[derive(Clone, Copy, Debug)] struct SchedNode { sid: u32, link: IntrusiveLink<u32>, urgency: u8 }
     /// Bounded O(1) RFC 9218 §9 priority scheduler using a reusable slab, intrusive urgency buckets (`0..=7`), and a non-empty bitmask.
-    #[derive(Clone, Debug)] pub struct PriorityScheduler { nodes: Vec<SchedNode>, free_head: u32, head: [u32; 8], tail: [u32; 8], non_empty_mask: u8, index: IntMap<u32> }
+    #[derive(Clone, Debug)] pub struct PriorityScheduler { nodes: Vec<SchedNode>, free_head: u32, buckets: UrgencyBuckets<u32>, index: IntMap<u32> }
     impl Default for PriorityScheduler { #[inline] fn default() -> Self { Self::new() } }
     impl PriorityScheduler {
         /// Creates an empty [`PriorityScheduler`].
-        #[inline] pub const fn new() -> Self { Self { nodes: Vec::new(), free_head: SLOT_NONE, head: [SLOT_NONE; 8], tail: [SLOT_NONE; 8], non_empty_mask: 0, index: IntMap::new() } }
+        #[inline] pub const fn new() -> Self { Self { nodes: Vec::new(), free_head: SLOT_NONE, buckets: UrgencyBuckets::EMPTY, index: IntMap::new() } }
         /// Returns `true` if no streams are currently queued.
         #[inline(always)] pub const fn is_empty(&self) -> bool { self.index.is_empty() }
-        #[inline(always)] fn link_tail(&mut self, slot: u32, u: usize) {
-            let t = self.tail[u];
-            (self.nodes[slot as usize].prev, self.nodes[slot as usize].next) = (t, SLOT_NONE);
-            if t == SLOT_NONE { self.head[u] = slot; } else { self.nodes[t as usize].next = slot; }
-            (self.tail[u], self.non_empty_mask) = (slot, self.non_empty_mask | (1u8 << u));
-        }
-        #[inline(always)] fn unlink_node(&mut self, slot: u32, u: usize) {
-            let (p, n) = (self.nodes[slot as usize].prev, self.nodes[slot as usize].next);
-            if p == SLOT_NONE { self.head[u] = n; } else { self.nodes[p as usize].next = n; }
-            if n == SLOT_NONE { self.tail[u] = p; } else { self.nodes[n as usize].prev = p; }
-            if self.head[u] == SLOT_NONE { self.non_empty_mask &= !(1u8 << u); }
-            (self.nodes[slot as usize].prev, self.nodes[slot as usize].next) = (SLOT_NONE, SLOT_NONE);
-        }
-        #[inline(always)] fn free_node(&mut self, slot: u32) { self.nodes[slot as usize].next = self.free_head; self.free_head = slot; }
+        #[inline(always)] fn link_tail(&mut self, slot: u32, u: usize) { self.buckets.push_back(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link)); }
+        #[inline(always)] fn unlink_node(&mut self, slot: u32, u: usize) { self.buckets.unlink(u, slot, &mut self.nodes, |v, s| Some(&mut v[s as usize].link)); }
+        #[inline(always)] fn free_node(&mut self, slot: u32) { self.nodes[slot as usize].link.next = self.free_head; self.free_head = slot; }
         /// Queues or reprioritizes `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1) with zero stale entries.
         #[inline] pub fn push(&mut self, stream_id: u32, priority: StreamPriority) {
             if stream_id == 0 { return; }
@@ -45,10 +34,10 @@ compact_items! {
                 self.link_tail(slot, u as usize);
                 return;
             }
-            let node = SchedNode { sid: stream_id, prev: SLOT_NONE, next: SLOT_NONE, urgency: u };
+            let node = SchedNode { sid: stream_id, link: IntrusiveLink::EMPTY, urgency: u };
             let slot = if self.free_head != SLOT_NONE {
                 let s = self.free_head;
-                self.free_head = self.nodes[s as usize].next;
+                self.free_head = self.nodes[s as usize].link.next;
                 self.nodes[s as usize] = node;
                 s
             } else {
@@ -71,27 +60,27 @@ compact_items! {
         /// Pops the next highest-priority writable stream in O(1) amortized, skipping flow-control-blocked streams without heap allocation.
         #[inline] pub fn next_stream(&mut self, conn: &H2Connection, requeue_if_incremental: bool) -> Option<u32> {
             if conn.conn_send_window() <= 0 { return None; }
-            let mut mask = self.non_empty_mask;
+            let mut mask = self.buckets.mask();
             while mask != 0 {
                 let (u, mut jumped) = (mask.trailing_zeros() as usize, false);
-                let (mut cur, stop) = (self.head[u], self.tail[u]);
-                while cur != SLOT_NONE {
-                    let (next, sid, at_stop) = (self.nodes[cur as usize].next, self.nodes[cur as usize].sid, cur == stop);
+                let (mut cur, stop) = (self.buckets.head(u), self.buckets.tail(u));
+                while let Some(c) = cur {
+                    let (next, sid, at_stop) = (u32::from_link(self.nodes[c as usize].link.next), self.nodes[c as usize].sid, Some(c) == stop);
                     if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) {
-                        self.unlink_node(cur, u); self.free_node(cur); self.index.remove(sid as u64);
+                        self.unlink_node(c, u); self.free_node(c); self.index.remove(sid as u64);
                         if at_stop { break; } cur = next; continue;
                     }
                     let prio = conn.stream_priority(sid);
                     let nu = prio.urgency.min(7) as usize;
                     if nu != u {
-                        self.unlink_node(cur, u); self.nodes[cur as usize].urgency = nu as u8; self.link_tail(cur, nu);
+                        self.unlink_node(c, u); self.nodes[c as usize].urgency = nu as u8; self.link_tail(c, nu);
                         mask |= 1u8 << nu;
                         if nu < u { jumped = true; break; }
                         if at_stop { break; } cur = next; continue;
                     }
                     if conn.stream_send_window(sid).is_some_and(|w| w <= 0) { if at_stop { break; } cur = next; continue; }
-                    if !requeue_if_incremental { self.unlink_node(cur, u); self.free_node(cur); self.index.remove(sid as u64); }
-                    else if prio.incremental && self.tail[u] != cur { self.unlink_node(cur, u); self.link_tail(cur, u); }
+                    if !requeue_if_incremental { self.unlink_node(c, u); self.free_node(c); self.index.remove(sid as u64); }
+                    else if prio.incremental && self.buckets.tail(u) != Some(c) { self.unlink_node(c, u); self.link_tail(c, u); }
                     return Some(sid);
                 }
                 if !jumped { mask &= !(1u8 << u); }
@@ -111,11 +100,9 @@ compact_items! {
     const LINKED_FLAGS: [u8; 2] = [FLAG_WRITABLE_LINKED, FLAG_READY_LINKED];
     #[inline(always)] const fn pack_method(m: RequestMethod) -> u8 { match m { RequestMethod::Other => 0, RequestMethod::Head => 1, RequestMethod::Connect => 2 } }
     #[inline(always)] const fn unpack_method(f: u8) -> RequestMethod { match (f >> FLAG_METHOD_SHIFT) & 3 { 1 => RequestMethod::Head, 2 => RequestMethod::Connect, _ => RequestMethod::Other } }
-    #[derive(Clone, Copy, Debug)] pub(crate) struct IntrusiveLink { pub(crate) prev: u32, pub(crate) next: u32 }
-    impl IntrusiveLink { const EMPTY: Self = Self { prev: SLOT_NONE, next: SLOT_NONE }; }
     #[derive(Clone, Copy, Debug)] pub(crate) struct StreamEntry {
         pub(crate) sid: u32, pub(crate) recv_window: i32, pub(crate) send_window: i32, pub(crate) pending_release: u32, pub(crate) informational_count: u32,
-        pub(crate) links: [IntrusiveLink; 2], pub(crate) body_expected: u64, pub(crate) body_received: u64, pub(crate) priority: StreamPriority, pub(crate) state: StreamState, pub(crate) flags: u8,
+        pub(crate) links: [IntrusiveLink<u32>; 2], pub(crate) body_expected: u64, pub(crate) body_received: u64, pub(crate) priority: StreamPriority, pub(crate) state: StreamState, pub(crate) flags: u8,
     }
     #[derive(Clone, Copy, Debug)] pub(crate) struct StreamInit {
         pub(crate) state: StreamState, pub(crate) expected: Option<u64>, pub(crate) headers_received: bool, pub(crate) local_headers_sent: bool, pub(crate) method: RequestMethod, pub(crate) priority: StreamPriority,
@@ -230,35 +217,19 @@ compact_items! {
         }
         #[inline(always)] pub(crate) fn slot_count(&self) -> u32 { (INLINE_SLOTS + self.overflow.len()) as u32 }
     }
-    #[derive(Clone, Copy, Debug)] struct UrgencyBuckets { head: [u32; 8], tail: [u32; 8], mask: u8 }
-    impl UrgencyBuckets { #[inline(always)] const fn new() -> Self { Self { head: [SLOT_NONE; 8], tail: [SLOT_NONE; 8], mask: 0 } } }
-    #[derive(Clone, Copy, Debug)] pub(crate) struct StreamQueues { buckets: [UrgencyBuckets; 2] }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct StreamQueues { buckets: [UrgencyBuckets<u32>; 2] }
     impl StreamQueues {
-        #[inline(always)] pub(crate) const fn new() -> Self { Self { buckets: [UrgencyBuckets::new(); 2] } }
-        #[inline(always)] pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i64) -> Option<u32> {
-            let b = &self.buckets[Q];
-            (conn_send_window > 0 && b.mask != 0).then(|| table.get_slot(b.head[b.mask.trailing_zeros() as usize]).sid)
-        }
+        #[inline(always)] pub(crate) const fn new() -> Self { Self { buckets: [UrgencyBuckets::EMPTY; 2] } }
+        #[inline(always)] pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i64) -> Option<u32> { (conn_send_window > 0).then(|| self.buckets[Q].peek_highest().map(|s| table.get_slot(s).sid)).flatten() }
         #[inline(always)] pub(crate) fn link_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) {
-            let tail = self.buckets[Q].tail[u];
-            let e = table.get_slot_mut(slot);
-            if (e.flags & LINKED_FLAGS[Q]) != 0 { return; }
+            let tail = self.buckets[Q].tail_link(u); let e = table.get_slot_mut(slot); if (e.flags & LINKED_FLAGS[Q]) != 0 { return; }
             (e.links[Q], e.flags) = (IntrusiveLink { prev: tail, next: SLOT_NONE }, e.flags | LINKED_FLAGS[Q]);
-            if tail == SLOT_NONE { self.buckets[Q].head[u] = slot; } else { table.get_slot_mut(tail).links[Q].next = slot; }
-            (self.buckets[Q].tail[u], self.buckets[Q].mask) = (slot, self.buckets[Q].mask | (1u8 << u));
+            let _ = self.buckets[Q].link_tail(u, slot, table, |t, s| Some(&mut t.get_slot_mut(s).links[Q]));
         }
-        #[inline(always)] fn unlink_links<const Q: usize>(&mut self, table: &mut StreamTable, link: IntrusiveLink, u: usize) {
-            let b = &mut self.buckets[Q];
-            if link.prev == SLOT_NONE { b.head[u] = link.next; } else { table.get_slot_mut(link.prev).links[Q].next = link.next; }
-            if link.next == SLOT_NONE { b.tail[u] = link.prev; } else { table.get_slot_mut(link.next).links[Q].prev = link.prev; }
-            if b.head[u] == SLOT_NONE { b.mask &= !(1u8 << u); }
-        }
+        #[inline(always)] fn unlink_links<const Q: usize>(&mut self, table: &mut StreamTable, link: IntrusiveLink<u32>, u: usize) { self.buckets[Q].unlink_links(u, link, table, |t, s| Some(&mut t.get_slot_mut(s).links[Q])); }
         #[inline(always)] pub(crate) fn unlink_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) {
-            let e = table.get_slot_mut(slot);
-            if (e.flags & LINKED_FLAGS[Q]) == 0 { return; }
-            let link = e.links[Q];
-            (e.links[Q], e.flags) = (IntrusiveLink::EMPTY, e.flags & !LINKED_FLAGS[Q]);
-            self.unlink_links::<Q>(table, link, u);
+            let e = table.get_slot_mut(slot); if (e.flags & LINKED_FLAGS[Q]) == 0 { return; }
+            let link = core::mem::replace(&mut e.links[Q], IntrusiveLink::EMPTY); e.flags &= !LINKED_FLAGS[Q]; self.unlink_links::<Q>(table, link, u);
         }
         #[inline(always)] fn rotate_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) { self.unlink_slot::<Q>(table, slot, u); self.link_slot::<Q>(table, slot, u); }
         #[inline(always)] pub(crate) fn insert_stream(&mut self, table: &mut StreamTable, sid: u32, entry: StreamEntry) {

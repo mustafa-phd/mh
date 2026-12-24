@@ -3,7 +3,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use marbhttp_header_secure::binary_http::{BodyTracker, IntMap};
+use marbhttp_header_secure::binary_http::{BodyTracker, IntMap, IntrusiveLink, IntrusiveList};
 
 use crate::conn::H3Role;
 use crate::error::H3Error;
@@ -16,42 +16,26 @@ compact_items! {
     #[derive(Clone, Copy, Debug)] pub(crate) struct RequestStreamState { pub(crate) body: BodyTracker, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) awaiting_final_response: bool, pub(crate) is_connect_tunnel: bool, pub(crate) informational_count: u32 }
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) is_trailers: bool }
     #[derive(Clone, Debug, Default)] struct BlockedMetaQueue { queue: VecDeque<BlockedStreamMeta>, counted_unstarted: bool }
-    #[derive(Clone, Copy, Debug)] struct PriorityEntry { prio: H3Priority, in_inactive: bool, prev: Option<u64>, next: Option<u64> }
+    #[derive(Clone, Copy, Debug)] struct PriorityEntry { prio: H3Priority, in_inactive: bool, link: IntrusiveLink<u64> }
 
-    #[derive(Clone, Debug, Default)] pub(crate) struct PriorityTable { entries: IntMap<PriorityEntry>, inactive: Option<(u64, u64)> }
+    #[derive(Clone, Debug, Default)] pub(crate) struct PriorityTable { entries: IntMap<PriorityEntry>, inactive: IntrusiveList<u64> }
     impl PriorityTable {
         #[inline] pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
         #[inline] pub(crate) fn get(&self, id: u64) -> H3Priority { self.entries.get(id).map_or(H3Priority::DEFAULT, |e| e.prio) }
-        #[inline] fn unlink_inactive(&mut self, prev: Option<u64>, next: Option<u64>) {
-            if let Some(p) = prev && let Some(pe) = self.entries.get_mut(p) { pe.next = next; }
-            if let Some(n) = next && let Some(ne) = self.entries.get_mut(n) { ne.prev = prev; }
-            match (prev, next) {
-                (None, None) => self.inactive = None,
-                (None, Some(n)) => if let Some(h) = self.inactive.as_mut() { h.0 = n; },
-                (Some(p), None) => if let Some(h) = self.inactive.as_mut() { h.1 = p; },
-                _ => {}
-            }
-        }
         #[inline] pub(crate) fn mark_inactive(&mut self, id: u64) {
-            let old_tail = self.inactive.map(|(_, t)| t);
-            let Some(e) = self.entries.get_mut(id) else { return };
-            if e.in_inactive { return; }
-            (e.in_inactive, e.prev, e.next) = (true, old_tail, None);
-            if let Some(t) = old_tail { if let Some(te) = self.entries.get_mut(t) { te.next = Some(id); } self.inactive.as_mut().unwrap().1 = id; } else { self.inactive = Some((id, id)); }
+            let old_tail = self.inactive.tail_link(); let Some(e) = self.entries.get_mut(id) else { return }; if e.in_inactive { return; }
+            (e.in_inactive, e.link) = (true, IntrusiveLink { prev: old_tail, next: None }); let _ = self.inactive.link_tail(id, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link));
         }
         #[inline] pub(crate) fn mark_active(&mut self, id: u64) {
-            if self.entries.is_empty() { return; }
-            let Some((prev, next)) = self.entries.get_mut(id).and_then(|e| e.in_inactive.then(|| { let l = (e.prev, e.next); (e.in_inactive, e.prev, e.next) = (false, None, None); l })) else { return };
-            self.unlink_inactive(prev, next);
+            if let Some(link) = (!self.entries.is_empty()).then(|| self.entries.get_mut(id).and_then(|e| e.in_inactive.then(|| { e.in_inactive = false; core::mem::replace(&mut e.link, IntrusiveLink::EMPTY) }))).flatten() {
+                self.inactive.unlink_links(link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link));
+            }
         }
-        #[inline] pub(crate) fn remove(&mut self, id: u64) {
-            if !self.entries.is_empty() && let Some(e) = self.entries.remove(id) && e.in_inactive { self.unlink_inactive(e.prev, e.next); }
-        }
+        #[inline] pub(crate) fn remove(&mut self, id: u64) { if !self.entries.is_empty() && let Some(e) = self.entries.remove(id) && e.in_inactive { self.inactive.unlink_links(e.link, &mut self.entries, |m, k| m.get_mut(k).map(|e| &mut e.link)); } }
         #[inline] pub(crate) fn record(&mut self, id: u64, prio: H3Priority, override_existing: bool, is_active: bool, cap: usize) {
             if let Some(e) = self.entries.get_mut(id) { if override_existing { e.prio = prio; } return; }
-            if self.entries.len() >= cap { let Some((evict_id, _)) = self.inactive else { return }; self.remove(evict_id); }
-            self.entries.insert(id, PriorityEntry { prio, in_inactive: false, prev: None, next: None });
-            if !is_active { self.mark_inactive(id); }
+            if self.entries.len() >= cap { let Some(evict_id) = self.inactive.head() else { return }; self.remove(evict_id); }
+            self.entries.insert(id, PriorityEntry { prio, in_inactive: false, link: IntrusiveLink::EMPTY }); if !is_active { self.mark_inactive(id); }
         }
     }
 
