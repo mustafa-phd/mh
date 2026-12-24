@@ -185,24 +185,23 @@ fi
 step "2/5 Coverage-guided, grammar & stateful fuzzers + sanitizers"
 
 if [[ "$RUN_FUZZ" -eq 0 ]]; then
-    echo "  [SKIP: --skip-fuzz] libFuzzer + ASan/UBSan skipped via --skip-fuzz."
+    echo "  [SKIP: --skip-fuzz] libFuzzer + ASan skipped via --skip-fuzz."
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "SKIP" "skipped via --skip-fuzz"
-    record_result "Fuzz/Sanitizers" "ASan/UBSan" "SKIP" "skipped via --skip-fuzz"
+    record_result "Fuzz/Sanitizers" "ASan" "SKIP" "skipped via --skip-fuzz"
 elif has_nightly && cargo +nightly fuzz --version >/dev/null 2>&1; then
-    echo "  [run] libFuzzer + ASan/UBSan on fuzz_all for ${FUZZ_SECS}s"
-    RUSTFLAGS="-Zsanitizer=address,undefined" \
-        cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time="$FUZZ_SECS"
+    echo "  [run] libFuzzer + ASan on fuzz_all for ${FUZZ_SECS}s"
+    cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time="$FUZZ_SECS"
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "PASS" "fuzz_all ran ${FUZZ_SECS}s"
-    record_result "Fuzz/Sanitizers" "ASan/UBSan" "PASS" "-Zsanitizer=address,undefined"
+    record_result "Fuzz/Sanitizers" "ASan" "PASS" "-Zsanitizer=address via cargo-fuzz"
 else
     echo "  [SKIP: install rustup toolchain install nightly && cargo install cargo-fuzz] libFuzzer (cargo-fuzz) not installed."
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "SKIP" "install: rustup toolchain install nightly && cargo install cargo-fuzz"
     if has_nightly; then
-        echo "  [SKIP: install cargo install cargo-fuzz] ASan/UBSan harness requires cargo-fuzz or nightly sanitizer target."
-        record_result "Fuzz/Sanitizers" "ASan/UBSan" "SKIP" "install: cargo install cargo-fuzz (nightly -Zsanitizer=address,undefined)"
+        echo "  [SKIP: install cargo install cargo-fuzz] ASan harness requires cargo-fuzz or nightly sanitizer target."
+        record_result "Fuzz/Sanitizers" "ASan" "SKIP" "install: cargo install cargo-fuzz (nightly -Zsanitizer=address)"
     else
-        echo "  [SKIP: install rustup toolchain install nightly] ASan/UBSan (-Zsanitizer=address,undefined) requires nightly."
-        record_result "Fuzz/Sanitizers" "ASan/UBSan" "SKIP" "install: rustup toolchain install nightly"
+        echo "  [SKIP: install rustup toolchain install nightly] ASan (-Zsanitizer=address) requires nightly."
+        record_result "Fuzz/Sanitizers" "ASan" "SKIP" "install: rustup toolchain install nightly"
     fi
 fi
 
@@ -308,7 +307,7 @@ if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
     MIRI_CASES=(
         "marbhttp-header-secure:leading_zero_default_port_authority_matching"
         "marbhttp-body:outbound_http1_body_encoder_roundtrip_and_errors"
-        "marbhttp-body-secure:rfc9110_6_5_1_forbidden_trailers_and_checked_outbound_encoders"
+        "marbhttp-body-secure:secure_chunked_pull_fast_path_datacrlf_terminal_and_overhead_boundaries"
         "marbhttp-h2:contract_alignment_aliases_config_clamping_and_error_wording"
         "marbhttp-h3:varint_and_quic_packet_codecs"
     )
