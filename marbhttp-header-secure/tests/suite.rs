@@ -1844,4 +1844,78 @@ th!(items
             assert_eq!(p_slice.as_slice(), p_vec.as_slice());
         }
     }
+    #[test]
+    fn single_pass_uri_and_field_block_ergonomics() {
+        // 1. Single-pass path/query parsing across every length tier (2..=80) and '?' position
+        for len in [2usize, 5, 15, 16, 17, 24, 31, 32, 33, 48, 64, 65, 80] {
+            let mut plain = vec![b'a'; len];
+            plain[0] = b'/';
+            let t = uri::parse_target_bytes(&plain).unwrap();
+            assert_eq!((t.form(), t.path_slice(&plain), t.query_slice(&plain)), (uri::TargetForm::Origin, Some(plain.as_slice()), None));
+
+            for qpos in [1usize, len / 2, len - 1] {
+                let mut with_q = plain.clone();
+                with_q[qpos] = b'?';
+                if qpos + 2 < len { with_q[qpos + 2] = b'?'; } // second '?' stays inside query
+                let tq = uri::parse_target_bytes(&with_q).unwrap();
+                assert_eq!((tq.path_slice(&with_q), tq.query_slice(&with_q)), (Some(&with_q[..qpos]), Some(&with_q[qpos + 1..])));
+            }
+        }
+        // Percent-encoding before and after '?' across hybrid/scalar fallback paths
+        for raw in [
+            b"/a%20b?k=%2F1".as_slice(),
+            b"/0123456789abcdef%20path?q=1&b=%2B2".as_slice(),
+            b"/0123456789abcdef?q=%20val_0123456789abcdef".as_slice(),
+            b"/0123456789abcdef0123456789abcdef%20x?y=1".as_slice(),
+        ] {
+            let q = raw.iter().position(|&b| b == b'?').unwrap();
+            let t = uri::parse_target_bytes(raw).unwrap();
+            assert_eq!((t.path_slice(raw), t.query_slice(raw)), (Some(&raw[..q]), Some(&raw[q + 1..])));
+        }
+        // Invalid byte after '?' must still be rejected
+        assert_eq!(uri::parse_target_bytes(b"/0123456789abcdef?bad space"), Err(MalformedRequestTarget));
+        assert_eq!(uri::parse_target_bytes(b"/a?bad\x01"), Err(MalformedRequestTarget));
+
+        // 2. Single-pass authority-form target parsing & rejections
+        for (raw, kind, host, port) in [
+            (b"example.com:443".as_slice(), uri::HostKind::RegName, b"example.com".as_slice(), 443u16),
+            (b"127.0.0.1:8080".as_slice(), uri::HostKind::Ipv4, b"127.0.0.1".as_slice(), 8080),
+            (b"[::1]:8443".as_slice(), uri::HostKind::Ipv6, b"[::1]".as_slice(), 8443),
+            (b"example.com.:443".as_slice(), uri::HostKind::RegName, b"example.com.".as_slice(), 443),
+            (b"exa%20mple.com:443".as_slice(), uri::HostKind::RegName, b"exa%20mple.com".as_slice(), 443),
+        ] {
+            let t = uri::parse_target_bytes(raw).unwrap();
+            let a = t.authority().unwrap();
+            assert_eq!((t.form(), a.kind(), a.host_slice(raw), a.port()), (uri::TargetForm::Authority, kind, host, Some(port)));
+        }
+        for bad in [
+            b"example.com".as_slice(),
+            b"example.com:".as_slice(),
+            b":443".as_slice(),
+            b"[::1]".as_slice(),
+            b"[::1]:".as_slice(),
+            b"[::1]:443/x".as_slice(),
+            b"example.com:443/x".as_slice(),
+            b"example.com/x:443".as_slice(),
+            b"example.com?q=1:443".as_slice(),
+            b"0x7f.0.0.1:80".as_slice(),
+        ] {
+            assert_eq!(uri::parse_target_bytes(bad), Err(MalformedRequestTarget), "expected Err for {bad:?}");
+        }
+
+        // 3. FieldBlock::push_span_header_flags & iter_with_flags
+        #[cfg(feature = "alloc")]
+        {
+            use binary_http::{FieldBlock, PROV_NEVER_INDEXED, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE};
+            let mut fb = FieldBlock::new();
+            let (ns, vs) = (fb.append_bytes(b":path"), fb.append_bytes(b"/ok"));
+            fb.push_span_header_flags(Header { name: ns, value: vs }, PROV_VALID_NAME | PROV_VALID_VALUE | PROV_VALID_PCHAR);
+            let (ns2, vs2) = (fb.append_bytes(b"authorization"), fb.append_bytes(b"Bearer tok"));
+            fb.push_span_header_flags(Header { name: ns2, value: vs2 }, PROV_VALID_NAME | PROV_VALID_VALUE | PROV_NON_FORBIDDEN | PROV_NEVER_INDEXED);
+            let prov = fb.validation_provenance();
+            assert_eq!((prov.valid_name, prov.valid_value, prov.non_forbidden, prov.valid_pchar), (0b11, 0b11, 0b10, 0b01));
+            let items: Vec<_> = fb.iter_with_flags().collect();
+            assert_eq!(items, vec![(b":path".as_slice(), b"/ok".as_slice(), false), (b"authorization".as_slice(), b"Bearer tok".as_slice(), true)]);
+        }
+    }
 );
