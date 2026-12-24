@@ -13,6 +13,7 @@
 //! ```
 use core::{fmt, mem::MaybeUninit, result, str};
 pub mod lazy;
+pub mod media;
 mod simd;
 pub mod span;
 use marbhttp_header_secure::HEX_LUT;
@@ -1220,6 +1221,7 @@ pub mod cond {
 /// `http://example.com:/x`, which yield `port() == None`), while authority-form request-targets
 /// (e.g. `CONNECT example.com:`) still require an explicit numeric port per RFC 9112 §3.2.3.
 pub mod uri {
+    use core::fmt;
     pub use marbhttp_header_secure::uri::{Authority, HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm};
     use marbhttp_header_secure::{ParseError, SecureError, Span};
     crate::def_items! {
@@ -1256,6 +1258,151 @@ pub mod uri {
             let ps = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
             if !ps.is_empty() { if let Some(pq) = crate::simd::scan_pq_fast(ps, span.off) { return Ok(pq); } }
             parse_pq_slow(buf, span)
+        }
+        crate::def_err_enum!(
+            /// Errors returned by [`percent_decode`] and [`normalize_path`].
+            pub enum PathNormError {
+                Empty => "empty URI path",
+                InvalidPath => "invalid URI path",
+                InvalidPercentEncoding => "invalid percent-encoding",
+                EmbeddedNul => "embedded NUL byte in URI path",
+                BufferTooSmall => "output buffer too small for normalized path",
+            }
+        );
+        /// Result of zero-copy URI path normalization or percent-decoding.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum NormalizedPath<'a> {
+            /// Input was already clean/normalized and is borrowed zero-copy.
+            Borrowed(&'a [u8]),
+            /// Input was decoded and/or normalized into the caller-supplied output buffer.
+            Normalized(&'a [u8]),
+        }
+        impl<'a> NormalizedPath<'a> {
+            /// Returns the resulting path byte slice.
+            #[inline(always)] pub const fn as_bytes(&self) -> &'a [u8] { match *self { Self::Borrowed(b) | Self::Normalized(b) => b } }
+            /// Returns `true` if the fast path returned a zero-copy borrow of the original input.
+            #[inline(always)] pub const fn is_borrowed(&self) -> bool { matches!(*self, Self::Borrowed(_)) }
+        }
+        /// Fast SWAR/SSE2 check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments.
+        #[inline] pub fn is_clean_path(path: &[u8]) -> bool {
+            !path.is_empty() && path[0] == b'/' && crate::simd::scan_path_fast(path) == crate::simd::PathScanResult::Clean
+        }
+        #[inline(always)] fn decode_next_byte(input: &[u8], i: &mut usize) -> Result<Option<u8>, PathNormError> {
+            let len = input.len();
+            if *i >= len { return Ok(None); }
+            let b = input[*i];
+            if b == 0 { return Err(PathNormError::EmbeddedNul); }
+            if b == b'%' {
+                if *i + 2 >= len { return Err(PathNormError::InvalidPercentEncoding); }
+                let (hi, lo) = (crate::HEX_LUT[input[*i + 1] as usize], crate::HEX_LUT[input[*i + 2] as usize]);
+                if (hi | lo) == 0xFF { return Err(PathNormError::InvalidPercentEncoding); }
+                let decoded = (hi << 4) | lo;
+                if decoded == 0 { return Err(PathNormError::EmbeddedNul); }
+                *i += 3;
+                return Ok(Some(decoded));
+            }
+            *i += 1;
+            Ok(Some(b))
+        }
+        #[cold] #[inline(never)] fn percent_decode_slow<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            let (mut i, mut w) = (0usize, 0usize);
+            while let Some(b) = decode_next_byte(input, &mut i)? {
+                crate::ensure!(w < out.len(), PathNormError::BufferTooSmall);
+                out[w] = b;
+                w += 1;
+            }
+            Ok(NormalizedPath::Normalized(&out[..w]))
+        }
+        /// Percent-decodes `input` with a zero-copy SWAR/SSE2 fast path when no `%` is present.
+        ///
+        /// Fails closed on raw NUL (`\0`), encoded NUL (`%00`), and malformed percent-encodings.
+        #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            match crate::simd::scan_percent_or_nul(input) {
+                crate::simd::PathScanResult::Clean => Ok(NormalizedPath::Borrowed(input)),
+                crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul),
+                crate::simd::PathScanResult::NeedsNorm => percent_decode_slow(input, out),
+            }
+        }
+        #[inline(always)] fn push_byte(out: &mut [u8], w: &mut usize, b: u8) -> Result<(), PathNormError> {
+            crate::ensure!(*w < out.len(), PathNormError::BufferTooSmall);
+            out[*w] = b;
+            *w += 1;
+            Ok(())
+        }
+        #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            let mut w = 0usize;
+            push_byte(out, &mut w, b'/')?;
+            let mut i = 1usize;
+            let mut trailing_slash = false;
+            loop {
+                let mut b0 = loop {
+                    match decode_next_byte(input, &mut i)? {
+                        Some(b'/') => trailing_slash = true,
+                        Some(b) => break b,
+                        None => {
+                            if trailing_slash && w > 1 && out[w - 1] != b'/' { push_byte(out, &mut w, b'/')?; }
+                            return Ok(NormalizedPath::Normalized(&out[..w]));
+                        }
+                    }
+                };
+                if b0 == b'.' {
+                    match decode_next_byte(input, &mut i)? {
+                        None => {
+                            if w > 1 && out[w - 1] != b'/' { push_byte(out, &mut w, b'/')?; }
+                            return Ok(NormalizedPath::Normalized(&out[..w]));
+                        }
+                        Some(b'/') => { trailing_slash = true; continue; }
+                        Some(b'.') => match decode_next_byte(input, &mut i)? {
+                            None => {
+                                while w > 1 && out[w - 1] == b'/' { w -= 1; }
+                                while w > 1 && out[w - 1] != b'/' { w -= 1; }
+                                if w > 1 && out[w - 1] != b'/' { push_byte(out, &mut w, b'/')?; }
+                                return Ok(NormalizedPath::Normalized(&out[..w]));
+                            }
+                            Some(b'/') => {
+                                while w > 1 && out[w - 1] == b'/' { w -= 1; }
+                                while w > 1 && out[w - 1] != b'/' { w -= 1; }
+                                trailing_slash = true;
+                                continue;
+                            }
+                            Some(b2) => {
+                                if w > 1 && out[w - 1] != b'/' { push_byte(out, &mut w, b'/')?; }
+                                push_byte(out, &mut w, b'.')?;
+                                push_byte(out, &mut w, b'.')?;
+                                b0 = b2;
+                            }
+                        },
+                        Some(b1) => {
+                            if w > 1 && out[w - 1] != b'/' { push_byte(out, &mut w, b'/')?; }
+                            push_byte(out, &mut w, b'.')?;
+                            b0 = b1;
+                        }
+                    }
+                } else if w > 1 && out[w - 1] != b'/' {
+                    push_byte(out, &mut w, b'/')?;
+                }
+                push_byte(out, &mut w, b0)?;
+                loop {
+                    match decode_next_byte(input, &mut i)? {
+                        None => return Ok(NormalizedPath::Normalized(&out[..w])),
+                        Some(b'/') => { trailing_slash = true; break; }
+                        Some(b) => push_byte(out, &mut w, b)?,
+                    }
+                }
+            }
+        }
+        /// Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) with a zero-copy SWAR/SSE2 fast path.
+        ///
+        /// Clean paths without `%`, `//`, or `.`/`..` dot-segments return [`NormalizedPath::Borrowed`] immediately.
+        /// Fails closed on raw NUL (`\0`), encoded NUL (`%00`), invalid hex, empty input, or non-`/` paths.
+        #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            crate::ensure!(!input.is_empty(), PathNormError::Empty);
+            crate::ensure!(input[0] == b'/', PathNormError::InvalidPath);
+            match crate::simd::scan_path_fast(input) {
+                crate::simd::PathScanResult::Clean => Ok(NormalizedPath::Borrowed(input)),
+                crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul),
+                crate::simd::PathScanResult::NeedsNorm => normalize_path_slow(input, out),
+            }
         }
     }
 }

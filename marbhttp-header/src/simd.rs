@@ -1606,10 +1606,12 @@ def_items! {
         );
         None
     });
-    cfg_tier!(sse42 #[target_feature(enable = "sse4.2")] unsafe fn blank_search_sse42(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
-        let (cr, lf, ptr, mut bp) = (_mm_set1_epi8(13), _mm_set1_epi8(10), buf.as_ptr(), hs - 1);
-        // SAFETY: `tot >= 16` and `at + 16 <= tot`.
-        blank_search_tail_loop!(16, 14, u32, 0xFFFF, bp, tot, |at| { let d = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) }; ((_mm_movemask_epi8(_mm_cmpeq_epi8(d, cr)) as u32) & 0xFFFF, (_mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u32) & 0xFFFF) });
+    cfg_tier!(sse42 #[cfg_attr(target_arch = "x86", target_feature(enable = "sse4.2"))] #[inline(always)] unsafe fn blank_search_sse2(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
+        // SAFETY: SSE2 is baseline on x86_64 (and enabled via SSE4.2 on x86); `tot >= 16` and `at + 16 <= tot`.
+        unsafe {
+            let (cr, lf, ptr, mut bp) = (_mm_set1_epi8(13), _mm_set1_epi8(10), buf.as_ptr(), hs - 1);
+            blank_search_tail_loop!(16, 14, u32, 0xFFFF, bp, tot, |at| { let d = _mm_loadu_si128(ptr.add(at) as *const __m128i); ((_mm_movemask_epi8(_mm_cmpeq_epi8(d, cr)) as u32) & 0xFFFF, (_mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u32) & 0xFFFF) });
+        }
         None
     });
     cfg_tier!(neon #[target_feature(enable = "neon")] unsafe fn blank_search_neon(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
@@ -1633,29 +1635,20 @@ def_items! {
         }
         None
     }
-    #[cfg(target_arch = "x86_64")] #[inline(always)]
-    unsafe fn blank_search_short_sse2(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
-        // SAFETY: SSE2 is baseline on x86_64, caller guarantees `16 <= tot <= buf.len()` and `1 <= hs <= tot`, and `blank_search_tail_loop!` keeps `at + 16 <= tot`.
-        unsafe {
-            let (cr, lf, ptr, mut bp) = (_mm_set1_epi8(13), _mm_set1_epi8(10), buf.as_ptr(), hs - 1);
-            blank_search_tail_loop!(16, 14, u32, 0xFFFF, bp, tot, |at| { let d = _mm_loadu_si128(ptr.add(at) as *const __m128i); ((_mm_movemask_epi8(_mm_cmpeq_epi8(d, cr)) as u32) & 0xFFFF, (_mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u32) & 0xFFFF) });
-        }
-        None
-    }
     #[inline(always)] pub(crate) fn find_blank_line(head: &[u8], hs: usize) -> Option<usize> {
         let tot = head.len();
         #[cfg(target_arch = "x86_64")]
         if (16..32).contains(&tot) {
             // SAFETY: SSE2 is baseline on x86_64, `tot >= 16`, and `hs >= 1`.
-            return unsafe { blank_search_short_sse2(head, hs, tot) };
+            return unsafe { blank_search_sse2(head, hs, tot) };
         }
         dispatch_simd!(tot,
             // SAFETY: `dispatch_simd!` verified AVX-512 support and `tot >= 64`; `hs >= 1`.
             avx512: return unsafe { blank_search_avx512(head, hs, tot) },
             // SAFETY: `dispatch_simd!` verified AVX2 support and `tot >= 32`; `hs >= 1`.
             avx2: return unsafe { blank_search_avx2(head, hs, tot) },
-            // SAFETY: `dispatch_simd!` verified SSE4.2 support and `tot >= 16`; `hs >= 1`.
-            sse42: return unsafe { blank_search_sse42(head, hs, tot) },
+            // SAFETY: `dispatch_simd!` verified SSE4.2 support (or baseline SSE2 on x86_64) and `tot >= 16`; `hs >= 1`.
+            sse42: return unsafe { blank_search_sse2(head, hs, tot) },
             // SAFETY: `dispatch_simd!` verified aarch64 NEON and `tot >= 16`; `hs >= 1`.
             neon: return unsafe { blank_search_neon(head, hs, tot) }
         );
@@ -2256,5 +2249,100 @@ def_items! {
         let (host_len, kind) = scan_host_kind(s, 0)?;
         let port = if host_len == len { None } else if s[host_len] == b':' { let (pt, np) = parse_port_until_delim(s, host_len + 1)?; if np != len { return None; } pt } else { return None };
         Some(marbhttp_header_secure::uri::Authority { host: Span { off: base_off, len: host_len as u32 }, port, kind })
+    }
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum PathScanResult { Clean, NeedsNorm, HasNul }
+    #[inline(always)] fn is_dot_segment_at(path: &[u8], dot_pos: usize) -> bool {
+        match path.get(dot_pos + 1) {
+            None | Some(b'/') => true,
+            Some(b'.') => matches!(path.get(dot_pos + 2), None | Some(b'/')),
+            _ => false,
+        }
+    }
+    #[inline(always)] pub(crate) fn scan_percent_or_nul(input: &[u8]) -> PathScanResult {
+        let (len, mut i) = (input.len(), 0usize);
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            // SAFETY: SSE2 is baseline on x86_64; `load16_sse2` bounds-checks loads.
+            unsafe {
+                let (vz, vp) = (_mm_setzero_si128(), _mm_set1_epi8(b'%' as i8));
+                while i + 16 <= len {
+                    let d = load16_sse2(input, i);
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(d, vz)) != 0 { return PathScanResult::HasNul; }
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(d, vp)) != 0 { return PathScanResult::NeedsNorm; }
+                    i += 16;
+                }
+            }
+        }
+        while i + 8 <= len {
+            let w = read_le_u64(input, i);
+            if word_has_mask(w, 0) != 0 { return PathScanResult::HasNul; }
+            if word_has_mask(w, b'%') != 0 { return PathScanResult::NeedsNorm; }
+            i += 8;
+        }
+        while i < len {
+            if input[i] == 0 { return PathScanResult::HasNul; }
+            if input[i] == b'%' { return PathScanResult::NeedsNorm; }
+            i += 1;
+        }
+        PathScanResult::Clean
+    }
+    #[inline(always)] pub(crate) fn scan_path_fast(path: &[u8]) -> PathScanResult {
+        let (len, mut i, mut prev_sl) = (path.len(), 0usize, false);
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            // SAFETY: SSE2 is baseline on x86_64; `load16_sse2` bounds-checks loads.
+            unsafe {
+                let (vz, vp, vs, vd) = (_mm_setzero_si128(), _mm_set1_epi8(b'%' as i8), _mm_set1_epi8(b'/' as i8), _mm_set1_epi8(b'.' as i8));
+                let mut prev_slash = 0u32;
+                while i + 16 <= len {
+                    let d = load16_sse2(path, i);
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(d, vz)) != 0 { return PathScanResult::HasNul; }
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(d, vp)) != 0 { return PathScanResult::NeedsNorm; }
+                    let sm = _mm_movemask_epi8(_mm_cmpeq_epi8(d, vs)) as u32;
+                    let after_slash = (sm << 1) | prev_slash;
+                    if (after_slash & sm) != 0 { return PathScanResult::NeedsNorm; }
+                    let mut dot_after = after_slash & (_mm_movemask_epi8(_mm_cmpeq_epi8(d, vd)) as u32);
+                    while dot_after != 0 {
+                        let at = i + dot_after.trailing_zeros() as usize;
+                        if is_dot_segment_at(path, at) { return PathScanResult::NeedsNorm; }
+                        dot_after &= dot_after - 1;
+                    }
+                    prev_slash = (sm >> 15) & 1;
+                    i += 16;
+                }
+                prev_sl = prev_slash != 0;
+            }
+        }
+        while i + 8 <= len {
+            let w = read_le_u64(path, i);
+            if word_has_mask(w, 0) != 0 { return PathScanResult::HasNul; }
+            if word_has_mask(w, b'%') != 0 { return PathScanResult::NeedsNorm; }
+            let sm = word_has_mask(w, b'/');
+            let after_slash = (sm << 8) | if prev_sl { 0x80 } else { 0 };
+            if (after_slash & sm) != 0 { return PathScanResult::NeedsNorm; }
+            let mut dot_after = after_slash & word_has_mask(w, b'.');
+            while dot_after != 0 {
+                let at = i + ((dot_after.trailing_zeros() as usize) >> 3);
+                if is_dot_segment_at(path, at) { return PathScanResult::NeedsNorm; }
+                dot_after &= dot_after - 1;
+            }
+            prev_sl = (sm & (0x80u64 << 56)) != 0;
+            i += 8;
+        }
+        while i < len {
+            let b = path[i];
+            if b == 0 { return PathScanResult::HasNul; }
+            if b == b'%' { return PathScanResult::NeedsNorm; }
+            if b == b'/' {
+                if prev_sl { return PathScanResult::NeedsNorm; }
+                prev_sl = true;
+            } else {
+                if prev_sl && b == b'.' && is_dot_segment_at(path, i) { return PathScanResult::NeedsNorm; }
+                prev_sl = false;
+            }
+            i += 1;
+        }
+        PathScanResult::Clean
     }
 }
