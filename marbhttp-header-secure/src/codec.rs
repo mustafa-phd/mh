@@ -110,16 +110,18 @@ compact_items! {
         let max_int_len = prefixed_int::encoded_len(max_huff as u64, prefix_bits);
         if max_int_len == 0 { return Err(SinkOverflow); }
         let start = out.len();
-        if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
-            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
-                let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
-                prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
-                if int_len < max_int_len { dst.copy_within(max_int_len..max_int_len + hlen, int_len); }
-                out.truncate(start + int_len + hlen);
-                return Ok(true);
+        if !out.prefers_extend() {
+            if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
+                if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
+                    let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
+                    prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
+                    if int_len < max_int_len { dst.copy_within(max_int_len..max_int_len + hlen, int_len); }
+                    out.truncate(start + int_len + hlen);
+                    return Ok(true);
+                }
+                out.truncate(start);
+                return Ok(false);
             }
-            out.truncate(start);
-            return Ok(false);
         }
         let hlen = huffman::huffman_encoded_len(input);
         if hlen < input.len() {
@@ -255,11 +257,20 @@ compact_items! {
         } else if len <= 32 { dst[..16].copy_from_slice(&src[..16]); dst[len - 16..len].copy_from_slice(&src[len - 16..len]); }
         else { copy_long_cold(dst, src); }
     }
-    /// Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 16/32-byte chunks when both buffers have 32-byte tail padding.
+    #[inline(always)] fn copy_32_padded(dst: &mut [u8], doff: usize, src: &[u8], soff: usize) {
+        let a: [u8; 32] = *src[soff..soff + 32].first_chunk::<32>().unwrap();
+        dst[doff..doff + 32].copy_from_slice(&a);
+    }
+    /// Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 32-byte chunks when both buffers have 32-byte tail padding.
     #[inline(always)] pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
-        if len <= 16 { dst[dst_off..dst_off + 16].copy_from_slice(&src[src_off..src_off + 16]); }
-        else if len <= 32 { dst[dst_off..dst_off + 32].copy_from_slice(&src[src_off..src_off + 32]); }
-        else { copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]); }
+        if len <= 32 {
+            copy_32_padded(dst, dst_off, src, src_off);
+        } else if len <= 64 {
+            copy_32_padded(dst, dst_off, src, src_off);
+            copy_32_padded(dst, dst_off + len - 32, src, src_off + len - 32);
+        } else {
+            copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+        }
     }
 }
 
@@ -351,15 +362,23 @@ compact_items! {
             self.append_bytes_heap(bytes)
         }
         #[inline(always)] fn set_prov_masks(&mut self, i: usize, sn: bool, sv: bool, nf: bool, vp: bool, ni: bool) {
-            (self.static_name_mask, self.static_val_mask, self.non_forbidden_mask, self.pchar_val_mask, self.never_indexed_mask) = (
-                self.static_name_mask | (u64::from(sn) << i), self.static_val_mask | (u64::from(sv) << i),
-                self.non_forbidden_mask | (u64::from(nf) << i), self.pchar_val_mask | (u64::from(vp) << i), self.never_indexed_mask | (u64::from(ni) << i),
-            );
+            let bit = 1u64 << i;
+            if sn { self.static_name_mask |= bit; }
+            if sv { self.static_val_mask |= bit; }
+            if nf { self.non_forbidden_mask |= bit; }
+            if vp { self.pchar_val_mask |= bit; }
+            if ni { self.never_indexed_mask |= bit; }
         }
         #[inline(always)] fn commit_inline_pair(&mut self, start: usize, len: usize, name_len: usize, i: usize, flags: u8) {
             (self.inline_buf_len, self.inline_hdr_len) = (start + len, i + 1);
             self.inline_headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: (len - name_len) as u32 } };
-            self.set_prov_masks(i, (flags & PROV_VALID_NAME) != 0, (flags & PROV_VALID_VALUE) != 0, (flags & PROV_NON_FORBIDDEN) != 0, (flags & PROV_VALID_PCHAR) != 0, (flags & PROV_NEVER_INDEXED) != 0);
+            let bit = 1u64 << i;
+            let f = flags as u64;
+            self.static_name_mask |= (f & 1).wrapping_neg() & bit;
+            self.static_val_mask |= ((f >> 1) & 1).wrapping_neg() & bit;
+            self.non_forbidden_mask |= ((f >> 2) & 1).wrapping_neg() & bit;
+            self.pchar_val_mask |= ((f >> 3) & 1).wrapping_neg() & bit;
+            self.never_indexed_mask |= ((f >> 4) & 1).wrapping_neg() & bit;
         }
         #[cold] #[inline(never)] fn push_span_header_slow(&mut self, hdr: Header, static_name: bool, static_val: bool, non_forbidden: bool, valid_pchar: bool, never_indexed: bool) {
             let idx = if self.heap_headers.is_empty() { let i = self.inline_hdr_len; self.spill_headers(); self.heap_headers.push(hdr); i } else { let i = self.heap_headers.len(); self.heap_headers.push(hdr); i };
@@ -398,7 +417,7 @@ compact_items! {
         /// Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`].
         #[inline(always)] pub fn push_packed_pair_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
             let (i, start) = (self.inline_hdr_len, self.inline_buf_len);
-            if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF && self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
                 copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len);
                 self.commit_inline_pair(start, len, name_len, i, flags);
                 return;
@@ -409,7 +428,7 @@ compact_items! {
         #[inline(always)] pub fn push_packed_pair(&mut self, pair: &[u8], name_len: usize, static_name: bool, static_val: bool, never_indexed: bool) {
             let (len, i, start) = (pair.len(), self.inline_hdr_len, self.inline_buf_len);
             let flags = u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(never_indexed) << 4);
-            if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF && self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
                 copy_short_inline(&mut self.inline_buf[start..start + len], pair);
                 self.commit_inline_pair(start, len, name_len, i, flags);
                 return;
@@ -432,30 +451,48 @@ compact_items! {
             self.push_span_header(hdr, false, false, false);
             hdr
         }
-        #[inline(always)] fn decode_huffman_inline(&mut self, raw: &[u8], max_add: usize, bound: usize) -> Result<Option<(Span, u8)>, StringCodecError> {
-            let start = self.inline_buf_len;
-            if self.heap_buf.is_empty() && start.saturating_add(bound) <= FIELD_BLOCK_INLINE_BUF {
-                let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
-                let (n, flags) = huffman::huffman_decode_into_slice_checked(raw, &mut self.inline_buf[start..start + cap])?;
-                self.inline_buf_len = start + n;
-                return Ok(Some((Span { off: start as u32, len: n as u32 }, flags)));
-            }
-            Ok(None)
-        }
-        #[cold] #[inline(never)] fn decode_huffman_slow(&mut self, raw: &[u8], max_add: usize) -> Result<(Span, u8), StringCodecError> {
+        #[cold] #[inline(never)] fn decode_string_slow<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), StringCodecError> {
+            let (raw, end, is_huff) = split_prefixed_string(buf, PREFIX_BITS, H_BIT_MASK)?;
+            if !is_huff { bail_if!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, 0)); }
             let max_possible = raw.len().saturating_mul(8) / 5;
-            if let Some(res) = self.decode_huffman_inline(raw, max_add, max_possible.min(max_add))? { return Ok(res); }
-            if self.heap_buf.is_empty() { self.spill_buf(max_possible.min(max_add)); }
+            if self.heap_buf.is_empty() {
+                let start = self.inline_buf_len;
+                if start.saturating_add(max_possible.min(max_add)) <= FIELD_BLOCK_INLINE_BUF {
+                    let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
+                    let (n, flags) = huffman::huffman_decode_into_padded_checked(raw, &mut self.inline_buf[start..start + cap + 16], cap)?;
+                    self.inline_buf_len = start + n;
+                    return Ok((Span { off: start as u32, len: n as u32 }, end, flags));
+                }
+                self.spill_buf(max_possible.min(max_add));
+            }
             let start = self.heap_buf.len();
             huffman::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add))?;
-            Ok((Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 }, 0))
+            Ok((Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 }, end, 0))
         }
         /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed, huffman_flags)`.
         #[inline(always)] pub fn decode_string_with_flags<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), StringCodecError> {
-            let (raw, end, is_huff) = split_prefixed_string(buf, PREFIX_BITS, H_BIT_MASK)?;
-            if !is_huff { bail_if!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, 0)); }
-            let (span, flags) = match self.decode_huffman_inline(raw, max_add, raw.len().saturating_mul(2).min(max_add))? { Some(r) => r, None => self.decode_huffman_slow(raw, max_add)? };
-            Ok((span, end, flags))
+            if let Some(&first) = buf.first() {
+                let mask = if PREFIX_BITS == 8 { 0xffu8 } else { (1u8 << PREFIX_BITS) - 1 };
+                let low = (first & mask) as usize;
+                if low < mask as usize && buf.len() > low {
+                    let raw = &buf[1..1 + low];
+                    if (first & H_BIT_MASK) == 0 {
+                        bail_if!(low > max_add, StringCodecError::TooLarge);
+                        return Ok((self.append_bytes(raw), 1 + low, 0));
+                    }
+                    if self.heap_buf.is_empty() {
+                        let start = self.inline_buf_len;
+                        let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
+                        if cap >= low {
+                            if let Ok((n, flags)) = huffman::huffman_decode_into_padded_checked(raw, &mut self.inline_buf[start..start + cap + 16], cap) {
+                                self.inline_buf_len = start + n;
+                                return Ok((Span { off: start as u32, len: n as u32 }, 1 + low, flags));
+                            }
+                        }
+                    }
+                }
+            }
+            self.decode_string_slow::<PREFIX_BITS, H_BIT_MASK>(buf, max_add)
         }
         /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed)`.
         #[inline(always)] pub fn decode_string_into<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize), StringCodecError> {
