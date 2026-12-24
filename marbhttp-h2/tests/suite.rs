@@ -1096,7 +1096,7 @@ fn wave12b3_flood_guards_1xx_and_h2c_settings() {
 
 #[test]
 fn wave12b3_rfc9218_priority_and_stream_table_stress() {
-    check_table! { StreamPriority::parse;
+    check_table! { StreamPriority::parse_or_default;
         b"".as_slice() => StreamPriority::default(); b"u=0, i" => StreamPriority { urgency: 0, incremental: true };
         b"u=7, i=?0, x=ignored" => StreamPriority { urgency: 7, incremental: false }; b"u=8" => StreamPriority::default(); b"u=-1" => StreamPriority::default();
     }
@@ -1313,7 +1313,7 @@ fn rfc9218_priority_scheduler_header_parsing_and_encoding() {
             let (p, mut buf) = (StreamPriority { urgency: u, incremental: inc }, [0u8; 8]);
             let mut sink = SliceSink::new(&mut buf);
             let n = p.encode(&mut sink).unwrap();
-            assert_eq!(StreamPriority::parse(&sink.into_written()[..n]), p);
+            assert_eq!(StreamPriority::parse(&sink.into_written()[..n]), Some(p));
         }
     }
     assert_eq!(StreamPriority::default().encode(&mut SliceSink::new(&mut [0u8; 0])), Ok(0));
@@ -1339,7 +1339,10 @@ fn rfc9218_priority_scheduler_header_parsing_and_encoding() {
     assert_eq!((sched.next_stream(&srv, true), sched.next_stream(&srv, true), sched.next_stream(&srv, true)), (Some(5), Some(1), Some(5)));
     let pu_closed = enc_f(&Frame::PriorityUpdate { push: false, prioritized_element_id: 3, priority_field_value: b"u=2" });
     assert_eq!(srv.feed_frame(&pu_closed).unwrap().0, H2Event::PriorityUpdate { push: false, prioritized_element_id: 3, priority_field_value: b"u=2" });
-    assert_eq!((StreamPriority::try_parse(b"u=1\r\n"), StreamPriority::try_parse(b"u=1\x00"), StreamPriority::parse(b"u=0\x7f")), (None, None, StreamPriority::default()));
+    assert_eq!(
+        (StreamPriority::try_parse(b"u=1\r\n"), StreamPriority::try_parse(b"u=1\x00"), StreamPriority::parse(b"u=0\x7f"), StreamPriority::parse_or_default(b"u=0\x7f")),
+        (None, None, None, StreamPriority::default())
+    );
     srv.feed_frame(&enc_f(&Frame::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=0\r\n" })).unwrap();
     assert_eq!(srv.stream_priority(1), StreamPriority { urgency: 1, incremental: true });
     let (_ovf, mut dyn_vec) = (marbhttp_h2::SinkOverflow, Vec::new());
@@ -1784,4 +1787,51 @@ fn hpack_empty_dynamic_entry_indexed_fast_path() {
     assert_eq!((dec.dynamic_table().len(), dec.dynamic_table().size()), (1, HPACK_ENTRY_OVERHEAD));
     // Re-referencing the sole empty dynamic entry in a fresh block also exercises the indexed fast path.
     assert_eq!(decode_vec(&mut dec, &[0xBE, 0xBE]), vec![(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]);
+}
+
+#[test]
+fn canonical_priority_parity_aliases_and_non_exhaustive_event() {
+    // 1. Compile-time type identity: StreamPriority == H2Priority == marbhttp_header_secure::ExtensiblePriority.
+    let id_stream_to_ext: fn(StreamPriority) -> marbhttp_header_secure::ExtensiblePriority = |p| p;
+    let id_h2_to_stream: fn(H2Priority) -> StreamPriority = |p| p;
+    let id_h2_to_bin: fn(H2Priority) -> marbhttp_header_secure::binary_http::ExtensiblePriority = |p| p;
+    let p = H2Priority::new(9, true);
+    assert_eq!(id_stream_to_ext(id_h2_to_stream(p)), marbhttp_header_secure::ExtensiblePriority { urgency: 7, incremental: true });
+    assert_eq!(id_h2_to_bin(H2Priority::DEFAULT), StreamPriority::default());
+    assert_eq!(H2Priority::parse(b"u=2, i"), Some(StreamPriority { urgency: 2, incremental: true }));
+    assert_eq!(H2Priority::try_parse(b"u=2\x00"), None);
+    assert_eq!(H2Priority::parse_or_default(b"u=2\x00"), H2Priority::DEFAULT);
+    let mut tiny = [0u8; 2];
+    assert_eq!(H2Priority::new(1, false).encode(&mut SliceSink::new(&mut tiny)), Err(SinkOverflow));
+
+    // 2. Compile-time type identity: H2ErrorScope == ErrorScope.
+    let id_scope: fn(H2ErrorScope) -> ErrorScope = |s| s;
+    assert_eq!(id_scope(H2Error::StreamClosed.scope()), H2ErrorScope::Stream);
+    assert_eq!(id_scope(H2Error::ProtocolError.scope()), H2ErrorScope::Connection);
+    assert_eq!(id_scope(H2Error::Incomplete.scope()), H2ErrorScope::Local);
+
+    // 3. #[non_exhaustive] on H2Event: matching all current variants still requires `_` outside marbhttp-h2.
+    fn event_tag(ev: &H2Event<'_>) -> &'static str {
+        match ev {
+            H2Event::Settings { .. } => "settings",
+            H2Event::Ping { .. } => "ping",
+            H2Event::WindowUpdate { .. } => "window_update",
+            H2Event::GoAway { .. } => "goaway",
+            H2Event::RstStream { .. } => "rst_stream",
+            H2Event::Priority { .. } => "priority",
+            H2Event::PriorityUpdate { .. } => "priority_update",
+            H2Event::RequestHeaders { .. } => "request_headers",
+            H2Event::InformationalResponse { .. } => "informational_response",
+            H2Event::Response { .. } => "response",
+            H2Event::Trailers { .. } => "trailers",
+            H2Event::Data { .. } => "data",
+            H2Event::ContinuationPending { .. } => "continuation_pending",
+            H2Event::Ignored { .. } => "ignored",
+            _ => "future_variant",
+        }
+    }
+    let mut conn = H2Connection::new(H2Config::new());
+    let settings_wire = set_f(&[]);
+    let (ev, _) = conn.feed_frame(&settings_wire).unwrap();
+    assert_eq!(event_tag(&ev), "settings");
 }

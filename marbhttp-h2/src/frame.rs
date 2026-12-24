@@ -1,7 +1,7 @@
 //! RFC 9113 HTTP/2 connection preface, zero-copy frame parser/encoder, and RFC 9218 priority parser.
 
-use marbhttp_header_secure::binary_http::{write_atomic, ExtensiblePriority};
-use marbhttp_header_secure::ByteSink;
+use marbhttp_header_secure::binary_http::write_atomic;
+use marbhttp_header_secure::{ByteSink, ExtensiblePriority};
 
 use crate::error::{ErrorCode, H2Error};
 
@@ -158,31 +158,13 @@ doc_struct! {
     }
 }
 
-doc_struct! {
-    /// Parsed RFC 9218 §4 Extensible Priority parameters (`u` urgency and `i` incremental).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct StreamPriority {
-        urgency: u8 => "Urgency level in `0..=7` (`0` = highest, default `3`).";
-        incremental: bool => "Whether responses can be processed incrementally (default `false`).";
-    }
-}
-
-impl_default!(StreamPriority => Self { urgency: 3, incremental: false });
+/// Parsed RFC 9218 §4 Extensible Priority parameters (`u` urgency and `i` incremental), unified on [`ExtensiblePriority`].
+pub type StreamPriority = ExtensiblePriority;
 
 compact_items! {
     impl PrioritySpec {
         #[inline] fn decode(buf: &[u8]) -> Result<Self, H2Error> { ensure!(buf.len() >= 5, H2Error::FrameSizeError); let raw = be_u32(buf); Ok(Self { exclusive: (raw & 0x8000_0000) != 0, dependency: raw & STREAM_ID_MASK, weight: buf[4] }) }
         #[inline] fn to_bytes(self) -> Result<[u8; 5], H2Error> { ensure!(self.dependency <= STREAM_ID_MASK, H2Error::InvalidStreamId); let d = (self.dependency | if self.exclusive { 0x8000_0000 } else { 0 }).to_be_bytes(); Ok([d[0], d[1], d[2], d[3], self.weight]) }
-    }
-    impl From<ExtensiblePriority> for StreamPriority { #[inline] fn from(p: ExtensiblePriority) -> Self { Self { urgency: p.urgency, incremental: p.incremental } } }
-    impl From<StreamPriority> for ExtensiblePriority { #[inline] fn from(p: StreamPriority) -> Self { Self { urgency: p.urgency, incremental: p.incremental } } }
-    impl StreamPriority {
-        /// Parses an RFC 9218 §4 Structured Fields `Priority` field value (e.g. `b"u=1, i"`), returning `None` if the value contains forbidden ASCII control characters.
-        #[inline] pub fn try_parse(field_value: &[u8]) -> Option<Self> { ExtensiblePriority::parse(field_value).map(Self::from) }
-        /// Parses an RFC 9218 §4 Structured Fields `Priority` field value (e.g. `b"u=1, i"`), ignoring unknown parameters and invalid/out-of-range values per RFC 9218 §4.
-        #[inline] pub fn parse(field_value: &[u8]) -> Self { Self::try_parse(field_value).unwrap_or_default() }
-        /// Encodes this [`StreamPriority`] as an RFC 9218 §4 Structured Fields value into `out`.
-        #[inline] pub fn encode(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { Ok(ExtensiblePriority::from(*self).encode(out)?) }
     }
 }
 
