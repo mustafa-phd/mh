@@ -22,109 +22,53 @@ use crate::{
     swar_bad_vchar8, tchar_name_valid, trim_ows, value_control_free, ByteSink, SinkOverflow, LEN_MASK, TE_TOKEN_CHARS,
 };
 
-doc_enum! {
-    /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum AuthError {
-        Empty => "Authentication header value was empty.";
-        InvalidScheme => "Authentication scheme was empty or contained non-`tchar` bytes.";
-        InvalidToken68 => "Authentication `token68` payload violated RFC 9110 §11.2 syntax.";
-        InvalidParam => "Authentication `auth-param` violated RFC 9110 §11.2 syntax.";
-        InvalidBase64 => "`Basic` base64 payload had invalid alphabet, padding, or non-canonical trailing bits.";
-        MissingColon => "Decoded `Basic` credential payload lacked the required `:` separator.";
-        InvalidControlByte => "Authentication value contained a forbidden control byte (CR, LF, NUL, or CTL).";
-        BufferTooSmall => "Caller output buffer or [`ByteSink`] lacked capacity.";
-        InvalidSyntax => "Authentication header violated RFC 9110 §11 syntax.";
-    }
-}
-
-/// O(1) ASCII case-insensitive RFC 9110 authentication scheme classification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AuthScheme<'a> {
-    /// `Basic` (RFC 7617).
-    Basic,
-    /// `Bearer` (RFC 6750).
-    Bearer,
-    /// `Digest` (RFC 7616).
-    Digest,
-    /// Validated custom RFC 9110 `tchar` scheme token.
-    Other(&'a [u8]),
-}
-
-/// Single parsed RFC 9110 §11.2 `auth-param` (`name=value` or `name="value"`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct AuthParam<'a> {
-    /// Parameter name (validated `tchar` token).
-    pub name: &'a [u8],
-    /// Parameter value slice (enclosing quotes stripped when `quoted` is `true`).
-    pub value: &'a [u8],
-    /// Whether the wire value was a quoted-string.
-    pub quoted: bool,
-}
-
-/// Zero-copy fused iterator over comma-separated RFC 9110 `auth-param` pairs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct AuthParamIter<'a> {
-    rest: &'a [u8],
-}
-
-/// Payload accompanying an authentication scheme in credentials or challenges.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AuthPayload<'a> {
-    /// Scheme only, with no parameters or `token68`.
-    Empty,
-    /// Single RFC 9110 `token68` value.
-    Token68(&'a [u8]),
-    /// Comma-separated RFC 9110 `auth-param` list.
-    Params(AuthParamIter<'a>),
-}
-
-/// Parsed `Authorization` or `Proxy-Authorization` credentials (redacted in [`fmt::Debug`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Credentials<'a> {
-    /// `Basic <token68>` raw base64 payload (decode with [`decode_basic_into`]).
-    Basic(&'a [u8]),
-    /// `Bearer <token68>` token payload.
-    Bearer(&'a [u8]),
-    /// `Digest` `auth-param` iterator.
-    Digest(AuthParamIter<'a>),
-    /// Custom scheme with its validated [`AuthPayload`].
-    Other {
-        /// Validated scheme token.
-        scheme: &'a [u8],
-        /// Validated credential payload.
-        payload: AuthPayload<'a>,
-    },
-}
-
-/// Decoded RFC 7617 `Basic` `(user_id, password)` pair (redacted in [`fmt::Debug`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct BasicCredentials<'a> {
-    /// User identifier before the first `:`.
-    pub user_id: &'a [u8],
-    /// Password slice after the first `:` (may be empty or contain `:`).
-    pub password: &'a [u8],
-}
-
-/// Single parsed RFC 9110 §11.6.1 `WWW-Authenticate` or `Proxy-Authenticate` challenge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Challenge<'a> {
-    /// Classified authentication scheme.
-    pub scheme: AuthScheme<'a>,
-    /// Challenge payload (`Empty`, `Token68`, or `Params`).
-    pub payload: AuthPayload<'a>,
-}
-
-/// Zero-copy fused iterator over comma-separated RFC 9110 §11.6.1 challenges.
-#[derive(Clone, Debug)]
-pub struct ChallengeIter<'a> {
-    rest: &'a [u8],
-    started: bool,
-    done: bool,
-}
-
 compact_items! {
+    doc_enum! { /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum AuthError {
+            Empty => "Authentication header value was empty."; InvalidScheme => "Authentication scheme was empty or contained non-`tchar` bytes.";
+            InvalidToken68 => "Authentication `token68` payload violated RFC 9110 §11.2 syntax."; InvalidParam => "Authentication `auth-param` violated RFC 9110 §11.2 syntax.";
+            InvalidBase64 => "`Basic` base64 payload had invalid alphabet, padding, or non-canonical trailing bits."; MissingColon => "Decoded `Basic` credential payload lacked the required `:` separator.";
+            InvalidControlByte => "Authentication value contained a forbidden control byte (CR, LF, NUL, or CTL)."; BufferTooSmall => "Caller output buffer or [`ByteSink`] lacked capacity.";
+            InvalidSyntax => "Authentication header violated RFC 9110 §11 syntax.";
+        } }
+    /// O(1) ASCII case-insensitive RFC 9110 authentication scheme classification.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum AuthScheme<'a> {
+        #[doc = "`Basic` (RFC 7617)."] Basic, #[doc = "`Bearer` (RFC 6750)."] Bearer,
+        #[doc = "`Digest` (RFC 7616)."] Digest, #[doc = "Validated custom RFC 9110 `tchar` scheme token."] Other(&'a [u8]),
+    }
+    /// Single parsed RFC 9110 §11.2 `auth-param` (`name=value` or `name="value"`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct AuthParam<'a> {
+        #[doc = "Parameter name (validated `tchar` token)."] pub name: &'a [u8],
+        #[doc = "Parameter value slice (enclosing quotes stripped when `quoted` is `true`)."] pub value: &'a [u8],
+        #[doc = "Whether the wire value was a quoted-string."] pub quoted: bool,
+    }
+    /// Zero-copy fused iterator over comma-separated RFC 9110 `auth-param` pairs.
+    #[derive(Clone, Copy, PartialEq, Eq)] pub struct AuthParamIter<'a> { rest: &'a [u8] }
+    /// Payload accompanying an authentication scheme in credentials or challenges.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum AuthPayload<'a> {
+        #[doc = "Scheme only, with no parameters or `token68`."] Empty,
+        #[doc = "Single RFC 9110 `token68` value."] Token68(&'a [u8]),
+        #[doc = "Comma-separated RFC 9110 `auth-param` list."] Params(AuthParamIter<'a>),
+    }
+    /// Parsed `Authorization` or `Proxy-Authorization` credentials (redacted in [`fmt::Debug`]).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Credentials<'a> {
+        #[doc = "`Basic <token68>` raw base64 payload (decode with [`decode_basic_into`])."] Basic(&'a [u8]),
+        #[doc = "`Bearer <token68>` token payload."] Bearer(&'a [u8]),
+        #[doc = "`Digest` `auth-param` iterator."] Digest(AuthParamIter<'a>),
+        #[doc = "Custom scheme with its validated [`AuthPayload`]."] Other { #[doc = "Validated scheme token."] scheme: &'a [u8], #[doc = "Validated credential payload."] payload: AuthPayload<'a> },
+    }
+    /// Decoded RFC 7617 `Basic` `(user_id, password)` pair (redacted in [`fmt::Debug`]).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct BasicCredentials<'a> { #[doc = "User identifier before the first `:`."] pub user_id: &'a [u8], #[doc = "Password slice after the first `:` (may be empty or contain `:`)."] pub password: &'a [u8] }
+    /// Single parsed RFC 9110 §11.6.1 `WWW-Authenticate` or `Proxy-Authenticate` challenge.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Challenge<'a> { #[doc = "Classified authentication scheme."] pub scheme: AuthScheme<'a>, #[doc = "Challenge payload (`Empty`, `Token68`, or `Params`)."] pub payload: AuthPayload<'a> }
+    /// Zero-copy fused iterator over comma-separated RFC 9110 §11.6.1 challenges.
+    #[derive(Clone, Debug)] pub struct ChallengeIter<'a> { rest: &'a [u8], started: bool, done: bool }
     impl_error_display!(AuthError {
         Empty => "empty authentication header", InvalidScheme => "invalid authentication scheme", InvalidToken68 => "invalid token68",
         InvalidParam => "invalid auth-param", InvalidBase64 => "invalid Basic base64 payload", MissingColon => "missing ':' in Basic credentials",
@@ -614,5 +558,58 @@ compact_items! {
         ensure!(is_tchar(sb), AuthError::InvalidScheme);
         if !is_valid_token68(token68) { return Err(ctl_or(token68, AuthError::InvalidToken68)); }
         write_atomic(out, |s| { s.try_extend_from_slice(sb)?; s.try_push(b' ')?; s.try_extend_from_slice(token68)?; Ok(()) })
+    }
+    #[inline] fn validate_raw_quoted(raw: &[u8]) -> Result<(), AuthError> {
+        let mut i = 0usize;
+        while i < raw.len() {
+            let b = raw[i]; bail_if!(is_ctl_byte(b), AuthError::InvalidControlByte);
+            if b == b'\\' { i += 1; bail_if!(is_ctl_byte(*raw.get(i).ok_or(AuthError::InvalidParam)?), AuthError::InvalidControlByte); }
+            else { bail_if!(b == b'"', AuthError::InvalidParam); }
+            i += 1;
+        }
+        Ok(())
+    }
+    #[inline] fn write_auth_param<S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
+        ensure!(!p.name.is_empty() && tchar_name_valid(p.name), AuthError::InvalidParam);
+        out.try_extend_from_slice(if first { b" " } else { b", " })?; out.try_extend_from_slice(p.name)?; out.try_push(b'=')?;
+        if p.quoted { validate_raw_quoted(p.value)?; out.try_push(b'"')?; out.try_extend_from_slice(p.value)?; Ok(out.try_push(b'"')?) }
+        else { ensure!(is_tchar(p.value), AuthError::InvalidParam); Ok(out.try_extend_from_slice(p.value)?) }
+    }
+    /// Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation.
+    pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, AuthError> {
+        write_atomic(out, |s| {
+            let mut i = 0usize;
+            while i < raw.len() {
+                let b = raw[i]; bail_if!(is_ctl_byte(b), AuthError::InvalidControlByte);
+                if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(AuthError::InvalidParam)?; bail_if!(is_ctl_byte(c), AuthError::InvalidControlByte); s.try_push(c)?; }
+                else { bail_if!(b == b'"', AuthError::InvalidParam); s.try_push(b)?; }
+                i += 1;
+            }
+            Ok(())
+        })
+    }
+    impl AuthParam<'_> {
+        /// Writes this parameter's logical value into `out`, unescaping RFC 9110 `quoted-pair` sequences when `self.quoted` is `true`.
+        #[inline] pub fn unescape_value<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
+            if self.quoted { unescape_quoted(self.value, out) } else { write_atomic(out, |s| { ensure!(is_tchar(self.value), AuthError::InvalidParam); Ok(s.try_extend_from_slice(self.value)?) }) }
+        }
+    }
+    /// Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values.
+    pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> {
+        let sb = scheme.as_bytes();
+        if let AuthScheme::Other(raw) = scheme { ensure!(is_tchar(raw), AuthError::InvalidScheme); }
+        write_atomic(out, |s| { s.try_extend_from_slice(sb)?; for (i, &p) in params.iter().enumerate() { write_auth_param(p, i == 0, s)?; } Ok(()) })
+    }
+    impl Challenge<'_> {
+        /// Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values.
+        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
+            let sb = self.scheme.as_bytes();
+            if let AuthScheme::Other(raw) = self.scheme { ensure!(is_tchar(raw), AuthError::InvalidScheme); }
+            match self.payload {
+                AuthPayload::Empty => write_atomic(out, |s| Ok(s.try_extend_from_slice(sb)?)),
+                AuthPayload::Token68(tok) => encode_challenge_token68(self.scheme, tok, out),
+                AuthPayload::Params(iter) => write_atomic(out, |s| { s.try_extend_from_slice(sb)?; for (i, p) in iter.enumerate() { write_auth_param(p?, i == 0, s)?; } Ok(()) }),
+            }
+        }
     }
 }
