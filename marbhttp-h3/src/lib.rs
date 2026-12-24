@@ -64,6 +64,210 @@ pub mod conn;
 pub mod qpack;
 pub mod quic;
 
+#[inline(always)]
+pub(crate) fn write_atomic<S: marbhttp_header_secure::ByteSink + ?Sized, F: FnOnce(&mut S) -> Result<(), error::H3Error>>(out: &mut S, f: F) -> Result<usize, error::H3Error> {
+    let start = out.len();
+    match f(out) {
+        Ok(()) => Ok(out.len() - start),
+        Err(e) => {
+            out.truncate(start);
+            Err(e)
+        }
+    }
+}
+
+pub(crate) mod map {
+    use alloc::vec::Vec;
+
+    /// Lazily allocated O(1) open-addressed flat hash map keyed by `u64` (linear probing + backward-shift delete, zero tombstones).
+    #[derive(Clone, Debug)]
+    pub(crate) struct U64Map<V> {
+        slots: Vec<Option<(u64, V)>>,
+        len: usize,
+    }
+
+    impl<V> Default for U64Map<V> {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<V> U64Map<V> {
+        #[inline(always)]
+        pub(crate) const fn new() -> Self {
+            Self { slots: Vec::new(), len: 0 }
+        }
+
+        #[inline(always)]
+        pub(crate) const fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline(always)]
+        pub(crate) const fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline(always)]
+        const fn bucket(key: u64, mask: usize) -> usize {
+            ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize) & mask
+        }
+
+        #[inline(always)]
+        pub(crate) fn get(&self, key: u64) -> Option<&V> {
+            if self.len == 0 {
+                return None;
+            }
+            let mask = self.slots.len() - 1;
+            let mut i = Self::bucket(key, mask);
+            while let Some((k, v)) = &self.slots[i] {
+                if *k == key {
+                    return Some(v);
+                }
+                i = (i + 1) & mask;
+            }
+            None
+        }
+
+        #[inline(always)]
+        pub(crate) fn contains_key(&self, key: u64) -> bool {
+            self.get(key).is_some()
+        }
+
+        #[inline(always)]
+        pub(crate) fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+            if self.len == 0 {
+                return None;
+            }
+            let mask = self.slots.len() - 1;
+            let mut i = Self::bucket(key, mask);
+            loop {
+                match &self.slots[i] {
+                    Some((k, _)) if *k == key => return self.slots[i].as_mut().map(|(_, v)| v),
+                    Some(_) => i = (i + 1) & mask,
+                    None => return None,
+                }
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn grow(&mut self) {
+            let new_cap = (self.slots.len() * 2).max(16);
+            let mut next: Vec<Option<(u64, V)>> = Vec::with_capacity(new_cap);
+            next.resize_with(new_cap, || None);
+            let mask = new_cap - 1;
+            for (k, v) in self.slots.drain(..).flatten() {
+                let mut i = Self::bucket(k, mask);
+                while next[i].is_some() {
+                    i = (i + 1) & mask;
+                }
+                next[i] = Some((k, v));
+            }
+            self.slots = next;
+        }
+
+        #[inline]
+        pub(crate) fn insert(&mut self, key: u64, value: V) -> Option<V> {
+            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 {
+                self.grow();
+            }
+            let mask = self.slots.len() - 1;
+            let mut i = Self::bucket(key, mask);
+            while let Some((k, v)) = &mut self.slots[i] {
+                if *k == key {
+                    return Some(core::mem::replace(v, value));
+                }
+                i = (i + 1) & mask;
+            }
+            self.slots[i] = Some((key, value));
+            self.len += 1;
+            None
+        }
+
+        #[inline]
+        pub(crate) fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
+            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 {
+                self.grow();
+            }
+            let mask = self.slots.len() - 1;
+            let mut i = Self::bucket(key, mask);
+            loop {
+                match &self.slots[i] {
+                    Some((k, _)) if *k == key => return self.slots[i].as_mut().map(|(_, v)| v).unwrap(),
+                    Some(_) => i = (i + 1) & mask,
+                    None => {
+                        self.slots[i] = Some((key, f()));
+                        self.len += 1;
+                        return self.slots[i].as_mut().map(|(_, v)| v).unwrap();
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        pub(crate) fn remove(&mut self, key: u64) -> Option<V> {
+            if self.len == 0 {
+                return None;
+            }
+            let mask = self.slots.len() - 1;
+            let mut i = Self::bucket(key, mask);
+            loop {
+                match &self.slots[i] {
+                    Some((k, _)) if *k == key => break,
+                    Some(_) => i = (i + 1) & mask,
+                    None => return None,
+                }
+            }
+            let removed = self.slots[i].take().map(|(_, v)| v);
+            self.len -= 1;
+            let mut hole = i;
+            let mut cur = (hole + 1) & mask;
+            while let Some((k, _)) = &self.slots[cur] {
+                let home = Self::bucket(*k, mask);
+                let dist_cur = cur.wrapping_sub(home) & mask;
+                let dist_hole = hole.wrapping_sub(home) & mask;
+                if dist_hole < dist_cur {
+                    self.slots[hole] = self.slots[cur].take();
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            removed
+        }
+    }
+
+    /// Lazily allocated O(1) open-addressed flat hash set keyed by `u64`.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct U64Set {
+        inner: U64Map<()>,
+    }
+
+    impl U64Set {
+        #[inline(always)]
+        pub(crate) const fn new() -> Self {
+            Self { inner: U64Map::new() }
+        }
+        #[inline(always)]
+        pub(crate) const fn len(&self) -> usize {
+            self.inner.len()
+        }
+        #[inline(always)]
+        pub(crate) fn contains(&self, key: u64) -> bool {
+            self.inner.contains_key(key)
+        }
+        #[inline]
+        pub(crate) fn insert(&mut self, key: u64) -> bool {
+            self.inner.insert(key, ()).is_none()
+        }
+        #[inline]
+        pub(crate) fn remove(&mut self, key: u64) -> bool {
+            self.inner.remove(key).is_some()
+        }
+    }
+}
+
 /// RFC 9114 §8 HTTP/3, RFC 9204 §8 QPACK, and RFC 9000 §20 QUIC error codes and crate error type.
 pub mod error {
     use core::fmt;
@@ -119,8 +323,19 @@ pub mod error {
             CryptoError(u8), c @ 0x0100..=0x01ff => Self::CryptoError((c & 0xff) as u8), Self::CryptoError(alert) => 0x0100 | (alert as u64), Self::CryptoError(alert) => |f: &mut fmt::Formatter<'_>| write!(f, "CRYPTO_ERROR({alert:#x})");
     }
 
+    /// RFC 9114 / RFC 9204 error scope indicating whether an [`H3Error`] terminates the connection or only a single stream.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum H3ErrorScope {
+        /// Connection-level error: endpoint must close the QUIC connection (`CONNECTION_CLOSE`).
+        Connection,
+        /// Stream-level error: only the affected stream is reset (`RESET_STREAM` / `STOP_SENDING`).
+        Stream,
+        /// Local or transient operational error (e.g. `Incomplete` input or caller `BufferTooSmall`).
+        Local,
+    }
+
     macro_rules! define_h3_errors {
-        ($($var:ident => ($code:ident, $msg:literal);)*) => {
+        ($($var:ident => ($code:ident, $scope:ident, $msg:literal);)*) => {
             /// Unified error type returned by `marbhttp-h3` QUIC, QPACK, framing, validation, and connection APIs.
             #[non_exhaustive]
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +345,15 @@ pub mod error {
                 /// Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`].
                 #[inline]
                 pub const fn h3_error_code(self) -> H3ErrorCode { match self { $(Self::$var => H3ErrorCode::$code,)* Self::HeaderSecurity(_) => H3ErrorCode::MessageError } }
+                /// Returns the RFC 9114 / RFC 9204 [`H3ErrorScope`] (`Connection`, `Stream`, or `Local`) for this error.
+                #[inline]
+                pub const fn scope(self) -> H3ErrorScope { match self { $(Self::$var => H3ErrorScope::$scope,)* Self::HeaderSecurity(_) => H3ErrorScope::Stream } }
+                /// Returns `true` if this error requires closing the entire HTTP/3 connection.
+                #[inline]
+                pub const fn is_connection_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Connection) }
+                /// Returns `true` if this error is scoped to a single HTTP/3 stream.
+                #[inline]
+                pub const fn is_stream_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Stream) }
             }
             impl fmt::Display for H3Error {
                 fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -143,25 +367,26 @@ pub mod error {
     }
 
     define_h3_errors! {
-        Incomplete => (GeneralProtocolError, "incomplete input"); BufferTooSmall => (GeneralProtocolError, "output buffer too small");
-        VarIntOverflow => (FrameError, "QUIC variable-length integer overflow"); NonMinimalVarInt => (FrameError, "non-minimal QUIC variable-length integer encoding");
-        InvalidQuicPacket => (GeneralProtocolError, "malformed QUIC packet header"); InitialDatagramTooSmall => (GeneralProtocolError, "client Initial datagram smaller than 1200 bytes");
-        AntiAmplificationLimit => (GeneralProtocolError, "QUIC 3x anti-amplification budget exceeded"); InvalidAlpn => (GeneralProtocolError, "TLS ALPN did not negotiate h3");
-        InvalidEncryptionState => (GeneralProtocolError, "invalid QUIC encryption-level state transition"); ZeroRttReplayRejected => (RequestRejected, "unsafe HTTP method rejected on 0-RTT early data");
-        InvalidConnectionClose => (GeneralProtocolError, "malformed QUIC CONNECTION_CLOSE frame"); FrameUnexpected => (FrameUnexpected, "unexpected HTTP/3 frame or reserved HTTP/2 frame type");
-        FrameError => (FrameError, "malformed HTTP/3 frame"); FrameTooLarge => (ExcessiveLoad, "HTTP/3 frame payload exceeds configured limit");
-        DuplicateCriticalStream => (StreamCreationError, "duplicate critical HTTP/3 unidirectional stream"); StreamCreationError => (StreamCreationError, "disallowed HTTP/3 unidirectional stream type for peer role");
-        ClosedCriticalStream => (ClosedCriticalStream, "critical HTTP/3 unidirectional stream closed");
-        MissingSettings => (MissingSettings, "control stream missing initial SETTINGS frame"); SettingsError => (SettingsError, "invalid HTTP/3 SETTINGS parameter");
-        IdError => (IdError, "invalid HTTP/3 stream or push ID"); MaxConcurrentStreamsExceeded => (ExcessiveLoad, "maximum concurrent HTTP/3 streams exceeded");
-        QpackIntegerOverflow => (QpackDecompressionFailed, "QPACK integer overflow"); InvalidHuffman => (QpackDecompressionFailed, "invalid QPACK Huffman encoding");
-        QpackDecompressionFailed => (QpackDecompressionFailed, "QPACK decompression failed"); QpackEncoderStreamError => (QpackEncoderStreamError, "QPACK encoder stream error");
-        QpackDecoderStreamError => (QpackDecoderStreamError, "QPACK decoder stream error"); QpackTableCapacityExceeded => (QpackEncoderStreamError, "QPACK dynamic table capacity exceeded");
-        QpackBlockedStreamLimit => (QpackDecompressionFailed, "QPACK blocked stream limit exceeded"); FieldSectionTooLarge => (ExcessiveLoad, "decoded field section exceeds max size");
-        InvalidPseudoHeader => (MessageError, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, "invalid HTTP/3 header name");
-        InvalidHeaderValue => (MessageError, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, "forbidden HTTP/1.1 connection-specific header");
-        ContentLengthMismatch => (MessageError, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, "HTTP/3 request body exceeds configured maximum size");
-        ConnectionClosed => (GeneralProtocolError, "QUIC connection is closed");
+        Incomplete => (GeneralProtocolError, Local, "incomplete input"); BufferTooSmall => (GeneralProtocolError, Local, "output buffer too small");
+        VarIntOverflow => (FrameError, Connection, "QUIC variable-length integer overflow"); NonMinimalVarInt => (FrameError, Connection, "non-minimal QUIC variable-length integer encoding");
+        InvalidQuicPacket => (GeneralProtocolError, Connection, "malformed QUIC packet header"); InitialDatagramTooSmall => (GeneralProtocolError, Connection, "client Initial datagram smaller than 1200 bytes");
+        AntiAmplificationLimit => (GeneralProtocolError, Connection, "QUIC 3x anti-amplification budget exceeded"); InvalidAlpn => (GeneralProtocolError, Connection, "TLS ALPN did not negotiate h3");
+        InvalidEncryptionState => (GeneralProtocolError, Connection, "invalid QUIC encryption-level state transition"); ZeroRttReplayRejected => (RequestRejected, Stream, "unsafe HTTP method rejected on 0-RTT early data");
+        RequestRejected => (RequestRejected, Stream, "HTTP/3 request rejected");
+        InvalidConnectionClose => (GeneralProtocolError, Connection, "malformed QUIC CONNECTION_CLOSE frame"); FrameUnexpected => (FrameUnexpected, Connection, "unexpected HTTP/3 frame or reserved HTTP/2 frame type");
+        FrameError => (FrameError, Connection, "malformed HTTP/3 frame"); FrameTooLarge => (ExcessiveLoad, Connection, "HTTP/3 frame payload exceeds configured limit");
+        DuplicateCriticalStream => (StreamCreationError, Connection, "duplicate critical HTTP/3 unidirectional stream"); StreamCreationError => (StreamCreationError, Connection, "disallowed HTTP/3 unidirectional stream type for peer role");
+        ClosedCriticalStream => (ClosedCriticalStream, Connection, "critical HTTP/3 unidirectional stream closed");
+        MissingSettings => (MissingSettings, Connection, "control stream missing initial SETTINGS frame"); SettingsError => (SettingsError, Connection, "invalid HTTP/3 SETTINGS parameter");
+        IdError => (IdError, Connection, "invalid HTTP/3 stream or push ID"); MaxConcurrentStreamsExceeded => (ExcessiveLoad, Connection, "maximum concurrent HTTP/3 streams exceeded");
+        QpackIntegerOverflow => (QpackDecompressionFailed, Connection, "QPACK integer overflow"); InvalidHuffman => (QpackDecompressionFailed, Connection, "invalid QPACK Huffman encoding");
+        QpackDecompressionFailed => (QpackDecompressionFailed, Connection, "QPACK decompression failed"); QpackEncoderStreamError => (QpackEncoderStreamError, Connection, "QPACK encoder stream error");
+        QpackDecoderStreamError => (QpackDecoderStreamError, Connection, "QPACK decoder stream error"); QpackTableCapacityExceeded => (QpackEncoderStreamError, Connection, "QPACK dynamic table capacity exceeded");
+        QpackBlockedStreamLimit => (QpackDecompressionFailed, Connection, "QPACK blocked stream limit exceeded"); FieldSectionTooLarge => (ExcessiveLoad, Stream, "decoded field section exceeds max size");
+        InvalidPseudoHeader => (MessageError, Stream, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, Stream, "invalid HTTP/3 header name");
+        InvalidHeaderValue => (MessageError, Stream, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, Stream, "forbidden HTTP/1.1 connection-specific header");
+        ContentLengthMismatch => (MessageError, Stream, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, Stream, "HTTP/3 request body exceeds configured maximum size");
+        ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed");
     }
 
     impl From<SecureError> for H3Error {
@@ -412,23 +637,20 @@ pub mod frame {
     pub fn encode_h3_settings<S: ByteSink + ?Sized>(settings: &[H3Setting], out: &mut S) -> Result<usize, H3Error> {
         let mut payload_len = 0u64;
         for s in settings {
+            bail_if!(matches!(s.id, H3SettingId::Unknown(0x02..=0x05)), H3Error::SettingsError);
+            bail_if!(matches!(s.id, H3SettingId::EnableConnectProtocol | H3SettingId::H3Datagram) && s.value > 1, H3Error::SettingsError);
             let n1 = varint_len(s.id.as_u64()).ok_or(H3Error::VarIntOverflow)? as u64;
             let n2 = varint_len(s.value).ok_or(H3Error::VarIntOverflow)? as u64;
             payload_len = payload_len.checked_add(n1 + n2).ok_or(H3Error::FrameTooLarge)?;
         }
-        let start = out.len();
-        let res = (|| -> Result<usize, H3Error> {
+        crate::write_atomic(out, |out| {
             H3FrameHeader { frame_type: H3FrameType::Settings, length: payload_len }.encode(out)?;
             for s in settings {
                 encode_varint_vec(s.id.as_u64(), out)?;
                 encode_varint_vec(s.value, out)?;
             }
-            Ok(out.len() - start)
-        })();
-        if res.is_err() {
-            out.truncate(start);
-        }
-        res
+            Ok(())
+        })
     }
 
     doc_enum! {
@@ -514,8 +736,7 @@ pub mod frame {
 
     /// Encodes a typed [`H3Frame`] into `out`, returning the number of bytes written.
     pub fn encode_h3_frame<S: ByteSink + ?Sized>(frame: &H3Frame<'_>, out: &mut S) -> Result<usize, H3Error> {
-        let start = out.len();
-        let res = match *frame {
+        crate::write_atomic(out, |out| match *frame {
             H3Frame::Data { payload } => encode_raw_frame(H3FrameType::Data, payload, out),
             H3Frame::Headers { encoded_field_section } => encode_raw_frame(H3FrameType::Headers, encoded_field_section, out),
             H3Frame::Settings { payload } => encode_raw_frame(H3FrameType::Settings, payload, out),
@@ -532,11 +753,7 @@ pub mod frame {
                     encode_raw_frame(H3FrameType::Unknown(frame_type), payload, out)
                 }
             }
-        };
-        if res.is_err() {
-            out.truncate(start);
-        }
-        res.map(|()| out.len() - start)
+        })
     }
 
     /// RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
@@ -601,9 +818,8 @@ pub mod frame {
 
         /// Serializes this [`H3Priority`] into RFC 9218 Structured Fields Dictionary wire bytes in `out`.
         pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> {
-            let start = out.len();
             let u = self.urgency.min(7);
-            let res = (|| -> Result<usize, H3Error> {
+            crate::write_atomic(out, |out| {
                 if u != Self::DEFAULT.urgency {
                     out.try_extend_from_slice(&[b'u', b'=', b'0' + u])?;
                     if self.incremental {
@@ -612,12 +828,8 @@ pub mod frame {
                 } else if self.incremental {
                     out.try_push(b'i')?;
                 }
-                Ok(out.len() - start)
-            })();
-            if res.is_err() {
-                out.truncate(start);
-            }
-            res
+                Ok(())
+            })
         }
     }
 
@@ -661,16 +873,11 @@ pub mod frame {
     #[inline]
     pub fn encode_h3_datagram<S: ByteSink + ?Sized>(stream_id: u64, payload: &[u8], out: &mut S) -> Result<usize, H3Error> {
         bail_if!((stream_id & 0x03) != 0 || stream_id > MAX_VARINT, H3Error::IdError);
-        let start = out.len();
-        let res = (|| -> Result<usize, H3Error> {
+        crate::write_atomic(out, |out| {
             encode_varint_vec(stream_id >> 2, out)?;
             out.try_extend_from_slice(payload)?;
-            Ok(out.len() - start)
-        })();
-        if res.is_err() {
-            out.truncate(start);
-        }
-        res
+            Ok(())
+        })
     }
 }
 
@@ -717,7 +924,7 @@ pub mod validate {
 
 pub use conn::transport;
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
-pub use error::{H3Error, H3ErrorCode, QuicTransportErrorCode};
+pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode};
 pub use frame::{decode_h3_datagram, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
 pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
