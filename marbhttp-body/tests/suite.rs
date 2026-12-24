@@ -601,6 +601,17 @@ fn decoder_accessors_and_stacked_te_framing() {
     assert_eq!(framing_from_response_headers_with_config(&[marbhttp_header::Header { name: "Transfer-Encoding", value: b"gzip, chunked" }], 1, 204, M::Other, &stacked), Ok(F::NoBody));
     assert_eq!(drive_uni(&mut BodyDecoder::from_request(req_raw, &req, stacked).unwrap(), &req_raw[hl..], 3, false).unwrap().0, b"abc");
     assert_eq!(drive_uni(&mut BodyDecoder::from_response(resp_raw, &resp, M::Other, stacked).unwrap(), &resp_raw[rhl..], 3, false).unwrap().0, b"ok");
+
+    // HTTP/1.0, invalid version, mixed-case headers, and TE+CL error precedence.
+    let h_te_bad_cl = [marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }, marbhttp_header::Header { name: "Content-Length", value: b"abc" }];
+    let h_te_big_cl = [marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }, marbhttp_header::Header { name: "Content-Length", value: b"99" }];
+    let h_mixed = [marbhttp_header::Header { name: "cOnTeNt-LeNgTh", value: b" \t12\t " }];
+    assert_eq!(framing_from_request_headers(&h_te_bad_cl, 1), Err(E::MalformedContentLength));
+    assert_eq!(framing_from_request_headers_with_config(&h_te_big_cl, 1, &cfg), Err(E::BodyTooLarge));
+    assert_eq!(framing_from_request_headers(&h_mixed, 0), Ok(F::ContentLength(12)));
+    assert_eq!(framing_from_request_headers(&[], 0), Ok(F::NoBody));
+    assert_eq!(framing_from_response_headers(&[], 0, 200, M::Other), Ok(F::CloseDelimited));
+    assert_eq!(framing_from_request_headers(&h_mixed, 2), Err(E::FramingConflict));
 }
 
 #[test]
