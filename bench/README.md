@@ -5,8 +5,11 @@ Workspace benchmark binaries for `marbhttp` (`marbhttp-header`, `marbhttp-header
 ## Built-in Rust Benchmarks
 
 ```bash
-# Head-to-head against published Rust competitors (httparse, ntex-httparse, http-range-header)
-cargo run --release --bin competitors -p bench
+# Head-to-head against published Rust competitors:
+#   - HTTP parsers: httparse, ntex-httparse, http-range-header
+#   - Rust parser combinators / PEG: nom, winnow, pest, chumsky
+# Covers HTTP/1.x request head, response head, chunked bodies, Range headers, and URI/authority parsing.
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin competitors -p bench
 
 # Additional internal benches
 cargo run --release --bin allbench -p bench
@@ -58,46 +61,52 @@ To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصا
 
 ## RFC Conformance, Smuggling/Differential Fuzzing & Local Security Verification
 
-`bench` includes deterministic RFC conformance, HTTP smuggling/desync differential verification, and grammar-aware differential fuzzing binaries that exercise all 6 `marbhttp-*` crates without modifying library dependencies:
+`bench` includes deterministic RFC conformance, HTTP smuggling/desync differential verification, grammar-aware differential fuzzing, a stateful/loopback/stdin/qlog protocol harness, an ABNF grammar specification, and a C11 C-ABI/formal oracle — all strictly inside `bench/**` without modifying library dependencies:
 
 ```bash
 # Deterministic RFC 9110/9111/9112/9113/9114/3986/9651 conformance suite
-# (h1spec/Http11Probe, h2spec + RFC 7541 hpack-test-case, h3spec + QPACK/QUIC varints,
-#  URI/authority differential edge cases, RFC 9651/9218 Priority & Cache-Control)
+# (h1spec/Http11Probe, h2spec + RFC 7541 hpack-test-case, h3spec/h3i + ls-qpack/quic-go/qpack,
+#  URI/authority differential edge cases, RFC 9651 structured-field-tests & RFC 9218 Priority)
 cargo run --release -p bench --bin rfc_conformance
 
 # Smuggling/desync differential corpus
-# (HTTP Garden, PortSwigger CL.TE/TE.CL/TE.TE/H2.CL/H2.TE/CRLF, FRAMESHIFTER,
-#  T-Reqs/HDiff, h2csmuggler, http-desync-guardian, QuicDrawH3/QUIC-Fuzz)
+# (HTTP Garden, FRAMESHIFTER, T-Reqs, HDiff, Mecone, Gudifu, Prism, HDHUNTER, Narcissus,
+#  PulseParse, URL Parser Diff Fuzzing, h2csmuggler, http2smugl, http2fuzz, PortSwigger,
+#  http-desync-guardian, HTTPWookiee, smugglex, Smuggler, QuicDrawH3/QUIC-Fuzz)
 cargo run --release -p bench --bin sec_diff
 
 # ABNF grammar-aware structured differential fuzzer across all parsers & codecs
 cargo run --release -p bench --bin difffuzz -- --iters 5000
 
-# All-in-one local verification runner (runs tests, rfc_conformance, sec_diff, difffuzz,
-# and auto-detects Miri, libFuzzer+ASan/UBSan, and Kani)
+# Lightweight stdin / loopback TCP / qlog / ABNF seed-corpus harness
+cargo run --release -p bench --bin proto_harness -- --self-test
+cargo run --release -p bench --bin proto_harness -- --dump-grammar-seeds /tmp/mh_seeds
+cargo run --release -p bench --bin proto_harness -- --emit-qlog /tmp/mh_trace.sqlog
+
+# All-in-one local verification runner (runs all built-in suites + C-ABI oracle and
+# auto-detects every optional fuzzer, RFC suite, smuggling tool, and formal verifier)
 bash bench/verify/run_security_verify.sh
 ```
 
-### Optional Local UB / Sanitizer / Formal Verification Invocations
+### Optional External Tools (Auto-Detected by `bench/verify/run_security_verify.sh`)
 
-- **Miri (Undefined Behavior check on pure-safe / `no_std` scalar paths)**:
-  ```bash
-  rustup toolchain install nightly --component miri
-  for pkg in marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
-      cargo +nightly miri test --no-default-features --lib -p "$pkg"
-  done
-  ```
-- **libFuzzer + ASan/UBSan**:
-  ```bash
-  rustup toolchain install nightly
-  cargo install cargo-fuzz
-  RUSTFLAGS="-Zsanitizer=address,undefined" \
-      cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time=60
-  ```
-- **Kani (bounded model checking / formal verification)**:
-  ```bash
-  cargo install --locked kani-verifier && cargo kani setup
-  cargo kani -p marbhttp-header-secure
-  ```
+- **Coverage-Guided Fuzzers + ASan/UBSan**:
+  - `libFuzzer` (`cargo-fuzz`): `rustup toolchain install nightly && cargo install cargo-fuzz && RUSTFLAGS="-Zsanitizer=address,undefined" cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time=60`
+  - `AFL++` (`cargo-afl`): `cargo install cargo-afl && cargo build --release -p bench --bin proto_harness && afl-fuzz -i /tmp/mh_seeds -o /tmp/afl_out -- ./target/release/proto_harness --stdin h1`
+  - `honggfuzz` (`cargo-hfuzz`): `cargo install honggfuzz && honggfuzz -i /tmp/mh_seeds -- ./target/release/proto_harness --stdin h1`
+  - `LibAFLstar`: build from <https://github.com/AFLplusplus/LibAFL> targeting `proto_harness --stdin <h1|h2|h3|uri|range|chunked>` with `bench/verify/http_grammar.abnf`.
+- **Grammar Mutators (`Nautilus`, `GrammarMutator`, `Gramatron`, `dippy_gram`)**:
+  - Use `bench/verify/http_grammar.abnf` and seeds from `proto_harness --dump-grammar-seeds /tmp/mh_seeds` to drive `proto_harness --stdin <mode>` (and `difffuzz`).
+- **Stateful, Network & QUIC/H3 Harnesses (`AFLNet`, `StateAFL`, `NSFuzz`, `ChatAFL`, `ProFuzzBench`, `Nyx-Net`, `LLM-Boofuzz`, `QuicDrawH3`, `QUIC-Fuzz`, `QUIC-Ivy`, `QUIC-Tracker`, `QUIC/WebTransport Interop Runner`, `qlog`/`qvis`)**:
+  - Start the local loopback TCP adapter: `cargo run --release -p bench --bin proto_harness -- --tcp-server 127.0.0.1:18080`
+  - Feed QUIC/H3 frames via `proto_harness --stdin h3` and inspect generated `qlog` JSON-SEQ traces (`proto_harness --emit-qlog /tmp/mh_trace.sqlog`) in `qvis` (<https://qvis.quictools.info/>).
+- **Differential & Smuggling External Suites (`HTTP Garden`, `FRAMESHIFTER`, `T-Reqs`, `HDiff`, `Mecone`, `Gudifu`, `Prism`, `HDHUNTER`, `Narcissus`, `PulseParse`, `Grammar-Aware Differential Fuzzing of URL Parsers`, `h2csmuggler`, `http2smugl`, `http2fuzz`, `PortSwigger HTTP Request Smuggler`, `http-desync-guardian`, `HTTPWookiee`, `smugglex`, `Smuggler`)**:
+  - Curated vectors for all suites run deterministically in `sec_diff`; external CLIs can target `proto_harness --tcp-server 127.0.0.1:18080` or `proto_harness --stdin <h1|h2|uri>`.
+- **External RFC & Protocol Suites (`h1spec`, `Http11Probe`, `h2spec`, `h3spec`, `h3i`, `hpack-test-case`, `structured-field-tests`, `ls-qpack`, `quic-go/qpack`)**:
+  - Built-in assertions run in `rfc_conformance`; external binaries (`h2spec`: `go install github.com/summerwind/h2spec/cmd/h2spec@latest`, `h3i`: `cargo install --git https://github.com/cloudflare/quiche h3i`) are auto-detected in `run_security_verify.sh`.
+- **Rust & Formal / C-ABI Verification (`Miri`, `Kani`, `Verus`, `Prusti`, `DaeDaLus`, `EverParse`, `Hammer`, `Nail`, `CBMC`, `KLEE`, `Frama-C`)**:
+  - `Miri`: `rustup toolchain install nightly --component miri && for pkg in marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do cargo +nightly miri test --no-default-features --lib -p "$pkg"; done`
+  - `Kani`: `cargo install --locked kani-verifier && cargo kani setup && cargo kani -p marbhttp-header-secure`
+  - `Verus` / `Prusti`: install from <https://github.com/verus-lang/verus> / <https://github.com/viperproject/prusti-dev>
+  - `CBMC` / `KLEE` / `Frama-C` / `DaeDaLus` / `EverParse` / `Hammer` / `Nail`: cross-checked against `bench/verify/c_abi_oracle.c` (`cbmc -DCBMC --bounds-check --pointer-check --function cbmc_harness_quic_varint bench/verify/c_abi_oracle.c`, `frama-c -wp bench/verify/c_abi_oracle.c`) and `bench/verify/http_grammar.abnf`.
 

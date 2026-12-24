@@ -1,0 +1,87 @@
+; ============================================================================
+; marbhttp RFC-Aligned ABNF Grammar Specification
+; ============================================================================
+; Targets: Nautilus, GrammarMutator, Gramatron, dippy_gram, and bench/difffuzz.
+; Covers:  RFC 9110 / 9111 / 9112 (HTTP/1.1), RFC 3986 (URI/Authority),
+;          RFC 9651 / 9218 (Structured Fields & Priority),
+;          RFC 9113 (HTTP/2 framing), RFC 9114 / 9000 (HTTP/3 & QUIC varints).
+
+; --- Core Rules (RFC 5234) ---
+CRLF           = %x0D %x0A
+SP             = %x20
+HTAB           = %x09
+OWS            = *( SP / HTAB )
+DIGIT          = %x30-39
+HEXDIG         = DIGIT / "A" / "B" / "C" / "D" / "E" / "F" / "a" / "b" / "c" / "d" / "e" / "f"
+ALPHA          = %x41-5A / %x61-7A
+VCHAR          = %x21-7E
+tchar          = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+                 "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+token          = 1*tchar
+
+; --- HTTP/1.1 Message Head (RFC 9112) ---
+http-message   = start-line *( field-line CRLF ) CRLF [ message-body ]
+start-line     = request-line / status-line
+request-line   = method SP request-target SP HTTP-version CRLF
+status-line    = HTTP-version SP status-code SP [ reason-phrase ] CRLF
+method         = token
+HTTP-version   = "HTTP/" DIGIT "." DIGIT
+status-code    = 3DIGIT
+reason-phrase  = *( HTAB / SP / VCHAR )
+field-line     = field-name ":" OWS field-value OWS
+field-name     = token
+field-value    = *( VCHAR / SP / HTAB )
+
+; --- Chunked Transfer Coding (RFC 9112 Section 7.1) ---
+chunked-body   = *chunk last-chunk trailer-section CRLF
+chunk          = chunk-size [ chunk-ext ] CRLF chunk-data CRLF
+chunk-size     = 1*HEXDIG
+last-chunk     = 1*"0" [ chunk-ext ] CRLF
+chunk-ext      = *( ";" OWS chunk-ext-name [ "=" chunk-ext-val ] )
+chunk-ext-name = token
+chunk-ext-val  = token / quoted-string
+quoted-string  = %x22 *( %x20-21 / %x23-5B / %x5D-7E / ( "\" VCHAR ) ) %x22
+chunk-data     = 1*%x00-FF
+trailer-section = *( field-line CRLF )
+
+; --- Request Target & URI / Authority (RFC 9112 + RFC 3986) ---
+request-target = origin-form / absolute-form / authority-form / asterisk-form
+origin-form    = "/" *( pchar / "/" ) [ "?" query ]
+absolute-form  = scheme "://" authority [ "/" *( pchar / "/" ) ] [ "?" query ]
+authority-form = authority
+asterisk-form  = "*"
+scheme         = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+authority      = [ userinfo "@" ] host [ ":" port ]
+userinfo       = *( unreserved / pct-encoded / sub-delims / ":" )
+host           = IP-literal / reg-name
+IP-literal     = "[" 1*( HEXDIG / ":" / "." ) "]"
+reg-name       = 1*( unreserved / pct-encoded / sub-delims )
+port           = *DIGIT
+query          = *( pchar / "/" / "?" )
+pchar          = unreserved / pct-encoded / sub-delims / ":" / "@"
+unreserved     = ALPHA / DIGIT / "-" / "." / "_" / "~"
+pct-encoded    = "%" HEXDIG HEXDIG
+sub-delims     = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="
+
+; --- Range & Conditional Headers (RFC 9110) ---
+range-header   = "bytes=" range-spec *( OWS "," OWS range-spec )
+range-spec     = ( 1*DIGIT "-" *DIGIT ) / ( "-" 1*DIGIT )
+etag           = [ "W/" ] %x22 *( %x21 / %x23-7E ) %x22
+
+; --- Structured Fields & Priority (RFC 9651 / RFC 9218) ---
+sf-priority    = sf-member *( OWS "," OWS sf-member )
+sf-member      = ( "u=" %x30-37 ) / ( "i" [ "=?" ( "0" / "1" ) ] )
+
+; --- HTTP/2 Frame (RFC 9113) ---
+h2-frame       = h2-length h2-type h2-flags h2-stream-id *%x00-FF
+h2-length      = 3%x00-FF
+h2-type        = %x00-09
+h2-flags       = %x00-FF
+h2-stream-id   = 4%x00-FF
+
+; --- HTTP/3 Frame & QUIC Varint (RFC 9114 / RFC 9000) ---
+h3-frame       = quic-varint quic-varint *%x00-FF
+quic-varint    = %x00-3F
+               / ( %x40-7F %x00-FF )
+               / ( %x80-BF 3%x00-FF )
+               / ( %xC0-FF 7%x00-FF )

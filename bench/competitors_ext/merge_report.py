@@ -17,6 +17,7 @@ DEFAULT_MIN_DELTA_NS = 1.5
 HEAD_PAYLOAD_ORDER = ["tiny", "small", "med", "b430", "browser", "pico", "hdr40", "big"]
 CHUNK_PAYLOAD_ORDER = ["chunk-small", "chunk-large"]
 RANGE_PAYLOAD_ORDER = ["range-req", "range-val"]
+URI_PAYLOAD_ORDER = ["uri-origin", "uri-abs", "uri-ipv6"]
 H2_PAYLOAD_ORDER = [
     "hpack-decode-req", "hpack_static", "hpack_literal_huffman", "hpack_warm_dyn",
     "hpack_encode_literal_huffman", "hpack_encode_warm_dyn", "hpack_validate",
@@ -31,20 +32,25 @@ H3_PAYLOAD_ORDER = [
 
 HEAD_PARSER_ORDER = [
     "marb-normal", "marb-lazy", "marb-lazy+Host", "marb-secure",
-    "httparse", "ntex-httparse", "picohttpparser", "picohttpparser-avx2",
+    "httparse", "ntex-httparse", "nom", "winnow", "pest", "chumsky",
+    "picohttpparser", "picohttpparser-avx2",
     "llhttp", "h3", "uWebSockets", "hparse", "faf",
 ]
 CHUNK_PARSER_ORDER = [
     "marb-body-eager", "marb-body-lazy", "marb-body-secure", "marb-body-sec-pull",
     "httparse-chunked", "ntex-chunked", "llhttp-chunked",
 ]
-RANGE_PARSER_ORDER = ["marb-norm+range", "marb-lazy+range", "httparse+range", "marb-range", "http-range-header"]
+RANGE_PARSER_ORDER = [
+    "marb-norm+range", "marb-lazy+range", "httparse+range",
+    "marb-range", "http-range-header", "nom-range", "winnow-range", "pest-range", "chumsky-range",
+]
+URI_PARSER_ORDER = ["marb-uri", "nom-uri", "winnow-uri", "pest-uri", "chumsky-uri"]
 H2_PARSER_ORDER = ["marb-h2", "nghttp2", "ls-hpack", "h2o", "hyperium-h2", "ntex-h2", "xitca-web"]
 H3_PARSER_ORDER = ["marb-h3", "nghttp3", "ls-qpack", "quiche", "hyperium-h3", "h2o-h3", "quicly", "ngtcp2", "lsquic", "quinn", "s2n-quic"]
 
-KIND_ORDER = ["head", "chunked", "range", "h2", "h3"]
-PAYLOAD_ORDERS = {"head": HEAD_PAYLOAD_ORDER, "chunked": CHUNK_PAYLOAD_ORDER, "range": RANGE_PAYLOAD_ORDER, "h2": H2_PAYLOAD_ORDER, "h3": H3_PAYLOAD_ORDER}
-PARSER_ORDERS = {"head": HEAD_PARSER_ORDER, "chunked": CHUNK_PARSER_ORDER, "range": RANGE_PARSER_ORDER, "h2": H2_PARSER_ORDER, "h3": H3_PARSER_ORDER}
+KIND_ORDER = ["head", "chunked", "range", "uri", "h2", "h3"]
+PAYLOAD_ORDERS = {"head": HEAD_PAYLOAD_ORDER, "chunked": CHUNK_PAYLOAD_ORDER, "range": RANGE_PAYLOAD_ORDER, "uri": URI_PAYLOAD_ORDER, "h2": H2_PAYLOAD_ORDER, "h3": H3_PAYLOAD_ORDER}
+PARSER_ORDERS = {"head": HEAD_PARSER_ORDER, "chunked": CHUNK_PARSER_ORDER, "range": RANGE_PARSER_ORDER, "uri": URI_PARSER_ORDER, "h2": H2_PARSER_ORDER, "h3": H3_PARSER_ORDER}
 
 
 def load_tsv_files(paths):
@@ -334,6 +340,7 @@ def print_markdown_report(rows):
                 print_detail_table(f"Range Request Parsing ({wb}B)", prows, "marb-norm+range", "marb-norm+range", RANGE_PARSER_ORDER)
 
     for kind, heading, base_p, p_order, c_order in (
+        ("uri", "## 3b. URI / Authority Parsing (marbhttp vs nom / winnow / pest / chumsky)", "marb-uri", URI_PAYLOAD_ORDER, URI_PARSER_ORDER),
         ("h2", "## 4. HTTP/2 Frame & HPACK Decoding", "marb-h2", H2_PAYLOAD_ORDER, H2_PARSER_ORDER),
         ("h3", "## 5. HTTP/3 Frame & QPACK Decoding", "marb-h3", H3_PAYLOAD_ORDER, H3_PARSER_ORDER),
     ):

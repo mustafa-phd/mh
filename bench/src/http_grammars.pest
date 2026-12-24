@@ -1,0 +1,40 @@
+// PEG grammar for Pest head-to-head comparison against marbhttp
+// Covers HTTP/1.1 request head (RFC 9112), URI/authority (RFC 3986), and Range header (RFC 9110).
+
+crlf = _{ "\r\n" }
+sp = _{ " " }
+ows = _{ (" " | "\t")* }
+
+tchar = _{ ASCII_ALPHANUMERIC | "!" | "#" | "$" | "%" | "&" | "'" | "*" | "+" | "-" | "." | "^" | "_" | "`" | "|" | "~" }
+method = { tchar+ }
+request_target = { (!(" " | "\r" | "\n") ~ ANY)+ }
+http_version = { "HTTP/1." ~ ("0" | "1") }
+request_line = { method ~ sp ~ request_target ~ sp ~ http_version ~ crlf }
+
+header_name = { tchar+ }
+header_value = { (!("\r" | "\n") ~ ANY)* }
+header_field = { header_name ~ ":" ~ ows ~ header_value ~ crlf }
+http_request = { SOI ~ request_line ~ header_field* ~ crlf }
+
+// RFC 3986 URI / authority forms
+scheme = { ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "+" | "-" | ".")* }
+ipv6_host = { "[" ~ (!"]" ~ ANY)+ ~ "]" }
+reg_host = { (!("/" | "?" | "#" | ":" | "@" | " " | "\r" | "\n") ~ ANY)+ }
+userinfo = { (!("@" | "/" | "?" | "#" | " " | "\r" | "\n") ~ ANY)+ }
+port = { ASCII_DIGIT+ }
+authority = { (userinfo ~ "@")? ~ (ipv6_host | reg_host) ~ (":" ~ port)? }
+uri_path = { (!("?" | "#" | " " | "\r" | "\n") ~ ANY)* }
+uri_query = { (!("#" | " " | "\r" | "\n") ~ ANY)* }
+uri_ref = {
+    SOI ~ (
+        (scheme ~ "://" ~ authority ~ uri_path ~ ("?" ~ uri_query)?)
+        | ("*" ~ EOI)
+        | ("/" ~ uri_path ~ ("?" ~ uri_query)?)
+        | (authority ~ EOI)
+    ) ~ EOI
+}
+
+// RFC 9110 Range header value: bytes=<spec>(, <spec>)*
+digits = { ASCII_DIGIT+ }
+range_spec = { (digits ~ "-" ~ digits?) | ("-" ~ digits) }
+range_header = { SOI ~ "bytes=" ~ range_spec ~ (ows ~ "," ~ ows ~ range_spec)* ~ EOI }
