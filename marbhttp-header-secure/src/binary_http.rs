@@ -2069,4 +2069,98 @@ bh_items! {
         /// Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty).
         #[inline(always)] pub fn get(&self, hash: usize) -> [u64; 2] { if self.buckets.is_empty() { [0, 0] } else { self.buckets[hash & (self.bucket_count - 1)] } }
     }
+    /// Lazily allocated O(1) open-addressed integer map keyed by `u64` (avalanche hashing, linear probing, backward-shift deletion, zero tombstones).
+    #[derive(Clone, Debug)]
+    pub struct IntMap<V> { slots: Vec<Option<(u64, V)>>, len: usize }
+    impl<V> Default for IntMap<V> { #[inline] fn default() -> Self { Self::new() } }
+    impl<V> IntMap<V> {
+        /// Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert).
+        #[inline(always)] pub const fn new() -> Self { Self { slots: Vec::new(), len: 0 } }
+        /// Returns the number of entries stored in this map.
+        #[inline(always)] pub const fn len(&self) -> usize { self.len }
+        /// Returns `true` if this map contains no entries.
+        #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
+        /// Clears all entries while retaining backing slot capacity.
+        #[inline] pub fn clear(&mut self) { if self.len > 0 { for s in &mut self.slots { *s = None; } self.len = 0; } }
+        #[inline(always)] const fn bucket(key: u64, mask: usize) -> usize { (((key ^ (key >> 30)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize) & mask }
+        #[inline(always)] fn find_slot(&self, key: u64) -> Option<usize> {
+            if self.len == 0 { return None; }
+            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.slots.len() - 1));
+            while let Some((k, _)) = &self.slots[i] { if *k == key { return Some(i); } i = (i + 1) & mask; }
+            None
+        }
+        /// Returns a shared reference to the value for `key`, if present.
+        #[inline(always)] pub fn get(&self, key: u64) -> Option<&V> { self.find_slot(key).and_then(|i| self.slots[i].as_ref().map(|(_, v)| v)) }
+        /// Returns `true` if `key` is present in this map.
+        #[inline(always)] pub fn contains_key(&self, key: u64) -> bool { self.find_slot(key).is_some() }
+        /// Returns a mutable reference to the value for `key`, if present.
+        #[inline(always)] pub fn get_mut(&mut self, key: u64) -> Option<&mut V> { let i = self.find_slot(key)?; self.slots[i].as_mut().map(|(_, v)| v) }
+        #[cold] #[inline(never)] fn grow(&mut self) {
+            let new_cap = (self.slots.len() * 2).max(16);
+            let mut next: Vec<Option<(u64, V)>> = Vec::with_capacity(new_cap);
+            next.resize_with(new_cap, || None);
+            let mask = new_cap - 1;
+            for (k, v) in self.slots.drain(..).flatten() {
+                let mut i = Self::bucket(k, mask);
+                while next[i].is_some() { i = (i + 1) & mask; }
+                next[i] = Some((k, v));
+            }
+            self.slots = next;
+        }
+        /// Inserts `(key, value)`, returning the previous value if `key` was already present.
+        #[inline] pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
+            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 { self.grow(); }
+            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.slots.len() - 1));
+            while let Some((k, v)) = &mut self.slots[i] { if *k == key { return Some(core::mem::replace(v, value)); } i = (i + 1) & mask; }
+            self.slots[i] = Some((key, value));
+            self.len += 1;
+            None
+        }
+        /// Returns a mutable reference to the entry for `key`, inserting `f()` if absent.
+        #[inline] pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
+            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 { self.grow(); }
+            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.slots.len() - 1));
+            loop {
+                match &self.slots[i] {
+                    Some((k, _)) if *k == key => return self.slots[i].as_mut().map(|(_, v)| v).unwrap(),
+                    Some(_) => i = (i + 1) & mask,
+                    None => { self.slots[i] = Some((key, f())); self.len += 1; return self.slots[i].as_mut().map(|(_, v)| v).unwrap(); }
+                }
+            }
+        }
+        /// Removes `key` using backward-shift deletion (zero tombstones), returning its value if present.
+        #[inline] pub fn remove(&mut self, key: u64) -> Option<V> {
+            let i = self.find_slot(key)?;
+            let (removed, mask) = (self.slots[i].take().map(|(_, v)| v), self.slots.len() - 1);
+            self.len -= 1;
+            let (mut hole, mut cur) = (i, (i + 1) & mask);
+            while let Some((k, _)) = &self.slots[cur] {
+                let home = Self::bucket(*k, mask);
+                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) { self.slots[hole] = self.slots[cur].take(); hole = cur; }
+                cur = (cur + 1) & mask;
+            }
+            removed
+        }
+        /// Visits every `(key, &mut value)` entry in arbitrary order.
+        #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) { for (k, v) in self.slots.iter_mut().flatten() { f(*k, v); } }
+        /// Fallibly visits every `(key, &mut value)` entry in arbitrary order.
+        #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> { for (k, v) in self.slots.iter_mut().flatten() { f(*k, v)?; } Ok(()) }
+    }
+    /// Lazily allocated O(1) open-addressed integer set keyed by `u64`.
+    #[derive(Clone, Debug, Default)]
+    pub struct IntSet { inner: IntMap<()> }
+    impl IntSet {
+        /// Creates an empty [`IntSet`].
+        #[inline(always)] pub const fn new() -> Self { Self { inner: IntMap::new() } }
+        /// Returns the number of keys in this set.
+        #[inline(always)] pub const fn len(&self) -> usize { self.inner.len() }
+        /// Returns `true` if this set is empty.
+        #[inline(always)] pub const fn is_empty(&self) -> bool { self.inner.is_empty() }
+        /// Returns `true` if `key` is in this set.
+        #[inline(always)] pub fn contains(&self, key: u64) -> bool { self.inner.contains_key(key) }
+        /// Inserts `key`, returning `true` if it was newly added.
+        #[inline] pub fn insert(&mut self, key: u64) -> bool { self.inner.insert(key, ()).is_none() }
+        /// Removes `key`, returning `true` if it was present.
+        #[inline] pub fn remove(&mut self, key: u64) -> bool { self.inner.remove(key).is_some() }
+    }
 }

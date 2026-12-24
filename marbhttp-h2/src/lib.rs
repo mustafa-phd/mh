@@ -23,49 +23,8 @@
 #![deny(missing_docs)]
 
 extern crate alloc;
-
-macro_rules! ensure {
-    ($cond:expr, $err:expr) => {
-        if !($cond) {
-            return Err($err);
-        }
-    };
-}
-macro_rules! doc_struct {
-    ($(#[$m:meta])* pub struct $name:ident { $($f:ident: $t:ty => $d:literal;)* }) => {
-        $(#[$m])* pub struct $name { $(#[doc = $d] pub $f: $t,)* }
-    };
-}
-macro_rules! doc_enum {
-    ($(#[$m:meta])* pub enum $name:ident { $($v:ident $(($($t:ty),*))? => $d:literal;)* }) => {
-        $(#[$m])* pub enum $name { $(#[doc = $d] $v $(($($t),*))?,)* }
-    };
-}
-macro_rules! doc_struct_enum {
-    ($(#[$m:meta])* pub enum $name:ident $(<$lt:lifetime>)? { $($var:ident => $vdoc:literal { $($field:ident: $ty:ty => $fdoc:literal,)* })* }) => {
-        $(#[$m])* pub enum $name $(<$lt>)? { $(#[doc = $vdoc] $var { $(#[doc = $fdoc] $field: $ty,)* },)* }
-    };
-}
-macro_rules! impl_default {
-    ($ty:ty => $expr:expr) => {
-        impl Default for $ty {
-            fn default() -> Self {
-                $expr
-            }
-        }
-    };
-}
-macro_rules! pub_getters {
-    () => {};
-    ($(#[$a:meta])* const $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* pub const fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
-        pub_getters!($($rest)*);
-    };
-    ($(#[$a:meta])* $name:ident $(<$lt:lifetime>)? (&$self:ident $(, $p:ident: $pt:ty)*) -> $ty:ty => $body:expr, $doc:literal; $($rest:tt)*) => {
-        #[doc = $doc] $(#[$a])* pub fn $name $(<$lt>)? (&$self $(, $p: $pt)*) -> $ty { $body }
-        pub_getters!($($rest)*);
-    };
-}
+#[macro_use]
+extern crate marbhttp_header_secure;
 
 /// RFC 9113 HTTP/2 error codes, error scoping, and unified `H2Error` type.
 pub mod error {

@@ -2039,3 +2039,34 @@ fn transport_driver_hardened_error_propagation_and_decoder_flush_failures() {
     tr_f4.fail_uni = true;
     assert_eq!(drv_f4.reset_stream(&mut tr_f4, 8, H3ErrorCode::RequestCancelled), Err(H3Error::ConnectionClosed));
 }
+
+#[test]
+fn qpack_cancel_stream_unlinks_waiters_and_ready_list_in_o1() {
+    let mut enc = QpackEncoder::new(4096, true);
+    let mut dec = QpackDecoder::new(4096, 8);
+    let mut sc = QpackScratch::new();
+    let (mut enc_stream, mut block) = (Vec::new(), Vec::new());
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"dos.example"), (b":path", b"/x"), (b"x-custom", b"v1")], &mut block, Some(&mut enc_stream));
+
+    // Phase 1: Repeatedly block while waiting on RIC and cancel -> waiters must stay clean.
+    for i in 0..2000u64 {
+        let sid = i * 4;
+        assert!(matches!(dec.decode_field_section_or_block(sid, &block, &mut sc, 65_536).unwrap(), QpackDecodeStatus::Blocked { .. }));
+        assert!(dec.cancel_stream(sid));
+    }
+    assert!(!dec.has_unblocked());
+    assert_eq!(dec.blocked_stream_count(), 0);
+    assert!(dec.pop_unblocked(&mut sc).is_none());
+
+    // Phase 2: Block, advance insert_count so stream moves to ready_list, then cancel before pop.
+    let mut enc2 = QpackEncoder::new(4096, true);
+    let (mut es2, mut b2) = (Vec::new(), Vec::new());
+    enc2.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"r.example"), (b":path", b"/r"), (b"x-r", b"1")], &mut b2, Some(&mut es2));
+    assert!(matches!(dec.decode_field_section_or_block(0, &b2, &mut sc, 65_536).unwrap(), QpackDecodeStatus::Blocked { .. }));
+    dec.feed_encoder_stream(&es2).unwrap();
+    assert!(dec.has_unblocked());
+    assert!(dec.cancel_stream(0));
+    assert!(!dec.has_unblocked());
+    assert_eq!(dec.blocked_stream_count(), 0);
+    assert!(dec.pop_unblocked(&mut sc).is_none());
+}

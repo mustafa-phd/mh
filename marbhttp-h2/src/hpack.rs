@@ -2,8 +2,7 @@
 //! backed by shared `marbhttp-header-secure` binary HTTP codec primitives.
 
 use alloc::vec::Vec;
-use marbhttp_header_secure::binary_http::{fast_hash_pair, fast_hash_slice, ArenaEntry, DynamicArena, FieldBlock, StringCodecError, TwoWayIndex, DYNAMIC_ENTRY_OVERHEAD};
-use marbhttp_header_secure::huffman as shared_huff;
+use marbhttp_header_secure::binary_http::{encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, ArenaEntry, DynamicArena, FieldBlock, StringCodecError, TwoWayIndex, DYNAMIC_ENTRY_OVERHEAD};
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
 use marbhttp_header_secure::{Header as SpanHeader, Span};
 
@@ -229,8 +228,6 @@ pub struct DynamicTable {
     arena: DynamicArena<u8>,
 }
 
-macro_rules! h_items { ($($i:item)*) => { $($i)* }; }
-
 impl DynamicTable {
     /// Creates an empty dynamic table with `max_size` bytes.
     #[inline]
@@ -243,7 +240,7 @@ impl DynamicTable {
         #[inline] const len(&self) -> usize => self.arena.len(), "Number of entries currently stored.";
         #[inline] const is_empty(&self) -> bool => self.arena.is_empty(), "Returns `true` if the dynamic table contains no entries.";
     }
-    h_items! {
+    compact_items! {
         /// Looks up a 0-based dynamic entry (`0` is the most recently inserted entry).
         #[inline] pub fn get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> { self.arena.get_newest(dyn_index) }
         #[inline(always)] fn get_contiguous(&self, dyn_index: usize) -> Option<(&[u8], usize, u8)> { self.arena.get_newest_packed(dyn_index) }
@@ -283,7 +280,7 @@ impl HeaderBlockScratch {
         #[inline(always)] len(&self) -> usize => if self.static_only { self.static_len as usize } else { self.inner.len() }, "Returns the number of decoded headers.";
         #[inline(always)] is_empty(&self) -> bool => self.len() == 0, "Returns `true` when no headers are stored.";
     }
-    h_items! {
+    compact_items! {
         /// Creates an empty scratch buffer backed purely by inline storage (zero heap allocations).
         #[inline] pub const fn new() -> Self { Self { inner: FieldBlock::new(), static_hdrs: [SpanHeader { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } }; STATIC_FAST_CAP], static_mask: 0, priority_val: SPAN_NONE, static_len: 0, static_only: false } }
         /// Clears decoded headers while preserving any allocated capacity for reuse.
@@ -573,36 +570,9 @@ impl HpackDecoder {
     }
 }
 
-/// Single-flush HPACK string encoder using the shared Huffman encoder without per-byte `Vec` checks.
-#[inline(never)]
+#[inline(always)]
 fn encode_string(s: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
-    let len = s.len();
-    if use_huffman && len > 1 {
-        if len <= 64 {
-            let mut tmp = [0u8; 64];
-            if let Some(hlen) = shared_huff::huffman_encode_into_slice(s, &mut tmp[1..len]) {
-                tmp[0] = 0x80 | (hlen as u8);
-                out.extend_from_slice(&tmp[..1 + hlen]);
-                return;
-            }
-        } else if len <= 127 {
-            let mut tmp = [0u8; 128];
-            if let Some(hlen) = shared_huff::huffman_encode_into_slice(s, &mut tmp[1..len]) {
-                tmp[0] = 0x80 | (hlen as u8);
-                out.extend_from_slice(&tmp[..1 + hlen]);
-                return;
-            }
-        } else {
-            let hlen = shared_huff::huffman_encoded_len(s);
-            if hlen < len {
-                encode_int(hlen, 7, 0x80, out);
-                shared_huff::huffman_encode(s, out);
-                return;
-            }
-        }
-    }
-    encode_int(len, 7, 0x00, out);
-    out.extend_from_slice(s);
+    encode_string_prefixed_vec(s, 7, 0x80, 0x00, use_huffman, out);
 }
 
 const EXACT_SETS: usize = 64;
@@ -631,7 +601,7 @@ impl HpackEncoder {
     pub_getters! {
         #[inline] dynamic_table(&self) -> &DynamicTable => &self.dynamic, "Returns a reference to the encoder's dynamic table.";
     }
-    h_items! {
+    compact_items! {
         /// Creates a new HPACK encoder with the given dynamic table size and Huffman compression enabled.
         #[inline] pub const fn new(max_table_size: usize) -> Self { Self { dynamic: DynamicTable::new(max_table_size), exact_slots: TwoWayIndex::new(EXACT_SETS), name_slots: TwoWayIndex::new(NAME_SETS), use_huffman: true, pending_min_size: None, pending_final_size: None } }
         /// Enables or disables automatic Huffman encoding of string literals.
