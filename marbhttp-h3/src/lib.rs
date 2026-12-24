@@ -1,6 +1,11 @@
-//! Zero-dependency, `no_std`-capable HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC
-//! packet & encryption-level lifecycle (RFC 9000 / RFC 9001) engine integrated with
-//! `marbhttp-header-secure`.
+//! Zero-dependency, `no_std`-capable HTTP/3 framing (RFC 9114), QPACK (RFC 9204),
+//! and QUIC packet-header / encryption-level state-machine layer (RFC 9000 / RFC 9001)
+//! integrated with `marbhttp-header-secure`.
+//!
+//! This crate provides the protocol framing, header compression, header validation,
+//! and QUIC packet-header/state-machine layer rather than a standalone TLS/AEAD QUIC
+//! transport stack; enable the optional `tokio-quiche` feature for full QUIC transport
+//! integration via `TokioQuicheTransport` and [`H3TransportDriver`].
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
@@ -32,8 +37,11 @@ extern crate alloc;
 extern crate marbhttp_header_secure;
 
 pub mod conn;
+mod conn_state;
 pub mod qpack;
+mod qpack_enc;
 pub mod quic;
+pub mod transport;
 
 pub(crate) use marbhttp_header_secure::binary_http::write_atomic;
 
@@ -141,6 +149,7 @@ pub mod error {
         InvalidPseudoHeader => (MessageError, Stream, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, Stream, "invalid HTTP/3 header name");
         InvalidHeaderValue => (MessageError, Stream, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, Stream, "forbidden HTTP/1.1 connection-specific header");
         ContentLengthMismatch => (MessageError, Stream, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, Stream, "HTTP/3 request body exceeds configured maximum size");
+        ControlFrameLimitExceeded => (ExcessiveLoad, Connection, "HTTP/3 control, empty DATA, or informational response flood limit exceeded");
         ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed");
     }
 
@@ -365,9 +374,11 @@ pub mod frame {
                     (v, 2usize, u64::from_be_bytes([c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]]))
                 } else { return parse_h3_frame_slow::<REQ_ONLY>(buf, max_payload_len); };
                 let n2 = 1usize << (len_raw >> 62);
-                let payload_len = ((len_raw & 0x3fff_ffff_ffff_ffff) >> (64 - (n2 << 3))) as usize;
+                let raw_len = (len_raw & 0x3fff_ffff_ffff_ffff) >> (64 - (n2 << 3));
                 let hdr_len = n1 + n2;
-                if payload_len > max_payload_len.min(buf.len() - hdr_len) { return Err(if payload_len > max_payload_len { H3Error::FrameTooLarge } else { H3Error::Incomplete }); }
+                if raw_len > (max_payload_len as u64) { return Err(H3Error::FrameTooLarge); }
+                let payload_len = raw_len as usize;
+                if payload_len > buf.len() - hdr_len { return Err(H3Error::Incomplete); }
                 let (total, payload) = (hdr_len + payload_len, &buf[hdr_len..hdr_len + payload_len]);
                 return Ok((match raw { 0 => H3Frame::Data { payload }, 1 => H3Frame::Headers { encoded_field_section: payload }, _ => H3Frame::Unknown { frame_type: raw, payload } }, total));
             }
@@ -415,7 +426,7 @@ pub mod frame {
     }
 }
 
-/// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman encoder and 12-bit 2-symbol bit-buffer decoder.
+/// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman codec delegating to `marbhttp-header-secure`'s shared encoder and table-driven decoder.
 pub mod huffman {
     use alloc::vec::Vec;
     use marbhttp_header_secure::huffman as shared;
@@ -450,9 +461,6 @@ pub mod validate {
     }
 }
 
-#[cfg(feature = "tokio-quiche")]
-pub use conn::transport::TokioQuicheTransport;
-pub use conn::transport::{self, H3TransportDriver, QuicTransport, TransportEvent};
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode};
 pub use frame::{decode_h3_datagram, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
@@ -468,5 +476,8 @@ pub use quic::{
     QuicPacketHeader, VersionListIter, ZeroRttPolicy, ALPN_H3, ANTI_AMPLIFICATION_FACTOR, FRAME_CONNECTION_CLOSE_APP, FRAME_CONNECTION_CLOSE_TRANSPORT, MAX_CID_LEN, MIN_INITIAL_DATAGRAM_LEN, MIN_STATELESS_RESET_LEN,
     QUIC_VERSION_1, QUIC_VERSION_2, RETRY_INTEGRITY_TAG_LEN, STATELESS_RESET_TOKEN_LEN,
 };
+#[cfg(feature = "tokio-quiche")]
+pub use transport::TokioQuicheTransport;
+pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
 pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
 pub use varint::{decode_varint, decode_varint_minimal, encode_varint, encode_varint_vec, varint_len, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
