@@ -71,21 +71,12 @@ def_items! {
         }
     }
     #[inline(always)] fn parse_qvalue(b: &[u8], mut i: usize) -> Result<(bool, usize), MediaError> {
-        let len = b.len();
-        ensure!(i < len, MediaError::InvalidWeight);
-        let first = b[i];
-        ensure!(first == b'0' || first == b'1', MediaError::InvalidWeight);
-        i += 1;
-        let mut nonzero = first == b'1';
+        let len = b.len(); ensure!(i < len, MediaError::InvalidWeight);
+        let first = b[i]; ensure!(first == b'0' || first == b'1', MediaError::InvalidWeight);
+        i += 1; let mut nonzero = first == b'1';
         if i < len && b[i] == b'.' {
-            i += 1;
-            let lim = len.min(i + 3);
-            while i < lim {
-                let d = b[i].wrapping_sub(b'0');
-                if d > 9 { break; }
-                if first == b'1' { ensure!(d == 0, MediaError::InvalidWeight); } else if d != 0 { nonzero = true; }
-                i += 1;
-            }
+            i += 1; let lim = len.min(i + 3);
+            while i < lim { let d = b[i].wrapping_sub(b'0'); if d > 9 { break; } else if first == b'1' { ensure!(d == 0, MediaError::InvalidWeight); } else if d != 0 { nonzero = true; } i += 1; }
             ensure!(i == len || !b[i].is_ascii_digit(), MediaError::InvalidWeight);
         }
         Ok((nonzero, i))
@@ -94,24 +85,16 @@ def_items! {
     pub fn parse_accept_encoding(input: &[u8]) -> Result<AcceptEncoding, MediaError> {
         let (len, mut i, mut accepted, mut rejected) = (input.len(), 0usize, 0u8, 0u8);
         while i < len {
-            i = skip_ows_sep(input, i, b',');
-            if i >= len { break; }
-            let ts = i;
-            i = crate::simd::scan_token_end(input, i);
-            ensure!(i > ts, MediaError::InvalidAcceptEncoding);
-            let bit = classify_coding(&input[ts..i]);
+            i = skip_ows_sep(input, i, b','); if i >= len { break; }
+            let ts = i; i = crate::simd::scan_token_end(input, i); ensure!(i > ts, MediaError::InvalidAcceptEncoding);
+            let (bit, mut nonzero) = (classify_coding(&input[ts..i]), true);
             i = skip_ows(input, i);
-            let mut nonzero = true;
             if i < len && input[i] == b';' {
-                i = skip_ows(input, i + 1);
-                ensure!(i + 2 <= len && (input[i] | 0x20) == b'q' && input[i + 1] == b'=', MediaError::InvalidWeight);
-                (nonzero, i) = parse_qvalue(input, i + 2)?;
-                i = skip_ows(input, i);
+                i = skip_ows(input, i + 1); ensure!(i + 2 <= len && (input[i] | 0x20) == b'q' && input[i + 1] == b'=', MediaError::InvalidWeight);
+                (nonzero, i) = parse_qvalue(input, i + 2)?; i = skip_ows(input, i);
             }
             if i < len { ensure!(input[i] == b',', MediaError::InvalidAcceptEncoding); i += 1; }
-            if bit != 0 {
-                if nonzero { if (rejected & bit) == 0 { accepted |= bit; } } else { rejected |= bit; accepted &= !bit; }
-            }
+            if bit != 0 { if nonzero { if (rejected & bit) == 0 { accepted |= bit; } } else { rejected |= bit; accepted &= !bit; } }
         }
         Ok(AcceptEncoding { accepted, rejected })
     }
@@ -123,8 +106,7 @@ def_items! {
         out[..first].copy_from_slice(&raw[..first]);
         let (mut i, mut w, len) = (first, first, raw.len());
         while i < len {
-            let b = raw[i];
-            let c = if b == b'\\' { i += 1; if i >= len { return None; } raw[i] } else { b };
+            let c = if raw[i] == b'\\' { i += 1; if i >= len { return None; } raw[i] } else { raw[i] };
             if w >= out.len() { return None; }
             out[w] = c; w += 1; i += 1;
         }
@@ -132,13 +114,7 @@ def_items! {
     }
     /// Zero-copy parsed RFC 9110 §8.3.1 `Content-Type` media-type (`type/subtype *(; param)`).
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub struct MediaType<'a> {
-        /// Top-level media type token (e.g. `b"text"`, `b"application"`, `b"multipart"`).
-        pub ty: &'a [u8],
-        /// Media subtype token (e.g. `b"html"`, `b"json"`, `b"form-data"`).
-        pub subtype: &'a [u8],
-        params: &'a [u8],
-    }
+    pub struct MediaType<'a> { #[doc = "Top-level media type token (e.g. `b\"text\"`, `b\"application\"`, `b\"multipart\"`)."] pub ty: &'a [u8], #[doc = "Media subtype token (e.g. `b\"html\"`, `b\"json\"`, `b\"form-data\"`)."] pub subtype: &'a [u8], params: &'a [u8] }
     impl<'a> MediaType<'a> {
         /// Parses an RFC 9110 §8.3.1 `Content-Type` header value.
         #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { parse_media_type(input) }
@@ -153,69 +129,42 @@ def_items! {
         /// Returns the raw `boundary` parameter value, if present.
         #[inline] pub fn boundary(&self) -> Option<&'a [u8]> { self.params().find(|&(k, _)| k.len() == 8 && eq_ascii_8(k, 0, b"boundary")).map(|(_, v)| v) }
         /// Returns `true` if `self.ty` and `self.subtype` match `(ty, subtype)` (ASCII case-insensitive).
-        #[inline] pub fn is_type(&self, ty: &[u8], subtype: &[u8]) -> bool {
-            self.ty.len() == ty.len() && self.subtype.len() == subtype.len() && crate::simd::name_eq_ci_unchecked(self.ty, ty) && crate::simd::name_eq_ci_unchecked(self.subtype, subtype)
-        }
+        #[inline] pub fn is_type(&self, ty: &[u8], subtype: &[u8]) -> bool { self.ty.len() == ty.len() && self.subtype.len() == subtype.len() && crate::simd::name_eq_ci_unchecked(self.ty, ty) && crate::simd::name_eq_ci_unchecked(self.subtype, subtype) }
     }
     #[inline(always)] fn scan_one_param(b: &[u8], mut i: usize) -> Result<usize, MediaError> {
-        let (len, ns) = (b.len(), i);
-        i = crate::simd::scan_token_end(b, i);
-        ensure!(i > ns && i < len && b[i] == b'=', MediaError::InvalidParameter);
-        i += 1;
-        ensure!(i < len, MediaError::InvalidParameter);
-        if b[i] == b'"' {
-            crate::simd::scan_quoted_string_end(b, i + 1).map(|end| end + 1).ok_or(MediaError::InvalidParameter)
-        } else {
-            let vs = i;
-            i = crate::simd::scan_token_end(b, i);
-            ensure!(i > vs, MediaError::InvalidParameter);
-            Ok(i)
-        }
+        let (len, ns) = (b.len(), i); i = crate::simd::scan_token_end(b, i);
+        ensure!(i > ns && i + 1 < len && b[i] == b'=', MediaError::InvalidParameter); i += 1;
+        if b[i] == b'"' { crate::simd::scan_quoted_string_end(b, i + 1).map(|end| end + 1).ok_or(MediaError::InvalidParameter) }
+        else { let vs = i; i = crate::simd::scan_token_end(b, i); ensure!(i > vs, MediaError::InvalidParameter); Ok(i) }
     }
     /// Zero-copy iterator over validated `(name, value)` parameters of a [`MediaType`] (surrounding `"` stripped; raw `quoted-pair` escapes preserved).
     #[derive(Clone, Debug)] pub struct MediaParamsIter<'a> { rest: &'a [u8] }
     impl<'a> Iterator for MediaParamsIter<'a> {
         type Item = (&'a [u8], &'a [u8]);
         #[inline] fn next(&mut self) -> Option<Self::Item> {
-            let b = self.rest;
-            let i = skip_ows_sep(b, 0, b';');
-            if i >= b.len() { self.rest = b""; return None; }
-            let Some(eq) = crate::simd::find_byte_fast(b, i, b'=') else { self.rest = b""; return None; };
+            let (b, i) = (self.rest, skip_ows_sep(self.rest, 0, b';'));
+            let Some(eq) = (i < b.len()).then(|| crate::simd::find_byte_fast(b, i, b'=')).flatten().filter(|&e| e + 1 < b.len()) else { self.rest = b""; return None; };
             let (name, vi) = (&b[i..eq], eq + 1);
-            if vi >= b.len() { self.rest = b""; return None; }
-            let (val, ni) = if b[vi] == b'"' {
-                let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; };
-                (&b[vi + 1..end], end + 1)
-            } else {
-                let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(b.len());
-                (trim_ows(&b[vi..ve]), ve)
-            };
-            self.rest = &b[ni..];
-            Some((name, val))
+            let (val, ni) = if b[vi] == b'"' { let Some(end) = crate::simd::scan_quoted_string_end(b, vi + 1) else { self.rest = b""; return None; }; (&b[vi + 1..end], end + 1) }
+            else { let ve = crate::simd::find_byte_fast(b, vi, b';').unwrap_or(b.len()); (trim_ows(&b[vi..ve]), ve) };
+            self.rest = &b[ni..]; Some((name, val))
         }
     }
     impl core::iter::FusedIterator for MediaParamsIter<'_> {}
     /// Parses and validates an RFC 9110 §8.3.1 `Content-Type` media-type header value.
     pub fn parse_media_type(input: &[u8]) -> Result<MediaType<'_>, MediaError> {
-        let b = trim_ows(input);
-        let len = b.len();
-        ensure!(len >= 3, MediaError::InvalidMediaType);
-        let slash = crate::simd::scan_token_end(b, 0);
-        ensure!(slash > 0 && slash < len && b[slash] == b'/', MediaError::InvalidMediaType);
+        let b = trim_ows(input); let len = b.len(); ensure!(len >= 3, MediaError::InvalidMediaType);
+        let slash = crate::simd::scan_token_end(b, 0); ensure!(slash > 0 && slash < len && b[slash] == b'/', MediaError::InvalidMediaType);
         let (ty, sub_start) = (&b[..slash], slash + 1);
-        let mut i = crate::simd::scan_token_end(b, sub_start);
-        ensure!(i > sub_start && TOKEN_MAP[b[sub_start] as usize], MediaError::InvalidMediaType);
-        let subtype = &b[sub_start..i];
-        i = skip_ows(b, i);
+        let mut i = crate::simd::scan_token_end(b, sub_start); ensure!(i > sub_start && TOKEN_MAP[b[sub_start] as usize], MediaError::InvalidMediaType);
+        let subtype = &b[sub_start..i]; i = skip_ows(b, i);
         if i == len { return Ok(MediaType { ty, subtype, params: b"" }); }
         ensure!(b[i] == b';', MediaError::InvalidMediaType);
         let params_start = i;
         while i < len {
-            i = skip_ows(b, i);
-            if i >= len { break; }
+            i = skip_ows(b, i); if i >= len { break; }
             ensure!(b[i] == b';', MediaError::InvalidParameter);
-            i = skip_ows(b, i + 1);
-            if i >= len || b[i] == b';' { continue; }
+            i = skip_ows(b, i + 1); if i >= len || b[i] == b';' { continue; }
             i = scan_one_param(b, i)?;
         }
         Ok(MediaType { ty, subtype, params: &b[params_start..] })
