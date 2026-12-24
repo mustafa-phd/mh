@@ -10,13 +10,11 @@ fn drive<D>(d: &mut D, w: &[u8], rs: usize, mut step: impl for<'a> FnMut(&mut D,
         match step(d, &w[cur..avail])? {
             Step::Data { data, consumed } => {
                 body.extend_from_slice(data);
-                cur += consumed;
-                avail = avail.max(cur);
+                (cur, avail) = (cur + consumed, avail.max(cur + consumed));
             }
             Step::End { trailers, consumed } => return Ok((body, cur + consumed, trailers.to_vec())),
             Step::Incomplete { consumed } => {
-                cur += consumed;
-                avail = avail.max(cur);
+                (cur, avail) = (cur + consumed, avail.max(cur + consumed));
                 if consumed == 0 {
                     if avail >= w.len() {
                         eof(d)?;
@@ -114,27 +112,35 @@ fn policy_precedence_swar_simd_trailers_and_iter() {
         (b"5;ext\x01bad\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n", c, E::MalformedChunkExtension),
         (b"5\r\nhello\r\n0\r\nContent-Length: 5\r\n\r\n", C::new().with_max_body(4), E::BodyTooLarge),
         (b"0\r\nBad;Name: val", c, E::Incomplete),
-        // SIMD fast path (>= 32B) must still reject forbidden and underscore trailers.
         (b"0\r\nX-Checksum: sha256=0123456789abcdef\r\nContent-Length: 5\r\n\r\n", c, E::TrailerFramingHeader),
         (b"0\r\nX-Checksum: sha256=0123456789abcdef\r\nX_Custom: 123456789\r\n\r\n", c, E::TrailerUnderscore),
     ] {
         all_err(w, cfg, e);
     }
-    // SIMD fast path (>= 32B) valid multi-trailer block.
+    // SIMD fast path (>= 32B) valid multi-trailer block including one-shot decode_secure_chunked_in_place.
     let simd_wire = b"5\r\nhello\r\n0\r\nX-Checksum: sha256=0123456789abcdef\r\nServer-Timing: db;dur=5\r\n\r\n";
     let simd_trl = b"X-Checksum: sha256=0123456789abcdef\r\nServer-Timing: db;dur=5\r\n";
-    let dec = decode_secure_chunked_with_trailers(simd_wire, &c, |_| {}).unwrap();
-    assert_eq!((dec.consumed, dec.trailers), (simd_wire.len(), simd_trl.as_slice()));
-    assert_eq!(drive_ch(simd_wire, c, usize::MAX).unwrap().2, simd_trl);
-    assert_eq!(validate_trailers(simd_trl, &c), Ok(()));
-
+    let (dec, mut ip) = (decode_secure_chunked_with_trailers(simd_wire, &c, |_| {}).unwrap(), simd_wire.to_vec());
+    let ipr = decode_secure_chunked_in_place(&mut ip, &c).unwrap();
+    assert_eq!(
+        (dec.consumed, dec.trailers, drive_ch(simd_wire, c, usize::MAX).unwrap().2.as_slice(), ipr.body(&ip), ipr.trailers(&ip), validate_trailers(simd_trl, &c)),
+        (simd_wire.len(), simd_trl.as_slice(), simd_trl.as_slice(), b"hello".as_slice(), simd_trl.as_slice(), Ok(()))
+    );
+    // P1 streaming quadratic-rescan DoS regression on 1-byte feeds for secure decoders.
+    {
+        let c8k = C::new().with_max_extension(8192).with_max_trailer_line(8192);
+        let ext_w = [b"5;e=".as_slice(), &[b'x'; 8180], b"\r\nhello\r\n0\r\n\r\n"].concat();
+        let trl_l = [b"X-Long: ".as_slice(), &[b'v'; 8180], b"\r\n"].concat();
+        let trl_w = [b"5\r\nhello\r\n0\r\n".as_slice(), &trl_l, b"\r\n"].concat();
+        assert_eq!((drive_ch(&ext_w, c8k, 1).unwrap().0, drive_ip(&ext_w, c8k, 1).unwrap().0), (b"hello".to_vec(), b"hello".to_vec()));
+        assert_eq!((drive_ch(&trl_w, c8k, 1).unwrap().2, drive_ip(&trl_w, c8k, 1).unwrap().2), (trl_l.clone(), trl_l));
+    }
     assert!(decode_secure_chunked_with(b"0\r\nX_Custom: v\r\n\r\n", &len, |_| {}).is_ok() && decode_secure_chunked_with(b"0\r\nX-V: ok\t\x80\xff\r\n\r\n", &c, |_| {}).is_ok());
     for ctrl in [0x00u8, 0x01, 0x08, 0x0B, 0x1F, 0x7F] {
         for pos in [0usize, 1, 7, 8, 15, 17, 39] {
             let mut raw = [b"X-Swar: ".as_slice(), &[b'a'; 41], b"\r\n"].concat();
             raw[8 + pos] = ctrl;
-            assert_eq!(validate_trailers(&raw, &c), Err(E::TrailerMalformedValue));
-            assert_eq!(SecureTrailerIter::new(&raw, c).next().unwrap(), Err(E::TrailerMalformedValue));
+            assert_eq!((validate_trailers(&raw, &c), SecureTrailerIter::new(&raw, c).next().unwrap()), (Err(E::TrailerMalformedValue), Err(E::TrailerMalformedValue)));
         }
     }
     [1usize, 128, 256, 257].into_iter().for_each(|n| assert_eq!(validate_trailers(&[vec![b'X'; n].as_slice(), b": v\r\n"].concat(), &c), if n <= 256 { Ok(()) } else { Err(E::TrailerMalformedName) }));
@@ -188,38 +194,29 @@ fn rfc9110_6_5_1_forbidden_trailers_and_checked_outbound_encoders() {
     let mut enc_buf = [0u8; 128];
     for &hdr in forbidden {
         let raw = [hdr, b": val\r\n"].concat();
-        assert_eq!(validate_trailers(&raw, &strict), Err(E::TrailerFramingHeader));
-        assert_eq!(SecureTrailerIter::new(&raw, strict).next().unwrap(), Err(E::TrailerFramingHeader));
+        assert_eq!((validate_trailers(&raw, &strict), SecureTrailerIter::new(&raw, strict).next().unwrap()), (Err(E::TrailerFramingHeader), Err(E::TrailerFramingHeader)));
         all_err(&[b"0\r\n".as_slice(), &raw, b"\r\n"].concat(), strict, E::TrailerFramingHeader);
         let obf: Vec<u8> = hdr.iter().map(|&b| if b == b'-' { b'_' } else { b.to_ascii_lowercase() }).collect();
         all_err(&[b"0\r\n".as_slice(), &obf, b": val\r\n\r\n"].concat(), lenient, E::TrailerFramingHeader);
-        // Outbound secure encoders MUST reject every RFC 9110 §6.5.1 forbidden trailer (and obfuscated form).
         let mut sink = SliceSink::new(&mut enc_buf);
-        assert_eq!(encode_chunk_end_with_trailers([(hdr, b"val".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(sink.len(), 0);
-        assert_eq!(encode_chunk_end_with_trailers_config([(obf.as_slice(), b"val".as_slice())], &lenient, Some(&[obf.as_slice()]), &mut sink), Err(EncodeError::ForbiddenTrailer));
-        assert_eq!(sink.len(), 0);
+        assert_eq!((encode_chunk_end_with_trailers([(hdr, b"val".as_slice())], &mut sink), sink.len()), (Err(EncodeError::ForbiddenTrailer), 0));
+        assert_eq!((encode_chunk_end_with_trailers_config([(obf.as_slice(), b"val".as_slice())], &lenient, Some(&[obf.as_slice()]), &mut sink), sink.len()), (Err(EncodeError::ForbiddenTrailer), 0));
     }
     for &obf in &[b"A_u_t_h_o_r_i_z_a_t_i_o_n".as_slice(), b"C_o_o_k_i_e", b"R_a_n_g_e", b"S_e_t_-_C_o_o_k_i_e", b"T_r_a_i_l_e_r"] {
         assert_eq!(validate_trailers(&[obf, b": evil\r\n"].concat(), &lenient), Err(E::TrailerFramingHeader));
-        let mut sink = SliceSink::new(&mut enc_buf);
-        assert_eq!(encode_chunk_end_with_trailers_config([(obf, b"evil".as_slice())], &lenient, None, &mut sink), Err(EncodeError::ForbiddenTrailer));
+        assert_eq!(encode_chunk_end_with_trailers_config([(obf, b"evil".as_slice())], &lenient, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::ForbiddenTrailer));
     }
     for &ok_trl in &[b"X-Checksum: sha256=abc\r\n".as_slice(), b"Server-Timing: db;dur=5\r\n", b"grpc-status: 0\r\n", b"ETag: \"v1\"\r\n", b"Digest: sha-256=xyz\r\n"] {
         assert_eq!(validate_trailers(ok_trl, &strict), Ok(()));
     }
-
-    // Secure ChunkedEncoder & BodyEncoder with allowlist + forbidden-in-allowlist defense + round-trip.
     static ALLOW: &[&[u8]] = &[b"X-Digest", b"Server-Timing", b"Content-Length"];
-    let mut stack = [0u8; 128];
+    let (mut stack, mut enc) = ([0u8; 128], ChunkedEncoder::new().with_trailer_allowlist(ALLOW));
     let mut sink = SliceSink::new(&mut stack);
-    let mut enc = ChunkedEncoder::new().with_trailer_allowlist(ALLOW);
     assert_eq!(enc.write_chunk(b"hello", &mut sink), Ok(10));
-    assert_eq!(enc.finish_with_trailers([(b"Content-Length".as_slice(), b"5".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
-    assert_eq!(enc.finish_with_trailers([(b"X-Other".as_slice(), b"1".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
-    assert_eq!(enc.finish_with_trailers([(b"X_Digest".as_slice(), b"1".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
-    assert!(!enc.is_finished());
-    assert_eq!(enc.finish_with_trailers([(b"x-digest".as_slice(), b"sha256=ok".as_slice())], &mut sink), Ok(26));
+    for bad in [b"Content-Length".as_slice(), b"X-Other", b"X_Digest"] {
+        assert_eq!(enc.finish_with_trailers([(bad, b"1".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
+    }
+    assert!(!enc.is_finished() && enc.finish_with_trailers([(b"x-digest".as_slice(), b"sha256=ok".as_slice())], &mut sink) == Ok(26));
     assert!(enc.is_finished() && enc.total_payload() == 5 && enc.wire_written() == 36);
     assert_eq!(drive_ch(sink.as_slice(), strict, 7).unwrap(), (b"hello".to_vec(), 36, b"x-digest: sha256=ok\r\n".to_vec()));
 
@@ -227,9 +224,20 @@ fn rfc9110_6_5_1_forbidden_trailers_and_checked_outbound_encoders() {
     sink.clear();
     assert_eq!(be.write(b"ok", &mut sink), Ok(7));
     assert_eq!(be.finish_with_trailers([(b"X-Digest".as_slice(), b"a".as_slice()), (b"Server-Timing".as_slice(), b"b".as_slice())], &mut sink), Err(EncodeError::ForbiddenTrailer));
-    assert_eq!(be.finish_with_allowed_trailers([(b"X-Dyn".as_slice(), b"1".as_slice())], &[b"X-Dyn"], &mut sink), Ok(15));
-    assert!(be.is_finished());
-    assert_eq!(drive_ch(sink.as_slice(), strict, 5).unwrap().0, b"ok");
+    assert_eq!((be.finish_with_allowed_trailers([(b"X-Dyn".as_slice(), b"1".as_slice())], &[b"X-Dyn"], &mut sink), be.is_finished(), drive_ch(sink.as_slice(), strict, 5).unwrap().0), (Ok(15), true, b"ok".to_vec()));
+
+    // Secure vectored final chunk + outbound RFC 9112 framing helpers.
+    let mut senc = ChunkedEncoder::new();
+    let svf = senc.frame_final_chunk(b"hi").unwrap();
+    assert_eq!((svf.slices(), svf.is_final(), senc.is_finished()), ([b"2\r\n".as_slice(), b"hi", b"\r\n0\r\n\r\n"], true, true));
+    let mut sbe = BodyEncoder::for_response(1, 200, M::Other, None).unwrap();
+    assert_eq!(
+        (sbe.framing(), sbe.frame_chunk(b"a").unwrap().slices(), sbe.frame_final_chunk(b"b").unwrap().slices(), sbe.is_finished()),
+        (F::Chunked, [b"1\r\n".as_slice(), b"a", b"\r\n"], [b"1\r\n".as_slice(), b"b", b"\r\n0\r\n\r\n"], true)
+    );
+    assert_eq!(BodyEncoder::for_response(0, 200, M::Other, None).unwrap().framing(), F::CloseDelimited);
+    assert_eq!(BodyEncoder::for_request(0, None, true).map(|e| e.framing()), Err(EncodeError::InvalidFraming));
+    assert_eq!(BodyEncoder::for_request_with_config(1, Some(3), false, strict).unwrap().framing(), F::ContentLength(3));
 }
 
 #[test]
@@ -242,8 +250,6 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     }
     let abusive_150: Vec<u8> = (0..150).flat_map(|_| [b"1;".as_slice(), &[b'e'; 1024], b"\r\nX\r\n"].concat()).chain(*b"0\r\n\r\n").collect();
     assert_eq!(decode_secure_chunked_with(&abusive_150, &c, |_| {}), Err(E::OverheadTooLarge));
-
-    // CWE-444 CL+TE conflicts MUST be rejected even on bodyless responses (1xx/204/304/HEAD/CONNECT).
     for &(code, cl, ch, m, expected) in &[
         (100u16, Some(5u64), false, M::Other, Ok(F::NoBody)),
         (100, Some(5), true, M::Other, Err(E::FramingConflict)),
@@ -259,23 +265,36 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
         (200, None, false, M::Other, Ok(F::CloseDelimited)),
         (200, Some(5), true, M::Other, Err(E::FramingConflict)),
     ] {
-        assert_eq!((framing_from_secure_response(cl, ch, code, m), framing_from_secure_response_outcome(&mk_resp(code, cl, ch), m)), (expected, expected));
-        assert_eq!(SecureBodyDecoder::from_secure_response_outcome(&mk_resp(code, cl, ch), m, rc).map(|d| d.framing()), expected);
+        assert_eq!(
+            (
+                framing_from_secure_response(cl, ch, code, m),
+                framing_from_secure_response_outcome(&mk_resp(code, cl, ch), m),
+                SecureBodyDecoder::from_secure_response_outcome(&mk_resp(code, cl, ch), m, rc).map(|d| d.framing())
+            ),
+            (expected, expected, expected)
+        );
     }
-
-    // Raw header framing respects cfg.max_body (except bodyless HEAD/304 representation CL).
-    assert_eq!(framing_from_secure_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, F::NoBody, &rc), Err(E::BodyTooLarge));
-    assert_eq!(framing_from_secure_request_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, &rc), Err(E::BodyTooLarge));
-    assert_eq!(framing_from_secure_response_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, 200, M::Other, &rc), Err(E::BodyTooLarge));
-    assert_eq!(framing_from_secure_response_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, 200, M::Head, &rc), Ok(F::NoBody));
-    assert_eq!(framing_from_secure_response_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, 304, M::Other, &rc), Ok(F::NoBody));
-
+    assert_eq!(
+        (
+            framing_from_secure_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, F::NoBody, &rc),
+            framing_from_secure_request_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, &rc),
+            framing_from_secure_response_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, 200, M::Other, &rc),
+            framing_from_secure_response_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, 200, M::Head, &rc),
+            framing_from_secure_response_headers([(b"Content-Length".as_slice(), b"33".as_slice())], 1, 304, M::Other, &rc),
+        ),
+        (Err(E::BodyTooLarge), Err(E::BodyTooLarge), Err(E::BodyTooLarge), Ok(F::NoBody), Ok(F::NoBody))
+    );
     let check_all_5_err = |hdrs: &[(&[u8], &[u8])], ver: u8, code: u16, method: M, cfg: C| {
-        assert_eq!(framing_from_secure_headers(hdrs.iter().copied(), ver, F::NoBody, &cfg), Err(E::FramingConflict));
-        assert_eq!(framing_from_secure_request_headers(hdrs.iter().copied(), ver, &cfg), Err(E::FramingConflict));
-        assert_eq!(framing_from_secure_response_headers(hdrs.iter().copied(), ver, code, method, &cfg), Err(E::FramingConflict));
-        assert_eq!(SecureBodyDecoder::from_request_headers(hdrs.iter().copied(), ver, cfg).map(|u| u.framing()), Err(E::FramingConflict));
-        assert_eq!(SecureBodyDecoder::from_response_headers(hdrs.iter().copied(), ver, code, method, cfg).map(|u| u.framing()), Err(E::FramingConflict));
+        assert_eq!(
+            [
+                framing_from_secure_headers(hdrs.iter().copied(), ver, F::NoBody, &cfg).unwrap_err(),
+                framing_from_secure_request_headers(hdrs.iter().copied(), ver, &cfg).unwrap_err(),
+                framing_from_secure_response_headers(hdrs.iter().copied(), ver, code, method, &cfg).unwrap_err(),
+                SecureBodyDecoder::from_request_headers(hdrs.iter().copied(), ver, cfg).unwrap_err(),
+                SecureBodyDecoder::from_response_headers(hdrs.iter().copied(), ver, code, method, cfg).unwrap_err(),
+            ],
+            [E::FramingConflict; 5]
+        );
     };
     for obf in [b"Content_Length".as_slice(), b"Transfer_Encoding", b"H_o_s_t", b"C_o_n_n_e_c_t_i_o_n", b"U_p_g_r_a_d_e", b"Http2_Settings", b"C_o_n_t_e_n_t_-_L_e_n_g_t_h"] {
         check_all_5_err(&[(obf, b"5")], 1, 200, M::Other, strict);
@@ -294,11 +313,15 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     ] {
         check_all_5_err(bad, 1, 200, M::Other, strict);
     }
-    assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Host", b"b.com")], 1, &strict), Err(E::FramingConflict));
-    assert_eq!(framing_from_secure_request_headers([(b"X_Custom".as_slice(), b"1".as_slice())], 1, &lenient), Ok(F::NoBody));
-    assert_eq!(framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &strict), Err(E::FramingConflict));
-    assert_eq!(framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &lenient), Ok(F::NoBody));
-    // Rare valid tchars, invalid SWAR-adjacent bytes (comma = b'-' ^ 1, high bit), Host/Connection, limits, and error precedence.
+    assert_eq!(
+        (
+            framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Host", b"b.com")], 1, &strict),
+            framing_from_secure_request_headers([(b"X_Custom".as_slice(), b"1".as_slice())], 1, &lenient),
+            framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &strict),
+            framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &lenient),
+        ),
+        (Err(E::FramingConflict), Ok(F::NoBody), Err(E::FramingConflict), Ok(F::NoBody))
+    );
     for ok_hdrs in [
         &[(b"X.1".as_slice(), b"v".as_slice()), (b"X-Foo.Bar", b"v"), (b"!#$%&'*+-.^`|~0123", b"v")][..],
         &[(b"Host", b"api.example.com:443"), (b"Connection", b"keep-alive")],
@@ -311,16 +334,20 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     for bad_name in [b"a,b".as_slice(), b"X-Foo,Bar", b"X-Foo-Bar-Baz,Qux", b"X-High\x80Name", b"X-Very-Long-Bad\x80Name"] {
         assert_eq!(framing_from_secure_request_headers([(bad_name, b"1".as_slice())], 1, &strict), Err(E::FramingConflict));
     }
-    assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"bad host".as_slice())], 1, &strict), Err(E::FramingConflict));
-    assert_eq!(framing_from_secure_request_headers([(b"Connection".as_slice(), b"keep-alive\x00".as_slice())], 1, &strict), Err(E::FramingConflict));
-    assert_eq!(framing_from_secure_response_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Host", b"b.com")], 1, 200, M::Other, &strict), Ok(F::CloseDelimited));
-    assert_eq!(framing_from_secure_response_headers([(b"Host".as_slice(), b"bad\x00val".as_slice())], 1, 200, M::Other, &strict), Err(E::FramingConflict));
-    assert_eq!(framing_from_secure_request_headers([([b'a'; 257].as_slice(), b"1".as_slice())], 1, &strict), Err(E::FramingConflict));
-    assert_eq!(framing_from_secure_request_headers([(b"X-Big".as_slice(), vec![b'v'; 65_537].as_slice())], 1, &strict), Err(E::FramingConflict));
-    assert_eq!(framing_from_secure_request_headers([(b"Transfer-Encoding".as_slice(), b"chunked".as_slice()), (b"Content-Length", b"abc")], 1, &strict), Err(E::MalformedContentLength));
-    assert_eq!(framing_from_secure_request_headers([(b"Transfer-Encoding".as_slice(), b"chunked".as_slice()), (b"Content-Length", b"33")], 1, &rc), Err(E::BodyTooLarge));
+    assert_eq!(
+        (
+            framing_from_secure_request_headers([(b"Host".as_slice(), b"bad host".as_slice())], 1, &strict),
+            framing_from_secure_request_headers([(b"Connection".as_slice(), b"keep-alive\x00".as_slice())], 1, &strict),
+            framing_from_secure_response_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Host", b"b.com")], 1, 200, M::Other, &strict),
+            framing_from_secure_response_headers([(b"Host".as_slice(), b"bad\x00val".as_slice())], 1, 200, M::Other, &strict),
+            framing_from_secure_request_headers([([b'a'; 257].as_slice(), b"1".as_slice())], 1, &strict),
+            framing_from_secure_request_headers([(b"X-Big".as_slice(), vec![b'v'; 65_537].as_slice())], 1, &strict),
+            framing_from_secure_request_headers([(b"Transfer-Encoding".as_slice(), b"chunked".as_slice()), (b"Content-Length", b"abc")], 1, &strict),
+            framing_from_secure_request_headers([(b"Transfer-Encoding".as_slice(), b"chunked".as_slice()), (b"Content-Length", b"33")], 1, &rc),
+        ),
+        (Err(E::FramingConflict), Err(E::FramingConflict), Ok(F::CloseDelimited), Err(E::FramingConflict), Err(E::FramingConflict), Err(E::FramingConflict), Err(E::MalformedContentLength), Err(E::BodyTooLarge))
+    );
     check_all_5_err(&[], 2, 200, M::Other, strict);
-
     for &(hdrs, code, method, cfg, exp) in &[
         (&[][..], 100u16, M::Other, strict, Ok(F::NoBody)),
         (&[(b"Content-Length".as_slice(), b"5".as_slice())], 100, M::Other, strict, Err(E::FramingConflict)),
@@ -332,23 +359,22 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
         (&[(b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")], 200, M::Head, strict, Err(E::FramingConflict)),
         (&[(b"Transfer-Encoding", b"gzip, chunked")], 200, M::Head, stacked, Ok(F::NoBody)),
     ] {
-        assert_eq!(framing_from_secure_response_headers(hdrs.iter().copied(), 1, code, method, &cfg), exp);
-        assert_eq!(SecureBodyDecoder::from_response_headers(hdrs.iter().copied(), 1, code, method, cfg).map(|u| u.framing()), exp);
+        assert_eq!(
+            (framing_from_secure_response_headers(hdrs.iter().copied(), 1, code, method, &cfg), SecureBodyDecoder::from_response_headers(hdrs.iter().copied(), 1, code, method, cfg).map(|u| u.framing())),
+            (exp, exp)
+        );
     }
-
     let mut d = SecureBodyDecoder::from_secure_outcome(&mk_req(None, true), rc).unwrap();
-    assert_eq!(framing_from_secure_outcome(&mk_req(Some(7), true)), Err(E::FramingConflict));
-    assert_eq!(d.step(b"0\r\nX_Bad: 1\r\n\r\n"), Err(E::TrailerUnderscore));
+    assert_eq!((framing_from_secure_outcome(&mk_req(Some(7), true)), d.step(b"0\r\nX_Bad: 1\r\n\r\n"), d.is_errored(), d.can_keep_alive()), (Err(E::FramingConflict), Err(E::TrailerUnderscore), true, false));
     assert_eq!(d.reset(F::Chunked), Ok(()));
-    assert_eq!(drive_uni(&mut d, b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\n", 3, false).unwrap(), (b"hi".to_vec(), 21, b"X-Ok: 1\r\n".to_vec()));
-    assert_eq!(d.reset(F::ContentLength(99)), Err(E::BodyTooLarge));
-    assert!(d.framing() == F::NoBody && d.is_done());
-
-    let (mut body, mut trls) = (Vec::new(), Vec::new());
-    let sw = b"4\r\ntest\r\n0\r\n!#$%&'*+-.^`|~: \tok\x80\xff \r\nX-2: v\r\n\r\n";
+    assert_eq!((d.is_errored(), d.drain(b"2\r\nhi\r\n0\r\nX-Ok: 1\r\n\r\nNEXT", 32), d.can_keep_alive()), (false, Ok(DrainStep::Done { consumed: 21 }), true));
+    assert_eq!((d.reset(F::ContentLength(99)), d.framing(), d.is_done()), (Err(E::BodyTooLarge), F::NoBody, true));
+    let (mut body, mut trls, sw) = (Vec::new(), Vec::new(), b"4\r\ntest\r\n0\r\n!#$%&'*+-.^`|~: \tok\x80\xff \r\nX-2: v\r\n\r\n");
     assert_eq!(decode_secure_chunked_with_trailer_cb(sw, &c, |s| body.extend_from_slice(s), |t| trls.push(t)), Ok(sw.len()));
-    assert_eq!((body.as_slice(), trls), (b"test".as_slice(), vec![Trailer { name: b"!#$%&'*+-.^`|~", value: b"ok\x80\xff" }, Trailer { name: b"X-2", value: b"v" }]));
-    assert_eq!(decode_secure_cl(b"hello!", 5, &rc), Ok(b"hello".as_slice()));
+    assert_eq!(
+        (body.as_slice(), trls, decode_secure_cl(b"hello!", 5, &rc)),
+        (b"test".as_slice(), vec![Trailer { name: b"!#$%&'*+-.^`|~", value: b"ok\x80\xff" }, Trailer { name: b"X-2", value: b"v" }], Ok(b"hello".as_slice()))
+    );
     let (mut cl, mut cd) = (SecureClDecoder::new(5, rc).unwrap(), SecureCloseDelimitedDecoder::new(rc));
     assert_eq!((cl.step(b"ab"), cd.step(b"xyz"), cl.wire_read(), cd.wire_read()), (Ok(Step::Data { data: b"ab", consumed: 2 }), Ok(Step::Data { data: b"xyz", consumed: 3 }), 2, 3));
     for e in [
@@ -367,8 +393,7 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
         E::MalformedContentLength,
         E::OverheadTooLarge,
     ] {
-        let s = format!("{e}");
-        assert!(!s.is_empty() && s != format!("{e:?}"));
+        assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
     }
     assert!(core::mem::size_of::<SecureChunkedDecoder>() <= 104 && core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104 && core::mem::size_of::<SecureBodyDecoder>() < 144);
 }

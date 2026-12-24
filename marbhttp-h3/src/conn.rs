@@ -11,7 +11,7 @@ use crate::frame::{decode_h3_datagram, encode_h3_frame, encode_h3_settings, pars
 use crate::map::U64Map;
 use crate::qpack::{encode_decoder_instruction, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY};
 use crate::quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy};
-use crate::validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod};
+use crate::validate::{validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod};
 use crate::varint::{encode_varint, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT};
 
 doc_enum! {
@@ -652,22 +652,126 @@ impl H3Connection {
         self.feed_request_frame(stream_id, buf, fin)
     }
 
-    #[inline]
-    fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
-        let is_trailers = if let Some(q) = self.blocked_meta.get(stream_id) {
-            bail_if!(q.back().is_some_and(|m| m.fin), H3Error::FrameUnexpected);
-            bail_if!(q.iter().any(|m| m.is_trailers), H3Error::FrameUnexpected);
-            if self.config.role == H3Role::Server {
-                true
-            } else {
-                self.get_stream(stream_id).is_some_and(|e| !e.awaiting_final_response)
+    #[cold]
+    #[inline(never)]
+    fn check_blocked_stream_trailers(&self, stream_id: u64) -> Result<bool, H3Error> {
+        let q = self.blocked_meta.get(stream_id).unwrap();
+        bail_if!(q.back().is_some_and(|m| m.fin), H3Error::FrameUnexpected);
+        bail_if!(q.iter().any(|m| m.is_trailers), H3Error::FrameUnexpected);
+        if self.config.role == H3Role::Server {
+            Ok(true)
+        } else {
+            Ok(self.get_stream(stream_id).is_some_and(|e| !e.awaiting_final_response))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_existing_stream_trailers(&mut self, stream_id: u64) -> Result<bool, H3Error> {
+        let entry = self.get_stream(stream_id).unwrap();
+        if entry.trailers_received {
+            self.remove_stream(stream_id);
+            return Err(H3Error::FrameUnexpected);
+        }
+        Ok(!entry.awaiting_final_response)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_blocked_headers<'a>(&mut self, stream_id: u64, fin: bool, level: EncryptionLevel, is_trailers: bool) -> H3Event<'a> {
+        if self.config.role == H3Role::Server && !is_trailers {
+            self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id)));
+        }
+        self.push_blocked_meta(stream_id, BlockedStreamMeta { fin, level, is_trailers });
+        H3Event::HeadersBlocked { stream_id }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_section_ack_cold(&mut self, stream_id: u64) {
+        encode_decoder_instruction(QpackDecoderInstruction::SectionAck(stream_id), &mut self.decoder_stream_out);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_header_priority_cold(&mut self, stream_id: u64, prio_span: marbhttp_header_secure::Span) {
+        if let Some(prio) = H3Priority::parse(prio_span.as_slice(self.scratch.buffer())) {
+            self.record_stream_priority(stream_id, prio, false);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finalize_trailers<'a>(&mut self, stream_id: u64, fin: bool) -> Result<H3Event<'a>, H3Error> {
+        let res = if self.get_stream(stream_id).is_none() {
+            Err(H3Error::FrameUnexpected)
+        } else {
+            validate_h3_trailers(&self.scratch, &self.config.header_security).and_then(|()| {
+                if let Some(entry) = self.get_stream_mut(stream_id) {
+                    bail_if!(entry.trailers_received, H3Error::FrameUnexpected);
+                    entry.body.finish()?;
+                    entry.trailers_received = true;
+                }
+                Ok(())
+            })
+        };
+        if res.is_err() || fin {
+            self.remove_stream(stream_id);
+        }
+        res?;
+        Ok(H3Event::Trailers { stream_id })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finalize_client_response<'a>(&mut self, stream_id: u64, fin: bool) -> Result<H3Event<'a>, H3Error> {
+        if self.get_stream(stream_id).is_some_and(|e| !e.awaiting_final_response) {
+            return self.finalize_trailers(stream_id, fin);
+        }
+        let head = match validate_h3_response(&self.scratch, &self.config.header_security) {
+            Ok(h) => h,
+            Err(e) => {
+                self.remove_stream(stream_id);
+                return Err(e);
             }
-        } else if let Some(entry) = self.get_stream(stream_id) {
-            if entry.trailers_received {
+        };
+        if (100..200).contains(&head.status) {
+            if fin {
                 self.remove_stream(stream_id);
                 return Err(H3Error::FrameUnexpected);
             }
-            !entry.awaiting_final_response
+            if self.get_stream(stream_id).is_none() {
+                let body = BodyTracker::new(None, self.config.max_body)?;
+                self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false, awaiting_final_response: true });
+            }
+            return Ok(H3Event::InformationalResponse { stream_id, head });
+        }
+        let req_method = self.request_methods.get(stream_id).copied().unwrap_or(RequestMethod::Other);
+        let expected_len = expected_response_body_len(head.status, head.content_length, req_method);
+        let body = match BodyTracker::new(expected_len, self.config.max_body) {
+            Ok(b) => b,
+            Err(e) => {
+                self.remove_stream(stream_id);
+                return Err(e.into());
+            }
+        };
+        if fin {
+            self.remove_stream(stream_id);
+            body.finish()?;
+        } else if let Some(entry) = self.get_stream_mut(stream_id) {
+            (entry.body, entry.trailers_received, entry.awaiting_final_response) = (body, false, false);
+        } else {
+            self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false, awaiting_final_response: false });
+        }
+        Ok(H3Event::Response { stream_id, head, fin })
+    }
+
+    #[inline(never)]
+    fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
+        let is_trailers = if self.blocked_meta.contains_key(stream_id) {
+            self.check_blocked_stream_trailers(stream_id)?
+        } else if self.get_stream(stream_id).is_some() {
+            self.check_existing_stream_trailers(stream_id)?
         } else {
             bail_if!(self.config.role == H3Role::Server && level == EncryptionLevel::ZeroRtt && self.lifecycle.zero_rtt_policy() == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected);
             bail_if!(self.config.role == H3Role::Server && self.local_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
@@ -681,13 +785,7 @@ impl H3Connection {
         };
         let ric = match status {
             Ok(QpackDecodeStatus::Decoded(ric)) => ric,
-            Ok(QpackDecodeStatus::Blocked { .. }) => {
-                if self.config.role == H3Role::Server && !is_trailers {
-                    self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id)));
-                }
-                self.push_blocked_meta(stream_id, BlockedStreamMeta { fin, level, is_trailers });
-                return Ok(H3Event::HeadersBlocked { stream_id });
-            }
+            Ok(QpackDecodeStatus::Blocked { .. }) => return Ok(self.record_blocked_headers(stream_id, fin, level, is_trailers)),
             Err(e) => {
                 if is_trailers || self.get_stream(stream_id).is_some() {
                     self.remove_stream(stream_id);
@@ -699,86 +797,26 @@ impl H3Connection {
     }
 
     #[inline]
-    fn finalize_decoded_headers<'a>(&mut self, stream_id: u64, ric: u64, fin: bool, level: EncryptionLevel, mut is_trailers: bool) -> Result<H3Event<'a>, H3Error> {
+    fn finalize_decoded_headers<'a>(&mut self, stream_id: u64, ric: u64, fin: bool, level: EncryptionLevel, is_trailers: bool) -> Result<H3Event<'a>, H3Error> {
         if ric > 0 {
-            encode_decoder_instruction(QpackDecoderInstruction::SectionAck(stream_id), &mut self.decoder_stream_out);
-        }
-        if self.config.role == H3Role::Client && !is_trailers && self.get_stream(stream_id).is_some_and(|e| !e.awaiting_final_response) {
-            is_trailers = true;
+            self.emit_section_ack_cold(stream_id);
         }
         if is_trailers {
-            let res = if self.get_stream(stream_id).is_none() {
-                Err(H3Error::FrameUnexpected)
-            } else {
-                validate_h3_trailers(&self.scratch, &self.config.header_security).and_then(|()| {
-                    if let Some(entry) = self.get_stream_mut(stream_id) {
-                        bail_if!(entry.trailers_received, H3Error::FrameUnexpected);
-                        entry.body.finish()?;
-                        entry.trailers_received = true;
-                    }
-                    Ok(())
-                })
-            };
-            if res.is_err() || fin {
-                self.remove_stream(stream_id);
-            }
-            res?;
-            return Ok(H3Event::Trailers { stream_id });
+            return self.finalize_trailers(stream_id, fin);
         }
         if self.config.role == H3Role::Client {
-            let head = match validate_h3_response(&self.scratch, &self.config.header_security) {
-                Ok(h) => h,
-                Err(e) => {
-                    self.remove_stream(stream_id);
-                    return Err(e);
-                }
-            };
-            if (100..200).contains(&head.status) {
-                if fin {
-                    self.remove_stream(stream_id);
-                    return Err(H3Error::FrameUnexpected);
-                }
-                if self.get_stream(stream_id).is_none() {
-                    let body = BodyTracker::new(None, self.config.max_body)?;
-                    self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false, awaiting_final_response: true });
-                }
-                return Ok(H3Event::InformationalResponse { stream_id, head });
-            }
-            let req_method = self.request_methods.get(stream_id).copied().unwrap_or(RequestMethod::Other);
-            let expected_len = expected_response_body_len(head.status, head.content_length, req_method);
-            let body = match BodyTracker::new(expected_len, self.config.max_body) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.remove_stream(stream_id);
-                    return Err(e.into());
-                }
-            };
-            if fin {
-                self.remove_stream(stream_id);
-                body.finish()?;
-            } else if let Some(entry) = self.get_stream_mut(stream_id) {
-                (entry.body, entry.trailers_received, entry.awaiting_final_response) = (body, false, false);
-            } else {
-                self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false, awaiting_final_response: false });
-            }
-            return Ok(H3Event::Response { stream_id, head, fin });
+            return self.finalize_client_response(stream_id, fin);
         }
         bail_if!(self.get_stream(stream_id).is_some(), H3Error::FrameUnexpected);
-        let head = validate_h3_request(&self.scratch, &self.effective_header_sec)?;
+        let (head, priority) = validate_h3_request_with_priority(&self.scratch, &self.effective_header_sec)?;
         self.lifecycle.check_method_allowed_at_level(level, head.method(&self.scratch))?;
         self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id)));
         let body = BodyTracker::new(head.content_length, self.config.max_body)?;
         if fin {
             body.finish()?;
         } else {
-            let buf = self.scratch.buffer();
-            for h in head.regular_headers(&self.scratch) {
-                if h.name.len == 8 && h.name.as_slice(buf) == b"priority" {
-                    if let Some(prio) = H3Priority::parse(h.value.as_slice(buf)) {
-                        self.record_stream_priority(stream_id, prio, false);
-                    }
-                    break;
-                }
+            if let Some(prio_span) = priority {
+                self.record_header_priority_cold(stream_id, prio_span);
             }
             self.insert_stream(stream_id, RequestStreamState { body, trailers_received: false, awaiting_final_response: false });
         }

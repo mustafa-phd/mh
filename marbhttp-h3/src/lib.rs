@@ -891,8 +891,14 @@ pub mod validate {
         validate_h3_request,
         validate_h3_response,
         validate_h3_trailers,
-        |sc: &crate::qpack::QpackScratch| sc.static_masks()
+        |sc: &crate::qpack::QpackScratch| sc.validation_provenance()
     );
+
+    #[inline]
+    pub(crate) fn validate_h3_request_with_priority(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> {
+        let h = marbhttp_header_secure::binary_http::validate_request::<true, false>(sc.headers(), sc.buffer(), sc.validation_provenance(), cfg).map_err(map_err)?;
+        Ok((H3RequestHead::from(h), h.priority))
+    }
 }
 
 pub use conn::transport;
