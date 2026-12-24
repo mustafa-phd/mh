@@ -114,8 +114,8 @@ compact_items! {
                 #[inline(always)] fn limits(&self) -> (u64, usize, bool) { (self.max_body, self.max_extension, self.strict_crlf) }
                 #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { (self.max_trailers, self.max_trailer_line) }
                 #[inline(always)] fn trailer_line(&self, $b: &[u8], $p: usize, $nc: usize) -> Result<Option<(usize, usize, usize)>, $err> { let $s1 = self; $trl }
-                #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with(buf, pos, cnt, lim, self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok) }
-                #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> Option<(usize, usize)> { $crate::scan_trailers_fast_cb_with(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, on_trl) }
+                #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<false, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, |_| {}) }
+                #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> Option<(usize, usize)> { $crate::scan_trailers_fast_with::<true, _, _>(buf, (pos, cnt, lim), self.strict_crlf, (self.max_trailers, self.max_trailer_line), $fast_ok, on_trl) }
                 #[inline] fn framing_from_request_headers<'a, I: IntoIterator>(&self, $h1: I, $v1: u8) -> Result<$crate::Framing, $err> where I::Item: $crate::IntoHeaderPair<'a> { let $s2 = self; $req }
                 #[inline] fn framing_from_response_headers<'a, I: IntoIterator>(&self, $h2: I, $v2: u8, $code: u16, $m: $crate::RequestMethod) -> Result<$crate::Framing, $err> where I::Item: $crate::IntoHeaderPair<'a> { let $s3 = self; $resp }
             }
@@ -166,38 +166,24 @@ pub mod encode {
         }
     );
 
-    macro_rules! impl_encoder_policy {
-        () => {
-            /// Returns a copy of the encoder's policy.
-            #[inline(always)]
-            pub const fn policy(&self) -> P {
-                self.policy
-            }
-            /// Replaces the encoder's policy and returns `self`.
-            #[inline(always)]
-            pub const fn set_policy(mut self, policy: P) -> Self {
-                (self.policy = policy, self).1
-            }
-            /// Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes.
-            #[inline]
-            pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-                self.frame_inner(payload, false)
-            }
-            /// Frames the final `payload` coalesced with `0\r\n\r\n` (when chunked) as a zero-copy [`VectoredChunk`], marking the encoder finished.
-            #[inline]
-            pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-                self.frame_inner(payload, true)
-            }
-            /// Writes the terminating chunk and validated trailer lines into `out`, marking the encoder finished.
-            #[inline]
-            pub fn finish_with_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> {
-                let p = self.policy;
-                self.finish_with_trailers_checked(trailers, out, |n, name, val, has_us| p.check_trailer(n, name, val, has_us))
-            }
-        };
-    }
-
     compact_items! {
+        macro_rules! impl_encoder_policy {
+            () => {
+                /// Returns a copy of the encoder's policy.
+                #[inline(always)] pub const fn policy(&self) -> P { self.policy }
+                /// Replaces the encoder's policy and returns `self`.
+                #[inline(always)] pub const fn set_policy(mut self, policy: P) -> Self { (self.policy = policy, self).1 }
+                /// Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes.
+                #[inline] pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> { self.frame_inner(payload, false) }
+                /// Frames the final `payload` coalesced with `0\r\n\r\n` (when chunked) as a zero-copy [`VectoredChunk`], marking the encoder finished.
+                #[inline] pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> { self.frame_inner(payload, true) }
+                /// Writes the terminating chunk and validated trailer lines into `out`, marking the encoder finished.
+                #[inline] pub fn finish_with_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> {
+                    let p = self.policy;
+                    self.finish_with_trailers_checked(trailers, out, |n, name, val, has_us| p.check_trailer(n, name, val, has_us))
+                }
+            };
+        }
         impl From<SinkOverflow> for EncodeError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::SinkOverflow } }
 
         const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -594,17 +580,14 @@ doc_struct_enum!(
 
 compact_items! {
     /// Result of buffered chunked decoding with `consumed` bytes and raw `trailers` slice.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct DecodedChunked<'a> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct DecodedChunked<'a> {
         /// Total wire bytes consumed from the input buffer.
         pub consumed: usize,
         /// Raw validated trailer block slice (empty if none).
         pub trailers: &'a [u8],
     }
-
     /// One parsed HTTP trailer header (`name` and OWS-trimmed `value`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Trailer<'a> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Trailer<'a> {
         /// Trailer field name bytes.
         pub name: &'a [u8],
         /// OWS-trimmed trailer field value bytes.
@@ -697,9 +680,11 @@ macro_rules! body_inner_getters {
 }
 
 compact_items! {
-    const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+    /// Shared SWAR low-bit lane constant (`0x01` per byte).
+    #[doc(hidden)] pub const SWAR_LO: u64 = 0x0101_0101_0101_0101;
     const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E;
-    const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+    /// Shared SWAR high-bit lane constant (`0x80` per byte).
+    #[doc(hidden)] pub const SWAR_HI: u64 = 0x8080_8080_8080_8080;
     const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
     const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n");
     const CRLF2_U32: u32 = u32::from_le_bytes(*b"\r\n\r\n");
@@ -768,15 +753,11 @@ compact_items! {
     }
 
     /// Shared SIMD trailer fast-path wrapper checking `strict_crlf`, `cnt == 0`, and overhead `lim`.
-    #[doc(hidden)] #[inline(always)] pub fn scan_trailers_fast_with<F: FnMut(&[u8]) -> bool>(buf: &[u8], pos: usize, cnt: usize, lim: usize, strict_crlf: bool, (max_trailers, max_line): (usize, usize), check_name: F) -> Option<(usize, usize)> {
+    #[doc(hidden)] #[inline(always)] pub fn scan_trailers_fast_with<'a, const HAS_CB: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(
+        buf: &'a [u8], (pos, cnt, lim): (usize, usize, usize), strict_crlf: bool, (max_trailers, max_line): (usize, usize), check_name: F, on_trl: T,
+    ) -> Option<(usize, usize)> {
         let s = (strict_crlf && cnt == 0).then(|| buf.get(pos..))??;
-        let (end, consumed) = scan_trailers_simd_with(s, max_trailers, max_line, check_name)?;
-        (pos + consumed < lim).then_some((pos + end, pos + consumed))
-    }
-    /// Shared SIMD trailer fast-path wrapper delivering parsed [`Trailer`] items to `on_trl`.
-    #[doc(hidden)] #[inline(always)] pub fn scan_trailers_fast_cb_with<'a, F: FnMut(&[u8]) -> bool>(buf: &'a [u8], (pos, cnt, lim): (usize, usize, usize), strict_crlf: bool, (max_trailers, max_line): (usize, usize), check_name: F, on_trl: &mut dyn FnMut(Trailer<'a>)) -> Option<(usize, usize)> {
-        let s = (strict_crlf && cnt == 0).then(|| buf.get(pos..))??;
-        let (end, consumed) = scan_trailers_simd_inner::<32, true, _, _>(s, max_trailers, max_line, check_name, on_trl)?;
+        let (end, consumed) = scan_trailers_simd_inner::<32, HAS_CB, _, _>(s, max_trailers, max_line, check_name, on_trl)?;
         (pos + consumed < lim).then_some((pos + end, pos + consumed))
     }
     #[inline(always)] fn validate_parsed_trailers<'a, const HAS_CB: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(s: &'a [u8], consumed: usize, parsed: &[SpanHeader], max_trailers: usize, max_line: usize, mut check_name: F, mut on_trl: T) -> Option<(usize, usize)> {
@@ -797,10 +778,6 @@ compact_items! {
             Err(marbhttp_header::span::Error::TooManyHeaders) if max_trailers > N => scan_trailers_simd_wide::<HAS_CB, _, _>(s, max_trailers, max_line, check_name, on_trl),
             Err(_) => None,
         }
-    }
-    /// Safe SIMD fast path for validating a complete trailer block (ending in `\r\n\r\n`) via `marbhttp-header`.
-    #[doc(hidden)] #[inline(always)] pub fn scan_trailers_simd_with<F: FnMut(&[u8]) -> bool>(s: &[u8], max_trailers: usize, max_line: usize, check_name: F) -> Option<(usize, usize)> {
-        scan_trailers_simd_inner::<32, false, _, _>(s, max_trailers, max_line, check_name, |_| {})
     }
     #[cold] #[inline(never)] fn scan_trailers_simd_wide<'a, const HAS_CB: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(s: &'a [u8], max_trailers: usize, max_line: usize, check_name: F, on_trl: T) -> Option<(usize, usize)> {
         let mut hdrs = [MaybeUninit::<SpanHeader>::uninit(); 128];
@@ -961,14 +938,10 @@ compact_items! {
         }
         Ok((None, pos, cnt))
     }
-    #[inline(never)] fn trailers_slice<'a, P: BodyPolicy>(policy: &P, buf: &'a [u8], start: usize, tot: u64) -> Result<DecodedChunked<'a>, P::Error> {
+    #[inline(never)] fn trailers_slice_inner<'a, const HAS_CB: bool, P: BodyPolicy>(policy: &P, buf: &'a [u8], start: usize, tot: u64, mut on_trl: impl FnMut(Trailer<'a>)) -> Result<DecodedChunked<'a>, P::Error> {
         let lim = trailer_overhead_limit(buf.len() as u64, tot, 0);
-        if let Some((te, consumed)) = policy.scan_trailers_fast(buf, start, 0, lim) { return Ok(DecodedChunked { consumed, trailers: &buf[start..te] }); }
-        trailers_slice_cb(policy, buf, start, tot, |_| {})
-    }
-    #[inline(never)] fn trailers_slice_cb<'a, P: BodyPolicy>(policy: &P, buf: &'a [u8], start: usize, tot: u64, mut on_trl: impl FnMut(Trailer<'a>)) -> Result<DecodedChunked<'a>, P::Error> {
-        let lim = trailer_overhead_limit(buf.len() as u64, tot, 0);
-        if let Some((te, consumed)) = policy.scan_trailers_fast_cb(buf, start, 0, lim, &mut on_trl) { return Ok(DecodedChunked { consumed, trailers: &buf[start..te] }); }
+        let fast = if HAS_CB { policy.scan_trailers_fast_cb(buf, start, 0, lim, &mut on_trl) } else { policy.scan_trailers_fast(buf, start, 0, lim) };
+        if let Some((te, consumed)) = fast { return Ok(DecodedChunked { consumed, trailers: &buf[start..te] }); }
         match scan_trailers(policy, buf, start, 0, lim, on_trl)?.0 {
             Some((_, c)) if c >= lim => Err(P::Error::from(BE::OverheadTooLarge)),
             Some((te, consumed)) => Ok(DecodedChunked { consumed, trailers: &buf[start..te] }),
@@ -1350,7 +1323,7 @@ compact_items! {
                         set!(read = base + end as u64, total = tot, state = PS::Done);
                         return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds });
                     }
-                    if ONESHOT { let d = trailers_slice(policy, buf, ds, tot)?; return Ok(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() }); }
+                    if ONESHOT { let d = trailers_slice_inner::<false, P>(policy, buf, ds, tot, |_| {})?; return Ok(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() }); }
                     set!(read = base + read as u64, total = tot, trailer_cursor = 0, trailer_count = 0, remaining = 0, state = PS::Trailers);
                     return self.pull_trailers_in_place(policy, buf, w, read, ds);
                 }
@@ -1385,13 +1358,11 @@ compact_items! {
         }
     }
 
-    /// Returns `true` when `v` is ASCII case-insensitively `"chunked"`.
-    #[doc(hidden)] #[inline(always)] pub fn is_chunked_7(v: &[u8]) -> bool {
+    #[inline(always)] fn is_chunked_7(v: &[u8]) -> bool {
         v.len() == 7 && (u32::from_le_bytes([v[0], v[1], v[2], v[3]]) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (u32::from_le_bytes([v[3], v[4], v[5], v[6]]) | 0x2020_2020) == u32::from_le_bytes(*b"nked")
     }
 
-    /// Validates a non-fast-path `Transfer-Encoding` value (HTTP/1.0 rejection, duplicate TE, or stacked TE list).
-    #[doc(hidden)] #[cold] #[inline(never)] pub fn apply_te_slow(v: &[u8], version: u8, allow_te_list: bool, te_seen: &mut bool, is_chunked: &mut bool) -> R<()> {
+    #[cold] #[inline(never)] fn apply_te_slow(v: &[u8], version: u8, allow_te_list: bool, te_seen: &mut bool, is_chunked: &mut bool) -> R<()> {
         if !allow_te_list {
             bail_if!(*te_seen || version == 0 || !te_chunked(v, false), BE::FramingConflict);
             (*te_seen, *is_chunked) = (true, true);
@@ -1410,26 +1381,39 @@ compact_items! {
         Ok(())
     }
 
-    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
-        let (mut cl, mut te_seen, mut is_chunked) = (None, false, false);
-        for pair in pairs {
-            let (name, val) = pair?;
+    /// Shared Content-Length / Transfer-Encoding accumulator used by both syntax and secure framing classifiers.
+    #[doc(hidden)] #[derive(Default)] pub struct FramingAccum { cl: Option<u64>, te_seen: bool, is_chunked: bool }
+    impl FramingAccum {
+        /// Returns `true` if any `Transfer-Encoding` header was seen.
+        #[inline(always)] pub const fn te_seen(&self) -> bool { self.te_seen }
+        /// Processes one header `(name, val)` if it is `Content-Length` or `Transfer-Encoding`.
+        #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8, allow_te_list: bool, max_body: u64) -> R<()> {
             match name.len() {
                 14 if is_content_length_14(name) => {
-                    bail_if!(cl.is_some(), BE::FramingConflict);
+                    bail_if!(self.cl.is_some(), BE::FramingConflict);
                     let n = parse_content_length(trim_ows(val)).ok_or(BE::MalformedContentLength)?;
                     bail_if!(n > max_body, BE::BodyTooLarge);
-                    cl = Some(n);
+                    self.cl = Some(n);
                 }
                 17 if is_transfer_encoding_17(name) => {
                     let v = trim_ows(val);
-                    if version == 1 && !te_seen && is_chunked_7(v) { (te_seen, is_chunked) = (true, true); } else { apply_te_slow(v, version, allow_te_list, &mut te_seen, &mut is_chunked)?; }
+                    if version == 1 && !self.te_seen && is_chunked_7(v) { (self.te_seen, self.is_chunked) = (true, true); } else { apply_te_slow(v, version, allow_te_list, &mut self.te_seen, &mut self.is_chunked)?; }
                 }
                 _ => {}
             }
+            Ok(())
         }
-        bail_if!(version > 1 || (te_seen && (cl.is_some() || !is_chunked)), BE::FramingConflict);
-        Ok(if is_chunked { Framing::Chunked } else { cl.map_or(default, Framing::ContentLength) })
+        /// Finalizes RFC 9112 framing after all headers have been accumulated.
+        #[inline(always)] pub fn finish(self, version: u8, default: Framing) -> R<Framing> {
+            bail_if!(version > 1 || (self.te_seen && (self.cl.is_some() || !self.is_chunked)), BE::FramingConflict);
+            Ok(if self.is_chunked { Framing::Chunked } else { self.cl.map_or(default, Framing::ContentLength) })
+        }
+    }
+
+    #[inline] fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
+        let mut acc = FramingAccum::default();
+        for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version, allow_te_list, max_body)?; }
+        acc.finish(version, default)
     }
 
     #[inline] fn framing_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
@@ -1437,11 +1421,12 @@ compact_items! {
         framing_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, default, allow_te_list, max_body)
     }
 
-    #[inline(always)] fn wrap_response_framing(code: u16, method: RequestMethod, max_body: u64, f: impl FnOnce(u64) -> R<Framing>) -> R<Framing> {
-        bail_if!(!(100..=999).contains(&code), BE::FramingConflict);
+    /// Shared RFC 9112 response framing wrapper validating status range, no-body status/method rules, and `CONNECT` 2xx framing.
+    #[doc(hidden)] #[inline(always)] pub fn wrap_response_framing<E: From<BE>>(code: u16, method: RequestMethod, max_body: u64, f: impl FnOnce(u64) -> Result<Framing, E>) -> Result<Framing, E> {
+        bail_if!(!(100..=999).contains(&code), E::from(BE::FramingConflict));
         let no_body = response_has_no_body(code, method);
         let res = f(if no_body { u64::MAX } else { max_body })?;
-        bail_if!((code < 200 || code == 204 || (matches!(method, RequestMethod::Connect) && code < 300)) && res != Framing::CloseDelimited, BE::FramingConflict);
+        bail_if!((code < 200 || code == 204 || (matches!(method, RequestMethod::Connect) && code < 300)) && res != Framing::CloseDelimited, E::from(BE::FramingConflict));
         Ok(if no_body { Framing::NoBody } else { res })
     }
 
@@ -1477,15 +1462,15 @@ compact_items! {
     }
     /// Policy-generic buffered chunked decode invoking `f` per chunk slice and returning total consumed bytes.
     #[inline(always)] pub fn decode_chunked_with_policy<P: BodyPolicy, F: FnMut(&[u8])>(buf: &[u8], policy: &P, f: F) -> Result<usize, P::Error> {
-        dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice(policy, b, pos, tot).map(|d| d.consumed))
+        dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_inner::<false, P>(policy, b, pos, tot, |_| {}).map(|d| d.consumed))
     }
     /// Policy-generic buffered chunked decode returning total `consumed` bytes and raw `trailers` slice.
     #[inline(always)] pub fn decode_chunked_with_trailers_policy<'a, P: BodyPolicy, F: FnMut(&'a [u8])>(buf: &'a [u8], policy: &P, f: F) -> Result<DecodedChunked<'a>, P::Error> {
-        dispatch_chunked(buf, policy, f, |e| DecodedChunked { consumed: e, trailers: &[] }, |b, pos, tot| trailers_slice(policy, b, pos, tot))
+        dispatch_chunked(buf, policy, f, |e| DecodedChunked { consumed: e, trailers: &[] }, |b, pos, tot| trailers_slice_inner::<false, P>(policy, b, pos, tot, |_| {}))
     }
     /// Policy-generic single-pass buffered chunked decode invoking `f` per chunk slice and `on_trailer` per parsed [`Trailer`].
     #[inline(always)] pub fn decode_chunked_with_trailer_cb_policy<'a, P: BodyPolicy, F: FnMut(&'a [u8]), T: FnMut(Trailer<'a>)>(buf: &'a [u8], policy: &P, f: F, mut on_trailer: T) -> Result<usize, P::Error> {
-        dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_cb(policy, b, pos, tot, &mut on_trailer).map(|d| d.consumed))
+        dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_inner::<true, P>(policy, b, pos, tot, &mut on_trailer).map(|d| d.consumed))
     }
     /// Policy-generic one-shot in-place chunked decoder compacting payloads into `&buf[..decoded_len]`.
     #[inline(always)] pub fn decode_chunked_in_place_policy<P: BodyPolicy>(buf: &mut [u8], policy: &P) -> Result<InPlaceDecoded, P::Error> {
