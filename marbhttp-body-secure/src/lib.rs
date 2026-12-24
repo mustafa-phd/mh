@@ -96,8 +96,10 @@ marbhttp_body::define_config_builders!(
         strict_no_underscores: bool = true => with_strict_no_underscores,
         /// Maximum number of trailer header lines (default: 64).
         max_trailers: usize = 64 => with_max_trailers,
-        /// Maximum byte length of a single trailer line (default: 8192).
+        /// Maximum byte length of a single trailer line excluding the trailing `\r\n` (or `\n` when `!strict_crlf`) terminator (default: 8192).
         max_trailer_line: usize = 8192 => with_max_trailer_line,
+        /// Maximum byte length of a single trailer or raw header name (default: 256).
+        max_trailer_name: usize = 256 => with_max_trailer_name,
         /// Accept RFC 9112 stacked `Transfer-Encoding` lists ending in a single `chunked` (default: `false`).
         allow_te_list: bool = false => with_allow_te_list,
     }
@@ -153,15 +155,15 @@ compact_items! {
 
     /// Single-pass O(1) length/prefix framing classifier: inspects each header name at most once.
     #[inline] fn framing_from_secure_pairs<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, is_response: bool, require_host: bool, default: SF, max_cl: u64, cfg: &SC) -> R<SF> {
-        let (mut acc, mut host_seen) = (FramingAccum::default(), false);
+        let (mut acc, mut host_seen) = (FramingAccum::new(cfg.allow_te_list, max_cl), false);
         for h in headers {
             let (name, val) = h.into_header_pair();
-            bail_if!(name.len() > 256 || val.len() > 8192 || !value_control_free(val), SE::FramingConflict);
+            bail_if!(name.len() > cfg.max_trailer_name || val.len() > 8192 || !value_control_free(val), SE::FramingConflict);
             if validate_token_name(name).ok_or(SE::FramingConflict)? { bail_if!(cfg.strict_no_underscores || matches_obfuscated(name, OBF_SCOPE_FRAMING), SE::FramingConflict); continue; }
             match name.len() {
                 4 if is_host_4(name) => { bail_if!(!is_response && (host_seen || !host_valid(trim_ows(val))), SE::FramingConflict); host_seen = true; }
                 10 if is_connection_10(name) => validate_connection_tokens(val)?,
-                _ => acc.push_header(name, val, version, cfg.allow_te_list, max_cl)?,
+                _ => acc.push_header(name, val, version)?,
             }
         }
         bail_if!(require_host && version == 1 && !host_seen, SE::FramingConflict);
@@ -258,7 +260,7 @@ compact_items! {
     #[cold] #[inline(never)] fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC) -> R<(usize, usize, usize)> {
         let (colon, eol, after) = scan_trailer_line(s, 0, c.strict_crlf, c.max_trailer_line)?.ok_or(SE::Incomplete)?;
         let name = &s[..colon];
-        bail_if!(colon > 256, SE::TrailerMalformedName);
+        bail_if!(colon > c.max_trailer_name, SE::TrailerMalformedName);
         let has_us = has_underscore(name);
         bail_if!(is_forbidden_trailer_fast(name) || (has_us && matches_obfuscated(name, OBF_SCOPE_TRAILER)), SE::TrailerFramingHeader);
         bail_if!(has_us && c.strict_no_underscores, SE::TrailerUnderscore);
@@ -288,8 +290,8 @@ compact_items! {
     #[inline(always)] fn scan_trl_line(s: &[u8], count: usize, c: &SC) -> R<(usize, usize, usize)> {
         bail_if!(count > c.max_trailers, SE::MalformedTrailer);
         let scan_end = s.len().min(c.max_trailer_line.saturating_add(1));
-        let col = scan_trl_name(&s[..scan_end.min(257)]);
-        if col == 0 || col > 256 || col >= scan_end || s[col] != b':' { return scan_and_validate_trailer_line_slow(s, c); }
+        let col = scan_trl_name(&s[..scan_end.min(c.max_trailer_name.saturating_add(1))]);
+        if col == 0 || col > c.max_trailer_name || col >= scan_end || s[col] != b':' { return scan_and_validate_trailer_line_slow(s, c); }
         let rel_eol = scan_trl_val(&s[col + 1..scan_end]);
         if rel_eol == usize::MAX { return scan_and_validate_trailer_line_slow(s, c); }
         let eol = col + 1 + rel_eol;
@@ -297,7 +299,7 @@ compact_items! {
         if is_forbidden_trailer_fast(&s[..col]) { Err(SE::TrailerFramingHeader) } else { Ok((after, col, eol)) }
     }
 
-    #[inline(always)] fn secure_trailer_name_fast_ok(name: &[u8]) -> bool { name.len() <= 256 && !is_forbidden_trailer_fast(name) && !has_underscore(name) }
+    #[inline(always)] fn secure_trailer_name_fast_ok(name: &[u8], max_name: usize) -> bool { name.len() <= max_name && !is_forbidden_trailer_fast(name) && !has_underscore(name) }
 
     /// Validates a raw trailer block against all [`SecureBodyConfig`] rules.
     #[inline] pub fn validate_trailers(mut rem: &[u8], c: &SC) -> R<()> {
@@ -309,7 +311,7 @@ compact_items! {
     }
 
     #[inline] fn check_outbound_trailer(count: usize, name: &[u8], value: &[u8], has_us: bool, cfg: &SC, allowlist: Option<&[&[u8]]>) -> Result<(), EncodeError> {
-        bail_if!(name.len() > 256, EncodeError::InvalidTrailerName);
+        bail_if!(name.len() > cfg.max_trailer_name, EncodeError::InvalidTrailerName);
         bail_if!(
             count > cfg.max_trailers || name.len().saturating_add(2).saturating_add(value.len()) > cfg.max_trailer_line
                 || is_forbidden_trailer_fast(name) || (has_us && (matches_obfuscated(name, OBF_SCOPE_TRAILER) || cfg.strict_no_underscores))
@@ -367,7 +369,7 @@ marbhttp_body::impl_body_policy!(
         Err(SE::Incomplete) => Ok(None),
         Err(e) => Err(e),
     },
-    secure_trailer_name_fast_ok,
+    |s, name| secure_trailer_name_fast_ok(name, s.max_trailer_name),
     |s, headers, version| framing_from_secure_request_headers(headers, version, s),
     |s, headers, version, code, method| framing_from_secure_response_headers(headers, version, code, method, s),
     encode: |e: &SecureBodyError| 0x80 | (*e as u8),
