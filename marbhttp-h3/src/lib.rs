@@ -424,6 +424,47 @@ pub mod frame {
             crate::write_atomic(out, |out| { encode_varint_vec(stream_id >> 2, out)?; out.try_extend_from_slice(payload)?; Ok(()) })
         }
     }
+
+    pub_consts! {
+        "RFC 9297 §3.5 `DATAGRAM` HTTP Capsule type identifier (`0x00`)." => CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
+    }
+
+    doc_enum! {
+        /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Capsule<'a> {
+            "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." => Datagram { "HTTP Datagram payload bytes." => payload: &'a [u8] };
+            "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." => Unknown { "Raw capsule type VarInt identifier." => capsule_type: u64, "Raw capsule value bytes." => value: &'a [u8] };
+        }
+    }
+
+    compact_items! {
+        impl<'a> Capsule<'a> {
+            /// Returns the wire VarInt capsule type identifier.
+            #[inline] pub const fn capsule_type(&self) -> u64 { match *self { Self::Datagram { .. } => CAPSULE_TYPE_DATAGRAM, Self::Unknown { capsule_type, .. } => capsule_type } }
+            /// Returns the borrowed capsule value/payload slice.
+            #[inline] pub const fn payload(&self) -> &'a [u8] { match *self { Self::Datagram { payload } => payload, Self::Unknown { value, .. } => value } }
+            /// Returns `true` if this capsule has an unrecognized type (skip at endpoints or forward at intermediaries per RFC 9297 §3.2).
+            #[inline] pub const fn is_unknown(&self) -> bool { matches!(self, Self::Unknown { .. }) }
+        }
+        /// Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`,
+        /// enforcing `max_capsule_len` DoS protection and returning `(Capsule, bytes_consumed)`.
+        #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> {
+            let (capsule_type, n1) = decode_varint(buf)?;
+            let (length, n2) = decode_varint(&buf[n1..])?;
+            let (value, total) = slice_frame_payload(buf, n1 + n2, length, max_capsule_len)?;
+            let capsule = if capsule_type == CAPSULE_TYPE_DATAGRAM { Capsule::Datagram { payload: value } } else { Capsule::Unknown { capsule_type, value } };
+            Ok((capsule, total))
+        }
+        /// Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations, returning bytes written.
+        #[inline] pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> {
+            let (ty, payload) = (capsule.capsule_type(), capsule.payload());
+            let mut hdr = [0u8; 16];
+            let n1 = encode_varint(ty, &mut hdr)?;
+            let n2 = encode_varint(payload.len() as u64, &mut hdr[n1..])?;
+            crate::write_atomic(out, |out| { out.try_extend_from_slice(&hdr[..n1 + n2])?; if !payload.is_empty() { out.try_extend_from_slice(payload)?; } Ok(()) })
+        }
+    }
 }
 
 /// RFC 7541 Appendix B / RFC 9204 §4.1.2 static Huffman codec delegating to `marbhttp-header-secure`'s shared encoder and table-driven decoder.
@@ -463,7 +504,10 @@ pub mod validate {
 
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode};
-pub use frame::{decode_h3_datagram, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
+pub use frame::{
+    decode_capsule, decode_h3_datagram, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, Capsule, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Setting, H3SettingId,
+    H3SettingsIter, UniStreamType, CAPSULE_TYPE_DATAGRAM,
+};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
 pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
 pub use qpack::{

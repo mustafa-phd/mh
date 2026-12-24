@@ -65,12 +65,30 @@ compact_items! {
         }
         fast
     };
+    #[inline(always)] fn load_tail(tail: &[u8], shift: u32) -> u64 {
+        let mut b = 0u64;
+        let len = tail.len();
+        if len >= 4 {
+            b = (u32::from_be_bytes(*tail.first_chunk::<4>().unwrap()) as u64) << 32;
+            let rem = &tail[4..];
+            if rem.len() >= 2 {
+                b |= (u16::from_be_bytes(*rem.first_chunk::<2>().unwrap()) as u64) << 16;
+                if rem.len() == 3 { b |= (rem[2] as u64) << 8; }
+            } else if rem.len() == 1 { b |= (rem[0] as u64) << 24; }
+        } else if len >= 2 {
+            b = (u16::from_be_bytes(*tail.first_chunk::<2>().unwrap()) as u64) << 48;
+            if len == 3 { b |= (tail[2] as u64) << 40; }
+        } else if len == 1 {
+            b = (tail[0] as u64) << 56;
+        }
+        b << shift
+    }
     #[inline(never)] fn huff_decode_fast_13(raw: &[u8], dst: &mut [u8]) -> u64 {
         let rlen = raw.len();
         if rlen == 0 { return (HF_VAL | HF_PCHAR) as u64; }
-        let (mut bit_pos, mut out_pos, mut cc) = (0usize, 0usize, 0u32);
+        let (mut bit_pos, mut out_pos, mut cc, dlen) = (0usize, 0usize, 0u32, dst.len());
         while (bit_pos >> 3) + 8 <= rlen {
-            let Some(out_win) = dst.get_mut(out_pos..out_pos + 8) else { return u64::MAX; };
+            if out_pos + 8 > dlen { return u64::MAX; }
             let (bp, sh) = (bit_pos >> 3, (bit_pos & 7) as u32);
             let b0 = u64::from_be_bytes(*raw[bp..bp + 8].first_chunk::<8>().unwrap()) << sh;
             let e0 = FAST_HUFF[(b0 >> 51) as usize];
@@ -85,58 +103,56 @@ compact_items! {
             let e3 = FAST_HUFF[(b3 >> 51) as usize];
             if e3 == 0 { return u64::MAX; }
             let packed = ((e0 >> 16) as u64) | (((e1 >> 16) as u64) << s1) | (((e2 >> 16) as u64) << s2) | (((e3 >> 16) as u64) << s3);
-            out_win.copy_from_slice(&packed.to_le_bytes());
+            dst[out_pos..out_pos + 8].copy_from_slice(&packed.to_le_bytes());
             out_pos += ((s3 >> 3) + ((e3 >> 6) & 3)) as usize;
             cc |= e0 | e1 | e2 | e3;
             bit_pos += (e0.wrapping_add(e1).wrapping_add(e2).wrapping_add(e3) & 63) as usize;
         }
-        let (mut avail, mut bits) = ((rlen * 8 - bit_pos) as u32, 0u64);
+        let mut avail = (rlen * 8 - bit_pos) as u32;
         if avail > 0 {
-            bits = if let Some(last8) = raw.last_chunk::<8>() { u64::from_be_bytes(*last8) << (64 - avail) }
-            else {
-                let tail = &raw[bit_pos >> 3..];
-                let mut b = 0u64;
-                for (i, &x) in tail.iter().enumerate() { b |= (x as u64) << (56 - (i as u32) * 8); }
-                b << (bit_pos & 7)
+            let mut bits = if let Some(last8) = raw.last_chunk::<8>() {
+                u64::from_be_bytes(*last8) << (64 - avail)
+            } else {
+                load_tail(&raw[bit_pos >> 3..], (bit_pos & 7) as u32)
             };
-        }
-        while avail >= 26 {
-            let Some(w) = dst.get_mut(out_pos..out_pos + 4) else { return u64::MAX; };
-            let e0 = FAST_HUFF[(bits >> 51) as usize];
-            let b1 = bits.wrapping_shl(e0);
-            let e1 = FAST_HUFF[(b1 >> 51) as usize];
-            if e1 == 0 { return u64::MAX; }
-            let s1 = (e0 >> 3) & 0x18;
-            let p = (e0 >> 16) | ((e1 >> 16) << s1);
-            w.copy_from_slice(&p.to_le_bytes());
-            out_pos += ((s1 >> 3) + ((e1 >> 6) & 3)) as usize;
-            cc |= e0 | e1; bits = b1.wrapping_shl(e1); avail -= e0.wrapping_add(e1) & 63;
-        }
-        while avail >= 13 {
-            let Some(w) = dst.get_mut(out_pos..out_pos + 2) else { return u64::MAX; };
-            let e = FAST_HUFF[(bits >> 51) as usize];
-            if e == 0 { return u64::MAX; }
-            w.copy_from_slice(&((e >> 16) as u16).to_le_bytes());
-            out_pos += ((e >> 6) & 3) as usize;
-            cc |= e; bits = bits.wrapping_shl(e); avail -= e & 63;
-        }
-        while avail >= 5 {
-            let e = FAST_HUFF[(bits >> 51) as usize];
-            let (lt, l0) = (e & 63, (e >> 8) & 0xF);
-            if lt != 0 && lt <= avail {
-                let Some(w) = dst.get_mut(out_pos..out_pos + 2) else { return u64::MAX; };
-                w.copy_from_slice(&((e >> 16) as u16).to_le_bytes());
+            while avail >= 26 {
+                if out_pos + 4 > dlen { return u64::MAX; }
+                let e0 = FAST_HUFF[(bits >> 51) as usize];
+                let b1 = bits.wrapping_shl(e0);
+                let e1 = FAST_HUFF[(b1 >> 51) as usize];
+                if e1 == 0 { return u64::MAX; }
+                let s1 = (e0 >> 3) & 0x18;
+                let p = (e0 >> 16) | ((e1 >> 16) << s1);
+                dst[out_pos..out_pos + 4].copy_from_slice(&p.to_le_bytes());
+                out_pos += ((s1 >> 3) + ((e1 >> 6) & 3)) as usize;
+                cc |= e0 | e1; bits = b1.wrapping_shl(e1); avail -= e0.wrapping_add(e1) & 63;
+            }
+            while avail >= 13 {
+                if out_pos + 2 > dlen { return u64::MAX; }
+                let e = FAST_HUFF[(bits >> 51) as usize];
+                if e == 0 { return u64::MAX; }
+                dst[out_pos..out_pos + 2].copy_from_slice(&((e >> 16) as u16).to_le_bytes());
                 out_pos += ((e >> 6) & 3) as usize;
-                cc |= e; bits <<= lt; avail -= lt;
-            } else if l0 != 0 && l0 <= avail {
-                let Some(slot) = dst.get_mut(out_pos) else { return u64::MAX; };
-                let s0 = (e >> 16) as u8;
-                *slot = s0;
-                out_pos += 1;
-                cc |= huff_cc(s0); bits <<= l0; avail -= l0;
-            } else { break; }
+                cc |= e; bits = bits.wrapping_shl(e); avail -= e & 63;
+            }
+            while avail >= 5 {
+                let e = FAST_HUFF[(bits >> 51) as usize];
+                let (lt, l0) = (e & 63, (e >> 8) & 0xF);
+                if lt != 0 && lt <= avail {
+                    if out_pos + 2 > dlen { return u64::MAX; }
+                    dst[out_pos..out_pos + 2].copy_from_slice(&((e >> 16) as u16).to_le_bytes());
+                    out_pos += ((e >> 6) & 3) as usize;
+                    cc |= e; bits <<= lt; avail -= lt;
+                } else if l0 != 0 && l0 <= avail {
+                    if out_pos >= dlen { return u64::MAX; }
+                    let s0 = (e >> 16) as u8;
+                    dst[out_pos] = s0;
+                    out_pos += 1;
+                    cc |= huff_cc(s0); bits <<= l0; avail -= l0;
+                } else { break; }
+            }
+            if avail > 7 || (bits | (u64::MAX >> avail)) != u64::MAX { return u64::MAX; }
         }
-        if avail > 7 || (bits | (u64::MAX >> avail)) != u64::MAX { return u64::MAX; }
         let (clean_v, clean_n, clean_p) = ((cc & HUFF_CC_OWS) == 0 || out_pos == 0 || (dst[0] != b' ' && dst[out_pos - 1] != b' '), out_pos > 0 && (cc & HUFF_CC_NOT_NAME) == 0, (cc & HUFF_CC_NOT_PCHAR) == 0);
         ((out_pos as u64) << 8) | (u64::from(clean_v) | (u64::from(clean_n) << 1) | (u64::from(clean_p) << 2))
     }
@@ -895,7 +911,7 @@ impl QpackDecoder {
                         let s = Span { off: buf_len as u32, len: raw.len() as u32 };
                         buf_len += raw.len(); (s, SM_KIND_OTHER_PSEUDO)
                     } else {
-                        let max_possible = raw.len().saturating_mul(8) / 5;
+                        let max_possible = raw.len().saturating_mul(2);
                         if buf_len + max_possible > FIELD_BLOCK_INLINE_BUF { return self.decode_static_literal_slow(body, scratch, max_size); }
                         let (n, nflags) = huff_decode_fast(raw, &mut parts.buf[buf_len..], FIELD_BLOCK_INLINE_BUF - buf_len)?;
                         let s = Span { off: buf_len as u32, len: n as u32 };
@@ -920,7 +936,7 @@ impl QpackDecoder {
                     let s = Span { off: buf_len as u32, len: raw_v.len() as u32 };
                     buf_len += raw_v.len(); (s, 0u8)
                 } else {
-                    let max_possible = raw_v.len().saturating_mul(8) / 5;
+                    let max_possible = raw_v.len().saturating_mul(2);
                     if buf_len + max_possible > FIELD_BLOCK_INLINE_BUF { return self.decode_static_literal_slow(body, scratch, max_size); }
                     let (n, vf) = huff_decode_fast(raw_v, &mut parts.buf[buf_len..], FIELD_BLOCK_INLINE_BUF - buf_len)?;
                     let s = Span { off: buf_len as u32, len: n as u32 };
