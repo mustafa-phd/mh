@@ -1728,3 +1728,71 @@ fn transport_backpressure_preservation_bounds_and_rfc9218_priority_scheduler() {
     marbhttp_h3::huffman_decode(hsink.as_slice(), &mut dec, 32).unwrap();
     assert_eq!(dec, b"marbhttp-h3");
 }
+
+#[test]
+fn qpack_dynamic_cached_provenance_security_priority_and_static_tail_pad() {
+    // 1. QpackDynamicTable cached provenance preserves strict_no_underscores, max_name/max_value,
+    //    leading/trailing OWS rejection, and forbidden-header enforcement.
+    let decode_dyn_req = |extra: &[(&[u8], &[u8])], cfg: &SecureConfig| -> Result<marbhttp_h3::H3RequestHead, marbhttp_h3::H3Error> {
+        let (mut enc, mut dec, mut sc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 0), QpackScratch::new());
+        let mut req: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"dyn.example"), (b":path", b"/v1/items?a=1&b=2")];
+        req.extend_from_slice(extra);
+        let (mut enc_stream, mut block) = (Vec::new(), Vec::new());
+        enc.encode_field_section(&req, &mut block, Some(&mut enc_stream));
+        dec.feed_encoder_stream(&enc_stream).unwrap();
+        // Second encode uses warm dynamic indexed references exclusively.
+        let mut warm_block = Vec::new();
+        enc.encode_field_section(&req, &mut warm_block, None);
+        dec.decode_field_section(&warm_block, &mut sc, 65_536).unwrap();
+        validate_h3_request(&sc, cfg)
+    };
+
+    let cfg_default = SecureConfig::new();
+    let cfg_allow_us = SecureConfig::new().with_strict_no_underscores(false);
+    let cfg_strict_us = SecureConfig::new().with_strict_no_underscores(true);
+    let cfg_small_name = SecureConfig::new().with_max_name(8);
+    let cfg_small_val = SecureConfig::new().with_max_value(8);
+
+    // Valid dynamic headers pass and reuse cached provenance.
+    let ok_head = decode_dyn_req(&[(b"x-custom", b"ok-value"), (b"te", b"trailers")], &cfg_default).unwrap();
+    assert_eq!(ok_head.header_count, 6);
+
+    // Underscore header: allowed when strict_no_underscores=false, rejected when true; obscured security name always rejected.
+    assert!(decode_dyn_req(&[(b"x_under", b"ok")], &cfg_allow_us).is_ok());
+    assert!(decode_dyn_req(&[(b"x_under", b"ok")], &cfg_strict_us).is_err());
+    assert!(decode_dyn_req(&[(b"content_length", b"5")], &cfg_allow_us).is_err());
+
+    // max_name and max_value limits enforced even with cached provenance.
+    assert!(decode_dyn_req(&[(b"x-very-long-name", b"ok")], &cfg_small_name).is_err());
+    assert!(decode_dyn_req(&[(b"x-k", b"0123456789")], &cfg_small_val).is_err());
+
+    // Leading/trailing OWS in dynamic values must still be rejected.
+    assert_eq!(decode_dyn_req(&[(b"x-ows", b" leading")], &cfg_default), Err(H3Error::InvalidHeaderValue));
+    assert_eq!(decode_dyn_req(&[(b"x-ows", b"trailing ")], &cfg_default), Err(H3Error::InvalidHeaderValue));
+    assert_eq!(decode_dyn_req(&[(b"x-ows", b"\tleadtab")], &cfg_default), Err(H3Error::InvalidHeaderValue));
+
+    // Forbidden headers inserted into dynamic table must still be rejected.
+    assert_eq!(decode_dyn_req(&[(b"connection", b"keep-alive")], &cfg_default), Err(H3Error::ForbiddenHeader));
+    assert_eq!(decode_dyn_req(&[(b"upgrade", b"h2c")], &cfg_default), Err(H3Error::ForbiddenHeader));
+    assert_eq!(decode_dyn_req(&[(b"te", b"gzip")], &cfg_default), Err(H3Error::ForbiddenHeader));
+
+    // 2. H3Connection priority capture without third scan: absent, single, duplicate first-wins.
+    let mut enc = QpackEncoder::new(0, true);
+    let mut conn = srv();
+    conn.feed_control_frame(&mk_settings(&[])).unwrap();
+    let req_dup = mk_hdr_frame(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/"), (b"priority", b"u=1, i"), (b"priority", b"u=6")]);
+    conn.feed_request_frame(0, &req_dup, false).unwrap();
+    assert_eq!(conn.stream_priority(0), H3Priority::new(1, true));
+    let req_none = mk_hdr_frame(&mut enc, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/")]);
+    conn.feed_request_frame(4, &req_none, false).unwrap();
+    assert_eq!(conn.stream_priority(4), H3Priority::DEFAULT);
+
+    // 3. PACKED_STATIC end-entry (index 98: x-frame-options: sameorigin) & index 1 (:path: /) padded copy.
+    let (mut dec_s, mut sc_s) = (QpackDecoder::new(0, 0), QpackScratch::new());
+    let mut blk = Vec::new();
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"s.example"), (b":path", b"/"), (b"x-frame-options", b"sameorigin")], &mut blk, None);
+    dec_s.decode_field_section(&blk, &mut sc_s, 65_536).unwrap();
+    assert_eq!(sc_s.get(3), Some((b":path".as_slice(), b"/".as_slice())));
+    assert_eq!(sc_s.get(4), Some((b"x-frame-options".as_slice(), b"sameorigin".as_slice())));
+    assert_eq!(validate_h3_request(&sc_s, &cfg_default).unwrap().header_count, 5);
+}

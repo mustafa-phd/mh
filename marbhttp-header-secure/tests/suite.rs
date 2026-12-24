@@ -1163,4 +1163,108 @@ th!(items
         assert_eq!(huffman::huffman_decode_into_slice_checked(&[0xFF, 0xFF, 0xFF, 0xFF], &mut [0u8; 8]), Err(huffman::HuffmanError::InvalidCode));
         assert_eq!(huffman::huffman_decode_into_slice_checked(&[0x00], &mut [0u8; 0]), Err(huffman::HuffmanError::OutputTooLarge));
     }
+
+    #[test] fn fused_huffman_flags_swar_pchar_priority_and_padded_arena() {
+        use marbhttp_header_secure::binary_http::{
+            huffman::{
+                self, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR,
+            },
+            path_valid, validate_request, BinaryHttpError, ValidationProvenance,
+        };
+        use marbhttp_header_secure::{Header, SecureConfig, SecureError, SliceSink, Span};
+
+        // 1. Fused Huffman character-class flags
+        let flag_cases: &[(&[u8], u8)] = &[
+            (b"content-type", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_NAME | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_LOWER_TCHAR),
+            (b"x_under", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR | HUFF_FLAG_HAS_UNDERSCORE | HUFF_FLAG_LOWER_TCHAR),
+            (b"X-Upper", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
+            (b"a b", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_HAS_OWS),
+            (b" lead", HUFF_FLAG_HAS_OWS),
+            (b"trail ", HUFF_FLAG_HAS_OWS),
+            (b"a\tb", HUFF_FLAG_HAS_OWS),
+            (b"/v1/orders?limit=50&currency=USD", HUFF_FLAG_CLEAN_VALUE | HUFF_FLAG_CLEAN_PCHAR),
+            (b"/v1/%20ok", HUFF_FLAG_CLEAN_VALUE),
+            // '[' and ']' are 13-bit slow Huffman codes; slow symbols conservatively clear fast flags
+            (b"/v1/[a]", 0),
+            (b"a~b", 0),
+            (b"a\x01b", 0),
+        ];
+        for &(plain, exp_flags) in flag_cases {
+            let mut enc_buf = [0u8; 128];
+            let mut enc_sink = SliceSink::new(&mut enc_buf);
+            huffman::huffman_encode_into(plain, &mut enc_sink).unwrap();
+            let mut dec = [0u8; 128];
+            let (n, flags) = huffman::huffman_decode_into_slice_checked(enc_sink.as_slice(), &mut dec).unwrap();
+            assert_eq!(&dec[..n], plain);
+            assert_eq!(flags, exp_flags, "fused flags mismatch for {plain:?}");
+        }
+
+        // 2. <16-byte pchar_valid SWAR and short-path edge cases (lengths 1..=15)
+        let cfg = SecureConfig::new();
+        let cfg_br = SecureConfig::new().with_allow_browser_target(true);
+        for len in 1..=15usize {
+            let mut p = [b'a'; 16];
+            p[0] = b'/';
+            assert!(path_valid(&p[..len], b"GET", &cfg).is_ok(), "len={len}");
+            if len >= 2 {
+                p[len - 1] = b'\x01';
+                assert_eq!(path_valid(&p[..len], b"GET", &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)));
+                p[len - 1] = b' ';
+                assert_eq!(path_valid(&p[..len], b"GET", &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)));
+                p[len - 1] = b'[';
+                assert_eq!(path_valid(&p[..len], b"GET", &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)));
+                assert!(path_valid(&p[..len], b"GET", &cfg_br).is_ok(), "browser len={len}");
+            }
+        }
+        assert!(path_valid(b"/v1/items?x=1&y=2", b"GET", &cfg).is_ok());
+        assert!(path_valid(b"/a%2Fb", b"GET", &cfg).is_ok());
+        assert_eq!(path_valid(b"/a%2", b"GET", &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)));
+        assert_eq!(path_valid(b"/a%ZZb", b"GET", &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)));
+
+        // 3. BinaryRequestHead::priority capture (absent, single, duplicate first-wins, invalid value)
+        let build_req = |extra: &[(&[u8], &[u8])]| -> (Vec<u8>, Vec<Header>) {
+            let mut buf = Vec::new();
+            let mut hdrs = Vec::new();
+            for &(n, v) in [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/p")].iter().chain(extra.iter()) {
+                let no = buf.len() as u32;
+                buf.extend_from_slice(n);
+                let vo = buf.len() as u32;
+                buf.extend_from_slice(v);
+                hdrs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
+            }
+            (buf, hdrs)
+        };
+        let (b0, h0) = build_req(&[]);
+        assert_eq!(validate_request::<true, false>(&h0, &b0, ValidationProvenance::default(), &cfg).unwrap().priority, None);
+        let (b1, h1) = build_req(&[(b"priority", b"u=1, i")]);
+        let r1 = validate_request::<true, false>(&h1, &b1, ValidationProvenance::default(), &cfg).unwrap();
+        assert_eq!(r1.priority.map(|s| s.as_slice(&b1)), Some(b"u=1, i".as_slice()));
+        let (b2, h2) = build_req(&[(b"priority", b"u=2"), (b"priority", b"u=5")]);
+        let r2 = validate_request::<true, false>(&h2, &b2, ValidationProvenance::default(), &cfg).unwrap();
+        assert_eq!(r2.priority.map(|s| s.as_slice(&b2)), Some(b"u=2".as_slice()));
+        let (b3, h3) = build_req(&[(b"priority", b"u=2\x00")]);
+        assert_eq!(validate_request::<true, false>(&h3, &b3, ValidationProvenance::default(), &cfg), Err(BinaryHttpError::InvalidHeaderValue));
+
+        // 4. DynamicArena 32-byte padded_buffer across compaction boundaries + FieldBlock::push_packed_pair_padded
+        #[cfg(feature = "alloc")]
+        {
+            use marbhttp_header_secure::binary_http::{DynamicArena, FieldBlock, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_VALUE};
+            let mut arena: DynamicArena<u32> = DynamicArena::new(256);
+            for i in 0..40u32 {
+                let name = format!("x-hdr-{i:02}");
+                let val = format!("val-{i:02}-payload");
+                arena.insert(name.as_bytes(), val.as_bytes(), i, true);
+                assert!(arena.padded_buffer().len() >= arena.buffer().len() + FIELD_BLOCK_INLINE_PAD);
+            }
+            let mut fb = FieldBlock::new();
+            for rel in 0..arena.len() {
+                let e = arena.get_newest_meta(rel).unwrap();
+                let total = (e.name_len + e.val_len) as usize;
+                fb.push_packed_pair_padded(arena.padded_buffer(), e.off as usize, total, e.name_len as usize, PROV_VALID_NAME | PROV_VALID_VALUE | PROV_NON_FORBIDDEN);
+                let (exp_n, exp_v) = arena.get_newest(rel).unwrap();
+                assert_eq!(fb.get(rel), Some((exp_n, exp_v)));
+            }
+            assert_eq!(fb.len(), arena.len());
+        }
+    }
 );
