@@ -14,3 +14,28 @@ header_value = @{ (!("\r" | "\n") ~ ANY)* }
 header = { header_name ~ ":" ~ (" " | "\t")* ~ header_value ~ "\r\n" }
 
 request = { SOI ~ request_line ~ header* ~ "\r\n" }
+
+ows = _{ (" " | "\t")* }
+
+// RFC 3986 URI / authority forms
+scheme = { ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "+" | "-" | ".")* }
+ipv6_host = { "[" ~ (!"]" ~ ANY)+ ~ "]" }
+reg_host = { (!("/" | "?" | "#" | ":" | "@" | " " | "\r" | "\n") ~ ANY)+ }
+userinfo = { (!("@" | "/" | "?" | "#" | " " | "\r" | "\n") ~ ANY)+ }
+port = { ASCII_DIGIT+ }
+authority = { (userinfo ~ "@")? ~ (ipv6_host | reg_host) ~ (":" ~ port)? }
+uri_path = { (!("?" | "#" | " " | "\r" | "\n") ~ ANY)* }
+uri_query = { (!("#" | " " | "\r" | "\n") ~ ANY)* }
+uri_ref = {
+    SOI ~ (
+        (scheme ~ "://" ~ authority ~ uri_path ~ ("?" ~ uri_query)?)
+        | ("*" ~ EOI)
+        | ("/" ~ uri_path ~ ("?" ~ uri_query)?)
+        | (authority ~ EOI)
+    ) ~ EOI
+}
+
+// RFC 9110 Range header value: bytes=<spec>(, <spec>)*
+digits = { ASCII_DIGIT+ }
+range_spec = { (digits ~ "-" ~ digits?) | ("-" ~ digits) }
+range_header = { SOI ~ "bytes=" ~ range_spec ~ (ows ~ "," ~ ows ~ range_spec)* ~ EOI }
