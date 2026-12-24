@@ -507,3 +507,125 @@ fn cycle20_wave4_security_parity_allowlist_overflow_inplace_and_expect100() {
     );
     assert!(d3.expects_100_continue() && d3.needs_100_continue() && !d4.expects_100_continue() && !d4.needs_100_continue());
 }
+
+#[test]
+fn trailer_allowlist_u128_all_65_known_headers_no_overflow_or_aliasing() {
+    assert_eq!(KnownHeader::COUNT, 65);
+    assert_eq!(KnownHeader::XForwardedProto.index(), 64);
+    for kh in KnownHeader::ALL {
+        let via_known = TrailerAllowlist::empty().with_known(kh);
+        let via_slice = TrailerAllowlist::try_from_slice(&[kh.as_bytes()]).unwrap();
+        eq!(via_known => via_slice; via_known.contains(kh.as_bytes()) => true);
+        let upper: Vec<u8> = kh.as_bytes().iter().map(u8::to_ascii_uppercase).collect();
+        assert!(via_known.contains(&upper));
+        for other in KnownHeader::ALL {
+            assert_eq!(via_known.contains(other.as_bytes()), other == kh, "aliasing between {kh} and {other}");
+        }
+    }
+    let xfp = TrailerAllowlist::from_trailer_header(b"X-Forwarded-Proto").unwrap();
+    assert!(xfp.contains(b"x-forwarded-proto") && xfp.contains(b"X-FORWARDED-PROTO") && !xfp.contains(b"Host") && !xfp.contains(b"host"));
+}
+
+#[test]
+fn rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting() {
+    let (cfg, lenient) = (C::new(), C::new().with_strict_no_underscores(false));
+    assert!(!format!("{}", E::TrailerNotAllowed).is_empty() && format!("{}", E::TrailerNotAllowed) != format!("{:?}", E::TrailerNotAllowed));
+
+    let empty1 = parse_trailer_header(b"").unwrap();
+    let empty2 = TrailerAllowlist::from_trailer_header(b" , \t , ").unwrap();
+    eq!(empty1 => empty2; empty1.contains(b"ETag") => false; empty1.contains(b"X-Digest") => false);
+
+    let mut parsed = parse_trailer_header(b"  X-Digest , , \t Server-Timing , ETag , x-digest ").unwrap();
+    parsed.extend_from_trailer_header(b"X-Forwarded-Proto, X-Sig").unwrap();
+    assert!(
+        parsed.contains(b"x-digest")
+            && parsed.contains(b"SERVER-TIMING")
+            && parsed.contains(b"etag")
+            && parsed.contains(b"X-Forwarded-Proto")
+            && parsed.contains(b"x-sig")
+            && !parsed.contains(b"Host")
+            && !parsed.contains(b"X-Other")
+    );
+
+    for bad in [b"Bad;Name".as_slice(), b"X-Ok, Bad Name", b"X-Ok, \x01", b"X-Ok, Bad:Name"] {
+        assert_eq!(parse_trailer_header(bad), Err(E::TrailerMalformedName));
+    }
+    for forb in all_forbidden() {
+        assert_eq!(parse_trailer_header(forb), Err(E::TrailerFramingHeader));
+        let obf: Vec<u8> = forb.iter().map(|&b| if b == b'-' { b'_' } else { b }).collect();
+        assert_eq!(parse_trailer_header(&obf), Err(E::TrailerFramingHeader));
+    }
+    for obf in [b"Content_Length".as_slice(), b"H_o_s_t", b"T_r_a_i_l_e_r"] {
+        assert_eq!(parse_trailer_header(obf), Err(E::TrailerFramingHeader));
+    }
+
+    let exact16 = b"X-01, X-02, X-03, X-04, X-05, X-06, X-07, X-08, X-09, X-10, X-11, X-12, X-13, X-14, X-15, X-16, x-01, X-16, ETag, X-Forwarded-Proto";
+    let mut a16 = parse_trailer_header(exact16).unwrap();
+    assert!(a16.contains(b"x-01") && a16.contains(b"X-16") && a16.contains(b"etag") && a16.contains(b"X-Forwarded-Proto"));
+    assert_eq!(a16.extend_from_trailer_header(b"X-17"), Err(E::MalformedTrailer));
+    assert!(a16.is_overflowed() && !a16.contains(b"X-01") && !a16.contains(b"ETag"));
+    assert_eq!(a16.extend_from_trailer_header(b"ETag"), Err(E::MalformedTrailer));
+
+    let acfg = cfg.with_trailer_allowlist(&parsed);
+    let ok_wire = b"5\r\nhello\r\n0\r\nX-Digest: sha256=ok\r\nX-Forwarded-Proto: https\r\nETag: \"v1\"\r\n\r\n";
+    let ok_trl = b"X-Digest: sha256=ok\r\nX-Forwarded-Proto: https\r\nETag: \"v1\"\r\n";
+    let mut cb_trls = Vec::new();
+    let mut ip_ok = ok_wire.to_vec();
+    let ip_res = acfg.decode_chunked_in_place(&mut ip_ok).unwrap();
+    eq!(
+        validate_trailers_with_allowlist(ok_trl, &cfg, &parsed) => Ok(()); acfg.validate_trailers(ok_trl) => Ok(());
+        acfg.decode_chunked_with(ok_wire, |_| {}) => Ok(ok_wire.len());
+        acfg.decode_chunked_with_trailers(ok_wire, |_| {}).unwrap().trailers => ok_trl.as_slice();
+        acfg.decode_chunked_with_trailer_cb(ok_wire, |_| {}, |t| cb_trls.push((t.name.to_vec(), t.value.to_vec()))) => Ok(ok_wire.len());
+        cb_trls => vec![(b"X-Digest".to_vec(), b"sha256=ok".to_vec()), (b"X-Forwarded-Proto".to_vec(), b"https".to_vec()), (b"ETag".to_vec(), b"\"v1\"".to_vec())];
+        ip_res.body(&ip_ok) => b"hello".as_slice(); ip_res.trailers(&ip_ok) => ok_trl.as_slice();
+        acfg.trailer_iter(ok_trl).collect::<Result<Vec<_>, _>>().unwrap().len() => 3;
+        acfg.trailer_iter(ok_trl).fold(0usize, |acc, r| acc + usize::from(r.is_ok())) => 3;
+    );
+    let undeclared_wire = b"5\r\nhello\r\n0\r\nX-Digest: sha256=ok\r\nX-Unexpected: 1\r\n\r\n";
+    let undeclared_trl = b"X-Digest: sha256=ok\r\nX-Unexpected: 1\r\n";
+    for win in [1usize, 7, usize::MAX] {
+        eq!(
+            drive_ch(ok_wire, acfg, win).unwrap() => (b"hello".to_vec(), ok_wire.len(), ok_trl.to_vec());
+            drive_ip(ok_wire, acfg, win).unwrap() => (b"hello".to_vec(), ok_wire.len(), ok_trl.to_vec());
+            drive_ch(undeclared_wire, acfg, win) => Err(E::TrailerNotAllowed);
+            drive_ip(undeclared_wire, acfg, win) => Err(E::TrailerNotAllowed);
+        );
+    }
+    let mut cd_bad = acfg.chunked_decoder();
+    let mut bd_bad = acfg.body_decoder(Framing::Chunked).unwrap();
+    let mut ip_bad = acfg.in_place_chunked_decoder();
+    eq!(
+        validate_trailers_with_allowlist(undeclared_trl, &cfg, &parsed) => Err(E::TrailerNotAllowed);
+        acfg.validate_trailers(undeclared_trl) => Err(E::TrailerNotAllowed);
+        acfg.trailer_iter(undeclared_trl).collect::<Result<Vec<_>, _>>() => Err(E::TrailerNotAllowed);
+        acfg.decode_chunked_with(undeclared_wire, |_| {}) => Err(E::TrailerNotAllowed);
+        acfg.decode_chunked_with_trailers(undeclared_wire, |_| {}) => Err(E::TrailerNotAllowed);
+        acfg.decode_chunked_with_trailer_cb(undeclared_wire, |_| {}, |_| {}) => Err(E::TrailerNotAllowed);
+        acfg.decode_chunked_in_place(&mut undeclared_wire.to_vec()) => Err(E::TrailerNotAllowed);
+        cd_bad.step(undeclared_wire) => Ok(Step::Data { data: b"hello", consumed: 10 });
+        cd_bad.step(&undeclared_wire[10..]) => Err(E::TrailerNotAllowed);
+        cd_bad.step(b"0\r\n\r\n") => Err(E::TrailerNotAllowed);
+        bd_bad.step(undeclared_wire) => Ok(Step::Data { data: b"hello", consumed: 10 });
+        bd_bad.step(&undeclared_wire[10..]) => Err(E::TrailerNotAllowed);
+        bd_bad.is_errored() => true;
+        ip_bad.step(&mut undeclared_wire.to_vec()) => Err(E::TrailerNotAllowed);
+    );
+
+    // Precedence: forbidden trailer > underscore > malformed value > allowlist; overflowed allowlist fails closed.
+    let allow_forb = TrailerAllowlist::try_from_slice(&[b"Content-Length".as_slice(), b"X_Custom"]).unwrap();
+    let fcfg = cfg.with_trailer_allowlist(&allow_forb);
+    let lcfg = lenient.with_trailer_allowlist(&allow_forb);
+    let ocfg = cfg.with_trailer_allowlist(&a16);
+    let ncfg = cfg.with_optional_trailer_allowlist(None);
+    eq!(
+        fcfg.validate_trailers(b"Content-Length: 5\r\n") => Err(E::TrailerFramingHeader);
+        fcfg.validate_trailers(b"X_Custom: 1\r\n") => Err(E::TrailerUnderscore);
+        lcfg.validate_trailers(b"X_Custom: 1\r\n") => Ok(());
+        lcfg.validate_trailers(b"X_Other: 1\r\n") => Err(E::TrailerNotAllowed);
+        acfg.validate_trailers(b"X-Unexpected: a\x01b\r\n") => Err(E::TrailerMalformedValue);
+        ocfg.validate_trailers(b"ETag: \"v1\"\r\n") => Err(E::TrailerNotAllowed);
+        ncfg.validate_trailers(undeclared_trl) => Ok(());
+        ncfg.decode_chunked_with(undeclared_wire, |_| {}) => Ok(undeclared_wire.len());
+    );
+}
