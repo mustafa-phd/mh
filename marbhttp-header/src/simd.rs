@@ -104,7 +104,7 @@ def_items! {
         let (len, ptr) = (b.len(), b.as_ptr());
         #[cfg(target_arch = "x86_64")]
         if len >= 16 {
-            // SAFETY: SSE2 is baseline on x86_64 and all loads are within `0..len`.
+            // SAFETY: SSE2 is baseline on x86_64, `len >= 16`, `i + 16 <= len` in the loop, and `base = len - 16` satisfies `base + 16 == len` with `0 < i - base < 16`.
             unsafe {
                 let (v20, v22, v7f) = (_mm_set1_epi8(0x20), _mm_set1_epi8(b'"' as i8), _mm_set1_epi8(0x7f));
                 while i + 16 <= len {
@@ -719,7 +719,9 @@ def_items! {
     }
     #[cfg(any(all(target_arch = "x86_64", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))), all(target_arch = "x86", not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))))]
     #[cold] #[inline(never)] fn compute_feature_bits() -> u8 {
-        #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+        #[cfg(miri)]
+        { 0 }
+        #[cfg(all(not(miri), any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
         {
             let mut b = (std::is_x86_feature_detected!("sse4.2") as u8)
                 | (((std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2")) as u8) * 2);
@@ -727,7 +729,7 @@ def_items! {
             if (b & 2) != 0 && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512vl") { b |= 4; }
             b
         }
-        #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+        #[cfg(all(not(miri), target_arch = "x86_64", not(feature = "std")))]
         // SAFETY: `cpuid` is always available on x86_64; `_xgetbv(0)` is only called when OSXSAVE (ECX bit 27) and AVX (bit 28) are set.
         unsafe {
             let l1 = __cpuid_count(1, 0);
@@ -743,7 +745,7 @@ def_items! {
             }
             b
         }
-        #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"), all(target_arch = "x86_64", not(feature = "std")))))] { 0 }
+        #[cfg(not(any(miri, all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"), all(target_arch = "x86_64", not(feature = "std")))))] { 0 }
     }
     macro_rules! define_dispatch {
         (@sz $buf:ident, $sm:expr, $bg:expr, ($($arg:ident),*)) => {
@@ -1673,7 +1675,7 @@ def_items! {
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
     unsafe fn blank_search_short_sse2(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
-        // SAFETY: SSE2 is baseline on x86_64, caller guarantees `tot >= 16` and `hs >= 1`, and `at + 16 <= tot`.
+        // SAFETY: SSE2 is baseline on x86_64, caller guarantees `16 <= tot <= buf.len()` and `1 <= hs <= tot`, and `blank_search_tail_loop!` keeps `at + 16 <= tot`.
         unsafe {
             let (cr, lf, ptr, mut bp) = (_mm_set1_epi8(13), _mm_set1_epi8(10), buf.as_ptr(), hs - 1);
             blank_search_tail_loop!(16, 14, u32, 0xFFFF, bp, tot, |at| { let d = _mm_loadu_si128(ptr.add(at) as *const __m128i); ((_mm_movemask_epi8(_mm_cmpeq_epi8(d, cr)) as u32) & 0xFFFF, (_mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u32) & 0xFFFF) });
@@ -1809,7 +1811,7 @@ def_items! {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[cold] #[inline(never)] fn name_eq_ci_cold(hay: &[u8], name: &[u8]) -> bool { name_eq_ci_impl::<false>(hay, name) }
     #[cold] #[inline(never)] unsafe fn trim_leading_ows_slow(ptr: *const u8, mut vs: usize, he: usize) -> usize {
-        // SAFETY: `vs < he <= buf.len()`.
+        // SAFETY: caller guarantees `ptr` is valid for `he` bytes and the loop guards `vs < he`.
         while vs < he && matches!(unsafe { *ptr.add(vs) }, b' ' | b'\t') { vs += 1; }
         vs
     }
@@ -1824,7 +1826,7 @@ def_items! {
         vs
     }
     #[cold] #[inline(never)] unsafe fn trim_trailing_ows_slow(ptr: *const u8, vs: usize, mut ve: usize) -> usize {
-        // SAFETY: `ve > vs` and `ve <= buf.len()`.
+        // SAFETY: caller guarantees `ptr` is valid for `ve` bytes and the loop guards `ve > vs`, so `ve - 1` is in bounds.
         while ve > vs && matches!(unsafe { *ptr.add(ve - 1) }, b' ' | b'\t') { ve -= 1; }
         ve
     }
@@ -2048,7 +2050,7 @@ def_items! {
         if p >= he { return he; }
         if tot >= 16 {
             let at = if p + 16 <= tot { p } else { tot - 16 };
-            // SAFETY: SSE2 is baseline on x86_64 and `at + 16 <= tot`.
+            // SAFETY: SSE2 is baseline on x86_64, `tot >= 16`, `at + 16 <= tot`, and `0 <= p - at < 16`.
             let m = unsafe {
                 let d = _mm_loadu_si128(ptr.add(at) as *const __m128i);
                 (_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d, _mm_set1_epi8(13)), _mm_cmpeq_epi8(d, _mm_set1_epi8(10)))) as u32) >> (p - at)

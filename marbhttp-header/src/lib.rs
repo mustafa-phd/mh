@@ -251,7 +251,7 @@ def_items! {
                                 let c = $fh.count;
                                 let o = core::mem::take(&mut $fs.headers);
                                 debug_assert!(c <= o.len());
-                                // SAFETY: `$disp` initialized `c <= o.len()` headers within `o`.
+                                // SAFETY: `$disp` initialized `c <= o.len()` headers within `o`, and `o` is consumed here.
                                 $fs.headers = unsafe { core::slice::from_raw_parts_mut(o.as_mut_ptr(), c) };
                                 return Ok(Status::Complete(pos));
                             }
@@ -286,7 +286,7 @@ def_items! {
         ("Parsed HTTP request method (e.g. `\"GET\"`).", method: &'buf str, "Parsed HTTP request target/path.", path: &'buf str, "HTTP/1.x minor version (`0` or `1`).", version: u8), false,
         |r, b, _c, h| {
             let ptr = b.as_ptr();
-            // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`.
+            // SAFETY: `$disp` validated `h.method` and `h.path` as in-bounds ASCII spans within `b`, so both slices are valid UTF-8.
             (r.method, r.path, r.version) = (
                 Some(unsafe { simd::ascii_str_unchecked(core::slice::from_raw_parts(ptr.add(h.method.off as usize), h.method.len as usize)) }),
                 Some(unsafe { simd::ascii_str_unchecked(core::slice::from_raw_parts(ptr.add(h.path.off as usize), h.path.len as usize)) }),
@@ -477,7 +477,7 @@ pub mod range {
             }
             let n = 20 - k;
             if dst.len() < n { return None; }
-            // SAFETY: `tmp[k..20]` was fully initialized above and `n <= dst.len()`.
+            // SAFETY: `tmp[k..20]` was fully initialized above, `n <= dst.len()`, and stack-local `tmp` does not overlap `dst`.
             unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr().add(k).cast::<u8>(), dst.as_mut_ptr(), n); }
             Some(n)
         }
@@ -974,7 +974,7 @@ pub mod cond {
             if len <= 32 {
                 let (ap, bp) = (a.as_ptr(), b.as_ptr());
                 if len >= 16 {
-                    // SAFETY: `16 <= len <= 32`, so `[0..8]`, `[8..16]`, `[len-16..len-8]`, `[len-8..len]` are in bounds.
+                    // SAFETY: `16 <= len <= 32` and `a.len() == b.len() == len`, so `[0..8]`, `[8..16]`, `[len-16..len-8]`, and `[len-8..len]` are in bounds for unaligned `u64` reads.
                     return unsafe {
                         core::ptr::read_unaligned(ap as *const u64) == core::ptr::read_unaligned(bp as *const u64)
                             && core::ptr::read_unaligned(ap.add(8) as *const u64) == core::ptr::read_unaligned(bp.add(8) as *const u64)
@@ -983,14 +983,14 @@ pub mod cond {
                     };
                 }
                 if len >= 8 {
-                    // SAFETY: `8 <= len < 16`, so `[0..8]` and `[len-8..len]` are in bounds.
+                    // SAFETY: `8 <= len < 16` and `a.len() == b.len() == len`, so `[0..8]` and `[len-8..len]` are in bounds for unaligned `u64` reads.
                     return unsafe {
                         core::ptr::read_unaligned(ap as *const u64) == core::ptr::read_unaligned(bp as *const u64)
                             && core::ptr::read_unaligned(ap.add(len - 8) as *const u64) == core::ptr::read_unaligned(bp.add(len - 8) as *const u64)
                     };
                 }
                 if len >= 4 {
-                    // SAFETY: `4 <= len < 8`, so `[0..4]` and `[len-4..len]` are in bounds.
+                    // SAFETY: `4 <= len < 8` and `a.len() == b.len() == len`, so `[0..4]` and `[len-4..len]` are in bounds for unaligned `u32` reads.
                     return unsafe {
                         core::ptr::read_unaligned(ap as *const u32) == core::ptr::read_unaligned(bp as *const u32)
                             && core::ptr::read_unaligned(ap.add(len - 4) as *const u32) == core::ptr::read_unaligned(bp.add(len - 4) as *const u32)
@@ -1229,6 +1229,11 @@ pub mod cond {
 }
 
 /// SIMD/SWAR-accelerated zero-copy RFC 9112 §3.2 request-target and RFC 3986 authority parser.
+///
+/// Matches `marbhttp_header_secure::uri` identically, including RFC 3986 §3.2.3 (`port = *DIGIT`)
+/// empty ports in authorities and absolute-form URIs (e.g. `example.com:`, `[::1]:`,
+/// `http://example.com:/x`, which yield `port() == None`), while authority-form request-targets
+/// (e.g. `CONNECT example.com:`) still require an explicit numeric port per RFC 9112 §3.2.3.
 pub mod uri {
     pub use marbhttp_header_secure::uri::{Authority, HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm};
     use marbhttp_header_secure::{ParseError, SecureError, Span};
@@ -1237,6 +1242,9 @@ pub mod uri {
         #[cold] #[inline(never)] fn parse_target_slow(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target) }
         #[cold] #[inline(never)] fn parse_pq_slow(buf: &[u8], span: Span) -> Result<PathAndQuery, SecureError> { marbhttp_header_secure::uri::parse_path_and_query(buf, span) }
         /// Parses and validates an RFC 3986 authority (`Host` header or URI authority) at `span` in `buf`.
+        ///
+        /// Per RFC 3986 §3.2.3 (`port = *DIGIT`), a trailing empty port (e.g. `example.com:` or `[::1]:`)
+        /// is accepted and returns `port() == None`, matching `marbhttp_header_secure::uri::parse_authority`.
         #[inline] pub fn parse_authority(buf: &[u8], span: Span) -> Result<Authority, SecureError> {
             let s = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
             crate::simd::parse_authority_fast(s, span.off).map_or_else(|| parse_authority_slow(buf, span), Ok)
