@@ -13,7 +13,7 @@ use crate::quic::EncryptionLevel;
 use crate::validate::RequestMethod;
 
 compact_items! {
-    #[derive(Clone, Copy, Debug)] pub(crate) struct RequestStreamState { pub(crate) body: BodyTracker, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) awaiting_final_response: bool, pub(crate) informational_count: u32 }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct RequestStreamState { pub(crate) body: BodyTracker, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) awaiting_final_response: bool, pub(crate) is_connect_tunnel: bool, pub(crate) informational_count: u32 }
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) is_trailers: bool }
     #[derive(Clone, Debug, Default)] struct BlockedMetaQueue { queue: VecDeque<BlockedStreamMeta>, counted_unstarted: bool }
     #[derive(Clone, Copy, Debug)] struct PriorityEntry { prio: H3Priority, in_inactive: bool, prev: Option<u64>, next: Option<u64> }
@@ -133,8 +133,8 @@ compact_items! {
         #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>) -> bool {
             let cancelled = qpack.cancel_stream(id);
             self.remove(id, role, false); self.priorities.remove(id); self.remove_blocked(id, false);
-            if cancelled { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(id), decoder_out); }
-            cancelled
+            if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(id), decoder_out); return true; }
+            false
         }
     }
 }
