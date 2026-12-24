@@ -9,6 +9,37 @@ run_step() {
     fi
 }
 
+check_src_file_count() {
+    count=$(find marbhttp-*/src -name '*.rs' | wc -l | tr -d ' ')
+    if [ "$count" -gt 16 ]; then
+        printf '[pre-commit] ERROR: production library .rs file count is %s (max 16)\n' "$count" >&2
+        return 1
+    fi
+}
+
+check_forbidden_attrs() {
+    hits=$(find marbhttp-* bench -name '*.rs' -not -path '*/target/*' -exec grep -HnE '#!?\[(allow\(|ignore(\]| |=|\()|rustfmt::skip\])' {} + || true)
+    if [ -n "$hits" ]; then
+        printf '[pre-commit] ERROR: forbidden attributes (#[allow(...)], #[ignore], #[rustfmt::skip]) found:\n%s\n' "$hits" >&2
+        return 1
+    fi
+}
+
+check_inline_tests() {
+    body_hits=$(find marbhttp-body/src marbhttp-body-secure/src -name '*.rs' -exec grep -HnE '#\[cfg\(.*test' {} + || true)
+    if [ -n "$body_hits" ]; then
+        printf '[pre-commit] ERROR: inline #[cfg(*test*)] found in marbhttp-body*/src:\n%s\n' "$body_hits" >&2
+        return 1
+    fi
+    other_hits=$(find marbhttp-*/src -name '*.rs' -exec grep -HnE '#\[cfg\(.*test' {} + || true)
+    if [ -n "$other_hits" ]; then
+        printf '[pre-commit] NOTE: remaining inline #[cfg(*test*)] outside marbhttp-body*/src (warning only):\n%s\n' "$other_hits"
+    fi
+}
+
+run_step check_src_file_count
+run_step check_forbidden_attrs
+run_step check_inline_tests
 run_step cargo fmt --all -- --check
 run_step rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
 run_step cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure

@@ -94,7 +94,7 @@ macro_rules! define_body_error {
 /// Zero-copy, `no_std`, safe outbound HTTP/1.1 body encoders (chunked transfer-encoding,
 /// Content-Length framing, and unified [`BodyEncoder`]) targeting any [`ByteSink`].
 pub mod encode {
-    use marbhttp_header_secure::{value_control_free, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
+    use marbhttp_header_secure::{value_control_free, ByteSink, SinkOverflow};
 
     use crate::{response_has_no_body, Framing, RequestMethod};
 
@@ -130,16 +130,12 @@ pub mod encode {
     const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
     #[inline(always)]
-    const fn hex_len(mut n: usize) -> usize {
+    const fn hex_len(n: usize) -> usize {
         if n == 0 {
-            return 1;
+            1
+        } else {
+            (usize::BITS - n.leading_zeros()).div_ceil(4) as usize
         }
-        let mut digits = 0usize;
-        while n != 0 {
-            digits += 1;
-            n >>= 4;
-        }
-        digits
     }
 
     #[inline(always)]
@@ -312,6 +308,16 @@ pub mod encode {
         }
     }
 
+    #[inline(always)]
+    fn write_atomic<S: ByteSink + ?Sized, T, E>(out: &mut S, f: impl FnOnce(&mut S) -> Result<T, E>) -> Result<T, E> {
+        let start = out.len();
+        let res = f(out);
+        if res.is_err() {
+            out.truncate(start);
+        }
+        res
+    }
+
     /// Writes a single HTTP/1.1 chunk (`<hex-len>\r\n<data>\r\n`) into `out`.
     ///
     /// An empty `data` slice is a no-op returning `Ok(0)` so callers never accidentally emit a
@@ -325,18 +331,13 @@ pub mod encode {
         let (hdr, pos) = format_chunk_header(data.len());
         let hdr_slice = &hdr[pos as usize..];
         let total = hdr_slice.len().saturating_add(data.len()).saturating_add(2);
-        let start = out.len();
-        out.reserve(total);
-        let res = (|| -> Result<(), SinkOverflow> {
+        write_atomic(out, |out| {
+            out.reserve(total);
             out.try_extend_from_slice(hdr_slice)?;
             out.try_extend_from_slice(data)?;
-            out.try_extend_from_slice(b"\r\n")
-        })();
-        if let Err(e) = res {
-            out.truncate(start);
-            return Err(e.into());
-        }
-        Ok(total)
+            out.try_extend_from_slice(b"\r\n")?;
+            Ok(total)
+        })
     }
 
     /// Writes the terminating empty chunk (`0\r\n\r\n`) with no trailers into `out`.
@@ -358,41 +359,26 @@ pub mod encode {
             return encode_chunk_end(out);
         };
         let start = out.len();
-        let res = (|| -> Result<(), EncodeError> {
+        write_atomic(out, |out| {
             out.reserve(32);
             out.try_extend_from_slice(b"0\r\n")?;
             let mut count = 0usize;
             for (name, value) in core::iter::once(first).chain(iter) {
                 count += 1;
-                if name.is_empty() {
-                    return Err(EncodeError::InvalidTrailerName);
-                }
-                let mut has_us = false;
-                for &b in name {
-                    if !TE_TOKEN_CHARS[b as usize] {
-                        return Err(EncodeError::InvalidTrailerName);
-                    }
-                    has_us |= b == b'_';
-                }
+                let has_us = crate::validate_token_name(name).ok_or(EncodeError::InvalidTrailerName)?;
                 if !value_control_free(value) {
                     return Err(EncodeError::InvalidTrailerValue);
                 }
                 check(count, name, value, has_us)?;
-                let line_len = name.len().saturating_add(value.len()).saturating_add(4);
-                out.reserve(line_len + 2);
+                out.reserve(name.len().saturating_add(value.len()).saturating_add(6));
                 out.try_extend_from_slice(name)?;
                 out.try_extend_from_slice(b": ")?;
                 out.try_extend_from_slice(value)?;
                 out.try_extend_from_slice(b"\r\n")?;
             }
             out.try_extend_from_slice(b"\r\n")?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            out.truncate(start);
-            return Err(e);
-        }
-        Ok(out.len() - start)
+            Ok(out.len() - start)
+        })
     }
 
     /// Writes the terminating chunk (`0\r\n`), validated RFC 9110 trailer lines, and final `\r\n` into `out`.
@@ -419,6 +405,28 @@ pub mod encode {
         }
     }
 
+    macro_rules! impl_encoder_policy {
+        ($name:ident) => {
+            /// Returns a copy of the encoder's policy.
+            #[inline(always)]
+            pub const fn policy(&self) -> P {
+                self.policy
+            }
+            /// Replaces the encoder's policy and returns `self`.
+            #[inline(always)]
+            pub const fn set_policy(mut self, policy: P) -> Self {
+                self.policy = policy;
+                self
+            }
+            /// Writes the terminating chunk and validated trailer lines into `out`, marking the encoder finished.
+            #[inline]
+            pub fn finish_with_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> {
+                let policy = self.policy;
+                self.finish_with_trailers_checked(trailers, out, |n, name, val, has_us| policy.check_trailer(n, name, val, has_us))
+            }
+        };
+    }
+
     /// Stateful, zero-allocation HTTP/1.1 chunked transfer-encoding writer parameterized by [`EncodePolicy`].
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct ChunkedEncoder<P = ()> {
@@ -442,59 +450,40 @@ pub mod encode {
         pub const fn with_policy(policy: P) -> Self {
             Self { payload_written: 0, wire_written: 0, finished: false, policy }
         }
-        /// Returns a copy of the encoder's policy.
-        #[inline(always)]
-        pub const fn policy(&self) -> P {
-            self.policy
-        }
-        /// Replaces the encoder's policy and returns `self`.
-        #[inline(always)]
-        pub const fn set_policy(mut self, policy: P) -> Self {
-            self.policy = policy;
-            self
-        }
+        impl_encoder_policy!(ChunkedEncoder);
         /// Resets the encoder for reuse on a new message while preserving policy.
         #[inline(always)]
         pub fn reset(&mut self) {
             (self.payload_written, self.wire_written, self.finished) = (0, 0, false);
         }
-        /// Returns total unframed payload bytes written so far.
-        #[inline(always)]
-        pub const fn total_payload(&self) -> u64 {
-            self.payload_written
-        }
-        /// Returns total framed wire bytes written so far.
-        #[inline(always)]
-        pub const fn wire_written(&self) -> u64 {
-            self.wire_written
-        }
-        /// Returns `true` once the terminating `0\r\n...\r\n` block has been written.
-        #[inline(always)]
-        pub const fn is_finished(&self) -> bool {
-            self.finished
+        crate::const_getters!(
+            /// Returns total unframed payload bytes written so far.
+            total_payload() -> u64 => |s| s.payload_written;
+            /// Returns total framed wire bytes written so far.
+            wire_written() -> u64 => |s| s.wire_written;
+            /// Returns `true` once the terminating `0\r\n...\r\n` block has been written.
+            is_finished() -> bool => |s| s.finished;
+        );
+        #[inline]
+        fn frame_inner<'a>(&mut self, payload: &'a [u8], is_final: bool) -> Result<VectoredChunk<'a>, EncodeError> {
+            if self.finished {
+                return Err(EncodeError::AlreadyFinished);
+            }
+            let frame = if is_final { VectoredChunk::new_final(payload) } else { VectoredChunk::new(payload) };
+            self.payload_written += payload.len() as u64;
+            self.wire_written += frame.wire_len() as u64;
+            self.finished |= is_final;
+            Ok(frame)
         }
         /// Frames `payload` as a zero-copy [`VectoredChunk`] without copying payload bytes.
         #[inline]
         pub fn frame_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-            if self.finished {
-                return Err(EncodeError::AlreadyFinished);
-            }
-            let frame = VectoredChunk::new(payload);
-            self.payload_written += payload.len() as u64;
-            self.wire_written += frame.wire_len() as u64;
-            Ok(frame)
+            self.frame_inner(payload, false)
         }
         /// Frames the final `payload` coalesced with `0\r\n\r\n` as a zero-copy [`VectoredChunk`], marking the encoder finished.
         #[inline]
         pub fn frame_final_chunk<'a>(&mut self, payload: &'a [u8]) -> Result<VectoredChunk<'a>, EncodeError> {
-            if self.finished {
-                return Err(EncodeError::AlreadyFinished);
-            }
-            let frame = VectoredChunk::new_final(payload);
-            self.payload_written += payload.len() as u64;
-            self.wire_written += frame.wire_len() as u64;
-            self.finished = true;
-            Ok(frame)
+            self.frame_inner(payload, true)
         }
         /// Encodes `data` as one chunk frame into `out`, returning wire bytes written.
         #[inline]
@@ -507,16 +496,19 @@ pub mod encode {
             self.wire_written += n as u64;
             Ok(n)
         }
+        #[inline(always)]
+        fn commit_finish(&mut self, n: usize) -> usize {
+            self.wire_written += n as u64;
+            self.finished = true;
+            n
+        }
         /// Writes the terminating `0\r\n\r\n` frame into `out`, marking the encoder finished.
         #[inline]
         pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EncodeError> {
             if self.finished {
                 return Err(EncodeError::AlreadyFinished);
             }
-            let n = encode_chunk_end(out)?;
-            self.wire_written += n as u64;
-            self.finished = true;
-            Ok(n)
+            Ok(self.commit_finish(encode_chunk_end(out)?))
         }
         /// Writes the terminating chunk and policy-checked trailer lines into `out`, marking the encoder finished.
         #[doc(hidden)]
@@ -528,16 +520,7 @@ pub mod encode {
             if self.finished {
                 return Err(EncodeError::AlreadyFinished);
             }
-            let n = encode_chunk_end_with_trailers_checked(trailers, out, check)?;
-            self.wire_written += n as u64;
-            self.finished = true;
-            Ok(n)
-        }
-        /// Writes the terminating chunk and validated trailer lines into `out`, marking the encoder finished.
-        #[inline]
-        pub fn finish_with_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> {
-            let policy = self.policy;
-            self.finish_with_trailers_checked(trailers, out, |n, name, val, has_us| policy.check_trailer(n, name, val, has_us))
+            Ok(self.commit_finish(encode_chunk_end_with_trailers_checked(trailers, out, check)?))
         }
     }
 
@@ -561,23 +544,14 @@ pub mod encode {
             *self = Self::new(content_length);
         }
 
-        /// Returns the number of payload bytes still expected.
-        #[inline(always)]
-        pub const fn remaining(&self) -> u64 {
-            self.remaining
-        }
-
-        /// Returns total payload bytes written so far.
-        #[inline(always)]
-        pub const fn total_written(&self) -> u64 {
-            self.written
-        }
-
-        /// Returns `true` when all declared `Content-Length` bytes have been written.
-        #[inline(always)]
-        pub const fn is_finished(&self) -> bool {
-            self.remaining == 0
-        }
+        crate::const_getters!(
+            /// Returns the number of payload bytes still expected.
+            remaining() -> u64 => |s| s.remaining;
+            /// Returns total payload bytes written so far.
+            total_written() -> u64 => |s| s.written;
+            /// Returns `true` when all declared `Content-Length` bytes have been written.
+            is_finished() -> bool => |s| s.remaining == 0;
+        );
 
         /// Writes `data` into `out`, rejecting writes that would exceed `Content-Length`.
         #[inline]
@@ -667,17 +641,7 @@ pub mod encode {
                 Err(e) => Err(e),
             }
         }
-        /// Returns a copy of the encoder's policy.
-        #[inline(always)]
-        pub const fn policy(&self) -> P {
-            self.policy
-        }
-        /// Replaces the encoder's policy and returns `self`.
-        #[inline(always)]
-        pub const fn set_policy(mut self, policy: P) -> Self {
-            self.policy = policy;
-            self
-        }
+        impl_encoder_policy!(BodyEncoder);
         /// Resets the encoder for a new `framing` mode while preserving policy.
         #[inline(always)]
         pub fn reset(&mut self, framing: Framing) {
@@ -728,18 +692,12 @@ pub mod encode {
 
         #[inline]
         fn frame_inner<'a>(&mut self, payload: &'a [u8], is_final: bool) -> Result<VectoredChunk<'a>, EncodeError> {
+            if self.is_finished() {
+                return Err(EncodeError::AlreadyFinished);
+            }
             match &mut self.inner {
-                BodyEncoderInner::Chunked(c) => {
-                    if is_final {
-                        c.frame_final_chunk(payload)
-                    } else {
-                        c.frame_chunk(payload)
-                    }
-                }
+                BodyEncoderInner::Chunked(c) => c.frame_inner(payload, is_final),
                 BodyEncoderInner::NoBody { finished } => {
-                    if *finished {
-                        return Err(EncodeError::AlreadyFinished);
-                    }
                     if !payload.is_empty() {
                         return Err(EncodeError::LengthOverflow);
                     }
@@ -747,9 +705,6 @@ pub mod encode {
                     Ok(VectoredChunk::raw(b""))
                 }
                 BodyEncoderInner::ContentLength { enc, finished } => {
-                    if *finished {
-                        return Err(EncodeError::AlreadyFinished);
-                    }
                     let len = payload.len() as u64;
                     if len > enc.remaining {
                         return Err(EncodeError::LengthOverflow);
@@ -757,17 +712,11 @@ pub mod encode {
                     if is_final && len < enc.remaining {
                         return Err(EncodeError::IncompleteBody);
                     }
-                    enc.remaining -= len;
-                    enc.written += len;
-                    *finished |= is_final;
+                    (enc.remaining, enc.written, *finished) = (enc.remaining - len, enc.written + len, *finished | is_final);
                     Ok(VectoredChunk::raw(payload))
                 }
                 BodyEncoderInner::CloseDelimited { written, finished } => {
-                    if *finished {
-                        return Err(EncodeError::AlreadyFinished);
-                    }
-                    *written += payload.len() as u64;
-                    *finished |= is_final;
+                    (*written, *finished) = (*written + payload.len() as u64, *finished | is_final);
                     Ok(VectoredChunk::raw(payload))
                 }
             }
@@ -788,33 +737,24 @@ pub mod encode {
         /// Writes `data` into `out` according to the active [`Framing`] mode, returning wire bytes written.
         #[inline]
         pub fn write<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError> {
+            if self.is_finished() {
+                return Err(EncodeError::AlreadyFinished);
+            }
             match &mut self.inner {
-                BodyEncoderInner::NoBody { finished } => {
-                    if *finished {
-                        Err(EncodeError::AlreadyFinished)
-                    } else if data.is_empty() {
+                BodyEncoderInner::NoBody { .. } => {
+                    if data.is_empty() {
                         Ok(0)
                     } else {
                         Err(EncodeError::LengthOverflow)
                     }
                 }
-                BodyEncoderInner::ContentLength { enc, finished } => {
-                    if *finished {
-                        Err(EncodeError::AlreadyFinished)
-                    } else {
-                        enc.write(data, out)
-                    }
-                }
+                BodyEncoderInner::ContentLength { enc, .. } => enc.write(data, out),
                 BodyEncoderInner::Chunked(c) => c.write_chunk(data, out),
-                BodyEncoderInner::CloseDelimited { written, finished } => {
-                    if *finished {
-                        return Err(EncodeError::AlreadyFinished);
+                BodyEncoderInner::CloseDelimited { written, .. } => {
+                    if !data.is_empty() {
+                        out.try_extend_from_slice(data)?;
+                        *written += data.len() as u64;
                     }
-                    if data.is_empty() {
-                        return Ok(0);
-                    }
-                    out.try_extend_from_slice(data)?;
-                    *written += data.len() as u64;
                     Ok(data.len())
                 }
             }
@@ -823,19 +763,16 @@ pub mod encode {
         /// Finishes the body (writing `0\r\n\r\n` for chunked, or checking `Content-Length` completion).
         #[inline]
         pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EncodeError> {
+            if self.is_finished() {
+                return Err(EncodeError::AlreadyFinished);
+            }
             match &mut self.inner {
                 BodyEncoderInner::Chunked(c) => c.finish(out),
                 BodyEncoderInner::NoBody { finished } | BodyEncoderInner::CloseDelimited { finished, .. } => {
-                    if *finished {
-                        return Err(EncodeError::AlreadyFinished);
-                    }
                     *finished = true;
                     Ok(0)
                 }
                 BodyEncoderInner::ContentLength { enc, finished } => {
-                    if *finished {
-                        return Err(EncodeError::AlreadyFinished);
-                    }
                     enc.finish()?;
                     *finished = true;
                     Ok(0)
@@ -863,15 +800,15 @@ pub mod encode {
                 }
             }
         }
-
-        /// Finishes a chunked body with trailers (or behaves like [`Self::finish`] when `trailers` is empty for non-chunked modes).
-        #[inline]
-        pub fn finish_with_trailers<'a, S: ByteSink + ?Sized>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S) -> Result<usize, EncodeError> {
-            let policy = self.policy;
-            self.finish_with_trailers_checked(trailers, out, |n, name, val, has_us| policy.check_trailer(n, name, val, has_us))
-        }
     }
 }
+
+macro_rules! const_getters {
+    ($($(#[$m:meta])* $name:ident() -> $t:ty => |$s:ident| $body:expr;)*) => {
+        $($(#[$m])* #[inline(always)] pub const fn $name(&self) -> $t { let $s = self; $body })*
+    };
+}
+pub(crate) use const_getters;
 
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -901,6 +838,23 @@ const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n");
 #[inline(always)]
 pub const fn starts_with_crlf(s: &[u8]) -> bool {
     s.len() >= 2 && u16::from_le_bytes([s[0], s[1]]) == CRLF_U16
+}
+
+/// Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`.
+#[doc(hidden)]
+#[inline(always)]
+pub fn validate_token_name(name: &[u8]) -> Option<bool> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut has_us = false;
+    for &b in name {
+        if !TE_TOKEN_CHARS[b as usize] {
+            return None;
+        }
+        has_us |= b == b'_';
+    }
+    Some(has_us)
 }
 
 #[inline(always)]
@@ -1680,6 +1634,11 @@ fn trailers_slice_cb<'a, P: BodyPolicy>(policy: &P, buf: &'a [u8], start: usize,
 }
 
 #[inline(always)]
+fn incomplete_err<const CHK: bool, E: From<BE>>(r: u64, d: u64) -> E {
+    E::from(if CHK && overhead_exceeded(r, d) { BE::OverheadTooLarge } else { BE::Incomplete })
+}
+
+#[inline(always)]
 fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
     buf: &'a [u8], mb: u64, me: usize, st: bool, mut on_data: impl FnMut(&'a [u8]), mut on_empty: impl FnMut(usize) -> Out, mut on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>,
 ) -> Result<Out, E> {
@@ -1690,12 +1649,7 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
         }
         let (sz, after) = match parse_chunk_size_slice(rem, me, st) {
             Ok(v) => v,
-            Err(BE::Incomplete) => {
-                if CHK && overhead_exceeded(buf.len() as u64, mb - rem_max) {
-                    return Err(E::from(BE::OverheadTooLarge));
-                }
-                return Err(E::from(BE::Incomplete));
-            }
+            Err(BE::Incomplete) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)),
             Err(e) => return Err(E::from(e)),
         };
         if sz > rem_max {
@@ -1717,21 +1671,13 @@ fn decode_chunked_driver<'a, const CHK: bool, Out, E: From<BE>>(
             if usize::try_from(sz).is_err() {
                 return Err(E::from(BE::ChunkSizeOverflow));
             }
-            if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max - sz) {
-                return Err(E::from(BE::OverheadTooLarge));
-            }
-            return Err(E::from(BE::Incomplete));
+            return Err(incomplete_err::<CHK, E>((buf.len() - rem.len()) as u64, mb - rem_max - sz));
         }
         let (data, after_data) = rem.split_at(sz as usize);
         on_data(data);
         match consume_crlf(after_data, st) {
             Ok(next) => rem = next,
-            Err(CrlfError::Incomplete) => {
-                if CHK && overhead_exceeded(buf.len() as u64, mb - rem_max) {
-                    return Err(E::from(BE::OverheadTooLarge));
-                }
-                return Err(E::from(BE::Incomplete));
-            }
+            Err(CrlfError::Incomplete) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)),
             Err(CrlfError::Invalid) => return Err(E::from(BE::MissingChunkTerminator)),
         }
     }
@@ -1920,21 +1866,36 @@ impl ChunkedPullCore {
         }
     }
 
+    #[inline(always)]
+    fn finish_trailers_end<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], ts: usize, te: usize, consumed: usize) -> Result<Step<'a>, P::Error> {
+        let nr = self.read.saturating_add(consumed as u64);
+        if overhead_exceeded(nr, self.total) {
+            return Err(P::Error::from(BE::OverheadTooLarge));
+        }
+        (self.trailer_cursor, self.trailer_count, self.remaining, self.read, self.state) = (0, 0, 0, nr, PS::Done);
+        Ok(Step::End { trailers: &buf[ts..te], consumed })
+    }
+
+    #[inline(always)]
+    fn finish_trailers_incomplete<'a, P: BodyPolicy>(&mut self, buf_len: usize, ts: usize, rem: u64) -> Result<Step<'a>, P::Error> {
+        let nr = self.read.saturating_add(ts as u64);
+        if overhead_exceeded(nr.saturating_add((buf_len - ts) as u64), self.total) {
+            return Err(P::Error::from(BE::OverheadTooLarge));
+        }
+        (self.remaining, self.read) = (rem, nr);
+        Ok(Step::Incomplete { consumed: ts })
+    }
+
     #[cold]
     #[inline(never)]
     fn pull_trailers<'a, P: BodyPolicy>(&mut self, policy: &P, buf: &'a [u8], ts: usize) -> Result<Step<'a>, P::Error> {
         let lim = trailer_overhead_limit(self.read.saturating_add(buf.len() as u64), self.total, self.read);
         if self.trailer_cursor == 0 && self.remaining == 0 {
             if let Some((te, consumed)) = policy.scan_trailers_fast(buf, ts, self.trailer_count, lim) {
-                let nr = self.read.saturating_add(consumed as u64);
-                if overhead_exceeded(nr, self.total) {
-                    return Err(P::Error::from(BE::OverheadTooLarge));
-                }
-                (self.trailer_cursor, self.trailer_count, self.remaining, self.read, self.state) = (0, 0, 0, nr, PS::Done);
-                return Ok(Step::End { trailers: &buf[ts..te], consumed });
+                return self.finish_trailers_end::<P>(buf, ts, te, consumed);
             }
         }
-        let (mut pos, mut cnt) = (ts.saturating_add(self.trailer_cursor), self.trailer_count);
+        let (pos, cnt) = (ts.saturating_add(self.trailer_cursor), self.trailer_count);
         let (st, (_, max_line)) = (policy.limits().2, policy.trailer_limits());
         if self.remaining != 0 {
             let s = buf.get(pos..).unwrap_or(&[]);
@@ -1945,49 +1906,34 @@ impl ChunkedPullCore {
                 if s.len() > max_line {
                     return Err(P::Error::from(BE::MalformedTrailer));
                 }
-                let nr = self.read.saturating_add(ts as u64);
-                if overhead_exceeded(nr.saturating_add((buf.len() - ts) as u64), self.total) {
-                    return Err(P::Error::from(BE::OverheadTooLarge));
-                }
-                (self.remaining, self.read) = (lim_s.len() as u64, nr);
-                return Ok(Step::Incomplete { consumed: ts });
+                return self.finish_trailers_incomplete::<P>(buf.len(), ts, lim_s.len() as u64);
             }
             let er = from + rel;
             match consume_crlf(&s[er..], st) {
                 Ok(_) => self.remaining = 0,
-                Err(CrlfError::Incomplete) => {
-                    let nr = self.read.saturating_add(ts as u64);
-                    if overhead_exceeded(nr.saturating_add((buf.len() - ts) as u64), self.total) {
-                        return Err(P::Error::from(BE::OverheadTooLarge));
-                    }
-                    (self.remaining, self.read) = (er as u64, nr);
-                    return Ok(Step::Incomplete { consumed: ts });
-                }
+                Err(CrlfError::Incomplete) => return self.finish_trailers_incomplete::<P>(buf.len(), ts, er as u64),
                 Err(CrlfError::Invalid) => return Err(P::Error::from(BE::MalformedTrailer)),
             }
         }
-        let (done, npos, ncnt) = scan_trailers(policy, buf, pos, cnt, lim, noop_trailer)?;
-        (pos, cnt) = (npos, ncnt);
+        let (done, pos, cnt) = scan_trailers(policy, buf, pos, cnt, lim, noop_trailer)?;
         match done {
-            Some((te, consumed)) => {
-                let nr = self.read.saturating_add(consumed as u64);
-                if overhead_exceeded(nr, self.total) {
-                    return Err(P::Error::from(BE::OverheadTooLarge));
-                }
-                (self.trailer_cursor, self.trailer_count, self.remaining, self.read, self.state) = (0, 0, 0, nr, PS::Done);
-                Ok(Step::End { trailers: &buf[ts..te], consumed })
-            }
+            Some((te, consumed)) => self.finish_trailers_end::<P>(buf, ts, te, consumed),
             None => {
-                let nr = self.read.saturating_add(ts as u64);
-                if overhead_exceeded(nr.saturating_add((buf.len() - ts) as u64), self.total) {
-                    return Err(P::Error::from(BE::OverheadTooLarge));
-                }
                 let rem = buf.get(pos..).unwrap_or(&[]);
                 let scanned = if rem.is_empty() || rem[0] == b'\r' || rem[0] == b'\n' { 0 } else { rem.len().min(max_line.saturating_add(1)) - usize::from(rem.last() == Some(&b'\r')) };
-                (self.trailer_cursor, self.trailer_count, self.remaining, self.read) = (pos - ts, cnt, scanned as u64, nr);
-                Ok(Step::Incomplete { consumed: ts })
+                (self.trailer_cursor, self.trailer_count) = (pos - ts, cnt);
+                self.finish_trailers_incomplete::<P>(buf.len(), ts, scanned as u64)
             }
         }
+    }
+
+    #[inline(always)]
+    fn pull_trailers_in_place<P: BodyPolicy>(&mut self, policy: &P, b: &[u8], w: usize, read: usize, ds: usize) -> Result<InPlaceStep, P::Error> {
+        Ok(match self.pull_trailers(policy, &b[read..], ds - read)? {
+            Step::End { trailers, consumed } => InPlaceStep::End { written: w, consumed: read + consumed, trailers_start: ds, trailers_end: ds + trailers.len() },
+            Step::Incomplete { consumed } => InPlaceStep::Incomplete { written: w, consumed: read + consumed },
+            Step::Data { .. } => unreachable!(),
+        })
     }
 
     #[cold]
@@ -2000,11 +1946,7 @@ impl ChunkedPullCore {
     #[inline(never)]
     fn in_place_enter_cold<P: BodyPolicy>(&mut self, b: &[u8], policy: &P) -> Result<InPlaceStep, P::Error> {
         match self.state {
-            PS::Trailers => Ok(match self.pull_trailers(policy, b, 0)? {
-                Step::End { trailers, consumed } => InPlaceStep::End { written: 0, consumed, trailers_start: 0, trailers_end: trailers.len() },
-                Step::Incomplete { consumed } => InPlaceStep::Incomplete { written: 0, consumed },
-                Step::Data { .. } => unreachable!(),
-            }),
+            PS::Trailers => self.pull_trailers_in_place(policy, b, 0, 0, 0),
             PS::Done => Ok(InPlaceStep::End { written: 0, consumed: 0, trailers_start: 0, trailers_end: 0 }),
             _ => unreachable!(),
         }
@@ -2258,11 +2200,7 @@ impl ChunkedPullCore {
                     return Ok(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() });
                 }
                 set!(read = base + read as u64, total = tot, trailer_cursor = 0, trailer_count = 0, remaining = 0, state = PS::Trailers);
-                return Ok(match self.pull_trailers(policy, &buf[read..], ds - read)? {
-                    Step::End { trailers, consumed } => InPlaceStep::End { written: w, consumed: read + consumed, trailers_start: ds, trailers_end: ds + trailers.len() },
-                    Step::Incomplete { consumed } => InPlaceStep::Incomplete { written: w, consumed: read + consumed },
-                    Step::Data { .. } => unreachable!(),
-                });
+                return self.pull_trailers_in_place(policy, buf, w, read, ds);
             }
             let av = len - ds;
             if sz > av as u64 {
@@ -2270,10 +2208,7 @@ impl ChunkedPullCore {
                     return Err(P::Error::from(BE::ChunkSizeOverflow));
                 }
                 if ONESHOT {
-                    if CHK && overhead_exceeded(ds as u64, mb - rem_max) {
-                        return Err(P::Error::from(BE::OverheadTooLarge));
-                    }
-                    return Err(P::Error::from(BE::Incomplete));
+                    return Err(incomplete_err::<CHK, P::Error>(ds as u64, mb - rem_max));
                 }
                 if av > 0 && ds != w {
                     buf.copy_within(ds..len, w);
@@ -2403,9 +2338,18 @@ fn framing_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: 
     framing_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, default, allow_te_list, max_body)
 }
 
+const UNBOUNDED_FRAMING_CFG: BodyConfig = BodyConfig::new().with_max_body(u64::MAX);
+
+#[inline(always)]
+fn wrap_response_framing(code: u16, method: RequestMethod, max_body: u64, f: impl FnOnce(u64) -> R<Framing>) -> R<Framing> {
+    let no_body = response_has_no_body(code, method);
+    let res = f(if no_body { u64::MAX } else { max_body })?;
+    Ok(if no_body { Framing::NoBody } else { res })
+}
+
 /// Determines HTTP request body framing from a parsed fixed-capacity span [`RequestN`].
 pub fn framing_from_request<const N: usize>(b: &[u8], r: &RequestN<N>) -> R<Framing> {
-    framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::NoBody, false, u64::MAX)
+    framing_from_request_with_config(b, r, &UNBOUNDED_FRAMING_CFG)
 }
 
 /// Determines HTTP request body framing from a parsed fixed-capacity span [`RequestN`] under `cfg`.
@@ -2415,20 +2359,18 @@ pub fn framing_from_request_with_config<const N: usize>(b: &[u8], r: &RequestN<N
 
 /// Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`] and request method.
 pub fn framing_from_response<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod) -> R<Framing> {
-    let f = framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::CloseDelimited, false, u64::MAX)?;
-    Ok(if response_has_no_body(r.code, m) { Framing::NoBody } else { f })
+    framing_from_response_with_config(b, r, m, &UNBOUNDED_FRAMING_CFG)
 }
 
 /// Determines HTTP response body framing from a parsed fixed-capacity span [`ResponseN`], request method, and `cfg`.
 pub fn framing_from_response_with_config<const N: usize>(b: &[u8], r: &ResponseN<N>, m: RequestMethod, cfg: &BodyConfig) -> R<Framing> {
-    let no_body = response_has_no_body(r.code, m);
-    let f = framing_from_span_headers_inner(b, r.headers.get(..r.count).ok_or(BE::Incomplete)?, r.version, Framing::CloseDelimited, cfg.allow_te_list, if no_body { u64::MAX } else { cfg.max_body })?;
-    Ok(if no_body { Framing::NoBody } else { f })
+    let hdrs = r.headers.get(..r.count).ok_or(BE::Incomplete)?;
+    wrap_response_framing(r.code, m, cfg.max_body, |lim| framing_from_span_headers_inner(b, hdrs, r.version, Framing::CloseDelimited, cfg.allow_te_list, lim))
 }
 
 /// Determines HTTP body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, and fallback `default`.
 pub fn framing_from_headers(headers: &[SliceHeader<'_>], version: u8, default: Framing) -> R<Framing> {
-    framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, default, false, u64::MAX)
+    framing_from_headers_with_config(headers, version, default, &UNBOUNDED_FRAMING_CFG)
 }
 
 /// Determines HTTP body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, fallback `default`, and `cfg`.
@@ -2438,7 +2380,7 @@ pub fn framing_from_headers_with_config(headers: &[SliceHeader<'_>], version: u8
 
 /// Determines HTTP request body framing from a dynamic header slice (`&[Header]`) and HTTP minor `version`.
 pub fn framing_from_request_headers(headers: &[SliceHeader<'_>], version: u8) -> R<Framing> {
-    framing_from_headers(headers, version, Framing::NoBody)
+    framing_from_headers_with_config(headers, version, Framing::NoBody, &UNBOUNDED_FRAMING_CFG)
 }
 
 /// Determines HTTP request body framing from a dynamic header slice (`&[Header]`), HTTP minor `version`, and `cfg`.
@@ -2448,20 +2390,17 @@ pub fn framing_from_request_headers_with_config(headers: &[SliceHeader<'_>], ver
 
 /// Determines HTTP response body framing from a dynamic header slice (`&[Header]`), `version`, status `code`, and `method`.
 pub fn framing_from_response_headers(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod) -> R<Framing> {
-    let f = framing_from_headers(headers, version, Framing::CloseDelimited)?;
-    Ok(if response_has_no_body(code, method) { Framing::NoBody } else { f })
+    framing_from_response_headers_with_config(headers, version, code, method, &UNBOUNDED_FRAMING_CFG)
 }
 
 /// Determines HTTP response body framing from a dynamic header slice (`&[Header]`), `version`, status `code`, `method`, and `cfg`.
 pub fn framing_from_response_headers_with_config(headers: &[SliceHeader<'_>], version: u8, code: u16, method: RequestMethod, cfg: &BodyConfig) -> R<Framing> {
-    let no_body = response_has_no_body(code, method);
-    let f = framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, Framing::CloseDelimited, cfg.allow_te_list, if no_body { u64::MAX } else { cfg.max_body })?;
-    Ok(if no_body { Framing::NoBody } else { f })
+    wrap_response_framing(code, method, cfg.max_body, |lim| framing_from_pairs(headers.iter().map(|h| Ok((h.name.as_bytes(), h.value))), version, Framing::CloseDelimited, cfg.allow_te_list, lim))
 }
 
 /// Determines HTTP body framing from a raw buffer and dynamic `&[span::Header]` slice.
 pub fn framing_from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing) -> R<Framing> {
-    framing_from_span_headers_inner(buf, headers, version, default, false, u64::MAX)
+    framing_from_span_headers_with_config(buf, headers, version, default, &UNBOUNDED_FRAMING_CFG)
 }
 
 /// Determines HTTP body framing from a raw buffer, dynamic `&[span::Header]` slice, and `cfg`.
@@ -2508,38 +2447,42 @@ pub fn decode_chunked_in_place_policy<P: BodyPolicy>(buf: &mut [u8], policy: &P)
     }
 }
 
-/// Buffered Content-Length decode: returns the first `content_length` bytes without copying.
-#[inline(always)]
-pub fn decode_cl<'a>(buf: &'a [u8], cl: u64, c: &BodyConfig) -> R<&'a [u8]> {
-    decode_cl_with_policy(buf, cl, c)
+#[doc(hidden)]
+#[macro_export]
+macro_rules! define_decode_wrappers {
+    ($cfg:ty, $err:ty, $cl:ident, $ch:ident, $cht:ident, $chcb:ident, $chip:ident) => {
+        /// Buffered Content-Length decode: returns the first `content_length` bytes without copying.
+        #[inline(always)]
+        pub fn $cl<'a>(buf: &'a [u8], cl: u64, c: &$cfg) -> Result<&'a [u8], $err> {
+            $crate::decode_cl_with_policy(buf, cl, c)
+        }
+        /// Buffered chunked decode: invokes `f` per chunk slice and returns total consumed bytes.
+        #[inline(always)]
+        pub fn $ch<F: FnMut(&[u8])>(buf: &[u8], c: &$cfg, f: F) -> Result<usize, $err> {
+            $crate::decode_chunked_with_policy(buf, c, f)
+        }
+        /// Buffered chunked decode returning total `consumed` bytes and raw `trailers` slice.
+        #[inline(always)]
+        pub fn $cht<'a, F: FnMut(&'a [u8])>(buf: &'a [u8], c: &$cfg, f: F) -> Result<$crate::DecodedChunked<'a>, $err> {
+            $crate::decode_chunked_with_trailers_policy(buf, c, f)
+        }
+        /// Single-pass buffered chunked decode invoking `f` per chunk slice and `on_trailer` per parsed [`Trailer`].
+        #[inline(always)]
+        pub fn $chcb<'a, F: FnMut(&'a [u8]), T: FnMut($crate::Trailer<'a>)>(buf: &'a [u8], c: &$cfg, f: F, on_trailer: T) -> Result<usize, $err> {
+            $crate::decode_chunked_with_trailer_cb_policy(buf, c, f, on_trailer)
+        }
+        /// One-shot in-place chunked decoder compacting payloads into `&buf[..decoded_len]` while preserving trailers and pipelined bytes.
+        #[inline(always)]
+        pub fn $chip(buf: &mut [u8], c: &$cfg) -> Result<$crate::InPlaceDecoded, $err> {
+            $crate::decode_chunked_in_place_policy(buf, c)
+        }
+    };
 }
+
+define_decode_wrappers!(BodyConfig, BodyError, decode_cl, decode_chunked_with, decode_chunked_with_trailers, decode_chunked_with_trailer_cb, decode_chunked_in_place);
 
 /// Alias for [`decode_cl`].
 pub use self::decode_cl as cl_slice;
-
-/// Buffered chunked decode: invokes `f` per chunk slice and returns total consumed bytes.
-#[inline(always)]
-pub fn decode_chunked_with<F: FnMut(&[u8])>(buf: &[u8], c: &BodyConfig, f: F) -> R<usize> {
-    decode_chunked_with_policy(buf, c, f)
-}
-
-/// Buffered chunked decode returning total `consumed` bytes and raw `trailers` slice.
-#[inline(always)]
-pub fn decode_chunked_with_trailers<'a, F: FnMut(&'a [u8])>(buf: &'a [u8], c: &BodyConfig, f: F) -> R<DecodedChunked<'a>> {
-    decode_chunked_with_trailers_policy(buf, c, f)
-}
-
-/// Single-pass buffered chunked decode invoking `f` per chunk slice and `on_trailer` per parsed [`Trailer`].
-#[inline(always)]
-pub fn decode_chunked_with_trailer_cb<'a, F: FnMut(&'a [u8]), T: FnMut(Trailer<'a>)>(buf: &'a [u8], c: &BodyConfig, f: F, on_trailer: T) -> R<usize> {
-    decode_chunked_with_trailer_cb_policy(buf, c, f, on_trailer)
-}
-
-/// One-shot in-place chunked decoder compacting payloads into `&buf[..decoded_len]` while preserving trailers and pipelined bytes.
-#[inline(always)]
-pub fn decode_chunked_in_place(buf: &mut [u8], c: &BodyConfig) -> R<InPlaceDecoded> {
-    decode_chunked_in_place_policy(buf, c)
-}
 
 macro_rules! define_chunked_wrapper {
     ($(#[$m:meta])* $name:ident) => {
@@ -2636,26 +2579,16 @@ impl<P: BodyPolicy> ClDecoder<P> {
             Ok(())
         }
     }
-    /// Returns remaining unread body bytes.
-    #[inline(always)]
-    pub const fn remaining(&self) -> u64 {
-        self.remaining
-    }
-    /// Returns total decoded payload bytes emitted so far.
-    #[inline(always)]
-    pub const fn total_decoded(&self) -> u64 {
-        self.total
-    }
-    /// Returns total wire bytes consumed so far.
-    #[inline(always)]
-    pub const fn wire_read(&self) -> u64 {
-        self.total
-    }
-    /// Returns `true` when all expected bytes have been decoded.
-    #[inline(always)]
-    pub const fn is_done(&self) -> bool {
-        self.remaining == 0
-    }
+    const_getters!(
+        /// Returns remaining unread body bytes.
+        remaining() -> u64 => |s| s.remaining;
+        /// Returns total decoded payload bytes emitted so far.
+        total_decoded() -> u64 => |s| s.total;
+        /// Returns total wire bytes consumed so far.
+        wire_read() -> u64 => |s| s.total;
+        /// Returns `true` when all expected bytes have been decoded.
+        is_done() -> bool => |s| s.remaining == 0;
+    );
     /// Verifies that all expected Content-Length bytes were received before EOF.
     #[inline(always)]
     pub fn finish_eof(&mut self) -> Result<(), P::Error> {
@@ -2700,21 +2633,14 @@ impl<P: BodyPolicy> CloseDelimitedDecoder<P> {
     pub fn reset(&mut self) {
         (self.total, self.done) = (0, false);
     }
-    /// Returns total decoded payload bytes emitted so far.
-    #[inline(always)]
-    pub const fn total_decoded(&self) -> u64 {
-        self.total
-    }
-    /// Returns total wire bytes consumed so far.
-    #[inline(always)]
-    pub const fn wire_read(&self) -> u64 {
-        self.total
-    }
-    /// Returns `true` after [`Self::finish_eof`] has been called.
-    #[inline(always)]
-    pub const fn is_done(&self) -> bool {
-        self.done
-    }
+    const_getters!(
+        /// Returns total decoded payload bytes emitted so far.
+        total_decoded() -> u64 => |s| s.total;
+        /// Returns total wire bytes consumed so far.
+        wire_read() -> u64 => |s| s.total;
+        /// Returns `true` after [`Self::finish_eof`] has been called.
+        is_done() -> bool => |s| s.done;
+    );
     /// Marks the close-delimited body complete on connection EOF.
     #[inline(always)]
     pub fn finish_eof(&mut self) -> Result<(), P::Error> {
@@ -2786,22 +2712,22 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     /// Verifies end-of-stream state on connection EOF (or completes a close-delimited body).
     #[inline(always)]
     pub fn finish_eof(&mut self) -> Result<(), P::Error> {
-        match &mut self.inner {
-            BodyDecoderInner::NoBody => Ok(()),
-            BodyDecoderInner::CloseDelimited(c) => c.finish_eof(),
-            BodyDecoderInner::ContentLength(c) => {
-                let res = c.finish_eof();
-                if res.is_err() {
-                    self.errored = true;
+        let res = match &mut self.inner {
+            BodyDecoderInner::NoBody => return Ok(()),
+            BodyDecoderInner::CloseDelimited(c) => return c.finish_eof(),
+            BodyDecoderInner::ContentLength(c) => c.finish_eof(),
+            BodyDecoderInner::Chunked(c) => {
+                if c.is_done() {
+                    Ok(())
+                } else {
+                    Err(P::Error::from(BE::Incomplete))
                 }
-                res
             }
-            BodyDecoderInner::Chunked(c) if !c.is_done() => {
-                self.errored = true;
-                Err(P::Error::from(BE::Incomplete))
-            }
-            BodyDecoderInner::Chunked(_) => Ok(()),
+        };
+        if res.is_err() {
+            self.errored = true;
         }
+        res
     }
 
     /// Returns `true` if a decoding or EOF error has occurred since creation or last [`Self::reset`].
@@ -2833,13 +2759,8 @@ impl<P: BodyPolicy> BodyDecoder<P> {
         loop {
             match self.step(&buf[pos..limit])? {
                 Step::End { consumed, .. } => return Ok(DrainStep::Done { consumed: pos + consumed }),
-                Step::Data { consumed, .. } => {
-                    pos += consumed;
-                    if consumed == 0 {
-                        return Ok(if pos >= max_wire_bytes { DrainStep::LimitExceeded { consumed: pos } } else { DrainStep::Incomplete { consumed: pos } });
-                    }
-                }
-                Step::Incomplete { consumed } => {
+                Step::Data { consumed, .. } if consumed != 0 => pos += consumed,
+                Step::Data { consumed, .. } | Step::Incomplete { consumed } => {
                     pos += consumed;
                     return Ok(if pos >= max_wire_bytes { DrainStep::LimitExceeded { consumed: pos } } else { DrainStep::Incomplete { consumed: pos } });
                 }
@@ -2970,6 +2891,19 @@ pub fn decide_framing<E: From<BE>>(cl: Option<u64>, ch: bool, default: Framing) 
     }
 }
 
+#[doc(hidden)]
+#[inline]
+pub fn decide_response_framing<E: From<BE>>(cl: Option<u64>, ch: bool, st: u16, m: RequestMethod) -> Result<Framing, E> {
+    if !(100..=999).contains(&st) {
+        return Err(E::from(BE::FramingConflict));
+    }
+    let f = decide_framing(cl, ch, Framing::CloseDelimited)?;
+    if matches!(m, RequestMethod::Connect) && (200..300).contains(&st) && (cl.is_some() || ch) {
+        return Err(E::from(BE::FramingConflict));
+    }
+    Ok(if response_has_no_body(st, m) { Framing::NoBody } else { f })
+}
+
 impl<P: BodyPolicy> BodyDecoder<P> {
     /// Constructs a [`BodyDecoder`] from a validated [`SecureOutcome`].
     #[inline]
@@ -2980,14 +2914,7 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     /// Constructs a [`BodyDecoder`] from a validated [`SecureResponseOutcome`] and originating [`RequestMethod`].
     #[inline]
     pub fn from_secure_response_outcome(o: &SecureResponseOutcome, m: RequestMethod, cfg: P) -> Result<Self, P::Error> {
-        if !(100..=999).contains(&o.code) {
-            return Err(P::Error::from(BE::FramingConflict));
-        }
-        let f = decide_framing(o.content_length, o.is_chunked, Framing::CloseDelimited)?;
-        if matches!(m, RequestMethod::Connect) && (200..300).contains(&o.code) && (o.content_length.is_some() || o.is_chunked) {
-            return Err(P::Error::from(BE::FramingConflict));
-        }
-        Self::new(if response_has_no_body(o.code, m) { Framing::NoBody } else { f }, cfg)
+        Self::new(decide_response_framing(o.content_length, o.is_chunked, o.code, m)?, cfg)
     }
 
     /// Constructs a [`BodyDecoder`] from request headers (`&[Header]` or raw `(name, value)` pairs) under `cfg`.
