@@ -165,4 +165,29 @@ compact_items! {
             Ok(())
         })
     }
+    #[inline(always)] fn is_sensitive_header_name(n: &[u8]) -> bool {
+        match n.len() { 6 => n == b"cookie", 10 => n == b"set-cookie", 13 => n == b"authorization", 19 => n == b"proxy-authorization", _ => false }
+    }
+    #[inline(always)] fn effective_mode(n: &[u8], m: IndexingMode) -> IndexingMode { if m == IndexingMode::WithoutIndexing && is_sensitive_header_name(n) { IndexingMode::NeverIndexed } else { m } }
+    #[inline] pub(crate) fn encode_headers_modes(hpack: &mut HpackEncoder, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) {
+        if headers.iter().any(|&(n, _, m)| m == IndexingMode::WithoutIndexing && is_sensitive_header_name(n)) {
+            for &(n, v, m) in headers { hpack.encode_header_with_mode(n, v, effective_mode(n, m), out); }
+        } else {
+            hpack.encode_headers_with_modes(headers, out);
+        }
+    }
+    #[cold] #[inline(never)] pub(crate) fn encode_headers_modes_stateless(hpack: &HpackEncoder, headers: &[(&[u8], &[u8], IndexingMode)], out: &mut Vec<u8>) {
+        if !headers.iter().any(|&(n, _, m)| m == IndexingMode::WithoutIndexing && is_sensitive_header_name(n)) {
+            hpack.encode_headers_with_modes_stateless(headers, out);
+            return;
+        }
+        if headers.len() <= 32 {
+            let mut stack = [(b"".as_slice(), b"".as_slice(), IndexingMode::Indexed); 32];
+            for (dst, &(n, v, m)) in stack.iter_mut().zip(headers.iter()) { *dst = (n, v, effective_mode(n, m)); }
+            hpack.encode_headers_with_modes_stateless(&stack[..headers.len()], out);
+        } else {
+            let upgraded: Vec<_> = headers.iter().map(|&(n, v, m)| (n, v, effective_mode(n, m))).collect();
+            hpack.encode_headers_with_modes_stateless(&upgraded, out);
+        }
+    }
 }

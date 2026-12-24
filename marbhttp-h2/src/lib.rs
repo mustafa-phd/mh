@@ -179,7 +179,7 @@ compact_items! {
     }
 }
 
-pub use conn::{H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
+pub use conn::{ActiveStreams, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
     encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority, CLIENT_PREFACE,
