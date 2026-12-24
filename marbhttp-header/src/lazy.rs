@@ -9,8 +9,8 @@
 //! assert_eq!(get_header_checked(raw, &head, b"x-trace").unwrap().unwrap().as_slice(raw), b"42");
 //! ```
 use crate::span::{Error, Header, Span};
-use crate::{def_items, ensure, uri};
-use marbhttp_header_secure::{classify_known_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader, SecureError};
+use crate::{def_items, ensure};
+use marbhttp_header_secure::{classify_known_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader};
 
 def_items! {
     /// Parsed request line and byte bounds of the raw header block for lazy lookup.
@@ -129,28 +129,18 @@ def_items! {
             }
             return Ok((idx, &out[..cnt]));
         }
-        let (sl, mut pos, mut slot, mut idx) = (&buf[..he], hs, 0usize, HeaderIndex::empty());
-        while pos < he {
-            ensure!(!matches!(sl[pos], b' ' | b'\t'), Error::Invalid);
-            let crate::simd::SwarNameScan::Colon(cp) = crate::simd::swar_name_scan(sl, pos) else { return Err(Error::Invalid) };
-            ensure!(cp != pos, Error::Invalid);
-            let crate::simd::SwarValueScan::Eol(le, cr) = crate::simd::swar_value_scan(sl, cp + 1) else { return Err(Error::Invalid) };
-            ensure!(!cr || (le + 1 < he && sl[le + 1] == b'\n'), Error::Invalid);
+        let (sl, mut slot, mut idx) = (&buf[..he], 0usize, HeaderIndex::empty());
+        crate::simd::for_each_checked_header_swar(sl, hs, |name, value| {
             ensure!(slot < out.len(), Error::TooManyHeaders);
-            out[slot] = Header { name: Span { off: pos as u32, len: (cp - pos) as u32 }, value: crate::simd::trim_header_value_span(sl, cp + 1, le) };
-            if let Some(kh) = classify_known_header(&sl[pos..cp]) { idx.record_slot(kh, slot); }
+            out[slot] = Header { name, value };
+            if let Some(kh) = classify_known_header(name.as_slice(sl)) { idx.record_slot(kh, slot); }
             slot += 1;
-            pos = le + 1 + usize::from(cr);
-        }
+            Ok(())
+        })?;
         Ok((idx, &out[..slot]))
     }
     impl LazyHead {
-        /// Returns the typed HTTP [`Method`](crate::Method) if `self.method` is a standard HTTP method.
-        #[inline] pub fn method_enum(&self, buf: &[u8]) -> Option<crate::Method> { self.method.get(buf).and_then(crate::Method::from_bytes) }
-        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] using strict RFC 3986 rules.
-        #[inline] pub fn parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target(buf, self.path) }
-        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] with configurable browser-target leniency.
-        #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+        crate::impl_req_target_methods!();
         /// Builds a stack-allocated [`HeaderIndex`] over this lazy head's header block.
         #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { build_header_index(buf, self) }
         /// Scans this lazy head's header block into `out` and returns `(HeaderIndex, active_headers)` for O(1) lookups.

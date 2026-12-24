@@ -97,20 +97,10 @@ def_items! {
     #[cold] #[inline(never)] fn clear_headers_tail(s: &mut [Header]) { s.fill(Header::default()); }
     def_msg_types!(RequestHead, RequestN, Request, reset_request, reset_request_head, ("Span of the HTTP request method.", method: Span = Span::default(), "Span of the HTTP request target/path.", path: Span = Span::default(), "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (method_slice: method, path_slice: path));
     impl RequestHead {
-        /// Returns the typed HTTP [`Method`](crate::Method) if `self.method` is a standard HTTP method.
-        #[inline] pub fn method_enum(&self, buf: &[u8]) -> Option<crate::Method> { self.method.get(buf).and_then(crate::Method::from_bytes) }
-        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] using strict RFC 3986 rules.
-        #[inline] pub fn parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target(buf, self.path) }
-        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] with configurable browser-target leniency.
-        #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+        crate::impl_req_target_methods!();
     }
     impl<const N: usize> RequestN<N> {
-        /// Returns the typed HTTP [`Method`](crate::Method) if `self.method` is a standard HTTP method.
-        #[inline] pub fn method_enum(&self, buf: &[u8]) -> Option<crate::Method> { self.method.get(buf).and_then(crate::Method::from_bytes) }
-        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] using strict RFC 3986 rules.
-        #[inline] pub fn parse_target(&self, buf: &[u8]) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target(buf, self.path) }
-        /// Parses `self.path` into a zero-copy [`uri::ParsedTarget`] with configurable browser-target leniency.
-        #[inline] pub fn parse_target_with_browser(&self, buf: &[u8], allow_browser_target: bool) -> Result<uri::ParsedTarget, SecureError> { uri::parse_target_with_browser(buf, self.path, allow_browser_target) }
+        crate::impl_req_target_methods!();
         /// Finds the first `Host` header span and parses it into a zero-copy [`uri::Authority`].
         #[inline] pub fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> {
             let h = self.headers_slice().iter().find(|h| {
@@ -350,7 +340,7 @@ pub mod diagnostic {
         fn skip_sp(b: &[u8], mut p: usize, multi: bool) -> usize { while multi && b.get(p) == Some(&b' ') { p += 1; } p }
         pub(crate) fn scalar_req_line(b: &[u8], multi: bool, utf8: bool) -> Result<(Span, Span, u8, usize), DiagOutcome> {
             let (mut p, mut sp) = (leading_empty(b)?, [Span::default(); 2]);
-            let path_ok: fn(u8) -> bool = if utf8 { |c| crate::URI_MAP[c as usize] } else { |c| (33..=126).contains(&c) };
+            let path_ok: fn(u8) -> bool = if utf8 { |c| c >= 0x21 && c != 0x7f } else { |c| (33..=126).contains(&c) };
             for (i, (k, ok)) in [(SyntaxErrorKind::Method, (|c| crate::TOKEN_MAP[c as usize]) as fn(u8) -> bool), (SyntaxErrorKind::Path, path_ok)].into_iter().enumerate() {
                 let st = p;
                 loop {
@@ -559,13 +549,13 @@ def_items! {
     #[inline(always)] fn match_known_method_from_w4(buf: &[u8], pos: usize, w4: u32) -> Option<(usize, usize, u8)> {
         const PUT: u32 = u32::from_le_bytes(*b"PUT "); const POST: u32 = u32::from_le_bytes(*b"POST"); const HEAD: u32 = u32::from_le_bytes(*b"HEAD"); const DELE: u32 = u32::from_le_bytes(*b"DELE");
         const PATC: u32 = u32::from_le_bytes(*b"PATC"); const TRAC: u32 = u32::from_le_bytes(*b"TRAC"); const OPTI: u32 = u32::from_le_bytes(*b"OPTI"); const CONN: u32 = u32::from_le_bytes(*b"CONN");
+        if w4 == PUT { return Some((3, 4, HeadMeta::METHOD_PUT)); }
         let rem = buf.len() - pos;
         if rem >= 8 {
             let w8 = crate::simd::read_le_u64(buf, pos);
             return match w4 {
                 POST if (w8 & 0x0000_00FF_FFFF_FFFF) == u64::from_le_bytes(*b"POST \0\0\0") => Some((4, 5, HeadMeta::METHOD_POST)),
                 HEAD if (w8 & 0x0000_00FF_FFFF_FFFF) == u64::from_le_bytes(*b"HEAD \0\0\0") => Some((4, 5, HeadMeta::METHOD_HEAD)),
-                PUT => Some((3, 4, HeadMeta::METHOD_PUT)),
                 DELE if (w8 & 0x00FF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") => Some((6, 7, HeadMeta::METHOD_DELETE)),
                 PATC if (w8 & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") => Some((5, 6, HeadMeta::METHOD_PATCH)),
                 TRAC if (w8 & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") => Some((5, 6, HeadMeta::METHOD_TRACE)),
@@ -575,7 +565,6 @@ def_items! {
             };
         }
         match w4 {
-            PUT => Some((3, 4, HeadMeta::METHOD_PUT)),
             POST if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_POST)),
             HEAD if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_HEAD)),
             PATC if rem >= 6 && buf[pos + 4..pos + 6] == *b"H " => Some((5, 6, HeadMeta::METHOD_PATCH)),
@@ -618,19 +607,17 @@ def_items! {
         if f != b'\r' && f != b'\n' { return Ok((p, true, 0)); }
         skip_crlf_loop_meta(b, p, None)
     }
-    #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
-    #[inline(always)] pub(crate) fn parse_request_line_meta(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize, HeadMeta), Error> {
-        let (method_span, pstart, mut meta) = request_line_prefix_meta::<true>(buf, pos)?;
+    #[inline(always)] fn parse_request_line_impl<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize, HeadMeta), Error> {
+        let (method_span, pstart, mut meta) = request_line_prefix_meta::<FUSED>(buf, pos)?;
         let pos = match crate::simd::path_scan(buf, pstart) { crate::simd::PathScan::Space(p) if p > pstart => p, crate::simd::PathScan::Eof => return Err(Error::Incomplete), _ => return Err(Error::Invalid) };
         let (ver, next, line_crlf) = version_and_crlf_meta(buf, pos + 1)?;
-        meta.strict_crlf &= line_crlf;
+        if FUSED { meta.strict_crlf &= line_crlf; }
         Ok((method_span, Span { off: pstart as u32, len: (pos - pstart) as u32 }, ver, next, meta))
     }
+    #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
+    #[inline(always)] pub(crate) fn parse_request_line_meta(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize, HeadMeta), Error> { parse_request_line_impl::<true>(buf, pos) }
     #[inline(always)] pub(crate) fn parse_request_line(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize), Error> {
-        let (method_span, pstart, _) = request_line_prefix_meta::<false>(buf, pos)?;
-        let pos = match crate::simd::path_scan(buf, pstart) { crate::simd::PathScan::Space(p) if p > pstart => p, crate::simd::PathScan::Eof => return Err(Error::Incomplete), _ => return Err(Error::Invalid) };
-        let (ver, next, _) = version_and_crlf_meta(buf, pos + 1)?;
-        Ok((method_span, Span { off: pstart as u32, len: (pos - pstart) as u32 }, ver, next))
+        parse_request_line_impl::<false>(buf, pos).map(|(m, p, v, n, _)| (m, p, v, n))
     }
     #[cold] #[inline(never)] fn request_line_prefix_slow<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, usize, HeadMeta), Error> {
         const EMPTY_META: HeadMeta = HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0);
@@ -820,10 +807,7 @@ def_items! {
         let m = if sec_mask == 0 {
             SecureMetadata::_new(None, false, host_span, None, false, ConnectionSignals::default())
         } else {
-            match finish_secure_req_masked((b, pre), init, sec_mask, host_span, (h.version, meta.strict_crlf), g) {
-                Ok(m) => m,
-                Err(e) => return Some(Err(e)),
-            }
+            match finish_secure_req_masked((b, pre), init, sec_mask, host_span, (h.version, meta.strict_crlf), g) { Ok(m) => m, Err(e) => return Some(Err(e)) }
         };
         Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m))))
     }
@@ -850,6 +834,7 @@ def_items! {
         let m = f.finish(b, None, None, h.version, Some(h.code))?;
         Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m)))
     }
+    #[cfg(target_arch = "x86_64")] #[inline(always)] fn clear_tail_if(h: &mut [Header], from: usize, to: usize) { if to > from { clear_headers_tail(&mut h[from..to]); } }
     macro_rules! define_msg_pipeline {
         (@short_fast , $b:ident, $o:ident) => {
             #[cfg(target_arch = "x86_64")]
@@ -859,10 +844,10 @@ def_items! {
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, plen, ver, cnt) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 24) & 0xff) as usize);
                     ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen }, ver, cnt);
-                    if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); }
+                    clear_tail_if(&mut $o.headers, cnt, prev);
                     return Ok(pos);
                 }
-                if (r as usize) > prev { clear_headers_tail(&mut $o.headers[prev..r as usize]); }
+                clear_tail_if(&mut $o.headers, prev, r as usize);
             }
         };
         (@short_fast $len:ident, $b:ident, $o:ident) => {
@@ -870,9 +855,8 @@ def_items! {
             if (16..=76).contains(&$b.len()) {
                 let prev = $o.count.min($o.headers.len());
                 match crate::simd::parse_response_short_fast::<false, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers)) {
-                    Ok((pos, ver, code, reason, cnt)) => { ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); } return Ok(pos); }
-                    Err(w) if w > prev => clear_headers_tail(&mut $o.headers[prev..w]),
-                    Err(_) => {}
+                    Ok((pos, ver, code, reason, cnt)) => { ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(pos); }
+                    Err(w) => clear_tail_if(&mut $o.headers, prev, w),
                 }
             }
         };
@@ -887,11 +871,11 @@ def_items! {
                     if cnt <= $g.max_headers && (ver == 0 || hp != 0) && (hok || host.is_none_or(|hs| host_valid_fallback(hs.as_slice($b)))) {
                         let (method, path) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen });
                         ($o.method, $o.path, $o.version, $o.count) = (method, path, ver, cnt);
-                        if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); }
+                        clear_tail_if(&mut $o.headers, cnt, prev);
                         return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, method, path, ver, cnt, SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default()))));
                     }
-                    if cnt > prev { clear_headers_tail(&mut $o.headers[prev..cnt]); }
-                } else if (r as usize) > prev { clear_headers_tail(&mut $o.headers[prev..r as usize]); }
+                    clear_tail_if(&mut $o.headers, prev, cnt);
+                } else { clear_tail_if(&mut $o.headers, prev, r as usize); }
             }
         };
         (@short_fast_secure $len:ident, $b:ident, $o:ident, $g:ident) => {
@@ -901,11 +885,10 @@ def_items! {
                 match crate::simd::parse_response_short_fast::<true, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers)) {
                     Ok((pos, ver, code, reason, cnt)) if cnt <= $g.max_headers => {
                         ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt);
-                        if prev > cnt { clear_headers_tail(&mut $o.headers[cnt..prev]); }
+                        clear_tail_if(&mut $o.headers, cnt, prev);
                         return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default()))));
                     }
-                    Ok((_, _, _, _, w)) | Err(w) if w > prev => clear_headers_tail(&mut $o.headers[prev..w]),
-                    Ok(_) | Err(_) => {}
+                    Ok((_, _, _, _, w)) | Err(w) => clear_tail_if(&mut $o.headers, prev, w),
                 }
             }
         };
