@@ -1127,3 +1127,119 @@ fn range_parser_swar_and_slow_path_parity() {
     let mut small = [ByteRangeSpec::Suffix(0); 2];
     assert_eq!(parse_byte_ranges_into(b"bytes=0-1,2-3,4-5", &mut small), Err(RangeError::TooManyRanges));
 }
+
+#[test]
+fn simd_tier_parity() {
+    let reqs: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /api/v1/items?limit=20&offset=40 HTTP/1.1\r\nHost: api.example.com\r\nAccept: */*\r\nX-Pad: 0123456789abcdef0123456789abcdef\r\n\r\n",
+        b"POST /up HTTP/1.1\r\nHost: ex.com\r\nX_Under: 1\r\nContent-Length: 4\r\n\r\nbody",
+        b"GET / HTTP/1.1\r\nHost: \t spaced \t \r\nX-LF: val\n\r\n",
+        b"GET / HTTP/1.1\r\nBad Name: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nX: \x01\r\n\r\n",
+    ];
+    let resps: &[&[u8]] = &[
+        b"HTTP/1.1 200 OK\r\n\r\n",
+        b"HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n",
+        b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nX-Long: 0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nX-OWS:  \t trimmed \t \r\nX-LF: ok\n\r\n",
+        b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n",
+    ];
+    let strict = SecureConfig::default();
+
+    for &b in reqs {
+        let mut s_req = RequestN::<16>::default();
+        let r_span = span::parse_request(b, &mut s_req);
+
+        // CompatOut SIMD dispatch parity.
+        let mut c_hdrs = [EMPTY_HEADER; 16];
+        let mut c_req = Request::new(&mut c_hdrs);
+        let r_compat = c_req.parse(b);
+        assert_eq!(r_span.is_ok(), matches!(r_compat, Ok(Status::Complete(_))));
+
+        // Resumable SIMD dispatch parity (full buffer and byte-by-byte).
+        let (mut r_res, mut cur) = (RequestN::<16>::default(), ParseCursor::new());
+        let r_resume = span::parse_request_resume(b, &mut r_res, &mut cur);
+        assert_eq!((r_resume, r_res.method, r_res.path, r_res.version, r_res.headers_slice()), (r_span, s_req.method, s_req.path, s_req.version, s_req.headers_slice()));
+
+        if let Ok(n) = r_span {
+            assert_eq!(r_compat, Ok(Status::Complete(n)));
+            assert_eq!(c_req.headers.len(), s_req.count);
+            for (ch, sh) in c_req.headers.iter().zip(s_req.headers_slice()) {
+                assert_eq!((ch.name.as_bytes(), ch.value), (sh.name.as_slice(b), sh.value.as_slice(b)));
+            }
+            // Byte-by-byte resumable parity.
+            let (mut inc_req, mut inc_cur) = (RequestN::<16>::default(), ParseCursor::new());
+            for end in 1..n {
+                assert_eq!(span::parse_request_resume(&b[..end], &mut inc_req, &mut inc_cur), Err(span::Error::Incomplete));
+            }
+            assert_eq!(span::parse_request_resume(b, &mut inc_req, &mut inc_cur), Ok(n));
+            assert_eq!(inc_req.headers_slice(), s_req.headers_slice());
+
+            // Fused secure SIMD parity vs non-fused validation.
+            let mut sec_req = RequestN::<16>::default();
+            let got_sec = span::parse_request_secure(b, &mut sec_req, &strict);
+            let exp_sec = sv_req(b, s_req.headers_slice(), &strict, Some(s_req.path), s_req.version, Some(s_req.method));
+            assert_eq!(got_sec.is_ok(), exp_sec.is_ok());
+            if let (Ok(SecureStatus::Complete(o)), Ok(em)) = (got_sec, exp_sec) {
+                assert_eq!((o.consumed, o.header_count, o.host), (n, s_req.count, em.host));
+                assert_eq!(sec_req.headers_slice(), s_req.headers_slice());
+            }
+
+            // Lazy checked_lookup SIMD parity + header-only dispatch parity.
+            let (lh, ln) = lazy::parse_head(b).unwrap();
+            assert_eq!(ln, n);
+            for h in s_req.headers_slice() {
+                assert_eq!(lazy::get_header_checked(b, &lh, h.name.as_slice(b)).unwrap().map(|s| s.as_slice(b)), Some(h.value.as_slice(b)));
+            }
+            let hdr_off = b.iter().position(|&c| c == b'\n').unwrap() + 1;
+            let mut h_only = [EMPTY_HEADER; 16];
+            let Status::Complete((hn, parsed)) = parse_headers(&b[hdr_off..], &mut h_only).unwrap() else { panic!("incomplete headers") };
+            assert_eq!((hdr_off + hn, parsed.len()), (n, s_req.count));
+        } else {
+            assert!(span::diagnostic::diagnose_request(b).is_some());
+        }
+    }
+
+    for &b in resps {
+        let mut s_resp = ResponseN::<16>::default();
+        let r_span = span::parse_response(b, &mut s_resp);
+
+        let mut c_hdrs = [EMPTY_HEADER; 16];
+        let mut c_resp = Response::new(&mut c_hdrs);
+        let r_compat = c_resp.parse(b);
+        assert_eq!(r_span.is_ok(), matches!(r_compat, Ok(Status::Complete(_))));
+
+        let (mut r_res, mut cur) = (ResponseN::<16>::default(), ParseCursor::new());
+        let r_resume = span::parse_response_resume(b, &mut r_res, &mut cur);
+        assert_eq!((r_resume, r_res.version, r_res.code, r_res.reason, r_res.headers_slice()), (r_span, s_resp.version, s_resp.code, s_resp.reason, s_resp.headers_slice()));
+
+        if let Ok(n) = r_span {
+            assert_eq!(r_compat, Ok(Status::Complete(n)));
+            assert_eq!(c_resp.headers.len(), s_resp.count);
+            for (ch, sh) in c_resp.headers.iter().zip(s_resp.headers_slice()) {
+                assert_eq!((ch.name.as_bytes(), ch.value), (sh.name.as_slice(b), sh.value.as_slice(b)));
+            }
+            let (mut inc_resp, mut inc_cur) = (ResponseN::<16>::default(), ParseCursor::new());
+            for end in 1..n {
+                assert_eq!(span::parse_response_resume(&b[..end], &mut inc_resp, &mut inc_cur), Err(span::Error::Incomplete));
+            }
+            assert_eq!(span::parse_response_resume(b, &mut inc_resp, &mut inc_cur), Ok(n));
+            assert_eq!(inc_resp.headers_slice(), s_resp.headers_slice());
+
+            let mut sec_resp = ResponseN::<16>::default();
+            let got_sec = span::parse_response_secure(b, &mut sec_resp, &strict);
+            let exp_sec = sv_resp(b, s_resp.headers_slice(), &strict, s_resp.version, Some(s_resp.code));
+            assert_eq!(got_sec.is_ok(), exp_sec.is_ok());
+            if let (Ok(SecureResponseStatus::Complete(o)), Ok(_)) = (got_sec, exp_sec) {
+                assert_eq!((o.consumed, o.header_count), (n, s_resp.count));
+                assert_eq!(sec_resp.headers_slice(), s_resp.headers_slice());
+            }
+        } else {
+            assert!(span::diagnostic::diagnose_response(b).is_some());
+        }
+    }
+}
