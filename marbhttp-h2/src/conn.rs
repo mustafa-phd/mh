@@ -368,7 +368,8 @@ c_items! {
                 i = (i + 1) & mask;
             }
             let g = self.next_gen;
-            self.next_gen = g.wrapping_add(1).max(1);
+            self.next_gen = (g.wrapping_add(1)) & 0x1FFF_FFFF;
+            if self.next_gen == 0 { self.next_gen = 1; }
             self.active[i] = (stream_id, (g << 3) | u);
             if is_new { self.active_len += 1; }
             self.buckets[u as usize].push_back((stream_id, g));
@@ -386,11 +387,11 @@ c_items! {
                 if self.buckets[u].is_empty() { self.non_empty_mask &= !(1u8 << u); }
                 let Some(meta) = self.active_get(sid) else { continue };
                 if (meta >> 3) != g || (meta & 7) as usize != u { continue; }
-                if matches!(conn.stream_state(sid), StreamState::Closed | StreamState::HalfClosedLocal) { self.active_remove(sid); continue; }
+                if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) { self.active_remove(sid); continue; }
                 let prio = conn.stream_priority(sid);
                 if prio.urgency.min(7) as usize != u { self.push(sid, prio); continue; }
-                if requeue_if_incremental && prio.incremental {
-                    self.buckets[u].push_back((sid, g));
+                if requeue_if_incremental {
+                    if prio.incremental { self.buckets[u].push_back((sid, g)); } else { self.buckets[u].push_front((sid, g)); }
                     self.non_empty_mask |= 1u8 << u;
                 } else {
                     self.active_remove(sid);
@@ -658,6 +659,7 @@ pub struct H2Connection {
     config: H2Config,
     preface_received: bool,
     remote_settings_received: bool,
+    local_settings_sent: bool,
     conn_window_announced: bool,
     remote_enable_connect_protocol: bool,
     local_no_rfc7540_priorities: Option<bool>,
@@ -681,6 +683,7 @@ pub struct H2Connection {
     active_max_frame_size: u32,
     active_max_concurrent_streams: u32,
     active_max_header_list_size: usize,
+    active_initial_window_size: u32,
     remote_header_table_size: usize,
     outbound_pending_min: Option<u32>,
     outbound_pending_final: Option<u32>,
@@ -716,6 +719,7 @@ impl H2Connection {
         let active_max_frame_size = config.max_frame_size;
         let active_max_concurrent_streams = config.max_concurrent_streams;
         let active_max_header_list_size = config.max_header_list_size;
+        let active_initial_window_size = config.initial_window_size;
         Self {
             hpack: HpackDecoder::new(config.header_table_size),
             scratch: HeaderBlockScratch::new(),
@@ -737,6 +741,7 @@ impl H2Connection {
             active_max_frame_size,
             active_max_concurrent_streams,
             active_max_header_list_size,
+            active_initial_window_size,
             remote_header_table_size,
             outbound_pending_min: None,
             outbound_pending_final: None,
@@ -754,6 +759,7 @@ impl H2Connection {
             config,
             preface_received: false,
             remote_settings_received: false,
+            local_settings_sent: false,
         }
     }
 
@@ -797,6 +803,7 @@ impl H2Connection {
                 ensure!(self.conn_recv_window + (increment as i64) <= MAX_WINDOW_SIZE as i64, H2Error::WindowOverflow);
                 let written = encode_frame(&Frame::WindowUpdate { stream_id: 0, increment }, out)?;
                 self.conn_recv_window += increment as i64;
+                self.pending_conn_release = self.pending_conn_release.saturating_sub(increment);
                 return Ok(written);
             }
             let next = (self.active_stream_mut(stream_id)?.recv_window as i64) + (increment as i64);
@@ -804,6 +811,7 @@ impl H2Connection {
             let written = encode_frame(&Frame::WindowUpdate { stream_id, increment }, out)?;
             if let Some(e) = self.get_stream_mut(stream_id) {
                 e.recv_window = next as i32;
+                e.pending_release = e.pending_release.saturating_sub(increment);
             }
             Ok(written)
         }
@@ -1043,7 +1051,7 @@ impl H2Connection {
             if v.len() < MAX_PENDING_PRIORITIES { v.push((stream_id, priority)); }
         }
         #[inline] fn insert_stream(&mut self, stream_id: u32, init: StreamInit) -> Result<(), H2Error> {
-            let mut entry = StreamEntry::new(stream_id, self.config.initial_window_size, self.remote_initial_window_size, self.config.max_body, init)?;
+            let mut entry = StreamEntry::new(stream_id, self.active_initial_window_size, self.remote_initial_window_size, self.config.max_body, init)?;
             if is_entry_writable(&entry) {
                 let u = entry.priority.urgency.min(7) as usize;
                 let tail = self.streams.w_tail[u];
@@ -1113,7 +1121,16 @@ impl H2Connection {
         /// Replenishes the connection (`stream_id == 0`) or stream (`stream_id > 0`) receive flow-control window after the application consumes `DATA` and emits a `WINDOW_UPDATE` frame.
         pub fn replenish_recv_window(&mut self, stream_id: u32, increment: u32) -> Result<(), H2Error> {
             ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
-            if stream_id == 0 { add_window(&mut self.conn_recv_window, increment as i64) } else { add_window_i32(&mut self.active_stream_mut(stream_id)?.recv_window, increment as i64) }
+            if stream_id == 0 {
+                add_window(&mut self.conn_recv_window, increment as i64)?;
+                self.pending_conn_release = self.pending_conn_release.saturating_sub(increment);
+                Ok(())
+            } else {
+                let e = self.active_stream_mut(stream_id)?;
+                add_window_i32(&mut e.recv_window, increment as i64)?;
+                e.pending_release = e.pending_release.saturating_sub(increment);
+                Ok(())
+            }
         }
         /// Releases `consumed` bytes of received `DATA` capacity (plus any accumulated `DATA` padding or rejected closed-stream `DATA` bytes so connection flow-control never deadlocks), emitting coalesced connection and stream `WINDOW_UPDATE` frames once [`H2Config::window_update_threshold`] is reached.
         ///
@@ -1158,7 +1175,7 @@ impl H2Connection {
         /// Encodes a server `1xx` informational response (`HEADERS` + `CONTINUATION` if needed) into `out`.
         pub fn send_informational_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
             ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
-            ensure!(headers.iter().any(|&(n, v)| n == b":status" && matches!(v, [b'1', b'0'..=b'9', b'0'..=b'9'])), H2Error::InvalidPseudoHeader);
+            ensure!(headers.iter().any(|&(n, v)| n == b":status" && matches!(v, [b'1', b'0'..=b'9', b'0'..=b'9']) && v != b"101"), H2Error::InvalidPseudoHeader);
             let list_size = header_list_size(headers.iter().copied());
             self.check_remote_header_list_size(list_size)?;
             self.writable_stream(stream_id, false)?;
@@ -1272,7 +1289,23 @@ impl H2Connection {
             })?;
             self.conn_window_announced = true;
             if self.config.no_rfc7540_priorities && self.local_no_rfc7540_priorities.is_none() { self.local_no_rfc7540_priorities = Some(true); }
-            self.cold.get_or_insert_with(|| Box::new(ColdQueues::default())).pending_local_settings.push_back(PendingLocalSettings::default());
+            let pending = if !self.local_settings_sent {
+                self.local_settings_sent = true;
+                if self.hpack.protocol_max_table_size() < DEFAULT_HEADER_TABLE_SIZE { self.hpack.raise_initial_max_table_size(DEFAULT_HEADER_TABLE_SIZE); }
+                self.active_initial_window_size = self.active_initial_window_size.max(DEFAULT_INITIAL_WINDOW_SIZE);
+                self.active_max_concurrent_streams = u32::MAX;
+                self.active_max_header_list_size = self.active_max_header_list_size.max(65_536);
+                PendingLocalSettings {
+                    header_table_size: Some(self.config.header_table_size),
+                    max_frame_size: Some(self.config.max_frame_size),
+                    max_concurrent_streams: Some(self.config.max_concurrent_streams),
+                    max_header_list_size: Some(self.config.max_header_list_size),
+                    initial_window_size: Some(self.config.initial_window_size),
+                }
+            } else {
+                PendingLocalSettings::default()
+            };
+            self.cold.get_or_insert_with(|| Box::new(ColdQueues::default())).pending_local_settings.push_back(pending);
             Ok(written)
         }
         fn apply_acked_local_settings(&mut self, acked: PendingLocalSettings) -> Result<(), H2Error> {
@@ -1285,8 +1318,9 @@ impl H2Connection {
             if let Some(mcs) = acked.max_concurrent_streams { self.config.max_concurrent_streams = mcs; self.active_max_concurrent_streams = mcs.max(pending_slice.map_or(0, |q| q.iter().filter_map(|p| p.max_concurrent_streams).max().unwrap_or(0))); }
             if let Some(mhls) = acked.max_header_list_size { self.config.max_header_list_size = mhls; self.active_max_header_list_size = mhls.max(pending_slice.map_or(0, |q| q.iter().filter_map(|p| p.max_header_list_size).max().unwrap_or(0))); }
             if let Some(iws) = acked.initial_window_size {
-                let delta = (iws as i64) - (self.config.initial_window_size as i64);
+                let delta = (iws as i64) - (self.active_initial_window_size as i64);
                 self.config.initial_window_size = iws;
+                self.active_initial_window_size = iws;
                 if self.primary_stream.sid != 0 { add_window_i32(&mut self.primary_stream.recv_window, delta)?; }
                 self.streams.try_for_each_mut(|e| add_window_i32(&mut e.recv_window, delta))?;
             }
@@ -1300,6 +1334,7 @@ impl H2Connection {
                 Ok(v) => v,
                 Err(err) => {
                     if err.is_stream_error() && buf.len() >= FRAME_HEADER_LEN {
+                        if self.continuation.is_some() { return Err(H2Error::ContinuationRequired); }
                         let sid = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) & 0x7FFF_FFFF;
                         self.remove_stream(sid);
                         return Err(self.record_stream_error(sid, err));

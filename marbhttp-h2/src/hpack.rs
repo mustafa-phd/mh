@@ -341,12 +341,34 @@ impl HeaderBlockScratch {
     }
 }
 
+const DYN_META_NAME_CLEAN: u8 = 1 << 0;
+const DYN_META_VAL_CLEAN: u8 = 1 << 1;
+const DYN_META_IS_PRIORITY: u8 = 1 << 2;
+
+#[cold]
+#[inline(never)]
+fn is_clean_name_plain(name: &[u8]) -> bool {
+    !name.is_empty() && name.iter().all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'!'))
+}
+
+#[cold]
+#[inline(never)]
+fn is_clean_val_plain(value: &[u8]) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    if matches!(value[0], b' ' | b'\t') || matches!(value[value.len() - 1], b' ' | b'\t') {
+        return false;
+    }
+    value.iter().all(|&b| b.wrapping_sub(0x20) <= 0x5E)
+}
+
 /// RFC 7541 HPACK decoder with HPACK-bomb defense and inline-first reusable scratch decoding.
 #[derive(Clone, Debug)]
 pub struct HpackDecoder {
     dynamic: DynamicTable,
     protocol_max_table_size: usize,
-    has_priority_in_dyn: bool,
+    required_table_size_update: Option<usize>,
 }
 
 impl_default!(HpackDecoder => Self::new(DEFAULT_HEADER_TABLE_SIZE));
@@ -355,14 +377,29 @@ impl HpackDecoder {
     /// Creates a new HPACK decoder with the given `SETTINGS_HEADER_TABLE_SIZE`.
     #[inline]
     pub const fn new(protocol_max_table_size: usize) -> Self {
-        Self { dynamic: DynamicTable::new(protocol_max_table_size), protocol_max_table_size, has_priority_in_dyn: false }
+        Self { dynamic: DynamicTable::new(protocol_max_table_size), protocol_max_table_size, required_table_size_update: None }
     }
 
-    /// Updates the protocol-negotiated `SETTINGS_HEADER_TABLE_SIZE` upper bound.
+    /// Updates the protocol-negotiated `SETTINGS_HEADER_TABLE_SIZE` upper bound,
+    /// enforcing RFC 7541 §4.2's mandatory dynamic table size update when reduced.
     #[inline]
     pub fn set_protocol_max_table_size(&mut self, max_size: usize) {
         self.protocol_max_table_size = max_size;
-        if self.dynamic.max_size() > max_size {
+        if max_size < self.dynamic.max_size() {
+            self.dynamic.set_max_size(max_size);
+            self.required_table_size_update = Some(self.required_table_size_update.map_or(max_size, |m| m.min(max_size)));
+        } else if let Some(req) = self.required_table_size_update {
+            self.required_table_size_update = Some(req.min(max_size));
+        }
+    }
+
+    /// Raises the initial table size ceiling before initial `SETTINGS ACK` without requiring a size update.
+    #[inline]
+    pub(crate) fn raise_initial_max_table_size(&mut self, max_size: usize) {
+        if max_size > self.protocol_max_table_size {
+            self.protocol_max_table_size = max_size;
+        }
+        if max_size > self.dynamic.max_size() {
             self.dynamic.set_max_size(max_size);
         }
     }
@@ -377,27 +414,27 @@ impl HpackDecoder {
         ensure!(index != 0, H2Error::InvalidTableIndex);
         if index <= STATIC_TABLE.len() {
             let (off, nlen, _) = STATIC_PACKED.1[index];
-            let static_idx = if is_safe_static_regular(index) { index as u8 } else { 0 };
-            return Ok((&STATIC_PACKED.0[off as usize..off as usize + nlen as usize], static_idx));
+            let meta = if is_safe_static_regular(index) { DYN_META_NAME_CLEAN } else { 0 };
+            return Ok((&STATIC_PACKED.0[off as usize..off as usize + nlen as usize], meta));
         }
-        let (kv, nlen, static_idx) = self.dynamic.get_contiguous(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
-        Ok((&kv[..nlen], static_idx))
+        let (kv, nlen, meta) = self.dynamic.get_contiguous(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
+        Ok((&kv[..nlen], meta))
     }
 
     #[inline(always)]
     fn decode_indexed_nonzero(&self, index: usize, list_size: &mut usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-        let (kv, nlen, name_ok, val_ok, is_dyn) = if index <= STATIC_TABLE.len() {
+        let (kv, nlen, name_ok, val_ok, is_prio) = if index <= STATIC_TABLE.len() {
             let (off, nlen, total) = STATIC_PACKED.1[index];
             let ok = is_safe_static_regular(index);
             (&STATIC_PACKED.0[off as usize..off as usize + total as usize], nlen as usize, ok, ok, false)
         } else {
-            let (kv, nlen, sidx) = self.dynamic.get_contiguous(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
-            (kv, nlen, sidx != 0, false, true)
+            let (kv, nlen, meta) = self.dynamic.get_contiguous(index - STATIC_TABLE.len() - 1).ok_or(H2Error::InvalidTableIndex)?;
+            (kv, nlen, (meta & DYN_META_NAME_CLEAN) != 0, (meta & DYN_META_VAL_CLEAN) != 0, (meta & DYN_META_IS_PRIORITY) != 0)
         };
         *list_size = list_size.saturating_add(kv.len() + HPACK_ENTRY_OVERHEAD);
         ensure!(*list_size <= max_list, H2Error::HeaderListTooLarge);
         scratch.push_packed_pair(kv, nlen, name_ok, val_ok);
-        if self.has_priority_in_dyn && is_dyn && nlen == 8 && eq_bytes(&kv[..8], b"priority") && scratch.priority_val.off == u32::MAX {
+        if is_prio && scratch.priority_val.off == u32::MAX {
             if let Some(h) = scratch.inner.headers().last() {
                 scratch.priority_val = h.value;
             }
@@ -409,7 +446,7 @@ impl HpackDecoder {
     #[inline]
     pub fn decode_into(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
         let max_list = max_header_list_size.min(u32::MAX as usize);
-        if self.dynamic.is_empty() && block.len() <= STATIC_FAST_CAP && max_list >= block.len() * 60 {
+        if self.required_table_size_update.is_none() && self.dynamic.is_empty() && block.len() <= STATIC_FAST_CAP && max_list >= block.len() * 60 {
             let mut mask = 0u64;
             for (pos, &b) in block.iter().enumerate() {
                 let idx0 = b.wrapping_sub(0x81) as usize;
@@ -439,16 +476,36 @@ impl HpackDecoder {
         self.decode_loop(block, 0, 0, max_list, scratch)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn decode_leading_size_updates(&mut self, block: &[u8]) -> Result<usize, H2Error> {
+        let (mut pos, mut size_updates) = (0usize, 0u8);
+        while pos < block.len() && (block[pos] & 0xE0) == 0x20 {
+            size_updates += 1;
+            ensure!(size_updates <= 2, H2Error::InvalidDynamicTableSizeUpdate);
+            let (new_max, n) = decode_int(&block[pos..], 5)?;
+            pos += n;
+            ensure!(new_max <= self.protocol_max_table_size, H2Error::InvalidDynamicTableSizeUpdate);
+            self.dynamic.set_max_size(new_max);
+            if self.required_table_size_update.is_some_and(|req| new_max <= req) {
+                self.required_table_size_update = None;
+            }
+        }
+        ensure!(self.required_table_size_update.is_none(), H2Error::InvalidDynamicTableSizeUpdate);
+        Ok(pos)
+    }
+
     /// Single L1-cache-resident decode loop handling static/dynamic indexed, literal, and size-update entries.
     #[inline(never)]
     fn decode_loop(&mut self, block: &[u8], mut pos: usize, mut list_size: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-        let (mut allow_table_size_update, mut size_updates) = (pos == 0, 0u8);
+        if pos == 0 && (self.required_table_size_update.is_some() || block.first().is_some_and(|&b| (b & 0xE0) == 0x20)) {
+            pos = self.decode_leading_size_updates(block)?;
+        }
         while pos < block.len() {
             let b = block[pos];
             if b > 0x80 && b < 0xFF {
                 pos += 1;
                 self.decode_indexed_nonzero((b & 0x7F) as usize, &mut list_size, max_list, scratch)?;
-                allow_table_size_update = false;
                 continue;
             }
             if (b & 0x80) != 0 {
@@ -456,17 +513,10 @@ impl HpackDecoder {
                 let (index, n) = decode_int(&block[pos..], 7)?;
                 pos += n;
                 self.decode_indexed_nonzero(index, &mut list_size, max_list, scratch)?;
-                allow_table_size_update = false;
                 continue;
             }
             if (b & 0xE0) == 0x20 {
-                size_updates += 1;
-                ensure!(allow_table_size_update && size_updates <= 2, H2Error::InvalidDynamicTableSizeUpdate);
-                let (new_max, n) = decode_int(&block[pos..], 5)?;
-                pos += n;
-                ensure!(new_max <= self.protocol_max_table_size, H2Error::InvalidDynamicTableSizeUpdate);
-                self.dynamic.set_max_size(new_max);
-                continue;
+                return Err(H2Error::InvalidDynamicTableSizeUpdate);
             }
             // Unified literal path: 0x40 (6-bit, mode=2), 0x10 (4-bit, mode=1), 0x00 (4-bit, mode=0).
             let (prefix_bits, mask, mode) = if (b & 0xC0) == 0x40 { (6u8, 0x3Fu8, 2u8) } else { (4u8, 0x0Fu8, (b >> 4) & 1) };
@@ -490,14 +540,15 @@ impl HpackDecoder {
             ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
             let max_kv_bytes = rem_budget - HPACK_ENTRY_OVERHEAD;
 
-            let (name_span, static_idx, name_clean) = if index == 0 {
+            let (name_span, name_clean, is_prio) = if index == 0 {
                 let (span, n, nc, _) = scratch.decode_string_into(&block[pos..], max_kv_bytes)?;
                 pos += n;
-                (span, 0u8, nc)
+                let is_p = span.len == 8 && eq_bytes(span.as_slice(scratch.inner.buffer()), b"priority");
+                (span, nc, is_p)
             } else {
-                let (name, sidx) = self.lookup_name(index)?;
+                let (name, meta) = self.lookup_name(index)?;
                 ensure!(name.len() <= max_kv_bytes, H2Error::HeaderListTooLarge);
-                (scratch.inner.append_bytes(name), sidx, sidx != 0)
+                (scratch.inner.append_bytes(name), (meta & DYN_META_NAME_CLEAN) != 0, (meta & DYN_META_IS_PRIORITY) != 0)
             };
 
             let (val_span, n, _, val_clean) = scratch.decode_string_into(&block[pos..], max_kv_bytes.saturating_sub(name_span.len as usize))?;
@@ -506,18 +557,17 @@ impl HpackDecoder {
             ensure!(list_size <= max_list, H2Error::HeaderListTooLarge);
 
             scratch.inner.push_span_header(SpanHeader { name: name_span, value: val_span }, name_clean, val_clean, mode == 1);
-            let is_prio = name_span.len == 8 && static_idx == 0 && name_span.as_slice(scratch.inner.buffer()) == b"priority";
             if is_prio && scratch.priority_val.off == u32::MAX {
                 scratch.priority_val = val_span;
             }
             if mode == 2 {
                 let buf = scratch.inner.buffer();
-                if is_prio {
-                    self.has_priority_in_dyn = true;
-                }
-                self.dynamic.insert_with_static(name_span.as_slice(buf), val_span.as_slice(buf), static_idx);
+                let (nb, vb) = (name_span.as_slice(buf), val_span.as_slice(buf));
+                let nc = name_clean || is_clean_name_plain(nb);
+                let vc = val_clean || is_clean_val_plain(vb);
+                let meta = u8::from(nc) | (u8::from(vc) << 1) | (u8::from(is_prio) << 2);
+                self.dynamic.insert_with_static(nb, vb, meta);
             }
-            allow_table_size_update = false;
         }
         Ok(())
     }
