@@ -93,9 +93,8 @@ models).
 
 `max_body` 16 MiB, `max_extension` 1024, `strict_crlf` true,
 `strict_no_underscores` true, `max_trailers` 64,
-`max_trailer_line` 8192 (excluding the trailing `\r\n` or `\n`
-terminator), `max_trailer_name` 256 (mirroring secure head
-`max_name`). Nothing is unlimited.
+`max_trailer_line` 8192 (including terminator), `max_trailer_name` 256
+(mirroring secure head `max_name`). Nothing is unlimited.
 
 ## Eager & Streaming Decoding
 

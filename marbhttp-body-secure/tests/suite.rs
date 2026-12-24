@@ -621,117 +621,83 @@ fn secure_exact_error_latching_eof_latching_and_o1_obfuscated_lookup() {
 }
 
 #[test]
-fn configurable_max_trailer_name_and_line_boundary_parity() {
+fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
     assert_eq!(C::new().max_trailer_name, 256);
+    // 1. Configurable max_trailer_name (< 256, > 256, and 0) across inbound SWAR, SIMD >=32B, streaming, framing, and outbound encoders.
+    let small_name = C::new().with_max_trailer_name(8);
+    let ok8 = b"0\r\nX-Name08: 012345678901234567890123\r\n\r\n"; // >= 32B trailer block, name len == 8
+    let bad9 = b"0\r\nX-Name009: 012345678901234567890123\r\n\r\n"; // >= 32B trailer block, name len == 9
+    assert_eq!(decode_secure_chunked_with(ok8, &small_name, |_| {}), Ok(ok8.len()));
+    assert_eq!(validate_trailers(&ok8[3..ok8.len() - 2], &small_name), Ok(()));
+    assert_eq!(drive_ch(ok8, small_name, 5).unwrap().1, ok8.len());
+    assert_eq!(drive_ip(ok8, small_name, 5).unwrap().1, ok8.len());
+    all_err(bad9, small_name, E::TrailerMalformedName);
+    assert_eq!(validate_trailers(&bad9[3..bad9.len() - 2], &small_name), Err(E::TrailerMalformedName));
+    assert_eq!(SecureTrailerIter::new(&bad9[3..bad9.len() - 2], small_name).next(), Some(Err(E::TrailerMalformedName)));
 
-    // 1. Configurable max_trailer_name (< 256 and > 256) across decoder fast/slow/SIMD paths, framing, and encoders.
-    for limit in [16usize, 300] {
-        let cfg = C::new().with_max_trailer_name(limit);
-        assert_eq!(cfg.max_trailer_name, limit);
-        for nlen in [limit - 1, limit, limit + 1] {
-            let name = vec![b'X'; nlen];
-            // Pad value so the trailer block is >= 32 bytes (exercises SIMD fast path as well as scalar/SWAR).
-            let val = b"0123456789abcdef0123456789abcdef";
-            let trl = [name.as_slice(), b": ", val.as_slice(), b"\r\n"].concat();
-            let wire = [b"1\r\na\r\n0\r\n".as_slice(), &trl, b"\r\n"].concat();
-            let mut enc_buf = vec![0u8; wire.len() + 32];
-            let mut sink = SliceSink::new(&mut enc_buf);
-            let mut ce = SecureChunkedEncoder::with_config(cfg);
-            let mut be = SecureBodyEncoder::with_config(F::Chunked, cfg);
-            if nlen <= limit {
-                assert_eq!(validate_trailers(&trl, &cfg), Ok(()));
-                assert_eq!(SecureTrailerIter::new(&trl, cfg).collect::<Result<Vec<_>, _>>(), Ok(vec![Trailer { name: &name, value: val }]));
-                let dec = decode_secure_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
-                let mut cb_seen = Vec::new();
-                assert_eq!(decode_secure_chunked_with_trailer_cb(&wire, &cfg, |_| {}, |t| cb_seen.push(t)), Ok(wire.len()));
-                let mut ip = wire.clone();
-                let ipr = decode_secure_chunked_in_place(&mut ip, &cfg).unwrap();
-                assert_eq!(
-                    (dec.consumed, dec.trailers, cb_seen, ipr.trailers(&ip), drive_ch(&wire, cfg, 1).unwrap().2, drive_ip(&wire, cfg, 1).unwrap().2),
-                    (wire.len(), trl.as_slice(), vec![Trailer { name: &name, value: val }], trl.as_slice(), trl.clone(), trl.clone())
-                );
-                assert_eq!(framing_from_secure_headers([(name.as_slice(), b"1".as_slice())], 1, F::NoBody, &cfg), Ok(F::NoBody));
-                assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (&name, b"1")], 1, &cfg), Ok(F::NoBody));
-                assert_eq!(framing_from_secure_response_headers([(name.as_slice(), b"1".as_slice())], 1, 200, M::Other, &cfg), Ok(F::CloseDelimited));
+    // Outbound encoders respect cfg.max_trailer_name.
+    let mut enc_buf = [0u8; 512];
+    assert!(encode_chunk_end_with_trailers_config([(b"X-Name08".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)).is_ok());
+    assert_eq!(encode_chunk_end_with_trailers_config([(b"X-Name009".as_slice(), b"v".as_slice())], &small_name, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
+    let mut enc = ChunkedEncoder::with_config(small_name);
+    assert_eq!(enc.finish_with_trailers([(b"X-Name009".as_slice(), b"v".as_slice())], &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
+    assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name08", b"1")], 1, &small_name), Ok(F::NoBody));
+    assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Name009", b"1")], 1, &small_name), Err(E::FramingConflict));
 
-                let written = encode_chunk_end_with_trailers_config([(name.as_slice(), val.as_slice())], &cfg, None, &mut sink).unwrap();
-                assert_eq!(sink.as_slice(), [b"0\r\n".as_slice(), &trl, b"\r\n"].concat());
-                assert_eq!(decode_secure_chunked_with_trailers(sink.as_slice(), &cfg, |_| {}).unwrap().consumed, written);
-                sink.clear();
-                assert!(ce.finish_with_trailers([(name.as_slice(), val.as_slice())], &mut sink).is_ok());
-                sink.clear();
-                assert!(be.finish_with_trailers([(name.as_slice(), val.as_slice())], &mut sink).is_ok());
-            } else {
-                all_err(&wire, cfg, E::TrailerMalformedName);
-                assert_eq!(validate_trailers(&trl, &cfg), Err(E::TrailerMalformedName));
-                assert_eq!(SecureTrailerIter::new(&trl, cfg).next(), Some(Err(E::TrailerMalformedName)));
-                assert_eq!(framing_from_secure_headers([(name.as_slice(), b"1".as_slice())], 1, F::NoBody, &cfg), Err(E::FramingConflict));
-                assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (&name, b"1")], 1, &cfg), Err(E::FramingConflict));
-                assert_eq!(framing_from_secure_response_headers([(name.as_slice(), b"1".as_slice())], 1, 200, M::Other, &cfg), Err(E::FramingConflict));
+    // Larger custom max_trailer_name (> 256) allows names up to configured limit and rejects +1.
+    let big_name = C::new().with_max_trailer_name(300);
+    let n300 = vec![b'X'; 300];
+    let n301 = vec![b'X'; 301];
+    let w300 = [b"0\r\n".as_slice(), &n300, b": v\r\n\r\n"].concat();
+    let w301 = [b"0\r\n".as_slice(), &n301, b": v\r\n\r\n"].concat();
+    assert_eq!(decode_secure_chunked_with(&w300, &big_name, |_| {}), Ok(w300.len()));
+    assert_eq!(validate_trailers(&w300[3..w300.len() - 2], &big_name), Ok(()));
+    assert_eq!(drive_ch(&w300, big_name, 17).unwrap().1, w300.len());
+    all_err(&w301, big_name, E::TrailerMalformedName);
+    assert!(encode_chunk_end_with_trailers_config([(n300.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)).is_ok());
+    assert_eq!(encode_chunk_end_with_trailers_config([(n301.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
 
-                assert_eq!((encode_chunk_end_with_trailers_config([(name.as_slice(), val.as_slice())], &cfg, None, &mut sink), sink.len()), (Err(EncodeError::InvalidTrailerName), 0));
-                assert_eq!((ce.finish_with_trailers([(name.as_slice(), val.as_slice())], &mut sink), sink.len()), (Err(EncodeError::InvalidTrailerName), 0));
-                assert_eq!((be.finish_with_trailers([(name.as_slice(), val.as_slice())], &mut sink), sink.len()), (Err(EncodeError::InvalidTrailerName), 0));
-            }
-        }
+    // Zero max_trailer_name rejects any 1-byte trailer name.
+    let zero_name = C::new().with_max_trailer_name(0);
+    all_err(b"0\r\nX: v\r\n\r\n", zero_name, E::TrailerMalformedName);
+    assert_eq!(encode_chunk_end_with_trailers_config([(b"X".as_slice(), b"v".as_slice())], &zero_name, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::InvalidTrailerName));
+
+    // 2. Exact max_trailer_line accounting for trailing 2 \r\n bytes (outbound + inbound SWAR + inbound SIMD >=32B + lenient LF).
+    // "X-A: 123\r\n" is 3 + 2 + 3 + 2 = 10 wire bytes (8 content bytes + 2 \r\n bytes).
+    let (lim10, lim9, lim8) = (C::new().with_max_trailer_line(10), C::new().with_max_trailer_line(9), C::new().with_max_trailer_line(8));
+    let mut sink = SliceSink::new(&mut enc_buf);
+    assert_eq!(encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &lim10, None, &mut sink), Ok(15));
+    assert_eq!(sink.as_slice(), b"0\r\nX-A: 123\r\n\r\n");
+    // Exact round-trip: encoded wire with max_trailer_line(10) decodes cleanly with max_trailer_line(10).
+    assert_eq!(decode_secure_chunked_with(sink.as_slice(), &lim10, |_| {}), Ok(15));
+    assert_eq!(validate_trailers(b"X-A: 123\r\n", &lim10), Ok(()));
+    assert_eq!(drive_ch(sink.as_slice(), lim10, 1).unwrap().2, b"X-A: 123\r\n");
+    assert_eq!(drive_ip(sink.as_slice(), lim10, 1).unwrap().2, b"X-A: 123\r\n");
+    // Off-by-1 and off-by-2 (\r\n) must fail on BOTH outbound and inbound!
+    for tight in [lim9, lim8] {
+        assert_eq!(encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &tight, None, &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::ForbiddenTrailer));
+        let mut be = BodyEncoder::with_config(F::Chunked, tight);
+        assert_eq!(be.finish_with_trailers([(b"X-A".as_slice(), b"123".as_slice())], &mut SliceSink::new(&mut enc_buf)), Err(EncodeError::ForbiddenTrailer));
+        all_err(b"0\r\nX-A: 123\r\n\r\n", tight, E::MalformedTrailer);
+        assert_eq!(validate_trailers(b"X-A: 123\r\n", &tight), Err(E::MalformedTrailer));
     }
 
-    // Zero max_trailer_name rejects any non-empty trailer/header name.
-    let zname = C::new().with_max_trailer_name(0);
-    let mut zbuf = [0u8; 64];
-    let mut zsink = SliceSink::new(&mut zbuf);
-    all_err(b"0\r\nX: 1\r\n\r\n", zname, E::TrailerMalformedName);
-    assert_eq!(validate_trailers(b"X: 1\r\n", &zname), Err(E::TrailerMalformedName));
-    assert_eq!(framing_from_secure_headers([(b"X".as_slice(), b"1".as_slice())], 1, F::NoBody, &zname), Err(E::FramingConflict));
-    assert_eq!(encode_chunk_end_with_trailers_config([(b"X".as_slice(), b"1".as_slice())], &zname, None, &mut zsink), Err(EncodeError::InvalidTrailerName));
-
-    // 2. Exact max_trailer_line boundary (limit - 1, limit, limit + 1) encoder <-> decoder round-trip parity
-    //    across both scalar/SWAR (< 32B) and SIMD (>= 32B) paths.
-    for limit in [12usize, 40] {
-        let cfg = C::new().with_max_trailer_line(limit);
-        for len in [limit - 1, limit, limit + 1] {
-            let val = vec![b'v'; len - 5]; // "X-T: " = 5 bytes; wire content excluding "\r\n" = len
-            let trl = [b"X-T: ".as_slice(), &val, b"\r\n"].concat();
-            let wire = [b"1\r\na\r\n0\r\n".as_slice(), &trl, b"\r\n"].concat();
-            let mut enc_buf = vec![0u8; wire.len() + 32];
-            let mut sink = SliceSink::new(&mut enc_buf);
-            let mut ce = SecureChunkedEncoder::with_config(cfg);
-            let mut be = SecureBodyEncoder::with_config(F::Chunked, cfg);
-            if len <= limit {
-                ce.write_chunk(b"a", &mut sink).unwrap();
-                ce.finish_with_trailers([(b"X-T".as_slice(), val.as_slice())], &mut sink).unwrap();
-                assert_eq!(sink.as_slice(), wire.as_slice());
-
-                let mut be_buf = vec![0u8; wire.len() + 32];
-                let mut be_sink = SliceSink::new(&mut be_buf);
-                be.write(b"a", &mut be_sink).unwrap();
-                be.finish_with_trailers([(b"X-T".as_slice(), val.as_slice())], &mut be_sink).unwrap();
-                assert_eq!(be_sink.as_slice(), wire.as_slice());
-
-                let mut fn_buf = vec![0u8; wire.len() + 32];
-                let mut fn_sink = SliceSink::new(&mut fn_buf);
-                assert!(encode_chunk_end_with_trailers_config([(b"X-T".as_slice(), val.as_slice())], &cfg, None, &mut fn_sink).is_ok());
-
-                // Round-trip encoded bytes through every secure decoder path.
-                let dec = decode_secure_chunked_with_trailers(sink.as_slice(), &cfg, |_| {}).unwrap();
-                let mut cb_seen = Vec::new();
-                assert_eq!(decode_secure_chunked_with_trailer_cb(sink.as_slice(), &cfg, |_| {}, |t| cb_seen.push(t)), Ok(wire.len()));
-                let mut ip = sink.as_slice().to_vec();
-                let ipr = decode_secure_chunked_in_place(&mut ip, &cfg).unwrap();
-                assert_eq!(
-                    (dec.consumed, dec.trailers, cb_seen, ipr.trailers(&ip), drive_ch(sink.as_slice(), cfg, 1).unwrap().2, drive_ip(sink.as_slice(), cfg, 1).unwrap().2),
-                    (wire.len(), trl.as_slice(), vec![Trailer { name: b"X-T", value: &val }], trl.as_slice(), trl.clone(), trl.clone())
-                );
-                assert_eq!(validate_trailers(&trl, &cfg), Ok(()));
-                assert_eq!(SecureTrailerIter::new(&trl, cfg).collect::<Result<Vec<_>, _>>(), Ok(vec![Trailer { name: b"X-T", value: &val }]));
-            } else {
-                assert_eq!((encode_chunk_end_with_trailers_config([(b"X-T".as_slice(), val.as_slice())], &cfg, None, &mut sink), sink.len()), (Err(EncodeError::ForbiddenTrailer), 0));
-                assert_eq!((ce.finish_with_trailers([(b"X-T".as_slice(), val.as_slice())], &mut sink), sink.len()), (Err(EncodeError::ForbiddenTrailer), 0));
-                assert_eq!((be.finish_with_trailers([(b"X-T".as_slice(), val.as_slice())], &mut sink), sink.len()), (Err(EncodeError::ForbiddenTrailer), 0));
-                all_err(&wire, cfg, E::MalformedTrailer);
-                assert_eq!(validate_trailers(&trl, &cfg), Err(E::MalformedTrailer));
-                assert_eq!(SecureTrailerIter::new(&trl, cfg).next(), Some(Err(E::MalformedTrailer)));
-            }
-        }
+    // >=32B SIMD fast path exact boundary including \r\n:
+    // "X-Exact-Line: 0123456789012345678\r\n" is 33 content bytes + 2 \r\n bytes = 35 wire bytes.
+    let line35_wire = b"0\r\nX-Exact-Line: 0123456789012345678\r\n\r\n";
+    let mut seen_cb = 0usize;
+    assert_eq!(decode_secure_chunked_with(line35_wire, &C::new().with_max_trailer_line(35), |_| {}), Ok(line35_wire.len()));
+    assert_eq!(decode_secure_chunked_with_trailer_cb(line35_wire, &C::new().with_max_trailer_line(35), |_| {}, |_| seen_cb += 1), Ok(line35_wire.len()));
+    assert_eq!(seen_cb, 1);
+    for tight in [34usize, 33] {
+        let cfg = C::new().with_max_trailer_line(tight);
+        all_err(line35_wire, cfg, E::MalformedTrailer);
+        assert_eq!(decode_secure_chunked_with_trailer_cb(line35_wire, &cfg, |_| {}, |_| {}), Err(E::MalformedTrailer));
     }
+
+    // Lenient LF mode (strict_crlf = false): 1-byte \n vs 2-byte \r\n accounted accurately.
+    let lf10 = C::new().with_strict_crlf(false).with_max_trailer_line(10);
+    assert_eq!(validate_trailers(b"X-A: 1234\n", &lf10), Ok(())); // 9 + 1 = 10
+    assert_eq!(validate_trailers(b"X-A: 1234\r\n", &lf10), Err(E::MalformedTrailer)); // 9 + 2 = 11 > 10
+    assert_eq!(validate_trailers(b"X-A: 123\r\n", &lf10), Ok(())); // 8 + 2 = 10
 }
