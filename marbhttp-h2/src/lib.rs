@@ -73,11 +73,12 @@ pub mod error {
     use marbhttp_header_secure::{SecureError, SinkOverflow};
 
     doc_enum! {
-        /// RFC 9113 §5.4 error scope indicating whether an [`H2Error`] terminates a single stream or the whole connection.
+        /// RFC 9113 §5.4 error scope indicating whether an [`H2Error`] terminates a single stream, the whole connection, or is a local operational error.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum ErrorScope {
             Connection => "Connection-level error (RFC 9113 §5.4.1): send `GOAWAY` and close the connection.";
             Stream => "Stream-level error (RFC 9113 §5.4.2): send `RST_STREAM` for the affected stream; the connection remains healthy.";
+            Local => "Local or transient operational error (e.g. `Incomplete` input or caller `BufferTooSmall`).";
         }
     }
 
@@ -138,10 +139,14 @@ pub mod error {
             impl H2Error {
                 /// Maps this error to its corresponding RFC 9113 §7 [`ErrorCode`].
                 #[inline] pub const fn error_code(&self) -> ErrorCode { match *self { $(Self::$variant => ErrorCode::$code,)* Self::HeaderSecurity(_) => ErrorCode::ProtocolError } }
-                /// Returns whether this error is stream-scoped or connection-scoped per RFC 9113 §5.4.
+                /// Returns whether this error is stream-scoped, connection-scoped, or local.
                 #[inline] pub const fn scope(&self) -> ErrorScope { match *self { $(Self::$variant => ErrorScope::$scope,)* Self::HeaderSecurity(_) => ErrorScope::Stream } }
+                /// Returns `true` if this error requires closing the entire HTTP/2 connection (`GOAWAY`).
+                #[inline] pub const fn is_connection_error(&self) -> bool { matches!(self.scope(), ErrorScope::Connection) }
                 /// Returns `true` if this error is stream-scoped (`RST_STREAM`) rather than connection-scoped (`GOAWAY`).
                 #[inline] pub const fn is_stream_error(&self) -> bool { matches!(self.scope(), ErrorScope::Stream) }
+                /// Returns `true` if this error is a local/transient operational error (e.g. `Incomplete` or `BufferTooSmall`).
+                #[inline] pub const fn is_local_error(&self) -> bool { matches!(self.scope(), ErrorScope::Local) }
             }
             impl fmt::Display for H2Error {
                 fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -157,16 +162,18 @@ pub mod error {
     }
 
     define_h2_errors! {
-        Incomplete => ProtocolError, Connection, "incomplete HTTP/2 input", "Input buffer does not yet contain a complete preface or frame.";
+        Incomplete => ProtocolError, Local, "incomplete HTTP/2 input", "Input buffer does not yet contain a complete preface or frame.";
         InvalidPreface => ProtocolError, Connection, "invalid HTTP/2 client connection preface", "Client connection preface does not match RFC 9113 §3.4.";
         FrameSizeError => FrameSizeError, Connection, "HTTP/2 frame size error", "Frame payload length violates `max_frame_size` or fixed frame size rules.";
         ProtocolError => ProtocolError, Connection, "HTTP/2 protocol error", "General RFC 9113 protocol violation.";
+        StreamProtocolError => ProtocolError, Stream, "HTTP/2 stream protocol error", "Stream-scoped RFC 9113 protocol violation (e.g. zero-increment stream `WINDOW_UPDATE`).";
         InvalidPadding => ProtocolError, Connection, "HTTP/2 invalid frame padding", "Padding length equals or exceeds remaining frame payload length.";
         InvalidStreamId => ProtocolError, Connection, "HTTP/2 invalid stream identifier", "Stream identifier is invalid for the frame type or violates monotonicity.";
         StreamClosed => StreamClosed, Stream, "HTTP/2 stream is closed", "Frame received for a closed or half-closed remote stream.";
         RefusedStream => RefusedStream, Stream, "HTTP/2 stream refused", "Stream refused because concurrency limit or GOAWAY was reached.";
-        FlowControlError => FlowControlError, Connection, "HTTP/2 flow-control error", "Flow-control window exhausted or violated.";
-        WindowOverflow => FlowControlError, Connection, "HTTP/2 flow-control window overflow", "Flow-control window increment would overflow `2^31 - 1` or was zero.";
+        FlowControlError => FlowControlError, Connection, "HTTP/2 flow-control error", "Connection flow-control window exhausted or violated.";
+        StreamFlowControlError => FlowControlError, Stream, "HTTP/2 stream flow-control error", "Stream flow-control window exhausted or overflowed (RFC 9113 §6.9).";
+        WindowOverflow => FlowControlError, Connection, "HTTP/2 flow-control window overflow", "Connection flow-control window increment would overflow `2^31 - 1` or was zero.";
         ContinuationRequired => ProtocolError, Connection, "HTTP/2 CONTINUATION frame required", "Expected a `CONTINUATION` frame for the active header block.";
         UnexpectedContinuation => ProtocolError, Connection, "HTTP/2 unexpected CONTINUATION frame", "Received an unexpected `CONTINUATION` frame without an open header block.";
         ContinuationLimitExceeded => EnhanceYourCalm, Connection, "HTTP/2 CONTINUATION frame limit exceeded", "Exceeded configured `max_continuation_frames` flood limit.";
@@ -185,7 +192,7 @@ pub mod error {
         InvalidHeaderValue => ProtocolError, Stream, "HTTP/2 invalid header value", "Invalid HTTP/2 header value (control characters or leading/trailing whitespace).";
         ContentLengthMismatch => ProtocolError, Stream, "HTTP/2 DATA length does not match content-length", "Received `DATA` length does not match `content-length` on `END_STREAM` or overflowed it.";
         BodyTooLarge => ProtocolError, Stream, "HTTP/2 request body exceeds configured maximum size", "Request body or `content-length` exceeded configured maximum size.";
-        BufferTooSmall => InternalError, Connection, "destination buffer too small", "Destination buffer is too small for encoding.";
+        BufferTooSmall => InternalError, Local, "destination buffer too small", "Destination buffer is too small for encoding.";
         H2cUpgradeDisabled => ProtocolError, Connection, "h2c HTTP/1.1 upgrade is disabled", "`h2c` HTTP/1.1 upgrade is disabled by [`crate::H2Config::allow_h2c_upgrade`].";
         InvalidH2cUpgrade => ProtocolError, Connection, "invalid h2c HTTP/1.1 upgrade request", "Invalid HTTP/1.1 `Upgrade: h2c` request or `HTTP2-Settings` header.";
     }
