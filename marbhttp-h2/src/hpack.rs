@@ -611,9 +611,9 @@ impl HeaderBlockScratch {
         Ok(Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 })
     }
 
-    /// Single-copy Huffman decode into inline buffer (avoids 4x inlining and `/ 5` division on the hot path).
-    #[inline(never)]
-    fn decode_string_into(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize), H2Error> {
+    /// Single-copy Huffman decode into inline buffer (avoids `/ 5` division on the hot path).
+    #[inline(always)]
+    fn decode_string_into(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, bool, bool), H2Error> {
         let &first = buf.first().ok_or(H2Error::CompressionError)?;
         let is_huff = (first & 0x80) != 0;
         let low = first & 0x7F;
@@ -623,22 +623,22 @@ impl HeaderBlockScratch {
         let raw = &buf[int_len..end];
         if !is_huff {
             ensure!(raw.len() <= max_add, H2Error::HeaderListTooLarge);
-            return Ok((self.append_bytes(raw), end));
+            return Ok((self.append_bytes(raw), end, false, false));
         }
         // Shift-based upper bound (`raw.len() * 2 >= raw.len() * 8 / 5`) eliminates division on the hot path.
         if self.heap_buf.is_empty() {
             let start = self.inline_buf_len;
             if start + (raw.len() << 1) <= INLINE_BUF_CAP {
                 let cap = max_add.min(INLINE_BUF_CAP - start);
-                let n = shared_huff::huffman_decode_into_slice(raw, &mut self.inline_buf[start..start + cap]).map_err(|e| match e {
+                let (n, flags) = shared_huff::huffman_decode_into_slice_checked(raw, &mut self.inline_buf[start..start + cap]).map_err(|e| match e {
                     shared_huff::HuffmanError::InvalidCode => H2Error::InvalidHuffman,
                     shared_huff::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge,
                 })?;
                 self.inline_buf_len = start + n;
-                return Ok((Span { off: start as u32, len: n as u32 }, end));
+                return Ok((Span { off: start as u32, len: n as u32 }, end, (flags & 2) != 0, (flags & 1) != 0));
             }
         }
-        Ok((self.decode_huffman_heap(raw, max_add)?, end))
+        Ok((self.decode_huffman_heap(raw, max_add)?, end, false, false))
     }
 }
 
@@ -780,22 +780,22 @@ impl HpackDecoder {
             ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
             let max_kv_bytes = rem_budget - HPACK_ENTRY_OVERHEAD;
 
-            let (name_span, static_idx) = if index == 0 {
-                let (span, n) = scratch.decode_string_into(&block[pos..], max_kv_bytes)?;
+            let (name_span, static_idx, name_clean) = if index == 0 {
+                let (span, n, nc, _) = scratch.decode_string_into(&block[pos..], max_kv_bytes)?;
                 pos += n;
-                (span, 0u8)
+                (span, 0u8, nc)
             } else {
                 let (name, sidx) = self.lookup_name(index)?;
                 ensure!(name.len() <= max_kv_bytes, H2Error::HeaderListTooLarge);
-                (scratch.append_bytes(name), sidx)
+                (scratch.append_bytes(name), sidx, sidx != 0)
             };
 
-            let (val_span, n) = scratch.decode_string_into(&block[pos..], max_kv_bytes.saturating_sub(name_span.len as usize))?;
+            let (val_span, n, _, val_clean) = scratch.decode_string_into(&block[pos..], max_kv_bytes.saturating_sub(name_span.len as usize))?;
             pos += n;
             list_size = list_size.saturating_add((name_span.len as usize).saturating_add(val_span.len as usize).saturating_add(HPACK_ENTRY_OVERHEAD));
             ensure!(list_size <= max_list, H2Error::HeaderListTooLarge);
 
-            scratch.push_span_header(SpanHeader { name: name_span, value: val_span }, static_idx != 0, false, mode == 1);
+            scratch.push_span_header(SpanHeader { name: name_span, value: val_span }, name_clean, val_clean, mode == 1);
             if mode == 2 {
                 let buf = scratch.buffer();
                 self.dynamic.insert_with_static(name_span.as_slice(buf), val_span.as_slice(buf), static_idx);
@@ -806,87 +806,23 @@ impl HpackDecoder {
     }
 }
 
-/// RFC 7541 Appendix B Huffman codes packed as `(code << 8) | bit_len` for direct-to-`Vec` encoding.
-const HUFFMAN_CODES_ENC: [u32; 256] = [
-    0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 0xfffffed, 0xfffffee, 0xfffffef,
-    0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3, 0xffffff4, 0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb, 0x14, 0x3f8, 0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa, 0x3fa, 0x3fb,
-    0xf9, 0x7fb, 0xfa, 0x16, 0x17, 0x18, 0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x5c, 0xfb, 0x7ffc, 0x20, 0xffb, 0x3fc, 0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
-    0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0, 0x1ffc, 0x3ffc, 0x22, 0x7ffd, 0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26, 0x27, 0x6, 0x74, 0x75, 0x28, 0x29, 0x2a, 0x7,
-    0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7ffe, 0x7fc, 0x3ffd, 0x1ffd, 0xffffffc, 0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4, 0x3fffd5, 0x7fffd9, 0x3fffd6, 0x7fffda, 0x7fffdb,
-    0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb, 0x7fffdf, 0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3, 0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef,
-    0x3fffda, 0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde, 0x7fffea, 0x3fffdd, 0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec, 0x1fffe0, 0x1fffe1, 0x3fffe0, 0x1fffe2, 0x7fffed,
-    0x3fffe1, 0x7fffee, 0x7fffef, 0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4, 0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1, 0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7, 0x7ffff2, 0x3fffe8, 0x1ffffec, 0x3ffffe2, 0x3ffffe3,
-    0x3ffffe4, 0x7ffffde, 0x7ffffdf, 0x3ffffe5, 0xfffff1, 0x1ffffed, 0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7, 0x7ffffe2, 0xfffff2, 0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3,
-    0x7ffffe4, 0x7ffffe5, 0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3, 0x3fffea, 0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4, 0x3ffffeb, 0x7ffffe6, 0x3ffffec,
-    0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea, 0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee,
-];
-const HUFFMAN_LENS_ENC: [u8; 256] = [
-    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6,
-    7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14,
-    13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21,
-    23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22,
-    25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
-];
-const HUFFMAN_ENC: [u64; 256] = {
-    let (mut t, mut i) = ([0u64; 256], 0usize);
-    while i < 256 {
-        t[i] = ((HUFFMAN_CODES_ENC[i] as u64) << 8) | (HUFFMAN_LENS_ENC[i] as u64);
-        i += 1;
-    }
-    t
-};
-
-#[inline(always)]
-fn huff_encode_prefixed(s: &[u8], dst: &mut [u8]) -> Option<usize> {
-    let limit = s.len();
-    let (mut pos, mut acc, mut acc_bits) = (1usize, 0u64, 0u32);
-    for &b in s {
-        let e = HUFFMAN_ENC[b as usize];
-        let bits = (e & 0xFF) as u32;
-        acc = (acc << bits) | (e >> 8);
-        acc_bits += bits;
-        if acc_bits >= 32 {
-            acc_bits -= 32;
-            if pos + 4 > limit {
-                return None;
-            }
-            dst[pos..pos + 4].copy_from_slice(&((acc >> acc_bits) as u32).to_be_bytes());
-            pos += 4;
-        }
-    }
-    let tail = (acc_bits as usize).div_ceil(8);
-    if pos + tail > limit {
-        return None;
-    }
-    while acc_bits >= 8 {
-        acc_bits -= 8;
-        dst[pos] = (acc >> acc_bits) as u8;
-        pos += 1;
-    }
-    if acc_bits > 0 {
-        let p = 8 - acc_bits;
-        dst[pos] = ((acc << p) | ((1u64 << p) - 1)) as u8;
-        pos += 1;
-    }
-    dst[0] = 0x80 | ((pos - 1) as u8);
-    Some(pos)
-}
-
-/// Single-flush HPACK string encoder avoiding per-byte `Vec` checks and 128-byte zeroing for short strings.
+/// Single-flush HPACK string encoder using the shared Huffman encoder without per-byte `Vec` checks.
 #[inline(never)]
 fn encode_string(s: &[u8], use_huffman: bool, out: &mut Vec<u8>) {
     let len = s.len();
     if use_huffman && len > 1 {
         if len <= 64 {
             let mut tmp = [0u8; 64];
-            if let Some(total) = huff_encode_prefixed(s, &mut tmp) {
-                out.extend_from_slice(&tmp[..total]);
+            if let Some(hlen) = shared_huff::huffman_encode_into_slice(s, &mut tmp[1..len]) {
+                tmp[0] = 0x80 | (hlen as u8);
+                out.extend_from_slice(&tmp[..1 + hlen]);
                 return;
             }
         } else if len <= 127 {
             let mut tmp = [0u8; 128];
-            if let Some(total) = huff_encode_prefixed(s, &mut tmp) {
-                out.extend_from_slice(&tmp[..total]);
+            if let Some(hlen) = shared_huff::huffman_encode_into_slice(s, &mut tmp[1..len]) {
+                tmp[0] = 0x80 | (hlen as u8);
+                out.extend_from_slice(&tmp[..1 + hlen]);
                 return;
             }
         } else {

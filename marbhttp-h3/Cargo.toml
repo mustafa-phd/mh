@@ -17,7 +17,6 @@ all-features = true
 [features]
 default = ["std"]
 std = [
-    "marbhttp-header/std",
     "marbhttp-header-secure/std",
 ]
 # Optional transport integration note:
@@ -26,7 +25,6 @@ std = [
 # for your `tokio_quiche` connection/stream wrapper (see `README.md` and `transport.rs`).
 
 [dependencies]
-marbhttp-header = { path = "../marbhttp-header", version = "0.1", default-features = false }
 marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }
 
 [lib]

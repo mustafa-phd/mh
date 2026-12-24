@@ -1,6 +1,6 @@
 //! Zero-dependency, `no_std`-capable HTTP/3 (RFC 9114), QPACK (RFC 9204), and QUIC
 //! packet & encryption-level lifecycle (RFC 9000 / RFC 9001) engine integrated with
-//! `marbhttp-header` and `marbhttp-header-secure`.
+//! `marbhttp-header-secure`.
 //!
 //! # Quickstart: End-to-End 1-RTT HTTP/3 Request + `DATA` Verification
 //! ```
@@ -66,14 +66,7 @@ pub mod quic;
 
 #[inline(always)]
 pub(crate) fn write_atomic<S: marbhttp_header_secure::ByteSink + ?Sized, F: FnOnce(&mut S) -> Result<(), error::H3Error>>(out: &mut S, f: F) -> Result<usize, error::H3Error> {
-    let start = out.len();
-    match f(out) {
-        Ok(()) => Ok(out.len() - start),
-        Err(e) => {
-            out.truncate(start);
-            Err(e)
-        }
-    }
+    marbhttp_header_secure::binary_http::write_atomic(out, f)
 }
 
 pub(crate) mod map {
@@ -772,6 +765,20 @@ pub mod frame {
         }
     }
 
+    impl From<marbhttp_header_secure::binary_http::ExtensiblePriority> for H3Priority {
+        #[inline(always)]
+        fn from(p: marbhttp_header_secure::binary_http::ExtensiblePriority) -> Self {
+            Self { urgency: p.urgency, incremental: p.incremental }
+        }
+    }
+
+    impl From<H3Priority> for marbhttp_header_secure::binary_http::ExtensiblePriority {
+        #[inline(always)]
+        fn from(p: H3Priority) -> Self {
+            Self::new(p.urgency, p.incremental)
+        }
+    }
+
     impl H3Priority {
         /// Default RFC 9218 priority (`urgency = 3`, `incremental = false`).
         pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
@@ -786,50 +793,16 @@ pub mod frame {
         ///
         /// Unknown dictionary members and parameters are ignored per RFC 9218 §4; out-of-range urgency
         /// values or malformed syntax leave the corresponding parameter at its default (or return `None`
-        /// only if the field contains non-ASCII control characters).
+        /// if the field contains ASCII control characters).
+        #[inline]
         pub fn parse(input: &[u8]) -> Option<Self> {
-            if input.iter().any(|&b| b < 0x20 && b != b'\t' || b == 0x7f) {
-                return None;
-            }
-            let mut out = Self::DEFAULT;
-            for part in input.split(|&b| b == b',') {
-                let item = part.trim_ascii();
-                if item.is_empty() {
-                    continue;
-                }
-                let bare = item.split(|&b| b == b';').next().unwrap_or(item).trim_ascii();
-                if let Some(eq) = bare.iter().position(|&b| b == b'=') {
-                    let (k, v) = (bare[..eq].trim_ascii(), bare[eq + 1..].trim_ascii());
-                    if k == b"u" && v.len() == 1 && (b'0'..=b'7').contains(&v[0]) {
-                        out.urgency = v[0] - b'0';
-                    } else if k == b"i" {
-                        if v == b"?1" {
-                            out.incremental = true;
-                        } else if v == b"?0" {
-                            out.incremental = false;
-                        }
-                    }
-                } else if bare == b"i" {
-                    out.incremental = true;
-                }
-            }
-            Some(out)
+            marbhttp_header_secure::binary_http::ExtensiblePriority::parse(input).map(Self::from)
         }
 
         /// Serializes this [`H3Priority`] into RFC 9218 Structured Fields Dictionary wire bytes in `out`.
+        #[inline]
         pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> {
-            let u = self.urgency.min(7);
-            crate::write_atomic(out, |out| {
-                if u != Self::DEFAULT.urgency {
-                    out.try_extend_from_slice(&[b'u', b'=', b'0' + u])?;
-                    if self.incremental {
-                        out.try_extend_from_slice(b", i")?;
-                    }
-                } else if self.incremental {
-                    out.try_push(b'i')?;
-                }
-                Ok(())
-            })
+            marbhttp_header_secure::binary_http::ExtensiblePriority::from(self).encode(out).map_err(H3Error::from)
         }
     }
 
@@ -885,7 +858,7 @@ pub mod frame {
 pub mod huffman {
     use alloc::vec::Vec;
     use marbhttp_header_secure::huffman as shared;
-    pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encoded_len};
+    pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
 
     use crate::error::H3Error;
 
@@ -904,7 +877,7 @@ pub mod huffman {
     }
 }
 
-/// RFC 9114 §4.2/§4.3 & RFC 9220 HTTP/3 header validation integrated with `marbhttp-header-secure` and `marbhttp-header`.
+/// RFC 9114 §4.2/§4.3 & RFC 9220 HTTP/3 header validation integrated with `marbhttp-header-secure`.
 pub mod validate {
     pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
     marbhttp_header_secure::define_binary_http_validate!(
@@ -926,7 +899,7 @@ pub use conn::transport;
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode};
 pub use frame::{decode_h3_datagram, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType};
-pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
+pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
 pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
 pub use qpack::{
     decode_decoder_instruction, decode_encoder_instruction, decode_prefixed_int, encode_decoder_instruction, encode_encoder_instruction, encode_prefixed_int, static_entry, static_lookup, IndexingMode, QpackDecodeStatus,

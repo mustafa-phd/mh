@@ -1083,4 +1083,84 @@ th!(items
             assert_eq!(fb.decode_string_into::<7, 0x80>(&dos_wire, 64), Err(StringCodecError::TooLarge));
         }
     }
+    #[test]
+    fn wave_13b_shared_helpers_and_huffman_checked() {
+        use binary_http::{expected_response_body_len, verify_http1_request_head, write_atomic, ExtensiblePriority, RequestMethod};
+
+        // 1. ExtensiblePriority parsing, control-char rejection, and encoding
+        assert_eq!(ExtensiblePriority::parse(b""), Some(ExtensiblePriority::default()));
+        assert_eq!(ExtensiblePriority::parse(b"u=0, i"), Some(ExtensiblePriority { urgency: 0, incremental: true }));
+        assert_eq!(ExtensiblePriority::parse(b"u=7;foo=bar, i=?0;baz"), Some(ExtensiblePriority { urgency: 7, incremental: false }));
+        assert_eq!(ExtensiblePriority::parse(b"u=1, i=?1"), Some(ExtensiblePriority { urgency: 1, incremental: true }));
+        assert_eq!(ExtensiblePriority::parse(b"u=9, unknown=1"), Some(ExtensiblePriority::default()));
+        for bad in [b"u=1\r\n".as_slice(), b"u=1\x00", b"u=1\x1f", b"u=1\x7f", b"\ni"] {
+            assert_eq!(ExtensiblePriority::parse(bad), None, "must reject CTL in {bad:?}");
+        }
+        let mut sbuf = [0u8; 8];
+        let mut sink = SliceSink::new(&mut sbuf);
+        assert_eq!(ExtensiblePriority { urgency: 1, incremental: true }.encode(&mut sink), Ok(6));
+        assert_eq!(sink.as_slice(), b"u=1, i");
+        let mut tiny = [0u8; 2];
+        assert_eq!(ExtensiblePriority { urgency: 1, incremental: false }.encode(&mut SliceSink::new(&mut tiny)), Err(SinkOverflow));
+
+        // 2. expected_response_body_len
+        assert_eq!(expected_response_body_len(200, Some(42), RequestMethod::Head), Some(0));
+        assert_eq!(expected_response_body_len(100, None, RequestMethod::Other), Some(0));
+        assert_eq!(expected_response_body_len(204, None, RequestMethod::Other), Some(0));
+        assert_eq!(expected_response_body_len(304, Some(10), RequestMethod::Other), Some(0));
+        assert_eq!(expected_response_body_len(200, Some(10), RequestMethod::Connect), None);
+        assert_eq!(expected_response_body_len(403, Some(10), RequestMethod::Connect), Some(10));
+        assert_eq!(expected_response_body_len(200, Some(128), RequestMethod::Other), Some(128));
+        assert_eq!(expected_response_body_len(200, None, RequestMethod::Other), None);
+
+        // 3. write_atomic rollback on error
+        let mut abuf = [0u8; 8];
+        let mut asink = SliceSink::new(&mut abuf);
+        asink.try_extend_from_slice(b"OK").unwrap();
+        let res: Result<usize, SinkOverflow> = write_atomic(&mut asink, |s| {
+            s.try_extend_from_slice(b"1234")?;
+            s.try_extend_from_slice(b"56789")?;
+            Ok(())
+        });
+        assert_eq!(res, Err(SinkOverflow));
+        assert_eq!(asink.as_slice(), b"OK");
+        let ok_res: Result<usize, SinkOverflow> = write_atomic(&mut asink, |s| s.try_extend_from_slice(b"!!"));
+        assert_eq!(ok_res, Ok(2));
+        assert_eq!(asink.as_slice(), b"OK!!");
+
+        // 4. verify_http1_request_head (safe verifier used by H2/H3 to_verified_http1)
+        let cfg = SecureConfig::new();
+        assert!(verify_http1_request_head(b"GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n", &cfg).is_ok());
+        assert!(verify_http1_request_head(b"GET /bad HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", &cfg).is_err());
+        assert!(verify_http1_request_head(b"GET /smug HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &cfg).is_err());
+        assert!(verify_http1_request_head(b"GET /ctl HTTP/1.1\r\nHost: a\r\nX-Test: a\x00b\r\n\r\n", &cfg).is_err());
+
+        // 5. huffman_decode_into_slice_checked edge cases & clean_val/clean_name flags
+        let cases: &[(&[u8], bool, bool)] = &[
+            (b"", true, false),
+            (b"a", true, true),
+            (b"content-type", true, true),
+            (b"x-custom-header-0123456789", true, true),
+            (b"X-Upper", true, false),
+            (b"x_under", true, false),
+            (b":path", true, false),
+            (b"application/json; charset=utf-8", true, false),
+            (b" leading-space", false, false),
+            (b"trailing-space ", false, false),
+            (b"slow-tilde~here", false, false),
+        ];
+        for &(plain, exp_val, exp_name) in cases {
+            let mut enc_buf = [0u8; 128];
+            let mut enc_sink = SliceSink::new(&mut enc_buf);
+            huffman::huffman_encode_into(plain, &mut enc_sink).unwrap();
+            let mut dec = [0u8; 128];
+            let (n, flags) = huffman::huffman_decode_into_slice_checked(enc_sink.as_slice(), &mut dec).unwrap();
+            assert_eq!(&dec[..n], plain);
+            assert_eq!((flags & 1) != 0, exp_val, "clean_val mismatch for {plain:?}");
+            assert_eq!((flags & 2) != 0, exp_name, "clean_name mismatch for {plain:?}");
+        }
+        // Invalid padding & EOS rejection & OutputTooLarge
+        assert_eq!(huffman::huffman_decode_into_slice_checked(&[0xFF, 0xFF, 0xFF, 0xFF], &mut [0u8; 8]), Err(huffman::HuffmanError::InvalidCode));
+        assert_eq!(huffman::huffman_decode_into_slice_checked(&[0x00], &mut [0u8; 0]), Err(huffman::HuffmanError::OutputTooLarge));
+    }
 );

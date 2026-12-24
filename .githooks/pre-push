@@ -12,7 +12,7 @@ run_step() {
 run_step cargo test --release --workspace
 run_step cargo test --workspace --doc
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-run_step cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+run_step cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 run_step cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
 run_step sh -n .githooks/pre-commit .githooks/pre-push
 run_step bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh

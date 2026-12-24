@@ -1716,4 +1716,15 @@ fn transport_backpressure_preservation_bounds_and_rfc9218_priority_scheduler() {
     assert!(!pdrv.has_pending_writes());
     let rr_sids: Vec<u64> = ptr.bidi_log.iter().map(|(sid, _, _)| *sid).collect();
     assert!(rr_sids.len() >= 4 && rr_sids[0] == 12 && rr_sids[1] == 16 && rr_sids[2] == 12 && rr_sids[3] == 16);
+
+    // Wave 13B: H3Priority control-char rejection & huffman_encode_into crate-root re-export.
+    assert_eq!(H3Priority::parse(b"u=1\r\n"), None);
+    assert_eq!(H3Priority::parse(b"u=2\x7f"), None);
+    let mut hbuf = [0u8; 32];
+    let mut hsink = SliceSink::new(&mut hbuf);
+    marbhttp_h3::huffman_encode_into(b"marbhttp-h3", &mut hsink).unwrap();
+    assert_eq!(hsink.as_slice().len(), marbhttp_h3::huffman_encoded_len(b"marbhttp-h3"));
+    let mut dec = Vec::new();
+    marbhttp_h3::huffman_decode(hsink.as_slice(), &mut dec, 32).unwrap();
+    assert_eq!(dec, b"marbhttp-h3");
 }

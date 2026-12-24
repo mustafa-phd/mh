@@ -28,7 +28,7 @@ cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
 sh -n .githooks/pre-commit .githooks/pre-push
 bash -n bench/competitors_ext/*.sh

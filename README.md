@@ -167,7 +167,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # Verify no_std compilation and unit tests (split so H2/H3 `alloc` does not unify onto HTTP/1.x)
 cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
-cargo test --no-default-features --lib -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
 
 # Run Clippy with zero warnings across all workspace crates, targets, and fuzz crate

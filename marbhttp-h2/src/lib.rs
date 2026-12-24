@@ -31,22 +31,6 @@ macro_rules! ensure {
         }
     };
 }
-#[inline(always)]
-pub(crate) fn tx_try(f: impl FnOnce() -> Result<(), crate::error::H2Error>) -> Result<(), crate::error::H2Error> {
-    f()
-}
-macro_rules! tx_write {
-    ($out:expr, $body:expr) => {{
-        let __start = $out.len();
-        match crate::tx_try(|| -> Result<(), crate::error::H2Error> { $body }) {
-            Ok(()) => Ok($out.len() - __start),
-            Err(e) => {
-                $out.truncate(__start);
-                Err(e)
-            }
-        }
-    }};
-}
 macro_rules! doc_struct {
     ($(#[$m:meta])* pub struct $name:ident { $($f:ident: $t:ty => $d:literal;)* }) => {
         $(#[$m])* pub struct $name { $(#[doc = $d] pub $f: $t,)* }
@@ -259,7 +243,7 @@ pub use frame::{
 pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
 pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-pub use marbhttp_header_secure::{ByteSink, SliceSink};
+pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
 
 /// Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`.

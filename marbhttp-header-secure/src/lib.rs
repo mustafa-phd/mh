@@ -486,6 +486,20 @@ pub mod _swar {
         #[inline(always)] pub fn is_content_length_14(n: &[u8]) -> bool { n.len() == 14 && (m!(le u64, n, 0) | 0x0020_2020_2020_2020) == CL.0 && (m!(le u64, n, 6) | 0x2020_2020_2020_0020) == CL.1 }
         /// Returns `true` when `n` is ASCII case-insensitively `"transfer-encoding"`.
         #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (m!(le u64, n, 0) | LOWER) == TE.0 && (m!(le u64, n, 9) | LOWER) == TE.1 }
+        /// Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `"host"`.
+        #[inline(always)] pub const fn is_host_w4(w4_lower: u32) -> bool { w4_lower == u32::from_le_bytes(*b"host") }
+        /// Returns `true` when a short (`<= 7` byte) non-`Host` header name may be a security-relevant header (`Expect` or `Upgrade`).
+        #[inline(always)] pub const fn maybe_short_non_host_security_w4(len: usize, w4_lower: u32) -> bool {
+            (len == 6 && w4_lower == u32::from_le_bytes(*b"expe")) || (len == 7 && w4_lower == u32::from_le_bytes(*b"upgr"))
+        }
+        /// Returns `true` if a header name of length `len` starting with `first_byte` could match any HTTP/1.x security/framing header.
+        #[inline(always)] pub const fn maybe_security_header_first(len: usize, first_byte: u8) -> bool {
+            if len > 17 { return false; }
+            let want = super::SEC_FIRST_BYTE[len];
+            if want == 0 { return false; }
+            let f = first_byte | 0x20;
+            f == want || (len == 14 && f == b'h')
+        }
     );
 }
 
@@ -584,13 +598,7 @@ m!(items
             m!(nz m!(m16 i => u8::from(m!(c16 b, no)[i] == b'_') | u8::from(m!(c16 b, no + nl - 16)[i] == b'_')))
         };
         if has_us { return None; }
-        if nl <= 17 {
-            let want = SEC_FIRST_BYTE[nl];
-            if want != 0 {
-                let f = b[no] | 0x20;
-                if f == want || (nl == 14 && f == b'h') { return Some(classify_name_kind(&b[no..no + nl])); }
-            }
-        }
+        if _swar::maybe_security_header_first(nl, b[no]) { return Some(classify_name_kind(&b[no..no + nl])); }
         Some(NameKind::Other)
     }
     #[inline(always)] fn classify_name_trusted(b: &[u8], no: usize, nl: usize) -> (bool, NameKind) {
@@ -1015,14 +1023,10 @@ impl FramingState {
                     }
                     continue;
                 }
-                if nl <= 17 {
-                    let want = SEC_FIRST_BYTE[nl];
-                    if want != 0 {
-                        let no = h.name.off as usize;
-                        if (no as u64 + nl as u64) > blen { self.headers_no_us_slow(buf, &headers[idx..], ver); return; }
-                        let f = buf[no] | 0x20;
-                        if f == want || (nl == 14 && f == b'h') { self.headers_no_us_slow(buf, &headers[idx..], ver); return; }
-                    }
+                if nl <= 17 && SEC_FIRST_BYTE[nl] != 0 {
+                    let no = h.name.off as usize;
+                    if (no as u64 + nl as u64) > blen { self.headers_no_us_slow(buf, &headers[idx..], ver); return; }
+                    if _swar::maybe_security_header_first(nl, buf[no]) { self.headers_no_us_slow(buf, &headers[idx..], ver); return; }
                 }
             }
         }

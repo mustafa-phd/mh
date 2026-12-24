@@ -5,8 +5,8 @@
 use alloc::{vec, vec::Vec};
 
 use crate::{
-    has_non_empty_port, host_valid, normalized_eq_security, parse_content_length, pchar_valid, scheme_valid, stripped_eq_security, validate_method, value_control_free, ByteSink, Header, ParseError, SecureConfig,
-    SecureError, SinkOverflow, Span, TE_TOKEN_CHARS,
+    has_non_empty_port, host_valid, normalized_eq_security, parse_content_length, pchar_valid, scheme_valid, stripped_eq_security, trim_ows, validate_method, value_control_free, ByteSink, FramingState, Header,
+    ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, TE_TOKEN_CHARS,
 };
 
 macro_rules! bh_items { ($($i:item)*) => { $($i)* }; }
@@ -125,14 +125,14 @@ bh_items! {
                 #[doc = "Returns the slice of regular (non-pseudo) header spans from `scratch`."] #[inline] pub fn regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] { &sc.headers()[self.regular_start..self.header_count] }
                 #[doc = "Returns the [`RequestMethod`] category for response-framing rules."] #[inline] pub fn request_method(&self, sc: &$scratch) -> $crate::binary_http::RequestMethod { $crate::binary_http::RequestMethod::from_bytes(self.method(sc)) }
                 #[doc = "Returns the binary HTTP body [`Framing`] corresponding to this validated request."] #[inline] pub const fn framing(&self) -> $crate::binary_http::Framing { match self.content_length { Some(cl) => $crate::binary_http::Framing::ContentLength(cl), None => $crate::binary_http::Framing::StreamDelimited } }
-                #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut impl $crate::ByteSink) -> Result<(), $err> {
+                #[doc = "Serializes this validated request head into an HTTP/1.1 request wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> {
                     if self.protocol.is_some() { return Err(<$err>::InvalidPseudoHeader); }
                     $crate::binary_http::write_http1_request(self.method, self.authority, self.path, self.host, self.regular_headers(sc), sc.buffer(), out).map_err(map_err)
                 }
-                #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header`."] pub fn to_verified_http1(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut alloc::vec::Vec<u8>) -> Result<$crate::SecureOutcome, $err> {
+                #[doc = "Translates this validated request to HTTP/1.1 wire bytes and verifies it with `marbhttp-header-secure`."] pub fn to_verified_http1(&self, sc: &$scratch, cfg: &$crate::SecureConfig, out: &mut alloc::vec::Vec<u8>) -> Result<$crate::SecureOutcome, $err> {
                     let start = out.len();
                     self.write_http1(sc, out)?;
-                    match marbhttp_header::span::parse_request_secure(&out[start..], &mut marbhttp_header::span::Request::default(), cfg)? { marbhttp_header::span::SecureStatus::Complete(o) => Ok(o), marbhttp_header::span::SecureStatus::Partial => Err(<$err>::Incomplete) }
+                    $crate::binary_http::verify_http1_request_head(&out[start..], cfg).map_err(<$err>::from)
                 }
             }
             #[doc = concat!("Validated ", $proto, " response head with spans indexing into the associated scratch buffer.")]
@@ -148,7 +148,7 @@ bh_items! {
             impl $resp_head {
                 #[doc = "Returns the slice of regular (non-pseudo) header spans from `scratch`."] #[inline] pub fn regular_headers<'a>(&self, sc: &'a $scratch) -> &'a [$crate::Header] { &sc.headers()[self.regular_start..self.header_count] }
                 #[doc = "Returns the binary HTTP body [`Framing`] for this response given the originating [`RequestMethod`]."] #[inline] pub const fn framing(&self, method: $crate::binary_http::RequestMethod) -> $crate::binary_http::Framing { $crate::binary_http::response_framing(self.status, self.content_length, method) }
-                #[doc = "Serializes this validated response head into an HTTP/1.1 response wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut impl $crate::ByteSink) -> Result<(), $err> { $crate::binary_http::write_http1_response(self.status, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) }
+                #[doc = "Serializes this validated response head into an HTTP/1.1 response wire block."] pub fn write_http1(&self, sc: &$scratch, out: &mut (impl $crate::ByteSink + ?Sized)) -> Result<(), $err> { $crate::binary_http::write_http1_response(self.status, self.regular_headers(sc), sc.buffer(), out).map_err(map_err) }
             }
             #[doc = concat!("Validates a decoded ", $proto, " request header block against RFC and `marbhttp-header-secure` security policies.")]
             #[inline] pub fn $req_fn(sc: &$scratch, cfg: &$crate::SecureConfig) -> Result<$req_head, $err> { $crate::binary_http::validate_request::<$static_masks, $check_path>(sc.headers(), sc.buffer(), $masks_expr(sc), cfg).map($req_head::from).map_err(map_err) }
@@ -168,6 +168,130 @@ bh_items! {
     #[inline(always)] pub const fn response_framing(status: u16, content_length: Option<u64>, method: RequestMethod) -> Framing {
         if matches!(method, RequestMethod::Head) || (matches!(method, RequestMethod::Connect) && status >= 200 && status < 300) || status < 200 || status == 204 || status == 304 { Framing::NoBody }
         else if let Some(cl) = content_length { Framing::ContentLength(cl) } else { Framing::StreamDelimited }
+    }
+    /// Computes the expected `DATA` body length for a final (`>= 200`) HTTP/2 or HTTP/3 response stream.
+    ///
+    /// Returns `None` for 2xx `CONNECT` tunnels (unbounded stream-delimited tunnel bytes) and stream-delimited bodies,
+    /// `Some(0)` for bodyless responses (`HEAD`, `204`, `304`), and `Some(cl)` when `content-length` is declared.
+    #[inline(always)] pub const fn expected_response_body_len(status: u16, content_length: Option<u64>, method: RequestMethod) -> Option<u64> {
+        if matches!(method, RequestMethod::Connect) && status >= 200 && status < 300 {
+            return None;
+        }
+        match response_framing(status, content_length, method) {
+            Framing::NoBody => Some(0),
+            Framing::ContentLength(cl) => Some(cl),
+            Framing::StreamDelimited => None,
+        }
+    }
+    /// Executes `f(out)` transactionally, rolling `out` back to its initial length on error and returning bytes written on success.
+    #[inline(always)] pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>(out: &mut S, f: F) -> Result<usize, E> {
+        let start = out.len();
+        match f(out) {
+            Ok(()) => Ok(out.len() - start),
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            }
+        }
+    }
+    /// Canonical RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct ExtensiblePriority {
+        /// Urgency level (`0` = highest, `7` = lowest, default `3`).
+        pub urgency: u8,
+        /// Whether response bytes can be processed incrementally (default `false`).
+        pub incremental: bool,
+    }
+    impl Default for ExtensiblePriority { #[inline] fn default() -> Self { Self::DEFAULT } }
+    impl ExtensiblePriority {
+        /// Default RFC 9218 priority (`urgency = 3`, `incremental = false`).
+        pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
+        /// Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.
+        #[inline(always)] pub const fn new(urgency: u8, incremental: bool) -> Self { Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental } }
+        /// Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload).
+        ///
+        /// Returns `None` if `input` contains forbidden ASCII control characters (`< 0x20` except `HTAB`, or `0x7f`).
+        /// Unknown dictionary members, parameters, or out-of-range values are ignored per RFC 9218 §4.
+        #[inline] pub fn parse(input: &[u8]) -> Option<Self> {
+            if input.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) { return None; }
+            let mut out = Self::DEFAULT;
+            for part in input.split(|&b| b == b',') {
+                let item = trim_ows(part);
+                if item.is_empty() { continue; }
+                let bare = trim_ows(item.split(|&b| b == b';').next().unwrap_or(item));
+                if let Some(eq) = bare.iter().position(|&b| b == b'=') {
+                    let (k, v) = (trim_ows(&bare[..eq]), trim_ows(&bare[eq + 1..]));
+                    match k {
+                        b"u" if v.len() == 1 && (b'0'..=b'7').contains(&v[0]) => out.urgency = v[0] - b'0',
+                        b"i" if v == b"?1" => out.incremental = true,
+                        b"i" if v == b"?0" => out.incremental = false,
+                        _ => {}
+                    }
+                } else if bare == b"i" {
+                    out.incremental = true;
+                }
+            }
+            Some(out)
+        }
+        /// Serializes this [`ExtensiblePriority`] into RFC 9218 Structured Fields wire bytes in `out`.
+        ///
+        /// Omits default fields (`u=3`, `i=?0`) so the default priority encodes as 0 bytes.
+        #[inline] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, SinkOverflow> {
+            let u = self.urgency.min(7);
+            let mut buf = [0u8; 6];
+            let len = match (u != Self::DEFAULT.urgency, self.incremental) {
+                (false, false) => 0,
+                (true, false) => { buf[..3].copy_from_slice(&[b'u', b'=', b'0' + u]); 3 }
+                (false, true) => { buf[0] = b'i'; 1 }
+                (true, true) => { buf[..6].copy_from_slice(&[b'u', b'=', b'0' + u, b',', b' ', b'i']); 6 }
+            };
+            if len > 0 { out.try_extend_from_slice(&buf[..len])?; }
+            Ok(len)
+        }
+    }
+    /// Parses and validates a serialized HTTP/1.1 request head in pure safe `#![forbid(unsafe_code)]` Rust.
+    pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
+        bail!(raw.len() > cfg.max_head, SecureError::TooLarge);
+        let find_crlf = |s: &[u8], from: usize| -> Result<usize, SecureError> {
+            let mut i = from;
+            while i + 1 < s.len() {
+                if s[i] == b'\r' && s[i + 1] == b'\n' { return Ok(i); }
+                bail!(s[i] == b'\r' || s[i] == b'\n', SecureError::BareLineEnding);
+                i += 1;
+            }
+            Err(SecureError::Parse(ParseError::Invalid))
+        };
+        let line_end = find_crlf(raw, 0)?;
+        let line = &raw[..line_end];
+        let sp1 = line.iter().position(|&b| b == b' ').ok_or(SecureError::Parse(ParseError::Invalid))?;
+        let sp2 = line[sp1 + 1..].iter().position(|&b| b == b' ').map(|p| sp1 + 1 + p).ok_or(SecureError::Parse(ParseError::Invalid))?;
+        let ver_bytes = &line[sp2 + 1..];
+        let ver = match ver_bytes { b"HTTP/1.0" => 0u8, b"HTTP/1.1" => 1u8, _ => return Err(SecureError::Parse(ParseError::Invalid)) };
+        let method = Span { off: 0, len: sp1 as u32 };
+        let path = Span { off: (sp1 + 1) as u32, len: (sp2 - sp1 - 1) as u32 };
+        validate_method(raw, method, cfg)?;
+        let (mut framing, mut pos, mut count) = (FramingState::new(cfg), line_end + 2, 0usize);
+        loop {
+            bail!(pos + 2 > raw.len(), SecureError::Parse(ParseError::Invalid));
+            if raw[pos] == b'\r' && raw[pos + 1] == b'\n' {
+                pos += 2;
+                break;
+            }
+            let eol = find_crlf(raw, pos)?;
+            count += 1;
+            bail!(count > cfg.max_headers, SecureError::TooLarge);
+            let colon = raw[pos..eol].iter().position(|&b| b == b':').map(|p| pos + p).ok_or(SecureError::MalformedHeaderName)?;
+            let name_bytes = &raw[pos..colon];
+            bail!(name_bytes.is_empty() || !name_bytes.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName);
+            let (mut vs, mut ve) = (colon + 1, eol);
+            while vs < ve && matches!(raw[vs], b' ' | b'\t') { vs += 1; }
+            while ve > vs && matches!(raw[ve - 1], b' ' | b'\t') { ve -= 1; }
+            bail!(!value_control_free(&raw[vs..ve]), SecureError::Parse(ParseError::Invalid));
+            framing.header(raw, Span { off: pos as u32, len: (colon - pos) as u32 }, Span { off: vs as u32, len: (ve - vs) as u32 }, ver, true);
+            pos = eol + 2;
+        }
+        let meta = framing.finish(raw, Some(method), Some(path), ver, None)?;
+        Ok(SecureOutcome::_from_meta(pos, method, path, ver, count, meta))
     }
     /// Validation or serialization failure returned by shared binary HTTP helpers.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -726,7 +850,12 @@ pub mod huffman {
         const FAST_SIZE: usize = 1 << FAST_BITS;
         const FAST_MASK: usize = FAST_SIZE - 1;
         const FAST_SHIFT: u32 = 64 - FAST_BITS;
+        const BAD_NAME0_BIT: u32 = 1 << 14;
+        const BAD_NAME_BOTH_BIT: u32 = 1 << 15;
         struct HuffmanTables { fast: [u32; FAST_SIZE], first_code: [u32; 31], end_code: [u32; 31], base_off: [u16; 31], slow_syms: [u16; 257] }
+        const fn is_bad_lower_name_byte(b: u8) -> bool {
+            !crate::TE_TOKEN_CHARS[b as usize] || (b >= b'A' && b <= b'Z') || b == b'_'
+        }
         const fn build_tables() -> HuffmanTables {
             let (mut one, mut kraft, mut counts, mut first_code, mut end_code, mut sym) = ([(0u8, 0u8); FAST_SIZE], 0u64, [0u16; 31], [u32::MAX; 31], [0u32; 31], 0usize);
             while sym < 257 {
@@ -737,6 +866,7 @@ pub mod huffman {
                 if code < first_code[b] { first_code[b] = code; }
                 if code + 1 > end_code[b] { end_code[b] = code + 1; }
                 if (bits as u32) <= FAST_BITS {
+                    assert!(sym >= 0x20 && sym <= 0x7e);
                     let (start, span, mut i) = ((code as usize) << (FAST_BITS - bits as u32), 1usize << (FAST_BITS - bits as u32), 0);
                     while i < span { assert!(one[start + i].1 == 0); (one[start + i], i) = ((sym as u8, bits), i + 1); }
                 }
@@ -747,9 +877,16 @@ pub mod huffman {
             while idx < FAST_SIZE {
                 let (s0, l0) = one[idx];
                 if l0 != 0 {
+                    let b0 = if is_bad_lower_name_byte(s0) { BAD_NAME0_BIT } else { 0 };
                     let rem = (FAST_BITS as u8) - l0;
                     let (s1, l1) = if rem >= 5 { one[(idx << l0) & FAST_MASK] } else { (0, 0) };
-                    fast[idx] = if l1 != 0 && l1 <= rem { (s0 as u32) | ((s1 as u32) << 8) | ((l0 as u32) << 16) | (1u32 << 20) | (((l0 + l1) as u32) << 24) } else { (s0 as u32) | ((l0 as u32) << 16) | ((l0 as u32) << 24) };
+                    fast[idx] = if l1 != 0 && l1 <= rem {
+                        let bb = if b0 != 0 || is_bad_lower_name_byte(s1) { BAD_NAME_BOTH_BIT } else { 0 };
+                        ((l0 + l1) as u32) | (1u32 << 8) | ((l0 as u32) << 10) | b0 | bb | ((s0 as u32) << 16) | ((s1 as u32) << 24)
+                    } else {
+                        let bb = if b0 != 0 { BAD_NAME_BOTH_BIT } else { 0 };
+                        (l0 as u32) | ((l0 as u32) << 10) | b0 | bb | ((s0 as u32) << 16)
+                    };
                 }
                 idx += 1;
             }
@@ -906,96 +1043,146 @@ pub mod huffman {
                         (self.bits, self.avail, self.rem) = (self.bits | ((u32::from_be_bytes(*c) as u64) << (32 - self.avail)), self.avail + 32, n);
                     }
                 }
+                if self.avail <= 48 {
+                    if let Some((c, n)) = self.rem.split_first_chunk::<2>() {
+                        (self.bits, self.avail, self.rem) = (self.bits | ((u16::from_be_bytes(*c) as u64) << (48 - self.avail)), self.avail + 16, n);
+                    }
+                }
                 while self.avail <= 56 {
                     let Some((&b, n)) = self.rem.split_first() else { break };
                     (self.bits, self.avail, self.rem) = (self.bits | ((b as u64) << (56 - self.avail)), self.avail + 8, n);
                 }
             }
-            #[inline(always)] fn verify_eos_padding(&self) -> Result<(), HuffmanError> {
-                hbail!(self.avail > 7 || (self.avail > 0 && (self.bits | (u64::MAX >> self.avail)) != u64::MAX), HuffmanError::InvalidCode);
-                Ok(())
-            }
         }
 
-        #[inline(always)] fn decode_core<const CHUNKED: bool>(input: &[u8], dst: &mut [u8], mut rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, bool), HuffmanError> {
-            let (fast, mut br, mut pos, mut used_slow) = (&TABLES.fast, BitReader::new(input), 0usize, false);
-            let max_chunk = dst.len();
+        #[inline(always)] fn decode_core<const CHUNKED: bool>(input: &[u8], dst: &mut [u8], mut rem_limit: usize, mut on_flush: impl FnMut(&[u8])) -> Result<(usize, u8), HuffmanError> {
+            let (fast, mut br, max_chunk) = (&TABLES.fast, BitReader::new(input), dst.len());
+            let (mut used_slow, mut bad_name) = (false, 0u32);
             let mut limit = if CHUNKED { max_chunk.min(rem_limit) } else { max_chunk };
+            let mut out = &mut dst[..limit];
             macro_rules! maybe_flush {
                 () => {
-                    if CHUNKED && pos >= max_chunk - 4 {
-                        on_flush(&dst[..pos]);
-                        rem_limit -= pos;
-                        pos = 0;
+                    if CHUNKED && out.len() <= 4 {
+                        let written = limit - out.len();
+                        on_flush(&dst[..written]);
+                        rem_limit -= written;
                         limit = max_chunk.min(rem_limit);
+                        out = &mut dst[..limit];
                     }
                 };
             }
-            macro_rules! emit_checked {
-                ($e:expr, $shift:expr) => {{
-                    let count = 1 + ((($e >> 20) & 1) as usize);
-                    hbail!(pos + count > limit, HuffmanError::OutputTooLarge);
-                    dst[pos] = $e as u8;
-                    if count == 2 { dst[pos + 1] = ($e >> 8) as u8; }
-                    (pos, br.bits, br.avail) = (pos + count, br.bits << $shift, br.avail - $shift);
-                    maybe_flush!();
-                }};
-            }
             loop {
-                let mut hit_long = false;
-                while br.avail >= FAST_BITS * 2 && pos + 4 <= limit {
-                    let d = &mut dst[pos..pos + 4];
+                while br.avail >= 2 * FAST_BITS && out.len() >= 4 {
                     let e1 = fast[(br.bits >> FAST_SHIFT) as usize];
-                    if e1 == 0 { hit_long = true; break; }
-                    let (s1, c1) = (e1 >> 24, 1 + (((e1 >> 20) & 1) as usize));
-                    (br.bits, br.avail, d[0], d[1]) = (br.bits << s1, br.avail - s1, e1 as u8, (e1 >> 8) as u8);
-                    let e2 = fast[(br.bits >> FAST_SHIFT) as usize];
-                    if e2 == 0 { (pos, hit_long) = (pos + c1, true); break; }
-                    let (s2, c2) = (e2 >> 24, 1 + (((e2 >> 20) & 1) as usize));
-                    (br.bits, br.avail, d[c1], d[c1 + 1]) = (br.bits << s2, br.avail - s2, e2 as u8, (e2 >> 8) as u8);
-                    pos += c1 + c2;
-                }
-                maybe_flush!();
-                if !br.rem.is_empty() && br.avail <= 56 {
-                    br.refill();
-                    if !hit_long && br.avail >= FAST_BITS * 2 && pos + 4 <= limit { continue; }
-                }
-                while br.avail >= FAST_BITS {
-                    let e = fast[(br.bits >> FAST_SHIFT) as usize];
-                    if e != 0 { emit_checked!(e, e >> 24); } else {
-                        if br.avail < 30 && !br.rem.is_empty() { break; }
-                        let (sym, shift) = decode_slow(br.bits, br.avail)?;
-                        used_slow = true;
-                        hbail!(pos >= limit, HuffmanError::OutputTooLarge);
-                        (dst[pos], pos, br.bits, br.avail) = (sym, pos + 1, br.bits << shift, br.avail - shift);
+                    if e1 != 0 {
+                        let s1 = e1 & 0xFF;
+                        let c1 = 1 + (((e1 >> 8) & 1) as usize);
+                        out[0] = (e1 >> 16) as u8;
+                        out[1] = (e1 >> 24) as u8;
+                        bad_name |= e1;
+                        br.bits <<= s1;
+                        br.avail -= s1;
+                        let e2 = fast[(br.bits >> FAST_SHIFT) as usize];
+                        if e2 != 0 {
+                            let s2 = e2 & 0xFF;
+                            let c2 = 1 + (((e2 >> 8) & 1) as usize);
+                            out[c1] = (e2 >> 16) as u8;
+                            out[c1 + 1] = (e2 >> 24) as u8;
+                            bad_name |= e2;
+                            out = &mut out[c1 + c2..];
+                            br.bits <<= s2;
+                            br.avail -= s2;
+                            maybe_flush!();
+                            continue;
+                        }
+                        out = &mut out[c1..];
                         maybe_flush!();
                     }
+                    if !br.rem.is_empty() && br.avail < 30 { br.refill(); }
+                    let (sym, s) = decode_slow(br.bits, br.avail)?;
+                    used_slow = true;
+                    hbail!(out.is_empty(), HuffmanError::OutputTooLarge);
+                    out[0] = sym;
+                    out = &mut out[1..];
+                    (br.bits, br.avail) = (br.bits << s, br.avail - s);
+                    maybe_flush!();
                 }
-                if br.rem.is_empty() { break; }
+                if !br.rem.is_empty() && br.avail < 2 * FAST_BITS {
+                    br.refill();
+                    if br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; }
+                }
+                if CHUNKED && out.len() < limit && out.len() < 4 {
+                    let written = limit - out.len();
+                    on_flush(&dst[..written]);
+                    rem_limit -= written;
+                    limit = max_chunk.min(rem_limit);
+                    out = &mut dst[..limit];
+                    if br.avail >= 2 * FAST_BITS && out.len() >= 4 { continue; }
+                }
+                if br.avail < FAST_BITS { break; }
+                let e = fast[(br.bits >> FAST_SHIFT) as usize];
+                if e != 0 {
+                    let count = 1 + (((e >> 8) & 1) as usize);
+                    hbail!(out.len() < count, HuffmanError::OutputTooLarge);
+                    out[0] = (e >> 16) as u8;
+                    if count == 2 { out[1] = (e >> 24) as u8; }
+                    out = &mut out[count..];
+                    bad_name |= e;
+                    let s = e & 0xFF;
+                    (br.bits, br.avail) = (br.bits << s, br.avail - s);
+                } else {
+                    if !br.rem.is_empty() && br.avail < 30 { br.refill(); }
+                    let (sym, s) = decode_slow(br.bits, br.avail)?;
+                    used_slow = true;
+                    hbail!(out.is_empty(), HuffmanError::OutputTooLarge);
+                    out[0] = sym;
+                    out = &mut out[1..];
+                    (br.bits, br.avail) = (br.bits << s, br.avail - s);
+                }
+                maybe_flush!();
+                if br.rem.is_empty() && br.avail < FAST_BITS { break; }
             }
             while br.avail >= 5 {
                 let e = fast[(br.bits >> FAST_SHIFT) as usize];
-                let (lt, l0) = (e >> 24, (e >> 16) & 0xF);
-                if lt != 0 && lt <= br.avail { emit_checked!(e, lt); }
-                else if l0 != 0 && l0 <= br.avail {
-                    hbail!(pos >= limit, HuffmanError::OutputTooLarge);
-                    (dst[pos], pos, br.bits, br.avail) = (e as u8, pos + 1, br.bits << l0, br.avail - l0);
-                    maybe_flush!();
-                } else { break; }
+                let (lt, l0) = (e & 0xFF, (e >> 10) & 0xF);
+                if lt != 0 && lt <= br.avail {
+                    let count = 1 + (((e >> 8) & 1) as usize);
+                    hbail!(out.len() < count, HuffmanError::OutputTooLarge);
+                    out[0] = (e >> 16) as u8;
+                    if count == 2 { out[1] = (e >> 24) as u8; }
+                    out = &mut out[count..];
+                    bad_name |= e;
+                    (br.bits, br.avail) = (br.bits << lt, br.avail - lt);
+                } else if l0 != 0 && l0 <= br.avail {
+                    hbail!(out.is_empty(), HuffmanError::OutputTooLarge);
+                    out[0] = (e >> 16) as u8;
+                    out = &mut out[1..];
+                    bad_name |= (e & BAD_NAME0_BIT) << 1;
+                    (br.bits, br.avail) = (br.bits << l0, br.avail - l0);
+                } else {
+                    break;
+                }
+                maybe_flush!();
             }
-            br.verify_eos_padding()?;
+            hbail!(br.avail > 7 || (br.avail > 0 && (br.bits | (u64::MAX >> br.avail)) != u64::MAX), HuffmanError::InvalidCode);
+            let pos = limit - out.len();
             if CHUNKED && pos > 0 { on_flush(&dst[..pos]); }
-            Ok((pos, used_slow))
+            let clean_val = !used_slow && (pos == 0 || (dst[0] != b' ' && dst[pos - 1] != b' '));
+            let clean_name = !used_slow && pos > 0 && (bad_name & BAD_NAME_BOTH_BIT) == 0;
+            Ok((pos, u8::from(clean_val) | (u8::from(clean_name) << 1)))
         }
 
-        #[inline] pub(crate) fn huffman_decode_into_slice_flagged(input: &[u8], dst: &mut [u8]) -> Result<(usize, bool), HuffmanError> {
+        /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning `(bytes_written, flags)` where
+        /// bit 0 indicates a validated HTTP field-value (no controls/leading/trailing OWS) and bit 1 indicates
+        /// a validated lowercase non-underscore HTTP header name.
+        #[inline(never)] pub fn huffman_decode_into_slice_checked(input: &[u8], dst: &mut [u8]) -> Result<(usize, u8), HuffmanError> {
             let cap = dst.len();
             decode_core::<false>(input, dst, cap, |_| {})
         }
 
         /// Decodes RFC 7541/9204 Huffman bytes directly into `dst`, returning bytes written.
         #[inline] pub fn huffman_decode_into_slice(input: &[u8], dst: &mut [u8]) -> Result<usize, HuffmanError> {
-            huffman_decode_into_slice_flagged(input, dst).map(|(n, _)| n)
+            huffman_decode_into_slice_checked(input, dst).map(|(n, _)| n)
         }
 
         #[cfg(feature = "alloc")]
@@ -1377,8 +1564,21 @@ bh_items! {
             huffman::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add)).map_err(|e| match e { huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge })?;
             Ok(Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 })
         }
-        /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed)`.
-        #[inline(always)] pub fn decode_string_into<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize), StringCodecError> {
+        #[cold] #[inline(never)] fn decode_huffman_slow(&mut self, raw: &[u8], max_add: usize) -> Result<(Span, bool, bool), StringCodecError> {
+            let max_possible = raw.len().saturating_mul(8) / 5;
+            if self.heap_buf.is_empty() {
+                let start = self.inline_buf_len;
+                if start.saturating_add(max_possible.min(max_add)) <= FIELD_BLOCK_INLINE_BUF {
+                    let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
+                    let (n, flags) = huffman::huffman_decode_into_slice_checked(raw, &mut self.inline_buf[start..start + cap]).map_err(|e| match e { huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge })?;
+                    self.inline_buf_len = start + n;
+                    return Ok((Span { off: start as u32, len: n as u32 }, (flags & 2) != 0, (flags & 1) != 0));
+                }
+            }
+            Ok((self.decode_huffman_heap(raw, max_add, max_possible)?, false, false))
+        }
+        /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed, clean_name, clean_val)`.
+        #[inline(always)] pub fn decode_string_checked<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, bool, bool), StringCodecError> {
             let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
             let (is_huff, mask) = ((first & H_BIT_MASK) != 0, if PREFIX_BITS == 8 { 0xff } else { (1u8 << PREFIX_BITS) - 1 });
             let low = first & mask;
@@ -1389,20 +1589,25 @@ bh_items! {
             let end = int_len.checked_add(len).ok_or(StringCodecError::TooLarge)?;
             bail!(buf.len() < end, StringCodecError::Incomplete);
             let raw = &buf[int_len..end];
-            if !is_huff { bail!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end)); }
-            let max_possible = raw.len().saturating_mul(8) / 5;
+            if !is_huff { bail!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, false, false)); }
             if self.heap_buf.is_empty() {
-                let (start, cap_hint) = (self.inline_buf_len, max_possible.min(max_add));
-                if start.saturating_add(cap_hint) <= FIELD_BLOCK_INLINE_BUF {
+                let start = self.inline_buf_len;
+                let fast_bound = raw.len().saturating_mul(2).min(max_add);
+                if start + fast_bound <= FIELD_BLOCK_INLINE_BUF {
                     let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
-                    let (n, used_slow) = huffman::huffman_decode_into_slice_flagged(raw, &mut self.inline_buf[start..start + cap]).map_err(|e| match e { huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge })?;
+                    let (n, flags) = huffman::huffman_decode_into_slice_checked(raw, &mut self.inline_buf[start..start + cap]).map_err(|e| match e { huffman::HuffmanError::InvalidCode => StringCodecError::InvalidHuffman, huffman::HuffmanError::OutputTooLarge => StringCodecError::TooLarge })?;
                     self.inline_buf_len = start + n;
-                    let sp = Span { off: start as u32, len: n as u32 };
-                    if !used_slow && (n == 0 || (self.inline_buf[start] != b' ' && self.inline_buf[start + n - 1] != b' ')) { self.last_clean_val = sp; }
-                    return Ok((sp, end));
+                    return Ok((Span { off: start as u32, len: n as u32 }, end, (flags & 2) != 0, (flags & 1) != 0));
                 }
             }
-            Ok((self.decode_huffman_heap(raw, max_add, max_possible)?, end))
+            let (span, cn, cv) = self.decode_huffman_slow(raw, max_add)?;
+            Ok((span, end, cn, cv))
+        }
+        /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed)`.
+        #[inline(always)] pub fn decode_string_into<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize), StringCodecError> {
+            let (sp, end, _, clean_val) = self.decode_string_checked::<PREFIX_BITS, H_BIT_MASK>(buf, max_add)?;
+            if clean_val { self.last_clean_val = sp; }
+            Ok((sp, end))
         }
     }
     /// Entry metadata stored inside [`DynamicArena`]'s power-of-2 ring buffer.

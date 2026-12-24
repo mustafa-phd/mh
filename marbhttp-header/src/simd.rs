@@ -668,7 +668,7 @@ def_items! {
             if vstart < eol_pos && (unsafe { *ptr.add(vstart) } <= b' ' || unsafe { *ptr.add(eol_pos - 1) } <= 32) { return Err(cnt); }
             if SECURE {
                 let w4 = (w as u32) | 0x2020_2020;
-                if k == 4 && w4 == u32::from_le_bytes(*b"host") {
+                if k == 4 && marbhttp_header_secure::_swar::is_host_w4(w4) {
                     if host_packed != 0 { return Err(cnt); }
                     let hlen = eol_pos - vstart;
                     host_packed = (vstart as u64) | ((hlen as u64) << 32);
@@ -688,7 +688,7 @@ def_items! {
                             host_ok = !unsafe { *ptr.add(vstart + ls) }.is_ascii_digit();
                         }
                     }
-                } else if k >= 6 && (w4 == u32::from_le_bytes(*b"expe") || w4 == u32::from_le_bytes(*b"upgr")) {
+                } else if marbhttp_header_secure::_swar::maybe_short_non_host_security_w4(k, w4) {
                     return Err(cnt);
                 }
             }
@@ -753,9 +753,8 @@ def_items! {
             // SAFETY: `sp <= eol_pos < total`.
             let vstart = sp + (unsafe { *ptr.add(sp) } == b' ') as usize;
             if vstart < eol_pos && (unsafe { *ptr.add(vstart) } <= b' ' || unsafe { *ptr.add(eol_pos - 1) } <= 32) { return Err(cnt); }
-            if SECURE && k >= 6 {
-                let w4 = (w as u32) | 0x2020_2020;
-                if w4 == u32::from_le_bytes(*b"upgr") || w4 == u32::from_le_bytes(*b"expe") { return Err(cnt); }
+            if SECURE && marbhttp_header_secure::_swar::maybe_short_non_host_security_w4(k, (w as u32) | 0x2020_2020) {
+                return Err(cnt);
             }
             // SAFETY: `cnt < hcap`, `pos..cp` are valid ASCII alpha tchars, and `vstart..eol_pos` are in bounds.
             unsafe { O::write_at(hptr.add(cnt), buf, pos, cp, vstart, eol_pos); }

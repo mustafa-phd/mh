@@ -544,5 +544,8 @@ def_items! {
         assert_eq!(format_unsatisfied_content_range(100, &mut fbuf), Some("bytes */100"));
         assert_eq!(cr_known.format_into(&mut fbuf[..8]), None);
         assert_eq!(cr_unsat.format_into(&mut fbuf[..8]), None);
+        let cfg1 = ParserConfig::default();
+        let cfg2 = cfg1;
+        assert_eq!(cfg1, cfg2);
     }
 }
