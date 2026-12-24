@@ -651,11 +651,13 @@ pub mod diff_oracle {
         }
         pub fn verify_uri_invariants(input: &[u8]) -> Result<(), String> {
             use marbhttp_header::uri::{parse_authority_bytes, parse_path_and_query, parse_target_bytes, parse_target_with_browser, TargetForm};
-            use marbhttp_header_secure::Span;
+            use marbhttp_header_secure::{uri as sec_uri, Span};
             if let Ok(len) = u32::try_from(input.len()) {
                 let sp = Span { off: 0, len };
                 let strict = parse_target_bytes(input);
+                ceq("uri target fast vs sec", &strict, &sec_uri::parse_target_bytes(input))?;
                 let browser = parse_target_with_browser(input, sp, true);
+                ceq("uri browser fast vs sec", &browser, &sec_uri::parse_target_with_browser(input, sp, true))?;
                 if let Ok(t) = strict {
                     ceq("uri browser monotonic", &browser, &Ok(t))?;
                     match t.form() {
@@ -674,12 +676,16 @@ pub mod diff_oracle {
                 } else if let Ok(bt) = browser {
                     let _ = bt.query_pairs(input).count();
                 }
-                if let Ok(pq) = parse_path_and_query(input, sp) {
+                let pq_res = parse_path_and_query(input, sp);
+                ceq("uri pq fast vs sec", &pq_res, &sec_uri::parse_path_and_query(input, sp))?;
+                if let Ok(pq) = pq_res {
                     ensure!(!input.is_empty() && pq.query_slice(input).map_or_else(|| pq.path_slice(input) == input, |q| pq.path_slice(input).len() + 1 + q.len() == input.len()), "bad path_and_query");
                     let _ = pq.query_pairs(input).count();
                 }
             }
-            if let Ok(auth) = parse_authority_bytes(input) {
+            let auth_res = parse_authority_bytes(input);
+            ceq("uri auth fast vs sec", &auth_res, &sec_uri::parse_authority_bytes(input))?;
+            if let Ok(auth) = auth_res {
                 ensure!(!auth.host_slice(input).is_empty() && !auth.host_unbracketed(input).is_empty(), "empty authority host");
             }
             Ok(())

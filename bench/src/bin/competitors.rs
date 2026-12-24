@@ -234,10 +234,12 @@ items! {
         ];
         for (ulbl, ubytes) in uri_cases {
             let ul = ubytes.len();
-            assert!(marbhttp_header_secure::uri::parse_target_bytes(ubytes).is_ok());
+            let fast = marbhttp_header::uri::parse_target_bytes(ubytes);
+            assert!(fast.is_ok() && fast == marbhttp_header_secure::uri::parse_target_bytes(ubytes), "{ulbl}");
             assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_uri_with(&chumsky_uri_p, ubytes)), (ul, ul, ul, ul), "{ulbl}");
             let urows = [
-                rb("marb-uri", ul, g, || usize::from(marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
+                rb("marb-uri", ul, g, || usize::from(marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
+                rb("marb-uri-sec", ul, g, || usize::from(marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
                 rb("nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))),
                 rb("winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))),
                 rb("pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))),

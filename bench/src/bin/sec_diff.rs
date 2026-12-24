@@ -164,6 +164,11 @@ items! {
             b"http://example.com\\path",
             b"http://\t.example.com/",
             b"//relative.example.com/path",
+            // SIMD/SWAR fast-path parity vectors (>= 16B / >= 32B)
+            b"/v1/items/42?sort=desc&limit=50",
+            b"http://[2001:db8::1]:8080/health?check=full",
+            b"/v1/items/0123456789abcdef0123456789?bad=%2g",
+            b"/v1/items/0123456789abcdef0123456789\x00tail",
         ]
         .to_vec();
         let h2_c: &[&[u8]] = &[
