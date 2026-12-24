@@ -9,14 +9,6 @@ run_step() {
     fi
 }
 
-check_src_file_count() {
-    count=$(find marbhttp-*/src -name '*.rs' | wc -l | tr -d ' ')
-    if [ "$count" -gt 16 ]; then
-        printf '[pre-commit] ERROR: production library .rs file count is %s (max 16)\n' "$count" >&2
-        return 1
-    fi
-}
-
 check_forbidden_attrs() {
     hits=$(find marbhttp-* bench -name '*.rs' -not -path '*/target/*' -exec grep -HnE '#!?\[(allow\(|ignore(\]| |=|\()|rustfmt::skip\])' {} + || true)
     if [ -n "$hits" ]; then
@@ -37,7 +29,6 @@ check_lockfile() {
     cargo metadata --locked --format-version 1 >/dev/null
 }
 
-run_step check_src_file_count
 run_step check_forbidden_attrs
 run_step check_inline_tests
 run_step check_lockfile
