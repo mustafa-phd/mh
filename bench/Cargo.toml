@@ -15,6 +15,11 @@ doctest = false
 httparse = "1.10.1"
 ntex-httparse = "=2.2.0"
 http-range-header = "1.1.0"
+nom = "8.0.0"
+winnow = "1.0.5"
+pest = "2.9.7"
+pest_derive = "2.9.7"
+chumsky = "0.12.0"
 marbhttp-header = { path = "../marbhttp-header" }
 marbhttp-header-secure = { path = "../marbhttp-header-secure" }
 marbhttp-body = { path = "../marbhttp-body" }

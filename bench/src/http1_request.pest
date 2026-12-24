@@ -1,0 +1,16 @@
+tchar = _{
+    ASCII_ALPHANUMERIC
+    | "!" | "#" | "$" | "%" | "&" | "'" | "*" | "+" | "-" | "."
+    | "^" | "_" | "`" | "|" | "~"
+}
+
+method = @{ tchar+ }
+target = @{ ('\x21'..'\x7E')+ }
+version = @{ "0" | "1" }
+request_line = { method ~ " " ~ target ~ " HTTP/1." ~ version ~ "\r\n" }
+
+header_name = @{ tchar+ }
+header_value = @{ (!("\r" | "\n") ~ ANY)* }
+header = { header_name ~ ":" ~ (" " | "\t")* ~ header_value ~ "\r\n" }
+
+request = { SOI ~ request_line ~ header* ~ "\r\n" }
