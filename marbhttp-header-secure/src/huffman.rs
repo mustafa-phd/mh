@@ -120,7 +120,7 @@ compact_items! {
         if !crate::TE_TOKEN_CHARS[b as usize] || (b >= b'A' && b <= b'Z') { f |= CC_NOT_LOWER_TCHAR; }
         if b == b'_' { f |= CC_UNDERSCORE; }
         if b == b' ' || b == b'\t' { f |= CC_OWS; }
-        if crate::PCHAR_LUT[b as usize] != 1 { f |= CC_NOT_PCHAR; }
+        if crate::headers::PCHAR_LUT[b as usize] != 1 { f |= CC_NOT_PCHAR; }
         f
     }
     const fn build_tables() -> HuffmanTables {

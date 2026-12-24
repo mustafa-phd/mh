@@ -2208,4 +2208,63 @@ th!(items
             assert_eq!(uri::parse_target_bytes(raw), Err(MalformedRequestTarget));
         }
     }
+
+    #[test]
+    fn unified_pipeline_terminating_crlf_and_outbound_obscured_parity() {
+        let cfg = SecureConfig::new();
+        let lax_us = cfg.with_strict_no_underscores(false);
+
+        // 1. Regression for deferred CRLF flush at the last header (`checked_up_to == hs.len()`):
+        //    trailing OWS on an earlier header followed by a security header as the final header
+        //    with a MISSING terminating blank `\r\n` must ALWAYS be rejected as `BareLineEnding`.
+        let sp = |off, len| Span { off, len };
+        let raw_req = b"POST / HTTP/1.1\r\nHost: example.com \r\nContent-Length: 0\r\n";
+        let hs_req = [
+            Header { name: sp(17, 4), value: sp(23, 11) }, // value excludes trailing space before \r\n
+            Header { name: sp(37, 14), value: sp(53, 1) }, // last header is Content-Length, no final \r\n
+        ];
+        assert_eq!(
+            validate_preparsed_request_headers(raw_req, &hs_req, &cfg, Some(sp(5, 1)), 1, Some(sp(0, 4))),
+            Err(BareLineEnding)
+        );
+        assert_eq!(
+            validate_request_headers_strict(raw_req, &hs_req, &cfg, Some(sp(5, 1)), 1, Some(sp(0, 4))),
+            Err(BareLineEnding)
+        );
+        let raw_resp = b"HTTP/1.1 200 OK\r\nX-Pad: ok \r\nContent-Length: 0\r\n";
+        let hs_resp = [
+            Header { name: sp(17, 5), value: sp(24, 2) },
+            Header { name: sp(29, 14), value: sp(45, 1) },
+        ];
+        assert_eq!(validate_preparsed_response_headers(raw_resp, &hs_resp, &cfg, 1, Some(200)), Err(BareLineEnding));
+        assert_eq!(validate_response_headers(raw_resp, &hs_resp, &cfg, 1, Some(200)), Err(BareLineEnding));
+
+        // 2. Outbound HTTP/1.1 encoders enforce the exact same full 9-header OBSCURED_SECURITY_HEADERS
+        //    single source of truth when `strict_no_underscores == false`.
+        for (name, val) in [
+            (b"T_E".as_slice(), b"trailers".as_slice()),
+            (b"Keep_Alive", b"timeout=5"),
+            (b"Proxy_Connection", b"keep-alive"),
+            (b"Content_Length", b"0"),
+            (b"Transfer_Encoding", b"chunked"),
+            (b"H_ost", b"evil.com"),
+            (b"Con_nection", b"close"),
+            (b"HTTP2_Settings", b"AAMAAABkAAQAAP__"),
+            (b"Up_grade", b"websocket"),
+        ] {
+            let mut buf = [0u8; 256];
+            let mut sink = SliceSink::new(&mut buf);
+            assert_eq!(
+                encode_http1_request_head(b"GET", b"/", &[(b"Host", b"example.com"), (name, val)], &lax_us, &mut sink),
+                Err(Http1EncodeError::Security(UnderscoreInHeaderName)),
+                "outbound req should reject obscured {name:?}"
+            );
+            sink.clear();
+            assert_eq!(
+                encode_http1_response_head(200, &[(name, val)], &lax_us, &mut sink),
+                Err(Http1EncodeError::Security(UnderscoreInHeaderName)),
+                "outbound resp should reject obscured {name:?}"
+            );
+        }
+    }
 );
