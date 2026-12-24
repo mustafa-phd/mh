@@ -501,8 +501,6 @@ pub mod _swar {
     m!(items
         /// Packs up to 8 bytes starting at `at` into a little-endian `u64`.
         pub const fn pack8(s: &[u8], at: usize) -> u64 { let (mut w, mut i) = (0u64, 0); while i < 8 { if at + i < s.len() { w |= (s[at + i] as u64) << (8 * i); } i += 1; } w }
-        /// Packed lowercase `"host"` constant.
-        pub const NAME_HOST: u64 = pack8(b"host", 0);
         const CL: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 6));
         const TE: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 9));
         pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020;
@@ -515,10 +513,6 @@ pub mod _swar {
         #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (m!(le u64, n, 0) | LOWER) == TE.0 && (m!(le u64, n, 9) | LOWER) == TE.1 }
         /// Returns `true` when lowercase 4-byte little-endian `w4_lower` equals `"host"`.
         #[inline(always)] pub const fn is_host_w4(w4_lower: u32) -> bool { w4_lower == u32::from_le_bytes(*b"host") }
-        /// Returns `true` when a short (`<= 7` byte) non-`Host` header name may be a security-relevant header (`Expect` or `Upgrade`).
-        #[inline(always)] pub const fn maybe_short_non_host_security_w4(len: usize, w4_lower: u32) -> bool {
-            (len == 6 && w4_lower == u32::from_le_bytes(*b"expe")) || (len == 7 && w4_lower == u32::from_le_bytes(*b"upgr"))
-        }
         /// Returns `true` if a header name of length `len` starting with `first_byte` could match any HTTP/1.x security/framing header.
         #[inline(always)] pub const fn maybe_security_header_first(len: usize, first_byte: u8) -> bool {
             if len > 17 { return false; }
@@ -907,10 +901,21 @@ m!(items
         let ci = if auth.first() == Some(&b'[') { auth.iter().position(|&b| b == b']').map(|c| c + 1) } else { auth.iter().position(|&b| b == b':') };
         ci.is_some_and(|c| auth.get(c) == Some(&b':') && c + 1 < auth.len())
     }
-    fn strip_def_port<'a>(h: &'a [u8], sch: &[u8]) -> &'a [u8] {
-        let h = h.strip_suffix(b":").filter(|_| h.len() > 1).unwrap_or(h);
-        let p: &[u8] = if sch.eq_ignore_ascii_case(b"http") { b":80" } else if sch.eq_ignore_ascii_case(b"https") { b":443" } else { return h };
-        h.strip_suffix(p).filter(|r| !r.is_empty()).unwrap_or(h)
+    fn split_auth_port(h: &[u8]) -> (&[u8], Option<u16>) {
+        let sep = if h.first() == Some(&b'[') {
+            h.iter().position(|&b| b == b']').and_then(|c| (h.get(c + 1) == Some(&b':')).then_some(c + 1))
+        } else {
+            h.iter().position(|&b| b == b':')
+        };
+        match sep {
+            Some(c) if c > 0 => (&h[..c], parse_port_opt(&h[c + 1..]).flatten()),
+            _ => (h, None),
+        }
+    }
+    fn authority_matches(a: &[u8], b: &[u8], sch: &[u8]) -> bool {
+        let def = if sch.eq_ignore_ascii_case(b"http") { Some(80) } else if sch.eq_ignore_ascii_case(b"https") { Some(443) } else { None };
+        let ((ha, pa), (hb, pb)) = (split_auth_port(a), split_auth_port(b));
+        ha.eq_ignore_ascii_case(hb) && pa.filter(|&p| Some(p) != def) == pb.filter(|&p| Some(p) != def)
     }
     #[inline(always)] fn split_pq_unchecked(s: &[u8], base_off: u32) -> uri::PathAndQuery {
         match s.iter().position(|&b| b == b'?') {
@@ -978,7 +983,7 @@ m!(items
                 m!(ok m != b"CONNECT", bad);
                 if let Some(h) = hs {
                     let sch = parsed.scheme.map_or(b"".as_slice(), |s| s.as_slice(ps));
-                    m!(ok strip_def_port(&ps[a_start..a_end], sch).eq_ignore_ascii_case(strip_def_port(span_bytes(buf, h)?, sch)), SecureError::HostAuthorityMismatch);
+                    m!(ok authority_matches(&ps[a_start..a_end], span_bytes(buf, h)?, sch), SecureError::HostAuthorityMismatch);
                 }
             }
             uri::TargetForm::Authority => {
@@ -1233,7 +1238,7 @@ impl FramingState {
                 Connection => for p in vb.split(|&c| c == b',') {
                     let t = trim_slice_slow(p, 0).0;
                     m!(ok !(t.eq_ignore_ascii_case(b"host") || t.eq_ignore_ascii_case(b"content-length") || t.eq_ignore_ascii_case(b"transfer-encoding")), ConnectionListsFramingHeader);
-                    self.flags |= match_conn_fast(t) | (u32::from(t.eq_ignore_ascii_case(b"upgrade")) * FS_CUPG);
+                    self.flags |= match_conn_fast(t);
                 },
                 Upgrade => {
                     if (self.flags & FS_UPG) == 0 { (self.flags, self.upgrade_span) = (self.flags | FS_UPG, vs); }

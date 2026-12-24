@@ -5,9 +5,8 @@ Workspace benchmark binaries for `marbhttp` (`marbhttp-header`, `marbhttp-header
 ## Built-in Rust Benchmarks
 
 ```bash
-# Head-to-head against published Rust competitors:
-#   - HTTP parsers: httparse, ntex-httparse, http-range-header
-#   - Rust parser combinators / PEG: nom, winnow, pest, chumsky
+# Head-to-head against published Rust HTTP parsers & parser combinators
+# (httparse, ntex-httparse, http-range-header, nom, winnow, pest, chumsky)
 # Covers HTTP/1.x request head, response head, chunked bodies, Range headers, and URI/authority parsing.
 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin competitors -p bench
 
@@ -17,6 +16,8 @@ cargo run --release --bin bodybench -p bench
 cargo run --release --bin h2bench -p bench -- --json
 cargo run --release --bin h3bench -p bench -- --tsv
 ```
+
+`competitors` benchmarks `marb-normal`, `marb-lazy`, `marb-lazy+Host`, and `marb-secure` directly against both dedicated HTTP parsers (`httparse`, `ntex-httparse`, `http-range-header`) and idiomatic zero-copy Rust parser combinators (`nom`, `winnow`, `pest`, `chumsky` implemented in `bench/src/parser_competitors.rs` + `bench/src/http1_request.pest`) on the exact same 8 HTTP/1.1 request workloads (`tiny`, `small`, `med`, `b430`, `browser`, `pico`, `hdr40`, `big`). Unit tests in `bench/src/parser_competitors.rs` verify full parity (method, target, version, header count, consumed bytes, and malformed-request rejection) across all 4 parser combinators.
 
 `competitors` also supports:
 - `--export-payloads <dir>`: writes the exact 8 HTTP/1.x request head payloads (`head_*.bin`), 2 trailer-free chunked payloads (`chunk_small.bin`, `chunk_large.bin`), and `manifest.tsv` to `<dir>`.
@@ -61,18 +62,13 @@ To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصا
 
 ## RFC Conformance, Smuggling/Differential Fuzzing & Local Security Verification
 
-`bench` includes deterministic RFC conformance, HTTP smuggling/desync differential verification, grammar-aware differential fuzzing, a stateful/loopback/stdin/qlog protocol harness, an ABNF grammar specification, and a C11 C-ABI/formal oracle — all strictly inside `bench/**` without modifying library dependencies:
+`bench` includes deterministic RFC conformance, HTTP smuggling/desync differential verification, grammar-aware differential fuzzing, a stateful/loopback/stdin/qlog protocol harness (`proto_harness`), an ABNF grammar specification (`bench/verify/http_grammar.abnf`), and a C11 C-ABI/formal oracle (`bench/verify/c_abi_oracle.c`) — all strictly inside `bench/**` without modifying any `marbhttp-*` library crate:
 
 ```bash
 # Deterministic RFC 9110/9111/9112/9113/9114/3986/9651 conformance suite
-# (h1spec/Http11Probe, h2spec + RFC 7541 hpack-test-case, h3spec/h3i + ls-qpack/quic-go/qpack,
-#  URI/authority differential edge cases, RFC 9651 structured-field-tests & RFC 9218 Priority)
 cargo run --release -p bench --bin rfc_conformance
 
-# Smuggling/desync differential corpus
-# (HTTP Garden, FRAMESHIFTER, T-Reqs, HDiff, Mecone, Gudifu, Prism, HDHUNTER, Narcissus,
-#  PulseParse, URL Parser Diff Fuzzing, h2csmuggler, http2smugl, http2fuzz, PortSwigger,
-#  http-desync-guardian, HTTPWookiee, smugglex, Smuggler, QuicDrawH3/QUIC-Fuzz)
+# Smuggling/desync differential corpus (45 H1 + 18 URI + 21 H2 + 20 H3 vectors)
 cargo run --release -p bench --bin sec_diff
 
 # ABNF grammar-aware structured differential fuzzer across all parsers & codecs
@@ -83,30 +79,49 @@ cargo run --release -p bench --bin proto_harness -- --self-test
 cargo run --release -p bench --bin proto_harness -- --dump-grammar-seeds /tmp/mh_seeds
 cargo run --release -p bench --bin proto_harness -- --emit-qlog /tmp/mh_trace.sqlog
 
-# All-in-one local verification runner (runs all built-in suites + C-ABI oracle and
-# auto-detects every optional fuzzer, RFC suite, smuggling tool, and formal verifier)
+# All-in-one local verification runner (runs fast local gates + proto_harness + C-ABI oracle,
+# auto-detects all optional fuzzers, RFC suites, differential/smuggling tools, and formal verifiers,
+# and prints a [PASS]/[SKIP] summary table)
 bash bench/verify/run_security_verify.sh
 ```
 
-### Optional External Tools (Auto-Detected by `bench/verify/run_security_verify.sh`)
+### Full Verification Tooling Matrix (`bench/verify/run_security_verify.sh`)
 
-- **Coverage-Guided Fuzzers + ASan/UBSan**:
-  - `libFuzzer` (`cargo-fuzz`): `rustup toolchain install nightly && cargo install cargo-fuzz && RUSTFLAGS="-Zsanitizer=address,undefined" cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time=60`
-  - `AFL++` (`cargo-afl`): `cargo install cargo-afl && cargo build --release -p bench --bin proto_harness && afl-fuzz -i /tmp/mh_seeds -o /tmp/afl_out -- ./target/release/proto_harness --stdin h1`
-  - `honggfuzz` (`cargo-hfuzz`): `cargo install honggfuzz && honggfuzz -i /tmp/mh_seeds -- ./target/release/proto_harness --stdin h1`
-  - `LibAFLstar`: build from <https://github.com/AFLplusplus/LibAFL> targeting `proto_harness --stdin <h1|h2|h3|uri|range|chunked>` with `bench/verify/http_grammar.abnf`.
-- **Grammar Mutators (`Nautilus`, `GrammarMutator`, `Gramatron`, `dippy_gram`)**:
-  - Use `bench/verify/http_grammar.abnf` and seeds from `proto_harness --dump-grammar-seeds /tmp/mh_seeds` to drive `proto_harness --stdin <mode>` (and `difffuzz`).
-- **Stateful, Network & QUIC/H3 Harnesses (`AFLNet`, `StateAFL`, `NSFuzz`, `ChatAFL`, `ProFuzzBench`, `Nyx-Net`, `LLM-Boofuzz`, `QuicDrawH3`, `QUIC-Fuzz`, `QUIC-Ivy`, `QUIC-Tracker`, `QUIC/WebTransport Interop Runner`, `qlog`/`qvis`)**:
-  - Start the local loopback TCP adapter: `cargo run --release -p bench --bin proto_harness -- --tcp-server 127.0.0.1:18080`
-  - Feed QUIC/H3 frames via `proto_harness --stdin h3` and inspect generated `qlog` JSON-SEQ traces (`proto_harness --emit-qlog /tmp/mh_trace.sqlog`) in `qvis` (<https://qvis.quictools.info/>).
-- **Differential & Smuggling External Suites (`HTTP Garden`, `FRAMESHIFTER`, `T-Reqs`, `HDiff`, `Mecone`, `Gudifu`, `Prism`, `HDHUNTER`, `Narcissus`, `PulseParse`, `Grammar-Aware Differential Fuzzing of URL Parsers`, `h2csmuggler`, `http2smugl`, `http2fuzz`, `PortSwigger HTTP Request Smuggler`, `http-desync-guardian`, `HTTPWookiee`, `smugglex`, `Smuggler`)**:
-  - Curated vectors for all suites run deterministically in `sec_diff`; external CLIs can target `proto_harness --tcp-server 127.0.0.1:18080` or `proto_harness --stdin <h1|h2|uri>`.
-- **External RFC & Protocol Suites (`h1spec`, `Http11Probe`, `h2spec`, `h3spec`, `h3i`, `hpack-test-case`, `structured-field-tests`, `ls-qpack`, `quic-go/qpack`)**:
-  - Built-in assertions run in `rfc_conformance`; external binaries (`h2spec`: `go install github.com/summerwind/h2spec/cmd/h2spec@latest`, `h3i`: `cargo install --git https://github.com/cloudflare/quiche h3i`) are auto-detected in `run_security_verify.sh`.
-- **Rust & Formal / C-ABI Verification (`Miri`, `Kani`, `Verus`, `Prusti`, `DaeDaLus`, `EverParse`, `Hammer`, `Nail`, `CBMC`, `KLEE`, `Frama-C`)**:
-  - `Miri`: `rustup toolchain install nightly --component miri && for pkg in marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do cargo +nightly miri test --no-default-features --lib -p "$pkg"; done`
-  - `Kani`: `cargo install --locked kani-verifier && cargo kani setup && cargo kani -p marbhttp-header-secure`
-  - `Verus` / `Prusti`: install from <https://github.com/verus-lang/verus> / <https://github.com/viperproject/prusti-dev>
-  - `CBMC` / `KLEE` / `Frama-C` / `DaeDaLus` / `EverParse` / `Hammer` / `Nail`: cross-checked against `bench/verify/c_abi_oracle.c` (`cbmc -DCBMC --bounds-check --pointer-check --function cbmc_harness_quic_varint bench/verify/c_abi_oracle.c`, `frama-c -wp bench/verify/c_abi_oracle.c`) and `bench/verify/http_grammar.abnf`.
+`bench/verify/run_security_verify.sh` always runs the fast built-in gates (`cargo test --release -p bench`, `rfc_conformance`, `sec_diff`, `difffuzz --iters 5000`, `proto_harness --self-test`, `bench/verify/c_abi_oracle.c`, and `bench/verify/http_grammar.abnf`) and automatically detects or provides install guidance for every tool across all 4 verification categories:
 
+#### 1. Coverage-Guided, Grammar & Stateful Fuzzers + Sanitizers
+- **libFuzzer (`cargo-fuzz`) + ASan/UBSan (`-Zsanitizer=address,undefined`)**:
+  ```bash
+  rustup toolchain install nightly && cargo install cargo-fuzz
+  RUSTFLAGS="-Zsanitizer=address,undefined" \
+      cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time=60
+  ```
+- **AFL++ (`cargo-afl` / `afl-fuzz`)**: `cargo install afl` or `apt install afl++` (target `proto_harness --stdin h1`)
+- **honggfuzz (`cargo-hfuzz`)**: `cargo install honggfuzz` (target `proto_harness --stdin h1`)
+- **LibAFL / LibAFLstar**: custom Rust fuzzers (`LIBAFL_DIR` or `libafl_cc`/`libaflstar` in `PATH`)
+- **Grammar mutators** (`bench/verify/http_grammar.abnf` + `proto_harness --dump-grammar-seeds`): **Nautilus** (`NAUTILUS_DIR`), **GrammarMutator** (`GRAMMAR_MUTATOR_DIR`), **Gramatron** (`GRAMATRON_DIR`), **dippy_gram** (`DIPPY_GRAM_DIR`)
+- **Stateful & QUIC/HTTP3 fuzzers** (`proto_harness --tcp-server 127.0.0.1:18080`, `--stdin h3`, `--emit-qlog`): **AFLNet** (`AFLNET_DIR`), **StateAFL** (`STATEAFL_DIR`), **NSFuzz** (`NSFUZZ_DIR`), **ChatAFL** (`CHATAFL_DIR`), **ProFuzzBench** (`PROFUZZBENCH_DIR`), **Nyx-Net** (`NYX_NET_DIR`), **LLM-Boofuzz** (`LLM_BOOFUZZ_DIR` / `boofuzz`), **QuicDrawH3** (`QUICDRAWH3_DIR`), **QUIC-Fuzz** (`QUIC_FUZZ_DIR`), **QUIC-Ivy** (`QUIC_IVY_DIR` / `ivy_check`), **QUIC-Tracker** (`QUIC_TRACKER_DIR`), **QUIC Interop** (`QUIC_INTEROP_DIR`), **qlog / qvis** (`QLOG_DIR` / `qvis`)
+
+#### 2. RFC & Conformance Suites (RFC 9110 / 9111 / 9112 / 9113 / 9114 / 9651 / 3986)
+- **Built-in**: `rfc_conformance` (deterministic RFC 9110/9111/9112/9113/9114/9651/3986 vectors)
+- **HTTP/1.x**: **h1spec** (`H1SPEC_DIR`), **Http11Probe** (`HTTP11PROBE_DIR`)
+- **HTTP/2 & HPACK**: **h2spec** (`go install github.com/summerwind/h2spec/cmd/h2spec@latest`), **hpack-test-case** (`HPACK_TEST_CASE_DIR`)
+- **HTTP/3, QPACK & QUIC**: **h3spec** (`H3SPEC_DIR`), **h3i** (`cargo install h3i`), **ls-qpack** (`LS_QPACK_DIR` or cached via `run_h2_h3.sh --only ls-qpack`), **quic-go** (`QUIC_GO_DIR`)
+- **Structured Fields**: **structured-field-tests** (`STRUCTURED_FIELD_TESTS_DIR`)
+
+#### 3. Differential & Smuggling Suites
+- **Built-in**: `sec_diff` (HTTP/1.x/2/3 & URL smuggling/desync corpus) and `difffuzz` (ABNF grammar-aware differential fuzzer)
+- **External differential & desync suites**: **HTTP Garden** (`HTTP_GARDEN_DIR`), **FRAMESHIFTER** (`FRAMESHIFTER_DIR`), **T-Reqs** (`TREQS_DIR`), **HDiff** (`HDIFF_DIR`), **Mecone** (`MECONE_DIR`), **Gudifu** (`GUDIFU_DIR`), **Prism** (`PRISM_DIR`), **HDHUNTER** (`HDHUNTER_DIR`), **Narcissus** (`NARCISSUS_DIR`), **PulseParse** (`PULSEPARSE_DIR`), **URL Parser Diff Fuzzer** (`URL_DIFF_FUZZ_DIR`), **h2csmuggler** (`H2CSMUGGLER_DIR`), **http2smugl** (`HTTP2SMUGL_DIR`), **http2fuzz** (`HTTP2FUZZ_DIR`), **PortSwigger** (`PORTSWIGGER_DIR`), **http-desync-guardian** (`HTTP_DESYNC_GUARDIAN_DIR`), **HTTPWookiee** (`HTTPWOOKIEE_DIR`), **smugglex** (`SMUGGLEX_DIR`), **Smuggler** (`SMUGGLER_DIR`)
+
+#### 4. Rust & Formal / C-ABI Verification Tools
+- **Miri (`cargo +nightly miri test`)**:
+  ```bash
+  rustup toolchain install nightly --component miri
+  for pkg in marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
+      cargo +nightly miri test --no-default-features --lib -p "$pkg"
+  done
+  ```
+- **Kani (`cargo kani`)**: `cargo install --locked kani-verifier && cargo kani setup && cargo kani`
+- **Rust deductive / specification verifiers**: **Verus** (`VERUS_DIR` / `verus`), **Prusti** (`PRUSTI_DIR` / `cargo-prusti`)
+- **Format-verified parser generators / comparison baselines**: **DaeDaLus** (`DAEDALUS_DIR`), **EverParse** (`EVERPARSE_DIR`), **Hammer** (`HAMMER_DIR`), **Nail** (`NAIL_DIR`)
+- **C-ABI model checking / symbolic execution / static verification** (`bench/verify/c_abi_oracle.c`): **CBMC** (`cbmc -DCBMC --bounds-check --pointer-check --function cbmc_harness_quic_varint bench/verify/c_abi_oracle.c`), **KLEE** (`klee`), **Frama-C** (`frama-c -wp bench/verify/c_abi_oracle.c`)

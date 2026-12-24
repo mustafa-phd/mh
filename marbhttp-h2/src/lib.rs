@@ -163,28 +163,23 @@ pub mod hpack;
 
 pub use conn::h2c;
 
-/// RFC 7541 Appendix B static Huffman encoder and 12-bit 2-symbol bit-buffer decoder.
+/// RFC 7541 Appendix B static Huffman encoder and 13-bit 2-symbol bit-buffer decoder.
 pub mod huffman {
+    use crate::error::H2Error;
     use alloc::vec::Vec;
     use marbhttp_header_secure::huffman as shared;
     pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
-
-    use crate::error::H2Error;
-
-    /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
-    #[inline]
-    pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> {
-        shared::huffman_decode(input, out, max_out_len).map_err(|e| match e {
-            shared::HuffmanError::InvalidCode => H2Error::InvalidHuffman,
-            shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge,
-        })
+    compact_items! {
+        /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
+        #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> {
+            shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::InvalidCode => H2Error::InvalidHuffman, shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge })
+        }
     }
 }
 
 /// RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`.
 pub mod validate {
     pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
-
     mod inner {
         marbhttp_header_secure::define_binary_http_validate!(
             "HTTP/2",
@@ -197,19 +192,18 @@ pub mod validate {
             validate_h2_request,
             validate_h2_response,
             validate_h2_trailers,
-            crate::hpack::HeaderBlockScratch::static_masks
+            crate::hpack::HeaderBlockScratch::validation_provenance
         );
     }
-
     pub(crate) use inner::map_err;
     pub use inner::{validate_h2_request, validate_h2_trailers, H2RequestHead, H2ResponseHead};
-
-    /// Validates a decoded HTTP/2 response header block against RFC 9113 §8.3.2 (rejecting forbidden `:status: 101`).
-    #[inline]
-    pub fn validate_h2_response(scratch: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2ResponseHead, crate::error::H2Error> {
-        let head = inner::validate_h2_response(scratch, cfg)?;
-        ensure!(head.status != 101, crate::error::H2Error::InvalidPseudoHeader);
-        Ok(head)
+    compact_items! {
+        /// Validates a decoded HTTP/2 response header block against RFC 9113 §8.3.2 (rejecting forbidden `:status: 101`).
+        #[inline] pub fn validate_h2_response(scratch: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2ResponseHead, crate::error::H2Error> {
+            let head = inner::validate_h2_response(scratch, cfg)?;
+            ensure!(head.status != 101, crate::error::H2Error::InvalidPseudoHeader);
+            Ok(head)
+        }
     }
 }
 
@@ -225,13 +219,15 @@ pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_e
 pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
 
-/// Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`.
-pub type H2ErrorCode = ErrorCode;
-/// Alias for [`Frame`] matching `marbhttp-h3::H3Frame`.
-pub type H2Frame<'a> = Frame<'a>;
-/// Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`.
-pub type H2FrameType = FrameType;
-/// Alias for [`Setting`] matching `marbhttp-h3::H3Setting`.
-pub type H2Setting = Setting;
-/// Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`.
-pub type H2SettingId = SettingId;
+compact_items! {
+    /// Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`.
+    pub type H2ErrorCode = ErrorCode;
+    /// Alias for [`Frame`] matching `marbhttp-h3::H3Frame`.
+    pub type H2Frame<'a> = Frame<'a>;
+    /// Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`.
+    pub type H2FrameType = FrameType;
+    /// Alias for [`Setting`] matching `marbhttp-h3::H3Setting`.
+    pub type H2Setting = Setting;
+    /// Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`.
+    pub type H2SettingId = SettingId;
+}

@@ -369,7 +369,7 @@ pub fn parse_pest_range(input: &[u8]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// 4. chumsky 1.0-alpha zero-copy slice parsers (HTTP/1.1, URI, Range)
+// 4. chumsky 0.12 zero-copy slice parsers (HTTP/1.1, URI, Range)
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -394,7 +394,7 @@ fn chumsky_req_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<Empty
 
 #[inline]
 pub fn parse_chumsky_req(input: &[u8]) -> usize {
-    chumsky_req_parser().parse(input).into_result().unwrap_or(0)
+    chumsky_req_parser().parse(input).into_output().unwrap_or(0)
 }
 
 #[inline]
@@ -418,7 +418,7 @@ fn chumsky_uri_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<Empty
 
 #[inline]
 pub fn parse_chumsky_uri(input: &[u8]) -> usize {
-    chumsky_uri_parser().parse(input).into_result().unwrap_or(0)
+    chumsky_uri_parser().parse(input).into_output().unwrap_or(0)
 }
 
 #[inline]
@@ -441,7 +441,7 @@ fn chumsky_range_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<Emp
 
 #[inline]
 pub fn parse_chumsky_range(input: &[u8]) -> usize {
-    chumsky_range_parser().parse(input).into_result().unwrap_or(0)
+    chumsky_range_parser().parse(input).into_output().unwrap_or(0)
 }
 
 #[cfg(test)]
