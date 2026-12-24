@@ -44,10 +44,8 @@ compact_items! {
             if self.conn.is_none() && self.stream_iws.is_none() { return Ok(()); }
             write_atomic(out, |out| -> Result<(), H2Error> {
                 if let Some(c) = self.conn && c.increment > 0 { encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: c.increment }, out)?; }
-                if let Some(st) = self.stream_iws { encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: st }], out)?; }
-                Ok(())
-            })?;
-            Ok(())
+                if let Some(st) = self.stream_iws { encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: st }], out)?; } Ok(())
+            }).map(|_| ())
         }
         #[inline] pub(crate) const fn effective_target(&self) -> Option<u32> { match self.conn { Some(c) => Some(c.clamped), None => self.stream_iws } }
     }
