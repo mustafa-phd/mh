@@ -110,16 +110,18 @@ compact_items! {
         let max_int_len = prefixed_int::encoded_len(max_huff as u64, prefix_bits);
         if max_int_len == 0 { return Err(SinkOverflow); }
         let start = out.len();
-        if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
-            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
-                let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
-                prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
-                if int_len < max_int_len { dst.copy_within(max_int_len..max_int_len + hlen, int_len); }
-                out.truncate(start + int_len + hlen);
-                return Ok(true);
+        if !out.prefers_extend() {
+            if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
+                if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
+                    let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
+                    prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
+                    if int_len < max_int_len { dst.copy_within(max_int_len..max_int_len + hlen, int_len); }
+                    out.truncate(start + int_len + hlen);
+                    return Ok(true);
+                }
+                out.truncate(start);
+                return Ok(false);
             }
-            out.truncate(start);
-            return Ok(false);
         }
         let hlen = huffman::huffman_encoded_len(input);
         if hlen < input.len() {
@@ -484,7 +486,7 @@ compact_items! {
         /// Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`].
         #[inline(always)] pub fn push_packed_pair_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
             let (i, start) = (self.inline_hdr_len, self.inline_buf_len);
-            if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF && self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
                 copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len);
                 self.commit_inline_pair(start, len, name_len, i, flags);
                 return;
@@ -495,7 +497,7 @@ compact_items! {
         #[inline(always)] pub fn push_packed_pair(&mut self, pair: &[u8], name_len: usize, static_name: bool, static_val: bool, never_indexed: bool) {
             let (len, i, start) = (pair.len(), self.inline_hdr_len, self.inline_buf_len);
             let flags = u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(never_indexed) << 4);
-            if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF && self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS {
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
                 copy_short_inline(&mut self.inline_buf[start..start + len], pair);
                 self.commit_inline_pair(start, len, name_len, i, flags);
                 return;

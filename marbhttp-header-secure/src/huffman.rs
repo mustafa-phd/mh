@@ -222,8 +222,10 @@ compact_items! {
         if limit <= 128 { return encode_shorter_stack::<128, S>(input, out); }
         if limit <= 512 { return encode_shorter_mid(input, out); }
         let (start, max_out) = (out.len(), limit - 1);
-        if let Some(dst) = out.try_claim_slice(max_out) {
-            return match huffman_encode_into_slice(input, dst) { Some(hlen) => { out.truncate(start + hlen); Some(hlen) } None => { out.truncate(start); None } };
+        if !out.prefers_extend() {
+            if let Some(dst) = out.try_claim_slice(max_out) {
+                return match huffman_encode_into_slice(input, dst) { Some(hlen) => { out.truncate(start + hlen); Some(hlen) } None => { out.truncate(start); None } };
+            }
         }
         if huffman_encoded_len(input) >= limit { return None; }
         write_atomic(out, |o| huffman_encode_into(input, o)).ok()
