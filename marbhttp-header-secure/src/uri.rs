@@ -664,7 +664,7 @@ compact_items! {
         }
     }
     impl core::iter::FusedIterator for QueryIter<'_> {}
-    /// Parses and validates an RFC 3986 authority (`Host` header or URI authority) at `span` in `buf`.
+    /// Parses and validates an RFC 3986 §3.2.3 authority (`Host` header or URI authority) at `span` in `buf` (empty port `host:` yields `port: None`; `CONNECT` authority-form targets reject empty ports).
     #[inline] pub fn parse_authority(buf: &[u8], span: Span) -> Result<Authority, SecureError> {
         let (host_len, port, kind) = parse_host_parts(span_bytes(buf, span)?).ok_or(SecureError::MalformedHost)?;
         Ok(Authority { host: Span { off: span.off, len: host_len as u32 }, port, kind })

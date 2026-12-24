@@ -2126,4 +2126,86 @@ th!(items
             assert_eq!(items, vec![(b":path".as_slice(), b"/ok".as_slice(), false), (b"authorization".as_slice(), b"Bearer tok".as_slice(), true)]);
         }
     }
+
+    #[test]
+    fn security_missing_final_crlf_obscured_headers_and_parsing_audit() {
+        let cfg = SecureConfig::new();
+        let lax_us = cfg.with_strict_no_underscores(false);
+
+        // 1. Truncated request & response header blocks (missing final \r\n\r\n blank line) must ALWAYS be rejected
+        //    across both strict and preparsed validators (with non-empty and empty header lists).
+        for raw in [
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: example.com",
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Extra: 1\r\n",
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX",
+            b"GET / HTTP/1.1\r\nHost: example.com  \r\n",
+        ] {
+            assert_eq!(req(raw, &cfg, 1, false), Err(BareLineEnding), "strict req should reject truncated {raw:?}");
+            assert_eq!(req(raw, &cfg, 1, true), Err(BareLineEnding), "preparsed req should reject truncated {raw:?}");
+        }
+        // Empty-header truncated HTTP/1.0 requests
+        for raw in [b"GET / HTTP/1.0\r\n".as_slice(), b"GET / HTTP/1.0"] {
+            assert_eq!(req(raw, &cfg, 0, false), Err(BareLineEnding), "strict empty-hdr req should reject {raw:?}");
+            assert_eq!(req(raw, &cfg, 0, true), Err(BareLineEnding), "preparsed empty-hdr req should reject {raw:?}");
+        }
+        // Truncated responses (non-empty and empty headers)
+        for (raw, status) in [
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n".as_slice(), Some(200)),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4", Some(200)),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX", Some(200)),
+            (b"HTTP/1.1 204 No Content\r\n", Some(204)),
+            (b"HTTP/1.1 204 No Content", Some(204)),
+        ] {
+            assert_eq!(resp(raw, &cfg, 1, status, false), Err(BareLineEnding), "strict resp should reject truncated {raw:?}");
+            assert_eq!(resp(raw, &cfg, 1, status, true), Err(BareLineEnding), "preparsed resp should reject truncated {raw:?}");
+        }
+        // Complete heads with trailing body bytes immediately after \r\n\r\n remain valid
+        assert_eq!(req(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody", &cfg, 1, false).unwrap().content_length, Some(4));
+        assert_eq!(resp(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone", &cfg, 1, Some(200), false).unwrap().content_length, Some(4));
+        assert!(resp(b"HTTP/1.1 204 No Content\r\n\r\n", &cfg, 1, Some(204), false).is_ok());
+
+        // 2. Full OBSCURED_SECURITY_HEADERS check even when strict_no_underscores = false
+        for obscured in [
+            b"T_E: trailers\r\n".as_slice(),
+            b"_TE: trailers\r\n",
+            b"TE_: trailers\r\n",
+            b"Keep_Alive: timeout=5\r\n",
+            b"keep_alive: timeout=5\r\n",
+            b"Proxy_Connection: keep-alive\r\n",
+            b"proxy_connection: keep-alive\r\n",
+            b"Content_Length: 5\r\n",
+            b"Transfer_Encoding: chunked\r\n",
+            b"H_ost: evil.com\r\n",
+            b"Con_nection: close\r\n",
+            b"HTTP2_Settings: AAMAAABkAAQAAP__\r\n",
+            b"Up_grade: websocket\r\n",
+        ] {
+            let raw_req = qhdr(obscured);
+            assert_eq!(req(&raw_req, &lax_us, 1, false), Err(UnderscoreInHeaderName), "strict req should reject {obscured:?}");
+            assert_eq!(req(&raw_req, &lax_us, 1, true), Err(UnderscoreInHeaderName), "preparsed req should reject {obscured:?}");
+            assert_eq!(feed(&raw_req, &lax_us, 1, None), Err(UnderscoreInHeaderName), "FramingState should reject {obscured:?}");
+            let raw_resp = [b"HTTP/1.1 200 OK\r\n".as_slice(), obscured, b"\r\n"].concat();
+            assert_eq!(resp(&raw_resp, &lax_us, 1, Some(200), false), Err(UnderscoreInHeaderName), "strict resp should reject {obscured:?}");
+            assert_eq!(resp(&raw_resp, &lax_us, 1, Some(200), true), Err(UnderscoreInHeaderName), "preparsed resp should reject {obscured:?}");
+        }
+        // Benign custom underscore header still allowed when strict_no_underscores = false
+        assert!(req(&qhdr(b"X_Custom_Header: ok\r\n"), &lax_us, 1, false).is_ok());
+
+        // 3a. Secondary audit: parse_content_length leading-zero normalization & duplicate rejection
+        assert_eq!(parse_content_length(b"0042"), Some(42));
+        assert_eq!(req(&qhdr(b"Content-Length: 0042\r\n"), &cfg, 1, false).unwrap().content_length, Some(42));
+        assert_eq!(req(&qhdr(b"Content-Length: 0042\r\nContent-Length: 42\r\n"), &cfg, 1, false), Err(DuplicateContentLength));
+
+        // 3b. Secondary audit: RFC 3986 empty port accepted in Host/authority as None, rejected in CONNECT authority-form
+        for (raw, kind, host) in [
+            (b"example.com:".as_slice(), uri::HostKind::RegName, b"example.com".as_slice()),
+            (b"[::1]:", uri::HostKind::Ipv6, b"[::1]"),
+        ] {
+            assert!(host_valid(raw));
+            let a = uri::parse_authority_bytes(raw).unwrap();
+            assert_eq!((a.kind(), a.host_slice(raw), a.port()), (kind, host, None));
+            assert_eq!(uri::parse_target_bytes(raw), Err(MalformedRequestTarget));
+        }
+    }
 );
