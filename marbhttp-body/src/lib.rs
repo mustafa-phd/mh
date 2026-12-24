@@ -742,7 +742,7 @@ use core::mem::MaybeUninit;
 use marbhttp_header::span::{parse_headers_uninit, Header as SpanHeader, RequestN, ResponseN};
 use marbhttp_header::Header as SliceHeader;
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17};
-use marbhttp_header_secure::{trim_ows, FramingState, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome};
+use marbhttp_header_secure::{parse_content_length, trim_ows, SecureOutcome, SecureResponseOutcome, TE_TOKEN_CHARS};
 
 pub use crate::encode::{chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, BodyEncoder, ChunkedEncoder, ClEncoder, EncodeError, EncodePolicy, VectoredChunk};
 pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
@@ -2025,25 +2025,77 @@ impl ChunkedPullCore {
     }
 }
 
+/// Returns `true` when `v` is ASCII case-insensitively `"chunked"`.
+#[doc(hidden)]
+#[inline(always)]
+pub fn is_chunked_7(v: &[u8]) -> bool {
+    v.len() == 7 && (u32::from_le_bytes([v[0], v[1], v[2], v[3]]) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (u32::from_le_bytes([v[3], v[4], v[5], v[6]]) | 0x2020_2020) == u32::from_le_bytes(*b"nked")
+}
+
+/// Validates a non-fast-path `Transfer-Encoding` value (HTTP/1.0 rejection, duplicate TE, or stacked TE list).
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn apply_te_slow(v: &[u8], version: u8, allow_te_list: bool, te_seen: &mut bool, is_chunked: &mut bool) -> R<()> {
+    if !allow_te_list {
+        if *te_seen || version == 0 || !is_chunked_7(v) {
+            return Err(BE::FramingConflict);
+        }
+        *te_seen = true;
+        *is_chunked = true;
+        return Ok(());
+    }
+    *te_seen = true;
+    if version == 0 || *is_chunked || v.is_empty() {
+        return Err(BE::FramingConflict);
+    }
+    let (mut last, mut cnt) = (b"".as_slice(), 0usize);
+    for p in v.split(|&b| b == b',') {
+        let t = trim_ows(p);
+        if t.is_empty() || !t.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) {
+            return Err(BE::FramingConflict);
+        }
+        cnt += usize::from(is_chunked_7(t));
+        last = t;
+    }
+    let last_chunked = is_chunked_7(last);
+    if cnt > 1 || (cnt == 1 && !last_chunked) {
+        return Err(BE::FramingConflict);
+    }
+    if last_chunked {
+        *is_chunked = true;
+    }
+    Ok(())
+}
+
 #[inline]
 fn framing_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, default: Framing, allow_te_list: bool, max_body: u64) -> R<Framing> {
-    let scfg = SecureConfig::new().with_strict_no_underscores(false).with_allow_te_list(allow_te_list).with_max_content_length(max_body).with_max_value(usize::MAX);
-    let mut fr = FramingState::new_response(&scfg);
-    let map_err = |e: SecureError| match e {
-        SecureError::MalformedContentLength => BE::MalformedContentLength,
-        SecureError::ContentLengthTooLarge => BE::BodyTooLarge,
-        _ => BE::FramingConflict,
-    };
+    let (mut cl, mut te_seen, mut is_chunked) = (None, false, false);
     for pair in pairs {
         let (name, val) = pair?;
-        if (name.len() == 14 && is_content_length_14(name)) || (name.len() == 17 && is_transfer_encoding_17(name)) {
-            fr.header_pair(name, val, version);
-            if let Some(e) = fr.error() {
-                return Err(map_err(e));
+        let nl = name.len();
+        if nl == 14 && is_content_length_14(name) {
+            if cl.is_some() {
+                return Err(BE::FramingConflict);
+            }
+            let n = parse_content_length(trim_ows(val)).ok_or(BE::MalformedContentLength)?;
+            if n > max_body {
+                return Err(BE::BodyTooLarge);
+            }
+            cl = Some(n);
+        } else if nl == 17 && is_transfer_encoding_17(name) {
+            let v = trim_ows(val);
+            if version == 1 && !te_seen && is_chunked_7(v) {
+                te_seen = true;
+                is_chunked = true;
+            } else {
+                apply_te_slow(v, version, allow_te_list, &mut te_seen, &mut is_chunked)?;
             }
         }
     }
-    let (cl, is_chunked) = fr.finish_framing(version, None).map_err(map_err)?;
+    if version > 1 || (te_seen && (cl.is_some() || !is_chunked)) {
+        return Err(BE::FramingConflict);
+    }
     Ok(if is_chunked { Framing::Chunked } else { cl.map_or(default, Framing::ContentLength) })
 }
 

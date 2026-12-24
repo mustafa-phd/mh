@@ -37,16 +37,16 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use marbhttp_body::{
+    apply_te_slow, decide_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, decode_cl_with_policy, is_chunked_7,
+    response_has_no_body, scan_trailer_line, scan_trailers_simd_with, starts_with_crlf, BodyError as BE,
+};
 pub use marbhttp_body::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, frame_chunk_vectored, BodyPolicy, ByteSink, ClEncoder, DecodedChunked, EncodeError, Framing, InPlaceDecoded, InPlaceStep, IntoHeaderPair, RequestMethod,
     SinkOverflow, SliceSink, Step, Trailer, VectoredChunk,
 };
-use marbhttp_body::{
-    decide_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, decode_cl_with_policy, response_has_no_body, scan_trailer_line,
-    scan_trailers_simd_with, starts_with_crlf, BodyError as BE,
-};
-use marbhttp_header_secure::_swar::word_has_mask;
-use marbhttp_header_secure::{value_control_free, FramingState, SecureConfig, SecureError, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
+use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17, word_has_mask};
+use marbhttp_header_secure::{host_valid, normalized_eq_security, parse_content_length, stripped_eq_security, trim_ows, value_control_free, SecureOutcome as SO, SecureResponseOutcome as SRO, TE_TOKEN_CHARS};
 
 use {Framing as SF, RequestMethod as RM, SecureBodyConfig as SC, SecureBodyError as SE};
 
@@ -188,29 +188,157 @@ pub type SecureCloseDelimitedDecoder = marbhttp_body::CloseDelimitedDecoder<Secu
 pub type SecureBodyDecoder = marbhttp_body::BodyDecoder<SecureBodyConfig>;
 
 #[inline(always)]
-fn map_secure_error(e: SecureError) -> SE {
-    match e {
-        SecureError::MalformedContentLength => SE::MalformedContentLength,
-        SecureError::ContentLengthTooLarge => SE::BodyTooLarge,
-        _ => SE::FramingConflict,
+const fn swar_bad_alnum_dash8(w: u64) -> u64 {
+    let lw = w | (0x20 * SWAR_LO);
+    let not_alpha = !((lw | SWAR_HI).wrapping_sub(b'a' as u64 * SWAR_LO)) | lw.wrapping_add((127 - b'z') as u64 * SWAR_LO);
+    let not_digit = !((w | SWAR_HI).wrapping_sub(b'0' as u64 * SWAR_LO)) | w.wrapping_add((127 - b'9') as u64 * SWAR_LO);
+    let not_dash = ((w ^ (b'-' as u64 * SWAR_LO)) | SWAR_HI).wrapping_sub(SWAR_LO);
+    (w | (not_alpha & not_digit & not_dash)) & SWAR_HI
+}
+
+#[inline(always)]
+fn name_fast_ok(n: &[u8]) -> bool {
+    let l = n.len();
+    if l < 8 {
+        let mut ok = true;
+        let mut i = 0;
+        while i < l {
+            ok &= TCHAR_NO_UNDERSCORE[n[i] as usize];
+            i += 1;
+        }
+        return ok;
     }
+    if l <= 16 {
+        let w0 = u64::from_le_bytes([n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]]);
+        let w1 = u64::from_le_bytes([n[l - 8], n[l - 7], n[l - 6], n[l - 5], n[l - 4], n[l - 3], n[l - 2], n[l - 1]]);
+        return (swar_bad_alnum_dash8(w0) | swar_bad_alnum_dash8(w1)) == 0;
+    }
+    let (chunks, _) = n.as_chunks::<8>();
+    let mut acc = swar_bad_alnum_dash8(u64::from_le_bytes([n[l - 8], n[l - 7], n[l - 6], n[l - 5], n[l - 4], n[l - 3], n[l - 2], n[l - 1]]));
+    for c in chunks {
+        acc |= swar_bad_alnum_dash8(u64::from_le_bytes(*c));
+    }
+    acc == 0
+}
+
+#[cold]
+#[inline(never)]
+fn validate_name_slow(name: &[u8], strict_no_underscores: bool) -> R<()> {
+    if !name.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) {
+        return Err(SE::FramingConflict);
+    }
+    if has_underscore(name) {
+        if strict_no_underscores {
+            return Err(SE::FramingConflict);
+        }
+        const SEC: [&[u8]; 6] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade"];
+        if SEC.iter().any(|&t| (normalized_eq_security(name, t) || stripped_eq_security(name, t)) && !name.eq_ignore_ascii_case(t)) {
+            return Err(SE::FramingConflict);
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn is_host_4(n: &[u8]) -> bool {
+    (u32::from_le_bytes([n[0], n[1], n[2], n[3]]) | 0x2020_2020) == u32::from_le_bytes(*b"host")
+}
+
+#[inline(always)]
+fn is_connection_10(n: &[u8]) -> bool {
+    (u64::from_le_bytes([n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]]) | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"connecti") && (u16::from_le_bytes([n[8], n[9]]) | 0x2020) == u16::from_le_bytes(*b"on")
+}
+
+#[inline(always)]
+fn is_conn_fast(v: &[u8]) -> bool {
+    const L4: u32 = 0x2020_2020;
+    match v.len() {
+        10 => {
+            v[4] == b'-'
+                && (u32::from_le_bytes([v[0], v[1], v[2], v[3]]) | L4) == u32::from_le_bytes(*b"keep")
+                && (u32::from_le_bytes([v[5], v[6], v[7], v[8]]) | L4) == u32::from_le_bytes(*b"aliv")
+                && (v[9] | 0x20) == b'e'
+        }
+        5 => (u32::from_le_bytes([v[0], v[1], v[2], v[3]]) | L4) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e',
+        7 => (u32::from_le_bytes([v[0], v[1], v[2], v[3]]) | L4) == u32::from_le_bytes(*b"upgr") && (u32::from_le_bytes([v[3], v[4], v[5], v[6]]) | L4) == u32::from_le_bytes(*b"rade"),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn validate_connection_slow(val: &[u8], v: &[u8]) -> R<()> {
+    if !value_control_free(val) {
+        return Err(SE::FramingConflict);
+    }
+    for p in v.split(|&c| c == b',') {
+        let t = trim_ows(p);
+        if t.eq_ignore_ascii_case(b"host") || t.eq_ignore_ascii_case(b"content-length") || t.eq_ignore_ascii_case(b"transfer-encoding") {
+            return Err(SE::FramingConflict);
+        }
+    }
+    Ok(())
 }
 
 #[inline]
 fn framing_from_secure_pairs<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, response_status: Option<u16>, default: SF, max_cl: u64, cfg: &SC) -> R<SF> {
-    let scfg = SecureConfig::new().with_strict_no_underscores(cfg.strict_no_underscores).with_allow_te_list(cfg.allow_te_list).with_strict_crlf(cfg.strict_crlf).with_max_content_length(max_cl);
-    let mut fr = if response_status.is_some() { FramingState::new_response(&scfg) } else { FramingState::new(&scfg) };
+    let (mut cl, mut te_seen, mut is_chunked, mut host_seen) = (None, false, false, false);
     for (name, val) in headers {
-        fr.header_pair(name, val, version);
-        if let Some(e) = fr.error() {
-            return Err(map_secure_error(e));
+        let nl = name.len();
+        if nl == 0 || nl > 256 || val.len() > 65_536 {
+            return Err(SE::FramingConflict);
         }
-        if !name.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) || !value_control_free(val) {
+        if nl == 14 && is_content_length_14(name) {
+            if cl.is_some() {
+                return Err(SE::FramingConflict);
+            }
+            let n = parse_content_length(trim_ows(val)).ok_or(SE::MalformedContentLength)?;
+            if n > max_cl {
+                return Err(SE::BodyTooLarge);
+            }
+            cl = Some(n);
+            continue;
+        }
+        if nl == 17 && is_transfer_encoding_17(name) {
+            let v = trim_ows(val);
+            if version == 1 && !te_seen && is_chunked_7(v) {
+                te_seen = true;
+                is_chunked = true;
+            } else {
+                apply_te_slow(v, version, cfg.allow_te_list, &mut te_seen, &mut is_chunked)?;
+            }
+            continue;
+        }
+        if nl == 4 && response_status.is_none() && is_host_4(name) {
+            if host_seen || !host_valid(trim_ows(val)) {
+                return Err(SE::FramingConflict);
+            }
+            host_seen = true;
+            continue;
+        }
+        if nl == 10 && is_connection_10(name) {
+            let v = trim_ows(val);
+            if !is_conn_fast(v) {
+                validate_connection_slow(val, v)?;
+            }
+            continue;
+        }
+        if !name_fast_ok(name) {
+            validate_name_slow(name, cfg.strict_no_underscores)?;
+        }
+        if !value_control_free(val) {
             return Err(SE::FramingConflict);
         }
     }
-    let (cl, is_chunked) = fr.finish_framing(version, response_status).map_err(map_secure_error)?;
-    decide_framing(cl, is_chunked, default)
+    if version > 1 || (te_seen && (cl.is_some() || !is_chunked)) {
+        return Err(SE::FramingConflict);
+    }
+    if let Some(s) = response_status {
+        if ((s < 200 || s == 204) && (cl.is_some() || te_seen)) || (s == 304 && te_seen) {
+            return Err(SE::FramingConflict);
+        }
+    }
+    Ok(if is_chunked { SF::Chunked } else { cl.map_or(default, SF::ContentLength) })
 }
 
 /// Decides secure request body framing from a validated [`SecureOutcome`](marbhttp_header_secure::SecureOutcome).

@@ -296,6 +296,29 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     }
     assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Host", b"b.com")], 1, &strict), Err(E::FramingConflict));
     assert_eq!(framing_from_secure_request_headers([(b"X_Custom".as_slice(), b"1".as_slice())], 1, &lenient), Ok(F::NoBody));
+    assert_eq!(framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &strict), Err(E::FramingConflict));
+    assert_eq!(framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &lenient), Ok(F::NoBody));
+    // Rare valid tchars, invalid SWAR-adjacent bytes (comma = b'-' ^ 1, high bit), Host/Connection, limits, and error precedence.
+    for ok_hdrs in [
+        &[(b"X.1".as_slice(), b"v".as_slice()), (b"X-Foo.Bar", b"v"), (b"!#$%&'*+-.^`|~0123", b"v")][..],
+        &[(b"Host", b"api.example.com:443"), (b"Connection", b"keep-alive")],
+        &[(b"Connection", b"close"), (b"X-Ok", b"1")],
+        &[(b"Connection", b"upgrade"), (b"X-Ok", b"1")],
+        &[(b"Connection", b"close, X-Custom")],
+    ] {
+        assert_eq!(framing_from_secure_request_headers(ok_hdrs.iter().copied(), 1, &strict), Ok(F::NoBody));
+    }
+    for bad_name in [b"a,b".as_slice(), b"X-Foo,Bar", b"X-Foo-Bar-Baz,Qux", b"X-High\x80Name", b"X-Very-Long-Bad\x80Name"] {
+        assert_eq!(framing_from_secure_request_headers([(bad_name, b"1".as_slice())], 1, &strict), Err(E::FramingConflict));
+    }
+    assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"bad host".as_slice())], 1, &strict), Err(E::FramingConflict));
+    assert_eq!(framing_from_secure_request_headers([(b"Connection".as_slice(), b"keep-alive\x00".as_slice())], 1, &strict), Err(E::FramingConflict));
+    assert_eq!(framing_from_secure_response_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Host", b"b.com")], 1, 200, M::Other, &strict), Ok(F::CloseDelimited));
+    assert_eq!(framing_from_secure_response_headers([(b"Host".as_slice(), b"bad\x00val".as_slice())], 1, 200, M::Other, &strict), Err(E::FramingConflict));
+    assert_eq!(framing_from_secure_request_headers([([b'a'; 257].as_slice(), b"1".as_slice())], 1, &strict), Err(E::FramingConflict));
+    assert_eq!(framing_from_secure_request_headers([(b"X-Big".as_slice(), vec![b'v'; 65_537].as_slice())], 1, &strict), Err(E::FramingConflict));
+    assert_eq!(framing_from_secure_request_headers([(b"Transfer-Encoding".as_slice(), b"chunked".as_slice()), (b"Content-Length", b"abc")], 1, &strict), Err(E::MalformedContentLength));
+    assert_eq!(framing_from_secure_request_headers([(b"Transfer-Encoding".as_slice(), b"chunked".as_slice()), (b"Content-Length", b"33")], 1, &rc), Err(E::BodyTooLarge));
     check_all_5_err(&[], 2, 200, M::Other, strict);
 
     for &(hdrs, code, method, cfg, exp) in &[
