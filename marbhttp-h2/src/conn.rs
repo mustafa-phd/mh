@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use marbhttp_header::span::{parse_request_secure, Request as Http1Request, RequestN, SecureStatus};
-use marbhttp_header_secure::binary_http::{expected_response_body_len, write_atomic};
+use marbhttp_header_secure::binary_http::{expected_response_body_len, write_atomic, IntMap};
 use marbhttp_header_secure::{ByteSink, Header as SpanHeader, SecureConfig, Span};
 
 use crate::error::{ErrorCode, H2Error, StreamErrorContext};
@@ -17,14 +17,12 @@ use crate::frame::{
 use crate::hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD};
 use crate::validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead, RequestMethod};
 
-macro_rules! c_items { ($($i:item)*) => { $($i)* }; }
-
 /// Cleartext HTTP/2 (`h2c`) support: prior-knowledge detection (RFC 9113 §3.4)
 /// and HTTP/1.1 `Upgrade: h2c` validation & `HTTP2-Settings` decoding (RFC 7540 §3.2).
 pub mod h2c {
     use alloc::vec::Vec;
     use marbhttp_header_secure::binary_http::{http1_target_to_path, path_valid};
-    use marbhttp_header_secure::{validate_request_headers_strict, Header as SpanHeader, SecureError, Span, TE_TOKEN_CHARS};
+    use marbhttp_header_secure::{trim_ows, validate_request_headers_strict, Header as SpanHeader, SecureError, Span, TE_TOKEN_CHARS};
 
     use crate::conn::H2Config;
     use crate::error::H2Error;
@@ -67,7 +65,7 @@ pub mod h2c {
         heap: Vec<u8>,
     }
 
-    c_items! {
+    compact_items! {
         /// Fast, zero-allocation cleartext protocol detector (RFC 9113 §3.4).
         #[inline] pub fn detect_cleartext_protocol(buf: &[u8]) -> CleartextProtocol {
             if buf.is_empty() { return CleartextProtocol::Incomplete; }
@@ -110,11 +108,6 @@ pub mod h2c {
             let decoded_len = decode_base64url_no_pad(input, out)?;
             if decoded_len > max_frame_size as usize || !decoded_len.is_multiple_of(6) { out.clear(); return Err(H2Error::FrameSizeError); }
             SettingsIter::new(out).try_for_each(|item| item.map(|_| ()))
-        }
-        #[inline] fn trim_ows(s: &[u8]) -> &[u8] {
-            let is_ows = |b: &u8| matches!(*b, b' ' | b'\t');
-            let start = s.iter().position(|b| !is_ows(b)).unwrap_or(s.len());
-            &s[start..s[start..].iter().rposition(|b| !is_ows(b)).map_or(start, |i| start + i + 1)]
         }
         #[inline] fn push_checked(scratch: &mut HeaderBlockScratch, name: &[u8], val_prefix: &[u8], value: &[u8], list_size: &mut usize, max_list_size: usize) -> Result<Span, H2Error> {
             let next = list_size.saturating_add(name.len() + val_prefix.len() + value.len() + HPACK_ENTRY_OVERHEAD);
@@ -282,101 +275,36 @@ doc_enum! {
     }
 }
 
-#[inline(always)]
-const fn hash_stream_id(sid: u32, mask: usize) -> usize {
-    let mut h = sid.wrapping_mul(0x9E37_79B1);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x85EB_CA6B);
-    ((h ^ (h >> 13)) as usize) & mask
-}
-
 /// True O(1) RFC 9218 §9 priority scheduler using 8 urgency buckets (`0..=7`), a non-empty bitmask,
-/// and a generation-stamped O(1) active-stream hash map for lazy deduplication, removal, and reprioritization.
+/// and a generation-stamped O(1) active-stream [`IntMap`] for lazy deduplication, removal, and reprioritization.
 #[derive(Clone, Debug, Default)]
 pub struct PriorityScheduler {
     buckets: [VecDeque<(u32, u32)>; 8],
     non_empty_mask: u8,
-    /// Open-addressing map `(stream_id, (gen << 3) | urgency)` (`stream_id == 0` = empty).
-    active: Vec<(u32, u32)>,
-    active_len: usize,
+    active: IntMap<u32>,
     next_gen: u32,
 }
 
-c_items! {
+compact_items! {
     impl PriorityScheduler {
         /// Creates an empty [`PriorityScheduler`].
-        #[inline] pub const fn new() -> Self { Self { buckets: [VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new()], non_empty_mask: 0, active: Vec::new(), active_len: 0, next_gen: 1 } }
+        #[inline] pub const fn new() -> Self { Self { buckets: [VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new()], non_empty_mask: 0, active: IntMap::new(), next_gen: 1 } }
         /// Returns `true` if no streams are currently queued.
-        #[inline(always)] pub const fn is_empty(&self) -> bool { self.active_len == 0 }
-        #[cold] #[inline(never)] fn grow_active(&mut self) {
-            let cap = (self.active.len() * 2).max(16);
-            let (mut next, mask) = (alloc::vec![(0u32, 0u32); cap], cap - 1);
-            for &(sid, meta) in &self.active {
-                if sid != 0 {
-                    let mut i = hash_stream_id(sid, mask);
-                    while next[i].0 != 0 { i = (i + 1) & mask; }
-                    next[i] = (sid, meta);
-                }
-            }
-            self.active = next;
-        }
-        #[inline(always)] fn active_get(&self, sid: u32) -> Option<u32> {
-            if self.active_len == 0 { return None; }
-            let (mask, mut i) = (self.active.len() - 1, hash_stream_id(sid, self.active.len() - 1));
-            loop {
-                let (id, meta) = self.active[i];
-                if id == sid { return Some(meta); }
-                if id == 0 { return None; }
-                i = (i + 1) & mask;
-            }
-        }
-        #[inline] fn active_remove(&mut self, sid: u32) {
-            if self.active_len == 0 { return; }
-            let (mask, mut i) = (self.active.len() - 1, hash_stream_id(sid, self.active.len() - 1));
-            loop {
-                let id = self.active[i].0;
-                if id == sid { break; }
-                if id == 0 { return; }
-                i = (i + 1) & mask;
-            }
-            self.active[i].0 = 0;
-            self.active_len -= 1;
-            let (mut hole, mut cur) = (i, (i + 1) & mask);
-            while self.active[cur].0 != 0 {
-                let home = hash_stream_id(self.active[cur].0, mask);
-                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
-                    self.active[hole] = self.active[cur];
-                    self.active[cur].0 = 0;
-                    hole = cur;
-                }
-                cur = (cur + 1) & mask;
-            }
-        }
+        #[inline(always)] pub const fn is_empty(&self) -> bool { self.active.is_empty() }
         /// Queues `stream_id` into its RFC 9218 urgency bucket (`0..=7`) in O(1).
         #[inline] pub fn push(&mut self, stream_id: u32, priority: StreamPriority) {
             if stream_id == 0 { return; }
             let u = priority.urgency.min(7) as u32;
-            if self.active.is_empty() || (self.active_len + 1) * 4 > self.active.len() * 3 { self.grow_active(); }
-            let (mask, mut i) = (self.active.len() - 1, hash_stream_id(stream_id, self.active.len() - 1));
-            let mut is_new = true;
-            while self.active[i].0 != 0 {
-                if self.active[i].0 == stream_id {
-                    if (self.active[i].1 & 7) == u { return; }
-                    is_new = false;
-                    break;
-                }
-                i = (i + 1) & mask;
-            }
+            if self.active.get(stream_id as u64).is_some_and(|&m| (m & 7) == u) { return; }
             let g = self.next_gen;
-            self.next_gen = (g.wrapping_add(1)) & 0x1FFF_FFFF;
+            self.next_gen = g.wrapping_add(1) & 0x1FFF_FFFF;
             if self.next_gen == 0 { self.next_gen = 1; }
-            self.active[i] = (stream_id, (g << 3) | u);
-            if is_new { self.active_len += 1; }
+            self.active.insert(stream_id as u64, (g << 3) | u);
             self.buckets[u as usize].push_back((stream_id, g));
             self.non_empty_mask |= 1u8 << u;
         }
         /// Removes `stream_id` in O(1) via lazy generation invalidation (stale deque entries are discarded on pop).
-        #[inline] pub fn remove(&mut self, stream_id: u32) { self.active_remove(stream_id); }
+        #[inline] pub fn remove(&mut self, stream_id: u32) { self.active.remove(stream_id as u64); }
         /// Updates `stream_id`'s bucket when its RFC 9218 [`StreamPriority`] changes in O(1).
         #[inline] pub fn reprioritize(&mut self, stream_id: u32, priority: StreamPriority) { self.push(stream_id, priority); }
         /// Pops the next highest-priority stream in O(1) amortized via `trailing_zeros()`.
@@ -385,17 +313,15 @@ c_items! {
                 let u = self.non_empty_mask.trailing_zeros() as usize;
                 let Some((sid, g)) = self.buckets[u].pop_front() else { self.non_empty_mask &= !(1u8 << u); continue; };
                 if self.buckets[u].is_empty() { self.non_empty_mask &= !(1u8 << u); }
-                let Some(meta) = self.active_get(sid) else { continue };
+                let Some(&meta) = self.active.get(sid as u64) else { continue };
                 if (meta >> 3) != g || (meta & 7) as usize != u { continue; }
-                if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) { self.active_remove(sid); continue; }
+                if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) { self.active.remove(sid as u64); continue; }
                 let prio = conn.stream_priority(sid);
                 if prio.urgency.min(7) as usize != u { self.push(sid, prio); continue; }
                 if requeue_if_incremental {
                     if prio.incremental { self.buckets[u].push_back((sid, g)); } else { self.buckets[u].push_front((sid, g)); }
                     self.non_empty_mask |= 1u8 << u;
-                } else {
-                    self.active_remove(sid);
-                }
+                } else { self.active.remove(sid as u64); }
                 return Some(sid);
             }
             None
@@ -464,7 +390,7 @@ struct ColdQueues {
     local_reset_streams: VecDeque<u32>,
 }
 
-c_items! {
+compact_items! {
     impl StreamEntry {
         const EMPTY: Self = Self { sid: 0, recv_window: 0, send_window: 0, pending_release: 0, informational_count: 0, w_prev: 0, w_next: 0, body_expected: 0, body_received: 0, priority: StreamPriority { urgency: 3, incremental: false }, state: StreamState::Idle, flags: 0 };
         #[inline(always)] fn new(sid: u32, recv_window: u32, send_window: u32, max_body: u64, init: StreamInit) -> Result<Self, H2Error> {
@@ -497,7 +423,7 @@ c_items! {
     }
 }
 
-c_items! {
+compact_items! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum HeaderBlockKind { Request, Response, Trailers, Refused(H2Error), Ignored }
     #[derive(Clone, Debug)] struct ContinuationState { stream_id: u32, end_stream: bool, kind: HeaderBlockKind, frames_seen: u32, header_block: Vec<u8> }
     #[derive(Clone, Debug)] struct OutboundEncoder { hpack: HpackEncoder, buf: Vec<u8> }
@@ -580,76 +506,17 @@ doc_struct_enum! {
     }
 }
 
-/// Lazily allocated O(1) open-addressing hash table for active streams (`sid == 0` = empty sentinel, backward-shift delete)
-/// with zero-allocation intrusive O(1) writable-stream urgency buckets.
 #[derive(Clone, Debug)]
-struct StreamTable {
-    slots: Vec<StreamEntry>,
-    len: usize,
-    w_head: [u32; 8],
-    w_tail: [u32; 8],
-    w_mask: u8,
+struct WritableBuckets {
+    head: [u32; 8],
+    tail: [u32; 8],
+    mask: u8,
 }
 
-c_items! {
-    impl StreamTable {
-        #[inline(always)] const fn new() -> Self { Self { slots: Vec::new(), len: 0, w_head: [0; 8], w_tail: [0; 8], w_mask: 0 } }
-        #[inline(always)] const fn len(&self) -> usize { self.len }
-        #[inline(always)] const fn bucket(sid: u32, mask: usize) -> usize { hash_stream_id(sid, mask) }
-        #[inline(always)] fn find_slot(&self, sid: u32) -> Option<usize> {
-            if self.len == 0 { return None; }
-            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(sid, self.slots.len() - 1));
-            loop {
-                let id = self.slots[i].sid;
-                if id == sid { return Some(i); }
-                if id == 0 { return None; }
-                i = (i + 1) & mask;
-            }
-        }
-        #[inline(always)] fn get(&self, sid: u32) -> Option<&StreamEntry> { self.find_slot(sid).map(|i| &self.slots[i]) }
-        #[inline(always)] fn get_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> { self.find_slot(sid).map(|i| &mut self.slots[i]) }
-        #[cold] #[inline(never)] fn grow(&mut self) {
-            let new_cap = (self.slots.len() * 2).max(16);
-            let (mut next, mask) = (alloc::vec![StreamEntry::EMPTY; new_cap], new_cap - 1);
-            for entry in &self.slots {
-                if entry.sid != 0 {
-                    let mut i = Self::bucket(entry.sid, mask);
-                    while next[i].sid != 0 { i = (i + 1) & mask; }
-                    next[i] = *entry;
-                }
-            }
-            self.slots = next;
-        }
-        #[inline] fn insert(&mut self, entry: StreamEntry) {
-            if self.slots.is_empty() || (self.len + 1) * 4 > self.slots.len() * 3 { self.grow(); }
-            let (mask, mut i) = (self.slots.len() - 1, Self::bucket(entry.sid, self.slots.len() - 1));
-            while self.slots[i].sid != 0 {
-                if self.slots[i].sid == entry.sid { self.slots[i] = entry; return; }
-                i = (i + 1) & mask;
-            }
-            self.slots[i] = entry;
-            self.len += 1;
-        }
-        #[inline] fn remove_at(&mut self, i: usize) -> StreamEntry {
-            let (removed, mask) = (self.slots[i], self.slots.len() - 1);
-            self.slots[i].sid = 0;
-            self.len -= 1;
-            let (mut hole, mut cur) = (i, (i + 1) & mask);
-            while self.slots[cur].sid != 0 {
-                let home = Self::bucket(self.slots[cur].sid, mask);
-                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
-                    self.slots[hole] = self.slots[cur];
-                    self.slots[cur].sid = 0;
-                    hole = cur;
-                }
-                cur = (cur + 1) & mask;
-            }
-            removed
-        }
-        #[inline] fn try_for_each_mut(&mut self, mut f: impl FnMut(&mut StreamEntry) -> Result<(), H2Error>) -> Result<(), H2Error> {
-            for e in &mut self.slots { if e.sid != 0 { f(e)?; } }
-            Ok(())
-        }
+impl WritableBuckets {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self { head: [0; 8], tail: [0; 8], mask: 0 }
     }
 }
 
@@ -668,7 +535,8 @@ pub struct H2Connection {
     scratch: HeaderBlockScratch,
     outbound: Option<Box<OutboundEncoder>>,
     primary_stream: StreamEntry,
-    streams: StreamTable,
+    streams: IntMap<StreamEntry>,
+    writable: WritableBuckets,
     cold: Option<Box<ColdQueues>>,
     last_remote_stream_id: u32,
     last_local_stream_id: u32,
@@ -725,7 +593,8 @@ impl H2Connection {
             scratch: HeaderBlockScratch::new(),
             outbound: None,
             primary_stream: StreamEntry::EMPTY,
-            streams: StreamTable::new(),
+            streams: IntMap::new(),
+            writable: WritableBuckets::new(),
             cold: None,
             last_remote_stream_id: 0,
             last_local_stream_id: 0,
@@ -763,7 +632,7 @@ impl H2Connection {
         }
     }
 
-    c_items! {
+    compact_items! {
         /// Creates a new client-role [`H2Connection`] with the given [`H2Config`].
         pub fn new_client(config: H2Config) -> Self { Self::new(config.with_role(H2Role::Client)) }
         /// Creates a new [`H2Connection`] with an explicit [`H2Role`].
@@ -874,29 +743,24 @@ impl H2Connection {
         #[inline(always)] const fn is_known_closed(&self, sid: u32) -> bool { (self.is_peer_initiated(sid) && sid <= self.last_remote_stream_id) || (self.is_local_initiated(sid) && sid <= self.last_local_stream_id) }
         #[inline(always)] fn get_stream(&self, sid: u32) -> Option<&StreamEntry> {
             if self.primary_stream.sid == sid && sid != 0 { return Some(&self.primary_stream); }
-            self.streams.get(sid)
+            self.streams.get(sid as u64)
         }
         #[inline(always)] fn get_stream_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> {
             if self.primary_stream.sid == sid && sid != 0 { return Some(&mut self.primary_stream); }
-            self.streams.get_mut(sid)
+            self.streams.get_mut(sid as u64)
         }
         #[inline(always)] fn remove_stream(&mut self, sid: u32) -> bool {
-            if self.primary_stream.sid == sid && sid != 0 {
-                let (flags, prev, next, u) = (self.primary_stream.flags, self.primary_stream.w_prev, self.primary_stream.w_next, self.primary_stream.priority.urgency.min(7) as usize);
+            let removed = if self.primary_stream.sid == sid && sid != 0 {
+                let e = self.primary_stream;
                 self.primary_stream.sid = 0;
-                if (flags & FLAG_WRITABLE_LINKED) != 0 {
-                    self.unlink_writable_links(prev, next, u);
-                }
-                return true;
-            }
-            if let Some(slot) = self.streams.find_slot(sid) {
-                let e = self.streams.remove_at(slot);
-                if (e.flags & FLAG_WRITABLE_LINKED) != 0 {
-                    self.unlink_writable_links(e.w_prev, e.w_next, e.priority.urgency.min(7) as usize);
-                }
-                return true;
-            }
-            false
+                Some(e)
+            } else {
+                self.streams.remove(sid as u64)
+            };
+            if let Some(e) = removed {
+                if (e.flags & FLAG_WRITABLE_LINKED) != 0 { self.unlink_writable_links(e.w_prev, e.w_next, e.priority.urgency.min(7) as usize); }
+                true
+            } else { false }
         }
         #[inline] fn record_clean_completion(&mut self) {
             if self.rst_stream_count > 0 {
@@ -954,20 +818,20 @@ impl H2Connection {
         stream_state(&self, stream_id: u32) -> StreamState => self.get_stream(stream_id).map_or_else(|| if self.is_known_closed(stream_id) { StreamState::Closed } else { StreamState::Idle }, |e| e.state), "Returns the current [`StreamState`] of `stream_id`.";
     }
 
-    c_items! {
+    compact_items! {
         #[inline(always)] fn link_writable_entry(&mut self, sid: u32, u: usize) {
-            let tail = self.streams.w_tail[u];
+            let tail = self.writable.tail[u];
             let Some(e) = self.get_stream_mut(sid) else { return };
             if (e.flags & FLAG_WRITABLE_LINKED) != 0 { return; }
             (e.w_prev, e.w_next, e.flags) = (tail, 0, e.flags | FLAG_WRITABLE_LINKED);
-            if tail == 0 { self.streams.w_head[u] = sid; } else if let Some(te) = self.get_stream_mut(tail) { te.w_next = sid; }
-            self.streams.w_tail[u] = sid;
-            self.streams.w_mask |= 1u8 << u;
+            if tail == 0 { self.writable.head[u] = sid; } else if let Some(te) = self.get_stream_mut(tail) { te.w_next = sid; }
+            self.writable.tail[u] = sid;
+            self.writable.mask |= 1u8 << u;
         }
         #[inline(always)] fn unlink_writable_links(&mut self, prev: u32, next: u32, u: usize) {
-            if prev == 0 { self.streams.w_head[u] = next; } else if let Some(pe) = self.get_stream_mut(prev) { pe.w_next = next; }
-            if next == 0 { self.streams.w_tail[u] = prev; } else if let Some(ne) = self.get_stream_mut(next) { ne.w_prev = prev; }
-            if self.streams.w_head[u] == 0 { self.streams.w_mask &= !(1u8 << u); }
+            if prev == 0 { self.writable.head[u] = next; } else if let Some(pe) = self.get_stream_mut(prev) { pe.w_next = next; }
+            if next == 0 { self.writable.tail[u] = prev; } else if let Some(ne) = self.get_stream_mut(next) { ne.w_prev = prev; }
+            if self.writable.head[u] == 0 { self.writable.mask &= !(1u8 << u); }
         }
         #[inline(always)] fn unlink_writable_entry(&mut self, sid: u32, u: usize) {
             let Some(e) = self.get_stream_mut(sid) else { return };
@@ -977,24 +841,22 @@ impl H2Connection {
             self.unlink_writable_links(prev, next, u);
         }
         #[cold] #[inline(never)] fn refresh_writable_after_window_delta(&mut self) {
-            (self.streams.w_head, self.streams.w_tail, self.streams.w_mask) = ([0; 8], [0; 8], 0);
+            self.writable = WritableBuckets::new();
+            let mut to_link = Vec::new();
             if self.primary_stream.sid != 0 {
                 (self.primary_stream.flags, self.primary_stream.w_prev, self.primary_stream.w_next) = (self.primary_stream.flags & !FLAG_WRITABLE_LINKED, 0, 0);
-                if is_entry_writable(&self.primary_stream) { self.link_writable_entry(self.primary_stream.sid, self.primary_stream.priority.urgency.min(7) as usize); }
+                if is_entry_writable(&self.primary_stream) { to_link.push((self.primary_stream.sid, self.primary_stream.priority.urgency.min(7) as usize)); }
             }
-            for i in 0..self.streams.slots.len() {
-                let sid = self.streams.slots[i].sid;
-                if sid != 0 {
-                    let e = &mut self.streams.slots[i];
-                    (e.flags, e.w_prev, e.w_next) = (e.flags & !FLAG_WRITABLE_LINKED, 0, 0);
-                    if is_entry_writable(e) { let u = e.priority.urgency.min(7) as usize; self.link_writable_entry(sid, u); }
-                }
-            }
+            self.streams.for_each_mut(|sid, e| {
+                (e.flags, e.w_prev, e.w_next) = (e.flags & !FLAG_WRITABLE_LINKED, 0, 0);
+                if is_entry_writable(e) { to_link.push((sid as u32, e.priority.urgency.min(7) as usize)); }
+            });
+            for (sid, u) in to_link { self.link_writable_entry(sid, u); }
         }
         /// Returns the highest-priority active writable stream with positive send window (RFC 9218 urgency order) in O(1).
         #[inline(always)] pub fn next_writable_stream(&self) -> Option<u32> {
-            if self.conn_send_window <= 0 || self.streams.w_mask == 0 { return None; }
-            Some(self.streams.w_head[self.streams.w_mask.trailing_zeros() as usize])
+            if self.conn_send_window <= 0 || self.writable.mask == 0 { return None; }
+            Some(self.writable.head[self.writable.mask.trailing_zeros() as usize])
         }
         #[cold] #[inline(never)] fn record_stream_error(&mut self, stream_id: u32, err: H2Error) -> H2Error {
             self.last_stream_error = Some(StreamErrorContext { stream_id, error_code: err.error_code(), error: err });
@@ -1054,13 +916,13 @@ impl H2Connection {
             let mut entry = StreamEntry::new(stream_id, self.active_initial_window_size, self.remote_initial_window_size, self.config.max_body, init)?;
             if is_entry_writable(&entry) {
                 let u = entry.priority.urgency.min(7) as usize;
-                let tail = self.streams.w_tail[u];
+                let tail = self.writable.tail[u];
                 (entry.w_prev, entry.flags) = (tail, entry.flags | FLAG_WRITABLE_LINKED);
-                if tail == 0 { self.streams.w_head[u] = stream_id; } else if let Some(te) = self.get_stream_mut(tail) { te.w_next = stream_id; }
-                self.streams.w_tail[u] = stream_id;
-                self.streams.w_mask |= 1u8 << u;
+                if tail == 0 { self.writable.head[u] = stream_id; } else if let Some(te) = self.get_stream_mut(tail) { te.w_next = stream_id; }
+                self.writable.tail[u] = stream_id;
+                self.writable.mask |= 1u8 << u;
             }
-            if self.primary_stream.sid == 0 { self.primary_stream = entry; } else { self.streams.insert(entry); }
+            if self.primary_stream.sid == 0 { self.primary_stream = entry; } else { self.streams.insert(stream_id as u64, entry); }
             Ok(())
         }
         #[inline] fn close_stream_side(&mut self, stream_id: u32, expected_other: StreamState, next_state: StreamState) {
@@ -1322,7 +1184,7 @@ impl H2Connection {
                 self.config.initial_window_size = iws;
                 self.active_initial_window_size = iws;
                 if self.primary_stream.sid != 0 { add_window_i32(&mut self.primary_stream.recv_window, delta)?; }
-                self.streams.try_for_each_mut(|e| add_window_i32(&mut e.recv_window, delta))?;
+                self.streams.try_for_each_mut(|_, e| add_window_i32(&mut e.recv_window, delta))?;
             }
             Ok(())
         }
@@ -1404,9 +1266,9 @@ impl H2Connection {
                     SettingId::InitialWindowSize => {
                         let delta = (s.value as i64) - (self.remote_initial_window_size as i64);
                         self.remote_initial_window_size = s.value;
-                        if self.primary_stream.sid != 0 || self.streams.len() > 0 {
+                        if self.primary_stream.sid != 0 || !self.streams.is_empty() {
                             if self.primary_stream.sid != 0 { add_window_i32(&mut self.primary_stream.send_window, delta)?; }
-                            self.streams.try_for_each_mut(|e| add_window_i32(&mut e.send_window, delta))?;
+                            self.streams.try_for_each_mut(|_, e| add_window_i32(&mut e.send_window, delta))?;
                             self.refresh_writable_after_window_delta();
                         }
                     }
