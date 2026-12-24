@@ -14,6 +14,7 @@ pub mod prefixed_int {
     use alloc::vec::Vec;
     doc_enum! {
         /// Error returned when decoding a variable-length prefixed integer.
+        #[non_exhaustive]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum PrefixedIntError {
             Incomplete => "Input ended before the integer's terminating byte.";
@@ -95,6 +96,7 @@ pub enum IndexingMode {
 }
 doc_enum! {
     /// Error returned by shared HPACK / QPACK prefixed-string codecs.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum StringCodecError {
         Incomplete => "Input ended before the length prefix or string payload completed.";
