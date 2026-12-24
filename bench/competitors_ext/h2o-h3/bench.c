@@ -61,11 +61,13 @@ static size_t decode_qpack_once(void *vctx) {
     if (rc != 0) {
         return 0;
     }
-    size_t total_hdrs = headers.size + (method.base != NULL) + (scheme != NULL) + (authority.base != NULL) + (path.base != NULL) + (protocol.base != NULL);
+    size_t total_hdrs = headers.size + (method.base != NULL) + (scheme != NULL) + (authority.base != NULL) + (path.base != NULL) + (protocol.base != NULL)
+        + (content_length != SIZE_MAX) + (expect.base != NULL) + (datagram_flow_id.base != NULL);
     if (ctx->expected_count != 0 && total_hdrs != ctx->expected_count) {
         return 0;
     }
-    size_t acc = method.len + authority.len + path.len + protocol.len + (scheme ? scheme->name.len : 0);
+    size_t acc = method.len + authority.len + path.len + protocol.len + (scheme ? scheme->name.len : 0)
+        + (content_length != SIZE_MAX ? content_length : 0) + expect.len + datagram_flow_id.len;
     for (size_t i = 0; i < headers.size; i++) {
         acc += headers.entries[i].name->len + headers.entries[i].value.len;
     }
