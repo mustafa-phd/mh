@@ -315,3 +315,67 @@ fn auth_credentials_basic_ct_and_challenges() {
     encode_challenge_token68(AuthScheme::Other(b"Negotiate"), b"YII=", &mut sink).unwrap();
     assert_eq!(sink.as_slice(), b"Negotiate YII=");
 }
+
+#[test]
+fn auth_simd_token68_and_chunked_basic_boundaries() {
+    // Exhaustive 256-byte token68 validation across scalar (<16) and SIMD (>=16 head & tail) positions
+    for b in 0u8..=255 {
+        let valid_body = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/');
+        assert_eq!(is_valid_token68(&[b'a', b, b'z']), valid_body, "scalar byte {b:#x}");
+        let mut simd_head = [b'a'; 20];
+        simd_head[3] = b;
+        assert_eq!(is_valid_token68(&simd_head), valid_body, "simd head byte {b:#x}");
+        let mut simd_tail = [b'a'; 20];
+        simd_tail[18] = b;
+        assert_eq!(is_valid_token68(&simd_tail), valid_body, "simd tail byte {b:#x}");
+    }
+    for len in 1..=48 {
+        let mut tok = vec![b'A'; len];
+        assert!(is_valid_token68(&tok));
+        tok.push(b'=');
+        assert!(is_valid_token68(&tok));
+        tok.push(b'=');
+        assert!(is_valid_token68(&tok));
+    }
+    assert!(!is_valid_token68(b"") && !is_valid_token68(b"=") && !is_valid_token68(b"===") && !is_valid_token68(b"aaaaaaaaaaaaaaaa=a"));
+
+    // Error precedence on fast-path Bearer / Basic and encoders
+    assert_eq!(parse_authorization(b"Bearer tok\x01"), Err(AuthError::InvalidControlByte));
+    assert_eq!(parse_authorization(b"Basic tok\x01"), Err(AuthError::InvalidControlByte));
+    assert_eq!(parse_authorization(b"Bearer bad tok"), Err(AuthError::InvalidToken68));
+    assert_eq!(parse_authorization(b"Basic\tabc"), Err(AuthError::InvalidSyntax));
+    assert_eq!(parse_authorization(b"Basic\tabc\x01"), Err(AuthError::InvalidControlByte));
+    assert_eq!(parse_authorization(b"bEaReR   abc.def-123=="), Ok(Credentials::Bearer(b"abc.def-123==")));
+    assert_eq!(parse_authorization(b"bAsIc   QWxhZGRpbjpvcGVuIHNlc2FtZQ=="), Ok(Credentials::Basic(b"QWxhZGRpbjpvcGVuIHNlc2FtZQ==")));
+    let mut tmp = [0u8; 64];
+    assert_eq!(encode_bearer(b"tok\x01", &mut SliceSink::new(&mut tmp)), Err(AuthError::InvalidControlByte));
+    assert_eq!(encode_bearer(b"bad tok", &mut SliceSink::new(&mut tmp)), Err(AuthError::InvalidToken68));
+    assert_eq!(encode_challenge_token68(AuthScheme::Bearer, b"tok\x01", &mut SliceSink::new(&mut tmp)), Err(AuthError::InvalidControlByte));
+    assert_eq!(encode_basic(b"u:s\x01", b"p", &mut SliceSink::new(&mut tmp)), Err(AuthError::InvalidSyntax));
+
+    // Basic encode/decode round-trip across all length remainders (<=60 fast path, >60 bridge, >128 streaming Vec sink)
+    let mut wire = [0u8; 512];
+    let mut dec = [0u8; 512];
+    for ulen in [0usize, 1, 2, 3, 7, 11, 12, 13, 25, 48, 70] {
+        for plen in [0usize, 1, 2, 3, 11, 12, 13, 35, 60, 110] {
+            let user: Vec<u8> = (0..ulen).map(|i| b'a' + (i % 26) as u8).collect();
+            let pass: Vec<u8> = (0..plen).map(|i| b'0' + (i % 10) as u8).collect();
+            let mut sink = SliceSink::new(&mut wire);
+            let n = encode_basic(&user, &pass, &mut sink).unwrap();
+            assert_eq!(n, sink.as_slice().len());
+            let Credentials::Basic(b64) = parse_authorization(sink.as_slice()).unwrap() else { panic!("expected Basic") };
+            let pair = decode_basic_into(b64, &mut dec).unwrap();
+            assert_eq!((pair.user_id, pair.password), (user.as_slice(), pass.as_slice()));
+            #[cfg(feature = "alloc")]
+            {
+                let mut vsink = Vec::new();
+                let vn = encode_basic(&user, &pass, &mut vsink).unwrap();
+                assert_eq!((vn, vsink.as_slice()), (n, sink.as_slice()));
+            }
+        }
+    }
+    // Zeroization on decode error
+    dec[..16].fill(0xAA);
+    assert_eq!(decode_basic_into(b"YWJj", &mut dec), Err(AuthError::MissingColon));
+    assert_eq!(&dec[..3], &[0, 0, 0]);
+}
