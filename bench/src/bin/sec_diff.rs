@@ -91,6 +91,17 @@ items! {
             // h2csmuggler hop-by-hop Connection / Upgrade: h2c / HTTP2-Settings
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n",
             b"GET /admin HTTP/1.1\r\nHost: a\r\nConnection: close, X-Forwarded-For, Upgrade\r\nUpgrade: h2c\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n",
+            // Mecone / Gudifu / Prism / HDHUNTER / Narcissus / PulseParse / HTTPWookiee / smugglex / Smuggler
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: cow\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \"chunked\"\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer_Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 \r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-Inject: 1\rX-Inject2: 2\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-Ctl: \x7f\r\n\r\n",
+            b"GET / HTTP/0.9\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
         ]
         .to_vec();
         let resp_c: Vec<&[u8]> = [
@@ -147,6 +158,12 @@ items! {
             b"bad host",
             b"/bad\x00path",
             b"/bad\r\npath",
+            // Grammar-Aware Differential Fuzzing of URL Parsers
+            b"http://user:pass@[::1]:80/a%2fb?q=1#frag",
+            b"http://example.com:0000000000000000080/",
+            b"http://example.com\\path",
+            b"http://\t.example.com/",
+            b"//relative.example.com/path",
         ]
         .to_vec();
         let h2_c: &[&[u8]] = &[
@@ -169,6 +186,10 @@ items! {
             b"\x80",
             b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            // http2smugl / http2fuzz: uppercase header name, pseudo-header after regular, connection header
+            b"\x82\x87\x84\x00\x04Host\x0bexample.com",
+            b"\x82\x87\x84\x00\x0ax-reg-head\x011\x86",
+            b"\x82\x87\x84\x00\x0aconnection\x05close",
         ];
         let h3_c: &[&[u8]] = &[
             b"",
@@ -233,7 +254,7 @@ mod tests {
     items! {
         #[test] fn sec_diff_suite_and_report_flags() {
             let r = run_sec_diff();
-            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 35, 16, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1]);
+            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 45, 16, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1]);
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
             let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30, 46], fails: [0; 16] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);

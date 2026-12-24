@@ -13,9 +13,10 @@ usage() {
 Usage: bench/verify/run_security_verify.sh [OPTIONS]
 
 Runs all built-in marbhttp verification gates (bench tests, rfc_conformance,
-sec_diff, difffuzz) and automatically detects + runs bounded local checks
-(or emits structured [SKIP: install ...] guidance) for every external security,
-fuzzing, conformance, smuggling/differential, and formal verification tool.
+sec_diff, difffuzz, proto_harness --self-test, C-ABI oracle, ABNF spec check)
+and automatically detects + runs bounded local checks (or emits structured
+[SKIP: install ...] guidance) for every external security, fuzzing, conformance,
+smuggling/differential, and formal verification tool.
 
 Options:
   --iters <N>       Iteration count for difffuzz (default: 5000).
@@ -146,6 +147,35 @@ printf '  [run] difffuzz --iters %s (ABNF grammar-aware differential fuzzer)\n' 
 cargo run --release -p bench --bin difffuzz -- --iters "$ITERS"
 record_result "Diff/Smuggling" "difffuzz" "PASS" "grammar-aware differential fuzzer (${ITERS} iters)"
 
+printf '  [run] proto_harness --self-test (stdin/loopback TCP/grammar seeds/qlog)\n'
+cargo run --release -p bench --bin proto_harness -- --self-test
+record_result "Core" "proto_harness" "PASS" "stdin/TCP/grammar-seeds/qlog self-test passed"
+
+if [[ ! -s bench/verify/http_grammar.abnf ]]; then
+    echo "error: missing bench/verify/http_grammar.abnf" >&2
+    exit 1
+fi
+ABNF_LINES="$(wc -l < bench/verify/http_grammar.abnf | tr -d ' ')"
+printf '  [PASS] ABNF grammar spec present: bench/verify/http_grammar.abnf (%s lines)\n' "$ABNF_LINES"
+record_result "Core" "http_grammar.abnf" "PASS" "${ABNF_LINES} lines (RFC 9110/9112/9113/9114/9651/3986)"
+
+CC_BIN=""
+if command -v gcc >/dev/null 2>&1; then
+    CC_BIN="gcc"
+elif command -v clang >/dev/null 2>&1; then
+    CC_BIN="clang"
+fi
+if [[ -n "$CC_BIN" ]]; then
+    ORACLE_BIN="/tmp/marbhttp_c_abi_oracle_$$"
+    "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror -o "$ORACLE_BIN" bench/verify/c_abi_oracle.c
+    "$ORACLE_BIN"
+    rm -f "$ORACLE_BIN"
+    record_result "Rust/Formal" "c_abi_oracle.c ($CC_BIN)" "PASS" "C11 wire-invariant & ACSL oracle passed"
+else
+    echo "  [SKIP: install gcc or clang] C-ABI oracle (bench/verify/c_abi_oracle.c) skipped."
+    record_result "Rust/Formal" "c_abi_oracle.c" "SKIP" "install: gcc or clang"
+fi
+
 # =============================================================================
 # 2. Coverage-Guided, Grammar & Stateful Fuzzers + Sanitizers
 # =============================================================================
@@ -195,7 +225,7 @@ fi
 
 detect_external_tool "Fuzz/Sanitizers" "LibAFL / LibAFLstar" "libafl_cc libafl_cxx libaflstar" "LIBAFL_DIR" "https://github.com/AFLplusplus/LibAFL (cargo add libafl)"
 detect_external_tool "Fuzz/Sanitizers" "Nautilus" "nautilus" "NAUTILUS_DIR" "https://github.com/nautilus-fuzz/nautilus"
-detect_external_tool "Fuzz/Sanitizers" "GrammarMutator" "grammar-mutator" "GRAMMAR_MUTATOR_DIR" "https://github.com/AFLplusplus/Grammar-Mutator"
+detect_external_tool "Fuzz/Sanitizers" "GrammarMutator" "grammar-mutator grammar_mutator" "GRAMMAR_MUTATOR_DIR" "https://github.com/AFLplusplus/Grammar-Mutator"
 detect_external_tool "Fuzz/Sanitizers" "Gramatron" "gramatron" "GRAMATRON_DIR" "https://github.com/HexHive/Gramatron"
 detect_external_tool "Fuzz/Sanitizers" "dippy_gram" "dippy_gram" "DIPPY_GRAM_DIR" "https://github.com/dippy-gram/dippy_gram"
 detect_external_tool "Fuzz/Sanitizers" "AFLNet" "aflnet afl-fuzz-net" "AFLNET_DIR" "https://github.com/aflnet/aflnet"
@@ -210,7 +240,7 @@ detect_external_tool "Fuzz/Sanitizers" "QUIC-Fuzz" "quic-fuzz" "QUIC_FUZZ_DIR" "
 detect_external_tool "Fuzz/Sanitizers" "QUIC-Ivy" "ivy_check quic-ivy" "QUIC_IVY_DIR" "https://github.com/ElNiak/QUIC-Ivy"
 detect_external_tool "Fuzz/Sanitizers" "QUIC-Tracker" "quic-tracker" "QUIC_TRACKER_DIR" "https://github.com/QUIC-Tracker/quic-tracker"
 detect_external_tool "Fuzz/Sanitizers" "QUIC Interop" "quic-interop-runner" "QUIC_INTEROP_DIR" "https://github.com/quic-interop/quic-interop-runner"
-detect_external_tool "Fuzz/Sanitizers" "qlog / qvis" "qvis qlog-cli" "QLOG_DIR" "https://github.com/quiclog/qvis"
+detect_external_tool "Fuzz/Sanitizers" "qlog / qvis" "qvis qlog-cli" "QLOG_DIR" "https://github.com/quiclog/qvis (trace via proto_harness --emit-qlog)"
 
 # =============================================================================
 # 3. RFC & Conformance Suites (RFC 9110/9111/9112/9113/9114/9651/3986)
@@ -241,20 +271,21 @@ detect_external_tool "Diff/Smuggling" "HTTP Garden" "http-garden" "HTTP_GARDEN_D
 detect_external_tool "Diff/Smuggling" "FRAMESHIFTER" "frameshifter" "FRAMESHIFTER_DIR" "FRAMESHIFTER H2/H3 fuzzing suite (vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "T-Reqs" "t-reqs treqs" "TREQS_DIR" "https://github.com/bahruzjabiyev/t-reqs-http-fuzzer (vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "HDiff" "hdiff" "HDIFF_DIR" "HDiff HTTP differential suite (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "Mecone" "mecone" "MECONE_DIR" "Mecone HTTP/2 differential suite"
-detect_external_tool "Diff/Smuggling" "Gudifu" "gudifu" "GUDIFU_DIR" "Gudifu grammar-guided differential fuzzer"
-detect_external_tool "Diff/Smuggling" "Prism" "prism-http" "PRISM_DIR" "Prism HTTP parser differential fuzzer"
-detect_external_tool "Diff/Smuggling" "HDHUNTER" "hdhunter" "HDHUNTER_DIR" "HDHUNTER HTTP desync hunter"
-detect_external_tool "Diff/Smuggling" "Narcissus" "narcissus" "NARCISSUS_DIR" "Narcissus HTTP differential analyzer"
-detect_external_tool "Diff/Smuggling" "PulseParse" "pulseparse" "PULSEPARSE_DIR" "PulseParse HTTP differential parser tester"
+detect_external_tool "Diff/Smuggling" "Mecone" "mecone" "MECONE_DIR" "Mecone HTTP/2 differential suite (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "Gudifu" "gudifu" "GUDIFU_DIR" "Gudifu grammar-guided differential fuzzer (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "Prism" "prism-http" "PRISM_DIR" "Prism HTTP parser differential fuzzer (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "HDHUNTER" "hdhunter" "HDHUNTER_DIR" "HDHUNTER HTTP desync hunter (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "Narcissus" "narcissus" "NARCISSUS_DIR" "Narcissus HTTP differential analyzer (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "PulseParse" "pulseparse" "PULSEPARSE_DIR" "PulseParse HTTP differential parser tester (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "URL Parser Diff Fuzzer" "url-diff-fuzz" "URL_DIFF_FUZZ_DIR" "URL parser differential fuzzing (vectors also in sec_diff + proto_harness --stdin uri)"
 detect_external_tool "Diff/Smuggling" "h2csmuggler" "h2csmuggler h2csmuggler.py" "H2CSMUGGLER_DIR" "https://github.com/BishopFox/h2csmuggler (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "http2smugl" "http2smugl" "HTTP2SMUGL_DIR" "https://github.com/neex/http2smugl"
-detect_external_tool "Diff/Smuggling" "http2fuzz" "http2fuzz" "HTTP2FUZZ_DIR" "https://github.com/c0nrad/http2fuzz"
+detect_external_tool "Diff/Smuggling" "http2smugl" "http2smugl" "HTTP2SMUGL_DIR" "https://github.com/neex/http2smugl (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "http2fuzz" "http2fuzz" "HTTP2FUZZ_DIR" "https://github.com/c0nrad/http2fuzz (vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "PortSwigger" "http-request-smuggler" "PORTSWIGGER_DIR" "PortSwigger HTTP Request Smuggler (CL.TE/TE.CL/TE.TE/H2 vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "http-desync-guardian" "http-desync-guardian" "HTTP_DESYNC_GUARDIAN_DIR" "https://github.com/aws/http-desync-guardian (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "HTTPWookiee" "httpwookiee" "HTTPWOOKIEE_DIR" "https://github.com/c0nrad/HTTPWookiee"
-detect_external_tool "Diff/Smuggling" "smugglex" "smugglex" "SMUGGLEX_DIR" "https://github.com/hahwul/smugglex"
-detect_external_tool "Diff/Smuggling" "Smuggler" "smuggler smuggler.py" "SMUGGLER_DIR" "https://github.com/defparam/smuggler"
+detect_external_tool "Diff/Smuggling" "HTTPWookiee" "httpwookiee" "HTTPWOOKIEE_DIR" "https://github.com/c0nrad/HTTPWookiee (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "smugglex" "smugglex" "SMUGGLEX_DIR" "https://github.com/hahwul/smugglex (vectors also in sec_diff)"
+detect_external_tool "Diff/Smuggling" "Smuggler" "smuggler smuggler.py" "SMUGGLER_DIR" "https://github.com/defparam/smuggler (vectors also in sec_diff)"
 
 # =============================================================================
 # 5. Rust & Formal / C-ABI Verification Tools
@@ -287,7 +318,13 @@ detect_external_tool "Rust/Formal" "DaeDaLus" "daedalus" "DAEDALUS_DIR" "https:/
 detect_external_tool "Rust/Formal" "EverParse" "everparse 3d.exe" "EVERPARSE_DIR" "https://github.com/project-everest/everparse"
 detect_external_tool "Rust/Formal" "Hammer" "hammer" "HAMMER_DIR" "https://github.com/UpstandingHackers/hammer"
 detect_external_tool "Rust/Formal" "Nail" "nail" "NAIL_DIR" "https://github.com/jbangert/nail"
-detect_external_tool "Rust/Formal" "CBMC" "cbmc" "CBMC_DIR" "apt install cbmc / https://github.com/diffblue/cbmc"
+if command -v cbmc >/dev/null 2>&1; then
+    echo "  [cbmc] bounded model check on bench/verify/c_abi_oracle.c"
+    cbmc -DCBMC --bounds-check --pointer-check --function cbmc_harness_quic_varint bench/verify/c_abi_oracle.c
+    record_result "Rust/Formal" "CBMC" "PASS" "cbmc_harness_quic_varint verified"
+else
+    detect_external_tool "Rust/Formal" "CBMC" "cbmc" "CBMC_DIR" "apt install cbmc / https://github.com/diffblue/cbmc"
+fi
 detect_external_tool "Rust/Formal" "KLEE" "klee" "KLEE_DIR" "https://klee-se.org/"
 detect_external_tool "Rust/Formal" "Frama-C" "frama-c" "FRAMA_C_DIR" "opam install frama-c / apt install frama-c"
 
