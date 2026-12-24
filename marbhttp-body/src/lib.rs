@@ -24,13 +24,15 @@ use core::marker::PhantomData;
 
 use marbhttp_header_secure::_swar::{is_content_length_14, is_transfer_encoding_17};
 use marbhttp_header_secure::{
-    bail_if, compact_items, doc_enum, doc_struct, doc_struct_enum, trim_ows, FramingState, Header as SpanHeader, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT, TE_TOKEN_CHARS,
+    bail_if, compact_items, doc_enum, doc_struct, doc_struct_enum, trim_ows, FramingState, Header as SpanHeader, ResponseFraming, SecureConfig, SecureError, SecureOutcome, SecureResponseOutcome, Span, HEX_LUT,
+    TE_TOKEN_CHARS,
 };
 
 pub use crate::encode::{
     chunk_encoded_len, encode_chunk, encode_chunk_end, encode_chunk_end_with_trailers, frame_chunk_vectored, frame_final_chunk_vectored, outbound_request_framing, outbound_response_framing, BodyEncoder, ChunkedEncoder,
     ClEncoder, EncodeError, EncodePolicy, ResumableTrailerEncoder, VectoredChunk, VectoredTrailer,
 };
+pub use crate::multipart::{byteranges_wire_len, parse_content_disposition, validate_boundary, ContentDisposition, MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError, MultipartStep};
 pub use marbhttp_header_secure::{ByteSink, RequestMethod, SinkOverflow, SliceSink};
 
 compact_items! {
@@ -94,6 +96,8 @@ compact_items! {
         };
     }
 }
+
+pub mod multipart;
 
 /// Zero-copy, `no_std`, safe outbound HTTP/1.1 body encoders targeting any [`ByteSink`].
 pub mod encode {
@@ -454,6 +458,30 @@ doc_enum!(
         CloseDelimited => "Response body terminated by connection EOF.";
     }
 );
+
+impl From<ResponseFraming> for Framing {
+    #[inline(always)]
+    fn from(f: ResponseFraming) -> Self {
+        match f {
+            ResponseFraming::NoBody => Self::NoBody,
+            ResponseFraming::ContentLength(n) => Self::ContentLength(n),
+            ResponseFraming::Chunked => Self::Chunked,
+            ResponseFraming::CloseDelimited => Self::CloseDelimited,
+        }
+    }
+}
+
+impl From<Framing> for ResponseFraming {
+    #[inline(always)]
+    fn from(f: Framing) -> Self {
+        match f {
+            Framing::NoBody => Self::NoBody,
+            Framing::ContentLength(n) => Self::ContentLength(n),
+            Framing::Chunked => Self::Chunked,
+            Framing::CloseDelimited => Self::CloseDelimited,
+        }
+    }
+}
 
 doc_struct_enum!(
     /// One step from the explicit-advance pull API (`step()`), carrying exact `consumed` input bytes.
