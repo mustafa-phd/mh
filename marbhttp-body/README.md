@@ -1,9 +1,30 @@
 # marbhttp-body
 
 Body decoder for marbhttp-header ONLY. Zero runtime dependencies
-beyond `marbhttp-header` and `marbhttp-header-secure`, MSRV 1.89, `no_std`
+beyond `marbhttp-header-secure`, MSRV 1.89, `no_std`
 when the `std` feature is off (the API is allocation-free;
 the only `Vec` in the crate is inside tests).
+
+## Quickstart
+
+```rust
+use marbhttp_body::{BodyConfig, BodyDecoder, ChunkedEncoder, Framing, SliceSink, Step, TrailerIter};
+
+let mut wire = [0u8; 128];
+let mut sink = SliceSink::new(&mut wire);
+let mut enc = ChunkedEncoder::new();
+enc.write_chunk(b"hello", &mut sink).unwrap();
+enc.finish_with_trailers([(b"X-Digest".as_slice(), b"sha256:ok".as_slice())], &mut sink).unwrap();
+let encoded = sink.as_slice();
+
+let cfg = BodyConfig::new().with_max_body(1024);
+let mut dec = BodyDecoder::new(Framing::Chunked, cfg).unwrap();
+let Step::Data { data, consumed } = dec.step(encoded).unwrap() else { unreachable!() };
+assert_eq!(data, b"hello");
+let Step::End { trailers, .. } = dec.step(&encoded[consumed..]).unwrap() else { unreachable!() };
+let trailer = TrailerIter::new(trailers, cfg).next().unwrap().unwrap();
+assert_eq!((trailer.name, trailer.value), (b"X-Digest".as_slice(), b"sha256:ok".as_slice()));
+```
 
 ## Why marbhttp-only
 

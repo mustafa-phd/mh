@@ -11,6 +11,9 @@ categories = ["network-programming", "no-std", "parser-implementations", "web-pr
 edition = "2024"
 rust-version = "1.89"
 
+[package.metadata.docs.rs]
+features = ["std"]
+
 [features]
 default = ["std"]
 alloc = []

@@ -2,6 +2,23 @@
 
 A Rust HTTP/1.x parser.
 
+## Quickstart
+
+```rust
+use marbhttp_header::span::{parse_request_secure_default, Request, SecureStatus};
+
+let wire = b"POST /v1/items HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\n\r\nhello";
+let mut req = Request::default();
+let SecureStatus::Complete(outcome) = parse_request_secure_default(wire, &mut req).unwrap() else {
+    unreachable!();
+};
+assert_eq!(req.method_slice(wire), b"POST");
+assert_eq!(req.path_slice(wire), b"/v1/items");
+assert_eq!(outcome.content_length, Some(5));
+assert!(outcome.should_keep_alive());
+assert_eq!(&wire[outcome.consumed..], b"hello");
+```
+
 ## Scope: HEAD parser only, by design
 
 `parse_request` / `parse_request_secure` and `parse_response` /
