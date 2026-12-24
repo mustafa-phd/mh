@@ -316,18 +316,20 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
     assert_eq!(
         (
             framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Host", b"b.com")], 1, &strict),
-            framing_from_secure_request_headers([(b"X_Custom".as_slice(), b"1".as_slice())], 1, &lenient),
-            framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &strict),
-            framing_from_secure_request_headers([(b"X-Very-Long-Header_Name".as_slice(), b"1".as_slice())], 1, &lenient),
+            framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X_Custom", b"1")], 1, &lenient),
+            framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Very-Long-Header_Name", b"1")], 1, &strict),
+            framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"X-Very-Long-Header_Name", b"1")], 1, &lenient),
+            framing_from_secure_request_headers([(b"X-No-Host".as_slice(), b"1".as_slice())], 1, &strict),
+            framing_from_secure_request_headers([(b"X-No-Host".as_slice(), b"1".as_slice())], 0, &strict),
         ),
-        (Err(E::FramingConflict), Ok(F::NoBody), Err(E::FramingConflict), Ok(F::NoBody))
+        (Err(E::FramingConflict), Ok(F::NoBody), Err(E::FramingConflict), Ok(F::NoBody), Err(E::FramingConflict), Ok(F::NoBody))
     );
     for ok_hdrs in [
-        &[(b"X.1".as_slice(), b"v".as_slice()), (b"X-Foo.Bar", b"v"), (b"!#$%&'*+-.^`|~0123", b"v")][..],
+        &[(b"Host".as_slice(), b"a.com".as_slice()), (b"X.1", b"v"), (b"X-Foo.Bar", b"v"), (b"!#$%&'*+-.^`|~0123", b"v")][..],
         &[(b"Host", b"api.example.com:443"), (b"Connection", b"keep-alive")],
-        &[(b"Connection", b"close"), (b"X-Ok", b"1")],
-        &[(b"Connection", b"upgrade"), (b"X-Ok", b"1")],
-        &[(b"Connection", b"close, X-Custom")],
+        &[(b"Host", b"a.com"), (b"Connection", b"close"), (b"X-Ok", b"1")],
+        &[(b"Host", b"a.com"), (b"Connection", b"upgrade"), (b"X-Ok", b"1")],
+        &[(b"Host", b"a.com"), (b"Connection", b"close, X-Custom")],
     ] {
         assert_eq!(framing_from_secure_request_headers(ok_hdrs.iter().copied(), 1, &strict), Ok(F::NoBody));
     }
@@ -396,4 +398,88 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
         assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
     }
     assert!(core::mem::size_of::<SecureChunkedDecoder>() <= 104 && core::mem::size_of::<SecureInPlaceChunkedDecoder>() <= 104 && core::mem::size_of::<SecureBodyDecoder>() < 144);
+}
+
+#[test]
+fn followup_security_hardening_and_edges() {
+    let (strict, lenient) = (SecureBodyConfig::new(), SecureBodyConfig::new().with_strict_no_underscores(false));
+
+    // 1. Combined & >=32B underscore-obfuscated framing & trailer names rejected even with strict_no_underscores = false.
+    let mut scratch = [0u8; 512];
+    let obf_framing: &[&[u8]] = &[b"Content__Length", b"C_o_n_t_e_n_t_L_e_n_g_t_h", b"__________________Content_Length", b"T_r_a_n_s_f_e_r_-_E_n_c_o_d_i_n_g", b"H_o_s_t"];
+    for &name in obf_framing {
+        assert_eq!(framing_from_secure_headers([(name, b"5".as_slice())], 1, F::NoBody, &lenient), Err(E::FramingConflict));
+        assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (name, b"5")], 1, &lenient), Err(E::FramingConflict));
+        let wire = [b"0\r\n".as_slice(), name, b": 5\r\n\r\n"].concat();
+        assert_eq!(decode_secure_chunked_with(&wire, &lenient, |_| {}), Err(E::TrailerFramingHeader));
+        assert_eq!(validate_trailers(&wire[3..wire.len() - 2], &lenient), Err(E::TrailerFramingHeader));
+        let mut out = SliceSink::new(&mut scratch);
+        assert_eq!(encode_chunk_end_with_trailers_config([(name, b"5".as_slice())], &lenient, None, &mut out), Err(EncodeError::ForbiddenTrailer));
+    }
+
+    // 2. Connection header non-tchar tokens and underscore-obfuscated framing tokens rejected in strict and lenient modes.
+    for bad_conn in [b"keep-alive, bad token".as_slice(), b"bad\x80tok", b"foo=bar", b"content_length", b"transfer_encoding", b"h_o_s_t", b"__________________Content_Length"] {
+        for cfg in [&strict, &lenient] {
+            assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Connection", bad_conn)], 1, cfg), Err(E::FramingConflict));
+            assert_eq!(framing_from_secure_response_headers([(b"Connection".as_slice(), bad_conn)], 1, 200, M::Other, cfg), Err(E::FramingConflict));
+        }
+    }
+
+    // 3. All newly blocked RFC 9110 §6.5.1 forbidden trailers (exact & underscore-obfuscated), inbound & outbound.
+    let new_forbidden: &[&[u8]] = &[b"Age", b"Date", b"Expires", b"Location", b"Retry-After", b"Vary", b"Warning", b"Via", b"Forwarded", b"Content-Location"];
+    for &name in new_forbidden {
+        let wire = [b"0\r\n".as_slice(), name, b": val\r\n\r\n"].concat();
+        assert_eq!(decode_secure_chunked_with(&wire, &strict, |_| {}), Err(E::TrailerFramingHeader));
+        assert_eq!(validate_trailers(&wire[3..wire.len() - 2], &strict), Err(E::TrailerFramingHeader));
+        let mut ip = wire.clone();
+        assert_eq!(decode_secure_chunked_in_place(&mut ip, &strict), Err(E::TrailerFramingHeader));
+        let mut out = SliceSink::new(&mut scratch);
+        assert_eq!(encode_chunk_end_with_trailers_config([(name, b"val".as_slice())], &strict, Some(&[name]), &mut out), Err(EncodeError::ForbiddenTrailer));
+    }
+    for obf in [b"R_e_t_r_y_A_f_t_e_r".as_slice(), b"__________________Location", b"C_o_n_t_e_n_t_L_o_c_a_t_i_o_n"] {
+        let wire = [b"0\r\n".as_slice(), obf, b": 1\r\n\r\n"].concat();
+        assert_eq!(decode_secure_chunked_with(&wire, &lenient, |_| {}), Err(E::TrailerFramingHeader));
+        let mut out = SliceSink::new(&mut scratch);
+        assert_eq!(encode_chunk_end_with_trailers_config([(obf, b"1".as_slice())], &lenient, None, &mut out), Err(EncodeError::ForbiddenTrailer));
+    }
+
+    // 4. Response pair-framing: reject 2xx CONNECT with CL/TE (allow without) and reject status <100 / >999.
+    assert_eq!(framing_from_secure_response_headers([], 1, 200, M::Connect, &strict), Ok(F::NoBody));
+    for bad in [&[(b"Content-Length".as_slice(), b"0".as_slice())][..], &[(b"Transfer-Encoding", b"chunked")]] {
+        assert_eq!(framing_from_secure_response_headers(bad.iter().copied(), 1, 200, M::Connect, &strict), Err(E::FramingConflict));
+        assert_eq!(framing_from_secure_response_headers(bad.iter().copied(), 1, 201, M::Connect, &strict), Err(E::FramingConflict));
+    }
+    for bad_code in [0u16, 99, 1000] {
+        assert_eq!(framing_from_secure_response_headers([], 1, bad_code, M::Other, &strict), Err(E::FramingConflict));
+    }
+
+    // 5. >256B secure trailer rollback on ForbiddenTrailer & SinkOverflow.
+    let v280 = vec![b'z'; 280];
+    let mut sbuf = SliceSink::new(&mut scratch);
+    sbuf.try_extend_from_slice(b"PRE").unwrap();
+    assert_eq!(encode_chunk_end_with_trailers([(b"X-Ok".as_slice(), v280.as_slice()), (b"Age", b"1")], &mut sbuf), Err(EncodeError::ForbiddenTrailer));
+    assert_eq!(sbuf.as_slice(), b"PRE");
+    let mut small = [0u8; 200];
+    let mut ss = SliceSink::new(&mut small);
+    ss.try_extend_from_slice(b"P:").unwrap();
+    assert_eq!((encode_chunk_end_with_trailers([(b"X-Ok".as_slice(), v280.as_slice())], &mut ss), ss.as_slice()), (Err(EncodeError::SinkOverflow), b"P:".as_slice()));
+
+    // 6. >=32B SIMD trailer boundaries & 33-trailer fallback (with forbidden trailer at index 32).
+    let mut w33 = b"1\r\na\r\n0\r\n".to_vec();
+    for i in 0..32 {
+        w33.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    let mut w33_ok = w33.clone();
+    w33_ok.extend_from_slice(b"X-H32: v\r\n\r\n");
+    w33.extend_from_slice(b"Location: /x\r\n\r\n");
+    assert_eq!(decode_secure_chunked_with(&w33_ok, &strict, |_| {}), Ok(w33_ok.len()));
+    assert_eq!(decode_secure_chunked_with(&w33, &strict, |_| {}), Err(E::TrailerFramingHeader));
+    let mut ip33 = w33.clone();
+    assert_eq!(decode_secure_chunked_in_place(&mut ip33, &strict), Err(E::TrailerFramingHeader));
+
+    // 7. Exact zero limits & SecureBodyEncoder deduplicated policy size.
+    let z = SecureBodyConfig::new().with_max_body(0).with_max_trailers(0).with_max_trailer_line(0);
+    assert_eq!((decode_secure_chunked_with(b"0\r\n\r\n", &z, |_| {}), decode_secure_chunked_with(b"1\r\na\r\n0\r\n\r\n", &z, |_| {})), (Ok(5), Err(E::BodyTooLarge)));
+    assert_eq!(decode_secure_chunked_with(b"0\r\nX-A: 1\r\n\r\n", &z, |_| {}), Err(E::MalformedTrailer));
+    assert!(core::mem::size_of::<SecureBodyEncoder>() <= core::mem::size_of::<SecureChunkedEncoder>() + 16);
 }

@@ -673,21 +673,24 @@ fn outbound_http1_body_encoder_roundtrip_and_errors() {
 
     let (mut be, mut buf_raw) = (BodyEncoder::new(F::NoBody), [0u8; 64]);
     let mut buf = SliceSink::new(&mut buf_raw);
-    assert_eq!((be.framing(), be.is_finished(), be.write(b"x", &mut buf)), (F::NoBody, true, Err(EncodeError::LengthOverflow)));
+    assert_eq!((be.framing(), be.is_finished(), be.write(b"x", &mut buf)), (F::NoBody, false, Err(EncodeError::LengthOverflow)));
     assert_eq!(
         (
             be.finish_with_trailers([(b"X-T".as_slice(), b"1".as_slice())], &mut buf),
             be.finish(&mut buf),
+            be.is_finished(),
             be.finish(&mut buf),
             be.write(b"", &mut buf),
             be.finish_with_trailers([(b"X-T".as_slice(), b"1".as_slice())], &mut buf)
         ),
-        (Err(EncodeError::InvalidTrailerName), Ok(0), Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished))
+        (Err(EncodeError::InvalidTrailerName), Ok(0), true, Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished))
     );
+    be.reset(F::ContentLength(0));
+    assert_eq!((be.is_finished(), be.finish(&mut buf), be.is_finished()), (false, Ok(0), true));
     be.reset(F::ContentLength(4));
     assert_eq!(
-        (be.write(b"test", &mut buf), be.finish(&mut buf), be.finish(&mut buf), be.write(b"", &mut buf), buf.as_slice()),
-        (Ok(4), Ok(0), Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished), b"test".as_slice())
+        (be.write(b"test", &mut buf), be.is_finished(), be.finish(&mut buf), be.is_finished(), be.finish(&mut buf), be.write(b"", &mut buf), buf.as_slice()),
+        (Ok(4), false, Ok(0), true, Err(EncodeError::AlreadyFinished), Err(EncodeError::AlreadyFinished), b"test".as_slice())
     );
     buf.clear();
     be.reset(F::Chunked);
@@ -778,4 +781,75 @@ fn outbound_http1_body_encoder_roundtrip_and_errors() {
     ] {
         assert!(!format!("{e}").is_empty() && format!("{e}") != format!("{e:?}"));
     }
+}
+
+#[test]
+fn followup_rollback_simd_and_limit_edges() {
+    // >256B chunk & trailer encoder rollbacks preserve pre-existing sink prefix cleanly.
+    let big = vec![b'a'; 300];
+    let mut raw = [0u8; 310];
+    let mut ss = SliceSink::new(&mut raw);
+    ss.try_extend_from_slice(b"PRE:").unwrap();
+    assert_eq!((encode_chunk(&big, &mut ss), ss.as_slice()), (Err(EncodeError::SinkOverflow), b"PRE:".as_slice()));
+    let mut ok_raw = [0u8; 320];
+    let mut ok_ss = SliceSink::new(&mut ok_raw);
+    let n = encode_chunk(&big, &mut ok_ss).unwrap();
+    assert_eq!((n, ok_ss.len()), (3 + 2 + 300 + 2, 307));
+
+    let v300 = vec![b'x'; 280];
+    let mut tbuf_raw = [0u8; 512];
+    let mut tbuf = SliceSink::new(&mut tbuf_raw);
+    tbuf.try_extend_from_slice(b"KEEP").unwrap();
+    assert_eq!(encode_chunk_end_with_trailers([(b"X-Big".as_slice(), v300.as_slice()), (b"Bad Name", b"1")], &mut tbuf), Err(EncodeError::InvalidTrailerName));
+    assert_eq!(tbuf.as_slice(), b"KEEP");
+    assert_eq!(encode_chunk_end_with_trailers([(b"X-Big".as_slice(), v300.as_slice()), (b"X-Ok", b"bad\r\n")], &mut tbuf), Err(EncodeError::InvalidTrailerValue));
+    assert_eq!(tbuf.as_slice(), b"KEEP");
+    let mut tiny = [0u8; 295];
+    let mut tss = SliceSink::new(&mut tiny);
+    tss.try_extend_from_slice(b"P:").unwrap();
+    assert_eq!((encode_chunk_end_with_trailers([(b"X-Big".as_slice(), v300.as_slice())], &mut tss), tss.as_slice()), (Err(EncodeError::SinkOverflow), b"P:".as_slice()));
+
+    // >=32B SIMD trailer block boundaries (31B, 32B, 33B) and >32 trailer header count fallback.
+    let cfg = BodyConfig::new();
+    for vlen in [23usize, 24, 25] {
+        let mut wire = b"1\r\nz\r\n0\r\nX-A: ".to_vec();
+        wire.extend(core::iter::repeat_n(b'v', vlen - 1));
+        wire.extend_from_slice(b"\r\n\r\n");
+        let mut ip = wire.clone();
+        let d = decode_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
+        let ipd = decode_chunked_in_place(&mut ip, &cfg).unwrap();
+        assert_eq!((d.consumed, ipd.consumed, ipd.decoded_len, &ip[ipd.trailers_start..ipd.trailers_end]), (wire.len(), wire.len(), 1, d.trailers));
+    }
+    for cnt in [32usize, 33] {
+        let mut wire = b"1\r\na\r\n0\r\n".to_vec();
+        for i in 0..cnt {
+            wire.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+        }
+        wire.extend_from_slice(b"\r\n");
+        let mut ip = wire.clone();
+        assert_eq!(decode_chunked_with(&wire, &cfg, |_| {}), Ok(wire.len()));
+        assert_eq!(decode_chunked_in_place(&mut ip, &cfg).map(|r| (r.decoded_len, r.consumed)), Ok((1, wire.len())));
+        let tight = BodyConfig::new().with_max_trailers(cnt - 1);
+        assert_eq!(decode_chunked_with(&wire, &tight, |_| {}), Err(E::MalformedTrailer));
+    }
+    // Exact max_trailer_line boundary (== ok, +1 err) across >=32B SIMD path.
+    let line36 = b"0\r\nX-Exact-Line: 0123456789012345678\r\n\r\n"; // line len = 33
+    assert_eq!(decode_chunked_with(line36, &BodyConfig::new().with_max_trailer_line(33), |_| {}), Ok(line36.len()));
+    assert_eq!(decode_chunked_with(line36, &BodyConfig::new().with_max_trailer_line(32), |_| {}), Err(E::MalformedTrailer));
+
+    // Exact zero/max limit edges.
+    let z_body = BodyConfig::new().with_max_body(0);
+    assert_eq!((decode_chunked_with(b"0\r\n\r\n", &z_body, |_| {}), decode_chunked_with(b"1\r\na\r\n0\r\n\r\n", &z_body, |_| {})), (Ok(5), Err(E::BodyTooLarge)));
+    assert_eq!((decode_cl(b"", 0, &z_body), decode_cl(b"a", 1, &z_body)), (Ok(b"".as_slice()), Err(E::BodyTooLarge)));
+    let z_ext = BodyConfig::new().with_max_extension(0);
+    assert_eq!((decode_chunked_with(b"0\r\n\r\n", &z_ext, |_| {}), decode_chunked_with(b"0;a\r\n\r\n", &z_ext, |_| {})), (Ok(5), Err(E::MalformedChunkExtension)));
+    let z_trl = BodyConfig::new().with_max_trailers(0);
+    assert_eq!((decode_chunked_with(b"0\r\n\r\n", &z_trl, |_| {}), decode_chunked_with(b"0\r\nX-A: 1\r\n\r\n", &z_trl, |_| {})), (Ok(5), Err(E::MalformedTrailer)));
+    let z_line = BodyConfig::new().with_max_trailer_line(0);
+    assert_eq!((decode_chunked_with(b"0\r\n\r\n", &z_line, |_| {}), decode_chunked_with(b"0\r\nX:1\r\n\r\n", &z_line, |_| {})), (Ok(5), Err(E::MalformedTrailer)));
+    let mut bd = BodyDecoder::new(F::ContentLength(4), BodyConfig::new()).unwrap();
+    assert_eq!(bd.drain(b"abcd", 0), Ok(DrainStep::LimitExceeded { consumed: 0 }));
+    let mut bd0 = BodyDecoder::new(F::ContentLength(0), BodyConfig::new()).unwrap();
+    assert_eq!((bd0.is_done(), bd0.drain(b"", 0)), (true, Ok(DrainStep::Done { consumed: 0 })));
+    assert!(core::mem::size_of::<BodyEncoder<()>>() <= 32);
 }
