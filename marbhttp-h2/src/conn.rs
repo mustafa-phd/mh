@@ -480,6 +480,7 @@ impl H2Connection {
         #[inline] const remote_initial_window_size(&self) -> u32 => self.remote_initial_window_size, "Returns the peer's advertised `SETTINGS_INITIAL_WINDOW_SIZE`.";
         #[inline] const remote_max_frame_size(&self) -> u32 => self.remote_max_frame_size, "Returns the peer's advertised `SETTINGS_MAX_FRAME_SIZE`.";
         #[inline] const remote_max_header_list_size(&self) -> Option<usize> => match self.remote_max_header_list_size { Some(v) => Some(v as usize), None => None }, "Returns the peer's advertised `SETTINGS_MAX_HEADER_LIST_SIZE`, if any.";
+        #[inline] const remote_max_concurrent_streams(&self) -> Option<u32> => self.remote_max_concurrent_streams, "Returns the peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS`, if any.";
         #[inline] const remote_header_table_size(&self) -> usize => self.remote_header_table_size, "Returns the effective outbound HPACK dynamic table size (clamped to local cap).";
         #[inline] pending_settings_acks(&self) -> u32 => self.cold.as_ref().map_or(0, |c| c.pending_local_settings.len() as u32), "Returns the number of unacknowledged local `SETTINGS` frames in flight.";
         #[inline] const local_enable_connect_protocol(&self) -> bool => self.config.enable_connect_protocol, "Returns whether RFC 8441 `SETTINGS_ENABLE_CONNECT_PROTOCOL` is enabled locally.";

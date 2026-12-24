@@ -237,7 +237,7 @@ impl QpackDynamicTable {
         #[inline(always)] pub(crate) fn find_exact_fast(&self, name: &[u8], value: &[u8], max_abs_exclusive: u64) -> Option<u64> { self.find_exact_fast_hashed(fast_hash_pair(name, value), name, value, max_abs_exclusive) }
         #[inline(always)] pub(crate) fn find_name_fast(&self, name: &[u8], max_abs_exclusive: u64) -> Option<u64> { let dropped = self.dropped_count(); if max_abs_exclusive <= dropped { return None; } for tag in self.name_index.get(fast_hash_slice(name) as usize) { if tag == 0 { break; } let abs = tag - 1; if abs >= dropped && abs < max_abs_exclusive && self.matches_name(abs, name) { return Some(abs); } } None }
         #[inline(always)] pub(crate) fn is_draining(&self, abs: u64) -> bool { let len = self.len() as u64; len >= 4 && self.size().saturating_mul(4) >= self.capacity().saturating_mul(3) && abs.saturating_sub(self.dropped_count()) < (len >> 2) }
-        /// Searches resident dynamic entries in O(1) for `(name, value)`, returning `(abs_idx, exact_value_match)`.
+        /// Searches resident dynamic entries for `(name, value)`, returning `(abs_idx, exact_value_match)` in O(1) on indexed encoder tables or via an O(n) linear scan on unindexed decoder tables.
         #[inline] pub fn find(&self, name: &[u8], value: &[u8]) -> Option<(u64, bool)> {
             if self.is_empty() { return None; }
             if !self.indexed {
@@ -267,7 +267,7 @@ doc_enum! {
 }
 doc_enum! {
     /// RFC 9204 §4.4 QPACK decoder stream instructions.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum QpackDecoderInstruction {
         "`1xxxxxxx`: Section Acknowledgment for `stream_id`." => SectionAck(u64);
         "`01xxxxxx`: Stream Cancellation for `stream_id`." => StreamCancellation(u64);
@@ -276,7 +276,7 @@ doc_enum! {
 }
 doc_enum! {
     /// Result of stream-aware QPACK decoding when RFC 9204 blocked-stream buffering is enabled.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum QpackDecodeStatus {
         "Field section was decoded immediately with the given `Required Insert Count`." => Decoded(u64);
         "Field section requires dynamic table entries not yet received and was buffered." => Blocked { "`Required Insert Count` needed before this stream can unblock." => required_insert_count: u64 };

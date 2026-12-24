@@ -117,6 +117,8 @@ pub mod error {
                 #[inline] pub const fn is_connection_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Connection) }
                 /// Returns `true` if this error is scoped to a single HTTP/3 stream.
                 #[inline] pub const fn is_stream_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Stream) }
+                /// Returns `true` if this error is a local/transient operational error.
+                #[inline] pub const fn is_local_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Local) }
             }
             impl fmt::Display for H3Error { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { $(Self::$var => f.write_str($msg),)* Self::HeaderSecurity(e) => write!(f, "HTTP/3 header security error: {e}") } } }
             impl core::error::Error for H3Error { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::HeaderSecurity(e) => Some(e), _ => None } } }
@@ -254,10 +256,10 @@ pub mod frame {
     }
 
     doc_struct! { /// Decoded RFC 9114 §7.1 HTTP/3 frame header (`Type` + `Length`).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct H3FrameHeader { "Frame type." => pub frame_type: H3FrameType, "Payload length in bytes." => pub length: u64 }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct H3FrameHeader { "Frame type." => pub frame_type: H3FrameType, "Payload length in bytes." => pub length: u64 }
     }
     doc_struct! { /// A single HTTP/3 `SETTINGS` identifier/value pair.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct H3Setting { "Setting identifier." => pub id: H3SettingId, "Setting value." => pub value: u64 }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct H3Setting { "Setting identifier." => pub id: H3SettingId, "Setting value." => pub value: u64 }
     }
     /// Canonical RFC 9218 §4 HTTP Extensible Priority type alias (`u` urgency `0..=7`, `i` incremental delivery).
     pub type H3Priority = marbhttp_header_secure::ExtensiblePriority;
@@ -283,7 +285,7 @@ pub mod frame {
 
     doc_enum! {
         /// RFC 9297 §3.2 HTTP Capsule borrowing its payload slice directly from the stream `DATA` buffer.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Capsule<'a> {
             "RFC 9297 §3.5 `DATAGRAM` (`0x00`) capsule carrying an HTTP Datagram payload." => Datagram { "HTTP Datagram payload bytes." => payload: &'a [u8] };
             "Unknown or extension capsule type (RFC 9297 §3.2: endpoints skip; intermediaries may forward)." => Unknown { "Raw capsule type VarInt identifier." => capsule_type: u64, "Raw capsule value bytes." => value: &'a [u8] };
@@ -407,10 +409,59 @@ pub mod frame {
             /// Returns `true` if this capsule has an unrecognized type.
             #[inline] pub const fn is_unknown(&self) -> bool { matches!(self, Self::Unknown { .. }) }
         }
+        #[inline(always)] const fn make_capsule(capsule_type: u64, value: &[u8]) -> Capsule<'_> { if capsule_type == CAPSULE_TYPE_DATAGRAM { Capsule::Datagram { payload: value } } else { Capsule::Unknown { capsule_type, value } } }
         /// Decodes a single RFC 9297 §3.2 HTTP Capsule (`Type` VarInt + `Length` VarInt + `Value`) from `buf`.
-        #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, n1) = decode_varint(buf)?; let (length, n2) = decode_varint(&buf[n1..])?; let (value, total) = slice_frame_payload(buf, n1 + n2, length, max_capsule_len)?; Ok((if ty == CAPSULE_TYPE_DATAGRAM { Capsule::Datagram { payload: value } } else { Capsule::Unknown { capsule_type: ty, value } }, total)) }
+        #[inline] pub fn decode_capsule(buf: &[u8], max_capsule_len: usize) -> Result<(Capsule<'_>, usize), H3Error> { let (ty, n1) = decode_varint(buf)?; let (length, n2) = decode_varint(&buf[n1..])?; let (value, total) = slice_frame_payload(buf, n1 + n2, length, max_capsule_len)?; Ok((make_capsule(ty, value), total)) }
         /// Encodes an RFC 9297 §3.2 [`Capsule`] directly into any [`ByteSink`] with zero intermediate heap allocations.
         #[inline] pub fn encode_capsule<S: ByteSink + ?Sized>(capsule: &Capsule<'_>, out: &mut S) -> Result<usize, H3Error> { let (ty, payload) = (capsule.capsule_type(), capsule.payload()); let mut hdr = [0u8; 16]; let n1 = encode_varint(ty, &mut hdr)?; let n2 = encode_varint(payload.len() as u64, &mut hdr[n1..])?; crate::write_atomic(out, |out| { out.try_extend_from_slice(&hdr[..n1 + n2])?; if !payload.is_empty() { out.try_extend_from_slice(payload)?; } Ok(()) }) }
+        /// Bounded streaming RFC 9297 §3.2 HTTP Capsule reader reassembling capsules across incremental `H3Event::Data` slices.
+        #[derive(Clone, Debug)] pub struct CapsuleReader { max_capsule_len: usize, hdr_buf: [u8; 16], hdr_len: u8, parsed: Option<(u64, usize)>, payload: alloc::vec::Vec<u8> }
+        impl CapsuleReader {
+            /// Creates a new [`CapsuleReader`] enforcing `max_capsule_len` bytes per capsule payload.
+            #[inline] pub const fn new(max_capsule_len: usize) -> Self { Self { max_capsule_len, hdr_buf: [0; 16], hdr_len: 0, parsed: None, payload: alloc::vec::Vec::new() } }
+            /// Returns the configured maximum capsule payload length in bytes.
+            #[inline] pub const fn max_capsule_len(&self) -> usize { self.max_capsule_len }
+            /// Returns `true` if no partial capsule header or payload bytes are currently buffered.
+            #[inline] pub const fn is_empty(&self) -> bool { self.hdr_len == 0 && self.parsed.is_none() }
+            /// Returns the number of partial capsule bytes currently buffered awaiting completion.
+            #[inline] pub const fn buffered_len(&self) -> usize { self.hdr_len as usize + self.payload.len() }
+            /// Resets all buffered partial capsule state.
+            #[inline] pub fn clear(&mut self) { self.hdr_len = 0; self.parsed = None; self.payload.clear(); }
+            /// Verifies that no truncated trailing capsule bytes remain at stream end (`fin`).
+            #[inline] pub const fn finish(&self) -> Result<(), H3Error> { if self.is_empty() { Ok(()) } else { Err(H3Error::Incomplete) } }
+            /// Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded.
+            pub fn feed(&mut self, mut chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
+                let mut count = 0usize;
+                while !chunk.is_empty() {
+                    if self.is_empty() {
+                        match decode_capsule(chunk, self.max_capsule_len) {
+                            Ok((cap, n)) => { on_capsule(cap); count += 1; chunk = &chunk[n..]; continue; }
+                            Err(H3Error::Incomplete) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if let Some((ty, payload_len)) = self.parsed {
+                        let take = (payload_len - self.payload.len()).min(chunk.len());
+                        self.payload.extend_from_slice(&chunk[..take]);
+                        chunk = &chunk[take..];
+                        if self.payload.len() == payload_len { self.parsed = None; on_capsule(make_capsule(ty, &self.payload)); self.payload.clear(); count += 1; }
+                    } else {
+                        let prev = self.hdr_len as usize;
+                        let take = (16 - prev).min(chunk.len());
+                        self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]);
+                        let avail = prev + take;
+                        let Ok((ty, n1)) = decode_varint(&self.hdr_buf[..avail]) else { self.hdr_len = avail as u8; break; };
+                        let Ok((length, n2)) = decode_varint(&self.hdr_buf[n1..avail]) else { self.hdr_len = avail as u8; break; };
+                        chunk = &chunk[n1 + n2 - prev..]; self.hdr_len = 0;
+                        let payload_len = usize::try_from(length).map_err(|_| H3Error::FrameTooLarge)?;
+                        bail_if!(payload_len > self.max_capsule_len, H3Error::FrameTooLarge);
+                        if chunk.len() >= payload_len { on_capsule(make_capsule(ty, &chunk[..payload_len])); count += 1; chunk = &chunk[payload_len..]; }
+                        else { self.payload.clear(); self.payload.extend_from_slice(chunk); self.parsed = Some((ty, payload_len)); break; }
+                    }
+                }
+                Ok(count)
+            }
+        }
     }
 }
 
@@ -449,8 +500,8 @@ pub mod validate {
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode};
 pub use frame::{
-    decode_capsule, decode_h3_datagram, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, Capsule, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Setting, H3SettingId,
-    H3SettingsIter, UniStreamType, CAPSULE_TYPE_DATAGRAM,
+    decode_capsule, decode_h3_datagram, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, parse_h3_frame, Capsule, CapsuleReader, H3Frame, H3FrameHeader, H3FrameType, H3Priority, H3Setting,
+    H3SettingId, H3SettingsIter, UniStreamType, CAPSULE_TYPE_DATAGRAM,
 };
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
 pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};

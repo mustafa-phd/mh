@@ -1124,6 +1124,48 @@ impl QuicTransport for MockTransport { type Error = ();
     lc.on_path_response_migrated().unwrap(); assert!(lc.address_validated());
     lc.on_stateless_reset(); assert_eq!(lc.on_path_challenge(), Err(H3Error::ConnectionClosed));
 }
+#[test] fn cycle20_h3_api_harmonization_and_capsule_reader() {
+    use std::collections::HashSet;
+    assert!(H3Error::Incomplete.is_local_error() && !H3Error::Incomplete.is_connection_error() && !H3Error::Incomplete.is_stream_error());
+    assert!(H3Error::BufferTooSmall.is_local_error());
+    assert!(!H3Error::FrameError.is_local_error() && !H3Error::InvalidPseudoHeader.is_local_error() && !H3Error::HeaderSecurity(SecureError::HostAuthorityMismatch).is_local_error());
+    assert_eq!(HashSet::from([H3FrameHeader { frame_type: H3FrameType::Data, length: 5 }, H3FrameHeader { frame_type: H3FrameType::Headers, length: 5 }]).len(), 2);
+    assert_eq!(HashSet::from([setting(H3SettingId::MaxFieldSectionSize, 1024), setting(H3SettingId::H3Datagram, 1)]).len(), 2);
+    assert_eq!(HashSet::from([Capsule::Datagram { payload: b"a" }, Capsule::Unknown { capsule_type: 9, value: b"b" }]).len(), 2);
+    assert_eq!(HashSet::from([ZeroRttPolicy::RejectNonIdempotent, ZeroRttPolicy::AllowAll, ZeroRttPolicy::Disabled]).len(), 3);
+    assert_eq!(HashSet::from([QpackDecoderInstruction::SectionAck(0), QpackDecoderInstruction::StreamCancellation(4), QpackDecoderInstruction::InsertCountIncrement(1)]).len(), 3);
+    assert_eq!(HashSet::from([QpackDecodeStatus::Decoded(0), QpackDecodeStatus::Blocked { required_insert_count: 2 }]).len(), 2);
+    let big = [b'x'; 70];
+    let expected: [(u64, &[u8]); 3] = [(CAPSULE_TYPE_DATAGRAM, b"hello"), (CAPSULE_TYPE_DATAGRAM, b""), (0x1234, &big)];
+    let mut wire = Vec::new();
+    encode_capsule(&Capsule::Datagram { payload: b"hello" }, &mut wire).unwrap();
+    encode_capsule(&Capsule::Datagram { payload: b"" }, &mut wire).unwrap();
+    encode_capsule(&Capsule::Unknown { capsule_type: 0x1234, value: &big }, &mut wire).unwrap();
+    let mut r = CapsuleReader::new(70);
+    assert_eq!((r.max_capsule_len(), r.is_empty(), r.buffered_len()), (70, true, 0));
+    let mut got: Vec<(u64, Vec<u8>)> = Vec::new();
+    assert_eq!(r.feed(&wire, |c| got.push((c.capsule_type(), c.payload().to_vec()))).unwrap(), 3);
+    assert!(r.finish().is_ok() && got.iter().map(|(t, p)| (*t, p.as_slice())).eq(expected));
+    got.clear();
+    let mut total = 0;
+    for (i, b) in wire.iter().enumerate() {
+        total += r.feed(core::slice::from_ref(b), |c| got.push((c.capsule_type(), c.payload().to_vec()))).unwrap();
+        if i + 1 < wire.len() && !r.is_empty() { assert_eq!(r.finish(), Err(H3Error::Incomplete)); }
+    }
+    assert_eq!(total, 3);
+    assert!(r.is_empty() && r.finish().is_ok() && got.iter().map(|(t, p)| (*t, p.as_slice())).eq(expected));
+    let mut over = Vec::new();
+    encode_capsule(&Capsule::Datagram { payload: &[b'z'; 71] }, &mut over).unwrap();
+    assert_eq!(r.feed(&over, |_| {}), Err(H3Error::FrameTooLarge));
+    assert_eq!(r.feed(&over[..1], |_| {}).unwrap(), 0);
+    assert_eq!(r.buffered_len(), 1);
+    assert_eq!(r.feed(&over[1..3], |_| {}), Err(H3Error::FrameTooLarge));
+    assert!(r.is_empty());
+    assert_eq!(r.feed(&wire[..3], |_| {}).unwrap(), 0);
+    assert_eq!(r.finish(), Err(H3Error::Incomplete));
+    r.clear();
+    assert!(r.is_empty() && r.finish().is_ok());
+}
 #[cfg(feature = "tokio-quiche")]
 #[test] fn cycle16_tokio_quiche_transport_api_surface() { fn _assert_debug<T: core::fmt::Debug>(_: &T) {} fn _assert_api<'a>(t: &mut TokioQuicheTransport<'a>, d: &mut H3TransportDriver, scratch: &mut [u8]) -> Result<(Option<usize>, bool), H3Error> {
     _assert_debug(t); t.sync_lifecycle(d)?; t.poll_datagrams(d, scratch, |_, _| {})?; t.poll_readable(d, scratch, |_, _| {})?;
