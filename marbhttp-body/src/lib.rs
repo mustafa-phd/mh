@@ -776,57 +776,57 @@ compact_items! {
         Ok(Some((col, pos + er, after)))
     }
 
+    const EXT_CLASS: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 { t[i] = match i as u8 { b' ' | b'\t' => 1, b';' => 2, b'=' => 3, b'"' => 4, b'\\' => 5, b'\r' => 8, b'\n' => 9, _ if TE_TOKEN_CHARS[i] => 6, 0x20..=0x7E | 0x80..=0xFF => 7, _ => 0 }; i += 1; } t };
+    const EXT_TRANS: [u8; 11 * 16] = {
+        let (mut t, mut c, mut k) = ([15u8; 11 * 16], 0usize, 1usize);
+        while c < 16 { t[16 + c] = 14; c += 1; } while k <= 7 { t[128 + k] = 7; k += 1; }
+        (t[17], t[18], t[33], t[38], t[49], t[50], t[51], t[54], t[56], t[57], t[65], t[66], t[67], t[81], t[84], t[86]) = (1, 2, 2, 3, 4, 2, 5, 3, 12, 13, 4, 2, 5, 5, 7, 6);
+        (t[97], t[98], t[102], t[104], t[105], t[113], t[114], t[115], t[116], t[117], t[118], t[119], t[145], t[146], t[152], t[153], t[161], t[162]) = (10, 2, 6, 12, 13, 7, 7, 7, 9, 8, 7, 7, 10, 2, 12, 13, 10, 2); t
+    };
     struct SizeScanState { pos: usize, ext_bytes: usize, sz: u64, phase: SizePhase, digits: u8 }
     impl SizeScanState {
         #[inline(always)] const fn new() -> Self { Self { pos: 0, ext_bytes: 0, sz: 0, phase: SizePhase::Hex, digits: 0 } }
-        /// Single-source-of-truth RFC 9112 chunk-size + chunk-extension state machine.
-        /// Enforces an exact combined `me` byte budget across pre-semicolon BWS and chunk extensions.
-        #[inline(always)] fn scan<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
-            use SizePhase as SP;
-            while self.pos < s.len() {
-                let b = s[self.pos]; self.pos += 1;
-                let (is_bws, is_eol) = (b == b' ' || b == b'\t', b == b'\r' || b == b'\n');
-                let in_ext = (self.phase as u8) >= (SP::ExtPreName as u8) && (self.phase as u8) <= (SP::ExtPostValBws as u8);
-                if in_ext && !(is_eol && matches!(self.phase, SP::ExtName | SP::ExtValTok | SP::ExtPostQuoted)) {
-                    bail_if!(self.ext_bytes >= me, BE::MalformedChunkExtension);
-                    self.ext_bytes += 1;
-                }
-                if is_eol && (matches!(self.phase, SP::Hex if self.digits > 0) || matches!(self.phase, SP::ExtName | SP::ExtValTok | SP::ExtPostQuoted)) {
-                    if b == b'\r' { self.phase = SP::Cr; continue; }
-                    bail_if!(st, BE::MalformedChunkSize);
-                    return Ok((self.sz, &s[self.pos..]));
-                }
-                let is_qchar = b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80;
-                match self.phase {
-                    SP::Hex => match HEX_LUT[b as usize] {
-                        d if d != 0xFF && self.digits < 16 => (self.sz, self.digits) = ((self.sz << 4) | d as u64, self.digits + 1),
-                        d if d != 0xFF => return Err(BE::ChunkSizeOverflow),
-                        _ if self.digits > 0 && is_bws && me > 0 => (self.phase, self.ext_bytes) = (SP::PreSemiBws, 1),
-                        _ if self.digits > 0 && b == b';' => { bail_if!(me == 0, BE::MalformedChunkExtension); (self.phase, self.ext_bytes) = (SP::ExtPreName, 1); }
-                        _ => return Err(BE::MalformedChunkSize),
-                    },
-                    SP::PreSemiBws if is_bws && self.ext_bytes < me => self.ext_bytes += 1,
-                    SP::PreSemiBws if b == b';' => { bail_if!(self.ext_bytes >= me, BE::MalformedChunkExtension); (self.phase, self.ext_bytes) = (SP::ExtPreName, self.ext_bytes + 1); }
-                    SP::PreSemiBws => return Err(BE::MalformedChunkSize),
-                    SP::ExtPreName if TE_TOKEN_CHARS[b as usize] => self.phase = SP::ExtName,
-                    SP::ExtName if is_bws => self.phase = SP::ExtPostNameBws,
-                    SP::ExtName | SP::ExtPostNameBws if b == b'=' => self.phase = SP::ExtPreVal,
-                    SP::ExtName | SP::ExtPostNameBws | SP::ExtValTok | SP::ExtPostQuoted | SP::ExtPostValBws if b == b';' => self.phase = SP::ExtPreName,
-                    SP::ExtPreName | SP::ExtPostNameBws | SP::ExtPreVal | SP::ExtPostValBws if is_bws => {}
-                    SP::ExtPreVal if b == b'"' => self.phase = SP::ExtQuoted,
-                    SP::ExtPreVal if TE_TOKEN_CHARS[b as usize] => self.phase = SP::ExtValTok,
-                    SP::ExtName | SP::ExtValTok if TE_TOKEN_CHARS[b as usize] => {}
-                    SP::ExtValTok | SP::ExtPostQuoted if is_bws => self.phase = SP::ExtPostValBws,
-                    SP::ExtQuoted if b == b'"' => self.phase = SP::ExtPostQuoted,
-                    SP::ExtQuoted if b == b'\\' => self.phase = SP::ExtQuotedEsc,
-                    SP::ExtQuoted if is_qchar => {}
-                    SP::ExtQuotedEsc if is_qchar => self.phase = SP::ExtQuoted,
-                    SP::Cr if b == b'\n' => return Ok((self.sz, &s[self.pos..])),
-                    SP::Cr => return Err(BE::MalformedChunkSize),
-                    _ => return Err(BE::MalformedChunkExtension),
+        #[inline(always)] fn scan_ext<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
+            let (mut pos, mut ext, mut phase) = (self.pos, self.ext_bytes, self.phase as u8);
+            if phase == SizePhase::ExtPreName as u8 {
+                let (lim, mut p) = (s.len().min(pos.saturating_add(me.saturating_sub(ext))), pos);
+                while p < lim && TE_TOKEN_CHARS[s[p] as usize] { p += 1; }
+                if p > pos {
+                    let ok = if p < lim && s[p] == b'=' { p += 1; let vs = p; while p < lim && TE_TOKEN_CHARS[s[p] as usize] { p += 1; } p > vs } else { true };
+                    if ok && starts_with_crlf(&s[p..]) { (self.pos, self.ext_bytes) = (p + 2, ext + (p - pos)); return Ok((self.sz, &s[p + 2..])); }
                 }
             }
-            Err(BE::Incomplete)
+            while pos < s.len() {
+                let next = EXT_TRANS[((phase as usize) << 4) | EXT_CLASS[s[pos] as usize] as usize]; pos += 1;
+                if next <= 10 { if ext >= me { return Err(if next == 1 { BE::MalformedChunkSize } else { BE::MalformedChunkExtension }); } (ext, phase) = (ext + 1, next); continue; }
+                (self.pos, self.ext_bytes) = (pos, ext);
+                if next == 12 { self.phase = SizePhase::Cr; return if pos >= s.len() { Err(BE::Incomplete) } else if s[pos] == b'\n' { self.pos = pos + 1; Ok((self.sz, &s[pos + 1..])) } else { Err(BE::MalformedChunkSize) }; }
+                return if next == 13 && !st { Ok((self.sz, &s[pos..])) } else if next == 15 { Err(BE::MalformedChunkExtension) } else { Err(BE::MalformedChunkSize) };
+            }
+            (self.pos, self.ext_bytes, self.phase) = (pos, ext, SizePhase::from_u8(phase)); Err(BE::Incomplete)
+        }
+        #[inline(always)] fn scan<'a>(&mut self, s: &'a [u8], me: usize, st: bool) -> R<(u64, &'a [u8])> {
+            use SizePhase as SP;
+            if self.phase == SP::Cr { let Some(&b) = s.get(self.pos) else { return Err(BE::Incomplete) }; self.pos += 1; return if b == b'\n' { Ok((self.sz, &s[self.pos..])) } else { Err(BE::MalformedChunkSize) }; }
+            if self.phase == SP::Hex {
+                let (mut pos, mut sz, mut digits) = (self.pos, self.sz, self.digits);
+                while pos < s.len() {
+                    let d = HEX_LUT[s[pos] as usize];
+                    if d != 0xFF { bail_if!(digits >= 16, BE::ChunkSizeOverflow); (sz, digits, pos) = ((sz << 4) | d as u64, digits + 1, pos + 1); continue; }
+                    if digits == 0 { return Err(BE::MalformedChunkSize); }
+                    if starts_with_crlf(&s[pos..]) { (self.pos, self.sz, self.digits) = (pos + 2, sz, digits); return Ok((sz, &s[pos + 2..])); }
+                    let b = s[pos]; (self.pos, self.sz, self.digits) = (pos + 1, sz, digits);
+                    match b {
+                        b'\r' => { self.phase = SP::Cr; return if self.pos >= s.len() { Err(BE::Incomplete) } else { Err(BE::MalformedChunkSize) }; }
+                        b'\n' => { bail_if!(st, BE::MalformedChunkSize); return Ok((sz, &s[self.pos..])); }
+                        b';' => { bail_if!(me == 0, BE::MalformedChunkExtension); (self.phase, self.ext_bytes) = (SP::ExtPreName, 1); break; }
+                        b' ' | b'\t' if me > 0 => { (self.phase, self.ext_bytes) = (SP::PreSemiBws, 1); break; }
+                        _ => return Err(BE::MalformedChunkSize),
+                    }
+                }
+                if self.phase == SP::Hex { (self.pos, self.sz, self.digits) = (pos, sz, digits); return Err(BE::Incomplete); }
+            }
+            self.scan_ext(s, me, st)
         }
     }
 
@@ -982,12 +982,11 @@ compact_items! {
                 Step::Data { .. } => unreachable!(),
             })
         }
-        #[inline(always)] fn step_with<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> { if let Some(step) = self.step_fast(buf, policy.max_body()) { return Ok(step); } self.step_slow_inner::<false, P, _>(buf, policy, |_| {}) }
+        #[inline(always)] fn step_with<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> { if let Some(step) = self.step_fast_inline(buf, policy.max_body()) { Ok(step) } else { self.step_slow_inner::<false, P, _>(buf, policy, |_| {}) } }
         #[inline(always)] fn step_with_trailers<'a, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-            if self.state == PS::Trailers { return self.pull_trailers_inner::<true, P, F>(policy, buf, 0, on_trailer); }
-            if let Some(step) = self.step_fast(buf, policy.max_body()) { return Ok(step); } self.step_slow_inner::<true, P, F>(buf, policy, on_trailer)
+            if self.state == PS::Trailers { self.pull_trailers_inner::<true, P, F>(policy, buf, 0, on_trailer) } else if let Some(step) = self.step_fast_inline(buf, policy.max_body()) { Ok(step) } else { self.step_slow_inner::<true, P, F>(buf, policy, on_trailer) }
         }
-        #[cold] #[inline(never)] fn scan_size_incremental<'a>(&mut self, s: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
+        #[inline(never)] fn scan_size_incremental<'a>(&mut self, s: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
             let eff_me = me.min(max_ext_total.saturating_sub(self.budget_bytes as usize));
             let mut st_scan = if self.state == PS::SizeCont { SizeScanState { pos: self.trailer_cursor as usize, ext_bytes: self.trailer_count as usize, sz: self.remaining, phase: SizePhase::from_u8(self.scan_phase), digits: self.hex_digits } } else { self.state = PS::SizeCont; SizeScanState::new() };
             match st_scan.scan(s, eff_me, st) {
@@ -1072,7 +1071,7 @@ compact_items! {
             if (self.read - self.total).saturating_add(b.len() as u64) < 102_400 { self.in_place_size_loop::<false, false, STREAM, P, F>(b, rw, policy, on_trailer) } else { self.in_place_size_loop_checked::<false, STREAM, P, F>(b, rw, policy, on_trailer) }
         }
 
-        #[inline(never)] fn step_slow_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> { let res = self.step_slow_tx::<STREAM, P, F>(buf, policy, on_trailer); self.latch_result::<P, _>(res) }
+        #[cold] #[inline(never)] fn step_slow_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> { let res = self.step_slow_tx::<STREAM, P, F>(buf, policy, on_trailer); self.latch_result::<P, _>(res) }
         #[inline(always)] fn step_slow_tx<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
             let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
             if self.state == PS::Size && self.read - self.total < 102_390 {
@@ -1087,10 +1086,8 @@ compact_items! {
                     if !after.is_empty() { (self.remaining, self.total) = ((sz - after.len()) as u64, self.total + after.len() as u64); return Ok(Step::Data { data: after, consumed: buf.len() }); }
                     self.remaining = sz as u64; return Ok(Step::Incomplete { consumed: buf.len() });
                 }
-                if buf.len() >= 3 && buf[0] == b'0' && starts_with_crlf(&buf[1..]) {
-                    (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.state) = (0, 0, 0, 0, PS::Trailers);
-                    return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 3, on_trailer);
-                }
+                if is_zero_chunk_end(buf) { (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.read, self.state) = (0, 0, 0, 0, self.read + 5, PS::Done); return Ok(Step::End { trailers: &[], consumed: 5 }); }
+                if buf.len() >= 3 && buf[0] == b'0' && starts_with_crlf(&buf[1..]) { (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.state) = (0, 0, 0, 0, PS::Trailers); return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 3, on_trailer); }
             }
             let rem = match self.state {
                 PS::Errored => return Err(self.latched_error::<P>()), PS::Data if buf.is_empty() => return Ok(Step::Incomplete { consumed: 0 }),
@@ -1103,7 +1100,7 @@ compact_items! {
                 PS::Size | PS::SizeCont => buf, PS::DataCrlf => match self.crlf_step(buf, st)? { Some(rest) => rest, None => return Ok(Step::Incomplete { consumed: 0 }) },
                 PS::Trailers => return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 0, on_trailer), PS::Done | PS::Fixed => return Ok(Step::End { trailers: &[], consumed: 0 }),
             };
-            let (sz, after_hdr) = match self.parse_streaming_size(rem, me, max_ext_total, st) {
+            let (sz, after_hdr) = match if self.state == PS::Size && rem.len() == buf.len() && self.read - self.total < 102_390 { if rem.is_empty() { Err(BE::Incomplete) } else { self.scan_size_incremental(rem, me, max_ext_total, st) } } else { self.parse_streaming_size(rem, me, max_ext_total, st) } {
                 Ok(v) => v,
                 Err(BE::Incomplete) => {
                     let pos = buf.len() - rem.len(); self.read += pos as u64; if self.state == PS::Size && self.total < (self.read >> 2) { self.trailer_count = 0; }
@@ -1127,20 +1124,20 @@ compact_items! {
             Ok(Step::Data { data, consumed: self.commit_advance(adv)? })
         }
 
-        #[inline(always)] fn match_hdr_prefix(&self, h: &[u8]) -> bool {
-            let (&[b0, b1, b2, b3, ..], &[.., h0, h1]) = (h, h) else { return false; };
-            ((u32::from_le_bytes([b0, b1, b2, b3]) ^ self.trailer_cursor) | (u16::from_le_bytes([h0, h1]) ^ CRLF_U16) as u32) == 0
-        }
-
-        #[inline(always)] fn step_fast<'a>(&mut self, buf: &'a [u8], mb: u64) -> Option<Step<'a>> {
+        #[inline(always)] fn step_fast_inline<'a>(&mut self, buf: &'a [u8], mb: u64) -> Option<Step<'a>> {
             let (total, read) = (self.total, self.read);
             let (prefix, body, want) = if self.state == PS::Size {
-                let meta = self.trailer_count;
-                if let Some(hit) = (meta != 0).then(|| { let (hdr, sz) = (4 + (meta & 3) as usize, (meta >> 2) as u64); let (h, after) = buf.split_at_checked(hdr)?; (self.match_hdr_prefix(h) && !after.is_empty() && sz <= mb - total).then_some((hdr, after, sz)) }).flatten() { hit }
-                else if read - total < 102_390 && is_zero_chunk_end(buf) { (self.trailer_cursor, self.trailer_count, self.remaining, self.read, self.state) = (0, 0, 0, read + 5, PS::Done); return Some(Step::End { trailers: &[], consumed: 5 }); }
-                else { return None; }
-            } else if self.state == PS::Data && read - total < 102_390 && !buf.is_empty() { (0usize, buf, self.remaining) } else { return None; };
-            let (data, consumed, rem_want, ns) = if want <= body.len() as u64 { let (d, rest) = body.split_at(want as usize); let crlf = starts_with_crlf(rest); (d, prefix + d.len() + usize::from(crlf) * 2, 0, if crlf { PS::Size } else { PS::DataCrlf }) } else { (body, buf.len(), want - body.len() as u64, PS::Data) };
+                let (meta, (hdr, sz)) = (self.trailer_count, (4 + (self.trailer_count & 3) as usize, (self.trailer_count >> 2) as usize));
+                if meta == 0 || (sz as u64) > mb - total { return None; }
+                let (end, step) = (hdr + sz, hdr + sz + 2);
+                if let Some(b) = buf.get(..step) {
+                    return (((u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ self.trailer_cursor) | ((u16::from_le_bytes([b[hdr - 2], b[hdr - 1]]) ^ CRLF_U16) as u32) | ((u16::from_le_bytes([b[end], b[end + 1]]) ^ CRLF_U16) as u32)) == 0).then(|| { (self.total, self.read) = (total + sz as u64, read + step as u64); Step::Data { data: &b[hdr..end], consumed: step } });
+                }
+                let (h, after) = buf.split_at_checked(hdr)?;
+                if after.is_empty() || ((u32::from_le_bytes([h[0], h[1], h[2], h[3]]) ^ self.trailer_cursor) | ((u16::from_le_bytes([h[hdr - 2], h[hdr - 1]]) ^ CRLF_U16) as u32)) != 0 { return None; }
+                (hdr, after, sz as u64)
+            } else if self.state == PS::Data && read - total < 102_390 && !buf.is_empty() { (0, buf, self.remaining) } else { return None; };
+            let (data, consumed, rem_want, ns) = if let Some((d, rest)) = usize::try_from(want).ok().and_then(|w| body.split_at_checked(w)) { let crlf = starts_with_crlf(rest); (d, prefix + d.len() + usize::from(crlf) * 2, 0, if crlf { PS::Size } else { PS::DataCrlf }) } else { (body, buf.len(), want - body.len() as u64, PS::Data) };
             (self.remaining, self.total, self.read, self.state) = (rem_want, total + data.len() as u64, read + consumed as u64, ns); Some(Step::Data { data, consumed })
         }
 
