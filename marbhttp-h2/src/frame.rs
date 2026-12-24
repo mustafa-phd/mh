@@ -254,10 +254,10 @@ compact_items! {
         if len > (max_frame_size as usize).min(rest.len()) { return Err(if raw.length > max_frame_size { H2Error::FrameSizeError } else { H2Error::Incomplete }); }
         let (payload, total) = (&rest[..len], FRAME_HEADER_LEN + len);
         match raw.ty {
-            0 if (raw.sid_ne != 0) & ((raw.flags & FrameFlags::PADDED) == 0) => {
+            0 if ((raw.sid_ne == 0) as u8 | (raw.flags & FrameFlags::PADDED)) == 0 => {
                 return Ok((Frame::Data { stream_id: u32::from_be(raw.sid_ne), end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, total));
             }
-            1 if (raw.sid_ne != 0) & ((raw.flags & (FrameFlags::PADDED | FrameFlags::PRIORITY)) == 0) => {
+            1 if ((raw.sid_ne == 0) as u8 | (raw.flags & (FrameFlags::PADDED | FrameFlags::PRIORITY))) == 0 => {
                 return Ok((Frame::Headers { stream_id: u32::from_be(raw.sid_ne), end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0, priority: None, header_block: payload, pad_len: 0 }, total));
             }
             0x4 if (raw.sid_ne == 0) && settings_fast_ok(raw.flags, payload) => {

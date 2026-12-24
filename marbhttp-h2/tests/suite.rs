@@ -1835,3 +1835,88 @@ fn canonical_priority_parity_aliases_and_non_exhaustive_event() {
     let (ev, _) = conn.feed_frame(&settings_wire).unwrap();
     assert_eq!(event_tag(&ev), "settings");
 }
+
+#[test]
+fn cycle19_wave2_strict_config_scheduler_blocked_and_zero_clone_fallback() {
+    // 1. H2Config::strict() enforces RFC 9113 §3.4/§3.5 client preface + mandatory initial SETTINGS.
+    let strict_cfg = H2Config::strict();
+    assert!(strict_cfg.require_preface);
+    let mut srv = H2Connection::new(strict_cfg);
+    let req_blk = encode_req(&mut HpackEncoder::new(0), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"strict.test"), (b":path", b"/")]);
+    assert_eq!(srv.feed_frame(&set_f(&[])), Err(H2Error::InvalidPreface));
+    srv.feed_preface(CLIENT_PREFACE).unwrap();
+    assert_eq!(srv.feed_frame(&hdr_f(1, true, true, &req_blk)), Err(H2Error::ProtocolError));
+    srv.feed_frame(&set_f(&[])).unwrap();
+    assert!(matches!(srv.feed_frame(&hdr_f(1, true, true, &req_blk)), Ok((H2Event::RequestHeaders { stream_id: 1, .. }, _))));
+
+    // 2. Allocation-free PriorityScheduler: blocked high-priority streams across multiple buckets
+    // never starve lower-priority ready streams, survive all-blocked scans, and resume when unblocked.
+    let mut conn = H2Connection::new(H2Config::new());
+    for (sid, u, inc) in [(1u32, 0u8, false), (3, 0, true), (5, 1, false), (7, 3, true), (9, 5, false)] {
+        conn.feed_frame(&hdr_f(sid, true, true, &req_blk)).unwrap();
+        assert!(conn.set_stream_priority(sid, StreamPriority::new(u, inc)));
+    }
+    let mut sched = PriorityScheduler::new();
+    for sid in [1u32, 3, 5, 7, 9] {
+        sched.push(sid, conn.stream_priority(sid));
+    }
+    // Block all streams via SETTINGS_INITIAL_WINDOW_SIZE = 0, then unblock only lower-priority 7 & 9.
+    conn.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 0 }])).unwrap();
+    assert_eq!(sched.next_stream(&conn, true), None);
+    assert!(!sched.is_empty());
+    conn.feed_frame(&wu_f(7, 512)).unwrap();
+    conn.feed_frame(&wu_f(9, 512)).unwrap();
+    // Urgency 0 (streams 1, 3) and urgency 1 (stream 5) are blocked; urgency 3 (stream 7) must be served first.
+    assert_eq!(sched.next_stream(&conn, true), Some(7));
+    assert_eq!(sched.next_stream(&conn, false), Some(7));
+    // Now stream 7 is dequeued; urgency 5 (stream 9) must be served while 1, 3, 5 remain blocked.
+    assert_eq!(sched.next_stream(&conn, true), Some(9));
+    // Reprioritize stream 5 in conn from u=1 to u=0 while still blocked, and unblock stream 3 (u=0).
+    assert!(conn.set_stream_priority(5, StreamPriority::new(0, false)));
+    conn.feed_frame(&wu_f(3, 512)).unwrap();
+    assert_eq!(sched.next_stream(&conn, true), Some(3));
+    // Unblock stream 1 (u=0) and stream 5 (u=0): both must take precedence over stream 9 (u=5).
+    conn.feed_frame(&wu_f(1, 512)).unwrap();
+    conn.feed_frame(&wu_f(5, 512)).unwrap();
+    let first = sched.next_stream(&conn, false).unwrap();
+    let second = sched.next_stream(&conn, false).unwrap();
+    let third = sched.next_stream(&conn, false).unwrap();
+    let mut high = [first, second, third];
+    high.sort_unstable();
+    assert_eq!(high, [1, 3, 5]);
+    assert_eq!(sched.next_stream(&conn, false), Some(9));
+    assert_eq!(sched.next_stream(&conn, true), None);
+    assert!(sched.is_empty());
+
+    // 3. Zero-clone SliceSink fallback rollback + HPACK dynamic table sync across client/server.
+    let mut cli = H2Connection::new_client(H2Config::new());
+    let mut srv2 = H2Connection::new(H2Config::new());
+    let mut wire = Vec::new();
+    // Warm the client's outbound HPACK dynamic table with a normal Vec request.
+    let s1 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"sync.test"), (b":path", b"/warm"), (b"x-warm", b"value-1")], true, &mut wire).unwrap();
+    assert_eq!(s1, 1);
+    let (ev1, _) = srv2.feed_frame(&wire).unwrap();
+    assert!(matches!(ev1, H2Event::RequestHeaders { stream_id: 1, .. }));
+    // Shrink peer header table size to queue a pending HPACK dynamic table size update.
+    cli.feed_frame(&set_f(&[Setting { id: SettingId::HeaderTableSize, value: 1024 }])).unwrap();
+    // Trigger tight SliceSink fallback that fails with BufferTooSmall (must NOT corrupt HPACK or consume pending size update).
+    let req2: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"sync.test"), (b":path", b"/fallback"), (b"x-warm", b"value-1"), (b"x-extra", b"new-header")];
+    let mut tiny = [0u8; 12];
+    assert_eq!(cli.send_request(req2, true, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    // Now trigger tight SliceSink fallback that SUCCEEDS (size < conservative max_wire, but >= actual encoded bytes).
+    let mut tight = [0u8; 96];
+    let mut sink = SliceSink::new(&mut tight);
+    let s2 = cli.send_request(req2, true, &mut sink).unwrap();
+    assert_eq!(s2, 3);
+    let (ev2, n2) = srv2.feed_frame(sink.as_slice()).unwrap();
+    assert_eq!(n2, sink.as_slice().len());
+    assert!(matches!(ev2, H2Event::RequestHeaders { stream_id: 3, .. }));
+    assert!(srv2.header_scratch().iter().any(|(k, v)| k == b"x-extra" && v == b"new-header"));
+    // Follow up with a third request on Vec to confirm encoder & decoder remain 100% synchronized.
+    wire.clear();
+    let s3 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"sync.test"), (b":path", b"/after"), (b"x-warm", b"value-1")], true, &mut wire).unwrap();
+    assert_eq!(s3, 5);
+    let (ev3, _) = srv2.feed_frame(&wire).unwrap();
+    assert!(matches!(ev3, H2Event::RequestHeaders { stream_id: 5, .. }));
+    assert!(srv2.header_scratch().iter().any(|(k, v)| k == b"x-warm" && v == b"value-1"));
+}
