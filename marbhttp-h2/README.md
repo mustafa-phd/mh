@@ -33,9 +33,11 @@ and Extended CONNECT (RFC 8441) codec integrated with `marbhttp-header` and
   - **Two-phase graceful `GOAWAY` (RFC 9113 §6.8)**: `begin_graceful_shutdown`
     (emits initial `GOAWAY(2^31 - 1)` + `PING`), `finish_graceful_shutdown`
     (emits final `GOAWAY(last_remote_stream_id)`), and `is_drained()`.
-  - **RFC 9113 §5.4 error scoping**: `ErrorScope` (`Connection` vs `Stream`),
-    `H2Error::scope()`, and `H2Error::is_stream_error()` distinguish `RST_STREAM`
-    errors from connection-terminating `GOAWAY` errors.
+  - **RFC 9113 §5.4 error scoping**: `ErrorScope` (`Connection`, `Stream`, and
+    `Local` for local/transient operational errors such as `Incomplete` or
+    `BufferTooSmall`), `H2Error::scope()`, and `H2Error::is_stream_error()`
+    distinguish `RST_STREAM` errors from connection-terminating `GOAWAY` errors
+    and local errors.
   - **`1xx` informational responses** (`send_informational_response` on server,
     `H2Event::InformationalResponse` on client) without prematurely closing
     streams or consuming final response state.

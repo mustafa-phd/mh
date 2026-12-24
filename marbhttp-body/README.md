@@ -103,6 +103,14 @@ yields).
   - Generic over `ByteSink` (re-exported alongside `SliceSink` and `SinkOverflow`),
     supporting both fixed stack buffers (`SliceSink`) in alloc-free `no_std` and
     `Vec<u8>` when `alloc`/`std` is enabled.
+- **Streaming `multipart` decoder & encoder** (`multipart` module, re-exported at crate root):
+  - Zero-copy, stack-allocated, `no_std` RFC 2046 / RFC 7578 multipart
+    decoding and encoding via `MultipartDecoder`, `MultipartEncoder`,
+    `MultipartConfig`, `MultipartStep`, and `MultipartError`.
+  - Helpers for boundary validation, `Content-Disposition` parsing, and
+    `multipart/byteranges` length calculation: `validate_boundary`,
+    `parse_content_disposition` (`ContentDisposition`), and
+    `byteranges_wire_len`.
 
 ## Defaults (`BodyConfig`)
 
