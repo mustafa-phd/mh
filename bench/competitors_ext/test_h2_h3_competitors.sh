@@ -105,6 +105,15 @@ done
 if ! grep -q 'h2o_http2_encode_frame_header' "${SCRIPT_DIR}/h2o/bench.c"; then
     fail "h2o/bench.c must invoke upstream h2o_http2_encode_frame_header for frame_header_encode"
 fi
+if ! grep -q 'h2o_hpack_parse_request' "${SCRIPT_DIR}/h2o/bench.c" || ! grep -q 'e2e_h2_conn' "${SCRIPT_DIR}/h2o/bench.c" || ! grep -q 'h2_stress_multistream' "${SCRIPT_DIR}/h2o/bench.c"; then
+    fail "h2o/bench.c must benchmark e2e_h2_conn and h2_stress_multistream via upstream h2o_hpack_parse_request"
+fi
+if ! grep -q 'e2e_h2_conn' "${SCRIPT_DIR}/common/h2_harness.rs" || ! grep -q 'h2_stress_multistream' "${SCRIPT_DIR}/common/h2_harness.rs"; then
+    fail "common/h2_harness.rs must benchmark e2e_h2_conn and h2_stress_multistream across Rust H2 competitors"
+fi
+if ! grep -q 'hpack_codec_only' "${SCRIPT_DIR}/ls-hpack/bench.c"; then
+    fail "ls-hpack/bench.c must emit explicit skipped:hpack_codec_only rows for h2-conn workloads"
+fi
 if grep -q '16_384' "${SCRIPT_DIR}/hyperium-h2/src/main.rs"; then
     fail "hyperium-h2/src/main.rs must not pass 16_384 HeaderMap capacity to frame::Headers::load"
 fi
@@ -178,10 +187,11 @@ for sym in 'frame::Data::load' 'frame::Headers::load' 'frame::Settings::load' 'f
 done
 pass "hyperium-h2 copies and invokes upstream frame payload decoders"
 
-# Test 2a3: h2bench exports hpack_validate & frame_header_encode; h3bench exports qpack_req_secure_raw & h3-validate
-if ! grep -q '"hpack_validate"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+# Test 2a3: h2bench exports hpack_dyn_eviction, hpack_validate & frame_header_encode; h3bench exports qpack_req_secure_raw & h3-validate
+if ! grep -q '"hpack_dyn_eviction"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
+   ! grep -q '"hpack_validate"' "${SCRIPT_DIR}/../src/bin/h2bench.rs" || \
    ! grep -q '"frame_header_encode"' "${SCRIPT_DIR}/../src/bin/h2bench.rs"; then
-    fail "h2bench.rs must export hpack_validate and frame_header_encode"
+    fail "h2bench.rs must export hpack_dyn_eviction, hpack_validate, and frame_header_encode"
 fi
 if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
    ! grep -q '"marb-h3-qpack-req-secure"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \

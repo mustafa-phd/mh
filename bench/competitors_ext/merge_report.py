@@ -19,7 +19,7 @@ CHUNK_PAYLOAD_ORDER = ["chunk-small", "chunk-large"]
 RANGE_PAYLOAD_ORDER = ["range-req", "range-val"]
 URI_PAYLOAD_ORDER = ["uri-origin", "uri-abs", "uri-ipv6"]
 H2_PAYLOAD_ORDER = [
-    "hpack-decode-req", "hpack_static", "hpack_literal_huffman", "hpack_warm_dyn",
+    "hpack-decode-req", "hpack_static", "hpack_literal_huffman", "hpack_warm_dyn", "hpack_dyn_eviction",
     "hpack_encode_literal_huffman", "hpack_encode_warm_dyn", "hpack_validate",
     "h2-frame-decode", "frame_header_decode", "frame_header_encode", "e2e_h2_conn", "h2_stress_multistream",
 ]

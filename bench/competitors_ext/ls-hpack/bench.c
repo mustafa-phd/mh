@@ -137,6 +137,14 @@ int main(int argc, char **argv) {
         memset(&ectx, 0, sizeof(ectx));
         rc = bench_run_loaded_payloads(payloads, count, "h2-encode", NULL, "h2", "ls-hpack", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
     }
+    if (rc == 0) {
+        /* ls-hpack is an HPACK codec library with no HTTP/2 framing or connection state machine. */
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(payloads[i].kind, "h2-conn") == 0) {
+                bench_emit_skipped("h2", payloads[i].name, "ls-hpack", payloads[i].wire_bytes, "hpack_codec_only");
+            }
+        }
+    }
     bench_free_payloads(payloads, count);
     return rc;
 }
