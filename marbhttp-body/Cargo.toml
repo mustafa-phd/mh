@@ -5,7 +5,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mustafa-phd/mh"
 documentation = "https://docs.rs/marbhttp-body"
 readme = "README.md"
-description = "marbhttp-body: fast body decoder for marbhttp-header ONLY (CL slices, chunked pull/lazy/in-place decoder, zero-copy). Zero dependencies beyond marbhttp-header and marbhttp-header-secure."
+description = "marbhttp-body: fast, pure-safe HTTP/1.1 body decoder and encoder (CL slices, chunked pull/buffered/in-place, close-delimited, vectored/resumable trailers). Zero transitive unsafe code; depends only on marbhttp-header-secure."
 keywords = ["http", "body", "chunked", "no_std"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
 edition = "2021"
@@ -14,10 +14,9 @@ rust-version = "1.89"
 [features]
 default = ["std"]
 alloc = ["marbhttp-header-secure/alloc"]
-std = ["alloc", "marbhttp-header/std", "marbhttp-header-secure/std"]
+std = ["alloc", "marbhttp-header-secure/std"]
 
 [dependencies]
-marbhttp-header = { version = "0.1", path = "../marbhttp-header", default-features = false }
 marbhttp-header-secure = { version = "0.1", path = "../marbhttp-header-secure", default-features = false }
 
 [lib]

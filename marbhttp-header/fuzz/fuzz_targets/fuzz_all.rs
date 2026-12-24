@@ -348,13 +348,13 @@ def_items! {
         }
     }
     fn fuzz_framing_single_pass(data: &[u8]) {
-        use marbhttp_body::{framing_from_request, framing_from_request_headers, framing_from_response, framing_from_response_headers, framing_from_span_headers, RequestMethod};
+        use marbhttp_body::{framing_from_request_headers, framing_from_request_span_headers, framing_from_response_headers, framing_from_response_span_headers, framing_from_span_headers, RequestMethod};
         use marbhttp_body_secure::{framing_from_secure_outcome, framing_from_secure_request_headers, framing_from_secure_response_headers, framing_from_secure_response_outcome};
         let (mut req, mut resp, cfg) = (Request::default(), Response::default(), SecureBodyConfig::default());
         if span::parse_request(data, &mut req).is_ok() {
-            let f_req = framing_from_request(data, &req);
+            let f_req = framing_from_request_span_headers(data, req.headers_slice(), req.version);
             assert_eq!(f_req, framing_from_span_headers(data, req.headers_slice(), req.version, marbhttp_body::Framing::NoBody));
-            if let Ok(sh) = req.headers_iter(data).map(|(n, v)| core::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>() {
+            if let Ok(sh) = req.headers_iter(data).map(|(n, v)| core::str::from_utf8(n).map(|name| (name, v))).collect::<Result<Vec<_>, _>>() {
                 assert_eq!(f_req, framing_from_request_headers(&sh, req.version));
             }
             let mut sreq = Request::default();
@@ -365,11 +365,11 @@ def_items! {
             }
         }
         if span::parse_response(data, &mut resp).is_ok() {
-            let sh = resp.headers_iter(data).map(|(n, v)| core::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>().ok();
+            let sh = resp.headers_iter(data).map(|(n, v)| core::str::from_utf8(n).map(|name| (name, v))).collect::<Result<Vec<_>, _>>().ok();
             let mut sresp = Response::default();
             let sec = match span::parse_response_secure_default(data, &mut sresp) { Ok(SecureResponseStatus::Complete(o)) => Some(o), _ => None };
             for m in [RequestMethod::Other, RequestMethod::Head, RequestMethod::Connect] {
-                let fr = framing_from_response(data, &resp, m);
+                let fr = framing_from_response_span_headers(data, resp.headers_slice(), resp.version, resp.code, m);
                 if let Some(h) = &sh { assert_eq!(fr, framing_from_response_headers(h, resp.version, resp.code, m)); }
                 if let Some(o) = &sec {
                     let fo = framing_from_secure_response_outcome(o, m);
