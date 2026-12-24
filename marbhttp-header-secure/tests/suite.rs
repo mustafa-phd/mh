@@ -20,6 +20,15 @@ th!(items
     fn toks(s: &[u8]) -> impl Iterator<Item = &[u8]> { s.split(|&b| b == b' ').filter(|x| !x.is_empty()) }
     fn pipes(s: &[u8]) -> impl Iterator<Item = &[u8]> { s.split(|&b| b == b'|') }
     fn qhdr(h: &[u8]) -> Vec<u8> { [b"GET /x HTTP/1.1\r\nHost: a.com\r\n".as_slice(), h, b"\r\n"].concat() }
+    fn mk_pairs(pairs: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<Header>) {
+        let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
+        for &(n, v) in pairs {
+            let no = buf.len() as u32; buf.extend_from_slice(n);
+            let vo = buf.len() as u32; buf.extend_from_slice(v);
+            hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
+        }
+        (buf, hs)
+    }
     fn rline(b: &[u8]) -> (Span, Span) { let s1 = b.iter().position(|&x| x == b' ').unwrap(); let s2 = b[s1 + 1..].iter().position(|&x| x == b' ').unwrap() + s1 + 1; (sp(0, s1 as u32), sp((s1 + 1) as u32, (s2 - s1 - 1) as u32)) }
     fn split(buf: &[u8], trim: bool) -> Vec<Header> {
         let (mut out, mut pos) = (Vec::new(), 0);
@@ -60,8 +69,8 @@ th!(items
     #[test] fn host_target_and_method_matrix() {
         let (c, br, am) = (SecureConfig::default(), SecureConfig::default().with_allow_browser_target(true), SecureConfig::default().with_allow_any_method(true));
         let r1 = |x: &[u8]| req(x, &c, 1, false);
-        let ok_h = b"a a.b api.io localhost example.com dead.beef sub-1.Example.COM api-v2.internal.service.example.com 123.example.com example.123.com 3com.example example.3com a1.example a.b-c.d1 a. example.com. example.com.:80 example.com.: a.com: example.com:80 example.com:0 example.com:65535 example.com:8080 a:80 www.kittyhell.com www.kittyhell.com:8080 a2345678901234567 a2345678.b12345678 sub.domain.example.com sub12.domain.example.com:443 0.0.0.0 0.0.0.0:0 1.2.3.4 1.2.3.4. 1.2.3.4.: 1.2.3.4:8080 10.0.0.1:00080 127.0.0.1 127.0.0.1. 127.0.0.1: 127.0.0.1:80 127.0.0.1.:8090 127.0.0.1:65535 255.255.255.255:65535 [::] [::1] [::1]: [::1]:443 [::1]:65535 [2001:db8::1] [2001:db8:85a3:0:0:8a2e:370:7334]:8080 [1:2:3:4:5:6:7:8] [1:2:3:4:5:6::7] [fe80::1]:8080 [::ffff:192.0.2.1]:443 foo_bar.example.com foo~bar.example.com foo%20bar.example.com foo%2Fbar.com:8080";
-        let bad_h = b". .. .example.com example..com example.com.. .:80 ..:80 example..com:80 : :80 example.com:65536 example.com:99999 example.com:000080 example.com:abc example.com:80a a:b:80 example.com::80 0 01 0177.0.0.1 0177.0.0.1. 0177.0.0.1:80 127.0.0.01 127.00.0.1:80 018.0.0.1 0x7f.0.0.1 0x7f000001 0x7f.1 2130706433 127.1 127.0.1 1.2.3:80 127.0.0.256 1.2.3.256:80 256.1.1.1 1a.2.3.4 1.2.3.4.5:80 example.123 example.123. example.123:80 foo.999 123.example.456 a.0x7f example.0x10 a2345678.012345678 a23456789012345..a a234567890123456..cdefgh a23456789012345/example 127.0.0.1:65536 127.0.0.1:000080 127.0.0.1:80:90 127.0.0.1..:80 999999999999999999999 1.2.3.99999999999999:80 [::ffff:01.2.3.4] [::ffff:0177.0.0.1] [::ffff:0177.0.0.1]:8080 [::ffff:127.0.0.01] [::ffff:00.0.0.0] [::ffff:1.2.3.99999999999999] [ ] [] [::1 ::1] [::1]x [::1]:65536 [::1]:abc [::1%eth0] [::1%25eth0] [:::1] [::1:] [:1::] [1::2::3] [2001:db8::gggg] [2001:db8::12345] [1:2:3:4:5:6:7] [1:2:3:4:5:6:7::8] [1:2:3:4:5:6:7:8::] [::1:2:3:4:5:6:7:8] [1:2:3:4:5:6:7:8:9] [::ffff:192.0.2.256] [::ffff:192.0.2.1:80] example.com/path example.com?q=1 example.com#frag user@example.com example.com\\foo foo[bar].com foo]bar.com foo%2.com foo%zz.com foo%.com";
+        let ok_h = b"a a.b api.io localhost example.com dead.beef sub-1.Example.COM api-v2.internal.service.example.com 123.example.com example.123.com 3com.example example.3com a1.example a.b-c.d1 a. example.com. example.com.:80 example.com.: a.com: example.com:80 example.com:0 example.com:65535 example.com:8080 a:80 www.kittyhell.com www.kittyhell.com:8080 a2345678901234567 a2345678.b12345678 sub.domain.example.com sub12.domain.example.com:443 0.0.0.0 0.0.0.0:0 1.2.3.4 1.2.3.4:8080 10.0.0.1:00080 127.0.0.1 127.0.0.1: 127.0.0.1:80 127.0.0.1:65535 255.255.255.255:65535 [::] [::1] [::1]: [::1]:443 [::1]:65535 [2001:db8::1] [2001:db8:85a3:0:0:8a2e:370:7334]:8080 [1:2:3:4:5:6:7:8] [1:2:3:4:5:6::7] [fe80::1]:8080 [::ffff:192.0.2.1]:443 foo_bar.example.com foo~bar.example.com foo%20bar.example.com foo%2Fbar.com:8080";
+        let bad_h = b". .. .example.com example..com example.com.. .:80 ..:80 example..com:80 : :80 example.com:65536 example.com:99999 example.com:000080 example.com:abc example.com:80a a:b:80 example.com::80 0 01 0177.0.0.1 0177.0.0.1. 0177.0.0.1:80 127.0.0.01 127.00.0.1:80 018.0.0.1 0x7f.0.0.1 0x7f000001 0x7f.1 2130706433 127.1 127.0.1 1.2.3:80 1.2.3.4. 1.2.3.4.: 127.0.0.1. 127.0.0.1.:8090 127.0.0.256 1.2.3.256:80 256.1.1.1 1a.2.3.4 1.2.3.4.5:80 example.123 example.123. example.123:80 foo.999 123.example.456 a.0x7f example.0x10 a2345678.012345678 a23456789012345..a a234567890123456..cdefgh a23456789012345/example 127.0.0.1:65536 127.0.0.1:000080 127.0.0.1:80:90 127.0.0.1..:80 999999999999999999999 1.2.3.99999999999999:80 [::ffff:01.2.3.4] [::ffff:0177.0.0.1] [::ffff:0177.0.0.1]:8080 [::ffff:127.0.0.01] [::ffff:00.0.0.0] [::ffff:1.2.3.99999999999999] [ ] [] [::1 ::1] [::1]x [::1]:65536 [::1]:abc [::1%eth0] [::1%25eth0] [:::1] [::1:] [:1::] [1::2::3] [2001:db8::gggg] [2001:db8::12345] [1:2:3:4:5:6:7] [1:2:3:4:5:6:7::8] [1:2:3:4:5:6:7:8::] [::1:2:3:4:5:6:7:8] [1:2:3:4:5:6:7:8:9] [::ffff:192.0.2.256] [::ffff:192.0.2.1:80] example.com/path example.com?q=1 example.com#frag user@example.com example.com\\foo foo[bar].com foo]bar.com foo%2.com foo%zz.com foo%.com foo%00.com foo%0d.com foo%0a.com foo%1f.com foo%7f.com";
         for h in toks(ok_h) { assert!(host_valid(h) && r1(&[b"GET /x HTTP/1.1\r\nHost: ".as_slice(), h, b"\r\n\r\n"].concat()).is_ok()); }
         for h in toks(bad_h).chain(pipes(b"|exam ple.com|example\x00.com|example\x7f.com|ex\x80ample.com")) {
             assert!(!host_valid(h));
@@ -121,7 +130,7 @@ th!(items
         for b in pipes(b"HTTP/1.1 200 OK\nContent-Length: 5\r\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5  \n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\n|HTTP/1.1 204 No Content\n\r\n|HTTP/1.1 204 No Content\n\n|HTTP/1.1 204 No Content\r\n\n") { assert_eq!((resp(b, &c, 1, Some(200), false), resp(b, &c, 1, Some(200), true)), (Err(BareLineEnding), Err(BareLineEnding))); assert!(resp(b, &lcrlf, 1, Some(200), false).is_ok() && resp(b, &lcrlf, 1, Some(200), true).is_ok()); }
         for (s, cl_ok, te_ok) in [(None, true, true), (Some(100), false, false), (Some(101), false, false), (Some(200), true, true), (Some(204), false, false), (Some(304), true, false)] { assert_eq!((resp(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &c, 1, s, false).is_ok(), resp(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &c, 1, s, false).is_ok()), (cl_ok, te_ok)); }
         let (pe, msg, w) = (ParseError::Invalid, format!("{}", ParseError::Invalid), Parse(ParseError::Invalid)); assert!(!msg.is_empty() && msg != format!("{pe:?}") && core::error::Error::source(&pe).is_none()); assert_eq!((format!("{w}"), format!("{}", core::error::Error::source(&w).unwrap())), (msg.clone(), msg));
-        for (raw, exp) in [(b"CoNnEcT /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), Some(MalformedRequestTarget)), (b"CoNnEcT a.com:443 HTTP/1.1\r\nHost: a.com:443\r\nContent-Length: 5\r\n\r\n", Some(UnexpectedBody)), (b"CONNEC /x HTTP/1.1\r\nHost: a.com\r\n\r\n", None), (b"CONNECTX /x HTTP/1.1\r\nHost: a.com\r\n\r\n", None)] {
+        for (raw, exp) in [(b"CoNnEcT /x HTTP/1.1\r\nHost: a.com\r\n\r\n".as_slice(), None), (b"CoNnEcT a.com:443 HTTP/1.1\r\nHost: a.com:443\r\nContent-Length: 5\r\n\r\n", Some(MalformedRequestTarget)), (b"CONNECT /x HTTP/1.1\r\nHost: a.com\r\n\r\n", Some(MalformedRequestTarget)), (b"CONNECT a.com:443 HTTP/1.1\r\nHost: a.com:443\r\nContent-Length: 5\r\n\r\n", Some(UnexpectedBody)), (b"CONNEC /x HTTP/1.1\r\nHost: a.com\r\n\r\n", None), (b"CONNECTX /x HTTP/1.1\r\nHost: a.com\r\n\r\n", None)] {
             let r = req(raw, &am, 1, false);
             assert_eq!((r, r.err()), (feed(raw, &am, 1, None), exp));
         }
@@ -180,9 +189,9 @@ th!(items
             b"my-service.my-namespace.svc.cluster.local.us-east-1.compute.internal.:443",
             b"api-v2.prod-cluster-01.eu-west-1.internal.service.example-corp.cloud:65535",
             b"a1.b2:80",
-            b"127.0.0.1.:8090",
         ];
         for h in k8s_ok { assert!(host_valid(h), "expected valid host: {}", String::from_utf8_lossy(h)); }
+        assert!(!host_valid(b"127.0.0.1.:8090") && !host_valid(b"127.0.0.1."));
         let l63 = vec![b'a'; 63];
         let l64 = vec![b'a'; 64];
         for h in [
@@ -278,15 +287,7 @@ th!(items
 
     #[test] fn binary_http_extended_connect_matrix() {
         use binary_http::{validate_request, BinaryHttpError as BHE};
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let (def, ext) = (SecureConfig::default(), SecureConfig::default().with_allow_extended_connect(true));
         for (pairs, want_proto) in [
             (&[(b":method".as_slice(), b"CONNECT".as_slice()), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":path", b"/chat"), (b":authority", b"server.example.com")][..], b"websocket".as_slice()),
@@ -346,15 +347,7 @@ th!(items
 
     #[test] fn binary_http_ssrf_hosts_spans_and_full_coverage() {
         use binary_http::{http1_target_to_path, is_forbidden_header_name, response_framing, validate_request, validate_response, validate_trailers, write_http1_response, BinaryHttpError as BHE, BodyTracker, BodyTrackerError, Framing};
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let cfg = SecureConfig::default();
         let label64 = [[b'a'; 64].as_slice(), b".com"].concat();
         let host256 = [[b'a'; 63].as_slice(), b".", &[b'b'; 63], b".", &[b'c'; 63], b".", &[b'd'; 64]].concat();
@@ -581,16 +574,17 @@ th!(items
             if v.iter().any(|&b| b == b'[' || b == b']') { return false; }
             let (h, p) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
             if p.is_some_and(|x| x.contains(&b':') || !parse_port(x)) || h.is_empty() { return false; }
-            let h = if h.len() > 1 && h[h.len() - 1] == b'.' { &h[..h.len() - 1] } else { h };
+            let has_trailing_dot = h.len() > 1 && h[h.len() - 1] == b'.';
+            let h = if has_trailing_dot { &h[..h.len() - 1] } else { h };
             let parts: Vec<&[u8]> = h.split(|&b| b == b'.').collect();
             if let Some(ps) = (parts.len() <= 4 && !parts.iter().any(|x| x.is_empty())).then(|| parts.iter().map(|x| ref_ip_part(x)).collect::<Option<Vec<_>>>()).flatten() {
                 let (n, all_dec) = (ps.len(), ps.iter().all(|x| x.1));
                 if ps[..n - 1].iter().all(|x| x.0 <= 255) && ps[n - 1].0 < 256u64.pow((5 - n) as u32) && !(n == 4 && all_dec) { return false; }
             }
             let last = *parts.last().unwrap();
-            let ok4 = parts.len() == 4 && parts.iter().all(|x| (1..=3).contains(&x.len()) && x.iter().all(u8::is_ascii_digit) && (x.len() == 1 || x[0] != b'0') && x.iter().fold(0u32, |a, &b| a * 10 + (b - b'0') as u32) <= 255);
+            let ok4 = !has_trailing_dot && parts.len() == 4 && parts.iter().all(|x| (1..=3).contains(&x.len()) && x.iter().all(u8::is_ascii_digit) && (x.len() == 1 || x[0] != b'0') && x.iter().fold(0u32, |a, &b| a * 10 + (b - b'0') as u32) <= 255);
             if (ref_ip_part(last).is_some() || (!last.is_empty() && last.iter().all(u8::is_ascii_digit)) || (last.len() >= 2 && last[0] == b'0' && (last[1] | 0x20) == b'x')) && !ok4 { return false; }
-            parts.iter().all(|l| (1..=63).contains(&l.len()) && { let mut i = 0; while i < l.len() { i += if l[i] == b'%' { if !hex2_ok(l, i) { return false; } 3 } else { 1 }; } true })
+            parts.iter().all(|l| (1..=63).contains(&l.len()) && { let mut i = 0; while i < l.len() { i += if l[i] == b'%' { if !hex2_ok(l, i) { return false; } let v = (HEX_LUT[l[i + 1] as usize] << 4) | HEX_LUT[l[i + 2] as usize]; if v < 0x20 || v == 0x7f { return false; } 3 } else { 1 }; } true })
         };
         for len in 1..=65usize { let mut h = vec![b'a'; len]; assert_eq!(host_valid(&h), ref_host_valid(&h)); h[len - 1] = b'.'; assert_eq!(host_valid(&h), ref_host_valid(&h)); }
         for bd in [7usize, 15, 16, 23, 31, 32, 47, 59] {
@@ -630,15 +624,7 @@ th!(items
 
     #[test] fn binary_http_vectorized_boundaries_and_host_short_circuit() {
         use binary_http::{validate_request, validate_response, validate_trailers, BinaryHttpError as BHE};
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let cfg = SecureConfig::default();
         let lus = cfg.with_strict_no_underscores(false);
         // Header names & values across lengths 0..=40 (crossing 7, 8, 15, 16, 17, 31, 32 boundaries)
@@ -839,15 +825,7 @@ th!(items
         use marbhttp_header_secure::huffman::{huffman_decode_into_slice, huffman_encode_into, huffman_encode_into_slice, huffman_encode_shorter, huffman_encoded_len, HuffmanError};
 
         // 1. P1 static_name_mask MUST NEVER skip forbidden/hop-by-hop header checks or pseudo-header placement
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let cfg = SecureConfig::default();
         let all_static = (u64::MAX, u64::MAX);
         for &(bad_name, bad_val) in &[
@@ -995,15 +973,7 @@ th!(items
         assert_eq!(http1_target_to_path(b"https://a.com"), (b"/".as_slice(), b"".as_slice()));
 
         // 2. Mandatory authority/Host enforcement when enabled
-        let mk = |pairs: &[(&[u8], &[u8])]| {
-            let (mut buf, mut hs) = (Vec::new(), Vec::with_capacity(pairs.len()));
-            for &(n, v) in pairs {
-                let no = buf.len() as u32; buf.extend_from_slice(n);
-                let vo = buf.len() as u32; buf.extend_from_slice(v);
-                hs.push(hdr(no, n.len() as u32, vo, v.len() as u32));
-            }
-            (buf, hs)
-        };
+        let mk = mk_pairs;
         let strict_auth = SecureConfig::default().with_require_authority_or_host(true);
         let (nb, nh) = mk(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")]);
         assert_eq!(validate_request::<false, true>(&nh, &nb, (0, 0), &strict_auth), Err(BHE::HeaderSecurity(MissingHost)));
@@ -1171,7 +1141,7 @@ th!(items
             },
             path_valid, validate_request, BinaryHttpError, ValidationProvenance,
         };
-        use marbhttp_header_secure::{Header, SecureConfig, SecureError, SliceSink, Span};
+        use marbhttp_header_secure::{SecureConfig, SecureError, SliceSink};
 
         // 1. Fused Huffman character-class flags
         let flag_cases: &[(&[u8], u8)] = &[
@@ -1222,17 +1192,10 @@ th!(items
         assert_eq!(path_valid(b"/a%ZZb", b"GET", &cfg), Err(BinaryHttpError::HeaderSecurity(SecureError::MalformedRequestTarget)));
 
         // 3. BinaryRequestHead::priority capture (absent, single, duplicate first-wins, invalid value)
-        let build_req = |extra: &[(&[u8], &[u8])]| -> (Vec<u8>, Vec<Header>) {
-            let mut buf = Vec::new();
-            let mut hdrs = Vec::new();
-            for &(n, v) in [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/p")].iter().chain(extra.iter()) {
-                let no = buf.len() as u32;
-                buf.extend_from_slice(n);
-                let vo = buf.len() as u32;
-                buf.extend_from_slice(v);
-                hdrs.push(Header { name: Span { off: no, len: n.len() as u32 }, value: Span { off: vo, len: v.len() as u32 } });
-            }
-            (buf, hdrs)
+        let build_req = |extra: &[(&[u8], &[u8])]| {
+            let mut all: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/p")];
+            all.extend_from_slice(extra);
+            mk_pairs(&all)
         };
         let (b0, h0) = build_req(&[]);
         assert_eq!(validate_request::<true, false>(&h0, &b0, ValidationProvenance::default(), &cfg).unwrap().priority, None);
@@ -1266,5 +1229,44 @@ th!(items
             }
             assert_eq!(fb.len(), arena.len());
         }
+
+        // 5. Single-pass outbound HTTP/1.1 header validation edge cases
+        let mut out = [0u8; 512];
+        assert_eq!(
+            encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"Host", b"b.example")], &cfg, &mut SliceSink::new(&mut out)),
+            Err(Http1EncodeError::Security(SecureError::DuplicateHost))
+        );
+        assert_eq!(
+            encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg, &mut SliceSink::new(&mut out)),
+            Err(Http1EncodeError::Security(SecureError::UnderscoreInHeaderName))
+        );
+        assert!(encode_http1_request_head(b"GET", b"/", &[(b"Host", b"a.example"), (b"x_under", b"1")], &cfg.with_strict_no_underscores(false), &mut SliceSink::new(&mut out)).is_ok());
+        assert_eq!(
+            encode_http1_response_head(200, &[(b"Content-Length", b"5"), (b"Transfer-Encoding", b"chunked")], &cfg, &mut SliceSink::new(&mut out)),
+            Err(Http1EncodeError::Security(SecureError::ContentLengthAndTransferEncoding))
+        );
+
+        // 6. Wave 2 RFC edge cases: ExtensiblePriority quoted-string commas, write_http1_response status range,
+        //    verify_http1_request_head SWAR, and headers_no_underscores with Connection/Content-Length.
+        use marbhttp_header_secure::binary_http::{verify_http1_request_head, write_http1_response, ExtensiblePriority};
+        assert_eq!(ExtensiblePriority::parse(b"x=\"a,u=0,i\""), Some(ExtensiblePriority::DEFAULT));
+        assert_eq!(ExtensiblePriority::parse(b"x=\"a\\\",u=0,i\", u=1"), Some(ExtensiblePriority { urgency: 1, incremental: false }));
+        assert_eq!(ExtensiblePriority::parse(b"x=\"unclosed,u=0"), None);
+        assert_eq!(ExtensiblePriority::parse(b"x=\"dangling\\"), None);
+        for bad_status in [0u16, 99, 600, 999, 1000, u16::MAX] {
+            assert_eq!(write_http1_response(bad_status, &[], &[], &mut SliceSink::new(&mut out)), Err(BinaryHttpError::InvalidPseudoHeader));
+        }
+        let ok_req = b"GET /api/v1/items HTTP/1.1\r\nHost: api.example.com\r\nConnection: keep-alive\r\nContent-Length: 42\r\nX-Custom-1: alpha\r\nX-Custom-2: beta\r\n\r\n";
+        let verified = verify_http1_request_head(ok_req, &cfg).unwrap();
+        assert_eq!((verified.header_count, verified.content_length, verified.should_keep_alive()), (5, Some(42), true));
+        assert_eq!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bad: a\x01b\r\n\r\n", &cfg), Err(SecureError::Parse(ParseError::Invalid)));
+        assert_eq!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Bare: a\n\r\n", &cfg), Err(SecureError::BareLineEnding));
+        assert_eq!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nNoColon\r\n\r\n", &cfg), Err(SecureError::MalformedHeaderName));
+        assert!(verify_http1_request_head(b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Obs: caf\xc3\xa9\r\n\r\n", &cfg).is_ok());
+        // Short 4..7B SWAR name/value validation
+        let (b4, h4) = build_req(&[(b"etag", b"abcd"), (b"x-id", b"1234567")]);
+        assert!(validate_request::<false, true>(&h4, &b4, ValidationProvenance::default(), &cfg).is_ok());
+        let (b4_bad, h4_bad) = build_req(&[(b"ETag", b"abcd")]);
+        assert_eq!(validate_request::<false, true>(&h4_bad, &b4_bad, ValidationProvenance::default(), &cfg), Err(BinaryHttpError::InvalidHeaderName));
     }
 );
