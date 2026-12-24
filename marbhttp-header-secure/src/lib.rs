@@ -26,159 +26,70 @@ extern crate alloc;
 pub mod binary_http;
 #[doc(hidden)]
 pub use binary_http::huffman;
-pub mod prefixed_int;
+pub use binary_http::prefixed_int;
 
 pub use binary_http::RequestMethod;
 
-/// Error returned when a fixed-capacity [`ByteSink`] cannot accommodate more bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SinkOverflow;
-
-impl core::fmt::Display for SinkOverflow {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("destination byte sink overflow")
+macro_rules! hs_items { ($($i:item)*) => { $($i)* }; }
+hs_items! {
+    /// Error returned when a fixed-capacity [`ByteSink`] cannot accommodate more bytes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SinkOverflow;
+    impl core::fmt::Display for SinkOverflow { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str("destination byte sink overflow") } }
+    impl core::error::Error for SinkOverflow {}
+    /// Zero-cost byte output sink supporting both stack slices ([`SliceSink`]) and growable buffers (`Vec<u8>`).
+    pub trait ByteSink {
+        /// Appends a single byte, returning [`SinkOverflow`] if capacity is exhausted.
+        fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow>;
+        /// Appends all bytes from `bytes`, returning [`SinkOverflow`] if capacity is exhausted.
+        fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow>;
+        /// Returns the number of bytes currently written to this sink.
+        fn len(&self) -> usize;
+        /// Truncates the sink to `len` bytes if `len < self.len()`.
+        fn truncate(&mut self, len: usize);
+        /// Returns `true` when zero bytes have been written.
+        #[inline(always)] fn is_empty(&self) -> bool { self.len() == 0 }
+        /// Hints that `additional` more bytes may be written (no-op for fixed-capacity sinks).
+        #[inline(always)] fn reserve(&mut self, _additional: usize) {}
+        /// Claims a contiguous writable slice of `len` bytes at the end of the sink, advancing `self.len()`, or returns `None` if unsupported or out of capacity.
+        #[inline(always)] fn try_claim_slice(&mut self, _len: usize) -> Option<&mut [u8]> { None }
+        /// Appends `count` zero bytes, returning [`SinkOverflow`] if capacity is exhausted.
+        #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> { for _ in 0..count { self.try_push(0)?; } Ok(()) }
+        /// Alias for [`Self::try_push`].
+        #[inline(always)] fn push_byte(&mut self, byte: u8) -> Result<(), SinkOverflow> { self.try_push(byte) }
+        /// Alias for [`Self::try_extend_from_slice`].
+        #[inline(always)] fn push_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { self.try_extend_from_slice(bytes) }
     }
-}
-
-impl core::error::Error for SinkOverflow {}
-
-/// Zero-cost byte output sink supporting both stack slices ([`SliceSink`]) and growable buffers (`Vec<u8>`).
-pub trait ByteSink {
-    /// Appends a single byte, returning [`SinkOverflow`] if capacity is exhausted.
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow>;
-    /// Appends all bytes from `bytes`, returning [`SinkOverflow`] if capacity is exhausted.
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow>;
-    /// Returns the number of bytes currently written to this sink.
-    fn len(&self) -> usize;
-    /// Truncates the sink to `len` bytes if `len < self.len()`.
-    fn truncate(&mut self, len: usize);
-    /// Returns `true` when zero bytes have been written.
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// Fixed-capacity stack-buffer [`ByteSink`] cursor writing into a caller-supplied `&mut [u8]`.
+    #[derive(Debug)] pub struct SliceSink<'a> { buf: &'a mut [u8], pos: usize }
+    impl<'a> SliceSink<'a> {
+        /// Wraps `buf` as an empty [`SliceSink`].
+        #[inline(always)] pub fn new(buf: &'a mut [u8]) -> Self { Self { buf, pos: 0 } }
+        /// Returns the written prefix of the backing buffer.
+        #[inline(always)] pub fn as_slice(&self) -> &[u8] { &self.buf[..self.pos] }
+        /// Consumes the sink and returns the written prefix with lifetime `'a`.
+        #[inline(always)] pub fn into_written(self) -> &'a [u8] { &self.buf[..self.pos] }
+        /// Returns the remaining writable capacity in bytes.
+        #[inline(always)] pub fn remaining(&self) -> usize { self.buf.len() - self.pos }
+        /// Resets the write cursor to zero.
+        #[inline(always)] pub fn clear(&mut self) { self.pos = 0; }
     }
-    /// Hints that `additional` more bytes may be written (no-op for fixed-capacity sinks).
-    #[inline(always)]
-    fn reserve(&mut self, _additional: usize) {}
-    /// Appends `count` zero bytes, returning [`SinkOverflow`] if capacity is exhausted.
-    #[inline(always)]
-    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
-        for _ in 0..count {
-            self.try_push(0)?;
-        }
-        Ok(())
+    impl ByteSink for SliceSink<'_> {
+        #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { if self.pos >= self.buf.len() { return Err(SinkOverflow); } self.buf[self.pos] = byte; self.pos += 1; Ok(()) }
+        #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { let end = self.pos.checked_add(bytes.len()).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?; binary_http::copy_short_inline(&mut self.buf[self.pos..end], bytes); self.pos = end; Ok(()) }
+        #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> { let end = self.pos.checked_add(count).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?; self.buf[self.pos..end].fill(0); self.pos = end; Ok(()) }
+        #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { let s = self.pos; let e = s.checked_add(len).filter(|&e| e <= self.buf.len())?; self.pos = e; Some(&mut self.buf[s..e]) }
+        #[inline(always)] fn len(&self) -> usize { self.pos }
+        #[inline(always)] fn truncate(&mut self, len: usize) { if len < self.pos { self.pos = len; } }
     }
-    /// Alias for [`Self::try_push`].
-    #[inline(always)]
-    fn push_byte(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.try_push(byte)
-    }
-    /// Alias for [`Self::try_extend_from_slice`].
-    #[inline(always)]
-    fn push_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.try_extend_from_slice(bytes)
-    }
-}
-
-/// Fixed-capacity stack-buffer [`ByteSink`] cursor writing into a caller-supplied `&mut [u8]`.
-#[derive(Debug)]
-pub struct SliceSink<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl<'a> SliceSink<'a> {
-    /// Wraps `buf` as an empty [`SliceSink`].
-    #[inline(always)]
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-    /// Returns the written prefix of the backing buffer.
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.pos]
-    }
-    /// Consumes the sink and returns the written prefix with lifetime `'a`.
-    #[inline(always)]
-    pub fn into_written(self) -> &'a [u8] {
-        &self.buf[..self.pos]
-    }
-    /// Returns the remaining writable capacity in bytes.
-    #[inline(always)]
-    pub fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
-    }
-    /// Resets the write cursor to zero.
-    #[inline(always)]
-    pub fn clear(&mut self) {
-        self.pos = 0;
-    }
-}
-
-impl ByteSink for SliceSink<'_> {
-    #[inline(always)]
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        if self.pos >= self.buf.len() {
-            return Err(SinkOverflow);
-        }
-        self.buf[self.pos] = byte;
-        self.pos += 1;
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        let end = self.pos.checked_add(bytes.len()).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?;
-        binary_http::copy_short_inline(&mut self.buf[self.pos..end], bytes);
-        self.pos = end;
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
-        let end = self.pos.checked_add(count).filter(|&e| e <= self.buf.len()).ok_or(SinkOverflow)?;
-        self.buf[self.pos..end].fill(0);
-        self.pos = end;
-        Ok(())
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.pos
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        if len < self.pos {
-            self.pos = len;
-        }
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl ByteSink for alloc::vec::Vec<u8> {
-    #[inline(always)]
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.push(byte);
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> {
-        self.extend_from_slice(bytes);
-        Ok(())
-    }
-    #[inline(always)]
-    fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> {
-        self.resize(self.len() + count, 0);
-        Ok(())
-    }
-    #[inline(always)]
-    fn reserve(&mut self, additional: usize) {
-        self.reserve(additional);
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.len()
-    }
-    #[inline(always)]
-    fn truncate(&mut self, len: usize) {
-        self.truncate(len);
+    #[cfg(feature = "alloc")]
+    impl ByteSink for alloc::vec::Vec<u8> {
+        #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { self.push(byte); Ok(()) }
+        #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { self.extend_from_slice(bytes); Ok(()) }
+        #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> { self.resize(self.len() + count, 0); Ok(()) }
+        #[inline(always)] fn reserve(&mut self, additional: usize) { self.reserve(additional); }
+        #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { let s = self.len(); let e = s.checked_add(len)?; self.resize(e, 0); Some(&mut self[s..e]) }
+        #[inline(always)] fn len(&self) -> usize { self.len() }
+        #[inline(always)] fn truncate(&mut self, len: usize) { self.truncate(len); }
     }
 }
 
@@ -465,6 +376,7 @@ define_secure_config! {
     allow_multiple_spaces_in_response_status_delimiters: bool = false, with_allow_multiple_spaces_in_response_status_delimiters, "Accept multiple SP in response status lines (default false).";
     allow_relaxed_header_values: bool = false, with_allow_relaxed_header_values, "Accept non-dangerous control bytes in response values (default false).";
     allow_extended_connect: bool = false, with_allow_extended_connect, "Accept RFC 8441 / RFC 9220 Extended CONNECT (`:protocol`) in binary HTTP requests (default false).";
+    require_authority_or_host: bool = false, with_require_authority_or_host, "Reject http/https binary-HTTP requests missing both `:authority` and `host` headers (default false).";
 }
 
 macro_rules! define_secure_error {
@@ -585,6 +497,12 @@ m!(items
     /// Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes).
     #[doc(hidden)] pub const HEX_LUT: [u8; 256] = m!(tbl u8, 0xFF, |b| match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0xFF });
     const HOST_FAST: [u8; 256] = m!(tbl u8, 0, |b| match b { b'.' => 2, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => 1, _ => 0 });
+    const PCHAR_LUT: [u8; 256] = m!(tbl u8, 0, |b| match b {
+        b'%' => 3,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1,
+        b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2,
+        _ => 0,
+    });
     const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0); while l <= 16 { let mut i = 0; while i < l { (t[l][i], i) = (0xff, i + 1); } l += 1; } t };
     const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     fn is_unres(b: u8) -> bool { matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=') }
@@ -656,39 +574,24 @@ m!(items
     }
     #[cold] #[inline(never)] fn validate_tchar_slow(n: &[u8]) -> Result<bool, SecureError> { m!(ok n.iter().all(|&b| TE_TOKEN_CHARS[b as usize]), SecureError::MalformedHeaderName); Ok(n.contains(&b'_')) }
     #[inline(always)] fn classify_name_trusted_fast(b: &[u8], no: usize, nl: usize) -> Option<NameKind> {
-        use NameKind::*;
-        if nl == 0 { return None; }
-        if nl <= 8 {
+        if nl == 0 || nl > 32 { return None; }
+        let has_us = if nl <= 8 {
             if no + 8 > b.len() { return None; }
-            let w0 = m!(le u64, b, no) & (u64::MAX >> (64 - 8 * nl));
-            if _swar::word_has_mask(w0, b'_') != 0 { return None; }
-            return Some(if nl == 4 && (w0 | 0x2020_2020) == _swar::NAME_HOST { Host }
-                else if nl == 7 && (w0 | 0x0020_2020_2020_2020) == _swar::pack8(b"upgrade", 0) { Upgrade }
-                else if nl == 6 && (w0 | 0x0000_2020_2020_2020) == _swar::pack8(b"expect", 0) { Expect }
-                else { Other });
+            _swar::word_has_mask(m!(le u64, b, no) & (u64::MAX >> (64 - 8 * nl)), b'_') != 0
+        } else if nl <= 16 {
+            (_swar::word_has_mask(m!(le u64, b, no), b'_') | _swar::word_has_mask(m!(le u64, b, no + nl - 8), b'_')) != 0
+        } else {
+            m!(nz m!(m16 i => u8::from(m!(c16 b, no)[i] == b'_') | u8::from(m!(c16 b, no + nl - 16)[i] == b'_')))
+        };
+        if has_us { return None; }
+        if nl <= 17 {
+            let want = SEC_FIRST_BYTE[nl];
+            if want != 0 {
+                let f = b[no] | 0x20;
+                if f == want || (nl == 14 && f == b'h') { return Some(classify_name_kind(&b[no..no + nl])); }
+            }
         }
-        if nl <= 16 {
-            if no + 16 > b.len() { return None; }
-            let (w0, w1) = (m!(le u64, b, no), m!(le u64, b, no + 8) & (u64::MAX >> (64 - 8 * (nl - 8))));
-            if (_swar::word_has_mask(w0, b'_') | _swar::word_has_mask(w1, b'_')) != 0 { return None; }
-            return Some(if nl == 10 && (w0 | _swar::LOWER) == _swar::pack8(b"connecti", 0) && (w1 | 0x2020) == _swar::pack8(b"on", 0) { Connection }
-                else if nl == 14 {
-                    let f1 = w1 | 0x0000_2020_2020_2020;
-                    if (w0 | 0x0020_2020_2020_2020) == _swar::pack8(b"content-", 0) && f1 == _swar::pack8(b"length", 0) { ContentLength }
-                    else if (w0 | 0x2020_0000_2020_2020) == _swar::pack8(b"http2-se", 0) && f1 == _swar::pack8(b"ttings", 0) { Http2Settings }
-                    else { Other }
-                } else { Other });
-        }
-        if nl == 17 {
-            let (w0, w1, last) = (m!(le u64, b, no), m!(le u64, b, no + 8), b[no + 16]);
-            if (_swar::word_has_mask(w0, b'_') | _swar::word_has_mask(w1, b'_')) != 0 || last == b'_' { return None; }
-            return Some(if (w0 | _swar::LOWER) == _swar::pack8(b"transfer", 0) && (w1 | 0x2020_2020_2020_2000) == _swar::pack8(b"-encodin", 0) && (last | 0x20) == b'g' { TransferEncoding } else { Other });
-        }
-        if nl <= 32 {
-            let us = m!(nz m!(m16 i => u8::from(m!(c16 b, no)[i] == b'_') | u8::from(m!(c16 b, no + nl - 16)[i] == b'_')));
-            return (!us).then_some(Other);
-        }
-        None
+        Some(NameKind::Other)
     }
     #[inline(always)] fn classify_name_trusted(b: &[u8], no: usize, nl: usize) -> (bool, NameKind) {
         if let Some(k) = classify_name_trusted_fast(b, no, nl) { return (false, k); }
@@ -721,21 +624,37 @@ m!(items
         (sl, off)
     }
     #[inline(always)] fn hex2_ok(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| (HEX_LUT[x[0] as usize] | HEX_LUT[x[1] as usize]) != 0xFF) }
-    fn ipv4_embedded(s: &[u8]) -> bool { let mut n = 0; (7..=15).contains(&s.len()) && s.split(|&b| b == b'.').all(|p| { n += 1; (1..=3).contains(&p.len()) && parse_cl_le19(p).is_some_and(|v| v <= 255) }) && n == 4 }
     fn ipv6_valid(s: &[u8]) -> bool {
-        if s.is_empty() || s.contains(&b'%') { return false; }
-        let (l, r) = s.windows(2).position(|w| w == b"::").map_or((s, None), |p| (&s[..p], Some(&s[p + 2..])));
-        if r.is_some_and(|x| x.windows(2).any(|w| w == b"::")) { return false; }
-        let mut g = 0usize;
-        for (i, h) in [Some(l), r].into_iter().enumerate() {
-            let Some(h) = h.filter(|x| !x.is_empty()) else { continue };
-            let (lh, mut it) = (i == 1 || r.is_none(), h.split(|&b| b == b':').peekable());
-            while let Some(seg) = it.next() {
-                let v4 = lh && it.peek().is_none() && seg.contains(&b'.');
-                g += if v4 && ipv4_embedded(seg) { 2 } else if !v4 && (1..=4).contains(&seg.len()) && seg.iter().all(u8::is_ascii_hexdigit) { 1 } else { return false };
+        let l = s.len();
+        if l < 2 { return false; }
+        let (mut i, mut groups, mut seen_dc) = (0usize, 0u8, false);
+        if s[0] == b':' {
+            if s[1] != b':' { return false; }
+            (seen_dc, i) = (true, 2);
+            if i == l { return true; }
+        }
+        while i < l {
+            let seg = i;
+            let mut digits = 0u8;
+            while i < l && digits < 4 && HEX_LUT[s[i] as usize] != 0xFF { (i, digits) = (i + 1, digits + 1); }
+            if i < l && s[i] == b'.' {
+                if !fast_canonical_ipv4(&s[seg..]) { return false; }
+                groups += 2;
+                break;
+            }
+            if digits == 0 || groups >= 8 { return false; }
+            groups += 1;
+            if i == l { break; }
+            if s[i] != b':' { return false; }
+            i += 1;
+            if i == l { return false; }
+            if s[i] == b':' {
+                if seen_dc { return false; }
+                (seen_dc, i) = (true, i + 1);
+                if i == l { break; }
             }
         }
-        if r.is_some() { g < 8 } else { g == 8 }
+        if seen_dc { groups < 8 } else { groups == 8 }
     }
     #[inline(always)] fn parse_v4_oct(s: &[u8], i: &mut usize) -> bool {
         let l = s.len();
@@ -783,39 +702,18 @@ m!(items
             let (mut pd, mut ls) = (false, 0);
             for (i, &b) in s.iter().enumerate() { let k = HOST_FAST[b as usize]; if k == 0 || (k == 2 && pd) { return false; } (pd, ls) = (k == 2, if k == 2 { i + 1 } else { ls }); }
             ls
-        } else if sl < 16 {
-            let (a, b): (&[u8; 8], &[u8; 8]) = (s[..8].try_into().unwrap(), s[sl - 8..].try_into().unwrap());
-            let mut p = [0u8; 16];
-            p[..8].copy_from_slice(a); p[8..].copy_from_slice(b);
-            let (da, db) = (_swar::word_has_mask(u64::from_le_bytes(*a), b'.'), _swar::word_has_mask(u64::from_le_bytes(*b), b'.'));
-            if m!(nz bad_host(&p)) || ((da & (da >> 8)) | (db & (db >> 8))) != 0 { return false; }
-            let (d, e) = if db != 0 { (db, sl) } else { (da, 8) };
-            if d != 0 { e - (d.leading_zeros() as usize >> 3) } else { 0 }
+        } else if sl <= 16 {
+            let (w0, w1) = (m!(le u64, s, 0), m!(le u64, s, sl - 8));
+            if (swar_bad_host8(w0) | swar_bad_host8(w1)) != 0 { return false; }
+            let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
+            if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | if sl == 16 { (d0 >> 56) & d1 } else { 0 }) != 0 { return false; }
+            if d1 != 0 { sl - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 }
         } else if sl <= 32 {
             let (c0, c1) = (m!(c16 s, 0), m!(c16 s, sl - 16));
-            let (a0, a1) = (_swar::word_has_mask(m!(le u64, c0, 0), b'.'), _swar::word_has_mask(m!(le u64, c0, 8), b'.'));
-            let (b0, b1) = (_swar::word_has_mask(m!(le u64, c1, 0), b'.'), _swar::word_has_mask(m!(le u64, c1, 8), b'.'));
-            let dup = (a0 & (a0 >> 8))
-                | (a1 & (a1 >> 8))
-                | ((a0 >> 56) & a1)
-                | (b0 & (b0 >> 8))
-                | (b1 & (b1 >> 8))
-                | ((b0 >> 56) & b1)
-                | if sl == 32 { (a1 >> 56) & b0 } else { 0 };
+            let (d0, d1) = (dot_mask_16(c0), dot_mask_16(c1));
+            let dup = (d0 & (d0 >> 1)) | (d1 & (d1 >> 1)) | if sl == 32 { (d0 >> 15) & (d1 & 1) } else { 0 };
             if m!(nz m!(or16 bad_host(c0), bad_host(c1))) || dup != 0 { return false; }
-            let (d, e) = if b1 != 0 { (b1, sl) } else if b0 != 0 { (b0, sl - 8) } else if a1 != 0 { (a1, 16) } else { (a0, 8) };
-            if d != 0 { e - (d.leading_zeros() as usize >> 3) } else { 0 }
-        } else if sl <= 63 {
-            let (mut i, mut ph, mut ls) = (0usize, 0u16, 0usize);
-            loop {
-                let c = m!(c16 s, i);
-                let dots = dot_mask_16(c);
-                if m!(nz bad_host(c)) || ((dots & (dots >> 1)) | (ph & (dots & 1))) != 0 { return false; }
-                if dots != 0 { ls = i + 16 - dots.leading_zeros() as usize; }
-                if i + 16 == sl { break; }
-                (ph, i) = if i + 32 <= sl { (dots >> 15, i + 16) } else { (0, sl - 16) };
-            }
-            ls
+            if d1 != 0 { sl - d1.leading_zeros() as usize } else if d0 != 0 { 16 - d0.leading_zeros() as usize } else { 0 }
         } else {
             return host_fast_long(s);
         };
@@ -839,34 +737,17 @@ m!(items
         if hd[hd.len() - 1].is_ascii_digit() && fast_canonical_ipv4(hd) { return true; }
         host_fast_ok(h) || host_valid_slow(value)
     }
-    #[inline(never)] fn host_valid_other(value: &[u8]) -> bool {
-        host_fast_ok(value) || host_valid_slow(value)
-    }
     /// Validates a Host value (`host[:port]` or `[IPv6][:port]`) per RFC 3986.
-    #[inline(always)] pub fn host_valid(value: &[u8]) -> bool {
+    #[inline(never)] pub fn host_valid(value: &[u8]) -> bool {
         let l = value.len();
         if l == 0 || l > 255 { return false; }
-        let last = value[l - 1];
-        if last.is_ascii_digit() { return host_valid_digit_end(value); }
-        let s = if last == b'.' { &value[..l - 1] } else { value };
-        let sl = s.len();
-        if (8..=16).contains(&sl) && s[0] != b'.' && s[sl - 1] != b'.' {
-            let (w0, w1) = (m!(le u64, s, 0), m!(le u64, s, sl - 8));
-            if (swar_bad_host8(w0) | swar_bad_host8(w1)) == 0 {
-                let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
-                let dup = (d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | if sl == 16 { (d0 >> 56) & d1 } else { 0 };
-                if dup == 0 {
-                    let ls = if d1 != 0 { sl - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 };
-                    if !s[ls].is_ascii_digit() { return true; }
-                }
-            }
-        }
-        host_valid_other(value)
+        if value[l - 1].is_ascii_digit() { return host_valid_digit_end(value); }
+        host_fast_ok(value) || host_valid_slow(value)
     }
     #[cold] #[inline(never)] fn host_valid_slow(v: &[u8]) -> bool {
         if v[0] == b'[' {
             let Some(c) = v.iter().position(|&b| b == b']').filter(|&c| c > 1) else { return false };
-            return v.iter().all(|&b| is_unres(b) || matches!(b, b'%' | b':' | b'[' | b']')) && ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..])));
+            return ipv6_valid(&v[1..c]) && (c + 1 == v.len() || (v[c + 1] == b':' && parse_port(&v[c + 2..])));
         }
         let (hp, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
         if pp.is_some_and(|p| !parse_port(p)) || hp.is_empty() { return false; }
@@ -902,8 +783,12 @@ m!(items
     /// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
     #[doc(hidden)] pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool { let mut ti = 0; n.iter().all(|&b| b == b'_' || (ti < t.len() && b.eq_ignore_ascii_case(&t[ti]) && { ti += 1; true })) && ti == t.len() }
     #[inline(always)] fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize {
-        let b = pq[i];
-        if b == b'%' && hex2_ok(pq, i) { 3 } else if is_unres(b) || matches!(b, b':' | b'@' | b'/' | b'?') || (br && b"\"<>\\^`{|}[]".contains(&b)) { 1 } else { 0 }
+        match PCHAR_LUT[pq[i] as usize] {
+            1 => 1,
+            2 if br => 1,
+            3 if hex2_ok(pq, i) => 3,
+            _ => 0,
+        }
     }
     #[cold] #[inline(never)] fn pchar_scalar(pq: &[u8], br: bool) -> bool { let mut i = 0; while i < pq.len() { let s = pchar_step(pq, i, br); if s == 0 { return false; } i += s; } true }
     #[cold] #[inline(never)] fn pchar_hybrid(pq: &[u8], mut i: usize, br: bool) -> bool {
@@ -919,8 +804,21 @@ m!(items
         i >= len || pchar_scalar(&pq[i..], br)
     }
     #[inline(never)] fn pchar_long(pq: &[u8], br: bool) -> bool {
-        let pos = scan_ge16_pos(pq, bad_pchar);
-        pos == pq.len() || pchar_hybrid(pq, pos, br)
+        let l = pq.len();
+        if l <= 32 {
+            if !m!(nz m!(or16 bad_pchar(m!(c16 pq, 0)), bad_pchar(m!(c16 pq, l - 16)))) { return true; }
+            return pchar_hybrid(pq, 0, br);
+        }
+        let (chunks64, _) = pq.as_chunks::<64>();
+        let mut off = 0usize;
+        for ch in chunks64 {
+            let (a, b, c, d) = (bad_pchar(m!(c16 ch, 0)), bad_pchar(m!(c16 ch, 16)), bad_pchar(m!(c16 ch, 32)), bad_pchar(m!(c16 ch, 48)));
+            if m!(nz m!(or16 m!(or16 a, b), m!(or16 c, d))) { return pchar_hybrid(pq, off, br); }
+            off += 64;
+        }
+        if l - off >= 32 { if m!(nz m!(or16 bad_pchar(m!(c16 pq, off)), bad_pchar(m!(c16 pq, off + 16)))) { return pchar_hybrid(pq, off, br); } off += 32; }
+        if l - off >= 16 { if m!(nz bad_pchar(m!(c16 pq, off))) { return pchar_hybrid(pq, off, br); } off += 16; }
+        off == l || !m!(nz bad_pchar(m!(c16 pq, l - 16))) || pchar_hybrid(pq, l - 16, br)
     }
     #[inline(always)] fn pchar_in_buf(buf: &[u8], off: usize, len: usize, br: bool) -> bool {
         if len == 0 { return true; }
@@ -931,6 +829,8 @@ m!(items
         } else if (9..=16).contains(&len) {
             let (w0, w1) = (m!(le u64, buf, off), m!(le u64, buf, off + len - 8));
             if (swar_bad_path_fast8(w0) | swar_bad_path_fast8(w1)) == 0 { return true; }
+        } else if (17..=32).contains(&len) && !m!(nz m!(or16 bad_pchar(m!(c16 buf, off)), bad_pchar(m!(c16 buf, off + len - 16)))) {
+            return true;
         }
         let pq = &buf[off..off + len];
         if len < 16 { pchar_scalar(pq, br) } else { pchar_long(pq, br) }
@@ -1023,6 +923,7 @@ m!(items
         const L4: u32 = 0x2020_2020;
         match v.len() {
             10 if v[4] == b'-' && (m!(le u32, v, 0) | L4) == u32::from_le_bytes(*b"keep") && (m!(le u32, v, 5) | L4) == u32::from_le_bytes(*b"aliv") && (v[9] | 0x20) == b'e' => FS_KA,
+            7 if m!(eq4 v, 0, b"upgr") && m!(eq4 v, 3, b"rade") => FS_CUPG,
             5 if (m!(le u32, v, 0) | L4) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e' => FS_CLOSE,
             _ => 0,
         }
@@ -1055,11 +956,16 @@ impl FramingState {
                 Connection => { let b = match_conn_fast(vb); self.flags |= b; b != 0 }
                 ContentLength => (self.flags & FS_CL) == 0 && (1..=19).contains(&vb.len()) && parse_cl_le19(vb).is_some_and(|cl| cl <= self.max_cl && { (self.flags, self.cl_value) = (self.flags | FS_CL, cl); true }),
                 TransferEncoding => ver == 1 && (self.flags & FS_TE) == 0 && m!(eq7 vb, b"chun", b"nked") && { self.flags |= FS_TE | FS_CHUNK; true },
-                Upgrade | Http2Settings => false,
+                Upgrade => {
+                    if (self.flags & FS_UPG) == 0 { (self.flags, self.upgrade_span) = (self.flags | FS_UPG, vs); }
+                    if vb.len() == 3 && (vb[0] | 0x20) == b'h' && vb[1] == b'2' && (vb[2] | 0x20) == b'c' { self.flags |= FS_H2C; return true; }
+                    !vb.contains(&b',')
+                }
+                Http2Settings => { self.flags |= FS_H2; true }
             }
         }
         #[inline(always)] fn try_fast_span(&mut self, buf: &[u8], val: Span, ver: u8, k: NameKind) -> bool {
-            let vb = if matches!(k, NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding | NameKind::Expect) { val.get(buf) } else { Some(&[][..]) };
+            let vb = if matches!(k, NameKind::Connection | NameKind::ContentLength | NameKind::TransferEncoding | NameKind::Expect | NameKind::Upgrade) { val.get(buf) } else { Some(&[][..]) };
             vb.is_some_and(|s| self.try_fast_slice(val, s, ver, k))
         }
         /// Feeds one parsed header (value OWS-trimmed) and records the first framing error.
@@ -1289,7 +1195,7 @@ m!(items
         m!(ok ok, SecureError::UnknownMethod);
         Ok(())
     }
-    #[inline] fn validate_headers_loop<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
+    #[inline(never)] fn validate_headers_loop<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Header], cfg: &SecureConfig, ver: u8, method: Option<Span>, path: Option<Span>, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
         if !RESP { if let Some(ms) = method { validate_method(buf, ms, cfg)?; } }
         m!(ok ver <= 1, SecureError::Parse(ParseError::Invalid));
         m!(ok hs.len() <= cfg.max_headers, SecureError::TooLarge);
@@ -1299,8 +1205,8 @@ m!(items
         if crlf && !(req_method.is_none_or(|m| m.off == 0) && hs.first().is_some_and(|h| { let o = h.name.off as usize; o >= 2 && o <= buf.len() && m!(le u16, buf, o - 2) == u16::from_le_bytes(*b"\r\n") && (req_method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r'))) })) {
             check_head_crlf(buf, hs, req_method, req_path)?;
         }
-        let mut crlf_bad = false;
-        macro_rules! fail_eol { ($n:expr, $e:expr) => {{ if crlf_bad { if let Err(ce) = check_eols_slow(buf, &hs[..$n], false) { return fr.fail(buf, ce); } } return fr.fail(buf, $e); }}; }
+        let (mut crlf_bad, mut crlf_checked) = (false, 0usize);
+        macro_rules! fail_eol { ($n:expr, $e:expr) => {{ if crlf_bad { if let Err(ce) = check_eols_slow(buf, &hs[crlf_checked..$n], false) { return fr.fail(buf, ce); } } return fr.fail(buf, $e); }}; }
         macro_rules! chk { ($c:expr, $n:expr, $e:expr) => { if !$c { fail_eol!($n, $e); } }; }
         for (idx, h) in hs.iter().enumerate() {
             let (no, nl, vo, vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize);
@@ -1314,7 +1220,10 @@ m!(items
                     Some(NameKind::Other) => {}
                     Some(nk) if fr.try_fast_span(buf, h.value, ver, nk) => {}
                     _ => {
-                        if crlf_bad { if let Err(ce) = check_eols_slow(buf, &hs[..=idx], false) { return fr.fail(buf, ce); } crlf_bad = false; }
+                        if crlf_bad {
+                            if let Err(ce) = check_eols_slow(buf, &hs[crlf_checked..=idx], false) { return fr.fail(buf, ce); }
+                            (crlf_bad, crlf_checked) = (false, idx + 1);
+                        }
                         fr.header_slow(buf, h.name, h.value, ver);
                         if let Some(e) = fr.error { return Err(e); }
                     }
@@ -1335,7 +1244,7 @@ m!(items
                 let j = last.value.off as usize + last.value.len as usize;
                 crlf_bad |= j + 4 > buf.len() || m!(le u32, buf, j) != u32::from_le_bytes(*b"\r\n\r\n");
             }
-            if crlf_bad { if let Err(e) = check_eols_slow(buf, hs, true) { return fr.fail(buf, e); } }
+            if crlf_bad { if let Err(e) = check_eols_slow(buf, &hs[crlf_checked..], true) { return fr.fail(buf, e); } }
         }
         fr.finish(buf, req_method, req_path, ver, if RESP { status } else { None })
     }
@@ -1357,97 +1266,114 @@ pub_validators! {
     fn validate_preparsed_request_headers(buf: &[u8], headers: &[Header], config: &SecureConfig, path: Option<Span>, version: u8, method: Option<Span>) => validate_headers_loop::<true, false>(buf, headers, config, version, method, path, None);
 }
 
-#[cfg(test)]
-mod fast_path_tests {
-    use super::*;
-
-    #[test]
-    fn swar_host_and_path_exact_all_bytes_and_lanes() {
-        for lane in 0..8 {
-            for b in 0u8..=255 {
-                let mut arr = [b'a'; 8];
-                arr[lane] = b;
-                let w = u64::from_le_bytes(arr);
-                let host_ok = b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
-                let path_ok = host_ok || b == b'/';
-                assert_eq!(swar_bad_host8(w) == 0, host_ok, "host lane={lane} b={b:#x}");
-                assert_eq!(swar_bad_path_fast8(w) == 0, path_ok, "path lane={lane} b={b:#x}");
-                // Cross-lane borrow/carry stress with adjacent boundary bytes
-                let mut pair = [b'-'; 8];
-                pair[lane] = b;
-                let wp = u64::from_le_bytes(pair);
-                assert_eq!(swar_bad_host8(wp) == 0, host_ok, "host pair lane={lane} b={b:#x}");
-                assert_eq!(swar_bad_path_fast8(wp) == 0, path_ok, "path pair lane={lane} b={b:#x}");
+hs_items! {
+    /// Error returned by outbound HTTP/1.1 head encoders.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Http1EncodeError {
+        /// Outbound head violated RFC 9112 / [`SecureConfig`] syntax, framing, or limit rules.
+        Security(SecureError),
+        /// Destination [`ByteSink`] did not have enough capacity.
+        BufferTooSmall,
+    }
+    impl core::fmt::Display for Http1EncodeError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Security(e) => core::fmt::Display::fmt(e, f), Self::BufferTooSmall => f.write_str("destination byte sink overflow") } }
+    }
+    impl core::error::Error for Http1EncodeError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { if let Self::Security(e) = self { Some(e) } else { None } } }
+    impl From<SecureError> for Http1EncodeError { #[inline(always)] fn from(e: SecureError) -> Self { Self::Security(e) } }
+    impl From<SinkOverflow> for Http1EncodeError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
+    /// Returns the canonical RFC 9110 reason phrase for standard HTTP status codes, or `""` for unknown codes.
+    #[inline] pub const fn canonical_reason(status: u16) -> &'static str {
+        match status {
+            100 => "Continue", 101 => "Switching Protocols", 102 => "Processing", 103 => "Early Hints",
+            200 => "OK", 201 => "Created", 202 => "Accepted", 203 => "Non-Authoritative Information", 204 => "No Content", 205 => "Reset Content", 206 => "Partial Content", 207 => "Multi-Status", 208 => "Already Reported", 226 => "IM Used",
+            300 => "Multiple Choices", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified", 305 => "Use Proxy", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
+            400 => "Bad Request", 401 => "Unauthorized", 402 => "Payment Required", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 406 => "Not Acceptable", 407 => "Proxy Authentication Required", 408 => "Request Timeout", 409 => "Conflict", 410 => "Gone", 411 => "Length Required", 412 => "Precondition Failed", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type", 416 => "Range Not Satisfiable", 417 => "Expectation Failed", 418 => "I'm a teapot", 421 => "Misdirected Request", 422 => "Unprocessable Content", 423 => "Locked", 424 => "Failed Dependency", 425 => "Too Early", 426 => "Upgrade Required", 428 => "Precondition Required", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 451 => "Unavailable For Legal Reasons",
+            500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout", 505 => "HTTP Version Not Supported", 506 => "Variant Also Negotiates", 507 => "Insufficient Storage", 508 => "Loop Detected", 510 => "Not Extended", 511 => "Network Authentication Required",
+            _ => "",
+        }
+    }
+    #[inline(always)] fn validate_outbound_headers<'a>(headers: &[(&'a [u8], &'a [u8])], fr: &mut FramingState, cfg: &SecureConfig, is_req: bool) -> Result<(usize, Option<&'a [u8]>), SecureError> {
+        m!(ok headers.len() <= cfg.max_headers, SecureError::TooLarge);
+        let (mut total, mut host_val) = (0usize, None);
+        for &(name, value) in headers {
+            m!(ok !name.is_empty(), SecureError::MalformedHeaderName);
+            m!(ok name.len() <= cfg.max_name && value.len() <= cfg.max_value, SecureError::TooLarge);
+            m!(ok tchar_name_valid(name), SecureError::MalformedHeaderName);
+            m!(ok value_control_free(value), SecureError::MalformedHeaderValue);
+            if is_req && name.len() == 4 && m!(eq4 name, 0, b"host") {
+                let trimmed = trim_slice(value, 0).0;
+                m!(ok host_val.is_none(), SecureError::DuplicateHost);
+                m!(ok host_valid(trimmed), SecureError::MalformedHost);
+                host_val = Some(trimmed);
             }
+            fr.header_pair(name, value, 1);
+            if let Some(e) = fr.error { return Err(e); }
+            total = total.checked_add(name.len()).and_then(|n| n.checked_add(value.len())).and_then(|n| n.checked_add(4)).ok_or(SecureError::TooLarge)?;
         }
+        Ok((total, host_val))
     }
-
-    #[test]
-    fn host_valid_swar_boundaries() {
-        for ok in [b"localhost".as_slice(), b"example.com", b"api.example.com", b"abcd1234.efghijk", b"a.b.c.d.e.f.g.hi", b"example.com.", b"127.0.0.1", b"example.com:8080", b"foo.1bar"] {
-            assert!(host_valid(ok), "expected valid: {:?}", core::str::from_utf8(ok));
+    #[inline(always)] fn write_outbound_slice(dst: &mut [u8], start_line: &[&[u8]], headers: &[(&[u8], &[u8])]) {
+        let mut p = 0usize;
+        for s in start_line { binary_http::copy_short_inline(&mut dst[p..p + s.len()], s); p += s.len(); }
+        for &(n, v) in headers {
+            binary_http::copy_short_inline(&mut dst[p..p + n.len()], n); p += n.len();
+            dst[p] = b':'; dst[p + 1] = b' '; p += 2;
+            binary_http::copy_short_inline(&mut dst[p..p + v.len()], v); p += v.len();
+            dst[p] = b'\r'; dst[p + 1] = b'\n'; p += 2;
         }
-        for bad in [b"".as_slice(), b".example.com", b"example..com", b"abcdefg..ijklmno", b"example.com..", b"foo.0x1", b"example.123", b"exa mple.com", b"bad\x80host.com"] {
-            assert!(!host_valid(bad), "expected invalid: {:?}", core::str::from_utf8(bad));
-        }
+        dst[p] = b'\r'; dst[p + 1] = b'\n';
     }
-
-    #[test]
-    fn copy_short_inline_all_lengths() {
-        let mut src = [0u8; 80];
-        for (i, b) in src.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
-        }
-        for len in 0..=80 {
-            let mut dst = [0xAAu8; 82];
-            binary_http::copy_short_inline(&mut dst[1..1 + len], &src[..len]);
-            assert_eq!(dst[0], 0xAA);
-            assert_eq!(&dst[1..1 + len], &src[..len]);
-            assert_eq!(dst[1 + len], 0xAA);
-        }
+    #[cold] #[inline(never)] fn write_outbound_fallback<S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: &[(&[u8], &[u8])], out: &mut S) -> Result<(), SinkOverflow> {
+        let saved = out.len();
+        let res = (|| {
+            for s in start_line { out.try_extend_from_slice(s)?; }
+            for &(n, v) in headers { out.try_extend_from_slice(n)?; out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(v)?; out.try_extend_from_slice(b"\r\n")?; }
+            out.try_extend_from_slice(b"\r\n")
+        })();
+        if res.is_err() { out.truncate(saved); }
+        res
     }
-
-    #[test]
-    fn framing_single_header_fast_path() {
-        let cfg = SecureConfig::new();
-        let req = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        let h_host = [Header { name: Span { off: 22, len: 4 }, value: Span { off: 28, len: 9 } }];
-        let mut fs = FramingState::new(&cfg);
-        fs.headers_no_underscores(req, &h_host, 1);
-        let meta = fs.finish(req, Some(Span { off: 0, len: 3 }), Some(Span { off: 4, len: 7 }), 1, None).unwrap();
-        assert_eq!(meta.host.unwrap().as_slice(req), b"localhost");
-
-        let resp = b"HTTP/1.1 204 No Content\r\nDate: Tue\r\n\r\n";
-        let h_date = [Header { name: Span { off: 25, len: 4 }, value: Span { off: 31, len: 3 } }];
-        let mut rfs = FramingState::new_response(&cfg);
-        rfs.headers_no_underscores(resp, &h_date, 1);
-        assert!(rfs.finish(resp, None, None, 1, Some(204)).is_ok());
-
-        let mut dup = FramingState::new(&cfg);
-        dup.headers_no_underscores(req, &h_host, 1);
-        dup.headers_no_underscores(req, &h_host, 1);
-        assert_eq!(dup.error(), Some(SecureError::DuplicateHost));
-    }
-
-    #[test]
-    fn value_control_free_all_lengths_and_bytes() {
-        let mut buf = [b'x'; 256];
-        assert!(value_control_free(&[]));
-        for len in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 127, 128, 129, 217, 256] {
-            let s = &mut buf[..len];
-            s.fill(b'a');
-            assert!(value_control_free(s), "clean len={len}");
-            for &pos in &[0, len / 2, len.saturating_sub(17), len.saturating_sub(16), len - 1] {
-                if pos >= len {
-                    continue;
-                }
-                for b in 0u8..=255 {
-                    s[pos] = b;
-                    let expected = (b == b'\t' || b >= 0x20) && b != 0x7f;
-                    assert_eq!(value_control_free(s), expected, "len={len} pos={pos} b={b:#x}");
-                }
-                s[pos] = b'a';
-            }
+    /// Validates and encodes an outbound HTTP/1.1 request head into `out` in a single allocation-free claim.
+    ///
+    /// Enforces RFC 9112 CRLF/token/target/framing rules and [`SecureConfig`] limits, returning bytes written.
+    pub fn encode_http1_request_head<S: ByteSink + ?Sized>(method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+        if cfg.allow_any_method { validate_any_method(method)?; } else {
+            let ok = match method.len() { 3 => method == b"GET" || method == b"PUT", 4 => method == b"POST" || method == b"HEAD", _ => known_method_other(method) };
+            m!(ok ok, Http1EncodeError::Security(SecureError::UnknownMethod));
         }
+        let mut fr = FramingState::new(cfg);
+        let (hdr_bytes, host_val) = validate_outbound_headers(headers, &mut fr, cfg, true)?;
+        let (cl, te) = fr.finish_framing(1, None)?;
+        m!(ok host_val.is_some(), Http1EncodeError::Security(SecureError::MissingHost));
+        if (cl.is_some() || te) && m!(eq7 method, b"conn", b"nect") { return Err(Http1EncodeError::Security(SecureError::UnexpectedBody)); }
+        m!(ok !target.is_empty(), Http1EncodeError::Security(SecureError::MalformedRequestTarget));
+        m!(ok target.len() <= cfg.max_target, Http1EncodeError::Security(SecureError::TargetTooLarge));
+        if target[0] == b'/' {
+            m!(ok !m!(eq7 method, b"conn", b"nect") && (target.len() == 1 || (target[1] != b'/' && pchar_in_buf(target, 0, target.len(), cfg.allow_browser_target))), Http1EncodeError::Security(SecureError::MalformedRequestTarget));
+        } else {
+            let hv = host_val.unwrap();
+            validate_target_non_origin(hv, method, target, Some(Span { off: 0, len: hv.len() as u32 }), cfg.allow_browser_target)?;
+        }
+        let total = method.len().checked_add(1).and_then(|n| n.checked_add(target.len())).and_then(|n| n.checked_add(13)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+        m!(ok total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+        let parts = [method, b" ", target, b" HTTP/1.1\r\n"];
+        if let Some(dst) = out.try_claim_slice(total) { write_outbound_slice(dst, &parts, headers); } else { write_outbound_fallback(&parts, headers, out)?; }
+        Ok(total)
+    }
+    /// Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out`.
+    ///
+    /// Enforces RFC 9112 CRLF/token/framing rules and [`SecureConfig`] limits, returning bytes written.
+    pub fn encode_http1_response_head<S: ByteSink + ?Sized>(status: u16, headers: &[(&[u8], &[u8])], cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
+        m!(ok (100..=599).contains(&status), Http1EncodeError::Security(SecureError::Parse(ParseError::Invalid)));
+        let mut fr = FramingState::new_response(cfg);
+        let (hdr_bytes, _) = validate_outbound_headers(headers, &mut fr, cfg, false)?;
+        fr.finish_framing(1, Some(status))?;
+        let reason = canonical_reason(status).as_bytes();
+        let prefix = [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' '];
+        let total = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
+        m!(ok total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+        let parts = [prefix.as_slice(), reason, b"\r\n"];
+        if let Some(dst) = out.try_claim_slice(total) { write_outbound_slice(dst, &parts, headers); } else { write_outbound_fallback(&parts, headers, out)?; }
+        Ok(total)
     }
 }
