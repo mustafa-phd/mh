@@ -56,27 +56,30 @@ compact_items! {
         };
     }
     #[doc(hidden)] #[macro_export] macro_rules! impl_body_policy {
-        ($cfg:ty, $err:ty, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, |$s4:ident, $nm:ident| $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr $(, ctl: $ctl:expr)? $(, crlf_line: |$sc:ident| $crlf_lim:expr)?) => {
+        ($cfg:ty, $err:ty, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, |$s4:ident, $nm:ident| $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr $(, ctl: $ctl:expr)? $(, crlf_line: |$sc:ident| $crlf_lim:expr)? $(, max_content: |$sm:ident| $max_c:expr)?) => {
             impl $crate::BodyPolicy for $cfg {
                 type Error = $err;
                 $(const CHECK_TRAILER_CTL: bool = $ctl;)?
+                #[inline(always)] fn max_body(&self) -> u64 { self.max_body }
                 #[inline(always)] fn limits(&self) -> (u64, usize, bool) { (self.max_body, self.max_extension, self.strict_crlf) }
                 #[inline(always)] fn total_budgets(&self) -> (usize, usize) { (self.max_total_ext_bytes, self.max_total_trailer_bytes) }
                 #[inline(always)] fn encode_error(err: &$err) -> u8 { err._to_u8() }
                 #[inline(always)] fn decode_error(code: u8) -> $err { <$err>::_from_u8(code).unwrap_or_else(|| <$err>::from($crate::BodyError::FramingConflict)) }
                 #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { (self.max_trailers, self.max_trailer_line) }
+                $(#[inline(always)] fn trailer_max_content(&self) -> usize { let $sm = self; $max_c })?
                 $(#[inline(always)] fn trailer_crlf_content_limit(&self) -> Option<usize> { let $sc = self; $crlf_lim })?
                 #[inline(always)] fn trailer_line(&self, $b: &[u8], $p: usize, $nc: usize) -> Result<Option<(usize, usize, usize)>, $err> { let $s1 = self; $trl }
                 #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize) -> $crate::FastTrailerScan {
-                    self.trailer_crlf_content_limit().map_or($crate::FastTrailerScan::Partial { pos, count: cnt, bytes: 0 }, |ml| $crate::scan_trailers_fast_with::<false, false, { Self::CHECK_TRAILER_CTL }, _, _>(buf, (pos, cnt, lim, rem_bytes), self.strict_crlf, (self.max_trailers, ml), |$nm| { let $s4 = self; $fast_ok }, |_| {}))
+                    self.trailer_crlf_content_limit().map_or($crate::FastTrailerScan::Partial { pos, count: cnt, bytes: 0 }, |ml| $crate::scan_trailers_fast_with::<false, { Self::CHECK_TRAILER_CTL }, _, _>(buf, (pos, cnt, lim, rem_bytes), self.strict_crlf, (self.max_trailers, ml), |$nm| { let $s4 = self; $fast_ok }, |_| {}))
                 }
-                #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize, on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> $crate::FastTrailerScan {
-                    self.trailer_crlf_content_limit().map_or($crate::FastTrailerScan::Partial { pos, count: cnt, bytes: 0 }, |ml| $crate::scan_trailers_fast_with::<false, true, { Self::CHECK_TRAILER_CTL }, _, _>(buf, (pos, cnt, lim, rem_bytes), self.strict_crlf, (self.max_trailers, ml), |$nm| { let $s4 = self; $fast_ok }, on_trl))
+                #[inline(always)] fn scan_trailers_fast_cb<'a, F: FnMut($crate::Trailer<'a>)>(&self, buf: &'a [u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize, on_trl: F) -> $crate::FastTrailerScan {
+                    self.trailer_crlf_content_limit().map_or($crate::FastTrailerScan::Partial { pos, count: cnt, bytes: 0 }, |ml| $crate::scan_trailers_fast_with::<true, { Self::CHECK_TRAILER_CTL }, _, _>(buf, (pos, cnt, lim, rem_bytes), self.strict_crlf, (self.max_trailers, ml), |$nm| { let $s4 = self; $fast_ok }, on_trl))
                 }
-                #[inline(always)] fn scan_standalone_trailers_cb<'a>(&self, raw: &'a [u8], on_trl: &mut dyn FnMut($crate::Trailer<'a>)) -> (usize, usize) {
+                #[inline(always)] fn scan_standalone_trailers_cb<'a, F: FnMut($crate::Trailer<'a>)>(&self, raw: &'a [u8], on_trl: F) -> (usize, usize) {
                     self.trailer_crlf_content_limit().map_or((0, 0), |ml| $crate::scan_standalone_trailers_fast::<true, { Self::CHECK_TRAILER_CTL }, _, _>(raw, self.strict_crlf, (self.max_trailers, ml, self.max_total_trailer_bytes), |$nm| { let $s4 = self; $fast_ok }, on_trl))
                 }
-                #[inline] fn framing_and_keep_alive_from_request_headers<'a, I: IntoIterator<Item: $crate::IntoHeaderPair<'a>>>(&self, $h1: I, $v1: u8) -> Result<($crate::Framing, bool), $err> { let $s2 = self; $req }
+                #[inline] fn framing_keep_alive_and_expect_from_request_headers<'a, I: IntoIterator<Item: $crate::IntoHeaderPair<'a>>>(&self, $h1: I, $v1: u8) -> Result<($crate::Framing, bool, bool), $err> { let $s2 = self; $req }
+                #[inline] fn framing_and_keep_alive_from_request_headers<'a, I: IntoIterator<Item: $crate::IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<($crate::Framing, bool), $err> { self.framing_keep_alive_and_expect_from_request_headers(headers, version).map(|(f, ka, _)| (f, ka)) }
                 #[inline] fn framing_and_keep_alive_from_response_headers<'a, I: IntoIterator<Item: $crate::IntoHeaderPair<'a>>>(&self, $h2: I, $v2: u8, $code: u16, $m: $crate::RequestMethod) -> Result<($crate::Framing, bool), $err> { let $s3 = self; $resp }
             }
         };
@@ -94,7 +97,7 @@ compact_items! {
 
 /// Zero-copy, `no_std`, safe outbound HTTP/1.1 body encoders targeting any [`ByteSink`].
 pub mod encode {
-    use marbhttp_header_secure::{bail_if, compact_items, value_control_free, ByteSink, SinkOverflow, SliceSink};
+    use marbhttp_header_secure::{bail_if, binary_http::write_atomic, compact_items, value_control_free, ByteSink, SinkOverflow, SliceSink};
 
     use crate::{response_has_no_body, Framing, RequestMethod, SizeHint};
 
@@ -185,8 +188,6 @@ pub mod encode {
             bail_if!(version > 1 || (chunked && (version == 0 || content_length.is_some())), EncodeError::InvalidFraming);
             Ok(if chunked { Framing::Chunked } else if let Some(n) = content_length { Framing::ContentLength(n) } else { Framing::NoBody })
         }
-        #[inline(always)] fn write_atomic<S: ByteSink + ?Sized, T, E>(out: &mut S, f: impl FnOnce(&mut S) -> Result<T, E>) -> Result<T, E> { let start = out.len(); let res = f(out); if res.is_err() { out.truncate(start); } res }
-
         #[doc = "Writes a single HTTP/1.1 chunk (`<hex-len>\\r\\n<data>\\r\\n`) into `out` (`Ok(0)` when empty)."] #[inline] pub fn encode_chunk<S: ByteSink + ?Sized>(data: &[u8], out: &mut S) -> Result<usize, EncodeError> {
             let len = data.len();
             if len == 0 { return Ok(0); }
@@ -197,7 +198,7 @@ pub mod encode {
                 dst[..hs.len()].copy_from_slice(hs); dst[hs.len()..hs.len() + len].copy_from_slice(data); (dst[total - 2], dst[total - 1]) = (b'\r', b'\n');
                 return Ok(total);
             }
-            write_atomic(out, |out| { out.reserve(total); for s in [hs, data, b"\r\n"] { out.try_extend_from_slice(s)?; } Ok(total) })
+            write_atomic(out, |out| { out.reserve(total); for s in [hs, data, b"\r\n"] { out.try_extend_from_slice(s)?; } Ok(()) })
         }
         #[doc = "Writes the terminating empty chunk (`0\\r\\n\\r\\n`) with no trailers into `out`."] #[inline] pub fn encode_chunk_end<S: ByteSink + ?Sized>(out: &mut S) -> Result<usize, EncodeError> { out.try_extend_from_slice(b"0\r\n\r\n")?; Ok(5) }
 
@@ -206,7 +207,6 @@ pub mod encode {
         ) -> Result<usize, EncodeError> {
             let mut iter = trailers.into_iter();
             let Some(first) = iter.next() else { return encode_chunk_end(out) };
-            let start = out.len();
             write_atomic(out, |out| {
                 out.reserve(32);
                 out.try_extend_from_slice(b"0\r\n")?;
@@ -214,17 +214,10 @@ pub mod encode {
                 for (i, (name, value)) in core::iter::once(first).chain(iter).enumerate() {
                     let line_len = validate_outbound_trailer(i + 1, &mut total_bytes, name, value, &mut check)?;
                     if let Some(dst) = out.try_claim_slice(line_len) {
-                        let nl = name.len();
-                        dst[..nl].copy_from_slice(name);
-                        dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value);
-                        (dst[nl], dst[nl + 1], dst[line_len - 2], dst[line_len - 1]) = (b':', b' ', b'\r', b'\n');
-                    } else {
-                        out.reserve(line_len.saturating_add(2));
-                        for s in [name, b": ".as_slice(), value, b"\r\n".as_slice()] { out.try_extend_from_slice(s)?; }
-                    }
+                        let nl = name.len(); dst[..nl].copy_from_slice(name); dst[nl + 2..nl + 2 + value.len()].copy_from_slice(value); (dst[nl], dst[nl + 1], dst[line_len - 2], dst[line_len - 1]) = (b':', b' ', b'\r', b'\n');
+                    } else { out.reserve(line_len.saturating_add(2)); for s in [name, b": ".as_slice(), value, b"\r\n".as_slice()] { out.try_extend_from_slice(s)?; } }
                 }
-                out.try_extend_from_slice(b"\r\n")?;
-                Ok(out.len() - start)
+                out.try_extend_from_slice(b"\r\n")?; Ok(())
             })
         }
 
@@ -249,52 +242,51 @@ pub mod encode {
                 for p in &mut self.parts {
                     if p.is_empty() { continue; }
                     if out.try_extend_from_slice(p).is_ok() { (written, *p) = (written + p.len(), b""); continue; }
-                    let mut pushed = 0usize;
-                    while pushed < p.len() && out.try_push(p[pushed]).is_ok() { pushed += 1; }
-                    *p = &p[pushed..];
-                    return written + pushed;
+                    let mut pushed = 0usize; while pushed < p.len() && out.try_push(p[pushed]).is_ok() { pushed += 1; }
+                    *p = &p[pushed..]; return written + pushed;
                 }
                 written
             }
         }
 
+        const RT_FINISHED: u8 = 1; const RT_VALIDATED: u8 = 2;
         #[doc = "Resumable, zero-allocation outbound chunked trailer encoder for fixed/small-buffer sinks and vectored I/O."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ResumableTrailerEncoder<'a, P = ()> {
-            trailers: &'a [(&'a [u8], &'a [u8])], index: usize, total_bytes: usize, wire_written: u64, current: VectoredTrailer<'a>, finished: bool, policy: P,
+            trailers: &'a [(&'a [u8], &'a [u8])], index: usize, total_bytes: usize, wire_written: u64, current: VectoredTrailer<'a>, flags: u8, policy: P,
         }
         impl<'a> ResumableTrailerEncoder<'a, ()> { #[doc = "Creates a new resumable outbound trailer encoder over `trailers` with default syntax validation."] #[inline(always)] pub const fn new(trailers: &'a [(&'a [u8], &'a [u8])]) -> Self { Self::with_policy(trailers, ()) } }
         impl<'a, P: EncodePolicy> ResumableTrailerEncoder<'a, P> {
-            #[doc = "Creates a new resumable outbound trailer encoder over `trailers` enforcing `policy`."] #[inline(always)] pub const fn with_policy(trailers: &'a [(&'a [u8], &'a [u8])], policy: P) -> Self { Self { trailers, index: 0, total_bytes: 0, wire_written: 0, current: VectoredTrailer::empty(), finished: false, policy } }
-            #[doc = "Returns `true` once the terminating `0\\r\\n...\\r\\n` trailer block has been fully emitted."] #[inline(always)] pub const fn is_finished(&self) -> bool { self.finished }
+            #[doc = "Creates a new resumable outbound trailer encoder over `trailers` enforcing `policy`."] #[inline(always)] pub const fn with_policy(trailers: &'a [(&'a [u8], &'a [u8])], policy: P) -> Self { Self { trailers, index: 0, total_bytes: 0, wire_written: 0, current: VectoredTrailer::empty(), flags: 0, policy } }
+            #[doc = "Returns `true` once the terminating `0\\r\\n...\\r\\n` trailer block has been fully emitted."] #[inline(always)] pub const fn is_finished(&self) -> bool { (self.flags & RT_FINISHED) != 0 }
             #[doc = "Returns total wire bytes written so far by [`Self::step`] / [`Self::write_to`]."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
+            #[inline] fn validate_all(&mut self) -> Result<(), EncodeError> {
+                let (mut tb, p) = (0usize, self.policy);
+                for (i, &(n, v)) in self.trailers.iter().enumerate() { validate_outbound_trailer(i + 1, &mut tb, n, v, &mut |c, t, nm, vl, us| p.check_trailer(c, t, nm, vl, us))?; }
+                (self.total_bytes, self.flags) = (tb, self.flags | RT_VALIDATED); Ok(())
+            }
             #[inline] fn load_next(&mut self) -> Result<bool, EncodeError> {
                 if !self.current.is_empty() { return Ok(true); }
-                if self.finished { return Ok(false); }
+                if self.is_finished() { return Ok(false); }
+                if (self.flags & RT_VALIDATED) == 0 { self.validate_all()?; }
                 if self.trailers.is_empty() { (self.current, self.index) = (VectoredTrailer::literal(b"0\r\n\r\n"), 1); return Ok(true); }
-                if self.index >= self.trailers.len() { self.finished = true; return Ok(false); }
-                let ((name, value), p) = (self.trailers[self.index], self.policy);
-                validate_outbound_trailer(self.index + 1, &mut self.total_bytes, name, value, &mut |n, tb, nm, v, us| p.check_trailer(n, tb, nm, v, us))?;
-                let (prefix, suffix) = (if self.index == 0 { b"0\r\n".as_slice() } else { b"".as_slice() }, if self.index + 1 == self.trailers.len() { b"\r\n\r\n".as_slice() } else { b"\r\n".as_slice() });
-                (self.index, self.current) = (self.index + 1, VectoredTrailer::line(prefix, name, value, suffix));
-                Ok(true)
+                if self.index >= self.trailers.len() { self.flags |= RT_FINISHED; return Ok(false); }
+                let ((n, v), pre, suf) = (self.trailers[self.index], if self.index == 0 { b"0\r\n".as_slice() } else { b"".as_slice() }, if self.index + 1 == self.trailers.len() { b"\r\n\r\n".as_slice() } else { b"\r\n".as_slice() });
+                (self.index, self.current) = (self.index + 1, VectoredTrailer::line(pre, n, v, suf)); Ok(true)
             }
             #[doc = "Returns the next validated [`VectoredTrailer`] frame, or `Ok(None)` when finished."] #[inline] pub fn next_vectored(&mut self) -> Result<Option<VectoredTrailer<'a>>, EncodeError> {
                 if !self.load_next()? { return Ok(None); }
-                let frame = self.current;
-                (self.current, self.wire_written) = (VectoredTrailer::empty(), self.wire_written.saturating_add(frame.wire_len() as u64));
-                if self.index >= self.trailers.len() { self.finished = true; }
-                Ok(Some(frame))
+                let f = self.current; (self.current, self.wire_written) = (VectoredTrailer::empty(), self.wire_written.saturating_add(f.wire_len() as u64));
+                if self.index >= self.trailers.len() { self.flags |= RT_FINISHED; } Ok(Some(f))
             }
             #[doc = "Streams validated trailer bytes incrementally into `out` without failing on small sinks."] #[inline] pub fn step<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EncodeError> {
                 let mut total = 0usize;
                 while self.load_next()? {
-                    let n = self.current.write_partial(out);
-                    (total, self.wire_written) = (total + n, self.wire_written.saturating_add(n as u64));
+                    let n = self.current.write_partial(out); (total, self.wire_written) = (total + n, self.wire_written.saturating_add(n as u64));
                     if !self.current.is_empty() { return Ok(total); }
-                    if self.index >= self.trailers.len() { self.finished = true; return Ok(total); }
+                    if self.index >= self.trailers.len() { self.flags |= RT_FINISHED; return Ok(total); }
                 }
                 Ok(total)
             }
-            #[doc = "Streams validated trailer bytes incrementally into `dst`, returning bytes written."] #[inline] pub fn write_to(&mut self, dst: &mut [u8]) -> Result<usize, EncodeError> { if dst.is_empty() { Ok(0) } else { self.step(&mut SliceSink::new(dst)) } }
+            #[doc = "Streams validated trailer bytes incrementally into `dst`, returning bytes written."] #[inline] pub fn write_to(&mut self, dst: &mut [u8]) -> Result<usize, EncodeError> { self.step(&mut SliceSink::new(dst)) }
         }
 
         #[doc(hidden)] pub trait EncodePolicy: Copy { #[doc = "Validates one outbound trailer `(count, total_bytes, name, value, has_underscore)` after syntax checks."] fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError>; }
@@ -375,34 +367,24 @@ pub mod encode {
                     I::NoBody if !payload.is_empty() => return Err(EncodeError::LengthOverflow),
                     I::NoBody => VectoredChunk::raw(b""),
                     I::ContentLength(enc) => {
-                        let len = payload.len() as u64;
-                        bail_if!(len > enc.remaining, EncodeError::LengthOverflow);
-                        bail_if!(is_final && len < enc.remaining, EncodeError::IncompleteBody);
-                        (enc.remaining, enc.written) = (enc.remaining - len, enc.written + len);
-                        VectoredChunk::raw(payload)
+                        let len = payload.len() as u64; bail_if!(len > enc.remaining, EncodeError::LengthOverflow); bail_if!(is_final && len < enc.remaining, EncodeError::IncompleteBody);
+                        (enc.remaining, enc.written) = (enc.remaining - len, enc.written + len); VectoredChunk::raw(payload)
                     }
                     I::CloseDelimited(w) => { *w += payload.len() as u64; VectoredChunk::raw(payload) }
                 };
-                self.finished |= is_final;
-                Ok(frame)
+                self.finished |= is_final; Ok(frame)
             }
             #[doc = "Writes `data` into `out` according to the active [`Framing`] mode, returning wire bytes written."] #[inline(always)] pub fn write<S: ByteSink + ?Sized>(&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError> {
-                use BodyEncoderInner as I;
-                bail_if!(self.finished, EncodeError::AlreadyFinished);
+                use BodyEncoderInner as I; bail_if!(self.finished, EncodeError::AlreadyFinished);
                 match &mut self.inner {
-                    I::NoBody if !data.is_empty() => Err(EncodeError::LengthOverflow),
-                    I::NoBody => Ok(0),
-                    I::ContentLength(enc) => enc.write(data, out),
-                    I::Chunked(c) => c.write_chunk(data, out),
+                    I::NoBody if !data.is_empty() => Err(EncodeError::LengthOverflow), I::NoBody => Ok(0), I::ContentLength(enc) => enc.write(data, out), I::Chunked(c) => c.write_chunk(data, out),
                     I::CloseDelimited(w) => { if !data.is_empty() { out.try_extend_from_slice(data)?; *w += data.len() as u64; } Ok(data.len()) }
                 }
             }
             #[doc = "Finishes the body (writing `0\\r\\n\\r\\n` for chunked, or checking `Content-Length` completion)."] #[inline(always)] pub fn finish<S: ByteSink + ?Sized>(&mut self, out: &mut S) -> Result<usize, EncodeError> {
-                use BodyEncoderInner as I;
-                bail_if!(self.finished, EncodeError::AlreadyFinished);
+                use BodyEncoderInner as I; bail_if!(self.finished, EncodeError::AlreadyFinished);
                 let n = match &mut self.inner { I::Chunked(c) => c.finish(out)?, I::ContentLength(enc) => enc.finish().map(|()| 0)?, I::NoBody | I::CloseDelimited(_) => 0 };
-                self.finished = true;
-                Ok(n)
+                self.finished = true; Ok(n)
             }
             #[doc(hidden)] #[inline(always)] pub fn finish_with_trailers_checked<'a, S: ByteSink + ?Sized, F: FnMut(usize, usize, &[u8], &[u8], bool) -> Result<(), EncodeError>>(&mut self, trailers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, out: &mut S, check: F) -> Result<usize, EncodeError> {
                 bail_if!(self.finished, EncodeError::AlreadyFinished);
@@ -525,7 +507,7 @@ impl_body_policy!(
     BodyError,
     |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) },
     |_s, _n| true,
-    |s, headers, version| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body),
+    |s, headers, version| framing_keep_alive_expect_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body),
     |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_and_keep_alive_from_pairs(
         headers.into_iter().map(|h| Ok(h.into_header_pair())),
         version,
@@ -571,22 +553,18 @@ define_chunked_wrapper!(
     /// Stateful, zero-allocation, safe in-place chunked decoder compacting payloads to `&buf[..written]`.
     InPlaceChunkedDecoder {
         #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]`."] #[inline] pub fn step(&mut self, buf: &mut [u8]) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with(buf, &self.config) }
+        #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]` and delivering complete trailer lines incrementally to `on_trailer` with constant memory."]
+        #[inline] pub fn step_with_trailers<F: FnMut(Trailer<'_>)>(&mut self, buf: &mut [u8], on_trailer: F) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with_trailers(buf, &self.config, on_trailer) }
     }
 );
-
-macro_rules! body_inner_getters {
-    ($s:ident; $($name:ident() -> $t:ty : $doc:literal => ($nb:expr, |$c:pat_param| $cl:expr, |$ch:pat_param| $chk:expr, |$cd:pat_param| $cls:expr);)*) => {
-        $(#[doc = $doc] #[inline(always)] pub fn $name(&$s) -> $t {
-            match &$s.inner { BodyDecoderInner::NoBody => $nb, BodyDecoderInner::ContentLength($c) => $cl, BodyDecoderInner::Chunked($ch) => $chk, BodyDecoderInner::CloseDelimited($cd) => $cls }
-        })*
-    };
-}
 
 compact_items! {
     #[doc(hidden)] pub const SWAR_LO: u64 = 0x0101_0101_0101_0101;
     const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E;
     #[doc(hidden)] pub const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+    const SWAR_0X60: u64 = 0x6060_6060_6060_6060;
     const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
+    #[doc(hidden)] pub const TCHAR_NO_UNDERSCORE: [bool; 256] = { let mut t = TE_TOKEN_CHARS; t[b'_' as usize] = false; t };
     const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n");
     const CRLF2_U32: u32 = u32::from_le_bytes(*b"\r\n\r\n");
     const UNBOUNDED_FRAMING_CFG: BodyConfig = BodyConfig::new().with_max_body(u64::MAX);
@@ -605,7 +583,7 @@ compact_items! {
         match s { [b0, b1, ..] => u16::from_le_bytes([*b0, *b1]) == CRLF_U16, _ => false }
     }
     /// Returns a bitmask with `0x80` in each byte lane that is NOT in `[A-Za-z0-9-]`.
-    #[doc(hidden)] #[inline(always)] pub const fn swar_not_alnum_hyphen(w: u64) -> u64 {
+    #[inline(always)] const fn swar_not_alnum_hyphen(w: u64) -> u64 {
         let (hi, x) = (w & SWAR_HI, w & !SWAR_HI);
         let lo = x | 0x2020_2020_2020_2020;
         let is_alpha = (lo | SWAR_HI).wrapping_sub(0x6161_6161_6161_6161) & !lo.wrapping_add(0x0505_0505_0505_0505);
@@ -624,20 +602,14 @@ compact_items! {
     }
     /// Validates a non-empty RFC 9110 `tchar` header/trailer name, returning `Some(has_underscore)`.
     #[doc(hidden)] #[inline(always)] pub fn validate_token_name(name: &[u8]) -> Option<bool> {
-        let len = name.len();
-        if len == 0 { return None; }
+        let len = name.len(); if len == 0 { return None; }
         if len >= 8 {
             if len > 16 { return validate_token_name_long(name); }
             let e = len - 8;
-            let bad = swar_not_alnum_hyphen(u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]]))
-                | swar_not_alnum_hyphen(u64::from_le_bytes([name[e], name[e + 1], name[e + 2], name[e + 3], name[e + 4], name[e + 5], name[e + 6], name[e + 7]]));
+            let bad = swar_not_alnum_hyphen(u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]])) | swar_not_alnum_hyphen(u64::from_le_bytes([name[e], name[e + 1], name[e + 2], name[e + 3], name[e + 4], name[e + 5], name[e + 6], name[e + 7]]));
             return if bad == 0 { Some(false) } else { validate_token_name_slow(name) };
         }
-        if len >= 4 {
-            let e = len - 4;
-            let w = u64::from_le_bytes([name[0], name[1], name[2], name[3], name[e], name[e + 1], name[e + 2], name[e + 3]]);
-            return if swar_not_alnum_hyphen(w) == 0 { Some(false) } else { validate_token_name_slow(name) };
-        }
+        if len >= 4 { let e = len - 4; return if swar_not_alnum_hyphen(u64::from_le_bytes([name[0], name[1], name[2], name[3], name[e], name[e + 1], name[e + 2], name[e + 3]])) == 0 { Some(false) } else { validate_token_name_slow(name) }; }
         validate_token_name_slow(name)
     }
 
@@ -648,7 +620,7 @@ compact_items! {
         #[doc = "Returns any unconsumed pipelined bytes following the decoded body in `b`."] #[inline(always)] pub fn remaining<'a>(&self, b: &'a [u8]) -> &'a [u8] { &b[self.consumed..] }
     }
 
-    #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum ChunkPullState { Size, SizeCont, Data, DataCrlf, Trailers, Done, Errored }
+    #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum ChunkPullState { Size, SizeCont, Data, DataCrlf, Trailers, Done, Errored, Fixed }
 
     #[doc = "Converts a header item (`(&[u8], &[u8])`, `&(&[u8], &[u8])`, `(&str, &[u8])`, or `&(&str, &[u8])`) into a raw `(name, value)` byte-slice pair."]
     pub trait IntoHeaderPair<'a> { #[doc = "Returns the `(name, value)` byte slices for this header."] fn into_header_pair(self) -> (&'a [u8], &'a [u8]); }
@@ -658,7 +630,7 @@ compact_items! {
     impl<'a> IntoHeaderPair<'a> for &(&'a str, &'a [u8]) { #[inline(always)] fn into_header_pair(self) -> (&'a [u8], &'a [u8]) { (self.0.as_bytes(), self.1) } }
 
     #[doc(hidden)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum FastTrailerScan {
-        #[doc = "Complete trailer block."] Complete { #[doc = "End."] end: usize, #[doc = "Consumed."] consumed: usize, #[doc = "Count."] count: usize, #[doc = "Bytes."] bytes: usize },
+        #[doc = "Complete trailer block."] Complete { #[doc = "End."] end: usize, #[doc = "Consumed."] consumed: usize },
         #[doc = "Partial progress."] Partial { #[doc = "Pos."] pos: usize, #[doc = "Count."] count: usize, #[doc = "Bytes."] bytes: usize },
     }
 
@@ -669,8 +641,14 @@ compact_items! {
         #[doc = "Returns `(max_body, max_extension, strict_crlf)` limits for chunk decoding."] fn limits(&self) -> (u64, usize, bool);
         #[doc = "Returns `(max_total_ext_bytes, max_total_trailer_bytes)` cumulative body budgets."] #[inline(always)] fn total_budgets(&self) -> (usize, usize) { (usize::MAX, usize::MAX) }
         #[doc = "Returns `(max_trailers, max_trailer_line)` limits for incremental trailer scanning."] #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { (usize::MAX, usize::MAX) }
+        #[doc(hidden)] #[inline(always)] fn trailer_max_content(&self) -> usize { self.trailer_limits().1 }
         #[doc(hidden)] #[inline(always)] fn trailer_crlf_content_limit(&self) -> Option<usize> { Some(self.trailer_limits().1) }
         #[doc = "Scans and validates one trailer line starting at `buf[pos..]` with 1-based trailer index `next_count`."] fn trailer_line(&self, buf: &[u8], pos: usize, next_count: usize) -> Result<Option<(usize, usize, usize)>, Self::Error>;
+        #[doc = "Decides request body framing, authoritative RFC 9112 keep-alive, and `Expect: 100-continue` flag from header pairs under this policy."]
+        #[inline] fn framing_keep_alive_and_expect_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool, bool), Self::Error> {
+            let (f, ka) = self.framing_and_keep_alive_from_request_headers(headers, version)?;
+            Ok((f, ka, false))
+        }
         #[doc = "Decides request body framing and authoritative RFC 9112 keep-alive from header pairs under this policy."]
         #[inline] fn framing_and_keep_alive_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool), Self::Error> { Ok((self.framing_from_request_headers(headers, version)?, version >= 1)) }
         #[doc = "Decides response body framing and authoritative RFC 9112 keep-alive from header pairs, status `code`, and `method` under this policy."]
@@ -685,92 +663,94 @@ compact_items! {
             self.trailer_line(raw, pos, next_count)?.map_or_else(|| Err(Self::Error::from(BE::MalformedTrailer)), |(c, e, a)| Ok((Trailer { name: &raw[pos..pos + c], value: trim_ows(&raw[pos + c + 1..e]) }, a)))
         }
         #[doc = "Optional pure-safe SWAR fast path to validate a trailer block starting at `buf[pos..]`."] #[inline(always)] fn scan_trailers_fast(&self, _buf: &[u8], pos: usize, cnt: usize, _lim: usize, _rem_bytes: usize) -> FastTrailerScan { FastTrailerScan::Partial { pos, count: cnt, bytes: 0 } }
-        #[doc = "Optional pure-safe SWAR fast path validating a trailer block and delivering parsed trailers to `on_trl`."] #[inline(always)] fn scan_trailers_fast_cb<'a>(&self, _buf: &'a [u8], pos: usize, cnt: usize, _lim: usize, _rem_bytes: usize, _on_trl: &mut dyn FnMut(Trailer<'a>)) -> FastTrailerScan { FastTrailerScan::Partial { pos, count: cnt, bytes: 0 } }
+        #[doc = "Optional pure-safe SWAR fast path validating a trailer block and delivering parsed trailers to `on_trl`."] #[inline(always)] fn scan_trailers_fast_cb<'a, F: FnMut(Trailer<'a>)>(&self, _buf: &'a [u8], pos: usize, cnt: usize, _lim: usize, _rem_bytes: usize, _on_trl: F) -> FastTrailerScan { FastTrailerScan::Partial { pos, count: cnt, bytes: 0 } }
         #[doc(hidden)] const CHECK_TRAILER_CTL: bool = false;
-        #[doc(hidden)] #[inline(always)] fn scan_standalone_trailers_cb<'a>(&self, _raw: &'a [u8], _on_trl: &mut dyn FnMut(Trailer<'a>)) -> (usize, usize) { (0, 0) }
+        #[doc(hidden)] #[inline(always)] fn scan_standalone_trailers_cb<'a, F: FnMut(Trailer<'a>)>(&self, _raw: &'a [u8], _on_trl: F) -> (usize, usize) { (0, 0) }
         #[doc(hidden)] #[inline(always)] fn encode_error(_err: &Self::Error) -> u8 { BE::MalformedTrailer as u8 }
         #[doc(hidden)] #[inline(always)] fn decode_error(code: u8) -> Self::Error { Self::Error::from(BE::_from_u8(code).unwrap_or(BE::FramingConflict)) }
     }
 
-    /// Pure-safe SWAR / leaf-vectorized trailer fast-path returning either complete block or partial progress without rescanning.
-    #[doc(hidden)] #[inline(always)] pub fn scan_trailers_fast_with<'a, const STANDALONE: bool, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(
+    #[inline(always)] fn mask32(c: &[u8; 32], f: impl Fn(u8) -> bool) -> u32 { let (mut m, mut i) = (0u32, 0); while i < 32 { m |= u32::from(f(c[i])) << i; i += 1; } m }
+    #[inline(always)] fn mask16(c: &[u8; 16], f: impl Fn(u8) -> bool) -> u16 { let (mut m, mut i) = (0u16, 0); while i < 16 { m |= u16::from(f(c[i])) << i; i += 1; } m }
+    #[inline(always)] fn find_simd_swar(s: &[u8], f: impl Fn(u8) -> bool + Copy, mut swar: impl FnMut(u64) -> u64) -> usize {
+        let (mut base, (c32, r32)) = (0usize, s.as_chunks::<32>());
+        for c in c32 { let m = mask32(c, f); if m != 0 { return base + m.trailing_zeros() as usize; } base += 32; }
+        let (c16, r16) = r32.as_chunks::<16>();
+        if let Some(c) = c16.first() { let m = mask16(c, f); if m != 0 { return base + m.trailing_zeros() as usize; } base += 16; }
+        if let Some(c) = r16.as_chunks::<8>().0.first() { let m = swar(u64::from_le_bytes(*c)); if m != 0 { return base + (m.trailing_zeros() >> 3) as usize; } base += 8; }
+        base
+    }
+    #[inline(always)] fn find_colon_simd(s: &[u8]) -> usize {
+        let ((chunks, rem), mut base) = (s.as_chunks::<16>(), 0usize);
+        for c in chunks { let m = mask16(c, |b| b == b':'); if m != 0 { return base + m.trailing_zeros() as usize; } base += 16; }
+        for (j, &b) in rem.iter().enumerate() { if b == b':' { return base + j; } }
+        usize::MAX
+    }
+    #[doc(hidden)] #[inline(always)] pub fn scan_trl_val_ctl(v: &[u8]) -> usize {
+        let swar_ctl = |w: u64| (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI;
+        let mut i = find_simd_swar(v, |b| (b < 0x20) | (b == 0x7F), swar_ctl);
+        while i < v.len() {
+            match v[i] {
+                b'\r' | b'\n' => return i,
+                b'\t' | 0x80..=0xFF => { i += 1; if v.len() - i >= 8 { i += find_simd_swar(&v[i..], |b| (b < 0x20) | (b == 0x7F), swar_ctl); } }
+                _ => return usize::MAX,
+            }
+        }
+        usize::MAX
+    }
+    #[inline(always)] fn scan_one_trailer_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize) -> Option<(usize, usize)> {
+        let eol = if CHECK_CTL { scan_trl_val_ctl(rem) } else { scan_bytes_swar::<false>(rem) };
+        if eol == usize::MAX || eol > max_line || !starts_with_crlf(&rem[eol..]) { return None; }
+        let col = find_colon_simd(&rem[..eol]);
+        if col == usize::MAX || col == 0 || (CHECK_CTL && validate_token_name(&rem[..col]) != Some(false)) { return None; }
+        Some((col, eol))
+    }
+
+    /// Single-pass pure-safe SIMD+SWAR trailer fast-path returning either complete block or partial progress without rescanning or rolling back valid lines.
+    #[doc(hidden)] #[inline(always)] pub fn scan_trailers_fast_with<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(
         buf: &'a [u8], (pos, cnt, lim, rem_bytes): (usize, usize, usize, usize), strict_crlf: bool, (max_trailers, max_line): (usize, usize), mut check_name: F, mut on_trl: T,
     ) -> FastTrailerScan {
-        if STANDALONE && (!strict_crlf || buf.is_empty() || buf.len() > rem_bytes || (CHECK_CTL && !all_trailer_bytes_ctl_free(buf))) {
-            return FastTrailerScan::Partial { pos: 0, count: 0, bytes: 0 };
-        }
         let Some(s) = strict_crlf.then(|| buf.get(pos..)).flatten() else { return FastTrailerScan::Partial { pos, count: cnt, bytes: 0 }; };
         let (max_consumed, mut cur, mut count) = (lim.saturating_sub(pos), 0usize, cnt);
         while cur < s.len() {
             let rem = &s[cur..];
-            if !STANDALONE && starts_with_crlf(rem) {
-                let c = cur + 2;
-                if c < max_consumed {
-                    if CHECK_CTL && !HAS_CB && !all_trailer_bytes_ctl_free(&s[..cur]) { return FastTrailerScan::Partial { pos, count: cnt, bytes: 0 }; }
-                    return FastTrailerScan::Complete { end: pos + cur, consumed: pos + c, count, bytes: cur };
-                }
-                break;
-            }
-            let eol = find_eol_simd(rem);
-            if eol == usize::MAX || eol > max_line || !starts_with_crlf(&rem[eol..]) { break; }
+            if starts_with_crlf(rem) { let c = cur + 2; if c < max_consumed { return FastTrailerScan::Complete { end: pos + cur, consumed: pos + c }; } break; }
+            let Some((col, eol)) = scan_one_trailer_fast::<CHECK_CTL>(rem, max_line) else { break };
             let line_len = eol + 2;
-            if (!STANDALONE && (cur + line_len >= max_consumed || cur + line_len > rem_bytes)) || count >= max_trailers { break; }
-            let col = find_colon_simd(&rem[..eol]);
-            if col == usize::MAX || col == 0 { break; }
-            let (name, val) = (&rem[..col], &rem[col + 1..eol]);
-            if (CHECK_CTL && (validate_token_name(name) != Some(false) || (!STANDALONE && HAS_CB && !all_trailer_bytes_ctl_free(val)))) || !check_name(name) { break; }
-            count += 1;
-            if HAS_CB { on_trl(Trailer { name, value: trim_ows(val) }); }
-            cur += line_len;
-        }
-        if !STANDALONE && CHECK_CTL && !HAS_CB && cur > 0 && !all_trailer_bytes_ctl_free(&s[..cur]) {
-            return FastTrailerScan::Partial { pos, count: cnt, bytes: 0 };
+            if cur + line_len >= max_consumed || cur + line_len > rem_bytes || count >= max_trailers || !check_name(&rem[..col]) { break; }
+            count += 1; if HAS_CB { on_trl(Trailer { name: &rem[..col], value: trim_ows(&rem[col + 1..eol]) }); } cur += line_len;
         }
         FastTrailerScan::Partial { pos: pos + cur, count, bytes: cur }
     }
-    #[inline(always)] fn mask_eol32(c: &[u8; 32]) -> u32 { let (mut m, mut i) = (0u32, 0); while i < 32 { m |= u32::from((c[i] == b'\r') | (c[i] == b'\n')) << i; i += 1; } m }
-    #[inline(always)] fn mask_eol16(c: &[u8; 16]) -> u16 { let (mut m, mut i) = (0u16, 0); while i < 16 { m |= u16::from((c[i] == b'\r') | (c[i] == b'\n')) << i; i += 1; } m }
-    #[inline(always)] fn mask_eq16(c: &[u8; 16], needle: u8) -> u16 { let (mut m, mut i) = (0u16, 0); while i < 16 { m |= u16::from(c[i] == needle) << i; i += 1; } m }
-    #[inline(always)] fn find_colon_simd(s: &[u8]) -> usize {
-        let ((chunks, rem), mut base) = (s.as_chunks::<16>(), 0usize);
-        for c in chunks { let m = mask_eq16(c, b':'); if m != 0 { return base + m.trailing_zeros() as usize; } base += 16; }
-        for (j, &b) in rem.iter().enumerate() { if b == b':' { return base + j; } }
-        usize::MAX
-    }
-    #[inline(always)] fn find_eol_simd(s: &[u8]) -> usize {
-        let ((c32, r32), mut base) = (s.as_chunks::<32>(), 0usize);
-        for c in c32 { let m = mask_eol32(c); if m != 0 { return base + m.trailing_zeros() as usize; } base += 32; }
-        let (c16, rem) = r32.as_chunks::<16>();
-        for c in c16 { let m = mask_eol16(c); if m != 0 { return base + m.trailing_zeros() as usize; } base += 16; }
-        for (j, &b) in rem.iter().enumerate() { if b == b'\r' || b == b'\n' { return base + j; } }
-        usize::MAX
-    }
-    #[inline(always)] fn is_trl_ctl(b: u8) -> u8 { u8::from(((b < 0x20) & (b != b'\r') & (b != b'\n') & (b != b'\t')) | (b == 0x7F)) }
-    #[inline(always)] fn chunk32_ctl_free(c: &[u8; 32]) -> bool { let mut v = 0u8; for &b in c { v |= is_trl_ctl(b); } v == 0 }
-    #[inline(always)] fn all_trailer_bytes_ctl_free(s: &[u8]) -> bool {
-        if let Some(tail) = s.last_chunk::<32>() {
-            for c in s.as_chunks::<32>().0 { if !chunk32_ctl_free(c) { return false; } }
-            return chunk32_ctl_free(tail);
+    /// Single-pass pure-safe SIMD+SWAR fast-path for standalone trailer blocks (no terminating CRLF).
+    #[doc(hidden)] #[inline(always)] pub fn scan_standalone_trailers_fast<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(
+        raw: &'a [u8], strict_crlf: bool, (max_trailers, max_line, max_total_bytes): (usize, usize, usize), mut check_name: F, mut on_trl: T,
+    ) -> (usize, usize) {
+        if !strict_crlf || raw.is_empty() || raw.len() > max_total_bytes { return (0, 0); }
+        let (mut cur, mut count) = (0usize, 0usize);
+        while cur < raw.len() && count < max_trailers {
+            let rem = &raw[cur..];
+            let Some((col, eol)) = scan_one_trailer_fast::<CHECK_CTL>(rem, max_line) else { break };
+            if !check_name(&rem[..col]) { break; }
+            count += 1; if HAS_CB { on_trl(Trailer { name: &rem[..col], value: trim_ows(&rem[col + 1..eol]) }); } cur += eol + 2;
         }
-        let mut bad = 0u8; for &b in s { bad |= is_trl_ctl(b); } bad == 0
-    }
-    #[doc(hidden)] #[inline] pub fn scan_standalone_trailers_fast<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(raw: &'a [u8], strict_crlf: bool, (max_trailers, max_line, max_total_bytes): (usize, usize, usize), check_name: F, on_trl: T) -> (usize, usize) {
-        match scan_trailers_fast_with::<true, HAS_CB, CHECK_CTL, F, T>(raw, (0, 0, usize::MAX, max_total_bytes), strict_crlf, (max_trailers, max_line), check_name, on_trl) { FastTrailerScan::Partial { pos, count, .. } => (pos, count), FastTrailerScan::Complete { .. } => unreachable!() }
+        (cur, count)
     }
     #[doc(hidden)] #[inline(always)] pub const fn response_has_no_body(code: u16, m: RequestMethod) -> bool { matches!(m, RequestMethod::Head) || (matches!(m, RequestMethod::Connect) && code >= 200 && code < 300) || (code >= 100 && code < 200) || code == 204 || code == 304 }
 
-    #[doc(hidden)] #[inline(always)] pub fn swar_find_word_hit(s: &[u8], mut word_mask: impl FnMut(u64) -> u64) -> usize {
-        let ((c16, r16), mut base) = (s.as_chunks::<16>(), 0usize);
-        for c in c16 {
-            let (m0, m1) = (word_mask(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])), word_mask(u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]])));
-            if (m0 | m1) != 0 { return base + if m0 != 0 { (m0.trailing_zeros() >> 3) as usize } else { 8 + (m1.trailing_zeros() >> 3) as usize }; }
-            base += 16;
-        }
-        for c in r16.as_chunks::<8>().0 { let m = word_mask(u64::from_le_bytes(*c)); if m != 0 { return base + (m.trailing_zeros() >> 3) as usize; } base += 8; }
-        base
-    }
     #[inline(always)] fn scan_bytes_swar<const COLON: bool>(s: &[u8]) -> usize {
-        let mut i = swar_find_word_hit(s, |w| { let eol = w.wrapping_sub(SWAR_LT_0E) & !w; (if COLON { eol | ((w ^ SWAR_COLON).wrapping_sub(SWAR_LO) & !(w ^ SWAR_COLON)) } else { eol }) & SWAR_HI });
+        let mut i = if COLON {
+            let (mut base, (c16, r16)) = (0usize, s.as_chunks::<16>());
+            'find_col: {
+                for c in c16 { let m = mask16(c, |b| (b == b':') | (b == b'\r') | (b == b'\n')); if m != 0 { break 'find_col base + m.trailing_zeros() as usize; } base += 16; }
+                if let Some(c) = r16.as_chunks::<8>().0.first() {
+                    let w = u64::from_le_bytes(*c);
+                    let m = ((w.wrapping_sub(SWAR_LT_0E) & !w) | ((w ^ SWAR_COLON).wrapping_sub(SWAR_LO) & !(w ^ SWAR_COLON))) & SWAR_HI;
+                    if m != 0 { break 'find_col base + (m.trailing_zeros() >> 3) as usize; } base += 8;
+                }
+                base
+            }
+        } else { find_simd_swar(s, |b| (b == b'\r') | (b == b'\n'), |w| w.wrapping_sub(SWAR_LT_0E) & !w & SWAR_HI) };
         while i < s.len() { if (COLON && s[i] == b':') || s[i] == b'\r' || s[i] == b'\n' { return i; } i += 1; }
         usize::MAX
     }
@@ -785,8 +765,7 @@ compact_items! {
     #[inline(always)] fn eol_after(b: &[u8], s: &[u8], er: usize, st: bool) -> R<Option<usize>> { match consume_crlf(&s[er..], st) { Ok(r) => Ok(Some(b.len() - r.len())), Err(true) => Ok(None), Err(false) => Err(BE::MalformedTrailer) } }
 
     #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line(buf: &[u8], pos: usize, strict_crlf: bool, max_line: usize) -> R<Option<(usize, usize, usize)>> {
-        let Some(s) = buf.get(pos..) else { return Ok(None) };
-        let lim_s = &s[..s.len().min(max_line.saturating_add(1))];
+        let Some(s) = buf.get(pos..) else { return Ok(None) }; let lim_s = &s[..s.len().min(max_line.saturating_add(1))];
         let col = scan_bytes_swar::<true>(lim_s);
         if col == usize::MAX { return if s.len() > max_line { Err(BE::MalformedTrailer) } else { Ok(None) }; }
         if col == 0 || lim_s[col] != b':' { return scan_trailer_line_malformed(buf, s, lim_s, col, strict_crlf, max_line); }
@@ -823,11 +802,11 @@ compact_items! {
                         d if d != 0xFF && self.digits < 16 => (self.sz, self.digits) = ((self.sz << 4) | d as u64, self.digits + 1),
                         d if d != 0xFF => return Err(BE::ChunkSizeOverflow),
                         _ if self.digits > 0 && is_bws && me > 0 => (self.phase, self.ext_bytes) = (SP::PreSemiBws, 1),
-                        _ if self.digits > 0 && b == b';' => (self.phase, self.ext_bytes) = (SP::ExtPreName, 0),
+                        _ if self.digits > 0 && b == b';' => { bail_if!(me == 0, BE::MalformedChunkExtension); (self.phase, self.ext_bytes) = (SP::ExtPreName, 1); }
                         _ => return Err(BE::MalformedChunkSize),
                     },
                     SP::PreSemiBws if is_bws && self.ext_bytes < me => self.ext_bytes += 1,
-                    SP::PreSemiBws if b == b';' => self.phase = SP::ExtPreName,
+                    SP::PreSemiBws if b == b';' => { bail_if!(self.ext_bytes >= me, BE::MalformedChunkExtension); (self.phase, self.ext_bytes) = (SP::ExtPreName, self.ext_bytes + 1); }
                     SP::PreSemiBws => return Err(BE::MalformedChunkSize),
                     SP::ExtPreName if TE_TOKEN_CHARS[b as usize] => self.phase = SP::ExtName,
                     SP::ExtName if is_bws => self.phase = SP::ExtPostNameBws,
@@ -917,7 +896,7 @@ compact_items! {
                 Some((_, _, a)) if a >= lim => return Err(P::Error::from(BE::OverheadTooLarge)),
                 Some((_, _, a)) if a - pos > rem_bytes => return Err(P::Error::from(BE::MalformedTrailer)),
                 Some((c, e, a)) => { rem_bytes -= a - pos; on_trl(Trailer { name: &buf[pos..pos + c], value: trim_ows(&buf[pos + c + 1..e]) }); (cnt, pos) = (cnt + 1, a); }
-                None => { bail_if!(buf.len() - pos > rem_bytes, P::Error::from(BE::MalformedTrailer)); break; }
+                None => { let rem_len = buf.len() - pos; bail_if!(rem_len > 0 && rem_len.saturating_add((if st { 2usize } else { 1usize }) - usize::from(buf.last() == Some(&b'\r'))) > rem_bytes, P::Error::from(BE::MalformedTrailer)); break; }
             }
         }
         Ok((None, pos, cnt, rem_bytes))
@@ -946,41 +925,31 @@ compact_items! {
                     if step > rem.len() || u16::from_le_bytes([rem[end], rem[end + 1]]) != CRLF_U16 { break; }
                     if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Err(E::from(BE::OverheadTooLarge)); }
                     if (4..=6).contains(&hdr) && step >= 8 && (!CHK || (mb - rem_max) >= (((buf.len() - rem.len()) as u64) >> 2)) {
-                        let mask = (1u64 << (hdr * 8)) - 1;
-                        let h = u64::from_le_bytes([rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7]]) & mask;
+                        let mask = (1u64 << (hdr * 8)) - 1; let h = u64::from_le_bytes([rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7]]) & mask;
                         rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[step..];
-                        while rem.len() >= step && (u64::from_le_bytes([rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7]]) & mask) == h && u16::from_le_bytes([rem[end], rem[end + 1]]) == CRLF_U16 {
-                            rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[step..];
-                        }
+                        while rem.len() >= step && (u64::from_le_bytes([rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7]]) & mask) == h && u16::from_le_bytes([rem[end], rem[end + 1]]) == CRLF_U16 { rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[step..]; }
                     } else { rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[step..]; }
                 }
             } else {
                 bail_if!(CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max), E::from(BE::OverheadTooLarge));
                 if let Some((sz, hdr)) = parse_chunk_size_hex4(rem) {
                     let end = hdr + sz;
-                    if (sz as u64) <= rem_max && end + 2 <= rem.len() && u16::from_le_bytes([rem[end], rem[end + 1]]) == CRLF_U16 {
-                        rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[end + 2..]; continue;
-                    }
+                    if (sz as u64) <= rem_max && end + 2 <= rem.len() && u16::from_le_bytes([rem[end], rem[end + 1]]) == CRLF_U16 { rem_max -= sz as u64; on_data(&rem[hdr..end]); rem = &rem[end + 2..]; continue; }
                 }
             }
             if CHK && overhead_exceeded((buf.len() - rem.len()) as u64, mb - rem_max) { return Err(E::from(BE::OverheadTooLarge)); }
             if is_zero_chunk_end(rem) { let end = buf.len() - rem.len() + 5; bail_if!(CHK && overhead_exceeded(end as u64, mb - rem_max), E::from(BE::OverheadTooLarge)); return Ok(on_empty(end)); }
             if rem.len() >= 3 && rem[0] == b'0' && starts_with_crlf(&rem[1..]) { return on_trl(buf, buf.len() - rem.len() + 3, mb - rem_max); }
             let (sz, after, ext_used) = match parse_chunk_size_slow_ext(rem, me.min(rem_ext_total), st) { Ok(v) => v, Err(BE::Incomplete) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)), Err(e) => return Err(E::from(e)) };
-            rem_ext_total = rem_ext_total.saturating_sub(ext_used);
-            bail_if!(sz > rem_max, E::from(BE::BodyTooLarge));
-            rem = after;
+            rem_ext_total = rem_ext_total.saturating_sub(ext_used); bail_if!(sz > rem_max, E::from(BE::BodyTooLarge)); rem = after;
             if sz == 0 {
                 if starts_with_crlf(rem) { let end = buf.len() - rem.len() + 2; bail_if!(CHK && overhead_exceeded(end as u64, mb - rem_max), E::from(BE::OverheadTooLarge)); return Ok(on_empty(end)); }
                 return on_trl(buf, buf.len() - rem.len(), mb - rem_max);
             }
             rem_max -= sz;
             if sz > rem.len() as u64 { bail_if!(usize::try_from(sz).is_err(), E::from(BE::ChunkSizeOverflow)); return Err(incomplete_err::<CHK, E>((buf.len() - rem.len()) as u64, mb - rem_max - sz)); }
-            let (data, after_data) = rem.split_at(sz as usize);
-            on_data(data);
-            if starts_with_crlf(after_data) { rem = &after_data[2..]; } else {
-                match consume_crlf_slow(after_data, st) { Ok(next) => rem = next, Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)), Err(false) => return Err(E::from(BE::MissingChunkTerminator)) }
-            }
+            let (data, after_data) = rem.split_at(sz as usize); on_data(data);
+            if starts_with_crlf(after_data) { rem = &after_data[2..]; } else { match consume_crlf_slow(after_data, st) { Ok(next) => rem = next, Err(true) => return Err(incomplete_err::<CHK, E>(buf.len() as u64, mb - rem_max)), Err(false) => return Err(E::from(BE::MissingChunkTerminator)) } }
         }
     }
     #[inline(never)] fn decode_chunked_driver_checked<'a, Out, E: From<BE>>(buf: &'a [u8], cfg: (u64, usize, usize, bool), on_data: impl FnMut(&'a [u8]), on_empty: impl FnMut(usize) -> Out, on_trl: impl FnMut(&'a [u8], usize, u64) -> Result<Out, E>) -> Result<Out, E> { decode_chunked_driver::<true, Out, E>(buf, cfg, on_data, on_empty, on_trl) }
@@ -990,7 +959,11 @@ compact_items! {
     }
 
     #[derive(Clone, Debug)] struct ChunkedPullCore { remaining: u64, total: u64, read: u64, trailer_cursor: u32, trailer_count: u32, budget_bytes: u32, state: ChunkPullState, scan_phase: u8, hex_digits: u8 }
-    #[inline(always)] fn pack_hdr_cache(buf: &[u8], hdr: usize, sz: usize) -> (u32, u32) { if (4..=6).contains(&hdr) && (0x10..=0xFFFF).contains(&sz) && buf.len() >= 4 { (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), ((sz as u32) << 2) | (hdr - 4) as u32) } else { (0, 0) } }
+    #[inline(always)] fn pack_hdr_cache(buf: &[u8], hdr: usize, sz: usize) -> (u32, u32) {
+        if (4..=6).contains(&hdr) && (0x10..=0xFFFF).contains(&sz) && buf.len() >= 4 {
+            (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), ((sz as u32) << 2) | (hdr - 4) as u32)
+        } else { (0, 0) }
+    }
 
     impl ChunkedPullCore {
         #[inline(always)] const fn new() -> Self { Self { remaining: 0, total: 0, read: 0, trailer_cursor: 0, trailer_count: 0, budget_bytes: 0, state: PS::Size, scan_phase: 0, hex_digits: 0 } }
@@ -1002,9 +975,9 @@ compact_items! {
         #[cold] #[inline(never)] fn latch_if_needed<P: BodyPolicy>(&mut self, e: P::Error) -> P::Error { if self.state != PS::Errored { (self.state, self.scan_phase) = (PS::Errored, P::encode_error(&e)); } e }
         #[inline(always)] fn latch_result<P: BodyPolicy, T>(&mut self, res: Result<T, P::Error>) -> Result<T, P::Error> { match res { Ok(v) => Ok(v), Err(e) => Err(self.latch_if_needed::<P>(e)) } }
         #[inline(always)] fn finish_eof<P: BodyPolicy>(&mut self) -> Result<(), P::Error> { if self.is_errored() { Err(self.latched_error::<P>()) } else if self.is_done() { Ok(()) } else { self.latch_result::<P, _>(Err(P::Error::from(BE::Incomplete))) } }
-        #[inline(always)] fn pull_trailers_in_place<P: BodyPolicy>(&mut self, policy: &P, b: &[u8], w: usize, read: usize, ds: usize) -> Result<InPlaceStep, P::Error> {
-            Ok(match self.pull_trailers_inner::<false, P, _>(policy, &b[read..], ds - read, |_| {})? {
-                Step::End { trailers, consumed } => InPlaceStep::End { written: w, consumed: read + consumed, trailers_start: ds, trailers_end: ds + trailers.len() },
+        #[inline(always)] fn pull_trailers_in_place<const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, policy: &P, b: &[u8], w: usize, read: usize, ds: usize, on_trailer: F) -> Result<InPlaceStep, P::Error> {
+            Ok(match self.pull_trailers_inner::<STREAM, P, F>(policy, &b[read..], ds - read, on_trailer)? {
+                Step::End { trailers, consumed } => { let (ts, te) = if STREAM { (w, w) } else { (ds, ds + trailers.len()) }; InPlaceStep::End { written: w, consumed: read + consumed, trailers_start: ts, trailers_end: te } }
                 Step::Incomplete { consumed } => InPlaceStep::Incomplete { written: w, consumed: read + consumed },
                 Step::Data { .. } => unreachable!(),
             })
@@ -1012,8 +985,7 @@ compact_items! {
         #[inline(always)] fn step_with<'a, P: BodyPolicy>(&mut self, buf: &'a [u8], policy: &P) -> Result<Step<'a>, P::Error> { if let Some(step) = self.step_fast(buf, policy.max_body()) { return Ok(step); } self.step_slow_inner::<false, P, _>(buf, policy, |_| {}) }
         #[inline(always)] fn step_with_trailers<'a, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
             if self.state == PS::Trailers { return self.pull_trailers_inner::<true, P, F>(policy, buf, 0, on_trailer); }
-            if let Some(step) = self.step_fast(buf, policy.max_body()) { return Ok(step); }
-            self.step_slow_inner::<true, P, F>(buf, policy, on_trailer)
+            if let Some(step) = self.step_fast(buf, policy.max_body()) { return Ok(step); } self.step_slow_inner::<true, P, F>(buf, policy, on_trailer)
         }
         #[cold] #[inline(never)] fn scan_size_incremental<'a>(&mut self, s: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
             let eff_me = me.min(max_ext_total.saturating_sub(self.budget_bytes as usize));
@@ -1025,16 +997,10 @@ compact_items! {
             }
         }
         #[inline(always)] fn parse_streaming_size<'a>(&mut self, rem: &'a [u8], me: usize, max_ext_total: usize, st: bool) -> R<(u64, &'a [u8])> {
-            if self.state == PS::SizeCont { return self.scan_size_incremental(rem, me, max_ext_total, st); }
-            if rem.is_empty() { return Err(BE::Incomplete); }
-            if let Some((sz, hdr)) = parse_chunk_size_hex4(rem) { return Ok((sz as u64, &rem[hdr..])); }
-            self.scan_size_incremental(rem, me, max_ext_total, st)
+            if self.state == PS::SizeCont { return self.scan_size_incremental(rem, me, max_ext_total, st); } else if rem.is_empty() { return Err(BE::Incomplete); }
+            if let Some((sz, hdr)) = parse_chunk_size_hex4(rem) { return Ok((sz as u64, &rem[hdr..])); } self.scan_size_incremental(rem, me, max_ext_total, st)
         }
-        #[inline(always)] fn commit_advance(&mut self, adv: usize) -> R<usize> {
-            self.read += adv as u64;
-            if self.state == PS::Size && self.total < (self.read >> 2) { self.trailer_count = 0; }
-            (!overhead_exceeded(self.read, self.total)).then_some(adv).ok_or(BE::OverheadTooLarge)
-        }
+        #[inline(always)] fn commit_advance(&mut self, adv: usize) -> R<usize> { self.read += adv as u64; if self.state == PS::Size && self.total < (self.read >> 2) { self.trailer_count = 0; } (!overhead_exceeded(self.read, self.total)).then_some(adv).ok_or(BE::OverheadTooLarge) }
         #[inline(always)] fn finish_crlf(&mut self, base: usize, after: &[u8]) -> usize { let hit = starts_with_crlf(after); self.state = if hit { PS::Size } else { PS::DataCrlf }; base + usize::from(hit) * 2 }
         #[inline(always)] fn crlf_step<'a>(&mut self, s: &'a [u8], st: bool) -> R<Option<&'a [u8]>> {
             match consume_crlf(s, st) { Ok(rest) => { self.state = PS::Size; Ok(Some(rest)) } Err(true) if overhead_exceeded(self.read.saturating_add(s.len() as u64), self.total) => Err(BE::OverheadTooLarge), Err(true) => Ok(None), Err(false) => Err(BE::MissingChunkTerminator) }
@@ -1044,38 +1010,30 @@ compact_items! {
             let (lim, max_total) = (trailer_overhead_limit(self.read.saturating_add(buf.len() as u64), self.total, self.read), policy.total_budgets().1);
             let mut rem_bytes = max_total.saturating_sub(self.budget_bytes as usize);
             let done_end = |s: &mut Self, te, consumed| -> Result<Step<'a>, P::Error> {
-                let nr = s.read.saturating_add(consumed as u64);
-                bail_if!(overhead_exceeded(nr, s.total), P::Error::from(BE::OverheadTooLarge));
+                let nr = s.read.saturating_add(consumed as u64); bail_if!(overhead_exceeded(nr, s.total), P::Error::from(BE::OverheadTooLarge));
                 (s.trailer_cursor, s.trailer_count, s.budget_bytes, s.remaining, s.read, s.state) = (0, 0, 0, 0, nr, PS::Done);
                 Ok(Step::End { trailers: if STREAM { &[] } else { &buf[ts..te] }, consumed })
             };
             let done_inc = |s: &mut Self, adv: usize, rem: u64, cur: usize, cnt: usize, rem_b: usize| -> Result<Step<'a>, P::Error> {
-                let nr = s.read.saturating_add(adv as u64);
-                bail_if!(overhead_exceeded(nr.saturating_add((buf.len() - adv) as u64), s.total), P::Error::from(BE::OverheadTooLarge));
-                let used = max_total.saturating_sub(rem_b).min(u32::MAX as usize) as u32;
-                (s.trailer_cursor, s.trailer_count, s.budget_bytes, s.remaining, s.read) = (cur as u32, cnt as u32, used, rem, nr);
+                let nr = s.read.saturating_add(adv as u64); bail_if!(overhead_exceeded(nr.saturating_add((buf.len() - adv) as u64), s.total), P::Error::from(BE::OverheadTooLarge));
+                (s.trailer_cursor, s.trailer_count, s.budget_bytes, s.remaining, s.read) = (cur as u32, cnt as u32, max_total.saturating_sub(rem_b).min(u32::MAX as usize) as u32, rem, nr);
                 Ok(Step::Incomplete { consumed: adv })
             };
-            let (mut pos, mut cnt, st, (_, max_line)) = (ts.saturating_add(self.trailer_cursor as usize), self.trailer_count as usize, policy.limits().2, policy.trailer_limits());
+            let (mut pos, mut cnt, st, max_content) = (ts.saturating_add(self.trailer_cursor as usize), self.trailer_count as usize, policy.limits().2, policy.trailer_max_content());
             if self.remaining == 0 {
-                let fast = if STREAM { policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, &mut on_trailer) } else { policy.scan_trailers_fast(buf, pos, cnt, lim, rem_bytes) };
-                match fast {
-                    FastTrailerScan::Complete { end, consumed, .. } => return done_end(self, end, consumed),
+                match if STREAM { policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, &mut on_trailer) } else { policy.scan_trailers_fast(buf, pos, cnt, lim, rem_bytes) } {
+                    FastTrailerScan::Complete { end, consumed } => return done_end(self, end, consumed),
                     FastTrailerScan::Partial { pos: np, count: nc, bytes } => (pos, cnt, rem_bytes) = (np, nc, rem_bytes.saturating_sub(bytes)),
                 }
             }
             if self.remaining != 0 {
-                let s = buf.get(pos..).unwrap_or(&[]);
-                let lim_s = &s[..s.len().min(max_line.saturating_add(1))];
-                let from = (self.remaining as usize).min(lim_s.len());
-                let rel = scan_bytes_swar::<false>(&lim_s[from..]);
-                let (adv, cur) = if STREAM { (pos, 0) } else { (ts, pos - ts) };
-                if rel == usize::MAX {
-                    return if s.len() > max_line || s.len() > rem_bytes { Err(P::Error::from(BE::MalformedTrailer)) } else { done_inc(self, adv, lim_s.len() as u64, cur, cnt, rem_bytes) };
-                }
-                match consume_crlf(&s[from + rel..], st) {
+                let s = buf.get(pos..).unwrap_or(&[]); let lim_s = &s[..s.len().min(max_content.saturating_add(1))]; let from = (self.remaining as usize).min(lim_s.len());
+                let (rel, adv, cur, min_eol) = (scan_bytes_swar::<false>(&lim_s[from..]), if STREAM { pos } else { ts }, if STREAM { 0 } else { pos - ts }, if st { 2usize } else { 1usize });
+                if rel == usize::MAX { return if s.len() > max_content || s.len().saturating_add(min_eol) > rem_bytes { Err(P::Error::from(BE::MalformedTrailer)) } else { done_inc(self, adv, lim_s.len() as u64, cur, cnt, rem_bytes) }; }
+                let er = from + rel;
+                match consume_crlf(&s[er..], st) {
                     Ok(_) => self.remaining = 0,
-                    Err(true) => return if s.len() > rem_bytes { Err(P::Error::from(BE::MalformedTrailer)) } else { done_inc(self, adv, (from + rel) as u64, cur, cnt, rem_bytes) },
+                    Err(true) => return if er > max_content || er.saturating_add(2) > rem_bytes { Err(P::Error::from(BE::MalformedTrailer)) } else { done_inc(self, adv, er as u64, cur, cnt, rem_bytes) },
                     Err(false) => return Err(P::Error::from(BE::MalformedTrailer)),
                 }
             }
@@ -1084,92 +1042,71 @@ compact_items! {
                 Some((te, consumed)) => done_end(self, te, consumed),
                 None => {
                     let rem = buf.get(next_pos..).unwrap_or(&[]);
-                    let scanned = if rem.is_empty() || rem[0] == b'\r' || rem[0] == b'\n' { 0 } else { rem.len().min(max_line.saturating_add(1)) - usize::from(rem.last() == Some(&b'\r')) };
+                    let scanned = if rem.is_empty() || rem[0] == b'\r' || rem[0] == b'\n' { 0 } else { rem.len().min(max_content.saturating_add(1)) - usize::from(rem.last() == Some(&b'\r')) };
                     let (adv, cur) = if STREAM { (next_pos, 0) } else { (ts, next_pos - ts) };
                     done_inc(self, adv, scanned as u64, cur, next_cnt, next_rem_bytes)
                 }
             }
         }
 
-        #[cold] #[inline(never)] fn in_place_size_loop_checked<const ONESHOT: bool, P: BodyPolicy>(&mut self, b: &mut [u8], rw: (usize, usize), policy: &P) -> Result<InPlaceStep, P::Error> {
-            self.in_place_size_loop::<true, ONESHOT, P>(b, rw, policy)
-        }
-        #[inline] fn in_place_step_with<P: BodyPolicy>(&mut self, b: &mut [u8], policy: &P) -> Result<InPlaceStep, P::Error> {
-            let res = self.in_place_step_tx(b, policy);
-            self.latch_result::<P, _>(res)
-        }
-        #[inline(always)] fn in_place_step_tx<P: BodyPolicy>(&mut self, b: &mut [u8], policy: &P) -> Result<InPlaceStep, P::Error> {
+        #[cold] #[inline(never)] fn in_place_size_loop_checked<const ONESHOT: bool, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], rw: (usize, usize), policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> { self.in_place_size_loop::<true, ONESHOT, STREAM, P, F>(b, rw, policy, on_trailer) }
+        #[inline] fn in_place_step_with<P: BodyPolicy>(&mut self, b: &mut [u8], policy: &P) -> Result<InPlaceStep, P::Error> { let res = self.in_place_step_tx::<false, P, _>(b, policy, |_| {}); self.latch_result::<P, _>(res) }
+        #[inline] fn in_place_step_with_trailers<P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> { let res = self.in_place_step_tx::<true, P, F>(b, policy, on_trailer); self.latch_result::<P, _>(res) }
+        #[inline(always)] fn in_place_step_tx<const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, b: &mut [u8], policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> {
             let rw = match self.state {
-                PS::Errored => return Err(self.latched_error::<P>()),
-                PS::Size | PS::SizeCont => (0usize, 0usize),
+                PS::Errored => return Err(self.latched_error::<P>()), PS::Size | PS::SizeCont => (0usize, 0usize),
                 PS::Data | PS::DataCrlf => {
                     let take = if self.state == PS::Data {
                         if b.is_empty() { return Ok(InPlaceStep::Incomplete { written: 0, consumed: 0 }); }
-                        let t = usize::try_from(self.remaining).map_or(b.len(), |r| b.len().min(r));
-                        (self.remaining, self.total) = (self.remaining - t as u64, self.total + t as u64);
-                        if self.remaining != 0 { self.commit_advance(t)?; return Ok(InPlaceStep::Incomplete { written: t, consumed: t }); }
-                        t
+                        let t = usize::try_from(self.remaining).map_or(b.len(), |r| b.len().min(r)); (self.remaining, self.total) = (self.remaining - t as u64, self.total + t as u64);
+                        if self.remaining != 0 { self.commit_advance(t)?; return Ok(InPlaceStep::Incomplete { written: t, consumed: t }); } t
                     } else { 0 };
                     match self.crlf_step(&b[take..], policy.limits().2)? {
                         Some(rest) => { let n = b.len() - rest.len(); self.commit_advance(n)?; (n, take) }
                         None => { self.state = PS::DataCrlf; if take != 0 { self.commit_advance(take)?; } return Ok(InPlaceStep::Incomplete { written: take, consumed: take }); }
                     }
                 }
-                PS::Trailers => return self.pull_trailers_in_place(policy, b, 0, 0, 0),
-                PS::Done => return Ok(InPlaceStep::End { written: 0, consumed: 0, trailers_start: 0, trailers_end: 0 }),
+                PS::Trailers => return self.pull_trailers_in_place::<STREAM, P, F>(policy, b, 0, 0, 0, on_trailer),
+                PS::Done | PS::Fixed => return Ok(InPlaceStep::End { written: 0, consumed: 0, trailers_start: 0, trailers_end: 0 }),
             };
-            if (self.read - self.total).saturating_add(b.len() as u64) < 102_400 { self.in_place_size_loop::<false, false, P>(b, rw, policy) } else { self.in_place_size_loop_checked::<false, P>(b, rw, policy) }
+            if (self.read - self.total).saturating_add(b.len() as u64) < 102_400 { self.in_place_size_loop::<false, false, STREAM, P, F>(b, rw, policy, on_trailer) } else { self.in_place_size_loop_checked::<false, STREAM, P, F>(b, rw, policy, on_trailer) }
         }
 
-        #[inline(never)] fn step_slow_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
-            let res = self.step_slow_tx::<STREAM, P, F>(buf, policy, on_trailer);
-            self.latch_result::<P, _>(res)
-        }
+        #[inline(never)] fn step_slow_inner<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> { let res = self.step_slow_tx::<STREAM, P, F>(buf, policy, on_trailer); self.latch_result::<P, _>(res) }
         #[inline(always)] fn step_slow_tx<'a, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], policy: &P, on_trailer: F) -> Result<Step<'a>, P::Error> {
             let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
             if self.state == PS::Size && self.read - self.total < 102_390 {
-                if let Some((sz, hdr)) = parse_chunk_size_hex4(buf)
-                    && (sz as u64) <= mb - self.total {
-                        (self.trailer_cursor, self.trailer_count) = if self.total >= (self.read >> 2) { pack_hdr_cache(buf, hdr, sz) } else { (0, 0) };
-                        let after = &buf[hdr..];
-                        if sz <= after.len() {
-                            let (data, rest) = after.split_at(sz);
-                            self.total += sz as u64;
-                            let adv = self.finish_crlf(hdr + sz, rest);
-                            (self.read, self.remaining) = (self.read + adv as u64, 0);
-                            return Ok(Step::Data { data, consumed: adv });
-                        }
-                        (self.read, self.state) = (self.read + buf.len() as u64, PS::Data);
-                        if !after.is_empty() { (self.remaining, self.total) = ((sz - after.len()) as u64, self.total + after.len() as u64); return Ok(Step::Data { data: after, consumed: buf.len() }); }
-                        self.remaining = sz as u64;
-                        return Ok(Step::Incomplete { consumed: buf.len() });
+                if let Some((sz, hdr)) = parse_chunk_size_hex4(buf) && (sz as u64) <= mb - self.total {
+                    (self.trailer_cursor, self.trailer_count) = if self.total >= (self.read >> 2) { pack_hdr_cache(buf, hdr, sz) } else { (0, 0) };
+                    let after = &buf[hdr..];
+                    if sz <= after.len() {
+                        let (data, rest) = after.split_at(sz); self.total += sz as u64; let adv = self.finish_crlf(hdr + sz, rest); (self.read, self.remaining) = (self.read + adv as u64, 0);
+                        return Ok(Step::Data { data, consumed: adv });
                     }
+                    (self.read, self.state) = (self.read + buf.len() as u64, PS::Data);
+                    if !after.is_empty() { (self.remaining, self.total) = ((sz - after.len()) as u64, self.total + after.len() as u64); return Ok(Step::Data { data: after, consumed: buf.len() }); }
+                    self.remaining = sz as u64; return Ok(Step::Incomplete { consumed: buf.len() });
+                }
                 if buf.len() >= 3 && buf[0] == b'0' && starts_with_crlf(&buf[1..]) {
                     (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining, self.state) = (0, 0, 0, 0, PS::Trailers);
                     return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 3, on_trailer);
                 }
             }
             let rem = match self.state {
-                PS::Errored => return Err(self.latched_error::<P>()),
-                PS::Data if buf.is_empty() => return Ok(Step::Incomplete { consumed: 0 }),
+                PS::Errored => return Err(self.latched_error::<P>()), PS::Data if buf.is_empty() => return Ok(Step::Incomplete { consumed: 0 }),
                 PS::Data => {
-                    let take = usize::try_from(self.remaining).map_or(buf.len(), |r| buf.len().min(r));
-                    let (data, after) = buf.split_at(take);
+                    let take = usize::try_from(self.remaining).map_or(buf.len(), |r| buf.len().min(r)); let (data, after) = buf.split_at(take);
                     (self.remaining, self.total) = (self.remaining - take as u64, self.total + take as u64);
                     let adv = if self.remaining != 0 { take } else { self.finish_crlf(take, after) };
                     return Ok(Step::Data { data, consumed: self.commit_advance(adv)? });
                 }
-                PS::Size | PS::SizeCont => buf,
-                PS::DataCrlf => match self.crlf_step(buf, st)? { Some(rest) => rest, None => return Ok(Step::Incomplete { consumed: 0 }) },
-                PS::Trailers => return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 0, on_trailer),
-                PS::Done => return Ok(Step::End { trailers: &[], consumed: 0 }),
+                PS::Size | PS::SizeCont => buf, PS::DataCrlf => match self.crlf_step(buf, st)? { Some(rest) => rest, None => return Ok(Step::Incomplete { consumed: 0 }) },
+                PS::Trailers => return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, 0, on_trailer), PS::Done | PS::Fixed => return Ok(Step::End { trailers: &[], consumed: 0 }),
             };
             let (sz, after_hdr) = match self.parse_streaming_size(rem, me, max_ext_total, st) {
                 Ok(v) => v,
                 Err(BE::Incomplete) => {
-                    let pos = buf.len() - rem.len();
-                    self.read += pos as u64;
-                    if self.state == PS::Size && self.total < (self.read >> 2) { self.trailer_count = 0; }
+                    let pos = buf.len() - rem.len(); self.read += pos as u64; if self.state == PS::Size && self.total < (self.read >> 2) { self.trailer_count = 0; }
                     bail_if!(overhead_exceeded(self.read.saturating_add(rem.len() as u64), self.total), P::Error::from(BE::OverheadTooLarge));
                     return Ok(Step::Incomplete { consumed: pos });
                 }
@@ -1179,72 +1116,43 @@ compact_items! {
             let hdr = buf.len() - after_hdr.len();
             if sz == 0 {
                 (self.trailer_cursor, self.trailer_count, self.budget_bytes, self.remaining) = (0, 0, 0, 0);
-                if starts_with_crlf(after_hdr) {
-                    let consumed = self.commit_advance(hdr + 2)?;
-                    self.state = PS::Done;
-                    return Ok(Step::End { trailers: &[], consumed });
-                }
-                self.state = PS::Trailers;
-                return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, hdr, on_trailer);
+                if starts_with_crlf(after_hdr) { let consumed = self.commit_advance(hdr + 2)?; self.state = PS::Done; return Ok(Step::End { trailers: &[], consumed }); }
+                self.state = PS::Trailers; return self.pull_trailers_inner::<STREAM, P, F>(policy, buf, hdr, on_trailer);
             }
             let (data, adv) = if sz > after_hdr.len() as u64 {
                 let av = after_hdr.len();
                 if av == 0 { (self.remaining, self.state) = (sz, PS::Data); return Ok(Step::Incomplete { consumed: self.commit_advance(buf.len())? }); }
-                (self.remaining, self.state, self.total) = (sz - av as u64, PS::Data, self.total + av as u64);
-                (after_hdr, buf.len())
-            } else {
-                let (rsz, (data, after_data)) = (sz as usize, after_hdr.split_at(sz as usize));
-                self.total += rsz as u64;
-                (data, self.finish_crlf(hdr + rsz, after_data))
-            };
+                (self.remaining, self.state, self.total) = (sz - av as u64, PS::Data, self.total + av as u64); (after_hdr, buf.len())
+            } else { let (rsz, (data, after_data)) = (sz as usize, after_hdr.split_at(sz as usize)); self.total += rsz as u64; (data, self.finish_crlf(hdr + rsz, after_data)) };
             Ok(Step::Data { data, consumed: self.commit_advance(adv)? })
         }
 
-        #[inline(always)] fn match_hdr_prefix(&self, h: &[u8], tail_xor: u32) -> bool {
+        #[inline(always)] fn match_hdr_prefix(&self, h: &[u8]) -> bool {
             let (&[b0, b1, b2, b3, ..], &[.., h0, h1]) = (h, h) else { return false; };
-            ((u32::from_le_bytes([b0, b1, b2, b3]) ^ self.trailer_cursor) | (u16::from_le_bytes([h0, h1]) ^ CRLF_U16) as u32 | tail_xor) == 0
+            ((u32::from_le_bytes([b0, b1, b2, b3]) ^ self.trailer_cursor) | (u16::from_le_bytes([h0, h1]) ^ CRLF_U16) as u32) == 0
         }
 
         #[inline(always)] fn step_fast<'a>(&mut self, buf: &'a [u8], mb: u64) -> Option<Step<'a>> {
             let (total, read) = (self.total, self.read);
             let (prefix, body, want) = if self.state == PS::Size {
                 let meta = self.trailer_count;
-                if let Some(hit) = (meta != 0).then(|| {
-                    let (hdr, sz) = (4 + (meta & 3) as usize, (meta >> 2) as u64);
-                    let (h, after) = buf.split_at_checked(hdr)?;
-                    (self.match_hdr_prefix(h, 0) && !after.is_empty() && sz <= mb - total).then_some((hdr, after, sz))
-                }).flatten() {
-                    hit
-                } else if read - total < 102_390 && is_zero_chunk_end(buf) {
-                    (self.trailer_cursor, self.trailer_count, self.remaining, self.read, self.state) = (0, 0, 0, read + 5, PS::Done);
-                    return Some(Step::End { trailers: &[], consumed: 5 });
-                } else { return None; }
-            } else if self.state == PS::Data && read - total < 102_390 && !buf.is_empty() {
-                (0usize, buf, self.remaining)
-            } else { return None; };
-            let (data, consumed, rem_want, ns) = if want <= body.len() as u64 {
-                let (d, rest) = body.split_at(want as usize);
-                let crlf = starts_with_crlf(rest);
-                (d, prefix + d.len() + usize::from(crlf) * 2, 0, if crlf { PS::Size } else { PS::DataCrlf })
-            } else { (body, buf.len(), want - body.len() as u64, PS::Data) };
-            (self.remaining, self.total, self.read, self.state) = (rem_want, total + data.len() as u64, read + consumed as u64, ns);
-            Some(Step::Data { data, consumed })
+                if let Some(hit) = (meta != 0).then(|| { let (hdr, sz) = (4 + (meta & 3) as usize, (meta >> 2) as u64); let (h, after) = buf.split_at_checked(hdr)?; (self.match_hdr_prefix(h) && !after.is_empty() && sz <= mb - total).then_some((hdr, after, sz)) }).flatten() { hit }
+                else if read - total < 102_390 && is_zero_chunk_end(buf) { (self.trailer_cursor, self.trailer_count, self.remaining, self.read, self.state) = (0, 0, 0, read + 5, PS::Done); return Some(Step::End { trailers: &[], consumed: 5 }); }
+                else { return None; }
+            } else if self.state == PS::Data && read - total < 102_390 && !buf.is_empty() { (0usize, buf, self.remaining) } else { return None; };
+            let (data, consumed, rem_want, ns) = if want <= body.len() as u64 { let (d, rest) = body.split_at(want as usize); let crlf = starts_with_crlf(rest); (d, prefix + d.len() + usize::from(crlf) * 2, 0, if crlf { PS::Size } else { PS::DataCrlf }) } else { (body, buf.len(), want - body.len() as u64, PS::Data) };
+            (self.remaining, self.total, self.read, self.state) = (rem_want, total + data.len() as u64, read + consumed as u64, ns); Some(Step::Data { data, consumed })
         }
 
-        #[inline(always)] fn step_fast_cached<'a>(&mut self, buf: &'a [u8], mb: u64) -> Option<Step<'a>> {
-            let (total, meta) = (self.total, self.trailer_count);
-            if self.state != PS::Size || meta == 0 { return None; }
-            let (hdr, sz) = (4 + (meta & 3) as usize, (meta >> 2) as usize);
-            let (h, after) = buf.split_at_checked(hdr)?;
-            let (data, rest) = after.split_at_checked(sz)?;
-            let &[t0, t1, ..] = rest else { return None; };
-            if !self.match_hdr_prefix(h, (u16::from_le_bytes([t0, t1]) ^ CRLF_U16) as u32) || (sz as u64) > mb - total { return None; }
-            let step = hdr + sz + 2;
-            (self.total, self.read) = (total + sz as u64, self.read + step as u64);
-            Some(Step::Data { data, consumed: step })
+        #[inline(always)] fn step_fast_cached<'a>(&self, buf: &'a [u8]) -> Option<(&'a [u8], usize)> {
+            let (meta, (hdr, sz)) = (self.trailer_count, (4 + (self.trailer_count & 3) as usize, (self.trailer_count >> 2) as usize));
+            let (end, step) = (hdr + sz, hdr + sz + 2);
+            if meta == 0 || buf.len() < step { return None; }
+            let b = &buf[..step];
+            (((u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ self.trailer_cursor) | ((u16::from_le_bytes([b[hdr - 2], b[hdr - 1]]) ^ CRLF_U16) as u32) | ((u16::from_le_bytes([b[end], b[end + 1]]) ^ CRLF_U16) as u32)) == 0).then(|| (&b[hdr..end], step))
         }
 
-        #[inline(always)] fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, P: BodyPolicy>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), policy: &P) -> Result<InPlaceStep, P::Error> {
+        #[inline(always)] fn in_place_size_loop<const CHK: bool, const ONESHOT: bool, const STREAM: bool, P: BodyPolicy, F: FnMut(Trailer<'_>)>(&mut self, buf: &mut [u8], (sr, sw): (usize, usize), policy: &P, on_trailer: F) -> Result<InPlaceStep, P::Error> {
             let ((mb, me, st), (max_ext_total, _)) = (policy.limits(), policy.total_budgets());
             let (len, base, mut read, mut w, mut rem_max, mut rem_ext_total) = (buf.len(), if ONESHOT { 0 } else { self.read - sr as u64 }, sr, sw, if ONESHOT { mb } else { mb - self.total }, max_ext_total);
             macro_rules! set { ($($f:ident = $v:expr),*) => { if !ONESHOT { $(self.$f = $v;)* } }; }
@@ -1268,40 +1176,25 @@ compact_items! {
                 if sz > rem_max { set!(read = base + read as u64, total = mb - rem_max); return Err(P::Error::from(BE::BodyTooLarge)); }
                 if sz == 0 {
                     let tot = mb - rem_max;
-                    if starts_with_crlf(&buf[ds..]) {
-                        let end = ds + 2;
-                        chk_ovh!(base + end as u64, tot);
-                        set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done);
-                        return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds });
-                    }
+                    if starts_with_crlf(&buf[ds..]) { let end = ds + 2; chk_ovh!(base + end as u64, tot); set!(read = base + end as u64, total = tot, budget_bytes = 0, state = PS::Done); return Ok(InPlaceStep::End { written: w, consumed: end, trailers_start: ds, trailers_end: ds }); }
                     if ONESHOT { let d = trailers_slice_inner::<false, P>(policy, buf, ds, tot, |_| {})?; return Ok(InPlaceStep::End { written: w, consumed: d.consumed, trailers_start: ds, trailers_end: ds + d.trailers.len() }); }
                     set!(read = base + read as u64, total = tot, trailer_cursor = 0, trailer_count = 0, budget_bytes = 0, remaining = 0, state = PS::Trailers);
-                    return self.pull_trailers_in_place(policy, buf, w, read, ds);
+                    return self.pull_trailers_in_place::<STREAM, P, F>(policy, buf, w, read, ds, on_trailer);
                 }
                 let av = len - ds;
                 if sz > av as u64 {
                     bail_if!(usize::try_from(sz).is_err(), P::Error::from(BE::ChunkSizeOverflow));
                     if ONESHOT { return Err(incomplete_err::<CHK, P::Error>(ds as u64, mb - rem_max)); }
-                    if av > 0 && ds != w { buf.copy_within(ds..len, w); }
-                    (w, rem_max) = (w + av, rem_max - av as u64);
-                    set!(read = base + len as u64, total = mb - rem_max, remaining = sz - av as u64, state = PS::Data);
-                    chk_ovh!(self.read, self.total);
+                    if av > 0 && ds != w { buf.copy_within(ds..len, w); } (w, rem_max) = (w + av, rem_max - av as u64);
+                    set!(read = base + len as u64, total = mb - rem_max, remaining = sz - av as u64, state = PS::Data); chk_ovh!(self.read, self.total);
                     return Ok(InPlaceStep::Incomplete { written: w, consumed: len });
                 }
-                let (szu, de) = (sz as usize, ds + sz as usize);
-                if ds != w { buf.copy_within(ds..de, w); }
-                (w, rem_max) = (w + szu, rem_max - sz);
+                let (szu, de) = (sz as usize, ds + sz as usize); if ds != w { buf.copy_within(ds..de, w); } (w, rem_max) = (w + szu, rem_max - sz);
                 match consume_crlf(&buf[de..], st) {
-                    Ok(next) => {
-                        read = len - next.len();
-                        if CHK && overhead_exceeded(base + read as u64, mb - rem_max) { set!(read = base + read as u64, total = mb - rem_max); return Err(P::Error::from(BE::OverheadTooLarge)); }
-                    }
+                    Ok(next) => { read = len - next.len(); if CHK && overhead_exceeded(base + read as u64, mb - rem_max) { set!(read = base + read as u64, total = mb - rem_max); return Err(P::Error::from(BE::OverheadTooLarge)); } }
                     Err(inc) => {
-                        let tot = mb - rem_max;
-                        set!(remaining = 0, read = base + de as u64, total = tot, state = PS::DataCrlf);
-                        chk_ovh!(base + de as u64, tot);
-                        bail_if!(!inc, P::Error::from(BE::MissingChunkTerminator));
-                        chk_ovh!(base + len as u64, tot);
+                        let tot = mb - rem_max; set!(remaining = 0, read = base + de as u64, total = tot, state = PS::DataCrlf);
+                        chk_ovh!(base + de as u64, tot); bail_if!(!inc, P::Error::from(BE::MissingChunkTerminator)); chk_ovh!(base + len as u64, tot);
                         return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceStep::Incomplete { written: w, consumed: de }) };
                     }
                 }
@@ -1311,40 +1204,41 @@ compact_items! {
 
     #[inline(always)] const fn map_sec_framing_err(e: SecureError) -> BE { match e { SecureError::MalformedContentLength => BE::MalformedContentLength, SecureError::ContentLengthTooLarge => BE::BodyTooLarge, _ => BE::FramingConflict } }
     #[doc(hidden)] #[inline(always)] pub fn is_connection_10(n: &[u8]) -> bool { n.len() == 10 && (u64::from_le_bytes([n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]]) | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"connecti") && (u16::from_le_bytes([n[8], n[9]]) | 0x2020) == u16::from_le_bytes(*b"on") }
+    #[doc(hidden)] #[inline(always)] pub fn is_expect_6(n: &[u8]) -> bool { n.len() == 6 && (u32::from_le_bytes([n[0], n[1], n[2], n[3]]) | 0x2020_2020) == u32::from_le_bytes(*b"expe") && (u16::from_le_bytes([n[4], n[5]]) | 0x2020) == u16::from_le_bytes(*b"ct") }
 
-    #[doc(hidden)] pub struct FramingAccum { state: FramingState, conn_close: bool, conn_keep_alive: bool }
+    #[doc(hidden)] pub struct FramingAccum { state: FramingState, conn_close: bool, conn_keep_alive: bool, expect_100: bool, is_response: bool }
     impl FramingAccum {
         #[inline(always)] pub fn new(response: bool, allow_te_list: bool, max_body: u64) -> Self {
             let cfg = SecureConfig::new().with_allow_te_list(allow_te_list).with_max_content_length(max_body).with_strict_no_underscores(false).with_max_name(usize::MAX).with_max_value(usize::MAX);
-            Self { state: if response { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) }, conn_close: false, conn_keep_alive: false }
+            Self { state: if response { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) }, conn_close: false, conn_keep_alive: false, expect_100: false, is_response: response }
         }
-        #[inline] pub fn push_connection_value(&mut self, val: &[u8]) {
-            for tok in val.split(|&b| b == b',').map(trim_ows) {
-                if tok.len() == 5 && tok.eq_ignore_ascii_case(b"close") { self.conn_close = true; } else if tok.len() == 10 && tok.eq_ignore_ascii_case(b"keep-alive") { self.conn_keep_alive = true; }
-            }
+        #[inline(always)] pub fn push_connection_token(&mut self, tok: &[u8]) {
+            if tok.len() == 5 && tok.eq_ignore_ascii_case(b"close") { self.conn_close = true; } else if tok.len() == 10 && tok.eq_ignore_ascii_case(b"keep-alive") { self.conn_keep_alive = true; }
         }
+        #[inline] pub fn push_connection_value(&mut self, val: &[u8]) { for tok in val.split(|&b| b == b',').map(trim_ows) { self.push_connection_token(tok); } }
+        #[inline(always)] pub fn push_expect_value(&mut self, val: &[u8]) { if !self.is_response && trim_ows(val).eq_ignore_ascii_case(b"100-continue") { self.expect_100 = true; } }
+        #[inline(always)] pub fn push_framing_pair(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> { self.state.header_pair(name, val, version); self.state.error().map_or(Ok(()), |e| Err(map_sec_framing_err(e))) }
         #[inline(always)] pub fn push_header(&mut self, name: &[u8], val: &[u8], version: u8) -> R<()> {
-            if is_content_length_14(name) || is_transfer_encoding_17(name) { self.state.header_pair(name, val, version); if let Some(e) = self.state.error() { return Err(map_sec_framing_err(e)); } }
-            else if is_connection_10(name) { self.push_connection_value(val); }
+            if is_content_length_14(name) || is_transfer_encoding_17(name) { self.push_framing_pair(name, val, version)?; } else if is_connection_10(name) { self.push_connection_value(val); } else if is_expect_6(name) { self.push_expect_value(val); }
             Ok(())
         }
         #[inline(always)] pub const fn persists(&self, version: u8) -> bool { !self.conn_close && (version >= 1 || self.conn_keep_alive) }
-        #[inline(always)] pub fn finish_with_keep_alive(self, version: u8, status: Option<u16>, default: Framing) -> R<(Framing, bool)> {
-            let ka = self.persists(version);
+        #[inline(always)] pub fn finish_with_keep_alive_and_expect(self, version: u8, status: Option<u16>, default: Framing) -> R<(Framing, bool, bool)> {
+            let (ka, exp) = (self.persists(version), version >= 1 && self.expect_100);
             let (cl, ch) = self.state.finish_framing(version, status).map_err(map_sec_framing_err)?;
-            Ok((decide_framing(cl, ch, default)?, ka))
+            Ok((decide_framing(cl, ch, default)?, ka, exp))
         }
-        #[inline(always)] pub fn finish(self, version: u8, status: Option<u16>, default: Framing) -> R<Framing> { self.finish_with_keep_alive(version, status, default).map(|(f, _)| f) }
+        #[inline(always)] pub fn finish_with_keep_alive(self, version: u8, status: Option<u16>, default: Framing) -> R<(Framing, bool)> { self.finish_with_keep_alive_and_expect(version, status, default).map(|(f, ka, _)| (f, ka)) }
     }
-    #[inline] fn framing_and_keep_alive_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool)> {
-        let mut acc = FramingAccum::new(status.is_some(), allow_te_list, max_body);
-        for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version)?; }
-        acc.finish_with_keep_alive(version, status, default)
+    #[inline] fn framing_keep_alive_expect_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool, bool)> {
+        let mut acc = FramingAccum::new(status.is_some(), allow_te_list, max_body); for pair in pairs { let (name, val) = pair?; acc.push_header(name, val, version)?; } acc.finish_with_keep_alive_and_expect(version, status, default)
     }
-    #[inline] fn framing_and_keep_alive_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool)> {
+    #[inline] fn framing_and_keep_alive_from_pairs<'a>(pairs: impl Iterator<Item = R<(&'a [u8], &'a [u8])>>, version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool)> { framing_keep_alive_expect_from_pairs(pairs, version, status, default, allow_te_list, max_body).map(|(f, ka, _)| (f, ka)) }
+    #[inline] fn framing_keep_alive_expect_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool, bool)> {
         let span = |s: Span| (s.off as usize).checked_add(s.len as usize).and_then(|e| buf.get(s.off as usize..e)).ok_or(BE::Incomplete);
-        framing_and_keep_alive_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, status, default, allow_te_list, max_body)
+        framing_keep_alive_expect_from_pairs(headers.iter().map(|h| Ok((span(h.name)?, span(h.value)?))), version, status, default, allow_te_list, max_body)
     }
+    #[inline] fn framing_and_keep_alive_from_span_headers_inner(buf: &[u8], headers: &[SpanHeader], version: u8, status: Option<u16>, default: Framing, allow_te_list: bool, max_body: u64) -> R<(Framing, bool)> { framing_keep_alive_expect_from_span_headers_inner(buf, headers, version, status, default, allow_te_list, max_body).map(|(f, ka, _)| (f, ka)) }
     #[doc(hidden)] #[inline(always)] pub fn wrap_response_framing_ka<E: From<BE>>(code: u16, method: RequestMethod, max_body: u64, f: impl FnOnce(u64) -> Result<(Framing, bool), E>) -> Result<(Framing, bool), E> {
         bail_if!(!(100..=999).contains(&code), E::from(BE::FramingConflict));
         let no_body = response_has_no_body(code, method);
@@ -1353,7 +1247,6 @@ compact_items! {
         let final_framing = if no_body { Framing::NoBody } else { res };
         Ok((final_framing, ka && !response_disables_keep_alive(code, method) && final_framing != Framing::CloseDelimited))
     }
-    #[doc(hidden)] #[inline(always)] pub fn wrap_response_framing<E: From<BE>>(code: u16, method: RequestMethod, max_body: u64, f: impl FnOnce(u64) -> Result<Framing, E>) -> Result<Framing, E> { wrap_response_framing_ka(code, method, max_body, |lim| f(lim).map(|fr| (fr, true))).map(|(fr, _)| fr) }
 
     #[doc = "Determines HTTP request body framing from a raw buffer and `&[marbhttp_header_secure::Header]` slice."] pub fn framing_from_request_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8) -> R<Framing> { framing_from_request_span_headers_with_config(buf, headers, version, &UNBOUNDED_FRAMING_CFG) }
     #[doc = "Determines HTTP request body framing from a raw buffer, `&[marbhttp_header_secure::Header]` slice, and `cfg`."] pub fn framing_from_request_span_headers_with_config(buf: &[u8], headers: &[SpanHeader], version: u8, cfg: &BodyConfig) -> R<Framing> { framing_and_keep_alive_from_span_headers_inner(buf, headers, version, None, Framing::NoBody, cfg.allow_te_list, cfg.max_body).map(|(f, _)| f) }
@@ -1377,7 +1270,7 @@ compact_items! {
     #[doc = "Policy-generic single-pass buffered chunked decode invoking `f` per chunk slice and `on_trailer` per parsed [`Trailer`]."] #[inline(always)] pub fn decode_chunked_with_trailer_cb_policy<'a, P: BodyPolicy, F: FnMut(&'a [u8]), T: FnMut(Trailer<'a>)>(buf: &'a [u8], policy: &P, f: F, mut on_trailer: T) -> Result<usize, P::Error> { dispatch_chunked(buf, policy, f, |e| e, |b, pos, tot| trailers_slice_inner::<true, P>(policy, b, pos, tot, &mut on_trailer).map(|d| d.consumed)) }
     #[doc = "Policy-generic one-shot in-place chunked decoder compacting payloads into `&buf[..decoded_len]`."] #[inline(always)] pub fn decode_chunked_in_place_policy<P: BodyPolicy>(buf: &mut [u8], policy: &P) -> Result<InPlaceDecoded, P::Error> {
         let mut core = ChunkedPullCore::new();
-        let step = if buf.len() < 102_400 { core.in_place_size_loop::<false, true, P>(buf, (0, 0), policy)? } else { core.in_place_size_loop_checked::<true, P>(buf, (0, 0), policy)? };
+        let step = if buf.len() < 102_400 { core.in_place_size_loop::<false, true, false, P, _>(buf, (0, 0), policy, |_| {})? } else { core.in_place_size_loop_checked::<true, false, P, _>(buf, (0, 0), policy, |_| {})? };
         match step { InPlaceStep::End { written, consumed, trailers_start, trailers_end } => Ok(InPlaceDecoded { decoded_len: written, consumed, trailers_start, trailers_end }), InPlaceStep::Incomplete { .. } => Err(P::Error::from(BE::Incomplete)) }
     }
 
@@ -1388,15 +1281,13 @@ compact_items! {
         #[inline(always)] fn latched_err(&self) -> Option<P::Error> { match self.state { ClState::Active => None, ClState::ErroredTooLarge => Some(P::Error::from(BE::BodyTooLarge)), ClState::ErroredIncomplete => Some(P::Error::from(BE::Incomplete)) } }
         #[doc = "Resets the decoder for a new `cl` byte length under `config`."] #[inline(always)] pub fn reset(&mut self, cl: u64, config: P) -> Result<(), P::Error> { match Self::new(cl, config) { Ok(d) => { *self = d; Ok(()) } Err(e) => { *self = Self::errored_too_large(); Err(e) } } }
         #[doc = "Verifies that all expected Content-Length bytes were received before EOF."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> {
-            if let Some(e) = self.latched_err() { return Err(e); }
-            if self.remaining == 0 { Ok(()) } else { self.state = ClState::ErroredIncomplete; Err(P::Error::from(BE::Incomplete)) }
+            if let Some(e) = self.latched_err() { Err(e) } else if self.remaining == 0 { Ok(()) } else { self.state = ClState::ErroredIncomplete; Err(P::Error::from(BE::Incomplete)) }
         }
         #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
             if let Some(e) = self.latched_err() { return Err(e); }
             let take = self.remaining.min(buf.len() as u64) as usize;
             if take == 0 { return Ok(if self.remaining == 0 { Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); }
-            (self.remaining, self.total) = (self.remaining - take as u64, self.total + take as u64);
-            Ok(Step::Data { data: &buf[..take], consumed: take })
+            (self.remaining, self.total) = (self.remaining - take as u64, self.total + take as u64); Ok(Step::Data { data: &buf[..take], consumed: take })
         }
         #[doc = "Returns remaining unread body bytes."] #[inline(always)] pub const fn remaining(&self) -> u64 { self.remaining }
         #[doc = "Returns total decoded payload bytes emitted so far."] #[inline(always)] pub const fn total_decoded(&self) -> u64 { self.total }
@@ -1417,8 +1308,7 @@ compact_items! {
                     if len <= self.max_body - self.total { self.total += len; Ok(if len == 0 { Step::Incomplete { consumed: 0 } } else { Step::Data { data: buf, consumed: buf.len() } }) }
                     else { self.state = CloseState::Errored; Err(P::Error::from(BE::BodyTooLarge)) }
                 }
-                CloseState::Done => Ok(Step::End { trailers: &[], consumed: 0 }),
-                CloseState::Errored => Err(P::Error::from(BE::BodyTooLarge)),
+                CloseState::Done => Ok(Step::End { trailers: &[], consumed: 0 }), CloseState::Errored => Err(P::Error::from(BE::BodyTooLarge)),
             }
         }
         #[doc = "Returns total decoded payload bytes emitted so far."] #[inline(always)] pub const fn total_decoded(&self) -> u64 { self.total }
@@ -1427,27 +1317,70 @@ compact_items! {
         #[doc = "Returns remaining payload size bounds (`0..=max_body - total`, or `0..=0` once done)."] #[inline(always)] pub const fn size_hint(&self) -> SizeHint { if matches!(self.state, CloseState::Done) { SizeHint::with_exact(0) } else { SizeHint::new(0, Some(self.max_body.saturating_sub(self.total))) } }
     }
 
+    const BD_NO_KEEP_ALIVE: u8 = 1 << 0; const BD_EXPECT_100: u8 = 1 << 1; const BD_100_SENT: u8 = 1 << 2;
+    const BD_KIND_SHIFT: u8 = 3; const BD_KIND_MASK: u8 = 0x3 << BD_KIND_SHIFT;
+    const BD_NO_BODY: u8 = 0 << BD_KIND_SHIFT; const BD_CL: u8 = 1 << BD_KIND_SHIFT; const BD_CHUNKED: u8 = 2 << BD_KIND_SHIFT; const BD_CLOSE: u8 = 3 << BD_KIND_SHIFT;
     #[inline(always)] const fn response_disables_keep_alive(code: u16, method: RequestMethod) -> bool { code == 101 || (matches!(method, RequestMethod::Connect) && code >= 200 && code < 300) }
-    #[derive(Clone, Debug)] enum BodyDecoderInner<P> { NoBody, ContentLength(ClDecoder<P>), Chunked(ChunkedPullCore), CloseDelimited(CloseDelimitedDecoder<P>) }
 
-    #[doc = "Unified, stack-allocated streaming HTTP/1.1 body decoder with config-preserving [`Self::reset`]."] #[derive(Clone, Debug)] pub struct BodyDecoder<P = BodyConfig> { config: P, inner: BodyDecoderInner<P>, no_keep_alive: bool }
+    #[doc = "Unified, stack-allocated streaming HTTP/1.1 body decoder with config-preserving [`Self::reset`]."] #[derive(Clone, Debug)] pub struct BodyDecoder<P = BodyConfig> { config: P, core: ChunkedPullCore, flags: u8 }
     impl<P: BodyPolicy> BodyDecoder<P> {
+        #[inline(always)] const fn kind(&self) -> u8 { self.flags & BD_KIND_MASK }
         #[doc = "Creates a new unified body decoder for `framing` and `config`."] #[inline(always)] pub fn new(framing: Framing, config: P) -> Result<Self, P::Error> {
-            let inner = match framing { Framing::NoBody => BodyDecoderInner::NoBody, Framing::ContentLength(r) => BodyDecoderInner::ContentLength(ClDecoder::new(r, config)?), Framing::Chunked => BodyDecoderInner::Chunked(ChunkedPullCore::new()), Framing::CloseDelimited => BodyDecoderInner::CloseDelimited(CloseDelimitedDecoder::new(config)) };
-            Ok(Self { config, inner, no_keep_alive: false })
+            let mut core = ChunkedPullCore::new();
+            let kind = match framing {
+                Framing::NoBody => { core.state = PS::Done; BD_NO_BODY }
+                Framing::ContentLength(r) => { bail_if!(r > config.max_body(), P::Error::from(BE::BodyTooLarge)); (core.remaining, core.state) = (r, PS::Fixed); BD_CL }
+                Framing::Chunked => BD_CHUNKED,
+                Framing::CloseDelimited => { (core.remaining, core.state) = (config.max_body(), PS::Fixed); BD_CLOSE }
+            };
+            Ok(Self { config, core, flags: kind })
         }
-        #[doc = "Overrides whether head-level HTTP version / `Connection` signals allow keep-alive on this decoder."] #[inline(always)] pub const fn with_keep_alive(mut self, keep_alive: bool) -> Self { (self.no_keep_alive = !keep_alive, self).1 }
-        #[inline(never)] fn step_slow<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { match &mut self.inner { BodyDecoderInner::ContentLength(c) => c.step(buf), BodyDecoderInner::NoBody => Ok(Step::End { trailers: &[], consumed: 0 }), BodyDecoderInner::Chunked(c) => c.step_with(buf, &self.config), BodyDecoderInner::CloseDelimited(c) => c.step(buf) } }
+        #[doc = "Overrides whether head-level HTTP version / `Connection` signals allow keep-alive on this decoder."] #[inline(always)] pub const fn with_keep_alive(mut self, keep_alive: bool) -> Self { self.flags = if keep_alive { self.flags & !BD_NO_KEEP_ALIVE } else { self.flags | BD_NO_KEEP_ALIVE }; self }
+        #[doc = "Configures whether the request head signaled `Expect: 100-continue`."] #[inline(always)] pub const fn with_expect_100_continue(mut self, expect: bool) -> Self { self.flags = if expect { (self.flags | BD_EXPECT_100) & !BD_100_SENT } else { self.flags & !(BD_EXPECT_100 | BD_100_SENT) }; self }
+        #[doc = "Returns `true` if `Expect: 100-continue` was observed on this request head."] #[inline(always)] pub const fn expects_100_continue(&self) -> bool { (self.flags & BD_EXPECT_100) != 0 }
+        #[doc = "Returns `true` when the server should emit `100 Continue` (or reject early) before reading body bytes: `Expect: 100-continue` was signaled, not yet marked sent, and no body bytes have been read or completed."] #[inline(always)] pub fn needs_100_continue(&self) -> bool { (self.flags & (BD_EXPECT_100 | BD_100_SENT)) == BD_EXPECT_100 && !self.is_done() && !self.is_errored() && self.wire_read() == 0 }
+        #[doc = "Marks `100 Continue` as emitted (or acknowledged) so [`Self::needs_100_continue`] returns `false`."] #[inline(always)] pub fn mark_100_continue_sent(&mut self) { self.flags |= BD_100_SENT; }
+        #[inline(always)] fn step_fixed<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
+            match self.core.state {
+                PS::Errored => Err(self.core.latched_error::<P>()), PS::Done => Ok(Step::End { trailers: &[], consumed: 0 }),
+                _ if self.kind() == BD_CLOSE => {
+                    let len = buf.len() as u64;
+                    if len <= self.core.remaining { (self.core.remaining, self.core.total) = (self.core.remaining - len, self.core.total + len); Ok(if len == 0 { Step::Incomplete { consumed: 0 } } else { Step::Data { data: buf, consumed: buf.len() } }) }
+                    else { self.core.remaining = 0; Err(self.core.latch_if_needed::<P>(P::Error::from(BE::BodyTooLarge))) }
+                }
+                _ => {
+                    let take = self.core.remaining.min(buf.len() as u64) as usize;
+                    if take == 0 { return Ok(if self.core.remaining == 0 { Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); }
+                    (self.core.remaining, self.core.total) = (self.core.remaining - take as u64, self.core.total + take as u64); Ok(Step::Data { data: &buf[..take], consumed: take })
+                }
+            }
+        }
+        #[inline(never)] fn step_slow<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
+            match self.kind() { BD_CHUNKED => { let res = self.core.step_with(buf, &self.config)?; if self.core.state == PS::Size { self.core.remaining = self.config.max_body() - self.core.total; } Ok(res) } BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf) }
+        }
         #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
-            if let BodyDecoderInner::Chunked(c) = &mut self.inner && let Some(step) = c.step_fast_cached(buf, self.config.max_body()) { return Ok(step); }
+            'slow: {
+                let (data, consumed) = match self.core.state { PS::Size => match self.core.step_fast_cached(buf) { Some(v) => v, None => break 'slow }, PS::Fixed => (buf, buf.len()), _ => break 'slow };
+                let dlen = data.len() as u64;
+                if dlen.wrapping_sub(1) < self.core.remaining { (self.core.remaining, self.core.total, self.core.read) = (self.core.remaining - dlen, self.core.total + dlen, self.core.read + consumed as u64); return Ok(Step::Data { data, consumed }); }
+            }
             self.step_slow(buf)
         }
-        #[doc = "Advances decoding on `buf`, delivering complete chunked trailer lines incrementally to `on_trailer` with constant memory."] #[inline(always)] pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> { match &mut self.inner { BodyDecoderInner::ContentLength(c) => c.step(buf), BodyDecoderInner::NoBody => Ok(Step::End { trailers: &[], consumed: 0 }), BodyDecoderInner::Chunked(c) => c.step_with_trailers(buf, &self.config, on_trailer), BodyDecoderInner::CloseDelimited(c) => c.step(buf) } }
-        #[doc = "Verifies end-of-stream state on connection EOF (or completes a close-delimited body)."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> { match &mut self.inner { BodyDecoderInner::NoBody => Ok(()), BodyDecoderInner::CloseDelimited(c) => c.finish_eof(), BodyDecoderInner::ContentLength(c) => c.finish_eof(), BodyDecoderInner::Chunked(c) => c.finish_eof::<P>() } }
-        #[doc = "Returns `true` when the connection can safely be kept alive (reused) based on body state."] #[inline(always)] pub fn can_keep_alive(&self) -> bool { !self.no_keep_alive && !self.is_errored() && !matches!(self.inner, BodyDecoderInner::CloseDelimited(_)) && self.is_done() }
+        #[doc = "Advances decoding on `buf`, delivering complete chunked trailer lines incrementally to `on_trailer` with constant memory."] #[inline(always)] pub fn step_with_trailers<'a, F: FnMut(Trailer<'a>)>(&mut self, buf: &'a [u8], on_trailer: F) -> Result<Step<'a>, P::Error> {
+            match self.kind() { BD_CHUNKED => self.core.step_with_trailers(buf, &self.config, on_trailer), BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf) }
+        }
+        #[doc = "Verifies end-of-stream state on connection EOF (or completes a close-delimited body)."] #[inline(always)] pub fn finish_eof(&mut self) -> Result<(), P::Error> {
+            match self.kind() {
+                BD_NO_BODY => Ok(()),
+                BD_CHUNKED => self.core.finish_eof::<P>(),
+                BD_CLOSE => { bail_if!(self.core.is_errored(), self.core.latched_error::<P>()); (self.core.remaining, self.core.state) = (0, PS::Done); Ok(()) }
+                _ => { bail_if!(self.core.is_errored(), self.core.latched_error::<P>()); if self.core.remaining == 0 { Ok(()) } else { self.core.remaining = 0; Err(self.core.latch_if_needed::<P>(P::Error::from(BE::Incomplete))) } }
+            }
+        }
+        #[doc = "Returns `true` when the connection can safely be kept alive (reused) based on body state."] #[inline(always)] pub fn can_keep_alive(&self) -> bool { (self.flags & BD_NO_KEEP_ALIVE) == 0 && !self.is_errored() && self.kind() != BD_CLOSE && self.is_done() }
         #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> P { self.config }
         #[doc = "Drains unread body bytes (and chunked trailers line-by-line in constant memory) from `buf` up to `max_wire_bytes` without allocating, returning [`DrainStep`]."] #[inline] pub fn drain(&mut self, buf: &[u8], max_wire_bytes: usize) -> Result<DrainStep, P::Error> {
-            if self.is_errored() || matches!(self.inner, BodyDecoderInner::CloseDelimited(_)) { return Ok(DrainStep::LimitExceeded { consumed: 0 }); }
+            if self.is_errored() || self.kind() == BD_CLOSE { return Ok(DrainStep::LimitExceeded { consumed: 0 }); }
             if self.is_done() { return Ok(DrainStep::Done { consumed: 0 }); }
             let (limit, mut pos) = (buf.len().min(max_wire_bytes), 0usize);
             loop {
@@ -1458,36 +1391,34 @@ compact_items! {
                 }
             }
         }
-        body_inner_getters!(
-            self;
-            is_errored() -> bool : "Returns `true` if a decoding or EOF error has occurred since creation or last [`Self::reset`]." => (false, |c| !matches!(c.state, ClState::Active), |c| c.is_errored(), |c| matches!(c.state, CloseState::Errored));
-            is_done() -> bool : "Returns `true` when the body has completed cleanly (never `true` after an error)." => (true, |c| c.is_done(), |c| c.is_done(), |c| c.is_done());
-            needs_eof() -> bool : "Returns `true` when the decoder is close-delimited and awaiting connection EOF." => (false, |_| false, |_| false, |c| !c.is_done());
-            total_decoded() -> u64 : "Returns total decoded payload bytes emitted so far." => (0, |c| c.total_decoded(), |c| c.total, |c| c.total_decoded());
-            remaining() -> Option<u64> : "Returns remaining body bytes if known (`Some(0)` once finished or for no-body, `None` while chunked or close-delimited is active)." => (Some(0), |c| Some(c.remaining()), |c| c.is_done().then_some(0), |c| c.is_done().then_some(0));
-            wire_read() -> u64 : "Returns total wire bytes consumed so far (including chunked framing overhead)." => (0, |c| c.wire_read(), |c| c.read, |c| c.wire_read());
-            framing() -> Framing : "Returns the active [`Framing`] mode of this decoder." => (Framing::NoBody, |c| Framing::ContentLength(c.total_decoded() + c.remaining()), |_| Framing::Chunked, |_| Framing::CloseDelimited);
-            size_hint() -> SizeHint : "Returns remaining decoded payload size bounds (`lower`..=`upper`)." => (SizeHint::with_exact(0), |c| c.size_hint(), |c| c.size_hint(self.config.max_body()), |c| c.size_hint());
-        );
+        #[doc = "Returns `true` if a decoding or EOF error has occurred since creation or last [`Self::reset`]."] #[inline(always)] pub fn is_errored(&self) -> bool { self.core.is_errored() }
+        #[doc = "Returns `true` when the body has completed cleanly (never `true` after an error)."] #[inline(always)] pub fn is_done(&self) -> bool { self.core.is_done() || (self.core.state == PS::Fixed && self.kind() == BD_CL && self.core.remaining == 0) }
+        #[doc = "Returns `true` when the decoder is close-delimited and awaiting connection EOF."] #[inline(always)] pub fn needs_eof(&self) -> bool { self.kind() == BD_CLOSE && !self.core.is_done() }
+        #[doc = "Returns total decoded payload bytes emitted so far."] #[inline(always)] pub fn total_decoded(&self) -> u64 { self.core.total }
+        #[doc = "Returns remaining body bytes if known (`Some(0)` once finished or for no-body, `None` while chunked or close-delimited is active)."] #[inline(always)] pub fn remaining(&self) -> Option<u64> { match self.kind() { BD_NO_BODY => Some(0), BD_CL => Some(self.core.remaining), _ => self.core.is_done().then_some(0) } }
+        #[doc = "Returns total wire bytes consumed so far (including chunked framing overhead)."] #[inline(always)] pub fn wire_read(&self) -> u64 { if self.kind() == BD_CHUNKED { self.core.read } else { self.core.total } }
+        #[doc = "Returns the active [`Framing`] mode of this decoder."] #[inline(always)] pub fn framing(&self) -> Framing { match self.kind() { BD_NO_BODY => Framing::NoBody, BD_CL => Framing::ContentLength(self.core.total + self.core.remaining), BD_CHUNKED => Framing::Chunked, _ => Framing::CloseDelimited } }
+        #[doc = "Returns remaining decoded payload size bounds (`lower`..=`upper`)."] #[inline(always)] pub fn size_hint(&self) -> SizeHint { match self.kind() { BD_NO_BODY => SizeHint::with_exact(0), BD_CL => SizeHint::with_exact(self.core.remaining), BD_CHUNKED => self.core.size_hint(self.config.max_body()), _ => if self.core.is_done() { SizeHint::with_exact(0) } else { SizeHint::new(0, Some(self.core.remaining)) } } }
         #[doc = "Reinitializes the decoder for a new `framing` mode while preserving configuration (fails closed on error)."] #[inline(always)] pub fn reset(&mut self, framing: Framing) -> Result<(), P::Error> { self.reset_with_keep_alive(framing, true) }
         #[doc = "Reinitializes the decoder for a new `framing` mode and explicit head-level `keep_alive` flag while preserving configuration."] #[inline(always)] pub fn reset_with_keep_alive(&mut self, framing: Framing, keep_alive: bool) -> Result<(), P::Error> {
-            self.no_keep_alive = !keep_alive;
-            self.inner = match framing {
-                Framing::NoBody => BodyDecoderInner::NoBody,
-                Framing::ContentLength(r) => match ClDecoder::new(r, self.config) { Ok(c) => BodyDecoderInner::ContentLength(c), Err(e) => { self.inner = BodyDecoderInner::ContentLength(ClDecoder::errored_too_large()); return Err(e); } }
-                Framing::Chunked => { if let BodyDecoderInner::Chunked(core) = &mut self.inner { core.reset(); return Ok(()); } BodyDecoderInner::Chunked(ChunkedPullCore::new()) }
-                Framing::CloseDelimited => BodyDecoderInner::CloseDelimited(CloseDelimitedDecoder::new(self.config)),
+            self.core.reset();
+            let ka = if keep_alive { 0 } else { BD_NO_KEEP_ALIVE };
+            self.flags = ka | match framing {
+                Framing::NoBody => { self.core.state = PS::Done; BD_NO_BODY }
+                Framing::ContentLength(r) => { if r > self.config.max_body() { self.flags = ka | BD_CL; return Err(self.core.latch_if_needed::<P>(P::Error::from(BE::BodyTooLarge))); } (self.core.remaining, self.core.state) = (r, PS::Fixed); BD_CL }
+                Framing::Chunked => BD_CHUNKED,
+                Framing::CloseDelimited => { (self.core.remaining, self.core.state) = (self.config.max_body(), PS::Fixed); BD_CLOSE }
             };
             Ok(())
         }
-        #[doc = "Constructs a [`BodyDecoder`] from a validated [`SecureOutcome`] with authoritative RFC 9112 keep-alive tracking."] #[inline(always)] pub fn from_secure_outcome(o: &SecureOutcome, cfg: P) -> Result<Self, P::Error> { Ok(Self::new(decide_framing(o.content_length, o.is_chunked, Framing::NoBody)?, cfg)?.with_keep_alive(o.should_keep_alive())) }
+        #[doc = "Constructs a [`BodyDecoder`] from a validated [`SecureOutcome`] with authoritative RFC 9112 keep-alive and `Expect: 100-continue` tracking."] #[inline(always)] pub fn from_secure_outcome(o: &SecureOutcome, cfg: P) -> Result<Self, P::Error> { Ok(Self::new(decide_framing(o.content_length, o.is_chunked, Framing::NoBody)?, cfg)?.with_keep_alive(o.should_keep_alive()).with_expect_100_continue(o.has_expect_100_continue())) }
         #[doc = "Constructs a [`BodyDecoder`] from a validated [`SecureResponseOutcome`] and originating [`RequestMethod`] with authoritative RFC 9112 keep-alive tracking."] #[inline(always)] pub fn from_secure_response_outcome(o: &SecureResponseOutcome, m: RequestMethod, cfg: P) -> Result<Self, P::Error> { Ok(Self::new(decide_response_framing(o.content_length, o.is_chunked, o.code, m)?, cfg)?.with_keep_alive(o.should_keep_alive_for_method(m))) }
-        #[doc = "Constructs a [`BodyDecoder`] from request headers under `cfg` with authoritative RFC 9112 keep-alive tracking."] #[inline(always)] pub fn from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(headers: I, version: u8, cfg: P) -> Result<Self, P::Error> { let (f, ka) = cfg.framing_and_keep_alive_from_request_headers(headers, version)?; Ok(Self::new(f, cfg)?.with_keep_alive(ka)) }
+        #[doc = "Constructs a [`BodyDecoder`] from request headers under `cfg` with authoritative RFC 9112 keep-alive and `Expect: 100-continue` tracking."] #[inline(always)] pub fn from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(headers: I, version: u8, cfg: P) -> Result<Self, P::Error> { let (f, ka, exp) = cfg.framing_keep_alive_and_expect_from_request_headers(headers, version)?; Ok(Self::new(f, cfg)?.with_keep_alive(ka).with_expect_100_continue(exp)) }
         #[doc = "Constructs a [`BodyDecoder`] from response headers, `version`, status `code`, and `method` under `cfg` with authoritative RFC 9112 keep-alive tracking."] #[inline(always)] pub fn from_response_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(headers: I, version: u8, code: u16, method: RequestMethod, cfg: P) -> Result<Self, P::Error> { let (f, ka) = cfg.framing_and_keep_alive_from_response_headers(headers, version, code, method)?; Ok(Self::new(f, cfg)?.with_keep_alive(ka)) }
     }
     impl BodyDecoder<BodyConfig> {
-        #[doc = "Constructs a [`BodyDecoder`] from a raw buffer and dynamic `&[marbhttp_header_secure::Header]` slice with authoritative RFC 9112 keep-alive tracking."] pub fn from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, cfg: BodyConfig) -> R<Self> { let (f, ka) = framing_and_keep_alive_from_span_headers_inner(buf, headers, version, None, default, cfg.allow_te_list, cfg.max_body)?; Ok(Self::new(f, cfg)?.with_keep_alive(ka)) }
-        #[doc = "Constructs a [`BodyDecoder`] from a raw buffer and request `&[marbhttp_header_secure::Header]` slice with authoritative RFC 9112 keep-alive tracking."] pub fn from_request_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, cfg: BodyConfig) -> R<Self> { Self::from_span_headers(buf, headers, version, Framing::NoBody, cfg) }
+        #[doc = "Constructs a [`BodyDecoder`] from a raw buffer and dynamic `&[marbhttp_header_secure::Header]` slice with authoritative RFC 9112 keep-alive and `Expect: 100-continue` tracking."] pub fn from_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, default: Framing, cfg: BodyConfig) -> R<Self> { let (f, ka, exp) = framing_keep_alive_expect_from_span_headers_inner(buf, headers, version, None, default, cfg.allow_te_list, cfg.max_body)?; Ok(Self::new(f, cfg)?.with_keep_alive(ka).with_expect_100_continue(exp)) }
+        #[doc = "Constructs a [`BodyDecoder`] from a raw buffer and request `&[marbhttp_header_secure::Header]` slice with authoritative RFC 9112 keep-alive and `Expect: 100-continue` tracking."] pub fn from_request_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, cfg: BodyConfig) -> R<Self> { Self::from_span_headers(buf, headers, version, Framing::NoBody, cfg) }
         #[doc = "Constructs a [`BodyDecoder`] from a raw buffer, response `&[marbhttp_header_secure::Header]` slice, `version`, status `code`, and `method`."] pub fn from_response_span_headers(buf: &[u8], headers: &[SpanHeader], version: u8, code: u16, method: RequestMethod, cfg: BodyConfig) -> R<Self> { let (f, ka) = wrap_response_framing_ka(code, method, cfg.max_body, |lim| framing_and_keep_alive_from_span_headers_inner(buf, headers, version, Some(code), Framing::CloseDelimited, cfg.allow_te_list, lim))?; Ok(Self::new(f, cfg)?.with_keep_alive(ka)) }
     }
 
