@@ -258,7 +258,8 @@ fn framing_cwe444_bodyless_limits_and_bounds() {
         (304, Some(5), true, M::Other, Err(E::FramingConflict)),
         (200, Some(9), false, M::Head, Ok(F::NoBody)),
         (200, Some(9), true, M::Head, Err(E::FramingConflict)),
-        (200, Some(9), false, M::Connect, Ok(F::NoBody)),
+        (200, Some(9), false, M::Connect, Err(E::FramingConflict)),
+        (200, None, false, M::Connect, Ok(F::NoBody)),
         (200, Some(9), true, M::Connect, Err(E::FramingConflict)),
         (407, Some(15), false, M::Connect, Ok(F::ContentLength(15))),
         (200, None, true, M::Other, Ok(F::Chunked)),
@@ -417,8 +418,8 @@ fn followup_security_hardening_and_edges() {
         assert_eq!(encode_chunk_end_with_trailers_config([(name, b"5".as_slice())], &lenient, None, &mut out), Err(EncodeError::ForbiddenTrailer));
     }
 
-    // 2. Connection header non-tchar tokens and underscore-obfuscated framing tokens rejected in strict and lenient modes.
-    for bad_conn in [b"keep-alive, bad token".as_slice(), b"bad\x80tok", b"foo=bar", b"content_length", b"transfer_encoding", b"h_o_s_t", b"__________________Content_Length"] {
+    // 2. Connection header underscore-obfuscated framing tokens rejected in strict and lenient modes.
+    for bad_conn in [b"content_length".as_slice(), b"transfer_encoding", b"h_o_s_t", b"__________________Content_Length"] {
         for cfg in [&strict, &lenient] {
             assert_eq!(framing_from_secure_request_headers([(b"Host".as_slice(), b"a.com".as_slice()), (b"Connection", bad_conn)], 1, cfg), Err(E::FramingConflict));
             assert_eq!(framing_from_secure_response_headers([(b"Connection".as_slice(), bad_conn)], 1, 200, M::Other, cfg), Err(E::FramingConflict));

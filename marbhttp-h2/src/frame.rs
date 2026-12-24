@@ -364,6 +364,7 @@ const SLOW_ERR_PROTOCOL: u64 = 3;
 const SLOW_ERR_INVALID_PADDING: u64 = 4;
 const SLOW_ERR_FLOW_CONTROL: u64 = 5;
 const SLOW_ERR_WINDOW_OVERFLOW: u64 = 6;
+const SLOW_ERR_STREAM_PROTOCOL: u64 = 7;
 
 #[inline(always)]
 const fn slow_ok(a: u32, b: u32, slice_start: u8, pad_len: u8) -> (u64, u64) {
@@ -378,6 +379,7 @@ const fn slow_err_to_h2(code: u64) -> H2Error {
         SLOW_ERR_PROTOCOL => H2Error::ProtocolError,
         SLOW_ERR_INVALID_PADDING => H2Error::InvalidPadding,
         SLOW_ERR_FLOW_CONTROL => H2Error::FlowControlError,
+        SLOW_ERR_STREAM_PROTOCOL => H2Error::StreamProtocolError,
         _ => H2Error::WindowOverflow,
     }
 }
@@ -528,7 +530,7 @@ fn validate_frame_slow(hdr_bytes: &[u8; FRAME_HEADER_LEN], payload: &[u8]) -> (u
         FrameType::WindowUpdate => (|| {
             ensure!(payload.len() == 4, H2Error::FrameSizeError);
             let increment = be_u32(payload) & STREAM_ID_MASK;
-            ensure!(increment != 0, H2Error::WindowOverflow);
+            ensure!(increment != 0, if sid == 0 { H2Error::WindowOverflow } else { H2Error::StreamProtocolError });
             Ok(slow_ok(increment, 0, 0, 0))
         })(),
         FrameType::Continuation => {
@@ -555,6 +557,7 @@ fn validate_frame_slow(hdr_bytes: &[u8; FRAME_HEADER_LEN], payload: &[u8]) -> (u
         Err(H2Error::ProtocolError) => (0, SLOW_ERR_PROTOCOL),
         Err(H2Error::InvalidPadding) => (0, SLOW_ERR_INVALID_PADDING),
         Err(H2Error::FlowControlError) => (0, SLOW_ERR_FLOW_CONTROL),
+        Err(H2Error::StreamProtocolError) => (0, SLOW_ERR_STREAM_PROTOCOL),
         Err(_) => (0, SLOW_ERR_WINDOW_OVERFLOW),
     }
 }

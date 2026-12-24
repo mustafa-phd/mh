@@ -161,17 +161,7 @@ const FRAMING_HEADERS: &[&[u8]] = &[b"content-length", b"transfer-encoding", b"h
 fn validate_connection_tokens(val: &[u8]) -> R<()> {
     for part in val.split(|&b| b == b',') {
         let tok = trim_ows(part);
-        if tok.is_empty() {
-            continue;
-        }
-        let mut has_us = false;
-        for &b in tok {
-            if !TE_TOKEN_CHARS[b as usize] {
-                return Err(SE::FramingConflict);
-            }
-            has_us |= b == b'_';
-        }
-        if has_us && matches_obfuscated(tok, &FRAMING_HEADERS[..3]) {
+        if has_underscore(tok) && matches_obfuscated(tok, &FRAMING_HEADERS[..3]) {
             return Err(SE::FramingConflict);
         }
     }
@@ -226,7 +216,13 @@ pub fn framing_from_secure_outcome(o: &SO) -> R<SF> {
 /// Decides secure response body framing from Content-Length, chunked flag, status code, and originating [`RequestMethod`].
 #[inline]
 pub fn framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> {
+    if !(100..=999).contains(&st) {
+        return Err(SE::FramingConflict);
+    }
     let f = decide_framing::<SE>(cl, ch, SF::CloseDelimited)?;
+    if matches!(m, RM::Connect) && (200..300).contains(&st) && (cl.is_some() || ch) {
+        return Err(SE::FramingConflict);
+    }
     Ok(if response_has_no_body(st, m) { SF::NoBody } else { f })
 }
 

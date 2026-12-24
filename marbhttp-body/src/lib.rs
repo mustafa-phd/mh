@@ -2975,7 +2975,13 @@ impl<P: BodyPolicy> BodyDecoder<P> {
     /// Constructs a [`BodyDecoder`] from a validated [`SecureResponseOutcome`] and originating [`RequestMethod`].
     #[inline]
     pub fn from_secure_response_outcome(o: &SecureResponseOutcome, m: RequestMethod, cfg: P) -> Result<Self, P::Error> {
+        if !(100..=999).contains(&o.code) {
+            return Err(P::Error::from(BE::FramingConflict));
+        }
         let f = decide_framing(o.content_length, o.is_chunked, Framing::CloseDelimited)?;
+        if matches!(m, RequestMethod::Connect) && (200..300).contains(&o.code) && (o.content_length.is_some() || o.is_chunked) {
+            return Err(P::Error::from(BE::FramingConflict));
+        }
         Self::new(if response_has_no_body(o.code, m) { Framing::NoBody } else { f }, cfg)
     }
 

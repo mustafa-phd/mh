@@ -28,8 +28,8 @@ for harness in ls-hpack/bench.c nghttp2/bench.c h2o/bench.c ls-qpack/bench.c ngh
     if [[ ! -f "${SCRIPT_DIR}/${harness}" ]]; then
         fail "missing expected C harness: ${harness}"
     fi
-    if ! grep -q 'bench_run_codec_suite' "${SCRIPT_DIR}/${harness}"; then
-        fail "C harness ${harness} must use shared bench_run_codec_suite helper"
+    if ! grep -q 'bench_run_codec_suite_loaded' "${SCRIPT_DIR}/${harness}"; then
+        fail "C harness ${harness} must use shared bench_run_codec_suite_loaded helper"
     fi
     pass "C harness uses shared runner: ${harness}"
 done
@@ -41,13 +41,13 @@ for harness in nghttp2/bench.c h2o/bench.c nghttp3/bench.c; do
     pass "C harness includes frame benchmark: ${harness}"
 done
 
-if grep -qE 'bench_run_named_payload\s*\(' "${SCRIPT_DIR}/common/bench_common.h"; then
-    fail "bench_common.h must not retain dead bench_run_named_payload helper"
+if grep -qE 'bench_run_(named_payload|codec_suite)\s*\(' "${SCRIPT_DIR}/common/bench_common.h"; then
+    fail "bench_common.h must not retain dead bench_run_named_payload or bench_run_codec_suite wrappers"
 fi
 if ! grep -q 'bench_parse_kv_headers' "${SCRIPT_DIR}/common/bench_common.h"; then
     fail "bench_common.h must provide bench_parse_kv_headers helper"
 fi
-pass "bench_common.h removes dead helper and provides bench_parse_kv_headers"
+pass "bench_common.h removes dead wrappers and provides bench_parse_kv_headers"
 
 for harness in nghttp2/bench.c ls-hpack/bench.c h2o/bench.c hyperium-h2/src/main.rs; do
     if ! grep -q 'h2-encode' "${SCRIPT_DIR}/${harness}"; then
