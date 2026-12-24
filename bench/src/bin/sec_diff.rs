@@ -52,25 +52,145 @@ items! {
         sample.len() + 1
     }
     fn run_sec_diff() -> SecDiffReport {
-        let req_c: Vec<&[u8]> = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\t: chunked\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0b: chunked\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\n Content-Length: 5\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\n\tContent-Length: 5\r\n\r\n|GET / HTTP/1.1\r\nHo\x00st: a\r\n\r\n|GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n|GET / HTTP/1.1\rX: y\r\n\r\n|GET / HTTP/1.1\nHost: a\n\n|GET / HTTP/1.1\r\nHost: a\r\n\r\nEXTRA|POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n|FOO / HTTP/1.1\r\nHost: a\r\n\r\n|GET  / HTTP/1.1\r\nHost: a\r\n\r\n|GET / HTTP/1.1\r\nHost: a\r\nX: \xff\xfe\r\n\r\n".split(|&b| b == b'|').collect();
-        let resp_c: Vec<&[u8]> = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n|HTTP/1.1 204 No Content\r\n\r\n|HTTP/1.0 200 OK\r\nServer: a\r\n\r\n|HTTP/1.1 200 \r\nX: 1\r\n\r\n|HTTP/1.1 200\r\nX: 1\r\n\r\n|HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n|HTTP/1.1 200 OK\r\nBad Name: v\r\n\r\n|HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n|HTTP/1.1 200 OK\nX: 1\n\n|HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n|HTTP/1.1 999 Custom\r\nX: 1\r\n\r\nEXTRA|HTTP/1.1 20a OK\r\nX: 1\r\n\r\n".split(|&b| b == b'|').collect();
-        let chk_c: Vec<&[u8]> = b"0\r\n\r\n|0\r\nContent-Length: 5\r\n\r\n|0\r\nTransfer-Encoding: chunked\r\n\r\n|0\r\nHost: evil.com\r\n\r\n|0\r\nX_Under: 1\r\n\r\n|5\nhello\n0\n\n|ffffffffffffffff\r\n|10000000000000000\r\n|5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED".split(|&b| b == b'|').collect();
+        let req_c: Vec<&[u8]> = [
+            // Baseline + PortSwigger CL.TE / TE.CL / TE.TE obfuscation
+            &b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 05\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\t: chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0b: chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0c: chunked\r\n\r\n",
+            // HTTP Garden / http-desync-guardian / T-Reqs / HDiff obs-fold, bare CR/LF, NUL, whitespace/version confusion
+            b"GET / HTTP/1.1\r\nHost: a\r\n Content-Length: 5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n\tContent-Length: 5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHo\x00st: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n",
+            b"GET / HTTP/1.1\rX: y\r\n\r\n",
+            b"GET / HTTP/1.1\nHost: a\n\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\nEXTRA",
+            b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+            b"FOO / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
+            b"GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.9\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+            b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: \xff\xfe\r\n\r\n",
+            // h2csmuggler hop-by-hop Connection / Upgrade: h2c / HTTP2-Settings
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n",
+            b"GET /admin HTTP/1.1\r\nHost: a\r\nConnection: close, X-Forwarded-For, Upgrade\r\nUpgrade: h2c\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n",
+        ]
+        .to_vec();
+        let resp_c: Vec<&[u8]> = [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nServer: a\r\n\r\n",
+            b"HTTP/1.1 200 \r\nX: 1\r\n\r\n",
+            b"HTTP/1.1 200\r\nX: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nBad Name: v\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX: 1\r\n 2\r\n\r\n",
+            b"HTTP/1.1 200 OK\nX: 1\n\n",
+            b"HTTP/1.1 200 OK\r\nX: \xff\xfe\r\n\r\n",
+            b"HTTP/1.1 999 Custom\r\nX: 1\r\n\r\nEXTRA",
+            b"HTTP/1.1 20a OK\r\nX: 1\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        ]
+        .to_vec();
+        let chk_c: Vec<&[u8]> = [
+            &b"0\r\n\r\n"[..],
+            b"0\r\nContent-Length: 5\r\n\r\n",
+            b"0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"0\r\nHost: evil.com\r\n\r\n",
+            b"0\r\nX_Under: 1\r\n\r\n",
+            b"5\nhello\n0\n\n",
+            b"ffffffffffffffff\r\n",
+            b"10000000000000000\r\n",
+            b"+5\r\nhello\r\n0\r\n\r\n",
+            b"-5\r\nhello\r\n0\r\n\r\n",
+            b"0x5\r\nhello\r\n0\r\n\r\n",
+            b" 5\r\nhello\r\n0\r\n\r\n",
+            b"5;ext=\"a\rb\"\r\nhello\r\n0\r\n\r\n",
+            b"5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED",
+            b"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: evil\r\n\r\n",
+        ]
+        .to_vec();
         let body_c: &[&[u8]] = &[b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef"];
         let rng_c: Vec<&[u8]> = b"bytes=0-0|bytes=-0|bytes=10-5|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20|bytes 0-499/1234|bytes */1234|\"etag\"".split(|&b| b == b'|').collect();
         let cond_c: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, immutable, must-revalidate|max-age=\"bad\"".split(|&b| b == b'|').collect();
-        let uri_c: Vec<&[u8]> = b"/|*|/a/b?k=v&x=&=y|http://[::1]:8080/x|example.com:443|bad host|/bad\x00path".split(|&b| b == b'|').collect();
+        let uri_c: Vec<&[u8]> = [
+            &b"/"[..],
+            b"*",
+            b"/a/b?k=v&x=&=y",
+            b"/a/b/../c?k=%2F",
+            b"http://[::1]:8080/x",
+            b"http://evil.com\\@good.com/",
+            b"http://a@b@c.com/",
+            b"example.com:443",
+            b"example.com:080",
+            b"example.com:65536",
+            b"bad host",
+            b"/bad\x00path",
+            b"/bad\r\npath",
+        ]
+        .to_vec();
         let h2_c: &[&[u8]] = &[
-            b"", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80",
-            b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\xff\xff\xff\x00\x00\x00\x00\x00\x01",
+            b"",
+            b"\x00\x00\x00\x04\x01\x00\x00\x00\x00",
+            b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80",
+            b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678",
+            b"\xff\xff\xff\x00\x00\x00\x00\x00\x01",
             b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1",
-            b"\x82\x87\x84\x00\x01a\x01b", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x80",
+            // FRAMESHIFTER / PortSwigger H2.CL, H2.TE, CRLF injection, padded/continuation/HPACK smuggling
+            b"\x00\x00\x02\x00\x08\x00\x00\x00\x01\x02\x00",
+            b"\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82",
+            b"\x00\x00\x01\x09\x04\x00\x00\x00\x01\x87",
+            b"\x82\x87\x84\x00\x11transfer-encoding\x07chunked",
+            b"\x82\x87\x84\x00\x0econtent-length\x015\x00\x0econtent-length\x019",
+            b"\x82\x87\x84\x00\x03x-a\x0bv\r\nX-Smug: 1",
+            b"\x82\x87\x84\x00\x01a\x01b",
+            b"\x88\x5f\x10application/json",
+            b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe",
+            b"\x80",
+            b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
         ];
         let h3_c: &[&[u8]] = &[
-            b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x02\x00", b"\x04\x02\x06\x40\x40",
-            b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram",
-            b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json",
-            b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81",
+            b"",
+            b"\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"\x00\x00",
+            // QuicDrawH3 / QUIC-Fuzz: reserved H2 frame types on H3, non-minimal varints, QPACK desync/CRLF
+            b"\x02\x00",
+            b"\x06\x00",
+            b"\x08\x00",
+            b"\x09\x00",
+            b"\x40\x00",
+            b"\x80\x00\x00\x3f",
+            b"\x04\x02\x06\x40\x40",
+            b"\x07\x01\x04",
+            b"\x21\x04test",
+            b"\x80\x0f\x07\x00\x04\x00u=0",
+            b"\x00hello-dgram",
+            b"\x00\x00\xd1\xd7\xc1",
+            b"\x00\x00\xd1\xd7\xc1\x23x-a\x0bv\r\nX-Smug: 1",
+            b"\x00\x00\xd9\x5f\x04json",
+            b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1",
+            b"\x02\x00\x80\x81",
             b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40",
         ];
         let (h, mut r) = (bench::REQ_B430, SecDiffReport::default());
@@ -113,7 +233,7 @@ mod tests {
     items! {
         #[test] fn sec_diff_suite_and_report_flags() {
             let r = run_sec_diff();
-            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 18, 12, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1]);
+            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 35, 16, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1]);
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
             let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30, 46], fails: [0; 16] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);

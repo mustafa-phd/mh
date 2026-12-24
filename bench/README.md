@@ -55,3 +55,49 @@ To benchmark `marbhttp` against all 10 elite HTTP/1.x parsers tracked in `مصا
 - **Zig harness** (`hparse`): `nikneym/hparse` is implemented in Zig; requires `zig` (`>= 0.15`). If `zig` is not installed, `run_all.sh` logs a clear diagnostic and skips `hparse` while running all other competitors.
 - **Rust harness** (`faf`): standalone crate excluded from the root Cargo workspace, built inside `target/competitors-cache/` using the sparse-checked-out `frameworks/Rust/faf` + `errantmind/faf` SSE4.2 parser.
 - All fetched sources, build outputs, and intermediate TSVs stay inside gitignored `target/competitors-cache/` so `git status` remains clean.
+
+## RFC Conformance, Smuggling/Differential Fuzzing & Local Security Verification
+
+`bench` includes deterministic RFC conformance, HTTP smuggling/desync differential verification, and grammar-aware differential fuzzing binaries that exercise all 6 `marbhttp-*` crates without modifying library dependencies:
+
+```bash
+# Deterministic RFC 9110/9111/9112/9113/9114/3986/9651 conformance suite
+# (h1spec/Http11Probe, h2spec + RFC 7541 hpack-test-case, h3spec + QPACK/QUIC varints,
+#  URI/authority differential edge cases, RFC 9651/9218 Priority & Cache-Control)
+cargo run --release -p bench --bin rfc_conformance
+
+# Smuggling/desync differential corpus
+# (HTTP Garden, PortSwigger CL.TE/TE.CL/TE.TE/H2.CL/H2.TE/CRLF, FRAMESHIFTER,
+#  T-Reqs/HDiff, h2csmuggler, http-desync-guardian, QuicDrawH3/QUIC-Fuzz)
+cargo run --release -p bench --bin sec_diff
+
+# ABNF grammar-aware structured differential fuzzer across all parsers & codecs
+cargo run --release -p bench --bin difffuzz -- --iters 5000
+
+# All-in-one local verification runner (runs tests, rfc_conformance, sec_diff, difffuzz,
+# and auto-detects Miri, libFuzzer+ASan/UBSan, and Kani)
+bash bench/verify/run_security_verify.sh
+```
+
+### Optional Local UB / Sanitizer / Formal Verification Invocations
+
+- **Miri (Undefined Behavior check on pure-safe / `no_std` scalar paths)**:
+  ```bash
+  rustup toolchain install nightly --component miri
+  for pkg in marbhttp-header-secure marbhttp-body marbhttp-body-secure marbhttp-h2 marbhttp-h3; do
+      cargo +nightly miri test --no-default-features --lib -p "$pkg"
+  done
+  ```
+- **libFuzzer + ASan/UBSan**:
+  ```bash
+  rustup toolchain install nightly
+  cargo install cargo-fuzz
+  RUSTFLAGS="-Zsanitizer=address,undefined" \
+      cargo +nightly fuzz run --fuzz-dir marbhttp-header/fuzz fuzz_all -- -max_total_time=60
+  ```
+- **Kani (bounded model checking / formal verification)**:
+  ```bash
+  cargo install --locked kani-verifier && cargo kani setup
+  cargo kani -p marbhttp-header-secure
+  ```
+
