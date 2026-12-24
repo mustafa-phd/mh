@@ -6,7 +6,7 @@ macro_rules! define_known_headers {
         #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum KnownHeader { $(#[doc = concat!("The `", $name, "` header.")] $v,)* }
         impl KnownHeader {
-            /// Total number of [`KnownHeader`] variants (`64`).
+            /// Total number of [`KnownHeader`] variants (`65`).
             pub const COUNT: usize = [$(Self::$v,)*].len();
             /// All [`KnownHeader`] variants in discriminant order.
             pub const ALL: [Self; Self::COUNT] = [$(Self::$v,)*];
@@ -15,7 +15,7 @@ macro_rules! define_known_headers {
             #[inline(always)] pub const fn as_str(self) -> &'static str { Self::NAMES[self as usize] }
             /// Returns the canonical lowercase HTTP header name as a byte slice.
             #[inline(always)] pub const fn as_bytes(self) -> &'static [u8] { self.as_str().as_bytes() }
-            /// Returns the compact `0..64` table index for this header.
+            /// Returns the compact `0..65` table index for this header.
             #[inline(always)] pub const fn index(self) -> usize { self as usize }
         }
         impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
@@ -41,17 +41,17 @@ define_known_headers! {
     Origin => "origin", Pragma => "pragma", ProxyAuthenticate => "proxy-authenticate", ProxyAuthorization => "proxy-authorization",
     Range => "range", Referer => "referer", RetryAfter => "retry-after", Server => "server", SetCookie => "set-cookie",
     StrictTransportSecurity => "strict-transport-security", Te => "te", Trailer => "trailer", UserAgent => "user-agent",
-    Vary => "vary", Via => "via", WwwAuthenticate => "www-authenticate", XForwardedFor => "x-forwarded-for", XForwardedProto => "x-forwarded-proto",
+    Vary => "vary", Via => "via", WwwAuthenticate => "www-authenticate", XForwardedFor => "x-forwarded-for", XForwardedHost => "x-forwarded-host", XForwardedProto => "x-forwarded-proto",
 }
 
 const INDEX_EMPTY: u8 = 0xFF;
 const INDEX_OVERFLOW: u8 = 0xFE;
 
-/// Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values (72 bytes).
+/// Stack-allocated, `Copy`, allocation-free O(1) index for standard [`KnownHeader`] values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeaderIndex {
     slots: [u8; KnownHeader::COUNT],
-    multi: u64,
+    multi: u128,
 }
 impl_default!(HeaderIndex => Self::empty());
 
@@ -119,7 +119,7 @@ compact_items! {
         let k = (len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16);
         let entry = KNOWN_TABLE.phf[(k.wrapping_mul(PHF_MUL) >> 24) as usize];
         if (entry >> 8) as usize != len { return None; }
-        let id = (entry & 0x3F) as usize;
+        let id = (entry & 0xFF) as usize;
         eq_known_lower_row(name, &KNOWN_TABLE.rows[id], len).then_some(KnownHeader::ALL[id])
     }
 
@@ -130,7 +130,7 @@ compact_items! {
         #[doc(hidden)] #[inline(always)]
         pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
             let k = header.index();
-            if self.slots[k] == INDEX_EMPTY { self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW }; } else { self.multi |= 1u64 << k; }
+            if self.slots[k] == INDEX_EMPTY { self.slots[k] = if slot_idx < INDEX_OVERFLOW as usize { slot_idx as u8 } else { INDEX_OVERFLOW }; } else { self.multi |= 1u128 << k; }
         }
         /// Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`.
         #[inline]
@@ -144,7 +144,7 @@ compact_items! {
         /// Returns `true` in O(1) if `header` was observed at least once.
         #[inline(always)] pub const fn contains(&self, header: KnownHeader) -> bool { self.slots[header as usize] != INDEX_EMPTY }
         /// Returns `true` in O(1) if `header` was observed two or more times.
-        #[inline(always)] pub const fn has_multiple(&self, header: KnownHeader) -> bool { (self.multi & (1u64 << (header as u8))) != 0 }
+        #[inline(always)] pub const fn has_multiple(&self, header: KnownHeader) -> bool { (self.multi & (1u128 << (header as u8))) != 0 }
         /// Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow).
         #[inline]
         pub fn get_span(&self, header: KnownHeader, buf: &[u8], headers: &[Header]) -> Option<Span> {

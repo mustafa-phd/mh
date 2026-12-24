@@ -668,6 +668,7 @@ doc_struct! {
 }
 doc_enum! {
     /// Error returned by [`percent_decode`] and [`normalize_path`] family functions.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum UriNormalizeError {
         InvalidPercentEncoding => "A `%` byte was not followed by two valid ASCII hexadecimal digits.";

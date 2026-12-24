@@ -12,6 +12,7 @@ use crate::{_swar, bail_if, compact_items, doc_enum, ensure, is_all_vchar_sp, re
 
 doc_enum! {
     /// Error returned when parsing a `Cookie` or `Set-Cookie` header fails RFC 6265 validation.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum CookieError {
         EmptyName => "Cookie name was empty.";
