@@ -15,11 +15,11 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, classify_known_header, compact_items, doc_enum, ensure, read_le_u32, read_le_u64,
+    bail_if, classify_known_header, compact_items, doc_enum, ensure, impl_error_display, read_le_u32, read_le_u64,
     sink::write_atomic,
-    tchar_name_valid, trim_ows,
+    split_byte_swar, tchar_name_valid, trim_ows,
     uri::{self, HostKind},
-    ByteSink, KnownHeader, SinkOverflow,
+    write_u64_sink, ByteSink, KnownHeader, SinkOverflow,
 };
 
 doc_enum! {
@@ -146,54 +146,16 @@ pub struct CorsHeaderIter<'a> {
 }
 
 compact_items! {
-    impl core::fmt::Display for CorsError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str(match *self {
-                Self::Empty => "empty CORS header value",
-                Self::InvalidOrigin => "invalid Origin header value",
-                Self::InvalidMethod => "invalid CORS method token",
-                Self::InvalidHeaderName => "invalid CORS header name",
-                Self::InvalidCredentials => "invalid Access-Control-Allow-Credentials value",
-                Self::InvalidMaxAge => "invalid Access-Control-Max-Age value",
-                Self::Overflow => "CORS numeric or buffer overflow",
-                Self::InvalidSyntax => "invalid CORS header syntax",
-            })
-        }
-    }
-    impl core::error::Error for CorsError {}
+    impl_error_display!(CorsError {
+        Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value",
+        InvalidMethod => "invalid CORS method token", InvalidHeaderName => "invalid CORS header name",
+        InvalidCredentials => "invalid Access-Control-Allow-Credentials value", InvalidMaxAge => "invalid Access-Control-Max-Age value",
+        Overflow => "CORS numeric or buffer overflow", InvalidSyntax => "invalid CORS header syntax",
+    });
     impl From<SinkOverflow> for CorsError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
 
     #[inline(always)] fn is_tchar_token(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) }
-
-    #[inline(always)]
-    fn write_u64_sink<S: ByteSink + ?Sized>(mut v: u64, out: &mut S) -> Result<(), SinkOverflow> {
-        let (mut buf, mut i) = ([0u8; 20], 20usize);
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 { break; }
-        }
-        out.try_extend_from_slice(&buf[i..])
-    }
-
-    #[inline(always)]
-    fn split_comma_opt(s: &[u8]) -> (&[u8], Option<&[u8]>) {
-        let mut i = 0usize;
-        while i + 8 <= s.len() {
-            let m = _swar::word_has_mask(read_le_u64(s, i), b',');
-            if m != 0 {
-                let p = i + (m.trailing_zeros() >> 3) as usize;
-                return (&s[..p], Some(&s[p + 1..]));
-            }
-            i += 8;
-        }
-        while i < s.len() {
-            if s[i] == b',' { return (&s[..i], Some(&s[i + 1..])); }
-            i += 1;
-        }
-        (s, None)
-    }
+    #[inline(always)] fn split_comma_opt(s: &[u8]) -> (&[u8], Option<&[u8]>) { split_byte_swar(s, b',') }
 
     impl<'a> Origin<'a> {
         #[inline]
@@ -512,7 +474,7 @@ compact_items! {
                 if let Some(kh) = classify_known_header(tok) {
                     known.insert(kh);
                 } else {
-                    ensure!(is_tchar_token(tok), CorsError::InvalidHeaderName);
+                    ensure!(is_tchar_token(tok) && tok != b"*", CorsError::InvalidHeaderName);
                     has_custom = true;
                 }
                 match next { Some(r) => rest = r, None => break }
@@ -549,7 +511,7 @@ compact_items! {
             write_atomic(out, |s| {
                 let mut first = true;
                 for h in self.iter() {
-                    ensure!(is_tchar_token(h), CorsError::InvalidHeaderName);
+                    ensure!(is_tchar_token(h) && h != b"*", CorsError::InvalidHeaderName);
                     if !first { s.try_extend_from_slice(b", ")?; }
                     first = false;
                     s.try_extend_from_slice(h)?;

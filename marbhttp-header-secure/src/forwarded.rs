@@ -9,11 +9,11 @@
 //! ```
 
 use crate::{
-    bail_if, compact_items, doc_enum, ensure, eq_ascii_4, is_ctl_byte,
+    bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar,
     sink::write_atomic,
-    trim_ows,
+    skip_ows, trim_ows,
     uri::{self, Authority},
-    ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
+    write_u64_sink, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -119,32 +119,15 @@ pub struct ViaIter<'a> {
 }
 
 compact_items! {
-    impl core::fmt::Display for ForwardedError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str(match *self {
-                Self::Empty => "empty forwarding header",
-                Self::InvalidSyntax => "invalid forwarding header syntax",
-                Self::InvalidNode => "invalid Forwarded node",
-                Self::InvalidHost => "invalid forwarded host",
-                Self::InvalidProto => "invalid forwarded proto",
-                Self::InvalidVia => "invalid Via header",
-                Self::TooManyExtensions => "too many Forwarded extension parameters",
-                Self::Overflow => "forwarding sink overflow",
-            })
-        }
-    }
-    impl core::error::Error for ForwardedError {}
+    impl_error_display!(ForwardedError {
+        Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax",
+        InvalidNode => "invalid Forwarded node", InvalidHost => "invalid forwarded host",
+        InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header",
+        TooManyExtensions => "too many Forwarded extension parameters", Overflow => "forwarding sink overflow",
+    });
     impl From<SinkOverflow> for ForwardedError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
 
-    #[inline(always)] fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && s.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
     #[inline(always)] fn is_obf(s: &[u8]) -> bool { s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) }
-
-    #[inline(always)]
-    fn write_u16_sink<S: ByteSink + ?Sized>(mut v: u16, out: &mut S) -> Result<(), SinkOverflow> {
-        let (mut buf, mut i) = ([0u8; 5], 5usize);
-        loop { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
-        out.try_extend_from_slice(&buf[i..])
-    }
 
     #[inline(always)]
     fn parse_port_u16(s: &[u8]) -> Option<u16> {
@@ -256,12 +239,11 @@ compact_items! {
 
     /// Single-pass fused parser for a `Forwarded` element, optionally stopping at an unquoted `,`.
     fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ForwardedElement<'a>, Option<&'a [u8]>), ForwardedError> {
-        let mut i = 0usize;
-        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        let mut i = skip_ows(s, 0);
         if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); }
         let mut el = ForwardedElement::empty();
         loop {
-            while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+            i = skip_ows(s, i);
             let ks = i;
             while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
             ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
@@ -303,7 +285,7 @@ compact_items! {
                     el.extension_count += 1;
                 }
             }
-            while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+            i = skip_ows(s, i);
             if i == s.len() { return Ok((el, None)); }
             if allow_comma && s[i] == b',' { return Ok((el, Some(&s[i + 1..]))); }
             ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
@@ -391,7 +373,7 @@ compact_items! {
         if let Some(p) = node.port {
             out.try_push(b':')?;
             match p {
-                NodePort::Numeric(n) => write_u16_sink(n, out)?,
+                NodePort::Numeric(n) => write_u64_sink(n as u64, out)?,
                 NodePort::Obfuscated(o) => { ensure!(is_obf(o), ForwardedError::InvalidNode); out.try_extend_from_slice(o)?; }
             }
         }
@@ -428,6 +410,7 @@ compact_items! {
     pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> {
         write_atomic(out, |s| {
             if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
+                ensure!(ex.is_ascii(), ForwardedError::InvalidSyntax);
                 for el in parse_forwarded(ex) { el?; }
                 s.try_extend_from_slice(ex)?;
                 s.try_extend_from_slice(b", ")?;
@@ -570,8 +553,7 @@ compact_items! {
 
     /// Single-pass fused parser for a `Via` hop, optionally stopping at a depth-0 `,`.
     fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Option<&'a [u8]>), ForwardedError> {
-        let mut i = 0usize;
-        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        let mut i = skip_ows(s, 0);
         if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); }
         let p_start = i;
         while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
@@ -587,19 +569,18 @@ compact_items! {
             (None, &s[p_start..i])
         };
         let ws_start = i;
-        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        i = skip_ows(s, i);
         ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia);
         let rb_start = i;
         while i < s.len() && !matches!(s[i], b' ' | b'\t') && !(allow_comma && s[i] == b',') { i += 1; }
         let received_by = &s[rb_start..i];
         ensure!(is_tchar(received_by) || is_valid_host_no_empty_port(received_by), ForwardedError::InvalidVia);
-        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        i = skip_ows(s, i);
         if i == s.len() { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment: None }, None)); }
         if allow_comma && s[i] == b',' { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment: None }, Some(&s[i + 1..]))); }
         let end = scan_comment(s, i)?;
         let comment = Some(&s[i..end]);
-        i = end;
-        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        i = skip_ows(s, end);
         if i == s.len() { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, None)); }
         if allow_comma && s[i] == b',' { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, Some(&s[i + 1..]))); }
         Err(ForwardedError::InvalidVia)
@@ -666,6 +647,7 @@ compact_items! {
     pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> {
         write_atomic(out, |s| {
             if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) {
+                ensure!(ex.is_ascii(), ForwardedError::InvalidVia);
                 for prev in parse_via(ex) { prev?; }
                 s.try_extend_from_slice(ex)?;
                 s.try_extend_from_slice(b", ")?;

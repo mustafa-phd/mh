@@ -100,6 +100,17 @@ macro_rules! impl_default {
     ($ty:ty => $expr:expr) => { impl Default for $ty { #[inline] fn default() -> Self { $expr } } };
     ($($ty:ty => $expr:expr;)+) => { $(impl Default for $ty { #[inline] fn default() -> Self { $expr } })+ };
 }
+macro_rules! impl_error_display {
+    ($ty:ty { $($var:ident => $msg:literal),+ $(,)? }) => {
+        impl core::fmt::Display for $ty {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(match *self { $(Self::$var => $msg,)+ })
+            }
+        }
+        impl core::error::Error for $ty {}
+    };
+}
+pub(crate) use impl_error_display;
 #[doc(hidden)]
 #[macro_export]
 macro_rules! doc_struct_enum {
@@ -221,6 +232,25 @@ compact_items! {
     pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
 
+    #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i }
+    #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && s.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
+    #[inline(always)]
+    pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(mut v: u64, out: &mut S) -> Result<(), SinkOverflow> {
+        let (mut buf, mut i) = ([0u8; 20], 20usize);
+        loop { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+        out.try_extend_from_slice(&buf[i..])
+    }
+    #[inline(always)]
+    pub(crate) fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
+        let mut i = 0usize;
+        while i + 8 <= s.len() {
+            let m = _swar::word_has_mask(read_le_u64(s, i), delim);
+            if m != 0 { let p = i + (m.trailing_zeros() >> 3) as usize; return (&s[..p], Some(&s[p + 1..])); }
+            i += 8;
+        }
+        while i < s.len() { if s[i] == delim { return (&s[..i], Some(&s[i + 1..])); } i += 1; }
+        (s, None)
+    }
     #[inline(always)] pub(crate) const fn is_ctl_byte(b: u8) -> bool { (b < 0x20 && b != b'\t') || b == 0x7f }
     #[inline(always)] pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { const B: u64 = 0x0101_0101_0101_0101; !((w | 0x8080_8080_8080_8080).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B) }
     #[inline(always)] pub(crate) const fn swar_out4(w: u32, lo: u8, hi: u8) -> u32 { const B: u32 = 0x0101_0101; !((w | 0x8080_8080).wrapping_sub(lo as u32 * B)) | w.wrapping_add((127 - hi) as u32 * B) }

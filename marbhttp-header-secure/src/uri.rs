@@ -12,8 +12,8 @@
 use alloc::{borrow::Cow, vec::Vec};
 
 use crate::{
-    _swar, bail_if, chunk16, compact_items, doc_enum, doc_struct, ensure, parse_cl_le19, read_le_u32, read_le_u64, scan_ge16_pos, sink::write_atomic, span_bytes, swar_out4, swar_out8, ByteSink, SecureError,
-    SinkOverflow, SliceSink, Span, HEX_LUT, PCHAR_LUT,
+    _swar, bail_if, chunk16, compact_items, doc_enum, doc_struct, ensure, impl_error_display, parse_cl_le19, read_le_u32, read_le_u64, scan_ge16_pos, sink::write_atomic, span_bytes, swar_out4, swar_out8, ByteSink,
+    SecureError, SinkOverflow, SliceSink, Span, HEX_LUT, PCHAR_LUT,
 };
 
 const HOST_FAST: [u8; 256] = {
@@ -853,18 +853,11 @@ compact_items! {
         bail_if!(ps.is_empty(), SecureError::MalformedRequestTarget);
         parse_pq_inner(buf, span.off as usize, ps.len(), span.off, false)
     }
-    impl core::fmt::Display for UriNormalizeError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str(match *self {
-                Self::InvalidPercentEncoding => "invalid percent-encoding sequence",
-                Self::EmbeddedNul => "embedded NUL byte in URI",
-                Self::PathTraversal => "URI path traversal past root",
-                Self::PathTooDeep => "URI path segment nesting depth exceeded",
-                Self::BufferTooSmall => "destination buffer too small for normalized URI",
-            })
-        }
-    }
-    impl core::error::Error for UriNormalizeError {}
+    impl_error_display!(UriNormalizeError {
+        InvalidPercentEncoding => "invalid percent-encoding sequence", EmbeddedNul => "embedded NUL byte in URI",
+        PathTraversal => "URI path traversal past root", PathTooDeep => "URI path segment nesting depth exceeded",
+        BufferTooSmall => "destination buffer too small for normalized URI",
+    });
     impl From<SinkOverflow> for UriNormalizeError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
     impl<'a> Decoded<'a> {
         /// Returns `true` when the zero-copy fast path was taken.

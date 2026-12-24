@@ -642,11 +642,6 @@ compact_items! {
                 (self.max_val, self.len) = (None, 0);
             }
         }
-        #[inline(always)]
-        const fn bucket(key: u64, seed: u64, mask: usize) -> usize {
-            let r = ((key ^ seed) as u128).wrapping_mul(seed as u128);
-            (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask
-        }
         #[cold] #[inline(never)] fn get_max(&self) -> Option<&V> { self.max_val.as_deref() }
         #[cold] #[inline(never)] fn get_mut_max(&mut self) -> Option<&mut V> { self.max_val.as_deref_mut() }
         #[cold] #[inline(never)]
@@ -659,39 +654,26 @@ compact_items! {
             if prev.is_some() { self.len -= 1; }
             prev
         }
-        #[inline(always)]
-        fn find_slot(&self, key: u64) -> Option<usize> {
-            let keys = self.keys.as_slice();
-            if keys.is_empty() { return None; }
-            let mask = keys.len() - 1;
-            let mut i = Self::bucket(key, self.seed, mask);
-            loop {
-                let k = keys[i];
-                if k == key { return Some(i); }
-                if k == INTMAP_EMPTY { return None; }
-                i = (i + 1) & mask;
-            }
-        }
         /// Returns a shared reference to the value for `key`, if present.
         #[inline(always)]
         pub fn get(&self, key: u64) -> Option<&V> {
             if self.len == 0 { return None; }
             if key == INTMAP_EMPTY { return self.get_max(); }
-            self.find_slot(key).and_then(|i| self.vals.get(i)?.as_ref())
+            find_key_slot(&self.keys, self.seed, key).and_then(|i| self.vals.get(i)?.as_ref())
         }
         /// Returns `true` if `key` is present in this map.
         #[inline(always)]
         pub fn contains_key(&self, key: u64) -> bool {
             if self.len == 0 { return false; }
             if key == INTMAP_EMPTY { return self.max_val.is_some(); }
-            self.find_slot(key).is_some()
+            find_key_slot(&self.keys, self.seed, key).is_some()
         }
         /// Returns a mutable reference to the value for `key`, if present.
         #[inline(always)]
         pub fn get_mut(&mut self, key: u64) -> Option<&mut V> {
             if self.len == 0 { return None; }
             if key == INTMAP_EMPTY { return self.get_mut_max(); }
-            let i = self.find_slot(key)?;
+            let i = find_key_slot(&self.keys, self.seed, key)?;
             self.vals.get_mut(i)?.as_mut()
         }
         #[cold]
@@ -704,7 +686,7 @@ compact_items! {
             let (mask, seed) = (new_cap - 1, self.seed);
             for (k, v) in self.keys.drain(..).zip(self.vals.drain(..)) {
                 if k != INTMAP_EMPTY {
-                    let mut i = Self::bucket(k, seed, mask);
+                    let mut i = int_bucket(k, seed, mask);
                     while next_keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
                     (next_keys[i], next_vals[i]) = (k, v);
                 }
@@ -715,7 +697,7 @@ compact_items! {
         fn find_or_prepare_slot(&mut self, key: u64) -> (usize, bool) {
             if !self.keys.is_empty() {
                 let mask = self.keys.len() - 1;
-                let mut i = Self::bucket(key, self.seed, mask);
+                let mut i = int_bucket(key, self.seed, mask);
                 loop {
                     let k = self.keys[i];
                     if k == key { return (i, true); }
@@ -725,7 +707,7 @@ compact_items! {
             }
             self.grow();
             let mask = self.keys.len() - 1;
-            let mut i = Self::bucket(key, self.seed, mask);
+            let mut i = int_bucket(key, self.seed, mask);
             while self.keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
             (i, false)
         }
@@ -753,13 +735,13 @@ compact_items! {
         #[inline]
         pub fn remove(&mut self, key: u64) -> Option<V> {
             if key == INTMAP_EMPTY { return self.remove_max(); }
-            let i = self.find_slot(key)?;
+            let i = find_key_slot(&self.keys, self.seed, key)?;
             let (removed, mask, seed) = (self.vals[i].take(), self.keys.len() - 1, self.seed);
             (self.keys[i], self.len) = (INTMAP_EMPTY, self.len - 1);
             let (mut hole, mut cur) = (i, (i + 1) & mask);
             while self.keys[cur] != INTMAP_EMPTY {
                 let k = self.keys[cur];
-                let home = Self::bucket(k, seed, mask);
+                let home = int_bucket(k, seed, mask);
                 if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
                     (self.keys[hole], self.vals[hole], self.keys[cur]) = (k, self.vals[cur].take(), INTMAP_EMPTY);
                     hole = cur;
@@ -809,6 +791,16 @@ compact_items! {
         #[inline(always)] pub const fn len(&self) -> usize { self.len }
         /// Returns `true` if this set is empty.
         #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
+        /// Returns the allocated hash-table slot capacity.
+        #[inline(always)] pub fn capacity(&self) -> usize { self.keys.len() }
+        /// Clears all keys while retaining backing slot capacity.
+        #[inline]
+        pub fn clear(&mut self) {
+            if self.len > 0 {
+                self.keys.fill(INTMAP_EMPTY);
+                (self.has_max, self.len) = (false, 0);
+            }
+        }
         /// Returns `true` if `key` is in this set.
         #[inline(always)]
         pub fn contains(&self, key: u64) -> bool {
