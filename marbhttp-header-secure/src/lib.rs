@@ -557,9 +557,12 @@ m!(items
         let m1 = _swar::word_has_mask(m!(le u64, c, 8), b'.');
         ((m0.wrapping_mul(PACK) >> 56) as u16) | (((m1.wrapping_mul(PACK) >> 56) as u16) << 8)
     }
+    #[inline(always)] pub(crate) const fn swar_bad_vchar8(w: u64) -> u64 { (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080 }
+    #[inline(always)] pub(crate) const fn swar_bad_vchar4(w: u32) -> u32 { (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080 }
     #[inline(always)] fn bad_val_byte(b: u8) -> u8 { 0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f) }
     #[inline(always)] fn bad_val(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => bad_val_byte(c[i])) }
     #[inline(always)] fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] { m!(m16 i => c[i].wrapping_sub(0x20).saturating_sub(0x5e)) }
+    #[inline(always)] pub(crate) fn bad_vchar16(c: &[u8; 16]) -> bool { m!(nz bad_val_fast(c)) }
     #[inline(always)] fn bad_pchar(c: &[u8; 16]) -> [u8; 16] {
         m!(m16 i => {
             let b = c[i];
@@ -1031,17 +1034,13 @@ m!(items
             return value_control_free_slow(value);
         }
         if l >= 8 {
-            let w0 = u64::from_ne_bytes(value[..8].try_into().unwrap());
-            let w1 = u64::from_ne_bytes(value[l - 8..].try_into().unwrap());
-            let bad = |w: u64| (w | w.wrapping_sub(0x2020_2020_2020_2020) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080;
-            if (bad(w0) | bad(w1)) == 0 { return true; }
+            let (w0, w1) = (u64::from_ne_bytes(value[..8].try_into().unwrap()), u64::from_ne_bytes(value[l - 8..].try_into().unwrap()));
+            if (swar_bad_vchar8(w0) | swar_bad_vchar8(w1)) == 0 { return true; }
             return value_control_free_slow(value);
         }
         if l >= 4 {
-            let w0 = u32::from_ne_bytes(value[..4].try_into().unwrap());
-            let w1 = u32::from_ne_bytes(value[l - 4..].try_into().unwrap());
-            let bad = |w: u32| (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080;
-            if (bad(w0) | bad(w1)) == 0 { return true; }
+            let (w0, w1) = (u32::from_ne_bytes(value[..4].try_into().unwrap()), u32::from_ne_bytes(value[l - 4..].try_into().unwrap()));
+            if (swar_bad_vchar4(w0) | swar_bad_vchar4(w1)) == 0 { return true; }
             return value_control_free_slow(value);
         }
         if value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 { return true; }
@@ -1518,26 +1517,32 @@ hs_items! {
         }
         Ok((total, host_val))
     }
-    #[inline(always)] fn write_outbound_slice(dst: &mut [u8], start_line: &[&[u8]], headers: &[(&[u8], &[u8])]) {
-        let mut p = 0usize;
-        for s in start_line { binary_http::copy_short_inline(&mut dst[p..p + s.len()], s); p += s.len(); }
-        for &(n, v) in headers {
-            binary_http::copy_short_inline(&mut dst[p..p + n.len()], n); p += n.len();
-            dst[p] = b':'; dst[p + 1] = b' '; p += 2;
-            binary_http::copy_short_inline(&mut dst[p..p + v.len()], v); p += v.len();
-            dst[p] = b'\r'; dst[p + 1] = b'\n'; p += 2;
-        }
-        dst[p] = b'\r'; dst[p + 1] = b'\n';
+    #[inline(always)] pub(crate) const fn http1_status_prefix(status: u16) -> [u8; 13] {
+        [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' ']
     }
-    #[cold] #[inline(never)] fn write_outbound_fallback<S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: &[(&[u8], &[u8])], out: &mut S) -> Result<(), SinkOverflow> {
-        let saved = out.len();
-        let res = (|| {
-            for s in start_line { out.try_extend_from_slice(s)?; }
-            for &(n, v) in headers { out.try_extend_from_slice(n)?; out.try_extend_from_slice(b": ")?; out.try_extend_from_slice(v)?; out.try_extend_from_slice(b"\r\n")?; }
-            out.try_extend_from_slice(b"\r\n")
-        })();
-        if res.is_err() { out.truncate(saved); }
-        res
+    #[cold] #[inline(never)] fn write_http1_head_fallback<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], headers: I, out: &mut S) -> Result<(), SinkOverflow> {
+        binary_http::write_atomic(out, |o| {
+            for s in start_line { o.try_extend_from_slice(s)?; }
+            for (n, v) in headers { for s in [n, b": ", v, b"\r\n"] { o.try_extend_from_slice(s)?; } }
+            o.try_extend_from_slice(b"\r\n")
+        })?;
+        Ok(())
+    }
+    #[inline(always)] pub(crate) fn write_http1_head<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], total: usize, headers: I, out: &mut S) -> Result<(), SinkOverflow> {
+        if let Some(dst) = out.try_claim_slice(total) {
+            let mut p = 0usize;
+            for s in start_line { binary_http::copy_short_inline(&mut dst[p..p + s.len()], s); p += s.len(); }
+            for (n, v) in headers {
+                binary_http::copy_short_inline(&mut dst[p..p + n.len()], n); p += n.len();
+                dst[p] = b':'; dst[p + 1] = b' '; p += 2;
+                binary_http::copy_short_inline(&mut dst[p..p + v.len()], v); p += v.len();
+                dst[p] = b'\r'; dst[p + 1] = b'\n'; p += 2;
+            }
+            dst[p] = b'\r'; dst[p + 1] = b'\n';
+            Ok(())
+        } else {
+            write_http1_head_fallback(start_line, headers, out)
+        }
     }
     /// Validates and encodes an outbound HTTP/1.1 request head into `out` in a single allocation-free claim.
     ///
@@ -1559,8 +1564,7 @@ hs_items! {
         }
         let total = method.len().checked_add(1).and_then(|n| n.checked_add(target.len())).and_then(|n| n.checked_add(13)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         m!(ok total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
-        let parts = [method, b" ", target, b" HTTP/1.1\r\n"];
-        if let Some(dst) = out.try_claim_slice(total) { write_outbound_slice(dst, &parts, headers); } else { write_outbound_fallback(&parts, headers, out)?; }
+        write_http1_head(&[method, b" ", target, b" HTTP/1.1\r\n"], total, headers.iter().copied(), out)?;
         Ok(total)
     }
     /// Validates and encodes an outbound HTTP/1.1 response head (with canonical RFC 9110 reason phrase) into `out`.
@@ -1571,12 +1575,10 @@ hs_items! {
         let mut fr = FramingState::new_response(cfg);
         let (hdr_bytes, _) = validate_outbound_headers(headers, &mut fr, cfg, false)?;
         fr.finish_framing(1, Some(status))?;
-        let reason = canonical_reason(status).as_bytes();
-        let prefix = [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1', b' ', b'0' + (status / 100) as u8, b'0' + ((status / 10) % 10) as u8, b'0' + (status % 10) as u8, b' '];
+        let (reason, prefix) = (canonical_reason(status).as_bytes(), http1_status_prefix(status));
         let total = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         m!(ok total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
-        let parts = [prefix.as_slice(), reason, b"\r\n"];
-        if let Some(dst) = out.try_claim_slice(total) { write_outbound_slice(dst, &parts, headers); } else { write_outbound_fallback(&parts, headers, out)?; }
+        write_http1_head(&[prefix.as_slice(), reason, b"\r\n"], total, headers.iter().copied(), out)?;
         Ok(total)
     }
 }
