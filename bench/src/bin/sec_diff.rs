@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use bench::diff_oracle::{
     check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_request_framing_parity,
-    verify_response_framing_parity, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
+    verify_response_framing_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
 };
 use bench::{die_arg, items, DiffReport};
 
@@ -11,11 +11,12 @@ const CHUNKED_SAMPLE: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum
 const BODY_SAMPLE: &[u8] = b"0123456789abcdef\r\nhello-world-body";
 const RANGE_SAMPLE: &[u8] = b"bytes=0-499, 500-999, -200, 9000-";
 const COND_SAMPLE: &[u8] = b"Wed, 21 Oct 2015 07:28:00 GMT";
+const URI_SAMPLE: &[u8] = b"https://api.example.com:8443/v1/items?a=1&b=2";
 const H2_SAMPLE: &[u8] = b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90";
 const H3_SAMPLE: &[u8] = b"\x01\x06\x00\x00\xd1\xd7\xc1\x5f";
 
 items! {
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 10], fails: [usize; 15] }
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 11], fails: [usize; 16] }
     impl DiffReport for SecDiffReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
     fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[&[u8]], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
         let (mut tm, mut cm) = (0, 0);
@@ -57,6 +58,7 @@ items! {
         let body_c: &[&[u8]] = &[b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef"];
         let rng_c: Vec<&[u8]> = b"bytes=0-0|bytes=-0|bytes=10-5|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20|bytes 0-499/1234|bytes */1234|\"etag\"".split(|&b| b == b'|').collect();
         let cond_c: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, immutable, must-revalidate|max-age=\"bad\"".split(|&b| b == b'|').collect();
+        let uri_c: Vec<&[u8]> = b"/|*|/a/b?k=v&x=&=y|http://[::1]:8080/x|example.com:443|bad host|/bad\x00path".split(|&b| b == b'|').collect();
         let h2_c: &[&[u8]] = &[
             b"", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80",
             b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\xff\xff\xff\x00\x00\x00\x00\x00\x01",
@@ -82,7 +84,8 @@ items! {
         r.totals[7] = sweep_oracle(H3_SAMPLE, h3_c, "H3", verify_h3_invariants, &mut r.fails[12]);
         r.totals[8] = sweep_oracle(BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity, &mut r.fails[13]);
         r.totals[9] = sweep_oracle(COND_SAMPLE, &cond_c, "COND", verify_cond_invariants, &mut r.fails[14]);
-        println!("chunked={} range={} h2={} h3={} body={} cond={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.fails);
+        r.totals[10] = sweep_oracle(URI_SAMPLE, &uri_c, "URI", verify_uri_invariants, &mut r.fails[15]);
+        println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.fails);
         r
     }
     fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<bool, String> {
@@ -110,11 +113,11 @@ mod tests {
     items! {
         #[test] fn sec_diff_suite_and_report_flags() {
             let r = run_sec_diff();
-            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 18, 12, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1]);
+            assert_eq!(r.totals, [bench::REQ_B430.len() + 1, RESP_SAMPLE.len() + 1, CHUNKED_SAMPLE.len() + 1, 18, 12, RANGE_SAMPLE.len() + 1, H2_SAMPLE.len() + 1, H3_SAMPLE.len() + 1, BODY_SAMPLE.len() + 1, COND_SAMPLE.len() + 1, URI_SAMPLE.len() + 1]);
             assert!(!r.has_failures() && r.exit_code() == ExitCode::SUCCESS, "failures: {r:?}");
-            let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30], fails: [0; 15] };
+            let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30, 46], fails: [0; 16] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
-            (0..15).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
+            (0..16).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
             assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (true, true, false));
             assert!(parse_cli(["--unknown"]).is_err());
         }

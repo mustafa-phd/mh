@@ -64,17 +64,16 @@ items! {
         rows.iter().for_each(|(l, len, bn, sn, hx, nx)| println!("| {l:<pw$} | {len:>5} | {bn:>9.1}ns | {sn:>snw$.1}ns | {hx:>9.2}x | {nx:>12.2}x |"));
     }
     impl Sink {
-        fn emit(&mut self, meta: [&str; 5], rows: &[Res], lens: &[usize]) {
+        fn u(&mut self, meta: [&str; 5], wb: usize, rows: &[Res]) {
             let [k, l, kp, hdr, base_l] = meta;
-            if self.mode == Mode::Tsv { return rows.iter().zip(lens).for_each(|(r, &wb)| println!("{k}\t{l}\t{}\t{wb}\t{:.3}\t{:.4}\t{:.4}\tok", r.name, r.ns, r.mr, r.gib)); }
-            rows.iter().zip(lens).for_each(|(r, &wb)| self.report.push_with_role(format!("{kp}/{}", r.name), wb, r.ns, r.role));
+            if self.mode == Mode::Tsv { return rows.iter().for_each(|r| println!("{k}\t{l}\t{}\t{wb}\t{:.3}\t{:.4}\t{:.4}\tok", r.name, r.ns, r.mr, r.gib)); }
+            rows.iter().for_each(|r| self.report.push_with_role(format!("{kp}/{}", r.name), wb, r.ns, r.role));
             if self.mode == Mode::Md {
                 let base = rows[0].ns;
-                println!("\n### {hdr}\n| {:<22} | {:>10} | {:>10} | {:>8} | {:>16} |\n|{:-<24}|{:-<12}|{:-<12}|{:-<10}|{:-<18}|", "Parser", "ns/iter", "M req/s", "GiB/s", format!("vs {base_l}"), "", "", "", "", "");
-                rows.iter().for_each(|r| println!("| {:<22} | {:>10.1} | {:>10.2} | {:>8.2} | {:>16} |", r.name, r.ns, r.mr, r.gib, if (r.ns - base).abs() < 1e-9 { "1.00x (base)".into() } else { format!("{:.2}x", r.ns / base) }));
+                println!("\n### {hdr}\n| {:<22} | {:>10} | {:>10} | {:>8} | {:>18} |\n|{:-<24}|{:-<12}|{:-<12}|{:-<10}|{:-<20}|", "Parser", "ns/iter", "M req/s", "GiB/s", format!("vs {base_l}"), "", "", "", "", "");
+                rows.iter().for_each(|r| println!("| {:<22} | {:>10.1} | {:>10.2} | {:>8.2} | {:>18} |", r.name, r.ns, r.mr, r.gib, if (r.ns - base).abs() < 1e-9 { "1.00x (base)".into() } else { format!("{:.2}x", r.ns / base) }));
             }
         }
-        fn u(&mut self, meta: [&str; 5], wb: usize, rows: &[Res]) { self.emit(meta, rows, &vec![wb; rows.len()]); }
     }
     fn build_resps() -> Vec<(&'static str, Vec<u8>)> {
         let mut lg = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 4096\r\nConnection: keep-alive\r\n".to_vec();
@@ -177,13 +176,17 @@ items! {
         let (rreq, rval): (&[u8], &str) = (b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n", "bytes=0-499, 500-999, 1000-1499");
         assert!(http_range_header::parse_range_header(rval).is_ok() && marb_range(rval.as_bytes()) == 3);
         let (rl, rvl, mut rout) = (rreq.len(), rval.len(), marbhttp_header::span::Request::default());
-        let rrows = [
+        let req_rows = [
             rb("marb-norm+range", rl, g, || marbhttp_header::span::parse_request(black_box(rreq), &mut rout).ok().and_then(|_| rout.get_header(rreq, b"Range")).map_or(0, marb_range)),
             rb("marb-lazy+range", rl, g, || marbhttp_header::lazy::parse_head(black_box(rreq)).ok().and_then(|(h, _)| marbhttp_header::lazy::get_header(rreq, &h, b"Range")).map_or(0, |s| marb_range(s.as_slice(rreq)))),
-            rb("httparse+range", rl, rf, || hp_range(black_box(rreq))), rb("marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))),
+            rb("httparse+range", rl, rf, || hp_range(black_box(rreq))),
+        ];
+        sink.u(["range", "range-req", "range/range-req", &format!("Range Request Parsing ({rl}B)"), "marb-norm+range"], rl, &req_rows);
+        let val_rows = [
+            rb("marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))),
             rb("http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| x.len())),
         ];
-        sink.emit(["range", "range-req", "range", &format!("Range Request Parsing ({rl}B)"), "marb-range"], &rrows, &[rl, rl, rl, rvl, rvl]);
+        sink.u(["range", "range-val", "range/range-val", &format!("Range Header Value Parsing ({rvl}B)"), "marb-range"], rvl, &val_rows);
         if mode != Mode::Tsv { finish_or_exit(&cli.base, &sink.report, pre.as_ref()); }
     }
 }

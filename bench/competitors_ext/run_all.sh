@@ -60,11 +60,13 @@ main() {
     mkdir -p "$PAYLOAD_DIR" "$SRC_DIR" "$BUILD_DIR" "$RESULT_DIR"
     rm -f "$RESULT_DIR"/*.tsv
 
-    echo "[step] Building bench/competitors and exporting payloads to ${PAYLOAD_DIR}..." >&2
+    local native_target="${BUILD_DIR}/marb-native-target"
+    echo "[step] Building bench/competitors (-C target-cpu=native) and exporting payloads to ${PAYLOAD_DIR}..." >&2
     local CARGO_FLAGS=(--release --bin competitors -p bench --manifest-path "${REPO_ROOT}/Cargo.toml")
     [[ $OFFLINE -eq 1 ]] && CARGO_FLAGS+=(--offline)
-    cargo build "${CARGO_FLAGS[@]}" >&2
-    COMPETITORS_BIN="${REPO_ROOT}/target/release/competitors"
+    CARGO_TARGET_DIR="${native_target}" RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=native" \
+        cargo build "${CARGO_FLAGS[@]}" >&2
+    COMPETITORS_BIN="${native_target}/release/competitors"
     "${COMPETITORS_BIN}" --export-payloads "${PAYLOAD_DIR}"
 
     echo "[step] Running Rust baseline (marbhttp, httparse, ntex-httparse, http-range-header)..." >&2
