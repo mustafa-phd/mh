@@ -44,7 +44,7 @@ RANGE_PARSER_ORDER = [
     "marb-norm+range", "marb-lazy+range", "httparse+range",
     "marb-range", "http-range-header", "nom-range", "winnow-range", "pest-range", "chumsky-range",
 ]
-URI_PARSER_ORDER = ["marb-uri", "nom-uri", "winnow-uri", "pest-uri", "chumsky-uri"]
+URI_PARSER_ORDER = ["marb-uri", "marb-uri-sec", "nom-uri", "winnow-uri", "pest-uri", "chumsky-uri"]
 H2_PARSER_ORDER = ["marb-h2", "nghttp2", "ls-hpack", "h2o", "hyperium-h2", "ntex-h2", "xitca-web"]
 H3_PARSER_ORDER = ["marb-h3", "nghttp3", "ls-qpack", "quiche", "hyperium-h3", "h2o-h3", "quicly", "ngtcp2", "lsquic", "quinn", "s2n-quic"]
 
