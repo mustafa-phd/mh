@@ -410,7 +410,7 @@ compact_items! {
     #[derive(Clone, Copy, Debug, Default)] struct BdpState { ping_sent_us: u64, ping_opaque: [u8; 8], ping_in_flight: bool, bytes_since_ping: u64, last_rtt_us: Option<u64> }
     #[derive(Clone, Debug, Default)] struct ColdQueues { pending_priorities: IntMap<StreamPriority>, pending_local_settings: VecDeque<PendingLocalSettings>, local_reset_streams: BoundedIdSet, peer_reset_streams: BoundedIdSet, bdp: BdpState }
     impl StreamEntry {
-        const EMPTY: Self = Self { sid: 0, recv_window: 0, send_window: 0, pending_release: 0, informational_count: 0, w_prev: 0, w_next: 0, body_expected: 0, body_received: 0, priority: StreamPriority { urgency: 0, incremental: false }, state: StreamState::Idle, flags: 0 };
+        const EMPTY: Self = Self { sid: 0, recv_window: 0, send_window: 0, pending_release: 0, informational_count: 0, w_prev: 0, w_next: 0, body_expected: 0, body_received: 0, priority: StreamPriority::DEFAULT, state: StreamState::Idle, flags: 0 };
         #[inline(always)] fn new(sid: u32, recv_window: u32, send_window: u32, max_body: u64, init: StreamInit) -> Result<Self, H2Error> {
             let (body_expected, has_cl) = match init.expected { Some(cl) => { ensure!(cl <= max_body, H2Error::BodyTooLarge); (cl, FLAG_HAS_CL) } None => (0, 0) };
             let flags = has_cl | if init.headers_received { FLAG_HEADERS_RECV } else { 0 } | if init.local_headers_sent { FLAG_LOCAL_HDRS_SENT } else { 0 } | (pack_method(init.method) << FLAG_METHOD_SHIFT);
@@ -472,6 +472,7 @@ compact_items! {
 
 doc_struct_enum! {
     /// Events emitted by [`H2Connection::feed_frame`].
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum H2Event<'a> {
         Settings => "A validated `SETTINGS` frame (or `SETTINGS ACK`) was processed." { ack: bool => "Whether the `ACK` flag was set.", }
@@ -610,7 +611,7 @@ impl H2Connection {
         }
         /// Updates the RFC 9218 [`StreamPriority`] of an active stream, returning `true` if the stream was active.
         #[inline] pub fn set_stream_priority(&mut self, stream_id: u32, priority: StreamPriority) -> bool {
-            let new_prio = StreamPriority { urgency: priority.urgency.min(7), incremental: priority.incremental };
+            let new_prio = StreamPriority::new(priority.urgency, priority.incremental);
             let Some(e) = self.get_stream_mut(stream_id) else { return false };
             let (old_u, new_u) = (e.priority.urgency.min(7) as usize, new_prio.urgency as usize);
             if old_u == new_u { e.priority = new_prio; return true; }
@@ -1152,7 +1153,7 @@ impl H2Connection {
             let head = validate_h2_request(&self.scratch, &self.config.header_security)?;
             if let Some(cl) = head.content_length { ensure!(cl <= self.config.max_body, H2Error::BodyTooLarge); if end_stream { ensure!(cl == 0, H2Error::ContentLengthMismatch); } }
             let method = head.request_method(&self.scratch);
-            let prio = if self.cold.is_some() { self.take_pending_priority(stream_id) } else { None }.unwrap_or_else(|| self.scratch.priority_value().map_or_else(StreamPriority::default, |v| StreamPriority::parse(v.as_slice(self.scratch.buffer()))));
+            let prio = if self.cold.is_some() { self.take_pending_priority(stream_id) } else { None }.unwrap_or_else(|| self.scratch.priority_value().map_or_else(StreamPriority::default, |v| StreamPriority::parse_or_default(v.as_slice(self.scratch.buffer()))));
             self.insert_stream(stream_id, StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected: head.content_length, headers_received: true, local_headers_sent: false, method, priority: prio })?;
             self.control_frame_streak = 0;
             Ok(H2Event::RequestHeaders { stream_id, head, end_stream })

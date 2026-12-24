@@ -224,10 +224,14 @@ pub use validate::{validate_h2_request, validate_h2_response, validate_h2_traile
 compact_items! {
     /// Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`.
     pub type H2ErrorCode = ErrorCode;
+    /// Alias for [`ErrorScope`] matching `marbhttp-h3::H3ErrorScope`.
+    pub type H2ErrorScope = ErrorScope;
     /// Alias for [`Frame`] matching `marbhttp-h3::H3Frame`.
     pub type H2Frame<'a> = Frame<'a>;
     /// Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`.
     pub type H2FrameType = FrameType;
+    /// Alias for [`StreamPriority`] matching `marbhttp-h3::H3Priority`.
+    pub type H2Priority = StreamPriority;
     /// Alias for [`Setting`] matching `marbhttp-h3::H3Setting`.
     pub type H2Setting = Setting;
     /// Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`.
