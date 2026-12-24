@@ -104,6 +104,14 @@ models).
   7.1.2 (only framing/routing/request-modifier/auth headers
   are forbidden in trailers); a framing trailer is rejected
   at its first occurrence.
+- **Hardened streaming `multipart` decoder & encoder** (`multipart` module,
+  with `SecureMultipartConfig`, `SecureMultipartDecoder`, and
+  `SecureMultipartEncoder` re-exported at crate root):
+  - Delegates to `marbhttp_body::multipart` with secure-by-default part,
+    header, and CRLF enforcement, and re-exports `ContentDisposition`,
+    `MultipartConfig`, `MultipartError`, `MultipartStep`,
+    `parse_content_disposition`, `validate_boundary`, and
+    `byteranges_wire_len`.
 
 ## Defaults (`SecureBodyConfig`)
 

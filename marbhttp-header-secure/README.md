@@ -71,6 +71,51 @@ its spans to it.)
   `marbhttp_header::span::parse_request_secure_default` scales `max_headers`
   to the request's capacity N; an explicit config's `max_headers` is clamped
   by N. `SecureError` and `ParseError` are `#[non_exhaustive]`.
+- **`auth`**: Zero-copy, allocation-free RFC 9110 §11 HTTP authentication
+  credential and challenge parsers and `ByteSink` encoders
+  (`parse_authorization`, `decode_basic_into`, `encode_basic`,
+  `encode_bearer`, `encode_challenge`, `encode_challenge_token68`,
+  `Credentials`, `AuthScheme`, `AuthPayload`, `BasicCredentials`,
+  `Challenge`, `ChallengeIter`, `AuthParam`, `AuthParamIter`, `AuthError`).
+- **`cors`**: Zero-copy, allocation-free RFC 6454 / Fetch `Origin` and
+  `Access-Control-*` CORS header parsers and `ByteSink` encoders
+  (`parse_origin`, `parse_request_method`, `parse_request_headers`,
+  `parse_allow_origin`, `parse_allow_credentials`, `parse_allow_methods`,
+  `parse_allow_headers`, `parse_expose_headers`, `parse_max_age`,
+  `encode_allow_credentials`, `encode_allow_methods`, `encode_header_names`,
+  `encode_max_age`, `Origin`, `AccessControlAllowOrigin`, `CorsMethod`,
+  `CorsMethods`, `CorsMethodMask`, `CorsHeaderList`, `CorsRequestHeaders`,
+  `KnownHeaderMask`, `CorsError`).
+- **`forwarded`**: Zero-copy, allocation-free RFC 7239 `Forwarded`,
+  `X-Forwarded-*`, and RFC 9110 `Via` parsers and `ByteSink` formatters
+  (`ForwardedIter`, `ForwardedElement`, `Node`, `NodeId`, `NodePort`,
+  `XForwardedForIter`, `resolve_x_forwarded_for_client`,
+  `parse_x_forwarded_host`, `parse_x_forwarded_proto`, `ViaIter`, `ViaHop`,
+  `append_forwarded`, `append_x_forwarded_for`, `encode_x_forwarded_host`,
+  `encode_x_forwarded_proto`, `append_via`, `ForwardedError`).
+- **`cookie`**: Zero-copy, allocation-free RFC 6265 `Cookie` and `Set-Cookie`
+  header parsers and encoders (`CookieIter`, `SetCookie`, `SameSite`,
+  `parse_set_cookie`, `CookieError`).
+- **`uri`**: Zero-copy, allocation-free RFC 9112 §3.2 request-target and
+  RFC 3986 authority parser, query iterator, path normalizer, and
+  percent-decoder (`parse_target`, `parse_target_bytes`,
+  `parse_target_with_browser`, `parse_authority`, `parse_authority_bytes`,
+  `parse_path_and_query`, `normalize_path`, `normalize_path_slice`,
+  `normalize_path_cow`, `percent_decode`, `percent_decode_slice`,
+  `percent_decode_cow`, `ParsedTarget`, `TargetForm`, `Authority`,
+  `HostKind`, `PathAndQuery`, `QueryIter`, `Decoded`, `UriNormalizeError`).
+- **Outbound HTTP/1.1 head encoding (`http1_encode`, re-exported at crate root)**:
+  validated HTTP/1.1 request and response head encoders targeting any
+  `ByteSink` (`encode_http1_request_head`, `encode_http1_response_head`,
+  `canonical_reason`, `Http1EncodeError`).
+- **O(1) known-header classification & indexing (`known_header`, re-exported at crate root)**:
+  `KnownHeader`, `classify_known_header`, `HeaderIndex`, and
+  `IndexedHeaderValuesIter`.
+- **RFC 9218 Extensible Priority & RFC 9651 Structured Field Values (`priority` / `sfv`, re-exported at crate root)**:
+  `ExtensiblePriority` and the `sfv` module (`parse_item`, `ListIter`,
+  `DictIter`, `InnerList`, `Item`, `BareItem`, `Params`, `ParamsIter`,
+  `encode_item`, `encode_list`, `encode_dict`, `encode_inner_list`,
+  `encode_params`, `unescape_string`, `SfvError`).
 
 ## Security contract
 

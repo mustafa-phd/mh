@@ -85,8 +85,11 @@ errors. A Garden run remains open work for a machine with Docker.
 Matches `.githooks/pre-commit` and `.githooks/pre-push`:
 
 ```bash
+cargo metadata --locked --format-version 1 >/dev/null
+cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 cargo fmt --all -- --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+cargo test --workspace --exclude bench --lib --tests
 cargo test --release --workspace
 cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -102,6 +105,7 @@ bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
+cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```

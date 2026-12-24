@@ -15,7 +15,7 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus workspace + fuzz formatting, 6-crate `no_std` check, locked fuzz metadata, and workspace + optional-feature + fuzz Clippy; `.githooks/pre-push` runs debug library + doc tests, release tests, warning-free rustdoc, `no_std` + `alloc` tests, x86_64 SIMD tier `--tests` including non-BMI AVX2, shell syntax checks, offline competitor tests, and locked fuzz check):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus workspace + fuzz formatting, 6-crate `no_std` check, locked workspace + fuzz metadata, and workspace + optional-feature + fuzz Clippy; `.githooks/pre-push` runs debug library + doc tests, release tests, warning-free rustdoc, `no_std` + `alloc` tests, x86_64 SIMD tier `--tests` including non-BMI AVX2, shell syntax checks, offline competitor tests, and locked fuzz check):
 
 ```bash
 git config core.hooksPath .githooks
@@ -24,8 +24,11 @@ git config core.hooksPath .githooks
 Run all of the following locally before opening or updating a PR:
 
 ```bash
+cargo metadata --locked --format-version 1 >/dev/null
+cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 cargo fmt --all -- --check
 rustfmt --config-path rustfmt.toml --check marbhttp-header/fuzz/fuzz_targets/*.rs
+cargo test --workspace --exclude bench --lib --tests
 cargo test --release --workspace
 cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -42,7 +45,6 @@ bash bench/competitors_ext/test_h2_h3_competitors.sh
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
 cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
-cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
 cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```

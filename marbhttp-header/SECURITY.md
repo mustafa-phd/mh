@@ -390,11 +390,13 @@ cannot make for a downstream; the caller must handle them:
   on Partial MUST pair this with a timeout and a max buffer;
   do not present the parser alone as a slowloris solution.
   A resumable parser exists: `parse_request_resume` /
-  `parse_request_secure_resume` keep a `ParseCursor` across
+  `parse_request_secure_resume` (and response counterparts
+  `parse_response_resume` / `parse_response_secure_resume`)
+  keep a `ParseCursor` across
   Partial results, so completed lines are never rescanned
   and the in-progress line is scanned once across calls
   (the cursor checkpoints inside the current header name,
-  header value, and the request line's path). The single-shot entries above re-parse
+  header value, request-line path, and response reason phrase). The single-shot entries above re-parse
   from byte 0, so their callers need the timeout
   and max buffer.
 
@@ -421,32 +423,39 @@ The secure entries are `span::parse_request_secure` (for requests) and `span::pa
   downstream responsibilities, not parser bugs. The parser
   returns framing metadata; the caller must decode the body
   exactly once from that metadata.
-- CRLF-only downstreams and chunk extensions: see items 3
-  and 4 below; they are strict-API compatibility
+- CRLF-only downstreams and chunk extensions: see items 4
+  and 5 under "What the parser does NOT do — caller
+  responsibilities" above; they are strict-API compatibility
   decisions.
-- Resumable response parsing: `span::parse_response` and
-  `span::parse_response_secure` (plus `parse_response_secure_default`)
-  provide full single-shot span response parsing with fused framing
-  validation (`SecureResponseOutcome` / `SecureResponseStatus`), and
-  `marbhttp-body` / `marbhttp-body-secure` provide body decoding
-  (`framing_from_secure_response_outcome`). A resumable `ParseCursor`
-  response entry point is not yet implemented; callers with fragmented
-  response heads use the single-shot entry with a bounded buffer and
-  timeout. Note that `HEAD` and `2xx CONNECT` responses have no message
-  body per RFC 9112 §6.3 and cannot be identified from the response head
-  alone, so suppressing body reads for those responses remains the
+- Response body suppression for `HEAD` and `2xx CONNECT`:
+  `span::parse_response` / `span::parse_response_secure` (plus
+  `parse_response_secure_default`) and their resumable
+  `ParseCursor` counterparts (`span::parse_response_resume`,
+  `span::parse_response_secure_resume`, and
+  `span::parse_response_secure_default_resume`) provide full
+  single-shot and incremental span response parsing with fused
+  framing validation (`SecureResponseOutcome` /
+  `SecureResponseStatus`), and `marbhttp-body` /
+  `marbhttp-body-secure` provide body decoding
+  (`framing_from_secure_response_outcome`). However, `HEAD` and
+  `2xx CONNECT` responses have no message body per RFC 9112 §6.3
+  and cannot be identified from the response head alone, so
+  suppressing body reads for those responses remains the
   caller's responsibility.
 - AVX2 / ARM NEON dispatch: implemented (see "Dispatch hierarchy, SWAR, and
   verdict parity" above). SVE/SVE2 are future work
   (nightly-only intrinsics), not claimed.
-- `#![no_std]` as default / all-arch no_std: the span
-  no_std path is x86_64 only, and no_std is not the default feature set.
+- `#![no_std]` as default: `no_std` is supported across architectures
+  via `--no-default-features` (x86_64 runtime CPUID + XCR0, aarch64
+  NEON, and portable SWAR fallback on all other targets), but `std`
+  remains the default feature set.
 - A resumable / stateful parser: shipped as `ParseCursor` with
-  `parse_request_resume` / `parse_request_secure_resume`
-  (SWAR-only resume path; complete buffers still use the
-  single-shot entries). Incomplete re-parse from byte 0
-  remains the behavior of the single-shot entries (see Secure
-  secure config).
+  `parse_request_resume` / `parse_request_secure_resume` and
+  `parse_response_resume` / `parse_response_secure_resume`
+  (SIMD fast path on fresh buffers >= 16 bytes with incremental
+  SWAR cursor fallback on `Incomplete`). Incomplete re-parse from
+  byte 0 remains the behavior of the single-shot entries (see
+  "Secure config" above).
 - Unsafe code is isolated to the SIMD/span/lazy/bytes/scan
   modules, each with `// SAFETY:` comments; the rest of the
   crate is safe.
@@ -483,11 +492,11 @@ One public entry (`span::parse_request` / `parse_request_secure`) dispatches at 
 | SSE4.2 (2008) | Minimum x86 SIMD tier: 16-byte block masks from `PCMPEQB` + `PMOVMSKB`. `PCMPESTRI` range search returns a first index, not a full mask, so it does not fit the block-mask design; SSE4.2 is the gate, as in httparse | SSE4.2 tier | std `sse4.2`, no_std cpuid leaf 1 ECX bit 20 | Nehalem 2008, Westmere 2010, Sandy/Ivy, Haswell+ |
 | AVX (2011) | Float-only 32-byte: no 32-byte integer byte compares (added in AVX2), so no 32-byte tier | SSE4.2 tier | Passes the SSE4.2 gate, fails the AVX2 gate | Sandy Bridge 2011, Ivy Bridge 2012 |
 | AVX2 (2013) | 32-byte integer byte compares, movemask | AVX2 tier | std `avx2`, no_std cpuid + XCR0 YMM | Haswell 2013, Broadwell, Skylake (client), Zen/Zen2/Zen3 |
-| AVX512 F (2016) + BW (2017) | 64-byte byte masks. The only AVX512 subsets needed for parsing: F for 512-bit ops, BW for byte/word masks | AVX512 tier | std `avx512f`+`avx512bw`, no_std cpuid leaf 7 + XCR0 ZMM | Skylake-X 2017, Cascade Lake, Ice Lake, Zen4/Zen5 |
-| AVX512 CD/DQ/VL/VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ/BF16/FP16 | Conflict-detect, double/quad, 128/256-bit AVX512, byte permute, VNNI, bit algorithms, popcount, BF16/FP16 — none needed for colon/CR/LF/bad-byte masks | AVX512 tier (F+BW only) | Not required; not a gate | Ice Lake+, Sapphire Rapids+ |
-| AVX10.1 (2025) | 512-bit version, backward compatible with AVX512 — the AVX512 tier runs unchanged | AVX512 tier | Not detectable on stable Rust; AVX512F/BW detection is the stable path | Diamond Rapids, Panther Lake |
+| AVX512 F (2016) + BW (2017) + VL (2017) | 64-byte byte masks and 128/256-bit EVEX vector-length ops: F for 512-bit ops, BW for byte/word masks, VL for narrower vector-length AVX-512 ops | AVX512 tier | std `avx512f`+`avx512bw`+`avx512vl` (plus `avx2`+`bmi1`+`bmi2`), no_std cpuid leaf 7 EBX bits 16/30/31 + XCR0 ZMM | Skylake-X 2017, Cascade Lake, Ice Lake, Zen4/Zen5 |
+| AVX512 CD/DQ/VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ/BF16/FP16 | Conflict-detect, double/quad, byte permute, VNNI, bit algorithms, popcount, BF16/FP16 — none needed for colon/CR/LF/bad-byte masks | AVX512 tier (F+BW+VL only) | Not required; not a gate | Ice Lake+, Sapphire Rapids+ |
+| AVX10.1 (2025) | 512-bit version, backward compatible with AVX512 — the AVX512 tier runs unchanged | AVX512 tier | Not detectable on stable Rust; AVX512F/BW/VL detection is the stable path | Diamond Rapids, Panther Lake |
 | AVX10.2 (2026+) | New instructions, none a byte-search, colon, or tchar instruction that changes parsing | AVX512 tier | Same stable-Rust limitation as AVX10.1 | Future AVX10.2 CPUs |
-| Intel AMX (2023) | Tile-matrix accelerator: matrix work, not byte parsing | None for parsing; AVX512 tier on AMX CPUs | Passes the AVX512F/BW gate | Sapphire Rapids 2023, Emerald Rapids, Granite Rapids |
+| Intel AMX (2023) | Tile-matrix accelerator: matrix work, not byte parsing | None for parsing; AVX512 tier on AMX CPUs | Passes the AVX512F/BW/VL gate | Sapphire Rapids 2023, Emerald Rapids, Granite Rapids |
 | NEON base (ARMv7 2010 / ARMv8) | 16-byte byte compares, sufficient for parsing | NEON tier (any-check per 16B block + shared SWAR exact-position scans, so NEON cannot change a verdict) | ARMv8 (aarch64): mandatory, no detection needed. ARMv7 32-bit: not gated, falls through to SWAR | A57/A72, Graviton1/2, Apple Silicon (all) on the NEON tier; 32-bit ARMv7 builds run SWAR (same verdicts) |
 | NEON extensions (ARMv8.1+, FP16) | Dot product, rounding, FP16 — not needed for byte parsing | NEON tier (base only) | Not gated | ARMv8.1+, Graviton2+ |
 | SVE / SVE2 (ARMv8.2-A+ / ARMv9) | Variable-length vectors (128–2048 bit, predicated). Stable Rust has no SVE intrinsics (nightly only) | NEON tier on SVE/SVE2 CPUs (all SVE CPUs also have NEON) | No SVE path on stable builds | Graviton3 (SVE, 2022), Graviton4 (SVE2, 2024), Fujitsu A64FX, Neoverse V-series |

@@ -16,19 +16,19 @@ items! {
     const SEED_HDRS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"example.com")];
 
     fn usage() {
-        println!(
-            "Usage: proto_harness [OPTIONS]\n\n\
-             Lightweight stdin, loopback TCP (HTTP/1.1 + h2c), qlog/qvis trace, and ABNF seed-corpus harness\n\
-             for external coverage-guided, grammar-aware, stateful, and QUIC/H3 fuzzers.\n\n\
-             Options:\n\
-               --self-test                  Run deterministic in-memory + loopback TCP (H1 + h2c) + qlog verification.\n\
-               --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n\
-               --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n\
-               --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n\
-               --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n\
-               --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n\
-               -h, --help                   Show this help message and exit."
-        );
+        println!(concat!(
+            "Usage: proto_harness [OPTIONS]\n\n",
+            "Lightweight stdin, loopback TCP (HTTP/1.1 + h2c), qlog/qvis trace, and ABNF seed-corpus harness\n",
+            "for external coverage-guided, grammar-aware, stateful, and QUIC/H3 fuzzers.\n\n",
+            "Options:\n",
+            "  --self-test                  Run deterministic in-memory + loopback TCP (H1 + h2c) + qlog verification.\n",
+            "  --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n",
+            "  --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n",
+            "  --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n",
+            "  --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n",
+            "  --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n",
+            "  -h, --help                   Show this help message and exit."
+        ));
     }
 
     fn handle_stdin_mode(mode: &str, data: &[u8]) -> Result<usize, &'static str> {

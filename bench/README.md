@@ -83,7 +83,7 @@ cargo run --release -p bench --bin proto_harness -- --dump-grammar-seeds /tmp/mh
 cargo run --release -p bench --bin proto_harness -- --emit-qlog /tmp/mh_trace.sqlog
 
 # Fetch official HPACK / QIFS / Structured Fields corpora into /tmp/mh_corpora
-bash bench/verify/fetch_official_corpora.sh /tmp/mh_corpora
+bash bench/verify/fetch_official_corpora.sh --dir /tmp/mh_corpora
 
 # All-in-one local verification runner (runs fast local gates, x86_64 SIMD --tests including
 # non-BMI AVX2, proto_harness + C-ABI oracle, live h2spec against proto_harness --h2-tcp-server
