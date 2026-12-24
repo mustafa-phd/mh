@@ -1,8 +1,8 @@
 use marbhttp_h2::{
-    encode_frame, encode_settings, validate_h2_request, validate_h2_trailers, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode,
-    RequestMethod, Setting, SettingId, StreamPriority, StreamState,
+    encode_frame, encode_int, encode_settings, huffman_encode_into, parse_frame, validate_h2_request, validate_h2_trailers, ErrorCode, Frame, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch,
+    HpackDecoder, HpackEncoder, IndexingMode, RequestMethod, Setting, SettingId, StreamPriority, StreamState,
 };
-use marbhttp_header_secure::SecureConfig;
+use marbhttp_header_secure::{SecureConfig, SecureError};
 
 fn encode_req(headers: &[(&[u8], &[u8])], use_dyn: bool) -> Vec<u8> {
     let mut enc = HpackEncoder::new(if use_dyn { 4096 } else { 0 });
@@ -246,4 +246,137 @@ fn hpack_encoder_auto_upgrades_sensitive_headers_directly_to_never_indexed() {
     assert!(!sc.is_never_indexed(1));
     assert!(sc.is_never_indexed(2));
     assert!(sc.is_never_indexed(3));
+}
+
+fn build_huffman_authority_block(authority: &[u8], indexed: bool) -> Vec<u8> {
+    let mut block = vec![0x82, 0x87, 0x84]; // :method GET, :scheme https, :path /
+    block.push(if indexed { 0x41 } else { 0x01 }); // literal :authority (static idx 1)
+    let mut huff = Vec::new();
+    huffman_encode_into(authority, &mut huff).unwrap();
+    encode_int(huff.len(), 7, 0x80, &mut block);
+    block.extend_from_slice(&huff);
+    block
+}
+
+#[test]
+fn huffman_authority_underscore_with_injection_is_rejected() {
+    let cfg = SecureConfig::new();
+    let payloads: &[&[u8]] = &[b"evil_host\r\nX-Injected: 1", b"evil_host\0.example.com", b"user@evil_host"];
+    for &auth in payloads {
+        for indexed in [false, true] {
+            let block = build_huffman_authority_block(auth, indexed);
+            let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
+            // Cold decode (Huffman cache miss) + warm decode (Huffman cache hit / dynamic table hit).
+            for _ in 0..2 {
+                dec.decode_into(&block, &mut sc, 65_536).unwrap();
+                assert!(validate_h2_request(&sc, &cfg).is_err(), "HpackDecoder+validate must reject Huffman :authority {auth:?} (indexed={indexed})");
+            }
+            // Full H2Connection path (both cold and warm Huffman cache across streams).
+            let mut conn = H2Connection::new(H2Config::new().with_require_preface(false));
+            for sid in [1u32, 3u32] {
+                let mut frame = Vec::new();
+                encode_frame(&Frame::Headers { stream_id: sid, end_stream: true, end_headers: true, priority: None, header_block: &block, pad_len: 0 }, &mut frame).unwrap();
+                assert!(conn.feed_frame(&frame).is_err(), "H2Connection must reject Huffman :authority {auth:?} on stream {sid} (indexed={indexed})");
+            }
+        }
+    }
+
+    // Non-:authority Huffman string cached first does not break later valid :authority validation.
+    let mut dec = HpackDecoder::default();
+    let mut sc = HeaderBlockScratch::new();
+    let mut enc = HpackEncoder::new(0);
+    let mut b1 = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"first.example.com"), (b":path", b"/"), (b"x-fwd", b"shared.example.com")], &mut b1);
+    dec.decode_into(&b1, &mut sc, 65_536).unwrap();
+    assert!(validate_h2_request(&sc, &cfg).is_ok());
+    let b2 = build_huffman_authority_block(b"shared.example.com", false);
+    dec.decode_into(&b2, &mut sc, 65_536).unwrap();
+    assert!(validate_h2_request(&sc, &cfg).is_ok());
+}
+
+#[test]
+fn h2c_head_method_and_local_settings_ack_state() {
+    // 1. from_h2c_upgrade preserves HEAD method on stream 1 for response framing.
+    let head_upg = b"HEAD /status HTTP/1.1\r\nHost: api.example.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n";
+    let (mut srv, head, consumed) = H2Connection::from_h2c_upgrade(H2Config::new(), head_upg).unwrap();
+    assert_eq!(consumed, head_upg.len());
+    assert_eq!(head.request_method(srv.header_scratch()), RequestMethod::Head);
+    let mut out = Vec::new();
+    srv.send_response(1, &[(b":status", b"200"), (b"content-length", b"4096")], true, &mut out).unwrap();
+    assert_eq!(srv.stream_state(1), StreamState::Closed);
+
+    // 2. Repeat send_local_settings emits an empty SETTINGS frame (0 params) and never reverts peer settings.
+    let mut sender = H2Connection::new(H2Config::new().with_initial_window_size(65_535));
+    let mut peer = H2Connection::new_client(H2Config::new());
+    let (mut f1, mut f2, mut f3) = (Vec::new(), Vec::new(), Vec::new());
+    sender.send_local_settings(&mut f1).unwrap();
+    sender.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: 131_072 }], &mut f2).unwrap();
+    let w3 = sender.send_local_settings(&mut f3).unwrap();
+    assert_eq!(w3, 9, "repeat send_local_settings must emit an empty 9-byte SETTINGS frame");
+    assert_eq!(parse_frame(&f3, 16_384).unwrap(), (Frame::Settings { ack: false, payload: &[] }, 9));
+    assert_eq!(sender.pending_settings_acks(), 3);
+    for frame in [&f1, &f2, &f3] {
+        assert_eq!(peer.feed_frame(frame).unwrap().0, H2Event::Settings { ack: false });
+    }
+    assert_eq!(peer.remote_initial_window_size(), 131_072, "repeat send_local_settings must not revert peer InitialWindowSize");
+
+    // 3. SETTINGS ACK deadline is armed immediately on send_local_settings / send_settings without waiting for poll_timers.
+    let mut timed = H2Connection::new(H2Config::new().with_settings_ack_timeout_us(5_000));
+    timed.record_activity(2_000);
+    assert_eq!(timed.next_timeout_us(), None);
+    out.clear();
+    timed.send_local_settings(&mut out).unwrap();
+    assert_eq!(timed.next_timeout_us(), Some(7_000));
+    let mut ack = Vec::new();
+    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut ack).unwrap();
+    timed.feed_frame(&ack).unwrap();
+    assert_eq!(timed.next_timeout_us(), None);
+
+    out.clear();
+    timed.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }], &mut out).unwrap();
+    assert_eq!(timed.next_timeout_us(), Some(7_000));
+    assert_eq!(timed.poll_timers(7_000, &mut out), Err(H2Error::SettingsTimeout));
+}
+
+#[test]
+fn outbound_validators_enforce_secure_config_caps() {
+    let cap_cfg = SecureConfig::new().with_max_headers(5).with_max_name(8).with_max_value(16);
+    let mut cli = H2Connection::new_client(H2Config::new().with_header_security(cap_cfg));
+    let mut out = Vec::new();
+
+    // Outbound request: max_headers, max_name, max_value (regular + pseudo).
+    let too_many_req: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-a", b"1"), (b"x-b", b"2")];
+    assert_eq!(cli.send_request(too_many_req, true, &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-long-name", b"1")], true, &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(
+        cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/"), (b"x-a", b"0123456789abcdefg")], true, &mut out),
+        Err(H2Error::HeaderSecurity(SecureError::TooLarge))
+    );
+    assert_eq!(
+        cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"too-long-authority.example.com"), (b":path", b"/")], true, &mut out),
+        Err(H2Error::HeaderSecurity(SecureError::TooLarge))
+    );
+    assert!(out.is_empty());
+
+    // Valid client request + outbound trailers cap enforcement.
+    let sid = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/")], false, &mut out).unwrap();
+    assert_eq!(cli.send_trailers(sid, &[(b"x-a", b"1"), (b"x-b", b"2"), (b"x-c", b"3"), (b"x-d", b"4"), (b"x-e", b"5"), (b"x-f", b"6")], &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(cli.send_trailers(sid, &[(b"x-long-name", b"1")], &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(cli.send_trailers(sid, &[(b"x-a", b"0123456789abcdefg")], &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert!(cli.send_trailers(sid, &[(b"x-ok", b"val")], &mut out).is_ok());
+
+    // Outbound response & informational response cap enforcement.
+    let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_header_security(cap_cfg));
+    let req_block = encode_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/")], false);
+    let mut req_frame = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 1, end_stream: true, end_headers: true, priority: None, header_block: &req_block, pad_len: 0 }, &mut req_frame).unwrap();
+    srv.feed_frame(&req_frame).unwrap();
+
+    out.clear();
+    assert_eq!(srv.send_informational_response(1, &[(b":status", b"103"), (b"x-long-name", b"1")], &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(srv.send_response(1, &[(b":status", b"200"), (b"x-a", b"1"), (b"x-b", b"2"), (b"x-c", b"3"), (b"x-d", b"4"), (b"x-e", b"5")], true, &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(srv.send_response(1, &[(b":status", b"200"), (b"x-long-name", b"1")], true, &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert_eq!(srv.send_response(1, &[(b":status", b"200"), (b"x-a", b"0123456789abcdefg")], true, &mut out), Err(H2Error::HeaderSecurity(SecureError::TooLarge)));
+    assert!(out.is_empty());
+    assert!(srv.send_response(1, &[(b":status", b"200"), (b"x-ok", b"short")], true, &mut out).is_ok());
 }
