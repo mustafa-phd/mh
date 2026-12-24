@@ -11,7 +11,7 @@ use crate::frame::{decode_h3_datagram, encode_h3_frame, encode_h3_settings, pars
 use crate::qpack::{encode_decoder_instruction, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY};
 use crate::quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy};
 use crate::validate::{validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod};
-use crate::varint::{encode_varint, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT};
+use crate::varint::{MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT};
 
 doc_enum! {
     /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
@@ -93,7 +93,7 @@ compact_items! {
 /// QPACK, `marbhttp-header-secure`, RFC 9218 priorities, and `content-length` / `max_body` enforcement.
 #[derive(Clone, Debug)]
 pub struct H3Connection {
-    config: H3Config, effective_header_sec: SecureConfig, lifecycle: QuicLifecycle, qpack: QpackDecoder, encoder: QpackEncoder, scratch: QpackScratch, decoder_stream_out: Vec<u8>,
+    config: H3Config, effective_header_sec: SecureConfig, lifecycle: QuicLifecycle, qpack: QpackDecoder, encoder: QpackEncoder, scratch: QpackScratch, decoder_stream_out: Vec<u8>, hdr_enc_buf: Vec<u8>,
     control_stream_id: Option<u64>, qpack_encoder_stream_id: Option<u64>, qpack_decoder_stream_id: Option<u64>, remote_settings_received: bool, peer_settings: PeerSettings, zero_rtt_peer_settings: Option<PeerSettings>,
     peer_goaway_id: Option<u64>, local_goaway_id: Option<u64>, peer_max_push_id: Option<u64>, max_received_stream_id: Option<u64>, fast_stream: Option<(u64, RequestStreamState)>,
     streams: IntMap<RequestStreamState>, request_methods: IntMap<RequestMethod>, stream_priorities: IntMap<H3Priority>, prio_order: VecDeque<u64>, blocked_meta: IntMap<BlockedMetaQueue>, blocked_unstarted: usize,
@@ -104,9 +104,9 @@ impl_default! { H3Connection => Self::new(H3Config::new()); }
 
 macro_rules! define_encode_hdr_methods {
     ($($doc:literal => $fn_name:ident($arg:ident: $ty:ty, $is_req:expr, $iter:expr, $enc_m:ident);)*) => {
-        $(#[doc = $doc] pub fn $fn_name(&mut self, stream_id: u64, $arg: $ty, out: &mut Vec<u8>, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
-            let est = self.check_outbound_headers(stream_id, $is_req, $iter)?;
-            self.encode_headers_raw(stream_id, est, out, |enc, buf| enc.$enc_m(stream_id, $arg, buf, encoder_stream_out))
+        $(#[doc = $doc] pub fn $fn_name<S: ByteSink + ?Sized>(&mut self, stream_id: u64, $arg: $ty, out: &mut S, encoder_stream_out: Option<&mut Vec<u8>>) -> Result<usize, H3Error> {
+            self.check_outbound_headers(stream_id, $is_req, $iter)?;
+            self.encode_headers_raw(stream_id, out, |enc, buf| enc.$enc_m(stream_id, $arg, buf, encoder_stream_out))
         })*
     };
 }
@@ -119,7 +119,7 @@ impl H3Connection {
         encoder.set_max_tracked_sections((config.max_concurrent_streams as usize).saturating_mul(2).max(64));
         Self {
             effective_header_sec: config.header_security.with_allow_extended_connect(config.enable_connect_protocol),
-            qpack: QpackDecoder::new(config.qpack_max_table_capacity, config.qpack_blocked_streams), encoder, scratch: QpackScratch::new(), decoder_stream_out: Vec::new(),
+            qpack: QpackDecoder::new(config.qpack_max_table_capacity, config.qpack_blocked_streams), encoder, scratch: QpackScratch::new(), decoder_stream_out: Vec::new(), hdr_enc_buf: Vec::new(),
             lifecycle, config, control_stream_id: None, qpack_encoder_stream_id: None, qpack_decoder_stream_id: None, remote_settings_received: false,
             peer_settings: PeerSettings::default(), zero_rtt_peer_settings: None, peer_goaway_id: None, local_goaway_id: None, peer_max_push_id: None, max_received_stream_id: None, fast_stream: None,
             streams: IntMap::new(), request_methods: IntMap::new(), stream_priorities: IntMap::new(), prio_order: VecDeque::new(), blocked_meta: IntMap::new(), blocked_unstarted: 0,
@@ -251,39 +251,32 @@ impl H3Connection {
         };
     }
 
-    #[inline] fn encode_headers_raw<F: FnOnce(&mut QpackEncoder, &mut Vec<u8>)>(&mut self, stream_id: u64, est_bytes: usize, out: &mut Vec<u8>, encode_fn: F) -> Result<usize, H3Error> {
+    #[inline] fn encode_headers_raw<S: ByteSink + ?Sized, F: FnOnce(&mut QpackEncoder, &mut Vec<u8>)>(&mut self, stream_id: u64, out: &mut S, encode_fn: F) -> Result<usize, H3Error> {
         self.ensure_open()?; bail_if!((stream_id & 0x03) != 0x00, H3Error::IdError);
-        let (start, pre_2b) = (out.len(), est_bytes > 80); out.extend_from_slice(if pre_2b { &[0x01, 0x00, 0x00] } else { &[0x01, 0x00] });
-        let payload_start = out.len(); encode_fn(&mut self.encoder, out);
-        let (payload_len, slot_len) = (out.len() - payload_start, if pre_2b { 2 } else { 1 });
-        let len_pos = payload_start - slot_len;
-        if payload_len <= 63 && !pre_2b { out[len_pos] = payload_len as u8; }
-        else if (64..=16_383).contains(&payload_len) && pre_2b { out[len_pos..len_pos + 2].copy_from_slice(&((payload_len as u16) | 0x4000).to_be_bytes()); }
-        else if payload_len <= 63 { out[len_pos] = payload_len as u8; out.copy_within(payload_start..payload_start + payload_len, len_pos + 1); out.truncate(len_pos + 1 + payload_len); }
-        else { let mut tmp = [0u8; 8]; let n = encode_varint(payload_len as u64, &mut tmp)?; let extra = n - slot_len; out.resize(payload_start + payload_len + extra, 0); out.copy_within(payload_start..payload_start + payload_len, payload_start + extra); out[len_pos..len_pos + n].copy_from_slice(&tmp[..n]); }
-        Ok(out.len() - start)
+        self.hdr_enc_buf.clear();
+        encode_fn(&mut self.encoder, &mut self.hdr_enc_buf);
+        encode_h3_frame(&H3Frame::Headers { encoded_field_section: &self.hdr_enc_buf }, out)
     }
-    fn check_outbound_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&mut self, stream_id: u64, is_request: bool, headers: I) -> Result<usize, H3Error> {
+    fn check_outbound_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&mut self, stream_id: u64, is_request: bool, headers: I) -> Result<(), H3Error> {
         let is_client_req = is_request && self.config.role == H3Role::Client;
         bail_if!(is_client_req && self.peer_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected);
-        let (peer_max, mut total_size, mut est_bytes, mut method) = (self.peer_settings.max_field_section_size, 0u64, 0usize, RequestMethod::Other);
+        let (peer_max, mut total_size, mut method) = (self.peer_settings.max_field_section_size, 0u64, RequestMethod::Other);
         for (k, v) in headers {
             total_size = total_size.saturating_add((k.len() as u64).saturating_add(v.len() as u64).saturating_add(32));
             bail_if!(peer_max.is_some_and(|limit| total_size > limit), H3Error::FieldSectionTooLarge);
-            est_bytes = est_bytes.saturating_add(k.len()).saturating_add(v.len());
             if is_client_req { bail_if!(k == b":protocol" && !self.peer_settings.enable_connect_protocol, H3Error::InvalidPseudoHeader); if k == b":method" { method = RequestMethod::from_bytes(v); } }
         }
-        if is_client_req { self.register_request_method(stream_id, method); } Ok(est_bytes)
+        if is_client_req { self.register_request_method(stream_id, method); } Ok(())
     }
     /// Encodes the local HTTP/3 Control unidirectional stream preamble (`0x00`) and initial `SETTINGS` frame into any [`ByteSink`].
     pub fn encode_local_control_stream<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, H3Error> {
         self.ensure_open()?;
         crate::write_atomic(out, |out| {
             UniStreamType::Control.encode(out)?;
-            let mut s = [H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: self.config.qpack_max_table_capacity as u64 }, H3Setting { id: H3SettingId::MaxFieldSectionSize, value: self.config.max_field_section_size as u64 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: self.config.qpack_blocked_streams }, H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 }, H3Setting { id: H3SettingId::H3Datagram, value: 1 }];
+            let mut s = [H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: self.config.qpack_max_table_capacity as u64 }, H3Setting { id: H3SettingId::MaxFieldSectionSize, value: self.config.max_field_section_size as u64 }, H3Setting { id: H3SettingId::QpackBlockedStreams, value: self.config.qpack_blocked_streams }, H3Setting { id: H3SettingId::H3Datagram, value: 1 }, H3Setting { id: H3SettingId::H3Datagram, value: 1 }];
             let mut len = 3;
-            if self.config.enable_connect_protocol { s[len] = H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 }; len += 1; }
-            if self.config.enable_h3_datagram { s[len] = H3Setting { id: H3SettingId::H3Datagram, value: 1 }; len += 1; }
+            if self.config.enable_connect_protocol { s[len].id = H3SettingId::EnableConnectProtocol; len += 1; }
+            if self.config.enable_h3_datagram { len += 1; }
             encode_h3_settings(&s[..len], out)?; Ok(())
         })
     }

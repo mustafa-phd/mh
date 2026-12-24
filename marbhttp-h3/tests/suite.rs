@@ -14,15 +14,36 @@ fn mk_frame(f: H3Frame<'_>) -> Vec<u8> {
     encode_h3_frame(&f, &mut out).unwrap();
     out
 }
+fn mk_hdrs_raw(encoded_field_section: &[u8]) -> Vec<u8> {
+    mk_frame(H3Frame::Headers { encoded_field_section })
+}
+fn mk_data(payload: &[u8]) -> Vec<u8> {
+    mk_frame(H3Frame::Data { payload })
+}
+fn mk_prio_req(element_id: u64, priority_field_value: &[u8]) -> Vec<u8> {
+    mk_frame(H3Frame::PriorityUpdateRequest { element_id, priority_field_value })
+}
 fn mk_hdr_frame(enc: &mut QpackEncoder, hdrs: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut blk = Vec::new();
     enc.encode_field_section(hdrs, &mut blk, None);
-    mk_frame(H3Frame::Headers { encoded_field_section: &blk })
+    mk_hdrs_raw(&blk)
+}
+fn setting(id: H3SettingId, value: u64) -> H3Setting {
+    H3Setting { id, value }
 }
 fn mk_settings(s: &[H3Setting]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_h3_settings(s, &mut out).unwrap();
     out
+}
+fn mk_settings_5(cap: u64, mfs: u64, blk: u64, conn: u64, dg: u64) -> Vec<u8> {
+    mk_settings(&[
+        setting(H3SettingId::QpackMaxTableCapacity, cap),
+        setting(H3SettingId::MaxFieldSectionSize, mfs),
+        setting(H3SettingId::QpackBlockedStreams, blk),
+        setting(H3SettingId::EnableConnectProtocol, conn),
+        setting(H3SettingId::H3Datagram, dg),
+    ])
 }
 fn mk_uni(ty: UniStreamType, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -74,8 +95,14 @@ fn hdrs_eq(sc: &QpackScratch, exp: &[(&[u8], &[u8])]) {
 fn feed_uni<F: FnMut(H3Event<'_>, &H3Connection)>(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool, cb: F) -> Result<(), H3Error> {
     d.process_event(t, TransportEvent::UniStreamData { stream_id, data, fin }, cb)
 }
+fn feed_uni_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+    feed_uni(d, t, stream_id, data, fin, |_, _| {})
+}
 fn feed_bidi<F: FnMut(H3Event<'_>, &H3Connection)>(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool, cb: F) -> Result<(), H3Error> {
     d.process_event(t, TransportEvent::BidiStreamData { stream_id, data, fin }, cb)
+}
+fn feed_bidi_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+    feed_bidi(d, t, stream_id, data, fin, |_, _| {})
 }
 fn huf_rt(sample: &[u8], limit: usize) {
     let (mut e, mut d) = (Vec::new(), Vec::new());
@@ -191,7 +218,7 @@ fn h3_reserved_h2_frames_and_critical_stream_guards() {
     let (goaway, settings) = (mk_frame(H3Frame::GoAway { id: 0 }), mk_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 32_768 }]));
     err_code!(conn.feed_control_frame(&goaway), H3Error::MissingSettings, H3ErrorCode::MissingSettings);
     assert!(matches!(conn.feed_control_frame(&settings).unwrap().0, H3Event::Settings(s) if s.max_field_section_size == Some(32_768)));
-    assert_eq!((conn.feed_control_frame(&settings).unwrap_err(), conn.feed_control_frame(&mk_frame(H3Frame::Data { payload: b"x" })).unwrap_err()), (H3Error::FrameUnexpected, H3Error::FrameUnexpected));
+    assert_eq!((conn.feed_control_frame(&settings).unwrap_err(), conn.feed_control_frame(&mk_data(b"x")).unwrap_err()), (H3Error::FrameUnexpected, H3Error::FrameUnexpected));
     assert_eq!((conn.feed_request_frame(0, &settings, false).unwrap_err(), conn.feed_request_frame(0, &goaway, false).unwrap_err()), (H3Error::FrameUnexpected, H3Error::FrameUnexpected));
     assert_eq!(H3SettingId::from_u64(0x02), Err(H3Error::SettingsError));
 }
@@ -286,7 +313,7 @@ fn header_secure_body_secure_swar_and_http1_bridge() {
     assert_eq!((resp.framing(RequestMethod::Head), resp.framing(RequestMethod::Connect), r304.framing(RequestMethod::Other)), (Framing::NoBody, Framing::NoBody, Framing::NoBody));
     let mut enc = QpackEncoder::new(0, true);
     let hdr_frame = mk_hdr_frame(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/upload"), (b"content-length", b"10")]);
-    let (short_data, over_data) = (mk_frame(H3Frame::Data { payload: b"1234" }), mk_frame(H3Frame::Data { payload: b"0123456789EXTRA" }));
+    let (short_data, over_data) = (mk_data(b"1234"), mk_data(b"0123456789EXTRA"));
     let (mut c1, mut c2, mut c3) = (srv(), srv(), H3Connection::new_established(H3Config::new().with_max_body(4)));
     c1.feed_request_frame(0, &hdr_frame, false).unwrap();
     c2.feed_request_frame(0, &hdr_frame, false).unwrap();
@@ -387,8 +414,8 @@ fn transport_driver_routes_uni_and_bidi_streams() {
     assert!(got_settings);
     let (mut enc, mut enc_inst, mut fs) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
     enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"h3.example.com"), (b":path", b"/hello")], &mut fs, Some(&mut enc_inst));
-    feed_uni(&mut driver, &mut transport, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false, |_, _| {}).unwrap();
-    feed_bidi(&mut driver, &mut transport, 0, &mk_frame(H3Frame::Headers { encoded_field_section: &fs }), true, |ev, conn| {
+    feed_uni_ok(&mut driver, &mut transport, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false).unwrap();
+    feed_bidi(&mut driver, &mut transport, 0, &mk_hdrs_raw(&fs), true, |ev, conn| {
         if let H3Event::RequestHeaders { head, .. } = ev {
             assert_eq!(head.authority(conn.header_scratch()), Some(b"h3.example.com".as_slice()));
             got_req = true;
@@ -483,12 +510,7 @@ fn qpack_index_bounds_arena_compaction_and_self_eviction() {
 fn h3_post_trailer_framing_cl_enforcement_and_slot_leaks() {
     let mut enc = QpackEncoder::new(0, true);
     let req_cl5 = mk_hdr_frame(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/x"), (b"content-length", b"5")]);
-    let (trl, data5, data2, grease) = (
-        mk_hdr_frame(&mut enc, &[(b"x-checksum", b"deadbeef")]),
-        mk_frame(H3Frame::Data { payload: b"hello" }),
-        mk_frame(H3Frame::Data { payload: b"hi" }),
-        mk_frame(H3Frame::Unknown { frame_type: 0x21, payload: b"g" }),
-    );
+    let (trl, data5, data2, grease) = (mk_hdr_frame(&mut enc, &[(b"x-checksum", b"deadbeef")]), mk_data(b"hello"), mk_data(b"hi"), mk_frame(H3Frame::Unknown { frame_type: 0x21, payload: b"g" }));
     // 1) DATA or second HEADERS after trailing HEADERS MUST fail with FrameUnexpected & free stream slot.
     for second in [&data2, &trl] {
         let mut c = srv_cfg(H3Config::new().with_max_concurrent_streams(1));
@@ -528,10 +550,10 @@ fn h3_post_trailer_framing_cl_enforcement_and_slot_leaks() {
 fn transport_uni_dos_bound_fragmented_reassembly_and_send_response() {
     // 1) Bounded unidirectional stream tracking: 1-byte unknown uni streams cannot exhaust memory.
     let (mut drv, mut tr) = drv_tr(srv_cfg(H3Config::new().with_max_uni_streams(4)));
-    (0..4u64).for_each(|i| feed_uni(&mut drv, &mut tr, 2 + i * 4, &[0x21], false, |_, _| {}).unwrap());
+    (0..4u64).for_each(|i| feed_uni_ok(&mut drv, &mut tr, 2 + i * 4, &[0x21], false).unwrap());
     assert_eq!(drv.tracked_uni_stream_count(), 4);
-    err_code!(feed_uni(&mut drv, &mut tr, 18, &[0x21], false, |_, _| {}), H3Error::MaxConcurrentStreamsExceeded, H3ErrorCode::ExcessiveLoad);
-    (0..10u64).for_each(|i| feed_uni(&mut drv, &mut tr, 102 + i * 4, &[0x21], true, |_, _| {}).unwrap());
+    err_code!(feed_uni_ok(&mut drv, &mut tr, 18, &[0x21], false), H3Error::MaxConcurrentStreamsExceeded, H3ErrorCode::ExcessiveLoad);
+    (0..10u64).for_each(|i| feed_uni_ok(&mut drv, &mut tr, 102 + i * 4, &[0x21], true).unwrap());
     drv.process_event(&mut tr, TransportEvent::UniStreamClosed { stream_id: 2 }, |_, _| {}).unwrap();
     assert_eq!(drv.tracked_uni_stream_count(), 3);
     // 2) Byte-by-byte fragmented reassembly across Control, QPACK Encoder, QPACK Decoder, and Bidi request streams.
@@ -549,14 +571,14 @@ fn transport_uni_dos_bound_fragmented_reassembly_and_send_response() {
     }
     let two_byte_uni = mk_uni(UniStreamType::Unknown(0x5f), &[]);
     assert!(got_settings && got_goaway && two_byte_uni.len() == 2);
-    feed_uni(&mut fdrv, &mut ftr, 14, &two_byte_uni[..1], false, |_, _| {}).unwrap();
-    feed_uni(&mut fdrv, &mut ftr, 14, &two_byte_uni[1..], true, |_, _| {}).unwrap();
+    feed_uni_ok(&mut fdrv, &mut ftr, 14, &two_byte_uni[..1], false).unwrap();
+    feed_uni_ok(&mut fdrv, &mut ftr, 14, &two_byte_uni[1..], true).unwrap();
     let (enc_inst, fs) = enc_pair(4096, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"frag.example.com"), (b":path", b"/item"), (b"content-length", b"5")]);
     for (sid, wire) in [(6u64, mk_uni(UniStreamType::QpackEncoder, &enc_inst)), (10, mk_uni(UniStreamType::QpackDecoder, &enc_dinst(QpackDecoderInstruction::StreamCancellation(0))))] {
-        wire.iter().for_each(|b| feed_uni(&mut fdrv, &mut ftr, sid, core::slice::from_ref(b), false, |_, _| {}).unwrap());
+        wire.iter().for_each(|b| feed_uni_ok(&mut fdrv, &mut ftr, sid, core::slice::from_ref(b), false).unwrap());
     }
-    let mut bidi_wire = mk_frame(H3Frame::Headers { encoded_field_section: &fs });
-    bidi_wire.extend_from_slice(&mk_frame(H3Frame::Data { payload: b"world" }));
+    let mut bidi_wire = mk_hdrs_raw(&fs);
+    bidi_wire.extend_from_slice(&mk_data(b"world"));
     bidi_wire.extend_from_slice(&mk_hdr_frame(&mut QpackEncoder::new(0, true), &[(b"x-end", b"1")]));
     let (mut got_hdr, mut got_data, mut got_trl) = (false, Vec::new(), false);
     for (i, b) in bidi_wire.iter().enumerate() {
@@ -570,10 +592,10 @@ fn transport_uni_dos_bound_fragmented_reassembly_and_send_response() {
     }
     assert!(got_hdr && got_data == b"world" && got_trl && fdrv.connection().active_stream_count() == 0);
     // DATA before HEADERS fails fast; truncated HEADERS at FIN returns FrameError; reset_bidi_stream cleans partial buffers.
-    assert_eq!(feed_bidi(&mut fdrv, &mut ftr, 4, &[0x00, 0x05, b'a'], false, |_, _| {}), Err(H3Error::FrameUnexpected));
-    feed_bidi(&mut fdrv, &mut ftr, 4, &[0x01, 0x05, b'a'], false, |_, _| {}).unwrap();
-    assert_eq!(feed_bidi(&mut fdrv, &mut ftr, 4, b"b", true, |_, _| {}), Err(H3Error::FrameError));
-    feed_bidi(&mut fdrv, &mut ftr, 8, &[0x01, 0x05, b'a'], false, |_, _| {}).unwrap();
+    assert_eq!(feed_bidi_ok(&mut fdrv, &mut ftr, 4, &[0x00, 0x05, b'a'], false), Err(H3Error::FrameUnexpected));
+    feed_bidi_ok(&mut fdrv, &mut ftr, 4, &[0x01, 0x05, b'a'], false).unwrap();
+    assert_eq!(feed_bidi_ok(&mut fdrv, &mut ftr, 4, b"b", true), Err(H3Error::FrameError));
+    feed_bidi_ok(&mut fdrv, &mut ftr, 8, &[0x01, 0x05, b'a'], false).unwrap();
     fdrv.reset_bidi_stream(8);
     // 3) Response sending via H3TransportDriver::send_response.
     let sent = fdrv.send_response(&mut ftr, 0, &[(b":status", b"200"), (b"content-type", b"text/plain"), (b"content-length", b"2")], Some(b"ok"), true).unwrap();
@@ -738,7 +760,7 @@ fn h3_client_role_1xx_responses_streaming_goaway_resets_and_rfc9220() {
         mk_hdr_frame(&mut enc, &[(b":status", b"304"), (b"content-length", b"99")]),
         mk_hdr_frame(&mut enc, &[(b"x-digest", b"ok")]),
     );
-    let (d1, d2) = (mk_frame(H3Frame::Data { payload: b"he" }), mk_frame(H3Frame::Data { payload: b"llo" }));
+    let (d1, d2) = (mk_data(b"he"), mk_data(b"llo"));
     assert!(matches!(client.feed_response_frame(0, &h100, false).unwrap().0, H3Event::InformationalResponse { stream_id: 0, head } if head.status == 100));
     assert!(matches!(client.feed_response_frame(0, &h103, false).unwrap().0, H3Event::InformationalResponse { stream_id: 0, head } if head.status == 103));
     err_code!(client.feed_response_frame(0, &d1, false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
@@ -787,7 +809,7 @@ fn h3_client_role_1xx_responses_streaming_goaway_resets_and_rfc9220() {
     assert_eq!(events, vec![("req", 0), ("data", 0), ("trl", 0)]);
     let (qes, qfs) = enc_pair(4096, &req4(b"GET", b"blk.test", b"/u"));
     let (mut saw_blocked, mut saw_unblocked, mut saw_reset) = (false, false, false);
-    feed_bidi(&mut sdrv, &mut str_tr, 4, &mk_frame(H3Frame::Headers { encoded_field_section: &qfs }), true, |ev, _| saw_blocked |= matches!(ev, H3Event::HeadersBlocked { stream_id: 4 })).unwrap();
+    feed_bidi(&mut sdrv, &mut str_tr, 4, &mk_hdrs_raw(&qfs), true, |ev, _| saw_blocked |= matches!(ev, H3Event::HeadersBlocked { stream_id: 4 })).unwrap();
     feed_uni(&mut sdrv, &mut str_tr, 6, &mk_uni(UniStreamType::QpackEncoder, &qes), false, |ev, conn| {
         if let H3Event::RequestHeaders { stream_id: 4, head, .. } = ev {
             saw_unblocked = head.authority(conn.header_scratch()) == Some(b"blk.test".as_slice());
@@ -838,7 +860,7 @@ fn rfc_9220_extended_connect_end_to_end() {
     err_code!(cdrv.send_request(&mut ctr, 0, ws, None, false), H3Error::InvalidPseudoHeader, H3ErrorCode::MessageError);
     err_code!(cdrv.connection_mut().encode_headers(0, ws, &mut Vec::new(), None), H3Error::InvalidPseudoHeader, H3ErrorCode::MessageError);
     sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
-    feed_uni(&mut cdrv, &mut ctr, 3, &str_tr.uni[0].1, false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut cdrv, &mut ctr, 3, &str_tr.uni[0].1, false).unwrap();
     assert!(cdrv.connection().peer_enable_connect_protocol());
     cdrv.send_request(&mut ctr, 0, ws, Some(b"ws-frame"), true).unwrap();
     let (mut got_proto, mut got_data) = (None, Vec::new());
@@ -880,7 +902,7 @@ fn p1_security_qpack_self_evict_blocked_caps_zero_rtt_and_settings_dos() {
     let hs = QuicPacketHeader::Handshake { version: QUIC_VERSION_1, dcid: b"1234", scid: b"5678", payload_len: 64, pn_len: 2 };
     let mut zconn = H3Connection::new(H3Config::new().with_qpack_blocked_streams(4));
     zconn.lifecycle_mut().on_zero_rtt_packet(&zrtt).unwrap();
-    assert!(matches!(zconn.feed_request_frame(0, &mk_frame(H3Frame::Headers { encoded_field_section: &zfs }), true).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
+    assert!(matches!(zconn.feed_request_frame(0, &mk_hdrs_raw(&zfs), true).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
     zconn.lifecycle_mut().on_handshake_alpn(b"h3").unwrap();
     zconn.lifecycle_mut().on_client_handshake(&hs).unwrap();
     zconn.lifecycle_mut().confirm_handshake().unwrap();
@@ -923,15 +945,15 @@ fn p1_transport_partial_writes_concurrency_coalesced_blocked_and_streaming() {
     // 2) Active stream non-double-counting under max_concurrent_streams == 1.
     let (mut lim_drv, mut lim_tr) = drv_tr(srv_cfg(H3Config::new().with_max_concurrent_streams(1)));
     let req_wire = mk_req(b"GET", b"a.test", b"/");
-    feed_bidi(&mut lim_drv, &mut lim_tr, 0, &req_wire[..2], false, |_, _| {}).unwrap();
-    err_code!(feed_bidi(&mut lim_drv, &mut lim_tr, 4, &req_wire, true, |_, _| {}), H3Error::MaxConcurrentStreamsExceeded, H3ErrorCode::ExcessiveLoad);
-    feed_bidi(&mut lim_drv, &mut lim_tr, 0, &req_wire[2..], true, |_, _| {}).unwrap();
+    feed_bidi_ok(&mut lim_drv, &mut lim_tr, 0, &req_wire[..2], false).unwrap();
+    err_code!(feed_bidi_ok(&mut lim_drv, &mut lim_tr, 4, &req_wire, true), H3Error::MaxConcurrentStreamsExceeded, H3ErrorCode::ExcessiveLoad);
+    feed_bidi_ok(&mut lim_drv, &mut lim_tr, 0, &req_wire[2..], true).unwrap();
     assert_eq!(lim_drv.connection().active_stream_count(), 0);
-    feed_bidi(&mut lim_drv, &mut lim_tr, 4, &req_wire, true, |_, _| {}).unwrap();
+    feed_bidi_ok(&mut lim_drv, &mut lim_tr, 4, &req_wire, true).unwrap();
     // 3) Coalesced blocked HEADERS + DATA resumes after QPACK encoder stream arrives, and decoder stream prepends 0x03 once.
     let (qes, qfs) = enc_pair(4096, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"coal.test"), (b":path", b"/c"), (b"content-length", b"4")]);
-    let mut coalesced = mk_frame(H3Frame::Headers { encoded_field_section: &qfs });
-    coalesced.extend_from_slice(&mk_frame(H3Frame::Data { payload: b"body" }));
+    let mut coalesced = mk_hdrs_raw(&qfs);
+    coalesced.extend_from_slice(&mk_data(b"body"));
     let mut evs = Vec::new();
     feed_bidi(&mut sdrv, &mut str_tr, 4, &coalesced, true, |ev, _| evs.push(matches!(ev, H3Event::HeadersBlocked { stream_id: 4 }))).unwrap();
     let (mut saw_hdr, mut saw_body) = (false, Vec::new());
@@ -945,8 +967,8 @@ fn p1_transport_partial_writes_concurrency_coalesced_blocked_and_streaming() {
     // 4) Incremental DATA streaming delivers chunks without buffering the entire frame, and rejects truncated DATA at FIN.
     let (mut st_drv, mut st_tr) = drv_tr(srv());
     let post_wire = mk_hdr_frame(&mut QpackEncoder::new(0, true), &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"stream.test"), (b":path", b"/up"), (b"content-length", b"9")]);
-    feed_bidi(&mut st_drv, &mut st_tr, 0, &post_wire, false, |_, _| {}).unwrap();
-    let data_wire = mk_frame(H3Frame::Data { payload: b"abcdefghi" });
+    feed_bidi_ok(&mut st_drv, &mut st_tr, 0, &post_wire, false).unwrap();
+    let data_wire = mk_data(b"abcdefghi");
     let mut chunks = Vec::new();
     for (slice, fin) in [(&data_wire[..5], false), (&data_wire[5..8], false), (&data_wire[8..], true)] {
         feed_bidi(&mut st_drv, &mut st_tr, 0, slice, fin, |ev, _| {
@@ -957,8 +979,8 @@ fn p1_transport_partial_writes_concurrency_coalesced_blocked_and_streaming() {
         .unwrap();
     }
     assert_eq!(chunks, vec![(b"abc".to_vec(), false), (b"def".to_vec(), false), (b"ghi".to_vec(), true)]);
-    feed_bidi(&mut st_drv, &mut st_tr, 4, &post_wire, false, |_, _| {}).unwrap();
-    assert_eq!(feed_bidi(&mut st_drv, &mut st_tr, 4, &data_wire[..5], true, |_, _| {}), Err(H3Error::FrameError));
+    feed_bidi_ok(&mut st_drv, &mut st_tr, 4, &post_wire, false).unwrap();
+    assert_eq!(feed_bidi_ok(&mut st_drv, &mut st_tr, 4, &data_wire[..5], true), Err(H3Error::FrameError));
 }
 
 #[test]
@@ -968,8 +990,8 @@ fn p2_parity_dynamic_qpack_priority_update_datagrams_and_quic_events() {
     let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(4).with_enable_h3_datagram(true)));
     cdrv.open_local_control_stream(&mut ctr, 2).unwrap();
     sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
-    feed_uni(&mut sdrv, &mut str_tr, 2, &ctr.uni[0].1, false, |_, _| {}).unwrap();
-    feed_uni(&mut cdrv, &mut ctr, 3, &str_tr.uni[0].1, false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut sdrv, &mut str_tr, 2, &ctr.uni[0].1, false).unwrap();
+    feed_uni_ok(&mut cdrv, &mut ctr, 3, &str_tr.uni[0].1, false).unwrap();
     assert!(cdrv.connection().peer_h3_datagram() && sdrv.connection().peer_h3_datagram());
     cdrv.set_local_qpack_encoder_stream(6);
     sdrv.set_local_qpack_decoder_stream(11);
@@ -983,7 +1005,7 @@ fn p2_parity_dynamic_qpack_priority_update_datagrams_and_quic_events() {
     cdrv.send_request_with_modes(&mut ctr, 0, hdrs_modes, None, true).unwrap();
     let enc_chunks: Vec<_> = ctr.uni.iter().filter(|(id, _)| *id == 6).cloned().collect();
     assert!(!enc_chunks.is_empty() && enc_chunks[0].1[0] == 0x02);
-    enc_chunks.iter().for_each(|(id, data)| feed_uni(&mut sdrv, &mut str_tr, *id, data, false, |_, _| {}).unwrap());
+    enc_chunks.iter().for_each(|(id, data)| feed_uni_ok(&mut sdrv, &mut str_tr, *id, data, false).unwrap());
     let mut saw_never_indexed = false;
     for (sid, data, fin) in &ctr.bidi {
         feed_bidi(&mut sdrv, &mut str_tr, *sid, data, *fin, |ev, conn| {
@@ -1010,8 +1032,8 @@ fn p2_parity_dynamic_qpack_priority_update_datagrams_and_quic_events() {
         .unwrap();
     }
     assert_eq!(got_prio, Some((false, 0, b"u=0, i".to_vec())));
-    err_code!(sdrv.connection_mut().feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 1, priority_field_value: b"u=1" })), H3Error::IdError, H3ErrorCode::IdError);
-    err_code!(sdrv.connection_mut().feed_request_frame(0, &mk_frame(H3Frame::PriorityUpdateRequest { element_id: 0, priority_field_value: b"u=1" }), false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
+    err_code!(sdrv.connection_mut().feed_control_frame(&mk_prio_req(1, b"u=1")), H3Error::IdError, H3ErrorCode::IdError);
+    err_code!(sdrv.connection_mut().feed_request_frame(0, &mk_prio_req(0, b"u=1"), false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
     // 3) RFC 9297 HTTP/3 Datagrams (SETTINGS_H3_DATAGRAM 0x33 + quarter-stream-id codec + driver).
     assert_eq!(encode_h3_settings(&[H3Setting { id: H3SettingId::H3Datagram, value: 2 }], &mut Vec::new()), Err(H3Error::SettingsError));
     err_code!(srv().feed_control_frame(&mk_frame(H3Frame::Settings { payload: &[0x33, 0x02] })), H3Error::SettingsError, H3ErrorCode::SettingsError);
@@ -1057,12 +1079,7 @@ fn wave12b_bytesink_slicesink_zero_alloc_and_overflow() {
             assert!(f(&mut s) == Err(H3Error::BufferTooSmall) && (!rollback || s.as_slice().is_empty()));
         }
     }
-    let settings = [
-        H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 },
-        H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 16_384 },
-        H3Setting { id: H3SettingId::QpackBlockedStreams, value: 8 },
-        H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-    ];
+    let settings = [setting(H3SettingId::QpackMaxTableCapacity, 4096), setting(H3SettingId::MaxFieldSectionSize, 16_384), setting(H3SettingId::QpackBlockedStreams, 8), setting(H3SettingId::EnableConnectProtocol, 1)];
     let (frame, hdr, cc, prio, conn) = (
         H3Frame::Data { payload: b"hello-h3" },
         QuicPacketHeader::Initial { version: QUIC_VERSION_1, dcid: b"12345678", scid: b"abcd", token: b"tok", payload_len: 1200, pn_len: 2 },
@@ -1078,6 +1095,31 @@ fn wave12b_bytesink_slicesink_zero_alloc_and_overflow() {
     check_sink(32, 3, false, |s| encode_connection_close(&cc, s));
     check_sink(16, 2, false, |s| prio.encode(s));
     check_sink(64, 0, false, |s| conn.encode_local_control_stream(s));
+    // Cycle 17 ByteSink parity & atomic rollback across H3Connection & QPACK encoders.
+    let req_hdrs = req4(b"GET", b"sink.example.com", b"/v1/items");
+    let mode_hdrs = [(b":method".as_slice(), b"GET".as_slice(), IndexingMode::Indexed), (b"authorization", b"Bearer tok", IndexingMode::NeverIndexed)];
+    let trl_hdrs = [(b"x-digest".as_slice(), b"sha256=abc".as_slice())];
+    let trl_modes = [(b"x-sig".as_slice(), b"secret".as_slice(), IndexingMode::NeverIndexed)];
+    check_sink(128, 3, true, |s| cli_cfg(H3Config::new()).encode_headers(0, &req_hdrs, s, None));
+    check_sink(128, 3, true, |s| cli_cfg(H3Config::new()).encode_headers_with_modes(0, &mode_hdrs, s, None));
+    check_sink(64, 3, true, |s| cli_cfg(H3Config::new()).encode_trailers(0, &trl_hdrs, s, None));
+    check_sink(64, 3, true, |s| cli_cfg(H3Config::new()).encode_trailers_with_modes(0, &trl_modes, s, None));
+    check_sink(128, 3, true, |s| QpackEncoder::new(0, true).encode_field_section_into(&req_hdrs, s, None));
+    check_sink(128, 3, true, |s| QpackEncoder::new(0, true).encode_field_section_for_stream_into(0, &req_hdrs, s, None));
+    check_sink(128, 3, true, |s| QpackEncoder::new(0, true).encode_field_section_with_modes_into(&mode_hdrs, s, None));
+    check_sink(128, 3, true, |s| QpackEncoder::new(0, true).encode_field_section_for_stream_with_modes_into(0, &mode_hdrs, s, None));
+    check_sink(8, 1, true, |s| encode_prefixed_int_into(1337, 5, 0x80, s).map(|()| s.len()));
+    let einst = QpackEncoderInstruction::InsertWithLiteralName { name: b"x-sink".to_vec(), value: b"val".to_vec() };
+    check_sink(32, 3, true, |s| encode_encoder_instruction_into(&einst, true, s));
+    check_sink(8, 1, true, |s| encode_decoder_instruction_into(QpackDecoderInstruction::SectionAck(1024), s));
+    let mut dup_enc = QpackEncoder::new(256, true);
+    dup_enc.encode_field_section(&[(b"x-dup", b"v")], &mut Vec::new(), Some(&mut Vec::new()));
+    let mut dup_buf = [0u8; 8];
+    let mut dup_sink = SliceSink::new(&mut dup_buf);
+    assert_eq!(dup_enc.duplicate(0, &mut dup_sink).unwrap(), 1);
+    assert!(!dup_sink.as_slice().is_empty());
+    let mut empty_buf = [];
+    assert_eq!(dup_enc.duplicate(0, &mut SliceSink::new(&mut empty_buf)), Err(H3Error::BufferTooSmall));
 }
 
 #[test]
@@ -1098,7 +1140,7 @@ fn wave12b_cwe436_blocked_stream_no_duplicate_request_headers() {
     assert_eq!((sc.get(0), dec.blocked_stream_count()), (Some((b"x-trailer".as_slice(), b"done".as_slice())), 0));
     // 2) H3Connection end-to-end CWE-436 guard: blocked initial HEADERS + second HEADERS -> trailers, third fails.
     let mut conn = srv_cfg(H3Config::new().with_qpack_blocked_streams(4));
-    let (f1, f2) = (mk_frame(H3Frame::Headers { encoded_field_section: &blk1 }), mk_frame(H3Frame::Headers { encoded_field_section: &blk2 }));
+    let (f1, f2) = (mk_hdrs_raw(&blk1), mk_hdrs_raw(&blk2));
     assert!(matches!(conn.feed_request_frame(0, &f1, false).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
     assert!(matches!(conn.feed_request_frame(0, &f2, true).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
     err_code!(conn.feed_request_frame(0, &f2, true), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
@@ -1234,7 +1276,7 @@ fn wave12b_connect_tunnels_zero_rtt_graceful_goaway_roles_stop_sending_and_rfc92
     // 4) Role validation & STOP_SENDING uni stream cleanup.
     let mut c_role = cli_cfg(H3Config::new());
     c_role.feed_control_frame(&mk_settings(&[])).unwrap();
-    for bad in [mk_frame(H3Frame::MaxPushId { push_id: 4 }), mk_frame(H3Frame::PriorityUpdateRequest { element_id: 0, priority_field_value: b"u=1" })] {
+    for bad in [mk_frame(H3Frame::MaxPushId { push_id: 4 }), mk_prio_req(0, b"u=1")] {
         err_code!(c_role.feed_control_frame(&bad), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
     }
     err_code!(srv().open_uni_stream(10, &mk_uni(UniStreamType::Push, b"")), H3Error::StreamCreationError, H3ErrorCode::StreamCreationError);
@@ -1245,12 +1287,12 @@ fn wave12b_connect_tunnels_zero_rtt_graceful_goaway_roles_stop_sending_and_rfc92
     );
     let (mut udrv, mut utr) = drv_tr(srv_cfg(H3Config::new().with_max_uni_streams(2)));
     for sid in [10u64, 14] {
-        feed_uni(&mut udrv, &mut utr, sid, &[0x21], false, |_, _| {}).unwrap();
+        feed_uni_ok(&mut udrv, &mut utr, sid, &[0x21], false).unwrap();
     }
-    assert_eq!((udrv.tracked_uni_stream_count(), feed_uni(&mut udrv, &mut utr, 18, &[0x21], false, |_, _| {})), (2, Err(H3Error::MaxConcurrentStreamsExceeded)));
+    assert_eq!((udrv.tracked_uni_stream_count(), feed_uni_ok(&mut udrv, &mut utr, 18, &[0x21], false)), (2, Err(H3Error::MaxConcurrentStreamsExceeded)));
     udrv.stop_sending_uni_stream(&mut utr, 10, H3ErrorCode::NoError).unwrap();
     assert_eq!((utr.stopped.as_slice(), udrv.tracked_uni_stream_count()), (&[(18, H3ErrorCode::NoError), (10, H3ErrorCode::NoError)][..], 1));
-    feed_uni(&mut udrv, &mut utr, 18, &[0x21], false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut udrv, &mut utr, 18, &[0x21], false).unwrap();
     assert_eq!(udrv.tracked_uni_stream_count(), 2);
     // 5) RFC 9218 H3Priority parsing, request header extraction, and PRIORITY_UPDATE override.
     for (raw, exp) in
@@ -1263,7 +1305,7 @@ fn wave12b_connect_tunnels_zero_rtt_graceful_goaway_roles_stop_sending_and_rfc92
     let prio_req = mk_hdr_frame(&mut QpackEncoder::new(0, true), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.example"), (b":path", b"/asset"), (b"priority", b"u=2, i")]);
     pconn.feed_request_frame(0, &prio_req, false).unwrap();
     assert_eq!((H3Priority::new(8, false).urgency, pconn.stream_priority(0)), (7, H3Priority::new(2, true)));
-    pconn.feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 0, priority_field_value: b"u=0, i=?0" })).unwrap();
+    pconn.feed_control_frame(&mk_prio_req(0, b"u=0, i=?0")).unwrap();
     pconn.finish_request_stream(0).unwrap();
     assert_eq!(pconn.stream_priority(0), H3Priority::new(0, false));
     pconn.clear_stream_priority(0);
@@ -1357,7 +1399,7 @@ fn quic_rfc9000_reserved_bits_retry_token_max_push_id_and_error_scope() {
 fn blocked_stream_decode_failure_slot_leak_and_duplicate_blocked_trailer_regressions() {
     // 1) Blocked section failing QPACK decode on unblock cleans up blocked_meta & slot.
     let mut conn = srv_cfg(H3Config::new().with_qpack_blocked_streams(4).with_max_concurrent_streams(1));
-    let bad_blocked = mk_frame(H3Frame::Headers { encoded_field_section: &[0x02, 0x00, 0xff, 0x40] });
+    let bad_blocked = mk_hdrs_raw(&[0x02, 0x00, 0xff, 0x40]);
     assert_eq!((conn.feed_request_frame(0, &bad_blocked, true).unwrap().0, conn.qpack().blocked_stream_count()), (H3Event::HeadersBlocked { stream_id: 0 }, 1));
     let ok_req = mk_req(b"GET", b"ok.example", b"/");
     err_code!(conn.feed_request_frame(4, &ok_req, true), H3Error::MaxConcurrentStreamsExceeded, H3ErrorCode::ExcessiveLoad);
@@ -1373,7 +1415,7 @@ fn blocked_stream_decode_failure_slot_leak_and_duplicate_blocked_trailer_regress
     let mut s = srv_cfg(H3Config::new().with_qpack_blocked_streams(4));
     assert!(matches!(s.feed_request_frame(0, &mk_req(b"POST", b"t.example", b"/"), false).unwrap().0, H3Event::RequestHeaders { stream_id: 0, .. }));
     let (_, trl_fs) = enc_pair(4096, &[(b"x-trl", b"1")]);
-    let blocked_trl = mk_frame(H3Frame::Headers { encoded_field_section: &trl_fs });
+    let blocked_trl = mk_hdrs_raw(&trl_fs);
     assert_eq!(s.feed_request_frame(0, &blocked_trl, false).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 });
     err_code!(s.feed_request_frame(0, &blocked_trl, true), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
 }
@@ -1389,17 +1431,17 @@ fn transport_backpressure_preservation_bounds_and_rfc9218_priority_scheduler() {
     // 2) QPACK decoder ACKs are NOT dropped when local_qpack_decoder_stream_id is unset.
     let (enc_stream, req_fs) = enc_pair(4096, &req4(b"GET", b"ack.example", b"/1"));
     let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(H3Config::new().with_qpack_blocked_streams(4)));
-    feed_uni(&mut sdrv, &mut str_tr, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_stream), false, |_, _| {}).unwrap();
-    feed_bidi(&mut sdrv, &mut str_tr, 0, &mk_frame(H3Frame::Headers { encoded_field_section: &req_fs }), true, |_, _| {}).unwrap();
+    feed_uni_ok(&mut sdrv, &mut str_tr, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_stream), false).unwrap();
+    feed_bidi(&mut sdrv, &mut str_tr, 0, &mk_hdrs_raw(&req_fs), true, |_, _| {}).unwrap();
     sdrv.set_local_qpack_decoder_stream(11);
     assert!(sdrv.flush_pending(&mut str_tr).unwrap() > 1 && str_tr.uni.iter().any(|(sid, b)| *sid == 11 && b[0] == 0x03));
     // 3) RFC 9218 Priority Scheduling: urgency ordering + incremental round-robin.
     let (mut pdrv, mut ptr) = (H3TransportDriver::new(srv()), MockTransport { stall_bidi: true, ..Default::default() });
     let mut ctrl = mk_uni(UniStreamType::Control, &mk_settings(&[]));
     for (id, prio) in [(0u64, b"u=5, i=?0".as_slice()), (4, b"u=1, i=?0"), (8, b"u=3, i=?0")] {
-        ctrl.extend_from_slice(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: id, priority_field_value: prio }));
+        ctrl.extend_from_slice(&mk_prio_req(id, prio));
     }
-    feed_uni(&mut pdrv, &mut ptr, 2, &ctrl, false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut pdrv, &mut ptr, 2, &ctrl, false).unwrap();
     for (id, body) in [(0u64, b"low".as_slice()), (4, b"high"), (8, b"mid")] {
         pdrv.send_response(&mut ptr, id, &[(b":status", b"200")], Some(body), true).unwrap();
     }
@@ -1407,9 +1449,9 @@ fn transport_backpressure_preservation_bounds_and_rfc9218_priority_scheduler() {
     pdrv.flush_pending(&mut ptr).unwrap();
     assert_eq!(ptr.bidi.iter().map(|(sid, _, _)| *sid).collect::<Vec<_>>(), vec![4, 8, 0]);
     (ptr.stall_bidi, ptr.bidi) = (true, Vec::new());
-    let mut ctrl2 = mk_frame(H3Frame::PriorityUpdateRequest { element_id: 12, priority_field_value: b"u=2, i" });
-    ctrl2.extend_from_slice(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 16, priority_field_value: b"u=2, i" }));
-    feed_uni(&mut pdrv, &mut ptr, 2, &ctrl2, false, |_, _| {}).unwrap();
+    let mut ctrl2 = mk_prio_req(12, b"u=2, i");
+    ctrl2.extend_from_slice(&mk_prio_req(16, b"u=2, i"));
+    feed_uni_ok(&mut pdrv, &mut ptr, 2, &ctrl2, false).unwrap();
     for (id, body) in [(12u64, b"aaaaaaaaaaaa".as_slice()), (16, b"bbbbbbbbbbbb")] {
         pdrv.send_response(&mut ptr, id, &[(b":status", b"200")], Some(body), true).unwrap();
     }
@@ -1525,7 +1567,7 @@ fn followup_security_krc_sensitive_headers_ici_size_limit_and_error_isolation() 
     drv_ici.set_local_qpack_decoder_stream(11);
     let (mut enc_ici, mut es_ici) = (QpackEncoder::new(4096, true), Vec::new());
     enc_ici.encode_field_section(&[(b"x-preload", b"value-1"), (b"x-preload2", b"value-2")], &mut Vec::new(), Some(&mut es_ici));
-    feed_uni(&mut drv_ici, &mut tr_ici, 6, &mk_uni(UniStreamType::QpackEncoder, &es_ici), false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut drv_ici, &mut tr_ici, 6, &mk_uni(UniStreamType::QpackEncoder, &es_ici), false).unwrap();
     let dec_bytes = tr_ici.uni_bytes(11);
     assert!(dec_bytes.len() >= 2 && dec_bytes[0] == 0x03);
     enc_ici.feed_decoder_stream(&dec_bytes[1..]).unwrap();
@@ -1535,15 +1577,15 @@ fn followup_security_krc_sensitive_headers_ici_size_limit_and_error_isolation() 
     let (mut enc_iso, mut es_iso, mut bad_blk, mut good_blk) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new());
     enc_iso.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"iso.example"), (b":path", b"/bad"), (b"connection", b"keep-alive")], &mut bad_blk, Some(&mut es_iso));
     enc_iso.encode_field_section(&req4(b"GET", b"iso.example", b"/good"), &mut good_blk, Some(&mut es_iso));
-    feed_bidi(&mut drv_err, &mut tr_err, 0, &mk_frame(H3Frame::Headers { encoded_field_section: &bad_blk }), true, |_, _| {}).unwrap();
-    feed_bidi(&mut drv_err, &mut tr_err, 4, &mk_frame(H3Frame::Headers { encoded_field_section: &good_blk }), true, |_, _| {}).unwrap();
+    feed_bidi(&mut drv_err, &mut tr_err, 0, &mk_hdrs_raw(&bad_blk), true, |_, _| {}).unwrap();
+    feed_bidi(&mut drv_err, &mut tr_err, 4, &mk_hdrs_raw(&good_blk), true, |_, _| {}).unwrap();
     let mut unblocked_good = false;
     feed_uni(&mut drv_err, &mut tr_err, 6, &mk_uni(UniStreamType::QpackEncoder, &es_iso), false, |ev, _| unblocked_good |= matches!(ev, H3Event::RequestHeaders { stream_id: 4, .. })).unwrap();
     assert!(unblocked_good && tr_err.resets == vec![(0, H3ErrorCode::MessageError)] && tr_err.stopped == vec![(0, H3ErrorCode::MessageError)] && tr_err.closed.is_empty());
     let bad_direct = mk_hdr_frame(&mut QpackEncoder::new(0, true), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"x.example"), (b":path", b"/"), (b"connection", b"close")]);
-    assert_eq!(feed_bidi(&mut drv_err, &mut tr_err, 8, &bad_direct, true, |_, _| {}), Err(H3Error::ForbiddenHeader));
+    assert_eq!(feed_bidi_ok(&mut drv_err, &mut tr_err, 8, &bad_direct, true), Err(H3Error::ForbiddenHeader));
     assert!(tr_err.resets.contains(&(8, H3ErrorCode::MessageError)) && tr_err.stopped.contains(&(8, H3ErrorCode::MessageError)) && tr_err.closed.is_empty());
-    assert_eq!(feed_bidi(&mut drv_err, &mut tr_err, 12, &mk_settings(&[]), false, |_, _| {}), Err(H3Error::FrameUnexpected));
+    assert_eq!(feed_bidi_ok(&mut drv_err, &mut tr_err, 12, &mk_settings(&[]), false), Err(H3Error::FrameUnexpected));
     assert_eq!(tr_err.closed, vec![H3ErrorCode::FrameUnexpected]);
 }
 
@@ -1563,21 +1605,21 @@ fn wave2_h3_state_leaks_priority_fin_ack_ic_and_stream_tracked_encoder() {
     enc_b.encode_field_section(&[(b"x-blk", b"1")], &mut blk_trl, None);
     let req0 = mk_req(b"POST", b"b.example", b"/a");
     conn.feed_request_frame(0, &req0, false).unwrap();
-    assert!(matches!(conn.feed_request_frame(4, &mk_frame(H3Frame::Headers { encoded_field_section: &blk_dyn }), true).unwrap().0, H3Event::HeadersBlocked { stream_id: 4 }));
-    assert!(matches!(conn.feed_request_frame(0, &mk_frame(H3Frame::Headers { encoded_field_section: &blk_trl }), true).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
+    assert!(matches!(conn.feed_request_frame(4, &mk_hdrs_raw(&blk_dyn), true).unwrap().0, H3Event::HeadersBlocked { stream_id: 4 }));
+    assert!(matches!(conn.feed_request_frame(0, &mk_hdrs_raw(&blk_trl), true).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
     conn.reset_request_stream(0);
     conn.feed_request_frame(8, &req0, false).unwrap();
     assert_eq!(conn.feed_request_frame(12, &req0, false), Err(H3Error::MaxConcurrentStreamsExceeded));
     // 3 & 4. RFC 9218 Priority preserved on bodyless FIN until response, and cleaned on reset_bidi_stream.
     let (mut drv, mut tr) = drv_tr(srv());
     drv.open_local_control_stream(&mut tr, 3).unwrap();
-    feed_uni(&mut drv, &mut tr, 2, &mk_uni(UniStreamType::Control, &mk_settings(&[])), false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut drv, &mut tr, 2, &mk_uni(UniStreamType::Control, &mk_settings(&[])), false).unwrap();
     let prio_fin_req = mk_hdr_frame(&mut QpackEncoder::new(0, false), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/fast"), (b"priority", b"u=1, i")]);
-    feed_bidi(&mut drv, &mut tr, 0, &prio_fin_req, true, |_, _| {}).unwrap();
+    feed_bidi_ok(&mut drv, &mut tr, 0, &prio_fin_req, true).unwrap();
     assert_eq!(drv.connection().stream_priority(0), H3Priority::new(1, true));
     drv.send_response(&mut tr, 0, &[(b":status", b"200")], None, true).unwrap();
     let mut tr_stall = MockTransport { stall_bidi: true, ..Default::default() };
-    feed_bidi(&mut drv, &mut tr_stall, 4, &prio_fin_req, true, |_, _| {}).unwrap();
+    feed_bidi_ok(&mut drv, &mut tr_stall, 4, &prio_fin_req, true).unwrap();
     drv.send_response(&mut tr_stall, 4, &[(b":status", b"200")], None, true).unwrap();
     assert!(drv.connection().stream_priority(0) == H3Priority::DEFAULT && drv.has_pending_writes() && drv.connection().stream_priority(4) == H3Priority::new(1, true));
     drv.reset_bidi_stream(4);
@@ -1599,20 +1641,20 @@ fn wave2_h3_state_leaks_priority_fin_ack_ic_and_stream_tracked_encoder() {
 #[test]
 fn transport_driver_hardened_error_propagation_and_decoder_flush_failures() {
     // (a) Connection-scoped errors call close_connection with exact H3ErrorCode.
-    let (ok_ctrl, bad_ctrl) = (mk_uni(UniStreamType::Control, &mk_settings(&[])), mk_uni(UniStreamType::Control, &mk_frame(H3Frame::Data { payload: b"x" })));
+    let (ok_ctrl, bad_ctrl) = (mk_uni(UniStreamType::Control, &mk_settings(&[])), mk_uni(UniStreamType::Control, &mk_data(b"x")));
     let (mut drv_conn, mut tr_conn) = drv_tr(srv());
     assert_eq!(drv_conn.process_event(&mut tr_conn, TransportEvent::HandshakeAlpn { alpn: b"h2" }, |_, _| {}), Err(H3Error::InvalidAlpn));
     assert!(tr_conn.closed == vec![H3ErrorCode::GeneralProtocolError] && tr_conn.resets.is_empty() && tr_conn.stopped.is_empty());
     let ((mut drv_ctrl, mut tr_ctrl), (mut drv_crit, mut tr_crit)) = (drv_tr(srv()), drv_tr(srv()));
-    assert_eq!((feed_uni(&mut drv_ctrl, &mut tr_ctrl, 2, &bad_ctrl, false, |_, _| {}), tr_ctrl.closed), (Err(H3Error::MissingSettings), vec![H3ErrorCode::MissingSettings]));
-    feed_uni(&mut drv_crit, &mut tr_crit, 2, &ok_ctrl, false, |_, _| {}).unwrap();
+    assert_eq!((feed_uni_ok(&mut drv_ctrl, &mut tr_ctrl, 2, &bad_ctrl, false), tr_ctrl.closed), (Err(H3Error::MissingSettings), vec![H3ErrorCode::MissingSettings]));
+    feed_uni_ok(&mut drv_crit, &mut tr_crit, 2, &ok_ctrl, false).unwrap();
     assert_eq!((drv_crit.process_event(&mut tr_crit, TransportEvent::UniStreamClosed { stream_id: 2 }, |_, _| {}), tr_crit.closed), (Err(H3Error::ClosedCriticalStream), vec![H3ErrorCode::ClosedCriticalStream]));
     // (b) Stream-scoped errors call reset_stream + stop_sending, clean up pending outbound, never close connection.
     let (mut drv_stream, mut tr_stream) = (H3TransportDriver::new(srv()), MockTransport { stall_bidi: true, ..Default::default() });
-    feed_uni(&mut drv_stream, &mut tr_stream, 2, &ok_ctrl, false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut drv_stream, &mut tr_stream, 2, &ok_ctrl, false).unwrap();
     let bad_hdrs = mk_hdr_frame(&mut QpackEncoder::new(0, false), &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"err.example"), (b":path", b"/"), (b"connection", b"keep-alive")]);
     drv_stream.send_response(&mut tr_stream, 0, &[(b":status", b"200")], None, false).unwrap();
-    assert!(drv_stream.has_pending_writes() && feed_bidi(&mut drv_stream, &mut tr_stream, 0, &bad_hdrs, true, |_, _| {}) == Err(H3Error::ForbiddenHeader));
+    assert!(drv_stream.has_pending_writes() && feed_bidi_ok(&mut drv_stream, &mut tr_stream, 0, &bad_hdrs, true) == Err(H3Error::ForbiddenHeader));
     assert!(tr_stream.resets == vec![(0, H3ErrorCode::MessageError)] && tr_stream.stopped == vec![(0, H3ErrorCode::MessageError)] && tr_stream.closed.is_empty() && !drv_stream.has_pending_writes());
     // (c) Transport write failures in flush_decoder_out_inner propagate Err(H3Error::ConnectionClosed).
     let (mut enc, mut enc_inst, mut fs0, mut fs4, mut fs8) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1621,21 +1663,16 @@ fn transport_driver_hardened_error_propagation_and_decoder_flush_failures() {
     }
     let (mut drv_f1, mut tr_f1) = (H3TransportDriver::new(srv()), MockTransport { fail_uni: true, ..Default::default() });
     drv_f1.set_local_qpack_decoder_stream(11);
-    assert!(feed_uni(&mut drv_f1, &mut tr_f1, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false, |_, _| {}) == Err(H3Error::ConnectionClosed) && tr_f1.closed.is_empty());
+    assert!(feed_uni_ok(&mut drv_f1, &mut tr_f1, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false) == Err(H3Error::ConnectionClosed) && tr_f1.closed.is_empty());
     let (mut drv_f2, mut tr_f2) = drv_tr(srv());
     drv_f2.set_local_qpack_decoder_stream(11);
-    feed_uni(&mut drv_f2, &mut tr_f2, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut drv_f2, &mut tr_f2, 6, &mk_uni(UniStreamType::QpackEncoder, &enc_inst), false).unwrap();
     tr_f2.fail_uni = true;
-    assert!(
-        feed_bidi(&mut drv_f2, &mut tr_f2, 0, &mk_frame(H3Frame::Headers { encoded_field_section: &fs0 }), true, |_, _| {}) == Err(H3Error::ConnectionClosed)
-            && tr_f2.resets.is_empty()
-            && tr_f2.stopped.is_empty()
-            && tr_f2.closed.is_empty()
-    );
+    assert!(feed_bidi(&mut drv_f2, &mut tr_f2, 0, &mk_hdrs_raw(&fs0), true, |_, _| {}) == Err(H3Error::ConnectionClosed) && tr_f2.resets.is_empty() && tr_f2.stopped.is_empty() && tr_f2.closed.is_empty());
     for (sid, fs, via_event) in [(4u64, &fs4, true), (8, &fs8, false)] {
         let (mut drv_f, mut tr_f) = drv_tr(srv_cfg(H3Config::new().with_qpack_blocked_streams(4)));
         drv_f.set_local_qpack_decoder_stream(11);
-        feed_bidi(&mut drv_f, &mut tr_f, sid, &mk_frame(H3Frame::Headers { encoded_field_section: fs }), true, |_, _| {}).unwrap();
+        feed_bidi(&mut drv_f, &mut tr_f, sid, &mk_hdrs_raw(fs), true, |_, _| {}).unwrap();
         tr_f.fail_uni = true;
         assert_eq!(
             if via_event {
@@ -1702,8 +1739,8 @@ fn cycle16_post_trailer_data_and_priority_exhaustion() {
     let (mut conn, mut enc_static) = (srv_cfg(H3Config::new().with_qpack_blocked_streams(4)), QpackEncoder::new(0, true));
     let req_hdrs = mk_hdr_frame(&mut enc_static, &req4(b"POST", b"tr.test", b"/"));
     let (_, tr_fs) = enc_pair(4096, &[(b"x-trailer-dyn", b"v1")]);
-    let tr_frame = mk_frame(H3Frame::Headers { encoded_field_section: &tr_fs });
-    let data_frame = mk_frame(H3Frame::Data { payload: b"after-trailer" });
+    let tr_frame = mk_hdrs_raw(&tr_fs);
+    let data_frame = mk_data(b"after-trailer");
     conn.feed_request_frame(0, &req_hdrs, false).unwrap();
     assert!(matches!(conn.feed_request_frame(0, &tr_frame, false).unwrap().0, H3Event::HeadersBlocked { stream_id: 0 }));
     err_code!(conn.feed_request_frame(0, &data_frame, true), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
@@ -1722,18 +1759,18 @@ fn cycle16_post_trailer_data_and_priority_exhaustion() {
     let mut pconn = srv_cfg(H3Config::new().with_max_concurrent_streams(2));
     pconn.feed_control_frame(&mk_settings(&[])).unwrap();
     pconn.feed_request_frame(0, &req_hdrs, false).unwrap();
-    pconn.feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 0, priority_field_value: b"u=0, i" })).unwrap();
+    pconn.feed_control_frame(&mk_prio_req(0, b"u=0, i")).unwrap();
     assert_eq!(pconn.stream_priority(0), H3Priority::new(0, true));
     for i in 1..=100u64 {
-        pconn.feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: i * 4, priority_field_value: b"u=7" })).unwrap();
+        pconn.feed_control_frame(&mk_prio_req(i * 4, b"u=7")).unwrap();
     }
     // Active stream 0 priority MUST still be preserved; new stream 4 priority MUST still be accepted.
     assert_eq!(pconn.stream_priority(0), H3Priority::new(0, true));
-    pconn.feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 4, priority_field_value: b"u=1, i" })).unwrap();
+    pconn.feed_control_frame(&mk_prio_req(4, b"u=1, i")).unwrap();
     assert_eq!(pconn.stream_priority(4), H3Priority::new(1, true));
     // PRIORITY_UPDATE at/above local_goaway_id is ignored.
     pconn.encode_goaway(8, &mut Vec::new()).unwrap();
-    pconn.feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 800, priority_field_value: b"u=2" })).unwrap();
+    pconn.feed_control_frame(&mk_prio_req(800, b"u=2")).unwrap();
     assert_eq!(pconn.stream_priority(800), H3Priority::DEFAULT);
 }
 
@@ -1742,8 +1779,8 @@ fn cycle16_transport_driver_o1_prio_qpack_backpressure_and_head() {
     // 1) Priority queue deduplication & O(1) removal across repeated stalls + partial flushes + reset.
     let (mut drv, mut tr) = (H3TransportDriver::new(srv()), MockTransport { stall_bidi: true, ..Default::default() });
     drv.connection_mut().feed_control_frame(&mk_settings(&[])).unwrap();
-    drv.connection_mut().feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 0, priority_field_value: b"u=5" })).unwrap();
-    drv.connection_mut().feed_control_frame(&mk_frame(H3Frame::PriorityUpdateRequest { element_id: 4, priority_field_value: b"u=0" })).unwrap();
+    drv.connection_mut().feed_control_frame(&mk_prio_req(0, b"u=5")).unwrap();
+    drv.connection_mut().feed_control_frame(&mk_prio_req(4, b"u=0")).unwrap();
     drv.send_response(&mut tr, 0, &[(b":status", b"200")], Some(b"low-1"), false).unwrap();
     drv.send_data(&mut tr, 0, b"low-2", true).unwrap();
     drv.send_response(&mut tr, 4, &[(b":status", b"200")], Some(b"high-1"), false).unwrap();
@@ -1766,8 +1803,8 @@ fn cycle16_transport_driver_o1_prio_qpack_backpressure_and_head() {
     let (mut sdrv, mut str_tr) = drv_tr(srv_cfg(H3Config::new().with_qpack_max_table_capacity(4096).with_qpack_blocked_streams(8)));
     cdrv.open_local_control_stream(&mut ctr, 2).unwrap();
     sdrv.open_local_control_stream(&mut str_tr, 3).unwrap();
-    feed_uni(&mut sdrv, &mut str_tr, 2, &ctr.uni_bytes(2), false, |_, _| {}).unwrap();
-    feed_uni(&mut cdrv, &mut ctr, 3, &str_tr.uni_bytes(3), false, |_, _| {}).unwrap();
+    feed_uni_ok(&mut sdrv, &mut str_tr, 2, &ctr.uni_bytes(2), false).unwrap();
+    feed_uni_ok(&mut cdrv, &mut ctr, 3, &str_tr.uni_bytes(3), false).unwrap();
     cdrv.set_local_qpack_encoder_stream(6);
     for i in 0..8u64 {
         let val = format!("dynamic-val-{i}-{}", "x".repeat(40));
@@ -1779,7 +1816,7 @@ fn cycle16_transport_driver_o1_prio_qpack_backpressure_and_head() {
     }
     let enc_bytes = ctr.uni_bytes(6);
     if !enc_bytes.is_empty() {
-        feed_uni(&mut sdrv, &mut str_tr, 6, &enc_bytes, false, |_, _| {}).unwrap();
+        feed_uni_ok(&mut sdrv, &mut str_tr, 6, &enc_bytes, false).unwrap();
     }
     let mut decoded_reqs = 0usize;
     for i in 0..8u64 {
@@ -1799,7 +1836,7 @@ fn cycle16_transport_driver_o1_prio_qpack_backpressure_and_head() {
     ddrv.set_local_qpack_decoder_stream(11);
     let (des, dfs) = enc_pair(128, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.test"), (b":path", b"/"), (b"x-d", b"1")]);
     ddrv.connection_mut().feed_qpack_encoder_stream(&des).unwrap();
-    let dfrm = mk_frame(H3Frame::Headers { encoded_field_section: &dfs });
+    let dfrm = mk_hdrs_raw(&dfs);
     for i in 0..350u64 {
         ddrv.connection_mut().feed_request_frame(i * 4, &dfrm, true).unwrap();
     }
@@ -1822,12 +1859,12 @@ fn cycle16_transport_driver_o1_prio_qpack_backpressure_and_head() {
     .unwrap();
     assert!(got_head_fin && hcli.connection().active_stream_count() == 0);
     hcli.send_request(&mut htr, 4, &req4(b"HEAD", b"head.test", b"/2"), None, true).unwrap();
-    feed_bidi(&mut hcli, &mut htr, 4, &head_resp, false, |_, _| {}).unwrap();
-    feed_bidi(&mut hcli, &mut htr, 4, &[], true, |_, _| {}).unwrap();
+    feed_bidi_ok(&mut hcli, &mut htr, 4, &head_resp, false).unwrap();
+    feed_bidi_ok(&mut hcli, &mut htr, 4, &[], true).unwrap();
     assert_eq!(hcli.connection().active_stream_count(), 0);
     hcli.send_request(&mut htr, 8, &req4(b"HEAD", b"head.test", b"/3"), None, true).unwrap();
-    feed_bidi(&mut hcli, &mut htr, 8, &head_resp, false, |_, _| {}).unwrap();
-    err_code!(feed_bidi(&mut hcli, &mut htr, 8, &mk_frame(H3Frame::Data { payload: b"oops" }), true, |_, _| {}), H3Error::ContentLengthMismatch, H3ErrorCode::MessageError);
+    feed_bidi_ok(&mut hcli, &mut htr, 8, &head_resp, false).unwrap();
+    err_code!(feed_bidi(&mut hcli, &mut htr, 8, &mk_data(b"oops"), true, |_, _| {}), H3Error::ContentLengthMismatch, H3ErrorCode::MessageError);
 }
 
 #[test]
@@ -1843,7 +1880,7 @@ fn cycle16_request_control_frame_errors_zero_rtt_datagrams_and_qpack_dyn() {
         wire.push(0xc0); // invalid truncated 8-byte varint inside control payload
         err_code!(raw_conn.feed_request_frame(0, &wire, false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
         let (mut drv, mut tr) = drv_tr(srv());
-        err_code!(feed_bidi(&mut drv, &mut tr, 0, &wire, false, |_, _| {}), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
+        err_code!(feed_bidi_ok(&mut drv, &mut tr, 0, &wire, false), H3Error::FrameUnexpected, H3ErrorCode::FrameUnexpected);
     }
 
     // 2) RFC 9114 0-RTT PeerSettings persistence/restoration & 1-RTT downgrade rejection.
@@ -1853,56 +1890,13 @@ fn cycle16_request_control_frame_errors_zero_rtt_datagrams_and_qpack_dyn() {
     assert_eq!(zcli.zero_rtt_peer_settings(), Some(saved));
     assert!(!zcli.remote_settings_received() && zcli.peer_settings() == saved);
     // Reject illegal 1-RTT downgrades on each setting.
-    for downgrade in [
-        vec![
-            H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 2048 },
-            H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 16_384 },
-            H3Setting { id: H3SettingId::QpackBlockedStreams, value: 8 },
-            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-            H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-        ],
-        vec![
-            H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 },
-            H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 8192 },
-            H3Setting { id: H3SettingId::QpackBlockedStreams, value: 8 },
-            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-            H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-        ],
-        vec![
-            H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 },
-            H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 16_384 },
-            H3Setting { id: H3SettingId::QpackBlockedStreams, value: 4 },
-            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-            H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-        ],
-        vec![
-            H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 },
-            H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 16_384 },
-            H3Setting { id: H3SettingId::QpackBlockedStreams, value: 8 },
-            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 0 },
-            H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-        ],
-        vec![
-            H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 4096 },
-            H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 16_384 },
-            H3Setting { id: H3SettingId::QpackBlockedStreams, value: 8 },
-            H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-            H3Setting { id: H3SettingId::H3Datagram, value: 0 },
-        ],
-    ] {
+    for downgrade in [mk_settings_5(2048, 16_384, 8, 1, 1), mk_settings_5(4096, 8192, 8, 1, 1), mk_settings_5(4096, 16_384, 4, 1, 1), mk_settings_5(4096, 16_384, 8, 0, 1), mk_settings_5(4096, 16_384, 8, 1, 0)] {
         let mut c = cli_cfg(H3Config::new());
         c.restore_zero_rtt_settings(saved).unwrap();
-        err_code!(c.feed_control_frame(&mk_settings(&downgrade)), H3Error::SettingsError, H3ErrorCode::SettingsError);
+        err_code!(c.feed_control_frame(&downgrade), H3Error::SettingsError, H3ErrorCode::SettingsError);
     }
     // Valid 1-RTT upgrade succeeds, and subsequent restore_zero_rtt_settings is rejected.
-    let upgrade = mk_settings(&[
-        H3Setting { id: H3SettingId::QpackMaxTableCapacity, value: 8192 },
-        H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 32_768 },
-        H3Setting { id: H3SettingId::QpackBlockedStreams, value: 16 },
-        H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 },
-        H3Setting { id: H3SettingId::H3Datagram, value: 1 },
-    ]);
-    zcli.feed_control_frame(&upgrade).unwrap();
+    zcli.feed_control_frame(&mk_settings_5(8192, 32_768, 16, 1, 1)).unwrap();
     assert!(zcli.remote_settings_received() && zcli.peer_settings().qpack_max_table_capacity == 8192);
     err_code!(zcli.restore_zero_rtt_settings(saved), H3Error::SettingsError, H3ErrorCode::SettingsError);
 
