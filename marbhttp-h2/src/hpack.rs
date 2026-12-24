@@ -3,8 +3,8 @@
 
 use alloc::vec::Vec;
 use marbhttp_header_secure::binary_http::{
-    encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, ArenaEntry, DynamicArena, TwoWayIndex, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN,
-    PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+    encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, ArenaEntry, DynamicArena, TwoWayIndex,
+    ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
 };
 use marbhttp_header_secure::huffman::{huffman_decode as shared_huff_decode, huffman_decode_into_slice_checked, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE};
 use marbhttp_header_secure::prefixed_int::{self, PrefixedIntError};
@@ -152,10 +152,6 @@ compact_items! {
     }
     #[inline(always)] fn encode_string(s: &[u8], use_huffman: bool, out: &mut Vec<u8>) { encode_string_prefixed_vec(s, 7, 0x80, 0x00, use_huffman, out); }
     #[inline(always)] const fn hash_static_exact(static_idx: u8, value: &[u8]) -> usize { (fast_hash_slice(value) ^ (static_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize }
-    #[cold] #[inline(never)] fn is_clean_name_plain(name: &[u8]) -> bool { !name.is_empty() && name.iter().all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'!')) }
-    #[cold] #[inline(never)] fn is_clean_val_plain(value: &[u8]) -> bool {
-        value.is_empty() || (!matches!(value[0], b' ' | b'\t') && !matches!(value[value.len() - 1], b' ' | b'\t') && value.iter().all(|&b| b.wrapping_sub(0x20) <= 0x5E))
-    }
     const HUFF_CC_NOT_NAME: u32 = 1 << 12;
     const HUFF_CC_NOT_PCHAR: u32 = 1 << 13;
     const HUFF_CC_OWS: u32 = 1 << 14;
@@ -693,10 +689,11 @@ impl HpackDecoder {
                 if mode == 2 {
                     let buf = scratch.buffer();
                     let (nb, vb) = (name_span.as_slice(buf), val_span.as_slice(buf));
-                    let nc = (name_prov & PROV_VALID_NAME) != 0 || is_clean_name_plain(nb);
+                    let nc = (name_prov & PROV_VALID_NAME) != 0 || is_valid_strict_header_name(nb);
                     let nf = (name_prov & PROV_NON_FORBIDDEN) != 0 || (nc && nb != b"te" && !is_forbidden_header_name(nb));
-                    let vc = (vf & HUFF_FLAG_CLEAN_VALUE) != 0 || is_clean_val_plain(vb);
-                    let meta = u8::from(nc) | (u8::from(vc) << 1) | (u8::from(nf) << 2) | ((vf & HUFF_FLAG_CLEAN_PCHAR) << 1) | (u8::from(is_prio) << 7);
+                    let vc = (vf & HUFF_FLAG_CLEAN_VALUE) != 0 || is_valid_strict_header_value(vb);
+                    let pc = (vf & HUFF_FLAG_CLEAN_PCHAR) != 0 || (nb == b":path" && is_valid_strict_pchar(vb));
+                    let meta = u8::from(nc) | (u8::from(vc) << 1) | (u8::from(nf) << 2) | (u8::from(pc) << 3) | (u8::from(is_prio) << 7);
                     if is_prio { self.has_dyn_priority = true; }
                     self.dynamic.insert_with_meta(nb, vb, meta);
                 }

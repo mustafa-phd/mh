@@ -5,7 +5,6 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use marbhttp_header::span::{parse_request_secure, Request as Http1Request, RequestN, SecureStatus};
 use marbhttp_header_secure::binary_http::{expected_response_body_len, write_atomic, IntMap};
 use marbhttp_header_secure::{ByteSink, Header as SpanHeader, SecureConfig};
 
@@ -22,7 +21,7 @@ use crate::validate::{validate_h2_request, validate_h2_response, validate_h2_tra
 pub mod h2c {
     use alloc::vec::Vec;
     use marbhttp_header_secure::binary_http::{http1_target_to_path, path_valid};
-    use marbhttp_header_secure::{trim_ows, validate_request_headers_strict, Header as SpanHeader, SecureError, Span, TE_TOKEN_CHARS};
+    use marbhttp_header_secure::{_swar, trim_ows, validate_method, FramingState, Header as SpanHeader, ParseError, SecureConfig, SecureError, Span, TE_TOKEN_CHARS};
 
     use crate::conn::H2Config;
     use crate::error::H2Error;
@@ -130,26 +129,86 @@ pub mod h2c {
                 14 => t.eq_ignore_ascii_case(b"http2-settings"), 16 => t.eq_ignore_ascii_case(b"proxy-connection"), 17 => t.eq_ignore_ascii_case(b"transfer-encoding"), _ => false,
             }
         }
-        #[cold] #[inline(never)] fn validate_h2c_path_slow(path_pre: &[u8], path_tail: &[u8], method: &[u8], cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), H2Error> {
+        #[cold] #[inline(never)] fn validate_h2c_path_slow(path_pre: &[u8], path_tail: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), H2Error> {
             if path_pre.is_empty() { return path_valid(path_tail, method, cfg).map_err(map_err); }
             let mut tmp = Vec::with_capacity(path_pre.len() + path_tail.len());
             tmp.extend_from_slice(path_pre); tmp.extend_from_slice(path_tail);
             path_valid(&tmp, method, cfg).map_err(map_err)
         }
-        #[inline(always)] pub(crate) fn validate_h2c_upgrade<'a>(
-            raw: &'a [u8], (version, method_span, req_path_span, headers): (u8, Span, Span, &[SpanHeader]), prevalidated: Option<(Option<Span>, bool, Option<u64>)>, config: &H2Config,
-        ) -> Result<H2cValidated<'a>, H2Error> {
+        #[inline(always)] fn scan_crlf(buf: &[u8], mut i: usize, truncated: bool, check_val: bool) -> Result<(usize, bool), H2Error> {
+            let (eof_err, mut bad) = (|| if truncated { H2Error::HeaderSecurity(SecureError::TooLarge) } else { H2Error::Incomplete }, false);
+            while i + 8 <= buf.len() {
+                let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+                let m = if check_val { ((w.wrapping_sub(0x2020_2020_2020_2020) & !w) | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080 } else { _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n') };
+                if m == 0 { i += 8; continue; }
+                let idx = i + (m.trailing_zeros() >> 3) as usize;
+                let b = buf[idx];
+                if b == b'\n' { return Err(SecureError::BareLineEnding.into()); }
+                if b == b'\r' { return if idx + 1 == buf.len() { Err(eof_err()) } else if buf[idx + 1] == b'\n' { Ok((idx, bad)) } else { Err(SecureError::BareLineEnding.into()) }; }
+                if check_val && b != b'\t' && b < 0x80 { bad = true; }
+                i = idx + 1;
+            }
+            while i < buf.len() {
+                let b = buf[i];
+                if b == b'\n' { return Err(SecureError::BareLineEnding.into()); }
+                if b == b'\r' { return if i + 1 == buf.len() { Err(eof_err()) } else if buf[i + 1] == b'\n' { Ok((i, bad)) } else { Err(SecureError::BareLineEnding.into()) }; }
+                if check_val && ((b < 0x20 && b != b'\t') || b == 0x7f) { bad = true; }
+                i += 1;
+            }
+            Err(eof_err())
+        }
+        #[derive(Clone, Copy)] pub(crate) struct ParsedHttp1Meta { pub(crate) version: u8, pub(crate) method: Span, pub(crate) path: Span, pub(crate) consumed: usize, pub(crate) count: usize, pub(crate) host: Option<Span>, pub(crate) is_chunked: bool, pub(crate) content_length: Option<u64> }
+        #[inline] pub(crate) fn parse_http1_upgrade_head(raw: &[u8], cfg: &SecureConfig, stack: &mut [SpanHeader; 16], heap: &mut Vec<SpanHeader>) -> Result<ParsedHttp1Meta, H2Error> {
+            let limit = raw.len().min(cfg.max_head).min(u32::MAX as usize);
+            let (buf, truncated) = (&raw[..limit], raw.len() > cfg.max_head);
+            let eof_err = || if truncated { H2Error::HeaderSecurity(SecureError::TooLarge) } else { H2Error::Incomplete };
+            let (line_end, _) = scan_crlf(buf, 0, truncated, false)?;
+            let line = &buf[..line_end];
+            let sp1 = line.iter().position(|&b| b == b' ').ok_or(SecureError::Parse(ParseError::Invalid))?;
+            let sp2 = line[sp1 + 1..].iter().position(|&b| b == b' ').map(|p| sp1 + 1 + p).ok_or(SecureError::Parse(ParseError::Invalid))?;
+            let version = match &line[sp2 + 1..] { b"HTTP/1.0" => 0u8, b"HTTP/1.1" => 1u8, _ => return Err(SecureError::Parse(ParseError::Invalid).into()) };
+            let (method, path) = (Span { off: 0, len: sp1 as u32 }, Span { off: (sp1 + 1) as u32, len: (sp2 - sp1 - 1) as u32 });
+            validate_method(raw, method, cfg)?;
+            let (mut framing, mut pos, mut count) = (FramingState::new(cfg), line_end + 2, 0usize);
+            loop {
+                if pos >= buf.len() { return Err(eof_err()); }
+                if buf[pos] == b'\r' { if pos + 1 >= buf.len() { return Err(eof_err()); } ensure!(buf[pos + 1] == b'\n', H2Error::HeaderSecurity(SecureError::BareLineEnding)); pos += 2; break; }
+                ensure!(buf[pos] != b'\n', H2Error::HeaderSecurity(SecureError::BareLineEnding));
+                count += 1;
+                ensure!(count <= cfg.max_headers, H2Error::HeaderSecurity(SecureError::TooLarge));
+                let (mut cur, mut has_us) = (pos, false);
+                while cur < buf.len() {
+                    let b = buf[cur];
+                    if b == b':' { break; }
+                    if b == b'\r' || b == b'\n' { return Err(if b == b'\r' && buf.get(cur + 1) == Some(&b'\n') { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding }.into()); }
+                    ensure!(TE_TOKEN_CHARS[b as usize], H2Error::HeaderSecurity(SecureError::MalformedHeaderName));
+                    has_us |= b == b'_';
+                    cur += 1;
+                }
+                if cur >= buf.len() { return Err(eof_err()); }
+                ensure!(cur > pos, H2Error::HeaderSecurity(SecureError::MalformedHeaderName));
+                let (ns, mut vs) = (Span { off: pos as u32, len: (cur - pos) as u32 }, cur + 1);
+                while vs < buf.len() && matches!(buf[vs], b' ' | b'\t') { vs += 1; }
+                let (eol, val_bad) = scan_crlf(buf, vs, truncated, true)?;
+                ensure!(!val_bad, H2Error::HeaderSecurity(SecureError::Parse(ParseError::Invalid)));
+                let mut ve = eol;
+                while ve > vs && matches!(buf[ve - 1], b' ' | b'\t') { ve -= 1; }
+                let hdr = SpanHeader { name: ns, value: Span { off: vs as u32, len: (ve - vs) as u32 } };
+                if heap.is_empty() && count <= 16 { stack[count - 1] = hdr; } else { if heap.is_empty() { heap.reserve(32); heap.extend_from_slice(stack); } heap.push(hdr); }
+                if !has_us { framing.header_no_underscores(raw, hdr.name, hdr.value, version, true); } else { framing.header(raw, hdr.name, hdr.value, version, true); }
+                pos = eol + 2;
+            }
+            let meta = framing.finish(raw, Some(method), Some(path), version, None)?;
+            Ok(ParsedHttp1Meta { version, method, path, consumed: pos, count, host: meta.host, is_chunked: meta.is_chunked, content_length: meta.content_length })
+        }
+        #[inline(always)] pub(crate) fn validate_h2c_upgrade<'a>(raw: &'a [u8], parsed: ParsedHttp1Meta, headers: &[SpanHeader], config: &H2Config) -> Result<H2cValidated<'a>, H2Error> {
             ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
             ensure!(config.role == crate::conn::H2Role::Server, H2Error::ProtocolError);
             ensure!(config.max_concurrent_streams > 0, H2Error::MaxConcurrentStreamsExceeded);
-            ensure!(version == 1, H2Error::InvalidH2cUpgrade);
-            let (host_opt, is_chunked, content_length) = match prevalidated {
-                Some(v) => v,
-                None => { let m = validate_request_headers_strict(raw, headers, &config.header_security, Some(req_path_span), version, Some(method_span))?; (m.host, m.is_chunked, m.content_length) }
-            };
-            let host = host_opt.ok_or(H2Error::InvalidH2cUpgrade)?.as_slice(raw);
-            ensure!(!is_chunked && content_length.is_none_or(|cl| cl == 0), H2Error::InvalidH2cUpgrade);
-            let method = method_span.as_slice(raw);
+            ensure!(parsed.version == 1, H2Error::InvalidH2cUpgrade);
+            let host = parsed.host.ok_or(H2Error::InvalidH2cUpgrade)?.as_slice(raw);
+            ensure!(!parsed.is_chunked && parsed.content_length.is_none_or(|cl| cl == 0), H2Error::InvalidH2cUpgrade);
+            let method = parsed.method.as_slice(raw);
             ensure!(method != b"CONNECT", H2Error::InvalidH2cUpgrade);
             let (mut has_conn_upgrade, mut has_conn_settings, mut has_upgrade_h2c, mut http2_settings) = (false, false, false, None);
             let (mut skip_mask, mut extra_bloom, mut extra_hops) = (0u64, 0u64, Vec::new());
@@ -175,17 +234,17 @@ pub mod h2c {
             ensure!(has_conn_upgrade && has_conn_settings && has_upgrade_h2c, H2Error::InvalidH2cUpgrade);
             let mut settings = SettingsBuf::new();
             settings.decode_raw(http2_settings.ok_or(H2Error::InvalidH2cUpgrade)?, config.max_frame_size)?;
-            let raw_target = req_path_span.as_slice(raw);
+            let raw_target = parsed.path.as_slice(raw);
             let scheme: &'a [u8] = if raw_target.len() >= 8 && raw_target[..8].eq_ignore_ascii_case(b"https://") { b"https" }
                 else if raw_target.len() >= 7 && raw_target[..7].eq_ignore_ascii_case(b"http://") { b"http" }
                 else if host.ends_with(b":443") { b"https" } else { b"http" };
             let (path_pre, path_tail) = http1_target_to_path(raw_target);
-            if prevalidated.is_some() && path_pre.is_empty() && path_tail.len() == raw_target.len() {
+            if path_pre.is_empty() && path_tail.len() == raw_target.len() {
                 ensure!(!path_tail.is_empty(), H2Error::InvalidPseudoHeader);
                 if path_tail == b"*" { ensure!(method == b"OPTIONS", H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)); }
                 else { ensure!(path_tail[0] == b'/' && !(path_tail.len() > 1 && path_tail[1] == b'/'), H2Error::HeaderSecurity(SecureError::MalformedRequestTarget)); }
             } else { validate_h2c_path_slow(path_pre, path_tail, method, &config.header_security)?; }
-            Ok(H2cValidated { method, scheme, host, path_pre, path_tail, content_length, skip_mask, extra_bloom, extra_hops, settings })
+            Ok(H2cValidated { method, scheme, host, path_pre, path_tail, content_length: parsed.content_length, skip_mask, extra_bloom, extra_hops, settings })
         }
         #[inline(always)] pub(crate) fn populate_h2c_scratch(raw: &[u8], headers: &[SpanHeader], v: &H2cValidated<'_>, config: &H2Config, scratch: &mut HeaderBlockScratch) -> Result<H2RequestHead, H2Error> {
             if !scratch.is_empty() { scratch.clear(); }
@@ -212,7 +271,7 @@ pub mod h2c {
     }
 }
 
-use h2c::{populate_h2c_scratch, validate_h2c_upgrade, H2cValidated};
+use h2c::{parse_http1_upgrade_head, populate_h2c_scratch, validate_h2c_upgrade, H2cValidated};
 
 doc_enum! {
     /// Endpoint role for an [`H2Connection`] (RFC 9113 §5.1.1).
@@ -488,11 +547,6 @@ impl H2Connection {
         pub fn close_local(&mut self, stream_id: u32) { self.close_stream_side(stream_id, StreamState::HalfClosedRemote, StreamState::HalfClosedLocal); }
         /// Appends the 24-byte client connection preface to `out` (client role only).
         pub fn write_client_preface(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); write_client_preface(out) }
-        /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` from an already-parsed `marbhttp-header` [`RequestN`].
-        pub fn from_h2c_upgrade_request<const N: usize>(config: H2Config, raw: &[u8], req: &RequestN<N>) -> Result<(Self, H2RequestHead), H2Error> {
-            let v = validate_h2c_upgrade(raw, (req.version, req.method, req.path, req.headers_slice()), None, &config)?;
-            Self::finish_h2c_upgrade(config, raw, req.headers_slice(), &v)
-        }
         /// Encodes a client request (`HEADERS` + `CONTINUATION` if needed) into `out`, returning the allocated odd stream ID.
         pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> { let (m, p, sz) = scan_req_meta(headers.iter().copied()); self.send_request_inner(end_stream, m, p, sz, out, |enc, buf| enc.encode_into(headers, buf)) }
         /// Encodes a client request with per-header [`IndexingMode`] control into `out`, returning the allocated odd stream ID.
@@ -743,27 +797,15 @@ impl H2Connection {
             ensure!(entry.local_headers_sent() == expect_headers_sent, H2Error::ProtocolError);
             Ok(entry)
         }
-        #[cold] #[inline(never)] fn from_h2c_upgrade_large(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
-            let mut req = Http1Request::default();
-            let SecureStatus::Complete(outcome) = parse_request_secure(raw, &mut req, &config.header_security)? else { return Err(H2Error::Incomplete) };
-            let v = validate_h2c_upgrade(raw, (req.version, req.method, req.path, req.headers_slice()), Some((outcome.host, outcome.is_chunked, outcome.content_length)), &config)?;
-            let (conn, head) = Self::finish_h2c_upgrade(config, raw, req.headers_slice(), &v)?;
-            Ok((conn, head, outcome.consumed))
-        }
         /// Accepts a cleartext HTTP/1.1 `Upgrade: h2c` request from raw wire bytes (RFC 7540 §3.2).
         pub fn from_h2c_upgrade(config: H2Config, raw: &[u8]) -> Result<(Self, H2RequestHead, usize), H2Error> {
             ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled);
-            let mut req16 = RequestN::<16>::default();
-            match parse_request_secure(raw, &mut req16, &config.header_security) {
-                Ok(SecureStatus::Complete(outcome)) => {
-                    let v = validate_h2c_upgrade(raw, (req16.version, req16.method, req16.path, req16.headers_slice()), Some((outcome.host, outcome.is_chunked, outcome.content_length)), &config)?;
-                    let (conn, head) = Self::finish_h2c_upgrade(config, raw, req16.headers_slice(), &v)?;
-                    Ok((conn, head, outcome.consumed))
-                }
-                Ok(SecureStatus::Partial) => Err(H2Error::Incomplete),
-                Err(marbhttp_header_secure::SecureError::TooLarge) if config.header_security.max_headers > 16 => Self::from_h2c_upgrade_large(config, raw),
-                Err(e) => Err(e.into()),
-            }
+            let (mut stack, mut heap) = ([SpanHeader::default(); 16], Vec::new());
+            let parsed = parse_http1_upgrade_head(raw, &config.header_security, &mut stack, &mut heap)?;
+            let headers = if heap.is_empty() { &stack[..parsed.count] } else { &heap };
+            let v = validate_h2c_upgrade(raw, parsed, headers, &config)?;
+            let (conn, head) = Self::finish_h2c_upgrade(config, raw, headers, &v)?;
+            Ok((conn, head, parsed.consumed))
         }
         #[inline(always)] fn finish_h2c_upgrade(config: H2Config, raw: &[u8], headers: &[SpanHeader], v: &H2cValidated<'_>) -> Result<(Self, H2RequestHead), H2Error> {
             let mut conn = Self::new(config);
