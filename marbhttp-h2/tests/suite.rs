@@ -142,7 +142,7 @@ fn hpack_size_update_bomb_compaction_and_frames() {
     check_table! { |r| parse_frame(r, MIN_MAX_FRAME_SIZE);
         &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x10, 0] => Err(H2Error::ProtocolError); &[0, 0, 3, 0, FrameFlags::PADDED, 0, 0, 0, 1, 3, 0, 0] => Err(H2Error::InvalidPadding);
         &[0, 0, 0, 0, 0, 0, 0, 0, 0] => Err(H2Error::InvalidStreamId); &[0, 0, 8, 6, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] => Err(H2Error::InvalidStreamId);
-        &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0] => Err(H2Error::WindowOverflow);
+        &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0] => Err(H2Error::ProtocolError);
     }
 }
 
@@ -715,7 +715,7 @@ fn client_role_parity_informational_and_response_framing() {
     let s1 = client.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/a")], true, &mut out).unwrap();
     assert_eq!(
         (client.feed_frame(&hdr_f(s1, true, true, &resp_100)), client.stream_state(s1), client.feed_frame(&hdr_f(s1, true, true, &resp_ok))),
-        (Err(H2Error::ProtocolError), StreamState::Closed, Err(H2Error::ConnectionStreamClosed))
+        (Err(H2Error::StreamProtocolError), StreamState::Closed, Err(H2Error::StreamClosed))
     );
 
     let s3 = client.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/b")], true, &mut out).unwrap();
@@ -1171,7 +1171,7 @@ fn frame_decode_fast_and_slow_path_edge_cases() {
     }
     check_table! { |r| parse_frame(r, MIN_MAX_FRAME_SIZE);
         &[0, 0, 4, 0x8, 0, 0x80, 0, 0, 1, 0x80, 0, 0, 1] => Ok((Frame::WindowUpdate { stream_id: 1, increment: 1 }, 13));
-        &[0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0x80, 0, 0, 0] => Err(H2Error::WindowOverflow); &[0, 0, 3, 0x8, 0, 0, 0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError);
+        &[0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0x80, 0, 0, 0] => Err(H2Error::ProtocolError); &[0, 0, 3, 0x8, 0, 0, 0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError);
         &[0, 0, 0, 0x0, 0, 0x80, 0, 0, 0] => Err(H2Error::InvalidStreamId); &[0, 0, 0, 0x1, 0x04, 0x80, 0, 0, 0] => Err(H2Error::InvalidStreamId);
         &[0, 0, 5, 0x1, FrameFlags::PRIORITY, 0, 0, 0, 3, 0, 0, 0, 3, 10] => Err(H2Error::ProtocolError);
         &[0, 0x40, 0x01, 0x0, 0, 0, 0, 0, 1] => Err(H2Error::FrameSizeError); &[0, 0, 4, 0x0, 0, 0, 0, 0, 1, 1, 2] => Err(H2Error::Incomplete);
@@ -1375,7 +1375,7 @@ fn p1_security_o1_and_competitor_parity() {
     );
     assert_eq!(
         (parse_frame(&[0, 0, 4, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0], MIN_MAX_FRAME_SIZE), parse_frame(&[0, 0, 4, 0x8, 0, 0, 0, 0, 1, 0, 0, 0, 0], MIN_MAX_FRAME_SIZE)),
-        (Err(H2Error::WindowOverflow), Err(H2Error::StreamProtocolError))
+        (Err(H2Error::ProtocolError), Err(H2Error::StreamProtocolError))
     );
 
     let blk = std_req(b"POST", b"/");
@@ -1919,4 +1919,129 @@ fn cycle19_wave2_strict_config_scheduler_blocked_and_zero_clone_fallback() {
     let (ev3, _) = srv2.feed_frame(&wire).unwrap();
     assert!(matches!(ev3, H2Event::RequestHeaders { stream_id: 5, .. }));
     assert!(srv2.header_scratch().iter().any(|(k, v)| k == b"x-warm" && v == b"value-1"));
+}
+
+#[test]
+fn cycle19_wave3_goaway_refused_streams_keep_draining_conn_alive() {
+    let mut enc = HpackEncoder::default();
+    let req = encode_req(&mut enc, &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"drain.test"), (b":path", b"/upload")]);
+    let trailers = encode_req(&mut enc, &[(b"x-checksum", b"abc123")]);
+    let mut srv = H2Connection::new(H2Config::new());
+    let mut out = Vec::new();
+
+    // Open active draining stream 1, then send GOAWAY(last_stream_id = 1).
+    assert!(matches!(srv.feed_frame(&hdr_f(1, false, true, &req)).unwrap().0, H2Event::RequestHeaders { stream_id: 1, .. }));
+    srv.send_goaway(1, ErrorCode::NoError, b"draining", &mut out).unwrap();
+
+    // Peer pipelines stream 3 (> last_stream_id) HEADERS + DATA + WINDOW_UPDATE + RST_STREAM + trailers.
+    let err = srv.feed_frame(&hdr_f(3, false, true, &req)).unwrap_err();
+    assert_eq!((err, err.scope(), err.error_code()), (H2Error::RefusedStream, ErrorScope::Stream, ErrorCode::RefusedStream));
+    assert_eq!(srv.last_stream_error().map(|e| (e.stream_id, e.error_code)), Some((3, ErrorCode::RefusedStream)));
+
+    // Follow-up DATA on refused stream 3 must be ignored (not fatal ProtocolError) while counting toward connection flow control.
+    let before_win = srv.conn_recv_window();
+    assert_eq!(srv.feed_frame(&data_f(3, false, b"pipelined-body")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 3 });
+    assert_eq!(srv.conn_recv_window(), before_win - 14);
+
+    // Follow-up WINDOW_UPDATE and RST_STREAM on refused stream 3 must not abort the draining connection.
+    assert_eq!(srv.feed_frame(&wu_f(3, 1024)).unwrap().0, H2Event::WindowUpdate { stream_id: 3, increment: 1024 });
+    assert_eq!(srv.feed_frame(&rst_f(3)).unwrap().0, H2Event::RstStream { stream_id: 3, error_code: ErrorCode::Cancel });
+
+    // Server can also explicitly send RST_STREAM(REFUSED_STREAM) for stream 5 > last_stream_id, and follow-up HEADERS/DATA are ignored cleanly.
+    out.clear();
+    assert_eq!(srv.feed_frame(&hdr_f(5, false, true, &req)), Err(H2Error::RefusedStream));
+    assert!(srv.send_rst_stream(5, ErrorCode::RefusedStream, &mut out).unwrap() > 0);
+    assert_eq!(srv.feed_frame(&hdr_f(5, true, true, &trailers)).unwrap().0, H2Event::Ignored { frame_type: FrameType::Headers, stream_id: 5 });
+    assert_eq!(srv.feed_frame(&data_f(5, true, b"tail")).unwrap().0, H2Event::Ignored { frame_type: FrameType::Data, stream_id: 5 });
+
+    // Active draining stream 1 must remain completely healthy and complete cleanly.
+    assert_eq!(srv.feed_frame(&data_f(1, true, b"active-payload")).unwrap().0, H2Event::Data { stream_id: 1, data: b"active-payload", end_stream: true });
+    out.clear();
+    srv.send_response(1, &[(b":status", b"200")], true, &mut out).unwrap();
+    assert!(srv.is_drained());
+}
+
+#[test]
+fn cycle19_wave3_conn_flow_control_bdp_1xx_priority_and_h2c() {
+    // 1. Shrinking connection receive window target must shrink coalesced threshold (no stall) and drain excess credit without peer overflow on re-grow.
+    let mut srv = H2Connection::new(H2Config::new().with_window_update_threshold(32_768));
+    let mut wire = Vec::new();
+    let blk = std_req(b"POST", b"/flow");
+    srv.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
+
+    // Grow to 262_144 (emits WINDOW_UPDATE for 196_609, threshold -> 131_072).
+    assert!(srv.set_conn_recv_window_target(262_144, &mut wire).unwrap() > 0);
+    assert_eq!((srv.conn_recv_window(), srv.config().window_update_threshold), (262_144, 131_072));
+    // Shrink back to 65_535: threshold must shrink to 32_767 (not remain 131_072!).
+    wire.clear();
+    assert_eq!(srv.set_conn_recv_window_target(65_535, &mut wire).unwrap(), 0);
+    assert_eq!((srv.config().initial_connection_window_size, srv.config().window_update_threshold), (65_535, 32_767));
+    // Re-growing to 262_144 before draining must NOT emit another WINDOW_UPDATE (no peer window overflow).
+    assert_eq!(srv.set_conn_recv_window_target(262_144, &mut wire).unwrap(), 0);
+    assert_eq!(srv.conn_recv_window(), 262_144);
+    // Shrink again to 65_535, consume data in chunks, verify excess credit is absorbed and coalesced updates resume cleanly at 65_535.
+    assert_eq!(srv.set_conn_recv_window_target(65_535, &mut wire).unwrap(), 0);
+    srv.feed_frame(&set_f(&[Setting { id: SettingId::InitialWindowSize, value: 65_535 }])).unwrap();
+    for _ in 0..4 {
+        srv.feed_frame(&data_f(1, false, &[b'x'; 16_000])).unwrap();
+        wire.clear();
+        srv.release_capacity(1, 16_000, &mut wire).unwrap();
+    }
+    // After 64_000 bytes consumed out of 196_609 excess, conn_recv_window drained to 198_144 (no conn WU emitted yet).
+    assert_eq!(srv.conn_recv_window(), 262_144 - 64_000);
+    // Pre-settings resize on a connection with initial_connection_window_size > 65_535 must not desync with send_local_settings.
+    let (mut cli_pre, mut srv_pre, mut c2s) = (H2Connection::new_client(H2Config::new().with_initial_connection_window_size(200_000)), H2Connection::new(H2Config::new()), Vec::new());
+    cli_pre.set_conn_recv_window_target(120_000, &mut c2s).unwrap();
+    cli_pre.send_local_settings(&mut c2s).unwrap();
+    let mut pos = 0usize;
+    while pos < c2s.len() {
+        let (_, n) = srv_pre.feed_frame(&c2s[pos..]).unwrap();
+        pos += n;
+    }
+    assert_eq!((cli_pre.conn_recv_window(), srv_pre.conn_send_window()), (120_000, 120_000));
+
+    // 2. Transactional BDP ping ACK: BufferTooSmall must not clear ping_in_flight or mutate last_rtt_us.
+    let mut bdp = H2Connection::new(H2Config::new());
+    let mut out = Vec::new();
+    bdp.feed_frame(&hdr_f(1, false, true, &blk)).unwrap();
+    bdp.send_bdp_ping(1_000, *b"bdptxn01", &mut out).unwrap();
+    for _ in 0..4 {
+        bdp.feed_frame(&data_f(1, false, &[b'b'; 12_000])).unwrap();
+    }
+    let mut tiny = [0u8; 4];
+    assert_eq!(bdp.on_bdp_ping_ack(*b"bdptxn01", 11_000, 1_048_576, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    assert_eq!(bdp.last_rtt_us(), None);
+    // Retrying with a sufficient sink must succeed and update RTT + window.
+    out.clear();
+    assert_eq!(bdp.on_bdp_ping_ack(*b"bdptxn01", 11_000, 1_048_576, &mut out).unwrap(), Some(131_070));
+    assert_eq!(bdp.last_rtt_us(), Some(10_000));
+
+    // 3. 1xx informational response with END_STREAM is stream-scoped (StreamProtocolError), leaving sibling streams healthy.
+    let (mut cli, mut enc, mut c_out) = (H2Connection::new_client(H2Config::new()), HpackEncoder::default(), Vec::new());
+    let s1 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/1")], true, &mut c_out).unwrap();
+    let s3 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/3")], true, &mut c_out).unwrap();
+    let r103 = encode_req(&mut enc, &[(b":status", b"103")]);
+    let r200 = encode_req(&mut enc, &[(b":status", b"200")]);
+    let err_1xx = cli.feed_frame(&hdr_f(s1, true, true, &r103)).unwrap_err();
+    assert_eq!((err_1xx, err_1xx.scope(), err_1xx.error_code()), (H2Error::StreamProtocolError, ErrorScope::Stream, ErrorCode::ProtocolError));
+    assert_eq!(cli.last_stream_error().map(|e| (e.stream_id, e.error_code)), Some((s1, ErrorCode::ProtocolError)));
+    assert!(matches!(cli.feed_frame(&hdr_f(s3, true, true, &r200)).unwrap().0, H2Event::Response { stream_id: 3, head, end_stream: true } if head.status == 200));
+
+    // 4. RFC 9218 role check: server MUST NOT send PRIORITY_UPDATE.
+    let mut role_srv = H2Connection::new(H2Config::new());
+    out.clear();
+    assert_eq!(role_srv.send_priority_update(1, b"u=1, i", &mut out), Err(H2Error::ProtocolError));
+    assert!(out.is_empty());
+
+    // 5. h2c upgrade honors Priority header on stream 1 and rejects underscore-obscured hop-by-hop headers.
+    let h2c_prio = b"GET /prio HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nPriority: u=1, i\r\n\r\n";
+    let (h2c_conn, _, consumed) = H2Connection::from_h2c_upgrade(H2Config::new(), h2c_prio).unwrap();
+    assert_eq!((consumed, h2c_conn.stream_priority(1)), (h2c_prio.len(), StreamPriority::new(1, true)));
+
+    for bad_hdr in [b"Keep_Alive: timeout=5".as_slice(), b"Proxy_Connection: keep-alive", b"T_E: gzip", b"Keep__Alive: timeout=5"] {
+        let mut req = b"GET /sec HTTP/1.1\r\nHost: ex.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n".to_vec();
+        req.extend_from_slice(bad_hdr);
+        req.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+    }
 }

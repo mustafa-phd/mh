@@ -1,11 +1,16 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 use bench::{items, run_help_only_bin, DiffReport};
 use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
-use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
+use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig, SecureBodyDecoder, Step};
 use marbhttp_h2::{
-    encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, Frame, FrameHeader, FrameType, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder,
-    HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
+    encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, ErrorCode, Frame, FrameHeader, FrameType, H2Config, H2Connection, H2Event,
+    HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
 };
 use marbhttp_h3::{
     decode_varint, decode_varint_minimal, encode_h3_frame, encode_varint, parse_h3_frame, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3Priority, QpackDecoder,
@@ -257,9 +262,185 @@ items! {
         r.check(s, "cc_unterminated_quote_rejected", parse_cache_control(b"private=\"unterminated").is_err(), "unterminated quote must fail");
     }
 
+    fn read_h2_tcp_frame(stream: &mut TcpStream, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        let mut hdr_bytes = [0u8; 9];
+        stream.read_exact(&mut hdr_bytes).map_err(|e| e.to_string())?;
+        let hdr = FrameHeader::decode(&hdr_bytes).map_err(|e| format!("{e:?}"))?;
+        out.extend_from_slice(&hdr_bytes);
+        let plen = hdr.length as usize;
+        if plen > 0 {
+            out.resize(9 + plen, 0);
+            stream.read_exact(&mut out[9..]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn run_loopback_tcp_conformance(r: &mut ConformanceReport) {
+        let s = "loopback_tcp_h1_h2c";
+        let Ok(h1_listener) = TcpListener::bind("127.0.0.1:0") else {
+            r.check(s, "h1_bind_loopback", false, "failed to bind 127.0.0.1:0");
+            return;
+        };
+        let h1_addr = h1_listener.local_addr().unwrap();
+        let h1_srv = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut st, _)) = h1_listener.accept() else { break };
+                let _ = st.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                if st.read_to_end(&mut raw).is_err() { continue; }
+                let mut req = SpanReq::default();
+                let resp = match span::parse_request_secure_default(&raw, &mut req) {
+                    Ok(SecureStatus::Complete(out)) => {
+                        let dec_res = SecureBodyDecoder::from_secure_outcome(&out, SecureBodyConfig::default()).ok().and_then(|mut dec| {
+                            let (mut pos, mut blen) = (out.consumed, 0usize);
+                            loop {
+                                match dec.step(&raw[pos..]).ok()? {
+                                    Step::Data { data, consumed } => { blen += data.len(); pos += consumed; }
+                                    Step::End { .. } => return Some(blen),
+                                    Step::Incomplete { .. } => return None,
+                                }
+                            }
+                        });
+                        match dec_res {
+                            Some(n) => {
+                                let body = format!("OK:{n}");
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+                            }
+                            None => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD".to_vec(),
+                        }
+                    }
+                    _ => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD".to_vec(),
+                };
+                let _ = st.write_all(&resp);
+            }
+        });
+        let h1_send = |req: &[u8]| -> Option<Vec<u8>> {
+            let mut c = TcpStream::connect(h1_addr).ok()?;
+            c.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+            c.write_all(req).ok()?;
+            c.shutdown(Shutdown::Write).ok()?;
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).ok()?;
+            Some(resp)
+        };
+        r.check(s, "h1_loopback_valid_get", h1_send(b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n").is_some_and(|b| b.starts_with(b"HTTP/1.1 200 OK\r\n") && b.ends_with(b"OK:0")), "valid H1 GET failed over loopback TCP");
+        r.check(s, "h1_loopback_chunked_post_trailers", h1_send(b"POST /v1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\nX-Sig: ok\r\n\r\n").is_some_and(|b| b.starts_with(b"HTTP/1.1 200 OK\r\n") && b.ends_with(b"OK:5")), "chunked H1 POST with trailers failed over loopback TCP");
+        r.check(s, "h1_loopback_reject_cl_te_smuggle", h1_send(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n").is_some_and(|b| b.starts_with(b"HTTP/1.1 400 Bad Request\r\n")), "CL+TE smuggling must return 400 over loopback TCP");
+        r.check(s, "h1_loopback_reject_obs_fold", h1_send(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-A: 1\r\n 2\r\n\r\n").is_some_and(|b| b.starts_with(b"HTTP/1.1 400 Bad Request\r\n")), "obs-fold must return 400 over loopback TCP");
+        r.check(s, "h1_loopback_server_clean_exit", h1_srv.join().is_ok(), "H1 loopback server thread panicked");
+
+        let Ok(h2_listener) = TcpListener::bind("127.0.0.1:0") else {
+            r.check(s, "h2c_bind_loopback", false, "failed to bind 127.0.0.1:0 for h2c");
+            return;
+        };
+        let h2_addr = h2_listener.local_addr().unwrap();
+        let h2_srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut st, _)) = h2_listener.accept() else { break };
+                let _ = st.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut pref = [0u8; CLIENT_PREFACE.len()];
+                if st.read_exact(&mut pref).is_err() { continue; }
+                let mut conn = H2Connection::new(H2Config::new());
+                if conn.feed_preface(&pref).is_err() { continue; }
+                let mut out = Vec::new();
+                if conn.send_local_settings(&mut out).is_err() || st.write_all(&out).is_err() { continue; }
+                let (mut fbuf, mut bodies) = (Vec::new(), HashMap::<u32, Vec<u8>>::new());
+                while read_h2_tcp_frame(&mut st, &mut fbuf).is_ok() {
+                    out.clear();
+                    match conn.feed_frame(&fbuf) {
+                        Ok((H2Event::Settings { ack: false }, _)) => { let _ = conn.send_settings_ack(&mut out); }
+                        Ok((H2Event::Ping { ack: false, opaque_data }, _)) => { let _ = conn.send_ping(opaque_data, true, &mut out); }
+                        Ok((H2Event::RequestHeaders { stream_id, end_stream, .. }, _)) => {
+                            bodies.insert(stream_id, Vec::new());
+                            if end_stream {
+                                let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out);
+                                let _ = conn.send_data(stream_id, b"pong", true, &mut out);
+                                bodies.remove(&stream_id);
+                            }
+                        }
+                        Ok((H2Event::Data { stream_id, data, end_stream }, _)) => {
+                            if let Some(b) = bodies.get_mut(&stream_id) { b.extend_from_slice(data); }
+                            if end_stream {
+                                let payload = bodies.remove(&stream_id).unwrap_or_default();
+                                let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out);
+                                let _ = conn.send_data(stream_id, &payload, true, &mut out);
+                            }
+                        }
+                        Ok((H2Event::GoAway { .. }, _)) => break,
+                        Ok(_) => {}
+                        Err(_) => {
+                            let _ = conn.send_goaway(0, ErrorCode::ProtocolError, b"bad_frame", &mut out);
+                            let _ = st.write_all(&out);
+                            break;
+                        }
+                    }
+                    if !out.is_empty() && st.write_all(&out).is_err() { break; }
+                }
+            }
+        });
+
+        let h2_ok = (|| -> Result<(bool, bool, bool, bool), String> {
+            let mut c = TcpStream::connect(h2_addr).map_err(|e| e.to_string())?;
+            c.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+            let (mut cli, mut wire, mut rbuf) = (H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new());
+            cli.write_client_preface(&mut wire).map_err(|e| format!("{e:?}"))?;
+            cli.send_local_settings(&mut wire).map_err(|e| format!("{e:?}"))?;
+            c.write_all(&wire).map_err(|e| e.to_string())?;
+            read_h2_tcp_frame(&mut c, &mut rbuf)?;
+            let got_srv_settings = matches!(cli.feed_frame(&rbuf), Ok((H2Event::Settings { ack: false }, _)));
+            wire.clear();
+            cli.send_settings_ack(&mut wire).map_err(|e| format!("{e:?}"))?;
+            cli.send_ping(*b"rfc9113!", false, &mut wire).map_err(|e| format!("{e:?}"))?;
+            let s1 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/ping")], true, &mut wire).map_err(|e| format!("{e:?}"))?;
+            let s3 = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", b"/echo")], false, &mut wire).map_err(|e| format!("{e:?}"))?;
+            cli.send_data(s3, b"rfc9113-loopback", true, &mut wire).map_err(|e| format!("{e:?}"))?;
+            c.write_all(&wire).map_err(|e| e.to_string())?;
+            let (mut ack_settings, mut ack_ping, mut got_get, mut got_post) = (false, false, false, false);
+            while !(ack_settings && ack_ping && got_get && got_post) {
+                read_h2_tcp_frame(&mut c, &mut rbuf)?;
+                match cli.feed_frame(&rbuf).map_err(|e| format!("{e:?}"))?.0 {
+                    H2Event::Settings { ack: true } => ack_settings = true,
+                    H2Event::Ping { ack: true, opaque_data } if opaque_data == *b"rfc9113!" => ack_ping = true,
+                    H2Event::Response { stream_id, head, .. } if (stream_id == s1 || stream_id == s3) && head.status == 200 => {}
+                    H2Event::Data { stream_id, data, end_stream: true } if stream_id == s1 && data == b"pong" => got_get = true,
+                    H2Event::Data { stream_id, data, end_stream: true } if stream_id == s3 && data == b"rfc9113-loopback" => got_post = true,
+                    other => return Err(format!("unexpected h2 event: {other:?}")),
+                }
+            }
+            wire.clear();
+            cli.send_goaway(0, ErrorCode::NoError, &[], &mut wire).map_err(|e| format!("{e:?}"))?;
+            c.write_all(&wire).map_err(|e| e.to_string())?;
+            Ok((got_srv_settings && ack_settings, ack_ping, got_get, got_post))
+        })();
+        r.check(s, "h2c_loopback_preface_and_settings", h2_ok.as_ref().is_ok_and(|x| x.0), "h2c preface/SETTINGS handshake failed");
+        r.check(s, "h2c_loopback_ping_ack", h2_ok.as_ref().is_ok_and(|x| x.1), "h2c PING/ACK failed");
+        r.check(s, "h2c_loopback_get_headers_data", h2_ok.as_ref().is_ok_and(|x| x.2), "h2c GET HEADERS+DATA failed");
+        r.check(s, "h2c_loopback_post_headers_data_echo", h2_ok.as_ref().is_ok_and(|x| x.3), "h2c POST HEADERS+DATA echo failed");
+
+        let h2_bad_goaway = (|| -> Result<bool, String> {
+            let mut c = TcpStream::connect(h2_addr).map_err(|e| e.to_string())?;
+            c.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+            let (mut cli, mut wire, mut rbuf) = (H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new());
+            cli.write_client_preface(&mut wire).map_err(|e| format!("{e:?}"))?;
+            cli.send_local_settings(&mut wire).map_err(|e| format!("{e:?}"))?;
+            c.write_all(&wire).map_err(|e| e.to_string())?;
+            read_h2_tcp_frame(&mut c, &mut rbuf)?;
+            let _ = cli.feed_frame(&rbuf);
+            read_h2_tcp_frame(&mut c, &mut rbuf)?;
+            let _ = cli.feed_frame(&rbuf);
+            let bad_data_stream_zero = [0x00u8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, b'x'];
+            c.write_all(&bad_data_stream_zero).map_err(|e| e.to_string())?;
+            read_h2_tcp_frame(&mut c, &mut rbuf)?;
+            Ok(matches!(cli.feed_frame(&rbuf), Ok((H2Event::GoAway { error_code: ErrorCode::ProtocolError, .. }, _))))
+        })();
+        r.check(s, "h2c_loopback_invalid_data_stream_zero_goaway", h2_bad_goaway == Ok(true), "DATA on stream 0 must trigger GOAWAY(ProtocolError)");
+        r.check(s, "h2c_loopback_server_clean_exit", h2_srv.join().is_ok(), "H2 loopback server thread panicked");
+    }
+
     fn run_all_conformance() -> ConformanceReport {
         let mut r = ConformanceReport::default();
-        run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_uri_authority(&mut r); run_rfc9651_structured_fields(&mut r);
+        run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_uri_authority(&mut r); run_rfc9651_structured_fields(&mut r); run_loopback_tcp_conformance(&mut r);
         println!("rfc_conformance passed={} failed={}", r.passed, r.failed);
         r
     }

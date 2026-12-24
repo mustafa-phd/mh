@@ -165,7 +165,7 @@ pub mod hpack;
 
 pub use conn::h2c;
 
-/// RFC 7541 Appendix B static Huffman encoder and 12-bit 2-symbol bit-buffer decoder backed by [`marbhttp_header_secure::huffman`].
+/// RFC 7541 Appendix B static Huffman encoder and 13-bit 2-symbol bit-buffer decoder backed by [`marbhttp_header_secure::huffman`].
 pub mod huffman {
     use crate::error::H2Error;
     use alloc::vec::Vec;

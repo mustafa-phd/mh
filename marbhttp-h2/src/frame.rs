@@ -49,14 +49,6 @@ compact_items! {
         let b = SETTING_BOUNDS[if id < 10 { id } else { 0 }];
         u32::from_be_bytes([e[2], e[3], e[4], e[5]]).wrapping_sub(b as u32) <= (b >> 32) as u32
     }
-    #[inline(always)] fn settings_fast_ok(flags: u8, payload: &[u8]) -> bool {
-        match payload.len() {
-            0 => true,
-            6 if (flags & FrameFlags::ACK) == 0 => setting_entry_ok(payload.first_chunk::<6>().unwrap()),
-            12 if (flags & FrameFlags::ACK) == 0 => setting_entry_ok(payload.first_chunk::<6>().unwrap()) & setting_entry_ok(payload.last_chunk::<6>().unwrap()),
-            _ => false,
-        }
-    }
     #[inline(always)] const fn be_u32(b: &[u8]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }
     /// Verifies the 24-byte RFC 9113 §3.4 HTTP/2 client connection preface.
     #[inline] pub fn verify_preface(buf: &[u8]) -> Result<usize, H2Error> {
@@ -252,24 +244,33 @@ compact_items! {
         let raw = decode_raw_header(hdr_bytes);
         let len = raw.length as usize;
         if len > (max_frame_size as usize).min(rest.len()) { return Err(if raw.length > max_frame_size { H2Error::FrameSizeError } else { H2Error::Incomplete }); }
-        let (payload, total) = (&rest[..len], FRAME_HEADER_LEN + len);
+        let payload = &rest[..len];
         match raw.ty {
             0 if ((raw.sid_ne == 0) as u8 | (raw.flags & FrameFlags::PADDED)) == 0 => {
-                return Ok((Frame::Data { stream_id: u32::from_be(raw.sid_ne), end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, total));
+                return Ok((Frame::Data { stream_id: u32::from_be(raw.sid_ne), end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, FRAME_HEADER_LEN + len));
             }
             1 if ((raw.sid_ne == 0) as u8 | (raw.flags & (FrameFlags::PADDED | FrameFlags::PRIORITY))) == 0 => {
-                return Ok((Frame::Headers { stream_id: u32::from_be(raw.sid_ne), end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0, priority: None, header_block: payload, pad_len: 0 }, total));
+                return Ok((Frame::Headers { stream_id: u32::from_be(raw.sid_ne), end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0, priority: None, header_block: payload, pad_len: 0 }, FRAME_HEADER_LEN + len));
             }
-            0x4 if (raw.sid_ne == 0) && settings_fast_ok(raw.flags, payload) => {
-                return Ok((Frame::Settings { ack: (raw.flags & FrameFlags::ACK) != 0, payload }, total));
+            0x4 if raw.sid_ne == 0 => {
+                match len {
+                    0 => return Ok((Frame::Settings { ack: (raw.flags & FrameFlags::ACK) != 0, payload }, FRAME_HEADER_LEN)),
+                    6 if (raw.flags & FrameFlags::ACK) == 0 && setting_entry_ok(payload.first_chunk::<6>().unwrap()) => {
+                        return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 6));
+                    }
+                    12 if ((raw.flags & FrameFlags::ACK) == 0) & setting_entry_ok(payload.first_chunk::<6>().unwrap()) & setting_entry_ok(payload.last_chunk::<6>().unwrap()) => {
+                        return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
+                    }
+                    _ => {}
+                }
             }
-            0x8 if payload.len() == 4 => {
+            0x8 if len == 4 => {
                 let increment = u32::from_be_bytes(*payload.first_chunk::<4>().unwrap()) & STREAM_ID_MASK;
-                if increment != 0 { return Ok((Frame::WindowUpdate { stream_id: u32::from_be(raw.sid_ne), increment }, total)); }
+                if increment != 0 { return Ok((Frame::WindowUpdate { stream_id: u32::from_be(raw.sid_ne), increment }, FRAME_HEADER_LEN + 4)); }
             }
             _ => {}
         }
-        parse_frame_slow(hdr_bytes, payload).map(|f| (f, total))
+        parse_frame_slow(hdr_bytes, payload).map(|f| (f, FRAME_HEADER_LEN + len))
     }
     #[cold] #[inline(never)] fn parse_frame_slow<'a>(hdr_bytes: &[u8; FRAME_HEADER_LEN], payload: &'a [u8]) -> Result<Frame<'a>, H2Error> {
         let raw = decode_raw_header(hdr_bytes);
@@ -325,7 +326,7 @@ compact_items! {
                 ensure!(payload.len() >= 8, H2Error::FrameSizeError);
                 Ok(Frame::GoAway { last_stream_id: be_u32(payload) & STREAM_ID_MASK, error_code: ErrorCode::from_u32(be_u32(&payload[4..8])), debug_data: &payload[8..] })
             }
-            FrameType::WindowUpdate => Err(if payload.len() != 4 { H2Error::FrameSizeError } else if sid == 0 { H2Error::WindowOverflow } else { H2Error::StreamProtocolError }),
+            FrameType::WindowUpdate => Err(if payload.len() != 4 { H2Error::FrameSizeError } else if sid == 0 { H2Error::ProtocolError } else { H2Error::StreamProtocolError }),
             FrameType::Continuation => Ok(Frame::Continuation { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, header_block: payload }),
             FrameType::PriorityUpdate | FrameType::PriorityUpdatePush => {
                 ensure!(payload.len() >= 4, H2Error::FrameSizeError);
