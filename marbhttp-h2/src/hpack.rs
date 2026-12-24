@@ -146,10 +146,15 @@ impl DynHashIndex {
         #[inline] const fn new() -> Self { Self { slots: Vec::new(), used: 0 } }
         #[inline] fn clear(&mut self) { if self.used > 0 { self.slots.fill(0); self.used = 0; } }
         #[cold] #[inline(never)] fn init(&mut self, cap: usize) { self.slots.resize(cap.max(HASH_INIT_CAP).next_power_of_two(), 0); self.used = 0; }
-        #[inline(always)] fn insert(&mut self, hash: usize, tag: u32, dropped: u32) -> bool {
+        #[inline(always)] fn insert(&mut self, hash: usize, tag: u32, dropped: u32, count: u32) -> bool {
             if self.slots.is_empty() { self.init(HASH_INIT_CAP); }
             let (mask, mut i) = (self.slots.len() - 1, hash & (self.slots.len() - 1));
-            loop { let cur = self.slots[i]; if cur == 0 { self.slots[i] = tag; self.used += 1; return self.used * 4 >= self.slots.len() * 3; } else if cur <= dropped { self.slots[i] = tag; return false; } i = (i + 1) & mask; }
+            loop {
+                let cur = self.slots[i];
+                if cur == 0 { self.slots[i] = tag; self.used += 1; return self.used * 4 >= self.slots.len() * 3; }
+                if cur.wrapping_sub(1).wrapping_sub(dropped) >= count { self.slots[i] = tag; return false; }
+                i = (i + 1) & mask;
+            }
         }
     }
 }
@@ -303,17 +308,27 @@ impl HpackDecoder {
             }
             ensure!(self.required_table_size_update.is_none(), H2Error::InvalidDynamicTableSizeUpdate); Ok(pos)
         }
+        #[cold] #[inline(never)] fn classify_dyn_name_cold(nb: &[u8], name_prov: u8, mut rk: u8) -> (bool, bool, u8) {
+            let c = (name_prov & PROV_VALID_NAME) != 0 || is_valid_strict_header_name(nb);
+            let f = (name_prov & PROV_NON_FORBIDDEN) != 0 || (c && nb != b"te" && !is_forbidden_header_name(nb));
+            if !c && nb == b":path" { rk = RK_PATH; } else if !c && nb == b":authority" { rk = RK_AUTH; } else if c && f { rk = if nb.len() == 4 && nb == b"host" { RK_OTHER } else if nb.len() == 14 && nb == b"content-length" { RK_CL } else { RK_REG }; }
+            (c, f, rk)
+        }
+        #[cold] #[inline(never)] fn check_dyn_val_cold(vb: &[u8]) -> bool { is_valid_strict_header_value(vb) }
+        #[cold] #[inline(never)] fn check_dyn_pchar_cold(vb: &[u8]) -> bool { is_valid_strict_pchar(vb) }
         #[inline(never)] fn insert_decoded_dyn(&mut self, buf: &[u8], name_span: Span, val_span: Span, packed: u32) {
             let ((name_prov, vf, name_known, is_prio), mut rk, (nb, vb)) = (((packed & 0xFF) as u8, ((packed >> 8) & 0xFF) as u8, (packed & (1 << 16)) != 0, (packed & (1 << 17)) != 0), ((packed >> 20) & 7) as u8, (name_span.as_slice(buf), val_span.as_slice(buf)));
-            let (nc, nf) = if name_known { ((name_prov & PROV_VALID_NAME) != 0, (name_prov & PROV_NON_FORBIDDEN) != 0) } else {
-                let c = (name_prov & PROV_VALID_NAME) != 0 || is_valid_strict_header_name(nb);
-                let f = (name_prov & PROV_NON_FORBIDDEN) != 0 || (c && nb != b"te" && !is_forbidden_header_name(nb));
-                if !c && nb == b":path" { rk = RK_PATH; } else if !c && nb == b":authority" { rk = RK_AUTH; } else if c && f { rk = if nb.len() == 4 && nb == b"host" { RK_OTHER } else if nb.len() == 14 && nb == b"content-length" { RK_CL } else { RK_REG }; }
-                (c, f)
-            };
-            let (vc, pc) = ((vf & HUFF_FLAG_CLEAN_VALUE) != 0 || is_valid_strict_header_value(vb), (vf & HUFF_FLAG_CLEAN_PCHAR) != 0 || (rk == RK_PATH && is_valid_strict_pchar(vb)));
+            let (nc, nf) = if name_known { ((name_prov & PROV_VALID_NAME) != 0, (name_prov & PROV_NON_FORBIDDEN) != 0) } else { let (c, f, r) = Self::classify_dyn_name_cold(nb, name_prov, rk); rk = r; (c, f) };
+            let vc = (vf & HUFF_FLAG_CLEAN_VALUE) != 0 || Self::check_dyn_val_cold(vb);
+            let pc = (vf & HUFF_FLAG_CLEAN_PCHAR) != 0 || (rk == RK_PATH && Self::check_dyn_pchar_cold(vb));
             if is_prio { self.has_dyn_priority = true; }
-            self.dynamic.insert_with_meta(nb, vb, u8::from(nc) | (u8::from(vc) << 1) | (u8::from(nf) << 2) | (u8::from(pc) << 3) | ((rk & 7) << 4) | (u8::from(is_prio) << 7));
+            let meta = u8::from(nc) | (u8::from(vc) << 1) | (u8::from(nf) << 2) | (u8::from(pc) << 3) | ((rk & 7) << 4) | (u8::from(is_prio) << 7);
+            if val_span.off == name_span.off + name_span.len {
+                let start = name_span.off as usize;
+                self.dynamic.arena.insert_packed(&buf[start..start + (name_span.len + val_span.len) as usize], name_span.len as usize, meta, true);
+            } else {
+                self.dynamic.insert_with_meta(nb, vb, meta);
+            }
         }
         #[cold] #[inline(never)] fn decode_indexed_run_slow(&self, block: &[u8], pos: &mut usize, list_size: &mut usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
             while *pos < block.len() && block[*pos] > 0x80 && block[*pos] < 0xFF { let i = (block[*pos] & 0x7F) as usize; *pos += 1; self.decode_indexed_nonzero(i, list_size, max_list, scratch)?; }
@@ -321,42 +336,42 @@ impl HpackDecoder {
         }
         #[inline(never)] fn decode_loop(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
             let (mut pos, mut list_size, mut rk_packed, mut rk_ok) = (if self.required_table_size_update.is_some() || block.first().is_some_and(|&b| (b & 0xE0) == 0x20) { self.decode_leading_size_updates(block)? } else { 0 }, 0usize, 0u64, true);
+            if !self.has_dyn_priority && pos < block.len() && block[pos] > 0x80 && block[pos] < 0xFF && let Some(parts) = scratch.block.inline_parts_mut() {
+                let (ibuf, ibuf_len, ihdrs, ihdr_len, iprov) = (parts.buf, parts.buf_len, parts.headers, parts.hdr_len, parts.prov_packed);
+                let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
+                let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
+                let (mut bpos, mut hpos, mut prov) = (0usize, 0usize, 0u64);
+                let fast_budget = FIELD_BLOCK_INLINE_BUF + 16 * HPACK_ENTRY_OVERHEAD <= max_list;
+                while pos < block.len() && hpos < 16 {
+                    let bx = block[pos];
+                    if bx <= 0x80 || bx == 0xFF { break; }
+                    let idx = (bx & 0x7F) as usize;
+                    let (total, nlen, flags, rk) = if idx <= STATIC_TABLE.len() {
+                        let m = STATIC_META_U32[idx]; let total = ((m >> 18) & 0x3F) as usize;
+                        if total > FIELD_BLOCK_INLINE_BUF - bpos { break; }
+                        if !fast_budget { list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD); ensure!(list_size <= max_list, H2Error::HeaderListTooLarge); }
+                        let o = (m & 0xFFF) as usize; ibuf[bpos..bpos + 32].copy_from_slice(&STATIC_PACKED.0[o..o + 32]);
+                        (total, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8, ((m >> 28) & 7) as u8)
+                    } else {
+                        let dyn_idx = idx - STATIC_TABLE.len() - 1; ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
+                        let e = entries[top.wrapping_sub(dyn_idx) & mask]; let total = (e.name_len + e.val_len) as usize;
+                        if total > FIELD_BLOCK_INLINE_BUF - bpos { break; }
+                        if !fast_budget { list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD); ensure!(list_size <= max_list, H2Error::HeaderListTooLarge); }
+                        copy_short_padded(ibuf, bpos, dyn_buf, e.off as usize, total);
+                        (total, e.name_len as usize, e.meta & 0x0F, (e.meta >> 4) & 7)
+                    };
+                    ihdrs[hpos] = SpanHeader { name: Span { off: bpos as u32, len: nlen as u32 }, value: Span { off: (bpos + nlen) as u32, len: (total - nlen) as u32 } };
+                    prov |= PROV_PACK[(flags & 0x0F) as usize] << hpos;
+                    rk_packed |= (rk as u64) << (hpos << 2);
+                    bpos += total; hpos += 1; pos += 1;
+                }
+                if fast_budget { list_size = bpos + hpos * HPACK_ENTRY_OVERHEAD; }
+                (*ibuf_len, *ihdr_len, *iprov) = (bpos, hpos, prov);
+                if pos == block.len() { (scratch.rk_packed, scratch.rk_valid) = (rk_packed, true); return Ok(()); }
+            }
             while pos < block.len() {
                 let b = block[pos];
                 if b > 0x80 && b < 0xFF {
-                    if !self.has_dyn_priority && let Some(parts) = scratch.block.inline_parts_mut() {
-                        let (ibuf, ibuf_len, ihdrs, ihdr_len, iprov) = (parts.buf, parts.buf_len, parts.headers, parts.hdr_len, parts.prov_packed);
-                        let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
-                        let (mask, top, start_bpos, start_hpos) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1), *ibuf_len, *ihdr_len);
-                        let (mut bpos, mut hpos, mut prov) = (start_bpos, start_hpos, *iprov);
-                        let fast_budget = hpos <= 16 && list_size.saturating_add(FIELD_BLOCK_INLINE_BUF - start_bpos + (16 - start_hpos) * HPACK_ENTRY_OVERHEAD) <= max_list;
-                        while pos < block.len() && hpos < 16 {
-                            let bx = block[pos];
-                            if bx <= 0x80 || bx == 0xFF { break; }
-                            let idx = (bx & 0x7F) as usize;
-                            let (total, nlen, flags, rk) = if idx <= STATIC_TABLE.len() {
-                                let m = STATIC_META_U32[idx]; let total = ((m >> 18) & 0x3F) as usize;
-                                if total > FIELD_BLOCK_INLINE_BUF - bpos { break; }
-                                if !fast_budget { list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD); ensure!(list_size <= max_list, H2Error::HeaderListTooLarge); }
-                                let o = (m & 0xFFF) as usize; ibuf[bpos..bpos + 32].copy_from_slice(&STATIC_PACKED.0[o..o + 32]);
-                                (total, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8, ((m >> 28) & 7) as u8)
-                            } else {
-                                let dyn_idx = idx - STATIC_TABLE.len() - 1; ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
-                                let e = entries[top.wrapping_sub(dyn_idx) & mask]; let total = (e.name_len + e.val_len) as usize;
-                                if total > FIELD_BLOCK_INLINE_BUF - bpos { break; }
-                                if !fast_budget { list_size = list_size.saturating_add(total + HPACK_ENTRY_OVERHEAD); ensure!(list_size <= max_list, H2Error::HeaderListTooLarge); }
-                                copy_short_padded(ibuf, bpos, dyn_buf, e.off as usize, total);
-                                (total, e.name_len as usize, e.meta & 0x0F, (e.meta >> 4) & 7)
-                            };
-                            ihdrs[hpos] = SpanHeader { name: Span { off: bpos as u32, len: nlen as u32 }, value: Span { off: (bpos + nlen) as u32, len: (total - nlen) as u32 } };
-                            prov |= PROV_PACK[(flags & 0x0F) as usize] << hpos;
-                            rk_packed |= (rk as u64) << (hpos << 2);
-                            bpos += total; hpos += 1; pos += 1;
-                        }
-                        if fast_budget { list_size += (bpos - start_bpos) + (hpos - start_hpos) * HPACK_ENTRY_OVERHEAD; }
-                        (*ibuf_len, *ihdr_len, *iprov) = (bpos, hpos, prov);
-                        if pos == block.len() || block[pos] <= 0x80 || block[pos] == 0xFF { continue; }
-                    }
                     rk_ok = false;
                     self.decode_indexed_run_slow(block, &mut pos, &mut list_size, max_list, scratch)?; continue;
                 }
@@ -420,8 +435,8 @@ impl HpackEncoder {
             match mode {
                 IndexingMode::Indexed => match find_static(name, value) {
                     Some((idx, true)) => out.push(0x80 | (idx as u8)),
-                    Some((idx, false)) => { if dyn_active && let Some(didx) = self.find_dyn_exact(buf, fast_hash_pair(name, value) as usize, name, value) { encode_int(didx, 7, 0x80, out); return; } encode_int(idx, 4, if ((SENSITIVE_STATIC_MASK >> idx) & 1) != 0 { 0x10 } else { 0x00 }, out); encode_string(value, self.use_huffman, out); }
-                    None => { let nidx = if dyn_active { if let Some(didx) = self.find_dyn_exact(buf, fast_hash_pair(name, value) as usize, name, value) { encode_int(didx, 7, 0x80, out); return; } self.find_dyn_name(fast_hash_slice(name) as usize, name).unwrap_or(0) } else { 0 }; encode_int(nidx, 4, 0x00, out); if nidx == 0 { encode_string(name, self.use_huffman, out); } encode_string(value, self.use_huffman, out); }
+                    Some((idx, false)) => { if dyn_active && let Some(didx) = self.find_dyn_exact(buf, fast_hash_pair(name, value) as usize, idx as u8, name, value) { encode_int(didx, 7, 0x80, out); return; } encode_int(idx, 4, if ((SENSITIVE_STATIC_MASK >> idx) & 1) != 0 { 0x10 } else { 0x00 }, out); encode_string(value, self.use_huffman, out); }
+                    None => { let nidx = if dyn_active { if let Some(didx) = self.find_dyn_exact(buf, fast_hash_pair(name, value) as usize, 0, name, value) { encode_int(didx, 7, 0x80, out); return; } self.find_dyn_name(fast_hash_slice(name) as usize, name).unwrap_or(0) } else { 0 }; encode_int(nidx, 4, 0x00, out); if nidx == 0 { encode_string(name, self.use_huffman, out); } encode_string(value, self.use_huffman, out); }
                 },
                 IndexingMode::WithoutIndexing => self.encode_literal_no_index(name, value, 0x00, out),
                 IndexingMode::NeverIndexed => self.encode_literal_no_index(name, value, 0x10, out),
@@ -433,22 +448,32 @@ impl HpackEncoder {
             let (count, inserted, dropped) = (self.dynamic.len(), self.dynamic.arena.insert_count(), self.dynamic.arena.dropped_count());
             let need = (count * 2).max(HASH_INIT_CAP).next_power_of_two();
             self.exact_slots.slots.clear(); self.exact_slots.init(need); self.name_slots.slots.clear(); self.name_slots.init(need);
-            for rel in 0..count { if let Some((name, val)) = self.dynamic.get(rel) && let Some(e) = self.dynamic.arena.get_newest_meta(rel) { let tag = (inserted - rel as u64) as u32; self.exact_slots.insert(fast_hash_pair(name, val) as usize, tag, dropped as u32); if e.meta == 0 { self.name_slots.insert(fast_hash_slice(name) as usize, tag, dropped as u32); } } }
+            for rel in 0..count { if let Some((name, val)) = self.dynamic.get(rel) && let Some(e) = self.dynamic.arena.get_newest_meta(rel) { let tag = (inserted - rel as u64) as u32; self.exact_slots.insert(fast_hash_pair(name, val) as usize, tag, dropped as u32, count as u32); if e.meta == 0 { self.name_slots.insert(fast_hash_slice(name) as usize, tag, dropped as u32, count as u32); } } }
         }
-        #[inline(always)] fn find_dyn_exact(&self, buf: &[u8], he: usize, name: &[u8], value: &[u8]) -> Option<usize> {
+        #[inline(always)] fn find_dyn_exact(&self, buf: &[u8], he: usize, static_idx: u8, name: &[u8], value: &[u8]) -> Option<usize> {
             let slots = self.exact_slots.slots.as_slice(); if slots.is_empty() { return None; }
-            let ((entries, _, head, count), mask) = (self.dynamic.arena.ring_parts(), slots.len() - 1);
+            let ((entries, head, count), mask) = (self.dynamic.arena.entry_ring_parts(), slots.len() - 1);
             let (emask, dropped, inserted, want_lens, mut i) = (entries.len().wrapping_sub(1), self.dynamic.arena.dropped_count() as u32, self.dynamic.arena.insert_count() as u32, (name.len() as u64) | ((value.len() as u64) << 32), he & mask);
             loop {
                 let tag = slots[i]; if tag == 0 { return None; }
                 let rel = tag.wrapping_sub(1).wrapping_sub(dropped) as usize;
-                if rel < count { let e = entries[head.wrapping_add(rel) & emask]; if ((e.name_len as u64) | ((e.val_len as u64) << 32)) == want_lens { let kv = &buf[e.off as usize..e.off as usize + name.len() + value.len()]; if eq_bytes(&kv[name.len()..], value) && eq_bytes(&kv[..name.len()], name) { return Some(STATIC_TABLE.len() + 1 + (inserted.wrapping_sub(tag)) as usize); } } }
+                if rel < count {
+                    let e = entries[head.wrapping_add(rel) & emask];
+                    if ((e.name_len as u64) | ((e.val_len as u64) << 32)) == want_lens {
+                        let off = e.off as usize;
+                        if static_idx != 0 {
+                            if e.meta == static_idx && eq_bytes(&buf[off + name.len()..off + name.len() + value.len()], value) { return Some(STATIC_TABLE.len() + 1 + (inserted.wrapping_sub(tag)) as usize); }
+                        } else if eq_bytes(&buf[off + name.len()..off + name.len() + value.len()], value) && eq_bytes(&buf[off..off + name.len()], name) {
+                            return Some(STATIC_TABLE.len() + 1 + (inserted.wrapping_sub(tag)) as usize);
+                        }
+                    }
+                }
                 i = (i + 1) & mask;
             }
         }
         #[inline] fn find_dyn_name(&self, h_name: usize, name: &[u8]) -> Option<usize> {
             let slots = self.name_slots.slots.as_slice(); if slots.is_empty() { return None; }
-            let (buf, (entries, _, head, count), mask) = (self.dynamic.arena.buffer(), self.dynamic.arena.ring_parts(), slots.len() - 1);
+            let (buf, (entries, head, count), mask) = (self.dynamic.arena.buffer(), self.dynamic.arena.entry_ring_parts(), slots.len() - 1);
             let (emask, dropped, inserted, mut i) = (entries.len().wrapping_sub(1), self.dynamic.arena.dropped_count() as u32, self.dynamic.arena.insert_count() as u32, h_name & mask);
             loop {
                 let tag = slots[i]; if tag == 0 { return None; }
@@ -460,10 +485,10 @@ impl HpackEncoder {
         #[inline] fn insert_dyn(&mut self, h_name: usize, h_exact: usize, static_idx: u8, name: &[u8], value: &[u8]) {
             if self.dynamic.max_size() == 0 { return; }
             let Some(abs) = self.dynamic.insert_with_meta(name, value, static_idx) else { return };
-            let (tag, dropped) = ((abs + 1) as u32, self.dynamic.arena.dropped_count() as u32);
+            let (tag, dropped, count) = ((abs + 1) as u32, self.dynamic.arena.dropped_count() as u32, self.dynamic.len() as u32);
             if tag == 0 { self.rebuild_indexes(); return; }
-            let mut need_rebuild = self.exact_slots.insert(h_exact, tag, dropped);
-            if static_idx == 0 { need_rebuild |= self.name_slots.insert(h_name, tag, dropped); }
+            let mut need_rebuild = self.exact_slots.insert(h_exact, tag, dropped, count);
+            if static_idx == 0 { need_rebuild |= self.name_slots.insert(h_name, tag, dropped, count); }
             if need_rebuild { self.rebuild_indexes(); }
         }
         #[inline(never)] fn encode_literal_field(&mut self, name_idx: usize, static_idx: u8, name: &[u8], value: &[u8], hashes: Option<(usize, usize)>, out: &mut Vec<u8>) {
@@ -482,9 +507,9 @@ impl HpackEncoder {
         #[inline(always)] fn encode_indexed_header(&mut self, name: &[u8], value: &[u8], dyn_active: bool, out: &mut Vec<u8>) {
             match find_static(name, value) {
                 Some((idx, true)) => out.push(0x80 | (idx as u8)),
-                Some((idx, false)) if dyn_active => { let he = fast_hash_pair(name, value) as usize; if let Some(didx) = self.find_dyn_exact(self.dynamic.arena.buffer(), he, name, value) { encode_int(didx, 7, 0x80, out); return; } self.encode_literal_field(idx, idx as u8, name, value, Some((0, he)), out); }
+                Some((idx, false)) if dyn_active => { let he = fast_hash_pair(name, value) as usize; if let Some(didx) = self.find_dyn_exact(self.dynamic.arena.buffer(), he, idx as u8, name, value) { encode_int(didx, 7, 0x80, out); return; } self.encode_literal_field(idx, idx as u8, name, value, Some((0, he)), out); }
                 Some((idx, false)) => self.encode_literal_field(idx, idx as u8, name, value, None, out),
-                None if dyn_active => { let he = fast_hash_pair(name, value) as usize; if let Some(didx) = self.find_dyn_exact(self.dynamic.arena.buffer(), he, name, value) { encode_int(didx, 7, 0x80, out); return; } let hn = fast_hash_slice(name) as usize; self.encode_literal_field(self.find_dyn_name(hn, name).unwrap_or(0), 0, name, value, Some((hn, he)), out); }
+                None if dyn_active => { let he = fast_hash_pair(name, value) as usize; if let Some(didx) = self.find_dyn_exact(self.dynamic.arena.buffer(), he, 0, name, value) { encode_int(didx, 7, 0x80, out); return; } let hn = fast_hash_slice(name) as usize; self.encode_literal_field(self.find_dyn_name(hn, name).unwrap_or(0), 0, name, value, Some((hn, he)), out); }
                 None => self.encode_literal_field(0, 0, name, value, None, out),
             }
         }
@@ -505,10 +530,37 @@ impl HpackEncoder {
             for &(n, v) in rest { self.encode_indexed_header(n, v, true, out); }
         }
         #[inline(never)] fn encode_warm_dyn(&mut self, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
-            let (buf, mut fast, mut flen, mut miss_he) = (self.dynamic.arena.buffer(), [0u8; 32], 0usize, None);
+            let slots = self.exact_slots.slots.as_slice();
+            if slots.is_empty() { self.encode_warm_dyn_tail(headers, None, out); return; }
+            let (buf, (entries, head, count), mask) = (self.dynamic.arena.buffer(), self.dynamic.arena.entry_ring_parts(), slots.len() - 1);
+            let (emask, dropped, inserted) = (entries.len().wrapping_sub(1), self.dynamic.arena.dropped_count() as u32, self.dynamic.arena.insert_count() as u32);
+            let (mut fast, mut flen, mut miss_he) = ([0u8; 32], 0usize, None);
             for &(n, v) in headers {
                 if flen == fast.len() { break; }
-                fast[flen] = if !n.is_empty() && n[0] == b':' && let Some(sb) = match_static_pseudo_exact(n, v) { sb } else { let he = fast_hash_pair(n, v) as usize; match self.find_dyn_exact(buf, he, n, v) { Some(didx) if didx < 127 => 0x80 | (didx as u8), Some(_) => break, None => { miss_he = Some(he); break; } } };
+                let byte = if !n.is_empty() && n[0] == b':' && let Some(sb) = match_static_pseudo_exact(n, v) {
+                    sb
+                } else {
+                    let he = fast_hash_pair(n, v) as usize;
+                    let (want_lens, mut i, mut found) = ((n.len() as u64) | ((v.len() as u64) << 32), he & mask, None);
+                    loop {
+                        let tag = slots[i]; if tag == 0 { break; }
+                        let rel = tag.wrapping_sub(1).wrapping_sub(dropped) as usize;
+                        if rel < count {
+                            let e = entries[head.wrapping_add(rel) & emask];
+                            if ((e.name_len as u64) | ((e.val_len as u64) << 32)) == want_lens {
+                                let off = e.off as usize;
+                                let kv = &buf[off..off + n.len() + v.len()];
+                                if eq_bytes(&kv[n.len()..], v) && eq_bytes(&kv[..n.len()], n) {
+                                    found = Some(STATIC_TABLE.len() + 1 + (inserted.wrapping_sub(tag)) as usize);
+                                    break;
+                                }
+                            }
+                        }
+                        i = (i + 1) & mask;
+                    }
+                    match found { Some(didx) if didx < 127 => 0x80 | (didx as u8), Some(_) => break, None => { miss_he = Some(he); break; } }
+                };
+                fast[flen] = byte;
                 flen += 1;
             }
             if flen > 0 { out.extend_from_slice(&fast[..flen]); }
@@ -517,7 +569,7 @@ impl HpackEncoder {
         #[inline] pub(crate) fn try_encode_warm_indexed(&self, headers: &[(&[u8], &[u8])], dst: &mut [u8]) -> Option<usize> {
             if self.pending_min_size.is_some() || self.dynamic.is_empty() || headers.len() > dst.len() { return None; }
             let buf = self.dynamic.arena.buffer();
-            for (i, &(n, v)) in headers.iter().enumerate() { dst[i] = if !n.is_empty() && n[0] == b':' && let Some(sb) = match_static_pseudo_exact(n, v) { sb } else { match self.find_dyn_exact(buf, fast_hash_pair(n, v) as usize, n, v) { Some(didx) if didx < 127 => 0x80 | (didx as u8), _ => return None } }; }
+            for (i, &(n, v)) in headers.iter().enumerate() { dst[i] = if !n.is_empty() && n[0] == b':' && let Some(sb) = match_static_pseudo_exact(n, v) { sb } else { match self.find_dyn_exact(buf, fast_hash_pair(n, v) as usize, 0, n, v) { Some(didx) if didx < 127 => 0x80 | (didx as u8), _ => return None } }; }
             Some(headers.len())
         }
         /// Encodes a slice of `(name, value)` header pairs into `out`.

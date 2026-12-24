@@ -1649,4 +1649,20 @@ fn cycle20_wave4b_hpack_hash_fused_validation_and_single_frame_outbound() {
     }
     assert_eq!(ms.active_stream_count(), 32);
 }
+#[test] fn hpack_eviction_roundtrip_and_warm_dyn_parity() {
+    let (mut enc, mut dec, mut sc, mut wire) = (HpackEncoder::new(256), HpackDecoder::new(256), HeaderBlockScratch::new(), Vec::new());
+    for i in 0u32..80 {
+        let val = format!("/v1/items/{i:04}?lang=en&sort=asc");
+        let id = format!("req-{i:08x}");
+        let hdrs: &[(&[u8], &[u8])] = &[
+            (b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"),
+            (b":path", val.as_bytes()), (b"content-length", b"64"), (b"x-request-id", id.as_bytes()),
+        ];
+        wire.clear();
+        enc.encode_into(hdrs, &mut wire);
+        dec.decode_into(&wire, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.len(), hdrs.len());
+        for (j, &(k, v)) in hdrs.iter().enumerate() { assert_eq!(sc.get(j), Some((k, v))); }
+    }
+}
 }

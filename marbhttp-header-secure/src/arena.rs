@@ -412,6 +412,8 @@ compact_items! {
         #[inline(always)] pub fn padded_buffer(&self) -> &[u8] { if self.data_len == 0 { &[0u8; FIELD_BLOCK_INLINE_PAD] } else { &self.buf[..self.data_len + FIELD_BLOCK_INLINE_PAD] } }
         /// Returns raw ring-buffer parts `(entries, padded_buffer, head, count)` for hoisted tight-loop lookups.
         #[inline(always)] pub fn ring_parts(&self) -> (&[ArenaEntry<M>], &[u8], usize, usize) { (&self.entries, self.padded_buffer(), self.head, self.count) }
+        /// Returns raw ring-buffer metadata parts `(entries, head, count)` without touching the backing byte buffer.
+        #[inline(always)] pub fn entry_ring_parts(&self) -> (&[ArenaEntry<M>], usize, usize) { (&self.entries, self.head, self.count) }
         /// Updates `capacity` and evicts oldest entries until `size <= new_capacity`.
         #[inline] pub fn set_capacity(&mut self, new_capacity: usize) { self.capacity = new_capacity; self.evict_to(new_capacity); }
         /// Clears all resident entries while keeping `capacity` and monotonic `inserted` count.
@@ -481,14 +483,18 @@ compact_items! {
             let mask = self.entries.len() - 1;
             for i in 0..self.count { self.entries[self.head.wrapping_add(i) & mask].off -= dead as u32; }
         }
+        #[inline]
         fn evict_entries_to(&mut self, limit: usize) {
-            let mask = self.entries.len().wrapping_sub(1);
-            while self.size > limit && self.count > 0 {
-                let old = self.entries[self.head];
-                (self.head, self.count, self.size, self.dropped) = (self.head.wrapping_add(1) & mask, self.count - 1, self.size - old.size(), self.dropped + 1);
+            let (entries, mut head, mut count, mut size, mut dropped) = (self.entries.as_slice(), self.head, self.count, self.size, self.dropped);
+            let mask = entries.len().wrapping_sub(1);
+            while size > limit && count > 0 {
+                let old = entries[head];
+                (head, count, size, dropped) = (head.wrapping_add(1) & mask, count - 1, size - old.size(), dropped + 1);
             }
+            (self.head, self.count, self.size, self.dropped) = (head, count, size, dropped);
         }
         /// Evicts oldest entries until `self.size <= limit`, resetting the arena write cursor if empty.
+        #[inline]
         pub fn evict_to(&mut self, limit: usize) {
             self.evict_entries_to(limit);
             if self.count == 0 { (self.data_len, self.head) = (0, 0); }
@@ -502,13 +508,36 @@ compact_items! {
             (self.count, self.size, self.inserted) = (self.count + 1, self.size + entry_size, abs + 1);
             abs
         }
+        /// Inserts contiguous `pair` (`name || value`) split at `name_len` with `meta`, evicting oldest entries as needed.
+        #[inline]
+        pub fn insert_packed(&mut self, pair: &[u8], name_len: usize, meta: M, clear_on_oversize: bool) -> Option<u64> {
+            let (add, val_len) = (pair.len(), pair.len() - name_len);
+            let entry_size = add.saturating_add(DYNAMIC_ENTRY_OVERHEAD);
+            if entry_size > self.capacity { if clear_on_oversize { self.clear(); } return None; }
+            if self.size + entry_size > self.capacity { self.evict_to(self.capacity - entry_size); }
+            if self.count > 0 { let dead = self.entries[self.head].off as usize; if dead >= self.capacity.max(4096) { self.compact(dead); } }
+            let off = self.data_len;
+            if u32::try_from(off).is_err() || u32::try_from(name_len).is_err() || u32::try_from(val_len).is_err() { return None; }
+            let needed = off + add + FIELD_BLOCK_INLINE_PAD;
+            if needed > self.buf.len() { self.ensure_buf_len(needed); }
+            if add <= 32 {
+                copy_short_inline(&mut self.buf[off..off + add], pair);
+            } else if add <= 64 {
+                self.buf[off..off + 32].copy_from_slice(&pair[..32]);
+                self.buf[off + add - 32..off + add].copy_from_slice(&pair[add - 32..]);
+            } else {
+                self.buf[off..off + add].copy_from_slice(pair);
+            }
+            self.data_len = off + add;
+            Some(self.push_entry(off as u32, name_len, val_len, entry_size, meta))
+        }
         /// Inserts `(name, value)` with `meta`, evicting oldest entries as needed.
         #[inline]
         pub fn insert(&mut self, name: &[u8], value: &[u8], meta: M, clear_on_oversize: bool) -> Option<u64> {
             let entry_size = name.len().saturating_add(value.len()).saturating_add(DYNAMIC_ENTRY_OVERHEAD);
             if entry_size > self.capacity { if clear_on_oversize { self.clear(); } return None; }
             if self.size + entry_size > self.capacity { self.evict_to(self.capacity - entry_size); }
-            if self.count > 0 { let dead = self.entries[self.head].off as usize; if dead >= self.capacity && dead > 0 { self.compact(dead); } }
+            if self.count > 0 { let dead = self.entries[self.head].off as usize; if dead >= self.capacity.max(4096) { self.compact(dead); } }
             let (off, add) = (self.data_len, name.len() + value.len());
             if u32::try_from(off).is_err() || u32::try_from(name.len()).is_err() || u32::try_from(value.len()).is_err() { return None; }
             let needed = off + add + FIELD_BLOCK_INLINE_PAD;
@@ -540,7 +569,7 @@ compact_items! {
                 0
             } else {
                 let dead = self.entries[self.head].off as usize;
-                if dead >= self.capacity && dead > 0 { self.compact(dead); dst_off - dead } else { dst_off }
+                if dead >= self.capacity.max(4096) { self.compact(dead); dst_off - dead } else { dst_off }
             };
             Some(self.push_entry(u32::try_from(new_off).ok()?, name_len, val_len, entry_size, meta))
         }

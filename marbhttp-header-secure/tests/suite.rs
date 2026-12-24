@@ -1421,6 +1421,39 @@ th!(items
                 let consumed = decode_string_prefixed(&v1, 7, 0x80, &mut dec, s.len() + 16).unwrap();
                 assert_eq!((consumed, dec.as_slice()), (v1.len(), s));
             }
+            // Verify DynamicArena::insert_packed compaction over small table capacities.
+            let mut arena: binary_http::DynamicArena<u8> = binary_http::DynamicArena::new(256);
+            for i in 0u32..400 {
+                let pair = format!("x-hdr-{i:04}val-{i:04}-payload-0123456789abcdef");
+                let abs = arena.insert_packed(pair.as_bytes(), 10, (i & 7) as u8, true).unwrap();
+                assert_eq!(abs, i as u64);
+                assert_eq!(arena.get_newest(0), Some((&pair.as_bytes()[..10], &pair.as_bytes()[10..])));
+            }
+            assert!(arena.size() <= 256 && arena.buffer().len() <= 4096 + 256);
+        }
+        // Verify 13-bit Huffman NUL byte handling and fused 16-byte SIMD verify_http1_request_head boundaries.
+        {
+            let mut enc = [0u8; 32];
+            let mut sink = SliceSink::new(&mut enc);
+            binary_http::huffman::huffman_encode_into(b"a\0b", &mut sink).unwrap();
+            let mut dec = [0u8; 32];
+            let (n, flags) = binary_http::huffman::huffman_decode_into_slice_checked(sink.as_slice(), &mut dec).unwrap();
+            assert_eq!((&dec[..n], flags), (b"a\0b".as_slice(), 0));
+            let cfg = SecureConfig::new();
+            for nlen in [1usize, 15, 16, 17, 32, 33] {
+                let mut raw = Vec::from(&b"GET / HTTP/1.1\r\nHost: example.com\r\n"[..]);
+                raw.extend(core::iter::repeat_n(b'a', nlen));
+                raw.extend_from_slice(b": ");
+                raw.extend(core::iter::repeat_n(b'v', nlen));
+                raw.extend_from_slice(b"\r\n\r\n");
+                assert_eq!(binary_http::verify_http1_request_head(&raw, &cfg).unwrap().header_count, 2);
+            }
+            let rare_tchar = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-!#$%&'*+^`|~: ok\tval\x80\r\n\r\n";
+            assert_eq!(binary_http::verify_http1_request_head(rare_tchar, &cfg).unwrap().header_count, 2);
+            let bad_ctl = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long-Header-Name: 0123456789abcdef\x01ok\r\n\r\n";
+            assert_eq!(binary_http::verify_http1_request_head(bad_ctl, &cfg), Err(SecureError::Parse(ParseError::Invalid)));
+            let bad_name_bare_lf = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Bad Name\n\r\n";
+            assert_eq!(binary_http::verify_http1_request_head(bad_name_bare_lf, &cfg), Err(SecureError::BareLineEnding));
         }
     }
     #[test] fn forbidden_trailer_name_41_entry_rfc9110_matcher() {

@@ -8,7 +8,7 @@ pub use crate::sink::write_atomic;
 
 use crate::{
     _swar, bail_if, compact_items, doc_enum, doc_struct, host_valid, http1_status_prefix, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response, parse_content_length, read_le_u64,
-    reject_if_forbidden_underscore, span_bytes, swar_bad_vchar8, tchar_name_valid_no_us,
+    reject_if_forbidden_underscore, span_bytes,
     uri::{bad_pchar, has_non_empty_port, pchar_valid, scheme_valid, swar_bad_path_fast4, swar_bad_path_fast8},
     validate_method, value_control_free, write_http1_head, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, PCHAR_LUT, TE_TOKEN_CHARS,
 };
@@ -338,31 +338,54 @@ compact_items! {
         Err(if truncated_large { SecureError::TooLarge } else { SecureError::Parse(ParseError::Invalid) })
     }
     #[inline(always)]
-    fn find_colon_or_eol_swar(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<usize, SecureError> {
-        while i + 8 <= s.len() {
-            let w = read_le_u64(s, i);
-            let m = _swar::word_has_mask(w, b':') | _swar::word_has_mask(w, b'\r') | _swar::word_has_mask(w, b'\n');
-            if m != 0 {
-                let idx = i + (m.trailing_zeros() >> 3) as usize;
-                if s[idx] == b':' { return Ok(idx); }
-                return Err(if check_eol_at(s, idx, strict_crlf).is_ok() { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding });
-            }
-            i += 8;
-        }
+    fn scan_name_colon_tail(s: &[u8], pos: usize, mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, bool), SecureError> {
+        let (mut has_us, mut name_bad) = (false, false);
         while i < s.len() {
-            if s[i] == b':' { return Ok(i); }
-            if matches!(s[i], b'\r' | b'\n') { return Err(if check_eol_at(s, i, strict_crlf).is_ok() { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding }); }
+            let b = s[i];
+            if b == b':' {
+                bail_if!(name_bad || i == pos, SecureError::MalformedHeaderName);
+                return Ok((i, has_us));
+            }
+            if matches!(b, b'\r' | b'\n') {
+                return Err(if check_eol_at(s, i, strict_crlf).is_ok() { SecureError::MalformedHeaderName } else { SecureError::BareLineEnding });
+            }
+            if b == b'_' { has_us = true; } else if !TE_TOKEN_CHARS[b as usize] { name_bad = true; }
             i += 1;
         }
         Err(if truncated_large { SecureError::TooLarge } else { SecureError::Parse(ParseError::Invalid) })
     }
     #[inline(always)]
-    fn scan_val_eol_swar(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, usize, bool, bool), SecureError> {
+    fn scan_name_colon_simd(s: &[u8], pos: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, bool), SecureError> {
+        let mut i = pos;
+        while i + 16 <= s.len() {
+            let c: &[u8; 16] = s[i..i + 16].try_into().unwrap();
+            let mut bad = [0u8; 16];
+            for k in 0..16 {
+                let b = c[k];
+                let lo = b | 0x20;
+                bad[k] = lo.wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'-');
+            }
+            let bits = u128::from_le_bytes(bad);
+            if bits == 0 { i += 16; continue; }
+            let idx = i + ((bits.trailing_zeros() >> 3) as usize);
+            if s[idx] == b':' {
+                bail_if!(idx == pos, SecureError::MalformedHeaderName);
+                return Ok((idx, false));
+            }
+            return scan_name_colon_tail(s, pos, idx, strict_crlf, truncated_large);
+        }
+        scan_name_colon_tail(s, pos, i, strict_crlf, truncated_large)
+    }
+    #[inline(always)]
+    fn scan_val_eol_simd(s: &[u8], mut i: usize, strict_crlf: bool, truncated_large: bool) -> Result<(usize, usize, bool, bool), SecureError> {
         let mut val_bad = false;
-        while i + 8 <= s.len() {
-            let bad = swar_bad_vchar8(read_le_u64(s, i));
-            if bad == 0 { i += 8; continue; }
-            let idx = i + (bad.trailing_zeros() >> 3) as usize;
+        while i + 16 <= s.len() {
+            let c: &[u8; 16] = s[i..i + 16].try_into().unwrap();
+            let mut bad = [0u8; 16];
+            for k in 0..16 { bad[k] = c[k].wrapping_sub(0x20).saturating_sub(0x5E); }
+            let bits = u128::from_le_bytes(bad);
+            if bits == 0 { i += 16; continue; }
+            let idx = i + ((bits.trailing_zeros() >> 3) as usize);
             let b = s[idx];
             if matches!(b, b'\r' | b'\n') { return check_eol_at(s, idx, strict_crlf).map(|(e, n, cr)| (e, n, cr, val_bad)); }
             if b != b'\t' && b < 0x80 { val_bad = true; }
@@ -403,13 +426,10 @@ compact_items! {
             }
             count += 1;
             bail_if!(count > cfg.max_headers, SecureError::TooLarge);
-            let colon = find_colon_or_eol_swar(head, pos, cfg.strict_crlf, truncated_large)?;
-            let name_bytes = &head[pos..colon];
-            bail_if!(name_bytes.is_empty(), SecureError::MalformedHeaderName);
-            let has_us = tchar_name_valid_no_us(name_bytes)?;
+            let (colon, has_us) = scan_name_colon_simd(head, pos, cfg.strict_crlf, truncated_large)?;
             let mut vs = colon + 1;
             while vs < head.len() && matches!(head[vs], b' ' | b'\t') { vs += 1; }
-            let (eol, next_pos, crlf, val_bad) = scan_val_eol_swar(head, vs, cfg.strict_crlf, truncated_large)?;
+            let (eol, next_pos, crlf, val_bad) = scan_val_eol_simd(head, vs, cfg.strict_crlf, truncated_large)?;
             bail_if!(val_bad, SecureError::Parse(ParseError::Invalid));
             let mut ve = eol;
             while ve > vs && matches!(head[ve - 1], b' ' | b'\t') { ve -= 1; }
