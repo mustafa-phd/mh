@@ -204,10 +204,14 @@ impl DynamicTable {
             let e = self.arena.get_newest_meta(dyn_index)?;
             Some((self.arena.padded_buffer(), e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta))
         }
-        #[inline(always)] fn get_meta_by_tag(&self, tag: u64) -> Option<(usize, ArenaEntry<u8>)> {
-            let abs = tag.checked_sub(1)?;
+        #[inline(always)] fn get_meta_by_tag_nonzero(&self, tag: u64) -> Option<(usize, ArenaEntry<u8>)> {
+            let abs = tag - 1;
             let e = self.arena.get_absolute_meta(abs)?;
             Some((STATIC_TABLE.len() + 1 + (self.arena.insert_count() - 1 - abs) as usize, e))
+        }
+        #[inline(always)] fn get_meta_by_tag(&self, tag: u64) -> Option<(usize, ArenaEntry<u8>)> {
+            if tag == 0 { return None; }
+            self.get_meta_by_tag_nonzero(tag)
         }
         /// Updates `max_size` and evicts oldest entries until `size <= max_size`.
         #[inline] pub fn set_max_size(&mut self, new_max: usize) { self.arena.set_capacity(new_max); }
@@ -540,28 +544,48 @@ impl HpackEncoder {
             let dyn_active = !self.dynamic.is_empty();
             for &(n, v, m) in headers { self.encode_header_stateless(n, v, m, dyn_active, out); }
         }
-        #[inline(always)] fn find_dyn_exact_static(&self, h_exact: usize, static_idx: u8, value: &[u8]) -> Option<usize> {
-            let buf = self.dynamic.arena.buffer();
-            for tag in self.exact_slots.get(h_exact) {
-                if tag == 0 { break; }
-                if let Some((idx, e)) = self.dynamic.get_meta_by_tag(tag) {
-                    if e.meta == static_idx && e.val_len as usize == value.len() && eq_bytes(&buf[e.off as usize + e.name_len as usize..e.off as usize + e.name_len as usize + value.len()], value) { return Some(idx); }
-                }
+        #[cold] #[inline(never)] fn check_dyn_static_tag(&self, buf: &[u8], tag: u64, static_idx: u8, value: &[u8]) -> Option<usize> {
+            let (idx, e) = self.dynamic.get_meta_by_tag_nonzero(tag)?;
+            let vs = (e.off + e.name_len) as usize;
+            (e.meta == static_idx && e.val_len as usize == value.len() && eq_bytes(&buf[vs..vs + value.len()], value)).then_some(idx)
+        }
+        #[cold] #[inline(never)] fn check_dyn_custom_tag(&self, buf: &[u8], tag: u64, name: &[u8], value: &[u8]) -> Option<usize> {
+            let (idx, e) = self.dynamic.get_meta_by_tag_nonzero(tag)?;
+            if e.meta == 0 && e.name_len as usize == name.len() && e.val_len as usize == value.len() {
+                let (start, vs) = (e.off as usize, e.off as usize + name.len());
+                if eq_bytes(&buf[vs..vs + value.len()], value) && eq_bytes(&buf[start..vs], name) { return Some(idx); }
             }
             None
         }
-        #[inline(always)] fn find_dyn_exact_custom(&self, h_exact: usize, name: &[u8], value: &[u8]) -> Option<usize> {
-            let buf = self.dynamic.arena.buffer();
-            for tag in self.exact_slots.get(h_exact) {
-                if tag == 0 { break; }
-                if let Some((idx, e)) = self.dynamic.get_meta_by_tag(tag) {
+        #[inline(always)] fn find_dyn_exact_static_in(&self, buf: &[u8], h_exact: usize, static_idx: u8, value: &[u8]) -> Option<usize> {
+            let [t0, t1] = self.exact_slots.get(h_exact);
+            if t0 != 0 {
+                if let Some((idx, e)) = self.dynamic.get_meta_by_tag_nonzero(t0) {
+                    let vs = (e.off + e.name_len) as usize;
+                    if e.meta == static_idx && e.val_len as usize == value.len() && eq_bytes(&buf[vs..vs + value.len()], value) { return Some(idx); }
+                }
+                if t1 != 0 { return self.check_dyn_static_tag(buf, t1, static_idx, value); }
+            }
+            None
+        }
+        #[inline(always)] fn find_dyn_exact_custom_in(&self, buf: &[u8], h_exact: usize, name: &[u8], value: &[u8]) -> Option<usize> {
+            let [t0, t1] = self.exact_slots.get(h_exact);
+            if t0 != 0 {
+                if let Some((idx, e)) = self.dynamic.get_meta_by_tag_nonzero(t0) {
                     if e.meta == 0 && e.name_len as usize == name.len() && e.val_len as usize == value.len() {
                         let (start, vs) = (e.off as usize, e.off as usize + name.len());
                         if eq_bytes(&buf[vs..vs + value.len()], value) && eq_bytes(&buf[start..vs], name) { return Some(idx); }
                     }
                 }
+                if t1 != 0 { return self.check_dyn_custom_tag(buf, t1, name, value); }
             }
             None
+        }
+        #[inline(always)] fn find_dyn_exact_static(&self, h_exact: usize, static_idx: u8, value: &[u8]) -> Option<usize> {
+            self.find_dyn_exact_static_in(self.dynamic.arena.buffer(), h_exact, static_idx, value)
+        }
+        #[inline(always)] fn find_dyn_exact_custom(&self, h_exact: usize, name: &[u8], value: &[u8]) -> Option<usize> {
+            self.find_dyn_exact_custom_in(self.dynamic.arena.buffer(), h_exact, name, value)
         }
         #[inline(always)] fn find_dyn_name(&self, h_name: usize, name: &[u8]) -> Option<usize> {
             let buf = self.dynamic.arena.buffer();
@@ -645,12 +669,48 @@ impl HpackEncoder {
                 }
             }
         }
+        #[inline(never)] fn encode_warm_dyn(&mut self, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
+            let buf = self.dynamic.arena.buffer();
+            let (mut fast, mut flen, mut idx_pos) = ([0u8; 32], 0usize, 0usize);
+            for &(n, v) in headers {
+                if flen == fast.len() { break; }
+                let byte = match find_static(n, v) {
+                    Some((idx, true)) => 0x80 | (idx as u8),
+                    Some((idx, false)) => {
+                        let he = hash_static_exact(idx as u8, v);
+                        match self.find_dyn_exact_static_in(buf, he, idx as u8, v) {
+                            Some(didx) if didx < 127 => 0x80 | (didx as u8),
+                            _ => break,
+                        }
+                    }
+                    None => {
+                        let he = fast_hash_pair(n, v) as usize;
+                        match self.find_dyn_exact_custom_in(buf, he, n, v) {
+                            Some(didx) if didx < 127 => 0x80 | (didx as u8),
+                            _ => break,
+                        }
+                    }
+                };
+                fast[flen] = byte;
+                flen += 1;
+                idx_pos += 1;
+            }
+            if flen > 0 { out.extend_from_slice(&fast[..flen]); }
+            if idx_pos < headers.len() {
+                for &(n, v) in &headers[idx_pos..] { self.encode_indexed_header(n, v, true, out); }
+            }
+        }
         /// Encodes a slice of `(name, value)` header pairs into `out`.
         pub fn encode_into(&mut self, headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
-            self.flush_pending_size_updates(out);
+            if self.pending_min_size.is_some() { self.flush_pending_size_updates(out); }
+            if self.dynamic.max_size() == 0 {
+                out.reserve(headers.len() * 2);
+                if self.use_huffman { Self::encode_no_dyn::<true>(headers, out); } else { Self::encode_no_dyn::<false>(headers, out); }
+                return;
+            }
+            if !self.dynamic.is_empty() { self.encode_warm_dyn(headers, out); return; }
             out.reserve(headers.len() * 2);
-            if self.dynamic.max_size() == 0 { if self.use_huffman { Self::encode_no_dyn::<true>(headers, out); } else { Self::encode_no_dyn::<false>(headers, out); } return; }
-            let mut dyn_active = !self.dynamic.is_empty();
+            let mut dyn_active = false;
             for &(n, v) in headers {
                 self.encode_indexed_header(n, v, dyn_active, out);
                 if !dyn_active { dyn_active = !self.dynamic.is_empty(); }
