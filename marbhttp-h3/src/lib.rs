@@ -353,17 +353,22 @@ pub mod frame {
             };
             Ok((frame, total))
         }
-        /// Parses a single HTTP/3 frame from `buf`, enforcing `max_payload_len` and rejecting reserved H2 frame types.
-        #[inline(always)] pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
+        #[cold] #[inline(never)] fn parse_h3_request_frame_slow(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
+            let (raw, n1) = decode_varint(buf)?; let (length, n2) = decode_varint(&buf[n1..])?;
+            bail_if!(matches!(raw, 0x02..=0x09 | 0x0d | 0x0f0700 | 0x0f0701), H3Error::FrameUnexpected);
+            let (payload, total) = slice_frame_payload(buf, n1 + n2, length, max_payload_len)?;
+            Ok((match raw { 0x00 => H3Frame::Data { payload }, 0x01 => H3Frame::Headers { encoded_field_section: payload }, frame_type => H3Frame::Unknown { frame_type, payload } }, total))
+        }
+        #[inline(always)] fn parse_h3_frame_fast<const REQ_ONLY: bool>(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> {
             if let Some(&c) = buf.first_chunk::<10>() {
                 let (raw, n1, len_raw) = if c[0] < 64 {
-                    if c[0] > 1 && c[0] <= 0x0d { return parse_h3_frame_other(buf, max_payload_len); }
+                    if c[0] > 1 && c[0] <= 0x0d { return if REQ_ONLY { parse_h3_request_frame_slow(buf, max_payload_len) } else { parse_h3_frame_other(buf, max_payload_len) }; }
                     (c[0] as u64, 1usize, u64::from_be_bytes([c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]]))
                 } else if c[0] < 0x80 {
                     let v = (u16::from_be_bytes([c[0], c[1]]) & 0x3fff) as u64;
-                    if v <= 0x0d { return parse_h3_frame_other(buf, max_payload_len); }
+                    if v <= 0x0d { return if REQ_ONLY { parse_h3_request_frame_slow(buf, max_payload_len) } else { parse_h3_frame_other(buf, max_payload_len) }; }
                     (v, 2usize, u64::from_be_bytes([c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]]))
-                } else { return parse_h3_frame_other(buf, max_payload_len); };
+                } else { return if REQ_ONLY { parse_h3_request_frame_slow(buf, max_payload_len) } else { parse_h3_frame_other(buf, max_payload_len) }; };
                 let n2 = 1usize << (len_raw >> 62);
                 let payload_len = ((len_raw & 0x3fff_ffff_ffff_ffff) >> (64 - (n2 << 3))) as usize;
                 let hdr_len = n1 + n2;
@@ -371,8 +376,11 @@ pub mod frame {
                 let (total, payload) = (hdr_len + payload_len, &buf[hdr_len..hdr_len + payload_len]);
                 return Ok((match raw { 0 => H3Frame::Data { payload }, 1 => H3Frame::Headers { encoded_field_section: payload }, _ => H3Frame::Unknown { frame_type: raw, payload } }, total));
             }
-            parse_h3_frame_other(buf, max_payload_len)
+            if REQ_ONLY { parse_h3_request_frame_slow(buf, max_payload_len) } else { parse_h3_frame_other(buf, max_payload_len) }
         }
+        #[inline(always)] pub(crate) fn parse_h3_request_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> { parse_h3_frame_fast::<true>(buf, max_payload_len) }
+        /// Parses a single HTTP/3 frame from `buf`, enforcing `max_payload_len` and rejecting reserved H2 frame types.
+        #[inline(always)] pub fn parse_h3_frame(buf: &[u8], max_payload_len: usize) -> Result<(H3Frame<'_>, usize), H3Error> { parse_h3_frame_fast::<false>(buf, max_payload_len) }
         #[inline] fn encode_raw_frame<S: ByteSink + ?Sized>(frame_type: H3FrameType, payload: &[u8], out: &mut S) -> Result<(), H3Error> { H3FrameHeader { frame_type, length: payload.len() as u64 }.encode(out)?; out.try_extend_from_slice(payload)?; Ok(()) }
         #[inline] fn encode_varint_prefixed_frame<S: ByteSink + ?Sized>(frame_type: H3FrameType, id: u64, tail: &[u8], out: &mut S) -> Result<(), H3Error> {
             let mut tmp = [0u8; 8]; let n = encode_varint(id, &mut tmp)?;
