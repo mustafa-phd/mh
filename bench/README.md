@@ -17,7 +17,7 @@ cargo run --release --bin h2bench -p bench -- --json
 cargo run --release --bin h3bench -p bench -- --tsv
 ```
 
-`competitors` benchmarks `marb-normal`, `marb-lazy`, `marb-lazy+Host`, and `marb-secure` directly against both dedicated HTTP parsers (`httparse`, `ntex-httparse`, `http-range-header`) and idiomatic zero-copy Rust parser combinators (`nom`, `winnow`, `pest`, `chumsky` implemented in `bench/src/parser_competitors.rs` + `bench/src/http1_request.pest`) on the exact same 8 HTTP/1.1 request workloads (`tiny`, `small`, `med`, `b430`, `browser`, `pico`, `hdr40`, `big`). Unit tests in `bench/src/parser_competitors.rs` verify full parity (method, target, version, header count, consumed bytes, and malformed-request rejection) across all 4 parser combinators.
+`competitors` benchmarks `marb-normal`, `marb-lazy`, `marb-lazy+Host`, and `marb-secure` directly against both dedicated HTTP parsers (`httparse`, `ntex-httparse`, `http-range-header`) and idiomatic zero-copy Rust parser combinators (`nom`, `winnow`, `pest`, `chumsky` implemented in `bench/src/parser_competitors.rs` + `bench/src/http1_request.pest`) on the exact same 8 HTTP/1.1 request workloads (`tiny`, `small`, `med`, `b430`, `browser`, `pico`, `hdr40`, `big`), RFC 9110 Range headers, and RFC 3986 URI/authority forms. Unit tests in `bench/src/parser_competitors.rs` verify full parity (method, target, version, header count, consumed bytes, malformed-request rejection, Range specs, and URI/authority forms) across all 4 parser combinators.
 
 `competitors` also supports:
 - `--export-payloads <dir>`: writes the exact 8 HTTP/1.x request head payloads (`head_*.bin`), 2 trailer-free chunked payloads (`chunk_small.bin`, `chunk_large.bin`), and `manifest.tsv` to `<dir>`.

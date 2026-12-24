@@ -9,7 +9,6 @@ use std::time::Duration;
 use marbhttp_body::{decode_chunked_with, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Step};
 use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig, SecureBodyDecoder, SecureChunkedDecoder, SecureClDecoder, SecureCloseDelimitedDecoder};
 
-pub mod combinators;
 pub mod parser_competitors;
 pub mod timing;
 pub use timing::{bench_ns_per_iter, median};

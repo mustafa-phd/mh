@@ -87,6 +87,108 @@ pub fn bench_nom(input: &[u8]) -> usize {
     })
 }
 
+#[inline]
+pub fn parse_nom_uri(input: &[u8]) -> usize {
+    use nom::bytes::complete::{tag, take_while, take_while1};
+    use nom::combinator::opt;
+    use nom::IResult;
+    use nom::Parser as _;
+
+    type AuthParts<'a> = (&'a [u8], Option<&'a [u8]>);
+
+    fn parse_auth(i: &[u8]) -> IResult<&[u8], AuthParts<'_>> {
+        let (i, _) = opt((take_while1(|b: u8| !matches!(b, b'@' | b'/' | b'?' | b'#' | b' ' | b'\r' | b'\n')), tag(&b"@"[..]))).parse(i)?;
+        let (i, host) = if i.first() == Some(&b'[') {
+            let (i, _) = tag(&b"["[..]).parse(i)?;
+            let (i, h) = take_while1(|b: u8| b != b']' && b != b'\r' && b != b'\n').parse(i)?;
+            let (i, _) = tag(&b"]"[..]).parse(i)?;
+            (i, h)
+        } else {
+            take_while1(|b: u8| !matches!(b, b'/' | b'?' | b'#' | b':' | b'@' | b' ' | b'\r' | b'\n')).parse(i)?
+        };
+        let (i, port) = opt((tag(&b":"[..]), take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?;
+        Ok((i, (host, port.map(|(_, p)| p))))
+    }
+
+    let res: IResult<&[u8], usize> = (|| {
+        if input == b"*" {
+            return Ok((&[][..], 1));
+        }
+        if input.first() == Some(&b'/') {
+            let (i, path) = take_while1(|b: u8| !matches!(b, b'?' | b'#' | b' ' | b'\r' | b'\n')).parse(input)?;
+            let (i, query) = opt((tag(&b"?"[..]), take_while(|b: u8| !matches!(b, b'#' | b' ' | b'\r' | b'\n')))).parse(i)?;
+            if !i.is_empty() {
+                return Err(nom::Err::Error(nom::error::Error::new(i, nom::error::ErrorKind::Eof)));
+            }
+            let _ = black_box((path, query));
+            return Ok((i, input.len()));
+        }
+        if let Ok((i, (scheme, _))) = (take_while1::<_, _, nom::error::Error<&[u8]>>(|b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')), tag::<_, _, nom::error::Error<&[u8]>>(&b"://"[..])).parse(input)
+        {
+            let (i, auth) = parse_auth(i)?;
+            let (i, path) = take_while(|b: u8| !matches!(b, b'?' | b'#' | b' ' | b'\r' | b'\n')).parse(i)?;
+            let (i, query) = opt((tag(&b"?"[..]), take_while(|b: u8| !matches!(b, b'#' | b' ' | b'\r' | b'\n')))).parse(i)?;
+            if !i.is_empty() {
+                return Err(nom::Err::Error(nom::error::Error::new(i, nom::error::ErrorKind::Eof)));
+            }
+            let _ = black_box((scheme, auth, path, query));
+            return Ok((i, input.len()));
+        }
+        let (i, auth) = parse_auth(input)?;
+        if !i.is_empty() {
+            return Err(nom::Err::Error(nom::error::Error::new(i, nom::error::ErrorKind::Eof)));
+        }
+        let _ = black_box(auth);
+        Ok((i, input.len()))
+    })();
+
+    res.map_or(0, |(_, n)| n)
+}
+
+#[inline]
+pub fn parse_nom_range(input: &[u8]) -> usize {
+    use nom::bytes::complete::{tag, take_while, take_while1};
+    use nom::combinator::opt;
+    use nom::IResult;
+    use nom::Parser as _;
+
+    fn parse_spec(i: &[u8]) -> IResult<&[u8], (Option<u64>, Option<u64>)> {
+        let (i, start) = opt(take_while1(|b: u8| b.is_ascii_digit())).parse(i)?;
+        let (i, _) = tag(&b"-"[..]).parse(i)?;
+        let (i, end) = opt(take_while1(|b: u8| b.is_ascii_digit())).parse(i)?;
+        if start.is_none() && end.is_none() {
+            return Err(nom::Err::Error(nom::error::Error::new(i, nom::error::ErrorKind::Digit)));
+        }
+        let s = start.and_then(|d| std::str::from_utf8(d).ok()?.parse::<u64>().ok());
+        let e = end.and_then(|d| std::str::from_utf8(d).ok()?.parse::<u64>().ok());
+        Ok((i, (s, e)))
+    }
+
+    let res: IResult<&[u8], usize> = (|| {
+        let (mut i, _) = tag(&b"bytes="[..]).parse(input)?;
+        let mut count = 0usize;
+        loop {
+            let (next, spec) = parse_spec(i)?;
+            let _ = black_box(spec);
+            count += 1;
+            i = next;
+            let (next, _) = take_while(is_ows).parse(i)?;
+            if let Ok((after_comma, _)) = tag::<_, _, nom::error::Error<&[u8]>>(&b","[..]).parse(next) {
+                let (after_ws, _) = take_while(is_ows).parse(after_comma)?;
+                i = after_ws;
+            } else {
+                if !next.is_empty() {
+                    return Err(nom::Err::Error(nom::error::Error::new(next, nom::error::ErrorKind::Eof)));
+                }
+                break;
+            }
+        }
+        Ok((i, count))
+    })();
+
+    res.map_or(0, |(_, n)| n)
+}
+
 // ---------------------------------------------------------------------------
 // 2. winnow 1.0 (zero-copy byte combinators, zero heap allocations)
 // ---------------------------------------------------------------------------
@@ -136,6 +238,101 @@ pub fn bench_winnow(input: &[u8]) -> usize {
         let _ = black_box((r.method, r.target, r.version));
         r.consumed + r.header_count
     })
+}
+
+#[inline]
+pub fn parse_winnow_uri(mut input: &[u8]) -> usize {
+    use winnow::combinator::opt;
+    use winnow::error::EmptyError;
+    use winnow::token::{literal, take_while};
+    use winnow::Parser as _;
+
+    fn parse_auth<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>), EmptyError> {
+        let _ = opt((take_while(1.., |b: u8| !matches!(b, b'@' | b'/' | b'?' | b'#' | b' ' | b'\r' | b'\n')), literal(b"@".as_slice()))).parse_next(input)?;
+        let host = if input.first() == Some(&b'[') {
+            literal(b"[".as_slice()).parse_next(input)?;
+            let h = take_while(1.., |b: u8| b != b']' && b != b'\r' && b != b'\n').parse_next(input)?;
+            literal(b"]".as_slice()).parse_next(input)?;
+            h
+        } else {
+            take_while(1.., |b: u8| !matches!(b, b'/' | b'?' | b'#' | b':' | b'@' | b' ' | b'\r' | b'\n')).parse_next(input)?
+        };
+        let port = opt((literal(b":".as_slice()), take_while(1.., |b: u8| b.is_ascii_digit()))).parse_next(input)?;
+        Ok((host, port.map(|(_, p)| p)))
+    }
+
+    let full_len = input.len();
+    let res: Result<usize, EmptyError> = (|| {
+        if input == b"*" {
+            return Ok(1);
+        }
+        if input.first() == Some(&b'/') {
+            let path = take_while(1.., |b: u8| !matches!(b, b'?' | b'#' | b' ' | b'\r' | b'\n')).parse_next(&mut input)?;
+            let query = opt((literal(b"?".as_slice()), take_while(0.., |b: u8| !matches!(b, b'#' | b' ' | b'\r' | b'\n')))).parse_next(&mut input)?;
+            if !input.is_empty() {
+                return Err(EmptyError);
+            }
+            let _ = black_box((path, query));
+            return Ok(full_len);
+        }
+        let mut probe = input;
+        if let Ok((scheme, _)) = (take_while::<_, _, EmptyError>(1.., |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')), literal(b"://".as_slice())).parse_next(&mut probe) {
+            input = probe;
+            let auth = parse_auth(&mut input)?;
+            let path = take_while(0.., |b: u8| !matches!(b, b'?' | b'#' | b' ' | b'\r' | b'\n')).parse_next(&mut input)?;
+            let query = opt((literal(b"?".as_slice()), take_while(0.., |b: u8| !matches!(b, b'#' | b' ' | b'\r' | b'\n')))).parse_next(&mut input)?;
+            if !input.is_empty() {
+                return Err(EmptyError);
+            }
+            let _ = black_box((scheme, auth, path, query));
+            return Ok(full_len);
+        }
+        let auth = parse_auth(&mut input)?;
+        if !input.is_empty() {
+            return Err(EmptyError);
+        }
+        let _ = black_box(auth);
+        Ok(full_len)
+    })();
+
+    res.unwrap_or(0)
+}
+
+#[inline]
+pub fn parse_winnow_range(mut input: &[u8]) -> usize {
+    use winnow::combinator::opt;
+    use winnow::error::EmptyError;
+    use winnow::token::{literal, take_while};
+    use winnow::Parser as _;
+
+    let res: Result<usize, EmptyError> = (|| {
+        literal(b"bytes=".as_slice()).parse_next(&mut input)?;
+        let mut count = 0usize;
+        loop {
+            let start = opt(take_while(1.., |b: u8| b.is_ascii_digit())).parse_next(&mut input)?;
+            literal(b"-".as_slice()).parse_next(&mut input)?;
+            let end = opt(take_while(1.., |b: u8| b.is_ascii_digit())).parse_next(&mut input)?;
+            if start.is_none() && end.is_none() {
+                return Err(EmptyError);
+            }
+            let s = start.and_then(|d| std::str::from_utf8(d).ok()?.parse::<u64>().ok());
+            let e = end.and_then(|d| std::str::from_utf8(d).ok()?.parse::<u64>().ok());
+            let _ = black_box((s, e));
+            count += 1;
+            take_while(0.., is_ows).parse_next(&mut input)?;
+            if literal::<_, _, EmptyError>(b",".as_slice()).parse_next(&mut input).is_ok() {
+                take_while(0.., is_ows).parse_next(&mut input)?;
+            } else {
+                if !input.is_empty() {
+                    return Err(EmptyError);
+                }
+                break;
+            }
+        }
+        Ok(count)
+    })();
+
+    res.unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +385,32 @@ pub fn bench_pest(input: &[u8]) -> usize {
     })
 }
 
+#[inline]
+pub fn parse_pest_uri(input: &[u8]) -> usize {
+    let Ok(text) = std::str::from_utf8(input) else { return 0 };
+    match Http1PestParser::parse(Rule::uri_ref, text) {
+        Ok(pairs) => {
+            let _ = black_box(pairs);
+            input.len()
+        }
+        Err(_) => 0,
+    }
+}
+
+#[inline]
+pub fn parse_pest_range(input: &[u8]) -> usize {
+    let Ok(text) = std::str::from_utf8(input) else { return 0 };
+    let Ok(mut pairs) = Http1PestParser::parse(Rule::range_header, text) else { return 0 };
+    let Some(hdr) = pairs.next() else { return 0 };
+    let mut count = 0usize;
+    for inner in hdr.into_inner() {
+        if inner.as_rule() == Rule::range_spec {
+            count += 1;
+        }
+    }
+    count
+}
+
 // ---------------------------------------------------------------------------
 // 4. chumsky 0.12 (zero-copy byte-slice combinators, pre-built parser)
 // ---------------------------------------------------------------------------
@@ -232,6 +455,69 @@ where
         let _ = black_box((r.method, r.target, r.version));
         r.consumed + r.header_count
     })
+}
+
+pub fn chumsky_uri_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
+    let userinfo = any().filter(|&b: &u8| !matches!(b, b'@' | b'/' | b'?' | b'#' | b' ' | b'\r' | b'\n')).repeated().at_least(1).to_slice().then_ignore(just(b'@'));
+    let ipv6 = just(b'[').ignore_then(any().filter(|&b: &u8| b != b']' && b != b'\r' && b != b'\n').repeated().at_least(1).to_slice()).then_ignore(just(b']'));
+    let reg_host = any().filter(|&b: &u8| !matches!(b, b'/' | b'?' | b'#' | b':' | b'@' | b' ' | b'\r' | b'\n')).repeated().at_least(1).to_slice();
+    let port = just(b':').ignore_then(any().filter(|b: &u8| b.is_ascii_digit()).repeated().at_least(1).to_slice());
+    let authority = userinfo.or_not().then(ipv6.or(reg_host)).then(port.or_not()).to_slice();
+
+    let scheme = any().filter(|b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')).repeated().at_least(1).to_slice();
+    let path = any().filter(|&b: &u8| !matches!(b, b'?' | b'#' | b' ' | b'\r' | b'\n')).repeated().to_slice();
+    let query = just(b'?').ignore_then(any().filter(|&b: &u8| !matches!(b, b'#' | b' ' | b'\r' | b'\n')).repeated().to_slice());
+
+    let abs = scheme.then_ignore(just(b"://")).then(authority).then(path).then(query.or_not()).to_slice();
+    let origin = just(b'/').then(path).then(query.or_not()).to_slice();
+    let asterisk = just(b"*").to_slice();
+
+    abs.or(origin).or(asterisk).or(authority).then_ignore(end()).map(<[u8]>::len)
+}
+
+#[inline]
+pub fn parse_chumsky_uri_with<'a, P>(parser: &P, input: &'a [u8]) -> usize
+where
+    P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>,
+{
+    parser.parse(input).into_output().unwrap_or(0)
+}
+
+#[inline]
+pub fn parse_chumsky_uri(input: &[u8]) -> usize {
+    let parser = chumsky_uri_parser();
+    parse_chumsky_uri_with(&parser, input)
+}
+
+pub fn chumsky_range_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
+    let digits = any().filter(|b: &u8| b.is_ascii_digit()).repeated().at_least(1).to_slice();
+    let ows = any().filter(|&b: &u8| is_ows(b)).repeated();
+    let spec_full = digits.then_ignore(just(b'-')).then(digits.or_not()).map(|(s, e)| {
+        let _ = black_box((s, e));
+        1usize
+    });
+    let spec_suffix = just(b'-').ignore_then(digits).map(|e| {
+        let _ = black_box(e);
+        1usize
+    });
+    let spec = spec_full.or(spec_suffix);
+    let sep = ows.then_ignore(just(b',')).then_ignore(ows);
+
+    just(b"bytes=").ignore_then(spec.then(sep.ignore_then(spec).repeated().count())).then_ignore(end()).map(|(first, rest)| first + rest)
+}
+
+#[inline]
+pub fn parse_chumsky_range_with<'a, P>(parser: &P, input: &'a [u8]) -> usize
+where
+    P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>,
+{
+    parser.parse(input).into_output().unwrap_or(0)
+}
+
+#[inline]
+pub fn parse_chumsky_range(input: &[u8]) -> usize {
+    let parser = chumsky_range_parser();
+    parse_chumsky_range_with(&parser, input)
 }
 
 #[cfg(test)]
@@ -285,5 +571,33 @@ mod tests {
             assert!(parse_pest(bad).is_none(), "pest unexpectedly accepted {:?}", String::from_utf8_lossy(bad));
             assert!(parse_chumsky_with(&chumsky_parser, bad).is_none(), "chumsky unexpectedly accepted {:?}", String::from_utf8_lossy(bad));
         }
+    }
+
+    #[test]
+    fn all_parser_combinators_match_marbhttp_on_uri_cases() {
+        let chumsky_uri = chumsky_uri_parser();
+        let cases: &[&[u8]] = &[b"/v1/items/42?sort=desc&limit=50", b"https://api.example.com:8443/v1/items?a=1&b=2", b"http://[2001:db8::1]:8080/health?check=full", b"cdn.example.com:443", b"*"];
+        for &uri in cases {
+            assert!(marbhttp_header_secure::uri::parse_target_bytes(uri).is_ok());
+            assert_eq!(parse_nom_uri(uri), uri.len(), "nom uri");
+            assert_eq!(parse_winnow_uri(uri), uri.len(), "winnow uri");
+            assert_eq!(parse_pest_uri(uri), uri.len(), "pest uri");
+            assert_eq!(parse_chumsky_uri_with(&chumsky_uri, uri), uri.len(), "chumsky uri");
+            assert_eq!(parse_chumsky_uri(uri), uri.len(), "chumsky uri direct");
+        }
+    }
+
+    #[test]
+    fn all_parser_combinators_match_marbhttp_on_range_header() {
+        let chumsky_range = chumsky_range_parser();
+        let val = b"bytes=0-499, 500-999, 1000-1499";
+        let mut specs = [marbhttp_header::range::ByteRangeSpec::From(0); 8];
+        let expected = marbhttp_header::range::parse_byte_ranges_into(val, &mut specs).unwrap();
+        assert_eq!(expected, 3);
+        assert_eq!(parse_nom_range(val), expected);
+        assert_eq!(parse_winnow_range(val), expected);
+        assert_eq!(parse_pest_range(val), expected);
+        assert_eq!(parse_chumsky_range_with(&chumsky_range, val), expected);
+        assert_eq!(parse_chumsky_range(val), expected);
     }
 }

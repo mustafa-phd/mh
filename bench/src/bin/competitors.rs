@@ -2,8 +2,10 @@ use std::hint::black_box;
 use std::io::Write as _;
 use std::time::Duration;
 
-use bench::combinators::{parse_chumsky_range, parse_chumsky_uri, parse_nom_range, parse_nom_uri, parse_pest_range, parse_pest_uri, parse_winnow_range, parse_winnow_uri};
-use bench::parser_competitors::{bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser};
+use bench::parser_competitors::{
+    bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser, chumsky_range_parser, chumsky_uri_parser, parse_chumsky_range_with, parse_chumsky_uri_with, parse_nom_range, parse_nom_uri,
+    parse_pest_range, parse_pest_uri, parse_winnow_range, parse_winnow_uri,
+};
 use bench::{
     baseline_usage_options, bench_ns_per_iter, build_chunked_payload, build_chunked_payload_with_trailers, build_http_request_payloads, die_arg, eager_chunked_len as eager_c, eager_secure_chunked_len as eager_sc,
     export_manifest_payloads, finish_or_exit, gib_per_sec, items, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, parse_proto_args, preload_baseline, run_step_full,
@@ -213,16 +215,18 @@ items! {
             rb("httparse+range", rl, rf, || hp_range(black_box(rreq))),
         ];
         sink.u(["range", "range-req", "range/range-req", &format!("Range Request Parsing ({rl}B)"), "marb-norm+range"], rl, &req_rows);
+        let chumsky_range_p = chumsky_range_parser();
         let val_rows = [
             rb("marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))),
             rb("http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| x.len())),
             rb("nom-range", rvl, rf, || parse_nom_range(black_box(rval.as_bytes()))),
             rb("winnow-range", rvl, rf, || parse_winnow_range(black_box(rval.as_bytes()))),
             rb("pest-range", rvl, rf, || parse_pest_range(black_box(rval.as_bytes()))),
-            rb("chumsky-range", rvl, rf, || parse_chumsky_range(black_box(rval.as_bytes()))),
+            rb("chumsky-range", rvl, rf, || parse_chumsky_range_with(&chumsky_range_p, black_box(rval.as_bytes()))),
         ];
         sink.u(["range", "range-val", "range/range-val", &format!("Range Header Value Parsing ({rvl}B)"), "marb-range"], rvl, &val_rows);
         if mode == Mode::Md { println!("\n## 6. URI / Authority Parsing (marbhttp vs nom / winnow / pest / chumsky)"); }
+        let chumsky_uri_p = chumsky_uri_parser();
         let uri_cases: [(&str, &[u8]); 3] = [
             ("uri-origin", b"/v1/items/42?sort=desc&limit=50"),
             ("uri-abs", b"https://api.example.com:8443/v1/items?a=1&b=2"),
@@ -231,13 +235,13 @@ items! {
         for (ulbl, ubytes) in uri_cases {
             let ul = ubytes.len();
             assert!(marbhttp_header_secure::uri::parse_target_bytes(ubytes).is_ok());
-            assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_uri(ubytes)), (ul, ul, ul, ul), "{ulbl}");
+            assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_uri_with(&chumsky_uri_p, ubytes)), (ul, ul, ul, ul), "{ulbl}");
             let urows = [
                 rb("marb-uri", ul, g, || usize::from(marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).is_ok()) * ul),
                 rb("nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))),
                 rb("winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))),
                 rb("pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))),
-                rb("chumsky-uri", ul, rf, || parse_chumsky_uri(black_box(ubytes))),
+                rb("chumsky-uri", ul, rf, || parse_chumsky_uri_with(&chumsky_uri_p, black_box(ubytes))),
             ];
             sink.u(["uri", ulbl, &format!("uri/{ulbl}"), &format!("{ulbl} ({ul}B)"), "marb-uri"], ul, &urows);
         }
