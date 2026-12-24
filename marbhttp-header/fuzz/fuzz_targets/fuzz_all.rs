@@ -258,7 +258,7 @@ def_items! {
                 let _ = bt.query_pairs(data).count();
             }
             if let Ok(pq) = uri::parse_path_and_query(data, sp) {
-                assert!(!pq.path_slice(data).is_empty());
+                assert!(!data.is_empty() && pq.query_slice(data).map_or_else(|| pq.path_slice(data) == data, |q| pq.path_slice(data).len() + 1 + q.len() == data.len()));
                 let _ = pq.query_pairs(data).count();
             }
         }

@@ -1780,3 +1780,15 @@ fn wave16_o1_cold_queues_h2c_extra_hops_fairness_antithrash_and_bdp() {
     assert!(bdp_srv.set_conn_recv_window_target(262_144, &mut wire).unwrap() > 0);
     assert_eq!(bdp_srv.config().initial_connection_window_size, 262_144);
 }
+
+#[test]
+fn hpack_empty_dynamic_entry_indexed_fast_path() {
+    // Literal with incremental indexing (name="", value=""): 0x40, 0x00, 0x00,
+    // followed by indexed header field referencing dynamic index 62 (0x80 | 62 = 0xBE).
+    let mut dec = HpackDecoder::default();
+    let got = decode_vec(&mut dec, &[0x40, 0x00, 0x00, 0xBE]);
+    assert_eq!(got, vec![(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]);
+    assert_eq!((dec.dynamic_table().len(), dec.dynamic_table().size()), (1, HPACK_ENTRY_OVERHEAD));
+    // Re-referencing the sole empty dynamic entry in a fresh block also exercises the indexed fast path.
+    assert_eq!(decode_vec(&mut dec, &[0xBE, 0xBE]), vec![(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]);
+}
