@@ -289,6 +289,43 @@ static void cleanup_enc_ctx(void *vctx) {
     }
 }
 
+static size_t decode_and_validate_once(void *vctx) {
+    Nghttp2Ctx *ctx = (Nghttp2Ctx *)vctx;
+    const uint8_t *in = ctx->buf;
+    size_t inlen = ctx->len;
+    size_t acc = 0;
+    size_t hdrs = 0;
+
+    for (;;) {
+        nghttp2_nv nv;
+        int inflate_flags = 0;
+        ssize_t rv = nghttp2_hd_inflate_hd2(ctx->inflater, &nv, &inflate_flags, in, inlen, 1);
+        if (rv < 0) {
+            return 0;
+        }
+        in += (size_t)rv;
+        inlen -= (size_t)rv;
+        if (inflate_flags & NGHTTP2_HD_INFLATE_EMIT) {
+            if (!nghttp2_check_header_name(nv.name, nv.namelen) || !nghttp2_check_header_value(nv.value, nv.valuelen)) {
+                return 0;
+            }
+            acc += nv.namelen + nv.valuelen;
+            hdrs++;
+        }
+        if (inflate_flags & NGHTTP2_HD_INFLATE_FINAL) {
+            nghttp2_hd_inflate_end_headers(ctx->inflater);
+            break;
+        }
+        if (rv == 0 && inlen == 0) {
+            break;
+        }
+    }
+    if (ctx->expected_count != 0 && hdrs != ctx->expected_count) {
+        return 0;
+    }
+    return acc;
+}
+
 int main(int argc, char **argv) {
     BenchPayload payloads[BENCH_MAX_PAYLOADS];
     size_t count = 0;
@@ -302,15 +339,16 @@ int main(int argc, char **argv) {
     memset(&ctx, 0, sizeof(ctx));
     rc = bench_run_codec_suite_loaded(payloads, count, "h2", "nghttp2", init_ctx, NULL, bind_payload, decode_once, cleanup_ctx, &ctx);
     if (rc == 0) {
+        Nghttp2Ctx vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        rc = bench_run_loaded_payloads(payloads, count, "h2-validate", "hpack_validate", "h2", "nghttp2", init_ctx, NULL, bind_payload, decode_and_validate_once, cleanup_ctx, &vctx);
+    }
+    if (rc == 0) {
         Nghttp2EncCtx ectx;
         memset(&ectx, 0, sizeof(ectx));
         rc = bench_run_loaded_payloads(payloads, count, "h2-encode", NULL, "h2", "nghttp2", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
     }
-    if (rc == 0) {
-        Nghttp2FrameCtx fctx;
-        memset(&fctx, 0, sizeof(fctx));
-        rc = bench_run_named_payload_loaded(payloads, count, "h2-frame", "h2-frame-decode", "h2", "nghttp2", init_frame_ctx, bind_frame_payload, decode_frames_once, cleanup_frame_ctx, &fctx);
-    }
+    /* Note: nghttp2_session_mem_recv2() is stateful (session resets + HPACK inflation), so it is excluded from stateless h2-frame-decode. */
     if (rc == 0) {
         Nghttp2FrameCtx cctx;
         memset(&cctx, 0, sizeof(cctx));

@@ -117,10 +117,21 @@ items! {
         r.run("hpack_encode_warm_dyn", "hpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_buf.clear(); enc_dyn.encode_into(black_box(REQ_HEADERS), &mut enc_buf); enc_buf.len() });
         let (sec_cfg, h2_cfg) = (SecureConfig::new(), H2Config::new());
         r.run("hpack_validate", "hpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || { dec_lit.decode_into(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); let h = validate_h2_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.content_length.unwrap_or(0) as usize });
+        let e2e_cfg = h2_cfg.with_max_concurrent_streams(256);
+        let (mut e2e_conn, mut e2e_wire, data_off, mut e2e_iters, mut e2e_sid) = (H2Connection::new(e2e_cfg), p.stream_wire.clone(), 9 + p.lit_block.len(), 0usize, 1u32);
         r.run("e2e_h2_conn", "e2e H2Connection (HEADERS+HPACK+sec+DATA)", p.stream_wire.len(), 1, || {
-            let mut conn = H2Connection::new(h2_cfg);
-            let (ev1, n1) = conn.feed_frame(black_box(&p.stream_wire)).unwrap();
-            let (ev2, n2) = conn.feed_frame(black_box(&p.stream_wire[n1..])).unwrap();
+            if e2e_iters >= 256 {
+                e2e_conn = H2Connection::new(e2e_cfg);
+                e2e_iters = 0;
+                e2e_sid = 1;
+            }
+            let sid_bytes = (e2e_sid & 0x7fff_ffff).to_be_bytes();
+            e2e_wire[5..9].copy_from_slice(&sid_bytes);
+            e2e_wire[data_off + 5..data_off + 9].copy_from_slice(&sid_bytes);
+            e2e_sid += 2;
+            e2e_iters += 1;
+            let (ev1, n1) = e2e_conn.feed_frame(black_box(&e2e_wire)).unwrap();
+            let (ev2, n2) = e2e_conn.feed_frame(black_box(&e2e_wire[n1..])).unwrap();
             match (ev1, ev2) { (H2Event::RequestHeaders { head, .. }, H2Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() }
         });
         r.run("h2_stress_multistream", "stress 8-stream interleaved H2Connection", p.stress_wire.len(), 1, || run_stress_conn(black_box(&p.stress_wire), h2_cfg));
@@ -134,6 +145,7 @@ items! {
             ("h2", "hpack_static", "h2_hpack_static.bin", &p.indexed_block, None, 6),
             ("h2", "hpack_literal_huffman", "h2_hpack_literal_huffman.bin", &p.lit_block, None, REQ_HEADERS.len()),
             ("h2", "hpack_warm_dyn", "h2_hpack_warm_dyn.bin", &p.dyn_block, Some(&p.warm_init), REQ_HEADERS.len()),
+            ("h2-validate", "hpack_validate", "h2_hpack_validate.bin", &p.lit_block, None, REQ_HEADERS.len()),
             ("h2-encode", "hpack_encode_literal_huffman", "h2_hpack_encode_lit.bin", &p.req_headers_kv, None, REQ_HEADERS.len()),
             ("h2-encode", "hpack_encode_warm_dyn", "h2_hpack_encode_dyn.bin", &p.req_headers_kv, Some(&p.req_headers_kv), REQ_HEADERS.len()),
             ("h2-frame", "h2-frame-decode", "h2_frame_decode.bin", &p.frame_seq_wire, None, 4),
@@ -155,8 +167,8 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("marb_h2_export_{}", std::process::id()));
             export_h2_payloads(&dir, &H2Payloads::build()).unwrap();
             let man = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
-            assert!(man.contains("hpack-decode-req") && man.contains("hpack_warm_dyn") && man.contains("h2-frame-decode"));
-            assert!(dir.join("h2_hpack_decode_req.bin.init").exists() && dir.join("h2_hpack_warm_dyn.bin.init").exists());
+            assert!(man.contains("hpack-decode-req") && man.contains("hpack_warm_dyn") && man.contains("hpack_validate") && man.contains("h2-frame-decode"));
+            assert!(dir.join("h2_hpack_decode_req.bin.init").exists() && dir.join("h2_hpack_warm_dyn.bin.init").exists() && dir.join("h2_hpack_validate.bin").exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
         #[test] fn h2bench_records_required_keys_and_valid_json() {

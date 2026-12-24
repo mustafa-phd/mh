@@ -94,6 +94,7 @@ items! {
         r.banner("marbhttp-h3 benchmark (zero external runtime deps, #![forbid(unsafe_code)])", 98);
         let (sec_cfg, mut scratch, mut dec_sec12) = (SecureConfig::new(), QpackScratch::new(), QpackDecoder::new(4096, 0));
         r.run("marb-h3-qpack-req-secure", "marb-h3-qpack-req-secure (12 hdrs + RFC9114)", p.secure_12_block.len(), 1, || { dec_sec12.decode_field_section(black_box(&p.secure_12_block), &mut scratch, 65_536).unwrap(); let h = validate_h3_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.regular_start });
+        r.run("qpack_req_secure_raw", "qpack_req_secure_raw (12 hdrs raw QPACK)", p.secure_12_block.len(), 1, || { dec_sec12.decode_field_section(black_box(&p.secure_12_block), &mut scratch, 65_536).unwrap(); scratch.buffer().len() });
         r.run("marb-h3-frame-data-large", "marb-h3-frame-data-large (DATA+HDR+GREASE)", p.frame_data_large_wire.len(), 1, || demux_h3_frame_stream(black_box(&p.frame_data_large_wire)));
         let (vi_slice, mut enc_pkt_buf) = (&p.vi_buf[..p.vi_len], Vec::with_capacity(64));
         r.run("quic_varint_decode", "quic varint decode (4B)", p.vi_len, 1, || { let (v, n) = decode_varint(black_box(vi_slice)).unwrap(); (v as usize) + n });
@@ -115,10 +116,17 @@ items! {
         r.run("qpack_encode_warm_dyn", "qpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_dyn.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, None); enc_out.len() });
         r.run("qpack_validate", "qpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || { dec_lit.decode_field_section(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); let h = validate_h3_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.content_length.unwrap_or(0) as usize });
         let h3_cfg = H3Config::new();
+        let e2e_cfg = h3_cfg.with_max_concurrent_streams(256);
+        let (mut e2e_conn, mut e2e_sid) = (H3Connection::new_established(e2e_cfg), 0u64);
         r.run("e2e_h3_conn", "e2e 1-RTT H3Connection (HDR+QPACK+sec+DATA)", p.stream_wire.len(), 1, || {
-            let mut conn = H3Connection::new_established(h3_cfg);
-            let (ev1, n1) = conn.feed_request_frame(0, black_box(&p.stream_wire), true).unwrap();
-            let (ev2, n2) = conn.feed_request_frame(0, black_box(&p.stream_wire[n1..]), true).unwrap();
+            if e2e_sid >= 1024 {
+                e2e_conn = H3Connection::new_established(e2e_cfg);
+                e2e_sid = 0;
+            }
+            let sid = e2e_sid;
+            e2e_sid += 4;
+            let (ev1, n1) = e2e_conn.feed_request_frame(sid, black_box(&p.stream_wire), true).unwrap();
+            let (ev2, n2) = e2e_conn.feed_request_frame(sid, black_box(&p.stream_wire[n1..]), true).unwrap();
             match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() }
         });
         r.run("h3_stress_multistream", "stress 8-stream H3Connection", p.stream_wire.len() * 8, 1, || run_stress_h3_conn(black_box(&p.stream_wire), h3_cfg));
@@ -126,9 +134,11 @@ items! {
     fn export_h3_payloads(dir: &std::path::Path, p: &H3Payloads) -> Result<(), String> {
         export_manifest_payloads(dir, &[
             ("h3", "marb-h3-qpack-req-secure", "h3_qpack_req_secure.bin", &p.secure_12_block, None, SECURE_REQ_12.len()),
+            ("h3", "qpack_req_secure_raw", "h3_qpack_req_secure_raw.bin", &p.secure_12_block, None, SECURE_REQ_12.len()),
             ("h3", "qpack_static", "h3_qpack_static.bin", &p.static_block, None, STATIC_HEADERS.len()),
             ("h3", "qpack_literal_huffman", "h3_qpack_literal_huffman.bin", &p.lit_block, None, REQ_HEADERS.len()),
             ("h3", "qpack_warm_dyn", "h3_qpack_warm_dyn.bin", &p.dyn_block, Some(&p.enc_stream), REQ_HEADERS.len()),
+            ("h3-validate", "qpack_validate", "h3_qpack_validate.bin", &p.lit_block, None, REQ_HEADERS.len()),
             ("h3-encode", "qpack_encode_literal_huffman", "h3_qpack_encode_lit.bin", &p.req_headers_kv, None, REQ_HEADERS.len()),
             ("h3-encode", "qpack_encode_warm_dyn", "h3_qpack_encode_dyn.bin", &p.req_headers_kv, Some(&p.req_headers_kv), REQ_HEADERS.len()),
             ("h3-frame", "marb-h3-frame-data-large", "h3_frame_data_large.bin", &p.frame_data_large_wire, None, 7),
@@ -153,14 +163,14 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("marb_h3_export_{}", std::process::id()));
             export_h3_payloads(&dir, &H3Payloads::build()).unwrap();
             let man = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
-            assert!(man.contains("marb-h3-qpack-req-secure") && man.contains("qpack_warm_dyn") && man.contains("marb-h3-frame-data-large"));
-            assert!(dir.join("h3_qpack_warm_dyn.bin.init").exists());
+            assert!(man.contains("marb-h3-qpack-req-secure") && man.contains("qpack_req_secure_raw") && man.contains("qpack_warm_dyn") && man.contains("qpack_validate") && man.contains("marb-h3-frame-data-large"));
+            assert!(dir.join("h3_qpack_warm_dyn.bin.init").exists() && dir.join("h3_qpack_req_secure_raw.bin").exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
         #[test] fn h3bench_records_required_keys_tsv_and_baseline_gate() {
             let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", false, 46, Duration::ZERO, Duration::from_micros(100), 1, 1));
             run_all(&mut r, &p);
-            const KEYS: &[&str] = &["marb-h3-qpack-req-secure", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream"];
+            const KEYS: &[&str] = &["marb-h3-qpack-req-secure", "qpack_req_secure_raw", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream"];
             bench::assert_bench_report_contract(&r.report, "h3bench", KEYS);
             let tsv = format_tsv_simple(&r.report);
             let lines: Vec<&str> = tsv.lines().collect();

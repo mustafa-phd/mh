@@ -8,11 +8,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/run_h2_h3.sh"
 
 # Test 1: sources.json pins valid 40-hex commit SHAs for all H2 & H3 competitors
-EXPECTED_H2=(nghttp2 ls-hpack h2o hyperium-h2)
-EXPECTED_H3=(nghttp3 ls-qpack quiche hyperium-h3)
+EXPECTED_H2=(nghttp2 ls-hpack h2o hyperium-h2 ntex-h2 xitca-web)
+EXPECTED_H3=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn)
 
 for comp in "${EXPECTED_H2[@]}" "${EXPECTED_H3[@]}"; do
-    spec="$(load_git_source_spec "${comp}" "${SCRIPT_DIR}/sources.json")"
+    src_key="${comp}"
+    [[ "${comp}" == "h2o-h3" ]] && src_key="h2o"
+    spec="$(load_git_source_spec "${src_key}" "${SCRIPT_DIR}/sources.json")"
     IFS=$'\t' read -r url sha <<< "${spec}"
     if [[ ! "${url}" =~ ^https://github\.com/.+\.git$ ]]; then
         fail "sources.json invalid GitHub URL for ${comp}: '${url}'"
@@ -20,8 +22,19 @@ for comp in "${EXPECTED_H2[@]}" "${EXPECTED_H3[@]}"; do
     if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
         fail "sources.json ref for ${comp} must be a pinned 40-hex commit SHA, got '${sha}'"
     fi
-    pass "sources.json pins ${comp} to ${sha:0:12}"
+    pass "sources.json pins ${comp} (source=${src_key}) to ${sha:0:12}"
 done
+
+# Test 1b: sources.json documents deferred H2 and Wave-2 H3 competitors
+python3 -B - "${SCRIPT_DIR}/sources.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+deferred = {d["name"]: d for d in data.get("deferred_competitors", [])}
+for req in ("pingora", "uWebSockets-h2", "google-quiche", "proxygen", "msquic", "mvfst", "s2n-quic"):
+    assert req in deferred, f"missing deferred_competitors entry: {req}"
+    assert deferred[req].get("reason") and deferred[req].get("notes"), f"incomplete deferral rationale for {req}"
+PY
+pass "sources.json documents explicit deferral rationale for H2 & Wave-2 H3 stacks"
 
 # Test 2: C and Rust harness sources exist and cover codec + frame benchmarks
 for harness in ls-hpack/bench.c nghttp2/bench.c h2o/bench.c ls-qpack/bench.c nghttp3/bench.c; do
@@ -34,11 +47,14 @@ for harness in ls-hpack/bench.c nghttp2/bench.c h2o/bench.c ls-qpack/bench.c ngh
     pass "C harness uses shared runner: ${harness}"
 done
 
-for harness in nghttp2/bench.c h2o/bench.c nghttp3/bench.c; do
-    if ! grep -q 'bench_run_named_payload_loaded' "${SCRIPT_DIR}/${harness}"; then
-        fail "C harness ${harness} must benchmark frame payload via bench_run_named_payload_loaded"
+for harness in nghttp2/bench.c h2o/bench.c nghttp3/bench.c h2o-h3/bench.c quicly/bench.c ngtcp2/bench.c lsquic/bench.c; do
+    if [[ ! -f "${SCRIPT_DIR}/${harness}" ]]; then
+        fail "missing expected C harness: ${harness}"
     fi
-    pass "C harness includes frame benchmark: ${harness}"
+    if ! grep -q 'bench_run_named_payload_loaded' "${SCRIPT_DIR}/${harness}"; then
+        fail "C harness ${harness} must benchmark named payloads via bench_run_named_payload_loaded"
+    fi
+    pass "C harness includes named payload benchmark: ${harness}"
 done
 
 if grep -qE 'bench_run_(named_payload|codec_suite)\s*\(' "${SCRIPT_DIR}/common/bench_common.h"; then
@@ -49,32 +65,71 @@ if ! grep -q 'bench_parse_kv_headers' "${SCRIPT_DIR}/common/bench_common.h"; the
 fi
 pass "bench_common.h removes dead wrappers and provides bench_parse_kv_headers"
 
-for harness in nghttp2/bench.c ls-hpack/bench.c h2o/bench.c hyperium-h2/src/main.rs; do
+for harness in nghttp2/bench.c ls-hpack/bench.c hyperium-h2/src/main.rs ntex-h2/src/main.rs xitca-web/src/main.rs; do
     if ! grep -q 'h2-encode' "${SCRIPT_DIR}/${harness}"; then
         fail "H2 harness ${harness} must benchmark h2-encode HPACK encoding payloads"
     fi
 done
+if grep -q 'h2o_hpack_flatten_request' "${SCRIPT_DIR}/h2o/bench.c" || ! grep -q 'framed_request_only' "${SCRIPT_DIR}/h2o/bench.c"; then
+    fail "h2o/bench.c must exclude framed h2o_hpack_flatten_request() from raw h2-encode rows"
+fi
+if grep -q 'bench_run_named_payload_loaded.*"h2-frame-decode"' "${SCRIPT_DIR}/nghttp2/bench.c"; then
+    fail "nghttp2/bench.c must not run stateful nghttp2_session_mem_recv2() on stateless h2-frame-decode"
+fi
+if ! grep -q 'hpack_validate' "${SCRIPT_DIR}/nghttp2/bench.c"; then
+    fail "nghttp2/bench.c must benchmark hpack_validate"
+fi
 for harness in nghttp3/bench.c ls-qpack/bench.c quiche/src/main.rs hyperium-h3/src/main.rs; do
     if ! grep -q 'h3-encode' "${SCRIPT_DIR}/${harness}"; then
         fail "H3 harness ${harness} must benchmark h3-encode QPACK encoding payloads"
     fi
 done
-for harness in h2o/bench.c hyperium-h2/src/main.rs; do
+for harness in h2o/bench.c hyperium-h2/src/main.rs ntex-h2/src/main.rs xitca-web/src/main.rs; do
     if ! grep -q 'frame_header_decode' "${SCRIPT_DIR}/${harness}"; then
         fail "H2 harness ${harness} must benchmark 9-byte frame_header_decode"
     fi
 done
-if ! grep -q 'quic_initial_header_decode' "${SCRIPT_DIR}/quiche/src/main.rs" || ! grep -q 'quic_short_header_decode' "${SCRIPT_DIR}/quiche/src/main.rs"; then
-    fail "quiche harness must benchmark quic_initial_header_decode and quic_short_header_decode"
-fi
-pass "H2/H3 harnesses cover encode, frame header, and QUIC header rows"
+for harness in quiche/src/main.rs quinn/src/main.rs quicly/bench.c ngtcp2/bench.c lsquic/bench.c; do
+    if ! grep -q 'quic_initial_header_decode' "${SCRIPT_DIR}/${harness}" || ! grep -q 'quic_short_header_decode' "${SCRIPT_DIR}/${harness}"; then
+        fail "QUIC harness ${harness} must benchmark quic_initial_header_decode and quic_short_header_decode"
+    fi
+done
+pass "H2/H3 harnesses enforce workload parity and cover encode, frame header, and QUIC header rows"
 
-for comp in quiche hyperium-h3 hyperium-h2; do
+# Test 2a: All standalone Rust harnesses match root [profile.release] (opt-level=3, lto="fat", codegen-units=1)
+for comp in quiche hyperium-h3 hyperium-h2 ntex-h2 xitca-web quinn; do
     if [[ ! -f "${SCRIPT_DIR}/${comp}/Cargo.toml" || ! -f "${SCRIPT_DIR}/${comp}/src/main.rs" ]]; then
         fail "missing standalone Rust harness files for ${comp}"
     fi
-    pass "Rust standalone harness present: ${comp}"
+    if ! grep -q 'opt-level = 3' "${SCRIPT_DIR}/${comp}/Cargo.toml" || \
+       ! grep -q 'lto = "fat"' "${SCRIPT_DIR}/${comp}/Cargo.toml" || \
+       ! grep -q 'codegen-units = 1' "${SCRIPT_DIR}/${comp}/Cargo.toml"; then
+        fail "${comp}/Cargo.toml must align [profile.release] with root Cargo.toml (opt-level = 3, lto = \"fat\", codegen-units = 1)"
+    fi
+    pass "Rust standalone harness present with fat LTO profile parity: ${comp}"
 done
+
+# Test 2a2: hyperium-h2 copies full upstream src/frame and calls upstream payload decoders
+if ! grep -q 'cp -R "${src}/src/frame" "${proj}/src/frame"' "${SCRIPT_DIR}/run_h2_h3.sh"; then
+    fail "run_h2_h3.sh must copy full upstream hyperium/h2 src/frame directory"
+fi
+for sym in 'frame::Data::load' 'frame::Headers::load' 'frame::Settings::load' 'frame::WindowUpdate::load'; do
+    if ! grep -q "${sym}" "${SCRIPT_DIR}/hyperium-h2/src/main.rs"; then
+        fail "hyperium-h2/src/main.rs must invoke upstream ${sym}"
+    fi
+done
+pass "hyperium-h2 copies and invokes upstream frame payload decoders"
+
+# Test 2a3: h2bench exports hpack_validate and h3bench exports qpack_req_secure_raw
+if ! grep -q '"hpack_validate"' "${SCRIPT_DIR}/../src/bin/h2bench.rs"; then
+    fail "h2bench.rs must export hpack_validate"
+fi
+if ! grep -q '"qpack_req_secure_raw"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"marb-h3-qpack-req-secure"' "${SCRIPT_DIR}/../src/bin/h3bench.rs" || \
+   ! grep -q '"marb-h3-frame-data-large"' "${SCRIPT_DIR}/../src/bin/h3bench.rs"; then
+    fail "h3bench.rs must export qpack_req_secure_raw while preserving marb-h3-qpack-req-secure and marb-h3-frame-data-large"
+fi
+pass "h2bench.rs and h3bench.rs export required parity payloads"
 
 CC_BIN="$(detect_c_compiler)"
 if [[ -n "${CC_BIN}" ]]; then
@@ -107,12 +162,19 @@ if ! grep -q 'target-cpu=native' "${SCRIPT_DIR}/run_h2_h3.sh"; then
 fi
 pass "run_h2_h3.sh compiles marb baselines with -C target-cpu=native"
 
-# Test 2d: skip_h2_h3 emits well-formed 8-column skipped TSV rows
+# Test 2d: skip_h2_h3 emits well-formed 8-column skipped TSV rows and tracks offline skips
+OFFLINE_SKIPPED_COUNT=0
 skip_h2_h3 "h3" "quiche" "offline_cache_missing" "test skip" "${tmp_dir}/skip.tsv" 2>/dev/null
 if ! grep -q $'^h3\tmarb-h3-frame-data-large\tquiche\t0\t0.000\t0.0000\t0.0000\tskipped:offline_cache_missing$' "${tmp_dir}/skip.tsv"; then
     fail "skip_h2_h3 did not emit expected skipped TSV row"
 fi
-pass "skip_h2_h3 emits structured skipped TSV rows"
+if [[ ${OFFLINE_SKIPPED_COUNT} -ne 1 ]]; then
+    fail "skip_h2_h3 did not increment OFFLINE_SKIPPED_COUNT on offline_cache_missing"
+fi
+if ! grep -q 'Pre-warm' "${SCRIPT_DIR}/run_h2_h3.sh"; then
+    fail "run_h2_h3.sh must emit actionable cache pre-warm hint on offline_cache_missing"
+fi
+pass "skip_h2_h3 emits structured skipped TSV rows and pre-warm hint is wired"
 
 # Test 3: run_h2_h3.sh --help exits 0 and advertises required flags
 help_out="$(bash "${SCRIPT_DIR}/run_h2_h3.sh" --help)"

@@ -9,13 +9,14 @@ SRC_DIR="${CACHE_DIR}/src"
 BUILD_DIR="${CACHE_DIR}/build"
 RESULT_DIR="${CACHE_DIR}/results"
 
-H2_COMPETITORS=(nghttp2 ls-hpack h2o hyperium-h2)
-H3_COMPETITORS=(nghttp3 ls-qpack quiche hyperium-h3)
+H2_COMPETITORS=(nghttp2 ls-hpack h2o hyperium-h2 ntex-h2 xitca-web)
+H3_COMPETITORS=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn)
 ALL_COMPETITORS=("${H2_COMPETITORS[@]}" "${H3_COMPETITORS[@]}")
 
 PROTOCOL="all"
 SELECTED_COMPETITORS=()
 OFFLINE=0
+OFFLINE_SKIPPED_COUNT=0
 
 usage() {
     cat <<'EOF'
@@ -28,8 +29,8 @@ artifacts are stored under gitignored target/competitors-h2-h3-cache/.
 Options:
   --protocol <h2|h3|all>      Protocol suite to run (default: all).
   --only <csv>                Comma-separated subset of external competitors.
-                              Valid H2: nghttp2,ls-hpack,h2o,hyperium-h2
-                              Valid H3: nghttp3,ls-qpack,quiche,hyperium-h3
+                              Valid H2: nghttp2,ls-hpack,h2o,hyperium-h2,ntex-h2,xitca-web
+                              Valid H3: nghttp3,ls-qpack,quiche,hyperium-h3,h2o-h3,quicly,ngtcp2,lsquic,quinn
   --offline                   Reuse previously fetched sources without network access.
   --save-baseline <path>      Write deterministic JSON baseline snapshot to <path>.
   --compare-baseline <path>   Compare current run against baseline JSON at <path>.
@@ -45,14 +46,17 @@ source "${SCRIPT_DIR}/common.sh"
 
 competitor_protocol() {
     case "$1" in
-        nghttp2|ls-hpack|h2o|hyperium-h2) echo "h2" ;;
-        nghttp3|ls-qpack|quiche|hyperium-h3) echo "h3" ;;
+        nghttp2|ls-hpack|h2o|hyperium-h2|ntex-h2|xitca-web) echo "h2" ;;
+        nghttp3|ls-qpack|quiche|hyperium-h3|h2o-h3|quicly|ngtcp2|lsquic|quinn) echo "h3" ;;
         *) return 1 ;;
     esac
 }
 
 skip_h2_h3() {
     local proto="$1" parser="$2" reason="$3" message="$4" out_tsv="$5"
+    if [[ "${reason}" == "offline_cache_missing" ]]; then
+        OFFLINE_SKIPPED_COUNT=$((OFFLINE_SKIPPED_COUNT + 1))
+    fi
     echo "[skip] ${parser}: ${message}" >&2
     {
         echo -e "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus"
@@ -123,6 +127,7 @@ build_litespeed_codec() {
 build_and_run_c_h2_h3() {
     local comp="$1" proto="$2" out_tsv="$3"
     local src="${SRC_DIR}/${comp}" bin="${BUILD_DIR}/${comp}_bench" pdir="${PAYLOAD_DIR}/${proto}"
+    [[ "${comp}" == "h2o-h3" ]] && src="${SRC_DIR}/h2o"
     if [[ -z "${CC_BIN}" ]]; then
         skip_h2_h3 "${proto}" "${comp}" "missing_c_compiler" "no C compiler (gcc/clang) found in PATH" "${out_tsv}"
         return 0
@@ -138,6 +143,84 @@ build_and_run_c_h2_h3() {
                 "${SCRIPT_DIR}/h2o/bench.c" "${src}/lib/http2/hpack.c" "${src}/lib/http2/frame.c" \
                 "${src}/lib/common/memory.c" "${src}/lib/common/string.c" "${src}/lib/common/token.c" \
                 "${src}/lib/common/url.c" "${src}/lib/common/file.c" "${src}/lib/core/headers.c" -o "${bin}"
+            ;;
+        h2o-h3)
+            local ptls_qint="${BUILD_DIR}/h2o_ptls_quicint.c"
+            "${PYTHON_BIN}" - "${src}/deps/picotls/lib/picotls.c" "${ptls_qint}" <<'PY'
+import sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+start = text.index("uint64_t ptls_decode_quicint(")
+end = text.index("\n}\n", start) + 3
+open(sys.argv[2], "w", encoding="utf-8").write(f'#include "picotls.h"\n{text[start:end]}')
+PY
+            echo "[build] h2o-h3 (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native -I"${SCRIPT_DIR}/common" -I"${src}/include" \
+                -I"${src}/deps/klib" -I"${src}/deps/picotls/include" -I"${src}/deps/quicly/include" \
+                -I"${src}/deps/picohttpparser" -I"${src}/deps/yrmcds" -I"${src}/deps/cloexec" -I"${src}/deps/golombset" \
+                "${SCRIPT_DIR}/h2o-h3/bench.c" "${ptls_qint}" "${src}/lib/http3/qpack.c" "${src}/lib/http2/hpack.c" \
+                "${src}/lib/http2/frame.c" "${src}/lib/common/memory.c" "${src}/lib/common/string.c" \
+                "${src}/lib/common/token.c" "${src}/lib/common/url.c" "${src}/lib/common/file.c" \
+                "${src}/lib/core/headers.c" -o "${bin}"
+            ;;
+        quicly)
+            local ptls_root="${src}/deps/picotls"
+            if [[ ! -f "${ptls_root}/include/picotls.h" && -f "${SRC_DIR}/h2o/deps/picotls/include/picotls.h" ]]; then
+                ptls_root="${SRC_DIR}/h2o/deps/picotls"
+            elif [[ ! -f "${ptls_root}/include/picotls.h" ]]; then
+                if [[ ${OFFLINE} -eq 1 ]]; then
+                    skip_h2_h3 "${proto}" "${comp}" "offline_cache_missing" "--offline specified and quicly deps/picotls submodule is missing" "${out_tsv}"
+                    return 0
+                fi
+                echo "[fetch] quicly submodule deps/picotls..." >&2
+                git -C "${src}" submodule update --init --depth 1 deps/picotls >&2
+            fi
+            local ptls_inc="${ptls_root}/include"
+            local qstub="${BUILD_DIR}/quicly_decode_only.c"
+            "${PYTHON_BIN}" - "${src}/lib/quicly.c" "${ptls_root}/lib/picotls.c" "${qstub}" <<'PY'
+import sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+start = text.index("size_t quicly_decode_packet(")
+end = text.index("\n}\n", start) + 3
+ptext = open(sys.argv[2], "r", encoding="utf-8").read()
+pstart = ptext.index("uint64_t ptls_decode_quicint(")
+pend = ptext.index("\n}\n", pstart) + 3
+stub = f"""/* Auto-extracted quicly_decode_packet from pinned h2o/quicly (zero BoringSSL/OpenSSL deps). */
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "picotls.h"
+#include "quicly.h"
+#include "quicly/defaults.h"
+quicly_cid_plaintext_t quicly_cid_plaintext_invalid = {{0}};
+{ptext[pstart:pend]}
+{text[start:end]}
+"""
+open(sys.argv[3], "w", encoding="utf-8").write(stub)
+PY
+            echo "[build] quicly (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native -I"${SCRIPT_DIR}/common" -I"${src}/include" -I"${ptls_inc}" \
+                "${SCRIPT_DIR}/quicly/bench.c" "${qstub}" -o "${bin}"
+            ;;
+        ngtcp2)
+            local ng_inc="${BUILD_DIR}/ngtcp2-inc"
+            mkdir -p "${ng_inc}/ngtcp2"
+            if [[ ! -f "${ng_inc}/ngtcp2/version.h" ]]; then
+                sed -e 's/@PACKAGE_VERSION@/1.0.0/g' -e 's/@PACKAGE_VERSION_NUM@/0x010000/g' \
+                    "${src}/lib/includes/ngtcp2/version.h.in" > "${ng_inc}/ngtcp2/version.h"
+            fi
+            echo "[build] ngtcp2 (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native -I"${SCRIPT_DIR}/common" -I"${ng_inc}" \
+                -I"${src}/lib/includes" -I"${src}/lib" \
+                "${SCRIPT_DIR}/ngtcp2/bench.c" "${src}/lib/ngtcp2_pkt.c" "${src}/lib/ngtcp2_conv.c" \
+                "${src}/lib/ngtcp2_cid.c" "${src}/lib/ngtcp2_str.c" "${src}/lib/ngtcp2_buf.c" \
+                "${src}/lib/ngtcp2_mem.c" "${src}/lib/ngtcp2_path.c" "${src}/lib/ngtcp2_addr.c" \
+                "${src}/lib/ngtcp2_pcg.c" "${src}/lib/ngtcp2_unreachable.c" "${src}/lib/ngtcp2_vec.c" -o "${bin}"
+            ;;
+        lsquic)
+            echo "[build] lsquic (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native -I"${SCRIPT_DIR}/common" -I"${src}/src/liblsquic" -I"${src}/include" \
+                "${SCRIPT_DIR}/lsquic/bench.c" "${src}/src/liblsquic/lsquic_varint.c" -o "${bin}"
             ;;
         nghttp2|nghttp3)
             if [[ -z "${CMAKE_BIN}" ]]; then
@@ -223,11 +306,74 @@ PY
             [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
             ;;
         hyperium-h2)
-            mkdir -p "${proj}/src/frame"
             cp "${src}/src/ext.rs" "${proj}/src/ext.rs"
-            cp "${src}/src/frame/head.rs" "${proj}/src/frame/head.rs"
-            cp "${src}/src/frame/stream_id.rs" "${proj}/src/frame/stream_id.rs"
+            cp -R "${src}/src/frame" "${proj}/src/frame"
             cp -R "${src}/src/hpack" "${proj}/src/hpack"
+            [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
+            ;;
+        ntex-h2)
+            cp -R "${src}/src/frame" "${proj}/src/frame"
+            cp -R "${src}/src/hpack" "${proj}/src/hpack"
+            [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
+            ;;
+        xitca-web)
+            mkdir -p "${proj}/src/proto" "${proj}/xitca-io/src" "${proj}/xitca-unsafe-collection/src/bytes"
+            cp "${src}/http/src/h2/proto/error.rs" "${proj}/src/proto/error.rs"
+            cp "${src}/http/src/h2/proto/frame.rs" "${proj}/src/proto/frame.rs"
+            cp "${src}/http/src/h2/proto/hpack.rs" "${proj}/src/proto/hpack.rs"
+            cp -R "${src}/http/src/h2/proto/frame" "${proj}/src/proto/frame"
+            cp -R "${src}/http/src/h2/proto/hpack" "${proj}/src/proto/hpack"
+            printf '[package]\nname = "xitca-io"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nbytes = "1"\n' > "${proj}/xitca-io/Cargo.toml"
+            printf 'pub use bytes;\n' > "${proj}/xitca-io/src/lib.rs"
+            printf '[package]\nname = "xitca-unsafe-collection"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nbytes = "1"\n' > "${proj}/xitca-unsafe-collection/Cargo.toml"
+            cp "${src}/unsafe_collection/src/bytes/byte_str.rs" "${proj}/xitca-unsafe-collection/src/bytes/byte_str.rs"
+            printf 'extern crate alloc;\npub mod bytes { mod byte_str; pub use byte_str::BytesStr; }\n' > "${proj}/xitca-unsafe-collection/src/lib.rs"
+            [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
+            ;;
+        quinn)
+            cp "${src}/quinn-proto/src/coding.rs" "${proj}/src/coding.rs"
+            cp "${src}/quinn-proto/src/varint.rs" "${proj}/src/varint.rs"
+            "${PYTHON_BIN}" - "${src}/quinn-proto/src/packet.rs" "${proj}/src/packet_hdr.rs" <<'PY'
+import sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+start = text.index("    /// Decode a plain header from given buffer")
+end = text.index("\n            match LongHeaderType::from_byte(first)? {", start)
+end = text.index("\n                LongHeaderType::Retry =>", end)
+decode_snippet = text[start:end]
+module = """// Auto-extracted QUIC header decode from pinned quinn-rs/quinn (quinn-proto/src/packet.rs), zero TLS deps.
+use std::io::Cursor;
+use bytes::Buf;
+use crate::coding::BufExt;
+const LONG_HEADER_FORM: u8 = 0x80;
+const FIXED_BIT: u8 = 0x40;
+const SPIN_BIT: u8 = 0x20;
+pub fn decode_header(buf: &mut Cursor<&[u8]>, short_cid_len: usize) -> Result<usize, ()> {
+    let first = buf.get::<u8>().map_err(|_| ())?;
+    if first & FIXED_BIT == 0 { return Err(()); }
+    if first & LONG_HEADER_FORM == 0 {
+        let spin = usize::from(first & SPIN_BIT != 0);
+        if buf.remaining() < short_cid_len { return Err(()); }
+        buf.advance(short_cid_len);
+        Ok(1 + short_cid_len + spin)
+    } else {
+        let version = buf.get::<u32>().map_err(|_| ())?;
+        let dcid_len = buf.get::<u8>().map_err(|_| ())? as usize;
+        if buf.remaining() < dcid_len { return Err(()); }
+        buf.advance(dcid_len);
+        let scid_len = buf.get::<u8>().map_err(|_| ())? as usize;
+        if buf.remaining() < scid_len { return Err(()); }
+        buf.advance(scid_len);
+        let token_len = buf.get_var().map_err(|_| ())? as usize;
+        if token_len > buf.remaining() { return Err(()); }
+        buf.advance(token_len);
+        let len = buf.get_var().map_err(|_| ())? as usize;
+        Ok((version as usize).wrapping_add(dcid_len).wrapping_add(scid_len).wrapping_add(len).wrapping_add(1))
+    }
+}
+"""
+assert "LONG_HEADER_FORM" in decode_snippet and "get_var()" in decode_snippet
+open(sys.argv[2], "w", encoding="utf-8").write(module)
+PY
             [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
             ;;
     esac
@@ -295,10 +441,11 @@ main() {
     [[ "${PROTOCOL}" == "h3" || "${PROTOCOL}" == "all" ]] && run_marb_proto_baseline "h3" "h3bench" "marb-h3" "${RESULT_DIR}/01_marb_h3.tsv"
 
     for comp in "${SELECTED_COMPETITORS[@]}"; do
-        local proto out_tsv="${RESULT_DIR}/10_${comp}.tsv" fetch_rc=0
+        local proto out_tsv="${RESULT_DIR}/10_${comp}.tsv" fetch_rc=0 src_key="${comp}"
         proto="$(competitor_protocol "${comp}")"
         [[ "${PROTOCOL}" != "all" && "${PROTOCOL}" != "${proto}" ]] && continue
-        fetch_git_from_sources "${comp}" || fetch_rc=$?
+        [[ "${comp}" == "h2o-h3" ]] && src_key="h2o"
+        fetch_git_from_sources "${src_key}" "${src_key}" || fetch_rc=$?
         if [[ ${fetch_rc} -eq 2 ]]; then
             skip_h2_h3 "${proto}" "${comp}" "offline_cache_missing" "--offline specified and cached source is missing" "${out_tsv}"
             continue
@@ -307,10 +454,15 @@ main() {
             continue
         fi
         case "${comp}" in
-            ls-hpack|ls-qpack|h2o|nghttp2|nghttp3) build_and_run_c_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
-            quiche|hyperium-h3|hyperium-h2) build_and_run_rust_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
+            ls-hpack|ls-qpack|h2o|h2o-h3|nghttp2|nghttp3|quicly|ngtcp2|lsquic) build_and_run_c_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
+            quiche|hyperium-h3|hyperium-h2|ntex-h2|xitca-web|quinn) build_and_run_rust_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
         esac
     done
+
+    if [[ ${OFFLINE} -eq 1 && ${OFFLINE_SKIPPED_COUNT} -gt 0 ]]; then
+        echo "[hint] ${OFFLINE_SKIPPED_COUNT} competitor(s) skipped due to offline_cache_missing." >&2
+        echo "[hint] Pre-warm ${CACHE_DIR} while online with: bash bench/competitors_ext/run_h2_h3.sh --protocol ${PROTOCOL}" >&2
+    fi
 
     echo "[step] Merging H2/H3 benchmark report..." >&2
     local merge_rc=0

@@ -150,88 +150,6 @@ static size_t decode_frame_header_once(void *vctx) {
     return (size_t)frame.length + (size_t)frame.stream_id;
 }
 
-typedef struct {
-    h2o_hpack_header_table_t table;
-    uint32_t capacity;
-    h2o_buffer_t *out_buf;
-    h2o_iovec_t method;
-    h2o_url_t url;
-    h2o_header_t headers[32];
-    h2o_iovec_t names[32];
-    size_t num_headers;
-} H2oEncCtx;
-
-static h2o_buffer_prototype_t bench_h2o_buf_proto = {{16}, NULL};
-
-static int init_enc_ctx(void *vctx) {
-    H2oEncCtx *ctx = (H2oEncCtx *)vctx;
-    memset(ctx, 0, sizeof(*ctx));
-    h2o_buffer_init(&ctx->out_buf, &bench_h2o_buf_proto);
-    return 0;
-}
-
-static void bind_enc_payload(void *vctx, const unsigned char *buf, size_t len, size_t expected_count) {
-    H2oEncCtx *ctx = (H2oEncCtx *)vctx;
-    BenchKvHeader kvs[32];
-    size_t n = bench_parse_kv_headers(buf, len, kvs, 32);
-    ctx->num_headers = 0;
-    ctx->method = h2o_iovec_init(NULL, 0);
-    memset(&ctx->url, 0, sizeof(ctx->url));
-    ctx->url.scheme = &H2O_URL_SCHEME_HTTPS;
-    if (expected_count != 0 && n != expected_count) {
-        return;
-    }
-    for (size_t i = 0; i < n; i++) {
-        if (kvs[i].name_len == 7 && memcmp(kvs[i].name, ":method", 7) == 0) {
-            ctx->method = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
-        } else if (kvs[i].name_len == 7 && memcmp(kvs[i].name, ":scheme", 7) == 0) {
-            ctx->url.scheme = (kvs[i].value_len == 4 && memcmp(kvs[i].value, "http", 4) == 0)
-                                  ? &H2O_URL_SCHEME_HTTP
-                                  : &H2O_URL_SCHEME_HTTPS;
-        } else if (kvs[i].name_len == 10 && memcmp(kvs[i].name, ":authority", 10) == 0) {
-            ctx->url.authority = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
-        } else if (kvs[i].name_len == 5 && memcmp(kvs[i].name, ":path", 5) == 0) {
-            ctx->url.path = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
-        } else if (ctx->num_headers < 32) {
-            size_t idx = ctx->num_headers++;
-            ctx->names[idx] = h2o_iovec_init(kvs[i].name, kvs[i].name_len);
-            ctx->headers[idx].name = &ctx->names[idx];
-            ctx->headers[idx].orig_name = NULL;
-            ctx->headers[idx].value = h2o_iovec_init(kvs[i].value, kvs[i].value_len);
-            ctx->headers[idx].flags = (h2o_header_flags_t){0};
-        }
-    }
-}
-
-static size_t encode_once(void *vctx) {
-    H2oEncCtx *ctx = (H2oEncCtx *)vctx;
-    if (ctx->method.len == 0) {
-        return 0;
-    }
-    h2o_buffer_consume(&ctx->out_buf, ctx->out_buf->size);
-    h2o_hpack_flatten_request(
-        &ctx->out_buf, &ctx->table, ctx->capacity, 1, 16384,
-        ctx->method, &ctx->url, h2o_iovec_init(NULL, 0),
-        ctx->headers, ctx->num_headers, 0, 0
-    );
-    return ctx->out_buf->size;
-}
-
-static int warm_enc_ctx(void *vctx, const unsigned char *buf, size_t len) {
-    H2oEncCtx *ctx = (H2oEncCtx *)vctx;
-    ctx->capacity = 4096;
-    ctx->table.hpack_capacity = 4096;
-    ctx->table.hpack_max_capacity = 4096;
-    bind_enc_payload(ctx, buf, len, 0);
-    return encode_once(ctx) > 0 ? 0 : 1;
-}
-
-static void cleanup_enc_ctx(void *vctx) {
-    H2oEncCtx *ctx = (H2oEncCtx *)vctx;
-    h2o_hpack_dispose_header_table(&ctx->table);
-    h2o_buffer_dispose(&ctx->out_buf);
-}
-
 int main(int argc, char **argv) {
     BenchPayload payloads[BENCH_MAX_PAYLOADS];
     size_t count = 0;
@@ -245,9 +163,12 @@ int main(int argc, char **argv) {
     memset(&ctx, 0, sizeof(ctx));
     rc = bench_run_codec_suite_loaded(payloads, count, "h2", "h2o", init_ctx, NULL, bind_payload, decode_once, cleanup_ctx, &ctx);
     if (rc == 0) {
-        H2oEncCtx ectx;
-        memset(&ectx, 0, sizeof(ectx));
-        rc = bench_run_loaded_payloads(payloads, count, "h2-encode", NULL, "h2", "h2o", init_enc_ctx, warm_enc_ctx, bind_enc_payload, encode_once, cleanup_enc_ctx, &ectx);
+        /* H2O's request flattener emits framed HTTP/2 HEADERS rather than raw HPACK blocks; skip raw h2-encode rows for parity. */
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(payloads[i].kind, "h2-encode") == 0) {
+                bench_emit_skipped("h2", payloads[i].name, "h2o", payloads[i].wire_bytes, "framed_request_only");
+            }
+        }
     }
     if (rc == 0) {
         H2oFrameCtx fctx;

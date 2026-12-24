@@ -5,16 +5,7 @@ use std::ops::ControlFlow;
 use bytes::{Bytes, BytesMut};
 
 mod ext;
-mod frame {
-    pub const HEADER_LEN: usize = 9;
-    pub enum Error {
-        Hpack(crate::hpack::DecoderError),
-    }
-    pub mod head;
-    pub mod stream_id;
-    pub use head::{Head, Kind};
-    pub use stream_id::StreamId;
-}
+mod frame;
 mod hpack;
 mod timing;
 
@@ -87,7 +78,7 @@ fn decode_hpack_once(dec: &mut hpack::Decoder, raw: &[u8], scratch: &mut BytesMu
     acc
 }
 
-fn decode_h2_frames_once(buf: &[u8], expected_frames: usize) -> usize {
+fn decode_h2_frames_once(buf: &Bytes, expected_frames: usize) -> usize {
     let (mut pos, mut acc, mut frames) = (0usize, 0usize, 0usize);
     while pos + 9 <= buf.len() {
         let len = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
@@ -96,64 +87,27 @@ fn decode_h2_frames_once(buf: &[u8], expected_frames: usize) -> usize {
         if pos + len > buf.len() || len > 16_384 {
             return 0;
         }
-        let payload = &buf[pos..pos + len];
+        let payload_slice = &buf[pos..pos + len];
+        let payload_bytes = buf.slice(pos..pos + len);
         pos += len;
-        let (sid, flag) = (u32::from(head.stream_id()), head.flag());
-        let padded = (flag & 0x08) != 0;
-        let body = if padded && matches!(head.kind(), frame::Kind::Data | frame::Kind::Headers) {
-            let Some(&pad) = payload.first() else { return 0 };
-            let pad = pad as usize;
-            if 1 + pad > payload.len() {
-                return 0;
-            }
-            &payload[1..payload.len() - pad]
-        } else {
-            payload
-        };
         acc += match head.kind() {
             frame::Kind::Data => {
-                if sid == 0 {
-                    return 0;
-                }
-                body.len()
+                let Ok(data) = frame::Data::load(head, payload_bytes) else { return 0 };
+                data.payload().len()
             }
             frame::Kind::Headers => {
-                if sid == 0 {
-                    return 0;
-                }
-                let hdr_body = if (flag & 0x20) != 0 {
-                    if body.len() < 5 {
-                        return 0;
-                    }
-                    &body[5..]
-                } else {
-                    body
-                };
-                hdr_body.len()
+                let Ok((_hdrs, rem)) = frame::Headers::load(head, BytesMut::from(payload_slice), 16_384) else { return 0 };
+                rem.len()
             }
             frame::Kind::Settings => {
-                if sid != 0 || ((flag & 0x01) != 0 && !payload.is_empty()) || !payload.len().is_multiple_of(6) {
-                    return 0;
-                }
-                let mut sum = payload.len();
-                for chunk in payload.chunks_exact(6) {
-                    let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-                    let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-                    sum = sum.wrapping_add((id as usize) ^ (val as usize));
-                }
-                sum
+                let Ok(settings) = frame::Settings::load(head, payload_slice) else { return 0 };
+                len + usize::from(settings.max_concurrent_streams().is_some())
             }
             frame::Kind::WindowUpdate => {
-                if payload.len() != 4 {
-                    return 0;
-                }
-                let inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff;
-                if inc == 0 {
-                    return 0;
-                }
-                inc as usize
+                let Ok(wu) = frame::WindowUpdate::load(head, payload_slice) else { return 0 };
+                wu.size_increment() as usize
             }
-            _ => payload.len(),
+            _ => len,
         };
         frames += 1;
     }
@@ -167,7 +121,7 @@ fn decode_h2_frames_once(buf: &[u8], expected_frames: usize) -> usize {
 fn main() {
     let payloads = timing::init_ext_bench("hyperium-h2-bench");
     for p in &payloads {
-        if p.kind == "h2" {
+        if p.kind == "h2" || (p.kind == "h2-validate" && p.name == "hpack_validate") {
             let mut dec = hpack::Decoder::new(4096);
             let mut scratch = BytesMut::with_capacity(p.wire_bytes + 64);
             if let Some(init) = &p.init {
@@ -193,7 +147,8 @@ fn main() {
             }
             timing::run_ext_row("h2", &p.name, "hyperium-h2", p.wire_bytes, || encode_hpack_once(&mut enc, black_box(&headers), &mut dst));
         } else if p.kind == "h2-frame" && p.name == "h2-frame-decode" {
-            timing::run_ext_row("h2", &p.name, "hyperium-h2", p.wire_bytes, || decode_h2_frames_once(black_box(&p.raw), p.expected_count));
+            let wire = Bytes::copy_from_slice(&p.raw);
+            timing::run_ext_row("h2", &p.name, "hyperium-h2", p.wire_bytes, || decode_h2_frames_once(black_box(&wire), p.expected_count));
         } else if p.kind == "h2-frame" && p.name == "frame_header_decode" {
             timing::run_ext_row("h2", &p.name, "hyperium-h2", p.wire_bytes, || decode_h2_frame_header_once(black_box(&p.raw)));
         }
