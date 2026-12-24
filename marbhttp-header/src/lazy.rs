@@ -9,8 +9,8 @@
 //! assert_eq!(get_header_checked(raw, &head, b"x-trace").unwrap().unwrap().as_slice(raw), b"42");
 //! ```
 use crate::span::{Error, Header, Span};
-use crate::{def_items, ensure};
-use marbhttp_header_secure::{classify_known_header, uri, HeaderIndex, IndexedHeaderValuesIter, KnownHeader, SecureError};
+use crate::{def_items, ensure, uri};
+use marbhttp_header_secure::{classify_known_header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader, SecureError};
 
 def_items! {
     /// Parsed request line and byte bounds of the raw header block for lazy lookup.
@@ -155,8 +155,10 @@ def_items! {
         #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { build_header_index(buf, self) }
         /// Scans this lazy head's header block into `out` and returns `(HeaderIndex, active_headers)` for O(1) lookups.
         #[inline] pub fn index_headers<'h>(&self, buf: &[u8], out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> { index_headers(buf, self, out) }
-        /// Looks up a [`KnownHeader`] in O(1) via a prebuilt `(index, headers)` pair from [`Self::index_headers`].
-        #[inline] pub fn get_indexed(&self, buf: &[u8], index: &HeaderIndex, headers: &[Header], header: KnownHeader) -> Option<Span> { index.get_span(header, buf, headers) }
+        /// Looks up the first value of a [`KnownHeader`] in O(1) via a prebuilt `(index, headers)` pair from [`Self::index_headers`].
+        #[inline] pub fn get_indexed<'a>(&self, buf: &'a [u8], index: &HeaderIndex, headers: &[Header], header: KnownHeader) -> Option<&'a [u8]> { index.get(header, buf, headers) }
+        /// Looks up the first value [`Span`] of a [`KnownHeader`] in O(1) via a prebuilt `(index, headers)` pair from [`Self::index_headers`].
+        #[inline] pub fn get_indexed_span(&self, buf: &[u8], index: &HeaderIndex, headers: &[Header], header: KnownHeader) -> Option<Span> { index.get_span(header, buf, headers) }
         /// Iterates over all values of a [`KnownHeader`] in O(1) via a prebuilt `(index, headers)` pair from [`Self::index_headers`].
         #[inline] pub fn get_all_indexed<'a>(&self, buf: &'a [u8], index: &HeaderIndex, headers: &'a [Header], header: KnownHeader) -> IndexedHeaderValuesIter<'a> { index.get_all(header, buf, headers) }
     }

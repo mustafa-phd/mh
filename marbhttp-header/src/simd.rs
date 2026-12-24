@@ -2081,4 +2081,163 @@ def_items! {
         dispatch_simd!(buf.len(), avx512: return unsafe { get_header_avx512(buf, hs, he, name) }, avx2: return unsafe { get_header_avx2(buf, hs, he, name) }, sse42: return unsafe { get_header_sse42(buf, hs, he, name) }, neon: return unsafe { get_header_neon(buf, hs, he, name) });
         get_header_swar(buf, hs, he, name)
     }
+
+    #[inline(always)] fn parse_port_until_delim(ps: &[u8], mut p: usize) -> Option<(Option<u16>, usize)> {
+        let len = ps.len();
+        if p == len || ps[p] == b'/' || ps[p] == b'?' { return Some((None, p)); }
+        let (start, mut val) = (p, 0u32);
+        while p < len {
+            let (b, d) = (ps[p], ps[p].wrapping_sub(b'0'));
+            if d <= 9 { val = val * 10 + d as u32; p += 1; if p - start > 5 { return None; } }
+            else if b == b'/' || b == b'?' { break; } else { return None; }
+        }
+        (val <= 65_535).then_some((Some(val as u16), p))
+    }
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    unsafe fn pchar16_sse2(p: *const u8) -> (u32, u32) {
+        // SAFETY: SSE2 is baseline on x86_64; caller guarantees `p..p.add(16)` is in bounds.
+        unsafe {
+            let d = _mm_loadu_si128(p as *const __m128i);
+            let bad_a = _mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(d, _mm_set1_epi8(0x20)), _mm_set1_epi8(31)), _mm_set1_epi8(-103));
+            let bad_m = _mm_or_si128(_mm_cmpgt_epi8(_mm_add_epi8(d, _mm_set1_epi8(90)), _mm_set1_epi8(-103)), _mm_cmpeq_epi8(_mm_or_si128(d, _mm_set1_epi8(2)), _mm_set1_epi8(b'>' as i8)));
+            let bad = _mm_andnot_si128(_mm_cmpeq_epi8(d, _mm_set1_epi8(b'_' as i8)), _mm_and_si128(bad_a, bad_m));
+            (_mm_movemask_epi8(bad) as u32, _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_set1_epi8(b'?' as i8))) as u32)
+        }
+    }
+    #[inline(always)] fn build_pq(base_off: u32, len: usize, qpos: Option<usize>) -> marbhttp_header_secure::uri::PathAndQuery {
+        match qpos {
+            Some(q) => marbhttp_header_secure::uri::PathAndQuery { path: Span { off: base_off, len: q as u32 }, query: Some(Span { off: base_off + q as u32 + 1, len: (len - q - 1) as u32 }) },
+            None => marbhttp_header_secure::uri::PathAndQuery { path: Span { off: base_off, len: len as u32 }, query: None },
+        }
+    }
+    #[inline(always)] pub(crate) fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
+        let len = s.len();
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            let ptr = s.as_ptr();
+            if len <= 32 {
+                // SAFETY: `16 <= len <= 32`, so both 16-byte loads are in bounds.
+                let ((b0, q0), (b1, q1)) = unsafe { (pchar16_sse2(ptr), pchar16_sse2(ptr.add(len - 16))) };
+                if (b0 | b1) != 0 { return None; }
+                let qpos = if q0 != 0 { Some(q0.trailing_zeros() as usize) } else if q1 != 0 { Some(len - 16 + q1.trailing_zeros() as usize) } else { None };
+                return Some(build_pq(base_off, len, qpos));
+            }
+            let (mut i, mut qpos) = (0usize, None);
+            while i + 16 <= len {
+                // SAFETY: `i + 16 <= len`.
+                let (b, q) = unsafe { pchar16_sse2(ptr.add(i)) };
+                if b != 0 { return None; }
+                if qpos.is_none() && q != 0 { qpos = Some(i + q.trailing_zeros() as usize); }
+                i += 16;
+            }
+            if i < len {
+                // SAFETY: `len >= 16`, so `len - 16..len` is in bounds.
+                let (b, q) = unsafe { pchar16_sse2(ptr.add(len - 16)) };
+                if b != 0 { return None; }
+                if qpos.is_none() && q != 0 { qpos = Some(len - 16 + q.trailing_zeros() as usize); }
+            }
+            return Some(build_pq(base_off, len, qpos));
+        }
+        let mut qpos = None;
+        for (i, &b) in s.iter().enumerate() {
+            if !(((b | 0x20).wrapping_sub(b'a') <= 25) || (b.wrapping_sub(0x26) <= 25 && (b | 2) != b'>') || b == b'_') { return None; }
+            if qpos.is_none() && b == b'?' { qpos = Some(i); }
+        }
+        Some(build_pq(base_off, len, qpos))
+    }
+    #[inline(always)] fn scan_regname_prefix(ps: &[u8], a_start: usize) -> Option<usize> {
+        let (len, rem) = (ps.len(), ps.len() - a_start);
+        #[cfg(target_arch = "x86_64")]
+        if rem >= 16 {
+            let ptr = ps.as_ptr();
+            // SAFETY: `a_start + 16 <= len`.
+            let (bh0, dm0) = unsafe { host16_sse2(ptr.add(a_start)) };
+            if bh0 != 0 {
+                let hlen = bh0.trailing_zeros() as usize;
+                // SAFETY: `a_start + hlen <= len`.
+                return (hlen != 0 && unsafe { host_short_check(ptr, a_start, hlen, 0, dm0 & ((1u32 << hlen) - 1)) }).then_some(hlen);
+            }
+            if rem >= 32 {
+                // SAFETY: `a_start + 32 <= len`.
+                let (bh1, dm1) = unsafe { host16_sse2(ptr.add(a_start + 16)) };
+                if bh1 != 0 {
+                    let (h1, hlen) = (bh1.trailing_zeros() as usize, 16 + bh1.trailing_zeros() as usize);
+                    let (d1, tail_dot) = (dm1 & ((1u32 << h1) - 1), if h1 == 0 { dm0 >> 15 } else { (dm1 & ((1u32 << h1) - 1)) >> (h1 - 1) });
+                    if (dm0 & 1) != 0 || tail_dot != 0 || ((dm0 & (dm0 >> 1)) | (d1 & (d1 >> 1)) | ((dm0 >> 15) & (d1 & 1))) != 0 { return None; }
+                    let ls = if d1 != 0 { 16 + (32 - d1.leading_zeros() as usize) } else if dm0 != 0 { 32 - dm0.leading_zeros() as usize } else { 0 };
+                    // SAFETY: `ls < hlen`, so `a_start + ls < len`.
+                    return (!unsafe { *ptr.add(a_start + ls) }.is_ascii_digit()).then_some(hlen);
+                }
+            }
+            return None;
+        }
+        let (mut i, mut prev_dot, mut ls) = (a_start, false, a_start);
+        while i < len {
+            let b = ps[i];
+            if b == b'.' { if i == a_start || prev_dot { return None; } (prev_dot, ls) = (true, i + 1); }
+            else if ((b | 0x20).wrapping_sub(b'a') <= 25) || b.wrapping_sub(b'0') <= 9 || b == b'-' { prev_dot = false; } else { break; }
+            i += 1;
+        }
+        let hlen = i - a_start;
+        (hlen > 0 && hlen <= 63 && !prev_dot && !ps[ls].is_ascii_digit()).then_some(hlen)
+    }
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    fn scan_ipv6_fast_sse2(ps: &[u8], start: usize) -> Option<usize> {
+        if start + 16 > ps.len() { return None; }
+        // SAFETY: SSE2 is baseline on x86_64 and `start + 16 <= ps.len()`.
+        let (rb, col, bad) = unsafe {
+            let d = _mm_loadu_si128(ps.as_ptr().add(start) as *const __m128i);
+            let col_v = _mm_cmpeq_epi8(d, _mm_set1_epi8(b':' as i8));
+            let bad_d = _mm_cmpgt_epi8(_mm_add_epi8(d, _mm_set1_epi8(80)), _mm_set1_epi8(-119));
+            let bad_h = _mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(d, _mm_set1_epi8(0x20)), _mm_set1_epi8(31)), _mm_set1_epi8(-123));
+            (_mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_set1_epi8(b']' as i8))) as u32, _mm_movemask_epi8(col_v) as u32, _mm_movemask_epi8(_mm_andnot_si128(col_v, _mm_and_si128(bad_d, bad_h))) as u32)
+        };
+        if rb == 0 { return None; }
+        let n = rb.trailing_zeros() as usize;
+        let mask = (1u32 << n) - 1;
+        if n < 2 || (bad & mask) != 0 { return None; }
+        let (c, last) = (col & mask, 1u32 << (n - 1));
+        let dc = c & (c >> 1);
+        if (c & (c >> 1) & (c >> 2)) != 0 || (dc & dc.wrapping_sub(1)) != 0 || ((c & 1) != 0 && (c & 2) == 0) || ((c & last) != 0 && (c & (last >> 1)) == 0) { return None; }
+        let h = (!c) & mask;
+        let h1 = h & (h >> 1);
+        if (h1 & (h1 >> 2) & (h >> 4)) != 0 { return None; }
+        let groups = (h & !(h << 1)).count_ones();
+        (if dc != 0 { groups < 8 } else { groups == 8 }).then_some(start + n)
+    }
+    #[inline(always)] fn scan_host_kind(ps: &[u8], a_start: usize) -> Option<(usize, marbhttp_header_secure::uri::HostKind)> {
+        if ps[a_start] == b'[' {
+            #[cfg(target_arch = "x86_64")]
+            return scan_ipv6_fast_sse2(ps, a_start + 1).map(|close| (close - a_start + 1, marbhttp_header_secure::uri::HostKind::Ipv6));
+            #[cfg(not(target_arch = "x86_64"))]
+            return None;
+        }
+        scan_regname_prefix(ps, a_start).map(|hlen| (hlen, marbhttp_header_secure::uri::HostKind::RegName))
+    }
+    #[inline(always)] pub(crate) fn parse_target_fast(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
+        use marbhttp_header_secure::uri::{Authority, ParsedTarget, PathAndQuery, TargetForm};
+        let len = ps.len();
+        if len == 0 { return None; }
+        if ps[0] == b'/' {
+            let pq = if len == 1 { PathAndQuery { path: Span { off: base_off, len: 1 }, query: None } } else if ps[1] == b'/' { return None; } else { scan_pq_fast(ps, base_off)? };
+            return Some(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
+        }
+        if len < 8 { return None; }
+        let w = read_le_u64(ps, 0);
+        let ss = if w == u64::from_le_bytes(*b"https://") { 5 } else if (w & 0x00FF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"http://\0") { 4 } else { return None };
+        let a_start = ss + 3;
+        if a_start >= len { return None; }
+        let (host_len, kind) = scan_host_kind(ps, a_start)?;
+        let mut p = a_start + host_len;
+        let port = if p < len && ps[p] == b':' { let (pt, np) = parse_port_until_delim(ps, p + 1)?; p = np; pt } else { None };
+        let pq = if p == len { None } else if ps[p] == b'/' || ps[p] == b'?' { Some(scan_pq_fast(&ps[p..], base_off + p as u32)?) } else { return None };
+        Some(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq })
+    }
+    #[inline(always)] pub(crate) fn parse_authority_fast(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::Authority> {
+        let len = s.len();
+        if len == 0 || len > 255 { return None; }
+        let (host_len, kind) = scan_host_kind(s, 0)?;
+        let port = if host_len == len { None } else if s[host_len] == b':' { let (pt, np) = parse_port_until_delim(s, host_len + 1)?; if np != len { return None; } pt } else { return None };
+        Some(marbhttp_header_secure::uri::Authority { host: Span { off: base_off, len: host_len as u32 }, port, kind })
+    }
 }
