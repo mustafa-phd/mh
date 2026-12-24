@@ -9,11 +9,11 @@
 //! ```
 
 use crate::{
-    bail_if, compact_items, doc_enum, ensure, is_all_vchar_sp, is_ctl_byte,
+    bail_if, compact_items, doc_enum, ensure, eq_ascii_4, is_all_vchar_sp, is_ctl_byte,
     sink::write_atomic,
     trim_ows,
-    uri::{self, Authority, HostKind},
-    ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+    uri::{self, Authority},
+    ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -160,12 +160,42 @@ compact_items! {
 
     #[inline]
     fn is_bare_ipv6(s: &[u8]) -> bool {
-        if s.len() < 2 || s.len() > 45 || s.contains(&b'[') || s.contains(&b']') { return false; }
-        let mut buf = [0u8; 48];
-        buf[0] = b'[';
-        buf[1..1 + s.len()].copy_from_slice(s);
-        buf[1 + s.len()] = b']';
-        uri::parse_authority_bytes(&buf[..s.len() + 2]).is_ok_and(|a| a.kind() == HostKind::Ipv6 && a.port().is_none())
+        let len = s.len();
+        if !(2..=45).contains(&len) { return false; }
+        let (mut i, mut groups, mut seen_dc) = (0usize, 0u8, false);
+        if s[0] == b':' {
+            if s[1] != b':' { return false; }
+            (seen_dc, i) = (true, 2);
+            if i == len { return true; }
+        }
+        while i < len {
+            let (seg, mut digits) = (i, 0u8);
+            while i < len && digits < 4 && HEX_LUT[s[i] as usize] != 0xFF { (i, digits) = (i + 1, digits + 1); }
+            if i == len {
+                if digits == 0 || groups >= 8 { return false; }
+                groups += 1;
+                break;
+            }
+            match s[i] {
+                b':' => {
+                    if digits == 0 || groups >= 8 { return false; }
+                    (groups, i) = (groups + 1, i + 1);
+                    if i >= len { return false; }
+                    if s[i] == b':' {
+                        if seen_dc { return false; }
+                        (seen_dc, i) = (true, i + 1);
+                        if i == len { break; }
+                    }
+                }
+                b'.' => {
+                    if !uri::_fast_canonical_ipv4(&s[seg..]) { return false; }
+                    groups += 2;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        if seen_dc { groups < 8 } else { groups == 8 }
     }
 
     #[inline]
@@ -184,9 +214,9 @@ compact_items! {
         ensure!(!s.is_empty(), ForwardedError::InvalidNode);
         if s[0] == b'[' {
             let close = s.iter().position(|&b| b == b']').ok_or(ForwardedError::InvalidNode)?;
-            let a = uri::parse_authority_bytes(&s[..close + 1]).map_err(|_| ForwardedError::InvalidNode)?;
-            ensure!(a.kind() == HostKind::Ipv6 && a.port().is_none(), ForwardedError::InvalidNode);
-            let id = NodeId::Ipv6(&s[1..close]);
+            let ip = &s[1..close];
+            ensure!(is_bare_ipv6(ip), ForwardedError::InvalidNode);
+            let id = NodeId::Ipv6(ip);
             let rest = &s[close + 1..];
             if rest.is_empty() { return Ok(Node { id, port: None }); }
             ensure!(rest[0] == b':', ForwardedError::InvalidNode);
@@ -211,42 +241,75 @@ compact_items! {
             if b == b'\\' {
                 p += 1;
                 let &c = s.get(p).ok_or(ForwardedError::InvalidSyntax)?;
-                ensure!(c == b'\t' || (0x20..0x7f).contains(&c) || c >= 0x80, ForwardedError::InvalidSyntax);
+                bail_if!(is_ctl_byte(c), ForwardedError::InvalidSyntax);
                 escaped = true;
                 p += 1;
             } else if b == b'"' {
                 return Ok((&s[i + 1..p], p + 1, escaped));
             } else {
-                ensure!(b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80, ForwardedError::InvalidSyntax);
+                bail_if!(is_ctl_byte(b), ForwardedError::InvalidSyntax);
                 p += 1;
             }
         }
         Err(ForwardedError::InvalidSyntax)
     }
 
-    /// Splits the next element at an unquoted `,`.
-    fn split_unquoted_comma(s: &[u8]) -> Result<(&[u8], Option<&[u8]>), ForwardedError> {
-        let (mut i, mut in_q) = (0usize, false);
-        while i < s.len() {
-            let b = s[i];
-            bail_if!(is_ctl_byte(b), ForwardedError::InvalidSyntax);
-            if in_q {
-                if b == b'\\' {
-                    i += 1;
-                    let &c = s.get(i).ok_or(ForwardedError::InvalidSyntax)?;
-                    bail_if!(is_ctl_byte(c), ForwardedError::InvalidSyntax);
-                } else if b == b'"' {
-                    in_q = false;
-                }
-            } else if b == b'"' {
-                in_q = true;
-            } else if b == b',' {
-                return Ok((&s[..i], Some(&s[i + 1..])));
-            }
+    /// Single-pass fused parser for a `Forwarded` element, optionally stopping at an unquoted `,`.
+    fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ForwardedElement<'a>, Option<&'a [u8]>), ForwardedError> {
+        let mut i = 0usize;
+        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); }
+        let mut el = ForwardedElement::empty();
+        loop {
+            while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+            let ks = i;
+            while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
+            ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
+            let key = &s[ks..i];
             i += 1;
+            ensure!(i < s.len(), ForwardedError::InvalidSyntax);
+            let (val, had_esc) = if s[i] == b'"' {
+                let (inner, next, esc) = scan_quoted(s, i)?;
+                i = next;
+                (inner, esc)
+            } else {
+                let vs = i;
+                while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
+                ensure!(i > vs, ForwardedError::InvalidSyntax);
+                (&s[vs..i], false)
+            };
+            match (key.len(), key[0] | 0x20) {
+                (2, b'b') if (key[1] | 0x20) == b'y' => {
+                    bail_if!(el.by.is_some() || had_esc, ForwardedError::InvalidSyntax);
+                    el.by = Some(parse_node(val)?);
+                }
+                (3, b'f') if (key[1] | 0x20) == b'o' && (key[2] | 0x20) == b'r' => {
+                    bail_if!(el.for_node.is_some() || had_esc, ForwardedError::InvalidSyntax);
+                    el.for_node = Some(parse_node(val)?);
+                }
+                (4, b'h') if eq_ascii_4(key, 0, b"host") => {
+                    bail_if!(el.host.is_some() || had_esc, ForwardedError::InvalidSyntax);
+                    ensure!(is_valid_host_no_empty_port(val), ForwardedError::InvalidHost);
+                    el.host = Some(val);
+                }
+                (5, b'p') if eq_ascii_4(key, 0, b"prot") && (key[4] | 0x20) == b'o' => {
+                    bail_if!(el.proto.is_some() || had_esc, ForwardedError::InvalidSyntax);
+                    ensure!(uri::scheme_valid(val), ForwardedError::InvalidProto);
+                    el.proto = Some(val);
+                }
+                _ => {
+                    ensure!(el.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions);
+                    el.extensions[el.extension_count] = (key, val);
+                    el.extension_count += 1;
+                }
+            }
+            while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+            if i == s.len() { return Ok((el, None)); }
+            if allow_comma && s[i] == b',' { return Ok((el, Some(&s[i + 1..]))); }
+            ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
+            i += 1;
+            ensure!(i < s.len(), ForwardedError::InvalidSyntax);
         }
-        ensure!(!in_q, ForwardedError::InvalidSyntax);
-        Ok((s, None))
     }
 
     impl<'a> ForwardedElement<'a> {
@@ -260,62 +323,9 @@ compact_items! {
         #[inline] pub fn extensions(&self) -> &[(&'a [u8], &'a [u8])] { &self.extensions[..self.extension_count] }
 
         /// Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters).
+        #[inline]
         pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
-            let s = trim_ows(raw);
-            ensure!(!s.is_empty(), ForwardedError::Empty);
-            let mut el = Self::empty();
-            let mut i = 0usize;
-            loop {
-                while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
-                let ks = i;
-                while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
-                ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
-                let key = &s[ks..i];
-                i += 1;
-                ensure!(i < s.len(), ForwardedError::InvalidSyntax);
-                let (val, quoted, had_esc) = if s[i] == b'"' {
-                    let (inner, next, esc) = scan_quoted(s, i)?;
-                    i = next;
-                    (inner, true, esc)
-                } else {
-                    let vs = i;
-                    while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
-                    ensure!(i > vs, ForwardedError::InvalidSyntax);
-                    (&s[vs..i], false, false)
-                };
-                match (key.len(), key[0] | 0x20) {
-                    (2, b'b') if key.eq_ignore_ascii_case(b"by") => {
-                        bail_if!(el.by.is_some() || had_esc, ForwardedError::InvalidSyntax);
-                        el.by = Some(parse_node(val)?);
-                    }
-                    (3, b'f') if key.eq_ignore_ascii_case(b"for") => {
-                        bail_if!(el.for_node.is_some() || had_esc, ForwardedError::InvalidSyntax);
-                        el.for_node = Some(parse_node(val)?);
-                    }
-                    (4, b'h') if key.eq_ignore_ascii_case(b"host") => {
-                        bail_if!(el.host.is_some() || had_esc, ForwardedError::InvalidSyntax);
-                        ensure!(is_valid_host_no_empty_port(val), ForwardedError::InvalidHost);
-                        el.host = Some(val);
-                    }
-                    (5, b'p') if key.eq_ignore_ascii_case(b"proto") => {
-                        bail_if!(el.proto.is_some() || had_esc, ForwardedError::InvalidSyntax);
-                        ensure!(uri::scheme_valid(val), ForwardedError::InvalidProto);
-                        el.proto = Some(val);
-                    }
-                    _ => {
-                        ensure!(el.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions);
-                        let _ = quoted;
-                        el.extensions[el.extension_count] = (key, val);
-                        el.extension_count += 1;
-                    }
-                }
-                while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
-                if i == s.len() { break; }
-                ensure!(s[i] == b';', ForwardedError::InvalidSyntax);
-                i += 1;
-                ensure!(i < s.len(), ForwardedError::InvalidSyntax);
-            }
-            Ok(el)
+            parse_forwarded_step(raw, false).map(|(el, _)| el)
         }
 
         /// Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values.
@@ -399,13 +409,10 @@ compact_items! {
                 self.rest = trim_ows(self.rest);
                 if self.rest.is_empty() { self.done = true; return Some(Err(ForwardedError::Empty)); }
             }
-            match split_unquoted_comma(self.rest) {
-                Ok((seg, next)) => {
+            match parse_forwarded_step(self.rest, true) {
+                Ok((el, next)) => {
                     match next { Some(r) => self.rest = r, None => self.done = true }
-                    match ForwardedElement::parse(seg) {
-                        Ok(el) => Some(Ok(el)),
-                        Err(e) => { self.done = true; Some(Err(e)) }
-                    }
+                    Some(Ok(el))
                 }
                 Err(e) => { self.done = true; Some(Err(e)) }
             }
@@ -432,8 +439,9 @@ compact_items! {
 
     #[inline]
     fn is_valid_xff_ip(s: &[u8]) -> bool {
-        if uri::_fast_canonical_ipv4(s) || is_bare_ipv6(s) { return true; }
-        s.first() == Some(&b'[') && s.last() == Some(&b']') && uri::parse_authority_bytes(s).is_ok_and(|a| a.kind() == HostKind::Ipv6 && a.port().is_none())
+        if s.is_empty() { return false; }
+        if s[0] == b'[' { return s.len() >= 4 && s[s.len() - 1] == b']' && is_bare_ipv6(&s[1..s.len() - 1]); }
+        uri::_fast_canonical_ipv4(s) || is_bare_ipv6(s)
     }
 
     impl<'a> Iterator for XForwardedForIter<'a> {
@@ -465,14 +473,23 @@ compact_items! {
     /// Returns `Ok(None)` if `trusted_proxies` is greater than or equal to the total number of hops.
     #[inline]
     pub fn resolve_x_forwarded_for_client(input: &[u8], trusted_proxies: usize) -> Result<Option<&[u8]>, ForwardedError> {
-        let mut count = 0usize;
-        for hop in parse_x_forwarded_for(input) {
-            hop?;
-            count += 1;
+        let mut rem = trim_ows(input);
+        ensure!(!rem.is_empty(), ForwardedError::Empty);
+        let (mut idx_from_right, mut resolved) = (0usize, None);
+        loop {
+            let (seg, next_rem) = match rem.iter().rposition(|&b| b == b',') {
+                Some(i) => (&rem[i + 1..], Some(&rem[..i])),
+                None => (rem, None),
+            };
+            let ip = trim_ows(seg);
+            ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
+            if idx_from_right == trusted_proxies { resolved = Some(ip); }
+            idx_from_right += 1;
+            match next_rem {
+                Some(r) => rem = r,
+                None => return Ok(resolved),
+            }
         }
-        if trusted_proxies >= count { return Ok(None); }
-        let target = count - 1 - trusted_proxies;
-        parse_x_forwarded_for(input).nth(target).transpose()
     }
 
     /// Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value.
@@ -551,70 +568,48 @@ compact_items! {
         Ok(i)
     }
 
-    fn split_via_comma(s: &[u8]) -> Result<(&[u8], Option<&[u8]>), ForwardedError> {
-        let (mut i, mut depth) = (0usize, 0usize);
-        while i < s.len() {
-            let b = s[i];
-            bail_if!(is_ctl_byte(b), ForwardedError::InvalidVia);
-            if depth > 0 {
-                if b == b'\\' {
-                    i += 1;
-                    let &c = s.get(i).ok_or(ForwardedError::InvalidVia)?;
-                    bail_if!(is_ctl_byte(c), ForwardedError::InvalidVia);
-                } else if b == b'(' {
-                    depth += 1;
-                    ensure!(depth <= 8, ForwardedError::InvalidVia);
-                } else if b == b')' {
-                    depth -= 1;
-                }
-            } else if b == b'(' {
-                depth = 1;
-            } else if b == b')' {
-                return Err(ForwardedError::InvalidVia);
-            } else if b == b',' {
-                return Ok((&s[..i], Some(&s[i + 1..])));
-            }
+    /// Single-pass fused parser for a `Via` hop, optionally stopping at a depth-0 `,`.
+    fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Option<&'a [u8]>), ForwardedError> {
+        let mut i = 0usize;
+        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); }
+        let p_start = i;
+        while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
+        ensure!(i > p_start, ForwardedError::InvalidVia);
+        let (protocol_name, protocol_version) = if i < s.len() && s[i] == b'/' {
+            let pn = &s[p_start..i];
             i += 1;
-        }
-        ensure!(depth == 0, ForwardedError::InvalidVia);
-        Ok((s, None))
+            let pv_start = i;
+            while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
+            ensure!(i > pv_start, ForwardedError::InvalidVia);
+            (Some(pn), &s[pv_start..i])
+        } else {
+            (None, &s[p_start..i])
+        };
+        let ws_start = i;
+        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia);
+        let rb_start = i;
+        while i < s.len() && !matches!(s[i], b' ' | b'\t') && !(allow_comma && s[i] == b',') { i += 1; }
+        let received_by = &s[rb_start..i];
+        ensure!(is_tchar(received_by) || is_valid_host_no_empty_port(received_by), ForwardedError::InvalidVia);
+        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        if i == s.len() { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment: None }, None)); }
+        if allow_comma && s[i] == b',' { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment: None }, Some(&s[i + 1..]))); }
+        let end = scan_comment(s, i)?;
+        let comment = Some(&s[i..end]);
+        i = end;
+        while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
+        if i == s.len() { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, None)); }
+        if allow_comma && s[i] == b',' { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, Some(&s[i + 1..]))); }
+        Err(ForwardedError::InvalidVia)
     }
 
     impl<'a> ViaHop<'a> {
         /// Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`).
+        #[inline]
         pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> {
-            let s = trim_ows(raw);
-            ensure!(!s.is_empty(), ForwardedError::Empty);
-            let mut i = 0usize;
-            while i < s.len() && !matches!(s[i], b' ' | b'\t') { i += 1; }
-            let proto_part = &s[..i];
-            let (protocol_name, protocol_version) = match proto_part.iter().position(|&b| b == b'/') {
-                Some(sl) => {
-                    let (pn, pv) = (&proto_part[..sl], &proto_part[sl + 1..]);
-                    ensure!(is_tchar(pn) && is_tchar(pv), ForwardedError::InvalidVia);
-                    (Some(pn), pv)
-                }
-                None => {
-                    ensure!(is_tchar(proto_part), ForwardedError::InvalidVia);
-                    (None, proto_part)
-                }
-            };
-            let ws_start = i;
-            while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
-            ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia);
-            let rb_start = i;
-            while i < s.len() && !matches!(s[i], b' ' | b'\t') { i += 1; }
-            let received_by = &s[rb_start..i];
-            ensure!(is_tchar(received_by) || is_valid_host_no_empty_port(received_by), ForwardedError::InvalidVia);
-            while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; }
-            let comment = if i < s.len() {
-                let end = scan_comment(s, i)?;
-                ensure!(end == s.len(), ForwardedError::InvalidVia);
-                Some(&s[i..end])
-            } else {
-                None
-            };
-            Ok(Self { protocol_name, protocol_version, received_by, comment })
+            parse_via_step(raw, false).map(|(hop, _)| hop)
         }
 
         /// Transactionally encodes this [`ViaHop`] into `out`.
@@ -652,13 +647,10 @@ compact_items! {
                 self.rest = trim_ows(self.rest);
                 if self.rest.is_empty() { self.done = true; return Some(Err(ForwardedError::Empty)); }
             }
-            match split_via_comma(self.rest) {
-                Ok((seg, next)) => {
+            match parse_via_step(self.rest, true) {
+                Ok((hop, next)) => {
                     match next { Some(r) => self.rest = r, None => self.done = true }
-                    match ViaHop::parse(seg) {
-                        Ok(hop) => Some(Ok(hop)),
-                        Err(e) => { self.done = true; Some(Err(e)) }
-                    }
+                    Some(Ok(hop))
                 }
                 Err(e) => { self.done = true; Some(Err(e)) }
             }
