@@ -1,10 +1,10 @@
 use std::process::ExitCode;
 
 use bench::diff_oracle::{
-    check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_request_framing_parity,
-    verify_response_framing_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
+    check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_uri_invariants,
+    HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
 };
-use bench::{die_arg, items, DiffReport};
+use bench::{items, run_help_only_bin, DiffReport};
 
 const RESP_SAMPLE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Request-Id: req-0192837465\r\n\r\n";
 const CHUNKED_SAMPLE: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: sha256=abc\r\n\r\n";
@@ -21,8 +21,7 @@ items! {
     fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[&[u8]], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
         let (mut tm, mut cm) = (0, 0);
         let check_frame = |buf: &[u8], ctx: &str, fail: &mut usize| {
-            let res = if M::IS_RESPONSE { verify_response_framing_parity(buf) } else { verify_request_framing_parity(buf) };
-            if let Err(e) = res { record_capped(fail, 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG)); }
+            if let Err(e) = M::verify_framing_parity(buf) { record_capped(fail, 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG)); }
         };
         for len in 0..=sample.len() {
             let buf = &sample[..len];
@@ -234,23 +233,7 @@ items! {
         println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.fails);
         r
     }
-    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<bool, String> {
-        let mut help = false;
-        for a in args {
-            match a.as_ref() {
-                "-h" | "--help" => help = true,
-                other => return Err(format!("unknown argument '{other}'")),
-            }
-        }
-        Ok(help)
-    }
-    fn main() -> ExitCode {
-        if parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg) {
-            println!("Usage: sec_diff [OPTIONS]\n\nOptions:\n  -h, --help    Print this help message and exit.");
-            return ExitCode::SUCCESS;
-        }
-        run_sec_diff().exit_code()
-    }
+    fn main() -> ExitCode { run_help_only_bin("sec_diff", run_sec_diff) }
 }
 
 #[cfg(test)]
@@ -264,8 +247,8 @@ mod tests {
             let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35, 30, 46], fails: [0; 16] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
             (0..16).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
-            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (true, true, false));
-            assert!(parse_cli(["--unknown"]).is_err());
+            assert_eq!((bench::parse_help_only(["--help"]).unwrap(), bench::parse_help_only(["-h"]).unwrap(), bench::parse_help_only::<[&str; 0], _>([]).unwrap()), (true, true, false));
+            assert!(bench::parse_help_only(["--unknown"]).is_err());
         }
     }
 }
