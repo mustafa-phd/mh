@@ -341,13 +341,13 @@ fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
     all_err(bad9, small_name, E::TrailerMalformedName);
     all_err(&w301, big_name, E::TrailerMalformedName);
     all_err(b"0\r\nX: v\r\n\r\n", zero_name, E::TrailerMalformedName);
-    let (lim10, lim9, lim8, line35_wire, mut seen_cb, lf10) = (
-        C::new().with_max_trailer_line(10),
-        C::new().with_max_trailer_line(9),
+    let (lim8, lim7, lim6, line35_wire, mut seen_cb, lf9) = (
         C::new().with_max_trailer_line(8),
+        C::new().with_max_trailer_line(7),
+        C::new().with_max_trailer_line(6),
         b"0\r\nX-Exact-Line: 0123456789012345678\r\n\r\n",
         0usize,
-        C::new().with_strict_crlf(false).with_max_trailer_line(10),
+        C::new().with_strict_crlf(false).with_max_trailer_line(9),
     );
     eq!(
         decode_secure_chunked_with(ok8, &small_name, |_| {}) => Ok(ok8.len()); validate_trailers(&ok8[3..ok8.len() - 2], &small_name) => Ok(());
@@ -362,17 +362,17 @@ fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
         encode_chunk_end_with_trailers_config([(n300.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)).is_ok() => true;
         encode_chunk_end_with_trailers_config([(n301.as_slice(), b"v".as_slice())], &big_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName);
         encode_chunk_end_with_trailers_config([(b"X".as_slice(), b"v".as_slice())], &zero_name, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::InvalidTrailerName);
-        decode_secure_chunked_with(line35_wire, &C::new().with_max_trailer_line(35), |_| {}) => Ok(line35_wire.len());
-        decode_secure_chunked_with_trailer_cb(line35_wire, &C::new().with_max_trailer_line(35), |_| {}, |_| seen_cb += 1) => Ok(line35_wire.len()); seen_cb => 1;
-        validate_trailers(b"X-A: 1234\n", &lf10) => Ok(()); validate_trailers(b"X-A: 1234\r\n", &lf10) => Err(E::MalformedTrailer); validate_trailers(b"X-A: 123\r\n", &lf10) => Ok(());
+        decode_secure_chunked_with(line35_wire, &C::new().with_max_trailer_line(33), |_| {}) => Ok(line35_wire.len());
+        decode_secure_chunked_with_trailer_cb(line35_wire, &C::new().with_max_trailer_line(33), |_| {}, |_| seen_cb += 1) => Ok(line35_wire.len()); seen_cb => 1;
+        validate_trailers(b"X-A: 1234\n", &lf9) => Ok(()); validate_trailers(b"X-A: 1234\r\n", &lf9) => Ok(()); validate_trailers(b"X-A: 12345\n", &lf9) => Err(E::MalformedTrailer); validate_trailers(b"X-A: 12345\r\n", &lf9) => Err(E::MalformedTrailer);
     );
     let mut sink = SliceSink::new(&mut enc_buf);
     eq!(
-        encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &lim10, None, &mut sink) => Ok(15); sink.as_slice() => b"0\r\nX-A: 123\r\n\r\n".as_slice();
-        decode_secure_chunked_with(sink.as_slice(), &lim10, |_| {}) => Ok(15); validate_trailers(b"X-A: 123\r\n", &lim10) => Ok(());
-        drive_ch(sink.as_slice(), lim10, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice(); drive_ip(sink.as_slice(), lim10, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice();
+        encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &lim8, None, &mut sink) => Ok(15); sink.as_slice() => b"0\r\nX-A: 123\r\n\r\n".as_slice();
+        decode_secure_chunked_with(sink.as_slice(), &lim8, |_| {}) => Ok(15); validate_trailers(b"X-A: 123\r\n", &lim8) => Ok(());
+        drive_ch(sink.as_slice(), lim8, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice(); drive_ip(sink.as_slice(), lim8, 1).unwrap().2.as_slice() => b"X-A: 123\r\n".as_slice();
     );
-    for tight in [lim9, lim8] {
+    for tight in [lim7, lim6] {
         all_err(b"0\r\nX-A: 123\r\n\r\n", tight, E::MalformedTrailer);
         eq!(
             encode_chunk_end_with_trailers_config([(b"X-A".as_slice(), b"123".as_slice())], &tight, None, &mut SliceSink::new(&mut enc_buf)) => Err(EE::ForbiddenTrailer);
@@ -380,7 +380,7 @@ fn configurable_max_trailer_name_and_exact_max_trailer_line_crlf() {
             validate_trailers(b"X-A: 123\r\n", &tight) => Err(E::MalformedTrailer);
         );
     }
-    for tight in [34usize, 33] {
+    for tight in [32usize, 31] {
         let cfg = C::new().with_max_trailer_line(tight);
         all_err(line35_wire, cfg, E::MalformedTrailer);
         assert_eq!(decode_secure_chunked_with_trailer_cb(line35_wire, &cfg, |_| {}, |_| {}), Err(E::MalformedTrailer));
@@ -488,7 +488,7 @@ fn cycle20_wave4_security_parity_allowlist_overflow_inplace_and_expect100() {
     );
     let (trl_wire, ip_wire) = (b"0\r\nX-A: 1234567890\r\nX-B: 1234567890\r\n\r\n", b"5\r\nhello\r\n0\r\nETag: 1111111111\r\nX-Two: 2222222222\r\n\r\n");
     for win in [1usize, 4, 9, usize::MAX] {
-        eq!(drive_ch(trl_wire, C::new().with_max_trailer_line(16), win) => Err(E::MalformedTrailer); drive_ch(trl_wire, C::new().with_max_total_trailer_bytes(30), win) => Err(E::MalformedTrailer));
+        eq!(drive_ch(trl_wire, C::new().with_max_trailer_line(14), win) => Err(E::MalformedTrailer); drive_ch(trl_wire, C::new().with_max_total_trailer_bytes(30), win) => Err(E::MalformedTrailer));
     }
     eq!(
         drive_ip_trl(ip_wire, def, 20) => (b"hello".to_vec(), ip_wire.len(), vec![(b"ETag".to_vec(), b"1111111111".to_vec()), (b"X-Two".to_vec(), b"2222222222".to_vec())]);
