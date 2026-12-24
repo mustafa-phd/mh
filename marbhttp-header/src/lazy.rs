@@ -27,9 +27,7 @@ def_items! {
         /// Byte offset where the terminating blank line starts.
         pub headers_end: u32,
     }
-    #[cold] #[inline(never)] fn parse_head_err(e: Error, over: bool) -> Error {
-        if matches!(e, Error::Incomplete) && over { Error::Invalid } else { e }
-    }
+    #[cold] #[inline(never)] fn parse_head_err(e: Error, over: bool) -> Error { if matches!(e, Error::Incomplete) && over { Error::Invalid } else { e } }
     #[inline(always)] fn finish_head(head: &[u8], full_len: usize, method: Span, path: Span, ver_hs: u64, end: Option<usize>) -> Result<(LazyHead, usize), Error> {
         let Some(e) = end else { return Err(parse_head_err(Error::Incomplete, full_len > crate::simd::MAX_TOTAL)); };
         let consumed = e + 1 + usize::from(e + 1 < head.len() && head[e] == b'\r');
@@ -37,24 +35,13 @@ def_items! {
     }
     /// Parses the HTTP/1.x request line and locates the terminating blank line without eagerly parsing headers.
     #[inline(always)] pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
-        let tot = buf.len().min(crate::simd::MAX_TOTAL);
-        let head = &buf[..tot];
-        let (method, path, version, hs) = match crate::simd::parse_lazy_request_line(head) {
-            Ok(v) => v,
-            Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)),
-        };
-        let ver_hs = (hs as u64) | ((version as u64) << 32);
-        let end = if hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')) {
-            Some(hs)
-        } else {
-            crate::simd::find_blank_line(head, hs)
-        };
-        finish_head(head, buf.len(), method, path, ver_hs, end)
+        let tot = buf.len().min(crate::simd::MAX_TOTAL); let head = &buf[..tot];
+        let (method, path, version, hs) = match crate::simd::parse_lazy_request_line(head) { Ok(v) => v, Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)) };
+        let end = if hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')) { Some(hs) } else { crate::simd::find_blank_line(head, hs) };
+        finish_head(head, buf.len(), method, path, (hs as u64) | ((version as u64) << 32), end)
     }
     /// Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds.
-    pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool {
-        crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize)
-    }
+    pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool { crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     /// Finds the first header matching `name` (ASCII case-insensitive) without validating other headers.
     #[inline(always)] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
@@ -66,8 +53,7 @@ def_items! {
     pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         ensure!(hs <= he && he <= buf.len(), Error::Invalid);
-        if hs == he { return Ok(None); }
-        crate::simd::checked_lookup(buf, hs, he, name)
+        if hs == he { Ok(None) } else { crate::simd::checked_lookup(buf, hs, he, name) }
     }
     /// Zero-allocation iterator yielding every [`Span`] matching a header name in a [`LazyHead`].
     #[derive(Clone, Debug)] pub struct LazyHeaderValuesIter<'a, 'n> { buf: &'a [u8], pos: usize, end: usize, name: &'n [u8] }
@@ -76,10 +62,7 @@ def_items! {
         #[inline] fn next(&mut self) -> Option<Span> {
             if self.pos >= self.end { return None; }
             let Some((sp, le)) = crate::simd::first_line_match_fast::<false>(self.buf, self.pos, self.end, self.name)
-                .or_else(|| crate::simd::get_header_slow::<false>(self.buf, self.pos, self.end, self.name)) else {
-                self.pos = self.end;
-                return None;
-            };
+                .or_else(|| crate::simd::get_header_slow::<false>(self.buf, self.pos, self.end, self.name)) else { self.pos = self.end; return None; };
             self.pos = advance_eol(self.buf, le, self.end);
             Some(sp)
         }
@@ -105,9 +88,7 @@ def_items! {
                 if let Some(kh) = classify_known_header(&buf[pos..at]) { idx.record_slot(kh, slot); }
                 slot += 1;
                 crate::simd::find_eol_swar_slice(buf, at + 1, he)
-            } else {
-                at
-            };
+            } else { at };
             pos = advance_eol(buf, le, he);
         }
         idx
@@ -117,16 +98,13 @@ def_items! {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         ensure!(hs <= he && he <= buf.len(), Error::Invalid);
         if hs == he { return Ok((HeaderIndex::empty(), &[])); }
-        let blank_len = if he < buf.len() {
-            if buf[he] == b'\n' { 1 } else if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else { 0 }
-        } else { 0 };
+        let blank_len = if he < buf.len() && buf[he] == b'\n' { 1 } else if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else { 0 };
         if blank_len != 0 && he - hs >= 32 {
             let (consumed, cnt) = crate::simd::dispatch_parse_headers(&buf[hs..he + blank_len], crate::simd::slice_as_uninit_mut(out))?;
             ensure!(consumed == (he - hs) + blank_len, Error::Invalid);
             let mut idx = HeaderIndex::empty();
             for (slot, h) in out[..cnt].iter_mut().enumerate() {
-                h.name.off += hs as u32;
-                h.value.off += hs as u32;
+                (h.name.off, h.value.off) = (h.name.off + hs as u32, h.value.off + hs as u32);
                 if let Some(kh) = classify_known_header(h.name.as_slice(buf)) { idx.record_slot(kh, slot); }
             }
             return Ok((idx, &out[..cnt]));

@@ -44,51 +44,28 @@ def_items! {
     const MAX_HEADERS: usize = 48;
     macro_rules! def_msg_types {
         ($H:ident, $C:ident, $Alias:ident, $reset:ident, $reset_h:ident, ($($fdoc:literal, $f:ident : $ty:ty = $def:expr),*), ($($sl:ident : $sf:ident),*)) => {
-            /// Parsed HTTP/1.x start-line metadata and header count without inline header storage.
-            #[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct $H {
-                /// Number of parsed headers stored in the accompanying header buffer.
-                pub count: usize,
-                $(#[doc = $fdoc] pub $f: $ty,)*
-            }
-            impl $H { $(/// Returns the corresponding byte slice from `b`.
-            #[inline] pub fn $sl<'a>(&self, b: &'a [u8]) -> &'a [u8] { self.$sf.as_slice(b) })* }
-            /// Parsed HTTP/1.x message head with inline storage for up to `N` header spans.
-            #[repr(C)] #[derive(Clone, Debug, PartialEq, Eq)] pub struct $C<const N: usize> {
-                /// Number of active parsed headers in `headers[..count]`.
-                pub count: usize,
-                $(#[doc = $fdoc] pub $f: $ty,)*
-                /// Inline fixed-capacity array of parsed header spans.
-                pub headers: [Header; N],
-            }
-            /// Convenience alias with the default inline header capacity (`48`).
-            pub type $Alias = $C<MAX_HEADERS>;
+            #[doc = "Parsed HTTP/1.x start-line metadata and header count without inline header storage."]
+            #[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct $H { #[doc = "Number of parsed headers stored in the accompanying header buffer."] pub count: usize, $(#[doc = $fdoc] pub $f: $ty,)* }
+            impl $H { $(#[doc = "Returns the corresponding byte slice from `b`."] #[inline] pub fn $sl<'a>(&self, b: &'a [u8]) -> &'a [u8] { self.$sf.as_slice(b) })* }
+            #[doc = "Parsed HTTP/1.x message head with inline storage for up to `N` header spans."]
+            #[repr(C)] #[derive(Clone, Debug, PartialEq, Eq)] pub struct $C<const N: usize> { #[doc = "Number of active parsed headers in `headers[..count]`."] pub count: usize, $(#[doc = $fdoc] pub $f: $ty,)* #[doc = "Inline fixed-capacity array of parsed header spans."] pub headers: [Header; N] }
+            #[doc = "Convenience alias with the default inline header capacity (`48`)."] pub type $Alias = $C<MAX_HEADERS>;
             impl<const N: usize> Default for $C<N> { fn default() -> Self { Self { count: 0, $($f: $def,)* headers: [Header::default(); N] } } }
             impl<const N: usize> $C<N> {
-                /// Returns the active parsed header spans (`&self.headers[..self.count.min(N)]`).
-                pub fn headers_slice(&self) -> &[Header] { &self.headers[..self.count.min(N)] }
-                /// Iterates over `(name, value)` byte slices for all parsed headers.
-                #[inline] pub fn headers_iter<'a>(&'a self, buf: &'a [u8]) -> HeadersIter<'a> { HeadersIter { headers: self.headers_slice().iter(), buf } }
-                /// Finds the first header value matching `name` (ASCII case-insensitive), returning `None` if absent or spans are out of bounds.
-                #[inline] pub fn get_header<'a>(&self, buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> { get_header_in(self.headers_slice(), buf, name) }
-                /// Iterates over all header values matching `name` (ASCII case-insensitive), such as repeated `Set-Cookie` or `Connection` headers.
-                #[inline] pub fn get_all<'a, 'n>(&'a self, buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { get_headers_in(self.headers_slice(), buf, name) }
-                /// Alias for [`Self::get_all`] iterating over all header values matching `name` (ASCII case-insensitive).
-                #[inline] pub fn headers_all<'a, 'n>(&'a self, buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { self.get_all(buf, name) }
-                /// Builds a stack-allocated O(1) [`HeaderIndex`] over the parsed headers referencing `buf`.
-                #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { HeaderIndex::from_headers(buf, self.headers_slice()) }
-                /// Looks up the first value of `header` in O(1) using a prebuilt [`HeaderIndex`] from [`Self::header_index`].
-                #[inline] pub fn get_indexed<'a>(&self, buf: &'a [u8], index: &HeaderIndex, header: KnownHeader) -> Option<&'a [u8]> { index.get(header, buf, self.headers_slice()) }
-                /// Iterates over all values of `header` in O(1) using a prebuilt [`HeaderIndex`] from [`Self::header_index`].
-                #[inline] pub fn get_all_indexed<'a>(&'a self, buf: &'a [u8], index: &HeaderIndex, header: KnownHeader) -> IndexedHeaderValuesIter<'a> { index.get_all(header, buf, self.headers_slice()) }
-                /// Returns `(name, value)` byte slices for active header `i`, panicking if `i >= self.count`.
-                pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) { let h = self.headers[..self.count][i]; (h.name.as_slice(buf), h.value.as_slice(buf)) }
-                /// Checked variant of [`Self::header_slice`] returning `None` if `i >= self.count` or spans are out of bounds.
-                pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> { let h = self.headers.get(..self.count)?.get(i)?; Some((h.name.get(buf)?, h.value.get(buf)?)) }
+                #[doc = "Returns the active parsed header spans (`&self.headers[..self.count.min(N)]`)."] pub fn headers_slice(&self) -> &[Header] { &self.headers[..self.count.min(N)] }
+                #[doc = "Iterates over `(name, value)` byte slices for all parsed headers."] #[inline] pub fn headers_iter<'a>(&'a self, buf: &'a [u8]) -> HeadersIter<'a> { HeadersIter { headers: self.headers_slice().iter(), buf } }
+                #[doc = "Finds the first header value matching `name` (ASCII case-insensitive), returning `None` if absent or spans are out of bounds."] #[inline] pub fn get_header<'a>(&self, buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> { get_header_in(self.headers_slice(), buf, name) }
+                #[doc = "Iterates over all header values matching `name` (ASCII case-insensitive), such as repeated `Set-Cookie` or `Connection` headers."] #[inline] pub fn get_all<'a, 'n>(&'a self, buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { get_headers_in(self.headers_slice(), buf, name) }
+                #[doc = "Alias for [`Self::get_all`] iterating over all header values matching `name` (ASCII case-insensitive)."] #[inline] pub fn headers_all<'a, 'n>(&'a self, buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { self.get_all(buf, name) }
+                #[doc = "Builds a stack-allocated O(1) [`HeaderIndex`] over the parsed headers referencing `buf`."] #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { HeaderIndex::from_headers(buf, self.headers_slice()) }
+                #[doc = "Looks up the first value of `header` in O(1) using a prebuilt [`HeaderIndex`] from [`Self::header_index`]."] #[inline] pub fn get_indexed<'a>(&self, buf: &'a [u8], index: &HeaderIndex, header: KnownHeader) -> Option<&'a [u8]> { index.get(header, buf, self.headers_slice()) }
+                #[doc = "Iterates over all values of `header` in O(1) using a prebuilt [`HeaderIndex`] from [`Self::header_index`]."] #[inline] pub fn get_all_indexed<'a>(&'a self, buf: &'a [u8], index: &HeaderIndex, header: KnownHeader) -> IndexedHeaderValuesIter<'a> { index.get_all(header, buf, self.headers_slice()) }
+                #[doc = "Returns `(name, value)` byte slices for active header `i`, panicking if `i >= self.count`."] pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) { let h = self.headers[..self.count][i]; (h.name.as_slice(buf), h.value.as_slice(buf)) }
+                #[doc = "Checked variant of [`Self::header_slice`] returning `None` if `i >= self.count` or spans are out of bounds."] pub fn header_slice_checked<'a>(&self, buf: &'a [u8], i: usize) -> Option<(&'a [u8], &'a [u8])> { let h = self.headers.get(..self.count)?.get(i)?; Some((h.name.get(buf)?, h.value.get(buf)?)) }
                 #[inline(always)] fn head(&self) -> $H { $H { count: self.count, $($f: self.$f,)* } }
                 #[inline(always)] fn apply_head(&mut self, h: $H) { self.count = h.count; $(self.$f = h.$f;)* }
                 #[inline(always)] fn apply_head_clear(&mut self, h: $H) { let old = self.count.min(N); self.apply_head(h); if h.count < old { clear_headers_tail(&mut self.headers[h.count..old]); } }
-                $(/// Returns the corresponding byte slice from `b`.
-                #[inline] pub fn $sl<'a>(&self, b: &'a [u8]) -> &'a [u8] { self.$sf.as_slice(b) })*
+                $(#[doc = "Returns the corresponding byte slice from `b`."] #[inline] pub fn $sl<'a>(&self, b: &'a [u8]) -> &'a [u8] { self.$sf.as_slice(b) })*
             }
             #[inline(always)] pub(crate) fn $reset_h(out: &mut $H) { *out = $H::default(); }
             fn $reset<const N: usize>(out: &mut $C<N>) { out.apply_head_clear($H::default()); }
@@ -96,58 +73,27 @@ def_items! {
     }
     #[cold] #[inline(never)] fn clear_headers_tail(s: &mut [Header]) { s.fill(Header::default()); }
     def_msg_types!(RequestHead, RequestN, Request, reset_request, reset_request_head, ("Span of the HTTP request method.", method: Span = Span::default(), "Span of the HTTP request target/path.", path: Span = Span::default(), "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (method_slice: method, path_slice: path));
-    impl RequestHead {
-        crate::impl_req_target_methods!();
-    }
+    impl RequestHead { crate::impl_req_target_methods!(); }
     impl<const N: usize> RequestN<N> {
         crate::impl_req_target_methods!();
         /// Finds the first `Host` header span and parses it into a zero-copy [`uri::Authority`].
         #[inline] pub fn parse_host(&self, buf: &[u8]) -> Option<Result<uri::Authority, SecureError>> {
-            let h = self.headers_slice().iter().find(|h| {
-                h.name.len == 4 && h.name.get(buf).is_some_and(|n| {
-                    marbhttp_header_secure::_swar::is_host_w4(u32::from_le_bytes([n[0], n[1], n[2], n[3]]) | 0x2020_2020)
-                })
-            })?;
+            let h = self.headers_slice().iter().find(|h| h.name.len == 4 && h.name.get(buf).is_some_and(|n| marbhttp_header_secure::_swar::is_host_w4(u32::from_le_bytes([n[0], n[1], n[2], n[3]]) | 0x2020_2020)))?;
             Some(uri::parse_authority(buf, h.value))
         }
     }
     def_msg_types!(ResponseHead, ResponseN, Response, reset_response, reset_response_head, ("Span of the HTTP response reason phrase.", reason: Span = Span::default(), "Three-digit HTTP status code.", code: u16 = 0, "HTTP/1.x minor version (`0` or `1`).", version: u8 = 0), (reason_slice: reason));
-    impl ResponseHead {
-        /// Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`.
-        #[inline] pub const fn status_code(&self) -> Option<crate::StatusCode> { crate::StatusCode::from_u16(self.code) }
-    }
-    impl<const N: usize> ResponseN<N> {
-        /// Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`.
-        #[inline] pub const fn status_code(&self) -> Option<crate::StatusCode> { crate::StatusCode::from_u16(self.code) }
-    }
-    /// Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Proxy-Connection`).
+    impl ResponseHead { #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."] #[inline] pub const fn status_code(&self) -> Option<crate::StatusCode> { crate::StatusCode::from_u16(self.code) } }
+    impl<const N: usize> ResponseN<N> { #[doc = "Returns the validated [`StatusCode`](crate::StatusCode) if `self.code` is in `100..=599`."] #[inline] pub const fn status_code(&self) -> Option<crate::StatusCode> { crate::StatusCode::from_u16(self.code) } }
+    #[doc = "Returns `true` if `name` is an RFC 9110 §7.6.1 standard hop-by-hop header (including `Proxy-Connection`)."]
     #[inline] pub fn is_hop_by_hop_header(name: &[u8]) -> bool {
-        let eq_ci = |lit: &[u8]| name.len() == lit.len() && crate::simd::name_eq_ci_unchecked(name, lit);
-        match name.len() {
-            2 => eq_ci(b"te"),
-            7 => eq_ci(b"trailer") || eq_ci(b"upgrade"),
-            10 => eq_ci(b"connection") || eq_ci(b"keep-alive"),
-            16 => eq_ci(b"proxy-connection"),
-            17 => eq_ci(b"transfer-encoding"),
-            18 => eq_ci(b"proxy-authenticate"),
-            19 => eq_ci(b"proxy-authorization"),
-            _ => false,
-        }
+        let eq = |lit: &[u8]| name.len() == lit.len() && crate::simd::name_eq_ci_unchecked(name, lit);
+        match name.len() { 2 => eq(b"te"), 7 => eq(b"trailer") || eq(b"upgrade"), 10 => eq(b"connection") || eq(b"keep-alive"), 16 => eq(b"proxy-connection"), 17 => eq(b"transfer-encoding"), 18 => eq(b"proxy-authenticate"), 19 => eq(b"proxy-authorization"), _ => false }
     }
-    /// Returns `true` if `name` is nominated as a comma-separated token in a `Connection` header value (ASCII case-insensitive).
-    #[inline] pub fn is_connection_option(connection_header: &[u8], name: &[u8]) -> bool {
-        if name.is_empty() { return false; }
-        connection_header.split(|&b| b == b',').any(|part| {
-            let tok = marbhttp_header_secure::trim_ows(part);
-            tok.len() == name.len() && crate::simd::name_eq_ci_unchecked(tok, name)
-        })
-    }
-    /// Double-ended iterator over `(name, value)` byte slices of parsed headers.
-    #[derive(Clone, Debug)] pub struct HeadersIter<'a> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8] }
-    impl<'a> HeadersIter<'a> {
-        /// Creates a [`HeadersIter`] over a dynamic slice of parsed [`Header`] spans referencing `buf`.
-        #[inline] pub fn new(headers: &'a [Header], buf: &'a [u8]) -> Self { Self { headers: headers.iter(), buf } }
-    }
+    #[doc = "Returns `true` if `name` is nominated as a comma-separated token in a `Connection` header value (ASCII case-insensitive)."]
+    #[inline] pub fn is_connection_option(connection_header: &[u8], name: &[u8]) -> bool { !name.is_empty() && connection_header.split(|&b| b == b',').any(|p| { let t = marbhttp_header_secure::trim_ows(p); t.len() == name.len() && crate::simd::name_eq_ci_unchecked(t, name) }) }
+    #[doc = "Double-ended iterator over `(name, value)` byte slices of parsed headers."] #[derive(Clone, Debug)] pub struct HeadersIter<'a> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8] }
+    impl<'a> HeadersIter<'a> { #[doc = "Creates a [`HeadersIter`] over a dynamic slice of parsed [`Header`] spans referencing `buf`."] #[inline] pub fn new(headers: &'a [Header], buf: &'a [u8]) -> Self { Self { headers: headers.iter(), buf } } }
     impl<'a> Iterator for HeadersIter<'a> {
         type Item = (&'a [u8], &'a [u8]);
         #[inline] fn next(&mut self) -> Option<Self::Item> { self.headers.next().map(|h| (h.name.as_slice(self.buf), h.value.as_slice(self.buf))) }
@@ -156,54 +102,27 @@ def_items! {
     impl DoubleEndedIterator for HeadersIter<'_> { #[inline] fn next_back(&mut self) -> Option<Self::Item> { self.headers.next_back().map(|h| (h.name.as_slice(self.buf), h.value.as_slice(self.buf))) } }
     impl ExactSizeIterator for HeadersIter<'_> { #[inline] fn len(&self) -> usize { self.headers.len() } }
     impl core::iter::FusedIterator for HeadersIter<'_> {}
-    /// Double-ended O(1)-per-step iterator over all header value slices matching a header name (ASCII case-insensitive).
-    #[derive(Clone, Debug)] pub struct HeaderValuesIter<'a, 'n> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8], name: &'n [u8], lf: u8, lt: u8 }
+    #[doc = "Double-ended O(1)-per-step iterator over all header value slices matching a header name (ASCII case-insensitive)."] #[derive(Clone, Debug)] pub struct HeaderValuesIter<'a, 'n> { headers: core::slice::Iter<'a, Header>, buf: &'a [u8], name: &'n [u8], lf: u8, lt: u8 }
     #[inline(always)] fn match_header_span<'a>(h: &Header, buf: &'a [u8], name: &[u8], lf: u8, lt: u8) -> Option<&'a [u8]> {
-        let nlen = name.len();
-        if h.name.len as usize != nlen { return None; }
-        if nlen == 0 { return h.value.get(buf); }
-        let off = h.name.off as usize;
-        let nb = buf.get(off..off.checked_add(nlen)?)?;
+        let nlen = name.len(); if h.name.len as usize != nlen { return None; } else if nlen == 0 { return h.value.get(buf); }
+        let nb = buf.get(h.name.off as usize..(h.name.off as usize).checked_add(nlen)?)?;
         ((nb[nlen - 1] | lf) == lt && (nlen == 1 || crate::simd::name_eq_ci_unchecked(nb, name))).then(|| h.value.get(buf)).flatten()
     }
-    impl<'a> Iterator for HeaderValuesIter<'a, '_> {
-        type Item = &'a [u8];
-        #[inline] fn next(&mut self) -> Option<Self::Item> { self.headers.find_map(|h| match_header_span(h, self.buf, self.name, self.lf, self.lt)) }
-        #[inline] fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(self.headers.len())) }
-    }
+    impl<'a> Iterator for HeaderValuesIter<'a, '_> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { self.headers.find_map(|h| match_header_span(h, self.buf, self.name, self.lf, self.lt)) } #[inline] fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(self.headers.len())) } }
     impl DoubleEndedIterator for HeaderValuesIter<'_, '_> { #[inline] fn next_back(&mut self) -> Option<Self::Item> { self.headers.by_ref().rev().find_map(|h| match_header_span(h, self.buf, self.name, self.lf, self.lt)) } }
     impl core::iter::FusedIterator for HeaderValuesIter<'_, '_> {}
-    /// Iterates over all header values matching `name` (ASCII case-insensitive) in a dynamic header slice.
-    #[inline] pub fn get_headers_in<'a, 'n>(headers: &'a [Header], buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> {
-        let (lf, lt) = if name.is_empty() { (0, 0) } else { crate::simd::fold_byte(name[name.len() - 1]) };
-        HeaderValuesIter { headers: headers.iter(), buf, name, lf, lt }
-    }
-    def_err_enum!(
-        /// Syntax error returned by the span HTTP/1.x parser APIs.
-        pub enum Error { Incomplete => "incomplete HTTP message", Invalid => "invalid HTTP syntax", TooManyHeaders => "too many HTTP headers" }
-    );
-    pub(crate) const CUR_NON_CRLF: u8 = 1;
-    pub(crate) const CUR_US: u8 = 2;
-    const CUR_KNOWN_METHOD: u8 = 4;
-    /// Opaque resumable parser cursor for incremental HTTP/1.x head parsing.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ParseCursor { pub(crate) offset: u32, pub(crate) count: u32, pub(crate) scan: u32, pub(crate) aux: u32, pub(crate) phase: u8, pub(crate) flags: u8 }
+    #[doc = "Iterates over all header values matching `name` (ASCII case-insensitive) in a dynamic header slice."] #[inline] pub fn get_headers_in<'a, 'n>(headers: &'a [Header], buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { let (lf, lt) = if name.is_empty() { (0, 0) } else { crate::simd::fold_byte(name[name.len() - 1]) }; HeaderValuesIter { headers: headers.iter(), buf, name, lf, lt } }
+    def_err_enum!(#[doc = "Syntax error returned by the span HTTP/1.x parser APIs."] pub enum Error { Incomplete => "incomplete HTTP message", Invalid => "invalid HTTP syntax", TooManyHeaders => "too many HTTP headers" });
+    pub(crate) const CUR_NON_CRLF: u8 = 1; pub(crate) const CUR_US: u8 = 2; const CUR_KNOWN_METHOD: u8 = 4;
+    #[doc = "Opaque resumable parser cursor for incremental HTTP/1.x head parsing."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ParseCursor { pub(crate) offset: u32, pub(crate) count: u32, pub(crate) scan: u32, pub(crate) aux: u32, pub(crate) phase: u8, pub(crate) flags: u8 }
     impl ParseCursor {
-        /// Creates a fresh cursor at the start of an HTTP message.
-        #[inline(always)] pub const fn new() -> Self { Self { offset: 0, count: 0, scan: 0, aux: 0, phase: 0, flags: 0 } }
-        /// Resets this cursor back to its initial state.
-        #[inline(always)] pub fn reset(&mut self) { *self = Self::new(); }
-        /// Returns `true` if no partial parse progress is stored in this cursor.
-        #[inline(always)] pub const fn is_fresh(&self) -> bool { self.offset == 0 && self.count == 0 && self.scan == 0 && self.aux == 0 && self.phase == 0 && self.flags == 0 }
-        /// Returns the current committed byte offset where the next incremental resume will continue.
-        #[inline(always)] pub const fn offset(&self) -> usize { self.offset as usize }
-        /// Returns the number of complete headers already parsed and preserved in this cursor.
-        #[inline(always)] pub const fn header_count(&self) -> usize { self.count as usize }
+        #[doc = "Creates a fresh cursor at the start of an HTTP message."] #[inline(always)] pub const fn new() -> Self { Self { offset: 0, count: 0, scan: 0, aux: 0, phase: 0, flags: 0 } }
+        #[doc = "Resets this cursor back to its initial state."] #[inline(always)] pub fn reset(&mut self) { *self = Self::new(); }
+        #[doc = "Returns `true` if no partial parse progress is stored in this cursor."] #[inline(always)] pub const fn is_fresh(&self) -> bool { self.offset == 0 && self.count == 0 && self.scan == 0 && self.aux == 0 && self.phase == 0 && self.flags == 0 }
+        #[doc = "Returns the current committed byte offset where the next incremental resume will continue."] #[inline(always)] pub const fn offset(&self) -> usize { self.offset as usize }
+        #[doc = "Returns the number of complete headers already parsed and preserved in this cursor."] #[inline(always)] pub const fn header_count(&self) -> usize { self.count as usize }
     }
-    /// Finds the first header value matching `name` (ASCII case-insensitive) in a dynamic header slice, returning `None` if absent or spans are out of bounds.
-    #[inline] pub fn get_header_in<'a>(headers: &[Header], buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-        let (lf, lt) = if name.is_empty() { (0, 0) } else { crate::simd::fold_byte(name[name.len() - 1]) };
-        headers.iter().find_map(|h| match_header_span(h, buf, name, lf, lt))
-    }
+    #[doc = "Finds the first header value matching `name` (ASCII case-insensitive) in a dynamic header slice, returning `None` if absent or spans are out of bounds."] #[inline] pub fn get_header_in<'a>(headers: &[Header], buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> { let (lf, lt) = if name.is_empty() { (0, 0) } else { crate::simd::fold_byte(name[name.len() - 1]) }; headers.iter().find_map(|h| match_header_span(h, buf, name, lf, lt)) }
     use crate::simd::{dispatch_parse, dispatch_parse_headers, dispatch_parse_response, slice_as_uninit_mut};
     use marbhttp_header_secure::{FramingState, HeadMeta};
     pub use marbhttp_header_secure::{ConnectionSignals, ParseError, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus};
@@ -220,25 +139,20 @@ def_items! {
     #[inline(always)] fn parse_headers_raw(b: &[u8], h: &mut [MaybeUninit<Header>]) -> Result<(usize, usize), Error> {
         dispatch_parse_headers(capped_head(b), h).map_err(|e| cap_inc(e, b.len() > crate::simd::MAX_TOTAL))
     }
-    /// Parses a standalone HTTP/1.x header or trailer block into `o`, returning `(consumed, count)`.
-    #[inline] pub fn parse_headers(b: &[u8], o: &mut [Header]) -> Result<(usize, usize), Error> { parse_headers_raw(b, slice_as_uninit_mut(o)) }
-    /// Parses a standalone HTTP/1.x header block into uninitialized storage `o`.
-    #[inline] pub fn parse_headers_uninit<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(o, |h| parse_headers_raw(b, h)) }
-    /// Incrementally parses a standalone HTTP/1.x header block across fragmented reads without rescanning completed headers.
+    #[doc = "Parses a standalone HTTP/1.x header or trailer block into `o`, returning `(consumed, count)`."] #[inline] pub fn parse_headers(b: &[u8], o: &mut [Header]) -> Result<(usize, usize), Error> { parse_headers_raw(b, slice_as_uninit_mut(o)) }
+    #[doc = "Parses a standalone HTTP/1.x header block into uninitialized storage `o`."] #[inline] pub fn parse_headers_uninit<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(o, |h| parse_headers_raw(b, h)) }
+    #[doc = "Incrementally parses a standalone HTTP/1.x header block across fragmented reads without rescanning completed headers."]
     pub fn parse_headers_resume(b: &[u8], o: &mut [Header], c: &mut ParseCursor) -> Result<(usize, usize), Error> {
         match crate::simd::dispatch_parse_headers_resume::<false>(capped_head(b), c.offset as usize, o, c, c.count as usize) { Err(Error::Incomplete) if b.len() <= crate::simd::MAX_TOTAL => Err(Error::Incomplete), r => { *c = ParseCursor::default(); r.map_err(|e| cap_inc(e, true)) } }
     }
     macro_rules! define_span_config {
         ($($fdoc:literal, $f:ident / $s:ident),*; $edoc:literal, $e:ident / $es:ident) => {
-            /// Opt-in leniency flags for the span HTTP/1.x parser APIs.
+            #[doc = "Opt-in leniency flags for the span HTTP/1.x parser APIs."]
             #[non_exhaustive] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SpanConfig { $(#[doc = $fdoc] pub $f: bool,)* #[doc = $edoc] pub $e: bool }
             impl SpanConfig {
-                /// Creates a strict `SpanConfig` with all leniency flags disabled.
-                #[inline(always)] pub const fn new() -> Self { Self { $($f: false,)* $e: false } }
-                $(/// Builder setter for the corresponding leniency flag.
-                #[inline(always)] pub const fn $s(mut self, v: bool) -> Self { self.$f = v; self })*
-                /// Builder setter for `allow_relaxed_header_values`.
-                #[inline(always)] pub const fn $es(mut self, v: bool) -> Self { self.$e = v; self }
+                #[doc = "Creates a strict `SpanConfig` with all leniency flags disabled."] #[inline(always)] pub const fn new() -> Self { Self { $($f: false,)* $e: false } }
+                $(#[doc = "Builder setter for the corresponding leniency flag."] #[inline(always)] pub const fn $s(mut self, v: bool) -> Self { self.$f = v; self })*
+                #[doc = "Builder setter for `allow_relaxed_header_values`."] #[inline(always)] pub const fn $es(mut self, v: bool) -> Self { self.$e = v; self }
                 #[inline(always)] const fn has_resp_hdr_flags(&self) -> bool { self.allow_spaces_after_header_name_in_responses || self.allow_obsolete_multiline_headers_in_responses || self.ignore_invalid_headers_in_responses }
                 #[inline(always)] const fn has_header_body_leniency(&self, r: bool) -> bool { self.allow_relaxed_header_values || if r { self.has_resp_hdr_flags() } else { self.ignore_invalid_headers_in_requests } }
                 #[inline(always)] const fn ignores_invalid_headers(&self, r: bool) -> bool { if r { self.ignore_invalid_headers_in_responses } else { self.ignore_invalid_headers_in_requests } }
@@ -286,14 +200,7 @@ pub mod diagnostic {
             HeaderValue => ("invalid HTTP header value", HeaderValue), NewLine => ("invalid HTTP line ending", NewLine),
             TooManyHeaders => ("too many HTTP headers", TooManyHeaders), HeadTooLarge => ("HTTP head too large", HeaderName),
         );
-        /// Detailed syntax error with classification and 0-based byte offset.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub struct SyntaxDiagnostic {
-            /// Category of the syntax failure.
-            pub kind: SyntaxErrorKind,
-            /// Zero-based byte offset in the input buffer where the error occurred.
-            pub offset: usize,
-        }
+        #[doc = "Detailed syntax error with classification and 0-based byte offset."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SyntaxDiagnostic { #[doc = "Category of the syntax failure."] pub kind: SyntaxErrorKind, #[doc = "Zero-based byte offset in the input buffer where the error occurred."] pub offset: usize }
         impl fmt::Display for SyntaxDiagnostic { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} at byte offset {}", self.kind, self.offset) } }
         impl core::error::Error for SyntaxDiagnostic {}
         pub(crate) enum DiagOutcome { Incomplete, Invalid(SyntaxDiagnostic) }
@@ -458,12 +365,9 @@ def_items! {
         try_fast_cfg!(b, c, g, is_resp, {}, |cap| dispatch_parse_headers(cap, hs), |_r| {});
         parse_head_cfg_core(b, hs, c, g, is_resp, |_| Ok(0))
     }
-    /// Parses a standalone HTTP/1.x header block with opt-in `SpanConfig` leniency.
-    #[inline] pub fn parse_headers_with_config(b: &[u8], o: &mut [Header], g: &SpanConfig) -> Result<(usize, usize), Error> { parse_headers_cfg_raw(b, slice_as_uninit_mut(o), None, g) }
-    /// Parses a standalone HTTP/1.x header block into uninitialized storage with `SpanConfig` leniency.
-    #[inline] pub fn parse_headers_uninit_with_config<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>], g: &SpanConfig) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(o, |h| parse_headers_cfg_raw(b, h, None, g)) }
-    /// Incrementally parses a standalone HTTP/1.x header block with `SpanConfig` leniency.
-    pub fn parse_headers_resume_with_config(b: &[u8], o: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<(usize, usize), Error> { parse_headers_cfg_raw(b, slice_as_uninit_mut(o), Some(c), g) }
+    #[doc = "Parses a standalone HTTP/1.x header block with opt-in `SpanConfig` leniency."] #[inline] pub fn parse_headers_with_config(b: &[u8], o: &mut [Header], g: &SpanConfig) -> Result<(usize, usize), Error> { parse_headers_cfg_raw(b, slice_as_uninit_mut(o), None, g) }
+    #[doc = "Parses a standalone HTTP/1.x header block into uninitialized storage with `SpanConfig` leniency."] #[inline] pub fn parse_headers_uninit_with_config<'h>(b: &[u8], o: &'h mut [MaybeUninit<Header>], g: &SpanConfig) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(o, |h| parse_headers_cfg_raw(b, h, None, g)) }
+    #[doc = "Incrementally parses a standalone HTTP/1.x header block with `SpanConfig` leniency."] pub fn parse_headers_resume_with_config(b: &[u8], o: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<(usize, usize), Error> { parse_headers_cfg_raw(b, slice_as_uninit_mut(o), Some(c), g) }
     #[inline(always)] fn finish_resume_headers<const FUSED: bool>(b: &[u8], p: usize, hs: &mut [Header], c: &mut ParseCursor, cnt: usize, oc: &mut usize, init_flags: Option<u8>) -> Result<usize, Error> {
         if let Some(fl) = init_flags { *oc = 0; *c = ParseCursor { offset: p as u32, count: 0, scan: 0, aux: 0, phase: 0, flags: fl }; }
         match crate::simd::dispatch_parse_headers_resume::<FUSED>(b, p, hs, c, cnt) { Ok((e, n)) => { *oc = n; Ok(e) } Err(Error::Incomplete) => { *oc = c.count as usize; Err(Error::Incomplete) } Err(e) => Err(e) }
@@ -559,23 +463,20 @@ def_items! {
         if rem >= 8 {
             let w8 = crate::simd::read_le_u64(buf, pos);
             return match w4 {
-                POST if (w8 & 0x0000_00FF_FFFF_FFFF) == u64::from_le_bytes(*b"POST \0\0\0") => Some((4, 5, HeadMeta::METHOD_POST)),
-                HEAD if (w8 & 0x0000_00FF_FFFF_FFFF) == u64::from_le_bytes(*b"HEAD \0\0\0") => Some((4, 5, HeadMeta::METHOD_HEAD)),
-                DELE if (w8 & 0x00FF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") => Some((6, 7, HeadMeta::METHOD_DELETE)),
-                PATC if (w8 & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") => Some((5, 6, HeadMeta::METHOD_PATCH)),
-                TRAC if (w8 & 0x0000_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") => Some((5, 6, HeadMeta::METHOD_TRACE)),
+                POST if (w8 & 0xFF_FFFF_FFFF) == u64::from_le_bytes(*b"POST \0\0\0") => Some((4, 5, HeadMeta::METHOD_POST)),
+                HEAD if (w8 & 0xFF_FFFF_FFFF) == u64::from_le_bytes(*b"HEAD \0\0\0") => Some((4, 5, HeadMeta::METHOD_HEAD)),
+                DELE if (w8 & 0xFF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"DELETE \0") => Some((6, 7, HeadMeta::METHOD_DELETE)),
+                PATC if (w8 & 0xFFFF_FFFF_FFFF) == u64::from_le_bytes(*b"PATCH \0\0") => Some((5, 6, HeadMeta::METHOD_PATCH)),
+                TRAC if (w8 & 0xFFFF_FFFF_FFFF) == u64::from_le_bytes(*b"TRACE \0\0") => Some((5, 6, HeadMeta::METHOD_TRACE)),
                 OPTI if w8 == u64::from_le_bytes(*b"OPTIONS ") => Some((7, 8, HeadMeta::METHOD_OPTIONS)),
                 CONN if w8 == u64::from_le_bytes(*b"CONNECT ") => Some((7, 8, HeadMeta::METHOD_CONNECT)),
                 _ => None,
             };
         }
         match w4 {
-            POST if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_POST)),
-            HEAD if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_HEAD)),
-            PATC if rem >= 6 && buf[pos + 4..pos + 6] == *b"H " => Some((5, 6, HeadMeta::METHOD_PATCH)),
-            TRAC if rem >= 6 && buf[pos + 4..pos + 6] == *b"E " => Some((5, 6, HeadMeta::METHOD_TRACE)),
-            DELE if rem >= 7 && buf[pos + 4..pos + 7] == *b"TE " => Some((6, 7, HeadMeta::METHOD_DELETE)),
-            _ => None,
+            POST if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_POST)), HEAD if rem >= 5 && buf[pos + 4] == b' ' => Some((4, 5, HeadMeta::METHOD_HEAD)),
+            PATC if rem >= 6 && buf[pos + 4..pos + 6] == *b"H " => Some((5, 6, HeadMeta::METHOD_PATCH)), TRAC if rem >= 6 && buf[pos + 4..pos + 6] == *b"E " => Some((5, 6, HeadMeta::METHOD_TRACE)),
+            DELE if rem >= 7 && buf[pos + 4..pos + 7] == *b"TE " => Some((6, 7, HeadMeta::METHOD_DELETE)), _ => None,
         }
     }
     #[inline(always)] fn match_known_method(buf: &[u8], pos: usize) -> Option<(usize, usize, u8)> {
@@ -584,9 +485,9 @@ def_items! {
         if w4 == u32::from_le_bytes(*b"GET ") { Some((3, 4, HeadMeta::METHOD_GET)) } else { match_known_method_from_w4(buf, pos, w4) }
     }
     #[cold] #[inline(never)] fn method_token_len_slow(buf: &[u8], pos: usize) -> Result<(usize, usize), Error> {
-        let mut end = pos; while end < buf.len() && buf[end] != b' ' { ensure!(crate::TOKEN_MAP[buf[end] as usize], Error::Invalid); end += 1; }
-        if end >= buf.len() { return Err(Error::Incomplete); }
-        ensure!(end != pos, Error::Invalid); Ok((end - pos, end - pos + 1))
+        let mut e = pos; while e < buf.len() && buf[e] != b' ' { ensure!(crate::TOKEN_MAP[buf[e] as usize], Error::Invalid); e += 1; }
+        if e >= buf.len() { return Err(Error::Incomplete); }
+        ensure!(e != pos, Error::Invalid); Ok((e - pos, e - pos + 1))
     }
     #[inline(always)] fn method_token_len_meta(buf: &[u8], pos: usize) -> Result<(usize, usize, u8), Error> {
         if pos >= buf.len() { return Err(Error::Incomplete); }
@@ -599,158 +500,101 @@ def_items! {
                 if p > 0 && let Some(k) = c.as_deref_mut() { *k = ParseCursor { offset: 0, count: 0, scan: p as u32, aux: 0, phase: 5, flags: k.flags | (u8::from(!all_crlf) * CUR_NON_CRLF) }; }
                 return Err(Error::Incomplete);
             }
-            match b[p] {
-                b'\r' if b[p + 1] != b'\n' => return Err(Error::Invalid),
-                b'\r' => { n = n.saturating_add(1); p += 2; }
-                b'\n' => { all_crlf = false; n = n.saturating_add(1); p += 1; }
-                _ => return Ok((p, all_crlf, n)),
-            }
+            match b[p] { b'\r' if b[p + 1] != b'\n' => return Err(Error::Invalid), b'\r' => { n = n.saturating_add(1); p += 2; } b'\n' => { all_crlf = false; n = n.saturating_add(1); p += 1; } _ => return Ok((p, all_crlf, n)) }
         }
     }
     #[inline(always)] fn skip_leading_empty_lines_meta(b: &[u8], p: usize) -> Result<(usize, bool, u16), Error> {
         let &f = b.get(p).ok_or(Error::Incomplete)?;
-        if f != b'\r' && f != b'\n' { return Ok((p, true, 0)); }
-        skip_crlf_loop_meta(b, p, None)
+        if f != b'\r' && f != b'\n' { Ok((p, true, 0)) } else { skip_crlf_loop_meta(b, p, None) }
     }
     #[inline(always)] fn parse_request_line_impl<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize, HeadMeta), Error> {
-        let (method_span, pstart, mut meta) = request_line_prefix_meta::<FUSED>(buf, pos)?;
-        let pos = match crate::simd::path_scan(buf, pstart) { crate::simd::PathScan::Space(p) if p > pstart => p, crate::simd::PathScan::Eof => return Err(Error::Incomplete), _ => return Err(Error::Invalid) };
-        let (ver, next, line_crlf) = version_and_crlf_meta(buf, pos + 1)?;
-        if FUSED { meta.strict_crlf &= line_crlf; }
-        Ok((method_span, Span { off: pstart as u32, len: (pos - pstart) as u32 }, ver, next, meta))
+        let (ms, ps, mut meta) = request_line_prefix_meta::<FUSED>(buf, pos)?;
+        let p = match crate::simd::path_scan(buf, ps) { crate::simd::PathScan::Space(p) if p > ps => p, crate::simd::PathScan::Eof => return Err(Error::Incomplete), _ => return Err(Error::Invalid) };
+        let (ver, next, lc) = version_and_crlf_meta(buf, p + 1)?;
+        if FUSED { meta.strict_crlf &= lc; }
+        Ok((ms, Span { off: ps as u32, len: (p - ps) as u32 }, ver, next, meta))
     }
     #[cfg(not(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"), all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))))]
     #[inline(always)] pub(crate) fn parse_request_line_meta(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize, HeadMeta), Error> { parse_request_line_impl::<true>(buf, pos) }
-    #[inline(always)] pub(crate) fn parse_request_line(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize), Error> {
-        parse_request_line_impl::<false>(buf, pos).map(|(m, p, v, n, _)| (m, p, v, n))
-    }
+    #[inline(always)] pub(crate) fn parse_request_line(buf: &[u8], pos: usize) -> Result<(Span, Span, u8, usize), Error> { parse_request_line_impl::<false>(buf, pos).map(|(m, p, v, n, _)| (m, p, v, n)) }
     #[cold] #[inline(never)] fn request_line_prefix_slow<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, usize, HeadMeta), Error> {
         const EMPTY_META: HeadMeta = HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0);
         if buf.len().saturating_sub(pos) >= 4 {
             let w4 = crate::simd::read_le_u32(buf, pos);
-            let b0 = w4 as u8;
-            if b0 != b'\r' && b0 != b'\n' {
-                let (mlen, mws, tag) = match match_known_method_from_w4(buf, pos, w4) { Some(m) => m, None => { let (l, w) = method_token_len_slow(buf, pos)?; (l, w, HeadMeta::METHOD_UNKNOWN) } };
-                return Ok((Span { off: pos as u32, len: mlen as u32 }, pos + mws, if FUSED { HeadMeta::new(tag, true, 0) } else { EMPTY_META }));
+            if !matches!(w4 as u8, b'\r' | b'\n') {
+                let (ml, mw, tag) = match_known_method_from_w4(buf, pos, w4).map_or_else(|| method_token_len_slow(buf, pos).map(|(l, w)| (l, w, HeadMeta::METHOD_UNKNOWN)), Ok)?;
+                return Ok((Span { off: pos as u32, len: ml as u32 }, pos + mw, if FUSED { HeadMeta::new(tag, true, 0) } else { EMPTY_META }));
             }
         }
-        let (pos, lead_crlf, lead_cnt) = skip_leading_empty_lines_meta(buf, pos)?;
-        let (mlen, mws, tag) = method_token_len_meta(buf, pos)?;
-        Ok((Span { off: pos as u32, len: mlen as u32 }, pos + mws, if FUSED { HeadMeta::new(tag, lead_crlf, lead_cnt) } else { EMPTY_META }))
+        let (pos, lc, ln) = skip_leading_empty_lines_meta(buf, pos)?;
+        let (ml, mw, tag) = method_token_len_meta(buf, pos)?;
+        Ok((Span { off: pos as u32, len: ml as u32 }, pos + mw, if FUSED { HeadMeta::new(tag, lc, ln) } else { EMPTY_META }))
     }
     #[inline(always)] pub(crate) fn request_line_prefix_meta<const FUSED: bool>(buf: &[u8], pos: usize) -> Result<(Span, usize, HeadMeta), Error> {
         const EMPTY_META: HeadMeta = HeadMeta::new(HeadMeta::METHOD_UNKNOWN, true, 0);
-        if crate::simd::get_le_u32(buf, pos) == Some(u32::from_le_bytes(*b"GET ")) {
-            return Ok((Span { off: pos as u32, len: 3 }, pos + 4, if FUSED { HeadMeta::new(HeadMeta::METHOD_GET, true, 0) } else { EMPTY_META }));
-        }
+        if crate::simd::get_le_u32(buf, pos) == Some(u32::from_le_bytes(*b"GET ")) { return Ok((Span { off: pos as u32, len: 3 }, pos + 4, if FUSED { HeadMeta::new(HeadMeta::METHOD_GET, true, 0) } else { EMPTY_META })); }
         request_line_prefix_slow::<FUSED>(buf, pos)
     }
     #[inline(always)] fn parse_http_version_u64(v: u64) -> Result<u8, Error> {
-        if (v ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56) != 0 { return Err(Error::Invalid); }
+        ensure!((v ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56) == 0, Error::Invalid);
         Ok(((v >> 56) & 1) as u8)
     }
     #[cold] #[inline(never)] fn parse_http_version(buf: &[u8], pos: usize) -> Result<u8, Error> {
-        let Some(v) = crate::simd::get_le_u64(buf, pos) else {
-            let avail = &buf[pos..];
-            return Err(if avail != &b"HTTP/1."[..avail.len()] { Error::Invalid } else { Error::Incomplete });
-        };
+        let Some(v) = crate::simd::get_le_u64(buf, pos) else { let a = &buf[pos..]; return Err(if a != &b"HTTP/1."[..a.len()] { Error::Invalid } else { Error::Incomplete }); };
         parse_http_version_u64(v)
     }
-    #[cold] #[inline(never)] fn version_and_crlf_slow(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
-        let ver = parse_http_version(buf, pos)?;
-        let (next, crlf) = consume_eol_scalar_meta(buf, pos + 8)?;
-        Ok((ver, next, crlf))
-    }
+    #[cold] #[inline(never)] fn version_and_crlf_slow(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> { let (v, (n, c)) = (parse_http_version(buf, pos)?, consume_eol_scalar_meta(buf, pos + 8)?); Ok((v, n, c)) }
     #[inline(always)] pub(crate) fn version_and_crlf_meta(buf: &[u8], pos: usize) -> Result<(u8, usize, bool), Error> {
         if buf.len() - pos >= 10 {
-            let ver = parse_http_version_u64(crate::simd::read_le_u64(buf, pos))?;
-            let nl = crate::simd::read_le_u16(buf, pos + 8);
-            if nl == u16::from_le_bytes(*b"\r\n") { return Ok((ver, pos + 10, true)); }
-            if (nl as u8) == b'\n' { return Ok((ver, pos + 9, false)); }
-            return Err(Error::Invalid);
+            let (ver, nl) = (parse_http_version_u64(crate::simd::read_le_u64(buf, pos))?, crate::simd::read_le_u16(buf, pos + 8));
+            return if nl == u16::from_le_bytes(*b"\r\n") { Ok((ver, pos + 10, true)) } else if (nl as u8) == b'\n' { Ok((ver, pos + 9, false)) } else { Err(Error::Invalid) };
         }
         version_and_crlf_slow(buf, pos)
     }
     #[inline(always)] pub(crate) fn parse_status_code_3(b0: u8, b1: u8, b2: u8) -> Option<u16> {
         let (d0, d1, d2) = (b0.wrapping_sub(b'0'), b1.wrapping_sub(b'0'), b2.wrapping_sub(b'0'));
-        if (d0 > 9) | (d1 > 9) | (d2 > 9) { None } else { Some((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16)) }
+        ((d0 <= 9) & (d1 <= 9) & (d2 <= 9)).then(|| (d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16))
     }
     enum ResponseLinePrefix { Done(u8, u16, Span, usize, bool), Reason(u8, u16, usize) }
     #[inline(always)] fn parse_status_prefix_w16(pos: usize, w16: u128) -> Result<ResponseLinePrefix, Error> {
-        let ver_w = w16 as u64;
-        if (ver_w ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56) != 0 { return Err(Error::Invalid); }
-        let ver = ((ver_w >> 56) & 1) as u8;
-        if ((w16 >> 64) as u8) != b' ' { return Err(Error::Invalid); }
+        let ver = parse_http_version_u64(w16 as u64)?;
+        ensure!(((w16 >> 64) as u8) == b' ', Error::Invalid);
         let code = parse_status_code_3((w16 >> 72) as u8, (w16 >> 80) as u8, (w16 >> 88) as u8).ok_or(Error::Invalid)?;
         let (b12, b13, b14) = ((w16 >> 96) as u8, (w16 >> 104) as u8, (w16 >> 112) as u8);
+        let done = |off: usize, nxt: usize, cr: bool| Ok(ResponseLinePrefix::Done(ver, code, Span { off: (pos + off) as u32, len: 0 }, pos + nxt, cr));
         match b12 {
-            b' ' => match b13 {
-                b'\r' if b14 == b'\n' => Ok(ResponseLinePrefix::Done(ver, code, Span { off: (pos + 13) as u32, len: 0 }, pos + 15, true)),
-                b'\r' => Err(Error::Invalid),
-                b'\n' => Ok(ResponseLinePrefix::Done(ver, code, Span { off: (pos + 13) as u32, len: 0 }, pos + 14, false)),
-                _ => Ok(ResponseLinePrefix::Reason(ver, code, pos + 13)),
-            },
-            b'\r' if b13 == b'\n' => Ok(ResponseLinePrefix::Done(ver, code, Span { off: (pos + 12) as u32, len: 0 }, pos + 14, true)),
-            b'\n' => Ok(ResponseLinePrefix::Done(ver, code, Span { off: (pos + 12) as u32, len: 0 }, pos + 13, false)),
-            _ => Err(Error::Invalid),
+            b' ' => match b13 { b'\r' if b14 == b'\n' => done(13, 15, true), b'\r' => Err(Error::Invalid), b'\n' => done(13, 14, false), _ => Ok(ResponseLinePrefix::Reason(ver, code, pos + 13)) },
+            b'\r' if b13 == b'\n' => done(12, 14, true), b'\n' => done(12, 13, false), _ => Err(Error::Invalid),
         }
     }
     #[inline(always)] fn try_resp_prefix_17(buf: &[u8], pos: usize) -> Option<Result<ResponseLinePrefix, Error>> {
         let (&b16, w16) = (buf.get(pos + 16)?, crate::simd::get_le_u128(buf, pos)?);
         if w16 == u128::from_le_bytes(*b"HTTP/1.1 200 OK\r") && b16 == b'\n' { return Some(Ok(ResponseLinePrefix::Done(1, 200, Span { off: (pos + 13) as u32, len: 2 }, pos + 17, true))); }
-        let b0 = w16 as u8;
-        (b0 != b'\r' && b0 != b'\n').then(|| parse_status_prefix_w16(pos, w16))
+        (!matches!(w16 as u8, b'\r' | b'\n')).then(|| parse_status_prefix_w16(pos, w16))
     }
-    #[cold] #[inline(never)] fn response_line_prefix_slow(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> {
-        let (st, lead_crlf, lead_cnt) = skip_leading_empty_lines_meta(buf, pos)?;
-        Ok((response_line_prefix_after_empty_lines(buf, st)?, lead_crlf, lead_cnt))
-    }
-    #[inline(always)] fn response_line_prefix_meta(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> {
-        if let Some(r) = try_resp_prefix_17(buf, pos) { return Ok((r?, true, 0)); }
-        response_line_prefix_slow(buf, pos)
-    }
+    #[cold] #[inline(never)] fn response_line_prefix_slow(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> { let (st, lc, ln) = skip_leading_empty_lines_meta(buf, pos)?; Ok((response_line_prefix_after_empty_lines(buf, st)?, lc, ln)) }
+    #[inline(always)] fn response_line_prefix_meta(buf: &[u8], pos: usize) -> Result<(ResponseLinePrefix, bool, u16), Error> { if let Some(r) = try_resp_prefix_17(buf, pos) { Ok((r?, true, 0)) } else { response_line_prefix_slow(buf, pos) } }
     #[cold] #[inline(never)] fn response_line_prefix_after_empty_lines(buf: &[u8], pos: usize) -> Result<ResponseLinePrefix, Error> {
         if let Some(r) = try_resp_prefix_17(buf, pos) { return r; }
-        let total = buf.len();
-        let (pos, version, code, b) = if total - pos >= 13 {
-            let ver = parse_http_version(buf, pos)?;
-            let s = &buf[pos + 8..pos + 13];
-            if s[0] != b' ' { return Err(Error::Invalid); }
-            (pos + 12, ver, parse_status_code_3(s[1], s[2], s[3]).ok_or(Error::Invalid)?, s[4])
-        } else {
-            let (ver, p) = (parse_http_version(buf, pos)?, pos + 8);
-            if *buf.get(p).ok_or(Error::Incomplete)? != b' ' { return Err(Error::Invalid); }
-            if total - (p + 1) < 3 { return Err(if buf[p + 1..].iter().any(|&b| !b.is_ascii_digit()) { Error::Invalid } else { Error::Incomplete }); }
-            (p + 4, ver, parse_status_code_3(buf[p + 1], buf[p + 2], buf[p + 3]).ok_or(Error::Invalid)?, *buf.get(p + 4).ok_or(Error::Incomplete)?)
-        };
-        if b == b' ' { Ok(ResponseLinePrefix::Reason(version, code, pos + 1)) }
-        else { let (next, crlf) = consume_eol_scalar_meta(buf, pos)?; Ok(ResponseLinePrefix::Done(version, code, Span { off: pos as u32, len: 0 }, next, crlf)) }
+        let (ver, p) = (parse_http_version(buf, pos)?, pos + 8);
+        ensure!(*buf.get(p).ok_or(Error::Incomplete)? == b' ', Error::Invalid);
+        if buf.len() - (p + 1) < 3 { return Err(if buf[p + 1..].iter().any(|&b| !b.is_ascii_digit()) { Error::Invalid } else { Error::Incomplete }); }
+        let code = parse_status_code_3(buf[p + 1], buf[p + 2], buf[p + 3]).ok_or(Error::Invalid)?;
+        if *buf.get(p + 4).ok_or(Error::Incomplete)? == b' ' { Ok(ResponseLinePrefix::Reason(ver, code, p + 5)) }
+        else { let (nx, cr) = consume_eol_scalar_meta(buf, p + 4)?; Ok(ResponseLinePrefix::Done(ver, code, Span { off: (p + 4) as u32, len: 0 }, nx, cr)) }
     }
-    #[cold] #[inline(never)] fn scan_reason_line(buf: &[u8], reason_start: usize, scan: usize, cursor: Option<&mut ParseCursor>) -> Result<(Span, usize, bool), Error> {
-        let total = buf.len();
-        let (eol_pos, is_cr) = match crate::simd::swar_value_scan(buf, scan) {
-            crate::simd::SwarValueScan::Eol(e, cr) => (e, cr), crate::simd::SwarValueScan::Invalid => return Err(Error::Invalid),
-            crate::simd::SwarValueScan::Eof => { if let Some(c) = cursor { c.scan = total as u32; } return Err(Error::Incomplete); }
-        };
-        let next_pos = if is_cr {
-            if eol_pos + 1 >= total { if let Some(c) = cursor { c.scan = eol_pos as u32; } return Err(Error::Incomplete); }
-            ensure!(buf[eol_pos + 1] == b'\n', Error::Invalid); eol_pos + 2
-        } else { eol_pos + 1 };
-        Ok((Span { off: reason_start as u32, len: (eol_pos - reason_start) as u32 }, next_pos, is_cr))
+    #[cold] #[inline(never)] fn scan_reason_line(buf: &[u8], rs: usize, scan: usize, cursor: Option<&mut ParseCursor>) -> Result<(Span, usize, bool), Error> {
+        let (tot, (ep, cr)) = (buf.len(), match crate::simd::swar_value_scan(buf, scan) { crate::simd::SwarValueScan::Eol(e, cr) => (e, cr), crate::simd::SwarValueScan::Invalid => return Err(Error::Invalid), crate::simd::SwarValueScan::Eof => { if let Some(c) = cursor { c.scan = buf.len() as u32; } return Err(Error::Incomplete); } });
+        let nx = if cr { if ep + 1 >= tot { if let Some(c) = cursor { c.scan = ep as u32; } return Err(Error::Incomplete); } ensure!(buf[ep + 1] == b'\n', Error::Invalid); ep + 2 } else { ep + 1 };
+        Ok((Span { off: rs as u32, len: (ep - rs) as u32 }, nx, cr))
     }
     #[inline(always)] pub(crate) fn parse_response_line_meta(buf: &[u8], pos: usize) -> Result<(u8, u16, Span, usize, HeadMeta), Error> {
-        let (pref, lead_crlf, lead_cnt) = response_line_prefix_meta(buf, pos)?;
-        match pref {
-            ResponseLinePrefix::Done(v, c, r, next, crlf) => Ok((v, c, r, next, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lead_crlf & crlf, lead_cnt))),
-            ResponseLinePrefix::Reason(v, c, rs) => {
-                // Fast inline path for common short non-200 reason phrases (e.g. `No Content`, `Not Found`, `Not Modified`).
-                if let Some((reason, next, crlf)) = crate::simd::scan_reason_fast(buf, rs) {
-                    return Ok((v, c, reason, next, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lead_crlf & crlf, lead_cnt)));
-                }
-                let (reason, next, crlf) = scan_reason_line(buf, rs, rs, None)?;
-                Ok((v, c, reason, next, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lead_crlf & crlf, lead_cnt)))
-            }
-        }
+        let (pref, lc, ln) = response_line_prefix_meta(buf, pos)?;
+        let (v, c, r, nx, cr) = match pref {
+            ResponseLinePrefix::Done(v, c, r, nx, cr) => (v, c, r, nx, cr),
+            ResponseLinePrefix::Reason(v, c, rs) => { let (r, nx, cr) = crate::simd::scan_reason_fast(buf, rs).map_or_else(|| scan_reason_line(buf, rs, rs, None), Ok)?; (v, c, r, nx, cr) }
+        };
+        Ok((v, c, r, nx, HeadMeta::new(HeadMeta::METHOD_UNKNOWN, lc & cr, ln)))
     }
     #[inline(always)] fn prepare_secure_prefix<'a>(b: &'a [u8], cfg: &SecureConfig) -> Result<(&'a [u8], usize), SecureError> {
         ensure!(b.is_empty() || !matches!(b[0], b'\r' | b'\n') || count_leading_empty_lines(b, cfg.max_leading_empty_lines) <= cfg.max_leading_empty_lines, SecureError::TooManyLeadingEmptyLines);
@@ -773,198 +617,87 @@ def_items! {
         }
     }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn host_valid_fallback(b: &[u8]) -> bool { marbhttp_header_secure::host_valid(b) }
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    #[cold] #[inline(never)]
-    fn build_conn_signals_table() -> [ConnectionSignals; 4] {
-        let g = SecureConfig::new();
-        let make = |raw: &[u8], val: Span| {
-            let mut f = FramingState::new_response(&g);
-            f.header_no_underscores(raw, Span { off: 0, len: 10 }, val, 1, true);
-            f.finish(raw, None, None, 1, Some(200)).map_or(ConnectionSignals::default(), |m| m.connection)
-        };
-        [
-            ConnectionSignals::default(),
-            make(b"connectionkeep-alive", Span { off: 10, len: 10 }),
-            make(b"connectionclose", Span { off: 10, len: 5 }),
-            make(b"connectionkeep-alive, close", Span { off: 10, len: 17 }),
-        ]
+    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[cold] #[inline(never)] fn build_conn_signals_table() -> [ConnectionSignals; 4] {
+        let (g, mk) = (SecureConfig::new(), |raw: &[u8], val: Span| { let mut f = FramingState::new_response(&SecureConfig::new()); f.header_no_underscores(raw, Span { off: 0, len: 10 }, val, 1, true); f.finish(raw, None, None, 1, Some(200)).map_or(ConnectionSignals::default(), |m| m.connection) });
+        let _ = g; [ConnectionSignals::default(), mk(b"connectionkeep-alive", Span { off: 10, len: 10 }), mk(b"connectionclose", Span { off: 10, len: 5 }), mk(b"connectionkeep-alive, close", Span { off: 10, len: 17 })]
     }
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    #[inline(always)]
-    fn cached_conn_signals(bits: u8) -> ConnectionSignals {
-        static TABLE: std::sync::OnceLock<[ConnectionSignals; 4]> = std::sync::OnceLock::new();
-        TABLE.get_or_init(build_conn_signals_table)[(bits & 3) as usize]
+    #[cfg(target_arch = "x86_64")] #[inline(always)] fn resolve_conn_signals(bits: u8) -> ConnectionSignals {
+        #[cfg(feature = "std")] { static T: std::sync::OnceLock<[ConnectionSignals; 4]> = std::sync::OnceLock::new(); if bits == 0 { ConnectionSignals::default() } else { T.get_or_init(build_conn_signals_table)[(bits & 3) as usize] } }
+        #[cfg(not(feature = "std"))] { let _ = bits; ConnectionSignals::default() }
     }
-    #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn is_connection_10(n: &[u8]) -> bool {
-        n.len() == 10 && (crate::simd::read_le_u64(n, 0) | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"connecti") && (crate::simd::read_le_u16(n, 8) | 0x2020) == u16::from_le_bytes(*b"on")
-    }
-    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[inline(always)]
-    fn is_keep_alive_10(v: &[u8]) -> bool {
-        v.len() == 10 && (crate::simd::read_le_u64(v, 0) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali") && (crate::simd::read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve")
-    }
-    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[inline(always)]
-    fn is_close_5(v: &[u8]) -> bool {
-        v.len() == 5 && (crate::simd::read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e'
-    }
-    #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn is_chunked_7(v: &[u8]) -> bool {
-        v.len() == 7 && (crate::simd::read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (crate::simd::read_le_u32(v, 3) | 0x2020_2020) == u32::from_le_bytes(*b"nked")
-    }
-    #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn is_upgrade_7(n: &[u8]) -> bool {
-        n.len() == 7 && (crate::simd::read_le_u32(n, 0) | 0x2020_2020) == u32::from_le_bytes(*b"upgr") && (crate::simd::read_le_u32(n, 3) | 0x2020_2020) == u32::from_le_bytes(*b"rade")
-    }
-    #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn parse_cl_fast(v: &[u8]) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")] #[inline(always)] fn is_connection_10(n: &[u8]) -> bool { n.len() == 10 && (crate::simd::read_le_u64(n, 0) | 0x2020_2020_2020_2020) == u64::from_le_bytes(*b"connecti") && (crate::simd::read_le_u16(n, 8) | 0x2020) == u16::from_le_bytes(*b"on") }
+    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[inline(always)] fn is_keep_alive_10(v: &[u8]) -> bool { v.len() == 10 && (crate::simd::read_le_u64(v, 0) | 0x2020_2000_2020_2020) == u64::from_le_bytes(*b"keep-ali") && (crate::simd::read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve") }
+    #[cfg(all(target_arch = "x86_64", feature = "std"))] #[inline(always)] fn is_close_5(v: &[u8]) -> bool { v.len() == 5 && (crate::simd::read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e' }
+    #[cfg(target_arch = "x86_64")] #[inline(always)] fn is_chunked_7(v: &[u8]) -> bool { v.len() == 7 && (crate::simd::read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"chun") && (crate::simd::read_le_u32(v, 3) | 0x2020_2020) == u32::from_le_bytes(*b"nked") }
+    #[cfg(target_arch = "x86_64")] #[inline(always)] fn is_upgrade_7(n: &[u8]) -> bool { n.len() == 7 && (crate::simd::read_le_u32(n, 0) | 0x2020_2020) == u32::from_le_bytes(*b"upgr") && (crate::simd::read_le_u32(n, 3) | 0x2020_2020) == u32::from_le_bytes(*b"rade") }
+    #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_cl_fast(v: &[u8]) -> Option<u64> {
         if v.is_empty() || v.len() > 19 { return None; }
         let mut n = 0u64;
-        for &b in v {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 { return None; }
-            n = n * 10 + d as u64;
-        }
+        for &b in v { let d = b.wrapping_sub(b'0'); if d > 9 { return None; } n = n * 10 + d as u64; }
         Some(n)
     }
-    #[cfg(target_arch = "x86_64")]
-    const SEC_HDR_LEN_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
-    #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)]
-    fn finish_secure_req_masked(b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, host_span: Option<Span>, ver_crlf: u8, g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
-        let (ver, strict_crlf) = (ver_crlf & 0x7f, (ver_crlf & 0x80) != 0);
-        let mut f = FramingState::new(g);
-        f.record_crlf(strict_crlf);
-        while sec_mask != 0 {
-            let idx = sec_mask.trailing_zeros() as usize;
-            sec_mask &= sec_mask - 1;
-            let hdr = init[idx];
-            f.header_no_underscores(pre, hdr.name, hdr.value, ver, true);
-        }
-        let mut m = f.finish(b, None, None, 0, None)?;
-        m.host = host_span;
-        Ok(m)
+    #[cfg(target_arch = "x86_64")] const SEC_HDR_LEN_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 17);
+    #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn finish_secure_req_masked(b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, host_span: Option<Span>, ver_crlf: u8, g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
+        let (ver, mut f) = (ver_crlf & 0x7f, FramingState::new(g));
+        f.record_crlf((ver_crlf & 0x80) != 0);
+        while sec_mask != 0 { let i = sec_mask.trailing_zeros() as usize; sec_mask &= sec_mask - 1; f.header_no_underscores(pre, init[i].name, init[i].value, ver, true); }
+        let mut m = f.finish(b, None, None, 0, None)?; m.host = host_span; Ok(m)
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
-    fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
-        let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
-        if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || !path_ok || (h.path.len as usize) > g.max_target || init.len() > 64 { return None; }
-        let (max_name, max_value) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32);
-        // flags: bit 0 = keep-alive, bit 1 = close, bit 2 = has_cl, bit 3 = chunked, bit 4 = has_host
-        let (mut or_lens, mut host_packed, mut cl_val, mut rem_mask, mut flags) = (0u64, 0u64, 0u64, 0u64, 0u8);
+    fn scan_sec_hdrs<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
+        let (max_n, max_v) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32);
+        let (mut or_lens, mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u64, 0u8);
         for (idx, &hdr) in init.iter().enumerate() {
             let (nl, vl) = (hdr.name.len, hdr.value.len);
             or_lens |= (nl as u64) | ((vl as u64) << 32);
             if nl <= 17 && ((SEC_HDR_LEN_MASK >> nl) & 1) != 0 {
                 let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
                 match nl {
-                    4 => if marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(ns, 0) | 0x2020_2020) {
-                        if (flags & 16) != 0 { return None; }
-                        flags |= 16;
-                        host_packed = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
-                    },
-                    6 | 7 => if marbhttp_header_secure::_swar::maybe_security_header_first(nl as usize, ns[0]) {
-                        rem_mask |= 1u64 << idx;
-                    },
-                    10 => if is_connection_10(ns) {
-                        #[cfg(feature = "std")]
-                        {
-                            if is_keep_alive_10(vs) { flags |= 1; }
-                            else if is_close_5(vs) { flags |= 2; }
-                            else { rem_mask |= 1u64 << idx; }
-                        }
-                        #[cfg(not(feature = "std"))]
-                        { let _ = vs; rem_mask |= 1u64 << idx; }
-                    },
+                    4 if !IS_RESP && marbhttp_header_secure::_swar::is_host_w4(crate::simd::read_le_u32(ns, 0) | 0x2020_2020) => {
+                        if (fl & 16) != 0 { return None; }
+                        fl |= 16; host_p = (hdr.value.off as u64) | ((hdr.value.len as u64) << 32);
+                    }
+                    6 | 7 if !IS_RESP && marbhttp_header_secure::_swar::maybe_security_header_first(nl as usize, ns[0]) => rem |= 1u64 << idx,
+                    7 if IS_RESP && is_upgrade_7(ns) => return None,
+                    10 if is_connection_10(ns) => {
+                        #[cfg(feature = "std")] { if is_keep_alive_10(vs) { fl |= 1; } else if is_close_5(vs) { fl |= 2; } else if IS_RESP { return None; } else { rem |= 1u64 << idx; } }
+                        #[cfg(not(feature = "std"))] { let _ = vs; if IS_RESP { return None; } rem |= 1u64 << idx; }
+                    }
                     14 => if marbhttp_header_secure::_swar::is_content_length_14(ns) {
-                        if (flags & 4) != 0 { return None; }
-                        let v = parse_cl_fast(vs)?;
-                        if v > g.max_content_length { return None; }
-                        flags |= 4;
-                        cl_val = v;
-                    } else if (ns[0] | 0x20) == b'h' {
-                        rem_mask |= 1u64 << idx;
-                    },
+                        if (fl & 4) != 0 || (IS_RESP && (code < 200 || code == 204)) { return None; }
+                        let v = parse_cl_fast(vs)?; if v > g.max_content_length { return None; }
+                        fl |= 4; cl_val = v;
+                    } else if (ns[0] | 0x20) == b'h' { if IS_RESP { return None; } rem |= 1u64 << idx; },
                     17 if marbhttp_header_secure::_swar::is_transfer_encoding_17(ns) => {
-                        if (flags & 8) != 0 || h.version != 1 || !is_chunked_7(vs) { return None; }
-                        flags |= 8;
+                        if (fl & 8) != 0 || ver != 1 || (IS_RESP && (code < 200 || code == 204 || code == 304)) || !is_chunked_7(vs) { return None; }
+                        fl |= 8;
                     }
                     _ => {}
                 }
             }
         }
-        let (or_nl, or_vl) = (or_lens as u32, (or_lens >> 32) as u32);
-        if (or_nl > max_name) | (or_vl > max_value) || (flags & 12) == 12 { return None; }
-        let (conn_bits, has_cl, chunked, has_host) = (flags & 3, (flags & 4) != 0, (flags & 8) != 0, (flags & 16) != 0);
-        let simple_only = rem_mask == 0 && (flags & 15) == 0;
-        if h.version == 1 && !has_host { return simple_only.then_some(Err(SecureError::MissingHost)); }
-        let host_span = has_host.then_some(Span { off: host_packed as u32, len: (host_packed >> 32) as u32 });
-        if let Some(hs) = host_span
-            && !(crate::simd::host_valid_fast_sse2(pre, hs) || host_valid_fallback(hs.as_slice(pre))) {
-                return simple_only.then_some(Err(SecureError::MalformedHost));
-            }
-        let cl = has_cl.then_some(cl_val);
-        let m = if rem_mask == 0 {
-            #[cfg(feature = "std")]
-            let conn = if conn_bits == 0 { ConnectionSignals::default() } else { cached_conn_signals(conn_bits) };
-            #[cfg(not(feature = "std"))]
-            let conn = { let _ = conn_bits; ConnectionSignals::default() };
-            SecureMetadata::_new(cl, chunked, host_span, None, false, conn)
-        } else if (flags & 15) == 0 {
-            let ver_crlf = (h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7);
-            match finish_secure_req_masked(b, pre, init, rem_mask, host_span, ver_crlf, g) { Ok(m) => m, Err(e) => return Some(Err(e)) }
-        } else {
-            return None;
-        };
+        (((or_lens as u32) <= max_n) & (((or_lens >> 32) as u32) <= max_v) && (fl & 12) != 12).then_some((host_p, cl_val, rem, fl))
+    }
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
+        let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
+        if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || !path_ok || (h.path.len as usize) > g.max_target || init.len() > 64 { return None; }
+        let (host_p, cl_val, rem, fl) = scan_sec_hdrs::<false>(pre, init, h.version, 0, g)?;
+        let (simple, has_host) = (rem == 0 && (fl & 15) == 0, (fl & 16) != 0);
+        if h.version == 1 && !has_host { return simple.then_some(Err(SecureError::MissingHost)); }
+        let host = has_host.then_some(Span { off: host_p as u32, len: (host_p >> 32) as u32 });
+        if let Some(hs) = host && !(crate::simd::host_valid_fast_sse2(pre, hs) || host_valid_fallback(hs.as_slice(pre))) { return simple.then_some(Err(SecureError::MalformedHost)); }
+        let m = if rem == 0 { SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, host, None, false, resolve_conn_signals(fl & 3)) }
+            else if (fl & 15) == 0 { match finish_secure_req_masked(b, pre, init, rem, host, (h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7), g) { Ok(m) => m, Err(e) => return Some(Err(e)) } }
+            else { return None; };
         Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m))))
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
     fn try_secure_resp_fast(pre: &[u8], h: &ResponseHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
         let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
         if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || h.code.wrapping_sub(100) >= 500 || init.len() > 64 { return None; }
-        let (max_name, max_value) = (g.max_name.min(u32::MAX as usize) as u32, g.max_value.min(u32::MAX as usize) as u32);
-        let (mut or_lens, mut cl_val, mut flags) = (0u64, 0u64, 0u8);
-        for &hdr in init {
-            let (nl, vl) = (hdr.name.len, hdr.value.len);
-            or_lens |= (nl as u64) | ((vl as u64) << 32);
-            if nl <= 17 && ((SEC_HDR_LEN_MASK >> nl) & 1) != 0 {
-                let (ns, vs) = (hdr.name.as_slice(pre), hdr.value.as_slice(pre));
-                match nl {
-                    4 | 6 => {}
-                    7 if is_upgrade_7(ns) => return None,
-                    10 if is_connection_10(ns) => {
-                        #[cfg(feature = "std")]
-                        {
-                            if is_keep_alive_10(vs) { flags |= 1; }
-                            else if is_close_5(vs) { flags |= 2; }
-                            else { return None; }
-                        }
-                        #[cfg(not(feature = "std"))]
-                        { let _ = vs; return None; }
-                    }
-                    14 => if marbhttp_header_secure::_swar::is_content_length_14(ns) {
-                        if (flags & 4) != 0 || h.code < 200 || h.code == 204 { return None; }
-                        let v = parse_cl_fast(vs)?;
-                        if v > g.max_content_length { return None; }
-                        flags |= 4;
-                        cl_val = v;
-                    } else if (ns[0] | 0x20) == b'h' {
-                        return None;
-                    },
-                    17 if marbhttp_header_secure::_swar::is_transfer_encoding_17(ns) => {
-                        if (flags & 8) != 0 || h.version != 1 || h.code < 200 || h.code == 204 || h.code == 304 || !is_chunked_7(vs) { return None; }
-                        flags |= 8;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let (or_nl, or_vl) = (or_lens as u32, (or_lens >> 32) as u32);
-        if (or_nl > max_name) | (or_vl > max_value) || (flags & 12) == 12 { return None; }
-        let (conn_bits, cl, chunked) = (flags & 3, ((flags & 4) != 0).then_some(cl_val), (flags & 8) != 0);
-        #[cfg(feature = "std")]
-        let conn = if conn_bits == 0 { ConnectionSignals::default() } else { cached_conn_signals(conn_bits) };
-        #[cfg(not(feature = "std"))]
-        let conn = { let _ = conn_bits; ConnectionSignals::default() };
-        let m = SecureMetadata::_new(cl, chunked, None, None, false, conn);
+        let (_, cl_val, _, fl) = scan_sec_hdrs::<true>(pre, init, h.version, h.code, g)?;
+        let m = SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, None, None, false, resolve_conn_signals(fl & 3));
         Some(Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, m))))
     }
     #[cold] #[inline(never)] fn feed_us_tail(buf: &[u8], hdrs: &[Header], ver: u8, crlf: bool, f: &mut FramingState) { for &h in hdrs { f.header(buf, h.name, h.value, ver, crlf); } }
@@ -993,62 +726,54 @@ def_items! {
     #[cfg(target_arch = "x86_64")] #[inline(always)] fn clear_tail_if(h: &mut [Header], from: usize, to: usize) { if to > from { clear_headers_tail(&mut h[from..to]); } }
     macro_rules! define_msg_pipeline {
         (@short_fast , $b:ident, $o:ident) => {
-            #[cfg(target_arch = "x86_64")]
-            if (16..=80).contains(&$b.len()) {
+            #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) {
                 let prev = $o.count.min($o.headers.len());
                 let (r, _) = crate::simd::parse_request_short_fast::<false, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, plen, ver, cnt) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 24) & 0xff) as usize);
                     ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen }, ver, cnt);
-                    clear_tail_if(&mut $o.headers, cnt, prev);
-                    return Ok(pos);
+                    clear_tail_if(&mut $o.headers, cnt, prev); return Ok(pos);
                 }
                 clear_tail_if(&mut $o.headers, prev, r as usize);
             }
         };
         (@short_fast $len:ident, $b:ident, $o:ident) => {
-            #[cfg(target_arch = "x86_64")]
-            if (16..=76).contains(&$b.len()) {
+            #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) {
                 let prev = $o.count.min($o.headers.len());
                 let r = crate::simd::parse_response_short_fast::<false, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, cnt, code, ver, roff, rlen) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize, ((r >> 16) & 0x3ff) as u16, ((r >> 26) & 1) as u8, ((r >> 27) & 0x7f) as u32, ((r >> 34) & 0x7f) as u32);
                     ($o.version, $o.code, $o.reason, $o.count) = (ver, code, Span { off: roff, len: rlen }, cnt);
-                    clear_tail_if(&mut $o.headers, cnt, prev);
-                    return Ok(pos);
+                    clear_tail_if(&mut $o.headers, cnt, prev); return Ok(pos);
                 }
                 clear_tail_if(&mut $o.headers, prev, r as usize);
             }
         };
         (@short_fast_secure , $b:ident, $o:ident, $g:ident) => {
-            #[cfg(target_arch = "x86_64")]
-            if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() && $g.max_target >= 15 {
+            #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() && $g.max_target >= 15 {
                 let prev = $o.count.min($o.headers.len());
                 let (r, hp) = crate::simd::parse_request_short_fast::<true, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, plen, ver, cnt, hok) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 24) & 0xff) as usize, ((r >> 32) & 1) != 0);
                     let host = (hp != 0).then(|| Span { off: hp as u32, len: (hp >> 32) as u32 });
                     if cnt <= $g.max_headers && (ver == 0 || hp != 0) && (hok || host.is_none_or(|hs| host_valid_fallback(hs.as_slice($b)))) {
-                        let (method, path) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen });
-                        ($o.method, $o.path, $o.version, $o.count) = (method, path, ver, cnt);
-                        clear_tail_if(&mut $o.headers, cnt, prev);
-                        return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, method, path, ver, cnt, SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default()))));
+                        let (m, p) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen });
+                        ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev);
+                        return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default()))));
                     }
                     clear_tail_if(&mut $o.headers, prev, cnt);
                 } else { clear_tail_if(&mut $o.headers, prev, r as usize); }
             }
         };
         (@short_fast_secure $len:ident, $b:ident, $o:ident, $g:ident) => {
-            #[cfg(target_arch = "x86_64")]
-            if (16..=76).contains(&$b.len()) && !$g.has_response_leniency() && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() {
+            #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) && !$g.has_response_leniency() && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() {
                 let prev = $o.count.min($o.headers.len());
                 let r = crate::simd::parse_response_short_fast::<true, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
                     let (pos, cnt, code, ver, roff, rlen) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as usize, ((r >> 16) & 0x3ff) as u16, ((r >> 26) & 1) as u8, ((r >> 27) & 0x7f) as u32, ((r >> 34) & 0x7f) as u32);
                     if cnt <= $g.max_headers {
                         let reason = Span { off: roff, len: rlen };
-                        ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt);
-                        clear_tail_if(&mut $o.headers, cnt, prev);
+                        ($o.version, $o.code, $o.reason, $o.count) = (ver, code, reason, cnt); clear_tail_if(&mut $o.headers, cnt, prev);
                         return Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(pos, ver, code, reason, cnt, SecureMetadata::_new(None, false, None, None, false, ConnectionSignals::default()))));
                     }
                     clear_tail_if(&mut $o.headers, prev, cnt);
@@ -1057,62 +782,32 @@ def_items! {
         };
         (@dispatch_inline , $d:path) => { crate::simd::dispatch_parse_simd };
         (@dispatch_inline $len:ident, $d:path) => { crate::simd::dispatch_parse_response_simd };
-        (@secure_req_fast , $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $mh:ident, $g:ident) => {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(res) = try_secure_req_fast($b, $pre, $h, $init, $packed, $mh, $g) {
-                return res;
-            }
-        };
-        (@secure_req_fast $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $mh:ident, $g:ident) => {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(res) = try_secure_resp_fast($pre, $h, $init, $packed, $mh, $g) {
-                return res;
-            }
-        };
+        (@secure_req_fast , $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $mh:ident, $g:ident) => { #[cfg(target_arch = "x86_64")] if let Some(res) = try_secure_req_fast($b, $pre, $h, $init, $packed, $mh, $g) { return res; } };
+        (@secure_req_fast $len:ident, $b:ident, $pre:ident, $h:ident, $init:ident, $packed:ident, $mh:ident, $g:ident) => { #[cfg(target_arch = "x86_64")] if let Some(res) = try_secure_resp_fast($pre, $h, $init, $packed, $mh, $g) { return res; } };
         ($H:ty, $C:ident, $St:ident, $rh:ident, $rc:ident, $d:path, $df:path, $scr:ident, $cfgin:ident, $fnew:path, $comp:ident,
          $parse:ident, $wh:ident, $wu:ident, $res:ident, $rwh:ident, $cf:ident, $cfwh:ident, $cfwu:ident, $cr:ident, $crwh:ident,
          $sraw_slow:ident, $sraw:ident, $sec:ident, $swh:ident, $swu:ident, $sdef:ident, $sres:ident, $srwh:ident, $srwh_in:ident, $sdres:ident $(, $len:ident)?) => {
-            /// Parses an HTTP/1.x message head into inline storage `o`.
-            #[inline(always)] pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> {
+            #[doc = "Parses an HTTP/1.x message head into inline storage `o`."] #[inline(always)] pub fn $parse<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<usize, Error> {
                 define_msg_pipeline!(@short_fast $($len)?, b, o);
                 let mut h = <$H>::default();
-                let r = match define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, slice_as_uninit_mut(&mut o.headers)) {
-                    Ok(n) => Ok(n),
-                    Err(e) => { $rh(&mut h); Err(cap_inc(e, b.len() > crate::simd::MAX_TOTAL)) }
-                };
-                o.apply_head_clear(h);
-                r
+                let r = define_msg_pipeline!(@dispatch_inline $($len)?, $d)(capped_head(b), &mut h, slice_as_uninit_mut(&mut o.headers)).map_err(|e| { $rh(&mut h); cap_inc(e, b.len() > crate::simd::MAX_TOTAL) });
+                o.apply_head_clear(h); r
             }
-            /// Parses an HTTP/1.x message head into `h` and caller-provided header slice `hs`.
-            #[inline] pub fn $wh(b: &[u8], h: &mut $H, hs: &mut [Header]) -> Result<usize, Error> { parse_capped(b, h, |x, o| $d(x, o, slice_as_uninit_mut(hs)), $rh) }
-            /// Parses an HTTP/1.x message head into `h` and uninitialized header storage `hs`.
-            #[inline] pub fn $wu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| parse_capped(b, h, |bx, o| $d(bx, o, x), $rh).map(|n| (n, h.count))) }
-            /// Incrementally parses an HTTP/1.x message head into `h` and `hs` across fragmented reads without rescanning completed lines.
-            pub fn $rwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor) -> Result<usize, Error> {
-                run_capped_resume(b, h, c, $rh, |x, o, k| $scr::<false>(x, o, hs, k)).map(|(n, _)| n)
+            #[doc = "Parses an HTTP/1.x message head into `h` and caller-provided header slice `hs`."] #[inline] pub fn $wh(b: &[u8], h: &mut $H, hs: &mut [Header]) -> Result<usize, Error> { parse_capped(b, h, |x, o| $d(x, o, slice_as_uninit_mut(hs)), $rh) }
+            #[doc = "Parses an HTTP/1.x message head into `h` and uninitialized header storage `hs`."] #[inline] pub fn $wu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>]) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| parse_capped(b, h, |bx, o| $d(bx, o, x), $rh).map(|n| (n, h.count))) }
+            #[doc = "Incrementally parses an HTTP/1.x message head into `h` and `hs` across fragmented reads without rescanning completed lines."] pub fn $rwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor) -> Result<usize, Error> { run_capped_resume(b, h, c, $rh, |x, o, k| $scr::<false>(x, o, hs, k)).map(|(n, _)| n) }
+            #[doc = "Incrementally parses an HTTP/1.x message head into inline storage `o` without rescanning completed lines."] pub fn $res<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<usize, Error> {
+                let mut h = o.head(); let r = run_capped_resume(b, &mut h, c, $rh, |x, ho, k| $scr::<false>(x, ho, &mut o.headers, k)).map(|(n, _)| n);
+                if matches!(r, Ok(_) | Err(Error::Incomplete)) { o.apply_head_clear(h); } else { $rc(o); } r
             }
-            /// Incrementally parses an HTTP/1.x message head into inline storage `o` without rescanning completed lines.
-            pub fn $res<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<usize, Error> {
-                let mut h = o.head();
-                let r = run_capped_resume(b, &mut h, c, $rh, |x, ho, k| $scr::<false>(x, ho, &mut o.headers, k)).map(|(n, _)| n);
-                if matches!(r, Ok(_) | Err(Error::Incomplete)) { o.apply_head_clear(h); } else { $rc(o); }
-                r
-            }
-            /// Parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency.
-            #[inline] pub fn $cf<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SpanConfig) -> Result<usize, Error> { let mut h = <$H>::default(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), None, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
-            /// Parses an HTTP/1.x message head into `h` and `hs` with `SpanConfig` leniency.
-            #[inline] pub fn $cfwh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SpanConfig) -> Result<usize, Error> { $cfgin(b, h, slice_as_uninit_mut(hs), None, g) }
-            /// Parses an HTTP/1.x message head into `h` and uninitialized `hs` with `SpanConfig` leniency.
-            #[inline] pub fn $cfwu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>], g: &SpanConfig) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| $cfgin(b, h, x, None, g).map(|n| (n, h.count))) }
-            /// Incrementally parses an HTTP/1.x message head into `h` and `hs` with `SpanConfig` leniency.
-            pub fn $crwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { $cfgin(b, h, slice_as_uninit_mut(hs), Some(c), g) }
-            /// Incrementally parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency.
-            pub fn $cr<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { let mut h = o.head(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), Some(c), g); if matches!(r, Err(Error::Invalid | Error::TooManyHeaders)) { $rc(o); } else { o.apply_head_clear(h); } r }
+            #[doc = "Parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency."] #[inline] pub fn $cf<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SpanConfig) -> Result<usize, Error> { let mut h = <$H>::default(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), None, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
+            #[doc = "Parses an HTTP/1.x message head into `h` and `hs` with `SpanConfig` leniency."] #[inline] pub fn $cfwh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SpanConfig) -> Result<usize, Error> { $cfgin(b, h, slice_as_uninit_mut(hs), None, g) }
+            #[doc = "Parses an HTTP/1.x message head into `h` and uninitialized `hs` with `SpanConfig` leniency."] #[inline] pub fn $cfwu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>], g: &SpanConfig) -> Result<(usize, &'h [Header]), Error> { parse_uninit_headers(hs, |x| $cfgin(b, h, x, None, g).map(|n| (n, h.count))) }
+            #[doc = "Incrementally parses an HTTP/1.x message head into `h` and `hs` with `SpanConfig` leniency."] pub fn $crwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { $cfgin(b, h, slice_as_uninit_mut(hs), Some(c), g) }
+            #[doc = "Incrementally parses an HTTP/1.x message head into inline storage `o` with `SpanConfig` leniency."] pub fn $cr<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SpanConfig) -> Result<usize, Error> { let mut h = o.head(); let r = $cfgin(b, &mut h, slice_as_uninit_mut(&mut o.headers), Some(c), g); if matches!(r, Err(Error::Invalid | Error::TooManyHeaders)) { $rc(o); } else { o.apply_head_clear(h); } r }
             #[cold] #[inline(never)] fn $sraw_slow(b: &[u8], pre: &[u8], h: &$H, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Result<$St, SecureError> {
                 let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
-                let mut f = $fnew(g);
-                f.record_crlf(meta.strict_crlf);
-                feed_fused_headers(pre, init, us_idx, h.version, meta.strict_crlf, &mut f);
+                let mut f = $fnew(g); f.record_crlf(meta.strict_crlf); feed_fused_headers(pre, init, us_idx, h.version, meta.strict_crlf, &mut f);
                 $comp(b, h, n, g, mh, &f, (meta, path_ok))
             }
             #[inline] fn $sraw(b: &[u8], h: &mut $H, hs: &mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<$St, SecureError> {
@@ -1123,53 +818,36 @@ def_items! {
                     let init = unsafe { crate::simd::assume_init_slice(hs, h.count) };
                     define_msg_pipeline!(@secure_req_fast $($len)?, b, pre, h, init, packed, mh, g);
                     $sraw_slow(b, pre, h, init, packed, mh, g)
-                } else {
-                    map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial)
-                }
+                } else { map_secure_err(crate::simd::unpack_fused_err(packed), b.len(), mh, $St::Partial) }
             }
-            /// Parses and security-validates an HTTP/1.x message head into inline storage `o`.
-            #[inline(always)] pub fn $sec<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SecureConfig) -> Result<$St, SecureError> {
+            #[doc = "Parses and security-validates an HTTP/1.x message head into inline storage `o`."] #[inline(always)] pub fn $sec<const N: usize>(b: &[u8], o: &mut $C<N>, g: &SecureConfig) -> Result<$St, SecureError> {
                 define_msg_pipeline!(@short_fast_secure $($len)?, b, o, g);
-                let mut h = <$H>::default();
-                let r = $sraw(b, &mut h, slice_as_uninit_mut(&mut o.headers), g);
-                if r.is_err() { $rc(o); } else { o.apply_head_clear(h); }
-                r
+                let mut h = <$H>::default(); let r = $sraw(b, &mut h, slice_as_uninit_mut(&mut o.headers), g);
+                if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r
             }
-            /// Parses and security-validates an HTTP/1.x message head into `h` and `hs`.
-            #[inline] pub fn $swh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SecureConfig) -> Result<$St, SecureError> { let r = $sraw(b, h, slice_as_uninit_mut(hs), g); if !matches!(r, Ok($St::Complete(_))) { $rh(h); } r }
-            /// Parses and security-validates an HTTP/1.x message head into `h` and uninitialized `hs`.
-            #[inline] pub fn $swu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<($St, &'h [Header]), SecureError> {
+            #[doc = "Parses and security-validates an HTTP/1.x message head into `h` and `hs`."] #[inline] pub fn $swh(b: &[u8], h: &mut $H, hs: &mut [Header], g: &SecureConfig) -> Result<$St, SecureError> { let r = $sraw(b, h, slice_as_uninit_mut(hs), g); if !matches!(r, Ok($St::Complete(_))) { $rh(h); } r }
+            #[doc = "Parses and security-validates an HTTP/1.x message head into `h` and uninitialized `hs`."] #[inline] pub fn $swu<'h>(b: &[u8], h: &mut $H, hs: &'h mut [MaybeUninit<Header>], g: &SecureConfig) -> Result<($St, &'h [Header]), SecureError> {
                 // SAFETY: `$sraw` initialized the first `h.count <= hs.len()` elements of `hs`.
                 match $sraw(b, h, hs, g) { Ok($St::Complete(o)) => Ok(($St::Complete(o), unsafe { crate::simd::assume_init_slice(hs, h.count) })), Ok($St::Partial) => { $rh(h); Ok(($St::Partial, &[])) } Err(e) => { $rh(h); Err(e) } }
             }
-            /// Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings.
-            #[inline(always)] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { $sec(b, o, &const { SecureConfig::new().with_max_headers(N) }) }
+            #[doc = "Parses and security-validates an HTTP/1.x message head using default `SecureConfig` settings."] #[inline(always)] pub fn $sdef<const N: usize>(b: &[u8], o: &mut $C<N>) -> Result<$St, SecureError> { $sec(b, o, &const { SecureConfig::new().with_max_headers(N) }) }
             fn $srwh_in(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
                 let res = (|| {
                     let (pre, mh) = prepare_secure_prefix(b, g)?; $( if g.has_response_leniency() { return $len(b, pre, h, slice_as_uninit_mut(hs), Some(c), g, mh); } )?
                     match run_capped_resume(pre, h, c, $rh, |x, o, k| $scr::<true>(x, o, hs, k)) {
                         Ok((n, flags)) => {
-                            let (mut f, crlf, init) = ($fnew(g), (flags & CUR_NON_CRLF) == 0, &hs[..h.count]);
-                            f.record_crlf(crlf);
+                            let (mut f, crlf, init) = ($fnew(g), (flags & CUR_NON_CRLF) == 0, &hs[..h.count]); f.record_crlf(crlf);
                             if (flags & CUR_US) == 0 { f.headers_no_underscores(b, init, h.version); } else { for &hdr in init { f.header(b, hdr.name, hdr.value, h.version, crlf); } }
-                            let meta = HeadMeta::new(if (flags & CUR_KNOWN_METHOD) != 0 { HeadMeta::METHOD_GET } else { HeadMeta::METHOD_UNKNOWN }, crlf, 0);
-                            $comp(b, h, n, g, mh, &f, (meta, false))
+                            $comp(b, h, n, g, mh, &f, (HeadMeta::new(if (flags & CUR_KNOWN_METHOD) != 0 { HeadMeta::METHOD_GET } else { HeadMeta::METHOD_UNKNOWN }, crlf, 0), false))
                         }
                         Err(e) => map_secure_err(e, b.len(), mh, $St::Partial),
                     }
                 })();
                 if res.is_err() { $rh(h); *c = ParseCursor::default(); } res
             }
-            /// Incrementally parses and security-validates an HTTP/1.x message head into `h` and `hs` without rescanning completed lines.
-            pub fn $srwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
-                $srwh_in(b, h, hs, c, g)
-            }
-            /// Incrementally parses and security-validates an HTTP/1.x message head into inline storage `o` without rescanning completed lines.
-            pub fn $sres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> {
-                let mut h = o.head(); let r = $srwh_in(b, &mut h, &mut o.headers, c, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r
-            }
-            /// Incrementally parses and security-validates an HTTP/1.x message head using default `SecureConfig`.
-            pub fn $sdres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<$St, SecureError> { $sres(b, o, c, &const { SecureConfig::new().with_max_headers(N) }) }
+            #[doc = "Incrementally parses and security-validates an HTTP/1.x message head into `h` and `hs` without rescanning completed lines."] pub fn $srwh(b: &[u8], h: &mut $H, hs: &mut [Header], c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { $srwh_in(b, h, hs, c, g) }
+            #[doc = "Incrementally parses and security-validates an HTTP/1.x message head into inline storage `o` without rescanning completed lines."] pub fn $sres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor, g: &SecureConfig) -> Result<$St, SecureError> { let mut h = o.head(); let r = $srwh_in(b, &mut h, &mut o.headers, c, g); if r.is_err() { $rc(o); } else { o.apply_head_clear(h); } r }
+            #[doc = "Incrementally parses and security-validates an HTTP/1.x message head using default `SecureConfig`."] pub fn $sdres<const N: usize>(b: &[u8], o: &mut $C<N>, c: &mut ParseCursor) -> Result<$St, SecureError> { $sres(b, o, c, &const { SecureConfig::new().with_max_headers(N) }) }
         };
     }
     define_msg_pipeline! { RequestHead, RequestN, SecureStatus, reset_request_head, reset_request, dispatch_parse, crate::simd::dispatch_parse_fused, scalar_parse_request_resume, parse_req_cfg_inner, FramingState::new, secure_complete, parse_request, parse_request_with_headers, parse_request_with_uninit_headers, parse_request_resume, parse_request_resume_with_headers, parse_request_with_config, parse_request_with_headers_config, parse_request_with_uninit_headers_config, parse_request_resume_with_config, parse_request_resume_with_headers_config, secure_req_slow, secure_req_raw, parse_request_secure, parse_request_secure_with_headers, parse_request_secure_with_uninit_headers, parse_request_secure_default, parse_request_secure_resume, parse_request_secure_resume_with_headers, secure_req_resume_inner, parse_request_secure_default_resume }
