@@ -12,7 +12,7 @@ fn kani_quic_varint_decode_bounds_and_roundtrip() {
     if let Ok((val, consumed)) = marbhttp_h3::decode_varint(&buf[..len]) {
         assert!(consumed == 1 || consumed == 2 || consumed == 4 || consumed == 8);
         assert!(consumed <= len);
-        assert!(val <= marbhttp_h3::VARINT_MAX);
+        assert!(val <= marbhttp_h3::MAX_VARINT);
 
         let mut encoded = [0u8; 8];
         let written = marbhttp_h3::encode_varint(val, &mut encoded).expect("valid varint encodes");
