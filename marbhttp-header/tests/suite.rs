@@ -18,7 +18,7 @@ use marbhttp_header_secure::{
     validate_preparsed_request_headers as sv_req, validate_preparsed_response_headers as sv_resp, ParseError as PErr, SecureConfig, SecureError as SE, SecureMetadata, SecureResponseStatus, SecureStatus,
 };
 
-macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
+use marbhttp_header_secure::compact_items as def_items;
 
 def_items! {
     type Hdr<'a> = (&'a str, &'a [u8]);
@@ -590,16 +590,19 @@ def_items! {
         assert_eq!(oreq.parse_target(opt_raw).unwrap().form(), TargetForm::Asterisk);
 
         // 2. HeaderIndex equivalence with get_header_in / get_headers_in across all 64 KnownHeaders
+        let assert_idx_linear = |buf: &[u8], hdrs: &[SHeader], idx: &HeaderIndex| {
+            for &kh in &KnownHeader::ALL {
+                assert_eq!(idx.get(kh, buf, hdrs), get_header_in(hdrs, buf, kh.as_bytes()));
+                let via_idx: Vec<_> = idx.get_all(kh, buf, hdrs).collect();
+                let via_lin: Vec<_> = get_headers_in(hdrs, buf, kh.as_bytes()).collect();
+                assert_eq!(via_idx, via_lin);
+                assert_eq!(idx.contains(kh), !via_lin.is_empty());
+                assert_eq!(idx.has_multiple(kh), via_lin.len() > 1);
+            }
+        };
         let idx = req.header_index(raw);
-        for &kh in &KnownHeader::ALL {
-            assert_eq!(classify_known_header(kh.as_bytes()), Some(kh));
-            assert_eq!(idx.get(kh, raw, req.headers_slice()), get_header_in(req.headers_slice(), raw, kh.as_bytes()));
-            let via_idx: Vec<_> = idx.get_all(kh, raw, req.headers_slice()).collect();
-            let via_lin: Vec<_> = get_headers_in(req.headers_slice(), raw, kh.as_bytes()).collect();
-            assert_eq!(via_idx, via_lin);
-            assert_eq!(idx.contains(kh), !via_lin.is_empty());
-            assert_eq!(idx.has_multiple(kh), via_lin.len() > 1);
-        }
+        for &kh in &KnownHeader::ALL { assert_eq!(classify_known_header(kh.as_bytes()), Some(kh)); }
+        assert_idx_linear(raw, req.headers_slice(), &idx);
 
         // ResponseN::header_index
         let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: s=1\r\nSet-Cookie: s=2\r\nETag: \"v1\"\r\n\r\n";
@@ -625,10 +628,7 @@ def_items! {
         span::parse_request_with_headers(&big_raw, &mut big_head, &mut big_hdrs).unwrap();
         let active = &big_hdrs[..big_head.count];
         let big_idx = HeaderIndex::from_headers(&big_raw, active);
-        for &kh in &KnownHeader::ALL {
-            assert_eq!(big_idx.get(kh, &big_raw, active), get_header_in(active, &big_raw, kh.as_bytes()));
-            assert_eq!(big_idx.get_all(kh, &big_raw, active).collect::<Vec<_>>(), get_headers_in(active, &big_raw, kh.as_bytes()).collect::<Vec<_>>());
-        }
+        assert_idx_linear(&big_raw, active, &big_idx);
 
         // 4. LazyHead URI + HeaderIndex + index_headers equivalence
         let (lhead, _) = lazy::parse_head(raw).unwrap();
@@ -638,8 +638,8 @@ def_items! {
         let (lidx2, lhdrs) = lhead.index_headers(raw, &mut lbuf).unwrap();
         assert_eq!(lidx, lidx2);
         assert_eq!(lhdrs.len(), req.count);
+        assert_idx_linear(raw, lhdrs, &lidx2);
         for &kh in &KnownHeader::ALL {
-            assert_eq!(lidx2.get(kh, raw, lhdrs), get_header_in(req.headers_slice(), raw, kh.as_bytes()));
             let exp_val = lazy::get_header(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw));
             assert_eq!(lhead.get_indexed(raw, &lidx2, lhdrs, kh), exp_val);
             assert_eq!(lhead.get_indexed_span(raw, &lidx2, lhdrs, kh).map(|s| s.as_slice(raw)), exp_val);
@@ -647,6 +647,21 @@ def_items! {
             let raw_all: Vec<_> = lazy::get_all(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)).collect();
             assert_eq!(l_all, raw_all);
         }
+        // Single-pass build_header_index edge cases: short/long names across 8B boundaries, multi-colon values, bare LF, missing colon, empty block
+        for raw_edge in [
+            &b"GET / HTTP/1.1\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nA:1\r\nHost: [::1]:8080\r\nContent-Length: 0\nAccept-Encoding: gzip\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX-12345:a\r\nX-123456:b\r\nX-1234567:c\r\nX-12345678:d\r\nAuthorization: Bearer a:b:c\r\n\r\n",
+        ] {
+            let (lh, _) = lazy::parse_head(raw_edge).unwrap();
+            let mut hb = [SHeader::default(); 16];
+            let (idx_checked, hs) = lh.index_headers(raw_edge, &mut hb).unwrap();
+            assert_eq!(lh.header_index(raw_edge), idx_checked);
+            assert_idx_linear(raw_edge, hs, &idx_checked);
+        }
+        let no_colon = b"GET / HTTP/1.1\r\nNoColonLine\r\nHost: ok\r\n\r\n";
+        let (lh_nc, _) = lazy::parse_head(no_colon).unwrap();
+        assert!(lh_nc.header_index(no_colon).contains(KnownHeader::Host));
         // TooManyHeaders when output buffer is too small
         let mut tiny_buf = [SHeader::default(); 2];
         assert_eq!(lhead.index_headers(raw, &mut tiny_buf), Err(SErr::TooManyHeaders));
@@ -810,6 +825,11 @@ def_items! {
             (g, e) => panic!("parity mismatch for {:?}: got={g:?} exp={e:?}", core::str::from_utf8(buf)),
         }
     }
+    fn check_byte_resume<T: PartialEq + core::fmt::Debug>(buf: &[u8], n: usize, expected: T, mut step: impl FnMut(&[u8], &mut ParseCursor) -> Result<T, SErr>) {
+        let mut cur = ParseCursor::new();
+        for end in 1..n { assert_eq!(step(&buf[..end], &mut cur), Err(SErr::Incomplete)); }
+        assert_eq!(step(buf, &mut cur), Ok(expected));
+    }
     fn check_resume_chunks<T: PartialEq + core::fmt::Debug>(buf: &[u8], whole: &T, mut step_fn: impl FnMut(&[u8], &mut ParseCursor) -> Option<T>) {
         for chunk in [1usize, 7, 17, 33, 65, 129] {
             let (mut cur, mut end) = (ParseCursor::new(), 0usize);
@@ -866,9 +886,9 @@ def_items! {
             assert_eq!((r_resume, r_res.method, r_res.path, r_res.version, r_res.headers_slice()), (r_span, s_req.method, s_req.path, s_req.version, s_req.headers_slice()));
             if let Ok(n) = r_span {
                 assert_eq!(r_compat, Ok(Status::Complete(n))); assert_hdrs_eq(b, c_req.headers, s_req.headers_slice());
-                let (mut inc, mut cur) = (RequestN::<16>::default(), ParseCursor::new());
-                for end in 1..n { assert_eq!(span::parse_request_resume(&b[..end], &mut inc, &mut cur), Err(SErr::Incomplete)); }
-                assert_eq!((span::parse_request_resume(b, &mut inc, &mut cur), inc.headers_slice()), (Ok(n), s_req.headers_slice()));
+                let mut inc = RequestN::<16>::default();
+                check_byte_resume(b, n, n, |s, cur| span::parse_request_resume(s, &mut inc, cur));
+                assert_eq!(inc.headers_slice(), s_req.headers_slice());
                 let mut sec_req = RequestN::<16>::default();
                 let (got_sec, exp_sec) = (span::parse_request_secure(b, &mut sec_req, &strict), sv_req(b, s_req.headers_slice(), &strict, Some(s_req.path), s_req.version, Some(s_req.method)));
                 assert_eq!(got_sec.is_ok(), exp_sec.is_ok());
@@ -893,9 +913,9 @@ def_items! {
             assert_eq!((r_resume, r_res.version, r_res.code, r_res.reason, r_res.headers_slice()), (r_span, s_resp.version, s_resp.code, s_resp.reason, s_resp.headers_slice()));
             if let Ok(n) = r_span {
                 assert_eq!(r_compat, Ok(Status::Complete(n))); assert_hdrs_eq(b, c_resp.headers, s_resp.headers_slice());
-                let (mut inc, mut cur) = (ResponseN::<16>::default(), ParseCursor::new());
-                for end in 1..n { assert_eq!(span::parse_response_resume(&b[..end], &mut inc, &mut cur), Err(SErr::Incomplete)); }
-                assert_eq!((span::parse_response_resume(b, &mut inc, &mut cur), inc.headers_slice()), (Ok(n), s_resp.headers_slice()));
+                let mut inc = ResponseN::<16>::default();
+                check_byte_resume(b, n, n, |s, cur| span::parse_response_resume(s, &mut inc, cur));
+                assert_eq!(inc.headers_slice(), s_resp.headers_slice());
                 let mut sec_resp = ResponseN::<16>::default();
                 let (got_sec, exp_sec) = (span::parse_response_secure(b, &mut sec_resp, &strict), sv_resp(b, s_resp.headers_slice(), &strict, s_resp.version, Some(s_resp.code)));
                 assert_eq!(got_sec.is_ok(), exp_sec.is_ok());
@@ -1078,27 +1098,25 @@ def_items! {
             assert_eq!((span::parse_request_resume(raw, &mut out, &mut ParseCursor::new()).unwrap(), out.headers_slice()), (raw.len(), base.headers_slice()));
             assert_eq!((span::parse_request_resume_with_headers(raw, &mut head, &mut hs, &mut ParseCursor::new()).unwrap(), &hs[..head.count]), (raw.len(), base.headers_slice()));
             assert!(matches!(span::parse_request_secure_resume(raw, &mut RequestN::<16>::default(), &mut ParseCursor::new(), &cfg).unwrap(), SecureStatus::Complete(o) if o.consumed == raw.len()));
-            let (mut ci, mut oi, mut csi, mut osi) = (ParseCursor::new(), RequestN::<16>::default(), ParseCursor::new(), RequestN::<16>::default());
-            for end in 1..raw.len() {
-                assert_eq!(span::parse_request_resume(&raw[..end], &mut oi, &mut ci), Err(SErr::Incomplete));
-                assert!(matches!(span::parse_request_secure_resume(&raw[..end], &mut osi, &mut csi, &cfg).unwrap(), SecureStatus::Partial));
-            }
-            assert_eq!((span::parse_request_resume(raw, &mut oi, &mut ci).unwrap(), oi.headers_slice()), (raw.len(), base.headers_slice()));
+            let (mut oi, mut csi, mut osi) = (RequestN::<16>::default(), ParseCursor::new(), RequestN::<16>::default());
+            check_byte_resume(raw, raw.len(), raw.len(), |s, cur| span::parse_request_resume(s, &mut oi, cur));
+            assert_eq!(oi.headers_slice(), base.headers_slice());
+            for end in 1..raw.len() { assert!(matches!(span::parse_request_secure_resume(&raw[..end], &mut osi, &mut csi, &cfg).unwrap(), SecureStatus::Partial)); }
             assert!(matches!(span::parse_request_secure_resume(raw, &mut osi, &mut csi, &cfg).unwrap(), SecureStatus::Complete(o) if o.consumed == raw.len()));
             let hdr_raw = &raw[raw.iter().position(|&b| b == b'\n').unwrap() + 1..];
-            let (mut hbuf, mut hbuf2, mut hcur2) = ([SHeader::default(); 16], [SHeader::default(); 16], ParseCursor::new());
+            let (mut hbuf, mut hbuf2) = ([SHeader::default(); 16], [SHeader::default(); 16]);
             assert_eq!(span::parse_headers_resume(hdr_raw, &mut hbuf, &mut ParseCursor::new()).unwrap(), (hdr_raw.len(), base.headers_slice().len()));
-            for end in 1..hdr_raw.len() { assert_eq!(span::parse_headers_resume(&hdr_raw[..end], &mut hbuf2, &mut hcur2), Err(SErr::Incomplete)); }
-            assert_eq!((span::parse_headers_resume(hdr_raw, &mut hbuf2, &mut hcur2).unwrap(), &hbuf2[..base.headers_slice().len()]), ((hdr_raw.len(), base.headers_slice().len()), &hbuf[..base.headers_slice().len()]));
+            check_byte_resume(hdr_raw, hdr_raw.len(), (hdr_raw.len(), base.headers_slice().len()), |s, cur| span::parse_headers_resume(s, &mut hbuf2, cur));
+            assert_eq!(&hbuf2[..base.headers_slice().len()], &hbuf[..base.headers_slice().len()]);
         }
         for &raw in &[&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\nContent-Type:  application/json \r\nContent-Length: 123\r\nX-Request-Id: 0123456789abcdef\r\n\r\n"] {
             let mut base = ResponseN::<16>::default(); assert_eq!(span::parse_response(raw, &mut base).unwrap(), raw.len());
             let mut out = ResponseN::<16>::default();
             assert_eq!((span::parse_response_resume(raw, &mut out, &mut ParseCursor::new()).unwrap(), out.headers_slice()), (raw.len(), base.headers_slice()));
             assert!(matches!(span::parse_response_secure_resume(raw, &mut ResponseN::<16>::default(), &mut ParseCursor::new(), &cfg).unwrap(), SecureResponseStatus::Complete(o) if o.consumed == raw.len()));
-            let (mut ci, mut oi) = (ParseCursor::new(), ResponseN::<16>::default());
-            for end in 1..raw.len() { assert_eq!(span::parse_response_resume(&raw[..end], &mut oi, &mut ci), Err(SErr::Incomplete)); }
-            assert_eq!((span::parse_response_resume(raw, &mut oi, &mut ci).unwrap(), oi.headers_slice()), (raw.len(), base.headers_slice()));
+            let mut oi = ResponseN::<16>::default();
+            check_byte_resume(raw, raw.len(), raw.len(), |s, cur| span::parse_response_resume(s, &mut oi, cur));
+            assert_eq!(oi.headers_slice(), base.headers_slice());
         }
     }
 

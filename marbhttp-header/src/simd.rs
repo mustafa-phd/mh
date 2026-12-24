@@ -1674,26 +1674,29 @@ def_items! {
         blank_search_tail_loop!(16, 14, u32, 0xFFFF, bp, tot, |at| { let d = unsafe { _mm_loadu_si128(ptr.add(at) as *const __m128i) }; ((_mm_movemask_epi8(_mm_cmpeq_epi8(d, cr)) as u32) & 0xFFFF, (_mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u32) & 0xFFFF) });
         None
     });
-    cfg_tier!(neon #[target_feature(enable = "neon")] unsafe fn blank_search_neon(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
-        let (lf, ptr, mut j) = (vdupq_n_u8(10), buf.as_ptr(), hs);
+    #[inline(always)] fn blank_search_loop(buf: &[u8], mut j: usize, tot: usize, mut skip_to_lf: impl FnMut(usize) -> usize) -> Option<usize> {
         while j < tot {
             if (buf[j] == b'\r' && j + 1 < tot && buf[j + 1] == b'\n') || buf[j] == b'\n' { return Some(j); }
+            j = skip_to_lf(j);
+            while j < tot && buf[j] != b'\n' { j += 1; }
+            j += usize::from(j < tot);
+        }
+        None
+    }
+    cfg_tier!(neon #[target_feature(enable = "neon")] unsafe fn blank_search_neon(buf: &[u8], hs: usize, tot: usize) -> Option<usize> {
+        let (lf, ptr) = (vdupq_n_u8(10), buf.as_ptr());
+        blank_search_loop(buf, hs, tot, |mut j| {
             // SAFETY: `j + 16 <= tot`.
             while j + 16 <= tot && vmaxvq_u8(vceqq_u8(unsafe { vld1q_u8(ptr.add(j)) }, lf)) == 0 { j += 16; }
-            while j < tot && buf[j] != b'\n' { j += 1; }
-            j += usize::from(j < tot);
-        }
-        None
+            j
+        })
     });
     #[inline] fn blank_search_swar(buf: &[u8], hs: usize) -> Option<usize> {
-        let (tot, mut j) = (buf.len(), hs);
-        while j < tot {
-            if (buf[j] == b'\r' && j + 1 < tot && buf[j + 1] == b'\n') || buf[j] == b'\n' { return Some(j); }
-            while j + 8 <= tot { let h = word_has_mask(read_le_u64(buf, j), b'\n'); if h != 0 { j += (h.trailing_zeros() as usize) / 8; break; } j += 8; }
-            while j < tot && buf[j] != b'\n' { j += 1; }
-            j += usize::from(j < tot);
-        }
-        None
+        let tot = buf.len();
+        blank_search_loop(buf, hs, tot, |mut j| {
+            while j + 8 <= tot { let h = word_has_mask(read_le_u64(buf, j), b'\n'); if h != 0 { return j + (h.trailing_zeros() as usize) / 8; } j += 8; }
+            j
+        })
     }
     #[inline(always)] pub(crate) fn find_blank_line(head: &[u8], hs: usize) -> Option<usize> {
         let tot = head.len();
@@ -1779,8 +1782,9 @@ def_items! {
     });
     // SAFETY: SSE4.2 loads are guarded by `i + 16 <= he <= buf.len()`.
     define_has_folded!(sse42, target_feature(enable = "sse4.2"), has_folded_sse42, 16, 15, u16, let (lf, sp, tab) = (_mm_set1_epi8(10), _mm_set1_epi8(32), _mm_set1_epi8(9)), |p, i| unsafe { _mm_loadu_si128(p.add(i) as *const __m128i) }, |d| _mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u16, |d| _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d, sp), _mm_cmpeq_epi8(d, tab))) as u16);
+    #[cfg(target_arch = "aarch64")] const NEON_BITMASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     // SAFETY: NEON loads are guarded by `pos + 16 <= he <= buf.len()`.
-    define_has_folded!(neon, target_feature(enable = "neon"), has_folded_neon, 16, 15, u16, let (bm, lf, sp, tab) = (unsafe { vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr()) }, vdupq_n_u8(10), vdupq_n_u8(32), vdupq_n_u8(9)), |p, i| unsafe { vld1q_u8(p.add(i)) }, |d| { let v = vceqq_u8(d, lf); if vmaxvq_u8(v) != 0 { unsafe { neon_movemask(v, bm) } } else { 0 } }, |d| unsafe { neon_movemask(vorrq_u8(vceqq_u8(d, sp), vceqq_u8(d, tab)), bm) });
+    define_has_folded!(neon, target_feature(enable = "neon"), has_folded_neon, 16, 15, u16, let (bm, lf, sp, tab) = (unsafe { vld1q_u8(NEON_BITMASK.as_ptr()) }, vdupq_n_u8(10), vdupq_n_u8(32), vdupq_n_u8(9)), |p, i| unsafe { vld1q_u8(p.add(i)) }, |d| { let v = vceqq_u8(d, lf); if vmaxvq_u8(v) != 0 { unsafe { neon_movemask(v, bm) } } else { 0 } }, |d| unsafe { neon_movemask(vorrq_u8(vceqq_u8(d, sp), vceqq_u8(d, tab)), bm) });
     cfg_tier!(neon #[target_feature(enable = "neon")] #[inline] unsafe fn neon_movemask(v: uint8x16_t, bm: uint8x16_t) -> u16 {
         let m = vandq_u8(v, bm); (vaddv_u8(vget_low_u8(m)) as u16) | ((vaddv_u8(vget_high_u8(m)) as u16) << 8)
     });
@@ -1845,24 +1849,42 @@ def_items! {
         }
         he
     }
-    #[inline(always)] pub(crate) fn find_eol_swar_slice(buf: &[u8], start: usize, end: usize) -> usize {
-        debug_assert!(start <= end && end <= buf.len());
-        // SAFETY: `start <= end <= buf.len()`.
-        unsafe { find_eol_swar(buf.as_ptr(), start, end.min(buf.len())) }
-    }
-    #[inline(always)] pub(crate) fn find_colon_swar_slice(buf: &[u8], start: usize, end: usize) -> Option<usize> {
-        let end = end.min(buf.len());
-        let mut p = start;
+    #[inline(always)] pub(crate) fn scan_header_line_swar(buf: &[u8], start: usize, end: usize) -> (Option<usize>, usize) {
+        let (end, ptr, mut p) = (end.min(buf.len()), buf.as_ptr(), start);
         while p + 8 <= end {
-            let h = word_has_mask(read_le_u64(buf, p), b':');
-            if h != 0 { return Some(p + ((h.trailing_zeros() as usize) >> 3) - start); }
+            // SAFETY: `p + 8 <= end <= buf.len()`.
+            let w = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u64) }.to_le();
+            let eol_m = swar_eol_mask(w);
+            let stop = word_has_mask(w, b':') | eol_m;
+            if stop != 0 {
+                let off = (stop.trailing_zeros() as usize) >> 3;
+                let at = p + off;
+                // SAFETY: `at < p + 8 <= end <= buf.len()`.
+                if unsafe { *ptr.add(at) } == b':' {
+                    let rem_shift = (off + 1) << 3;
+                    let rem_eol = if rem_shift < 64 { eol_m >> rem_shift } else { 0 };
+                    let le = if rem_eol != 0 {
+                        at + 1 + ((rem_eol.trailing_zeros() as usize) >> 3)
+                    } else {
+                        // SAFETY: `p + 8 <= end <= buf.len()`.
+                        unsafe { find_eol_swar(ptr, p + 8, end) }
+                    };
+                    return (Some(at - start), le);
+                }
+                return (None, at);
+            }
             p += 8;
         }
         while p < end {
-            if buf[p] == b':' { return Some(p - start); }
-            p += 1;
+            // SAFETY: `p < end <= buf.len()`.
+            match unsafe { *ptr.add(p) } {
+                // SAFETY: `p + 1 <= end <= buf.len()`.
+                b':' => return (Some(p - start), unsafe { find_eol_swar(ptr, p + 1, end) }),
+                b'\r' | b'\n' => return (None, p),
+                _ => p += 1,
+            }
         }
-        None
+        (None, end)
     }
     cfg_tier!(avx512 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")] #[inline] unsafe fn find_eol_avx512(ptr: *const u8, mut p: usize, he: usize) -> usize {
         let (cr, lf) = (_mm512_set1_epi8(13), _mm512_set1_epi8(10));
@@ -2015,7 +2037,7 @@ def_items! {
     });
     cfg_tier!(neon #[target_feature(enable = "neon")] #[inline] unsafe fn get_header_neon(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
         // SAFETY: static 16-byte bitmask array; loads in `get_header_simd_body!` are guarded by `at + 16 <= buf.len()`.
-        let (bm, lf) = (unsafe { vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr()) }, vdupq_n_u8(10));
+        let (bm, lf) = (unsafe { vld1q_u8(NEON_BITMASK.as_ptr()) }, vdupq_n_u8(10));
         get_header_simd_body!(16, u16, buf, hs, he, name, find_eol_neon, |fm0, t0, ptr| (fv, tv) = (vdupq_n_u8(fm0), vdupq_n_u8(t0)), |at| unsafe { vld1q_u8(ptr.add(at)) }, |d| { let v = vceqq_u8(vorrq_u8(d, fv), tv); if vmaxvq_u8(v) != 0 { unsafe { neon_movemask(v, bm) } } else { 0 } }, |d| unsafe { neon_movemask(vceqq_u8(vorrq_u8(d, fv), tv), bm) }, |d| unsafe { neon_movemask(vceqq_u8(d, lf), bm) })
     });
     #[inline(never)] fn get_header_swar(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
@@ -2084,7 +2106,8 @@ def_items! {
         get_header_swar(buf, hs, he, name)
     }
 
-    #[inline(always)] fn parse_port_until_delim(ps: &[u8], mut p: usize) -> Option<(Option<u16>, usize)> {
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    fn parse_port_until_delim(ps: &[u8], mut p: usize) -> Option<(Option<u16>, usize)> {
         let len = ps.len();
         if p == len || ps[p] == b'/' || ps[p] == b'?' { return Some((None, p)); }
         let (start, mut val) = (p, 0u32);
@@ -2104,15 +2127,16 @@ def_items! {
             _mm_andnot_si128(_mm_cmpeq_epi8(d, _mm_set1_epi8(b'_' as i8)), _mm_and_si128(bad_a, bad_m))
         }
     }
-    #[inline(always)] fn build_pq(base_off: u32, len: usize, qpos: Option<usize>) -> marbhttp_header_secure::uri::PathAndQuery {
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    fn build_pq(base_off: u32, len: usize, qpos: Option<usize>) -> marbhttp_header_secure::uri::PathAndQuery {
         match qpos {
             Some(q) => marbhttp_header_secure::uri::PathAndQuery { path: Span { off: base_off, len: q as u32 }, query: Some(Span { off: base_off + q as u32 + 1, len: (len - q - 1) as u32 }) },
             None => marbhttp_header_secure::uri::PathAndQuery { path: Span { off: base_off, len: len as u32 }, query: None },
         }
     }
-    #[inline(always)] pub(crate) fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    pub(crate) fn scan_pq_fast(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
         let len = s.len();
-        #[cfg(target_arch = "x86_64")]
         if len >= 16 {
             let ptr = s.as_ptr();
             // SAFETY: SSE2 is baseline on x86_64 and all loads are guarded by `len >= 16` / `i + 16 <= len`.
@@ -2150,9 +2174,9 @@ def_items! {
         }
         Some(build_pq(base_off, len, qpos))
     }
-    #[inline(always)] fn scan_regname_prefix(ps: &[u8], a_start: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    fn scan_regname_prefix(ps: &[u8], a_start: usize) -> Option<usize> {
         let (len, rem) = (ps.len(), ps.len() - a_start);
-        #[cfg(target_arch = "x86_64")]
         if rem >= 16 {
             let ptr = ps.as_ptr();
             // SAFETY: `a_start + 16 <= len`.
@@ -2210,16 +2234,15 @@ def_items! {
         let groups = (h & !(h << 1)).count_ones();
         (if dc != 0 { groups < 8 } else { groups == 8 }).then_some(start + n)
     }
-    #[inline(always)] fn scan_host_kind(ps: &[u8], a_start: usize) -> Option<(usize, marbhttp_header_secure::uri::HostKind)> {
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    fn scan_host_kind(ps: &[u8], a_start: usize) -> Option<(usize, marbhttp_header_secure::uri::HostKind)> {
         if ps[a_start] == b'[' {
-            #[cfg(target_arch = "x86_64")]
             return scan_ipv6_fast_sse2(ps, a_start + 1).map(|close| (close - a_start + 1, marbhttp_header_secure::uri::HostKind::Ipv6));
-            #[cfg(not(target_arch = "x86_64"))]
-            return None;
         }
         scan_regname_prefix(ps, a_start).map(|hlen| (hlen, marbhttp_header_secure::uri::HostKind::RegName))
     }
-    #[inline(always)] pub(crate) fn parse_target_fast(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    pub(crate) fn parse_target_fast(ps: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::ParsedTarget> {
         use marbhttp_header_secure::uri::{Authority, ParsedTarget, PathAndQuery, TargetForm};
         let len = ps.len();
         if len == 0 { return None; }
@@ -2238,7 +2261,8 @@ def_items! {
         let pq = if p == len { None } else if ps[p] == b'/' || ps[p] == b'?' { Some(scan_pq_fast(&ps[p..], base_off + p as u32)?) } else { return None };
         Some(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq })
     }
-    #[inline(always)] pub(crate) fn parse_authority_fast(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::Authority> {
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
+    pub(crate) fn parse_authority_fast(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::Authority> {
         let len = s.len();
         if len == 0 || len > 255 { return None; }
         let (host_len, kind) = scan_host_kind(s, 0)?;

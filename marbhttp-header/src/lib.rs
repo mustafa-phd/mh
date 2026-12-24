@@ -21,11 +21,8 @@ pub use marbhttp_header_secure::{classify_known_header, HeaderIndex, IndexedHead
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header};
 
-macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
-pub(crate) use def_items;
+pub(crate) use marbhttp_header_secure::{compact_items as def_items, ensure};
 def_items! {
-    macro_rules! ensure { ($c:expr, $e:expr) => { if !($c) { return Err($e); } }; }
-    pub(crate) use ensure;
     macro_rules! def_err_enum {
         ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
             $(#[$meta])* #[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Debug)] $v enum $n { $(#[doc = $m] $k,)* }
@@ -366,6 +363,7 @@ def_items! {
 /// assert_eq!((resolve_byte_ranges(&specs[..n], 100, &mut out).unwrap(), out[0], out[1]), (2, ResolvedByteRange { start: 0, end: 9 }, ResolvedByteRange { start: 95, end: 99 }));
 /// ```
 pub mod range {
+    use crate::{def_items, ensure};
     use core::fmt;
     use marbhttp_header_secure::trim_ows;
 
@@ -769,6 +767,7 @@ pub mod range {
 /// assert_eq!((cc.public(), cc.max_age, cc.stale_while_revalidate), (true, Some(3600), Some(60)));
 /// ```
 pub mod cond {
+    use crate::{def_items, ensure};
     use core::fmt;
     use marbhttp_header_secure::trim_ows;
 
@@ -1085,19 +1084,29 @@ pub mod cond {
 /// SIMD/SWAR-accelerated zero-copy RFC 9112 §3.2 request-target and RFC 3986 authority parser.
 pub mod uri {
     pub use marbhttp_header_secure::uri::{Authority, HostKind, ParsedTarget, PathAndQuery, QueryIter, TargetForm};
-    use marbhttp_header_secure::{ParseError, SecureError, Span};
+    #[cfg(target_arch = "x86_64")]
+    use marbhttp_header_secure::ParseError;
+    use marbhttp_header_secure::{SecureError, Span};
     crate::def_items! {
         /// Parses and validates an RFC 3986 authority (`Host` header or URI authority) at `span` in `buf`.
         #[inline] pub fn parse_authority(buf: &[u8], span: Span) -> Result<Authority, SecureError> {
-            let s = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
-            crate::simd::parse_authority_fast(s, span.off).map_or_else(|| marbhttp_header_secure::uri::parse_authority(buf, span), Ok)
+            #[cfg(target_arch = "x86_64")]
+            {
+                let s = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
+                if let Some(a) = crate::simd::parse_authority_fast(s, span.off) { return Ok(a); }
+            }
+            marbhttp_header_secure::uri::parse_authority(buf, span)
         }
         /// Convenience wrapper around [`parse_authority`] for a standalone byte slice (`off = 0`).
         #[inline] pub fn parse_authority_bytes(bytes: &[u8]) -> Result<Authority, SecureError> { parse_authority(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedHost)? }) }
         /// Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency.
         #[inline] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-            let ps = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
-            crate::simd::parse_target_fast(ps, span.off).map_or_else(|| marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target), Ok)
+            #[cfg(target_arch = "x86_64")]
+            {
+                let ps = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
+                if let Some(t) = crate::simd::parse_target_fast(ps, span.off) { return Ok(t); }
+            }
+            marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target)
         }
         /// Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules.
         #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
@@ -1105,8 +1114,11 @@ pub mod uri {
         #[inline] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { parse_target(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }) }
         /// Validates and splits a path-and-query span in `buf` into [`PathAndQuery`].
         #[inline] pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, SecureError> {
-            let ps = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
-            if !ps.is_empty() { if let Some(pq) = crate::simd::scan_pq_fast(ps, span.off) { return Ok(pq); } }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let ps = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?;
+                if !ps.is_empty() { if let Some(pq) = crate::simd::scan_pq_fast(ps, span.off) { return Ok(pq); } }
+            }
             marbhttp_header_secure::uri::parse_path_and_query(buf, span)
         }
     }

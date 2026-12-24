@@ -97,8 +97,8 @@ def_items! {
         if hs >= he || he > buf.len() { return HeaderIndex::empty(); }
         let (mut pos, mut slot, mut idx) = (hs, 0usize, HeaderIndex::empty());
         while pos < he {
-            let le = crate::simd::find_eol_swar_slice(buf, pos, he);
-            if let Some(c) = crate::simd::find_colon_swar_slice(buf, pos, le) {
+            let (colon, le) = crate::simd::scan_header_line_swar(buf, pos, he);
+            if let Some(c) = colon {
                 if let Some(kh) = classify_known_header(&buf[pos..pos + c]) { idx.record_slot(kh, slot); }
                 slot += 1;
             }
