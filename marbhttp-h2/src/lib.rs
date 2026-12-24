@@ -31,6 +31,22 @@ macro_rules! ensure {
         }
     };
 }
+#[inline(always)]
+pub(crate) fn tx_try(f: impl FnOnce() -> Result<(), crate::error::H2Error>) -> Result<(), crate::error::H2Error> {
+    f()
+}
+macro_rules! tx_write {
+    ($out:expr, $body:expr) => {{
+        let __start = $out.len();
+        match crate::tx_try(|| -> Result<(), crate::error::H2Error> { $body }) {
+            Ok(()) => Ok($out.len() - __start),
+            Err(e) => {
+                $out.truncate(__start);
+                Err(e)
+            }
+        }
+    }};
+}
 macro_rules! doc_struct {
     ($(#[$m:meta])* pub struct $name:ident { $($f:ident: $t:ty => $d:literal;)* }) => {
         $(#[$m])* pub struct $name { $(#[doc = $d] pub $f: $t,)* }
@@ -78,6 +94,16 @@ pub mod error {
         pub enum ErrorScope {
             Connection => "Connection-level error (RFC 9113 §5.4.1): send `GOAWAY` and close the connection.";
             Stream => "Stream-level error (RFC 9113 §5.4.2): send `RST_STREAM` for the affected stream; the connection remains healthy.";
+        }
+    }
+
+    doc_struct! {
+        /// Context preserved when a stream-level error occurs in [`crate::H2Connection`].
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct StreamErrorContext {
+            stream_id: u32 => "Affected HTTP/2 stream identifier.";
+            error_code: ErrorCode => "RFC 9113 §7 wire error code to emit in `RST_STREAM`.";
+            error: H2Error => "Underlying [`H2Error`] that triggered the stream error.";
         }
     }
 
@@ -224,8 +250,8 @@ pub mod validate {
     );
 }
 
-pub use conn::{H2Config, H2Connection, H2Event, H2Role, StreamState};
-pub use error::{ErrorCode, ErrorScope, H2Error};
+pub use conn::{H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
+pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
     encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority, CLIENT_PREFACE,
     DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
