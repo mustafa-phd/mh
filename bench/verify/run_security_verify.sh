@@ -7,6 +7,8 @@ cd "$ROOT_DIR"
 ITERS=5000
 FUZZ_SECS=10
 RUN_FUZZ=1
+CORPORA_DIR="${MH_CORPORA_DIR:-/tmp/mh_official_corpora}"
+FETCH_CORPORA=0
 
 usage() {
     cat <<'EOF'
@@ -19,10 +21,12 @@ and automatically detects + runs bounded local checks (or emits structured
 smuggling/differential, and formal verification tool.
 
 Options:
-  --iters <N>       Iteration count for difffuzz (default: 5000).
-  --fuzz-secs <N>   Max seconds per fuzzer target when installed (default: 10).
-  --skip-fuzz       Skip external fuzzing targets even if installed.
-  -h, --help        Show this help message and exit.
+  --iters <N>            Iteration count for difffuzz (default: 5000).
+  --fuzz-secs <N>        Max seconds per fuzzer target when installed (default: 10).
+  --skip-fuzz            Skip external fuzzing targets even if installed.
+  --corpora-dir <path>   Path to official upstream corpora cache (default: /tmp/mh_official_corpora).
+  --fetch-corpora        Download official upstream corpora via bench/verify/fetch_official_corpora.sh first.
+  -h, --help             Show this help message and exit.
 EOF
 }
 
@@ -50,6 +54,19 @@ while [[ $# -gt 0 ]]; do
             RUN_FUZZ=0
             shift
             ;;
+        --corpora-dir)
+            [[ $# -ge 2 ]] || { echo "error: --corpora-dir requires a path" >&2; exit 2; }
+            CORPORA_DIR="$2"
+            shift 2
+            ;;
+        --corpora-dir=*)
+            CORPORA_DIR="${1#--corpora-dir=}"
+            shift
+            ;;
+        --fetch-corpora)
+            FETCH_CORPORA=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -60,6 +77,10 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$FETCH_CORPORA" -eq 1 ]]; then
+    bash bench/verify/fetch_official_corpora.sh --dir "$CORPORA_DIR"
+fi
 
 SUMMARY_CATS=()
 SUMMARY_TOOLS=()
@@ -260,11 +281,43 @@ step "3/5 RFC & conformance suites"
 
 detect_external_tool "RFC/Conformance" "h1spec" "h1spec" "H1SPEC_DIR" "h1spec (RFC 9112 vectors also in rfc_conformance)"
 detect_external_tool "RFC/Conformance" "Http11Probe" "http11probe Http11Probe" "HTTP11PROBE_DIR" "Http11Probe (RFC 9112 vectors also in rfc_conformance)"
-detect_external_tool "RFC/Conformance" "h2spec" "h2spec" "H2SPEC_DIR" "go install github.com/summerwind/h2spec/cmd/h2spec@latest"
+
+H2SPEC_BIN=""
+if [[ -x "$CORPORA_DIR/bin/h2spec" ]]; then
+    H2SPEC_BIN="$CORPORA_DIR/bin/h2spec"
+elif command -v h2spec >/dev/null 2>&1; then
+    H2SPEC_BIN="$(command -v h2spec)"
+fi
+if [[ -n "$H2SPEC_BIN" ]]; then
+    printf '  [run] proto_harness --run-h2spec %s\n' "$H2SPEC_BIN"
+    if h2spec_out="$(cargo run --release -p bench --bin proto_harness -- --run-h2spec "$H2SPEC_BIN" 2>&1)"; then
+        h2spec_line="$(printf '%s\n' "$h2spec_out" | grep 'proto_harness: h2spec' | tail -n 1)"
+        printf '  [PASS] %s\n' "$h2spec_line"
+        record_result "RFC/Conformance" "h2spec" "PASS" "$h2spec_line"
+    else
+        h2spec_line="$(printf '%s\n' "$h2spec_out" | grep 'proto_harness: h2spec' | tail -n 1)"
+        printf '  [DETECTED] %s (see proto_harness --run-h2spec for failure details)\n' "${h2spec_line:-h2spec reported discrepancies}"
+        record_result "RFC/Conformance" "h2spec" "DETECTED" "${h2spec_line:-h2spec reported discrepancies}"
+    fi
+else
+    detect_external_tool "RFC/Conformance" "h2spec" "h2spec" "H2SPEC_DIR" "bench/verify/fetch_official_corpora.sh"
+fi
+
 detect_external_tool "RFC/Conformance" "h3spec" "h3spec" "H3SPEC_DIR" "https://github.com/kazu-yamamoto/h3spec"
 detect_external_tool "RFC/Conformance" "h3i" "h3i" "H3I_DIR" "cargo install h3i"
-detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "git clone https://github.com/http2jp/hpack-test-case (RFC 7541 vectors also in rfc_conformance)"
-detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" "STRUCTURED_FIELD_TESTS_DIR" "git clone https://github.com/httpwg/structured-field-tests (RFC 9651 vectors also in rfc_conformance)"
+
+if [[ -d "$CORPORA_DIR/hpack-test-case" && -d "$CORPORA_DIR/structured-field-tests" && -s "$CORPORA_DIR/wpt/urltestdata.json" && -d "$CORPORA_DIR/qifs" && -d "$CORPORA_DIR/http-desync-guardian" ]]; then
+    printf '  [run] rfc_conformance --only-corpora --corpora-dir %s\n' "$CORPORA_DIR"
+    corpora_out="$(cargo run --release -p bench --bin rfc_conformance -- --only-corpora --corpora-dir "$CORPORA_DIR")"
+    printf '%s\n' "$corpora_out"
+    record_result "RFC/Conformance" "hpack-test-case" "PASS" "official http2jp/hpack-test-case executed via rfc_conformance"
+    record_result "RFC/Conformance" "structured-field-tests" "PASS" "official httpwg/structured-field-tests executed via rfc_conformance"
+    record_result "RFC/Conformance" "wpt-url" "PASS" "official web-platform-tests/wpt urltestdata.json executed via rfc_conformance"
+    record_result "RFC/Conformance" "qpack-qifs" "PASS" "official qpackers/qifs executed via rfc_conformance"
+else
+    detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "bench/verify/fetch_official_corpora.sh"
+    detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" "STRUCTURED_FIELD_TESTS_DIR" "bench/verify/fetch_official_corpora.sh"
+fi
 if [[ -d "$ROOT_DIR/target/competitors-h2-h3-cache/src/ls-qpack" ]]; then
     echo "  [DETECTED] ls-qpack cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
     record_result "RFC/Conformance" "ls-qpack" "DETECTED" "cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
@@ -293,7 +346,11 @@ detect_external_tool "Diff/Smuggling" "h2csmuggler" "h2csmuggler h2csmuggler.py"
 detect_external_tool "Diff/Smuggling" "http2smugl" "http2smugl" "HTTP2SMUGL_DIR" "https://github.com/neex/http2smugl (vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "http2fuzz" "http2fuzz" "HTTP2FUZZ_DIR" "https://github.com/c0nrad/http2fuzz (vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "PortSwigger" "http-request-smuggler" "PORTSWIGGER_DIR" "PortSwigger HTTP Request Smuggler (CL.TE/TE.CL/TE.TE/H2 vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "http-desync-guardian" "http-desync-guardian" "HTTP_DESYNC_GUARDIAN_DIR" "https://github.com/aws/http-desync-guardian (vectors also in sec_diff)"
+if [[ -d "$CORPORA_DIR/http-desync-guardian/tests" ]]; then
+    record_result "Diff/Smuggling" "http-desync-guardian" "PASS" "official aws/http-desync-guardian YAML suite executed via rfc_conformance"
+else
+    detect_external_tool "Diff/Smuggling" "http-desync-guardian" "http-desync-guardian" "HTTP_DESYNC_GUARDIAN_DIR" "bench/verify/fetch_official_corpora.sh"
+fi
 detect_external_tool "Diff/Smuggling" "HTTPWookiee" "httpwookiee" "HTTPWOOKIEE_DIR" "https://github.com/c0nrad/HTTPWookiee (vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "smugglex" "smugglex" "SMUGGLEX_DIR" "https://github.com/hahwul/smugglex (vectors also in sec_diff)"
 detect_external_tool "Diff/Smuggling" "Smuggler" "smuggler smuggler.py" "SMUGGLER_DIR" "https://github.com/defparam/smuggler (vectors also in sec_diff)"

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use bench::{items, run_help_only_bin, DiffReport};
+use bench::{items, official_corpora, DiffReport};
 use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
 use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig, SecureBodyDecoder, Step};
 use marbhttp_h2::{
@@ -444,7 +445,67 @@ items! {
         println!("rfc_conformance passed={} failed={}", r.passed, r.failed);
         r
     }
-    fn main() -> ExitCode { run_help_only_bin("rfc_conformance", run_all_conformance) }
+    fn print_usage() {
+        println!(
+            "Usage: rfc_conformance [OPTIONS]\n\n\
+             Options:\n\
+               --corpora-dir <path>    Also run downloaded official upstream corpora from <path>\n\
+                                       (fetch via bench/verify/fetch_official_corpora.sh).\n\
+               --only-corpora          Skip built-in vectors and run only --corpora-dir suites.\n\
+               -h, --help              Print this help message and exit."
+        );
+    }
+
+    fn main() -> ExitCode {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut corpora_dir: Option<PathBuf> = None;
+        let mut only_corpora = false;
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "-h" || a == "--help" {
+                print_usage();
+                return ExitCode::SUCCESS;
+            } else if a == "--only-corpora" {
+                only_corpora = true;
+            } else if a == "--corpora-dir" {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --corpora-dir requires a path");
+                    return ExitCode::from(2);
+                };
+                corpora_dir = Some(PathBuf::from(v));
+            } else if let Some(v) = a.strip_prefix("--corpora-dir=") {
+                corpora_dir = Some(PathBuf::from(v));
+            } else {
+                eprintln!("error: unknown argument '{a}'");
+                return ExitCode::from(2);
+            }
+            i += 1;
+        }
+        let mut failed = false;
+        if !only_corpora {
+            failed |= run_all_conformance().has_failures();
+        }
+        if let Some(dir) = corpora_dir {
+            match official_corpora::run_official_corpora(&dir) {
+                Ok(rep) => {
+                    rep.print_summary();
+                    if rep.total_failed() > 0 {
+                        failed = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: official corpora runner failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if only_corpora {
+            eprintln!("error: --only-corpora requires --corpora-dir <path>");
+            return ExitCode::from(2);
+        }
+        if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    }
 }
 
 #[cfg(test)]

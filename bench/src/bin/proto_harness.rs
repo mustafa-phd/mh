@@ -3,7 +3,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +29,7 @@ items! {
                --stdin <mode>               Read raw bytes from stdin and parse (h1|h2|h3|uri|range|chunked).\n\
                --tcp-server <addr>          Run loopback HTTP/1.1 stateful TCP server on <addr> (e.g. 127.0.0.1:18080).\n\
                --h2-tcp-server <addr>       Run loopback HTTP/2 (h2c) TCP server on <addr> (e.g. 127.0.0.1:18082).\n\
+               --run-h2spec [bin]           Spawn a live loopback marbhttp-h2 (h2c) server and run official h2spec against it.\n\
                --emit-qlog <path>           Emit a qlog JSON-SEQ trace (compatible with qvis) for an H3/QUIC session.\n\
                --dump-grammar-seeds <dir>   Export RFC/ABNF seed files into <dir> for external fuzzers.\n\
                -h, --help                   Show this help message and exit."
@@ -116,43 +119,99 @@ items! {
         }
         Ok(())
     }
+    fn flush_pending_h2_responses(conn: &mut H2Connection, pending: &mut HashMap<u32, (Vec<u8>, usize)>, out: &mut Vec<u8>) {
+        let sids: Vec<u32> = pending.keys().copied().collect();
+        for sid in sids {
+            let Some((payload, off)) = pending.get_mut(&sid) else { continue };
+            let rem = &payload[*off..];
+            if let Ok((written, _)) = conn.send_data_partial(sid, rem, true, out) {
+                *off += written;
+                if *off >= payload.len() {
+                    pending.remove(&sid);
+                }
+            }
+        }
+    }
+    fn send_h2_ok_response(conn: &mut H2Connection, stream_id: u32, payload: Vec<u8>, pending: &mut HashMap<u32, (Vec<u8>, usize)>, out: &mut Vec<u8>) {
+        if conn.send_response(stream_id, &[(b":status", b"200")], false, out).is_err() {
+            return;
+        }
+        match conn.send_data_partial(stream_id, &payload, true, out) {
+            Ok((written, _)) if written < payload.len() => {
+                pending.insert(stream_id, (payload, written));
+            }
+            Err(_) if !payload.is_empty() => {
+                pending.insert(stream_id, (payload, 0));
+            }
+            _ => {}
+        }
+    }
     fn serve_one_h2_tcp_connection(mut stream: TcpStream) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut conn = H2Connection::new(H2Config::new());
+        let mut out = Vec::new();
         let mut preface = [0u8; CLIENT_PREFACE.len()];
         if stream.read_exact(&mut preface).is_err() { return; }
-        let mut conn = H2Connection::new(H2Config::new());
-        if conn.feed_preface(&preface).is_err() { return; }
-        let mut out = Vec::new();
+        if let Err(e) = conn.feed_preface(&preface) {
+            let _ = conn.send_goaway(0, e.error_code(), b"preface", &mut out);
+            let _ = stream.write_all(&out);
+            let _ = stream.shutdown(Shutdown::Write);
+            return;
+        }
         if conn.send_local_settings(&mut out).is_err() || stream.write_all(&out).is_err() { return; }
         let mut frame_buf = Vec::new();
         let mut bodies: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut pending: HashMap<u32, (Vec<u8>, usize)> = HashMap::new();
         while read_h2_frame(&mut stream, &mut frame_buf).is_ok() {
             out.clear();
             match conn.feed_frame(&frame_buf) {
-                Ok((H2Event::Settings { ack: false }, _)) => { let _ = conn.send_settings_ack(&mut out); }
+                Ok((H2Event::Settings { ack: false }, _)) => {
+                    let _ = conn.send_settings_ack(&mut out);
+                    flush_pending_h2_responses(&mut conn, &mut pending, &mut out);
+                }
+                Ok((H2Event::WindowUpdate { .. }, _)) => {
+                    flush_pending_h2_responses(&mut conn, &mut pending, &mut out);
+                }
                 Ok((H2Event::Ping { ack: false, opaque_data }, _)) => { let _ = conn.send_ping(opaque_data, true, &mut out); }
                 Ok((H2Event::RequestHeaders { stream_id, end_stream, .. }, _)) => {
                     bodies.insert(stream_id, Vec::new());
                     if end_stream {
-                        let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out);
-                        let _ = conn.send_data(stream_id, b"ok", true, &mut out);
                         bodies.remove(&stream_id);
+                        send_h2_ok_response(&mut conn, stream_id, b"ok".to_vec(), &mut pending, &mut out);
                     }
                 }
                 Ok((H2Event::Data { stream_id, data, end_stream }, _)) => {
                     if let Some(b) = bodies.get_mut(&stream_id) { b.extend_from_slice(data); }
                     if end_stream {
                         let payload = bodies.remove(&stream_id).unwrap_or_default();
-                        let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out);
-                        let _ = conn.send_data(stream_id, &payload, true, &mut out);
+                        let resp_body = if payload.is_empty() { b"ok".to_vec() } else { payload };
+                        send_h2_ok_response(&mut conn, stream_id, resp_body, &mut pending, &mut out);
                     }
                 }
-                Ok((H2Event::GoAway { .. }, _)) => break,
+                Ok((H2Event::Trailers { stream_id }, _)) => {
+                    let payload = bodies.remove(&stream_id).unwrap_or_default();
+                    let resp_body = if payload.is_empty() { b"ok".to_vec() } else { payload };
+                    send_h2_ok_response(&mut conn, stream_id, resp_body, &mut pending, &mut out);
+                }
+                Ok((H2Event::RstStream { stream_id, .. }, _)) => {
+                    bodies.remove(&stream_id);
+                    pending.remove(&stream_id);
+                }
+                Ok((H2Event::GoAway { .. }, _)) => {}
                 Ok(_) => {}
-                Err(_) => {
-                    let _ = conn.send_goaway(0, ErrorCode::ProtocolError, b"proto", &mut out);
-                    let _ = stream.write_all(&out);
-                    break;
+                Err(e) => {
+                    if e.is_stream_error() {
+                        if let Some(ctx) = conn.take_last_stream_error() {
+                            bodies.remove(&ctx.stream_id);
+                            pending.remove(&ctx.stream_id);
+                            let _ = conn.send_rst_stream(ctx.stream_id, ctx.error_code, &mut out);
+                        }
+                    } else {
+                        let _ = conn.send_goaway(0, e.error_code(), b"proto", &mut out);
+                        let _ = stream.write_all(&out);
+                        let _ = stream.shutdown(Shutdown::Write);
+                        break;
+                    }
                 }
             }
             if !out.is_empty() && stream.write_all(&out).is_err() { break; }
@@ -161,8 +220,51 @@ items! {
     fn run_h2_tcp_server(addr: &str) -> Result<(), String> {
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
         eprintln!("[proto_harness] h2c listening on {}", listener.local_addr().map_err(|e| e.to_string())?);
-        for incoming in listener.incoming() { serve_one_h2_tcp_connection(incoming.map_err(|e| format!("accept error: {e}"))?); }
+        for incoming in listener.incoming() {
+            let stream = incoming.map_err(|e| format!("accept error: {e}"))?;
+            thread::spawn(move || serve_one_h2_tcp_connection(stream));
+        }
         Ok(())
+    }
+    fn run_h2spec_against_loopback(h2spec_bin: &str) -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind h2spec loopback: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| format!("set_nonblocking: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        thread::spawn(move || serve_one_h2_tcp_connection(stream));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let output = Command::new(h2spec_bin)
+            .args(["-h", "127.0.0.1", "-p", &addr.port().to_string(), "--timeout", "1"])
+            .output()
+            .map_err(|e| format!("failed to execute '{h2spec_bin}': {e}"))?;
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        print!("{stdout}");
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        let summary_line = stdout.lines().rev().find(|l| l.contains("tests,") && l.contains("passed")).unwrap_or("h2spec finished");
+        println!("proto_harness: h2spec ({h2spec_bin}) -> {summary_line}");
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("h2spec exited with {} ({summary_line})", output.status))
+        }
     }
     fn emit_qlog_trace(path: &Path) -> Result<usize, String> {
         if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| format!("create_dir_all: {e}"))?; }
@@ -294,6 +396,11 @@ items! {
             }
             "--tcp-server" => run_res(run_tcp_server(args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18080"))),
             "--h2-tcp-server" => run_res(run_h2_tcp_server(args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18082"))),
+            "--run-h2spec" => {
+                let default_bin = std::env::var("MH_CORPORA_DIR").map(|d| format!("{d}/bin/h2spec")).unwrap_or_else(|_| "/tmp/mh_official_corpora/bin/h2spec".to_string());
+                let bin = args.get(1).map(String::as_str).unwrap_or(default_bin.as_str());
+                run_res(run_h2spec_against_loopback(bin))
+            }
             "--emit-qlog" => {
                 let Some(path) = args.get(1) else { eprintln!("error: --emit-qlog requires an output path"); return ExitCode::from(2); };
                 run_res(emit_qlog_trace(Path::new(path)).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {path}")))
