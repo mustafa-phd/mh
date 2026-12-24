@@ -124,11 +124,13 @@ pub mod error {
         Incomplete => ProtocolError, Local, "incomplete HTTP/2 input", "Input buffer does not yet contain a complete preface or frame.";
         InvalidPreface => ProtocolError, Connection, "invalid HTTP/2 client connection preface", "Client connection preface does not match RFC 9113 §3.4.";
         FrameSizeError => FrameSizeError, Connection, "HTTP/2 frame size error", "Frame payload length violates `max_frame_size` or fixed frame size rules.";
+        StreamFrameSizeError => FrameSizeError, Stream, "HTTP/2 stream frame size error", "Stream-scoped frame size violation (e.g. `PRIORITY` frame length != 5, RFC 9113 §6.3).";
         ProtocolError => ProtocolError, Connection, "HTTP/2 protocol error", "General RFC 9113 protocol violation.";
         StreamProtocolError => ProtocolError, Stream, "HTTP/2 stream protocol error", "Stream-scoped RFC 9113 protocol violation (e.g. zero-increment stream `WINDOW_UPDATE`).";
         InvalidPadding => ProtocolError, Connection, "HTTP/2 invalid frame padding", "Padding length equals or exceeds remaining frame payload length.";
         InvalidStreamId => ProtocolError, Connection, "HTTP/2 invalid stream identifier", "Stream identifier is invalid for the frame type or violates monotonicity.";
-        StreamClosed => StreamClosed, Stream, "HTTP/2 stream is closed", "Frame received for a closed or half-closed remote stream.";
+        StreamClosed => StreamClosed, Stream, "HTTP/2 stream is closed", "Frame received for a half-closed remote or peer-reset stream (RFC 9113 §5.1).";
+        ConnectionStreamClosed => StreamClosed, Connection, "HTTP/2 closed stream violation", "Frame received for an implicitly closed or already-closed stream requiring connection teardown (RFC 9113 §5.1).";
         RefusedStream => RefusedStream, Stream, "HTTP/2 stream refused", "Stream refused because concurrency limit or GOAWAY was reached.";
         FlowControlError => FlowControlError, Connection, "HTTP/2 flow-control error", "Connection flow-control window exhausted or violated.";
         StreamFlowControlError => FlowControlError, Stream, "HTTP/2 stream flow-control error", "Stream flow-control window exhausted or overflowed (RFC 9113 §6.9).";

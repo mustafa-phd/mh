@@ -27,6 +27,7 @@ const SPAN_NONE: Span = Span { off: u32::MAX, len: 0 };
 const EXACT_SETS: usize = 64;
 const NAME_SETS: usize = 32;
 const SENSITIVE_STATIC_MASK: u64 = (1u64 << 23) | (1u64 << 32) | (1u64 << 49) | (1u64 << 55);
+const VOLATILE_STATIC_MASK: u64 = (1u64 << 21) | (1u64 << 33) | (1u64 << 34) | (1u64 << 36) | (1u64 << 40) | (1u64 << 41) | (1u64 << 44) | (1u64 << 46) | (1u64 << 53);
 
 macro_rules! static_tbl { ($($k:literal => $v:literal;)*) => { [$(($k, $v),)*] }; }
 
@@ -280,7 +281,7 @@ compact_items! {
     /// RFC 7541 HPACK decoder with HPACK-bomb defense and inline-first reusable scratch decoding.
     #[derive(Clone, Debug)] pub struct HpackDecoder { dynamic: DynamicTable, protocol_max_table_size: usize, required_table_size_update: Option<usize>, has_dyn_priority: bool }
     /// RFC 7541 HPACK encoder with O(1) 2-way dynamic-table hash indexing and single-pass Huffman compression.
-    #[derive(Clone, Debug)] pub struct HpackEncoder { dynamic: DynamicTable, exact_slots: TwoWayIndex, name_slots: TwoWayIndex, use_huffman: bool, pending_min_size: Option<usize>, pending_final_size: Option<usize> }
+    #[derive(Clone, Debug)] pub struct HpackEncoder { dynamic: DynamicTable, exact_slots: TwoWayIndex, name_slots: TwoWayIndex, use_huffman: bool, announced_size: usize, pending_min_size: Option<usize>, pending_final_size: Option<usize> }
 }
 
 impl DynamicTable {
@@ -557,7 +558,14 @@ impl HpackDecoder {
         /// Decodes an HPACK header block into `scratch` without per-header heap allocations.
         #[inline(always)] pub fn decode_into(&mut self, block: &[u8], scratch: &mut HeaderBlockScratch, max_header_list_size: usize) -> Result<(), H2Error> {
             let max_list = max_header_list_size.min(u32::MAX as usize);
-            if self.required_table_size_update.is_none() & self.dynamic.is_empty() & (block.len() <= STATIC_FAST_CAP) & (max_list >= STATIC_FAST_CAP * 60) & scratch.heap_headers.is_empty() {
+            if self.required_table_size_update.is_none()
+                & self.dynamic.is_empty()
+                & (block.len() <= STATIC_FAST_CAP)
+                & (max_list >= STATIC_FAST_CAP * 60)
+                & scratch.heap_buf.is_empty()
+                & scratch.heap_headers.is_empty()
+                & scratch.never_indexed_extra.is_empty()
+            {
                 let mut ok = true;
                 for ((dst_h, dst_i), &b) in scratch.inline_headers.iter_mut().zip(&mut scratch.static_indices).zip(block) {
                     let idx0 = b.wrapping_sub(0x81);
@@ -565,7 +573,10 @@ impl HpackDecoder {
                     *dst_h = STATIC_SPAN_HEADERS[(idx0 & 63) as usize];
                     *dst_i = idx0.wrapping_add(1);
                 }
-                if ok { (scratch.hdr_len, scratch.static_only, scratch.priority_val) = (block.len(), true, SPAN_NONE); return Ok(()); }
+                if ok {
+                    (scratch.buf_len, scratch.hdr_len, scratch.inline_prov_packed, scratch.never_indexed_mask, scratch.static_only, scratch.priority_val) = (0, block.len(), 0, 0, true, SPAN_NONE);
+                    return Ok(());
+                }
             }
             scratch.clear();
             self.decode_loop(block, max_list, scratch)
@@ -702,12 +713,15 @@ impl HpackEncoder {
     }
     compact_items! {
         /// Creates a new HPACK encoder with the given dynamic table size and Huffman compression enabled.
-        #[inline] pub const fn new(max_table_size: usize) -> Self { Self { dynamic: DynamicTable::new(max_table_size), exact_slots: TwoWayIndex::new(EXACT_SETS), name_slots: TwoWayIndex::new(NAME_SETS), use_huffman: true, pending_min_size: None, pending_final_size: None } }
+        #[inline] pub const fn new(max_table_size: usize) -> Self { Self { dynamic: DynamicTable::new(max_table_size), exact_slots: TwoWayIndex::new(EXACT_SETS), name_slots: TwoWayIndex::new(NAME_SETS), use_huffman: true, announced_size: max_table_size, pending_min_size: None, pending_final_size: None } }
         /// Enables or disables automatic Huffman encoding of string literals.
         #[inline] pub fn set_use_huffman(&mut self, use_huffman: bool) { self.use_huffman = use_huffman; }
         /// Updates the encoder's dynamic table maximum size and queues RFC 7541 §4.2 size update(s) for the next block.
         pub fn set_max_table_size(&mut self, new_max: usize) {
-            if new_max == self.dynamic.max_size() && self.pending_min_size.is_none() { return; }
+            if new_max == self.dynamic.max_size() && new_max >= self.announced_size && self.pending_min_size.is_none() { return; }
+            self.queue_size_update(new_max);
+        }
+        #[inline] pub(crate) fn queue_size_update(&mut self, new_max: usize) {
             self.dynamic.set_max_size(new_max);
             (self.pending_min_size, self.pending_final_size) = (Some(self.pending_min_size.map_or(new_max, |m| m.min(new_max))), Some(new_max));
         }
@@ -754,7 +768,10 @@ impl HpackEncoder {
         }
         #[inline(never)] fn encode_literal_field(&mut self, name_idx: usize, static_idx: u8, name: &[u8], value: &[u8], hashes: Option<(usize, usize)>, out: &mut Vec<u8>) {
             let sensitive = static_idx != 0 && ((SENSITIVE_STATIC_MASK >> static_idx) & 1) != 0;
-            let can_index = !sensitive && name.len().saturating_add(value.len()).saturating_add(HPACK_ENTRY_OVERHEAD) <= self.dynamic.max_size();
+            let volatile = static_idx != 0 && ((VOLATILE_STATIC_MASK >> static_idx) & 1) != 0;
+            let max_sz = self.dynamic.max_size();
+            let anti_thrash_cap = if max_sz >= 64 { max_sz - (max_sz >> 2) } else { max_sz };
+            let can_index = !sensitive && !volatile && name.len().saturating_add(value.len()).saturating_add(HPACK_ENTRY_OVERHEAD) <= anti_thrash_cap;
             if sensitive { encode_int(name_idx, 4, 0x10, out); } else if !can_index { encode_int(name_idx, 4, 0x00, out); } else { encode_int(name_idx, 6, 0x40, out); }
             if name_idx == 0 { encode_string(name, self.use_huffman, out); }
             encode_string(value, self.use_huffman, out);
@@ -766,7 +783,13 @@ impl HpackEncoder {
         #[inline] fn flush_pending_size_updates(&mut self, out: &mut Vec<u8>) {
             if let Some(min_sz) = self.pending_min_size.take() {
                 encode_int(min_sz, 5, 0x20, out);
-                if let Some(final_sz) = self.pending_final_size.take() { if final_sz != min_sz { encode_int(final_sz, 5, 0x20, out); } }
+                self.announced_size = min_sz;
+                if let Some(final_sz) = self.pending_final_size.take() {
+                    if final_sz != min_sz {
+                        encode_int(final_sz, 5, 0x20, out);
+                        self.announced_size = final_sz;
+                    }
+                }
             }
         }
         #[inline] fn encode_literal_no_index(&self, name: &[u8], value: &[u8], prefix_mask: u8, out: &mut Vec<u8>) {
@@ -815,8 +838,11 @@ impl HpackEncoder {
             self.flush_pending_size_updates(out);
             out.reserve(headers.len() * 2);
             if self.dynamic.max_size() == 0 { if self.use_huffman { Self::encode_no_dyn::<true>(headers, out); } else { Self::encode_no_dyn::<false>(headers, out); } return; }
-            if !self.dynamic.is_empty() { for &(n, v) in headers { self.encode_indexed_header(n, v, true, out); } }
-            else { for &(n, v) in headers { self.encode_indexed_header(n, v, false, out); } }
+            let mut dyn_active = !self.dynamic.is_empty();
+            for &(n, v) in headers {
+                self.encode_indexed_header(n, v, dyn_active, out);
+                if !dyn_active { dyn_active = !self.dynamic.is_empty(); }
+            }
         }
         /// Encodes a single `(name, value)` header into `out` using an explicit [`IndexingMode`].
         #[inline] pub fn encode_header_with_mode(&mut self, name: &[u8], value: &[u8], mode: IndexingMode, out: &mut Vec<u8>) { self.encode_headers_with_modes(&[(name, value, mode)], out); }
