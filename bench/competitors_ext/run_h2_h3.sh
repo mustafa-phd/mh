@@ -306,17 +306,20 @@ PY
             [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
             ;;
         hyperium-h2)
+            cp "${SCRIPT_DIR}/common/h2_harness.rs" "${proj}/src/h2_harness.rs"
             cp "${src}/src/ext.rs" "${proj}/src/ext.rs"
             cp -R "${src}/src/frame" "${proj}/src/frame"
             cp -R "${src}/src/hpack" "${proj}/src/hpack"
             [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
             ;;
         ntex-h2)
+            cp "${SCRIPT_DIR}/common/h2_harness.rs" "${proj}/src/h2_harness.rs"
             cp -R "${src}/src/frame" "${proj}/src/frame"
             cp -R "${src}/src/hpack" "${proj}/src/hpack"
             [[ ${OFFLINE} -eq 1 ]] && cargo_extra+=(--offline)
             ;;
         xitca-web)
+            cp "${SCRIPT_DIR}/common/h2_harness.rs" "${proj}/src/h2_harness.rs"
             mkdir -p "${proj}/src/proto" "${proj}/xitca-io/src" "${proj}/xitca-unsafe-collection/src/bytes"
             cp "${src}/http/src/h2/proto/error.rs" "${proj}/src/proto/error.rs"
             cp "${src}/http/src/h2/proto/frame.rs" "${proj}/src/proto/frame.rs"
