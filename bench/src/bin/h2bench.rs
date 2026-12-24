@@ -37,14 +37,8 @@ items! {
             let (payload, mut stream_wire, mut stress_wire) = ([b'a'; 64], Vec::new(), Vec::with_capacity(2048));
             encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stream_wire).unwrap();
             encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: &payload, pad_len: 0 }, &mut stream_wire).unwrap();
-            for i in 0..8u32 {
-                let sid = i * 2 + 1;
-                encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stress_wire).unwrap();
-            }
-            for i in 0..8u32 {
-                let sid = i * 2 + 1;
-                encode_frame(&Frame::Data { stream_id: sid, end_stream: true, data: &payload, pad_len: 0 }, &mut stress_wire).unwrap();
-            }
+            (0..8u32).for_each(|i| _ = encode_frame(&Frame::Headers { stream_id: i * 2 + 1, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stress_wire).unwrap());
+            (0..8u32).for_each(|i| _ = encode_frame(&Frame::Data { stream_id: i * 2 + 1, end_stream: true, data: &payload, pad_len: 0 }, &mut stress_wire).unwrap());
             let mut frame_seq_wire = stream_wire.clone();
             encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 128 }, Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut frame_seq_wire).unwrap();
             encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: 65_536 }, &mut frame_seq_wire).unwrap();

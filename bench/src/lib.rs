@@ -83,18 +83,20 @@ items! {
         if pico { out.push(("pico", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.kittyhell.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x; __utmz=xxxxxxxxx.xxxxxxxxxx.x.x.utmccn=(referral)|utmcsr=reader.livedoor.com|utmcct=/reader/|utmcmd=referral\r\n\r\n".to_vec())); }
         out.extend([("hdr40", hdr40), ("big", big)]); out
     }
+    pub fn take_flag_val<'a>(args: &'a [String], idx: &mut usize, fl: &str, inl: Option<&'a str>) -> Result<&'a str, String> {
+        inl.map(Ok).unwrap_or_else(|| { *idx += 1; args.get(*idx).map(String::as_str).ok_or_else(|| format!("{fl} requires a value")) })
+    }
     impl BaselineCli {
         pub fn has_baseline_flags(&self) -> bool { self.json || self.save_baseline.is_some() || self.compare_baseline.is_some() || self.gate_all }
         pub fn try_consume_flag(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
             let a = args[*idx].as_str();
             let (fl, inl) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
-            let mut val = || inl.map(Ok).unwrap_or_else(|| { *idx += 1; args.get(*idx).map(String::as_str).ok_or_else(|| format!("{fl} requires a value")) });
             let path = |v: &str| (!v.is_empty()).then(|| PathBuf::from(v)).ok_or_else(|| format!("{fl} cannot be empty"));
             let num = |v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} expects a finite non-negative number, got '{v}'"));
             match fl {
                 "--json" if inl.is_none() => self.json = true, "--gate-all" if inl.is_none() => self.gate_all = true, "--help" | "-h" if inl.is_none() => self.help = true,
-                "--save-baseline" => self.save_baseline = Some(path(val()?)?), "--compare-baseline" => self.compare_baseline = Some(path(val()?)?),
-                "--max-regression-pct" => self.max_regression_pct = num(val()?)?, "--min-delta-ns" => self.min_delta_ns = num(val()?)?,
+                "--save-baseline" => self.save_baseline = Some(path(take_flag_val(args, idx, fl, inl)?)?), "--compare-baseline" => self.compare_baseline = Some(path(take_flag_val(args, idx, fl, inl)?)?),
+                "--max-regression-pct" => self.max_regression_pct = num(take_flag_val(args, idx, fl, inl)?)?, "--min-delta-ns" => self.min_delta_ns = num(take_flag_val(args, idx, fl, inl)?)?,
                 _ => return Ok(false),
             }
             Ok(true)
@@ -129,7 +131,7 @@ items! {
             match fl {
                 "--tsv" if inl.is_none() => cli.tsv = true,
                 "--export-payloads" => {
-                    let v = inl.map(Ok).unwrap_or_else(|| { i += 1; args.get(i).map(String::as_str).ok_or("--export-payloads requires a non-empty directory") })?;
+                    let v = take_flag_val(&args, &mut i, fl, inl)?;
                     ensure!(!v.is_empty(), "--export-payloads cannot be empty");
                     cli.export_payloads = Some(PathBuf::from(v));
                 }
@@ -329,6 +331,14 @@ pub mod diff_oracle {
         use marbhttp_body_secure::{decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureInPlaceChunkedDecoder};
         use marbhttp_header::{lazy, span::{self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanReq, Response as SpanResp, SecureConfig, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus}};
         pub const ORACLE_MAX_HEADERS: usize = 48;
+        pub const H2_COMMON_SEEDS: &[&[u8]] = &[
+            b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80", b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1",
+            b"\x82\x87\x84\x00\x11transfer-encoding\x07chunked", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        ];
+        pub const H3_COMMON_SEEDS: &[&[u8]] = &[
+            b"\x02\x00", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram", b"\x00\x00\xd9\x5f\x04json",
+            b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40",
+        ];
         pub type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct MsgSnapshot { pub consumed: usize, pub version: u8, pub code: u16, pub a: Vec<u8>, pub b: Vec<u8>, pub headers: HeaderPairs }
         impl MsgSnapshot { fn new(consumed: usize, version: u8, code: u16, a: &[u8], b: &[u8], headers: HeaderPairs) -> Self { Self { consumed, version, code, a: a.to_vec(), b: b.to_vec(), headers } } }
@@ -585,29 +595,19 @@ pub mod diff_oracle {
             Ok(())
         }
         pub fn verify_range_parity(input: &[u8]) -> Result<(), String> {
-            use marbhttp_header::range::{parse_byte_ranges_into, parse_range_header, resolve_byte_ranges, ByteRangeSpec, RangeError, ResolvedByteRange};
-            let mut specs = [ByteRangeSpec::From(0); 32];
+            use marbhttp_header::range::{parse_byte_ranges_into, parse_content_range, parse_if_range, parse_range_header, resolve_byte_ranges, resolve_byte_ranges_coalesced, ByteRangeSpec, ContentRange, IfRange, RangeError, ResolvedByteRange};
+            let (mut specs, iter_res) = ([ByteRangeSpec::From(0); 32], parse_range_header(input).and_then(|it| it.collect::<Result<Vec<_>, _>>()));
             let slice_res = parse_byte_ranges_into(input, &mut specs);
-            let iter_res: Result<Vec<ByteRangeSpec>, RangeError> = parse_range_header(input).and_then(|it| it.collect());
-            let canonical_for_hrh = |s: &str, count: usize| {
-                s.trim() == s
-                    && !s.contains('\t')
-                    && !s.contains(" ,")
-                    && !s.contains(" -")
-                    && !s.contains("- ")
-                    && count <= 100
-                    && s.split(|c: char| !c.is_ascii_digit()).all(|d| d.len() <= 30)
-            };
+            let canonical_for_hrh = |s: &str, count: usize| s.trim() == s && !s.contains('\t') && !s.contains(" ,") && !s.contains(" -") && !s.contains("- ") && count <= 100 && s.split(|c: char| !c.is_ascii_digit()).all(|d| d.len() <= 30);
             match (&slice_res, &iter_res) {
                 (Ok(n), Ok(v)) => {
                     ceq("range iter vs slice", &specs[..*n], &v[..])?;
                     for &elen in &[0u64, 1, 100, 10_000] {
-                        let mut resolved = [ResolvedByteRange { start: 0, end: 0 }; 32];
+                        let (mut resolved, mut coal) = ([ResolvedByteRange { start: 0, end: 0 }; 32], [ResolvedByteRange { start: 0, end: 0 }; 32]);
                         let rn = resolve_byte_ranges(&specs[..*n], elen, &mut resolved).map_err(|e| format!("resolve {e:?}"))?;
                         for &r in &resolved[..rn] { ensure!(elen > 0 && r.start <= r.end && r.end < elen && r.len() == r.end - r.start + 1 && !r.is_empty(), "bad resolved range {r:?} for {elen}"); }
                         if elen == 0 { ensure!(rn == 0, "non-empty resolve for len=0"); }
-                        let mut coal = [ResolvedByteRange { start: 0, end: 0 }; 32];
-                        if let Ok(cn) = marbhttp_header::range::resolve_byte_ranges_coalesced(&specs[..*n], elen, 32, &mut coal) {
+                        if let Ok(cn) = resolve_byte_ranges_coalesced(&specs[..*n], elen, 32, &mut coal) {
                             ensure!(cn <= rn, "coalesced count {cn} > resolved {rn}");
                             for w in coal[..cn].windows(2) { ensure!(w[0].end + 1 < w[1].start, "coalesced not disjoint/sorted: {:?} vs {:?}", w[0], w[1]); }
                         }
@@ -618,50 +618,30 @@ pub mod diff_oracle {
                         let ours: Vec<(u64, u64)> = resolved[..rn].iter().map(|r| (r.start, r.end)).collect();
                         match http_range_header::parse_range_header(s) {
                             Ok(hr) => match hr.validate(10_000) {
-                                Ok(vr) => {
-                                    let theirs: Vec<(u64, u64)> = vr.iter().map(|r| (*r.start(), *r.end())).collect();
-                                    ceq("range vs http-range-header", &ours, &theirs)?;
-                                }
-                                Err(e) => {
-                                    let has_overlap = ours.iter().enumerate().any(|(i, a)| ours[i + 1..].iter().any(|b| a.0 <= b.1 && b.0 <= a.1));
-                                    let has_unsat = rn < *n;
-                                    ensure!(rn == 0 || has_overlap || has_unsat, "range one-way validate mismatch: marb resolved {ours:?}, http-range-header rejected {e:?}");
-                                }
+                                Ok(vr) => ceq("range vs http-range-header", &ours, &vr.iter().map(|r| (*r.start(), *r.end())).collect::<Vec<_>>())?,
+                                Err(e) => ensure!(rn == 0 || rn < *n || ours.iter().enumerate().any(|(i, a)| ours[i + 1..].iter().any(|b| a.0 <= b.1 && b.0 <= a.1)), "range one-way validate mismatch: marb resolved {ours:?}, http-range-header rejected {e:?}"),
                             },
                             Err(e) => ensure!(!canonical_for_hrh(s, *n), "range one-way parse mismatch: marb accepted {v:?}, http-range-header rejected {e:?}"),
                         }
                     }
                 }
                 (Err(RangeError::TooManyRanges), Ok(v)) => ensure!(v.len() > specs.len(), "spurious TooManyRanges"),
-                (Err(e), Err(_)) => {
-                    if let Ok(s) = std::str::from_utf8(input) {
-                        if let Ok(vr) = http_range_header::parse_range_header(s).and_then(|hr| hr.validate(10_000)) {
-                            let known_diff = *e == RangeError::Overflow
-                                || (*e == RangeError::InvalidSyntax && s.get(6..).is_some_and(|rest| rest.split(',').any(|p| p.trim().is_empty())));
-                            ensure!(known_diff, "range one-way mismatch: marb rejected {e:?}, http-range-header accepted {vr:?}");
-                        }
-                    }
-                }
+                (Err(e), Err(_)) => if let Ok((s, vr)) = std::str::from_utf8(input).map_err(|_| ()).and_then(|s| http_range_header::parse_range_header(s).and_then(|hr| hr.validate(10_000)).map(|vr| (s, vr)).map_err(|_| ())) {
+                    ensure!(*e == RangeError::Overflow || (*e == RangeError::InvalidSyntax && s.get(6..).is_some_and(|rest| rest.split(',').any(|p| p.trim().is_empty()))), "range one-way mismatch: marb rejected {e:?}, http-range-header accepted {vr:?}");
+                },
                 (a, b) => return Err(format!("range slice vs iter mismatch: {a:?} vs {b:?}")),
             }
-            if let Ok(cr) = marbhttp_header::range::parse_content_range(input) {
-                if let marbhttp_header::range::ContentRange::Bytes { start, end, complete_len } = cr {
-                    ensure!(start <= end && complete_len.is_none_or(|l| end < l), "bad ContentRange bounds: {cr:?}");
-                }
+            if let Ok(cr) = parse_content_range(input) {
+                if let ContentRange::Bytes { start, end, complete_len } = cr { ensure!(start <= end && complete_len.is_none_or(|l| end < l), "bad ContentRange bounds: {cr:?}"); }
                 let mut fbuf = [0u8; 96];
                 let s = cr.format_into(&mut fbuf).ok_or("ContentRange format_into failed")?;
                 ceq("content_range display", s, &cr.to_string())?;
-                ceq("content_range rt", &marbhttp_header::range::parse_content_range(s.as_bytes()), &Ok(cr))?;
+                ceq("content_range rt", &parse_content_range(s.as_bytes()), &Ok(cr))?;
             }
-            if let Ok(ir) = marbhttp_header::range::parse_if_range(input) {
+            if let Ok(ir) = parse_if_range(input) {
                 match ir {
-                    marbhttp_header::range::IfRange::EntityTag(b) => {
-                        let et = marbhttp_header::cond::parse_etag(b).map_err(|e| format!("IfRange etag: {e:?}"))?;
-                        ensure!(!et.weak, "IfRange accepted weak ETag: {b:?}");
-                    }
-                    marbhttp_header::range::IfRange::HttpDate(b) => {
-                        marbhttp_header::cond::parse_http_date(b).map_err(|e| format!("IfRange date: {e:?}"))?;
-                    }
+                    IfRange::EntityTag(b) => ensure!(!marbhttp_header::cond::parse_etag(b).map_err(|e| format!("IfRange etag: {e:?}"))?.weak, "IfRange accepted weak ETag: {b:?}"),
+                    IfRange::HttpDate(b) => { marbhttp_header::cond::parse_http_date(b).map_err(|e| format!("IfRange date: {e:?}"))?; }
                 }
             }
             Ok(())
@@ -670,10 +650,9 @@ pub mod diff_oracle {
             use marbhttp_header::uri::{parse_authority_bytes, parse_path_and_query, parse_target_bytes, parse_target_with_browser, TargetForm};
             use marbhttp_header_secure::{uri as sec_uri, Span};
             if let Ok(len) = u32::try_from(input.len()) {
-                let sp = Span { off: 0, len };
-                let strict = parse_target_bytes(input);
-                ceq("uri target fast vs sec", &strict, &sec_uri::parse_target_bytes(input))?;
+                let (sp, strict) = (Span { off: 0, len }, parse_target_bytes(input));
                 let browser = parse_target_with_browser(input, sp, true);
+                ceq("uri target fast vs sec", &strict, &sec_uri::parse_target_bytes(input))?;
                 ceq("uri browser fast vs sec", &browser, &sec_uri::parse_target_with_browser(input, sp, true))?;
                 if let Ok(t) = strict {
                     ceq("uri browser monotonic", &browser, &Ok(t))?;
@@ -683,16 +662,9 @@ pub mod diff_oracle {
                         TargetForm::Authority => ensure!(t.authority().is_some() && t.path_slice(input).is_none(), "bad authority form"),
                         TargetForm::Asterisk => ensure!(input == b"*" && t.authority().is_none() && t.path_slice(input).is_none(), "bad asterisk form"),
                     }
-                    if let Some(a) = t.authority() {
-                        ensure!(!a.host_unbracketed(input).is_empty(), "empty target host");
-                    }
-                    if let Some(q) = t.query_slice(input) {
-                        let pairs: Vec<_> = t.query_pairs(input).collect();
-                        ensure!(pairs.iter().all(|(k, v)| k.len() + v.len() <= q.len()), "bad query pair len");
-                    }
-                } else if let Ok(bt) = browser {
-                    let _ = bt.query_pairs(input).count();
-                }
+                    if let Some(a) = t.authority() { ensure!(!a.host_unbracketed(input).is_empty(), "empty target host"); }
+                    if let Some(q) = t.query_slice(input) { ensure!(t.query_pairs(input).all(|(k, v)| k.len() + v.len() <= q.len()), "bad query pair len"); }
+                } else if let Ok(bt) = browser { let _ = bt.query_pairs(input).count(); }
                 let pq_res = parse_path_and_query(input, sp);
                 ceq("uri pq fast vs sec", &pq_res, &sec_uri::parse_path_and_query(input, sp))?;
                 if let Ok(pq) = pq_res {
@@ -702,9 +674,7 @@ pub mod diff_oracle {
             }
             let auth_res = parse_authority_bytes(input);
             ceq("uri auth fast vs sec", &auth_res, &sec_uri::parse_authority_bytes(input))?;
-            if let Ok(auth) = auth_res {
-                ensure!(!auth.host_slice(input).is_empty() && !auth.host_unbracketed(input).is_empty(), "empty authority host");
-            }
+            if let Ok(auth) = auth_res { ensure!(!auth.host_slice(input).is_empty() && !auth.host_unbracketed(input).is_empty(), "empty authority host"); }
             Ok(())
         }
         fn run_close<D, E: std::fmt::Debug>(mut d: D, buf: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, finish: impl FnOnce(&mut D) -> Result<(), E>) -> Result<Vec<u8>, String> {
@@ -764,22 +734,21 @@ pub mod diff_oracle {
             }
             Ok(())
         }
+        fn span_headers_utf8<'a>(it: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<Vec<marbhttp_header::Header<'a>>> {
+            it.map(|(n, v)| std::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>().ok()
+        }
         pub fn verify_request_framing_parity(buf: &[u8]) -> Result<(), String> {
             use marbhttp_body::{framing_from_request, framing_from_request_headers, framing_from_span_headers};
             use marbhttp_body_secure::{framing_from_secure_outcome, framing_from_secure_request_headers};
             let mut sreq = SpanReq::default();
             if span::parse_request(buf, &mut sreq).is_ok() {
                 let f_req = framing_from_request(buf, &sreq);
-                let f_span = framing_from_span_headers(buf, sreq.headers_slice(), sreq.version, Framing::NoBody);
-                ceq("req framing vs span_headers", &f_req, &f_span)?;
-                if let Ok(sh) = sreq.headers_iter(buf).map(|(n, v)| std::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>() {
-                    ceq("req framing vs slice_headers", &f_req, &framing_from_request_headers(&sh, sreq.version))?;
-                }
+                ceq("req framing vs span_headers", &f_req, &framing_from_span_headers(buf, sreq.headers_slice(), sreq.version, Framing::NoBody))?;
+                if let Some(sh) = span_headers_utf8(sreq.headers_iter(buf)) { ceq("req framing vs slice_headers", &f_req, &framing_from_request_headers(&sh, sreq.version))?; }
                 let (mut sec_req, sec_cfg) = (SpanReq::default(), SecureBodyConfig::default());
                 if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(buf, &mut sec_req) {
                     let f_out = framing_from_secure_outcome(&o);
-                    let f_hdr = framing_from_secure_request_headers(sec_req.headers_iter(buf), sec_req.version, &sec_cfg);
-                    ceq("req sec framing outcome vs headers", &f_out, &f_hdr)?;
+                    ceq("req sec framing outcome vs headers", &f_out, &framing_from_secure_request_headers(sec_req.headers_iter(buf), sec_req.version, &sec_cfg))?;
                     if let Ok(sf) = f_out { ceq("req sec framing vs normal", &f_req, &Ok(sf))?; }
                 }
             }
@@ -790,16 +759,14 @@ pub mod diff_oracle {
             use marbhttp_body_secure::{framing_from_secure_response_headers, framing_from_secure_response_outcome};
             let mut sresp = SpanResp::default();
             if span::parse_response(buf, &mut sresp).is_ok() {
-                let sh_opt = sresp.headers_iter(buf).map(|(n, v)| std::str::from_utf8(n).map(|name| marbhttp_header::Header { name, value: v })).collect::<Result<Vec<_>, _>>().ok();
-                let (mut sec_resp, sec_cfg) = (SpanResp::default(), SecureBodyConfig::default());
+                let (sh_opt, mut sec_resp, sec_cfg) = (span_headers_utf8(sresp.headers_iter(buf)), SpanResp::default(), SecureBodyConfig::default());
                 let sec_done = match span::parse_response_secure_default(buf, &mut sec_resp) { Ok(SecureResponseStatus::Complete(o)) => Some(o), _ => None };
                 for method in [RequestMethod::Other, RequestMethod::Head, RequestMethod::Connect] {
                     let f_resp = framing_from_response(buf, &sresp, method);
                     if let Some(sh) = &sh_opt { ceq("resp framing vs slice_headers", &f_resp, &framing_from_response_headers(sh, sresp.version, sresp.code, method))?; }
                     if let Some(o) = &sec_done {
                         let f_out = framing_from_secure_response_outcome(o, method);
-                        let f_hdr = framing_from_secure_response_headers(sec_resp.headers_iter(buf), sec_resp.version, sec_resp.code, method, &sec_cfg);
-                        ceq("resp sec framing outcome vs headers", &f_out, &f_hdr)?;
+                        ceq("resp sec framing outcome vs headers", &f_out, &framing_from_secure_response_headers(sec_resp.headers_iter(buf), sec_resp.version, sec_resp.code, method, &sec_cfg))?;
                         if let Ok(sf) = f_out { ceq("resp sec framing vs normal", &f_resp, &Ok(sf))?; }
                     }
                 }
@@ -810,33 +777,24 @@ pub mod diff_oracle {
             use marbhttp_body::{decode_cl, BodyEncoder, ChunkedEncoder, ClDecoder, ClEncoder, CloseDelimitedDecoder};
             use marbhttp_body_secure::{decode_secure_cl, SecureBodyEncoder, SecureChunkedEncoder, SecureClDecoder, SecureCloseDelimitedDecoder};
             use marbhttp_header_secure::{encode_http1_request_head, encode_http1_response_head};
-            let (fc, sc, n) = (BodyConfig::default(), SecureBodyConfig::default(), buf.len() as u64);
-            let split = (buf.len() / 3).max(1);
+            let (fc, sc, n, split) = (BodyConfig::default(), SecureBodyConfig::default(), buf.len() as u64, (buf.len() / 3).max(1));
             cbytes("cl slice", decode_cl(buf, n, &fc).map_err(|e| format!("cl: {e:?}"))?, buf)?;
             cbytes("sec cl slice", decode_secure_cl(buf, n, &sc).map_err(|e| format!("sec cl: {e:?}"))?, buf)?;
-            let run_cl = |d: &mut ClDecoder, cap: usize| -> Result<(Vec<u8>, usize), String> {
-                let (mut p, mut av, mut out) = (0, cap.min(buf.len()), Vec::with_capacity(buf.len()));
-                loop { match d.step(&buf[p..av]).map_err(|e| format!("cl step: {e:?}"))? { Step::Data { data, consumed } => { out.extend_from_slice(data); p += consumed; if p == av && av < buf.len() { av = (av + cap).min(buf.len()); } } Step::End { consumed, .. } => return Ok((out, p + consumed)), Step::Incomplete { consumed } => { p += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else { return Err("cl incomplete".to_string()); } } } }
-            };
-            let (o1, c1) = run_cl(&mut ClDecoder::new(n, fc).map_err(|e| format!("{e:?}"))?, split)?;
-            ceq("cl split", &(o1.as_slice(), c1), &(buf, buf.len()))?;
+            let c1 = run_step_c(ClDecoder::new(n, fc).map_err(|e| format!("{e:?}"))?, buf, split, BodyError::Incomplete, BodyError::OverheadTooLarge, |d, s| d.step(s), |_| Ok(())).map_err(|e| format!("{e:?}"))?;
+            let sc1 = run_step_c(SecureClDecoder::new(n, sc).map_err(|e| format!("{e:?}"))?, buf, buf.len().max(1), SecureBodyError::Incomplete, SecureBodyError::OverheadTooLarge, |d, s| d.step(s), |_| Ok(())).map_err(|e| format!("{e:?}"))?;
+            ceq("cl split", &(c1.body.as_slice(), c1.consumed), &(buf, buf.len()))?;
+            ceq("sec cl full", &(sc1.body.as_slice(), sc1.consumed), &(buf, buf.len()))?;
             let (sbd, bd) = (SecureBodyDecoder::new(SecureFraming::ContentLength(n), sc).map_err(|e| format!("{e:?}"))?, BodyDecoder::new(Framing::ContentLength(n), fc).map_err(|e| format!("{e:?}"))?);
             let (a, b) = (step_c!(bd, buf, split, BodyError).map_err(|e| format!("{e:?}"))?, step_c!(sbd, buf, split, SecureBodyError).map_err(|e| format!("{e:?}"))?);
             ceq("body cl", &(a.body.as_slice(), a.consumed), &(buf, buf.len()))?; ceq("sec body cl", &(b.body.as_slice(), b.consumed), &(buf, buf.len()))?;
             cbytes("close delim", &run_close(CloseDelimitedDecoder::new(fc), buf, split, |d, s| d.step(s), |d| d.finish_eof())?, buf)?;
             cbytes("sec close delim", &run_close(SecureCloseDelimitedDecoder::new(sc), buf, split, |d, s| d.step(s), |d| d.finish_eof())?, buf)?;
-            let mut scl = SecureClDecoder::new(n, sc).map_err(|e| format!("{e:?}"))?;
-            let (mut p, mut cl_out) = (0, Vec::with_capacity(buf.len()));
-            loop { match scl.step(&buf[p..]).map_err(|e| format!("{e:?}"))? { Step::Data { data, consumed } => { cl_out.extend_from_slice(data); p += consumed; } Step::End { consumed, .. } => { p += consumed; break; } Step::Incomplete { .. } => return Err("sec cl incomplete".into()), } }
-            ceq("sec cl full", &(cl_out.as_slice(), p), &(buf, buf.len()))?;
             let (p0, p1) = buf.split_at(buf.len() / 2);
             macro_rules! chk_cenc {
                 ($lbl:literal, $enc:expr, $dec:ident, $cfg:expr) => {{
-                    let mut w = Vec::new();
-                    let mut e = $enc;
+                    let (mut w, mut e, mut db) = (Vec::new(), $enc, Vec::new());
                     e.write_chunk(p0, &mut w).and_then(|_| e.write_chunk(p1, &mut w)).and_then(|_| e.finish(&mut w)).map_err(|e| format!("{}: {e:?}", $lbl))?;
                     check_slice_sink($lbl, &w, |s| { let mut e = $enc; Ok::<_, marbhttp_body::EncodeError>(e.write_chunk(p0, s)? + e.write_chunk(p1, s)? + e.finish(s)?) })?;
-                    let mut db = Vec::new();
                     let dc = $dec(&w, &$cfg, |s| db.extend_from_slice(s)).map_err(|e| format!("{} rt: {e:?}", $lbl))?;
                     ceq(concat!($lbl, " rt"), &(db.as_slice(), dc.consumed), &(buf, w.len()))?;
                 }};
@@ -852,22 +810,21 @@ pub mod diff_oracle {
             sbe.write(buf, &mut sbw).and_then(|_| sbe.finish(&mut sbw)).map_err(|e| format!("sbe: {e:?}"))?;
             cbytes("body enc vs sec body enc", &bw, &sbw)?;
             let sec_cfg = SecureConfig::default();
-            let mut req_wire = Vec::new();
+            macro_rules! chk_h1_enc {
+                ($lbl:literal, $enc:expr, $senc:expr, $ty:ty, $parse:path, $st:ident) => {{
+                    let mut wire = Vec::new();
+                    if let Ok(rn) = ($enc)(&mut wire) {
+                        ceq(concat!($lbl, " len"), &rn, &wire.len())?;
+                        check_slice_sink($lbl, &wire, $senc)?;
+                        let mut p = <$ty>::default();
+                        ensure!(matches!($parse(&wire, &mut p), Ok($st::Complete(o)) if o.consumed == wire.len()), concat!($lbl, " rt parse failed"));
+                    }
+                }};
+            }
             let req_hdrs: [(&[u8], &[u8]); 2] = [(b"host", b"example.com"), (b"x-val", buf)];
-            if let Ok(rn) = encode_http1_request_head(b"GET", b"/v", &req_hdrs, &sec_cfg, &mut req_wire) {
-                ceq("h1 req enc len", &rn, &req_wire.len())?;
-                check_slice_sink("h1 req enc", &req_wire, |s| encode_http1_request_head(b"GET", b"/v", &req_hdrs, &sec_cfg, s))?;
-                let mut pr = SpanReq::default();
-                ensure!(matches!(span::parse_request_secure_default(&req_wire, &mut pr), Ok(SecureStatus::Complete(o)) if o.consumed == req_wire.len()), "h1 req enc rt parse failed");
-            }
-            let mut resp_wire = Vec::new();
             let resp_hdrs: [(&[u8], &[u8]); 2] = [(b"content-length", b"0"), (b"x-val", buf)];
-            if let Ok(rn) = encode_http1_response_head(200, &resp_hdrs, &sec_cfg, &mut resp_wire) {
-                ceq("h1 resp enc len", &rn, &resp_wire.len())?;
-                check_slice_sink("h1 resp enc", &resp_wire, |s| encode_http1_response_head(200, &resp_hdrs, &sec_cfg, s))?;
-                let mut ps = SpanResp::default();
-                ensure!(matches!(span::parse_response_secure_default(&resp_wire, &mut ps), Ok(SecureResponseStatus::Complete(o)) if o.consumed == resp_wire.len()), "h1 resp enc rt parse failed");
-            }
+            chk_h1_enc!("h1 req enc", |w| encode_http1_request_head(b"GET", b"/v", &req_hdrs, &sec_cfg, w), |s| encode_http1_request_head(b"GET", b"/v", &req_hdrs, &sec_cfg, s), SpanReq, span::parse_request_secure_default, SecureStatus);
+            chk_h1_enc!("h1 resp enc", |w| encode_http1_response_head(200, &resp_hdrs, &sec_cfg, w), |s| encode_http1_response_head(200, &resp_hdrs, &sec_cfg, s), SpanResp, span::parse_response_secure_default, SecureResponseStatus);
             Ok(())
         }
         fn hpack_pairs(s: &marbhttp_h2::HeaderBlockScratch) -> HeaderPairs { s.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect() }
@@ -1001,13 +958,11 @@ pub mod diff_oracle {
             warm_dec.feed_encoder_stream(&warm_stream).map_err(|e| format!("qpack warm seed: {e:?}"))?;
             if let Err(e) = warm_dec.decode_field_section(buf, &mut scratch, 65_536) { let _ = e.scope(); }
             if let Ok((_, n)) = H3Connection::new(H3Config::new()).feed_control_frame(buf) { ensure!(n <= buf.len(), "h3 ctrl bad consumed {n} > {}", buf.len()); }
-            if let Ok((_, n)) = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true)).feed_request_frame(0, buf, true) {
-                ensure!(n <= buf.len(), "h3 conn bad consumed {n} > {}", buf.len());
-                if let Ok((_, c)) = parsed_h3 { ceq("h3 conn vs frame consumed", &n, &c)?; }
-            }
-            if let Ok((_, n)) = H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, buf, true) {
-                ensure!(n <= buf.len(), "h3 client conn bad consumed {n} > {}", buf.len());
-                if let Ok((_, c)) = parsed_h3 { ceq("h3 client conn vs frame consumed", &n, &c)?; }
+            for (lbl, res) in [
+                ("h3 conn", H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true)).feed_request_frame(0, buf, true).map(|(_, n)| n)),
+                ("h3 client conn", H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, buf, true).map(|(_, n)| n)),
+            ] {
+                if let Ok(n) = res { ensure!(n <= buf.len(), "{lbl} bad consumed {n} > {}", buf.len()); if let Ok((_, c)) = parsed_h3 { ceq(lbl, &n, &c)?; } }
             }
             Ok(())
         }

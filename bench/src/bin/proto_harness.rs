@@ -151,24 +151,16 @@ items! {
     fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") { usage(); return ExitCode::SUCCESS; }
+        let need = |msg: &str| args.get(1).map(String::as_str).ok_or_else(|| { eprintln!("error: {msg}"); ExitCode::from(2) });
         match args[0].as_str() {
             "--self-test" => run_res(run_self_test().map_err(|e| format!("FAIL: {e}"))),
-            "--stdin" => {
-                let Some(mode) = args.get(1) else { eprintln!("error: --stdin requires a mode (h1|h2|h3|uri|range|chunked)"); return ExitCode::from(2); };
-                let mut buf = Vec::new();
-                if std::io::stdin().read_to_end(&mut buf).is_err() { return ExitCode::FAILURE; }
-                let _ = handle_stdin_mode(mode, &buf);
-                ExitCode::SUCCESS
-            }
+            "--stdin" => match need("--stdin requires a mode (h1|h2|h3|uri|range|chunked)") {
+                Ok(mode) => { let mut buf = Vec::new(); if std::io::stdin().read_to_end(&mut buf).is_err() { return ExitCode::FAILURE; } let _ = handle_stdin_mode(mode, &buf); ExitCode::SUCCESS }
+                Err(c) => c,
+            },
             "--tcp-server" => run_res(run_tcp_server(args.get(1).map(String::as_str).unwrap_or("127.0.0.1:18080"))),
-            "--emit-qlog" => {
-                let Some(path) = args.get(1) else { eprintln!("error: --emit-qlog requires an output path"); return ExitCode::from(2); };
-                run_res(emit_qlog_trace(Path::new(path)).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {path}")))
-            }
-            "--dump-grammar-seeds" => {
-                let Some(dir) = args.get(1) else { eprintln!("error: --dump-grammar-seeds requires an output directory"); return ExitCode::from(2); };
-                run_res(dump_grammar_seeds(Path::new(dir)).map(|n| println!("proto_harness: wrote {n} grammar seed files to {dir}")))
-            }
+            "--emit-qlog" => need("--emit-qlog requires an output path").map_or_else(|c| c, |p| run_res(emit_qlog_trace(Path::new(p)).map(|n| println!("proto_harness: wrote qlog JSON-SEQ ({n} bytes) to {p}")))),
+            "--dump-grammar-seeds" => need("--dump-grammar-seeds requires an output directory").map_or_else(|c| c, |d| run_res(dump_grammar_seeds(Path::new(d)).map(|n| println!("proto_harness: wrote {n} grammar seed files to {d}")))),
             other => { eprintln!("error: unknown argument '{other}'"); ExitCode::from(2) }
         }
     }

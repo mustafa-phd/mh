@@ -4,7 +4,7 @@ macro_rules! define_h2_harness {
         head_parse: $head_parse:path, decode_mode: $mode:ident,
         new_header: |$nk:ident, $nv:ident| $new_hdr:expr,
         load_frame: |$fh:ident, $ps:ident, $pb:ident, $fl:ident| $load_frame:expr,
-        validate_hpack: |$vd:ident, $vr:ident, $vs:ident, $ve:ident| $val_hpack:expr $(,)?
+        validate_hpack: |$vd:ident, $vr:ident, $vs:ident, $vh:ident| $val_hpack:expr $(,)?
     ) => {
         fn parse_h2_headers(raw: &[u8]) -> Vec<hpack::Header<Option<$hdr_name>>> {
             timing::parse_kv_headers(raw).into_iter().map(|($nk, $nv)| {
@@ -40,8 +40,12 @@ macro_rules! define_h2_harness {
             let head = $head_parse(&buf[..9]);
             len + (u32::from(head.stream_id()) as usize) + (head.flag() as usize) + 1
         }
-        fn validate_hpack_once($vd: &mut hpack::Decoder, $vr: &[u8], $vs: &mut $bytes_mut, $ve: usize) -> usize {
-            $val_hpack
+        fn validate_hpack_once($vd: &mut hpack::Decoder, $vr: &[u8], $vs: &mut $bytes_mut, expected_count: usize) -> usize {
+            let $vh = $head_parse(&[0, 0, 0, 1, 0x04, 0, 0, 0, 1]);
+            let Some((pseudo, fields)) = (|| -> Option<_> { $val_hpack })() else { return 0 };
+            if pseudo.method.is_none() || pseudo.scheme.is_none() || pseudo.path.is_none() { return 0; }
+            let cnt = fields.len() + usize::from(pseudo.method.is_some()) + usize::from(pseudo.scheme.is_some()) + usize::from(pseudo.authority.is_some()) + usize::from(pseudo.path.is_some()) + usize::from(pseudo.status.is_some()) + usize::from(pseudo.protocol.is_some());
+            if expected_count != 0 && cnt != expected_count { 0 } else { cnt + fields.len() }
         }
         define_h2_harness!(@decode $mode, $bytes, $bytes_mut);
         fn decode_h2_frames_once(buf: &$bytes, expected_frames: usize) -> usize {

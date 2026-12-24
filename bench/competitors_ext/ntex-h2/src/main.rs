@@ -28,15 +28,11 @@ define_h2_harness! {
         frame::Kind::WindowUpdate => frame::WindowUpdate::load(head, payload_slice).ok().map(|w| w.size_increment() as usize),
         _ => Some(len),
     },
-    validate_hpack: |dec, raw, _scratch, expected_count| {
-        let head = frame::Head::parse(&[0, 0, 0, 1, 0x04, 0, 0, 0, 1]);
+    validate_hpack: |dec, raw, _scratch, head| {
         let mut empty = Bytes::new();
-        let Ok(mut hdrs) = frame::Headers::load(head, &mut empty) else { return 0 };
+        let mut hdrs = frame::Headers::load(head, &mut empty).ok()?;
         let mut cur = Bytes::copy_from_slice(raw);
-        if hdrs.load_hpack(&mut cur, dec, 64, 65_536).is_err() { return 0; }
-        let (pseudo, fields) = hdrs.into_parts();
-        if pseudo.method.is_none() || pseudo.scheme.is_none() || pseudo.path.is_none() { return 0; }
-        let cnt = fields.len() + usize::from(pseudo.method.is_some()) + usize::from(pseudo.scheme.is_some()) + usize::from(pseudo.authority.is_some()) + usize::from(pseudo.path.is_some()) + usize::from(pseudo.status.is_some()) + usize::from(pseudo.protocol.is_some());
-        if expected_count != 0 && cnt != expected_count { 0 } else { cnt + fields.len() }
+        hdrs.load_hpack(&mut cur, dec, 64, 65_536).ok()?;
+        Some(hdrs.into_parts())
     },
 }
