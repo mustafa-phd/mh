@@ -2,8 +2,8 @@
 
 use crate::{
     _swar, bad_val, chunk16, classify_name_kind, classify_name_trusted, classify_name_untrusted, ensure, eq_ascii_4, eq_ascii_7, has_us_le16, host_valid, is_connection_name_10, is_host_name_4, is_nonzero16,
-    is_obscured_security_name, masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, span_bytes, tchar_name_valid, te_list_line, trim_slice,
-    trim_slice_slow, uri, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, OBSCURED_SECURITY_HEADERS, SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
+    masked_nonzero16, name_has_no_us_fast, or16, parse_cl_le19, parse_content_length, read_le_u16, read_le_u32, read_le_u64, reject_if_forbidden_underscore, span_bytes, tchar_name_valid, te_list_line, trim_slice,
+    trim_slice_slow, uri, value_control_free, ConnectionSignals, Header, ParseError, SecureConfig, SecureError, SecureMetadata, Span, LEN_MASK, SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,7 +426,9 @@ impl FramingState {
     #[inline(never)]
     pub(crate) fn apply_cold(&mut self, nb: &[u8], vb: &[u8], vs: Span, ver: u8, (us, kind): (bool, NameKind)) -> Result<(), SecureError> {
         use {NameKind::*, SecureError::*};
-        ensure!(!(us && ((self.flags & FS_NO_US) != 0 || is_obscured_security_name(nb, &OBSCURED_SECURITY_HEADERS))), UnderscoreInHeaderName);
+        if us {
+            reject_if_forbidden_underscore(nb, (self.flags & FS_NO_US) != 0)?;
+        }
         match kind {
             Host if (self.flags & FS_RESP) == 0 => {
                 ensure!((self.flags & FS_HOST) == 0, DuplicateHost);
@@ -546,24 +548,24 @@ fn check_eol_slow(buf: &[u8], mut j: usize, blank: bool) -> Result<(), SecureErr
 
 #[cold]
 #[inline(never)]
-fn check_eols_slow(buf: &[u8], hs: &[Header], check_last_blank: bool) -> Result<(), SecureError> {
+fn check_eols_slow(buf: &[u8], hs: &[Header], trailing_last: Option<&Header>) -> Result<(), SecureError> {
     for h in hs {
         check_eol_slow(buf, h.value.off as usize + h.value.len as usize, false)?;
     }
-    if let Some(last) = check_last_blank.then(|| hs.last()).flatten() {
+    if let Some(last) = trailing_last {
         check_eol_slow(buf, last.value.off as usize + last.value.len as usize, true)?;
     }
     Ok(())
 }
 
 #[inline(always)]
-fn finish_trailing_crlf(buf: &[u8], hs: &[Header], mut crlf_bad: bool, fr: &mut FramingState) -> Result<(), SecureError> {
+fn finish_trailing_crlf(buf: &[u8], hs: &[Header], checked_up_to: usize, mut crlf_bad: bool, fr: &mut FramingState) -> Result<(), SecureError> {
     if let Some(last) = hs.last() {
         let j = last.value.off as usize + last.value.len as usize;
         crlf_bad |= j + 4 > buf.len() || read_le_u32(buf, j) != u32::from_le_bytes(*b"\r\n\r\n");
     }
     if crlf_bad {
-        if let Err(e) = check_eols_slow(buf, hs, true) {
+        if let Err(e) = check_eols_slow(buf, &hs[checked_up_to..], hs.last()) {
             return fr.fail(buf, e);
         }
     }
@@ -746,7 +748,7 @@ fn validate_preparsed_req_entry(buf: &[u8], hs: &[Header], cfg: &SecureConfig, p
 #[inline(never)]
 fn fail_with_eol<T>(buf: &[u8], hs: &[Header], crlf_bad: bool, fr: &mut FramingState, err: SecureError) -> Result<T, SecureError> {
     if crlf_bad {
-        if let Err(ce) = check_eols_slow(buf, hs, false) {
+        if let Err(ce) = check_eols_slow(buf, hs, None) {
             return fr.fail(buf, ce);
         }
     }
@@ -793,7 +795,7 @@ fn scan_trusted_headers<const RESP: bool>(buf: &[u8], hs: &[Header], fr: &mut Fr
                     }
                 }
                 if crlf_bad {
-                    if let Err(ce) = check_eols_slow(buf, &hs[crlf_checked..=idx], false) {
+                    if let Err(ce) = check_eols_slow(buf, &hs[crlf_checked..=idx], None) {
                         return fr.fail(buf, ce);
                     }
                     crlf_bad = false;
@@ -807,7 +809,7 @@ fn scan_trusted_headers<const RESP: bool>(buf: &[u8], hs: &[Header], fr: &mut Fr
             continue;
         }
         if crlf_bad {
-            if let Err(ce) = check_eols_slow(buf, &hs[crlf_checked..=idx], false) {
+            if let Err(ce) = check_eols_slow(buf, &hs[crlf_checked..=idx], None) {
                 return fr.fail(buf, ce);
             }
             crlf_bad = false;
@@ -819,7 +821,7 @@ fn scan_trusted_headers<const RESP: bool>(buf: &[u8], hs: &[Header], fr: &mut Fr
         }
     }
     if crlf {
-        finish_trailing_crlf(buf, &hs[crlf_checked..], crlf_bad, fr)?;
+        finish_trailing_crlf(buf, hs, crlf_checked, crlf_bad, fr)?;
     }
     Ok(())
 }
@@ -887,7 +889,7 @@ fn validate_headers_loop<const T: bool, const RESP: bool>(buf: &[u8], hs: &[Head
         }
     }
     if crlf {
-        finish_trailing_crlf(buf, hs, crlf_bad, &mut fr)?;
+        finish_trailing_crlf(buf, hs, 0, crlf_bad, &mut fr)?;
     }
     fr.finish(buf, req_method, req_path, ver, if RESP { status } else { None })
 }

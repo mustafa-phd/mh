@@ -338,7 +338,7 @@ pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0,
 
 pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
 
-pub(crate) const OBSCURED_SECURITY_HEADERS: [&[u8]; 9] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade", b"keep-alive", b"proxy-connection", b"te"];
+const OBSCURED_SECURITY_HEADERS: [&[u8]; 9] = [b"content-length", b"transfer-encoding", b"host", b"connection", b"http2-settings", b"upgrade", b"keep-alive", b"proxy-connection", b"te"];
 
 #[inline(always)]
 pub(crate) const fn is_ctl_byte(b: u8) -> bool {
@@ -636,8 +636,17 @@ pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool {
 }
 
 #[inline(always)]
-pub(crate) fn is_obscured_security_name(name: &[u8], targets: &[&[u8]]) -> bool {
-    targets.iter().any(|&t| (normalized_eq_security(name, t) || stripped_eq_security(name, t)) && !name.eq_ignore_ascii_case(t))
+pub(crate) fn is_obscured_security_name(name: &[u8]) -> bool {
+    OBSCURED_SECURITY_HEADERS.iter().any(|&t| (normalized_eq_security(name, t) || stripped_eq_security(name, t)) && !name.eq_ignore_ascii_case(t))
+}
+
+/// Single-source-of-truth underscore policy shared across HTTP/1.x, HTTP/2, and HTTP/3.
+#[inline(always)]
+pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores: bool) -> Result<(), SecureError> {
+    if strict_no_underscores || is_obscured_security_name(name) {
+        return Err(SecureError::UnderscoreInHeaderName);
+    }
+    Ok(())
 }
 
 /// Returns `true` when every byte in `value` is printable ASCII (`0x20..=0x7E`).

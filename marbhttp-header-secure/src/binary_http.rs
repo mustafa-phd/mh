@@ -7,10 +7,10 @@ pub use crate::priority::ExtensiblePriority;
 pub use crate::sink::write_atomic;
 
 use crate::{
-    _swar, bail_if, host_valid, http1_status_prefix, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response, is_obscured_security_name, parse_content_length, span_bytes, swar_bad_vchar8,
+    _swar, bail_if, host_valid, http1_status_prefix, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response, parse_content_length, reject_if_forbidden_underscore, span_bytes, swar_bad_vchar8,
     tchar_name_valid_no_us,
     uri::{bad_pchar, has_non_empty_port, pchar_valid, scheme_valid, swar_bad_path_fast4, swar_bad_path_fast8},
-    validate_method, value_control_free, write_http1_head, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, OBSCURED_SECURITY_HEADERS, PCHAR_LUT, TE_TOKEN_CHARS,
+    validate_method, value_control_free, write_http1_head, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, PCHAR_LUT, TE_TOKEN_CHARS,
 };
 
 /// Defines protocol-specific `RequestHead`, `ResponseHead`, error mapping, and `validate_*` wrappers.
@@ -608,7 +608,7 @@ fn validate_name_slow(name: &[u8], strict_no_underscores: bool) -> Result<(), Bi
         return Ok(());
     }
     bail_if!((acc & 2) != 0, BinaryHttpError::InvalidHeaderName);
-    bail_if!(strict_no_underscores || is_obscured_security_name(name, &OBSCURED_SECURITY_HEADERS), BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+    reject_if_forbidden_underscore(name, strict_no_underscores).map_err(BinaryHttpError::HeaderSecurity)?;
     Ok(())
 }
 #[inline(never)]
