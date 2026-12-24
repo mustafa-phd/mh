@@ -4,7 +4,7 @@
 use marbhttp_header_secure::ByteSink;
 
 use crate::error::H3Error;
-use crate::varint::{decode_varint, encode_varint, encode_varint_vec};
+use crate::varint::{decode_varint, encode_varint, encode_varint_vec, MAX_VARINT_1B, MAX_VARINT_2B};
 
 pub_consts! {
     "QUIC version 1 (RFC 9000)." => QUIC_VERSION_1: u32 = 0x0000_0001;
@@ -112,13 +112,12 @@ compact_items! {
         let pos = 6 + dcid.len(); hdr[6..pos].copy_from_slice(dcid); hdr[pos] = scid.len() as u8; hdr[pos + 1..pos + 1 + scid.len()].copy_from_slice(scid); pos + 1 + scid.len()
     }
     #[inline(always)] fn check_long_hdr(version: u32, dcid: &[u8], scid: &[u8], pn_len: u8) -> Result<(), H3Error> { bail_if!(version == 0 || dcid.len() > MAX_CID_LEN || scid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket); Ok(()) }
-    /// Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written.
-    #[inline(always)] pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
+    #[cold] #[inline(never)] fn encode_quic_packet_header_slow<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
         match *header {
             QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => {
                 bail_if!(dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
-                let (first, start) = (0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1), out.len());
-                out.try_push(first)?; if let Err(e) = out.try_extend_from_slice(dcid) { out.truncate(start); return Err(e.into()); } Ok(1 + dcid.len())
+                let mut hdr = [0u8; 1 + MAX_CID_LEN]; hdr[0] = 0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1);
+                hdr[1..1 + dcid.len()].copy_from_slice(dcid); out.try_extend_from_slice(&hdr[..1 + dcid.len()])?; Ok(1 + dcid.len())
             }
             QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } => {
                 check_long_hdr(version, dcid, scid, pn_len)?; let mut hdr = [0u8; 64];
@@ -143,6 +142,24 @@ compact_items! {
                 crate::write_atomic(out, |out| { out.reserve(7 + dcid.len() + scid.len() + versions.len()); for p in [&[0x80, 0, 0, 0, 0, dcid.len() as u8][..], dcid, &[scid.len() as u8], scid, versions] { out.try_extend_from_slice(p)?; } Ok(()) })
             }
         }
+    }
+    #[inline(never)] fn encode_initial_fast<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
+        if let QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } = *header && version != 0 && (1..=4).contains(&pn_len) && token.is_empty() && payload_len > MAX_VARINT_1B && payload_len <= MAX_VARINT_2B && let (Ok(&d), Ok(&s)) = (<&[u8; 8]>::try_from(dcid), <&[u8; 8]>::try_from(scid)) {
+            let first = 0xc0 | (long_pkt_type(version, 0, true) << 4) | (pn_len - 1);
+            let (v, p) = (version.to_be_bytes(), ((payload_len as u16) | 0x4000).to_be_bytes());
+            out.try_extend_from_slice(&[first, v[0], v[1], v[2], v[3], 8, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, p[0], p[1]])?;
+            return Ok(26);
+        }
+        encode_quic_packet_header_slow(header, out)
+    }
+    /// Encodes a [`QuicPacketHeader`] into any [`ByteSink`], returning the number of bytes written.
+    #[inline(always)] pub fn encode_quic_packet_header<S: ByteSink + ?Sized>(header: &QuicPacketHeader<'_>, out: &mut S) -> Result<usize, H3Error> {
+        if let QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } = *header && (1..=4).contains(&pn_len) && let Ok(&d) = <&[u8; 8]>::try_from(dcid) {
+            let first = 0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1);
+            out.try_extend_from_slice(&[first, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])?;
+            return Ok(9);
+        }
+        encode_initial_fast(header, out)
     }
     /// Detects an RFC 9000 §10.3 Stateless Reset datagram in constant time over the trailing 16-byte token.
     #[inline] pub fn detect_stateless_reset(datagram: &[u8], expected_token: &[u8; STATELESS_RESET_TOKEN_LEN]) -> bool { datagram.len() >= MIN_STATELESS_RESET_LEN && (datagram[0] & 0xc0) == 0x40 && datagram[datagram.len() - STATELESS_RESET_TOKEN_LEN..].iter().zip(expected_token).fold(0u8, |acc, (&a, &b)| acc | (a ^ b)) == 0 }

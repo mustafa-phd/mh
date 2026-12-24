@@ -365,13 +365,21 @@ compact_items! {
             if fin { self.remove_stream(stream_id); body.finish()?; } else if let Some(e) = self.streams.get_mut(stream_id) { (e.body, e.trailers_received, e.trailers_pending, e.awaiting_final_response, e.is_connect_tunnel) = (body, false, false, false, is_connect_tunnel); } else { self.streams.insert(stream_id, RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false, is_connect_tunnel, informational_count: 0 }); }
             Ok(H3Event::Response { stream_id, head, fin })
         }
+        #[cold] #[inline(never)] fn decode_headers_or_block_cold(&mut self, stream_id: u64, encoded_field_section: &[u8]) -> Result<QpackDecodeStatus, H3Error> {
+            let scratch = self.scratch.get_or_insert_with(|| Box::new(QpackScratch::new()));
+            self.qpack.decode_field_section_or_block(stream_id, encoded_field_section, scratch, self.config.max_field_section_size)
+        }
         #[inline] fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
-            let (is_trailers, is_new) = if self.streams.has_blocked(stream_id) { (self.check_blocked_stream_trailers(stream_id)?, false) }
+            let stream_blocked = self.streams.has_blocked(stream_id);
+            let (is_trailers, is_new) = if stream_blocked { (self.check_blocked_stream_trailers(stream_id)?, false) }
             else if self.streams.has_active(stream_id) { (self.check_existing_stream_trailers(stream_id)?, false) }
             else { bail_if!(self.config.role == H3Role::Server && level == EncryptionLevel::ZeroRtt && self.lifecycle.zero_rtt_policy() == ZeroRttPolicy::Disabled, H3Error::ZeroRttReplayRejected); bail_if!(self.config.role == H3Role::Server && self.local_goaway_id.is_some_and(|gid| stream_id >= gid), H3Error::RequestRejected); bail_if!(self.streams.active_count() + self.streams.blocked_unstarted_count() >= self.config.max_concurrent_streams as usize, H3Error::MaxConcurrentStreamsExceeded); (false, true) };
-            let scratch = self.scratch.get_or_insert_with(|| Box::new(QpackScratch::new()));
-            let status = if self.config.qpack_blocked_streams == 0 { self.qpack.decode_field_section(encoded_field_section, scratch, self.config.max_field_section_size).map(QpackDecodeStatus::Decoded) } else { self.qpack.decode_field_section_or_block(stream_id, encoded_field_section, scratch, self.config.max_field_section_size) };
-            let ric = match status { Ok(QpackDecodeStatus::Decoded(ric)) => ric, Ok(QpackDecodeStatus::Blocked { .. }) => return Ok(self.record_blocked_headers(stream_id, fin, level, is_trailers)), Err(e) => { self.reset_request_stream(stream_id); return Err(e); } };
+            let ric = if self.config.qpack_blocked_streams == 0 || (!stream_blocked && encoded_field_section.first() == Some(&0)) {
+                let scratch = self.scratch.get_or_insert_with(|| Box::new(QpackScratch::new()));
+                match self.qpack.decode_field_section(encoded_field_section, scratch, self.config.max_field_section_size) { Ok(ric) => ric, Err(e) => { self.reset_request_stream(stream_id); return Err(e); } }
+            } else {
+                match self.decode_headers_or_block_cold(stream_id, encoded_field_section) { Ok(QpackDecodeStatus::Decoded(ric)) => ric, Ok(QpackDecodeStatus::Blocked { .. }) => return Ok(self.record_blocked_headers(stream_id, fin, level, is_trailers)), Err(e) => { self.reset_request_stream(stream_id); return Err(e); } }
+            };
             self.finalize_decoded_headers(stream_id, ric, fin, level, is_trailers, is_new)
         }
         #[inline] fn finalize_decoded_headers<'a>(&mut self, stream_id: u64, ric: u64, fin: bool, level: EncryptionLevel, is_trailers: bool, is_new: bool) -> Result<H3Event<'a>, H3Error> {
@@ -392,7 +400,7 @@ compact_items! {
         #[inline] fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
             if data.is_empty() && !fin { self.note_control_frame()?; }
             else if self.control_frame_streak > 0 && data.len() >= 64 { self.control_frame_streak = self.control_frame_streak.saturating_sub((data.len() >> 6).min(u32::MAX as usize) as u32); }
-            if fin && let Some(mut st) = self.streams.take_fast_fin(stream_id, self.config.role, self.qpack.is_stream_blocked(stream_id)) { st.body.push(data.len())?; st.body.finish()?; return Ok(()); }
+            if fin && let Some(mut st) = self.streams.take_fast_fin(stream_id, self.config.role, self.qpack.blocked_stream_count() > 0 && self.qpack.is_stream_blocked(stream_id)) { st.body.push(data.len())?; st.body.finish()?; return Ok(()); }
             let Some(entry) = self.streams.get_mut(stream_id) else { return Err(H3Error::FrameUnexpected) };
             let had_pending_trl = entry.trailers_pending;
             let res = if entry.trailers_received || had_pending_trl || entry.awaiting_final_response { Err(H3Error::FrameUnexpected) } else { entry.body.push(data.len()).and_then(|()| if fin { entry.body.finish() } else { Ok(()) }).map_err(Into::into) };

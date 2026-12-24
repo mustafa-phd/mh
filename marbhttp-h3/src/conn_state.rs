@@ -81,7 +81,7 @@ compact_items! {
         }
         #[inline] pub(crate) fn insert_new(&mut self, id: u64, state: RequestStreamState) {
             if self.fast_stream.is_none() { self.fast_stream = Some((id, state)); } else { self.streams.insert(id, state); }
-            self.priorities.mark_active(id);
+            if !self.priorities.is_empty() { self.priorities.mark_active(id); }
         }
         #[inline] pub(crate) fn insert(&mut self, id: u64, state: RequestStreamState) {
             if self.get(id).is_none() && !self.blocked_meta.is_empty() && let Some(bm) = self.blocked_meta.get_mut(id) && bm.counted_unstarted {
