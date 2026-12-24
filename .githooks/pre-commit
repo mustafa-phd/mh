@@ -26,14 +26,10 @@ check_forbidden_attrs() {
 }
 
 check_inline_tests() {
-    body_hits=$(find marbhttp-body/src marbhttp-body-secure/src -name '*.rs' -exec grep -HnE '#\[cfg\(.*test' {} + || true)
-    if [ -n "$body_hits" ]; then
-        printf '[pre-commit] ERROR: inline #[cfg(*test*)] found in marbhttp-body*/src:\n%s\n' "$body_hits" >&2
+    hits=$(find marbhttp-*/src -name '*.rs' -exec grep -HnE '#!?\[cfg\(.*test' {} + || true)
+    if [ -n "$hits" ]; then
+        printf '[pre-commit] ERROR: inline #[cfg(*test*)] found in marbhttp-*/src:\n%s\n' "$hits" >&2
         return 1
-    fi
-    other_hits=$(find marbhttp-*/src -name '*.rs' -exec grep -HnE '#\[cfg\(.*test' {} + || true)
-    if [ -n "$other_hits" ]; then
-        printf '[pre-commit] NOTE: remaining inline #[cfg(*test*)] outside marbhttp-body*/src (warning only):\n%s\n' "$other_hits"
     fi
 }
 
