@@ -30,7 +30,7 @@ use marbhttp_header::range::{parse_byte_ranges_into, parse_content_range, parse_
 use marbhttp_header::span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus};
 use marbhttp_header::uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm};
 use marbhttp_header_secure::cookie::{parse_cookies, parse_set_cookie, SameSite};
-use marbhttp_header_secure::Span;
+use marbhttp_header_secure::{sfv, Span};
 
 items! {
     type HeaderList<'a> = &'a [(&'a [u8], &'a [u8])];
@@ -63,7 +63,7 @@ items! {
             ("obs_fold_resp", !h1_resp_ok(b"HTTP/1.1 200 OK\r\nX-A: 1\r\n 2\r\n\r\n"), "obs-fold response must be rejected"),
         ]);
         let folded = b"GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n 2\r\n\r\n";
-        if let Ok((head, _)) = lazy::parse_head(folded) { r.check(s, "lazy_detects_obs_fold", lazy::has_folded_line(folded, &head), "lazy must detect folded line"); }
+        r.check(s, "lazy_detects_obs_fold", lazy::parse_head(folded).is_ok_and(|(head, _)| lazy::has_folded_line(folded, &head)), "lazy must parse and detect folded line");
         let bad_reqs: &[(&str, &[u8])] = &[
             ("obs_fold_sp", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n 2\r\n\r\n"), ("obs_fold_htab", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n\t2\r\n\r\n"),
             ("obs_fold_cl", b"POST / HTTP/1.1\r\nHost: example.com\r\n Content-Length: 5\r\n\r\n"), ("bare_lf_req_line", b"GET / HTTP/1.1\nHost: example.com\r\n\r\n"),
@@ -412,22 +412,29 @@ items! {
     }
     fn run_structured_fields_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, mut checked) = ("corpora_structured_fields", 0usize);
-        for fname in ["dictionary.json", "param-dict.json"] {
+        for (fname, def_ty) in [("dictionary.json", "dictionary"), ("param-dict.json", "dictionary"), ("list.json", "list"), ("param-list.json", "list"), ("item.json", "item")] {
             let Ok(raw) = fs::read(root.join(fname)) else { continue };
             let Ok(val) = parse_json_bytes(&raw) else { r.check(s, fname, false, "bad JSON"); continue };
             let Some(arr) = val.as_arr() else { continue };
             let ok = arr.iter().all(|item| {
                 let Some(lines) = item.get("raw").and_then(JVal::as_arr) else { return true };
                 let wire = lines.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", ");
-                let (h2p, h3p) = (StreamPriority::try_parse(wire.as_bytes()), H3Priority::parse(wire.as_bytes()));
-                if h2p.map(|p| (p.urgency, p.incremental)) != h3p.map(|p| (p.urgency, p.incremental)) { return false; }
-                if let (Some(p2), Some(p3)) = (h2p, h3p) {
-                    let (mut b2, mut b3) = (Vec::new(), Vec::new());
-                    if p2.encode(&mut b2).is_err() || p3.encode(&mut b3).is_err() || b2 != b3 || StreamPriority::try_parse(&b2) != Some(p2) || H3Priority::parse(&b3) != Some(p3) { return false; }
+                let wb = wire.as_bytes();
+                let hty = item.get("header_type").and_then(JVal::as_str).unwrap_or(def_ty);
+                let (must_fail, can_fail) = (item.get("must_fail").and_then(JVal::as_bool).unwrap_or(false), item.get("can_fail").and_then(JVal::as_bool).unwrap_or(false));
+                let sfv_ok = match hty { "dictionary" => sfv::parse_dict(wb).all(|x| x.is_ok()), "list" => sfv::parse_list(wb).all(|x| x.is_ok()), "item" => sfv::parse_item(wb).is_ok(), _ => true };
+                if (must_fail && sfv_ok) || (!must_fail && !can_fail && !sfv_ok) { return false; }
+                if hty == "dictionary" {
+                    let (h2p, h3p) = (StreamPriority::try_parse(wb), H3Priority::parse(wb));
+                    if h2p.map(|p| (p.urgency, p.incremental)) != h3p.map(|p| (p.urgency, p.incremental)) { return false; }
+                    if let (Some(p2), Some(p3)) = (h2p, h3p) {
+                        let (mut b2, mut b3) = (Vec::new(), Vec::new());
+                        if p2.encode(&mut b2).is_err() || p3.encode(&mut b3).is_err() || b2 != b3 || StreamPriority::try_parse(&b2) != Some(p2) || H3Priority::parse(&b3) != Some(p3) { return false; }
+                    }
                 }
                 checked += 1; true
             });
-            r.check(s, fname, ok, "structured-field-tests Priority mismatch");
+            r.check(s, fname, ok, "structured-field-tests SFV/Priority mismatch");
         }
         if checked > 0 { println!("  [corpora] structured-field-tests: cases={checked}"); }
         checked
@@ -437,12 +444,25 @@ items! {
         let Ok(val) = parse_json_bytes(&raw) else { r.check(s, "parse_urltestdata_json", false, "bad WPT JSON"); return 0 };
         let Some(arr) = val.as_arr() else { return 0 };
         let (mut checked, mut ok) = (0usize, true);
-        for b in arr.iter().filter_map(|it| it.get("input").and_then(JVal::as_str)).map(str::as_bytes) {
+        for it in arr {
+            let Some(inp) = it.get("input").and_then(JVal::as_str) else { continue };
+            let (b, no_base) = (inp.as_bytes(), matches!(it.get("base"), None | Some(JVal::Null)));
             let fast = parse_target_bytes(b);
             if fast != marbhttp_header_secure::uri::parse_target_bytes(b) || parse_authority_bytes(b) != marbhttp_header_secure::uri::parse_authority_bytes(b) || u32::try_from(b.len()).is_ok_and(|len| fast.is_ok() && parse_target_with_browser(b, Span { off: 0, len }, true) != fast) { ok = false; break; }
+            if no_base {
+                let fail = it.get("failure").and_then(JVal::as_bool) == Some(true);
+                if fail { if matches!(fast, Ok(t) if t.form() == TargetForm::Absolute) { ok = false; break; } }
+                else if let Ok(t) = fast && t.form() == TargetForm::Absolute {
+                    let sch_ok = it.get("scheme").and_then(JVal::as_str).is_none_or(|x| t.scheme_slice(b).is_some_and(|s| s.eq_ignore_ascii_case(x.as_bytes())));
+                    let port_ok = it.get("port").and_then(JVal::as_str).filter(|p| !p.is_empty()).and_then(|p| p.parse::<u16>().ok()).is_none_or(|p| t.authority().and_then(|a| a.port) == Some(p));
+                    let q_ok = it.get("search").and_then(JVal::as_str).and_then(|q| q.strip_prefix('?')).is_none_or(|q| t.query_slice(b) == Some(q.as_bytes()));
+                    let h_ok = it.get("host").and_then(JVal::as_str).filter(|h| !h.is_empty() && h.is_ascii() && !h.starts_with('[') && !h.contains('%')).is_none_or(|h| t.authority().is_some_and(|a| a.host_unbracketed(b).eq_ignore_ascii_case(h.as_bytes())));
+                    if !(sch_ok && port_ok && q_ok && h_ok) { ok = false; break; }
+                }
+            }
             checked += 1;
         }
-        r.check(s, "wpt_urltestdata_parity", checked > 0 && ok, "WPT urltestdata parity failed");
+        r.check(s, "wpt_urltestdata_parity", checked > 0 && ok, "WPT urltestdata parity/ground-truth failed");
         if checked > 0 { println!("  [corpora] wpt-url: cases={checked}"); }
         checked
     }
@@ -520,12 +540,13 @@ items! {
     fn extract_py_byte_literals(src: &str) -> Vec<Vec<u8>> {
         let (b, mut i, mut out) = (src.as_bytes(), 0usize, Vec::new());
         while i + 2 < b.len() {
-            if b[i] == b'b' && b[i + 1] == b'"' && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            if b[i] == b'b' && matches!(b[i + 1], b'"' | b'\'') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+                let q = b[i + 1];
                 i += 2; let mut cur = Vec::new();
-                while i < b.len() && b[i] != b'"' {
+                while i < b.len() && b[i] != q {
                     if b[i] == b'\\' && i + 1 < b.len() {
                         i += 1;
-                        match b[i] { b'r' => cur.push(b'\r'), b'n' => cur.push(b'\n'), b't' => cur.push(b'\t'), b'\\' | b'"' => cur.push(b[i]), b'x' if i + 2 < b.len() => if let Ok(v) = u8::from_str_radix(&src[i + 1..i + 3], 16) { cur.push(v); i += 2; }, o => cur.push(o) }
+                        match b[i] { b'r' => cur.push(b'\r'), b'n' => cur.push(b'\n'), b't' => cur.push(b'\t'), b'\\' | b'"' | b'\'' => cur.push(b[i]), b'x' if i + 2 < b.len() => if let Ok(v) = u8::from_str_radix(&src[i + 1..i + 3], 16) { cur.push(v); i += 2; }, o => cur.push(o) }
                     } else { cur.push(b[i]); }
                     i += 1;
                 }
@@ -599,14 +620,17 @@ items! {
         if !wpt.is_file() { r.skip("external_corpora", "wpt-url", &format!("missing corpus file: {}", wpt.display()), strict); }
         else if run_wpt_url_corpus(r, &wpt) == 0 { r.skip("external_corpora", "wpt-url", &format!("no test vectors found in {}", wpt.display()), strict); }
     }
+    fn run_external_checks(r: &mut ConformanceReport, corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) {
+        match corpora_dir {
+            Some(dir) => run_official_corpora(r, dir, strict),
+            None => r.skip("external_corpora", "corpora_dir", "not configured (pass --corpora-dir or set MH_CORPORA_DIR)", strict),
+        }
+        run_external_h2spec(r, h2spec_bin, strict);
+    }
     fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport {
         let mut r = ConformanceReport::default();
         run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_uri_authority(&mut r); run_rfc9651_structured_fields(&mut r); run_loopback_tcp_conformance(&mut r);
-        match corpora_dir {
-            Some(dir) => run_official_corpora(&mut r, dir, strict),
-            None => r.skip("external_corpora", "corpora_dir", "not configured (pass --corpora-dir or set MH_CORPORA_DIR)", strict),
-        }
-        run_external_h2spec(&mut r, h2spec_bin, strict);
+        run_external_checks(&mut r, corpora_dir, h2spec_bin, strict);
         println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); r
     }
     fn main() -> ExitCode {
@@ -628,7 +652,8 @@ mod tests {
         #[test] fn rfc_conformance_all_vectors_pass() {
             let r = run_all_conformance_with(None, None, false);
             assert!(r.passed >= 80 && !r.has_failures() && r.skipped == 2 && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
-            let r_strict = run_all_conformance_with(None, None, true);
+            let mut r_strict = ConformanceReport::default();
+            run_external_checks(&mut r_strict, None, None, true);
             assert!(r_strict.has_failures() && r_strict.failed == 2 && r_strict.skipped == 0 && r_strict.exit_code() == ExitCode::FAILURE, "strict: {r_strict:?}");
             assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: false, strict: false, corpora_dir: None }));
             assert_eq!((parse_cli(["--corpora-dir", "/tmp/c", "--strict"]).unwrap(), parse_cli(["--corpora-dir=/tmp/c2"]).unwrap()), (ConformanceCli { help: false, strict: true, corpora_dir: Some("/tmp/c".into()) }, ConformanceCli { help: false, strict: false, corpora_dir: Some("/tmp/c2".into()) }));
@@ -640,10 +665,10 @@ mod tests {
             for (rel, body) in [
                 ("hpack-test-case/nghttp2/story_00.json", r#"{"cases":[{"seqno":0,"wire":"828684","headers":[{":method":"GET"},{":scheme":"http"},{":path":"/"}]}]}"#),
                 ("hpack-test-case/raw-data/story_00.json", r#"{"cases":[{"seqno":0,"headers":[{":method":"GET"},{":scheme":"https"},{":path":"/v1"},{"x-custom":"abc"}]}]}"#),
-                ("structured-field-tests/dictionary.json", r#"[{"name":"prio","raw":["u=1, i"]},{"name":"empty","raw":[""]}]"#),
-                ("wpt-url/urltestdata.json", r#"["comment",{"input":"https://example.com:8443/v1?a=1"},{"input":"http://evil.com\\@good.com/"}]"#),
+                ("structured-field-tests/dictionary.json", r#"[{"name":"prio","raw":["u=1, i"]},{"name":"empty","raw":[""]},{"name":"bad","raw":["=bad"],"must_fail":true}]"#),
+                ("wpt-url/urltestdata.json", r#"["comment",{"input":"https://example.com:8443/v1?a=1","scheme":"https","host":"example.com","port":"8443","search":"?a=1"},{"input":"http://evil.com\\@good.com/","failure":true}]"#),
                 ("qifs/qifs/sample.qif", "# comment\n:method\tGET\n:scheme\thttps\n:path\t/\n\n:method\tPOST\n:path\t/v1\n"),
-                ("http-garden/tools/probe_quirks.py", "V = [b\"GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n\", b\"POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n\"]\n"),
+                ("http-garden/tools/probe_quirks.py", "V = [b\"GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n\", b'POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n']\n"),
             ] { let p = dir.join(rel); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, body).unwrap(); }
             let (mut qenc, mut es1, mut b1, mut es2, mut b2, mut stream) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], &mut b1, Some(&mut es1));
@@ -672,7 +697,8 @@ mod tests {
                 fs::write(&mock_fail, "#!/bin/sh\nexit 1\n").unwrap();
                 fs::set_permissions(&mock_ok, fs::Permissions::from_mode(0o755)).unwrap();
                 fs::set_permissions(&mock_fail, fs::Permissions::from_mode(0o755)).unwrap();
-                let full_strict = run_all_conformance_with(Some(&dir), Some(&mock_ok), true);
+                let mut full_strict = ConformanceReport::default();
+                run_external_checks(&mut full_strict, Some(&dir), Some(&mock_ok), true);
                 assert!(!full_strict.has_failures() && full_strict.skipped == 0 && full_strict.exit_code() == ExitCode::SUCCESS, "full strict: {full_strict:?}");
                 let mut fail_h2spec = ConformanceReport::default();
                 run_external_h2spec(&mut fail_h2spec, Some(&mock_fail), true);

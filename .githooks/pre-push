@@ -15,9 +15,13 @@ check_lockfile() {
 }
 
 run_step check_lockfile
-run_step cargo test --workspace --exclude bench --lib --tests
+run_step cargo test --workspace --lib --tests --bins
 run_step cargo test --workspace --doc
 run_step cargo test --release --workspace
+run_step cargo run --release -p bench --bin rfc_conformance
+run_step cargo run --release -p bench --bin sec_diff
+run_step cargo run --release -p bench --bin difffuzz -- --iters 2000
+run_step cargo run --release -p bench --bin proto_harness -- --self-test
 run_step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 run_step cargo test --no-default-features --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 run_step cargo test --no-default-features --lib --tests -p marbhttp-h2 -p marbhttp-h3

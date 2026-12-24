@@ -194,4 +194,47 @@ items! {
             None => if req.count <= 2 && idx < req.count { let h = req.headers[idx]; assert!(h.name.get(view).is_none() || h.value.get(view).is_none()); },
         }
     }
+    #[kani::proof] #[kani::unwind(12)]
+    fn kani_cors_forwarded_auth_bounds() {
+        let (buf, len) = any_buf::<8>();
+        let s = &buf[..len];
+        if let Ok(ma) = marbhttp_header_secure::cors::parse_max_age(s) {
+            let mut sink = ArraySink::<24>::new();
+            assert!(marbhttp_header_secure::cors::encode_max_age(ma, &mut sink).is_ok());
+        }
+        if let Ok(c) = marbhttp_header_secure::cors::parse_allow_credentials(s) { assert!(c); }
+        let _ = marbhttp_header_secure::forwarded::ForwardedElement::parse(s);
+        let _ = marbhttp_header_secure::auth::parse_authorization(s);
+    }
+    #[kani::proof] #[kani::unwind(12)]
+    fn kani_priority_sfv_and_uri_norm_bounds() {
+        let (buf, len) = any_buf::<8>();
+        let s = &buf[..len];
+        if let Some(p) = marbhttp_header_secure::ExtensiblePriority::parse(s) {
+            assert!(p.urgency <= 7);
+            let mut sink = ArraySink::<16>::new();
+            assert!(p.encode(&mut sink).is_ok());
+        }
+        let _ = marbhttp_header_secure::sfv::parse_item(s);
+        let (mut b1, mut b2) = ([0u8; 8], [0u8; 8]);
+        let (n1, n2) = (marbhttp_header::uri::normalize_path(s, &mut b1), marbhttp_header_secure::uri::normalize_path_slice(s, &mut b2));
+        if s.starts_with(b"/") { assert_eq!(n1.as_ref().ok().map(|p| p.as_bytes()), n2.ok()); } else { assert!(n1.is_err()); }
+    }
+    #[kani::proof] #[kani::unwind(10)]
+    fn kani_binary_http_multipart_and_capsule_bounds() {
+        let (buf, len) = any_buf::<6>();
+        let s = &buf[..len];
+        if let Ok(mut bt) = marbhttp_header_secure::binary_http::BodyTracker::new(Some(kani::any()), kani::any()) {
+            let _ = bt.push(kani::any());
+            let _ = bt.finish();
+        }
+        let _ = (marbhttp_header_secure::binary_http::is_valid_strict_header_name(s), marbhttp_header_secure::binary_http::is_valid_strict_header_value(s));
+        let _ = marbhttp_body::multipart::parse_content_disposition(s);
+        if let Ok((cap, consumed)) = marbhttp_h3::decode_capsule(s, 64) {
+            assert!(consumed >= 2 && consumed <= len);
+            let mut sink = ArraySink::<16>::new();
+            let w = marbhttp_h3::encode_capsule(&cap, &mut sink).expect("decoded capsule encodes");
+            assert!(w <= consumed && marbhttp_h3::decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
+        }
+    }
 }
