@@ -175,7 +175,7 @@ pub mod huffman {
     use marbhttp_header_secure::huffman as shared;
     pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
     compact_items! {
-        #[inline(always)] pub(crate) const fn map_huff_err(e: shared::HuffmanError) -> H2Error {
+        #[inline(always)] const fn map_huff_err(e: shared::HuffmanError) -> H2Error {
             match e { shared::HuffmanError::InvalidCode => H2Error::InvalidHuffman, shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge }
         }
         /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.

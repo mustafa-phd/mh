@@ -209,10 +209,6 @@ impl DynamicTable {
             let e = self.arena.get_absolute_meta(abs)?;
             Some((STATIC_TABLE.len() + 1 + (self.arena.insert_count() - 1 - abs) as usize, e))
         }
-        #[inline(always)] fn get_meta_by_tag(&self, tag: u64) -> Option<(usize, ArenaEntry<u8>)> {
-            if tag == 0 { return None; }
-            self.get_meta_by_tag_nonzero(tag)
-        }
         /// Updates `max_size` and evicts oldest entries until `size <= max_size`.
         #[inline] pub fn set_max_size(&mut self, new_max: usize) { self.arena.set_capacity(new_max); }
         /// Inserts `(name, value)` at the front of the dynamic table per RFC 7541 §4.4.
@@ -392,38 +388,10 @@ impl HpackDecoder {
             Ok(())
         }
         #[inline(never)] fn decode_loop(&mut self, block: &[u8], max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-            'fast: {
-                if self.required_table_size_update.is_none() && !self.has_dyn_priority && (self.dynamic.size() <= 4096) && (block.len() <= (max_list >> 12)) {
-                    let (entries, dyn_buf, head, count) = self.dynamic.arena.ring_parts();
-                    let (mask, top) = (entries.len().wrapping_sub(1), head.wrapping_add(count).wrapping_sub(1));
-                    for (pos, &bx) in block.iter().enumerate() {
-                        let idx0 = bx.wrapping_sub(0x81);
-                        if idx0 >= 126 {
-                            if pos == 0 { break 'fast; }
-                            return self.decode_loop_from(block, pos, max_list, scratch);
-                        }
-                        let idx = (idx0 + 1) as usize;
-                        let (padded, off, total, nlen, flags) = if idx <= STATIC_TABLE.len() {
-                            let m = STATIC_META_U32[idx];
-                            (&STATIC_PACKED.0[..], (m & 0xFFF) as usize, ((m >> 18) & 0x3F) as usize, ((m >> 12) & 0x3F) as usize, (m >> 24) as u8)
-                        } else {
-                            let dyn_idx = idx - STATIC_TABLE.len() - 1;
-                            ensure!(dyn_idx < count, H2Error::InvalidTableIndex);
-                            let e = entries[top.wrapping_sub(dyn_idx) & mask];
-                            (dyn_buf, e.off as usize, (e.name_len + e.val_len) as usize, e.name_len as usize, e.meta & 0x0F)
-                        };
-                        scratch.block.push_packed_pair_indexed(padded, off, total, nlen, flags);
-                    }
-                    return Ok(());
-                }
-            }
-            let pos = if self.required_table_size_update.is_some() || block.first().is_some_and(|&b| (b & 0xE0) == 0x20) {
+            let mut pos = if self.required_table_size_update.is_some() || block.first().is_some_and(|&b| (b & 0xE0) == 0x20) {
                 self.decode_leading_size_updates(block)?
             } else { 0 };
-            self.decode_loop_from(block, pos, max_list, scratch)
-        }
-        #[inline(never)] fn decode_loop_from(&mut self, block: &[u8], mut pos: usize, max_list: usize, scratch: &mut HeaderBlockScratch) -> Result<(), H2Error> {
-            let mut list_size = scratch.block.buffer().len() + scratch.block.len() * HPACK_ENTRY_OVERHEAD;
+            let mut list_size = 0usize;
             while pos < block.len() {
                 let b = block[pos];
                 if b > 0x80 && b < 0xFF {
@@ -487,10 +455,10 @@ impl HpackDecoder {
                 ensure!(rem_budget >= HPACK_ENTRY_OVERHEAD, H2Error::HeaderListTooLarge);
                 let max_kv_bytes = rem_budget - HPACK_ENTRY_OVERHEAD;
                 let (name_span, name_prov, is_prio) = if index != 0 && index <= STATIC_TABLE.len() {
-                    let (off, nlen, _) = STATIC_PACKED.1[index];
-                    let nl = nlen as usize;
+                    let m = STATIC_META_U32[index];
+                    let nl = ((m >> 12) & 0x3F) as usize;
                     ensure!(nl <= max_kv_bytes, H2Error::HeaderListTooLarge);
-                    (scratch.block.append_bytes_padded(&STATIC_PACKED.0, off as usize, nl), STATIC_PROV_FLAGS[index] & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), false)
+                    (scratch.block.append_bytes_padded(&STATIC_PACKED.0, (m & 0xFFF) as usize, nl), ((m >> 24) as u8) & (PROV_VALID_NAME | PROV_NON_FORBIDDEN), false)
                 } else if index == 0 {
                     let (span, n, nf) = scratch.block.decode_string_with_flags::<7, 0x80>(&block[pos..], max_kv_bytes).map_err(map_str_err)?;
                     pos += n;
@@ -644,7 +612,7 @@ impl HpackEncoder {
             let buf = self.dynamic.arena.buffer();
             for tag in self.name_slots.get(h_name) {
                 if tag == 0 { break; }
-                if let Some((idx, e)) = self.dynamic.get_meta_by_tag(tag) {
+                if let Some((idx, e)) = self.dynamic.get_meta_by_tag_nonzero(tag) {
                     if e.meta == 0 && e.name_len as usize == name.len() && eq_bytes(&buf[e.off as usize..e.off as usize + name.len()], name) { return Some(idx); }
                 }
             }
@@ -671,17 +639,9 @@ impl HpackEncoder {
                 self.insert_dyn(hn, he, static_idx, name, value);
             }
         }
-        #[inline] fn flush_pending_size_updates(&mut self, out: &mut Vec<u8>) {
-            if let Some(min_sz) = self.pending_min_size.take() {
-                encode_int(min_sz, 5, 0x20, out);
-                self.announced_size = min_sz;
-                if let Some(final_sz) = self.pending_final_size.take() {
-                    if final_sz != min_sz {
-                        encode_int(final_sz, 5, 0x20, out);
-                        self.announced_size = final_sz;
-                    }
-                }
-            }
+        #[cold] #[inline(never)] fn flush_pending_size_updates(&mut self, out: &mut Vec<u8>) {
+            self.peek_pending_size_updates(out);
+            self.commit_pending_size_updates();
         }
         #[inline] fn encode_literal_no_index(&self, name: &[u8], value: &[u8], prefix_mask: u8, out: &mut Vec<u8>) {
             let nidx = find_static(name, value).map(|(i, _)| i).or_else(|| (!self.dynamic.is_empty()).then(|| self.find_dyn_name(fast_hash_slice(name) as usize, name)).flatten()).unwrap_or(0);

@@ -2432,3 +2432,118 @@ fn hpack_short_block_leading_table_size_updates() {
         &over_limit => Err(H2Error::InvalidDynamicTableSizeUpdate);
     }
 }
+
+#[test]
+fn cycle20_wave1_zero_clone_fallback_and_decoder_consistency() {
+    // 1. Uninitialized outbound encoder with double pending size updates (shrink -> grow) on SliceSink rollback + retry.
+    let mut cli = H2Connection::new_client(H2Config::new());
+    let mut srv = H2Connection::new(H2Config::new());
+    // Peer shrinks table to 256, then grows to 1024 before client has ever initialized its outbound encoder.
+    cli.feed_frame(&set_f(&[Setting { id: SettingId::HeaderTableSize, value: 256 }, Setting { id: SettingId::HeaderTableSize, value: 1024 }])).unwrap();
+    srv.send_settings(&[Setting { id: SettingId::HeaderTableSize, value: 256 }, Setting { id: SettingId::HeaderTableSize, value: 1024 }], &mut Vec::new()).unwrap();
+    srv.feed_frame(&set_ack_f()).unwrap();
+
+    let req1: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"zero-clone.test"), (b":path", b"/init"), (b"x-init", b"v1")];
+    let mut tiny = [0u8; 10];
+    assert_eq!(cli.send_request(req1, false, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    assert_eq!(cli.active_stream_count(), 0);
+    assert_eq!(cli.last_local_stream_id(), 0);
+
+    // Retry with a tight SliceSink (< conservative max_wire, >= actual encoded length): must emit both pending size updates and succeed.
+    let mut tight = [0u8; 96];
+    let mut sink = SliceSink::new(&mut tight);
+    let s1 = cli.send_request(req1, false, &mut sink).unwrap();
+    assert_eq!(s1, 1);
+    let (ev1, n1) = srv.feed_frame(sink.as_slice()).unwrap();
+    assert_eq!(n1, sink.as_slice().len());
+    assert!(matches!(ev1, H2Event::RequestHeaders { stream_id: 1, end_stream: false, .. }));
+    assert!(srv.header_scratch().iter().any(|(k, v)| k == b"x-init" && v == b"v1"));
+
+    // 2. Warm dynamic table via Vec<u8>, then test send_request_with_modes / send_response_with_modes / send_trailers_with_modes fallback rollback & sync.
+    let mut wire = Vec::new();
+    let s2 = cli
+        .send_request_with_modes(
+            &[
+                (b":method", b"GET", IndexingMode::Indexed),
+                (b":scheme", b"https", IndexingMode::Indexed),
+                (b":authority", b"zero-clone.test", IndexingMode::Indexed),
+                (b":path", b"/warm-modes", IndexingMode::Indexed),
+                (b"x-shared", b"cached-value", IndexingMode::Indexed),
+                (b"authorization", b"Bearer secret-tok", IndexingMode::NeverIndexed),
+            ],
+            false,
+            &mut wire,
+        )
+        .unwrap();
+    assert_eq!(s2, 3);
+    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 3, .. }));
+    assert!(srv.header_scratch().iter_with_never_indexed().any(|(k, v, ni)| k == b"authorization" && v == b"Bearer secret-tok" && ni));
+
+    // Failing tight SliceSink on send_request_with_modes must not mutate dynamic table or allocate stream ID.
+    let modes_req: &[(&[u8], &[u8], IndexingMode)] = &[
+        (b":method", b"GET", IndexingMode::Indexed),
+        (b":scheme", b"https", IndexingMode::Indexed),
+        (b":authority", b"zero-clone.test", IndexingMode::Indexed),
+        (b":path", b"/tight-modes", IndexingMode::Indexed),
+        (b"x-shared", b"cached-value", IndexingMode::Indexed),
+        (b"x-no-idx", b"transient", IndexingMode::WithoutIndexing),
+    ];
+    assert_eq!(cli.send_request_with_modes(modes_req, true, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    assert_eq!(cli.last_local_stream_id(), 3);
+
+    // Succeeding tight SliceSink on send_request_with_modes must keep client/server HPACK state synchronized.
+    let mut tight2 = [0u8; 96];
+    let mut sink2 = SliceSink::new(&mut tight2);
+    let s3 = cli.send_request_with_modes(modes_req, true, &mut sink2).unwrap();
+    assert_eq!(s3, 5);
+    assert!(matches!(srv.feed_frame(sink2.as_slice()).unwrap().0, H2Event::RequestHeaders { stream_id: 5, end_stream: true, .. }));
+    assert!(srv.header_scratch().iter().any(|(k, v)| k == b"x-shared" && v == b"cached-value"));
+    assert!(srv.header_scratch().iter().any(|(k, v)| k == b"x-no-idx" && v == b"transient"));
+
+    // Server send_response_with_modes + send_trailers_with_modes rollback on tiny SliceSink, then succeed on tight SliceSink & Vec.
+    let resp_modes: &[(&[u8], &[u8], IndexingMode)] = &[(b":status", b"200", IndexingMode::Indexed), (b"x-resp-tag", b"ok-1", IndexingMode::Indexed)];
+    assert_eq!(srv.send_response_with_modes(3, resp_modes, false, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    let mut tight_resp = [0u8; 64];
+    let mut sink_resp = SliceSink::new(&mut tight_resp);
+    srv.send_response_with_modes(3, resp_modes, false, &mut sink_resp).unwrap();
+    assert!(matches!(cli.feed_frame(sink_resp.as_slice()).unwrap().0, H2Event::Response { stream_id: 3, end_stream: false, .. }));
+    assert!(cli.header_scratch().iter().any(|(k, v)| k == b"x-resp-tag" && v == b"ok-1"));
+
+    let trailers_modes: &[(&[u8], &[u8], IndexingMode)] = &[(b"x-digest", b"sha256=deadbeef", IndexingMode::WithoutIndexing)];
+    assert_eq!(srv.send_trailers_with_modes(3, trailers_modes, &mut SliceSink::new(&mut tiny)), Err(H2Error::BufferTooSmall));
+    assert_eq!(srv.stream_state(3), StreamState::Open);
+    let mut tight_tr = [0u8; 64];
+    let mut sink_tr = SliceSink::new(&mut tight_tr);
+    srv.send_trailers_with_modes(3, trailers_modes, &mut sink_tr).unwrap();
+    assert!(matches!(cli.feed_frame(sink_tr.as_slice()).unwrap().0, H2Event::Trailers { stream_id: 3 }));
+    assert!(cli.header_scratch().iter().any(|(k, v)| k == b"x-digest" && v == b"sha256=deadbeef"));
+
+    // Follow-up Vec request & response confirm dynamic tables remain 100% consistent in both directions.
+    wire.clear();
+    let s4 = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"zero-clone.test"), (b":path", b"/final"), (b"x-shared", b"cached-value")], true, &mut wire).unwrap();
+    assert_eq!(s4, 7);
+    assert!(matches!(srv.feed_frame(&wire).unwrap().0, H2Event::RequestHeaders { stream_id: 7, end_stream: true, .. }));
+    assert!(srv.header_scratch().iter().any(|(k, v)| k == b"x-shared" && v == b"cached-value"));
+
+    wire.clear();
+    srv.send_response(7, &[(b":status", b"200"), (b"x-resp-tag", b"ok-1")], true, &mut wire).unwrap();
+    assert!(matches!(cli.feed_frame(&wire).unwrap().0, H2Event::Response { stream_id: 7, end_stream: true, .. }));
+    assert!(cli.header_scratch().iter().any(|(k, v)| k == b"x-resp-tag" && v == b"ok-1"));
+
+    // 3. Merged HPACK decode_loop: leading size update + warm indexed run + dynamic priority + literal headers.
+    let mut enc = HpackEncoder::new(4096);
+    let mut dec = HpackDecoder::new(4096);
+    let mut sc = HeaderBlockScratch::new();
+    let mut blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.test"), (b":path", b"/p"), (b"priority", b"u=1, i")], &mut blk);
+    dec.decode_into(&blk, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.len(), 5);
+    enc.set_max_table_size(2048);
+    blk.clear();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"prio.test"), (b":path", b"/p"), (b"priority", b"u=1, i"), (b"x-lit", b"after-indexed")], &mut blk);
+    dec.decode_into(&blk, &mut sc, 65_536).unwrap();
+    assert_eq!(dec.dynamic_table().max_size(), 2048);
+    assert_eq!(sc.len(), 6);
+    assert!(sc.iter().any(|(k, v)| k == b"priority" && v == b"u=1, i"));
+    assert!(sc.iter().any(|(k, v)| k == b"x-lit" && v == b"after-indexed"));
+}
