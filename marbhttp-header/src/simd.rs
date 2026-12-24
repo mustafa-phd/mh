@@ -74,8 +74,9 @@ def_items! {
     }
     #[inline(always)] pub(crate) fn fold_byte(b: u8) -> (u8, u8) { if b.is_ascii_alphabetic() { (0x20, b | 0x20) } else { (0, b) } }
     #[cfg(target_arch = "x86_64")] #[inline(always)] pub(crate) fn parse_byte_ranges_fast_x86(input: &[u8], out: &mut [crate::range::ByteRangeSpec]) -> Result<usize, (usize, usize)> {
-        use crate::range::{swar_dec4_le, ByteRangeSpec};
+        use crate::range::{swar_dec4_le, swar_dec8_le, ByteRangeSpec};
         const MASK4: [u32; 5] = [0, 0x0f00_0000, 0x0f0f_0000, 0x0f0f_0f00, 0x0f0f_0f0f];
+        const MASK8: [u64; 9] = [0, 0, 0, 0, 0, 0x0f0f_0f0f_0f00_0000, 0x0f0f_0f0f_0f0f_0000, 0x0f0f_0f0f_0f0f_0f00, 0x0f0f_0f0f_0f0f_0f0f];
         let len = input.len();
         if !(16..=38).contains(&len) { return Err((6, 0)); }
         let rem = len - 6;
@@ -110,9 +111,21 @@ def_items! {
             dash &= dash - 1; sep &= sep - 1;
             if d1 < pos || d1 >= after { return Err((6, 0)); }
             let (n1, n2) = (d1 - pos, after - d1 - 1);
-            if (n1 | n2) == 0 || (n1 | n2) > 4 { return Err((6, 0)); }
-            // SAFETY: `ptr = input + 6`, so `ptr + d1 - 4 >= input + 2` and `ptr + after - 4 >= input + 3` are in bounds; `n1, n2 <= 4`.
-            let (start, end) = unsafe { (swar_dec4_le(core::ptr::read_unaligned(ptr.add(d1).sub(4).cast::<u32>()).to_le() & *MASK4.get_unchecked(n1)), swar_dec4_le(core::ptr::read_unaligned(ptr.add(after).sub(4).cast::<u32>()).to_le() & *MASK4.get_unchecked(n2))) };
+            if (n1 | n2) == 0 || (n1 | n2) > 8 { return Err((6, 0)); }
+            let (start, end) = if (n1 | n2) <= 4 {
+                // SAFETY: `ptr = input + 6` and `n1, n2 <= 4`, so `ptr + d1 - 4 >= input + 2` and `ptr + after - 4 >= input + 2`.
+                unsafe {
+                    (swar_dec4_le(core::ptr::read_unaligned(ptr.add(d1).sub(4).cast::<u32>()).to_le() & *MASK4.get_unchecked(n1)),
+                     swar_dec4_le(core::ptr::read_unaligned(ptr.add(after).sub(4).cast::<u32>()).to_le() & *MASK4.get_unchecked(n2)))
+                }
+            } else {
+                // SAFETY: `ptr = input + 6`; when `n <= 4`, `ptr + end - 4 >= input + 2`; when `5 <= n <= 8`, `end >= n >= 5` so `ptr + end - 8 >= input + 3`.
+                unsafe {
+                    let s = if n1 <= 4 { swar_dec4_le(core::ptr::read_unaligned(ptr.add(d1).sub(4).cast::<u32>()).to_le() & *MASK4.get_unchecked(n1)) } else { swar_dec8_le(core::ptr::read_unaligned(ptr.add(d1).sub(8).cast::<u64>()).to_le() & *MASK8.get_unchecked(n1)) };
+                    let e = if n2 <= 4 { swar_dec4_le(core::ptr::read_unaligned(ptr.add(after).sub(4).cast::<u32>()).to_le() & *MASK4.get_unchecked(n2)) } else { swar_dec8_le(core::ptr::read_unaligned(ptr.add(after).sub(8).cast::<u64>()).to_le() & *MASK8.get_unchecked(n2)) };
+                    (s, e)
+                }
+            };
             let spec = if n1 > 0 && n2 > 0 { if start <= end { ByteRangeSpec::FromTo(start, end) } else { return Err((6, 0)); } } else if n1 == 0 { ByteRangeSpec::Suffix(end) } else { ByteRangeSpec::From(start) };
             // SAFETY: `count < num_ranges <= out.len()`.
             unsafe { out_ptr.add(count).write(spec); }
@@ -137,22 +150,69 @@ def_items! {
         None
     }
     #[inline] pub(crate) fn scan_token_end(input: &[u8], mut i: usize) -> usize {
-        let len = input.len();
-        while i + 8 <= len { let bad = swar_bad_alnum8(read_le_u64(input, i)); if bad != 0 { i += (bad.trailing_zeros() as usize) >> 3; if !crate::TOKEN_MAP[input[i] as usize] { return i; } i += 1; continue; } i += 8; }
-        while i < len && crate::TOKEN_MAP[input[i] as usize] { i += 1; }
+        let (len, ptr) = (input.len(), input.as_ptr());
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len`, so reading 8 bytes at `ptr.add(i)` is in bounds.
+            let w = unsafe { core::ptr::read_unaligned(ptr.add(i).cast::<u64>()) }.to_le();
+            let bad = swar_bad_alnum8(w) & !word_has_mask(w, b'-');
+            if bad != 0 {
+                i += (bad.trailing_zeros() as usize) >> 3;
+                // SAFETY: `i < len` because `(bad.trailing_zeros() >> 3) < 8` and `i_prev + 8 <= len`.
+                if !crate::TOKEN_MAP[unsafe { *ptr.add(i) } as usize] { return i; }
+                i += 1; continue;
+            }
+            i += 8;
+        }
+        // SAFETY: `i < len` checked by loop condition.
+        while i < len && crate::TOKEN_MAP[unsafe { *ptr.add(i) } as usize] { i += 1; }
         i
     }
     #[inline] pub(crate) fn scan_quoted_string_end(b: &[u8], mut i: usize) -> Option<usize> {
-        let len = b.len();
-        let step = |i: &mut usize| -> Option<bool> { match b[*i] { b'"' => Some(true), b'\\' => { *i += 1; if *i >= len { return None; } let e = b[*i]; if !(e == b'\t' || (0x20..=0x7e).contains(&e) || e >= 0x80) { return None; } *i += 1; Some(false) } b'\t' => { *i += 1; Some(false) } _ => None } };
-        while i + 8 <= len { let w = read_le_u64(b, i); let m = value_stop_mask(w) | word_has_mask(w, b'"') | word_has_mask(w, b'\\'); if m == 0 { i += 8; continue; } i += (m.trailing_zeros() as usize) >> 3; if step(&mut i)? { return Some(i); } }
-        while i < len { let c = b[i]; if c == b'"' { return Some(i); } let chk = if c == b'\\' { i += 1; if i >= len { return None; } b[i] } else { c }; if !(chk == b'\t' || (0x20..=0x7e).contains(&chk) || chk >= 0x80) { return None; } i += 1; }
+        let (len, ptr) = (b.len(), b.as_ptr());
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len`, so reading 8 bytes at `ptr.add(i)` is in bounds.
+            let w = unsafe { core::ptr::read_unaligned(ptr.add(i).cast::<u64>()) }.to_le();
+            let m = value_stop_mask(w) | word_has_mask(w, b'"') | word_has_mask(w, b'\\');
+            if m == 0 { i += 8; continue; }
+            i += (m.trailing_zeros() as usize) >> 3;
+            // SAFETY: `i < len` because `(m.trailing_zeros() >> 3) < 8` and `i_prev + 8 <= len`.
+            match unsafe { *ptr.add(i) } {
+                b'"' => return Some(i),
+                b'\\' => {
+                    i += 1; if i >= len { return None; }
+                    // SAFETY: `i < len` checked above.
+                    let e = unsafe { *ptr.add(i) };
+                    if !(e == b'\t' || (0x20..=0x7e).contains(&e) || e >= 0x80) { return None; }
+                    i += 1;
+                }
+                b'\t' => i += 1,
+                _ => return None,
+            }
+        }
+        while i < len {
+            // SAFETY: `i < len` checked by loop condition.
+            let c = unsafe { *ptr.add(i) };
+            if c == b'"' { return Some(i); }
+            let chk = if c == b'\\' {
+                i += 1; if i >= len { return None; }
+                // SAFETY: `i < len` checked above.
+                unsafe { *ptr.add(i) }
+            } else { c };
+            if !(chk == b'\t' || (0x20..=0x7e).contains(&chk) || chk >= 0x80) { return None; }
+            i += 1;
+        }
         None
     }
     #[inline(always)] pub(crate) fn find_byte_fast(b: &[u8], mut i: usize, needle: u8) -> Option<usize> {
-        let len = b.len();
-        while i + 8 <= len { let m = word_has_mask(read_le_u64(b, i), needle); if m != 0 { return Some(i + ((m.trailing_zeros() as usize) >> 3)); } i += 8; }
-        while i < len { if b[i] == needle { return Some(i); } i += 1; }
+        let (len, ptr) = (b.len(), b.as_ptr());
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len`, so reading 8 bytes at `ptr.add(i)` is in bounds.
+            let m = word_has_mask(unsafe { core::ptr::read_unaligned(ptr.add(i).cast::<u64>()) }.to_le(), needle);
+            if m != 0 { return Some(i + ((m.trailing_zeros() as usize) >> 3)); }
+            i += 8;
+        }
+        // SAFETY: `i < len` checked by loop condition.
+        while i < len { if unsafe { *ptr.add(i) } == needle { return Some(i); } i += 1; }
         None
     }
     pub(crate) trait HeaderOut<'b> { type Item; unsafe fn write_at(dst: *mut Self::Item, buf: &'b [u8], ns: usize, ne: usize, vs: usize, ve: usize); }
@@ -591,17 +651,22 @@ def_items! {
             len = ho.len(); if ho[len - 1].is_ascii_digit() && marbhttp_header_secure::uri::_fast_canonical_ipv4(ho) { return true; }
         }
         if len > 1 && buf[off + len - 1] == b'.' { len -= 1; }
-        if len == 0 || len > 63 { return false; }
+        if len == 0 { return false; }
         if len <= 16 {
             let (bh, dm) = if off + len >= 16 { let ((b, d), sh) = (host16_sse2(buf, off + len - 16), 16 - len); (b >> sh, d >> sh) } else { let ((b, d), m) = (host16_sse2(buf, 0), (1u32 << len) - 1); ((b >> off) & m, (d >> off) & m) };
             return host_short_check(buf, off, len, bh, dm);
         }
-        let (mut i, mut prev_dot, mut ls) = (0usize, 0u32, 0usize);
+        let (mut i, mut prev_dot, mut ls, mut pe) = (0usize, 0u32, 0usize, 0usize);
         loop {
             let (b, d) = host16_sse2(buf, off + i);
             if b != 0 || ((d & (d >> 1)) | (prev_dot & (d & 1))) != 0 || (i == 0 && (d & 1) != 0) { return false; }
-            if d != 0 { ls = i + 32 - d.leading_zeros() as usize; }
-            if i + 16 == len { if (d >> 15) != 0 { return false; } break; }
+            let nd = d & !((1u32 << (pe - i)) - 1);
+            if nd != 0 {
+                if (i + nd.trailing_zeros() as usize) - ls > 63 { return false; }
+                ls = i + 32 - nd.leading_zeros() as usize;
+            } else if i + 16 - ls > 63 { return false; }
+            pe = i + 16;
+            if pe == len { if (d >> 15) != 0 { return false; } break; }
             (prev_dot, i) = if i + 32 <= len { (d >> 15, i + 16) } else { (0, len - 16) };
         }
         !buf[off + ls].is_ascii_digit()
@@ -609,22 +674,23 @@ def_items! {
     #[cfg(target_arch = "x86_64")] #[inline(always)]
     unsafe fn parse_short_headers_loop<'b, const SECURE: bool, const IS_REQ: bool, const MASK_BASE: usize, O: HeaderOut<'b>>(
         buf: &'b [u8], headers: &mut [MaybeUninit<O::Item>], mut pos: usize, val_mask: u64, name_mask: u64,
-    ) -> Result<(usize, usize, u64), usize> {
+    ) -> Result<(usize, usize, u64, bool), usize> {
         let (total, ptr, hptr) = (buf.len(), buf.as_ptr(), headers.as_mut_ptr().cast::<O::Item>());
         // SAFETY: `hptr.add(headers.len())` is the one-past-the-end pointer of `headers`.
-        let (mut hcur, hend, mut host_packed) = (hptr, unsafe { hptr.add(headers.len()) }, 0u64);
+        let (mut hcur, hend, mut host_packed, mut has_sec) = (hptr, unsafe { hptr.add(headers.len()) }, 0u64, false);
         macro_rules! fail { () => {
             // SAFETY: `hcur >= hptr` and both derive from `headers`.
             return Err(unsafe { hcur.offset_from(hptr) as usize });
         }; }
         loop {
             let off = pos - MASK_BASE;
+            if off >= 64 { fail!(); }
             let (nm, vm) = (name_mask >> off, val_mask >> off);
             if nm == 0 { fail!(); }
             let k = nm.trailing_zeros() as usize;
             if k == 0 {
                 // SAFETY: `pos + 2 <= total` checked before unaligned `u16` load.
-                if hcur == hptr && pos + 2 <= total && unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u16) }.to_le() == u16::from_le_bytes(*b"\r\n") { return Ok((pos + 2, 0, host_packed)); }
+                if hcur == hptr && pos + 2 <= total && unsafe { core::ptr::read_unaligned(ptr.add(pos) as *const u16) }.to_le() == u16::from_le_bytes(*b"\r\n") { return Ok((pos + 2, 0, host_packed, has_sec)); }
                 fail!();
             }
             if hcur >= hend { fail!(); }
@@ -648,7 +714,9 @@ def_items! {
                     }
                 } else if k != 4 {
                     // SAFETY: `k >= 1` and `pos + k == cp < total`, so `pos < total`.
-                    if marbhttp_header_secure::_swar::maybe_security_header_first(k, unsafe { *ptr.add(pos) }) { fail!(); }
+                    if marbhttp_header_secure::_swar::maybe_security_header_first(k, unsafe { *ptr.add(pos) }) {
+                        if k == 10 || k == 14 { has_sec = true; } else { fail!(); }
+                    }
                 }
             }
             // SAFETY: `hcur < hend`, `pos..cp` are valid ASCII alpha/hyphen tchars, and `vstart..eol_pos` are in bounds.
@@ -657,13 +725,11 @@ def_items! {
             pos = eol_pos + 2;
         }
         // SAFETY: `hcur >= hptr` and both derive from `headers`.
-        Ok((pos, unsafe { hcur.offset_from(hptr) as usize }, host_packed))
+        Ok((pos, unsafe { hcur.offset_from(hptr) as usize }, host_packed, has_sec))
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
     unsafe fn parse_request_short_body<'b, const SECURE: bool, const TINY: bool, O: HeaderOut<'b>>(buf: &'b [u8], headers: &mut [MaybeUninit<O::Item>], val_mask: u64, name_mask: u64) -> (u64, u64) {
         let (total, ptr) = (buf.len(), buf.as_ptr());
-        // SAFETY: caller guarantees `total >= 16` (and `>= 32` when `!TINY`).
-        if unsafe { core::ptr::read_unaligned(ptr as *const u32) }.to_le() != u32::from_le_bytes(*b"GET ") { return (0, 0); }
         // SAFETY: `4 + 8 = 12 <= 16 <= total`.
         let pw0 = unsafe { core::ptr::read_unaligned(ptr.add(4) as *const u64) }.to_le();
         let pstop0 = path_stop_mask(pw0);
@@ -698,12 +764,12 @@ def_items! {
         if pe + 11 >= total { return (0, 0); }
         // SAFETY: `16 <= total <= 80`, `pe + 11 < total`, `pe + 11 >= 16`, and `val_mask`/`name_mask` cover `16..total`.
         match unsafe { parse_short_headers_loop::<SECURE, true, 16, O>(buf, headers, pe + 11, val_mask, name_mask) } {
-            Ok((pos, cnt, host_packed)) => {
+            Ok((pos, cnt, host_packed, has_sec)) => {
                 let host_ok = if SECURE && host_packed != 0 {
                     let (vs, hl) = (host_packed as u32 as usize, (host_packed >> 32) as usize);
                     short_host_ok_sse2(buf, vs, vs + hl)
                 } else { false };
-                (SHORT_OK_BIT | (pos as u64) | meta | ((cnt as u64) << 24) | ((host_ok as u64) << 32), host_packed)
+                (SHORT_OK_BIT | (pos as u64) | meta | ((cnt as u64) << 24) | ((host_ok as u64) << 32) | ((has_sec as u64) << 33), host_packed)
             }
             Err(cnt) => (cnt as u64, 0),
         }
@@ -751,7 +817,8 @@ def_items! {
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
     pub(crate) fn parse_request_short_fast<'b, const SECURE: bool, O: HeaderOut<'b>>(buf: &'b [u8], headers: &mut [MaybeUninit<O::Item>]) -> (u64, u64) {
-        let len = buf.len(); if !(16..=80).contains(&len) { return (0, 0); }
+        let len = buf.len();
+        if !(16..=80).contains(&len) || read_le_u32(buf, 0) != u32::from_le_bytes(*b"GET ") { return (0, 0); }
         // SAFETY: `16 <= len < 32` checked above.
         if len < 32 { return unsafe { parse_request_short_tiny::<SECURE, O>(buf, headers) }; }
         #[cfg(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))] {
@@ -773,19 +840,19 @@ def_items! {
         let (total, ptr) = (buf.len(), buf.as_ptr());
         // SAFETY: `total >= 16`, so bytes `0..16` are in bounds.
         let (vw, sp8, d0, d1, d2, b12, crlf12) = unsafe { (core::ptr::read_unaligned(ptr as *const u64).to_le(), *ptr.add(8), *ptr.add(9), *ptr.add(10), *ptr.add(11), *ptr.add(12), core::ptr::read_unaligned(ptr.add(12) as *const u16).to_le()) };
-        if ((vw ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56)) != 0 || sp8 != b' ' { return 0; }
+        if sp8 != b' ' { return 0; }
         let (ver, Some(code)) = ((vw >> 56) & 1, crate::span::parse_status_code_3(d0, d1, d2)) else { return 0; };
         if SECURE && code.wrapping_sub(100) >= 500 { return 0; }
         let (roff, rlen, pos) = if b12 == b' ' {
             let m = val_mask >> 1; if m == 0 { return 0; }
             let eol = 13 + m.trailing_zeros() as usize;
-            // SAFETY: `eol + 2 <= total` checked before unaligned `u16` load.
-            if eol + 2 > total || unsafe { core::ptr::read_unaligned(ptr.add(eol) as *const u16) }.to_le() != u16::from_le_bytes(*b"\r\n") { return 0; }
+            // SAFETY: `eol + 4 <= total` checked before unaligned `u16` load (at least `\r\n\r\n` needed to complete).
+            if eol + 4 > total || unsafe { core::ptr::read_unaligned(ptr.add(eol) as *const u16) }.to_le() != u16::from_le_bytes(*b"\r\n") { return 0; }
             (13u64, (eol - 13) as u64, eol + 2)
         } else if crlf12 == u16::from_le_bytes(*b"\r\n") { (12u64, 0u64, 14) } else { return 0; };
-        // SAFETY: `16 <= total <= 76`, `pos >= 14 >= 12`, and `val_mask`/`name_mask` cover `12..total`.
+        // SAFETY: `16 <= total <= 76`, `14 <= pos <= total - 2`, and `val_mask`/`name_mask` cover `12..total`.
         match unsafe { parse_short_headers_loop::<SECURE, false, 12, O>(buf, headers, pos, val_mask, name_mask) } {
-            Ok((end, cnt, _)) => SHORT_OK_BIT | (end as u64) | ((cnt as u64) << 8) | ((code as u64) << 16) | (ver << 26) | (roff << 27) | (rlen << 34),
+            Ok((end, cnt, _, has_sec)) => SHORT_OK_BIT | (end as u64) | ((cnt as u64) << 8) | ((code as u64) << 16) | (ver << 26) | (roff << 27) | (rlen << 34) | ((has_sec as u64) << 41),
             Err(w) => w as u64,
         }
     }
@@ -805,7 +872,7 @@ def_items! {
     }
     #[cfg(target_arch = "x86_64")] #[inline(always)]
     pub(crate) fn parse_response_short_fast<'b, const SECURE: bool, O: HeaderOut<'b>>(buf: &'b [u8], headers: &mut [MaybeUninit<O::Item>]) -> u64 {
-        if !(16..=76).contains(&buf.len()) { return 0; }
+        if !(16..=76).contains(&buf.len()) || ((read_le_u64(buf, 0) ^ u64::from_le_bytes(*b"HTTP/1.0")) & !(1u64 << 56)) != 0 { return 0; }
         // SAFETY: SSE2 is baseline on x86_64 and `16 <= buf.len() < 32`.
         if buf.len() < 32 { return unsafe { parse_response_short_sse2::<SECURE, O>(buf, headers) }; }
         #[cfg(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))] {
@@ -831,7 +898,7 @@ def_items! {
     define_dispatch! { fn dispatch_parse_response_out_simd<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> { parse_response_tight::<O>, parse_response_avx2::<O>, parse_response_sse42::<O>, parse_response_neon::<O>, scalar_parse_response::<O> } }
     #[inline(always)] pub(crate) fn dispatch_parse_response_simd(buf: &[u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> { dispatch_parse_response_out_simd::<SpanOut>(buf, out, headers) }
     #[inline(always)] pub(crate) fn dispatch_parse_response_out<'b, O: HeaderOut<'b>>(buf: &'b [u8], out: &mut ResponseHead, headers: &mut [MaybeUninit<O::Item>]) -> Result<usize, Error> {
-        #[cfg(target_arch = "x86_64")] if (16..=76).contains(&buf.len()) { let r = parse_response_short_fast::<false, O>(buf, headers); if (r & SHORT_OK_BIT) != 0 { (out.version, out.code, out.reason, out.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0xff) as u32 }, ((r >> 8) & 0xff) as usize); return Ok((r & 0xff) as usize); } }
+        #[cfg(target_arch = "x86_64")] if (16..=76).contains(&buf.len()) { let r = parse_response_short_fast::<false, O>(buf, headers); if (r & SHORT_OK_BIT) != 0 { (out.version, out.code, out.reason, out.count) = (((r >> 26) & 1) as u8, ((r >> 16) & 0x3ff) as u16, Span { off: ((r >> 27) & 0x7f) as u32, len: ((r >> 34) & 0x7f) as u32 }, ((r >> 8) & 0xff) as usize); return Ok((r & 0xff) as usize); } }
         dispatch_parse_response_out_simd::<O>(buf, out, headers)
     }
     #[inline(always)] pub(crate) fn dispatch_parse(buf: &[u8], out: &mut RequestHead, headers: &mut [MaybeUninit<Header>]) -> Result<usize, Error> { dispatch_parse_out::<SpanOut>(buf, out, headers) }
@@ -1220,8 +1287,60 @@ def_items! {
         }
         idx
     }
+    cfg_tier!(avx2 #[target_feature(enable = "avx2")] #[inline] unsafe fn build_header_index_avx2(buf: &[u8], hs: usize, he: usize) -> marbhttp_header_secure::HeaderIndex {
+        let (ptr, vcol, vcr, vlf) = (buf.as_ptr(), _mm256_set1_epi8(b':' as i8), _mm256_set1_epi8(b'\r' as i8), _mm256_set1_epi8(b'\n' as i8));
+        let (mut bs, mut cm, mut em);
+        let (mut pos, mut slot, mut idx) = (hs, 0usize, marbhttp_header_secure::HeaderIndex::empty());
+        macro_rules! refill { ($p:expr) => {{
+            bs = $p.min(he - 32);
+            // SAFETY: `he - hs >= 32` and `bs + 32 <= he <= buf.len()`.
+            let d = unsafe { _mm256_loadu_si256(ptr.add(bs) as *const __m256i) };
+            cm = _mm256_movemask_epi8(_mm256_cmpeq_epi8(d, vcol)) as u32;
+            em = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(d, vcr), _mm256_cmpeq_epi8(d, vlf))) as u32;
+        }}; }
+        refill!(pos);
+        while pos < he {
+            let mut sp = pos;
+            let (at, is_col) = loop {
+                if sp >= bs + 32 { refill!(sp); }
+                let m = (cm | em) >> (sp - bs);
+                if m != 0 { let p = sp + m.trailing_zeros() as usize; break (p, ((cm >> (p - bs)) & 1) != 0); }
+                sp = bs + 32; if sp >= he { return idx; }
+            };
+            let le = if is_col {
+                if let Some(kh) = marbhttp_header_secure::classify_known_header(&buf[pos..at]) { idx.record_slot(kh, slot); }
+                slot += 1;
+                let mut ep = at + 1;
+                loop {
+                    if ep >= he { break he; }
+                    if ep >= bs + 32 { refill!(ep); }
+                    let m = em >> (ep - bs);
+                    if m != 0 { break ep + m.trailing_zeros() as usize; }
+                    ep = bs + 32;
+                }
+            } else { at };
+            pos = advance_eol_idx(buf, le, he);
+        }
+        idx
+    });
     pub(crate) fn build_header_index_simd(buf: &[u8], hs: usize, he: usize) -> marbhttp_header_secure::HeaderIndex {
         if hs >= he || he > buf.len() { return marbhttp_header_secure::HeaderIndex::empty(); }
+        if he - hs >= 32 {
+            macro_rules! call_avx2 { () => {{
+                // SAFETY: caller verified AVX2 support and `he - hs >= 32`.
+                return unsafe { build_header_index_avx2(buf, hs, he) };
+            }}; }
+            simd_cfg_dispatch! {
+                x86_64_avx512: call_avx2!(),
+                x86_64_avx2: call_avx2!(),
+                x86_64_sse42: if feature_bits() & FEAT_AVX2 != 0 { call_avx2!(); },
+                x86_64_none: if feature_bits() & FEAT_AVX2 != 0 { call_avx2!(); },
+                x86_avx2: call_avx2!(),
+                x86_sse42: if feature_bits() & FEAT_AVX2 != 0 { call_avx2!(); },
+                x86_none: if feature_bits() & FEAT_AVX2 != 0 { call_avx2!(); },
+                aarch64: {}, other: {},
+            }
+        }
         build_header_index_swar(buf, hs, he, 0, marbhttp_header_secure::HeaderIndex::empty())
     }
     #[inline(always)] fn has_folded_tail(buf: &[u8], mut pos: usize, he: usize) -> bool {
@@ -1426,6 +1545,45 @@ def_items! {
         let le = find_eol_first_line(sl, vs, he);
         Some((finish_value_span(sl, vs, le), le))
     }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)] fn get_header_sse2_pre(buf: &[u8], hs: usize, he: usize, name: &[u8], (fm0, t0, lf0, lt0): (u8, u8, u8, u8)) -> Option<(Span, usize)> {
+        let (tot, ptr) = (buf.len(), buf.as_ptr());
+        // SAFETY: SSE2 is baseline on x86_64; `bp + 16 <= tot` in main loop and tail check.
+        unsafe {
+            let (lf, fv, tv, mut bp) = (_mm_set1_epi8(10), _mm_set1_epi8(fm0 as i8), _mm_set1_epi8(t0 as i8), hs);
+            macro_rules! chk { ($b:expr, $c:expr) => { check_candidates_inline!(false, buf, $b, $c, he, name, lf0, lt0, |v0| { let vs = trim_leading_ows(buf, v0, he); let le = find_eol_first_line(buf, vs, he); return Some((finish_value_span(buf, vs, le), le)); }); }; }
+            while bp + 16 <= he {
+                let d = _mm_loadu_si128(ptr.add(bp).cast());
+                let fm = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(d, fv), tv)) as u16;
+                if fm != 0 {
+                    let eolm = _mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u16;
+                    let pe = if bp > hs { (buf[bp - 1] == b'\n') as u16 } else { 0 };
+                    let cand = ((eolm << 1) | pe) & fm;
+                    if cand != 0 { chk!(bp, cand); }
+                }
+                bp += 16;
+            }
+            get_header_tail_check!(16, u16, buf, bp, hs, he, tot, |at| _mm_loadu_si128(ptr.add(at).cast()), |d| _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(d, fv), tv)) as u16, |d| _mm_movemask_epi8(_mm_cmpeq_epi8(d, lf)) as u16, |b, c| chk!(b, c));
+        }
+        None
+    }
+    #[inline(always)] pub(crate) fn next_header_match(buf: &[u8], pos: usize, end: usize, name: &[u8], pre: (u8, u8, u8, u8)) -> Option<(Span, usize)> {
+        if let Some(m) = first_line_match_fast::<false>(buf, pos, end, name) { return Some(m); }
+        #[cfg(target_arch = "x86_64")]
+        if !name.is_empty() && buf.len() >= 16 {
+            #[cfg(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))]
+            if end - pos >= 64 && buf.len() >= 32 {
+                // SAFETY: AVX2 is enabled at compile time and `buf.len() >= 32`.
+                return unsafe { get_header_avx2::<false>(buf, pos, end, name) };
+            }
+            #[cfg(not(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2")))]
+            if end - pos < 256 { return get_header_sse2_pre(buf, pos, end, name, pre); }
+            #[cfg(all(target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))]
+            return get_header_sse2_pre(buf, pos, end, name, pre);
+        }
+        #[cfg(not(target_arch = "x86_64"))] let _ = pre;
+        get_header_slow::<false>(buf, pos, end, name)
+    }
     #[inline(never)] pub(crate) fn get_header_slow<const CHK: bool>(buf: &[u8], hs: usize, he: usize, name: &[u8]) -> Option<(Span, usize)> {
         if name.is_empty() { return get_header_swar::<CHK>(buf, hs, he, name); }
         // SAFETY: `dispatch_simd!` checks CPU feature availability and `buf.len() >= 64/32/16`; `name` is non-empty.
@@ -1584,18 +1742,52 @@ def_items! {
         let port = if hl == len { None } else if s[hl] == b':' { _parse_port_tail(s, hl + 1, false)?.0 } else { return None };
         Some(marbhttp_header_secure::uri::Authority { host: Span { off: base_off, len: hl as u32 }, port, kind })
     }
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub(crate) enum PathScanResult { Clean, NeedsNorm(usize), HasNul }
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub(crate) enum PathScanResult { Clean(usize), NeedsNorm(usize, usize), HasNul }
     #[inline(always)] fn scan_path_impl<const NORM: bool>(path: &[u8]) -> PathScanResult {
-        let mut prev_sl = false;
-        for (i, &b) in path.iter().enumerate() {
-            if b == 0 { return PathScanResult::HasNul; }
-            if b == b'%' { return PathScanResult::NeedsNorm(i); }
-            if NORM {
-                if b == b'/' { if prev_sl { return PathScanResult::NeedsNorm(i); } prev_sl = true; }
-                else { if prev_sl && b == b'.' && match path.get(i + 1) { None | Some(b'/') => true, Some(b'.') => matches!(path.get(i + 2), None | Some(b'/')), _ => false } { return PathScanResult::NeedsNorm(i); } prev_sl = false; }
+        let (len, mut i, mut prev_sl, mut slashes) = (path.len(), 0usize, false, 0usize);
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 {
+            // SAFETY: SSE2 is baseline on x86_64; `i + 16 <= len` guarantees 16-byte loads are in bounds.
+            unsafe {
+                let (vz, vp, vsl, vdot) = (_mm_setzero_si128(), _mm_set1_epi8(b'%' as i8), _mm_set1_epi8(b'/' as i8), _mm_set1_epi8(b'.' as i8));
+                while i + 16 <= len {
+                    let d = _mm_loadu_si128(path.as_ptr().add(i).cast());
+                    let stop = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(d, vz), _mm_cmpeq_epi8(d, vp))) as u32;
+                    if NORM {
+                        let sl = _mm_movemask_epi8(_mm_cmpeq_epi8(d, vsl)) as u32;
+                        let dot = _mm_movemask_epi8(_mm_cmpeq_epi8(d, vdot)) as u32;
+                        let ps = u32::from(prev_sl);
+                        if (stop | (sl & (sl << 1)) | (ps & sl) | (dot & (sl << 1)) | (ps & dot)) == 0 {
+                            slashes += sl.count_ones() as usize;
+                            prev_sl = (sl >> 15) != 0;
+                            i += 16; continue;
+                        }
+                    } else if stop == 0 { i += 16; continue; }
+                    let end = i + 16;
+                    while i < end {
+                        let b = path[i];
+                        if b == 0 { return PathScanResult::HasNul; }
+                        if b == b'%' { return PathScanResult::NeedsNorm(i, slashes); }
+                        if NORM {
+                            if b == b'/' { if prev_sl { return PathScanResult::NeedsNorm(i, slashes); } slashes += 1; prev_sl = true; }
+                            else { if prev_sl && b == b'.' && match path.get(i + 1) { None | Some(b'/') => true, Some(b'.') => matches!(path.get(i + 2), None | Some(b'/')), _ => false } { return PathScanResult::NeedsNorm(i, slashes); } prev_sl = false; }
+                        }
+                        i += 1;
+                    }
+                }
             }
         }
-        PathScanResult::Clean
+        while i < len {
+            let b = path[i];
+            if b == 0 { return PathScanResult::HasNul; }
+            if b == b'%' { return PathScanResult::NeedsNorm(i, slashes); }
+            if NORM {
+                if b == b'/' { if prev_sl { return PathScanResult::NeedsNorm(i, slashes); } slashes += 1; prev_sl = true; }
+                else { if prev_sl && b == b'.' && match path.get(i + 1) { None | Some(b'/') => true, Some(b'.') => matches!(path.get(i + 2), None | Some(b'/')), _ => false } { return PathScanResult::NeedsNorm(i, slashes); } prev_sl = false; }
+            }
+            i += 1;
+        }
+        PathScanResult::Clean(slashes)
     }
     #[inline(always)] pub(crate) fn scan_percent_or_nul(input: &[u8]) -> PathScanResult { scan_path_impl::<false>(input) }
     #[inline(always)] pub(crate) fn scan_path_fast(path: &[u8]) -> PathScanResult { scan_path_impl::<true>(path) }

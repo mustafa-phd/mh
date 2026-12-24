@@ -293,14 +293,26 @@ pub mod range {
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
         pub(crate) const DEC_PAIRS_128: [[u8; 2]; 128] = { let (mut t, mut i) = ([*b"00"; 128], 0usize); while i < 100 { t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]; i += 1; } t };
         const POW10: [u64; 20] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000];
-        #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
-            let t = ((63 - (v | 1).leading_zeros() as usize) * 1233) >> 12; let n = t + 1 + usize::from(v >= POW10[t + 1]);
-            let (out, mut k) = (dst.get_mut(..n)?, n);
-            while v >= 100 { let p = DEC_PAIRS_128[((v % 100) as usize) & 127]; v /= 100; k -= 2; (out[k], out[k + 1]) = (p[0], p[1]); }
-            if v >= 10 { let p = DEC_PAIRS_128[(v as usize) & 127]; (out[0], out[1]) = (p[0], p[1]); } else { out[0] = b'0' + v as u8; }
-            Some(n)
+        #[inline(always)] fn dec_len(v: u64) -> usize {
+            let t = ((63 - (v | 1).leading_zeros() as usize) * 1233) >> 12;
+            t + 1 + usize::from(v >= POW10[t + 1])
         }
-        #[inline(always)] fn write_bytes(src: &[u8], dst: &mut [u8]) -> Option<usize> { (dst.len() >= src.len()).then(|| { dst[..src.len()].copy_from_slice(src); src.len() }) }
+        #[inline(always)] unsafe fn write_u64_dec_ptr(mut v: u64, out: *mut u8, mut k: usize) {
+            while v >= 100 {
+                let p = DEC_PAIRS_128[((v % 100) as usize) & 127];
+                v /= 100; k -= 2;
+                // SAFETY: caller guarantees `out..out.add(dec_len(v_init))` is writable and `k >= 2` while `v >= 100`.
+                unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), out.add(k), 2); }
+            }
+            if v >= 10 {
+                let p = DEC_PAIRS_128[(v as usize) & 127];
+                // SAFETY: `v >= 10` implies `dec_len(v_init) >= 2`, so `out..out.add(2)` is writable.
+                unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), out, 2); }
+            } else {
+                // SAFETY: `dec_len(v_init) >= 1`, so `out` is writable.
+                unsafe { *out = b'0' + v as u8; }
+            }
+        }
         impl ContentRange {
             #[doc = "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`."] #[inline] pub const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self { Self::Bytes { start: range.start, end: range.end, complete_len } }
             #[doc = "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)."] #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
@@ -309,13 +321,37 @@ pub mod range {
             #[doc = "Formats this `Content-Range` value into `buf` without allocation, returning `None` if `self` has invalid bounds or `buf` is too small."]
             #[inline] pub fn format_into<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
                 if !self.is_valid() { return None; }
-                let mut n = write_bytes(b"bytes ", buf)?;
-                match *self {
-                    Self::Bytes { start, end, complete_len } => { n += write_u64_dec(start, &mut buf[n..])?; n += write_bytes(b"-", &mut buf[n..])?; n += write_u64_dec(end, &mut buf[n..])?; n += write_bytes(b"/", &mut buf[n..])?; n += if let Some(len) = complete_len { write_u64_dec(len, &mut buf[n..])? } else { write_bytes(b"*", &mut buf[n..])? }; }
-                    Self::Unsatisfied { complete_len } => { n += write_bytes(b"*/", &mut buf[n..])?; n += write_u64_dec(complete_len, &mut buf[n..])?; }
-                }
-                // SAFETY: `buf[..n]` contains only ASCII literals ("bytes ", "-", "/", "*") and decimal digits ('0'..='9').
-                Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) })
+                let p = buf.as_mut_ptr();
+                let n = match *self {
+                    Self::Bytes { start, end, complete_len } => {
+                        let (ls, le, ll) = (dec_len(start), dec_len(end), complete_len.map_or(1, dec_len));
+                        let total = 8 + ls + le + ll;
+                        if buf.len() < total { return None; }
+                        // SAFETY: `buf.len() >= total == 8 + ls + le + ll`, so every write below is within `buf[..total]`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(b"bytes ".as_ptr(), p, 6);
+                            write_u64_dec_ptr(start, p.add(6), ls);
+                            *p.add(6 + ls) = b'-';
+                            write_u64_dec_ptr(end, p.add(7 + ls), le);
+                            *p.add(7 + ls + le) = b'/';
+                            if let Some(len) = complete_len { write_u64_dec_ptr(len, p.add(8 + ls + le), ll); } else { *p.add(8 + ls + le) = b'*'; }
+                        }
+                        total
+                    }
+                    Self::Unsatisfied { complete_len } => {
+                        let ll = dec_len(complete_len);
+                        let total = 8 + ll;
+                        if buf.len() < total { return None; }
+                        // SAFETY: `buf.len() >= total == 8 + ll`, so every write below is within `buf[..total]`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(b"bytes */".as_ptr(), p, 8);
+                            write_u64_dec_ptr(complete_len, p.add(8), ll);
+                        }
+                        total
+                    }
+                };
+                // SAFETY: `n <= buf.len()` and `buf[..n]` contains only ASCII literals ("bytes ", "-", "/", "*") and decimal digits ('0'..='9').
+                Some(unsafe { crate::simd::ascii_str_unchecked(core::slice::from_raw_parts(p, n)) })
             }
         }
         impl fmt::Display for ContentRange { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { if !self.is_valid() { return Err(fmt::Error); } match *self { Self::Bytes { start, end, complete_len: Some(len) } => write!(f, "bytes {start}-{end}/{len}"), Self::Bytes { start, end, complete_len: None } => write!(f, "bytes {start}-{end}/*"), Self::Unsatisfied { complete_len } => write!(f, "bytes */{complete_len}") } } }
@@ -338,7 +374,24 @@ pub mod range {
             Ok((val, i))
         }
         #[inline(always)] pub(crate) fn swar_dec4_le(d: u32) -> u64 { let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff; (t.wrapping_mul(0x0064_0001) >> 16) as u64 }
-        #[inline(always)] fn parse_digits(b: &[u8], i: usize) -> Result<(u64, usize), RangeError> { parse_digits_slow(b, i, 0, true) }
+        #[cfg(target_arch = "x86_64")] #[inline(always)] pub(crate) fn swar_dec8_le(d: u64) -> u64 {
+            let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff_00ff_00ff;
+            let q = (t.wrapping_mul(0x0064_0001) >> 16) & 0x0000_ffff_0000_ffff;
+            q.wrapping_mul(0x0000_2710_0000_0001) >> 32
+        }
+        #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
+            let (len, start, mut val) = (b.len(), i, 0u64);
+            let lim = len.min(i + 18);
+            while i < lim {
+                let d = b[i].wrapping_sub(b'0');
+                if d > 9 { break; }
+                val = val * 10 + d as u64;
+                i += 1;
+            }
+            if i == lim && i < len && b[i].is_ascii_digit() { return parse_digits_slow(b, i, val, false); }
+            ensure!(i > start, RangeError::InvalidSyntax);
+            Ok((val, i))
+        }
         #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool { (u32::from_le_bytes(p[..4].try_into().unwrap()) | 0x2020_2020) == u32::from_le_bytes(*b"byte") && (p[4] | 0x20) == b's' }
         #[inline(always)] fn parse_prefix(input: &[u8]) -> Result<usize, RangeError> {
             let i = skip_ows(input, 0); let p = input.get(i..i + 6).ok_or(RangeError::InvalidUnit)?;
@@ -606,8 +659,14 @@ pub mod cond {
             parse_delta_seconds_long(b)
         }
         #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], i: usize) -> Result<(&[u8], usize), CondError> { let end = crate::simd::scan_quoted_string_end(input, i).ok_or(CondError::InvalidCacheControl)?; Ok((&input[i..end], end + 1)) }
-        #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { crate::simd::read_le_u64(b, off) | 0x2020_2020_2020_2020 }
-        #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 { crate::simd::read_le_u32(b, off) | 0x2020_2020 }
+        #[inline(always)] unsafe fn lo_u64(b: &[u8], off: usize) -> u64 {
+            // SAFETY: caller verified `off + 8 <= b.len()` via `match name.len()`.
+            unsafe { core::ptr::read_unaligned(b.as_ptr().add(off).cast::<u64>()) }.to_le() | 0x2020_2020_2020_2020
+        }
+        #[inline(always)] unsafe fn lo_u32(b: &[u8], off: usize) -> u32 {
+            // SAFETY: caller verified `off + 4 <= b.len()` via `match name.len()`.
+            unsafe { core::ptr::read_unaligned(b.as_ptr().add(off).cast::<u32>()) }.to_le() | 0x2020_2020
+        }
         #[inline(always)] fn scan_cc_val(input: &[u8], mut i: usize) -> Result<(Option<u32>, bool, usize), CondError> {
             let len = input.len(); ensure!(i < len, CondError::InvalidCacheControl);
             if input[i] == b'"' { let (q, ni) = parse_cc_quoted(input, i + 1)?; return Ok((parse_delta_seconds(q), true, ni)); }
@@ -621,8 +680,7 @@ pub mod cond {
         pub fn parse_cache_control(input: &[u8]) -> Result<CacheControl, CondError> {
             const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) }
             const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
-            let (mut flags, mut i, len) = (0u16, 0usize, input.len());
-            let (mut max_age, mut s_maxage, mut max_stale, mut min_fresh, mut swr, mut sie) = (None, None, None, None, None, None);
+            let (mut cc, mut i, len) = (CacheControl::default(), 0usize, input.len());
             while i < len {
                 i = crate::skip_ows_sep(input, i, b',');
                 if i >= len { break; }
@@ -631,20 +689,23 @@ pub mod cond {
                 let (num_val, has_val) = if i < len && input[i] == b'=' { let (nv, hv, ni) = scan_cc_val(input, i + 1)?; i = ni; (nv, hv) } else { (None, false) };
                 i = crate::skip_ows(input, i);
                 if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
-                match name.len() {
-                    6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => flags |= CC_PUBLIC,
-                    7 => match (lo_u32(name, 0), lo_u32(name, 3)) { (a, b) if a == w4(b"priv") && b == w4(b"vate") => flags |= CC_PRIVATE, (a, b) if a == w4(b"max-") && b == w4(b"-age") => { if let Some(d) = num_val { max_age = Some(d); } } _ => {} }
-                    8 => match lo_u64(name, 0) { x if x == w8(b"no-cache") => flags |= CC_NO_CACHE, x if x == w8(b"no-store") => flags |= CC_NO_STORE, x if x == w8(b"s-maxage") => { if let Some(d) = num_val { s_maxage = Some(d); } } _ => {} }
-                    9 => match (lo_u64(name, 0), name[8] | 0x20) { (w0, b'e') if w0 == w8(b"immutabl") => flags |= CC_IMMUTABLE, (w0, b'h') if w0 == w8(b"min-fres") => { if let Some(d) = num_val { min_fresh = Some(d); } } (w0, b'e') if w0 == w8(b"max-stal") => { flags |= CC_MAX_STALE; if has_val { if let Some(d) = num_val { max_stale = Some(d); } } else { max_stale = None; } } _ => {} }
-                    12 if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") => flags |= CC_NO_TRANSFORM,
-                    14 => match (lo_u64(name, 0), lo_u64(name, 6)) { (w0, w1) if w0 == w8(b"only-if-") && w1 == w8(b"f-cached") => flags |= CC_ONLY_IF_CACHED, (w0, w1) if w0 == w8(b"stale-if") && w1 == w8(b"if-error") => { if let Some(d) = num_val { sie = Some(d); } } _ => {} }
-                    15 => match (lo_u64(name, 0), lo_u64(name, 7)) { (w0, w1) if w0 == w8(b"must-rev") && w1 == w8(b"validate") => flags |= CC_MUST_REVALIDATE, (w0, w1) if w0 == w8(b"must-und") && w1 == w8(b"derstand") => flags |= CC_MUST_UNDERSTAND, _ => {} }
-                    16 if lo_u64(name, 0) == w8(b"proxy-re") && lo_u64(name, 8) == w8(b"validate") => flags |= CC_PROXY_REVALIDATE,
-                    22 if lo_u64(name, 0) == w8(b"stale-wh") && lo_u64(name, 8) == w8(b"ile-reva") && lo_u64(name, 14) == w8(b"validate") => { if let Some(d) = num_val { swr = Some(d); } }
-                    _ => {}
+                // SAFETY: every `lo_u32`/`lo_u64` call below is guarded by its exact `name.len()` arm.
+                unsafe {
+                    match name.len() {
+                        6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => cc.flags |= CC_PUBLIC,
+                        7 => match (lo_u32(name, 0), lo_u32(name, 3)) { (a, b) if a == w4(b"priv") && b == w4(b"vate") => cc.flags |= CC_PRIVATE, (a, b) if a == w4(b"max-") && b == w4(b"-age") => { if let Some(d) = num_val { cc.max_age = Some(d); } } _ => {} }
+                        8 => match lo_u64(name, 0) { x if x == w8(b"no-cache") => cc.flags |= CC_NO_CACHE, x if x == w8(b"no-store") => cc.flags |= CC_NO_STORE, x if x == w8(b"s-maxage") => { if let Some(d) = num_val { cc.s_maxage = Some(d); } } _ => {} }
+                        9 => match (lo_u64(name, 0), name[8] | 0x20) { (w0, b'e') if w0 == w8(b"immutabl") => cc.flags |= CC_IMMUTABLE, (w0, b'h') if w0 == w8(b"min-fres") => { if let Some(d) = num_val { cc.min_fresh = Some(d); } } (w0, b'e') if w0 == w8(b"max-stal") => { cc.flags |= CC_MAX_STALE; if has_val { if let Some(d) = num_val { cc.max_stale = Some(d); } } else { cc.max_stale = None; } } _ => {} }
+                        12 if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") => cc.flags |= CC_NO_TRANSFORM,
+                        14 => match (lo_u64(name, 0), lo_u64(name, 6)) { (w0, w1) if w0 == w8(b"only-if-") && w1 == w8(b"f-cached") => cc.flags |= CC_ONLY_IF_CACHED, (w0, w1) if w0 == w8(b"stale-if") && w1 == w8(b"if-error") => { if let Some(d) = num_val { cc.stale_if_error = Some(d); } } _ => {} }
+                        15 => match (lo_u64(name, 0), lo_u64(name, 7)) { (w0, w1) if w0 == w8(b"must-rev") && w1 == w8(b"validate") => cc.flags |= CC_MUST_REVALIDATE, (w0, w1) if w0 == w8(b"must-und") && w1 == w8(b"derstand") => cc.flags |= CC_MUST_UNDERSTAND, _ => {} }
+                        16 if lo_u64(name, 0) == w8(b"proxy-re") && lo_u64(name, 8) == w8(b"validate") => cc.flags |= CC_PROXY_REVALIDATE,
+                        22 if lo_u64(name, 0) == w8(b"stale-wh") && lo_u64(name, 8) == w8(b"ile-reva") && lo_u64(name, 14) == w8(b"validate") => { if let Some(d) = num_val { cc.stale_while_revalidate = Some(d); } }
+                        _ => {}
+                    }
                 }
             }
-            Ok(CacheControl { flags, max_age, s_maxage, max_stale, min_fresh, stale_while_revalidate: swr, stale_if_error: sie })
+            Ok(cc)
         }
     }
 }
@@ -676,7 +737,7 @@ pub mod uri {
             #[doc = "Returns `true` if the fast path returned a zero-copy borrow of the original input."] #[inline(always)] pub const fn is_borrowed(&self) -> bool { matches!(*self, Self::Borrowed(_)) }
         }
         #[doc = "Fast SWAR/SSE2 check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
-        #[inline] pub fn is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && crate::simd::scan_path_fast(path) == crate::simd::PathScanResult::Clean }
+        #[inline] pub fn is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && matches!(crate::simd::scan_path_fast(path), crate::simd::PathScanResult::Clean(_)) }
         #[inline(always)] fn map_norm_err(e: UriNormalizeError) -> PathNormError {
             match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep, _ => PathNormError::InvalidPath }
         }
@@ -688,18 +749,31 @@ pub mod uri {
         }
         #[doc = "Percent-decodes `input` with a zero-copy SWAR/SSE2 fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."]
         #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            match crate::simd::scan_percent_or_nul(input) { crate::simd::PathScanResult::Clean => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm(p) => percent_decode_slow(input, p, out) }
+            match crate::simd::scan_percent_or_nul(input) { crate::simd::PathScanResult::Clean(_) => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm(p, _) => percent_decode_slow(input, p, out) }
         }
-        #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+        #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], dirty: usize, slashes: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            let cut = input[..dirty].iter().rposition(|&b| b == b'/').unwrap_or(0);
+            let prefix_segs = slashes.saturating_sub(1);
+            if cut > 0 && out.len() >= cut && prefix_segs + (input.len() - cut) / 2 <= MAX_NORMALIZE_DEPTH {
+                match marbhttp_header_secure::uri::_normalize_path_slice_slow(&input[cut..], &mut out[cut..]) {
+                    Ok(tail) => { let n = cut + tail.len(); out[..cut].copy_from_slice(&input[..cut]); return Ok(NormalizedPath::Normalized(&out[..n])); }
+                    Err(UriNormalizeError::PathTraversal | UriNormalizeError::BufferTooSmall) => {}
+                    Err(e) => return Err(map_norm_err(e)),
+                }
+            }
             marbhttp_header_secure::uri::_normalize_path_slice_slow(input, out).map(NormalizedPath::Normalized).map_err(map_norm_err)
         }
         #[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) with a zero-copy SWAR/SSE2 fast path."]
         #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
             crate::ensure!(!input.is_empty(), PathNormError::Empty); crate::ensure!(input[0] == b'/', PathNormError::InvalidPath);
             match crate::simd::scan_path_fast(input) {
-                crate::simd::PathScanResult::Clean => { if input.len() > MAX_NORMALIZE_DEPTH * 2 { let segs = input.iter().filter(|&&b| b == b'/').count().saturating_sub(usize::from(input.last() == Some(&b'/'))); crate::ensure!(segs <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); } Ok(NormalizedPath::Borrowed(input)) }
+                crate::simd::PathScanResult::Clean(slashes) => {
+                    let segs = slashes.saturating_sub(usize::from(input.last() == Some(&b'/')));
+                    crate::ensure!(segs <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep);
+                    Ok(NormalizedPath::Borrowed(input))
+                }
                 crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul),
-                crate::simd::PathScanResult::NeedsNorm(_) => normalize_path_slow(input, out),
+                crate::simd::PathScanResult::NeedsNorm(dirty, slashes) => normalize_path_slow(input, dirty, slashes, out),
             }
         }
     }
