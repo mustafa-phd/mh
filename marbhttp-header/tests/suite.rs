@@ -609,6 +609,12 @@ def_items! {
         assert_eq!(ridx.get(KnownHeader::ContentType, resp_raw, resp.headers_slice()), Some(b"application/json".as_slice()));
         assert_eq!(ridx.get(KnownHeader::ETag, resp_raw, resp.headers_slice()), Some(b"\"v1\"".as_slice()));
         assert_eq!(ridx.get_all(KnownHeader::SetCookie, resp_raw, resp.headers_slice()).collect::<Vec<_>>(), vec![b"s=1".as_slice(), b"s=2"]);
+        for &kh in &KnownHeader::ALL {
+            assert_eq!(req.get_indexed(raw, &idx, kh), req.get_header(raw, kh.as_bytes()));
+            assert_eq!(req.get_all_indexed(raw, &idx, kh).collect::<Vec<_>>(), req.get_all(raw, kh.as_bytes()).collect::<Vec<_>>());
+            assert_eq!(resp.get_indexed(resp_raw, &ridx, kh), resp.get_header(resp_raw, kh.as_bytes()));
+            assert_eq!(resp.get_all_indexed(resp_raw, &ridx, kh).collect::<Vec<_>>(), resp.get_all(resp_raw, kh.as_bytes()).collect::<Vec<_>>());
+        }
 
         // 3. >254 slots equivalence between HeaderIndex and get_header_in / get_headers_in
         let mut big_raw = b"GET / HTTP/1.1\r\nHost: a.com\r\nCookie: c0\r\n".to_vec();
@@ -634,7 +640,9 @@ def_items! {
         assert_eq!(lhdrs.len(), req.count);
         for &kh in &KnownHeader::ALL {
             assert_eq!(lidx2.get(kh, raw, lhdrs), get_header_in(req.headers_slice(), raw, kh.as_bytes()));
-            assert_eq!(lhead.get_indexed(raw, &lidx2, lhdrs, kh).map(|s| s.as_slice(raw)), lazy::get_header(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)));
+            let exp_val = lazy::get_header(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw));
+            assert_eq!(lhead.get_indexed(raw, &lidx2, lhdrs, kh), exp_val);
+            assert_eq!(lhead.get_indexed_span(raw, &lidx2, lhdrs, kh).map(|s| s.as_slice(raw)), exp_val);
             let l_all: Vec<_> = lhead.get_all_indexed(raw, &lidx2, lhdrs, kh).collect();
             let raw_all: Vec<_> = lazy::get_all(raw, &lhead, kh.as_bytes()).map(|s| s.as_slice(raw)).collect();
             assert_eq!(l_all, raw_all);
@@ -1247,5 +1255,104 @@ def_items! {
                 match parse_cache_control(&cc_buf) { Ok(cc) => assert_eq!(cc.max_age, None), Err(e) => assert_eq!(e, CondError::InvalidCacheControl) }
             }
         }
+    }
+
+    #[test]
+    fn uri_fast_path_rfc3986_equivalence_and_edge_cases() {
+        use marbhttp_header::uri as fast_uri;
+        use marbhttp_header_secure::uri as ref_uri;
+
+        let targets: &[&[u8]] = &[
+            b"/",
+            b"/v1/items/42?sort=desc&limit=50",
+            b"/empty?",
+            b"/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t?k1=v1&k2=v2&k3=v3",
+            b"/pct/%2F%3F?x=%20&y=1",
+            b"/browser/[brackets]?a=b|c",
+            b"//double-slash",
+            b"/bad\x00path",
+            b"/bad<angle>",
+            b"https://api.example.com:8443/v1/items?a=1&b=2",
+            b"http://example.com",
+            b"http://example.com/",
+            b"http://example.com?",
+            b"http://example.com?q=1",
+            b"http://example.com:/path?x=1",
+            b"https://sub.domain.example.co.uk:65535/a/b/c/d/e/f/g/h/i/j?k=v&z=9",
+            b"https://very-long-subdomain-name-over-16-bytes.example.com:443/api/v2?ok=1",
+            b"https://a234567890123456.example.com/16byte-label-boundary",
+            b"http://127.0.0.1:8080/health",
+            b"http://example.com./trailing-dot",
+            b"HTTP://UPPER.EXAMPLE.COM:80/test",
+            b"ws://socket.example.com:9000/chat?room=1",
+            b"http://[2001:db8::1]:8080/health?check=full",
+            b"https://[::1]/",
+            b"http://[::]:80/root",
+            b"http://[::1]:65535?only=query",
+            b"http://[::1]:/empty-port",
+            b"http://[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:443/full-ipv6",
+            b"http://[2001:db8::]/trailing-dc",
+            b"http://[::ffff:192.0.2.1]:8080/v4-mapped",
+            b"http://[::1]",
+            b"example.com:443",
+            b"[2001:db8::1]:443",
+            b"*",
+            // Invalid cases
+            b"",
+            b"http://",
+            b"http:///no-host",
+            b"http://:80/no-host",
+            b"http://.leading.dot/x",
+            b"http://double..dot/x",
+            b"http://bad_host/x",
+            b"http://user@example.com/x",
+            b"http://example.com:65536/overflow",
+            b"http://example.com:999999/too-long",
+            b"http://example.com:80:90/two-colons",
+            b"http://example.com:80a/bad-port",
+            b"http://example.com#frag",
+            b"http://[::1]:65536/overflow",
+            b"http://[:1]/single-leading-colon",
+            b"http://[1:]/single-trailing-colon",
+            b"http://[:::]/triple-colon",
+            b"http://[1::2::3]/double-dc",
+            b"http://[12345::1]/five-hex",
+            b"http://[1:2:3:4:5:6:7]/seven-groups",
+            b"http://[1:2:3:4:5:6:7:8:9]/nine-groups",
+            b"http://[1:2:3:4:5:6:7::8]/eight-with-dc",
+            b"http://[unclosed/path",
+            b"http://[]/empty-brackets",
+            b"http://[::1]junk/after-bracket",
+            b"http://foo.123/numeric-tld",
+        ];
+
+        for &raw in targets {
+            assert_eq!(fast_uri::parse_target_bytes(raw), ref_uri::parse_target_bytes(raw), "strict mismatch for {:?}", core::str::from_utf8(raw));
+            let sp = Span { off: 0, len: raw.len() as u32 };
+            assert_eq!(fast_uri::parse_target_with_browser(raw, sp, true), ref_uri::parse_target_with_browser(raw, sp, true), "browser mismatch for {:?}", core::str::from_utf8(raw));
+            assert_eq!(fast_uri::parse_path_and_query(raw, sp), ref_uri::parse_path_and_query(raw, sp), "pq mismatch for {:?}", core::str::from_utf8(raw));
+            // Non-zero span offset equivalence
+            let mut padded = b"GET ".to_vec();
+            padded.extend_from_slice(raw);
+            padded.extend_from_slice(b" HTTP/1.1\r\n");
+            let off_sp = Span { off: 4, len: raw.len() as u32 };
+            assert_eq!(fast_uri::parse_target(&padded, off_sp), ref_uri::parse_target(&padded, off_sp), "offset mismatch for {:?}", core::str::from_utf8(raw));
+        }
+
+        // Authority equivalence
+        let auths: &[&[u8]] = &[
+            b"api.example.com:8443", b"example.com", b"example.com:", b"sub.domain.example.co.uk:65535",
+            b"[2001:db8::1]:8080", b"[::1]", b"[::]:80", b"[2001:0db8:85a3:0000:0000:8a2e:0370:7334]",
+            b"[::ffff:192.0.2.1]:443", b"127.0.0.1:80", b"", b"bad_host", b"example.com:65536", b"[:::]:80", b"[::1]x", b"example.com/slash",
+        ];
+        for &a in auths {
+            assert_eq!(fast_uri::parse_authority_bytes(a), ref_uri::parse_authority_bytes(a), "auth mismatch for {:?}", core::str::from_utf8(a));
+        }
+
+        // Out-of-bounds span returns Parse(Invalid) identically
+        let oob = Span { off: 10, len: 5 };
+        assert_eq!(fast_uri::parse_target(b"short", oob), ref_uri::parse_target(b"short", oob));
+        assert_eq!(fast_uri::parse_authority(b"short", oob), ref_uri::parse_authority(b"short", oob));
+        assert_eq!(fast_uri::parse_path_and_query(b"short", oob), ref_uri::parse_path_and_query(b"short", oob));
     }
 }

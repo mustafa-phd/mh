@@ -39,7 +39,8 @@ use crate::def_items;
 def_items! {
     use crate::{def_err_enum, ensure};
     use core::{fmt, mem::MaybeUninit};
-    pub use marbhttp_header_secure::{classify_known_header, uri, Header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader, Span};
+    pub use crate::uri;
+    pub use marbhttp_header_secure::{classify_known_header, Header, HeaderIndex, IndexedHeaderValuesIter, KnownHeader, Span};
     const MAX_HEADERS: usize = 48;
     macro_rules! def_msg_types {
         ($H:ident, $C:ident, $Alias:ident, $reset:ident, $reset_h:ident, ($($fdoc:literal, $f:ident : $ty:ty = $def:expr),*), ($($sl:ident : $sf:ident),*)) => {
@@ -75,6 +76,10 @@ def_items! {
                 #[inline] pub fn headers_all<'a, 'n>(&'a self, buf: &'a [u8], name: &'n [u8]) -> HeaderValuesIter<'a, 'n> { self.get_all(buf, name) }
                 /// Builds a stack-allocated O(1) [`HeaderIndex`] over the parsed headers referencing `buf`.
                 #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { HeaderIndex::from_headers(buf, self.headers_slice()) }
+                /// Looks up the first value of `header` in O(1) using a prebuilt [`HeaderIndex`] from [`Self::header_index`].
+                #[inline] pub fn get_indexed<'a>(&self, buf: &'a [u8], index: &HeaderIndex, header: KnownHeader) -> Option<&'a [u8]> { index.get(header, buf, self.headers_slice()) }
+                /// Iterates over all values of `header` in O(1) using a prebuilt [`HeaderIndex`] from [`Self::header_index`].
+                #[inline] pub fn get_all_indexed<'a>(&'a self, buf: &'a [u8], index: &HeaderIndex, header: KnownHeader) -> IndexedHeaderValuesIter<'a> { index.get_all(header, buf, self.headers_slice()) }
                 /// Returns `(name, value)` byte slices for active header `i`, panicking if `i >= self.count`.
                 pub fn header_slice<'a>(&self, buf: &'a [u8], i: usize) -> (&'a [u8], &'a [u8]) { let h = self.headers[..self.count][i]; (h.name.as_slice(buf), h.value.as_slice(buf)) }
                 /// Checked variant of [`Self::header_slice`] returning `None` if `i >= self.count` or spans are out of bounds.
