@@ -147,9 +147,10 @@ compact_items! {
     }
 
     /// Single-pass O(1) length/prefix framing classifier: inspects each header name at most once.
-    #[inline] fn framing_from_secure_pairs<'a>(headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, response_status: Option<u16>, require_host: bool, default: SF, max_cl: u64, cfg: &SC) -> R<SF> {
+    #[inline] fn framing_from_secure_pairs<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, response_status: Option<u16>, require_host: bool, default: SF, max_cl: u64, cfg: &SC) -> R<SF> {
         let (mut cl, mut te_seen, mut is_chunked, mut host_seen) = (None, false, false, false);
-        for (name, val) in headers {
+        for h in headers {
+            let (name, val) = h.into_header_pair();
             bail_if!(name.len() > 256 || val.len() > 8192 || !value_control_free(val), SE::FramingConflict);
             let has_us = validate_token_name(name).ok_or(SE::FramingConflict)?;
             if has_us { bail_if!(cfg.strict_no_underscores || matches_obfuscated(name, FRAMING_HEADERS), SE::FramingConflict); continue; }
@@ -323,12 +324,12 @@ pub_fns!(
     framing_from_secure_response(cl: Option<u64>, ch: bool, st: u16, m: RM) -> R<SF> => decide_response_framing(cl, ch, st, m);
     /// Decides secure response body framing from a validated [`SecureResponseOutcome`](marbhttp_header_secure::SecureResponseOutcome) and originating [`RequestMethod`].
     framing_from_secure_response_outcome(o: &SRO, m: RM) -> R<SF> => framing_from_secure_response(o.content_length, o.is_chunked, o.code, m);
-    /// Decides secure body framing from raw `(name, value)` header pairs under `cfg`.
-    framing_from_secure_headers['a](headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, default: SF, cfg: &SC) -> R<SF> => framing_from_secure_pairs(headers, version, None, false, default, cfg.max_body, cfg);
-    /// Decides secure request body framing from raw `(name, value)` header pairs under `cfg`.
-    framing_from_secure_request_headers['a](headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, cfg: &SC) -> R<SF> => framing_from_secure_pairs(headers, version, None, true, SF::NoBody, cfg.max_body, cfg);
-    /// Decides secure response body framing from raw `(name, value)` header pairs under `cfg`.
-    framing_from_secure_response_headers['a](headers: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> => {
+    /// Decides secure body framing from header pairs (`&[Header]` or `(name, value)` iterators) under `cfg`.
+    framing_from_secure_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, default: SF, cfg: &SC) -> R<SF> => framing_from_secure_pairs(headers, version, None, false, default, cfg.max_body, cfg);
+    /// Decides secure request body framing from header pairs (`&[Header]` or `(name, value)` iterators) under `cfg`.
+    framing_from_secure_request_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, cfg: &SC) -> R<SF> => framing_from_secure_pairs(headers, version, None, true, SF::NoBody, cfg.max_body, cfg);
+    /// Decides secure response body framing from header pairs (`&[Header]` or `(name, value)` iterators) under `cfg`.
+    framing_from_secure_response_headers['a](headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, code: u16, method: RM, cfg: &SC) -> R<SF> => {
         bail_if!(!(100..=999).contains(&code), SE::FramingConflict);
         let no_body = response_has_no_body(code, method);
         let f = framing_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, if no_body { u64::MAX } else { cfg.max_body }, cfg)?;
@@ -350,8 +351,8 @@ marbhttp_body::impl_body_policy!(
         Err(e) => Err(e),
     },
     secure_trailer_name_fast_ok,
-    |s, headers, version| framing_from_secure_request_headers(headers.into_iter().map(IntoHeaderPair::into_header_pair), version, s),
-    |s, headers, version, code, method| framing_from_secure_response_headers(headers.into_iter().map(IntoHeaderPair::into_header_pair), version, code, method, s)
+    |s, headers, version| framing_from_secure_request_headers(headers, version, s),
+    |s, headers, version, code, method| framing_from_secure_response_headers(headers, version, code, method, s)
 );
 
 marbhttp_body::define_decode_wrappers!(SC, SE, decode_secure_cl, decode_secure_chunked_with, decode_secure_chunked_with_trailers, decode_secure_chunked_with_trailer_cb, decode_secure_chunked_in_place);

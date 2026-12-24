@@ -445,13 +445,14 @@ fn followup_security_hardening_and_edges() {
     }
 
     // 4. Response pair-framing: reject 2xx CONNECT with CL/TE (allow without) and reject status <100 / >999.
-    assert_eq!(framing_from_secure_response_headers([], 1, 200, M::Connect, &strict), Ok(F::NoBody));
+    let empty_pairs: [(&[u8], &[u8]); 0] = [];
+    assert_eq!(framing_from_secure_response_headers(empty_pairs, 1, 200, M::Connect, &strict), Ok(F::NoBody));
     for bad in [&[(b"Content-Length".as_slice(), b"0".as_slice())][..], &[(b"Transfer-Encoding", b"chunked")]] {
         assert_eq!(framing_from_secure_response_headers(bad.iter().copied(), 1, 200, M::Connect, &strict), Err(E::FramingConflict));
         assert_eq!(framing_from_secure_response_headers(bad.iter().copied(), 1, 201, M::Connect, &strict), Err(E::FramingConflict));
     }
     for bad_code in [0u16, 99, 1000] {
-        assert_eq!(framing_from_secure_response_headers([], 1, bad_code, M::Other, &strict), Err(E::FramingConflict));
+        assert_eq!(framing_from_secure_response_headers(empty_pairs, 1, bad_code, M::Other, &strict), Err(E::FramingConflict));
     }
 
     // 5. >256B secure trailer rollback on ForbiddenTrailer & SinkOverflow.
@@ -644,4 +645,42 @@ fn cycle16_wave2_secure_hardening_and_regressions() {
         }
     }
     assert_eq!((pos, body.as_slice(), trls), (wire.len(), b"abc".as_slice(), vec![(b"Content-Digest".to_vec(), b"sha-256=:ok:".to_vec())]));
+}
+
+#[test]
+fn unified_request_method_into_header_pair_secure_framing_and_non_chunked_trailers() {
+    struct CustomHeader<'a> {
+        name: &'a str,
+        value: &'a [u8],
+    }
+    impl<'a> IntoHeaderPair<'a> for &CustomHeader<'a> {
+        fn into_header_pair(self) -> (&'a [u8], &'a [u8]) {
+            (self.name.as_bytes(), self.value)
+        }
+    }
+    fn assert_same_type<T>(_: T, _: T) {}
+    assert_same_type(RequestMethod::Head, marbhttp_header_secure::binary_http::RequestMethod::Head);
+
+    let cfg = C::new();
+    let custom_req = [CustomHeader { name: "Host", value: b"example.com" }, CustomHeader { name: "Content-Length", value: b"9" }];
+    let pair_req = [(b"Host".as_slice(), b"example.com".as_slice()), (b"Content-Length", b"9")];
+    assert_eq!(framing_from_secure_headers(&custom_req, 1, F::NoBody, &cfg), Ok(F::ContentLength(9)));
+    assert_eq!(framing_from_secure_headers(pair_req, 1, F::NoBody, &cfg), Ok(F::ContentLength(9)));
+    assert_eq!(framing_from_secure_request_headers(&custom_req, 1, &cfg), Ok(F::ContentLength(9)));
+    assert_eq!(framing_from_secure_request_headers(pair_req, 1, &cfg), Ok(F::ContentLength(9)));
+    assert_eq!(framing_from_secure_response_headers(&custom_req, 1, 200, M::Other, &cfg), Ok(F::ContentLength(9)));
+    assert_eq!(framing_from_secure_response_headers(pair_req, 1, 200, M::Other, &cfg), Ok(F::ContentLength(9)));
+    assert_eq!(framing_from_secure_response_headers(&custom_req, 1, 200, M::Head, &cfg), Ok(F::NoBody));
+
+    let mut raw = [0u8; 64];
+    let mut sink = SliceSink::new(&mut raw);
+    for framing in [F::NoBody, F::ContentLength(0), F::CloseDelimited] {
+        let mut be = SecureBodyEncoder::new(framing);
+        assert_eq!(be.finish_with_trailers([(b"X-Digest".as_slice(), b"sha256".as_slice())], &mut sink), Err(EncodeError::InvalidFraming));
+        assert_eq!(be.finish_with_allowed_trailers([(b"X-Digest".as_slice(), b"sha256".as_slice())], &[b"X-Digest"], &mut sink), Err(EncodeError::InvalidFraming));
+        assert!(!be.is_finished());
+        let empty_trl: [(&[u8], &[u8]); 0] = [];
+        assert_eq!(be.finish_with_trailers(empty_trl, &mut sink), Ok(0));
+        assert!(be.is_finished());
+    }
 }
