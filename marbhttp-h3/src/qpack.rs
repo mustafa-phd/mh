@@ -376,7 +376,7 @@ impl QpackDecoder {
         "Returns the highest dynamic table `Insert Count` acknowledged to the peer so far." => pub const fn acknowledged_insert_count(&self) -> u64 { self.acknowledged_insert_count };
     }
     pub_getters! {
-        "Returns `true` if `stream_id` currently has a buffered blocked field section." => pub fn is_stream_blocked(&self, stream_id: u64) -> bool { self.blocked_by_stream.contains_key(stream_id) };
+        "Returns `true` if `stream_id` currently has a buffered blocked field section." => pub fn is_stream_blocked(&self, stream_id: u64) -> bool { !self.blocked_by_stream.is_empty() && self.blocked_by_stream.contains_key(stream_id) };
     }
     compact_items! {
         /// Creates a new [`QpackDecoder`] with `max_table_capacity` (initial active capacity `0`) and `max_blocked_streams`.

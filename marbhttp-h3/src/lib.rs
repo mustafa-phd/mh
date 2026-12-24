@@ -170,11 +170,12 @@ pub mod varint {
         #[inline] pub const fn varint_len(v: u64) -> Option<usize> { if v <= MAX_VARINT_1B { Some(1) } else if v <= MAX_VARINT_2B { Some(2) } else if v <= MAX_VARINT_4B { Some(4) } else if v <= MAX_VARINT { Some(8) } else { None } }
         /// Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`.
         #[inline(always)] pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
-            if let Some(&chunk) = buf.first_chunk::<8>() { let len = 1usize << (chunk[0] >> 6); return Ok(((u64::from_be_bytes(chunk) & 0x3fff_ffff_ffff_ffff) >> (64 - (len << 3)), len)); }
             let &first = buf.first().ok_or(H3Error::Incomplete)?;
+            if first < 0x40 { return Ok((first as u64, 1)); }
             match first >> 6 {
-                0 => Ok((first as u64, 1)), 1 => buf.first_chunk::<2>().ok_or(H3Error::Incomplete).map(|&c| ((u16::from_be_bytes(c) & 0x3fff) as u64, 2)),
-                2 => buf.first_chunk::<4>().ok_or(H3Error::Incomplete).map(|&c| ((u32::from_be_bytes(c) & 0x3fff_ffff) as u64, 4)), _ => Err(H3Error::Incomplete),
+                1 => { let &c = buf.first_chunk::<2>().ok_or(H3Error::Incomplete)?; Ok(((u16::from_be_bytes(c) & 0x3fff) as u64, 2)) }
+                2 => { let &c = buf.first_chunk::<4>().ok_or(H3Error::Incomplete)?; Ok(((u32::from_be_bytes(c) & 0x3fff_ffff) as u64, 4)) }
+                _ => { let &c = buf.first_chunk::<8>().ok_or(H3Error::Incomplete)?; Ok((u64::from_be_bytes(c) & 0x3fff_ffff_ffff_ffff, 8)) }
             }
         }
         /// Decodes a QUIC variable-length integer and verifies that it used the minimal-length encoding.
@@ -189,8 +190,11 @@ pub mod varint {
         }
         /// Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`].
         #[inline(always)] pub fn encode_varint_vec<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> {
-            if v <= MAX_VARINT_1B { out.try_push(v as u8)?; return Ok(1); }
-            let mut tmp = [0u8; 8]; let n = encode_varint(v, &mut tmp)?; out.try_extend_from_slice(&tmp[..n])?; Ok(n)
+            if v <= MAX_VARINT_1B { out.try_push(v as u8)?; Ok(1) }
+            else if v <= MAX_VARINT_2B { out.try_extend_from_slice(&((v as u16) | 0x4000).to_be_bytes())?; Ok(2) }
+            else if v <= MAX_VARINT_4B { out.try_extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes())?; Ok(4) }
+            else if v <= MAX_VARINT { out.try_extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes())?; Ok(8) }
+            else { Err(H3Error::VarIntOverflow) }
         }
     }
 }
@@ -198,7 +202,7 @@ pub mod varint {
 /// RFC 9114 §7 HTTP/3 frame codecs, `SETTINGS` iterator, RFC 9218 [`H3Priority`], and unidirectional stream types.
 pub mod frame {
     use crate::error::H3Error;
-    use crate::varint::{decode_varint, encode_varint, encode_varint_vec, varint_len, MAX_VARINT};
+    use crate::varint::{decode_varint, encode_varint, encode_varint_vec, varint_len, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
     use marbhttp_header_secure::ByteSink;
 
     macro_rules! define_varint_enum {
@@ -296,10 +300,35 @@ pub mod frame {
             #[inline] pub const fn is_grease(raw: u64) -> bool { raw >= 0x21 && (raw - 0x21).is_multiple_of(0x1f) }
         }
         impl H3FrameHeader {
+            #[cold] #[inline(never)] fn decode_slow(buf: &[u8]) -> Result<(Self, usize), H3Error> {
+                let (raw, n1) = decode_varint(buf)?; let frame_type = H3FrameType::from_u64(raw)?;
+                let (length, n2) = decode_varint(&buf[n1..])?; Ok((Self { frame_type, length }, n1 + n2))
+            }
+            #[cold] #[inline(never)] fn encode_slow<S: ByteSink + ?Sized>(ty: u64, len: u64, out: &mut S) -> Result<usize, H3Error> {
+                let mut tmp = [0u8; 16]; let n1 = encode_varint(ty, &mut tmp)?; let n2 = encode_varint(len, &mut tmp[n1..])?;
+                out.try_extend_from_slice(&tmp[..n1 + n2])?; Ok(n1 + n2)
+            }
             /// Decodes an HTTP/3 frame header from `buf`, returning `(H3FrameHeader, bytes_consumed)`.
-            #[inline(always)] pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> { let &first = buf.first().ok_or(H3Error::Incomplete)?; let (frame_type, n1) = if first < 64 { (H3FrameType::from_u64(first as u64)?, 1) } else { let (raw, n) = decode_varint(buf)?; (H3FrameType::from_u64(raw)?, n) }; let (length, n2) = decode_varint(&buf[n1..])?; Ok((Self { frame_type, length }, n1 + n2)) }
+            #[inline(always)] pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> {
+                if let &[first, b1, ..] = buf && first < 0x40 && b1 < 0xc0 {
+                    let frame_type = H3FrameType::from_u64(first as u64)?;
+                    if b1 < 0x40 { return Ok((Self { frame_type, length: b1 as u64 }, 2)); }
+                    if b1 < 0x80 { let &[_, c0, c1, ..] = buf else { return Err(H3Error::Incomplete) }; return Ok((Self { frame_type, length: (u16::from_be_bytes([c0, c1]) & 0x3fff) as u64 }, 3)); }
+                    let &[_, c0, c1, c2, c3, ..] = buf else { return Err(H3Error::Incomplete) };
+                    return Ok((Self { frame_type, length: (u32::from_be_bytes([c0, c1, c2, c3]) & 0x3fff_ffff) as u64 }, 5));
+                }
+                Self::decode_slow(buf)
+            }
             /// Encodes this frame header into `out`, returning the number of bytes written.
-            #[inline(always)] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> { let mut tmp = [0u8; 16]; let n1 = encode_varint(self.frame_type.as_u64(), &mut tmp)?; let n2 = encode_varint(self.length, &mut tmp[n1..])?; out.try_extend_from_slice(&tmp[..n1 + n2])?; Ok(n1 + n2) }
+            #[inline(always)] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> {
+                let (ty, len) = (self.frame_type.as_u64(), self.length);
+                if ty <= MAX_VARINT_1B && len <= MAX_VARINT_4B {
+                    if len <= MAX_VARINT_1B { out.try_extend_from_slice(&[ty as u8, len as u8])?; return Ok(2); }
+                    if len <= MAX_VARINT_2B { let b = ((len as u16) | 0x4000).to_be_bytes(); out.try_extend_from_slice(&[ty as u8, b[0], b[1]])?; return Ok(3); }
+                    let b = ((len as u32) | 0x8000_0000).to_be_bytes(); out.try_extend_from_slice(&[ty as u8, b[0], b[1], b[2], b[3]])?; return Ok(5);
+                }
+                Self::encode_slow(ty, len, out)
+            }
         }
         impl<'a> H3SettingsIter<'a> {
             /// Creates a new [`H3SettingsIter`] over `payload`.
