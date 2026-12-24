@@ -28,17 +28,12 @@ def_items! {
         pub headers_end: u32,
     }
     #[cold] #[inline(never)] fn parse_head_err(e: Error, over: bool) -> Error { if matches!(e, Error::Incomplete) && over { Error::Invalid } else { e } }
-    #[inline(always)] fn finish_head(head: &[u8], full_len: usize, method: Span, path: Span, ver_hs: u64, end: Option<usize>) -> Result<(LazyHead, usize), Error> {
-        let Some(e) = end else { return Err(parse_head_err(Error::Incomplete, full_len > crate::simd::MAX_TOTAL)); };
-        let consumed = e + 1 + usize::from(e + 1 < head.len() && head[e] == b'\r');
-        Ok((LazyHead { method, path, version: (ver_hs >> 32) as u8, headers_start: ver_hs as u32, headers_end: e as u32 }, consumed))
-    }
     /// Parses the HTTP/1.x request line and locates the terminating blank line without eagerly parsing headers.
     #[inline(always)] pub fn parse_head(buf: &[u8]) -> Result<(LazyHead, usize), Error> {
         let tot = buf.len().min(crate::simd::MAX_TOTAL); let head = &buf[..tot];
-        let (method, path, version, hs) = match crate::simd::parse_lazy_request_line(head) { Ok(v) => v, Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)) };
-        let end = if hs < tot && (head[hs] == b'\n' || (hs + 1 < tot && head[hs] == b'\r' && head[hs + 1] == b'\n')) { Some(hs) } else { crate::simd::find_blank_line(head, hs) };
-        finish_head(head, buf.len(), method, path, (hs as u64) | ((version as u64) << 32), end)
+        let (method, path, version, hs, end) = match crate::simd::parse_lazy_head(head) { Ok(v) => v, Err(e) => return Err(parse_head_err(e, buf.len() > crate::simd::MAX_TOTAL)) };
+        let consumed = end + 1 + usize::from(end + 1 < head.len() && head[end] == b'\r');
+        Ok((LazyHead { method, path, version, headers_start: hs as u32, headers_end: end as u32 }, consumed))
     }
     /// Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds.
     pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool { crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize) }
@@ -47,7 +42,7 @@ def_items! {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         if hs >= he || he > buf.len() { return None; }
         if let Some((sp, _)) = crate::simd::first_line_match_fast::<true>(buf, hs, he, name) { return Some(sp); }
-        crate::simd::get_header_slow_span(buf, hs, he, name)
+        crate::simd::get_header_slow::<true>(buf, hs, he, name).map(|(sp, _)| sp)
     }
     /// Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`.
     pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
@@ -79,19 +74,7 @@ def_items! {
     }
     /// Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`].
     pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex {
-        let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-        if hs >= he || he > buf.len() { return HeaderIndex::empty(); }
-        let (mut pos, mut slot, mut idx) = (hs, 0usize, HeaderIndex::empty());
-        while pos < he {
-            let (at, is_colon) = crate::simd::find_colon_or_eol_swar_slice(buf, pos, he);
-            let le = if is_colon {
-                if let Some(kh) = classify_known_header(&buf[pos..at]) { idx.record_slot(kh, slot); }
-                slot += 1;
-                crate::simd::find_eol_swar_slice(buf, at + 1, he)
-            } else { at };
-            pos = advance_eol(buf, le, he);
-        }
-        idx
+        crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize)
     }
     /// Scans and RFC 9110/9112-validates a [`LazyHead`] header block once into `out`, returning `(HeaderIndex, active_headers)` for O(1) standard header access.
     pub fn index_headers<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {

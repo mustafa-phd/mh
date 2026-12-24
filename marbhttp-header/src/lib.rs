@@ -285,12 +285,26 @@ pub mod range {
         }
         #[doc = "Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
-        pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+        pub(crate) const DEC_PAIRS_128: [[u8; 2]; 128] = {
+            let mut t = [*b"00"; 128];
+            let mut i = 0usize;
+            while i < 100 { t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]; i += 1; }
+            t
+        };
+        const POW10: [u64; 20] = [
+            0, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+            10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
+            1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000,
+            10_000_000_000_000_000_000,
+        ];
         #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
-            let (mut tmp, mut k) = ([0u8; 20], 20usize);
-            while v >= 100 { let r = ((v % 100) as usize) * 2; v /= 100; k -= 2; (tmp[k], tmp[k + 1]) = (DEC_PAIRS[r], DEC_PAIRS[r + 1]); }
-            if v >= 10 { let r = (v as usize) * 2; k -= 2; (tmp[k], tmp[k + 1]) = (DEC_PAIRS[r], DEC_PAIRS[r + 1]); } else { k -= 1; tmp[k] = b'0' + v as u8; }
-            let n = 20 - k; (dst.len() >= n).then(|| { dst[..n].copy_from_slice(&tmp[k..]); n })
+            let t = ((63 - (v | 1).leading_zeros() as usize) * 1233) >> 12;
+            let n = t + 1 + usize::from(v >= POW10[t + 1]);
+            let out = dst.get_mut(..n)?;
+            let mut k = n;
+            while v >= 100 { let p = DEC_PAIRS_128[((v % 100) as usize) & 127]; v /= 100; k -= 2; (out[k], out[k + 1]) = (p[0], p[1]); }
+            if v >= 10 { let p = DEC_PAIRS_128[(v as usize) & 127]; (out[0], out[1]) = (p[0], p[1]); } else { out[0] = b'0' + v as u8; }
+            Some(n)
         }
         #[inline(always)] fn write_bytes(src: &[u8], dst: &mut [u8]) -> Option<usize> { (dst.len() >= src.len()).then(|| { dst[..src.len()].copy_from_slice(src); src.len() }) }
         impl ContentRange {
@@ -306,7 +320,8 @@ pub mod range {
                     Self::Bytes { start, end, complete_len } => { n += write_u64_dec(start, &mut buf[n..])?; n += write_bytes(b"-", &mut buf[n..])?; n += write_u64_dec(end, &mut buf[n..])?; n += write_bytes(b"/", &mut buf[n..])?; n += if let Some(len) = complete_len { write_u64_dec(len, &mut buf[n..])? } else { write_bytes(b"*", &mut buf[n..])? }; }
                     Self::Unsatisfied { complete_len } => { n += write_bytes(b"*/", &mut buf[n..])?; n += write_u64_dec(complete_len, &mut buf[n..])?; }
                 }
-                core::str::from_utf8(&buf[..n]).ok()
+                // SAFETY: `buf[..n]` contains only ASCII literals ("bytes ", "-", "/", "*") and decimal digits ('0'..='9').
+                Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) })
             }
         }
         impl fmt::Display for ContentRange {
@@ -547,19 +562,22 @@ pub mod cond {
             #[doc = "Four-digit Gregorian year (`0000`..=`9999`)."] pub year: u16, #[doc = "Month of year (`1`..=`12`)."] pub month: u8, #[doc = "Day of month (`1`..=`31`)."] pub day: u8,
             #[doc = "Hour of day (`0`..=`23`)."] pub hour: u8, #[doc = "Minute of hour (`0`..=`59`)."] pub minute: u8, #[doc = "Second of minute (`0`..=`60`, allowing leap second `60` per RFC 9110)."] pub second: u8,
         }
-        const DAYS_4: &[u8; 28] = b"Sun,Mon,Tue,Wed,Thu,Fri,Sat,";
-        const MONTHS_4: &[u8; 48] = b"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec ";
+        const DAYS_4: [[u8; 4]; 8] = [*b"Sun,", *b"Mon,", *b"Tue,", *b"Wed,", *b"Thu,", *b"Fri,", *b"Sat,", *b"Sun,"];
+        const MONTHS_4: [[u8; 4]; 16] = [
+            *b"Jan ", *b"Feb ", *b"Mar ", *b"Apr ", *b"May ", *b"Jun ", *b"Jul ", *b"Aug ",
+            *b"Sep ", *b"Oct ", *b"Nov ", *b"Dec ", *b"Jan ", *b"Jan ", *b"Jan ", *b"Jan ",
+        ];
         const DAYS_LONG: [&[u8]; 7] = [b"Sunday", b"Monday", b"Tuesday", b"Wednesday", b"Thursday", b"Friday", b"Saturday"];
         #[inline(always)] const fn day_hash(b0: u8, b1: u8) -> usize { ((b0 as usize) ^ ((b1 as usize) << 1)) & 15 }
         #[inline(always)] const fn month_hash(b1: u8, b2: u8) -> usize { ((b1 as usize).wrapping_mul(17).wrapping_add(b2 as usize)) & 31 }
         const DAY_LUT: [u32; 16] = {
             let (mut lut, mut i) = ([0u32; 16], 0usize);
-            while i < 7 { let (b0, b1, b2) = (DAYS_4[i * 4], DAYS_4[i * 4 + 1], DAYS_4[i * 4 + 2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; }
+            while i < 7 { let (b0, b1, b2) = (DAYS_4[i][0], DAYS_4[i][1], DAYS_4[i][2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; }
             lut
         };
         const MONTH_LUT: [u32; 32] = {
             let (mut lut, mut i) = ([0u32; 32], 0usize);
-            while i < 12 { let (b0, b1, b2) = (MONTHS_4[i * 4], MONTHS_4[i * 4 + 1], MONTHS_4[i * 4 + 2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; }
+            while i < 12 { let (b0, b1, b2) = (MONTHS_4[i][0], MONTHS_4[i][1], MONTHS_4[i][2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; }
             lut
         };
         #[inline(always)] fn is_day3(b: &[u8]) -> bool { DAY_LUT[day_hash(b[0], b[1])] == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | 0x0100_0000) }
@@ -591,15 +609,18 @@ pub mod cond {
             #[inline(always)] fn is_valid(self) -> bool { self.year <= 9999 && (1..=12).contains(&self.month) && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60 }
             /// Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid.
             #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-                if buf.len() < 29 || !self.is_valid() { return None; }
-                let (di, mi, pairs) = ((((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize) * 4, (self.month - 1) as usize * 4, crate::range::DEC_PAIRS);
-                let pair = |v: u8| { let i = (v as usize) * 2; (pairs[i], pairs[i + 1]) };
-                let ((d0, d1), (y0, y1), (y2, y3), (h0, h1), (m0, m1), (s0, s1)) = (pair(self.day), pair((self.year / 100) as u8), pair((self.year % 100) as u8), pair(self.hour), pair(self.minute), pair(self.second));
-                let out = &mut buf[..29];
-                out[0..4].copy_from_slice(&DAYS_4[di..di + 4]); (out[4], out[5], out[6], out[7]) = (b' ', d0, d1, b' ');
-                out[8..12].copy_from_slice(&MONTHS_4[mi..mi + 4]); (out[12], out[13], out[14], out[15], out[16]) = (y0, y1, y2, y3, b' ');
-                (out[17], out[18], out[19], out[20], out[21], out[22], out[23], out[24]) = (h0, h1, b':', m0, m1, b':', s0, s1);
-                out[25..29].copy_from_slice(b" GMT"); core::str::from_utf8(out).ok()
+                if !self.is_valid() { return None; }
+                let out = buf.first_chunk_mut::<29>()?;
+                let (di, mi, pairs) = (((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7, ((self.month - 1) as usize) & 15, &crate::range::DEC_PAIRS_128);
+                let (d, y_hi, y_lo, h, m, s) = (pairs[(self.day as usize) & 127], pairs[((self.year / 100) as usize) & 127], pairs[((self.year % 100) as usize) & 127], pairs[(self.hour as usize) & 127], pairs[(self.minute as usize) & 127], pairs[(self.second as usize) & 127]);
+                let (day4, mon4) = (DAYS_4[di], MONTHS_4[mi]);
+                *out = [
+                    day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ',
+                    mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ',
+                    h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T',
+                ];
+                // SAFETY: `out` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
+                Some(unsafe { crate::simd::ascii_str_unchecked(out) })
             }
         }
         impl fmt::Display for HttpDate { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
@@ -732,14 +753,9 @@ pub mod cond {
             if b.len() <= 9 { let mut v = 0u32; for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; } return Some(v); }
             parse_delta_seconds_long(b)
         }
-        #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], mut i: usize) -> Result<(&[u8], usize), CondError> {
-            let (len, vs) = (input.len(), i);
-            while i < len {
-                let c = input[i]; if c == b'"' { return Ok((&input[vs..i], i + 1)); }
-                let chk = if c == b'\\' { i += 1; ensure!(i < len, CondError::InvalidCacheControl); input[i] } else { c };
-                ensure!(chk == b'\t' || (0x20..0x7f).contains(&chk) || chk >= 0x80, CondError::InvalidCacheControl); i += 1;
-            }
-            Err(CondError::InvalidCacheControl)
+        #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], i: usize) -> Result<(&[u8], usize), CondError> {
+            let end = crate::simd::scan_quoted_string_end(input, i).ok_or(CondError::InvalidCacheControl)?;
+            Ok((&input[i..end], end + 1))
         }
         #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { crate::simd::read_le_u64(b, off) | 0x2020_2020_2020_2020 }
         #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 { crate::simd::read_le_u32(b, off) | 0x2020_2020 }
@@ -802,7 +818,8 @@ pub mod uri {
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."] #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
         #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)?; crate::simd::parse_target_fast(bytes, 0).map_or_else(|| parse_target_slow(bytes, Span { off: 0, len }, false), Ok) }
         #[doc = "Validates and splits a path-and-query span in `buf` into [`PathAndQuery`]."] #[inline] pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, SecureError> { let ps = span.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?; if !ps.is_empty() && let Some(pq) = crate::simd::scan_pq_fast(ps, span.off) { return Ok(pq); } parse_pq_slow(buf, span) }
-        crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path" });
+        const MAX_NORMALIZE_DEPTH: usize = 256;
+        crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
         #[doc = "Result of zero-copy URI path normalization or percent-decoding."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum NormalizedPath<'a> { #[doc = "Input was already clean/normalized and is borrowed zero-copy."] Borrowed(&'a [u8]), #[doc = "Input was decoded and/or normalized into the caller-supplied output buffer."] Normalized(&'a [u8]) }
         impl<'a> NormalizedPath<'a> {
@@ -811,12 +828,15 @@ pub mod uri {
         }
         #[doc = "Fast SWAR/SSE2 check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
         #[inline] pub fn is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && crate::simd::scan_path_fast(path) == crate::simd::PathScanResult::Clean }
-        #[cold] #[inline(never)] fn percent_decode_slow<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            marbhttp_header_secure::uri::percent_decode_slice(input, out).map(NormalizedPath::Normalized).map_err(|e| match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, _ => PathNormError::InvalidPath })
+        #[cold] #[inline(never)] fn percent_decode_slow<'a>(input: &'a [u8], prefix: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            crate::ensure!(out.len() >= prefix, PathNormError::BufferTooSmall);
+            if prefix > 0 { out[..prefix].copy_from_slice(&input[..prefix]); }
+            let n = marbhttp_header_secure::uri::percent_decode_slice(&input[prefix..], &mut out[prefix..]).map_err(|e| match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, _ => PathNormError::InvalidPath })?.len();
+            Ok(NormalizedPath::Normalized(&out[..prefix + n]))
         }
         #[doc = "Percent-decodes `input` with a zero-copy SWAR/SSE2 fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."]
         #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            match crate::simd::scan_percent_or_nul(input) { crate::simd::PathScanResult::Clean => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm => percent_decode_slow(input, out) }
+            match crate::simd::scan_percent_or_nul(input) { crate::simd::PathScanResult::Clean => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm(p) => percent_decode_slow(input, p, out) }
         }
         #[inline(always)] fn decode_next_byte(input: &[u8], i: &mut usize) -> Result<Option<u8>, PathNormError> {
             let Some(&b) = input.get(*i) else { return Ok(None); };
@@ -831,10 +851,28 @@ pub mod uri {
             *i += 1; Ok(Some(b))
         }
         #[inline(always)] fn push_byte(out: &mut [u8], w: &mut usize, b: u8) -> Result<(), PathNormError> { crate::ensure!(*w < out.len(), PathNormError::BufferTooSmall); out[*w] = b; *w += 1; Ok(()) }
-        #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            let (mut w, mut i, mut trailing_slash) = (0usize, 1usize, false); push_byte(out, &mut w, b'/')?;
+        #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], prefix: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
+            let mut cut = prefix;
+            while cut > 0 && input[cut - 1] != b'/' { cut -= 1; }
+            let cut = cut.saturating_sub(1);
+            let (mut w, mut i, mut depth, mut trailing_slash) = if cut > 0 && cut <= out.len() {
+                let d = input[..cut].iter().filter(|&&b| b == b'/').count();
+                crate::ensure!(d <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep);
+                out[..cut].copy_from_slice(&input[..cut]);
+                (cut, cut + 1, d, true)
+            } else {
+                let mut w = 0usize;
+                push_byte(out, &mut w, b'/')?;
+                (w, 1usize, 0usize, false)
+            };
             let sep = |o: &mut [u8], w: &mut usize| -> Result<(), PathNormError> { if *w > 1 && o[*w - 1] != b'/' { push_byte(o, w, b'/')?; } Ok(()) };
-            let pop = |o: &[u8], w: &mut usize| { while *w > 1 && o[*w - 1] == b'/' { *w -= 1; } while *w > 1 && o[*w - 1] != b'/' { *w -= 1; } };
+            let pop = |o: &[u8], w: &mut usize, depth: &mut usize| -> Result<(), PathNormError> {
+                crate::ensure!(*depth > 0, PathNormError::PathTraversal);
+                *depth -= 1;
+                while *w > 1 && o[*w - 1] == b'/' { *w -= 1; }
+                while *w > 1 && o[*w - 1] != b'/' { *w -= 1; }
+                Ok(())
+            };
             loop {
                 let mut b0 = loop { match decode_next_byte(input, &mut i)? { Some(b'/') => trailing_slash = true, Some(b) => break b, None => { if trailing_slash { sep(out, &mut w)?; } return Ok(NormalizedPath::Normalized(&out[..w])); } } };
                 if b0 == b'.' {
@@ -842,13 +880,13 @@ pub mod uri {
                         None => { sep(out, &mut w)?; return Ok(NormalizedPath::Normalized(&out[..w])); }
                         Some(b'/') => { trailing_slash = true; continue; }
                         Some(b'.') => match decode_next_byte(input, &mut i)? {
-                            None => { pop(out, &mut w); sep(out, &mut w)?; return Ok(NormalizedPath::Normalized(&out[..w])); }
-                            Some(b'/') => { pop(out, &mut w); trailing_slash = true; continue; }
-                            Some(b2) => { sep(out, &mut w)?; push_byte(out, &mut w, b'.')?; push_byte(out, &mut w, b'.')?; b0 = b2; }
+                            None => { pop(out, &mut w, &mut depth)?; sep(out, &mut w)?; return Ok(NormalizedPath::Normalized(&out[..w])); }
+                            Some(b'/') => { pop(out, &mut w, &mut depth)?; trailing_slash = true; continue; }
+                            Some(b2) => { crate::ensure!(depth < MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); depth += 1; sep(out, &mut w)?; push_byte(out, &mut w, b'.')?; push_byte(out, &mut w, b'.')?; b0 = b2; }
                         },
-                        Some(b1) => { sep(out, &mut w)?; push_byte(out, &mut w, b'.')?; b0 = b1; }
+                        Some(b1) => { crate::ensure!(depth < MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); depth += 1; sep(out, &mut w)?; push_byte(out, &mut w, b'.')?; b0 = b1; }
                     }
-                } else { sep(out, &mut w)?; }
+                } else { crate::ensure!(depth < MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); depth += 1; sep(out, &mut w)?; }
                 push_byte(out, &mut w, b0)?;
                 loop { match decode_next_byte(input, &mut i)? { None => return Ok(NormalizedPath::Normalized(&out[..w])), Some(b'/') => { trailing_slash = true; break; } Some(b) => push_byte(out, &mut w, b)? } }
             }
@@ -856,7 +894,17 @@ pub mod uri {
         #[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) with a zero-copy SWAR/SSE2 fast path."]
         #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
             crate::ensure!(!input.is_empty(), PathNormError::Empty); crate::ensure!(input[0] == b'/', PathNormError::InvalidPath);
-            match crate::simd::scan_path_fast(input) { crate::simd::PathScanResult::Clean => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm => normalize_path_slow(input, out) }
+            match crate::simd::scan_path_fast(input) {
+                crate::simd::PathScanResult::Clean => {
+                    if input.len() > MAX_NORMALIZE_DEPTH * 2 {
+                        let segs = input.iter().filter(|&&b| b == b'/').count().saturating_sub(usize::from(input.last() == Some(&b'/')));
+                        crate::ensure!(segs <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep);
+                    }
+                    Ok(NormalizedPath::Borrowed(input))
+                }
+                crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul),
+                crate::simd::PathScanResult::NeedsNorm(p) => normalize_path_slow(input, p, out),
+            }
         }
     }
 }

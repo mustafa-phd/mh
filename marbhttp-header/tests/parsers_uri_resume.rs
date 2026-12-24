@@ -1,8 +1,9 @@
 macro_rules! def_items { ($($it:item)*) => { $($it)* }; }
 def_items! {
-    use marbhttp_header::media::{parse_accept_encoding, parse_media_type, AcceptEncoding, MediaError, MediaType};
-    use marbhttp_header::span::{self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanRequest, Response as SpanResponse, SecureConfig, SecureStatus};
-    use marbhttp_header::uri::{is_clean_path, normalize_path, percent_decode, NormalizedPath, PathNormError};
+    use marbhttp_header::lazy::{build_header_index, get_header, parse_head};
+    use marbhttp_header::media::{parse_accept_encoding, parse_media_type, unescape_quoted_param, AcceptEncoding, MediaError, MediaType};
+    use marbhttp_header::span::{self, Error as SpanError, Header as SpanHeader, ParseCursor, Request as SpanRequest, Response as SpanResponse, SecureConfig, SecureError, SecureStatus};
+    use marbhttp_header::uri::{is_clean_path, normalize_path, parse_authority_bytes, parse_target_bytes, percent_decode, HostKind, NormalizedPath, PathNormError};
 
     #[test] fn accept_encoding_bitmask_weights_and_rejections() {
         let empty = parse_accept_encoding(b"").unwrap();
@@ -35,6 +36,11 @@ def_items! {
         let mut it = mp.params();
         assert_eq!((it.next(), it.next(), it.next(), it.next(), it.next()), (Some((b"boundary".as_slice(), b"----WebKit;Form=123".as_slice())), Some((b"note".as_slice(), br#"a\"b\\c"#.as_slice())), Some((b"CHARSET".as_slice(), b"utf-8".as_slice())), None, None));
         assert_eq!(parse_media_type(b"application/octet-stream; name=\"\"").unwrap().param(b"name"), Some(b"".as_slice()));
+        let mut unesc = [0u8; 32];
+        assert_eq!(mp.param_unescaped(b"NOTE", &mut unesc), Some(b"a\"b\\c".as_slice()));
+        assert_eq!(mp.param_unescaped(b"CHARSET", &mut unesc[..0]), Some(b"utf-8".as_slice()));
+        assert_eq!(unescape_quoted_param(br#"a\"b"#, &mut unesc[..2]), None);
+        assert_eq!(unescape_quoted_param(br#"a\"#, &mut unesc), None);
         for bad in [
             b"".as_slice(), b"text", b"text/", b"/html", b"text / html", b"text/html; charset=", b"text/html; charset = utf-8", b"text/html; charset=\"unterminated",
             b"text/html; charset=\"bad\x00nul\"", b"text/html; charset=\"bad\x7fdel\"", b"text/html; charset=\"bad\\\x00\"", b"text/html; charset=\"trailing\\",
@@ -58,12 +64,29 @@ def_items! {
         }
         for &(inp, exp) in &[
             (b"//a///b".as_slice(), b"/a/b".as_slice()), (b"///", b"/"), (b"/a///", b"/a/"), (b"/a/./b", b"/a/b"), (b"/a/b/.", b"/a/b/"), (b"/a/b/..", b"/a/"),
-            (b"/a/..", b"/"), (b"/..", b"/"), (b"/.", b"/"), (b"/../../../etc/passwd", b"/etc/passwd"), (b"/a/b/c/../../d", b"/a/d"), (b"/a%20b/c%2Dd", b"/a b/c-d"),
+            (b"/a/..", b"/"), (b"/.", b"/"), (b"/a/b/c/../../d", b"/a/d"), (b"/a%20b/c%2Dd", b"/a b/c-d"),
             (b"/a/%2e%2e/b", b"/b"), (b"/a/%2E/b", b"/a/b"), (b"/a%2fb", b"/a/b"), (b"/a%2Fb%2f..%2Fc", b"/a/c"), (b"/a/..hidden/./file", b"/a/..hidden/file"), (b"/a/b//c/../", b"/a/b/"),
+            (b"/0123456789abcdef/0123456789abcdef/seg/../end", b"/0123456789abcdef/0123456789abcdef/end"),
+            (b"/0123456789abcdef/0123456789abcdef/foo%20bar", b"/0123456789abcdef/0123456789abcdef/foo bar"),
         ] {
             let norm = normalize_path(inp, &mut out).unwrap();
             assert!(!norm.is_borrowed() && norm.as_bytes() == exp, "input={:?}", core::str::from_utf8(inp));
         }
+        assert_eq!(normalize_path(b"/a/..", &mut out[..2]).unwrap().as_bytes(), b"/");
+        assert_eq!(normalize_path(b"/aaaaaaaaaa/..", &mut out[..2]), Err(PathNormError::BufferTooSmall));
+        assert_eq!(normalize_path(b"/aaaaaaaaaa/..", &mut out[..16]).unwrap().as_bytes(), b"/");
+        for trav in [b"/..".as_slice(), b"/../../../etc/passwd", b"/a/b/../../..", b"/%2e%2e/secret", b"/a/b/%2e%2e/%2e%2e/%2e%2e"] {
+            assert_eq!(normalize_path(trav, &mut out), Err(PathNormError::PathTraversal), "expected PathTraversal for {:?}", core::str::from_utf8(trav));
+        }
+        let deep_clean: Vec<u8> = b"/a".repeat(257);
+        let deep_norm: Vec<u8> = [b"/a".repeat(257).as_slice(), b"/."].concat();
+        let mut big = vec![0u8; 1024];
+        assert_eq!(normalize_path(&deep_clean, &mut big), Err(PathNormError::PathTooDeep));
+        assert_eq!(normalize_path(&deep_norm, &mut big), Err(PathNormError::PathTooDeep));
+        let ok_256: Vec<u8> = b"/a".repeat(256);
+        assert!(normalize_path(&ok_256, &mut big).unwrap().is_borrowed());
+        let long_pct = b"/0123456789abcdef/0123456789abcdef/hello%20world";
+        assert_eq!(percent_decode(long_pct, &mut out).unwrap().as_bytes(), b"/0123456789abcdef/0123456789abcdef/hello world");
         let dec = percent_decode(b"hello%20world%21%c3%a9", &mut out).unwrap();
         assert!(!dec.is_borrowed() && dec.as_bytes() == b"hello world!\xc3\xa9");
         for nul_case in [b"/\0".as_slice(), b"/a\0b", b"/0123456789abcdef\0tail", b"/a//b\0c", b"/a%00b", b"/0123456789abcdef%00"] {
@@ -116,5 +139,43 @@ def_items! {
         assert!(scur.offset() > off_a && scur.header_count() == 1);
         let Ok(SecureStatus::Complete(out)) = span::parse_request_secure_resume(raw_req, &mut sreq, &mut scur, &cfg) else { panic!("expected Complete"); };
         assert!(scur.is_fresh() && (out.consumed, out.header_count) == (raw_req.len(), 3));
+    }
+
+    #[test] fn resumable_leading_bare_lf_rejected_under_strict_crlf() {
+        let cfg = SecureConfig::default().with_max_leading_empty_lines(2);
+        for raw in [b"\nGET / HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(), b"\r\n\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", b"\n\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"] {
+            for split in 1..raw.len() {
+                let (mut req, mut cur) = (SpanRequest::default(), ParseCursor::new());
+                let r1 = span::parse_request_secure_resume(&raw[..split], &mut req, &mut cur, &cfg);
+                assert_eq!(r1, Ok(SecureStatus::Partial), "split={split} raw={raw:?}");
+                let r2 = span::parse_request_secure_resume(raw, &mut req, &mut cur, &cfg);
+                assert_eq!(r2, Err(SecureError::BareLineEnding), "split={split} raw={raw:?}");
+            }
+        }
+    }
+
+    #[test] fn uri_long_regname_and_full_ipv6_and_lazy_avx2_paths() {
+        let long_host = b"very-long-subdomain-label-one.api-gateway-cluster-two.example.com";
+        let auth = parse_authority_bytes(long_host).unwrap();
+        assert_eq!((auth.kind, auth.port, auth.host.as_slice(long_host)), (HostKind::RegName, None, long_host.as_slice()));
+        let abs = b"https://very-long-subdomain-label-one.api-gateway-cluster-two.example.com:8443/v1/items?k=v";
+        let pt = parse_target_bytes(abs).unwrap();
+        assert_eq!(pt.authority.unwrap().port, Some(8443));
+        let full_v6 = b"[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:8080";
+        let av6 = parse_authority_bytes(full_v6).unwrap();
+        assert_eq!((av6.kind, av6.port), (HostKind::Ipv6, Some(8080)));
+        let raw = b"GET /items HTTP/1.1\r\nHost: very-long-first-line-hostname.example.com\r\nUser-Agent: marbhttp-test-agent/1.0\r\nContent-Length: 42\r\nConnection: keep-alive\r\nX-Custom: abc\r\n\r\n";
+        let (head, consumed) = parse_head(raw).unwrap();
+        assert_eq!(consumed, raw.len());
+        assert_eq!(get_header(raw, &head, b"host").unwrap().as_slice(raw), b"very-long-first-line-hostname.example.com");
+        assert_eq!(get_header(raw, &head, b"x-custom").unwrap().as_slice(raw), b"abc");
+        assert_eq!(get_header(raw, &head, b"host:bad"), None);
+        let idx = build_header_index(raw, &head);
+        let mut hs = [SpanHeader::default(); 8];
+        let (vidx, active) = head.index_headers(raw, &mut hs).unwrap();
+        assert_eq!(idx, vidx);
+        assert_eq!(head.get_indexed(raw, &idx, active, marbhttp_header::KnownHeader::Host), Some(b"very-long-first-line-hostname.example.com".as_slice()));
+        assert_eq!(head.get_indexed(raw, &idx, active, marbhttp_header::KnownHeader::ContentLength), Some(b"42".as_slice()));
+        assert_eq!(head.get_indexed(raw, &idx, active, marbhttp_header::KnownHeader::Connection), Some(b"keep-alive".as_slice()));
     }
 }
