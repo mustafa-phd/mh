@@ -226,19 +226,32 @@ pub mod huffman {
 pub mod validate {
     pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
 
-    marbhttp_header_secure::define_binary_http_validate!(
-        "HTTP/2",
-        H2RequestHead,
-        H2ResponseHead,
-        crate::hpack::HeaderBlockScratch,
-        crate::error::H2Error,
-        true,
-        true,
-        validate_h2_request,
-        validate_h2_response,
-        validate_h2_trailers,
-        crate::hpack::HeaderBlockScratch::static_masks
-    );
+    mod inner {
+        marbhttp_header_secure::define_binary_http_validate!(
+            "HTTP/2",
+            H2RequestHead,
+            H2ResponseHead,
+            crate::hpack::HeaderBlockScratch,
+            crate::error::H2Error,
+            true,
+            true,
+            validate_h2_request,
+            validate_h2_response,
+            validate_h2_trailers,
+            crate::hpack::HeaderBlockScratch::static_masks
+        );
+    }
+
+    pub(crate) use inner::map_err;
+    pub use inner::{validate_h2_request, validate_h2_trailers, H2RequestHead, H2ResponseHead};
+
+    /// Validates a decoded HTTP/2 response header block against RFC 9113 §8.3.2 (rejecting forbidden `:status: 101`).
+    #[inline]
+    pub fn validate_h2_response(scratch: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2ResponseHead, crate::error::H2Error> {
+        let head = inner::validate_h2_response(scratch, cfg)?;
+        ensure!(head.status != 101, crate::error::H2Error::InvalidPseudoHeader);
+        Ok(head)
+    }
 }
 
 pub use conn::{H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
