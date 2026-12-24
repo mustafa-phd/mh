@@ -327,35 +327,13 @@ pub mod range {
         }
         pub(crate) const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
         #[inline(always)] fn write_u64_dec(mut v: u64, dst: &mut [u8]) -> Option<usize> {
-            let (mut tmp, mut k) = (core::mem::MaybeUninit::<[u8; 20]>::uninit(), 20usize);
-            let tp = tmp.as_mut_ptr().cast::<u8>();
-            while v >= 100 {
-                let r = ((v % 100) as usize) * 2;
-                v /= 100;
-                k -= 2;
-                // SAFETY: `k` starts at 20 and decrements by 2 at most 9 times (`k >= 2`), so `k..k + 2` is in bounds of `tmp`.
-                unsafe { tp.add(k).write(DEC_PAIRS[r]); tp.add(k + 1).write(DEC_PAIRS[r + 1]); }
-            }
-            if v >= 10 {
-                let r = (v as usize) * 2;
-                k -= 2;
-                // SAFETY: `k >= 0` and `k + 1 < 20`.
-                unsafe { tp.add(k).write(DEC_PAIRS[r]); tp.add(k + 1).write(DEC_PAIRS[r + 1]); }
-            } else {
-                k -= 1;
-                // SAFETY: `k < 20`.
-                unsafe { tp.add(k).write(b'0' + v as u8); }
-            }
-            let n = 20 - k;
-            if dst.len() < n { return None; }
-            // SAFETY: `tmp[k..20]` was fully initialized above and `dst.len() >= n`.
-            unsafe { core::ptr::copy_nonoverlapping(tp.add(k), dst.as_mut_ptr(), n); }
-            Some(n)
+            let (mut tmp, mut k) = ([0u8; 20], 20usize);
+            while v >= 100 { let r = ((v % 100) as usize) * 2; v /= 100; k -= 2; tmp[k..k + 2].copy_from_slice(&DEC_PAIRS[r..r + 2]); }
+            if v >= 10 { let r = (v as usize) * 2; k -= 2; tmp[k..k + 2].copy_from_slice(&DEC_PAIRS[r..r + 2]); } else { k -= 1; tmp[k] = b'0' + v as u8; }
+            write_bytes(&tmp[k..], dst)
         }
         #[inline(always)] fn write_bytes(src: &[u8], dst: &mut [u8]) -> Option<usize> {
-            if dst.len() < src.len() { return None; }
-            dst[..src.len()].copy_from_slice(src);
-            Some(src.len())
+            (dst.len() >= src.len()).then(|| { dst[..src.len()].copy_from_slice(src); src.len() })
         }
         impl ContentRange {
             /// Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`.
@@ -364,7 +342,6 @@ pub mod range {
             #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
             /// Parses an RFC 9110 §14.4 `Content-Range` header value.
             #[inline] pub fn parse(input: &[u8]) -> Result<Self, RangeError> { parse_content_range(input) }
-            /// Returns `true` if the byte-range bounds are valid per RFC 9110 §14.4 (`start <= end` and, when present, `end < complete_len`).
             #[inline(always)] const fn is_valid(self) -> bool {
                 match self {
                     Self::Bytes { start, end, complete_len: Some(len) } => start <= end && end < len,
@@ -378,16 +355,11 @@ pub mod range {
                 let mut n = write_bytes(b"bytes ", buf)?;
                 match *self {
                     Self::Bytes { start, end, complete_len } => {
-                        n += write_u64_dec(start, &mut buf[n..])?;
-                        n += write_bytes(b"-", &mut buf[n..])?;
-                        n += write_u64_dec(end, &mut buf[n..])?;
-                        n += write_bytes(b"/", &mut buf[n..])?;
-                        if let Some(len) = complete_len { n += write_u64_dec(len, &mut buf[n..])?; } else { n += write_bytes(b"*", &mut buf[n..])?; }
+                        n += write_u64_dec(start, &mut buf[n..])?; n += write_bytes(b"-", &mut buf[n..])?;
+                        n += write_u64_dec(end, &mut buf[n..])?; n += write_bytes(b"/", &mut buf[n..])?;
+                        n += if let Some(len) = complete_len { write_u64_dec(len, &mut buf[n..])? } else { write_bytes(b"*", &mut buf[n..])? };
                     }
-                    Self::Unsatisfied { complete_len } => {
-                        n += write_bytes(b"*/", &mut buf[n..])?;
-                        n += write_u64_dec(complete_len, &mut buf[n..])?;
-                    }
+                    Self::Unsatisfied { complete_len } => { n += write_bytes(b"*/", &mut buf[n..])?; n += write_u64_dec(complete_len, &mut buf[n..])?; }
                 }
                 // SAFETY: only ASCII bytes (`"bytes "`, digits, `-`, `/`, `*`) were written to `buf[..n]`.
                 Some(unsafe { core::str::from_utf8_unchecked(&buf[..n]) })
@@ -427,67 +399,47 @@ pub mod range {
         }
         #[cold] #[inline(never)] fn skip_ows_slow(b: &[u8], mut i: usize) -> usize { while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; } i }
         #[inline(always)] fn skip_ows(b: &[u8], i: usize) -> usize { if i < b.len() && matches!(b[i], b' ' | b'\t') { skip_ows_slow(b, i + 1) } else { i } }
-        #[cold] #[inline(never)] fn parse_digits_long(b: &[u8], mut i: usize, mut val: u64) -> Result<(u64, usize), RangeError> {
-            let len = b.len();
-            while i < len {
+        #[cold] #[inline(never)] fn parse_digits_slow(b: &[u8], mut i: usize, mut val: u64, need_one: bool) -> Result<(u64, usize), RangeError> {
+            let start = i;
+            while i < b.len() {
                 let d = b[i].wrapping_sub(b'0');
                 if d > 9 { break; }
                 val = val.checked_mul(10).and_then(|v| v.checked_add(d as u64)).ok_or(RangeError::Overflow)?;
                 i += 1;
             }
-            Ok((val, i))
-        }
-        #[cold] #[inline(never)] fn parse_digits_tail3(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
-            let len = b.len();
-            if i >= len { return Err(RangeError::InvalidSyntax); }
-            let d0 = b[i].wrapping_sub(b'0');
-            if d0 > 9 { return Err(RangeError::InvalidSyntax); }
-            let mut val = d0 as u64;
-            i += 1;
-            while i < len {
-                let d = b[i].wrapping_sub(b'0');
-                if d > 9 { break; }
-                val = val * 10 + d as u64;
-                i += 1;
-            }
+            ensure!(!need_one || i > start, RangeError::InvalidSyntax);
             Ok((val, i))
         }
         #[inline(always)] fn swar_dec4_le(d: u32) -> u64 {
-            let v = ((d & 0x0f00_0f00) >> 8) + ((d & 0x000f_000f) * 10);
-            (((v >> 16) + (v & 0xffff) * 100) & 0xffff) as u64
+            let t = (d.wrapping_mul(0x0a01) >> 8) & 0x00ff_00ff;
+            (t.wrapping_mul(0x0064_0001) >> 16) as u64
+        }
+        #[inline(always)] fn parse_u4_leaf(ptr: *const u8, len: usize, i: &mut usize) -> Option<u64> {
+            let p = *i;
+            if p + 4 > len { return None; }
+            // SAFETY: `p + 4 <= len`.
+            let d = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le().wrapping_sub(0x3030_3030);
+            let n = (((d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0).trailing_zeros() >> 3) as usize;
+            if n == 0 { return None; }
+            *i = p + n;
+            Some(swar_dec4_le(d << ((4 - n) << 3)))
         }
         #[inline(always)] fn parse_digits_fast(b: &[u8], i: &mut usize) -> Result<u64, RangeError> {
-            let (len, ptr, p) = (b.len(), b.as_ptr(), *i);
-            if p + 4 <= len {
-                // SAFETY: `p + 4 <= len`.
-                let w = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le();
-                let d = w.wrapping_sub(0x3030_3030);
-                let non_digit = (d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0;
-                if non_digit != 0 {
-                    let n = (non_digit.trailing_zeros() >> 3) as usize;
-                    if n == 0 { return Err(RangeError::InvalidSyntax); }
-                    *i = p + n;
-                    return Ok(swar_dec4_le(d << ((4 - n) << 3)));
-                }
-                let val = swar_dec4_le(d);
-                let np = p + 4;
-                // SAFETY: `np < len` checked before dereference.
-                if np < len && unsafe { *ptr.add(np) }.is_ascii_digit() {
-                    let (v, ep) = parse_digits_long(b, np, val)?;
+            let p = *i;
+            if let Some(val) = parse_u4_leaf(b.as_ptr(), b.len(), i) {
+                let np = *i;
+                if np == p + 4 && np < b.len() && b[np].is_ascii_digit() {
+                    let (v, ep) = parse_digits_slow(b, np, val, false)?;
                     *i = ep;
                     return Ok(v);
                 }
-                *i = np;
                 return Ok(val);
             }
-            let (v, ep) = parse_digits_tail3(b, p)?;
+            let (v, ep) = parse_digits_slow(b, p, 0, true)?;
             *i = ep;
             Ok(v)
         }
-        #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> {
-            let v = parse_digits_fast(b, &mut i)?;
-            Ok((v, i))
-        }
+        #[inline(always)] fn parse_digits(b: &[u8], mut i: usize) -> Result<(u64, usize), RangeError> { let v = parse_digits_fast(b, &mut i)?; Ok((v, i)) }
         #[inline(always)] fn is_bytes_unit(p: &[u8]) -> bool {
             (u32::from_le_bytes(p[..4].try_into().unwrap()) | 0x2020_2020) == u32::from_le_bytes(*b"byte") && (p[4] | 0x20) == b's'
         }
@@ -499,18 +451,12 @@ pub mod range {
             ensure!(i < input.len(), RangeError::Empty);
             Ok(i)
         }
-        #[cold] #[inline(never)] fn parse_suffix_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, usize), RangeError> {
-            i += 1;
-            let suf = parse_digits_fast(b, &mut i)?;
-            Ok((ByteRangeSpec::Suffix(suf), i))
-        }
         #[inline] fn parse_one_at(b: &[u8], mut i: usize) -> Result<(ByteRangeSpec, Option<usize>), RangeError> {
             let len = b.len();
             ensure!(i < len, RangeError::InvalidSyntax);
             let spec = if b[i] == b'-' {
-                let (spec, ni) = parse_suffix_at(b, i)?;
-                i = ni;
-                spec
+                i += 1;
+                ByteRangeSpec::Suffix(parse_digits_fast(b, &mut i)?)
             } else {
                 let start = parse_digits_fast(b, &mut i)?;
                 ensure!(i < len && b[i] == b'-', RangeError::InvalidSyntax);
@@ -522,9 +468,7 @@ pub mod range {
                 } else { ByteRangeSpec::From(start) }
             };
             i = skip_ows(b, i);
-            if i == len {
-                Ok((spec, None))
-            } else {
+            if i == len { Ok((spec, None)) } else {
                 ensure!(b[i] == b',', RangeError::InvalidSyntax);
                 let mut ni = i + 1;
                 if ni < len && b[ni] == b' ' { ni += 1; }
@@ -533,83 +477,92 @@ pub mod range {
         }
         /// Streaming iterator over byte range specs in a `Range` header value.
         #[derive(Clone, Debug)] pub struct ByteRangeIter<'a> { rest: &'a [u8], done: bool }
-        impl ByteRangeIter<'_> {
-            #[inline(always)] fn parse_one(&mut self) -> Result<ByteRangeSpec, RangeError> {
-                let (spec, next) = parse_one_at(self.rest, 0)?;
-                match next { None => { self.done = true; self.rest = b""; } Some(ni) => { self.rest = &self.rest[ni..]; } }
-                Ok(spec)
-            }
-        }
         impl Iterator for ByteRangeIter<'_> {
             type Item = Result<ByteRangeSpec, RangeError>;
-            #[inline(always)] fn next(&mut self) -> Option<Self::Item> { (!self.done).then(|| self.parse_one().inspect_err(|_| self.done = true)) }
+            #[inline(always)] fn next(&mut self) -> Option<Self::Item> {
+                (!self.done).then(|| parse_one_at(self.rest, 0).map(|(spec, next)| {
+                    match next { None => { self.done = true; self.rest = b""; } Some(ni) => { self.rest = &self.rest[ni..]; } }
+                    spec
+                }).inspect_err(|_| self.done = true))
+            }
         }
         impl core::iter::FusedIterator for ByteRangeIter<'_> {}
         /// Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs.
         #[inline(always)] pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> {
-            let i = parse_prefix(input)?;
-            Ok(ByteRangeIter { rest: &input[i..], done: false })
-        }
-        #[inline(always)] fn parse_u4_leaf(ptr: *const u8, len: usize, i: &mut usize) -> Option<u64> {
-            let p = *i;
-            if p + 4 > len { return None; }
-            // SAFETY: `p + 4 <= len`.
-            let w = unsafe { core::ptr::read_unaligned(ptr.add(p) as *const u32) }.to_le();
-            let d = w.wrapping_sub(0x3030_3030);
-            let non_digit = (d | d.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0;
-            if non_digit != 0 {
-                let n = (non_digit.trailing_zeros() >> 3) as usize;
-                if n == 0 { return None; }
-                *i = p + n;
-                return Some(swar_dec4_le(d << ((4 - n) << 3)));
-            }
-            let np = p + 4;
-            // SAFETY: `np < len` checked before dereference.
-            if np < len && unsafe { *ptr.add(np) }.is_ascii_digit() { return None; }
-            *i = np;
-            Some(swar_dec4_le(d))
+            Ok(ByteRangeIter { rest: &input[parse_prefix(input)?..], done: false })
         }
         #[cold] #[inline(never)] fn parse_byte_ranges_slow(input: &[u8], mut i: usize, mut count: usize, out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-            if count == 0 { i = parse_prefix(input)?; } else { i = skip_ows(input, i); }
+            i = if count == 0 { parse_prefix(input)? } else { skip_ows(input, i) };
             loop {
                 let (spec, next) = parse_one_at(input, i)?;
                 ensure!(count < out.len(), RangeError::TooManyRanges);
-                out[count] = spec;
-                count += 1;
+                out[count] = spec; count += 1;
                 match next { Some(ni) => i = ni, None => return Ok(count) }
             }
         }
+        #[cfg(target_arch = "x86_64")] #[inline(always)]
+        unsafe fn parse_u4_exact(ptr: *const u8, at: usize, n: usize) -> u64 {
+            // SAFETY: caller guarantees `at >= 6`, `1 <= n <= 4`, and `at + n <= len`, so `at + n - 4 >= 3` and `at + n <= len`.
+            let raw = unsafe { core::ptr::read_unaligned(ptr.add(at + n - 4) as *const u32) }.to_le();
+            swar_dec4_le(raw & (0x0f0f_0f0fu32 << ((4 - n) << 3)))
+        }
         /// Parses a `Range` header value into `out`, returning the number of specs written.
-        #[inline] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
+        #[inline(always)] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
             let (len, ptr) = (input.len(), input.as_ptr());
-            if len < 7 || !is_bytes_unit(input) || input[5] != b'=' {
+            // SAFETY: `len >= 8` checked before unaligned `u64` prefix load.
+            if len < 8 || ((unsafe { core::ptr::read_unaligned(ptr as *const u64) }.to_le() & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) != u64::from_le_bytes(*b"bytes=\0\0") {
                 return parse_byte_ranges_slow(input, 0, 0, out);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if (22..=38).contains(&len) {
+                use crate::simd::arch::*;
+                let (rem, cap, mut count, mut pos) = (len - 6, out.len(), 0usize, 0usize);
+                let sh = 32 - rem;
+                // SAFETY: SSE2 is baseline on x86_64 and `22 <= len <= 38`, so `[6..22]` and `[len-16..len]` are in bounds.
+                let (nd, dash, comma, sp) = unsafe {
+                    let (v0, v1) = (_mm_loadu_si128(ptr.add(6) as *const __m128i), _mm_loadu_si128(ptr.add(len - 16) as *const __m128i));
+                    let (v80, vm119, vdash, vcomma, vsp) = (_mm_set1_epi8(80), _mm_set1_epi8(-119), _mm_set1_epi8(b'-' as i8), _mm_set1_epi8(b',' as i8), _mm_set1_epi8(b' ' as i8));
+                    macro_rules! m32 { ($a:expr, $b:expr) => { ((_mm_movemask_epi8($a) as u32 as u64) | ((((_mm_movemask_epi8($b) as u32) >> sh) as u64) << 16)) }; }
+                    (
+                        m32!(_mm_cmpgt_epi8(_mm_add_epi8(v0, v80), vm119), _mm_cmpgt_epi8(_mm_add_epi8(v1, v80), vm119)) | (1u64 << rem),
+                        m32!(_mm_cmpeq_epi8(v0, vdash), _mm_cmpeq_epi8(v1, vdash)),
+                        m32!(_mm_cmpeq_epi8(v0, vcomma), _mm_cmpeq_epi8(v1, vcomma)),
+                        m32!(_mm_cmpeq_epi8(v0, vsp), _mm_cmpeq_epi8(v1, vsp)),
+                    )
+                };
+                loop {
+                    let n1 = (nd >> pos).trailing_zeros() as usize;
+                    if n1 == 0 || n1 > 4 || ((dash >> (pos + n1)) & 1) == 0 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
+                    let p2 = pos + n1 + 1;
+                    let n2 = (nd >> p2).trailing_zeros() as usize;
+                    if n2 == 0 || n2 > 4 { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
+                    // SAFETY: `6 + pos >= 6`, `1 <= n1, n2 <= 4`, and `6 + p2 + n2 <= len`.
+                    let (start, end) = unsafe { (parse_u4_exact(ptr, 6 + pos, n1), parse_u4_exact(ptr, 6 + p2, n2)) };
+                    if start > end || count >= cap { return parse_byte_ranges_slow(input, 6 + pos, count, out); }
+                    // SAFETY: `count < cap == out.len()`.
+                    unsafe { *out.get_unchecked_mut(count) = ByteRangeSpec::FromTo(start, end); }
+                    count += 1;
+                    let after = p2 + n2;
+                    if after == rem { return Ok(count); }
+                    if ((comma >> after) & 1) == 0 { return parse_byte_ranges_slow(input, 6 + pos, count - 1, out); }
+                    pos = after + 1 + (((sp >> (after + 1)) & 1) as usize);
+                }
             }
             let (mut i, mut count, cap) = (6usize, 0usize, out.len());
             loop {
                 let save_i = i;
-                let Some(start) = parse_u4_leaf(ptr, len, &mut i) else {
-                    return parse_byte_ranges_slow(input, save_i, count, out);
-                };
+                let Some(start) = parse_u4_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
                 // SAFETY: `i < len` checked before dereference.
-                if i >= len || unsafe { *ptr.add(i) } != b'-' {
-                    return parse_byte_ranges_slow(input, save_i, count, out);
-                }
+                if i >= len || unsafe { *ptr.add(i) } != b'-' { return parse_byte_ranges_slow(input, save_i, count, out); }
                 i += 1;
-                let Some(end) = parse_u4_leaf(ptr, len, &mut i) else {
-                    return parse_byte_ranges_slow(input, save_i, count, out);
-                };
-                if start > end || count >= cap {
-                    return parse_byte_ranges_slow(input, save_i, count, out);
-                }
+                let Some(end) = parse_u4_leaf(ptr, len, &mut i) else { return parse_byte_ranges_slow(input, save_i, count, out); };
+                if start > end || count >= cap { return parse_byte_ranges_slow(input, save_i, count, out); }
                 // SAFETY: `count < cap == out.len()`.
                 unsafe { *out.get_unchecked_mut(count) = ByteRangeSpec::FromTo(start, end); }
                 count += 1;
                 if i == len { return Ok(count); }
                 // SAFETY: `i < len`.
-                if unsafe { *ptr.add(i) } != b',' {
-                    return parse_byte_ranges_slow(input, save_i, count - 1, out);
-                }
+                if unsafe { *ptr.add(i) } != b',' { return parse_byte_ranges_slow(input, save_i, count - 1, out); }
                 i += 1;
                 // SAFETY: `i < len` checked before dereference.
                 if i < len && unsafe { *ptr.add(i) } == b' ' { i += 1; }
@@ -663,14 +616,11 @@ pub mod range {
             if s.windows(2).all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end)) { return; }
             if s.len() <= 16 {
                 for i in 1..s.len() {
-                    let key = s[i];
-                    let mut j = i;
+                    let (key, mut j) = (s[i], i);
                     while j > 0 && (s[j - 1].start, s[j - 1].end) > (key.start, key.end) { s[j] = s[j - 1]; j -= 1; }
                     s[j] = key;
                 }
-            } else {
-                s.sort_unstable_by_key(|r| (r.start, r.end));
-            }
+            } else { s.sort_unstable_by_key(|r| (r.start, r.end)); }
         }
         /// Sorts and coalesces overlapping or adjacent resolved byte ranges in place (dropping empty/inverted ranges).
         pub fn coalesce_byte_ranges(ranges: &mut [ResolvedByteRange]) -> usize {
@@ -694,15 +644,9 @@ pub mod range {
             for i in 1..n {
                 let r = out[i];
                 if r.start <= out[w].end {
-                    overlaps += 1;
-                    ensure!(overlaps <= max_overlaps, RangeError::TooManyOverlaps);
+                    overlaps += 1; ensure!(overlaps <= max_overlaps, RangeError::TooManyOverlaps);
                     out[w].end = out[w].end.max(r.end);
-                } else if r.start == out[w].end.saturating_add(1) {
-                    out[w].end = r.end;
-                } else {
-                    w += 1;
-                    out[w] = r;
-                }
+                } else if r.start == out[w].end.saturating_add(1) { out[w].end = r.end; } else { w += 1; out[w] = r; }
             }
             Ok(w + 1)
         }
@@ -761,27 +705,13 @@ pub mod cond {
         #[inline(always)] const fn day_hash(b0: u8, b1: u8) -> usize { ((b0 as usize) ^ ((b1 as usize) << 1)) & 15 }
         #[inline(always)] const fn month_hash(b1: u8, b2: u8) -> usize { ((b1 as usize).wrapping_mul(17).wrapping_add(b2 as usize)) & 31 }
         const DAY_LUT: [u32; 16] = {
-            let mut lut = [0u32; 16];
-            let mut i = 0usize;
-            while i < 7 {
-                let (b0, b1, b2) = (DAYS_4[i * 4], DAYS_4[i * 4 + 1], DAYS_4[i * 4 + 2]);
-                let h = day_hash(b0, b1);
-                assert!(lut[h] == 0);
-                lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000;
-                i += 1;
-            }
+            let (mut lut, mut i) = ([0u32; 16], 0usize);
+            while i < 7 { let (b0, b1, b2) = (DAYS_4[i * 4], DAYS_4[i * 4 + 1], DAYS_4[i * 4 + 2]); let h = day_hash(b0, b1); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | 0x0100_0000; i += 1; }
             lut
         };
         const MONTH_LUT: [u32; 32] = {
-            let mut lut = [0u32; 32];
-            let mut i = 0usize;
-            while i < 12 {
-                let (b0, b1, b2) = (MONTHS_4[i * 4], MONTHS_4[i * 4 + 1], MONTHS_4[i * 4 + 2]);
-                let h = month_hash(b1, b2);
-                assert!(lut[h] == 0);
-                lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24);
-                i += 1;
-            }
+            let (mut lut, mut i) = ([0u32; 32], 0usize);
+            while i < 12 { let (b0, b1, b2) = (MONTHS_4[i * 4], MONTHS_4[i * 4 + 1], MONTHS_4[i * 4 + 2]); let h = month_hash(b1, b2); assert!(lut[h] == 0); lut[h] = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | (((i as u32) + 1) << 24); i += 1; }
             lut
         };
         #[inline(always)] fn is_day3(b: &[u8]) -> bool {
@@ -791,103 +721,43 @@ pub mod cond {
         #[inline(always)] fn dec2(b: &[u8]) -> Option<u8> { let (d0, d1) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0')); (d0 <= 9 && d1 <= 9).then_some(d0 * 10 + d1) }
         #[inline(always)] fn dec4(b: &[u8]) -> Option<u16> {
             let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(0x3030_3030);
-            if ((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) != 0 { return None; }
-            Some(((w & 0xf) * 1000 + ((w >> 8) & 0xf) * 100 + ((w >> 16) & 0xf) * 10 + ((w >> 24) & 0xf)) as u16)
+            (((w | w.wrapping_add(0x0606_0606)) & 0xf0f0_f0f0) == 0).then(|| ((w & 0xf) * 1000 + ((w >> 8) & 0xf) * 100 + ((w >> 16) & 0xf) * 10 + ((w >> 24) & 0xf)) as u16)
         }
-        #[inline(always)] fn parse_month(b: &[u8]) -> Option<u8> {
-            let e = MONTH_LUT[month_hash(b[1], b[2])];
-            let key = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
-            ((e & 0x00ff_ffff) == key).then_some((e >> 24) as u8)
-        }
-        #[inline(always)] fn days_in_month(y: u16, m: u8) -> u8 {
-            let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
-            match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + u8::from(leap), _ => 0 }
-        }
+        #[inline(always)] fn parse_month(b: &[u8]) -> Option<u8> { let e = MONTH_LUT[month_hash(b[1], b[2])]; ((e & 0x00ff_ffff) == ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16))).then_some((e >> 24) as u8) }
+        #[inline(always)] fn days_in_month(y: u16, m: u8) -> u8 { match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + u8::from((y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)), _ => 0 } }
         #[inline(always)] fn parse_hms(b: &[u8]) -> Option<(u8, u8, u8)> {
             let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
             if (w & 0x0000_ff00_00ff_0000) != 0x0000_3a00_003a_0000 { return None; }
             let d = ((w & !0x0000_ff00_00ff_0000) | 0x0000_3000_0030_0000).wrapping_sub(0x3030_3030_3030_3030);
             if ((d | d.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0) != 0 { return None; }
-            let h = ((d & 0xf) * 10 + ((d >> 8) & 0xf)) as u8;
-            let m = (((d >> 24) & 0xf) * 10 + ((d >> 32) & 0xf)) as u8;
-            let s = (((d >> 48) & 0xf) * 10 + ((d >> 56) & 0xf)) as u8;
+            let (h, m, s) = (((d & 0xf) * 10 + ((d >> 8) & 0xf)) as u8, (((d >> 24) & 0xf) * 10 + ((d >> 32) & 0xf)) as u8, (((d >> 48) & 0xf) * 10 + ((d >> 56) & 0xf)) as u8);
             (h <= 23 && m <= 59 && s <= 60).then_some((h, m, s))
         }
-        #[inline(always)] fn build_date(year: u16, month: u8, day: u8, (hour, minute, second): (u8, u8, u8)) -> Result<HttpDate, CondError> {
-            ensure!(day >= 1 && (day <= 28 || day <= days_in_month(year, month)), CondError::InvalidDate);
-            Ok(HttpDate { year, month, day, hour, minute, second })
-        }
+        #[inline(always)] fn build_date(year: u16, month: u8, day: u8, (hour, minute, second): (u8, u8, u8)) -> Result<HttpDate, CondError> { ensure!(day >= 1 && (day <= 28 || day <= days_in_month(year, month)), CondError::InvalidDate); Ok(HttpDate { year, month, day, hour, minute, second }) }
         #[inline(always)] fn civil_era_doe(year: u16, m: u8, d: u8) -> (u32, u32) {
-            let y = (year as u32) + 400 - u32::from(m <= 2);
-            let era = y / 400;
-            let yoe = y - era * 400;
-            let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u32 + 2) / 5 + d as u32 - 1;
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-            (era, doe)
+            let y = (year as u32) + 400 - u32::from(m <= 2); let era = y / 400; let yoe = y - era * 400;
+            (era, yoe * 365 + yoe / 4 - yoe / 100 + (153 * (if m > 2 { m - 3 } else { m + 9 }) as u32 + 2) / 5 + d as u32 - 1)
         }
-        #[inline(always)] fn days_from_civil(year: u16, m: u8, d: u8) -> i64 {
-            let (era, doe) = civil_era_doe(year, m, d);
-            (era as i64) * 146_097 + (doe as i64) - 865_565
-        }
+        #[inline(always)] fn days_from_civil(year: u16, m: u8, d: u8) -> i64 { let (era, doe) = civil_era_doe(year, m, d); (era as i64) * 146_097 + (doe as i64) - 865_565 }
         impl HttpDate {
             /// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`).
             #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_http_date(input) }
             /// Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1).
             #[inline] pub fn to_unix_secs(self) -> i64 { days_from_civil(self.year, self.month, self.day) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
-            /// Returns `true` if all date/time fields are within valid RFC 9110 ranges (`year <= 9999`, valid calendar `month`/`day`, `hour <= 23`, `minute <= 59`, `second <= 60`).
             #[inline(always)] fn is_valid(self) -> bool {
-                self.year <= 9999
-                    && (1..=12).contains(&self.month)
-                    && self.day >= 1
-                    && (self.day <= 28 || self.day <= days_in_month(self.year, self.month))
-                    && self.hour <= 23
-                    && self.minute <= 59
-                    && self.second <= 60
+                self.year <= 9999 && (1..=12).contains(&self.month) && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60
             }
             /// Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid.
             #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
                 if buf.len() < 29 || !self.is_valid() { return None; }
-                let (_, doe) = civil_era_doe(self.year, self.month, self.day);
-                let di = ((doe + 3) % 7) as usize * 4;
-                let mi = (self.month - 1) as usize * 4;
-                let pairs = crate::range::DEC_PAIRS;
+                let (di, mi, pairs) = ((((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize) * 4, (self.month - 1) as usize * 4, crate::range::DEC_PAIRS);
                 let pair = |v: u8| { let i = (v as usize) * 2; (pairs[i], pairs[i + 1]) };
-                let (d0, d1) = pair(self.day);
-                let (y0, y1) = pair((self.year / 100) as u8);
-                let (y2, y3) = pair((self.year % 100) as u8);
-                let (h0, h1) = pair(self.hour);
-                let (m0, m1) = pair(self.minute);
-                let (s0, s1) = pair(self.second);
-                let out = &mut buf[..29];
-                out[0] = DAYS_4[di];
-                out[1] = DAYS_4[di + 1];
-                out[2] = DAYS_4[di + 2];
-                out[3] = DAYS_4[di + 3];
-                out[4] = b' ';
-                out[5] = d0;
-                out[6] = d1;
-                out[7] = b' ';
-                out[8] = MONTHS_4[mi];
-                out[9] = MONTHS_4[mi + 1];
-                out[10] = MONTHS_4[mi + 2];
-                out[11] = MONTHS_4[mi + 3];
-                out[12] = y0;
-                out[13] = y1;
-                out[14] = y2;
-                out[15] = y3;
-                out[16] = b' ';
-                out[17] = h0;
-                out[18] = h1;
-                out[19] = b':';
-                out[20] = m0;
-                out[21] = m1;
-                out[22] = b':';
-                out[23] = s0;
-                out[24] = s1;
-                out[25] = b' ';
-                out[26] = b'G';
-                out[27] = b'M';
-                out[28] = b'T';
+                let ((d0, d1), (y0, y1), (y2, y3), (h0, h1), (m0, m1), (s0, s1)) = (pair(self.day), pair((self.year / 100) as u8), pair((self.year % 100) as u8), pair(self.hour), pair(self.minute), pair(self.second));
+                buf[..29].copy_from_slice(&[
+                    DAYS_4[di], DAYS_4[di + 1], DAYS_4[di + 2], DAYS_4[di + 3], b' ', d0, d1, b' ',
+                    MONTHS_4[mi], MONTHS_4[mi + 1], MONTHS_4[mi + 2], MONTHS_4[mi + 3], y0, y1, y2, y3, b' ',
+                    h0, h1, b':', m0, m1, b':', s0, s1, b' ', b'G', b'M', b'T',
+                ]);
                 // SAFETY: all 29 bytes written to `buf[..29]` are ASCII.
                 Some(unsafe { core::str::from_utf8_unchecked(&buf[..29]) })
             }
@@ -896,16 +766,9 @@ pub mod cond {
         /// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`).
         #[inline] pub fn parse_http_date(input: &[u8]) -> Result<HttpDate, CondError> {
             let b = trim_ows(input);
-            if b.len() == 29 {
-                let sep_bad = (u16::from_le_bytes([b[3], b[4]]) ^ u16::from_le_bytes(*b", ")) as u32
-                    | (b[7] ^ b' ') as u32
-                    | (b[11] ^ b' ') as u32
-                    | (b[16] ^ b' ') as u32
-                    | (u32::from_le_bytes([b[25], b[26], b[27], b[28]]) ^ u32::from_le_bytes(*b" GMT"));
-                if sep_bad == 0 {
-                    ensure!(is_day3(b), CondError::InvalidDate);
-                    return build_date(dec4(&b[12..16]).ok_or(CondError::InvalidDate)?, parse_month(&b[8..11]).ok_or(CondError::InvalidDate)?, dec2(&b[5..7]).ok_or(CondError::InvalidDate)?, parse_hms(&b[17..25]).ok_or(CondError::InvalidDate)?);
-                }
+            if b.len() == 29 && ((u16::from_le_bytes([b[3], b[4]]) ^ u16::from_le_bytes(*b", ")) as u32 | ((b[7] ^ b' ') | (b[11] ^ b' ') | (b[16] ^ b' ')) as u32 | (u32::from_le_bytes([b[25], b[26], b[27], b[28]]) ^ u32::from_le_bytes(*b" GMT"))) == 0 {
+                ensure!(is_day3(b), CondError::InvalidDate);
+                return build_date(dec4(&b[12..16]).ok_or(CondError::InvalidDate)?, parse_month(&b[8..11]).ok_or(CondError::InvalidDate)?, dec2(&b[5..7]).ok_or(CondError::InvalidDate)?, parse_hms(&b[17..25]).ok_or(CondError::InvalidDate)?);
             }
             parse_http_date_obs(b)
         }
@@ -941,8 +804,7 @@ pub mod cond {
         #[inline(always)] fn parse_etag_at(b: &[u8]) -> Result<(EntityTag<'_>, usize), CondError> {
             let (weak, start) = if b.len() >= 3 && b[0] == b'W' && b[1] == b'/' { (true, 2usize) } else { (false, 0usize) };
             ensure!(b.get(start) == Some(&b'"'), CondError::InvalidETag);
-            let (tag_start, len, ptr) = (start + 1, b.len(), b.as_ptr());
-            let mut i = tag_start;
+            let (tag_start, len, ptr, mut i) = (start + 1, b.len(), b.as_ptr(), start + 1);
             #[cfg(target_arch = "x86_64")]
             if i + 16 <= len {
                 use core::arch::x86_64::*;
@@ -950,50 +812,28 @@ pub mod cond {
                 let (v20, v22, v7f) = unsafe { (_mm_set1_epi8(0x20), _mm_set1_epi8(b'"' as i8), _mm_set1_epi8(0x7f)) };
                 while i + 16 <= len {
                     // SAFETY: SSE2 is baseline on x86_64 and `i + 16 <= len`.
-                    let m = unsafe {
-                        let d = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-                        let le20 = _mm_cmpeq_epi8(_mm_min_epu8(d, v20), d);
-                        let stop = _mm_or_si128(_mm_or_si128(le20, _mm_cmpeq_epi8(d, v22)), _mm_cmpeq_epi8(d, v7f));
-                        _mm_movemask_epi8(stop) as u32
-                    };
-                    if m != 0 {
-                        let pos = i + m.trailing_zeros() as usize;
-                        // SAFETY: `pos < i + 16 <= len`.
-                        return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) };
-                    }
+                    let m = unsafe { let d = _mm_loadu_si128(ptr.add(i) as *const __m128i); _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8(d, v20), d), _mm_cmpeq_epi8(d, v22)), _mm_cmpeq_epi8(d, v7f))) as u32 };
+                    if m != 0 { let pos = i + m.trailing_zeros() as usize; return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) }; }
                     i += 16;
                 }
             }
-            if i + 8 <= len {
-                while i + 8 <= len {
-                    // SAFETY: `i + 8 <= len`.
-                    let w = unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u64) }.to_le();
-                    let lt21 = w.wrapping_sub(0x2121_2121_2121_2121) & !w & 0x8080_8080_8080_8080;
-                    let bad = lt21 | marbhttp_header_secure::_swar::word_has_mask(w, b'"') | marbhttp_header_secure::_swar::word_has_mask(w, 0x7f);
-                    if bad != 0 {
-                        let pos = i + ((bad.trailing_zeros() as usize) >> 3);
-                        // SAFETY: `pos < i + 8 <= len`.
-                        return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) };
-                    }
-                    i += 8;
-                }
+            while i + 8 <= len {
+                // SAFETY: `i + 8 <= len`.
+                let w = unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u64) }.to_le();
+                let bad = (w.wrapping_sub(0x2121_2121_2121_2121) & !w & 0x8080_8080_8080_8080) | marbhttp_header_secure::_swar::word_has_mask(w, b'"') | marbhttp_header_secure::_swar::word_has_mask(w, 0x7f);
+                if bad != 0 { let pos = i + ((bad.trailing_zeros() as usize) >> 3); return if unsafe { *ptr.add(pos) } == b'"' { Ok((EntityTag { weak, tag: &b[tag_start..pos] }, pos + 1)) } else { Err(CondError::InvalidETag) }; }
+                i += 8;
             }
             while i < len {
                 // SAFETY: `i < len`.
                 let c = unsafe { *ptr.add(i) };
                 if c == b'"' { return Ok((EntityTag { weak, tag: &b[tag_start..i] }, i + 1)); }
-                ensure!(c >= 0x21 && c != 0x7f, CondError::InvalidETag);
-                i += 1;
+                ensure!(c >= 0x21 && c != 0x7f, CondError::InvalidETag); i += 1;
             }
             Err(CondError::InvalidETag)
         }
         /// Parses a single RFC 9110 §8.8.3 `ETag` header value.
-        #[inline] pub fn parse_etag(input: &[u8]) -> Result<EntityTag<'_>, CondError> {
-            let b = trim_ows(input);
-            let (et, end) = parse_etag_at(b)?;
-            ensure!(end == b.len(), CondError::InvalidETag);
-            Ok(et)
-        }
+        #[inline] pub fn parse_etag(input: &[u8]) -> Result<EntityTag<'_>, CondError> { let b = trim_ows(input); let (et, end) = parse_etag_at(b)?; ensure!(end == b.len(), CondError::InvalidETag); Ok(et) }
         /// Zero-allocation iterator over entity-tags in a comma-separated `If-Match` / `If-None-Match` header value.
         #[derive(Clone, Debug)] pub struct EntityTagListIter<'a> { rest: &'a [u8], done: bool }
         impl<'a> Iterator for EntityTagListIter<'a> {
@@ -1005,16 +845,8 @@ pub mod cond {
                 if i == len { self.done = true; return None; }
                 match parse_etag_at(&b[i..]) {
                     Ok((et, consumed)) => {
-                        i += consumed;
-                        while i < len && matches!(b[i], b' ' | b'\t') { i += 1; }
-                        if i == len {
-                            (self.done, self.rest) = (true, b"");
-                        } else if b[i] == b',' {
-                            self.rest = &b[i + 1..];
-                        } else {
-                            self.done = true;
-                            return Some(Err(CondError::InvalidETag));
-                        }
+                        i += consumed; while i < len && matches!(b[i], b' ' | b'\t') { i += 1; }
+                        if i == len { (self.done, self.rest) = (true, b""); } else if b[i] == b',' { self.rest = &b[i + 1..]; } else { self.done = true; return Some(Err(CondError::InvalidETag)); }
                         Some(Ok(et))
                     }
                     Err(e) => { self.done = true; Some(Err(e)) }
@@ -1025,17 +857,11 @@ pub mod cond {
         /// Parses a comma-separated list of entity-tags (excluding `*`) into a zero-allocation iterator.
         #[inline] pub fn parse_etag_list(input: &[u8]) -> EntityTagListIter<'_> { EntityTagListIter { rest: input, done: false } }
         #[inline(always)] fn eval_etag_precond(header: &[u8], current: Option<&EntityTag<'_>>, strong: bool) -> Result<bool, CondError> {
-            let b = trim_ows(header);
-            ensure!(!b.is_empty(), CondError::InvalidETag);
+            let b = trim_ows(header); ensure!(!b.is_empty(), CondError::InvalidETag);
             if b == b"*" { return Ok(if strong { current.is_some() } else { current.is_none() }); }
             let (mut saw_any, mut matched) = (false, false);
-            for item in parse_etag_list(b) {
-                let et = item?;
-                saw_any = true;
-                if let Some(cur) = current { if if strong { cur.strong_eq(&et) } else { cur.weak_eq(&et) } { matched = true; } }
-            }
-            ensure!(saw_any, CondError::InvalidETag);
-            Ok(if strong { matched } else { !matched })
+            for item in parse_etag_list(b) { let et = item?; saw_any = true; if let Some(cur) = current { if if strong { cur.strong_eq(&et) } else { cur.weak_eq(&et) } { matched = true; } } }
+            ensure!(saw_any, CondError::InvalidETag); Ok(if strong { matched } else { !matched })
         }
         /// Evaluates RFC 9110 §13.1.1 `If-Match` precondition against `current`.
         /// Returns `Ok(true)` if the precondition passes (proceed), `Ok(false)` if it fails (respond `412`).
@@ -1043,17 +869,6 @@ pub mod cond {
         /// Evaluates RFC 9110 §13.1.2 `If-None-Match` precondition against `current`.
         /// Returns `Ok(true)` if the precondition passes (no match, proceed), `Ok(false)` if matched (respond `304`/`412`).
         #[inline] pub fn if_none_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> { eval_etag_precond(header, current, false) }
-        const CC_NO_CACHE: u16 = 1 << 0;
-        const CC_NO_STORE: u16 = 1 << 1;
-        const CC_NO_TRANSFORM: u16 = 1 << 2;
-        const CC_ONLY_IF_CACHED: u16 = 1 << 3;
-        const CC_PUBLIC: u16 = 1 << 4;
-        const CC_PRIVATE: u16 = 1 << 5;
-        const CC_MUST_REVALIDATE: u16 = 1 << 6;
-        const CC_PROXY_REVALIDATE: u16 = 1 << 7;
-        const CC_IMMUTABLE: u16 = 1 << 8;
-        const CC_MUST_UNDERSTAND: u16 = 1 << 9;
-        const CC_MAX_STALE: u16 = 1 << 10;
         /// Compact, zero-allocation parsed RFC 9111 §5.2 `Cache-Control` directives.
         #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
         pub struct CacheControl {
@@ -1072,7 +887,8 @@ pub mod cond {
             pub stale_if_error: Option<u32>,
         }
         macro_rules! cc_flag_fns {
-            ($($doc:literal, $fn:ident => $bit:ident),* $(,)?) => {
+            ($($doc:literal, $fn:ident => $bit:ident = $val:expr),* $(,)?) => {
+                $(const $bit: u16 = $val;)*
                 impl CacheControl {
                     /// Parses an RFC 9111 §5.2 `Cache-Control` header value.
                     #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_cache_control(input) }
@@ -1080,39 +896,31 @@ pub mod cond {
                     /// Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present).
                     #[inline] pub fn merge(&mut self, other: Self) {
                         self.flags |= other.flags;
-                        self.max_age = other.max_age.or(self.max_age);
-                        self.s_maxage = other.s_maxage.or(self.s_maxage);
+                        (self.max_age, self.s_maxage, self.min_fresh) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh));
                         self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) };
-                        self.min_fresh = other.min_fresh.or(self.min_fresh);
-                        self.stale_while_revalidate = other.stale_while_revalidate.or(self.stale_while_revalidate);
-                        self.stale_if_error = other.stale_if_error.or(self.stale_if_error);
+                        (self.stale_while_revalidate, self.stale_if_error) = (other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error));
                     }
                 }
             };
         }
         cc_flag_fns!(
-            "Returns `true` if `no-cache` was present.", no_cache => CC_NO_CACHE,
-            "Returns `true` if `no-store` was present.", no_store => CC_NO_STORE,
-            "Returns `true` if `no-transform` was present.", no_transform => CC_NO_TRANSFORM,
-            "Returns `true` if `only-if-cached` was present.", only_if_cached => CC_ONLY_IF_CACHED,
-            "Returns `true` if `public` was present.", public => CC_PUBLIC,
-            "Returns `true` if `private` was present.", private => CC_PRIVATE,
-            "Returns `true` if `must-revalidate` was present.", must_revalidate => CC_MUST_REVALIDATE,
-            "Returns `true` if `proxy-revalidate` was present.", proxy_revalidate => CC_PROXY_REVALIDATE,
-            "Returns `true` if `immutable` was present.", immutable => CC_IMMUTABLE,
-            "Returns `true` if `must-understand` was present.", must_understand => CC_MUST_UNDERSTAND,
-            "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale => CC_MAX_STALE,
+            "Returns `true` if `no-cache` was present.", no_cache => CC_NO_CACHE = 1 << 0,
+            "Returns `true` if `no-store` was present.", no_store => CC_NO_STORE = 1 << 1,
+            "Returns `true` if `no-transform` was present.", no_transform => CC_NO_TRANSFORM = 1 << 2,
+            "Returns `true` if `only-if-cached` was present.", only_if_cached => CC_ONLY_IF_CACHED = 1 << 3,
+            "Returns `true` if `public` was present.", public => CC_PUBLIC = 1 << 4,
+            "Returns `true` if `private` was present.", private => CC_PRIVATE = 1 << 5,
+            "Returns `true` if `must-revalidate` was present.", must_revalidate => CC_MUST_REVALIDATE = 1 << 6,
+            "Returns `true` if `proxy-revalidate` was present.", proxy_revalidate => CC_PROXY_REVALIDATE = 1 << 7,
+            "Returns `true` if `immutable` was present.", immutable => CC_IMMUTABLE = 1 << 8,
+            "Returns `true` if `must-understand` was present.", must_understand => CC_MUST_UNDERSTAND = 1 << 9,
+            "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale => CC_MAX_STALE = 1 << 10,
         );
         #[inline(always)] fn parse_delta_seconds(b: &[u8]) -> Option<u32> {
-            let len = b.len();
-            if len == 0 { return None; }
-            if len <= 9 {
+            if b.is_empty() { return None; }
+            if b.len() <= 9 {
                 let mut v = 0u32;
-                for &c in b {
-                    let d = c.wrapping_sub(b'0');
-                    if d > 9 { return None; }
-                    v = v * 10 + d as u32;
-                }
+                for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; }
                 return Some(v);
             }
             b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) })
@@ -1124,38 +932,30 @@ pub mod cond {
                 use core::arch::x86_64::*;
                 let ptr = input.as_ptr();
                 // SAFETY: SSE2 is baseline on x86_64 and loop condition guarantees `i + 16 <= len`.
-                let (v20, v31, vm103, v80, vm119, vdash) = unsafe {
-                    (_mm_set1_epi8(0x20), _mm_set1_epi8(31), _mm_set1_epi8(-103), _mm_set1_epi8(80), _mm_set1_epi8(-119), _mm_set1_epi8(b'-' as i8))
-                };
+                let (v20, v31, vm103, v80, vm119, vdash) = unsafe { (_mm_set1_epi8(0x20), _mm_set1_epi8(31), _mm_set1_epi8(-103), _mm_set1_epi8(80), _mm_set1_epi8(-119), _mm_set1_epi8(b'-' as i8)) };
                 while i + 16 <= len {
                     // SAFETY: SSE2 is baseline on x86_64 and `i + 16 <= len`.
                     let m = unsafe {
                         let d = _mm_loadu_si128(ptr.add(i) as *const __m128i);
                         let bad_a = _mm_cmpgt_epi8(_mm_add_epi8(_mm_or_si128(d, v20), v31), vm103);
                         let bad_d = _mm_cmpgt_epi8(_mm_add_epi8(d, v80), vm119);
-                        let stop = _mm_andnot_si128(_mm_cmpeq_epi8(d, vdash), _mm_and_si128(bad_a, bad_d));
-                        _mm_movemask_epi8(stop) as u32
+                        _mm_movemask_epi8(_mm_andnot_si128(_mm_cmpeq_epi8(d, vdash), _mm_and_si128(bad_a, bad_d))) as u32
                     };
-                    if m != 0 {
-                        i += m.trailing_zeros() as usize;
-                        break;
-                    }
+                    if m != 0 { i += m.trailing_zeros() as usize; break; }
                     i += 16;
                 }
             }
             while i < len && TOKEN_MAP[input[i] as usize] { i += 1; }
             i
         }
-        #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 {
-            // SAFETY: caller ensures `off + 8 <= b.len()`.
-            unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u64) }.to_le() | 0x2020_2020_2020_2020
-        }
-        #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 {
-            // SAFETY: caller ensures `off + 4 <= b.len()`.
-            unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u32) }.to_le() | 0x2020_2020
-        }
+        // SAFETY: caller ensures `off + size_of::<T>() <= b.len()`.
+        #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u64) }.to_le() | 0x2020_2020_2020_2020 }
+        // SAFETY: caller ensures `off + 4 <= b.len()`.
+        #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 { unsafe { core::ptr::read_unaligned(b.as_ptr().add(off) as *const u32) }.to_le() | 0x2020_2020 }
         /// Parses an RFC 9111 §5.2 `Cache-Control` header value in O(N) time and O(1) stack space.
         pub fn parse_cache_control(input: &[u8]) -> Result<CacheControl, CondError> {
+            const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) }
+            const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
             let (mut cc, mut i, len) = (CacheControl::default(), 0usize, input.len());
             while i < len {
                 while i < len && matches!(input[i], b' ' | b'\t' | b',') { i += 1; }
@@ -1165,11 +965,9 @@ pub mod cond {
                 ensure!(i > ns, CondError::InvalidCacheControl);
                 let (name, mut val) = (&input[ns..i], None);
                 if i < len && input[i] == b'=' {
-                    i += 1;
-                    ensure!(i < len, CondError::InvalidCacheControl);
+                    i += 1; ensure!(i < len, CondError::InvalidCacheControl);
                     if input[i] == b'"' {
-                        i += 1;
-                        let (vs, mut closed) = (i, false);
+                        i += 1; let (vs, mut closed) = (i, false);
                         while i < len {
                             let c = input[i];
                             if c == b'"' { closed = true; break; }
@@ -1178,59 +976,45 @@ pub mod cond {
                             i += 1;
                         }
                         ensure!(closed, CondError::InvalidCacheControl);
-                        val = Some(&input[vs..i]);
-                        i += 1;
+                        val = Some(&input[vs..i]); i += 1;
                     } else {
-                        let vs = i;
-                        i = scan_cc_token(input, i);
-                        ensure!(i > vs, CondError::InvalidCacheControl);
+                        let vs = i; i = scan_cc_token(input, i); ensure!(i > vs, CondError::InvalidCacheControl);
                         val = Some(&input[vs..i]);
                     }
                 }
                 while i < len && matches!(input[i], b' ' | b'\t') { i += 1; }
                 if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
-                const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) }
-                const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
                 match name.len() {
-                    6 => {
-                        if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 { cc.flags |= CC_PUBLIC; }
-                    }
-                    7 => {
-                        let (a, b) = (lo_u32(name, 0), lo_u32(name, 3));
-                        if a == w4(b"priv") && b == w4(b"vate") { cc.flags |= CC_PRIVATE; }
-                        else if a == w4(b"max-") && b == w4(b"-age") { cc.max_age = val.and_then(parse_delta_seconds).or(cc.max_age); }
-                    }
+                    6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => cc.flags |= CC_PUBLIC,
+                    7 => match (lo_u32(name, 0), lo_u32(name, 3)) {
+                        (a, b) if a == w4(b"priv") && b == w4(b"vate") => cc.flags |= CC_PRIVATE,
+                        (a, b) if a == w4(b"max-") && b == w4(b"-age") => cc.max_age = val.and_then(parse_delta_seconds).or(cc.max_age),
+                        _ => {}
+                    },
                     8 => match lo_u64(name, 0) {
                         x if x == w8(b"no-cache") => cc.flags |= CC_NO_CACHE,
                         x if x == w8(b"no-store") => cc.flags |= CC_NO_STORE,
                         x if x == w8(b"s-maxage") => cc.s_maxage = val.and_then(parse_delta_seconds).or(cc.s_maxage),
                         _ => {}
                     },
-                    9 => {
-                        let (w0, last) = (lo_u64(name, 0), name[8] | 0x20);
-                        if w0 == w8(b"immutabl") && last == b'e' { cc.flags |= CC_IMMUTABLE; }
-                        else if w0 == w8(b"min-fres") && last == b'h' { cc.min_fresh = val.and_then(parse_delta_seconds).or(cc.min_fresh); }
-                        else if w0 == w8(b"max-stal") && last == b'e' {
-                            cc.flags |= CC_MAX_STALE;
-                            cc.max_stale = match val { None => None, Some(v) => parse_delta_seconds(v).or(cc.max_stale) };
-                        }
-                    }
-                    12 => {
-                        if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") { cc.flags |= CC_NO_TRANSFORM; }
-                    }
-                    14 => {
-                        let (w0, w1) = (lo_u64(name, 0), lo_u64(name, 6));
-                        if w0 == w8(b"only-if-") && w1 == w8(b"f-cached") { cc.flags |= CC_ONLY_IF_CACHED; }
-                        else if w0 == w8(b"stale-if") && w1 == w8(b"if-error") { cc.stale_if_error = val.and_then(parse_delta_seconds).or(cc.stale_if_error); }
-                    }
-                    15 => {
-                        let (w0, w1) = (lo_u64(name, 0), lo_u64(name, 7));
-                        if w0 == w8(b"must-rev") && w1 == w8(b"validate") { cc.flags |= CC_MUST_REVALIDATE; }
-                        else if w0 == w8(b"must-und") && w1 == w8(b"derstand") { cc.flags |= CC_MUST_UNDERSTAND; }
-                    }
-                    16 => {
-                        if lo_u64(name, 0) == w8(b"proxy-re") && lo_u64(name, 8) == w8(b"validate") { cc.flags |= CC_PROXY_REVALIDATE; }
-                    }
+                    9 => match (lo_u64(name, 0), name[8] | 0x20) {
+                        (w0, b'e') if w0 == w8(b"immutabl") => cc.flags |= CC_IMMUTABLE,
+                        (w0, b'h') if w0 == w8(b"min-fres") => cc.min_fresh = val.and_then(parse_delta_seconds).or(cc.min_fresh),
+                        (w0, b'e') if w0 == w8(b"max-stal") => { cc.flags |= CC_MAX_STALE; cc.max_stale = val.and_then(|v| parse_delta_seconds(v).or(cc.max_stale)); }
+                        _ => {}
+                    },
+                    12 if lo_u64(name, 0) == w8(b"no-trans") && lo_u32(name, 8) == w4(b"form") => cc.flags |= CC_NO_TRANSFORM,
+                    14 => match (lo_u64(name, 0), lo_u64(name, 6)) {
+                        (w0, w1) if w0 == w8(b"only-if-") && w1 == w8(b"f-cached") => cc.flags |= CC_ONLY_IF_CACHED,
+                        (w0, w1) if w0 == w8(b"stale-if") && w1 == w8(b"if-error") => cc.stale_if_error = val.and_then(parse_delta_seconds).or(cc.stale_if_error),
+                        _ => {}
+                    },
+                    15 => match (lo_u64(name, 0), lo_u64(name, 7)) {
+                        (w0, w1) if w0 == w8(b"must-rev") && w1 == w8(b"validate") => cc.flags |= CC_MUST_REVALIDATE,
+                        (w0, w1) if w0 == w8(b"must-und") && w1 == w8(b"derstand") => cc.flags |= CC_MUST_UNDERSTAND,
+                        _ => {}
+                    },
+                    16 if lo_u64(name, 0) == w8(b"proxy-re") && lo_u64(name, 8) == w8(b"validate") => cc.flags |= CC_PROXY_REVALIDATE,
                     22 if lo_u64(name, 0) == w8(b"stale-wh") && lo_u64(name, 8) == w8(b"ile-reva") && lo_u64(name, 14) == w8(b"validate") => {
                         cc.stale_while_revalidate = val.and_then(parse_delta_seconds).or(cc.stale_while_revalidate);
                     }
