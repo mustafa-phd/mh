@@ -4,7 +4,7 @@ use bench::diff_oracle::{
     check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_h2_invariants, verify_h3_invariants, verify_range_parity, HttpMessageOracle, ParseVerdict, RequestOracle,
     ResponseOracle,
 };
-use bench::{items, DiffReport};
+use bench::{die_arg, items, DiffReport};
 
 const RESP_SAMPLE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Request-Id: req-0192837465\r\n\r\n";
 const CHUNKED_SAMPLE: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: sha256=abc\r\n\r\n";
@@ -75,7 +75,23 @@ items! {
         println!("chunked={} range={} h2={} h3={} body={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.fails);
         r
     }
-    fn main() -> ExitCode { run_sec_diff().exit_code() }
+    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<bool, String> {
+        let mut help = false;
+        for a in args {
+            match a.as_ref() {
+                "-h" | "--help" => help = true,
+                other => return Err(format!("unknown argument '{other}'")),
+            }
+        }
+        Ok(help)
+    }
+    fn main() -> ExitCode {
+        if parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg) {
+            eprintln!("Usage: sec_diff [OPTIONS]\n\nOptions:\n  -h, --help    Print this help message and exit.");
+            return ExitCode::SUCCESS;
+        }
+        run_sec_diff().exit_code()
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +105,8 @@ mod tests {
             let clean = SecDiffReport { totals: [431, 200, 50, 18, 12, 34, 16, 9, 35], fails: [0; 14] };
             assert!(!clean.has_failures() && clean.exit_code() == ExitCode::SUCCESS);
             (0..14).for_each(|i| { let mut f = clean; f.fails[i] = 1; assert!(f.has_failures() && f.exit_code() == ExitCode::FAILURE); });
+            assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (true, true, false));
+            assert!(parse_cli(["--unknown"]).is_err());
         }
     }
 }
