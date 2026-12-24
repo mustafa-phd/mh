@@ -108,6 +108,7 @@ compact_items! {
         }
     }
 
+    #[cold] #[inline(never)]
     fn sf_parse_params(s: &[u8], i: &mut usize) -> Option<()> {
         while s.get(*i) == Some(&b';') {
             *i += 1;
@@ -118,19 +119,21 @@ compact_items! {
         Some(())
     }
 
+    #[cold] #[inline(never)]
     fn sf_parse_inner_list(s: &[u8], i: &mut usize) -> Option<()> {
         *i += 1;
         sf_skip_sp(s, i);
         while s.get(*i) != Some(&b')') {
             sf_parse_bare_item(s, i)?;
-            sf_parse_params(s, i)?;
+            if s.get(*i) == Some(&b';') { sf_parse_params(s, i)?; }
             let mut sp = false;
             while s.get(*i) == Some(&b' ') { (*i, sp) = (*i + 1, true); }
             if s.get(*i) == Some(&b')') { break; }
             if !sp { return None; }
         }
         *i += 1;
-        sf_parse_params(s, i)
+        if s.get(*i) == Some(&b';') { sf_parse_params(s, i)?; }
+        Some(())
     }
 
     impl ExtensiblePriority {
@@ -140,7 +143,8 @@ compact_items! {
         /// Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.
         #[inline(always)] pub const fn new(urgency: u8, incremental: bool) -> Self { Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental } }
 
-        fn parse_into(&mut self, input: &[u8]) -> Option<()> {
+        #[cold] #[inline(never)]
+        fn parse_into_slow(&mut self, input: &[u8]) -> Option<()> {
             let mut i = 0usize;
             sf_skip_ows(input, &mut i);
             if i == input.len() { return Some(()); }
@@ -149,8 +153,15 @@ compact_items! {
                 let val = if input.get(i) == Some(&b'=') {
                     i += 1;
                     if input.get(i) == Some(&b'(') { sf_parse_inner_list(input, &mut i)?; SfVal::Other }
-                    else { let v = sf_parse_bare_item(input, &mut i)?; sf_parse_params(input, &mut i)?; v }
-                } else { sf_parse_params(input, &mut i)?; SfVal::Bool(true) };
+                    else {
+                        let v = sf_parse_bare_item(input, &mut i)?;
+                        if input.get(i) == Some(&b';') { sf_parse_params(input, &mut i)?; }
+                        v
+                    }
+                } else {
+                    if input.get(i) == Some(&b';') { sf_parse_params(input, &mut i)?; }
+                    SfVal::Bool(true)
+                };
                 if key == b"u" { self.urgency = match val { SfVal::Int(n) if (0..=7).contains(&n) => n as u8, _ => Self::DEFAULT.urgency }; }
                 else if key == b"i" { self.incremental = match val { SfVal::Bool(b) => b, _ => Self::DEFAULT.incremental }; }
                 sf_skip_ows(input, &mut i);
@@ -159,6 +170,26 @@ compact_items! {
                 i += 1;
                 sf_skip_ows(input, &mut i);
                 if i == input.len() { return None; }
+            }
+        }
+
+        #[inline(always)]
+        fn parse_into(&mut self, input: &[u8]) -> Option<()> {
+            match input {
+                [] => Some(()),
+                [b'i'] => { self.incremental = true; Some(()) }
+                [b'u', b'=', d @ b'0'..=b'7'] => { self.urgency = d - b'0'; Some(()) }
+                [b'u', b'=', d @ b'0'..=b'7', b',', b' ', b'i'] | [b'u', b'=', d @ b'0'..=b'7', b',', b'i']
+                | [b'i', b',', b' ', b'u', b'=', d @ b'0'..=b'7'] | [b'i', b',', b'u', b'=', d @ b'0'..=b'7'] => {
+                    (self.urgency, self.incremental) = (d - b'0', true);
+                    Some(())
+                }
+                [b'i', b'=', b'?', b @ (b'0' | b'1')] => { self.incremental = *b == b'1'; Some(()) }
+                [b'u', b'=', d @ b'0'..=b'7', b',', b' ', b'i', b'=', b'?', b @ (b'0' | b'1')] => {
+                    (self.urgency, self.incremental) = (d - b'0', *b == b'1');
+                    Some(())
+                }
+                _ => self.parse_into_slow(input),
             }
         }
 
