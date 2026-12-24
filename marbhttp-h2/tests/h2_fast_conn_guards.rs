@@ -305,7 +305,7 @@ fn h2c_head_method_and_local_settings_ack_state() {
     srv.send_response(1, &[(b":status", b"200"), (b"content-length", b"4096")], true, &mut out).unwrap();
     assert_eq!(srv.stream_state(1), StreamState::Closed);
 
-    // 2. Repeat send_local_settings emits an empty SETTINGS frame (0 params) and never reverts peer settings.
+    // 2. Repeat send_local_settings emits an empty SETTINGS frame (0 params) and never reverts peer or local settings.
     let mut sender = H2Connection::new(H2Config::new().with_initial_window_size(65_535));
     let mut peer = H2Connection::new_client(H2Config::new());
     let (mut f1, mut f2, mut f3) = (Vec::new(), Vec::new(), Vec::new());
@@ -315,20 +315,23 @@ fn h2c_head_method_and_local_settings_ack_state() {
     assert_eq!(w3, 9, "repeat send_local_settings must emit an empty 9-byte SETTINGS frame");
     assert_eq!(parse_frame(&f3, 16_384).unwrap(), (Frame::Settings { ack: false, payload: &[] }, 9));
     assert_eq!(sender.pending_settings_acks(), 3);
+    let mut ack = Vec::new();
+    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut ack).unwrap();
     for frame in [&f1, &f2, &f3] {
         assert_eq!(peer.feed_frame(frame).unwrap().0, H2Event::Settings { ack: false });
+        assert_eq!(sender.feed_frame(&ack).unwrap().0, H2Event::Settings { ack: true });
     }
+    assert_eq!(sender.pending_settings_acks(), 0);
     assert_eq!(peer.remote_initial_window_size(), 131_072, "repeat send_local_settings must not revert peer InitialWindowSize");
+    assert_eq!(sender.config().initial_window_size, 131_072, "local InitialWindowSize must stay synchronized with peer after all ACKs");
 
-    // 3. SETTINGS ACK deadline is armed immediately on send_local_settings / send_settings without waiting for poll_timers.
+    // 3. SETTINGS ACK deadline is armed immediately on send_local_settings / send_settings / on_bdp_ping_ack without waiting for poll_timers.
     let mut timed = H2Connection::new(H2Config::new().with_settings_ack_timeout_us(5_000));
     timed.record_activity(2_000);
     assert_eq!(timed.next_timeout_us(), None);
     out.clear();
     timed.send_local_settings(&mut out).unwrap();
     assert_eq!(timed.next_timeout_us(), Some(7_000));
-    let mut ack = Vec::new();
-    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut ack).unwrap();
     timed.feed_frame(&ack).unwrap();
     assert_eq!(timed.next_timeout_us(), None);
 
@@ -336,6 +339,96 @@ fn h2c_head_method_and_local_settings_ack_state() {
     timed.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }], &mut out).unwrap();
     assert_eq!(timed.next_timeout_us(), Some(7_000));
     assert_eq!(timed.poll_timers(7_000, &mut out), Err(H2Error::SettingsTimeout));
+
+    // on_bdp_ping_ack also arms settings_deadline_us immediately when it emits SETTINGS(InitialWindowSize).
+    let mut bdp = H2Connection::new(
+        H2Config::new().with_require_preface(false).with_initial_connection_window_size(1_048_576).with_initial_window_size(65_535).with_bdp_auto_tune_stream_window(true).with_settings_ack_timeout_us(5_000),
+    );
+    let req_blk = encode_req(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"bdp.example"), (b":path", b"/upload")], false);
+    let mut req_f = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &req_blk, pad_len: 0 }, &mut req_f).unwrap();
+    bdp.feed_frame(&req_f).unwrap();
+    out.clear();
+    bdp.send_bdp_ping(10_000, *b"BDPPROBE", &mut out).unwrap();
+    let chunk = vec![b'x'; 16_000];
+    for _ in 0..4 {
+        let mut df = Vec::new();
+        encode_frame(&Frame::Data { stream_id: 1, end_stream: false, data: &chunk, pad_len: 0 }, &mut df).unwrap();
+        bdp.feed_frame(&df).unwrap();
+    }
+    out.clear();
+    assert!(bdp.on_bdp_ping_ack(*b"BDPPROBE", 20_000, 1_048_576, &mut out).unwrap().is_some());
+    assert_eq!(bdp.pending_settings_acks(), 1);
+    assert_eq!(bdp.next_timeout_us(), Some(25_000), "on_bdp_ping_ack must arm SETTINGS ACK deadline immediately");
+}
+
+#[test]
+fn pipelined_settings_ack_before_clock_init_and_rapid_reset_anchor() {
+    // 1. Pipelined SETTINGS ACK before first clock tick must NOT set a 0-based deadline or cause immediate SettingsTimeout.
+    let mut conn = H2Connection::new(H2Config::new().with_settings_ack_timeout_us(5_000));
+    let mut out = Vec::new();
+    conn.send_local_settings(&mut out).unwrap();
+    conn.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }], &mut out).unwrap();
+    assert_eq!(conn.pending_settings_acks(), 2);
+    assert_eq!(conn.next_timeout_us(), None, "uninitialized clock must not arm a bogus 0-based deadline");
+
+    let mut ack = Vec::new();
+    encode_frame(&Frame::Settings { ack: true, payload: &[] }, &mut ack).unwrap();
+    conn.feed_frame(&ack).unwrap();
+    assert_eq!(conn.pending_settings_acks(), 1);
+    assert_eq!(conn.next_timeout_us(), None, "ACK before first clock tick must leave deadline unarmed until first timestamp");
+
+    // First poll_timers at a large monotonic timestamp must succeed and arm now + timeout.
+    out.clear();
+    assert_eq!(conn.poll_timers(1_000_000, &mut out).unwrap(), 0);
+    assert_eq!(conn.next_timeout_us(), Some(1_005_000));
+    assert_eq!(conn.poll_timers(1_004_999, &mut out).unwrap(), 0);
+    assert_eq!(conn.poll_timers(1_005_000, &mut out), Err(H2Error::SettingsTimeout));
+
+    // 2. Rapid Reset token bucket must NOT wipe initial burst on the first monotonic timestamp (record_activity & poll_timers).
+    let req_blk = encode_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"rst.example"), (b":path", b"/")], false);
+    for use_poll_timers in [false, true] {
+        let mut srv = H2Connection::new(H2Config::new().with_require_preface(false).with_max_rst_stream_per_conn(3).with_rst_stream_window_us(3_000_000));
+        for i in 0..3u32 {
+            let sid = 2 * i + 1;
+            let (mut hf, mut rf) = (Vec::new(), Vec::new());
+            encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &req_blk, pad_len: 0 }, &mut hf).unwrap();
+            encode_frame(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel }, &mut rf).unwrap();
+            srv.feed_frame(&hf).unwrap();
+            srv.feed_frame(&rf).unwrap();
+        }
+        assert_eq!(srv.rst_stream_count(), 3);
+        // First monotonic timestamp arrives well past rst_stream_window_us — must anchor without wiping burst.
+        if use_poll_timers {
+            out.clear();
+            srv.poll_timers(100_000_000, &mut out).unwrap();
+        } else {
+            srv.record_activity(100_000_000);
+        }
+        assert_eq!(srv.rst_stream_count(), 3, "first monotonic timestamp must anchor rst_bucket_last_us without wiping initial burst");
+        let (mut hf, mut rf) = (Vec::new(), Vec::new());
+        encode_frame(&Frame::Headers { stream_id: 7, end_stream: false, end_headers: true, priority: None, header_block: &req_blk, pad_len: 0 }, &mut hf).unwrap();
+        encode_frame(&Frame::RstStream { stream_id: 7, error_code: ErrorCode::Cancel }, &mut rf).unwrap();
+        srv.feed_frame(&hf).unwrap();
+        assert_eq!(srv.feed_frame(&rf), Err(H2Error::RapidResetLimitExceeded));
+    }
+
+    // Also verify stream-error burst when `cold` was still None (e.g. MaxConcurrentStreamsExceeded) + normal refill AFTER anchoring.
+    let mut err_srv = H2Connection::new(H2Config::new().with_require_preface(false).with_max_concurrent_streams(1).with_max_rst_stream_per_conn(2).with_rst_stream_window_us(2_000_000));
+    let mut hf1 = Vec::new();
+    encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &req_blk, pad_len: 0 }, &mut hf1).unwrap();
+    err_srv.feed_frame(&hf1).unwrap();
+    for sid in [3u32, 5u32] {
+        let mut hf = Vec::new();
+        encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &req_blk, pad_len: 0 }, &mut hf).unwrap();
+        assert_eq!(err_srv.feed_frame(&hf), Err(H2Error::MaxConcurrentStreamsExceeded));
+    }
+    assert_eq!(err_srv.rst_stream_count(), 2);
+    err_srv.record_activity(50_000_000);
+    assert_eq!(err_srv.rst_stream_count(), 2, "stream-error burst with unallocated cold queues must not wipe on first timestamp");
+    // Advancing 1_000_000 us after the anchor refills 1 token (cap=2 per 2_000_000 us).
+    err_srv.record_activity(51_000_000);
+    assert_eq!(err_srv.rst_stream_count(), 1);
 }
 
 #[test]
