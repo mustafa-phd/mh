@@ -511,7 +511,7 @@ m!(items
     /// Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes).
     #[doc(hidden)] pub const HEX_LUT: [u8; 256] = m!(tbl u8, 0xFF, |b| match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0xFF });
     const HOST_FAST: [u8; 256] = m!(tbl u8, 0, |b| match b { b'.' => 2, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => 1, _ => 0 });
-    const PCHAR_LUT: [u8; 256] = m!(tbl u8, 0, |b| match b {
+    pub(crate) const PCHAR_LUT: [u8; 256] = m!(tbl u8, 0, |b| match b {
         b'%' => 3,
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1,
         b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2,
@@ -844,7 +844,15 @@ m!(items
         if len < 16 { pchar_scalar(pq, br) } else { pchar_long(pq, br) }
     }
     #[inline] pub(crate) fn pchar_valid(pq: &[u8], br: bool) -> bool {
-        if pq.len() < 16 { pchar_scalar(pq, br) } else { pchar_long(pq, br) }
+        let l = pq.len();
+        if l >= 16 { return pchar_long(pq, br); }
+        if l >= 8 {
+            let (w0, w1) = (m!(le u64, pq, 0), m!(le u64, pq, l - 8));
+            if (swar_bad_path_fast8(w0) | swar_bad_path_fast8(w1)) == 0 { return true; }
+        } else if pq.iter().all(|&b| PCHAR_LUT[b as usize] == 1) {
+            return true;
+        }
+        pchar_scalar(pq, br)
     }
     #[inline(always)] pub(crate) fn scheme_valid(s: &[u8]) -> bool {
         s == b"https" || s == b"http" || (s.first().is_some_and(u8::is_ascii_alphabetic) && s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
