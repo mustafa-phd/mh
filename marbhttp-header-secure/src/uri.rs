@@ -8,7 +8,12 @@
 //! assert_eq!((a.kind(), a.host_slice(b"[::1]:8443"), a.host_unbracketed(b"[::1]:8443"), a.port()), (HostKind::Ipv6, b"[::1]".as_slice(), b"::1".as_slice(), Some(8443)));
 //! ```
 
-use crate::{_swar, chunk16, ensure, parse_cl_le19, read_le_u32, read_le_u64, scan_ge16_pos, span_bytes, swar_out4, swar_out8, SecureError, Span, HEX_LUT, PCHAR_LUT};
+#[cfg(feature = "alloc")]
+use alloc::{borrow::Cow, vec::Vec};
+
+use crate::{
+    _swar, chunk16, ensure, parse_cl_le19, read_le_u32, read_le_u64, scan_ge16_pos, sink::write_atomic, span_bytes, swar_out4, swar_out8, ByteSink, SecureError, SinkOverflow, SliceSink, Span, HEX_LUT, PCHAR_LUT,
+};
 
 const HOST_FAST: [u8; 256] = {
     let (mut t, mut i) = ([0u8; 256], 0);
@@ -221,26 +226,7 @@ fn parse_ipv6_authority(v: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
     let port = if c + 1 == v.len() {
         None
     } else if v[c + 1] == b':' {
-        let p = &v[c + 2..];
-        if p.is_empty() {
-            None
-        } else {
-            if p.len() > 5 {
-                return None;
-            }
-            let mut n = 0u32;
-            for &ch in p {
-                let d = ch.wrapping_sub(b'0');
-                if d > 9 {
-                    return None;
-                }
-                n = n * 10 + d as u32;
-            }
-            if n > 65_535 {
-                return None;
-            }
-            Some(n as u16)
-        }
+        parse_port_opt(&v[c + 2..])?
     } else {
         return None;
     };
@@ -1092,4 +1078,388 @@ pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, Secu
         return Err(SecureError::MalformedRequestTarget);
     }
     parse_pq_inner(buf, span.off as usize, ps.len(), span.off, false)
+}
+
+/// Maximum path segment nesting depth tracked on the stack during `no_std` dot-segment resolution.
+const MAX_NORMALIZE_DEPTH: usize = 256;
+
+/// Error returned by [`percent_decode`] and [`normalize_path`] family functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UriNormalizeError {
+    /// A `%` byte was not followed by two valid ASCII hexadecimal digits.
+    InvalidPercentEncoding,
+    /// A literal `0x00` byte or percent-encoded `%00` sequence was encountered.
+    EmbeddedNul,
+    /// A `..` dot-segment attempted to traverse above the path root.
+    PathTraversal,
+    /// The path exceeded the maximum supported segment nesting depth (`256`).
+    PathTooDeep,
+    /// The destination [`ByteSink`] or output slice lacked sufficient capacity.
+    BufferTooSmall,
+}
+
+impl core::fmt::Display for UriNormalizeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match *self {
+            Self::InvalidPercentEncoding => "invalid percent-encoding sequence",
+            Self::EmbeddedNul => "embedded NUL byte in URI",
+            Self::PathTraversal => "URI path traversal past root",
+            Self::PathTooDeep => "URI path segment nesting depth exceeded",
+            Self::BufferTooSmall => "destination buffer too small for normalized URI",
+        })
+    }
+}
+
+impl core::error::Error for UriNormalizeError {}
+
+impl From<SinkOverflow> for UriNormalizeError {
+    #[inline(always)]
+    fn from(_: SinkOverflow) -> Self {
+        Self::BufferTooSmall
+    }
+}
+
+/// Zero-copy result of [`percent_decode`] and [`normalize_path`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decoded<'a> {
+    /// Fast path: input required no decoding or normalization; the destination sink was untouched.
+    Borrowed(&'a [u8]),
+    /// Slow path: the decoded or normalized bytes (`usize` bytes) were appended to the destination sink.
+    Written(usize),
+}
+
+impl<'a> Decoded<'a> {
+    /// Returns `true` when the zero-copy fast path was taken.
+    #[inline(always)]
+    pub const fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    /// Returns the borrowed input slice if the zero-copy fast path was taken.
+    #[inline(always)]
+    pub const fn as_borrowed(&self) -> Option<&'a [u8]> {
+        match *self {
+            Self::Borrowed(s) => Some(s),
+            Self::Written(_) => None,
+        }
+    }
+
+    /// Returns the number of bytes written to the destination sink if the slow path was taken.
+    #[inline(always)]
+    pub const fn written_len(&self) -> Option<usize> {
+        match *self {
+            Self::Borrowed(_) => None,
+            Self::Written(n) => Some(n),
+        }
+    }
+}
+
+/// Scans `input` in 8-byte SWAR words for `\0` or `%`, returning `Ok(None)` when clean,
+/// `Ok(Some(idx))` at the first `%`, or `Err(UriNormalizeError::EmbeddedNul)` on `\0`.
+#[inline(always)]
+fn scan_pct_or_nul_swar(input: &[u8]) -> Result<Option<usize>, UriNormalizeError> {
+    let mut i = 0usize;
+    while i + 8 <= input.len() {
+        let w = read_le_u64(input, i);
+        let m = _swar::word_has_mask(w, 0) | _swar::word_has_mask(w, b'%');
+        if m != 0 {
+            let idx = i + (m.trailing_zeros() >> 3) as usize;
+            return if input[idx] == 0 { Err(UriNormalizeError::EmbeddedNul) } else { Ok(Some(idx)) };
+        }
+        i += 8;
+    }
+    while i < input.len() {
+        let b = input[i];
+        if b == 0 {
+            return Err(UriNormalizeError::EmbeddedNul);
+        }
+        if b == b'%' {
+            return Ok(Some(i));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+#[cold]
+#[inline(never)]
+fn percent_decode_slow<S: ByteSink + ?Sized>(input: &[u8], first_pct: usize, out: &mut S) -> Result<usize, UriNormalizeError> {
+    out.reserve(input.len());
+    write_atomic(out, |o| {
+        if first_pct > 0 {
+            o.try_extend_from_slice(&input[..first_pct])?;
+        }
+        let mut i = first_pct;
+        let len = input.len();
+        while i < len {
+            let b = input[i];
+            if b == b'%' {
+                let hex = input.get(i + 1..i + 3).ok_or(UriNormalizeError::InvalidPercentEncoding)?;
+                let (hi, lo) = (HEX_LUT[hex[0] as usize], HEX_LUT[hex[1] as usize]);
+                if (hi | lo) == 0xFF {
+                    return Err(UriNormalizeError::InvalidPercentEncoding);
+                }
+                let decoded = (hi << 4) | lo;
+                if decoded == 0 {
+                    return Err(UriNormalizeError::EmbeddedNul);
+                }
+                o.try_push(decoded)?;
+                i += 3;
+            } else {
+                let seg_start = i;
+                match scan_pct_or_nul_swar(&input[i..])? {
+                    Some(rel) => {
+                        o.try_extend_from_slice(&input[seg_start..seg_start + rel])?;
+                        i = seg_start + rel;
+                    }
+                    None => {
+                        o.try_extend_from_slice(&input[seg_start..])?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Percent-decodes `input` (RFC 3986 §2.1) using a single-pass SWAR fast path and O(1) hex LUT.
+///
+/// - **Fast path**: if `input` contains no `%` and no `\0`, returns [`Decoded::Borrowed`] zero-copy without writing to `out`.
+/// - **Slow path**: decodes `%XX` sequences into `out` transactionally (rolling back `out` on error) and returns [`Decoded::Written`].
+/// - **Security**: rejects literal `\0`, percent-encoded `%00`, and truncated/non-hex `%` sequences fail-closed.
+#[inline]
+pub fn percent_decode<'a, S: ByteSink + ?Sized>(input: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
+    match scan_pct_or_nul_swar(input)? {
+        None => Ok(Decoded::Borrowed(input)),
+        Some(first_pct) => Ok(Decoded::Written(percent_decode_slow(input, first_pct, out)?)),
+    }
+}
+
+/// Percent-decodes `input` into a caller-supplied stack slice `buf`, returning `input` zero-copy when no `%` is present.
+#[inline]
+pub fn percent_decode_slice<'a>(input: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> {
+    let mut sink = SliceSink::new(buf);
+    match percent_decode(input, &mut sink)? {
+        Decoded::Borrowed(s) => Ok(s),
+        Decoded::Written(_) => Ok(sink.into_written()),
+    }
+}
+
+/// Percent-decodes `input`, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when decoded.
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn percent_decode_cow(input: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> {
+    let mut out = Vec::new();
+    match percent_decode(input, &mut out)? {
+        Decoded::Borrowed(s) => Ok(Cow::Borrowed(s)),
+        Decoded::Written(_) => Ok(Cow::Owned(out)),
+    }
+}
+
+/// Single-pass SWAR check returning `true` when `path` is already normalized (no `\0`, `%`, `//`, `/.`, or leading `.`).
+#[inline(always)]
+fn path_is_clean_swar(path: &[u8]) -> Result<bool, UriNormalizeError> {
+    if path.is_empty() {
+        return Ok(true);
+    }
+    if path[0] == 0 {
+        return Err(UriNormalizeError::EmbeddedNul);
+    }
+    if path[0] == b'.' || path[0] == b'%' {
+        return Ok(false);
+    }
+    let (mut i, mut carry) = (0usize, 0u64);
+    while i + 8 <= path.len() {
+        let w = read_le_u64(path, i);
+        if _swar::word_has_mask(w, 0) != 0 {
+            return Err(UriNormalizeError::EmbeddedNul);
+        }
+        let slash = _swar::word_has_mask(w, b'/');
+        let dot = _swar::word_has_mask(w, b'.');
+        let prev_slash = (slash << 8) | carry;
+        if (_swar::word_has_mask(w, b'%') | (prev_slash & (slash | dot))) != 0 {
+            return Ok(false);
+        }
+        carry = slash >> 56;
+        i += 8;
+    }
+    let mut prev_slash = carry != 0;
+    while i < path.len() {
+        let b = path[i];
+        if b == 0 {
+            return Err(UriNormalizeError::EmbeddedNul);
+        }
+        if b == b'%' || (prev_slash && (b == b'/' || b == b'.')) {
+            return Ok(false);
+        }
+        prev_slash = b == b'/';
+        i += 1;
+    }
+    Ok(true)
+}
+
+#[inline(always)]
+fn next_decoded_byte(path: &[u8], i: &mut usize) -> Result<Option<u8>, UriNormalizeError> {
+    let Some(&b) = path.get(*i) else { return Ok(None) };
+    if b == 0 {
+        return Err(UriNormalizeError::EmbeddedNul);
+    }
+    if b == b'%' {
+        let hex = path.get(*i + 1..*i + 3).ok_or(UriNormalizeError::InvalidPercentEncoding)?;
+        let (hi, lo) = (HEX_LUT[hex[0] as usize], HEX_LUT[hex[1] as usize]);
+        if (hi | lo) == 0xFF {
+            return Err(UriNormalizeError::InvalidPercentEncoding);
+        }
+        let decoded = (hi << 4) | lo;
+        if decoded == 0 {
+            return Err(UriNormalizeError::EmbeddedNul);
+        }
+        *i += 3;
+        return Ok(Some(decoded));
+    }
+    *i += 1;
+    Ok(Some(b))
+}
+
+#[inline(always)]
+fn begin_segment<S: ByteSink + ?Sized>(seg_starts: &mut [usize; MAX_NORMALIZE_DEPTH], depth: &mut usize, out: &mut S) -> Result<(), UriNormalizeError> {
+    if *depth >= MAX_NORMALIZE_DEPTH {
+        return Err(UriNormalizeError::PathTooDeep);
+    }
+    seg_starts[*depth] = out.len();
+    if *depth > 0 {
+        out.try_push(b'/')?;
+    }
+    *depth += 1;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn normalize_path_slow<S: ByteSink + ?Sized>(path: &[u8], out: &mut S) -> Result<usize, UriNormalizeError> {
+    out.reserve(path.len());
+    write_atomic(out, |o| {
+        let mut i = 0usize;
+        let first = match next_decoded_byte(path, &mut i)? {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        let leading_slash = first == b'/';
+        if leading_slash {
+            o.try_push(b'/')?;
+        }
+        let mut seg_starts = [0usize; MAX_NORMALIZE_DEPTH];
+        let mut depth = 0usize;
+        let mut trailing_slash = leading_slash;
+        let mut cur = if leading_slash { next_decoded_byte(path, &mut i)? } else { Some(first) };
+        while let Some(b) = cur {
+            if b == b'/' {
+                trailing_slash = true;
+                cur = next_decoded_byte(path, &mut i)?;
+                continue;
+            }
+            if b == b'.' {
+                match next_decoded_byte(path, &mut i)? {
+                    None => {
+                        trailing_slash = true;
+                        break;
+                    }
+                    Some(b'/') => {
+                        trailing_slash = true;
+                        cur = next_decoded_byte(path, &mut i)?;
+                        continue;
+                    }
+                    Some(b'.') => match next_decoded_byte(path, &mut i)? {
+                        None => {
+                            if depth == 0 {
+                                return Err(UriNormalizeError::PathTraversal);
+                            }
+                            depth -= 1;
+                            o.truncate(seg_starts[depth]);
+                            trailing_slash = true;
+                            break;
+                        }
+                        Some(b'/') => {
+                            if depth == 0 {
+                                return Err(UriNormalizeError::PathTraversal);
+                            }
+                            depth -= 1;
+                            o.truncate(seg_starts[depth]);
+                            trailing_slash = true;
+                            cur = next_decoded_byte(path, &mut i)?;
+                            continue;
+                        }
+                        Some(c) => {
+                            begin_segment(&mut seg_starts, &mut depth, o)?;
+                            o.try_extend_from_slice(&[b'.', b'.', c])?;
+                            trailing_slash = false;
+                        }
+                    },
+                    Some(c) => {
+                        begin_segment(&mut seg_starts, &mut depth, o)?;
+                        o.try_extend_from_slice(&[b'.', c])?;
+                        trailing_slash = false;
+                    }
+                }
+            } else {
+                begin_segment(&mut seg_starts, &mut depth, o)?;
+                o.try_push(b)?;
+                trailing_slash = false;
+            }
+            loop {
+                match next_decoded_byte(path, &mut i)? {
+                    None => {
+                        cur = None;
+                        break;
+                    }
+                    Some(b'/') => {
+                        trailing_slash = true;
+                        cur = next_decoded_byte(path, &mut i)?;
+                        break;
+                    }
+                    Some(c) => o.try_push(c)?,
+                }
+            }
+        }
+        if trailing_slash && depth > 0 {
+            o.try_push(b'/')?;
+        }
+        Ok(())
+    })
+}
+
+/// Normalizes an RFC 3986 URI path with percent-decoding and §5.2.4 dot-segment resolution.
+///
+/// - **Fast path**: single-pass SWAR scan; if `path` contains no `\0`, `%`, `//`, `/.`, or leading `.`, returns [`Decoded::Borrowed`] zero-copy without touching `out` (file extensions such as `/app.js` stay on the fast path).
+/// - **Slow path**: decodes `%XX` sequences via O(1) `HEX_LUT` and collapses consecutive `/` and dot-segments (`.`, `..`, trailing `/.` and `/..`, preserving trailing slashes per RFC 3986 §5.2.4) directly into `out` with zero heap allocation and atomic rollback on error.
+/// - **Security**: rejects literal `\0` and `%00` ([`UriNormalizeError::EmbeddedNul`]), malformed `%XX` ([`UriNormalizeError::InvalidPercentEncoding`]), and any `..` (including percent-encoded `%2e%2e`) traversing past root ([`UriNormalizeError::PathTraversal`]).
+#[inline]
+pub fn normalize_path<'a, S: ByteSink + ?Sized>(path: &'a [u8], out: &mut S) -> Result<Decoded<'a>, UriNormalizeError> {
+    if path_is_clean_swar(path)? {
+        Ok(Decoded::Borrowed(path))
+    } else {
+        Ok(Decoded::Written(normalize_path_slow(path, out)?))
+    }
+}
+
+/// Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path.
+#[inline]
+pub fn normalize_path_slice<'a>(path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> {
+    let mut sink = SliceSink::new(buf);
+    match normalize_path(path, &mut sink)? {
+        Decoded::Borrowed(s) => Ok(s),
+        Decoded::Written(_) => Ok(sink.into_written()),
+    }
+}
+
+/// Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy on the fast path or [`Cow::Owned`] when rewritten.
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> {
+    let mut out = Vec::new();
+    match normalize_path(path, &mut out)? {
+        Decoded::Borrowed(s) => Ok(Cow::Borrowed(s)),
+        Decoded::Written(_) => Ok(Cow::Owned(out)),
+    }
 }

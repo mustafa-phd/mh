@@ -172,30 +172,38 @@ fn write_http1_head_extend<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: 
 }
 
 #[inline(always)]
+fn write_http1_head_slice<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>>(start_line: &[&[u8]], headers: I, dst: &mut [u8]) {
+    let mut p = 0usize;
+    for s in start_line {
+        codec::copy_short_inline(&mut dst[p..p + s.len()], s);
+        p += s.len();
+    }
+    for (n, v) in headers {
+        codec::copy_short_inline(&mut dst[p..p + n.len()], n);
+        p += n.len();
+        dst[p] = b':';
+        dst[p + 1] = b' ';
+        p += 2;
+        codec::copy_short_inline(&mut dst[p..p + v.len()], v);
+        p += v.len();
+        dst[p] = b'\r';
+        dst[p + 1] = b'\n';
+        p += 2;
+    }
+    dst[p] = b'\r';
+    dst[p + 1] = b'\n';
+}
+
+#[inline(always)]
 pub(crate) fn write_http1_head<'a, I: IntoIterator<Item = (&'a [u8], &'a [u8])>, S: ByteSink + ?Sized>(start_line: &[&[u8]], total: usize, headers: I, out: &mut S) -> Result<(), SinkOverflow> {
-    if !out.prefers_extend() {
-        if let Some(dst) = out.try_claim_slice(total) {
-            let mut p = 0usize;
-            for s in start_line {
-                codec::copy_short_inline(&mut dst[p..p + s.len()], s);
-                p += s.len();
-            }
-            for (n, v) in headers {
-                codec::copy_short_inline(&mut dst[p..p + n.len()], n);
-                p += n.len();
-                dst[p] = b':';
-                dst[p + 1] = b' ';
-                p += 2;
-                codec::copy_short_inline(&mut dst[p..p + v.len()], v);
-                p += v.len();
-                dst[p] = b'\r';
-                dst[p + 1] = b'\n';
-                p += 2;
-            }
-            dst[p] = b'\r';
-            dst[p + 1] = b'\n';
-            return Ok(());
-        }
+    if let Some(dst) = out.try_claim_slice(total) {
+        write_http1_head_slice(start_line, headers, dst);
+        return Ok(());
+    }
+    if total <= 512 {
+        let mut tmp = [0u8; 512];
+        write_http1_head_slice(start_line, headers, &mut tmp[..total]);
+        return out.try_extend_from_slice(&tmp[..total]);
     }
     out.reserve(total);
     write_http1_head_extend(start_line, headers, out)

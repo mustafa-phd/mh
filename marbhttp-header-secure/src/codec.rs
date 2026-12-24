@@ -171,20 +171,18 @@ fn encode_string_prefixed_long_huff<S: ByteSink + ?Sized>(input: &[u8], prefix_b
         return Err(SinkOverflow);
     }
     let start = out.len();
-    if !out.prefers_extend() {
-        if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
-            if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
-                let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
-                prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
-                if int_len < max_int_len {
-                    dst.copy_within(max_int_len..max_int_len + hlen, int_len);
-                }
-                out.truncate(start + int_len + hlen);
-                return Ok(true);
+    if let Some(dst) = max_int_len.checked_add(max_huff).and_then(|n| out.try_claim_slice(n)) {
+        if let Some(hlen) = huffman::huffman_encode_into_slice(input, &mut dst[max_int_len..]) {
+            let int_len = prefixed_int::encoded_len(hlen as u64, prefix_bits);
+            prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, &mut SliceSink::new(&mut dst[..int_len]))?;
+            if int_len < max_int_len {
+                dst.copy_within(max_int_len..max_int_len + hlen, int_len);
             }
-            out.truncate(start);
-            return Ok(false);
+            out.truncate(start + int_len + hlen);
+            return Ok(true);
         }
+        out.truncate(start);
+        return Ok(false);
     }
     let hlen = huffman::huffman_encoded_len(input);
     if hlen < input.len() {

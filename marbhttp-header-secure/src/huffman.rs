@@ -288,19 +288,17 @@ pub fn huffman_encode_shorter<S: ByteSink + ?Sized>(input: &[u8], out: &mut S) -
         return encode_shorter_mid(input, out);
     }
     let (start, max_out) = (out.len(), limit - 1);
-    if !out.prefers_extend() {
-        if let Some(dst) = out.try_claim_slice(max_out) {
-            return match huffman_encode_into_slice(input, dst) {
-                Some(hlen) => {
-                    out.truncate(start + hlen);
-                    Some(hlen)
-                }
-                None => {
-                    out.truncate(start);
-                    None
-                }
-            };
-        }
+    if let Some(dst) = out.try_claim_slice(max_out) {
+        return match huffman_encode_into_slice(input, dst) {
+            Some(hlen) => {
+                out.truncate(start + hlen);
+                Some(hlen)
+            }
+            None => {
+                out.truncate(start);
+                None
+            }
+        };
     }
     let hlen = huffman_encoded_len(input);
     if hlen >= limit {
