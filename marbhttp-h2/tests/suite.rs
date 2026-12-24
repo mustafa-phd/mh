@@ -1527,4 +1527,19 @@ fn rfc9218_priority_scheduler_header_parsing_and_encoding() {
     // PRIORITY_UPDATE on closed stream 3 is silently ignored without error.
     let pu_closed = enc_f(&Frame::PriorityUpdate { push: false, prioritized_element_id: 3, priority_field_value: b"u=2" });
     assert_eq!(srv.feed_frame(&pu_closed).unwrap().0, H2Event::PriorityUpdate { push: false, prioritized_element_id: 3, priority_field_value: b"u=2" });
+
+    // Wave 13B: RFC 9218 control-char rejection parity, SinkOverflow re-export, and unsized ByteSink.
+    assert_eq!(StreamPriority::try_parse(b"u=1\r\n"), None);
+    assert_eq!(StreamPriority::try_parse(b"u=1\x00"), None);
+    assert_eq!(StreamPriority::parse(b"u=0\x7f"), StreamPriority::default());
+    let pu_bad = enc_f(&Frame::PriorityUpdate { push: false, prioritized_element_id: 1, priority_field_value: b"u=0\r\n" });
+    srv.feed_frame(&pu_bad).unwrap();
+    assert_eq!(srv.stream_priority(1), StreamPriority { urgency: 1, incremental: true });
+
+    let _ovf: marbhttp_h2::SinkOverflow = marbhttp_h2::SinkOverflow;
+    let mut dyn_vec = Vec::new();
+    let dyn_sink: &mut dyn ByteSink = &mut dyn_vec;
+    assert_eq!(write_client_preface(dyn_sink), Ok(CLIENT_PREFACE.len()));
+    assert!(encode_frame(&Frame::Ping { ack: false, opaque_data: [7; 8] }, dyn_sink).is_ok());
+    assert!(StreamPriority { urgency: 1, incremental: true }.encode(dyn_sink).is_ok());
 }

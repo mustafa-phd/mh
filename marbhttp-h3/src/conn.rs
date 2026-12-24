@@ -3,7 +3,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use marbhttp_header_secure::binary_http::BodyTracker;
+use marbhttp_header_secure::binary_http::{expected_response_body_len, BodyTracker};
 use marbhttp_header_secure::{ByteSink, SecureConfig};
 
 use crate::error::{H3Error, H3ErrorCode};
@@ -11,7 +11,7 @@ use crate::frame::{decode_h3_datagram, encode_h3_frame, encode_h3_settings, pars
 use crate::map::U64Map;
 use crate::qpack::{encode_decoder_instruction, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY};
 use crate::quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy};
-use crate::validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
+use crate::validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod};
 use crate::varint::{encode_varint, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT};
 
 doc_enum! {
@@ -745,15 +745,7 @@ impl H3Connection {
                 return Ok(H3Event::InformationalResponse { stream_id, head });
             }
             let req_method = self.request_methods.get(stream_id).copied().unwrap_or(RequestMethod::Other);
-            let expected_len = if req_method == RequestMethod::Connect && (200..300).contains(&head.status) {
-                None
-            } else {
-                match head.framing(req_method) {
-                    Framing::NoBody => Some(0),
-                    Framing::ContentLength(cl) => Some(cl),
-                    Framing::StreamDelimited => None,
-                }
-            };
+            let expected_len = expected_response_body_len(head.status, head.content_length, req_method);
             let body = match BodyTracker::new(expected_len, self.config.max_body) {
                 Ok(b) => b,
                 Err(e) => {

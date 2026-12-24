@@ -1233,13 +1233,15 @@ impl QpackDecoder {
     }
 
     #[inline]
-    fn decode_str_7(rest: &[u8], scratch: &mut QpackScratch, max_out: usize) -> Result<(Span, usize), H3Error> {
-        scratch.inner.decode_string_into::<7, 0x80>(rest, max_out).map_err(map_str_err_section)
+    fn decode_str_7(rest: &[u8], scratch: &mut QpackScratch, max_out: usize) -> Result<(Span, usize, bool), H3Error> {
+        let (sp, n, _, clean_val) = scratch.inner.decode_string_checked::<7, 0x80>(rest, max_out).map_err(map_str_err_section)?;
+        Ok((sp, n, clean_val))
     }
 
     #[inline]
-    fn decode_str_3(rest: &[u8], scratch: &mut QpackScratch, max_out: usize) -> Result<(Span, usize), H3Error> {
-        scratch.inner.decode_string_into::<3, 0x08>(rest, max_out).map_err(map_str_err_section)
+    fn decode_str_3(rest: &[u8], scratch: &mut QpackScratch, max_out: usize) -> Result<(Span, usize, bool), H3Error> {
+        let (sp, n, clean_name, _) = scratch.inner.decode_string_checked::<3, 0x08>(rest, max_out).map_err(map_str_err_section)?;
+        Ok((sp, n, clean_name))
     }
 
     #[cold]
@@ -1395,13 +1397,13 @@ impl QpackDecoder {
             } else if (b & 0x60) == 0x20 {
                 let never_indexed = (b & 0x10) != 0;
                 let rem_budget = max_field_section_size.checked_sub(section_size.saturating_add(QPACK_ENTRY_OVERHEAD)).ok_or(H3Error::FieldSectionTooLarge)?;
-                let (name_span, n1) = Self::decode_str_3(&block[pos..], scratch, rem_budget)?;
+                let (name_span, n1, name_clean) = Self::decode_str_3(&block[pos..], scratch, rem_budget)?;
                 pos += n1;
                 let val_budget = rem_budget.saturating_sub(name_span.len as usize);
-                let (value_span, n2) = Self::decode_str_7(&block[pos..], scratch, val_budget)?;
+                let (value_span, n2, val_clean) = Self::decode_str_7(&block[pos..], scratch, val_budget)?;
                 pos += n2;
                 section_size += (name_span.len as usize) + (value_span.len as usize) + QPACK_ENTRY_OVERHEAD;
-                scratch.inner.push_span_header(SpanHeader { name: name_span, value: value_span }, false, false, never_indexed);
+                scratch.inner.push_span_header(SpanHeader { name: name_span, value: value_span }, name_clean, val_clean, never_indexed);
             } else {
                 pos += self.decode_post_base_or_dyn_literal(&block[pos..], base, ric, scratch, &mut section_size, max_field_section_size)?;
             }
@@ -1417,9 +1419,9 @@ impl QpackDecoder {
         let val_budget = max_size.checked_sub(base_cost).ok_or(H3Error::FieldSectionTooLarge)?;
         let start = off as usize;
         let name_span = scratch.inner.append_bytes(&PACKED_STATIC.blob[start..start + nl]);
-        let (value_span, n) = Self::decode_str_7(rest, scratch, val_budget)?;
+        let (value_span, n, val_clean) = Self::decode_str_7(rest, scratch, val_budget)?;
         *section_size = base_cost + (value_span.len as usize);
-        scratch.inner.push_span_header(SpanHeader { name: name_span, value: value_span }, is_regular, false, never_indexed);
+        scratch.inner.push_span_header(SpanHeader { name: name_span, value: value_span }, is_regular, val_clean, never_indexed);
         Ok(n)
     }
 
@@ -1428,9 +1430,9 @@ impl QpackDecoder {
         let base_cost = section_size.saturating_add(name.len()).saturating_add(QPACK_ENTRY_OVERHEAD);
         let val_budget = max_size.checked_sub(base_cost).ok_or(H3Error::FieldSectionTooLarge)?;
         let name_span = scratch.inner.append_bytes(name);
-        let (value_span, n) = Self::decode_str_7(rest, scratch, val_budget)?;
+        let (value_span, n, val_clean) = Self::decode_str_7(rest, scratch, val_budget)?;
         *section_size = base_cost + (value_span.len as usize);
-        scratch.inner.push_span_header(SpanHeader { name: name_span, value: value_span }, name_ok, false, never_indexed);
+        scratch.inner.push_span_header(SpanHeader { name: name_span, value: value_span }, name_ok, val_clean, never_indexed);
         Ok(n)
     }
 
