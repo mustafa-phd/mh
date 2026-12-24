@@ -310,9 +310,9 @@ compact_items! {
             }
             FrameType::Priority => {
                 ensure!(sid != 0, H2Error::InvalidStreamId);
-                ensure!(payload.len() == 5, H2Error::FrameSizeError);
+                ensure!(payload.len() == 5, H2Error::StreamFrameSizeError);
                 let priority = PrioritySpec::decode(payload)?;
-                ensure!(priority.dependency != sid, H2Error::ProtocolError);
+                ensure!(priority.dependency != sid, H2Error::StreamProtocolError);
                 Ok(Frame::Priority { stream_id: sid, priority })
             }
             FrameType::RstStream => {
@@ -345,12 +345,7 @@ compact_items! {
                 ensure!(payload.len() >= 8, H2Error::FrameSizeError);
                 Ok(Frame::GoAway { last_stream_id: be_u32(payload) & STREAM_ID_MASK, error_code: ErrorCode::from_u32(be_u32(&payload[4..8])), debug_data: &payload[8..] })
             }
-            FrameType::WindowUpdate => {
-                ensure!(payload.len() == 4, H2Error::FrameSizeError);
-                let increment = be_u32(payload) & STREAM_ID_MASK;
-                ensure!(increment != 0, if sid == 0 { H2Error::WindowOverflow } else { H2Error::StreamProtocolError });
-                Ok(Frame::WindowUpdate { stream_id: sid, increment })
-            }
+            FrameType::WindowUpdate => Err(if payload.len() != 4 { H2Error::FrameSizeError } else if sid == 0 { H2Error::WindowOverflow } else { H2Error::StreamProtocolError }),
             FrameType::Continuation => { ensure!(sid != 0, H2Error::InvalidStreamId); Ok(Frame::Continuation { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, header_block: payload }) }
             FrameType::PriorityUpdate | FrameType::PriorityUpdatePush => {
                 ensure!(sid == 0, H2Error::InvalidStreamId);
