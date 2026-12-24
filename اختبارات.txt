@@ -1,0 +1,78 @@
+اختبارات rfc
+ fuzzing موجّهًا بالتغطية مع ASan/UBSan
+Http11Probe
+ h1spec
+ HTTP Garden
+Gudifu
+Prism
+AFL++ أو libFuzzer
+Mecone
+h2spec
+HDiff
+FRAMESHIFTER
+T-Reqs
+h2csmuggler
+http2smugl
+http2fuzz
+HTTPWookiee
+http-desync-guardian
+smugglex
+Smuggler
+honggfuzz
+Hammer
+Nail
+CBMC
+KLEE
+ClusterFuzz / OSS-Fuzz
+Peach Fuzzer
+Black Duck Defensics
+QuicDrawH3
+hpack-test-case
+h3i (Cloudflare)
+h3spec
+Frama-C
+DaeDaLus (Galois)
+Gramatron
+GrammarMutator
+Nautilus
+Grammar-Aware Differential Fuzzing of URL Parsers
+structured-field-tests
+QUIC-Ivy
+QUIC-Fuzz
+LibAFLstar
+StateAFL
+AFLNet
+Miri
+Prusti
+Verus
+Kani
+qlog
+qvis
+QUIC-Tracker
+QUIC / WebTransport Interop Runner
+ProFuzzBench
+LLM-Boofuzz
+NSFuzz
+ChatAFL
+Nyx-Net
+awesome-network-protocol-fuzzing
+awesome-stateful-fuzzers
+quic-go/qpack
+ls-qpack
+Narcissus
+PulseParse
+PortSwigger HTTP Request Smuggler
+Awesome-HTTPRequestSmuggling
+dippy_gram
+RFC 9651
+RFC 9110
+RFC 9111
+RFC 9112
+RFC 9113
+RFC 9114
+nom
+HDHUNTER
+winnow
+pest
+chumsky rust
+EverParse
