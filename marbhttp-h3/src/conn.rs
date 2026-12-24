@@ -15,56 +15,59 @@ use crate::varint::{MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT};
 
 doc_enum! {
     /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub enum H3Role {
         "Server endpoint receiving client requests and sending responses (default)." => #[default] Server;
         "Client endpoint sending requests and receiving 1xx/final responses." => Client;
     }
 }
 
-macro_rules! define_h3_config {
-    ($($field:ident: $ty:ty = $default:expr, $setter:ident, $doc:literal;)*) => {
-        /// Security-hardened configuration for an [`H3Connection`].
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub struct H3Config { $(#[doc = $doc] pub $field: $ty,)* }
-        impl H3Config {
-            /// Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards.
-            pub const fn new() -> Self { Self { $($field: $default,)* } }
+macro_rules! define_builder_struct {
+    ($sdoc:literal, $ndoc:literal, pub struct $name:ident { $($field:ident: $ty:ty = $default:expr, $setter:ident, $doc:literal;)* }) => {
+        #[doc = $sdoc] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $name { $(#[doc = $doc] pub $field: $ty,)* }
+        impl $name {
+            #[doc = $ndoc] pub const fn new() -> Self { Self { $($field: $default,)* } }
             $(#[doc = $doc] pub const fn $setter(mut self, $field: $ty) -> Self { self.$field = $field; self })*
         }
-        impl Default for H3Config { fn default() -> Self { Self::new() } }
+        impl Default for $name { fn default() -> Self { Self::new() } }
     };
 }
 
-define_h3_config! {
-    role: H3Role = H3Role::Server, with_role, "Endpoint role (`H3Role::Server` by default, or `H3Role::Client`).";
-    max_field_section_size: usize = 65_536, with_max_field_section_size, "Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`).";
-    qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity, "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`).";
-    qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking).";
-    enable_connect_protocol: bool = false, with_enable_connect_protocol, "Whether to advertise RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, default `false`).";
-    enable_h3_datagram: bool = false, with_enable_h3_datagram, "Whether to advertise RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`, default `false`).";
-    max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size, "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`).";
-    max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
-    max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`).";
-    zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
-    header_security: SecureConfig = SecureConfig::new(), with_header_security, "`marbhttp-header-secure` validation policy.";
-    max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
+define_builder_struct! {
+    "Security-hardened configuration for an [`H3Connection`].",
+    "Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards.",
+    pub struct H3Config {
+        role: H3Role = H3Role::Server, with_role, "Endpoint role (`H3Role::Server` by default, or `H3Role::Client`).";
+        max_field_section_size: usize = 65_536, with_max_field_section_size, "Maximum decoded HTTP/3 field section size (`SETTINGS_MAX_FIELD_SECTION_SIZE`, default `65_536`).";
+        qpack_max_table_capacity: usize = DEFAULT_QPACK_TABLE_CAPACITY, with_qpack_max_table_capacity, "Maximum QPACK dynamic table capacity (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`, default `4096`).";
+        qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Maximum QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`, default `0` for zero-blocking).";
+        enable_connect_protocol: bool = false, with_enable_connect_protocol, "Whether to advertise RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, default `false`).";
+        enable_h3_datagram: bool = false, with_enable_h3_datagram, "Whether to advertise RFC 9297 `SETTINGS_H3_DATAGRAM` (`0x33`, default `false`).";
+        max_frame_payload_size: usize = 1_048_576, with_max_frame_payload_size, "Maximum accepted single HTTP/3 frame payload length (default `1_048_576`).";
+        max_concurrent_streams: u32 = 100, with_max_concurrent_streams, "Maximum concurrent active bidirectional request streams (default `100`).";
+        max_uni_streams: usize = 16, with_max_uni_streams, "Maximum concurrent tracked non-critical/pending unidirectional streams (default `16`).";
+        zero_rtt_policy: ZeroRttPolicy = ZeroRttPolicy::RejectNonIdempotent, with_zero_rtt_policy, "Replay-safety policy for `0-RTT` early-data HTTP/3 requests (default `RejectNonIdempotent`).";
+        header_security: SecureConfig = SecureConfig::new(), with_header_security, "`marbhttp-header-secure` validation policy.";
+        max_body: u64 = 16 * 1024 * 1024, with_max_body, "Maximum allowed request/response body size in bytes across `DATA` frames (default `16 MiB`).";
+    }
 }
 
-doc_struct! {
-    /// Peer-advertised HTTP/3 `SETTINGS` values.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+define_builder_struct! {
+    "Peer-advertised HTTP/3 `SETTINGS` values.",
+    "Creates default peer HTTP/3 `SETTINGS` values (`0` / `None` / `false`).",
     pub struct PeerSettings {
-        "Peer `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`)." => pub qpack_max_table_capacity: u64,
-        "Peer `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`), if advertised." => pub max_field_section_size: Option<u64>,
-        "Peer `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`)." => pub qpack_blocked_streams: u64,
-        "Peer `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, RFC 9220)." => pub enable_connect_protocol: bool,
-        "Peer `SETTINGS_H3_DATAGRAM` (`0x33`, RFC 9297)." => pub h3_datagram: bool,
+        qpack_max_table_capacity: u64 = 0, with_qpack_max_table_capacity, "Peer `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`).";
+        max_field_section_size: Option<u64> = None, with_max_field_section_size, "Peer `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`), if advertised.";
+        qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Peer `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`).";
+        enable_connect_protocol: bool = false, with_enable_connect_protocol, "Peer `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, RFC 9220).";
+        h3_datagram: bool = false, with_h3_datagram, "Peer `SETTINGS_H3_DATAGRAM` (`0x33`, RFC 9297).";
     }
 }
 
 doc_enum! {
     /// Events emitted by [`H3Connection`] frame processing methods.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum H3Event<'a> {
         "Initial `SETTINGS` frame on the peer Control stream was validated." => Settings(PeerSettings);
@@ -519,6 +522,7 @@ pub mod transport {
 
     doc_enum! {
         /// Stream- and connection-level transport event delivered from a QUIC implementation into [`H3TransportDriver`].
+        #[non_exhaustive]
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub enum TransportEvent<'a> {
             "Bytes received on a peer-initiated unidirectional stream (`stream_id % 4 == 2` for server, `3` for client)." => UniStreamData { "QUIC unidirectional stream ID." => stream_id: u64, "Payload bytes read from the QUIC stream." => data: &'a [u8], "Whether the stream reached `FIN`." => fin: bool };
@@ -939,6 +943,11 @@ pub mod transport {
 
     /// Minimal [`QuicTransport`] adapter wrapping a mutable [`tokio_quiche::quic::QuicheConnection`] with O(1) stream dispatch.
     #[cfg(feature = "tokio-quiche")] pub struct TokioQuicheTransport<'a> { conn: &'a mut tokio_quiche::quic::QuicheConnection }
+    #[cfg(feature = "tokio-quiche")] impl core::fmt::Debug for TokioQuicheTransport<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("TokioQuicheTransport").field("is_established", &self.conn.is_established()).field("is_closed", &self.conn.is_closed()).finish_non_exhaustive()
+        }
+    }
     #[cfg(feature = "tokio-quiche")] impl<'a> TokioQuicheTransport<'a> {
         /// Wraps a mutable `tokio-quiche` connection handle.
         #[inline] pub fn new(conn: &'a mut tokio_quiche::quic::QuicheConnection) -> Self { Self { conn } }

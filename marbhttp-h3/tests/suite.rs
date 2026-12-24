@@ -1093,7 +1093,7 @@ fn wave12b_bytesink_slicesink_zero_alloc_and_overflow() {
     check_sink(32, 2, false, |s| encode_h3_datagram(8, b"dg", s));
     check_sink(64, 8, false, |s| encode_quic_packet_header(&hdr, s));
     check_sink(32, 3, false, |s| encode_connection_close(&cc, s));
-    check_sink(16, 2, false, |s| prio.encode(s));
+    check_sink(16, 2, false, |s| prio.encode(s).map_err(H3Error::from));
     check_sink(64, 0, false, |s| conn.encode_local_control_stream(s));
     // Cycle 17 ByteSink parity & atomic rollback across H3Connection & QPACK encoders.
     let req_hdrs = req4(b"GET", b"sink.example.com", b"/v1/items");
@@ -1885,7 +1885,7 @@ fn cycle16_request_control_frame_errors_zero_rtt_datagrams_and_qpack_dyn() {
 
     // 2) RFC 9114 0-RTT PeerSettings persistence/restoration & 1-RTT downgrade rejection.
     let mut zcli = cli_cfg(H3Config::new().with_enable_h3_datagram(true));
-    let saved = PeerSettings { qpack_max_table_capacity: 4096, max_field_section_size: Some(16_384), qpack_blocked_streams: 8, enable_connect_protocol: true, h3_datagram: true };
+    let saved = PeerSettings::new().with_qpack_max_table_capacity(4096).with_max_field_section_size(Some(16_384)).with_qpack_blocked_streams(8).with_enable_connect_protocol(true).with_h3_datagram(true);
     zcli.restore_zero_rtt_settings(saved).unwrap();
     assert_eq!(zcli.zero_rtt_peer_settings(), Some(saved));
     assert!(!zcli.remote_settings_received() && zcli.peer_settings() == saved);
@@ -1941,10 +1941,83 @@ fn cycle16_request_control_frame_errors_zero_rtt_datagrams_and_qpack_dyn() {
     assert_eq!(sc.iter().collect::<Vec<_>>(), vec![(b"x-a".as_slice(), &[b'0'; 13][..])]);
 }
 
+#[test]
+fn cycle18_wave2b_priority_non_exhaustive_derives_and_slicesink_rollback() {
+    // 1) Compile-time type equality: H3Priority == marbhttp_h3::frame::H3Priority == marbhttp_header_secure::ExtensiblePriority.
+    let id_root: fn(H3Priority) -> marbhttp_header_secure::ExtensiblePriority = |p| p;
+    let id_frame: fn(marbhttp_h3::frame::H3Priority) -> marbhttp_header_secure::ExtensiblePriority = |p| p;
+    assert_eq!(core::any::TypeId::of::<H3Priority>(), core::any::TypeId::of::<marbhttp_header_secure::ExtensiblePriority>());
+    let p = id_root(H3Priority::new(1, true));
+    assert_eq!(id_frame(p), marbhttp_header_secure::ExtensiblePriority { urgency: 1, incremental: true });
+    assert_eq!(H3Priority::default(), H3Priority::DEFAULT);
+    assert_eq!(H3Priority::try_parse(b"u=2, i"), Some(H3Priority::new(2, true)));
+    assert_eq!(H3Priority::parse_or_default(b"u=1\r\n"), H3Priority::DEFAULT);
+    let mut pbuf = [0u8; 8];
+    let mut psink = SliceSink::new(&mut pbuf[..5]);
+    psink.try_extend_from_slice(b"pre").unwrap();
+    assert_eq!(p.encode(&mut psink), Err(SinkOverflow));
+    assert_eq!(psink.as_slice(), b"pre");
+
+    // 2) H3Role: Hash.
+    fn assert_hash<T: core::hash::Hash>(_: &T) {}
+    assert_hash(&H3Role::Server);
+    assert_hash(&H3Role::Client);
+    let mut roles = std::collections::HashSet::new();
+    roles.insert(H3Role::Server);
+    roles.insert(H3Role::Client);
+    assert_eq!(roles.len(), 2);
+
+    // 3) #[non_exhaustive] API ergonomics on PeerSettings, H3Event, and TransportEvent.
+    let ps = PeerSettings::default().with_qpack_max_table_capacity(4096).with_max_field_section_size(Some(8192)).with_qpack_blocked_streams(4).with_enable_connect_protocol(true).with_h3_datagram(true);
+    let PeerSettings { qpack_max_table_capacity, max_field_section_size, qpack_blocked_streams, enable_connect_protocol, h3_datagram, .. } = ps;
+    assert_eq!((qpack_max_table_capacity, max_field_section_size, qpack_blocked_streams, enable_connect_protocol, h3_datagram), (4096, Some(8192), 4, true, true));
+    let ev = H3Event::Settings(ps);
+    assert!(matches!(ev, H3Event::Settings(s) if s == ps));
+    let ev_tag = match ev {
+        H3Event::Settings(_) => 1u8,
+        H3Event::GoAway { .. } => 2,
+        _ => 0,
+    };
+    assert_eq!(ev_tag, 1);
+    let tev = TransportEvent::HandshakeConfirmed;
+    let tev_tag = match tev {
+        TransportEvent::HandshakeConfirmed => 1u8,
+        TransportEvent::StatelessReset => 2,
+        _ => 0,
+    };
+    assert_eq!(tev_tag, 1);
+
+    // 4) SliceSink atomic rollback with non-empty prefix on H3Connection::encode_headers* & encode_trailers*.
+    let req_hdrs = req4(b"GET", b"rollback.example.com", b"/check");
+    let mode_hdrs = [(b":method".as_slice(), b"GET".as_slice(), IndexingMode::Indexed), (b"authorization", b"Bearer secret", IndexingMode::NeverIndexed)];
+    let trl_hdrs = [(b"x-checksum".as_slice(), b"sha256=deadbeef".as_slice())];
+    let trl_modes = [(b"x-sig".as_slice(), b"sig-value".as_slice(), IndexingMode::NeverIndexed)];
+    let check_prefix_rollback = |encode_fn: &dyn Fn(&mut H3Connection, &mut SliceSink<'_>) -> Result<usize, H3Error>| {
+        let mut full_buf = [0u8; 256];
+        let mut full_sink = SliceSink::new(&mut full_buf);
+        full_sink.try_extend_from_slice(b"pre").unwrap();
+        let written = encode_fn(&mut cli_cfg(H3Config::new()), &mut full_sink).unwrap();
+        assert!(written > 2 && full_sink.as_slice().starts_with(b"pre"));
+        for cap in 3..(3 + written) {
+            let mut small_buf = [0u8; 256];
+            let mut small_sink = SliceSink::new(&mut small_buf[..cap]);
+            small_sink.try_extend_from_slice(b"pre").unwrap();
+            assert_eq!(encode_fn(&mut cli_cfg(H3Config::new()), &mut small_sink), Err(H3Error::BufferTooSmall));
+            assert_eq!(small_sink.as_slice(), b"pre");
+        }
+    };
+    check_prefix_rollback(&|c, s| c.encode_headers(0, &req_hdrs, s, None));
+    check_prefix_rollback(&|c, s| c.encode_headers_with_modes(0, &mode_hdrs, s, None));
+    check_prefix_rollback(&|c, s| c.encode_trailers(0, &trl_hdrs, s, None));
+    check_prefix_rollback(&|c, s| c.encode_trailers_with_modes(0, &trl_modes, s, None));
+}
+
 #[cfg(feature = "tokio-quiche")]
 #[test]
 fn cycle16_tokio_quiche_transport_api_surface() {
+    fn _assert_debug<T: core::fmt::Debug>(_: &T) {}
     fn _assert_api<'a>(t: &mut TokioQuicheTransport<'a>, d: &mut H3TransportDriver, scratch: &mut [u8]) -> Result<Option<usize>, H3Error> {
+        _assert_debug(t);
         t.sync_lifecycle(d)?;
         t.poll_datagrams(d, scratch, |_, _| {})?;
         t.poll_readable(d, scratch, |_, _| {})?;

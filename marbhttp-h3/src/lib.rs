@@ -264,12 +264,8 @@ pub mod frame {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct H3Setting { "Setting identifier." => pub id: H3SettingId, "Setting value." => pub value: u64 }
     }
-    doc_struct! {
-        /// RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct H3Priority { "Urgency level (`0` = highest, `7` = lowest, default `3`)." => pub urgency: u8, "Whether response bytes can be processed incrementally (default `false`)." => pub incremental: bool }
-    }
-    impl_default!(H3Priority => Self::DEFAULT;);
+    /// Canonical RFC 9218 §4 HTTP Extensible Priority type alias (`u` urgency `0..=7`, `i` incremental delivery).
+    pub type H3Priority = marbhttp_header_secure::ExtensiblePriority;
 
     doc_enum! {
         /// Typed RFC 9114 §7.2 HTTP/3 frame borrowing payload slices directly from input wire bytes.
@@ -397,18 +393,6 @@ pub mod frame {
                 H3Frame::PriorityUpdatePush { element_id, priority_field_value } => encode_varint_prefixed_frame(H3FrameType::PriorityUpdatePush, element_id, priority_field_value, out),
                 H3Frame::Unknown { frame_type, payload } => { bail_if!(H3FrameType::is_reserved_h2(frame_type), H3Error::FrameUnexpected); encode_raw_frame(H3FrameType::Unknown(frame_type), payload, out) }
             })
-        }
-        impl From<marbhttp_header_secure::binary_http::ExtensiblePriority> for H3Priority { #[inline(always)] fn from(p: marbhttp_header_secure::binary_http::ExtensiblePriority) -> Self { Self { urgency: p.urgency, incremental: p.incremental } } }
-        impl From<H3Priority> for marbhttp_header_secure::binary_http::ExtensiblePriority { #[inline(always)] fn from(p: H3Priority) -> Self { Self::new(p.urgency, p.incremental) } }
-        impl H3Priority {
-            /// Default RFC 9218 priority (`urgency = 3`, `incremental = false`).
-            pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
-            /// Creates a validated [`H3Priority`], clamping `urgency` to `0..=7`.
-            #[inline] pub const fn new(urgency: u8, incremental: bool) -> Self { Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental } }
-            /// Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload).
-            #[inline] pub fn parse(input: &[u8]) -> Option<Self> { marbhttp_header_secure::binary_http::ExtensiblePriority::parse(input).map(Self::from) }
-            /// Serializes this [`H3Priority`] into RFC 9218 Structured Fields Dictionary wire bytes in `out`.
-            #[inline] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> { marbhttp_header_secure::binary_http::ExtensiblePriority::from(self).encode(out).map_err(H3Error::from) }
         }
         impl UniStreamType {
             /// Returns `true` if this stream type is critical (`Control`, `QpackEncoder`, `QpackDecoder`).
