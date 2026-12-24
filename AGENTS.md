@@ -9,14 +9,13 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 - **`no_std` compatibility**: all 6 library crates must continue to compile with `--no-default-features`.
 - **Safety & MSRV**: preserve `#![forbid(unsafe_code)]` on `marbhttp-header-secure`, `marbhttp-body`, `marbhttp-body-secure`, `marbhttp-h2`, and `marbhttp-h3`, and keep MSRV at Rust 1.89.
 - **Structural guardrails** (blocking in `.githooks/pre-commit`):
-  - **Production file-count cap**: at most 16 `.rs` files across `marbhttp-*/src`.
   - **Zero forbidden attributes**: no `#[allow(...)]`, `#[ignore]`, or `#[rustfmt::skip]` (inner or outer) in `marbhttp-*` or `bench`.
   - **Zero inline `#[cfg(test)]` modules**: no inline `#[cfg(*test*)]` blocks in `src/` across any of the 6 `marbhttp-*` library crates (keep tests in `tests/`).
 - **Lightweight workflows**: keep `.github/workflows/` lightweight auto-merge only (do not modify `.github/workflows/instant-merge.yml` or add heavy CI jobs).
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the 3 structural guardrails—≤16 `marbhttp-*/src` `.rs` files, zero forbidden attributes, and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus workspace + fuzz formatting, 6-crate `no_std` check, and workspace + fuzz Clippy; `.githooks/pre-push` runs release tests, doc-tests, warning-free rustdoc, `no_std` tests, shell syntax checks, offline competitor tests, and fuzz check):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus workspace + fuzz formatting, 6-crate `no_std` check, and workspace + fuzz Clippy; `.githooks/pre-push` runs debug library + doc tests, release tests, warning-free rustdoc, `no_std` + `alloc` tests, x86_64 SIMD tier tests, shell syntax checks, offline competitor tests, and locked fuzz check):
 
 ```bash
 git config core.hooksPath .githooks

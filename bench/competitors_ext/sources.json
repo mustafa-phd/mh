@@ -239,6 +239,17 @@
       "language": "rust",
       "capabilities": ["quic-varint", "quic-header"],
       "notes": "AWS s2n-quic pure-Rust QUIC codec (quic/s2n-quic-core + common/s2n-codec, zero crypto/TLS deps) from مصادر3.txt."
+    },
+    {
+      "name": "msquic",
+      "protocol": "h3",
+      "repo": "microsoft/msquic",
+      "url": "https://github.com/microsoft/msquic.git",
+      "ref": "26aef1155cc92466bd1d9e462343737dc1dcb36a",
+      "fetch_mode": "git",
+      "language": "c",
+      "capabilities": ["quic-varint", "quic-header"],
+      "notes": "Microsoft MsQuic pure-C QUIC varint & packet header parser (src/inc/quic_var_int.h + extracted packet.c validators, zero CMake/TLS deps) from مصادر3.txt."
     }
   ],
   "deferred_competitors": [
@@ -274,14 +285,6 @@
       "url": "https://github.com/meta/proxygen.git",
       "reason": "heavy_cpp_folly_toolchain",
       "notes": "Deferred: requires C++20, folly, fizz, wangle, and heavy CMake/OpenSSL dependency stack."
-    },
-    {
-      "name": "msquic",
-      "protocol": "h3",
-      "repo": "microsoft/msquic",
-      "url": "https://github.com/microsoft/msquic.git",
-      "reason": "wave2_heavy_cmake_tls_stack",
-      "notes": "Deferred (Wave-2): requires full CMake + OpenSSL/Schannel/QuicTLS platform build."
     },
     {
       "name": "mvfst",

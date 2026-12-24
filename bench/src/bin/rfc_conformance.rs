@@ -180,6 +180,29 @@ items! {
         wire.clear();
         let _ = encode_frame(&Frame::Ping { ack: false, opaque_data: [0; 8] }, &mut wire);
         r.check(s, "h2_continuation_interleave_ping", conn.feed_frame(&wire).is_err(), "PING during CONTINUATION must fail");
+        // Stateful multi-frame H2: HEADERS + DATA + trailers, DATA after END_STREAM rejected, GOAWAY stream rejection
+        let (mut srv, mut cli, mut c2s) = (H2Connection::new(H2Config::new()), H2Connection::new_client(H2Config::new()), Vec::new());
+        let _ = cli.write_client_preface(&mut c2s);
+        let _ = cli.send_local_settings(&mut c2s);
+        let s1 = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/m")], false, &mut c2s).unwrap();
+        let _ = cli.send_data(s1, b"chunk1", false, &mut c2s);
+        let _ = cli.send_trailers(s1, &[(b"x-digest", b"ok")], &mut c2s);
+        let mut pos = srv.feed_preface(&c2s).unwrap();
+        let (mut saw_req, mut saw_data, mut saw_trl) = (false, false, false);
+        while pos < c2s.len() {
+            let (ev, n) = srv.feed_frame(&c2s[pos..]).unwrap();
+            pos += n;
+            match ev {
+                H2Event::RequestHeaders { stream_id, .. } if stream_id == s1 => saw_req = true,
+                H2Event::Data { stream_id, data, .. } if stream_id == s1 && data == b"chunk1" => saw_data = true,
+                H2Event::Trailers { stream_id, .. } if stream_id == s1 => saw_trl = true,
+                _ => {}
+            }
+        }
+        r.check(s, "h2_stateful_headers_data_trailers", saw_req && saw_data && saw_trl, "stateful H2 HEADERS+DATA+trailers failed");
+        let mut bad_after_es = Vec::new();
+        let _ = encode_frame(&Frame::Data { stream_id: s1, end_stream: true, data: b"late", pad_len: 0 }, &mut bad_after_es);
+        r.check(s, "h2_stateful_data_after_end_stream_rejected", srv.feed_frame(&bad_after_es).is_err(), "DATA after END_STREAM must fail");
     }
 
     fn run_rfc9114_h3spec_qpack(r: &mut ConformanceReport) {
@@ -219,6 +242,20 @@ items! {
         bad_h3_reqs.iter().for_each(|&(n, hs)| r.check(s, n, h3_decode_pairs(hs, &mut qsc) && validate_h3_request(&qsc, &sec_cfg).is_err(), "invalid H3 request must fail"));
         r.check(s, "h3_valid_resp", h3_decode_pairs(&[(b":status", b"200")], &mut qsc) && validate_h3_response(&qsc, &sec_cfg).is_ok(), "valid H3 response rejected");
         r.check(s, "h3_resp_not_trailer", validate_h3_trailers(&qsc, &sec_cfg).is_err(), "H3 response block must not validate as trailers");
+        // Stateful multi-frame H3: HEADERS + DATA + trailers + control stream GOAWAY
+        let (mut h3_m, mut h3_wire, mut h3_hb, mut h3_tb) = (H3Connection::new_established(H3Config::new()), Vec::new(), Vec::new(), Vec::new());
+        QpackEncoder::new(0, false).encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/h3")], &mut h3_hb, None);
+        QpackEncoder::new(0, false).encode_field_section(&[(b"x-digest", b"ok")], &mut h3_tb, None);
+        let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &h3_hb }, &mut h3_wire);
+        let _ = encode_h3_frame(&H3Frame::Data { payload: b"body3" }, &mut h3_wire);
+        let _ = encode_h3_frame(&H3Frame::Headers { encoded_field_section: &h3_tb }, &mut h3_wire);
+        let (ev1, n1) = h3_m.feed_request_frame(0, &h3_wire, false).unwrap();
+        let (ev2, n2) = h3_m.feed_request_frame(0, &h3_wire[n1..], false).unwrap();
+        let (ev3, n3) = h3_m.feed_request_frame(0, &h3_wire[n1 + n2..], true).unwrap();
+        r.check(s, "h3_stateful_headers_data_trailers", n1 + n2 + n3 == h3_wire.len() && matches!(ev1, marbhttp_h3::H3Event::RequestHeaders { .. }) && matches!(ev2, marbhttp_h3::H3Event::Data { data, .. } if data == b"body3") && matches!(ev3, marbhttp_h3::H3Event::Trailers { .. }), "stateful H3 HEADERS+DATA+trailers failed");
+        let mut gw = Vec::new();
+        let _ = encode_h3_frame(&H3Frame::GoAway { id: 0 }, &mut gw);
+        r.check(s, "h3_stateful_ctrl_goaway_ok", h3_srv.feed_control_frame(&gw).is_ok(), "GOAWAY after SETTINGS on H3 control stream failed");
     }
 
     fn run_rfc3986_uri_authority(r: &mut ConformanceReport) {

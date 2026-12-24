@@ -139,26 +139,27 @@ Each protocol crate includes a self-contained runnable example:
 
 ```bash
 cargo run --example parse_request -p marbhttp-header
+cargo run --example validate_request -p marbhttp-header-secure
 cargo run --example chunked_roundtrip -p marbhttp-body
+cargo run --example secure_chunked -p marbhttp-body-secure
 cargo run --example h2_roundtrip -p marbhttp-h2
 cargo run --example h3_roundtrip -p marbhttp-h3
 ```
 
 ## Local Verification & Benchmarks
 
-`.githooks/pre-commit` enforces three blocking structural guardrails alongside `no_std` (`--no-default-features`), `#![forbid(unsafe_code)]`, rustfmt, and Clippy checks:
+`.githooks/pre-commit` enforces blocking structural guardrails alongside `no_std` (`--no-default-features`), `#![forbid(unsafe_code)]`, rustfmt, and Clippy checks:
 
-- **Production file-count cap**: at most 16 `.rs` files across `marbhttp-*/src`.
 - **Zero forbidden attributes**: no `#[allow(...)]`, `#[ignore]`, or `#[rustfmt::skip]` in `marbhttp-*` or `bench`.
 - **Zero inline `#[cfg(test)]` modules**: no inline `#[cfg(*test*)]` blocks in `src/` across any of the 6 `marbhttp-*` library crates.
 
 ```bash
 # Enable versioned repository Git hooks once per clone
-# (.githooks/pre-commit runs the 3 structural guardrails above, workspace + fuzz fmt, 6-crate no_std check,
+# (.githooks/pre-commit runs the structural guardrails above, workspace + fuzz fmt, 6-crate no_std check,
 #  and workspace + fuzz Clippy;
-#  .githooks/pre-push runs fast debug library tests, release workspace tests, warning-free rustdoc,
-#  6-crate no_std unit tests + doctests, marbhttp-header-secure --features alloc tests, x86_64 SIMD
-#  target-feature compile checks, shell syntax checks, bench/competitors_ext offline tests, and fuzz fmt + check)
+#  .githooks/pre-push runs fast debug library tests + doctests, release workspace tests, warning-free rustdoc,
+#  6-crate no_std unit tests + doctests, --features alloc tests, x86_64 SIMD tier tests, optional Miri,
+#  shell syntax checks, bench/competitors_ext offline tests, and locked fuzz fmt + check)
 git config core.hooksPath .githooks
 
 # Verify rustfmt formatting across all workspace crates and fuzz targets

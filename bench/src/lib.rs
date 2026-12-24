@@ -458,10 +458,40 @@ pub mod diff_oracle {
         }
         macro_rules! step_c { ($d:expr, $b:expr, $c:expr, $e:ident) => { run_step_c($d, $b, $c, $e::Incomplete, $e::OverheadTooLarge, |d, s| d.step(s), |d| d.finish_eof()) }; }
         macro_rules! eager_ip { ($b:expr, $cfg:expr, $ef:ident, $ipf:ident) => {{ let (mut body, mut ib) = (Vec::new(), $b.to_vec()); ($ef($b, &$cfg, |s| body.extend_from_slice(s)).map(|d| ChunkedOutcome { body, trailers: d.trailers.to_vec(), consumed: d.consumed }), $ipf(&mut ib, &$cfg).map(|d| ChunkedOutcome { body: d.body(&ib).to_vec(), trailers: d.trailers(&ib).to_vec(), consumed: d.consumed })) }}; }
+        fn ntex_known_diff<M: HttpMessageOracle>(buf: &[u8], marb_ok: bool) -> bool {
+            let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map_or(buf.len(), |i| i + 4);
+            let head = &buf[..head_end];
+            let has_bare_lf = head.iter().enumerate().any(|(i, &b)| b == b'\n' && (i == 0 || head[i - 1] != b'\r'));
+            let has_obs_text = head.iter().any(|&b| b >= 0x80);
+            let has_bare_status = M::IS_RESPONSE && line_end >= 12 && matches!(buf.get(12), Some(b'\r' | b'\n'));
+            if marb_ok {
+                has_bare_lf || has_obs_text || has_bare_status || head.windows(2).any(|w| w == b"\r\r")
+            } else {
+                // ntex-httparse is intentionally more lenient than strict RFC 9112 on certain whitespace/obs-fold/control cases
+                has_bare_lf || has_obs_text || head[..line_end].contains(&b'\t') || head[..line_end].windows(2).any(|w| w == b"  ")
+                    || head.windows(2).any(|w| w == b"\n " || w == b"\n\t")
+                    || head.iter().any(|&b| b == 0 || b == 0x7f || (b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t')))
+            }
+        }
+        pub fn verify_ntex_two_way<M: HttpMessageOracle>(buf: &[u8], a: &ParseVerdict<MsgSnapshot>, nx: &ParseVerdict<MsgSnapshot>) -> Result<(), String> {
+            match (a, nx) {
+                (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) => M::matches_ntex(ms, ns),
+                (ParseVerdict::Complete(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {
+                    ensure!(ntex_known_diff::<M>(buf, true), "two-way ntex reject mismatch: marb=Complete ntex={nx:?}");
+                    Ok(())
+                }
+                (ParseVerdict::Partial | ParseVerdict::Error(_), ParseVerdict::Complete(_)) => {
+                    ensure!(ntex_known_diff::<M>(buf, false), "two-way ntex accept mismatch: marb={a:?} ntex=Complete");
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
         pub fn check_strict_and_ntex<M: HttpMessageOracle>(buf: &[u8], ctx: &str, lim: usize, mism: &mut usize, ntex_mism: &mut usize) {
-            let (a, b) = (M::parse_strict(buf), M::parse_httparse(buf));
+            let (a, b, nx) = (M::parse_strict(buf), M::parse_httparse(buf), M::parse_ntex(buf));
             if a != b { record_capped(mism, lim, || format!("{}-{ctx} marb={a:?} up={b:?}", M::TAG)); }
-            if let (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) = (&a, M::parse_ntex(buf)) { if let Err(e) = M::matches_ntex(ms, &ns) { record_capped(ntex_mism, lim, || format!("{}-NTEX-{ctx} {e}", M::TAG)); } }
+            if let Err(e) = verify_ntex_two_way::<M>(buf, &a, &nx) { record_capped(ntex_mism, lim, || format!("{}-NTEX-{ctx} {e}", M::TAG)); }
         }
         fn ref_chunk_ext(buf: &[u8], mut i: usize, max_ext: usize) -> Result<usize, ReferenceChunkedVerdict> {
             use ReferenceChunkedVerdict::{Incomplete, Invalid};
@@ -556,10 +586,31 @@ pub mod diff_oracle {
         }
         pub fn verify_chunked_parity(buf: &[u8]) -> Result<(), String> {
             let (cfg, full) = (BodyConfig::default(), buf.len().max(1));
-            if let Ok((ms, mc)) = parse_chunk_size_line(buf, 0, &cfg) {
-                ensure!(mc > 0 && mc <= buf.len(), "bad cs: {mc}");
-                if let Ok(httparse::Status::Complete((c, s))) = httparse::parse_chunk_size(buf) { ceq("cs hp", &(ms, mc), &(s, c))?; }
-                if let Ok(ntex_httparse::Status::Complete((c, s))) = ntex_httparse::parse_chunk_size(buf) { ceq("cs nx", &(ms, mc), &(s, c))?; }
+            let cs_res = parse_chunk_size_line(buf, 0, &cfg);
+            let hp_cs = httparse::parse_chunk_size(buf);
+            let nx_cs = ntex_httparse::parse_chunk_size(buf);
+            let cs_strict_reject = |c: usize| {
+                let line = &buf[..c.min(buf.len())];
+                !line.ends_with(b"\r\n")
+                    || line.contains(&b';')
+                    || (line.len() >= 3 && matches!(line[line.len() - 3], b' ' | b'\t'))
+                    || line.iter().take_while(|b| b.is_ascii_hexdigit()).count() > 16
+                    || line.first().is_some_and(|b| !b.is_ascii_hexdigit())
+            };
+            match cs_res {
+                Ok((ms, mc)) => {
+                    ensure!(mc > 0 && mc <= buf.len(), "bad cs: {mc}");
+                    if let Ok(httparse::Status::Complete((c, s))) = hp_cs { ceq("cs hp", &(ms, mc), &(s, c))?; }
+                    if let Ok(ntex_httparse::Status::Complete((c, s))) = nx_cs { ceq("cs nx", &(ms, mc), &(s, c))?; }
+                }
+                Err(err) => {
+                    if let Ok(httparse::Status::Complete((c, s))) = hp_cs {
+                        ensure!(cs_strict_reject(c), "two-way cs hp accepted ({s}, {c}) but marb rejected {err:?}");
+                    }
+                    if let Ok(ntex_httparse::Status::Complete((c, s))) = nx_cs {
+                        ensure!(cs_strict_reject(c), "two-way cs nx accepted ({s}, {c}) but marb rejected {err:?}");
+                    }
+                }
             }
             let ((eager, ip), u, ips) = (eager_ip!(buf, cfg, decode_chunked_with_trailers, decode_chunked_in_place), BodyDecoder::new(Framing::Chunked, cfg).and_then(|d| step_c!(d, buf, full, BodyError)), run_ip(InPlaceChunkedDecoder::new(cfg), buf, 5, BodyError::Incomplete, |d, w| d.step(w), |d| d.finish_eof()));
             [("pull", step_c!(ChunkedDecoder::new(cfg), buf, full, BodyError)), ("trickle", step_c!(ChunkedDecoder::new(cfg), buf, 7, BodyError)), ("unified", u), ("in_place", ip), ("ip_stream", ips)].iter().try_for_each(|(l, o)| ceq(l, &eager, o))?;
@@ -938,6 +989,27 @@ pub mod diff_oracle {
                     Err(e) => { let _ = e.scope(); }
                 }
             }
+            // Stateful multi-frame H2 connection loop (server after client preface + SETTINGS, and client after SETTINGS)
+            let mut srv_est = H2Connection::new(H2Config::new().with_enable_connect_protocol(true));
+            let _ = srv_est.feed_preface(marbhttp_h2::CLIENT_PREFACE);
+            let mut empty_settings = Vec::new();
+            let _ = encode_frame(&marbhttp_h2::Frame::Settings { ack: false, payload: &[] }, &mut empty_settings);
+            let _ = srv_est.feed_frame(&empty_settings);
+            let mut cli_est = H2Connection::new_client(H2Config::new());
+            let _ = cli_est.feed_frame(&empty_settings);
+            for mut conn in [srv_est, cli_est] {
+                let mut pos = 0usize;
+                for _ in 0..8 {
+                    if pos >= buf.len() { break; }
+                    match conn.feed_frame(&buf[pos..]) {
+                        Ok((_, n)) => {
+                            ensure!(n > 0 && pos + n <= buf.len(), "h2 stateful bad consumed {n} at {pos}/{}", buf.len());
+                            pos += n;
+                        }
+                        Err(e) => { let _ = e.scope(); break; }
+                    }
+                }
+            }
             Ok(())
         }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
@@ -1008,6 +1080,31 @@ pub mod diff_oracle {
             if let Ok((_, n)) = H3Connection::new_client_established(H3Config::new()).feed_response_frame(0, buf, true) {
                 ensure!(n <= buf.len(), "h3 client conn bad consumed {n} > {}", buf.len());
                 if let Ok((_, c)) = parsed_h3 { ceq("h3 client conn vs frame consumed", &n, &c)?; }
+            }
+            // Stateful multi-frame H3 loops (control stream, server request stream, client response stream)
+            let mut h3_ctrl = H3Connection::new(H3Config::new());
+            let mut h3_srv = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true));
+            let mut h3_cli = H3Connection::new_client_established(H3Config::new());
+            let (mut p_ctrl, mut p_srv, mut p_cli) = (0usize, 0usize, 0usize);
+            for _ in 0..8 {
+                if p_ctrl < buf.len() {
+                    match h3_ctrl.feed_control_frame(&buf[p_ctrl..]) {
+                        Ok((_, n)) => { ensure!(n > 0 && p_ctrl + n <= buf.len(), "h3 stateful ctrl bad consumed {n}"); p_ctrl += n; }
+                        Err(e) => { let _ = e.scope(); p_ctrl = buf.len(); }
+                    }
+                }
+                if p_srv < buf.len() {
+                    match h3_srv.feed_request_frame(0, &buf[p_srv..], false) {
+                        Ok((_, n)) => { ensure!(n > 0 && p_srv + n <= buf.len(), "h3 stateful srv bad consumed {n}"); p_srv += n; }
+                        Err(e) => { let _ = e.scope(); p_srv = buf.len(); }
+                    }
+                }
+                if p_cli < buf.len() {
+                    match h3_cli.feed_response_frame(0, &buf[p_cli..], false) {
+                        Ok((_, n)) => { ensure!(n > 0 && p_cli + n <= buf.len(), "h3 stateful cli bad consumed {n}"); p_cli += n; }
+                        Err(e) => { let _ = e.scope(); p_cli = buf.len(); }
+                    }
+                }
             }
             Ok(())
         }

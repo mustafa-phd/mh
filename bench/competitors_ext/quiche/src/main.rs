@@ -52,7 +52,8 @@ fn decode_h3_frames_once(buf: &[u8], expected_frames: usize) -> usize {
         let (Ok(ty), Ok(len)) = (b.get_varint(), b.get_varint()) else { return 0 };
         let Ok(payload) = b.get_bytes(len as usize) else { return 0 };
         acc += match ty {
-            h3::frame::DATA_FRAME_TYPE_ID | h3::frame::HEADERS_FRAME_TYPE_ID | h3::frame::SETTINGS_FRAME_TYPE_ID | h3::frame::GOAWAY_FRAME_TYPE_ID
+            h3::frame::DATA_FRAME_TYPE_ID => payload.len(),
+            h3::frame::HEADERS_FRAME_TYPE_ID | h3::frame::SETTINGS_FRAME_TYPE_ID | h3::frame::GOAWAY_FRAME_TYPE_ID
             | h3::frame::CANCEL_PUSH_FRAME_TYPE_ID | h3::frame::MAX_PUSH_FRAME_TYPE_ID | h3::frame::PUSH_PROMISE_FRAME_TYPE_ID => {
                 let Ok(frame) = h3::frame::Frame::from_bytes(ty, len, payload.as_ref()) else { return 0 };
                 match frame { h3::frame::Frame::Data { payload } => payload.len(), h3::frame::Frame::Headers { header_block } => header_block.len(), _ => len as usize }

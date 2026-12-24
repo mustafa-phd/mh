@@ -10,7 +10,7 @@ BUILD_DIR="${CACHE_DIR}/build"
 RESULT_DIR="${CACHE_DIR}/results"
 
 H2_COMPETITORS=(nghttp2 ls-hpack h2o hyperium-h2 ntex-h2 xitca-web)
-H3_COMPETITORS=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn s2n-quic)
+H3_COMPETITORS=(nghttp3 ls-qpack quiche hyperium-h3 h2o-h3 quicly ngtcp2 lsquic quinn s2n-quic msquic)
 ALL_COMPETITORS=("${H2_COMPETITORS[@]}" "${H3_COMPETITORS[@]}")
 
 PROTOCOL="all"
@@ -30,7 +30,7 @@ Options:
   --protocol <h2|h3|all>      Protocol suite to run (default: all).
   --only <csv>                Comma-separated subset of external competitors.
                               Valid H2: nghttp2,ls-hpack,h2o,hyperium-h2,ntex-h2,xitca-web
-                              Valid H3: nghttp3,ls-qpack,quiche,hyperium-h3,h2o-h3,quicly,ngtcp2,lsquic,quinn,s2n-quic
+                              Valid H3: nghttp3,ls-qpack,quiche,hyperium-h3,h2o-h3,quicly,ngtcp2,lsquic,quinn,s2n-quic,msquic
   --offline                   Reuse previously fetched sources without network access.
   --save-baseline <path>      Write deterministic JSON baseline snapshot to <path>.
   --compare-baseline <path>   Compare current run against baseline JSON at <path>.
@@ -47,7 +47,7 @@ source "${SCRIPT_DIR}/common.sh"
 competitor_protocol() {
     case "$1" in
         nghttp2|ls-hpack|h2o|hyperium-h2|ntex-h2|xitca-web) echo "h2" ;;
-        nghttp3|ls-qpack|quiche|hyperium-h3|h2o-h3|quicly|ngtcp2|lsquic|quinn|s2n-quic) echo "h3" ;;
+        nghttp3|ls-qpack|quiche|hyperium-h3|h2o-h3|quicly|ngtcp2|lsquic|quinn|s2n-quic|msquic) echo "h3" ;;
         *) return 1 ;;
     esac
 }
@@ -70,8 +70,9 @@ skip_h2_h3() {
     } > "${out_tsv}"
 }
 
-# Convert h2bench/h3bench JSON output to unified 8-column TSV using exact wire_bytes
-# from the exported manifest.tsv (falling back to exact JSON payload_bytes for non-exported rows).
+# Convert h2bench/h3bench JSON output to unified 8-column TSV using exact parsed
+# payload_bytes from JSON when present (preventing padded QUIC packet lengths
+# in manifest.tsv from inflating quic_initial/short_header_decode GiB/s).
 convert_marb_proto_json() {
     local proto="$1" parser="$2" src_json="$3" manifest_tsv="$4" dst_tsv="$5"
     local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"
@@ -94,10 +95,43 @@ with open(dst_tsv, "w", encoding="utf-8") as out:
     out.write("kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus\n")
     for entry in data["results"]:
         key, ns = entry["key"], float(entry["ns_per_iter"])
-        wb = manifest_bytes.get(key, int(entry["payload_bytes"]))
+        json_wb = int(entry.get("payload_bytes", 0))
+        wb = json_wb if json_wb > 0 else manifest_bytes.get(key, 0)
         m_ops = 1000.0 / ns if ns > 0 else 0.0
         gibs = (wb / (ns * 1.073741824)) if ns > 0 else 0.0
         out.write(f"{proto}\t{key}\t{parser}\t{wb}\t{ns:.3f}\t{m_ops:.4f}\t{gibs:.4f}\tok\n")
+PY
+}
+
+# Normalize QUIC header rows in external TSV outputs to parsed header byte lengths
+# (Initial = 26B, Short = 9B) rather than padded UDP datagram sizes (1196B / 29B).
+normalize_quic_header_tsv() {
+    local tsv_path="$1"
+    local py_bin="${PYTHON_BIN:-$(command -v python3 || true)}"
+    "${py_bin}" - "${tsv_path}" <<'PY'
+import sys
+path = sys.argv[1]
+HEADER_BYTES = {
+    "quic_initial_header_decode": 26,
+    "quic_short_header_decode": 9,
+}
+lines = open(path, "r", encoding="utf-8").readlines()
+out = []
+for idx, raw in enumerate(lines):
+    if idx == 0 or not raw.strip():
+        out.append(raw)
+        continue
+    parts = raw.rstrip("\n").split("\t")
+    if len(parts) >= 8 and parts[7] == "ok" and parts[1] in HEADER_BYTES:
+        wb = HEADER_BYTES[parts[1]]
+        ns = float(parts[4])
+        gibs = (wb / (ns * 1.073741824)) if ns > 0 else 0.0
+        parts[3] = str(wb)
+        parts[6] = f"{gibs:.4f}"
+        out.append("\t".join(parts) + "\n")
+    else:
+        out.append(raw)
+open(path, "w", encoding="utf-8").writelines(out)
 PY
 }
 
@@ -270,6 +304,162 @@ PY
                 "${SCRIPT_DIR}/lsquic/bench.c" "${lsquic_hdr_c}" "${src}/src/liblsquic/lsquic_varint.c" \
                 "${src}/src/liblsquic/lsquic_version.c" -o "${bin}"
             ;;
+        msquic)
+            local msq_inc="${BUILD_DIR}/msquic-inc"
+            local msq_pkt_c="${BUILD_DIR}/msquic_packet_only.c"
+            mkdir -p "${msq_inc}"
+            cat > "${msq_inc}/msquic_packet_shim.h" <<'EOF'
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+typedef uint8_t BOOLEAN;
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
+
+#define QUIC_INLINE static inline
+#define _In_
+#define _Out_
+#define _Inout_
+#define _In_range_(a, b)
+#define _In_reads_bytes_(n)
+#define _Out_writes_bytes_(n)
+#define _Outptr_result_buffer_maybenull_(n)
+#define _Deref_in_range_(a, b)
+#define _Deref_out_range_(a, b)
+#define _Post_equal_to_(x)
+#define _When_(c, x)
+#define _Success_(x)
+#define _IRQL_requires_max_(x)
+#define CXPLAT_DBG_ASSERT(x) ((void)0)
+#define CXPLAT_ANALYSIS_ASSERT(x) ((void)0)
+#define CxPlatByteSwapUint16(x) __builtin_bswap16(x)
+#define CxPlatByteSwapUint32(x) __builtin_bswap32(x)
+#define CxPlatByteSwapUint64(x) __builtin_bswap64(x)
+#define QuicPacketLogDrop(o, p, m) ((void)0)
+#define QuicPacketLogDropWithValue(o, p, m, v) ((void)0)
+
+#include "quic_var_int.h"
+
+#define QUIC_VERSION_2 0xcf43336bU
+#define QUIC_INITIAL_V1 0
+#define QUIC_0_RTT_PROTECTED_V1 1
+#define QUIC_HANDSHAKE_V1 2
+#define QUIC_RETRY_V1 3
+#define QUIC_RETRY_V2 0
+#define QUIC_INITIAL_V2 1
+#define QUIC_0_RTT_PROTECTED_V2 2
+#define QUIC_HANDSHAKE_V2 3
+#define QUIC_MAX_CONNECTION_ID_LENGTH_V1 20
+#define QUIC_MIN_INITIAL_PACKET_LENGTH 1200
+
+#pragma pack(push, 1)
+typedef struct QUIC_HEADER_INVARIANT {
+    union {
+        struct {
+            uint8_t VARIANT : 7;
+            uint8_t IsLongHeader : 1;
+        };
+        struct {
+            uint8_t VARIANT : 7;
+            uint8_t IsLongHeader : 1;
+            uint32_t Version;
+            uint8_t DestCidLength;
+            uint8_t DestCid[0];
+        } LONG_HDR;
+        struct {
+            uint8_t VARIANT : 7;
+            uint8_t IsLongHeader : 1;
+            uint8_t DestCid[0];
+        } SHORT_HDR;
+    };
+} QUIC_HEADER_INVARIANT;
+
+typedef struct QUIC_LONG_HEADER_V1 {
+    uint8_t PnLength : 2;
+    uint8_t Reserved : 2;
+    uint8_t Type : 2;
+    uint8_t FixedBit : 1;
+    uint8_t IsLongHeader : 1;
+    uint32_t Version;
+    uint8_t DestCidLength;
+    uint8_t DestCid[0];
+} QUIC_LONG_HEADER_V1;
+
+typedef struct QUIC_SHORT_HEADER_V1 {
+    uint8_t PnLength : 2;
+    uint8_t KeyPhase : 1;
+    uint8_t Reserved : 2;
+    uint8_t SpinBit : 1;
+    uint8_t FixedBit : 1;
+    uint8_t IsLongHeader : 1;
+    uint8_t DestCid[0];
+} QUIC_SHORT_HEADER_V1;
+#pragma pack(pop)
+
+#define MIN_INV_LONG_HDR_LENGTH (sizeof(QUIC_HEADER_INVARIANT) + sizeof(uint8_t))
+#define MIN_INV_SHORT_HDR_LENGTH sizeof(uint8_t)
+
+typedef struct QUIC_RX_PACKET {
+    union {
+        const uint8_t *AvailBuffer;
+        const QUIC_HEADER_INVARIANT *Invariant;
+        const QUIC_LONG_HEADER_V1 *LH;
+        const QUIC_SHORT_HEADER_V1 *SH;
+    };
+    uint16_t AvailBufferLength;
+    uint16_t HeaderLength;
+    uint16_t PayloadLength;
+    uint8_t DestCidLen;
+    uint8_t SourceCidLen;
+    const uint8_t *DestCid;
+    const uint8_t *SourceCid;
+    BOOLEAN IsShortHeader;
+    BOOLEAN ValidatedHeaderInv;
+    BOOLEAN ValidatedHeaderVer;
+} QUIC_RX_PACKET;
+
+typedef struct {
+    uint8_t CidTotalLength;
+} MSQUIC_LIB_SHIM;
+
+extern MSQUIC_LIB_SHIM MsQuicLib;
+
+BOOLEAN QuicPacketValidateInvariant(const void *Owner, QUIC_RX_PACKET *Packet, BOOLEAN IsBindingShared);
+BOOLEAN QuicPacketValidateLongHeaderV1(const void *Owner, BOOLEAN IsServer, QUIC_RX_PACKET *Packet, const uint8_t **Token, uint16_t *TokenLength, BOOLEAN IgnoreFixedBit);
+BOOLEAN QuicPacketValidateShortHeaderV1(const void *Owner, QUIC_RX_PACKET *Packet, BOOLEAN IgnoreFixedBit);
+EOF
+            "${PYTHON_BIN}" - "${src}/src/core/packet.c" "${msq_pkt_c}" <<'PY'
+import sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+tbl_start = text.index("const BOOLEAN QUIC_HEADER_TYPE_ALLOWED_V1[2][4]")
+tbl_end = text.index("\nconst uint16_t QuicMinPacketLengths[2]", tbl_start)
+min_end = text.index("\n", tbl_end + 1) + 1
+inv_start = text.index("BOOLEAN\nQuicPacketValidateInvariant(")
+inv_end = text.index("\n}\n", inv_start) + 3
+lh_start = text.index("BOOLEAN\nQuicPacketValidateLongHeaderV1(")
+lh_end = text.index("\n}\n", lh_start) + 3
+sh_start = text.index("BOOLEAN\nQuicPacketValidateShortHeaderV1(")
+sh_end = text.index("\n}\n", sh_start) + 3
+out = f"""/* Auto-extracted from pinned microsoft/msquic (src/core/packet.c), zero CMake/TLS deps. */
+#include "msquic_packet_shim.h"
+MSQUIC_LIB_SHIM MsQuicLib = {{ .CidTotalLength = 8 }};
+{text[tbl_start:min_end]}
+{text[inv_start:inv_end]}
+{text[lh_start:lh_end]}
+{text[sh_start:sh_end]}
+"""
+open(sys.argv[2], "w", encoding="utf-8").write(out)
+PY
+            echo "[build] msquic (${CC_BIN} -O3 -march=native)..." >&2
+            "${CC_BIN}" -O3 -march=native -I"${SCRIPT_DIR}/common" -I"${msq_inc}" -I"${src}/src/inc" \
+                "${SCRIPT_DIR}/msquic/bench.c" "${msq_pkt_c}" -o "${bin}"
+            ;;
         nghttp2|nghttp3)
             if [[ -z "${CMAKE_BIN}" ]]; then
                 skip_h2_h3 "${proto}" "${comp}" "missing_cmake" "'cmake' not found in PATH" "${out_tsv}"
@@ -298,6 +488,7 @@ PY
     esac
     echo "[run]   ${comp}..." >&2
     "${bin}" "${pdir}" > "${out_tsv}"
+    [[ "${proto}" == "h3" ]] && normalize_quic_header_tsv "${out_tsv}"
 }
 
 build_and_run_rust_h2_h3() {
@@ -480,6 +671,7 @@ PY
     fi
     echo "[run]   ${comp}..." >&2
     "${target_dir}/release/${bin_name}" "${pdir}" > "${out_tsv}"
+    [[ "${proto}" == "h3" ]] && normalize_quic_header_tsv "${out_tsv}"
 }
 
 main() {
@@ -544,7 +736,7 @@ main() {
             continue
         fi
         case "${comp}" in
-            ls-hpack|ls-qpack|h2o|h2o-h3|nghttp2|nghttp3|quicly|ngtcp2|lsquic) build_and_run_c_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
+            ls-hpack|ls-qpack|h2o|h2o-h3|nghttp2|nghttp3|quicly|ngtcp2|lsquic|msquic) build_and_run_c_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
             quiche|hyperium-h3|hyperium-h2|ntex-h2|xitca-web|quinn|s2n-quic) build_and_run_rust_h2_h3 "${comp}" "${proto}" "${out_tsv}" ;;
         esac
     done

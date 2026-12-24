@@ -598,7 +598,8 @@ th!(items
         }
         let (chars, mut st) = (b"0123456789abcdefxX.:[]%-_aAzZ", 0x243F6A8885A308D3u64);
         let mut next = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (st >> 33) as usize };
-        for _ in 0..80_000 { let h: Vec<u8> = (0..next() % 110).map(|_| chars[next() % chars.len()]).collect(); assert_eq!(host_valid(&h), ref_host_valid(&h)); }
+        let iters = if cfg!(debug_assertions) { 4_000 } else { 80_000 };
+        for _ in 0..iters { let h: Vec<u8> = (0..next() % 110).map(|_| chars[next() % chars.len()]).collect(); assert_eq!(host_valid(&h), ref_host_valid(&h)); }
         for len in (0..=16usize).chain([17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 217]) {
             let base = vec![b'a'; len];
             assert!(value_control_free(&base));
@@ -1452,14 +1453,14 @@ th!(items
             // Keys that collided into bucket 0 under the old unkeyed multiplier 0x9e37_79b9_7f4a_7c15
             |i| (i << 32).wrapping_mul(0xf1de_83e1_9937_733d),
         ];
-        for gen in patterns {
+        for key_fn in patterns {
             let mut map = IntMap::new();
-            for i in 0..N { assert_eq!(map.insert(gen(i), i as u32), None); }
+            for i in 0..N { assert_eq!(map.insert(key_fn(i), i as u32), None); }
             assert_eq!(map.len(), N as usize);
-            for i in 0..N { assert_eq!(map.get(gen(i)), Some(&(i as u32))); }
-            for i in (0..N).step_by(2) { assert_eq!(map.remove(gen(i)), Some(i as u32)); }
+            for i in 0..N { assert_eq!(map.get(key_fn(i)), Some(&(i as u32))); }
+            for i in (0..N).step_by(2) { assert_eq!(map.remove(key_fn(i)), Some(i as u32)); }
             assert_eq!(map.len(), (N / 2) as usize);
-            for i in (1..N).step_by(2) { assert_eq!(map.get(gen(i)), Some(&(i as u32))); }
+            for i in (1..N).step_by(2) { assert_eq!(map.get(key_fn(i)), Some(&(i as u32))); }
         }
     }
 
