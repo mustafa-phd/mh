@@ -1661,10 +1661,23 @@ def_items! {
         );
         blank_search_swar(head, hs)
     }
+    cfg_tier!(avx2 #[target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2")] #[inline] unsafe fn parse_lazy_request_line_avx2(head: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
+        parse_request_line_avx2_body!('rline, false, head).map(|(ms, ps, ver, hs, _, _)| (ms, ps, ver, hs))
+    });
     #[inline(always)] pub(crate) fn parse_lazy_request_line(head: &[u8]) -> Result<(Span, Span, u8, usize), Error> {
-        #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "avx2", target_feature = "bmi1", target_feature = "bmi2"))]
         if head.len() >= 36 {
-            return parse_request_line_avx2_body!('rline, false, head).map(|(ms, ps, ver, hs, _, _)| (ms, ps, ver, hs));
+            // SAFETY: `simd_cfg_dispatch!` / `feature_bits()` verified AVX2+BMI1+BMI2 support.
+            simd_cfg_dispatch! {
+                x86_64_avx512: return unsafe { parse_lazy_request_line_avx2(head) },
+                x86_64_avx2: return unsafe { parse_lazy_request_line_avx2(head) },
+                x86_64_sse42: {},
+                x86_64_none: if feature_bits() & FEAT_AVX2 != 0 { return unsafe { parse_lazy_request_line_avx2(head) }; },
+                x86_avx2: return unsafe { parse_lazy_request_line_avx2(head) },
+                x86_sse42: {},
+                x86_none: if feature_bits() & FEAT_AVX2 != 0 { return unsafe { parse_lazy_request_line_avx2(head) }; },
+                aarch64: {},
+                other: {},
+            }
         }
         crate::span::parse_request_line(head, 0)
     }
