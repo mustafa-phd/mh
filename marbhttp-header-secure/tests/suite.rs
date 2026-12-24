@@ -1653,4 +1653,77 @@ th!(items
             assert_eq!(nc_ov.buf, b"pre");
         }
     }
+    #[test] fn cycle18_canonical_priority_known_header_and_encode_error() {
+        // 1. KnownHeader: Display, AsRef<str>, AsRef<[u8]> across all 64 canonical variants.
+        for kh in KnownHeader::ALL {
+            let s: &str = kh.as_ref();
+            let b: &[u8] = kh.as_ref();
+            assert_eq!(format!("{kh}"), kh.as_str());
+            assert_eq!(s, kh.as_str());
+            assert_eq!(b, kh.as_bytes());
+        }
+        assert_eq!((format!("{}", KnownHeader::ContentType), AsRef::<str>::as_ref(&KnownHeader::Host), AsRef::<[u8]>::as_ref(&KnownHeader::Te)), ("content-type".into(), "host", b"te".as_slice()));
+
+        // 2. ExtensiblePriority: root re-export identity, constructors, RFC 9218/9651 vectors, and atomic encode.
+        let _: fn(ExtensiblePriority) -> binary_http::ExtensiblePriority = |p| p;
+        assert_eq!(ExtensiblePriority::default(), ExtensiblePriority::DEFAULT);
+        assert_eq!((ExtensiblePriority::DEFAULT.urgency, ExtensiblePriority::DEFAULT.incremental), (3, false));
+        assert_eq!(ExtensiblePriority::new(99, true), ExtensiblePriority { urgency: 7, incremental: true });
+        for (raw, exp) in [
+            (b"".as_slice(), Some((3, false))),
+            (b"u=0, i", Some((0, true))),
+            (b"u=7, i=?1", Some((7, true))),
+            (b"u=2, i=?0", Some((2, false))),
+            (b"u=1;foo=bar, x=99, i", Some((1, true))),
+            (b"u=8, i", Some((3, true))),
+            (b"u=-1", Some((3, false))),
+            (b"u=1, u=5", Some((5, false))),
+            (b"x=\"a,u=0,i\", u=4", Some((4, false))),
+            (b"x=\"a\\\",u=0,i\", \ti", Some((3, true))),
+            (b"u=1\r\n", None),
+            (b"u=1\x00", None),
+            (b"u=1\x7f", None),
+            (b"x=\"unclosed", None),
+            (b"x=\"bad\\\x01\"", None),
+        ] {
+            let expected = exp.map(|(u, i)| ExtensiblePriority { urgency: u, incremental: i });
+            assert_eq!(ExtensiblePriority::parse(raw), expected);
+            assert_eq!(ExtensiblePriority::try_parse(raw), expected);
+            assert_eq!(ExtensiblePriority::parse_or_default(raw), expected.unwrap_or_default());
+        }
+        for u in 0..=7u8 {
+            for inc in [false, true] {
+                let p = ExtensiblePriority::new(u, inc);
+                let mut buf = [0u8; 6];
+                let mut sink = SliceSink::new(&mut buf);
+                let n = p.encode(&mut sink).unwrap();
+                assert_eq!(ExtensiblePriority::try_parse(sink.as_slice()), Some(p));
+                assert_eq!(ExtensiblePriority::parse(sink.as_slice()), Some(p));
+                if n > 0 {
+                    let mut ov_buf = [0u8; 8];
+                    let mut ov = SliceSink::new(&mut ov_buf[..2 + n - 1]);
+                    ov.try_extend_from_slice(b"ok").unwrap();
+                    assert_eq!(p.encode(&mut ov), Err(SinkOverflow));
+                    assert_eq!(ov.as_slice(), b"ok");
+                }
+            }
+        }
+        let mut clamp_buf = [0u8; 6];
+        let mut clamp_sink = SliceSink::new(&mut clamp_buf);
+        assert_eq!(ExtensiblePriority { urgency: 12, incremental: false }.encode(&mut clamp_sink), Ok(3));
+        assert_eq!(clamp_sink.as_slice(), b"u=7");
+
+        // 3. Http1EncodeError: #[non_exhaustive] match, Display, Error::source, From conversions, and overflow.
+        let e_sec = Http1EncodeError::from(SecureError::MissingHost);
+        let e_ov = Http1EncodeError::from(SinkOverflow);
+        assert!(matches!(e_sec, Http1EncodeError::Security(SecureError::MissingHost)));
+        assert!(matches!(e_ov, Http1EncodeError::BufferTooSmall));
+        let tag = |e: Http1EncodeError| match e { Http1EncodeError::Security(_) => 1u8, Http1EncodeError::BufferTooSmall => 2, _ => 0 };
+        assert_eq!((tag(e_sec), tag(e_ov)), (1, 2));
+        assert!(!format!("{e_sec}").is_empty() && !format!("{e_ov}").is_empty());
+        assert!(core::error::Error::source(&e_sec).is_some() && core::error::Error::source(&e_ov).is_none());
+        let mut tiny = [0u8; 4];
+        assert_eq!(encode_http1_request_head(b"GET", b"/", &[(b"Host", b"ex.com")], &SecureConfig::new(), &mut SliceSink::new(&mut tiny)), Err(Http1EncodeError::BufferTooSmall));
+        assert_eq!(encode_http1_response_head(200, &[], &SecureConfig::new(), &mut SliceSink::new(&mut tiny)), Err(Http1EncodeError::BufferTooSmall));
+    }
 );

@@ -28,7 +28,7 @@ pub mod binary_http;
 pub use binary_http::huffman;
 pub use binary_http::prefixed_int;
 
-pub use binary_http::RequestMethod;
+pub use binary_http::{ExtensiblePriority, RequestMethod};
 
 macro_rules! hs_items { ($($i:item)*) => { $($i)* }; }
 hs_items! {
@@ -1467,6 +1467,7 @@ pub_validators! {
 
 hs_items! {
     /// Error returned by outbound HTTP/1.1 head encoders.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Http1EncodeError {
         /// Outbound head violated RFC 9112 / [`SecureConfig`] syntax, framing, or limit rules.
@@ -1748,6 +1749,9 @@ macro_rules! define_known_headers {
             /// Returns the compact `0..64` table index for this header.
             #[inline(always)] pub const fn index(self) -> usize { self as usize }
         }
+        impl core::fmt::Display for KnownHeader { #[inline] fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
+        impl AsRef<str> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &str { self.as_str() } }
+        impl AsRef<[u8]> for KnownHeader { #[inline(always)] fn as_ref(&self) -> &[u8] { self.as_bytes() } }
     };
 }
 define_known_headers! {

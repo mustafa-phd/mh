@@ -175,25 +175,13 @@ bh_items! {
     /// Returns `None` for 2xx `CONNECT` tunnels (unbounded stream-delimited tunnel bytes) and stream-delimited bodies,
     /// `Some(0)` for bodyless responses (`HEAD`, `204`, `304`), and `Some(cl)` when `content-length` is declared.
     #[inline(always)] pub const fn expected_response_body_len(status: u16, content_length: Option<u64>, method: RequestMethod) -> Option<u64> {
-        if matches!(method, RequestMethod::Connect) && status >= 200 && status < 300 {
-            return None;
-        }
-        match response_framing(status, content_length, method) {
-            Framing::NoBody => Some(0),
-            Framing::ContentLength(cl) => Some(cl),
-            Framing::StreamDelimited => None,
-        }
+        if matches!(method, RequestMethod::Connect) && status >= 200 && status < 300 { return None; }
+        match response_framing(status, content_length, method) { Framing::NoBody => Some(0), Framing::ContentLength(cl) => Some(cl), Framing::StreamDelimited => None }
     }
     /// Executes `f(out)` transactionally, rolling `out` back to its initial length on error and returning bytes written on success.
     #[inline(always)] pub fn write_atomic<S: ByteSink + ?Sized, E, F: FnOnce(&mut S) -> Result<(), E>>(out: &mut S, f: F) -> Result<usize, E> {
         let start = out.len();
-        match f(out) {
-            Ok(()) => Ok(out.len() - start),
-            Err(e) => {
-                out.truncate(start);
-                Err(e)
-            }
-        }
+        match f(out) { Ok(()) => Ok(out.len() - start), Err(e) => { out.truncate(start); Err(e) } }
     }
     /// Canonical RFC 9218 §4 HTTP Extensible Priority parameters (`u` urgency `0..=7`, `i` incremental delivery).
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -209,18 +197,19 @@ bh_items! {
         pub const DEFAULT: Self = Self { urgency: 3, incremental: false };
         /// Creates a validated [`ExtensiblePriority`], clamping `urgency` to `0..=7`.
         #[inline(always)] pub const fn new(urgency: u8, incremental: bool) -> Self { Self { urgency: if urgency > 7 { 7 } else { urgency }, incremental } }
-        /// Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload).
+        /// Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass.
         ///
         /// Returns `None` if `input` contains forbidden ASCII control characters (`< 0x20` except `HTAB`, or `0x7f`)
         /// or an unclosed quoted string. Unknown dictionary members, parameters, or out-of-range values are ignored per RFC 9218 §4.
         #[inline] pub fn parse(input: &[u8]) -> Option<Self> {
-            if input.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) { return None; }
+            let is_ctl = |b: u8| (b < 0x20 && b != b'\t') || b == 0x7f;
             let (mut out, mut start, mut i, mut in_quote) = (Self::DEFAULT, 0usize, 0usize, false);
             while i <= input.len() {
                 if i < input.len() {
                     let b = input[i];
+                    if is_ctl(b) { return None; }
                     if in_quote {
-                        if b == b'\\' { if i + 1 >= input.len() { return None; } i += 2; continue; }
+                        if b == b'\\' { if is_ctl(*input.get(i + 1)?) { return None; } i += 2; continue; }
                         if b == b'"' { in_quote = false; }
                         i += 1; continue;
                     }
@@ -242,6 +231,10 @@ bh_items! {
             }
             Some(out)
         }
+        /// Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`.
+        #[inline] pub fn try_parse(input: &[u8]) -> Option<Self> { Self::parse(input) }
+        /// Parses an RFC 9218 §4 priority value, falling back to [`Self::DEFAULT`] if `input` is malformed.
+        #[inline] pub fn parse_or_default(input: &[u8]) -> Self { Self::parse(input).unwrap_or_default() }
         /// Serializes this [`ExtensiblePriority`] into RFC 9218 Structured Fields wire bytes in `out`.
         ///
         /// Omits default fields (`u=3`, `i=?0`) so the default priority encodes as 0 bytes.
@@ -791,26 +784,13 @@ bh_items! {
             t
         };
         let auth_bytes = match (host, authority) {
-            (None, Some(a)) => {
-                let auth = span_slice(buf, a)?;
-                bail!(!host_valid(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
-                Some(auth)
-            }
-            (Some(h), _) => {
-                let hv = span_slice(buf, h)?;
-                bail!(!host_valid(hv), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost));
-                None
-            }
+            (None, Some(a)) => { let auth = span_slice(buf, a)?; bail!(!host_valid(auth), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost)); Some(auth) }
+            (Some(h), _) => { bail!(!host_valid(span_slice(buf, h)?), BinaryHttpError::HeaderSecurity(SecureError::MalformedHost)); None }
             (None, None) => return Err(BinaryHttpError::HeaderSecurity(SecureError::MissingHost)),
         };
         let base_len = m.len() + 1 + target.len() + 11;
-        if let Some(auth) = auth_bytes {
-            let prefix = [m, b" ", target, b" HTTP/1.1\r\nhost: ", auth, b"\r\n"];
-            write_http1_block(&prefix, base_len + 8 + auth.len(), regular, buf, out)
-        } else {
-            let prefix = [m, b" ", target, b" HTTP/1.1\r\n"];
-            write_http1_block(&prefix, base_len, regular, buf, out)
-        }
+        if let Some(auth) = auth_bytes { write_http1_block(&[m, b" ", target, b" HTTP/1.1\r\nhost: ", auth, b"\r\n"], base_len + 8 + auth.len(), regular, buf, out) }
+        else { write_http1_block(&[m, b" ", target, b" HTTP/1.1\r\n"], base_len, regular, buf, out) }
     }
     /// Serializes a [`BinaryRequestHead`] into an HTTP/1.1 request wire block, explicitly rejecting Extended `CONNECT`.
     #[inline] pub fn write_http1_request_head<S: ByteSink + ?Sized>(head: &BinaryRequestHead, regular: &[Header], buf: &[u8], out: &mut S) -> Result<(), BinaryHttpError> {
@@ -1975,10 +1955,7 @@ bh_items! {
         }
         /// Visits every `(key, &mut value)` entry in arbitrary order.
         #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) {
-            if let Some(v) = self.max_val.as_deref_mut() { f(INTMAP_EMPTY, v); }
-            for (&k, v) in self.keys.iter().zip(&mut self.vals) {
-                if k != INTMAP_EMPTY { if let Some(val) = v.as_mut() { f(k, val); } }
-            }
+            let _ = self.try_for_each_mut::<core::convert::Infallible>(|k, v| { f(k, v); Ok(()) });
         }
         /// Fallibly visits every `(key, &mut value)` entry in arbitrary order.
         #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> {
