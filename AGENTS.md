@@ -15,7 +15,7 @@ Guardrails for contributors and automated coding agents working in `mustafa-phd/
 
 ## Required Local Verification
 
-Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus workspace + fuzz formatting, 6-crate `no_std` check, and workspace + fuzz Clippy; `.githooks/pre-push` runs debug library + doc tests, release tests, warning-free rustdoc, `no_std` + `alloc` tests, x86_64 SIMD tier tests, shell syntax checks, offline competitor tests, and locked fuzz check):
+Enable the versioned repository Git hooks once per clone (`.githooks/pre-commit` enforces the structural guardrails—zero forbidden attributes and zero inline `#[cfg(test)]` in `marbhttp-*/src`—plus workspace + fuzz formatting, 6-crate `no_std` check, locked fuzz metadata, and workspace + optional-feature + fuzz Clippy; `.githooks/pre-push` runs debug library + doc tests, release tests, warning-free rustdoc, `no_std` + `alloc` tests, x86_64 SIMD tier `--tests` including non-BMI AVX2, shell syntax checks, offline competitor tests, and locked fuzz check):
 
 ```bash
 git config core.hooksPath .githooks
@@ -33,14 +33,17 @@ cargo check --no-default-features -p marbhttp-header -p marbhttp-header-secure -
 cargo check --no-default-features -p marbhttp-h2 -p marbhttp-h3
 cargo test --no-default-features -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 cargo test --no-default-features -p marbhttp-h2 -p marbhttp-h3
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 sh -n .githooks/pre-commit .githooks/pre-push
-bash -n bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
+bash -n bench/verify/run_security_verify.sh bench/verify/fetch_official_corpora.sh bench/competitors_ext/common.sh bench/competitors_ext/run_all.sh bench/competitors_ext/run_h2_h3.sh bench/competitors_ext/test_llhttp_sha256.sh bench/competitors_ext/test_picohttpparser_avx2_pin.sh bench/competitors_ext/test_h2_h3_competitors.sh
 bash bench/competitors_ext/test_llhttp_sha256.sh
 bash bench/competitors_ext/test_picohttpparser_avx2_pin.sh
 bash bench/competitors_ext/test_h2_h3_competitors.sh
 python3 -B -m unittest bench/competitors_ext/test_merge_report.py
 cargo clippy --no-deps --workspace --all-targets -- -D warnings
-cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets
+cargo clippy --no-deps -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure -p marbhttp-h2 --all-features --all-targets -- -D warnings
+cargo metadata --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+cargo check --manifest-path marbhttp-header/fuzz/Cargo.toml --locked --target-dir target/fuzz --all-targets
 cargo clippy --no-deps --manifest-path marbhttp-header/fuzz/Cargo.toml --target-dir target/fuzz --all-targets -- -D warnings
 ```
 

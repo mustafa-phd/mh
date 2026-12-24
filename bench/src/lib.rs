@@ -220,15 +220,21 @@ items! {
         for c in s.chars() { if let Some(k) = (c as u32 <= 0x7f).then(|| b"\"\\\x08\x0c\n\r\t".iter().position(|&x| x == c as u8)).flatten() { o.extend(['\\', b"\"\\bfnrt"[k] as char]); } else if (c as u32) < 0x20 { let _ = write!(o, "\\u{:04x}", c as u32); } else { o.push(c); } }
         o.push('"');
     }
+    #[derive(Debug)]
+    pub enum JVal { Null, Bool, Num(String), Str(String), Arr(Vec<JVal>), Obj(Vec<(String, JVal)>) }
+    impl JVal {
+        pub fn as_str(&self) -> Option<&str> { if let Self::Str(s) = self { Some(s) } else { None } }
+        pub fn as_num(&self) -> Option<&str> { if let Self::Num(s) = self { Some(s) } else { None } }
+        pub fn as_i64(&self) -> Option<i64> { self.as_num()?.parse().ok() }
+        pub fn as_arr(&self) -> Option<&[JVal]> { if let Self::Arr(a) = self { Some(a) } else { None } }
+        pub fn as_obj(&self) -> Option<&[(String, JVal)]> { if let Self::Obj(o) = self { Some(o) } else { None } }
+        pub fn get(&self, key: &str) -> Option<&JVal> { self.as_obj()?.iter().find(|(k, _)| k == key).map(|(_, v)| v) }
+    }
     struct Json<'a>(&'a str);
     impl<'a> Json<'a> {
         fn ws(&mut self) { self.0 = self.0.trim_start_matches([' ', '\t', '\r', '\n']); }
         fn eat(&mut self, c: char) -> Result<(), String> { self.ws(); self.0 = self.0.strip_prefix(c).ok_or_else(|| format!("expected '{c}'"))?; Ok(()) }
-        fn seq(&mut self, op: char, cl: char, ne: bool, mut f: impl FnMut(&mut Self) -> Result<(), String>) -> Result<(), String> {
-            self.eat(op)?; self.ws();
-            if let Some(r) = self.0.strip_prefix(cl) { self.0 = r; return (!ne).then_some(()).ok_or_else(|| "empty".into()); }
-            loop { f(self)?; self.ws(); if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(())).1; } else { return Err(format!("expected '{cl}'")); } }
-        }
+        fn hex4(&mut self) -> Result<u16, String> { let h = self.0.get(..4).ok_or("u")?; self.0 = &self.0[4..]; u16::from_str_radix(h, 16).map_err(|_| "hex".into()) }
         fn str(&mut self) -> Result<String, String> {
             self.eat('"')?; let mut out = String::new();
             while !self.0.is_empty() {
@@ -239,41 +245,78 @@ items! {
                     b'\\' => {
                         let e = *self.0.as_bytes().get(1).ok_or("esc")?; self.0 = &self.0[2..];
                         if let Some(k) = b"\"\\/bfnrt".iter().position(|&x| x == e) { out.push(b"\"\\/\x08\x0c\n\r\t"[k] as char); }
-                        else if e == b'u' { let h = self.0.get(..4).ok_or("u")?; self.0 = &self.0[4..]; out.push(char::from_u32(u32::from_str_radix(h, 16).map_err(|_| "hex")?).ok_or("cp")?); }
-                        else { return Err("esc".into()); }
+                        else if e == b'u' {
+                            let u1 = self.hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&u1) && self.0.starts_with("\\u") {
+                                self.0 = &self.0[2..]; let u2 = self.hex4()?;
+                                (0xDC00..=0xDFFF).contains(&u2).then(|| char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00)))).flatten()
+                            } else { char::from_u32(u1 as u32) };
+                            out.push(ch.unwrap_or('\u{FFFD}'));
+                        } else { return Err("esc".into()); }
                     }
                     _ => return Err("ctrl".into()),
                 }
             }
             Err("eof".into())
         }
-        fn num(&mut self) -> Result<&'a str, String> { self.ws(); let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count(); let s = &self.0[..n]; ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num"); (self.0 = &self.0[n..], Ok(s)).1 }
-        fn kv(&mut self, mut f: impl FnMut(&mut Self, &str) -> Result<(), String>) -> Result<(), String> { self.seq('{', '}', true, |p| { let k = p.str()?; p.eat(':')?; f(p, &k) }) }
-    }
-    pub fn parse_json(input: &str) -> Result<BenchReport, String> {
-        let (mut p, mut bin, mut ver, mut res) = (Json(input), None, None, None);
-        p.kv(|p, f| match f {
-            "binary" => set1(&mut bin, p.str().and_then(|v| (!v.is_empty()).then_some(v).ok_or_else(|| "bin".into()))?),
-            "schema_version" => set1(&mut ver, p.num()?.parse::<u32>().ok().filter(|&v| v == SCHEMA_VERSION).ok_or("ver")?),
-            "results" => {
-                let (mut es, mut seen) = (Vec::new(), HashSet::new());
-                p.seq('[', ']', false, |p| {
-                    let (mut k, mut pb, mut ns, mut rl) = (None, None, None, None);
-                    p.kv(|p, f| match f {
-                        "key" => set1(&mut k, p.str().and_then(|v| (!v.is_empty()).then_some(v).ok_or_else(|| "key".into()))?),
-                        "payload_bytes" => set1(&mut pb, p.num()?.parse().map_err(|_| "pb")?),
-                        "ns_per_iter" => set1(&mut ns, p.num()?.parse::<f64>().ok().filter(|&v| v.is_finite() && v >= 0.0).ok_or("ns")?),
-                        "role" => match p.str()?.as_str() { "gated" => set1(&mut rl, BenchRole::Gated), "reference" => set1(&mut rl, BenchRole::Reference), o => Err(format!("role '{o}'")) },
-                        o => Err(format!("unknown '{o}'")),
-                    })?;
-                    let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?);
-                    ensure!(seen.insert(key.clone()), "dup '{key}'"); es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) }); Ok(())
-                })?;
-                set1(&mut res, es)
+        fn val(&mut self) -> Result<JVal, String> {
+            self.ws();
+            match self.0.as_bytes().first().copied().ok_or("eof")? {
+                b'"' => self.str().map(JVal::Str),
+                b'{' | b'[' => {
+                    let (is_obj, cl) = (self.0.as_bytes()[0] == b'{', if self.0.as_bytes()[0] == b'{' { '}' } else { ']' });
+                    self.0 = &self.0[1..]; self.ws();
+                    let (mut obj, mut arr) = (Vec::new(), Vec::new());
+                    if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; }
+                    loop {
+                        if is_obj { let k = self.str()?; self.eat(':')?; obj.push((k, self.val()?)); } else { arr.push(self.val()?); }
+                        self.ws();
+                        if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; } else { return Err(format!("expected '{cl}'")); }
+                    }
+                }
+                b't' if self.0.starts_with("true") => (self.0 = &self.0[4..], Ok(JVal::Bool)).1,
+                b'f' if self.0.starts_with("false") => (self.0 = &self.0[5..], Ok(JVal::Bool)).1,
+                b'n' if self.0.starts_with("null") => (self.0 = &self.0[4..], Ok(JVal::Null)).1,
+                b'-' | b'0'..=b'9' => {
+                    let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count();
+                    let s = &self.0[..n];
+                    ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num");
+                    (self.0 = &self.0[n..], Ok(JVal::Num(s.to_string()))).1
+                }
+                c => Err(format!("unexpected 0x{c:02x}")),
             }
-            o => Err(format!("unknown '{o}'")),
-        })?;
-        p.ws(); ensure!(p.0.is_empty(), "trailing"); Ok(BenchReport { binary: bin.ok_or("bin")?, schema_version: ver.ok_or("ver")?, results: res.ok_or("res")? })
+        }
+    }
+    pub fn parse_json_value(input: &str) -> Result<JVal, String> { let mut p = Json(input); let v = p.val()?; p.ws(); ensure!(p.0.is_empty(), "trailing"); Ok(v) }
+    pub fn parse_json(input: &str) -> Result<BenchReport, String> {
+        let root = parse_json_value(input)?;
+        let (mut bin, mut ver, mut res) = (None, None, None);
+        for (f, v) in root.as_obj().ok_or("obj")? {
+            match f.as_str() {
+                "binary" => set1(&mut bin, v.as_str().filter(|s| !s.is_empty()).ok_or("bin")?.to_string())?,
+                "schema_version" => set1(&mut ver, v.as_num().and_then(|s| s.parse::<u32>().ok()).filter(|&n| n == SCHEMA_VERSION).ok_or("ver")?)?,
+                "results" => {
+                    let (mut es, mut seen) = (Vec::new(), HashSet::new());
+                    for item in v.as_arr().ok_or("arr")? {
+                        let (mut k, mut pb, mut ns, mut rl) = (None, None, None, None);
+                        for (kf, kv) in item.as_obj().ok_or("item")? {
+                            match kf.as_str() {
+                                "key" => set1(&mut k, kv.as_str().filter(|s| !s.is_empty()).ok_or("key")?.to_string())?,
+                                "payload_bytes" => set1(&mut pb, kv.as_num().and_then(|s| s.parse().ok()).ok_or("pb")?)?,
+                                "ns_per_iter" => set1(&mut ns, kv.as_num().and_then(|s| s.parse::<f64>().ok()).filter(|&x| x.is_finite() && x >= 0.0).ok_or("ns")?)?,
+                                "role" => match kv.as_str().ok_or("role")? { "gated" => set1(&mut rl, BenchRole::Gated)?, "reference" => set1(&mut rl, BenchRole::Reference)?, o => return Err(format!("role '{o}'")) },
+                                o => return Err(format!("unknown '{o}'")),
+                            }
+                        }
+                        let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?);
+                        ensure!(seen.insert(key.clone()), "dup '{key}'"); es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) });
+                    }
+                    set1(&mut res, es)?;
+                }
+                o => return Err(format!("unknown '{o}'")),
+            }
+        }
+        Ok(BenchReport { binary: bin.ok_or("bin")?, schema_version: ver.ok_or("ver")?, results: res.ok_or("res")? })
     }
     impl ComparisonReport {
         pub fn gated_count(&self) -> usize { self.rows.iter().filter(|r| self.gate_all || r.role.is_gated()).count() }
@@ -320,7 +363,7 @@ pub_structs! {
 
 pub mod loopback {
     use marbhttp_body_secure::{SecureBodyConfig, SecureBodyDecoder, Step};
-    use marbhttp_h2::{ErrorCode, FrameHeader, H2Config, H2Connection, H2Event, CLIENT_PREFACE};
+    use marbhttp_h2::{ErrorCode, ErrorScope, FrameHeader, H2Config, H2Connection, H2Event, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
     use marbhttp_header::span::{parse_request_secure_default, Request, SecureStatus};
     use std::collections::HashMap;
     use std::io::{Read, Write};
@@ -353,20 +396,29 @@ pub mod loopback {
             c.write_all(req).and_then(|_| c.shutdown(Shutdown::Write)).map_err(|e| e.to_string())?;
             let mut resp = Vec::new(); c.read_to_end(&mut resp).map_err(|e| e.to_string())?; Ok(resp)
         }
-        pub fn read_h2_frame(st: &mut TcpStream, out: &mut Vec<u8>) -> Result<(), String> {
+        pub fn read_h2_frame_capped(st: &mut TcpStream, out: &mut Vec<u8>, max_frame_size: u32) -> Result<(), String> {
             out.clear(); let mut hb = [0u8; 9]; st.read_exact(&mut hb).map_err(|e| e.to_string())?;
-            let plen = FrameHeader::decode(&hb).map_err(|e| format!("{e:?}"))?.length as usize;
+            let plen = FrameHeader::decode(&hb).map_err(|e| format!("{e:?}"))?.length;
+            if plen > max_frame_size { return Err("frame_size_error".into()); }
+            let plen = plen as usize;
             out.extend_from_slice(&hb);
             if plen > 0 { out.resize(9 + plen, 0); st.read_exact(&mut out[9..]).map_err(|e| e.to_string())?; }
             Ok(())
         }
+        pub fn read_h2_frame(st: &mut TcpStream, out: &mut Vec<u8>) -> Result<(), String> { read_h2_frame_capped(st, out, MIN_MAX_FRAME_SIZE) }
         pub fn serve_h2_conn(mut st: TcpStream, get_body: &[u8], err_msg: &[u8]) {
             let _ = st.set_read_timeout(Some(Duration::from_secs(2)));
             let mut pref = [0u8; CLIENT_PREFACE.len()];
-            let (mut conn, mut out, mut fbuf, mut bodies) = (H2Connection::new(H2Config::new()), Vec::new(), Vec::new(), HashMap::<u32, Vec<u8>>::new());
+            let cfg = H2Config::new();
+            let (mut conn, mut out, mut fbuf, mut bodies) = (H2Connection::new(cfg), Vec::new(), Vec::new(), HashMap::<u32, Vec<u8>>::new());
             if st.read_exact(&mut pref).is_err() || conn.feed_preface(&pref).is_err() || conn.send_local_settings(&mut out).is_err() || st.write_all(&out).is_err() { return; }
-            while read_h2_frame(&mut st, &mut fbuf).is_ok() {
+            loop {
                 out.clear();
+                match read_h2_frame_capped(&mut st, &mut fbuf, cfg.max_frame_size) {
+                    Ok(()) => {}
+                    Err(e) if e == "frame_size_error" => { let _ = conn.send_goaway(conn.last_remote_stream_id(), ErrorCode::FrameSizeError, err_msg, &mut out); let _ = st.write_all(&out); break; }
+                    Err(_) => break,
+                }
                 match conn.feed_frame(&fbuf) {
                     Ok((H2Event::Settings { ack: false }, _)) => _ = conn.send_settings_ack(&mut out),
                     Ok((H2Event::Ping { ack: false, opaque_data }, _)) => _ = conn.send_ping(opaque_data, true, &mut out),
@@ -375,8 +427,14 @@ pub mod loopback {
                         if let Some(b) = bodies.get_mut(&stream_id) { b.extend_from_slice(data); }
                         if end_stream { let p = bodies.remove(&stream_id).unwrap_or_default(); let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out); let _ = conn.send_data(stream_id, &p, true, &mut out); }
                     }
+                    Ok((H2Event::Trailers { stream_id, .. }, _)) => { let p = bodies.remove(&stream_id).unwrap_or_default(); let _ = conn.send_response(stream_id, &[(b":status", b"200")], false, &mut out); let _ = conn.send_data(stream_id, &p, true, &mut out); }
+                    Ok((H2Event::RstStream { stream_id, .. }, _)) => { bodies.remove(&stream_id); }
                     Ok((H2Event::GoAway { .. }, _)) => break, Ok(_) => {}
-                    Err(_) => { let _ = conn.send_goaway(0, ErrorCode::ProtocolError, err_msg, &mut out); let _ = st.write_all(&out); break; }
+                    Err(err) if err.scope() == ErrorScope::Stream => {
+                        if let Some(se) = conn.take_last_stream_error() { bodies.remove(&se.stream_id); let _ = conn.send_rst_stream(se.stream_id, se.error_code, &mut out); }
+                        else { let _ = conn.send_goaway(conn.last_remote_stream_id(), err.error_code(), err_msg, &mut out); let _ = st.write_all(&out); break; }
+                    }
+                    Err(err) => { let _ = conn.send_goaway(conn.last_remote_stream_id(), err.error_code(), err_msg, &mut out); let _ = st.write_all(&out); break; }
                 }
                 if !out.is_empty() && st.write_all(&out).is_err() { break; }
             }
@@ -675,7 +733,14 @@ pub mod diff_oracle {
             let scfg = SecureBodyConfig::default();
             let ((se, sip), sips, su) = (eager_ip!(buf, scfg, decode_secure_chunked_with_trailers, decode_secure_chunked_in_place), run_ip(SecureInPlaceChunkedDecoder::new(scfg), buf, full, SecureBodyError::Incomplete, |d, w| d.step(w), |_| Ok(())), SecureBodyDecoder::new(SecureFraming::Chunked, scfg).and_then(|d| step_c!(d, buf, full, SecureBodyError)));
             [("sec_pull", step_c!(SecureChunkedDecoder::new(scfg), buf, full, SecureBodyError)), ("sec_uni", su), ("sec_ip", sip), ("sec_ip_s", sips)].iter().try_for_each(|(l, o)| ceq(l, &se, o))?;
-            if let Ok(ok) = se { ensure!(matches!(&eager, Ok(n) if *n == ok), "sec > norm"); }
+            if let Ok(ok) = se {
+                ensure!(matches!(&eager, Ok(n) if *n == ok), "sec > norm");
+                if !ok.trailers.is_empty() {
+                    let tight = ok.trailers.len().saturating_sub(1);
+                    ensure!(decode_chunked_with_trailers(buf, &cfg.with_max_total_trailer_bytes(tight), |_| {}).is_err(), "norm total trailer budget");
+                    ensure!(decode_secure_chunked_with_trailers(buf, &scfg.with_max_total_trailer_bytes(tight), |_| {}).is_err(), "sec total trailer budget");
+                }
+            }
             Ok(())
         }
         pub fn verify_range_parity(input: &[u8]) -> Result<(), String> {
@@ -784,6 +849,14 @@ pub mod diff_oracle {
             for et in parse_etag_list(input).take(16).flatten() { ensure!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak, "etag list eq"); }
             ensure!(!matches!(if_match(input, None), Ok(true)) && !matches!(if_none_match(input, None), Ok(false)), "if_* None");
             if let Ok(cc) = c { let (mut m1, mut m2) = (cc, CacheControl::default()); m1.merge(cc); m2.merge(cc); ceq("cc merge", &(m1, m2), &(cc, cc))?; }
+            use marbhttp_header::media::{parse_accept_encoding, parse_media_type, AcceptEncoding, MediaType};
+            use marbhttp_header_secure::cookie::{parse_cookies, parse_set_cookie, SetCookie};
+            let (ae, mt, sck) = (parse_accept_encoding(input), parse_media_type(input), parse_set_cookie(input));
+            ceq("ae parse", &ae, &AcceptEncoding::parse(input))?; ceq("mt parse", &mt, &MediaType::parse(input))?; ceq("set-cookie parse", &sck, &SetCookie::parse(input))?;
+            if let Ok(a) = ae { let mut m = a; m.merge(a); ceq("ae merge", &m, &a)?; }
+            if let Ok(m) = mt { ensure!(!m.ty.is_empty() && !m.subtype.is_empty() && m.is_type(m.ty, m.subtype), "mt invariant"); let _ = (m.charset(), m.boundary()); }
+            if let Ok(sc) = sck { ensure!(!sc.name.is_empty(), "set-cookie empty name"); }
+            for pair in parse_cookies(input).take(16).flatten() { ensure!(!pair.0.is_empty(), "cookie empty name"); }
             Ok(())
         }
         pub fn verify_request_framing_parity(buf: &[u8]) -> Result<(), String> {
@@ -916,7 +989,7 @@ pub mod diff_oracle {
             Ok(())
         }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_h3::{decode_h3_datagram, decode_varint, decode_varint_minimal, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
+            use marbhttp_h3::{decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
             if let Ok((v, n)) = decode_varint(buf) {
                 let mut tmp = [0u8; 8]; let m = encode_varint(v, &mut tmp).map_err(|e| format!("{e:?}"))?;
                 ensure!(matches!(n, 1 | 2 | 4 | 8) && n <= buf.len() && v < (1u64 << 62) && m <= n, "varint bounds");
@@ -924,6 +997,7 @@ pub mod diff_oracle {
             }
             if let Ok((ust, n)) = UniStreamType::decode(buf) { ensure!(n <= buf.len(), "uni n={n}"); check_enc_rt!("h3 uni", ust, |v| ust.encode(v), |s| ust.encode(s), UniStreamType::decode); }
             if let Ok((sid, pl)) = decode_h3_datagram(buf) { let mut d = Vec::new(); if encode_h3_datagram(sid, pl, &mut d).is_ok() { check_slice_sink("h3 dgram", &d, |s| encode_h3_datagram(sid, pl, s))?; ceq("h3 dgram rt", &decode_h3_datagram(&d).map_err(|e| format!("{e:?}"))?, &(sid, pl))?; } }
+            if let Ok((cap, n)) = decode_capsule(buf, 65_536) { ensure!(n <= buf.len(), "cap n={n}"); check_enc_rt!("h3 capsule", cap, |v| encode_capsule(&cap, v), |s| encode_capsule(&cap, s), |b| decode_capsule(b, 65_536)); }
             if let Ok((qh, n)) = parse_quic_packet_header(buf, 8) { ensure!(n <= buf.len(), "quic n={n}"); check_enc_rt!("quic hdr", qh, |v| encode_quic_packet_header(&qh, v), |s| encode_quic_packet_header(&qh, s), |b| parse_quic_packet_header(b, 8)); }
             let pf = parse_h3_frame(buf, 65_536);
             if let Ok((ref f, c)) = pf {
@@ -945,8 +1019,9 @@ pub mod diff_oracle {
                 QpackEncoder::new(0, true).encode_field_section(&refs, &mut eb, None); dec2.decode_field_section(&eb, &mut sc2, 65_536).map_err(|e| format!("{e:?}"))?; ceq("qpack rt", &pairs, &qpack_pairs(&sc2))?;
                 QpackEncoder::new(4096, true).encode_field_section(&refs, &mut db, Some(&mut es)); ddyn.feed_encoder_stream(&es).and_then(|_| ddyn.decode_field_section(&db, &mut sc2, 65_536)).map_err(|e| format!("{e:?}"))?; ceq("qpack dyn rt", &pairs, &qpack_pairs(&sc2))?;
             }
-            let (mut ws, mut wb, mut wdec) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 0));
+            let (mut ws, mut wb, mut wdec, mut bdec) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 0), QpackDecoder::new(4096, 4));
             QpackEncoder::new(4096, true).encode_field_section(&[(b":authority", b"api.example.com"), (b"x-qpack", b"dyn-1")], &mut wb, Some(&mut ws));
+            if let Ok(QpackDecodeStatus::Blocked { .. }) = bdec.decode_field_section_or_block(4, buf, &mut sc, 65_536) { let _ = bdec.cancel_stream(4); }
             wdec.feed_encoder_stream(&ws).map_err(|e| format!("{e:?}"))?; if let Err(e) = wdec.decode_field_section(buf, &mut sc, 65_536) { let _ = e.scope(); }
             if let Ok((_, n)) = H3Connection::new(H3Config::new()).feed_control_frame(buf) { ensure!(n <= buf.len(), "h3 ctrl n={n}"); }
             if let Ok((_, n)) = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true)).feed_request_frame(0, buf, true) { ensure!(n <= buf.len(), "h3 req n={n}"); if let Ok((_, c)) = pf { ceq("h3 req c", &n, &c)?; } }

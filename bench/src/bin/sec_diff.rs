@@ -110,7 +110,7 @@ items! {
         ];
         let body_c: &[&[u8]] = &[b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef"];
         let rng_c: Vec<&[u8]> = b"bytes=0-0|bytes=-0|bytes=10-5|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20|bytes 0-499/1234|bytes */1234|\"etag\"".split(|&b| b == b'|').collect();
-        let cond_c: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, immutable, must-revalidate|max-age=\"bad\"".split(|&b| b == b'|').collect();
+        let cond_c: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, immutable, must-revalidate|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8".split(|&b| b == b'|').collect();
         let uri_c: &[(&[u8], bool)] = &[
             (b"/", true), (b"*", true), (b"/a/b?k=v&x=&=y", true), (b"/a/b/../c?k=%2F", true), (b"http://[::1]:8080/x", true),
             (b"http://evil.com\\@good.com/", false), (b"http://a@b@c.com/", false), (b"example.com:443", true), (b"example.com:080", true),

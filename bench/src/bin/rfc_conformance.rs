@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -7,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use bench::loopback::{h1_exchange, h2c_client_roundtrip, read_h2_frame, serve_h1_conn, serve_h2_conn};
-use bench::{die_arg, items, split_flag, take_flag_val, DiffReport};
+use bench::{die_arg, items, parse_json_value, split_flag, take_flag_val, DiffReport, JVal};
 use marbhttp_body::{decode_chunked_with_trailers, BodyConfig};
 use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
 use marbhttp_h2::{
@@ -15,14 +16,16 @@ use marbhttp_h2::{
     HeaderBlockScratch, HpackDecoder, HpackEncoder, StreamPriority, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE,
 };
 use marbhttp_h3::{
-    decode_varint, decode_varint_minimal, encode_h3_frame, encode_varint, parse_h3_frame, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3Priority, QpackDecoder,
-    QpackEncoder, QpackScratch,
+    decode_capsule, decode_varint, decode_varint_minimal, encode_capsule, encode_h3_frame, encode_varint, parse_h3_frame, validate_h3_request, validate_h3_response, validate_h3_trailers, Capsule, H3Config, H3Connection,
+    H3Frame, H3Priority, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackScratch,
 };
 use marbhttp_header::cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_http_date};
 use marbhttp_header::lazy;
+use marbhttp_header::media::{parse_accept_encoding, parse_media_type, AcceptEncoding};
 use marbhttp_header::range::{parse_byte_ranges_into, parse_content_range, parse_if_range, resolve_byte_ranges, ByteRangeSpec, ContentRange, IfRange, ResolvedByteRange};
 use marbhttp_header::span::{self, Request as SpanReq, Response as SpanResp, SecureConfig, SecureResponseStatus, SecureStatus};
 use marbhttp_header::uri::{parse_authority_bytes, parse_target_bytes, parse_target_with_browser, TargetForm};
+use marbhttp_header_secure::cookie::{parse_cookies, parse_set_cookie, SameSite};
 use marbhttp_header_secure::Span;
 
 items! {
@@ -99,6 +102,13 @@ items! {
             ("if_none_match_uses_weak", strong.is_some_and(|st| if_none_match(b"W/\"v1\"", Some(&st)) == Ok(false)), "If-None-Match weak"),
             ("http_date_leap_valid", parse_http_date(b"Thu, 29 Feb 2024 12:00:00 GMT").is_ok(), "leap day 2024 failed"),
             ("http_date_nonleap_invalid", parse_http_date(b"Wed, 29 Feb 2023 12:00:00 GMT").is_err(), "non-leap day accepted"),
+            ("chunk_cum_ext_budget", decode_secure_chunked_with_trailers(b"1;a=1234\r\na\r\n1;b=5678\r\nb\r\n0\r\n\r\n", &scfg.with_max_total_ext_bytes(8), |_| {}).is_err(), "cumulative ext budget must reject"),
+            ("chunk_cum_trl_budget", decode_secure_chunked_with_trailers(b"0\r\nX-A: 12345\r\nX-B: 67890\r\n\r\n", &scfg.with_max_total_trailer_bytes(16), |_| {}).is_err(), "cumulative trailer budget must reject"),
+            ("cookie_valid_list", parse_cookies(b"a=1; b=\"2\"").collect::<Result<Vec<_>, _>>() == Ok(vec![(&b"a"[..], &b"1"[..]), (b"b", b"\"2\"")]), "valid Cookie header failed"),
+            ("set_cookie_attrs", parse_set_cookie(b"sid=abc; Path=/; HttpOnly; Secure; Max-Age=60; SameSite=Strict").is_ok_and(|c| c.name == b"sid" && c.http_only && c.secure && c.max_age == Some(60) && c.same_site == Some(SameSite::Strict)), "valid Set-Cookie failed"),
+            ("set_cookie_bad_ctl", parse_set_cookie(b"sid=abc\r\nX-Evil: 1").is_err(), "Set-Cookie CRLF must fail"),
+            ("accept_encoding_q0", parse_accept_encoding(b"zstd, br;q=0.9, gzip;q=0").is_ok_and(|a| a.zstd() && a.br() && !a.gzip() && a.is_rejected(AcceptEncoding::GZIP)), "Accept-Encoding q=0 failed"),
+            ("media_type_params", parse_media_type(b"multipart/form-data; boundary=\"--abc;1\"; charset=utf-8").is_ok_and(|m| m.is_type(b"multipart", b"form-data") && m.boundary() == Some(b"--abc;1".as_slice()) && m.charset() == Some(b"utf-8".as_slice())), "MediaType params failed"),
         ]);
     }
 
@@ -200,6 +210,16 @@ items! {
         let (ev3, n3) = h3_m.feed_request_frame(0, &h3_wire[n1 + n2..], true).unwrap();
         r.check(s, "h3_stateful_headers_data_trailers", n1 + n2 + n3 == h3_wire.len() && matches!(ev1, marbhttp_h3::H3Event::RequestHeaders { .. }) && matches!(ev2, marbhttp_h3::H3Event::Data { data, .. } if data == b"body3") && matches!(ev3, marbhttp_h3::H3Event::Trailers { .. }), "stateful H3 failed");
         r.check(s, "h3_stateful_ctrl_goaway_ok", h3_srv.feed_control_frame(&gw).is_ok(), "GOAWAY on H3 ctrl failed");
+        let (mut cap_w, mut bdec, mut bsc) = (Vec::new(), QpackDecoder::new(4096, 4), QpackScratch::new());
+        let c1 = Capsule::Datagram { payload: b"dgram-payload" };
+        let c2 = Capsule::Unknown { capsule_type: 0x21, value: b"ext" };
+        let cap_ok = encode_capsule(&c1, &mut cap_w).is_ok() && encode_capsule(&c2, &mut cap_w).is_ok()
+            && matches!(decode_capsule(&cap_w, 65_536), Ok((c, n1)) if c == c1 && matches!(decode_capsule(&cap_w[n1..], 65_536), Ok((u, n2)) if u == c2 && n1 + n2 == cap_w.len()));
+        let qpack_blk_ok = matches!(bdec.decode_field_section_or_block(4, &fb, &mut bsc, 65_536), Ok(QpackDecodeStatus::Blocked { .. }))
+            && bdec.feed_encoder_stream(&es).is_ok()
+            && matches!(bdec.pop_unblocked(&mut bsc), Some(Ok((4, _))))
+            && validate_h3_request(&bsc, &sec_cfg).is_ok();
+        r.check_all(s, &[("h3_rfc9297_capsule_rt", cap_ok, "RFC 9297 Capsule RT failed"), ("qpack_nonzero_blocked_unblock", qpack_blk_ok, "QPACK blocked stream unblock failed")]);
     }
 
     fn run_rfc3986_uri_authority(r: &mut ConformanceReport) {
@@ -261,7 +281,7 @@ items! {
 
         let Ok(h2_l) = TcpListener::bind("127.0.0.1:0") else { r.check(s, "h2c_bind_loopback", false, "bind H2 failed"); return };
         let h2_addr = h2_l.local_addr().unwrap();
-        let h2_srv = thread::spawn(move || { for _ in 0..2 { let Ok((st, _)) = h2_l.accept() else { break }; serve_h2_conn(st, b"pong", b"bad_frame"); } });
+        let h2_srv = thread::spawn(move || { for _ in 0..3 { let Ok((st, _)) = h2_l.accept() else { break }; serve_h2_conn(st, b"pong", b"bad_frame"); } });
         let h2_ok = h2c_client_roundtrip(h2_addr, *b"rfc9113!", b"/ping", b"pong", b"rfc9113-loopback");
         r.check_all(s, &[
             ("h2c_loopback_preface_and_settings", h2_ok.as_ref().is_ok_and(|x| x.0), "h2c handshake failed"),
@@ -269,19 +289,45 @@ items! {
             ("h2c_loopback_get_headers_data", h2_ok.as_ref().is_ok_and(|x| x.2), "h2c GET failed"),
             ("h2c_loopback_post_headers_data_echo", h2_ok.as_ref().is_ok_and(|x| x.3), "h2c POST echo failed"),
         ]);
-        let h2_bad = (|| -> Result<bool, String> {
+        let h2_rst_and_goaway = (|| -> Result<(bool, bool, bool), String> {
+            let mut c = TcpStream::connect(h2_addr).map_err(|e| e.to_string())?;
+            c.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+            let (mut cli, mut w, mut rb, mut bad_blk) = (H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new(), Vec::new());
+            cli.write_client_preface(&mut w).and_then(|_| cli.send_local_settings(&mut w)).map_err(|e| format!("{e:?}"))?;
+            c.write_all(&w).map_err(|e| e.to_string())?;
+            for _ in 0..2 { read_h2_frame(&mut c, &mut rb)?; let _ = cli.feed_frame(&rb); }
+            HpackEncoder::new(0).encode_into(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"), (b"Host", b"bad")], &mut bad_blk);
+            w.clear(); encode_frame(&Frame::Headers { stream_id: 1, end_stream: true, end_headers: true, priority: None, header_block: &bad_blk, pad_len: 0 }, &mut w).map_err(|e| format!("{e:?}"))?;
+            c.write_all(&w).map_err(|e| e.to_string())?;
+            read_h2_frame(&mut c, &mut rb)?;
+            let got_rst = matches!(parse_frame(&rb, MIN_MAX_FRAME_SIZE), Ok((Frame::RstStream { stream_id: 1, error_code: ErrorCode::ProtocolError }, _)));
+            w.clear(); cli.send_ping(*b"alive123", false, &mut w).map_err(|e| format!("{e:?}"))?;
+            c.write_all(&w).map_err(|e| e.to_string())?;
+            read_h2_frame(&mut c, &mut rb)?;
+            let stayed_alive = matches!(cli.feed_frame(&rb), Ok((H2Event::Ping { ack: true, opaque_data }, _)) if opaque_data == *b"alive123");
+            c.write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, b'x']).map_err(|e| e.to_string())?;
+            read_h2_frame(&mut c, &mut rb)?;
+            let got_goaway = matches!(cli.feed_frame(&rb), Ok((H2Event::GoAway { error_code: ErrorCode::ProtocolError, .. }, _)));
+            Ok((got_rst, stayed_alive, got_goaway))
+        })();
+        let h2_oversize = (|| -> Result<bool, String> {
             let mut c = TcpStream::connect(h2_addr).map_err(|e| e.to_string())?;
             c.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
             let (mut cli, mut w, mut rb) = (H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new());
             cli.write_client_preface(&mut w).and_then(|_| cli.send_local_settings(&mut w)).map_err(|e| format!("{e:?}"))?;
             c.write_all(&w).map_err(|e| e.to_string())?;
             for _ in 0..2 { read_h2_frame(&mut c, &mut rb)?; let _ = cli.feed_frame(&rb); }
-            c.write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 0, b'x']).map_err(|e| e.to_string())?;
+            c.write_all(&[0, 0x40, 1, 0, 0, 0, 0, 0, 1]).map_err(|e| e.to_string())?;
             read_h2_frame(&mut c, &mut rb)?;
-            Ok(matches!(cli.feed_frame(&rb), Ok((H2Event::GoAway { error_code: ErrorCode::ProtocolError, .. }, _))))
+            Ok(matches!(cli.feed_frame(&rb), Ok((H2Event::GoAway { error_code: ErrorCode::FrameSizeError, .. }, _))))
         })();
-        r.check(s, "h2c_loopback_invalid_data_stream_zero_goaway", h2_bad == Ok(true), "DATA on stream 0 must trigger GOAWAY");
-        r.check(s, "h2c_loopback_server_clean_exit", h2_srv.join().is_ok(), "H2 server panicked");
+        r.check_all(s, &[
+            ("h2c_loopback_stream_error_rst_stream", h2_rst_and_goaway.as_ref().is_ok_and(|x| x.0), "stream error must emit RST_STREAM"),
+            ("h2c_loopback_conn_alive_after_rst_stream", h2_rst_and_goaway.as_ref().is_ok_and(|x| x.1), "conn must stay alive after RST_STREAM"),
+            ("h2c_loopback_invalid_data_stream_zero_goaway", h2_rst_and_goaway.as_ref().is_ok_and(|x| x.2), "DATA on stream 0 must trigger GOAWAY"),
+            ("h2c_loopback_oversize_frame_goaway_frame_size_error", h2_oversize == Ok(true), "oversize frame must trigger GOAWAY(FrameSizeError)"),
+            ("h2c_loopback_server_clean_exit", h2_srv.join().is_ok(), "H2 server panicked"),
+        ]);
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,61 +346,7 @@ items! {
         Ok(ConformanceCli { help, corpora_dir })
     }
 
-    #[derive(Debug)]
-    enum JVal { Null, Bool, Num(i64), Str(String), Arr(Vec<JVal>), Obj(Vec<(String, JVal)>) }
-    impl JVal {
-        fn as_str(&self) -> Option<&str> { if let Self::Str(s) = self { Some(s) } else { None } }
-        fn as_arr(&self) -> Option<&[JVal]> { if let Self::Arr(a) = self { Some(a) } else { None } }
-        fn as_obj(&self) -> Option<&[(String, JVal)]> { if let Self::Obj(o) = self { Some(o) } else { None } }
-        fn get(&self, key: &str) -> Option<&JVal> { self.as_obj()?.iter().find(|(k, _)| k == key).map(|(_, v)| v) }
-    }
-    struct JParser<'a>(&'a [u8], usize);
-    impl<'a> JParser<'a> {
-        fn peek(&mut self) -> Option<u8> { while self.1 < self.0.len() && matches!(self.0[self.1], b' ' | b'\t' | b'\r' | b'\n') { self.1 += 1; } self.0.get(self.1).copied() }
-        fn hex4(&mut self) -> Result<u16, String> { let s = self.0.get(self.1..self.1 + 4).ok_or("eof")?; self.1 += 4; u16::from_str_radix(std::str::from_utf8(s).map_err(|_| "utf8")?, 16).map_err(|_| "hex".into()) }
-        fn pstr(&mut self) -> Result<String, String> {
-            if self.peek() != Some(b'"') { return Err("expected '\"'".into()); }
-            self.1 += 1; let mut out = String::new();
-            while self.1 < self.0.len() {
-                let st = self.1;
-                while self.1 < self.0.len() && !matches!(self.0[self.1], b'"' | b'\\') { self.1 += 1; }
-                if self.1 > st { out.push_str(std::str::from_utf8(&self.0[st..self.1]).map_err(|_| "utf8")?); }
-                let b = *self.0.get(self.1).ok_or("eof")?; self.1 += 1;
-                if b == b'"' { return Ok(out); }
-                let esc = *self.0.get(self.1).ok_or("eof")?; self.1 += 1;
-                if let Some(k) = b"\"\\/bfnrt".iter().position(|&x| x == esc) { out.push(b"\"\\/\x08\x0c\n\r\t"[k] as char); }
-                else if esc == b'u' {
-                    let u1 = self.hex4()?;
-                    let ch = if (0xD800..=0xDBFF).contains(&u1) && self.0.get(self.1..self.1 + 2) == Some(b"\\u") {
-                        self.1 += 2; let u2 = self.hex4()?;
-                        if (0xDC00..=0xDFFF).contains(&u2) { char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00))) } else { None }
-                    } else { char::from_u32(u1 as u32) };
-                    out.push(ch.unwrap_or('\u{FFFD}'));
-                } else { return Err("bad escape".into()); }
-            }
-            Err("unterminated".into())
-        }
-        fn pval(&mut self) -> Result<JVal, String> {
-            match self.peek().ok_or("eof")? {
-                b'"' => self.pstr().map(JVal::Str),
-                b'{' | b'[' => {
-                    let (is_obj, close) = (self.0[self.1] == b'{', if self.0[self.1] == b'{' { b'}' } else { b']' });
-                    self.1 += 1; let (mut map, mut arr) = (Vec::new(), Vec::new());
-                    if self.peek() == Some(close) { self.1 += 1; return Ok(if is_obj { JVal::Obj(map) } else { JVal::Arr(arr) }); }
-                    loop {
-                        if is_obj { let k = self.pstr()?; if self.peek() != Some(b':') { return Err("expected ':'".into()); } self.1 += 1; map.push((k, self.pval()?)); } else { arr.push(self.pval()?); }
-                        match self.peek() { Some(b',') => self.1 += 1, Some(c) if c == close => { self.1 += 1; return Ok(if is_obj { JVal::Obj(map) } else { JVal::Arr(arr) }); } _ => return Err("bad sep".into()) }
-                    }
-                }
-                b't' if self.0.get(self.1..self.1 + 4) == Some(b"true") => { self.1 += 4; Ok(JVal::Bool) }
-                b'f' if self.0.get(self.1..self.1 + 5) == Some(b"false") => { self.1 += 5; Ok(JVal::Bool) }
-                b'n' if self.0.get(self.1..self.1 + 4) == Some(b"null") => { self.1 += 4; Ok(JVal::Null) }
-                b'-' | b'0'..=b'9' => { let st = self.1; while self.1 < self.0.len() && matches!(self.0[self.1], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') { self.1 += 1; } Ok(JVal::Num(std::str::from_utf8(&self.0[st..self.1]).ok().and_then(|s| s.parse().ok()).unwrap_or(0))) }
-                c => Err(format!("unexpected 0x{c:02x}")),
-            }
-        }
-    }
-    fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> { JParser(raw, 0).pval() }
+    fn parse_json_bytes(raw: &[u8]) -> Result<JVal, String> { parse_json_value(std::str::from_utf8(raw).map_err(|_| "utf8")?) }
     fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         let b = s.as_bytes();
         if !b.len().is_multiple_of(2) { return Err("odd hex".into()); }
@@ -367,27 +359,47 @@ items! {
     }
 
     fn run_hpack_test_case_corpus(r: &mut ConformanceReport, root: &Path) {
-        let (s, mut stories, mut cases_ok) = ("corpora_hpack_test_case", 0usize, 0usize);
+        let (s, mut stories, mut cases_ok, mut rt_stories, mut rt_cases) = ("corpora_hpack_test_case", 0usize, 0usize, 0usize, 0usize);
+        fn extract_hdrs(hdrs: &[JVal]) -> Vec<(&[u8], &[u8])> {
+            hdrs.iter().filter_map(|h| if let Some([(k, JVal::Str(v))]) = h.as_obj() { Some((k.as_bytes(), v.as_bytes())) } else { None }).collect()
+        }
         for d in sorted_paths(root, |p| p.is_dir()) {
             let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if matches!(name, ".git" | "raw-data" | "util") { continue; }
             for sf in sorted_paths(&d, |p| p.extension().and_then(|x| x.to_str()) == Some("json")) {
-                let Some(cases) = fs::read(&sf).ok().and_then(|raw| parse_json_bytes(&raw).ok()).and_then(|v| v.get("cases").and_then(JVal::as_arr).map(|a| a.len()).map(|_| v)) else { continue };
-                let Some(cases) = cases.get("cases").and_then(JVal::as_arr) else { continue };
+                let Some(val) = fs::read(&sf).ok().and_then(|raw| parse_json_bytes(&raw).ok()) else { continue };
+                let Some(cases) = val.get("cases").and_then(JVal::as_arr) else { continue };
                 stories += 1;
                 let (mut dec, mut sc, mut ok) = (HpackDecoder::default(), HeaderBlockScratch::new(), true);
                 for c in cases {
-                    if let Some(JVal::Num(sz)) = c.get("header_table_size") && *sz >= 0 { dec.set_protocol_max_table_size(*sz as usize); }
+                    if let Some(sz) = c.get("header_table_size").and_then(JVal::as_i64) && sz >= 0 { dec.set_protocol_max_table_size(sz as usize); }
                     let (Some(wh), Some(hdrs)) = (c.get("wire").and_then(JVal::as_str), c.get("headers").and_then(JVal::as_arr)) else { continue };
                     let Ok(wire) = decode_hex(wh) else { ok = false; break; };
-                    let exp: Vec<(&[u8], &[u8])> = hdrs.iter().filter_map(|h| if let Some([(k, JVal::Str(v))]) = h.as_obj() { Some((k.as_bytes(), v.as_bytes())) } else { None }).collect();
+                    let exp = extract_hdrs(hdrs);
                     if dec.decode_into(&wire, &mut sc, 1_048_576).is_err() || sc.iter().collect::<Vec<_>>() != exp { ok = false; break; }
                     cases_ok += 1;
                 }
                 r.check(s, &format!("{name}/{}", sf.file_name().and_then(|n| n.to_str()).unwrap_or("story")), ok, "HPACK story mismatch");
             }
         }
-        if stories > 0 { println!("  [corpora] hpack-test-case: stories={stories} cases={cases_ok}"); }
+        let raw_dir = root.join("raw-data");
+        if raw_dir.is_dir() {
+            for sf in sorted_paths(&raw_dir, |p| p.extension().and_then(|x| x.to_str()) == Some("json")) {
+                let Some(val) = fs::read(&sf).ok().and_then(|raw| parse_json_bytes(&raw).ok()) else { continue };
+                let Some(cases) = val.get("cases").and_then(JVal::as_arr) else { continue };
+                rt_stories += 1;
+                let (mut enc, mut dec, mut sc, mut wire, mut ok) = (HpackEncoder::new(4096), HpackDecoder::default(), HeaderBlockScratch::new(), Vec::new(), true);
+                for c in cases {
+                    let Some(hdrs) = c.get("headers").and_then(JVal::as_arr) else { continue };
+                    let exp = extract_hdrs(hdrs);
+                    wire.clear(); enc.encode_into(&exp, &mut wire);
+                    if dec.decode_into(&wire, &mut sc, 1_048_576).is_err() || sc.iter().collect::<Vec<_>>() != exp { ok = false; break; }
+                    rt_cases += 1;
+                }
+                r.check(s, &format!("raw-data/{}", sf.file_name().and_then(|n| n.to_str()).unwrap_or("story")), ok, "HPACK encoder round-trip mismatch");
+            }
+        }
+        if stories > 0 || rt_stories > 0 { println!("  [corpora] hpack-test-case: stories={stories} cases={cases_ok} raw_rt_stories={rt_stories} raw_rt_cases={rt_cases}"); }
     }
     fn run_structured_fields_corpus(r: &mut ConformanceReport, root: &Path) {
         let (s, mut checked) = ("corpora_structured_fields", 0usize);
@@ -423,26 +435,75 @@ items! {
         r.check(s, "wpt_urltestdata_parity", checked > 0 && ok, "WPT urltestdata parity failed");
         if checked > 0 { println!("  [corpora] wpt-url: cases={checked}"); }
     }
+    type QifsBlock = Vec<(Vec<u8>, Vec<u8>)>;
+    fn decode_qifs_interop_stream(raw: &[u8], cap: usize, max_blocked: u64, expected: &[QifsBlock]) -> bool {
+        let (mut dec, mut sc, mut pos, mut decoded) = (QpackDecoder::new(cap, max_blocked), QpackScratch::new(), 0usize, 0usize);
+        let check_sid = |sid: u64, sc: &QpackScratch| -> bool {
+            let Some(exp) = sid.checked_sub(1).and_then(|i| expected.get(i as usize)) else { return false };
+            sc.len() == exp.len() && sc.iter().zip(exp).all(|((k, v), (ek, ev))| k == ek.as_slice() && v == ev.as_slice())
+        };
+        while pos + 12 <= raw.len() {
+            let sid = u64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap());
+            let len = u32::from_be_bytes(raw[pos + 8..pos + 12].try_into().unwrap()) as usize;
+            pos += 12;
+            let Some(payload) = raw.get(pos..pos + len) else { return false };
+            pos += len;
+            if sid == 0 {
+                if dec.feed_encoder_stream(payload).is_err() { return false; }
+                while let Some(res) = dec.pop_unblocked(&mut sc) {
+                    let Ok((usid, _)) = res else { return false };
+                    if !check_sid(usid, &sc) { return false; }
+                    decoded += 1;
+                }
+            } else {
+                match dec.decode_field_section_or_block(sid, payload, &mut sc, 1_048_576) {
+                    Ok(QpackDecodeStatus::Decoded(_)) => { if !check_sid(sid, &sc) { return false; } decoded += 1; }
+                    Ok(QpackDecodeStatus::Blocked { .. }) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+        pos == raw.len() && decoded == expected.len() && dec.blocked_stream_count() == 0
+    }
     fn run_qifs_corpus(r: &mut ConformanceReport, root: &Path) {
-        let (s, qdir, mut blocks_ok, mut files_ok) = ("corpora_qifs", if root.join("qifs").is_dir() { root.join("qifs") } else { root.to_path_buf() }, 0usize, 0usize);
+        let (s, qdir, mut blocks_ok, mut files_ok, mut interop_ok) = ("corpora_qifs", if root.join("qifs").is_dir() { root.join("qifs") } else { root.to_path_buf() }, 0usize, 0usize, 0usize);
+        let mut expected_by_stem: HashMap<String, Vec<QifsBlock>> = HashMap::new();
         for f in sorted_paths(&qdir, |p| p.extension().and_then(|x| x.to_str()) == Some("qif")) {
             let Ok(text) = fs::read_to_string(&f) else { continue };
-            let ((mut enc, mut dec, mut sc, mut es, mut blk), (mut cur, mut ok)) = ((QpackEncoder::new(4096, true), QpackDecoder::new(4096, 0), QpackScratch::new(), Vec::new(), Vec::new()), (Vec::<(Vec<u8>, Vec<u8>)>::new(), true));
-            let mut flush = |pairs: &mut Vec<(Vec<u8>, Vec<u8>)>| -> bool {
+            let ((mut enc, mut dec, mut sc, mut es, mut blk), (mut cur, mut blocks, mut ok)) = ((QpackEncoder::new(4096, true), QpackDecoder::new(4096, 0), QpackScratch::new(), Vec::new(), Vec::new()), (Vec::<(Vec<u8>, Vec<u8>)>::new(), Vec::new(), true));
+            let mut flush = |pairs: &mut Vec<(Vec<u8>, Vec<u8>)>, blocks: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>| -> bool {
                 if pairs.is_empty() { return true; }
                 let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
                 es.clear(); blk.clear(); enc.encode_field_section(&refs, &mut blk, Some(&mut es));
                 let eq = (es.is_empty() || dec.feed_encoder_stream(&es).is_ok()) && dec.decode_field_section(&blk, &mut sc, 1_048_576).is_ok() && sc.headers().iter().map(|h| (h.name.as_slice(sc.buffer()), h.value.as_slice(sc.buffer()))).collect::<Vec<_>>() == refs;
-                pairs.clear(); eq
+                blocks.push(std::mem::take(pairs)); eq
             };
             for line in text.lines().map(|l| l.trim_end_matches('\r')) {
-                if line.is_empty() { if !flush(&mut cur) { ok = false; break; } blocks_ok += 1; }
+                if line.is_empty() { if !flush(&mut cur, &mut blocks) { ok = false; break; } blocks_ok += 1; }
                 else if !line.starts_with('#') && let Some((k, v)) = line.split_once('\t') { cur.push((k.as_bytes().to_vec(), v.as_bytes().to_vec())); }
             }
-            if ok && !cur.is_empty() { if flush(&mut cur) { blocks_ok += 1; } else { ok = false; } }
+            if ok && !cur.is_empty() { if flush(&mut cur, &mut blocks) { blocks_ok += 1; } else { ok = false; } }
+            if let Some(stem) = f.file_stem().and_then(|n| n.to_str()) { expected_by_stem.insert(stem.to_string(), blocks); }
             files_ok += 1; r.check(s, f.file_name().and_then(|n| n.to_str()).unwrap_or("qif"), ok, "QPACK QIF mismatch");
         }
-        if files_ok > 0 { println!("  [corpora] qifs: files={files_ok} blocks={blocks_ok}"); }
+        let enc_dir = root.join("encoded").join("qpack-05");
+        if enc_dir.is_dir() {
+            for impl_dir in sorted_paths(&enc_dir, |p| p.is_dir()) {
+                let impl_name = impl_dir.file_name().and_then(|n| n.to_str()).unwrap_or("impl");
+                for sf in sorted_paths(&impl_dir, |p| p.is_file()) {
+                    let Some(fname) = sf.file_name().and_then(|n| n.to_str()) else { continue };
+                    let Some((prefix, suffix)) = fname.split_once(".out.") else { continue };
+                    let parts: Vec<&str> = suffix.split('.').collect();
+                    let (Some(cap), Some(blk)) = (parts.first().and_then(|x| x.parse::<usize>().ok()), parts.get(1).and_then(|x| x.parse::<u64>().ok())) else { continue };
+                    let stem = prefix.strip_suffix(".qif").unwrap_or(prefix);
+                    let (Some(exp), Ok(raw)) = (expected_by_stem.get(stem), fs::read(&sf)) else { continue };
+                    let ok = decode_qifs_interop_stream(&raw, cap, blk, exp);
+                    if ok { interop_ok += 1; }
+                    r.check(s, &format!("qpack-05/{impl_name}/{fname}"), ok, "QIFS QPACK-05 interop stream mismatch");
+                }
+            }
+        }
+        if files_ok > 0 || interop_ok > 0 { println!("  [corpora] qifs: files={files_ok} blocks={blocks_ok} interop_streams={interop_ok}"); }
     }
     fn extract_py_byte_literals(src: &str) -> Vec<Vec<u8>> {
         let (b, mut i, mut out) = (src.as_bytes(), 0usize, Vec::new());
@@ -504,14 +565,23 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             for (rel, body) in [
                 ("hpack-test-case/nghttp2/story_00.json", r#"{"cases":[{"seqno":0,"wire":"828684","headers":[{":method":"GET"},{":scheme":"http"},{":path":"/"}]}]}"#),
+                ("hpack-test-case/raw-data/story_00.json", r#"{"cases":[{"seqno":0,"headers":[{":method":"GET"},{":scheme":"https"},{":path":"/v1"},{"x-custom":"abc"}]}]}"#),
                 ("structured-field-tests/dictionary.json", r#"[{"name":"prio","raw":["u=1, i"]},{"name":"empty","raw":[""]}]"#),
                 ("wpt-url/urltestdata.json", r#"["comment",{"input":"https://example.com:8443/v1?a=1"},{"input":"http://evil.com\\@good.com/"}]"#),
                 ("qifs/qifs/sample.qif", "# comment\n:method\tGET\n:scheme\thttps\n:path\t/\n\n:method\tPOST\n:path\t/v1\n"),
                 ("http-garden/tools/probe_quirks.py", "V = [b\"GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n\", b\"POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n\"]\n"),
             ] { let p = dir.join(rel); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, body).unwrap(); }
+            let (mut qenc, mut es1, mut b1, mut es2, mut b2, mut stream) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], &mut b1, Some(&mut es1));
+            qenc.encode_field_section(&[(b":method", b"POST"), (b":path", b"/v1")], &mut b2, Some(&mut es2));
+            for (sid, pl) in [(1u64, &b1), (2u64, &b2), (0u64, &es1), (0u64, &es2)] {
+                if !pl.is_empty() { stream.extend_from_slice(&sid.to_be_bytes()); stream.extend_from_slice(&(pl.len() as u32).to_be_bytes()); stream.extend_from_slice(pl); }
+            }
+            let qp = dir.join("qifs/encoded/qpack-05/marb/sample.out.4096.100.0");
+            fs::create_dir_all(qp.parent().unwrap()).unwrap(); fs::write(qp, &stream).unwrap();
             let (mut r, mut missing) = (ConformanceReport::default(), ConformanceReport::default());
             run_official_corpora(&mut r, &dir); run_official_corpora(&mut missing, &dir.join("nonexistent"));
-            assert!(r.passed >= 5 && !r.has_failures() && missing.has_failures(), "synthetic corpora: {r:?}");
+            assert!(r.passed >= 7 && !r.has_failures() && missing.has_failures(), "synthetic corpora: {r:?}");
             let _ = fs::remove_dir_all(&dir);
         }
     }

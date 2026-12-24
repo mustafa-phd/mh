@@ -103,6 +103,8 @@ typedef struct {
     size_t len;
     int64_t next_stream_id;
     size_t acc;
+    size_t saw_hdr;
+    size_t saw_data;
 } Nghttp3FrameCtx;
 
 static int on_h3_recv_header(nghttp3_conn *conn, int64_t stream_id, int32_t token, nghttp3_rcbuf *name, nghttp3_rcbuf *value, uint8_t flags, void *user_data, void *stream_user_data) {
@@ -113,6 +115,7 @@ static int on_h3_recv_header(nghttp3_conn *conn, int64_t stream_id, int32_t toke
     (void)stream_user_data;
     Nghttp3FrameCtx *ctx = (Nghttp3FrameCtx *)user_data;
     ctx->acc += nghttp3_rcbuf_get_buf(name).len + nghttp3_rcbuf_get_buf(value).len;
+    ctx->saw_hdr = 1;
     return 0;
 }
 
@@ -123,6 +126,7 @@ static int on_h3_recv_data(nghttp3_conn *conn, int64_t stream_id, const uint8_t 
     (void)stream_user_data;
     Nghttp3FrameCtx *ctx = (Nghttp3FrameCtx *)user_data;
     ctx->acc += datalen;
+    ctx->saw_data = 1;
     return 0;
 }
 
@@ -169,9 +173,11 @@ static size_t decode_frames_once(void *vctx) {
     int64_t sid = ctx->next_stream_id;
     ctx->next_stream_id += 4;
     ctx->acc = 0;
+    ctx->saw_hdr = 0;
+    ctx->saw_data = 0;
     nghttp3_ssize rv = nghttp3_conn_read_stream2(ctx->conn, sid, ctx->buf, ctx->len, 1, 0);
     nghttp3_conn_close_stream(ctx->conn, sid, 0);
-    if (rv < 0) {
+    if (rv != (nghttp3_ssize)ctx->len || !ctx->saw_hdr || !ctx->saw_data) {
         return 0;
     }
     return ctx->acc;
@@ -223,9 +229,6 @@ static size_t encode_once(void *vctx) {
     nghttp3_buf_reset(&ctx->ebuf);
     int rv = nghttp3_qpack_encoder_encode(ctx->enc, &ctx->pbuf, &ctx->rbuf, &ctx->ebuf, ctx->next_sid, ctx->nva, ctx->nvlen);
     ctx->next_sid += 4;
-    if ((ctx->next_sid & 255) == 0) {
-        nghttp3_qpack_encoder_ack_everything(ctx->enc);
-    }
     if (rv != 0) {
         return 0;
     }
