@@ -1,5 +1,6 @@
 mod common;
-use common::{all_err, drive_ch, drive_ip, drive_uni, drive_with_trailers};
+
+use common::*;
 use marbhttp_body::*;
 use {BodyError as E, Framing as F, RequestMethod as M};
 
@@ -196,7 +197,7 @@ fn streaming_dos_trailers_framing_resets_and_diff() {
         (cl.finish_eof(), cl.step(b"hel"), cl.reset(33, cr), cl.is_done(), cl.step(b"x"), cd.step(b"12345"), cd.step(b"6"), cd.finish_eof(), cd.step(b"x"), cd.is_done()),
         (
             Err(E::Incomplete),
-            Err(E::BodyTooLarge),
+            Err(E::Incomplete),
             Err(E::BodyTooLarge),
             false,
             Err(E::BodyTooLarge),
@@ -1014,9 +1015,12 @@ fn cycle16_wave2_hardening_and_regressions() {
     let exp_trls = vec![(b"X-One".to_vec(), b"1".to_vec()), (b"X-Two".to_vec(), b"2".to_vec())];
     for split in [1usize, 2, 3, 5, 7, wire.len()] {
         let mut d = ChunkedDecoder::new(cfg);
-        assert_eq!(drive_with_trailers(&mut d, wire, split, |d, b, cb| d.step_with_trailers(b, cb)), (wire.len(), b"hello".to_vec(), exp_trls.clone()));
+        let (body, pos, trls) = drive_trl(&mut d, wire, split, |d, b, cb| d.step_with_trailers(b, cb));
+        assert_eq!((pos, body.as_slice(), trls), (wire.len(), b"hello".as_slice(), exp_trls.clone()));
+
         let mut u = BodyDecoder::new(F::Chunked, cfg).unwrap();
-        assert_eq!(drive_with_trailers(&mut u, wire, split, |u, b, cb| u.step_with_trailers(b, cb)), (wire.len(), b"hello".to_vec(), exp_trls.clone()));
+        let (ubody, upos, utrls) = drive_trl(&mut u, wire, split, |u, b, cb| u.step_with_trailers(b, cb));
+        assert_eq!((upos, ubody.as_slice(), utrls), (wire.len(), b"hello".as_slice(), exp_trls.clone()));
     }
 }
 
@@ -1057,60 +1061,68 @@ fn unified_request_method_into_header_pair_framing_and_non_chunked_trailers() {
 }
 
 #[test]
-fn exact_error_latching_eof_latching_and_rfc9112_response_framing() {
-    let cfg = BodyConfig::new();
+fn p1_error_latching_premature_eof_and_rfc9112_response_framing() {
+    let cfg = BodyConfig::new().with_max_body(8).with_max_extension(4);
 
-    // 1. InPlaceChunkedDecoder preserves exact latched error on subsequent step() and finish_eof() calls.
-    for &(wire, c, expected) in &[
-        (b"5\r\nhelloXX".as_slice(), cfg, E::MissingChunkTerminator),
-        (b"ZZ\r\n".as_slice(), cfg, E::MalformedChunkSize),
-        (b"9\r\n123456789\r\n".as_slice(), cfg.with_max_body(8), E::BodyTooLarge),
-        (b"1;abcd\r\na\r\n".as_slice(), cfg.with_max_extension(2), E::MalformedChunkExtension),
-        (b"10000000000000000\r\n".as_slice(), cfg, E::ChunkSizeOverflow),
-        (b"0\r\nbadtrailer\r\n\r\n".as_slice(), cfg, E::MalformedTrailer),
+    // 1. InPlaceChunkedDecoder & ChunkedDecoder & BodyDecoder preserve exact latched errors (never FramingConflict).
+    for &(wire, expected) in &[
+        (b"Z\r\n".as_slice(), E::MalformedChunkSize),
+        (b"10000000000000000\r\n", E::ChunkSizeOverflow),
+        (b"1;12345\r\na\r\n", E::MalformedChunkExtension),
+        (b"9\r\n123456789\r\n", E::BodyTooLarge),
+        (b"5\r\nhelloXX", E::MissingChunkTerminator),
+        (b"0\r\nbadtrailer\r\n\r\n", E::MalformedTrailer),
     ] {
-        let mut ip = InPlaceChunkedDecoder::new(c);
+        let mut ip = InPlaceChunkedDecoder::new(cfg);
         assert_eq!(ip.step(&mut wire.to_vec()), Err(expected));
-        assert!(!ip.is_done());
         assert_eq!(ip.step(&mut b"0\r\n\r\n".to_vec()), Err(expected));
         assert_eq!(ip.finish_eof(), Err(expected));
-        ip.reset();
-        assert_eq!(ip.step(&mut b"0\r\n\r\n".to_vec()), Ok(InPlaceStep::End { written: 0, consumed: 5, trailers_start: 3, trailers_end: 3 }));
+
+        let mut ch = ChunkedDecoder::new(cfg);
+        assert_eq!(drive(&mut ch, wire, usize::MAX, ChunkedDecoder::step, |_| Err(E::Incomplete)), Err(expected));
+        assert_eq!(ch.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(ch.finish_eof(), Err(expected));
+
+        let mut bd = BodyDecoder::new(F::Chunked, cfg).unwrap();
+        assert_eq!(drive(&mut bd, wire, usize::MAX, BodyDecoder::step, |_| Err(E::Incomplete)), Err(expected));
+        assert_eq!(bd.step(b"0\r\n\r\n"), Err(expected));
+        assert_eq!(bd.finish_eof(), Err(expected));
     }
 
-    // 2. Premature EOF latches Incomplete on ChunkedDecoder, InPlaceChunkedDecoder, and BodyDecoder.
-    for partial in [b"".as_slice(), b"5\r\nhe", b"5\r\nhello", b"0\r\nX-A: 1\r\n"] {
-        let (mut ch, mut ip, mut uni) = (ChunkedDecoder::new(cfg), InPlaceChunkedDecoder::new(cfg), BodyDecoder::new(F::Chunked, cfg).unwrap());
-        let (_, _, _) = (ch.step(partial), ip.step(&mut partial.to_vec()), uni.step(partial));
-        assert_eq!((ch.finish_eof(), ip.finish_eof(), uni.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
-        assert_eq!((ch.step(b"0\r\n\r\n"), ip.step(&mut b"0\r\n\r\n".to_vec()), uni.step(b"0\r\n\r\n")), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
-        assert_eq!((ch.finish_eof(), ip.finish_eof(), uni.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
-        assert!(!ch.is_done() && !ip.is_done() && !uni.is_done() && uni.is_errored() && !uni.can_keep_alive());
+    // 2. Premature EOF latches Incomplete terminally on ChunkedDecoder, InPlaceChunkedDecoder, and BodyDecoder.
+    for partial in [b"".as_slice(), b"5\r\nhel", b"5\r\nhello", b"0\r\nX-A: 1\r\n"] {
+        let (mut ch, mut ip, mut bd) = (ChunkedDecoder::new(cfg), InPlaceChunkedDecoder::new(cfg), BodyDecoder::new(F::Chunked, cfg).unwrap());
+        let (_, _, _) = (ch.step(partial), ip.step(&mut partial.to_vec()), bd.step(partial));
+        assert_eq!((ch.finish_eof(), ip.finish_eof(), bd.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+        assert_eq!((ch.step(b"0\r\n\r\n"), ip.step(&mut b"0\r\n\r\n".to_vec()), bd.step(b"0\r\n\r\n")), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+        assert_eq!((ch.finish_eof(), ip.finish_eof(), bd.finish_eof()), (Err(E::Incomplete), Err(E::Incomplete), Err(E::Incomplete)));
+        assert!(!ch.is_done() && !ip.is_done() && !bd.is_done() && bd.is_errored() && !bd.can_keep_alive());
         ch.reset();
         ip.reset();
-        uni.reset(F::Chunked).unwrap();
+        bd.reset(F::Chunked).unwrap();
         assert_eq!(ch.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
         assert_eq!(ip.step(&mut b"0\r\n\r\n".to_vec()), Ok(InPlaceStep::End { written: 0, consumed: 5, trailers_start: 3, trailers_end: 3 }));
-        assert_eq!(uni.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
+        assert_eq!(bd.step(b"0\r\n\r\n"), Ok(Step::End { trailers: &[], consumed: 5 }));
     }
 
-    // 3. RFC 9112 response framing parity with marbhttp-header-secure: reject 1xx/204 + CL/TE and 304 + TE; allow 304 + CL.
-    let cl_hdr = [marbhttp_header::Header { name: "Content-Length", value: b"10" }];
-    let te_hdr = [marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }];
+    // 3. RFC 9112 / marbhttp-header-secure alignment: reject 1xx+CL/TE, 204+CL/TE, 304+TE; allow 304+CL.
+    let cl_h = [marbhttp_header::Header { name: "Content-Length", value: b"5" }];
+    let te_h = [marbhttp_header::Header { name: "Transfer-Encoding", value: b"chunked" }];
     for code in [100u16, 101, 103, 199, 204] {
         assert_eq!(framing_from_response_headers(&[], 1, code, M::Other), Ok(F::NoBody));
-        assert_eq!(framing_from_response_headers(&cl_hdr, 1, code, M::Other), Err(E::FramingConflict));
-        assert_eq!(framing_from_response_headers(&te_hdr, 1, code, M::Other), Err(E::FramingConflict));
-        assert_eq!(BodyDecoder::from_response_headers(&cl_hdr, 1, code, M::Other, cfg).unwrap_err(), E::FramingConflict);
-        assert_eq!(BodyDecoder::from_response_headers(&te_hdr, 1, code, M::Other, cfg).unwrap_err(), E::FramingConflict);
+        assert_eq!(framing_from_response_headers(&cl_h, 1, code, M::Other), Err(E::FramingConflict));
+        assert_eq!(framing_from_response_headers(&te_h, 1, code, M::Other), Err(E::FramingConflict));
+        assert_eq!(BodyDecoder::from_response_headers(&cl_h, 1, code, M::Other, cfg).unwrap_err(), E::FramingConflict);
+        assert_eq!(BodyDecoder::from_response_headers(&te_h, 1, code, M::Other, cfg).unwrap_err(), E::FramingConflict);
     }
-    assert_eq!(framing_from_response_headers(&cl_hdr, 1, 304, M::Other), Ok(F::NoBody));
-    assert_eq!(framing_from_response_headers(&te_hdr, 1, 304, M::Other), Err(E::FramingConflict));
-    assert_eq!(BodyDecoder::from_response_headers(&te_hdr, 1, 304, M::Other, cfg).unwrap_err(), E::FramingConflict);
-    let mut r304 = marbhttp_header::span::Response::default();
+    assert_eq!(framing_from_response_headers(&cl_h, 1, 304, M::Other), Ok(F::NoBody));
+    assert_eq!(framing_from_response_headers(&te_h, 1, 304, M::Other), Err(E::FramingConflict));
+    assert_eq!(BodyDecoder::from_response_headers(&te_h, 1, 304, M::Other, cfg).unwrap_err(), E::FramingConflict);
+    let mut r304_te = marbhttp_header::span::Response::default();
     let raw304_te = b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n";
-    marbhttp_header::span::parse_response(raw304_te, &mut r304).unwrap();
-    assert_eq!(framing_from_response(raw304_te, &r304, M::Other), Err(E::FramingConflict));
+    marbhttp_header::span::parse_response(raw304_te, &mut r304_te).unwrap();
+    assert_eq!(framing_from_response(raw304_te, &r304_te, M::Other), Err(E::FramingConflict));
+    assert_eq!(BodyDecoder::from_response(raw304_te, &r304_te, M::Other, cfg).unwrap_err(), E::FramingConflict);
 }
 
 #[test]
@@ -1252,4 +1264,19 @@ fn large_buffered_chunked_over_100kib_dos_budget() {
     // Same payload with max_body just below 132 KiB must still return BodyTooLarge.
     let tight = BodyConfig::new().with_max_body(132 * 1024 - 1);
     assert_eq!(decode_chunked_with(&wire, &tight, |_| {}), Err(E::BodyTooLarge));
+
+    // Streaming step_with_trailers delivers each trailer exactly once (including fast path and overhead error).
+    let trl_wire = b"5\r\nhello\r\n0\r\nX-One: 1234567890abcdef\r\nX-Two: 1234567890abcdef\r\n\r\n";
+    let (mut dec, mut cur, mut got) = (BodyDecoder::new(F::Chunked, cfg).unwrap(), 0usize, Vec::new());
+    loop {
+        match dec.step_with_trailers(&trl_wire[cur..], |t| got.push((t.name.to_vec(), t.value.to_vec()))).unwrap() {
+            Step::Data { consumed, .. } | Step::Incomplete { consumed } => cur += consumed,
+            Step::End { consumed, .. } => {
+                cur += consumed;
+                break;
+            }
+        }
+    }
+    assert_eq!(cur, trl_wire.len());
+    assert_eq!(got, vec![(b"X-One".to_vec(), b"1234567890abcdef".to_vec()), (b"X-Two".to_vec(), b"1234567890abcdef".to_vec())]);
 }

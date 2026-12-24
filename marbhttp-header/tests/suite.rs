@@ -13,7 +13,7 @@ use marbhttp_header::span::diagnostic::{
 use marbhttp_header::span::{
     self, get_header_in, get_headers_in, Error as SErr, Header as SHeader, HeadersIter, ParseCursor, Request as SRequest, RequestHead, RequestN, Response as SResponse, ResponseHead, ResponseN, Span, SpanConfig,
 };
-use marbhttp_header::{parse_chunk_size, parse_headers, Error, Header, InvalidChunkSize, ParserConfig, Request, Response, Status, EMPTY_HEADER};
+use marbhttp_header::{parse_chunk_size, parse_chunk_size_with_max_ext, parse_headers, Error, Header, InvalidChunkSize, ParserConfig, Request, Response, Status, EMPTY_HEADER};
 use marbhttp_header_secure::{
     validate_preparsed_request_headers as sv_req, validate_preparsed_response_headers as sv_resp, ParseError as PErr, SecureConfig, SecureError as SE, SecureMetadata, SecureResponseStatus, SecureStatus,
 };
@@ -117,6 +117,21 @@ def_items! {
     #[test] fn chunk_size_utf8_uninit_bytes_and_uri_suite() {
         for (i, e) in [("0\r\n", Status::Complete((3, 0))), ("3086d\r\n", Status::Complete((7, 198765))), ("5;a=1;b=\"x\\\"y\\\\z\"\r\n", Status::Complete((19, 5))), ("ffffffffffffffff\r\n", Status::Complete((18, u64::MAX))), ("77a65\r", Status::Partial), ("5;a=\"unclosed", Status::Partial)] { assert_eq!(parse_chunk_size(i.as_bytes()), Ok(e)); }
         for i in "567f8a\rfoo|1ffffffffffffffff\r\n|\r\n|;x\r\n|5;\0\r\n|5;foo bar*\r\n|5   \r\n|5;a=1 \r\n|5;a=\"\\\r\"\r\n".split('|') { assert_eq!(parse_chunk_size(i.as_bytes()), Err(InvalidChunkSize)); }
+        // Bounded vs unbounded chunk extension handling.
+        let mut long_ext = b"a;k=".to_vec(); long_ext.extend(core::iter::repeat_n(b'v', 4096)); long_ext.extend_from_slice(b"\r\n");
+        assert_eq!(parse_chunk_size(&long_ext), Ok(Status::Complete((long_ext.len(), 10))));
+        assert_eq!(parse_chunk_size_with_max_ext(&long_ext, 4098), Ok(Status::Complete((long_ext.len(), 10))));
+        assert_eq!(parse_chunk_size_with_max_ext(&long_ext, 4097), Err(InvalidChunkSize));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5\r\n", 0), Ok(Status::Complete((3, 5))));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5;a=1\r\n", 0), Err(InvalidChunkSize));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5;a=1\r\n", 3), Ok(Status::Complete((7, 5))));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5;a=1\r\n", 2), Err(InvalidChunkSize));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5;a=1", 2), Err(InvalidChunkSize));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5;a=1", 3), Ok(Status::Partial));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5  ;a=1\r\n", 2), Err(InvalidChunkSize));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5  ;a=1\r\n", 3), Ok(Status::Complete((9, 5))));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5;b=\"xy\"\r\n", 6), Ok(Status::Complete((10, 5))));
+        assert_eq!(parse_chunk_size_with_max_ext(b"5;b=\"xy\"\r\n", 5), Err(InvalidChunkSize));
         for (ok, bs) in [(true, &[0xC2, 0x80][..]), (true, &[0xF4, 0x8F, 0xBF, 0xBF]), (false, &[0xC0, 0x80]), (false, &[0xED, 0xA0, 0x80]), (false, &[0xFF])] { assert_eq!(Request::new(&mut [EMPTY_HEADER; N]).parse(&[&b"GET /"[..], bs, b" HTTP/1.1\r\n\r\n"].concat()).is_ok(), ok); }
         let (raw, mut dst) = (b"Host: example.com\r\nX-Test:  val \t\r\n\r\ntrailing", [EMPTY_HEADER; N]);
         assert!(matches!(parse_headers(raw, &mut dst), Ok(Status::Complete((37, h))) if h.len() == 2));

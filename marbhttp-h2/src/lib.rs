@@ -159,13 +159,16 @@ pub mod error {
     }
 }
 
+mod bdp;
 pub mod conn;
 pub mod frame;
 pub mod hpack;
+mod outbound;
+mod sched;
 
 pub use conn::h2c;
 
-/// RFC 7541 Appendix B static Huffman encoder and 13-bit 2-symbol bit-buffer decoder.
+/// RFC 7541 Appendix B static Huffman encoder and 13-bit 2-symbol bit-buffer decoder backed by [`marbhttp_header_secure::huffman`].
 pub mod huffman {
     use crate::error::H2Error;
     use alloc::vec::Vec;

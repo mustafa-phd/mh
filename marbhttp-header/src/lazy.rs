@@ -59,9 +59,8 @@ def_items! {
     #[inline(always)] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         if hs >= he || he > buf.len() { return None; }
-        crate::simd::first_line_match_fast::<true>(buf, hs, he, name)
-            .or_else(|| crate::simd::get_header_slow::<true>(buf, hs, he, name))
-            .map(|(sp, _)| sp)
+        if let Some((sp, _)) = crate::simd::first_line_match_fast::<true>(buf, hs, he, name) { return Some(sp); }
+        crate::simd::get_header_slow_span(buf, hs, he, name)
     }
     /// Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`.
     pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
@@ -101,11 +100,14 @@ def_items! {
         if hs >= he || he > buf.len() { return HeaderIndex::empty(); }
         let (mut pos, mut slot, mut idx) = (hs, 0usize, HeaderIndex::empty());
         while pos < he {
-            let le = crate::simd::find_eol_swar_slice(buf, pos, he);
-            if let Some(c) = crate::simd::find_colon_swar_slice(buf, pos, le) {
-                if let Some(kh) = classify_known_header(&buf[pos..pos + c]) { idx.record_slot(kh, slot); }
+            let (at, is_colon) = crate::simd::find_colon_or_eol_swar_slice(buf, pos, he);
+            let le = if is_colon {
+                if let Some(kh) = classify_known_header(&buf[pos..at]) { idx.record_slot(kh, slot); }
                 slot += 1;
-            }
+                crate::simd::find_eol_swar_slice(buf, at + 1, he)
+            } else {
+                at
+            };
             pos = advance_eol(buf, le, he);
         }
         idx

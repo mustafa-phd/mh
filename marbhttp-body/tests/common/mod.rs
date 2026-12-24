@@ -1,12 +1,9 @@
-use core::fmt::Debug;
-
 use marbhttp_body::{
     decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailers_policy, BodyDecoder, BodyError, BodyPolicy, ChunkedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step, Trailer,
 };
 
 pub type Run = (Vec<u8>, usize, Vec<u8>);
-pub type TrailerPair = (Vec<u8>, Vec<u8>);
-pub type TrailerRun = (usize, Vec<u8>, Vec<TrailerPair>);
+pub type TrlRun = (Vec<u8>, usize, Vec<(Vec<u8>, Vec<u8>)>);
 
 pub fn drive<D, Err>(d: &mut D, w: &[u8], rs: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, Err>, mut eof: impl FnMut(&mut D) -> Result<(), Err>) -> Result<Run, Err> {
     let (mut cur, mut avail, mut body) = (0, if rs == 1 { 0 } else { rs.min(w.len()) }, Vec::new());
@@ -33,7 +30,7 @@ pub fn drive<D, Err>(d: &mut D, w: &[u8], rs: usize, mut step: impl for<'a> FnMu
 
 pub fn drive_ch<P: BodyPolicy>(w: &[u8], c: P, rs: usize) -> Result<Run, P::Error>
 where
-    P::Error: PartialEq + Debug,
+    P::Error: core::fmt::Debug + PartialEq,
 {
     let mut d = ChunkedDecoder::new(c);
     let r = drive(&mut d, w, rs, ChunkedDecoder::step, |_| Err(P::Error::from(BodyError::Incomplete)))?;
@@ -43,7 +40,7 @@ where
 
 pub fn drive_uni<P: BodyPolicy>(d: &mut BodyDecoder<P>, w: &[u8], rs: usize, eof: bool) -> Result<Run, P::Error>
 where
-    P::Error: PartialEq + Debug,
+    P::Error: core::fmt::Debug + PartialEq,
 {
     let r = drive(d, w, rs, BodyDecoder::step, |d| if eof { d.finish_eof() } else { Err(P::Error::from(BodyError::Incomplete)) })?;
     assert!(d.is_done() && d.total_decoded() == r.0.len() as u64 && d.wire_read() == r.1 as u64 && d.remaining() == Some(0) && !d.needs_eof() && d.finish_eof() == Ok(()));
@@ -52,7 +49,7 @@ where
 
 pub fn drive_ip<P: BodyPolicy>(w: &[u8], c: P, rs: usize) -> Result<Run, P::Error>
 where
-    P::Error: PartialEq + Debug,
+    P::Error: core::fmt::Debug + PartialEq,
 {
     let (mut d, mut work, mut body, mut src, mut tot) = (InPlaceChunkedDecoder::new(c), Vec::new(), Vec::new(), 0, 0);
     loop {
@@ -80,9 +77,31 @@ where
     }
 }
 
+pub fn drive_trl<D, Err: core::fmt::Debug>(d: &mut D, w: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8], &mut dyn FnMut(Trailer<'a>)) -> Result<Step<'a>, Err>) -> TrlRun {
+    let (mut pos, mut have, mut body, mut trls) = (0usize, split.min(w.len()), Vec::new(), Vec::new());
+    loop {
+        let res = step(d, &w[pos..have], &mut |t| trls.push((t.name.to_vec(), t.value.to_vec()))).unwrap();
+        match res {
+            Step::Data { data, consumed } => {
+                body.extend_from_slice(data);
+                pos += consumed;
+            }
+            Step::Incomplete { consumed } => {
+                pos += consumed;
+                assert!(have < w.len());
+                have = (have + split).min(w.len());
+            }
+            Step::End { trailers, consumed } => {
+                assert!(trailers.is_empty());
+                return (body, pos + consumed, trls);
+            }
+        }
+    }
+}
+
 pub fn all_err<P: BodyPolicy>(w: &[u8], c: P, e: P::Error)
 where
-    P::Error: Copy + PartialEq + Debug,
+    P::Error: Copy + core::fmt::Debug + PartialEq,
 {
     let mut u = BodyDecoder::new(Framing::Chunked, c).unwrap();
     assert_eq!(
@@ -97,27 +116,4 @@ where
         ],
         [e; 7]
     );
-}
-
-pub fn drive_with_trailers<D, Err: Debug>(d: &mut D, wire: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8], &mut dyn FnMut(Trailer<'a>)) -> Result<Step<'a>, Err>) -> TrailerRun {
-    let (mut pos, mut have, mut body, mut trls) = (0usize, split.min(wire.len()), Vec::new(), Vec::new());
-    loop {
-        let mut cb = |t: Trailer<'_>| trls.push((t.name.to_vec(), t.value.to_vec()));
-        match step(d, &wire[pos..have], &mut cb).unwrap() {
-            Step::Data { data, consumed } => {
-                body.extend_from_slice(data);
-                pos += consumed;
-            }
-            Step::Incomplete { consumed } => {
-                pos += consumed;
-                assert!(have < wire.len());
-                have = (have + split).min(wire.len());
-            }
-            Step::End { trailers, consumed } => {
-                assert!(trailers.is_empty());
-                pos += consumed;
-                return (pos, body, trls);
-            }
-        }
-    }
 }
