@@ -31,7 +31,8 @@ H3_PAYLOAD_ORDER = [
 
 HEAD_PARSER_ORDER = [
     "marb-normal", "marb-lazy", "marb-lazy+Host", "marb-secure",
-    "httparse", "ntex-httparse", "picohttpparser", "picohttpparser-avx2",
+    "httparse", "ntex-httparse", "nom", "winnow", "pest", "chumsky",
+    "picohttpparser", "picohttpparser-avx2",
     "llhttp", "h3", "uWebSockets", "hparse", "faf",
 ]
 CHUNK_PARSER_ORDER = [

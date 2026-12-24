@@ -2,6 +2,7 @@ use std::hint::black_box;
 use std::io::Write as _;
 use std::time::Duration;
 
+use bench::parser_competitors::{bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser};
 use bench::{
     baseline_usage_options, bench_ns_per_iter, build_chunked_payload, build_chunked_payload_with_trailers, build_http_request_payloads, die_arg, eager_chunked_len as eager_c, eager_secure_chunked_len as eager_sc,
     export_manifest_payloads, finish_or_exit, gib_per_sec, items, parse_httparse, parse_marb_lazy, parse_marb_lazy_host, parse_marb_normal, parse_marb_secure, parse_proto_args, preload_baseline, run_step_full,
@@ -63,6 +64,11 @@ items! {
         println!("\n### {t}\n| {:<pw$} | {:>5} | {:>11} | {:>sw$} | {:>10} | {:>13} |\n|{:-<pw2$}|{:-<7}|{:-<13}|{:-<sw2$}|{:-<12}|{:-<15}|", "Payload", "Bytes", bh, sh, "httparse", "ntex-httparse", "", "", "", "", "", "");
         rows.iter().for_each(|(l, len, bn, sn, hx, nx)| println!("| {l:<pw$} | {len:>5} | {bn:>9.1}ns | {sn:>snw$.1}ns | {hx:>9.2}x | {nx:>12.2}x |"));
     }
+    struct CombSumRow<'a> { label: &'a str, bytes: usize, marb_ns: f64, sec_ns: f64, ratios: [f64; 4] }
+    fn print_comb_sum(rows: &[CombSumRow<'_>]) {
+        println!("\n### HTTP/1.x Rust Parser Combinators Speedup Summary (combinator / marb-normal)\n| {:<8} | {:>5} | {:>11} | {:>11} | {:>9} | {:>9} | {:>9} | {:>9} |\n|{:-<10}|{:-<7}|{:-<13}|{:-<13}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|", "Payload", "Bytes", "marb-normal", "marb-secure", "nom", "winnow", "pest", "chumsky", "", "", "", "", "", "", "", "");
+        rows.iter().for_each(|r| println!("| {:<8} | {:>5} | {:>9.1}ns | {:>9.1}ns | {:>8.2}x | {:>8.2}x | {:>8.2}x | {:>8.2}x |", r.label, r.bytes, r.marb_ns, r.sec_ns, r.ratios[0], r.ratios[1], r.ratios[2], r.ratios[3]));
+    }
     impl Sink {
         fn u(&mut self, meta: [&str; 5], wb: usize, rows: &[Res]) {
             let [k, l, kp, hdr, base_l] = meta;
@@ -88,7 +94,13 @@ items! {
     }
     fn verify_all(reqs: &[(&str, Vec<u8>)], resps: &[(&str, Vec<u8>)], chks: &[(&str, &[u8], usize, Option<usize>)]) {
         let mut out = marbhttp_header::span::Request::default();
-        for (n, b) in reqs { let nn = parse_marb_normal(b, &mut out); assert!(nn > b.len() && parse_marb_lazy(b) > b.len() && parse_marb_lazy_host(b) > b.len()); assert_eq!((parse_marb_secure(b, &mut out), parse_httparse(b), ntex_req(b)), (nn, nn, nn), "{n}"); }
+        let chumsky_p = chumsky_http1_parser();
+        for (n, b) in reqs {
+            let nn = parse_marb_normal(b, &mut out);
+            assert!(nn > b.len() && parse_marb_lazy(b) > b.len() && parse_marb_lazy_host(b) > b.len());
+            assert_eq!((parse_marb_secure(b, &mut out), parse_httparse(b), ntex_req(b)), (nn, nn, nn), "{n}");
+            assert_eq!((bench_nom(b), bench_winnow(b), bench_pest(b), bench_chumsky_with(&chumsky_p, b)), (nn, nn, nn, nn), "combinators {n}");
+        }
         let (rcfg, mut rout) = (SecureConfig::default(), marbhttp_header::span::Response::default());
         for (n, b) in resps {
             let c = marbhttp_header::span::parse_response(b, &mut rout).unwrap();
@@ -138,14 +150,32 @@ items! {
         let mut sink = Sink { mode, report: BenchReport::new("competitors") };
         if mode == Mode::Tsv { println!("{}", bench::timing::TSV_HEADER); }
         else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + 5 rounds x {}ms (median ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", WU.as_millis(), RD.as_millis()); }
-        let (g, rf, mut sum) = (BenchRole::Gated, BenchRole::Reference, Vec::new());
+        let (g, rf, mut sum, mut comb_sum) = (BenchRole::Gated, BenchRole::Reference, Vec::new(), Vec::new());
+        let chumsky_p = chumsky_http1_parser();
         for (lbl, buf) in &reqs {
             let (len, mut out) = (buf.len(), marbhttp_header::span::Request::default());
-            let rows = [rb("marb-normal", len, g, || parse_marb_normal(black_box(buf), &mut out)), rb("marb-lazy", len, g, || parse_marb_lazy(black_box(buf))), rb("marb-lazy+Host", len, g, || parse_marb_lazy_host(black_box(buf))), rb("marb-secure", len, g, || parse_marb_secure(black_box(buf), &mut out)), rb("httparse", len, rf, || parse_httparse(black_box(buf))), rb("ntex-httparse", len, rf, || ntex_req(black_box(buf)))];
-            if mode != Mode::Tsv { sum.push((*lbl, len, rows[0].ns, rows[3].ns, rows[4].ns / rows[0].ns, rows[5].ns / rows[0].ns)); }
+            let rows = [
+                rb("marb-normal", len, g, || parse_marb_normal(black_box(buf), &mut out)),
+                rb("marb-lazy", len, g, || parse_marb_lazy(black_box(buf))),
+                rb("marb-lazy+Host", len, g, || parse_marb_lazy_host(black_box(buf))),
+                rb("marb-secure", len, g, || parse_marb_secure(black_box(buf), &mut out)),
+                rb("httparse", len, rf, || parse_httparse(black_box(buf))),
+                rb("ntex-httparse", len, rf, || ntex_req(black_box(buf))),
+                rb("nom", len, rf, || bench_nom(black_box(buf))),
+                rb("winnow", len, rf, || bench_winnow(black_box(buf))),
+                rb("pest", len, rf, || bench_pest(black_box(buf))),
+                rb("chumsky", len, rf, || bench_chumsky_with(&chumsky_p, black_box(buf))),
+            ];
+            if mode != Mode::Tsv {
+                sum.push((*lbl, len, rows[0].ns, rows[3].ns, rows[4].ns / rows[0].ns, rows[5].ns / rows[0].ns));
+                comb_sum.push(CombSumRow { label: lbl, bytes: len, marb_ns: rows[0].ns, sec_ns: rows[3].ns, ratios: [rows[6].ns / rows[0].ns, rows[7].ns / rows[0].ns, rows[8].ns / rows[0].ns, rows[9].ns / rows[0].ns] });
+            }
             sink.u(["head", lbl, &format!("request/{lbl}"), &format!("{lbl} ({len}B)"), "marb-normal"], len, &rows);
         }
-        if mode == Mode::Md { print_sum("HTTP/1.x Head Speedup Summary (competitor / marb-normal)", 8, "marb-normal", "marb-secure", 11, &sum); }
+        if mode == Mode::Md {
+            print_sum("HTTP/1.x Head Speedup Summary (competitor / marb-normal)", 8, "marb-normal", "marb-secure", 11, &sum);
+            print_comb_sum(&comb_sum);
+        }
         if mode != Mode::Tsv {
             if mode == Mode::Md { println!("\n## 2. HTTP/1.x Response Head Parsing"); }
             let (rcfg, mut rsum) = (SecureConfig::default(), Vec::new());
