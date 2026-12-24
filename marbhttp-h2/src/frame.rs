@@ -5,7 +5,6 @@ use marbhttp_header_secure::ByteSink;
 
 use crate::error::{ErrorCode, H2Error};
 
-macro_rules! pub_consts { ($($n:ident: $t:ty = $v:expr => $d:literal;)*) => { $(#[doc = $d] pub const $n: $t = $v;)* }; }
 macro_rules! flag_if {
     ($c:expr, $f:expr) => {
         if $c {
@@ -22,12 +21,12 @@ macro_rules! check_sid {
 }
 
 pub_consts! {
-    CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" => "RFC 9113 §3.4 client connection preface (24 bytes).";
-    FRAME_HEADER_LEN: usize = 9 => "Length of an HTTP/2 frame header in bytes.";
-    MIN_MAX_FRAME_SIZE: u32 = 16_384 => "Minimum allowed `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 §6.5.2).";
-    MAX_MAX_FRAME_SIZE: u32 = 16_777_215 => "Maximum allowed `SETTINGS_MAX_FRAME_SIZE` (`2^24 - 1`, RFC 9113 §6.5.2).";
-    MAX_WINDOW_SIZE: u32 = 0x7FFF_FFFF => "Maximum allowed HTTP/2 flow-control window size (`2^31 - 1`).";
-    DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535 => "Default initial flow-control window size (RFC 9113 §6.5.2).";
+    "RFC 9113 §3.4 client connection preface (24 bytes)." => CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    "Length of an HTTP/2 frame header in bytes." => FRAME_HEADER_LEN: usize = 9;
+    "Minimum allowed `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 §6.5.2)." => MIN_MAX_FRAME_SIZE: u32 = 16_384;
+    "Maximum allowed `SETTINGS_MAX_FRAME_SIZE` (`2^24 - 1`, RFC 9113 §6.5.2)." => MAX_MAX_FRAME_SIZE: u32 = 16_777_215;
+    "Maximum allowed HTTP/2 flow-control window size (`2^31 - 1`)." => MAX_WINDOW_SIZE: u32 = 0x7FFF_FFFF;
+    "Default initial flow-control window size (RFC 9113 §6.5.2)." => DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
 }
 const STREAM_ID_MASK: u32 = 0x7FFF_FFFF;
 const SID_MASK_NE: u32 = u32::from_be(STREAM_ID_MASK);
@@ -96,11 +95,11 @@ wire_enum! {
 pub struct FrameFlags;
 impl FrameFlags {
     pub_consts! {
-        END_STREAM: u8 = 0x01 => "`0x01`: `END_STREAM` on `DATA` and `HEADERS`.";
-        ACK: u8 = 0x01 => "`0x01`: `ACK` on `SETTINGS` and `PING`.";
-        END_HEADERS: u8 = 0x04 => "`0x04`: `END_HEADERS` on `HEADERS`, `PUSH_PROMISE`, and `CONTINUATION`.";
-        PADDED: u8 = 0x08 => "`0x08`: `PADDED` on `DATA`, `HEADERS`, and `PUSH_PROMISE`.";
-        PRIORITY: u8 = 0x20 => "`0x20`: `PRIORITY` on `HEADERS`.";
+        "`0x01`: `END_STREAM` on `DATA` and `HEADERS`." => END_STREAM: u8 = 0x01;
+        "`0x01`: `ACK` on `SETTINGS` and `PING`." => ACK: u8 = 0x01;
+        "`0x04`: `END_HEADERS` on `HEADERS`, `PUSH_PROMISE`, and `CONTINUATION`." => END_HEADERS: u8 = 0x04;
+        "`0x08`: `PADDED` on `DATA`, `HEADERS`, and `PUSH_PROMISE`." => PADDED: u8 = 0x08;
+        "`0x20`: `PRIORITY` on `HEADERS`." => PRIORITY: u8 = 0x20;
     }
 }
 

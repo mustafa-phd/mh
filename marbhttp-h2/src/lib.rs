@@ -1,5 +1,5 @@
 //! Zero-dependency, `no_std`-capable HTTP/2 (RFC 9113) & HPACK (RFC 7541) codec
-//! integrated with `marbhttp-header` and `marbhttp-header-secure`.
+//! integrated with `marbhttp-header-secure`.
 //!
 //! # Quickstart: End-to-End HTTP/2 Request + `DATA` Verification
 //! ```

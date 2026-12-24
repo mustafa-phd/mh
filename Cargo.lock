@@ -1533,7 +1533,6 @@ dependencies = [
 name = "marbhttp-h2"
 version = "0.1.0"
 dependencies = [
- "marbhttp-header",
  "marbhttp-header-secure",
 ]
 
