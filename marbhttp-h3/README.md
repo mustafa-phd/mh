@@ -1,13 +1,13 @@
 # `marbhttp-h3`
 
-Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114), QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet & encryption-level lifecycle (RFC 9000 / RFC 9001) crate integrated with `marbhttp-header` and `marbhttp-header-secure`.
+Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet-header & encryption-level state-machine crate with an optional `tokio-quiche` transport adapter (not a full standalone QUIC transport/TLS stack), integrated with `marbhttp-header` and `marbhttp-header-secure`.
 
 ## Architecture
 
 - **`varint`**: RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) decoder (standard + minimal-length) and encoder.
 - **`quic`**: Full QUIC Long Header (`Initial`, `0-RTT`, `Handshake`, `Retry`, `VersionNegotiation`) and Short Header (`1-RTT`) codecs, `StatelessReset` detector, `CONNECTION_CLOSE` (`0x1c`/`0x1d`) codec, and `QuicLifecycle` state machine (1200B client Initial check, verified-token 3x anti-amplification budget, `h3` ALPN negotiation, `0-RTT` replay guard, key-phase tracking, and connection migration hooks).
 - **`frame`**: RFC 9114 HTTP/3 frame header & typed frame codec (`parse_h3_frame`, `encode_h3_frame`), `SETTINGS` iterator (`H3SettingsIter`, `encode_h3_settings`), RFC 9218 `PRIORITY_UPDATE` (`H3Priority`, `H3Frame::PriorityUpdate`), RFC 9297 HTTP/3 Datagrams (`decode_h3_datagram`, `encode_h3_datagram`), unidirectional stream types (`UniStreamType`), and strict rejection of reserved HTTP/2 frame/setting IDs. All wire encoders accept `ByteSink` (re-exported alongside `SliceSink` for fixed-buffer encoding).
-- **`qpack` & `huffman`**: Complete 99-entry RFC 9204 Appendix A static table, contiguous flat-arena dynamic table with capacity/blocked-stream bounds, encoder/decoder stream instruction codecs, 12-bit 2-symbol Huffman codec, and zero-per-header-alloc `QpackScratch`.
+- **`qpack` & `huffman`**: Complete 99-entry RFC 9204 Appendix A static table, contiguous flat-arena dynamic table with capacity/blocked-stream bounds, encoder/decoder stream instruction codecs, 13-bit 2-symbol Huffman codec, and zero-per-header-alloc `QpackScratch`.
 - **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection) and `marbhttp-header` (HTTP/1.1 wire bridge via `write_http1` / `to_verified_http1`), supporting:
   - **Server & client roles** (`H3Role::Server` via `H3Connection::new` / `new_established`, and `H3Role::Client` via `H3Connection::new_client` / `new_client_established`).
   - **`1xx` informational responses** (`H3Event::InformationalResponse` followed by final `H3Event::Response` on client streams).

@@ -159,10 +159,13 @@ compact_items! {
         match *header {
             QuicPacketHeader::ShortOneRtt { spin_bit, key_phase, pn_len, dcid } => {
                 bail_if!(dcid.len() > MAX_CID_LEN || !(1..=4).contains(&pn_len), H3Error::InvalidQuicPacket);
-                let mut hdr = [0u8; 1 + MAX_CID_LEN];
-                hdr[0] = 0x40 | if spin_bit { 0x20 } else { 0 } | if key_phase { 0x04 } else { 0 } | (pn_len - 1);
-                hdr[1..1 + dcid.len()].copy_from_slice(dcid);
-                out.try_extend_from_slice(&hdr[..1 + dcid.len()])?;
+                let first = 0x40 | (u8::from(spin_bit) << 5) | (u8::from(key_phase) << 2) | (pn_len - 1);
+                let start = out.len();
+                out.try_push(first)?;
+                if let Err(e) = out.try_extend_from_slice(dcid) {
+                    out.truncate(start);
+                    return Err(e.into());
+                }
                 Ok(1 + dcid.len())
             }
             QuicPacketHeader::Initial { version, dcid, scid, token, payload_len, pn_len } => {

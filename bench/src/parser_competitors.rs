@@ -212,9 +212,24 @@ items! {
         Some(ParsedRequest { method, target, version, header_count, consumed })
     }
     #[inline] pub fn bench_pest(input: &[u8]) -> usize { score_req(parse_pest(input)) }
-    #[inline] pub fn parse_pest_uri(input: &[u8]) -> usize { std::str::from_utf8(input).ok().and_then(|t| Http1PestParser::parse(Rule::uri_ref, t).ok()).map_or(0, |p| { let _ = black_box(p); input.len() }) }
+    #[inline] pub fn parse_pest_uri(input: &[u8]) -> usize {
+        std::str::from_utf8(input).ok().and_then(|t| Http1PestParser::parse(Rule::uri_ref, t).ok()?.next()).map_or(0, |pair| {
+            for inner in pair.into_inner() { let _ = black_box((inner.as_rule(), inner.as_str().as_bytes())); }
+            input.len()
+        })
+    }
     #[inline] pub fn parse_pest_range(input: &[u8]) -> usize {
-        std::str::from_utf8(input).ok().and_then(|t| Http1PestParser::parse(Rule::range_header, t).ok()?.next()).map_or(0, |h| h.into_inner().filter(|i| i.as_rule() == Rule::range_spec).count())
+        std::str::from_utf8(input).ok().and_then(|t| Http1PestParser::parse(Rule::range_header, t).ok()?.next()).map_or(0, |h| {
+            let mut count = 0usize;
+            for spec in h.into_inner().filter(|i| i.as_rule() == Rule::range_spec) {
+                let is_suffix = spec.as_str().starts_with('-');
+                let mut nums = spec.into_inner().filter(|i| i.as_rule() == Rule::digits).map(|d| d.as_str().parse::<u64>().ok());
+                let (s, e) = if is_suffix { (None, nums.next().flatten()) } else { (nums.next().flatten(), nums.next().flatten()) };
+                let _ = black_box((s, e));
+                count += 1;
+            }
+            count
+        })
     }
 
     // 4. chumsky 0.12 (zero-copy byte-slice combinators, pre-built parser)
@@ -237,19 +252,32 @@ items! {
         let ipv6 = just(b'[').ignore_then(any().filter(|&b: &u8| is_ipv6(b)).repeated().at_least(1).to_slice()).then_ignore(just(b']'));
         let reg_host = any().filter(|&b: &u8| is_reg_host(b)).repeated().at_least(1).to_slice();
         let port = just(b':').ignore_then(any().filter(|b: &u8| b.is_ascii_digit()).repeated().at_least(1).to_slice());
-        let authority = userinfo.or_not().then(ipv6.or(reg_host)).then(port.or_not()).to_slice();
+        let authority = userinfo.or_not().then(ipv6.or(reg_host)).then(port.or_not()).map_with(|((u, h), p), ex| {
+            let _ = black_box((u, h, p));
+            let span: SimpleSpan = ex.span();
+            span.end - span.start
+        });
         let scheme = any().filter(|&b: &u8| is_scheme(b)).repeated().at_least(1).to_slice();
         let path = any().filter(|&b: &u8| is_path(b)).repeated().to_slice();
         let query = just(b'?').ignore_then(any().filter(|&b: &u8| is_query(b)).repeated().to_slice());
-        let abs = scheme.then_ignore(just(b"://")).then(authority).then(path).then(query.or_not()).to_slice();
-        let origin = just(b'/').then(path).then(query.or_not()).to_slice();
-        abs.or(origin).or(just(b"*").to_slice()).or(authority).then_ignore(end()).map(<[u8]>::len)
+        let abs = scheme.then_ignore(just(b"://")).then(authority).then(path).then(query.or_not()).map_with(|(((sc, a), pa), q), ex| {
+            let _ = black_box((sc, a, pa, q));
+            let span: SimpleSpan = ex.span();
+            span.end - span.start
+        });
+        let origin = just(b'/').ignore_then(path).then(query.or_not()).map_with(|(pa, q), ex| {
+            let _ = black_box((pa, q));
+            let span: SimpleSpan = ex.span();
+            span.end - span.start
+        });
+        let star = just(b"*").map(|s| { let _ = black_box(s); 1usize });
+        abs.or(origin).or(star).or(authority).then_ignore(end())
     }
 
     pub fn chumsky_range_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
         let digits = any().filter(|b: &u8| b.is_ascii_digit()).repeated().at_least(1).to_slice();
         let ows = any().filter(|&b: &u8| is_ows(b)).repeated();
-        let spec = digits.then_ignore(just(b'-')).then(digits.or_not()).map(|(s, e)| { let _ = black_box((s, e)); 1usize }).or(just(b'-').ignore_then(digits).map(|e| { let _ = black_box(e); 1usize }));
+        let spec = digits.then_ignore(just(b'-')).then(digits.or_not()).map(|(s, e)| { let _ = black_box((parse_u64_opt(Some(s)), parse_u64_opt(e))); 1usize }).or(just(b'-').ignore_then(digits).map(|e| { let _ = black_box((None::<u64>, parse_u64_opt(Some(e)))); 1usize }));
         let sep = ows.then_ignore(just(b',')).then_ignore(ows);
         just(b"bytes=").ignore_then(spec.then(sep.ignore_then(spec).repeated().count())).then_ignore(end()).map(|(first, rest)| first + rest)
     }
