@@ -58,7 +58,7 @@ pub use validate::{is_forbidden_trailer_name, validate_method, validate_preparse
 #[doc(hidden)]
 pub use validate::{matches_obfuscated_header, OBF_CONN, OBF_FRAMING, OBF_TRAILER};
 
-pub(crate) use http1_encode::{http1_status_prefix, write_http1_head};
+pub(crate) use http1_encode::http1_status_prefix;
 pub(crate) use types::{is_connect_2xx, is_no_body_response};
 use validate::NameKind;
 
@@ -147,7 +147,16 @@ pub mod _swar {
     #[doc = "Skips ASCII OWS (`' '` / `'\\t'`) starting at `i`."] #[inline(always)] pub fn skip_ows(s: &[u8], i: usize) -> usize { super::skip_ows(s, i) }
     #[doc = "Splits `s` on the first `delim` byte using SWAR 8-byte scanning."] #[inline(always)] pub fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) { super::split_byte_swar(s, delim) }
     #[doc = "Scans an RFC 9110 quoted-string body starting at `i`, returning the index of the closing `\"`."] #[inline(always)] pub fn scan_quoted_end(s: &[u8], i: usize) -> Option<usize> { super::scan_quoted_checked(s, i, super::is_ctl_byte, (), ()).ok().map(|(_, e, _)| e - 1) }
-    #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) } }
+    #[doc = "Formats `v` as ASCII decimal into `out`."] #[inline(always)] pub fn write_u64_sink<S: super::ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), super::SinkOverflow> { super::write_u64_sink(v, out) }
+    #[doc = "Formats `v` as ASCII decimal into `dst`, returning the number of bytes written or `None` if `dst` is too small."] #[inline(always)] pub fn write_u64_slice(mut v: u64, dst: &mut [u8]) -> Option<usize> {
+        let (mut buf, mut i) = ([0u8; 20], 20usize); loop { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+        let n = 20 - i; dst.get_mut(..n)?.copy_from_slice(&buf[i..]); Some(n) }
+    #[doc = "Returns `true` when `b` is a forbidden RFC 9110 control byte (`< 0x20` except `\\t`, or `0x7F`)."] #[inline(always)] pub const fn is_ctl_byte(b: u8) -> bool { super::is_ctl_byte(b) }
+    #[doc = "Returns `true` when `b` is a valid HTTP/1.x field-value byte (strict RFC 9110 or relaxed non-NUL/CR/LF)."] #[inline(always)] pub const fn is_val_byte(b: u8, relaxed: bool) -> bool { if relaxed { b != 0 && b != b'\r' && b != b'\n' } else { !super::is_ctl_byte(b) } }
+    #[doc = "Walks RFC 9110 quoted-string body bytes unescaping quoted-pairs, calling `f` for each decoded byte."] #[inline(always)] pub fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> { super::walk_quoted_pairs(raw, bad, ctl_err, syn_err, f) }
+    #[doc = "Scans an RFC 9110 quoted-string body starting at `start` (after opening `\"`), returning `(inner, next_pos, had_escapes)`."] #[inline(always)] pub fn scan_quoted_checked<E: Copy>(s: &[u8], start: usize, bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E) -> Result<(&[u8], usize, bool), E> { super::scan_quoted_checked(s, start, bad, ctl_err, syn_err) }
+    #[doc = "ASCII case-insensitive byte-slice equality using 8-byte SWAR."] #[inline(always)] pub fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool { super::eq_ascii_ci_fast(a, b) }
+    #[doc = "Validates short HTTP/1.x fast-path security headers (`Connection`, `Content-Length`) via the canonical framing validator."] #[inline] pub fn finish_short_secure_headers(buf: &[u8], hdrs: &[super::Header], host: Option<super::Span>, code: Option<u16>, g: &super::SecureConfig) -> Option<super::SecureMetadata> { super::validate::finish_short_secure_headers(buf, hdrs, host, code, g) } }
 }
 compact_items! {
     #[inline(always)] pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 { u16::from_le_bytes(s[off..off + 2].try_into().unwrap()) }
@@ -156,12 +165,67 @@ compact_items! {
     #[inline(always)] pub(crate) fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = a[i] | b[i]; } r }
     #[inline(always)] pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool { let (mask, mut r) = (LEN_MASK[len], [0u8; 16]); for i in 0..16 { r[i] = a[i] & mask[i]; } is_nonzero16(r) }
     #[inline(always)] pub(crate) fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { (read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4) } #[inline(always)] pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool { s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b) }
-    #[inline(always)] pub(crate) fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { (read_le_u64(s, off) | _swar::LOWER) == _swar::pack8(lower8, 0) } #[inline(always)] pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool { eq_ascii_4(s, off, b"host") }
+    #[inline(always)] pub(crate) fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { (read_le_u64(s, off) | _swar::LOWER) == _swar::pack8(lower8, 0) }
+    #[inline(always)] pub(crate) const fn eq_ascii_lower_const<const N: usize>(a: &[u8], lower: &[u8; N]) -> bool {
+        if a.len() != N { return false; } let mut i = 0; while i < N { let (c, l) = (a[i], lower[i]); if l >= b'a' && l <= b'z' { if (c | 0x20) != l { return false; } } else if c != l { return false; } i += 1; } true }
+    #[inline(always)] pub(crate) fn eq_ascii_ci_fast(a: &[u8], b: &[u8]) -> bool {
+        let len = a.len(); if len != b.len() { return false; } let mut i = 0usize; while i + 8 <= len {
+            let (wa, wb) = (read_le_u64(a, i), read_le_u64(b, i)); let diff = wa ^ wb;
+            if diff != 0 { if (diff & !0x2020_2020_2020_2020) != 0 { return false; } for j in 0..8 { if !a[i + j].eq_ignore_ascii_case(&b[i + j]) { return false; } } } i += 8;
+        } while i < len { if !a[i].eq_ignore_ascii_case(&b[i]) { return false; } i += 1; } true }
+    #[inline(always)] pub(crate) fn is_standard_method(m: &[u8]) -> bool {
+        match m.len() {
+            3 => m == b"GET" || m == b"PUT",
+            4 => matches!(read_le_u32(m, 0), w if w == u32::from_le_bytes(*b"POST") || w == u32::from_le_bytes(*b"HEAD")),
+            5 => m == b"PATCH" || m == b"TRACE",
+            6 => m == b"DELETE",
+            7 => m == b"OPTIONS" || m == b"CONNECT",
+            _ => false, } }
+    #[inline(always)] pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool { eq_ascii_4(s, off, b"host") }
     #[inline(always)] pub(crate) fn is_connection_name_10(s: &[u8], off: usize) -> bool { eq_ascii_8(s, off, b"connecti") && (read_le_u16(s, off + 8) | 0x2020) == u16::from_le_bytes(*b"on") }
     #[doc = "The RFC 9110 tchar table, used for header-name validation."] pub const TE_TOKEN_CHARS: [bool; 256] = { let (mut t, mut i) = ([false; 256], 0usize); while i < 256 { (t[i], i) = (matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'), i + 1); } t };
     #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."] #[doc(hidden)] pub const TOKEN_MAP: [bool; 256] = TE_TOKEN_CHARS;
     #[doc = "Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."] #[doc(hidden)] pub const HEX_LUT: [u8; 256] = { let (mut t, mut i) = ([0xFFu8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF }, i + 1); } t };
-    pub(crate) const PCHAR_LUT: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'%' => 3, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2, _ => 0 }, i + 1); } t };
+    pub(crate) const CF_PCHAR_MASK: u16 = 0x0003; pub(crate) const CF_AUTH_TCHAR: u16 = 1 << 2; pub(crate) const CF_AUTH_OWS: u16 = 1 << 3;
+    pub(crate) const CF_AUTH_OWS_COMMA: u16 = 1 << 4; pub(crate) const CF_AUTH_T68: u16 = 1 << 5; pub(crate) const CF_COOKIE: u16 = 1 << 6;
+    pub(crate) const CF_SFV_KEY: u16 = 1 << 9; pub(crate) const CF_SFV_TOKEN: u16 = 1 << 10; pub(crate) const CF_SFV_B64: u16 = 1 << 11;
+    pub(crate) const CF_CC_NOT_LOWER_TCHAR: u16 = 1 << 12; pub(crate) const CF_CC_UNDERSCORE: u16 = 1 << 13; pub(crate) const CF_CC_OWS: u16 = 1 << 14; pub(crate) const CF_CC_NOT_PCHAR: u16 = 1 << 15;
+    pub(crate) const CHAR_FLAGS: [u16; 256] = {
+        let (mut t, mut i) = ([0u16; 256], 0usize); while i < 256 {
+            let b = i as u8;
+            let pchar: u16 = match b { b'%' => 3, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2, _ => 0 };
+            let ows = matches!(b, b' ' | b'\t');
+            let tchar = TE_TOKEN_CHARS[i];
+            let not_lt = !tchar || b.is_ascii_uppercase();
+            let mut f = pchar;
+            if tchar { f |= CF_AUTH_TCHAR; }
+            if ows { f |= CF_AUTH_OWS | CF_AUTH_OWS_COMMA | CF_CC_OWS; } else if b == b',' { f |= CF_AUTH_OWS_COMMA; }
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/') { f |= CF_AUTH_T68; }
+            if matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E) { f |= CF_COOKIE; }
+            if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*') { f |= CF_SFV_KEY; }
+            if tchar || matches!(b, b':' | b'/') { f |= CF_SFV_TOKEN; }
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/') { f |= CF_SFV_B64; }
+            if not_lt { f |= CF_CC_NOT_LOWER_TCHAR; }
+            if b == b'_' { f |= CF_CC_UNDERSCORE; }
+            if pchar != 1 { f |= CF_CC_NOT_PCHAR; }
+            (t[i], i) = (f, i + 1);
+        } t };
+    #[derive(Clone, Copy, Debug)] pub(crate) struct Utf8ByteStepper { need: u8, lo: u8, hi: u8 }
+    impl Utf8ByteStepper {
+        #[inline(always)] pub const fn new() -> Self { Self { need: 0, lo: 0x80, hi: 0xBF } }
+        #[inline(always)] pub fn push(&mut self, b: u8) -> bool {
+            if self.need == 0 {
+                match b {
+                    0x00..=0x7F => true, 0xC2..=0xDF => { (self.need, self.lo, self.hi) = (1, 0x80, 0xBF); true }
+                    0xE0 => { (self.need, self.lo, self.hi) = (2, 0xA0, 0xBF); true }
+                    0xE1..=0xEC | 0xEE..=0xEF => { (self.need, self.lo, self.hi) = (2, 0x80, 0xBF); true }
+                    0xED => { (self.need, self.lo, self.hi) = (2, 0x80, 0x9F); true }
+                    0xF0 => { (self.need, self.lo, self.hi) = (3, 0x90, 0xBF); true }
+                    0xF1..=0xF3 => { (self.need, self.lo, self.hi) = (3, 0x80, 0xBF); true }
+                    0xF4 => { (self.need, self.lo, self.hi) = (3, 0x80, 0x8F); true }
+                    _ => false, }
+            } else { if b < self.lo || b > self.hi { return false; } (self.need, self.lo, self.hi) = (self.need - 1, 0x80, 0xBF); true } }
+        #[inline(always)] pub const fn is_complete(self) -> bool { self.need == 0 } }
     pub(crate) const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t }; pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
     #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i } #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) } #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } i }
     #[inline(always)] pub(crate) fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {

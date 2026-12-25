@@ -15,8 +15,11 @@ use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
 /// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
 pub mod sfv {
     use crate::{
-        _swar, auth::ct_b64_val, compact_items, doc_enum, ensure, impl_error_display, read_le_u64, scan_all_16, scan_clean_quoted, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_out8, write_i64_sink,
-        write_quoted_escaped, write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+        _swar,
+        auth::{b64_pad_len, b64_trailing_bits_ok},
+        compact_items, doc_enum, ensure, impl_error_display, read_le_u64, scan_all_16, scan_clean_quoted,
+        sink::write_atomic,
+        split_byte_swar, swar_bad_alnum8, swar_out8, write_i64_sink, write_quoted_escaped, write_u64_sink, ByteSink, SinkOverflow, Utf8ByteStepper, CF_SFV_B64, CF_SFV_KEY, CF_SFV_TOKEN, CHAR_FLAGS,
     };
 
     const MAX_INT: i64 = 999_999_999_999_999;
@@ -41,7 +44,6 @@ pub mod sfv {
         #[doc = "Dictionary `(key, bare, params)` entry for RFC 9651 dictionary serialization."] pub type DictEntry<'a> = (&'a [u8], BareItem<'a>, &'a [ParamEntry<'a>]);
         #[doc = "Member entry for RFC 9651 List and Dictionary serialization supporting both items and inner lists."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum MemberEntry<'a> { #[doc = "Single structured item `(bare, params)`."] Item(BareItem<'a>, &'a [ParamEntry<'a>]), #[doc = "Parenthesized inner list `(items, params)`."] InnerList(&'a [ItemEntry<'a>], &'a [ParamEntry<'a>]) }
         #[doc = "Dictionary `(key, member)` entry supporting both items and inner lists."] pub type DictMemberEntry<'a> = (&'a [u8], MemberEntry<'a>);
-        const SFV_LUT: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 { let b = i as u8; (t[i], i) = (((b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*')) as u8) | (((TE_TOKEN_CHARS[i] || matches!(b, b':' | b'/')) as u8) << 1) | (((b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) as u8) << 2), i + 1); } t };
         impl_error_display!(SfvError { InvalidSyntax => "invalid RFC 9651 Structured Field syntax", NumberOutOfRange => "RFC 9651 number out of range", InvalidKey => "invalid RFC 9651 key", InvalidValue => "invalid RFC 9651 bare item value", Overflow => "Structured Field sink overflow" });
         impl From<SinkOverflow> for SfvError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
         #[inline(always)] fn skip_sp(s: &[u8], i: &mut usize) { while *i < s.len() && s[*i] == b' ' { *i += 1; } }
@@ -51,25 +53,23 @@ pub mod sfv {
         #[inline(always)] fn scan_key_end(s: &[u8], start: usize) -> Option<usize> {
             let &b0 = s.get(start)?; if !(b0.is_ascii_lowercase() || b0 == b'*') { return None; } let mut i = start + 1;
             while i + 8 <= s.len() { let m = swar_bad_key8(read_le_u64(s, i)); if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8; }
-            while let Some(&b) = s.get(i) { if (SFV_LUT[b as usize] & 1) != 0 { i += 1; } else { break; } } Some(i) }
+            while let Some(&b) = s.get(i) { if (CHAR_FLAGS[b as usize] & CF_SFV_KEY) != 0 { i += 1; } else { break; } } Some(i) }
         #[inline(always)] fn scan_token_end(s: &[u8], start: usize) -> Option<usize> {
             let &b0 = s.get(start)?; if !(b0.is_ascii_alphabetic() || b0 == b'*') { return None; } let mut i = start + 1;
             while i + 8 <= s.len() { let m = swar_bad_alnum8(read_le_u64(s, i)); if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8; }
-            while let Some(&c) = s.get(i) { if (SFV_LUT[c as usize] & 2) != 0 { i += 1; } else { break; } } Some(i) }
+            while let Some(&c) = s.get(i) { if (CHAR_FLAGS[c as usize] & CF_SFV_TOKEN) != 0 { i += 1; } else { break; } } Some(i) }
         #[inline(always)] fn is_valid_key(k: &[u8]) -> bool { scan_key_end(k, 0) == Some(k.len()) }
         #[inline] fn is_valid_sfv_base64(b: &[u8]) -> bool {
-            let len = b.len(); if len == 0 { return true; } else if !len.is_multiple_of(4) { return false; }
-            let pad = usize::from(b[len - 1] == b'=') + usize::from(b[len - 2] == b'='); if pad == 1 && b[len - 2] == b'=' { return false; }
-            let body = &b[..len - pad]; if body.len() >= 16 { if !scan_all_16(body, bad_b64_16) { return false; } }
-            else if body.iter().any(|&c| (SFV_LUT[c as usize] & 4) == 0) { return false; }
-            if pad == 2 { (ct_b64_val(b[len - 3]).0 & 0x0F) == 0 } else if pad == 1 { (ct_b64_val(b[len - 2]).0 & 0x03) == 0 } else { true } }
+            if b.is_empty() { return true; } let Some(pad) = b64_pad_len(b) else { return false };
+            let body = &b[..b.len() - pad]; if body.len() >= 16 { if !scan_all_16(body, bad_b64_16) { return false; } }
+            else if body.iter().any(|&c| (CHAR_FLAGS[c as usize] & CF_SFV_B64) == 0) { return false; }
+            b64_trailing_bits_ok(b, pad) }
         #[inline(always)] fn lower_hex_val(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), _ => None } }
         #[inline] fn is_valid_display_string(s: &[u8]) -> bool {
-            let (mut i, mut rem, mut lo, mut hi) = (0usize, 0u8, 0x80u8, 0xBFu8); while i < s.len() {
+            let (mut i, mut utf8) = (0usize, Utf8ByteStepper::new()); while i < s.len() {
                 let b = match s[i] { b'%' => { let Some(&[h0, h1]) = s.get(i + 1..i + 3) else { return false }; let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return false }; i += 3; (n0 << 4) | n1 } c if (0x20..=0x7e).contains(&c) && c != b'"' => { i += 1; c } _ => return false };
-                if rem == 0 { match b { 0x00..=0x7F => {} 0xC2..=0xDF => (rem, lo, hi) = (1, 0x80, 0xBF), 0xE0 => (rem, lo, hi) = (2, 0xA0, 0xBF), 0xE1..=0xEC | 0xEE..=0xEF => (rem, lo, hi) = (2, 0x80, 0xBF), 0xED => (rem, lo, hi) = (2, 0x80, 0x9F), 0xF0 => (rem, lo, hi) = (3, 0x90, 0xBF), 0xF1..=0xF3 => (rem, lo, hi) = (3, 0x80, 0xBF), 0xF4 => (rem, lo, hi) = (3, 0x80, 0x8F), _ => return false } }
-                else { if b < lo || b > hi { return false; } (rem, lo, hi) = (rem - 1, 0x80, 0xBF); }
-            } rem == 0 }
+                if !utf8.push(b) { return false; }
+            } utf8.is_complete() }
         #[inline] fn walk_raw_string<'a>(raw: &'a [u8], unescape: bool, err: SfvError, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), SfvError>) -> Result<(), SfvError> {
             let mut i = 0usize; while i < raw.len() {
                 let next = scan_clean_quoted(raw, i); if next > i { on_slice(&raw[i..next])?; }
@@ -266,6 +266,7 @@ compact_items! {
                 [b'u', b'=', d @ b'0'..=b'7', b',', b' ', b'i', b'=', b'?', b @ (b'0' | b'1')] => { (self.urgency, self.incremental) = (d - b'0', *b == b'1'); Some(()) }
                 _ => self.parse_into_slow(input), } }
         #[doc = "Parses an RFC 9218 §4 Structured Fields Dictionary (`Priority` header or `PRIORITY_UPDATE` payload) in a single O(n) pass."] #[inline] pub fn parse(input: &[u8]) -> Option<Self> { let mut out = Self::DEFAULT; out.parse_into(input)?; Some(out) }
+        #[doc = "Merges an additional RFC 9218 `Priority` header or `PRIORITY_UPDATE` payload into `self` in place, returning `None` without modifying `self` if `input` is malformed."] #[inline] pub fn merge(&mut self, input: &[u8]) -> Option<()> { let mut next = *self; next.parse_into(input)?; *self = next; Some(()) }
         #[doc = "Parses multiple `Priority` header field values in order per RFC 9110 §5.3 / RFC 9651 §4.2."] #[inline] pub fn parse_headers<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Option<Self> { let mut out = Self::DEFAULT; for v in values { out.parse_into(v)?; } Some(out) }
         #[doc = "Parses multiple `Priority` header field values in order, falling back to [`Self::DEFAULT`] if any value is malformed."] #[inline] pub fn parse_headers_or_default<'a, I: IntoIterator<Item = &'a [u8]>>(values: I) -> Self { Self::parse_headers(values).unwrap_or_default() }
         #[doc = "Alias for [`Self::parse`] matching HTTP/2 `StreamPriority::try_parse`."] #[inline] pub fn try_parse(input: &[u8]) -> Option<Self> { Self::parse(input) }

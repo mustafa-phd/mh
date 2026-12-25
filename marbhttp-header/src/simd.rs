@@ -53,7 +53,7 @@ def_items! {
         // SAFETY: `sl.is_ascii()` guarantees valid UTF-8.
         unsafe { core::str::from_utf8_unchecked(sl) } } else { "" } }
     #[inline(always)] pub(crate) fn eq_ci(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && name_eq_ci_unchecked(a, b) }
-    #[inline(always)] pub(crate) const fn is_qdtext(c: u8) -> bool { c == b'\t' || (c >= 0x20 && c != 0x7f) }
+    #[inline(always)] pub(crate) const fn is_qdtext(c: u8) -> bool { !marbhttp_header_secure::_swar::is_ctl_byte(c) }
     #[inline(always)] pub(crate) fn fold_byte(b: u8) -> (u8, u8) { if b.is_ascii_alphabetic() { (0x20, b | 0x20) } else { (0, b) } }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn parse_range_spec_wide(input: &[u8], base: usize, d1: usize, after: usize, n1: usize, n2: usize) -> Option<crate::range::ByteRangeSpec> {
         use crate::range::{swar_dec4_le, swar_dec8_le, ByteRangeSpec};
@@ -811,7 +811,7 @@ def_items! {
     #[inline] fn build_header_index_swar(buf: &[u8], mut pos: usize, he: usize, mut slot: usize, mut idx: marbhttp_header_secure::HeaderIndex) -> marbhttp_header_secure::HeaderIndex {
         while pos < he { let (at, is_colon) = find_colon_or_eol_swar_slice(buf, pos, he); let le = if is_colon { if let Some(kh) = marbhttp_header_secure::classify_known_header(&buf[pos..at]) { idx.record_slot(kh, slot); } slot += 1; find_eol_swar(buf, at + 1, he) } else { at }; pos = advance_eol_idx(buf, le, he); }
         idx }
-    cfg_tier!(avx2 #[cold] #[inline(never)] fn flush_index_batch(buf: &[u8], batch: &[MaybeUninit<(u32, u16, u16)>], idx: &mut marbhttp_header_secure::HeaderIndex) { for e in batch {
+    cfg_tier!(avx2 #[inline] fn flush_index_batch(buf: &[u8], batch: &[MaybeUninit<(u32, u16, u16)>], idx: &mut marbhttp_header_secure::HeaderIndex) { for e in batch {
         // SAFETY: caller only passes initialized prefix of `batch`.
         let (off, len, slot) = unsafe { e.assume_init() }; if let Some(kh) = marbhttp_header_secure::classify_known_header(&buf[off as usize..off as usize + len as usize]) { idx.record_slot(kh, slot as usize); } } });
     // SAFETY: caller verified AVX2+BMI1+BMI2 support and `he - hs >= 32` with `he <= buf.len()`.
@@ -828,7 +828,7 @@ def_items! {
                 if (2..=32).contains(&nlen) && slot <= u16::MAX as usize { if bn == 64 { flush_index_batch(buf, &batch, &mut idx); bn = 0; } batch[bn].write((pos as u32, nlen as u16, slot as u16)); bn += 1; }
                 slot += 1; let mut ep = at + 1; loop { if ep >= he { break he; } else if ep >= bs + 32 { refill!(ep); } let m = em >> (ep - bs); if m != 0 { break ep + m.trailing_zeros() as usize; } ep = bs + 32; }
             } else { at }; pos = advance_eol_idx(buf, le, he); }
-        for e in &batch[..bn] { let (off, len, s) = e.assume_init(); if let Some(kh) = marbhttp_header_secure::classify_known_header(&buf[off as usize..off as usize + len as usize]) { idx.record_slot(kh, s as usize); } } idx
+        flush_index_batch(buf, &batch[..bn], &mut idx); idx
     });
     #[inline] pub(crate) fn build_header_index_simd(buf: &[u8], hs: usize, he: usize) -> marbhttp_header_secure::HeaderIndex {
         if hs >= he || he > buf.len() { return marbhttp_header_secure::HeaderIndex::empty(); }
@@ -975,10 +975,6 @@ def_items! {
             if rb == 0 { scan_ipv6_tail_sse2(ps, start, off, col, bad, shift)? } else { (rb, col, bad) } };
         #[cfg(not(target_feature = "avx2"))] let (rb, col, bad) = scan_ipv6_tail_sse2(ps, start, start, 0, 0, 0)?;
         let n = rb.trailing_zeros() as usize; marbhttp_header_secure::uri::_ipv6_masks_valid(n, col, bad).then_some(start + n) }
-    #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn parse_port_slow(ps: &[u8], p: usize) -> Option<(Option<u16>, usize)> {
-        let (len, mut i, mut acc) = (ps.len(), p + 1, 0u32); let end = len.min(p + 6);
-        while i < end { let d = ps[i].wrapping_sub(b'0'); if d > 9 { break; } acc = acc * 10 + d as u32; i += 1; }
-        (acc <= 65535 && (i >= len || matches!(ps[i], b'/' | b'?'))).then_some((if i == p + 1 { None } else { Some(acc as u16) }, i)) }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn scan_long_host_sse2(ps: &[u8], a_start: usize, dm: u32) -> Option<usize> {
         let len = ps.len(); if (dm & 1) != 0 || (dm & (dm >> 1)) != 0 { return None; }
         let (mut off, mut prev_dot, mut last_dot) = (a_start + 16, (dm >> 15) != 0, (dm != 0).then(|| 31 - dm.leading_zeros() as usize));
@@ -1001,9 +997,8 @@ def_items! {
         let (host_len, kind) = if ps[a_start] == b'[' { (scan_ipv6_sse2(ps, a_start + 1)? - a_start + 1, HostKind::Ipv6) } else { let (bh, dm) = host16_sse2(ps, a_start); let hlen = if bh != 0 { let h = bh.trailing_zeros() as usize; if h == 0 || !host_short_check(ps, a_start, h, 0, dm & ((1u32 << h) - 1)) { return None; } h } else { scan_long_host_sse2(ps, a_start, dm)? }; (hlen, HostKind::RegName) };
         let (mut p, mut port, mut delim_ok) = (a_start + host_len, None, false);
         if p < len && ps[p] == b':' {
-            let mut fast_port = false;
-            if p + 8 <= len { let d4 = read_le_u32(ps, p + 1); if matches!(ps[p + 5], b'/' | b'?') && ((d4.wrapping_sub(0x3030_3030) | 0x3939_3939u32.wrapping_sub(d4)) & 0x8080_8080) == 0 { (p, port, fast_port) = (p + 5, Some(crate::range::swar_dec4_le(d4 & 0x0f0f_0f0f) as u16), true); } }
-            if !fast_port { (port, p) = parse_port_slow(ps, p)?; } delim_ok = true;
+            let (pt, np) = marbhttp_header_secure::uri::_parse_port_tail(ps, p + 1, true)?;
+            (port, p, delim_ok) = (pt, np, true);
         } let pq = if p == len { None } else if delim_ok || matches!(ps[p], b'/' | b'?') {
             #[cfg(target_feature = "avx2")]
             if let Some((bm_all, qm_all)) = pq_tail32 && len - p <= 32 { let sh = 32 - (len - p); if (bm_all >> sh) != 0 { return None; } let qm = qm_all >> sh; Some(marbhttp_header_secure::uri::_make_pq(base_off + p as u32, len - p, (qm != 0).then(|| qm.trailing_zeros() as usize))) }

@@ -1,8 +1,6 @@
 #[cfg(feature = "alloc")]
 pub use crate::arena::*;
-#[cfg(feature = "alloc")]
-use crate::bail_if;
-use crate::{compact_items, doc_enum, huffman, impl_error_display, pub_consts, sink::write_atomic, ByteSink, SinkOverflow, SliceSink};
+use crate::{bail_if, compact_items, doc_enum, huffman, impl_error_display, pub_consts, read_le_u32, read_le_u64, sink::write_atomic, ByteSink, SinkOverflow, SliceSink};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
@@ -87,7 +85,7 @@ compact_items! {
             let (ph, pr) = (first_byte_prefix | h_bit_mask, first_byte_prefix);
             match input.len() { ..=28 => encode_string_prefixed_vec_stack::<32>(input, ph, pr, out), 29..=60 => encode_string_prefixed_vec_stack::<64>(input, ph, pr, out), 61..=124 => encode_string_prefixed_vec_stack::<128>(input, ph, pr, out), _ => encode_string_prefixed_vec_stack::<132>(input, ph, pr, out) } return;
         } let _ = encode_string_prefixed(input, prefix_bits, h_bit_mask, first_byte_prefix, use_huffman, out); }
-    #[cfg(feature = "alloc")] #[inline(always)] pub(crate) fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
+    #[doc = "Splits an RFC 7541/9204 prefixed string from `buf`, returning `(payload, bytes_consumed, is_huffman)`."] #[doc(hidden)] #[inline(always)] pub fn split_prefixed_string(buf: &[u8], prefix_bits: u8, h_bit_mask: u8) -> Result<(&[u8], usize, bool), StringCodecError> {
         bail_if!(prefix_bits == 0 || prefix_bits > 8, StringCodecError::IntegerOverflow); let &first = buf.first().ok_or(StringCodecError::Incomplete)?;
         let (is_huff, mask) = ((first & h_bit_mask) != 0, ((1u16 << prefix_bits) - 1) as u8); let low = first & mask; let (len, int_len) = if low < mask {
             let end = 1 + (low as usize); bail_if!(buf.len() < end, StringCodecError::Incomplete); return Ok((&buf[1..end], end, is_huff));
@@ -110,10 +108,16 @@ compact_items! {
         if nl > 0 { h ^= ((name[0] as u64) << 32) ^ ((name[nl - 1] as u64) << 40); }
         if vl > 0 { h ^= ((value[0] as u64) << 48) ^ ((value[vl - 1] as u64) << 56); if vl >= 4 { h ^= u32::from_le_bytes([value[0], value[1], value[vl - 2], value[vl - 1]]) as u64; } }
         let m = h.wrapping_mul(0x9e37_79b9_7f4a_7c15); m ^ (m >> 32) }
+    #[doc = "SWAR-accelerated byte-slice equality check for equal-length slices."] #[doc(hidden)] #[inline(always)] pub fn eq_bytes_swar(a: &[u8], b: &[u8]) -> bool {
+        let len = a.len(); if len != b.len() { return false; }
+        if len >= 8 {
+            let mut i = 0usize; while i + 8 <= len { if read_le_u64(a, i) != read_le_u64(b, i) { return false; } i += 8; }
+            read_le_u64(a, len - 8) == read_le_u64(b, len - 8)
+        } else if len >= 4 { read_le_u32(a, 0) == read_le_u32(b, 0) && read_le_u32(a, len - 4) == read_le_u32(b, len - 4) } else { a == b } }
     #[cold] #[inline(never)] fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
         let len = src.len();
         if len <= 64 { dst[..32].copy_from_slice(&src[..32]); dst[len - 32..len].copy_from_slice(&src[len - 32..len]); } else { dst[..len].copy_from_slice(src); } }
-    #[inline(always)] pub(crate) fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
+    #[doc = "Copies `src` into `dst` using branchless overlapping short copies for lengths up to 32 bytes."] #[doc(hidden)] #[inline(always)] pub fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
         let len = src.len(); if len <= 16 {
             if len >= 8 { dst[..8].copy_from_slice(&src[..8]); dst[len - 8..len].copy_from_slice(&src[len - 8..len]); }
             else if len >= 4 { dst[..4].copy_from_slice(&src[..4]); dst[len - 4..len].copy_from_slice(&src[len - 4..len]); }

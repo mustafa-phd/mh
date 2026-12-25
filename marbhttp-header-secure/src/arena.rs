@@ -134,6 +134,18 @@ compact_items! {
         #[inline] fn evict_entries_to(&mut self, limit: usize) { let (entries, mut head, mut count, mut size, mut dropped) = (self.entries.as_slice(), self.head, self.count, self.size, self.dropped); let mask = entries.len().wrapping_sub(1); while size > limit && count > 0 { let old = entries[head]; (head, count, size, dropped) = (head.wrapping_add(1) & mask, count - 1, size - old.size(), dropped + 1); } (self.head, self.count, self.size, self.dropped) = (head, count, size, dropped); }
         /// Evicts oldest entries until `self.size <= limit`, resetting the arena write cursor if empty.
         #[inline] pub fn evict_to(&mut self, limit: usize) { self.evict_entries_to(limit); if self.count == 0 { (self.data_len, self.head) = (0, 0); } }
+        /// Fallibly validates oldest-to-newest entries via `can_evict(abs_idx, &meta)` before committing eviction to `limit`.
+        #[inline] pub fn try_evict_to<E>(&mut self, limit: usize, mut can_evict: impl FnMut(u64, &M) -> Result<bool, E>) -> Result<bool, E> {
+            let (entries, mut head, mut count, mut size, mut dropped) = (self.entries.as_slice(), self.head, self.count, self.size, self.dropped);
+            let mask = entries.len().wrapping_sub(1);
+            while size > limit && count > 0 {
+                let old = entries[head];
+                if !can_evict(dropped, &old.meta)? { return Ok(false); }
+                (head, count, size, dropped) = (head.wrapping_add(1) & mask, count - 1, size - old.size(), dropped + 1);
+            }
+            (self.head, self.count, self.size, self.dropped) = (head, count, size, dropped);
+            if self.count == 0 { (self.data_len, self.head) = (0, 0); }
+            Ok(true) }
         #[inline] fn push_entry(&mut self, off: u32, name_len: usize, val_len: usize, entry_size: usize, meta: M) -> u64 {
             if self.count == self.entries.len() { self.grow_entries(); } let slot = self.head.wrapping_add(self.count) & (self.entries.len() - 1);
             self.entries[slot] = ArenaEntry { off, name_len: name_len as u32, val_len: val_len as u32, meta };
@@ -177,7 +189,7 @@ compact_items! {
         #[doc = "Inserts `tag` (non-zero, e.g. `abs_idx + 1`) into the 2-way bucket selected by `hash`."] #[inline(always)] pub fn insert(&mut self, hash: usize, tag: u64) { if self.buckets.is_empty() { self.buckets.resize(self.bucket_count, [0, 0]); } let b = hash & (self.bucket_count - 1); self.buckets[b] = [tag, self.buckets[b][0]]; }
         #[doc = "Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty)."] #[inline(always)] pub fn get(&self, hash: usize) -> [u64; 2] { if self.buckets.is_empty() { [0, 0] } else { self.buckets[hash & (self.bucket_count - 1)] } } }
     #[inline(always)] const fn splitmix64(mut x: u64) -> u64 { x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
-    #[cold] #[inline(never)] fn next_intmap_seed() -> u64 {
+    #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables."] #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
         use core::sync::atomic::Ordering; let prev = INTMAP_SEED.load(Ordering::Relaxed);
         if prev == 0 {
             let entropy = 0x243f_6a88_85a3_08d3u64 ^ ((&prev as *const u64 as usize) as u64);
