@@ -19,8 +19,22 @@ macro_rules! define_builder_struct {
     };
     (@val $field:ident) => { $field }; (@val $field:ident, $val:expr) => { $val };
 }
-#[inline(always)] const fn clamp_varint_u64(v: u64) -> u64 { if v > MAX_VARINT { MAX_VARINT } else { v } }
-#[inline(always)] const fn clamp_varint_usize(v: usize) -> usize { if (v as u64) > MAX_VARINT { MAX_VARINT as usize } else { v } }
+#[inline(always)]
+const fn clamp_varint_u64(v: u64) -> u64 {
+    if v > MAX_VARINT {
+        MAX_VARINT
+    } else {
+        v
+    }
+}
+#[inline(always)]
+const fn clamp_varint_usize(v: usize) -> usize {
+    if (v as u64) > MAX_VARINT {
+        MAX_VARINT as usize
+    } else {
+        v
+    }
+}
 
 define_builder_struct! {
     "Security-hardened configuration for an [`H3Connection`].", "Creates a fail-closed HTTP/3 configuration with RFC 9114/9204 defaults and DoS guards.",
@@ -37,7 +51,20 @@ define_builder_struct! {
         grease: bool = false, with_grease, "Whether to emit an RFC 9114 §7.2.8 GREASE setting and GREASE frame on the local Control stream (default `false`).";
     }
 }
-impl H3Config { #[doc = "Creates a strict RFC 9114/9204 HTTP/3 configuration disabling `0-RTT` early data (`ZeroRttPolicy::Disabled`)."] pub const fn strict() -> Self { Self::new().with_zero_rtt_policy(ZeroRttPolicy::Disabled) } #[doc = "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`); defaults `webtransport_max_sessions` to `64` if still `0`."] pub const fn with_enable_webtransport(mut self, enable_webtransport: bool) -> Self { self.enable_webtransport = enable_webtransport; if enable_webtransport && self.webtransport_max_sessions == 0 { self.webtransport_max_sessions = 64; } self } }
+impl H3Config {
+    #[doc = "Creates a strict RFC 9114/9204 HTTP/3 configuration disabling `0-RTT` early data (`ZeroRttPolicy::Disabled`)."]
+    pub const fn strict() -> Self {
+        Self::new().with_zero_rtt_policy(ZeroRttPolicy::Disabled)
+    }
+    #[doc = "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`); defaults `webtransport_max_sessions` to `64` if still `0`."]
+    pub const fn with_enable_webtransport(mut self, enable_webtransport: bool) -> Self {
+        self.enable_webtransport = enable_webtransport;
+        if enable_webtransport && self.webtransport_max_sessions == 0 {
+            self.webtransport_max_sessions = 64;
+        }
+        self
+    }
+}
 define_builder_struct! {
     "Peer-advertised HTTP/3 `SETTINGS` values.", "Creates default peer HTTP/3 `SETTINGS` values (`0` / `None` / `false`).",
     #[derive(Hash)] pub struct PeerSettings {

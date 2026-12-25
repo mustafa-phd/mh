@@ -1,19 +1,20 @@
 //! Cohesive internal state registries for [`crate::conn::H3Connection`]: [`PriorityTable`] and [`StreamRegistry`].
 
 compact_items! {
-    use alloc::{collections::VecDeque, vec::Vec}; use marbhttp_header_secure::binary_http::{BodyTracker, IntMap, IntSet, IntrusiveLink, IntrusiveList};
+    use alloc::{collections::VecDeque, vec::Vec}; use marbhttp_header_secure::binary_http::{BodyTracker, BoundedIdSet, IntMap, IntSet, IntrusiveLink, IntrusiveList};
     use crate::{conn::H3Role, error::H3Error, frame::{CapsuleReader, H3Priority, H3Setting}, qpack::{QpackDecoder, QpackDecoderInstruction}, quic::EncryptionLevel, validate::RequestMethod};
-    #[derive(Clone, Debug, Default)] pub(crate) struct BoundedPushIdSet { contiguous_below: u64, above: IntSet, order: VecDeque<u64> }
+    #[derive(Clone, Debug, Default)] pub(crate) struct BoundedPushIdSet { contiguous_below: u64, above: BoundedIdSet }
     impl BoundedPushIdSet {
         #[inline] pub(crate) fn contains(&self, id: u64) -> bool { id < self.contiguous_below || self.above.contains(id) }
         #[inline] pub(crate) fn len(&self) -> usize { self.above.len() }
         #[inline] pub(crate) fn insert(&mut self, id: u64, cap: usize) {
-            if id < self.contiguous_below || !self.above.insert(id) { return; }
-            while self.above.remove(self.contiguous_below) { self.contiguous_below = self.contiguous_below.saturating_add(1); }
-            if id >= self.contiguous_below { self.order.push_back(id); }
-            let cap = cap.max(1);
-            while self.above.len() > cap { let Some(old) = self.order.pop_front() else { break }; if old >= self.contiguous_below { self.above.remove(old); } }
-            if self.order.len() > cap.saturating_mul(2) { let cb = self.contiguous_below; self.order.retain(|&x| x >= cb && self.above.contains(x)); }
+            if id < self.contiguous_below { return; }
+            if id == self.contiguous_below {
+                self.contiguous_below = self.contiguous_below.saturating_add(1);
+                while self.contiguous_below < u64::MAX && self.above.contains(self.contiguous_below) { self.contiguous_below += 1; }
+                return;
+            }
+            self.above.insert(id, cap.max(1));
         }
     }
     #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) headers_received: bool, pub(crate) awaiting_final_response: bool, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) informational_count: u32, pub(crate) body: BodyTracker }

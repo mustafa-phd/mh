@@ -1,21 +1,28 @@
 # `marbhttp-h3`
 
-Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet-header & encryption-level state-machine crate with an optional `tokio-quiche` transport adapter (not a full standalone QUIC transport/TLS stack), integrated with `marbhttp-header` and `marbhttp-header-secure`.
+Zero-external-runtime-dependency, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` HTTP/3 (RFC 9114) framing, QPACK (RFC 9204), Extended CONNECT (RFC 9220), and QUIC packet-header & encryption-level state-machine crate with an optional `tokio-quiche` transport adapter (not a full standalone QUIC transport/TLS stack), integrated with `marbhttp-header-secure`.
 
 ## Architecture
 
 - **`varint`**: RFC 9000 §16 QUIC variable-length integer (`u64` up to `2^62 - 1`) decoder (standard + minimal-length) and encoder.
 - **`quic`**: Full QUIC Long Header (`Initial`, `0-RTT`, `Handshake`, `Retry`, `VersionNegotiation`) and Short Header (`1-RTT`) codecs, `StatelessReset` detector, `CONNECTION_CLOSE` (`0x1c`/`0x1d`) codec, and `QuicLifecycle` state machine (1200B client Initial check, verified-token 3x anti-amplification budget, `h3` ALPN negotiation, `0-RTT` replay guard, key-phase tracking, and connection migration hooks).
-- **`frame`**: RFC 9114 HTTP/3 frame header & typed frame codec (`parse_h3_frame`, `encode_h3_frame`), `SETTINGS` iterator (`H3SettingsIter`, `encode_h3_settings`), RFC 9218 `PRIORITY_UPDATE` (`H3Priority`, `H3Frame::PriorityUpdateRequest`, `H3Frame::PriorityUpdatePush`), RFC 9297 HTTP/3 Datagrams (`decode_h3_datagram`, `encode_h3_datagram`), unidirectional stream types (`UniStreamType`), and strict rejection of reserved HTTP/2 frame/setting IDs. All wire encoders accept `ByteSink` (re-exported alongside `SliceSink` for fixed-buffer encoding).
+- **`frame`**: RFC 9114 HTTP/3 frame header & typed frame codec (`parse_h3_frame`, `encode_h3_frame`), `SETTINGS` iterator (`H3SettingsIter`, `encode_h3_settings`), RFC 9412 `ORIGIN` (`H3OriginIter`, `encode_h3_origin`), RFC 9218 `PRIORITY_UPDATE` (`H3Priority`, `H3Frame::PriorityUpdateRequest`, `H3Frame::PriorityUpdatePush`), RFC 9297 HTTP/3 Datagrams (`decode_h3_datagram`, `encode_h3_datagram`) & Capsules (`Capsule`, `CapsuleReader`, `decode_capsule`, `encode_capsule`), unidirectional stream types (`UniStreamType`), and strict rejection of reserved HTTP/2 frame/setting IDs. All wire encoders accept `ByteSink` (re-exported alongside `SliceSink`, `SinkOverflow`, `ExtensiblePriority`, `Header`, `Span`, `SecureConfig`, `SecureError`, and `H3Framing`).
 - **`qpack` & `huffman`**: Complete 99-entry RFC 9204 Appendix A static table, contiguous flat-arena dynamic table with capacity/blocked-stream bounds, encoder/decoder stream instruction codecs, 13-bit 2-symbol Huffman codec, and zero-per-header-alloc `QpackScratch`.
-- **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection) and `marbhttp-header` (HTTP/1.1 wire bridge via `write_http1` / `to_verified_http1`), supporting:
+- **`validate` & `conn`**: End-to-end integration with `marbhttp-header-secure` (`SecureConfig`, CWE-444/CWE-113 smuggling protection) and HTTP/1.1 wire bridge (`write_http1` / `to_verified_http1`), supporting:
   - **Server & client roles** (`H3Role::Server` via `H3Connection::new` / `new_established`, and `H3Role::Client` via `H3Connection::new_client` / `new_client_established`, with `H3Config::strict()` and `peer_settings_received()`).
   - **`1xx` informational responses** (`H3Event::InformationalResponse` followed by final `H3Event::Response` on client streams).
-  - **Extended CONNECT (RFC 9220) & WebTransport**: opt-in via `H3Config::new().with_enable_connect_protocol(true)` / `with_enable_webtransport(true)`, advertising `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) and WebTransport settings, unidirectional/bidirectional WebTransport stream headers (`UniStreamType::WebTransport`, `WebTransportBidiHeader`), and session datagrams/capsules (`Capsule`, `decode_capsule`, `encode_capsule`).
-  - **Server Push (RFC 9114 §4.6)**: `PUSH_PROMISE` / `MAX_PUSH_ID` / `CANCEL_PUSH` frame handling (`H3Event::{PushPromise, MaxPushId, CancelPush}`), push stream validation (`UniStreamType::Push`), and bounded push ID tracking.
+  - **Extended CONNECT (RFC 9220) & WebTransport**: opt-in via `H3Config::new().with_enable_connect_protocol(true)` / `with_enable_webtransport(true)`, advertising `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) and WebTransport settings, unidirectional/bidirectional WebTransport stream headers (`UniStreamType::WebTransport`, `encode_webtransport_uni_header` / `decode_webtransport_uni_header`, `encode_webtransport_bidi_header` / `decode_webtransport_bidi_header`), and session datagrams/capsules (`Capsule`, `CapsuleReader`, `decode_capsule`, `encode_capsule`).
+  - **Server Push (RFC 9114 §4.6)**: `PUSH_PROMISE` / `MAX_PUSH_ID` / `CANCEL_PUSH` frame handling (`H3Event::{PushPromise, MaxPushId, CancelPush}`), push stream validation (`UniStreamType::Push`), and bounded push ID tracking (`BoundedIdSet` + sequential watermark compaction).
   - **Extensible Priorities (RFC 9218), Datagrams (RFC 9297), `ORIGIN` (RFC 9412), & two-phase `GOAWAY` (RFC 9114 §5.2)**: `encode_priority_update` / `stream_priority`, `feed_datagram`, `send_origin` / `encode_origin` (`H3Event::Origin`), and `encode_graceful_goaway_initial` / `encode_graceful_goaway_final`.
   - Strict post-trailer and `content-length` / `max_body` enforcement, QPACK blocked-stream queueing (`poll_unblocked`), and leak-free concurrent stream tracking.
-- **`transport`**: Zero-dependency `QuicTransport` trait and `H3TransportDriver` adapter with bounded unidirectional stream tracking, fragmented frame/instruction reassembly, automatic QPACK decoder-stream flushing, and high-level `send_request` / `send_response` / `send_headers` / `send_data` / `send_trailers` / `send_goaway` / `send_graceful_goaway_initial` / `send_graceful_goaway_final` / `send_priority_update` / `send_datagram` / `reset_stream` helpers.
+- **`transport`**: Zero-dependency `QuicTransport` trait and `H3TransportDriver` adapter with bounded unidirectional stream tracking, fragmented frame/instruction reassembly, automatic QPACK decoder-stream flushing, and high-level `send_request` / `send_response` / `send_headers` / `send_data` / `send_data_partial` / `send_trailers` / `send_goaway` / `send_graceful_goaway_initial` / `send_graceful_goaway_final` / `send_priority_update` / `send_origin` / `send_datagram` / `send_capsule` / `open_webtransport_uni_stream` / `open_webtransport_bidi_stream` / `reset_stream` helpers.
+
+## Features
+
+- `default = ["std"]`
+- `alloc`: Explicit `alloc`-only feature for `#![no_std]` targets with an allocator (matching `marbhttp-h2`, `marbhttp-header`, and `marbhttp-body`).
+- `std`: Enables `alloc` and `marbhttp-header-secure/std`.
+- `tokio-quiche`: Opt-in `TokioQuicheTransport` adapter wrapping `&mut tokio_quiche::quic::QuicheConnection` (enables `std`; requires BoringSSL build tools `cmake`, `clang`, `perl`, `go`).
 
 ## Quickstart
 
@@ -109,6 +116,17 @@ Then wrap your `&mut tokio_quiche::quic::QuicheConnection` in `TokioQuicheTransp
 1. Wrap your `H3Connection` in `H3TransportDriver::new(conn)`.
 2. In your `ApplicationOverQuic::process_reads`, call `TokioQuicheTransport::new(qconn).poll_readable(&mut driver, &mut scratch, |ev, conn| { ... })` for O(1) unidirectional/bidirectional stream dispatch.
 3. Emit requests/responses via `driver.send_request(&mut TokioQuicheTransport::new(qconn), ...)` / `send_response` and flush backpressured writes via `driver.flush_pending(&mut TokioQuicheTransport::new(qconn))`.
+
+## Verification
+
+```bash
+cargo test -p marbhttp-h3
+cargo test --no-default-features -p marbhttp-h3
+cargo test --no-default-features --features alloc -p marbhttp-h3
+cargo test --features tokio-quiche -p marbhttp-h3
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p marbhttp-h3
+RUSTFLAGS="-C target-cpu=native" cargo test --release -p marbhttp-h3
+```
 
 ## License
 
