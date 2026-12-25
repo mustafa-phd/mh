@@ -10,7 +10,7 @@ macro_rules! define_secure_config { ($($field:ident: $ty:ty = $def:expr, $with:i
         $(#[doc = $doc] pub const fn $with(mut self, $field: $ty) -> Self { self.$field = $field; self })*
     } impl_default!(SecureConfig => Self::new()); }; }
 macro_rules! define_secure_error { ($($var:ident => $doc:literal, $msg:literal;)*) => {
-    #[doc = "Granular rejection error from secure HTTP/1.x head validation."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SecureError { #[doc = "Underlying HTTP syntax or span error."] Parse(ParseError), $(#[doc = $doc] $var,)* }
+    #[doc = "Granular rejection error from secure HTTP/1.x head validation."] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SecureError { #[doc = "Underlying HTTP syntax or span error."] Parse(ParseError), $(#[doc = $doc] $var,)* }
     impl core::fmt::Display for SecureError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match self { Self::Parse(e) => core::fmt::Display::fmt(e, f), $(Self::$var => f.write_str($msg),)* } } }
     impl core::error::Error for SecureError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { if let Self::Parse(e) = self { Some(e) } else { None } } } }; }
 
@@ -59,7 +59,7 @@ compact_items! {
             connection: ConnectionSignals => "Observed `Connection` header signals.";
         } }
     doc_enum! { /// Syntax-parse failure, mirroring `marbhttp-header::Error`.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ParseError { Invalid => "Input violates HTTP/1.x syntax or contains invalid spans."; } }
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ParseError { Invalid => "Input violates HTTP/1.x syntax or contains invalid spans."; } }
     doc_enum! { /// Result of `parse_request_secure`.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SecureStatus { Complete(SecureOutcome) => "Complete validated request head."; Partial => "More bytes are needed before the request head is complete."; } }
     doc_enum! { /// Result of `parse_response_secure`.

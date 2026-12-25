@@ -138,4 +138,53 @@ compact_items! {
         sink.clear(); append_x_forwarded_for(Some(b"   "), b"10.0.0.1", &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"10.0.0.1");
         sink.clear(); append_via(Some(b" \t "), &via_hop, &mut sink).unwrap(); assert_eq!(sink.as_slice(), b"HTTP/2 edge1");
     }
+    #[test] fn wave24a_decode_basic_into_zeroes_output_on_error() {
+        let mut out = [0xAAu8; 32];
+        assert_eq!(decode_basic_into(b"dXNlcjpwYXNzBw==", &mut out), Err(AuthError::InvalidControlByte));
+        assert!(out[..10].iter().all(|&b| b == 0));
+        let mut out2 = [0xBBu8; 32];
+        assert_eq!(decode_basic_into(b"bm9jb2xvbg==", &mut out2), Err(AuthError::MissingColon));
+        assert!(out2[..7].iter().all(|&b| b == 0));
+        let mut out3 = [0u8; 32];
+        let creds = decode_basic_into(b"QWxhZGRpbjpvcGVuIHNlc2FtZQ==", &mut out3).unwrap();
+        assert_eq!((creds.user_id, creds.password), (b"Aladdin".as_slice(), b"open sesame".as_slice()));
+    }
+    #[test] fn wave24a_challenge_iter_lazy_ctl_and_precedence() {
+        let mut it = parse_challenges(b"Basic realm=\"ok\", Bearer error=\"bad\x01\"");
+        assert!(it.next().unwrap().is_ok());
+        assert_eq!((it.next(), it.next()), (Some(Err(AuthError::InvalidControlByte)), None));
+    }
+    #[test] fn forwarded_uppercase_and_mixed_case_unknown() {
+        for raw in [b"for=UNKNOWN".as_slice(), b"for=Unknown", b"for=uNkNoWn", b"for=\"UNKNOWN\""] {
+            let el = parse_forwarded(raw).next().unwrap().unwrap();
+            assert_eq!((el.for_node.unwrap().id, el.for_node.unwrap().port), (NodeId::Unknown, None), "raw={raw:?}");
+        }
+        let with_port = parse_forwarded(b"by=\"UNKNOWN:8080\";for=\"Unknown:_obf\";proto=https;host=example.com").next().unwrap().unwrap();
+        assert_eq!((with_port.by.unwrap().id, with_port.by.unwrap().port, with_port.for_node.unwrap().id, with_port.for_node.unwrap().port), (NodeId::Unknown, Some(NodePort::Numeric(8080)), NodeId::Unknown, Some(NodePort::Obfuscated(b"_obf"))));
+        let mut buf = [0u8; 128]; let mut sink = SliceSink::new(&mut buf);
+        with_port.encode(&mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"by=\"unknown:8080\";for=\"unknown:_obf\";host=example.com;proto=https");
+    }
+    #[test] fn rsplit_byte_swar_no_adjacent_borrow_false_split() {
+        for bad in [b"192.0.2.1,-10.0.0.1".as_slice(), b"192.0.2.10,-10.0.0.1", b"192.0.2.100,-10.0.0.1", b"203.0.113.195, 70.41.3.18,-10.0.0.1", b"1.1.1.1,-2.2.2.2, 3.3.3.3", b"12.34.56.78,-9.8.7.6", b"123.45.67.89,-1.2.3.4", b"10.0.0.1, 10.0.0.2,-10.0.0.3"] {
+            assert_eq!((resolve_x_forwarded_for_client(bad, 0), resolve_x_forwarded_for_client(bad, 1)), (Err(ForwardedError::InvalidNode), Err(ForwardedError::InvalidNode)));
+        }
+        for (skip, exp) in [(0, Some(b"150.172.238.178".as_slice())), (1, Some(b"70.41.3.18")), (2, Some(b"203.0.113.195")), (3, None)] {
+            assert_eq!(resolve_x_forwarded_for_client(b"203.0.113.195, 70.41.3.18, 150.172.238.178", skip), Ok(exp));
+        }
+    }
+    #[cfg(feature = "alloc")] #[test] fn forwarded_xff_via_swar_and_round_trip() {
+        let xff = b"203.0.113.195, 2001:db8::1, [2001:db8:85a3::8a2e:370:7334], 70.41.3.18, ::1";
+        assert_eq!((parse_x_forwarded_for(xff).map(Result::unwrap).collect::<Vec<_>>(), resolve_x_forwarded_for_client(b"192.0.2.1,-bad-ip", 0)), (vec![b"203.0.113.195".as_slice(), b"2001:db8::1", b"[2001:db8:85a3::8a2e:370:7334]", b"70.41.3.18", b"::1"], Err(ForwardedError::InvalidNode)));
+        for (i, exp) in [(0, Some(b"::1".as_slice())), (2, Some(b"[2001:db8:85a3::8a2e:370:7334]")), (4, Some(b"203.0.113.195")), (5, None)] { assert_eq!(resolve_x_forwarded_for_client(xff, i).unwrap(), exp); }
+        let mut el = ForwardedElement::empty(); el.for_node = Some(Node { id: NodeId::Ipv6(b"2001:db8::1"), port: Some(NodePort::Numeric(4711)) }); el.by = Some(Node { id: NodeId::Obfuscated(b"_edge-01"), port: None }); el.host = Some(b"api.example.com:8443"); el.proto = Some(b"https");
+        el.push_extension(b"x-trace", b"prefix_01234567\"quoted\\slash_89abcdef").unwrap();
+        let (mut buf, mut out) = (Vec::new(), Vec::new()); el.encode(&mut buf).unwrap();
+        let parsed = parse_forwarded(&buf).next().unwrap().unwrap();
+        assert_eq!((parsed.for_node, parsed.by, parsed.host, parsed.proto), (el.for_node, el.by, el.host, el.proto));
+        let hop = ViaHop { protocol_name: Some(b"HTTP"), protocol_version: b"2", received_by: b"[::1]:8080", comment: Some(b"(edge (v2))") };
+        assert!(append_forwarded(Some(b"for=192.0.2.1;x=\"\x80\""), &el, &mut out).is_err() && out.is_empty() && append_via(Some(b"1.1 proxy (\x80)"), &hop, &mut out).is_err() && out.is_empty());
+        append_via(Some(b"1.1 edge-a.example.com:8080, 1.1 pseudonym_01"), &hop, &mut out).unwrap();
+        let via_hops: Vec<_> = parse_via(&out).map(Result::unwrap).collect(); assert_eq!((via_hops.len(), via_hops[2]), (3, hop));
+    }
 }

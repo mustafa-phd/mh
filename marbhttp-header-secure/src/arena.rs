@@ -14,7 +14,7 @@ compact_items! {
     pub(crate) const INTMAP_EMPTY: u64 = u64::MAX;
     impl_default!(FieldBlock => Self::new());
     /// Mutable references to the inline storage of a [`FieldBlock`] when unspilled.
-    pub struct FieldBlockInlineParts<'a> { #[doc = "Inline backing byte buffer (including 32-byte tail padding)."] pub buf: &'a mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], #[doc = "Current used byte length in `buf`."] pub buf_len: &'a mut usize, #[doc = "Inline decoded [`Header`] span array."] pub headers: &'a mut [Header; FIELD_BLOCK_INLINE_HDRS], #[doc = "Current used header count in `headers`."] pub hdr_len: &'a mut usize, #[doc = "Packed 4x16 provenance bitmask for headers `0..16`."] pub prov_packed: &'a mut u64 }
+    #[derive(Debug)] pub struct FieldBlockInlineParts<'a> { #[doc = "Inline backing byte buffer (including 32-byte tail padding)."] pub buf: &'a mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], #[doc = "Current used byte length in `buf`."] pub buf_len: &'a mut usize, #[doc = "Inline decoded [`Header`] span array."] pub headers: &'a mut [Header; FIELD_BLOCK_INLINE_HDRS], #[doc = "Current used header count in `headers`."] pub hdr_len: &'a mut usize, #[doc = "Packed 4x16 provenance bitmask for headers `0..16`."] pub prov_packed: &'a mut u64 }
     /// Entry metadata stored inside [`DynamicArena`]'s power-of-2 ring buffer.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ArenaEntry<M: Copy + Default> { #[doc = "Byte offset into the flat arena buffer."] pub off: u32, #[doc = "Name length in bytes."] pub name_len: u32, #[doc = "Value length in bytes."] pub val_len: u32, #[doc = "Protocol-specific metadata (e.g., HPACK `static_idx: u8` or QPACK `ref_count: u32`)."] pub meta: M }
     /// Decoded header block with inline scratch storage (512B buffer + 24 headers) and heap spill.
@@ -270,6 +270,7 @@ compact_items! {
     impl<K: IntrusiveKey> Default for IntrusiveList<K> { #[inline(always)] fn default() -> Self { Self::EMPTY } }
     impl<K: IntrusiveKey> IntrusiveList<K> {
         #[doc = "Empty list constant."] pub const EMPTY: Self = Self { head: K::NONE, tail: K::NONE };
+        #[inline(always)] pub(crate) const fn from_raw(head: K::Link, tail: K::Link) -> Self { Self { head, tail } }
         #[doc = "Returns the head key, if non-empty."] #[inline(always)] pub fn head(&self) -> Option<K> { K::from_link(self.head) }
         #[doc = "Returns the tail key, if non-empty."] #[inline(always)] pub fn tail(&self) -> Option<K> { K::from_link(self.tail) }
         #[doc = "Returns the raw tail link handle (`K::NONE` if empty)."] #[inline(always)] pub const fn tail_link(&self) -> K::Link { self.tail }

@@ -152,6 +152,7 @@ def_items! {
             if self.subtype != b"*" && !crate::simd::eq_ci(self.subtype, mt.subtype) { return false; }
             if self.params.is_empty() { return true; }
             if mt.params.is_empty() { return false; }
+            if self.params == mt.params { return true; }
             let (mut cached, mut cn, mut mt_it) = ([([].as_slice(), [].as_slice()); 8], 0usize, mt.params());
             while cn < cached.len() { if let Some(kv) = mt_it.next() { cached[cn] = kv; cn += 1; } else { break; } }
             let tail = mt_it.rest;
@@ -163,38 +164,57 @@ def_items! {
     #[inline(always)] fn update_best_q<S: Copy + Ord>(bs: &mut Option<S>, bq: &mut u16, rej: &mut bool, spec: S, q: u16) {
         match *bs { None => { (*bs, *bq, *rej) = (Some(spec), q, q == 0); } Some(s) if spec > s => { (*bs, *bq, *rej) = (Some(spec), q, q == 0); } Some(s) if spec == s => { if q == 0 { (*rej, *bq) = (true, 0); } else if !*rej && q > *bq { *bq = q; } } _ => {} }
     }
-    #[inline(always)] fn negotiate_chunked<'b, P: Copy, S: Copy + Ord + Default, R: Copy, I: Iterator<Item = R> + Clone>(offered: &[&'b [u8]], ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut match_spec: impl FnMut(&R, &P) -> Option<(S, u16)>) -> Option<&'b [u8]> {
-        let (mut best, mut bsc) = (None, (0u16, S::default()));
-        let mut chunks = offered.chunks(16);
-        let first_chunk = chunks.next()?;
-        macro_rules! score_chunk {
-            ($chunk:expr, $r:ident => $loop_body:expr) => {{
-                let (mut parsed, mut scores, mut any) = ([None::<P>; 16], [(None::<S>, 0u16, false); 16], false);
-                for (i, &c) in $chunk.iter().enumerate() { parsed[i] = parse(c); any |= parsed[i].is_some(); }
-                if any {
-                    macro_rules! apply_r { ($val:expr) => {{ let $r = $val; for i in 0..$chunk.len() { if let Some(ref p) = parsed[i] && let Some((spec, q)) = match_spec($r, p) { let s = &mut scores[i]; update_best_q(&mut s.0, &mut s.1, &mut s.2, spec, q); } } }}; }
-                    $loop_body
-                    for i in 0..$chunk.len() { let (bs, bq, rej) = scores[i]; if !rej && bq > 0 { let sc = (bq, bs.unwrap_or_default()); if sc > bsc { (bsc, best) = (sc, Some($chunk[i])); } } }
-                }
-            }};
+    #[inline(always)] fn update_best_packed(sc: &mut (u32, u16), spec: u32, q: u16) {
+        let sp = spec + 1;
+        if sp > sc.0 { *sc = (sp, if q == 0 { u16::MAX } else { q }); }
+        else if sp == sc.0 { if q == 0 { sc.1 = u16::MAX; } else if sc.1 != u16::MAX && q > sc.1 { sc.1 = q; } }
+    }
+    #[inline(always)] fn negotiate_inline<'b, const CAP: usize, P: Copy, R: Copy, I: Iterator<Item = R>>(offered: &[&'b [u8]], ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut match_spec: impl FnMut(&R, &P) -> Option<(u32, u16)>) -> Option<&'b [u8]> {
+        let (mut parsed, mut scores, mut any) = ([None::<P>; CAP], [(0u32, 0u16); CAP], false);
+        for (i, &c) in offered.iter().enumerate() { parsed[i] = parse(c); any |= parsed[i].is_some(); }
+        if !any { return None; }
+        for item in ranges_iter {
+            for i in 0..offered.len() {
+                if let Some(ref p) = parsed[i] && let Some((spec, q)) = match_spec(&item, p) { update_best_packed(&mut scores[i], spec, q); }
+            }
         }
-        if offered.len() <= 16 {
-            score_chunk!(first_chunk, r => for item in ranges_iter { apply_r!(&item); });
-            return best;
+        let (mut best, mut bsc) = (None, (0u16, 0u32));
+        for i in 0..offered.len() {
+            let (sp, q) = scores[i];
+            if sp != 0 && q != 0 && q != u16::MAX {
+                let sc = (q, sp);
+                if sc > bsc { (bsc, best) = (sc, Some(offered[i])); }
+            }
         }
-        let (mut cached, mut cached_len, mut it) = ([None::<R>; 32], 0usize, ranges_iter);
+        best }
+    #[inline(always)] fn negotiate_chunked<'b, P: Copy, R: Copy, I: Iterator<Item = R> + Clone>(offered: &[&'b [u8]], ranges_iter: I, mut parse: impl FnMut(&'b [u8]) -> Option<P>, mut match_spec: impl FnMut(&R, &P) -> Option<(u32, u16)>) -> Option<&'b [u8]> {
+        if offered.is_empty() { return None; }
+        if offered.len() <= 8 { return negotiate_inline::<8, P, R, I>(offered, ranges_iter, parse, match_spec); }
+        if offered.len() <= 32 { return negotiate_inline::<32, P, R, I>(offered, ranges_iter, parse, match_spec); }
+        let (mut cached, mut cached_len, mut it) = ([None::<R>; 64], 0usize, ranges_iter);
         while cached_len < cached.len() { if let Some(r) = it.next() { cached[cached_len] = Some(r); cached_len += 1; } else { break; } }
         let mut rem = it.clone().peekable();
         let tail_iter = rem.peek().is_some().then_some(it);
-        score_chunk!(first_chunk, r => {
-            for item in cached[..cached_len].iter().flatten() { apply_r!(item); }
-            if let Some(ref ti) = tail_iter { for item in ti.clone() { apply_r!(&item); } }
-        });
-        for chunk in chunks {
-            score_chunk!(chunk, r => {
-                for item in cached[..cached_len].iter().flatten() { apply_r!(item); }
-                if let Some(ref ti) = tail_iter { for item in ti.clone() { apply_r!(&item); } }
-            });
+        let (mut best, mut bsc) = (None, (0u16, 0u32));
+        for chunk in offered.chunks(32) {
+            let (mut parsed, mut scores, mut any) = ([None::<P>; 32], [(0u32, 0u16); 32], false);
+            for (i, &c) in chunk.iter().enumerate() { parsed[i] = parse(c); any |= parsed[i].is_some(); }
+            if !any { continue; }
+            for item in cached[..cached_len].iter().flatten() {
+                for i in 0..chunk.len() { if let Some(ref p) = parsed[i] && let Some((spec, q)) = match_spec(item, p) { update_best_packed(&mut scores[i], spec, q); } }
+            }
+            if let Some(ref ti) = tail_iter {
+                for item in ti.clone() {
+                    for i in 0..chunk.len() { if let Some(ref p) = parsed[i] && let Some((spec, q)) = match_spec(&item, p) { update_best_packed(&mut scores[i], spec, q); } }
+                }
+            }
+            for i in 0..chunk.len() {
+                let (sp, q) = scores[i];
+                if sp != 0 && q != 0 && q != u16::MAX {
+                    let sc = (q, sp);
+                    if sc > bsc { (bsc, best) = (sc, Some(chunk[i])); }
+                }
+            }
         }
         best }
     macro_rules! def_negotiated_header {
@@ -216,7 +236,7 @@ def_items! {
                 #[doc = $ndoc] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> { negotiate_chunked(offered, self.iter(), $parse_cand, $match_spec) } }
             #[doc = $pfdoc] pub fn $parse_fn(input: &[u8]) -> Result<$ty<'_>, MediaError> { let (len, mut i) = (input.len(), 0usize); while i < len { i = skip_ows_sep(input, i, b','); if i >= len { break; } (_, i) = $scan(input, i)?; } Ok($ty { raw: input }) }
         }; }
-    def_negotiated_header!(Accept, AcceptIter, MediaRange, parse_accept, scan_media_range, u16, |c| parse_media_type(c).ok(), |mr: &MediaRange<'_>, mt: &MediaType<'_>| mr.matches(mt).then_some((mr.specificity, mr.q)),
+    def_negotiated_header!(Accept, AcceptIter, MediaRange, parse_accept, scan_media_range, u32, |c| parse_media_type(c).ok(), |mr: &MediaRange<'_>, mt: &MediaType<'_>| mr.matches(mt).then_some((mr.specificity as u32, mr.q)),
         "Validated zero-copy RFC 9110 §12.5.1 `Accept` header value.", "Zero-copy iterator over validated [`MediaRange`] entries in an [`Accept`] header.", "Parses and validates an RFC 9110 §12.5.1 `Accept` header value.", "Returns a zero-copy iterator over parsed [`MediaRange`] items.",
         "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for `media_type`.", "Selects the highest-ranked media type from `offered` per RFC 9110 §12.5.1 (`q`, then specificity, then `offered` order).", "Parses and validates an RFC 9110 §12.5.1 `Accept` header value in O(N) time and O(1) stack space.");
     #[inline] fn scan_lang_tag(b: &[u8], mut i: usize) -> Option<usize> {
@@ -227,12 +247,12 @@ def_items! {
         let (len, te) = (b.len(), scan_lang_tag(b, i).ok_or(MediaError::InvalidAcceptLanguage)?); let (tag, mut q, mut pos) = (&b[i..te], 1000u16, skip_ows(b, te));
         if pos < len && b[pos] == b';' { (q, pos) = parse_weight_param(b, pos + 1)?; pos = skip_ows(b, pos); }
         if pos < len { ensure!(b[pos] == b',', MediaError::InvalidAcceptLanguage); pos += 1; } Ok((LanguageRange { tag, q }, pos)) }
-    #[inline(always)] fn lang_match_spec(rtag: &[u8], t: &[u8]) -> Option<usize> {
-        if rtag == b"*" { Some(0) } else if t.len() >= rtag.len() && (t.len() == rtag.len() || t[rtag.len()] == b'-') && crate::simd::eq_ci(&t[..rtag.len()], rtag) { Some(rtag.len()) } else { None } }
+    #[inline(always)] fn lang_match_spec(rtag: &[u8], t: &[u8]) -> Option<u32> {
+        if rtag == b"*" { Some(0) } else if t.len() >= rtag.len() && (t.len() == rtag.len() || t[rtag.len()] == b'-') && crate::simd::eq_ci(&t[..rtag.len()], rtag) { Some(rtag.len().min(u32::MAX as usize - 1) as u32) } else { None } }
     #[inline(always)] fn valid_offered_lang(tag: &[u8]) -> Option<&[u8]> { let t = trim_ows(tag); (!t.is_empty() && t != b"*" && scan_lang_tag(t, 0) == Some(t.len())).then_some(t) }
     #[doc = "Single zero-copy language-range item from an RFC 9110 §12.5.4 `Accept-Language` header."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct LanguageRange<'a> { #[doc = "BCP 47 language-range tag or `b\"*\"`."] pub tag: &'a [u8], #[doc = "Fixed-point quality weight in `0..=1000`."] pub q: u16 }
-    def_negotiated_header!(AcceptLanguage, AcceptLanguageIter, LanguageRange, parse_accept_language, scan_lang_range, usize, valid_offered_lang, |lr: &LanguageRange<'_>, t: &&[u8]| lang_match_spec(lr.tag, t).map(|s| (s, lr.q)),
+    def_negotiated_header!(AcceptLanguage, AcceptLanguageIter, LanguageRange, parse_accept_language, scan_lang_range, u32, valid_offered_lang, |lr: &LanguageRange<'_>, t: &&[u8]| lang_match_spec(lr.tag, t).map(|s| (s, lr.q)),
         "Validated zero-copy RFC 9110 §12.5.4 `Accept-Language` header value.", "Zero-copy iterator over validated [`LanguageRange`] entries in an [`AcceptLanguage`] header.", "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value.", "Returns a zero-copy iterator over parsed [`LanguageRange`] items.",
         "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for BCP 47 `tag`.", "Selects the highest-ranked language tag from `offered` per RFC 9110 §12.5.4 (`q`, then prefix specificity, then `offered` order).", "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value in O(N) time and O(1) stack space.");
 }

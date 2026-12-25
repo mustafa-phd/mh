@@ -19,7 +19,7 @@ use crate::{
 
 compact_items! {
     doc_enum! { /// Error returned by outbound HTTP/1.1 head encoders.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Http1EncodeError {
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Http1EncodeError {
             Security(SecureError) => "Outbound head violated RFC 9112 / [`SecureConfig`] syntax, framing, or limit rules.";
             BufferTooSmall => "Destination [`ByteSink`] did not have enough capacity.";
         } }

@@ -19,12 +19,13 @@ use core::fmt;
 
 use crate::{
     bad_alnum_mask16, bail_if, byte_mask_16, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, find_byte_from, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_quoted_checked,
-    sink::write_atomic, skip_ows, trim_ows, value_control_free, walk_quoted_pairs, write_quoted_escaped, ByteSink, SinkOverflow, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68, CF_AUTH_TCHAR, CHAR_FLAGS, LEN_MASK,
+    sink::write_atomic, skip_ows, trim_ows, unescape_quoted_to_sink, validate_quoted_raw, value_control_free, write_quoted_escaped, ByteSink, SinkOverflow, CF_AUTH_OWS, CF_AUTH_OWS_COMMA, CF_AUTH_T68, CF_AUTH_TCHAR,
+    CHAR_FLAGS, LEN_MASK,
 };
 
 compact_items! {
     doc_enum! { /// Error returned when parsing, decoding, or encoding RFC 9110 authentication headers.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum AuthError {
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum AuthError {
             Empty => "Authentication header value was empty."; InvalidScheme => "Authentication scheme was empty or contained non-`tchar` bytes.";
             InvalidToken68 => "Authentication `token68` payload violated RFC 9110 §11.2 syntax."; InvalidParam => "Authentication `auth-param` violated RFC 9110 §11.2 syntax.";
             InvalidBase64 => "`Basic` base64 payload had invalid alphabet, padding, or non-canonical trailing bits."; MissingColon => "Decoded `Basic` credential payload lacked the required `:` separator.";
@@ -251,17 +252,16 @@ compact_items! {
             write_quoted_escaped(v, is_ctl_byte, AuthError::InvalidControlByte, s)?; } Ok(()) }) }
     #[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."] #[inline] pub fn encode_challenge_token68<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> {
         write_challenge(scheme, out, |s| { if !is_valid_token68(token68) { return Err(ctl_or(token68, AuthError::InvalidToken68)); } s.try_push(b' ')?; Ok(s.try_extend_from_slice(token68)?) }) }
-    #[inline] fn walk_raw_quoted(raw: &[u8], f: impl FnMut(u8) -> Result<(), AuthError>) -> Result<(), AuthError> { walk_quoted_pairs(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, f) }
     #[inline] fn write_auth_param<S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
         ensure!(is_tchar(p.name), AuthError::InvalidParam);
         out.try_extend_from_slice(if first { b" " } else { b", " })?; out.try_extend_from_slice(p.name)?; out.try_push(b'=')?;
-        if p.quoted { walk_raw_quoted(p.value, |_| Ok(()))?; out.try_push(b'"')?; out.try_extend_from_slice(p.value)?; Ok(out.try_push(b'"')?) }
+        if p.quoted { validate_quoted_raw(p.value, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam)?; out.try_push(b'"')?; out.try_extend_from_slice(p.value)?; Ok(out.try_push(b'"')?) }
         else { ensure!(is_tchar(p.value), AuthError::InvalidParam); Ok(out.try_extend_from_slice(p.value)?) } }
     #[inline] fn write_auth_param_trusted<S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
         out.try_extend_from_slice(if first { b" " } else { b", " })?; out.try_extend_from_slice(p.name)?; out.try_push(b'=')?;
         if p.quoted { out.try_push(b'"')?; out.try_extend_from_slice(p.value)?; Ok(out.try_push(b'"')?) }
         else { Ok(out.try_extend_from_slice(p.value)?) } }
-    #[doc = "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation."] pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, AuthError> { write_atomic(out, |s| walk_raw_quoted(raw, |b| Ok(s.try_push(b)?))) }
+    #[doc = "Unescapes a parsed RFC 9110 quoted-string inner slice (`quoted-pair`) into `out` without heap allocation."] pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, AuthError> { unescape_quoted_to_sink(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, out) }
     impl AuthParam<'_> { #[doc = "Writes this parameter's logical value into `out`, unescaping RFC 9110 `quoted-pair` sequences when `self.quoted` is `true`."] #[inline] pub fn unescape_value<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
         if self.quoted { unescape_quoted(self.value, out) } else { write_atomic(out, |s| { ensure!(is_tchar(self.value), AuthError::InvalidParam); Ok(s.try_extend_from_slice(self.value)?) }) } } }
     #[doc = "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values."] pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> {

@@ -13,6 +13,8 @@ compact_items! {
     const FS_RESP: u32 = 1 << 0; const FS_NO_US: u32 = 1 << 1; const FS_TE_LIST: u32 = 1 << 2; const FS_BR: u32 = 1 << 3; const FS_CRLF: u32 = 1 << 4; const FS_CL: u32 = 1 << 5; const FS_TE: u32 = 1 << 6; pub(crate) const FS_HOST: u32 = 1 << 7;
     const FS_CHUNK: u32 = 1 << 8; const FS_H2: u32 = 1 << 9; const FS_H2C: u32 = 1 << 10; const FS_UPG: u32 = 1 << 11; const FS_HOST_U: u32 = 1 << 12; const FS_KA: u32 = 1 << 13; const FS_CLOSE: u32 = 1 << 14; const FS_CUPG: u32 = 1 << 15;
     const FS_EXPECT_100: u32 = 1 << 16; const FS_BAD_CRLF: u32 = 1 << 17;
+    pub(crate) const SEC_LEN_MASK_REQ: u32 = 0x2_44d0; pub(crate) const SEC_LEN_MASK_RESP: u32 = 0x2_4480;
+    const SEC_HASH_MASK_REQ: u32 = 0x4_3248; const SEC_HASH_MASK_RESP: u32 = 0x4_2200;
     #[inline(always)] fn parse_cl_fast(vs: &[u8], max_cl: u64) -> Option<u64> { (vs.len().wrapping_sub(1) < 19).then(|| parse_cl_le19(vs).filter(|&v| v <= max_cl)).flatten() }
     #[inline(always)] fn match_conn_fast(v: &[u8]) -> u32 { match v.len() { 10 if (read_le_u64(v, 0) | 0x2020_2000_2020_2020) == _swar::pack8(b"keep-ali", 0) && (read_le_u16(v, 8) | 0x2020) == u16::from_le_bytes(*b"ve") => FS_KA, 7 if eq_ascii_4(v, 0, b"upgr") && eq_ascii_4(v, 3, b"rade") => FS_CUPG, 5 if (read_le_u32(v, 0) | 0x2020_2020) == u32::from_le_bytes(*b"clos") && (v[4] | 0x20) == b'e' => FS_CLOSE, _ => 0 } }
     impl FramingState {
@@ -101,7 +103,7 @@ compact_items! {
         #[doc(hidden)] #[inline(always)]
         pub fn _scan_fused_fast<const IS_RESP: bool>(pre: &[u8], init: &[Header], ver: u8, code: u16, g: &SecureConfig) -> Option<(u64, u64, u64, u8)> {
             let max_n = g.max_name; if init.len() > 64 || max_n < 17 || pre.len() > g.max_value { return None; }
-            let (plen, len_bits, hash_bits) = (pre.len(), if IS_RESP { 0x2_4480u32 } else { 0x2_44d0u32 }, if IS_RESP { 0x4_2200u32 } else { 0x4_3248u32 });
+            let (plen, len_bits, hash_bits) = (pre.len(), if IS_RESP { SEC_LEN_MASK_RESP } else { SEC_LEN_MASK_REQ }, if IS_RESP { SEC_HASH_MASK_RESP } else { SEC_HASH_MASK_REQ });
             let (mut host_p, mut cl_val, mut rem, mut fl) = (0u64, 0u64, 0u64, 0u8);
             for (idx, hdr) in init.iter().enumerate() {
                 let nl = hdr.name.len as usize;
@@ -196,7 +198,7 @@ compact_items! {
     #[inline(always)] fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_cl: u64) -> Option<(u32, u64, u64)> {
         let (lim16, lim2) = (buf.len() - 16, buf.len() - 2);
         let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
-        let (sec_len_bits, sec_hash_bits): (u32, u32) = if RESP { (0x4480, 0x4_2200) } else { (0x44d0, 0x4_3248) };
+        let (sec_len_bits, sec_hash_bits): (u32, u32) = if RESP { (SEC_LEN_MASK_RESP & 0xFFFF, SEC_HASH_MASK_RESP) } else { (SEC_LEN_MASK_REQ & 0xFFFF, SEC_HASH_MASK_REQ) };
         for h in hs {
             let (no, nl, vo, vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize); let (nm1, ve) = (nl.wrapping_sub(1), vo.wrapping_add(vl)); if ve < vo || ve > lim2 { return None; }
             if !TRUSTED {
@@ -295,7 +297,7 @@ compact_items! {
                     if cl.is_some() || code.is_some_and(|c| c < 200 || c == 204) { return None; }
                     cl = Some(parse_cl_fast(val, g.max_content_length)?);
                 } else if (name[0] | 0x20) == b'h' { return None; }
-            }
+            } else if matches!(nl, 6 | 7 | 17) && _swar::maybe_security_header_first(nl, buf[no]) { return None; }
         }
         Some(SecureMetadata::_new(cl, false, host, None, false, ConnectionSignals(((flags >> 13) & 0x7) as u8)))
     }

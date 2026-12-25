@@ -35,7 +35,7 @@ def_items! {
     pub(crate) use ensure;
     macro_rules! def_err_enum {
         ($(#[$meta:meta])* $v:vis enum $n:ident { $($k:ident => $m:literal),* $(,)? }) => {
-            $(#[$meta])* #[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Debug)] $v enum $n { $(#[doc = $m] $k,)* }
+            $(#[$meta])* #[non_exhaustive] #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)] $v enum $n { $(#[doc = $m] $k,)* }
             impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str([$($m,)*][*self as usize]) } }
             impl core::error::Error for $n {} }; }
     pub(crate) use def_err_enum;
@@ -93,7 +93,7 @@ def_items! {
     impl TryFrom<u16> for StatusCode { type Error = Error; #[inline] fn try_from(c: u16) -> result::Result<Self, Error> { Self::from_u16(c).ok_or(Error::Status) } } impl TryFrom<&[u8]> for StatusCode { type Error = Error; #[inline] fn try_from(b: &[u8]) -> result::Result<Self, Error> { Self::from_bytes(b).ok_or(Error::Status) } }
     impl TryFrom<&str> for StatusCode { type Error = Error; #[inline] fn try_from(s: &str) -> result::Result<Self, Error> { Self::from_bytes(s.as_bytes()).ok_or(Error::Status) } } impl str::FromStr for StatusCode { type Err = Error; #[inline] fn from_str(s: &str) -> result::Result<Self, Error> { Self::try_from(s) } }
     impl PartialEq<u16> for StatusCode { #[inline] fn eq(&self, o: &u16) -> bool { self.0 == *o } } impl PartialEq<StatusCode> for u16 { #[inline] fn eq(&self, o: &StatusCode) -> bool { *self == o.0 } }
-    #[doc = "Error returned by [`parse_chunk_size`] when a chunk-size line is malformed."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct InvalidChunkSize;
+    #[doc = "Error returned by [`parse_chunk_size`] when a chunk-size line is malformed."] #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)] pub struct InvalidChunkSize;
     impl fmt::Display for InvalidChunkSize { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("invalid chunk size") } } impl core::error::Error for InvalidChunkSize {}
     #[doc = "Result alias for compatibility HTTP/1.x parsing APIs."] pub type Result<T> = result::Result<Status<T>, Error>;
     #[doc = "Parsing completion status indicating either a complete parse or an incomplete input."] #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -581,9 +581,9 @@ pub mod uri {
     pub use marbhttp_header_secure::uri::{normalize_path_cow, percent_decode_cow};
     use marbhttp_header_secure::{SecureError, SliceSink, Span};
     crate::def_items! {
-        #[cold] #[inline(never)] fn parse_target_slow(buf: &[u8], span: Span, br: bool) -> Result<ParsedTarget, SecureError> { marbhttp_header_secure::uri::parse_target_with_browser(buf, span, br) }
         #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32) -> Option<ParsedTarget> { let pq = if ps.len() == 1 { Some(PathAndQuery { path: Span { off, len: 1 }, query: None }) } else if ps[1] == b'/' { None } else { crate::simd::scan_pq_tail_sse2(ps, off) }; pq.map(|pq| ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) }) }
-        #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."] #[inline] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { #[cfg(target_arch = "x86_64")] if let Some(ps) = span.get(buf) && ps.first() == Some(&b'/') && let Some(t) = parse_origin_fast(ps, span.off) { return Ok(t); } parse_target_slow(buf, span, allow_browser_target) }
+        #[inline(never)] fn parse_target_fallback(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { marbhttp_header_secure::uri::parse_target_with_browser(buf, span, allow_browser_target) }
+        #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."] #[inline(always)] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { #[cfg(target_arch = "x86_64")] if let Some(ps) = span.get(buf) && ps.first() == Some(&b'/') && let Some(t) = parse_origin_fast(ps, span.off) { return Ok(t); } parse_target_fallback(buf, span, allow_browser_target) }
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."] #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
         #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline(always)] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { parse_target(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }) }
         crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });

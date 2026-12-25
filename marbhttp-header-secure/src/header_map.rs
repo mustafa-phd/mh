@@ -125,12 +125,56 @@ compact_items! {
                 if !ex { (self.custom_table.keys[slot], self.custom_table.len) = (h, self.custom_table.len + 1); } (EntryLoc::Custom(slot), ex)
             }; let (head, tail) = *self.chain_mut(loc); if replace && existed { self.unlink_chain(head); }
             let is_head = replace || !existed; let idx = self.alloc_entry(name, value, is_head); self.link_into_chain(loc, idx, tail, is_head); (existed, idx) }
+        #[cold] #[inline(never)] fn compact(&mut self) {
+            let live = self.wire_bytes.saturating_sub(self.len * 4);
+            let (mut new_buf, mut new_entries) = (Vec::with_capacity(live), Vec::<Slot>::with_capacity(self.len));
+            self.known.fill((NONE, NONE));
+            if self.custom_table.len > 0 { self.custom_table.keys.fill(INTMAP_EMPTY); self.custom_chains.fill((NONE, NONE)); self.custom_table.len = 0; }
+            let (mut cur, mut max_n, mut max_v, mut has_us, mut sec_mask) = (self.order.head().unwrap_or(NONE), 0u32, 0u32, false, 0u8);
+            while cur != NONE {
+                let e = self.entries[cur as usize];
+                let (n, v) = (e.name.as_slice(&self.buf), e.value.as_slice(&self.buf));
+                let noff = new_buf.len() as u32; new_buf.extend_from_slice(n);
+                let voff = new_buf.len() as u32; new_buf.extend_from_slice(v);
+                let (ns, vs) = (Span { off: noff, len: n.len() as u32 }, Span { off: voff, len: v.len() as u32 });
+                if ns.len > max_n { max_n = ns.len; }
+                if vs.len > max_v { max_v = vs.len; }
+                let idx = new_entries.len() as u32;
+                let prev = if idx == 0 { NONE } else { idx - 1 };
+                let next = if (idx as usize) + 1 < self.len { idx + 1 } else { NONE };
+                let known = classify_known_header(n);
+                let (loc, existed) = if let Some(kh) = known {
+                    if kh.index() < 7 { sec_mask |= 1u8 << kh.index(); }
+                    (EntryLoc::Known(kh), self.known[kh.index()].0 != NONE)
+                } else {
+                    has_us |= n.contains(&b'_');
+                    let h = hash_name_ci(n, self.custom_table.ensure_seed());
+                    let (slot, ex) = match self.custom_table.probe_insert_by(h, |s| new_entries[self.custom_chains[s].0 as usize].name.as_slice(&new_buf).eq_ignore_ascii_case(n)) {
+                        Some(found) => found, None => { self.grow_custom(); (find_empty_slot(&self.custom_table.keys, self.custom_table.seed, h), false) } };
+                    if !ex { (self.custom_table.keys[slot], self.custom_table.len) = (h, self.custom_table.len + 1); }
+                    (EntryLoc::Custom(slot), ex)
+                };
+                new_entries.push(Slot { name: ns, value: vs, order: IntrusiveLink { prev, next }, next_same: NONE, is_head: !existed });
+                let tail = self.chain_mut(loc).1;
+                if !existed { *self.chain_mut(loc) = (idx, idx); } else { (new_entries[tail as usize].next_same, self.chain_mut(loc).1) = (idx, idx); }
+                cur = e.order.next;
+            }
+            let new_order = if new_entries.is_empty() { IntrusiveList::EMPTY } else { IntrusiveList::from_raw(0, (new_entries.len() - 1) as u32) };
+            (self.buf, self.entries, self.order, self.free_head, self.contiguous, self.may_have_underscore, self.sec_mask, self.max_name_len, self.max_val_len) = (new_buf, new_entries, new_order, NONE, true, has_us, sec_mask, max_n, max_v); }
+        #[inline(always)] fn should_compact(&self) -> bool {
+            let live = self.wire_bytes.saturating_sub(self.len * 4);
+            (self.buf.len() >= 1024 && self.buf.len() > live.saturating_mul(2)) || (self.entries.len() >= 256 && self.entries.len() > self.len.saturating_mul(2)) }
+        #[inline(always)] fn maybe_compact(&mut self) { if self.len > 0 && self.should_compact() { self.compact(); } }
         #[inline] fn mutate<K: HeaderKey>(&mut self, name: K, value: &[u8], replace: bool) -> Result<(bool, u32), SecureError> {
             let (known, raw_name) = (name.known(), name.as_bytes()); let mut has_us = false;
             if known.is_none() { ensure!(!raw_name.is_empty(), SecureError::MalformedHeaderName); has_us = tchar_name_valid_no_us(raw_name)?; }
             ensure!(value_control_free(value), SecureError::MalformedHeaderValue);
+            if self.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_none_or(|n| n > u32::MAX as usize) { self.compact(); }
             ensure!(self.buf.len().checked_add(raw_name.len()).and_then(|n| n.checked_add(value.len())).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge);
-            ensure!(self.free_head != NONE || self.entries.len() < NONE as usize, SecureError::TooLarge); self.may_have_underscore |= has_us; Ok(self.push_validated(known, raw_name, value, replace)) }
+            ensure!(self.free_head != NONE || self.entries.len() < NONE as usize, SecureError::TooLarge); self.may_have_underscore |= has_us;
+            let res = self.push_validated(known, raw_name, value, replace);
+            if replace && res.0 { self.maybe_compact(); }
+            Ok(res) }
         #[doc = "Inserts `(name, value)`, replacing any existing entries for `name`.\n\nReturns `Ok(true)` if one or more previous entries were replaced, `Ok(false)` if newly inserted, or `Err` without mutating the map on invalid input."] #[inline] pub fn insert<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<bool, SecureError> { Ok(self.mutate(name, value.as_ref(), true)?.0) }
         #[doc = "Appends `(name, value)` without removing existing entries for `name`.\n\nReturns `Err` without mutating the map on invalid input."] #[inline] pub fn append<K: HeaderKey>(&mut self, name: K, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.mutate(name, value.as_ref(), false)?; Ok(()) }
         #[inline] fn remove_loc(&mut self, loc: EntryLoc) -> bool {
@@ -139,7 +183,8 @@ compact_items! {
                 EntryLoc::Custom(slot) => { let (head, chains) = (self.custom_chains[slot].0, &mut self.custom_chains); self.custom_table.delete_at(slot, |dst, src| chains[dst] = chains[src]); head }
             };
             if head == NONE { return false; } self.unlink_chain(head);
-            if self.len == 0 { self.entries.clear(); self.buf.clear(); (self.free_head, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (NONE, false, true, 0, 0, 0); } true }
+            if self.len == 0 { self.entries.clear(); self.buf.clear(); (self.free_head, self.may_have_underscore, self.contiguous, self.sec_mask, self.max_name_len, self.max_val_len) = (NONE, false, true, 0, 0, 0); }
+            else { self.maybe_compact(); } true }
         #[doc = "Removes all entries matching `key` (ASCII case-insensitive), returning `true` if any were removed."] #[inline] pub fn remove<K: HeaderKey>(&mut self, key: K) -> bool { let loc = if let Some(kh) = key.known() { EntryLoc::Known(kh) } else { let Some(s) = self.find_custom_slot(key.as_bytes()) else { return false }; EntryLoc::Custom(s) }; self.remove_loc(loc) } }
     impl<'a, K: HeaderKey> Entry<'a, K> {
         #[doc = "Ensures a value is in the entry by inserting `value` if empty, returning a reference to the first value."] #[inline] pub fn or_insert(self, value: impl AsRef<[u8]>) -> Result<&'a [u8], SecureError> { self.or_insert_with(|| value) }
@@ -153,7 +198,14 @@ compact_items! {
         #[inline] fn mutate_val(&mut self, value: &[u8], replace: bool) -> Result<(), SecureError> {
             ensure!(value_control_free(value), SecureError::MalformedHeaderValue); ensure!(self.map.buf.len().checked_add(value.len()).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge); ensure!(self.map.free_head != NONE || self.map.entries.len() < NONE as usize, SecureError::TooLarge);
             let (head, tail) = self.chain(); let name_span = self.map.entries[head as usize].name; if replace { self.map.unlink_chain(head); }
-            let idx = self.map.alloc_slot(name_span, value, replace); self.map.link_into_chain(self.loc, idx, tail, replace); Ok(()) }
+            let idx = self.map.alloc_slot(name_span, value, replace); self.map.link_into_chain(self.loc, idx, tail, replace);
+            if replace && self.map.should_compact() {
+                if let EntryLoc::Custom(_) = self.loc {
+                    let k = self.map.entries[idx as usize].name.as_slice(&self.map.buf).to_vec();
+                    self.map.compact();
+                    if let Some(slot) = self.map.find_custom_slot(&k) { self.loc = EntryLoc::Custom(slot); }
+                } else { self.map.compact(); }
+            } Ok(()) }
         #[doc = "Replaces all values for this entry with `value`, preserving the original header name."] #[inline] pub fn insert(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.mutate_val(value.as_ref(), true) }
         #[doc = "Appends `value` to this entry's values."] #[inline] pub fn append(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.mutate_val(value.as_ref(), false) }
         #[doc = "Removes all values associated with this entry from the map."] #[inline] pub fn remove(self) -> bool { self.map.remove_loc(self.loc) } }
