@@ -5,132 +5,14 @@ use crate::{
     error::H2Error,
     frame::StreamPriority,
 };
-use alloc::{boxed::Box, vec, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
-use marbhttp_header_secure::binary_http::{IntrusiveKey, IntrusiveLink, RequestMethod, UrgencyBuckets};
+use alloc::{boxed::Box, vec::Vec};
+use marbhttp_header_secure::binary_http::{next_intmap_seed, IntMap, IntrusiveKey, IntrusiveLink, RequestMethod, UrgencyBuckets};
 pub(crate) const SLOT_NONE: u32 = u32::MAX;
 const INLINE_SLOTS: usize = 1;
 const MRU_SLOTS: usize = 8;
-static INDEX32_SEED: AtomicU32 = AtomicU32::new(0);
 #[inline]
 pub(crate) fn next_seed32() -> u32 {
-    let prev = INDEX32_SEED.load(Ordering::Relaxed);
-    if prev == 0 {
-        let e = ((&prev as *const u32 as usize) ^ (&INDEX32_SEED as *const AtomicU32 as usize)) as u64;
-        let mut m = (e ^ (e >> 32)) as u32 ^ 0x243F_6A88;
-        m = (m ^ (m >> 16)).wrapping_mul(0x85EB_CA6B);
-        let _ = INDEX32_SEED.compare_exchange(0, (m ^ (m >> 13)) | 1, Ordering::Relaxed, Ordering::Relaxed);
-    }
-    let mut x = INDEX32_SEED.fetch_add(0x9E37_79B9, Ordering::Relaxed);
-    x = (x ^ (x >> 16)).wrapping_mul(0x85EB_CA6B);
-    (x ^ (x >> 13)) | 1
-}
-#[derive(Clone, Debug)]
-struct StreamIndex32 {
-    slots: Vec<(u32, u32)>,
-    len: u32,
-    seed: u32,
-}
-impl StreamIndex32 {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self { slots: Vec::new(), len: 0, seed: 0 }
-    }
-    #[inline(always)]
-    const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    #[inline(always)]
-    const fn bucket(key: u32, seed: u32, mask: usize) -> usize {
-        let x = (key ^ seed).wrapping_mul(seed);
-        ((x ^ (x >> 16)) as usize) & mask
-    }
-    #[inline(always)]
-    fn get(&self, key: u32) -> Option<u32> {
-        if self.len == 0 {
-            return None;
-        }
-        let (slots, mask) = (self.slots.as_slice(), self.slots.len() - 1);
-        let mut i = Self::bucket(key, self.seed, mask);
-        loop {
-            let (k, v) = slots[i];
-            if k == key {
-                return Some(v);
-            } else if k == 0 {
-                return None;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self) {
-        if self.seed == 0 {
-            self.seed = next_seed32();
-        }
-        let new_cap = (self.slots.len() * 2).max(256);
-        let (mut next, mask, seed) = (vec![(0u32, 0u32); new_cap], new_cap - 1, self.seed);
-        for &(k, v) in &self.slots {
-            if k != 0 {
-                let mut i = Self::bucket(k, seed, mask);
-                while next[i].0 != 0 {
-                    i = (i + 1) & mask;
-                }
-                next[i] = (k, v);
-            }
-        }
-        self.slots = next;
-    }
-    #[inline]
-    fn insert(&mut self, key: u32, val: u32) {
-        if (self.len as usize + 1) * 4 >= self.slots.len() * 3 {
-            self.grow();
-        }
-        let mask = self.slots.len() - 1;
-        let mut i = Self::bucket(key, self.seed, mask);
-        loop {
-            let k = self.slots[i].0;
-            if k == 0 {
-                self.slots[i] = (key, val);
-                self.len += 1;
-                return;
-            } else if k == key {
-                self.slots[i].1 = val;
-                return;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-    #[inline]
-    fn remove(&mut self, key: u32) -> Option<u32> {
-        if self.len == 0 {
-            return None;
-        }
-        let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.seed, self.slots.len() - 1));
-        loop {
-            let (k, v) = self.slots[i];
-            if k == 0 {
-                return None;
-            } else if k == key {
-                self.len -= 1;
-                let (mut hole, mut j) = (i, (i + 1) & mask);
-                loop {
-                    let (nk, nv) = self.slots[j];
-                    if nk == 0 {
-                        self.slots[hole] = (0, 0);
-                        return Some(v);
-                    }
-                    let ideal = Self::bucket(nk, self.seed, mask);
-                    if (hole.wrapping_sub(ideal) & mask) < (j.wrapping_sub(ideal) & mask) {
-                        self.slots[hole] = (nk, nv);
-                        hole = j;
-                    }
-                    j = (j + 1) & mask;
-                }
-            }
-            i = (i + 1) & mask;
-        }
-    }
+    next_intmap_seed() as u32
 }
 #[derive(Clone, Copy, Debug)]
 struct SchedNode {
@@ -148,7 +30,7 @@ pub struct PriorityScheduler {
     blocked_head: u32,
     blocked_count: u32,
     last_window_epoch: u64,
-    index: StreamIndex32,
+    index: IntMap<u32>,
 }
 impl Default for PriorityScheduler {
     #[inline]
@@ -160,7 +42,7 @@ impl PriorityScheduler {
     #[doc = "Creates an empty [`PriorityScheduler`]."]
     #[inline]
     pub const fn new() -> Self {
-        Self { nodes: Vec::new(), free_head: SLOT_NONE, buckets: UrgencyBuckets::EMPTY, blocked_head: SLOT_NONE, blocked_count: 0, last_window_epoch: 0, index: StreamIndex32::new() }
+        Self { nodes: Vec::new(), free_head: SLOT_NONE, buckets: UrgencyBuckets::EMPTY, blocked_head: SLOT_NONE, blocked_count: 0, last_window_epoch: 0, index: IntMap::new() }
     }
     #[doc = "Returns `true` if no streams are currently queued."]
     #[inline(always)]
@@ -212,7 +94,7 @@ impl PriorityScheduler {
             return;
         }
         let u = priority.urgency.min(7);
-        if let Some(slot) = self.index.get(stream_id) {
+        if let Some(&slot) = self.index.get(stream_id as u64) {
             let n = &mut self.nodes[slot as usize];
             if n.blocked {
                 n.urgency = u;
@@ -237,13 +119,13 @@ impl PriorityScheduler {
             self.nodes.push(node);
             s
         };
-        self.index.insert(stream_id, slot);
+        self.index.insert(stream_id as u64, slot);
         self.link_tail(slot, u as usize);
     }
     #[doc = "Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse."]
     #[inline]
     pub fn remove(&mut self, stream_id: u32) {
-        let Some(slot) = self.index.remove(stream_id) else { return };
+        let Some(slot) = self.index.remove(stream_id as u64) else { return };
         if self.nodes[slot as usize].blocked {
             self.unlink_blocked(slot);
         } else {
@@ -260,7 +142,7 @@ impl PriorityScheduler {
     #[doc = "Unlinks flow-control-blocked `stream_id` from writable urgency queues in O(1) until unblocked."]
     #[inline]
     pub fn on_stream_blocked(&mut self, stream_id: u32) {
-        let Some(slot) = self.index.get(stream_id) else { return };
+        let Some(&slot) = self.index.get(stream_id as u64) else { return };
         if !self.nodes[slot as usize].blocked {
             let u = self.nodes[slot as usize].urgency as usize;
             self.unlink_node(slot, u);
@@ -270,7 +152,7 @@ impl PriorityScheduler {
     #[doc = "Re-links previously blocked `stream_id` into its writable urgency queue in O(1) on `WINDOW_UPDATE`."]
     #[inline]
     pub fn on_window_update(&mut self, stream_id: u32) {
-        let Some(slot) = self.index.get(stream_id) else { return };
+        let Some(&slot) = self.index.get(stream_id as u64) else { return };
         if self.nodes[slot as usize].blocked {
             self.unlink_blocked(slot);
             let u = self.nodes[slot as usize].urgency as usize;
@@ -289,7 +171,7 @@ impl PriorityScheduler {
     fn sync_unblocked(&mut self, conn: &H2Connection) {
         let epoch = conn.window_epoch();
         if !conn.for_each_unblocked_since(self.last_window_epoch, |sid| {
-            if let Some(slot) = self.index.get(sid)
+            if let Some(&slot) = self.index.get(sid as u64)
                 && self.nodes[slot as usize].blocked
             {
                 self.relink_unblocked(slot, sid, conn);
@@ -301,7 +183,7 @@ impl PriorityScheduler {
                 if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) {
                     self.unlink_blocked(cur);
                     self.free_node(cur);
-                    self.index.remove(sid);
+                    self.index.remove(sid as u64);
                 } else if conn.stream_send_window(sid).is_some_and(|w| w > 0) {
                     self.relink_unblocked(cur, sid, conn);
                 }
@@ -329,7 +211,7 @@ impl PriorityScheduler {
                 if !matches!(conn.stream_state(sid), StreamState::Open | StreamState::HalfClosedRemote) {
                     self.unlink_node(c, u);
                     self.free_node(c);
-                    self.index.remove(sid);
+                    self.index.remove(sid as u64);
                     if at_stop {
                         break;
                     }
@@ -365,7 +247,7 @@ impl PriorityScheduler {
                 if !requeue_if_incremental {
                     self.unlink_node(c, u);
                     self.free_node(c);
-                    self.index.remove(sid);
+                    self.index.remove(sid as u64);
                 } else if prio.incremental && self.buckets.tail(u) != Some(c) {
                     self.unlink_node(c, u);
                     self.link_tail(c, u);
@@ -589,7 +471,7 @@ pub(crate) struct StreamTable {
     mru: [(u32, u32); MRU_SLOTS],
     inline: [StreamEntry; INLINE_SLOTS],
     overflow: Vec<StreamEntry>,
-    index: Option<Box<StreamIndex32>>,
+    index: Option<Box<IntMap<u32>>>,
     count: u32,
     last_overflow_sid: u32,
     inline_mask: u8,
@@ -620,9 +502,9 @@ impl StreamTable {
     #[inline(never)]
     fn build_index(&mut self) {
         self.overflow_sorted = false;
-        let idx = self.index.get_or_insert_with(|| Box::new(StreamIndex32::new()));
+        let idx = self.index.get_or_insert_with(|| Box::new(IntMap::new()));
         for (i, e) in self.overflow.iter().enumerate() {
-            idx.insert(e.sid, (INLINE_SLOTS + i) as u32);
+            idx.insert(e.sid as u64, (INLINE_SLOTS + i) as u32);
         }
     }
     #[cold]
@@ -633,7 +515,7 @@ impl StreamTable {
         } else if self.overflow_sorted {
             self.overflow.binary_search_by_key(&sid, |e| e.sid).ok().map(|i| (INLINE_SLOTS + i) as u32)
         } else {
-            self.index.as_deref().and_then(|ix| ix.get(sid))
+            self.index.as_deref().and_then(|ix| ix.get(sid as u64).copied())
         }
     }
     #[inline(always)]
@@ -706,7 +588,7 @@ impl StreamTable {
         if self.overflow_sorted {
             self.build_index();
         }
-        self.index.get_or_insert_with(|| Box::new(StreamIndex32::new())).insert(sid, slot);
+        self.index.get_or_insert_with(|| Box::new(IntMap::new())).insert(sid as u64, slot);
     }
     #[inline(always)]
     fn insert_overflow(&mut self, sid: u32, entry: StreamEntry) -> u32 {
@@ -762,7 +644,7 @@ impl StreamTable {
         if !self.overflow_sorted
             && let Some(ix) = self.index.as_deref_mut()
         {
-            ix.remove(old_sid);
+            ix.remove(old_sid as u64);
         }
         if idx == last_idx {
             self.overflow.pop();
@@ -776,7 +658,7 @@ impl StreamTable {
         if self.overflow_sorted {
             self.build_index();
         } else {
-            self.index.get_or_insert_with(|| Box::new(StreamIndex32::new())).insert(moved.sid, slot);
+            self.index.get_or_insert_with(|| Box::new(IntMap::new())).insert(moved.sid as u64, slot);
         }
         let ms = mru_slot(moved.sid);
         if self.mru[ms].0 == moved.sid {
