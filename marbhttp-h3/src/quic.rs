@@ -15,7 +15,7 @@ compact_items! {
     doc_enum! { /// Replay-safety policy for HTTP/3 requests received at [`EncryptionLevel::ZeroRtt`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)] pub enum ZeroRttPolicy { "Reject non-idempotent / unsafe HTTP methods on `0-RTT`; allow safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`)." => #[default] RejectNonIdempotent; "Explicitly permit all HTTP methods on `0-RTT` (application handles replay protection)." => AllowAll; "Reject all `0-RTT` early-data requests." => Disabled; } }
     doc_enum! { /// Parsed QUIC Long Header or Short Header packet header (RFC 9000 §17).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum QuicPacketHeader<'a> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum QuicPacketHeader<'a> {
         "Long Header `Initial` packet (RFC 9000 §17.2.2)." => Initial { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Address validation token." => token: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
         "Long Header `0-RTT` early-data packet (RFC 9000 §17.2.3)." => ZeroRtt { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
         "Long Header `Handshake` packet (RFC 9000 §17.2.4)." => Handshake { "Negotiated QUIC version." => version: u32, "Destination CID (`0..=20`B)." => dcid: &'a [u8], "Source CID (`0..=20`B)." => scid: &'a [u8], "Payload length." => payload_len: u64, "Packet number length (`1..=4`)." => pn_len: u8 };
@@ -24,7 +24,7 @@ compact_items! {
         "Short Header `1-RTT` protected packet (RFC 9000 §17.3.1)." => ShortOneRtt { "Latency spin bit (`0x20`)." => spin_bit: bool, "Key phase bit (`0x04`)." => key_phase: bool, "Packet number length (`1..=4`)." => pn_len: u8, "Destination CID." => dcid: &'a [u8] };
     } }
     doc_enum! { /// RFC 9000 §19.19 `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ConnectionCloseFrame<'a> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ConnectionCloseFrame<'a> {
         "Transport-layer `CONNECTION_CLOSE` (`0x1c`)." => Transport { "QUIC transport error code." => error_code: u64, "Triggering QUIC frame type (`0` if unknown)." => frame_type: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
         "Application-layer `CONNECTION_CLOSE` (`0x1d`, carrying an HTTP/3 error code)." => Application { "Application error code (see [`crate::error::H3ErrorCode`])." => error_code: u64, "UTF-8 diagnostic reason phrase." => reason: &'a [u8] };
     } }
