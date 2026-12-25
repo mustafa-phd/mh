@@ -293,6 +293,11 @@ pub mod range {
                 if v >= 10 { core::ptr::copy_nonoverlapping(DEC_PAIRS_128[(v as usize) & 127].as_ptr(), out, 2); } else { *out = b'0' + v as u8; }
             }
         }
+        #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> {
+            let n = dec_len(v); if dst.len() < n { return None; }
+            // SAFETY: `dst.len() >= n == dec_len(v)`, so `dst.as_mut_ptr()..dst.as_mut_ptr().add(n)` is valid for writes.
+            unsafe { write_u64_dec_ptr(v, dst.as_mut_ptr(), n); } Some(n)
+        }
         impl ContentRange {
             #[doc = "Creates a `206 Partial Content` `Content-Range` from `range` and optional `complete_len`."] #[inline] pub const fn bytes(range: ResolvedByteRange, complete_len: Option<u64>) -> Self { Self::Bytes { start: range.start, end: range.end, complete_len } }
             #[doc = "Creates a `416 Range Not Satisfiable` `Content-Range` (`bytes */<complete_len>`)."] #[inline] pub const fn unsatisfied(complete_len: u64) -> Self { Self::Unsatisfied { complete_len } }
@@ -449,8 +454,8 @@ pub mod cond {
 
     def_items! {
         def_err_enum!(
-            /// Errors returned when parsing HTTP-date, ETag, or Cache-Control header values.
-            pub enum CondError { InvalidDate => "invalid HTTP-date", InvalidETag => "invalid entity-tag", InvalidCacheControl => "invalid Cache-Control directive" }
+            /// Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, or Age header values.
+            pub enum CondError { InvalidDate => "invalid HTTP-date", InvalidETag => "invalid entity-tag", InvalidCacheControl => "invalid Cache-Control directive", InvalidVary => "invalid Vary header", InvalidAge => "invalid Age header" }
         );
         #[doc = "Parsed RFC 9110 §5.6.7 HTTP-date in GMT/UTC."] #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub struct HttpDate {
@@ -531,6 +536,14 @@ pub mod cond {
             #[doc = "Parses a single `ETag` value (trimmed of OWS)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CondError> { parse_etag(input) }
             #[doc = "RFC 9110 §8.8.3.2 strong comparison: both tags must be strong and byte-equal."] #[inline(always)] pub fn strong_eq(&self, other: &Self) -> bool { !self.weak && !other.weak && self.tag == other.tag }
             #[doc = "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness."] #[inline(always)] pub fn weak_eq(&self, other: &Self) -> bool { self.tag == other.tag }
+            #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."]
+            #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+                if crate::simd::find_etag_stop(self.tag, 0).is_some() { return None; }
+                let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" };
+                let total = pfx.len().checked_add(self.tag.len())?.checked_add(1)?;
+                if dst.len() < total { return None; }
+                dst[..pfx.len()].copy_from_slice(pfx); dst[pfx.len()..total - 1].copy_from_slice(self.tag); dst[total - 1] = b'"'; Some(total)
+            }
         }
         #[inline(always)] fn parse_etag_from(b: &[u8], i: usize) -> Result<(EntityTag<'_>, usize), CondError> {
             let (weak, start) = if i + 3 <= b.len() && b[i] == b'W' && b[i + 1] == b'/' { (true, i + 2) } else { (false, i) };
@@ -575,6 +588,63 @@ pub mod cond {
         #[inline] pub fn if_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> { eval_etag_precond(header, current, true) }
         /// Evaluates RFC 9110 §13.1.2 `If-None-Match` precondition against `current` (`Ok(true)` = proceed, `Ok(false)` = `304`/`412`).
         #[inline] pub fn if_none_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> { eval_etag_precond(header, current, false) }
+        /// Evaluates RFC 9110 §13.1.3 `If-Modified-Since` against `last_modified` (`Ok(true)` = modified / proceed, `Ok(false)` = `304`).
+        #[inline] pub fn if_modified_since(header: &[u8], last_modified: HttpDate) -> Result<bool, CondError> { Ok(last_modified > parse_http_date(header)?) }
+        /// Evaluates RFC 9110 §13.1.4 `If-Unmodified-Since` against `last_modified` (`Ok(true)` = unmodified / proceed, `Ok(false)` = `412`).
+        #[inline] pub fn if_unmodified_since(header: &[u8], last_modified: HttpDate) -> Result<bool, CondError> { Ok(last_modified <= parse_http_date(header)?) }
+        /// Evaluates RFC 9110 §13.1.5 `If-Range` against strong `etag` or exact `last_modified` (`Ok(true)` = process `Range`, `Ok(false)` = send full representation).
+        #[inline] pub fn if_range(header: &[u8], etag: Option<&EntityTag<'_>>, last_modified: Option<HttpDate>) -> Result<bool, CondError> {
+            let b = trim_ows(header); ensure!(!b.is_empty(), CondError::InvalidDate);
+            if b[0] == b'"' || b.starts_with(b"W/") { let et = parse_etag(b)?; return Ok(etag.is_some_and(|cur| cur.strong_eq(&et))); }
+            Ok(last_modified == Some(parse_http_date(b)?))
+        }
+        #[doc = "Outcome of RFC 9110 §13.2.2 conditional request precondition evaluation."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum PreconditionResult { #[doc = "All preconditions passed; perform the requested action (or ignore `Range` if `If-Range` did not match)."] Proceed, #[doc = "All preconditions passed and `If-Range` matched (or was absent) for a `GET` range request (`206 Partial Content`)."] ProcessRange, #[doc = "Precondition failed for `GET`/`HEAD`; respond `304 Not Modified`."] NotModified, #[doc = "Precondition failed; respond `412 Precondition Failed`."] PreconditionFailed }
+        #[doc = "Request precondition header values supplied to [`evaluate_preconditions`]."] #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+        pub struct Preconditions<'a> {
+            #[doc = "Raw `If-Match` header value, if present."] pub if_match: Option<&'a [u8]>, #[doc = "Raw `If-Unmodified-Since` header value, if present."] pub if_unmodified_since: Option<&'a [u8]>,
+            #[doc = "Raw `If-None-Match` header value, if present."] pub if_none_match: Option<&'a [u8]>, #[doc = "Raw `If-Modified-Since` header value, if present."] pub if_modified_since: Option<&'a [u8]>,
+            #[doc = "Raw `If-Range` header value, if present."] pub if_range: Option<&'a [u8]>, #[doc = "`true` if the request includes a `Range` header field."] pub has_range: bool,
+        }
+        /// Evaluates RFC 9110 §13.2.2 conditional request preconditions in exact 5-step precedence order.
+        #[inline] pub fn evaluate_preconditions(method: crate::Method, headers: &Preconditions<'_>, etag: Option<&EntityTag<'_>>, last_modified: Option<HttpDate>) -> Result<PreconditionResult, CondError> {
+            if let Some(im) = headers.if_match { if !if_match(im, etag)? { return Ok(PreconditionResult::PreconditionFailed); } }
+            else if let (Some(ius), Some(lm)) = (headers.if_unmodified_since, last_modified) && let Ok(false) = if_unmodified_since(ius, lm) { return Ok(PreconditionResult::PreconditionFailed); }
+            let is_get_head = matches!(method, crate::Method::Get | crate::Method::Head);
+            if let Some(inm) = headers.if_none_match { if !if_none_match(inm, etag)? { return Ok(if is_get_head { PreconditionResult::NotModified } else { PreconditionResult::PreconditionFailed }); } }
+            else if is_get_head && let (Some(ims), Some(lm)) = (headers.if_modified_since, last_modified) && let Ok(false) = if_modified_since(ims, lm) { return Ok(PreconditionResult::NotModified); }
+            if method == crate::Method::Get && headers.has_range && headers.if_range.is_none_or(|ir| matches!(if_range(ir, etag, last_modified), Ok(true))) { return Ok(PreconditionResult::ProcessRange); }
+            Ok(PreconditionResult::Proceed)
+        }
+        #[doc = "Parsed zero-allocation RFC 9110 §12.5.5 `Vary` header value."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum Vary<'a> { #[doc = "Wildcard `*`: response varies on unenumerated factors."] Any, #[doc = "Validated comma-separated list of HTTP header field-names."] Fields(&'a [u8]) }
+        #[doc = "Zero-allocation iterator over header field-names in a [`Vary`] header value."] #[derive(Clone, Debug)] pub struct VaryIter<'a> { rest: &'a [u8] }
+        impl<'a> Iterator for VaryIter<'a> {
+            type Item = &'a [u8];
+            #[inline] fn next(&mut self) -> Option<Self::Item> { let (b, s) = (self.rest, crate::skip_ows_sep(self.rest, 0, b',')); if s >= b.len() { self.rest = b""; return None; } let e = crate::simd::scan_token_end(b, s); self.rest = &b[e..]; Some(&b[s..e]) }
+        }
+        impl core::iter::FusedIterator for VaryIter<'_> {}
+        impl<'a> Vary<'a> {
+            #[doc = "Parses an RFC 9110 §12.5.5 `Vary` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CondError> { parse_vary(input) }
+            #[doc = "Returns `true` if `Vary` contains `*`."] #[inline(always)] pub const fn is_any(&self) -> bool { matches!(*self, Self::Any) }
+            #[doc = "Returns a zero-allocation iterator over listed field-names (empty for [`Vary::Any`])."] #[inline(always)] pub const fn iter(&self) -> VaryIter<'a> { VaryIter { rest: match *self { Self::Any => b"", Self::Fields(b) => b } } }
+            #[doc = "Returns `true` if `self` is [`Vary::Any`] or lists `header_name` (ASCII case-insensitive)."] #[inline] pub fn contains(&self, header_name: &[u8]) -> bool { self.is_any() || self.iter().any(|f| crate::simd::eq_ci(f, header_name)) }
+        }
+        /// Parses an RFC 9110 §12.5.5 `Vary` header value (`*` or comma-separated header field-names).
+        #[inline] pub fn parse_vary(input: &[u8]) -> Result<Vary<'_>, CondError> {
+            let (b, mut i, mut saw, mut any) = (trim_ows(input), 0usize, false, false);
+            while i < b.len() {
+                i = crate::skip_ows_sep(b, i, b','); if i >= b.len() { break; }
+                let s = i; i = crate::simd::scan_token_end(b, i); ensure!(i > s, CondError::InvalidVary);
+                saw = true; if i - s == 1 && b[s] == b'*' { any = true; }
+                i = crate::skip_ows(b, i); if i < b.len() { ensure!(b[i] == b',', CondError::InvalidVary); i += 1; }
+            }
+            ensure!(saw, CondError::InvalidVary); Ok(if any { Vary::Any } else { Vary::Fields(b) })
+        }
+        /// Parses an RFC 9111 §5.1 `Age` delta-seconds header value, clamping overflow to `u32::MAX`.
+        #[inline] pub fn parse_age(input: &[u8]) -> Result<u32, CondError> { parse_delta_seconds(trim_ows(input)).ok_or(CondError::InvalidAge) }
+        /// Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation.
+        #[inline] pub fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> { crate::range::write_u64_dec(age as u64, dst) }
         #[doc = "Compact, zero-allocation parsed RFC 9111 §5.2 `Cache-Control` directives."] #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
         pub struct CacheControl {
             flags: u16, #[doc = "`max-age=<delta-seconds>` directive."] pub max_age: Option<u32>, #[doc = "`s-maxage=<delta-seconds>` directive."] pub s_maxage: Option<u32>,
@@ -583,24 +653,55 @@ pub mod cond {
             #[doc = "`stale-if-error=<delta-seconds>` directive (RFC 5861)."] pub stale_if_error: Option<u32>,
         }
         macro_rules! cc_flag_fns {
-            ($($doc:literal, $fn:ident => $bit:ident = $val:expr),* $(,)?) => {
+            ($($doc:literal, $fn:ident / $with:ident => $bit:ident = $val:expr),* $(,)?) => {
                 $(const $bit: u16 = $val;)*
                 impl CacheControl {
                     /// Parses an RFC 9111 §5.2 `Cache-Control` header value.
                     #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_cache_control(input) }
-                    $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 })*
+                    $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 }
+                    #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
                     /// Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present).
                     #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
+                    /// Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small.
+                    #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
+                        let mut pos = 0usize;
+                        let push_tok = |dst: &mut [u8], pos: &mut usize, tok: &[u8]| -> Option<()> {
+                            let sep = if *pos > 0 { 2 } else { 0 };
+                            if dst.len().checked_sub(*pos)? < sep + tok.len() { return None; }
+                            if sep > 0 { dst[*pos] = b','; dst[*pos + 1] = b' '; *pos += 2; }
+                            dst[*pos..*pos + tok.len()].copy_from_slice(tok); *pos += tok.len(); Some(())
+                        };
+                        let push_num = |dst: &mut [u8], pos: &mut usize, pfx: &[u8], val: u32| -> Option<()> { push_tok(dst, pos, pfx)?; *pos += crate::range::write_u64_dec(val as u64, &mut dst[*pos..])?; Some(()) };
+                        for (bit, name) in [(CC_PUBLIC, b"public".as_slice()), (CC_PRIVATE, b"private"), (CC_NO_CACHE, b"no-cache"), (CC_NO_STORE, b"no-store"), (CC_NO_TRANSFORM, b"no-transform"), (CC_ONLY_IF_CACHED, b"only-if-cached"), (CC_MUST_REVALIDATE, b"must-revalidate"), (CC_PROXY_REVALIDATE, b"proxy-revalidate"), (CC_IMMUTABLE, b"immutable"), (CC_MUST_UNDERSTAND, b"must-understand")] {
+                            if (self.flags & bit) != 0 { push_tok(dst, &mut pos, name)?; }
+                        }
+                        if let Some(v) = self.max_stale { push_num(dst, &mut pos, b"max-stale=", v)?; } else if self.has_max_stale() { push_tok(dst, &mut pos, b"max-stale")?; }
+                        for (pfx, opt) in [(b"max-age=".as_slice(), self.max_age), (b"s-maxage=", self.s_maxage), (b"min-fresh=", self.min_fresh), (b"stale-while-revalidate=", self.stale_while_revalidate), (b"stale-if-error=", self.stale_if_error)] {
+                            if let Some(v) = opt { push_num(dst, &mut pos, pfx, v)?; }
+                        }
+                        Some(pos)
+                    }
+                    /// Calculates RFC 9111 §4.2.1 freshness lifetime in seconds (`s-maxage` for shared caches > `max-age` > `Expires - Date`).
+                    #[inline] pub fn freshness_lifetime(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>) -> Option<u64> {
+                        if is_shared && let Some(s) = self.s_maxage { return Some(s as u64); }
+                        if let Some(m) = self.max_age { return Some(m as u64); }
+                        if let (Some(d), Some(e)) = (date, expires) { return Some(e.to_unix_secs().saturating_sub(d.to_unix_secs()).max(0) as u64); }
+                        None
+                    }
+                    /// Calculates remaining fresh TTL in seconds (`freshness_lifetime.saturating_sub(current_age)`).
+                    #[inline] pub fn remaining_ttl(&self, is_shared: bool, date: Option<HttpDate>, expires: Option<HttpDate>, current_age: u32) -> Option<u64> {
+                        self.freshness_lifetime(is_shared, date, expires).map(|lt| lt.saturating_sub(current_age as u64))
+                    }
                 }
             };
         }
         cc_flag_fns!(
-            "Returns `true` if `no-cache` was present.", no_cache => CC_NO_CACHE = 1 << 0, "Returns `true` if `no-store` was present.", no_store => CC_NO_STORE = 1 << 1,
-            "Returns `true` if `no-transform` was present.", no_transform => CC_NO_TRANSFORM = 1 << 2, "Returns `true` if `only-if-cached` was present.", only_if_cached => CC_ONLY_IF_CACHED = 1 << 3,
-            "Returns `true` if `public` was present.", public => CC_PUBLIC = 1 << 4, "Returns `true` if `private` was present.", private => CC_PRIVATE = 1 << 5,
-            "Returns `true` if `must-revalidate` was present.", must_revalidate => CC_MUST_REVALIDATE = 1 << 6, "Returns `true` if `proxy-revalidate` was present.", proxy_revalidate => CC_PROXY_REVALIDATE = 1 << 7,
-            "Returns `true` if `immutable` was present.", immutable => CC_IMMUTABLE = 1 << 8, "Returns `true` if `must-understand` was present.", must_understand => CC_MUST_UNDERSTAND = 1 << 9,
-            "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale => CC_MAX_STALE = 1 << 10,
+            "Returns `true` if `no-cache` was present.", no_cache / with_no_cache => CC_NO_CACHE = 1 << 0, "Returns `true` if `no-store` was present.", no_store / with_no_store => CC_NO_STORE = 1 << 1,
+            "Returns `true` if `no-transform` was present.", no_transform / with_no_transform => CC_NO_TRANSFORM = 1 << 2, "Returns `true` if `only-if-cached` was present.", only_if_cached / with_only_if_cached => CC_ONLY_IF_CACHED = 1 << 3,
+            "Returns `true` if `public` was present.", public / with_public => CC_PUBLIC = 1 << 4, "Returns `true` if `private` was present.", private / with_private => CC_PRIVATE = 1 << 5,
+            "Returns `true` if `must-revalidate` was present.", must_revalidate / with_must_revalidate => CC_MUST_REVALIDATE = 1 << 6, "Returns `true` if `proxy-revalidate` was present.", proxy_revalidate / with_proxy_revalidate => CC_PROXY_REVALIDATE = 1 << 7,
+            "Returns `true` if `immutable` was present.", immutable / with_immutable => CC_IMMUTABLE = 1 << 8, "Returns `true` if `must-understand` was present.", must_understand / with_must_understand => CC_MUST_UNDERSTAND = 1 << 9,
+            "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale / with_has_max_stale => CC_MAX_STALE = 1 << 10,
         );
         #[cold] #[inline(never)] fn parse_delta_seconds_long(b: &[u8]) -> Option<u32> { b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) }) }
         #[inline(always)] fn parse_delta_seconds(b: &[u8]) -> Option<u32> { if b.is_empty() { None } else if b.len() <= 9 { let mut v = 0u32; for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; } Some(v) } else { parse_delta_seconds_long(b) } }
