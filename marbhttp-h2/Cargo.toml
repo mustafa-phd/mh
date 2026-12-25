@@ -16,7 +16,8 @@ features = ["std"]
 
 [features]
 default = ["std"]
-std = ["marbhttp-header-secure/std"]
+alloc = []
+std = ["alloc", "marbhttp-header-secure/std"]
 
 [dependencies]
 marbhttp-header-secure = { path = "../marbhttp-header-secure", version = "0.1", default-features = false, features = ["alloc"] }

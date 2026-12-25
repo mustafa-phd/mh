@@ -90,6 +90,7 @@ wire_enum! {
 }
 
 /// Standard HTTP/2 frame flag bitmasks (RFC 9113 §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameFlags;
 impl FrameFlags {
     pub_consts! {
@@ -103,7 +104,7 @@ impl FrameFlags {
 
 doc_struct! {
     /// Decoded 9-byte HTTP/2 frame header (RFC 9113 §4.1).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct FrameHeader { length: u32 => "24-bit payload length (`0..=16_777_215`)."; frame_type: FrameType => "Frame type."; flags: u8 => "Raw 8-bit frame flags."; stream_id: u32 => "31-bit stream identifier (reserved MSB masked out)."; }
 }
 
@@ -149,7 +150,7 @@ impl FrameHeader {
 
 doc_struct! {
     /// Stream priority fields carried by `PRIORITY` and `HEADERS` frames (RFC 9113 §6.3).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct PrioritySpec { exclusive: bool => "Exclusive stream dependency flag."; dependency: u32 => "31-bit stream dependency identifier."; weight: u8 => "Raw weight byte (`weight + 1` in `1..=256`)."; }
 }
 /// Parsed RFC 9218 §4 Extensible Priority parameters (`u` urgency and `i` incremental), unified on [`ExtensiblePriority`].
@@ -182,7 +183,7 @@ wire_enum! {
 
 doc_struct! {
     /// A single decoded `SETTINGS` key-value pair.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Setting { id: SettingId => "Setting parameter identifier."; value: u32 => "32-bit setting value."; }
 }
 
@@ -254,7 +255,7 @@ impl<'a> Iterator for OriginIter<'a> {
 
 doc_struct_enum! {
     /// Zero-copy typed representation of an HTTP/2 frame (RFC 9113 §6).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Frame<'a> {
         Data => "`DATA` frame (`0x0`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", data: &'a [u8] => "Application payload (unpadded).", pad_len: u8 => "Padding length (0 when unpadded).", }
         Headers => "`HEADERS` frame (`0x1`)." { stream_id: u32 => "Non-zero stream ID.", end_stream: bool => "`END_STREAM` flag.", end_headers: bool => "`END_HEADERS` flag.", priority: Option<PrioritySpec> => "Optional priority spec.", header_block: &'a [u8] => "HPACK field block fragment.", pad_len: u8 => "Padding length (0 when unpadded).", }
