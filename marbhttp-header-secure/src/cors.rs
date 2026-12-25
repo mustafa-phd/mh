@@ -49,18 +49,12 @@ compact_items! {
     #[doc = "Parsed `Access-Control-Request-Headers` (or non-wildcard CORS header list)."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct CorsRequestHeaders<'a> { raw: &'a [u8], known: KnownHeaderMask, has_custom: bool }
     #[doc = "Parsed `Access-Control-Allow-Headers` or `Access-Control-Expose-Headers` value."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CorsHeaderList<'a> { #[doc = "Wildcard `*`."] Any, #[doc = "Validated comma-separated header-name list."] List(CorsRequestHeaders<'a>) }
     #[doc = "Zero-copy iterator over validated `tchar` header names in a CORS header list."] #[derive(Clone, Debug)] pub struct CorsHeaderIter<'a> { rest: &'a [u8] }
-    impl_error_display!(CorsError {
-        Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token",
-        InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value",
-        InvalidMaxAge => "invalid Access-Control-Max-Age value", Overflow => "CORS numeric or buffer overflow", InvalidSyntax => "invalid CORS header syntax",
-    });
+    impl_error_display!(CorsError { Empty => "empty CORS header value", InvalidOrigin => "invalid Origin header value", InvalidMethod => "invalid CORS method token", InvalidHeaderName => "invalid CORS header name", InvalidCredentials => "invalid Access-Control-Allow-Credentials value", InvalidMaxAge => "invalid Access-Control-Max-Age value", Overflow => "CORS numeric or buffer overflow", InvalidSyntax => "invalid CORS header syntax" });
     impl From<SinkOverflow> for CorsError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
     #[inline(always)] fn is_tchar_token(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) }
     #[inline(always)] fn next_comma_tok<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> { while !rest.is_empty() { let (p, nx) = split_byte_swar(rest, b','); *rest = nx.unwrap_or(b""); let t = trim_ows(p); if !t.is_empty() { return Some(t); } } None }
     #[inline(always)] fn parse_comma_list<'a>(mut rest: &'a [u8], mut on_tok: impl FnMut(&'a [u8]) -> Result<(), CorsError>) -> Result<(), CorsError> { loop { let (p, nx) = split_byte_swar(rest, b','); on_tok(trim_ows(p))?; match nx { Some(r) => rest = r, None => return Ok(()) } } }
-    #[inline] fn write_comma_list<S: ByteSink + ?Sized, T>(items: impl IntoIterator<Item = T>, out: &mut S, mut write_one: impl FnMut(T, &mut S) -> Result<(), CorsError>) -> Result<usize, CorsError> {
-        write_atomic(out, |s| { let mut first = true; for item in items { if !first { s.try_extend_from_slice(b", ")?; } first = false; write_one(item, s)?; } ensure!(!first, CorsError::Empty); Ok(()) })
-    }
+    #[inline] fn write_comma_list<S: ByteSink + ?Sized, T>(items: impl IntoIterator<Item = T>, out: &mut S, mut write_one: impl FnMut(T, &mut S) -> Result<(), CorsError>) -> Result<usize, CorsError> { write_atomic(out, |s| { let mut first = true; for item in items { if !first { s.try_extend_from_slice(b", ")?; } first = false; write_one(item, s)?; } ensure!(!first, CorsError::Empty); Ok(()) }) }
     impl<'a> Origin<'a> {
         #[inline] fn parse_tuple_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
             let (scheme, auth) = if s.len() >= 8 && read_le_u64(s, 0) == u64::from_le_bytes(*b"https://") { (&s[..5], &s[8..]) }
@@ -94,22 +88,11 @@ compact_items! {
         Ok(n) }
     #[doc = "Transactionally encodes `Access-Control-Max-Age` seconds into `out`."] #[inline] pub fn encode_max_age<S: ByteSink + ?Sized>(seconds: u64, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| Ok(write_u64_sink(seconds, s)?)) }
     impl<'a> CorsMethod<'a> {
-        #[inline(always)] fn classify_token(s: &'a [u8]) -> Self {
-            match s {
-                b"GET" => Self::Get, b"PUT" => Self::Put, b"HEAD" => Self::Head, b"POST" => Self::Post, b"TRACE" => Self::Trace,
-                b"PATCH" => Self::Patch, b"DELETE" => Self::Delete, b"CONNECT" => Self::Connect, b"OPTIONS" => Self::Options, _ => Self::Other(s), } }
-        #[doc = "Parses an `Access-Control-Request-Method` (or single CORS method) token in O(1) time."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
-            let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty);
-            let m = Self::classify_token(s); if matches!(m, Self::Other(_)) { ensure!(is_tchar_token(s), CorsError::InvalidMethod); } Ok(m) }
-        #[doc = "Returns the wire byte representation of this method."] #[inline(always)] pub const fn as_bytes(&self) -> &'a [u8] {
-            match *self { Self::Get => b"GET", Self::Head => b"HEAD", Self::Post => b"POST", Self::Put => b"PUT", Self::Delete => b"DELETE", Self::Connect => b"CONNECT", Self::Options => b"OPTIONS", Self::Trace => b"TRACE", Self::Patch => b"PATCH", Self::Other(s) => s }
-        }
-        #[doc = "Returns the single-bit mask for standard methods, or `0` for [`Self::Other`]."] #[inline(always)] pub const fn bit(&self) -> u16 {
-            match *self { Self::Get => 1, Self::Head => 2, Self::Post => 4, Self::Put => 8, Self::Delete => 16, Self::Connect => 32, Self::Options => 64, Self::Trace => 128, Self::Patch => 256, Self::Other(_) => 0 }
-        }
-        #[doc = "Transactionally encodes this method into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-            let b = self.as_bytes(); if matches!(*self, Self::Other(_)) { ensure!(is_tchar_token(b), CorsError::InvalidMethod); } write_atomic(out, |s| Ok(s.try_extend_from_slice(b)?))
-        } }
+        #[inline(always)] fn classify_token(s: &'a [u8]) -> Self { match s { b"GET" => Self::Get, b"PUT" => Self::Put, b"HEAD" => Self::Head, b"POST" => Self::Post, b"TRACE" => Self::Trace, b"PATCH" => Self::Patch, b"DELETE" => Self::Delete, b"CONNECT" => Self::Connect, b"OPTIONS" => Self::Options, _ => Self::Other(s) } }
+        #[doc = "Parses an `Access-Control-Request-Method` (or single CORS method) token in O(1) time."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); let m = Self::classify_token(s); if matches!(m, Self::Other(_)) { ensure!(is_tchar_token(s), CorsError::InvalidMethod); } Ok(m) }
+        #[doc = "Returns the wire byte representation of this method."] #[inline(always)] pub const fn as_bytes(&self) -> &'a [u8] { match *self { Self::Get => b"GET", Self::Head => b"HEAD", Self::Post => b"POST", Self::Put => b"PUT", Self::Delete => b"DELETE", Self::Connect => b"CONNECT", Self::Options => b"OPTIONS", Self::Trace => b"TRACE", Self::Patch => b"PATCH", Self::Other(s) => s } }
+        #[doc = "Returns the single-bit mask for standard methods, or `0` for [`Self::Other`]."] #[inline(always)] pub const fn bit(&self) -> u16 { match *self { Self::Get => 1, Self::Head => 2, Self::Post => 4, Self::Put => 8, Self::Delete => 16, Self::Connect => 32, Self::Options => 64, Self::Trace => 128, Self::Patch => 256, Self::Other(_) => 0 } }
+        #[doc = "Transactionally encodes this method into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { let b = self.as_bytes(); if matches!(*self, Self::Other(_)) { ensure!(is_tchar_token(b), CorsError::InvalidMethod); } write_atomic(out, |s| Ok(s.try_extend_from_slice(b)?)) } }
     #[doc = "Parses an `Access-Control-Request-Method` header value."] #[inline] pub fn parse_request_method(input: &[u8]) -> Result<CorsMethod<'_>, CorsError> { CorsMethod::parse(input) }
     impl CorsMethodMask {
         #[doc = "Empty method mask."] pub const EMPTY: Self = Self(0);
@@ -127,19 +110,12 @@ compact_items! {
                 let bit = CorsMethod::classify_token(tok).bit();
                 if bit != 0 { standard.0 |= bit; } else { ensure!(is_tchar_token(tok) && tok != b"*", CorsError::InvalidMethod); has_custom = true; } Ok(())
             })?; Ok(Self::List { raw: s, standard, has_custom }) }
-        #[doc = "Returns `true` if `method` is allowed (O(1) for wildcard and standard methods)."] #[inline] pub fn allows(&self, method: CorsMethod<'_>) -> bool {
-            match *self { Self::Any => true, Self::List { standard, has_custom, .. } => if method.bit() != 0 { standard.contains(method) } else { has_custom && self.iter().any(|m| m == method) } }
-        }
+        #[doc = "Returns `true` if `method` is allowed (O(1) for wildcard and standard methods)."] #[inline] pub fn allows(&self, method: CorsMethod<'_>) -> bool { match *self { Self::Any => true, Self::List { standard, has_custom, .. } => if method.bit() != 0 { standard.contains(method) } else { has_custom && self.iter().any(|m| m == method) } } }
         #[doc = "Returns a zero-copy iterator over the parsed methods (empty for [`Self::Any`])."] #[inline] pub const fn iter(&self) -> CorsMethodIter<'a> { match *self { Self::Any => CorsMethodIter { rest: b"" }, Self::List { raw, .. } => CorsMethodIter { rest: raw } } }
         #[doc = "Transactionally encodes this `Access-Control-Allow-Methods` value into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-            match *self {
-                Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)),
-                Self::List { .. } => write_comma_list(self.iter(), out, |m, s| { bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod); m.encode(s)?; Ok(()) }),
-            } } }
+            match *self { Self::Any => write_atomic(out, |s| Ok(s.try_push(b'*')?)), Self::List { .. } => write_comma_list(self.iter(), out, |m, s| { bail_if!(matches!(m, CorsMethod::Other(b"*")), CorsError::InvalidMethod); m.encode(s)?; Ok(()) }) } } }
     #[doc = "Parses an `Access-Control-Allow-Methods` header value."] #[inline] pub fn parse_allow_methods(input: &[u8]) -> Result<CorsMethods<'_>, CorsError> { CorsMethods::parse(input) }
-    #[doc = "Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`."] #[inline] pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> {
-        write_comma_list(methods, out, |m, s| { bail_if!(matches!(*m, CorsMethod::Other(b"*")) && methods.len() > 1, CorsError::InvalidMethod); m.encode(s)?; Ok(()) })
-    }
+    #[doc = "Transactionally encodes a slice of [`CorsMethod`] values for `Access-Control-Allow-Methods`."] #[inline] pub fn encode_allow_methods<S: ByteSink + ?Sized>(methods: &[CorsMethod<'_>], out: &mut S) -> Result<usize, CorsError> { write_comma_list(methods, out, |m, s| { bail_if!(matches!(*m, CorsMethod::Other(b"*")) && methods.len() > 1, CorsError::InvalidMethod); m.encode(s)?; Ok(()) }) }
     impl KnownHeaderMask {
         #[doc = "Empty header bitmask."] pub const EMPTY: Self = Self(0);
         #[doc = "Inserts `header` into the bitmask in O(1) time."] #[inline(always)] pub fn insert(&mut self, header: KnownHeader) { self.0 |= 1u128 << header.index(); }
@@ -159,24 +135,17 @@ compact_items! {
         #[doc = "Returns the O(1) [`KnownHeaderMask`] of all recognized standard headers in the list."] #[inline(always)] pub const fn known_mask(&self) -> KnownHeaderMask { self.known }
         #[doc = "Returns `true` if any custom header outside [`KnownHeader`] appeared in the list."] #[inline(always)] pub const fn has_custom(&self) -> bool { self.has_custom }
         #[doc = "Returns `true` in O(1) if `header` appeared in the list."] #[inline(always)] pub const fn contains_known(&self, header: KnownHeader) -> bool { self.known.contains(header) }
-        #[doc = "Returns `true` if `name` (ASCII case-insensitive) appeared in the list (O(1) for known headers)."] #[inline] pub fn contains(&self, name: &[u8]) -> bool {
-            if let Some(kh) = classify_known_header(name) { self.known.contains(kh) } else { self.has_custom && self.iter().any(|h| h.eq_ignore_ascii_case(name)) } }
+        #[doc = "Returns `true` if `name` (ASCII case-insensitive) appeared in the list (O(1) for known headers)."] #[inline] pub fn contains(&self, name: &[u8]) -> bool { if let Some(kh) = classify_known_header(name) { self.known.contains(kh) } else { self.has_custom && self.iter().any(|h| h.eq_ignore_ascii_case(name)) } }
         #[doc = "Returns a zero-copy iterator over all validated header name tokens."] #[inline] pub const fn iter(&self) -> CorsHeaderIter<'a> { CorsHeaderIter { rest: self.raw } }
-        #[doc = "Transactionally serializes this header list into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-            write_comma_list(self.iter(), out, |h, s| { ensure!(is_tchar_token(h) && h != b"*", CorsError::InvalidHeaderName); Ok(s.try_extend_from_slice(h)?) }) } }
+        #[doc = "Transactionally serializes this header list into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_comma_list(self.iter(), out, |h, s| { ensure!(is_tchar_token(h) && h != b"*", CorsError::InvalidHeaderName); Ok(s.try_extend_from_slice(h)?) }) } }
     #[doc = "Parses an `Access-Control-Request-Headers` header value."] #[inline] pub fn parse_request_headers(input: &[u8]) -> Result<CorsRequestHeaders<'_>, CorsError> { CorsRequestHeaders::parse(input) }
     impl<'a> CorsHeaderList<'a> {
-        #[doc = "Parses `Access-Control-Allow-Headers` or `Access-Control-Expose-Headers` (`*` or header-name list)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
-            let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty);
-            if s == b"*" { Ok(Self::Any) } else { Ok(Self::List(CorsRequestHeaders::parse_trimmed(s)?)) } }
+        #[doc = "Parses `Access-Control-Allow-Headers` or `Access-Control-Expose-Headers` (`*` or header-name list)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); if s == b"*" { Ok(Self::Any) } else { Ok(Self::List(CorsRequestHeaders::parse_trimmed(s)?)) } }
         #[doc = "Returns `true` in O(1) if `header` is allowed/exposed."] #[inline(always)] pub const fn allows_known(&self, header: KnownHeader) -> bool { match *self { Self::Any => true, Self::List(ref l) => l.contains_known(header) } }
         #[doc = "Returns `true` if `name` (ASCII case-insensitive) is allowed/exposed."] #[inline] pub fn allows(&self, name: &[u8]) -> bool { match *self { Self::Any => true, Self::List(ref l) => l.contains(name) } }
         #[doc = "Returns a zero-copy iterator over the listed header names (empty for [`Self::Any`])."] #[inline] pub const fn iter(&self) -> CorsHeaderIter<'a> { match *self { Self::Any => CorsHeaderIter { rest: b"" }, Self::List(ref l) => l.iter() } }
-        #[doc = "Transactionally serializes this header list into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-            write_atomic(out, |s| match *self { Self::Any => Ok(s.try_push(b'*')?), Self::List(ref l) => { l.encode(s)?; Ok(()) } }) } }
+        #[doc = "Transactionally serializes this header list into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| match *self { Self::Any => Ok(s.try_push(b'*')?), Self::List(ref l) => { l.encode(s)?; Ok(()) } }) } }
     #[doc = "Parses an `Access-Control-Allow-Headers` header value."] #[inline] pub fn parse_allow_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> { CorsHeaderList::parse(input) }
     #[doc = "Parses an `Access-Control-Expose-Headers` header value."] #[inline] pub fn parse_expose_headers(input: &[u8]) -> Result<CorsHeaderList<'_>, CorsError> { CorsHeaderList::parse(input) }
-    #[doc = "Transactionally encodes a slice of header names for `Access-Control-Request-Headers`, `Access-Control-Allow-Headers`, or `Access-Control-Expose-Headers`."] #[inline] pub fn encode_header_names<S: ByteSink + ?Sized>(names: &[&[u8]], out: &mut S) -> Result<usize, CorsError> {
-        write_comma_list(names, out, |&name, s| { ensure!(is_tchar_token(name) && !(name == b"*" && names.len() > 1), CorsError::InvalidHeaderName); Ok(s.try_extend_from_slice(name)?) })
-    }
+    #[doc = "Transactionally encodes a slice of header names for `Access-Control-Request-Headers`, `Access-Control-Allow-Headers`, or `Access-Control-Expose-Headers`."] #[inline] pub fn encode_header_names<S: ByteSink + ?Sized>(names: &[&[u8]], out: &mut S) -> Result<usize, CorsError> { write_comma_list(names, out, |&name, s| { ensure!(is_tchar_token(name) && !(name == b"*" && names.len() > 1), CorsError::InvalidHeaderName); Ok(s.try_extend_from_slice(name)?) }) }
 }

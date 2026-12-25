@@ -49,6 +49,7 @@ compact_items! {
                 ensure!(!n.is_empty() && tchar_name_valid(n), SecureError::MalformedHeaderName); ensure!(value_control_free(v), SecureError::MalformedHeaderValue);
                 add_bytes = add_bytes.checked_add(n.len()).and_then(|s| s.checked_add(v.len())).ok_or(SecureError::TooLarge)?; }
             ensure!(self.buf.len().checked_add(add_bytes).is_some_and(|n| n <= u32::MAX as usize) && self.entries.len().checked_add(headers.len()).is_some_and(|n| n < NONE as usize), SecureError::TooLarge);
+            self.buf.reserve(add_bytes); self.entries.reserve(headers.len());
             for h in headers { let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf)); self.push_validated(classify_known_header(n), n, v, false); } Ok(()) }
         #[doc = "Returns the total number of header entries (including multi-value occurrences)."] #[inline(always)] pub const fn len(&self) -> usize { self.len }
         #[doc = "Returns `true` if this map contains no header entries."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }

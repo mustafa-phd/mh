@@ -37,67 +37,48 @@ compact_items! {
     #[inline(always)] fn hex2_non_ctl(s: &[u8], i: usize) -> bool { s.get(i + 1..i + 3).is_some_and(|x| { let (hi, lo) = (HEX_LUT[x[0] as usize], HEX_LUT[x[1] as usize]); (hi | lo) != 0xFF && { let v = (hi << 4) | lo; v >= 0x20 && v != 0x7f } }) }
     #[inline(always)] fn parse_v4_oct(s: &[u8], i: usize) -> Option<usize> {
         let (l, d0) = (s.len(), s.get(i)?.wrapping_sub(b'0')); if d0 > 9 { return None; } let j = i + 1; if d0 == 0 || j >= l || s[j] == b'.' { return Some(j); }
-        let d1 = s[j].wrapping_sub(b'0'); if d1 > 9 { return None; } let k = j + 1; if k >= l || s[k] == b'.' { return Some(k); } let d2 = s[k].wrapping_sub(b'0');
-        (d2 <= 9 && (d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) <= 255).then_some(k + 1) }
+        let d1 = s[j].wrapping_sub(b'0'); if d1 > 9 { return None; } let k = j + 1; if k >= l || s[k] == b'.' { return Some(k); }
+        let d2 = s[k].wrapping_sub(b'0'); (d2 <= 9 && (d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) <= 255).then_some(k + 1) }
     /// Validates a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`, no leading zeros).
     #[doc(hidden)] #[cold] #[inline(never)] pub fn _fast_canonical_ipv4(s: &[u8]) -> bool {
-        let (l, mut i) = (s.len(), 0usize); if !(7..=15).contains(&l) { return false; } for oct in 0..4 {
-            let Some(nx) = parse_v4_oct(s, i) else { return false };
-            if oct < 3 { if nx >= l || s[nx] != b'.' { return false; } i = nx + 1; } else { return nx == l; }
-        } false }
+        let (l, mut i) = (s.len(), 0usize); if !(7..=15).contains(&l) { return false; }
+        for oct in 0..4 { let Some(nx) = parse_v4_oct(s, i) else { return false }; if oct < 3 { if nx >= l || s[nx] != b'.' { return false; } i = nx + 1; } else { return nx == l; } } false }
     /// Parses an optional numeric port starting at `v[i]` up to EOF (or `/` / `?` when `allow_tail` is true).
     #[doc(hidden)] #[inline(always)] pub fn _parse_port_tail(v: &[u8], mut i: usize, allow_tail: bool) -> Option<(Option<u16>, usize)> {
-        let (start, mut p) = (i, 0u32); while i < v.len() {
-            let (b, d) = (v[i], v[i].wrapping_sub(b'0')); if d <= 9 { if i - start >= 5 { return None; } (p, i) = (p * 10 + d as u32, i + 1); }
-            else if allow_tail && (b == b'/' || b == b'?') { break; } else { return None; }
-        }
+        let (start, mut p) = (i, 0u32);
+        while i < v.len() { let (b, d) = (v[i], v[i].wrapping_sub(b'0')); if d <= 9 { if i - start >= 5 { return None; } (p, i) = (p * 10 + d as u32, i + 1); } else if allow_tail && (b == b'/' || b == b'?') { break; } else { return None; } }
         if i == start { Some((None, i)) } else if p > 65_535 { None } else { Some((Some(p as u16), i)) } }
     #[inline(always)] fn bad_ipv6_char(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = b.wrapping_sub(b'0').saturating_sub(10).min((b | 0x20).wrapping_sub(b'a').saturating_sub(5)); } r }
     #[inline(always)] fn ipv6_masks_valid(n: usize, col: u64, bad: u64) -> bool {
-        if !(2..=39).contains(&n) { return false; } let mask = (1u64 << n) - 1; if (bad & mask) != 0 { return false; } let (c, last) = (col & mask, 1u64 << (n - 1));
-        let dc = c & (c >> 1);
+        if !(2..=39).contains(&n) { return false; } let mask = (1u64 << n) - 1; if (bad & mask) != 0 { return false; } let (c, last) = (col & mask, 1u64 << (n - 1)); let dc = c & (c >> 1);
         if (c & (c >> 1) & (c >> 2)) != 0 || (dc & dc.wrapping_sub(1)) != 0 || ((c & 1) != 0 && (c & 2) == 0) || ((c & last) != 0 && (c & (last >> 1)) == 0) { return false; }
-        let (h, h1) = ((!c) & mask, ((!c) & mask) & (((!c) & mask) >> 1)); if (h1 & (h1 >> 2) & (h >> 4)) != 0 { return false; }
-        let g = (h & !(h << 1)).count_ones(); if dc != 0 { g < 8 } else { g == 8 } }
+        let h = (!c) & mask; let h1 = h & (h >> 1); if (h1 & (h1 >> 2) & (h >> 4)) != 0 { return false; } let g = (h & !(h << 1)).count_ones(); if dc != 0 { g < 8 } else { g == 8 } }
     #[inline(always)] fn scan_ipv6_masks<const FIND_RB: bool>(v: &[u8], s_off: usize, max_len: usize) -> (u64, u64, u64) {
-        let (end, mut off, mut shift, mut rb, mut col, mut bad) = (v.len().min(s_off + max_len), s_off, 0u32, 0u64, 0u64, 0u64); while off + 16 <= end {
-            let ch = chunk16(v, off); let r = if FIND_RB { byte_mask_16(ch, b']') } else { 0 };
-            rb |= (r as u64) << shift; col |= (byte_mask_16(ch, b':') as u64) << shift; bad |= (nonzero_mask_16(bad_ipv6_char(ch)) as u64) << shift;
-            off += 16; shift += 16; if FIND_RB && r != 0 { return (rb, col, bad); }
-        } for (i, &b) in v[off..end].iter().enumerate() {
-            let bit = 1u64 << (shift as usize + i);
-            if FIND_RB && b == b']' { rb |= bit; break; } else if b == b':' { col |= bit; } else if HEX_LUT[b as usize] == 0xFF { bad |= bit; }
-        } (rb, col, bad) }
-    #[inline(always)] fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
-        let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48); if rb == 0 { return None; } let n = rb.trailing_zeros() as usize;
-        ipv6_masks_valid(n, col, bad).then_some(s_off + n) }
+        let (end, mut off, mut shift, mut rb, mut col, mut bad) = (v.len().min(s_off + max_len), s_off, 0u32, 0u64, 0u64, 0u64);
+        while off + 16 <= end { let ch = chunk16(v, off); let r = if FIND_RB { byte_mask_16(ch, b']') } else { 0 }; rb |= (r as u64) << shift; col |= (byte_mask_16(ch, b':') as u64) << shift; bad |= (nonzero_mask_16(bad_ipv6_char(ch)) as u64) << shift; off += 16; shift += 16; if FIND_RB && r != 0 { return (rb, col, bad); } }
+        for (i, &b) in v[off..end].iter().enumerate() { let bit = 1u64 << (shift as usize + i); if FIND_RB && b == b']' { rb |= bit; break; } else if b == b':' { col |= bit; } else if HEX_LUT[b as usize] == 0xFF { bad |= bit; } } (rb, col, bad) }
+    #[inline(always)] fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> { let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48); if rb == 0 { return None; } let n = rb.trailing_zeros() as usize; ipv6_masks_valid(n, col, bad).then_some(s_off + n) }
     #[cold] #[inline(never)] fn is_bare_ipv6_slow(s: &[u8]) -> bool {
         let (len, mut i, mut groups, mut seen_dc) = (s.len(), 0usize, 0u8, false);
-        if s[0] == b':' { if s[1] != b':' { return false; } (seen_dc, i) = (true, 2); if i == len { return true; } } while i < len {
+        if s[0] == b':' { if s[1] != b':' { return false; } (seen_dc, i) = (true, 2); if i == len { return true; } }
+        while i < len {
             let (seg, mut digits) = (i, 0u8); while i < len && digits < 4 && HEX_LUT[s[i] as usize] != 0xFF { (i, digits) = (i + 1, digits + 1); }
-            if i == len { if digits == 0 || groups >= 8 { return false; } groups += 1; break; } match s[i] {
-                b':' => {
-                    if digits == 0 || groups >= 8 || i + 1 >= len { return false; } (groups, i) = (groups + 1, i + 1);
-                    if s[i] == b':' { if seen_dc { return false; } (seen_dc, i) = (true, i + 1); if i == len { break; } }
-                } b'.' => { if !_fast_canonical_ipv4(&s[seg..]) { return false; } groups += 2; break; } _ => return false, }
-        }
-        if seen_dc { groups < 8 } else { groups == 8 } }
+            if i == len { if digits == 0 || groups >= 8 { return false; } groups += 1; break; }
+            match s[i] {
+                b':' => { if digits == 0 || groups >= 8 || i + 1 >= len { return false; } (groups, i) = (groups + 1, i + 1); if s[i] == b':' { if seen_dc { return false; } (seen_dc, i) = (true, i + 1); if i == len { break; } } }
+                b'.' => { if !_fast_canonical_ipv4(&s[seg..]) { return false; } groups += 2; break; } _ => return false, }
+        } if seen_dc { groups < 8 } else { groups == 8 } }
     /// Validates an unbracketed RFC 3986 IPv6 address literal (including embedded IPv4).
     #[inline] pub(crate) fn is_bare_ipv6(s: &[u8]) -> bool {
         let len = s.len(); if !(2..=45).contains(&len) { return false; }
-        if len <= 39 {
-            let (_, col, bad) = scan_ipv6_masks::<false>(s, 0, len); if bad == 0 { return ipv6_masks_valid(len, col, 0); }
-            if !s.contains(&b'.') { return false; }
-        } is_bare_ipv6_slow(s) }
+        if len <= 39 { let (_, col, bad) = scan_ipv6_masks::<false>(s, 0, len); if bad == 0 { return ipv6_masks_valid(len, col, 0); } else if !s.contains(&b'.') { return false; } } is_bare_ipv6_slow(s) }
     #[cold] #[inline(never)] fn parse_ipv6_slow(v: &[u8], start: usize) -> Option<usize> {
         let (s_off, max_end) = (start + 1, v.len().min(start + 47)); if s_off + 2 >= max_end { return None; }
         let rel = v[s_off..max_end].iter().position(|&b| b == b']')?; is_bare_ipv6(&v[s_off..s_off + rel]).then_some(s_off + rel) }
-    #[inline(always)] fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> {
-        if start + 3 >= v.len() { return None; } scan_ipv6_fast(v, start + 1).or_else(|| parse_ipv6_slow(v, start)) }
+    #[inline(always)] fn parse_bracketed_ipv6_end(v: &[u8], start: usize) -> Option<usize> { (start + 3 < v.len()).then(|| scan_ipv6_fast(v, start + 1).or_else(|| parse_ipv6_slow(v, start))).flatten() }
     #[inline] fn parse_ipv6_authority(v: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
         let after = parse_bracketed_ipv6_end(v, 0)? + 1;
-        let port = if after == v.len() { None } else if v[after] == b':' { _parse_port_tail(v, after + 1, false)?.0 } else { return None };
-        Some((after, port, HostKind::Ipv6)) }
+        let port = if after == v.len() { None } else if v[after] == b':' { _parse_port_tail(v, after + 1, false)?.0 } else { return None }; Some((after, port, HostKind::Ipv6)) }
     #[cold] #[inline(never)] fn host_fast_long(s: &[u8]) -> bool {
         let (sl, mut i, mut ph, mut ls, mut pe) = (s.len(), 0usize, 0u16, 0usize, 0usize); loop {
             let (c, dots) = (chunk16(s, i), byte_mask_16(chunk16(s, i), b'.'));
@@ -148,47 +129,31 @@ compact_items! {
         let (hp_orig, pp) = v.iter().position(|&b| b == b':').map_or((v, None), |c| (&v[..c], Some(&v[c + 1..])));
         let port = match pp { Some(p) => parse_port_opt(p)?, None => None }; validate_host_slow(hp_orig).map(|kind| (hp_orig.len(), port, kind)) }
     #[inline(always)] fn split_host_fast(value: &[u8]) -> Result<(&[u8], Option<u16>, bool), bool> {
-        let l = value.len(); if l == 0 || l > 261 { return Err(false); }
-        if value[0] == b'[' { return Err(true); }
+        let l = value.len(); if l == 0 || l > 261 { return Err(false); } else if value[0] == b'[' { return Err(true); }
         if value[l - 1].is_ascii_digit() {
             let Some((h, p)) = _split_digit_end_port(value) else { return Err(false) }; if h.len() > 255 { return Err(false); }
             return Ok((h, p, h[h.len() - 1].is_ascii_digit() && _fast_canonical_ipv4(h)));
         }
         if l > 255 && !(l == 256 && value[255] == b':') { return Err(false); } Ok((value, None, false)) }
     #[inline(always)] fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
-        match split_host_fast(value) {
-            Ok((h, p, true)) => Some((h.len(), p, HostKind::Ipv4)),
-            Ok((h, p, false)) if host_fast_ok(h) => Some((h.len(), p, HostKind::RegName)),
-            Ok(_) => host_valid_slow(value),
-            Err(true) => parse_ipv6_authority(value),
-            Err(false) => None, } }
+        match split_host_fast(value) { Ok((h, p, true)) => Some((h.len(), p, HostKind::Ipv4)), Ok((h, p, false)) if host_fast_ok(h) => Some((h.len(), p, HostKind::RegName)), Ok(_) => host_valid_slow(value), Err(true) => parse_ipv6_authority(value), Err(false) => None } }
     #[cold] #[inline(never)] pub(crate) fn host_valid_impl(value: &[u8]) -> bool { parse_host_parts(value).is_some() }
     #[inline(always)] fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize { match PCHAR_LUT[pq[i] as usize] { 1 => 1, 2 if br => 1, 3 if hex2_ok(pq, i) => 3, _ => 0 } }
     #[cold] #[inline(never)] fn pchar_scalar_scan<const FIND_Q: bool>(pq: &[u8], br: bool, mut q: Option<usize>, base: usize) -> Option<Option<usize>> {
-        let mut i = 0;
-        while i < pq.len() { let s = pchar_step(pq, i, br); if s == 0 { return None; }
-        if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(base + i); } i += s; }
-        Some(q) }
+        let mut i = 0; while i < pq.len() { let s = pchar_step(pq, i, br); if s == 0 { return None; } else if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(base + i); } i += s; } Some(q) }
     #[cold] #[inline(never)] fn pchar_hybrid_scan<const FIND_Q: bool>(pq: &[u8], mut i: usize, br: bool, mut q: Option<usize>) -> Option<Option<usize>> {
         while pq.len() - i >= 16 {
-            let (c, bits) = (chunk16(pq, i), u128::from_le_bytes(bad_pchar(chunk16(pq, i)))); if bits == 0 {
-                if FIND_Q && q.is_none() { let qm = byte_mask_16(c, b'?'); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } } i += 16; continue;
-            } let adv = (bits.trailing_zeros() >> 3) as usize;
+            let (c, bits) = (chunk16(pq, i), u128::from_le_bytes(bad_pchar(chunk16(pq, i))));
+            if bits == 0 { if FIND_Q && q.is_none() { let qm = byte_mask_16(c, b'?'); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } } i += 16; continue; }
+            let adv = (bits.trailing_zeros() >> 3) as usize;
             if FIND_Q && q.is_none() && adv > 0 { let qm = byte_mask_16(c, b'?') & ((1u16 << adv) - 1); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } }
-            i += adv; let s = pchar_step(pq, i, br); if s == 0 { return None; }
-            if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(i); } i += s;
-        }
-        if i >= pq.len() { Some(q) } else { pchar_scalar_scan::<FIND_Q>(&pq[i..], br, q, i) } }
+            i += adv; let s = pchar_step(pq, i, br); if s == 0 { return None; } else if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(i); } i += s;
+        } if i >= pq.len() { Some(q) } else { pchar_scalar_scan::<FIND_Q>(&pq[i..], br, q, i) } }
     #[inline(never)] fn pchar_long_scan<const FIND_Q: bool>(pq: &[u8], br: bool) -> Option<Option<usize>> {
         if !FIND_Q { let pos = scan_ge16_pos(pq, bad_pchar); return if pos == pq.len() { Some(None) } else { pchar_hybrid_scan::<false>(pq, pos, br, None) }; }
-        let (len, (chunks, rem), mut i, mut q) = (pq.len(), pq.as_chunks::<16>(), 0usize, None); for c in chunks {
-            if u128::from_ne_bytes(bad_pchar(c)) != 0 { return pchar_hybrid_scan::<true>(pq, i, br, q); }
-            if q.is_none() { let qm = byte_mask_16(c, b'?'); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } } i += 16;
-        }
-        if !rem.is_empty() {
-            let (tail, c) = (len - 16, chunk16(pq, len - 16)); if u128::from_ne_bytes(bad_pchar(c)) != 0 { return pchar_hybrid_scan::<true>(pq, i, br, q); }
-            if q.is_none() { let qm = byte_mask_16(c, b'?') >> (i - tail); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } }
-        } Some(q) }
+        let (len, (chunks, rem), mut i, mut q) = (pq.len(), pq.as_chunks::<16>(), 0usize, None);
+        for c in chunks { if u128::from_ne_bytes(bad_pchar(c)) != 0 { return pchar_hybrid_scan::<true>(pq, i, br, q); } else if q.is_none() { let qm = byte_mask_16(c, b'?'); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } } i += 16; }
+        if !rem.is_empty() { let (tail, c) = (len - 16, chunk16(pq, len - 16)); if u128::from_ne_bytes(bad_pchar(c)) != 0 { return pchar_hybrid_scan::<true>(pq, i, br, q); } else if q.is_none() { let qm = byte_mask_16(c, b'?') >> (i - tail); if qm != 0 { q = Some(i + qm.trailing_zeros() as usize); } } } Some(q) }
     #[inline(always)] fn pchar_fast_no_query(buf: &[u8], off: usize, len: usize) -> bool {
         if len <= 8 {
             if buf.len() - off >= 8 { let mask = u64::MAX >> (64 - 8 * len); return (swar_bad_path_fast8(read_le_u64(buf, off) & mask) & mask) == 0; }
@@ -212,19 +177,19 @@ compact_items! {
         match q {
             Some(q) => PathAndQuery { path: Span { off: base_off, len: q as u32 }, query: Some(Span { off: base_off + q as u32 + 1, len: (len - q - 1) as u32 }) },
             None => PathAndQuery { path: Span { off: base_off, len: len as u32 }, query: None }, } }
-    #[inline(always)] fn pick_q(q0: u64, q1: u64, off1: usize, shift: u32) -> Option<usize> {
-        if q0 != 0 { Some((q0.trailing_zeros() >> shift) as usize) } else { (q1 != 0).then(|| off1 + ((q1.trailing_zeros() >> shift) as usize)) } }
+    #[inline(always)] fn pick_q(q0: u64, q1: impl FnOnce() -> u64, off1: usize, shift: u32) -> Option<usize> {
+        if q0 != 0 { Some((q0.trailing_zeros() >> shift) as usize) } else { let m = q1(); (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize)) } }
     #[inline(always)] fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<PathAndQuery> {
         let q = if len >= 16 {
             if len > 32 { return None; } let (c0, c1) = (chunk16(buf, off), chunk16(buf, off + len - 16));
             if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) { return None; }
-            pick_q(byte_mask_16(c0, b'?') as u64, byte_mask_16(c1, b'?') as u64, len - 16, 0)
+            pick_q(byte_mask_16(c0, b'?') as u64, || byte_mask_16(c1, b'?') as u64, len - 16, 0)
         } else if len >= 8 {
             let (w0, w1) = (read_le_u64(buf, off), read_le_u64(buf, off + len - 8)); if (swar_bad_pchar8(w0) | swar_bad_pchar8(w1)) != 0 { return None; }
-            pick_q(_swar::word_has_mask(w0, b'?'), _swar::word_has_mask(w1, b'?'), len - 8, 3)
+            pick_q(_swar::word_has_mask(w0, b'?'), || _swar::word_has_mask(w1, b'?'), len - 8, 3)
         } else if len >= 4 {
             let (w0, w1) = (read_le_u32(buf, off), read_le_u32(buf, off + len - 4)); if (swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0 { return None; }
-            pick_q(word_has_mask4(w0, b'?') as u64, word_has_mask4(w1, b'?') as u64, len - 4, 3)
+            pick_q(word_has_mask4(w0, b'?') as u64, || word_has_mask4(w1, b'?') as u64, len - 4, 3)
         } else { return None; }; Some(_make_pq(base_off, len, q)) }
     #[inline(always)] fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
         if let Some(pq) = scan_pq_fast(buf, off, len, base_off) { return Ok(pq); }
@@ -323,61 +288,41 @@ compact_items! {
             } TargetForm::Origin => {}
         } Ok(()) }
     doc_enum! { /// RFC 9112 §3.2 HTTP/1.1 request-target syntax form.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum TargetForm {
-            Origin => "Origin-form request-target (e.g. `/path?query`)."; Absolute => "Absolute-form request-target (e.g. `http://example.com:8080/path?query`).";
-            Authority => "Authority-form request-target for `CONNECT` (e.g. `example.com:443`)."; Asterisk => "Asterisk-form request-target for `OPTIONS` (`*`).";
-        } }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum TargetForm { Origin => "Origin-form request-target (e.g. `/path?query`)."; Absolute => "Absolute-form request-target (e.g. `http://example.com:8080/path?query`)."; Authority => "Authority-form request-target for `CONNECT` (e.g. `example.com:443`)."; Asterisk => "Asterisk-form request-target for `OPTIONS` (`*`)."; } }
     doc_enum! { /// Classification of an RFC 3986 authority host component.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum HostKind {
-            Ipv6 => "Bracketed IPv6 literal (e.g. `[::1]`)."; Ipv4 => "Canonical dotted-quad IPv4 address (e.g. `127.0.0.1`).";
-            RegName => "Registered domain name or percent-encoded reg-name (e.g. `example.com`).";
-        } }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum HostKind { Ipv6 => "Bracketed IPv6 literal (e.g. `[::1]`)."; Ipv4 => "Canonical dotted-quad IPv4 address (e.g. `127.0.0.1`)."; RegName => "Registered domain name or percent-encoded reg-name (e.g. `example.com`)."; } }
     doc_struct! { /// Zero-copy parsed RFC 3986 authority (`host[:port]`).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Authority {
-            host: Span => "Span of the host component (includes `[` and `]` for [`HostKind::Ipv6`])."; port: Option<u16> => "Optional parsed 16-bit TCP port (`None` when absent or empty `host:`).";
-            kind: HostKind => "Syntax classification of `host`.";
-        } }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Authority { host: Span => "Span of the host component (includes `[` and `]` for [`HostKind::Ipv6`])."; port: Option<u16> => "Optional parsed 16-bit TCP port (`None` when absent or empty `host:`)."; kind: HostKind => "Syntax classification of `host`."; } }
     doc_struct! { /// Zero-copy split of a validated path and optional query string (excluding `?`).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct PathAndQuery {
-            path: Span => "Span of the path component before `?` (or the entire slice when no `?` is present)."; query: Option<Span> => "Span of the query component after `?`, if `?` was present.";
-        } }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct PathAndQuery { path: Span => "Span of the path component before `?` (or the entire slice when no `?` is present)."; query: Option<Span> => "Span of the query component after `?`, if `?` was present."; } }
     doc_struct! { /// Zero-copy parsed RFC 9112 §3.2 HTTP/1.1 request-target.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ParsedTarget {
-            form: TargetForm => "Classified RFC 9112 request-target form."; scheme: Option<Span> => "Scheme span for [`TargetForm::Absolute`] (e.g. `http` or `https`).";
-            authority: Option<Authority> => "Authority component for [`TargetForm::Absolute`] and [`TargetForm::Authority`]."; path_and_query: Option<PathAndQuery> => "Path and optional query component for [`TargetForm::Origin`] and [`TargetForm::Absolute`].";
-        } }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ParsedTarget { form: TargetForm => "Classified RFC 9112 request-target form."; scheme: Option<Span> => "Scheme span for [`TargetForm::Absolute`] (e.g. `http` or `https`)."; authority: Option<Authority> => "Authority component for [`TargetForm::Absolute`] and [`TargetForm::Authority`]."; path_and_query: Option<PathAndQuery> => "Path and optional query component for [`TargetForm::Origin`] and [`TargetForm::Absolute`]."; } }
     doc_enum! { /// Error returned by [`percent_decode`] and [`normalize_path`] family functions.
-        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum UriNormalizeError {
-            InvalidPercentEncoding => "A `%` byte was not followed by two valid ASCII hexadecimal digits."; EmbeddedNul => "A literal `0x00` byte or percent-encoded `%00` sequence was encountered.";
-            PathTraversal => "A `..` dot-segment attempted to traverse above the path root."; PathTooDeep => "The path exceeded the maximum supported segment nesting depth (`256`).";
-            BufferTooSmall => "The destination [`ByteSink`] or output slice lacked sufficient capacity.";
-        } }
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum UriNormalizeError { InvalidPercentEncoding => "A `%` byte was not followed by two valid ASCII hexadecimal digits."; EmbeddedNul => "A literal `0x00` byte or percent-encoded `%00` sequence was encountered."; PathTraversal => "A `..` dot-segment attempted to traverse above the path root."; PathTooDeep => "The path exceeded the maximum supported segment nesting depth (`256`)."; BufferTooSmall => "The destination [`ByteSink`] or output slice lacked sufficient capacity."; } }
     /// Zero-copy result of [`percent_decode`] and [`normalize_path`].
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Decoded<'a> {
-        #[doc = "Fast path: input required no decoding or normalization; the destination sink was untouched."] Borrowed(&'a [u8]),
-        #[doc = "Slow path: the decoded or normalized bytes (`usize` bytes) were appended to the destination sink."] Written(usize), }
-    impl Authority {
-        #[doc = "Returns the host byte slice from `buf` (includes brackets for IPv6 literals)."] #[inline] pub fn host_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] { self.host.as_slice(buf) }
-        #[doc = "Returns the host byte slice with surrounding `[` and `]` stripped for [`HostKind::Ipv6`]."] #[inline] pub fn host_unbracketed<'a>(&self, buf: &'a [u8]) -> &'a [u8] { let s = self.host.as_slice(buf); if matches!(self.kind, HostKind::Ipv6) && s.len() >= 2 { &s[1..s.len() - 1] } else { s } }
-        #[doc = "Returns the parsed 16-bit port number, if present."] #[inline] pub const fn port(&self) -> Option<u16> { self.port }
-        #[doc = "Returns the [`HostKind`] classification of this authority."] #[inline] pub const fn kind(&self) -> HostKind { self.kind } }
-    impl PathAndQuery {
-        #[doc = "Returns the path byte slice from `buf`."] #[inline] pub fn path_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] { self.path.as_slice(buf) }
-        #[doc = "Returns the raw query byte slice (without leading `?`) from `buf`, if present."] #[inline] pub fn query_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> { self.query.map(|q| q.as_slice(buf)) }
-        #[doc = "Returns a zero-allocation iterator over `(key, value)` byte slice pairs in the query string."] #[inline] pub fn query_pairs<'a>(&self, buf: &'a [u8]) -> QueryIter<'a> { QueryIter::new(self.query_slice(buf).unwrap_or(b"")) }
-    }
-    impl ParsedTarget {
-        #[doc = "Returns the classified [`TargetForm`]."] #[inline] pub const fn form(&self) -> TargetForm { self.form }
-        #[doc = "Returns the scheme byte slice from `buf` for [`TargetForm::Absolute`]."] #[inline] pub fn scheme_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> { self.scheme.map(|s| s.as_slice(buf)) }
-        #[doc = "Returns the parsed [`Authority`], if present."] #[inline] pub const fn authority(&self) -> Option<Authority> { self.authority }
-        #[doc = "Returns the host byte slice from `buf`, if an authority is present."] #[inline] pub fn host_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> { self.authority.map(|a| a.host_slice(buf)) }
-        #[doc = "Returns the parsed port number, if an authority with a port is present."] #[inline] pub const fn port(&self) -> Option<u16> { match self.authority { Some(a) => a.port, None => None } }
-        #[doc = "Returns the [`PathAndQuery`] view, if present."] #[inline] pub const fn path_and_query(&self) -> Option<PathAndQuery> { self.path_and_query }
-        #[doc = "Returns the path byte slice from `buf`, if a path component is present."] #[inline] pub fn path_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> { self.path_and_query.map(|pq| pq.path_slice(buf)) }
-        #[doc = "Returns the raw query byte slice (without leading `?`) from `buf`, if present."] #[inline] pub fn query_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> { self.path_and_query.and_then(|pq| pq.query_slice(buf)) }
-        #[doc = "Returns a zero-allocation iterator over `(key, value)` byte slice pairs in the query string."] #[inline] pub fn query_pairs<'a>(&self, buf: &'a [u8]) -> QueryIter<'a> { QueryIter::new(self.query_slice(buf).unwrap_or(b"")) }
-    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Decoded<'a> { #[doc = "Fast path: input required no decoding or normalization; the destination sink was untouched."] Borrowed(&'a [u8]), #[doc = "Slow path: the decoded or normalized bytes (`usize` bytes) were appended to the destination sink."] Written(usize) }
+    impl Authority { crate::pub_getters!(
+        #[inline] host_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] => self.host.as_slice(buf), "Returns the host byte slice from `buf` (includes brackets for IPv6 literals).";
+        #[inline] host_unbracketed<'a>(&self, buf: &'a [u8]) -> &'a [u8] => { let s = self.host.as_slice(buf); if matches!(self.kind, HostKind::Ipv6) && s.len() >= 2 { &s[1..s.len() - 1] } else { s } }, "Returns the host byte slice with surrounding `[` and `]` stripped for [`HostKind::Ipv6`].";
+        #[inline] const port(&self) -> Option<u16> => self.port, "Returns the parsed 16-bit port number, if present.";
+        #[inline] const kind(&self) -> HostKind => self.kind, "Returns the [`HostKind`] classification of this authority.";
+    ); }
+    impl PathAndQuery { crate::pub_getters!(
+        #[inline] path_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] => self.path.as_slice(buf), "Returns the path byte slice from `buf`.";
+        #[inline] query_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> => self.query.map(|q| q.as_slice(buf)), "Returns the raw query byte slice (without leading `?`) from `buf`, if present.";
+        #[inline] query_pairs<'a>(&self, buf: &'a [u8]) -> QueryIter<'a> => QueryIter::new(self.query_slice(buf).unwrap_or(b"")), "Returns a zero-allocation iterator over `(key, value)` byte slice pairs in the query string.";
+    ); }
+    impl ParsedTarget { crate::pub_getters!(
+        #[inline] const form(&self) -> TargetForm => self.form, "Returns the classified [`TargetForm`].";
+        #[inline] scheme_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> => self.scheme.map(|s| s.as_slice(buf)), "Returns the scheme byte slice from `buf` for [`TargetForm::Absolute`].";
+        #[inline] const authority(&self) -> Option<Authority> => self.authority, "Returns the parsed [`Authority`], if present.";
+        #[inline] host_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> => self.authority.map(|a| a.host_slice(buf)), "Returns the host byte slice from `buf`, if an authority is present.";
+        #[inline] const port(&self) -> Option<u16> => match self.authority { Some(a) => a.port, None => None }, "Returns the parsed port number, if an authority with a port is present.";
+        #[inline] const path_and_query(&self) -> Option<PathAndQuery> => self.path_and_query, "Returns the [`PathAndQuery`] view, if present.";
+        #[inline] path_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> => self.path_and_query.map(|pq| pq.path_slice(buf)), "Returns the path byte slice from `buf`, if a path component is present.";
+        #[inline] query_slice<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> => self.path_and_query.and_then(|pq| pq.query_slice(buf)), "Returns the raw query byte slice (without leading `?`) from `buf`, if present.";
+        #[inline] query_pairs<'a>(&self, buf: &'a [u8]) -> QueryIter<'a> => QueryIter::new(self.query_slice(buf).unwrap_or(b"")), "Returns a zero-allocation iterator over `(key, value)` byte slice pairs in the query string.";
+    ); }
     /// Zero-allocation iterator yielding raw `(key, value)` byte slice pairs from an `&`-delimited query string.
     ///
     /// Skips empty segments caused by leading, trailing, or consecutive `&` delimiters.

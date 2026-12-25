@@ -9,46 +9,24 @@ use crate::{
     compact_items, huffman, impl_default, Header, Span,
 };
 
-const PROV_PACK: [u64; 16] = {
-    let (mut t, mut f) = ([0u64; 16], 0usize);
-    while f < 16 {
-        t[f] = ((f & 1) as u64) | ((((f >> 1) & 1) as u64) << 16) | ((((f >> 2) & 1) as u64) << 32) | ((((f >> 3) & 1) as u64) << 48);
-        f += 1;
-    }
-    t
-};
-const CLEAN_SPAN_NONE: Span = Span { off: u32::MAX, len: u32::MAX };
-pub(crate) const INTMAP_EMPTY: u64 = u64::MAX;
-static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-impl_default!(FieldBlock => Self::new());
-
 compact_items! {
+    const PROV_PACK: [u64; 16] = { let (mut t, mut f) = ([0u64; 16], 0usize); while f < 16 { t[f] = ((f & 1) as u64) | ((((f >> 1) & 1) as u64) << 16) | ((((f >> 2) & 1) as u64) << 32) | ((((f >> 3) & 1) as u64) << 48); f += 1; } t };
+    const CLEAN_SPAN_NONE: Span = Span { off: u32::MAX, len: u32::MAX };
+    pub(crate) const INTMAP_EMPTY: u64 = u64::MAX;
+    static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    impl_default!(FieldBlock => Self::new());
     /// Mutable references to the inline storage of a [`FieldBlock`] when unspilled.
-    pub struct FieldBlockInlineParts<'a> {
-        #[doc = "Inline backing byte buffer (including 32-byte tail padding)."] pub buf: &'a mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], #[doc = "Current used byte length in `buf`."] pub buf_len: &'a mut usize,
-        #[doc = "Inline decoded [`Header`] span array."] pub headers: &'a mut [Header; FIELD_BLOCK_INLINE_HDRS], #[doc = "Current used header count in `headers`."] pub hdr_len: &'a mut usize,
-        #[doc = "Packed 4x16 provenance bitmask for headers `0..16`."] pub prov_packed: &'a mut u64, }
+    pub struct FieldBlockInlineParts<'a> { #[doc = "Inline backing byte buffer (including 32-byte tail padding)."] pub buf: &'a mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], #[doc = "Current used byte length in `buf`."] pub buf_len: &'a mut usize, #[doc = "Inline decoded [`Header`] span array."] pub headers: &'a mut [Header; FIELD_BLOCK_INLINE_HDRS], #[doc = "Current used header count in `headers`."] pub hdr_len: &'a mut usize, #[doc = "Packed 4x16 provenance bitmask for headers `0..16`."] pub prov_packed: &'a mut u64 }
     /// Entry metadata stored inside [`DynamicArena`]'s power-of-2 ring buffer.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct ArenaEntry<M: Copy + Default> { #[doc = "Byte offset into the flat arena buffer."] pub off: u32, #[doc = "Name length in bytes."] pub name_len: u32, #[doc = "Value length in bytes."] pub val_len: u32, #[doc = "Protocol-specific metadata (e.g., HPACK `static_idx: u8` or QPACK `ref_count: u32`)."] pub meta: M }
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ArenaEntry<M: Copy + Default> { #[doc = "Byte offset into the flat arena buffer."] pub off: u32, #[doc = "Name length in bytes."] pub name_len: u32, #[doc = "Value length in bytes."] pub val_len: u32, #[doc = "Protocol-specific metadata (e.g., HPACK `static_idx: u8` or QPACK `ref_count: u32`)."] pub meta: M }
     /// Decoded header block with inline scratch storage (512B buffer + 24 headers) and heap spill.
-    #[derive(Clone, Debug)]
-    pub struct FieldBlock {
-        inline_buf: [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], inline_buf_len: usize, heap_buf: Vec<u8>,
-        inline_headers: [Header; FIELD_BLOCK_INLINE_HDRS], inline_hdr_len: usize, heap_headers: Vec<Header>,
-        inline_prov_packed: u64, static_name_mask: u64, static_val_mask: u64, non_forbidden_mask: u64, pchar_val_mask: u64,
-        never_indexed_mask: u64, never_indexed_extra: Vec<u64>, last_clean_val: Span, }
+    #[derive(Clone, Debug)] pub struct FieldBlock {
+        inline_buf: [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], inline_buf_len: usize, heap_buf: Vec<u8>, inline_headers: [Header; FIELD_BLOCK_INLINE_HDRS], inline_hdr_len: usize, heap_headers: Vec<Header>,
+        inline_prov_packed: u64, static_name_mask: u64, static_val_mask: u64, non_forbidden_mask: u64, pchar_val_mask: u64, never_indexed_mask: u64, never_indexed_extra: Vec<u64>, last_clean_val: Span, }
     impl FieldBlock {
-        /// Creates an empty [`FieldBlock`] backed purely by inline storage (zero heap allocations).
-        #[inline] pub const fn new() -> Self {
-            Self {
-                inline_buf: [0u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], inline_buf_len: 0, heap_buf: Vec::new(),
-                inline_headers: [Header { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } }; FIELD_BLOCK_INLINE_HDRS], inline_hdr_len: 0, heap_headers: Vec::new(),
-                inline_prov_packed: 0, static_name_mask: 0, static_val_mask: 0, non_forbidden_mask: 0, pchar_val_mask: 0,
-                never_indexed_mask: 0, never_indexed_extra: Vec::new(), last_clean_val: CLEAN_SPAN_NONE, } }
-        /// Clears stored bytes, headers, and provenance masks while retaining any heap capacity.
-        #[inline] pub fn clear(&mut self) {
+        #[doc = "Creates an empty [`FieldBlock`] backed purely by inline storage (zero heap allocations)."] #[inline] pub const fn new() -> Self {
+            Self { inline_buf: [0u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], inline_buf_len: 0, heap_buf: Vec::new(), inline_headers: [Header { name: Span { off: 0, len: 0 }, value: Span { off: 0, len: 0 } }; FIELD_BLOCK_INLINE_HDRS], inline_hdr_len: 0, heap_headers: Vec::new(), inline_prov_packed: 0, static_name_mask: 0, static_val_mask: 0, non_forbidden_mask: 0, pchar_val_mask: 0, never_indexed_mask: 0, never_indexed_extra: Vec::new(), last_clean_val: CLEAN_SPAN_NONE } }
+        #[doc = "Clears stored bytes, headers, and provenance masks while retaining any heap capacity."] #[inline] pub fn clear(&mut self) {
             let had_hi = self.inline_hdr_len > 16 || !self.heap_headers.is_empty();
             (self.inline_buf_len, self.inline_hdr_len, self.inline_prov_packed, self.never_indexed_mask, self.last_clean_val) = (0, 0, 0, 0, CLEAN_SPAN_NONE);
             if had_hi { (self.static_name_mask, self.static_val_mask, self.non_forbidden_mask, self.pchar_val_mask) = (0, 0, 0, 0); }
@@ -60,132 +38,66 @@ compact_items! {
         #[doc = "Returns the number of decoded headers."] #[inline(always)] pub fn len(&self) -> usize { if self.heap_headers.is_empty() { self.inline_hdr_len } else { self.heap_headers.len() } }
         #[doc = "Returns `true` if no headers are stored."] #[inline(always)] pub fn is_empty(&self) -> bool { self.len() == 0 }
         #[doc = "Returns static-table provenance bitmasks `(static_name_mask, static_val_mask)`."] #[inline(always)] pub const fn static_masks(&self) -> (u64, u64) { let p = self.inline_prov_packed; (self.static_name_mask | (p & 0xFFFF), self.static_val_mask | ((p >> 16) & 0xFFFF)) }
-        #[doc = "Returns full per-header validation provenance bitmasks."] #[inline(always)] pub const fn validation_provenance(&self) -> ValidationProvenance {
-            let p = self.inline_prov_packed;
-            ValidationProvenance { valid_name: self.static_name_mask | (p & 0xFFFF), valid_value: self.static_val_mask | ((p >> 16) & 0xFFFF), non_forbidden: self.non_forbidden_mask | ((p >> 32) & 0xFFFF), valid_pchar: self.pchar_val_mask | (p >> 48) }
-        }
-        #[doc = "Returns `true` if the decoded header at `index` had the never-indexed flag set."] #[inline] pub fn is_never_indexed(&self, index: usize) -> bool {
-            if index >= self.len() { false } else if index < 64 { (self.never_indexed_mask & (1u64 << index)) != 0 } else { self.never_indexed_extra.get((index - 64) >> 6).is_some_and(|&w| (w & (1u64 << ((index - 64) & 63))) != 0) }
-        }
+        #[doc = "Returns full per-header validation provenance bitmasks."] #[inline(always)] pub const fn validation_provenance(&self) -> ValidationProvenance { let p = self.inline_prov_packed; ValidationProvenance { valid_name: self.static_name_mask | (p & 0xFFFF), valid_value: self.static_val_mask | ((p >> 16) & 0xFFFF), non_forbidden: self.non_forbidden_mask | ((p >> 32) & 0xFFFF), valid_pchar: self.pchar_val_mask | (p >> 48) } }
+        #[doc = "Returns `true` if the decoded header at `index` had the never-indexed flag set."] #[inline] pub fn is_never_indexed(&self, index: usize) -> bool { if index >= self.len() { false } else if index < 64 { (self.never_indexed_mask & (1u64 << index)) != 0 } else { self.never_indexed_extra.get((index - 64) >> 6).is_some_and(|&w| (w & (1u64 << ((index - 64) & 63))) != 0) } }
         #[doc = "Returns `(name, value)` byte slices for header `index`."] #[inline] pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> { let (h, buf) = (self.headers().get(index)?, self.buffer()); Some((h.name.as_slice(buf), h.value.as_slice(buf))) }
         #[doc = "Iterates over decoded `(name, value)` byte slices."] #[inline] pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> { let buf = self.buffer(); self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf))) }
         #[doc = "Iterates over decoded `(name, value, never_indexed)` tuples."] #[inline] pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> { let buf = self.buffer(); self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i))) }
         #[cold] #[inline(never)] fn spill_buf(&mut self, extra: usize) { self.heap_buf.reserve(self.inline_buf_len + extra); self.heap_buf.extend_from_slice(&self.inline_buf[..self.inline_buf_len]); }
         #[cold] #[inline(never)] fn spill_headers(&mut self) { self.heap_headers.reserve(FIELD_BLOCK_INLINE_HDRS * 2); self.heap_headers.extend_from_slice(&self.inline_headers[..self.inline_hdr_len]); }
-        #[cold] #[inline(never)] fn mark_never_indexed_extra(&mut self, idx: usize) {
-            let (word, bit) = ((idx - 64) >> 6, (idx - 64) & 63); if self.never_indexed_extra.len() <= word { self.never_indexed_extra.resize(word + 1, 0); }
-            self.never_indexed_extra[word] |= 1u64 << bit; }
-        #[cold] #[inline(never)] fn append_bytes_heap(&mut self, bytes: &[u8]) -> Span {
-            if self.heap_buf.is_empty() { self.spill_buf(bytes.len()); } let start = self.heap_buf.len(); self.heap_buf.extend_from_slice(bytes);
-            Span { off: start as u32, len: bytes.len() as u32 } }
-        /// Appends raw bytes to the backing buffer, spilling to heap only if inline capacity is exceeded.
-        #[inline(always)] pub fn append_bytes(&mut self, bytes: &[u8]) -> Span {
-            let len = bytes.len(); if self.heap_buf.is_empty() {
-                let start = self.inline_buf_len; if start + len <= FIELD_BLOCK_INLINE_BUF {
-                    copy_short_inline(&mut self.inline_buf[start..start + len], bytes);
-                    self.inline_buf_len = start + len; return Span { off: start as u32, len: len as u32 }; }
-            } self.append_bytes_heap(bytes) }
-        /// Appends `len` bytes from a 32-byte tail-padded buffer using branchless [`copy_short_padded`].
-        #[inline(always)] pub fn append_bytes_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize) -> Span {
-            if self.heap_buf.is_empty() {
-                let start = self.inline_buf_len;
-                if start + len <= FIELD_BLOCK_INLINE_BUF { copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len); self.inline_buf_len = start + len; return Span { off: start as u32, len: len as u32 }; }
-            } self.append_bytes_heap(&src_padded[src_off..src_off + len]) }
-        #[cold] #[inline(never)] fn set_prov_masks_hi(&mut self, i: usize, flags: u8) {
-            (self.static_name_mask, self.static_val_mask, self.non_forbidden_mask, self.pchar_val_mask, self.never_indexed_mask) = (
-                self.static_name_mask | (u64::from((flags & 1) != 0) << i), self.static_val_mask | (u64::from((flags & 2) != 0) << i),
-                self.non_forbidden_mask | (u64::from((flags & 4) != 0) << i), self.pchar_val_mask | (u64::from((flags & 8) != 0) << i),
-                self.never_indexed_mask | (u64::from((flags & 16) != 0) << i),
-            ); }
-        #[inline(always)] fn set_prov_flags(&mut self, i: usize, flags: u8) {
-            if i < 16 { self.inline_prov_packed |= PROV_PACK[(flags & 0x0F) as usize] << i; self.never_indexed_mask |= (((flags as u64) & 16) >> 4) << i; }
-            else { self.set_prov_masks_hi(i, flags); } }
-        #[inline(always)] fn commit_inline_pair(&mut self, start: usize, len: usize, name_len: usize, i: usize, flags: u8) {
-            (self.inline_buf_len, self.inline_hdr_len) = (start + len, i + 1);
-            self.inline_headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: (len - name_len) as u32 } };
-            self.set_prov_flags(i, flags); }
-        #[cold] #[inline(never)] fn push_span_header_slow(&mut self, hdr: Header, flags: u8) {
-            if self.heap_headers.is_empty() { self.spill_headers(); } let idx = self.heap_headers.len(); self.heap_headers.push(hdr);
-            if idx < 64 { self.set_prov_flags(idx, flags); } else if (flags & 16) != 0 { self.mark_never_indexed_extra(idx); } }
-        /// Appends a pre-built [`Header`] span and updates provenance/never-indexed bitmasks from packed `PROV_*` `flags`.
-        #[inline(always)] pub fn push_span_header_flags(&mut self, hdr: Header, flags: u8) {
-            let i = self.inline_hdr_len;
-            if self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS { (self.inline_headers[i], self.inline_hdr_len) = (hdr, i + 1); self.set_prov_flags(i, flags); return; }
-            self.push_span_header_slow(hdr, flags); }
-        /// Appends a pre-built [`Header`] span and updates full provenance and never-indexed bitmasks.
-        #[inline(always)] pub fn push_span_header_provenance(&mut self, hdr: Header, static_name: bool, static_val: bool, non_forbidden: bool, valid_pchar: bool, never_indexed: bool) {
-            self.push_span_header_flags(hdr, u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(non_forbidden) << 2) | (u8::from(valid_pchar) << 3) | (u8::from(never_indexed) << 4));
-        }
-        /// Appends a pre-built [`Header`] span and updates static/never-indexed provenance masks.
-        #[inline(always)] pub fn push_span_header(&mut self, hdr: Header, static_name: bool, static_val: bool, never_indexed: bool) {
-            let clean_val = static_val || { let c = hdr.value == self.last_clean_val; self.last_clean_val = CLEAN_SPAN_NONE; c };
-            self.push_span_header_provenance(hdr, static_name, clean_val, false, false, never_indexed); }
-        /// Appends a `(name, value)` pair with explicit static and never-indexed provenance flags.
-        #[inline(always)] pub fn push_with_flags(&mut self, name: &[u8], value: &[u8], static_name: bool, static_val: bool, never_indexed: bool) {
-            let (ns, vs) = (self.append_bytes(name), self.append_bytes(value));
-            self.push_span_header(Header { name: ns, value: vs }, static_name, static_val, never_indexed); }
+        #[cold] #[inline(never)] fn mark_never_indexed_extra(&mut self, idx: usize) { let (w, b) = ((idx - 64) >> 6, (idx - 64) & 63); if self.never_indexed_extra.len() <= w { self.never_indexed_extra.resize(w + 1, 0); } self.never_indexed_extra[w] |= 1u64 << b; }
+        #[cold] #[inline(never)] fn append_bytes_heap(&mut self, bytes: &[u8]) -> Span { if self.heap_buf.is_empty() { self.spill_buf(bytes.len()); } let start = self.heap_buf.len(); self.heap_buf.extend_from_slice(bytes); Span { off: start as u32, len: bytes.len() as u32 } }
+        #[doc = "Appends raw bytes to the backing buffer, spilling to heap only if inline capacity is exceeded."] #[inline(always)] pub fn append_bytes(&mut self, bytes: &[u8]) -> Span {
+            let (len, start) = (bytes.len(), self.inline_buf_len); if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF { copy_short_inline(&mut self.inline_buf[start..start + len], bytes); self.inline_buf_len = start + len; return Span { off: start as u32, len: len as u32 }; } self.append_bytes_heap(bytes) }
+        #[doc = "Appends `len` bytes from a 32-byte tail-padded buffer using branchless [`copy_short_padded`]."] #[inline(always)] pub fn append_bytes_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize) -> Span {
+            let start = self.inline_buf_len; if self.heap_buf.is_empty() && start + len <= FIELD_BLOCK_INLINE_BUF { copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len); self.inline_buf_len = start + len; return Span { off: start as u32, len: len as u32 }; } self.append_bytes_heap(&src_padded[src_off..src_off + len]) }
+        #[cold] #[inline(never)] fn set_prov_masks_hi(&mut self, i: usize, f: u8) { (self.static_name_mask, self.static_val_mask, self.non_forbidden_mask, self.pchar_val_mask, self.never_indexed_mask) = (self.static_name_mask | (u64::from((f & 1) != 0) << i), self.static_val_mask | (u64::from((f & 2) != 0) << i), self.non_forbidden_mask | (u64::from((f & 4) != 0) << i), self.pchar_val_mask | (u64::from((f & 8) != 0) << i), self.never_indexed_mask | (u64::from((f & 16) != 0) << i)); }
+        #[inline(always)] fn set_prov_flags(&mut self, i: usize, f: u8) { if i < 16 { self.inline_prov_packed |= PROV_PACK[(f & 0x0F) as usize] << i; self.never_indexed_mask |= (((f as u64) & 16) >> 4) << i; } else { self.set_prov_masks_hi(i, f); } }
+        #[inline(always)] fn commit_inline_pair(&mut self, start: usize, len: usize, name_len: usize, i: usize, flags: u8) { (self.inline_buf_len, self.inline_hdr_len) = (start + len, i + 1); self.inline_headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: (len - name_len) as u32 } }; self.set_prov_flags(i, flags); }
+        #[cold] #[inline(never)] fn push_span_header_slow(&mut self, hdr: Header, flags: u8) { if self.heap_headers.is_empty() { self.spill_headers(); } let idx = self.heap_headers.len(); self.heap_headers.push(hdr); if idx < 64 { self.set_prov_flags(idx, flags); } else if (flags & 16) != 0 { self.mark_never_indexed_extra(idx); } }
+        #[doc = "Appends a pre-built [`Header`] span and updates provenance/never-indexed bitmasks from packed `PROV_*` `flags`."] #[inline(always)] pub fn push_span_header_flags(&mut self, hdr: Header, flags: u8) { let i = self.inline_hdr_len; if self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS { (self.inline_headers[i], self.inline_hdr_len) = (hdr, i + 1); self.set_prov_flags(i, flags); return; } self.push_span_header_slow(hdr, flags); }
+        #[doc = "Appends a pre-built [`Header`] span and updates full provenance and never-indexed bitmasks."] #[inline(always)] pub fn push_span_header_provenance(&mut self, hdr: Header, sn: bool, sv: bool, nf: bool, vp: bool, ni: bool) { self.push_span_header_flags(hdr, u8::from(sn) | (u8::from(sv) << 1) | (u8::from(nf) << 2) | (u8::from(vp) << 3) | (u8::from(ni) << 4)); }
+        #[doc = "Appends a pre-built [`Header`] span and updates static/never-indexed provenance masks."] #[inline(always)] pub fn push_span_header(&mut self, hdr: Header, sn: bool, sv: bool, ni: bool) { let clean_val = sv || { let c = hdr.value == self.last_clean_val; self.last_clean_val = CLEAN_SPAN_NONE; c }; self.push_span_header_provenance(hdr, sn, clean_val, false, false, ni); }
+        #[doc = "Appends a `(name, value)` pair with explicit static and never-indexed provenance flags."] #[inline(always)] pub fn push_with_flags(&mut self, name: &[u8], value: &[u8], sn: bool, sv: bool, ni: bool) { let (ns, vs) = (self.append_bytes(name), self.append_bytes(value)); self.push_span_header(Header { name: ns, value: vs }, sn, sv, ni); }
         #[cold] #[inline(never)] fn push_slow(&mut self, name: &[u8], value: &[u8]) { let hdr = Header { name: self.append_bytes(name), value: self.append_bytes(value) }; self.push_span_header_flags(hdr, 0); }
         #[doc = "Appends a `(name, value)` pair with default (non-static, indexable) flags."] #[inline] pub fn push(&mut self, name: &[u8], value: &[u8]) {
             let (nl, vl, start, i) = (name.len(), value.len(), self.inline_buf_len, self.inline_hdr_len);
             if (self.heap_buf.len() | self.heap_headers.len()) == 0 && let Some(total) = nl.checked_add(vl) && start + total <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
-                let voff = start + nl;
-                copy_short_inline(&mut self.inline_buf[start..voff], name); copy_short_inline(&mut self.inline_buf[voff..start + total], value);
-                (self.inline_buf_len, self.inline_hdr_len) = (start + total, i + 1);
-                self.inline_headers[i] = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: voff as u32, len: vl as u32 } }; return;
+                let voff = start + nl; copy_short_inline(&mut self.inline_buf[start..voff], name); copy_short_inline(&mut self.inline_buf[voff..start + total], value);
+                (self.inline_buf_len, self.inline_hdr_len) = (start + total, i + 1); self.inline_headers[i] = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: voff as u32, len: vl as u32 } }; return;
             } self.push_slow(name, value); }
-        #[cold] #[inline(never)] fn push_packed_pair_slow(&mut self, pair: &[u8], name_len: usize, flags: u8) {
-            let (val_len, start) = (pair.len() - name_len, self.append_bytes(pair).off);
-            self.push_span_header_flags(Header { name: Span { off: start, len: name_len as u32 }, value: Span { off: start + name_len as u32, len: val_len as u32 } }, flags);
-        }
-        #[doc = "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap."] #[inline(always)] pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-            ((self.heap_buf.len() | self.heap_headers.len()) == 0).then_some(FieldBlockInlineParts { buf: &mut self.inline_buf, buf_len: &mut self.inline_buf_len, headers: &mut self.inline_headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed })
-        }
-        #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer for an indexed header (never `never_indexed`)."] #[inline(always)] pub fn push_packed_pair_indexed(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
-            self.push_packed_pair_padded(src_padded, src_off, len, name_len, flags & 0x0F); }
-        /// Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`].
-        #[inline(always)] pub fn push_packed_pair_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
+        #[cold] #[inline(never)] fn push_packed_pair_slow(&mut self, pair: &[u8], name_len: usize, flags: u8) { let (vl, s) = (pair.len() - name_len, self.append_bytes(pair).off); self.push_span_header_flags(Header { name: Span { off: s, len: name_len as u32 }, value: Span { off: s + name_len as u32, len: vl as u32 } }, flags); }
+        #[doc = "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap."] #[inline(always)] pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> { ((self.heap_buf.len() | self.heap_headers.len()) == 0).then_some(FieldBlockInlineParts { buf: &mut self.inline_buf, buf_len: &mut self.inline_buf_len, headers: &mut self.inline_headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed }) }
+        #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer for an indexed header (never `never_indexed`)."] #[inline(always)] pub fn push_packed_pair_indexed(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) { self.push_packed_pair_padded(src_padded, src_off, len, name_len, flags & 0x0F); }
+        #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`]."] #[inline(always)] pub fn push_packed_pair_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
             let (i, start) = (self.inline_hdr_len, self.inline_buf_len);
-            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
-                copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len); self.commit_inline_pair(start, len, name_len, i, flags); return;
-            } self.push_packed_pair_slow(&src_padded[src_off..src_off + len], name_len, flags); }
-        /// Appends a contiguous `pair` (`name || value`) split at `name_len` with provenance flags.
-        #[inline(always)] pub fn push_packed_pair(&mut self, pair: &[u8], name_len: usize, static_name: bool, static_val: bool, never_indexed: bool) {
-            let (len, i, start) = (pair.len(), self.inline_hdr_len, self.inline_buf_len);
-            let flags = u8::from(static_name) | (u8::from(static_val) << 1) | (u8::from(never_indexed) << 4);
-            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
-                copy_short_inline(&mut self.inline_buf[start..start + len], pair); self.commit_inline_pair(start, len, name_len, i, flags); return;
-            } self.push_packed_pair_slow(pair, name_len, flags); }
-        /// Appends `(name, val_prefix || value)` directly into the backing buffer.
-        #[inline] pub fn push_prefixed(&mut self, name: &[u8], val_prefix: &[u8], value: &[u8]) -> Header {
-            let ns = self.append_bytes(name);
-            let vs = if val_prefix.is_empty() { self.append_bytes(value) } else { let (p, v) = (self.append_bytes(val_prefix), self.append_bytes(value)); Span { off: p.off, len: p.len + v.len } };
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS { copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len); self.commit_inline_pair(start, len, name_len, i, flags); return; }
+            self.push_packed_pair_slow(&src_padded[src_off..src_off + len], name_len, flags); }
+        #[doc = "Appends a contiguous `pair` (`name || value`) split at `name_len` with provenance flags."] #[inline(always)] pub fn push_packed_pair(&mut self, pair: &[u8], name_len: usize, sn: bool, sv: bool, ni: bool) {
+            let (len, i, start, flags) = (pair.len(), self.inline_hdr_len, self.inline_buf_len, u8::from(sn) | (u8::from(sv) << 1) | (u8::from(ni) << 4));
+            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS { copy_short_inline(&mut self.inline_buf[start..start + len], pair); self.commit_inline_pair(start, len, name_len, i, flags); return; }
+            self.push_packed_pair_slow(pair, name_len, flags); }
+        #[doc = "Appends `(name, val_prefix || value)` directly into the backing buffer."] #[inline] pub fn push_prefixed(&mut self, name: &[u8], val_prefix: &[u8], value: &[u8]) -> Header {
+            let ns = self.append_bytes(name); let vs = if val_prefix.is_empty() { self.append_bytes(value) } else { let (p, v) = (self.append_bytes(val_prefix), self.append_bytes(value)); Span { off: p.off, len: p.len + v.len } };
             let hdr = Header { name: ns, value: vs }; self.push_span_header(hdr, false, false, false); hdr }
-        /// Appends `(name.to_ascii_lowercase(), value)` directly into the backing buffer.
-        #[inline] pub fn push_lower_name(&mut self, name: &[u8], value: &[u8]) -> Header {
-            let ns = self.append_bytes(name);
-            if self.heap_buf.is_empty() { self.inline_buf[ns.as_range()].make_ascii_lowercase(); } else { self.heap_buf[ns.as_range()].make_ascii_lowercase(); }
+        #[doc = "Appends `(name.to_ascii_lowercase(), value)` directly into the backing buffer."] #[inline] pub fn push_lower_name(&mut self, name: &[u8], value: &[u8]) -> Header {
+            let ns = self.append_bytes(name); if self.heap_buf.is_empty() { self.inline_buf[ns.as_range()].make_ascii_lowercase(); } else { self.heap_buf[ns.as_range()].make_ascii_lowercase(); }
             let hdr = Header { name: ns, value: self.append_bytes(value) }; self.push_span_header(hdr, false, false, false); hdr }
         #[inline(always)] fn decode_huffman_inline_at(&mut self, raw: &[u8], start: usize, max_add: usize) -> Result<(Span, u8), StringCodecError> {
             let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start); let res = huffman::huffman_decode_fast_u64(raw, &mut self.inline_buf[start..]);
             if res != u64::MAX { let n = (res >> 8) as usize; if n <= cap { self.inline_buf_len = start + n; return Ok((Span { off: start as u32, len: n as u32 }, res as u8)); } }
-            let (n, flags) = huffman::huffman_decode_slice_fallback(raw, &mut self.inline_buf[start..start + cap])?;
-            self.inline_buf_len = start + n; Ok((Span { off: start as u32, len: n as u32 }, flags)) }
+            let (n, flags) = huffman::huffman_decode_slice_fallback(raw, &mut self.inline_buf[start..start + cap])?; self.inline_buf_len = start + n; Ok((Span { off: start as u32, len: n as u32 }, flags)) }
         #[cold] #[inline(never)] fn decode_huffman_slow(&mut self, raw: &[u8], max_add: usize) -> Result<(Span, u8), StringCodecError> {
             let (max_possible, start) = (raw.len().saturating_mul(8) / 5, self.inline_buf_len);
             if self.heap_buf.is_empty() && start.saturating_add(max_possible.min(max_add)) <= FIELD_BLOCK_INLINE_BUF { return self.decode_huffman_inline_at(raw, start, max_add); }
             if self.heap_buf.is_empty() { self.spill_buf(max_possible.min(max_add)); } let start = self.heap_buf.len();
-            huffman::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add))?;
-            Ok((Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 }, 0)) }
-        /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed, huffman_flags)`.
-        #[inline(always)] pub fn decode_string_with_flags<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), StringCodecError> {
-            let (raw, end, is_huff) = split_prefixed_string(buf, PREFIX_BITS, H_BIT_MASK)?;
-            if !is_huff { bail_if!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, 0)); } let start = self.inline_buf_len;
-            if self.heap_buf.is_empty() && raw.len() <= ((FIELD_BLOCK_INLINE_BUF - start) >> 1) { let (sp, flags) = self.decode_huffman_inline_at(raw, start, max_add)?; return Ok((sp, end, flags)); }
-            let (span, flags) = self.decode_huffman_slow(raw, max_add)?; Ok((span, end, flags)) }
-        /// Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed)`.
-        #[inline(always)] pub fn decode_string_into<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize), StringCodecError> {
-            let (sp, end, flags) = self.decode_string_with_flags::<PREFIX_BITS, H_BIT_MASK>(buf, max_add)?;
-            if (flags & huffman::HUFF_FLAG_CLEAN_VALUE) != 0 { self.last_clean_val = sp; } Ok((sp, end)) } }
+            huffman::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add))?; Ok((Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 }, 0)) }
+        #[doc = "Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed, huffman_flags)`."] #[inline(always)] pub fn decode_string_with_flags<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), StringCodecError> {
+            let (raw, end, is_huff) = split_prefixed_string(buf, PREFIX_BITS, H_BIT_MASK)?; if !is_huff { bail_if!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, 0)); }
+            let start = self.inline_buf_len; if self.heap_buf.is_empty() && raw.len() <= ((FIELD_BLOCK_INLINE_BUF - start) >> 1) { let (sp, fl) = self.decode_huffman_inline_at(raw, start, max_add)?; return Ok((sp, end, fl)); }
+            let (sp, fl) = self.decode_huffman_slow(raw, max_add)?; Ok((sp, end, fl)) }
+        #[doc = "Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed)`."] #[inline(always)] pub fn decode_string_into<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize), StringCodecError> {
+            let (sp, end, flags) = self.decode_string_with_flags::<PREFIX_BITS, H_BIT_MASK>(buf, max_add)?; if (flags & huffman::HUFF_FLAG_CLEAN_VALUE) != 0 { self.last_clean_val = sp; } Ok((sp, end)) } }
     impl<M: Copy + Default> ArenaEntry<M> {
         /// Returns the RFC 7541/9204 entry size (`name_len + val_len + 32`).
         #[inline(always)] pub const fn size(self) -> usize { (self.name_len as usize) + (self.val_len as usize) + DYNAMIC_ENTRY_OVERHEAD } }
@@ -276,57 +188,34 @@ compact_items! {
     /// Shared 2-way set-associative O(1) hash index for HPACK and QPACK dynamic tables.
     #[derive(Clone, Debug)] pub struct TwoWayIndex { buckets: Vec<[u64; 2]>, bucket_count: usize }
     impl TwoWayIndex {
-        /// Creates an empty, lazily allocated [`TwoWayIndex`] with `bucket_count` (must be a power of 2).
-        #[inline] pub const fn new(bucket_count: usize) -> Self { Self { buckets: Vec::new(), bucket_count } }
-        /// Returns `true` if no entries have been indexed yet.
-        #[inline(always)] pub fn is_empty(&self) -> bool { self.buckets.is_empty() }
-        /// Clears all indexed tags while retaining allocation.
-        #[inline] pub fn clear(&mut self) { self.buckets.fill([0, 0]); }
-        /// Inserts `tag` (non-zero, e.g. `abs_idx + 1`) into the 2-way bucket selected by `hash`.
-        #[inline(always)] pub fn insert(&mut self, hash: usize, tag: u64) {
-            if self.buckets.is_empty() { self.buckets.resize(self.bucket_count, [0, 0]); }
-            let b = hash & (self.bucket_count - 1); self.buckets[b] = [tag, self.buckets[b][0]]; }
-        /// Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty).
-        #[inline(always)] pub fn get(&self, hash: usize) -> [u64; 2] { if self.buckets.is_empty() { [0, 0] } else { self.buckets[hash & (self.bucket_count - 1)] } }
-    }
-    #[inline(always)] const fn splitmix64(mut x: u64) -> u64 {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
+        #[doc = "Creates an empty, lazily allocated [`TwoWayIndex`] with `bucket_count` (must be a power of 2)."] #[inline] pub const fn new(bucket_count: usize) -> Self { Self { buckets: Vec::new(), bucket_count } }
+        #[doc = "Returns `true` if no entries have been indexed yet."] #[inline(always)] pub fn is_empty(&self) -> bool { self.buckets.is_empty() }
+        #[doc = "Clears all indexed tags while retaining allocation."] #[inline] pub fn clear(&mut self) { self.buckets.fill([0, 0]); }
+        #[doc = "Inserts `tag` (non-zero, e.g. `abs_idx + 1`) into the 2-way bucket selected by `hash`."] #[inline(always)] pub fn insert(&mut self, hash: usize, tag: u64) { if self.buckets.is_empty() { self.buckets.resize(self.bucket_count, [0, 0]); } let b = hash & (self.bucket_count - 1); self.buckets[b] = [tag, self.buckets[b][0]]; }
+        #[doc = "Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty)."] #[inline(always)] pub fn get(&self, hash: usize) -> [u64; 2] { if self.buckets.is_empty() { [0, 0] } else { self.buckets[hash & (self.bucket_count - 1)] } } }
+    #[inline(always)] const fn splitmix64(mut x: u64) -> u64 { x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
     #[cold] #[inline(never)] fn next_intmap_seed() -> u64 {
-        use core::sync::atomic::Ordering; let prev = INTMAP_SEED.load(Ordering::Relaxed); if prev == 0 {
+        use core::sync::atomic::Ordering; let prev = INTMAP_SEED.load(Ordering::Relaxed);
+        if prev == 0 {
             let entropy = 0x243f_6a88_85a3_08d3u64 ^ ((&prev as *const u64 as usize) as u64);
-            #[cfg(feature = "std")]
-            let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
+            #[cfg(feature = "std")] let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
             let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
         } splitmix64(INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)) | 1 }
-    #[inline(always)] const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize {
-        let r = ((key ^ seed) as u128).wrapping_mul(seed as u128); (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask }
-    #[inline(always)] pub(crate) fn find_empty_slot(keys: &[u64], seed: u64, key: u64) -> usize {
-        let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1)); while keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; } i }
+    #[inline(always)] const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize { let r = ((key ^ seed) as u128).wrapping_mul(seed as u128); (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask }
+    #[inline(always)] pub(crate) fn find_empty_slot(keys: &[u64], seed: u64, key: u64) -> usize { let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1)); while keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; } i }
     #[derive(Clone, Debug, Default)] pub(crate) struct KeyTable { pub(crate) keys: Vec<u64>, pub(crate) len: usize, pub(crate) seed: u64 }
     impl KeyTable {
         #[inline(always)] pub(crate) const fn new() -> Self { Self { keys: Vec::new(), len: 0, seed: 0 } }
         #[inline(always)] const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), len: 0, seed: splitmix64(seed) | 1 } }
         #[inline(always)] pub(crate) fn ensure_seed(&mut self) -> u64 { if self.seed == 0 { self.seed = next_intmap_seed(); } self.seed }
-        #[inline(always)] pub(crate) fn find_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
-            if self.keys.is_empty() { return None; } let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1));
-            loop { let k = self.keys[i]; if k == key && eq(i) { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; } }
+        #[inline(always)] pub(crate) fn find_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> { if self.keys.is_empty() { return None; } let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1)); loop { let k = self.keys[i]; if k == key && eq(i) { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; } }
         #[inline(always)] fn find(&self, key: u64) -> Option<usize> { self.find_by(key, |_| true) }
-        #[inline(always)] pub(crate) fn probe_insert_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, bool)> {
-            if self.keys.is_empty() { return None; } let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1)); loop {
-                let k = self.keys[i]; if k == key && eq(i) { return Some((i, true)); }
-                if k == INTMAP_EMPTY { return ((self.len + 1) * 4 <= self.keys.len() * 3).then_some((i, false)); } i = (i + 1) & mask; } }
+        #[inline(always)] pub(crate) fn probe_insert_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, bool)> { if self.keys.is_empty() { return None; } let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1)); loop { let k = self.keys[i]; if k == key && eq(i) { return Some((i, true)); } else if k == INTMAP_EMPTY { return ((self.len + 1) * 4 <= self.keys.len() * 3).then_some((i, false)); } i = (i + 1) & mask; } }
         #[inline(always)] fn probe_insert(&self, key: u64) -> Option<(usize, bool)> { self.probe_insert_by(key, |_| true) }
-        #[inline(always)] pub(crate) fn rehash_keys(&mut self, mut on_move: impl FnMut(usize, usize)) {
-            let seed = self.ensure_seed(); let mut next_keys = vec![INTMAP_EMPTY; (self.keys.len() * 2).max(16)];
-            for (old_i, &k) in self.keys.iter().enumerate() { if k != INTMAP_EMPTY { let new_i = find_empty_slot(&next_keys, seed, k); next_keys[new_i] = k; on_move(old_i, new_i); } }
-            self.keys = next_keys; }
+        #[inline(always)] pub(crate) fn rehash_keys(&mut self, mut on_move: impl FnMut(usize, usize)) { let seed = self.ensure_seed(); let mut next_keys = vec![INTMAP_EMPTY; (self.keys.len() * 2).max(16)]; for (old_i, &k) in self.keys.iter().enumerate() { if k != INTMAP_EMPTY { let new_i = find_empty_slot(&next_keys, seed, k); next_keys[new_i] = k; on_move(old_i, new_i); } } self.keys = next_keys; }
         #[inline(always)] pub(crate) fn delete_at(&mut self, i: usize, mut on_shift: impl FnMut(usize, usize)) {
             let (mask, mut hole, mut cur) = (self.keys.len() - 1, i, (i + 1) & (self.keys.len() - 1)); (self.keys[i], self.len) = (INTMAP_EMPTY, self.len - 1);
-            while self.keys[cur] != INTMAP_EMPTY {
-                let k = self.keys[cur]; let home = int_bucket(k, self.seed, mask);
-                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) { (self.keys[hole], self.keys[cur]) = (k, INTMAP_EMPTY); on_shift(hole, cur); hole = cur; }
-                cur = (cur + 1) & mask; } } }
+            while self.keys[cur] != INTMAP_EMPTY { let k = self.keys[cur]; let home = int_bucket(k, self.seed, mask); if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) { (self.keys[hole], self.keys[cur]) = (k, INTMAP_EMPTY); on_shift(hole, cur); hole = cur; } cur = (cur + 1) & mask; } } }
     /// Lazily allocated O(1) open-addressed integer map keyed by `u64` (per-instance keyed hashing, cache-line-compact key array, backward-shift deletion, zero tombstones).
     #[derive(Clone, Debug)] pub struct IntMap<V> { table: KeyTable, vals: Vec<Option<V>>, max_val: Option<Box<V>> }
     impl<V> Default for IntMap<V> { #[inline] fn default() -> Self { Self::new() } }
