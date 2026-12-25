@@ -254,7 +254,7 @@ compact_items! {
         let mut i = 0usize;
         while i < s.len() && (AUTH_LUT[s[i] as usize] & 2) == 0 { i += 1; }
         let scheme = AuthScheme::parse(&s[..i])?;
-        let rest = if i < s.len() { ensure!(s[i] == b' ', AuthError::InvalidSyntax); let mut p = i; while p < s.len() && s[p] == b' ' { p += 1; } &s[p..] } else { b"" };
+        let rest = if i < s.len() { ensure!(s[i] == b' ', AuthError::InvalidSyntax); let mut p = i; while p < s.len() && s[p] == b' ' { p += 1; } bail_if!(s.get(p) == Some(&b'\t'), AuthError::InvalidSyntax); &s[p..] } else { b"" };
         match scheme {
             AuthScheme::Basic => { ensure!(is_valid_token68(rest), AuthError::InvalidToken68); Ok(Credentials::Basic(rest)) }
             AuthScheme::Bearer => { ensure!(is_valid_token68(rest), AuthError::InvalidToken68); Ok(Credentials::Bearer(rest)) }
@@ -280,6 +280,7 @@ compact_items! {
             if eq_ascii_4(s, 0, b"dige") && (read_le_u16(s, 4) | 0x2020) == u16::from_le_bytes(*b"st") {
                 ensure!(value_control_free(s), AuthError::InvalidControlByte);
                 while p < n && s[p] == b' ' { p += 1; }
+                bail_if!(s.get(p) == Some(&b'\t'), AuthError::InvalidSyntax);
                 let rest = &s[p..];
                 ensure!(!rest.is_empty(), AuthError::InvalidParam);
                 validate_params_fast(rest)?;
@@ -390,7 +391,7 @@ compact_items! {
             let (scheme, after_scheme) = (classify_scheme_tchar(&s[ss..se]), skip_ows(s, se));
             if after_scheme == len { (self.rest, self.done) = (b"", true); return Some(Ok(Challenge { scheme, payload: AuthPayload::Empty })); }
             if s[after_scheme] == b',' { self.rest = &s[after_scheme + 1..]; return Some(Ok(Challenge { scheme, payload: AuthPayload::Empty })); }
-            if after_scheme == se { self.done = true; return Some(Err(AuthError::InvalidSyntax)); }
+            if after_scheme == se || s[se..after_scheme].contains(&b'\t') { self.done = true; return Some(Err(AuthError::InvalidSyntax)); }
             let probe_param = |pos: usize| -> Option<usize> {
                 let mut vs = scan_param_name_eq(s, pos).ok()? + 1;
                 if vs < len && (AUTH_LUT[s[vs] as usize] & 2) != 0 { vs = skip_ows(s, vs + 1); }

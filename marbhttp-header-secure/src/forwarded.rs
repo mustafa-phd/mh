@@ -9,9 +9,9 @@
 //! ```
 
 use crate::{
-    bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar,
+    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar, read_le_u64,
     sink::write_atomic,
-    skip_ows, trim_ows,
+    skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows,
     uri::{self, Authority},
     write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
 };
@@ -186,7 +186,20 @@ compact_items! {
     fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
         if is_tchar(val) { return Ok(out.try_extend_from_slice(val)?); }
         out.try_push(b'"')?;
-        for &b in val { bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax); if b == b'"' || b == b'\\' { out.try_push(b'\\')?; } out.try_push(b)?; }
+        let mut i = 0usize;
+        while i < val.len() {
+            let start = i;
+            while i + 8 <= val.len() {
+                let w = read_le_u64(val, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\');
+                if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8;
+            }
+            while i < val.len() { let b = val[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; }
+            if i > start { out.try_extend_from_slice(&val[start..i])?; }
+            if i == val.len() { break; }
+            let b = val[i]; bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
+            if b == b'"' || b == b'\\' { out.try_extend_from_slice(&[b'\\', b])?; } else { out.try_push(b)?; }
+            i += 1;
+        }
         Ok(out.try_push(b'"')?)
     }
     fn encode_node<S: ByteSink + ?Sized>(node: Node<'_>, out: &mut S) -> Result<(), ForwardedError> {
@@ -220,20 +233,31 @@ compact_items! {
     /// Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value.
     #[inline] pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> {
         write_atomic(out, |s| {
-            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { ensure!(ex.is_ascii(), ForwardedError::InvalidSyntax); for el in parse_forwarded(ex) { el?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
+            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { for el in parse_forwarded(ex) { el?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
             hop.encode(s)?; Ok(())
         })
     }
+    #[inline(always)] fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
+        let mut i = s.len();
+        while i >= 8 {
+            i -= 8;
+            let z = read_le_u64(s, i) ^ (delim as u64 * 0x0101_0101_0101_0101);
+            let m = !((z & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F) | z | 0x7F7F_7F7F_7F7F_7F7F);
+            if m != 0 { let p = i + 7 - (m.leading_zeros() >> 3) as usize; return (&s[p + 1..], Some(&s[..p])); }
+        }
+        while i > 0 { i -= 1; if s[i] == delim { return (&s[i + 1..], Some(&s[..i])); } }
+        (s, None)
+    }
     #[inline] fn is_valid_xff_ip(s: &[u8]) -> bool {
-        if s.is_empty() { return false; }
+        if s.len() < 2 { return false; }
         if s[0] == b'[' { return s.len() >= 4 && s[s.len() - 1] == b']' && uri::is_bare_ipv6(&s[1..s.len() - 1]); }
-        uri::_fast_canonical_ipv4(s) || uri::is_bare_ipv6(s)
+        if s[..s.len().min(5)].contains(&b':') { uri::is_bare_ipv6(s) } else { uri::_fast_canonical_ipv4(s) }
     }
     impl<'a> Iterator for XForwardedForIter<'a> {
         type Item = Result<&'a [u8], ForwardedError>;
         #[inline] fn next(&mut self) -> Option<Self::Item> {
             iter_step(&mut self.rest, &mut self.started, &mut self.done, |r| {
-                let (seg, nx) = match r.iter().position(|&b| b == b',') { Some(i) => (&r[..i], Some(&r[i + 1..])), None => (r, None) };
+                let (seg, nx) = split_byte_swar(r, b',');
                 let ip = trim_ows(seg); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode); Ok((ip, nx))
             })
         }
@@ -246,7 +270,7 @@ compact_items! {
         let mut rem = trim_ows(input); ensure!(!rem.is_empty(), ForwardedError::Empty);
         let (mut idx, mut resolved) = (0usize, None);
         loop {
-            let (seg, next_rem) = match rem.iter().rposition(|&b| b == b',') { Some(i) => (&rem[i + 1..], Some(&rem[..i])), None => (rem, None) };
+            let (seg, next_rem) = rsplit_byte_swar(rem, b',');
             let ip = trim_ows(seg); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
             if idx == trusted_proxies { resolved = Some(ip); }
             idx += 1;
@@ -297,10 +321,15 @@ compact_items! {
             ensure!(i > pv_start, ForwardedError::InvalidVia); (Some(pn), &s[pv_start..i])
         } else { (None, &s[p_start..i]) };
         let ws_start = i; i = skip_ows(s, i); ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia);
-        let rb_start = i;
-        while i < s.len() && !matches!(s[i], b' ' | b'\t') && !(allow_comma && s[i] == b',') { i += 1; }
+        let (rb_start, mut all_tchar) = (i, true);
+        while i < s.len() {
+            let b = s[i];
+            if matches!(b, b' ' | b'\t') || (allow_comma && b == b',') { break; }
+            all_tchar &= TE_TOKEN_CHARS[b as usize];
+            i += 1;
+        }
         let received_by = &s[rb_start..i];
-        ensure!(is_tchar(received_by) || is_valid_host_no_empty_port(received_by), ForwardedError::InvalidVia);
+        ensure!(!received_by.is_empty() && (all_tchar || is_valid_host_no_empty_port(received_by)), ForwardedError::InvalidVia);
         i = skip_ows(s, i);
         let comment = if i < s.len() && !(allow_comma && s[i] == b',') { let end = scan_comment(s, i)?; let c = Some(&s[i..end]); i = skip_ows(s, end); c } else { None };
         if i == s.len() { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, None)); }
@@ -333,7 +362,7 @@ compact_items! {
     /// Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value.
     #[inline] pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> {
         write_atomic(out, |s| {
-            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { ensure!(ex.is_ascii(), ForwardedError::InvalidVia); for prev in parse_via(ex) { prev?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
+            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { for prev in parse_via(ex) { prev?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
             hop.encode(s)?; Ok(())
         })
     }

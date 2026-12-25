@@ -38,29 +38,19 @@ macro_rules! define_secure_error {
     };
 }
 
-doc_struct! {
-    /// Zero-copy head-line metadata handed off from `marbhttp-header` parsers to `marbhttp-header-secure`.
-    #[doc(hidden)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct HeadMeta {
-        known_method: u8 => "Known HTTP method tag (`0` = unknown/other, `1`..=`9` = GET/POST/HEAD/PUT/DELETE/OPTIONS/PATCH/TRACE/CONNECT).";
-        strict_crlf: bool => "True when all observed line endings in the head were strict CRLF.";
-        leading_empty_lines: u16 => "Number of leading empty lines skipped before the start line.";
-    }
-}
-impl HeadMeta {
-    pub_consts! {
-        "Unknown or non-standard HTTP method tag." => METHOD_UNKNOWN: u8 = 0;
-        "`GET` method tag." => METHOD_GET: u8 = 1;
-        "`POST` method tag." => METHOD_POST: u8 = 2;
-        "`HEAD` method tag." => METHOD_HEAD: u8 = 3;
-        "`PUT` method tag." => METHOD_PUT: u8 = 4;
-        "`DELETE` method tag." => METHOD_DELETE: u8 = 5;
-        "`OPTIONS` method tag." => METHOD_OPTIONS: u8 = 6;
-        "`PATCH` method tag." => METHOD_PATCH: u8 = 7;
-        "`TRACE` method tag." => METHOD_TRACE: u8 = 8;
-        "`CONNECT` method tag." => METHOD_CONNECT: u8 = 9;
-    }
-    compact_items! {
+compact_items! {
+    doc_struct! { /// Zero-copy head-line metadata handed off from `marbhttp-header` parsers to `marbhttp-header-secure`.
+        #[doc(hidden)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct HeadMeta {
+            known_method: u8 => "Known HTTP method tag (`0` = unknown/other, `1`..=`9` = GET/POST/HEAD/PUT/DELETE/OPTIONS/PATCH/TRACE/CONNECT).";
+            strict_crlf: bool => "True when all observed line endings in the head were strict CRLF."; leading_empty_lines: u16 => "Number of leading empty lines skipped before the start line.";
+        } }
+    impl HeadMeta {
+        pub_consts! {
+            "Unknown or non-standard HTTP method tag." => METHOD_UNKNOWN: u8 = 0; "`GET` method tag." => METHOD_GET: u8 = 1;
+            "`POST` method tag." => METHOD_POST: u8 = 2; "`HEAD` method tag." => METHOD_HEAD: u8 = 3; "`PUT` method tag." => METHOD_PUT: u8 = 4;
+            "`DELETE` method tag." => METHOD_DELETE: u8 = 5; "`OPTIONS` method tag." => METHOD_OPTIONS: u8 = 6; "`PATCH` method tag." => METHOD_PATCH: u8 = 7;
+            "`TRACE` method tag." => METHOD_TRACE: u8 = 8; "`CONNECT` method tag." => METHOD_CONNECT: u8 = 9;
+        }
         /// Constructs a [`HeadMeta`] handoff value.
         #[inline(always)] pub const fn new(known_method: u8, strict_crlf: bool, leading_empty_lines: u16) -> Self { Self { known_method, strict_crlf, leading_empty_lines } }
         /// Returns `true` when `known_method` is one of the 9 standard methods.
@@ -68,93 +58,48 @@ impl HeadMeta {
         /// Returns `true` when `known_method` is `CONNECT`.
         #[inline(always)] pub const fn is_connect(self) -> bool { self.known_method == Self::METHOD_CONNECT }
     }
-}
-doc_struct! {
-    /// Byte span (`off`, `len`) into the caller's buffer (8 bytes, `#[repr(C)]`).
-    #[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Span { off: u32 => "Byte offset from the start of the buffer."; len: u32 => "Length in bytes."; }
-}
-doc_struct! {
-    /// One parsed header as name/value spans.
-    #[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Header { name: Span => "Span of the header name."; value: Span => "Span of the header value."; }
-}
-doc_struct! {
-    /// Framing metadata returned by secure head validators.
-    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SecureMetadata {
-        content_length: Option<u64> => "Parsed `Content-Length` value, if present.";
-        is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
-        host: Option<Span> => "Span of the validated `Host` header value, if present.";
-        upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
-        h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
-        connection: ConnectionSignals => "Observed `Connection` header signals.";
-        expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
-    }
-}
-doc_struct! {
-    /// `Complete` payload of `parse_request_secure`.
-    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SecureOutcome {
-        consumed: usize => "Total bytes consumed from the input buffer.";
-        method: Span => "Span of the HTTP request method.";
-        path: Span => "Span of the HTTP request-target.";
-        version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
-        header_count: usize => "Number of parsed headers.";
-        content_length: Option<u64> => "Parsed `Content-Length` value, if present.";
-        is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
-        host: Option<Span> => "Span of the validated `Host` header value, if present.";
-        upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
-        h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
-        connection: ConnectionSignals => "Observed `Connection` header signals.";
-        expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
-    }
-}
-doc_struct! {
-    /// `Complete` payload of `parse_response_secure`.
-    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SecureResponseOutcome {
-        consumed: usize => "Total bytes consumed from the input buffer.";
-        version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
-        code: u16 => "3-digit HTTP status code.";
-        reason: Span => "Span of the HTTP reason phrase.";
-        header_count: usize => "Number of parsed headers.";
-        content_length: Option<u64> => "Parsed `Content-Length` value, if present.";
-        is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
-        upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
-        h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
-        connection: ConnectionSignals => "Observed `Connection` header signals.";
-    }
-}
-doc_enum! {
-    /// Syntax-parse failure, mirroring `marbhttp-header::Error`.
-    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ParseError { Invalid => "Input violates HTTP/1.x syntax or contains invalid spans."; }
-}
-doc_enum! {
-    /// Result of `parse_request_secure`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum SecureStatus { Complete(SecureOutcome) => "Complete validated request head."; Partial => "More bytes are needed before the request head is complete."; }
-}
-doc_enum! {
-    /// Result of `parse_response_secure`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum SecureResponseStatus { Complete(SecureResponseOutcome) => "Complete validated response head."; Partial => "More bytes are needed before the response head is complete."; }
-}
-doc_enum! {
-    /// HTTP/1.x response body framing determined from validated headers, status code, and originating request method.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ResponseFraming {
-        NoBody => "Response carries no HTTP message body (`HEAD`, `1xx`, `204`, `304`, or `2xx` `CONNECT` tunnel).";
-        ContentLength(u64) => "Response body has an exact `Content-Length` in bytes.";
-        Chunked => "Response body uses `Transfer-Encoding: chunked`.";
-        CloseDelimited => "Response body is delimited by connection close (EOF).";
-    }
-}
-/// 1-byte bitfield of `Connection` header tokens observed during validation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ConnectionSignals(pub(crate) u8);
-compact_items! {
+    doc_struct! { /// Byte span (`off`, `len`) into the caller's buffer (8 bytes, `#[repr(C)]`).
+        #[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct Span { off: u32 => "Byte offset from the start of the buffer."; len: u32 => "Length in bytes."; } }
+    doc_struct! { /// One parsed header as name/value spans.
+        #[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct Header { name: Span => "Span of the header name."; value: Span => "Span of the header value."; } }
+    doc_struct! { /// Framing metadata returned by secure head validators.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureMetadata {
+            content_length: Option<u64> => "Parsed `Content-Length` value, if present."; is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
+            host: Option<Span> => "Span of the validated `Host` header value, if present."; upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
+            h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed."; connection: ConnectionSignals => "Observed `Connection` header signals.";
+            expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
+        } }
+    doc_struct! { /// `Complete` payload of `parse_request_secure`.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureOutcome {
+            consumed: usize => "Total bytes consumed from the input buffer."; method: Span => "Span of the HTTP request method."; path: Span => "Span of the HTTP request-target.";
+            version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1)."; header_count: usize => "Number of parsed headers.";
+            content_length: Option<u64> => "Parsed `Content-Length` value, if present."; is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
+            host: Option<Span> => "Span of the validated `Host` header value, if present."; upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present.";
+            h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed."; connection: ConnectionSignals => "Observed `Connection` header signals.";
+            expect_100_continue: bool => "True when `Expect: 100-continue` was observed.";
+        } }
+    doc_struct! { /// `Complete` payload of `parse_response_secure`.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SecureResponseOutcome {
+            consumed: usize => "Total bytes consumed from the input buffer."; version: u8 => "HTTP minor version (`0` for HTTP/1.0, `1` for HTTP/1.1).";
+            code: u16 => "3-digit HTTP status code."; reason: Span => "Span of the HTTP reason phrase."; header_count: usize => "Number of parsed headers.";
+            content_length: Option<u64> => "Parsed `Content-Length` value, if present."; is_chunked: bool => "True when `Transfer-Encoding` ends in `chunked`.";
+            upgrade: Option<Span> => "Span of the first `Upgrade` header value, if present."; h2c_upgrade: bool => "True when `Upgrade: h2c` and `HTTP2-Settings` were both observed.";
+            connection: ConnectionSignals => "Observed `Connection` header signals.";
+        } }
+    doc_enum! { /// Syntax-parse failure, mirroring `marbhttp-header::Error`.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ParseError { Invalid => "Input violates HTTP/1.x syntax or contains invalid spans."; } }
+    doc_enum! { /// Result of `parse_request_secure`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SecureStatus { Complete(SecureOutcome) => "Complete validated request head."; Partial => "More bytes are needed before the request head is complete."; } }
+    doc_enum! { /// Result of `parse_response_secure`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum SecureResponseStatus { Complete(SecureResponseOutcome) => "Complete validated response head."; Partial => "More bytes are needed before the response head is complete."; } }
+    doc_enum! { /// HTTP/1.x response body framing determined from validated headers, status code, and originating request method.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ResponseFraming {
+            NoBody => "Response carries no HTTP message body (`HEAD`, `1xx`, `204`, `304`, or `2xx` `CONNECT` tunnel).";
+            ContentLength(u64) => "Response body has an exact `Content-Length` in bytes."; Chunked => "Response body uses `Transfer-Encoding: chunked`.";
+            CloseDelimited => "Response body is delimited by connection close (EOF).";
+        } }
+    /// 1-byte bitfield of `Connection` header tokens observed during validation.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct ConnectionSignals(pub(crate) u8);
     impl Span {
         /// Returns the byte slice covered by this span in `buf`.
         #[inline] pub fn as_slice(self, buf: &[u8]) -> &[u8] { &buf[self.as_range()] }

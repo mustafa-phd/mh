@@ -13,61 +13,27 @@ use crate::{
     split_byte_swar, tchar_name_valid, trim_ows, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
 };
 
-doc_enum! {
-    /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum CookieError {
-        EmptyName => "Cookie name was empty.";
-        InvalidName => "Cookie name contained a byte outside RFC 9110 `tchar` (including CTLs, whitespace, `=`, `;`).";
-        InvalidValue => "Cookie value violated RFC 6265 §4.1.1 `cookie-value` syntax or contained control bytes.";
-        MissingEquals => "Cookie pair was missing the required `=` separator.";
-        InvalidAttribute => "A `Set-Cookie` attribute was malformed, empty, or contained control bytes.";
-        InsecurePrefix => "`Set-Cookie` `__Secure-` or `__Host-` prefix violated RFC 6265bis security invariants.";
-        SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis.";
-        Overflow => "Destination [`ByteSink`] overflowed.";
-    }
-}
-doc_enum! {
-    /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum SameSite { Strict => "`SameSite=Strict`."; Lax => "`SameSite=Lax`."; None => "`SameSite=None`."; }
-}
-
-/// Zero-copy iterator over RFC 6265 §4.2.1 `Cookie` request header `(name, value)` pairs.
-#[derive(Clone, Debug)]
-pub struct CookieIter<'a> {
-    rest: &'a [u8],
-    started: bool,
-    done: bool,
-}
-
-/// Zero-copy parsed RFC 6265 §4.1.1 `Set-Cookie` response header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SetCookie<'a> {
-    /// Cookie name (validated RFC 9110 `tchar` token).
-    pub name: &'a [u8],
-    /// Cookie value (validated RFC 6265 `cookie-value`; surrounding quotes preserved if present).
-    pub value: &'a [u8],
-    /// Raw `Expires` attribute value, if present.
-    pub expires: Option<&'a [u8]>,
-    /// Parsed `Max-Age` delta-seconds, if present.
-    pub max_age: Option<i64>,
-    /// Raw `Domain` attribute value, if present.
-    pub domain: Option<&'a [u8]>,
-    /// Raw `Path` attribute value, if present.
-    pub path: Option<&'a [u8]>,
-    /// Whether the `Secure` attribute was present.
-    pub secure: bool,
-    /// Whether the `HttpOnly` attribute was present.
-    pub http_only: bool,
-    /// Parsed `SameSite` attribute, if present.
-    pub same_site: Option<SameSite>,
-    /// Whether the `Partitioned` attribute (CHIPS) was present.
-    pub partitioned: bool,
-}
-
 compact_items! {
+    doc_enum! { /// Error returned when parsing, validating, or encoding a `Cookie` or `Set-Cookie` header fails RFC 6265 / RFC 6265bis checks.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CookieError {
+            EmptyName => "Cookie name was empty."; InvalidName => "Cookie name contained a byte outside RFC 9110 `tchar` (including CTLs, whitespace, `=`, `;`).";
+            InvalidValue => "Cookie value violated RFC 6265 §4.1.1 `cookie-value` syntax or contained control bytes."; MissingEquals => "Cookie pair was missing the required `=` separator.";
+            InvalidAttribute => "A `Set-Cookie` attribute was malformed, empty, or contained control bytes."; InsecurePrefix => "`Set-Cookie` `__Secure-` or `__Host-` prefix violated RFC 6265bis security invariants.";
+            SameSiteNoneWithoutSecure => "`Set-Cookie` `SameSite=None` requires the `Secure` attribute per RFC 6265bis."; Overflow => "Destination [`ByteSink`] overflowed.";
+        } }
+    doc_enum! { /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SameSite { Strict => "`SameSite=Strict`."; Lax => "`SameSite=Lax`."; None => "`SameSite=None`."; } }
+    /// Zero-copy iterator over RFC 6265 §4.2.1 `Cookie` request header `(name, value)` pairs.
+    #[derive(Clone, Debug)] pub struct CookieIter<'a> { rest: &'a [u8], started: bool, done: bool }
+    /// Zero-copy parsed RFC 6265 §4.1.1 `Set-Cookie` response header.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SetCookie<'a> {
+        #[doc = "Cookie name (validated RFC 9110 `tchar` token)."] pub name: &'a [u8],
+        #[doc = "Cookie value (validated RFC 6265 `cookie-value`; surrounding quotes preserved if present)."] pub value: &'a [u8],
+        #[doc = "Raw `Expires` attribute value, if present."] pub expires: Option<&'a [u8]>, #[doc = "Parsed `Max-Age` delta-seconds, if present."] pub max_age: Option<i64>,
+        #[doc = "Raw `Domain` attribute value, if present."] pub domain: Option<&'a [u8]>, #[doc = "Raw `Path` attribute value, if present."] pub path: Option<&'a [u8]>,
+        #[doc = "Whether the `Secure` attribute was present."] pub secure: bool, #[doc = "Whether the `HttpOnly` attribute was present."] pub http_only: bool,
+        #[doc = "Parsed `SameSite` attribute, if present."] pub same_site: Option<SameSite>, #[doc = "Whether the `Partitioned` attribute (CHIPS) was present."] pub partitioned: bool,
+    }
     const COOKIE_BYTE_LUT: [bool; 256] = {
         let (mut t, mut i) = ([false; 256], 0usize);
         while i < 256 { t[i] = matches!(i as u8, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E); i += 1; }

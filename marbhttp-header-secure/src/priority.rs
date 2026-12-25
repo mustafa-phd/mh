@@ -4,7 +4,10 @@ use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
 
 /// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
 pub mod sfv {
-    use crate::{auth::ct_b64_val, compact_items, doc_enum, ensure, impl_error_display, sink::write_atomic, write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS};
+    use crate::{
+        _swar, auth::ct_b64_val, chunk16, compact_items, doc_enum, ensure, impl_error_display, is_nonzero16, read_le_u64, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_bad_vchar8, swar_out8, write_u64_sink,
+        ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+    };
 
     const MAX_INT: i64 = 999_999_999_999_999;
 
@@ -60,7 +63,7 @@ pub mod sfv {
                 let b = i as u8;
                 t[i] = ((b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*')) as u8)
                     | (((TE_TOKEN_CHARS[i] || matches!(b, b':' | b'/')) as u8) << 1)
-                    | (((b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) as u8) << 2);
+                    | (((b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) as u8) << 2);
                 i += 1;
             }
             t
@@ -72,57 +75,59 @@ pub mod sfv {
         impl From<SinkOverflow> for SfvError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
         #[inline(always)] fn skip_sp(s: &[u8], i: &mut usize) { while *i < s.len() && s[*i] == b' ' { *i += 1; } }
         #[inline(always)] fn skip_ows(s: &[u8], i: &mut usize) { *i = crate::skip_ows(s, *i); }
+        #[inline(always)] const fn swar_bad_key8(w: u64) -> u64 { (w | (swar_out8(w, b'a', b'z') & swar_out8(w, b'0', b'9') & !_swar::word_has_mask(w, b'-') & !_swar::word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080 }
+        #[inline(always)] fn bad_b64_16(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'0').saturating_sub(9)).min(b ^ b'+').min(b ^ b'/'); } r }
+        #[inline(always)] fn scan_clean_str(s: &[u8], mut i: usize) -> usize {
+            while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\'); if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8; }
+            while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; }
+            i
+        }
         #[inline(always)] fn is_key_start(b: u8) -> bool { b.is_ascii_lowercase() || b == b'*' }
-        #[inline(always)] fn is_valid_key(k: &[u8]) -> bool { !k.is_empty() && is_key_start(k[0]) && k[1..].iter().all(|&b| (SFV_LUT[b as usize] & 1) != 0) }
+        #[inline(always)] fn is_valid_key(k: &[u8]) -> bool {
+            if k.is_empty() || !is_key_start(k[0]) { return false; }
+            let mut i = 1usize; while i + 8 <= k.len() { if swar_bad_key8(read_le_u64(k, i)) != 0 { break; } i += 8; }
+            k[i..].iter().all(|&b| (SFV_LUT[b as usize] & 1) != 0)
+        }
         #[inline] fn is_valid_sfv_base64(b: &[u8]) -> bool {
-            let len = b.len();
-            if len == 0 { return true; }
-            if !len.is_multiple_of(4) { return false; }
+            let len = b.len(); if len == 0 { return true; } else if !len.is_multiple_of(4) { return false; }
             let pad = usize::from(b[len - 1] == b'=') + usize::from(b[len - 2] == b'=');
-            if (pad == 1 && b[len - 2] == b'=') || b[..len - pad].iter().any(|&c| ct_b64_val(c).1 != 0) { return false; }
+            if pad == 1 && b[len - 2] == b'=' { return false; }
+            let body = &b[..len - pad];
+            if body.len() >= 16 {
+                let ((chunks, rem), mut acc) = (body.as_chunks::<16>(), [0u8; 16]);
+                for c in chunks { let bad = bad_b64_16(c); for i in 0..16 { acc[i] |= bad[i]; } }
+                if !rem.is_empty() { let bad = bad_b64_16(chunk16(body, body.len() - 16)); for i in 0..16 { acc[i] |= bad[i]; } }
+                if is_nonzero16(acc) { return false; }
+            } else if body.iter().any(|&c| (SFV_LUT[c as usize] & 4) == 0) { return false; }
             if pad == 2 { (ct_b64_val(b[len - 3]).0 & 0x0F) == 0 } else if pad == 1 { (ct_b64_val(b[len - 2]).0 & 0x03) == 0 } else { true }
         }
-        #[inline(always)] fn lower_hex_val(b: u8) -> Option<u8> {
-            match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), _ => None }
-        }
+        #[inline(always)] fn lower_hex_val(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), _ => None } }
         #[inline] fn is_valid_display_string(s: &[u8]) -> bool {
             let (mut i, mut rem, mut lo, mut hi) = (0usize, 0u8, 0x80u8, 0xBFu8);
             while i < s.len() {
                 let b = match s[i] {
-                    b'%' => {
-                        let Some(&[h0, h1]) = s.get(i + 1..i + 3) else { return false };
-                        let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return false };
-                        i += 3; (n0 << 4) | n1
-                    }
+                    b'%' => { let Some(&[h0, h1]) = s.get(i + 1..i + 3) else { return false }; let (Some(n0), Some(n1)) = (lower_hex_val(h0), lower_hex_val(h1)) else { return false }; i += 3; (n0 << 4) | n1 }
                     c if (0x20..=0x7e).contains(&c) && c != b'"' => { i += 1; c }
                     _ => return false,
                 };
                 if rem == 0 {
                     match b {
-                        0x00..=0x7F => {}
-                        0xC2..=0xDF => (rem, lo, hi) = (1, 0x80, 0xBF),
-                        0xE0 => (rem, lo, hi) = (2, 0xA0, 0xBF),
-                        0xE1..=0xEC | 0xEE..=0xEF => (rem, lo, hi) = (2, 0x80, 0xBF),
-                        0xED => (rem, lo, hi) = (2, 0x80, 0x9F),
-                        0xF0 => (rem, lo, hi) = (3, 0x90, 0xBF),
-                        0xF1..=0xF3 => (rem, lo, hi) = (3, 0x80, 0xBF),
-                        0xF4 => (rem, lo, hi) = (3, 0x80, 0x8F),
+                        0x00..=0x7F => {} 0xC2..=0xDF => (rem, lo, hi) = (1, 0x80, 0xBF), 0xE0 => (rem, lo, hi) = (2, 0xA0, 0xBF),
+                        0xE1..=0xEC | 0xEE..=0xEF => (rem, lo, hi) = (2, 0x80, 0xBF), 0xED => (rem, lo, hi) = (2, 0x80, 0x9F),
+                        0xF0 => (rem, lo, hi) = (3, 0x90, 0xBF), 0xF1..=0xF3 => (rem, lo, hi) = (3, 0x80, 0xBF), 0xF4 => (rem, lo, hi) = (3, 0x80, 0x8F),
                         _ => return false,
                     }
-                } else {
-                    if b < lo || b > hi { return false; }
-                    (rem, lo, hi) = (rem - 1, 0x80, 0xBF);
-                }
+                } else { if b < lo || b > hi { return false; } (rem, lo, hi) = (rem - 1, 0x80, 0xBF); }
             }
             rem == 0
         }
         #[inline] fn is_valid_raw_string(s: &[u8]) -> bool {
             let mut i = 0usize;
             while i < s.len() {
-                let b = s[i];
-                if b == b'\\' { i += 1; if !matches!(s.get(i), Some(b'"' | b'\\')) { return false; } }
-                else if !(0x20..=0x7e).contains(&b) || b == b'"' { return false; }
-                i += 1;
+                i = scan_clean_str(s, i);
+                if i == s.len() { break; }
+                if s[i] == b'\\' { i += 1; if !matches!(s.get(i), Some(b'"' | b'\\')) { return false; } i += 1; }
+                else { return false; }
             }
             true
         }
@@ -135,7 +140,9 @@ pub mod sfv {
         }
         #[inline] fn parse_key<'a>(s: &'a [u8], i: &mut usize) -> Result<&'a [u8], SfvError> {
             let start = *i; ensure!(is_key_start(*s.get(start).ok_or(SfvError::InvalidSyntax)?), SfvError::InvalidKey);
-            *i += 1; while let Some(&b) = s.get(*i) { if (SFV_LUT[b as usize] & 1) != 0 { *i += 1; } else { break; } }
+            *i += 1;
+            while *i + 8 <= s.len() { let m = swar_bad_key8(read_le_u64(s, *i)); if m != 0 { *i += (m.trailing_zeros() >> 3) as usize; break; } *i += 8; }
+            while let Some(&b) = s.get(*i) { if (SFV_LUT[b as usize] & 1) != 0 { *i += 1; } else { break; } }
             Ok(&s[start..*i])
         }
         fn parse_int_or_dec<'a>(s: &'a [u8], i: &mut usize, allow_dec: bool) -> Result<BareItem<'a>, SfvError> {
@@ -165,31 +172,36 @@ pub mod sfv {
                 b'?' => { *i += 1; let res = match *s.get(*i).ok_or(SfvError::InvalidSyntax)? { b'0' => false, b'1' => true, _ => return Err(SfvError::InvalidSyntax) }; *i += 1; Ok(BareItem::Boolean(res)) }
                 b'"' => {
                     *i += 1; let start = *i;
-                    while let Some(&c) = s.get(*i) {
-                        if c == b'\\' { *i += 1; ensure!(matches!(s.get(*i), Some(b'"' | b'\\')), SfvError::InvalidSyntax); *i += 1; }
-                        else if c == b'"' { let out = &s[start..*i]; *i += 1; return Ok(BareItem::String(out)); }
-                        else if !(0x20..=0x7e).contains(&c) { return Err(SfvError::InvalidSyntax); } else { *i += 1; }
+                    loop {
+                        *i = scan_clean_str(s, *i);
+                        match s.get(*i) {
+                            Some(b'"') => { let out = &s[start..*i]; *i += 1; return Ok(BareItem::String(out)); }
+                            Some(b'\\') => { *i += 1; ensure!(matches!(s.get(*i), Some(b'"' | b'\\')), SfvError::InvalidSyntax); *i += 1; }
+                            _ => return Err(SfvError::InvalidSyntax),
+                        }
                     }
-                    Err(SfvError::InvalidSyntax)
                 }
                 b':' => {
-                    *i += 1; let start = *i;
-                    while let Some(&c) = s.get(*i) {
-                        if c == b':' { let out = &s[start..*i]; ensure!(is_valid_sfv_base64(out), SfvError::InvalidSyntax); *i += 1; return Ok(BareItem::ByteSequence(out)); }
-                        ensure!((SFV_LUT[c as usize] & 4) != 0, SfvError::InvalidSyntax); *i += 1;
-                    }
-                    Err(SfvError::InvalidSyntax)
+                    *i += 1;
+                    let (out, nx) = split_byte_swar(&s[*i..], b':');
+                    ensure!(nx.is_some() && is_valid_sfv_base64(out), SfvError::InvalidSyntax);
+                    *i += out.len() + 1;
+                    Ok(BareItem::ByteSequence(out))
                 }
                 b'@' => { *i += 1; match parse_int_or_dec(s, i, false)? { BareItem::Integer(n) => Ok(BareItem::Date(n)), _ => Err(SfvError::InvalidSyntax) } }
                 b'%' => {
-                    *i += 1; ensure!(s.get(*i) == Some(&b'"'), SfvError::InvalidSyntax); *i += 1; let start = *i;
-                    let rel = s[start..].iter().position(|&c| c == b'"').ok_or(SfvError::InvalidSyntax)?;
-                    let out = &s[start..start + rel];
-                    ensure!(is_valid_display_string(out), SfvError::InvalidSyntax);
-                    *i = start + rel + 1;
+                    *i += 1; ensure!(s.get(*i) == Some(&b'"'), SfvError::InvalidSyntax); *i += 1;
+                    let (out, nx) = split_byte_swar(&s[*i..], b'"');
+                    ensure!(nx.is_some() && is_valid_display_string(out), SfvError::InvalidSyntax);
+                    *i += out.len() + 1;
                     Ok(BareItem::DisplayString(out))
                 }
-                b'A'..=b'Z' | b'a'..=b'z' | b'*' => { let start = *i; *i += 1; while let Some(&c) = s.get(*i) { if (SFV_LUT[c as usize] & 2) != 0 { *i += 1; } else { break; } } Ok(BareItem::Token(&s[start..*i])) }
+                b'A'..=b'Z' | b'a'..=b'z' | b'*' => {
+                    let start = *i; *i += 1;
+                    while *i + 8 <= s.len() { let m = swar_bad_alnum8(read_le_u64(s, *i)); if m != 0 { *i += (m.trailing_zeros() >> 3) as usize; break; } *i += 8; }
+                    while let Some(&c) = s.get(*i) { if (SFV_LUT[c as usize] & 2) != 0 { *i += 1; } else { break; } }
+                    Ok(BareItem::Token(&s[start..*i]))
+                }
                 _ => Err(SfvError::InvalidSyntax),
             }
         }
@@ -228,14 +240,25 @@ pub mod sfv {
                 }
                 BareItem::String(s) => {
                     out.try_push(b'"')?;
-                    for &b in s { ensure!((0x20..=0x7e).contains(&b), SfvError::InvalidValue); if b == b'"' || b == b'\\' { out.try_push(b'\\')?; } out.try_push(b)?; }
+                    let mut i = 0usize;
+                    while i < s.len() {
+                        let next = scan_clean_str(s, i); if next > i { out.try_extend_from_slice(&s[i..next])?; }
+                        if next == s.len() { break; }
+                        let b = s[next]; ensure!(b == b'"' || b == b'\\', SfvError::InvalidValue); out.try_extend_from_slice(&[b'\\', b])?; i = next + 1;
+                    }
                     out.try_push(b'"')?;
                 }
                 BareItem::RawString(s) => {
                     ensure!(is_valid_raw_string(s), SfvError::InvalidValue);
                     out.try_push(b'"')?; out.try_extend_from_slice(s)?; out.try_push(b'"')?;
                 }
-                BareItem::Token(t) => { ensure!(!t.is_empty() && (t[0].is_ascii_alphabetic() || t[0] == b'*') && t[1..].iter().all(|&b| (SFV_LUT[b as usize] & 2) != 0), SfvError::InvalidValue); out.try_extend_from_slice(t)?; }
+                BareItem::Token(t) => {
+                    ensure!(!t.is_empty() && (t[0].is_ascii_alphabetic() || t[0] == b'*'), SfvError::InvalidValue);
+                    let mut i = 1usize;
+                    while i + 8 <= t.len() { if swar_bad_alnum8(read_le_u64(t, i)) != 0 { break; } i += 8; }
+                    ensure!(t[i..].iter().all(|&b| (SFV_LUT[b as usize] & 2) != 0), SfvError::InvalidValue);
+                    out.try_extend_from_slice(t)?;
+                }
                 BareItem::ByteSequence(b) => { ensure!(is_valid_sfv_base64(b), SfvError::InvalidValue); out.try_push(b':')?; out.try_extend_from_slice(b)?; out.try_push(b':')?; }
                 BareItem::Boolean(b) => out.try_extend_from_slice(if b { b"?1" } else { b"?0" })?,
                 BareItem::Date(n) => { ensure!((-MAX_INT..=MAX_INT).contains(&n), SfvError::NumberOutOfRange); out.try_push(b'@')?; if n < 0 { out.try_push(b'-')?; } write_u64_sink(n.unsigned_abs(), out)?; }
@@ -387,10 +410,11 @@ pub mod sfv {
             write_atomic(out, |s| {
                 let mut i = 0usize;
                 while i < raw.len() {
-                    let b = raw[i];
-                    if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(SfvError::InvalidSyntax)?; ensure!(matches!(c, b'"' | b'\\'), SfvError::InvalidSyntax); s.try_push(c)?; }
-                    else { ensure!((0x20..=0x7e).contains(&b) && b != b'"', SfvError::InvalidSyntax); s.try_push(b)?; }
-                    i += 1;
+                    let next = scan_clean_str(raw, i); if next > i { s.try_extend_from_slice(&raw[i..next])?; }
+                    if next == raw.len() { break; }
+                    ensure!(raw[next] == b'\\', SfvError::InvalidSyntax);
+                    let &c = raw.get(next + 1).ok_or(SfvError::InvalidSyntax)?; ensure!(matches!(c, b'"' | b'\\'), SfvError::InvalidSyntax);
+                    s.try_push(c)?; i = next + 2;
                 }
                 Ok(())
             })
