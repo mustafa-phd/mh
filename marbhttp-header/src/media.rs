@@ -89,7 +89,12 @@ def_items! {
     #[doc = "Unescapes RFC 9110 §5.6.4 `quoted-pair` (`\\X` -> `X`) escapes in a raw quoted parameter value, returning `Some(raw)` zero-copy when no backslash is present."] #[inline] pub fn unescape_quoted_param<'a>(raw: &'a [u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
         let Some(mut bs) = crate::simd::find_byte_fast(raw, 0, b'\\') else { return Some(raw); };
         let (mut i, mut w, len, olen, sp, dp) = (0usize, 0usize, raw.len(), out.len(), raw.as_ptr(), out.as_mut_ptr());
-        macro_rules! copy_seg { ($src:expr, $n:expr) => {{ let n = $n; unsafe { if n < 16 { for k in 0..n { *dp.add(w + k) = *sp.add($src + k); } } else { core::ptr::copy_nonoverlapping(sp.add($src), dp.add(w), n); } } w += n; }}; }
+        macro_rules! copy_seg { ($src:expr, $n:expr) => {{
+            let n = $n;
+            // SAFETY: caller verified `$src + n <= raw.len()` and `w + n <= out.len()`.
+            unsafe { if n < 16 { for k in 0..n { *dp.add(w + k) = *sp.add($src + k); } } else { core::ptr::copy_nonoverlapping(sp.add($src), dp.add(w), n); } }
+            w += n;
+        }}; }
         loop {
             let chunk = bs - i; if w + chunk + 1 > olen || bs + 1 >= len { return None; }
             // SAFETY: `w + chunk + 1 <= olen` and `bs + 1 < len`.
