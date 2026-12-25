@@ -71,12 +71,12 @@ compact_items! {
         assert_eq!(dict_bytes, br#"k1=(a;q=0.5 "x\"y");p, flag;v=7, k2=foo"#);
         let pd: Vec<_> = parse_dict(&dict_bytes).collect::<Result<_, _>>().unwrap();
         assert!(pd.len() == 3 && pd[0].0 == b"k1" && matches!(pd[0].1, ListMember::InnerList(_)) && pd[1].0 == b"flag" && pd[2].0 == b"k2");
-        // Verify O(N) dedup across stack (<=32), spill (33), and rehash (100) boundaries with duplicates.
-        for n in [0usize, 1, 32, 33, 100] {
+        // Verify O(N) dedup, SinkOverflow, InvalidKey, and InvalidValue rollback across stack (<=32), spill (33), and rehash (64, 128) boundaries.
+        for n in [0usize, 1, 32, 33, 64, 128] {
             let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("k{i}").into_bytes()).collect();
             let mut entries: Vec<(&[u8], BareItem<'_>)> = keys.iter().enumerate().map(|(i, k)| (k.as_slice(), BareItem::Integer(i as i64))).collect();
             if n > 0 { entries.push((keys[0].as_slice(), BareItem::Integer(999))); }
-            if n > 1 { entries.push((keys[n - 1].as_slice(), BareItem::Boolean(true))); }
+            if n > 1 { entries.push((keys[n - 1].as_slice(), BareItem::Boolean(true))); entries.push((keys[n / 2].as_slice(), BareItem::String(br#"v"x\y"#))); }
             let encoded = enc_with(4096, |s| encode_params(&entries, s));
             let wire = [b"1".as_slice(), &encoded].concat();
             let parsed = parse_item(&wire).unwrap();
@@ -84,9 +84,15 @@ compact_items! {
             assert_eq!(enc_with(4096, |s| parsed.encode_parsed(s)), wire);
             if n > 0 {
                 assert_eq!(parsed.params.get(&keys[0]), Some(BareItem::Integer(999)));
-                if n > 1 { assert_eq!(parsed.params.get(&keys[n - 1]), Some(BareItem::Boolean(true))); }
+                if n > 1 { assert_eq!((parsed.params.get(&keys[n - 1]), parsed.params.get(&keys[n / 2])), (Some(BareItem::Boolean(true)), Some(BareItem::String(br#"v\"x\\y"#)))); }
                 let parsed_keys: Vec<&[u8]> = parsed.params.iter().map(|(k, _)| k).collect();
                 assert_eq!((parsed_keys.len(), parsed_keys[0], parsed_keys[n - 1]), (n, keys[0].as_slice(), keys[n - 1].as_slice()));
+                let mut small = vec![0u8; encoded.len() - 1]; let mut ssink = SliceSink::new(&mut small);
+                assert_eq!((encode_params(&entries, &mut ssink), ssink.is_empty()), (Err(SfvError::Overflow), true));
+                assert_eq!((parsed.params.encode(&mut ssink), ssink.is_empty()), (Err(SfvError::Overflow), true));
+                let mut bad_val = entries.clone(); bad_val.push((keys[n - 1].as_slice(), BareItem::Token(b"bad token")));
+                let mut vbuf = vec![0u8; encoded.len() + 64]; let mut vsink = SliceSink::new(&mut vbuf);
+                assert_eq!((encode_params(&bad_val, &mut vsink), vsink.is_empty()), (Err(SfvError::InvalidValue), true));
             }
         }
         // Invalid key after 32 valid keys must still fail atomically.

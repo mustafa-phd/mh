@@ -27,30 +27,22 @@ compact_items! {
             InvalidProto => "`proto` / `X-Forwarded-Proto` scheme was invalid."; InvalidVia => "RFC 9110 `Via` hop entry was malformed.";
             TooManyExtensions => "`Forwarded` element exceeded `MAX_FORWARDED_EXTENSIONS`."; Overflow => "Destination [`ByteSink`] overflowed.";
         } }
-    /// Validated RFC 7239 §6 `nodename` identifier.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum NodeId<'a> {
-        #[doc = "Canonical dotted-quad IPv4 address (e.g. `192.0.2.60`)."] Ipv4(&'a [u8]),
-        #[doc = "Unbracketed validated IPv6 address (e.g. `2001:db8::1`)."] Ipv6(&'a [u8]),
-        #[doc = "Literal `unknown` identifier."] Unknown,
-        #[doc = "Obfuscated `_node` identifier per RFC 7239 §6.3."] Obfuscated(&'a [u8]),
+    #[doc = "Validated RFC 7239 §6 `nodename` identifier."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum NodeId<'a> {
+        #[doc = "Canonical dotted-quad IPv4 address (e.g. `192.0.2.60`)."] Ipv4(&'a [u8]), #[doc = "Unbracketed validated IPv6 address (e.g. `2001:db8::1`)."] Ipv6(&'a [u8]),
+        #[doc = "Literal `unknown` identifier."] Unknown, #[doc = "Obfuscated `_node` identifier per RFC 7239 §6.3."] Obfuscated(&'a [u8]),
     }
     #[doc = "Validated RFC 7239 §6.2 `node-port`."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum NodePort<'a> { #[doc = "Numeric TCP port (`0..=65535`)."] Numeric(u16), #[doc = "Obfuscated `_port` identifier."] Obfuscated(&'a [u8]) }
     #[doc = "Validated RFC 7239 `for` / `by` node (`nodename[:port]`)."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Node<'a> { #[doc = "Node identifier."] pub id: NodeId<'a>, #[doc = "Optional node port."] pub port: Option<NodePort<'a>> }
     #[doc = "Zero-copy parsed RFC 7239 `forwarded-element`."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ForwardedElement<'a> {
-        #[doc = "`by` parameter (proxy interface)."] pub by: Option<Node<'a>>,
-        #[doc = "`for` parameter (client / upstream node)."] pub for_node: Option<Node<'a>>,
-        #[doc = "`host` parameter (validated RFC 3986 authority)."] pub host: Option<&'a [u8]>,
-        #[doc = "`proto` parameter (validated RFC 3986 scheme)."] pub proto: Option<&'a [u8]>,
+        #[doc = "`by` parameter (proxy interface)."] pub by: Option<Node<'a>>, #[doc = "`for` parameter (client / upstream node)."] pub for_node: Option<Node<'a>>,
+        #[doc = "`host` parameter (validated RFC 3986 authority)."] pub host: Option<&'a [u8]>, #[doc = "`proto` parameter (validated RFC 3986 scheme)."] pub proto: Option<&'a [u8]>,
         extensions: [(&'a [u8], &'a [u8]); MAX_FORWARDED_EXTENSIONS], extension_count: usize, raw_ext_mask: u8,
     }
     #[doc = "Zero-copy streaming iterator over comma-separated RFC 7239 `Forwarded` elements."] #[derive(Clone, Debug)] pub struct ForwardedIter<'a>(StreamCursor<'a>);
     #[doc = "Zero-copy streaming iterator over comma-separated `X-Forwarded-For` IP hops."] #[derive(Clone, Debug)] pub struct XForwardedForIter<'a>(StreamCursor<'a>);
     #[doc = "Zero-copy parsed RFC 9110 §7.6.3 `Via` hop entry."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ViaHop<'a> {
-        #[doc = "Optional `protocol-name` before `/` (defaults to HTTP when `None`)."] pub protocol_name: Option<&'a [u8]>,
-        #[doc = "Required `protocol-version` token (e.g. `1.1`, `2`)."] pub protocol_version: &'a [u8],
-        #[doc = "Required `received-by` authority (`host[:port]`) or pseudonym token."] pub received_by: &'a [u8],
-        #[doc = "Optional outer `comment` slice (including enclosing `(...)`)."] pub comment: Option<&'a [u8]>,
+        #[doc = "Optional `protocol-name` before `/` (defaults to HTTP when `None`)."] pub protocol_name: Option<&'a [u8]>, #[doc = "Required `protocol-version` token (e.g. `1.1`, `2`)."] pub protocol_version: &'a [u8],
+        #[doc = "Required `received-by` authority (`host[:port]`) or pseudonym token."] pub received_by: &'a [u8], #[doc = "Optional outer `comment` slice (including enclosing `(...)`)."] pub comment: Option<&'a [u8]>,
     }
     #[doc = "Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops."] #[derive(Clone, Debug)] pub struct ViaIter<'a>(StreamCursor<'a>);
     impl_error_display!(ForwardedError {
@@ -62,9 +54,7 @@ compact_items! {
     #[inline(always)] fn is_obf(s: &[u8]) -> bool { s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) }
     #[inline(always)] fn is_bad_ascii_qbyte(b: u8) -> bool { is_ctl_byte(b) || !b.is_ascii() }
     #[inline] fn is_valid_host_no_empty_port(s: &[u8]) -> bool { !s.is_empty() && s.last() != Some(&b':') && uri::parse_authority_bytes(s).is_ok() }
-    fn parse_node_port(p: &[u8]) -> Result<NodePort<'_>, ForwardedError> {
-        if let Some(n) = uri::parse_port_u16(p) { Ok(NodePort::Numeric(n)) } else if is_obf(p) { Ok(NodePort::Obfuscated(p)) } else { Err(ForwardedError::InvalidNode) }
-    }
+    fn parse_node_port(p: &[u8]) -> Result<NodePort<'_>, ForwardedError> { if let Some(n) = uri::parse_port_u16(p) { Ok(NodePort::Numeric(n)) } else if is_obf(p) { Ok(NodePort::Obfuscated(p)) } else { Err(ForwardedError::InvalidNode) } }
     fn parse_node(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
         ensure!(!s.is_empty(), ForwardedError::InvalidNode);
         if s[0] == b'[' {
