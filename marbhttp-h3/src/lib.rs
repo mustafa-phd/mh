@@ -97,7 +97,7 @@ pub mod error {
         QpackDecompressionFailed => (QpackDecompressionFailed, Connection, "QPACK decompression failed"); QpackEncoderStreamError => (QpackEncoderStreamError, Connection, "QPACK encoder stream error"); QpackDecoderStreamError => (QpackDecoderStreamError, Connection, "QPACK decoder stream error"); QpackTableCapacityExceeded => (QpackEncoderStreamError, Connection, "QPACK dynamic table capacity exceeded");
         QpackBlockedStreamLimit => (QpackDecompressionFailed, Connection, "QPACK blocked stream limit exceeded"); FieldSectionTooLarge => (ExcessiveLoad, Stream, "decoded field section exceeds max size"); InvalidPseudoHeader => (MessageError, Stream, "invalid HTTP/3 pseudo-header"); InvalidHeaderName => (MessageError, Stream, "invalid HTTP/3 header name");
         InvalidHeaderValue => (MessageError, Stream, "invalid HTTP/3 header value"); ForbiddenHeader => (MessageError, Stream, "forbidden HTTP/1.1 connection-specific header"); ContentLengthMismatch => (MessageError, Stream, "HTTP/3 DATA length does not match content-length"); BodyTooLarge => (MessageError, Stream, "HTTP/3 request body exceeds configured maximum size");
-        ControlFrameLimitExceeded => (ExcessiveLoad, Connection, "HTTP/3 control, empty DATA, or informational response flood limit exceeded"); ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed"); StreamStopped => (RequestCancelled, Stream, "peer stopped sending on QUIC stream");
+        ControlFrameLimitExceeded => (ExcessiveLoad, Connection, "HTTP/3 control, empty DATA, or informational response flood limit exceeded"); ConnectionClosed => (GeneralProtocolError, Connection, "QUIC connection is closed"); StreamStopped => (RequestCancelled, Stream, "peer stopped sending on QUIC stream"); CapsuleError => (MessageError, Stream, "malformed or invalid HTTP Capsule");
     }
     compact_items! { impl From<SecureError> for H3Error { #[inline] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } } impl From<SinkOverflow> for H3Error { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } } }
 }
@@ -107,12 +107,33 @@ pub mod varint {
     compact_items! {
         use crate::error::H3Error; use marbhttp_header_secure::ByteSink;
         pub_consts! { "Maximum representable QUIC variable-length integer (`2^62 - 1`)." => MAX_VARINT: u64 = (1u64 << 62) - 1; "Maximum value representable in a 1-byte QUIC VarInt (`2^6 - 1 = 63`)." => MAX_VARINT_1B: u64 = 63; "Maximum value representable in a 2-byte QUIC VarInt (`2^14 - 1 = 16_383`)." => MAX_VARINT_2B: u64 = 16_383; "Maximum value representable in a 4-byte QUIC VarInt (`2^30 - 1 = 1_073_741_823`)." => MAX_VARINT_4B: u64 = 1_073_741_823; "Largest valid client-initiated bidirectional QUIC stream ID (`2^62 - 4`) for RFC 9114 §5.2 Phase-1 `GOAWAY`." => MAX_CLIENT_BIDI_STREAM_ID: u64 = (1u64 << 62) - 4; }
-        #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."] #[inline] pub const fn varint_len(v: u64) -> Option<usize> { if v <= MAX_VARINT_1B { Some(1) } else if v <= MAX_VARINT_2B { Some(2) } else if v <= MAX_VARINT_4B { Some(4) } else if v <= MAX_VARINT { Some(8) } else { None } }
-        #[cold] #[inline(never)] fn decode_varint_short(buf: &[u8]) -> Result<(u64, usize), H3Error> { let &first = buf.first().ok_or(H3Error::Incomplete)?; match first >> 6 { 0 => Ok((first as u64, 1)), 1 => Ok(((u16::from_be_bytes(*buf.first_chunk::<2>().ok_or(H3Error::Incomplete)?) & 0x3fff) as u64, 2)), 2 => Ok(((u32::from_be_bytes(*buf.first_chunk::<4>().ok_or(H3Error::Incomplete)?) & 0x3fff_ffff) as u64, 4)), _ => Err(H3Error::Incomplete) } }
-        #[doc = "Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`."] #[inline(always)] pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> { if let Some(&c) = buf.first_chunk::<8>() { let v = u64::from_be_bytes(c); return Ok(if (v as i64) >= 0 { if v < (1u64 << 62) { (v >> 56, 1) } else { ((v >> 48) & 0x3fff, 2) } } else if v < (3u64 << 62) { ((v >> 32) & 0x3fff_ffff, 4) } else { (v & MAX_VARINT, 8) }); } decode_varint_short(buf) }
+        #[doc = "Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `None` if `v > MAX_VARINT`."] #[inline(always)] pub const fn varint_len(v: u64) -> Option<usize> { if v > MAX_VARINT { return None; } let tag = (v > MAX_VARINT_1B) as u32 + (v > MAX_VARINT_2B) as u32 + (v > MAX_VARINT_4B) as u32; Some(1usize << tag) }
+        #[cold] #[inline(never)] fn decode_varint_short(buf: &[u8]) -> Result<(u64, usize), H3Error> {
+            let &first = buf.first().ok_or(H3Error::Incomplete)?; let tag = (first >> 6) as u32; let len = 1usize << tag;
+            if buf.len() < len { return Err(H3Error::Incomplete); }
+            let val = match tag { 0 => first as u64, 1 => (u16::from_be_bytes([buf[0], buf[1]]) & 0x3fff) as u64, _ => (u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0x3fff_ffff) as u64 };
+            Ok((val, len))
+        }
+        #[doc = "Decodes an RFC 9000 §16 QUIC variable-length integer from `buf`, returning `(value, bytes_consumed)`."] #[inline(always)] pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), H3Error> {
+            if let Some(&c) = buf.first_chunk::<8>() { let v = u64::from_be_bytes(c); return Ok(if (v as i64) >= 0 { if v < (1u64 << 62) { (v >> 56, 1) } else { ((v >> 48) & 0x3fff, 2) } } else if v < (3u64 << 62) { ((v >> 32) & 0x3fff_ffff, 4) } else { (v & MAX_VARINT, 8) }); }
+            decode_varint_short(buf)
+        }
         #[doc = "Decodes a QUIC variable-length integer and verifies that it used the minimal-length encoding."] #[inline] pub fn decode_varint_minimal(buf: &[u8]) -> Result<(u64, usize), H3Error> { let (val, len) = decode_varint(buf)?; bail_if!(len != varint_len(val).ok_or(H3Error::VarIntOverflow)?, H3Error::NonMinimalVarInt); Ok((val, len)) }
-        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."] #[inline(always)] pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> { if v <= MAX_VARINT_2B { if v <= MAX_VARINT_1B { *out.first_mut().ok_or(H3Error::BufferTooSmall)? = v as u8; Ok(1) } else { *out.first_chunk_mut::<2>().ok_or(H3Error::BufferTooSmall)? = ((v as u16) | 0x4000).to_be_bytes(); Ok(2) } } else if v <= MAX_VARINT_4B { *out.first_chunk_mut::<4>().ok_or(H3Error::BufferTooSmall)? = ((v as u32) | 0x8000_0000).to_be_bytes(); Ok(4) } else if v <= MAX_VARINT { *out.first_chunk_mut::<8>().ok_or(H3Error::BufferTooSmall)? = (v | 0xc000_0000_0000_0000).to_be_bytes(); Ok(8) } else { Err(H3Error::VarIntOverflow) } }
-        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_vec<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> { let mut tmp = [0u8; 8]; let n = encode_varint(v, &mut tmp)?; out.try_extend_from_slice(&tmp[..n])?; Ok(n) }
+        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer into `out`, returning bytes written."] #[inline(always)] pub fn encode_varint(v: u64, out: &mut [u8]) -> Result<usize, H3Error> {
+            if v <= MAX_VARINT_2B {
+                if v <= MAX_VARINT_1B { *out.first_mut().ok_or(H3Error::BufferTooSmall)? = v as u8; Ok(1) }
+                else { *out.first_chunk_mut::<2>().ok_or(H3Error::BufferTooSmall)? = ((v as u16) | 0x4000).to_be_bytes(); Ok(2) }
+            } else if v <= MAX_VARINT_4B { *out.first_chunk_mut::<4>().ok_or(H3Error::BufferTooSmall)? = ((v as u32) | 0x8000_0000).to_be_bytes(); Ok(4) }
+            else if v <= MAX_VARINT { *out.first_chunk_mut::<8>().ok_or(H3Error::BufferTooSmall)? = (v | 0xc000_0000_0000_0000).to_be_bytes(); Ok(8) }
+            else { Err(H3Error::VarIntOverflow) }
+        }
+        #[doc = "Encodes `v` as an RFC 9000 §16 QUIC variable-length integer and appends it to any [`ByteSink`]."] #[inline(always)] pub fn encode_varint_vec<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<usize, H3Error> {
+            if v <= MAX_VARINT_1B { out.try_push(v as u8)?; return Ok(1); }
+            if v > MAX_VARINT { return Err(H3Error::VarIntOverflow); }
+            if v <= MAX_VARINT_2B { out.try_extend_from_slice(&((v as u16) | 0x4000).to_be_bytes())?; Ok(2) }
+            else if v <= MAX_VARINT_4B { out.try_extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes())?; Ok(4) }
+            else { out.try_extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes())?; Ok(8) }
+        }
     }
 }
 

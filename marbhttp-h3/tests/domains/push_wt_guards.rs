@@ -144,4 +144,79 @@ fn mk_push_promise_frame(push_id: u64, h: &[(&[u8], &[u8])]) -> Vec<u8> { let (m
     let mut bad_drain = Vec::new(); encode_varint_vec(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, &mut bad_drain).unwrap(); encode_varint_vec(1, &mut bad_drain).unwrap(); bad_drain.push(0x00);
     assert_eq!((decode_capsule(&bad_drain, 64), CapsuleReader::new(64).feed(&bad_drain, |_| {})), (Err(H3Error::FrameError), Err(H3Error::FrameError)));
 }
+
+#[test] fn wave26d3_wt_capsule_error_scoping_post_close_and_child_purge() {
+    assert_eq!((H3Error::CapsuleError.h3_error_code(), H3Error::CapsuleError.scope()), (H3ErrorCode::MessageError, H3ErrorScope::Stream));
+    let mut cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4).with_enable_h3_datagram(true);
+    let mut srv = H3Connection::new_established(cfg);
+    srv.feed_control_frame(&mk_settings_frame(&[H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 }, H3Setting { id: H3SettingId::EnableWebTransport, value: 1 }, H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 }, H3Setting { id: H3SettingId::H3Datagram, value: 1 }])).unwrap();
+    let (mut enc, mut fs) = (QpackEncoder::new(0, true), Vec::new());
+    enc.encode_field_section(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], &mut fs, None);
+    let req = mk_frame(&H3Frame::Headers { encoded_field_section: &fs });
+    srv.feed_request_frame(0, &req, false).unwrap();
+    let mut resp = Vec::new();
+    srv.encode_headers(0, &[(b":status".as_slice(), b"200".as_slice())], &mut resp, None).unwrap();
+    assert!(srv.is_webtransport_session(0));
+    // Malformed capsule inside DATA returns stream-scoped CapsuleError.
+    let mut bad_drain = Vec::new(); encode_varint_vec(CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, &mut bad_drain).unwrap(); encode_varint_vec(1, &mut bad_drain).unwrap(); bad_drain.push(0);
+    assert_eq!(srv.feed_capsule_data(0, &bad_drain, false, |_, _| {}), Err(H3Error::CapsuleError));
+    // Valid CLOSE_WEBTRANSPORT_SESSION + trailing bytes in same frame returns CapsuleError.
+    let mut close_plus_trail = Vec::new();
+    encode_close_webtransport_session(0, b"bye", &mut close_plus_trail).unwrap();
+    encode_drain_webtransport_session(&mut close_plus_trail).unwrap();
+    assert_eq!(srv.feed_capsule_data(0, &close_plus_trail, false, |_, _| {}), Err(H3Error::CapsuleError));
+    // Open a second WT session (sid=4), close it cleanly, then verify non-empty DATA is rejected while clean 0-byte FIN succeeds.
+    srv.feed_request_frame(4, &req, false).unwrap();
+    resp.clear(); srv.encode_headers(4, &[(b":status".as_slice(), b"200".as_slice())], &mut resp, None).unwrap();
+    let mut close_only = Vec::new(); encode_close_webtransport_session(7, b"ok", &mut close_only).unwrap();
+    let mut saw_close = false;
+    srv.feed_capsule_data(4, &close_only, false, |ev, _| {
+        if let H3Event::WebTransportSessionClose { session_id: 4, error_code: 7, .. } = ev { saw_close = true; }
+    }).unwrap();
+    assert!(saw_close);
+    assert_eq!(srv.feed_capsule_data(4, b"nope", false, |_, _| {}), Err(H3Error::CapsuleError));
+    assert!(srv.feed_capsule_data(4, b"", true, |_, _| {}).is_ok());
+    // Outbound uni stream purged when session closes via driver.
+    cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_webtransport_max_sessions(4).with_enable_h3_datagram(true);
+    let (mut sdrv, mut str_tr) = (H3TransportDriver::new(H3Connection::new_established(cfg)), MockTransport::default());
+    sdrv.connection_mut().feed_control_frame(&mk_settings_frame(&[H3Setting { id: H3SettingId::EnableConnectProtocol, value: 1 }, H3Setting { id: H3SettingId::EnableWebTransport, value: 1 }, H3Setting { id: H3SettingId::WebTransportMaxSessions, value: 4 }, H3Setting { id: H3SettingId::H3Datagram, value: 1 }])).unwrap();
+    sdrv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req, fin: false }, |_, _| {}).unwrap();
+    sdrv.send_response(&mut str_tr, 0, &[(b":status", b"200")], None, false).unwrap();
+    sdrv.open_webtransport_uni_stream(&mut str_tr, 15, 0).unwrap();
+    sdrv.reset_bidi_stream(0);
+    assert_eq!(sdrv.connection().webtransport_uni_session(15), None);
+}
+
+#[test] fn wave26d3_push_goaway_bounds_and_extended_connect_protocol_gating() {
+    // 1. Server with !enable_connect_protocol must reject :protocol != "webtransport" with InvalidPseudoHeader.
+    let mut srv_no_ext = H3Connection::new_established(H3Config::new());
+    let (mut enc, mut fs) = (QpackEncoder::new(0, true), Vec::new());
+    enc.encode_field_section(&[(b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"), (b":authority", b"ws.example"), (b":path", b"/chat")], &mut fs, None);
+    let ws_req = mk_frame(&H3Frame::Headers { encoded_field_section: &fs });
+    assert_eq!(srv_no_ext.feed_request_frame(0, &ws_req, false), Err(H3Error::InvalidPseudoHeader));
+
+    // 2. Server push stream header rejects push_id >= peer_goaway_id with RequestRejected.
+    let mut srv = H3Connection::new_established(H3Config::new());
+    srv.feed_control_frame(&mk_settings_frame(&[])).unwrap();
+    srv.feed_control_frame(&mk_frame(&H3Frame::MaxPushId { push_id: 10 })).unwrap();
+    srv.feed_control_frame(&mk_frame(&H3Frame::GoAway { id: 3 })).unwrap();
+    assert_eq!(srv.encode_push_stream_header(3, &mut Vec::new()), Err(H3Error::RequestRejected));
+    assert!(srv.encode_push_stream_header(2, &mut Vec::new()).is_ok());
+
+    // 3. Client rejects PUSH_PROMISE and bind_push_stream with push_id >= local_goaway_id.
+    let mut cli = H3Connection::new_client_established(H3Config::new());
+    cli.feed_control_frame(&mk_settings_frame(&[])).unwrap();
+    cli.encode_max_push_id(10, &mut Vec::new()).unwrap();
+    cli.encode_goaway(4, &mut Vec::new()).unwrap();
+    let mut p_hdr = vec![0x01]; encode_varint_vec(4, &mut p_hdr).unwrap();
+    assert_eq!(cli.open_uni_stream(15, &p_hdr).unwrap().0, UniStreamType::Push);
+    assert_eq!(cli.bind_push_stream(15, &p_hdr[1..]), Err(H3Error::RequestRejected));
+    let mut pp_fs = Vec::new();
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/p")], &mut pp_fs, None);
+    let pp_wire = mk_frame(&H3Frame::PushPromise { push_id: 4, encoded_field_section: &pp_fs });
+    let mut req_out = Vec::new();
+    let req_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", b"/")];
+    cli.encode_headers(0, req_hdrs, &mut req_out, None).unwrap();
+    assert_eq!(cli.feed_response_frame(0, &pp_wire, false), Err(H3Error::RequestRejected));
+}
 }

@@ -481,8 +481,8 @@ fn inbound_extended_connect_capsules_conn_and_driver() {
         })
         .unwrap();
     assert_eq!(direct_seen, vec![b"direct-dgram".to_vec()]);
-    // Truncated capsule at FIN returns FrameError.
-    assert_eq!(sdrv.connection_mut().feed_capsule_data(4, &raw_cap[..3], true, |_, _| {}), Err(H3Error::FrameError));
+    // Truncated capsule at FIN returns stream-scoped CapsuleError.
+    assert_eq!(sdrv.connection_mut().feed_capsule_data(4, &raw_cap[..3], true, |_, _| {}), Err(H3Error::CapsuleError));
     // Non-Extended-CONNECT stream rejects feed_capsule_data with FrameUnexpected.
     assert_eq!(sdrv.connection_mut().feed_capsule_data(8, &raw_cap, false, |_, _| {}), Err(H3Error::FrameUnexpected));
 
