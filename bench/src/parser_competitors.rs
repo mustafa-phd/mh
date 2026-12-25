@@ -1,10 +1,8 @@
-use std::hint::black_box;
-
+use crate::{is_tchar, items};
 use chumsky::prelude::*;
 use pest::Parser as _;
 use pest_derive::Parser;
-
-use crate::{is_tchar, items};
+use std::hint::black_box;
 
 #[derive(Parser)]
 #[grammar = "http1_request.pest"]
@@ -24,7 +22,6 @@ items! {
     #[inline] const fn is_query(b: u8) -> bool { !matches!(b, b'#' | b' ' | b'\r' | b'\n') }
     #[inline] fn score_req(r: Option<ParsedRequest<'_>>) -> usize { r.map_or(0, |r| { let _ = black_box((r.method, r.target, r.version)); r.consumed + r.header_count }) }
     #[inline] fn parse_u64_opt(d: Option<&[u8]>) -> Option<u64> { d.and_then(|b| std::str::from_utf8(b).ok()?.parse::<u64>().ok()) }
-
     pub fn parse_nom(input: &[u8]) -> Option<ParsedRequest<'_>> {
         use nom::{branch::alt, bytes::complete::{tag, take_while, take_while1}, combinator::value, error::ErrorKind, multi::fold_many0, IResult, Parser as _};
         type E<'a> = (&'a [u8], ErrorKind);
@@ -39,12 +36,11 @@ items! {
     #[inline] pub fn bench_nom(input: &[u8]) -> usize { score_req(parse_nom(input)) }
     #[inline] pub fn parse_nom_uri(input: &[u8]) -> usize {
         use nom::{bytes::complete::{tag, take_while, take_while1}, combinator::opt, error::{Error, ErrorKind}, IResult, Parser as _};
-        type AuthOut<'a> = (&'a [u8], Option<&'a [u8]>);
-        fn auth(i: &[u8]) -> IResult<&[u8], AuthOut<'_>> {
+        type Auth<'a> = (&'a [u8], Option<&'a [u8]>);
+        fn auth(i: &[u8]) -> IResult<&[u8], Auth<'_>> {
             let (i, _) = opt((take_while1(is_userinfo), tag(&b"@"[..]))).parse(i)?;
             let (i, h) = if i.first() == Some(&b'[') { let (i, (_, h, _)) = (tag(&b"["[..]), take_while1(is_ipv6), tag(&b"]"[..])).parse(i)?; (i, h) } else { take_while1(is_reg_host).parse(i)? };
-            let (i, p) = opt((tag(&b":"[..]), take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?;
-            Ok((i, (h, p.map(|(_, p)| p))))
+            let (i, p) = opt((tag(&b":"[..]), take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?; Ok((i, (h, p.map(|(_, p)| p))))
         }
         let eof = |i| if i == b"" { Ok((i, input.len())) } else { Err(nom::Err::Error(Error::new(i, ErrorKind::Eof))) };
         (|| -> IResult<&[u8], usize> {
@@ -61,8 +57,7 @@ items! {
             loop {
                 let (n, (s, _, e)) = (opt(take_while1(|b: u8| b.is_ascii_digit())), tag(&b"-"[..]), opt(take_while1(|b: u8| b.is_ascii_digit()))).parse(i)?;
                 if s.is_none() && e.is_none() { return Err(nom::Err::Error(Error::new(n, ErrorKind::Digit))); }
-                let _ = black_box((parse_u64_opt(s), parse_u64_opt(e))); count += 1;
-                let (n, _) = take_while(is_ows).parse(n)?;
+                let _ = black_box((parse_u64_opt(s), parse_u64_opt(e))); count += 1; let (n, _) = take_while(is_ows).parse(n)?;
                 if let Ok((a, _)) = tag::<_, _, Error<&[u8]>>(&b","[..]).parse(n) { i = take_while(is_ows).parse(a)?.0; } else if !n.is_empty() { return Err(nom::Err::Error(Error::new(n, ErrorKind::Eof))); } else { break; }
             }
             Ok((i, count))
@@ -85,8 +80,7 @@ items! {
         fn auth<'a>(i: &mut &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>), EmptyError> {
             let _ = opt((take_while(1.., is_userinfo), literal(b"@".as_slice()))).parse_next(i)?;
             let h = if i.first() == Some(&b'[') { (literal(b"[".as_slice()), take_while(1.., is_ipv6), literal(b"]".as_slice())).parse_next(i)?.1 } else { take_while(1.., is_reg_host).parse_next(i)? };
-            let p = opt((literal(b":".as_slice()), take_while(1.., |b: u8| b.is_ascii_digit()))).parse_next(i)?;
-            Ok((h, p.map(|(_, p)| p)))
+            let p = opt((literal(b":".as_slice()), take_while(1.., |b: u8| b.is_ascii_digit()))).parse_next(i)?; Ok((h, p.map(|(_, p)| p)))
         }
         let (full, eof) = (input.len(), |i: &[u8], full| if i.is_empty() { Ok(full) } else { Err(EmptyError) });
         (|| -> Result<usize, EmptyError> {
@@ -124,36 +118,28 @@ items! {
     #[inline] pub fn bench_pest(input: &[u8]) -> usize { score_req(parse_pest(input)) }
     #[inline] pub fn parse_pest_uri(input: &[u8]) -> usize { std::str::from_utf8(input).ok().and_then(|t| Http1PestParser::parse(Rule::uri_ref, t).ok()?.next()).map_or(0, |p| { for i in p.into_inner() { let _ = black_box((i.as_rule(), i.as_str().as_bytes())); } input.len() }) }
     #[inline] pub fn parse_pest_range(input: &[u8]) -> usize {
-        std::str::from_utf8(input).ok().and_then(|t| Http1PestParser::parse(Rule::range_header, t).ok()?.next()).map_or(0, |h| {
-            h.into_inner().filter(|i| i.as_rule() == Rule::range_spec).map(|sp| {
-                let sfx = sp.as_str().starts_with('-');
-                let mut ns = sp.into_inner().filter(|i| i.as_rule() == Rule::digits).map(|d| d.as_str().parse::<u64>().ok());
-                let _ = black_box(if sfx { (None, ns.next().flatten()) } else { (ns.next().flatten(), ns.next().flatten()) }); 1
-            }).sum()
-        })
+        std::str::from_utf8(input).ok().and_then(|t| Http1PestParser::parse(Rule::range_header, t).ok()?.next()).map_or(0, |h| h.into_inner().filter(|i| i.as_rule() == Rule::range_spec).map(|sp| { let sfx = sp.as_str().starts_with('-'); let mut ns = sp.into_inner().filter(|i| i.as_rule() == Rule::digits).map(|d| d.as_str().parse::<u64>().ok()); let _ = black_box(if sfx { (None, ns.next().flatten()) } else { (ns.next().flatten(), ns.next().flatten()) }); 1 }).sum())
     }
+    macro_rules! cf1 { ($p:expr) => { any().filter(|&b: &u8| ($p)(b)).repeated().at_least(1).to_slice() }; }
+    macro_rules! cf0 { ($p:expr) => { any().filter(|&b: &u8| ($p)(b)).repeated().to_slice() }; }
     pub fn chumsky_http1_parser<'a>() -> impl Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>> {
-        let (method, target) = (any().filter(|&b: &u8| is_tchar(b)).repeated().at_least(1).to_slice(), any().filter(|&b: &u8| is_target(b)).repeated().at_least(1).to_slice());
-        let version = just(b" HTTP/1.").ignore_then(choice((just(b'0').to(0u8), just(b'1').to(1u8))));
-        let hdr = any().filter(|&b: &u8| is_tchar(b)).repeated().at_least(1).to_slice().then_ignore(just(b':')).then_ignore(any().filter(|&b: &u8| is_ows(b)).repeated()).then(any().filter(|&b: &u8| is_not_crlf(b)).repeated().to_slice()).then_ignore(just(b"\r\n")).map(|p| { let _ = black_box(p); });
+        let (method, target, version) = (cf1!(is_tchar), cf1!(is_target), just(b" HTTP/1.").ignore_then(choice((just(b'0').to(0u8), just(b'1').to(1u8)))));
+        let hdr = cf1!(is_tchar).then_ignore(just(b':')).then_ignore(any().filter(|&b: &u8| is_ows(b)).repeated()).then(cf0!(is_not_crlf)).then_ignore(just(b"\r\n")).map(|p| { let _ = black_box(p); });
         method.then_ignore(just(b' ')).then(target).then(version).then_ignore(just(b"\r\n")).then(hdr.repeated().count()).then_ignore(just(b"\r\n")).map_with(|(((method, target), version), header_count), ex| { let span: SimpleSpan = ex.span(); ParsedRequest { method, target, version, header_count, consumed: span.end } })
     }
     #[inline] pub fn parse_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> Option<ParsedRequest<'a>> { p.parse(input).into_output() }
     #[inline] pub fn bench_chumsky_with<'a, P: Parser<'a, &'a [u8], ParsedRequest<'a>, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize { score_req(parse_chumsky_with(p, input)) }
     #[inline] pub fn parse_chumsky_usize_with<'a, P: Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>>>(p: &P, input: &'a [u8]) -> usize { p.parse(input).into_output().unwrap_or(0) }
     pub fn chumsky_uri_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
-        let userinfo = any().filter(|&b: &u8| is_userinfo(b)).repeated().at_least(1).to_slice().then_ignore(just(b'@'));
-        let ipv6 = just(b'[').ignore_then(any().filter(|&b: &u8| is_ipv6(b)).repeated().at_least(1).to_slice()).then_ignore(just(b']'));
-        let reg_host = any().filter(|&b: &u8| is_reg_host(b)).repeated().at_least(1).to_slice();
-        let port = just(b':').ignore_then(any().filter(|b: &u8| b.is_ascii_digit()).repeated().at_least(1).to_slice());
-        let authority = userinfo.or_not().then(ipv6.or(reg_host)).then(port.or_not()).map_with(|((u, h), p), ex| { let _ = black_box((u, h, p)); let span: SimpleSpan = ex.span(); span.end - span.start });
-        let (scheme, path, query) = (any().filter(|&b: &u8| is_scheme(b)).repeated().at_least(1).to_slice(), any().filter(|&b: &u8| is_path(b)).repeated().to_slice(), just(b'?').ignore_then(any().filter(|&b: &u8| is_query(b)).repeated().to_slice()));
-        let abs = scheme.then_ignore(just(b"://")).then(authority).then(path).then(query.or_not()).map_with(|(((sc, a), pa), q), ex| { let _ = black_box((sc, a, pa, q)); let span: SimpleSpan = ex.span(); span.end - span.start });
-        let origin = just(b'/').ignore_then(path).then(query.or_not()).map_with(|(pa, q), ex| { let _ = black_box((pa, q)); let span: SimpleSpan = ex.span(); span.end - span.start });
+        let (userinfo, ipv6, reg_host, port) = (cf1!(is_userinfo).then_ignore(just(b'@')), just(b'[').ignore_then(cf1!(is_ipv6)).then_ignore(just(b']')), cf1!(is_reg_host), just(b':').ignore_then(cf1!(|b: u8| b.is_ascii_digit())));
+        let authority = userinfo.or_not().then(ipv6.or(reg_host)).then(port.or_not()).map_with(|v, ex| { let _ = black_box(v); let span: SimpleSpan = ex.span(); span.end - span.start });
+        let (scheme, path, query) = (cf1!(is_scheme), cf0!(is_path), just(b'?').ignore_then(cf0!(is_query)));
+        let abs = scheme.then_ignore(just(b"://")).then(authority).then(path).then(query.or_not()).map_with(|v, ex| { let _ = black_box(v); let span: SimpleSpan = ex.span(); span.end - span.start });
+        let origin = just(b'/').ignore_then(path).then(query.or_not()).map_with(|v, ex| { let _ = black_box(v); let span: SimpleSpan = ex.span(); span.end - span.start });
         abs.or(origin).or(just(b"*").map(|s| { let _ = black_box(s); 1usize })).or(authority).then_ignore(end())
     }
     pub fn chumsky_range_parser<'a>() -> impl Parser<'a, &'a [u8], usize, extra::Err<EmptyErr>> {
-        let (digits, ows) = (any().filter(|b: &u8| b.is_ascii_digit()).repeated().at_least(1).to_slice(), any().filter(|&b: &u8| is_ows(b)).repeated());
+        let (digits, ows) = (cf1!(|b: u8| b.is_ascii_digit()), any().filter(|&b: &u8| is_ows(b)).repeated());
         let spec = digits.then_ignore(just(b'-')).then(digits.or_not()).map(|(s, e)| { let _ = black_box((parse_u64_opt(Some(s)), parse_u64_opt(e))); 1usize }).or(just(b'-').ignore_then(digits).map(|e| { let _ = black_box((None::<u64>, parse_u64_opt(Some(e)))); 1usize }));
         just(b"bytes=").ignore_then(spec.then(ows.then_ignore(just(b',')).then_ignore(ows).ignore_then(spec).repeated().count())).then_ignore(end()).map(|(first, rest)| first + rest)
     }

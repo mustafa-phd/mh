@@ -18,17 +18,16 @@ items! {
             let (hdr, mut hdr_bytes, indexed_block) = (FrameHeader { length: 16_384, frame_type: FrameType::Data, flags: 0x01, stream_id: 1 }, [0u8; 9], [0x82, 0x87, 0x84, 0x85, 0x88, 0x90]);
             hdr.encode(&mut hdr_bytes).unwrap();
             let (mut lit_block, mut warm_init, mut dyn_block, mut evict_init, mut evict_block, mut mixed_init, mut mixed_req_block) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            HpackEncoder::new(0).encode_into(REQ_HEADERS, &mut lit_block);
             let (mut enc_dyn, mut enc_evict_init, mut enc_mix) = (HpackEncoder::default(), HpackEncoder::default(), HpackEncoder::default());
-            enc_dyn.encode_into(REQ_HEADERS, &mut warm_init); enc_dyn.encode_into(REQ_HEADERS, &mut dyn_block);
+            HpackEncoder::new(0).encode_into(REQ_HEADERS, &mut lit_block); enc_dyn.encode_into(REQ_HEADERS, &mut warm_init); enc_dyn.encode_into(REQ_HEADERS, &mut dyn_block);
             enc_evict_init.set_max_table_size(EVICT_TABLE_SIZE); enc_evict_init.encode_into(REQ_HEADERS, &mut evict_init); HpackEncoder::new(EVICT_TABLE_SIZE).encode_into(REQ_HEADERS, &mut evict_block);
             enc_mix.encode_into(MIXED_WARM, &mut mixed_init); enc_mix.encode_into(MIXED_INDEXED, &mut mixed_req_block);
             MIXED_LITERAL.iter().for_each(|&(n, v)| enc_mix.encode_never_indexed(n, v, &mut mixed_req_block));
             let (payload, mut stream_wire, mut stress_wire) = ([b'a'; 64], Vec::new(), Vec::with_capacity(2048));
-            encode_frame(&Frame::Headers { stream_id: 1, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stream_wire).unwrap();
-            encode_frame(&Frame::Data { stream_id: 1, end_stream: true, data: &payload, pad_len: 0 }, &mut stream_wire).unwrap();
-            (0..8u32).for_each(|i| _ = encode_frame(&Frame::Headers { stream_id: i * 2 + 1, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, &mut stress_wire).unwrap());
-            (0..8u32).for_each(|i| _ = encode_frame(&Frame::Data { stream_id: i * 2 + 1, end_stream: true, data: &payload, pad_len: 0 }, &mut stress_wire).unwrap());
+            let enc_h = |sid, w: &mut Vec<u8>| encode_frame(&Frame::Headers { stream_id: sid, end_stream: false, end_headers: true, priority: None, header_block: &lit_block, pad_len: 0 }, w).unwrap();
+            let enc_d = |sid, w: &mut Vec<u8>| encode_frame(&Frame::Data { stream_id: sid, end_stream: true, data: &payload, pad_len: 0 }, w).unwrap();
+            enc_h(1, &mut stream_wire); enc_d(1, &mut stream_wire);
+            (0..8u32).for_each(|i| _ = enc_h(i * 2 + 1, &mut stress_wire)); (0..8u32).for_each(|i| _ = enc_d(i * 2 + 1, &mut stress_wire));
             let mut frame_seq_wire = stream_wire.clone();
             encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 128 }, Setting { id: SettingId::InitialWindowSize, value: 65_535 }], &mut frame_seq_wire).unwrap();
             encode_frame(&Frame::WindowUpdate { stream_id: 0, increment: 65_536 }, &mut frame_seq_wire).unwrap();
@@ -68,11 +67,8 @@ items! {
         }
         assert_eq!((pos, fk), (p.frame_seq_wire.len(), 4));
         let (mut scratch, mut dec_mix, mut dec_lit, mut dec_evict, mut dec_evict_dtsu) = (HeaderBlockScratch::new(), HpackDecoder::default(), HpackDecoder::default(), HpackDecoder::new(EVICT_TABLE_SIZE), HpackDecoder::default());
-        dec_mix.decode_into(&p.mixed_init, &mut scratch, 65_536).unwrap(); dec_mix.decode_into(&p.mixed_req_block, &mut scratch, 65_536).unwrap();
-        assert_eq!(scratch.len(), MIXED_INDEXED.len() + MIXED_LITERAL.len());
-        dec_lit.decode_into(&p.lit_block, &mut scratch, 65_536).unwrap();
-        let head = validate_h2_request(&scratch, &SecureConfig::new()).unwrap();
-        assert_eq!((head.header_count, head.content_length), (REQ_HEADERS.len(), Some(64)));
+        dec_mix.decode_into(&p.mixed_init, &mut scratch, 65_536).unwrap(); dec_mix.decode_into(&p.mixed_req_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), MIXED_INDEXED.len() + MIXED_LITERAL.len());
+        dec_lit.decode_into(&p.lit_block, &mut scratch, 65_536).unwrap(); let head = validate_h2_request(&scratch, &SecureConfig::new()).unwrap(); assert_eq!((head.header_count, head.content_length), (REQ_HEADERS.len(), Some(64)));
         dec_evict_dtsu.decode_into(&p.evict_init, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len());
         for _ in 0..2 { dec_evict.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len()); dec_evict_dtsu.decode_into(&p.evict_block, &mut scratch, 65_536).unwrap(); assert_eq!(scratch.len(), REQ_HEADERS.len()); }
         let (bench_cfg, mut conn) = (H2Config::new().with_require_preface(false), H2Connection::new(H2Config::new().with_require_preface(false)));
@@ -80,8 +76,7 @@ items! {
         assert!(n1 + n2 == p.stream_wire.len() && matches!(ev1, H2Event::RequestHeaders { .. }) && matches!(ev2, H2Event::Data { data, .. } if data.len() == 64));
         assert_eq!(StressRunner::new(&p.stress_wire, bench_cfg, STRESS_RESET_ITERS, 16).step(), p.stress_wire.len() + 8 * (REQ_HEADERS.len() + 64));
         assert_eq!((detect_cleartext_protocol(CLIENT_PREFACE), detect_cleartext_protocol(HTTP1_UPGRADE)), (CleartextProtocol::H2cPriorKnowledge, CleartextProtocol::Http1));
-        let (_, upg, consumed) = H2Connection::from_h2c_upgrade(H2Config::new(), HTTP1_UPGRADE).unwrap();
-        assert!(consumed == HTTP1_UPGRADE.len() && upg.header_count >= 5);
+        let (_, upg, consumed) = H2Connection::from_h2c_upgrade(H2Config::new(), HTTP1_UPGRADE).unwrap(); assert!(consumed == HTTP1_UPGRADE.len() && upg.header_count >= 5);
     }
     fn run_all(r: &mut TableRunner, p: &H2Payloads) {
         r.banner("marbhttp-h2 benchmark (zero external runtime deps, #![forbid(unsafe_code)])", 96);
