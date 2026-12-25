@@ -441,7 +441,7 @@ pub mod cond {
     use marbhttp_header_secure::trim_ows;
 
     def_items! {
-        def_err_enum!(#[doc = "Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, or Age header values."] pub enum CondError { InvalidDate => "invalid HTTP-date", InvalidETag => "invalid entity-tag", InvalidCacheControl => "invalid Cache-Control directive", InvalidVary => "invalid Vary header", InvalidAge => "invalid Age header" });
+        def_err_enum!(#[doc = "Errors returned when parsing HTTP-date, ETag, Cache-Control, Vary, Age, or Retry-After header values."] pub enum CondError { InvalidDate => "invalid HTTP-date", InvalidETag => "invalid entity-tag", InvalidCacheControl => "invalid Cache-Control directive", InvalidVary => "invalid Vary header", InvalidAge => "invalid Age header", InvalidRetryAfter => "invalid Retry-After header" });
         #[doc = "Parsed RFC 9110 §5.6.7 HTTP-date in GMT/UTC."] #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub struct HttpDate {
             #[doc = "Four-digit Gregorian year (`0000`..=`9999`)."] pub year: u16, #[doc = "Month of year (`1`..=`12`)."] pub month: u8, #[doc = "Day of month (`1`..=`31`)."] pub day: u8,
@@ -477,6 +477,34 @@ pub mod cond {
         }
         impl HttpDate {
             #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_http_date(input) }
+            #[doc = "Constructs an [`HttpDate`] from signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1), returning `None` outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
+            #[inline] pub const fn from_unix_secs(secs: i64) -> Option<Self> {
+                if secs < -62_167_219_200 || secs > 253_402_300_799 { return None; }
+                let (z, tod) = ((secs.div_euclid(86_400) + 865_565) as u32, secs.rem_euclid(86_400) as u32);
+                let era = z / 146_097; let doe = z - era * 146_097;
+                let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+                let year = (yoe + era * 400 + if month <= 2 { 1 } else { 0 } - 400) as u16;
+                Some(Self { year, month, day: (doy - (153 * mp + 2) / 5 + 1) as u8, hour: (tod / 3_600) as u8, minute: ((tod % 3_600) / 60) as u8, second: (tod % 60) as u8 })
+            }
+            #[cfg(feature = "std")]
+            #[doc = "Converts a `std::time::SystemTime` to an [`HttpDate`] (truncating sub-second precision), returning `None` if outside `0000-01-01T00:00:00Z..=9999-12-31T23:59:59Z`."]
+            #[inline] pub fn from_system_time(time: std::time::SystemTime) -> Option<Self> {
+                let secs = match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => i64::try_from(d.as_secs()).ok()?,
+                    Err(e) => { let d = e.duration(); i64::try_from(d.as_secs()).ok()?.checked_add(i64::from(d.subsec_nanos() != 0))?.checked_neg()? }
+                };
+                Self::from_unix_secs(secs)
+            }
+            #[cfg(feature = "std")]
+            #[doc = "Converts this [`HttpDate`] to a `std::time::SystemTime`, returning `None` if invalid or out of platform `SystemTime` range."]
+            #[inline] pub fn to_system_time(self) -> Option<std::time::SystemTime> {
+                if !self.is_valid() { return None; }
+                let secs = self.to_unix_secs();
+                if secs >= 0 { std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64)) } else { std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(secs.unsigned_abs())) }
+            }
             #[doc = "Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1)."] #[inline] pub fn to_unix_secs(self) -> i64 { let (era, doe) = civil_era_doe(self.year, self.month, self.day); ((era as i64) * 146_097 + (doe as i64) - 865_565) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
             #[inline(always)] fn is_valid(self) -> bool { self.year <= 9999 && (1..=12).contains(&self.month) && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60 }
             #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
@@ -490,6 +518,28 @@ pub mod cond {
             }
         }
         impl fmt::Display for HttpDate { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
+        #[doc = "Parsed RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum RetryAfter { #[doc = "Relative delay in non-negative integer seconds (`delay-seconds`)."] DelaySeconds(u64), #[doc = "Absolute retry timestamp (`HTTP-date`)."] Date(HttpDate) }
+        impl RetryAfter {
+            #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_retry_after(input) }
+            #[doc = "Formats this `Retry-After` value into `buf` without allocation, returning `None` if `buf` is too small or an inner [`HttpDate`] is invalid."]
+            #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
+                match self {
+                    Self::DelaySeconds(s) => { let n = crate::range::write_u64_dec(s, buf)?; /* SAFETY: `write_u64_dec` writes only ASCII digits `'0'..='9'` into `buf[..n]`. */ Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) }) }
+                    Self::Date(d) => d.format_into(buf),
+                }
+            }
+        }
+        impl fmt::Display for RetryAfter { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
+        #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse_retry_after(input: &[u8]) -> Result<RetryAfter, CondError> {
+            let b = trim_ows(input); ensure!(!b.is_empty(), CondError::InvalidRetryAfter);
+            if b[0].is_ascii_digit() {
+                let mut v = 0u64;
+                for &c in b { let d = c.wrapping_sub(b'0'); ensure!(d <= 9, CondError::InvalidRetryAfter); v = v.checked_mul(10).and_then(|x| x.checked_add(d as u64)).ok_or(CondError::InvalidRetryAfter)?; }
+                return Ok(RetryAfter::DelaySeconds(v));
+            }
+            parse_http_date(b).map(RetryAfter::Date).map_err(|_| CondError::InvalidRetryAfter)
+        }
         #[doc = "Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `rfc850-date`, or `asctime-date`)."] #[inline] pub fn parse_http_date(input: &[u8]) -> Result<HttpDate, CondError> {
             let b = trim_ows(input);
             if b.len() == 29 && ((u16::from_le_bytes([b[3], b[4]]) ^ u16::from_le_bytes(*b", ")) as u32 | ((b[7] ^ b' ') | (b[11] ^ b' ') | (b[16] ^ b' ')) as u32 | (u32::from_le_bytes([b[25], b[26], b[27], b[28]]) ^ u32::from_le_bytes(*b" GMT"))) == 0 {
