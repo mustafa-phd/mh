@@ -23,9 +23,10 @@ pub use marbhttp_body::{
 };
 use marbhttp_body::{
     decide_framing, decide_response_framing, decode_chunked_in_place_policy, decode_chunked_with_policy, decode_chunked_with_trailer_cb_policy, decode_chunked_with_trailers_policy, is_connection_10, is_expect_6,
-    scan_standalone_trailers_fast, scan_trailer_line, scan_trailers_fast_with, scan_trl_val_ctl, starts_with_crlf, validate_token_name, wrap_response_framing_ka, BodyError as BE, FastTrailerScan, FramingAccum,
-    TCHAR_NO_UNDERSCORE,
+    scan_standalone_trailers_fast, scan_trailer_line, scan_trl_val_ctl, starts_with_crlf, validate_token_name, wrap_response_framing_ka, BodyError as BE, FramingAccum, TCHAR_NO_UNDERSCORE,
 };
+#[cfg(feature = "std")]
+pub use marbhttp_body::{BodyReader, BodyWriter};
 use marbhttp_header_secure::_swar::{eq_ascii_4, is_content_length_14, is_transfer_encoding_17};
 pub use marbhttp_header_secure::KnownHeader;
 use marbhttp_header_secure::{
@@ -48,6 +49,7 @@ marbhttp_body::define_body_error!(
         TrailerMalformedValue => "malformed trailer header value", TrailerNotAllowed => "trailer header not permitted by allowlist",
         FramingConflict => "conflicting HTTP body framing headers",
         MalformedContentLength => "malformed Content-Length header", OverheadTooLarge => "chunked framing overhead exceeds limit",
+        ExpectationFailed => "unsupported HTTP Expect header (417 Expectation Failed)",
     }
 );
 
@@ -69,15 +71,8 @@ marbhttp_body::define_config_builders!(
 
 compact_items! {
     impl From<BE> for SecureBodyError {
-        #[inline(always)] fn from(e: BE) -> Self {
-            match e {
-                BE::Incomplete => Self::Incomplete, BE::MalformedChunkSize => Self::MalformedChunkSize, BE::ChunkSizeOverflow => Self::ChunkSizeOverflow,
-                BE::MalformedChunkExtension => Self::MalformedChunkExtension, BE::MissingChunkTerminator => Self::MissingChunkTerminator, BE::MalformedTrailer => Self::MalformedTrailer,
-                BE::BodyTooLarge => Self::BodyTooLarge, BE::MalformedContentLength => Self::MalformedContentLength, BE::OverheadTooLarge => Self::OverheadTooLarge, _ => Self::FramingConflict,
-            }
-        }
+        #[inline(always)] fn from(e: BE) -> Self { match e { BE::Incomplete => Self::Incomplete, BE::MalformedChunkSize => Self::MalformedChunkSize, BE::ChunkSizeOverflow => Self::ChunkSizeOverflow, BE::MalformedChunkExtension => Self::MalformedChunkExtension, BE::MissingChunkTerminator => Self::MissingChunkTerminator, BE::MalformedTrailer => Self::MalformedTrailer, BE::BodyTooLarge => Self::BodyTooLarge, BE::MalformedContentLength => Self::MalformedContentLength, BE::OverheadTooLarge => Self::OverheadTooLarge, BE::ExpectationFailed => Self::ExpectationFailed, _ => Self::FramingConflict } }
     }
-
     #[doc = "Body framing decided from a validated secure head outcome (alias for [`Framing`])."] pub type SecureFraming = Framing;
     #[doc = "Zero-allocation iterator over a raw HTTP trailer block with full [`SecureBodyConfig`] validation."] pub type SecureTrailerIter<'a> = marbhttp_body::TrailerIter<'a, SecureBodyConfig>;
     #[doc = "Zero-copy streaming / pull secure chunked decoder enforcing all [`SecureBodyConfig`] invariants."] pub type SecureChunkedDecoder = marbhttp_body::ChunkedDecoder<SecureBodyConfig>;
@@ -85,17 +80,13 @@ compact_items! {
     #[doc = "Zero-copy streaming / pull secure Content-Length decoder."] pub type SecureClDecoder = marbhttp_body::ClDecoder<SecureBodyConfig>;
     #[doc = "Zero-copy streaming decoder for close-delimited secure HTTP response bodies."] pub type SecureCloseDelimitedDecoder = marbhttp_body::CloseDelimitedDecoder<SecureBodyConfig>;
     #[doc = "Unified, stack-allocated streaming secure HTTP/1.1 body decoder with config-preserving [`Self::reset`]."] pub type SecureBodyDecoder = marbhttp_body::BodyDecoder<SecureBodyConfig>;
+    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Read` adapter backed by [`SecureBodyDecoder`]."] pub type SecureBodyReader<R, const BUF: usize = 4096> = marbhttp_body::BodyReader<R, SecureBodyConfig, BUF>;
+    #[cfg(feature = "std")] #[doc = "Streaming `std::io::Write` adapter backed by [`SecureBodyEncoder`]."] pub type SecureBodyWriter<W> = marbhttp_body::BodyWriter<W, SecureEncodePolicy>;
 
     #[inline(always)] fn is_host_4(n: &[u8]) -> bool { n.len() == 4 && eq_ascii_4(n, 0, b"host") }
     #[cold] #[inline(never)] fn parse_and_validate_connection(val: &[u8], acc: &mut FramingAccum) -> R<()> {
-        for tok in val.split(|&b| b == b',').map(trim_ows) {
-            bail_if!(is_host_4(tok) || is_content_length_14(tok) || is_transfer_encoding_17(tok) || (tok.contains(&b'_') && matches_obfuscated(tok, OBF_CONN)), SE::FramingConflict);
-            acc.push_connection_token(tok);
-        }
-        Ok(())
+        for tok in val.split(|&b| b == b',').map(trim_ows) { bail_if!(is_host_4(tok) || is_content_length_14(tok) || is_transfer_encoding_17(tok) || (tok.contains(&b'_') && matches_obfuscated(tok, OBF_CONN)), SE::FramingConflict); acc.push_connection_token(tok); } Ok(())
     }
-
-    /// Single-pass O(1) length/prefix framing + keep-alive + Expect classifier: inspects each header name and Connection token at most once.
     #[inline] fn framing_ka_expect_from_secure_pairs<'a>(headers: impl IntoIterator<Item: IntoHeaderPair<'a>>, version: u8, response_status: Option<u16>, require_host: bool, default: SF, max_cl: u64, cfg: &SC) -> R<(SF, bool, bool)> {
         let (mut acc, mut host_seen) = (FramingAccum::new(response_status.is_some(), cfg.allow_te_list, max_cl), false);
         for h in headers {
@@ -114,7 +105,6 @@ compact_items! {
         bail_if!(require_host && version == 1 && !host_seen, SE::FramingConflict);
         Ok(acc.finish_with_keep_alive_and_expect(version, response_status, default)?)
     }
-
     #[cold] #[inline(never)] fn scan_and_validate_trailer_line_slow(s: &[u8], c: &SC, allow: Option<&TrailerAllowlist<'_>>) -> R<(usize, usize, usize)> {
         let (colon, eol, after) = scan_trailer_line(s, 0, c.strict_crlf, c.max_trailer_line)?.ok_or(SE::Incomplete)?;
         bail_if!(eol > c.max_trailer_line, SE::MalformedTrailer); bail_if!(colon > c.max_trailer_name, SE::TrailerMalformedName);
@@ -122,42 +112,27 @@ compact_items! {
         bail_if!(is_forbidden_trailer_fast(name) || (has_us && matches_obfuscated(name, OBF_TRAILER)), SE::TrailerFramingHeader);
         bail_if!(has_us && c.strict_no_underscores, SE::TrailerUnderscore);
         bail_if!(validate_token_name(name).is_none(), SE::TrailerMalformedName); bail_if!(!value_control_free(&s[colon + 1..eol]), SE::TrailerMalformedValue);
-        bail_if!(allow.is_some_and(|a| !a.contains(name)), SE::TrailerNotAllowed);
-        Ok((after, colon, eol))
+        bail_if!(allow.is_some_and(|a| !a.contains(name)), SE::TrailerNotAllowed); Ok((after, colon, eol))
     }
-
-    /// Leaf 4-byte unrolled `TCHAR_NO_UNDERSCORE` LUT name scan.
     #[inline(always)] fn scan_trl_name(ns: &[u8]) -> usize {
         let mut col = 0usize;
         while col + 4 <= ns.len() && (TCHAR_NO_UNDERSCORE[ns[col] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 1] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 2] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 3] as usize]) { col += 4; }
-        while col < ns.len() && TCHAR_NO_UNDERSCORE[ns[col] as usize] { col += 1; }
-        col
+        while col < ns.len() && TCHAR_NO_UNDERSCORE[ns[col] as usize] { col += 1; } col
     }
-
-    /// SWAR name scan + 16-byte unrolled SWAR value scan for one secure trailer line.
     #[inline(always)] fn scan_trl_line(s: &[u8], count: usize, c: &SC, allow: Option<&TrailerAllowlist<'_>>) -> R<(usize, usize, usize)> {
         bail_if!(count > c.max_trailers, SE::MalformedTrailer);
         let scan_end = s.len().min(c.max_trailer_line.saturating_add(1));
         let col = scan_trl_name(&s[..scan_end.min(c.max_trailer_name.saturating_add(1))]);
         if col == 0 || col > c.max_trailer_name || col >= scan_end || s[col] != b':' { return scan_and_validate_trailer_line_slow(s, c, allow); }
-        let rel_eol = scan_trl_val_ctl(&s[col + 1..scan_end]);
-        if rel_eol == usize::MAX { return scan_and_validate_trailer_line_slow(s, c, allow); }
+        let rel_eol = scan_trl_val_ctl(&s[col + 1..scan_end]); if rel_eol == usize::MAX { return scan_and_validate_trailer_line_slow(s, c, allow); }
         let eol = col + 1 + rel_eol;
         let after = if starts_with_crlf(&s[eol..]) { eol + 2 } else if !c.strict_crlf && s[eol] == b'\n' { eol + 1 } else { return scan_and_validate_trailer_line_slow(s, c, allow); };
         bail_if!(eol > c.max_trailer_line, SE::MalformedTrailer);
         if is_forbidden_trailer_fast(&s[..col]) { Err(SE::TrailerFramingHeader) } else if allow.is_some_and(|a| !a.contains(&s[..col])) { Err(SE::TrailerNotAllowed) } else { Ok((after, col, eol)) }
     }
-
-    #[inline(always)] fn secure_trailer_name_fast_ok(name: &[u8], max_name: usize, allow: Option<&TrailerAllowlist<'_>>) -> bool {
-        name.len() <= max_name && !is_forbidden_trailer_fast(name) && allow.is_none_or(|a| a.contains(name))
-    }
-
+    #[inline(always)] fn secure_trailer_name_fast_ok(name: &[u8], max_name: usize, allow: Option<&TrailerAllowlist<'_>>) -> bool { name.len() <= max_name && !is_forbidden_trailer_fast(name) && allow.is_none_or(|a| a.contains(name)) }
     #[cold] #[inline(never)] fn validate_trailers_slow(mut rem: &[u8], cnt: usize, mut total: usize, c: &SC, allow: Option<&TrailerAllowlist<'_>>) -> R<()> {
-        for _ in cnt..c.max_trailers {
-            if rem.is_empty() { return Ok(()); }
-            let n = scan_trl_line(rem, 0, c, allow).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0;
-            total = total.saturating_add(n); bail_if!(total > c.max_total_trailer_bytes, SE::MalformedTrailer); rem = &rem[n..];
-        }
+        for _ in cnt..c.max_trailers { if rem.is_empty() { return Ok(()); } let n = scan_trl_line(rem, 0, c, allow).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0; total = total.saturating_add(n); bail_if!(total > c.max_total_trailer_bytes, SE::MalformedTrailer); rem = &rem[n..]; }
         rem.is_empty().then_some(()).ok_or(SE::MalformedTrailer)
     }
     #[inline(always)] fn validate_trailers_inner(rem: &[u8], c: &SC, allow: Option<&TrailerAllowlist<'_>>) -> R<()> {
@@ -165,15 +140,11 @@ compact_items! {
         let (pos, cnt) = scan_standalone_trailers_fast::<false, true, _, _>(rem, c.strict_crlf, (c.max_trailers, c.max_trailer_line, c.max_total_trailer_bytes), |n| secure_trailer_name_fast_ok(n, c.max_trailer_name, allow), |_| {});
         if pos == rem.len() { Ok(()) } else { validate_trailers_slow(&rem[pos..], cnt, pos, c, allow) }
     }
-    /// Validates a raw trailer block against all [`SecureBodyConfig`] rules.
-    #[inline] pub fn validate_trailers(rem: &[u8], c: &SC) -> R<()> { validate_trailers_inner(rem, c, None) }
-    /// Validates a raw trailer block against [`SecureBodyConfig`] and an inbound [`TrailerAllowlist`].
-    #[inline] pub fn validate_trailers_with_allowlist(rem: &[u8], c: &SC, allowlist: &TrailerAllowlist<'_>) -> R<()> { validate_trailers_inner(rem, c, Some(allowlist)) }
+    #[doc = "Validates a raw trailer block against all [`SecureBodyConfig`] rules."] #[inline] pub fn validate_trailers(rem: &[u8], c: &SC) -> R<()> { validate_trailers_inner(rem, c, None) }
+    #[doc = "Validates a raw trailer block against [`SecureBodyConfig`] and an inbound [`TrailerAllowlist`]."] #[inline] pub fn validate_trailers_with_allowlist(rem: &[u8], c: &SC, allowlist: &TrailerAllowlist<'_>) -> R<()> { validate_trailers_inner(rem, c, Some(allowlist)) }
 
     #[doc = "Maximum number of non-[`KnownHeader`] custom trailer names stored in a [`TrailerAllowlist`] (`16`)."] pub const MAX_CUSTOM_ALLOWLIST: usize = 16;
-    const ALLOWLIST_OVERFLOW: u8 = u8::MAX;
-    const _: () = assert!(KnownHeader::COUNT <= 128);
-
+    const ALLOWLIST_OVERFLOW: u8 = u8::MAX; const _: () = assert!(KnownHeader::COUNT <= 128);
     #[doc = "Compiled O(1) trailer allowlist using a 128-bit [`KnownHeader`] bitmask plus up to [`MAX_CUSTOM_ALLOWLIST`] (16) custom names."]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct TrailerAllowlist<'a> { known_mask: u128, custom_len_mask: u32, custom_first_mask: u32, custom_len: u8, custom: [&'a [u8]; MAX_CUSTOM_ALLOWLIST] }
     impl<'a> TrailerAllowlist<'a> {
@@ -183,18 +154,11 @@ compact_items! {
         #[doc = "Allows standard [`KnownHeader`] `h` in O(1) via bitmask."] #[inline(always)] pub const fn with_known(mut self, h: KnownHeader) -> Self { if !self.is_overflowed() { self.known_mask |= 1u128 << h.index(); } self }
         #[inline] fn push_name(&mut self, n: &'a [u8]) -> bool {
             if let Some(kh) = classify_known_header(n) { self.known_mask |= 1u128 << kh.index(); return true; }
-            let len = self.custom_len as usize;
-            if self.custom[..len].iter().any(|&a| n.eq_ignore_ascii_case(a)) { return true; }
+            let len = self.custom_len as usize; if self.custom[..len].iter().any(|&a| n.eq_ignore_ascii_case(a)) { return true; }
             if len >= MAX_CUSTOM_ALLOWLIST { return false; }
-            (self.custom[len], self.custom_len) = (n, self.custom_len + 1);
-            self.custom_len_mask |= 1u32 << n.len().min(31); self.custom_first_mask |= 1u32 << (n[0] & 0x1F);
-            true
+            (self.custom[len], self.custom_len) = (n, self.custom_len + 1); self.custom_len_mask |= 1u32 << n.len().min(31); self.custom_first_mask |= 1u32 << (n[0] & 0x1F); true
         }
-        #[inline] fn build_from_slice(names: &[&'a [u8]]) -> Result<Self, EncodeError> {
-            let mut out = Self::empty();
-            for &n in names { if !n.is_empty() && !out.push_name(n) { return Err(EncodeError::ForbiddenTrailer); } }
-            Ok(out)
-        }
+        #[inline] fn build_from_slice(names: &[&'a [u8]]) -> Result<Self, EncodeError> { let mut out = Self::empty(); for &n in names { if !n.is_empty() && !out.push_name(n) { return Err(EncodeError::ForbiddenTrailer); } } Ok(out) }
         #[doc = "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`], returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied."] #[inline] pub fn try_from_slice(names: &[&'a [u8]]) -> Result<Self, EncodeError> { Self::build_from_slice(names) }
         #[doc = "Compiles a slice of trailer names into an O(1) [`TrailerAllowlist`]; fails closed (rejecting all trailers, [`Self::is_overflowed`] `== true`) if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied instead of silently truncating."] #[inline] pub fn from_slice(names: &[&'a [u8]]) -> Self { Self::build_from_slice(names).unwrap_or_else(|_| Self::overflowed()) }
         #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) and merges its declared field names into this allowlist, rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."]
@@ -204,11 +168,9 @@ compact_items! {
                 let has_us = validate_token_name(tok).ok_or(SE::TrailerMalformedName)?;
                 bail_if!(is_forbidden_trailer_fast(tok) || (has_us && matches_obfuscated(tok, OBF_TRAILER)), SE::TrailerFramingHeader);
                 if !self.push_name(tok) { *self = Self::overflowed(); return Err(SE::MalformedTrailer); }
-            }
-            Ok(())
+            } Ok(())
         }
-        #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`], rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."]
-        #[inline] pub fn from_trailer_header(value: &'a [u8]) -> R<Self> { let mut out = Self::empty(); out.extend_from_trailer_header(value)?; Ok(out) }
+        #[doc = "Parses an RFC 9110 `Trailer` header value (`#field-name`) into an O(1) [`TrailerAllowlist`], rejecting malformed tokens, RFC 9110 §6.5.1 forbidden trailer names, and custom-slot overflow."] #[inline] pub fn from_trailer_header(value: &'a [u8]) -> R<Self> { let mut out = Self::empty(); out.extend_from_trailer_header(value)?; Ok(out) }
         #[doc = "Returns `true` if `name` is permitted by this allowlist (always `false` if [`Self::is_overflowed`])."]
         #[inline(always)] pub fn contains(&self, name: &[u8]) -> bool {
             if name.is_empty() || self.is_overflowed() { return false; }
@@ -224,10 +186,8 @@ compact_items! {
         #[doc = "Optional inbound trailer allowlist (`None` disables allowlist filtering while preserving all RFC 9110 §6.5.1 checks)."] pub allowlist: Option<&'a TrailerAllowlist<'a>>,
     }
     impl SC {
-        #[doc = "Binds an inbound [`TrailerAllowlist`] to this config for O(1) trailer allowlist enforcement without allocating or growing [`SecureBodyConfig`]."]
-        #[inline(always)] pub const fn with_trailer_allowlist<'a>(self, allowlist: &'a TrailerAllowlist<'a>) -> SecureAllowlistConfig<'a> { SecureAllowlistConfig { config: self, allowlist: Some(allowlist) } }
-        #[doc = "Binds an optional inbound [`TrailerAllowlist`] to this config for O(1) trailer allowlist enforcement."]
-        #[inline(always)] pub const fn with_optional_trailer_allowlist<'a>(self, allowlist: Option<&'a TrailerAllowlist<'a>>) -> SecureAllowlistConfig<'a> { SecureAllowlistConfig { config: self, allowlist } }
+        #[doc = "Binds an inbound [`TrailerAllowlist`] to this config for O(1) trailer allowlist enforcement without allocating or growing [`SecureBodyConfig`]."] #[inline(always)] pub const fn with_trailer_allowlist<'a>(self, allowlist: &'a TrailerAllowlist<'a>) -> SecureAllowlistConfig<'a> { SecureAllowlistConfig { config: self, allowlist: Some(allowlist) } }
+        #[doc = "Binds an optional inbound [`TrailerAllowlist`] to this config for O(1) trailer allowlist enforcement."] #[inline(always)] pub const fn with_optional_trailer_allowlist<'a>(self, allowlist: Option<&'a TrailerAllowlist<'a>>) -> SecureAllowlistConfig<'a> { SecureAllowlistConfig { config: self, allowlist } }
     }
     impl<'a> SecureAllowlistConfig<'a> {
         #[doc = "Validates a raw trailer block against `self.config` and `self.allowlist`."] #[inline] pub fn validate_trailers(&self, rem: &[u8]) -> R<()> { validate_trailers_inner(rem, &self.config, self.allowlist) }
@@ -240,38 +200,11 @@ compact_items! {
         #[doc = "Single-pass buffered chunked decode invoking `f` per chunk slice and `on_trailer` per allowed [`Trailer`]."] #[inline(always)] pub fn decode_chunked_with_trailer_cb<'b, F: FnMut(&'b [u8]), T: FnMut(Trailer<'b>)>(&self, buf: &'b [u8], f: F, on_trailer: T) -> R<usize> { decode_chunked_with_trailer_cb_policy(buf, self, f, on_trailer) }
         #[doc = "One-shot in-place chunked decoder compacting payloads while enforcing `self.allowlist`."] #[inline(always)] pub fn decode_chunked_in_place(&self, buf: &mut [u8]) -> R<InPlaceDecoded> { decode_chunked_in_place_policy(buf, self) }
     }
-    impl BodyPolicy for SecureAllowlistConfig<'_> {
-        type Error = SE;
-        const CHECK_TRAILER_CTL: bool = true;
-        #[inline(always)] fn max_body(&self) -> u64 { self.config.max_body }
-        #[inline(always)] fn limits(&self) -> (u64, usize, bool) { self.config.limits() }
-        #[inline(always)] fn total_budgets(&self) -> (usize, usize) { self.config.total_budgets() }
-        #[inline(always)] fn encode_error(err: &SE) -> u8 { err._to_u8() }
-        #[inline(always)] fn decode_error(code: u8) -> SE { SE::_from_u8(code).unwrap_or(SE::FramingConflict) }
-        #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { self.config.trailer_limits() }
-        #[inline(always)] fn trailer_line(&self, b: &[u8], p: usize, nc: usize) -> R<Option<(usize, usize, usize)>> { match scan_trl_line(&b[p..], nc, &self.config, self.allowlist) { Ok((n, col, eol)) => Ok(Some((col, p + eol, p + n))), Err(SE::Incomplete) => Ok(None), Err(e) => Err(e) } }
-        #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize) -> FastTrailerScan {
-            scan_trailers_fast_with::<false, true, _, _>(buf, (pos, cnt, lim, rem_bytes), self.config.strict_crlf, self.config.trailer_limits(), |n| secure_trailer_name_fast_ok(n, self.config.max_trailer_name, self.allowlist), |_| {})
-        }
-        #[inline(always)] fn scan_trailers_fast_cb<'b, F: FnMut(Trailer<'b>)>(&self, buf: &'b [u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize, on_trl: F) -> FastTrailerScan {
-            scan_trailers_fast_with::<true, true, _, _>(buf, (pos, cnt, lim, rem_bytes), self.config.strict_crlf, self.config.trailer_limits(), |n| secure_trailer_name_fast_ok(n, self.config.max_trailer_name, self.allowlist), on_trl)
-        }
-        #[inline(always)] fn scan_standalone_trailers_cb<'b, F: FnMut(Trailer<'b>)>(&self, raw: &'b [u8], on_trl: F) -> (usize, usize) {
-            scan_standalone_trailers_fast::<true, true, _, _>(raw, self.config.strict_crlf, (self.config.max_trailers, self.config.max_trailer_line, self.config.max_total_trailer_bytes), |n| secure_trailer_name_fast_ok(n, self.config.max_trailer_name, self.allowlist), on_trl)
-        }
-        #[inline] fn framing_keep_alive_and_expect_from_request_headers<'b, I: IntoIterator<Item: IntoHeaderPair<'b>>>(&self, h: I, v: u8) -> R<(SF, bool, bool)> { self.config.framing_keep_alive_and_expect_from_request_headers(h, v) }
-        #[inline] fn framing_and_keep_alive_from_request_headers<'b, I: IntoIterator<Item: IntoHeaderPair<'b>>>(&self, h: I, v: u8) -> R<(SF, bool)> { self.config.framing_and_keep_alive_from_request_headers(h, v) }
-        #[inline] fn framing_and_keep_alive_from_response_headers<'b, I: IntoIterator<Item: IntoHeaderPair<'b>>>(&self, h: I, v: u8, c: u16, m: RM) -> R<(SF, bool)> { self.config.framing_and_keep_alive_from_response_headers(h, v, c, m) }
-    }
+    marbhttp_body::impl_body_policy!(delegate SecureAllowlistConfig<'_> => config, SE, |s, b, p, nc| match scan_trl_line(&b[p..], nc, &s.config, s.allowlist) { Ok((n, col, eol)) => Ok(Some((col, p + eol, p + n))), Err(SE::Incomplete) => Ok(None), Err(e) => Err(e) }, |s, n| secure_trailer_name_fast_ok(n, s.config.max_trailer_name, s.allowlist), ctl: true);
 
     #[inline] fn check_outbound_trailer(count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool, cfg: &SC, allowlist: Option<&TrailerAllowlist<'_>>) -> Result<(), EncodeError> {
         bail_if!(name.len() > cfg.max_trailer_name, EncodeError::InvalidTrailerName);
-        bail_if!(
-            count > cfg.max_trailers || total_bytes > cfg.max_total_trailer_bytes || name.len().saturating_add(value.len()).saturating_add(2) > cfg.max_trailer_line
-                || is_forbidden_trailer_fast(name) || (has_us && (matches_obfuscated(name, OBF_TRAILER) || cfg.strict_no_underscores))
-                || allowlist.is_some_and(|allowed| !allowed.contains(name)),
-            EncodeError::ForbiddenTrailer
-        );
+        bail_if!(count > cfg.max_trailers || total_bytes > cfg.max_total_trailer_bytes || name.len().saturating_add(value.len()).saturating_add(2) > cfg.max_trailer_line || is_forbidden_trailer_fast(name) || (has_us && (matches_obfuscated(name, OBF_TRAILER) || cfg.strict_no_underscores)) || allowlist.is_some_and(|a| !a.contains(name)), EncodeError::ForbiddenTrailer);
         Ok(())
     }
 
@@ -280,12 +213,10 @@ compact_items! {
     impl SecureEncodePolicy {
         #[doc = "Creates a new outbound policy using `config` with no allowlist restriction."] #[inline(always)] pub const fn new(config: SC) -> Self { Self { config, allowlist: None } }
         #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist`, returning `Err(EncodeError::ForbiddenTrailer)` if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied."] #[inline(always)] pub fn try_with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Result<Self, EncodeError> { self.allowlist = Some(TrailerAllowlist::try_from_slice(allowlist)?); Ok(self) }
-        #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting)."] #[inline(always)] pub fn with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Self { (self.allowlist = Some(TrailerAllowlist::from_slice(allowlist)), self).1 }
+        #[doc = "Restricts emitted trailer names (case-insensitively) to `allowlist` (fails closed if more than [`MAX_CUSTOM_ALLOWLIST`] (16) custom names are supplied; prefer [`Self::try_with_trailer_allowlist`] for eager error reporting)."] #[inline(always)] pub fn with_trailer_allowlist(mut self, allowlist: &'static [&'static [u8]]) -> Self { (self.allowlist = Some(TrailerAllowlist::from_slice(allowlist)), self).1 }
         #[doc = "Restricts emitted trailer names to a precompiled O(1) [`TrailerAllowlist`]."] #[inline(always)] pub const fn with_compiled_allowlist(mut self, allowlist: TrailerAllowlist<'static>) -> Self { (self.allowlist = Some(allowlist), self).1 }
     }
-    impl marbhttp_body::EncodePolicy for SecureEncodePolicy {
-        #[inline] fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> { check_outbound_trailer(count, total_bytes, name, value, has_us, &self.config, self.allowlist.as_ref()) }
-    }
+    impl marbhttp_body::EncodePolicy for SecureEncodePolicy { #[inline] fn check_trailer(&self, count: usize, total_bytes: usize, name: &[u8], value: &[u8], has_us: bool) -> Result<(), EncodeError> { check_outbound_trailer(count, total_bytes, name, value, has_us, &self.config, self.allowlist.as_ref()) } }
 }
 
 impl_default!(SecureEncodePolicy => Self::new(SC::new()); ChunkedEncoder => Self::new(););
@@ -380,5 +311,10 @@ impl_secure_encoder!(BodyEncoder, SecureBodyEncoder, BodyEncoder,
         reset(&mut self, framing: Framing) -> () : "Resets the encoder for a new `framing` mode while preserving config and allowlist." => self.0.reset(framing);
         write[S: ByteSink + ?Sized](&mut self, data: &[u8], out: &mut S) -> Result<usize, EncodeError> : "Writes `data` into `out` according to the active [`Framing`] mode, returning wire bytes written." => self.0.write(data, out);
     ]
-    extra: { #[doc = "Returns the active [`Framing`] mode of this encoder."] #[inline(always)] pub const fn framing(&self) -> Framing { self.0.framing() } }
+    extra: {
+        #[doc = "Returns the active [`Framing`] mode of this encoder."] #[inline(always)] pub const fn framing(&self) -> Framing { self.0.framing() }
+        #[doc = "Consumes this wrapper and returns the underlying policy-parameterized [`marbhttp_body::BodyEncoder`]."] #[inline(always)] pub const fn into_inner(self) -> marbhttp_body::BodyEncoder<SecureEncodePolicy> { self.0 }
+        #[cfg(feature = "std")]
+        #[doc = "Wraps `out` and this encoder in a streaming [`SecureBodyWriter`]."] #[inline(always)] pub const fn into_writer<W>(self, out: W) -> SecureBodyWriter<W> { marbhttp_body::BodyWriter::new(out, self.0) }
+    }
 );

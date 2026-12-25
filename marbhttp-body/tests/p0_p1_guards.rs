@@ -1,57 +1,10 @@
+mod mp_common;
 use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartEncoder, MultipartError, MultipartStep};
-use marbhttp_body::{BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, DrainStep, Framing, Step};
+use marbhttp_body::{BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, DrainStep, Framing, SliceSink, Step};
 
-type DecodedPart = (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
-
-fn decode_multipart_split(wire: &[u8], bnd: &[u8], cfg: MultipartConfig, step_size: usize) -> Result<Vec<DecodedPart>, MultipartError> {
-    let mut dec = MultipartDecoder::new(bnd, cfg)?;
-    let mut parts: Vec<DecodedPart> = Vec::new();
-    let (mut off, mut cur_hdrs, mut cur_body) = (0usize, Vec::new(), Vec::new());
-    let mut end = step_size.min(wire.len());
-    loop {
-        let slice = &wire[off..end];
-        match dec.step(slice)? {
-            MultipartStep::PartStart { consumed } => {
-                off += consumed;
-                cur_hdrs.clear();
-                cur_body.clear();
-            }
-            MultipartStep::Header { name, value, consumed } => {
-                cur_hdrs.push((name.to_vec(), value.to_vec()));
-                off += consumed;
-            }
-            MultipartStep::HeadersEnd { consumed } => off += consumed,
-            MultipartStep::Body { data, consumed } => {
-                cur_body.extend_from_slice(data);
-                off += consumed;
-            }
-            MultipartStep::PartEnd { consumed } => {
-                parts.push((core::mem::take(&mut cur_hdrs), core::mem::take(&mut cur_body)));
-                off += consumed;
-            }
-            MultipartStep::Done { consumed } => {
-                off += consumed;
-                if end == wire.len() {
-                    break;
-                }
-                end = (end + step_size).min(wire.len());
-            }
-            MultipartStep::Incomplete { consumed } => {
-                off += consumed;
-                if consumed == 0 {
-                    if end == wire.len() {
-                        break;
-                    }
-                    end = (end + step_size).min(wire.len());
-                }
-            }
-        }
-        if off > end {
-            end = off;
-        }
-    }
-    dec.finish_eof()?;
-    Ok(parts)
+type Hdr = (Vec<u8>, Vec<u8>);
+fn decode_multipart_split(wire: &[u8], bnd: &[u8], cfg: MultipartConfig, step_size: usize) -> Result<Vec<mp_common::Part<Hdr>>, MultipartError> {
+    mp_common::drive_multipart(bnd, wire, cfg, step_size, |n, v, _| (n.to_vec(), v.to_vec()))
 }
 
 #[test]
@@ -165,25 +118,26 @@ fn multipart_finish_eof_dangling_cr_strict_vs_lenient() {
 #[test]
 fn multipart_encoder_rejects_duplicate_cd_and_ct_atomically() {
     let mut enc = MultipartEncoder::new(b"bnd").unwrap();
-    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    let mut out = SliceSink::new(&mut buf);
 
     // Duplicate Content-Disposition (any case) rejected, sink untouched.
     assert_eq!(enc.start_form_part(b"field", None, None, [(b"content-disposition".as_slice(), b"form-data; name=\"evil\"".as_slice())], &mut out), Err(MultipartError::InvalidField));
-    assert!(out.is_empty());
+    assert!(out.as_slice().is_empty());
     assert_eq!(enc.wire_written(), 0);
 
     // Duplicate Content-Type when content_type is Some(...) rejected, sink untouched.
     assert_eq!(enc.start_form_part(b"field", None, Some(b"text/plain"), [(b"Content-Type".as_slice(), b"text/html".as_slice())], &mut out), Err(MultipartError::InvalidField));
-    assert!(out.is_empty());
+    assert!(out.as_slice().is_empty());
 
     // Two Content-Type headers when content_type is None rejected, sink untouched.
     assert_eq!(enc.start_form_part(b"field", None, None, [(b"Content-Type".as_slice(), b"text/plain".as_slice()), (b"content-type".as_slice(), b"text/html".as_slice())], &mut out), Err(MultipartError::InvalidField));
-    assert!(out.is_empty());
+    assert!(out.as_slice().is_empty());
 
     // Single Content-Type via extra_headers when content_type is None is allowed.
     let n = enc.start_form_part(b"field", None, None, [(b"Content-Type".as_slice(), b"text/plain".as_slice())], &mut out).unwrap();
-    assert_eq!(n, out.len());
-    assert!(out.windows(24).any(|w| w == b"Content-Type: text/plain"));
+    assert_eq!(n, out.as_slice().len());
+    assert!(out.as_slice().windows(24).any(|w| w == b"Content-Type: text/plain"));
 }
 
 #[test]
