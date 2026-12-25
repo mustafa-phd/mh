@@ -40,24 +40,36 @@ compact_items! {
         let d1 = s[j].wrapping_sub(b'0'); if d1 > 9 { return None; } let k = j + 1; if k >= l || s[k] == b'.' { return Some(k); }
         let d2 = s[k].wrapping_sub(b'0'); (d2 <= 9 && (d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) <= 255).then_some(k + 1) }
     /// Validates a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`, no leading zeros).
-    #[doc(hidden)] #[cold] #[inline(never)] pub fn _fast_canonical_ipv4(s: &[u8]) -> bool {
+    #[doc(hidden)] #[inline] pub fn _fast_canonical_ipv4(s: &[u8]) -> bool {
         let (l, mut i) = (s.len(), 0usize); if !(7..=15).contains(&l) { return false; }
         for oct in 0..4 { let Some(nx) = parse_v4_oct(s, i) else { return false }; if oct < 3 { if nx >= l || s[nx] != b'.' { return false; } i = nx + 1; } else { return nx == l; } } false }
     /// Parses an optional numeric port starting at `v[i]` up to EOF (or `/` / `?` when `allow_tail` is true).
-    #[doc(hidden)] #[inline(always)] pub fn _parse_port_tail(v: &[u8], mut i: usize, allow_tail: bool) -> Option<(Option<u16>, usize)> {
-        let (start, mut p) = (i, 0u32);
-        while i < v.len() { let (b, d) = (v[i], v[i].wrapping_sub(b'0')); if d <= 9 { if i - start >= 5 { return None; } (p, i) = (p * 10 + d as u32, i + 1); } else if allow_tail && (b == b'/' || b == b'?') { break; } else { return None; } }
-        if i == start { Some((None, i)) } else if p > 65_535 { None } else { Some((Some(p as u16), i)) } }
+    #[doc(hidden)] #[inline(always)] pub fn _parse_port_tail(v: &[u8], i: usize, allow_tail: bool) -> Option<(Option<u16>, usize)> {
+        let rest = &v[i..];
+        if allow_tail && rest.len() >= 5 && (rest[4] == b'/' || rest[4] == b'?') {
+            let d = read_le_u32(rest, 0).wrapping_sub(0x3030_3030);
+            if ((d | d.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) == 0 { return Some((Some(((d & 0xff) * 1000 + ((d >> 8) & 0xff) * 100 + ((d >> 16) & 0xff) * 10 + (d >> 24)) as u16), i + 4)); }
+        }
+        let (lim, mut n, mut p) = (rest.len().min(5), 0usize, 0u32);
+        while n < lim { let d = rest[n].wrapping_sub(b'0'); if d <= 9 { (p, n) = (p * 10 + d as u32, n + 1); } else { break; } }
+        let end = i + n; if end < v.len() && !(allow_tail && (v[end] == b'/' || v[end] == b'?')) { return None; }
+        if n == 0 { Some((None, end)) } else if p > 65_535 { None } else { Some((Some(p as u16), end)) } }
     #[inline(always)] fn bad_ipv6_char(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = b.wrapping_sub(b'0').saturating_sub(10).min((b | 0x20).wrapping_sub(b'a').saturating_sub(5)); } r }
     #[inline(always)] fn ipv6_masks_valid(n: usize, col: u64, bad: u64) -> bool {
         if !(2..=39).contains(&n) { return false; } let mask = (1u64 << n) - 1; if (bad & mask) != 0 { return false; } let (c, last) = (col & mask, 1u64 << (n - 1)); let dc = c & (c >> 1);
         if (c & (c >> 1) & (c >> 2)) != 0 || (dc & dc.wrapping_sub(1)) != 0 || ((c & 1) != 0 && (c & 2) == 0) || ((c & last) != 0 && (c & (last >> 1)) == 0) { return false; }
         let h = (!c) & mask; let h1 = h & (h >> 1); if (h1 & (h1 >> 2) & (h >> 4)) != 0 { return false; } let g = (h & !(h << 1)).count_ones(); if dc != 0 { g < 8 } else { g == 8 } }
-    #[inline(always)] fn scan_ipv6_masks<const FIND_RB: bool>(v: &[u8], s_off: usize, max_len: usize) -> (u64, u64, u64) {
+    #[cold] #[inline(never)] fn scan_ipv6_masks<const FIND_RB: bool>(v: &[u8], s_off: usize, max_len: usize) -> (u64, u64, u64) {
         let (end, mut off, mut shift, mut rb, mut col, mut bad) = (v.len().min(s_off + max_len), s_off, 0u32, 0u64, 0u64, 0u64);
         while off + 16 <= end { let ch = chunk16(v, off); let r = if FIND_RB { byte_mask_16(ch, b']') } else { 0 }; rb |= (r as u64) << shift; col |= (byte_mask_16(ch, b':') as u64) << shift; bad |= (nonzero_mask_16(bad_ipv6_char(ch)) as u64) << shift; off += 16; shift += 16; if FIND_RB && r != 0 { return (rb, col, bad); } }
         for (i, &b) in v[off..end].iter().enumerate() { let bit = 1u64 << (shift as usize + i); if FIND_RB && b == b']' { rb |= bit; break; } else if b == b':' { col |= bit; } else if HEX_LUT[b as usize] == 0xFF { bad |= bit; } } (rb, col, bad) }
-    #[inline(always)] fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> { let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48); if rb == 0 { return None; } let n = rb.trailing_zeros() as usize; ipv6_masks_valid(n, col, bad).then_some(s_off + n) }
+    #[inline(always)] const fn pack_msb8(m: u64) -> u64 { m.wrapping_mul(0x0002_0408_1020_4081) >> 56 }
+    #[inline(always)] fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
+        if s_off + 16 <= v.len() {
+            let ch = chunk16(v, s_off); let bad = u128::from_le_bytes(bad_ipv6_char(ch));
+            if bad != 0 { let n = (bad.trailing_zeros() >> 3) as usize; return (n >= 2 && ch[n] == b']' && ipv6_masks_valid(n, pack_msb8(_swar::word_has_mask(read_le_u64(ch, 0), b':')) | (pack_msb8(_swar::word_has_mask(read_le_u64(ch, 8), b':')) << 8), 0)).then_some(s_off + n); }
+        }
+        let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48); if rb == 0 { return None; } let n = rb.trailing_zeros() as usize; ipv6_masks_valid(n, col, bad).then_some(s_off + n) }
     #[cold] #[inline(never)] fn is_bare_ipv6_slow(s: &[u8]) -> bool {
         let (len, mut i, mut groups, mut seen_dc) = (s.len(), 0usize, 0u8, false);
         if s[0] == b':' { if s[1] != b':' { return false; } (seen_dc, i) = (true, 2); if i == len { return true; } }
@@ -103,7 +115,7 @@ compact_items! {
             if d1 != 0 { sl - d1.leading_zeros() as usize } else if d0 != 0 { 16 - d0.leading_zeros() as usize } else { 0 }
         } else { return host_fast_long(s); }; !s[ls].is_ascii_digit() }
     /// Splits a trailing `:port` (when `value` ends in an ASCII digit), returning `(host, port)`.
-    #[doc(hidden)] #[cold] #[inline(never)] pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
+    #[doc(hidden)] #[inline] pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
         let (l, mut i, b, mut col) = (value.len(), value.len() - 1, value.len().saturating_sub(6), None);
         while i > b { i -= 1; let c = value[i]; if c == b':' { col = Some(i); break; }
         if c.wrapping_sub(b'0') > 9 { break; } } match col {
@@ -137,7 +149,21 @@ compact_items! {
         if l > 255 && !(l == 256 && value[255] == b':') { return Err(false); } Ok((value, None, false)) }
     #[inline(always)] fn parse_host_parts(value: &[u8]) -> Option<(usize, Option<u16>, HostKind)> {
         match split_host_fast(value) { Ok((h, p, true)) => Some((h.len(), p, HostKind::Ipv4)), Ok((h, p, false)) if host_fast_ok(h) => Some((h.len(), p, HostKind::RegName)), Ok(_) => host_valid_slow(value), Err(true) => parse_ipv6_authority(value), Err(false) => None } }
-    #[cold] #[inline(never)] pub(crate) fn host_valid_impl(value: &[u8]) -> bool { parse_host_parts(value).is_some() }
+    #[inline(always)] fn ipv4_and_port_fast(v: &[u8]) -> bool {
+        let (l, mut i, mut oct) = (v.len(), 0usize, 0u8); if !(7..=21).contains(&l) { return false; }
+        loop {
+            if i >= l { return false; } let d0 = v[i].wrapping_sub(b'0'); if d0 > 9 { return false; }
+            let mut val = d0 as u32; i += 1;
+            if d0 != 0 && i < l { let d1 = v[i].wrapping_sub(b'0'); if d1 <= 9 { val = val * 10 + d1 as u32; i += 1; if i < l { let d2 = v[i].wrapping_sub(b'0'); if d2 <= 9 { val = val * 10 + d2 as u32; if val > 255 { return false; } i += 1; } } } }
+            oct += 1; if oct == 4 { break; } else if i >= l || v[i] != b'.' { return false; } i += 1;
+        }
+        if i == l { return true; } else if v[i] != b':' { return false; } i += 1; let plen = l - i; if plen == 0 || plen > 5 { return false; }
+        let mut p = 0u32; while i < l { let d = v[i].wrapping_sub(b'0'); if d > 9 { return false; } p = p * 10 + d as u32; i += 1; } p <= 65_535 }
+    #[cold] #[inline(never)] fn host_valid_other(value: &[u8]) -> bool { parse_host_parts(value).is_some() }
+    #[inline(never)] pub(crate) fn host_valid_impl(value: &[u8]) -> bool {
+        let l = value.len(); if l == 0 || l > 261 { return false; }
+        if value[0].is_ascii_digit() && value[l - 1].is_ascii_digit() && ipv4_and_port_fast(value) { return true; }
+        host_valid_other(value) }
     #[inline(always)] fn pchar_step(pq: &[u8], i: usize, br: bool) -> usize { match PCHAR_LUT[pq[i] as usize] { 1 => 1, 2 if br => 1, 3 if hex2_ok(pq, i) => 3, _ => 0 } }
     #[cold] #[inline(never)] fn pchar_scalar_scan<const FIND_Q: bool>(pq: &[u8], br: bool, mut q: Option<usize>, base: usize) -> Option<Option<usize>> {
         let mut i = 0; while i < pq.len() { let s = pchar_step(pq, i, br); if s == 0 { return None; } else if FIND_Q && q.is_none() && pq[i] == b'?' { q = Some(base + i); } i += s; } Some(q) }
@@ -179,11 +205,23 @@ compact_items! {
             None => PathAndQuery { path: Span { off: base_off, len: len as u32 }, query: None }, } }
     #[inline(always)] fn pick_q(q0: u64, q1: impl FnOnce() -> u64, off1: usize, shift: u32) -> Option<usize> {
         if q0 != 0 { Some((q0.trailing_zeros() >> shift) as usize) } else { let m = q1(); (m != 0).then(|| off1 + ((m.trailing_zeros() >> shift) as usize)) } }
+    #[inline(always)] fn bad_pchar_pair16(c0: &[u8; 16], c1: &[u8; 16]) -> bool {
+        let mut v = [0u8; 32]; v[..16].copy_from_slice(c0); v[16..].copy_from_slice(c1);
+        let mut r = [0u8; 32];
+        for i in 0..32 { let b = v[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(0x26).saturating_sub(25) | 1u8.saturating_sub((b | 2) ^ b'>')).min(b ^ b'_'); }
+        (u128::from_ne_bytes(r[..16].try_into().unwrap()) | u128::from_ne_bytes(r[16..].try_into().unwrap())) != 0 }
     #[inline(always)] fn scan_pq_fast(buf: &[u8], off: usize, len: usize, base_off: u32) -> Option<PathAndQuery> {
         let q = if len >= 16 {
             if len > 32 { return None; } let (c0, c1) = (chunk16(buf, off), chunk16(buf, off + len - 16));
-            if crate::is_nonzero16(crate::or16(bad_pchar(c0), bad_pchar(c1))) { return None; }
-            pick_q(byte_mask_16(c0, b'?') as u64, || byte_mask_16(c1, b'?') as u64, len - 16, 0)
+            if bad_pchar_pair16(c0, c1) { return None; }
+            let q0 = _swar::word_has_mask(read_le_u64(c0, 0), b'?');
+            if q0 != 0 { Some((q0.trailing_zeros() >> 3) as usize) } else {
+                let q1 = _swar::word_has_mask(read_le_u64(c0, 8), b'?');
+                if q1 != 0 { Some(8 + (q1.trailing_zeros() >> 3) as usize) } else {
+                    let q2 = _swar::word_has_mask(read_le_u64(c1, 0), b'?');
+                    if q2 != 0 { Some(len - 16 + (q2.trailing_zeros() >> 3) as usize) } else { let q3 = _swar::word_has_mask(read_le_u64(c1, 8), b'?'); (q3 != 0).then(|| len - 8 + (q3.trailing_zeros() >> 3) as usize) }
+                }
+            }
         } else if len >= 8 {
             let (w0, w1) = (read_le_u64(buf, off), read_le_u64(buf, off + len - 8)); if (swar_bad_pchar8(w0) | swar_bad_pchar8(w1)) != 0 { return None; }
             pick_q(_swar::word_has_mask(w0, b'?'), || _swar::word_has_mask(w1, b'?'), len - 8, 3)
@@ -195,7 +233,16 @@ compact_items! {
         if let Some(pq) = scan_pq_fast(buf, off, len, base_off) { return Ok(pq); }
         let q = if len >= 16 { pchar_long_scan::<true>(&buf[off..off + len], br) } else { pchar_scalar_scan::<true>(&buf[off..off + len], br, None, 0) }.ok_or(SecureError::MalformedRequestTarget)?;
         Ok(_make_pq(base_off, len, q)) }
-    #[inline(always)] pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool { len == 1 || (buf[off + 1] != b'/' && if len >= 16 { scan_all_16(&buf[off..off + len], bad_pchar) } else { pchar_fast_no_query(buf, off, len) }) }
+    #[inline(always)] fn bad_path32(c: &[u8; 32]) -> [u8; 32] { let mut r = [0u8; 32]; for i in 0..32 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)); } r }
+    #[inline(always)] pub(crate) fn origin_target_fast(buf: &[u8], off: usize, len: usize) -> bool {
+        if len == 1 { return true; } else if buf[off + 1] == b'/' { return false; } let s = &buf[off..off + len];
+        if len >= 32 {
+            let (mut acc, (chunks, _)) = ([0u8; 32], s.as_chunks::<32>());
+            for c in chunks { let r = bad_path32(c); for i in 0..32 { acc[i] |= r[i]; } }
+            let r = bad_path32(s[len - 32..].try_into().unwrap()); for i in 0..32 { acc[i] |= r[i]; }
+            return !crate::is_nonzero16(crate::or16(*chunk16(&acc, 0), *chunk16(&acc, 16))) || scan_all_16(s, bad_pchar);
+        }
+        if len >= 16 { scan_all_16(s, bad_pchar) } else { pchar_fast_no_query(buf, off, len) } }
     #[inline(always)] pub(crate) fn origin_target_valid(buf: &[u8], off: usize, len: usize, br: bool) -> bool { len == 1 || (buf[off + 1] != b'/' && pchar_in_buf(buf, off, len, br)) }
     #[inline(always)] fn find_auth_end_swar(s: &[u8]) -> usize {
         let mut i = 0usize; while i + 8 <= s.len() {
@@ -204,9 +251,7 @@ compact_items! {
         } while i < s.len() { if s[i] == b'/' || s[i] == b'?' { return i; } i += 1; } s.len() }
     #[inline(always)] fn check_dots_mask(mut dm: u16, off: usize, mut last_ls: usize) -> Option<usize> {
         while dm != 0 { let dp = off + dm.trailing_zeros() as usize; if dp - last_ls > 63 { return None; } last_ls = dp + 1; dm &= dm - 1; } Some(last_ls) }
-    /// SIMD/scalar prefix scanner for reg-name hosts starting at `ps[a_start..]`.
-    #[doc(hidden)] #[inline(always)] pub fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
-        let rest = &ps[a_start..]; if rest.is_empty() || rest[0] == b'.' { return None; }
+    #[cold] #[inline(never)] fn scan_regname_long(rest: &[u8]) -> Option<usize> {
         let (mut i, mut prev_dot, mut last_ls, max_end) = (0usize, false, 0usize, rest.len().min(255)); while i + 16 <= max_end {
             let c = chunk16(rest, i); let (bh, dm) = (nonzero_mask_16(bad_host(c)), byte_mask_16(c, b'.')); if bh == 0 {
                 if (prev_dot && (dm & 1) != 0) || (dm & (dm >> 1)) != 0 { return None; }
@@ -222,6 +267,23 @@ compact_items! {
         }
         if i == 255 && rest.len() > 255 && HOST_FAST[rest[255] as usize] != 0 { return None; }
         (i > 0 && !prev_dot && i - last_ls <= 63 && !rest[last_ls].is_ascii_digit()).then_some(i) }
+    /// SIMD/scalar prefix scanner for reg-name hosts starting at `ps[a_start..]`.
+    #[doc(hidden)] #[inline(always)] pub fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
+        let rest = &ps[a_start..]; if rest.is_empty() || rest[0] == b'.' { return None; }
+        if rest.len() >= 16 {
+            let c = chunk16(rest, 0); let bh = u128::from_le_bytes(bad_host(c));
+            if bh != 0 {
+                let h = (bh.trailing_zeros() >> 3) as usize;
+                if h == 0 || c[h - 1] == b'.' { return None; }
+                let (w0, w1) = (read_le_u64(c, 0), read_le_u64(c, 8));
+                let (d0, d1) = if h <= 8 { (_swar::word_has_mask(w0, b'.') & (u64::MAX >> (64 - 8 * h)), 0) }
+                    else { (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.') & (u64::MAX >> (64 - 8 * (h - 8)))) };
+                if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | ((d0 >> 56) & d1)) != 0 { return None; }
+                let last_ls = if d1 != 0 { 16 - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 };
+                return (!c[last_ls & 15].is_ascii_digit()).then_some(h);
+            }
+        }
+        scan_regname_long(rest) }
     #[inline(always)] fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
         if ps.len() < 8 { return None; } let w = read_le_u64(ps, 0);
         if w == u64::from_le_bytes(*b"https://") { Some(5) } else if (w & 0x00FF_FFFF_FFFF_FFFF) == u64::from_le_bytes(*b"http://\0") { Some(4) } else { None } }
@@ -231,15 +293,24 @@ compact_items! {
         } else { (_scan_regname_prefix_swar(ps, a_start)?, HostKind::RegName) }; let end = a_start + host_len;
         let (port, a_end) = match ps.get(end) { None | Some(b'/' | b'?') => (None, end), Some(b':') => _parse_port_tail(ps, end + 1, true)?, _ => return None };
         Some((host_len, port, kind, a_end)) }
-    #[inline(always)] fn parse_target_fast(ps: &[u8], base_off: u32) -> Option<ParsedTarget> {
-        let len = ps.len(); if len == 0 { return None; }
-        if ps[0] == b'/' {
-            let pq = if len == 1 { PathAndQuery { path: Span { off: base_off, len: 1 }, query: None } } else if ps[1] == b'/' { return None; } else { scan_pq_fast(ps, 0, len, base_off)? };
-            return Some(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
-        } let ss = fast_http_scheme_len(ps)?; let a_start = ss + 3; let (host_len, port, kind, p) = parse_abs_host_fast(ps, a_start)?;
+    #[inline(always)] fn parse_target_abs_fast(ps: &[u8], base_off: u32) -> Option<ParsedTarget> {
+        let len = ps.len(); let ss = fast_http_scheme_len(ps)?; let a_start = ss + 3; let (host_len, port, kind, p) = parse_abs_host_fast(ps, a_start)?;
         let pq = if p == len { None } else { Some(scan_pq_fast(ps, p, len - p, base_off + p as u32)?) };
         Some(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq })
     }
+    #[inline(never)] fn parse_target_non_origin_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
+        if let Some(t) = parse_target_abs_fast(bytes, 0) { return Ok(t); }
+        let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)?;
+        parse_target_slow(bytes, Span { off: 0, len }, false) }
+    #[inline(always)] fn parse_target_fast_entry(buf: &[u8], span: Span, ps: &[u8], br: bool) -> Result<ParsedTarget, SecureError> {
+        let len = ps.len(); if len == 0 { return Err(SecureError::MalformedRequestTarget); }
+        if ps[0] == b'/' {
+            if len == 1 { return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) }); }
+            if ps[1] != b'/' && let Some(pq) = scan_pq_fast(ps, 0, len, span.off) {
+                return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
+            }
+        } else if let Some(t) = parse_target_abs_fast(ps, span.off) { return Ok(t); }
+        parse_target_slow(buf, span, br) }
     #[cold] #[inline(never)] fn parse_target_slow(buf: &[u8], span: Span, br: bool) -> Result<ParsedTarget, SecureError> {
         let ps = span_bytes(buf, span)?; let len = ps.len(); bail_if!(len == 0, SecureError::MalformedRequestTarget); if ps[0] == b'/' {
             bail_if!(len > 1 && ps[1] == b'/', SecureError::MalformedRequestTarget);
@@ -356,13 +427,19 @@ compact_items! {
         parse_authority(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedHost)? }) }
     /// Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency.
     #[inline] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {
-        let ps = span_bytes(buf, span)?; parse_target_fast(ps, span.off).map_or_else(|| parse_target_slow(buf, span, allow_browser_target), Ok) }
+        let ps = span_bytes(buf, span)?; parse_target_fast_entry(buf, span, ps, allow_browser_target) }
     /// Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules.
     #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
     /// Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`).
     #[inline] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
-        let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)?;
-        parse_target_fast(bytes, 0).map_or_else(|| parse_target_slow(bytes, Span { off: 0, len }, false), Ok) }
+        if !bytes.is_empty() && bytes[0] == b'/' {
+            let len = bytes.len();
+            if len == 1 { return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: 0, len: 1 }, query: None }) }); }
+            if bytes[1] != b'/' && let Some(pq) = scan_pq_fast(bytes, 0, len, 0) { return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) }); }
+            let len32 = u32::try_from(len).map_err(|_| SecureError::MalformedRequestTarget)?;
+            return parse_target_slow(bytes, Span { off: 0, len: len32 }, false);
+        }
+        parse_target_non_origin_bytes(bytes) }
     /// Validates and splits a path-and-query span in `buf` into [`PathAndQuery`].
     #[inline] pub fn parse_path_and_query(buf: &[u8], span: Span) -> Result<PathAndQuery, SecureError> {
         let ps = span_bytes(buf, span)?; bail_if!(ps.is_empty(), SecureError::MalformedRequestTarget);
