@@ -89,6 +89,42 @@ compact_items! {
         let total = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).and_then(|n| n.checked_add(hdr_bytes)).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
         write_http1_head(&[prefix.as_slice(), reason, b"\r\n"], total, headers, out)?; Ok(total) }
+    #[cfg(feature = "alloc")] type MapSecFast<'a> = (Option<u64>, bool, Option<&'a [u8]>);
+    #[cfg(feature = "alloc")] #[inline(always)] fn validate_map_sec_fast<'a>(headers: &'a crate::HeaderMap, cfg: &SecureConfig, is_req: bool, status: Option<u16>) -> Option<MapSecFast<'a>> {
+        if headers.may_have_underscore() || headers.max_name_len() > cfg.max_name || headers.max_val_len() > cfg.max_value { return None; }
+        let sm = headers.sec_mask(); if is_req && (sm & 1) == 0 { return None; }
+        let (mut fr, mut host_val) = (if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) }, None);
+        if is_req && (sm & 1) != 0 && !headers.for_each_known_entry(crate::KnownHeader::Host, |_, v| {
+            let vb = trim_slice(v, 0).0;
+            if host_val.is_some() || !host_valid(vb) { return false; }
+            (fr.flags, host_val) = (fr.flags | FS_HOST, Some(vb)); true
+        }) { return None; }
+        macro_rules! check_sec { ($bit:literal, $kh:ident, $nk:ident) => {
+            if (sm & (1 << $bit)) != 0 && !headers.for_each_known_entry(crate::KnownHeader::$kh, |n, v| {
+                let vb = trim_slice(v, 0).0;
+                fr.try_fast_slice(Span::default(), vb, 1, NameKind::$nk) || fr.apply_cold(n, vb, Span::default(), 1, (false, NameKind::$nk)).is_ok()
+            }) { return None; }
+        }; }
+        if (sm & !1) != 0 {
+            check_sec!(1, Connection, Connection);
+            check_sec!(2, ContentLength, ContentLength);
+            check_sec!(3, TransferEncoding, TransferEncoding);
+            check_sec!(4, Upgrade, Upgrade);
+            if is_req { check_sec!(5, Expect, Expect); }
+            if (sm & (1 << 6)) != 0 { fr.try_fast_slice(Span::default(), b"", 1, NameKind::Http2Settings); }
+        }
+        let (cl, te) = fr.finish_framing(1, status).ok()?;
+        Some((cl, te, host_val)) }
+    #[cfg(feature = "alloc")] #[inline(always)] fn write_http1_head_map<S: ByteSink + ?Sized>(start_line: &[&[u8]], total: usize, headers: &crate::HeaderMap, out: &mut S) -> Result<(), SinkOverflow> {
+        if let Some(dst) = out.try_claim_slice(total) {
+            let mut p = 0usize; for s in start_line { codec::copy_short_inline(&mut dst[p..p + s.len()], s); p += s.len(); }
+            headers.write_all_headers(dst, &mut p); (dst[p], dst[p + 1]) = (b'\r', b'\n'); return Ok(());
+        }
+        if total <= 512 {
+            let (mut tmp, mut p) = ([0u8; 512], 0usize); for s in start_line { codec::copy_short_inline(&mut tmp[p..p + s.len()], s); p += s.len(); }
+            headers.write_all_headers(&mut tmp[..total], &mut p); (tmp[p], tmp[p + 1]) = (b'\r', b'\n'); return out.try_extend_from_slice(&tmp[..total]);
+        }
+        out.reserve(total); write_http1_head_extend(start_line, headers.iter(), out) }
     #[cfg(feature = "alloc")] #[inline(always)] fn try_encode_map_direct<S: ByteSink + ?Sized>(start_line: &[&[u8]], total: usize, headers: &crate::HeaderMap, cfg: &SecureConfig, is_req: bool, out: &mut S, finish: impl FnOnce(&FramingState, Option<&[u8]>) -> Result<(), Http1EncodeError>) -> Option<Result<usize, Http1EncodeError>> {
         let start = out.len(); let dst = out.try_claim_slice(total)?;
         let (mut fr, mut p, mut host_val, may_us) = (if is_req { FramingState::new(cfg) } else { FramingState::new_response(cfg) }, 0usize, None, headers.may_have_underscore());
@@ -103,6 +139,11 @@ compact_items! {
         validate_method_slice(method, cfg)?; ensure!(headers.len() <= cfg.max_headers, Http1EncodeError::Security(SecureError::TooLarge));
         let total = method.len().checked_add(1).and_then(|n| n.checked_add(target.len())).and_then(|n| n.checked_add(13)).and_then(|n| n.checked_add(headers.wire_bytes())).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+        if let Some((cl, te, Some(hv))) = validate_map_sec_fast(headers, cfg, true, None) {
+            finish_req_checks(method, target, hv, cl, te, cfg)?;
+            write_http1_head_map(&[method, b" ", target, b" HTTP/1.1\r\n"], total, headers, out)?;
+            return Ok(total);
+        }
         if let Some(r) = try_encode_map_direct(&[method, b" ", target, b" HTTP/1.1\r\n"], total, headers, cfg, true, out, |fr, hv| { let (cl, te) = fr.finish_framing(1, None)?; finish_req_checks(method, target, hv.ok_or(Http1EncodeError::Security(SecureError::MissingHost))?, cl, te, cfg) }) { return r; }
         encode_http1_request_head_iter::<true, _, _>(method, target, headers.iter(), cfg, headers.may_have_underscore(), out) }
     #[doc = "Validates and encodes an outbound HTTP/1.1 response head directly from a [`crate::HeaderMap`] into `out`, returning bytes written."] #[cfg(feature = "alloc")] pub fn encode_http1_response_head_map<S: ByteSink + ?Sized>(status: u16, headers: &crate::HeaderMap, cfg: &SecureConfig, out: &mut S) -> Result<usize, Http1EncodeError> {
@@ -110,6 +151,10 @@ compact_items! {
         let (reason, prefix) = (canonical_reason(status).as_bytes(), http1_status_prefix(status));
         let total = prefix.len().checked_add(reason.len()).and_then(|n| n.checked_add(4)).and_then(|n| n.checked_add(headers.wire_bytes())).ok_or(Http1EncodeError::Security(SecureError::TooLarge))?;
         ensure!(total <= cfg.max_head, Http1EncodeError::Security(SecureError::TooLarge));
+        if validate_map_sec_fast(headers, cfg, false, Some(status)).is_some() {
+            write_http1_head_map(&[prefix.as_slice(), reason, b"\r\n"], total, headers, out)?;
+            return Ok(total);
+        }
         if let Some(r) = try_encode_map_direct(&[prefix.as_slice(), reason, b"\r\n"], total, headers, cfg, false, out, |fr, _| { fr.finish_framing(1, Some(status))?; Ok(()) }) { return r; }
         encode_http1_response_head_iter::<true, _, _>(status, headers.iter(), cfg, headers.may_have_underscore(), out) }
 }

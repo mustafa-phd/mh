@@ -196,7 +196,7 @@ compact_items! {
     #[inline(always)] fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_cl: u64) -> Option<(u32, u64, u64)> {
         let (lim16, lim2) = (buf.len() - 16, buf.len() - 2);
         let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);
-        let sec_hash_bits: u32 = if RESP { 0x4_2200 } else { 0x4_3248 };
+        let (sec_len_bits, sec_hash_bits): (u32, u32) = if RESP { (0x4480, 0x4_2200) } else { (0x44d0, 0x4_3248) };
         for h in hs {
             let (no, nl, vo, vl) = (h.name.off as usize, h.name.len as usize, h.value.off as usize, h.value.len as usize); let (nm1, ve) = (nl.wrapping_sub(1), vo.wrapping_add(vl)); if ve < vo || ve > lim2 { return None; }
             if !TRUSTED {
@@ -207,7 +207,7 @@ compact_items! {
             if nm1 < 16 {
                 if no > lim16 { return None; } let c = chunk16(buf, no); let mask = &LEN_MASK[nl];
                 name_acc = or16(name_acc, if TRUSTED { us_mask16(c, mask) } else { bad_alpha_dash_mask16(c, mask) });
-                if ((sec_hash_bits >> ((nl as u32) ^ ((c[0] & 31) as u32))) & 1) != 0 {
+                if ((sec_len_bits >> nl) & 1) != 0 && ((sec_hash_bits >> ((nl as u32) ^ ((c[0] & 31) as u32))) & 1) != 0 {
                     if !RESP && nl == 4 { if is_host_name_4(buf, no) { if (flags & FS_HOST) != 0 { return None; } (flags, host_p) = (flags | FS_HOST, (vo as u64) | ((vl as u64) << 32)); } }
                     else if nl == 10 { if is_connection_name_10(buf, no) { let b = match_conn_fast(&buf[vo..ve]); if b == 0 { return None; } flags |= b; } }
                     else { let (nf, cv) = scan_fast_sec_other::<RESP>(buf, (no, nl, vo, ve), c[0], max_cl, flags)?; if (nf & FS_CL) != (flags & FS_CL) { cl_value = cv; } flags = nf; } }
