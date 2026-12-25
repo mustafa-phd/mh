@@ -1,7 +1,7 @@
 //! RFC 9113 HTTP/2 connection and stream state machine with security hardening, O(1) stream lookup, `h2c` upgrade, RFC 9218 priority scheduling, and body-length enforcement.
 
 compact_items! {
-    use crate::{bdp::{clamp_stream_window_target, plan_conn_window_update, BdpAckPlan, BdpState, ConnWindowPlan, ConnWindowSnapshot}, error::{ErrorCode, H2Error, StreamErrorContext}, frame::{decode_raw_header, encode_frame, encode_settings, encode_settings_unchecked, encode_settings_with, parse_frame_for_conn, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, STREAM_ID_MASK}, hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE}, outbound::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, write_header_frames, OutboundEncoder, OutboundHeaders}, sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE, SLOT_NONE}, validate::{validate_h2_response, validate_h2_trailers, validate_req_cold, H2RequestHead, H2ResponseHead, RequestMethod}};
+    use crate::{bdp::{clamp_stream_window_target, plan_conn_window_update, BdpAckPlan, BdpState, ConnWindowPlan, ConnWindowSnapshot}, error::{ErrorCode, H2Error, StreamErrorContext}, frame::{decode_raw_header, encode_frame, encode_settings, encode_settings_unchecked, encode_settings_with, parse_frame_for_conn_raw, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, RawHeader, Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, STREAM_ID_MASK}, hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE}, outbound::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, write_header_frames, OutboundEncoder, OutboundHeaders}, sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE, SLOT_NONE}, validate::{validate_h2_response, validate_h2_trailers, validate_req_cold, H2RequestHead, H2ResponseHead, RequestMethod}};
     pub use crate::sched::PriorityScheduler;
     use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
     use marbhttp_header_secure::{binary_http::{expected_response_body_len, write_atomic, IntMap, IntSet}, ByteSink, SecureConfig, SecureError};
@@ -130,7 +130,7 @@ pub mod h2c {
             let cfg = &config.header_security; if !config.allow_h2c_upgrade || config.role != crate::conn::H2Role::Server || config.max_concurrent_streams == 0 || raw.len() > cfg.max_head || raw.len() > u16::MAX as usize { return Err(H2cResume::EMPTY); }
             let Ok((line_end, _)) = scan_crlf::<false>(raw, 0, false) else { return Err(H2cResume::EMPTY); }; if line_end < 14 || &raw[line_end - 9..line_end] != b" HTTP/1.1" { return Err(H2cResume::EMPTY); }
             let Some(sp1) = (if raw[3] == b' ' { Some(3) } else { raw[..line_end - 9].iter().position(|&b| b == b' ') }) else { return Err(H2cResume::EMPTY); }; if sp1 + 1 >= line_end - 9 { return Err(H2cResume::EMPTY); }
-            let (method, path) = (&raw[..sp1], &raw[sp1 + 1..line_end - 9]); if !matches!(method, b"GET" | b"POST" | b"HEAD" | b"PUT") || path.is_empty() || path[0] != b'/' || (path.len() > 1 && (path[1] == b'/' || path.len() > cfg.max_target || !is_valid_strict_pchar(path))) { return Err(H2cResume::EMPTY); }
+            let (method, path) = (&raw[..sp1], &raw[sp1 + 1..line_end - 9]); if !matches!(method, b"GET" | b"POST" | b"HEAD" | b"PUT") || path.is_empty() || path[0] != b'/' || path.len() > cfg.max_target || (path.len() > 1 && (path[1] == b'/' || !is_valid_strict_pchar(path))) { return Err(H2cResume::EMPTY); }
             let (mut kept, mut kept_count, mut te_mask, mut count, mut pos) = ([(0u16, 0u16, 0u16, 0u16); 8], 0usize, 0u8, 0usize, line_end + 2);
             let (mut host_pair, mut settings_span, mut has_settings, mut priority_val, mut has_conn, mut has_upg, mut total_bytes, mut list_size) = ((0u16, 0u16, 0u16, 0u16), (0u16, 0u16), false, None::<&'a [u8]>, false, false, 0usize, 0usize);
             macro_rules! bail_h2c { ($done:expr) => { return Err(H2cResume { pos: pos as u16, line_end: line_end as u16, sp1: sp1 as u16, count: count as u16, kept, host_pair, settings_span, kept_count: kept_count as u8, flags: u8::from(has_conn) | (u8::from(has_upg) << 1) | (u8::from($done) << 2) | (u8::from(has_settings) << 3) }) }; }
@@ -443,6 +443,7 @@ impl H2Connection {
             (conn.remote_max_concurrent_streams, conn.remote_initial_window_size, conn.remote_max_frame_size, conn.remote_max_header_list_size, conn.last_remote_stream_id) = (f.mcs, f.iws, f.mfs, f.mhls, 1);
             let (method, prio) = (if f.method == b"HEAD" { RequestMethod::Head } else { RequestMethod::Other }, if let Some(pv) = f.priority_val { StreamPriority::parse_or_default(pv) } else { StreamPriority::DEFAULT });
             conn.streams.insert_first(StreamEntry::new_fast(1, conn.active_initial_window_size, f.iws, StreamInit { state: StreamState::HalfClosedRemote, expected: None, out_expected: None, headers_received: true, local_headers_sent: false, method, priority: prio }));
+            if f.iws > 0 { conn.queues.note_lazy_writable(0, 1, prio.urgency); }
             Ok((conn, head, f.consumed)) }
         #[cold] #[inline(never)] fn from_h2c_upgrade_slow(config: H2Config, raw: &[u8], resume: H2cResume) -> Result<(Self, H2RequestHead, usize), H2Error> {
             ensure!(config.allow_h2c_upgrade, H2Error::H2cUpgradeDisabled); let max_frame_size = config.max_frame_size.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE);
@@ -547,23 +548,31 @@ impl H2Connection {
             if let Some(v) = acked.max_header_list_size { (self.config.max_header_list_size, self.active_max_header_list_size) = (v, v.max(self.max_pending(|p| p.max_header_list_size))); }
             if let Some((_, _, iws)) = acked.initial_window_size { let d = (iws as i64) - (self.active_initial_window_size as i64); (self.config.initial_window_size, self.active_initial_window_size) = (iws, iws); let _ = self.streams.try_for_each_mut(|e| { e.recv_window = ((e.recv_window as i64) + d) as i32; Ok(()) }); } Ok(())
         }
-        #[cold] #[inline(never)] fn handle_parse_error(&mut self, buf: &[u8], err: H2Error) -> H2Error { self.last_consumed_frame_len = 0; if !err.is_stream_error() { return err; } let Ok(hdr) = FrameHeader::decode(buf) else { return err }; if self.config.require_preface && !self.has_flag(F_REM_SETTINGS_RECV) { return H2Error::ProtocolError; } else if self.continuation.is_some() { return H2Error::ContinuationRequired; } else if !self.is_known_stream(hdr.stream_id) { return H2Error::ProtocolError; } self.last_consumed_frame_len = (FRAME_HEADER_LEN as u32) + hdr.length; self.remove_stream(hdr.stream_id); self.record_stream_error(hdr.stream_id, err) }
+        #[cold] #[inline(never)] fn handle_parse_error_raw(&mut self, raw: &RawHeader, err: H2Error) -> H2Error {
+            self.last_consumed_frame_len = 0; if !err.is_stream_error() { return err; }
+            if self.config.require_preface && !self.has_flag(F_REM_SETTINGS_RECV) { return H2Error::ProtocolError; } else if self.continuation.is_some() { return H2Error::ContinuationRequired; } else if !self.is_known_stream(raw.sid) { return H2Error::ProtocolError; } self.last_consumed_frame_len = (FRAME_HEADER_LEN as u32) + raw.length(); self.remove_stream(raw.sid); self.record_stream_error(raw.sid, err)
+        }
+        #[cold] #[inline(never)] fn feed_frame_incomplete(&mut self) -> H2Error { self.last_consumed_frame_len = 0; if self.config.require_preface && self.config.role == H2Role::Server && !self.has_flag(F_PREFACE_RECV) { H2Error::InvalidPreface } else { H2Error::Incomplete } }
         #[inline(always)] fn finish_frame<'a>(&mut self, sid: u32, consumed: usize, res: Result<H2Event<'a>, H2Error>) -> Result<(H2Event<'a>, usize), H2Error> { match res { Ok(ev) => Ok((ev, consumed)), Err(e) => Err(if e.is_stream_error() { self.record_stream_error(sid, e) } else { e }) } }
-        #[doc = "Parses and processes a single HTTP/2 frame from `buf`, returning `(H2Event, bytes_consumed)` and recording [`Self::last_consumed_frame_len`]."] #[inline(always)] pub fn feed_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
+        #[inline(always)] fn feed_frame_raw<'a>(&mut self, raw: RawHeader, rest: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
             if self.last_stream_error.is_some() { self.last_stream_error = None; }
-            if self.has_flag(F_FAST_READY) && let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
-                let raw = decode_raw_header(hdr_bytes); let len = raw.length as usize;
-                if len <= (self.active_max_frame_size as usize).min(rest.len()) && raw.ty <= 1 && ((raw.sid == 0) as u8 | (raw.flags & (FrameFlags::PADDED | (raw.ty << 5)))) == 0 {
+            if self.has_flag(F_FAST_READY) {
+                let (len, ty) = (raw.length() as usize, raw.ty());
+                if len <= (self.active_max_frame_size as usize).min(rest.len()) && ty <= 1 && ((raw.sid == 0) as u8 | (raw.flags & (FrameFlags::PADDED | (ty << 5)))) == 0 {
                     let (payload, consumed) = (&rest[..len], FRAME_HEADER_LEN + len); self.last_consumed_frame_len = consumed as u32;
-                    let r = if raw.ty == 0 { self.handle_data(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, payload, len as i32, 0) } else { self.handle_headers(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, (raw.flags & FrameFlags::END_HEADERS) != 0, payload) };
+                    let r = if ty == 0 { self.handle_data(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, payload, len as i32, 0) } else { self.handle_headers(raw.sid, (raw.flags & FrameFlags::END_STREAM) != 0, (raw.flags & FrameFlags::END_HEADERS) != 0, payload) };
                     return self.finish_frame(raw.sid, consumed, r);
                 }
             }
-            self.feed_frame_slow(buf)
+            self.feed_frame_slow_raw(&raw, rest)
         }
-        #[cold] #[inline(never)] fn feed_frame_slow<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
+        #[doc = "Parses and processes a single HTTP/2 frame from `buf`, returning `(H2Event, bytes_consumed)` and recording [`Self::last_consumed_frame_len`]."] #[inline(always)] pub fn feed_frame<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
+            if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() { self.feed_frame_raw(decode_raw_header(hdr_bytes), rest) }
+            else { if self.last_stream_error.is_some() { self.last_stream_error = None; } Err(self.feed_frame_incomplete()) }
+        }
+        #[cold] #[inline(never)] fn feed_frame_slow_raw<'a>(&mut self, raw: &RawHeader, rest: &'a [u8]) -> Result<(H2Event<'a>, usize), H2Error> {
             if self.config.require_preface && self.config.role == H2Role::Server && !self.has_flag(F_PREFACE_RECV) { self.last_consumed_frame_len = 0; return Err(H2Error::InvalidPreface); }
-            let (frame, consumed) = match parse_frame_for_conn(buf, self.active_max_frame_size) { Ok(v) => v, Err(err) => return Err(self.handle_parse_error(buf, err)) };
+            let (frame, consumed) = match parse_frame_for_conn_raw(*raw, rest, self.active_max_frame_size) { Ok(v) => v, Err(err) => return Err(self.handle_parse_error_raw(raw, err)) };
             if self.config.require_preface && !self.has_flag(F_REM_SETTINGS_RECV) && !matches!(frame, Frame::Settings { ack: false, .. }) { self.last_consumed_frame_len = 0; return Err(H2Error::ProtocolError); }
             if let Some(cont) = &self.continuation && !matches!(frame, Frame::Continuation { stream_id, .. } if stream_id == cont.stream_id) { self.last_consumed_frame_len = 0; return Err(H2Error::ContinuationRequired); }
             self.last_consumed_frame_len = consumed as u32; let mut frame_sid = 0u32;
@@ -573,7 +582,7 @@ impl H2Connection {
         #[doc = "Parses and processes a single HTTP/2 frame from `buf`, returning `Err((error, consumed))` on failure so callers can advance past stream-scoped errors."] #[inline] pub fn feed_frame_with_consumed<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), (H2Error, usize)> { self.feed_frame(buf).map_err(|err| (err, self.last_consumed_frame_len as usize)) }
         #[cold] #[inline(never)] fn emit_pending_reply(&mut self, reply: PendingReply, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { match reply { PendingReply::SettingsAck => encode_frame(&Frame::Settings { ack: true, payload: &[] }, out), PendingReply::PingAck(opaque_data) => encode_frame(&Frame::Ping { ack: true, opaque_data }, out), PendingReply::RstStream(stream_id, error_code) => encode_frame(&Frame::RstStream { stream_id, error_code }, out), PendingReply::GoAway(last_stream_id, error_code) => self.send_goaway(last_stream_id, error_code, &[], out), PendingReply::ConnWindowUpdate => self.release_capacity_inner(0, 0, 0, out) } }
         #[cold] #[inline(never)] fn flush_pending_reply(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, FeedError> { let Some(reply) = self.cold.as_deref().and_then(|c| c.pending_reply) else { return Ok(0) }; let w = self.emit_pending_reply(reply, out).map_err(|error| FeedError { error, consumed: 0, written: 0 })?; if let Some(c) = self.cold.as_deref_mut() { c.pending_reply = None; } Ok(w) }
-        #[cold] #[inline(never)] fn precheck_reply_capacity(&self, buf: &[u8], out: &mut (impl ByteSink + ?Sized)) -> bool { if out.is_unbounded() || self.continuation.is_some() || (self.config.require_preface && self.config.role == H2Role::Server && !self.has_flag(F_PREFACE_RECV)) { return true; } let Some((hdr, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() else { return true }; let raw = decode_raw_header(hdr); if (raw.length as usize) > rest.len() { return true; } let need = match raw.ty { 0 if raw.length > 0 && raw.sid != 0 && self.streams.get(raw.sid).is_none() && (self.is_goaway_refused(raw.sid) || self.is_locally_reset(raw.sid)) => 13, 4 if (raw.flags & FrameFlags::ACK) == 0 => 9, 6 if (raw.flags & FrameFlags::ACK) == 0 => 17, 5 => 13, _ => return true }; sink_has_capacity(out, need) }
+        #[cold] #[inline(never)] fn precheck_reply_capacity_raw(&self, raw: &RawHeader, rest_len: usize, out: &mut (impl ByteSink + ?Sized)) -> bool { if out.is_unbounded() || self.continuation.is_some() || (self.config.require_preface && self.config.role == H2Role::Server && !self.has_flag(F_PREFACE_RECV)) { return true; } let length = raw.length(); if (length as usize) > rest_len { return true; } let need = match raw.ty() { 0 if length > 0 && raw.sid != 0 && self.streams.get(raw.sid).is_none() && (self.is_goaway_refused(raw.sid) || self.is_locally_reset(raw.sid)) => 13, 4 if (raw.flags & FrameFlags::ACK) == 0 => 9, 6 if (raw.flags & FrameFlags::ACK) == 0 => 17, 5 => 13, _ => return true }; sink_has_capacity(out, need) }
         #[cold] #[inline(never)] fn auto_bdp_on_event(&mut self, event: &H2Event<'_>, out: &mut (impl ByteSink + ?Sized)) -> usize {
             let max_win = self.config.bdp_max_window_size; if max_win <= self.config.initial_connection_window_size { return 0; }
             match *event {
@@ -587,8 +596,12 @@ impl H2Connection {
         }
         #[doc = "Transactionally processes a single HTTP/2 frame from `buf` and emits mandatory RFC 9113 replies (`SETTINGS ACK`, `PING ACK`, `RST_STREAM`, `GOAWAY`, ignored `DATA` connection `WINDOW_UPDATE`, and optional automatic BDP probes/updates) atomically into `out`."] #[inline] pub fn feed_frame_into<'a>(&mut self, buf: &'a [u8], out: &mut (impl ByteSink + ?Sized)) -> Result<FeedOutcome<'a>, FeedError> {
             let prev_w = if self.cold.as_deref().is_some_and(|c| c.pending_reply.is_some()) { self.flush_pending_reply(out)? } else { 0 };
-            if !out.is_unbounded() && !self.precheck_reply_capacity(buf, out) { return Err(FeedError { error: H2Error::BufferTooSmall, consumed: 0, written: prev_w }); }
-            match self.feed_frame_with_consumed(buf) {
+            let res = if let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() {
+                let raw = decode_raw_header(hdr_bytes);
+                if !out.is_unbounded() && !self.precheck_reply_capacity_raw(&raw, rest.len(), out) { return Err(FeedError { error: H2Error::BufferTooSmall, consumed: 0, written: prev_w }); }
+                self.feed_frame_raw(raw, rest).map_err(|err| (err, self.last_consumed_frame_len as usize))
+            } else { if self.last_stream_error.is_some() { self.last_stream_error = None; } Err((self.feed_frame_incomplete(), 0)) };
+            match res {
                 Ok((event, consumed)) => {
                     let reply = match event { H2Event::Settings { ack: false } => Some(PendingReply::SettingsAck), H2Event::Ping { ack: false, opaque_data } => Some(PendingReply::PingAck(opaque_data)), H2Event::PushPromiseCancelled { promised_stream_id, .. } => Some(PendingReply::RstStream(promised_stream_id, ErrorCode::Cancel)), H2Event::Ignored { frame_type: FrameType::Data, .. } if self.pending_conn_release > 0 => Some(PendingReply::ConnWindowUpdate), _ => None };
                     let mut written = prev_w; if let Some(r) = reply { match self.emit_pending_reply(r, out) { Ok(w) => written += w, Err(error) => { if error == H2Error::BufferTooSmall { self.cold_mut().pending_reply = Some(r); } return Err(FeedError { error, consumed, written }); } } }
