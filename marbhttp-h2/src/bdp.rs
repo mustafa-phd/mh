@@ -12,10 +12,10 @@ compact_items! {
         #[inline] pub(crate) const fn is_in_flight(&self) -> bool { self.ping_in_flight }
         #[inline] pub(crate) const fn last_rtt_us(&self) -> Option<u64> { self.last_rtt_us }
     }
-    #[derive(Clone, Copy, Debug)] pub(crate) struct ConnWindowSnapshot { pub(crate) current_target: u32, pub(crate) announced: bool, pub(crate) active_window: u32, pub(crate) recv_window: i64 }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct ConnWindowSnapshot { pub(crate) current_target: u32, pub(crate) announced: bool, pub(crate) active_window: u32, pub(crate) recv_window: i32 }
     #[derive(Clone, Copy, Debug)] pub(crate) struct ConnWindowPlan { pub(crate) clamped: u32, pub(crate) increment: u32 }
     #[inline] pub(crate) fn compute_bdp_target(bytes: u64, cur: u32, cap: u32) -> Option<u32> { (bytes >= (cur as u64).saturating_mul(2) / 3 && cur < cap).then(|| bytes.saturating_mul(2).max((cur as u64).saturating_mul(2)).min(cap as u64) as u32) }
-    #[inline] pub(crate) fn plan_conn_window_update(target: u32, s: ConnWindowSnapshot) -> ConnWindowPlan { let clamped = target.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE); let max_inc = (MAX_WINDOW_SIZE as i64 - s.recv_window).max(0) as u32; let increment = if !s.announced { (clamped - DEFAULT_INITIAL_WINDOW_SIZE).min(max_inc) } else if clamped > s.active_window { (clamped - s.active_window).min(max_inc) } else { 0 }; ConnWindowPlan { clamped, increment } }
+    #[inline] pub(crate) fn plan_conn_window_update(target: u32, s: ConnWindowSnapshot) -> ConnWindowPlan { let clamped = target.clamp(DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE); let max_inc = (MAX_WINDOW_SIZE as i32 - s.recv_window).max(0) as u32; let increment = if !s.announced { (clamped - DEFAULT_INITIAL_WINDOW_SIZE).min(max_inc) } else if clamped > s.active_window { (clamped - s.active_window).min(max_inc) } else { 0 }; ConnWindowPlan { clamped, increment } }
     #[cold] #[inline(never)] pub(crate) fn clamp_stream_window_target(desired: u32, base_iws: u32, active_iws: u32, table: &mut StreamTable) -> u32 {
         let (clamped, pending_delta, mut max_w, mut min_w, mut has_active) = (desired.min(MAX_WINDOW_SIZE), (base_iws as i64) - (active_iws as i64), i64::MIN, i64::MAX, false);
         let _ = table.try_for_each_mut(|e| { let w = (e.recv_window as i64) + pending_delta; (max_w, min_w, has_active) = (max_w.max(w), min_w.min(w), true); Ok(()) });

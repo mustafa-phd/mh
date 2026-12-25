@@ -9,31 +9,18 @@
 //! assert_eq!((map.get(KnownHeader::Host), map.get(b"x-trace")), (Some(b"example.com".as_slice()), Some(b"a".as_slice())));
 //! ```
 
-use alloc::{vec, vec::Vec};
-
 use crate::{
     arena::{find_empty_slot, IntrusiveLink, IntrusiveList, KeyTable, INTMAP_EMPTY},
     classify_known_header, compact_items, ensure, impl_default, read_le_u32, read_le_u64, tchar_name_valid_no_us, value_control_free, Header, KnownHeader, ParseError, SecureError, Span,
 };
-
-const NONE: u32 = u32::MAX;
-
-/// Key accepted by [`HeaderMap`] lookup and mutation methods ([`KnownHeader`] or ASCII byte/string slices).
-pub trait HeaderKey {
-    /// Returns the raw header name bytes (preserving caller casing).
-    fn as_bytes(&self) -> &[u8];
-    /// Returns the matching [`KnownHeader`] if this key is one of the 65 standard headers.
-    fn known(&self) -> Option<KnownHeader> {
-        classify_known_header(self.as_bytes())
-    }
-}
-
+use alloc::{vec, vec::Vec};
 compact_items! {
+    const NONE: u32 = u32::MAX;
+    #[doc = "Key accepted by [`HeaderMap`] lookup and mutation methods ([`KnownHeader`] or ASCII byte/string slices)."]
+    pub trait HeaderKey { #[doc = "Returns the raw header name bytes (preserving caller casing)."] fn as_bytes(&self) -> &[u8]; #[doc = "Returns the matching [`KnownHeader`] if this key is one of the 65 standard headers."] fn known(&self) -> Option<KnownHeader> { classify_known_header(self.as_bytes()) } }
     impl HeaderKey for KnownHeader { #[inline(always)] fn as_bytes(&self) -> &[u8] { KnownHeader::as_bytes(*self) } #[inline(always)] fn known(&self) -> Option<KnownHeader> { Some(*self) } }
     impl HeaderKey for &KnownHeader { #[inline(always)] fn as_bytes(&self) -> &[u8] { KnownHeader::as_bytes(**self) } #[inline(always)] fn known(&self) -> Option<KnownHeader> { Some(**self) } }
-    impl HeaderKey for &[u8] { #[inline(always)] fn as_bytes(&self) -> &[u8] { self } }
-    impl HeaderKey for &str { #[inline(always)] fn as_bytes(&self) -> &[u8] { str::as_bytes(self) } }
-    impl<const N: usize> HeaderKey for &[u8; N] { #[inline(always)] fn as_bytes(&self) -> &[u8] { self.as_slice() } }
+    impl HeaderKey for &[u8] { #[inline(always)] fn as_bytes(&self) -> &[u8] { self } } impl HeaderKey for &str { #[inline(always)] fn as_bytes(&self) -> &[u8] { str::as_bytes(self) } } impl<const N: usize> HeaderKey for &[u8; N] { #[inline(always)] fn as_bytes(&self) -> &[u8] { self.as_slice() } }
     #[inline(always)] const fn wymix(a: u64, b: u64) -> u64 { let r = (a as u128).wrapping_mul(b as u128); (r as u64) ^ ((r >> 64) as u64) }
     #[inline(always)] fn hash_name_ci(name: &[u8], seed: u64) -> u64 {
         const K0: u64 = 0xa076_1d64_78bd_642f; const K1: u64 = 0xe703_7ed1_a0b4_28db; const LOWER: u64 = 0x2020_2020_2020_2020; let (len, mut h) = (name.len(), seed ^ K0);
@@ -70,12 +57,12 @@ compact_items! {
                     ensure!(self.buf.len().checked_add(n.len()).and_then(|s| s.checked_add(v.len())).is_some_and(|s| s <= u32::MAX as usize), SecureError::TooLarge);
                     self.push_validated(known, n, v, false); Ok(()) });
                 if res.is_err() { self.clear(); } return res;
-            } let (mut add_bytes, mut has_us) = (0usize, false); for h in headers {
-                let (n, v, _, us) = Self::validate_hdr_span(buf, h)?; has_us |= us;
+            } let (mut add_bytes, mut has_us, mut known_cache) = (0usize, false, [None::<KnownHeader>; 64]); for (i, h) in headers.iter().enumerate() {
+                let (n, v, kn, us) = Self::validate_hdr_span(buf, h)?; has_us |= us; if i < 64 { known_cache[i] = kn; }
                 add_bytes = add_bytes.checked_add(n.len()).and_then(|s| s.checked_add(v.len())).ok_or(SecureError::TooLarge)?; }
             ensure!(self.buf.len().checked_add(add_bytes).is_some_and(|n| n <= u32::MAX as usize) && self.entries.len().checked_add(headers.len()).is_some_and(|n| n < NONE as usize), SecureError::TooLarge);
             self.buf.reserve(add_bytes); self.entries.reserve(headers.len()); self.may_have_underscore |= has_us;
-            for h in headers { let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf)); self.push_validated(classify_known_header(n), n, v, false); } Ok(()) }
+            for (i, h) in headers.iter().enumerate() { let (n, v) = (h.name.as_slice(buf), h.value.as_slice(buf)); self.push_validated(if i < 64 { known_cache[i] } else { classify_known_header(n) }, n, v, false); } Ok(()) }
         #[doc = "Returns the total number of header entries (including multi-value occurrences)."] #[inline(always)] pub const fn len(&self) -> usize { self.len }
         #[doc = "Returns `true` if this map contains no header entries."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
         #[inline(always)] pub(crate) const fn may_have_underscore(&self) -> bool { self.may_have_underscore }
@@ -112,17 +99,16 @@ compact_items! {
             else { let i = self.entries.len() as u32; let link = self.order.link_tail(i, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order)); self.entries.push(Slot { name: name_span, value: value_span, order: link, next_same: NONE, is_head }); i };
             self.len += 1; self.wire_bytes += name_span.len as usize + value.len() + 4; idx }
         #[inline] fn alloc_entry(&mut self, name: &[u8], value: &[u8], is_head: bool) -> u32 { self.buf.reserve(name.len() + value.len()); let noff = self.buf.len() as u32; self.buf.extend_from_slice(name); self.alloc_slot(Span { off: noff, len: name.len() as u32 }, value, is_head) }
+        #[inline] fn chain_mut(&mut self, loc: EntryLoc) -> &mut (u32, u32) { match loc { EntryLoc::Known(kh) => &mut self.known[kh.index()], EntryLoc::Custom(s) => &mut self.custom_chains[s] } }
+        #[inline] fn link_into_chain(&mut self, loc: EntryLoc, idx: u32, tail: u32, replace: bool) { if replace { *self.chain_mut(loc) = (idx, idx); } else { (self.entries[tail as usize].next_same, self.chain_mut(loc).1) = (idx, idx); } }
         fn push_validated(&mut self, known: Option<KnownHeader>, name: &[u8], value: &[u8], replace: bool) -> (bool, u32) {
-            if let Some(kh) = known {
-                let (k, (head, tail)) = (kh.index(), self.known[kh.index()]); let existed = head != NONE; if replace && existed { self.unlink_chain(head); }
-                let is_head = replace || !existed; let idx = self.alloc_entry(name, value, is_head);
-                if !is_head { (self.entries[tail as usize].next_same, self.known[k].1) = (idx, idx); } else { self.known[k] = (idx, idx); } return (existed, idx);
-            } let h = hash_name_ci(name, self.custom_table.ensure_seed());
-            let (slot, existed) = match self.custom_table.probe_insert_by(h, |s| self.entries[self.custom_chains[s].0 as usize].name.as_slice(&self.buf).eq_ignore_ascii_case(name)) {
-                Some(found) => found, None => { self.grow_custom(); (find_empty_slot(&self.custom_table.keys, self.custom_table.seed, h), false) }
-            }; if replace && existed { self.unlink_chain(self.custom_chains[slot].0); } let is_head = replace || !existed; let idx = self.alloc_entry(name, value, is_head);
-            if !existed { (self.custom_table.keys[slot], self.custom_chains[slot], self.custom_table.len) = (h, (idx, idx), self.custom_table.len + 1); }
-            else if replace { self.custom_chains[slot] = (idx, idx); } else { let tail = self.custom_chains[slot].1; (self.entries[tail as usize].next_same, self.custom_chains[slot].1) = (idx, idx); } (existed, idx) }
+            let (loc, existed) = if let Some(kh) = known { (EntryLoc::Known(kh), self.known[kh.index()].0 != NONE) } else {
+                let h = hash_name_ci(name, self.custom_table.ensure_seed());
+                let (slot, ex) = match self.custom_table.probe_insert_by(h, |s| self.entries[self.custom_chains[s].0 as usize].name.as_slice(&self.buf).eq_ignore_ascii_case(name)) {
+                    Some(found) => found, None => { self.grow_custom(); (find_empty_slot(&self.custom_table.keys, self.custom_table.seed, h), false) } };
+                if !ex { (self.custom_table.keys[slot], self.custom_table.len) = (h, self.custom_table.len + 1); } (EntryLoc::Custom(slot), ex)
+            }; let (head, tail) = *self.chain_mut(loc); if replace && existed { self.unlink_chain(head); }
+            let is_head = replace || !existed; let idx = self.alloc_entry(name, value, is_head); self.link_into_chain(loc, idx, tail, is_head); (existed, idx) }
         #[inline] fn mutate<K: HeaderKey>(&mut self, name: K, value: &[u8], replace: bool) -> Result<(bool, u32), SecureError> {
             let (known, raw_name) = (name.known(), name.as_bytes()); let mut has_us = false;
             if known.is_none() { ensure!(!raw_name.is_empty(), SecureError::MalformedHeaderName); has_us = tchar_name_valid_no_us(raw_name)?; }
@@ -146,8 +132,8 @@ compact_items! {
         #[doc = "Returns an iterator over all values associated with this entry."] #[inline] pub fn get_all(&self) -> HeaderMapValues<'_> { HeaderMapValues { map: self.map, cur: self.chain().0 } }
         #[inline] fn mutate_val(&mut self, value: &[u8], replace: bool) -> Result<(), SecureError> {
             ensure!(value_control_free(value), SecureError::MalformedHeaderValue); ensure!(self.map.buf.len().checked_add(value.len()).is_some_and(|n| n <= u32::MAX as usize), SecureError::TooLarge); ensure!(self.map.free_head != NONE || self.map.entries.len() < NONE as usize, SecureError::TooLarge);
-            let (head, tail) = self.chain(); let name_span = self.map.entries[head as usize].name; if replace { self.map.unlink_chain(head); } let idx = self.map.alloc_slot(name_span, value, replace);
-            match self.loc { EntryLoc::Known(kh) => if replace { self.map.known[kh.index()] = (idx, idx); } else { (self.map.entries[tail as usize].next_same, self.map.known[kh.index()].1) = (idx, idx); }, EntryLoc::Custom(s) => if replace { self.map.custom_chains[s] = (idx, idx); } else { (self.map.entries[tail as usize].next_same, self.map.custom_chains[s].1) = (idx, idx); } } Ok(()) }
+            let (head, tail) = self.chain(); let name_span = self.map.entries[head as usize].name; if replace { self.map.unlink_chain(head); }
+            let idx = self.map.alloc_slot(name_span, value, replace); self.map.link_into_chain(self.loc, idx, tail, replace); Ok(()) }
         #[doc = "Replaces all values for this entry with `value`, preserving the original header name."] #[inline] pub fn insert(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.mutate_val(value.as_ref(), true) }
         #[doc = "Appends `value` to this entry's values."] #[inline] pub fn append(&mut self, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.mutate_val(value.as_ref(), false) }
         #[doc = "Removes all values associated with this entry from the map."] #[inline] pub fn remove(self) -> bool { self.map.remove_loc(self.loc) } }
@@ -155,15 +141,13 @@ compact_items! {
         #[doc = "Returns a reference to the key that would be inserted."] #[inline] pub const fn key(&self) -> &K { &self.key }
         #[inline] fn insert_and_get(self, value: &[u8]) -> Result<&'a [u8], SecureError> { let (_, idx) = self.map.mutate(self.key, value, false)?; Ok(self.map.entries[idx as usize].value.as_slice(&self.map.buf)) }
         #[doc = "Inserts `(key, value)` into the map, validating both name and value."] #[inline] pub fn insert(self, value: impl AsRef<[u8]>) -> Result<(), SecureError> { self.map.mutate(self.key, value.as_ref(), false)?; Ok(()) } }
+    macro_rules! impl_order_iter { ($ty:ident, $item:ty, |$e:ident, $buf:ident| $proj:expr) => {
+        impl<'a> Iterator for $ty<'a> { type Item = $item; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == NONE { return None; } let ($e, $buf) = (self.map.entries[self.cur as usize], &self.map.buf); (self.cur, self.rem) = ($e.order.next, self.rem - 1); Some($proj) } #[inline(always)] fn size_hint(&self) -> (usize, Option<usize>) { (self.rem, Some(self.rem)) } }
+        impl ExactSizeIterator for $ty<'_> { #[inline(always)] fn len(&self) -> usize { self.rem } } impl core::iter::FusedIterator for $ty<'_> {}
+    }; }
     impl<'a> IntoIterator for &'a HeaderMap { type Item = (&'a [u8], &'a [u8]); type IntoIter = HeaderMapIter<'a>; #[inline] fn into_iter(self) -> Self::IntoIter { self.iter() } }
-    impl<'a> Iterator for HeaderMapIter<'a> { type Item = (&'a [u8], &'a [u8]); #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == NONE { return None; } let e = self.map.entries[self.cur as usize]; (self.cur, self.rem) = (e.order.next, self.rem - 1); Some((e.name.as_slice(&self.map.buf), e.value.as_slice(&self.map.buf))) } #[inline(always)] fn size_hint(&self) -> (usize, Option<usize>) { (self.rem, Some(self.rem)) } }
-    impl ExactSizeIterator for HeaderMapIter<'_> { #[inline(always)] fn len(&self) -> usize { self.rem } }
-    impl core::iter::FusedIterator for HeaderMapIter<'_> {}
-    impl<'a> Iterator for HeaderMapValues<'a> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == NONE { return None; } let e = self.map.entries[self.cur as usize]; self.cur = e.next_same; Some(e.value.as_slice(&self.map.buf)) } }
-    impl core::iter::FusedIterator for HeaderMapValues<'_> {}
-    impl<'a> Iterator for HeaderMapKeys<'a> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { while self.cur != NONE { let e = self.map.entries[self.cur as usize]; self.cur = e.order.next; if e.is_head { return Some(e.name.as_slice(&self.map.buf)); } } None } }
-    impl core::iter::FusedIterator for HeaderMapKeys<'_> {}
-    impl<'a> Iterator for HeaderMapAllValues<'a> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == NONE { return None; } let e = self.map.entries[self.cur as usize]; (self.cur, self.rem) = (e.order.next, self.rem - 1); Some(e.value.as_slice(&self.map.buf)) } #[inline(always)] fn size_hint(&self) -> (usize, Option<usize>) { (self.rem, Some(self.rem)) } }
-    impl ExactSizeIterator for HeaderMapAllValues<'_> { #[inline(always)] fn len(&self) -> usize { self.rem } }
-    impl core::iter::FusedIterator for HeaderMapAllValues<'_> {}
+    impl_order_iter!(HeaderMapIter, (&'a [u8], &'a [u8]), |e, buf| (e.name.as_slice(buf), e.value.as_slice(buf)));
+    impl_order_iter!(HeaderMapAllValues, &'a [u8], |e, buf| e.value.as_slice(buf));
+    impl<'a> Iterator for HeaderMapValues<'a> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.cur == NONE { return None; } let e = self.map.entries[self.cur as usize]; self.cur = e.next_same; Some(e.value.as_slice(&self.map.buf)) } } impl core::iter::FusedIterator for HeaderMapValues<'_> {}
+    impl<'a> Iterator for HeaderMapKeys<'a> { type Item = &'a [u8]; #[inline] fn next(&mut self) -> Option<Self::Item> { while self.cur != NONE { let e = self.map.entries[self.cur as usize]; self.cur = e.order.next; if e.is_head { return Some(e.name.as_slice(&self.map.buf)); } } None } } impl core::iter::FusedIterator for HeaderMapKeys<'_> {}
 }

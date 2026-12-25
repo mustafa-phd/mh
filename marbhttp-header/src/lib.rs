@@ -77,12 +77,9 @@ def_items! {
                 $(#[doc = $doc] pub const $c: Self = Self($v);)*
                 #[doc = "Validates and constructs a [`StatusCode`] if `code` is in `100..=599`."] #[inline] pub const fn from_u16(code: u16) -> Option<Self> { if code >= 100 && code <= 599 { Some(Self(code)) } else { None } }
                 #[doc = "Parses a 3-digit ASCII HTTP status code (`100..=599`)."] #[inline] pub const fn from_bytes(b: &[u8]) -> Option<Self> { if b.len() != 3 { return None; } let (d0, d1, d2) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'), b[2].wrapping_sub(b'0')); if d0 <= 9 && d1 <= 9 && d2 <= 9 { Self::from_u16((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16)) } else { None } }
-                #[doc = "Returns the numeric status code (`100..=599`)."] #[inline] pub const fn as_u16(self) -> u16 { self.0 }
-                #[doc = "Returns `true` for `1xx` informational status codes."] #[inline] pub const fn is_informational(self) -> bool { self.0 < 200 }
-                #[doc = "Returns `true` for `2xx` success status codes."] #[inline] pub const fn is_success(self) -> bool { self.0 >= 200 && self.0 < 300 }
-                #[doc = "Returns `true` for `3xx` redirection status codes."] #[inline] pub const fn is_redirection(self) -> bool { self.0 >= 300 && self.0 < 400 }
-                #[doc = "Returns `true` for `4xx` client error status codes."] #[inline] pub const fn is_client_error(self) -> bool { self.0 >= 400 && self.0 < 500 }
-                #[doc = "Returns `true` for `5xx` server error status codes."] #[inline] pub const fn is_server_error(self) -> bool { self.0 >= 500 }
+                #[doc = "Returns the numeric status code (`100..=599`)."] #[inline] pub const fn as_u16(self) -> u16 { self.0 } #[doc = "Returns `true` for `1xx` informational status codes."] #[inline] pub const fn is_informational(self) -> bool { self.0 < 200 }
+                #[doc = "Returns `true` for `2xx` success status codes."] #[inline] pub const fn is_success(self) -> bool { self.0 >= 200 && self.0 < 300 } #[doc = "Returns `true` for `3xx` redirection status codes."] #[inline] pub const fn is_redirection(self) -> bool { self.0 >= 300 && self.0 < 400 }
+                #[doc = "Returns `true` for `4xx` client error status codes."] #[inline] pub const fn is_client_error(self) -> bool { self.0 >= 400 && self.0 < 500 } #[doc = "Returns `true` for `5xx` server error status codes."] #[inline] pub const fn is_server_error(self) -> bool { self.0 >= 500 }
                 #[doc = "Returns the canonical IANA/RFC 9110 reason phrase for common status codes."] #[inline] pub const fn canonical_reason(self) -> Option<&'static str> { let r = marbhttp_header_secure::canonical_reason(self.0); if r.is_empty() { None } else { Some(r) } }
             } }; }
     def_status_consts!(
@@ -127,12 +124,9 @@ def_items! {
                 #[doc = "Parses an HTTP/1.x response into uninitialized header storage using this configuration."] pub fn parse_response_with_uninit_headers<'h, 'b>(&self, resp: &mut Response<'h, 'b>, buf: &'b [u8], h: &'h mut [MaybeUninit<Header<'b>>]) -> Result<usize> { resp.parse_uninit_cfg(buf, &span::SpanConfig::from(self), h) }
             } }; }
     def_parser_config!(
-        allow_spaces_after_header_name_in_responses / with_allow_spaces_after_header_name_in_responses / spaces_after_header_name_in_responses_are_allowed,
-        allow_obsolete_multiline_headers_in_responses / with_allow_obsolete_multiline_headers_in_responses / obsolete_multiline_headers_in_responses_are_allowed,
-        allow_multiple_spaces_in_request_line_delimiters / with_allow_multiple_spaces_in_request_line_delimiters / multiple_spaces_in_request_line_delimiters_are_allowed,
-        allow_multiple_spaces_in_response_status_delimiters / with_allow_multiple_spaces_in_response_status_delimiters / multiple_spaces_in_response_status_delimiters_are_allowed,
-        allow_space_before_first_header_name / with_allow_space_before_first_header_name / space_before_first_header_name_is_allowed,
-        ignore_invalid_headers_in_responses / with_ignore_invalid_headers_in_responses / invalid_headers_in_responses_are_ignored,
+        allow_spaces_after_header_name_in_responses / with_allow_spaces_after_header_name_in_responses / spaces_after_header_name_in_responses_are_allowed, allow_obsolete_multiline_headers_in_responses / with_allow_obsolete_multiline_headers_in_responses / obsolete_multiline_headers_in_responses_are_allowed,
+        allow_multiple_spaces_in_request_line_delimiters / with_allow_multiple_spaces_in_request_line_delimiters / multiple_spaces_in_request_line_delimiters_are_allowed, allow_multiple_spaces_in_response_status_delimiters / with_allow_multiple_spaces_in_response_status_delimiters / multiple_spaces_in_response_status_delimiters_are_allowed,
+        allow_space_before_first_header_name / with_allow_space_before_first_header_name / space_before_first_header_name_is_allowed, ignore_invalid_headers_in_responses / with_ignore_invalid_headers_in_responses / invalid_headers_in_responses_are_ignored,
         ignore_invalid_headers_in_requests / with_ignore_invalid_headers_in_requests / invalid_headers_in_requests_are_ignored,
     );
     macro_rules! def_strict_msg {
@@ -237,13 +231,13 @@ pub mod range {
         pub enum ContentRange { #[doc = "Satisfied byte range: `bytes <start>-<end>/<complete_len|*>` (`206 Partial Content`)."] Bytes { #[doc = "Inclusive start byte offset."] start: u64, #[doc = "Inclusive end byte offset."] end: u64, #[doc = "Complete representation length, or `None` for `*`."] complete_len: Option<u64> }, #[doc = "Unsatisfied range: `bytes */<complete_len>` (`416 Range Not Satisfiable`)."] Unsatisfied { #[doc = "Complete representation length."] complete_len: u64 } }
         #[doc = "Parsed RFC 9110 §13.1.5 `If-Range` header value (strong entity-tag or HTTP-date)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum IfRange<'a> { #[doc = "Strong entity-tag (`\"...\"`)."] EntityTag(&'a [u8]), #[doc = "Raw HTTP-date value (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)."] HttpDate(&'a [u8]) }
-        pub(crate) const DEC_PAIRS_128: [[u8; 2]; 128] = { let (mut t, mut i) = ([*b"00"; 128], 0usize); while i < 100 { t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]; i += 1; } t };
+        pub(crate) const DEC_PAIRS_100: [[u8; 2]; 100] = { let (mut t, mut i) = ([*b"00"; 100], 0usize); while i < 100 { t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]; i += 1; } t };
         #[inline(always)] fn dec_len(v: u64) -> usize { marbhttp_header_secure::_swar::u64_dec_len(v) as usize }
         #[inline(always)] unsafe fn write_u64_dec_ptr(mut v: u64, out: *mut u8, mut k: usize) {
             // SAFETY: caller guarantees `out..out.add(dec_len(v_init))` is writable; `k >= 2` while `v >= 100`.
             unsafe {
-                while v >= 100 { let p = DEC_PAIRS_128[((v % 100) as usize) & 127]; v /= 100; k -= 2; core::ptr::copy_nonoverlapping(p.as_ptr(), out.add(k), 2); }
-                if v >= 10 { core::ptr::copy_nonoverlapping(DEC_PAIRS_128[(v as usize) & 127].as_ptr(), out, 2); } else { *out = b'0' + v as u8; } } }
+                while v >= 100 { let p = DEC_PAIRS_100[(v % 100) as usize]; v /= 100; k -= 2; core::ptr::copy_nonoverlapping(p.as_ptr(), out.add(k), 2); }
+                if v >= 10 { core::ptr::copy_nonoverlapping(DEC_PAIRS_100[v as usize].as_ptr(), out, 2); } else { *out = b'0' + v as u8; } } }
         #[inline(always)] pub(crate) fn write_u64_dec(v: u64, dst: &mut [u8]) -> Option<usize> {
             let n = dec_len(v); if dst.len() < n { return None; }
             // SAFETY: `dst.len() >= n == dec_len(v)`, so `dst.as_mut_ptr()..dst.as_mut_ptr().add(n)` is valid for writes.
@@ -402,9 +396,9 @@ pub mod cond {
         #[doc = "Converts this UTC date/time to signed Unix timestamp seconds since `1970-01-01T00:00:00Z` in O(1)."] #[inline] pub fn to_unix_secs(self) -> i64 { let (era, doe) = civil_era_doe(self.year, self.month, self.day); ((era as i64) * 146_097 + (doe as i64) - 865_565) * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64 }
         #[inline(always)] fn is_valid(self) -> bool { self.year <= 9999 && (1..=12).contains(&self.month) && self.day >= 1 && (self.day <= 28 || self.day <= days_in_month(self.year, self.month)) && self.hour <= 23 && self.minute <= 59 && self.second <= 60 }
         #[doc = "Formats this date as a canonical 29-byte RFC 9110 `IMF-fixdate` into `buf`, returning `None` if `buf.len() < 29` or any field is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-            if !self.is_valid() { return None; } let (out, pairs) = (buf.first_chunk_mut::<29>()?, &crate::range::DEC_PAIRS_128);
+            if !self.is_valid() { return None; } let (out, pairs) = (buf.first_chunk_mut::<29>()?, &crate::range::DEC_PAIRS_100);
             let (day4, mon4) = (DAYS_4[((civil_era_doe(self.year, self.month, self.day).1 + 3) % 7) as usize & 7], MONTHS_4[((self.month - 1) as usize) & 15]);
-            let (d, y_hi, y_lo, h, m, s) = (pairs[(self.day as usize) & 127], pairs[((self.year / 100) as usize) & 127], pairs[((self.year % 100) as usize) & 127], pairs[(self.hour as usize) & 127], pairs[(self.minute as usize) & 127], pairs[(self.second as usize) & 127]);
+            let (d, y_hi, y_lo, h, m, s) = (pairs[self.day as usize], pairs[(self.year / 100) as usize], pairs[(self.year % 100) as usize], pairs[self.hour as usize], pairs[self.minute as usize], pairs[self.second as usize]);
             *out = [day4[0], day4[1], day4[2], day4[3], b' ', d[0], d[1], b' ', mon4[0], mon4[1], mon4[2], mon4[3], y_hi[0], y_hi[1], y_lo[0], y_lo[1], b' ', h[0], h[1], b':', m[0], m[1], b':', s[0], s[1], b' ', b'G', b'M', b'T'];
             // SAFETY: `out` contains only ASCII day/month names, decimal digits, spaces, colons, and " GMT".
             Some(unsafe { crate::simd::ascii_str_unchecked(out) }) } }
@@ -446,11 +440,8 @@ pub mod cond {
         #[doc = "RFC 9110 §8.8.3.2 weak comparison: opaque-tags are byte-equal regardless of weakness."] #[inline(always)] pub fn weak_eq(&self, other: &Self) -> bool { self.tag == other.tag }
         #[doc = "Encodes this `ETag` (`\"tag\"` or `W/\"tag\"`) into `dst` without allocation, returning `None` if `dst` is too small or `self.tag` contains invalid `etagc` bytes."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
             if crate::simd::find_etag_stop(self.tag, 0).is_some() { return None; }
-            let (pfx_len, tlen) = (if self.weak { 3usize } else { 1usize }, self.tag.len());
-            let total = tlen.checked_add(pfx_len + 1)?; if dst.len() < total { return None; }
-            // SAFETY: `dst.len() >= total == pfx_len + tlen + 1`.
-            unsafe { let p = dst.as_mut_ptr(); if self.weak { *p = b'W'; *p.add(1) = b'/'; *p.add(2) = b'"'; } else { *p = b'"'; } let d = p.add(pfx_len); if tlen < 16 { for k in 0..tlen { *d.add(k) = *self.tag.as_ptr().add(k); } } else { core::ptr::copy_nonoverlapping(self.tag.as_ptr(), d, tlen); } *p.add(total - 1) = b'"'; }
-            Some(total) } }
+            let pfx: &[u8] = if self.weak { b"W/\"" } else { b"\"" }; let total = self.tag.len().checked_add(pfx.len() + 1)?;
+            let out = dst.get_mut(..total)?; out[..pfx.len()].copy_from_slice(pfx); out[pfx.len()..total - 1].copy_from_slice(self.tag); out[total - 1] = b'"'; Some(total) } }
     impl fmt::Display for EntityTag<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.tag.len() <= 124 { let mut buf = [0u8; 128]; let n = self.format_into(&mut buf).ok_or(fmt::Error)?; return f.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| fmt::Error)?); }
         if crate::simd::find_etag_stop(self.tag, 0).is_some() { return Err(fmt::Error); }
@@ -471,12 +462,11 @@ pub mod cond {
     impl core::iter::FusedIterator for EntityTagListIter<'_> {}
     #[doc = "Parses a comma-separated list of entity-tags (excluding `*`) into a zero-allocation iterator."] #[inline] pub fn parse_etag_list(input: &[u8]) -> EntityTagListIter<'_> { EntityTagListIter { rest: input, done: false } }
     #[inline(never)] fn eval_etag_precond(header: &[u8], current: Option<&EntityTag<'_>>, strong: bool) -> Result<bool, CondError> {
-        let b = trim_ows(header); let len = b.len(); ensure!(len != 0, CondError::InvalidETag);
-        if len == 1 && b[0] == b'*' { return Ok(if strong { current.is_some() } else { current.is_none() }); }
-        let (mut i, mut saw_any, mut matched) = (0usize, false, false); loop {
-            i = crate::skip_ows_sep(b, i, b','); if i == len { break; } let (et, next_i) = parse_etag_from(b, i)?; saw_any = true;
+        let b = trim_ows(header); ensure!(!b.is_empty(), CondError::InvalidETag);
+        if b == b"*" { return Ok(if strong { current.is_some() } else { current.is_none() }); }
+        let (mut saw_any, mut matched) = (false, false); for res in parse_etag_list(b) {
+            let et = res?; saw_any = true;
             if !matched && let Some(cur) = current && (!strong || (!cur.weak && !et.weak)) && cur.tag == et.tag { matched = true; }
-            i = crate::skip_ows(b, next_i); if i == len { break; } ensure!(b[i] == b',', CondError::InvalidETag); i += 1;
         } ensure!(saw_any, CondError::InvalidETag); Ok(if strong { matched } else { !matched }) }
     #[doc = "Evaluates RFC 9110 §13.1.1 `If-Match` precondition against `current` (`Ok(true)` = proceed, `Ok(false)` = `412`)."] #[inline] pub fn if_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> { eval_etag_precond(header, current, true) }
     #[doc = "Evaluates RFC 9110 §13.1.2 `If-None-Match` precondition against `current` (`Ok(true)` = proceed, `Ok(false)` = `304`/`412`)."] #[inline] pub fn if_none_match(header: &[u8], current: Option<&EntityTag<'_>>) -> Result<bool, CondError> { eval_etag_precond(header, current, false) }
@@ -523,11 +513,7 @@ pub mod cond {
     #[doc = "Parses an RFC 9111 §5.1 `Age` delta-seconds header value, clamping overflow to `u32::MAX`."] #[inline] pub fn parse_age(input: &[u8]) -> Result<u32, CondError> { parse_delta_seconds(trim_ows(input)).ok_or(CondError::InvalidAge) }
     #[doc = "Formats an RFC 9111 §5.1 `Age` delta-seconds value into `dst` without allocation."] #[inline] pub fn format_age_into(age: u32, dst: &mut [u8]) -> Option<usize> { crate::range::write_u64_dec(age as u64, dst) }
     #[doc = "Compact, zero-allocation parsed RFC 9111 §5.2 `Cache-Control` directives."] #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-    pub struct CacheControl {
-        flags: u16, #[doc = "`max-age=<delta-seconds>` directive."] pub max_age: Option<u32>, #[doc = "`s-maxage=<delta-seconds>` directive."] pub s_maxage: Option<u32>,
-        #[doc = "Optional `<delta-seconds>` argument to `max-stale` (use [`Self::has_max_stale`] to detect bare `max-stale`)."] pub max_stale: Option<u32>,
-        #[doc = "`min-fresh=<delta-seconds>` directive."] pub min_fresh: Option<u32>, #[doc = "`stale-while-revalidate=<delta-seconds>` directive (RFC 5861)."] pub stale_while_revalidate: Option<u32>,
-        #[doc = "`stale-if-error=<delta-seconds>` directive (RFC 5861)."] pub stale_if_error: Option<u32>, }
+    pub struct CacheControl { flags: u16, #[doc = "`max-age=<delta-seconds>` directive."] pub max_age: Option<u32>, #[doc = "`s-maxage=<delta-seconds>` directive."] pub s_maxage: Option<u32>, #[doc = "Optional `<delta-seconds>` argument to `max-stale` (use [`Self::has_max_stale`] to detect bare `max-stale`)."] pub max_stale: Option<u32>, #[doc = "`min-fresh=<delta-seconds>` directive."] pub min_fresh: Option<u32>, #[doc = "`stale-while-revalidate=<delta-seconds>` directive (RFC 5861)."] pub stale_while_revalidate: Option<u32>, #[doc = "`stale-if-error=<delta-seconds>` directive (RFC 5861)."] pub stale_if_error: Option<u32> }
     macro_rules! cc_flag_fns {
         ($($doc:literal, $fn:ident / $with:ident => $bit:ident = $val:expr),* $(,)?) => {
             $(const $bit: u16 = $val;)*
@@ -537,10 +523,8 @@ pub mod cond {
                 #[doc = "Consuming builder setter for the corresponding `Cache-Control` flag directive."] #[inline(always)] pub const fn $with(mut self, value: bool) -> Self { if value { self.flags |= $bit; } else { self.flags &= !$bit; } self })*
                 #[doc = "Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present)."] #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
                 #[doc = "Formats these `Cache-Control` directives into `dst` without allocation, returning `None` if `dst` is too small."] #[inline] pub fn format_into(&self, dst: &mut [u8]) -> Option<usize> {
-                    let (mut pos, cap, dp) = (0usize, dst.len(), dst.as_mut_ptr());
-                    macro_rules! push_tok { ($tok:expr) => {{ let tok: &[u8] = $tok; let sep = if pos > 0 { 2usize } else { 0usize }; if cap - pos < sep + tok.len() { return None; }
-                        // SAFETY: `pos + sep + tok.len() <= cap == dst.len()`.
-                        unsafe { if sep > 0 { *dp.add(pos) = b','; *dp.add(pos + 1) = b' '; pos += 2; } let d = dp.add(pos); for k in 0..tok.len() { *d.add(k) = *tok.as_ptr().add(k); } } pos += tok.len(); }}; }
+                    let mut pos = 0usize;
+                    macro_rules! push_tok { ($tok:expr) => {{ let tok: &[u8] = $tok; if pos > 0 { dst.get_mut(pos..pos + 2)?.copy_from_slice(b", "); pos += 2; } dst.get_mut(pos..pos + tok.len())?.copy_from_slice(tok); pos += tok.len(); }}; }
                     if self.flags != 0 { for (bit, name) in [(CC_PUBLIC, b"public".as_slice()), (CC_PRIVATE, b"private"), (CC_NO_CACHE, b"no-cache"), (CC_NO_STORE, b"no-store"), (CC_NO_TRANSFORM, b"no-transform"), (CC_ONLY_IF_CACHED, b"only-if-cached"), (CC_MUST_REVALIDATE, b"must-revalidate"), (CC_PROXY_REVALIDATE, b"proxy-revalidate"), (CC_IMMUTABLE, b"immutable"), (CC_MUST_UNDERSTAND, b"must-understand")] { if (self.flags & bit) != 0 { push_tok!(name); } } }
                     if let Some(v) = self.max_stale { push_tok!(b"max-stale="); pos += crate::range::write_u64_dec(v as u64, &mut dst[pos..])?; } else if self.has_max_stale() { push_tok!(b"max-stale"); }
                     for (val, pfx) in [(self.max_age, b"max-age=".as_slice()), (self.s_maxage, b"s-maxage="), (self.min_fresh, b"min-fresh="), (self.stale_while_revalidate, b"stale-while-revalidate="), (self.stale_if_error, b"stale-if-error=")] { if let Some(v) = val { push_tok!(pfx); pos += crate::range::write_u64_dec(v as u64, &mut dst[pos..])?; } }
@@ -606,16 +590,14 @@ pub mod uri {
     crate::def_items! {
         #[cold] #[inline(never)] fn parse_target_slow(buf: &[u8], span: Span, br: bool) -> Result<ParsedTarget, SecureError> { marbhttp_header_secure::uri::parse_target_with_browser(buf, span, br) }
         #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32) -> Option<ParsedTarget> { let pq = if ps.len() == 1 { Some(PathAndQuery { path: Span { off, len: 1 }, query: None }) } else if ps[1] == b'/' { None } else { crate::simd::scan_pq_tail_sse2(ps, off) }; pq.map(|pq| ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) }) }
-        #[inline(always)] fn parse_target_non_origin_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { #[cfg(target_arch = "x86_64")] if !bytes.is_empty() && let Some(t) = crate::simd::parse_target_abs_sse2(bytes, 0) { return Ok(t); } parse_target_slow(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }, false) }
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."] #[inline] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> { #[cfg(target_arch = "x86_64")] if let Some(ps) = span.get(buf) && !ps.is_empty() { if ps[0] == b'/' { if let Some(t) = parse_origin_fast(ps, span.off) { return Ok(t); } } else if let Some(t) = crate::simd::parse_target_abs_sse2(ps, span.off) { return Ok(t); } } parse_target_slow(buf, span, allow_browser_target) }
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` using strict RFC 3986 character rules."] #[inline] pub fn parse_target(buf: &[u8], span: Span) -> Result<ParsedTarget, SecureError> { parse_target_with_browser(buf, span, false) }
-        #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline(always)] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { if !bytes.is_empty() && bytes[0] == b'/' { #[cfg(target_arch = "x86_64")] if let Some(t) = parse_origin_fast(bytes, 0) { return Ok(t); } return parse_target_slow(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }, false); } parse_target_non_origin_bytes(bytes) }
+        #[doc = "Convenience wrapper around [`parse_target`] for a standalone byte slice (`off = 0`)."] #[inline(always)] pub fn parse_target_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> { parse_target(bytes, Span { off: 0, len: u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)? }) }
         crate::def_err_enum!(#[doc = "Errors returned by [`percent_decode`] and [`normalize_path`]."] pub enum PathNormError { Empty => "empty URI path", InvalidPath => "invalid URI path", InvalidPercentEncoding => "invalid percent-encoding", EmbeddedNul => "embedded NUL byte in URI path", BufferTooSmall => "output buffer too small for normalized path", PathTraversal => "URI path traversal above root", PathTooDeep => "URI path exceeds maximum normalization depth" });
         #[doc = "Result of zero-copy URI path normalization or percent-decoding."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub enum NormalizedPath<'a> { #[doc = "Input was already clean/normalized and is borrowed zero-copy."] Borrowed(&'a [u8]), #[doc = "Input was decoded and/or normalized into the caller-supplied output buffer."] Normalized(&'a [u8]) }
         impl<'a> NormalizedPath<'a> { #[doc = "Returns the resulting path byte slice."] #[inline(always)] pub const fn as_bytes(&self) -> &'a [u8] { match *self { Self::Borrowed(b) | Self::Normalized(b) => b } } #[doc = "Returns `true` if the fast path returned a zero-copy borrow of the original input."] #[inline(always)] pub const fn is_borrowed(&self) -> bool { matches!(*self, Self::Borrowed(_)) } }
         #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."] #[inline] pub fn is_clean_path(path: &[u8]) -> bool { marbhttp_header_secure::uri::_is_clean_path(path) }
-        #[inline(always)] fn map_decoded<'a>(res: Result<Decoded<'a>, UriNormalizeError>, out: &'a [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            match res.map_err(|e| match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep, _ => PathNormError::InvalidPath })? { Decoded::Borrowed(s) => Ok(NormalizedPath::Borrowed(s)), Decoded::Written(n) => Ok(NormalizedPath::Normalized(&out[..n])) } }
+        #[inline(always)] fn map_decoded<'a>(res: Result<Decoded<'a>, UriNormalizeError>, out: &'a [u8]) -> Result<NormalizedPath<'a>, PathNormError> { match res.map_err(|e| match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep, _ => PathNormError::InvalidPath })? { Decoded::Borrowed(s) => Ok(NormalizedPath::Borrowed(s)), Decoded::Written(n) => Ok(NormalizedPath::Normalized(&out[..n])) } }
         #[doc = "Percent-decodes `input` with a zero-copy fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."] #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> { map_decoded(marbhttp_header_secure::uri::percent_decode(input, &mut SliceSink::new(out)), out) }
         #[doc = "Percent-decodes and normalizes an origin-form URI path (`/`-prefixed) with a zero-copy fast path."] #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> { crate::ensure!(!input.is_empty(), PathNormError::Empty); crate::ensure!(input[0] == b'/', PathNormError::InvalidPath); map_decoded(marbhttp_header_secure::uri::normalize_path(input, &mut SliceSink::new(out)), out) }
     }
