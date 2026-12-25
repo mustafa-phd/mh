@@ -1,6 +1,6 @@
 use marbhttp_h2::{
-    encode_frame, encode_settings, parse_frame, validate_h2_request, ErrorCode, Frame, FrameType, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder, PriorityScheduler,
-    Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
+    encode_frame, encode_settings, parse_frame, validate_h2_request, ByteSink, ErrorCode, ErrorScope, Frame, FrameType, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder,
+    PriorityScheduler, Setting, SettingId, SliceSink, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
@@ -258,4 +258,47 @@ fn p2_automatic_bdp_window_scaling_in_feed_frame_into() {
     assert!(o_ack.written >= 13, "expected automatic connection WINDOW_UPDATE on BDP PING ACK");
     assert!(server.config().initial_connection_window_size > 65_535);
     assert_eq!(server.last_rtt_us(), Some(20_000));
+}
+
+#[test]
+fn p1_finish_feed_into_err_preserves_conn_and_stream_errors_on_bounded_sink() {
+    let mut server = H2Connection::new(H2Config::new());
+    let mut enc = HpackEncoder::new(0);
+    let mut ok_blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/ok")], &mut ok_blk);
+    let mut out = Vec::new();
+    server.feed_frame_into(&enc_f(&Frame::Headers { stream_id: 1, end_stream: true, end_headers: true, priority: None, header_block: &ok_blk, pad_len: 0 }), &mut out).unwrap();
+
+    // 1. Stream error on bounded SliceSink too small for 13-byte RST_STREAM preserves ForbiddenHeader and queues reply.
+    let mut bad_blk = Vec::new();
+    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/bad"), (b"connection", b"keep-alive")], &mut bad_blk);
+    let bad_hdr = enc_f(&Frame::Headers { stream_id: 3, end_stream: true, end_headers: true, priority: None, header_block: &bad_blk, pad_len: 0 });
+    let mut small = [0u8; 8];
+    let mut small_sink = SliceSink::new(&mut small);
+    let stream_fe = server.feed_frame_into(&bad_hdr, &mut small_sink).unwrap_err();
+    assert_eq!(stream_fe.error, H2Error::ForbiddenHeader);
+    assert!(stream_fe.error.is_stream_error());
+    assert_eq!(stream_fe.error.scope(), ErrorScope::Stream);
+    assert_eq!((stream_fe.consumed, stream_fe.written, small_sink.len()), (bad_hdr.len(), 0, 0));
+
+    let mut exact13 = [0u8; 13];
+    let mut flush13 = SliceSink::new(&mut exact13);
+    let flushed_rst = server.feed_frame_into(&[], &mut flush13).unwrap_err();
+    assert_eq!((flushed_rst.error, flushed_rst.consumed, flushed_rst.written), (H2Error::Incomplete, 0, 13));
+    assert_eq!(parse_frame(flush13.as_slice(), MIN_MAX_FRAME_SIZE).unwrap().0, Frame::RstStream { stream_id: 3, error_code: ErrorCode::ProtocolError });
+
+    // 2. Connection error (WINDOW_UPDATE increment == 0 on stream 0) on bounded SliceSink too small for 17-byte GOAWAY preserves ProtocolError and is_connection_error().
+    let bad_wu = [0u8, 0, 4, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut small_sink2 = SliceSink::new(&mut small);
+    let conn_fe = server.feed_frame_into(&bad_wu, &mut small_sink2).unwrap_err();
+    assert_eq!(conn_fe.error, H2Error::ProtocolError);
+    assert!(conn_fe.error.is_connection_error());
+    assert_eq!(conn_fe.error.scope(), ErrorScope::Connection);
+    assert_eq!((conn_fe.written, small_sink2.len()), (0, 0));
+
+    let mut exact17 = [0u8; 17];
+    let mut flush17 = SliceSink::new(&mut exact17);
+    let flushed_goaway = server.feed_frame_into(&[], &mut flush17).unwrap_err();
+    assert_eq!((flushed_goaway.error, flushed_goaway.consumed, flushed_goaway.written), (H2Error::Incomplete, 0, 17));
+    assert_eq!(parse_frame(flush17.as_slice(), MIN_MAX_FRAME_SIZE).unwrap().0, Frame::GoAway { last_stream_id: 3, error_code: ErrorCode::ProtocolError, debug_data: &[] });
 }
