@@ -17,7 +17,7 @@ compact_items! {
     #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState {
         pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>,
         pub(crate) promised_pushes: IntSet, pub(crate) cancelled_pushes: IntSet, pub(crate) opened_push_ids: IntSet,
-        pub(crate) push_streams: IntMap<PushStreamState>,
+        pub(crate) push_streams: IntMap<PushStreamState>, pub(crate) push_priorities: PriorityTable,
         pub(crate) wt_sessions: IntSet, pub(crate) wt_pending_client_sessions: IntSet,
         pub(crate) wt_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64>,
     }
