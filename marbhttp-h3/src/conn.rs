@@ -3,8 +3,8 @@
 
 compact_items! {
     use alloc::{boxed::Box, vec::Vec};
-    use marbhttp_header_secure::{binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, BodyTracker, ValidationProvenance}, host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, Header as SpanHeader, SecureConfig, SecureError, SliceSink, Span};
-    use crate::{conn_state::{BlockedStreamMeta, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, ST_AWAIT_FINAL, ST_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV}, error::{H3Error, H3ErrorCode}, frame::{decode_h3_datagram, decode_webtransport_bidi_header, encode_h3_frame, encode_h3_origin, encode_h3_settings, parse_h3_frame, parse_h3_request_frame, Capsule, CapsuleReader, H3Frame, H3FrameType, H3OriginIter, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType}, qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY}, quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy}, validate::{validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, validate_req_raw, validate_resp_raw, validate_trl_raw, H3RequestHead, H3ResponseHead, RequestMethod}, varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT}};
+    use marbhttp_header_secure::{binary_http::{expected_response_body_len, is_forbidden_regular, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, parse_status, validate_outbound_request, validate_outbound_response, validate_outbound_trailers, BodyTracker}, host_valid, is_forbidden_trailer_name, parse_content_length, ByteSink, SecureConfig, SecureError, SliceSink, TE_TOKEN_CHARS};
+    use crate::{conn_state::{BlockedStreamMeta, ExtConnState, PushStreamState, RequestStreamState, StreamRegistry, ST_AWAIT_FINAL, ST_CONNECT, ST_TRAILERS_PEND, ST_TRAILERS_RECV}, error::{H3Error, H3ErrorCode}, frame::{decode_h3_datagram, decode_webtransport_bidi_header, encode_h3_frame, encode_h3_origin, encode_h3_settings, parse_h3_frame, parse_h3_request_frame, Capsule, CapsuleReader, H3Frame, H3FrameType, H3OriginIter, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType}, qpack::{encode_decoder_instruction_into, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY}, quic::{EncryptionLevel, QuicLifecycle, ZeroRttPolicy}, validate::{map_bin_err, validate_h3_request, validate_h3_request_with_priority, validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead, RequestMethod}, varint::{decode_varint, encode_varint_vec, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT}};
     pub use crate::transport;
     doc_enum! { /// Endpoint role of an [`H3Connection`] (RFC 9114 §3).
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub enum H3Role { "Server endpoint receiving client requests and sending responses (default)." => #[default] Server; "Client endpoint sending requests and receiving 1xx/final responses." => Client; }
@@ -12,8 +12,8 @@ compact_items! {
 }
 
 macro_rules! define_builder_struct {
-    ($sdoc:literal, $ndoc:literal, pub struct $name:ident { $($field:ident: $ty:ty = $default:expr, $($setter:ident $(($val:expr))?,)? $doc:literal;)* }) => {
-        #[doc = $sdoc] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $name { $(#[doc = $doc] pub $field: $ty,)* }
+    ($sdoc:literal, $ndoc:literal, $(#[$meta:meta])* pub struct $name:ident { $($field:ident: $ty:ty = $default:expr, $($setter:ident $(($val:expr))?,)? $doc:literal;)* }) => {
+        #[doc = $sdoc] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] $(#[$meta])* pub struct $name { $(#[doc = $doc] pub $field: $ty,)* }
         impl $name { #[doc = $ndoc] pub const fn new() -> Self { Self { $($field: $default,)* } } $($(#[doc = $doc] pub const fn $setter(mut self, $field: $ty) -> Self { self.$field = define_builder_struct!(@val $field $(, $val)?); self })?)* }
         impl Default for $name { fn default() -> Self { Self::new() } }
     };
@@ -40,7 +40,7 @@ define_builder_struct! {
 impl H3Config { #[doc = "Creates a strict RFC 9114/9204 HTTP/3 configuration disabling `0-RTT` early data (`ZeroRttPolicy::Disabled`)."] pub const fn strict() -> Self { Self::new().with_zero_rtt_policy(ZeroRttPolicy::Disabled) } #[doc = "Whether to advertise `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`, default `false`); defaults `webtransport_max_sessions` to `64` if still `0`."] pub const fn with_enable_webtransport(mut self, enable_webtransport: bool) -> Self { self.enable_webtransport = enable_webtransport; if enable_webtransport && self.webtransport_max_sessions == 0 { self.webtransport_max_sessions = 64; } self } }
 define_builder_struct! {
     "Peer-advertised HTTP/3 `SETTINGS` values.", "Creates default peer HTTP/3 `SETTINGS` values (`0` / `None` / `false`).",
-    pub struct PeerSettings {
+    #[derive(Hash)] pub struct PeerSettings {
         qpack_max_table_capacity: u64 = 0, with_qpack_max_table_capacity, "Peer `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0x01`)."; max_field_section_size: Option<u64> = None, with_max_field_section_size, "Peer `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`), if advertised.";
         qpack_blocked_streams: u64 = 0, with_qpack_blocked_streams, "Peer `SETTINGS_QPACK_BLOCKED_STREAMS` (`0x07`)."; enable_connect_protocol: bool = false, with_enable_connect_protocol, "Peer `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`, RFC 9220).";
         h3_datagram: bool = false, with_h3_datagram, "Peer `SETTINGS_H3_DATAGRAM` (`0x33`, RFC 9297)."; enable_webtransport: bool = false, with_enable_webtransport, "Peer `SETTINGS_ENABLE_WEBTRANSPORT` (`0x2b603742`)."; webtransport_max_sessions: u64 = 0, with_webtransport_max_sessions, "Peer `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` (`0xc671706a`).";
@@ -234,29 +234,49 @@ compact_items! {
             let cap = self.metadata_cap(); let ext = self.ext_mut(); ext.promised_pushes.insert(push_id, cap); ext.max_received_push_id_plus1 = ext.max_received_push_id_plus1.max(push_id.saturating_add(1)); if is_last { self.finish_request_stream(stream_id)?; } Ok(H3Event::PushPromise { stream_id, push_id, head })
         }
         #[inline] fn cleanup_stream_on_err(&mut self, sid: u64) { if self.streams.has_blocked(sid) { self.reset_request_stream(sid); } else { self.remove_stream(sid); self.streams.clear_request_method(sid); } }
-        #[cold] #[inline(never)] fn check_outbound_headers_slow<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&mut self, stream_id: u64, is_trailers: bool, is_client_req: bool, allow_ext_connect: bool, allow_wt_connect: bool, headers: I) -> Result<(Option<RequestMethod>, Option<u64>, bool), H3Error> {
-            let z = Span { off: 0, len: 0 }; let (mut stack_h, mut n_h, mut heap_h) = ([SpanHeader { name: z, value: z }; 64], 0usize, Vec::new());
-            self.hdr_enc_buf.clear();
-            for (k, v) in headers {
-                let noff = self.hdr_enc_buf.len() as u32; self.hdr_enc_buf.extend_from_slice(k);
-                let voff = self.hdr_enc_buf.len() as u32; self.hdr_enc_buf.extend_from_slice(v);
-                let sh = SpanHeader { name: Span { off: noff, len: k.len() as u32 }, value: Span { off: voff, len: v.len() as u32 } };
-                if heap_h.is_empty() && n_h < 64 { stack_h[n_h] = sh; n_h += 1; } else { if heap_h.is_empty() { heap_h.extend_from_slice(&stack_h[..n_h]); } heap_h.push(sh); }
-            }
-            let hdrs: &[SpanHeader] = if heap_h.is_empty() { &stack_h[..n_h] } else { &heap_h };
-            let buf = self.hdr_enc_buf.as_slice();
-            if is_trailers { validate_trl_raw(hdrs, buf, &self.config.header_security)?; Ok((None, None, false)) }
-            else if is_client_req {
-                let cfg = self.config.header_security.with_allow_extended_connect(allow_ext_connect || allow_wt_connect);
-                let (head, _) = validate_req_raw(hdrs, buf, ValidationProvenance::default(), &cfg)?;
-                if !allow_ext_connect && head.protocol.is_some_and(|p| p.as_slice(buf) != b"webtransport") { return Err(H3Error::InvalidPseudoHeader); }
-                let m = match head.method.as_slice(buf) { b"HEAD" => RequestMethod::Head, b"CONNECT" => RequestMethod::Connect, _ => RequestMethod::Other };
-                Ok((Some(m), head.content_length, false))
+        #[cold] #[inline(never)] fn check_outbound_headers_slow<'a, I: Iterator<Item = (&'a [u8], &'a [u8])>>(&self, stream_id: u64, is_trailers: bool, is_client_req: bool, allow_ext_connect: bool, allow_wt_connect: bool, headers: I) -> Result<(Option<RequestMethod>, Option<u64>, bool), H3Error> {
+            let cfg = &self.config.header_security;
+            if is_trailers { validate_outbound_trailers(headers, cfg).map_err(map_bin_err)?; return Ok((None, None, false)); }
+            if is_client_req {
+                let mut iter = headers.peekable();
+                let (mut method, mut scheme, mut authority, mut path, mut protocol, mut has_host) = (None, None, None, None, None, false);
+                while let Some(&(k, v)) = iter.peek() {
+                    if k.first() != Some(&b':') { break; } iter.next();
+                    match k {
+                        b":method" if method.is_none() => method = Some(v), b":scheme" if scheme.is_none() => scheme = Some(v),
+                        b":authority" if authority.is_none() => authority = Some(v), b":path" if path.is_none() => path = Some(v),
+                        b":protocol" if (allow_ext_connect || allow_wt_connect) && protocol.is_none() => protocol = Some(v),
+                        _ => return Err(H3Error::InvalidPseudoHeader),
+                    }
+                }
+                let method = method.ok_or(H3Error::InvalidPseudoHeader)?;
+                let cl = if let Some(proto) = protocol {
+                    bail_if!(proto.len() > cfg.max_value || 7 > cfg.max_value || cfg.max_headers < 5, H3Error::HeaderSecurity(SecureError::TooLarge));
+                    bail_if!(method != b"CONNECT" || authority.is_none() || proto.is_empty() || !proto.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) || (!allow_ext_connect && proto != b"webtransport"), H3Error::InvalidPseudoHeader);
+                    let ext_cfg = cfg.with_max_headers(cfg.max_headers - 1);
+                    let cl = validate_outbound_request(b"GET", scheme, authority, path, iter, &ext_cfg).map_err(map_bin_err)?;
+                    bail_if!(cl.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody)); cl
+                } else {
+                    let cl = validate_outbound_request(method, scheme, authority, path, iter.inspect(|&(k, _)| if k == b"host" { has_host = true; }), cfg).map_err(map_bin_err)?;
+                    if cfg.require_authority_or_host && method != b"CONNECT" && authority.is_none() && !has_host && let Some(s) = scheme && (s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https")) && !(method == b"OPTIONS" && path == Some(b"*".as_slice())) {
+                        return Err(H3Error::HeaderSecurity(SecureError::MissingHost));
+                    }
+                    cl
+                };
+                let m = match method { b"HEAD" => RequestMethod::Head, b"CONNECT" => RequestMethod::Connect, _ => RequestMethod::Other };
+                Ok((Some(m), cl, false))
             } else {
-                let head = validate_resp_raw(hdrs, buf, &self.config.header_security)?;
+                let mut iter = headers;
+                let Some((n0, v0)) = iter.next() else { return Err(H3Error::InvalidPseudoHeader); };
+                bail_if!(n0 != b":status", H3Error::InvalidPseudoHeader);
+                let status = match parse_status(v0) {
+                    Some(c) if 3 <= cfg.max_value => c,
+                    _ => { validate_outbound_trailers(core::iter::once((b"x".as_slice(), v0)), cfg).map_err(map_bin_err)?; return Err(H3Error::InvalidPseudoHeader); }
+                };
+                let cl = validate_outbound_response(status, iter, cfg).map_err(map_bin_err)?;
                 let req_m = self.streams.request_method(stream_id);
-                bail_if!(req_m == RequestMethod::Connect && (200..300).contains(&head.status) && head.content_length.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
-                Ok((None, expected_response_body_len(head.status, head.content_length, req_m), (100..200).contains(&head.status)))
+                bail_if!(req_m == RequestMethod::Connect && (200..300).contains(&status) && cl.is_some(), H3Error::HeaderSecurity(SecureError::UnexpectedBody));
+                Ok((None, expected_response_body_len(status, cl, req_m), (100..200).contains(&status)))
             }
         }
         #[inline] fn check_outbound_headers<'a, I: Iterator<Item = (&'a [u8], &'a [u8])> + Clone>(&mut self, stream_id: u64, is_trailers: bool, headers: I) -> Result<(Option<RequestMethod>, Option<u64>, bool), H3Error> {

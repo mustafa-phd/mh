@@ -139,7 +139,7 @@ pub mod frame {
         #[doc = "Canonical RFC 9218 §4 HTTP Extensible Priority type alias (`u` urgency `0..=7`, `i` incremental delivery)."] pub type H3Priority = marbhttp_header_secure::ExtensiblePriority;
         doc_enum! {
             /// Typed RFC 9114 §7.2 HTTP/3 frame borrowing payload slices directly from input wire bytes.
-            #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum H3Frame<'a> {
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum H3Frame<'a> {
                 "`DATA` (`0x00`) frame." => Data { "Application payload bytes." => payload: &'a [u8] }; "`HEADERS` (`0x01`) frame carrying a QPACK-encoded field section." => Headers { "Encoded QPACK field section bytes." => encoded_field_section: &'a [u8] };
                 "`CANCEL_PUSH` (`0x03`) frame." => CancelPush { "Push ID being cancelled." => push_id: u64 }; "`SETTINGS` (`0x04`) frame." => Settings { "Raw VarInt key-value pairs (iterate with [`H3SettingsIter`])." => payload: &'a [u8] };
                 "`PUSH_PROMISE` (`0x05`) frame." => PushPromise { "Promised push ID." => push_id: u64, "Encoded QPACK field section bytes." => encoded_field_section: &'a [u8] }; "`GOAWAY` (`0x07`) frame." => GoAway { "Highest stream ID (from server) or push ID (from client)." => id: u64 };
@@ -264,18 +264,12 @@ pub mod validate {
         pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
         mod inner {
             marbhttp_header_secure::define_binary_http_validate!("HTTP/3", H3RequestHead, H3ResponseHead, crate::qpack::QpackScratch, crate::error::H3Error, true, false, validate_h3_request_slow, validate_h3_response, validate_h3_trailers, |sc: &crate::qpack::QpackScratch| sc.validation_provenance());
-            #[cold] #[inline(never)] pub(crate) fn validate_req_raw(hdrs: &[marbhttp_header_secure::Header], buf: &[u8], prov: marbhttp_header_secure::binary_http::ValidationProvenance, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> {
-                let h = marbhttp_header_secure::binary_http::validate_request::<true, false>(hdrs, buf, prov, &cfg.with_require_authority_or_host(false)).map_err(map_err)?;
-                if cfg.require_authority_or_host && h.authority.is_none() && h.host.is_none() && let Some(s) = h.scheme.map(|sp| sp.as_slice(buf)) && (s.eq_ignore_ascii_case(b"http") || s.eq_ignore_ascii_case(b"https")) && !(h.method.as_slice(buf) == b"OPTIONS" && h.path.map(|sp| sp.as_slice(buf)) == Some(b"*")) {
-                    return Err(crate::error::H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::MissingHost));
-                }
-                Ok((H3RequestHead::from(h), h.priority))
+            #[cold] #[inline(never)] pub(super) fn validate_with_priority_slow(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> {
+                marbhttp_header_secure::binary_http::validate_request_ex::<true, false, true>(sc.headers(), sc.buffer(), sc.validation_provenance(), cfg).map(|h| (H3RequestHead::from(h), h.priority)).map_err(map_err)
             }
-            #[cold] #[inline(never)] pub(super) fn validate_with_priority_slow(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> { validate_req_raw(sc.headers(), sc.buffer(), sc.validation_provenance(), cfg) }
-            #[cold] #[inline(never)] pub(crate) fn validate_resp_raw(hdrs: &[marbhttp_header_secure::Header], buf: &[u8], cfg: &marbhttp_header_secure::SecureConfig) -> Result<H3ResponseHead, crate::error::H3Error> { marbhttp_header_secure::binary_http::validate_response::<false>(hdrs, buf, marbhttp_header_secure::binary_http::ValidationProvenance::default(), cfg).map(H3ResponseHead::from).map_err(map_err) }
-            #[cold] #[inline(never)] pub(crate) fn validate_trl_raw(hdrs: &[marbhttp_header_secure::Header], buf: &[u8], cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), crate::error::H3Error> { marbhttp_header_secure::binary_http::validate_trailers::<false>(hdrs, buf, marbhttp_header_secure::binary_http::ValidationProvenance::default(), cfg).map_err(map_err) }
+            #[inline] pub(crate) fn map_bin_err(e: marbhttp_header_secure::binary_http::BinaryHttpError) -> crate::error::H3Error { map_err(e) }
         }
-        pub(crate) use inner::{validate_req_raw, validate_resp_raw, validate_trl_raw};
+        pub(crate) use inner::map_bin_err;
         pub use inner::{validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead};
         #[doc = "Validates a decoded HTTP/3 request field section per RFC 9114 §4.3.1 & `marbhttp-header-secure`."] #[inline(always)] pub fn validate_h3_request(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H3RequestHead, crate::error::H3Error> { if let Some((h, _)) = sc.try_fast_request(cfg) { return Ok(H3RequestHead::from(h)); } inner::validate_with_priority_slow(sc, cfg).map(|(h, _)| h) }
         #[inline(always)] pub(crate) fn validate_h3_request_with_priority(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> { if let Some((h, _)) = sc.try_fast_request(cfg) { return Ok((H3RequestHead::from(h), None)); } inner::validate_with_priority_slow(sc, cfg) }

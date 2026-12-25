@@ -16,7 +16,9 @@ features = ["std"]
 
 [features]
 default = ["std"]
+alloc = []
 std = [
+    "alloc",
     "marbhttp-header-secure/std",
 ]
 # Opt-in `tokio-quiche` transport adapter (`TokioQuicheTransport` in `conn::transport`).
