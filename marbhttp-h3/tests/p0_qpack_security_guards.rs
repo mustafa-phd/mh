@@ -1,4 +1,5 @@
 use marbhttp_h3::*;
+use marbhttp_header_secure::SecureConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MockErr {
@@ -460,4 +461,57 @@ fn p1c_uni_and_control_entrypoints_enforce_app_data_level() {
     assert!(drv.open_local_control_stream(&mut tr, 3).unwrap() > 0);
     assert!(drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 2, data: &uni_ctrl, fin: false }, |_, _| {}).is_ok());
     assert!(drv.send_goaway(&mut tr, 0).unwrap() > 0);
+}
+
+fn build_huffman_authority_req_block(authority: &[u8]) -> Vec<u8> {
+    let mut blk = vec![0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0xc0 | 1];
+    // Static name-ref :authority (index 0): 01 N=0 T=1 idx=0 -> 0x50
+    push_prefixed_int(&mut blk, 4, 0x50, 0);
+    // Forced Huffman value (H=1, 7-bit prefix)
+    let mut huff = Vec::new();
+    huffman_encode(authority, &mut huff);
+    push_prefixed_int(&mut blk, 7, 0x80, huff.len());
+    blk.extend_from_slice(&huff);
+    blk
+}
+
+#[test]
+fn p1_huffman_authority_underscore_smuggling_rejected_cold_and_warm() {
+    let sec_cfg = SecureConfig::new();
+    let h3_cfg = H3Config::new();
+    let bad_authorities: &[&[u8]] = &[b"evil_host\r\nX-Injected: 1", b"evil_host\0smuggle", b"user@evil_host"];
+
+    for &bad_auth in bad_authorities {
+        let blk = build_huffman_authority_req_block(bad_auth);
+        let frame = mk_frame(H3Frame::Headers { encoded_field_section: &blk });
+
+        // 1. QpackDecoder + validate_h3_request: cold miss (iter 0) and warm FieldCache hit (iter 1)
+        let mut dec = QpackDecoder::new(0, 0);
+        let mut scratch = QpackScratch::new();
+        for pass in ["cold", "warm"] {
+            assert_eq!(dec.decode_field_section(&blk, &mut scratch, 65_536), Ok(0));
+            assert!(validate_h3_request(&scratch, &sec_cfg).is_err(), "expected forced-Huffman :authority {bad_auth:?} to be rejected on {pass} pass");
+        }
+
+        // 2. H3Connection::feed_request_frame: cold miss (stream 0) and warm FieldCache hit (stream 4)
+        let mut srv = H3Connection::new_established(h3_cfg);
+        for (pass, sid) in [("cold", 0u64), ("warm", 4u64)] {
+            assert!(srv.feed_request_frame(sid, &frame, true).is_err(), "expected feed_request_frame to reject forced-Huffman :authority {bad_auth:?} on {pass} pass");
+        }
+    }
+
+    // Positive control: valid forced-Huffman :authority succeeds on both cold miss and warm hit.
+    let ok_blk = build_huffman_authority_req_block(b"ok.example");
+    let ok_frame = mk_frame(H3Frame::Headers { encoded_field_section: &ok_blk });
+    let mut dec = QpackDecoder::new(0, 0);
+    let mut scratch = QpackScratch::new();
+    for _ in 0..2 {
+        assert_eq!(dec.decode_field_section(&ok_blk, &mut scratch, 65_536), Ok(0));
+        assert!(validate_h3_request(&scratch, &sec_cfg).is_ok());
+    }
+    let mut srv = H3Connection::new_established(h3_cfg);
+    for sid in [0u64, 4u64] {
+        let (ev, _) = srv.feed_request_frame(sid, &ok_frame, true).unwrap();
+        assert!(matches!(ev, H3Event::RequestHeaders { .. }));
+    }
 }
