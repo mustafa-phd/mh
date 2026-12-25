@@ -31,7 +31,7 @@ impl QuicTransport for MockTransport {
         Ok(n)
     }
     fn send_bidi_fin(&mut self, id: u64) -> Result<bool, MockErr> { if self.block_fin { return Ok(false); } self.fin_delivered = true; self.send_bidi_stream(id, &[], true)?; Ok(true) }
-    fn stream_capacity(&self, _id: u64) -> Option<usize> { self.stream_cap }
+    fn stream_capacity(&mut self, _id: u64) -> Option<usize> { self.stream_cap }
     fn send_datagram(&mut self, data: &[u8]) -> Result<usize, MockErr> { self.datagrams.push(data.to_vec()); Ok(data.len()) }
     fn max_datagram_size(&self) -> Option<usize> { self.max_dgram }
     fn close_connection(&mut self, code: H3ErrorCode, _: &[u8]) -> Result<(), MockErr> { self.closed.push(code); Ok(()) }

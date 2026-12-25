@@ -135,7 +135,7 @@ fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mu
 }
 
 #[test] fn bounded_ext_and_pending_wt_bidi_stream_maps() {
-    let cfg = H3Config::new().with_max_uni_streams(2).with_max_concurrent_streams(2);
+    let cfg = H3Config::new().with_max_uni_streams(2).with_max_concurrent_streams(2).with_enable_webtransport(true);
     let mut srv = H3Connection::new_established(cfg); srv.register_webtransport_session(0).unwrap();
     for sid in [2u64, 6] { srv.bind_webtransport_uni_stream(sid, &[0x00]).unwrap(); }
     assert_eq!(srv.bind_webtransport_uni_stream(10, &[0x00]), Err(H3Error::MaxConcurrentStreamsExceeded));
