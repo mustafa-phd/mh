@@ -41,7 +41,7 @@ def_items! {
     #[doc = "Returns an iterator yielding all header value spans matching `name` (ASCII case-insensitive), such as repeated `Set-Cookie` or `Connection` headers."] #[inline] pub fn get_all<'a, 'n>(buf: &'a [u8], head: &LazyHead, name: &'n [u8]) -> LazyHeaderValuesIter<'a, 'n> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         let (pos, end) = if hs < he && he <= buf.len() && !name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n')) { (hs, he) } else { (0, 0) };
-        let pre = if name.is_empty() { (0, 0, 0, 0) } else { let ((a, b), (c, d)) = (crate::simd::fold_byte(name[0]), crate::simd::fold_byte(name[name.len() - 1])); (a, b, c, d) };
+        let pre = if name.is_empty() { (0, 0, 0, 0) } else { crate::simd::name_pre(name) };
         LazyHeaderValuesIter { buf, pos, end, name, pre } }
     #[doc = "Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`]."] pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex { crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     #[cold] #[inline(never)] fn index_headers_swar<'h>(sl: &[u8], hs: usize, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {

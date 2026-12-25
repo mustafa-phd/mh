@@ -84,7 +84,8 @@ compact_items! {
         assert_eq!((n_r, slice_sink.as_slice()), (slice_sink.len(), b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()));
         #[cfg(feature = "alloc")] {
             extern crate alloc; let mut vec_sink = alloc::vec::Vec::new();
-            assert!(vec_sink.is_unbounded() && vec_sink.try_claim_slice(16).is_none() && vec_sink.is_empty());
+            assert!(vec_sink.is_unbounded() && vec_sink.try_claim_slice(16).is_some() && vec_sink.len() == 16);
+            vec_sink.clear();
             let n_req = encode_http1_request_head(b"GET", b"/v1/health", &[(b"Host", b"example.com"), (b"Accept", b"*/*")], &cfg, &mut vec_sink).unwrap();
             assert_eq!((n_req, vec_sink.as_slice()), (vec_sink.len(), b"GET /v1/health HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n".as_slice()));
             vec_sink.clear(); let n_resp = encode_http1_response_head(200, &[(b"X-Pad", &[b'x'; 600]), (b"Content-Length", b"0")], &cfg, &mut vec_sink).unwrap();
@@ -155,5 +156,34 @@ compact_items! {
         tsink.try_extend_from_slice(b"ab").unwrap();
         assert_eq!((encode_params(&[(b"BadKey", BareItem::Integer(1))], &mut sink), BareItem::Token(b"abcdef").encode(&mut tsink), tsink.as_slice()), (Err(SfvError::InvalidKey), Err(SfvError::Overflow), b"ab".as_slice()));
         for err in [SfvError::InvalidSyntax, SfvError::NumberOutOfRange, SfvError::InvalidKey, SfvError::InvalidValue, SfvError::Overflow] { assert!(core::error::Error::source(&err).is_none() && !format!("{err}").is_empty()); }
+    }
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn vec_bytesink_try_claim_slice_and_rollback() {
+        use marbhttp_header_secure::{auth::encode_basic, encode_http1_request_head, huffman, ByteSink, SecureConfig};
+        let mut v = Vec::new();
+        assert_eq!(v.try_claim_slice(0).map(|s| s.len()), Some(0));
+        assert!(v.is_empty());
+        v.try_claim_slice(4).unwrap().copy_from_slice(b"HEAD");
+        v.try_claim_slice(3).unwrap().copy_from_slice(b" / ");
+        assert_eq!(v.as_slice(), b"HEAD / ");
+        assert!(v.try_claim_slice(usize::MAX).is_none());
+        assert_eq!(v.as_slice(), b"HEAD / ");
+        // Transactional rollback on Vec<u8> via public encoders:
+        assert!(encode_basic(b"bad:user", b"pw", &mut v).is_err());
+        assert!(encode_http1_request_head(b"GET", b"/bad\r\n", &[(b"host", b"example.com")], &SecureConfig::default(), &mut v).is_err());
+        assert_eq!(v.as_slice(), b"HEAD / ");
+        let mut enc = Vec::new();
+        let n = encode_http1_request_head(b"GET", b"/v1/items", &[(b"host", b"example.com"), (b"accept", b"application/json")], &SecureConfig::default(), &mut enc).unwrap();
+        assert_eq!(n, enc.len());
+        assert_eq!(enc, b"GET /v1/items HTTP/1.1\r\nhost: example.com\r\naccept: application/json\r\n\r\n");
+        let mut auth_out = Vec::new();
+        let an = encode_basic(b"aladdin", b"opensesame", &mut auth_out).unwrap();
+        assert_eq!((an, auth_out.as_slice()), (auth_out.len(), b"Basic YWxhZGRpbjpvcGVuc2VzYW1l".as_slice()));
+        let mut huff = Vec::new();
+        huffman::huffman_encode_into(b"www.example.com", &mut huff).unwrap();
+        let mut dec = Vec::new();
+        huffman::huffman_decode(&huff, &mut dec, 64).unwrap();
+        assert_eq!(dec, b"www.example.com");
     }
 }

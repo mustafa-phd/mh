@@ -5,8 +5,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mustafa-phd/mh"
 documentation = "https://docs.rs/marbhttp-header"
 readme = "README.md"
-description = "marbhttp-header: HTTP/1.x head parser with SIMD tiers and offset-based headers."
-keywords = ["http", "parser", "no_std"]
+description = "marbhttp-header: SIMD-accelerated HTTP/1.x head parser with offset-based spans, range/conditional/media/URI codecs, and secure validation."
+keywords = ["http", "parser", "simd", "no_std", "security"]
 categories = ["network-programming", "no-std", "parser-implementations", "web-programming"]
 edition = "2024"
 # MSRV 1.89: the AVX512 intrinsics used by the SIMD tiers and lazy

@@ -509,4 +509,5 @@ compact_items! {
     #[doc = "Fast SWAR check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."] #[doc(hidden)] #[inline] pub fn _is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && matches!(scan_path_swar::<true>(path, false), Ok((None, _))) }
     #[doc = "Normalizes an RFC 3986 URI path into a caller-supplied stack slice `buf`, returning `path` zero-copy on the fast path."] #[inline] pub fn normalize_path_slice<'a>(path: &'a [u8], buf: &'a mut [u8]) -> Result<&'a [u8], UriNormalizeError> { decoded_to_slice(path, buf, normalize_path) }
     #[doc = "Normalizes an RFC 3986 URI path, returning [`Cow::Borrowed`] zero-copy when no `%` is present or [`Cow::Owned`] when rewritten."] #[cfg(feature = "alloc")] #[inline] pub fn normalize_path_cow(path: &[u8]) -> Result<Cow<'_, [u8]>, UriNormalizeError> { decoded_to_cow(path, normalize_path) }
+    #[inline] pub(crate) fn parse_authority_no_empty_port(s: &[u8]) -> Option<Authority> { (!s.is_empty() && s.last() != Some(&b':')).then(|| parse_authority_bytes(s).ok()).flatten() }
 }

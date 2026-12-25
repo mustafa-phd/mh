@@ -39,6 +39,7 @@ compact_items! {
         #[inline(always)] fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> { self.push(byte); Ok(()) }
         #[inline(always)] fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), SinkOverflow> { self.extend_from_slice(bytes); Ok(()) }
         #[inline(always)] fn try_extend_zeros(&mut self, count: usize) -> Result<(), SinkOverflow> { self.resize(self.len() + count, 0); Ok(()) }
+        #[inline(always)] fn try_claim_slice(&mut self, len: usize) -> Option<&mut [u8]> { let s = self.len(); let e = s.checked_add(len)?; self.try_reserve(len).ok()?; self.resize(e, 0); Some(&mut self[s..e]) }
         #[inline(always)] fn reserve(&mut self, additional: usize) { self.reserve(additional); }
         #[inline(always)] fn is_unbounded(&self) -> bool { true }
         #[inline(always)] fn len(&self) -> usize { self.len() }

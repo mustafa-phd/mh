@@ -7,22 +7,9 @@ use crate::{
     SEC_FIRST_BYTE, SEC_FIRST_MASK_M1,
 };
 
-/// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
-#[doc(hidden)]
-#[derive(Clone, Debug)]
-pub struct FramingState {
-    error: Option<SecureError>,
-    pub(crate) flags: u32,
-    max_name: u32,
-    max_value: u32,
-    max_target: u32,
-    max_cl: u64,
-    cl_value: u64,
-    host_span: Span,
-    upgrade_span: Span,
-}
-
 compact_items! {
+    /// Incremental framing validator shared by post-parse validators and fused SIMD parsers.
+    #[doc(hidden)] #[derive(Clone, Debug)] pub struct FramingState { error: Option<SecureError>, pub(crate) flags: u32, max_name: u32, max_value: u32, max_target: u32, max_cl: u64, cl_value: u64, host_span: Span, upgrade_span: Span }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum NameKind { Other, Host, Expect, Connection, Upgrade, ContentLength, Http2Settings, TransferEncoding }
     const FS_RESP: u32 = 1 << 0; const FS_NO_US: u32 = 1 << 1; const FS_TE_LIST: u32 = 1 << 2; const FS_BR: u32 = 1 << 3; const FS_CRLF: u32 = 1 << 4; const FS_CL: u32 = 1 << 5; const FS_TE: u32 = 1 << 6; pub(crate) const FS_HOST: u32 = 1 << 7;
     const FS_CHUNK: u32 = 1 << 8; const FS_H2: u32 = 1 << 9; const FS_H2C: u32 = 1 << 10; const FS_UPG: u32 = 1 << 11; const FS_HOST_U: u32 = 1 << 12; const FS_KA: u32 = 1 << 13; const FS_CLOSE: u32 = 1 << 14; const FS_CUPG: u32 = 1 << 15;
