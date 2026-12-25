@@ -1,7 +1,7 @@
 use marbhttp_h3::{
     decode_varint, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, H3Config,
-    H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QuicTransport, RequestMethod, SliceSink,
-    TransportEvent, QUIC_VERSION_1, QUIC_VERSION_2,
+    H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QuicTransport, RequestMethod,
+    SliceSink, TransportEvent, QUIC_VERSION_1, QUIC_VERSION_2,
 };
 use marbhttp_header_secure::SecureConfig;
 
@@ -410,4 +410,175 @@ fn huffman_authority_with_underscore_and_crlf_nul_or_userinfo_is_rejected() {
     encode_h3_frame(&H3Frame::Headers { encoded_field_section: &ok_block }, &mut ok_frame).unwrap();
     let mut srv = H3Connection::new_established(H3Config::new());
     assert!(srv.feed_request_frame(0, &ok_frame, true).is_ok());
+}
+
+#[test]
+fn qpack_encoder_zero_clone_transactional_rollback_on_sink_overflow() {
+    let mut enc = QpackEncoder::new(4096, true);
+    let hdrs: &[(&[u8], &[u8])] = &[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"tx-rollback.example.com"),
+        (b":path", b"/items/alpha"),
+        (b"x-custom-token", b"value-one-for-dynamic-table"),
+        (b"x-another-header", b"value-two-for-dynamic-table"),
+    ];
+    // Overflowing the field-section sink must roll back dynamic table & encoder instructions completely.
+    let mut tiny = [0u8; 4];
+    let mut sink = SliceSink::new(&mut tiny);
+    let mut enc_inst = Vec::new();
+    assert_eq!(enc.encode_field_section_into(hdrs, &mut sink, Some(&mut enc_inst)), Err(H3Error::BufferTooSmall));
+    assert!(sink.as_slice().is_empty());
+    assert!(enc_inst.is_empty());
+    assert_eq!(enc.dynamic_table().insert_count(), 0);
+    assert_eq!(enc.unacked_section_count(), 0);
+
+    // Subsequent encoding into sufficient buffers commits dynamic entries and decodes identically.
+    let mut out = Vec::new();
+    let mut inst = Vec::new();
+    enc.encode_field_section_into(hdrs, &mut out, Some(&mut inst)).unwrap();
+    assert!(enc.dynamic_table().insert_count() >= 2);
+    let mut dec = QpackDecoder::new(4096, 16);
+    dec.feed_encoder_stream(&inst).unwrap();
+    let mut sc = QpackScratch::new();
+    dec.decode_field_section(&out, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.len(), hdrs.len());
+    for (i, &(k, v)) in hdrs.iter().enumerate() {
+        assert_eq!(sc.get(i).unwrap(), (k, v));
+    }
+}
+
+#[test]
+fn bounded_ext_and_pending_wt_bidi_stream_maps() {
+    // 1. Bound wt_uni_streams and push_streams by max_uni_streams, and wt_bidi_streams by metadata_cap
+    let cfg = H3Config::new().with_max_uni_streams(2).with_max_concurrent_streams(2);
+    let mut srv = H3Connection::new_established(cfg);
+    srv.register_webtransport_session(0).unwrap();
+    srv.bind_webtransport_uni_stream(2, &[0x00]).unwrap();
+    srv.bind_webtransport_uni_stream(6, &[0x00]).unwrap();
+    assert_eq!(srv.bind_webtransport_uni_stream(10, &[0x00]), Err(H3Error::MaxConcurrentStreamsExceeded));
+
+    let mut cli = H3Connection::new_client_established(cfg);
+    let mut mpi = Vec::new();
+    cli.encode_max_push_id(10, &mut mpi).unwrap();
+    cli.bind_push_stream(3, &[0x00]).unwrap();
+    cli.bind_push_stream(7, &[0x01]).unwrap();
+    assert_eq!(cli.bind_push_stream(11, &[0x02]), Err(H3Error::MaxConcurrentStreamsExceeded));
+
+    // metadata_cap = max(max_concurrent_streams * 2, 64) = 64
+    for i in 0..64u64 {
+        srv.feed_webtransport_bidi_header(i * 4, &[0x40, 0x41, 0x00]).unwrap();
+    }
+    assert_eq!(srv.feed_webtransport_bidi_header(64 * 4, &[0x40, 0x41, 0x00]), Err(H3Error::MaxConcurrentStreamsExceeded));
+
+    // 2. Bound H3TransportDriver::pending_wt_bidi against metadata_cap
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(cfg));
+    drv.connection_mut().register_webtransport_session(0).unwrap();
+    let mut tr = MemTransport::default();
+    // Send a 1-byte incomplete varint (0x40 = 2-byte varint prefix) on 64 streams
+    for i in 0..64u64 {
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: i * 4, data: &[0x40], fin: false }, |_, _| {}).unwrap();
+    }
+    let res = drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 64 * 4, data: &[0x40], fin: false }, |_, _| {});
+    assert_eq!(res, Err(H3Error::MaxConcurrentStreamsExceeded));
+}
+
+#[test]
+fn single_pass_validate_h3_trailers_edge_cases() {
+    let strict_cfg = SecureConfig::new().with_strict_no_underscores(true).with_max_name(8).with_max_value(10).with_max_headers(2);
+    let relaxed_cfg = SecureConfig::new().with_strict_no_underscores(false);
+
+    // Underscore in trailer name: rejected when strict_no_underscores=true, allowed when false
+    let mut sc = QpackScratch::new();
+    sc.push(b"x_under", b"ok");
+    assert_eq!(validate_h3_trailers(&sc, &strict_cfg), Err(H3Error::InvalidHeaderName));
+    assert!(validate_h3_trailers(&sc, &relaxed_cfg).is_ok());
+
+    // Pseudo-header in trailers is rejected
+    sc.clear();
+    sc.push(b":status", b"200");
+    assert_eq!(validate_h3_trailers(&sc, &relaxed_cfg), Err(H3Error::InvalidPseudoHeader));
+
+    // Uppercase and CTL bytes rejected
+    sc.clear();
+    sc.push(b"X-Upper", b"ok");
+    assert!(validate_h3_trailers(&sc, &relaxed_cfg).is_err());
+    sc.clear();
+    sc.push(b"x-ctl", b"bad\r\nval");
+    assert!(validate_h3_trailers(&sc, &relaxed_cfg).is_err());
+
+    // Limits: max_name, max_value, max_headers
+    sc.clear();
+    sc.push(b"x-toolongname", b"ok");
+    assert!(matches!(validate_h3_trailers(&sc, &strict_cfg), Err(H3Error::HeaderSecurity(_))));
+    sc.clear();
+    sc.push(b"x-ok", b"01234567890");
+    assert!(matches!(validate_h3_trailers(&sc, &strict_cfg), Err(H3Error::HeaderSecurity(_))));
+    sc.clear();
+    sc.push(b"x-a", b"1");
+    sc.push(b"x-b", b"2");
+    sc.push(b"x-c", b"3");
+    assert!(matches!(validate_h3_trailers(&sc, &strict_cfg), Err(H3Error::HeaderSecurity(_))));
+}
+
+#[test]
+fn h2_h3_api_symmetry_aliases_and_helpers() {
+    // H3Error::error_code alias
+    assert_eq!(H3Error::FrameUnexpected.error_code(), H3Error::FrameUnexpected.h3_error_code());
+    assert_eq!(H3Error::ForbiddenHeader.error_code(), H3ErrorCode::MessageError);
+
+    // H3Event helpers: stream_id, is_fin, is_end_stream
+    let ev_data = H3Event::Data { stream_id: 4, data: b"hi", fin: true };
+    assert_eq!(ev_data.stream_id(), Some(4));
+    assert!(ev_data.is_fin());
+    assert!(ev_data.is_end_stream());
+    let ev_trl = H3Event::Trailers { stream_id: 12 };
+    assert_eq!(ev_trl.stream_id(), Some(12));
+    assert!(!ev_trl.is_fin());
+    assert_eq!(H3Event::GoAway { id: 0 }.stream_id(), None);
+
+    // H3Connection role constructors & outbound/lifecycle symmetry aliases
+    let unest = H3Connection::with_role(H3Config::new(), H3Role::Server);
+    assert!(!unest.is_closed());
+    assert!(!unest.is_drained());
+    let mut cli = H3Connection::with_role_established(H3Config::new(), H3Role::Client);
+    let mut srv = H3Connection::with_role_established(H3Config::new(), H3Role::Server);
+    assert!(!srv.is_closed());
+    assert!(!srv.is_drained());
+    assert_eq!(srv.remote_goaway_id(), None);
+
+    let mut settings = Vec::new();
+    srv.send_local_settings(&mut settings).unwrap();
+    assert_eq!(settings[0], 0x00);
+    cli.feed_control_frame(&settings[1..]).unwrap();
+    let mut cli_settings = Vec::new();
+    cli.send_local_settings(&mut cli_settings).unwrap();
+    assert_eq!(cli_settings[0], 0x00);
+    srv.feed_control_frame(&cli_settings[1..]).unwrap();
+
+    // send_headers, send_data, send_trailers, send_priority_update
+    let mut req_wire = Vec::new();
+    cli.send_headers(0, &req_get(b"sym.example", b"/test"), &mut req_wire, None).unwrap();
+    cli.send_data(b"body", &mut req_wire).unwrap();
+    cli.send_trailers(0, &[(b"x-digest", b"ok")], &mut req_wire, None).unwrap();
+    let mut pri_wire = Vec::new();
+    cli.send_priority_update(false, 0, b"u=1, i", &mut pri_wire).unwrap();
+    assert!(!pri_wire.is_empty());
+
+    // send_goaway / begin_graceful_shutdown / finish_graceful_shutdown / remote_goaway_id
+    let mut goaway_wire = Vec::new();
+    srv.begin_graceful_shutdown(&mut goaway_wire).unwrap();
+    assert!(!srv.is_drained());
+    cli.feed_control_frame(&goaway_wire).unwrap();
+    assert!(cli.remote_goaway_id().is_some());
+
+    let mut final_goaway = Vec::new();
+    srv.finish_graceful_shutdown(&mut final_goaway).unwrap();
+    assert!(srv.is_drained());
+    assert!(!srv.is_closed());
+
+    let mut srv2 = H3Connection::with_role_established(H3Config::new(), H3Role::Server);
+    let mut ga2 = Vec::new();
+    srv2.send_goaway(8, &mut ga2).unwrap();
+    assert_eq!(srv2.local_goaway_id(), Some(8));
 }
