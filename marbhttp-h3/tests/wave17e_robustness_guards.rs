@@ -58,10 +58,7 @@ fn a0016f45_server_head_responses_allow_content_length_without_body() {
 
     // 3. HEAD response with non-empty body must still be rejected with ContentLengthMismatch.
     sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 8, data: &head_req, fin: true }, |_, _| {}).unwrap();
-    assert_eq!(
-        sdrv.send_response(&mut tr, 8, &[(b":status", b"200"), (b"content-length", b"5")], Some(b"hello"), true),
-        Err(H3Error::ContentLengthMismatch)
-    );
+    assert_eq!(sdrv.send_response(&mut tr, 8, &[(b":status", b"200"), (b"content-length", b"5")], Some(b"hello"), true), Err(H3Error::ContentLengthMismatch));
 
     // 4. GET response with content-length > 0 and empty body + FIN must still fail with ContentLengthMismatch.
     let get_req = mk_headers_frame(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/asset.bin")]);
