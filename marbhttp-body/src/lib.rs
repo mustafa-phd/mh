@@ -49,12 +49,13 @@ compact_items! {
     #[doc(hidden)] #[macro_export] macro_rules! define_body_error { ($($(#[$em:meta])* $name:ident { $($v:ident => $msg:literal),* $(,)? })*) => { $($(#[$em])* #[repr(u8)] #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum $name { $(#[doc = $msg] $v),* } impl $name { #[doc(hidden)] #[inline(always)] pub const fn _to_u8(self) -> u8 { self as u8 } #[doc(hidden)] #[inline(always)] pub const fn _from_u8(v: u8) -> Option<Self> { const T: &[$name] = &[$($name::$v),*]; if (v as usize) < T.len() { Some(T[v as usize]) } else { None } } } impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$v => $msg),* }) } } impl core::error::Error for $name {})* }; }
     #[doc(hidden)] #[macro_export] macro_rules! define_config_builders { ($(#[$sm:meta])* $name:ident { $($f:ident : $t:ty = $d:expr => $w:ident : $doc:literal),* $(,)? }) => { $(#[$sm])* #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $name { $(#[doc = $doc] pub $f: $t),* } impl $name { #[doc = "Creates a new configuration with secure defaults."] #[inline(always)] pub const fn new() -> Self { Self { $($f: $d),* } } $(#[doc = $doc] #[inline(always)] pub const fn $w(mut self, $f: $t) -> Self { self.$f = $f; self })* } impl Default for $name { #[inline(always)] fn default() -> Self { Self::new() } } }; }
     #[doc(hidden)] #[macro_export] macro_rules! impl_body_policy {
-        ($cfg:ty, $err:ty, |$base_s:ident| $base:expr, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, |$s4:ident, $nm:ident| $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr, ctl: $ctl:expr) => {
+        ($cfg:ty, $err:ty, |$base_s:ident| $base:expr, |$s1:ident, $b:ident, $p:ident, $nc:ident| $trl:expr, |$s5:ident, $b5:ident, $p5:ident, $e5:ident, $nc5:ident| $trl_eol:expr, |$s4:ident, $nm:ident| $fast_ok:expr, |$s2:ident, $h1:ident, $v1:ident| $req:expr, |$s3:ident, $h2:ident, $v2:ident, $code:ident, $m:ident| $resp:expr, ctl: $ctl:expr) => {
             impl $crate::BodyPolicy for $cfg {
                 type Error = $err;
                 #[inline(always)] fn max_body(&self) -> u64 { let $base_s = self; $base.max_body } #[inline(always)] fn limits(&self) -> (u64, usize, bool) { let $base_s = self; let c = $base; (c.max_body, c.max_extension, c.strict_crlf) } #[inline(always)] fn total_budgets(&self) -> (usize, usize) { let $base_s = self; let c = $base; (c.max_total_ext_bytes, c.max_total_trailer_bytes) }
                 #[inline(always)] fn encode_error(err: &$err) -> u8 { err._to_u8() } #[inline(always)] fn decode_error(code: u8) -> $err { <$err>::_from_u8(code).unwrap_or_else(|| <$err>::from($crate::BodyError::FramingConflict)) } #[inline(always)] fn trailer_limits(&self) -> (usize, usize) { let $base_s = self; let c = $base; (c.max_trailers, c.max_trailer_line) }
                 #[inline(always)] fn trailer_line(&self, $b: &[u8], $p: usize, $nc: usize) -> Result<Option<(usize, usize, usize)>, $err> { let $s1 = self; $trl }
+                #[inline(always)] fn validate_trailer_with_eol(&self, $b5: &[u8], $p5: usize, $e5: usize, $nc5: usize) -> Result<usize, $err> { let $s5 = self; $trl_eol }
                 #[inline(always)] fn scan_trailers_fast(&self, buf: &[u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize) -> $crate::FastTrailerScan { let $base_s = self; let c = $base; $crate::scan_trailers_block::<false, false, { $ctl }, _, _>(buf, (pos, cnt, lim, rem_bytes), c.strict_crlf, (c.max_trailers, c.max_trailer_line), |$nm| { let $s4 = self; $fast_ok }, |_| {}) }
                 #[inline(always)] fn scan_trailers_fast_cb<'b, F: FnMut($crate::Trailer<'b>)>(&self, buf: &'b [u8], pos: usize, cnt: usize, lim: usize, rem_bytes: usize, on_trl: F) -> $crate::FastTrailerScan { let $base_s = self; let c = $base; $crate::scan_trailers_block::<false, true, { $ctl }, _, _>(buf, (pos, cnt, lim, rem_bytes), c.strict_crlf, (c.max_trailers, c.max_trailer_line), |$nm| { let $s4 = self; $fast_ok }, on_trl) }
                 #[inline(always)] fn scan_standalone_trailers_cb<'b, F: FnMut($crate::Trailer<'b>)>(&self, raw: &'b [u8], on_trl: F) -> (usize, usize) { let $base_s = self; let c = $base; $crate::scan_standalone_trailers_fast::<true, { $ctl }, _, _>(raw, c.strict_crlf, (c.max_trailers, c.max_trailer_line, c.max_total_trailer_bytes), |$nm| { let $s4 = self; $fast_ok }, on_trl) }
@@ -209,7 +210,7 @@ compact_items! {
     #[doc = "Result of buffered chunked decoding with `consumed` bytes and raw `trailers` slice."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct DecodedChunked<'a> { #[doc = "Total wire bytes consumed from the input buffer."] pub consumed: usize, #[doc = "Raw validated trailer block slice (empty if none)."] pub trailers: &'a [u8] }
     #[doc = "One parsed HTTP trailer header (`name` and OWS-trimmed `value`)."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Trailer<'a> { #[doc = "Trailer field name bytes."] pub name: &'a [u8], #[doc = "OWS-trimmed trailer field value bytes."] pub value: &'a [u8] }
     doc_struct!(#[doc = "Result of one-shot in-place chunked decoding with decoded body, consumed, and trailer offsets."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct InPlaceDecoded { decoded_len: usize => "Number of decoded body bytes compacted at `&buf[..decoded_len]`."; consumed: usize => "Total input wire bytes consumed from the buffer."; trailers_start: usize => "Start byte offset of raw trailers in the buffer."; trailers_end: usize => "End byte offset of raw trailers in the buffer."; });
-    impl_body_policy!(BodyConfig, BodyError, |s| s, |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) }, |_s, _n| true, |s, headers, version| framing_keep_alive_expect_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body), |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, s.allow_te_list, lim)), ctl: false);
+    impl_body_policy!(BodyConfig, BodyError, |s| s, |s, buf, pos, nc| if nc > s.max_trailers { Err(BE::MalformedTrailer) } else { scan_trailer_line(buf, pos, s.strict_crlf, s.max_trailer_line) }, |s, buf, pos, eol, nc| { bail_if!(nc > s.max_trailers || eol - pos > s.max_trailer_line, BE::MalformedTrailer); let col = find_colon_swar(&buf[pos..eol]); bail_if!(col == 0 || col >= eol - pos, BE::MalformedTrailer); Ok(col) }, |_s, _n| true, |s, headers, version| framing_keep_alive_expect_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, None, Framing::NoBody, s.allow_te_list, s.max_body), |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_and_keep_alive_from_pairs(headers.into_iter().map(|h| Ok(h.into_header_pair())), version, Some(code), Framing::CloseDelimited, s.allow_te_list, lim)), ctl: false);
     define_decode_wrappers!(BodyConfig, BodyError, decode_cl, decode_chunked_with, decode_chunked_with_trailers, decode_chunked_with_trailer_cb, decode_chunked_in_place);
     #[doc = "Alias for [`decode_cl`]."] pub use self::decode_cl as cl_slice;
     macro_rules! define_chunked_wrapper {
@@ -235,7 +236,6 @@ compact_items! {
         #[doc = "Decodes chunked bytes in place, compacting payload into `&buf[..written]` and delivering complete trailer lines incrementally to `on_trailer` with constant memory."] #[inline] pub fn step_with_trailers<F: FnMut(Trailer<'_>)>(&mut self, buf: &mut [u8], on_trailer: F) -> Result<InPlaceStep, P::Error> { self.core.in_place_step_with_trailers(buf, &self.config, on_trailer) }
     });
     const SWAR_LO: u64 = 0x0101_0101_0101_0101; const SWAR_LT_0E: u64 = 0x0E0E_0E0E_0E0E_0E0E; const SWAR_HI: u64 = 0x8080_8080_8080_8080; const SWAR_0X60: u64 = 0x6060_6060_6060_6060; const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
-    #[doc(hidden)] pub const TCHAR_NO_UNDERSCORE: [bool; 256] = { let mut t = TE_TOKEN_CHARS; t[b'_' as usize] = false; t };
     pub(crate) const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     const CRLF_U16: u16 = u16::from_le_bytes(*b"\r\n"); const CRLF2_U32: u32 = u32::from_le_bytes(*b"\r\n\r\n");
     const UNBOUNDED_FRAMING_CFG: BodyConfig = BodyConfig::new().with_max_body(u64::MAX);
@@ -264,7 +264,8 @@ compact_items! {
         #[doc = "Decides request body framing, authoritative RFC 9112 keep-alive, and `Expect: 100-continue` flag from header pairs under this policy."] #[inline] fn framing_keep_alive_and_expect_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool, bool), Self::Error> { let (f, ka) = self.framing_and_keep_alive_from_request_headers(headers, version)?; Ok((f, ka, false)) } #[doc = "Decides request body framing and authoritative RFC 9112 keep-alive from header pairs under this policy."] #[inline] fn framing_and_keep_alive_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<(Framing, bool), Self::Error> { Ok((self.framing_from_request_headers(headers, version)?, version >= 1)) }
         #[doc = "Decides response body framing and authoritative RFC 9112 keep-alive from header pairs, status `code`, and `method` under this policy."] #[inline] fn framing_and_keep_alive_from_response_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8, code: u16, method: RequestMethod) -> Result<(Framing, bool), Self::Error> { let f = self.framing_from_response_headers(headers, version, code, method)?; Ok((f, version >= 1 && !response_disables_keep_alive(code, method) && f != Framing::CloseDelimited)) }
         #[doc = "Decides request body framing from header pairs under this policy."] #[inline] fn framing_from_request_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8) -> Result<Framing, Self::Error> { self.framing_and_keep_alive_from_request_headers(headers, version).map(|(f, _)| f) } #[doc = "Decides response body framing from header pairs, status `code`, and originating `method` under this policy."] #[inline] fn framing_from_response_headers<'a, I: IntoIterator<Item: IntoHeaderPair<'a>>>(&self, headers: I, version: u8, code: u16, method: RequestMethod) -> Result<Framing, Self::Error> { self.framing_and_keep_alive_from_response_headers(headers, version, code, method).map(|(f, _)| f) }
-        #[doc = "Parses one trailer line from a standalone raw trailer block where incomplete input is malformed."] #[inline(always)] fn trailer_iter_line<'a>(&self, raw: &'a [u8], pos: usize, next_count: usize) -> Result<(Trailer<'a>, usize), Self::Error> { self.trailer_line(raw, pos, next_count)?.map_or_else(|| Err(Self::Error::from(BE::MalformedTrailer)), |(c, e, a)| Ok((Trailer { name: &raw[pos..pos + c], value: trim_ows_fast(&raw[pos + c + 1..e]) }, a))) }
+        #[doc = "Parses one trailer line from a standalone raw trailer block where incomplete input is malformed."] #[inline(always)] fn trailer_iter_line<'a>(&self, raw: &'a [u8], pos: usize, next_count: usize) -> Result<(Trailer<'a>, usize), Self::Error> { self.trailer_line(raw, pos, next_count)?.map_or_else(|| Err(Self::Error::from(BE::MalformedTrailer)), |(c, e, a)| Ok((Trailer { name: &raw[pos..pos + c], value: trim_ows(&raw[pos + c + 1..e]) }, a))) }
+        #[doc(hidden)] #[inline(always)] fn validate_trailer_with_eol(&self, buf: &[u8], pos: usize, _eol: usize, next_count: usize) -> Result<usize, Self::Error> { self.trailer_line(buf, pos, next_count)?.map_or_else(|| Err(Self::Error::from(BE::MalformedTrailer)), |(c, _, _)| Ok(c)) }
         #[doc = "Optional pure-safe SWAR fast path to validate a trailer block starting at `buf[pos..]`."] #[inline(always)] fn scan_trailers_fast(&self, _buf: &[u8], pos: usize, cnt: usize, _lim: usize, _rem_bytes: usize) -> FastTrailerScan { FastTrailerScan::Partial { pos, count: cnt, bytes: 0 } } #[doc = "Optional pure-safe SWAR fast path validating a trailer block and delivering parsed trailers to `on_trl`."] #[inline(always)] fn scan_trailers_fast_cb<'a, F: FnMut(Trailer<'a>)>(&self, _buf: &'a [u8], pos: usize, cnt: usize, _lim: usize, _rem_bytes: usize, _on_trl: F) -> FastTrailerScan { FastTrailerScan::Partial { pos, count: cnt, bytes: 0 } }
         #[doc(hidden)] #[inline(always)] fn scan_standalone_trailers_cb<'a, F: FnMut(Trailer<'a>)>(&self, _raw: &'a [u8], _on_trl: F) -> (usize, usize) { (0, 0) } #[doc(hidden)] #[inline(always)] fn encode_error(_err: &Self::Error) -> u8 { BE::MalformedTrailer as u8 } #[doc(hidden)] #[inline(always)] fn decode_error(code: u8) -> Self::Error { Self::Error::from(BE::_from_u8(code).unwrap_or(BE::FramingConflict)) } }
     #[inline(always)] fn mask32(c: &[u8; 32], f: impl Fn(u8) -> bool) -> u32 { let (mut m, mut i) = (0u32, 0); while i < 32 { m |= u32::from(f(c[i])) << i; i += 1; } m }
@@ -281,25 +282,31 @@ compact_items! {
         let (c16, r16) = r32.as_chunks::<16>(); if let Some(c) = c16.first() { let m = mask16(c, f); if m != 0 { return base + m.trailing_zeros() as usize; } base += 16; }
         if let Some(c) = r16.as_chunks::<8>().0.first() { let m = swar(u64::from_le_bytes(*c)); if m != 0 { return base + (m.trailing_zeros() >> 3) as usize; } base += 8; } base
     }
-    #[inline(always)] pub(crate) fn scan_tchar_no_us(ns: &[u8]) -> usize { let mut col = 0usize; while col + 4 <= ns.len() && (TCHAR_NO_UNDERSCORE[ns[col] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 1] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 2] as usize] & TCHAR_NO_UNDERSCORE[ns[col + 3] as usize]) { col += 4; } while col < ns.len() && TCHAR_NO_UNDERSCORE[ns[col] as usize] { col += 1; } col }
     #[inline(always)] fn swar_val_ctl(w: u64) -> u64 { (w | w.wrapping_add(SWAR_LO) | !w.wrapping_add(SWAR_0X60)) & SWAR_HI }
-    #[inline(always)] pub(crate) fn scan_val_ctl_or_eol(v: &[u8]) -> Result<Option<usize>, ()> {
+    #[doc(hidden)] #[inline(always)] pub fn scan_val_ctl_or_eol(v: &[u8]) -> Result<Option<usize>, usize> {
         let mut i = 0usize;
         loop { i += find_simd_swar(&v[i..], |b| (b < 0x20) | (b == 0x7F), swar_val_ctl);
-            while i < v.len() { let b = v[i]; if b == b'\r' || b == b'\n' { return Ok(Some(i)); } else if b == b'\t' { i += 1; break; } else if b < 0x20 || b == 0x7F { return Err(()); } i += 1; }
+            while i < v.len() { let b = v[i]; if b == b'\r' || b == b'\n' { return Ok(Some(i)); } else if b == b'\t' { i += 1; break; } else if b < 0x20 || b == 0x7F { return Err(i); } i += 1; }
             if i >= v.len() { return Ok(None); } } }
     #[inline(always)] fn scan_trl_val_ctl_inner(v: &[u8]) -> usize { scan_val_ctl_or_eol(v).ok().flatten().unwrap_or(usize::MAX) }
     #[cold] #[inline(never)] fn scan_short_trailer_line<const CHECK_CTL: bool>(lim: &[u8], max_name: usize) -> Option<(usize, usize)> {
-        let eol = if CHECK_CTL { scan_trl_val_ctl_inner(lim) } else { scan_bytes_swar::<false>(lim) };
-        if eol == usize::MAX { return None; } find_col_slow::<CHECK_CTL>(lim, eol, max_name).map(|c| (c, eol)) }
+        let name_cap = lim.len().min(max_name.saturating_add(1));
+        let col = if CHECK_CTL {
+            let mut i = 0usize;
+            while i < name_cap { let b = lim[i]; if b == b':' { break; } else if !TE_TOKEN_CHARS[b as usize] || b == b'_' { return None; } i += 1; }
+            if i == 0 || i >= name_cap || lim[i] != b':' { return None; } i
+        } else { let c = scan_bytes_swar::<true>(&lim[..name_cap]); if c == usize::MAX || c == 0 || lim[c] != b':' { return None; } c };
+        let rest = &lim[col + 1..];
+        let rel_eol = if CHECK_CTL { scan_trl_val_ctl_inner(rest) } else { scan_bytes_swar::<false>(rest) };
+        if rel_eol == usize::MAX { return None; } Some((col, col + 1 + rel_eol)) }
     #[inline(always)] fn scan_eol_tail<const CHECK_CTL: bool>(lim: &[u8], mut base: usize) -> usize {
         while base + 32 <= lim.len() { let m = mask_eol32::<CHECK_CTL>(lim[base..].first_chunk::<32>().unwrap()); if m != 0 { return base + m.trailing_zeros() as usize; } base += 32; }
         if base < lim.len() { let m = mask_eol32::<CHECK_CTL>(lim.last_chunk::<32>().unwrap()); if m != 0 { return lim.len() - 32 + m.trailing_zeros() as usize; } } usize::MAX }
     #[inline(always)] fn is_common_hdr_byte(b: u8) -> bool { (((b | 0x20).wrapping_add(31) as i8) < -102i8) | ((b.wrapping_add(80) as i8) < -118i8) | (b == b'-') }
-    #[cold] #[inline(never)] fn find_col_slow<const CHECK_CTL: bool>(lim: &[u8], eol: usize, max_name: usize) -> Option<usize> { let c = find_colon_swar(&lim[..eol.min(max_name.saturating_add(1))]); (c > 0 && c < eol && (!CHECK_CTL || validate_token_name(&lim[..c]) == Some(false))).then_some(c) }
-    #[cold] #[inline(never)] fn trim_ows_cold(s: &[u8]) -> &[u8] { trim_ows(s) }
-    #[inline(always)] pub(crate) fn trim_ows_fast(mut s: &[u8]) -> &[u8] { if let Some((&b' ', r)) = s.split_first() { s = r; }
-        if let (Some(&f), Some(&l)) = (s.first(), s.last()) && ((f == b' ') | (f == b'\t') | (l == b' ') | (l == b'\t')) { trim_ows_cold(s) } else { s } }
+    #[cold] #[inline(never)] fn find_col_slow<const CHECK_CTL: bool>(lim: &[u8], start: usize, eol: usize, max_name: usize) -> Option<usize> {
+        let cap = eol.min(max_name.saturating_add(1));
+        if CHECK_CTL { let mut i = start; while i < cap { let b = lim[i]; if b == b':' { return (i > 0).then_some(i); } else if !TE_TOKEN_CHARS[b as usize] || b == b'_' { return None; } i += 1; } None }
+        else { let c = start + find_colon_swar(&lim[start..cap]); (c > 0 && c < cap).then_some(c) } }
     #[inline(always)] fn mask_eol32<const CHECK_CTL: bool>(c: &[u8; 32]) -> u32 { if CHECK_CTL { mask32(c, |b| (b.wrapping_add(1) as i8) < 0x21i8) } else { mask32(c, |b| (b == b'\r') | (b == b'\n')) } }
     #[doc(hidden)] #[inline(always)] pub fn scan_trailer_line_fast<const CHECK_CTL: bool>(rem: &[u8], max_line: usize, max_name: usize, strict_crlf: bool) -> Option<(usize, usize, usize)> {
         let lim = if rem.len() <= max_line { rem } else { &rem[..max_line + 1] };
@@ -308,12 +315,12 @@ compact_items! {
             let eol = if m0 != 0 { m0.trailing_zeros() as usize }
                 else if let Some(c1) = lim[32..].first_chunk::<32>() { let m1 = mask_eol32::<CHECK_CTL>(c1); if m1 != 0 { 32 + m1.trailing_zeros() as usize } else { let p = scan_eol_tail::<CHECK_CTL>(lim, 64); if p == usize::MAX { return None; } p } }
                 else { let m1 = mask_eol32::<CHECK_CTL>(lim.last_chunk::<32>().unwrap()); if m1 == 0 { return None; } lim.len() - 32 + m1.trailing_zeros() as usize };
-            let col = if CHECK_CTL { let c = mask16(c0.first_chunk::<16>().unwrap(), |b| !is_common_hdr_byte(b)).trailing_zeros() as usize; if c > 0 && c <= 16 && c0[c] == b':' { c } else if c == 16 { let c2 = 16 + mask16(c0.last_chunk::<16>().unwrap(), |b| !is_common_hdr_byte(b)).trailing_zeros() as usize; if c2 < 32 && c0[c2] == b':' { c2 } else { find_col_slow::<true>(lim, eol, max_name)? } } else { find_col_slow::<true>(lim, eol, max_name)? } }
-                else { let m_col = mask32(c0, |b| b == b':'); if m_col != 0 { let c = m_col.trailing_zeros() as usize; if c < eol { c } else { return None; } } else if eol > 32 { find_col_slow::<false>(lim, eol, max_name)? } else { return None; } }; (col, eol)
+            let col = if CHECK_CTL { let c = mask16(c0.first_chunk::<16>().unwrap(), |b| !is_common_hdr_byte(b)).trailing_zeros() as usize; if c > 0 && c <= 16 && c0[c] == b':' { c } else if c == 16 { let c2 = 16 + mask16(c0.last_chunk::<16>().unwrap(), |b| !is_common_hdr_byte(b)).trailing_zeros() as usize; if c2 < 32 && c0[c2] == b':' { c2 } else { find_col_slow::<true>(lim, c2, eol, max_name)? } } else { find_col_slow::<true>(lim, c, eol, max_name)? } }
+                else { let m_col = mask32(c0, |b| b == b':'); if m_col != 0 { let c = m_col.trailing_zeros() as usize; if c < eol { c } else { return None; } } else if eol > 32 { find_col_slow::<false>(lim, 32, eol, max_name)? } else { return None; } }; (col, eol)
         } else { scan_short_trailer_line::<CHECK_CTL>(lim, max_name)? };
         if eol > max_line || col == 0 || col > max_name { return None; }
         let after = if starts_with_crlf(&rem[eol..]) { eol + 2 } else if !strict_crlf && rem[eol] == b'\n' { eol + 1 } else { return None; }; Some((col, eol, after)) }
-    #[inline(always)] fn find_colon_swar(s: &[u8]) -> usize { let (mut base, (c8, r8)) = (0usize, s.as_chunks::<8>()); for c in c8 { let m = word_has_mask(u64::from_le_bytes(*c), b':'); if m != 0 { return base + (m.trailing_zeros() >> 3) as usize; } base += 8; } for &b in r8 { if b == b':' { return base; } base += 1; } base }
+    #[doc(hidden)] #[inline(always)] pub fn find_colon_swar(s: &[u8]) -> usize { let (mut base, (c8, r8)) = (0usize, s.as_chunks::<8>()); for c in c8 { let m = word_has_mask(u64::from_le_bytes(*c), b':'); if m != 0 { return base + (m.trailing_zeros() >> 3) as usize; } base += 8; } for &b in r8 { if b == b':' { return base; } base += 1; } base }
     /// Single-pass pure-safe AVX2+SWAR trailer scanner for both chunked and standalone blocks.
     #[doc(hidden)] #[inline(always)] pub fn scan_trailers_block<'a, const STANDALONE: bool, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(buf: &'a [u8], (pos, cnt, lim, rem_bytes): (usize, usize, usize, usize), strict_crlf: bool, (max_trailers, max_line): (usize, usize), mut check_name: F, mut on_trl: T) -> FastTrailerScan {
         let Some(s) = strict_crlf.then(|| buf.get(pos..)).flatten() else { return FastTrailerScan::Partial { pos, count: cnt, bytes: 0 }; };
@@ -323,12 +330,12 @@ compact_items! {
             let rem = &s[cur..]; if !STANDALONE && starts_with_crlf(rem) { let c = cur + 2; if c < max_consumed { return FastTrailerScan::Complete { end: pos + cur, consumed: pos + c }; } break; }
             if count >= max_trailers { break; } let Some((col, eol, line_len)) = scan_trailer_line_fast::<CHECK_CTL>(rem, max_line, max_line, true) else { break };
             if (!STANDALONE && cur + line_len > hard_end) || !check_name(&rem[..col]) { break; }
-            count += 1; if HAS_CB { on_trl(Trailer { name: &rem[..col], value: trim_ows_fast(&rem[col + 1..eol]) }); } cur += line_len;
+            count += 1; if HAS_CB { on_trl(Trailer { name: &rem[..col], value: trim_ows(&rem[col + 1..eol]) }); } cur += line_len;
         } FastTrailerScan::Partial { pos: pos + cur, count, bytes: cur } }
     #[doc(hidden)] #[inline(always)] pub fn scan_standalone_trailers_fast<'a, const HAS_CB: bool, const CHECK_CTL: bool, F: FnMut(&[u8]) -> bool, T: FnMut(Trailer<'a>)>(raw: &'a [u8], strict_crlf: bool, (max_trailers, max_line, max_total_bytes): (usize, usize, usize), check_name: F, on_trl: T) -> (usize, usize) {
         match scan_trailers_block::<true, HAS_CB, CHECK_CTL, F, T>(raw, (0, 0, usize::MAX, max_total_bytes), strict_crlf, (max_trailers, max_line), check_name, on_trl) { FastTrailerScan::Partial { pos, count, .. } => (pos, count), FastTrailerScan::Complete { consumed, .. } => (consumed, 0) } }
     #[doc(hidden)] #[inline(always)] pub fn find_eol_simd(s: &[u8]) -> Option<usize> { let idx = scan_bytes_swar::<false>(s); (idx != usize::MAX).then_some(idx) }
-    #[inline(always)] pub(crate) fn scan_bytes_swar<const COLON: bool>(s: &[u8]) -> usize {
+    #[doc(hidden)] #[inline(always)] pub fn scan_bytes_swar<const COLON: bool>(s: &[u8]) -> usize {
         let mut i = if COLON {
             let (mut base, (c16, r16)) = (0usize, s.as_chunks::<16>()); 'find_col: {
                 for c in c16 { let m = mask16(c, |b| (b == b':') | (b == b'\r') | (b == b'\n')); if m != 0 { break 'find_col base + m.trailing_zeros() as usize; } base += 16; }
@@ -509,7 +516,23 @@ compact_items! {
                 let s = buf.get(pos..).unwrap_or(&[]); let lim_s = &s[..s.len().min(max_content.saturating_add(1))]; let from = (self.remaining as usize).min(lim_s.len());
                 let (rel, adv, cur, min_eol) = (scan_bytes_swar::<false>(&lim_s[from..]), if STREAM { pos } else { ts }, if STREAM { 0 } else { pos - ts }, if st { 2usize } else { 1usize });
                 if rel == usize::MAX { return if s.len() > max_content || s.len().saturating_add(min_eol) > rem_bytes { Err(P::Error::from(BE::MalformedTrailer)) } else { done_inc(self, adv, lim_s.len() as u64, cur, cnt, rem_bytes) }; }
-                match consume_crlf(&s[from + rel..], st) { Ok(_) | Err(true) => self.remaining = 0, Err(false) => return Err(P::Error::from(BE::MalformedTrailer)) }
+                let eol = from + rel;
+                match consume_crlf(&s[eol..], st) {
+                    Ok(rest) => {
+                        let after = buf.len() - rest.len(); let line_len = after - pos;
+                        bail_if!(after >= lim, P::Error::from(BE::OverheadTooLarge)); bail_if!(eol > max_content || line_len > rem_bytes, P::Error::from(BE::MalformedTrailer));
+                        let col = policy.validate_trailer_with_eol(buf, pos, pos + eol, cnt + 1)?;
+                        on_trailer(Trailer { name: &buf[pos..pos + col], value: trim_ows(&buf[pos + col + 1..pos + eol]) });
+                        (cnt, pos, rem_bytes, self.remaining) = (cnt + 1, after, rem_bytes - line_len, 0);
+                        match if STREAM { policy.scan_trailers_fast_cb(buf, pos, cnt, lim, rem_bytes, &mut on_trailer) } else { policy.scan_trailers_fast(buf, pos, cnt, lim, rem_bytes) } { FastTrailerScan::Complete { end, consumed } => return done_end(self, end, consumed), FastTrailerScan::Partial { pos: np, count: nc, bytes } => (pos, cnt, rem_bytes) = (np, nc, rem_bytes.saturating_sub(bytes)) }
+                    }
+                    Err(true) => {
+                        bail_if!(eol > max_content || s.len().saturating_add(1) > rem_bytes, P::Error::from(BE::MalformedTrailer));
+                        let col = find_colon_swar(&s[..eol]); bail_if!(col == 0 || col >= eol, P::Error::from(BE::MalformedTrailer));
+                        return done_inc(self, adv, eol as u64, cur, cnt, rem_bytes);
+                    }
+                    Err(false) => return Err(P::Error::from(BE::MalformedTrailer)),
+                }
             }
             let (done, next_pos, next_cnt, next_rem_bytes) = scan_trailers(policy, buf, pos, cnt, lim, rem_bytes, &mut on_trailer)?;
             match done { Some((te, consumed)) => done_end(self, te, consumed), None => { let rem = buf.get(next_pos..).unwrap_or(&[]); let scanned = if rem.is_empty() || rem[0] == b'\r' || rem[0] == b'\n' { 0 } else { rem.len().min(max_content.saturating_add(1)) - usize::from(rem.last() == Some(&b'\r')) }; let (adv, cur) = if STREAM { (next_pos, 0) } else { (ts, next_pos - ts) }; done_inc(self, adv, scanned as u64, cur, next_cnt, next_rem_bytes) } } }

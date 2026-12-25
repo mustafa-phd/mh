@@ -5,26 +5,11 @@ use marbhttp_body::{
     sse::{SseConfig, SseDecoder, SseEncoder, SseError, SseStep},
     BodyConfig, BodyDecoder, BodyError, ChunkedDecoder, DrainStep, Framing, InPlaceChunkedDecoder, Step, TrailerIter,
 };
-use marbhttp_header_secure::{ByteSink, SliceSink};
+use marbhttp_header_secure::SliceSink;
 
-#[derive(Default)]
-struct TestSink(Vec<u8>);
-impl ByteSink for TestSink {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
-    }
-    fn try_push(&mut self, byte: u8) -> Result<(), marbhttp_header_secure::SinkOverflow> {
-        self.0.push(byte);
-        Ok(())
-    }
-    fn try_extend_from_slice(&mut self, slice: &[u8]) -> Result<(), marbhttp_header_secure::SinkOverflow> {
-        self.0.extend_from_slice(slice);
-        Ok(())
-    }
-}
+#[path = "common/test_sink.rs"]
+mod test_sink;
+use test_sink::TestSink;
 
 #[test]
 fn sse_incremental_cursor_split_and_long_unknown_field() {
@@ -410,4 +395,33 @@ fn body_reader_bufread_and_keep_alive_into_parts() {
     assert!(!w.get_ref().is_empty());
     let out = w.finish().unwrap();
     assert_eq!(out, b"2\r\nhi\r\n0\r\n\r\n");
+}
+
+#[test]
+fn wave24b_form_iter_single_pass_and_multipart_inline_ctl() {
+    use marbhttp_body::{form::FormIter, multipart::extract_multipart_boundary};
+
+    type Pair<'a> = (&'a [u8], &'a [u8]);
+    let cases: &[(&[u8], &[Pair<'_>])] = &[
+        (b"", &[]),
+        (b"&&&", &[]),
+        (b"&&a=1&&b&&=val&&c=x=y&", &[(b"a", b"1"), (b"b", b""), (b"", b"val"), (b"c", b"x=y")]),
+        (
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&key_only_longer_than_thirty_two_bytes_xyz",
+            &[(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), (b"key_only_longer_than_thirty_two_bytes_xyz", b"")],
+        ),
+    ];
+    for &(raw, expected) in cases {
+        let got: Vec<_> = FormIter::new(raw).collect();
+        assert_eq!(got.as_slice(), expected);
+    }
+
+    // Inline CTL validation in parse_content_disposition and extract_multipart_boundary
+    assert!(parse_content_disposition(b"form-data; name=\"a\tb\"").is_ok());
+    assert_eq!(parse_content_disposition(b"form-data; name=\"a\x01b\""), Err(MultipartError::InvalidContentDisposition));
+    assert_eq!(parse_content_disposition(b"form-data; name=\"a\x7fb\""), Err(MultipartError::InvalidContentDisposition));
+    assert_eq!(parse_content_disposition(b"form-data; name=\"a\\\x00b\""), Err(MultipartError::InvalidContentDisposition));
+    assert_eq!(extract_multipart_boundary(b"multipart/form-data; boundary=\"a\x01b\"", 70), Err(MultipartError::InvalidBoundary));
+    assert_eq!(extract_multipart_boundary(b"multipart/form-data; x=\"\x7f\"; boundary=abc", 70), Err(MultipartError::InvalidBoundary));
+    assert_eq!(extract_multipart_boundary(b"multipart/form-data; x=\"ok\t1\"; boundary=abc", 70), Ok(b"abc".as_slice()));
 }

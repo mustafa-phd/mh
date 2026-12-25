@@ -5,26 +5,9 @@ use marbhttp_body_secure::{
     sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseError, SseStep},
     validate_trailers, DrainStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureTrailerIter,
 };
-use marbhttp_body_secure::{ByteSink, SinkOverflow};
-
-#[derive(Default)]
-struct TestSink(Vec<u8>);
-impl ByteSink for TestSink {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
-    }
-    fn try_push(&mut self, byte: u8) -> Result<(), SinkOverflow> {
-        self.0.push(byte);
-        Ok(())
-    }
-    fn try_extend_from_slice(&mut self, slice: &[u8]) -> Result<(), SinkOverflow> {
-        self.0.extend_from_slice(slice);
-        Ok(())
-    }
-}
+#[path = "../../marbhttp-body/tests/common/test_sink.rs"]
+mod test_sink;
+use test_sink::TestSink;
 
 #[test]
 fn secure_sse_comment_limit_matches_decoder_and_single_pass_data() {
@@ -162,4 +145,52 @@ fn secure_body_reader_bufread_and_into_parts() {
     assert!(dec.is_done());
     assert_eq!(rem, b"NEXT");
     assert!(trls.is_empty());
+}
+
+#[test]
+fn wave24b_struct_packing_tight_form_budget_and_slow_trailer_precedence() {
+    use core::mem::size_of;
+    use marbhttp_body_secure::{form::SecureFormDecoder, SliceSink};
+
+    // Struct packing: SecureFormDecoder (-40B), SecureSseDecoder (-40B), SecureMultipartDecoder (-88B)
+    assert_eq!(size_of::<SecureFormDecoder>(), size_of::<marbhttp_body::form::FormDecoder>());
+    assert_eq!(size_of::<SecureSseDecoder>(), size_of::<marbhttp_body::sse::SseDecoder>());
+    assert!(size_of::<SecureMultipartDecoder>() <= size_of::<marbhttp_body::multipart::MultipartDecoder>() + 16);
+
+    const FORM_CFG: SecureFormConfig = SecureFormConfig::new().with_max_fields(12);
+    const FORM_DEC: SecureFormDecoder = SecureFormDecoder::new(FORM_CFG);
+    assert_eq!(FORM_DEC.secure_config(), FORM_CFG);
+    assert_eq!(FORM_DEC.config(), FORM_CFG.inner);
+
+    const SSE_CFG: SecureSseConfig = SecureSseConfig::new().with_max_line_bytes(1024);
+    const SSE_DEC: SecureSseDecoder = SecureSseDecoder::new(SSE_CFG);
+    assert_eq!(SSE_DEC.secure_config(), SSE_CFG);
+    assert_eq!(SSE_DEC.config(), SSE_CFG.inner);
+
+    let mp_cfg = SecureMultipartConfig::new().with_max_header_name(64).with_strict_no_underscores(false);
+    let mp_dec = SecureMultipartDecoder::new(b"b", mp_cfg).unwrap();
+    assert_eq!(mp_dec.secure_config(), mp_cfg);
+    assert_eq!(mp_dec.config(), mp_cfg.inner);
+
+    // Tight-budget FormEncoder valid write and small-sink precedence
+    let fcfg = SecureFormConfig::new().with_max_total_bytes(10);
+    let mut fenc = SecureFormEncoder::new(fcfg);
+    let mut tiny = [0u8; 4];
+    assert_eq!(fenc.field(b"a\xff\0", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::NullByte));
+    assert_eq!(fenc.field(b"a\xff", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::InvalidUtf8));
+    assert_eq!(fenc.field(b"a b", b"12345678", &mut SliceSink::new(&mut tiny)), Err(FormError::TotalBytesTooLarge));
+    assert_eq!(fenc.field(b"a b", b"12", &mut SliceSink::new(&mut tiny)), Err(FormError::SinkOverflow));
+    let mut out = TestSink::default();
+    assert_eq!(fenc.field(b"a b", b"123456", &mut out), Ok(10));
+    assert_eq!(out.0, b"a+b=123456");
+
+    // Slow trailer validation error precedence with CTL bytes
+    let tcfg = SecureBodyConfig::new().with_max_trailer_line(32);
+    assert_eq!(validate_trailers(b"Host: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerFramingHeader));
+    assert_eq!(validate_trailers(b"X_Bad: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerUnderscore));
+    assert_eq!(validate_trailers(b"X Bad: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerMalformedName));
+    assert_eq!(validate_trailers(b"X-Ok: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerMalformedValue));
+    assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01", &tcfg, |_| {}), Err(SecureBodyError::Incomplete));
+    assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01\r", &tcfg, |_| {}), Err(SecureBodyError::Incomplete));
+    assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01\rx", &tcfg, |_| {}), Err(SecureBodyError::MalformedTrailer));
 }
