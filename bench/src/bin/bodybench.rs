@@ -1,26 +1,15 @@
-use std::hint::black_box;
-use std::time::Duration;
-
-use bench::{
-    bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, finish_or_exit,
-    init_baseline_cli, items, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec,
-};
-use marbhttp_body::{
-    decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, decode_cl, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step,
-    Trailer, TrailerIter,
-};
-use marbhttp_body_secure::{
-    decode_secure_chunked_in_place, decode_secure_chunked_with, decode_secure_chunked_with_trailers, decode_secure_cl, validate_trailers, SecureBodyConfig, SecureBodyDecoder, SecureChunkedDecoder, SecureClDecoder,
-    SecureCloseDelimitedDecoder, SecureFraming, SecureInPlaceChunkedDecoder, SecureTrailerIter,
-};
-
-const TRL_S: &[u8] = b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nServer-Timing: db;dur=53, app;dur=47.2\r\n";
-const TRL_L: &[u8] = b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nX-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\nServer-Timing: db;dur=53, app;dur=47.2, cache;desc=\"hit\"\r\nX-Request-Id: req-0192837465abcdef\r\nX-Trace-Id: 4bf92f3577b34da6a3ce929d0e0e4736\r\nX-Backend-Region: us-west-2\r\nX-Stream-Status: ok\r\nX-Final-Digest: crc32c=1a2b3c4d\r\n";
+use bench::items;
 
 macro_rules! impl_ip { ($($t:ty),*) => {$(impl IpDec for $t { #[inline] fn step_ip(&mut self, b: &mut [u8]) -> InPlaceStep { self.step(b).unwrap() } })*}; }
-impl_ip!(InPlaceChunkedDecoder, SecureInPlaceChunkedDecoder);
 
 items! {
+    use std::{hint::black_box, time::Duration};
+    use bench::{bench_gated_ns_per_iter, build_chunked_payload as chunked, build_chunked_payload_with_trailers as chunked_trl, eager_chunked_len as eager_n, eager_secure_chunked_len as sec_eager_n, finish_or_exit, init_baseline_cli, run_step_full, run_step_full_mut, BaselineGate, BenchReport, BenchRole, StepDecoder, TimingSpec};
+    use marbhttp_body::{decode_chunked_in_place, decode_chunked_with, decode_chunked_with_trailers, decode_cl, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Framing, InPlaceChunkedDecoder, InPlaceStep, Step, Trailer, TrailerIter};
+    use marbhttp_body_secure::{decode_secure_chunked_in_place, decode_secure_chunked_with, decode_secure_chunked_with_trailers, decode_secure_cl, validate_trailers, SecureBodyConfig, SecureBodyDecoder, SecureChunkedDecoder, SecureClDecoder, SecureCloseDelimitedDecoder, SecureFraming, SecureInPlaceChunkedDecoder, SecureTrailerIter};
+    const TRL_S: &[u8] = b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nServer-Timing: db;dur=53, app;dur=47.2\r\n";
+    const TRL_L: &[u8] = b"X-Checksum: sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\nX-Signature: ed25519=abcdef0123456789abcdef0123456789abcdef0123456789\r\nServer-Timing: db;dur=53, app;dur=47.2, cache;desc=\"hit\"\r\nX-Request-Id: req-0192837465abcdef\r\nX-Trace-Id: 4bf92f3577b34da6a3ce929d0e0e4736\r\nX-Backend-Region: us-west-2\r\nX-Stream-Status: ok\r\nX-Final-Digest: crc32c=1a2b3c4d\r\n";
+    impl_ip!(InPlaceChunkedDecoder, SecureInPlaceChunkedDecoder);
     trait IpDec { fn step_ip(&mut self, b: &mut [u8]) -> InPlaceStep; }
     struct BodyPayloads { cs: (Vec<u8>, usize), cl: (Vec<u8>, usize), cst: (Vec<u8>, usize), clt: (Vec<u8>, usize), cl_s: Vec<u8>, cl_l: Vec<u8> }
     impl BodyPayloads { fn build() -> Self { Self { cs: chunked(8, 64), cl: chunked(64, 1024), cst: chunked_trl(8, 64, TRL_S), clt: chunked_trl(64, 1024, TRL_L), cl_s: vec![b'x'; 512], cl_l: vec![b'x'; 65536] } } }
@@ -56,8 +45,7 @@ items! {
         }
     }
     fn vs<const E: bool, const D: bool, T: StepDecoder>(b: &[u8], sz: usize, exp: (usize, usize, usize), mut mk: impl FnMut() -> T) {
-        let (mut f, mut s) = (mk(), mk());
-        let (n, p, t) = run_step_full_mut::<E, _>(&mut f, b);
+        let (mut f, mut s) = (mk(), mk()); let (n, p, t) = run_step_full_mut::<E, _>(&mut f, b);
         assert_eq!(((n, p, t.len()), run_split::<E, _>(&mut s, b, sz)), (exp, exp)); assert!(!D || (f.is_done_ok() && s.is_done_ok()));
     }
     fn verify_all(fc: BodyConfig, sc: SecureBodyConfig, p: &BodyPayloads) {
@@ -144,12 +132,7 @@ items! {
     }
     fn main() {
         let Some((cli, pre)) = init_baseline_cli("bodybench") else { return };
-        let (fc, sc, mut p, mut r) = (
-            BodyConfig::default(),
-            SecureBodyConfig::default(),
-            BodyPayloads::build(),
-            Runner::new(!cli.json, bench::timing::EXT_WARMUP, bench::timing::EXT_ROUND, bench::timing::EXT_ROUNDS, bench::timing::EXT_BATCH).with_gate(BaselineGate::from_cli(&cli, pre.as_ref())),
-        );
+        let (fc, sc, mut p, mut r) = (BodyConfig::default(), SecureBodyConfig::default(), BodyPayloads::build(), Runner::new(!cli.json, bench::timing::EXT_WARMUP, bench::timing::EXT_ROUND, bench::timing::EXT_ROUNDS, bench::timing::EXT_BATCH).with_gate(BaselineGate::from_cli(&cli, pre.as_ref())));
         verify_all(fc, sc, &p); run_all(&mut r, fc, sc, &mut p); finish_or_exit(&cli, &r.report, pre.as_ref());
     }
 }
