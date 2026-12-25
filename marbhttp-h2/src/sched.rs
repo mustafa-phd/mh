@@ -128,7 +128,7 @@ compact_items! {
         #[inline(always)] pub(crate) const fn is_empty(&self) -> bool { self.inline_mask == 0 && self.overflow.is_empty() }
         #[inline(always)] pub(crate) const fn inline_mask(&self) -> u8 { self.inline_mask }
         #[inline(always)] pub(crate) fn overflow_slice(&self) -> &[StreamEntry] { &self.overflow }
-        #[inline(always)] pub(crate) fn slot_of_nonzero(&self, sid: u32) -> Option<u32> { let s = inline_slot(sid); if self.inline[s].sid == sid { Some(s as u32) } else if sid == self.last_sid { Some(self.last_slot) } else { self.index.get(sid) } }
+        #[inline(always)] pub(crate) fn slot_of_nonzero(&self, sid: u32) -> Option<u32> { if sid == self.last_sid { Some(self.last_slot) } else { let s = inline_slot(sid); if self.inline[s].sid == sid { Some(s as u32) } else { self.index.get(sid) } } }
         #[inline(always)] pub(crate) fn slot_of(&self, sid: u32) -> Option<u32> { if sid == 0 { None } else { self.slot_of_nonzero(sid) } }
         #[inline(always)] pub(crate) fn get_slot(&self, slot: u32) -> &StreamEntry { let i = slot as usize; if i < INLINE_SLOTS { &self.inline[i] } else { &self.overflow[i - INLINE_SLOTS] } }
         #[inline(always)] pub(crate) fn get_slot_mut(&mut self, slot: u32) -> &mut StreamEntry { let i = slot as usize; if i < INLINE_SLOTS { &mut self.inline[i] } else { &mut self.overflow[i - INLINE_SLOTS] } }
