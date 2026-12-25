@@ -1,3 +1,5 @@
+mod common;
+use common::{enc_frame, enc_headers as encode_block};
 use marbhttp_h2::{encode_frame, encode_settings, validate_h2_request, Frame, H2Config, H2Connection, H2Error, H2Event, H2Role, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, Setting, SettingId};
 use marbhttp_header_secure::{SecureConfig, SecureError};
 
@@ -9,17 +11,9 @@ fn make_client() -> H2Connection {
     H2Connection::new(H2Config::new().with_role(H2Role::Client).with_require_preface(false))
 }
 
-fn encode_block(headers: &[(&[u8], &[u8])], table_size: usize) -> Vec<u8> {
-    let mut enc = HpackEncoder::new(table_size);
-    let mut out = Vec::new();
-    enc.encode_into(headers, &mut out);
-    out
-}
-
 fn open_client_stream(conn: &mut H2Connection, stream_id: u32, path: &[u8]) {
     let block = encode_block(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", path)], 0);
-    let mut wire = Vec::new();
-    encode_frame(&Frame::Headers { stream_id, end_stream: false, end_headers: true, priority: None, header_block: &block, pad_len: 0 }, &mut wire).unwrap();
+    let wire = enc_frame(&Frame::Headers { stream_id, end_stream: false, end_headers: true, priority: None, header_block: &block, pad_len: 0 });
     let (ev, consumed) = conn.feed_frame(&wire).unwrap();
     assert_eq!(consumed, wire.len());
     assert!(matches!(ev, H2Event::RequestHeaders { stream_id: s, .. } if s == stream_id));
