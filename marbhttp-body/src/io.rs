@@ -8,6 +8,7 @@ use crate::{BodyConfig, BodyDecoder, BodyEncoder, BodyPolicy, DrainStep, EncodeP
 
 compact_items! {
     #[inline] fn to_io_err<E: core::error::Error + Send + Sync + 'static>(kind: ErrorKind, e: E) -> io::Error { io::Error::new(kind, e) }
+    #[inline] fn read_no_intr<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> { loop { match r.read(dst) { Err(e) if e.kind() == ErrorKind::Interrupted => continue, res => return res } } }
 
     #[doc = "Streaming `std::io::Read` adapter over any [`BodyDecoder`] with zero-copy common path, trailer preservation, bounded framing spill, and pipelined-byte preservation."]
     #[derive(Debug)] pub struct BodyReader<R, P = BodyConfig, const BUF: usize = 4096> { inner: R, decoder: BodyDecoder<P>, buf: [u8; BUF], pos: usize, filled: usize, scratch: std::vec::Vec<u8>, scratch_pos: usize, pending: std::vec::Vec<u8>, pending_pos: usize, trailers: std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> }
@@ -16,9 +17,7 @@ compact_items! {
         #[doc = "Wraps `inner` and `decoder` seeded with leftover `prefill` wire bytes (preserving exact pipelined byte order even when `prefill.len() > BUF`)."]
         #[inline] pub fn with_prefill(inner: R, decoder: BodyDecoder<P>, prefill: &[u8]) -> Self {
             let mut r = Self::new(inner, decoder);
-            if prefill.len() <= BUF { r.buf[..prefill.len()].copy_from_slice(prefill); r.filled = prefill.len(); }
-            else { r.scratch.extend_from_slice(prefill); }
-            r
+            if prefill.len() <= BUF { r.buf[..prefill.len()].copy_from_slice(prefill); r.filled = prefill.len(); } else { r.scratch.extend_from_slice(prefill); } r
         }
         #[doc = "Returns a shared reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder(&self) -> &BodyDecoder<P> { &self.decoder }
         #[doc = "Returns a mutable reference to the underlying [`BodyDecoder`]."] #[inline(always)] pub const fn decoder_mut(&mut self) -> &mut BodyDecoder<P> { &mut self.decoder }
@@ -26,57 +25,27 @@ compact_items! {
         #[doc = "Returns decoded HTTP trailer `(name, value)` pairs captured during chunked body reading."] #[inline(always)] pub fn trailers(&self) -> &[(std::vec::Vec<u8>, std::vec::Vec<u8>)] { &self.trailers }
         #[doc = "Takes and returns all decoded HTTP trailer `(name, value)` pairs captured so far."] #[inline] pub fn take_trailers(&mut self) -> std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> { core::mem::take(&mut self.trailers) }
         #[doc = "Consumes the adapter and returns `(inner, decoder)`."] #[inline] pub fn into_inner(self) -> (R, BodyDecoder<P>) { (self.inner, self.decoder) }
-        #[inline(always)] fn advance(&mut self, consumed: usize) {
-            if !self.scratch.is_empty() { self.scratch_pos += consumed; if self.scratch_pos == self.scratch.len() { self.scratch.clear(); self.scratch_pos = 0; } }
-            else { self.pos += consumed; }
-        }
-        #[inline(always)] fn spill_cap(&self) -> usize {
-            let cfg = self.decoder.config();
-            cfg.trailer_limits().1.saturating_add(4).max(cfg.limits().1.saturating_add(32))
-        }
+        #[inline(always)] fn advance(&mut self, consumed: usize) { if !self.scratch.is_empty() { self.scratch_pos += consumed; if self.scratch_pos == self.scratch.len() { self.scratch.clear(); self.scratch_pos = 0; } } else { self.pos += consumed; } }
+        #[inline(always)] fn spill_cap(&self) -> usize { let cfg = self.decoder.config(); cfg.trailer_limits().1.saturating_add(4).max(cfg.limits().1.saturating_add(32)) }
     }
     impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         fn refill(&mut self) -> io::Result<bool> {
             let cap = self.spill_cap();
             if self.scratch.is_empty() {
                 if self.pos > 0 { self.buf.copy_within(self.pos..self.filled, 0); self.filled -= self.pos; self.pos = 0; }
-                if self.filled < BUF {
-                    loop {
-                        match self.inner.read(&mut self.buf[self.filled..]) {
-                            Ok(0) => return Ok(false),
-                            Ok(n) => { self.filled += n; return Ok(true); }
-                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
+                if self.filled < BUF { let n = read_no_intr(&mut self.inner, &mut self.buf[self.filled..])?; self.filled += n; return Ok(n > 0); }
                 if BUF >= cap { return Err(io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted")); }
-                self.scratch.reserve(cap.min(BUF.saturating_mul(2)));
-                self.scratch.extend_from_slice(&self.buf[..BUF]);
-                (self.pos, self.filled, self.scratch_pos) = (0, 0, 0);
-            } else if self.scratch_pos > 0 {
-                let rem = self.scratch.len() - self.scratch_pos;
-                self.scratch.copy_within(self.scratch_pos.., 0);
-                self.scratch.truncate(rem);
-                self.scratch_pos = 0;
-            }
+                self.scratch.reserve(cap.min(BUF.saturating_mul(2))); self.scratch.extend_from_slice(&self.buf[..BUF]); (self.pos, self.filled, self.scratch_pos) = (0, 0, 0);
+            } else if self.scratch_pos > 0 { let rem = self.scratch.len() - self.scratch_pos; self.scratch.copy_within(self.scratch_pos.., 0); self.scratch.truncate(rem); self.scratch_pos = 0; }
             if self.scratch.len() >= cap { return Err(io::Error::new(ErrorKind::InvalidData, "body framing buffer exhausted")); }
             let want = (cap - self.scratch.len()).min(BUF.max(1));
-            loop {
-                let res = if BUF > 0 { self.inner.read(&mut self.buf[..want]) } else { let mut b = [0u8; 1]; let r = self.inner.read(&mut b); if let Ok(1) = r { self.scratch.push(b[0]); return Ok(true); } r };
-                match res {
-                    Ok(0) => return Ok(false),
-                    Ok(n) => { self.scratch.extend_from_slice(&self.buf[..n]); return Ok(true); }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
+            let n = if BUF > 0 { let n = read_no_intr(&mut self.inner, &mut self.buf[..want])?; if n > 0 { self.scratch.extend_from_slice(&self.buf[..n]); } n } else { let mut b = [0u8; 1]; let n = read_no_intr(&mut self.inner, &mut b)?; if n > 0 { self.scratch.push(b[0]); } n };
+            Ok(n > 0)
         }
         #[doc = "Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies."]
         pub fn drain(&mut self, max_wire_bytes: usize) -> io::Result<bool> {
             self.pending.clear(); self.pending_pos = 0;
-            if self.decoder.is_done() { return Ok(true); }
-            if self.decoder.is_errored() || self.decoder.needs_eof() { return Ok(false); }
+            if self.decoder.is_done() { return Ok(true); } else if self.decoder.is_errored() || self.decoder.needs_eof() { return Ok(false); }
             let mut rem = max_wire_bytes;
             loop {
                 let slice = if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..] } else { &self.buf[self.pos..self.filled] };
@@ -101,9 +70,8 @@ compact_items! {
             }
             if self.decoder.is_done() { return Ok(0); }
             loop {
-                let has_data = if !self.scratch.is_empty() { self.scratch_pos < self.scratch.len() } else { self.pos < self.filled };
-                if has_data {
-                    let slice = if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..] } else { &self.buf[self.pos..self.filled] };
+                let slice = if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..] } else { &self.buf[self.pos..self.filled] };
+                if !slice.is_empty() {
                     let trailers = &mut self.trailers;
                     match self.decoder.step_with_trailers(slice, |t| trailers.push((t.name.to_vec(), t.value.to_vec()))).map_err(|e| to_io_err(ErrorKind::InvalidData, e))? {
                         Step::Data { data, consumed } => { let n = data.len().min(out.len()); out[..n].copy_from_slice(&data[..n]); if n < data.len() { self.pending.clear(); self.pending.extend_from_slice(&data[n..]); self.pending_pos = 0; } self.advance(consumed); return Ok(n); }
@@ -115,7 +83,6 @@ compact_items! {
             }
         }
     }
-
     #[doc = "Streaming `std::io::Write` adapter over any [`BodyEncoder`] using zero-copy vectored chunk framing."]
     #[derive(Debug)] pub struct BodyWriter<W, P = ()> { inner: W, encoder: BodyEncoder<P> }
     impl<W, P: EncodePolicy> BodyWriter<W, P> {
@@ -136,8 +103,7 @@ compact_items! {
             while !frame.is_empty() {
                 let slices = frame.io_slices();
                 match self.inner.write_vectored(&slices) { Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "failed to write framed body chunk")), Ok(n) => frame.advance(n), Err(e) if e.kind() == ErrorKind::Interrupted => continue, Err(e) => return Err(e) }
-            }
-            Ok(buf.len())
+            } Ok(buf.len())
         }
         #[inline] fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
     }
