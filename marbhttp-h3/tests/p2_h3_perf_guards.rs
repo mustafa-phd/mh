@@ -1,7 +1,7 @@
 marbhttp_header_secure::compact_items! {
 mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/hdrs.rs"] mod hdrs;
 use bidi::bidi_stream; use common::MockTransport as MemTransport; use hdrs::mk_hdrs as encode_headers_frame;
-use marbhttp_h3::{decode_varint, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, QUIC_VERSION_1, QUIC_VERSION_2};
+use marbhttp_h3::{decode_varint, encode_capsule, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2};
 use marbhttp_header_secure::SecureConfig;
 const FORBIDDEN_TRAILERS_41: &str = "te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
 fn req_get(host: &'static [u8], path: &'static [u8]) -> [(&'static [u8], &'static [u8]); 4] { [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", host), (b":path", path)] }
@@ -249,5 +249,60 @@ fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mu
     assert!(ric2 > ric1 && sc.iter().collect::<Vec<_>>() == hdrs2);
     assert_eq!(dec.decode_field_section(&block1, &mut sc, 65_536).unwrap(), ric1);
     assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs1);
+}
+
+#[test] fn wave24d_ric_buckets_many_distinct_blocked_streams_btreemap() {
+    const N: u64 = 2048;
+    let mut enc = QpackEncoder::new(512 * 1024, true);
+    enc.set_max_tracked_sections(4096); enc.set_max_blocked_streams(4096);
+    let (mut fs, mut enc_stream) = (Vec::new(), Vec::new());
+    for i in 0..N {
+        fs.clear(); let val = format!("distinct-ric-bucket-{i:04}");
+        enc.encode_field_section_for_stream(i * 4, &[(b"x-ric-test", val.as_bytes())], &mut fs, Some(&mut enc_stream));
+    }
+    assert_eq!((enc.dynamic_table().insert_count(), enc.potentially_blocked_stream_count(), enc.unacked_section_count(), enc.known_received_count()), (N, N, N as usize, 0));
+    for i in (0..N as usize).step_by(2).rev() { enc.apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation((i as u64) * 4)).unwrap(); }
+    assert_eq!((enc.potentially_blocked_stream_count(), enc.unacked_section_count(), enc.known_received_count()), (N / 2, (N / 2) as usize, 0));
+    enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(1023 * 4)).unwrap();
+    assert_eq!((enc.known_received_count(), enc.potentially_blocked_stream_count(), enc.unacked_section_count()), (1024, N / 4, (N / 2 - 1) as usize));
+    enc.apply_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(512)).unwrap();
+    assert_eq!((enc.known_received_count(), enc.potentially_blocked_stream_count()), (1536, N / 8));
+    for i in (1..N).step_by(2).filter(|&i| i != 1023) { enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(i * 4)).unwrap(); }
+    assert_eq!((enc.known_received_count(), enc.potentially_blocked_stream_count(), enc.unacked_section_count()), (N, 0, 0));
+}
+
+#[test] fn wave24d_single_buffer_static_table_lazy_decoder_table_and_single_pass_capsule_reader() {
+    let base = QPACK_STATIC_TABLE[0].0.as_ptr() as usize;
+    let mut max_end = base;
+    for &(n, v) in &QPACK_STATIC_TABLE {
+        for s in [n, v] { if !s.is_empty() { let p = s.as_ptr() as usize; assert!(p >= base); max_end = max_end.max(p + s.len()); } }
+    }
+    assert!(max_end - base <= 2048, "QPACK_STATIC_TABLE must slice a single packed .rodata buffer (span={})", max_end - base);
+    let mut tbl = QpackDynamicTable::new(4096);
+    assert_eq!(tbl.find(b"x-lazy", b"v1"), None);
+    assert_eq!(tbl.insert(b"x-lazy", b"v1").unwrap(), 0);
+    assert_eq!(tbl.find(b"x-lazy", b"v1"), Some((0, true)));
+    assert_eq!(tbl.find(b"x-lazy", b"v2"), Some((0, false)));
+    let (mut dec, mut enc, mut enc_stream, mut fs) = (QpackDecoder::new(4096, 4), QpackEncoder::new(4096, true), Vec::new(), Vec::new());
+    enc.encode_field_section(&[(b"x-dec-only", b"val-1")], &mut fs, Some(&mut enc_stream));
+    dec.feed_encoder_stream(&enc_stream).unwrap();
+    assert_eq!(dec.dynamic_table().find(b"x-dec-only", b"val-1"), Some((0, true)));
+    let mut wire = Vec::new();
+    encode_capsule(&Capsule::Datagram { payload: b"hello-capsule" }, &mut wire).unwrap();
+    encode_capsule(&Capsule::CloseWebTransportSession { error_code: 42, message: b"done" }, &mut wire).unwrap();
+    encode_capsule(&Capsule::DrainWebTransportSession, &mut wire).unwrap();
+    for split_mode in 0..3 {
+        let (mut reader, mut out) = (CapsuleReader::new(64), Vec::new());
+        let mut feed_part = |part: &[u8]| reader.feed(part, |c| out.push((c.capsule_type(), c.payload().to_vec()))).unwrap();
+        match split_mode {
+            0 => { for b in wire.chunks(1) { feed_part(b); } }
+            1 => { feed_part(&wire[..5]); feed_part(&wire[5..17]); feed_part(&wire[17..]); }
+            _ => { feed_part(&wire); }
+        }
+        reader.finish().unwrap();
+        assert_eq!(out, vec![(0, b"hello-capsule".to_vec()), (0x2843, b"done".to_vec()), (0x78ae, Vec::new())]);
+    }
+    let mut big = Vec::new(); encode_capsule(&Capsule::Datagram { payload: &[0xaa; 65] }, &mut big).unwrap();
+    assert_eq!(CapsuleReader::new(64).feed(&big[..4], |_| {}), Err(H3Error::FrameTooLarge));
 }
 }

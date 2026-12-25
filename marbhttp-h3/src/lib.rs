@@ -230,9 +230,19 @@ pub mod frame {
             #[doc = "Resets all buffered partial capsule state."] #[inline] pub fn clear(&mut self) { self.hdr_len = 0; self.parsed = None; self.payload.clear(); }
             #[doc = "Feeds an incremental stream `DATA` slice, invoking `on_capsule` for each complete [`Capsule`] and returning the count decoded."] pub fn feed(&mut self, mut chunk: &[u8], mut on_capsule: impl FnMut(Capsule<'_>)) -> Result<usize, H3Error> {
                 let mut count = 0usize; while !chunk.is_empty() {
-                    if self.is_empty() { match decode_capsule(chunk, self.max_capsule_len) { Ok((cap, n)) => { on_capsule(cap); count += 1; chunk = &chunk[n..]; continue; } Err(H3Error::Incomplete) => {} Err(e) => return Err(e) } }
-                    if let Some((ty, plen)) = self.parsed { let take = (plen - self.payload.len()).min(chunk.len()); self.payload.extend_from_slice(&chunk[..take]); chunk = &chunk[take..]; if self.payload.len() == plen { self.parsed = None; let res = make_capsule(ty, &self.payload).map(|c| { on_capsule(c); count += 1; }); self.payload.clear(); res?; } }
-                    else { let (prev, take) = (self.hdr_len as usize, (16 - self.hdr_len as usize).min(chunk.len())); self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]); let avail = prev + take; let Ok((ty, n1)) = decode_varint(&self.hdr_buf[..avail]) else { self.hdr_len = avail as u8; break; }; let Ok((length, n2)) = decode_varint(&self.hdr_buf[n1..avail]) else { self.hdr_len = avail as u8; break; }; chunk = &chunk[n1 + n2 - prev..]; self.hdr_len = 0; let plen = usize::try_from(length).map_err(|_| H3Error::FrameTooLarge)?; bail_if!(plen > self.max_capsule_len, H3Error::FrameTooLarge); if chunk.len() >= plen { on_capsule(make_capsule(ty, &chunk[..plen])?); count += 1; chunk = &chunk[plen..]; } else { self.payload.clear(); self.payload.extend_from_slice(chunk); self.parsed = Some((ty, plen)); break; } }
+                    if let Some((ty, plen)) = self.parsed { let take = (plen - self.payload.len()).min(chunk.len()); self.payload.extend_from_slice(&chunk[..take]); chunk = &chunk[take..]; if self.payload.len() == plen { self.parsed = None; let res = make_capsule(ty, &self.payload).map(|c| { on_capsule(c); count += 1; }); self.payload.clear(); res?; } continue; }
+                    let (ty, length) = if self.hdr_len == 0 {
+                        let Ok((ty, n1)) = decode_varint(chunk) else { self.hdr_buf[..chunk.len()].copy_from_slice(chunk); self.hdr_len = chunk.len() as u8; break; };
+                        let Ok((length, n2)) = decode_varint(&chunk[n1..]) else { self.hdr_buf[..chunk.len()].copy_from_slice(chunk); self.hdr_len = chunk.len() as u8; break; };
+                        chunk = &chunk[n1 + n2..]; (ty, length)
+                    } else {
+                        let (prev, take) = (self.hdr_len as usize, (16 - self.hdr_len as usize).min(chunk.len())); self.hdr_buf[prev..prev + take].copy_from_slice(&chunk[..take]); let avail = prev + take;
+                        let Ok((ty, n1)) = decode_varint(&self.hdr_buf[..avail]) else { self.hdr_len = avail as u8; break; };
+                        let Ok((length, n2)) = decode_varint(&self.hdr_buf[n1..avail]) else { self.hdr_len = avail as u8; break; };
+                        chunk = &chunk[n1 + n2 - prev..]; self.hdr_len = 0; (ty, length)
+                    };
+                    let plen = usize::try_from(length).map_err(|_| H3Error::FrameTooLarge)?; bail_if!(plen > self.max_capsule_len, H3Error::FrameTooLarge);
+                    if chunk.len() >= plen { on_capsule(make_capsule(ty, &chunk[..plen])?); count += 1; chunk = &chunk[plen..]; } else { self.payload.clear(); self.payload.extend_from_slice(chunk); self.parsed = Some((ty, plen)); break; }
                 } Ok(count)
             }
         }
