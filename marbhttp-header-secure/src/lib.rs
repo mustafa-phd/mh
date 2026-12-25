@@ -102,11 +102,7 @@ macro_rules! impl_default {
 }
 macro_rules! impl_error_display {
     ($ty:ty { $($var:ident => $msg:literal),+ $(,)? }) => {
-        impl core::fmt::Display for $ty {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(match *self { $(Self::$var => $msg,)+ })
-            }
-        }
+        impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match *self { $(Self::$var => $msg,)+ }) } }
         impl core::error::Error for $ty {}
     };
 }
@@ -230,20 +226,43 @@ compact_items! {
     pub(crate) const SEC_FIRST_MASK_M1: [u32; 16] = [0, 0, 0, 1 << (b'h' & 31), 0, 1 << (b'e' & 31), 1 << (b'u' & 31), 0, 0, 1 << (b'c' & 31), 0, 0, 0, (1 << (b'c' & 31)) | (1 << (b'h' & 31)), 0, 0];
     #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i }
     #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && s.iter().all(|&b| TE_TOKEN_CHARS[b as usize]) }
-    #[inline(always)]
-    pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(mut v: u64, out: &mut S) -> Result<(), SinkOverflow> {
-        let (mut buf, mut i) = ([0u8; 20], 20usize);
-        loop { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(mut u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> {
+        let (mut buf, mut i) = ([0u8; 21], 21usize);
+        loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
+        if neg { i -= 1; buf[i] = b'-'; }
         out.try_extend_from_slice(&buf[i..])
     }
-    #[inline(always)]
-    pub(crate) fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
-        let mut i = 0usize;
+    #[inline(always)] pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v, false, out) }
+    #[inline(always)] pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v.unsigned_abs(), v < 0, out) }
+    #[inline(always)] pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 { let mut m = 0u16; for (i, &b) in c.iter().enumerate() { m |= u16::from(b == target) << i; } m }
+    #[inline(always)] pub(crate) fn scan_all_16(s: &[u8], f: impl Fn(&[u8; 16]) -> [u8; 16]) -> bool {
+        let ((chunks, rem), mut acc) = (s.as_chunks::<16>(), [0u8; 16]);
+        for c in chunks { acc = or16(acc, f(c)); }
+        if !rem.is_empty() { acc = or16(acc, f(chunk16(s, s.len() - 16))); }
+        !is_nonzero16(acc)
+    }
+    #[inline(always)] pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
         while i + 8 <= s.len() {
-            let m = _swar::word_has_mask(read_le_u64(s, i), delim);
-            if m != 0 { let p = i + (m.trailing_zeros() >> 3) as usize; return (&s[..p], Some(&s[p + 1..])); }
+            let w = read_le_u64(s, i);
+            let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\');
+            if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; }
             i += 8;
         }
+        while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; }
+        i
+    }
+    #[derive(Clone, Debug)] pub(crate) struct StreamCursor<'a> { pub rest: &'a [u8], pub started: bool, pub done: bool }
+    impl<'a> StreamCursor<'a> {
+        #[inline(always)] pub const fn new(rest: &'a [u8]) -> Self { Self { rest, started: false, done: false } }
+        #[inline(always)] pub fn step<T, E>(&mut self, empty_err: Option<E>, f: impl FnOnce(&'a [u8]) -> Result<(T, Option<&'a [u8]>), E>) -> Option<Result<T, E>> {
+            if self.done { return None; }
+            if !self.started { self.started = true; self.rest = trim_ows(self.rest); if self.rest.is_empty() { self.done = true; return empty_err.map(Err); } }
+            match f(self.rest) { Ok((v, nx)) => { match nx { Some(r) => self.rest = r, None => self.done = true } Some(Ok(v)) } Err(e) => { self.done = true; Some(Err(e)) } }
+        }
+    }
+    #[inline(always)] pub(crate) fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
+        let mut i = 0usize;
+        while i + 8 <= s.len() { let m = _swar::word_has_mask(read_le_u64(s, i), delim); if m != 0 { let p = i + (m.trailing_zeros() >> 3) as usize; return (&s[..p], Some(&s[p + 1..])); } i += 8; }
         while i < s.len() { if s[i] == delim { return (&s[..i], Some(&s[i + 1..])); } i += 1; }
         (s, None)
     }
@@ -257,10 +276,10 @@ compact_items! {
     #[inline(always)] const fn swar_bad_vchar4(w: u32) -> u32 { (w | w.wrapping_sub(0x2020_2020) | w.wrapping_add(0x0101_0101)) & 0x8080_8080 }
     #[inline(always)] fn bad_val_byte(b: u8) -> u8 { 0x20u8.saturating_sub(b).min(b ^ 0x09) | 1u8.saturating_sub(b ^ 0x7f) }
     #[inline(always)] pub(crate) fn bad_val(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = bad_val_byte(c[i]); } r }
-    #[inline(always)] fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e); } r }
+    #[inline(always)] pub(crate) fn bad_val_fast(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = c[i].wrapping_sub(0x20).saturating_sub(0x5e); } r }
     #[inline(always)] pub(crate) fn bad_alnum_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] { let b = bad_alnum(c); let mut r = [0u8; 16]; for i in 0..16 { r[i] = b[i] & mask[i]; } r }
     #[inline(always)] pub(crate) fn us_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = (if c[i] == b'_' { 0xff } else { 0 }) & mask[i]; } r }
-    #[inline(always)] pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool { let mut eq = [0u8; 16]; for i in 0..16 { eq[i] = if c[i] == b'_' { 0xff } else { 0 }; } masked_nonzero16(eq, nl) }
+    #[inline(always)] pub(crate) fn has_us_le16(c: &[u8; 16], nl: usize) -> bool { is_nonzero16(us_mask16(c, &LEN_MASK[nl])) }
     #[inline(always)]
     pub(crate) fn scan_ge16_pos(v: &[u8], f: fn(&[u8; 16]) -> [u8; 16]) -> usize {
         let l = v.len();
@@ -277,7 +296,6 @@ compact_items! {
         if l - off >= 16 { if is_nonzero16(f(chunk16(v, off))) { return off; } off += 16; }
         if off == l || !is_nonzero16(f(chunk16(v, l - 16))) { l } else { l - 16 }
     }
-    #[inline(always)] fn scan_ge16(v: &[u8], f: fn(&[u8; 16]) -> [u8; 16]) -> bool { scan_ge16_pos(v, f) == v.len() }
     #[inline(always)]
     pub(crate) fn classify_name_kind(n: &[u8]) -> NameKind {
         use NameKind::*;
@@ -392,66 +410,40 @@ compact_items! {
     #[doc(hidden)] pub fn normalized_eq_security(n: &[u8], t: &[u8]) -> bool { n.len() == t.len() && n.iter().zip(t).all(|(&a, &b)| (if a == b'_' { b'-' } else { a.to_ascii_lowercase() }) == b.to_ascii_lowercase()) }
     /// Compares `name` against `target` after stripping all `_` and ASCII lower-casing.
     #[doc(hidden)] pub fn stripped_eq_security(n: &[u8], t: &[u8]) -> bool { let mut ti = 0; n.iter().all(|&b| b == b'_' || (ti < t.len() && b.eq_ignore_ascii_case(&t[ti]) && { ti += 1; true })) && ti == t.len() }
-    #[inline(always)]
-    fn is_security_target_lower(s: &[u8]) -> bool {
+    #[inline(always)] fn is_security_target_lower(s: &[u8]) -> bool {
         match (s.len(), s.first().copied().unwrap_or(0)) {
-            (2, b't') => s == b"te",
-            (4, b'h') => s == b"host",
-            (7, b'u') => s == b"upgrade",
-            (10, b'c') => s == b"connection",
-            (10, b'k') => s == b"keep-alive",
-            (14, b'c') => s == b"content-length",
-            (14, b'h') => s == b"http2-settings",
-            (16, b'p') => s == b"proxy-connection",
-            (17, b't') => s == b"transfer-encoding",
-            _ => false,
+            (2, b't') => s == b"te", (4, b'h') => s == b"host", (7, b'u') => s == b"upgrade", (10, b'c') => s == b"connection", (10, b'k') => s == b"keep-alive",
+            (14, b'c') => s == b"content-length", (14, b'h') => s == b"http2-settings", (16, b'p') => s == b"proxy-connection", (17, b't') => s == b"transfer-encoding", _ => false,
         }
     }
-    #[cold] #[inline(never)]
-    pub(crate) fn is_obscured_security_name(name: &[u8]) -> bool {
+    #[cold] #[inline(never)] pub(crate) fn is_obscured_security_name(name: &[u8]) -> bool {
         let (mut norm, mut strip, mut nl, mut sl, mut has_us) = ([0u8; 17], [0u8; 17], 0usize, 0usize, false);
         for &b in name {
-            if b == b'_' {
-                has_us = true;
-                if nl < 17 { norm[nl] = b'-'; }
-                nl += 1;
-            } else {
-                let lo = b.to_ascii_lowercase();
-                if nl < 17 { norm[nl] = lo; }
-                nl += 1;
-                if sl >= 17 { return false; }
-                strip[sl] = lo;
-                sl += 1;
-            }
+            if b == b'_' { has_us = true; if nl < 17 { norm[nl] = b'-'; } nl += 1; }
+            else { let lo = b.to_ascii_lowercase(); if nl < 17 { norm[nl] = lo; } nl += 1; if sl >= 17 { return false; } (strip[sl], sl) = (lo, sl + 1); }
         }
         has_us && ((nl <= 17 && is_security_target_lower(&norm[..nl])) || is_security_target_lower(&strip[..sl]))
     }
     #[inline(always)] pub(crate) fn reject_if_forbidden_underscore(name: &[u8], strict_no_underscores: bool) -> Result<(), SecureError> { ensure!(!(strict_no_underscores || is_obscured_security_name(name)), SecureError::UnderscoreInHeaderName); Ok(()) }
-    #[inline(always)]
-    pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
+    #[inline(always)] pub(crate) fn is_all_vchar_sp(value: &[u8]) -> bool {
         let l = value.len();
         if l >= 32 {
-            let mut acc = [0u8; 32];
-            let (chunks, _) = value.as_chunks::<32>();
-            for ch in chunks {
-                for i in 0..32 { acc[i] |= ch[i].wrapping_sub(0x20).saturating_sub(0x5e); }
-            }
+            let (mut acc, (chunks, _)) = ([0u8; 32], value.as_chunks::<32>());
+            for ch in chunks { for i in 0..32 { acc[i] |= ch[i].wrapping_sub(0x20).saturating_sub(0x5e); } }
             let tail: &[u8; 32] = value[l - 32..].try_into().unwrap();
             for i in 0..32 { acc[i] |= tail[i].wrapping_sub(0x20).saturating_sub(0x5e); }
             !is_nonzero16(or16(*chunk16(&acc, 0), *chunk16(&acc, 16)))
-        } else if l >= 16 {
-            !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16))))
-        } else if l >= 8 { (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0 }
+        } else if l >= 16 { !is_nonzero16(or16(bad_val_fast(chunk16(value, 0)), bad_val_fast(chunk16(value, l - 16)))) }
+        else if l >= 8 { (swar_bad_vchar8(read_le_u64(value, 0)) | swar_bad_vchar8(read_le_u64(value, l - 8))) == 0 }
         else if l >= 4 { (swar_bad_vchar4(read_le_u32(value, 0)) | swar_bad_vchar4(read_le_u32(value, l - 4))) == 0 }
         else { value.iter().fold(0u8, |a, &b| a | b.wrapping_sub(0x20).saturating_sub(0x5e)) == 0 }
     }
     #[cold] #[inline(never)] fn value_control_free_slow(value: &[u8]) -> bool { value.iter().all(|&b| !is_ctl_byte(b)) }
     /// True when `value` contains no control bytes except TAB and no `0x7F`.
     #[inline] pub fn value_control_free(value: &[u8]) -> bool { is_all_vchar_sp(value) || value_control_free_slow(value) }
-    #[inline(always)]
-    pub(crate) fn tchar_name_valid_no_us(n: &[u8]) -> Result<bool, SecureError> {
+    #[inline(always)] pub(crate) fn tchar_name_valid_no_us(n: &[u8]) -> Result<bool, SecureError> {
         let l = n.len();
-        if l >= 16 { if scan_ge16(n, bad_alnum) { return Ok(false); } }
+        if l >= 16 { if scan_all_16(n, bad_alnum) { return Ok(false); } }
         else if l >= 8 { if (swar_bad_alnum8(read_le_u64(n, 0)) | swar_bad_alnum8(read_le_u64(n, l - 8))) == 0 { return Ok(false); } }
         else if l >= 4 && (swar_bad_alnum4(read_le_u32(n, 0)) | swar_bad_alnum4(read_le_u32(n, l - 4))) == 0 { return Ok(false); }
         validate_tchar_slow(n)

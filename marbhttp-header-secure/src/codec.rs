@@ -23,12 +23,10 @@ pub mod prefixed_int {
     }
     compact_items! {
         impl_error_display!(PrefixedIntError { Incomplete => "incomplete prefixed integer", Overflow => "prefixed integer overflow" });
-        #[cold] #[inline(never)]
-        fn decode_multi(buf: &[u8], mut val: u64) -> Result<(u64, usize), PrefixedIntError> {
+        #[cold] #[inline(never)] fn decode_multi(buf: &[u8], mut val: u64) -> Result<(u64, usize), PrefixedIntError> {
             let (mut shift, mut pos) = (0u32, 1usize);
             loop {
-                let &b = buf.get(pos).ok_or(PrefixedIntError::Incomplete)?;
-                pos += 1;
+                let &b = buf.get(pos).ok_or(PrefixedIntError::Incomplete)?; pos += 1;
                 let chunk = (b & 0x7f) as u64;
                 if shift >= 64 || (shift >= 57 && (chunk >> (64 - shift)) != 0) { return Err(PrefixedIntError::Overflow); }
                 val = val.checked_add(chunk << shift).ok_or(PrefixedIntError::Overflow)?;
@@ -37,37 +35,28 @@ pub mod prefixed_int {
             }
         }
         /// Decodes an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8`, returning `(value, bytes_consumed)`.
-        #[inline(always)]
-        pub fn decode(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), PrefixedIntError> {
+        #[inline(always)] pub fn decode(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), PrefixedIntError> {
             if prefix_bits == 0 || prefix_bits > 8 { return Err(PrefixedIntError::Overflow); }
-            let &first = buf.first().ok_or(PrefixedIntError::Incomplete)?;
-            let mask = ((1u16 << prefix_bits) - 1) as u8;
+            let (&first, mask) = (buf.first().ok_or(PrefixedIntError::Incomplete)?, ((1u16 << prefix_bits) - 1) as u8);
             let initial = (first & mask) as u64;
             if initial < mask as u64 { Ok((initial, 1)) } else { decode_multi(buf, initial) }
         }
-        #[cold] #[inline(never)]
-        fn encode_multi_into<S: ByteSink + ?Sized>(first: u8, mut rem: u64, out: &mut S) -> Result<(), SinkOverflow> {
-            let (mut tmp, mut n) = ([0u8; 11], 1usize);
-            tmp[0] = first;
+        #[cold] #[inline(never)] fn encode_multi_into<S: ByteSink + ?Sized>(first: u8, mut rem: u64, out: &mut S) -> Result<(), SinkOverflow> {
+            let (mut tmp, mut n) = ([0u8; 11], 1usize); tmp[0] = first;
             while rem >= 128 { (tmp[n], rem, n) = (((rem & 0x7f) as u8) | 0x80, rem >> 7, n + 1); }
-            tmp[n] = rem as u8;
-            out.try_extend_from_slice(&tmp[..n + 1])
+            tmp[n] = rem as u8; out.try_extend_from_slice(&tmp[..n + 1])
         }
         /// Encodes `value` into any [`ByteSink`] using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8` and high-bit `first_byte_prefix`.
-        #[inline(always)]
-        pub fn encode_into<S: ByteSink + ?Sized>(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut S) -> Result<(), SinkOverflow> {
+        #[inline(always)] pub fn encode_into<S: ByteSink + ?Sized>(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut S) -> Result<(), SinkOverflow> {
             if prefix_bits == 0 || prefix_bits > 8 { return Err(SinkOverflow); }
             let mask = ((1u16 << prefix_bits) - 1) as u64;
             let hi = first_byte_prefix & !(mask as u8);
-            if value < mask { return out.try_push(hi | (value as u8)); }
-            encode_multi_into(hi | (mask as u8), value - mask, out)
+            if value < mask { out.try_push(hi | (value as u8)) } else { encode_multi_into(hi | (mask as u8), value - mask, out) }
         }
         /// Encodes `value` using an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefixed integer with `prefix_bits` in `1..=8` and high-bit `first_byte_prefix`.
-        #[cfg(feature = "alloc")] #[inline(always)]
-        pub fn encode(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) { let _ = encode_into(value, prefix_bits, first_byte_prefix, out); }
+        #[cfg(feature = "alloc")] #[inline(always)] pub fn encode(value: u64, prefix_bits: u8, first_byte_prefix: u8, out: &mut Vec<u8>) { let _ = encode_into(value, prefix_bits, first_byte_prefix, out); }
         /// Returns the encoded byte length of `value` for `prefix_bits` in `1..=8`.
-        #[inline(always)]
-        pub const fn encoded_len(value: u64, prefix_bits: u8) -> usize {
+        #[inline(always)] pub const fn encoded_len(value: u64, prefix_bits: u8) -> usize {
             if prefix_bits == 0 || prefix_bits > 8 { return 0; }
             let mask = ((1u16 << prefix_bits) - 1) as u64;
             if value < mask { return 1; }
@@ -152,51 +141,37 @@ compact_items! {
         }
         Ok(false)
     }
+    #[inline(always)] fn try_huff_stack<const N: usize, S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, max_1b: usize, prefix_h: u8, out: &mut S) -> Result<bool, SinkOverflow> {
+        let mut buf = [0u8; N];
+        let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut buf[1..], input.len() - 1) else { return Ok(false) };
+        if hlen < max_1b { buf[0] = prefix_h | (hlen as u8); out.try_extend_from_slice(&buf[..1 + hlen])?; }
+        else { out.reserve(prefixed_int::encoded_len(hlen as u64, prefix_bits) + hlen); write_atomic(out, |o| { prefixed_int::encode_into(hlen as u64, prefix_bits, prefix_h, o)?; o.try_extend_from_slice(&buf[1..1 + hlen]) })?; }
+        Ok(true)
+    }
     /// Encodes `input` as an RFC 7541/9204 prefixed string (optionally Huffman-compressed when shorter) into any [`ByteSink`].
-    #[inline]
-    pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
+    #[inline] pub fn encode_string_prefixed<S: ByteSink + ?Sized>(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut S) -> Result<(), SinkOverflow> {
         if prefix_bits == 0 || prefix_bits > 8 { return Err(SinkOverflow); }
-        let max_1b = ((1u16 << prefix_bits) - 1) as usize;
-        macro_rules! try_huff {
-            ($n:expr) => {{
-                let mut buf = [0u8; $n];
-                if let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut buf[1..], input.len() - 1) {
-                    if hlen < max_1b { buf[0] = first_byte_prefix | h_bit_mask | (hlen as u8); out.try_extend_from_slice(&buf[..1 + hlen])?; }
-                    else {
-                        out.reserve(prefixed_int::encoded_len(hlen as u64, prefix_bits) + hlen);
-                        write_atomic(out, |o| { prefixed_int::encode_into(hlen as u64, prefix_bits, first_byte_prefix | h_bit_mask, o)?; o.try_extend_from_slice(&buf[1..1 + hlen]) })?;
-                    }
-                    return Ok(());
-                }
-            }};
-        }
+        let (max_1b, ph) = (((1u16 << prefix_bits) - 1) as usize, first_byte_prefix | h_bit_mask);
         if use_huffman && input.len() > 2 {
-            if input.len() <= 28 { try_huff!(32); }
-            else if input.len() <= 60 { try_huff!(64); }
-            else if input.len() <= 124 { try_huff!(128); }
-            else if encode_string_prefixed_long_huff(input, prefix_bits, h_bit_mask, first_byte_prefix, out)? { return Ok(()); }
+            let done = if input.len() <= 28 { try_huff_stack::<32, _>(input, prefix_bits, max_1b, ph, out)? }
+                else if input.len() <= 60 { try_huff_stack::<64, _>(input, prefix_bits, max_1b, ph, out)? }
+                else if input.len() <= 124 { try_huff_stack::<128, _>(input, prefix_bits, max_1b, ph, out)? }
+                else { encode_string_prefixed_long_huff(input, prefix_bits, h_bit_mask, first_byte_prefix, out)? };
+            if done { return Ok(()); }
         }
         out.reserve(prefixed_int::encoded_len(input.len() as u64, prefix_bits) + input.len());
         write_atomic(out, |o| { prefixed_int::encode_into(input.len() as u64, prefix_bits, first_byte_prefix, o)?; o.try_extend_from_slice(input) })?;
         Ok(())
     }
-    #[cfg(feature = "alloc")] #[inline(never)]
-    fn encode_string_prefixed_vec_stack<const N: usize>(input: &[u8], prefix_h: u8, prefix_raw: u8, out: &mut Vec<u8>) {
+    #[cfg(feature = "alloc")] #[inline(never)] fn encode_string_prefixed_vec_stack<const N: usize>(input: &[u8], prefix_h: u8, prefix_raw: u8, out: &mut Vec<u8>) {
         let mut tmp = [0u8; N];
         if let Some(hlen) = huffman::huffman_encode_into_slice_padded(input, &mut tmp[1..], input.len() - 1) {
-            tmp[0] = prefix_h | (hlen as u8);
-            let start = out.len();
-            out.extend_from_slice(&tmp);
-            out.truncate(start + 1 + hlen);
-            return;
+            tmp[0] = prefix_h | (hlen as u8); let start = out.len(); out.extend_from_slice(&tmp); out.truncate(start + 1 + hlen); return;
         }
-        out.reserve(1 + input.len());
-        out.push(prefix_raw | (input.len() as u8));
-        out.extend_from_slice(input);
+        out.reserve(1 + input.len()); out.push(prefix_raw | (input.len() as u8)); out.extend_from_slice(input);
     }
     /// Encodes an RFC 7541/9204 prefixed string directly into `Vec<u8>` in a single pass.
-    #[cfg(feature = "alloc")] #[inline]
-    pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
+    #[cfg(feature = "alloc")] #[inline] pub fn encode_string_prefixed_vec(input: &[u8], prefix_bits: u8, h_bit_mask: u8, first_byte_prefix: u8, use_huffman: bool, out: &mut Vec<u8>) {
         if use_huffman && (1..=8).contains(&prefix_bits) && input.len() > 2 && input.len() < ((1u16 << prefix_bits) - 1) as usize && input.len() <= 127 {
             let (ph, pr) = (first_byte_prefix | h_bit_mask, first_byte_prefix);
             if input.len() <= 28 { encode_string_prefixed_vec_stack::<32>(input, ph, pr, out); }
@@ -262,15 +237,11 @@ compact_items! {
         let m = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         m ^ (m >> 32)
     }
-    #[cold] #[inline(never)]
-    fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
+    #[cold] #[inline(never)] fn copy_long_cold(dst: &mut [u8], src: &[u8]) {
         let len = src.len();
-        if len <= 64 { dst[..32].copy_from_slice(&src[..32]); dst[len - 32..len].copy_from_slice(&src[len - 32..len]); }
-        else { dst[..len].copy_from_slice(src); }
+        if len <= 64 { dst[..32].copy_from_slice(&src[..32]); dst[len - 32..len].copy_from_slice(&src[len - 32..len]); } else { dst[..len].copy_from_slice(src); }
     }
-    /// Copies `src` into `dst[..src.len()]` using inline fixed-width overlapping copies for `<= 32` bytes.
-    #[inline(always)]
-    pub(crate) fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
+    #[inline(always)] pub(crate) fn copy_short_inline(dst: &mut [u8], src: &[u8]) {
         let len = src.len();
         if len <= 16 {
             if len >= 8 { dst[..8].copy_from_slice(&src[..8]); dst[len - 8..len].copy_from_slice(&src[len - 8..len]); }
@@ -280,15 +251,11 @@ compact_items! {
         else { copy_long_cold(dst, src); }
     }
     /// Copies `len` bytes from `src[src_off..]` into `dst[dst_off..]` using padded 32-byte chunks when both buffers have 32-byte tail padding.
-    #[inline(always)]
-    pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
-        if len <= 32 {
-            let a = *src[src_off..src_off + 32].first_chunk::<32>().unwrap();
-            dst[dst_off..dst_off + 32].copy_from_slice(&a);
-        } else if len <= 64 {
+    #[inline(always)] pub fn copy_short_padded(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, len: usize) {
+        if len <= 32 { dst[dst_off..dst_off + 32].copy_from_slice(src[src_off..src_off + 32].first_chunk::<32>().unwrap()); }
+        else if len <= 64 {
             let (a, b) = (*src[src_off..src_off + 32].first_chunk::<32>().unwrap(), *src[src_off + len - 32..src_off + len].first_chunk::<32>().unwrap());
-            dst[dst_off..dst_off + 32].copy_from_slice(&a);
-            dst[dst_off + len - 32..dst_off + len].copy_from_slice(&b);
+            dst[dst_off..dst_off + 32].copy_from_slice(&a); dst[dst_off + len - 32..dst_off + len].copy_from_slice(&b);
         } else { copy_long_cold(&mut dst[dst_off..dst_off + len], &src[src_off..src_off + len]); }
     }
 }
