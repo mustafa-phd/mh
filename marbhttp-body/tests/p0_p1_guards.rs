@@ -86,12 +86,16 @@ fn multipart_rfc2046_nested_prefix_and_binary_delimiters() {
     // Double-dash closing delimiters followed by non-EOL bytes (--bnd--X, --bnd--\rX, --bnd-- \t \rX, etc.)
     // must fail consistently with MalformedDelimiter across every split size (strict chunk-split invariance).
     let malformed_close_cases: &[&[u8]] = &[
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r \n",
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\x06\n",
+        b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r*",
         b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\x0b",
         b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\rB",
         b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r'\n",
         b"--bnd\r\n\r\nhi\r\n--bnd--\rX",
         b"--bnd\r\n\r\nhi\r\n--bnd--X",
         b"--bnd\r\n\r\nhi\r\n--bnd---",
+        b"--bnd\r\n\r\nhi\r\n--bnd--nested\r\n",
         b"--bnd\r\n\r\nhi\r\n--bnd--nested\r\n--bnd--\r\n",
         b"--bnd\r\n\r\nhi\r\n--bnd-- \t \rX",
         b"--bnd\r\n\r\nhi\r\n--bnd-- \t X",
