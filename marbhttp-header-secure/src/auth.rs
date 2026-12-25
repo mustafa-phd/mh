@@ -39,45 +39,21 @@ compact_items! {
     #[doc = "Payload accompanying an authentication scheme in credentials or challenges."] #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum AuthPayload<'a> { #[doc = "Scheme only, with no parameters or `token68`."] Empty, #[doc = "Single RFC 9110 `token68` value."] Token68(&'a [u8]), #[doc = "Comma-separated RFC 9110 `auth-param` list."] Params(AuthParamIter<'a>) }
     #[doc = "Parsed `Authorization` or `Proxy-Authorization` credentials (redacted in [`fmt::Debug`])."] #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum Credentials<'a> {
-        #[doc = "`Basic <token68>` raw base64 payload (decode with [`decode_basic_into`])."] Basic(&'a [u8]), #[doc = "`Bearer <token68>` token payload."] Bearer(&'a [u8]),
-        #[doc = "`Digest` `auth-param` iterator."] Digest(AuthParamIter<'a>),
-        #[doc = "Custom scheme with its validated [`AuthPayload`]."] Other { #[doc = "Validated scheme token."] scheme: &'a [u8], #[doc = "Validated credential payload."] payload: AuthPayload<'a> },
-    }
-    #[doc = "Decoded RFC 7617 `Basic` `(user_id, password)` pair (redacted in [`fmt::Debug`])."] #[derive(Clone, Copy, PartialEq, Eq)]
-    pub struct BasicCredentials<'a> { #[doc = "User identifier before the first `:`."] pub user_id: &'a [u8], #[doc = "Password slice after the first `:` (may be empty or contain `:`)."] pub password: &'a [u8] }
-    #[doc = "Single parsed RFC 9110 §11.6.1 `WWW-Authenticate` or `Proxy-Authenticate` challenge."] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Challenge<'a> { #[doc = "Classified authentication scheme."] pub scheme: AuthScheme<'a>, #[doc = "Challenge payload (`Empty`, `Token68`, or `Params`)."] pub payload: AuthPayload<'a> }
+    pub enum Credentials<'a> { #[doc = "`Basic <token68>` raw base64 payload (decode with [`decode_basic_into`])."] Basic(&'a [u8]), #[doc = "`Bearer <token68>` token payload."] Bearer(&'a [u8]), #[doc = "`Digest` `auth-param` iterator."] Digest(AuthParamIter<'a>), #[doc = "Custom scheme with its validated [`AuthPayload`]."] Other { #[doc = "Validated scheme token."] scheme: &'a [u8], #[doc = "Validated credential payload."] payload: AuthPayload<'a> } }
+    #[doc = "Decoded RFC 7617 `Basic` `(user_id, password)` pair (redacted in [`fmt::Debug`])."] #[derive(Clone, Copy, PartialEq, Eq)] pub struct BasicCredentials<'a> { #[doc = "User identifier before the first `:`."] pub user_id: &'a [u8], #[doc = "Password slice after the first `:` (may be empty or contain `:`)."] pub password: &'a [u8] }
+    #[doc = "Single parsed RFC 9110 §11.6.1 `WWW-Authenticate` or `Proxy-Authenticate` challenge."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Challenge<'a> { #[doc = "Classified authentication scheme."] pub scheme: AuthScheme<'a>, #[doc = "Challenge payload (`Empty`, `Token68`, or `Params`)."] pub payload: AuthPayload<'a> }
     #[doc = "Zero-copy fused iterator over comma-separated RFC 9110 §11.6.1 challenges."] #[derive(Clone, Debug)] pub struct ChallengeIter<'a> { rest: &'a [u8], started: bool, done: bool }
-    impl_error_display!(AuthError {
-        Empty => "empty authentication header", InvalidScheme => "invalid authentication scheme", InvalidToken68 => "invalid token68",
-        InvalidParam => "invalid auth-param", InvalidBase64 => "invalid Basic base64 payload", MissingColon => "missing ':' in Basic credentials",
-        InvalidControlByte => "forbidden control byte in auth header", BufferTooSmall => "output buffer too small", InvalidSyntax => "invalid authentication header syntax",
-    });
+    impl_error_display!(AuthError { Empty => "empty authentication header", InvalidScheme => "invalid authentication scheme", InvalidToken68 => "invalid token68", InvalidParam => "invalid auth-param", InvalidBase64 => "invalid Basic base64 payload", MissingColon => "missing ':' in Basic credentials", InvalidControlByte => "forbidden control byte in auth header", BufferTooSmall => "output buffer too small", InvalidSyntax => "invalid authentication header syntax" });
     impl From<SinkOverflow> for AuthError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
     impl fmt::Debug for AuthParam<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("AuthParam").field("name", &self.name).field("value", &"<redacted>").field("quoted", &self.quoted).finish() } }
     impl fmt::Debug for AuthParamIter<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("AuthParamIter(<redacted>)") } }
     impl fmt::Debug for AuthPayload<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(match self { Self::Empty => "AuthPayload::Empty", Self::Token68(_) => "AuthPayload::Token68(<redacted>)", Self::Params(_) => "AuthPayload::Params(<redacted>)" }) } }
-    impl fmt::Debug for Credentials<'_> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self {
-            Self::Basic(_) => f.write_str("Credentials::Basic(<redacted>)"), Self::Bearer(_) => f.write_str("Credentials::Bearer(<redacted>)"),
-            Self::Digest(_) => f.write_str("Credentials::Digest(<redacted>)"),
-            Self::Other { scheme, .. } => f.debug_struct("Credentials::Other").field("scheme", scheme).field("payload", &"<redacted>").finish(),
-        } } }
+    impl fmt::Debug for Credentials<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Basic(_) => f.write_str("Credentials::Basic(<redacted>)"), Self::Bearer(_) => f.write_str("Credentials::Bearer(<redacted>)"), Self::Digest(_) => f.write_str("Credentials::Digest(<redacted>)"), Self::Other { scheme, .. } => f.debug_struct("Credentials::Other").field("scheme", scheme).field("payload", &"<redacted>").finish() } } }
     impl fmt::Debug for BasicCredentials<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("BasicCredentials").field("user_id", &"<redacted>").field("password", &"<redacted>").finish() } }
-    const AUTH_LUT: [u8; 256] = {
-        let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 {
-            let (b, ows) = (i as u8, matches!(i as u8, b' ' | b'\t') as u8);
-            let t68 = (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')) as u8;
-            (t[i], i) = ((TE_TOKEN_CHARS[i] as u8) | (ows << 1) | (((ows != 0 || b == b',') as u8) << 2) | (t68 << 3), i + 1);
-        } t };
-    #[inline(always)] fn bad_token68_body(c: &[u8; 16]) -> [u8; 16] {
-        let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)).min(b ^ b'+').min(b ^ b'_').min(b ^ b'~'); } r }
+    const AUTH_LUT: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 { let (b, ows) = (i as u8, matches!(i as u8, b' ' | b'\t') as u8); let t68 = (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')) as u8; (t[i], i) = ((TE_TOKEN_CHARS[i] as u8) | (ows << 1) | (((ows != 0 || b == b',') as u8) << 2) | (t68 << 3), i + 1); } t };
+    #[inline(always)] fn bad_token68_body(c: &[u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)).min(b ^ b'+').min(b ^ b'_').min(b ^ b'~'); } r }
     #[cold] #[inline(never)] fn ctl_or(s: &[u8], err: AuthError) -> AuthError { if !value_control_free(s) { AuthError::InvalidControlByte } else { err } }
-    /// Returns `true` iff `s` matches RFC 9110 §11.2 `token68 = 1*(ALPHA/DIGIT/"-"/"."/"_"/"~"/"+"/"/") *"="`.
-    #[inline] pub fn is_valid_token68(s: &[u8]) -> bool {
-        let mut n = s.len(); while n > 0 && s[n - 1] == b'=' { n -= 1; } if n == 0 { return false; }
-        let body = &s[..n]; if n >= 16 { return scan_all_16(body, bad_token68_body); } body.iter().all(|&b| (AUTH_LUT[b as usize] & 8) != 0) }
+    #[doc = "Returns `true` iff `s` matches RFC 9110 §11.2 `token68 = 1*(ALPHA/DIGIT/\"-\"/\".\"/\"_\"/\"~\"/\"+\"/\"/\") *\"=\"`."] #[inline] pub fn is_valid_token68(s: &[u8]) -> bool { let mut n = s.len(); while n > 0 && s[n - 1] == b'=' { n -= 1; } if n == 0 { return false; } let body = &s[..n]; if n >= 16 { return scan_all_16(body, bad_token68_body); } body.iter().all(|&b| (AUTH_LUT[b as usize] & 8) != 0) }
     #[inline(always)] fn scan_token(s: &[u8], mut i: usize) -> usize { while i < s.len() && (AUTH_LUT[s[i] as usize] & 1) != 0 { i += 1; } i }
     #[inline(always)] fn skip_ows_comma(s: &[u8], mut i: usize) -> usize { while i < s.len() && (AUTH_LUT[s[i] as usize] & 4) != 0 { i += 1; } i }
     #[inline(always)] fn skip_ows_opt(s: &[u8], i: usize) -> usize { if i < s.len() && (AUTH_LUT[s[i] as usize] & 2) != 0 { skip_ows(s, i + 1) } else { i } }

@@ -61,6 +61,12 @@ def_items! {
                 #[doc = "Returns `true` if the method is idempotent per RFC 9110 §9.2.2 (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`)."] #[inline] pub const fn is_idempotent(self) -> bool { matches!(self, Self::Get | Self::Head | Self::Put | Self::Delete | Self::Options | Self::Trace) }
             }
             impl fmt::Display for Method { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+            impl AsRef<str> for Method { #[inline] fn as_ref(&self) -> &str { self.as_str() } } impl AsRef<[u8]> for Method { #[inline] fn as_ref(&self) -> &[u8] { self.as_bytes() } }
+            impl TryFrom<&[u8]> for Method { type Error = Error; #[inline] fn try_from(b: &[u8]) -> result::Result<Self, Error> { Self::from_bytes(b).ok_or(Error::Token) } }
+            impl TryFrom<&str> for Method { type Error = Error; #[inline] fn try_from(s: &str) -> result::Result<Self, Error> { Self::from_bytes(s.as_bytes()).ok_or(Error::Token) } }
+            impl str::FromStr for Method { type Err = Error; #[inline] fn from_str(s: &str) -> result::Result<Self, Error> { Self::try_from(s) } }
+            impl PartialEq<str> for Method { #[inline] fn eq(&self, o: &str) -> bool { self.as_str() == o } } impl PartialEq<&str> for Method { #[inline] fn eq(&self, o: &&str) -> bool { self.as_str() == *o } }
+            impl PartialEq<[u8]> for Method { #[inline] fn eq(&self, o: &[u8]) -> bool { self.as_bytes() == o } } impl PartialEq<&[u8]> for Method { #[inline] fn eq(&self, o: &&[u8]) -> bool { self.as_bytes() == *o } }
             impl From<Method> for marbhttp_header_secure::RequestMethod { #[inline] fn from(m: Method) -> Self { match m { Method::Head => Self::Head, Method::Connect => Self::Connect, _ => Self::Other } } }
             impl From<Method> for cors::CorsMethod<'static> { #[inline] fn from(m: Method) -> Self { match m { $(Method::$v => Self::$v,)* } } }
             impl<'a> TryFrom<cors::CorsMethod<'a>> for Method { type Error = cors::CorsError; #[inline] fn try_from(m: cors::CorsMethod<'a>) -> core::result::Result<Self, Self::Error> { match m { $(cors::CorsMethod::$v => Ok(Self::$v),)* cors::CorsMethod::Other(_) => Err(cors::CorsError::InvalidMethod) } } }
@@ -72,6 +78,7 @@ def_items! {
             impl StatusCode {
                 $(#[doc = $doc] pub const $c: Self = Self($v);)*
                 #[doc = "Validates and constructs a [`StatusCode`] if `code` is in `100..=599`."] #[inline] pub const fn from_u16(code: u16) -> Option<Self> { if code >= 100 && code <= 599 { Some(Self(code)) } else { None } }
+                #[doc = "Parses a 3-digit ASCII HTTP status code (`100..=599`)."] #[inline] pub const fn from_bytes(b: &[u8]) -> Option<Self> { if b.len() != 3 { return None; } let (d0, d1, d2) = (b[0].wrapping_sub(b'0'), b[1].wrapping_sub(b'0'), b[2].wrapping_sub(b'0')); if d0 <= 9 && d1 <= 9 && d2 <= 9 { Self::from_u16((d0 as u16) * 100 + (d1 as u16) * 10 + (d2 as u16)) } else { None } }
                 #[doc = "Returns the numeric status code (`100..=599`)."] #[inline] pub const fn as_u16(self) -> u16 { self.0 }
                 #[doc = "Returns `true` for `1xx` informational status codes."] #[inline] pub const fn is_informational(self) -> bool { self.0 < 200 }
                 #[doc = "Returns `true` for `2xx` success status codes."] #[inline] pub const fn is_success(self) -> bool { self.0 >= 200 && self.0 < 300 }
@@ -81,10 +88,18 @@ def_items! {
                 #[doc = "Returns the canonical IANA/RFC 9110 reason phrase for common status codes."] #[inline] pub const fn canonical_reason(self) -> Option<&'static str> { let r = marbhttp_header_secure::canonical_reason(self.0); if r.is_empty() { None } else { Some(r) } }
             } }; }
     def_status_consts!(
-        OK = 200 => "`200 OK`", CREATED = 201 => "`201 Created`", NO_CONTENT = 204 => "`204 No Content`", PARTIAL_CONTENT = 206 => "`206 Partial Content`",
-        NOT_MODIFIED = 304 => "`304 Not Modified`", BAD_REQUEST = 400 => "`400 Bad Request`", UNAUTHORIZED = 401 => "`401 Unauthorized`", FORBIDDEN = 403 => "`403 Forbidden`",
-        NOT_FOUND = 404 => "`404 Not Found`", INTERNAL_SERVER_ERROR = 500 => "`500 Internal Server Error`", BAD_GATEWAY = 502 => "`502 Bad Gateway`", SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`",
+        CONTINUE = 100 => "`100 Continue`", SWITCHING_PROTOCOLS = 101 => "`101 Switching Protocols`", EARLY_HINTS = 103 => "`103 Early Hints`",
+        OK = 200 => "`200 OK`", CREATED = 201 => "`201 Created`", ACCEPTED = 202 => "`202 Accepted`", NON_AUTHORITATIVE_INFORMATION = 203 => "`203 Non-Authoritative Information`", NO_CONTENT = 204 => "`204 No Content`", RESET_CONTENT = 205 => "`205 Reset Content`", PARTIAL_CONTENT = 206 => "`206 Partial Content`",
+        MULTIPLE_CHOICES = 300 => "`300 Multiple Choices`", MOVED_PERMANENTLY = 301 => "`301 Moved Permanently`", FOUND = 302 => "`302 Found`", SEE_OTHER = 303 => "`303 See Other`", NOT_MODIFIED = 304 => "`304 Not Modified`", TEMPORARY_REDIRECT = 307 => "`307 Temporary Redirect`", PERMANENT_REDIRECT = 308 => "`308 Permanent Redirect`",
+        BAD_REQUEST = 400 => "`400 Bad Request`", UNAUTHORIZED = 401 => "`401 Unauthorized`", PAYMENT_REQUIRED = 402 => "`402 Payment Required`", FORBIDDEN = 403 => "`403 Forbidden`", NOT_FOUND = 404 => "`404 Not Found`", METHOD_NOT_ALLOWED = 405 => "`405 Method Not Allowed`", NOT_ACCEPTABLE = 406 => "`406 Not Acceptable`", PROXY_AUTHENTICATION_REQUIRED = 407 => "`407 Proxy Authentication Required`", REQUEST_TIMEOUT = 408 => "`408 Request Timeout`", CONFLICT = 409 => "`409 Conflict`", GONE = 410 => "`410 Gone`", LENGTH_REQUIRED = 411 => "`411 Length Required`", PRECONDITION_FAILED = 412 => "`412 Precondition Failed`", PAYLOAD_TOO_LARGE = 413 => "`413 Payload Too Large`", URI_TOO_LONG = 414 => "`414 URI Too Long`", UNSUPPORTED_MEDIA_TYPE = 415 => "`415 Unsupported Media Type`", RANGE_NOT_SATISFIABLE = 416 => "`416 Range Not Satisfiable`", EXPECTATION_FAILED = 417 => "`417 Expectation Failed`", MISDIRECTED_REQUEST = 421 => "`421 Misdirected Request`", UNPROCESSABLE_ENTITY = 422 => "`422 Unprocessable Entity`", UPGRADE_REQUIRED = 426 => "`426 Upgrade Required`", PRECONDITION_REQUIRED = 428 => "`428 Precondition Required`", TOO_MANY_REQUESTS = 429 => "`429 Too Many Requests`", REQUEST_HEADER_FIELDS_TOO_LARGE = 431 => "`431 Request Header Fields Too Large`", UNAVAILABLE_FOR_LEGAL_REASONS = 451 => "`451 Unavailable For Legal Reasons`",
+        INTERNAL_SERVER_ERROR = 500 => "`500 Internal Server Error`", NOT_IMPLEMENTED = 501 => "`501 Not Implemented`", BAD_GATEWAY = 502 => "`502 Bad Gateway`", SERVICE_UNAVAILABLE = 503 => "`503 Service Unavailable`", GATEWAY_TIMEOUT = 504 => "`504 Gateway Timeout`", HTTP_VERSION_NOT_SUPPORTED = 505 => "`505 HTTP Version Not Supported`", INSUFFICIENT_STORAGE = 507 => "`507 Insufficient Storage`", LOOP_DETECTED = 508 => "`508 Loop Detected`", NETWORK_AUTHENTICATION_REQUIRED = 511 => "`511 Network Authentication Required`",
     );
+    impl Default for StatusCode { #[inline] fn default() -> Self { Self::OK } } impl From<StatusCode> for u16 { #[inline] fn from(s: StatusCode) -> u16 { s.0 } }
+    impl TryFrom<u16> for StatusCode { type Error = Error; #[inline] fn try_from(c: u16) -> result::Result<Self, Error> { Self::from_u16(c).ok_or(Error::Status) } }
+    impl TryFrom<&[u8]> for StatusCode { type Error = Error; #[inline] fn try_from(b: &[u8]) -> result::Result<Self, Error> { Self::from_bytes(b).ok_or(Error::Status) } }
+    impl TryFrom<&str> for StatusCode { type Error = Error; #[inline] fn try_from(s: &str) -> result::Result<Self, Error> { Self::from_bytes(s.as_bytes()).ok_or(Error::Status) } }
+    impl str::FromStr for StatusCode { type Err = Error; #[inline] fn from_str(s: &str) -> result::Result<Self, Error> { Self::try_from(s) } }
+    impl PartialEq<u16> for StatusCode { #[inline] fn eq(&self, o: &u16) -> bool { self.0 == *o } } impl PartialEq<StatusCode> for u16 { #[inline] fn eq(&self, o: &StatusCode) -> bool { *self == o.0 } }
     impl fmt::Display for StatusCode { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}", self.0) } }
     #[doc = "Error returned by [`parse_chunk_size`] when a chunk-size line is malformed."] #[derive(Copy, Clone, Debug, PartialEq, Eq)] pub struct InvalidChunkSize;
     impl fmt::Display for InvalidChunkSize { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("invalid chunk size") } }
@@ -320,7 +335,6 @@ pub mod range {
         impl core::iter::FusedIterator for ByteRangeIter<'_> {}
         #[doc = "Parses a `Range` header value (`bytes=...`) into a zero-allocation iterator of specs."] #[inline(always)] pub fn parse_range_header(input: &[u8]) -> Result<ByteRangeIter<'_>, RangeError> { Ok(ByteRangeIter { rest: &input[parse_prefix(input)?..], done: false }) }
         #[cold] #[inline(never)] fn parse_byte_ranges_slow(input: &[u8], mut i: usize, mut count: usize, out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-            if i == 6 && count == 0 && input.len() < 20 && let Some(n) = parse_byte_ranges_short(input, out) { return Ok(n); }
             i = if count == 0 { parse_prefix(input)? } else { skip_ows(input, i) };
             loop { let (spec, next) = parse_one_at(input, i)?; ensure!(count < out.len(), RangeError::TooManyRanges); out[count] = spec; count += 1; match next { Some(ni) => i = ni, None => return Ok(count) } }
         }
@@ -334,11 +348,11 @@ pub mod range {
                 out[cnt] = spec; cnt += 1; if i == len { return Some(cnt); }
                 if b[i] != b',' { return None; } i += 1; if i < len && b[i] == b' ' { i += 1; } } }
         #[doc = "Parses a `Range` header value into `out`, returning the number of specs written."] #[inline(always)] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
-            #[cfg(target_arch = "x86_64")]
             if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
-                return match crate::simd::parse_byte_ranges_fast_x86(input, out) { Ok(n) => Ok(n), Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out) }; }
-            #[cfg(not(target_arch = "x86_64"))]
-            if (8..20).contains(&input.len()) && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") && let Some(n) = parse_byte_ranges_short(input, out) { return Ok(n); }
+                if input.len() < 20 { return match parse_byte_ranges_short(input, out) { Some(n) => Ok(n), None => parse_byte_ranges_slow(input, 0, 0, out) }; }
+                #[cfg(target_arch = "x86_64")]
+                return match crate::simd::parse_byte_ranges_fast_x86(input, out) { Ok(n) => Ok(n), Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out) };
+            }
             parse_byte_ranges_slow(input, 0, 0, out) }
         #[doc = "Parses an RFC 9110 §14.4 `Content-Range` header value (`bytes start-end/len|*` or `bytes */len`)."] #[inline] pub fn parse_content_range(input: &[u8]) -> Result<ContentRange, RangeError> {
             let b = trim_ows(input); let p = b.get(..6).ok_or(RangeError::InvalidUnit)?; ensure!(is_bytes_unit(p) && p[5] == b' ', RangeError::InvalidUnit);
@@ -442,7 +456,14 @@ pub mod cond {
         impl RetryAfter {
             #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_retry_after(input) }
             #[doc = "Formats this `Retry-After` value into `buf` without allocation, returning `None` if `buf` is too small or an inner [`HttpDate`] is invalid."] #[inline] pub fn format_into(self, buf: &mut [u8]) -> Option<&str> {
-                match self { Self::DelaySeconds(s) => { let n = crate::range::write_u64_dec(s, buf)?; /* SAFETY: `write_u64_dec` writes only ASCII digits `'0'..='9'` into `buf[..n]`. */ Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) }) } Self::Date(d) => d.format_into(buf) }
+                match self {
+                    Self::DelaySeconds(s) => {
+                        let n = crate::range::write_u64_dec(s, buf)?;
+                        // SAFETY: `write_u64_dec` writes only ASCII digits `'0'..='9'` into `buf[..n]`.
+                        Some(unsafe { crate::simd::ascii_str_unchecked(&buf[..n]) })
+                    }
+                    Self::Date(d) => d.format_into(buf),
+                }
             } }
         impl fmt::Display for RetryAfter { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut buf = [0u8; 29]; f.write_str(self.format_into(&mut buf).ok_or(fmt::Error)?) } }
         #[doc = "Parses an RFC 9110 §10.2.3 `Retry-After` header value (`delay-seconds` or `HTTP-date`)."] #[inline] pub fn parse_retry_after(input: &[u8]) -> Result<RetryAfter, CondError> {
@@ -477,7 +498,7 @@ pub mod cond {
                 let (pfx_len, tlen) = (if self.weak { 3usize } else { 1usize }, self.tag.len());
                 let total = tlen.checked_add(pfx_len + 1)?; if dst.len() < total { return None; }
                 // SAFETY: `dst.len() >= total == pfx_len + tlen + 1`.
-                unsafe { let p = dst.as_mut_ptr(); if self.weak { *p = b'W'; *p.add(1) = b'/'; *p.add(2) = b'"'; } else { *p = b'"'; } core::ptr::copy_nonoverlapping(self.tag.as_ptr(), p.add(pfx_len), tlen); *p.add(total - 1) = b'"'; }
+                unsafe { let p = dst.as_mut_ptr(); if self.weak { *p = b'W'; *p.add(1) = b'/'; *p.add(2) = b'"'; } else { *p = b'"'; } let d = p.add(pfx_len); if tlen < 16 { for k in 0..tlen { *d.add(k) = *self.tag.as_ptr().add(k); } } else { core::ptr::copy_nonoverlapping(self.tag.as_ptr(), d, tlen); } *p.add(total - 1) = b'"'; }
                 Some(total) } }
         #[inline(always)] fn parse_etag_from(b: &[u8], i: usize) -> Result<(EntityTag<'_>, usize), CondError> {
             let (weak, start) = if i + 3 <= b.len() && b[i] == b'W' && b[i + 1] == b'/' { (true, i + 2) } else { (false, i) };
@@ -569,7 +590,7 @@ pub mod cond {
                         macro_rules! push_tok { ($tok:expr) => {{
                             let tok: &[u8] = $tok; let sep = if pos > 0 { 2usize } else { 0usize }; if cap - pos < sep + tok.len() { return None; }
                             // SAFETY: `pos + sep + tok.len() <= cap == dst.len()`.
-                            unsafe { if sep > 0 { *dp.add(pos) = b','; *dp.add(pos + 1) = b' '; pos += 2; } core::ptr::copy_nonoverlapping(tok.as_ptr(), dp.add(pos), tok.len()); }
+                            unsafe { if sep > 0 { *dp.add(pos) = b','; *dp.add(pos + 1) = b' '; pos += 2; } let d = dp.add(pos); for k in 0..tok.len() { *d.add(k) = *tok.as_ptr().add(k); } }
                             pos += tok.len();
                         }}; }
                         macro_rules! push_num { ($pfx:expr, $n:expr) => {{ push_tok!($pfx); pos += crate::range::write_u64_dec($n as u64, &mut dst[pos..])?; }}; }
@@ -651,13 +672,13 @@ pub mod uri {
     use marbhttp_header_secure::{SecureError, SliceSink, Span};
     crate::def_items! {
         #[cold] #[inline(never)] fn parse_target_slow(buf: &[u8], span: Span, br: bool) -> Result<ParsedTarget, SecureError> { marbhttp_header_secure::uri::parse_target_with_browser(buf, span, br) }
-        #[inline(always)] fn parse_target_non_origin_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
+        #[inline] fn parse_target_non_origin_bytes(bytes: &[u8]) -> Result<ParsedTarget, SecureError> {
             #[cfg(target_arch = "x86_64")] if let Some(t) = crate::simd::parse_target_abs_sse2(bytes, 0) { return Ok(t); }
             let len = u32::try_from(bytes.len()).map_err(|_| SecureError::MalformedRequestTarget)?;
             parse_target_slow(bytes, Span { off: 0, len }, false)
         }
         #[cfg(target_arch = "x86_64")] #[inline(always)] fn parse_origin_fast(ps: &[u8], off: u32) -> Option<ParsedTarget> {
-            let pq = if ps.len() == 1 { Some(PathAndQuery { path: Span { off, len: 1 }, query: None }) } else if ps[1] == b'/' { None } else { crate::simd::scan_pq_sse2(ps, off) };
+            let pq = if ps.len() == 1 { Some(PathAndQuery { path: Span { off, len: 1 }, query: None }) } else if ps[1] == b'/' { None } else { crate::simd::scan_pq_tail_sse2(ps, off) };
             pq.map(|pq| ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) })
         }
         #[doc = "Parses and validates an RFC 9112 §3.2 request-target at `span` in `buf` with configurable browser-target leniency."] #[inline] pub fn parse_target_with_browser(buf: &[u8], span: Span, allow_browser_target: bool) -> Result<ParsedTarget, SecureError> {

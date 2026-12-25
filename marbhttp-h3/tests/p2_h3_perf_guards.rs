@@ -215,4 +215,53 @@ fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mu
     for sid in (0..80u64).filter(|&i| i != 39).chain(200..212u64).map(|i| i * 4) { enc.apply_decoder_instruction(QpackDecoderInstruction::StreamCancellation(sid)).unwrap(); }
     assert_eq!((enc.potentially_blocked_stream_count(), enc.unacked_section_count()), (0, 0));
 }
+
+#[test] fn inline_stream_table_8_slots_spill_reuse_and_out_of_order_fin() {
+    let mut srv = H3Connection::new_established(H3Config::new().with_max_concurrent_streams(16));
+    let hdr_wire = encode_headers_frame(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"inline.example"), (b":path", b"/v1"), (b"content-length", b"4")]);
+    let mut data_2 = Vec::new(); encode_h3_frame(&H3Frame::Data { payload: b"ab" }, &mut data_2).unwrap();
+    let mut data_2_fin = Vec::new(); encode_h3_frame(&H3Frame::Data { payload: b"cd" }, &mut data_2_fin).unwrap();
+    for i in 0..12u64 {
+        let sid = i * 4;
+        assert!(matches!(srv.feed_request_frame(sid, &hdr_wire, false).unwrap().0, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
+        assert_eq!(srv.active_stream_count(), (i + 1) as usize);
+    }
+    for sid in [12u64, 40, 0, 36, 20] {
+        assert!(matches!(srv.feed_request_frame(sid, &data_2, false).unwrap().0, H3Event::Data { stream_id, data: b"ab", fin: false } if stream_id == sid));
+        assert!(matches!(srv.feed_request_frame(sid, &data_2_fin, true).unwrap().0, H3Event::Data { stream_id, data: b"cd", fin: true } if stream_id == sid));
+    }
+    assert_eq!(srv.active_stream_count(), 7);
+    srv.reset_request_stream(8);
+    assert_eq!(srv.active_stream_count(), 6);
+    for sid in [48u64, 52, 56] {
+        assert!(matches!(srv.feed_request_frame(sid, &hdr_wire, false).unwrap().0, H3Event::RequestHeaders { stream_id, .. } if stream_id == sid));
+    }
+    assert_eq!(srv.active_stream_count(), 9);
+    for sid in [4u64, 16, 24, 28, 32, 44, 48, 52, 56] {
+        srv.feed_request_frame(sid, &data_2, false).unwrap();
+        srv.feed_request_frame(sid, &data_2_fin, true).unwrap();
+    }
+    assert_eq!(srv.active_stream_count(), 0);
+}
+
+#[test] fn qpack_warm_dyn_pre_prefix_cache_invalidates_on_table_mutation_and_size_limit() {
+    let (mut enc, mut dec, mut sc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 0), QpackScratch::new());
+    let hdrs1: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/a"), (b"x-tag", b"v1")];
+    let (mut enc_stream, mut block1) = (Vec::new(), Vec::new());
+    enc.encode_field_section(hdrs1, &mut block1, Some(&mut enc_stream));
+    dec.feed_encoder_stream(&enc_stream).unwrap();
+    let ric1 = dec.decode_field_section(&block1, &mut sc, 65_536).unwrap();
+    assert!(ric1 > 0 && sc.iter().collect::<Vec<_>>() == hdrs1);
+    assert_eq!(dec.decode_field_section(&block1, &mut sc, 65_536).unwrap(), ric1);
+    assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs1);
+    assert_eq!(dec.decode_field_section(&block1, &mut sc, 16), Err(H3Error::FieldSectionTooLarge));
+    let hdrs2: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/b"), (b"x-tag", b"v2")];
+    let (mut enc_stream2, mut block2) = (Vec::new(), Vec::new());
+    enc.encode_field_section(hdrs2, &mut block2, Some(&mut enc_stream2));
+    dec.feed_encoder_stream(&enc_stream2).unwrap();
+    let ric2 = dec.decode_field_section(&block2, &mut sc, 65_536).unwrap();
+    assert!(ric2 > ric1 && sc.iter().collect::<Vec<_>>() == hdrs2);
+    assert_eq!(dec.decode_field_section(&block1, &mut sc, 65_536).unwrap(), ric1);
+    assert_eq!(sc.iter().collect::<Vec<_>>(), hdrs1);
+}
 }
