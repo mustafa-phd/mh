@@ -53,21 +53,15 @@ compact_items! {
     impl_default!(HeaderIndex => Self::empty());
     #[doc = "Zero-allocation iterator yielding all header value slices matching a [`KnownHeader`] via [`HeaderIndex`]."] #[derive(Clone, Debug)] pub struct IndexedHeaderValuesIter<'a> { buf: &'a [u8], headers: &'a [Header], pos: usize, target: &'static [u8], scan_rest: bool, first_direct: bool }
     #[inline(always)] const fn phf_slot(len: usize, b0: u8, bm2: u8, bm1: u8) -> usize {
-        let k = (len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24);
-        (k.wrapping_mul(PHF_MUL) >> 24) as usize
+        let k = (len as u32) | (((b0 | 0x20) as u32) << 8) | (((bm2 | 0x20) as u32) << 16) | (((bm1 | 0x20) as u32) << 24); (k.wrapping_mul(PHF_MUL) >> 24) as usize
     }
     struct KnownTable { phf: [u16; 256], rows: [[u8; 32]; KnownHeader::COUNT] }
     const KNOWN_TABLE: KnownTable = {
-        let (mut phf, mut rows, mut id) = ([PHF_EMPTY; 256], [[0u8; 32]; KnownHeader::COUNT], 0usize);
-        while id < KnownHeader::COUNT {
+        let (mut phf, mut rows, mut id) = ([PHF_EMPTY; 256], [[0u8; 32]; KnownHeader::COUNT], 0usize); while id < KnownHeader::COUNT {
             let b = KnownHeader::NAMES[id].as_bytes(); let len = b.len(); assert!(len >= 2 && len <= 32);
-            let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]); assert!(phf[slot] == PHF_EMPTY);
-            phf[slot] = (id as u16) | ((len as u16) << 8);
-            let mut j = 0; while j < len { (rows[id][j], j) = (b[j], j + 1); }
-            id += 1;
-        }
-        KnownTable { phf, rows }
-    };
+            let slot = phf_slot(len, b[0], b[len - 2], b[len - 1]); assert!(phf[slot] == PHF_EMPTY); phf[slot] = (id as u16) | ((len as u16) << 8);
+            let mut j = 0; while j < len { (rows[id][j], j) = (b[j], j + 1); } id += 1;
+        } KnownTable { phf, rows } };
     #[inline(always)] fn eq_known_lower8(a: &[u8], b: &[u8; 32], off: usize) -> bool { (u64::from_ne_bytes(a[off..off + 8].try_into().unwrap()) | ((u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()) & 0x4040_4040_4040_4040) >> 1)) == u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()) }
     #[inline(always)] fn eq_known_lower4(a: &[u8], b: &[u8; 32], off: usize) -> bool { (u32::from_ne_bytes(a[off..off + 4].try_into().unwrap()) | ((u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()) & 0x4040_4040) >> 1)) == u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()) }
     #[inline(always)] fn eq_known_lower_row(a: &[u8], row: &[u8; 32], len: usize) -> bool {
@@ -76,17 +70,12 @@ compact_items! {
             else if len <= 24 { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, len - 8) }
             else { eq_known_lower8(a, row, 0) & eq_known_lower8(a, row, 8) & eq_known_lower8(a, row, 16) & eq_known_lower8(a, row, len - 8) }
         } else if len >= 4 { eq_known_lower4(a, row, 0) & eq_known_lower4(a, row, len - 4) }
-        else { ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1]) }
-    }
+        else { ((a[0] | 0x20) == row[0]) & ((a[1] | 0x20) == row[1]) & ((a[len - 1] | 0x20) == row[len - 1]) } }
     #[doc = "Classifies an HTTP header name into a [`KnownHeader`] in O(1) time (ASCII case-insensitive)."] #[inline] pub fn classify_known_header(name: &[u8]) -> Option<KnownHeader> {
-        let len = name.len(); if !(2..=32).contains(&len) { return None; }
-        let tail2 = u16::from_le_bytes(name[len - 2..].try_into().unwrap()) | 0x2020;
-        let k = (len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16);
-        let entry = KNOWN_TABLE.phf[(k.wrapping_mul(PHF_MUL) >> 24) as usize];
-        if (entry >> 8) as usize != len { return None; }
-        let id = (entry & 0xFF) as usize;
-        eq_known_lower_row(name, &KNOWN_TABLE.rows[id], len).then_some(KnownHeader::ALL[id])
-    }
+        let len = name.len(); if !(2..=32).contains(&len) { return None; } let tail2 = u16::from_le_bytes(name[len - 2..].try_into().unwrap()) | 0x2020;
+        let k = (len as u32) | (((name[0] | 0x20) as u32) << 8) | ((tail2 as u32) << 16); let entry = KNOWN_TABLE.phf[(k.wrapping_mul(PHF_MUL) >> 24) as usize];
+        if (entry >> 8) as usize != len { return None; } let id = (entry & 0xFF) as usize;
+        eq_known_lower_row(name, &KNOWN_TABLE.rows[id], len).then_some(KnownHeader::ALL[id]) }
     impl HeaderIndex {
         #[doc = "Creates an empty [`HeaderIndex`] with no headers recorded."] #[inline] pub const fn empty() -> Self { Self { slots: [INDEX_EMPTY; KnownHeader::COUNT], multi: 0 } }
         #[doc = "Records a [`KnownHeader`] occurrence at slot `slot_idx`."] #[doc(hidden)] #[inline(always)] pub fn record_slot(&mut self, header: KnownHeader, slot_idx: usize) {
@@ -96,38 +85,28 @@ compact_items! {
         #[doc = "Builds a [`HeaderIndex`] in a single O(N) pass over parsed [`Header`] spans referencing `buf`."] #[inline] pub fn from_headers(buf: &[u8], headers: &[Header]) -> Self {
             let mut idx = Self::empty();
             for (i, h) in headers.iter().enumerate() { if let Some(name) = h.name.get(buf).filter(|_| h.value.get(buf).is_some()) && let Some(kh) = classify_known_header(name) { idx.record_slot(kh, i); } }
-            idx
-        }
+            idx }
         #[doc = "Returns `true` in O(1) if `header` was observed at least once."] #[inline(always)] pub const fn contains(&self, header: KnownHeader) -> bool { self.slots[header as usize] != INDEX_EMPTY }
         #[doc = "Returns `true` in O(1) if `header` was observed two or more times."] #[inline(always)] pub const fn has_multiple(&self, header: KnownHeader) -> bool { (self.multi & (1u128 << (header as u8))) != 0 }
         #[doc = "Returns the first value [`Span`] for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get_span(&self, header: KnownHeader, buf: &[u8], headers: &[Header]) -> Option<Span> {
             let slot = self.slots[header.index()]; if slot == INDEX_EMPTY { return None; }
-            if slot < INDEX_OVERFLOW { let h = headers.get(slot as usize)?; return h.value.get(buf).map(|_| h.value); }
-            let target = header.as_bytes();
+            if slot < INDEX_OVERFLOW { let h = headers.get(slot as usize)?; return h.value.get(buf).map(|_| h.value); } let target = header.as_bytes();
             headers.get(INDEX_OVERFLOW as usize..)?.iter().find_map(|h| (h.name.len as usize == target.len() && h.name.get(buf).is_some_and(|n| n.eq_ignore_ascii_case(target)) && h.value.get(buf).is_some()).then_some(h.value))
         }
         #[doc = "Returns the first value byte slice for `header` in O(1) (or scanning from slot 254 on overflow)."] #[inline] pub fn get<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &[Header]) -> Option<&'a [u8]> { self.get_span(header, buf, headers).and_then(|s| s.get(buf)) }
         #[doc = "Returns a zero-allocation iterator over all value byte slices matching `header`."] #[inline] pub fn get_all<'a>(&self, header: KnownHeader, buf: &'a [u8], headers: &'a [Header]) -> IndexedHeaderValuesIter<'a> {
             let (slot, target) = (self.slots[header.index()], header.as_bytes());
             let (pos, scan_rest, first_direct) = if slot == INDEX_EMPTY { (headers.len(), false, false) } else if slot < INDEX_OVERFLOW { (slot as usize, self.has_multiple(header), true) } else { ((INDEX_OVERFLOW as usize).min(headers.len()), true, false) };
-            IndexedHeaderValuesIter { buf, headers, pos, target, scan_rest, first_direct }
-        }
-    }
+            IndexedHeaderValuesIter { buf, headers, pos, target, scan_rest, first_direct } } }
     impl<'a> Iterator for IndexedHeaderValuesIter<'a> {
         type Item = &'a [u8];
         #[inline] fn next(&mut self) -> Option<Self::Item> {
             if self.first_direct {
-                self.first_direct = false;
-                let val = self.headers.get(self.pos).and_then(|h| h.value.get(self.buf));
-                self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() };
-                if val.is_some() { return val; }
-            }
-            while self.pos < self.headers.len() {
+                self.first_direct = false; let val = self.headers.get(self.pos).and_then(|h| h.value.get(self.buf));
+                self.pos = if self.scan_rest { self.pos + 1 } else { self.headers.len() }; if val.is_some() { return val; }
+            } while self.pos < self.headers.len() {
                 let h = &self.headers[self.pos]; self.pos += 1;
                 if h.name.len as usize == self.target.len() && h.name.get(self.buf).is_some_and(|n| n.eq_ignore_ascii_case(self.target)) && let Some(v) = h.value.get(self.buf) { return Some(v); }
-            }
-            None
-        }
-    }
+            } None } }
     impl core::iter::FusedIterator for IndexedHeaderValuesIter<'_> {}
 }

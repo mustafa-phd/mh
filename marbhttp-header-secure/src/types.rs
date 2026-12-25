@@ -49,8 +49,7 @@ compact_items! {
             "Unknown or non-standard HTTP method tag." => METHOD_UNKNOWN: u8 = 0; "`GET` method tag." => METHOD_GET: u8 = 1;
             "`POST` method tag." => METHOD_POST: u8 = 2; "`HEAD` method tag." => METHOD_HEAD: u8 = 3; "`PUT` method tag." => METHOD_PUT: u8 = 4;
             "`DELETE` method tag." => METHOD_DELETE: u8 = 5; "`OPTIONS` method tag." => METHOD_OPTIONS: u8 = 6; "`PATCH` method tag." => METHOD_PATCH: u8 = 7;
-            "`TRACE` method tag." => METHOD_TRACE: u8 = 8; "`CONNECT` method tag." => METHOD_CONNECT: u8 = 9;
-        }
+            "`TRACE` method tag." => METHOD_TRACE: u8 = 8; "`CONNECT` method tag." => METHOD_CONNECT: u8 = 9; }
         #[doc = "Constructs a [`HeadMeta`] handoff value."] #[inline(always)] pub const fn new(known_method: u8, strict_crlf: bool, leading_empty_lines: u16) -> Self { Self { known_method, strict_crlf, leading_empty_lines } }
         #[doc = "Returns `true` when `known_method` is one of the 9 standard methods."] #[inline(always)] pub const fn is_known_method(self) -> bool { self.known_method >= Self::METHOD_GET && self.known_method <= Self::METHOD_CONNECT }
         #[doc = "Returns `true` when `known_method` is `CONNECT`."] #[inline(always)] pub const fn is_connect(self) -> bool { self.known_method == Self::METHOD_CONNECT }
@@ -108,8 +107,7 @@ compact_items! {
         #[doc = "Returns `true` if `Connection` included `keep-alive`."] #[inline] pub const fn has_keep_alive(self) -> bool { (self.0 & 1) != 0 }
         #[doc = "Returns `true` if `Connection` included `close`."] #[inline] pub const fn has_close(self) -> bool { (self.0 & 2) != 0 }
         #[doc = "Returns `true` if `Connection` included `upgrade`."] #[inline] pub const fn has_upgrade(self) -> bool { (self.0 & 4) != 0 }
-        #[inline] pub(crate) const fn persists(self, version: u8) -> bool { !self.has_close() && (version >= 1 || self.has_keep_alive()) }
-    }
+        #[inline] pub(crate) const fn persists(self, version: u8) -> bool { !self.has_close() && (version >= 1 || self.has_keep_alive()) } }
     #[inline(always)] pub(crate) const fn no_body_status(code: u16) -> bool { code < 200 || code == 204 || code == 304 }
     #[inline(always)] pub(crate) const fn is_connect_2xx(status: Option<u16>, method: RequestMethod) -> bool { matches!(method, RequestMethod::Connect) && matches!(status, Some(c) if c >= 200 && c < 300) }
     #[inline(always)] pub(crate) const fn is_no_body_response(status: Option<u16>, method: RequestMethod) -> bool { matches!(method, RequestMethod::Head) || is_connect_2xx(status, method) || matches!(status, Some(c) if no_body_status(c)) }
@@ -118,8 +116,7 @@ compact_items! {
     }
     impl SecureMetadata {
         #[doc(hidden)] #[inline] pub const fn _new(content_length: Option<u64>, is_chunked: bool, host: Option<Span>, upgrade: Option<Span>, h2c_upgrade: bool, connection: ConnectionSignals) -> Self {
-            Self { content_length, is_chunked, host, upgrade, h2c_upgrade, connection, expect_100_continue: false }
-        }
+            Self { content_length, is_chunked, host, upgrade, h2c_upgrade, connection, expect_100_continue: false } }
         #[doc = "Returns `true` when `Expect: 100-continue` was observed."] #[inline] pub const fn has_expect_100_continue(&self) -> bool { self.expect_100_continue }
         #[doc = "Returns `true` when the request connection should persist for HTTP minor `version`."] pub const fn should_keep_alive_request(&self, version: u8) -> bool { self.connection.persists(version) }
         #[doc = "Returns `true` when the response connection should persist for HTTP minor `version` and `status` (`false` for `101`)."]

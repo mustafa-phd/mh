@@ -45,15 +45,13 @@ compact_items! {
         if l >= 16 { scan_all_16(s, bad_cookie_octet16) } else if l >= 8 { (swar_bad_cookie8(read_le_u64(s, 0)) | swar_bad_cookie8(read_le_u64(s, l - 8))) == 0 } else { s.iter().all(|&b| COOKIE_BYTE_LUT[b as usize]) }
     }
     #[inline(always)] fn is_valid_cookie_value(val: &[u8]) -> bool {
-        is_cookie_octets(if val.first() == Some(&b'"') { if val.len() < 2 || val[val.len() - 1] != b'"' { return false; } &val[1..val.len() - 1] } else { val })
-    }
+        is_cookie_octets(if val.first() == Some(&b'"') { if val.len() < 2 || val[val.len() - 1] != b'"' { return false; } &val[1..val.len() - 1] } else { val }) }
     #[inline(always)] fn parse_cookie_pair(seg: &[u8]) -> Result<(&[u8], &[u8]), CookieError> {
         let mut i = 0usize; while i < seg.len() && TE_TOKEN_CHARS[seg[i] as usize] { i += 1; }
         if i >= seg.len() { return Err(CookieError::MissingEquals); }
         if seg[i] != b'=' { return Err(if seg[i + 1..].contains(&b'=') { CookieError::InvalidName } else { CookieError::MissingEquals }); }
         ensure!(i > 0, CookieError::EmptyName);
-        let (name, val) = (&seg[..i], &seg[i + 1..]); ensure!(is_valid_cookie_value(val), CookieError::InvalidValue); Ok((name, val))
-    }
+        let (name, val) = (&seg[..i], &seg[i + 1..]); ensure!(is_valid_cookie_value(val), CookieError::InvalidValue); Ok((name, val)) }
     impl<'a> CookieIter<'a> { #[doc = "Creates a [`CookieIter`] over a raw `Cookie` header field value."] #[inline] pub const fn new(header: &'a [u8]) -> Self { Self(StreamCursor::new(header)) } }
     impl<'a> Iterator for CookieIter<'a> {
         type Item = Result<(&'a [u8], &'a [u8]), CookieError>;
@@ -64,39 +62,30 @@ compact_items! {
     #[inline(always)] fn is_valid_av(val: &[u8]) -> bool { !val.is_empty() && is_all_vchar_sp(val) }
     #[inline(always)] fn is_valid_av_no_semi(val: &[u8]) -> bool { is_valid_av(val) && split_byte_swar(val, b';').1.is_none() }
     #[inline(always)] fn parse_max_age(val: &[u8]) -> Result<i64, CookieError> {
-        let (neg, digits) = if let Some(d) = val.strip_prefix(b"-") { (true, d) } else { (false, val) };
-        ensure!(!digits.is_empty(), CookieError::InvalidAttribute);
+        let (neg, digits) = if let Some(d) = val.strip_prefix(b"-") { (true, d) } else { (false, val) }; ensure!(!digits.is_empty(), CookieError::InvalidAttribute);
         digits.iter().try_fold(0i64, |acc, &b| {
-            let d = b.wrapping_sub(b'0'); ensure!(d <= 9, CookieError::InvalidAttribute);
-            let m = acc.checked_mul(10).ok_or(CookieError::InvalidAttribute)?;
+            let d = b.wrapping_sub(b'0'); ensure!(d <= 9, CookieError::InvalidAttribute); let m = acc.checked_mul(10).ok_or(CookieError::InvalidAttribute)?;
             (if neg { m.checked_sub(d as i64) } else { m.checked_add(d as i64) }).ok_or(CookieError::InvalidAttribute)
-        })
-    }
+        }) }
     #[inline(always)] fn parse_same_site(val: &[u8]) -> Result<SameSite, CookieError> {
         match val.len() {
             3 if (read_le_u16(val, 0) | 0x2020) == u16::from_le_bytes(*b"la") && (val[2] | 0x20) == b'x' => Ok(SameSite::Lax),
             4 if eq_ascii_4(val, 0, b"none") => Ok(SameSite::None),
             6 if eq_ascii_4(val, 0, b"stri") && eq_ascii_4(val, 2, b"rict") => Ok(SameSite::Strict),
-            _ => Err(CookieError::InvalidAttribute),
-        }
-    }
+            _ => Err(CookieError::InvalidAttribute), } }
     impl<'a> SetCookie<'a> {
         #[doc = "Creates a [`SetCookie`] with `name` and `value` and all optional attributes unset."] #[inline] pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
-            Self { name, value, expires: None, max_age: None, domain: None, path: None, secure: false, http_only: false, same_site: None, partitioned: false }
-        }
+            Self { name, value, expires: None, max_age: None, domain: None, path: None, secure: false, http_only: false, same_site: None, partitioned: false } }
         #[doc = "Validates RFC 6265bis security invariants (`__Secure-`, `__Host-`, and `SameSite=None`)."] #[inline] pub fn validate_security(&self) -> Result<(), CookieError> {
             if self.name.first() == Some(&b'_') {
                 if self.name.len() >= 7 && self.name[..7].eq_ignore_ascii_case(b"__host-") { ensure!(self.secure && self.domain.is_none() && self.path == Some(b"/".as_slice()), CookieError::InsecurePrefix); }
                 else if self.name.len() >= 9 && self.name[..9].eq_ignore_ascii_case(b"__secure-") { ensure!(self.secure, CookieError::InsecurePrefix); }
             }
-            if self.same_site == Some(SameSite::None) { ensure!(self.secure, CookieError::SameSiteNoneWithoutSecure); }
-            Ok(())
-        }
+            if self.same_site == Some(SameSite::None) { ensure!(self.secure, CookieError::SameSiteNoneWithoutSecure); } Ok(()) }
         #[doc = "Transactionally validates and serializes this [`SetCookie`] into `sink` without heap allocation."] pub fn write_to<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> {
             ensure!(!self.name.is_empty(), CookieError::EmptyName); ensure!(tchar_name_valid(self.name), CookieError::InvalidName); ensure!(is_valid_cookie_value(self.value), CookieError::InvalidValue);
             for v in [self.expires, self.domain, self.path].into_iter().flatten() { ensure!(is_valid_av_no_semi(v), CookieError::InvalidAttribute); }
-            self.validate_security()?;
-            write_atomic(sink, |s| {
+            self.validate_security()?; write_atomic(sink, |s| {
                 s.try_extend_from_slice(self.name)?; s.try_push(b'=')?; s.try_extend_from_slice(self.value)?;
                 if let Some(v) = self.expires { s.try_extend_from_slice(b"; Expires=")?; s.try_extend_from_slice(v)?; }
                 if let Some(ma) = self.max_age { s.try_extend_from_slice(b"; Max-Age=")?; write_i64_sink(ma, s)?; }
@@ -105,23 +94,17 @@ compact_items! {
                 if self.secure { s.try_extend_from_slice(b"; Secure")?; }
                 if self.http_only { s.try_extend_from_slice(b"; HttpOnly")?; }
                 if let Some(ss) = self.same_site { s.try_extend_from_slice(match ss { SameSite::Strict => b"; SameSite=Strict", SameSite::Lax => b"; SameSite=Lax", SameSite::None => b"; SameSite=None" })?; }
-                if self.partitioned { s.try_extend_from_slice(b"; Partitioned")?; }
-                Ok(())
-            })
-        }
+                if self.partitioned { s.try_extend_from_slice(b"; Partitioned")?; } Ok(())
+            }) }
         #[doc = "Alias for [`Self::write_to`]."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> { self.write_to(sink) }
         #[doc = "Parses a single RFC 6265 §4.1.1 `Set-Cookie` header value with O(1) attribute dispatch."] pub fn parse(header: &'a [u8]) -> Result<Self, CookieError> {
-            let (pair_raw, mut rest) = split_byte_swar(trim_ows(header), b';');
-            let (name, value) = parse_cookie_pair(trim_ows(pair_raw))?;
-            let mut sc = Self::new(name, value);
-            while let Some(rem) = rest {
+            let (pair_raw, mut rest) = split_byte_swar(trim_ows(header), b';'); let (name, value) = parse_cookie_pair(trim_ows(pair_raw))?;
+            let mut sc = Self::new(name, value); while let Some(rem) = rest {
                 let (attr_raw, next_rem) = split_byte_swar(rem, b';'); rest = next_rem;
                 let attr = trim_ows(attr_raw); bail_if!(attr.is_empty(), CookieError::InvalidAttribute);
                 let (aname, aval) = match attr.iter().position(|&b| b == b'=') { Some(eq) => (trim_ows(&attr[..eq]), Some(trim_ows(&attr[eq + 1..]))), None => (attr, None) };
-                bail_if!(aname.is_empty(), CookieError::InvalidAttribute);
-                let req_av = || aval.filter(|v| is_valid_av(v)).ok_or(CookieError::InvalidAttribute);
-                let req_flag = || { bail_if!(aval.is_some(), CookieError::InvalidAttribute); Ok::<_, CookieError>(true) };
-                match (aname.len(), aname[0] | 0x20) {
+                bail_if!(aname.is_empty(), CookieError::InvalidAttribute); let req_av = || aval.filter(|v| is_valid_av(v)).ok_or(CookieError::InvalidAttribute);
+                let req_flag = || { bail_if!(aval.is_some(), CookieError::InvalidAttribute); Ok::<_, CookieError>(true) }; match (aname.len(), aname[0] | 0x20) {
                     (4, b'p') if eq_ascii_4(aname, 0, b"path") => sc.path = Some(req_av()?),
                     (6, b'd') if eq_ascii_4(aname, 0, b"doma") && eq_ascii_4(aname, 2, b"main") => sc.domain = Some(req_av()?),
                     (6, b's') if eq_ascii_4(aname, 0, b"secu") && eq_ascii_4(aname, 2, b"cure") => sc.secure = req_flag()?,
@@ -132,9 +115,6 @@ compact_items! {
                     (11, b'p') if eq_ascii_8(aname, 0, b"partitio") && eq_ascii_4(aname, 7, b"oned") => sc.partitioned = req_flag()?,
                     _ => { ensure!(tchar_name_valid(aname), CookieError::InvalidAttribute); if let Some(v) = aval { ensure!(v.is_empty() || is_all_vchar_sp(v), CookieError::InvalidAttribute); } }
                 }
-            }
-            Ok(sc)
-        }
-    }
+            } Ok(sc) } }
     #[doc = "Parses a single RFC 6265 §4.1.1 `Set-Cookie` response header value."] #[inline] pub fn parse_set_cookie(header: &[u8]) -> Result<SetCookie<'_>, CookieError> { SetCookie::parse(header) }
 }

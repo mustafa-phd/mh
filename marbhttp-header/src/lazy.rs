@@ -23,24 +23,18 @@ def_items! {
     }
     #[doc = "Returns `true` if the raw header block contains an obsolete folded (`obs-fold`) line or invalid bounds."] pub fn has_folded_line(buf: &[u8], head: &LazyHead) -> bool { crate::simd::has_folded_line_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     #[doc = "Finds the first header matching `name` (ASCII case-insensitive) without validating other headers."] #[inline(always)] pub fn get_header(buf: &[u8], head: &LazyHead, name: &[u8]) -> Option<Span> {
-        let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-        if hs >= he || he > buf.len() { return None; }
-        crate::simd::first_line_match_fast::<true>(buf, hs, he, name).or_else(|| crate::simd::get_header_slow::<true>(buf, hs, he, name)).map(|(sp, _)| sp)
-    }
+        let (hs, he) = (head.headers_start as usize, head.headers_end as usize); if hs >= he || he > buf.len() { return None; }
+        crate::simd::first_line_match_fast::<true>(buf, hs, he, name).or_else(|| crate::simd::get_header_slow::<true>(buf, hs, he, name)).map(|(sp, _)| sp) }
     #[doc = "Validates every header in the block with SIMD/SWAR syntax checks and returns the first match for `name`."] pub fn get_header_checked(buf: &[u8], head: &LazyHead, name: &[u8]) -> Result<Option<Span>, Error> {
-        let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-        ensure!(hs <= he && he <= buf.len(), Error::Invalid);
-        if hs == he { Ok(None) } else { crate::simd::checked_lookup(buf, hs, he, name) }
-    }
+        let (hs, he) = (head.headers_start as usize, head.headers_end as usize); ensure!(hs <= he && he <= buf.len(), Error::Invalid);
+        if hs == he { Ok(None) } else { crate::simd::checked_lookup(buf, hs, he, name) } }
     #[doc = "Zero-allocation iterator yielding every [`Span`] matching a header name in a [`LazyHead`]."] #[derive(Clone, Debug)] pub struct LazyHeaderValuesIter<'a, 'n> { buf: &'a [u8], pos: usize, end: usize, name: &'n [u8], pre: (u8, u8, u8, u8) }
     impl Iterator for LazyHeaderValuesIter<'_, '_> {
         type Item = Span;
         #[inline] fn next(&mut self) -> Option<Span> {
             if self.pos >= self.end { return None; }
             let Some((sp, le)) = crate::simd::next_header_match(self.buf, self.pos, self.end, self.name, self.pre) else { self.pos = self.end; return None; };
-            self.pos = crate::simd::advance_eol_idx(self.buf, le, self.end);
-            Some(sp)
-        }
+            self.pos = crate::simd::advance_eol_idx(self.buf, le, self.end); Some(sp) }
         #[inline] fn fold<B, F: FnMut(B, Span) -> B>(mut self, init: B, f: F) -> B { if self.pos >= self.end { return init; } let p = self.pos; self.pos = self.end; crate::simd::fold_header_matches(self.buf, p, self.end, self.name, self.pre, init, f) }
     }
     impl core::iter::FusedIterator for LazyHeaderValuesIter<'_, '_> {}
@@ -48,26 +42,21 @@ def_items! {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
         let (pos, end) = if hs < he && he <= buf.len() && !name.iter().any(|&b| matches!(b, b':' | b'\r' | b'\n')) { (hs, he) } else { (0, 0) };
         let pre = if name.is_empty() { (0, 0, 0, 0) } else { let ((a, b), (c, d)) = (crate::simd::fold_byte(name[0]), crate::simd::fold_byte(name[name.len() - 1])); (a, b, c, d) };
-        LazyHeaderValuesIter { buf, pos, end, name, pre }
-    }
+        LazyHeaderValuesIter { buf, pos, end, name, pre } }
     #[doc = "Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`]."] pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex { crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize) }
     #[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block once into `out`, returning `(HeaderIndex, active_headers)` for O(1) standard header access."] pub fn index_headers<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
-        let (hs, he) = (head.headers_start as usize, head.headers_end as usize);
-        ensure!(hs <= he && he <= buf.len(), Error::Invalid);
+        let (hs, he) = (head.headers_start as usize, head.headers_end as usize); ensure!(hs <= he && he <= buf.len(), Error::Invalid);
         if hs == he { return Ok((HeaderIndex::empty(), &[])); }
         let term = if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else if he < buf.len() && buf[he] == b'\n' { 1 } else { 0 };
-        let mut idx = HeaderIndex::empty();
-        if term != 0 {
+        let mut idx = HeaderIndex::empty(); if term != 0 {
             let end = he + term;
             let (consumed, cnt) = crate::simd::dispatch_parse_headers(&buf[hs..end], crate::simd::slice_as_uninit_mut(out)).map_err(|e| if e == Error::TooManyHeaders { e } else { Error::Invalid })?;
             ensure!(consumed == end - hs, Error::Invalid);
             for (slot, h) in out[..cnt].iter_mut().enumerate() { h.name.off += hs as u32; h.value.off += hs as u32; if let Some(kh) = classify_known_header(h.name.as_slice(buf)) { idx.record_slot(kh, slot); } }
             return Ok((idx, &out[..cnt]));
-        }
-        let (sl, mut slot) = (&buf[..he], 0usize);
+        } let (sl, mut slot) = (&buf[..he], 0usize);
         crate::simd::for_each_checked_header_swar(sl, hs, |name, value| { ensure!(slot < out.len(), Error::TooManyHeaders); out[slot] = Header { name, value }; if let Some(kh) = classify_known_header(name.as_slice(sl)) { idx.record_slot(kh, slot); } slot += 1; Ok(()) })?;
-        Ok((idx, &out[..slot]))
-    }
+        Ok((idx, &out[..slot])) }
     impl LazyHead {
         crate::impl_req_target_methods!();
         #[doc = "Builds a stack-allocated [`HeaderIndex`] over this lazy head's header block."] #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { build_header_index(buf, self) }

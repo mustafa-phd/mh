@@ -113,8 +113,10 @@ compact_items! {
     }
 
     #[test] fn response_framing_conversion_parity() {
+        let to_f: fn(RF) -> F = From::from;
+        let to_rf: fn(F) -> RF = From::from;
         for (rf, f) in [(RF::NoBody, F::NoBody), (RF::ContentLength(0), F::ContentLength(0)), (RF::ContentLength(42), F::ContentLength(42)), (RF::Chunked, F::Chunked), (RF::CloseDelimited, F::CloseDelimited)] {
-            assert_eq!((F::from(rf), RF::from(f)), (f, rf));
+            assert_eq!((to_f(rf), to_rf(f)), (f, rf));
         }
     }
 }
