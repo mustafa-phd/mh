@@ -10,39 +10,37 @@ items! {
     use marbhttp_header_secure::{cookie::{parse_cookies, parse_set_cookie, SameSite}, sfv, Span};
     use std::{collections::HashMap, fs, io::Write, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, process::{Command, ExitCode}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread};
     type HeaderList<'a> = &'a [(&'a [u8], &'a [u8])];
-
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct ConformanceReport { passed: usize, failed: usize, skipped: usize }
     impl ConformanceReport {
-        fn check(&mut self, suite: &str, name: &str, cond: bool, detail: &str) { if cond { self.passed += 1; } else { self.failed += 1; eprintln!("[FAIL] {suite}::{name}: {detail}"); } }
-        fn check_all(&mut self, suite: &str, cases: &[(&str, bool, &str)]) { cases.iter().for_each(|&(n, c, d)| self.check(suite, n, c, d)); }
-        fn check_map<T>(&mut self, suite: &str, items: &[(&str, T)], mut pred: impl FnMut(&T) -> bool, detail: &str) { for (n, v) in items { self.check(suite, n, pred(v), detail); } }
-        fn skip(&mut self, suite: &str, name: &str, detail: &str, strict: bool) { if strict { self.check(suite, name, false, detail); } else { self.skipped += 1; eprintln!("[SKIP] {suite}::{name}: {detail}"); } }
+        fn check(&mut self, s: &str, n: &str, c: bool, d: &str) { if c { self.passed += 1; } else { self.failed += 1; eprintln!("[FAIL] {s}::{n}: {d}"); } }
+        fn check_all(&mut self, s: &str, cs: &[(&str, bool, &str)]) { cs.iter().for_each(|&(n, c, d)| self.check(s, n, c, d)); }
+        fn check_map<T>(&mut self, s: &str, xs: &[(&str, T)], mut p: impl FnMut(&T) -> bool, d: &str) { xs.iter().for_each(|(n, v)| self.check(s, n, p(v), d)); }
+        fn skip(&mut self, s: &str, n: &str, d: &str, strict: bool) { if strict { self.check(s, n, false, d); } else { self.skipped += 1; eprintln!("[SKIP] {s}::{n}: {d}"); } }
     }
     impl DiffReport for ConformanceReport { fn has_failures(&self) -> bool { self.failed > 0 } }
     fn h1_req_ok(raw: &[u8]) -> bool { matches!(span::parse_request_secure_default(raw, &mut SpanReq::default()), Ok(SecureStatus::Complete(_))) }
     fn h1_resp_ok(raw: &[u8]) -> bool { matches!(span::parse_response_secure_default(raw, &mut SpanResp::default()), Ok(SecureResponseStatus::Complete(_))) }
-    fn h2_dec(pairs: HeaderList<'_>, sc: &mut HeaderBlockScratch) -> bool { let mut blk = Vec::new(); HpackEncoder::new(0).encode_into(pairs, &mut blk); HpackDecoder::default().decode_into(&blk, sc, 65_536).is_ok() }
-    fn h3_dec(pairs: HeaderList<'_>, sc: &mut QpackScratch) -> bool { let mut blk = Vec::new(); QpackEncoder::new(0, false).encode_field_section(pairs, &mut blk, None); QpackDecoder::new(0, 0).decode_field_section(&blk, sc, 65_536).is_ok() }
-    fn get_req_with<'a>(extra: (&'a [u8], &'a [u8])) -> [(&'a [u8], &'a [u8]); 4] { [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), extra] }
+    fn h2_dec(pairs: HeaderList<'_>, sc: &mut HeaderBlockScratch) -> bool { let mut b = Vec::new(); HpackEncoder::new(0).encode_into(pairs, &mut b); HpackDecoder::default().decode_into(&b, sc, 65_536).is_ok() }
+    fn h3_dec(pairs: HeaderList<'_>, sc: &mut QpackScratch) -> bool { let mut b = Vec::new(); QpackEncoder::new(0, false).encode_field_section(pairs, &mut b, None); QpackDecoder::new(0, 0).decode_field_section(&b, sc, 65_536).is_ok() }
+    fn get_req_with<'a>(e: (&'a [u8], &'a [u8])) -> [(&'a [u8], &'a [u8]); 4] { [(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), e] }
 
     fn run_rfc9110_9111_9112_h1spec(r: &mut ConformanceReport) {
         let (s, bcfg, scfg, mut out, folded) = ("rfc9110_9111_9112", BodyConfig::default(), SecureBodyConfig::default(), Vec::new(), b"GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n 2\r\n\r\n");
         let ok_ext = decode_chunked_with_trailers(b"5;ext=1;q=\"a\\\"b\"\r\nhello\r\n0\r\n\r\n", &bcfg, |c| out.extend_from_slice(c));
-        let (cc, mut specs, mut resolved, strong, weak) = (parse_cache_control(b"public, max-age=3600, s-maxage=60, stale-while-revalidate=30, immutable, must-revalidate").ok(), [ByteRangeSpec::From(0); 8], [ResolvedByteRange { start: 0, end: 0 }; 8], parse_etag(b"\"v1\"").ok(), parse_etag(b"W/\"v1\"").ok());
+        let (cc, mut specs, mut res, st, wk) = (parse_cache_control(b"public, max-age=3600, s-maxage=60, stale-while-revalidate=30, immutable, must-revalidate").ok(), [ByteRangeSpec::From(0); 8], [ResolvedByteRange { start: 0, end: 0 }; 8], parse_etag(b"\"v1\"").ok(), parse_etag(b"W/\"v1\"").ok());
         r.check_all(s, &[
             ("valid_get_11", h1_req_ok(b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n"), "valid GET rejected"), ("valid_resp_200", h1_resp_ok(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), "valid 200 rejected"),
-            ("obs_fold_resp", !h1_resp_ok(b"HTTP/1.1 200 OK\r\nX-A: 1\r\n 2\r\n\r\n"), "obs-fold response"), ("lazy_detects_obs_fold", lazy::parse_head(folded).is_ok_and(|(head, _)| lazy::has_folded_line(folded, &head)), "lazy obs-fold"),
-            ("chunk_ext_valid", ok_ext.is_ok() && out == b"hello", "valid chunk-ext"),
-            ("cc_valid_directives", cc.is_some_and(|c| c.public() && c.immutable() && c.must_revalidate() && c.max_age == Some(3600) && c.s_maxage == Some(60) && c.stale_while_revalidate == Some(30)), "Cache-Control"),
-            ("cc_quoted_private", parse_cache_control(b"private=\"Set-Cookie, Authorization\", no-store").is_ok(), "quoted CC"),
-            ("cc_invalid_neg_age_ignored", parse_cache_control(b"max-age=-1").is_ok_and(|c| c.max_age.is_none()), "neg max-age"), ("cc_invalid_alpha_age_ignored", parse_cache_control(b"max-age=abc").is_ok_and(|c| c.max_age.is_none()), "alpha max-age"),
-            ("cc_empty_value_rejected", parse_cache_control(b"max-age=").is_err(), "empty directive"), ("range_valid_multi", parse_byte_ranges_into(b"bytes=0-499, 500-999, -200, 9000-", &mut specs) == Ok(4), "multi-range"),
-            ("range_invalid_rev", parse_byte_ranges_into(b"bytes=10-5", &mut specs).is_err(), "reversed range"), ("range_zero_suffix_unsat", parse_byte_ranges_into(b"bytes=-0", &mut specs) == Ok(1) && specs[0] == ByteRangeSpec::Suffix(0) && resolve_byte_ranges(&specs[..1], 1000, &mut resolved) == Ok(0), "bytes=-0"),
+            ("obs_fold_resp", !h1_resp_ok(b"HTTP/1.1 200 OK\r\nX-A: 1\r\n 2\r\n\r\n"), "obs-fold response"), ("lazy_detects_obs_fold", lazy::parse_head(folded).is_ok_and(|(h, _)| lazy::has_folded_line(folded, &h)), "lazy obs-fold"),
+            ("chunk_ext_valid", ok_ext.is_ok() && out == b"hello", "valid chunk-ext"), ("cc_valid_directives", cc.is_some_and(|c| c.public() && c.immutable() && c.must_revalidate() && c.max_age == Some(3600) && c.s_maxage == Some(60) && c.stale_while_revalidate == Some(30)), "Cache-Control"),
+            ("cc_quoted_private", parse_cache_control(b"private=\"Set-Cookie, Authorization\", no-store").is_ok(), "quoted CC"), ("cc_invalid_neg_age_ignored", parse_cache_control(b"max-age=-1").is_ok_and(|c| c.max_age.is_none()), "neg max-age"),
+            ("cc_invalid_alpha_age_ignored", parse_cache_control(b"max-age=abc").is_ok_and(|c| c.max_age.is_none()), "alpha max-age"), ("cc_empty_value_rejected", parse_cache_control(b"max-age=").is_err(), "empty directive"),
+            ("range_valid_multi", parse_byte_ranges_into(b"bytes=0-499, 500-999, -200, 9000-", &mut specs) == Ok(4), "multi-range"), ("range_invalid_rev", parse_byte_ranges_into(b"bytes=10-5", &mut specs).is_err(), "reversed range"),
+            ("range_zero_suffix_unsat", parse_byte_ranges_into(b"bytes=-0", &mut specs) == Ok(1) && specs[0] == ByteRangeSpec::Suffix(0) && resolve_byte_ranges(&specs[..1], 1000, &mut res) == Ok(0), "bytes=-0"),
             ("range_invalid_overflow", parse_byte_ranges_into(b"bytes=18446744073709551616-0", &mut specs).is_err(), "overflow range"), ("content_range_valid", parse_content_range(b"bytes 0-499/1234") == Ok(ContentRange::Bytes { start: 0, end: 499, complete_len: Some(1234) }), "CR valid"),
             ("content_range_unsat", parse_content_range(b"bytes */1234") == Ok(ContentRange::Unsatisfied { complete_len: 1234 }), "CR unsat"), ("content_range_bad_bounds", parse_content_range(b"bytes 500-400/1234").is_err(), "CR inverted"),
             ("if_range_strong_etag", matches!(parse_if_range(b"\"abc\""), Ok(IfRange::EntityTag(b"\"abc\""))), "strong If-Range"), ("if_range_weak_etag_rejected", parse_if_range(b"W/\"abc\"").is_err(), "weak If-Range"),
-            ("if_range_http_date", matches!(parse_if_range(b"Wed, 21 Oct 2015 07:28:00 GMT"), Ok(IfRange::HttpDate(_))), "date If-Range"), ("etag_strong_weak_semantics", strong.is_some_and(|st| weak.is_some_and(|wk| st.weak_eq(&wk) && !st.strong_eq(&wk) && st.strong_eq(&st) && !wk.strong_eq(&wk))), "ETag"),
-            ("if_match_rejects_weak", strong.is_some_and(|st| if_match(b"W/\"v1\"", Some(&st)) == Ok(false)), "If-Match weak"), ("if_none_match_uses_weak", strong.is_some_and(|st| if_none_match(b"W/\"v1\"", Some(&st)) == Ok(false)), "If-None-Match weak"),
+            ("if_range_http_date", matches!(parse_if_range(b"Wed, 21 Oct 2015 07:28:00 GMT"), Ok(IfRange::HttpDate(_))), "date If-Range"), ("etag_strong_weak_semantics", st.is_some_and(|st| wk.is_some_and(|wk| st.weak_eq(&wk) && !st.strong_eq(&wk) && st.strong_eq(&st) && !wk.strong_eq(&wk))), "ETag"),
+            ("if_match_rejects_weak", st.is_some_and(|st| if_match(b"W/\"v1\"", Some(&st)) == Ok(false)), "If-Match weak"), ("if_none_match_uses_weak", st.is_some_and(|st| if_none_match(b"W/\"v1\"", Some(&st)) == Ok(false)), "If-None-Match weak"),
             ("http_date_leap_valid", parse_http_date(b"Thu, 29 Feb 2024 12:00:00 GMT").is_ok(), "leap 2024"), ("http_date_nonleap_invalid", parse_http_date(b"Wed, 29 Feb 2023 12:00:00 GMT").is_err(), "non-leap 2023"),
             ("chunk_cum_ext_budget", decode_secure_chunked_with_trailers(b"1;a=1234\r\na\r\n1;b=5678\r\nb\r\n0\r\n\r\n", &scfg.with_max_total_ext_bytes(8), |_| {}).is_err(), "cum ext budget"),
             ("chunk_cum_trl_budget", decode_secure_chunked_with_trailers(b"0\r\nX-A: 12345\r\nX-B: 67890\r\n\r\n", &scfg.with_max_total_trailer_bytes(16), |_| {}).is_err(), "cum trl budget"),
@@ -53,21 +51,16 @@ items! {
             ("media_type_params", parse_media_type(b"multipart/form-data; boundary=\"--abc;1\"; charset=utf-8").is_ok_and(|m| m.is_type(b"multipart", b"form-data") && m.boundary() == Some(b"--abc;1".as_slice()) && m.charset() == Some(b"utf-8".as_slice())), "MediaType"),
         ]);
         r.check_map(s, &[
-            ("obs_fold_sp", &b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n 2\r\n\r\n"[..]), ("obs_fold_htab", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n\t2\r\n\r\n"),
-            ("obs_fold_cl", b"POST / HTTP/1.1\r\nHost: example.com\r\n Content-Length: 5\r\n\r\n"), ("bare_lf_req_line", b"GET / HTTP/1.1\nHost: example.com\r\n\r\n"),
-            ("bare_lf_headers", b"GET / HTTP/1.1\r\nHost: example.com\n\n"), ("bare_cr_req_line", b"GET / HTTP/1.1\rHost: example.com\r\n\r\n"),
-            ("bare_cr_in_val", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: foo\rbar\r\n\r\n"), ("nul_in_name", b"GET / HTTP/1.1\r\nHo\x00st: example.com\r\n\r\n"),
-            ("nul_in_val", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: a\x00b\r\n\r\n"), ("space_before_colon", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A : 1\r\n\r\n"),
-            ("tab_before_colon", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A\t: 1\r\n\r\n"), ("cl_and_te", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"),
-            ("te_and_cl", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"), ("dup_cl_conflict", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"),
-            ("dup_te_chunked", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"), ("te_nonfinal_chunked", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"),
-            ("cl_plus_sign", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n"), ("cl_minus_sign", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n"),
-            ("dup_host", b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n"), ("missing_host_11", b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"),
+            ("obs_fold_sp", &b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n 2\r\n\r\n"[..]), ("obs_fold_htab", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\n\t2\r\n\r\n"), ("obs_fold_cl", b"POST / HTTP/1.1\r\nHost: example.com\r\n Content-Length: 5\r\n\r\n"),
+            ("bare_lf_req_line", b"GET / HTTP/1.1\nHost: example.com\r\n\r\n"), ("bare_lf_headers", b"GET / HTTP/1.1\r\nHost: example.com\n\n"), ("bare_cr_req_line", b"GET / HTTP/1.1\rHost: example.com\r\n\r\n"), ("bare_cr_in_val", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: foo\rbar\r\n\r\n"),
+            ("nul_in_name", b"GET / HTTP/1.1\r\nHo\x00st: example.com\r\n\r\n"), ("nul_in_val", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A: a\x00b\r\n\r\n"), ("space_before_colon", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A : 1\r\n\r\n"),
+            ("tab_before_colon", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-A\t: 1\r\n\r\n"), ("cl_and_te", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), ("te_and_cl", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"),
+            ("dup_cl_conflict", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"), ("dup_te_chunked", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"), ("te_nonfinal_chunked", b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"),
+            ("cl_plus_sign", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n"), ("cl_minus_sign", b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\n"), ("dup_host", b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n"), ("missing_host_11", b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"),
         ], |b| !h1_req_ok(b), "malformed request");
         r.check_map(s, &[
-            ("chunk_overflow_17hex", &b"10000000000000000\r\n\r\n"[..]), ("chunk_u64_max", b"ffffffffffffffff\r\n\r\n"), ("chunk_ext_unterminated_quote", b"4;a=\"unterminated\r\nWiki\r\n0\r\n\r\n"),
-            ("chunk_ext_ctl_in_quote", b"4;a=\"\x00\"\r\nWiki\r\n0\r\n\r\n"), ("chunk_bare_lf", b"5\nhello\n0\n\n"), ("chunk_plus_size", b"+5\r\nhello\r\n0\r\n\r\n"),
-            ("chunk_forbidden_trailer_cl", b"0\r\nContent-Length: 5\r\n\r\n"), ("chunk_forbidden_trailer_te", b"0\r\nTransfer-Encoding: chunked\r\n\r\n"), ("chunk_forbidden_trailer_host", b"0\r\nHost: evil.com\r\n\r\n"),
+            ("chunk_overflow_17hex", &b"10000000000000000\r\n\r\n"[..]), ("chunk_u64_max", b"ffffffffffffffff\r\n\r\n"), ("chunk_ext_unterminated_quote", b"4;a=\"unterminated\r\nWiki\r\n0\r\n\r\n"), ("chunk_ext_ctl_in_quote", b"4;a=\"\x00\"\r\nWiki\r\n0\r\n\r\n"),
+            ("chunk_bare_lf", b"5\nhello\n0\n\n"), ("chunk_plus_size", b"+5\r\nhello\r\n0\r\n\r\n"), ("chunk_forbidden_trailer_cl", b"0\r\nContent-Length: 5\r\n\r\n"), ("chunk_forbidden_trailer_te", b"0\r\nTransfer-Encoding: chunked\r\n\r\n"), ("chunk_forbidden_trailer_host", b"0\r\nHost: evil.com\r\n\r\n"),
         ], |b| decode_secure_chunked_with_trailers(b, &scfg, |_| {}).is_err(), "malformed chunk");
     }
 
@@ -87,22 +80,12 @@ items! {
         r.check_map(s, &[("huffman_bad_padding_zeros", &[0x00u8][..]), ("huffman_overlong_padding_8bits", &[0xff]), ("huffman_eos_symbol", &[0xff, 0xff, 0xff, 0xff])], |raw| { hout.clear(); huffman_decode(raw, &mut hout, 64).is_err() }, "bad Huffman");
         r.check_map(s, &[("hpack_index_zero", &[0x80u8][..]), ("hpack_oob_dyn_index", &[0xbe]), ("hpack_overlong_int", &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), ("hpack_tsu_after_header", &[0x82, 0x20]), ("hpack_tsu_exceeds_max", &[0x3f, 0xe2, 0x1f])], |b| HpackDecoder::default().decode_into(b, &mut sc, 65_536).is_err(), "malformed HPACK");
         r.check_map(s, &[("h2_uppercase_name", (&b"Host"[..], &b"a.com"[..])), ("h2_forbidden_connection", (b"connection", b"keep-alive")), ("h2_forbidden_te_chunked", (b"transfer-encoding", b"chunked")), ("h2_forbidden_upgrade", (b"upgrade", b"h2c")), ("h2_invalid_te_gzip", (b"te", b"gzip")), ("h2_crlf_in_value", (b"x-a", b"v\r\nX-Evil: 1")), ("h2_nul_in_value", (b"x-a", b"v\x00x"))], |&e| h2_dec(&get_req_with(e), &mut sc) && validate_h2_request(&sc, &sec_cfg).is_err(), "invalid H2 req");
-        r.check_map::<HeaderList<'_>>(s, &[
-            ("h2_pseudo_after_regular", &[(b":method", b"GET"), (b"x-a", b"1"), (b":scheme", b"https"), (b":path", b"/")]),
-            ("h2_dup_method", &[(b":method", b"GET"), (b":method", b"POST"), (b":scheme", b"https"), (b":path", b"/")]),
-            ("h2_missing_path", &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com")]),
-            ("h2_connect_with_path", &[(b":method", b"CONNECT"), (b":authority", b"a.com:443"), (b":path", b"/")]),
-        ], |&hs| h2_dec(hs, &mut sc) && validate_h2_request(&sc, &sec_cfg).is_err(), "invalid H2 req");
-        r.check_map(s, &[
-            ("h2_frame_oversize", &[0u8, 0x40, 1, 0, 0, 0, 0, 0, 1][..]), ("h2_data_stream_zero", &[0, 0, 1, 0, 0, 0, 0, 0, 0, b'a']), ("h2_bad_padding", &[0, 0, 2, 0, 8, 0, 0, 0, 1, 2, 0]),
-            ("h2_settings_nonzero_stream", &[0, 0, 0, 4, 0, 0, 0, 0, 1]), ("h2_settings_bad_len", &[0, 0, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            ("h2_ping_bad_len", &[0, 0, 7, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]), ("h2_window_update_zero", &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        ], |b| parse_frame(b, MIN_MAX_FRAME_SIZE).is_err(), "malformed H2 frame");
+        r.check_map::<HeaderList<'_>>(s, &[("h2_pseudo_after_regular", &[(b":method", b"GET"), (b"x-a", b"1"), (b":scheme", b"https"), (b":path", b"/")]), ("h2_dup_method", &[(b":method", b"GET"), (b":method", b"POST"), (b":scheme", b"https"), (b":path", b"/")]), ("h2_missing_path", &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.com")]), ("h2_connect_with_path", &[(b":method", b"CONNECT"), (b":authority", b"a.com:443"), (b":path", b"/")])], |&hs| h2_dec(hs, &mut sc) && validate_h2_request(&sc, &sec_cfg).is_err(), "invalid H2 req");
+        r.check_map(s, &[("h2_frame_oversize", &[0u8, 0x40, 1, 0, 0, 0, 0, 0, 1][..]), ("h2_data_stream_zero", &[0, 0, 1, 0, 0, 0, 0, 0, 0, b'a']), ("h2_bad_padding", &[0, 0, 2, 0, 8, 0, 0, 0, 1, 2, 0]), ("h2_settings_nonzero_stream", &[0, 0, 0, 4, 0, 0, 0, 0, 1]), ("h2_settings_bad_len", &[0, 0, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), ("h2_ping_bad_len", &[0, 0, 7, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]), ("h2_window_update_zero", &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0])], |b| parse_frame(b, MIN_MAX_FRAME_SIZE).is_err(), "malformed H2 frame");
         let (mut conn, mut wire, mut fh, mut srv, mut cli, mut c2s, mut bad) = (H2Connection::new(H2Config::new()), Vec::new(), [0u8; 9], H2Connection::new(H2Config::new()), H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new());
         let _ = (conn.feed_preface(CLIENT_PREFACE), encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut wire), conn.feed_frame(&wire));
         wire.clear(); let _ = FrameHeader { length: 1, frame_type: FrameType::Headers, flags: 0, stream_id: 1 }.encode(&mut fh); wire.extend_from_slice(&fh); wire.push(0x82); let _ = conn.feed_frame(&wire);
-        wire.clear(); let _ = encode_frame(&Frame::Ping { ack: false, opaque_data: [0; 8] }, &mut wire);
-        let _ = (cli.write_client_preface(&mut c2s), cli.send_local_settings(&mut c2s));
+        wire.clear(); let _ = (encode_frame(&Frame::Ping { ack: false, opaque_data: [0; 8] }, &mut wire), cli.write_client_preface(&mut c2s), cli.send_local_settings(&mut c2s));
         let s1 = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/m")], false, &mut c2s).unwrap();
         let _ = (cli.send_data(s1, b"chunk1", false, &mut c2s), cli.send_trailers(s1, &[(b"x-digest", b"ok")], &mut c2s), encode_frame(&Frame::Data { stream_id: s1, end_stream: true, data: b"late", pad_len: 0 }, &mut bad));
         let (mut pos, mut flags) = (srv.feed_preface(&c2s).unwrap(), [false; 3]);
@@ -124,10 +107,9 @@ items! {
         QpackEncoder::new(0, false).encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a.com"), (b":path", b"/h3")], &mut h3_hb, None);
         QpackEncoder::new(0, false).encode_field_section(&[(b"x-digest", b"ok")], &mut h3_tb, None);
         let _ = (encode_h3_frame(&H3Frame::Headers { encoded_field_section: &h3_hb }, &mut h3_wire), encode_h3_frame(&H3Frame::Data { payload: b"body3" }, &mut h3_wire), encode_h3_frame(&H3Frame::Headers { encoded_field_section: &h3_tb }, &mut h3_wire));
-        let ((ev1, n1), (c1, c2)) = (h3_m.feed_request_frame(0, &h3_wire, false).unwrap(), (Capsule::Datagram { payload: b"dgram-payload" }, Capsule::Unknown { capsule_type: 0x21, value: b"ext" }));
+        let (((ev1, n1), (c1, c2)), qpack_blk_ok) = ((h3_m.feed_request_frame(0, &h3_wire, false).unwrap(), (Capsule::Datagram { payload: b"dgram-payload" }, Capsule::Unknown { capsule_type: 0x21, value: b"ext" })), matches!(bdec.decode_field_section_or_block(4, &fb, &mut bsc, 65_536), Ok(QpackDecodeStatus::Blocked { .. })) && bdec.feed_encoder_stream(&es).is_ok() && matches!(bdec.pop_unblocked(&mut bsc), Some(Ok((4, _)))) && validate_h3_request(&bsc, &sec_cfg).is_ok());
         let ((ev2, n2), cap_ok) = (h3_m.feed_request_frame(0, &h3_wire[n1..], false).unwrap(), encode_capsule(&c1, &mut cap_w).is_ok() && encode_capsule(&c2, &mut cap_w).is_ok() && matches!(decode_capsule(&cap_w, 65_536), Ok((c, x1)) if c == c1 && matches!(decode_capsule(&cap_w[x1..], 65_536), Ok((u, x2)) if u == c2 && x1 + x2 == cap_w.len())));
         let (ev3, n3) = h3_m.feed_request_frame(0, &h3_wire[n1 + n2..], true).unwrap();
-        let qpack_blk_ok = matches!(bdec.decode_field_section_or_block(4, &fb, &mut bsc, 65_536), Ok(QpackDecodeStatus::Blocked { .. })) && bdec.feed_encoder_stream(&es).is_ok() && matches!(bdec.pop_unblocked(&mut bsc), Some(Ok((4, _)))) && validate_h3_request(&bsc, &sec_cfg).is_ok();
         r.check_all(s, &[
             ("quic_varint_non_minimal_2b", decode_varint(&[0x40, 0x00]) == Ok((0, 2)) && decode_varint_minimal(&[0x40, 0x00]).is_err(), "non-min 2B"),
             ("quic_varint_non_minimal_4b", decode_varint(&[0x80, 0x00, 0x00, 0x3f]) == Ok((63, 4)) && decode_varint_minimal(&[0x80, 0x00, 0x00, 0x3f]).is_err(), "non-min 4B"),
@@ -139,52 +121,36 @@ items! {
             ("qpack_capacity_exceeds_max", QpackDecoder::new(64, 0).feed_encoder_stream(&[0x3f, 0xe1, 0x1f]).is_err(), "cap > max"),
             ("qpack_static_index_oob", QpackDecoder::new(4096, 0).decode_field_section(&[0x00, 0x00, 0xff, 0x40], &mut qsc, 65_536).is_err(), "OOB static"),
             ("qpack_dup_empty_table", QpackDecoder::new(4096, 0).feed_encoder_stream(&[0x00]).is_err(), "dup empty"),
-            ("h3_valid_resp", h3_dec(&[(b":status", b"200")], &mut qsc) && validate_h3_response(&qsc, &sec_cfg).is_ok(), "valid H3 resp"),
-            ("h3_resp_not_trailer", validate_h3_trailers(&qsc, &sec_cfg).is_err(), "H3 resp as trailer"),
+            ("h3_valid_resp", h3_dec(&[(b":status", b"200")], &mut qsc) && validate_h3_response(&qsc, &sec_cfg).is_ok(), "valid H3 resp"), ("h3_resp_not_trailer", validate_h3_trailers(&qsc, &sec_cfg).is_err(), "H3 resp as trailer"),
             ("h3_stateful_headers_data_trailers", n1 + n2 + n3 == h3_wire.len() && matches!(ev1, marbhttp_h3::H3Event::RequestHeaders { .. }) && matches!(ev2, marbhttp_h3::H3Event::Data { data, .. } if data == b"body3") && matches!(ev3, marbhttp_h3::H3Event::Trailers { .. }), "stateful H3"),
-            ("h3_stateful_ctrl_goaway_ok", h3_srv.feed_control_frame(&gw).is_ok(), "GOAWAY on ctrl"),
-            ("h3_rfc9297_capsule_rt", cap_ok, "Capsule RT"), ("qpack_nonzero_blocked_unblock", qpack_blk_ok, "QPACK unblock"),
+            ("h3_stateful_ctrl_goaway_ok", h3_srv.feed_control_frame(&gw).is_ok(), "GOAWAY on ctrl"), ("h3_rfc9297_capsule_rt", cap_ok, "Capsule RT"), ("qpack_nonzero_blocked_unblock", qpack_blk_ok, "QPACK unblock"),
         ]);
         r.check_map(s, &[("h3_forbidden_connection", (&b"connection"[..], &b"close"[..])), ("h3_forbidden_te_chunked", (b"transfer-encoding", b"chunked")), ("h3_uppercase_hdr", (b"X-Upper", b"1")), ("h3_crlf_injection", (b"x-a", b"ok\r\nX-Smug: 1"))], |&e| h3_dec(&get_req_with(e), &mut qsc) && validate_h3_request(&qsc, &sec_cfg).is_err(), "invalid H3 req");
     }
 
-    fn run_rfc3986_uri_authority(r: &mut ConformanceReport) {
+    fn run_rfc3986_and_rfc9651(r: &mut ConformanceReport) {
         let s = "rfc3986_uri";
         r.check_map(s, &[("form_origin", (&b"/v1/items?a=1&b=2"[..], TargetForm::Origin)), ("form_absolute", (b"https://api.example.com:8443/v1?x=1", TargetForm::Absolute)), ("form_authority", (b"example.com:443", TargetForm::Authority)), ("form_asterisk", (b"*", TargetForm::Asterisk))], |&(u, f)| parse_target_bytes(u).is_ok_and(|t| t.form() == f), "target form");
         r.check_all(s, &[("ipv6_loopback_port", parse_authority_bytes(b"[::1]:8080").is_ok_and(|a| a.port == Some(8080) && a.host_unbracketed(b"[::1]:8080") == b"::1"), "IPv6 ::1"), ("ipv6_full_port", parse_authority_bytes(b"[2001:db8::1]:443").is_ok_and(|a| a.port == Some(443)), "IPv6 2001:db8::1")]);
         r.check_map(s, &[("ipv6_unclosed_bracket", &b"[::1"[..]), ("port_overflow_65536", b"example.com:65536"), ("port_non_digit", b"example.com:80a"), ("authority_space_rejected", b"bad host:80")], |a| parse_authority_bytes(a).is_err(), "malformed authority");
         r.check_map(s, &[("uri_backslash_confusion", &b"http://evil.com\\@good.com/"[..]), ("uri_space_in_path", b"/a b"), ("uri_nul_in_path", b"/a\x00b"), ("uri_cr_in_path", b"/a\rb"), ("uri_lf_in_path", b"/a\nb"), ("uri_empty", b""), ("uri_bad_port_overflow", b"http://example.com:99999/x"), ("uri_userinfo_double_at", b"http://a@b@c.com/")], |b| parse_target_bytes(b).is_err(), "adversarial URI");
         for &u in &[&b"/a/b/../c?k=%2F&v=%20"[..], b"/./a", b"http://[::1]:8080/path?q=1", b"https://example.com/a%20b"] { let st = parse_target_bytes(u); r.check(s, "uri_valid_monotonic", st.is_ok() && st == parse_target_with_browser(u, Span { off: 0, len: u.len() as u32 }, true), "URI monotonicity"); }
-    }
-
-    fn run_rfc9651_structured_fields(r: &mut ConformanceReport) {
-        let s = "rfc9651_structured_fields";
-        for &(name, raw, exp) in &[
-            ("prio_empty_default", &b""[..], Some((3u8, false))), ("prio_u0_inc", b"u=0, i", Some((0, true))), ("prio_u7_bool_true", b"u=7, i=?1", Some((7, true))),
-            ("prio_u2_bool_false", b"u=2, i=?0", Some((2, false))), ("prio_unknown_params_ignored", b"u=1;foo=bar, x=99, i", Some((1, true))),
-            ("prio_out_of_range_u8_ignored", b"u=8, i", Some((3, true))), ("prio_negative_u_ignored", b"u=-1", Some((3, false))), ("prio_dup_key_last_wins", b"u=1, u=5", Some((5, false))),
-            ("prio_ctl_crlf_rejected", b"u=1\r\n", None), ("prio_ctl_nul_rejected", b"u=1\x00", None),
-        ] {
+        let sf = "rfc9651_structured_fields";
+        for &(name, raw, exp) in &[("prio_empty_default", &b""[..], Some((3u8, false))), ("prio_u0_inc", b"u=0, i", Some((0, true))), ("prio_u7_bool_true", b"u=7, i=?1", Some((7, true))), ("prio_u2_bool_false", b"u=2, i=?0", Some((2, false))), ("prio_unknown_params_ignored", b"u=1;foo=bar, x=99, i", Some((1, true))), ("prio_out_of_range_u8_ignored", b"u=8, i", Some((3, true))), ("prio_negative_u_ignored", b"u=-1", Some((3, false))), ("prio_dup_key_last_wins", b"u=1, u=5", Some((5, false))), ("prio_ctl_crlf_rejected", b"u=1\r\n", None), ("prio_ctl_nul_rejected", b"u=1\x00", None)] {
             let (h2p, h3p) = (StreamPriority::try_parse(raw), H3Priority::parse(raw));
-            r.check(s, name, exp.map_or(h2p.is_none() && h3p.is_none(), |(u, i)| h2p == Some(StreamPriority { urgency: u, incremental: i }) && h3p == Some(H3Priority { urgency: u, incremental: i })), "Priority parse");
-            if let (Some(p2), Some(p3)) = (h2p, h3p) { let (mut b2, mut b3) = (Vec::new(), Vec::new()); r.check(s, name, p2.encode(&mut b2).is_ok() && p3.encode(&mut b3).is_ok() && b2 == b3 && StreamPriority::try_parse(&b2) == Some(p2) && H3Priority::parse(&b3) == Some(p3), "Priority RT"); }
+            r.check(sf, name, exp.map_or(h2p.is_none() && h3p.is_none(), |(u, i)| h2p == Some(StreamPriority { urgency: u, incremental: i }) && h3p == Some(H3Priority { urgency: u, incremental: i })), "Priority parse");
+            if let (Some(p2), Some(p3)) = (h2p, h3p) { let (mut b2, mut b3) = (Vec::new(), Vec::new()); r.check(sf, name, p2.encode(&mut b2).is_ok() && p3.encode(&mut b3).is_ok() && b2 == b3 && StreamPriority::try_parse(&b2) == Some(p2) && H3Priority::parse(&b3) == Some(p3), "Priority RT"); }
         }
-        r.check_all(s, &[("cc_empty_list_elements", parse_cache_control(b", , max-age=10, ").is_ok_and(|c| c.max_age == Some(10)), "empty list"), ("cc_escaped_quote_param", parse_cache_control(b"no-cache=\"X-Foo, \\\"Bar\\\"\", max-age=5").is_ok_and(|c| c.no_cache() && c.max_age == Some(5)), "escaped quote"), ("cc_unterminated_quote_rejected", parse_cache_control(b"private=\"unterminated").is_err(), "unterminated quote")]);
+        r.check_all(sf, &[("cc_empty_list_elements", parse_cache_control(b", , max-age=10, ").is_ok_and(|c| c.max_age == Some(10)), "empty list"), ("cc_escaped_quote_param", parse_cache_control(b"no-cache=\"X-Foo, \\\"Bar\\\"\", max-age=5").is_ok_and(|c| c.no_cache() && c.max_age == Some(5)), "escaped quote"), ("cc_unterminated_quote_rejected", parse_cache_control(b"private=\"unterminated").is_err(), "unterminated quote")]);
     }
 
     fn run_loopback_tcp_conformance(r: &mut ConformanceReport) {
         let s = "loopback_tcp_h1_h2c";
         let Ok((h1_addr, h1_srv)) = spawn_h1_loopback(4) else { return r.check(s, "h1_bind_loopback", false, "bind H1 failed"); };
-        r.check_map(s, &[
-            ("h1_loopback_valid_get", (&b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n"[..], &b"HTTP/1.1 200 OK\r\n"[..], &b"OK:0"[..])),
-            ("h1_loopback_chunked_post_trailers", (b"POST /v1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\nX-Sig: ok\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:5")),
-            ("h1_loopback_reject_cl_te_smuggle", (b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD")),
-            ("h1_loopback_reject_obs_fold", (b"GET / HTTP/1.1\r\nHost: localhost\r\nX-A: 1\r\n 2\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD")),
-        ], |&(req, pre, suf)| h1_exchange(h1_addr, req).is_ok_and(|b| b.starts_with(pre) && b.ends_with(suf)), "H1 loopback");
+        r.check_map(s, &[("h1_loopback_valid_get", (&b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n"[..], &b"HTTP/1.1 200 OK\r\n"[..], &b"OK:0"[..])), ("h1_loopback_chunked_post_trailers", (b"POST /v1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\nX-Sig: ok\r\n\r\n", b"HTTP/1.1 200 OK\r\n", b"OK:5")), ("h1_loopback_reject_cl_te_smuggle", (b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD")), ("h1_loopback_reject_obs_fold", (b"GET / HTTP/1.1\r\nHost: localhost\r\nX-A: 1\r\n 2\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n", b"BAD"))], |&(req, pre, suf)| h1_exchange(h1_addr, req).is_ok_and(|b| b.starts_with(pre) && b.ends_with(suf)), "H1 loopback");
         r.check(s, "h1_loopback_server_clean_exit", h1_srv.join().is_ok(), "H1 server panicked");
         let Ok((h2_addr, h2_srv)) = spawn_h2_loopback(3, b"pong", b"bad_frame") else { return r.check(s, "h2c_bind_loopback", false, "bind H2 failed"); };
-        let h2_ok = h2c_client_roundtrip(h2_addr, *b"rfc9113!", b"/ping", b"pong", b"rfc9113-loopback");
-        let h2_hs = || -> Result<(TcpStream, H2Connection, Vec<u8>, Vec<u8>), String> { let (mut c, mut cli, w, mut rb) = h2_connect_client(h2_addr)?; for _ in 0..2 { read_h2_frame(&mut c, &mut rb)?; let _ = cli.feed_frame(&rb); } Ok((c, cli, w, rb)) };
+        let (h2_ok, h2_hs) = (h2c_client_roundtrip(h2_addr, *b"rfc9113!", b"/ping", b"pong", b"rfc9113-loopback"), || -> Result<(TcpStream, H2Connection, Vec<u8>, Vec<u8>), String> { let (mut c, mut cli, w, mut rb) = h2_connect_client(h2_addr)?; for _ in 0..2 { read_h2_frame(&mut c, &mut rb)?; let _ = cli.feed_frame(&rb); } Ok((c, cli, w, rb)) });
         let h2_rst_and_goaway = (|| -> Result<(bool, bool, bool), String> {
             let ((mut c, mut cli, mut w, mut rb), mut bad_blk) = (h2_hs()?, Vec::new());
             HpackEncoder::new(0).encode_into(&[(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"), (b"Host", b"bad")], &mut bad_blk);
@@ -221,29 +187,26 @@ items! {
         b.as_chunks::<2>().0.iter().map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?)).collect()
     }
     fn sorted_paths(dir: &Path, pred: impl Fn(&Path) -> bool) -> Vec<PathBuf> { let mut v: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| pred(p)).collect(); v.sort(); v }
-    fn json_files(dir: &Path) -> Vec<PathBuf> { sorted_paths(dir, |p| p.extension().and_then(|x| x.to_str()) == Some("json")) }
-
     fn run_hpack_test_case_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
         let (s, mut stories, mut cases_ok, mut rt_stories, mut rt_cases) = ("corpora_hpack_test_case", 0usize, 0usize, 0usize, 0usize);
-        fn extract(hdrs: &[JVal]) -> Vec<(&[u8], &[u8])> { hdrs.iter().filter_map(|h| if let Some([(k, JVal::Str(v))]) = h.as_obj() { Some((k.as_bytes(), v.as_bytes())) } else { None }).collect() }
-        let mut run_dir = |dir: &Path, prefix: &str, roundtrip: bool| {
-            for sf in json_files(dir) {
-                let Some(val) = fs::read(&sf).ok().and_then(|raw| parse_json_bytes(&raw).ok()) else { continue };
-                let Some(cases) = val.get("cases").and_then(JVal::as_arr) else { continue };
-                if roundtrip { rt_stories += 1; } else { stories += 1; }
+        let mut run_dir = |dir: &Path, prefix: &str, rt: bool| {
+            for sf in sorted_paths(dir, |p| p.extension().and_then(|x| x.to_str()) == Some("json")) {
+                let Some(doc) = fs::read(&sf).ok().and_then(|raw| parse_json_bytes(&raw).ok()) else { continue };
+                let Some(cases) = doc.get("cases").and_then(JVal::as_arr) else { continue };
+                if rt { rt_stories += 1; } else { stories += 1; }
                 let (mut enc, mut dec, mut sc, mut wire, mut ok) = (HpackEncoder::new(4096), HpackDecoder::default(), HeaderBlockScratch::new(), Vec::new(), true);
                 for c in cases {
                     let Some(hdrs) = c.get("headers").and_then(JVal::as_arr) else { continue };
-                    let exp = extract(hdrs);
-                    let w = if roundtrip { wire.clear(); enc.encode_into(&exp, &mut wire); &wire[..] } else {
+                    let exp: Vec<(&[u8], &[u8])> = hdrs.iter().filter_map(|h| if let Some([(k, JVal::Str(v))]) = h.as_obj() { Some((k.as_bytes(), v.as_bytes())) } else { None }).collect();
+                    let w = if rt { wire.clear(); enc.encode_into(&exp, &mut wire); &wire[..] } else {
                         if let Some(sz) = c.get("header_table_size").and_then(JVal::as_i64) && sz >= 0 { dec.set_protocol_max_table_size(sz as usize); }
                         let Some(wh) = c.get("wire").and_then(JVal::as_str) else { continue };
                         let Ok(w) = decode_hex(wh) else { ok = false; break; }; wire = w; &wire[..]
                     };
                     if dec.decode_into(w, &mut sc, 1_048_576).is_err() || sc.iter().collect::<Vec<_>>() != exp { ok = false; break; }
-                    if roundtrip { rt_cases += 1; } else { cases_ok += 1; }
+                    if rt { rt_cases += 1; } else { cases_ok += 1; }
                 }
-                r.check(s, &format!("{prefix}/{}", fname_str(&sf)), ok, if roundtrip { "HPACK RT mismatch" } else { "HPACK story mismatch" });
+                r.check(s, &format!("{prefix}/{}", fname_str(&sf)), ok, if rt { "HPACK RT mismatch" } else { "HPACK story mismatch" });
             }
         };
         for d in sorted_paths(root, |p| p.is_dir()) { let n = fname_str(&d); if !matches!(n, ".git" | "raw-data" | "util") { run_dir(&d, n, false); } }
@@ -260,10 +223,9 @@ items! {
             let ok = arr.iter().all(|item| {
                 let Some(lines) = item.get("raw").and_then(JVal::as_arr) else { return true };
                 let wire = lines.iter().filter_map(JVal::as_str).collect::<Vec<_>>().join(", ");
-                let (wb, hty) = (wire.as_bytes(), item.get("header_type").and_then(JVal::as_str).unwrap_or(def_ty));
-                let (must_fail, can_fail) = (item.get("must_fail").and_then(JVal::as_bool).unwrap_or(false), item.get("can_fail").and_then(JVal::as_bool).unwrap_or(false));
+                let (wb, hty, mf, cf) = (wire.as_bytes(), item.get("header_type").and_then(JVal::as_str).unwrap_or(def_ty), item.get("must_fail").and_then(JVal::as_bool).unwrap_or(false), item.get("can_fail").and_then(JVal::as_bool).unwrap_or(false));
                 let sfv_ok = match hty { "dictionary" => sfv::parse_dict(wb).all(|x| x.is_ok()), "list" => sfv::parse_list(wb).all(|x| x.is_ok()), "item" => sfv::parse_item(wb).is_ok(), _ => true };
-                if (must_fail && sfv_ok) || (!must_fail && !can_fail && !sfv_ok) { return false; }
+                if (mf && sfv_ok) || (!mf && !cf && !sfv_ok) { return false; }
                 if hty == "dictionary" {
                     let (h2p, h3p) = (StreamPriority::try_parse(wb), H3Priority::parse(wb));
                     if h2p.map(|p| (p.urgency, p.incremental)) != h3p.map(|p| (p.urgency, p.incremental)) { return false; }
@@ -302,12 +264,12 @@ items! {
     type QifsBlock = Vec<(Vec<u8>, Vec<u8>)>;
     fn decode_qifs_interop_stream(raw: &[u8], cap: usize, max_blocked: u64, expected: &[QifsBlock]) -> bool {
         let (mut dec, mut sc, mut pos, mut decoded) = (QpackDecoder::new(cap, max_blocked), QpackScratch::new(), 0usize, 0usize);
-        let check_sid = |sid: u64, sc: &QpackScratch| sid.checked_sub(1).and_then(|i| expected.get(i as usize)).is_some_and(|exp| sc.len() == exp.len() && sc.iter().zip(exp).all(|((k, v), (ek, ev))| k == ek.as_slice() && v == ev.as_slice()));
+        let chk = |sid: u64, sc: &QpackScratch| sid.checked_sub(1).and_then(|i| expected.get(i as usize)).is_some_and(|exp| sc.len() == exp.len() && sc.iter().zip(exp).all(|((k, v), (ek, ev))| k == ek.as_slice() && v == ev.as_slice()));
         while pos + 12 <= raw.len() {
             let (sid, len) = (u64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap()), u32::from_be_bytes(raw[pos + 8..pos + 12].try_into().unwrap()) as usize);
-            let Some(payload) = raw.get(pos + 12..pos + 12 + len) else { return false }; pos += 12 + len;
-            if sid == 0 { if dec.feed_encoder_stream(payload).is_err() { return false; } while let Some(res) = dec.pop_unblocked(&mut sc) { let Ok((usid, _)) = res else { return false }; if !check_sid(usid, &sc) { return false; } decoded += 1; } }
-            else { match dec.decode_field_section_or_block(sid, payload, &mut sc, 1_048_576) { Ok(QpackDecodeStatus::Decoded(_)) => { if !check_sid(sid, &sc) { return false; } decoded += 1; } Ok(QpackDecodeStatus::Blocked { .. }) => {} Err(_) => return false } }
+            let Some(pl) = raw.get(pos + 12..pos + 12 + len) else { return false }; pos += 12 + len;
+            if sid == 0 { if dec.feed_encoder_stream(pl).is_err() { return false; } while let Some(res) = dec.pop_unblocked(&mut sc) { let Ok((u, _)) = res else { return false }; if !chk(u, &sc) { return false; } decoded += 1; } }
+            else { match dec.decode_field_section_or_block(sid, pl, &mut sc, 1_048_576) { Ok(QpackDecodeStatus::Decoded(_)) => { if !chk(sid, &sc) { return false; } decoded += 1; } Ok(QpackDecodeStatus::Blocked { .. }) => {} Err(_) => return false } }
         }
         pos == raw.len() && decoded == expected.len() && dec.blocked_stream_count() == 0
     }
@@ -335,10 +297,9 @@ items! {
             for impl_dir in sorted_paths(&enc_dir, |p| p.is_dir()) {
                 let impl_name = fname_str(&impl_dir);
                 for sf in sorted_paths(&impl_dir, |p| p.is_file()) {
-                    let fname = fname_str(&sf);
-                    let Some((prefix, suffix)) = fname.split_once(".out.") else { continue };
+                    let fname = fname_str(&sf); let Some((prefix, suffix)) = fname.split_once(".out.") else { continue };
                     let parts: Vec<&str> = suffix.split('.').collect();
-                    let (Some(cap), Some(blk)) = (parts.first().and_then(|x| x.parse::<usize>().ok()), parts.get(1).and_then(|x| x.parse::<u64>().ok())) else { continue };
+                    let (Some(cap), Some(blk)) = (parts.first().and_then(|x| x.parse().ok()), parts.get(1).and_then(|x| x.parse().ok())) else { continue };
                     let (Some(exp), Ok(raw)) = (exp_map.get(prefix.strip_suffix(".qif").unwrap_or(prefix)), fs::read(&sf)) else { continue };
                     let ok = decode_qifs_interop_stream(&raw, cap, blk, exp); if ok { interop_ok += 1; }
                     r.check(s, &format!("qpack-05/{impl_name}/{fname}"), ok, "QIFS interop mismatch");
@@ -397,7 +358,7 @@ items! {
     }
     fn run_all_conformance_with(corpora_dir: Option<&Path>, h2spec_bin: Option<&Path>, strict: bool) -> ConformanceReport {
         let mut r = ConformanceReport::default();
-        run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_uri_authority(&mut r); run_rfc9651_structured_fields(&mut r); run_loopback_tcp_conformance(&mut r);
+        run_rfc9110_9111_9112_h1spec(&mut r); run_rfc9113_h2spec_hpack(&mut r); run_rfc9114_h3spec_qpack(&mut r); run_rfc3986_and_rfc9651(&mut r); run_loopback_tcp_conformance(&mut r);
         run_external_checks(&mut r, corpora_dir, h2spec_bin, strict);
         println!("rfc_conformance passed={} failed={} skipped={}", r.passed, r.failed, r.skipped); r
     }
@@ -414,9 +375,8 @@ mod tests {
     use super::*;
     items! {
         #[test] fn rfc_conformance_all_vectors_pass() {
-            let r = run_all_conformance_with(None, None, false);
+            let (r, mut r_strict) = (run_all_conformance_with(None, None, false), ConformanceReport::default());
             assert!(r.passed >= 80 && !r.has_failures() && r.skipped == 2 && r.exit_code() == ExitCode::SUCCESS, "conformance: {r:?}");
-            let mut r_strict = ConformanceReport::default();
             run_external_checks(&mut r_strict, None, None, true);
             assert!(r_strict.has_failures() && r_strict.failed == 2 && r_strict.skipped == 0 && r_strict.exit_code() == ExitCode::FAILURE, "strict: {r_strict:?}");
             assert_eq!((parse_cli(["--help"]).unwrap(), parse_cli(["-h"]).unwrap(), parse_cli::<[&str; 0], _>([]).unwrap()), (ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: true, strict: false, corpora_dir: None }, ConformanceCli { help: false, strict: false, corpora_dir: None }));
@@ -437,15 +397,11 @@ mod tests {
             let (mut qenc, mut es1, mut b1, mut es2, mut b2, mut stream) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             qenc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/")], &mut b1, Some(&mut es1));
             qenc.encode_field_section(&[(b":method", b"POST"), (b":path", b"/v1")], &mut b2, Some(&mut es2));
-            for (sid, pl) in [(1u64, &b1), (2u64, &b2), (0u64, &es1), (0u64, &es2)] {
-                if !pl.is_empty() { stream.extend_from_slice(&sid.to_be_bytes()); stream.extend_from_slice(&(pl.len() as u32).to_be_bytes()); stream.extend_from_slice(pl); }
-            }
-            let qp = dir.join("qifs/encoded/qpack-05/marb/sample.out.4096.100.0");
-            fs::create_dir_all(qp.parent().unwrap()).unwrap(); fs::write(qp, &stream).unwrap();
+            for (sid, pl) in [(1u64, &b1), (2u64, &b2), (0u64, &es1), (0u64, &es2)] { if !pl.is_empty() { stream.extend_from_slice(&sid.to_be_bytes()); stream.extend_from_slice(&(pl.len() as u32).to_be_bytes()); stream.extend_from_slice(pl); } }
+            let qp = dir.join("qifs/encoded/qpack-05/marb/sample.out.4096.100.0"); fs::create_dir_all(qp.parent().unwrap()).unwrap(); fs::write(qp, &stream).unwrap();
             let (mut r, mut missing, empty_dir, mut pd, mut ps) = (ConformanceReport::default(), ConformanceReport::default(), dir.join("empty_corpora"), ConformanceReport::default(), ConformanceReport::default());
             fs::create_dir_all(&empty_dir).unwrap();
-            run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false);
-            run_official_corpora(&mut pd, &empty_dir, false); run_official_corpora(&mut ps, &empty_dir, true);
+            run_official_corpora(&mut r, &dir, true); run_official_corpora(&mut missing, &dir.join("nonexistent"), false); run_official_corpora(&mut pd, &empty_dir, false); run_official_corpora(&mut ps, &empty_dir, true);
             assert!(r.passed >= 7 && !r.has_failures() && r.skipped == 0 && missing.has_failures() && !pd.has_failures() && pd.skipped == 5 && ps.has_failures() && ps.failed == 5 && ps.skipped == 0);
             #[cfg(unix)]
             {

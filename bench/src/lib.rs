@@ -1,13 +1,14 @@
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::hint::black_box;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::time::Duration;
-
 use marbhttp_body::{decode_chunked_with, BodyConfig, BodyDecoder, ChunkedDecoder, ClDecoder, CloseDelimitedDecoder, Step};
 use marbhttp_body_secure::{decode_secure_chunked_with, SecureBodyConfig, SecureBodyDecoder, SecureChunkedDecoder, SecureClDecoder, SecureCloseDelimitedDecoder};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    hint::black_box,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -37,12 +38,8 @@ items! {
     impl BenchRole { pub const fn as_str(self) -> &'static str { ["reference", "gated"][self.is_gated() as usize] } pub const fn is_gated(self) -> bool { matches!(self, Self::Gated) } }
     impl BenchReport { pub fn new(binary: impl Into<String>) -> Self { Self { binary: binary.into(), schema_version: SCHEMA_VERSION, results: Vec::new() } } pub fn push_with_role(&mut self, k: impl Into<String>, pb: usize, ns: f64, role: BenchRole) { self.results.push(BenchEntry { key: k.into(), payload_bytes: pb, ns_per_iter: ns, role }); } }
     impl Default for BaselineCli { fn default() -> Self { Self { json: false, save_baseline: None, compare_baseline: None, max_regression_pct: DEFAULT_MAX_REGRESSION_PCT, min_delta_ns: DEFAULT_MIN_DELTA_NS, gate_all: false, help: false } } }
-    #[derive(Debug, Clone, Copy)]
-    pub struct TimingSpec { pub warmup: Duration, pub round: Duration, pub rounds: usize, pub batch: usize }
-    impl TimingSpec {
-        pub const EXT: Self = Self { warmup: timing::EXT_WARMUP, round: timing::EXT_ROUND, rounds: timing::EXT_ROUNDS, batch: timing::EXT_BATCH };
-        pub const fn new(warmup: Duration, round: Duration, rounds: usize, batch: usize) -> Self { Self { warmup, round, rounds, batch } }
-    }
+    #[derive(Debug, Clone, Copy)] pub struct TimingSpec { pub warmup: Duration, pub round: Duration, pub rounds: usize, pub batch: usize }
+    impl TimingSpec { pub const EXT: Self = Self { warmup: timing::EXT_WARMUP, round: timing::EXT_ROUND, rounds: timing::EXT_ROUNDS, batch: timing::EXT_BATCH }; pub const fn new(warmup: Duration, round: Duration, rounds: usize, batch: usize) -> Self { Self { warmup, round, rounds, batch } } }
     pub fn delta_stats(base: f64, curr: f64) -> (f64, f64) { let d = curr - base; (d, if base > 0.0 { d / base * 100.0 } else if d > 0.0 { f64::INFINITY } else { 0.0 }) }
     pub fn is_regression_over_threshold(base_ns: f64, curr_ns: f64, max_pct: f64, min_ns: f64) -> bool { let (d_ns, d_pct) = delta_stats(base_ns, curr_ns); d_pct > max_pct && d_ns > min_ns }
     #[derive(Debug, Clone)] pub struct BaselineGate { baselines: HashMap<String, f64>, max_regression_pct: f64, min_delta_ns: f64, gate_all: bool }
@@ -53,10 +50,7 @@ items! {
     }
     pub fn bench_gated_ns_per_iter<F: FnMut() -> usize>(gate: Option<&BaselineGate>, key: &str, role: BenchRole, spec: TimingSpec, mut f: F) -> f64 {
         let mut best = bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f);
-        if let Some(g) = gate && g.is_regressed(key, role, best) {
-            for _ in 0..CONFIRM_RERUNS { best = best.min(bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f)); if !g.is_regressed(key, role, best) { break; } }
-        }
-        best
+        if let Some(g) = gate && g.is_regressed(key, role, best) { for _ in 0..CONFIRM_RERUNS { best = best.min(bench_ns_per_iter(spec.warmup, spec.round, spec.rounds, spec.batch, &mut f)); if !g.is_regressed(key, role, best) { break; } } } best
     }
     pub struct TableRunner { pub print_table: bool, label_w: usize, wu: Duration, rd: Duration, rounds: usize, batch: usize, gate: Option<BaselineGate>, pub report: BenchReport }
     impl TableRunner {
@@ -64,8 +58,7 @@ items! {
         pub fn with_gate(mut self, gate: Option<BaselineGate>) -> Self { self.gate = gate; self }
         pub fn banner(&self, title: &str, width: usize) { if self.print_table { println!("{title}\n{}", "-".repeat(width)); } }
         pub fn run(&mut self, key: &str, label: &str, bytes: usize, mult: usize, f: impl FnMut() -> usize) {
-            let spec = TimingSpec::new(self.wu, self.rd, self.rounds, (self.batch * mult).max(1));
-            let ns = bench_gated_ns_per_iter(self.gate.as_ref(), key, BenchRole::Gated, spec, f);
+            let ns = bench_gated_ns_per_iter(self.gate.as_ref(), key, BenchRole::Gated, TimingSpec::new(self.wu, self.rd, self.rounds, (self.batch * mult).max(1)), f);
             if self.print_table { let (g, o, w) = (gib_per_sec(bytes, ns), if ns > 0.0 { 1000.0 / ns } else { 0.0 }, self.label_w); println!("{label:<w$} {bytes:>6} B | {ns:>8.1} ns/op | {o:>7.2} Mops/s | {g:>6.2} GiB/s"); }
             self.report.push_with_role(key, bytes, ns, BenchRole::Gated);
         }
@@ -84,129 +77,56 @@ items! {
         let (mut p, mut n) = (0, 0);
         loop { match d.step_slice(&b[p..]) { Step::Data { data, consumed } => (p, n) = (p + consumed, n + black_box(data).len()), Step::End { trailers, consumed } => return (d.finish_eof_ok(), (n, p + consumed, black_box(trailers))).1, Step::Incomplete { consumed } if E && p + consumed == b.len() => return (d.finish_eof_ok(), (n, p + consumed, &[][..])).1, Step::Incomplete { .. } => panic!("unexpected Incomplete on full buffer") } }
     }
-    pub fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) {
-        let mut v = Vec::new();
-        for c in 0..nchunks { let _ = write!(v, "{size:x}{}\r\n", if c == 0 { ";ext=1" } else { "" }); v.extend((0..size).map(|i| b'a' + ((i + c) % 26) as u8).chain(*b"\r\n")); }
-        v.extend_from_slice(b"0\r\n\r\n"); (v, nchunks * size)
-    }
+    pub fn build_chunked_payload(nchunks: usize, size: usize) -> (Vec<u8>, usize) { let mut v = Vec::new(); for c in 0..nchunks { let _ = write!(v, "{size:x}{}\r\n", if c == 0 { ";ext=1" } else { "" }); v.extend((0..size).map(|i| b'a' + ((i + c) % 26) as u8).chain(*b"\r\n")); } v.extend_from_slice(b"0\r\n\r\n"); (v, nchunks * size) }
     pub fn build_chunked_payload_with_trailers(n: usize, sz: usize, tr: &[u8]) -> (Vec<u8>, usize) { let (mut v, body) = build_chunked_payload(n, sz); v.truncate(v.len() - 2); v.extend(tr.iter().chain(b"\r\n")); (v, body) }
     pub fn build_http_request_payloads(med: &'static str, pico: bool) -> Vec<(&'static str, Vec<u8>)> {
-        let mut hdr40 = b"GET /api/v1/users HTTP/1.1\r\nHost: api.example.com\r\n".to_vec();
-        (0..38).for_each(|i| _ = write!(hdr40, "X-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n"));
-        hdr40.extend_from_slice(b"Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789\r\n\r\n");
-        let (mut big, rep) = (b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\n".to_vec(), "abcdefghijklmnopqrstuvwxyz0123456789".repeat(12));
-        (0..8).for_each(|i| _ = write!(big, "Cookie: c{i}={rep}\r\n"));
-        big.extend_from_slice(b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9,ar;q=0.8\r\n\r\n");
-        let mut out = vec![
-            ("tiny", b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec()),
-            ("small", b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n".to_vec()),
-            (med, b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n".to_vec()),
-            ("b430", REQ_B430.to_vec()),
-            ("browser", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: a=1; b=2\r\nX-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n".to_vec()),
-        ];
+        let (mut hdr40, mut big, rep) = (b"GET /api/v1/users HTTP/1.1\r\nHost: api.example.com\r\n".to_vec(), b"GET /search?q=hello+world&lang=en&sort=date HTTP/1.1\r\nHost: www.example.com\r\n".to_vec(), "abcdefghijklmnopqrstuvwxyz0123456789".repeat(12));
+        (0..38).for_each(|i| _ = write!(hdr40, "X-Header-{i:02}: value-{i:02}-padding-padding-padding-padding\r\n")); hdr40.extend_from_slice(b"Cookie: session=abcdefghijklmnopqrstuvwxyz0123456789\r\n\r\n");
+        (0..8).for_each(|i| _ = write!(big, "Cookie: c{i}={rep}\r\n")); big.extend_from_slice(b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9,ar;q=0.8\r\n\r\n");
+        let mut out = vec![("tiny", b"GET /inde HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec()), ("small", b"GET / HTTP/1.0\r\nHost: example.com\r\nCookie: session=60; user_id=1\r\n\r\n".to_vec()), (med, b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\n\r\n".to_vec()), ("b430", REQ_B430.to_vec()), ("browser", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: a=1; b=2\r\nX-Extra-Header: some-padding-value-to-reach-browser-size-0123456789\r\n\r\n".to_vec())];
         if pico { out.push(("pico", b"GET /wp-content/uploads/2010/03/hello-kitty-darth-vader-pink.jpg HTTP/1.1\r\nHost: www.kittyhell.com\r\nUser-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: ja,en-us;q=0.7,en;q=0.3\r\nAccept-Encoding: gzip,deflate\r\nAccept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\nKeep-Alive: 115\r\nConnection: keep-alive\r\nCookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x; __utmz=xxxxxxxxx.xxxxxxxxxx.x.x.utmccn=(referral)|utmcsr=reader.livedoor.com|utmcct=/reader/|utmcmd=referral\r\n\r\n".to_vec())); }
         out.extend([("hdr40", hdr40), ("big", big)]); out
     }
     pub fn split_flag(a: &str) -> (&str, Option<&str>) { a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v))) }
-    pub fn take_flag_val<'a>(args: &'a [String], i: &mut usize, fl: &str, inl: Option<&'a str>) -> Result<&'a str, String> {
-        let v = inl.map(Ok).unwrap_or_else(|| { *i += 1; args.get(*i).map(String::as_str).ok_or_else(|| format!("{fl} requires a value")) })?;
-        ensure!(!v.is_empty(), "{fl} cannot be empty"); Ok(v)
-    }
-    pub fn parse_flags<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I, mut on_flag: impl FnMut(&[String], &mut usize, &str, Option<&str>) -> Result<(), String>) -> Result<(), String> {
-        let (args, mut i): (Vec<String>, usize) = (args.into_iter().map(|s| s.as_ref().to_string()).collect(), 0);
-        while i < args.len() { let (fl, inl) = split_flag(&args[i]); on_flag(&args, &mut i, fl, inl)?; i += 1; }
-        Ok(())
-    }
+    pub fn take_flag_val<'a>(args: &'a [String], i: &mut usize, fl: &str, inl: Option<&'a str>) -> Result<&'a str, String> { let v = inl.map(Ok).unwrap_or_else(|| { *i += 1; args.get(*i).map(String::as_str).ok_or_else(|| format!("{fl} requires a value")) })?; ensure!(!v.is_empty(), "{fl} cannot be empty"); Ok(v) }
+    pub fn parse_flags<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I, mut on_flag: impl FnMut(&[String], &mut usize, &str, Option<&str>) -> Result<(), String>) -> Result<(), String> { let (args, mut i): (Vec<String>, usize) = (args.into_iter().map(|s| s.as_ref().to_string()).collect(), 0); while i < args.len() { let (fl, inl) = split_flag(&args[i]); on_flag(&args, &mut i, fl, inl)?; i += 1; } Ok(()) }
     impl BaselineCli {
         pub fn has_baseline_flags(&self) -> bool { self.json || self.save_baseline.is_some() || self.compare_baseline.is_some() || self.gate_all }
         pub fn try_consume_flag(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
-            let (fl, inl) = split_flag(&args[*idx]);
-            let num = |v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} expects a finite non-negative number, got '{v}'"));
-            match fl {
-                "--json" if inl.is_none() => self.json = true, "--gate-all" if inl.is_none() => self.gate_all = true, "--help" | "-h" if inl.is_none() => self.help = true,
-                "--save-baseline" => self.save_baseline = Some(PathBuf::from(take_flag_val(args, idx, fl, inl)?)),
-                "--compare-baseline" => self.compare_baseline = Some(PathBuf::from(take_flag_val(args, idx, fl, inl)?)),
-                "--max-regression-pct" => self.max_regression_pct = num(take_flag_val(args, idx, fl, inl)?)?,
-                "--min-delta-ns" => self.min_delta_ns = num(take_flag_val(args, idx, fl, inl)?)?,
-                _ => return Ok(false),
-            }
-            Ok(true)
+            let (fl, inl) = split_flag(&args[*idx]); let num = |v: &str| v.parse::<f64>().ok().filter(|&x| x.is_finite() && x >= 0.0).ok_or_else(|| format!("{fl} expects a finite non-negative number, got '{v}'"));
+            match fl { "--json" if inl.is_none() => self.json = true, "--gate-all" if inl.is_none() => self.gate_all = true, "--help" | "-h" if inl.is_none() => self.help = true, "--save-baseline" => self.save_baseline = Some(PathBuf::from(take_flag_val(args, idx, fl, inl)?)), "--compare-baseline" => self.compare_baseline = Some(PathBuf::from(take_flag_val(args, idx, fl, inl)?)), "--max-regression-pct" => self.max_regression_pct = num(take_flag_val(args, idx, fl, inl)?)?, "--min-delta-ns" => self.min_delta_ns = num(take_flag_val(args, idx, fl, inl)?)?, _ => return Ok(false) } Ok(true)
         }
     }
     pub fn baseline_usage_options() -> &'static str { "  --json                        Emit deterministic JSON results to stdout instead of tables.\n  --save-baseline <path>        Write deterministic JSON baseline snapshot to <path>.\n  --compare-baseline <path>     Compare current run against baseline JSON at <path>.\n  --max-regression-pct <f64>    Max allowed % slowdown before failing (default: 5.0).\n  --min-delta-ns <f64>          Min absolute ns slowdown floor before failing (default: 1.5).\n  --gate-all                    Also gate reference rows (competitors/synthetic) against thresholds.\n  -h, --help                    Print this help message and exit." }
-    pub fn parse_baseline_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<BaselineCli, String> {
-        let mut cli = BaselineCli::default();
-        parse_flags(args, |a, i, _, _| { ensure!(cli.try_consume_flag(a, i)?, "unknown argument '{}'", a[*i]); Ok(()) })?;
-        Ok(cli)
-    }
-    pub fn init_baseline_cli(binary: &str) -> Option<(BaselineCli, Option<BenchReport>)> {
-        let cli = parse_baseline_args(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.help { return (println!("Usage: {binary} [OPTIONS]\n\nOptions:\n{}", baseline_usage_options()), None).1; }
-        Some((cli.clone(), preload_baseline(&cli, binary).unwrap_or_else(die_arg)))
-    }
-    pub fn parse_help_only<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<bool, String> {
-        let mut help = false;
-        for a in args { match a.as_ref() { "-h" | "--help" => help = true, o => return Err(format!("unknown argument '{o}'")) } }
-        Ok(help)
-    }
-    pub fn run_help_only_bin<R: DiffReport>(bin: &str, run: impl FnOnce() -> R) -> ExitCode {
-        if parse_help_only(std::env::args().skip(1)).unwrap_or_else(die_arg) { println!("Usage: {bin} [OPTIONS]\n\nOptions:\n  -h, --help    Print this help message and exit."); return ExitCode::SUCCESS; }
-        run().exit_code()
-    }
+    pub fn parse_baseline_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<BaselineCli, String> { let mut cli = BaselineCli::default(); parse_flags(args, |a, i, _, _| { ensure!(cli.try_consume_flag(a, i)?, "unknown argument '{}'", a[*i]); Ok(()) })?; Ok(cli) }
+    pub fn init_baseline_cli(binary: &str) -> Option<(BaselineCli, Option<BenchReport>)> { let cli = parse_baseline_args(std::env::args().skip(1)).unwrap_or_else(die_arg); if cli.help { return (println!("Usage: {binary} [OPTIONS]\n\nOptions:\n{}", baseline_usage_options()), None).1; } Some((cli.clone(), preload_baseline(&cli, binary).unwrap_or_else(die_arg))) }
+    pub fn parse_help_only<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<bool, String> { let mut h = false; for a in args { match a.as_ref() { "-h" | "--help" => h = true, o => return Err(format!("unknown argument '{o}'")) } } Ok(h) }
+    pub fn run_help_only_bin<R: DiffReport>(bin: &str, run: impl FnOnce() -> R) -> ExitCode { if parse_help_only(std::env::args().skip(1)).unwrap_or_else(die_arg) { println!("Usage: {bin} [OPTIONS]\n\nOptions:\n  -h, --help    Print this help message and exit."); return ExitCode::SUCCESS; } run().exit_code() }
     #[derive(Debug, Clone, Default)] pub struct ProtoCli { pub tsv: bool, pub export_payloads: Option<PathBuf>, pub base: BaselineCli }
-    pub fn parse_proto_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCli, String> {
-        let mut cli = ProtoCli::default();
-        parse_flags(args, |a, i, fl, inl| match fl {
-            "--tsv" if inl.is_none() => { cli.tsv = true; Ok(()) }
-            "--export-payloads" => { cli.export_payloads = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) }
-            _ => { ensure!(cli.base.try_consume_flag(a, i)?, "unknown argument '{}'", a[*i]); Ok(()) }
-        })?;
-        ensure!(!(cli.tsv && cli.base.json), "--tsv and --json are mutually exclusive"); Ok(cli)
-    }
-    pub fn init_proto_cli(binary: &str) -> Option<(ProtoCli, Option<BenchReport>)> {
-        let cli = parse_proto_args(std::env::args().skip(1)).unwrap_or_else(die_arg);
-        if cli.base.help { return (println!("Usage: {binary} [OPTIONS]\n\nOptions:\n  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n  --export-payloads <dir>       Export binary wire payloads + manifest.tsv to <dir>.\n{}", baseline_usage_options()), None).1; }
-        Some((cli.clone(), preload_baseline(&cli.base, binary).unwrap_or_else(die_arg)))
-    }
+    pub fn parse_proto_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCli, String> { let mut cli = ProtoCli::default(); parse_flags(args, |a, i, fl, inl| match fl { "--tsv" if inl.is_none() => { cli.tsv = true; Ok(()) } "--export-payloads" => { cli.export_payloads = Some(PathBuf::from(take_flag_val(a, i, fl, inl)?)); Ok(()) } _ => { ensure!(cli.base.try_consume_flag(a, i)?, "unknown argument '{}'", a[*i]); Ok(()) } })?; ensure!(!(cli.tsv && cli.base.json), "--tsv and --json are mutually exclusive"); Ok(cli) }
+    pub fn init_proto_cli(binary: &str) -> Option<(ProtoCli, Option<BenchReport>)> { let cli = parse_proto_args(std::env::args().skip(1)).unwrap_or_else(die_arg); if cli.base.help { return (println!("Usage: {binary} [OPTIONS]\n\nOptions:\n  --tsv                         Emit tab-separated rows (workload\\tns_per_op\\tgibs) to stdout.\n  --export-payloads <dir>       Export binary wire payloads + manifest.tsv to <dir>.\n{}", baseline_usage_options()), None).1; } Some((cli.clone(), preload_baseline(&cli.base, binary).unwrap_or_else(die_arg))) }
     pub fn run_proto_bin<P>(binary: &str, label_w: usize, build: impl FnOnce() -> P, verify: impl FnOnce(&P), export: impl FnOnce(&Path, &P) -> Result<(), String>, run: impl FnOnce(&mut TableRunner, &P)) {
         let Some((cli, pre)) = init_proto_cli(binary) else { return };
         let (p, mut r) = (build(), TableRunner::new(binary, !cli.tsv && !cli.base.json, label_w, timing::EXT_WARMUP, timing::EXT_ROUND, timing::EXT_ROUNDS, timing::EXT_BATCH).with_gate(BaselineGate::from_cli(&cli.base, pre.as_ref())));
-        verify(&p);
-        if let Some(dir) = &cli.export_payloads { export(dir, &p).unwrap_or_else(die_arg); if !cli.tsv && !cli.base.has_baseline_flags() { return; } }
-        run(&mut r, &p);
-        finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), cli.tsv.then(|| format_tsv_simple(&r.report)).as_deref());
+        verify(&p); if let Some(dir) = &cli.export_payloads { export(dir, &p).unwrap_or_else(die_arg); if !cli.tsv && !cli.base.has_baseline_flags() { return; } }
+        run(&mut r, &p); finish_or_exit_ext(&cli.base, &r.report, pre.as_ref(), cli.tsv.then(|| format_tsv_simple(&r.report)).as_deref());
     }
-    pub fn encode_kv_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(headers.iter().map(|(k, v)| k.len() + v.len() + 2).sum());
-        for &(k, v) in headers { out.extend_from_slice(k); out.push(b'\t'); out.extend_from_slice(v); out.push(b'\n'); }
-        out
-    }
+    pub fn encode_kv_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> { let mut out = Vec::with_capacity(headers.iter().map(|(k, v)| k.len() + v.len() + 2).sum()); for &(k, v) in headers { out.extend_from_slice(k); out.push(b'\t'); out.extend_from_slice(v); out.push(b'\n'); } out }
     pub type ManifestPayload<'a> = (&'a str, &'a str, &'a str, &'a [u8], Option<&'a [u8]>, usize);
     pub fn export_manifest_payloads(dir: &Path, entries: &[ManifestPayload<'_>]) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir '{}': {e}", dir.display()))?;
-        let mut man = String::from("kind\tname\tfilename\twire_bytes\texpected_count\n");
-        for &(kind, name, file, wire, init, expected) in entries {
-            std::fs::write(dir.join(file), wire).map_err(|e| format!("write '{file}': {e}"))?;
-            if let Some(init_bytes) = init { std::fs::write(dir.join(format!("{file}.init")), init_bytes).map_err(|e| format!("write '{file}.init': {e}"))?; }
-            let _ = writeln!(man, "{kind}\t{name}\t{file}\t{}\t{expected}", wire.len());
-        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir '{}': {e}", dir.display()))?; let mut man = String::from("kind\tname\tfilename\twire_bytes\texpected_count\n");
+        for &(kind, name, file, wire, init, expected) in entries { std::fs::write(dir.join(file), wire).map_err(|e| format!("write '{file}': {e}"))?; if let Some(ib) = init { std::fs::write(dir.join(format!("{file}.init")), ib).map_err(|e| format!("write '{file}.init': {e}"))?; } let _ = writeln!(man, "{kind}\t{name}\t{file}\t{}\t{expected}", wire.len()); }
         std::fs::write(dir.join("manifest.tsv"), man).map_err(|e| format!("write manifest: {e}"))
     }
     pub fn assert_bench_report_contract(report: &BenchReport, binary: &str, keys: &[&str]) {
         assert_eq!((report.binary.as_str(), report.schema_version, report.results.iter().map(|e| e.key.as_str()).collect::<Vec<_>>()), (binary, SCHEMA_VERSION, keys.to_vec()));
         report.results.iter().for_each(|e| assert!(e.ns_per_iter.is_finite() && e.ns_per_iter > 0.0 && e.payload_bytes > 0 && e.role == BenchRole::Gated, "bad entry {}", e.key));
         let parsed = parse_json(&format_json(report).expect("valid JSON")).expect("round-trip JSON");
-        assert_eq!((parsed.binary.as_str(), parsed.results.len()), (binary, report.results.len()));
-        assert!(compare_reports_with_gate_all(&parsed, report, 5.0, 1.5, false).expect("compare ok").passed());
+        assert!(parsed.binary == binary && parsed.results.len() == report.results.len() && compare_reports_with_gate_all(&parsed, report, 5.0, 1.5, false).expect("compare ok").passed());
         let mut reg = report.clone(); reg.results[0].ns_per_iter = parsed.results[0].ns_per_iter * 2.0 + 10.0;
-        let cf = compare_reports_with_gate_all(&parsed, &reg, 5.0, 1.5, false).expect("compare fail");
-        assert!(!cf.passed() && cf.regressed_rows().len() == 1 && cf.regressed_rows()[0].key == keys[0]);
+        let cf = compare_reports_with_gate_all(&parsed, &reg, 5.0, 1.5, false).expect("compare fail"); assert!(!cf.passed() && cf.regressed_rows().len() == 1 && cf.regressed_rows()[0].key == keys[0]);
     }
-    pub fn save_report(path: &Path, report: &BenchReport) -> Result<(), String> {
-        let json = format_json(report)?;
-        path.parent().filter(|p| !p.as_os_str().is_empty()).map_or(Ok(()), |p| std::fs::create_dir_all(p).map_err(|e| format!("mkdir: {e}")))?;
-        std::fs::write(path, json).map_err(|e| format!("write: {e}"))
-    }
+    pub fn save_report(path: &Path, report: &BenchReport) -> Result<(), String> { let json = format_json(report)?; path.parent().filter(|p| !p.as_os_str().is_empty()).map_or(Ok(()), |p| std::fs::create_dir_all(p).map_err(|e| format!("mkdir: {e}")))?; std::fs::write(path, json).map_err(|e| format!("write: {e}")) }
     pub fn load_report(path: &Path) -> Result<BenchReport, String> { parse_json(&std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?).map_err(|e| format!("malformed '{}': {e}", path.display())) }
     pub fn preload_baseline(cli: &BaselineCli, bin: &str) -> Result<Option<BenchReport>, String> { let Some(p) = &cli.compare_baseline else { return Ok(None) }; let r = load_report(p)?; ensure!(r.binary == bin, "binary mismatch: expected '{bin}', got '{}'", r.binary); Ok(Some(r)) }
     pub fn format_tsv_simple(rep: &BenchReport) -> String { let mut o = String::from("workload\tns_per_op\tgibs\n"); rep.results.iter().for_each(|e| _ = writeln!(o, "{}\t{:.3}\t{:.4}", e.key, e.ns_per_iter, gib_per_sec(e.payload_bytes, e.ns_per_iter))); o }
@@ -220,36 +140,27 @@ items! {
             if let Some(p) = &cli.compare_baseline {
                 let owned = if pre.is_none() { Some(load_report(p)?) } else { None };
                 let cmp = compare_reports_with_gate_all(pre.or(owned.as_ref()).unwrap(), rep, cli.max_regression_pct, cli.min_delta_ns, cli.gate_all)?;
-                let s = cmp.format_summary();
-                if tsv.is_some() || cli.json { eprint!("{s}"); } else { print!("{s}"); }
-                return Ok(i32::from(!cmp.passed()));
-            }
-            Ok(0)
+                let s = cmp.format_summary(); if tsv.is_some() || cli.json { eprint!("{s}"); } else { print!("{s}"); } return Ok(i32::from(!cmp.passed()));
+            } Ok(0)
         })().unwrap_or_else(|e| (eprintln!("error: {e}"), 2).1)
     }
     fn set1<T>(slot: &mut Option<T>, v: T) -> Result<(), String> { ensure!(slot.is_none(), "dup"); *slot = Some(v); Ok(()) }
     pub fn format_json(r: &BenchReport) -> Result<String, String> {
-        ensure!(!r.binary.is_empty(), "empty binary");
-        let (mut seen, mut o) = (HashSet::with_capacity(r.results.len()), String::with_capacity(128 + r.results.len() * 96));
+        ensure!(!r.binary.is_empty(), "empty binary"); let (mut seen, mut o) = (HashSet::with_capacity(r.results.len()), String::with_capacity(128 + r.results.len() * 96));
         for e in &r.results { ensure!(!e.key.is_empty() && seen.insert(e.key.as_str()), "bad/dup key '{}'", e.key); ensure!(e.ns_per_iter.is_finite() && e.ns_per_iter >= 0.0, "bad ns '{}'", e.key); }
         o.push_str("{\n  \"binary\": "); push_jstr(&mut o, &r.binary); let _ = write!(o, ",\n  \"schema_version\": {},\n  \"results\": [", r.schema_version);
         for (i, e) in r.results.iter().enumerate() { o.push_str(if i == 0 { "\n    {\n      \"key\": " } else { ",\n    {\n      \"key\": " }); push_jstr(&mut o, &e.key); let _ = write!(o, ",\n      \"payload_bytes\": {},\n      \"ns_per_iter\": {:.3},\n      \"role\": \"{}\"\n    }}", e.payload_bytes, e.ns_per_iter, e.role.as_str()); }
         o.push_str(if r.results.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" }); Ok(o)
     }
-    fn push_jstr(o: &mut String, s: &str) {
-        o.push('"');
-        for c in s.chars() { if let Some(k) = (c as u32 <= 0x7f).then(|| b"\"\\\x08\x0c\n\r\t".iter().position(|&x| x == c as u8)).flatten() { o.extend(['\\', b"\"\\bfnrt"[k] as char]); } else if (c as u32) < 0x20 { let _ = write!(o, "\\u{:04x}", c as u32); } else { o.push(c); } }
-        o.push('"');
-    }
-    #[derive(Debug)]
-    pub enum JVal { Null, Bool(bool), Num(String), Str(String), Arr(Vec<JVal>), Obj(Vec<(String, JVal)>) }
+    fn push_jstr(o: &mut String, s: &str) { o.push('"'); for c in s.chars() { if let Some(k) = (c as u32 <= 0x7f).then(|| b"\"\\\x08\x0c\n\r\t".iter().position(|&x| x == c as u8)).flatten() { o.extend(['\\', b"\"\\bfnrt"[k] as char]); } else if (c as u32) < 0x20 { let _ = write!(o, "\\u{:04x}", c as u32); } else { o.push(c); } } o.push('"'); }
+    #[derive(Debug)] pub enum JVal { Null, Bool(bool), Num(String), Str(String), Arr(Vec<JVal>), Obj(Vec<(String, JVal)>) }
     impl JVal {
-        pub fn as_bool(&self) -> Option<bool> { if let Self::Bool(b) = *self { Some(b) } else { None } }
-        pub fn as_str(&self) -> Option<&str> { if let Self::Str(s) = self { Some(s) } else { None } }
-        pub fn as_num(&self) -> Option<&str> { if let Self::Num(s) = self { Some(s) } else { None } }
+        pub fn as_bool(&self) -> Option<bool> { match *self { Self::Bool(b) => Some(b), _ => None } }
+        pub fn as_str(&self) -> Option<&str> { match self { Self::Str(s) => Some(s), _ => None } }
+        pub fn as_num(&self) -> Option<&str> { match self { Self::Num(s) => Some(s), _ => None } }
         pub fn as_i64(&self) -> Option<i64> { self.as_num()?.parse().ok() }
-        pub fn as_arr(&self) -> Option<&[JVal]> { if let Self::Arr(a) = self { Some(a) } else { None } }
-        pub fn as_obj(&self) -> Option<&[(String, JVal)]> { if let Self::Obj(o) = self { Some(o) } else { None } }
+        pub fn as_arr(&self) -> Option<&[JVal]> { match self { Self::Arr(a) => Some(a), _ => None } }
+        pub fn as_obj(&self) -> Option<&[(String, JVal)]> { match self { Self::Obj(o) => Some(o), _ => None } }
         pub fn get(&self, key: &str) -> Option<&JVal> { self.as_obj()?.iter().find(|(k, _)| k == key).map(|(_, v)| v) }
     }
     struct Json<'a>(&'a str);
@@ -260,41 +171,28 @@ items! {
         fn str(&mut self) -> Result<String, String> {
             self.eat('"')?; let mut out = String::new();
             while !self.0.is_empty() {
-                let n = self.0.bytes().position(|c| c < 0x20 || c == b'"' || c == b'\\').ok_or("eof")?;
-                out.push_str(&self.0[..n]); self.0 = &self.0[n..];
+                let n = self.0.bytes().position(|c| c < 0x20 || c == b'"' || c == b'\\').ok_or("eof")?; out.push_str(&self.0[..n]); self.0 = &self.0[n..];
                 match self.0.as_bytes()[0] {
                     b'"' => return (self.0 = &self.0[1..], Ok(out)).1,
                     b'\\' => {
                         let e = *self.0.as_bytes().get(1).ok_or("esc")?; self.0 = &self.0[2..];
                         if let Some(k) = b"\"\\/bfnrt".iter().position(|&x| x == e) { out.push(b"\"\\/\x08\x0c\n\r\t"[k] as char); }
-                        else if e == b'u' {
-                            let u1 = self.hex4()?;
-                            let ch = if (0xD800..=0xDBFF).contains(&u1) && self.0.starts_with("\\u") { self.0 = &self.0[2..]; let u2 = self.hex4()?; (0xDC00..=0xDFFF).contains(&u2).then(|| char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00)))).flatten() } else { char::from_u32(u1 as u32) };
-                            out.push(ch.unwrap_or('\u{FFFD}'));
-                        } else { return Err("esc".into()); }
+                        else if e == b'u' { let u1 = self.hex4()?; let ch = if (0xD800..=0xDBFF).contains(&u1) && self.0.starts_with("\\u") { self.0 = &self.0[2..]; let u2 = self.hex4()?; (0xDC00..=0xDFFF).contains(&u2).then(|| char::from_u32(0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00)))).flatten() } else { char::from_u32(u1 as u32) }; out.push(ch.unwrap_or('\u{FFFD}')); } else { return Err("esc".into()); }
                     }
                     _ => return Err("ctrl".into()),
                 }
-            }
-            Err("eof".into())
+            } Err("eof".into())
         }
         fn val(&mut self) -> Result<JVal, String> {
             self.ws();
             match self.0.as_bytes().first().copied().ok_or("eof")? {
                 b'"' => self.str().map(JVal::Str),
                 b'{' | b'[' => {
-                    let (is_obj, cl, mut obj, mut arr) = (self.0.as_bytes()[0] == b'{', if self.0.as_bytes()[0] == b'{' { '}' } else { ']' }, Vec::new(), Vec::new());
-                    self.0 = &self.0[1..]; self.ws();
+                    let (is_obj, cl, mut obj, mut arr) = (self.0.as_bytes()[0] == b'{', if self.0.as_bytes()[0] == b'{' { '}' } else { ']' }, Vec::new(), Vec::new()); self.0 = &self.0[1..]; self.ws();
                     if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; }
-                    loop {
-                        if is_obj { let k = self.str()?; self.eat(':')?; obj.push((k, self.val()?)); } else { arr.push(self.val()?); }
-                        self.ws();
-                        if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; } else { return Err(format!("expected '{cl}'")); }
-                    }
+                    loop { if is_obj { let k = self.str()?; self.eat(':')?; obj.push((k, self.val()?)); } else { arr.push(self.val()?); } self.ws(); if let Some(r) = self.0.strip_prefix(',') { self.0 = r; } else if let Some(r) = self.0.strip_prefix(cl) { return (self.0 = r, Ok(if is_obj { JVal::Obj(obj) } else { JVal::Arr(arr) })).1; } else { return Err(format!("expected '{cl}'")); } }
                 }
-                b't' if self.0.starts_with("true") => (self.0 = &self.0[4..], Ok(JVal::Bool(true))).1,
-                b'f' if self.0.starts_with("false") => (self.0 = &self.0[5..], Ok(JVal::Bool(false))).1,
-                b'n' if self.0.starts_with("null") => (self.0 = &self.0[4..], Ok(JVal::Null)).1,
+                b't' if self.0.starts_with("true") => (self.0 = &self.0[4..], Ok(JVal::Bool(true))).1, b'f' if self.0.starts_with("false") => (self.0 = &self.0[5..], Ok(JVal::Bool(false))).1, b'n' if self.0.starts_with("null") => (self.0 = &self.0[4..], Ok(JVal::Null)).1,
                 b'-' | b'0'..=b'9' => { let n = self.0.bytes().take_while(|b| b.is_ascii_digit() || b"-+.eE".contains(b)).count(); let s = &self.0[..n]; ensure!(!s.is_empty() && !s.starts_with(['+', '.']) && !s.ends_with(['.', 'e', 'E', '+', '-']), "num"); (self.0 = &self.0[n..], Ok(JVal::Num(s.to_string()))).1 }
                 c => Err(format!("unexpected 0x{c:02x}")),
             }
@@ -311,17 +209,8 @@ items! {
                     let (mut es, mut seen) = (Vec::new(), HashSet::new());
                     for item in v.as_arr().ok_or("arr")? {
                         let (mut k, mut pb, mut ns, mut rl) = (None, None, None, None);
-                        for (kf, kv) in item.as_obj().ok_or("item")? {
-                            match kf.as_str() {
-                                "key" => set1(&mut k, kv.as_str().filter(|s| !s.is_empty()).ok_or("key")?.to_string())?,
-                                "payload_bytes" => set1(&mut pb, kv.as_num().and_then(|s| s.parse().ok()).ok_or("pb")?)?,
-                                "ns_per_iter" => set1(&mut ns, kv.as_num().and_then(|s| s.parse::<f64>().ok()).filter(|&x| x.is_finite() && x >= 0.0).ok_or("ns")?)?,
-                                "role" => set1(&mut rl, match kv.as_str().ok_or("role")? { "gated" => BenchRole::Gated, "reference" => BenchRole::Reference, o => return Err(format!("role '{o}'")) })?,
-                                o => return Err(format!("unknown '{o}'")),
-                            }
-                        }
-                        let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?);
-                        ensure!(seen.insert(key.clone()), "dup '{key}'"); es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) });
+                        for (kf, kv) in item.as_obj().ok_or("item")? { match kf.as_str() { "key" => set1(&mut k, kv.as_str().filter(|s| !s.is_empty()).ok_or("key")?.to_string())?, "payload_bytes" => set1(&mut pb, kv.as_num().and_then(|s| s.parse().ok()).ok_or("pb")?)?, "ns_per_iter" => set1(&mut ns, kv.as_num().and_then(|s| s.parse::<f64>().ok()).filter(|&x| x.is_finite() && x >= 0.0).ok_or("ns")?)?, "role" => set1(&mut rl, match kv.as_str().ok_or("role")? { "gated" => BenchRole::Gated, "reference" => BenchRole::Reference, o => return Err(format!("role '{o}'")) })?, o => return Err(format!("unknown '{o}'")) } }
+                        let (key, payload_bytes, ns_per_iter) = (k.ok_or("k")?, pb.ok_or("pb")?, ns.ok_or("ns")?); ensure!(seen.insert(key.clone()), "dup '{key}'"); es.push(BenchEntry { key, payload_bytes, ns_per_iter, role: rl.unwrap_or(BenchRole::Gated) });
                     }
                     set1(&mut res, es)?;
                 }
@@ -340,26 +229,21 @@ items! {
             for r in &self.rows { let (st, pct) = (if r.regressed { "REGRESSION" } else if !self.gate_all && !r.role.is_gated() { "REF" } else { "OK" }, if r.delta_pct.is_finite() { format!("{:+.2}%", r.delta_pct) } else { "+inf%".into() }); let _ = writeln!(o, "| {:<42} | {:>10.3} | {:>10.3} | {:>+10.3} | {pct:>9} | {st:<10} |", r.key, r.baseline_ns, r.current_ns, r.delta_ns); }
             [(&self.missing_in_baseline, "not in baseline"), (&self.missing_in_current, "not in current")].iter().filter(|(l, _)| !l.is_empty()).for_each(|(l, d)| _ = writeln!(o, "Note: {} workload(s) {d}: {}", l.len(), l.join(", ")));
             let (g, reg, n) = (self.gated_count(), self.regressed_rows(), self.rows.len()); let rc = n.saturating_sub(g);
-            if n == 0 || g == 0 { let _ = writeln!(o, "Baseline check FAILED ({g} gated, {rc} ref, {n} compared)."); }
-            else if reg.is_empty() { let _ = writeln!(o, "Baseline check PASSED ({n} compared, {g} gated, {rc} ref, 0 regressions)."); }
-            else { let _ = writeln!(o, "Baseline check FAILED ({} regression(s) out of {g} gated; {n} compared):", reg.len()); reg.iter().for_each(|r| _ = writeln!(o, "  - {}: {:.3}ns -> {:.3}ns ({:+.3}ns, {:+.2}%)", r.key, r.baseline_ns, r.current_ns, r.delta_ns, r.delta_pct)); }
-            o
+            if n == 0 || g == 0 { let _ = writeln!(o, "Baseline check FAILED ({g} gated, {rc} ref, {n} compared)."); } else if reg.is_empty() { let _ = writeln!(o, "Baseline check PASSED ({n} compared, {g} gated, {rc} ref, 0 regressions)."); }
+            else { let _ = writeln!(o, "Baseline check FAILED ({} regression(s) out of {g} gated; {n} compared):", reg.len()); reg.iter().for_each(|r| _ = writeln!(o, "  - {}: {:.3}ns -> {:.3}ns ({:+.3}ns, {:+.2}%)", r.key, r.baseline_ns, r.current_ns, r.delta_ns, r.delta_pct)); } o
         }
     }
     pub fn compare_reports_with_gate_all(base: &BenchReport, curr: &BenchReport, max_pct: f64, min_ns: f64, gate_all: bool) -> Result<ComparisonReport, String> {
         ensure!(base.binary == curr.binary, "binary mismatch: '{}' vs '{}'", curr.binary, base.binary);
-        let (bmap, ckeys): (HashMap<&str, &BenchEntry>, HashSet<&str>) = (base.results.iter().map(|e| (e.key.as_str(), e)).collect(), curr.results.iter().map(|e| e.key.as_str()).collect());
-        let (mut rows, mut miss_b) = (Vec::with_capacity(curr.results.len()), Vec::new());
+        let (bmap, ckeys, mut rows, mut miss_b): (HashMap<&str, &BenchEntry>, HashSet<&str>, _, _) = (base.results.iter().map(|e| (e.key.as_str(), e)).collect(), curr.results.iter().map(|e| e.key.as_str()).collect(), Vec::with_capacity(curr.results.len()), Vec::new());
         for c in &curr.results {
             let Some(b) = bmap.get(c.key.as_str()) else { miss_b.push(c.key.clone()); continue; };
             ensure!(b.payload_bytes == c.payload_bytes, "pb '{}': {} vs {}", c.key, b.payload_bytes, c.payload_bytes);
             let (d_ns, d_pct) = delta_stats(b.ns_per_iter, c.ns_per_iter);
             rows.push(ComparisonRow { key: c.key.clone(), payload_bytes: c.payload_bytes, baseline_ns: b.ns_per_iter, current_ns: c.ns_per_iter, delta_ns: d_ns, delta_pct: d_pct, role: c.role, regressed: (gate_all || c.role.is_gated()) && d_pct > max_pct && d_ns > min_ns });
         }
-        ensure!(!rows.is_empty(), "zero overlapping workloads for '{}'", curr.binary);
-        ensure!(gate_all || rows.iter().any(|r| r.role.is_gated()), "zero overlapping gated workloads for '{}'", curr.binary);
-        let miss_c = base.results.iter().filter(|b| !ckeys.contains(b.key.as_str())).map(|b| b.key.clone()).collect();
-        Ok(ComparisonReport { binary: curr.binary.clone(), max_regression_pct: max_pct, min_delta_ns: min_ns, gate_all, rows, missing_in_baseline: miss_b, missing_in_current: miss_c })
+        ensure!(!rows.is_empty(), "zero overlapping workloads for '{}'", curr.binary); ensure!(gate_all || rows.iter().any(|r| r.role.is_gated()), "zero overlapping gated workloads for '{}'", curr.binary);
+        Ok(ComparisonReport { binary: curr.binary.clone(), max_regression_pct: max_pct, min_delta_ns: min_ns, gate_all, rows, missing_in_baseline: miss_b, missing_in_current: base.results.iter().filter(|b| !ckeys.contains(b.key.as_str())).map(|b| b.key.clone()).collect() })
     }
 }
 eager_len!(eager_chunked_len, BodyConfig, decode_chunked_with; eager_secure_chunked_len, SecureBodyConfig, decode_secure_chunked_with);
@@ -377,89 +261,36 @@ pub mod loopback {
         use marbhttp_body_secure::{SecureBodyConfig, SecureBodyDecoder, Step};
         use marbhttp_h2::{ErrorCode, ErrorScope, FrameHeader, H2Config, H2Connection, H2Event, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
         use marbhttp_header::span::{parse_request_secure_default, Request, SecureStatus};
-        use std::collections::HashMap;
-        use std::io::{Read, Write};
-        use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-        use std::thread::{self, JoinHandle};
-        use std::time::Duration;
+        use std::{collections::HashMap, io::{Read, Write}, net::{Shutdown, SocketAddr, TcpListener, TcpStream}, thread::{self, JoinHandle}, time::Duration};
         fn dbg<T, E: std::fmt::Debug>(r: Result<T, E>) -> Result<T, String> { r.map_err(|e| format!("{e:?}")) }
         fn tcp_connect(addr: SocketAddr) -> Result<TcpStream, String> { let c = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?; c.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?; Ok(c) }
-        fn spawn_loopback(conns: usize, serve: impl Fn(TcpStream) + Send + 'static) -> Result<(SocketAddr, JoinHandle<()>), String> {
-            let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
-            let a = l.local_addr().map_err(|e| e.to_string())?;
-            Ok((a, thread::spawn(move || { for _ in 0..conns { let Ok((st, _)) = l.accept() else { break }; serve(st); } })))
-        }
+        fn spawn_loopback(conns: usize, serve: impl Fn(TcpStream) + Send + 'static) -> Result<(SocketAddr, JoinHandle<()>), String> { let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?; let a = l.local_addr().map_err(|e| e.to_string())?; Ok((a, thread::spawn(move || { for _ in 0..conns { let Ok((st, _)) = l.accept() else { break }; serve(st); } }))) }
         pub fn spawn_h1_loopback(conns: usize) -> Result<(SocketAddr, JoinHandle<()>), String> { spawn_loopback(conns, serve_h1_conn) }
         pub fn spawn_h2_loopback(conns: usize, get_body: &'static [u8], err_msg: &'static [u8]) -> Result<(SocketAddr, JoinHandle<()>), String> { spawn_loopback(conns, move |st| serve_h2_conn(st, get_body, err_msg)) }
         pub fn handle_h1_bytes(buf: &[u8]) -> Result<usize, &'static str> {
-            let mut req = Request::default();
-            let out = match parse_request_secure_default(buf, &mut req) { Ok(SecureStatus::Complete(o)) => o, Ok(SecureStatus::Partial) => return Err("incomplete"), Err(_) => return Err("rejected") };
+            let out = match parse_request_secure_default(buf, &mut Request::default()) { Ok(SecureStatus::Complete(o)) => o, Ok(SecureStatus::Partial) => return Err("incomplete"), Err(_) => return Err("rejected") };
             let (mut dec, mut pos, mut len) = (SecureBodyDecoder::from_secure_outcome(&out, SecureBodyConfig::default()).map_err(|_| "bad_body_cfg")?, out.consumed, 0usize);
             loop { match dec.step(&buf[pos..]).map_err(|_| "bad_body")? { Step::Data { data, consumed } => (len, pos) = (len + data.len(), pos + consumed), Step::End { .. } => return Ok(len), Step::Incomplete { .. } => return Err("incomplete_body") } }
         }
-        pub fn serve_h1_conn(mut st: TcpStream) {
-            let (_, mut buf) = (st.set_read_timeout(Some(Duration::from_secs(2))), Vec::new());
-            if st.read_to_end(&mut buf).is_err() || buf.is_empty() { return; }
-            let resp = match handle_h1_bytes(&buf) {
-                Ok(n) => { let b = format!("OK:{n}"); format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()).into_bytes() }
-                Err(_) => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD".to_vec(),
-            };
-            let _ = st.write_all(&resp);
-        }
-        pub fn h1_exchange(addr: SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> {
-            let (mut c, mut resp) = (tcp_connect(addr)?, Vec::new());
-            c.write_all(req).and_then(|_| c.shutdown(Shutdown::Write)).and_then(|_| c.read_to_end(&mut resp)).map_err(|e| e.to_string())?; Ok(resp)
-        }
+        pub fn serve_h1_conn(mut st: TcpStream) { let (_, mut buf) = (st.set_read_timeout(Some(Duration::from_secs(2))), Vec::new()); if st.read_to_end(&mut buf).is_err() || buf.is_empty() { return; } let resp = match handle_h1_bytes(&buf) { Ok(n) => { let b = format!("OK:{n}"); format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()).into_bytes() } Err(_) => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD".to_vec() }; let _ = st.write_all(&resp); }
+        pub fn h1_exchange(addr: SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> { let (mut c, mut resp) = (tcp_connect(addr)?, Vec::new()); c.write_all(req).and_then(|_| c.shutdown(Shutdown::Write)).and_then(|_| c.read_to_end(&mut resp)).map_err(|e| e.to_string())?; Ok(resp) }
         pub fn read_h2_frame_capped(st: &mut TcpStream, out: &mut Vec<u8>, max_frame_size: u32) -> Result<(), String> {
-            out.clear(); let mut hb = [0u8; 9]; st.read_exact(&mut hb).map_err(|e| e.to_string())?;
-            let plen = dbg(FrameHeader::decode(&hb))?.length;
-            if plen > max_frame_size { return Err("frame_size_error".into()); }
-            out.extend_from_slice(&hb);
-            if plen > 0 { out.resize(9 + plen as usize, 0); st.read_exact(&mut out[9..]).map_err(|e| e.to_string())?; }
-            Ok(())
+            out.clear(); let mut hb = [0u8; 9]; st.read_exact(&mut hb).map_err(|e| e.to_string())?; let plen = dbg(FrameHeader::decode(&hb))?.length;
+            if plen > max_frame_size { return Err("frame_size_error".into()); } out.extend_from_slice(&hb); if plen > 0 { out.resize(9 + plen as usize, 0); st.read_exact(&mut out[9..]).map_err(|e| e.to_string())?; } Ok(())
         }
         pub fn read_h2_frame(st: &mut TcpStream, out: &mut Vec<u8>) -> Result<(), String> { read_h2_frame_capped(st, out, MIN_MAX_FRAME_SIZE) }
-        pub fn h2_connect_client(addr: SocketAddr) -> Result<(TcpStream, H2Connection, Vec<u8>, Vec<u8>), String> {
-            let (mut c, mut cli, mut w, rb) = (tcp_connect(addr)?, H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new());
-            dbg(cli.write_client_preface(&mut w).and_then(|_| cli.send_local_settings(&mut w)))?;
-            c.write_all(&w).map_err(|e| e.to_string())?; Ok((c, cli, w, rb))
-        }
-        fn graceful_close(st: &mut TcpStream) {
-            let _ = (st.flush(), st.shutdown(Shutdown::Write), st.set_read_timeout(Some(Duration::from_millis(50))));
-            let mut sink = [0u8; 256];
-            while st.read(&mut sink).is_ok_and(|n| n > 0) {}
-        }
+        pub fn h2_connect_client(addr: SocketAddr) -> Result<(TcpStream, H2Connection, Vec<u8>, Vec<u8>), String> { let (mut c, mut cli, mut w, rb) = (tcp_connect(addr)?, H2Connection::new_client(H2Config::new()), Vec::new(), Vec::new()); dbg(cli.write_client_preface(&mut w).and_then(|_| cli.send_local_settings(&mut w)))?; c.write_all(&w).map_err(|e| e.to_string())?; Ok((c, cli, w, rb)) }
+        fn graceful_close(st: &mut TcpStream) { let _ = (st.flush(), st.shutdown(Shutdown::Write), st.set_read_timeout(Some(Duration::from_millis(50)))); let mut sink = [0u8; 256]; while st.read(&mut sink).is_ok_and(|n| n > 0) {} }
         pub fn serve_h2_conn(mut st: TcpStream, get_body: &[u8], err_msg: &[u8]) {
             let (_, mut pref, cfg) = (st.set_read_timeout(Some(Duration::from_secs(2))), [0u8; CLIENT_PREFACE.len()], H2Config::new());
             let (mut conn, mut out, mut fbuf, mut bodies, mut pending_tx) = (H2Connection::new(cfg), Vec::new(), Vec::new(), HashMap::<u32, Vec<u8>>::new(), HashMap::<u32, (Vec<u8>, usize)>::new());
             let send_goaway = |conn: &mut H2Connection, st: &mut TcpStream, code: ErrorCode, out: &mut Vec<u8>| { let _ = (conn.send_goaway(conn.last_remote_stream_id(), code, err_msg, out), st.write_all(out)); graceful_close(st); };
             if st.read_exact(&mut pref).is_err() || conn.feed_preface(&pref).is_err() { send_goaway(&mut conn, &mut st, ErrorCode::ProtocolError, &mut out); return; }
             if conn.send_local_settings(&mut out).is_err() || st.write_all(&out).is_err() { return; }
-            let send_ok = |conn: &mut H2Connection, pending_tx: &mut HashMap<u32, (Vec<u8>, usize)>, sid: u32, body: &[u8], out: &mut Vec<u8>| {
-                if conn.send_response(sid, &[(b":status", b"200")], false, out).is_err() { return; }
-                match conn.send_data_partial(sid, body, true, out) {
-                    Ok((n, _)) if n < body.len() => { pending_tx.insert(sid, (body.to_vec(), n)); }
-                    _ => {}
-                }
-            };
-            let flush_tx = |conn: &mut H2Connection, pending_tx: &mut HashMap<u32, (Vec<u8>, usize)>, out: &mut Vec<u8>| {
-                let mut sids: Vec<u32> = pending_tx.keys().copied().collect();
-                sids.sort_unstable();
-                for sid in sids {
-                    let done = if let Some((body, off)) = pending_tx.get_mut(&sid) {
-                        match conn.send_data_partial(sid, &body[*off..], true, out) {
-                            Ok((n, _)) => { *off += n; *off >= body.len() }
-                            Err(_) => true,
-                        }
-                    } else { false };
-                    if done { pending_tx.remove(&sid); }
-                }
-            };
+            let send_ok = |conn: &mut H2Connection, ptx: &mut HashMap<u32, (Vec<u8>, usize)>, sid: u32, body: &[u8], out: &mut Vec<u8>| { if conn.send_response(sid, &[(b":status", b"200")], false, out).is_ok() && let Ok((n, _)) = conn.send_data_partial(sid, body, true, out) && n < body.len() { ptx.insert(sid, (body.to_vec(), n)); } };
+            let flush_tx = |conn: &mut H2Connection, ptx: &mut HashMap<u32, (Vec<u8>, usize)>, out: &mut Vec<u8>| { let mut sids: Vec<u32> = ptx.keys().copied().collect(); sids.sort_unstable(); for sid in sids { if ptx.get_mut(&sid).is_some_and(|(b, off)| match conn.send_data_partial(sid, &b[*off..], true, out) { Ok((n, _)) => { *off += n; *off >= b.len() } Err(_) => true }) { ptx.remove(&sid); } } };
             loop {
-                out.clear();
-                match read_h2_frame_capped(&mut st, &mut fbuf, cfg.max_frame_size) {
-                    Ok(()) => {} Err(e) if e == "frame_size_error" => { send_goaway(&mut conn, &mut st, ErrorCode::FrameSizeError, &mut out); break; } Err(_) => break,
-                }
+                out.clear(); match read_h2_frame_capped(&mut st, &mut fbuf, cfg.max_frame_size) { Ok(()) => {} Err(e) if e == "frame_size_error" => { send_goaway(&mut conn, &mut st, ErrorCode::FrameSizeError, &mut out); break; } Err(_) => break }
                 match conn.feed_frame(&fbuf) {
                     Ok((H2Event::Settings { ack: false }, _)) => { let _ = conn.send_settings_ack(&mut out); flush_tx(&mut conn, &mut pending_tx, &mut out); }
                     Ok((H2Event::WindowUpdate { .. }, _)) => flush_tx(&mut conn, &mut pending_tx, &mut out),
@@ -468,8 +299,7 @@ pub mod loopback {
                     Ok((H2Event::Data { stream_id, data, end_stream }, _)) => { let _ = bodies.get_mut(&stream_id).map(|b| b.extend_from_slice(data)); if end_stream { let p = bodies.remove(&stream_id).unwrap_or_default(); send_ok(&mut conn, &mut pending_tx, stream_id, &p, &mut out); } }
                     Ok((H2Event::Trailers { stream_id, .. }, _)) => { let p = bodies.remove(&stream_id).unwrap_or_default(); send_ok(&mut conn, &mut pending_tx, stream_id, &p, &mut out); }
                     Ok((H2Event::RstStream { stream_id, .. }, _)) => { bodies.remove(&stream_id); pending_tx.remove(&stream_id); }
-                    Ok((H2Event::GoAway { .. }, _)) => { graceful_close(&mut st); break; }
-                    Ok(_) => {}
+                    Ok((H2Event::GoAway { .. }, _)) => { graceful_close(&mut st); break; } Ok(_) => {}
                     Err(err) if err.scope() == ErrorScope::Stream => if let Some(se) = conn.take_last_stream_error() { bodies.remove(&se.stream_id); pending_tx.remove(&se.stream_id); let _ = conn.send_rst_stream(se.stream_id, se.error_code, &mut out); } else { send_goaway(&mut conn, &mut st, err.error_code(), &mut out); break; }
                     Err(err) => { send_goaway(&mut conn, &mut st, err.error_code(), &mut out); break; }
                 }
@@ -477,8 +307,7 @@ pub mod loopback {
             }
         }
         pub fn h2c_client_roundtrip(addr: SocketAddr, ping: [u8; 8], get_path: &[u8], get_exp: &[u8], post_body: &[u8]) -> Result<(bool, bool, bool, bool), String> {
-            let (mut c, mut cli, mut w, mut rb) = h2_connect_client(addr)?;
-            read_h2_frame(&mut c, &mut rb)?;
+            let (mut c, mut cli, mut w, mut rb) = h2_connect_client(addr)?; read_h2_frame(&mut c, &mut rb)?;
             let got_srv = matches!(cli.feed_frame(&rb), Ok((H2Event::Settings { ack: false }, _)));
             w.clear(); dbg(cli.send_settings_ack(&mut w).and_then(|_| cli.send_ping(ping, false, &mut w)))?;
             let s1 = dbg(cli.send_request(&[(b":method", b"GET"), (b":scheme", b"http"), (b":authority", b"localhost"), (b":path", get_path)], true, &mut w))?;
@@ -487,16 +316,9 @@ pub mod loopback {
             let (mut ack_s, mut ack_p, mut got_g, mut got_p) = (false, false, false, false);
             while !(ack_s && ack_p && got_g && got_p) {
                 read_h2_frame(&mut c, &mut rb)?;
-                match dbg(cli.feed_frame(&rb))?.0 {
-                    H2Event::Settings { ack: true } => ack_s = true, H2Event::Ping { ack: true, opaque_data } if opaque_data == ping => ack_p = true,
-                    H2Event::Response { stream_id, head, .. } if (stream_id == s1 || stream_id == s3) && head.status == 200 => {}
-                    H2Event::Data { stream_id, data, end_stream: true } if stream_id == s1 && data == get_exp => got_g = true,
-                    H2Event::Data { stream_id, data, end_stream: true } if stream_id == s3 && data == post_body => got_p = true,
-                    other => return Err(format!("unexpected h2 event: {other:?}")),
-                }
+                match dbg(cli.feed_frame(&rb))?.0 { H2Event::Settings { ack: true } => ack_s = true, H2Event::Ping { ack: true, opaque_data } if opaque_data == ping => ack_p = true, H2Event::Response { stream_id, head, .. } if (stream_id == s1 || stream_id == s3) && head.status == 200 => {} H2Event::Data { stream_id, data, end_stream: true } if stream_id == s1 && data == get_exp => got_g = true, H2Event::Data { stream_id, data, end_stream: true } if stream_id == s3 && data == post_body => got_p = true, other => return Err(format!("unexpected h2 event: {other:?}")) }
             }
-            w.clear(); dbg(cli.send_goaway(0, ErrorCode::NoError, &[], &mut w))?; c.write_all(&w).map_err(|e| e.to_string())?;
-            Ok((got_srv && ack_s, ack_p, got_g, got_p))
+            w.clear(); dbg(cli.send_goaway(0, ErrorCode::NoError, &[], &mut w))?; c.write_all(&w).map_err(|e| e.to_string())?; Ok((got_srv && ack_s, ack_p, got_g, got_p))
         }
     }
 }
@@ -524,25 +346,14 @@ pub mod diff_oracle {
         fn ntex_hdrs(buf: &[u8], st: Result<ntex_httparse::Status<usize>, ntex_httparse::Error>) -> Result<(usize, HeaderPairs), ParseVerdict<MsgSnapshot>> {
             use ntex_httparse::{HeaderParsed, Status};
             let (mut p, mut hs) = (match st { Ok(Status::Complete(n)) => n, Ok(Status::Partial) => return Err(ParseVerdict::Partial), Err(e) => return Err(ParseVerdict::Error(format!("{e:?}"))) }, Vec::new());
-            loop {
-                let mut h = ntex_httparse::Header::default();
-                match h.parse(&buf[p..]) {
-                    Ok(Status::Complete(HeaderParsed::Header(_))) if hs.len() >= ORACLE_MAX_HEADERS => return Err(ParseVerdict::Error("TooManyHeaders".into())),
-                    Ok(Status::Complete(HeaderParsed::Header(n))) => { hs.push((buf[p + h.name.start..p + h.name.end].to_vec(), buf[p + h.value.start..p + h.value.end].to_vec())); p += n; }
-                    Ok(Status::Complete(HeaderParsed::Eof(n))) => return Ok((p + n, hs)), Ok(Status::Partial) => return Err(ParseVerdict::Partial), Err(e) => return Err(ParseVerdict::Error(format!("{e:?}"))),
-                }
-            }
+            loop { let mut h = ntex_httparse::Header::default(); match h.parse(&buf[p..]) { Ok(Status::Complete(HeaderParsed::Header(_))) if hs.len() >= ORACLE_MAX_HEADERS => return Err(ParseVerdict::Error("TooManyHeaders".into())), Ok(Status::Complete(HeaderParsed::Header(n))) => { hs.push((buf[p + h.name.start..p + h.name.end].to_vec(), buf[p + h.value.start..p + h.value.end].to_vec())); p += n; } Ok(Status::Complete(HeaderParsed::Eof(n))) => return Ok((p + n, hs)), Ok(Status::Partial) => return Err(ParseVerdict::Partial), Err(e) => return Err(ParseVerdict::Error(format!("{e:?}"))) } }
         }
-        fn drive_res<T>(len: usize, seed: usize, mut res: T, mut step: impl FnMut(usize) -> T, pend: impl Fn(&T) -> bool) -> T {
-            let pts: Vec<usize> = if len == 0 { vec![0] } else if len <= 96 { (1..=len).collect() } else { let st = (len / 12).max(1); (1 + (seed % st)..len).step_by(st).chain(std::iter::once(len)).collect() };
-            for k in pts { res = step(k); if !pend(&res) { break; } } res
-        }
+        fn drive_res<T>(len: usize, seed: usize, mut res: T, mut step: impl FnMut(usize) -> T, pend: impl Fn(&T) -> bool) -> T { let pts: Vec<usize> = if len == 0 { vec![0] } else if len <= 96 { (1..=len).collect() } else { let st = (len / 12).max(1); (1 + (seed % st)..len).step_by(st).chain(std::iter::once(len)).collect() }; for k in pts { res = step(k); if !pend(&res) { break; } } res }
         fn verify_hdrs_resume(hb: &[u8], exp: &[(&[u8], &[u8])], seed: usize) -> Result<(), String> {
             let (mut oh, mut rh, mut cur) = ([SpanHeader::default(); ORACLE_MAX_HEADERS], [SpanHeader::default(); ORACLE_MAX_HEADERS], ParseCursor::default());
             let (one, res) = (span::parse_headers(hb, &mut oh), drive_res(hb.len(), seed.wrapping_add(3), Err(SpanError::Incomplete), |k| span::parse_headers_resume(&hb[..k], &mut rh, &mut cur), |r| *r == Err(SpanError::Incomplete)));
             ceq("headers resume", &one, &res)?;
-            if let Ok((_, c1)) = one { ceq("headers count", &c1, &exp.len())?; exp.iter().enumerate().try_for_each(|(i, &(en, ev))| ceq("hdr span", &oh[i], &rh[i]).and_then(|_| cbytes("hdr name", oh[i].name.as_slice(hb), en)).and_then(|_| cbytes("hdr value", oh[i].value.as_slice(hb), ev)))?; }
-            Ok(())
+            if let Ok((_, c1)) = one { ceq("headers count", &c1, &exp.len())?; exp.iter().enumerate().try_for_each(|(i, &(en, ev))| ceq("hdr span", &oh[i], &rh[i]).and_then(|_| cbytes("hdr name", oh[i].name.as_slice(hb), en)).and_then(|_| cbytes("hdr value", oh[i].value.as_slice(hb), ev)))?; } Ok(())
         }
         pub trait HttpMessageOracle {
             const TAG: &'static str; const IS_RESPONSE: bool;
@@ -585,8 +396,7 @@ pub mod diff_oracle {
                         let (one_s, res_s) = ($secp(buf, &mut s1, &cfg), drive_res(buf.len(), seed.wrapping_add($off), Ok($sst::Partial), |k| $secr(&buf[..k], &mut s2, &mut sc, &cfg), |r| matches!(r, Ok($sst::Partial))));
                         ceq("secure resume", &one_s, &res_s)?;
                         if let Ok($sst::Complete($so { consumed, .. })) = one_s { ceq("sec resume spans", &snap(buf, &s1, consumed), &snap(buf, &s2, consumed))?; }
-                        if let Some(nl) = one.ok().and_then(|n| buf[..n].iter().position(|&b| b == b'\n')) { verify_hdrs_resume(&buf[nl + 1..], &o1.headers_iter(buf).collect::<Vec<_>>(), seed)?; }
-                        Ok(())
+                        if let Some(nl) = one.ok().and_then(|n| buf[..n].iter().position(|&b| b == b'\n')) { verify_hdrs_resume(&buf[nl + 1..], &o1.headers_iter(buf).collect::<Vec<_>>(), seed)?; } Ok(())
                     }
                     $($extra)*
                 }
@@ -599,29 +409,24 @@ pub mod diff_oracle {
             |b, r, c, h| MsgSnapshot::new(c, r.version, 0, &b[r.method.start..r.method.end], &b[r.path.start..r.path.end], h), |_s| 0;
             fn verify_lazy(b: &[u8], s: &MsgSnapshot) -> Result<(), String> {
                 use marbhttp_header::{classify_known_header, HeaderIndex, KnownHeader};
-                let (h, ln) = lazy::parse_head(b).map_err(|e| format!("lazy: {e:?}"))?;
+                let (h, ln) = dbg_ctx("lazy", lazy::parse_head(b))?;
                 ceq("lazy core", &(ln, h.version), &(s.consumed, s.version))?; cbytes("lazy method", h.method.as_slice(b), &s.a)?; cbytes("lazy path", h.path.as_slice(b), &s.b)?;
                 let (mut sreq, mut ihdrs) = (SpanReq::default(), [SpanHeader::default(); ORACLE_MAX_HEADERS]);
-                span::parse_request(b, &mut sreq).map_err(|e| format!("span reparse: {e:?}"))?;
+                dbg_ctx("span reparse", span::parse_request(b, &mut sreq))?;
                 let (sidx, lidx) = (HeaderIndex::from_headers(b, sreq.headers_slice()), lazy::build_header_index(b, &h));
-                let (iidx, islice) = lazy::index_headers(b, &h, &mut ihdrs).map_err(|e| format!("lazy index_headers: {e:?}"))?;
-                ceq("lazy index_headers", &(iidx, islice), &(sidx, sreq.headers_slice()))?;
+                ceq("lazy index_headers", &dbg_ctx("lazy index_headers", lazy::index_headers(b, &h, &mut ihdrs))?, &(sidx, sreq.headers_slice()))?;
                 ensure!(!lazy::has_folded_line(b, &h), "valid parsed head must not report obs-fold");
                 for kh in KnownHeader::ALL {
                     ceq("lazy idx", &(lidx.contains(kh), lidx.has_multiple(kh)), &(sidx.contains(kh), sidx.has_multiple(kh)))?;
-                    if sidx.contains(kh) {
-                        let exp: Vec<&[u8]> = sreq.get_all(b, kh.as_bytes()).collect();
-                        ceq("idx get_all", &sidx.get_all(kh, b, sreq.headers_slice()).collect::<Vec<_>>(), &exp)?; ceq("lazy get_all", &lazy::get_all(b, &h, kh.as_bytes()).map(|sp| sp.as_slice(b)).collect::<Vec<_>>(), &exp)?;
-                    }
+                    if sidx.contains(kh) { let exp: Vec<&[u8]> = sreq.get_all(b, kh.as_bytes()).collect(); ceq("idx get_all", &sidx.get_all(kh, b, sreq.headers_slice()).collect::<Vec<_>>(), &exp)?; ceq("lazy get_all", &lazy::get_all(b, &h, kh.as_bytes()).map(|sp| sp.as_slice(b)).collect::<Vec<_>>(), &exp)?; }
                 }
                 for (nm, _) in &s.headers {
                     let (exp, fl): (_, Vec<u8>) = (s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(nm)).map(|(_, v)| &v[..]), nm.iter().map(|&x| if x.is_ascii_alphabetic() { x ^ 0x20 } else { x }).collect());
-                    for q in [&nm[..], &fl[..]] { ceq("lazy get", &lazy::get_header(b, &h, q).map(|x| x.as_slice(b)), &exp)?; ceq("lazy chk", &lazy::get_header_checked(b, &h, q).map_err(|e| format!("chk {e:?}"))?.map(|x| x.as_slice(b)), &exp)?; }
+                    for q in [&nm[..], &fl[..]] { ceq("lazy get", &lazy::get_header(b, &h, q).map(|x| x.as_slice(b)), &exp)?; ceq("lazy chk", &dbg_ctx("chk", lazy::get_header_checked(b, &h, q))?.map(|x| x.as_slice(b)), &exp)?; }
                     if let Some(kh) = classify_known_header(nm) { ceq("known idx get", &sidx.get(kh, b, sreq.headers_slice()), &exp)?; }
                 }
                 let abs = b"X-Marb-Diff-Oracle-Absent-Header";
-                ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None)) && lazy::get_all(b, &h, abs).next().is_none()), "lazy absent");
-                Ok(())
+                ensure!(s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(abs)) || (lazy::get_header(b, &h, abs).is_none() && matches!(lazy::get_header_checked(b, &h, abs), Ok(None)) && lazy::get_all(b, &h, abs).next().is_none()), "lazy absent"); Ok(())
             }
             fn lazy_consumed(b: &[u8]) -> Option<usize> { lazy::parse_head(b).ok().map(|(_, n)| n) }
         }
@@ -641,12 +446,7 @@ pub mod diff_oracle {
             else { bare_lf || obs || head[..le].contains(&b'\t') || head[..le].windows(2).any(|w| w == b"  ") || head.windows(2).any(|w| w == b"\n " || w == b"\n\t") || head.iter().any(|&b| b == 0 || b == 0x7f || (b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t'))) }
         }
         pub fn verify_ntex_two_way<M: HttpMessageOracle>(buf: &[u8], a: &ParseVerdict<MsgSnapshot>, nx: &ParseVerdict<MsgSnapshot>) -> Result<(), String> {
-            match (a, nx) {
-                (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) => M::matches_ntex(ms, ns),
-                (ParseVerdict::Complete(_), _) => { ensure!(ntex_known_diff::<M>(buf, true), "two-way ntex reject mismatch: marb=Complete ntex={nx:?}"); Ok(()) }
-                (_, ParseVerdict::Complete(_)) => { ensure!(ntex_known_diff::<M>(buf, false), "two-way ntex accept mismatch: marb={a:?} ntex=Complete"); Ok(()) }
-                _ => Ok(()),
-            }
+            match (a, nx) { (ParseVerdict::Complete(ms), ParseVerdict::Complete(ns)) => M::matches_ntex(ms, ns), (ParseVerdict::Complete(_), _) => { ensure!(ntex_known_diff::<M>(buf, true), "two-way ntex reject mismatch: marb=Complete ntex={nx:?}"); Ok(()) } (_, ParseVerdict::Complete(_)) => { ensure!(ntex_known_diff::<M>(buf, false), "two-way ntex accept mismatch: marb={a:?} ntex=Complete"); Ok(()) } _ => Ok(()) }
         }
         pub fn check_strict_and_ntex<M: HttpMessageOracle>(buf: &[u8], ctx: &str, lim: usize, mism: &mut usize, ntex_mism: &mut usize) {
             let (a, b, nx) = (M::parse_strict(buf), M::parse_httparse(buf), M::parse_ntex(buf));
@@ -658,19 +458,15 @@ pub mod diff_oracle {
             let n = buf.len(); if i >= n { return Err(Incomplete); } else if matches!(buf[i], b'\r' | b'\n') { return Ok(i); }
             if matches!(buf[i], b' ' | b'\t') { let end = n.min(i.saturating_add(max_ext)); while i < end && matches!(buf[i], b' ' | b'\t') { i += 1; } if i >= n { return Err(Incomplete); } }
             if buf[i] != b';' { return Err(Invalid); }
-            let lim = n.min((i + 1).saturating_add(max_ext));
+            let (lim, mut pos) = (n.min((i + 1).saturating_add(max_ext)), i);
             let next_b = |p: usize| if p < lim { Ok(buf[p]) } else if p >= n { Err(Incomplete) } else { Err(Invalid) };
             let scan = |p: &mut usize, pred: fn(u8) -> bool| -> Result<bool, ReferenceChunkedVerdict> { let st = *p; while *p < lim && pred(buf[*p]) { *p += 1; } if *p >= lim && *p < n && pred(buf[*p]) { return Err(Invalid); } Ok(*p > st) };
-            let (bws, tok, mut pos) = (|p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t')), |p: &mut usize| -> Result<(), ReferenceChunkedVerdict> { if scan(p, super::is_tchar)? { Ok(()) } else { next_b(*p)?; Err(Invalid) } }, i);
+            let (bws, tok) = (|p: &mut usize| scan(p, |c| matches!(c, b' ' | b'\t')), |p: &mut usize| -> Result<(), ReferenceChunkedVerdict> { if scan(p, super::is_tchar)? { Ok(()) } else { next_b(*p)?; Err(Invalid) } });
             loop {
-                pos += 1; bws(&mut pos)?; tok(&mut pos)?;
-                let mut had = bws(&mut pos)?;
+                pos += 1; bws(&mut pos)?; tok(&mut pos)?; let mut had = bws(&mut pos)?;
                 if (if pos < n && matches!(buf[pos], b'\r' | b'\n') { buf[pos] } else { next_b(pos)? }) == b'=' {
                     pos += 1; bws(&mut pos)?;
-                    if next_b(pos)? == b'"' {
-                        pos += 1;
-                        loop { let q = next_b(pos)?; pos += 1; if q == b'"' { break; } let c = if q == b'\\' { let e = next_b(pos)?; pos += 1; e } else { q }; if !(c == b'\t' || (0x20..0x7f).contains(&c) || c >= 0x80) { return Err(Invalid); } }
-                    } else { tok(&mut pos)?; }
+                    if next_b(pos)? == b'"' { pos += 1; loop { let q = next_b(pos)?; pos += 1; if q == b'"' { break; } let c = if q == b'\\' { let e = next_b(pos)?; pos += 1; e } else { q }; if !(c == b'\t' || (0x20..0x7f).contains(&c) || c >= 0x80) { return Err(Invalid); } } } else { tok(&mut pos)?; }
                     had = bws(&mut pos)?;
                 }
                 match *buf.get(pos).ok_or(Incomplete)? { b';' if pos < lim => continue, b'\r' | b'\n' if !had => return Ok(pos), _ => return Err(Invalid) }
@@ -684,55 +480,33 @@ pub mod diff_oracle {
             (|| -> Result<ChunkedOutcome, ReferenceChunkedVerdict> {
                 let (mut pos, mut body, mut tot) = (0usize, Vec::new(), 0u64);
                 loop {
-                    chk!(pos < buf.len(), Incomplete);
-                    let (mut sz, mut dig) = (0u64, 0usize);
+                    chk!(pos < buf.len(), Incomplete); let (mut sz, mut dig) = (0u64, 0usize);
                     while let Some(v) = buf.get(pos).and_then(|&b| (b as char).to_digit(16)) { (dig, pos) = (dig + 1, pos + 1); chk!(dig <= 16, Invalid); sz = sz.checked_mul(16).and_then(|s| s.checked_add(u64::from(v))).ok_or(Invalid)?; }
                     chk!(dig > 0, Invalid); pos = eol(ref_chunk_ext(buf, pos, cfg.max_extension)?)?;
                     if sz == 0 {
                         let (ts, mut tc) = (pos, 0);
-                        loop {
-                            match buf.get(pos) { None => return Err(Incomplete), Some(b'\r' | b'\n') => return Ok(ChunkedOutcome { body, trailers: buf[ts..pos].to_vec(), consumed: eol(pos)? }), Some(_) => {} }
-                            let le = find_eol(pos, cfg.max_trailer_line)?; tc += 1;
-                            chk!(tc <= cfg.max_trailers && matches!(buf[pos..le].iter().position(|&b| b == b':'), Some(c) if c > 0), Invalid); pos = eol(le)?;
-                        }
+                        loop { match buf.get(pos) { None => return Err(Incomplete), Some(b'\r' | b'\n') => return Ok(ChunkedOutcome { body, trailers: buf[ts..pos].to_vec(), consumed: eol(pos)? }), Some(_) => {} } let le = find_eol(pos, cfg.max_trailer_line)?; tc += 1; chk!(tc <= cfg.max_trailers && matches!(buf[pos..le].iter().position(|&b| b == b':'), Some(c) if c > 0), Invalid); pos = eol(le)?; }
                     }
                     tot = tot.checked_add(sz).filter(|&t| t <= cfg.max_body).ok_or(Invalid)?;
-                    let n = usize::try_from(sz).map_err(|_| Invalid)?; chk!(buf.len() - pos >= n, Incomplete);
-                    body.extend_from_slice(&buf[pos..pos + n]); pos = eol(pos + n)?;
+                    let n = usize::try_from(sz).map_err(|_| Invalid)?; chk!(buf.len() - pos >= n, Incomplete); body.extend_from_slice(&buf[pos..pos + n]); pos = eol(pos + n)?;
                 }
             })().map_or_else(|v| v, Complete)
         }
         fn run_step_c<D, E>(mut d: D, buf: &[u8], cap: usize, inc: E, ovh: E, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, mut eof: impl FnMut(&mut D) -> Result<(), E>) -> Result<ChunkedOutcome, E> {
             let (mut pos, mut av, mut body) = (0, cap.min(buf.len()), Vec::new());
-            for _ in 0..buf.len().saturating_mul(4) + 64 {
-                match step(&mut d, &buf[pos..av])? {
-                    Step::Data { data, consumed } => { body.extend_from_slice(data); pos += consumed; }
-                    Step::End { trailers, consumed } => { let t = trailers.to_vec(); eof(&mut d)?; return Ok(ChunkedOutcome { body, trailers: t, consumed: pos + consumed }); }
-                    Step::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { return Err(inc); } }
-                }
-            }
-            Err(ovh)
+            for _ in 0..buf.len().saturating_mul(4) + 64 { match step(&mut d, &buf[pos..av])? { Step::Data { data, consumed } => { body.extend_from_slice(data); pos += consumed; } Step::End { trailers, consumed } => { let t = trailers.to_vec(); eof(&mut d)?; return Ok(ChunkedOutcome { body, trailers: t, consumed: pos + consumed }); } Step::Incomplete { consumed } => { pos += consumed; if av < buf.len() { av = (av + cap).min(buf.len()); } else if consumed == 0 || pos >= buf.len() { return Err(inc); } } } } Err(ovh)
         }
         fn run_ip<D, E>(mut d: D, buf: &[u8], win: usize, inc: E, mut step: impl FnMut(&mut D, &mut [u8]) -> Result<InPlaceStep, E>, mut eof: impl FnMut(&mut D) -> Result<(), E>) -> Result<ChunkedOutcome, E> {
             let (mut body, mut wire, mut inp, mut tc) = (Vec::new(), Vec::new(), 0, 0);
-            loop {
-                let tk = (buf.len() - inp).min(win); wire.extend_from_slice(&buf[inp..inp + tk]); inp += tk;
-                match step(&mut d, &mut wire)? {
-                    InPlaceStep::Incomplete { written, consumed } => { body.extend_from_slice(&wire[..written]); wire.drain(..consumed); tc += consumed; if inp >= buf.len() && tk == 0 { return Err(inc); } }
-                    InPlaceStep::End { written, consumed, trailers_start: ts, trailers_end: te } => { body.extend_from_slice(&wire[..written]); let trailers = wire[ts..te].to_vec(); eof(&mut d)?; return Ok(ChunkedOutcome { body, trailers, consumed: tc + consumed }); }
-                }
-            }
+            loop { let tk = (buf.len() - inp).min(win); wire.extend_from_slice(&buf[inp..inp + tk]); inp += tk; match step(&mut d, &mut wire)? { InPlaceStep::Incomplete { written, consumed } => { body.extend_from_slice(&wire[..written]); wire.drain(..consumed); tc += consumed; if inp >= buf.len() && tk == 0 { return Err(inc); } } InPlaceStep::End { written, consumed, trailers_start: ts, trailers_end: te } => { body.extend_from_slice(&wire[..written]); let trailers = wire[ts..te].to_vec(); eof(&mut d)?; return Ok(ChunkedOutcome { body, trailers, consumed: tc + consumed }); } } }
         }
         pub fn verify_chunked_parity(buf: &[u8]) -> Result<(), String> {
             let (cfg, scfg, full) = (BodyConfig::default(), SecureBodyConfig::default(), buf.len().max(1));
-            let (cs_res, ext_cs) = (parse_chunk_size_line(buf, 0, &cfg), [
-                ("hp", match httparse::parse_chunk_size(buf) { Ok(httparse::Status::Complete(x)) => Some(x), _ => None }),
-                ("nx", match ntex_httparse::parse_chunk_size(buf) { Ok(ntex_httparse::Status::Complete(x)) => Some(x), _ => None }),
-            ]);
+            let ext_cs = [("hp", match httparse::parse_chunk_size(buf) { Ok(httparse::Status::Complete(x)) => Some(x), _ => None }), ("nx", match ntex_httparse::parse_chunk_size(buf) { Ok(ntex_httparse::Status::Complete(x)) => Some(x), _ => None })];
             let cs_rej = |c: usize| { let l = &buf[..c.min(buf.len())]; !l.ends_with(b"\r\n") || l.contains(&b';') || (l.len() >= 3 && matches!(l[l.len() - 3], b' ' | b'\t')) || l.iter().take_while(|b| b.is_ascii_hexdigit()).count() > 16 || l.first().is_some_and(|b| !b.is_ascii_hexdigit()) };
-            match cs_res {
+            match parse_chunk_size_line(buf, 0, &cfg) {
                 Ok((ms, mc)) => { ensure!(mc > 0 && mc <= buf.len(), "bad cs: {mc}"); for (tag, res) in ext_cs { if let Some((c, s)) = res { ceq(&format!("cs {tag}"), &(ms, mc), &(s, c))?; } } }
-                Err(err) => { for (tag, res) in ext_cs { if let Some((c, s)) = res { ensure!(cs_rej(c), "two-way cs {tag} accepted ({s}, {c}) but marb rejected {err:?}"); } } }
+                Err(err) => for (tag, res) in ext_cs { if let Some((c, s)) = res { ensure!(cs_rej(c), "two-way cs {tag} accepted ({s}, {c}) but marb rejected {err:?}"); } }
             }
             let ((eager, ip), u, ips) = (eager_ip!(buf, cfg, decode_chunked_with_trailers, decode_chunked_in_place), BodyDecoder::new(Framing::Chunked, cfg).and_then(|d| step_c!(d, buf, full, BodyError)), run_ip(InPlaceChunkedDecoder::new(cfg), buf, 5, BodyError::Incomplete, |d, w| d.step(w), |d| d.finish_eof()));
             [("pull", step_c!(ChunkedDecoder::new(cfg), buf, full, BodyError)), ("trickle", step_c!(ChunkedDecoder::new(cfg), buf, 7, BodyError)), ("unified", u), ("in_place", ip), ("ip_stream", ips)].iter().try_for_each(|(l, o)| ceq(l, &eager, o))?;
@@ -785,8 +559,7 @@ pub mod diff_oracle {
                 let mut fbuf = [0u8; 96]; let s = cr.format_into(&mut fbuf).ok_or("ContentRange format_into")?;
                 ceq("cr display", s, &cr.to_string())?; ceq("cr rt", &parse_content_range(s.as_bytes()), &Ok(cr))?;
             }
-            if let Ok(ir) = parse_if_range(input) { match ir { IfRange::EntityTag(b) => ensure!(!dbg_err(marbhttp_header::cond::parse_etag(b))?.weak, "weak IfRange"), IfRange::HttpDate(b) => _ = dbg_err(marbhttp_header::cond::parse_http_date(b))? } }
-            Ok(())
+            if let Ok(ir) = parse_if_range(input) { match ir { IfRange::EntityTag(b) => ensure!(!dbg_err(marbhttp_header::cond::parse_etag(b))?.weak, "weak IfRange"), IfRange::HttpDate(b) => _ = dbg_err(marbhttp_header::cond::parse_http_date(b))? } } Ok(())
         }
         pub fn verify_uri_invariants(input: &[u8]) -> Result<(), String> {
             use marbhttp_header::uri::{parse_authority_bytes, parse_path_and_query, parse_target_bytes, parse_target_with_browser, TargetForm};
@@ -809,17 +582,11 @@ pub mod diff_oracle {
             let (nf, ns, nc) = (marbhttp_header::uri::normalize_path(input, &mut n1), sec_uri::normalize_path_slice(input, &mut n2), sec_uri::normalize_path_cow(input));
             match (&ns, &nc) { (Ok(s), Ok(c)) => cbytes("norm sec vs cow", s, c.as_ref())?, (Err(_), Err(_)) => {} (b, c) => return Err(format!("normalize_path sec vs cow: {b:?} vs {c:?}")) }
             if input.starts_with(b"/") { match (&nf, &ns) { (Ok(f), Ok(s)) => { cbytes("norm fast vs sec", f.as_bytes(), s)?; let mut id = vec![0u8; s.len()]; ensure!(matches!(marbhttp_header::uri::normalize_path(s, &mut id), Ok(marbhttp_header::uri::NormalizedPath::Borrowed(b)) if b == *s), "normalize_path not idempotent"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("normalize_path parity: {a:?} vs {b:?}")) } } else { ensure!(nf.is_err(), "normalize_path accepted non-leading-slash path"); }
-            match (marbhttp_header::uri::percent_decode(input, &mut p1), sec_uri::percent_decode_slice(input, &mut p2)) { (Ok(f), Ok(s)) => { cbytes("pct_dec fast vs sec", f.as_bytes(), s)?; ensure!(!s.contains(&0), "pct_dec emitted NUL"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("percent_decode parity: {a:?} vs {b:?}")) }
-            Ok(())
+            match (marbhttp_header::uri::percent_decode(input, &mut p1), sec_uri::percent_decode_slice(input, &mut p2)) { (Ok(f), Ok(s)) => { cbytes("pct_dec fast vs sec", f.as_bytes(), s)?; ensure!(!s.contains(&0), "pct_dec emitted NUL"); } (Err(_), Err(_)) => {} (a, b) => return Err(format!("percent_decode parity: {a:?} vs {b:?}")) } Ok(())
         }
-        fn run_close<D, E: std::fmt::Debug>(mut d: D, buf: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, finish: impl FnOnce(&mut D) -> Result<(), E>) -> Result<Vec<u8>, String> {
-            let (mut p, mut out) = (0, Vec::with_capacity(buf.len()));
-            while p < buf.len() { if let Step::Data { data, consumed } = dbg_err(step(&mut d, &buf[p..(p + split).min(buf.len())]))? { out.extend_from_slice(data); p += consumed; } else { break; } }
-            dbg_err(finish(&mut d))?; Ok(out)
-        }
+        fn run_close<D, E: std::fmt::Debug>(mut d: D, buf: &[u8], split: usize, mut step: impl for<'a> FnMut(&mut D, &'a [u8]) -> Result<Step<'a>, E>, finish: impl FnOnce(&mut D) -> Result<(), E>) -> Result<Vec<u8>, String> { let (mut p, mut out) = (0, Vec::with_capacity(buf.len())); while p < buf.len() { if let Step::Data { data, consumed } = dbg_err(step(&mut d, &buf[p..(p + split).min(buf.len())]))? { out.extend_from_slice(data); p += consumed; } else { break; } } dbg_err(finish(&mut d))?; Ok(out) }
         fn check_slice_sink<E: std::fmt::Debug>(ctx: &str, expected: &[u8], f: impl Fn(&mut marbhttp_header_secure::SliceSink<'_>) -> Result<usize, E>) -> Result<(), String> {
-            let (mut exact, mut short) = (vec![0u8; expected.len()], vec![0u8; expected.len().saturating_sub(1)]);
-            let mut sink = marbhttp_header_secure::SliceSink::new(&mut exact);
+            let (mut exact, mut short) = (vec![0u8; expected.len()], vec![0u8; expected.len().saturating_sub(1)]); let mut sink = marbhttp_header_secure::SliceSink::new(&mut exact);
             ceq(&format!("{ctx} sink len"), &dbg_ctx(&format!("{ctx} sink"), f(&mut sink))?, &expected.len())?; cbytes(&format!("{ctx} sink"), sink.as_slice(), expected)?;
             if !expected.is_empty() { ensure!(f(&mut marbhttp_header_secure::SliceSink::new(&mut short)).is_err(), "{ctx} sink no overflow"); } Ok(())
         }
@@ -827,8 +594,7 @@ pub mod diff_oracle {
             use marbhttp_header::{cond::{if_match, if_none_match, parse_cache_control, parse_etag, parse_etag_list, parse_http_date, CacheControl, EntityTag, HttpDate}, media::{parse_accept_encoding, parse_media_type, AcceptEncoding, MediaType}};
             use marbhttp_header_secure::cookie::{parse_cookies, parse_set_cookie, SetCookie};
             let (d, e, c, ae, mt, sck) = (parse_http_date(input), parse_etag(input), parse_cache_control(input), parse_accept_encoding(input), parse_media_type(input), parse_set_cookie(input));
-            ceq("cond date", &d, &HttpDate::parse(input))?; ceq("cond etag", &e, &EntityTag::parse(input))?; ceq("cond cc", &c, &CacheControl::parse(input))?;
-            ceq("ae parse", &ae, &AcceptEncoding::parse(input))?; ceq("mt parse", &mt, &MediaType::parse(input))?; ceq("set-cookie parse", &sck, &SetCookie::parse(input))?;
+            ceq("cond date", &d, &HttpDate::parse(input))?; ceq("cond etag", &e, &EntityTag::parse(input))?; ceq("cond cc", &c, &CacheControl::parse(input))?; ceq("ae parse", &ae, &AcceptEncoding::parse(input))?; ceq("mt parse", &mt, &MediaType::parse(input))?; ceq("set-cookie parse", &sck, &SetCookie::parse(input))?;
             if let Ok(dt) = d { let (mut s28, mut s29) = ([0u8; 28], [0u8; 29]); ensure!(dt.format_into(&mut s28).is_none(), "short date buf"); let fs = dt.format_into(&mut s29).ok_or("date fmt")?; ceq("date display", fs, &dt.to_string())?; let rt = dbg_ctx("date rt", parse_http_date(fs.as_bytes()))?; ceq("date rt", &(rt, rt.to_unix_secs()), &(dt, dt.to_unix_secs()))?; }
             if let Ok(et) = e { ensure!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak, "etag eq"); ceq("etag list", &parse_etag_list(input).collect::<Result<Vec<_>, _>>(), &Ok(vec![et]))?; ceq("if_match", &(if_match(input, Some(&et)), if_none_match(input, Some(&et)), if_match(b"*", Some(&et)), if_none_match(b"*", Some(&et))), &(Ok(!et.weak), Ok(false), Ok(true), Ok(false)))?; }
             for et in parse_etag_list(input).take(16).flatten() { ensure!(et.weak_eq(&et) && et.strong_eq(&et) == !et.weak, "etag list eq"); }
@@ -862,8 +628,7 @@ pub mod diff_oracle {
                 match cred {
                     auth::Credentials::Basic(b64) => { let mut dec = vec![0u8; b64.len() + 4]; if let Ok(bc) = auth::decode_basic_into(b64, &mut dec) { let enc = chk_sink!("basic", |w| auth::encode_basic(bc.user_id, bc.password, w), |s| auth::encode_basic(bc.user_id, bc.password, s)); let Ok(auth::Credentials::Basic(rt_b64)) = auth::parse_authorization(&enc) else { return Err("basic rt parse".into()); }; let mut dec2 = vec![0u8; rt_b64.len() + 4]; let bc2 = dbg_err(auth::decode_basic_into(rt_b64, &mut dec2))?; ceq("basic rt", &(bc.user_id, bc.password), &(bc2.user_id, bc2.password))?; } }
                     auth::Credentials::Bearer(tok) => chk_rt!("bearer", |w| auth::encode_bearer(tok, w), |s| auth::encode_bearer(tok, s), auth::parse_authorization, Ok(auth::Credentials::Bearer(tok))),
-                    auth::Credentials::Digest(it) | auth::Credentials::Other { payload: auth::AuthPayload::Params(it), .. } => for p in it { dbg_ctx("auth param", p)?; },
-                    auth::Credentials::Other { .. } => {}
+                    auth::Credentials::Digest(it) | auth::Credentials::Other { payload: auth::AuthPayload::Params(it), .. } => for p in it { dbg_ctx("auth param", p)?; }, auth::Credentials::Other { .. } => {}
                 }
             }
             for ch in auth::parse_challenges(input).take(16).flatten() { if let auth::AuthPayload::Params(it) = ch.payload { for p in it.take(16) { dbg_ctx("ch param", p)?; } } }
@@ -874,29 +639,24 @@ pub mod diff_oracle {
             let _ = (sfv::parse_list(input).take(16).count(), sfv::parse_dict(input).take(16).count()); Ok(())
         }
         pub fn verify_request_framing_parity(buf: &[u8]) -> Result<(), String> {
-            use marbhttp_body::{framing_from_request_headers, framing_from_request_span_headers, framing_from_span_headers};
-            use marbhttp_body_secure::{framing_from_secure_outcome, framing_from_secure_request_headers};
             let (mut sreq, mut sr, sc) = (SpanReq::default(), SpanReq::default(), SecureBodyConfig::default());
             if span::parse_request(buf, &mut sreq).is_ok() {
-                let f = framing_from_request_span_headers(buf, sreq.headers_slice(), sreq.version);
-                ceq("req framing", &(&f, &f), &(&framing_from_span_headers(buf, sreq.headers_slice(), sreq.version, Framing::NoBody), &framing_from_request_headers(sreq.headers_iter(buf), sreq.version)))?;
-                if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(buf, &mut sr) { let fo = framing_from_secure_outcome(&o); ceq("req sec framing", &fo, &framing_from_secure_request_headers(sr.headers_iter(buf), sr.version, &sc))?; if let Ok(sf) = fo { ceq("req sec vs norm", &f, &Ok(sf))?; } }
-            }
-            Ok(())
+                let f = marbhttp_body::framing_from_request_span_headers(buf, sreq.headers_slice(), sreq.version);
+                ceq("req framing", &(&f, &f), &(&marbhttp_body::framing_from_span_headers(buf, sreq.headers_slice(), sreq.version, Framing::NoBody), &marbhttp_body::framing_from_request_headers(sreq.headers_iter(buf), sreq.version)))?;
+                if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(buf, &mut sr) { let fo = marbhttp_body_secure::framing_from_secure_outcome(&o); ceq("req sec framing", &fo, &marbhttp_body_secure::framing_from_secure_request_headers(sr.headers_iter(buf), sr.version, &sc))?; if let Ok(sf) = fo { ceq("req sec vs norm", &f, &Ok(sf))?; } }
+            } Ok(())
         }
         pub fn verify_response_framing_parity(buf: &[u8]) -> Result<(), String> {
             use marbhttp_body::{framing_from_response_headers, framing_from_response_span_headers, RequestMethod};
-            use marbhttp_body_secure::{framing_from_secure_response_headers, framing_from_secure_response_outcome};
             let (mut sresp, mut sr, sc) = (SpanResp::default(), SpanResp::default(), SecureBodyConfig::default());
             if span::parse_response(buf, &mut sresp).is_ok() {
                 let sd = match span::parse_response_secure_default(buf, &mut sr) { Ok(SecureResponseStatus::Complete(o)) => Some(o), _ => None };
                 for m in [RequestMethod::Other, RequestMethod::Head, RequestMethod::Connect] {
                     let f = framing_from_response_span_headers(buf, sresp.headers_slice(), sresp.version, sresp.code, m);
                     ceq("resp framing pair", &f, &framing_from_response_headers(sresp.headers_iter(buf), sresp.version, sresp.code, m))?;
-                    if let Some(o) = &sd { let fo = framing_from_secure_response_outcome(o, m); ceq("resp sec framing", &fo, &framing_from_secure_response_headers(sr.headers_iter(buf), sr.version, sr.code, m, &sc))?; if let Ok(sf) = fo { ceq("resp sec vs norm", &f, &Ok(sf))?; } }
+                    if let Some(o) = &sd { let fo = marbhttp_body_secure::framing_from_secure_response_outcome(o, m); ceq("resp sec framing", &fo, &marbhttp_body_secure::framing_from_secure_response_headers(sr.headers_iter(buf), sr.version, sr.code, m, &sc))?; if let Ok(sf) = fo { ceq("resp sec vs norm", &f, &Ok(sf))?; } }
                 }
-            }
-            Ok(())
+            } Ok(())
         }
         pub fn verify_body_framing_parity(buf: &[u8]) -> Result<(), String> {
             use marbhttp_body::{decode_cl, BodyEncoder, ChunkedEncoder, ClDecoder, ClEncoder, CloseDelimitedDecoder};
@@ -914,8 +674,7 @@ pub mod diff_oracle {
             fn drive_mp(buf: &[u8], cap: usize, secure: bool) -> Result<Vec<(HeaderPairs, Vec<u8>)>, marbhttp_body::multipart::MultipartError> {
                 use marbhttp_body::multipart::{MultipartConfig, MultipartDecoder, MultipartStep as Ms};
                 use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder};
-                let (mut md, mut sd) = (MultipartDecoder::new(b"bnd", MultipartConfig::default())?, SecureMultipartDecoder::new(b"bnd", SecureMultipartConfig::default())?);
-                let (mut pos, mut av, mut parts, mut cur_h, mut cur_b) = (0usize, cap.min(buf.len()), Vec::new(), Vec::new(), Vec::new());
+                let (mut md, mut sd, mut pos, mut av, mut parts, mut cur_h, mut cur_b) = (MultipartDecoder::new(b"bnd", MultipartConfig::default())?, SecureMultipartDecoder::new(b"bnd", SecureMultipartConfig::default())?, 0usize, cap.min(buf.len()), Vec::new(), Vec::new(), Vec::new());
                 for _ in 0..buf.len().saturating_mul(4) + 64 {
                     match if secure { sd.step(&buf[pos..av])? } else { md.step(&buf[pos..av])? } {
                         Ms::PartStart { consumed } => { pos += consumed; cur_h.clear(); cur_b.clear(); }
@@ -954,24 +713,24 @@ pub mod diff_oracle {
         macro_rules! check_enc_rt { ($ctx:literal, $exp:expr, $enc_v:expr, $enc_s:expr, $dec:expr) => {{ let mut enc = Vec::new(); if ($enc_v)(&mut enc).is_ok() { check_slice_sink($ctx, &enc, $enc_s)?; let (got, n) = dbg_ctx(concat!($ctx, " rt"), ($dec)(&enc))?; ceq(concat!($ctx, " rt"), &(got, n), &($exp, enc.len()))?; } }}; }
         fn check_head_mutually_exclusive(tag: &str, req: Option<(&[u8], Option<u64>)>, resp: Option<(u16, Option<u64>)>, trl_ok: bool, max_cl: u64) -> Result<(), String> { ensure!(req.is_none_or(|(m, cl)| !m.is_empty() && cl.is_none_or(|v| v <= max_cl) && !trl_ok) && resp.is_none_or(|(s, cl)| (100..=599).contains(&s) && cl.is_none_or(|v| v <= max_cl) && !trl_ok) && !(trl_ok && (req.is_some() || resp.is_some())), "bad {tag} head"); Ok(()) }
         fn drive_stateful<E>(tag: &str, buf: &[u8], mut step: impl FnMut(&[u8]) -> Result<usize, E>) -> Result<(), String> {
-            let mut pos = 0;
-            for _ in 0..8 { if pos >= buf.len() { break; } match step(&buf[pos..]) { Ok(n) => { ensure!(n > 0 && pos + n <= buf.len(), "{tag} bad consumed {n} at {pos}/{}", buf.len()); pos += n; } Err(_) => break } } Ok(())
+            let mut pos = 0; for _ in 0..8 { if pos >= buf.len() { break; } match step(&buf[pos..]) { Ok(n) => { ensure!(n > 0 && pos + n <= buf.len(), "{tag} bad consumed {n} at {pos}/{}", buf.len()); pos += n; } Err(_) => break } } Ok(())
         }
         pub fn verify_h2_invariants(buf: &[u8]) -> Result<(), String> {
             use marbhttp_h2::{detect_cleartext_protocol, encode_frame, huffman_decode, huffman_encode, parse_frame, validate_h2_request, validate_h2_response, validate_h2_trailers, Frame, FrameHeader, H2Config, H2Connection, HeaderBlockScratch, HpackDecoder, HpackEncoder, CLIENT_PREFACE, MIN_MAX_FRAME_SIZE};
-            let _ = (detect_cleartext_protocol(buf), marbhttp_header_secure::binary_http::is_valid_strict_header_name(buf), marbhttp_header_secure::binary_http::is_valid_strict_header_value(buf), marbhttp_header_secure::binary_http::is_valid_strict_pchar(buf), marbhttp_header_secure::binary_http::is_forbidden_header_name(buf));
+            use marbhttp_header_secure::binary_http as bh;
+            let _ = (detect_cleartext_protocol(buf), bh::is_valid_strict_header_name(buf), bh::is_valid_strict_header_value(buf), bh::is_valid_strict_pchar(buf), bh::is_forbidden_header_name(buf));
             if let Ok((_, _, n)) = H2Connection::from_h2c_upgrade(H2Config::new(), buf) { ensure!(n <= buf.len(), "h2c bad n {n}"); }
             if let Ok(h) = FrameHeader::decode(buf) { let mut out = [0u8; 9]; dbg_err(h.encode(&mut out))?; ensure!(out[..5] == buf[..5] && (out[5] & 0x7f) == (buf[5] & 0x7f) && out[6..] == buf[6..9], "h2 hdr rt"); }
             let (mut he, mut hd, pf, mut dec, mut sc, sec_cfg) = (Vec::new(), Vec::new(), parse_frame(buf, MIN_MAX_FRAME_SIZE), HpackDecoder::default(), HeaderBlockScratch::new(), SecureConfig::new());
             huffman_encode(buf, &mut he); dbg_ctx("h2 huf", huffman_decode(&he, &mut hd, buf.len().saturating_add(16)))?; cbytes("h2 huf", &hd, buf)?;
             hd.clear(); if let Err(e) = huffman_decode(buf, &mut hd, 65_536) { let _ = e.scope(); }
             if let Ok((ref f, c)) = pf { ensure!(c >= 9 && c <= buf.len(), "h2 frame c={c}"); check_enc_rt!("h2 frame", *f, |v| encode_frame(f, v), |s| encode_frame(f, s), |b| parse_frame(b, MIN_MAX_FRAME_SIZE)); }
-            if let Ok(o) = marbhttp_header_secure::binary_http::verify_http1_request_head(buf, &sec_cfg) { ensure!(o.consumed <= buf.len() && matches!(span::parse_request_secure_default(buf, &mut SpanReq::default()), Ok(SecureStatus::Complete(s)) if s.consumed == o.consumed && s.header_count == o.header_count), "binary_http h1 parity"); }
-            let mut bt = dbg_err(marbhttp_header_secure::binary_http::BodyTracker::new(Some(buf.len() as u64), buf.len() as u64 + 16))?; dbg_ctx("bt", bt.push(buf.len()).and_then(|()| bt.finish()))?;
+            if let Ok(o) = bh::verify_http1_request_head(buf, &sec_cfg) { ensure!(o.consumed <= buf.len() && matches!(span::parse_request_secure_default(buf, &mut SpanReq::default()), Ok(SecureStatus::Complete(s)) if s.consumed == o.consumed && s.header_count == o.header_count), "binary_http h1 parity"); }
+            let mut bt = dbg_err(bh::BodyTracker::new(Some(buf.len() as u64), buf.len() as u64 + 16))?; dbg_ctx("bt", bt.push(buf.len()).and_then(|()| bt.finish()))?;
             if dec.decode_into(buf, &mut sc, 65_536).is_ok() {
                 let (vr, vs, vt) = (validate_h2_request(&sc, &sec_cfg), validate_h2_response(&sc, &sec_cfg), validate_h2_trailers(&sc, &sec_cfg));
                 check_head_mutually_exclusive("h2", vr.as_ref().ok().map(|h| (h.method(&sc), h.content_length)), vs.as_ref().ok().map(|h| (h.status, h.content_length)), vt.is_ok(), sec_cfg.max_content_length)?;
-                if let Ok(req_h) = vr { let mut h1 = Vec::new(); if req_h.write_http1(&sc, &mut h1).is_ok() { let _ = marbhttp_header_secure::binary_http::verify_http1_request_head(&h1, &sec_cfg); } }
+                if let Ok(req_h) = vr { let mut h1 = Vec::new(); if req_h.write_http1(&sc, &mut h1).is_ok() { let _ = bh::verify_http1_request_head(&h1, &sec_cfg); } }
                 let pairs = hpack_pairs(&sc); let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
                 let (mut enc, mut eb, mut dec2, mut sc2) = (HpackEncoder::default(), Vec::new(), HpackDecoder::default(), HeaderBlockScratch::new());
                 HpackEncoder::new(0).encode_into(&refs, &mut eb); dbg_err(HpackDecoder::default().decode_into(&eb, &mut sc2, 65_536))?; ceq("hpack static rt", &pairs, &hpack_pairs(&sc2))?;
@@ -982,8 +741,7 @@ pub mod diff_oracle {
             dbg_err(wdec.decode_into(&wb, &mut sc, 65_536))?; if let Err(e) = wdec.decode_into(buf, &mut sc, 65_536) { let _ = e.scope(); }
             for mut conn in [H2Connection::new(H2Config::new().with_enable_connect_protocol(true)), H2Connection::new_client(H2Config::new())] { match conn.feed_frame(buf) { Ok((_, n)) => { ensure!(n <= buf.len(), "h2 conn n={n}"); if let Ok((_, c)) = pf { ceq("h2 conn c", &n, &c)?; } } Err(e) => _ = e.scope() } }
             let _ = (srv.feed_preface(CLIENT_PREFACE), encode_frame(&Frame::Settings { ack: false, payload: &[] }, &mut es), srv.feed_frame(&es), cli.feed_frame(&es));
-            for mut conn in [srv, cli] { drive_stateful("h2 stateful", buf, |s| conn.feed_frame(s).map(|(_, n)| n).map_err(|e| _ = e.scope()))?; }
-            Ok(())
+            for mut conn in [srv, cli] { drive_stateful("h2 stateful", buf, |s| conn.feed_frame(s).map(|(_, n)| n).map_err(|e| _ = e.scope()))?; } Ok(())
         }
         pub fn verify_h3_invariants(buf: &[u8]) -> Result<(), String> {
             use marbhttp_h3::{decode_capsule, decode_h3_datagram, decode_varint, decode_varint_minimal, encode_capsule, encode_h3_datagram, encode_h3_frame, encode_h3_settings, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_response, validate_h3_trailers, H3Config, H3Connection, H3Frame, H3SettingsIter, QpackDecodeStatus, QpackDecoder, QpackEncoder, QpackScratch, UniStreamType};
@@ -1036,15 +794,11 @@ pub mod diff_oracle {
 
 #[cfg(test)]
 mod tests {
-    use crate::diff_oracle::{
-        verify_body_framing_parity, verify_chunked_parity, verify_h2_invariants, verify_h3_invariants, verify_range_parity, HeaderPairs, HttpMessageOracle, MsgSnapshot, ParseVerdict, RequestOracle, ResponseOracle,
-    };
-    use crate::*;
+    use crate::{diff_oracle::*, *};
     items! {
         fn assert_oracle<M: HttpMessageOracle>(b: &[u8]) {
             let (st, hp, sp, ParseVerdict::Complete(ns)) = (M::parse_strict(b), M::parse_httparse(b), M::parse_span(b).expect("span"), M::parse_ntex(b)) else { panic!("expected ntex Complete"); };
-            assert_eq!((&st, &st), (&hp, &ParseVerdict::Complete(sp.clone())));
-            M::matches_ntex(&sp, &ns).and_then(|_| M::verify_lazy(b, &sp)).and_then(|_| M::verify_resume(b, 0)).unwrap();
+            assert_eq!((&st, &st), (&hp, &ParseVerdict::Complete(sp.clone()))); M::matches_ntex(&sp, &ns).and_then(|_| M::verify_lazy(b, &sp)).and_then(|_| M::verify_resume(b, 0)).unwrap();
         }
         fn snap(consumed: usize, version: u8, code: u16, a: &[u8], b: &[u8], headers: HeaderPairs) -> MsgSnapshot { MsgSnapshot { consumed, version, code, a: a.to_vec(), b: b.to_vec(), headers } }
         fn mk(bin: &str, es: &[(&str, usize, f64, BenchRole)]) -> BenchReport { let mut r = BenchReport::new(bin); es.iter().for_each(|&(k, b, ns, role)| r.push_with_role(k, b, ns, role)); r }
@@ -1052,10 +806,7 @@ mod tests {
         fn ccli(gate_all: bool) -> BaselineCli { BaselineCli { compare_baseline: Some(PathBuf::from("u.json")), gate_all, ..Default::default() } }
         fn inc(c: &mut usize) -> usize { *c += 1; *c }
         #[test] fn http_oracles_agree_on_standard_messages() { assert_oracle::<RequestOracle>(REQ_B430); assert_oracle::<ResponseOracle>(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nX-Trace: abc\r\n\r\n"); }
-        #[test] fn chunked_oracle_agrees_with_all_decoders() {
-            [&b"0\r\n\r\n"[..], b"5\r\nhe;lo\r\n6;ext=\"a;b\\\"c\"\r\n world\r\n0\r\n\r\n", b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Checksum: a;b=1\r\n\r\n", b"4;bad ext\r\nWiki\r\n0\r\n\r\n", b"4;a=\"unterminated\r\nWiki\r\n0\r\n\r\n", b"5\r\nhel", b"ZZ\r\n", b"0\r\nContent-Length: 5\r\n\r\n"].iter().for_each(|c| verify_chunked_parity(c).unwrap());
-            [&b"/v1/items?a=1&b=2"[..], b"https://api.example.com:8443/x?q=1", b"[::1]:443", b"*", b"bad host"].iter().for_each(|u| crate::diff_oracle::verify_uri_invariants(u).unwrap());
-        }
+        #[test] fn chunked_oracle_agrees_with_all_decoders() { [&b"0\r\n\r\n"[..], b"5\r\nhe;lo\r\n6;ext=\"a;b\\\"c\"\r\n world\r\n0\r\n\r\n", b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Checksum: a;b=1\r\n\r\n", b"4;bad ext\r\nWiki\r\n0\r\n\r\n", b"4;a=\"unterminated\r\nWiki\r\n0\r\n\r\n", b"5\r\nhel", b"ZZ\r\n", b"0\r\nContent-Length: 5\r\n\r\n"].iter().for_each(|c| verify_chunked_parity(c).unwrap()); [&b"/v1/items?a=1&b=2"[..], b"https://api.example.com:8443/x?q=1", b"[::1]:443", b"*", b"bad host"].iter().for_each(|u| verify_uri_invariants(u).unwrap()); }
         #[test] fn ntex_matchers_detect_field_mismatches() {
             let (rq, rp) = (snap(27, 1, 0, b"GET", b"/", vec![(b"Host".into(), b"example.com".into())]), snap(30, 1, 200, &[], b"OK", vec![(b"Server".into(), b"mh".into())]));
             assert!(RequestOracle::matches_ntex(&rq, &rq).is_ok() && ResponseOracle::matches_ntex(&rp, &rp).is_ok());
@@ -1064,18 +815,15 @@ mod tests {
         }
         #[test] fn payload_lengths_match_spec() { assert_eq!(build_http_request_payloads("med", true).iter().map(|(n, b)| (*n, b.len())).collect::<Vec<_>>(), [("tiny", 41), ("small", 68), ("med", 144), ("b430", 430), ("browser", 534), ("pico", 703), ("hdr40", 2197), ("big", 3886)]); }
         #[test] fn json_round_trip_roles_and_validation() {
-            let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
-            let rep = mk("competitors", &[("request/tiny/marb-normal", 41, 12.345, g), ("chunked/quote\"slash\\tab\t", 512, 0.0, rf), ("range/marb-lazy+range", 142, 987.654, g)]);
+            let (g, rf) = (BenchRole::Gated, BenchRole::Reference); let rep = mk("competitors", &[("request/tiny/marb-normal", 41, 12.345, g), ("chunked/quote\"slash\\tab\t", 512, 0.0, rf), ("range/marb-lazy+range", 142, 987.654, g)]);
             let (json, leg) = (format_json(&rep).unwrap(), parse_json(r#"{"binary":"allbench","schema_version":1,"results":[{"key":"tiny/marb-norm","payload_bytes":41,"ns_per_iter":10.5},{"key":"tiny/httparse","payload_bytes":41,"ns_per_iter":18.25}]}"#).unwrap());
-            let p = parse_json(&json).unwrap();
-            assert!(json.contains("\"role\": \"gated\"") && json.contains("\"role\": \"reference\"") && p == rep && format_json(&p).unwrap() == json && leg.results.len() == 2 && leg.results.iter().all(|e| e.role == g));
+            let p = parse_json(&json).unwrap(); assert!(json.contains("\"role\": \"gated\"") && json.contains("\"role\": \"reference\"") && p == rep && format_json(&p).unwrap() == json && leg.results.len() == 2 && leg.results.iter().all(|e| e.role == g));
             ["", "{}", r#"{"binary":"a","schema_version":2,"results":[]}"#, r#"{"binary":"","schema_version":1,"results":[]}"#, r#"{"binary":"a","schema_version":1,"results":[{"key":"k","payload_bytes":10,"ns_per_iter":-1.0}]}"#, r#"{"binary":"a","schema_version":1,"results":[{"key":"k","payload_bytes":10,"ns_per_iter":1.0},{"key":"k","payload_bytes":10,"ns_per_iter":2.0}]}"#, r#"{"binary":"a","schema_version":1,"results":[{"key":"k","payload_bytes":10,"ns_per_iter":1.0,"role":"other"}]}"#, r#"{"binary":"a","schema_version":1,"results":[]} trailing"#].iter().for_each(|bad| assert!(parse_json(bad).is_err(), "{bad}"));
         }
         #[test] fn comparison_thresholds_missing_keys_and_roles() {
             let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
             let r = cmp(&mk("allbench", &[("exact", 100, 100.0, g), ("reg", 100, 100.0, g), ("noise", 41, 10.0, g), ("imp", 100, 100.0, g)]), &mk("allbench", &[("exact", 100, 105.0, g), ("reg", 100, 105.1, g), ("noise", 41, 11.4, g), ("imp", 100, 90.0, g)]), false).unwrap();
-            let s = r.format_summary();
-            assert!(!r.passed() && r.regressed_rows().len() == 1 && r.regressed_rows()[0].key == "reg" && r.missing_in_baseline.is_empty() && r.missing_in_current.is_empty() && s.contains("reg") && s.contains("REGRESSION") && s.contains("FAILED"));
+            let s = r.format_summary(); assert!(!r.passed() && r.regressed_rows().len() == 1 && r.regressed_rows()[0].key == "reg" && r.missing_in_baseline.is_empty() && r.missing_in_current.is_empty() && s.contains("reg") && s.contains("REGRESSION") && s.contains("FAILED"));
             let r2 = cmp(&mk("bodybench", &[("shared", 512, 200.0, g), ("rem", 512, 50.0, g)]), &mk("bodybench", &[("shared", 512, 202.0, g), ("new", 1024, 300.0, g)]), false).unwrap();
             assert!(r2.passed() && r2.rows.len() == 1 && r2.missing_in_baseline == ["new"] && r2.missing_in_current == ["rem"]);
             let (rb, rc, rg) = (mk("allbench", &[("m", 41, 10.0, g), ("h", 41, 20.0, rf)]), mk("allbench", &[("m", 41, 10.2, g), ("h", 41, 30.0, rf)]), mk("allbench", &[("m", 41, 20.0, g), ("h", 41, 20.0, rf)]));
@@ -1084,18 +832,12 @@ mod tests {
             assert_eq!((finish_benchmark(&ccli(false), &rc, Some(&rb)), finish_benchmark(&ccli(true), &rc, Some(&rb)), finish_benchmark(&ccli(false), &rg, Some(&rb))), (0, 1, 1));
         }
         #[test] fn comparison_rejects_invalid_and_empty_overlaps() {
-            let (g, rf) = (BenchRole::Gated, BenchRole::Reference);
-            assert!(cmp(&BenchReport::new("competitors"), &BenchReport::new("bodybench"), false).is_err());
+            let (g, rf) = (BenchRole::Gated, BenchRole::Reference); assert!(cmp(&BenchReport::new("competitors"), &BenchReport::new("bodybench"), false).is_err());
             let (empty, curr, disj, ro) = (BenchReport::new("allbench"), mk("allbench", &[("a", 41, 10.0, g)]), mk("allbench", &[("b", 41, 10.0, g)]), mk("allbench", &[("h", 41, 20.0, rf)]));
             [(&empty, &empty), (&empty, &curr), (&disj, &curr)].iter().for_each(|(b, c)| assert!(cmp(b, c, false).unwrap_err().contains("zero overlapping workloads")));
-            assert_eq!((finish_benchmark(&ccli(false), &curr, Some(&empty)), finish_benchmark(&ccli(false), &curr, Some(&disj))), (2, 2));
-            assert!(cmp(&ro, &ro, false).unwrap_err().contains("zero overlapping gated workloads") && cmp(&ro, &ro, true).unwrap().passed());
-            [vec![], vec![ComparisonRow { key: "h".into(), payload_bytes: 41, baseline_ns: 20.0, current_ns: 20.0, delta_ns: 0.0, delta_pct: 0.0, role: rf, regressed: false }]].into_iter().for_each(|rows| {
-                let d = ComparisonReport { binary: "allbench".into(), max_regression_pct: 5.0, min_delta_ns: 1.5, gate_all: false, rows, missing_in_baseline: vec![], missing_in_current: vec![] };
-                let s = d.format_summary(); assert!(!d.passed() && !s.contains("PASSED") && s.contains("FAILED"));
-            });
-            let (p1, p2) = (mk("competitors", &[("k", 41, 10.0, g)]), mk("competitors", &[("k", 42, 10.0, g)]));
-            let err = cmp(&p1, &p2, false).unwrap_err(); assert!(err.contains("k") && err.contains("41") && err.contains("42") && finish_benchmark(&ccli(false), &p2, Some(&p1)) == 2);
+            assert!(finish_benchmark(&ccli(false), &curr, Some(&empty)) == 2 && finish_benchmark(&ccli(false), &curr, Some(&disj)) == 2 && cmp(&ro, &ro, false).unwrap_err().contains("zero overlapping gated workloads") && cmp(&ro, &ro, true).unwrap().passed());
+            [vec![], vec![ComparisonRow { key: "h".into(), payload_bytes: 41, baseline_ns: 20.0, current_ns: 20.0, delta_ns: 0.0, delta_pct: 0.0, role: rf, regressed: false }]].into_iter().for_each(|rows| { let d = ComparisonReport { binary: "allbench".into(), max_regression_pct: 5.0, min_delta_ns: 1.5, gate_all: false, rows, missing_in_baseline: vec![], missing_in_current: vec![] }; let s = d.format_summary(); assert!(!d.passed() && !s.contains("PASSED") && s.contains("FAILED")); });
+            let (p1, p2) = (mk("competitors", &[("k", 41, 10.0, g)]), mk("competitors", &[("k", 42, 10.0, g)])); let err = cmp(&p1, &p2, false).unwrap_err(); assert!(err.contains("k") && err.contains("41") && err.contains("42") && finish_benchmark(&ccli(false), &p2, Some(&p1)) == 2);
         }
         #[test] fn cli_arg_parsing_handles_valid_and_invalid_flags() {
             let cli = parse_baseline_args(["--json", "--save-baseline", "/tmp/a.json", "--compare-baseline=/tmp/b.json", "--max-regression-pct", "3.5", "--min-delta-ns=2.0", "--gate-all"]).unwrap();
@@ -1108,8 +850,8 @@ mod tests {
             assert!(ns1.is_finite() && ns1 > 0.0 && c1 >= 48 && c2 > 16 && ns0.is_finite() && ns0 >= 0.0 && ex == 48 && nsb > 0.0 && ba >= 48 && nsb.is_finite() && ba.is_multiple_of(16) && lower_quartile(&mut [140.0, 100.0, 102.0, 150.0, 180.0]) == 102.0);
         }
         #[test] fn baseline_gate_reruns_only_flagged_workloads() {
-            let base = mk("h2bench", &[("fast", 16, 1e9, BenchRole::Gated), ("slow", 16, 0.0001, BenchRole::Gated), ("ref", 16, 0.0001, BenchRole::Reference)]);
-            let (gate, spec, mut cf, mut cs, mut cr) = (BaselineGate::from_cli(&ccli(false), Some(&base)).unwrap(), TimingSpec::new(Duration::ZERO, Duration::ZERO, 1, 1), 0, 0, 0);
+            let (base, spec, mut cf, mut cs, mut cr) = (mk("h2bench", &[("fast", 16, 1e9, BenchRole::Gated), ("slow", 16, 0.0001, BenchRole::Gated), ("ref", 16, 0.0001, BenchRole::Reference)]), TimingSpec::new(Duration::ZERO, Duration::ZERO, 1, 1), 0, 0, 0);
+            let gate = BaselineGate::from_cli(&ccli(false), Some(&base)).unwrap();
             let _ = (gate.measure_with_confirm("fast", BenchRole::Gated, spec, || inc(&mut cf)), gate.measure_with_confirm("slow", BenchRole::Gated, spec, || { std::thread::sleep(Duration::from_micros(50)); inc(&mut cs) }), gate.measure_with_confirm("ref", BenchRole::Reference, spec, || { std::thread::sleep(Duration::from_micros(50)); inc(&mut cr) }));
             assert_eq!((cf, cs, cr), (1, 1 + CONFIRM_RERUNS, 1));
         }
@@ -1127,12 +869,9 @@ mod tests {
             [&b""[..], b"x", b"0123456789abcdef\r\nbody"].iter().for_each(|b| verify_body_framing_parity(b).unwrap());
         }
         #[test] fn timing_load_manifest_reads_payloads_and_init() {
-            let dir = std::env::temp_dir().join(format!("marb_timing_manifest_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            export_manifest_payloads(&dir, &[("h2", "sample", "sample.bin", b"hello", Some(b"init"), 3)]).unwrap();
-            let ps = timing::load_manifest(&dir);
-            assert_eq!((ps.len(), ps[0].kind.as_str(), ps[0].name.as_str(), ps[0].wire_bytes, ps[0].expected_count, ps[0].raw.as_slice(), ps[0].init.as_deref()), (1, "h2", "sample", 5, 3, &b"hello"[..], Some(&b"init"[..])));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = std::env::temp_dir().join(format!("marb_timing_manifest_{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir);
+            export_manifest_payloads(&dir, &[("h2", "sample", "sample.bin", b"hello", Some(b"init"), 3)]).unwrap(); let ps = timing::load_manifest(&dir);
+            assert_eq!((ps.len(), ps[0].kind.as_str(), ps[0].name.as_str(), ps[0].wire_bytes, ps[0].expected_count, ps[0].raw.as_slice(), ps[0].init.as_deref()), (1, "h2", "sample", 5, 3, &b"hello"[..], Some(&b"init"[..]))); let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

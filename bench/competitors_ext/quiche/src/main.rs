@@ -1,7 +1,5 @@
 use std::hint::black_box;
-
 macro_rules! trace { ($($t:tt)*) => {}; }
-
 mod h3 {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Error { BufferTooShort, FrameError, FrameUnexpected, SettingsError, TransportError, ExcessiveLoad }
@@ -17,35 +15,28 @@ mod h3 {
 }
 mod quic_hdr;
 mod timing;
-
 use h3::NameValue;
 
 fn decode_qpack_once(dec: &mut h3::qpack::Decoder, buf: &[u8], expected_count: usize) -> usize {
     let Ok(hdrs) = dec.decode(buf, 65_536) else { return 0 };
     if hdrs.len() != expected_count { 0 } else { hdrs.iter().map(|h| h.name().len() + h.value().len()).sum() }
 }
-
 fn decode_h3_frame_header_once(buf: &[u8]) -> usize {
     let mut b = octets::Octets::with_slice(buf);
     let (Ok(ty), Ok(len)) = (b.get_varint(), b.get_varint()) else { return 0 };
     (ty as usize) + (len as usize) + b.off()
 }
-
 fn decode_quic_varint_once(buf: &[u8], expected_count: usize) -> usize {
     let (mut b, mut acc, mut count) = (octets::Octets::with_slice(buf), 0usize, 0usize);
     while b.cap() > 0 {
-        let start = b.off();
-        let Ok(v) = b.get_varint() else { return 0 };
-        acc = acc.wrapping_add(v as usize).wrapping_add(b.off() - start);
-        count += 1;
+        let start = b.off(); let Ok(v) = b.get_varint() else { return 0 };
+        acc = acc.wrapping_add(v as usize).wrapping_add(b.off() - start); count += 1;
     }
     if expected_count != 0 && count != expected_count { 0 } else { acc }
 }
-
 fn decode_quic_header_once(buf: &mut [u8], dcid_len: usize) -> usize {
     quic_hdr::Header::from_slice(buf, dcid_len).map_or(0, |h| (h.version as usize).wrapping_add(h.dcid.len()).wrapping_add(h.scid.len()).wrapping_add(1))
 }
-
 fn decode_h3_frames_once(buf: &[u8], expected_frames: usize) -> usize {
     let (mut b, mut acc, mut frames) = (octets::Octets::with_slice(buf), 0usize, 0usize);
     while b.cap() > 0 {
@@ -53,10 +44,8 @@ fn decode_h3_frames_once(buf: &[u8], expected_frames: usize) -> usize {
         let Ok(payload) = b.get_bytes(len as usize) else { return 0 };
         acc += match ty {
             h3::frame::DATA_FRAME_TYPE_ID => payload.len(),
-            h3::frame::HEADERS_FRAME_TYPE_ID | h3::frame::SETTINGS_FRAME_TYPE_ID | h3::frame::GOAWAY_FRAME_TYPE_ID
-            | h3::frame::CANCEL_PUSH_FRAME_TYPE_ID | h3::frame::MAX_PUSH_FRAME_TYPE_ID | h3::frame::PUSH_PROMISE_FRAME_TYPE_ID => {
-                let Ok(frame) = h3::frame::Frame::from_bytes(ty, len, payload.as_ref()) else { return 0 };
-                match frame { h3::frame::Frame::Data { payload } => payload.len(), h3::frame::Frame::Headers { header_block } => header_block.len(), _ => len as usize }
+            h3::frame::HEADERS_FRAME_TYPE_ID | h3::frame::SETTINGS_FRAME_TYPE_ID | h3::frame::GOAWAY_FRAME_TYPE_ID | h3::frame::CANCEL_PUSH_FRAME_TYPE_ID | h3::frame::MAX_PUSH_FRAME_TYPE_ID | h3::frame::PUSH_PROMISE_FRAME_TYPE_ID => {
+                match h3::frame::Frame::from_bytes(ty, len, payload.as_ref()) { Ok(h3::frame::Frame::Data { payload }) => payload.len(), Ok(h3::frame::Frame::Headers { header_block }) => header_block.len(), Ok(_) => len as usize, Err(_) => return 0 }
             }
             _ => (ty as usize) + payload.len(),
         };
@@ -64,21 +53,12 @@ fn decode_h3_frames_once(buf: &[u8], expected_frames: usize) -> usize {
     }
     if frames != expected_frames { 0 } else { acc }
 }
-
 fn main() {
-    let payloads = timing::init_ext_bench("quiche-bench");
-    for p in &payloads {
-        if matches!(p.kind.as_str(), "h3" | "h3-encode") && p.init.is_some() {
-            timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_dynamic_table");
-            continue;
-        }
+    for p in &timing::init_ext_bench("quiche-bench") {
+        if matches!(p.kind.as_str(), "h3" | "h3-encode") && p.init.is_some() { timing::print_tsv_skipped("h3", &p.name, "quiche", p.wire_bytes, "no_dynamic_table"); continue; }
         match (p.kind.as_str(), p.name.as_str()) {
             ("h3", _) => { let mut dec = h3::qpack::Decoder::new(); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_qpack_once(&mut dec, black_box(&p.raw), p.expected_count)); }
-            ("h3-encode", _) => {
-                let headers: Vec<_> = timing::parse_kv_headers(&p.raw).into_iter().map(|(k, v)| h3::Header::new(k, v)).collect();
-                let (mut enc, mut out) = (h3::qpack::Encoder::new(), vec![0u8; 4096]);
-                timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || enc.encode(black_box(&headers), &mut out).unwrap_or(0));
-            }
+            ("h3-encode", _) => { let (hs, mut enc, mut out): (Vec<_>, _, _) = (timing::parse_kv_headers(&p.raw).into_iter().map(|(k, v)| h3::Header::new(k, v)).collect(), h3::qpack::Encoder::new(), vec![0u8; 4096]); timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || enc.encode(black_box(&hs), &mut out).unwrap_or(0)); }
             ("h3-frame", "marb-h3-frame-data-large") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frames_once(black_box(&p.raw), p.expected_count)),
             ("h3-frame", "h3_frame_header_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_h3_frame_header_once(black_box(&p.raw))),
             ("quic", "quic_varint_decode") => timing::run_ext_row("h3", &p.name, "quiche", p.wire_bytes, || decode_quic_varint_once(black_box(&p.raw), p.expected_count)),
