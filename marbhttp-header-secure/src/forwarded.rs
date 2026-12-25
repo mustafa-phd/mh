@@ -9,11 +9,11 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar, read_le_u64,
+    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar, read_le_u64, scan_clean_quoted,
     sink::write_atomic,
-    skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows,
+    skip_ows, split_byte_swar, trim_ows,
     uri::{self, Authority},
-    write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+    write_u64_sink, ByteSink, SinkOverflow, StreamCursor, TE_TOKEN_CHARS,
 };
 
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
@@ -35,35 +35,24 @@ compact_items! {
         #[doc = "Literal `unknown` identifier."] Unknown,
         #[doc = "Obfuscated `_node` identifier per RFC 7239 §6.3."] Obfuscated(&'a [u8]),
     }
-    /// Validated RFC 7239 §6.2 `node-port`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum NodePort<'a> { #[doc = "Numeric TCP port (`0..=65535`)."] Numeric(u16), #[doc = "Obfuscated `_port` identifier."] Obfuscated(&'a [u8]) }
-    /// Validated RFC 7239 `for` / `by` node (`nodename[:port]`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Node<'a> { #[doc = "Node identifier."] pub id: NodeId<'a>, #[doc = "Optional node port."] pub port: Option<NodePort<'a>> }
-    /// Zero-copy parsed RFC 7239 `forwarded-element`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ForwardedElement<'a> {
+    #[doc = "Validated RFC 7239 §6.2 `node-port`."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum NodePort<'a> { #[doc = "Numeric TCP port (`0..=65535`)."] Numeric(u16), #[doc = "Obfuscated `_port` identifier."] Obfuscated(&'a [u8]) }
+    #[doc = "Validated RFC 7239 `for` / `by` node (`nodename[:port]`)."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct Node<'a> { #[doc = "Node identifier."] pub id: NodeId<'a>, #[doc = "Optional node port."] pub port: Option<NodePort<'a>> }
+    #[doc = "Zero-copy parsed RFC 7239 `forwarded-element`."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ForwardedElement<'a> {
         #[doc = "`by` parameter (proxy interface)."] pub by: Option<Node<'a>>,
         #[doc = "`for` parameter (client / upstream node)."] pub for_node: Option<Node<'a>>,
         #[doc = "`host` parameter (validated RFC 3986 authority)."] pub host: Option<&'a [u8]>,
         #[doc = "`proto` parameter (validated RFC 3986 scheme)."] pub proto: Option<&'a [u8]>,
         extensions: [(&'a [u8], &'a [u8]); MAX_FORWARDED_EXTENSIONS], extension_count: usize, raw_ext_mask: u8,
     }
-    /// Zero-copy streaming iterator over comma-separated RFC 7239 `Forwarded` elements.
-    #[derive(Clone, Debug)] pub struct ForwardedIter<'a> { rest: &'a [u8], started: bool, done: bool }
-    /// Zero-copy streaming iterator over comma-separated `X-Forwarded-For` IP hops.
-    #[derive(Clone, Debug)] pub struct XForwardedForIter<'a> { rest: &'a [u8], started: bool, done: bool }
-    /// Zero-copy parsed RFC 9110 §7.6.3 `Via` hop entry.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ViaHop<'a> {
+    #[doc = "Zero-copy streaming iterator over comma-separated RFC 7239 `Forwarded` elements."] #[derive(Clone, Debug)] pub struct ForwardedIter<'a>(StreamCursor<'a>);
+    #[doc = "Zero-copy streaming iterator over comma-separated `X-Forwarded-For` IP hops."] #[derive(Clone, Debug)] pub struct XForwardedForIter<'a>(StreamCursor<'a>);
+    #[doc = "Zero-copy parsed RFC 9110 §7.6.3 `Via` hop entry."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ViaHop<'a> {
         #[doc = "Optional `protocol-name` before `/` (defaults to HTTP when `None`)."] pub protocol_name: Option<&'a [u8]>,
         #[doc = "Required `protocol-version` token (e.g. `1.1`, `2`)."] pub protocol_version: &'a [u8],
         #[doc = "Required `received-by` authority (`host[:port]`) or pseudonym token."] pub received_by: &'a [u8],
         #[doc = "Optional outer `comment` slice (including enclosing `(...)`)."] pub comment: Option<&'a [u8]>,
     }
-    /// Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops.
-    #[derive(Clone, Debug)] pub struct ViaIter<'a> { rest: &'a [u8], started: bool, done: bool }
+    #[doc = "Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops."] #[derive(Clone, Debug)] pub struct ViaIter<'a>(StreamCursor<'a>);
     impl_error_display!(ForwardedError {
         Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax", InvalidNode => "invalid Forwarded node",
         InvalidHost => "invalid forwarded host", InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header",
@@ -126,22 +115,15 @@ compact_items! {
         }
     }
     impl<'a> ForwardedElement<'a> {
-        /// Creates an empty [`ForwardedElement`] for builder-style construction before encoding.
-        #[inline] pub const fn empty() -> Self { Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 } }
-        /// Returns the slice of parsed extension `(key, value)` pairs.
-        #[inline] pub fn extensions(&self) -> &[(&'a [u8], &'a [u8])] { &self.extensions[..self.extension_count] }
-        /// Appends an unescaped extension `(key, value)` pair for builder-style construction.
-        #[inline] pub fn push_extension(&mut self, key: &'a [u8], value: &'a [u8]) -> Result<(), ForwardedError> {
+        #[doc = "Creates an empty [`ForwardedElement`] for builder-style construction before encoding."] #[inline] pub const fn empty() -> Self { Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 } }
+        #[doc = "Returns the slice of parsed extension `(key, value)` pairs."] #[inline] pub fn extensions(&self) -> &[(&'a [u8], &'a [u8])] { &self.extensions[..self.extension_count] }
+        #[doc = "Appends an unescaped extension `(key, value)` pair for builder-style construction."] #[inline] pub fn push_extension(&mut self, key: &'a [u8], value: &'a [u8]) -> Result<(), ForwardedError> {
             ensure!(self.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions);
             ensure!(is_tchar(key) && !value.iter().any(|&b| is_bad_ascii_qbyte(b)), ForwardedError::InvalidSyntax);
-            self.extensions[self.extension_count] = (key, value);
-            self.extension_count += 1;
-            Ok(())
+            self.extensions[self.extension_count] = (key, value); self.extension_count += 1; Ok(())
         }
-        /// Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters).
-        #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_forwarded_step(raw, false).map(|(el, _)| el) }
-        /// Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values without double-escaping parsed extensions.
-        pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
+        #[doc = "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)."] #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_forwarded_step(raw, false).map(|(el, _)| el) }
+        #[doc = "Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values without double-escaping parsed extensions."] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
             write_atomic(out, |s| {
                 let mut wrote = false;
                 let mut sep = |s: &mut S| -> Result<(), ForwardedError> { if wrote { s.try_push(b';')?; } wrote = true; Ok(()) };
@@ -158,30 +140,23 @@ compact_items! {
             })
         }
     }
-    fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
+    fn walk_quoted_inner(raw: &[u8], mut f: impl FnMut(u8) -> Result<(), ForwardedError>) -> Result<(), ForwardedError> {
         let mut i = 0usize;
-        while i < val.len() {
-            let b = val[i];
-            bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
-            if b == b'\\' { i += 1; bail_if!(is_bad_ascii_qbyte(*val.get(i).ok_or(ForwardedError::InvalidSyntax)?), ForwardedError::InvalidSyntax); }
-            else { bail_if!(b == b'"', ForwardedError::InvalidSyntax); }
-            i += 1;
+        while i < raw.len() {
+            let b = raw[i]; bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
+            let ch = if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(ForwardedError::InvalidSyntax)?; bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidSyntax); c }
+            else { bail_if!(b == b'"', ForwardedError::InvalidSyntax); b };
+            f(ch)?; i += 1;
         }
+        Ok(())
+    }
+    fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
+        walk_quoted_inner(val, |_| Ok(()))?;
         out.try_push(b'"')?; out.try_extend_from_slice(val)?; Ok(out.try_push(b'"')?)
     }
     /// Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation.
     pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
-        write_atomic(out, |s| {
-            let mut i = 0usize;
-            while i < raw.len() {
-                let b = raw[i];
-                bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
-                if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(ForwardedError::InvalidSyntax)?; bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidSyntax); s.try_push(c)?; }
-                else { bail_if!(b == b'"', ForwardedError::InvalidSyntax); s.try_push(b)?; }
-                i += 1;
-            }
-            Ok(())
-        })
+        write_atomic(out, |s| walk_quoted_inner(raw, |b| Ok(s.try_push(b)?)))
     }
     fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
         if is_tchar(val) { return Ok(out.try_extend_from_slice(val)?); }
@@ -189,11 +164,7 @@ compact_items! {
         let mut i = 0usize;
         while i < val.len() {
             let start = i;
-            while i + 8 <= val.len() {
-                let w = read_le_u64(val, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\');
-                if m != 0 { i += (m.trailing_zeros() >> 3) as usize; break; } i += 8;
-            }
-            while i < val.len() { let b = val[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; }
+            i = scan_clean_quoted(val, i);
             if i > start { out.try_extend_from_slice(&val[start..i])?; }
             if i == val.len() { break; }
             let b = val[i]; bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
@@ -218,31 +189,23 @@ compact_items! {
         if needs_quote { out.try_push(b'"')?; }
         Ok(())
     }
-    #[inline(always)] fn iter_step<'a, T>(rest: &mut &'a [u8], started: &mut bool, done: &mut bool, f: impl FnOnce(&'a [u8]) -> Result<(T, Option<&'a [u8]>), ForwardedError>) -> Option<Result<T, ForwardedError>> {
-        if *done { return None; }
-        if !*started { *started = true; *rest = trim_ows(rest); if rest.is_empty() { *done = true; return Some(Err(ForwardedError::Empty)); } }
-        match f(rest) { Ok((v, nx)) => { match nx { Some(r) => *rest = r, None => *done = true } Some(Ok(v)) } Err(e) => { *done = true; Some(Err(e)) } }
-    }
-    impl<'a> Iterator for ForwardedIter<'a> {
-        type Item = Result<ForwardedElement<'a>, ForwardedError>;
-        #[inline] fn next(&mut self) -> Option<Self::Item> { iter_step(&mut self.rest, &mut self.started, &mut self.done, |r| parse_forwarded_step(r, true)) }
-    }
-    impl core::iter::FusedIterator for ForwardedIter<'_> {}
-    /// Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`].
-    #[inline] pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> { ForwardedIter { rest: input, started: false, done: false } }
-    /// Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value.
-    #[inline] pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> {
+    #[inline] fn append_with_existing<'a, S: ByteSink + ?Sized, T, I: Iterator<Item = Result<T, ForwardedError>>>(
+        existing: Option<&'a [u8]>, out: &mut S, parse: impl FnOnce(&'a [u8]) -> I, write_new: impl FnOnce(&mut S) -> Result<(), ForwardedError>,
+    ) -> Result<usize, ForwardedError> {
         write_atomic(out, |s| {
-            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { for el in parse_forwarded(ex) { el?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
-            hop.encode(s)?; Ok(())
+            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { for el in parse(ex) { el?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
+            write_new(s)
         })
     }
+    impl<'a> Iterator for ForwardedIter<'a> { type Item = Result<ForwardedElement<'a>, ForwardedError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(Some(ForwardedError::Empty), |r| parse_forwarded_step(r, true)) } }
+    impl core::iter::FusedIterator for ForwardedIter<'_> {}
+    #[doc = "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]."] #[inline] pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> { ForwardedIter(StreamCursor::new(input)) }
+    #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."] #[inline] pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, parse_forwarded, |s| { hop.encode(s)?; Ok(()) }) }
     #[inline(always)] fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
         let mut i = s.len();
         while i >= 8 {
             i -= 8;
-            let z = read_le_u64(s, i) ^ (delim as u64 * 0x0101_0101_0101_0101);
-            let m = !((z & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F) | z | 0x7F7F_7F7F_7F7F_7F7F);
+            let m = _swar::word_has_mask(read_le_u64(s, i), delim);
             if m != 0 { let p = i + 7 - (m.leading_zeros() >> 3) as usize; return (&s[p + 1..], Some(&s[..p])); }
         }
         while i > 0 { i -= 1; if s[i] == delim { return (&s[i + 1..], Some(&s[..i])); } }
@@ -256,17 +219,15 @@ compact_items! {
     impl<'a> Iterator for XForwardedForIter<'a> {
         type Item = Result<&'a [u8], ForwardedError>;
         #[inline] fn next(&mut self) -> Option<Self::Item> {
-            iter_step(&mut self.rest, &mut self.started, &mut self.done, |r| {
+            self.0.step(Some(ForwardedError::Empty), |r| {
                 let (seg, nx) = split_byte_swar(r, b',');
                 let ip = trim_ows(seg); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode); Ok((ip, nx))
             })
         }
     }
     impl core::iter::FusedIterator for XForwardedForIter<'_> {}
-    /// Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops.
-    #[inline] pub const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> { XForwardedForIter { rest: input, started: false, done: false } }
-    /// Validates all hops in `X-Forwarded-For` and resolves the client IP right-to-left skipping `trusted_proxies` rightmost hops.
-    #[inline] pub fn resolve_x_forwarded_for_client(input: &[u8], trusted_proxies: usize) -> Result<Option<&[u8]>, ForwardedError> {
+    #[doc = "Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops."] #[inline] pub const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> { XForwardedForIter(StreamCursor::new(input)) }
+    #[doc = "Validates all hops in `X-Forwarded-For` and resolves the client IP right-to-left skipping `trusted_proxies` rightmost hops."] #[inline] pub fn resolve_x_forwarded_for_client(input: &[u8], trusted_proxies: usize) -> Result<Option<&[u8]>, ForwardedError> {
         let mut rem = trim_ows(input); ensure!(!rem.is_empty(), ForwardedError::Empty);
         let (mut idx, mut resolved) = (0usize, None);
         loop {
@@ -277,25 +238,17 @@ compact_items! {
             match next_rem { Some(r) => rem = r, None => return Ok(resolved) }
         }
     }
-    /// Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value.
-    #[inline] pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+    #[doc = "Transactionally formats or appends a validated IP hop onto an optional existing `X-Forwarded-For` value."] #[inline] pub fn append_x_forwarded_for<S: ByteSink + ?Sized>(existing: Option<&[u8]>, ip: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
         let ip = trim_ows(ip); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode);
-        write_atomic(out, |s| {
-            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { for prev in parse_x_forwarded_for(ex) { prev?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
-            Ok(s.try_extend_from_slice(ip)?)
-        })
+        append_with_existing(existing, out, parse_x_forwarded_for, |s| Ok(s.try_extend_from_slice(ip)?))
     }
-    /// Parses and validates an `X-Forwarded-Proto` scheme (RFC 3986 scheme syntax).
-    #[inline] pub fn parse_x_forwarded_proto(input: &[u8]) -> Result<&[u8], ForwardedError> { let s = trim_ows(input); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(uri::scheme_valid(s), ForwardedError::InvalidProto); Ok(s) }
-    /// Transactionally encodes an `X-Forwarded-Proto` scheme into `out`.
-    #[inline] pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let p = parse_x_forwarded_proto(proto)?; write_atomic(out, |s| Ok(s.try_extend_from_slice(p)?)) }
-    /// Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports).
-    #[inline] pub fn parse_x_forwarded_host(input: &[u8]) -> Result<Authority, ForwardedError> {
+    #[doc = "Parses and validates an `X-Forwarded-Proto` scheme (RFC 3986 scheme syntax)."] #[inline] pub fn parse_x_forwarded_proto(input: &[u8]) -> Result<&[u8], ForwardedError> { let s = trim_ows(input); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(uri::scheme_valid(s), ForwardedError::InvalidProto); Ok(s) }
+    #[doc = "Transactionally encodes an `X-Forwarded-Proto` scheme into `out`."] #[inline] pub fn encode_x_forwarded_proto<S: ByteSink + ?Sized>(proto: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let p = parse_x_forwarded_proto(proto)?; write_atomic(out, |s| Ok(s.try_extend_from_slice(p)?)) }
+    #[doc = "Parses and validates an `X-Forwarded-Host` RFC 3986 authority (rejecting empty ports)."] #[inline] pub fn parse_x_forwarded_host(input: &[u8]) -> Result<Authority, ForwardedError> {
         let s = trim_ows(input); ensure!(!s.is_empty(), ForwardedError::Empty); ensure!(s.last() != Some(&b':'), ForwardedError::InvalidHost);
         uri::parse_authority_bytes(s).map_err(|_| ForwardedError::InvalidHost)
     }
-    /// Transactionally encodes a validated `X-Forwarded-Host` authority into `out`.
-    #[inline] pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let s = trim_ows(host); parse_x_forwarded_host(s)?; write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?)) }
+    #[doc = "Transactionally encodes a validated `X-Forwarded-Host` authority into `out`."] #[inline] pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let s = trim_ows(host); parse_x_forwarded_host(s)?; write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?)) }
     fn scan_comment(s: &[u8], start: usize) -> Result<usize, ForwardedError> {
         ensure!(s.get(start) == Some(&b'('), ForwardedError::InvalidVia);
         let (mut i, mut depth) = (start + 1, 1usize);
@@ -337,10 +290,8 @@ compact_items! {
         Err(ForwardedError::InvalidVia)
     }
     impl<'a> ViaHop<'a> {
-        /// Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`).
-        #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_via_step(raw, false).map(|(hop, _)| hop) }
-        /// Transactionally encodes this [`ViaHop`] into `out`.
-        #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
+        #[doc = "Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`)."] #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_via_step(raw, false).map(|(hop, _)| hop) }
+        #[doc = "Transactionally encodes this [`ViaHop`] into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
             write_atomic(out, |s| {
                 if let Some(pn) = self.protocol_name { ensure!(is_tchar(pn), ForwardedError::InvalidVia); s.try_extend_from_slice(pn)?; s.try_push(b'/')?; }
                 ensure!(is_tchar(self.protocol_version), ForwardedError::InvalidVia);
@@ -352,18 +303,8 @@ compact_items! {
             })
         }
     }
-    impl<'a> Iterator for ViaIter<'a> {
-        type Item = Result<ViaHop<'a>, ForwardedError>;
-        #[inline] fn next(&mut self) -> Option<Self::Item> { iter_step(&mut self.rest, &mut self.started, &mut self.done, |r| parse_via_step(r, true)) }
-    }
+    impl<'a> Iterator for ViaIter<'a> { type Item = Result<ViaHop<'a>, ForwardedError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(Some(ForwardedError::Empty), |r| parse_via_step(r, true)) } }
     impl core::iter::FusedIterator for ViaIter<'_> {}
-    /// Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`].
-    #[inline] pub const fn parse_via(input: &[u8]) -> ViaIter<'_> { ViaIter { rest: input, started: false, done: false } }
-    /// Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value.
-    #[inline] pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> {
-        write_atomic(out, |s| {
-            if let Some(ex) = existing.map(trim_ows).filter(|e| !e.is_empty()) { for prev in parse_via(ex) { prev?; } s.try_extend_from_slice(ex)?; s.try_extend_from_slice(b", ")?; }
-            hop.encode(s)?; Ok(())
-        })
-    }
+    #[doc = "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]."] #[inline] pub const fn parse_via(input: &[u8]) -> ViaIter<'_> { ViaIter(StreamCursor::new(input)) }
+    #[doc = "Transactionally formats or appends a [`ViaHop`] onto an optional existing `Via` value."] #[inline] pub fn append_via<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ViaHop<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, parse_via, |s| { hop.encode(s)?; Ok(()) }) }
 }

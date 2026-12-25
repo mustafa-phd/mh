@@ -9,8 +9,8 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, is_nonzero16, read_le_u16, read_le_u32, read_le_u64, sink::write_atomic,
-    split_byte_swar, tchar_name_valid, trim_ows, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, eq_ascii_7, eq_ascii_8, impl_error_display, is_all_vchar_sp, read_le_u16, read_le_u32, read_le_u64, scan_all_16, sink::write_atomic, split_byte_swar,
+    tchar_name_valid, trim_ows, write_i64_sink, ByteSink, SinkOverflow, StreamCursor, TE_TOKEN_CHARS,
 };
 
 compact_items! {
@@ -24,7 +24,7 @@ compact_items! {
     doc_enum! { /// Parsed `SameSite` attribute value from a `Set-Cookie` response header.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum SameSite { Strict => "`SameSite=Strict`."; Lax => "`SameSite=Lax`."; None => "`SameSite=None`."; } }
     /// Zero-copy iterator over RFC 6265 §4.2.1 `Cookie` request header `(name, value)` pairs.
-    #[derive(Clone, Debug)] pub struct CookieIter<'a> { rest: &'a [u8], started: bool, done: bool }
+    #[derive(Clone, Debug)] pub struct CookieIter<'a>(StreamCursor<'a>);
     /// Zero-copy parsed RFC 6265 §4.1.1 `Set-Cookie` response header.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct SetCookie<'a> {
         #[doc = "Cookie name (validated RFC 9110 `tchar` token)."] pub name: &'a [u8],
@@ -45,7 +45,6 @@ compact_items! {
         InsecurePrefix => "cookie prefix violates RFC 6265bis security invariants", SameSiteNoneWithoutSecure => "SameSite=None requires Secure attribute", Overflow => "cookie sink overflow",
     });
     impl From<SinkOverflow> for CookieError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
-    #[inline(always)] fn split_semi(s: &[u8]) -> (&[u8], Option<&[u8]>) { split_byte_swar(s, b';') }
     #[inline(always)] fn bad_cookie_octet16(c: &[u8; 16]) -> [u8; 16] {
         let mut r = [0u8; 16];
         for i in 0..16 { let b = c[i]; r[i] = b.wrapping_sub(0x21).saturating_sub(0x5d) | u8::from(b == b'"') | u8::from(b == b',') | u8::from(b == b';') | u8::from(b == b'\\'); }
@@ -56,12 +55,8 @@ compact_items! {
     }
     #[inline(always)] fn is_cookie_octets(s: &[u8]) -> bool {
         let l = s.len();
-        if l >= 16 {
-            let (mut acc, (chunks, _)) = ([0u8; 16], s.as_chunks::<16>());
-            for ch in chunks { let bad = bad_cookie_octet16(ch); for i in 0..16 { acc[i] |= bad[i]; } }
-            let tail = bad_cookie_octet16(chunk16(s, l - 16)); for i in 0..16 { acc[i] |= tail[i]; }
-            !is_nonzero16(acc)
-        } else if l >= 8 { (swar_bad_cookie8(read_le_u64(s, 0)) | swar_bad_cookie8(read_le_u64(s, l - 8))) == 0 }
+        if l >= 16 { scan_all_16(s, bad_cookie_octet16) }
+        else if l >= 8 { (swar_bad_cookie8(read_le_u64(s, 0)) | swar_bad_cookie8(read_le_u64(s, l - 8))) == 0 }
         else { s.iter().all(|&b| COOKIE_BYTE_LUT[b as usize]) }
     }
     #[inline(always)] fn is_valid_cookie_value(val: &[u8]) -> bool {
@@ -80,29 +75,19 @@ compact_items! {
     }
     impl<'a> CookieIter<'a> {
         /// Creates a [`CookieIter`] over a raw `Cookie` header field value.
-        #[inline] pub const fn new(header: &'a [u8]) -> Self { Self { rest: header, started: false, done: false } }
+        #[inline] pub const fn new(header: &'a [u8]) -> Self { Self(StreamCursor::new(header)) }
     }
     impl<'a> Iterator for CookieIter<'a> {
         type Item = Result<(&'a [u8], &'a [u8]), CookieError>;
         #[inline] fn next(&mut self) -> Option<Self::Item> {
-            if self.done { return None; }
-            if !self.started { self.started = true; self.rest = trim_ows(self.rest); if self.rest.is_empty() { self.done = true; return None; } }
-            let (seg, next_rest) = split_semi(self.rest);
-            match next_rest { Some(r) => self.rest = r, None => self.done = true }
-            match parse_cookie_pair(trim_ows(seg)) { Ok(pair) => Some(Ok(pair)), Err(e) => { self.done = true; Some(Err(e)) } }
+            self.0.step(None, |r| { let (seg, nx) = split_byte_swar(r, b';'); Ok((parse_cookie_pair(trim_ows(seg))?, nx)) })
         }
     }
     impl core::iter::FusedIterator for CookieIter<'_> {}
     /// Parses an RFC 6265 §4.2.1 `Cookie` request header value into a zero-copy [`CookieIter`].
     #[inline] pub const fn parse_cookies(header: &[u8]) -> CookieIter<'_> { CookieIter::new(header) }
     #[inline(always)] fn is_valid_av(val: &[u8]) -> bool { !val.is_empty() && is_all_vchar_sp(val) }
-    #[inline(always)] fn is_valid_av_no_semi(val: &[u8]) -> bool { is_valid_av(val) && split_semi(val).1.is_none() }
-    #[inline(always)] fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Result<(), SinkOverflow> {
-        let (mut buf, mut u, mut i) = ([0u8; 20], v.unsigned_abs(), 20usize);
-        loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
-        if v < 0 { i -= 1; buf[i] = b'-'; }
-        out.try_extend_from_slice(&buf[i..])
-    }
+    #[inline(always)] fn is_valid_av_no_semi(val: &[u8]) -> bool { is_valid_av(val) && split_byte_swar(val, b';').1.is_none() }
     #[inline(always)] fn parse_max_age(val: &[u8]) -> Result<i64, CookieError> {
         let (neg, digits) = if let Some(d) = val.strip_prefix(b"-") { (true, d) } else { (false, val) };
         ensure!(!digits.is_empty(), CookieError::InvalidAttribute);
@@ -158,11 +143,11 @@ compact_items! {
         #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, sink: &mut S) -> Result<usize, CookieError> { self.write_to(sink) }
         /// Parses a single RFC 6265 §4.1.1 `Set-Cookie` header value with O(1) attribute dispatch.
         pub fn parse(header: &'a [u8]) -> Result<Self, CookieError> {
-            let (pair_raw, mut rest) = split_semi(trim_ows(header));
+            let (pair_raw, mut rest) = split_byte_swar(trim_ows(header), b';');
             let (name, value) = parse_cookie_pair(trim_ows(pair_raw))?;
             let mut sc = Self::new(name, value);
             while let Some(rem) = rest {
-                let (attr_raw, next_rem) = split_semi(rem); rest = next_rem;
+                let (attr_raw, next_rem) = split_byte_swar(rem, b';'); rest = next_rem;
                 let attr = trim_ows(attr_raw); bail_if!(attr.is_empty(), CookieError::InvalidAttribute);
                 let (aname, aval) = match attr.iter().position(|&b| b == b'=') { Some(eq) => (trim_ows(&attr[..eq]), Some(trim_ows(&attr[eq + 1..]))), None => (attr, None) };
                 bail_if!(aname.is_empty(), CookieError::InvalidAttribute);

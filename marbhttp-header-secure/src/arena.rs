@@ -112,7 +112,7 @@ compact_items! {
             if self.heap_buf.is_empty() {
                 let start = self.inline_buf_len;
                 if start + len <= FIELD_BLOCK_INLINE_BUF {
-                    if len <= 32 { copy_short_inline(&mut self.inline_buf[start..start + len], bytes); } else { self.inline_buf[start..start + len].copy_from_slice(bytes); }
+                    copy_short_inline(&mut self.inline_buf[start..start + len], bytes);
                     self.inline_buf_len = start + len; return Span { off: start as u32, len: len as u32 };
                 }
             }
@@ -178,8 +178,8 @@ compact_items! {
             let (nl, vl, start, i) = (name.len(), value.len(), self.inline_buf_len, self.inline_hdr_len);
             if (self.heap_buf.len() | self.heap_headers.len()) == 0 && let Some(total) = nl.checked_add(vl) && start + total <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
                 let voff = start + nl;
-                if nl <= 32 { copy_short_inline(&mut self.inline_buf[start..voff], name); } else { self.inline_buf[start..voff].copy_from_slice(name); }
-                if vl <= 32 { copy_short_inline(&mut self.inline_buf[voff..start + total], value); } else { self.inline_buf[voff..start + total].copy_from_slice(value); }
+                copy_short_inline(&mut self.inline_buf[start..voff], name);
+                copy_short_inline(&mut self.inline_buf[voff..start + total], value);
                 (self.inline_buf_len, self.inline_hdr_len) = (start + total, i + 1);
                 self.inline_headers[i] = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: voff as u32, len: vl as u32 } };
                 return;
@@ -201,10 +201,7 @@ compact_items! {
             let (i, start) = (self.inline_hdr_len, self.inline_buf_len);
             if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < 16 {
                 copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len);
-                (self.inline_buf_len, self.inline_hdr_len) = (start + len, i + 1);
-                self.inline_headers[i] = Header { name: Span { off: start as u32, len: name_len as u32 }, value: Span { off: (start + name_len) as u32, len: (len - name_len) as u32 } };
-                self.inline_prov_packed |= PROV_PACK[(flags & 0x0F) as usize] << i;
-                return;
+                self.commit_inline_pair(start, len, name_len, i, flags & 0x0F); return;
             }
             self.push_packed_pair_padded(src_padded, src_off, len, name_len, flags);
         }
@@ -386,9 +383,7 @@ compact_items! {
         #[inline] pub fn insert_packed(&mut self, pair: &[u8], name_len: usize, meta: M, clear_on_oversize: bool) -> Option<u64> {
             let (add, val_len) = (pair.len(), pair.len() - name_len);
             let (off, entry_size) = self.prepare_insert(name_len, val_len, clear_on_oversize)?;
-            if add <= 32 { copy_short_inline(&mut self.buf[off..off + add], pair); }
-            else if add <= 64 { self.buf[off..off + 32].copy_from_slice(&pair[..32]); self.buf[off + add - 32..off + add].copy_from_slice(&pair[add - 32..]); }
-            else { self.buf[off..off + add].copy_from_slice(pair); }
+            copy_short_inline(&mut self.buf[off..off + add], pair);
             self.data_len = off + add; Some(self.push_entry(off as u32, name_len, val_len, entry_size, meta))
         }
         /// Inserts `(name, value)` with `meta`, evicting oldest entries as needed.
@@ -455,168 +450,126 @@ compact_items! {
     #[inline(always)] const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize {
         let r = ((key ^ seed) as u128).wrapping_mul(seed as u128); (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask
     }
-    #[inline(always)] fn find_key_slot(keys: &[u64], seed: u64, key: u64) -> Option<usize> {
-        if keys.is_empty() { return None; }
-        let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1));
-        loop { let k = keys[i]; if k == key { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; }
-    }
-    #[inline(always)] fn probe_insert_slot(keys: &[u64], len: usize, seed: u64, key: u64) -> Option<(usize, bool)> {
-        if keys.is_empty() { return None; }
-        let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1));
-        loop {
-            let k = keys[i];
-            if k == key { return Some((i, true)); }
-            if k == INTMAP_EMPTY { return ((len + 1) * 4 <= keys.len() * 3).then_some((i, false)); }
-            i = (i + 1) & mask;
-        }
-    }
     #[inline(always)] fn find_empty_slot(keys: &[u64], seed: u64, key: u64) -> usize {
         let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1));
         while keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
         i
     }
-    #[inline(always)] fn backward_shift_delete<V>(keys: &mut [u64], mut vals: Option<&mut [Option<V>]>, seed: u64, i: usize) {
-        let (mask, mut hole, mut cur) = (keys.len() - 1, i, (i + 1) & (keys.len() - 1));
-        keys[i] = INTMAP_EMPTY;
-        while keys[cur] != INTMAP_EMPTY {
-            let k = keys[cur]; let home = int_bucket(k, seed, mask);
-            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
-                (keys[hole], keys[cur]) = (k, INTMAP_EMPTY);
-                if let Some(vs) = vals.as_deref_mut() { vs[hole] = vs[cur].take(); }
-                hole = cur;
+    #[derive(Clone, Debug, Default)] struct KeyTable { keys: Vec<u64>, len: usize, seed: u64 }
+    impl KeyTable {
+        #[inline(always)] const fn new() -> Self { Self { keys: Vec::new(), len: 0, seed: 0 } }
+        #[inline(always)] const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), len: 0, seed: splitmix64(seed) | 1 } }
+        #[inline(always)] fn find(&self, key: u64) -> Option<usize> {
+            if self.keys.is_empty() { return None; }
+            let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1));
+            loop { let k = self.keys[i]; if k == key { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; }
+        }
+        #[inline(always)] fn probe_insert(&self, key: u64) -> Option<(usize, bool)> {
+            if self.keys.is_empty() { return None; }
+            let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1));
+            loop {
+                let k = self.keys[i];
+                if k == key { return Some((i, true)); }
+                if k == INTMAP_EMPTY { return ((self.len + 1) * 4 <= self.keys.len() * 3).then_some((i, false)); }
+                i = (i + 1) & mask;
             }
-            cur = (cur + 1) & mask;
+        }
+        #[inline(always)] fn rehash_keys(&mut self, mut on_move: impl FnMut(usize, usize)) {
+            if self.seed == 0 { self.seed = next_intmap_seed(); }
+            let mut next_keys = vec![INTMAP_EMPTY; (self.keys.len() * 2).max(16)];
+            for (old_i, &k) in self.keys.iter().enumerate() { if k != INTMAP_EMPTY { let new_i = find_empty_slot(&next_keys, self.seed, k); next_keys[new_i] = k; on_move(old_i, new_i); } }
+            self.keys = next_keys;
+        }
+        #[inline(always)] fn delete_at(&mut self, i: usize, mut on_shift: impl FnMut(usize, usize)) {
+            let (mask, mut hole, mut cur) = (self.keys.len() - 1, i, (i + 1) & (self.keys.len() - 1));
+            (self.keys[i], self.len) = (INTMAP_EMPTY, self.len - 1);
+            while self.keys[cur] != INTMAP_EMPTY {
+                let k = self.keys[cur]; let home = int_bucket(k, self.seed, mask);
+                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) { (self.keys[hole], self.keys[cur]) = (k, INTMAP_EMPTY); on_shift(hole, cur); hole = cur; }
+                cur = (cur + 1) & mask;
+            }
         }
     }
     /// Lazily allocated O(1) open-addressed integer map keyed by `u64` (per-instance keyed hashing, cache-line-compact key array, backward-shift deletion, zero tombstones).
-    #[derive(Clone, Debug)] pub struct IntMap<V> { keys: Vec<u64>, vals: Vec<Option<V>>, max_val: Option<Box<V>>, len: usize, seed: u64 }
+    #[derive(Clone, Debug)] pub struct IntMap<V> { table: KeyTable, vals: Vec<Option<V>>, max_val: Option<Box<V>> }
     impl<V> Default for IntMap<V> { #[inline] fn default() -> Self { Self::new() } }
     impl<V> IntMap<V> {
-        /// Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert; keyed per instance on first allocation).
-        #[inline(always)] pub const fn new() -> Self { Self { keys: Vec::new(), vals: Vec::new(), max_val: None, len: 0, seed: 0 } }
-        /// Creates an empty, lazily allocated [`IntMap`] with an explicit deterministic `seed`.
-        #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), vals: Vec::new(), max_val: None, len: 0, seed: splitmix64(seed) | 1 } }
-        /// Returns the number of entries stored in this map.
-        #[inline(always)] pub const fn len(&self) -> usize { self.len }
-        /// Returns `true` if this map contains no entries.
-        #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
-        /// Returns the allocated hash-table slot capacity.
-        #[inline(always)] pub fn capacity(&self) -> usize { self.keys.len() }
-        /// Clears all entries while retaining backing slot capacity.
-        #[inline] pub fn clear(&mut self) {
-            if self.len > 0 { for (k, v) in self.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } (self.max_val, self.len) = (None, 0); }
+        #[doc = "Creates an empty, lazily allocated [`IntMap`] (zero heap allocation until first insert; keyed per instance on first allocation)."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), vals: Vec::new(), max_val: None } }
+        #[doc = "Creates an empty, lazily allocated [`IntMap`] with an explicit deterministic `seed`."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), vals: Vec::new(), max_val: None } }
+        #[doc = "Returns the number of entries stored in this map."] #[inline(always)] pub const fn len(&self) -> usize { self.table.len }
+        #[doc = "Returns `true` if this map contains no entries."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.table.len == 0 }
+        #[doc = "Returns the allocated hash-table slot capacity."] #[inline(always)] pub fn capacity(&self) -> usize { self.table.keys.len() }
+        #[doc = "Clears all entries while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) {
+            if self.table.len > 0 { for (k, v) in self.table.keys.iter_mut().zip(&mut self.vals) { if *k != INTMAP_EMPTY { (*k, *v) = (INTMAP_EMPTY, None); } } (self.max_val, self.table.len) = (None, 0); }
         }
         #[cold] #[inline(never)] fn get_max(&self) -> Option<&V> { self.max_val.as_deref() }
         #[cold] #[inline(never)] fn get_mut_max(&mut self) -> Option<&mut V> { self.max_val.as_deref_mut() }
-        #[cold] #[inline(never)] fn insert_max(&mut self, value: V) -> Option<V> {
-            match &mut self.max_val { Some(b) => Some(core::mem::replace(b, value)), None => { (self.max_val, self.len) = (Some(Box::new(value)), self.len + 1); None } }
+        #[cold] #[inline(never)] fn insert_max(&mut self, value: V) -> Option<V> { match &mut self.max_val { Some(b) => Some(core::mem::replace(b, value)), None => { (self.max_val, self.table.len) = (Some(Box::new(value)), self.table.len + 1); None } } }
+        #[cold] #[inline(never)] fn remove_max(&mut self) -> Option<V> { let prev = self.max_val.take().map(|b| *b); if prev.is_some() { self.table.len -= 1; } prev }
+        #[doc = "Returns a shared reference to the value for `key`, if present."] #[inline(always)] pub fn get(&self, key: u64) -> Option<&V> {
+            if self.table.len == 0 { None } else if key == INTMAP_EMPTY { self.get_max() } else { self.table.find(key).and_then(|i| self.vals.get(i)?.as_ref()) }
         }
-        #[cold] #[inline(never)] fn remove_max(&mut self) -> Option<V> { let prev = self.max_val.take().map(|b| *b); if prev.is_some() { self.len -= 1; } prev }
-        /// Returns a shared reference to the value for `key`, if present.
-        #[inline(always)] pub fn get(&self, key: u64) -> Option<&V> {
-            if self.len == 0 { return None; }
-            if key == INTMAP_EMPTY { return self.get_max(); }
-            find_key_slot(&self.keys, self.seed, key).and_then(|i| self.vals.get(i)?.as_ref())
+        #[doc = "Returns `true` if `key` is present in this map."] #[inline(always)] pub fn contains_key(&self, key: u64) -> bool {
+            if self.table.len == 0 { false } else if key == INTMAP_EMPTY { self.max_val.is_some() } else { self.table.find(key).is_some() }
         }
-        /// Returns `true` if `key` is present in this map.
-        #[inline(always)] pub fn contains_key(&self, key: u64) -> bool {
-            if self.len == 0 { return false; }
-            if key == INTMAP_EMPTY { return self.max_val.is_some(); }
-            find_key_slot(&self.keys, self.seed, key).is_some()
-        }
-        /// Returns a mutable reference to the value for `key`, if present.
-        #[inline(always)] pub fn get_mut(&mut self, key: u64) -> Option<&mut V> {
-            if self.len == 0 { return None; }
-            if key == INTMAP_EMPTY { return self.get_mut_max(); }
-            let i = find_key_slot(&self.keys, self.seed, key)?; self.vals.get_mut(i)?.as_mut()
+        #[doc = "Returns a mutable reference to the value for `key`, if present."] #[inline(always)] pub fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+            if self.table.len == 0 { None } else if key == INTMAP_EMPTY { self.get_mut_max() } else { let i = self.table.find(key)?; self.vals.get_mut(i)?.as_mut() }
         }
         #[cold] #[inline(never)] fn grow(&mut self) {
-            if self.seed == 0 { self.seed = next_intmap_seed(); }
-            let new_cap = (self.keys.len() * 2).max(16);
-            let (mut next_keys, mut next_vals) = (vec![INTMAP_EMPTY; new_cap], Vec::with_capacity(new_cap));
-            next_vals.resize_with(new_cap, || None);
-            for (k, v) in self.keys.drain(..).zip(self.vals.drain(..)) {
-                if k != INTMAP_EMPTY { let i = find_empty_slot(&next_keys, self.seed, k); (next_keys[i], next_vals[i]) = (k, v); }
-            }
-            (self.keys, self.vals) = (next_keys, next_vals);
+            let new_cap = (self.table.keys.len() * 2).max(16);
+            let mut next_vals = Vec::with_capacity(new_cap); next_vals.resize_with(new_cap, || None);
+            let old_vals = &mut self.vals; self.table.rehash_keys(|old_i, new_i| next_vals[new_i] = old_vals[old_i].take()); self.vals = next_vals;
         }
         #[inline(always)] fn find_or_prepare_slot(&mut self, key: u64) -> (usize, bool) {
-            if let Some(found) = probe_insert_slot(&self.keys, self.len, self.seed, key) { return found; }
-            self.grow(); (find_empty_slot(&self.keys, self.seed, key), false)
+            if let Some(found) = self.table.probe_insert(key) { return found; }
+            self.grow(); (find_empty_slot(&self.table.keys, self.table.seed, key), false)
         }
-        /// Inserts `(key, value)`, returning the previous value if `key` was already present.
-        #[inline] pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
+        #[doc = "Inserts `(key, value)`, returning the previous value if `key` was already present."] #[inline] pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
             if key == INTMAP_EMPTY { return self.insert_max(value); }
             let (i, existed) = self.find_or_prepare_slot(key);
             if existed { return self.vals[i].replace(value); }
-            (self.keys[i], self.vals[i], self.len) = (key, Some(value), self.len + 1); None
+            (self.table.keys[i], self.vals[i], self.table.len) = (key, Some(value), self.table.len + 1); None
         }
-        /// Returns a mutable reference to the entry for `key`, inserting `f()` if absent.
-        #[inline] pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
-            if key == INTMAP_EMPTY { if self.max_val.is_none() { (self.max_val, self.len) = (Some(Box::new(f())), self.len + 1); } return self.max_val.as_deref_mut().unwrap(); }
+        #[doc = "Returns a mutable reference to the entry for `key`, inserting `f()` if absent."] #[inline] pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: u64, f: F) -> &mut V {
+            if key == INTMAP_EMPTY { if self.max_val.is_none() { (self.max_val, self.table.len) = (Some(Box::new(f())), self.table.len + 1); } return self.max_val.as_deref_mut().unwrap(); }
             let (i, existed) = self.find_or_prepare_slot(key);
-            if !existed { (self.keys[i], self.vals[i], self.len) = (key, Some(f()), self.len + 1); }
+            if !existed { (self.table.keys[i], self.vals[i], self.table.len) = (key, Some(f()), self.table.len + 1); }
             self.vals[i].as_mut().unwrap()
         }
-        /// Removes `key` using backward-shift deletion (zero tombstones), returning its value if present.
-        #[inline] pub fn remove(&mut self, key: u64) -> Option<V> {
+        #[doc = "Removes `key` using backward-shift deletion (zero tombstones), returning its value if present."] #[inline] pub fn remove(&mut self, key: u64) -> Option<V> {
             if key == INTMAP_EMPTY { return self.remove_max(); }
-            let i = find_key_slot(&self.keys, self.seed, key)?;
-            let removed = self.vals[i].take(); self.len -= 1;
-            backward_shift_delete(&mut self.keys, Some(&mut self.vals), self.seed, i);
-            removed
+            let i = self.table.find(key)?; let (removed, vals) = (self.vals[i].take(), &mut self.vals);
+            self.table.delete_at(i, |dst, src| vals[dst] = vals[src].take()); removed
         }
-        /// Visits every `(key, &mut value)` entry in arbitrary order.
-        #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) { let _ = self.try_for_each_mut::<core::convert::Infallible>(|k, v| { f(k, v); Ok(()) }); }
-        /// Fallibly visits every `(key, &mut value)` entry in arbitrary order.
-        #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> {
+        #[doc = "Visits every `(key, &mut value)` entry in arbitrary order."] #[inline] pub fn for_each_mut(&mut self, mut f: impl FnMut(u64, &mut V)) { let _ = self.try_for_each_mut::<core::convert::Infallible>(|k, v| { f(k, v); Ok(()) }); }
+        #[doc = "Fallibly visits every `(key, &mut value)` entry in arbitrary order."] #[inline] pub fn try_for_each_mut<E>(&mut self, mut f: impl FnMut(u64, &mut V) -> Result<(), E>) -> Result<(), E> {
             if let Some(v) = self.max_val.as_deref_mut() { f(INTMAP_EMPTY, v)?; }
-            for (&k, v) in self.keys.iter().zip(&mut self.vals) { if k != INTMAP_EMPTY && let Some(val) = v.as_mut() { f(k, val)?; } }
+            for (&k, v) in self.table.keys.iter().zip(&mut self.vals) { if k != INTMAP_EMPTY && let Some(val) = v.as_mut() { f(k, val)?; } }
             Ok(())
         }
     }
     /// Lazily allocated O(1) open-addressed integer set keyed by `u64`.
-    #[derive(Clone, Debug, Default)] pub struct IntSet { keys: Vec<u64>, has_max: bool, len: usize, seed: u64 }
+    #[derive(Clone, Debug, Default)] pub struct IntSet { table: KeyTable, has_max: bool }
     impl IntSet {
-        /// Creates an empty [`IntSet`].
-        #[inline(always)] pub const fn new() -> Self { Self { keys: Vec::new(), has_max: false, len: 0, seed: 0 } }
-        /// Creates an empty [`IntSet`] with an explicit deterministic `seed`.
-        #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), has_max: false, len: 0, seed: splitmix64(seed) | 1 } }
-        /// Returns the number of keys in this set.
-        #[inline(always)] pub const fn len(&self) -> usize { self.len }
-        /// Returns `true` if this set is empty.
-        #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
-        /// Returns the allocated hash-table slot capacity.
-        #[inline(always)] pub fn capacity(&self) -> usize { self.keys.len() }
-        /// Clears all keys while retaining backing slot capacity.
-        #[inline] pub fn clear(&mut self) { if self.len > 0 { self.keys.fill(INTMAP_EMPTY); (self.has_max, self.len) = (false, 0); } }
-        /// Returns `true` if `key` is in this set.
-        #[inline(always)] pub fn contains(&self, key: u64) -> bool {
-            if self.len == 0 { return false; }
-            if key == INTMAP_EMPTY { return self.has_max; }
-            find_key_slot(&self.keys, self.seed, key).is_some()
+        #[doc = "Creates an empty [`IntSet`]."] #[inline(always)] pub const fn new() -> Self { Self { table: KeyTable::new(), has_max: false } }
+        #[doc = "Creates an empty [`IntSet`] with an explicit deterministic `seed`."] #[inline(always)] pub const fn with_seed(seed: u64) -> Self { Self { table: KeyTable::with_seed(seed), has_max: false } }
+        #[doc = "Returns the number of keys in this set."] #[inline(always)] pub const fn len(&self) -> usize { self.table.len }
+        #[doc = "Returns `true` if this set is empty."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.table.len == 0 }
+        #[doc = "Returns the allocated hash-table slot capacity."] #[inline(always)] pub fn capacity(&self) -> usize { self.table.keys.len() }
+        #[doc = "Clears all keys while retaining backing slot capacity."] #[inline] pub fn clear(&mut self) { if self.table.len > 0 { self.table.keys.fill(INTMAP_EMPTY); (self.has_max, self.table.len) = (false, 0); } }
+        #[doc = "Returns `true` if `key` is in this set."] #[inline(always)] pub fn contains(&self, key: u64) -> bool {
+            if self.table.len == 0 { false } else if key == INTMAP_EMPTY { self.has_max } else { self.table.find(key).is_some() }
         }
-        #[cold] #[inline(never)] fn grow(&mut self) {
-            if self.seed == 0 { self.seed = next_intmap_seed(); }
-            let mut next_keys = vec![INTMAP_EMPTY; (self.keys.len() * 2).max(16)];
-            for &k in &self.keys { if k != INTMAP_EMPTY { let i = find_empty_slot(&next_keys, self.seed, k); next_keys[i] = k; } }
-            self.keys = next_keys;
+        #[cold] #[inline(never)] fn grow(&mut self) { self.table.rehash_keys(|_, _| {}); }
+        #[doc = "Inserts `key`, returning `true` if it was newly added."] #[inline] pub fn insert(&mut self, key: u64) -> bool {
+            if key == INTMAP_EMPTY { if self.has_max { return false; } (self.has_max, self.table.len) = (true, self.table.len + 1); return true; }
+            let i = match self.table.probe_insert(key) { Some((_, true)) => return false, Some((slot, false)) => slot, None => { self.grow(); find_empty_slot(&self.table.keys, self.table.seed, key) } };
+            (self.table.keys[i], self.table.len) = (key, self.table.len + 1); true
         }
-        /// Inserts `key`, returning `true` if it was newly added.
-        #[inline] pub fn insert(&mut self, key: u64) -> bool {
-            if key == INTMAP_EMPTY { if self.has_max { return false; } (self.has_max, self.len) = (true, self.len + 1); return true; }
-            let i = match probe_insert_slot(&self.keys, self.len, self.seed, key) {
-                Some((_, true)) => return false,
-                Some((slot, false)) => slot,
-                None => { self.grow(); find_empty_slot(&self.keys, self.seed, key) }
-            };
-            (self.keys[i], self.len) = (key, self.len + 1); true
-        }
-        /// Removes `key`, returning `true` if it was present.
-        #[inline] pub fn remove(&mut self, key: u64) -> bool {
-            if key == INTMAP_EMPTY { if !self.has_max { return false; } (self.has_max, self.len) = (false, self.len - 1); return true; }
-            let Some(i) = find_key_slot(&self.keys, self.seed, key) else { return false };
-            self.len -= 1; backward_shift_delete::<()>(&mut self.keys, None, self.seed, i); true
+        #[doc = "Removes `key`, returning `true` if it was present."] #[inline] pub fn remove(&mut self, key: u64) -> bool {
+            if key == INTMAP_EMPTY { if !self.has_max { return false; } (self.has_max, self.table.len) = (false, self.table.len - 1); return true; }
+            let Some(i) = self.table.find(key) else { return false };
+            self.table.delete_at(i, |_, _| {}); true
         }
     }
     /// Key/link handle representation for zero-overhead intrusive doubly-linked lists (`u32` uses `u32::MAX` sentinel; `u64` uses `Option<u64>`).
