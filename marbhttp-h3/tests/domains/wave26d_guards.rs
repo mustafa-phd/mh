@@ -1,12 +1,7 @@
-marbhttp_header_secure::compact_items! {
-#[path = "common/settings.rs"]
-mod settings;
-}
-
+use crate::settings::mk_settings;
 use core::{fmt::Debug, hash::Hash};
 use marbhttp_h3::*;
 use marbhttp_header_secure::{SecureConfig, SecureError};
-use settings::mk_settings;
 
 #[test]
 fn wave26d_outbound_request_validation_delegation_parity() {

@@ -1,13 +1,5 @@
 marbhttp_header_secure::compact_items! {
-#[path = "common/bidi.rs"]
-mod bidi;
-mod common;
-#[path = "common/frame.rs"]
-mod frame;
-#[path = "common/settings.rs"]
-mod settings;
-#[path = "common/uni.rs"]
-mod uni;
+use crate::{bidi, common, frame, settings, uni};
 }
 
 use common::MockTransport;

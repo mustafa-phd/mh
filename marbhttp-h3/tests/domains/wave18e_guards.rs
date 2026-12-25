@@ -1,5 +1,4 @@
-extern crate alloc;
-marbhttp_header_secure::compact_items! { mod common; #[path = "common/hdrs.rs"] mod hdrs; use alloc::{vec, vec::Vec}; use common::MockTransport; use hdrs::mk_hdrs as encode_headers_frame; use marbhttp_h3::{encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Connection, H3Error, H3Event, H3Frame, H3Role, H3SettingId, H3SettingsIter, H3TransportDriver, TransportEvent}; }
+marbhttp_header_secure::compact_items! { use crate::{common, hdrs}; use alloc::{vec, vec::Vec}; use common::MockTransport; use hdrs::mk_hdrs as encode_headers_frame; use marbhttp_h3::{encode_h3_frame, encode_webtransport_bidi_header, parse_h3_frame, H3Config, H3Connection, H3Error, H3Event, H3Frame, H3Role, H3SettingId, H3SettingsIter, H3TransportDriver, TransportEvent}; }
 
 fn ignore_ev(_: H3Event<'_>, _: &H3Connection) {}
 

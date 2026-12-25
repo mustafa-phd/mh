@@ -1,4 +1,4 @@
-marbhttp_header_secure::compact_items! { mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/hdrs.rs"] mod hdrs; use bidi::bidi_stream; use common::MockTransport; use hdrs::mk_hdrs as mk_headers_frame; use marbhttp_h3::*; }
+marbhttp_header_secure::compact_items! { use crate::{bidi, common, hdrs}; use bidi::bidi_stream; use common::MockTransport; use hdrs::mk_hdrs as mk_headers_frame; use marbhttp_h3::*; }
 
 #[test]
 fn a0016f45_server_head_responses_allow_content_length_without_body() {

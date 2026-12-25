@@ -1,5 +1,5 @@
 marbhttp_header_secure::compact_items! {
-mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/hdrs.rs"] mod hdrs;
+use crate::{bidi, common, hdrs};
 use bidi::bidi_stream; use common::MockTransport as MemTransport; use hdrs::mk_hdrs as encode_headers_frame;
 use marbhttp_h3::{decode_varint, encode_capsule, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2};
 use marbhttp_header_secure::SecureConfig;

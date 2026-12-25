@@ -16,13 +16,37 @@ compact_items! {
             if self.order.len() > cap.saturating_mul(2) { let cb = self.contiguous_below; self.order.retain(|&x| x >= cb && self.above.contains(x)); }
         }
     }
-    #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) headers_received: bool, pub(crate) awaiting_final_response: bool, pub(crate) trailers_received: bool, pub(crate) informational_count: u32, pub(crate) body: BodyTracker }
-    #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState { pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>, pub(crate) max_received_push_id_plus1: u64, pub(crate) promised_pushes: BoundedPushIdSet, pub(crate) cancelled_pushes: BoundedPushIdSet, pub(crate) opened_push_ids: BoundedPushIdSet, pub(crate) push_streams: IntMap<PushStreamState>, pub(crate) push_id_to_stream: IntMap<u64>, pub(crate) push_priorities: PriorityTable, pub(crate) wt_sessions: IntSet, pub(crate) wt_pending_client_sessions: IntSet, pub(crate) wt_draining_sessions: IntSet, pub(crate) wt_capsule_readers: IntMap<CapsuleReader>, pub(crate) wt_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64>, pub(crate) custom_settings: Vec<H3Setting>, pub(crate) unknown_peer_settings: Vec<H3Setting> }
-    impl ExtConnState { #[inline] pub(crate) fn close_wt_session(&mut self, session_id: u64) { self.wt_sessions.remove(session_id); self.wt_pending_client_sessions.remove(session_id); self.wt_draining_sessions.remove(session_id); self.wt_capsule_readers.remove(session_id); } }
-    pub(crate) const ST_TRAILERS_RECV: u8 = 1; pub(crate) const ST_TRAILERS_PEND: u8 = 2; pub(crate) const ST_AWAIT_FINAL: u8 = 4; pub(crate) const ST_CONNECT: u8 = 8;
+    #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) headers_received: bool, pub(crate) awaiting_final_response: bool, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) informational_count: u32, pub(crate) body: BodyTracker }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedPushMeta { pub(crate) push_id: u64, pub(crate) fin: bool, pub(crate) is_trailers: bool }
+    #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState { pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>, pub(crate) max_received_push_id_plus1: u64, pub(crate) promised_pushes: BoundedPushIdSet, pub(crate) cancelled_pushes: BoundedPushIdSet, pub(crate) opened_push_ids: BoundedPushIdSet, pub(crate) push_streams: IntMap<PushStreamState>, pub(crate) push_id_to_stream: IntMap<u64>, pub(crate) blocked_push_meta: IntMap<VecDeque<BlockedPushMeta>>, pub(crate) push_priorities: PriorityTable, pub(crate) wt_sessions: IntSet, pub(crate) wt_pending_client_sessions: IntSet, pub(crate) ext_connect_pending: IntSet, pub(crate) wt_draining_sessions: IntSet, pub(crate) capsule_readers: IntMap<CapsuleReader>, pub(crate) wt_uni_streams: IntMap<u64>, pub(crate) wt_out_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64>, pub(crate) wt_session_children: IntMap<Vec<u64>>, pub(crate) wt_aborted_children: Vec<(u64, bool, bool)>, pub(crate) custom_settings: Vec<H3Setting>, pub(crate) unknown_peer_settings: Vec<H3Setting> }
+    impl ExtConnState {
+        #[inline] pub(crate) fn add_wt_child(&mut self, session_id: u64, child_id: u64) { let list = self.wt_session_children.get_or_insert_with(session_id, Vec::new); if !list.contains(&child_id) { list.push(child_id); } }
+        #[inline] pub(crate) fn remove_wt_child(&mut self, session_id: u64, child_id: u64) {
+            if let Some(list) = self.wt_session_children.get_mut(session_id) {
+                if let Some(pos) = list.iter().position(|&id| id == child_id) { list.swap_remove(pos); }
+                if list.is_empty() { self.wt_session_children.remove(session_id); }
+            }
+        }
+        #[inline] pub(crate) fn close_wt_session(&mut self, session_id: u64, in_fin_bit: u64, out_fin_bit: u64, max_aborted: usize) {
+            self.wt_sessions.remove(session_id); self.wt_pending_client_sessions.remove(session_id); self.wt_draining_sessions.remove(session_id); self.capsule_readers.remove(session_id);
+            if let Some(children) = self.wt_session_children.remove(session_id) {
+                for cid in children {
+                    let entry = if (cid & 0x02) != 0 {
+                        if self.wt_uni_streams.remove(cid).is_some() { Some((cid, false, true)) } else if self.wt_out_uni_streams.remove(cid).is_some() { Some((cid, true, false)) } else { None }
+                    } else if let Some(v) = self.wt_bidi_streams.remove(cid) {
+                        let (rw, sr) = ((v & out_fin_bit) == 0, (v & in_fin_bit) == 0);
+                        (rw || sr).then_some((cid, rw, sr))
+                    } else { None };
+                    if let Some(item) = entry && self.wt_aborted_children.len() < max_aborted { self.wt_aborted_children.push(item); }
+                }
+            }
+        }
+    }
+    pub(crate) const ST_TRAILERS_RECV: u8 = 1; pub(crate) const ST_TRAILERS_PEND: u8 = 2; pub(crate) const ST_AWAIT_FINAL: u8 = 4; pub(crate) const ST_CONNECT: u8 = 8; pub(crate) const ST_EXT_CONNECT: u8 = 16;
     #[derive(Clone, Copy, Debug)] pub(crate) struct RequestStreamState { pub(crate) body: BodyTracker, pub(crate) flags: u8, pub(crate) informational_count: u32 }
-    impl RequestStreamState { #[inline(always)] pub(crate) const fn new(body: BodyTracker, flags: u8, informational_count: u32) -> Self { Self { body, flags, informational_count } } #[inline(always)] pub(crate) const fn is_connect_tunnel(&self) -> bool { (self.flags & ST_CONNECT) != 0 } }
-    #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) is_trailers: bool }
+    impl RequestStreamState { #[inline(always)] pub(crate) const fn new(body: BodyTracker, flags: u8, informational_count: u32) -> Self { Self { body, flags, informational_count } } #[inline(always)] pub(crate) const fn is_connect_tunnel(&self) -> bool { (self.flags & ST_CONNECT) != 0 } #[inline(always)] pub(crate) const fn is_ext_connect(&self) -> bool { (self.flags & ST_EXT_CONNECT) != 0 } }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum BlockedKind { Headers, Trailers, PushPromise(u64) }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) kind: BlockedKind }
     #[derive(Clone, Debug, Default)] struct BlockedMetaQueue { queue: VecDeque<BlockedStreamMeta>, counted_unstarted: bool }
     #[derive(Clone, Copy, Debug)] struct PriorityEntry { prio: H3Priority, in_inactive: bool, link: IntrusiveLink<u64> }
     #[derive(Clone, Debug, Default)] pub(crate) struct PriorityTable { entries: IntMap<PriorityEntry>, inactive: IntrusiveList<u64> }
