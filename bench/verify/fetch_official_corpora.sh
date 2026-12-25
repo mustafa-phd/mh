@@ -334,6 +334,10 @@ main() {
 
     printf '[corpora] Summary: dir=%s fetched=%d cached=%d failed=%d\n' "$CORPORA_DIR" "$FETCHED" "$CACHED" "$FAILED"
     printf '[corpora] Run with: cargo run --release -p bench --bin rfc_conformance -- --corpora-dir %s\n' "$CORPORA_DIR"
+    if [[ "$FAILED" -gt 0 ]]; then
+        echo "[corpora] [ERROR] ${FAILED} corpus fetch(es) failed" >&2
+        exit 1
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
