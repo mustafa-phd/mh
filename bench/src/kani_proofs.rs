@@ -123,18 +123,44 @@ items! {
     pub fn check_cors_forwarded_auth_bounds(s: &[u8]) {
         if let Ok(ma) = marbhttp_header_secure::cors::parse_max_age(s) { let mut sink = ArraySink::<24>::new(); assert!(marbhttp_header_secure::cors::encode_max_age(ma, &mut sink).is_ok()); }
         if let Ok(c) = marbhttp_header_secure::cors::parse_allow_credentials(s) { assert!(c); }
-        let _ = (marbhttp_header_secure::forwarded::ForwardedElement::parse(s), marbhttp_header_secure::auth::parse_authorization(s));
+        if let Ok(fe) = marbhttp_header_secure::forwarded::ForwardedElement::parse(s) {
+            let mut sink = ArraySink::<32>::new();
+            if fe.encode(&mut sink).is_ok() { assert_eq!(marbhttp_header_secure::forwarded::ForwardedElement::parse(sink.as_slice()), Ok(fe)); }
+        }
+        if let Ok(cred) = marbhttp_header_secure::auth::parse_authorization(s) {
+            match cred {
+                marbhttp_header_secure::auth::Credentials::Basic(b) => assert!(!b.is_empty()),
+                marbhttp_header_secure::auth::Credentials::Bearer(t) => assert!(!t.is_empty()),
+                marbhttp_header_secure::auth::Credentials::Other { scheme, .. } => assert!(!scheme.is_empty()),
+                marbhttp_header_secure::auth::Credentials::Digest(_) => {}
+            }
+        }
     }
     pub fn check_priority_sfv_and_uri_norm_bounds(s: &[u8]) {
         if let Some(p) = marbhttp_header_secure::ExtensiblePriority::parse(s) { assert!(p.urgency <= 7); let mut sink = ArraySink::<16>::new(); assert!(p.encode(&mut sink).is_ok()); }
-        let _ = marbhttp_header_secure::sfv::parse_item(s); let (mut b1, mut b2) = ([0u8; 16], [0u8; 16]);
+        if let Ok(it) = marbhttp_header_secure::sfv::parse_item(s) && !matches!(it.bare, marbhttp_header_secure::sfv::BareItem::String(_)) {
+            let mut sink = ArraySink::<32>::new();
+            if it.encode(&mut sink).is_ok() { assert_eq!(marbhttp_header_secure::sfv::parse_item(sink.as_slice()).map(|x| x.bare), Ok(it.bare)); }
+        }
+        let (mut b1, mut b2) = ([0u8; 16], [0u8; 16]);
         let n = s.len().min(16);
         let (n1, n2) = (marbhttp_header::uri::normalize_path(&s[..n], &mut b1), marbhttp_header_secure::uri::normalize_path_slice(&s[..n], &mut b2));
         if s.starts_with(b"/") { assert_eq!(n1.as_ref().ok().map(|p| p.as_bytes()), n2.ok()); } else { assert!(n1.is_err()); }
     }
     pub fn check_binary_http_multipart_and_capsule_bounds(s: &[u8], expected: Option<u64>, max_bytes: u64, push_n: usize) {
-        if let Ok(mut bt) = marbhttp_header_secure::binary_http::BodyTracker::new(expected, max_bytes) { let _ = (bt.push(push_n), bt.finish()); }
-        let _ = (marbhttp_header_secure::binary_http::is_valid_strict_header_name(s), marbhttp_header_secure::binary_http::is_valid_strict_header_value(s), marbhttp_body::multipart::parse_content_disposition(s));
+        if let Ok(mut bt) = marbhttp_header_secure::binary_http::BodyTracker::new(expected, max_bytes) {
+            let pushed = bt.push(push_n);
+            let within = match expected { Some(cl) => (push_n as u64) <= cl, None => (push_n as u64) <= max_bytes };
+            assert_eq!(pushed.is_ok(), within);
+            let fin = bt.finish();
+            if pushed.is_ok() { assert_eq!(fin.is_ok(), expected.is_none_or(|cl| (push_n as u64) == cl)); }
+        } else {
+            assert!(expected.is_some_and(|cl| cl > max_bytes));
+        }
+        if marbhttp_header_secure::binary_http::is_valid_strict_header_name(s) { assert!(!s.is_empty() && !s.iter().any(|&b| b.is_ascii_uppercase() || b == 0)); }
+        if marbhttp_header_secure::binary_http::is_valid_strict_header_value(s) { assert!(!s.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n')); }
+        if let Ok(cd) = marbhttp_body::multipart::parse_content_disposition(s) { assert!(!cd.disposition_type.is_empty()); }
+        if let Ok(cd) = marbhttp_header_secure::content_disposition::parse_content_disposition(s) { assert!(!cd.kind.as_bytes().is_empty()); }
         if let Ok((cap, c)) = decode_capsule(s, 64) {
             assert!(c >= 2 && c <= s.len()); let mut sink = ArraySink::<80>::new(); let w = encode_capsule(&cap, &mut sink).expect("decoded capsule encodes");
             assert!(w <= c && decode_capsule(sink.as_slice(), 64) == Ok((cap, w)));
@@ -218,38 +244,75 @@ items! {
     }
 }
 
-#[cfg(kani)]
-mod kani_harnesses {
+#[cfg(not(kani))]
+mod kani {
+    pub trait Arbitrary {
+        fn any() -> Self;
+    }
+    impl Arbitrary for u8 {
+        fn any() -> Self {
+            0
+        }
+    }
+    impl Arbitrary for u32 {
+        fn any() -> Self {
+            0
+        }
+    }
+    impl Arbitrary for u64 {
+        fn any() -> Self {
+            0
+        }
+    }
+    impl Arbitrary for usize {
+        fn any() -> Self {
+            0
+        }
+    }
+    impl<const N: usize> Arbitrary for [u8; N] {
+        fn any() -> Self {
+            [0u8; N]
+        }
+    }
+    pub fn any<T: Arbitrary>() -> T {
+        T::any()
+    }
+    pub fn assume(cond: bool) {
+        debug_assert!(cond || !cond);
+    }
+}
+
+pub mod kani_harnesses {
     use super::*;
     use crate::items;
     items! {
         use marbhttp_header::{range::ByteRangeSpec, span::{Header as SpanHeader, RequestN, Span as HeaderSpan}};
         use marbhttp_header_secure::Span;
         fn any_buf<const N: usize>() -> ([u8; N], usize) { let (buf, len): ([u8; N], usize) = (kani::any(), kani::any()); kani::assume(len <= N); (buf, len) }
-        #[kani::proof] #[kani::unwind(10)] fn kani_content_length_bounds_and_no_panic() { let (buf, len) = any_buf::<8>(); check_content_length_bounds(&buf[..len]); }
-        #[kani::proof] #[kani::unwind(22)] fn kani_content_length_u64_overflow_boundary() { check_content_length_u64_overflow_boundary(kani::any()); }
-        #[kani::proof] fn kani_byte_range_resolve_bounds_arbitrary_u64() { let (kind, a, b, rl): (u8, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any()); let spec = match kind % 3 { 0 => { kani::assume(a <= b); ByteRangeSpec::FromTo(a, b) } 1 => ByteRangeSpec::From(a), _ => ByteRangeSpec::Suffix(a) }; check_byte_range_resolve_bounds(spec, rl); }
-        #[kani::proof] #[kani::unwind(2)] fn kani_prefixed_int_invalid_prefix_rejected() { let (buf, pb): ([u8; 2], u8) = (kani::any(), kani::any()); kani::assume(pb == 0 || pb > 8); check_prefixed_int_invalid_prefix(&buf, pb, kani::any(), kani::any()); }
-        #[kani::proof] #[kani::unwind(6)] fn kani_prefixed_int_decode_bounds_and_roundtrip() { let ((buf, len), pb): (([u8; 4], usize), u8) = (any_buf(), kani::any()); kani::assume((1..=8).contains(&pb)); check_prefixed_int_decode_bounds(&buf[..len], pb); }
-        #[kani::proof] #[kani::unwind(12)] fn kani_prefixed_int_encode_roundtrip_u64() { check_prefixed_int_encode_roundtrip(kani::any(), kani::any()); }
-        #[kani::proof] fn kani_h2_frame_header_roundtrip() { let (raw, sl): ([u8; 9], usize) = (kani::any(), kani::any()); kani::assume(sl < 9); check_h2_frame_header_roundtrip(&raw, sl); }
-        #[kani::proof] fn kani_h2_frame_header_encode_bounds() { check_h2_frame_header_encode_bounds(kani::any(), kani::any(), kani::any(), kani::any()); }
-        #[kani::proof] fn kani_span_get_slice_bounds() { let (buf, len) = any_buf::<16>(); check_span_get_slice_bounds(&buf[..len], Span { off: kani::any(), len: kani::any() }); }
-        #[kani::proof] #[kani::unwind(12)] fn kani_h2_frame_header_encode_into_sink_bounds() { let raw: [u8; 9] = kani::any(); check_h2_frame_header_sink_bounds(&raw); }
-        #[kani::proof] fn kani_quic_varint_decode_bounds_and_roundtrip() { let (buf, len) = any_buf::<8>(); check_quic_varint_decode_bounds(&buf[..len]); }
-        #[kani::proof] #[kani::unwind(18)] fn kani_h3_frame_header_decode_and_roundtrip() { let (buf, len) = any_buf::<4>(); check_h3_frame_header_decode_bounds(&buf[..len]); }
-        #[kani::proof] #[kani::unwind(10)] fn kani_h3_uni_stream_type_decode_and_roundtrip() { let (buf, len) = any_buf::<8>(); check_h3_uni_stream_type_decode_bounds(&buf[..len]); }
-        #[kani::proof] #[kani::unwind(20)] fn kani_chunk_size_hex_overflow_boundary() { check_chunk_size_hex_overflow_boundary(kani::any()); }
-        #[kani::proof] fn kani_secure_cl_decoder_bounds_and_no_panic() { let (buf, len) = any_buf::<8>(); check_secure_cl_decoder_bounds(&buf[..len], kani::any()); }
-        #[kani::proof] fn kani_header_span_max_total_no_overflow() { check_header_span_max_total(kani::any(), kani::any()); }
-        #[kani::proof] fn kani_header_span_as_slice_non_panicking() { let ((buf, bl), off, len): (([u8; 16], usize), u32, u32) = (any_buf(), kani::any(), kani::any()); kani::assume((off as usize) <= bl && (len as usize) <= bl - (off as usize)); check_header_span_as_slice(&buf[..bl], off, len); }
-        #[kani::proof] fn kani_header_request_slice_checked_bounds() { let ((buf, bl), mut req, idx): (([u8; 16], usize), RequestN<2>, usize) = (any_buf(), RequestN::<2>::default(), kani::any()); req.count = kani::any(); for h in &mut req.headers { *h = SpanHeader { name: HeaderSpan { off: kani::any(), len: kani::any() }, value: HeaderSpan { off: kani::any(), len: kani::any() } }; } check_header_request_slice_checked(&buf[..bl], &req, idx); }
-        #[kani::proof] #[kani::unwind(12)] fn kani_cors_forwarded_auth_bounds() { let (buf, len) = any_buf::<8>(); check_cors_forwarded_auth_bounds(&buf[..len]); }
-        #[kani::proof] #[kani::unwind(12)] fn kani_priority_sfv_and_uri_norm_bounds() { let (buf, len) = any_buf::<8>(); check_priority_sfv_and_uri_norm_bounds(&buf[..len]); }
-        #[kani::proof] #[kani::unwind(10)] fn kani_binary_http_multipart_and_capsule_bounds() { let (buf, len) = any_buf::<6>(); check_binary_http_multipart_and_capsule_bounds(&buf[..len], Some(kani::any()), kani::any(), kani::any()); }
-        #[kani::proof] #[kani::unwind(10)] fn kani_sse_and_form_bounds() { let (buf, len) = any_buf::<6>(); check_sse_and_form_bounds(&buf[..len]); }
-        #[kani::proof] #[kani::unwind(10)] fn kani_header_map_bounds() { let ((nb, nl), (vb, vl)) = (any_buf::<6>(), any_buf::<6>()); check_header_map_bounds(&nb[..nl], &vb[..vl]); }
-        #[kani::proof] #[kani::unwind(12)] fn kani_webtransport_and_capsule_bounds() { let (buf, len) = any_buf::<8>(); check_webtransport_and_capsule_bounds(&buf[..len], kani::any()); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_content_length_bounds_and_no_panic() { let (buf, len) = any_buf::<8>(); check_content_length_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(22))] pub fn kani_content_length_u64_overflow_boundary() { check_content_length_u64_overflow_boundary(kani::any()); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_byte_range_resolve_bounds_arbitrary_u64() { let (kind, a, b, rl): (u8, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any()); let spec = match kind % 3 { 0 => { kani::assume(a <= b); ByteRangeSpec::FromTo(a, b) } 1 => ByteRangeSpec::From(a), _ => ByteRangeSpec::Suffix(a) }; check_byte_range_resolve_bounds(spec, rl); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(2))] pub fn kani_prefixed_int_invalid_prefix_rejected() { let (buf, pb): ([u8; 2], u8) = (kani::any(), kani::any()); kani::assume(pb == 0 || pb > 8); check_prefixed_int_invalid_prefix(&buf, pb, kani::any(), kani::any()); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(6))] pub fn kani_prefixed_int_decode_bounds_and_roundtrip() { let ((buf, len), pb): (([u8; 4], usize), u8) = (any_buf(), kani::any()); kani::assume((1..=8).contains(&pb)); check_prefixed_int_decode_bounds(&buf[..len], pb); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(12))] pub fn kani_prefixed_int_encode_roundtrip_u64() { check_prefixed_int_encode_roundtrip(kani::any(), kani::any()); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_h2_frame_header_roundtrip() { let (raw, sl): ([u8; 9], usize) = (kani::any(), kani::any()); kani::assume(sl < 9); check_h2_frame_header_roundtrip(&raw, sl); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_h2_frame_header_encode_bounds() { check_h2_frame_header_encode_bounds(kani::any(), kani::any(), kani::any(), kani::any()); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_span_get_slice_bounds() { let (buf, len) = any_buf::<16>(); check_span_get_slice_bounds(&buf[..len], Span { off: kani::any(), len: kani::any() }); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(12))] pub fn kani_h2_frame_header_encode_into_sink_bounds() { let raw: [u8; 9] = kani::any(); check_h2_frame_header_sink_bounds(&raw); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_quic_varint_decode_bounds_and_roundtrip() { let (buf, len) = any_buf::<8>(); check_quic_varint_decode_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(18))] pub fn kani_h3_frame_header_decode_and_roundtrip() { let (buf, len) = any_buf::<4>(); check_h3_frame_header_decode_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_h3_uni_stream_type_decode_and_roundtrip() { let (buf, len) = any_buf::<8>(); check_h3_uni_stream_type_decode_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(20))] pub fn kani_chunk_size_hex_overflow_boundary() { check_chunk_size_hex_overflow_boundary(kani::any()); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_secure_cl_decoder_bounds_and_no_panic() { let (buf, len) = any_buf::<8>(); check_secure_cl_decoder_bounds(&buf[..len], kani::any()); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_header_span_max_total_no_overflow() { check_header_span_max_total(kani::any(), kani::any()); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_header_span_as_slice_non_panicking() { let ((buf, bl), off, len): (([u8; 16], usize), u32, u32) = (any_buf(), kani::any(), kani::any()); kani::assume((off as usize) <= bl && (len as usize) <= bl - (off as usize)); check_header_span_as_slice(&buf[..bl], off, len); }
+        #[cfg_attr(kani, kani::proof)] pub fn kani_header_request_slice_checked_bounds() { let ((buf, bl), mut req, idx): (([u8; 16], usize), RequestN<2>, usize) = (any_buf(), RequestN::<2>::default(), kani::any()); req.count = kani::any(); for h in &mut req.headers { *h = SpanHeader { name: HeaderSpan { off: kani::any(), len: kani::any() }, value: HeaderSpan { off: kani::any(), len: kani::any() } }; } check_header_request_slice_checked(&buf[..bl], &req, idx); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(12))] pub fn kani_cors_forwarded_auth_bounds() { let (buf, len) = any_buf::<8>(); check_cors_forwarded_auth_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(12))] pub fn kani_priority_sfv_and_uri_norm_bounds() { let (buf, len) = any_buf::<8>(); check_priority_sfv_and_uri_norm_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_binary_http_multipart_and_capsule_bounds() { let (buf, len) = any_buf::<6>(); check_binary_http_multipart_and_capsule_bounds(&buf[..len], Some(kani::any()), kani::any(), kani::any()); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_sse_and_form_bounds() { let (buf, len) = any_buf::<6>(); check_sse_and_form_bounds(&buf[..len]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(10))] pub fn kani_header_map_bounds() { let ((nb, nl), (vb, vl)) = (any_buf::<6>(), any_buf::<6>()); check_header_map_bounds(&nb[..nl], &vb[..vl]); }
+        #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(12))] pub fn kani_webtransport_and_capsule_bounds() { let (buf, len) = any_buf::<8>(); check_webtransport_and_capsule_bounds(&buf[..len], kani::any()); }
     }
 }
 

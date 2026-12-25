@@ -2,7 +2,7 @@ use bench::items;
 
 items! {
     use std::process::ExitCode;
-    use bench::{die_arg, diff_oracle::{log_capped, verify_body_framing_parity, verify_body_io_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_h3_transport_and_wt_invariants, verify_header_map_invariants, verify_ntex_two_way, verify_range_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle}, kani_proofs, parse_flags, take_flag_val, DiffReport};
+    use bench::{die_arg, diff_oracle::{log_capped, verify_body_framing_parity, verify_body_io_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_h3_transport_and_wt_invariants, verify_header_map_invariants, verify_http_message_oracle, verify_range_parity, verify_uri_invariants, verify_validate_headers_secure, RequestOracle, ResponseOracle}, kani_proofs, parse_flags, take_flag_val, DiffReport};
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
@@ -27,19 +27,6 @@ items! {
         }
         if buf.len() > 256 { buf.truncate(256); }
     }
-    fn check_http_msg<M: HttpMessageOracle>(buf: &[u8]) -> Result<(), String> {
-        let (st, hp, sp, nx) = (M::parse_strict(buf), M::parse_httparse(buf), M::parse_span(buf), M::parse_ntex(buf));
-        if st != hp { return Err(format!("{}-STRICT-DIFF strict={st:?} hp={hp:?}", M::TAG)); }
-        match (&sp, &hp) { (Ok(s), ParseVerdict::Complete(h)) => M::span_matches_httparse(s, h)?, (Err(_), ParseVerdict::Partial | ParseVerdict::Error(_)) => {} _ => return Err(format!("{}-SPAN-DIFF span={sp:?} hp={hp:?}", M::TAG)) }
-        verify_ntex_two_way::<M>(buf, &st, &nx)?;
-        if let Ok(s) = &sp {
-            if s.consumed > buf.len() || M::parse_span(&buf[..s.consumed]).as_ref() != Ok(s) { return Err(format!("{}-PREFIX-OOB", M::TAG)); }
-            M::verify_lazy(buf, s)?;
-        } else if M::lazy_consumed(buf).is_some_and(|n| n > buf.len()) { return Err(format!("{}-LAZY-OOB", M::TAG)); }
-        if !M::secure_monotonic_ok(buf, &sp) { return Err(format!("{}-SEC-MONOTONIC", M::TAG)); }
-        M::verify_framing_parity(buf)?;
-        M::verify_resume(buf, buf.len())
-    }
     fn run_fuzz_all(iters: usize, seed: u64) -> FuzzAllReport {
         const SEEDS: [&[&[u8]]; MODES] = [
             &[b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"],
@@ -49,15 +36,15 @@ items! {
             &[b"", b"hello\r\nworld", b"event: msg\ndata: hi\nid: 1\nretry: 500\n\n", b"a=1&b=hello+world%21&c=%20", b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n"],
             &[b"bytes=0-499, 500-999, -200", b"bytes 0-499/1234", b"bytes */100", b"\"etag-1\""],
             &[b"/v1/items?a=1&b=2", b"https://api.example.com:8443/a/../b", b"[::1]:8080", b"*", b"http://evil.com\\@good.com/"],
-            &[b"Wed, 21 Oct 2015 07:28:00 GMT", b"public, max-age=3600, immutable", b"Basic dXNlcjpwYXNz", b"u=1, i", b"for=192.0.2.60;proto=https"],
+            &[b"Wed, 21 Oct 2015 07:28:00 GMT", b"public, max-age=3600, immutable", b"Basic dXNlcjpwYXNz", b"u=1, i", b"for=192.0.2.60;proto=https", b"Accept-Encoding, User-Agent", b"text/html;q=0.9, application/json", b"attachment; filename=\"a.txt\""],
             &[b"\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"],
             &[b"\x00\x05hello", b"\x00\x00\xd1\xd7\xc1", b"\x04\x02\x06\x40\x40", b"\x54\x00", b"\x40\x41\x00", b"\x68\x43\x04\x00\x00\x00\x00", b"\xb8\xae\x00", b"\x00\x02hi"],
         ];
         const NAMES: [&str; MODES] = ["req", "resp", "header_map", "chunked", "body_io", "range", "uri", "cond", "h2", "h3_wt"];
         type OracleFn = fn(&[u8]) -> Result<(), String>;
         let fns: [OracleFn; MODES] = [
-            check_http_msg::<RequestOracle>,
-            check_http_msg::<ResponseOracle>,
+            |b| { verify_http_message_oracle::<RequestOracle>(b)?; verify_validate_headers_secure(b) },
+            verify_http_message_oracle::<ResponseOracle>,
             verify_header_map_invariants,
             verify_chunked_parity,
             |b| { verify_body_framing_parity(b)?; verify_body_io_parity(b) },

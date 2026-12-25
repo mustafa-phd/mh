@@ -11,23 +11,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-[dependencies.marbhttp-header]
-path = ".."
-
-[dependencies.marbhttp-header-secure]
-path = "../../marbhttp-header-secure"
-
-[dependencies.marbhttp-body]
-path = "../../marbhttp-body"
-
-[dependencies.marbhttp-body-secure]
-path = "../../marbhttp-body-secure"
-
-[dependencies.marbhttp-h2]
-path = "../../marbhttp-h2"
-
-[dependencies.marbhttp-h3]
-path = "../../marbhttp-h3"
+[dependencies.bench]
+path = "../../bench"
 
 [workspace]
 members = ["."]
