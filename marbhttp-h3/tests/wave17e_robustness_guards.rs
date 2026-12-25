@@ -1,41 +1,4 @@
-use marbhttp_h3::*;
-
-#[derive(Default)]
-struct MockTransport {
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    uni: Vec<(u64, Vec<u8>)>,
-    closed: Option<H3ErrorCode>,
-}
-impl MockTransport {
-    fn bidi_bytes(&self, sid: u64) -> Vec<u8> {
-        self.bidi.iter().filter(|(id, _, _)| *id == sid).flat_map(|(_, d, _)| d.iter().copied()).collect()
-    }
-    fn bidi_has_fin(&self, sid: u64) -> bool {
-        self.bidi.iter().any(|(id, _, fin)| *id == sid && *fin)
-    }
-}
-impl QuicTransport for MockTransport {
-    type Error = ();
-    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, ()> {
-        self.uni.push((sid, d.to_vec()));
-        Ok(d.len())
-    }
-    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, ()> {
-        self.bidi.push((sid, d.to_vec(), fin));
-        Ok(d.len())
-    }
-    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-        self.closed = Some(c);
-        Ok(())
-    }
-}
-
-fn mk_headers_frame(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let (mut enc, mut fs, mut wire) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
-    enc.encode_field_section(headers, &mut fs, None);
-    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut wire).unwrap();
-    wire
-}
+marbhttp_header_secure::compact_items! { mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/hdrs.rs"] mod hdrs; use bidi::bidi_stream; use common::MockTransport; use hdrs::mk_hdrs as mk_headers_frame; use marbhttp_h3::*; }
 
 #[test]
 fn a0016f45_server_head_responses_allow_content_length_without_body() {
@@ -46,7 +9,7 @@ fn a0016f45_server_head_responses_allow_content_length_without_body() {
     sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &head_req, fin: true }, |_, _| {}).unwrap();
     let resp_200 = [(b":status".as_slice(), b"200".as_slice()), (b"content-length", b"1234")];
     assert!(sdrv.send_response(&mut tr, 0, &resp_200, None, true).unwrap() > 0);
-    assert!(tr.bidi_has_fin(0));
+    assert!(bidi_stream(&tr.bidi, 0).1);
 
     // 2. HEAD with fin=false on HEADERS followed by empty DATA with fin=true + 100 Continue -> 200 succeeds.
     sdrv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 4, data: &head_req, fin: false }, |_, _| {}).unwrap();
@@ -89,8 +52,8 @@ fn a0016f45_peer_opened_wt_bidi_preserves_mapping_on_inbound_fin() {
     assert_eq!(got, vec![(4, 0, b"ping".to_vec(), true)]);
     assert_eq!(sdrv.connection().webtransport_bidi_session(4), Some(0));
     assert_eq!(sdrv.send_webtransport_bidi_data(&mut tr, 4, b"pong", true).unwrap(), 4);
-    assert_eq!(tr.bidi_bytes(4), b"pong");
-    assert!(tr.bidi_has_fin(4));
+    assert_eq!(bidi_stream(&tr.bidi, 4).0, b"pong");
+    assert!(bidi_stream(&tr.bidi, 4).1);
     assert_eq!(sdrv.connection().webtransport_bidi_session(4), None);
     assert_eq!(sdrv.send_webtransport_bidi_data(&mut tr, 4, b"extra", true), Err(H3Error::IdError));
 
@@ -102,7 +65,7 @@ fn a0016f45_peer_opened_wt_bidi_preserves_mapping_on_inbound_fin() {
     assert_eq!(sdrv.connection().webtransport_bidi_session(8), Some(0));
     assert_eq!(sdrv.send_webtransport_bidi_data(&mut tr, 8, b"res-", false).unwrap(), 4);
     assert_eq!(sdrv.send_webtransport_bidi_data(&mut tr, 8, b"ok", true).unwrap(), 2);
-    assert_eq!(tr.bidi_bytes(8), b"res-ok");
+    assert_eq!(bidi_stream(&tr.bidi, 8).0, b"res-ok");
     assert_eq!(sdrv.connection().webtransport_bidi_session(8), None);
 
     // Case C: server sends outbound FIN first while peer inbound is still open, then peer sends data + FIN.

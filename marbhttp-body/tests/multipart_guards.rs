@@ -28,7 +28,7 @@ compact_items! {
     #[test] fn part_header_value_control_bytes_rejected_and_htab_allowed() {
         for ctl in [0x00u8, 0x01, 0x0B, 0x0C, 0x1F, 0x7F] {
             let wire = [b"--b\r\nX-Test: a".as_slice(), &[ctl], b"b\r\n\r\nok\r\n--b--\r\n"].concat();
-            for chunk in [1usize, usize::MAX] { assert_eq!(drive_chunks(b"b", &wire, MultipartConfig::new(), chunk), Err(MultipartError::ForbiddenHeader), "ctl=0x{ctl:02x} chunk={chunk}"); }
+            for chunk in [1usize, usize::MAX] { assert_eq!(drive_chunks(b"b", &wire, MultipartConfig::new(), chunk), Err(MultipartError::MalformedHeader), "ctl=0x{ctl:02x} chunk={chunk}"); }
         }
         for chunk in [1usize, usize::MAX] {
             assert_eq!(drive_chunks(b"b", b"--b\r\nX-Test: a\rb\r\n\r\nok\r\n--b--\r\n", MultipartConfig::new(), chunk), Err(MultipartError::MalformedHeader));

@@ -1,4 +1,14 @@
 //! Zero-copy, stack-allocated, `no_std` streaming pull & slice `application/x-www-form-urlencoded` codec (WHATWG URL Standard §5).
+//!
+//! ```rust
+//! use marbhttp_body::{SliceSink, form::{FormConfig, FormDecoder, FormEncoder, FormStep}};
+//! let (mut buf, mut enc) = ([0u8; 64], FormEncoder::new());
+//! let mut sink = SliceSink::new(&mut buf);
+//! enc.field(b"q", b"a b", &mut sink).unwrap();
+//! assert_eq!(sink.as_slice(), b"q=a+b");
+//! let mut dec = FormDecoder::new(FormConfig::new());
+//! assert_eq!(dec.step(sink.as_slice()), Ok(FormStep::Name { data: b"q", consumed: 1 }));
+//! ```
 
 use marbhttp_header_secure::{_swar::word_has_mask, bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT};
 
@@ -39,12 +49,9 @@ compact_items! {
     #[doc = "Stack-allocated, zero-allocation streaming pull decoder for `application/x-www-form-urlencoded` bodies."]
     #[derive(Clone, Debug)] pub struct FormDecoder { state: FormState, latched_err: u8, carry_len: u8, utf8_len: u8, carry: [u8; 2], utf8_buf: [u8; 4], field_count: usize, cur_len: usize, total_bytes: u64, config: FormConfig, scratch: [u8; 64] }
     impl FormDecoder {
-        #[doc = "Creates a new streaming form decoder enforcing `config`."] #[inline(always)] pub const fn new(config: FormConfig) -> Self { Self { config, state: FormState::Between, latched_err: 0, carry: [0; 2], carry_len: 0, scratch: [0; 64], utf8_buf: [0; 4], utf8_len: 0, field_count: 0, cur_len: 0, total_bytes: 0 } }
-        #[doc = "Resets the decoder for reuse while preserving configuration."] #[inline] pub fn reset(&mut self) { *self = Self::new(self.config); }
-        #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> FormConfig { self.config }
-        #[doc = "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."] #[inline(always)] pub const fn is_done(&self) -> bool { matches!(self.state, FormState::Done) }
-        #[doc = "Returns the number of non-empty fields started so far."] #[inline(always)] pub const fn field_count(&self) -> usize { self.field_count }
-        #[doc = "Returns cumulative wire bytes consumed so far."] #[inline(always)] pub const fn total_bytes(&self) -> u64 { self.total_bytes }
+        #[doc = "Creates a new streaming form decoder enforcing `config`."] #[inline(always)] pub const fn new(config: FormConfig) -> Self { Self { config, state: FormState::Between, latched_err: 0, carry: [0; 2], carry_len: 0, scratch: [0; 64], utf8_buf: [0; 4], utf8_len: 0, field_count: 0, cur_len: 0, total_bytes: 0 } } #[doc = "Resets the decoder for reuse while preserving configuration."] #[inline] pub fn reset(&mut self) { *self = Self::new(self.config); }
+        #[doc = "Returns a copy of the decoder's configuration."] #[inline(always)] pub const fn config(&self) -> FormConfig { self.config } #[doc = "Returns `true` once [`Self::finish`] has emitted [`FormStep::End`]."] #[inline(always)] pub const fn is_done(&self) -> bool { matches!(self.state, FormState::Done) }
+        #[doc = "Returns the number of non-empty fields started so far."] #[inline(always)] pub const fn field_count(&self) -> usize { self.field_count } #[doc = "Returns cumulative wire bytes consumed so far."] #[inline(always)] pub const fn total_bytes(&self) -> u64 { self.total_bytes }
         #[cold] #[inline(never)] fn fail(&mut self, err: FE) -> FE { (self.state, self.latched_err) = (FormState::Errored, err._to_u8()); err }
         #[cold] #[inline(never)] fn latched(&self) -> FE { FE::_from_u8(self.latched_err).unwrap_or(FE::InvalidPercentEncoding) }
         #[inline(always)] fn charge_wire(&mut self, n: usize) -> Result<(), FE> { let next = self.total_bytes.saturating_add(n as u64); if next > self.config.max_total_bytes { return Err(self.fail(FE::TotalBytesTooLarge)); } self.total_bytes = next; Ok(()) }
@@ -87,10 +94,8 @@ compact_items! {
     #[doc = "Stack-allocated, zero-allocation `application/x-www-form-urlencoded` encoder (WHATWG URL Standard §5.2) targeting any [`ByteSink`]."]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct FormEncoder { fields_written: usize, wire_written: u64 }
     impl FormEncoder {
-        #[doc = "Creates a new form encoder."] #[inline(always)] pub const fn new() -> Self { Self { fields_written: 0, wire_written: 0 } }
-        #[doc = "Resets the encoder for a new form payload."] #[inline(always)] pub fn reset(&mut self) { (self.fields_written, self.wire_written) = (0, 0); }
-        #[doc = "Returns the number of fields written so far."] #[inline(always)] pub const fn fields_written(&self) -> usize { self.fields_written }
-        #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
+        #[doc = "Creates a new form encoder."] #[inline(always)] pub const fn new() -> Self { Self { fields_written: 0, wire_written: 0 } } #[doc = "Resets the encoder for a new form payload."] #[inline(always)] pub fn reset(&mut self) { (self.fields_written, self.wire_written) = (0, 0); }
+        #[doc = "Returns the number of fields written so far."] #[inline(always)] pub const fn fields_written(&self) -> usize { self.fields_written } #[doc = "Returns total wire bytes written so far."] #[inline(always)] pub const fn wire_written(&self) -> u64 { self.wire_written }
         #[doc = "Returns the exact WHATWG §5.2 encoded byte length of one field name or value."] #[inline] pub const fn encoded_len(raw: &[u8]) -> usize { let (mut i, mut len) = (0usize, 0usize); while i < raw.len() { let b = raw[i]; len += if (FORM_LUT[b as usize] & 4) != 0 || b == b' ' { 1 } else { 3 }; i += 1; } len }
         #[inline(always)] fn field_inner<const CHECK: bool, S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: Option<&FormConfig>, out: &mut S) -> Result<usize, FE> {
             let need_amp = self.fields_written > 0; let base = usize::from(need_amp) + 1;

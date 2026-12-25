@@ -1,4 +1,13 @@
 //! Hardened streaming `application/x-www-form-urlencoded` decoder and encoder delegating to [`marbhttp_body::form`].
+//!
+//! ```rust
+//! use marbhttp_body_secure::{SliceSink, form::{FormStep, SecureFormConfig, SecureFormDecoder, SecureFormEncoder}};
+//! let (cfg, mut buf) = (SecureFormConfig::new(), [0u8; 64]);
+//! let (mut enc, mut sink) = (SecureFormEncoder::new(cfg), SliceSink::new(&mut buf));
+//! enc.field(b"a", b"1", &mut sink).unwrap();
+//! let mut dec = SecureFormDecoder::new(cfg);
+//! assert_eq!(dec.step(sink.as_slice()), Ok(FormStep::Name { data: b"a", consumed: 1 }));
+//! ```
 
 pub use marbhttp_body::form::{form_decode_into, form_decode_slice, FormConfig, FormError, FormIter, FormStep};
 use marbhttp_body::form::{FormDecoder, FormEncoder};

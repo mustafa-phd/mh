@@ -1,9 +1,11 @@
 # marbhttp-body
 
-Body decoder for marbhttp-header ONLY. Zero runtime dependencies
+Body decoder and encoder for `marbhttp-header`. Zero runtime dependencies
 beyond `marbhttp-header-secure`, MSRV 1.89, `no_std`
-when the `std` feature is off (the API is allocation-free;
-the only `Vec` in the crate is inside tests).
+when the `std` and `alloc` features are off (the core `no_std` decoders
+and encoders are allocation-free; `std`-gated `BodyReader` uses `Vec`
+for bounded framing spill and captured trailers, and `alloc`-gated
+`CollectedBody` / `collect_body_bounded` allocate bounded buffers).
 
 ## Quickstart
 
@@ -106,18 +108,35 @@ yields).
 - **Streaming `multipart` decoder & encoder** (`multipart` module, re-exported at crate root):
   - Zero-copy, stack-allocated, `no_std` RFC 2046 / RFC 7578 multipart
     decoding and encoding via `MultipartDecoder`, `MultipartEncoder`,
-    `MultipartConfig`, `MultipartStep`, and `MultipartError`.
+    `MultipartConfig`, `MultipartStep`, `MultipartError`, and optional
+    per-field caps/allowlists via `MultipartFieldRules` / `FieldRule`
+    (`with_field_rules`, `step_with_rules`).
   - Helpers for boundary validation, `Content-Disposition` parsing, and
     `multipart/byteranges` length calculation: `validate_boundary`,
-    `parse_content_disposition` (`ContentDisposition`), and
+    `extract_multipart_boundary`, `parse_content_disposition` (`ContentDisposition`),
+    `decode_rfc8187_utf8`, `unescape_quoted_string`, `FormPartSpec`, and
     `byteranges_wire_len`.
+- **Streaming `form` (`application/x-www-form-urlencoded`) codec** (`form` module, re-exported at crate root):
+  - Zero-allocation `no_std` WHATWG URL §5 pull decoder (`FormDecoder`, `FormConfig`,
+    `FormStep`, `FormError`), slice iterator (`FormIter`), stateless decoders
+    (`form_decode_into`, `form_decode_slice`), and encoder (`FormEncoder`).
+- **Streaming `sse` (`text/event-stream`) codec** (`sse` module, re-exported at crate root):
+  - Zero-copy `no_std` WHATWG HTML §9.2 pull decoder (`SseDecoder`, `SseConfig`,
+    `SseStep`, `SseError`) and injection-safe encoder (`SseEncoder`).
+- **`std::io` adapters & bounded `alloc` collection** (`io` module under `feature = "std"`, `CollectedBody` under `feature = "alloc"`):
+  - `BodyReader<R, P, BUF>` (`std::io::Read` + `BufRead` with pipelined-byte preservation,
+    `drain`, `trailers`/`take_trailers`, and `into_parts`) and `BodyWriter<W, P>`
+    (`std::io::Write` using vectored chunk framing).
+  - `CollectedBody` and `collect_body_bounded` / `BodyDecoder::collect_bounded` for
+    bounded one-shot collection of body payload and trailers.
 
 ## Defaults (`BodyConfig`)
 
 `max_body` 16 MiB (heads default 64 KiB, bodies legitimately
 exceed heads; 16 MiB bounds decode work while fitting typical
-API bodies), `max_extension` 1024, `strict_crlf` true,
-`max_trailers` 64, `max_trailer_line` 8192. Nothing is
+API bodies), `max_extension` 1024, `max_total_ext_bytes` 16 KiB,
+`strict_crlf` true, `max_trailers` 64, `max_trailer_line` 8192
+(excluding line terminator), `max_total_trailer_bytes` 16 KiB. Nothing is
 unlimited. `strict_crlf = false` allows bare LF; it exists
 only for a controlled peer, never for untrusted input.
 

@@ -1,7 +1,6 @@
 use marbhttp_h3::*;
 
-macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
-t_compact! {
+marbhttp_header_secure::compact_items! {
 #[derive(Default)] struct LegacyMockTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)> }
 impl QuicTransport for LegacyMockTransport {
     type Error = ();

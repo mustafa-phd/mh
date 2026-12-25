@@ -1,4 +1,13 @@
 //! Hardened streaming Server-Sent Events (`text/event-stream`) decoder and encoder delegating to [`marbhttp_body::sse`].
+//!
+//! ```rust
+//! use marbhttp_body_secure::{SliceSink, sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseStep}};
+//! let (cfg, mut buf) = (SecureSseConfig::new(), [0u8; 64]);
+//! let (mut enc, mut sink) = (SecureSseEncoder::new(cfg), SliceSink::new(&mut buf));
+//! enc.data(b"ok", &mut sink).unwrap(); enc.end_event(&mut sink).unwrap();
+//! let mut dec = SecureSseDecoder::new(cfg);
+//! assert_eq!(dec.step(sink.as_slice()), Ok(SseStep::Data { data: b"ok", consumed: 9 }));
+//! ```
 
 pub use marbhttp_body::sse::{SseConfig, SseError, SseStep};
 use marbhttp_body::sse::{SseDecoder, SseEncoder};

@@ -49,7 +49,7 @@ pub mod error {
     }
     doc_struct! {
         /// Context preserved when a stream-level error occurs in [`crate::H2Connection`].
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct StreamErrorContext { stream_id: u32 => "Affected stream ID."; error_code: ErrorCode => "Wire error code for `RST_STREAM`."; error: H2Error => "Triggering [`H2Error`]."; }
     }
 
@@ -89,6 +89,7 @@ pub mod error {
             impl From<SecureError> for H2Error { #[inline] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } }
             impl From<SinkOverflow> for H2Error { #[inline] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
             impl core::error::Error for H2Error { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::HeaderSecurity(e) => Some(e), _ => None } } }
+            impl core::hash::Hash for H2Error { fn hash<H: core::hash::Hasher>(&self, s: &mut H) { core::hash::Hash::hash(&core::mem::discriminant(self), s); if let Self::HeaderSecurity(e) = self { core::hash::Hash::hash(&core::mem::discriminant(e), s); if let SecureError::Parse(p) = e { core::hash::Hash::hash(&core::mem::discriminant(p), s); } } } }
         };
     }
 

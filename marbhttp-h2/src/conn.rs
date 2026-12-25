@@ -265,6 +265,12 @@ doc_struct_enum! {
         Ignored => "Unknown or grace-window frame ignored per RFC 9113." { frame_type: FrameType => "Frame type.", stream_id: u32 => "Stream ID.", }
     }
 }
+compact_items! {
+    impl H2Event<'_> {
+        #[doc = "Returns the associated HTTP/2 stream ID for stream-scoped events, or `None` for connection-level events (`stream_id == 0`)."] #[inline] pub const fn stream_id(&self) -> Option<u32> { match *self { Self::WindowUpdate { stream_id, .. } | Self::AltSvc { stream_id, .. } | Self::Ignored { stream_id, .. } => if stream_id != 0 { Some(stream_id) } else { None }, Self::RstStream { stream_id, .. } | Self::Priority { stream_id, .. } | Self::RequestHeaders { stream_id, .. } | Self::InformationalResponse { stream_id, .. } | Self::Response { stream_id, .. } | Self::Trailers { stream_id } | Self::Data { stream_id, .. } | Self::ContinuationPending { stream_id } | Self::PushPromiseCancelled { stream_id, .. } => Some(stream_id), Self::Settings { .. } | Self::Ping { .. } | Self::GoAway { .. } | Self::PriorityUpdate { .. } | Self::Origin { .. } => None } }
+        #[doc = "Returns `true` if this event carried `END_STREAM` (including trailing `HEADERS`)."] #[inline] pub const fn is_end_stream(&self) -> bool { match *self { Self::RequestHeaders { end_stream, .. } | Self::Response { end_stream, .. } | Self::Data { end_stream, .. } => end_stream, Self::Trailers { .. } => true, _ => false } }
+    }
+}
 
 doc_struct! {
     /// Error outcome of [`H2Connection::feed_frame_into`], preserving consumed input bytes and automatic reply bytes written.

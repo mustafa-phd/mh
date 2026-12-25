@@ -28,7 +28,7 @@ compact_items! {
     #[test] fn secure_multipart_decoder_split_buffer_policy_and_latch_reset() {
         let (strict, relaxed) = (SecureMultipartConfig::new(), SecureMultipartConfig::new().with_strict_no_underscores(false));
         let (us_wire, obf_wire, ctl_wire) = (b"--bnd\r\nX_Custom: ok\r\n\r\nbody\r\n--bnd--\r\n", b"--bnd\r\nContent_Length: 4\r\n\r\nbody\r\n--bnd--\r\n", b"--bnd\r\nX-Ctl: a\x7fb\r\n\r\nbody\r\n--bnd--\r\n");
-        for &(w, cfg) in &[(us_wire.as_slice(), strict), (obf_wire.as_slice(), relaxed), (ctl_wire.as_slice(), strict)] { for step_sz in [1, 3, w.len()] { assert_eq!(decode_secure_multipart_split(w, b"bnd", cfg, step_sz), Err(MultipartError::ForbiddenHeader)); } }
+        for &(w, cfg, exp) in &[(us_wire.as_slice(), strict, MultipartError::ForbiddenHeader), (obf_wire.as_slice(), relaxed, MultipartError::ForbiddenHeader), (ctl_wire.as_slice(), strict, MultipartError::MalformedHeader)] { for step_sz in [1, 3, w.len()] { assert_eq!(decode_secure_multipart_split(w, b"bnd", cfg, step_sz), Err(exp)); } }
         for step_sz in [1, 3, us_wire.len()] { let parts = decode_secure_multipart_split(us_wire, b"bnd", relaxed, step_sz).unwrap(); assert_eq!((parts.len(), parts[0].0.as_slice(), parts[0].1.as_slice()), (1, &[(b"X_Custom".to_vec(), b"ok".to_vec())][..], b"body".as_slice())); }
         assert_eq!(decode_secure_multipart_split(b"--bnd\r\nX-Long: ok\r\n\r\nbody\r\n--bnd--\r\n", b"bnd", strict.with_max_header_name(4), 3), Err(MultipartError::ForbiddenHeader));
         let mut dec = SecureMultipartDecoder::new(b"bnd", strict).unwrap();

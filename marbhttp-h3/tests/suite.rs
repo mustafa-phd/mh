@@ -1,7 +1,10 @@
-use marbhttp_h3::*;
-use marbhttp_header_secure::{SecureConfig, SecureError};
+marbhttp_header_secure::compact_items! {
+mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/frame.rs"] mod frame; #[path = "common/hdrs.rs"] mod hdrs; #[path = "common/settings.rs"] mod settings; #[path = "common/uni.rs"] mod uni; #[path = "common/uni_bytes.rs"] mod uni_bytes;
+use common::MockTransport; use hdrs::mk_hdrs; use marbhttp_h3::*; use marbhttp_header_secure::{SecureConfig, SecureError}; use settings::mk_settings; use uni::mk_uni;
+trait SuiteTrExt { fn uni_bytes(&self, id: u64) -> Vec<u8>; fn bidi_stream(&self, id: u64) -> (Vec<u8>, bool); }
+impl SuiteTrExt for MockTransport { fn uni_bytes(&self, id: u64) -> Vec<u8> { uni_bytes::uni_bytes(&self.uni, id) } fn bidi_stream(&self, id: u64) -> (Vec<u8>, bool) { bidi::bidi_stream(&self.bidi, id) } }
+}
 
-macro_rules! compact_suite { ($($it:item)*) => { $($it)* }; }
 macro_rules! err_code {
     ($res:expr, $err:expr, $code:expr) => {{
         let e = $res.unwrap_err();
@@ -16,22 +19,19 @@ macro_rules! rt_wire {
     }};
 }
 
-compact_suite! {
+marbhttp_header_secure::compact_items! {
 type HdrSlice = &'static [(&'static [u8], &'static [u8])];
 fn scratch(base: bool, hdrs: &[(&[u8], &[u8])]) -> QpackScratch { let mut s = QpackScratch::new(); if base { req4(b"GET", b"example.com", b"/").iter().for_each(|&(k, v)| s.push(k, v)); } hdrs.iter().for_each(|&(k, v)| s.push(k, v)); s }
-fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { let mut o = Vec::new(); encode_h3_frame(&f, &mut o).unwrap(); o }
+fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { frame::mk_frame(&f) }
 fn mk_hdrs_raw(encoded_field_section: &[u8]) -> Vec<u8> { mk_frame(H3Frame::Headers { encoded_field_section }) }
 fn mk_data(payload: &[u8]) -> Vec<u8> { mk_frame(H3Frame::Data { payload }) }
 fn mk_prio_req(element_id: u64, priority_field_value: &[u8]) -> Vec<u8> { mk_frame(H3Frame::PriorityUpdateRequest { element_id, priority_field_value }) }
 fn mk_hdr_frame(enc: &mut QpackEncoder, hdrs: &[(&[u8], &[u8])]) -> Vec<u8> { let mut b = Vec::new(); enc.encode_field_section(hdrs, &mut b, None); mk_hdrs_raw(&b) }
-fn mk_hdrs(hdrs: &[(&[u8], &[u8])]) -> Vec<u8> { mk_hdr_frame(&mut QpackEncoder::new(0, true), hdrs) }
 fn mk_st(s: &[u8]) -> Vec<u8> { mk_hdrs(&[(b":status", s)]) }
 fn setting(id: H3SettingId, value: u64) -> H3Setting { H3Setting { id, value } }
-fn mk_settings(s: &[H3Setting]) -> Vec<u8> { let mut o = Vec::new(); encode_h3_settings(s, &mut o).unwrap(); o }
 fn mk_settings_5(cap: u64, mfs: u64, blk: u64, conn: u64, dg: u64) -> Vec<u8> {
     mk_settings(&[setting(H3SettingId::QpackMaxTableCapacity, cap), setting(H3SettingId::MaxFieldSectionSize, mfs), setting(H3SettingId::QpackBlockedStreams, blk), setting(H3SettingId::EnableConnectProtocol, conn), setting(H3SettingId::H3Datagram, dg)])
 }
-fn mk_uni(ty: UniStreamType, payload: &[u8]) -> Vec<u8> { let mut o = Vec::new(); ty.encode(&mut o).unwrap(); o.extend_from_slice(payload); o }
 fn srv() -> H3Connection { H3Connection::new_established(H3Config::new()) }
 fn srv_cfg(c: H3Config) -> H3Connection { H3Connection::new_established(c) }
 fn cli() -> H3Connection { H3Connection::new_client_established(H3Config::new()) }
@@ -53,19 +53,6 @@ fn feed_bidi<F: FnMut(H3Event<'_>, &H3Connection)>(d: &mut H3TransportDriver, t:
 fn feed_bidi_ok(d: &mut H3TransportDriver, t: &mut MockTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> { feed_bidi(d, t, stream_id, data, fin, |_, _| {}) }
 fn flush_all(d: &mut H3TransportDriver, t: &mut MockTransport) { while d.has_pending_writes() { d.flush_pending(t).unwrap(); } }
 fn huf_rt(sample: &[u8], limit: usize) { let (mut e, mut d) = (Vec::new(), Vec::new()); huffman_encode(sample, &mut e); huffman_decode(&e, &mut d, limit).unwrap(); assert_eq!((e.len(), d.as_slice()), (huffman_encoded_len(sample), sample)); }
-#[derive(Default)]
-struct MockTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, datagrams: Vec<Vec<u8>>, resets: Vec<(u64, H3ErrorCode)>, stopped: Vec<(u64, H3ErrorCode)>, closed: Vec<H3ErrorCode>,
-    fail_uni: bool, fail_bidi: bool, stall_bidi: bool, block_fin: bool, fin_delivered: bool, bidi_calls: usize, max_chunk: Option<usize>, bidi_chunk_limit: Option<usize>, budget: Option<usize>, max_dgram: Option<usize>, }
-impl MockTransport { fn take_len(&mut self, len: usize, cap: Option<usize>) -> usize { let mut n = cap.map_or(len, |m| len.min(m)); if let Some(b) = &mut self.budget { n = n.min(*b); *b -= n; } n }
-    fn uni_bytes(&self, id: u64) -> Vec<u8> { self.uni.iter().filter(|(sid, _)| *sid == id).flat_map(|(_, b)| b.iter().copied()).collect() } fn bidi_bytes(&self, id: u64) -> (Vec<u8>, bool) { let (mut o, mut f) = (Vec::new(), false);
-    for (s, b, fin) in &self.bidi { if *s == id { o.extend_from_slice(b); f |= *fin; } } (o, f) } }
-impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut self, id: u64, data: &[u8]) -> Result<usize, ()> { if self.fail_uni { return Err(()); } let n = self.take_len(data.len(), self.max_chunk);
-    if n > 0 { self.uni.push((id, data[..n].to_vec())); } Ok(n) } fn send_bidi_stream(&mut self, id: u64, data: &[u8], fin: bool) -> Result<usize, ()> { self.bidi_calls += 1; if self.fail_bidi { return Err(()); }
-    if self.stall_bidi { return Ok(0); } let n = self.take_len(data.len(), self.bidi_chunk_limit.or(self.max_chunk)); let sf = fin && n == data.len(); if sf { self.fin_delivered = true; }
-    if n > 0 || sf { self.bidi.push((id, data[..n].to_vec(), sf)); } Ok(n) } fn send_bidi_fin(&mut self, id: u64) -> Result<bool, ()> { if self.block_fin { return Ok(false); } self.fin_delivered = true;
-    self.send_bidi_stream(id, &[], true)?; Ok(true) } fn send_datagram(&mut self, data: &[u8]) -> Result<usize, ()> { self.datagrams.push(data.to_vec()); Ok(data.len()) } fn max_datagram_size(&self) -> Option<usize> { self.max_dgram }
-    fn close_connection(&mut self, code: H3ErrorCode, _: &[u8]) -> Result<(), ()> { self.closed.push(code); Ok(()) } fn reset_stream(&mut self, id: u64, code: H3ErrorCode) -> Result<(), ()> { self.resets.push((id, code)); Ok(()) }
-    fn stop_sending(&mut self, id: u64, code: H3ErrorCode) -> Result<(), ()> { self.stopped.push((id, code)); Ok(()) } }
 #[test] fn varint_and_quic_packet_codecs() {
     for (v, n) in [(0u64, 1), (1, 1), (MAX_VARINT_1B, 1), (MAX_VARINT_1B + 1, 2), (MAX_VARINT_2B, 2), (MAX_VARINT_2B + 1, 4), (MAX_VARINT_4B, 4), (MAX_VARINT_4B + 1, 8), (MAX_VARINT, 8)] { let mut buf = [0u8; 8];
     let w = encode_varint(v, &mut buf).unwrap(); assert_eq!((varint_len(v), w, decode_varint(&buf[..w]).unwrap(), decode_varint_minimal(&buf[..w]).unwrap()), (Some(n), n, (v, n), (v, n))); } assert_eq!(
@@ -434,7 +421,7 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     cdrv.send_data(&mut tr, 0, b"-part-2", true).unwrap(); assert!(cdrv.has_pending_writes()); while cdrv.has_pending_writes() { tr.budget = Some(7); cdrv.flush_pending(&mut tr).unwrap(); } let (mut sdrv, mut str_tr) = drv_tr(srv());
     let (mut saw_settings, mut saw_goaway, mut got_req, mut got_body) = (false, false, false, Vec::new());
     feed_uni(&mut sdrv, &mut str_tr, 2, &tr.uni_bytes(2), false, |ev, _| match ev { H3Event::Settings(_) => saw_settings = true, H3Event::GoAway { id: 0 } => saw_goaway = true, _ => {} }).unwrap();
-    let (bidi_bytes, bidi_fin) = tr.bidi_bytes(0); feed_bidi(&mut sdrv, &mut str_tr, 0, &bidi_bytes, true, |ev, _| match ev { H3Event::RequestHeaders { .. } => got_req = true,
+    let (bidi_bytes, bidi_fin) = tr.bidi_stream(0); feed_bidi(&mut sdrv, &mut str_tr, 0, &bidi_bytes, true, |ev, _| match ev { H3Event::RequestHeaders { .. } => got_req = true,
     H3Event::Data { data, .. } => got_body.extend_from_slice(data), _ => {} }).unwrap(); assert!(saw_settings && saw_goaway && bidi_fin && got_req && got_body == b"body-part-1-part-2"); }
 #[test] fn wave12b_connect_tunnels_zero_rtt_graceful_goaway_roles_stop_sending_and_rfc9218() {
     let (mut cconn, mut sconn) = (cli_cfg(H3Config::new().with_enable_connect_protocol(true)), srv_cfg(H3Config::new().with_enable_connect_protocol(true)));
@@ -643,7 +630,7 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     sdrv.open_local_control_stream(&mut str_tr, 3).unwrap(); feed_uni_ok(&mut sdrv, &mut str_tr, 2, &ctr.uni_bytes(2), false).unwrap(); feed_uni_ok(&mut cdrv, &mut ctr, 3, &str_tr.uni_bytes(3), false).unwrap();
     cdrv.set_local_qpack_encoder_stream(6); for i in 0..8u64 { let val = format!("dynamic-val-{i}-{}", "x".repeat(40)); cdrv.send_request(&mut ctr, i * 4, &req5(b"GET", b"bp.test", b"/", b"x-bp", val.as_bytes()), None, true).unwrap();
     } ctr.max_chunk = None; flush_all(&mut cdrv, &mut ctr); let enc_bytes = ctr.uni_bytes(6); if !enc_bytes.is_empty() { feed_uni_ok(&mut sdrv, &mut str_tr, 6, &enc_bytes, false).unwrap(); } let mut decoded_reqs = 0usize;
-    for i in 0..8u64 { let sid = i * 4; feed_bidi(&mut sdrv, &mut str_tr, sid, &ctr.bidi_bytes(sid).0, true, |ev, _| decoded_reqs += usize::from(matches!(ev, H3Event::RequestHeaders { .. }))).unwrap(); } assert_eq!(decoded_reqs, 8);
+    for i in 0..8u64 { let sid = i * 4; feed_bidi(&mut sdrv, &mut str_tr, sid, &ctr.bidi_stream(sid).0, true, |ev, _| decoded_reqs += usize::from(matches!(ev, H3Event::RequestHeaders { .. }))).unwrap(); } assert_eq!(decoded_reqs, 8);
     let (mut ddrv, mut dtr) = (H3TransportDriver::new(srv_cfg(H3Config::new().with_max_field_section_size(512).with_qpack_max_table_capacity(128))), MockTransport { max_chunk: Some(4), ..Default::default() });
     ddrv.set_local_qpack_decoder_stream(11); let (des, dfs) = enc_pair(128, &req5(b"GET", b"a.test", b"/", b"x-d", b"1")); ddrv.connection_mut().feed_qpack_encoder_stream(&des).unwrap(); let dfrm = mk_hdrs_raw(&dfs);
     (0..350u64).for_each(|i| { ddrv.connection_mut().feed_request_frame(i * 4, &dfrm, true).unwrap(); }); assert!(ddrv.flush_pending(&mut dtr).unwrap() > 0); flush_all(&mut ddrv, &mut dtr); let sent_dec = dtr.uni_bytes(11);
@@ -815,17 +802,17 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
 #[test] fn zero_copy_payload_streaming_send_data_and_headers_backpressure() { let (payload_small, payload_large) = ([0x11u8; 128], (0..4096usize).map(|i| (i & 0xff) as u8).collect::<Vec<_>>()); let (mut drv, mut tr) = drv_tr(srv());
     drv.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap(); tr.bidi.clear(); drv.send_data(&mut tr, 0, &payload_small, true).unwrap();
     assert_eq!((tr.bidi.len(), tr.bidi[0].1.as_slice(), tr.bidi[0].2), (1, mk_data(&payload_small).as_slice(), true)); drv.send_response(&mut tr, 4, &[(b":status", b"200")], None, false).unwrap(); tr.bidi.clear();
-    drv.send_data(&mut tr, 4, &payload_large, true).unwrap(); assert!(tr.bidi.len() == 2 && !tr.bidi[0].2 && tr.bidi[1].2 && tr.bidi_bytes(4).0 == mk_data(&payload_large)); let (mut cdrv, mut ctr) = drv_tr(cli());
-    cdrv.send_request(&mut ctr, 0, &req4(b"POST", b"zc.example", b"/upload"), Some(&payload_large), true).unwrap(); assert!(ctr.bidi.len() == 2 && !ctr.bidi[0].2 && ctr.bidi[1].2); let (req_wire, _) = ctr.bidi_bytes(0);
+    drv.send_data(&mut tr, 4, &payload_large, true).unwrap(); assert!(tr.bidi.len() == 2 && !tr.bidi[0].2 && tr.bidi[1].2 && tr.bidi_stream(4).0 == mk_data(&payload_large)); let (mut cdrv, mut ctr) = drv_tr(cli());
+    cdrv.send_request(&mut ctr, 0, &req4(b"POST", b"zc.example", b"/upload"), Some(&payload_large), true).unwrap(); assert!(ctr.bidi.len() == 2 && !ctr.bidi[0].2 && ctr.bidi[1].2); let (req_wire, _) = ctr.bidi_stream(0);
     let mut peer_srv = srv(); let (ev_h, n_h) = peer_srv.feed_request_frame(0, &req_wire, false).unwrap(); let (ev_d, n_d) = peer_srv.feed_request_frame(0, &req_wire[n_h..], true).unwrap();
     assert!(matches!(ev_h, H3Event::RequestHeaders { stream_id: 0, .. }) && matches!(ev_d, H3Event::Data { stream_id: 0, data, fin: true } if data == payload_large.as_slice()) && n_h + n_d == req_wire.len());
     let (mut stall_drv, mut stall_tr) = (H3TransportDriver::new(srv()), MockTransport::default()); stall_drv.send_response(&mut stall_tr, 8, &[(b":status", b"200")], None, false).unwrap(); stall_tr.stall_bidi = true;
     assert!(stall_drv.send_data(&mut stall_tr, 8, &payload_large, true) == Err(H3Error::BufferTooSmall) && !stall_drv.has_pending_writes()); for budget in [Some(2), Some(64)] {
     let (mut pdrv, mut ptr) = (H3TransportDriver::new(srv()), MockTransport::default()); pdrv.send_response(&mut ptr, 8, &[(b":status", b"200")], None, false).unwrap(); ptr.bidi.clear(); ptr.budget = budget;
     pdrv.send_data(&mut ptr, 8, &payload_large, true).unwrap(); assert!(pdrv.has_pending_writes()); ptr.budget = None; pdrv.flush_pending(&mut ptr).unwrap();
-    assert!(!pdrv.has_pending_writes() && ptr.bidi.iter().all(|(sid, _, _)| *sid == 8) && ptr.bidi_bytes(8) == (mk_data(&payload_large), true)); }
+    assert!(!pdrv.has_pending_writes() && ptr.bidi.iter().all(|(sid, _, _)| *sid == 8) && ptr.bidi_stream(8) == (mk_data(&payload_large), true)); }
     let (mut rdrv, mut rtr) = (H3TransportDriver::new(srv()), MockTransport { stall_bidi: true, ..Default::default() }); rdrv.send_response(&mut rtr, 0, &[(b":status", b"200")], Some(&payload_large), true).unwrap();
-    assert!(rdrv.has_pending_writes()); rtr.stall_bidi = false; rdrv.flush_pending(&mut rtr).unwrap(); let (resp_wire, _) = rtr.bidi_bytes(0); let mut peer_cli = cli();
+    assert!(rdrv.has_pending_writes()); rtr.stall_bidi = false; rdrv.flush_pending(&mut rtr).unwrap(); let (resp_wire, _) = rtr.bidi_stream(0); let mut peer_cli = cli();
     peer_cli.encode_headers(0, &req4(b"GET", b"zc.example", b"/"), &mut Vec::new(), None).unwrap(); let (ev_rh, n_rh) = peer_cli.feed_response_frame(0, &resp_wire, false).unwrap();
     let (ev_rd, n_rd) = peer_cli.feed_response_frame(0, &resp_wire[n_rh..], true).unwrap(); assert!(!rdrv.has_pending_writes() && matches!(ev_rh, H3Event::Response { stream_id: 0, head, .. }
     if head.status == 200) && matches!(ev_rd, H3Event::Data { stream_id: 0, data, fin: true } if data == payload_large.as_slice()) && n_rh + n_rd == resp_wire.len());

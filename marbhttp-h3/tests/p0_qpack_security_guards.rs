@@ -1,25 +1,9 @@
-use marbhttp_h3::*;
-
-macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
-t_compact! {
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] enum MockErr { Stream }
-#[derive(Default)] struct SecTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, closed: Vec<H3ErrorCode>, resets: Vec<(u64, H3ErrorCode)>, stopped: Vec<(u64, H3ErrorCode)>, stall_uni_id: Option<u64>, fail_bidi_stream_id: Option<u64> }
-impl SecTransport {
-    fn uni_bytes(&self, id: u64) -> Vec<u8> { self.uni.iter().filter(|(sid, _)| *sid == id).flat_map(|(_, b)| b.iter().copied()).collect() }
-    fn bidi_bytes(&self, id: u64) -> Vec<u8> { self.bidi.iter().filter(|(sid, _, _)| *sid == id).flat_map(|(_, b, _)| b.iter().copied()).collect() }
-}
-impl QuicTransport for SecTransport {
-    type Error = MockErr;
-    fn is_stream_error(&self, err: &MockErr) -> bool { *err == MockErr::Stream }
-    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, MockErr> { if self.stall_uni_id == Some(sid) { Ok(0) } else { if !d.is_empty() { self.uni.push((sid, d.to_vec())); } Ok(d.len()) } }
-    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, MockErr> { if self.fail_bidi_stream_id == Some(sid) { Err(MockErr::Stream) } else { if !d.is_empty() || fin { self.bidi.push((sid, d.to_vec(), fin)); } Ok(d.len()) } }
-    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), MockErr> { self.closed.push(c); Ok(()) }
-    fn reset_stream(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), MockErr> { self.resets.push((sid, c)); Ok(()) }
-    fn stop_sending(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), MockErr> { self.stopped.push((sid, c)); Ok(()) }
-}
-fn mk_settings(s: &[H3Setting]) -> Vec<u8> { let mut o = Vec::new(); encode_h3_settings(s, &mut o).unwrap(); o }
-fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { let mut o = Vec::new(); encode_h3_frame(&f, &mut o).unwrap(); o }
-fn mk_uni(ty: UniStreamType, p: &[u8]) -> Vec<u8> { let mut o = Vec::new(); ty.encode(&mut o).unwrap(); o.extend_from_slice(p); o }
+marbhttp_header_secure::compact_items! {
+mod common; #[path = "common/bidi.rs"] mod bidi; #[path = "common/frame.rs"] mod frame; #[path = "common/settings.rs"] mod settings; #[path = "common/uni.rs"] mod uni; #[path = "common/uni_bytes.rs"] mod uni_bytes;
+use common::MockTransport as SecTransport; use marbhttp_h3::*; use settings::mk_settings; use uni::mk_uni;
+trait SecTrExt { fn uni_bytes(&self, id: u64) -> Vec<u8>; fn bidi_bytes(&self, id: u64) -> Vec<u8>; }
+impl SecTrExt for SecTransport { fn uni_bytes(&self, id: u64) -> Vec<u8> { uni_bytes::uni_bytes(&self.uni, id) } fn bidi_bytes(&self, id: u64) -> Vec<u8> { bidi::bidi_stream(&self.bidi, id).0 } }
+fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { frame::mk_frame(&f) }
 fn push_prefixed_int(out: &mut Vec<u8>, bits: u8, mask: u8, val: usize) { encode_prefixed_int(val as u64, bits, mask, out); }
 fn push_dyn_name_ref_literal(out: &mut Vec<u8>, post_base: bool, idx: usize, val: &[u8]) { push_prefixed_int(out, if post_base { 3 } else { 4 }, if post_base { 0x00 } else { 0x40 }, idx); push_prefixed_int(out, 7, 0x00, val.len()); out.extend_from_slice(val); }
 fn encode_dyn_inserts(cap: usize, entries: &[(&[u8], &[u8])]) -> Vec<u8> { let mut e = Vec::new(); push_prefixed_int(&mut e, 5, 0x20, cap); for (n, v) in entries { push_prefixed_int(&mut e, 5, 0x40, n.len()); e.extend_from_slice(n); push_prefixed_int(&mut e, 7, 0x00, v.len()); e.extend_from_slice(v); } e }
