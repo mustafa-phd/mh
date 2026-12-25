@@ -281,21 +281,16 @@ mod p0_p1_guards {
     }
 }
 
-mod wave26b_multipart_guards {
-    use core::hash::{Hash, Hasher};
+#[path = "common/hash.rs"]
+mod hash_util;
+
+mod multipart_cd_and_hash_guards {
+    use super::hash_util::assert_hash_eq;
     use marbhttp_body::multipart::{decode_rfc8187_utf8, parse_content_disposition, ContentDisposition, FieldRule, FormPartSpec, MultipartConfig, MultipartError, MultipartFieldRules, MultipartStep};
     #[cfg(feature = "alloc")]
     use marbhttp_body::multipart::{MultipartDecoder, MultipartEncoder};
     #[cfg(feature = "alloc")]
     use marbhttp_body::SliceSink;
-
-    fn assert_hash_eq<T: Hash + Eq + Clone + core::fmt::Debug>(v: T) {
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        v.hash(&mut h1);
-        v.clone().hash(&mut h2);
-        assert_eq!(h1.finish(), h2.finish());
-    }
 
     #[test]
     fn content_disposition_strict_ctl_rejection_and_unescape_name() {

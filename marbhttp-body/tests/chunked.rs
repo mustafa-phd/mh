@@ -1502,19 +1502,14 @@ mod wave25b_guards {
     }
 }
 
-mod wave26b_chunked_guards {
-    use core::hash::{Hash, Hasher};
+#[path = "common/hash.rs"]
+mod hash_util;
+
+mod chunked_trailer_and_hash_guards {
+    use super::hash_util::assert_hash_eq;
     use marbhttp_body::{
         decode_chunked_in_place, decode_chunked_with_trailers, BodyConfig, BodyError, ChunkedDecoder, DecodedChunked, DrainStep, EncodeError, InPlaceDecoded, InPlaceStep, SizeHint, Step, Trailer, TrailerIter,
     };
-
-    fn assert_hash_eq<T: Hash + Eq + Clone + core::fmt::Debug>(v: T) {
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        v.hash(&mut h1);
-        v.clone().hash(&mut h2);
-        assert_eq!(h1.finish(), h2.finish());
-    }
 
     #[test]
     fn avx2_trailer_straddle_boundaries_16_to_68_bytes() {
@@ -1558,6 +1553,27 @@ mod wave26b_chunked_guards {
                     }
                 }
             }
+        }
+
+        // Multi-line 16-to-64-byte AVX2 straddles: first line length sweeps 16..=64 so the second
+        // trailer's name, colon, value, and terminating CRLF straddle 16/32/48/64-byte SIMD lanes.
+        for first_val_len in 8..=56 {
+            let v1 = vec![b'1'; first_val_len];
+            let v2 = b"straddle-val-1234567890";
+            let trl = [b"X-One: ".as_slice(), &v1, b"\r\nX-Two: ", v2, b"\r\n"].concat();
+            let wire = [b"0\r\n".as_slice(), &trl, b"\r\n"].concat();
+            let dec = decode_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
+            let trls: Vec<_> = TrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
+            assert_eq!(trls, vec![Trailer { name: b"X-One", value: &v1 }, Trailer { name: b"X-Two", value: v2 }]);
+            let mut ip_buf = wire.clone();
+            let ip = decode_chunked_in_place(&mut ip_buf, &cfg).unwrap();
+            assert_eq!(ip.trailers(&ip_buf), trl.as_slice());
+
+            // Second trailer missing colon at straddled offset must be rejected by all decoders
+            let bad_wire = [b"0\r\nX-One: ".as_slice(), &v1, b"\r\nNoColonLine\r\n\r\n"].concat();
+            assert_eq!(decode_chunked_with_trailers(&bad_wire, &cfg, |_| {}), Err(BodyError::MalformedTrailer));
+            assert_eq!(decode_chunked_in_place(&mut bad_wire.clone(), &cfg), Err(BodyError::MalformedTrailer));
+            assert_eq!(ChunkedDecoder::new(cfg).step(&bad_wire), Err(BodyError::MalformedTrailer));
         }
     }
 

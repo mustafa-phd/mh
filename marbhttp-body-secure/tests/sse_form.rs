@@ -50,8 +50,11 @@ compact_items! {
     }
 }
 
-mod wave26b_secure_sse_form_guards {
-    use core::hash::{Hash, Hasher};
+#[path = "../../marbhttp-body/tests/common/hash.rs"]
+mod hash_util;
+
+mod secure_sse_form_guards {
+    use super::hash_util::assert_hash_eq;
     use marbhttp_body_secure::form::SecureFormConfig;
     use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseEncoder, SseError, SseEvent};
     use marbhttp_body_secure::SliceSink;
@@ -65,6 +68,13 @@ mod wave26b_secure_sse_form_guards {
         assert_eq!(enc_line0.keep_alive(&mut sink0), Err(SseError::LineTooLong));
         assert!(sink0.as_slice().is_empty() && enc_line0.wire_written() == 0);
 
+        // Exact max_line_bytes == 1 accepts keep_alive(":\n") while rejecting non-empty comment
+        let mut enc_line1 = SecureSseEncoder::new(SecureSseConfig::new().with_max_line_bytes(1));
+        let mut sink_l1 = SliceSink::new(&mut buf);
+        assert_eq!(enc_line1.keep_alive(&mut sink_l1), Ok(2));
+        assert_eq!(enc_line1.comment(b"x", &mut sink_l1), Err(SseError::LineTooLong));
+        assert_eq!((sink_l1.as_slice(), enc_line1.wire_written()), (b":\n".as_slice(), 2));
+
         let mut enc_stream1 = SecureSseEncoder::new(SecureSseConfig::new().with_max_stream_bytes(1));
         let mut sink1 = SliceSink::new(&mut buf);
         assert_eq!(enc_stream1.keep_alive(&mut sink1), Err(SseError::StreamTooLarge));
@@ -75,7 +85,25 @@ mod wave26b_secure_sse_form_guards {
         assert_eq!(enc_stream4.keep_alive(&mut sink4), Ok(2));
         assert_eq!(enc_stream4.keep_alive(&mut sink4), Ok(2));
         assert_eq!(enc_stream4.keep_alive(&mut sink4), Err(SseError::StreamTooLarge));
-        assert_eq!(sink4.as_slice(), b":\n:\n");
+        assert_eq!((sink4.as_slice(), enc_stream4.wire_written()), (b":\n:\n".as_slice(), 4));
+
+        // SinkOverflow atomicity: 0-byte and 1-byte sinks leave wire_written and sink unchanged
+        let mut enc_ovf = SecureSseEncoder::new(SecureSseConfig::new());
+        let mut b0 = [0u8; 0];
+        let mut b1 = [0u8; 1];
+        assert_eq!(enc_ovf.keep_alive(&mut SliceSink::new(&mut b0)), Err(SseError::SinkOverflow));
+        assert_eq!(enc_ovf.keep_alive(&mut SliceSink::new(&mut b1)), Err(SseError::SinkOverflow));
+        assert_eq!(enc_ovf.wire_written(), 0);
+
+        // Interleaved keep_alive + comment + data + end_event under tight max_stream_bytes & max_comment_bytes
+        let mut enc_mix = SecureSseEncoder::new(SecureSseConfig::new().with_max_comment_bytes(3).with_max_stream_bytes(16));
+        let mut sink_mix = SliceSink::new(&mut buf);
+        assert_eq!(enc_mix.keep_alive(&mut sink_mix), Ok(2)); // ":\n" (2B; comment_bytes still 0)
+        assert_eq!(enc_mix.comment(b"ok", &mut sink_mix), Ok(5)); // ": ok\n" (7B total; comment_bytes = 3)
+        assert_eq!(enc_mix.data(b"hi", &mut sink_mix), Ok(9)); // "data: hi\n" (16B total)
+        assert_eq!(enc_mix.keep_alive(&mut sink_mix), Err(SseError::StreamTooLarge));
+        assert_eq!(enc_mix.end_event(&mut sink_mix), Err(SseError::StreamTooLarge));
+        assert_eq!((sink_mix.as_slice(), enc_mix.wire_written()), (b":\n: ok\ndata: hi\n".as_slice(), 16));
 
         // SecureSseEncoder::encode_event atomicity and limit enforcement
         let cfg = SecureSseConfig::new().with_max_fields_per_event(2);
@@ -91,16 +119,8 @@ mod wave26b_secure_sse_form_guards {
         assert_eq!(sink.as_slice(), b"id: 1\ndata: hi\n\n");
 
         // Hash derives on secure configs
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        SecureSseConfig::new().hash(&mut h1);
-        SecureSseConfig::new().hash(&mut h2);
-        assert_eq!(h1.finish(), h2.finish());
-        let mut h3 = std::collections::hash_map::DefaultHasher::new();
-        let mut h4 = std::collections::hash_map::DefaultHasher::new();
-        SecureFormConfig::new().hash(&mut h3);
-        SecureFormConfig::new().hash(&mut h4);
-        assert_eq!(h3.finish(), h4.finish());
+        assert_hash_eq(SecureSseConfig::new());
+        assert_hash_eq(SecureFormConfig::new());
     }
 
     #[cfg(feature = "alloc")]

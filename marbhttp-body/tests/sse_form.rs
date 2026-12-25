@@ -110,19 +110,14 @@ mod sse_codec {
     }
 }
 
-mod wave26b_sse_form_guards {
-    use core::hash::{Hash, Hasher};
+#[path = "common/hash.rs"]
+mod hash_util;
+
+mod sse_form_and_hash_guards {
+    use super::hash_util::assert_hash_eq;
     use marbhttp_body::form::{FormConfig, FormError, FormIter, FormStep};
     use marbhttp_body::sse::{SseConfig, SseEncoder, SseError, SseEvent, SseStep};
     use marbhttp_body::SliceSink;
-
-    fn assert_hash_eq<T: Hash + Eq + Clone + core::fmt::Debug>(v: T) {
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        v.hash(&mut h1);
-        v.clone().hash(&mut h2);
-        assert_eq!(h1.finish(), h2.finish());
-    }
 
     #[test]
     fn sse_event_builder_encode_event_atomicity_and_hash_derives() {
