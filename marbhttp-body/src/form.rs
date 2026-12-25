@@ -12,7 +12,7 @@
 
 use marbhttp_header_secure::{_swar::word_has_mask, bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT};
 
-use crate::{find_byte_simd, find_simd_swar, HEX_UPPER};
+use crate::{find_byte_simd, find_simd_32_16, find_simd_swar, HEX_UPPER};
 
 compact_items! {
     const FORM_LUT: [u8; 256] = { let (mut t, mut i) = ([2u8; 256], 0usize); while i < 256 { let b = i as u8; t[i] = match b { 0x00 | b'&' | b'+' | b'%' => 0, b'=' => 1, _ => 2 } | if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') { 4 } else { 0 }; i += 1; } t };
@@ -78,7 +78,7 @@ compact_items! {
                     } else { break; } } self.charge_wire(pos - esc_start)?; return self.emit_scratch(w, pos, is_name); } }
         #[doc = "Signals EOF on the form stream; call in a loop until [`FormStep::End`] to flush any final field boundary (or non-strict trailing `%`)."]
         pub fn finish(&mut self) -> Result<FS<'_>, FE> { match self.state { FormState::Errored => Err(self.latched()), FormState::Done => Ok(FS::End { consumed: 0 }), FormState::Between | FormState::Finishing => { self.state = FormState::Done; Ok(FS::End { consumed: 0 }) } FormState::Name | FormState::Value => { let is_name = matches!(self.state, FormState::Name); if self.carry_len > 0 { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(0, is_name) }; } else if self.config.require_utf8 && self.utf8_len != 0 { return Err(self.fail(FE::InvalidUtf8)); } self.state = FormState::Finishing; Ok(FS::FieldEnd { consumed: 0 }) } } } }
-    #[inline(always)] fn find_form_unsafe(s: &[u8]) -> usize { let mut i = find_simd_swar(s, |b| !(((b | 0x20).wrapping_sub(b'a') <= 25) | (b.wrapping_sub(b'0') <= 9) | (b == b'*') | (b == b'-') | (b == b'.') | (b == b'_')), |_| 1); while i + 4 <= s.len() && (FORM_LUT[s[i] as usize] & FORM_LUT[s[i + 1] as usize] & FORM_LUT[s[i + 2] as usize] & FORM_LUT[s[i + 3] as usize] & 4) != 0 { i += 4; } while i < s.len() && (FORM_LUT[s[i] as usize] & 4) != 0 { i += 1; } i }
+    #[inline(always)] fn find_form_unsafe(s: &[u8]) -> usize { let mut i = find_simd_32_16(s, |b| !(((b | 0x20).wrapping_sub(b'a') <= 25) | (b.wrapping_sub(b'0') <= 9) | (b == b'*') | (b == b'-') | (b == b'.') | (b == b'_'))); while i + 4 <= s.len() && (FORM_LUT[s[i] as usize] & FORM_LUT[s[i + 1] as usize] & FORM_LUT[s[i + 2] as usize] & FORM_LUT[s[i + 3] as usize] & 4) != 0 { i += 4; } while i < s.len() && (FORM_LUT[s[i] as usize] & 4) != 0 { i += 1; } i }
     #[inline(always)] fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
         if first == raw.len() { return out.try_extend_from_slice(raw).map_err(FE::from); } else if first > 0 { out.try_extend_from_slice(&raw[..first])?; }
         let (mut i, mut utf8_ok, mut buf, mut w) = (first, !CHECK || !require_utf8, [0u8; 64], 0usize);

@@ -54,7 +54,17 @@ compact_items! {
         #[inline] fn step_lines<'a>(&mut self, buf: &'a [u8], mut pos: usize) -> Result<SS<'a>, SE> { loop {
             if self.skip_lf { if pos >= buf.len() { return Ok(SS::Incomplete { consumed: pos }); } self.skip_lf = false; if buf[pos] == b'\n' { self.charge_stream(1)?; pos += 1; } }
             if pos >= buf.len() { return Ok(SS::Incomplete { consumed: pos }); } let rem = &buf[pos..]; if self.line_scanned > rem.len() { self.line_scanned = 0; }
-            let eol = match find_eol_simd(&rem[self.line_scanned..]) { Some(rel) => { let e = self.line_scanned + rel; self.line_scanned = 0; e } None => return if rem.len() > self.config.max_line_bytes { Err(self.fail(SE::LineTooLong)) } else { self.line_scanned = rem.len(); Ok(SS::Incomplete { consumed: pos }) } };
+            let scan_lim = rem.len().min(self.config.max_line_bytes.saturating_add(1));
+            let eol = match find_eol_simd(&rem[self.line_scanned..scan_lim]) {
+                Some(rel) => { let e = self.line_scanned + rel; self.line_scanned = 0; e }
+                None => {
+                    if rem.len() > self.config.max_line_bytes { return Err(self.fail(SE::LineTooLong)); }
+                    if self.total_bytes.saturating_add(rem.len() as u64) > self.config.max_stream_bytes { return Err(self.fail(SE::StreamTooLarge)); }
+                    if rem[0] == b':' { if self.comment_bytes.saturating_add(rem.len() - 1) > self.config.max_comment_bytes { return Err(self.fail(SE::CommentTooLarge)); } }
+                    else if self.event_bytes.saturating_add(rem.len()) > self.config.max_event_bytes { return Err(self.fail(SE::EventTooLarge)); }
+                    self.line_scanned = rem.len(); return Ok(SS::Incomplete { consumed: pos });
+                }
+            };
             if eol > self.config.max_line_bytes { return Err(self.fail(SE::LineTooLong)); }
             let (line, term) = (&rem[..eol], if rem[eol] == b'\r' { if eol + 1 < rem.len() { 1 + usize::from(rem[eol + 1] == b'\n') } else { self.skip_lf = true; 1 } } else { 1 });
             self.charge_stream(eol + term)?; pos += eol + term;
