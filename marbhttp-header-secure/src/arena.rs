@@ -26,20 +26,13 @@ impl_default!(FieldBlock => Self::new());
 compact_items! {
     /// Mutable references to the inline storage of a [`FieldBlock`] when unspilled.
     pub struct FieldBlockInlineParts<'a> {
-        #[doc = "Inline backing byte buffer (including 32-byte tail padding)."] pub buf: &'a mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD],
-        #[doc = "Current used byte length in `buf`."] pub buf_len: &'a mut usize,
-        #[doc = "Inline decoded [`Header`] span array."] pub headers: &'a mut [Header; FIELD_BLOCK_INLINE_HDRS],
-        #[doc = "Current used header count in `headers`."] pub hdr_len: &'a mut usize,
+        #[doc = "Inline backing byte buffer (including 32-byte tail padding)."] pub buf: &'a mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], #[doc = "Current used byte length in `buf`."] pub buf_len: &'a mut usize,
+        #[doc = "Inline decoded [`Header`] span array."] pub headers: &'a mut [Header; FIELD_BLOCK_INLINE_HDRS], #[doc = "Current used header count in `headers`."] pub hdr_len: &'a mut usize,
         #[doc = "Packed 4x16 provenance bitmask for headers `0..16`."] pub prov_packed: &'a mut u64,
     }
     /// Entry metadata stored inside [`DynamicArena`]'s power-of-2 ring buffer.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct ArenaEntry<M: Copy + Default> {
-        #[doc = "Byte offset into the flat arena buffer."] pub off: u32,
-        #[doc = "Name length in bytes."] pub name_len: u32,
-        #[doc = "Value length in bytes."] pub val_len: u32,
-        #[doc = "Protocol-specific metadata (e.g., HPACK `static_idx: u8` or QPACK `ref_count: u32`)."] pub meta: M,
-    }
+    pub struct ArenaEntry<M: Copy + Default> { #[doc = "Byte offset into the flat arena buffer."] pub off: u32, #[doc = "Name length in bytes."] pub name_len: u32, #[doc = "Value length in bytes."] pub val_len: u32, #[doc = "Protocol-specific metadata (e.g., HPACK `static_idx: u8` or QPACK `ref_count: u32`)."] pub meta: M }
     /// Decoded header block with inline scratch storage (512B buffer + 24 headers) and heap spill.
     #[derive(Clone, Debug)]
     pub struct FieldBlock {
@@ -67,33 +60,21 @@ compact_items! {
             if !self.heap_headers.is_empty() { self.heap_headers.clear(); }
             if !self.never_indexed_extra.is_empty() { self.never_indexed_extra.clear(); }
         }
-        /// Returns the contiguous backing byte buffer.
-        #[inline(always)] pub fn buffer(&self) -> &[u8] { if self.heap_buf.is_empty() { &self.inline_buf[..self.inline_buf_len] } else { &self.heap_buf } }
-        /// Returns the decoded [`Header`] span slice.
-        #[inline(always)] pub fn headers(&self) -> &[Header] { if self.heap_headers.is_empty() { &self.inline_headers[..self.inline_hdr_len] } else { &self.heap_headers } }
-        /// Returns the number of decoded headers.
-        #[inline(always)] pub fn len(&self) -> usize { if self.heap_headers.is_empty() { self.inline_hdr_len } else { self.heap_headers.len() } }
-        /// Returns `true` if no headers are stored.
-        #[inline(always)] pub fn is_empty(&self) -> bool { self.len() == 0 }
-        /// Returns static-table provenance bitmasks `(static_name_mask, static_val_mask)`.
-        #[inline(always)] pub const fn static_masks(&self) -> (u64, u64) { let p = self.inline_prov_packed; (self.static_name_mask | (p & 0xFFFF), self.static_val_mask | ((p >> 16) & 0xFFFF)) }
-        /// Returns full per-header validation provenance bitmasks.
-        #[inline(always)] pub const fn validation_provenance(&self) -> ValidationProvenance {
+        #[doc = "Returns the contiguous backing byte buffer."] #[inline(always)] pub fn buffer(&self) -> &[u8] { if self.heap_buf.is_empty() { &self.inline_buf[..self.inline_buf_len] } else { &self.heap_buf } }
+        #[doc = "Returns the decoded [`Header`] span slice."] #[inline(always)] pub fn headers(&self) -> &[Header] { if self.heap_headers.is_empty() { &self.inline_headers[..self.inline_hdr_len] } else { &self.heap_headers } }
+        #[doc = "Returns the number of decoded headers."] #[inline(always)] pub fn len(&self) -> usize { if self.heap_headers.is_empty() { self.inline_hdr_len } else { self.heap_headers.len() } }
+        #[doc = "Returns `true` if no headers are stored."] #[inline(always)] pub fn is_empty(&self) -> bool { self.len() == 0 }
+        #[doc = "Returns static-table provenance bitmasks `(static_name_mask, static_val_mask)`."] #[inline(always)] pub const fn static_masks(&self) -> (u64, u64) { let p = self.inline_prov_packed; (self.static_name_mask | (p & 0xFFFF), self.static_val_mask | ((p >> 16) & 0xFFFF)) }
+        #[doc = "Returns full per-header validation provenance bitmasks."] #[inline(always)] pub const fn validation_provenance(&self) -> ValidationProvenance {
             let p = self.inline_prov_packed;
             ValidationProvenance { valid_name: self.static_name_mask | (p & 0xFFFF), valid_value: self.static_val_mask | ((p >> 16) & 0xFFFF), non_forbidden: self.non_forbidden_mask | ((p >> 32) & 0xFFFF), valid_pchar: self.pchar_val_mask | (p >> 48) }
         }
-        /// Returns `true` if the decoded header at `index` had the never-indexed flag set.
-        #[inline] pub fn is_never_indexed(&self, index: usize) -> bool {
-            if index >= self.len() { false }
-            else if index < 64 { (self.never_indexed_mask & (1u64 << index)) != 0 }
-            else { self.never_indexed_extra.get((index - 64) >> 6).is_some_and(|&w| (w & (1u64 << ((index - 64) & 63))) != 0) }
+        #[doc = "Returns `true` if the decoded header at `index` had the never-indexed flag set."] #[inline] pub fn is_never_indexed(&self, index: usize) -> bool {
+            if index >= self.len() { false } else if index < 64 { (self.never_indexed_mask & (1u64 << index)) != 0 } else { self.never_indexed_extra.get((index - 64) >> 6).is_some_and(|&w| (w & (1u64 << ((index - 64) & 63))) != 0) }
         }
-        /// Returns `(name, value)` byte slices for header `index`.
-        #[inline] pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> { let (h, buf) = (self.headers().get(index)?, self.buffer()); Some((h.name.as_slice(buf), h.value.as_slice(buf))) }
-        /// Iterates over decoded `(name, value)` byte slices.
-        #[inline] pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> { let buf = self.buffer(); self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf))) }
-        /// Iterates over decoded `(name, value, never_indexed)` tuples.
-        #[inline] pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> { let buf = self.buffer(); self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i))) }
+        #[doc = "Returns `(name, value)` byte slices for header `index`."] #[inline] pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> { let (h, buf) = (self.headers().get(index)?, self.buffer()); Some((h.name.as_slice(buf), h.value.as_slice(buf))) }
+        #[doc = "Iterates over decoded `(name, value)` byte slices."] #[inline] pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> { let buf = self.buffer(); self.headers().iter().map(move |h| (h.name.as_slice(buf), h.value.as_slice(buf))) }
+        #[doc = "Iterates over decoded `(name, value, never_indexed)` tuples."] #[inline] pub fn iter_with_flags(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> { let buf = self.buffer(); self.headers().iter().enumerate().map(move |(i, h)| (h.name.as_slice(buf), h.value.as_slice(buf), self.is_never_indexed(i))) }
         #[cold] #[inline(never)] fn spill_buf(&mut self, extra: usize) { self.heap_buf.reserve(self.inline_buf_len + extra); self.heap_buf.extend_from_slice(&self.inline_buf[..self.inline_buf_len]); }
         #[cold] #[inline(never)] fn spill_headers(&mut self) { self.heap_headers.reserve(FIELD_BLOCK_INLINE_HDRS * 2); self.heap_headers.extend_from_slice(&self.inline_headers[..self.inline_hdr_len]); }
         #[cold] #[inline(never)] fn mark_never_indexed_extra(&mut self, idx: usize) {
@@ -167,22 +148,14 @@ compact_items! {
             let (ns, vs) = (self.append_bytes(name), self.append_bytes(value));
             self.push_span_header(Header { name: ns, value: vs }, static_name, static_val, never_indexed);
         }
-        #[cold] #[inline(never)] fn push_slow(&mut self, name: &[u8], value: &[u8]) {
-            let hdr = Header { name: self.append_bytes(name), value: self.append_bytes(value) };
-            let i = self.inline_hdr_len;
-            if self.heap_headers.is_empty() && i < FIELD_BLOCK_INLINE_HDRS { (self.inline_headers[i], self.inline_hdr_len) = (hdr, i + 1); }
-            else { if self.heap_headers.is_empty() { self.spill_headers(); } self.heap_headers.push(hdr); }
-        }
-        /// Appends a `(name, value)` pair with default (non-static, indexable) flags.
-        #[inline] pub fn push(&mut self, name: &[u8], value: &[u8]) {
+        #[cold] #[inline(never)] fn push_slow(&mut self, name: &[u8], value: &[u8]) { let hdr = Header { name: self.append_bytes(name), value: self.append_bytes(value) }; self.push_span_header_flags(hdr, 0); }
+        #[doc = "Appends a `(name, value)` pair with default (non-static, indexable) flags."] #[inline] pub fn push(&mut self, name: &[u8], value: &[u8]) {
             let (nl, vl, start, i) = (name.len(), value.len(), self.inline_buf_len, self.inline_hdr_len);
             if (self.heap_buf.len() | self.heap_headers.len()) == 0 && let Some(total) = nl.checked_add(vl) && start + total <= FIELD_BLOCK_INLINE_BUF && i < FIELD_BLOCK_INLINE_HDRS {
                 let voff = start + nl;
-                copy_short_inline(&mut self.inline_buf[start..voff], name);
-                copy_short_inline(&mut self.inline_buf[voff..start + total], value);
+                copy_short_inline(&mut self.inline_buf[start..voff], name); copy_short_inline(&mut self.inline_buf[voff..start + total], value);
                 (self.inline_buf_len, self.inline_hdr_len) = (start + total, i + 1);
-                self.inline_headers[i] = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: voff as u32, len: vl as u32 } };
-                return;
+                self.inline_headers[i] = Header { name: Span { off: start as u32, len: nl as u32 }, value: Span { off: voff as u32, len: vl as u32 } }; return;
             }
             self.push_slow(name, value);
         }
@@ -190,20 +163,11 @@ compact_items! {
             let (val_len, start) = (pair.len() - name_len, self.append_bytes(pair).off);
             self.push_span_header_flags(Header { name: Span { off: start, len: name_len as u32 }, value: Span { off: start + name_len as u32, len: val_len as u32 } }, flags);
         }
-        /// Returns mutable references to inline storage when neither buffer nor header list has spilled to heap.
-        #[inline(always)] pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
-            ((self.heap_buf.len() | self.heap_headers.len()) == 0).then_some(FieldBlockInlineParts {
-                buf: &mut self.inline_buf, buf_len: &mut self.inline_buf_len, headers: &mut self.inline_headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed,
-            })
+        #[doc = "Returns mutable references to inline storage when neither buffer nor header list has spilled to heap."] #[inline(always)] pub fn inline_parts_mut(&mut self) -> Option<FieldBlockInlineParts<'_>> {
+            ((self.heap_buf.len() | self.heap_headers.len()) == 0).then_some(FieldBlockInlineParts { buf: &mut self.inline_buf, buf_len: &mut self.inline_buf_len, headers: &mut self.inline_headers, hdr_len: &mut self.inline_hdr_len, prov_packed: &mut self.inline_prov_packed })
         }
-        /// Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer for an indexed header (never `never_indexed`).
-        #[inline(always)] pub fn push_packed_pair_indexed(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
-            let (i, start) = (self.inline_hdr_len, self.inline_buf_len);
-            if (self.heap_buf.len() | self.heap_headers.len()) == 0 && start + len <= FIELD_BLOCK_INLINE_BUF && i < 16 {
-                copy_short_padded(&mut self.inline_buf, start, src_padded, src_off, len);
-                self.commit_inline_pair(start, len, name_len, i, flags & 0x0F); return;
-            }
-            self.push_packed_pair_padded(src_padded, src_off, len, name_len, flags);
+        #[doc = "Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer for an indexed header (never `never_indexed`)."] #[inline(always)] pub fn push_packed_pair_indexed(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
+            self.push_packed_pair_padded(src_padded, src_off, len, name_len, flags & 0x0F);
         }
         /// Appends a contiguous `pair` (`name || value`) from a 32-byte tail-padded buffer using branchless [`copy_short_padded`].
         #[inline(always)] pub fn push_packed_pair_padded(&mut self, src_padded: &[u8], src_off: usize, len: usize, name_len: usize, flags: u8) {
@@ -276,65 +240,32 @@ compact_items! {
         buf: Vec<u8>, data_len: usize, entries: Vec<ArenaEntry<M>>, head: usize, count: usize, size: usize, capacity: usize, inserted: u64, dropped: u64,
     }
     impl<M: Copy + Default> DynamicArena<M> {
-        /// Creates an empty [`DynamicArena`] with `capacity` bytes.
-        #[inline] pub const fn new(capacity: usize) -> Self { Self { buf: Vec::new(), data_len: 0, entries: Vec::new(), head: 0, count: 0, size: 0, capacity, inserted: 0, dropped: 0 } }
-        /// Returns the current byte size of resident entries (including 32-byte RFC overhead each).
-        #[inline(always)] pub const fn size(&self) -> usize { self.size }
-        /// Returns the active capacity in bytes.
-        #[inline(always)] pub const fn capacity(&self) -> usize { self.capacity }
-        /// Returns the number of resident entries.
-        #[inline(always)] pub const fn len(&self) -> usize { self.count }
-        /// Returns `true` if no entries are resident.
-        #[inline(always)] pub const fn is_empty(&self) -> bool { self.count == 0 }
-        /// Returns the total number of entries ever inserted.
-        #[inline(always)] pub const fn insert_count(&self) -> u64 { self.inserted }
-        /// Returns the total number of entries evicted.
-        #[inline(always)] pub const fn dropped_count(&self) -> u64 { self.dropped }
-        /// Returns the active backing byte arena (excluding readable tail padding).
-        #[inline(always)] pub fn buffer(&self) -> &[u8] { &self.buf[..self.data_len] }
-        /// Returns the full backing byte arena including 32 bytes of readable tail padding.
-        #[inline(always)] pub fn padded_buffer(&self) -> &[u8] { if self.data_len == 0 { &[0u8; FIELD_BLOCK_INLINE_PAD] } else { &self.buf[..self.data_len + FIELD_BLOCK_INLINE_PAD] } }
-        /// Returns raw ring-buffer parts `(entries, padded_buffer, head, count)` for hoisted tight-loop lookups.
-        #[inline(always)] pub fn ring_parts(&self) -> (&[ArenaEntry<M>], &[u8], usize, usize) { (&self.entries, self.padded_buffer(), self.head, self.count) }
-        /// Returns raw ring-buffer metadata parts `(entries, head, count)` without touching the backing byte buffer.
-        #[inline(always)] pub fn entry_ring_parts(&self) -> (&[ArenaEntry<M>], usize, usize) { (&self.entries, self.head, self.count) }
-        /// Updates `capacity` and evicts oldest entries until `size <= new_capacity`.
-        #[inline] pub fn set_capacity(&mut self, new_capacity: usize) { self.capacity = new_capacity; self.evict_to(new_capacity); }
-        /// Clears all resident entries while keeping `capacity` and monotonic `inserted` count.
-        #[inline] pub fn clear(&mut self) { self.dropped += self.count as u64; (self.count, self.head, self.size, self.data_len) = (0, 0, 0, 0); }
-        #[inline(always)] fn slice_entry(&self, e: ArenaEntry<M>) -> Option<(&[u8], &[u8])> {
-            let (s, nl) = (e.off as usize, e.name_len as usize);
-            let kv = self.buffer().get(s..s + nl + e.val_len as usize)?;
-            Some((&kv[..nl], &kv[nl..]))
-        }
-        /// Looks up metadata by newest-first index (`0` = most recently inserted, HPACK style).
-        #[inline(always)] pub fn get_newest_meta(&self, newest_idx: usize) -> Option<ArenaEntry<M>> { (newest_idx < self.count).then(|| self.entries[self.head.wrapping_add(self.count - 1 - newest_idx) & (self.entries.len() - 1)]) }
-        /// Looks up `(name, value)` by newest-first index (`0` = most recently inserted, HPACK style).
-        #[inline] pub fn get_newest(&self, newest_idx: usize) -> Option<(&[u8], &[u8])> { self.slice_entry(self.get_newest_meta(newest_idx)?) }
-        /// Looks up contiguous `(name_and_value, name_len, meta)` by newest-first index.
-        #[inline(always)] pub fn get_newest_packed(&self, newest_idx: usize) -> Option<(&[u8], usize, M)> {
-            let e = self.get_newest_meta(newest_idx)?; let (s, nl) = (e.off as usize, e.name_len as usize);
-            Some((&self.buf[s..s + nl + e.val_len as usize], nl, e.meta))
-        }
-        /// Looks up metadata by oldest-first relative index (`0` = oldest resident entry).
-        #[inline(always)] pub fn get_oldest_meta(&self, oldest_idx: usize) -> Option<ArenaEntry<M>> { (oldest_idx < self.count).then(|| self.entries[self.head.wrapping_add(oldest_idx) & (self.entries.len() - 1)]) }
-        /// Looks up metadata by monotonic absolute index (`dropped_count <= abs_idx < insert_count`, QPACK style).
-        #[inline(always)] pub fn get_absolute_meta(&self, abs_idx: u64) -> Option<ArenaEntry<M>> { self.get_oldest_meta(usize::try_from(abs_idx.checked_sub(self.dropped)?).ok()?) }
-        /// Looks up mutable metadata by monotonic absolute index (e.g. for QPACK `ref_count`).
-        #[inline(always)] pub fn meta_mut_absolute(&mut self, abs_idx: u64) -> Option<&mut M> {
-            let rel = usize::try_from(abs_idx.checked_sub(self.dropped)?).ok()?;
-            if rel >= self.count { return None; }
+        #[doc = "Creates an empty [`DynamicArena`] with `capacity` bytes."] #[inline] pub const fn new(capacity: usize) -> Self { Self { buf: Vec::new(), data_len: 0, entries: Vec::new(), head: 0, count: 0, size: 0, capacity, inserted: 0, dropped: 0 } }
+        #[doc = "Returns the current byte size of resident entries (including 32-byte RFC overhead each)."] #[inline(always)] pub const fn size(&self) -> usize { self.size }
+        #[doc = "Returns the active capacity in bytes."] #[inline(always)] pub const fn capacity(&self) -> usize { self.capacity }
+        #[doc = "Returns the number of resident entries."] #[inline(always)] pub const fn len(&self) -> usize { self.count }
+        #[doc = "Returns `true` if no entries are resident."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.count == 0 }
+        #[doc = "Returns the total number of entries ever inserted."] #[inline(always)] pub const fn insert_count(&self) -> u64 { self.inserted }
+        #[doc = "Returns the total number of entries evicted."] #[inline(always)] pub const fn dropped_count(&self) -> u64 { self.dropped }
+        #[doc = "Returns the active backing byte arena (excluding readable tail padding)."] #[inline(always)] pub fn buffer(&self) -> &[u8] { &self.buf[..self.data_len] }
+        #[doc = "Returns the full backing byte arena including 32 bytes of readable tail padding."] #[inline(always)] pub fn padded_buffer(&self) -> &[u8] { if self.data_len == 0 { &[0u8; FIELD_BLOCK_INLINE_PAD] } else { &self.buf[..self.data_len + FIELD_BLOCK_INLINE_PAD] } }
+        #[doc = "Returns raw ring-buffer parts `(entries, padded_buffer, head, count)` for hoisted tight-loop lookups."] #[inline(always)] pub fn ring_parts(&self) -> (&[ArenaEntry<M>], &[u8], usize, usize) { (&self.entries, self.padded_buffer(), self.head, self.count) }
+        #[doc = "Returns raw ring-buffer metadata parts `(entries, head, count)` without touching the backing byte buffer."] #[inline(always)] pub fn entry_ring_parts(&self) -> (&[ArenaEntry<M>], usize, usize) { (&self.entries, self.head, self.count) }
+        #[doc = "Updates `capacity` and evicts oldest entries until `size <= new_capacity`."] #[inline] pub fn set_capacity(&mut self, new_capacity: usize) { self.capacity = new_capacity; self.evict_to(new_capacity); }
+        #[doc = "Clears all resident entries while keeping `capacity` and monotonic `inserted` count."] #[inline] pub fn clear(&mut self) { self.dropped += self.count as u64; (self.count, self.head, self.size, self.data_len) = (0, 0, 0, 0); }
+        #[inline(always)] fn slice_entry(&self, e: ArenaEntry<M>) -> Option<(&[u8], &[u8])> { let (s, nl) = (e.off as usize, e.name_len as usize); let kv = self.buffer().get(s..s + nl + e.val_len as usize)?; Some((&kv[..nl], &kv[nl..])) }
+        #[doc = "Looks up metadata by newest-first index (`0` = most recently inserted, HPACK style)."] #[inline(always)] pub fn get_newest_meta(&self, newest_idx: usize) -> Option<ArenaEntry<M>> { (newest_idx < self.count).then(|| self.entries[self.head.wrapping_add(self.count - 1 - newest_idx) & (self.entries.len() - 1)]) }
+        #[doc = "Looks up `(name, value)` by newest-first index (`0` = most recently inserted, HPACK style)."] #[inline] pub fn get_newest(&self, newest_idx: usize) -> Option<(&[u8], &[u8])> { self.slice_entry(self.get_newest_meta(newest_idx)?) }
+        #[doc = "Looks up contiguous `(name_and_value, name_len, meta)` by newest-first index."] #[inline(always)] pub fn get_newest_packed(&self, newest_idx: usize) -> Option<(&[u8], usize, M)> { let e = self.get_newest_meta(newest_idx)?; let (s, nl) = (e.off as usize, e.name_len as usize); Some((&self.buf[s..s + nl + e.val_len as usize], nl, e.meta)) }
+        #[doc = "Looks up metadata by oldest-first relative index (`0` = oldest resident entry)."] #[inline(always)] pub fn get_oldest_meta(&self, oldest_idx: usize) -> Option<ArenaEntry<M>> { (oldest_idx < self.count).then(|| self.entries[self.head.wrapping_add(oldest_idx) & (self.entries.len() - 1)]) }
+        #[doc = "Looks up metadata by monotonic absolute index (`dropped_count <= abs_idx < insert_count`, QPACK style)."] #[inline(always)] pub fn get_absolute_meta(&self, abs_idx: u64) -> Option<ArenaEntry<M>> { self.get_oldest_meta(usize::try_from(abs_idx.checked_sub(self.dropped)?).ok()?) }
+        #[doc = "Looks up mutable metadata by monotonic absolute index (e.g. for QPACK `ref_count`)."] #[inline(always)] pub fn meta_mut_absolute(&mut self, abs_idx: u64) -> Option<&mut M> {
+            let rel = usize::try_from(abs_idx.checked_sub(self.dropped)?).ok()?; if rel >= self.count { return None; }
             let slot = self.head.wrapping_add(rel) & (self.entries.len() - 1); Some(&mut self.entries[slot].meta)
         }
-        /// Looks up `(name, value)` by monotonic absolute index.
-        #[inline] pub fn get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> { self.slice_entry(self.get_absolute_meta(abs_idx)?) }
-        /// Looks up contiguous `(name_and_value, name_len, val_len)` by monotonic absolute index.
-        #[inline(always)] pub fn get_absolute_packed(&self, abs_idx: u64) -> Option<(&[u8], usize, usize)> {
-            let e = self.get_absolute_meta(abs_idx)?; let (s, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize);
-            Some((&self.buf[s..s + nl + vl], nl, vl))
-        }
-        /// Iterates resident [`ArenaEntry`] items from oldest to newest.
-        #[inline] pub fn iter_oldest_to_newest(&self) -> impl Iterator<Item = ArenaEntry<M>> + '_ { let mask = self.entries.len().wrapping_sub(1); (0..self.count).map(move |i| self.entries[self.head.wrapping_add(i) & mask]) }
+        #[doc = "Looks up `(name, value)` by monotonic absolute index."] #[inline] pub fn get_absolute(&self, abs_idx: u64) -> Option<(&[u8], &[u8])> { self.slice_entry(self.get_absolute_meta(abs_idx)?) }
+        #[doc = "Looks up contiguous `(name_and_value, name_len, val_len)` by monotonic absolute index."] #[inline(always)] pub fn get_absolute_packed(&self, abs_idx: u64) -> Option<(&[u8], usize, usize)> { let e = self.get_absolute_meta(abs_idx)?; let (s, nl, vl) = (e.off as usize, e.name_len as usize, e.val_len as usize); Some((&self.buf[s..s + nl + vl], nl, vl)) }
+        #[doc = "Iterates resident [`ArenaEntry`] items from oldest to newest."] #[inline] pub fn iter_oldest_to_newest(&self) -> impl Iterator<Item = ArenaEntry<M>> + '_ { let mask = self.entries.len().wrapping_sub(1); (0..self.count).map(move |i| self.entries[self.head.wrapping_add(i) & mask]) }
         #[cold] #[inline(never)] fn grow_entries(&mut self) {
             let mut next = vec![ArenaEntry::<M>::default(); (self.entries.len() * 2).max(16)];
             if self.count > 0 {

@@ -1,14 +1,10 @@
+mod common;
+use common::{enc_frame, enc_headers};
 use marbhttp_h2::{
-    decode_http2_settings, encode_frame, parse_frame, validate_h2_request, ByteSink, Frame, FrameType, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, Setting,
-    SettingId, SliceSink, StreamPriority,
+    decode_http2_settings, parse_frame, validate_h2_request, ByteSink, Frame, FrameType, H2Config, H2Connection, H2Error, H2Event, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, Setting, SettingId,
+    SliceSink, StreamPriority,
 };
 use marbhttp_header_secure::SecureConfig;
-
-fn enc_frame(frame: &Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_frame(frame, &mut out).unwrap();
-    out
-}
 
 fn enc_raw_settings(pairs: &[(u16, u32)]) -> Vec<u8> {
     let payload_len = pairs.len() * 6;
@@ -190,8 +186,7 @@ fn hpack_huffman_cache_hits_collisions_never_indexed_and_fast_host() {
     }
 
     // Invalid :authority must STILL be rejected on both cache miss and cache hit!
-    let mut bad_blk = Vec::new();
-    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"bad host!"), (b":path", b"/")], &mut bad_blk);
+    let bad_blk = enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"bad host!"), (b":path", b"/")], 0);
     for _ in 0..2 {
         dec.decode_into(&bad_blk, &mut scratch, 65_536).unwrap();
         assert!(validate_h2_request(&scratch, &cfg).is_err());

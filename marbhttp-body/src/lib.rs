@@ -1055,7 +1055,17 @@ compact_items! {
                 _ => { let take = self.core.remaining.min(buf.len() as u64) as usize; if take == 0 { return Ok(if self.core.remaining == 0 { self.core.state = PS::Done; Step::End { trailers: &[], consumed: 0 } } else { Step::Incomplete { consumed: 0 } }); } (self.core.remaining, self.core.total) = (self.core.remaining - take as u64, self.core.total + take as u64); if self.core.remaining == 0 { self.core.state = PS::Done; } Ok(Step::Data { data: &buf[..take], consumed: take }) }
             }
         }
-        #[inline(never)] fn step_slow<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> { match self.kind() { BD_CHUNKED => self.core.step_slow_inner::<false, P, _>(buf, &self.config, |_| {}), BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf) } }
+        #[inline(never)] fn step_slow<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
+            match self.kind() {
+                BD_CHUNKED => {
+                    if self.core.state == PS::Data && self.core.read - self.core.total < 102_390 && !buf.is_empty() && let Some(step) = self.core.step_fast_inline(buf, self.config.max_body()) { return Ok(step); }
+                    let res = self.core.step_slow_tx::<false, P, _>(buf, &self.config, |_| {}); self.core.latch_result::<P, _>(res)
+                }
+                BD_NO_BODY => Ok(Step::End { trailers: &[], consumed: 0 }), _ => self.step_fixed(buf),
+            }
+        }
+        #[cfg(feature = "std")] #[inline(always)] pub(crate) fn direct_read_limit(&self) -> usize { match self.core.state { PS::Fixed | PS::Data => usize::try_from(self.core.remaining).unwrap_or(usize::MAX), _ => 0 } }
+        #[cfg(feature = "std")] #[inline(always)] pub(crate) fn advance_direct(&mut self, n: usize) { let n64 = n as u64; (self.core.remaining, self.core.total, self.core.read) = (self.core.remaining - n64, self.core.total + n64, self.core.read + n64); if self.core.remaining == 0 { match self.kind() { BD_CL => self.core.state = PS::Done, BD_CHUNKED => self.core.state = PS::DataCrlf, _ => {} } } }
         #[doc = "Advances decoding on `buf`, returning the next [`Step`] and bytes consumed."] #[inline(always)] pub fn step<'a>(&mut self, buf: &'a [u8]) -> Result<Step<'a>, P::Error> {
             'slow: {
                 let (data, consumed, limit) = match self.core.state {

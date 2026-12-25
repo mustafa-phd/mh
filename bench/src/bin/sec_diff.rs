@@ -1,36 +1,28 @@
-use std::process::ExitCode;
-
-use bench::diff_oracle::{
-    check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_uri_invariants,
-    HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle,
-};
-use bench::{items, run_help_only_bin, DiffReport};
-
-use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
-use marbhttp_h2::{validate_h2_request, HeaderBlockScratch, HpackDecoder};
-use marbhttp_h3::{parse_h3_frame, validate_h3_request, QpackDecoder, QpackScratch};
-use marbhttp_header_secure::{uri::parse_target_bytes, SecureConfig};
-
-const RESP_SAMPLE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Request-Id: req-0192837465\r\n\r\n";
-const CHUNKED_SAMPLE: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: sha256=abc\r\n\r\n";
-const BODY_SAMPLE: &[u8] = b"0123456789abcdef\r\nhello-world-body";
-const RANGE_SAMPLE: &[u8] = b"bytes=0-499, 500-999, -200, 9000-";
-const COND_SAMPLE: &[u8] = b"Wed, 21 Oct 2015 07:28:00 GMT";
-const URI_SAMPLE: &[u8] = b"https://api.example.com:8443/v1/items?a=1&b=2";
-const H2_SAMPLE: &[u8] = b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90";
-const H3_SAMPLE: &[u8] = b"\x01\x06\x00\x00\xd1\xd7\xc1\x5f";
+use bench::items;
 
 items! {
+    use std::process::ExitCode;
+    use bench::{diff_oracle::{check_strict_and_ntex, record_capped, verify_body_framing_parity, verify_chunked_parity, verify_cond_invariants, verify_h2_invariants, verify_h3_invariants, verify_range_parity, verify_uri_invariants, HttpMessageOracle, ParseVerdict, RequestOracle, ResponseOracle}, run_help_only_bin, DiffReport};
+    use marbhttp_body_secure::{decode_secure_chunked_with_trailers, SecureBodyConfig};
+    use marbhttp_h2::{validate_h2_request, HeaderBlockScratch, HpackDecoder};
+    use marbhttp_h3::{parse_h3_frame, validate_h3_request, QpackDecoder, QpackScratch};
+    use marbhttp_header_secure::{uri::parse_target_bytes, SecureConfig};
+    const RESP_SAMPLE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Request-Id: req-0192837465\r\n\r\n";
+    const CHUNKED_SAMPLE: &[u8] = b"4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: sha256=abc\r\n\r\n";
+    const BODY_SAMPLE: &[u8] = b"0123456789abcdef\r\nhello-world-body";
+    const RANGE_SAMPLE: &[u8] = b"bytes=0-499, 500-999, -200, 9000-";
+    const COND_SAMPLE: &[u8] = b"Wed, 21 Oct 2015 07:28:00 GMT";
+    const URI_SAMPLE: &[u8] = b"https://api.example.com:8443/v1/items?a=1&b=2";
+    const H2_SAMPLE: &[u8] = b"\x00\x00\x06\x01\x04\x00\x00\x00\x01\x82\x87\x84\x85\x88\x90";
+    const H3_SAMPLE: &[u8] = b"\x01\x06\x00\x00\xd1\xd7\xc1\x5f";
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct SecDiffReport { totals: [usize; 11], fails: [usize; 16] }
     impl DiffReport for SecDiffReport { fn has_failures(&self) -> bool { self.fails.iter().any(|&c| c > 0) } }
     fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
         let (mut tm, mut cm) = (0, 0);
         let chk_f = |buf: &[u8], ctx: &str, fail: &mut usize| if let Err(e) = M::verify_framing_parity(buf) { record_capped(fail, 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG)); };
-        let chk_sec = |buf: &[u8], info: Option<(usize, usize, usize, u16)>, ctx: &str, fail: &mut usize| {
-            if let Some((c, hc, oc, _)) = info {
-                if c > buf.len() || hc > 64 || oc > 64 { record_capped(fail, 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len())); }
-                if M::parse_span(buf).is_err() { record_capped(fail, 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG)); }
-            }
+        let chk_sec = |buf: &[u8], info: Option<(usize, usize, usize, u16)>, ctx: &str, fail: &mut usize| if let Some((c, hc, oc, _)) = info {
+            if c > buf.len() || hc > 64 || oc > 64 { record_capped(fail, 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len())); }
+            if M::parse_span(buf).is_err() { record_capped(fail, 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG)); }
         };
         for len in 0..=sample.len() {
             let buf = &sample[..len];
@@ -108,12 +100,7 @@ items! {
             (b"-5\r\nhello\r\n0\r\n\r\n", false), (b"0x5\r\nhello\r\n0\r\n\r\n", false), (b" 5\r\nhello\r\n0\r\n\r\n", false),
             (b"5;ext=\"a\rb\"\r\nhello\r\n0\r\n\r\n", false), (b"5;ext=1\r\nhello\r\n0\r\n\r\nPIPELINED", true), (b"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: evil\r\n\r\n", true),
         ];
-        let body_c: &[&[u8]] = &[
-            b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef",
-            b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n",
-            b"--bnd\r\nBad Header: 1\r\n\r\nbody\r\n--bnd--\r\n",
-            b"form-data; name=\"f\"; filename=\"x.bin\"",
-        ];
+        let body_c: &[&[u8]] = &[b"", b"a", b"\x00\x01\r\n\xff", b"0123456789abcdef0123456789abcdef0123456789abcdef", b"--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--bnd--\r\n", b"--bnd\r\nBad Header: 1\r\n\r\nbody\r\n--bnd--\r\n", b"form-data; name=\"f\"; filename=\"x.bin\""];
         let rng_c: Vec<&[u8]> = b"bytes=0-0|bytes=-0|bytes=10-5|bytes=18446744073709551615-|bytes=18446744073709551616-0|bytes=,|items=0-1|bytes=0-1, 2-3, -4|bytes=0-9, 5-15, 10-20|bytes 0-499/1234|bytes */1234|\"etag\"".split(|&b| b == b'|').collect();
         let cond_c: Vec<&[u8]> = b"Wed, 21 Oct 2015 07:28:00 GMT|Sunday, 06-Nov-94 08:49:37 GMT|Sun Nov  6 08:49:37 1994|Thu, 29 Feb 2024 23:59:60 GMT|Thu, 29 Feb 2023 00:00:00 GMT|\"v1\"|W/\"v1\"|\"a\", W/\"b\"|*|public, max-age=3600, stale-while-revalidate=60|no-cache, no-store, immutable, must-revalidate|max-age=\"bad\"|a=1; b=\"2\"|sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax|zstd, br;q=0.9, gzip;q=0|multipart/form-data; boundary=\"--b;1\"; charset=utf-8|https://api.example.com:8443|true|86400|GET, POST, OPTIONS|Authorization, X-Custom|for=192.0.2.60;proto=http;by=203.0.113.43|203.0.113.195, 70.41.3.18|1.1 vegur, 2.0 edge|Basic dXNlcjpwYXNz|Bearer tok.123-abc|Digest username=\"Mufasa\", realm=\"test\"|u=1, i|\"abc\";k=1|Basic bad\r\nX: 1".split(|&b| b == b'|').collect();
         let uri_c: &[(&[u8], bool)] = &[
@@ -124,25 +111,11 @@ items! {
             (b"http://\t.example.com/", false), (b"//relative.example.com/path", false), (b"/v1/items/42?sort=desc&limit=50", true),
             (b"http://[2001:db8::1]:8080/health?check=full", true), (b"/v1/items/0123456789abcdef0123456789?bad=%2g", false), (b"/v1/items/0123456789abcdef0123456789\x00tail", false),
         ];
-        let h2_smug: &[&[u8]] = &[
-            b"\x82\x87\x84\x00\x11transfer-encoding\x07chunked", b"\x82\x87\x84\x00\x0econtent-length\x015\x00\x0econtent-length\x019", b"\x82\x87\x84\x00\x03x-a\x0bv\r\nX-Smug: 1",
-            b"\x82\x87\x84\x00\x04Host\x0bexample.com", b"\x82\x87\x84\x00\x0ax-reg-head\x011\x86", b"\x82\x87\x84\x00\x0aconnection\x05close",
-        ];
-        let mut h2_c: Vec<&[u8]> = vec![
-            b"", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80", b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678",
-            b"\xff\xff\xff\x00\x00\x00\x00\x00\x01", b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1",
-            b"\x00\x00\x03\x01\x04\x00\x00\x00\x01\x82\x87\x84\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678",
-            b"\x00\x00\x02\x00\x08\x00\x00\x00\x01\x02\x00", b"\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82", b"\x00\x00\x01\x09\x04\x00\x00\x00\x01\x87",
-            b"\x82\x87\x84\x00\x01a\x01b", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x80", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
-        ];
+        let h2_smug: &[&[u8]] = &[b"\x82\x87\x84\x00\x11transfer-encoding\x07chunked", b"\x82\x87\x84\x00\x0econtent-length\x015\x00\x0econtent-length\x019", b"\x82\x87\x84\x00\x03x-a\x0bv\r\nX-Smug: 1", b"\x82\x87\x84\x00\x04Host\x0bexample.com", b"\x82\x87\x84\x00\x0ax-reg-head\x011\x86", b"\x82\x87\x84\x00\x0aconnection\x05close"];
+        let mut h2_c: Vec<&[u8]> = vec![b"", b"\x00\x00\x00\x04\x01\x00\x00\x00\x00", b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x80", b"\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\xff\xff\xff\x00\x00\x00\x00\x00\x01", b"\x00\x00\x07\x10\x00\x00\x00\x00\x00\x00\x00\x00\x01u=1", b"\x00\x00\x03\x01\x04\x00\x00\x00\x01\x82\x87\x84\x00\x00\x05\x00\x01\x00\x00\x00\x01hello", b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", b"\x00\x00\x02\x00\x08\x00\x00\x00\x01\x02\x00", b"\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82", b"\x00\x00\x01\x09\x04\x00\x00\x00\x01\x87", b"\x82\x87\x84\x00\x01a\x01b", b"\x88\x5f\x10application/json", b"\x3f\xe1\x1f\x40\x07x-trace\x05dyn-1\xbe", b"\x80", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"];
         h2_c.extend_from_slice(h2_smug);
         let (h3_res, h3_smug): (&[&[u8]], &[&[u8]]) = (&[b"\x02\x00", b"\x06\x00", b"\x08\x00", b"\x09\x00"], &[b"\x00\x00\xd1\xd7\xc1\x23x-a\x0bv\r\nX-Smug: 1"]);
-        let mut h3_c: Vec<&[u8]> = vec![
-            b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x01\x05\x00\x00\xd1\xd7\xc1\x00\x05hello", b"\x04\x00\x07\x01\x04",
-            b"\x40\x00", b"\x80\x00\x00\x3f", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0",
-            b"\x00hello-dgram", b"\x00\x05hello\x21\x03ext", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81",
-            b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40",
-        ];
+        let mut h3_c: Vec<&[u8]> = vec![b"", b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00", b"\x01\x05\x00\x00\xd1\xd7\xc1\x00\x05hello", b"\x04\x00\x07\x01\x04", b"\x40\x00", b"\x80\x00\x00\x3f", b"\x04\x02\x06\x40\x40", b"\x07\x01\x04", b"\x21\x04test", b"\x80\x0f\x07\x00\x04\x00u=0", b"\x00hello-dgram", b"\x00\x05hello\x21\x03ext", b"\x00\x00\xd1\xd7\xc1", b"\x00\x00\xd9\x5f\x04json", b"\x3f\xe1\x1f\xc0\x07api.com\x47x-qpack\x05dyn-1", b"\x02\x00\x80\x81", b"\xc1\x00\x00\x00\x01\x08\x01\x02\x03\x04\x05\x06\x07\x08\x04\xaa\xbb\xcc\xdd\x00\x40\x40"];
         h3_c.extend_from_slice(h3_res); h3_c.extend_from_slice(h3_smug);
         let (h, mut r, sec_cfg) = (bench::REQ_B430, SecDiffReport::default(), SecureConfig::new());
         (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) = sweep_msg::<RequestOracle>(h, req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], &mut r);
@@ -151,29 +124,17 @@ items! {
         println!("strict-resp-truncations total={} mismatches={}\nresp-hand-cases mismatches={}/{}", r.totals[1], r.fails[1], r.fails[4], r.totals[4]);
         let (chk_raw, uri_raw): (Vec<&[u8]>, Vec<&[u8]>) = (chk_c.iter().map(|&(b, _)| b).collect(), uri_c.iter().map(|&(b, _)| b).collect());
         r.totals[2] = sweep_oracle(CHUNKED_SAMPLE, &chk_raw, "CHUNKED", verify_chunked_parity, &mut r.fails[9]);
-        for (i, &(buf, exp)) in chk_c.iter().enumerate() {
-            let ok = decode_secure_chunked_with_trailers(buf, &SecureBodyConfig::default(), |_| {}).is_ok();
-            if ok != exp { record_capped(&mut r.fails[9], usize::MAX, || format!("SECURE-CHUNKED-VERDICT CASE {i} expected={exp} got={ok}")); }
-        }
+        for (i, &(buf, exp)) in chk_c.iter().enumerate() { let ok = decode_secure_chunked_with_trailers(buf, &SecureBodyConfig::default(), |_| {}).is_ok(); if ok != exp { record_capped(&mut r.fails[9], usize::MAX, || format!("SECURE-CHUNKED-VERDICT CASE {i} expected={exp} got={ok}")); } }
         r.totals[5] = sweep_oracle(RANGE_SAMPLE, &rng_c, "RANGE", verify_range_parity, &mut r.fails[10]);
         r.totals[6] = sweep_oracle(H2_SAMPLE, &h2_c, "H2", verify_h2_invariants, &mut r.fails[11]);
-        for (i, &blk) in h2_smug.iter().enumerate() {
-            let (mut dec, mut sc) = (HpackDecoder::default(), HeaderBlockScratch::new());
-            if dec.decode_into(blk, &mut sc, 65_536).is_ok() && validate_h2_request(&sc, &sec_cfg).is_ok() { record_capped(&mut r.fails[11], usize::MAX, || format!("H2-SMUG-ACCEPTED CASE {i}")); }
-        }
+        for (i, &blk) in h2_smug.iter().enumerate() { let (mut d, mut s) = (HpackDecoder::default(), HeaderBlockScratch::new()); if d.decode_into(blk, &mut s, 65_536).is_ok() && validate_h2_request(&s, &sec_cfg).is_ok() { record_capped(&mut r.fails[11], usize::MAX, || format!("H2-SMUG-ACCEPTED CASE {i}")); } }
         r.totals[7] = sweep_oracle(H3_SAMPLE, &h3_c, "H3", verify_h3_invariants, &mut r.fails[12]);
         for (i, &raw) in h3_res.iter().enumerate() { if parse_h3_frame(raw, 65_536).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-RESERVED-FRAME-ACCEPTED CASE {i}")); } }
-        for (i, &blk) in h3_smug.iter().enumerate() {
-            let (mut dec, mut sc) = (QpackDecoder::new(4096, 0), QpackScratch::new());
-            if dec.decode_field_section(blk, &mut sc, 65_536).is_ok() && validate_h3_request(&sc, &sec_cfg).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-SMUG-QPACK-ACCEPTED CASE {i}")); }
-        }
+        for (i, &blk) in h3_smug.iter().enumerate() { let (mut d, mut s) = (QpackDecoder::new(4096, 0), QpackScratch::new()); if d.decode_field_section(blk, &mut s, 65_536).is_ok() && validate_h3_request(&s, &sec_cfg).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-SMUG-QPACK-ACCEPTED CASE {i}")); } }
         r.totals[8] = sweep_oracle(BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity, &mut r.fails[13]);
         r.totals[9] = sweep_oracle(COND_SAMPLE, &cond_c, "COND", verify_cond_invariants, &mut r.fails[14]);
         r.totals[10] = sweep_oracle(URI_SAMPLE, &uri_raw, "URI", verify_uri_invariants, &mut r.fails[15]);
-        for (i, &(buf, exp)) in uri_c.iter().enumerate() {
-            let ok = parse_target_bytes(buf).is_ok();
-            if ok != exp { record_capped(&mut r.fails[15], usize::MAX, || format!("SECURE-URI-VERDICT CASE {i} expected={exp} got={ok}")); }
-        }
+        for (i, &(buf, exp)) in uri_c.iter().enumerate() { let ok = parse_target_bytes(buf).is_ok(); if ok != exp { record_capped(&mut r.fails[15], usize::MAX, || format!("SECURE-URI-VERDICT CASE {i} expected={exp} got={ok}")); } }
         println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.fails);
         r
     }

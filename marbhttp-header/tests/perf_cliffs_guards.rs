@@ -219,3 +219,106 @@ fn media_unescape_and_cached_params() {
     assert_eq!(mt.param(b"BOUNDARY"), mt.boundary());
     assert_eq!(mt.param_unescaped(b"foo", &mut out), Some(b"bar\"baz".as_slice()));
 }
+
+#[test]
+fn wave12c_range_short_and_large_offsets() {
+    use marbhttp_header::range::{parse_content_range, ContentRange};
+    let cases: &[(&[u8], &[ByteRangeSpec])] = &[
+        (b"bytes=0-1023", &[ByteRangeSpec::FromTo(0, 1023)]),
+        (b"bytes=-500", &[ByteRangeSpec::Suffix(500)]),
+        (b"bytes=100-", &[ByteRangeSpec::From(100)]),
+        (b"bytes=100000000-200000000", &[ByteRangeSpec::FromTo(100_000_000, 200_000_000)]),
+        (b"bytes=100000000000000000-200000000000000000", &[ByteRangeSpec::FromTo(100_000_000_000_000_000, 200_000_000_000_000_000)]),
+        (b"bytes=1234567890123456789-1234567890123456790", &[ByteRangeSpec::FromTo(1_234_567_890_123_456_789, 1_234_567_890_123_456_790)]),
+        (b"bytes=0-9, 100000000-200000000, -1000000000", &[ByteRangeSpec::FromTo(0, 9), ByteRangeSpec::FromTo(100_000_000, 200_000_000), ByteRangeSpec::Suffix(1_000_000_000)]),
+    ];
+    for &(inp, exp) in cases {
+        let mut out = [ByteRangeSpec::From(0); 8];
+        let n = parse_byte_ranges_into(inp, &mut out).unwrap();
+        assert_eq!(&out[..n], exp);
+    }
+    let mut out = [ByteRangeSpec::From(0); 4];
+    assert!(parse_byte_ranges_into(b"bytes=99999999999999999999-99999999999999999999", &mut out).is_err());
+    assert_eq!(parse_content_range(b"bytes 100000000-200000000/300000000"), Ok(ContentRange::Bytes { start: 100_000_000, end: 200_000_000, complete_len: Some(300_000_000) }));
+}
+
+#[test]
+fn wave12c_short_headers_65_to_80b_and_lazy_guards() {
+    use marbhttp_header::lazy::{build_header_index, get_header_checked, has_folded_line};
+    use marbhttp_header::span::KnownHeader;
+
+    // 65..=80B header blocks (tightened short-fast gate at 64B)
+    for pad in 48..=63 {
+        let mut raw = Vec::from(&b"Host: a\r\nX-P: "[..]);
+        raw.resize(14 + pad, b'z');
+        raw.extend_from_slice(b"\r\n\r\n");
+        assert!((65..=81).contains(&raw.len()));
+        let mut sh = [Header::default(); 8];
+        let (end, cnt) = span_parse_headers(&raw, &mut sh).unwrap();
+        assert_eq!((end, cnt), (raw.len(), 2));
+        assert_eq!(sh[1].value.as_slice(&raw).len(), pad);
+    }
+
+    // checked_lookup_avx2 (>= 32B) valid, missing, invalid, and folded
+    let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Alpha: one\r\nX-Beta: two\r\nUser-Agent: marb/1.0\r\n\r\n";
+    let (h, _) = parse_head(raw).unwrap();
+    assert_eq!(get_header_checked(raw, &h, b"user-agent").unwrap().unwrap().as_slice(raw), b"marb/1.0");
+    assert_eq!(get_header_checked(raw, &h, b"X-Missing").unwrap(), None);
+    let bad = b"GET / HTTP/1.1\r\nHost: example.com\r\nBad Name: oops\r\nUser-Agent: marb/1.0\r\n\r\n";
+    let (hb, _) = parse_head(bad).unwrap();
+    assert_eq!(get_header_checked(bad, &hb, b"host"), Err(Error::Invalid));
+
+    // has_folded_line across SWAR (<17B), SSE2 (17..32B), and AVX2 (>=33B)
+    for folded in
+        [b"GET / HTTP/1.1\r\nA: 1\r\n B\r\n\r\n".as_slice(), b"GET / HTTP/1.1\r\nHost: example.com\r\n\tcont\r\n\r\n", b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Long-Header: 0123456789abcdef\r\n folded\r\n\r\n"]
+    {
+        let (hf, _) = parse_head(folded).unwrap();
+        assert!(has_folded_line(folded, &hf));
+    }
+    assert!(!has_folded_line(raw, &h));
+
+    // build_header_index > 64 headers (triggers batch flush)
+    let mut big = Vec::from(&b"GET / HTTP/1.1\r\nHost: big.example.com\r\n"[..]);
+    for i in 0..70 {
+        big.extend_from_slice(format!("X-H-{i:02}: val-{i:02}\r\n").as_bytes());
+    }
+    big.extend_from_slice(b"User-Agent: tail-ua\r\n\r\n");
+    let (hbig, _) = parse_head(&big).unwrap();
+    let mut hdrs = [Header::default(); 80];
+    let (idx, active) = marbhttp_header::lazy::index_headers(&big, &hbig, &mut hdrs).unwrap();
+    assert_eq!(active.len(), 72);
+    assert_eq!(idx.get(KnownHeader::Host, &big, active), Some(b"big.example.com".as_slice()));
+    assert_eq!(idx.get(KnownHeader::UserAgent, &big, active), Some(b"tail-ua".as_slice()));
+    let bidx = build_header_index(&big, &hbig);
+    assert_eq!(bidx.get(KnownHeader::UserAgent, &big, active), Some(b"tail-ua".as_slice()));
+}
+
+#[test]
+fn wave12c_uri_empty_ipv4_connect_and_normalize_bounds() {
+    use marbhttp_header::uri::{parse_target_bytes, HostKind, TargetForm};
+    assert!(parse_target_bytes(b"").is_err());
+    let ipv4 = parse_target_bytes(b"http://192.168.1.1:8080/v1/items?a=1").unwrap();
+    assert_eq!(ipv4.form, TargetForm::Absolute);
+    assert_eq!(ipv4.authority.unwrap().kind, HostKind::Ipv4);
+    assert_eq!(ipv4.authority.unwrap().port, Some(8080));
+    let conn = parse_target_bytes(b"example.com:443").unwrap();
+    assert_eq!(conn.form, TargetForm::Authority);
+    assert_eq!(conn.authority.unwrap().port, Some(443));
+    assert_eq!(parse_target_bytes(b"*").unwrap().form, TargetForm::Asterisk);
+    assert!(parse_target_bytes(b"/ok/%2Fpath").is_ok());
+    assert!(parse_target_bytes(b"/bad/%ZZpath").is_err());
+
+    // normalize_path 8..15B clean fast path & > 512B clean/dirty paths
+    let mut out = [0u8; 1024];
+    for clean in [b"/api/v1/ok".as_slice(), b"/short/1234567"] {
+        assert_eq!(normalize_path(clean, &mut out).unwrap().as_bytes(), clean);
+    }
+    let long_clean = "/".to_string() + &"seg12345/".repeat(64);
+    assert!(long_clean.len() > 512);
+    assert_eq!(normalize_path(long_clean.as_bytes(), &mut out).unwrap().as_bytes(), long_clean.as_bytes());
+
+    // scan_token_end with '.', '+', '_' & short unescape (< 16B)
+    let mt = parse_media_type(b"application/vnd.api+json; x_key=\"a\\\"b\"").unwrap();
+    assert_eq!(mt.subtype, b"vnd.api+json");
+    assert_eq!(mt.param_unescaped(b"x_key", &mut out), Some(b"a\"b".as_slice()));
+}

@@ -22,6 +22,21 @@ extern crate alloc;
 #[macro_use]
 extern crate marbhttp_header_secure;
 
+macro_rules! wire_enum {
+    ($(#[$ed:meta])* pub enum $name:ident ($repr:ty, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {
+        $(#[$ed])* #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var,)* #[doc = $udoc] Unknown($repr) }
+        impl $name {
+            /// Converts a raw wire identifier into this enum.
+            #[inline(always)] pub const fn $from(v: $repr) -> Self { match v { $($val => Self::$var,)* other => Self::Unknown(other) } }
+            /// Returns the raw wire identifier.
+            #[inline(always)] pub const fn $as(self) -> $repr { match self { $(Self::$var => $val,)* Self::Unknown(v) => v } }
+        }
+        wire_enum!(@disp $name { $($var $(=> $disp)?,)* });
+    };
+    (@disp $name:ident { $($var:ident => $disp:literal,)+ }) => { impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match *self { $(Self::$var => f.write_str($disp),)+ Self::Unknown(c) => write!(f, "UNKNOWN({c:#x})") } } } };
+    (@disp $name:ident { $($var:ident,)* }) => {};
+}
+
 /// RFC 9113 HTTP/2 error codes, error scoping, and unified `H2Error` type.
 pub mod error {
     use core::fmt;
@@ -42,41 +57,29 @@ pub mod error {
         pub struct StreamErrorContext { stream_id: u32 => "Affected stream ID."; error_code: ErrorCode => "Wire error code for `RST_STREAM`."; error: H2Error => "Triggering [`H2Error`]."; }
     }
 
-    macro_rules! define_error_codes {
-        ($($variant:ident = $code:literal => $name:literal, $doc:literal;)*) => {
-            /// HTTP/2 error codes defined in RFC 9113 §7.
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-            pub enum ErrorCode { $(#[doc = $doc] $variant,)* /// Unrecognized 32-bit extension error code.
-                Unknown(u32), }
-            impl ErrorCode {
-                /// Converts a raw 32-bit wire error code into an [`ErrorCode`].
-                #[inline] pub const fn from_u32(code: u32) -> Self { match code { $($code => Self::$variant,)* other => Self::Unknown(other) } }
-                /// Returns the raw 32-bit wire representation.
-                #[inline] pub const fn as_u32(self) -> u32 { match self { $(Self::$variant => $code,)* Self::Unknown(code) => code } }
-            }
-            impl fmt::Display for ErrorCode { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match *self { $(Self::$variant => f.write_str($name),)* Self::Unknown(c) => write!(f, "UNKNOWN({c:#x})") } } }
-        };
-    }
-
-    define_error_codes! {
-        NoError = 0x0 => "NO_ERROR", "`0x0`: Graceful shutdown."; ProtocolError = 0x1 => "PROTOCOL_ERROR", "`0x1`: Protocol error.";
-        InternalError = 0x2 => "INTERNAL_ERROR", "`0x2`: Implementation fault."; FlowControlError = 0x3 => "FLOW_CONTROL_ERROR", "`0x3`: Flow-control limits exceeded.";
-        SettingsTimeout = 0x4 => "SETTINGS_TIMEOUT", "`0x4`: Settings not acknowledged."; StreamClosed = 0x5 => "STREAM_CLOSED", "`0x5`: Frame received for closed stream.";
-        FrameSizeError = 0x6 => "FRAME_SIZE_ERROR", "`0x6`: Frame size incorrect."; RefusedStream = 0x7 => "REFUSED_STREAM", "`0x7`: Stream not processed.";
-        Cancel = 0x8 => "CANCEL", "`0x8`: Stream cancelled."; CompressionError = 0x9 => "COMPRESSION_ERROR", "`0x9`: Compression state not updated.";
-        ConnectError = 0xa => "CONNECT_ERROR", "`0xa`: TCP connection error for CONNECT."; EnhanceYourCalm = 0xb => "ENHANCE_YOUR_CALM", "`0xb`: Processing capacity exceeded.";
-        InadequateSecurity = 0xc => "INADEQUATE_SECURITY", "`0xc`: Negotiated TLS parameters unacceptable."; Http11Required = 0xd => "HTTP_1_1_REQUIRED", "`0xd`: Use HTTP/1.1.";
+    wire_enum! {
+        /// HTTP/2 error codes defined in RFC 9113 §7.
+        pub enum ErrorCode(u32, from_u32, as_u32, "Unrecognized 32-bit extension error code.") {
+            NoError = 0x0 => "NO_ERROR", "`0x0`: Graceful shutdown."; ProtocolError = 0x1 => "PROTOCOL_ERROR", "`0x1`: Protocol error.";
+            InternalError = 0x2 => "INTERNAL_ERROR", "`0x2`: Implementation fault."; FlowControlError = 0x3 => "FLOW_CONTROL_ERROR", "`0x3`: Flow-control limits exceeded.";
+            SettingsTimeout = 0x4 => "SETTINGS_TIMEOUT", "`0x4`: Settings not acknowledged."; StreamClosed = 0x5 => "STREAM_CLOSED", "`0x5`: Frame received for closed stream.";
+            FrameSizeError = 0x6 => "FRAME_SIZE_ERROR", "`0x6`: Frame size incorrect."; RefusedStream = 0x7 => "REFUSED_STREAM", "`0x7`: Stream not processed.";
+            Cancel = 0x8 => "CANCEL", "`0x8`: Stream cancelled."; CompressionError = 0x9 => "COMPRESSION_ERROR", "`0x9`: Compression state not updated.";
+            ConnectError = 0xa => "CONNECT_ERROR", "`0xa`: TCP connection error for CONNECT."; EnhanceYourCalm = 0xb => "ENHANCE_YOUR_CALM", "`0xb`: Processing capacity exceeded.";
+            InadequateSecurity = 0xc => "INADEQUATE_SECURITY", "`0xc`: Negotiated TLS parameters unacceptable."; Http11Required = 0xd => "HTTP_1_1_REQUIRED", "`0xd`: Use HTTP/1.1.";
+        }
     }
 
     macro_rules! define_h2_errors {
         ($($variant:ident => $code:ident, $scope:ident, $msg:literal, $doc:literal;)*) => {
             /// Errors produced by HTTP/2 framing, HPACK, validation, and connection state machines.
-            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-            pub enum H2Error { $(#[doc = $doc] $variant,)* /// Error returned by `marbhttp-header-secure`.
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum H2Error { $(#[doc = $doc] $variant,)* /// Error returned by `marbhttp-header-secure`.
                 HeaderSecurity(SecureError), }
             impl H2Error {
                 /// Maps this error to its RFC 9113 §7 [`ErrorCode`].
                 #[inline] pub const fn error_code(&self) -> ErrorCode { match *self { $(Self::$variant => ErrorCode::$code,)* Self::HeaderSecurity(_) => ErrorCode::ProtocolError } }
+                /// Alias for [`Self::error_code`] matching `marbhttp-h3::H3Error::h3_error_code`.
+                #[inline] pub const fn h2_error_code(&self) -> ErrorCode { self.error_code() }
                 /// Returns whether this error is stream-scoped, connection-scoped, or local.
                 #[inline] pub const fn scope(&self) -> ErrorScope { match *self { $(Self::$variant => ErrorScope::$scope,)* Self::HeaderSecurity(_) => ErrorScope::Stream } }
                 /// Returns `true` if this error requires closing the connection (`GOAWAY`).
@@ -129,40 +132,23 @@ compact_items! {
         use crate::error::H2Error; use alloc::vec::Vec; use marbhttp_header_secure::huffman as shared;
         pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
         /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
-        #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> {
-            shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::InvalidCode => H2Error::InvalidHuffman, shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge })
-        }
+        #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> { shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge, _ => H2Error::InvalidHuffman }) }
     }
     /// RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`.
     pub mod validate {
         pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
-        mod inner {
-            marbhttp_header_secure::define_binary_http_validate!("HTTP/2", H2RequestHead, H2ResponseHead, crate::hpack::HeaderBlockScratch, crate::error::H2Error, true, true, validate_h2_request_inner, validate_h2_response, _validate_h2_trailers_unused, crate::hpack::HeaderBlockScratch::validation_provenance);
-            #[cold] #[inline(never)] pub(super) fn validate_req_cold(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { validate_h2_request_inner(sc, cfg) }
-        }
-        pub(crate) use inner::map_err; pub use inner::{validate_h2_response, H2RequestHead, H2ResponseHead};
+        mod inner { marbhttp_header_secure::define_binary_http_validate!("HTTP/2", H2RequestHead, H2ResponseHead, crate::hpack::HeaderBlockScratch, crate::error::H2Error, true, true, validate_h2_request_inner, validate_h2_response, validate_h2_trailers, crate::hpack::HeaderBlockScratch::validation_provenance); #[cold] #[inline(never)] pub(super) fn validate_req_cold(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { validate_h2_request_inner(sc, cfg) } }
+        pub(crate) use inner::map_err; pub use inner::{validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead};
         /// Validates a decoded HTTP/2 request header block against RFC and `marbhttp-header-secure` security policies.
         #[inline(always)] pub fn validate_h2_request(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { if let Some(head) = sc.try_fast_request(cfg) { return Ok(head.into()); } inner::validate_req_cold(sc, cfg) }
-        /// Validates a decoded HTTP/2 trailing header block in a single pass against RFC 9113 §8.1 and RFC 9110 §6.5.1 forbidden trailer rules.
-        #[inline] pub fn validate_h2_trailers(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), crate::error::H2Error> {
-            let (hdrs, buf, prov) = (sc.headers(), sc.buffer(), sc.validation_provenance());
-            ensure!(hdrs.len() <= cfg.max_headers, crate::error::H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-            for (i, &h) in hdrs.iter().enumerate() {
-                let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf)); ensure!(name.first() != Some(&b':'), crate::error::H2Error::InvalidPseudoHeader);
-                if i < 64 && ((prov.valid_name >> i) & 1) != 0 { ensure!(!name.is_empty(), crate::error::H2Error::InvalidHeaderName); } else { crate::outbound::validate_name(name, cfg.strict_no_underscores)?; }
-                ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, crate::error::H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-                ensure!(!marbhttp_header_secure::is_forbidden_trailer_name(name), crate::error::H2Error::ForbiddenHeader);
-                if !(i < 64 && ((prov.valid_value >> i) & 1) != 0) { crate::outbound::validate_value(value)?; }
-            } Ok(())
-        }
     }
 }
 
-pub use conn::{h2c, ActiveStreams, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
+pub use conn::{h2c, ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
-    encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority, CLIENT_PREFACE,
-    DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
+    encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority,
+    CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
 pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
 pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
@@ -173,7 +159,8 @@ pub use validate::{validate_h2_request, validate_h2_response, validate_h2_traile
 macro_rules! pub_aliases { ($($doc:literal => $a:ident $(<$lt:lifetime>)? = $t:ty;)*) => { $(#[doc = $doc] pub type $a $(<$lt>)? = $t;)* }; }
 pub_aliases! {
     "Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`." => H2ErrorCode = ErrorCode; "Alias for [`ErrorScope`] matching `marbhttp-h3::H3ErrorScope`." => H2ErrorScope = ErrorScope;
-    "Alias for [`Frame`] matching `marbhttp-h3::H3Frame`." => H2Frame<'a> = Frame<'a>; "Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`." => H2FrameType = FrameType;
-    "Alias for [`StreamPriority`] matching `marbhttp-h3::H3Priority`." => H2Priority = StreamPriority; "Alias for [`Setting`] matching `marbhttp-h3::H3Setting`." => H2Setting = Setting;
-    "Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`." => H2SettingId = SettingId;
+    "Alias for [`Frame`] matching `marbhttp-h3::H3Frame`." => H2Frame<'a> = Frame<'a>; "Alias for [`FrameHeader`] matching `marbhttp-h3::H3FrameHeader`." => H2FrameHeader = FrameHeader;
+    "Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`." => H2FrameType = FrameType; "Alias for [`StreamPriority`] matching `marbhttp-h3::H3Priority`." => H2Priority = StreamPriority;
+    "Alias for [`Setting`] matching `marbhttp-h3::H3Setting`." => H2Setting = Setting; "Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`." => H2SettingId = SettingId;
+    "Alias for [`SettingsIter`] matching `marbhttp-h3::H3SettingsIter`." => H2SettingsIter<'a> = SettingsIter<'a>; "Alias for [`OriginIter`] matching `marbhttp-h3::H3OriginIter`." => H2OriginIter<'a> = OriginIter<'a>;
 }

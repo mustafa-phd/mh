@@ -1,10 +1,6 @@
+mod common;
+use common::{enc_frame as enc_f, enc_headers};
 use marbhttp_h2::*;
-
-fn enc_f(frame: &Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_frame(frame, &mut out).unwrap();
-    out
-}
 
 fn hdr_f(sid: u32, es: bool, eh: bool, blk: &[u8]) -> Vec<u8> {
     enc_f(&Frame::Headers { stream_id: sid, end_stream: es, end_headers: eh, priority: None, header_block: blk, pad_len: 0 })
@@ -15,10 +11,7 @@ fn rst_f(sid: u32) -> Vec<u8> {
 }
 
 fn std_req(path: &[u8]) -> Vec<u8> {
-    let mut enc = HpackEncoder::new(0);
-    let mut out = Vec::new();
-    enc.encode_into(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"parity.test"), (b":path", path)], &mut out);
-    out
+    enc_headers(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"parity.test"), (b":path", path)], 0)
 }
 
 #[test]
@@ -285,4 +278,97 @@ fn security_hardening_sensitive_without_indexing_and_bounded_caps() {
     encode_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: u32::MAX }], &mut peer_set).unwrap();
     bounded_cli.feed_frame(&peer_set).unwrap();
     assert_eq!(bounded_cli.send_request(simple_req, true, &mut w), Err(H2Error::MaxConcurrentStreamsExceeded));
+}
+
+#[test]
+fn o1_stream_table_sparse_inline_and_overflow_sweeps() {
+    let mut cli = H2Connection::new_client(H2Config::new().with_max_local_concurrent_streams(64));
+    let req: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"o1.test"), (b":path", b"/")];
+    let mut out = Vec::new();
+    // Open 12 streams (8 inline + 4 overflow) and assign varied priorities.
+    let mut sids = Vec::new();
+    for i in 0..12u32 {
+        let sid = cli.send_request(req, false, &mut out).unwrap();
+        assert!(cli.has_active_stream(sid));
+        cli.set_stream_priority(sid, StreamPriority::new((i % 8) as u8, i % 2 == 0));
+        sids.push(sid);
+    }
+    assert_eq!(cli.active_stream_count(), 12);
+    // Close middle inline streams (slots 1, 3, 5) to create sparse holes in inline_mask.
+    for &sid in &[sids[1], sids[3], sids[5]] {
+        cli.send_rst_stream(sid, ErrorCode::Cancel, &mut out).unwrap();
+        assert!(!cli.has_active_stream(sid));
+    }
+    assert_eq!(cli.active_stream_count(), 9);
+    let mut active: Vec<u32> = cli.active_streams().map(|(id, _)| id).collect();
+    active.sort_unstable();
+    let mut expected: Vec<u32> = sids.iter().copied().filter(|id| ![sids[1], sids[3], sids[5]].contains(id)).collect();
+    expected.sort_unstable();
+    assert_eq!(active, expected);
+    assert_eq!(cli.active_streams().len(), 9);
+
+    // Peer SETTINGS_INITIAL_WINDOW_SIZE triggers try_for_each_mut + rebuild_all across sparse inline + overflow.
+    let mut set_wire = Vec::new();
+    encode_settings(&[Setting { id: SettingId::InitialWindowSize, value: 32_768 }], &mut set_wire).unwrap();
+    cli.feed_frame(&set_wire).unwrap();
+    for &sid in &expected {
+        assert_eq!(cli.stream_send_window(sid), Some(32_768));
+    }
+    assert!(cli.next_writable_stream().is_some());
+
+    // Peer GOAWAY(last_stream_id = sids[4]) aborts all higher inline + overflow streams cleanly.
+    cli.feed_frame(&enc_f(&Frame::GoAway { last_stream_id: sids[4], error_code: ErrorCode::NoError, debug_data: b"" })).unwrap();
+    let aborted = cli.take_goaway_aborted_streams();
+    let expected_aborted: Vec<u32> = expected.iter().copied().filter(|&id| id > sids[4]).collect();
+    assert_eq!(aborted, expected_aborted);
+    assert_eq!(cli.active_stream_count(), expected.len() - expected_aborted.len());
+}
+
+#[test]
+fn cross_crate_h3_api_symmetry_aliases() {
+    // Error/type aliases matching marbhttp-h3 naming.
+    assert_eq!(H2Error::ProtocolError.h2_error_code(), H2Error::ProtocolError.error_code());
+    let hdr = H2FrameHeader { length: 0, frame_type: FrameType::Settings, flags: FrameFlags::ACK, stream_id: 0 };
+    assert!(hdr.is_ack());
+    assert_eq!(H2SettingsIter::new(&[]).count(), 0);
+
+    // Peer/remote settings getter symmetry + GOAWAY ID aliases + outbound encode_* aliases.
+    let mut cli = H2Connection::new_client(H2Config::new().with_enable_connect_protocol(true).with_no_rfc7540_priorities(true));
+    assert!(!cli.peer_settings_received());
+    let mut set_wire = Vec::new();
+    encode_settings(
+        &[
+            Setting { id: SettingId::HeaderTableSize, value: 2048 },
+            Setting { id: SettingId::MaxConcurrentStreams, value: 64 },
+            Setting { id: SettingId::InitialWindowSize, value: 131_072 },
+            Setting { id: SettingId::MaxFrameSize, value: 32_768 },
+            Setting { id: SettingId::MaxHeaderListSize, value: 16_384 },
+            Setting { id: SettingId::EnableConnectProtocol, value: 1 },
+            Setting { id: SettingId::NoRfc7540Priorities, value: 1 },
+        ],
+        &mut set_wire,
+    )
+    .unwrap();
+    cli.feed_frame(&set_wire).unwrap();
+    assert_eq!(cli.peer_settings_received(), cli.remote_settings_received());
+    assert_eq!(cli.peer_initial_window_size(), cli.remote_initial_window_size());
+    assert_eq!(cli.peer_max_frame_size(), cli.remote_max_frame_size());
+    assert_eq!(cli.peer_max_header_list_size(), cli.remote_max_header_list_size());
+    assert_eq!(cli.peer_max_concurrent_streams(), cli.remote_max_concurrent_streams());
+    assert_eq!(cli.peer_header_table_size(), cli.remote_header_table_size());
+    assert_eq!(cli.remote_enable_connect_protocol(), cli.peer_enable_connect_protocol());
+    assert_eq!(cli.remote_no_rfc7540_priorities(), cli.peer_no_rfc7540_priorities());
+    assert!(cli.peer_settings_received() && cli.remote_enable_connect_protocol() && cli.remote_no_rfc7540_priorities());
+
+    let mut out = Vec::new();
+    let sid = cli.send_request(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"sym.test"), (b":path", b"/")], false, &mut out).unwrap();
+    assert!(cli.has_active_stream(sid));
+    assert!(cli.encode_priority_update(sid, b"u=1, i", &mut out).unwrap() > 0);
+    assert!(cli.encode_data(sid, b"hi", false, &mut out).unwrap() > 0);
+    assert!(cli.encode_trailers(sid, &[(b"x-checksum", b"ok")], &mut out).unwrap() > 0);
+    assert!(cli.encode_goaway(0, ErrorCode::NoError, b"", &mut out).unwrap() > 0);
+    assert_eq!(cli.local_goaway_id(), Some(0));
+    cli.feed_frame(&enc_f(&Frame::GoAway { last_stream_id: sid, error_code: ErrorCode::NoError, debug_data: b"" })).unwrap();
+    assert_eq!(cli.peer_goaway_last_stream_id(), Some(sid));
+    assert_eq!(cli.peer_goaway_id(), Some(sid));
 }
