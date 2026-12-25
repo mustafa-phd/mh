@@ -53,5 +53,8 @@ fn uri_module_reexports_match_header_secure() {
     {
         assert_eq!(uri::percent_decode_cow(b"a%2Fb").unwrap().as_ref(), b"a/b");
         assert_eq!(uri::normalize_path_cow(b"/x/./y").unwrap().as_ref(), b"/x/y");
+        let mut hm = marbhttp_header::HeaderMap::new();
+        hm.insert("Host", "example.com").unwrap();
+        assert_eq!(hm.get("host"), Some(b"example.com".as_slice()));
     }
 }

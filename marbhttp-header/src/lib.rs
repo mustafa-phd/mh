@@ -23,6 +23,8 @@ pub use marbhttp_header_secure::{
     auth, canonical_reason, classify_known_header, cookie, cors, encode_http1_request_head, encode_http1_response_head, forwarded, host_valid, is_forbidden_trailer_name, parse_content_length, sfv, te_chunked,
     value_control_free, ByteSink, ExtensiblePriority, HeaderIndex, Http1EncodeError, IndexedHeaderValuesIter, KnownHeader, RequestMethod, ResponseFraming, SinkOverflow, SliceSink,
 };
+#[cfg(feature = "std")]
+pub use marbhttp_header_secure::{encode_http1_request_head_map, encode_http1_response_head_map, HeaderKey, HeaderMap, HeaderMapIter, HeaderMapValues};
 use span::diagnostic::{scalar_headers, scalar_req_line, scalar_resp_line, DiagOutcome, HeaderSink};
 pub use span::{is_connection_option, is_hop_by_hop_header, is_protected_forwarding_header};
 

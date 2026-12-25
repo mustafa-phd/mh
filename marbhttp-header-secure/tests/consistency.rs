@@ -50,7 +50,11 @@ compact_items! {
         let wrapped = BinaryHttpError::HeaderSecurity(SecureError::MissingHost);
         assert!(assert_err(wrapped) == SecureError::MissingHost.to_string() && wrapped.source().is_some());
         for e in [BodyTrackerError::BodyTooLarge, BodyTrackerError::ContentLengthMismatch] { assert_err(e); assert!(e.source().is_none()); }
-        for e in [HuffmanError::InvalidCode, HuffmanError::OutputTooLarge] { assert_err(e); assert!(e.source().is_none()); }
+        for e in [HuffmanError::InvalidCode, HuffmanError::OutputTooLarge] {
+            assert_err(e); assert!(e.source().is_none());
+            let tag = match e { HuffmanError::InvalidCode => 1u8, HuffmanError::OutputTooLarge => 2u8, _ => 0u8 };
+            assert!(tag == 1 || tag == 2);
+        }
     }
 
     #[test]

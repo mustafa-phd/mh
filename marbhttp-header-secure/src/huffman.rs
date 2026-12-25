@@ -50,7 +50,7 @@ macro_rules! encode_bits_bf32 {
 
 doc_enum! {
     /// Error returned by the shared RFC 7541/9204 Huffman decoder.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum HuffmanError {
         InvalidCode => "Invalid Huffman code, embedded EOS symbol, or invalid/excessive padding bits.";
         OutputTooLarge => "Decoded output exceeded the caller-supplied maximum length.";

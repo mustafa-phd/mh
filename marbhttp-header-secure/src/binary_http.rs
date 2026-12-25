@@ -9,7 +9,7 @@ pub use crate::sink::write_atomic;
 use crate::{
     _swar, bad_alnum, bad_val_fast, bail_if, chunk16, compact_items, doc_enum, doc_struct, host_valid, http1_status_prefix, impl_error_display, is_all_vchar_sp, is_connect_2xx, is_ctl_byte, is_no_body_response,
     parse_content_length, read_le_u64, reject_if_forbidden_underscore, scan_all_16, span_bytes,
-    uri::{bad_pchar, has_non_empty_port, pchar_valid, scheme_valid, swar_bad_path_fast4, swar_bad_path_fast8},
+    uri::{bad_pchar, pchar_valid, swar_bad_path_fast4, swar_bad_path_fast8},
     validate_method, value_control_free, write_http1_head, ByteSink, FramingState, Header, ParseError, SecureConfig, SecureError, SecureOutcome, SinkOverflow, Span, PCHAR_LUT, TE_TOKEN_CHARS,
 };
 
@@ -284,7 +284,7 @@ compact_items! {
         bail_if!((acc & 2) != 0, BinaryHttpError::InvalidHeaderName);
         reject_if_forbidden_underscore(name, strict_no_underscores).map_err(BinaryHttpError::HeaderSecurity)
     }
-    #[inline(never)] fn validate_name(name: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+    #[doc = "Validates a binary HTTP header name against RFC 9113/9114 lowercase `tchar` and underscore policies."] #[doc(hidden)] #[inline(never)] pub fn validate_name(name: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         bail_if!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
         bail_if!(name.len() > cfg.max_name, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
         if is_valid_strict_header_name(name) { Ok(()) } else { validate_name_slow(name, cfg.strict_no_underscores) }
@@ -294,10 +294,12 @@ compact_items! {
         bail_if!(!value_control_free(value), BinaryHttpError::InvalidHeaderValue);
         Ok(())
     }
-    #[inline(never)] fn validate_value(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+    #[doc = "Validates a binary HTTP header value against control-byte, OWS, and length policies."] #[doc(hidden)] #[inline(never)] pub fn validate_value(value: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
         if is_valid_strict_header_value(value) { Ok(()) } else { validate_value_slow(value) }
     }
+    #[inline(always)] const fn eq_ic<const N: usize>(a: &[u8], b: &[u8; N]) -> bool { let mut i = 0; while i < N { if a[i].to_ascii_lowercase() != b[i] { return false; } i += 1; } true }
+    #[doc = "Returns `true` when `name` is a sensitive HTTP header (`cookie`, `x-api-key`, `set-cookie`, `authorization`, or `proxy-authorization`) that must use `NeverIndexed`."] #[inline(always)] pub const fn is_sensitive_header(name: &[u8]) -> bool { match name.len() { 6 => eq_ic(name, b"cookie"), 9 => eq_ic(name, b"x-api-key"), 10 => eq_ic(name, b"set-cookie"), 13 => eq_ic(name, b"authorization"), 19 => eq_ic(name, b"proxy-authorization"), _ => false } }
     /// Returns `true` when `name` is an HTTP/2 / HTTP/3 forbidden connection-specific header name.
     #[inline(always)] pub fn is_forbidden_header_name(name: &[u8]) -> bool {
         !name.is_empty() && match (name.len(), name[0]) {
@@ -305,7 +307,9 @@ compact_items! {
             (16, b'p') => name == b"proxy-connection", (17, b't') => name == b"transfer-encoding", _ => false,
         }
     }
-    #[inline(always)] fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool { (name == b"te" && value != b"trailers") || is_forbidden_header_name(name) }
+    #[doc = "Returns `true` when a regular header `(name, value)` is forbidden in HTTP/2 or HTTP/3."] #[doc(hidden)] #[inline(always)] pub fn is_forbidden_regular(name: &[u8], value: &[u8]) -> bool { (name == b"te" && value != b"trailers") || is_forbidden_header_name(name) }
+    #[doc = "Returns `true` when `s` is a syntactically valid RFC 3986 URI scheme."] #[doc(hidden)] #[inline(always)] pub fn scheme_valid(s: &[u8]) -> bool { crate::uri::scheme_valid(s) }
+    #[doc = "Returns `true` when `auth` contains a non-empty `:port` suffix."] #[doc(hidden)] #[inline] pub fn has_non_empty_port(auth: &[u8]) -> bool { crate::uri::has_non_empty_port(auth) }
     #[inline(always)] fn validate_name_checked(name: &[u8], static_name: bool, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         if static_name {
             bail_if!(name.is_empty(), BinaryHttpError::InvalidHeaderName);
@@ -318,7 +322,7 @@ compact_items! {
         if static_val { bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge)); Ok(()) } else { validate_value(value, cfg) }
     }
     #[inline(never)] fn host_valid_outlined(value: &[u8]) -> bool { host_valid(value) }
-    #[inline(never)] fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
+    #[doc = "Parses and validates a `content-length` value, enforcing duplicate and `max_content_length` limits."] #[doc(hidden)] #[inline(never)] pub fn parse_cl_checked(value: &[u8], current: &mut Option<u64>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
         bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
         let Some(cl) = parse_content_length(value) else {
             validate_value(value, cfg)?;
@@ -339,7 +343,7 @@ compact_items! {
     }
     /// Validates a binary HTTP `:path` pseudo-header value against RFC 3986 pchar rules.
     #[inline] pub fn path_valid(path: &[u8], method: &[u8], cfg: &SecureConfig) -> Result<(), BinaryHttpError> { path_valid_provenance(path, method, false, cfg) }
-    #[inline] fn parse_status(v: &[u8]) -> Option<u16> {
+    #[doc = "Parses a 3-digit HTTP/2 or HTTP/3 `:status` pseudo-header value (`100..=599`, excluding `101`)."] #[doc(hidden)] #[inline] pub fn parse_status(v: &[u8]) -> Option<u16> {
         let &[a, b, c] = v else { return None };
         let (d0, d1, d2) = (a.wrapping_sub(b'0'), b.wrapping_sub(b'0'), c.wrapping_sub(b'0'));
         if d0 == 0 || d0 > 5 || d1 > 9 || d2 > 9 { return None; }
@@ -434,10 +438,10 @@ compact_items! {
         Ok(content_length)
     }
     #[cold] #[inline(never)] fn validate_trailers_slow<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], prov: ValidationProvenance, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-        walk_reg_slow::<STATIC_MASKS>(headers, buf, prov, 0, cfg, |name, value, _, is_sv, is_nf| {
-            validate_regular_val(name, value, is_sv, is_nf, cfg)?;
-            bail_if!(matches!((name.len(), name[0]), (2, b't') if name == b"te") || matches!((name.len(), name[0]), (4, b'h') if name == b"host") || matches!((name.len(), name[0]), (14, b'c') if name == b"content-length"), BinaryHttpError::ForbiddenHeader);
-            Ok(())
+        walk_reg_slow::<STATIC_MASKS>(headers, buf, prov, 0, cfg, |name, value, _, is_sv, _| {
+            bail_if!(value.len() > cfg.max_value, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+            bail_if!(crate::is_forbidden_trailer_name(name), BinaryHttpError::ForbiddenHeader);
+            if is_sv { Ok(()) } else { validate_value(value, cfg) }
         })
     }
     #[cold] #[inline(never)] fn check_host_auth_mismatch(a: &[u8], h: &[u8]) -> Result<(), BinaryHttpError> {
@@ -525,9 +529,12 @@ compact_items! {
     }
     /// Validates a decoded HTTP/2 or HTTP/3 trailing header block.
     #[inline(never)] pub fn validate_trailers<const STATIC_MASKS: bool>(headers: &[Header], buf: &[u8], provenance: impl Into<ValidationProvenance>, cfg: &SecureConfig) -> Result<(), BinaryHttpError> {
-        let prov = provenance.into();
-        bail_if!(headers.len() > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
-        if STATIC_MASKS && all_prov_clean(prov, 0, headers.len()) && walk_clean_fast(headers, buf, cfg, 0x4014, |n, _, _| { bail_if!(n == b"te" || n == b"host" || n == b"content-length", BinaryHttpError::ForbiddenHeader); Ok(()) })? { return Ok(()); }
+        let prov = provenance.into(); bail_if!(headers.len() > cfg.max_headers, BinaryHttpError::HeaderSecurity(SecureError::TooLarge));
+        if STATIC_MASKS && all_prov_clean(prov, 0, headers.len()) {
+            let (blen, mn, mv, mut bad) = (buf.len() as u64, cfg.max_name as u64, cfg.max_value as u64, false);
+            for &h in headers { if span_hdr_bad(h, blen, mn, mv) { bad = true; break; } bail_if!(crate::is_forbidden_trailer_name(&buf[h.name.off as usize..h.name.off as usize + h.name.len as usize]), BinaryHttpError::ForbiddenHeader); }
+            if !bad { return Ok(()); }
+        }
         validate_trailers_slow::<STATIC_MASKS>(headers, buf, prov, cfg)
     }
     /// Converts an HTTP/1.1 request-target (origin-form, absolute-form, or `*`) to `(prefix, tail)` for `:path`.
