@@ -3,9 +3,19 @@
 use crate::error::{ErrorCode, H2Error};
 use marbhttp_header_secure::{binary_http::write_atomic, ByteSink, ExtensiblePriority};
 
-compact_items! {
-    macro_rules! flag_if { ($c:expr, $f:expr) => { if $c { $f } else { 0 } }; }
-    macro_rules! check_sid { ($s:expr) => { ensure!($s != 0 && $s <= STREAM_ID_MASK, H2Error::InvalidStreamId); }; }
+macro_rules! flag_if {
+    ($c:expr, $f:expr) => {
+        if $c {
+            $f
+        } else {
+            0
+        }
+    };
+}
+macro_rules! check_sid {
+    ($s:expr) => {
+        ensure!($s != 0 && $s <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+    };
 }
 
 pub_consts! {
@@ -17,17 +27,54 @@ pub_consts! {
     "Default initial flow-control window size (RFC 9113 §6.5.2)." => DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
 }
 
-compact_items! {
-    pub(crate) const STREAM_ID_MASK: u32 = 0x7FFF_FFFF;
-    const STREAM_FRAME_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 9);
-    const CONN_FRAME_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 16) | (1 << 17);
-    #[derive(Clone, Copy)] pub(crate) struct RawHeader { pub(crate) w0: u32, pub(crate) flags: u8, pub(crate) sid: u32 }
-    impl RawHeader { #[inline(always)] pub(crate) const fn length(self) -> u32 { self.w0 >> 8 } #[inline(always)] pub(crate) const fn ty(self) -> u8 { self.w0 as u8 } }
-    #[inline(always)] pub(crate) fn decode_raw_header(hdr: &[u8; FRAME_HEADER_LEN]) -> RawHeader { RawHeader { w0: u32::from_be_bytes(*hdr.first_chunk::<4>().unwrap()), flags: hdr[4], sid: u32::from_be_bytes(*hdr.last_chunk::<4>().unwrap()) & STREAM_ID_MASK } }
-    #[inline(always)] const fn setting_ok_12(p: &[u8; 12]) -> bool { let (a, b) = (u32::from_le_bytes(*p.first_chunk::<4>().unwrap()), u32::from_le_bytes([p[6], p[7], p[8], p[9]])); ((a.wrapping_sub(0x0000_0300) | b.wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0 }
-    #[inline(always)] const fn be_u32(b: &[u8]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }
-    #[doc = "Verifies the 24-byte RFC 9113 §3.4 HTTP/2 client connection preface."] #[inline] pub fn verify_preface(buf: &[u8]) -> Result<usize, H2Error> { if buf.len() >= CLIENT_PREFACE.len() { ensure!(&buf[..CLIENT_PREFACE.len()] == CLIENT_PREFACE, H2Error::InvalidPreface); Ok(CLIENT_PREFACE.len()) } else { ensure!(CLIENT_PREFACE.starts_with(buf), H2Error::InvalidPreface); Err(H2Error::Incomplete) } }
-    #[doc = "Appends the 24-byte RFC 9113 §3.4 HTTP/2 client connection preface to any [`ByteSink`]."] #[inline] pub fn write_client_preface(out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { out.try_extend_from_slice(CLIENT_PREFACE)?; Ok(CLIENT_PREFACE.len()) }
+pub(crate) const STREAM_ID_MASK: u32 = 0x7FFF_FFFF;
+const STREAM_FRAME_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 9);
+const CONN_FRAME_MASK: u32 = (1 << 4) | (1 << 6) | (1 << 7) | (1 << 16) | (1 << 17);
+#[derive(Clone, Copy)]
+pub(crate) struct RawHeader {
+    pub(crate) w0: u32,
+    pub(crate) flags: u8,
+    pub(crate) sid: u32,
+}
+impl RawHeader {
+    #[inline(always)]
+    pub(crate) const fn length(self) -> u32 {
+        self.w0 >> 8
+    }
+    #[inline(always)]
+    pub(crate) const fn ty(self) -> u8 {
+        self.w0 as u8
+    }
+}
+#[inline(always)]
+pub(crate) fn decode_raw_header(hdr: &[u8; FRAME_HEADER_LEN]) -> RawHeader {
+    RawHeader { w0: u32::from_be_bytes(*hdr.first_chunk::<4>().unwrap()), flags: hdr[4], sid: u32::from_be_bytes(*hdr.last_chunk::<4>().unwrap()) & STREAM_ID_MASK }
+}
+#[inline(always)]
+const fn setting_ok_12(p: &[u8; 12]) -> bool {
+    let (a, b) = (u32::from_le_bytes(*p.first_chunk::<4>().unwrap()), u32::from_le_bytes([p[6], p[7], p[8], p[9]]));
+    ((a.wrapping_sub(0x0000_0300) | b.wrapping_sub(0x0000_0300)) & 0x0080_FEFF) == 0
+}
+#[inline(always)]
+const fn be_u32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+#[doc = "Verifies the 24-byte RFC 9113 §3.4 HTTP/2 client connection preface."]
+#[inline]
+pub fn verify_preface(buf: &[u8]) -> Result<usize, H2Error> {
+    if buf.len() >= CLIENT_PREFACE.len() {
+        ensure!(&buf[..CLIENT_PREFACE.len()] == CLIENT_PREFACE, H2Error::InvalidPreface);
+        Ok(CLIENT_PREFACE.len())
+    } else {
+        ensure!(CLIENT_PREFACE.starts_with(buf), H2Error::InvalidPreface);
+        Err(H2Error::Incomplete)
+    }
+}
+#[doc = "Appends the 24-byte RFC 9113 §3.4 HTTP/2 client connection preface to any [`ByteSink`]."]
+#[inline]
+pub fn write_client_preface(out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    out.try_extend_from_slice(CLIENT_PREFACE)?;
+    Ok(CLIENT_PREFACE.len())
 }
 
 wire_enum! {
@@ -63,12 +110,37 @@ doc_struct! {
 macro_rules! flag_predicates { ($($name:ident => $flag:expr, $doc:literal;)*) => { $(#[doc = $doc] #[inline(always)] pub const fn $name(&self) -> bool { (self.flags & $flag) != 0 })* }; }
 
 impl FrameHeader {
-    compact_items! {
-        #[doc = "Decodes a 9-byte HTTP/2 frame header from the start of `buf`."] #[inline(always)] pub fn decode(buf: &[u8]) -> Result<Self, H2Error> { let raw = decode_raw_header(buf.first_chunk::<FRAME_HEADER_LEN>().ok_or(H2Error::Incomplete)?); Ok(Self { length: raw.length(), frame_type: FrameType::from_u8(raw.ty()), flags: raw.flags, stream_id: raw.sid }) }
-        #[doc = "Encodes this 9-byte frame header into `dst`."] #[inline(always)] pub fn encode(&self, dst: &mut [u8; FRAME_HEADER_LEN]) -> Result<(), H2Error> { if self.length > MAX_MAX_FRAME_SIZE || (self.stream_id as i32) < 0 { return Err(if self.length > MAX_MAX_FRAME_SIZE { H2Error::FrameSizeError } else { H2Error::InvalidStreamId }); } let w = ((self.length << 8) | (self.frame_type.as_u8() as u32)).to_be_bytes(); let s = self.stream_id.to_be_bytes(); *dst = [w[0], w[1], w[2], w[3], self.flags, s[0], s[1], s[2], s[3]]; Ok(()) }
-        #[doc = "Appends the encoded 9-byte frame header to any [`ByteSink`]."] #[inline] pub fn encode_into(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> { let mut buf = [0u8; FRAME_HEADER_LEN]; self.encode(&mut buf)?; out.try_extend_from_slice(&buf)?; Ok(()) }
-        #[doc = "Appends the encoded 9-byte frame header to `out` (alias for [`Self::encode_into`])."] #[inline] pub fn encode_to_vec(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> { self.encode_into(out) }
+    #[doc = "Decodes a 9-byte HTTP/2 frame header from the start of `buf`."]
+    #[inline(always)]
+    pub fn decode(buf: &[u8]) -> Result<Self, H2Error> {
+        let raw = decode_raw_header(buf.first_chunk::<FRAME_HEADER_LEN>().ok_or(H2Error::Incomplete)?);
+        Ok(Self { length: raw.length(), frame_type: FrameType::from_u8(raw.ty()), flags: raw.flags, stream_id: raw.sid })
     }
+    #[doc = "Encodes this 9-byte frame header into `dst`."]
+    #[inline(always)]
+    pub fn encode(&self, dst: &mut [u8; FRAME_HEADER_LEN]) -> Result<(), H2Error> {
+        if self.length > MAX_MAX_FRAME_SIZE || (self.stream_id as i32) < 0 {
+            return Err(if self.length > MAX_MAX_FRAME_SIZE { H2Error::FrameSizeError } else { H2Error::InvalidStreamId });
+        }
+        let w = ((self.length << 8) | (self.frame_type.as_u8() as u32)).to_be_bytes();
+        let s = self.stream_id.to_be_bytes();
+        *dst = [w[0], w[1], w[2], w[3], self.flags, s[0], s[1], s[2], s[3]];
+        Ok(())
+    }
+    #[doc = "Appends the encoded 9-byte frame header to any [`ByteSink`]."]
+    #[inline]
+    pub fn encode_into(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+        let mut buf = [0u8; FRAME_HEADER_LEN];
+        self.encode(&mut buf)?;
+        out.try_extend_from_slice(&buf)?;
+        Ok(())
+    }
+    #[doc = "Appends the encoded 9-byte frame header to `out` (alias for [`Self::encode_into`])."]
+    #[inline]
+    pub fn encode_to_vec(&self, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+        self.encode_into(out)
+    }
+
     flag_predicates! {
         is_end_stream => FrameFlags::END_STREAM, "Returns `true` if `END_STREAM` is set."; is_ack => FrameFlags::ACK, "Returns `true` if `ACK` is set.";
         is_end_headers => FrameFlags::END_HEADERS, "Returns `true` if `END_HEADERS` is set."; is_padded => FrameFlags::PADDED, "Returns `true` if `PADDED` is set."; is_priority => FrameFlags::PRIORITY, "Returns `true` if `PRIORITY` is set.";
@@ -83,10 +155,18 @@ doc_struct! {
 /// Parsed RFC 9218 §4 Extensible Priority parameters (`u` urgency and `i` incremental), unified on [`ExtensiblePriority`].
 pub type StreamPriority = ExtensiblePriority;
 
-compact_items! {
-    impl PrioritySpec {
-        #[inline] fn decode(buf: &[u8]) -> Result<Self, H2Error> { ensure!(buf.len() >= 5, H2Error::FrameSizeError); let raw = be_u32(buf); Ok(Self { exclusive: (raw & 0x8000_0000) != 0, dependency: raw & STREAM_ID_MASK, weight: buf[4] }) }
-        #[inline] fn to_bytes(self) -> Result<[u8; 5], H2Error> { ensure!(self.dependency <= STREAM_ID_MASK, H2Error::InvalidStreamId); let d = (self.dependency | if self.exclusive { 0x8000_0000 } else { 0 }).to_be_bytes(); Ok([d[0], d[1], d[2], d[3], self.weight]) }
+impl PrioritySpec {
+    #[inline]
+    fn decode(buf: &[u8]) -> Result<Self, H2Error> {
+        ensure!(buf.len() >= 5, H2Error::FrameSizeError);
+        let raw = be_u32(buf);
+        Ok(Self { exclusive: (raw & 0x8000_0000) != 0, dependency: raw & STREAM_ID_MASK, weight: buf[4] })
+    }
+    #[inline]
+    fn to_bytes(self) -> Result<[u8; 5], H2Error> {
+        ensure!(self.dependency <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+        let d = (self.dependency | if self.exclusive { 0x8000_0000 } else { 0 }).to_be_bytes();
+        Ok([d[0], d[1], d[2], d[3], self.weight])
     }
 }
 
@@ -106,14 +186,70 @@ doc_struct! {
     pub struct Setting { id: SettingId => "Setting parameter identifier."; value: u32 => "32-bit setting value."; }
 }
 
-compact_items! {
-    #[doc = "Zero-copy iterator over validated 6-byte entries in a `SETTINGS` frame payload."] #[derive(Clone, Copy, Debug)] pub struct SettingsIter<'a> { payload: &'a [u8] }
-    impl Setting { #[doc = "Validates this setting's value according to RFC 9113 §6.5.2, RFC 8441 §3, and RFC 9218 §5."] #[inline] pub const fn validate(&self) -> Result<(), H2Error> { match self.id { SettingId::EnablePush | SettingId::EnableConnectProtocol | SettingId::NoRfc7540Priorities if self.value > 1 => Err(H2Error::ProtocolError), SettingId::InitialWindowSize if self.value > MAX_WINDOW_SIZE => Err(H2Error::FlowControlError), SettingId::MaxFrameSize if self.value < MIN_MAX_FRAME_SIZE || self.value > MAX_MAX_FRAME_SIZE => Err(H2Error::ProtocolError), _ => Ok(()) } } }
-    impl<'a> SettingsIter<'a> { #[doc = "Creates an iterator over a validated `SETTINGS` payload (length must be a multiple of 6)."] #[inline] pub const fn new(payload: &'a [u8]) -> Self { Self { payload } } }
-    impl Iterator for SettingsIter<'_> { type Item = Result<Setting, H2Error>; #[inline] fn next(&mut self) -> Option<Self::Item> { let (c, rest) = self.payload.split_first_chunk::<6>()?; self.payload = rest; let s = Setting { id: SettingId::from_u16(u16::from_be_bytes([c[0], c[1]])), value: be_u32(&c[2..6]) }; Some(s.validate().map(|()| s)) } }
-    #[doc = "Zero-copy iterator over 16-bit length-prefixed ASCII origin entries in an `ORIGIN` frame payload (RFC 8336 §2)."] #[derive(Clone, Copy, Debug)] pub struct OriginIter<'a> { payload: &'a [u8] }
-    impl<'a> OriginIter<'a> { #[doc = "Creates an iterator over an `ORIGIN` frame payload."] #[inline] pub const fn new(payload: &'a [u8]) -> Self { Self { payload } } }
-    impl<'a> Iterator for OriginIter<'a> { type Item = Result<&'a [u8], H2Error>; #[inline] fn next(&mut self) -> Option<Self::Item> { if self.payload.is_empty() { return None; } let Some((hdr, rest)) = self.payload.split_first_chunk::<2>() else { self.payload = &[]; return Some(Err(H2Error::FrameSizeError)); }; let Some((entry, rem)) = rest.split_at_checked(u16::from_be_bytes(*hdr) as usize) else { self.payload = &[]; return Some(Err(H2Error::FrameSizeError)); }; self.payload = rem; Some(Ok(entry)) } }
+#[doc = "Zero-copy iterator over validated 6-byte entries in a `SETTINGS` frame payload."]
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsIter<'a> {
+    payload: &'a [u8],
+}
+impl Setting {
+    #[doc = "Validates this setting's value according to RFC 9113 §6.5.2, RFC 8441 §3, and RFC 9218 §5."]
+    #[inline]
+    pub const fn validate(&self) -> Result<(), H2Error> {
+        match self.id {
+            SettingId::EnablePush | SettingId::EnableConnectProtocol | SettingId::NoRfc7540Priorities if self.value > 1 => Err(H2Error::ProtocolError),
+            SettingId::InitialWindowSize if self.value > MAX_WINDOW_SIZE => Err(H2Error::FlowControlError),
+            SettingId::MaxFrameSize if self.value < MIN_MAX_FRAME_SIZE || self.value > MAX_MAX_FRAME_SIZE => Err(H2Error::ProtocolError),
+            _ => Ok(()),
+        }
+    }
+}
+impl<'a> SettingsIter<'a> {
+    #[doc = "Creates an iterator over a validated `SETTINGS` payload (length must be a multiple of 6)."]
+    #[inline]
+    pub const fn new(payload: &'a [u8]) -> Self {
+        Self { payload }
+    }
+}
+impl Iterator for SettingsIter<'_> {
+    type Item = Result<Setting, H2Error>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (c, rest) = self.payload.split_first_chunk::<6>()?;
+        self.payload = rest;
+        let s = Setting { id: SettingId::from_u16(u16::from_be_bytes([c[0], c[1]])), value: be_u32(&c[2..6]) };
+        Some(s.validate().map(|()| s))
+    }
+}
+#[doc = "Zero-copy iterator over 16-bit length-prefixed ASCII origin entries in an `ORIGIN` frame payload (RFC 8336 §2)."]
+#[derive(Clone, Copy, Debug)]
+pub struct OriginIter<'a> {
+    payload: &'a [u8],
+}
+impl<'a> OriginIter<'a> {
+    #[doc = "Creates an iterator over an `ORIGIN` frame payload."]
+    #[inline]
+    pub const fn new(payload: &'a [u8]) -> Self {
+        Self { payload }
+    }
+}
+impl<'a> Iterator for OriginIter<'a> {
+    type Item = Result<&'a [u8], H2Error>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.payload.is_empty() {
+            return None;
+        }
+        let Some((hdr, rest)) = self.payload.split_first_chunk::<2>() else {
+            self.payload = &[];
+            return Some(Err(H2Error::FrameSizeError));
+        };
+        let Some((entry, rem)) = rest.split_at_checked(u16::from_be_bytes(*hdr) as usize) else {
+            self.payload = &[];
+            return Some(Err(H2Error::FrameSizeError));
+        };
+        self.payload = rem;
+        Some(Ok(entry))
+    }
 }
 
 doc_struct_enum! {
@@ -137,88 +273,335 @@ doc_struct_enum! {
     }
 }
 
-compact_items! {
-    #[inline] fn strip_padding(payload: &[u8], padded: bool) -> Result<(&[u8], u8), H2Error> { if !padded { return Ok((payload, 0)); } let (&p, rest) = payload.split_first().ok_or(H2Error::InvalidPadding)?; ensure!((p as usize) < payload.len(), H2Error::InvalidPadding); Ok((&rest[..rest.len() - p as usize], p)) }
-    #[inline(always)] fn parse_frame_inner<const VALIDATE_SETTINGS: bool>(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
-        if let Some(hdr) = buf.first_chunk::<FRAME_HEADER_LEN>() {
-            let w0 = u32::from_be_bytes(*hdr.first_chunk::<4>().unwrap()); let len = (w0 >> 8) as usize; let end = FRAME_HEADER_LEN + len;
-            if (w0 >> 8) <= max_frame_size && end <= buf.len() {
-                let (payload, ty, flags, sid) = (&buf[FRAME_HEADER_LEN..end], w0 as u8, hdr[4], u32::from_be_bytes(*hdr.last_chunk::<4>().unwrap()) & STREAM_ID_MASK);
-                if ty <= 1 {
-                    if sid != 0 && (flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
-                        if ty == 1 { return Ok((Frame::Headers { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, end_headers: (flags & FrameFlags::END_HEADERS) != 0, priority: None, header_block: payload, pad_len: 0 }, end)); }
-                        return Ok((Frame::Data { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
-                    }
-                } else if w0 == 0x0000_0c04 && (flags & FrameFlags::ACK) == 0 && sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload.first_chunk::<12>().unwrap())) { return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12)); }
-                else if w0 == 0x0000_0408 { let inc = u32::from_be_bytes(*payload.first_chunk::<4>().unwrap()) & STREAM_ID_MASK; if inc != 0 { return Ok((Frame::WindowUpdate { stream_id: sid, increment: inc }, FRAME_HEADER_LEN + 4)); } }
-            } }
-        parse_frame_slow(buf, max_frame_size, VALIDATE_SETTINGS) }
-    #[doc = "Parses a single HTTP/2 frame from `buf`, enforcing `max_frame_size` and RFC 9113 / RFC 9218 framing rules."] #[inline(always)] pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> { parse_frame_inner::<true>(buf, max_frame_size) }
-    #[inline(always)] pub(crate) fn parse_frame_for_conn_raw(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
-        let (length, ty) = (raw.length(), raw.ty()); let len = length as usize;
-        if length <= max_frame_size && len <= rest.len() {
-            let (payload, end) = (&rest[..len], FRAME_HEADER_LEN + len);
+#[inline]
+fn strip_padding(payload: &[u8], padded: bool) -> Result<(&[u8], u8), H2Error> {
+    if !padded {
+        return Ok((payload, 0));
+    }
+    let (&p, rest) = payload.split_first().ok_or(H2Error::InvalidPadding)?;
+    ensure!((p as usize) < payload.len(), H2Error::InvalidPadding);
+    Ok((&rest[..rest.len() - p as usize], p))
+}
+#[inline(always)]
+fn parse_frame_inner<const VALIDATE_SETTINGS: bool>(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
+    if let Some(hdr) = buf.first_chunk::<FRAME_HEADER_LEN>() {
+        let w0 = u32::from_be_bytes(*hdr.first_chunk::<4>().unwrap());
+        let len = (w0 >> 8) as usize;
+        let end = FRAME_HEADER_LEN + len;
+        if (w0 >> 8) <= max_frame_size && end <= buf.len() {
+            let (payload, ty, flags, sid) = (&buf[FRAME_HEADER_LEN..end], w0 as u8, hdr[4], u32::from_be_bytes(*hdr.last_chunk::<4>().unwrap()) & STREAM_ID_MASK);
             if ty <= 1 {
-                if raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
-                    if ty == 1 { return Ok((Frame::Headers { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0, priority: None, header_block: payload, pad_len: 0 }, end)); }
-                    return Ok((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
+                if sid != 0 && (flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
+                    if ty == 1 {
+                        return Ok((
+                            Frame::Headers { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, end_headers: (flags & FrameFlags::END_HEADERS) != 0, priority: None, header_block: payload, pad_len: 0 },
+                            end,
+                        ));
+                    }
+                    return Ok((Frame::Data { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
                 }
-            } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 { return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12)); }
-            else if raw.w0 == 0x0000_0408 { let inc = u32::from_be_bytes(*payload.first_chunk::<4>().unwrap()) & STREAM_ID_MASK; if inc != 0 { return Ok((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4)); } }
+            } else if w0 == 0x0000_0c04 && (flags & FrameFlags::ACK) == 0 && sid == 0 && (!VALIDATE_SETTINGS || setting_ok_12(payload.first_chunk::<12>().unwrap())) {
+                return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
+            } else if w0 == 0x0000_0408 {
+                let inc = u32::from_be_bytes(*payload.first_chunk::<4>().unwrap()) & STREAM_ID_MASK;
+                if inc != 0 {
+                    return Ok((Frame::WindowUpdate { stream_id: sid, increment: inc }, FRAME_HEADER_LEN + 4));
+                }
+            }
         }
-        parse_frame_slow_raw(&raw, rest, max_frame_size, false)
     }
-    #[cold] #[inline(never)] fn parse_frame_slow(buf: &[u8], max_frame_size: u32, validate_settings: bool) -> Result<(Frame<'_>, usize), H2Error> {
-        let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() else { return Err(H2Error::Incomplete); };
-        parse_frame_slow_raw(&decode_raw_header(hdr_bytes), rest, max_frame_size, validate_settings)
+    parse_frame_slow(buf, max_frame_size, VALIDATE_SETTINGS)
+}
+#[doc = "Parses a single HTTP/2 frame from `buf`, enforcing `max_frame_size` and RFC 9113 / RFC 9218 framing rules."]
+#[inline(always)]
+pub fn parse_frame(buf: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
+    parse_frame_inner::<true>(buf, max_frame_size)
+}
+#[inline(always)]
+pub(crate) fn parse_frame_for_conn_raw(raw: RawHeader, rest: &[u8], max_frame_size: u32) -> Result<(Frame<'_>, usize), H2Error> {
+    let (length, ty) = (raw.length(), raw.ty());
+    let len = length as usize;
+    if length <= max_frame_size && len <= rest.len() {
+        let (payload, end) = (&rest[..len], FRAME_HEADER_LEN + len);
+        if ty <= 1 {
+            if raw.sid != 0 && (raw.flags & (FrameFlags::PADDED | (ty << 5))) == 0 {
+                if ty == 1 {
+                    return Ok((
+                        Frame::Headers {
+                            stream_id: raw.sid,
+                            end_stream: (raw.flags & FrameFlags::END_STREAM) != 0,
+                            end_headers: (raw.flags & FrameFlags::END_HEADERS) != 0,
+                            priority: None,
+                            header_block: payload,
+                            pad_len: 0,
+                        },
+                        end,
+                    ));
+                }
+                return Ok((Frame::Data { stream_id: raw.sid, end_stream: (raw.flags & FrameFlags::END_STREAM) != 0, data: payload, pad_len: 0 }, end));
+            }
+        } else if raw.w0 == 0x0000_0c04 && (raw.flags & FrameFlags::ACK) == 0 && raw.sid == 0 {
+            return Ok((Frame::Settings { ack: false, payload }, FRAME_HEADER_LEN + 12));
+        } else if raw.w0 == 0x0000_0408 {
+            let inc = u32::from_be_bytes(*payload.first_chunk::<4>().unwrap()) & STREAM_ID_MASK;
+            if inc != 0 {
+                return Ok((Frame::WindowUpdate { stream_id: raw.sid, increment: inc }, FRAME_HEADER_LEN + 4));
+            }
+        }
     }
-    #[cold] #[inline(never)] fn parse_frame_slow_raw<'a>(raw: &RawHeader, rest: &'a [u8], max_frame_size: u32, validate_settings: bool) -> Result<(Frame<'a>, usize), H2Error> {
-        let (length, ty) = (raw.length(), raw.ty()); let len = length as usize;
-        if length > max_frame_size { return Err(H2Error::FrameSizeError); }
-        let Some(payload) = rest.get(..len) else { return Err(H2Error::Incomplete); };
-        let (sid, flags, end) = (raw.sid, raw.flags, FRAME_HEADER_LEN + len);
-        if ty < 18 { let bit = 1u32 << ty; if (bit & STREAM_FRAME_MASK) != 0 { ensure!(sid != 0, H2Error::InvalidStreamId); } else if (bit & CONN_FRAME_MASK) != 0 { ensure!(sid == 0, H2Error::InvalidStreamId); } }
-        let frame = match FrameType::from_u8(ty) {
-            FrameType::Data => { let (data, pad_len) = strip_padding(payload, (flags & FrameFlags::PADDED) != 0)?; Frame::Data { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, data, pad_len } }
-            FrameType::Headers => { let (mut body, pad_len) = strip_padding(payload, (flags & FrameFlags::PADDED) != 0)?; let priority = if (flags & FrameFlags::PRIORITY) != 0 { let p = PrioritySpec::decode(body)?; ensure!(p.dependency != sid, H2Error::ProtocolError); body = &body[5..]; Some(p) } else { None }; Frame::Headers { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, end_headers: (flags & FrameFlags::END_HEADERS) != 0, priority, header_block: body, pad_len } }
-            FrameType::Priority => { ensure!(payload.len() == 5, H2Error::StreamFrameSizeError); let priority = PrioritySpec::decode(payload)?; ensure!(priority.dependency != sid, H2Error::StreamProtocolError); Frame::Priority { stream_id: sid, priority } }
-            FrameType::RstStream => { ensure!(payload.len() == 4, H2Error::FrameSizeError); Frame::RstStream { stream_id: sid, error_code: ErrorCode::from_u32(be_u32(payload)) } }
-            FrameType::Settings => { let ack = (flags & FrameFlags::ACK) != 0; validate_settings_payload(ack, payload, validate_settings)?; Frame::Settings { ack, payload } }
-            FrameType::PushPromise => { let (body, pad_len) = strip_padding(payload, (flags & FrameFlags::PADDED) != 0)?; ensure!(body.len() >= 4, H2Error::FrameSizeError); let pid = be_u32(body) & STREAM_ID_MASK; ensure!(pid != 0 && (pid & 1) == 0, H2Error::InvalidStreamId); Frame::PushPromise { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, promised_stream_id: pid, header_block: &body[4..], pad_len } }
-            FrameType::Ping => Frame::Ping { ack: (flags & FrameFlags::ACK) != 0, opaque_data: *payload.first_chunk::<8>().filter(|_| payload.len() == 8).ok_or(H2Error::FrameSizeError)? },
-            FrameType::GoAway => { ensure!(payload.len() >= 8, H2Error::FrameSizeError); Frame::GoAway { last_stream_id: be_u32(payload) & STREAM_ID_MASK, error_code: ErrorCode::from_u32(be_u32(&payload[4..8])), debug_data: &payload[8..] } }
-            FrameType::WindowUpdate => return Err(if payload.len() != 4 { H2Error::FrameSizeError } else if sid == 0 { H2Error::ProtocolError } else { H2Error::StreamProtocolError }),
-            FrameType::Continuation => Frame::Continuation { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, header_block: payload },
-            FrameType::AltSvc => { let (hdr, rest) = payload.split_first_chunk::<2>().ok_or(H2Error::FrameSizeError)?; let (origin, field_value) = rest.split_at_checked(u16::from_be_bytes(*hdr) as usize).ok_or(H2Error::FrameSizeError)?; Frame::AltSvc { stream_id: sid, origin, field_value } }
-            FrameType::Origin => if sid != 0 || flags != 0 { Frame::Unknown { header: FrameHeader { length, frame_type: FrameType::Origin, flags, stream_id: sid }, payload } } else { OriginIter::new(payload).try_for_each(|e| e.map(|_| ()))?; Frame::Origin { payload } }
-            FrameType::PriorityUpdate | FrameType::PriorityUpdatePush => { ensure!(payload.len() >= 4, H2Error::FrameSizeError); let (id, push) = (be_u32(payload) & STREAM_ID_MASK, ty == 0x11); ensure!(id != 0 && ((id & 1) == 0) == push, H2Error::InvalidStreamId); Frame::PriorityUpdate { push, prioritized_element_id: id, priority_field_value: &payload[4..] } }
-            FrameType::Unknown(_) => Frame::Unknown { header: FrameHeader { length, frame_type: FrameType::from_u8(ty), flags, stream_id: sid }, payload }, }; Ok((frame, end)) }
-    #[inline] fn validate_settings_payload(ack: bool, payload: &[u8], validate_entries: bool) -> Result<(), H2Error> { ensure!((ack && payload.is_empty()) || (!ack && payload.len().is_multiple_of(6)), H2Error::FrameSizeError); if validate_entries { SettingsIter::new(payload).try_for_each(|s| s.map(|_| ()))?; } Ok(()) }
-    #[inline] fn write_hdr(len: usize, frame_type: FrameType, flags: u8, stream_id: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> { FrameHeader { length: u32::try_from(len).map_err(|_| H2Error::FrameSizeError)?, frame_type, flags, stream_id }.encode_into(out) }
-    #[inline(always)] fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> { let mut buf = [0u8; 17]; FrameHeader { length: N as u32, frame_type, flags, stream_id: sid }.encode(buf.first_chunk_mut::<FRAME_HEADER_LEN>().unwrap())?; buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + N].copy_from_slice(body); out.try_extend_from_slice(&buf[..FRAME_HEADER_LEN + N])?; Ok(()) }
-    #[inline] fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
-        let payload_len = prefix.len().checked_add(body.len()).and_then(|n| n.checked_add(if pad_len > 0 { 1 + pad_len as usize } else { 0 })).ok_or(H2Error::FrameSizeError)?;
-        ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError); out.reserve(FRAME_HEADER_LEN + payload_len);
-        write_hdr(payload_len, frame_type, flags | flag_if!(pad_len > 0, FrameFlags::PADDED), sid, out)?; if pad_len > 0 { out.try_push(pad_len)?; }
-        if !prefix.is_empty() { out.try_extend_from_slice(prefix)?; } out.try_extend_from_slice(body)?; if pad_len > 0 { out.try_extend_zeros(pad_len as usize)?; } Ok(()) }
-    #[doc = "Encodes a [`Frame`] onto any [`ByteSink`], returning the number of bytes written."] pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { write_atomic(out, |out| match *frame {
-        Frame::Data { stream_id, end_stream, data, pad_len } => { check_sid!(stream_id); write_padded(FrameType::Data, flag_if!(end_stream, FrameFlags::END_STREAM), stream_id, &[], data, pad_len, out) }
-        Frame::Headers { stream_id, end_stream, end_headers, priority, header_block, pad_len } => { check_sid!(stream_id); let pbuf = match priority { Some(p) => { ensure!(p.dependency != stream_id, H2Error::ProtocolError); Some(p.to_bytes()?) } None => None }; write_padded(FrameType::Headers, flag_if!(end_stream, FrameFlags::END_STREAM) | flag_if!(end_headers, FrameFlags::END_HEADERS) | flag_if!(pbuf.is_some(), FrameFlags::PRIORITY), stream_id, pbuf.as_ref().map_or(&[][..], |b| &b[..]), header_block, pad_len, out) }
-        Frame::Priority { stream_id, priority } => { check_sid!(stream_id); ensure!(priority.dependency != stream_id, H2Error::ProtocolError); write_small(FrameType::Priority, 0, stream_id, &priority.to_bytes()?, out) }
-        Frame::RstStream { stream_id, error_code } => { check_sid!(stream_id); write_small(FrameType::RstStream, 0, stream_id, &error_code.as_u32().to_be_bytes(), out) }
-        Frame::Settings { ack, payload } => { validate_settings_payload(ack, payload, true)?; write_padded(FrameType::Settings, flag_if!(ack, FrameFlags::ACK), 0, &[], payload, 0, out) }
-        Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len } => { check_sid!(stream_id); ensure!(promised_stream_id != 0 && promised_stream_id <= STREAM_ID_MASK && (promised_stream_id & 1) == 0, H2Error::InvalidStreamId); write_padded(FrameType::PushPromise, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, &promised_stream_id.to_be_bytes(), header_block, pad_len, out) }
+    parse_frame_slow_raw(&raw, rest, max_frame_size, false)
+}
+#[cold]
+#[inline(never)]
+fn parse_frame_slow(buf: &[u8], max_frame_size: u32, validate_settings: bool) -> Result<(Frame<'_>, usize), H2Error> {
+    let Some((hdr_bytes, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() else {
+        return Err(H2Error::Incomplete);
+    };
+    parse_frame_slow_raw(&decode_raw_header(hdr_bytes), rest, max_frame_size, validate_settings)
+}
+#[cold]
+#[inline(never)]
+fn parse_frame_slow_raw<'a>(raw: &RawHeader, rest: &'a [u8], max_frame_size: u32, validate_settings: bool) -> Result<(Frame<'a>, usize), H2Error> {
+    let (length, ty) = (raw.length(), raw.ty());
+    let len = length as usize;
+    if length > max_frame_size {
+        return Err(H2Error::FrameSizeError);
+    }
+    let Some(payload) = rest.get(..len) else {
+        return Err(H2Error::Incomplete);
+    };
+    let (sid, flags, end) = (raw.sid, raw.flags, FRAME_HEADER_LEN + len);
+    if ty < 18 {
+        let bit = 1u32 << ty;
+        if (bit & STREAM_FRAME_MASK) != 0 {
+            ensure!(sid != 0, H2Error::InvalidStreamId);
+        } else if (bit & CONN_FRAME_MASK) != 0 {
+            ensure!(sid == 0, H2Error::InvalidStreamId);
+        }
+    }
+    let frame = match FrameType::from_u8(ty) {
+        FrameType::Data => {
+            let (data, pad_len) = strip_padding(payload, (flags & FrameFlags::PADDED) != 0)?;
+            Frame::Data { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, data, pad_len }
+        }
+        FrameType::Headers => {
+            let (mut body, pad_len) = strip_padding(payload, (flags & FrameFlags::PADDED) != 0)?;
+            let priority = if (flags & FrameFlags::PRIORITY) != 0 {
+                let p = PrioritySpec::decode(body)?;
+                ensure!(p.dependency != sid, H2Error::ProtocolError);
+                body = &body[5..];
+                Some(p)
+            } else {
+                None
+            };
+            Frame::Headers { stream_id: sid, end_stream: (flags & FrameFlags::END_STREAM) != 0, end_headers: (flags & FrameFlags::END_HEADERS) != 0, priority, header_block: body, pad_len }
+        }
+        FrameType::Priority => {
+            ensure!(payload.len() == 5, H2Error::StreamFrameSizeError);
+            let priority = PrioritySpec::decode(payload)?;
+            ensure!(priority.dependency != sid, H2Error::StreamProtocolError);
+            Frame::Priority { stream_id: sid, priority }
+        }
+        FrameType::RstStream => {
+            ensure!(payload.len() == 4, H2Error::FrameSizeError);
+            Frame::RstStream { stream_id: sid, error_code: ErrorCode::from_u32(be_u32(payload)) }
+        }
+        FrameType::Settings => {
+            let ack = (flags & FrameFlags::ACK) != 0;
+            validate_settings_payload(ack, payload, validate_settings)?;
+            Frame::Settings { ack, payload }
+        }
+        FrameType::PushPromise => {
+            let (body, pad_len) = strip_padding(payload, (flags & FrameFlags::PADDED) != 0)?;
+            ensure!(body.len() >= 4, H2Error::FrameSizeError);
+            let pid = be_u32(body) & STREAM_ID_MASK;
+            ensure!(pid != 0 && (pid & 1) == 0, H2Error::InvalidStreamId);
+            Frame::PushPromise { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, promised_stream_id: pid, header_block: &body[4..], pad_len }
+        }
+        FrameType::Ping => Frame::Ping { ack: (flags & FrameFlags::ACK) != 0, opaque_data: *payload.first_chunk::<8>().filter(|_| payload.len() == 8).ok_or(H2Error::FrameSizeError)? },
+        FrameType::GoAway => {
+            ensure!(payload.len() >= 8, H2Error::FrameSizeError);
+            Frame::GoAway { last_stream_id: be_u32(payload) & STREAM_ID_MASK, error_code: ErrorCode::from_u32(be_u32(&payload[4..8])), debug_data: &payload[8..] }
+        }
+        FrameType::WindowUpdate => {
+            return Err(if payload.len() != 4 {
+                H2Error::FrameSizeError
+            } else if sid == 0 {
+                H2Error::ProtocolError
+            } else {
+                H2Error::StreamProtocolError
+            })
+        }
+        FrameType::Continuation => Frame::Continuation { stream_id: sid, end_headers: (flags & FrameFlags::END_HEADERS) != 0, header_block: payload },
+        FrameType::AltSvc => {
+            let (hdr, rest) = payload.split_first_chunk::<2>().ok_or(H2Error::FrameSizeError)?;
+            let (origin, field_value) = rest.split_at_checked(u16::from_be_bytes(*hdr) as usize).ok_or(H2Error::FrameSizeError)?;
+            Frame::AltSvc { stream_id: sid, origin, field_value }
+        }
+        FrameType::Origin => {
+            if sid != 0 || flags != 0 {
+                Frame::Unknown { header: FrameHeader { length, frame_type: FrameType::Origin, flags, stream_id: sid }, payload }
+            } else {
+                OriginIter::new(payload).try_for_each(|e| e.map(|_| ()))?;
+                Frame::Origin { payload }
+            }
+        }
+        FrameType::PriorityUpdate | FrameType::PriorityUpdatePush => {
+            ensure!(payload.len() >= 4, H2Error::FrameSizeError);
+            let (id, push) = (be_u32(payload) & STREAM_ID_MASK, ty == 0x11);
+            ensure!(id != 0 && ((id & 1) == 0) == push, H2Error::InvalidStreamId);
+            Frame::PriorityUpdate { push, prioritized_element_id: id, priority_field_value: &payload[4..] }
+        }
+        FrameType::Unknown(_) => Frame::Unknown { header: FrameHeader { length, frame_type: FrameType::from_u8(ty), flags, stream_id: sid }, payload },
+    };
+    Ok((frame, end))
+}
+#[inline]
+fn validate_settings_payload(ack: bool, payload: &[u8], validate_entries: bool) -> Result<(), H2Error> {
+    ensure!((ack && payload.is_empty()) || (!ack && payload.len().is_multiple_of(6)), H2Error::FrameSizeError);
+    if validate_entries {
+        SettingsIter::new(payload).try_for_each(|s| s.map(|_| ()))?;
+    }
+    Ok(())
+}
+#[inline]
+fn write_hdr(len: usize, frame_type: FrameType, flags: u8, stream_id: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+    FrameHeader { length: u32::try_from(len).map_err(|_| H2Error::FrameSizeError)?, frame_type, flags, stream_id }.encode_into(out)
+}
+#[inline(always)]
+fn write_small<const N: usize>(frame_type: FrameType, flags: u8, sid: u32, body: &[u8; N], out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+    let mut buf = [0u8; 17];
+    FrameHeader { length: N as u32, frame_type, flags, stream_id: sid }.encode(buf.first_chunk_mut::<FRAME_HEADER_LEN>().unwrap())?;
+    buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + N].copy_from_slice(body);
+    out.try_extend_from_slice(&buf[..FRAME_HEADER_LEN + N])?;
+    Ok(())
+}
+#[inline]
+fn write_padded(frame_type: FrameType, flags: u8, sid: u32, prefix: &[u8], body: &[u8], pad_len: u8, out: &mut (impl ByteSink + ?Sized)) -> Result<(), H2Error> {
+    let payload_len = prefix.len().checked_add(body.len()).and_then(|n| n.checked_add(if pad_len > 0 { 1 + pad_len as usize } else { 0 })).ok_or(H2Error::FrameSizeError)?;
+    ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
+    out.reserve(FRAME_HEADER_LEN + payload_len);
+    write_hdr(payload_len, frame_type, flags | flag_if!(pad_len > 0, FrameFlags::PADDED), sid, out)?;
+    if pad_len > 0 {
+        out.try_push(pad_len)?;
+    }
+    if !prefix.is_empty() {
+        out.try_extend_from_slice(prefix)?;
+    }
+    out.try_extend_from_slice(body)?;
+    if pad_len > 0 {
+        out.try_extend_zeros(pad_len as usize)?;
+    }
+    Ok(())
+}
+#[doc = "Encodes a [`Frame`] onto any [`ByteSink`], returning the number of bytes written."]
+pub fn encode_frame(frame: &Frame<'_>, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    write_atomic(out, |out| match *frame {
+        Frame::Data { stream_id, end_stream, data, pad_len } => {
+            check_sid!(stream_id);
+            write_padded(FrameType::Data, flag_if!(end_stream, FrameFlags::END_STREAM), stream_id, &[], data, pad_len, out)
+        }
+        Frame::Headers { stream_id, end_stream, end_headers, priority, header_block, pad_len } => {
+            check_sid!(stream_id);
+            let pbuf = match priority {
+                Some(p) => {
+                    ensure!(p.dependency != stream_id, H2Error::ProtocolError);
+                    Some(p.to_bytes()?)
+                }
+                None => None,
+            };
+            write_padded(
+                FrameType::Headers,
+                flag_if!(end_stream, FrameFlags::END_STREAM) | flag_if!(end_headers, FrameFlags::END_HEADERS) | flag_if!(pbuf.is_some(), FrameFlags::PRIORITY),
+                stream_id,
+                pbuf.as_ref().map_or(&[][..], |b| &b[..]),
+                header_block,
+                pad_len,
+                out,
+            )
+        }
+        Frame::Priority { stream_id, priority } => {
+            check_sid!(stream_id);
+            ensure!(priority.dependency != stream_id, H2Error::ProtocolError);
+            write_small(FrameType::Priority, 0, stream_id, &priority.to_bytes()?, out)
+        }
+        Frame::RstStream { stream_id, error_code } => {
+            check_sid!(stream_id);
+            write_small(FrameType::RstStream, 0, stream_id, &error_code.as_u32().to_be_bytes(), out)
+        }
+        Frame::Settings { ack, payload } => {
+            validate_settings_payload(ack, payload, true)?;
+            write_padded(FrameType::Settings, flag_if!(ack, FrameFlags::ACK), 0, &[], payload, 0, out)
+        }
+        Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, pad_len } => {
+            check_sid!(stream_id);
+            ensure!(promised_stream_id != 0 && promised_stream_id <= STREAM_ID_MASK && (promised_stream_id & 1) == 0, H2Error::InvalidStreamId);
+            write_padded(FrameType::PushPromise, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, &promised_stream_id.to_be_bytes(), header_block, pad_len, out)
+        }
         Frame::Ping { ack, opaque_data } => write_small(FrameType::Ping, flag_if!(ack, FrameFlags::ACK), 0, &opaque_data, out),
-        Frame::GoAway { last_stream_id, error_code, debug_data } => { ensure!(last_stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId); let (l, c) = (last_stream_id.to_be_bytes(), error_code.as_u32().to_be_bytes()); write_padded(FrameType::GoAway, 0, 0, &[l[0], l[1], l[2], l[3], c[0], c[1], c[2], c[3]], debug_data, 0, out) }
-        Frame::WindowUpdate { stream_id, increment } => { ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId); ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow); write_small(FrameType::WindowUpdate, 0, stream_id, &increment.to_be_bytes(), out) }
-        Frame::Continuation { stream_id, end_headers, header_block } => { check_sid!(stream_id); write_padded(FrameType::Continuation, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, &[], header_block, 0, out) }
-        Frame::AltSvc { stream_id, origin, field_value } => { ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId); let olen = u16::try_from(origin.len()).map_err(|_| H2Error::FrameSizeError)?; let plen = 2usize.checked_add(origin.len()).and_then(|n| n.checked_add(field_value.len())).ok_or(H2Error::FrameSizeError)?; ensure!(plen <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError); out.reserve(FRAME_HEADER_LEN + plen); write_hdr(plen, FrameType::AltSvc, 0, stream_id, out)?; out.try_extend_from_slice(&olen.to_be_bytes())?; if !origin.is_empty() { out.try_extend_from_slice(origin)?; } out.try_extend_from_slice(field_value)?; Ok(()) }
-        Frame::Origin { payload } => { OriginIter::new(payload).try_for_each(|e| e.map(|_| ()))?; write_padded(FrameType::Origin, 0, 0, &[], payload, 0, out) }
-        Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value } => { ensure!(prioritized_element_id != 0 && prioritized_element_id <= STREAM_ID_MASK && ((prioritized_element_id & 1) == 0) == push, H2Error::InvalidStreamId); write_padded(if push { FrameType::PriorityUpdatePush } else { FrameType::PriorityUpdate }, 0, 0, &prioritized_element_id.to_be_bytes(), priority_field_value, 0, out) }
-        Frame::Unknown { header, payload } => { ensure!(header.stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId); ensure!(header.length as usize == payload.len(), H2Error::FrameSizeError); write_padded(header.frame_type, header.flags, header.stream_id, &[], payload, 0, out) } }) }
-    #[inline] pub(crate) fn encode_settings_with(settings: &[Setting], out: &mut (impl ByteSink + ?Sized), mut on_setting: impl FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
-        let payload_len = settings.len().checked_mul(6).ok_or(H2Error::FrameSizeError)?; ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError); out.reserve(FRAME_HEADER_LEN + payload_len);
-        write_atomic(out, |out| { write_hdr(payload_len, FrameType::Settings, 0, 0, out)?; for &s in settings { on_setting(s)?; let (id, v) = (s.id.as_u16().to_be_bytes(), s.value.to_be_bytes()); out.try_extend_from_slice(&[id[0], id[1], v[0], v[1], v[2], v[3]])?; } Ok(()) }) }
-    #[inline] pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { encode_settings_with(settings, out, |_| Ok(())) }
-    #[doc = "Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`]."] pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { encode_settings_with(settings, out, |s| s.validate()) }
+        Frame::GoAway { last_stream_id, error_code, debug_data } => {
+            ensure!(last_stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+            let (l, c) = (last_stream_id.to_be_bytes(), error_code.as_u32().to_be_bytes());
+            write_padded(FrameType::GoAway, 0, 0, &[l[0], l[1], l[2], l[3], c[0], c[1], c[2], c[3]], debug_data, 0, out)
+        }
+        Frame::WindowUpdate { stream_id, increment } => {
+            ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+            ensure!(increment != 0 && increment <= MAX_WINDOW_SIZE, H2Error::WindowOverflow);
+            write_small(FrameType::WindowUpdate, 0, stream_id, &increment.to_be_bytes(), out)
+        }
+        Frame::Continuation { stream_id, end_headers, header_block } => {
+            check_sid!(stream_id);
+            write_padded(FrameType::Continuation, flag_if!(end_headers, FrameFlags::END_HEADERS), stream_id, &[], header_block, 0, out)
+        }
+        Frame::AltSvc { stream_id, origin, field_value } => {
+            ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+            let olen = u16::try_from(origin.len()).map_err(|_| H2Error::FrameSizeError)?;
+            let plen = 2usize.checked_add(origin.len()).and_then(|n| n.checked_add(field_value.len())).ok_or(H2Error::FrameSizeError)?;
+            ensure!(plen <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
+            out.reserve(FRAME_HEADER_LEN + plen);
+            write_hdr(plen, FrameType::AltSvc, 0, stream_id, out)?;
+            out.try_extend_from_slice(&olen.to_be_bytes())?;
+            if !origin.is_empty() {
+                out.try_extend_from_slice(origin)?;
+            }
+            out.try_extend_from_slice(field_value)?;
+            Ok(())
+        }
+        Frame::Origin { payload } => {
+            OriginIter::new(payload).try_for_each(|e| e.map(|_| ()))?;
+            write_padded(FrameType::Origin, 0, 0, &[], payload, 0, out)
+        }
+        Frame::PriorityUpdate { push, prioritized_element_id, priority_field_value } => {
+            ensure!(prioritized_element_id != 0 && prioritized_element_id <= STREAM_ID_MASK && ((prioritized_element_id & 1) == 0) == push, H2Error::InvalidStreamId);
+            write_padded(if push { FrameType::PriorityUpdatePush } else { FrameType::PriorityUpdate }, 0, 0, &prioritized_element_id.to_be_bytes(), priority_field_value, 0, out)
+        }
+        Frame::Unknown { header, payload } => {
+            ensure!(header.stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId);
+            ensure!(header.length as usize == payload.len(), H2Error::FrameSizeError);
+            write_padded(header.frame_type, header.flags, header.stream_id, &[], payload, 0, out)
+        }
+    })
+}
+#[inline]
+pub(crate) fn encode_settings_with(settings: &[Setting], out: &mut (impl ByteSink + ?Sized), mut on_setting: impl FnMut(Setting) -> Result<(), H2Error>) -> Result<usize, H2Error> {
+    let payload_len = settings.len().checked_mul(6).ok_or(H2Error::FrameSizeError)?;
+    ensure!(payload_len <= MAX_MAX_FRAME_SIZE as usize, H2Error::FrameSizeError);
+    out.reserve(FRAME_HEADER_LEN + payload_len);
+    write_atomic(out, |out| {
+        write_hdr(payload_len, FrameType::Settings, 0, 0, out)?;
+        for &s in settings {
+            on_setting(s)?;
+            let (id, v) = (s.id.as_u16().to_be_bytes(), s.value.to_be_bytes());
+            out.try_extend_from_slice(&[id[0], id[1], v[0], v[1], v[2], v[3]])?;
+        }
+        Ok(())
+    })
+}
+#[inline]
+pub(crate) fn encode_settings_unchecked(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    encode_settings_with(settings, out, |_| Ok(()))
+}
+#[doc = "Encodes a slice of [`Setting`] parameters into a `SETTINGS` frame on any [`ByteSink`]."]
+pub fn encode_settings(settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+    encode_settings_with(settings, out, |s| s.validate())
 }
