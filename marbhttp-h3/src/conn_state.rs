@@ -1,7 +1,7 @@
 //! Cohesive internal state registries for [`crate::conn::H3Connection`]: [`PriorityTable`] and [`StreamRegistry`].
 
 use alloc::{collections::VecDeque, vec::Vec};
-use marbhttp_header_secure::binary_http::{BodyTracker, IntMap, IntrusiveLink, IntrusiveList};
+use marbhttp_header_secure::binary_http::{BodyTracker, IntMap, IntSet, IntrusiveLink, IntrusiveList};
 
 use crate::{
     conn::H3Role,
@@ -13,6 +13,17 @@ use crate::{
 };
 
 compact_items! {
+    #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) headers_received: bool, pub(crate) awaiting_final_response: bool, pub(crate) trailers_received: bool, pub(crate) informational_count: u32, pub(crate) body: BodyTracker }
+    #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState {
+        pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>,
+        pub(crate) promised_pushes: IntSet, pub(crate) cancelled_pushes: IntSet, pub(crate) opened_push_ids: IntSet,
+        pub(crate) push_streams: IntMap<PushStreamState>,
+        pub(crate) wt_sessions: IntSet, pub(crate) wt_pending_client_sessions: IntSet,
+        pub(crate) wt_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64>,
+    }
+    impl ExtConnState {
+        #[inline] pub(crate) fn close_wt_session(&mut self, session_id: u64) { self.wt_sessions.remove(session_id); self.wt_pending_client_sessions.remove(session_id); }
+    }
     #[derive(Clone, Copy, Debug)] pub(crate) struct RequestStreamState { pub(crate) body: BodyTracker, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) awaiting_final_response: bool, pub(crate) is_connect_tunnel: bool, pub(crate) informational_count: u32 }
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) is_trailers: bool }
     #[derive(Clone, Debug, Default)] struct BlockedMetaQueue { queue: VecDeque<BlockedStreamMeta>, counted_unstarted: bool }
