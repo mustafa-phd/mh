@@ -23,6 +23,7 @@ compact_items! {
         #[doc = "Returns decoded HTTP trailer `(name, value)` pairs captured during chunked body reading."] #[inline(always)] pub fn trailers(&self) -> &[(std::vec::Vec<u8>, std::vec::Vec<u8>)] { &self.trailers }
         #[doc = "Takes and returns all decoded HTTP trailer `(name, value)` pairs captured so far."] #[inline] pub fn take_trailers(&mut self) -> std::vec::Vec<(std::vec::Vec<u8>, std::vec::Vec<u8>)> { core::mem::take(&mut self.trailers) }
         #[doc = "Consumes the adapter and returns `(inner, decoder)`."] #[inline] pub fn into_inner(self) -> (R, BodyDecoder<P>) { (self.inner, self.decoder) }
+        #[inline(always)] fn clear_window(&mut self) { (self.data_pos, self.data_end) = (0, 0); if !self.scratch.is_empty() && self.scratch_pos == self.scratch.len() { self.scratch.clear(); self.scratch_pos = 0; } }
         #[inline(always)] fn advance(&mut self, consumed: usize) { if !self.scratch.is_empty() { self.scratch_pos += consumed; if self.scratch_pos == self.scratch.len() && self.data_pos == self.data_end { self.scratch.clear(); self.scratch_pos = 0; } } else { self.pos += consumed; } }
         #[inline(always)] fn spill_cap(&self) -> usize { let cfg = self.decoder.config(); cfg.trailer_limits().1.saturating_add(4).max(cfg.limits().1.saturating_add(32)) }
     }
@@ -40,7 +41,7 @@ compact_items! {
             Ok(n > 0) }
         #[doc = "Drains unread body bytes within `max_wire_bytes` for HTTP/1.1 keep-alive reuse, returning `Ok(true)` if the body finished cleanly (preserving pipelined bytes in [`Self::buffered`]) or `Ok(false)` on close-delimited, errored, or over-budget bodies."]
         pub fn drain(&mut self, max_wire_bytes: usize) -> io::Result<bool> {
-            (self.data_pos, self.data_end) = (0, 0); if !self.scratch.is_empty() && self.scratch_pos == self.scratch.len() { self.scratch.clear(); self.scratch_pos = 0; }
+            self.clear_window();
             if self.decoder.is_done() { return Ok(true); } else if self.decoder.is_errored() || self.decoder.needs_eof() { return Ok(false); }
             let mut rem = max_wire_bytes; loop {
                 let slice = if !self.scratch.is_empty() { &self.scratch[self.scratch_pos..] } else { &self.buf[self.pos..self.filled] }; if !slice.is_empty() {
@@ -57,8 +58,7 @@ compact_items! {
             if self.data_pos < self.data_end {
                 let rem = if !self.scratch.is_empty() { &self.scratch[self.data_pos..self.data_end] } else { &self.buf[self.data_pos..self.data_end] };
                 let n = rem.len().min(out.len()); out[..n].copy_from_slice(&rem[..n]); self.data_pos += n;
-                if self.data_pos == self.data_end { (self.data_pos, self.data_end) = (0, 0); if !self.scratch.is_empty() && self.scratch_pos == self.scratch.len() { self.scratch.clear(); self.scratch_pos = 0; } }
-                return Ok(n);
+                if self.data_pos == self.data_end { self.clear_window(); } return Ok(n);
             }
             if self.decoder.is_done() { return Ok(0); } loop {
                 if self.scratch.is_empty() && self.pos == self.filled {
@@ -75,7 +75,7 @@ compact_items! {
                             let n = data.len().min(out.len()); out[..n].copy_from_slice(&data[..n]);
                             if n < data.len() { let off = data.as_ptr() as usize - base_ptr; (self.data_pos, self.data_end) = (off + n, off + data.len()); }
                             self.advance(consumed); return Ok(n);
-                        } Step::End { consumed, .. } => { self.advance(consumed); return Ok(0); } Step::Incomplete { consumed } => self.advance(consumed), }
+                        } Step::End { consumed, .. } => { self.advance(consumed); return Ok(0); } Step::Incomplete { consumed } => { self.advance(consumed); if self.buffered().is_empty() { continue; } } }
                 }
                 if !self.refill()? { self.decoder.finish_eof().map_err(|e| to_io_err(ErrorKind::InvalidData, e))?; return Ok(0); } } } }
     #[doc = "Streaming `std::io::Write` adapter over any [`BodyEncoder`] using zero-copy vectored chunk framing."]
