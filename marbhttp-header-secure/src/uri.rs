@@ -63,7 +63,7 @@ compact_items! {
         while off + 16 <= end { let ch = chunk16(v, off); let r = if FIND_RB { byte_mask_16(ch, b']') } else { 0 }; rb |= (r as u64) << shift; col |= (byte_mask_16(ch, b':') as u64) << shift; bad |= (nonzero_mask_16(bad_ipv6_char(ch)) as u64) << shift; off += 16; shift += 16; if FIND_RB && r != 0 { return (rb, col, bad); } }
         for (i, &b) in v[off..end].iter().enumerate() { let bit = 1u64 << (shift as usize + i); if FIND_RB && b == b']' { rb |= bit; break; } else if b == b':' { col |= bit; } else if HEX_LUT[b as usize] == 0xFF { bad |= bit; } } (rb, col, bad) }
     #[inline(always)] fn scan_ipv6_fast(v: &[u8], s_off: usize) -> Option<usize> {
-        if s_off + 16 <= v.len() { let ch = chunk16(v, s_off); let bad = u128::from_le_bytes(bad_ipv6_char(ch)); if bad != 0 { let n = (bad.trailing_zeros() >> 3) as usize; return (n >= 2 && ch[n] == b']' && _ipv6_masks_valid(n, byte_mask_16(ch, b':') as u64, 0)).then_some(s_off + n); } }
+        if s_off + 16 <= v.len() { let ch = chunk16(v, s_off); let bm = nonzero_mask_16(bad_ipv6_char(ch)); if bm != 0 { let n = bm.trailing_zeros() as usize; return (n >= 2 && ch[n] == b']' && _ipv6_masks_valid(n, byte_mask_16(ch, b':') as u64, 0)).then_some(s_off + n); } }
         let (rb, col, bad) = scan_ipv6_masks::<true>(v, s_off, 48); if rb == 0 { return None; } let n = rb.trailing_zeros() as usize; _ipv6_masks_valid(n, col, bad).then_some(s_off + n) }
     #[cold] #[inline(never)] fn is_bare_ipv6_slow(s: &[u8]) -> bool {
         let (len, mut i, mut groups, mut seen_dc) = (s.len(), 0usize, 0u8, false);
@@ -250,8 +250,8 @@ compact_items! {
     #[doc = "SIMD/scalar prefix scanner for reg-name hosts starting at `ps[a_start..]`."] #[doc(hidden)] #[inline(always)] pub fn _scan_regname_prefix_swar(ps: &[u8], a_start: usize) -> Option<usize> {
         let rest = &ps[a_start..]; if rest.is_empty() || rest[0] == b'.' { return None; }
         if rest.len() >= 16 {
-            let c = chunk16(rest, 0); let bh = u128::from_le_bytes(bad_host(c));
-            if bh != 0 { let h = (bh.trailing_zeros() >> 3) as usize; if h == 0 || c[h - 1] == b'.' { return None; } let (w0, w1) = (read_le_u64(c, 0), read_le_u64(c, 8)); let (d0, d1) = if h <= 8 { (_swar::word_has_mask(w0, b'.') & (u64::MAX >> (64 - 8 * h)), 0) } else { (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.') & (u64::MAX >> (64 - 8 * (h - 8)))) }; if ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8)) | ((d0 >> 56) & d1)) != 0 { return None; } let last_ls = if d1 != 0 { 16 - (d1.leading_zeros() as usize >> 3) } else if d0 != 0 { 8 - (d0.leading_zeros() as usize >> 3) } else { 0 }; return (!c[last_ls & 15].is_ascii_digit()).then_some(h); }
+            let c = chunk16(rest, 0); let bm = nonzero_mask_16(bad_host(c));
+            if bm != 0 { let h = bm.trailing_zeros() as usize; if h == 0 { return None; } let d = byte_mask_16(c, b'.') & ((1u16 << h) - 1); if (d & (d >> 1)) != 0 || ((d >> (h - 1)) & 1) != 0 { return None; } let last_ls = if d != 0 { 16 - d.leading_zeros() as usize } else { 0 }; return (!c[last_ls].is_ascii_digit()).then_some(h); }
         } scan_regname_long(rest) }
     #[inline(always)] pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
         if ps.len() >= 8 { let w = read_le_u64(ps, 0); if (w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://") { Some(5) } else if ((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0") { Some(4) } else { None } }

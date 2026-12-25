@@ -439,7 +439,7 @@ def_items! {
                 let init = unsafe { crate::simd::assume_init_slice(hs, h.count) };
                 Ok(SecureResponseStatus::Complete(SecureResponseOutcome::_from_meta(n, h.version, h.code, h.reason, h.count, marbhttp_header_secure::validate_preparsed_response_headers(b, init, cfg, h.version, Some(h.code))?)))
             } Err(e) => map_secure_err(e, b.len(), mh, SecureResponseStatus::Partial), } }
-    #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn host_valid_fallback(b: &[u8]) -> bool { marbhttp_header_secure::host_valid(b) }
+    #[cfg(target_arch = "x86_64")] #[inline(never)] fn host_valid_fallback(b: &[u8]) -> bool { marbhttp_header_secure::host_valid(b) }
     #[cfg(target_arch = "x86_64")] #[inline(never)] fn finish_secure_req_masked(b: &[u8], pre: &[u8], init: &[Header], mut sec_mask: u64, host_span: Option<Span>, (cl_val, fl, ver_crlf): (u64, u8, u8), g: &SecureConfig) -> Result<SecureMetadata, SecureError> {
         let (ver, mut f) = (ver_crlf & 0x7f, FramingState::new(g)); f.record_crlf((ver_crlf & 0x80) != 0);
         while sec_mask != 0 { let i = sec_mask.trailing_zeros() as usize; sec_mask &= sec_mask - 1; f.header_no_underscores(pre, init[i].name, init[i].value, ver, true); }

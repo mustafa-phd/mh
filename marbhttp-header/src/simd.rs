@@ -584,7 +584,7 @@ def_items! {
             let buf = $buf; let (ms, ps, mut meta) = match crate::span::request_line_prefix_meta::<$fused>(buf, 0) { Ok(v) => v, Err(e) => break $lbl Err(e) };
             let (tot, ptr, mut q, mut path_ok) = (buf.len(), buf.as_ptr(), ps, $fused); let pe = if q + 32 <= tot {
                 let (v_off, v_lim) = (_mm256_set1_epi8(0x5f), _mm256_set1_epi8(-35i8));
-                macro_rules! bad_path_vec { ($d:expr) => {{ let bad_a = _mm256_cmpgt_epi8(_mm256_add_epi8(_mm256_or_si256($d, _mm256_set1_epi8(0x20)), _mm256_set1_epi8(31)), _mm256_set1_epi8(-103i8)); let bad_lo = _mm256_cmpgt_epi8(_mm256_add_epi8($d, _mm256_set1_epi8(83)), _mm256_set1_epi8(-116i8)); _mm256_andnot_si256(_mm256_cmpeq_epi8($d, _mm256_set1_epi8(b'_' as i8)), _mm256_and_si256(bad_a, bad_lo)) }}; }
+                macro_rules! bad_path_vec { ($d:expr) => {{ let (lo_t, hi_t) = (_mm256_broadcastsi128_si256(_mm_loadu_si128(PCHAR_LO_T.as_ptr().cast())), _mm256_broadcastsi128_si256(_mm_loadu_si128(PCHAR_HI_T.as_ptr().cast()))); _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(lo_t, $d), _mm256_shuffle_epi8(hi_t, _mm256_and_si256(_mm256_srli_epi16($d, 4), _mm256_set1_epi8(0x0f)))), _mm256_setzero_si256()) }}; }
                 loop {
                     let d = _mm256_loadu_si256(ptr.add(q) as *const __m256i);
                     let s = _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_add_epi8(d, v_off), v_lim)) as u32; if s != 0 {
@@ -774,8 +774,7 @@ def_items! {
                 bp += 256; }
             if bp + 128 <= $end { let (h0, h1, h2, h3) = ({ let $o = bp; $hit32 }, { let $o = bp + 32; $hit32 }, { let $o = bp + 64; $hit32 }, { let $o = bp + 96; $hit32 }); let any = _mm256_or_si256(_mm256_or_si256(h0, h1), _mm256_or_si256(h2, h3)); if _mm256_testz_si256(any, any) == 0 { chk64!(bp, h0, h1); chk64!(bp + 64, h2, h3); } bp += 128; }
             if bp + 64 <= $end { let (h0, h1) = ({ let $o = bp; $hit32 }, { let $o = bp + 32; $hit32 }); let any = _mm256_or_si256(h0, h1); if _mm256_testz_si256(any, any) == 0 { chk64!(bp, h0, h1); } bp += 64; }
-            if bp + 32 <= $end { let h = { let $o = bp; $hit32 }; if _mm256_testz_si256(h, h) == 0 { let ($b, $m) = (bp, _mm256_movemask_epi8(h) as u32 as u64); $chk; } bp += 32; }
-            if bp < $end { if $end >= 33 { let (at, skip) = ($end - 32, bp - ($end - 32)); let h = { let $o = at; $hit32 }; if _mm256_testz_si256(h, h) == 0 { let m = ((_mm256_movemask_epi8(h) as u32) & !((1u32 << skip) - 1)) as u64; if m != 0 { let ($b, $m) = (at, m); $chk; } } } else { while bp < $end { let $sb = bp; $scalar; bp += 1; } } }
+            if bp < $end { if $end >= 33 { if bp + 32 < $end { let (at, (h0, h1)) = ($end - 32, ({ let $o = bp; $hit32 }, { let $o = $end - 32; $hit32 })); let any = _mm256_or_si256(h0, h1); if _mm256_testz_si256(any, any) == 0 { let m0 = _mm256_movemask_epi8(h0) as u32 as u64; if m0 != 0 { let ($b, $m) = (bp, m0); $chk; } let m1 = ((_mm256_movemask_epi8(h1) as u32) & !((1u32 << (bp + 32 - at)) - 1)) as u64; if m1 != 0 { let ($b, $m) = (at, m1); $chk; } } } else { let (at, skip) = ($end - 32, bp - ($end - 32)); let h = { let $o = at; $hit32 }; if _mm256_testz_si256(h, h) == 0 { let m = ((_mm256_movemask_epi8(h) as u32) & !((1u32 << skip) - 1)) as u64; if m != 0 { let ($b, $m) = (at, m); $chk; } } } } else { while bp < $end { let $sb = bp; $scalar; bp += 1; } } }
         }}; });
     cfg_tier!(avx2 macro_rules! avx2_blank_hit32 { ($ptr:expr, $lf:expr, $v14:expr, $o:expr) => { _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_loadu_si256($ptr.add($o - 1).cast()), $lf), _mm256_cmpgt_epi8($v14, _mm256_loadu_si256($ptr.add($o).cast()))) }; });
     cfg_tier!(avx2 macro_rules! avx2_blank_check { ($ptr:expr, $tot:expr, $at:expr, |$e:ident, $c:ident| $on:expr) => {{ let b = *$ptr.add($at); if b == b'\r' { if $at + 1 < $tot && *$ptr.add($at + 1) == b'\n' { let ($e, $c) = ($at, $at + 2); $on; } } else if b == b'\n' { let ($e, $c) = ($at, $at + 1); $on; } }}; });
@@ -929,8 +928,8 @@ def_items! {
         if name.is_empty() { return get_header_swar::<CHK>(buf, hs, he, name); }
         dispatch_simd!(buf.len(), avx512: return get_header_avx512::<CHK>(buf, hs, he, name), avx2: return get_header_avx2_pre::<CHK>(buf, hs, he, name, name_pre(name)), sse42: return get_header_sse42::<CHK>(buf, hs, he, name), neon: return get_header_neon::<CHK>(buf, hs, he, name));
         get_header_swar::<CHK>(buf, hs, he, name) }
-    #[cfg(all(target_arch = "x86_64", any(target_feature = "ssse3", target_feature = "avx2")))] const PCHAR_LO_T: [u8; 16] = [26, 30, 30, 30, 30, 30, 31, 31, 31, 31, 31, 7, 5, 7, 5, 15];
-    #[cfg(all(target_arch = "x86_64", any(target_feature = "ssse3", target_feature = "avx2")))] const PCHAR_HI_T: [u8; 16] = [0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] const PCHAR_LO_T: [u8; 16] = [26, 30, 30, 30, 30, 30, 31, 31, 31, 31, 31, 7, 5, 7, 5, 15];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))] const PCHAR_HI_T: [u8; 16] = [0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0];
     #[cfg(target_arch = "x86_64")] #[inline(always)] pub(crate) fn scan_pq_sse2(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
         let len = s.len();
         // SAFETY: SSE2 (and SSSE3 when `target_feature = "ssse3"`) is enabled; `load16_sse2` bounds-checks loads.
