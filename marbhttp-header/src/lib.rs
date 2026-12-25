@@ -381,7 +381,7 @@ pub mod range {
         /// Parses a `Range` header value into `out`, returning the number of specs written.
         #[inline(always)] pub fn parse_byte_ranges_into(input: &[u8], out: &mut [ByteRangeSpec]) -> Result<usize, RangeError> {
             #[cfg(target_arch = "x86_64")]
-            if (16..=38).contains(&input.len()) && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
+            if input.len() >= 8 && ((crate::simd::read_le_u64(input, 0) & 0x0000_FFFF_FFFF_FFFF) | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"bytes=\0\0") {
                 return match crate::simd::parse_byte_ranges_fast_x86(input, out) { Ok(n) => Ok(n), Err((at, cnt)) => parse_byte_ranges_slow(input, at, cnt, out) };
             }
             parse_byte_ranges_slow(input, 0, 0, out)
@@ -590,12 +590,7 @@ pub mod cond {
                     #[inline] pub fn parse(input: &[u8]) -> Result<Self, CondError> { parse_cache_control(input) }
                     $(#[doc = $doc] #[inline(always)] pub const fn $fn(self) -> bool { (self.flags & $bit) != 0 })*
                     /// Merges directives from another `Cache-Control` header (flags OR'd, later delta-seconds override if present).
-                    #[inline] pub fn merge(&mut self, other: Self) {
-                        self.flags |= other.flags;
-                        (self.max_age, self.s_maxage, self.min_fresh) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh));
-                        self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) };
-                        (self.stale_while_revalidate, self.stale_if_error) = (other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error));
-                    }
+                    #[inline] pub fn merge(&mut self, other: Self) { self.flags |= other.flags; (self.max_age, self.s_maxage, self.min_fresh, self.stale_while_revalidate, self.stale_if_error) = (other.max_age.or(self.max_age), other.s_maxage.or(self.s_maxage), other.min_fresh.or(self.min_fresh), other.stale_while_revalidate.or(self.stale_while_revalidate), other.stale_if_error.or(self.stale_if_error)); self.max_stale = if other.has_max_stale() { other.max_stale } else { other.max_stale.or(self.max_stale) }; }
                 }
             };
         }
@@ -608,11 +603,7 @@ pub mod cond {
             "Returns `true` if `max-stale` (with or without a delta-seconds value) was present.", has_max_stale => CC_MAX_STALE = 1 << 10,
         );
         #[cold] #[inline(never)] fn parse_delta_seconds_long(b: &[u8]) -> Option<u32> { b.iter().try_fold(0u32, |v, &c| { let d = c.wrapping_sub(b'0'); (d <= 9).then_some(v.saturating_mul(10).saturating_add(d as u32)) }) }
-        #[inline(always)] fn parse_delta_seconds(b: &[u8]) -> Option<u32> {
-            if b.is_empty() { return None; }
-            if b.len() <= 9 { let mut v = 0u32; for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; } return Some(v); }
-            parse_delta_seconds_long(b)
-        }
+        #[inline(always)] fn parse_delta_seconds(b: &[u8]) -> Option<u32> { if b.is_empty() { None } else if b.len() <= 9 { let mut v = 0u32; for &c in b { let d = c.wrapping_sub(b'0'); if d > 9 { return None; } v = v * 10 + d as u32; } Some(v) } else { parse_delta_seconds_long(b) } }
         #[cold] #[inline(never)] fn parse_cc_quoted(input: &[u8], i: usize) -> Result<(&[u8], usize), CondError> { let end = crate::simd::scan_quoted_string_end(input, i).ok_or(CondError::InvalidCacheControl)?; Ok((&input[i..end], end + 1)) }
         #[inline(always)] fn lo_u64(b: &[u8], off: usize) -> u64 { crate::simd::read_le_u64(b, off) | 0x2020_2020_2020_2020 }
         #[inline(always)] fn lo_u32(b: &[u8], off: usize) -> u32 { crate::simd::read_le_u32(b, off) | 0x2020_2020 }
@@ -627,16 +618,14 @@ pub mod cond {
         }
         #[doc = "Parses an RFC 9111 §5.2 `Cache-Control` header value in O(N) time and O(1) stack space."]
         pub fn parse_cache_control(input: &[u8]) -> Result<CacheControl, CondError> {
-            const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) }
-            const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
+            const fn w8(s: &[u8; 8]) -> u64 { u64::from_le_bytes(*s) } const fn w4(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
             let (mut cc, mut i, len) = (CacheControl::default(), 0usize, input.len());
             while i < len {
                 i = crate::skip_ows_sep(input, i, b','); if i >= len { break; }
                 let ns = i; i = crate::simd::scan_token_end(input, i); ensure!(i > ns, CondError::InvalidCacheControl);
                 let name = &input[ns..i];
                 let (num_val, has_val) = if i < len && input[i] == b'=' { let (nv, hv, ni) = scan_cc_val(input, i + 1)?; i = ni; (nv, hv) } else { (None, false) };
-                i = crate::skip_ows(input, i);
-                if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
+                i = crate::skip_ows(input, i); if i < len { ensure!(input[i] == b',', CondError::InvalidCacheControl); i += 1; }
                 match name.len() {
                     6 if lo_u32(name, 0) == w4(b"publ") && (lo_u32(name, 2) >> 16) == u16::from_le_bytes(*b"ic") as u32 => cc.flags |= CC_PUBLIC,
                     7 => match (lo_u32(name, 0), lo_u32(name, 3)) { (a, b) if a == w4(b"priv") && b == w4(b"vate") => cc.flags |= CC_PRIVATE, (a, b) if a == w4(b"max-") && b == w4(b"-age") => { if let Some(d) = num_val { cc.max_age = Some(d); } } _ => {} }
@@ -683,28 +672,23 @@ pub mod uri {
         }
         #[doc = "Fast SWAR/SSE2 check returning `true` iff `path` starts with `'/'` and contains no NUL, `%`, `//`, or `.`/`..` dot-segments."]
         #[inline] pub fn is_clean_path(path: &[u8]) -> bool { !path.is_empty() && path[0] == b'/' && matches!(crate::simd::scan_path_fast(path), crate::simd::PathScanResult::Clean(_)) }
-        #[inline(always)] fn map_norm_err(e: UriNormalizeError) -> PathNormError {
-            match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep, _ => PathNormError::InvalidPath }
-        }
-        #[cold] #[inline(never)] fn percent_decode_slow<'a>(input: &'a [u8], prefix: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            crate::ensure!(out.len() >= prefix, PathNormError::BufferTooSmall);
-            if prefix > 0 { out[..prefix].copy_from_slice(&input[..prefix]); }
-            let n = marbhttp_header_secure::uri::percent_decode_slice(&input[prefix..], &mut out[prefix..]).map_err(map_norm_err)?.len();
-            Ok(NormalizedPath::Normalized(&out[..prefix + n]))
-        }
+        #[inline(always)] fn map_norm_err(e: UriNormalizeError) -> PathNormError { match e { UriNormalizeError::InvalidPercentEncoding => PathNormError::InvalidPercentEncoding, UriNormalizeError::EmbeddedNul => PathNormError::EmbeddedNul, UriNormalizeError::BufferTooSmall => PathNormError::BufferTooSmall, UriNormalizeError::PathTraversal => PathNormError::PathTraversal, UriNormalizeError::PathTooDeep => PathNormError::PathTooDeep, _ => PathNormError::InvalidPath } }
+        #[cold] #[inline(never)] fn percent_decode_slow<'a>(input: &'a [u8], prefix: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> { crate::ensure!(out.len() >= prefix, PathNormError::BufferTooSmall); if prefix > 0 { out[..prefix].copy_from_slice(&input[..prefix]); } let n = marbhttp_header_secure::uri::percent_decode_slice(&input[prefix..], &mut out[prefix..]).map_err(map_norm_err)?.len(); Ok(NormalizedPath::Normalized(&out[..prefix + n])) }
         #[doc = "Percent-decodes `input` with a zero-copy SWAR/SSE2 fast path when no `%` is present, failing closed on `\\0`, `%00`, and malformed `%XX`."]
-        #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            match crate::simd::scan_percent_or_nul(input) { crate::simd::PathScanResult::Clean(_) => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm(p, _) => percent_decode_slow(input, p, out) }
-        }
+        #[inline] pub fn percent_decode<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> { match crate::simd::scan_percent_or_nul(input) { crate::simd::PathScanResult::Clean(_) => Ok(NormalizedPath::Borrowed(input)), crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul), crate::simd::PathScanResult::NeedsNorm(p, _) => percent_decode_slow(input, p, out) } }
         #[cold] #[inline(never)] fn normalize_path_slow<'a>(input: &'a [u8], dirty: usize, slashes: usize, out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
-            let cut = input[..dirty].iter().rposition(|&b| b == b'/').unwrap_or(0);
-            let prefix_segs = slashes.saturating_sub(1);
-            if cut > 0 && out.len() >= cut && prefix_segs + (input.len() - cut) / 2 <= MAX_NORMALIZE_DEPTH {
-                match marbhttp_header_secure::uri::_normalize_path_slice_slow(&input[cut..], &mut out[cut..]) {
-                    Ok(tail) => { let n = cut + tail.len(); out[..cut].copy_from_slice(&input[..cut]); return Ok(NormalizedPath::Normalized(&out[..n])); }
-                    Err(UriNormalizeError::PathTraversal | UriNormalizeError::BufferTooSmall) => {}
-                    Err(e) => return Err(map_norm_err(e)),
+            let (init_cut, mut prefix_segs, len) = (input[..dirty].iter().rposition(|&b| b == b'/').unwrap_or(0), slashes.saturating_sub(1), input.len());
+            crate::ensure!(prefix_segs <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep);
+            if out.len() >= init_cut {
+                let (mut cut, mut tail) = (init_cut, init_cut);
+                while tail < len && input[tail] == b'/' {
+                    let r = &input[tail + 1..];
+                    if r.first() == Some(&b'/') { tail += 1; } else if r.first() == Some(&b'.') && matches!(r.get(1), None | Some(b'/')) { tail += 2; }
+                    else if r.starts_with(b"..") && matches!(r.get(2), None | Some(b'/')) { if cut == 0 { return Err(PathNormError::PathTraversal); } cut = input[..cut].iter().rposition(|&b| b == b'/').unwrap_or(0); prefix_segs -= 1; tail += 3; } else { break; }
                 }
+                if tail >= len { crate::ensure!(out.len() > cut, PathNormError::BufferTooSmall); out[..cut].copy_from_slice(&input[..cut]); out[cut] = b'/'; return Ok(NormalizedPath::Normalized(&out[..cut + 1])); }
+                if let crate::simd::PathScanResult::Clean(ts) = crate::simd::scan_path_fast(&input[tail..]) { crate::ensure!(prefix_segs + ts.saturating_sub(usize::from(input.last() == Some(&b'/'))) <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); let n = cut + (len - tail); crate::ensure!(out.len() >= n, PathNormError::BufferTooSmall); out[..cut].copy_from_slice(&input[..cut]); out[cut..n].copy_from_slice(&input[tail..]); return Ok(NormalizedPath::Normalized(&out[..n])); }
+                if cut > 0 && prefix_segs + (len - tail) / 2 <= MAX_NORMALIZE_DEPTH { match marbhttp_header_secure::uri::_normalize_path_slice_slow(&input[tail..], &mut out[cut..]) { Ok(t) => { let n = cut + t.len(); out[..cut].copy_from_slice(&input[..cut]); return Ok(NormalizedPath::Normalized(&out[..n])); } Err(UriNormalizeError::PathTraversal | UriNormalizeError::BufferTooSmall) => {} Err(e) => return Err(map_norm_err(e)), } }
             }
             marbhttp_header_secure::uri::_normalize_path_slice_slow(input, out).map(NormalizedPath::Normalized).map_err(map_norm_err)
         }
@@ -712,11 +696,7 @@ pub mod uri {
         #[inline] pub fn normalize_path<'a>(input: &'a [u8], out: &'a mut [u8]) -> Result<NormalizedPath<'a>, PathNormError> {
             crate::ensure!(!input.is_empty(), PathNormError::Empty); crate::ensure!(input[0] == b'/', PathNormError::InvalidPath);
             match crate::simd::scan_path_fast(input) {
-                crate::simd::PathScanResult::Clean(slashes) => {
-                    let segs = slashes.saturating_sub(usize::from(input.last() == Some(&b'/')));
-                    crate::ensure!(segs <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep);
-                    Ok(NormalizedPath::Borrowed(input))
-                }
+                crate::simd::PathScanResult::Clean(slashes) => { crate::ensure!(slashes.saturating_sub(usize::from(input.last() == Some(&b'/'))) <= MAX_NORMALIZE_DEPTH, PathNormError::PathTooDeep); Ok(NormalizedPath::Borrowed(input)) }
                 crate::simd::PathScanResult::HasNul => Err(PathNormError::EmbeddedNul),
                 crate::simd::PathScanResult::NeedsNorm(dirty, slashes) => normalize_path_slow(input, dirty, slashes, out),
             }
