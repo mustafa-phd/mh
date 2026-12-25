@@ -1,38 +1,14 @@
 //! Zero-copy, stack-allocated, `no_std` streaming pull & slice `application/x-www-form-urlencoded` codec (WHATWG URL Standard §5).
 
-use marbhttp_header_secure::{bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT};
+use marbhttp_header_secure::{_swar::word_has_mask, bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT};
 
-use crate::find_byte_simd;
+use crate::{find_byte_simd, find_simd_swar};
 
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-// bits 0..=1: class (0=special [&,+%NUL], 1='=', 2=plain), bit 2: WHATWG safe encode char
-const FORM_LUT: [u8; 256] = {
-    let (mut t, mut i) = ([2u8; 256], 0usize);
-    while i < 256 {
-        let b = i as u8;
-        t[i] = match b {
-            0x00 | b'&' | b'+' | b'%' => 0,
-            b'=' => 1,
-            _ => 2,
-        } | if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') { 4 } else { 0 };
-        i += 1;
-    }
-    t
-};
-
-define_body_error!(
-    /// Errors returned by `application/x-www-form-urlencoded` decoders and encoders.
-    FormError {
-        TooManyFields => "form exceeds maximum field count", NameTooLong => "form field name exceeds maximum byte length",
-        ValueTooLong => "form field value exceeds maximum byte length", TotalBytesTooLarge => "form payload exceeds maximum total byte budget",
-        InvalidPercentEncoding => "invalid percent-encoding in form field", NullByte => "forbidden NUL byte in form field",
-        InvalidUtf8 => "invalid UTF-8 in form field", SinkOverflow => "destination byte sink overflow",
-    }
-);
-
-define_config_builders!(
-    /// Limits and validation flags for streaming `application/x-www-form-urlencoded` decoding.
-    FormConfig {
+compact_items! {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const FORM_LUT: [u8; 256] = { let (mut t, mut i) = ([2u8; 256], 0usize); while i < 256 { let b = i as u8; t[i] = match b { 0x00 | b'&' | b'+' | b'%' => 0, b'=' => 1, _ => 2 } | if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') { 4 } else { 0 }; i += 1; } t };
+    define_body_error!(#[doc = "Errors returned by `application/x-www-form-urlencoded` decoders and encoders."] FormError { TooManyFields => "form exceeds maximum field count", NameTooLong => "form field name exceeds maximum byte length", ValueTooLong => "form field value exceeds maximum byte length", TotalBytesTooLarge => "form payload exceeds maximum total byte budget", InvalidPercentEncoding => "invalid percent-encoding in form field", NullByte => "forbidden NUL byte in form field", InvalidUtf8 => "invalid UTF-8 in form field", SinkOverflow => "destination byte sink overflow" });
+    define_config_builders!(#[doc = "Limits and validation flags for streaming `application/x-www-form-urlencoded` decoding."] FormConfig {
         max_fields: usize = 1024 => with_max_fields : "Maximum number of non-empty form fields (default: 1024).",
         max_name_bytes: usize = 4096 => with_max_name_bytes : "Maximum decoded byte length of a single field name (default: 4096).",
         max_value_bytes: usize = 1024 * 1024 => with_max_value_bytes : "Maximum decoded byte length of a single field value (default: 1 MiB).",
@@ -40,35 +16,27 @@ define_config_builders!(
         strict_percent: bool = true => with_strict_percent : "Reject malformed or truncated `%XX` escapes (default: `true`).",
         reject_nul: bool = false => with_reject_nul : "Reject decoded NUL (`0x00`) bytes in names and values (default: `false`).",
         require_utf8: bool = false => with_require_utf8 : "Require decoded field names and values to be valid UTF-8 (default: `false`).",
-    }
-);
-
-doc_struct_enum!(
-    /// One explicit-advance pull step from [`FormDecoder::step`] or [`FormDecoder::finish`].
-    #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum FormStep<'a> {
+    });
+    doc_struct_enum!(#[doc = "One explicit-advance pull step from [`FormDecoder::step`] or [`FormDecoder::finish`]."] #[must_use] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum FormStep<'a> {
         Name => "Decoded slice of the current field's name." { data: &'a [u8] => "Decoded name bytes (zero-copy for unescaped runs).", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
         Value => "Decoded slice of the current field's value." { data: &'a [u8] => "Decoded value bytes (zero-copy for unescaped runs).", consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
         FieldEnd => "End of the current field (`&` separator or EOF)." { consumed: usize => "Number of input wire bytes to advance before the next `step()` call.", }
         End => "End of the form stream after [`FormDecoder::finish`]." { consumed: usize => "Number of input wire bytes consumed (always `0`).", }
         Incomplete => "Need more input bytes; advance caller buffer by `consumed` first." { consumed: usize => "Number of input wire bytes already consumed before stalling.", }
-    }
-);
-
-compact_items! {
+    });
     type FE = FormError; type FS<'a> = FormStep<'a>;
     impl From<SinkOverflow> for FE { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::SinkOverflow } }
     #[doc = "Decodes one `application/x-www-form-urlencoded` field component (`+` -> `0x20`, `%XX` via O(1) LUT) into `out`, returning bytes written."]
     pub fn form_decode_into<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S, strict_percent: bool) -> Result<usize, FE> {
         let (mut i, mut written) = (0usize, 0usize); while i < raw.len() {
-            let start = i; while i < raw.len() && raw[i] != b'+' && raw[i] != b'%' { i += 1; }
+            let start = i; i += find_simd_swar(&raw[i..], |b| (b == b'+') | (b == b'%'), |w| word_has_mask(w, b'+') | word_has_mask(w, b'%'));
+            while i < raw.len() && raw[i] != b'+' && raw[i] != b'%' { i += 1; }
             if i > start { out.try_extend_from_slice(&raw[start..i])?; written += i - start; }
             if i >= raw.len() { break; }
             let b = if raw[i] == b'+' { i += 1; b' ' } else if i + 2 < raw.len() && HEX_LUT[raw[i + 1] as usize] != 0xFF && HEX_LUT[raw[i + 2] as usize] != 0xFF { let v = (HEX_LUT[raw[i + 1] as usize] << 4) | HEX_LUT[raw[i + 2] as usize]; i += 3; v } else { bail_if!(strict_percent, FE::InvalidPercentEncoding); i += 1; b'%' };
             out.try_push(b)?; written += 1;
         } Ok(written) }
-    #[doc = "Decodes one `application/x-www-form-urlencoded` field component into `buf`, returning the decoded subslice."]
-    #[inline] pub fn form_decode_slice<'b>(raw: &[u8], buf: &'b mut [u8], strict_percent: bool) -> Result<&'b [u8], FE> { let n = form_decode_into(raw, &mut SliceSink::new(buf), strict_percent)?; Ok(&buf[..n]) }
+    #[doc = "Decodes one `application/x-www-form-urlencoded` field component into `buf`, returning the decoded subslice."] #[inline] pub fn form_decode_slice<'b>(raw: &[u8], buf: &'b mut [u8], strict_percent: bool) -> Result<&'b [u8], FE> { let n = form_decode_into(raw, &mut SliceSink::new(buf), strict_percent)?; Ok(&buf[..n]) }
     #[doc = "Zero-allocation iterator over a complete `application/x-www-form-urlencoded` slice yielding raw `(name, value)` pairs per WHATWG URL Standard §5.1."]
     #[derive(Clone, Copy, Debug)] pub struct FormIter<'a> { rem: &'a [u8] }
     impl<'a> FormIter<'a> { #[doc = "Creates a new iterator over raw form bytes `raw`."] #[inline(always)] pub const fn new(raw: &'a [u8]) -> Self { Self { rem: raw } } }
@@ -86,9 +54,7 @@ compact_items! {
     }
     #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum FormState { Between, Name, Value, Finishing, Done, Errored }
     #[doc = "Stack-allocated, zero-allocation streaming pull decoder for `application/x-www-form-urlencoded` bodies."]
-    #[derive(Clone, Debug)] pub struct FormDecoder {
-        config: FormConfig, state: FormState, latched_err: u8, carry: [u8; 2], carry_len: u8,
-        scratch: [u8; 64], utf8_buf: [u8; 4], utf8_len: u8, field_count: usize, cur_len: usize, total_bytes: u64, }
+    #[derive(Clone, Debug)] pub struct FormDecoder { config: FormConfig, state: FormState, latched_err: u8, carry: [u8; 2], carry_len: u8, scratch: [u8; 64], utf8_buf: [u8; 4], utf8_len: u8, field_count: usize, cur_len: usize, total_bytes: u64 }
     impl FormDecoder {
         #[doc = "Creates a new streaming form decoder enforcing `config`."] #[inline(always)] pub const fn new(config: FormConfig) -> Self { Self { config, state: FormState::Between, latched_err: 0, carry: [0; 2], carry_len: 0, scratch: [0; 64], utf8_buf: [0; 4], utf8_len: 0, field_count: 0, cur_len: 0, total_bytes: 0 } }
         #[doc = "Resets the decoder for reuse while preserving configuration."] #[inline] pub fn reset(&mut self) { *self = Self::new(self.config); }
@@ -119,8 +85,7 @@ compact_items! {
                     if self.field_count >= self.config.max_fields { return Err(self.fail(FE::TooManyFields)); }
                     (self.field_count, self.cur_len, self.utf8_len, self.carry_len, self.state) = (self.field_count + 1, 0, 0, 0, FormState::Name);
                 } let is_name = matches!(self.state, FormState::Name); if self.carry_len > 0 {
-                    let b = buf[pos];
-                    if HEX_LUT[b as usize] == 0xFF { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) }; }
+                    let b = buf[pos]; if HEX_LUT[b as usize] == 0xFF { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) }; }
                     self.charge_wire(1)?; pos += 1; if self.carry_len == 1 { (self.carry[1], self.carry_len) = (b, 2); continue; }
                     (self.scratch[0], self.carry_len) = ((HEX_LUT[self.carry[1] as usize] << 4) | HEX_LUT[b as usize], 0); return self.emit_scratch(1, pos, is_name);
                 } let (b, min_cls) = (buf[pos], if is_name { 2u8 } else { 1u8 }); if b == b'&' || (is_name && b == b'=') {
@@ -128,7 +93,11 @@ compact_items! {
                     self.charge_wire(1)?; pos += 1; (self.cur_len, self.utf8_len) = (0, 0);
                     if b == b'&' { self.state = FormState::Between; return Ok(FS::FieldEnd { consumed: pos }); } self.state = FormState::Value; continue; }
                 if b == 0 { if self.config.reject_nul { return Err(self.fail(FE::NullByte)); } self.charge_wire(1)?; pos += 1; return self.emit(&buf[pos - 1..pos], pos, is_name); }
-                if (FORM_LUT[b as usize] & 3) >= min_cls { let start = pos; while pos < buf.len() && (FORM_LUT[buf[pos] as usize] & 3) >= min_cls { pos += 1; } self.charge_wire(pos - start)?; return self.emit(&buf[start..pos], pos, is_name); }
+                if (FORM_LUT[b as usize] & 3) >= min_cls {
+                    let start = pos;
+                    pos += if is_name { find_simd_swar(&buf[pos..], |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%') | (c == b'='), |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%') | word_has_mask(w, b'=')) } else { find_simd_swar(&buf[pos..], |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%'), |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%')) };
+                    while pos < buf.len() && (FORM_LUT[buf[pos] as usize] & 3) >= min_cls { pos += 1; }
+                    self.charge_wire(pos - start)?; return self.emit(&buf[start..pos], pos, is_name); }
                 let mut w = 0usize; while pos < buf.len() && w < self.scratch.len() {
                     let c = buf[pos]; if c == b'+' { self.charge_wire(1)?; pos += 1; self.scratch[w] = b' '; w += 1; } else if c == b'%' {
                         if pos + 2 < buf.len() {
@@ -138,23 +107,15 @@ compact_items! {
                             self.charge_wire(1)?; pos += 1; self.scratch[w] = b'%'; w += 1;
                         } else {
                             if w > 0 { break; } self.charge_wire(1)?; pos += 1; (self.carry[0], self.carry_len) = (b'%', 1); if pos < buf.len() {
-                                let nxt = buf[pos];
-                                if HEX_LUT[nxt as usize] == 0xFF { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) }; }
+                                let nxt = buf[pos]; if HEX_LUT[nxt as usize] == 0xFF { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) }; }
                                 self.charge_wire(1)?; pos += 1; (self.carry[1], self.carry_len) = (nxt, 2);
                             } return Ok(FS::Incomplete { consumed: pos }); }
                     } else { break; }
                 } return self.emit_scratch(w, pos, is_name); } }
         #[doc = "Signals EOF on the form stream; call in a loop until [`FormStep::End`] to flush any final field boundary (or non-strict trailing `%`)."]
-        pub fn finish(&mut self) -> Result<FS<'_>, FE> {
-            match self.state {
-                FormState::Errored => Err(self.latched()), FormState::Done => Ok(FS::End { consumed: 0 }), FormState::Between | FormState::Finishing => { self.state = FormState::Done; Ok(FS::End { consumed: 0 }) }
-                FormState::Name | FormState::Value => { let is_name = matches!(self.state, FormState::Name); if self.carry_len > 0 { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(0, is_name) }; } else if self.config.require_utf8 && self.utf8_len != 0 { return Err(self.fail(FE::InvalidUtf8)); } self.state = FormState::Finishing; Ok(FS::FieldEnd { consumed: 0 }) }
-            } } }
-    #[inline(always)] fn encode_component<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<(), FE> {
-        let mut i = 0; while i < raw.len() { let s = i; while i < raw.len() && (FORM_LUT[raw[i] as usize] & 4) != 0 { i += 1; }
-        if i > s { out.try_extend_from_slice(&raw[s..i])?; }
-        if i < raw.len() { let b = raw[i]; if b == b' ' { out.try_push(b'+')?; } else { out.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0xF) as usize]])?; } i += 1; } } Ok(())
-    }
+        pub fn finish(&mut self) -> Result<FS<'_>, FE> { match self.state { FormState::Errored => Err(self.latched()), FormState::Done => Ok(FS::End { consumed: 0 }), FormState::Between | FormState::Finishing => { self.state = FormState::Done; Ok(FS::End { consumed: 0 }) } FormState::Name | FormState::Value => { let is_name = matches!(self.state, FormState::Name); if self.carry_len > 0 { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(0, is_name) }; } else if self.config.require_utf8 && self.utf8_len != 0 { return Err(self.fail(FE::InvalidUtf8)); } self.state = FormState::Finishing; Ok(FS::FieldEnd { consumed: 0 }) } } } }
+    #[inline(always)] fn encode_component<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<(), FE> { let mut i = 0; while i < raw.len() { let s = i; while i < raw.len() && (FORM_LUT[raw[i] as usize] & 4) != 0 { i += 1; } if i > s { out.try_extend_from_slice(&raw[s..i])?; }
+        if i < raw.len() { let b = raw[i]; if b == b' ' { out.try_push(b'+')?; } else { out.try_extend_from_slice(&[b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0xF) as usize]])?; } i += 1; } } Ok(()) }
     #[doc = "Stack-allocated, zero-allocation `application/x-www-form-urlencoded` encoder (WHATWG URL Standard §5.2) targeting any [`ByteSink`]."]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct FormEncoder { fields_written: usize, wire_written: u64 }
     impl FormEncoder {
