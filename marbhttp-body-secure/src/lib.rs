@@ -132,13 +132,13 @@ compact_items! {
         for _ in cnt..c.max_trailers { if rem.is_empty() { return Ok(()); } let n = scan_trl_line(rem, 0, c, allow).map_err(|e| if e == SE::Incomplete { SE::MalformedTrailer } else { e })?.0; total = total.saturating_add(n); bail_if!(total > c.max_total_trailer_bytes, SE::MalformedTrailer); rem = &rem[n..]; }
         rem.is_empty().then_some(()).ok_or(SE::MalformedTrailer)
     }
-    #[inline(always)] fn validate_trailers_inner(rem: &[u8], c: &SC, allow: Option<&TrailerAllowlist<'_>>) -> R<()> {
+    #[inline(always)] fn validate_trailers_with_fn<F: FnMut(&[u8]) -> bool>(rem: &[u8], c: &SC, allow: Option<&TrailerAllowlist<'_>>, check_name: F) -> R<()> {
         bail_if!(rem.len() > c.max_total_trailer_bytes, SE::MalformedTrailer);
-        let (pos, cnt) = scan_standalone_trailers_fast::<false, true, _, _>(rem, c.strict_crlf, (c.max_trailers, c.max_trailer_line, c.max_total_trailer_bytes), |n| secure_trailer_name_fast_ok(n, c.max_trailer_name, allow), |_| {});
+        let (pos, cnt) = scan_standalone_trailers_fast::<false, true, _, _>(rem, c.strict_crlf, (c.max_trailers, c.max_trailer_line, c.max_total_trailer_bytes), check_name, |_| {});
         if pos == rem.len() { Ok(()) } else { validate_trailers_slow(&rem[pos..], cnt, pos, c, allow) }
     }
-    #[doc = "Validates a raw trailer block against all [`SecureBodyConfig`] rules."] #[inline] pub fn validate_trailers(rem: &[u8], c: &SC) -> R<()> { validate_trailers_inner(rem, c, None) }
-    #[doc = "Validates a raw trailer block against [`SecureBodyConfig`] and an inbound [`TrailerAllowlist`]."] #[inline] pub fn validate_trailers_with_allowlist(rem: &[u8], c: &SC, allowlist: &TrailerAllowlist<'_>) -> R<()> { validate_trailers_inner(rem, c, Some(allowlist)) }
+    #[doc = "Validates a raw trailer block against all [`SecureBodyConfig`] rules."] #[inline] pub fn validate_trailers(rem: &[u8], c: &SC) -> R<()> { validate_trailers_with_fn(rem, c, None, |n| n.len() <= c.max_trailer_name && !is_forbidden_trailer_fast(n)) }
+    #[doc = "Validates a raw trailer block against [`SecureBodyConfig`] and an inbound [`TrailerAllowlist`]."] #[inline] pub fn validate_trailers_with_allowlist(rem: &[u8], c: &SC, allowlist: &TrailerAllowlist<'_>) -> R<()> { validate_trailers_with_fn(rem, c, Some(allowlist), |n| secure_trailer_name_fast_ok(n, c.max_trailer_name, Some(allowlist))) }
 
     #[doc = "Maximum number of non-[`KnownHeader`] custom trailer names stored in a [`TrailerAllowlist`] (`16`)."] pub const MAX_CUSTOM_ALLOWLIST: usize = 16;
     const ALLOWLIST_OVERFLOW: u8 = u8::MAX; const _: () = assert!(KnownHeader::COUNT <= 128);
@@ -188,7 +188,7 @@ compact_items! {
         #[doc = "Binds an optional inbound [`TrailerAllowlist`] to this config for O(1) trailer allowlist enforcement."] #[inline(always)] pub const fn with_optional_trailer_allowlist<'a>(self, allowlist: Option<&'a TrailerAllowlist<'a>>) -> SecureAllowlistConfig<'a> { SecureAllowlistConfig { config: self, allowlist } }
     }
     impl<'a> SecureAllowlistConfig<'a> {
-        #[doc = "Validates a raw trailer block against `self.config` and `self.allowlist`."] #[inline] pub fn validate_trailers(&self, rem: &[u8]) -> R<()> { validate_trailers_inner(rem, &self.config, self.allowlist) }
+        #[doc = "Validates a raw trailer block against `self.config` and `self.allowlist`."] #[inline] pub fn validate_trailers(&self, rem: &[u8]) -> R<()> { match self.allowlist { Some(a) => validate_trailers_with_allowlist(rem, &self.config, a), None => validate_trailers(rem, &self.config) } }
         #[doc = "Creates a zero-allocation trailer iterator enforcing `self.config` and `self.allowlist`."] #[inline(always)] pub const fn trailer_iter<'b>(self, raw: &'b [u8]) -> marbhttp_body::TrailerIter<'b, Self> { marbhttp_body::TrailerIter::new(raw, self) }
         #[doc = "Creates a streaming chunked decoder enforcing `self.config` and `self.allowlist`."] #[inline(always)] pub const fn chunked_decoder(self) -> marbhttp_body::ChunkedDecoder<Self> { marbhttp_body::ChunkedDecoder::new(self) }
         #[doc = "Creates a stateful in-place chunked decoder enforcing `self.config` and `self.allowlist`."] #[inline(always)] pub const fn in_place_chunked_decoder(self) -> marbhttp_body::InPlaceChunkedDecoder<Self> { marbhttp_body::InPlaceChunkedDecoder::new(self) }
@@ -243,7 +243,7 @@ pub_fns!(
 marbhttp_body::impl_body_policy!(
     SecureBodyConfig, SecureBodyError, |s| s,
     |s, b, p, nc| match scan_trl_line(&b[p..], nc, s, None) { Ok((n, col, eol)) => Ok(Some((col, p + eol, p + n))), Err(SE::Incomplete) => Ok(None), Err(e) => Err(e) },
-    |s, name| secure_trailer_name_fast_ok(name, s.max_trailer_name, None),
+    |s, name| name.len() <= s.max_trailer_name && !is_forbidden_trailer_fast(name),
     |s, headers, version| framing_ka_expect_from_secure_pairs(headers, version, None, true, SF::NoBody, s.max_body, s),
     |s, headers, version, code, method| wrap_response_framing_ka(code, method, s.max_body, |lim| framing_ka_expect_from_secure_pairs(headers, version, Some(code), false, SF::CloseDelimited, lim, s).map(|(f, ka, _)| (f, ka))),
     ctl: true
