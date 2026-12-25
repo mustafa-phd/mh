@@ -1353,7 +1353,7 @@ fn check_sink(cap: usize, mut f: impl FnMut(&mut SliceSink<'_>) -> Result<usize,
     let mut ss8 = SliceSink::new(&mut small); let e_ping = s2.feed_frame_into(&ping, &mut ss8).unwrap_err();
     assert_eq!((e_ping.error, e_ping.consumed, e_ping.written, ss8.len(), s2.feed_frame_into(&ping, &mut SliceSink::new(&mut exact17)).unwrap().written), (H2Error::BufferTooSmall, 0, 0, 0, 17));
     let mut ss8b = SliceSink::new(&mut small); let e_rst = s2.feed_frame_into(&hdr_f(1, true, true, &bad_blk), &mut ss8b).unwrap_err();
-    assert_eq!((e_rst.error, e_rst.written, ss8b.len()), (H2Error::BufferTooSmall, 0, 0));
+    assert_eq!((e_rst.error, e_rst.written, ss8b.len()), (H2Error::ForbiddenHeader, 0, 0));
     let mut ss13 = SliceSink::new(&mut exact13); let flushed = s2.feed_frame_into(&[], &mut ss13).unwrap_err();
     assert_eq!((flushed.error, flushed.written, pf(ss13.as_slice()).0), (H2Error::Incomplete, 13, Frame::RstStream { stream_id: 1, error_code: ErrorCode::ProtocolError }));
 }
