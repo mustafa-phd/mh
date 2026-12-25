@@ -28,7 +28,7 @@ compact_items! {
         let Some(cl) = parse_content_length(v) else { validate_value(v)?; ensure!(current.is_none(), H2Error::HeaderSecurity(SecureError::DuplicateContentLength)); return Err(H2Error::HeaderSecurity(SecureError::MalformedContentLength)); };
         ensure!(current.is_none(), H2Error::HeaderSecurity(SecureError::DuplicateContentLength)); ensure!(cl <= max_cl, H2Error::HeaderSecurity(SecureError::ContentLengthTooLarge)); *current = Some(cl); Ok(())
     }
-    #[inline] pub(crate) fn validate_outbound_request<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, allow_connect_proto: bool, max_list: Option<u32>, cfg: &SecureConfig) -> Result<(RequestMethod, usize), H2Error> {
+    #[inline] pub(crate) fn validate_outbound_request<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, allow_connect_proto: bool, max_list: Option<u32>, cfg: &SecureConfig) -> Result<(RequestMethod, Option<u64>, usize), H2Error> {
         let [mut method, mut scheme, mut authority, mut path, mut protocol]: [Option<&[u8]>; 5] = [None; 5];
         let (mut host, mut host_eq_auth, mut content_length, mut saw_regular, mut count, mut total) = (None::<&[u8]>, false, None::<u64>, false, 0usize, 0usize);
         for (n, v) in iter {
@@ -67,9 +67,9 @@ compact_items! {
             let p = path.ok_or(H2Error::InvalidPseudoHeader)?; if let Err(e) = path_valid(p, m, cfg) { validate_value(p)?; return Err(map_err(e)); }
         }
         if let (Some(a), Some(h)) = (authority, host) && !host_eq_auth { ensure!(a.eq_ignore_ascii_case(h), H2Error::HeaderSecurity(SecureError::HostAuthorityMismatch)); }
-        Ok((RequestMethod::from_bytes(m), total))
+        Ok((RequestMethod::from_bytes(m), content_length, total))
     }
-    #[inline] pub(crate) fn validate_outbound_response<'a>(mut iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, informational: bool, is_connect: bool, max_list: Option<u32>, cfg: &SecureConfig) -> Result<(u16, usize), H2Error> {
+    #[inline] pub(crate) fn validate_outbound_response<'a>(mut iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, informational: bool, is_connect: bool, max_list: Option<u32>, cfg: &SecureConfig) -> Result<(u16, Option<u64>, usize), H2Error> {
         let (mut count, mut total, mut content_length) = (0usize, 0usize, None);
         let Some((n0, v0)) = iter.next() else { return Err(H2Error::InvalidPseudoHeader) };
         add_entry(&mut count, &mut total, n0, v0, max_list, cfg, true)?; ensure!(n0 == b":status", H2Error::InvalidPseudoHeader);
@@ -79,7 +79,7 @@ compact_items! {
             ensure!(n.first() != Some(&b':'), H2Error::InvalidPseudoHeader); add_entry(&mut count, &mut total, n, v, max_list, cfg, false)?; validate_name(n, cfg.strict_no_underscores)?;
             if n.len() == 14 && n == b"content-length" { parse_cl_outbound(v, &mut content_length, cfg.max_content_length)?; } else { ensure!(!is_forbidden_regular(n, v), H2Error::ForbiddenHeader); validate_value(v)?; }
         }
-        ensure!(!((status < 200 || status == 204 || (is_connect && status < 300)) && content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody)); Ok((status, total))
+        ensure!(!((status < 200 || status == 204 || (is_connect && status < 300)) && content_length.is_some()), H2Error::HeaderSecurity(SecureError::UnexpectedBody)); Ok((status, content_length, total))
     }
     #[inline] pub(crate) fn validate_outbound_trailers<'a>(iter: impl Iterator<Item = (&'a [u8], &'a [u8])>, max_list: Option<u32>, cfg: &SecureConfig) -> Result<usize, H2Error> {
         let (mut count, mut total) = (0usize, 0usize);
