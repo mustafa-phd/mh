@@ -130,7 +130,7 @@ def_items! {
     #[doc = "Finds the first header value matching `name` (ASCII case-insensitive) in a dynamic header slice, returning `None` if absent or spans are out of bounds."] #[inline] pub fn get_header_in<'a>(headers: &[Header], buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> { let (lf, lt) = if name.is_empty() { (0, 0) } else { crate::simd::fold_byte(name[name.len() - 1]) }; headers.iter().find_map(|h| match_header_span(h, buf, name, lf, lt)) }
     use crate::simd::{dispatch_parse, dispatch_parse_headers, dispatch_parse_response, slice_as_uninit_mut};
     use marbhttp_header_secure::{FramingState, HeadMeta};
-    pub use marbhttp_header_secure::{ConnectionSignals, ParseError, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus};
+    pub use marbhttp_header_secure::{ConnectionSignals, ParseError, RequestMethod, ResponseFraming, SecureConfig, SecureError, SecureMetadata, SecureOutcome, SecureResponseOutcome, SecureResponseStatus, SecureStatus};
     #[inline(always)] fn capped_head(b: &[u8]) -> &[u8] { &b[..b.len().min(crate::simd::MAX_TOTAL)] }
     #[inline(always)] fn cap_inc(e: Error, over: bool) -> Error { if e == Error::Incomplete && over { Error::Invalid } else { e } }
     #[inline(always)] fn parse_capped<T>(b: &[u8], o: &mut T, f: impl FnOnce(&[u8], &mut T) -> Result<usize, Error>, r: fn(&mut T)) -> Result<usize, Error> { f(capped_head(b), o).map_err(|e| { r(o); cap_inc(e, b.len() > crate::simd::MAX_TOTAL) }) }

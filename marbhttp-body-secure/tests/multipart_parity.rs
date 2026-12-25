@@ -1,10 +1,13 @@
-use marbhttp_body_secure::multipart::{byteranges_wire_len, MultipartConfig, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+use marbhttp_body_secure::multipart::{byteranges_wire_len, MultipartConfig, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder, MAX_BOUNDARY_LEN};
 use marbhttp_header_secure::SliceSink;
 
 const CONST_WIRE_LEN: Option<u64> = SecureMultipartEncoder::byteranges_wire_len(b"bnd123", b"text/plain", 100, &[(0, 9), (20, 29)]);
 const CONST_EMPTY_RANGES_LEN: Option<u64> = SecureMultipartEncoder::byteranges_wire_len(b"bnd123", b"text/plain", 100, &[]);
 const CONST_INVALID_BOUNDARY: Option<u64> = SecureMultipartEncoder::byteranges_wire_len(b"bad ", b"text/plain", 100, &[(0, 5)]);
 const CONST_INVALID_RANGE: Option<u64> = SecureMultipartEncoder::byteranges_wire_len(b"bnd123", b"text/plain", 10, &[(5, 10)]);
+const _: usize = MAX_BOUNDARY_LEN;
+const _: fn(&SecureMultipartDecoder) -> &[u8] = SecureMultipartDecoder::boundary;
+const _: fn(&SecureMultipartEncoder) -> &[u8] = SecureMultipartEncoder::boundary;
 
 #[test]
 fn secure_multipart_decoder_exposes_boundary_and_config() {
@@ -13,10 +16,12 @@ fn secure_multipart_decoder_exposes_boundary_and_config() {
     let dec = SecureMultipartDecoder::new(b"my-boundary-42", cfg).unwrap();
 
     assert_eq!(dec.boundary(), b"my-boundary-42");
-    let exposed: &MultipartConfig = dec.config();
+    let exposed: MultipartConfig = dec.config();
     assert_eq!(exposed.max_parts, 12);
     assert_eq!(exposed.max_part_body, 4096);
     assert!(exposed.strict_crlf, "SecureMultipartDecoder must enforce strict_crlf = true");
+    assert_eq!(dec.secure_config().inner, exposed);
+    assert!(!dec.last_header_has_underscore());
 }
 
 #[test]

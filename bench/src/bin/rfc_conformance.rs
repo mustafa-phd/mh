@@ -185,7 +185,7 @@ items! {
         for &(n, ft) in &[("h3_reserved_h2_priority", 0x02u8), ("h3_reserved_h2_ping", 0x06), ("h3_reserved_h2_window_update", 0x08), ("h3_reserved_h2_continuation", 0x09)] {
             r.check(s, n, parse_h3_frame(&[ft, 0x00], 65_536).is_err(), "reserved H2 frame must fail on H3");
         }
-        let (mut h3_srv, mut sw, mut dw, mut gw) = (H3Connection::new(H3Config::new()), Vec::new(), Vec::new(), Vec::new());
+        let (mut h3_srv, mut sw, mut dw, mut gw) = (H3Connection::new_established(H3Config::new()), Vec::new(), Vec::new(), Vec::new());
         let _ = (encode_h3_frame(&H3Frame::Settings { payload: &[] }, &mut sw), encode_h3_frame(&H3Frame::Data { payload: b"hi" }, &mut dw), encode_h3_frame(&H3Frame::GoAway { id: 0 }, &mut gw));
         let (mut es, mut fb, mut qdec, mut qsc) = (Vec::new(), Vec::new(), QpackDecoder::new(4096, 0), QpackScratch::new());
         QpackEncoder::new(4096, true).encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/qpack"), (b"x-custom", b"value-123")], &mut fb, Some(&mut es));
