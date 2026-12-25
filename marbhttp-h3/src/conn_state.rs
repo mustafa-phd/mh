@@ -1,18 +1,29 @@
 //! Cohesive internal state registries for [`crate::conn::H3Connection`]: [`PriorityTable`] and [`StreamRegistry`].
 
 use alloc::{collections::VecDeque, vec::Vec};
-use marbhttp_header_secure::binary_http::{BodyTracker, IntMap, IntrusiveLink, IntrusiveList};
+use marbhttp_header_secure::binary_http::{BodyTracker, IntMap, IntSet, IntrusiveLink, IntrusiveList};
 
 use crate::{
     conn::H3Role,
     error::H3Error,
     frame::H3Priority,
-    qpack::{encode_decoder_instruction, QpackDecoder, QpackDecoderInstruction},
+    qpack::{QpackDecoder, QpackDecoderInstruction},
     quic::EncryptionLevel,
     validate::RequestMethod,
 };
 
 compact_items! {
+    #[derive(Clone, Copy, Debug)] pub(crate) struct PushStreamState { pub(crate) push_id: u64, pub(crate) headers_received: bool, pub(crate) awaiting_final_response: bool, pub(crate) trailers_received: bool, pub(crate) informational_count: u32, pub(crate) body: BodyTracker }
+    #[derive(Clone, Debug, Default)] pub(crate) struct ExtConnState {
+        pub(crate) peer_max_push_id: Option<u64>, pub(crate) local_max_push_id: Option<u64>,
+        pub(crate) promised_pushes: IntSet, pub(crate) cancelled_pushes: IntSet, pub(crate) opened_push_ids: IntSet,
+        pub(crate) push_streams: IntMap<PushStreamState>,
+        pub(crate) wt_sessions: IntSet, pub(crate) wt_pending_client_sessions: IntSet,
+        pub(crate) wt_uni_streams: IntMap<u64>, pub(crate) wt_bidi_streams: IntMap<u64>,
+    }
+    impl ExtConnState {
+        #[inline] pub(crate) fn close_wt_session(&mut self, session_id: u64) { self.wt_sessions.remove(session_id); self.wt_pending_client_sessions.remove(session_id); }
+    }
     #[derive(Clone, Copy, Debug)] pub(crate) struct RequestStreamState { pub(crate) body: BodyTracker, pub(crate) trailers_received: bool, pub(crate) trailers_pending: bool, pub(crate) awaiting_final_response: bool, pub(crate) is_connect_tunnel: bool, pub(crate) informational_count: u32 }
     #[derive(Clone, Copy, Debug)] pub(crate) struct BlockedStreamMeta { pub(crate) fin: bool, pub(crate) level: EncryptionLevel, pub(crate) is_trailers: bool }
     #[derive(Clone, Debug, Default)] struct BlockedMetaQueue { queue: VecDeque<BlockedStreamMeta>, counted_unstarted: bool }
@@ -70,6 +81,6 @@ compact_items! {
             if let Some(bm) = self.blocked_meta.get_mut(id) && let Some(last) = bm.queue.back_mut() { last.fin = true; return Ok(()); }
             if let Some(entry) = self.remove(id, role, qpack_blocked) { bail_if!(entry.awaiting_final_response, H3Error::FrameUnexpected); entry.body.finish()?; } Ok(())
         }
-        #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>) -> bool { let cancelled = qpack.cancel_stream(id); self.remove(id, role, false); self.priorities.remove(id); self.remove_blocked(id, false); if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { encode_decoder_instruction(QpackDecoderInstruction::StreamCancellation(id), decoder_out); return true; } false }
+        #[inline] pub(crate) fn abort_stream(&mut self, id: u64, role: H3Role, qpack: &mut QpackDecoder, decoder_out: &mut Vec<u8>, max_decoder_buf: usize) -> bool { let cancelled = qpack.cancel_stream(id); self.remove(id, role, false); self.priorities.remove(id); self.remove_blocked(id, false); if cancelled || qpack.dynamic_table().capacity() > 0 || qpack.dynamic_table().insert_count() > 0 { crate::conn::push_decoder_inst_bounded(QpackDecoderInstruction::StreamCancellation(id), decoder_out, max_decoder_buf); return true; } false }
     }
 }

@@ -19,106 +19,51 @@ use crate::{
 /// Maximum number of unknown extension parameters recorded per RFC 7239 `Forwarded` element.
 pub const MAX_FORWARDED_EXTENSIONS: usize = 8;
 
-doc_enum! {
-    /// Error returned when parsing or formatting `Forwarded`, `X-Forwarded-*`, or `Via` headers.
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ForwardedError {
-        Empty => "Forwarding header value was empty.";
-        InvalidSyntax => "Forwarding header violated RFC 7239 / RFC 9110 syntax or contained control bytes.";
-        InvalidNode => "RFC 7239 `for`/`by` node identifier or port was invalid.";
-        InvalidHost => "`host` / `X-Forwarded-Host` authority was invalid.";
-        InvalidProto => "`proto` / `X-Forwarded-Proto` scheme was invalid.";
-        InvalidVia => "RFC 9110 `Via` hop entry was malformed.";
-        TooManyExtensions => "`Forwarded` element exceeded `MAX_FORWARDED_EXTENSIONS`.";
-        Overflow => "Destination [`ByteSink`] overflowed.";
-    }
-}
-
-/// Validated RFC 7239 §6 `nodename` identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeId<'a> {
-    /// Canonical dotted-quad IPv4 address (e.g. `192.0.2.60`).
-    Ipv4(&'a [u8]),
-    /// Unbracketed validated IPv6 address (e.g. `2001:db8::1`).
-    Ipv6(&'a [u8]),
-    /// Literal `unknown` identifier.
-    Unknown,
-    /// Obfuscated `_node` identifier per RFC 7239 §6.3.
-    Obfuscated(&'a [u8]),
-}
-
-/// Validated RFC 7239 §6.2 `node-port`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodePort<'a> {
-    /// Numeric TCP port (`0..=65535`).
-    Numeric(u16),
-    /// Obfuscated `_port` identifier.
-    Obfuscated(&'a [u8]),
-}
-
-/// Validated RFC 7239 `for` / `by` node (`nodename[:port]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Node<'a> {
-    /// Node identifier.
-    pub id: NodeId<'a>,
-    /// Optional node port.
-    pub port: Option<NodePort<'a>>,
-}
-
-/// Zero-copy parsed RFC 7239 `forwarded-element`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ForwardedElement<'a> {
-    /// `by` parameter (proxy interface).
-    pub by: Option<Node<'a>>,
-    /// `for` parameter (client / upstream node).
-    pub for_node: Option<Node<'a>>,
-    /// `host` parameter (validated RFC 3986 authority).
-    pub host: Option<&'a [u8]>,
-    /// `proto` parameter (validated RFC 3986 scheme).
-    pub proto: Option<&'a [u8]>,
-    extensions: [(&'a [u8], &'a [u8]); MAX_FORWARDED_EXTENSIONS],
-    extension_count: usize,
-}
-
-/// Zero-copy streaming iterator over comma-separated RFC 7239 `Forwarded` elements.
-#[derive(Clone, Debug)]
-pub struct ForwardedIter<'a> {
-    rest: &'a [u8],
-    started: bool,
-    done: bool,
-}
-
-/// Zero-copy streaming iterator over comma-separated `X-Forwarded-For` IP hops.
-#[derive(Clone, Debug)]
-pub struct XForwardedForIter<'a> {
-    rest: &'a [u8],
-    started: bool,
-    done: bool,
-}
-
-/// Zero-copy parsed RFC 9110 §7.6.3 `Via` hop entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ViaHop<'a> {
-    /// Optional `protocol-name` before `/` (defaults to HTTP when `None`).
-    pub protocol_name: Option<&'a [u8]>,
-    /// Required `protocol-version` token (e.g. `1.1`, `2`).
-    pub protocol_version: &'a [u8],
-    /// Required `received-by` authority (`host[:port]`) or pseudonym token.
-    pub received_by: &'a [u8],
-    /// Optional outer `comment` slice (including enclosing `(...)`).
-    pub comment: Option<&'a [u8]>,
-}
-
-/// Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops.
-#[derive(Clone, Debug)]
-pub struct ViaIter<'a> {
-    rest: &'a [u8],
-    started: bool,
-    done: bool,
-}
-
 compact_items! {
+    doc_enum! { /// Error returned when parsing or formatting `Forwarded`, `X-Forwarded-*`, or `Via` headers.
+        #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ForwardedError {
+            Empty => "Forwarding header value was empty."; InvalidSyntax => "Forwarding header violated RFC 7239 / RFC 9110 syntax or contained control bytes.";
+            InvalidNode => "RFC 7239 `for`/`by` node identifier or port was invalid."; InvalidHost => "`host` / `X-Forwarded-Host` authority was invalid.";
+            InvalidProto => "`proto` / `X-Forwarded-Proto` scheme was invalid."; InvalidVia => "RFC 9110 `Via` hop entry was malformed.";
+            TooManyExtensions => "`Forwarded` element exceeded `MAX_FORWARDED_EXTENSIONS`."; Overflow => "Destination [`ByteSink`] overflowed.";
+        } }
+    /// Validated RFC 7239 §6 `nodename` identifier.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NodeId<'a> {
+        #[doc = "Canonical dotted-quad IPv4 address (e.g. `192.0.2.60`)."] Ipv4(&'a [u8]),
+        #[doc = "Unbracketed validated IPv6 address (e.g. `2001:db8::1`)."] Ipv6(&'a [u8]),
+        #[doc = "Literal `unknown` identifier."] Unknown,
+        #[doc = "Obfuscated `_node` identifier per RFC 7239 §6.3."] Obfuscated(&'a [u8]),
+    }
+    /// Validated RFC 7239 §6.2 `node-port`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NodePort<'a> { #[doc = "Numeric TCP port (`0..=65535`)."] Numeric(u16), #[doc = "Obfuscated `_port` identifier."] Obfuscated(&'a [u8]) }
+    /// Validated RFC 7239 `for` / `by` node (`nodename[:port]`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Node<'a> { #[doc = "Node identifier."] pub id: NodeId<'a>, #[doc = "Optional node port."] pub port: Option<NodePort<'a>> }
+    /// Zero-copy parsed RFC 7239 `forwarded-element`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ForwardedElement<'a> {
+        #[doc = "`by` parameter (proxy interface)."] pub by: Option<Node<'a>>,
+        #[doc = "`for` parameter (client / upstream node)."] pub for_node: Option<Node<'a>>,
+        #[doc = "`host` parameter (validated RFC 3986 authority)."] pub host: Option<&'a [u8]>,
+        #[doc = "`proto` parameter (validated RFC 3986 scheme)."] pub proto: Option<&'a [u8]>,
+        extensions: [(&'a [u8], &'a [u8]); MAX_FORWARDED_EXTENSIONS], extension_count: usize, raw_ext_mask: u8,
+    }
+    /// Zero-copy streaming iterator over comma-separated RFC 7239 `Forwarded` elements.
+    #[derive(Clone, Debug)] pub struct ForwardedIter<'a> { rest: &'a [u8], started: bool, done: bool }
+    /// Zero-copy streaming iterator over comma-separated `X-Forwarded-For` IP hops.
+    #[derive(Clone, Debug)] pub struct XForwardedForIter<'a> { rest: &'a [u8], started: bool, done: bool }
+    /// Zero-copy parsed RFC 9110 §7.6.3 `Via` hop entry.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ViaHop<'a> {
+        #[doc = "Optional `protocol-name` before `/` (defaults to HTTP when `None`)."] pub protocol_name: Option<&'a [u8]>,
+        #[doc = "Required `protocol-version` token (e.g. `1.1`, `2`)."] pub protocol_version: &'a [u8],
+        #[doc = "Required `received-by` authority (`host[:port]`) or pseudonym token."] pub received_by: &'a [u8],
+        #[doc = "Optional outer `comment` slice (including enclosing `(...)`)."] pub comment: Option<&'a [u8]>,
+    }
+    /// Zero-copy streaming iterator over comma-separated RFC 9110 `Via` hops.
+    #[derive(Clone, Debug)] pub struct ViaIter<'a> { rest: &'a [u8], started: bool, done: bool }
     impl_error_display!(ForwardedError {
         Empty => "empty forwarding header", InvalidSyntax => "invalid forwarding header syntax", InvalidNode => "invalid Forwarded node",
         InvalidHost => "invalid forwarded host", InvalidProto => "invalid forwarded proto", InvalidVia => "invalid Via header",
@@ -172,7 +117,7 @@ compact_items! {
                 (3, b'f') if (key[1] | 0x20) == b'o' && (key[2] | 0x20) == b'r' => { bail_if!(el.for_node.is_some() || had_esc, ForwardedError::InvalidSyntax); el.for_node = Some(parse_node(val)?); }
                 (4, b'h') if eq_ascii_4(key, 0, b"host") => { bail_if!(el.host.is_some() || had_esc, ForwardedError::InvalidSyntax); ensure!(is_valid_host_no_empty_port(val), ForwardedError::InvalidHost); el.host = Some(val); }
                 (5, b'p') if eq_ascii_4(key, 0, b"prot") && (key[4] | 0x20) == b'o' => { bail_if!(el.proto.is_some() || had_esc, ForwardedError::InvalidSyntax); ensure!(uri::scheme_valid(val), ForwardedError::InvalidProto); el.proto = Some(val); }
-                _ => { ensure!(el.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions); el.extensions[el.extension_count] = (key, val); el.extension_count += 1; }
+                _ => { ensure!(el.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions); if had_esc { el.raw_ext_mask |= 1u8 << el.extension_count; } el.extensions[el.extension_count] = (key, val); el.extension_count += 1; }
             }
             i = skip_ows(s, i);
             if i == s.len() { return Ok((el, None)); }
@@ -182,12 +127,20 @@ compact_items! {
     }
     impl<'a> ForwardedElement<'a> {
         /// Creates an empty [`ForwardedElement`] for builder-style construction before encoding.
-        #[inline] pub const fn empty() -> Self { Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0 } }
+        #[inline] pub const fn empty() -> Self { Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 } }
         /// Returns the slice of parsed extension `(key, value)` pairs.
         #[inline] pub fn extensions(&self) -> &[(&'a [u8], &'a [u8])] { &self.extensions[..self.extension_count] }
+        /// Appends an unescaped extension `(key, value)` pair for builder-style construction.
+        #[inline] pub fn push_extension(&mut self, key: &'a [u8], value: &'a [u8]) -> Result<(), ForwardedError> {
+            ensure!(self.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions);
+            ensure!(is_tchar(key) && !value.iter().any(|&b| is_bad_ascii_qbyte(b)), ForwardedError::InvalidSyntax);
+            self.extensions[self.extension_count] = (key, value);
+            self.extension_count += 1;
+            Ok(())
+        }
         /// Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters).
         #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_forwarded_step(raw, false).map(|(el, _)| el) }
-        /// Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values.
+        /// Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values without double-escaping parsed extensions.
         pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
             write_atomic(out, |s| {
                 let mut wrote = false;
@@ -196,10 +149,39 @@ compact_items! {
                 if let Some(node) = self.for_node { sep(s)?; s.try_extend_from_slice(b"for=")?; encode_node(node, s)?; }
                 if let Some(host) = self.host { ensure!(is_valid_host_no_empty_port(host), ForwardedError::InvalidHost); sep(s)?; s.try_extend_from_slice(b"host=")?; encode_param_val(host, s)?; }
                 if let Some(proto) = self.proto { ensure!(uri::scheme_valid(proto), ForwardedError::InvalidProto); sep(s)?; s.try_extend_from_slice(b"proto=")?; s.try_extend_from_slice(proto)?; }
-                for &(k, v) in self.extensions() { ensure!(is_tchar(k) && !v.iter().any(|&b| is_bad_ascii_qbyte(b)), ForwardedError::InvalidSyntax); sep(s)?; s.try_extend_from_slice(k)?; s.try_push(b'=')?; encode_param_val(v, s)?; }
+                for (idx, &(k, v)) in self.extensions().iter().enumerate() {
+                    ensure!(is_tchar(k) && !v.iter().any(|&b| is_bad_ascii_qbyte(b)), ForwardedError::InvalidSyntax);
+                    sep(s)?; s.try_extend_from_slice(k)?; s.try_push(b'=')?;
+                    if (self.raw_ext_mask & (1u8 << idx)) != 0 { encode_raw_quoted(v, s)?; } else { encode_param_val(v, s)?; }
+                }
                 ensure!(wrote, ForwardedError::Empty); Ok(())
             })
         }
+    }
+    fn encode_raw_quoted<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
+        let mut i = 0usize;
+        while i < val.len() {
+            let b = val[i];
+            bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
+            if b == b'\\' { i += 1; bail_if!(is_bad_ascii_qbyte(*val.get(i).ok_or(ForwardedError::InvalidSyntax)?), ForwardedError::InvalidSyntax); }
+            else { bail_if!(b == b'"', ForwardedError::InvalidSyntax); }
+            i += 1;
+        }
+        out.try_push(b'"')?; out.try_extend_from_slice(val)?; Ok(out.try_push(b'"')?)
+    }
+    /// Unescapes a parsed RFC 7239 quoted-string extension value (`quoted-pair`) into `out` without heap allocation.
+    pub fn unescape_quoted<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, ForwardedError> {
+        write_atomic(out, |s| {
+            let mut i = 0usize;
+            while i < raw.len() {
+                let b = raw[i];
+                bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax);
+                if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(ForwardedError::InvalidSyntax)?; bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidSyntax); s.try_push(c)?; }
+                else { bail_if!(b == b'"', ForwardedError::InvalidSyntax); s.try_push(b)?; }
+                i += 1;
+            }
+            Ok(())
+        })
     }
     fn encode_param_val<S: ByteSink + ?Sized>(val: &[u8], out: &mut S) -> Result<(), ForwardedError> {
         if is_tchar(val) { return Ok(out.try_extend_from_slice(val)?); }
