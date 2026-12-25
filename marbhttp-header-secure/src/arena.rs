@@ -80,14 +80,15 @@ compact_items! {
             let ns = self.append_bytes(name); if self.heap_buf.is_empty() { self.inline_buf[ns.as_range()].make_ascii_lowercase(); } else { self.heap_buf[ns.as_range()].make_ascii_lowercase(); }
             let hdr = Header { name: ns, value: self.append_bytes(value) }; self.push_span_header(hdr, false, false, false); hdr }
         #[inline(always)] fn decode_huffman_inline_at(&mut self, raw: &[u8], start: usize, max_add: usize) -> Result<(Span, u8), StringCodecError> {
-            let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start); let res = huffman::huffman_decode_fast_u64(raw, &mut self.inline_buf[start..]);
-            if res != u64::MAX { let n = (res >> 8) as usize; if n <= cap { self.inline_buf_len = start + n; return Ok((Span { off: start as u32, len: n as u32 }, res as u8)); } }
-            let (n, flags) = huffman::huffman_decode_slice_fallback(raw, &mut self.inline_buf[start..start + cap])?; self.inline_buf_len = start + n; Ok((Span { off: start as u32, len: n as u32 }, flags)) }
+            let cap = max_add.min(FIELD_BLOCK_INLINE_BUF - start);
+            let (n, flags) = huffman::huffman_decode_slice_capped(raw, &mut self.inline_buf[start..], cap)?;
+            self.inline_buf_len = start + n; Ok((Span { off: start as u32, len: n as u32 }, flags)) }
         #[cold] #[inline(never)] fn decode_huffman_slow(&mut self, raw: &[u8], max_add: usize) -> Result<(Span, u8), StringCodecError> {
             let (max_possible, start) = (raw.len().saturating_mul(8) / 5, self.inline_buf_len);
             if self.heap_buf.is_empty() && start.saturating_add(max_possible.min(max_add)) <= FIELD_BLOCK_INLINE_BUF { return self.decode_huffman_inline_at(raw, start, max_add); }
             if self.heap_buf.is_empty() { self.spill_buf(max_possible.min(max_add)); } let start = self.heap_buf.len();
-            huffman::huffman_decode(raw, &mut self.heap_buf, start.saturating_add(max_add))?; Ok((Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 }, 0)) }
+            let flags = huffman::huffman_decode_with_flags(raw, &mut self.heap_buf, start.saturating_add(max_add))?;
+            Ok((Span { off: start as u32, len: (self.heap_buf.len() - start) as u32 }, flags)) }
         #[doc = "Decodes an RFC 7541/9204 prefixed string directly into this [`FieldBlock`], returning `(span, bytes_consumed, huffman_flags)`."] #[inline(always)] pub fn decode_string_with_flags<const PREFIX_BITS: u8, const H_BIT_MASK: u8>(&mut self, buf: &[u8], max_add: usize) -> Result<(Span, usize, u8), StringCodecError> {
             let (raw, end, is_huff) = split_prefixed_string(buf, PREFIX_BITS, H_BIT_MASK)?; if !is_huff { bail_if!(raw.len() > max_add, StringCodecError::TooLarge); return Ok((self.append_bytes(raw), end, 0)); }
             let start = self.inline_buf_len; if self.heap_buf.is_empty() && raw.len() <= ((FIELD_BLOCK_INLINE_BUF - start) >> 1) { let (sp, fl) = self.decode_huffman_inline_at(raw, start, max_add)?; return Ok((sp, end, fl)); }

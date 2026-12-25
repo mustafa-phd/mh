@@ -317,12 +317,17 @@ compact_items! {
         let (a, b) = (sl[0], sl[sl.len() - 1]); if (a == b' ') | (a == b'\t') | (b == b' ') | (b == b'\t') { return trim_slice_slow(sl, off); } (sl, off) }
     #[inline(always)] pub(crate) fn host_alpha_fast(v: &[u8]) -> bool {
         let l = v.len(); if !(8..=31).contains(&l) || v[0] == b'.' || v[l - 1] == b'.' { return false; }
-        if l < 16 {
+        if l <= 16 {
             let (w0, w1, bad) = (read_le_u64(v, 0), read_le_u64(v, l - 8), |w: u64| (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080);
-            if (bad(w0) | bad(w1)) != 0 { return false; } let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.')); return ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) == 0;
-        } let (c0, c1, mut bad) = (chunk16(v, 0), chunk16(v, l - 16), [0u8; 16]);
-        for i in 0..16 { let (a, b) = (c0[i], c1[i]); bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1)) | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1)); }
-        if is_nonzero16(bad) { return false; } let (m0, m1) = (byte_mask_16(c0, b'.'), byte_mask_16(c1, b'.')); ((m0 & (m0 >> 1)) | (m1 & (m1 >> 1))) == 0 }
+            if (bad(w0) | bad(w1)) != 0 { return false; } let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
+            return ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) == 0 && !(l == 16 && v[7] == b'.' && v[8] == b'.');
+        } let (c0, c0s, c1, c1s, mut bad) = (chunk16(v, 0), chunk16(v, 1), chunk16(v, l - 16), chunk16(v, l - 17), [0u8; 16]);
+        for i in 0..16 {
+            let (a, b) = (c0[i], c1[i]);
+            bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1))
+                | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1))
+                | u8::from((a == b'.') & (c0s[i] == b'.')) | u8::from((b == b'.') & (c1s[i] == b'.'));
+        } !is_nonzero16(bad) }
     #[doc = "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3."] #[inline(always)] pub fn host_valid(value: &[u8]) -> bool { (!value.is_empty() && !value[value.len() - 1].is_ascii_digit() && host_alpha_fast(value)) || uri::host_valid_impl(value) }
     #[inline] pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize); let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| {
@@ -346,6 +351,10 @@ compact_items! {
     #[inline(always)] pub(crate) fn tchar_name_valid_no_us(n: &[u8]) -> Result<bool, SecureError> {
         let l = n.len(); if l >= 16 { if scan_all_16(n, bad_alnum) { return Ok(false); } }
         else if l >= 8 { if (swar_bad_alnum8(read_le_u64(n, 0)) | swar_bad_alnum8(read_le_u64(n, l - 8))) == 0 { return Ok(false); } }
-        else if l >= 4 && (swar_bad_alnum4(read_le_u32(n, 0)) | swar_bad_alnum4(read_le_u32(n, l - 4))) == 0 { return Ok(false); } validate_tchar_slow(n) }
+        else if l >= 4 { if (swar_bad_alnum4(read_le_u32(n, 0)) | swar_bad_alnum4(read_le_u32(n, l - 4))) == 0 { return Ok(false); } }
+        else if l > 0 {
+            let w = match l { 1 => (n[0] as u32) | 0x6161_6100, 2 => (read_le_u16(n, 0) as u32) | 0x6161_0000, _ => (read_le_u16(n, 0) as u32) | ((n[2] as u32) << 16) | 0x6100_0000 };
+            if swar_bad_alnum4(w) == 0 { return Ok(false); }
+        } validate_tchar_slow(n) }
     #[inline] pub(crate) fn tchar_name_valid(n: &[u8]) -> bool { tchar_name_valid_no_us(n).is_ok() }
 }

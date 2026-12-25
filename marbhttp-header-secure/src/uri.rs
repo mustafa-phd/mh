@@ -202,10 +202,11 @@ compact_items! {
             let (w0, w1) = (read_le_u32(buf, off), read_le_u32(buf, off + len - 4)); if (swar_bad_pchar4(w0) | swar_bad_pchar4(w1)) != 0 { return None; }
             pick_q(word_has_mask4(w0, b'?') as u64, || word_has_mask4(w1, b'?') as u64, len - 4, 3)
         } else { return None; }; Some(_make_pq(base_off, len, q)) }
-    #[inline(always)] fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
-        if let Some(pq) = scan_pq_fast(buf, off, len, base_off) { return Ok(pq); }
+    #[cold] #[inline(never)] fn parse_pq_slow(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
         let q = if len >= 16 { pchar_long_scan(&buf[off..off + len], br) } else { pchar_scalar_scan::<true>(&buf[off..off + len], br, None, 0) }.ok_or(SecureError::MalformedRequestTarget)?;
         Ok(_make_pq(base_off, len, q)) }
+    #[inline(always)] fn parse_pq_inner(buf: &[u8], off: usize, len: usize, base_off: u32, br: bool) -> Result<PathAndQuery, SecureError> {
+        if let Some(pq) = scan_pq_fast(buf, off, len, base_off) { return Ok(pq); } parse_pq_slow(buf, off, len, base_off, br) }
     #[inline(always)] fn bad_path32(c: &[u8; 32]) -> [u8; 32] { let mut r = [0u8; 32]; for i in 0..32 { let b = c[i]; r[i] = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(12)); } r }
     #[cold] #[inline(never)] fn scan_pchar_16_cold(s: &[u8]) -> bool { scan_all_16(s, bad_pchar) }
     #[cold] #[inline(never)] fn origin_target_long(s: &[u8]) -> bool {
@@ -265,28 +266,40 @@ compact_items! {
     #[inline(always)] pub(crate) fn fast_http_scheme_len(ps: &[u8]) -> Option<usize> {
         if ps.len() >= 8 { let w = read_le_u64(ps, 0); if (w | 0x0000_0020_2020_2020) == u64::from_le_bytes(*b"https://") { Some(5) } else if ((w & 0x00FF_FFFF_FFFF_FFFF) | 0x0000_0000_2020_2020) == u64::from_le_bytes(*b"http://\0") { Some(4) } else { None } }
         else if ps.len() == 7 && ps.eq_ignore_ascii_case(b"http://") { Some(4) } else { None } }
+    #[cold] #[inline(never)] fn parse_ipv4_prefix_fast(ps: &[u8], a_start: usize) -> Option<usize> {
+        let (l, mut i) = (ps.len(), a_start); if l - i < 7 { return None; }
+        for oct in 0..4 { let nx = parse_v4_oct(ps, i)?; i = nx; if oct < 3 { if i >= l || ps[i] != b'.' { return None; } i += 1; } }
+        (i == l || matches!(ps[i], b':' | b'/' | b'?')).then_some(i - a_start) }
     #[inline(always)] fn parse_abs_host_fast(ps: &[u8], a_start: usize) -> Option<(usize, Option<u16>, HostKind, usize)> {
-        let len = ps.len(); if a_start >= len { return None; } let (host_len, kind) = if ps[a_start] == b'[' { (parse_bracketed_ipv6_end(ps, a_start)? - a_start + 1, HostKind::Ipv6) } else { (_scan_regname_prefix_swar(ps, a_start)?, HostKind::RegName) }; let end = a_start + host_len;
+        let len = ps.len(); if a_start >= len { return None; }
+        let (host_len, kind) = if ps[a_start] == b'[' { (parse_bracketed_ipv6_end(ps, a_start)? - a_start + 1, HostKind::Ipv6) }
+        else { match _scan_regname_prefix_swar(ps, a_start) { Some(h) => (h, HostKind::RegName), None => (parse_ipv4_prefix_fast(ps, a_start)?, HostKind::Ipv4) } };
+        let end = a_start + host_len;
         let (port, a_end) = match ps.get(end) { None | Some(b'/' | b'?') => (None, end), Some(b':') => _parse_port_tail(ps, end + 1, true)?, _ => return None }; Some((host_len, port, kind, a_end)) }
-    #[inline(always)] fn parse_target_abs_fast(ps: &[u8], base_off: u32) -> Option<ParsedTarget> {
-        let len = ps.len(); let ss = fast_http_scheme_len(ps)?; let a_start = ss + 3; let (host_len, port, kind, p) = parse_abs_host_fast(ps, a_start)?;
-        let pq = if p == len { None } else { Some(scan_pq_fast(ps, p, len - p, base_off + p as u32)?) };
-        Some(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq }) }
-    #[inline(always)] fn parse_target_fast_entry(buf: &[u8], span: Span, ps: &[u8], br: bool) -> Result<ParsedTarget, SecureError> {
+    #[inline(always)] fn parse_target_fast_entry(_buf: &[u8], span: Span, ps: &[u8], br: bool) -> Result<ParsedTarget, SecureError> {
         let len = ps.len(); if len == 0 { return Err(SecureError::MalformedRequestTarget); }
         if ps[0] == b'/' {
             if len == 1 { return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(PathAndQuery { path: Span { off: span.off, len: 1 }, query: None }) }); }
-            if ps[1] != b'/' && let Some(pq) = scan_pq_fast(ps, 0, len, span.off) { return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) }); }
-        } else if let Some(t) = parse_target_abs_fast(ps, span.off) { return Ok(t); } parse_target_slow(buf, span, br) }
-    #[cold] #[inline(never)] fn parse_target_slow(buf: &[u8], span: Span, br: bool) -> Result<ParsedTarget, SecureError> {
-        let ps = span_bytes(buf, span)?; let len = ps.len(); bail_if!(len == 0, SecureError::MalformedRequestTarget); if ps[0] == b'/' {
-            bail_if!(len > 1 && ps[1] == b'/', SecureError::MalformedRequestTarget);
-            let pq = if len == 1 { PathAndQuery { path: span, query: None } } else { parse_pq_inner(buf, span.off as usize, len, span.off, br)? };
+            bail_if!(ps[1] == b'/', SecureError::MalformedRequestTarget);
+            let pq = match scan_pq_fast(ps, 0, len, span.off) { Some(pq) => pq, None => parse_pq_slow(ps, 0, len, span.off, br)? };
             return Ok(ParsedTarget { form: TargetForm::Origin, scheme: None, authority: None, path_and_query: Some(pq) });
-        } parse_target_non_origin(ps, span.off, br).map(|(t, _, _)| t) }
+        }
+        if let Some(ss) = fast_http_scheme_len(ps) {
+            let a_start = ss + 3;
+            if let Some((host_len, port, kind, p)) = parse_abs_host_fast(ps, a_start) {
+                let pq = if p == len { None } else { Some(match scan_pq_fast(ps, p, len - p, span.off + p as u32) { Some(pq) => pq, None => parse_pq_slow(ps, p, len - p, span.off + p as u32, br)? }) };
+                return Ok(ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: span.off, len: ss as u32 }), authority: Some(Authority { host: Span { off: span.off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq });
+            }
+            return parse_abs_after_scheme_fallback(ps, ss, span.off, br).map(|(t, _, _)| t);
+        }
+        parse_target_other(ps, span.off, br).map(|(t, _, _)| t) }
     #[cold] #[inline(never)] fn parse_abs_host_fallback(ps: &[u8], a_start: usize) -> Result<(usize, Option<u16>, HostKind, usize), SecureError> {
         if ps.get(a_start) == Some(&b'[') { return Err(SecureError::MalformedRequestTarget); } let end = a_start + find_auth_end_swar(&ps[a_start..]);
         let (hl, p, k) = parse_host_parts(&ps[a_start..end]).ok_or(SecureError::MalformedRequestTarget)?; Ok((hl, p, k, end)) }
+    #[cold] #[inline(never)] fn parse_abs_after_scheme_fallback(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<(ParsedTarget, usize, usize), SecureError> {
+        let a_start = ss + 3; let (host_len, port, kind, a_end) = parse_abs_host_fallback(ps, a_start)?;
+        let pq = (a_end < ps.len()).then(|| parse_pq_inner(ps, a_end, ps.len() - a_end, base_off + a_end as u32, br)).transpose()?;
+        Ok((ParsedTarget { form: TargetForm::Absolute, scheme: Some(Span { off: base_off, len: ss as u32 }), authority: Some(Authority { host: Span { off: base_off + a_start as u32, len: host_len as u32 }, port, kind }), path_and_query: pq }, a_start, a_end)) }
     #[cold] #[inline(never)] fn parse_abs_after_scheme(ps: &[u8], ss: usize, base_off: u32, br: bool) -> Result<(ParsedTarget, usize, usize), SecureError> {
         let a_start = ss + 3; let (host_len, port, kind, a_end) = match parse_abs_host_fast(ps, a_start) { Some(fast) => fast, None => parse_abs_host_fallback(ps, a_start)? };
         let pq = (a_end < ps.len()).then(|| parse_pq_inner(ps, a_end, ps.len() - a_end, base_off + a_end as u32, br)).transpose()?;

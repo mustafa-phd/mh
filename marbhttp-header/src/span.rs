@@ -446,7 +446,7 @@ def_items! {
         let mut m = f.finish(b, None, None, 0, None)?; m.host = host_span; if (fl & 4) != 0 { m.content_length = Some(cl_val); } m.is_chunked |= (fl & 8) != 0;
         if (fl & 3) != 0 { m.connection = ConnectionSignals::_from_bits((fl & 3) | u8::from(m.connection.has_keep_alive()) | (u8::from(m.connection.has_close()) << 1) | (u8::from(m.connection.has_upgrade()) << 2)); }
         Ok(m) }
-    #[cfg(target_arch = "x86_64")] #[inline(never)]
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
     fn try_secure_req_fast(b: &[u8], pre: &[u8], h: &RequestHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureStatus, SecureError>> {
         let (n, us_idx, path_ok, meta) = crate::simd::unpack_fused(packed);
         if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || !meta.is_known_method() || meta.is_connect() || (h.path.len as usize) > g.max_target || init.len() > 64 { return None; }
@@ -459,7 +459,7 @@ def_items! {
         let m = if rem == 0 { SecureMetadata::_new(((fl & 4) != 0).then_some(cl_val), (fl & 8) != 0, host, None, false, ConnectionSignals::_from_bits(fl & 3)) }
             else { match finish_secure_req_masked(b, pre, init, rem, host, (cl_val, fl, (h.version & 0x7f) | (u8::from(meta.strict_crlf) << 7)), g) { Ok(m) => m, Err(e) => return Some(Err(e)) } };
         Some(Ok(SecureStatus::Complete(SecureOutcome::_from_meta(n, h.method, h.path, h.version, h.count, m)))) }
-    #[cfg(target_arch = "x86_64")] #[inline(never)]
+    #[cfg(target_arch = "x86_64")] #[inline(always)]
     fn try_secure_resp_fast(pre: &[u8], h: &ResponseHead, init: &[Header], packed: u64, mh: usize, g: &SecureConfig) -> Option<Result<SecureResponseStatus, SecureError>> {
         let (n, us_idx, _, meta) = crate::simd::unpack_fused(packed);
         if us_idx != init.len() || n > mh || h.count > g.max_headers || (g.strict_crlf && !meta.strict_crlf) || h.code.wrapping_sub(100) >= 500 || init.len() > 64 { return None; }
@@ -487,7 +487,7 @@ def_items! {
         (@short_fast , $b:ident, $o:ident) => {
             #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) {
                 let (prev, (r, _)) = ($o.count.min($o.headers.len()), crate::simd::parse_request_short_fast::<false, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers)));
-                if (r & crate::simd::SHORT_OK_BIT) != 0 { let cnt = ((r >> 24) & 0xff) as usize; ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: 3 }, Span { off: 4, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
+                if (r & crate::simd::SHORT_OK_BIT) != 0 { let (cnt, mlen) = (((r >> 24) & 0xff) as usize, ((r >> 17) & 7) as u32); ($o.method, $o.path, $o.version, $o.count) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: ((r >> 8) & 0xff) as u32 }, ((r >> 16) & 1) as u8, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok((r & 0xff) as usize); }
                 clear_tail_if(&mut $o.headers, prev, r as usize); }
         }; (@short_fast $len:ident, $b:ident, $o:ident) => {
             #[cfg(target_arch = "x86_64")] if (16..=76).contains(&$b.len()) {
@@ -498,9 +498,9 @@ def_items! {
             #[cfg(target_arch = "x86_64")] if (16..=80).contains(&$b.len()) && $b.len() <= $g.max_head && $g.max_name >= $b.len() && $g.max_value >= $b.len() && $g.max_target >= 15 {
                 let (prev, (r, hp)) = ($o.count.min($o.headers.len()), crate::simd::parse_request_short_fast::<true, crate::simd::SpanOut>($b, slice_as_uninit_mut(&mut $o.headers)));
                 if (r & crate::simd::SHORT_OK_BIT) != 0 {
-                    let (pos, plen, ver, cnt, hok, has_sec, host) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 24) & 0xff) as usize, ((r >> 32) & 1) != 0, ((r >> 33) & 1) != 0, (hp != 0).then(|| Span { off: hp as u32, len: (hp >> 32) as u32 }));
+                    let (pos, plen, ver, mlen, cnt, hok, has_sec, host) = ((r & 0xff) as usize, ((r >> 8) & 0xff) as u32, ((r >> 16) & 1) as u8, ((r >> 17) & 7) as u32, ((r >> 24) & 0xff) as usize, ((r >> 32) & 1) != 0, ((r >> 33) & 1) != 0, (hp != 0).then(|| Span { off: hp as u32, len: (hp >> 32) as u32 }));
                     if cnt <= $g.max_headers && (ver == 0 || hp != 0) && (hok || host.is_none_or(|hs| host_valid_fallback(hs.as_slice($b)))) {
-                        let (m, p) = (Span { off: 0, len: 3 }, Span { off: 4, len: plen });
+                        let (m, p) = (Span { off: 0, len: mlen }, Span { off: mlen + 1, len: plen });
                         if !has_sec { ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, SecureMetadata::_new(None, false, host, None, false, ConnectionSignals::default())))); }
                         if let Some(meta) = marbhttp_header_secure::_swar::finish_short_secure_headers($b, &$o.headers[..cnt], host, None, $g) { ($o.method, $o.path, $o.version, $o.count) = (m, p, ver, cnt); clear_tail_if(&mut $o.headers, cnt, prev); return Ok(SecureStatus::Complete(SecureOutcome::_from_meta(pos, m, p, ver, cnt, meta))); }
                     } clear_tail_if(&mut $o.headers, prev, cnt);
