@@ -1,4 +1,13 @@
 //! Alloc-backed mutable HTTP [`HeaderMap`] with O(1) [`KnownHeader`] indexing and keyed custom-header hashing.
+//!
+//! # Examples
+//! ```
+//! use marbhttp_header_secure::{HeaderMap, KnownHeader};
+//! let mut map = HeaderMap::new();
+//! map.insert(KnownHeader::Host, b"example.com").unwrap();
+//! map.append(b"X-Trace", b"a").unwrap();
+//! assert_eq!((map.get(KnownHeader::Host), map.get(b"x-trace")), (Some(b"example.com".as_slice()), Some(b"a".as_slice())));
+//! ```
 
 use alloc::{vec, vec::Vec};
 
@@ -34,7 +43,7 @@ compact_items! {
     #[derive(Clone, Copy, Debug)] enum EntryLoc { Known(KnownHeader), Custom(usize) }
     #[doc = "Mutable, alloc-backed HTTP header container with O(1) [`KnownHeader`] slot indexing and DoS-resistant custom-key hashing.\n\nPreserves original header name casing and insertion order while performing ASCII case-insensitive key matching. All mutations validate names (`tchar`) and values (`value_control_free`) before modifying the map."]
     #[derive(Clone, Debug)] pub struct HeaderMap {
-        buf: Vec<u8>, entries: Vec<Slot>, order: IntrusiveList<u32>, free_head: u32, len: usize,
+        buf: Vec<u8>, entries: Vec<Slot>, order: IntrusiveList<u32>, free_head: u32, len: usize, wire_bytes: usize,
         known: [(u32, u32); KnownHeader::COUNT], custom_table: KeyTable, custom_chains: Vec<(u32, u32)>, may_have_underscore: bool, }
     impl_default!(HeaderMap => Self::new());
     #[doc = "Insertion-order iterator yielding `(name, value)` byte slices from a [`HeaderMap`]."] #[derive(Clone, Debug)] pub struct HeaderMapIter<'a> { map: &'a HeaderMap, cur: u32, rem: usize }
@@ -44,14 +53,25 @@ compact_items! {
     #[doc = "A view into a single entry in a [`HeaderMap`], which may be either occupied or vacant."] #[derive(Debug)] pub enum Entry<'a, K> { #[doc = "An occupied entry."] Occupied(OccupiedEntry<'a>), #[doc = "A vacant entry."] Vacant(VacantEntry<'a, K>) }
     #[doc = "A view into an occupied entry in a [`HeaderMap`]."] #[derive(Debug)] pub struct OccupiedEntry<'a> { map: &'a mut HeaderMap, loc: EntryLoc }
     #[doc = "A view into a vacant entry in a [`HeaderMap`]."] #[derive(Debug)] pub struct VacantEntry<'a, K> { map: &'a mut HeaderMap, key: K }
+    type ValidatedHdr<'a> = (&'a [u8], &'a [u8], Option<KnownHeader>, bool);
     impl HeaderMap {
-        #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap."] #[inline] pub const fn new() -> Self { Self { buf: Vec::new(), entries: Vec::new(), order: IntrusiveList::EMPTY, free_head: NONE, len: 0, known: [(NONE, NONE); KnownHeader::COUNT], custom_table: KeyTable::new(), custom_chains: Vec::new(), may_have_underscore: false } }
+        #[doc = "Creates an empty [`HeaderMap`] without allocating on the heap."] #[inline] pub const fn new() -> Self { Self { buf: Vec::new(), entries: Vec::new(), order: IntrusiveList::EMPTY, free_head: NONE, len: 0, wire_bytes: 0, known: [(NONE, NONE); KnownHeader::COUNT], custom_table: KeyTable::new(), custom_chains: Vec::new(), may_have_underscore: false } }
         #[doc = "Creates an empty [`HeaderMap`] pre-allocated for at least `capacity` header entries."] #[inline] pub fn with_capacity(capacity: usize) -> Self { let mut m = Self::new(); m.entries.reserve(capacity); m.buf.reserve(capacity.saturating_mul(32)); m }
         #[doc = "Ingests parsed [`Header`] spans referencing `buf`, validating every name and value."] #[inline] pub fn from_headers(buf: &[u8], headers: &[Header]) -> Result<Self, SecureError> { let mut map = Self::with_capacity(headers.len()); map.extend_from_headers(buf, headers)?; Ok(map) }
+        #[inline(always)] fn validate_hdr_span<'a>(buf: &'a [u8], h: &Header) -> Result<ValidatedHdr<'a>, SecureError> {
+            let (n, v) = (h.name.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?, h.value.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?);
+            let known = classify_known_header(n); let us = if known.is_none() { ensure!(!n.is_empty(), SecureError::MalformedHeaderName); tchar_name_valid_no_us(n)? } else { false };
+            ensure!(value_control_free(v), SecureError::MalformedHeaderValue); Ok((n, v, known, us)) }
         #[doc = "Validates and appends parsed [`Header`] spans referencing `buf` atomically (no mutation on error)."] pub fn extend_from_headers(&mut self, buf: &[u8], headers: &[Header]) -> Result<(), SecureError> {
-            let (mut add_bytes, mut has_us) = (0usize, false); for h in headers {
-                let (n, v) = (h.name.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?, h.value.get(buf).ok_or(SecureError::Parse(ParseError::Invalid))?);
-                ensure!(!n.is_empty(), SecureError::MalformedHeaderName); has_us |= tchar_name_valid_no_us(n)?; ensure!(value_control_free(v), SecureError::MalformedHeaderValue);
+            if self.len == 0 {
+                ensure!(headers.len() < NONE as usize, SecureError::TooLarge); self.entries.reserve(headers.len());
+                let res: Result<(), SecureError> = headers.iter().try_for_each(|h| {
+                    let (n, v, known, us) = Self::validate_hdr_span(buf, h)?; self.may_have_underscore |= us;
+                    ensure!(self.buf.len().checked_add(n.len()).and_then(|s| s.checked_add(v.len())).is_some_and(|s| s <= u32::MAX as usize), SecureError::TooLarge);
+                    self.push_validated(known, n, v, false); Ok(()) });
+                if res.is_err() { self.clear(); } return res;
+            } let (mut add_bytes, mut has_us) = (0usize, false); for h in headers {
+                let (n, v, _, us) = Self::validate_hdr_span(buf, h)?; has_us |= us;
                 add_bytes = add_bytes.checked_add(n.len()).and_then(|s| s.checked_add(v.len())).ok_or(SecureError::TooLarge)?; }
             ensure!(self.buf.len().checked_add(add_bytes).is_some_and(|n| n <= u32::MAX as usize) && self.entries.len().checked_add(headers.len()).is_some_and(|n| n < NONE as usize), SecureError::TooLarge);
             self.buf.reserve(add_bytes); self.entries.reserve(headers.len()); self.may_have_underscore |= has_us;
@@ -59,10 +79,11 @@ compact_items! {
         #[doc = "Returns the total number of header entries (including multi-value occurrences)."] #[inline(always)] pub const fn len(&self) -> usize { self.len }
         #[doc = "Returns `true` if this map contains no header entries."] #[inline(always)] pub const fn is_empty(&self) -> bool { self.len == 0 }
         #[inline(always)] pub(crate) const fn may_have_underscore(&self) -> bool { self.may_have_underscore }
+        #[inline(always)] pub(crate) const fn wire_bytes(&self) -> usize { self.wire_bytes }
         #[doc = "Removes all header entries while retaining allocated buffer capacity."] #[inline] pub fn clear(&mut self) {
             if self.len == 0 { return; } self.known.fill((NONE, NONE));
             if self.custom_table.len > 0 { self.custom_table.keys.fill(INTMAP_EMPTY); self.custom_chains.fill((NONE, NONE)); self.custom_table.len = 0; }
-            (self.order, self.free_head, self.len, self.may_have_underscore) = (IntrusiveList::EMPTY, NONE, 0, false); self.entries.clear(); self.buf.clear(); }
+            (self.order, self.free_head, self.len, self.wire_bytes, self.may_have_underscore) = (IntrusiveList::EMPTY, NONE, 0, 0, false); self.entries.clear(); self.buf.clear(); }
         #[inline(always)] fn find_custom_slot(&self, name: &[u8]) -> Option<usize> {
             if self.custom_table.len == 0 { return None; }
             self.custom_table.find_by(hash_name_ci(name, self.custom_table.seed), |slot| self.entries[self.custom_chains[slot].0 as usize].name.as_slice(&self.buf).eq_ignore_ascii_case(name)) }
@@ -84,12 +105,12 @@ compact_items! {
             while cur != NONE {
                 let e = self.entries[cur as usize]; self.order.unlink_links(e.order, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order));
                 (self.entries[cur as usize].order, self.entries[cur as usize].next_same, self.entries[cur as usize].is_head) = (IntrusiveLink::EMPTY, self.free_head, false);
-                (self.free_head, self.len, cur) = (cur, self.len - 1, e.next_same); } }
+                self.wire_bytes -= e.name.len as usize + e.value.len as usize + 4; (self.free_head, self.len, cur) = (cur, self.len - 1, e.next_same); } }
         #[inline] fn alloc_slot(&mut self, name_span: Span, value: &[u8], is_head: bool) -> u32 {
             let voff = self.buf.len() as u32; self.buf.extend_from_slice(value); let value_span = Span { off: voff, len: value.len() as u32 };
             let idx = if self.free_head != NONE { let i = self.free_head; self.free_head = self.entries[i as usize].next_same; let link = self.order.link_tail(i, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order)); self.entries[i as usize] = Slot { name: name_span, value: value_span, order: link, next_same: NONE, is_head }; i }
             else { let i = self.entries.len() as u32; let link = self.order.link_tail(i, &mut self.entries, |es, k| es.get_mut(k as usize).map(|x| &mut x.order)); self.entries.push(Slot { name: name_span, value: value_span, order: link, next_same: NONE, is_head }); i };
-            self.len += 1; idx }
+            self.len += 1; self.wire_bytes += name_span.len as usize + value.len() + 4; idx }
         #[inline] fn alloc_entry(&mut self, name: &[u8], value: &[u8], is_head: bool) -> u32 { self.buf.reserve(name.len() + value.len()); let noff = self.buf.len() as u32; self.buf.extend_from_slice(name); self.alloc_slot(Span { off: noff, len: name.len() as u32 }, value, is_head) }
         fn push_validated(&mut self, known: Option<KnownHeader>, name: &[u8], value: &[u8], replace: bool) -> (bool, u32) {
             if let Some(kh) = known {

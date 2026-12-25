@@ -85,4 +85,64 @@ compact_items! {
         }
         assert!(encode_http1_request_head_map(b"GET", b"/", &us, &cfg.with_strict_no_underscores(false), &mut Vec::new()).is_ok());
     }
+    #[test] fn extend_from_headers_and_map_encode_rollback_atomicity() {
+        let raw = b"Host: ok.example\r\nX-Bad: a\nb\r\n";
+        let ok_hdr = Header { name: Span { off: 0, len: 4 }, value: Span { off: 6, len: 10 } };
+        let bad_hdr = Header { name: Span { off: 18, len: 5 }, value: Span { off: 25, len: 3 } };
+        let mut empty = HeaderMap::new();
+        assert_eq!(empty.extend_from_headers(raw, &[ok_hdr, bad_hdr]), Err(SecureError::MalformedHeaderValue));
+        assert!(empty.is_empty());
+        let mut non_empty = HeaderMap::new();
+        non_empty.insert("X-Keep", "1").unwrap();
+        assert_eq!(non_empty.extend_from_headers(raw, &[ok_hdr, bad_hdr]), Err(SecureError::MalformedHeaderValue));
+        assert_eq!((non_empty.len(), non_empty.get("X-Keep"), non_empty.get("Host")), (1, Some(b"1".as_slice()), None));
+
+        let cfg = SecureConfig::new();
+        let mut prefix_vec = Vec::from(&b"KEEP:"[..]);
+        assert_eq!(encode_http1_request_head_map(b"GET", b"/", &non_empty, &cfg, &mut prefix_vec), Err(Http1EncodeError::Security(SecureError::MissingHost)));
+        assert_eq!(prefix_vec.as_slice(), b"KEEP:");
+        let mut small = [0u8; 16];
+        let mut ssink = SliceSink::new(&mut small);
+        non_empty.insert("Host", "ok.example").unwrap();
+        assert_eq!(encode_http1_request_head_map(b"GET", b"/", &non_empty, &cfg, &mut ssink), Err(Http1EncodeError::BufferTooSmall));
+        assert!(ssink.as_slice().is_empty());
+    }
+    #[test] fn binary_http_to_verified_http1_exact_parity_with_verify() {
+        use marbhttp_header_secure::binary_http::{verify_http1_request_head, write_verified_http1_request, BinaryHttpError};
+        let mut cfg = SecureConfig::new();
+        cfg.max_content_length = 100;
+        let sp = |b: &mut Vec<u8>, s: &[u8]| { let off = b.len() as u32; b.extend_from_slice(s); Span { off, len: s.len() as u32 } };
+        let run_case = |method: &[u8], auth: Option<&[u8]>, path: Option<&[u8]>, hdrs: &[(&[u8], &[u8])], c: &SecureConfig| {
+            let mut buf = Vec::new();
+            let (m, a, p) = (sp(&mut buf, method), auth.map(|x| sp(&mut buf, x)), path.map(|x| sp(&mut buf, x)));
+            let mut host = None;
+            let mut hs = Vec::new();
+            for &(k, v) in hdrs {
+                let (ks, vs) = (sp(&mut buf, k), sp(&mut buf, v));
+                if k.eq_ignore_ascii_case(b"host") { host = Some(vs); }
+                hs.push(Header { name: ks, value: vs });
+            }
+            let mut wire = Vec::new();
+            let res = write_verified_http1_request((m, a, p, host), &hs, &buf, c, &mut wire);
+            (res, wire)
+        };
+        type Case<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>, &'a [(&'a [u8], &'a [u8])]);
+        let cases: &[Case<'_>] = &[
+            (b"GET", Some(b"synth.example:8080"), Some(b"/a?b=1"), &[(&b"accept"[..], &b"*/*"[..])]),
+            (b"POST", Some(b"api.example"), Some(b"/items"), &[(&b"cookie"[..], &b"a=1"[..]), (&b"cookie"[..], &b"b=2"[..]), (&b"host"[..], &b"API.EXAMPLE"[..]), (&b"content-length"[..], &b"42"[..]), (&b"expect"[..], &b"100-continue"[..])]),
+            (b"DELETE", Some(b"ex.test"), Some(b"/x"), &[(&b"host"[..], &b"ex.test"[..]), (&b"content-length"[..], &b"0"[..])]),
+        ];
+        for &(m, a, p, hs) in cases {
+            let (res, wire) = run_case(m, a, p, hs, &cfg);
+            let direct = res.unwrap();
+            let verified = verify_http1_request_head(&wire, &cfg).unwrap();
+            assert_eq!(direct, verified);
+            assert_eq!(direct.host.map(|s| s.as_slice(&wire)), verified.host.map(|s| s.as_slice(&wire)));
+        }
+        assert_eq!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x_bad"[..], &b"1"[..])], &cfg).0, Err(BinaryHttpError::HeaderSecurity(SecureError::UnderscoreInHeaderName)));
+        assert!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x_bad"[..], &b"1"[..])], &cfg.with_strict_no_underscores(false)).0.is_ok());
+        assert_eq!(run_case(b"POST", Some(b"ex.test"), Some(b"/"), &[(&b"content-length"[..], &b"101"[..])], &cfg).0, Err(BinaryHttpError::HeaderSecurity(SecureError::ContentLengthTooLarge)));
+        assert_eq!(run_case(b"PURGE", Some(b"ex.test"), Some(b"/"), &[], &cfg).0, Err(BinaryHttpError::HeaderSecurity(SecureError::UnknownMethod)));
+        assert_eq!(run_case(b"GET", Some(b"ex.test"), Some(b"/"), &[(&b"x-a"[..], &b"1"[..]), (&b"x-b"[..], &b"2"[..])], &cfg.with_max_headers(2)).0, Err(BinaryHttpError::HeaderSecurity(SecureError::TooLarge)));
+    }
 }

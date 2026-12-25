@@ -1023,8 +1023,7 @@ def_items! {
     #[cfg(target_arch = "x86_64")] #[inline(always)] pub(crate) fn scan_pq_tail_sse2(s: &[u8], base_off: u32) -> Option<marbhttp_header_secure::uri::PathAndQuery> {
         let len = s.len(); if len >= 16 { return scan_pq_sse2(s, base_off); } else if len >= 8 {
             let (w0, w1) = (read_le_u64(s, 0), read_le_u64(s, len - 8));
-            let bad = |w: u64| (w | (marbhttp_header_secure::_swar::swar_out8(w | 0x2020_2020_2020_2020, b'a', b'z') & (marbhttp_header_secure::_swar::swar_out8(w, 0x26, 0x3f) | word_has_mask(w | 0x0202_0202_0202_0202, b'>')) & !word_has_mask(w, b'_'))) & 0x8080_8080_8080_8080;
-            if (bad(w0) | bad(w1)) != 0 { return None; } let q0 = word_has_mask(w0, b'?');
+            if (marbhttp_header_secure::uri::_swar_bad_pchar8(w0) | marbhttp_header_secure::uri::_swar_bad_pchar8(w1)) != 0 { return None; } let q0 = word_has_mask(w0, b'?');
             let qp = if q0 != 0 { Some((q0.trailing_zeros() >> 3) as usize) } else { let q1 = word_has_mask(w1, b'?'); (q1 != 0).then(|| len - 8 + ((q1.trailing_zeros() >> 3) as usize)) };
             return Some(marbhttp_header_secure::uri::_make_pq(base_off, len, qp)); }
         let mut qp = None; for (i, &b) in s.iter().enumerate() { if !((b | 0x20).wrapping_sub(b'a') <= 25 || (b.wrapping_sub(0x26) <= 25 && (b | 2) != b'>') || b == b'_') { return None; } else if b == b'?' && qp.is_none() { qp = Some(i); } }
@@ -1045,11 +1044,7 @@ def_items! {
                 (off, shift) = (off + 32, 32); }
             if rb == 0 { scan_ipv6_tail_sse2(ps, start, off, col, bad, shift)? } else { (rb, col, bad) } };
         #[cfg(not(target_feature = "avx2"))] let (rb, col, bad) = scan_ipv6_tail_sse2(ps, start, start, 0, 0, 0)?;
-        let n = rb.trailing_zeros() as usize; if !(2..=39).contains(&n) { return None; }
-        let mask = (1u64 << n) - 1; if (bad & mask) != 0 { return None; } let (c, last) = (col & mask, 1u64 << (n - 1)); let dc = c & (c >> 1);
-        if (c & (c >> 1) & (c >> 2)) != 0 || (dc & dc.wrapping_sub(1)) != 0 || ((c & 1) != 0 && (c & 2) == 0) || ((c & last) != 0 && (c & (last >> 1)) == 0) { return None; }
-        let h = (!c) & mask; let h1 = h & (h >> 1); if (h1 & (h1 >> 2) & (h >> 4)) != 0 { return None; }
-        let g = (h & !(h << 1)).count_ones(); (if dc != 0 { g < 8 } else { g == 8 }).then_some(start + n) }
+        let n = rb.trailing_zeros() as usize; marbhttp_header_secure::uri::_ipv6_masks_valid(n, col, bad).then_some(start + n) }
     #[cfg(target_arch = "x86_64")] #[cold] #[inline(never)] fn parse_port_slow(ps: &[u8], p: usize) -> Option<(Option<u16>, usize)> {
         let (len, mut i, mut acc) = (ps.len(), p + 1, 0u32); let end = len.min(p + 6);
         while i < end { let d = ps[i].wrapping_sub(b'0'); if d > 9 { break; } acc = acc * 10 + d as u32; i += 1; }

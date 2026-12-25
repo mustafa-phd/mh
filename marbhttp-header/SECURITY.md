@@ -61,12 +61,11 @@ Its checklist, each covered by tests in `marbhttp-header/tests/suite.rs`
   only: Normal accepts `DELEXY`, `CONNXXX`, `OPTIxxx`,
   `TRACx`, `PATCx` and extension methods (PROPFIND, PURGE,
   QUERY); Secure rejects all of them with `UnknownMethod`.
-- Path: bytes 33..=126, ASCII-only (`path_valid`, shared
-  by scalar/tight/lazy so the three cannot drift). A high
+- Path: bytes 33..=126, ASCII-only (`path_valid` in `span.rs`,
+  shared across scalar/SIMD/lazy paths so they cannot drift). A high
   byte is `Invalid` wherever it appears, truncated or
   complete, because no continuation byte can make it valid;
-  only a clean ASCII prefix at EOF is `Incomplete` (via
-  the shared `path_truncated_is_invalid`).
+  only a clean ASCII prefix at EOF is `Incomplete`.
 - Header name: tchar only (the token table, same as
   strict). Empty name rejected on every path, including
   the <64-byte fallback.
@@ -191,11 +190,9 @@ directly.
   `buf.len() - hs` and loading past the buffer.
 - No panic on attacker input in the shipped paths.
   Where an invariant is a caller contract on an `unsafe` helper, the
-  code panics on violation instead of silently overreading
-  (`Bytes::advance`, `Bytes::slice_skip`, `Bytes::set_cursor`,
-  `scan::write_header`, and the uninit-header shrink in `lib.rs`).
-  Those asserts should never fire on a correct caller; they exist so
-  a future caller bug cannot become memory unsafety.
+  code checks bounds before entering `unsafe` (in `simd.rs`, `span.rs`,
+  `lazy.rs`, `media.rs`, and the uninit-header shrink in `lib.rs`).
+  Those checks exist so a future caller bug cannot become memory unsafety.
 - Incomplete vs Invalid is preserved: a buffer ending mid-line, or
   with a lone CR at the end, is `Incomplete` (more bytes may arrive),
   not `Invalid` and not a success. A CR not followed by LF inside
@@ -228,9 +225,9 @@ directly.
 - Verdict parity is tested, not assumed: the same corpus
   (chunk boundaries, bad bytes at every offset, truncations,
   header cap) must give the same accept/reject on AVX512,
-  AVX2, SSE4.2, SWAR, and NEON. The x86 tier test
-  (`all_tiers_agree_on_same_corpus`) and the aarch64 test
-  (`neon_tier_agrees_with_swar`) enforce this in-crate; the
+  AVX2, SSE4.2, SWAR, and NEON. The multi-tier SIMD build/test matrix
+  (scalar, x86-64-v2, x86-64-v3, AVX2 without BMI, AVX-512, and aarch64
+  NEON) plus `sec_diff` and `difffuzz` enforce this across tiers; the
   tier functions are `pub(crate)`, so no public API exists to
   force a wrong tier from outside. SVE2 is not available on stable Rust.
 - SWAR value scan: a chunk with no EOL and no bad byte (only TABs,
@@ -447,7 +444,9 @@ The secure entries are `span::parse_request_secure` (for requests) and `span::pa
   (nightly-only intrinsics), not claimed.
 - `#![no_std]` as default: `no_std` is supported across architectures
   via `--no-default-features` (x86_64 runtime CPUID + XCR0, aarch64
-  NEON, and portable SWAR fallback on all other targets), but `std`
+  NEON, and portable SWAR fallback on all other targets), and
+  `--no-default-features --features alloc` enables `HeaderMap`,
+  `encode_http1_*_head_map`, and `uri::*_cow` without `std`, while `std`
   remains the default feature set.
 - A resumable / stateful parser: shipped as `ParseCursor` with
   `parse_request_resume` / `parse_request_secure_resume` and
@@ -456,9 +455,9 @@ The secure entries are `span::parse_request_secure` (for requests) and `span::pa
   SWAR cursor fallback on `Incomplete`). Incomplete re-parse from
   byte 0 remains the behavior of the single-shot entries (see
   "Secure config" above).
-- Unsafe code is isolated to the SIMD/span/lazy/bytes/scan
-  modules, each with `// SAFETY:` comments; the rest of the
-  crate is safe.
+- Unsafe code is isolated to `marbhttp-header/src/{simd,span,lazy,media,lib}.rs`,
+  every `unsafe` block carrying a `// SAFETY:` comment; `marbhttp-header-secure`
+  enforces `#![forbid(unsafe_code)]`.
 
 ## Limits summary
 

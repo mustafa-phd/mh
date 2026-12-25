@@ -50,28 +50,21 @@ compact_items! {
         Ok(Node { id, port }) }
     #[inline] fn parse_node(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
         ensure!(!s.is_empty(), ForwardedError::InvalidNode); if s[0] == b'[' {
-            let close = s.iter().position(|&b| b == b']').ok_or(ForwardedError::InvalidNode)?;
-            let ip = &s[1..close]; ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode); let rest = &s[close + 1..];
-            if rest.is_empty() { return Ok(Node { id: NodeId::Ipv6(ip), port: None }); } ensure!(rest[0] == b':', ForwardedError::InvalidNode);
-            return Ok(Node { id: NodeId::Ipv6(ip), port: Some(parse_node_port(&rest[1..])?) });
+            let close = s.iter().position(|&b| b == b']').ok_or(ForwardedError::InvalidNode)?; let ip = &s[1..close]; ensure!(uri::is_bare_ipv6(ip), ForwardedError::InvalidNode); let rest = &s[close + 1..];
+            return Ok(Node { id: NodeId::Ipv6(ip), port: if rest.is_empty() { None } else { ensure!(rest[0] == b':', ForwardedError::InvalidNode); Some(parse_node_port(&rest[1..])?) } });
         }
-        if s[0].is_ascii_digit() && !s.contains(&b':') && uri::_fast_canonical_ipv4(s) { return Ok(Node { id: NodeId::Ipv4(s), port: None }); }
-        parse_node_ipv4_slow(s) }
+        if s[0].is_ascii_digit() && !s.contains(&b':') && uri::_fast_canonical_ipv4(s) { return Ok(Node { id: NodeId::Ipv4(s), port: None }); } parse_node_ipv4_slow(s) }
     #[inline] fn scan_quoted(s: &[u8], i: usize) -> Result<(&[u8], usize, bool), ForwardedError> {
         let (mut p, mut escaped) = (i + 1, false); while p < s.len() {
             p = scan_clean_quoted(s, p); if p >= s.len() { break; } let b = s[p];
             if b == b'"' { return Ok((&s[i + 1..p], p + 1, escaped)); }
-            if b == b'\\' { p += 1; let &c = s.get(p).ok_or(ForwardedError::InvalidSyntax)?; bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidSyntax); (escaped, p) = (true, p + 1); }
-            else { bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax); p += 1; }
-        } Err(ForwardedError::InvalidSyntax) }
+            else if b == b'\\' { p += 1; let &c = s.get(p).ok_or(ForwardedError::InvalidSyntax)?; bail_if!(is_bad_ascii_qbyte(c), ForwardedError::InvalidSyntax); (escaped, p) = (true, p + 1); }
+            else { bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidSyntax); p += 1; } } Err(ForwardedError::InvalidSyntax) }
     fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ForwardedElement<'a>, Option<&'a [u8]>), ForwardedError> {
-        let mut i = skip_ows(s, 0); if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); } let mut el = ForwardedElement::empty();
-        loop {
-            i = skip_ows(s, i); let ks = i; i = scan_tchar_end(s, i);
-            ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
+        let mut i = skip_ows(s, 0); if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); } let mut el = ForwardedElement::empty(); loop {
+            i = skip_ows(s, i); let ks = i; i = scan_tchar_end(s, i); ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
             let key = &s[ks..i]; i += 1; ensure!(i < s.len(), ForwardedError::InvalidSyntax);
-            let (val, had_esc) = if s[i] == b'"' { let (inner, next, esc) = scan_quoted(s, i)?; i = next; (inner, esc) }
-            else { let vs = i; i = scan_tchar_end(s, i); ensure!(i > vs, ForwardedError::InvalidSyntax); (&s[vs..i], false) };
+            let (val, had_esc) = if s[i] == b'"' { let (inner, next, esc) = scan_quoted(s, i)?; i = next; (inner, esc) } else { let vs = i; i = scan_tchar_end(s, i); ensure!(i > vs, ForwardedError::InvalidSyntax); (&s[vs..i], false) };
             match (key.len(), key[0] | 0x20) {
                 (2, b'b') if (key[1] | 0x20) == b'y' => { bail_if!(el.by.is_some() || had_esc, ForwardedError::InvalidSyntax); el.by = Some(parse_node(val)?); }
                 (3, b'f') if (key[1] | 0x20) == b'o' && (key[2] | 0x20) == b'r' => { bail_if!(el.for_node.is_some() || had_esc, ForwardedError::InvalidSyntax); el.for_node = Some(parse_node(val)?); }
@@ -79,8 +72,7 @@ compact_items! {
                 (5, b'p') if eq_ascii_4(key, 0, b"prot") && (key[4] | 0x20) == b'o' => { bail_if!(el.proto.is_some() || had_esc, ForwardedError::InvalidSyntax); ensure!(uri::scheme_valid(val), ForwardedError::InvalidProto); el.proto = Some(val); }
                 _ => { ensure!(el.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions); if had_esc { el.raw_ext_mask |= 1u8 << el.extension_count; } el.extensions[el.extension_count] = (key, val); el.extension_count += 1; }
             } i = skip_ows(s, i); if i == s.len() { return Ok((el, None)); }
-            if allow_comma && s[i] == b',' { return Ok((el, Some(&s[i + 1..]))); }
-            ensure!(s[i] == b';', ForwardedError::InvalidSyntax); i += 1; ensure!(i < s.len(), ForwardedError::InvalidSyntax); } }
+            if allow_comma && s[i] == b',' { return Ok((el, Some(&s[i + 1..]))); } ensure!(s[i] == b';', ForwardedError::InvalidSyntax); i += 1; ensure!(i < s.len(), ForwardedError::InvalidSyntax); } }
     impl<'a> ForwardedElement<'a> {
         #[doc = "Creates an empty [`ForwardedElement`] for builder-style construction before encoding."] #[inline] pub const fn empty() -> Self { Self { by: None, for_node: None, host: None, proto: None, extensions: [(b"", b""); MAX_FORWARDED_EXTENSIONS], extension_count: 0, raw_ext_mask: 0 } }
         #[doc = "Returns the slice of parsed extension `(key, value)` pairs."] #[inline] pub fn extensions(&self) -> &[(&'a [u8], &'a [u8])] { &self.extensions[..self.extension_count] }
@@ -126,14 +118,11 @@ compact_items! {
     #[doc = "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]."] #[inline] pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> { ForwardedIter(StreamCursor::new(input)) }
     #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."] #[inline] pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, parse_forwarded, |s| { hop.encode(s)?; Ok(()) }) }
     #[inline(always)] fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
-        let mut i = s.len(); while i >= 8 {
-            i -= 8; let m = _swar::word_has_mask(read_le_u64(s, i), delim);
-            if m != 0 { let p = i + 7 - (m.leading_zeros() >> 3) as usize; return (&s[p + 1..], Some(&s[..p])); }
-        } while i > 0 { i -= 1; if s[i] == delim { return (&s[i + 1..], Some(&s[..i])); } } (s, None) }
+        let mut i = s.len(); while i >= 8 { i -= 8; let m = _swar::word_has_mask(read_le_u64(s, i), delim); if m != 0 { let p = i + 7 - (m.leading_zeros() >> 3) as usize; return (&s[p + 1..], Some(&s[..p])); } }
+        while i > 0 { i -= 1; if s[i] == delim { return (&s[i + 1..], Some(&s[..i])); } } (s, None) }
     #[inline] fn is_valid_xff_ip(s: &[u8]) -> bool {
-        if s.len() < 2 { return false; }
-        if s[0] == b'[' { return s.len() >= 4 && s[s.len() - 1] == b']' && uri::is_bare_ipv6(&s[1..s.len() - 1]); }
-        if s[..s.len().min(5)].contains(&b':') { uri::is_bare_ipv6(s) } else { uri::_fast_canonical_ipv4(s) } }
+        if s.len() < 2 { false } else if s[0] == b'[' { s.len() >= 4 && s[s.len() - 1] == b']' && uri::is_bare_ipv6(&s[1..s.len() - 1]) }
+        else if s[..s.len().min(5)].contains(&b':') { uri::is_bare_ipv6(s) } else { uri::_fast_canonical_ipv4(s) } }
     impl<'a> Iterator for XForwardedForIter<'a> { type Item = Result<&'a [u8], ForwardedError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(Some(ForwardedError::Empty), |r| { let (seg, nx) = split_byte_swar(r, b','); let ip = trim_ows(seg); ensure!(is_valid_xff_ip(ip), ForwardedError::InvalidNode); Ok((ip, nx)) }) } }
     impl core::iter::FusedIterator for XForwardedForIter<'_> {}
     #[doc = "Parses an `X-Forwarded-For` header value into a zero-copy iterator of validated IP hops."] #[inline] pub const fn parse_x_forwarded_for(input: &[u8]) -> XForwardedForIter<'_> { XForwardedForIter(StreamCursor::new(input)) }
@@ -150,43 +139,32 @@ compact_items! {
         let span = Span { off: u32::try_from(start).map_err(|_| ForwardedError::InvalidHost)?, len: u32::try_from(s.len()).map_err(|_| ForwardedError::InvalidHost)? }; uri::parse_authority(input, span).map_err(|_| ForwardedError::InvalidHost) }
     #[doc = "Transactionally encodes a validated `X-Forwarded-Host` authority into `out`."] #[inline] pub fn encode_x_forwarded_host<S: ByteSink + ?Sized>(host: &[u8], out: &mut S) -> Result<usize, ForwardedError> { let s = trim_ows(host); parse_x_forwarded_host(s)?; write_atomic(out, |o| Ok(o.try_extend_from_slice(s)?)) }
     #[inline(always)] fn scan_clean_comment(s: &[u8], mut i: usize) -> usize {
-        while i + 8 <= s.len() {
-            let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'(') | _swar::word_has_mask(w, b')') | _swar::word_has_mask(w, b'\\');
-            if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8;
-        } while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || matches!(b, b'(' | b')' | b'\\') { break; } i += 1; } i }
+        while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'(') | _swar::word_has_mask(w, b')') | _swar::word_has_mask(w, b'\\'); if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8; }
+        while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || matches!(b, b'(' | b')' | b'\\') { break; } i += 1; } i }
     fn scan_comment(s: &[u8], start: usize) -> Result<usize, ForwardedError> {
         ensure!(s.get(start) == Some(&b'('), ForwardedError::InvalidVia); let (mut i, mut depth) = (start + 1, 1usize); while i < s.len() && depth > 0 {
             i = scan_clean_comment(s, i); if i >= s.len() { break; }
             let b = s[i]; if b == b'\\' { i += 1; bail_if!(is_bad_ascii_qbyte(*s.get(i).ok_or(ForwardedError::InvalidVia)?), ForwardedError::InvalidVia); }
-            else if b == b'(' { depth += 1; ensure!(depth <= 8, ForwardedError::InvalidVia); } else if b == b')' { depth -= 1; }
-            else { bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidVia); } i += 1;
+            else if b == b'(' { depth += 1; ensure!(depth <= 8, ForwardedError::InvalidVia); } else if b == b')' { depth -= 1; } else { bail_if!(is_bad_ascii_qbyte(b), ForwardedError::InvalidVia); } i += 1;
         } ensure!(depth == 0, ForwardedError::InvalidVia); Ok(i) }
     fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Option<&'a [u8]>), ForwardedError> {
-        let mut i = skip_ows(s, 0); if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); } let p_start = i;
-        i = scan_tchar_end(s, i); ensure!(i > p_start, ForwardedError::InvalidVia);
-        let (protocol_name, protocol_version) = if i < s.len() && s[i] == b'/' {
-            let pn = &s[p_start..i]; i += 1; let pv_start = i; i = scan_tchar_end(s, i);
-            ensure!(i > pv_start, ForwardedError::InvalidVia); (Some(pn), &s[pv_start..i])
-        } else { (None, &s[p_start..i]) }; let ws_start = i; i = skip_ows(s, i); ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia);
-        let (rb_start, mut all_tchar) = (i, true);
+        let mut i = skip_ows(s, 0); if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); }
+        let p_start = i; i = scan_tchar_end(s, i); ensure!(i > p_start, ForwardedError::InvalidVia);
+        let (protocol_name, protocol_version) = if i < s.len() && s[i] == b'/' { let pn = &s[p_start..i]; i += 1; let pv_start = i; i = scan_tchar_end(s, i); ensure!(i > pv_start, ForwardedError::InvalidVia); (Some(pn), &s[pv_start..i]) } else { (None, &s[p_start..i]) };
+        let ws_start = i; i = skip_ows(s, i); ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia); let (rb_start, mut all_tchar) = (i, true);
         while i < s.len() { let b = s[i]; if matches!(b, b' ' | b'\t') || (allow_comma && b == b',') { break; } all_tchar &= TE_TOKEN_CHARS[b as usize]; i += 1; }
-        let received_by = &s[rb_start..i]; ensure!(!received_by.is_empty() && (all_tchar || is_valid_host(received_by)), ForwardedError::InvalidVia);
-        i = skip_ows(s, i);
+        let received_by = &s[rb_start..i]; ensure!(!received_by.is_empty() && (all_tchar || is_valid_host(received_by)), ForwardedError::InvalidVia); i = skip_ows(s, i);
         let comment = if i < s.len() && !(allow_comma && s[i] == b',') { let end = scan_comment(s, i)?; let c = Some(&s[i..end]); i = skip_ows(s, end); c } else { None };
-        if i == s.len() { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, None)); }
-        if allow_comma && s[i] == b',' { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, Some(&s[i + 1..]))); }
-        Err(ForwardedError::InvalidVia) }
+        let hop = ViaHop { protocol_name, protocol_version, received_by, comment };
+        if i == s.len() { Ok((hop, None)) } else if allow_comma && s[i] == b',' { Ok((hop, Some(&s[i + 1..]))) } else { Err(ForwardedError::InvalidVia) } }
     impl<'a> ViaHop<'a> {
         #[doc = "Parses a single RFC 9110 §7.6.3 `Via` hop (`[proto/]version received-by [comment]`)."] #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_via_step(raw, false).map(|(hop, _)| hop) }
         #[doc = "Transactionally encodes this [`ViaHop`] into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
             write_atomic(out, |s| {
                 if let Some(pn) = self.protocol_name { ensure!(is_tchar(pn), ForwardedError::InvalidVia); s.try_extend_from_slice(pn)?; s.try_push(b'/')?; }
                 ensure!(is_tchar(self.protocol_version), ForwardedError::InvalidVia); s.try_extend_from_slice(self.protocol_version)?; s.try_push(b' ')?;
-                ensure!(is_tchar(self.received_by) || is_valid_host(self.received_by), ForwardedError::InvalidVia);
-                s.try_extend_from_slice(self.received_by)?;
-                if let Some(c) = self.comment { ensure!(scan_comment(c, 0)? == c.len(), ForwardedError::InvalidVia); s.try_push(b' ')?; s.try_extend_from_slice(c)?; }
-                Ok(())
-            }) } }
+                ensure!(is_tchar(self.received_by) || is_valid_host(self.received_by), ForwardedError::InvalidVia); s.try_extend_from_slice(self.received_by)?;
+                if let Some(c) = self.comment { ensure!(scan_comment(c, 0)? == c.len(), ForwardedError::InvalidVia); s.try_push(b' ')?; s.try_extend_from_slice(c)?; } Ok(()) }) } }
     impl<'a> Iterator for ViaIter<'a> { type Item = Result<ViaHop<'a>, ForwardedError>; #[inline] fn next(&mut self) -> Option<Self::Item> { self.0.step(Some(ForwardedError::Empty), |r| parse_via_step(r, true)) } }
     impl core::iter::FusedIterator for ViaIter<'_> {}
     #[doc = "Parses an RFC 9110 §7.6.3 `Via` header value into a zero-copy [`ViaIter`]."] #[inline] pub const fn parse_via(input: &[u8]) -> ViaIter<'_> { ViaIter(StreamCursor::new(input)) }

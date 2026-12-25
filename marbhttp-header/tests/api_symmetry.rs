@@ -46,15 +46,28 @@ fn uri_module_reexports_match_header_secure() {
     assert_eq!(n, b"/a/c");
 
     let _dec: uri::Decoded<'_> = uri::Decoded::Borrowed(b"/ok");
+    let mut sbuf = [0u8; 64];
+    let mut ssink = SliceSink::new(&mut sbuf);
+    assert_eq!(uri::percent_decode_to_sink(b"hi%21", &mut ssink).unwrap(), uri::Decoded::Written(3));
+    assert_eq!(ssink.as_slice(), b"hi!");
+    let mut nbuf = [0u8; 64];
+    let mut nsink = SliceSink::new(&mut nbuf);
+    assert_eq!(uri::normalize_path_to_sink(b"/a/b/../c", &mut nsink).unwrap(), uri::Decoded::Written(4));
+    assert_eq!(nsink.as_slice(), b"/a/c");
     let err: uri::UriNormalizeError = uri::normalize_path_slice(b"/../secret", &mut out2).unwrap_err();
     assert_eq!(err, uri::UriNormalizeError::PathTraversal);
 
-    #[cfg(feature = "std")]
+    #[cfg(feature = "alloc")]
     {
         assert_eq!(uri::percent_decode_cow(b"a%2Fb").unwrap().as_ref(), b"a/b");
         assert_eq!(uri::normalize_path_cow(b"/x/./y").unwrap().as_ref(), b"/x/y");
         let mut hm = marbhttp_header::HeaderMap::new();
         hm.insert("Host", "example.com").unwrap();
         assert_eq!(hm.get("host"), Some(b"example.com".as_slice()));
+        let cfg = marbhttp_header::span::SecureConfig::new();
+        let mut rbuf = [0u8; 128];
+        let mut rsink = SliceSink::new(&mut rbuf);
+        let n = marbhttp_header::encode_http1_request_head_map(b"GET", b"/", &hm, &cfg, &mut rsink).unwrap();
+        assert_eq!(&rsink.as_slice()[..n], b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
     }
 }

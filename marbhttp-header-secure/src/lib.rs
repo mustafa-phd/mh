@@ -150,61 +150,44 @@ pub mod _swar {
 }
 compact_items! {
     #[inline(always)] pub(crate) fn read_le_u16(s: &[u8], off: usize) -> u16 { u16::from_le_bytes(s[off..off + 2].try_into().unwrap()) }
-    #[inline(always)] pub(crate) fn read_le_u32(s: &[u8], off: usize) -> u32 { u32::from_le_bytes(s[off..off + 4].try_into().unwrap()) }
-    #[inline(always)] pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 { u64::from_le_bytes(s[off..off + 8].try_into().unwrap()) }
-    #[inline(always)] pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] { s[off..off + 16].try_into().unwrap() }
+    #[inline(always)] pub(crate) fn read_le_u32(s: &[u8], off: usize) -> u32 { u32::from_le_bytes(s[off..off + 4].try_into().unwrap()) } #[inline(always)] pub(crate) fn read_le_u64(s: &[u8], off: usize) -> u64 { u64::from_le_bytes(s[off..off + 8].try_into().unwrap()) }
+    #[inline(always)] pub(crate) fn chunk16(s: &[u8], off: usize) -> &[u8; 16] { s[off..off + 16].try_into().unwrap() } #[inline(always)] pub(crate) fn is_nonzero16(a: [u8; 16]) -> bool { u128::from_ne_bytes(a) != 0 }
     #[inline(always)] pub(crate) fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] { let mut r = [0u8; 16]; for i in 0..16 { r[i] = a[i] | b[i]; } r }
-    #[inline(always)] pub(crate) fn is_nonzero16(a: [u8; 16]) -> bool { u128::from_ne_bytes(a) != 0 }
     #[inline(always)] pub(crate) fn masked_nonzero16(a: [u8; 16], len: usize) -> bool { let (mask, mut r) = (LEN_MASK[len], [0u8; 16]); for i in 0..16 { r[i] = a[i] & mask[i]; } is_nonzero16(r) }
-    #[inline(always)] pub(crate) fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { (read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4) }
-    #[inline(always)] pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool { s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b) }
-    #[inline(always)] pub(crate) fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { (read_le_u64(s, off) | _swar::LOWER) == _swar::pack8(lower8, 0) }
-    #[inline(always)] pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool { eq_ascii_4(s, off, b"host") }
+    #[inline(always)] pub(crate) fn eq_ascii_4(s: &[u8], off: usize, lower4: &[u8; 4]) -> bool { (read_le_u32(s, off) | 0x2020_2020) == u32::from_le_bytes(*lower4) } #[inline(always)] pub(crate) fn eq_ascii_7(s: &[u8], a: &[u8; 4], b: &[u8; 4]) -> bool { s.len() == 7 && eq_ascii_4(s, 0, a) && eq_ascii_4(s, 3, b) }
+    #[inline(always)] pub(crate) fn eq_ascii_8(s: &[u8], off: usize, lower8: &[u8; 8]) -> bool { (read_le_u64(s, off) | _swar::LOWER) == _swar::pack8(lower8, 0) } #[inline(always)] pub(crate) fn is_host_name_4(s: &[u8], off: usize) -> bool { eq_ascii_4(s, off, b"host") }
     #[inline(always)] pub(crate) fn is_connection_name_10(s: &[u8], off: usize) -> bool { eq_ascii_8(s, off, b"connecti") && (read_le_u16(s, off + 8) | 0x2020) == u16::from_le_bytes(*b"on") }
     #[doc = "The RFC 9110 tchar table, used for header-name validation."] pub const TE_TOKEN_CHARS: [bool; 256] = { let (mut t, mut i) = ([false; 256], 0usize); while i < 256 { (t[i], i) = (matches!(i as u8, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'), i + 1); } t };
     #[doc = "Shared RFC 9110 tchar lookup table alias for sibling crates."] #[doc(hidden)] pub const TOKEN_MAP: [bool; 256] = TE_TOKEN_CHARS;
-    #[doc = "Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."] #[doc(hidden)] pub const HEX_LUT: [u8; 256] = {
-        let (mut t, mut i) = ([0xFFu8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF }, i + 1); } t };
-    pub(crate) const PCHAR_LUT: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 {
-        (t[i], i) = (match i as u8 { b'%' => 3, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2, _ => 0 }, i + 1);
-    } t };
-    pub(crate) const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t };
-    pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
-    #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i }
-    #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) }
-    #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } i }
+    #[doc = "Shared ASCII hexadecimal nibble lookup table (`0..=15`, or `0xFF` for non-hex bytes)."] #[doc(hidden)] pub const HEX_LUT: [u8; 256] = { let (mut t, mut i) = ([0xFFu8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'0'..=b'9' => i as u8 - b'0', b'a'..=b'f' => i as u8 - b'a' + 10, b'A'..=b'F' => i as u8 - b'A' + 10, _ => 0xFF }, i + 1); } t };
+    pub(crate) const PCHAR_LUT: [u8; 256] = { let (mut t, mut i) = ([0u8; 256], 0usize); while i < 256 { (t[i], i) = (match i as u8 { b'%' => 3, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' | b'/' | b'?' => 1, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | b'[' | b']' => 2, _ => 0 }, i + 1); } t };
+    pub(crate) const LEN_MASK: [[u8; 16]; 17] = { let (mut t, mut l) = ([[0u8; 16]; 17], 0usize); while l <= 16 { let mut i = 0; while i < l { t[l][i] = 0xff; i += 1; } l += 1; } t }; pub(crate) const SEC_FIRST_BYTE: [u8; 18] = [0, 0, 0, 0, b'h', 0, b'e', b'u', 0, 0, b'c', 0, 0, 0, b'c', 0, 0, b't'];
+    #[inline(always)] pub(crate) fn skip_ows(s: &[u8], mut i: usize) -> usize { while i < s.len() && matches!(s[i], b' ' | b'\t') { i += 1; } i } #[inline(always)] pub(crate) fn is_tchar(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) } #[inline(always)] pub(crate) fn scan_tchar_end(s: &[u8], mut i: usize) -> usize { while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } i }
     #[inline(always)] pub(crate) fn walk_quoted_pairs<E: Copy>(raw: &[u8], bad: impl Fn(u8) -> bool, ctl_err: E, syn_err: E, mut f: impl FnMut(u8) -> Result<(), E>) -> Result<(), E> {
         let mut i = 0usize; while i < raw.len() {
             let b = raw[i]; bail_if!(bad(b), ctl_err);
             let ch = if b == b'\\' { i += 1; let &c = raw.get(i).ok_or(syn_err)?; bail_if!(bad(c), ctl_err); c } else { bail_if!(b == b'"', syn_err); b };
-            f(ch)?; i += 1;
-        } Ok(()) }
+            f(ch)?; i += 1; } Ok(()) }
     #[inline(always)] fn write_dec_sink<S: ByteSink + ?Sized>(mut u: u64, neg: bool, out: &mut S) -> Result<(), SinkOverflow> {
         let (mut buf, mut i) = ([0u8; 21], 21usize); loop { i -= 1; buf[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
-        if neg { i -= 1; buf[i] = b'-'; }
-        out.try_extend_from_slice(&buf[i..]) }
-    #[inline(always)] pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v, false, out) }
-    #[inline(always)] pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v.unsigned_abs(), v < 0, out) }
+        if neg { i -= 1; buf[i] = b'-'; } out.try_extend_from_slice(&buf[i..]) }
+    #[inline(always)] pub(crate) fn write_u64_sink<S: ByteSink + ?Sized>(v: u64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v, false, out) } #[inline(always)] pub(crate) fn write_i64_sink<S: ByteSink + ?Sized>(v: i64, out: &mut S) -> Result<(), SinkOverflow> { write_dec_sink(v.unsigned_abs(), v < 0, out) }
     #[inline(always)] pub(crate) fn byte_mask_16(c: &[u8; 16], target: u8) -> u16 { let mut m = 0u16; for (i, &b) in c.iter().enumerate() { m |= u16::from(b == target) << i; } m }
     #[inline(always)] pub(crate) fn scan_all_16(s: &[u8], f: impl Fn(&[u8; 16]) -> [u8; 16]) -> bool {
         let ((chunks, rem), mut acc) = (s.as_chunks::<16>(), [0u8; 16]); for c in chunks { acc = or16(acc, f(c)); }
         if !rem.is_empty() { acc = or16(acc, f(chunk16(s, s.len() - 16))); } !is_nonzero16(acc) }
     #[inline(always)] pub(crate) fn scan_clean_quoted(s: &[u8], mut i: usize) -> usize {
-        while i + 8 <= s.len() {
-            let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\');
-            if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8;
-        } while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; } i }
+        while i + 8 <= s.len() { let w = read_le_u64(s, i); let m = swar_bad_vchar8(w) | _swar::word_has_mask(w, b'"') | _swar::word_has_mask(w, b'\\'); if m != 0 { return i + (m.trailing_zeros() >> 3) as usize; } i += 8; }
+        while i < s.len() { let b = s[i]; if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' { break; } i += 1; } i }
     #[derive(Clone, Debug)] pub(crate) struct StreamCursor<'a> { pub rest: &'a [u8], pub started: bool, pub done: bool }
     impl<'a> StreamCursor<'a> {
         #[inline(always)] pub const fn new(rest: &'a [u8]) -> Self { Self { rest, started: false, done: false } }
         #[inline(always)] pub fn step<T, E>(&mut self, empty_err: Option<E>, f: impl FnOnce(&'a [u8]) -> Result<(T, Option<&'a [u8]>), E>) -> Option<Result<T, E>> {
             if self.done { return None; }
             if !self.started { self.started = true; self.rest = trim_ows(self.rest); if self.rest.is_empty() { self.done = true; return empty_err.map(Err); } }
-            match f(self.rest) { Ok((v, nx)) => { match nx { Some(r) => self.rest = r, None => self.done = true } Some(Ok(v)) } Err(e) => { self.done = true; Some(Err(e)) } }
-        } }
+            match f(self.rest) { Ok((v, nx)) => { match nx { Some(r) => self.rest = r, None => self.done = true } Some(Ok(v)) } Err(e) => { self.done = true; Some(Err(e)) } } } }
     #[inline(always)] pub(crate) fn split_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
-        let mut i = 0usize;
-        while i + 8 <= s.len() { let m = _swar::word_has_mask(read_le_u64(s, i), delim); if m != 0 { let p = i + (m.trailing_zeros() >> 3) as usize; return (&s[..p], Some(&s[p + 1..])); } i += 8; }
+        let mut i = 0usize; while i + 8 <= s.len() { let m = _swar::word_has_mask(read_le_u64(s, i), delim); if m != 0 { let p = i + (m.trailing_zeros() >> 3) as usize; return (&s[..p], Some(&s[p + 1..])); } i += 8; }
         while i < s.len() { if s[i] == delim { return (&s[..i], Some(&s[i + 1..])); } i += 1; } (s, None) }
     #[inline(always)] pub(crate) const fn is_ctl_byte(b: u8) -> bool { (b < 0x20 && b != b'\t') || b == 0x7f }
     #[inline(always)] pub(crate) const fn swar_out8(w: u64, lo: u8, hi: u8) -> u64 { const B: u64 = 0x0101_0101_0101_0101; !((w | 0x8080_8080_8080_8080).wrapping_sub(lo as u64 * B)) | w.wrapping_add((127 - hi) as u64 * B) }
@@ -259,15 +242,11 @@ compact_items! {
     #[inline(always)] pub(crate) fn host_alpha_fast(v: &[u8]) -> bool {
         let l = v.len(); if !(8..=31).contains(&l) || v[0] == b'.' || v[l - 1] == b'.' { return false; }
         if l < 16 {
-            let (w0, w1) = (read_le_u64(v, 0), read_le_u64(v, l - 8));
-            let bad = |w: u64| (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080;
-            if (bad(w0) | bad(w1)) != 0 { return false; } let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.'));
-            return ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) == 0;
-        } let (c0, c1, mut bad) = (chunk16(v, 0), chunk16(v, l - 16), [0u8; 16]); for i in 0..16 {
-            let (a, b) = (c0[i], c1[i]);
-            bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1)) | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1));
-        } if is_nonzero16(bad) { return false; }
-        let (m0, m1) = (byte_mask_16(c0, b'.'), byte_mask_16(c1, b'.')); ((m0 & (m0 >> 1)) | (m1 & (m1 >> 1))) == 0 }
+            let (w0, w1, bad) = (read_le_u64(v, 0), read_le_u64(v, l - 8), |w: u64| (w | (swar_out8(w | _swar::LOWER, b'a', b'z') & swar_out8(w, b'-', b'.'))) & 0x8080_8080_8080_8080);
+            if (bad(w0) | bad(w1)) != 0 { return false; } let (d0, d1) = (_swar::word_has_mask(w0, b'.'), _swar::word_has_mask(w1, b'.')); return ((d0 & (d0 >> 8)) | (d1 & (d1 >> 8))) == 0;
+        } let (c0, c1, mut bad) = (chunk16(v, 0), chunk16(v, l - 16), [0u8; 16]);
+        for i in 0..16 { let (a, b) = (c0[i], c1[i]); bad[i] = (a | 0x20).wrapping_sub(b'a').saturating_sub(25).min(a.wrapping_sub(b'-').saturating_sub(1)) | (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'-').saturating_sub(1)); }
+        if is_nonzero16(bad) { return false; } let (m0, m1) = (byte_mask_16(c0, b'.'), byte_mask_16(c1, b'.')); ((m0 & (m0 >> 1)) | (m1 & (m1 >> 1))) == 0 }
     #[doc = "Validates a `Host` value (`host[:port]` or `[IPv6][:port]`) per RFC 3986 §3.2.3."] #[inline(always)] pub fn host_valid(value: &[u8]) -> bool { (!value.is_empty() && !value[value.len() - 1].is_ascii_digit() && host_alpha_fast(value)) || uri::host_valid_impl(value) }
     #[inline] pub(crate) fn te_list_line(value: &[u8]) -> Option<bool> {
         let (mut last, mut cnt) = (b"".as_slice(), 0usize); let ok = !value.is_empty() && value.split(|&b| b == b',').all(|p| {

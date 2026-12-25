@@ -139,27 +139,14 @@ compact_items! {
         pub(crate) fn apply_cold(&mut self, nb: &[u8], vb: &[u8], vs: Span, ver: u8, (us, kind): (bool, NameKind)) -> Result<(), SecureError> {
             use {NameKind::*, SecureError::*}; if us { reject_if_forbidden_underscore(nb, (self.flags & FS_NO_US) != 0)?; } match kind {
                 Host if (self.flags & FS_RESP) == 0 => { ensure!((self.flags & FS_HOST) == 0, DuplicateHost); self.flags |= FS_HOST; ensure!(host_valid(vb), MalformedHost); self.host_span = vs; }
-                Expect if (self.flags & FS_RESP) == 0 => { if vb.eq_ignore_ascii_case(b"100-continue") { self.flags |= FS_EXPECT_100; } } Connection => {
-                    for p in vb.split(|&c| c == b',') {
-                        let t = trim_slice_slow(p, 0).0;
-                        ensure!(!(t.eq_ignore_ascii_case(b"host") || t.eq_ignore_ascii_case(b"content-length") || t.eq_ignore_ascii_case(b"transfer-encoding")), ConnectionListsFramingHeader);
-                        self.flags |= match_conn_fast(t); }
-                } Upgrade => {
-                    if (self.flags & FS_UPG) == 0 { (self.flags, self.upgrade_span) = (self.flags | FS_UPG, vs); }
-                    if vb.split(|&b| b == b',').any(|p| trim_slice_slow(p, 0).0.eq_ignore_ascii_case(b"h2c")) { self.flags |= FS_H2C; }
-                } Http2Settings => self.flags |= FS_H2,
-                ContentLength => {
-                    ensure!((self.flags & FS_CL) == 0, DuplicateContentLength); self.flags |= FS_CL;
-                    let cl = parse_content_length(vb).ok_or(MalformedContentLength)?; ensure!(cl <= self.max_cl, ContentLengthTooLarge); self.cl_value = cl;
-                } TransferEncoding => {
-                    if (self.flags & FS_TE_LIST) == 0 {
-                        ensure!((self.flags & FS_TE) == 0, DuplicateTransferEncoding); self.flags |= FS_TE;
-                        ensure!(ver != 0 && vb.eq_ignore_ascii_case(b"chunked"), MalformedTransferEncoding); self.flags |= FS_CHUNK;
-                    } else {
-                        self.flags |= FS_TE; ensure!(ver != 0 && (self.flags & FS_CHUNK) == 0, MalformedTransferEncoding);
-                        if te_list_line(vb).ok_or(MalformedTransferEncoding)? { self.flags |= FS_CHUNK; } }
-                } Host | Expect | Other => {}
-            } Ok(()) }
+                Expect if (self.flags & FS_RESP) == 0 => { if vb.eq_ignore_ascii_case(b"100-continue") { self.flags |= FS_EXPECT_100; } }
+                Connection => for p in vb.split(|&c| c == b',') { let t = trim_slice_slow(p, 0).0; ensure!(!(t.eq_ignore_ascii_case(b"host") || t.eq_ignore_ascii_case(b"content-length") || t.eq_ignore_ascii_case(b"transfer-encoding")), ConnectionListsFramingHeader); self.flags |= match_conn_fast(t); }
+                Upgrade => { if (self.flags & FS_UPG) == 0 { (self.flags, self.upgrade_span) = (self.flags | FS_UPG, vs); } self.flags |= u32::from(vb.split(|&b| b == b',').any(|p| trim_slice_slow(p, 0).0.eq_ignore_ascii_case(b"h2c"))) * FS_H2C; }
+                Http2Settings => self.flags |= FS_H2,
+                ContentLength => { ensure!((self.flags & FS_CL) == 0, DuplicateContentLength); self.flags |= FS_CL; let cl = parse_content_length(vb).ok_or(MalformedContentLength)?; ensure!(cl <= self.max_cl, ContentLengthTooLarge); self.cl_value = cl; }
+                TransferEncoding => if (self.flags & FS_TE_LIST) == 0 { ensure!((self.flags & FS_TE) == 0, DuplicateTransferEncoding); self.flags |= FS_TE; ensure!(ver != 0 && vb.eq_ignore_ascii_case(b"chunked"), MalformedTransferEncoding); self.flags |= FS_CHUNK; }
+                    else { self.flags |= FS_TE; ensure!(ver != 0 && (self.flags & FS_CHUNK) == 0, MalformedTransferEncoding); if te_list_line(vb).ok_or(MalformedTransferEncoding)? { self.flags |= FS_CHUNK; } }
+                Host | Expect | Other => {} } Ok(()) }
         /// Finalizes framing rules and returns `SecureMetadata`.
         #[inline(always)]
         pub fn finish(&self, buf: &[u8], method: Option<Span>, path: Option<Span>, ver: u8, status: Option<u16>) -> Result<SecureMetadata, SecureError> {
@@ -186,17 +173,13 @@ compact_items! {
         if let Some(last) = hs.last() { let j = last.value.off as usize + last.value.len as usize; crlf_bad |= j + 4 > buf.len() || read_le_u32(buf, j) != u32::from_le_bytes(*b"\r\n\r\n"); }
         if crlf_bad && let Err(e) = check_eols_slow(buf, &hs[checked_up_to..], hs.last()) { return fr.fail(buf, e); } Ok(()) }
     #[cold] #[inline(never)] fn check_head_crlf(buf: &[u8], hs: &[Header], method: Option<Span>, path: Option<Span>) -> Result<(), SecureError> {
-        use SecureError::*;
-        let lead = |p: &[u8]| !p.iter().enumerate().any(|(i, &b)| (b == b'\n' && p.get(i.wrapping_sub(1)) != Some(&b'\r')) || (b == b'\r' && p.get(i + 1) != Some(&b'\n')));
+        use SecureError::*; let lead = |p: &[u8]| !p.iter().enumerate().any(|(i, &b)| (b == b'\n' && p.get(i.wrapping_sub(1)) != Some(&b'\r')) || (b == b'\r' && p.get(i + 1) != Some(&b'\n')));
         if let Some(ms) = method { let mo = ms.off as usize; ensure!(mo <= buf.len(), Parse(ParseError::Invalid)); ensure!(mo == 0 || lead(&buf[..mo]), BareLineEnding); }
         if let Some(first) = hs.first() {
             let no = first.name.off as usize; ensure!(no <= buf.len(), Parse(ParseError::Invalid));
             let bare = no > 0 && buf.get(no.wrapping_sub(2)..no) != Some(b"\r\n") && matches!(buf[no - 1], b'\n' | b'\r');
-            ensure!(!bare && (method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r')) || lead(&buf[..no])), BareLineEnding);
-        } else {
-            let st = match path.or(method) { Some(p) => (p.off as usize).checked_add(p.len as usize).filter(|&e| e <= buf.len()).ok_or(Parse(ParseError::Invalid))?, None => 0 };
-            let d = buf[st..].iter().position(|&b| b == b'\r' || b == b'\n').ok_or(BareLineEnding)?; return check_eol_slow(buf, st + d, true);
-        } Ok(()) }
+            ensure!(!bare && (method.is_some() || !matches!(buf.first(), Some(b'\n' | b'\r')) || lead(&buf[..no])), BareLineEnding); Ok(())
+        } else { let st = match path.or(method) { Some(p) => (p.off as usize).checked_add(p.len as usize).filter(|&e| e <= buf.len()).ok_or(Parse(ParseError::Invalid))?, None => 0 }; check_eol_slow(buf, st + buf[st..].iter().position(|&b| b == b'\r' || b == b'\n').ok_or(BareLineEnding)?, true) } }
     #[cold] #[inline(never)] fn known_method_other(m: &[u8]) -> bool { matches!(m, b"PATCH" | b"TRACE" | b"DELETE" | b"OPTIONS" | b"CONNECT") }
     #[cold] #[inline(never)] fn validate_any_method(m: &[u8]) -> Result<(), SecureError> { ensure!(!m.is_empty() && tchar_name_valid(m), SecureError::MalformedMethod); Ok(()) }
     #[inline(always)] pub(crate) fn validate_method_slice(m: &[u8], config: &SecureConfig) -> Result<(), SecureError> {
@@ -209,27 +192,15 @@ compact_items! {
         for h in hs {
             let (no, nl) = (h.name.off as usize, h.name.len as usize); if nl <= 16 { continue; }
             if nl > 32 || nl > max_name || no + nl > buf.len() { return false; } let n = &buf[no..no + nl];
-            if nl == 17 && _swar::is_transfer_encoding_17(n) { return false; }
-            if TRUSTED { if !name_has_no_us_fast(buf, no, nl) { return false; } } else if is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) { return false; }
+            if (nl == 17 && _swar::is_transfer_encoding_17(n)) || if TRUSTED { !name_has_no_us_fast(buf, no, nl) } else { is_nonzero16(or16(bad_alnum(chunk16(n, 0)), bad_alnum(chunk16(n, nl - 16)))) } { return false; }
         } true }
     #[inline(never)] fn scan_values_bulk_crlf(s: &[u8], expected: usize) -> bool {
-        let mut sum = 0usize;
-        for blk in s.chunks(192) {
-            let mut c = 0u8;
-            for &b in blk { c = c.wrapping_add(u8::from((b.wrapping_add(1) as i8) < 33)); }
-            sum += c as usize; }
-        sum == expected }
+        s.chunks(192).map(|blk| blk.iter().fold(0u8, |c, &b| c.wrapping_add(u8::from((b.wrapping_add(1) as i8) < 33))) as usize).sum::<usize>() == expected }
     #[inline(always)] fn bad_alpha_dash_mask16(c: &[u8; 16], mask: &[u8; 16]) -> [u8; 16] {
-        let mut o = [0u8; 16];
-        for i in 0..16 { let b = c[i]; o[i] = u8::from(((b | 0x20).wrapping_sub(b'a') >= 26) & (b != b'-')) & mask[i]; }
-        o }
+        let mut o = [0u8; 16]; for i in 0..16 { let b = c[i]; o[i] = u8::from(((b | 0x20).wrapping_sub(b'a') >= 26) & (b != b'-')) & mask[i]; } o }
     #[cold] #[inline(never)] fn scan_fast_sec_other<const RESP: bool>(buf: &[u8], (no, nl, vo, ve): (usize, usize, usize, usize), b0: u8, max_cl: u64, flags: u32) -> Option<(u32, u64)> {
-        if nl == 14 {
-            let b0 = b0 | 0x20;
-            if b0 == b'c' { if (flags & FS_CL) != 0 || !_swar::is_content_length_14(&buf[no..no + 14]) { return None; } return Some((flags | FS_CL, parse_cl_fast(&buf[vo..ve], max_cl)?)); }
-            if !RESP && b0 == b'h' { return None; }
-        } else if (nl == 6 && !RESP && (b0 | 0x20) == b'e') || (nl == 7 && (b0 | 0x20) == b'u') { return None; }
-        Some((flags, 0)) }
+        if nl == 14 { let b0 = b0 | 0x20; if b0 == b'c' { return ((flags & FS_CL) == 0 && _swar::is_content_length_14(&buf[no..no + 14])).then(|| parse_cl_fast(&buf[vo..ve], max_cl).map(|v| (flags | FS_CL, v))).flatten(); } else if !RESP && b0 == b'h' { return None; } }
+        else if (nl == 6 && !RESP && (b0 | 0x20) == b'e') || (nl == 7 && (b0 | 0x20) == b'u') { return None; } Some((flags, 0)) }
     #[inline(always)] fn scan_fast_headers_inner<const TRUSTED: bool, const RESP: bool>(buf: &[u8], hs: &[Header], no0: usize, max_cl: u64) -> Option<(u32, u64, u64)> {
         let (lim16, lim2) = (buf.len() - 16, buf.len() - 2);
         let (mut flags, mut host_p, mut cl_value, mut crlf_diff, mut prev_end, mut name_acc) = (0u32, 0u64, 0u64, 0u32, no0, [0u8; 16]);

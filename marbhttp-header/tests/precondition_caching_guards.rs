@@ -147,4 +147,30 @@ def_items! {
         assert_eq!(RetryAfter::Date(imf).format_into(&mut buf[..28]), None);
         for bad in [b"".as_slice(), b"   ", b"+120", b"-5", b"18446744073709551616", b"99999999999999999999999", b"120s", b"12 34", b"not-a-date", b"Wed, 32 Oct 2015 07:28:00 GMT"] { assert_eq!(parse_retry_after(bad), Err(CondError::InvalidRetryAfter), "expected error for {:?}", core::str::from_utf8(bad)); }
     }
+
+    #[test] fn etag_and_cache_control_display_parity() {
+        use core::fmt::Write as _;
+        let mut buf = [0u8; 256];
+        for raw in [b"\"\"".as_slice(), b"\"v1-abc\"", b"W/\"weak-42\""] {
+            let et = parse_etag(raw).unwrap();
+            let n = et.format_into(&mut buf).unwrap();
+            assert_eq!(format!("{et}").as_bytes(), &buf[..n]);
+        }
+        let long_tag = vec![b'a'; 140];
+        let long_et = EntityTag { weak: true, tag: &long_tag };
+        let mut big = [0u8; 256];
+        let ln = long_et.format_into(&mut big).unwrap();
+        assert_eq!(format!("{long_et}").as_bytes(), &big[..ln]);
+        let mut err_s = String::new();
+        assert!(write!(&mut err_s, "{}", EntityTag { weak: false, tag: b"bad\"tag" }).is_err());
+
+        let mut cc = CacheControl::default().with_public(true).with_no_cache(true).with_no_transform(true).with_must_revalidate(true).with_immutable(true).with_has_max_stale(true);
+        (cc.max_age, cc.s_maxage, cc.min_fresh, cc.stale_while_revalidate, cc.stale_if_error) = (Some(3600), Some(600), Some(30), Some(120), Some(86400));
+        let n = cc.format_into(&mut buf).unwrap();
+        assert_eq!(format!("{cc}").as_bytes(), &buf[..n]);
+        cc.max_stale = Some(45);
+        let n2 = cc.format_into(&mut buf).unwrap();
+        assert_eq!(format!("{cc}").as_bytes(), &buf[..n2]);
+        assert_eq!(format!("{}", CacheControl::default()), "");
+    }
 }
