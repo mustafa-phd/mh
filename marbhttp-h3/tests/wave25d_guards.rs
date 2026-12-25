@@ -12,7 +12,7 @@ mod uni;
 
 use common::MockTransport;
 use marbhttp_h3::*;
-use marbhttp_header_secure::SecureError;
+use marbhttp_header_secure::{SecureConfig, SecureError};
 use settings::mk_settings;
 use uni::mk_uni;
 
@@ -442,4 +442,317 @@ fn p1_extended_connect_wt_settings_gating_and_options_star() {
     let (ev, _) = srv.feed_request_frame(0, &opt_frame, true).unwrap();
     assert!(matches!(ev, H3Event::RequestHeaders { stream_id: 0, .. }));
     assert_eq!(srv.header_scratch().len(), 4);
+}
+
+#[test]
+fn p1_qpack_encoder_framed_stream_cache_and_mru_order() {
+    // 1. Dynamic encoder framed + stream_id cache hits track refs and decode identically.
+    let mut enc = QpackEncoder::new(4096, true);
+    let mut dec = QpackDecoder::new(4096, 0);
+    let mut scratch = QpackScratch::new();
+    let hdrs: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/items"), (b"content-type", b"application/json"), (b"x-req", b"abc12345")];
+    let (mut fs, mut enc_stream) = (Vec::new(), Vec::new());
+    enc.encode_field_section_for_stream(0, hdrs, &mut fs, Some(&mut enc_stream));
+    dec.feed_encoder_stream(&enc_stream).unwrap();
+    let ric0 = dec.decode_field_section(&fs, &mut scratch, 65_536).unwrap();
+    assert!(ric0 > 0);
+    enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(0)).unwrap();
+    assert_eq!(enc.unacked_section_count(), 0);
+    assert_eq!(enc.known_received_count(), ric0);
+
+    // Repeat on streams 4, 8, 12 — should hit DynSecSlot and still track section refs!
+    for sid in [4u64, 8, 12] {
+        fs.clear();
+        enc_stream.clear();
+        enc.encode_field_section_for_stream(sid, hdrs, &mut fs, Some(&mut enc_stream));
+        assert!(enc_stream.is_empty());
+        let ric = dec.decode_field_section(&fs, &mut scratch, 65_536).unwrap();
+        assert_eq!(ric, ric0);
+        assert_eq!(scratch.len(), hdrs.len());
+    }
+    assert_eq!(enc.unacked_section_count(), 3);
+    for sid in [4u64, 8, 12] {
+        enc.apply_decoder_instruction(QpackDecoderInstruction::SectionAck(sid)).unwrap();
+    }
+    assert_eq!(enc.unacked_section_count(), 0);
+
+    // 2. Multi-template static-only encoder rotates 3 templates cleanly via MRU index array.
+    let mut senc = QpackEncoder::new(0, true);
+    let t1: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/one")];
+    let t2: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"b.example"), (b":path", b"/two"), (b"x-k", b"v2")];
+    let t3: &[(&[u8], &[u8])] = &[(b":method", b"PUT"), (b":scheme", b"https"), (b":authority", b"c.example"), (b":path", b"/three"), (b"x-k", b"v3"), (b"x-m", b"m3")];
+    for _ in 0..4 {
+        for tmpl in [t1, t2, t3] {
+            fs.clear();
+            senc.encode_field_section(tmpl, &mut fs, None);
+            dec.decode_field_section(&fs, &mut scratch, 65_536).unwrap();
+            assert_eq!(scratch.len(), tmpl.len());
+            for (i, &(k, v)) in tmpl.iter().enumerate() {
+                assert_eq!(scratch.get(i), Some((k, v)));
+            }
+        }
+    }
+}
+
+#[test]
+fn p1_qpack_decoder_warm_dyn_single_pass_wide_and_mixed_resume() {
+    let sec_cfg = SecureConfig::new().with_require_authority_or_host(true);
+    let mut enc = QpackEncoder::new(4096, true);
+    let mut dec = QpackDecoder::new(4096, 0);
+    let mut scratch = QpackScratch::new();
+
+    // 1. Warm dynamic request with >16 headers (24 headers) + 24B+ repeated block cache.
+    let mut wide_owned: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (b":method".to_vec(), b"POST".to_vec()),
+        (b":scheme".to_vec(), b"https".to_vec()),
+        (b":authority".to_vec(), b"wide.example.com".to_vec()),
+        (b":path".to_vec(), b"/v1/wide/resource".to_vec()),
+        (b"content-length".to_vec(), b"128".to_vec()),
+    ];
+    for i in 0..19 {
+        wide_owned.push((format!("x-hdr-{i:02}").into_bytes(), format!("val-{i:02}-payload").into_bytes()));
+    }
+    let wide_refs: Vec<(&[u8], &[u8])> = wide_owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    let (mut fs, mut enc_stream) = (Vec::new(), Vec::new());
+    enc.encode_field_section(&wide_refs, &mut fs, Some(&mut enc_stream));
+    dec.feed_encoder_stream(&enc_stream).unwrap();
+    assert!(fs.len() >= 24, "expected 24B+ dynamic block, got {}B", fs.len());
+    for _ in 0..3 {
+        let ric = dec.decode_field_section(&fs, &mut scratch, 65_536).unwrap();
+        assert!(ric > 0);
+        assert_eq!(scratch.len(), 24);
+        let head = validate_h3_request(&scratch, &sec_cfg).unwrap();
+        assert_eq!(head.header_count, 24);
+        assert_eq!(head.content_length, Some(128));
+    }
+
+    // 2. Mixed dynamic-indexed + literal headers resume cleanly without restarting from byte 0.
+    let mut mixed_enc = QpackEncoder::new(4096, true);
+    let mut mixed_dec = QpackDecoder::new(4096, 0);
+    let seed: &[(&[u8], &[u8])] = &[(b":authority", b"mix.example.com"), (b"x-dyn-a", b"dyn-val-a")];
+    let (mut mfs, mut mes) = (Vec::new(), Vec::new());
+    mixed_enc.encode_field_section(seed, &mut mfs, Some(&mut mes));
+    mixed_dec.feed_encoder_stream(&mes).unwrap();
+    let mixed: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"mix.example.com"), (b":path", b"/mixed/path"), (b"x-dyn-a", b"dyn-val-a"), (b"x-lit-only", b"not-in-dynamic-table")];
+    mfs.clear();
+    mixed_enc.encode_field_section(mixed, &mut mfs, None);
+    let ric = mixed_dec.decode_field_section(&mfs, &mut scratch, 65_536).unwrap();
+    assert!(ric > 0);
+    assert_eq!(scratch.len(), mixed.len());
+    for (i, &(k, v)) in mixed.iter().enumerate() {
+        assert_eq!(scratch.get(i), Some((k, v)));
+    }
+    let head = validate_h3_request(&scratch, &sec_cfg).unwrap();
+    assert_eq!(head.header_count, mixed.len());
+
+    // 3. Static-literal >16 headers (22 headers) resumes cleanly.
+    let mut s_enc = QpackEncoder::new(0, true);
+    let mut s_fs = Vec::new();
+    s_enc.encode_field_section(&wide_refs[..22], &mut s_fs, None);
+    dec.decode_field_section(&s_fs, &mut scratch, 65_536).unwrap();
+    assert_eq!(scratch.len(), 22);
+    assert_eq!(validate_h3_request(&scratch, &sec_cfg).unwrap().header_count, 22);
+}
+
+#[test]
+fn p1_h3_concurrent_streams_direct_registry_and_inplace_streaming() {
+    // 1. Concurrent streams >8 (including direct-mapped slot collisions: 0 vs 32, 4 vs 36, etc.).
+    let mut srv = H3Connection::new_established(H3Config::new());
+    let mut enc = QpackEncoder::new(0, true);
+    let mut fs = Vec::new();
+    enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"c.example"), (b":path", b"/up"), (b"content-length", b"16")], &mut fs, None);
+    let hdr_frame = mk_frame(H3Frame::Headers { encoded_field_section: &fs });
+    let data_frame = mk_frame(H3Frame::Data { payload: &[b'z'; 16] });
+
+    for i in 0..12u64 {
+        let sid = i * 4;
+        let (ev, _) = srv.feed_request_frame(sid, &hdr_frame, false).unwrap();
+        assert!(matches!(ev, H3Event::RequestHeaders { stream_id, fin: false, .. } if stream_id == sid));
+        assert!(srv.has_active_stream(sid));
+    }
+    assert_eq!(srv.active_stream_count(), 12);
+
+    // Close in reverse order (overflow slots first, then direct-mapped slots).
+    for i in (0..12u64).rev() {
+        let sid = i * 4;
+        let (ev, _) = srv.feed_request_frame(sid, &data_frame, true).unwrap();
+        assert!(matches!(ev, H3Event::Data { stream_id, data, fin: true } if stream_id == sid && data.len() == 16));
+        assert!(!srv.has_active_stream(sid));
+    }
+    assert_eq!(srv.active_stream_count(), 0);
+
+    // 2. Streaming 16 KiB DATA frame in 1 KiB chunks through H3TransportDriver (in-place mutation).
+    let mut drv = H3TransportDriver::new(H3Connection::new_established(H3Config::new()));
+    let mut tr = MockTransport::default();
+    let mut big_fs = Vec::new();
+    enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"s.example"), (b":path", b"/stream"), (b"content-length", b"16384")], &mut big_fs, None);
+    let mut wire = mk_frame(H3Frame::Headers { encoded_field_section: &big_fs });
+    let payload = vec![b'x'; 16_384];
+    wire.extend_from_slice(&mk_frame(H3Frame::Data { payload: &payload }));
+
+    let (mut got_bytes, mut got_fin) = (0usize, false);
+    for (idx, chunk) in wire.chunks(1024).enumerate() {
+        let is_last = (idx + 1) * 1024 >= wire.len();
+        drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: chunk, fin: is_last }, |ev, _| {
+            if let H3Event::Data { data, fin, .. } = ev {
+                got_bytes += data.len();
+                got_fin |= fin;
+            }
+        })
+        .unwrap();
+    }
+    assert_eq!(got_bytes, 16_384);
+    assert!(got_fin);
+    assert_eq!(drv.buffered_stream_bytes(), 0);
+    assert_eq!(drv.connection().active_stream_count(), 0);
+}
+
+#[test]
+fn p2_webtransport_inbound_and_outbound_control_capsules() {
+    let wt_cfg = H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true).with_enable_h3_datagram(true);
+    let mut srv = H3TransportDriver::new(H3Connection::new_established(wt_cfg));
+    let mut tr = MockTransport::default();
+    let mut enc = QpackEncoder::new(0, true);
+    let mut req_fs = Vec::new();
+    enc.encode_field_section(&[(b":method", b"CONNECT"), (b":protocol", b"webtransport"), (b":scheme", b"https"), (b":authority", b"wt.example"), (b":path", b"/wt")], &mut req_fs, None);
+    let req_frame = mk_frame(H3Frame::Headers { encoded_field_section: &req_fs });
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_frame, fin: false }, |_, _| {}).unwrap();
+    assert!(srv.connection().is_webtransport_session(0));
+    assert!(!srv.connection().is_webtransport_session_draining(0));
+
+    // Feed DRAIN_WEBTRANSPORT_SESSION split across two chunks.
+    let mut drain_cap = Vec::new();
+    encode_capsule(&Capsule::DrainWebTransportSession, &mut drain_cap).unwrap();
+    let drain_frame = mk_frame(H3Frame::Data { payload: &drain_cap });
+    let mut saw_drain = false;
+    let mid = drain_frame.len() - 1;
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &drain_frame[..mid], fin: false }, |ev, _| {
+        if matches!(ev, H3Event::WebTransportSessionDrain { session_id: 0 }) {
+            saw_drain = true;
+        }
+    })
+    .unwrap();
+    assert!(!saw_drain);
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &drain_frame[mid..], fin: false }, |ev, c| {
+        if matches!(ev, H3Event::WebTransportSessionDrain { session_id: 0 }) {
+            saw_drain = true;
+            assert!(c.is_webtransport_session_draining(0));
+        }
+    })
+    .unwrap();
+    assert!(saw_drain);
+    assert!(srv.connection().is_webtransport_session_draining(0));
+
+    // Feed CLOSE_WEBTRANSPORT_SESSION and verify structured event + session state removal.
+    let mut close_cap = Vec::new();
+    encode_capsule(&Capsule::CloseWebTransportSession { error_code: 42, message: b"bye" }, &mut close_cap).unwrap();
+    let close_frame = mk_frame(H3Frame::Data { payload: &close_cap });
+    let mut saw_close = None;
+    srv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &close_frame, fin: false }, |ev, c| {
+        if let H3Event::WebTransportSessionClose { session_id, error_code, message } = ev {
+            saw_close = Some((session_id, error_code, message.to_vec()));
+            assert!(!c.is_webtransport_session(0));
+        }
+    })
+    .unwrap();
+    assert_eq!(saw_close, Some((0, 42, b"bye".to_vec())));
+    assert!(!srv.connection().is_webtransport_session(0));
+    assert!(!srv.connection().is_webtransport_session_draining(0));
+
+    // Outbound send_capsule updates session draining and closed states.
+    let mut srv2 = H3TransportDriver::new(H3Connection::new_established(wt_cfg));
+    srv2.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_frame, fin: false }, |_, _| {}).unwrap();
+    srv2.send_response(&mut tr, 0, &[(b":status", b"200")], None, false).unwrap();
+    srv2.send_capsule(&mut tr, 0, &Capsule::DrainWebTransportSession, false).unwrap();
+    assert!(srv2.connection().is_webtransport_session(0));
+    assert!(srv2.connection().is_webtransport_session_draining(0));
+    srv2.send_capsule(&mut tr, 0, &Capsule::CloseWebTransportSession { error_code: 9, message: b"done" }, true).unwrap();
+    assert!(!srv2.connection().is_webtransport_session(0));
+    assert!(!srv2.connection().is_webtransport_session_draining(0));
+}
+
+#[test]
+fn p2_client_goaway_push_id_and_is_drained_push_and_webtransport() {
+    // 1. Client GOAWAY final uses highest received push ID + 1 and waits for active push streams.
+    let mut cli = H3Connection::new_client_established(H3Config::new());
+    let mut out = Vec::new();
+    cli.encode_max_push_id(10, &mut out).unwrap();
+
+    // Receive PUSH_PROMISE(push_id = 3) on stream 0.
+    let mut enc = QpackEncoder::new(0, true);
+    let mut pp_fs = Vec::new();
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"p.example"), (b":path", b"/asset")], &mut pp_fs, None);
+    let pp_frame = mk_frame(H3Frame::PushPromise { push_id: 3, encoded_field_section: &pp_fs });
+    let (ev, _) = cli.feed_request_frame(0, &pp_frame, false).unwrap();
+    assert!(matches!(ev, H3Event::PushPromise { push_id: 3, .. }));
+    assert_eq!(cli.max_received_push_id(), Some(3));
+    assert_eq!(cli.next_goaway_push_id(), 4);
+
+    // Bind push uni stream 7 with push_id = 5.
+    let mut pid_buf = [0u8; 8];
+    let n = encode_varint(5, &mut pid_buf).unwrap();
+    assert_eq!(cli.bind_push_stream(7, &pid_buf[..n]).unwrap(), (5, n));
+    assert_eq!(cli.max_received_push_id(), Some(5));
+    assert_eq!(cli.next_goaway_push_id(), 6);
+
+    // Send Phase-2 graceful GOAWAY on client: must encode push ID 6 (NOT 0).
+    out.clear();
+    cli.encode_graceful_goaway_final(&mut out).unwrap();
+    let (goaway_frame, _) = parse_h3_frame(&out, 1024).unwrap();
+    assert_eq!(goaway_frame, H3Frame::GoAway { id: 6 });
+
+    // Not drained while push stream 7 is still open!
+    assert!(!cli.is_drained());
+    let mut resp_fs = Vec::new();
+    enc.encode_field_section(&[(b":status", b"200")], &mut resp_fs, None);
+    let resp_frame = mk_frame(H3Frame::Headers { encoded_field_section: &resp_fs });
+    cli.feed_push_frame(7, &resp_frame, true).unwrap();
+    assert!(cli.is_drained());
+
+    // 2. is_drained() waits for active WebTransport sessions to close.
+    let mut srv = H3Connection::new_established(H3Config::new().with_enable_connect_protocol(true).with_enable_webtransport(true));
+    srv.register_webtransport_session(0).unwrap();
+    out.clear();
+    srv.encode_graceful_goaway_final(&mut out).unwrap();
+    assert!(!srv.is_drained());
+    srv.close_webtransport_session(0);
+    assert!(srv.is_drained());
+}
+
+#[test]
+fn p2_stop_sending_preserves_readable_half_for_early_error_response() {
+    let mut cli = H3TransportDriver::new(H3Connection::new_client_established(H3Config::new()));
+    let mut tr = MockTransport::default();
+    let req: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"up.example"), (b":path", b"/upload"), (b"content-length", b"1024")];
+    cli.send_request(&mut tr, 0, req, Some(&[b'a'; 64]), false).unwrap();
+
+    // Server sends STOP_SENDING because payload is rejected early (e.g. 413).
+    let mut saw_stop = None;
+    cli.process_event(&mut tr, TransportEvent::BidiStreamStopSending { stream_id: 0, error_code: H3ErrorCode::NoError }, |ev, _| {
+        if let H3Event::StreamStopSending { stream_id, error_code } = ev {
+            saw_stop = Some((stream_id, error_code));
+        }
+    })
+    .unwrap();
+    assert_eq!(saw_stop, Some((0, H3ErrorCode::NoError)));
+
+    // Client's readable half MUST remain intact so it receives the 413 response + body.
+    let mut enc = QpackEncoder::new(0, true);
+    let mut resp_fs = Vec::new();
+    enc.encode_field_section(&[(b":status", b"413"), (b"content-length", b"9")], &mut resp_fs, None);
+    let mut resp_wire = mk_frame(H3Frame::Headers { encoded_field_section: &resp_fs });
+    resp_wire.extend_from_slice(&mk_frame(H3Frame::Data { payload: b"too large" }));
+    let (mut got_status, mut got_body, mut got_fin) = (0u16, Vec::new(), false);
+    cli.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &resp_wire, fin: true }, |ev, _| match ev {
+        H3Event::Response { head, .. } => got_status = head.status,
+        H3Event::Data { data, fin, .. } => {
+            got_body.extend_from_slice(data);
+            got_fin = fin;
+        }
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!(got_status, 413);
+    assert_eq!(got_body, b"too large");
+    assert!(got_fin);
 }
