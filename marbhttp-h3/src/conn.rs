@@ -84,9 +84,8 @@ compact_items! {
 
     #[doc = "RFC 9114 HTTP/3 connection engine (server or client) integrating [`QuicLifecycle`], QPACK, `marbhttp-header-secure`, RFC 9218 priorities, and `content-length` / `max_body` enforcement."]
     #[derive(Clone, Debug)] pub struct H3Connection {
-        config: H3Config, effective_header_sec: SecureConfig, lifecycle: QuicLifecycle, qpack: QpackDecoder, encoder: QpackEncoder, scratch: QpackScratch, decoder_stream_out: Vec<u8>, hdr_enc_buf: Vec<u8>,
-        control_stream_id: Option<u64>, qpack_encoder_stream_id: Option<u64>, qpack_decoder_stream_id: Option<u64>, remote_settings_received: bool, peer_settings: PeerSettings, zero_rtt_peer_settings: Option<PeerSettings>,
-        peer_goaway_id: Option<u64>, local_goaway_id: Option<u64>, max_received_stream_id: Option<u64>, control_frame_streak: u32, streams: StreamRegistry, ext: Option<Box<ExtConnState>>,
+        config: H3Config, effective_header_sec: SecureConfig, lifecycle: QuicLifecycle, local_goaway_id: Option<u64>, max_received_stream_id: Option<u64>, control_frame_streak: u32, ext: Option<Box<ExtConnState>>, streams: StreamRegistry, scratch: QpackScratch, qpack: QpackDecoder,
+        encoder: QpackEncoder, decoder_stream_out: Vec<u8>, hdr_enc_buf: Vec<u8>, control_stream_id: Option<u64>, qpack_encoder_stream_id: Option<u64>, qpack_decoder_stream_id: Option<u64>, remote_settings_received: bool, peer_settings: PeerSettings, zero_rtt_peer_settings: Option<PeerSettings>, peer_goaway_id: Option<u64>,
     }
     impl_default! { H3Connection => Self::new(H3Config::new()); }
 
@@ -317,7 +316,7 @@ compact_items! {
         #[inline(always)] fn handle_request_headers<'a>(&mut self, stream_id: u64, encoded_field_section: &[u8], fin: bool, level: EncryptionLevel) -> Result<H3Event<'a>, H3Error> {
             if self.config.role == H3Role::Server && level == EncryptionLevel::OneRtt && self.local_goaway_id.is_none() && self.config.qpack_blocked_streams == 0 && self.streams.is_idle() && self.config.max_concurrent_streams > 0 {
                 let ric = match self.qpack.decode_field_section_inline(encoded_field_section, &mut self.scratch, self.config.max_field_section_size) { Ok(ric) => ric, Err(e) => { self.reset_request_stream(stream_id); return Err(e); } };
-                if ric == 0 && let Some((h, false)) = self.scratch.try_fast_request(&self.effective_header_sec) { let head = H3RequestHead::from(h); let body = BodyTracker::new(head.content_length, self.config.max_body)?; self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id))); self.control_frame_streak = 0; if fin { body.finish()?; } else { self.streams.insert_new(stream_id, RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false, is_connect_tunnel: false, informational_count: 0 }); } return Ok(H3Event::RequestHeaders { stream_id, head, fin, level }); }
+                if ric == 0 && let Some((h, false)) = self.scratch.try_fast_request(&self.effective_header_sec) { let head = H3RequestHead::from(h); let body = BodyTracker::new(head.content_length, self.config.max_body)?; self.max_received_stream_id = Some(self.max_received_stream_id.map_or(stream_id, |m| m.max(stream_id))); self.control_frame_streak = 0; if fin { body.finish()?; } else { self.streams.insert_first_idle(stream_id, RequestStreamState { body, trailers_received: false, trailers_pending: false, awaiting_final_response: false, is_connect_tunnel: false, informational_count: 0 }); } return Ok(H3Event::RequestHeaders { stream_id, head, fin, level }); }
                 return self.finalize_decoded_headers(stream_id, ric, fin, level, false, true);
             } self.handle_request_headers_slow(stream_id, encoded_field_section, fin, level)
         }
@@ -342,7 +341,7 @@ compact_items! {
             if res.is_err() || fin { if had_pending_trl { self.reset_request_stream(stream_id); } else { self.remove_stream(stream_id); } } res
         }
         #[inline(always)] fn handle_request_data(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-            if fin && self.control_frame_streak == 0 && self.qpack.blocked_stream_count() == 0 && let Some(mut st) = self.streams.take_fast_fin(stream_id, self.config.role, false) { if self.ext.is_some() { self.cleanup_ext_stream_cold(stream_id); } st.body.push(data.len())?; st.body.finish()?; return Ok(()); }
+            if fin && self.control_frame_streak == 0 && (self.config.qpack_blocked_streams == 0 || self.qpack.blocked_stream_count() == 0) && let Some(mut st) = self.streams.take_fast_fin(stream_id, self.config.role, false) { if self.ext.is_some() { self.cleanup_ext_stream_cold(stream_id); } st.body.push(data.len())?; st.body.finish()?; return Ok(()); }
             self.handle_request_data_slow(stream_id, data, fin)
         }
     }
