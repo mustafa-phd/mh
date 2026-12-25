@@ -44,19 +44,21 @@ def_items! {
         let pre = if name.is_empty() { (0, 0, 0, 0) } else { let ((a, b), (c, d)) = (crate::simd::fold_byte(name[0]), crate::simd::fold_byte(name[name.len() - 1])); (a, b, c, d) };
         LazyHeaderValuesIter { buf, pos, end, name, pre } }
     #[doc = "Scans a [`LazyHead`] header block in a single pass and builds a stack-allocated [`HeaderIndex`]."] pub fn build_header_index(buf: &[u8], head: &LazyHead) -> HeaderIndex { crate::simd::build_header_index_simd(buf, head.headers_start as usize, head.headers_end as usize) }
+    #[cold] #[inline(never)] fn index_headers_swar<'h>(sl: &[u8], hs: usize, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
+        let (mut idx, mut slot) = (HeaderIndex::empty(), 0usize);
+        crate::simd::for_each_checked_header_swar(sl, hs, |name, value| { ensure!(slot < out.len(), Error::TooManyHeaders); out[slot] = Header { name, value }; if let Some(kh) = classify_known_header(name.as_slice(sl)) { idx.record_slot(kh, slot); } slot += 1; Ok(()) })?;
+        Ok((idx, &out[..slot])) }
     #[doc = "Scans and RFC 9110/9112-validates a [`LazyHead`] header block once into `out`, returning `(HeaderIndex, active_headers)` for O(1) standard header access."] pub fn index_headers<'h>(buf: &[u8], head: &LazyHead, out: &'h mut [Header]) -> Result<(HeaderIndex, &'h [Header]), Error> {
         let (hs, he) = (head.headers_start as usize, head.headers_end as usize); ensure!(hs <= he && he <= buf.len(), Error::Invalid);
         if hs == he { return Ok((HeaderIndex::empty(), &[])); }
         let term = if he + 1 < buf.len() && buf[he] == b'\r' && buf[he + 1] == b'\n' { 2 } else if he < buf.len() && buf[he] == b'\n' { 1 } else { 0 };
-        let mut idx = HeaderIndex::empty(); if term != 0 {
-            let end = he + term;
+        if term != 0 {
+            let (mut idx, end) = (HeaderIndex::empty(), he + term);
             let (consumed, cnt) = crate::simd::dispatch_parse_headers(&buf[hs..end], crate::simd::slice_as_uninit_mut(out)).map_err(|e| if e == Error::TooManyHeaders { e } else { Error::Invalid })?;
             ensure!(consumed == end - hs, Error::Invalid);
             for (slot, h) in out[..cnt].iter_mut().enumerate() { h.name.off += hs as u32; h.value.off += hs as u32; if let Some(kh) = classify_known_header(h.name.as_slice(buf)) { idx.record_slot(kh, slot); } }
             return Ok((idx, &out[..cnt]));
-        } let (sl, mut slot) = (&buf[..he], 0usize);
-        crate::simd::for_each_checked_header_swar(sl, hs, |name, value| { ensure!(slot < out.len(), Error::TooManyHeaders); out[slot] = Header { name, value }; if let Some(kh) = classify_known_header(name.as_slice(sl)) { idx.record_slot(kh, slot); } slot += 1; Ok(()) })?;
-        Ok((idx, &out[..slot])) }
+        } index_headers_swar(&buf[..he], hs, out) }
     impl LazyHead {
         crate::impl_req_target_methods!();
         #[doc = "Builds a stack-allocated [`HeaderIndex`] over this lazy head's header block."] #[inline] pub fn header_index(&self, buf: &[u8]) -> HeaderIndex { build_header_index(buf, self) }
