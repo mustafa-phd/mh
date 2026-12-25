@@ -11,7 +11,7 @@ marbhttp_header_secure::compact_items! {
         out
     }
     #[test] fn next_timeout_us_stays_armed_for_pipelined_settings_and_keepalive() {
-        let cfg = H2Config::new().with_settings_ack_timeout_us(5_000).with_keep_alive_interval_us(10_000).with_keep_alive_timeout_us(3_000);
+        let cfg = H2Config::new().with_settings_ack_timeout_us(5_000).with_keep_alive_interval_us(10_000).with_keep_alive_timeout_us(3_000).with_keep_alive_while_idle(true);
         let (mut c, mut out, ack) = (H2Connection::new(cfg), Vec::new(), enc_frame(&Frame::Settings { ack: true, payload: &[] }));
         c.send_settings(&[Setting { id: SettingId::MaxConcurrentStreams, value: 64 }], &mut out).unwrap();
         c.send_settings(&[Setting { id: SettingId::MaxFrameSize, value: 32_768 }], &mut out).unwrap();
@@ -22,7 +22,7 @@ marbhttp_header_secure::compact_items! {
         out.clear(); assert_eq!((c.poll_timers(12_000, &mut out).unwrap(), c.next_timeout_us()), (17, Some(15_000)));
         let (Frame::Ping { ack: false, opaque_data }, _) = parse_frame(&out, 16_384).unwrap() else { panic!("expected keep-alive PING") };
         assert_eq!((c.feed_frame(&enc_frame(&Frame::Ping { ack: true, opaque_data })).unwrap(), c.next_timeout_us()), ((H2Event::Ping { ack: true, opaque_data }, 17), Some(22_000)));
-        let mut c0 = H2Connection::new(H2Config::new().with_keep_alive_interval_us(8_000).with_keep_alive_timeout_us(0));
+        let mut c0 = H2Connection::new(H2Config::new().with_keep_alive_interval_us(8_000).with_keep_alive_timeout_us(0).with_keep_alive_while_idle(true));
         c0.record_activity(1_000); out.clear();
         assert_eq!((c0.next_timeout_us(), c0.poll_timers(9_000, &mut out).unwrap(), c0.next_timeout_us()), (Some(9_000), 17, Some(17_000)));
     }

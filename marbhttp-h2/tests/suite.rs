@@ -1204,7 +1204,7 @@ fn check_sink(cap: usize, mut f: impl FnMut(&mut SliceSink<'_>) -> Result<usize,
     assert_eq!((s_many.active_stream_count(), s_many.next_writable_stream(), s_many.next_ready_writable_stream(), sched.next_stream(&s_many, true)), (16, Some(1), Some(1), Some(1)));
     for i in 0..16u32 { sched.remove(2 * i + 1); }
     assert!(sched.is_empty());
-    let (mut t_conn, mut tout) = (H2Connection::new(H2Config::new().with_settings_ack_timeout_us(5_000).with_keep_alive_interval_us(10_000).with_keep_alive_timeout_us(2_000)), Vec::new());
+    let (mut t_conn, mut tout) = (H2Connection::new(H2Config::new().with_settings_ack_timeout_us(5_000).with_keep_alive_interval_us(10_000).with_keep_alive_timeout_us(2_000).with_keep_alive_while_idle(true)), Vec::new());
     t_conn.send_local_settings(&mut tout).unwrap(); assert_eq!((t_conn.poll_timers(1_000, &mut tout).unwrap(), t_conn.next_timeout_us()), (0, Some(6_000)));
     let err = t_conn.poll_timers(6_000, &mut tout).unwrap_err(); assert_eq!((err, err.error_code()), (H2Error::SettingsTimeout, ErrorCode::SettingsTimeout));
     t_conn.feed_frame(&set_ack_f()).unwrap(); t_conn.record_activity(7_000); tout.clear();
