@@ -49,3 +49,91 @@ compact_items! {
         assert!(rd.drain(64).unwrap() && rd.decoder().can_keep_alive() && rd.buffered() == b"NEXT2");
     }
 }
+
+mod wave26b_secure_sse_form_guards {
+    use core::hash::{Hash, Hasher};
+    use marbhttp_body_secure::form::SecureFormConfig;
+    use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseEncoder, SseError, SseEvent};
+    use marbhttp_body_secure::SliceSink;
+
+    #[test]
+    fn secure_sse_encoder_keep_alive_and_encode_event_limits_regression() {
+        // Regression: keep_alive must enforce max_line_bytes (1 byte for ":") and max_stream_bytes (2 bytes for ":\n")
+        let mut buf = [0u8; 32];
+        let mut enc_line0 = SecureSseEncoder::new(SecureSseConfig::new().with_max_line_bytes(0));
+        let mut sink0 = SliceSink::new(&mut buf);
+        assert_eq!(enc_line0.keep_alive(&mut sink0), Err(SseError::LineTooLong));
+        assert!(sink0.as_slice().is_empty() && enc_line0.wire_written() == 0);
+
+        let mut enc_stream1 = SecureSseEncoder::new(SecureSseConfig::new().with_max_stream_bytes(1));
+        let mut sink1 = SliceSink::new(&mut buf);
+        assert_eq!(enc_stream1.keep_alive(&mut sink1), Err(SseError::StreamTooLarge));
+        assert!(sink1.as_slice().is_empty() && enc_stream1.wire_written() == 0);
+
+        let mut enc_stream4 = SecureSseEncoder::new(SecureSseConfig::new().with_max_stream_bytes(4));
+        let mut sink4 = SliceSink::new(&mut buf);
+        assert_eq!(enc_stream4.keep_alive(&mut sink4), Ok(2));
+        assert_eq!(enc_stream4.keep_alive(&mut sink4), Ok(2));
+        assert_eq!(enc_stream4.keep_alive(&mut sink4), Err(SseError::StreamTooLarge));
+        assert_eq!(sink4.as_slice(), b":\n:\n");
+
+        // SecureSseEncoder::encode_event atomicity and limit enforcement
+        let cfg = SecureSseConfig::new().with_max_fields_per_event(2);
+        let mut enc = SecureSseEncoder::new(cfg);
+        let mut out = [0u8; 128];
+        let mut sink = SliceSink::new(&mut out);
+        let too_many = SseEvent::new(b"a\nb").with_event(b"e");
+        assert_eq!(enc.encode_event(&too_many, &mut sink), Err(SseError::TooManyFields));
+        assert!(sink.as_slice().is_empty() && enc.wire_written() == 0);
+
+        let ok_ev = SseEvent::new(b"hi").with_id(b"1");
+        enc.encode_event(&ok_ev, &mut sink).unwrap();
+        assert_eq!(sink.as_slice(), b"id: 1\ndata: hi\n\n");
+
+        // Hash derives on secure configs
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        SecureSseConfig::new().hash(&mut h1);
+        SecureSseConfig::new().hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+        let mut h3 = std::collections::hash_map::DefaultHasher::new();
+        let mut h4 = std::collections::hash_map::DefaultHasher::new();
+        SecureFormConfig::new().hash(&mut h3);
+        SecureFormConfig::new().hash(&mut h4);
+        assert_eq!(h3.finish(), h4.finish());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn secure_sse_event_decoder_whatwg_assembly_and_limits() {
+        use marbhttp_body_secure::sse::{SecureSseDecoder, SseEventStep};
+
+        let cfg = SecureSseConfig::new().with_max_line_bytes(32).with_max_fields_per_event(4);
+        let mut dec = SecureSseDecoder::new(cfg).into_event_decoder();
+        let wire = b": ping\n\nid: 7\ndata: a\ndata: b\n\ndata: c\n\n";
+        let (mut pos, mut events) = (0usize, Vec::new());
+        while pos < wire.len() {
+            match dec.step(&wire[pos..]).unwrap() {
+                SseEventStep::Event { event, consumed } => {
+                    events.push(event);
+                    pos += consumed;
+                }
+                SseEventStep::Incomplete { consumed } => {
+                    pos += consumed;
+                    if consumed == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        dec.finish_eof().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!((events[0].event_str().unwrap(), events[0].data_str().unwrap(), events[0].last_event_id_str().unwrap()), ("message", "a\nb", "7"));
+        assert_eq!((events[1].event_str().unwrap(), events[1].data_str().unwrap(), events[1].last_event_id_str().unwrap()), ("message", "c", "7"));
+        assert_eq!(dec.last_event_id(), b"7");
+
+        // Limit enforcement
+        let mut dec_lim = SecureSseDecoder::new(SecureSseConfig::new().with_max_fields_per_event(1)).into_event_decoder();
+        assert_eq!(dec_lim.step(b"data: 1\ndata: 2\n\n"), Err(SseError::TooManyFields));
+    }
+}

@@ -14,7 +14,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Write};
 
 use marbhttp_header_secure::compact_items;
 
-use crate::{BodyConfig, BodyDecoder, BodyEncoder, BodyPolicy, DrainStep, EncodePolicy, SliceSink, Step};
+use crate::{Body, BodyConfig, BodyDecoder, BodyEncoder, BodyFrame, BodyPolicy, CollectedBody, DrainStep, EncodePolicy, LimitedError, SizeHint, SliceSink, Step};
 
 compact_items! {
     #[doc = "Owned `(name, value)` HTTP trailer pair captured by [`BodyReader`]."] pub type OwnedTrailer = (std::vec::Vec<u8>, std::vec::Vec<u8>);
@@ -77,6 +77,34 @@ compact_items! {
     impl<R: Read, P: BodyPolicy, const BUF: usize> BufRead for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
         fn fill_buf(&mut self) -> io::Result<&[u8]> { if self.data_pos == self.data_end && !self.fill_window()? { return Ok(&[]); } Ok(self.data_window()) }
         #[inline] fn consume(&mut self, amt: usize) { self.data_pos = self.data_pos.saturating_add(amt).min(self.data_end); if self.data_pos == self.data_end { self.clear_window(); } } }
+    impl<R: Read, P: BodyPolicy, const BUF: usize> BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
+        #[doc = "Collects all remaining payload bytes and validated trailers into a [`CollectedBody`], enforcing a hard `max_bytes` limit while preserving pipelined bytes in [`Self::buffered`]."]
+        #[inline] pub fn collect_bounded(&mut self, max_bytes: u64) -> Result<CollectedBody, LimitedError<io::Error>> { self.limited(max_bytes).collect().collect() }
+    }
+    impl<R: Read, P: BodyPolicy, const BUF: usize> Body for BodyReader<R, P, BUF> where P::Error: core::error::Error + Send + Sync + 'static {
+        type Data = std::vec::Vec<u8>;
+        type Trailers = std::vec::Vec<OwnedTrailer>;
+        type Error = io::Error;
+        fn next_frame(&mut self) -> io::Result<Option<BodyFrame<Self::Data, Self::Trailers>>> {
+            let chunk = self.fill_buf()?;
+            if !chunk.is_empty() {
+                let data = chunk.to_vec();
+                let n = data.len();
+                self.consume(n);
+                return Ok(Some(BodyFrame::Data(data)));
+            }
+            if !self.trailers.is_empty() {
+                return Ok(Some(BodyFrame::Trailers(self.take_trailers())));
+            }
+            Ok(None)
+        }
+        #[inline] fn is_end_stream(&self) -> bool { self.decoder.is_done() && self.data_pos == self.data_end && self.trailers.is_empty() }
+        #[inline] fn size_hint(&self) -> SizeHint {
+            let buffered = (self.data_end - self.data_pos) as u64;
+            let h = self.decoder.size_hint();
+            SizeHint::new(h.lower.saturating_add(buffered), h.upper.map(|u| u.saturating_add(buffered)))
+        }
+    }
     #[doc = "Streaming `std::io::Write` adapter over any [`BodyEncoder`] using zero-copy vectored chunk framing."]
     #[derive(Debug)] pub struct BodyWriter<W, P = ()> { inner: W, encoder: BodyEncoder<P> }
     impl<W, P: EncodePolicy> BodyWriter<W, P> {

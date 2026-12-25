@@ -1,3 +1,6 @@
+#[path = "../../marbhttp-body/tests/common/test_sink.rs"]
+mod test_sink;
+
 #[path = "../../marbhttp-body/tests/common/mod.rs"]
 mod common;
 
@@ -628,4 +631,434 @@ fn rfc9110_trailer_header_parsing_and_inbound_chunked_allowlisting() {
         ncfg.validate_trailers(undeclared_trl) => Ok(());
         ncfg.decode_chunked_with(undeclared_wire, |_| {}) => Ok(undeclared_wire.len());
     );
+}
+
+mod wave9g_secure_ergonomics {
+    use marbhttp_body_secure::multipart::{parse_content_disposition, MultipartError, MultipartStep, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+    use marbhttp_body_secure::{framing_from_secure_request_headers, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SliceSink, Step};
+    use marbhttp_header_secure::compact_items;
+
+    compact_items! {
+        #[test] fn secure_multipart_from_content_type_and_utf8_encoder_roundtrip() {
+            let (ct, cfg) = (b"multipart/form-data; boundary=\"sec-wave9g-bnd\"", SecureMultipartConfig::new());
+            assert_eq!((SecureMultipartDecoder::from_content_type(b"text/plain; boundary=a", cfg).unwrap_err(), SecureMultipartDecoder::from_content_type(b"multipart/form-data; boundary=a; boundary=b", cfg).unwrap_err()), (MultipartError::InvalidBoundary, MultipartError::InvalidBoundary));
+            let (mut enc, mut buf) = (SecureMultipartEncoder::new(b"sec-wave9g-bnd", cfg).unwrap(), [0u8; 1024]); let mut sink = SliceSink::new(&mut buf);
+            assert_eq!((enc.start_form_part_utf8(b"file", Some("ok.txt"), None, [(b"X_Bad".as_slice(), b"1".as_slice())], &mut sink), sink.as_slice().len()), (Err(MultipartError::ForbiddenHeader), 0));
+            let orig = "secure-café-2026.txt";
+            enc.start_form_part_utf8(b"file", Some(orig), Some(b"text/plain"), [(b"X-Safe".as_slice(), b"yes".as_slice())], &mut sink).unwrap();
+            enc.write_body(b"payload", &mut sink).unwrap(); enc.finish(&mut sink).unwrap();
+            let mut dec = SecureMultipartDecoder::from_content_type(ct, cfg).unwrap(); assert_eq!(dec.boundary(), b"sec-wave9g-bnd");
+            let (wire, mut cur, mut cd_val, mut body) = (sink.as_slice(), 0usize, Vec::new(), Vec::new());
+            loop { match dec.step(&wire[cur..]).unwrap() { MultipartStep::PartStart { consumed } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } => cur += consumed, MultipartStep::Header { name, value, consumed } => { if name.eq_ignore_ascii_case(b"Content-Disposition") { cd_val = value.to_vec(); } cur += consumed; } MultipartStep::Body { data, consumed } => { body.extend_from_slice(data); cur += consumed; } MultipartStep::Done { consumed } => { cur += consumed; break; } MultipartStep::Incomplete { .. } => panic!("unexpected incomplete") } }
+            assert_eq!((cur, body.as_slice(), parse_content_disposition(&cd_val).unwrap().resolved_filename(&mut [0u8; 64]).unwrap()), (wire.len(), b"payload".as_slice(), Some(orig)));
+        }
+
+        #[test] fn secure_expect_417_and_keep_alive_reset_latching() {
+            let cfg = SecureBodyConfig::new();
+            let bad = [(b"Host".as_slice(), b"example.com".as_slice()), (b"Content-Length".as_slice(), b"4".as_slice()), (b"Expect".as_slice(), b"unknown-token".as_slice())];
+            assert_eq!((framing_from_secure_request_headers(bad, 1, &cfg), SecureBodyDecoder::from_request_headers(bad, 1, cfg).unwrap_err()), (Err(SecureBodyError::ExpectationFailed), SecureBodyError::ExpectationFailed));
+            let mut dec = SecureBodyDecoder::from_request_headers([(b"Host".as_slice(), b"example.com".as_slice()), (b"Content-Length".as_slice(), b"3".as_slice()), (b"Expect".as_slice(), b"100-continue".as_slice())], 1, cfg).unwrap();
+            assert!(dec.expects_100_continue() && dec.step(b"abc") == Ok(Step::Data { data: b"abc", consumed: 3 }) && dec.is_done());
+            assert_eq!((dec.reset_from_request_headers(bad, 1), dec.is_errored(), dec.step(b"x")), (Err(SecureBodyError::ExpectationFailed), true, Err(SecureBodyError::ExpectationFailed)));
+        }
+    }
+
+    #[cfg(feature = "std")]
+    mod std_secure_io_tests {
+        use marbhttp_body_secure::{Framing, SecureBodyConfig, SecureBodyDecoder, SecureBodyEncoder, SecureBodyReader};
+        use marbhttp_header_secure::compact_items;
+        use std::io::{Cursor, ErrorKind, Read, Write};
+
+        compact_items! {
+            #[test] fn secure_body_writer_and_reader_roundtrip_and_forbidden_trailer_guard() {
+                let mut w_bad = SecureBodyEncoder::new(Framing::Chunked).into_writer(Vec::new());
+                w_bad.write_all(b"hello").unwrap();
+                assert_eq!(w_bad.finish_with_trailers([(b"Host".as_slice(), b"evil.com".as_slice())]).unwrap_err().kind(), ErrorKind::InvalidInput);
+                let mut w_ok = SecureBodyEncoder::new(Framing::Chunked).into_writer(Vec::new());
+                w_ok.write_all(b"secure ").unwrap(); w_ok.write_all(b"stream").unwrap();
+                let wire = w_ok.finish_with_trailers([(b"X-Digest".as_slice(), b"sha256=abc".as_slice())]).unwrap();
+                let mut reader = SecureBodyReader::<_, 32>::new(Cursor::new(wire), SecureBodyDecoder::new(Framing::Chunked, SecureBodyConfig::new()).unwrap());
+                let mut decoded = Vec::new(); reader.read_to_end(&mut decoded).unwrap();
+                assert!(decoded == b"secure stream" && reader.decoder().is_done());
+            }
+        }
+    }
+}
+
+mod wave16_secure_guards {
+    use super::test_sink::TestSink;
+    use marbhttp_body_secure::{
+        decode_secure_chunked_with,
+        form::{FormError, SecureFormConfig, SecureFormEncoder},
+        multipart::{FieldRule, FormPartSpec, MultipartError, MultipartFieldRules, MultipartStep, SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder},
+        sse::{SecureSseConfig, SecureSseDecoder, SecureSseEncoder, SseError, SseStep},
+        validate_trailers, DrainStep, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureFraming, SecureTrailerIter,
+    };
+
+    #[test]
+    fn secure_sse_comment_limit_matches_decoder_and_single_pass_data() {
+        let cfg = SecureSseConfig::new().with_max_comment_bytes(5);
+        let mut enc = SecureSseEncoder::new(cfg);
+        let mut wire = TestSink::default();
+        // 4-byte comment -> ": abcd\n" -> decoder strips ":" leaving " abcd" (5 bytes == limit)
+        enc.comment(b"abcd", &mut wire).unwrap();
+        assert_eq!(wire.0, b": abcd\n");
+        let mut dec = SecureSseDecoder::new(cfg);
+        assert_eq!(dec.step(&wire.0), Ok(SseStep::Comment { comment: b" abcd", consumed: 7 }));
+        // Next 1-byte comment exceeds cumulative limit of 5
+        assert_eq!(enc.comment(b"x", &mut wire), Err(SseError::CommentTooLarge));
+
+        // Fresh encoder: 5-byte comment would produce 6 decoder comment bytes -> rejected immediately
+        let mut enc2 = SecureSseEncoder::new(cfg);
+        let mut w2 = TestSink::default();
+        assert_eq!(enc2.comment(b"12345", &mut w2), Err(SseError::CommentTooLarge));
+        assert!(w2.0.is_empty());
+
+        // Single-pass data rollback on TooManyFields
+        let dcfg = SecureSseConfig::new().with_max_fields_per_event(2);
+        let mut denc = SecureSseEncoder::new(dcfg);
+        let mut dw = TestSink::default();
+        assert_eq!(denc.data(b"a\nb\nc", &mut dw), Err(SseError::TooManyFields));
+        assert!(dw.0.is_empty());
+        assert_eq!(denc.wire_written(), 0);
+        denc.data(b"a\r\nb", &mut dw).unwrap();
+        assert_eq!(dw.0, b"data: a\ndata: b\n");
+    }
+
+    #[test]
+    fn secure_form_encoder_single_pass_precedence_and_utf8() {
+        let cfg = SecureFormConfig::new().with_max_total_bytes(8);
+        let mut enc = SecureFormEncoder::new(cfg);
+        let mut out = TestSink::default();
+        // NUL takes precedence over InvalidUtf8 and TotalBytesTooLarge
+        assert_eq!(enc.field(b"a\xff\0", b"1234567890", &mut out), Err(FormError::NullByte));
+        assert_eq!(enc.field(b"a\xff", b"1234567890", &mut out), Err(FormError::InvalidUtf8));
+        assert_eq!(enc.field(b"abcd", b"12345", &mut out), Err(FormError::TotalBytesTooLarge));
+        assert!(out.0.is_empty());
+        enc.field(b"ok", b"12345", &mut out).unwrap();
+        assert_eq!(out.0, b"ok=12345");
+    }
+
+    #[test]
+    fn secure_truncated_malformed_trailers_and_htab_simd() {
+        let cfg = SecureBodyConfig::new();
+        for bad in [&b"0\r\nfoo\r"[..], b"0\r\n:bar\r"] {
+            assert_eq!(decode_secure_chunked_with(bad, &cfg, |_| {}), Err(SecureBodyError::MalformedTrailer));
+            let mut d = SecureChunkedDecoder::new(cfg);
+            assert_eq!(d.step(bad), Err(SecureBodyError::MalformedTrailer));
+        }
+
+        // Long HTAB-containing trailer value accepted via SIMD, forbidden CTL after HTAB rejected
+        let good = format!("X-Good: a\t{}\tb\r\n", "v".repeat(128));
+        assert_eq!(validate_trailers(good.as_bytes(), &cfg), Ok(()));
+        let collected: Vec<_> = SecureTrailerIter::new(good.as_bytes(), cfg).map(|r| r.unwrap()).collect();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].name, b"X-Good");
+
+        let bad_ctl = format!("X-Bad: a\t{}\x07b\r\n", "v".repeat(64));
+        assert_eq!(validate_trailers(bad_ctl.as_bytes(), &cfg), Err(SecureBodyError::TrailerMalformedValue));
+    }
+
+    #[test]
+    fn secure_multipart_rules_and_encoder_ergonomics() {
+        let bnd = b"sec-bnd-1";
+        let mut enc = SecureMultipartEncoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+        let mut ct = TestSink::default();
+        assert_eq!(enc.write_content_type(&mut ct).unwrap(), enc.content_type_len());
+        assert_eq!(ct.0, b"multipart/form-data; boundary=sec-bnd-1");
+
+        let specs = [FormPartSpec::new(b"doc", 4).with_filename(b"a\"b.txt")];
+        let wire_len = SecureMultipartEncoder::form_data_wire_len(bnd, &specs).unwrap();
+        let mut wire = TestSink::default();
+        enc.start_form_part_escaped(b"doc", Some(b"a\"b.txt"), None, [], &mut wire).unwrap();
+        enc.write_body(b"data", &mut wire).unwrap();
+        enc.finish(&mut wire).unwrap();
+        let wire = wire.0;
+        assert_eq!(wire.len() as u64, wire_len);
+
+        let rules = [FieldRule::new(b"doc").with_max_body(3)];
+        let fr = MultipartFieldRules::allowlist(&rules);
+        let mut dec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+        let mut cur = 0usize;
+        let err = loop {
+            match dec.step_with_rules(&wire[cur..], &fr) {
+                Ok(MultipartStep::Done { .. }) => panic!("expected PartBodyTooLarge"),
+                Ok(
+                    MultipartStep::PartStart { consumed }
+                    | MultipartStep::Header { consumed, .. }
+                    | MultipartStep::HeadersEnd { consumed }
+                    | MultipartStep::Body { consumed, .. }
+                    | MultipartStep::PartEnd { consumed }
+                    | MultipartStep::Incomplete { consumed },
+                ) => cur += consumed,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, MultipartError::PartBodyTooLarge);
+    }
+
+    #[test]
+    fn secure_body_decoder_cl_drain_and_collect_bounded() {
+        let cfg = SecureBodyConfig::new().with_max_body(32);
+        let mut d = SecureBodyDecoder::new(SecureFraming::ContentLength(6), cfg).unwrap();
+        assert_eq!(d.drain(b"abcdef", 4), Ok(DrainStep::LimitExceeded { consumed: 4 }));
+        assert_eq!(d.drain(b"ef", 4), Ok(DrainStep::Done { consumed: 2 }));
+        assert!(d.is_done());
+
+        #[cfg(feature = "alloc")]
+        {
+            use marbhttp_body_secure::collect_secure_body_bounded;
+            let (col, n) = collect_secure_body_bounded(SecureFraming::Chunked, b"3\r\nabc\r\n0\r\nX-Check: 1\r\n\r\n", cfg).unwrap();
+            assert_eq!((col.body.as_slice(), n, col.trailers.len()), (b"abc".as_slice(), 25, 1));
+            // Forbidden trailer rejected by collect_secure_body_bounded
+            assert_eq!(collect_secure_body_bounded(SecureFraming::Chunked, b"0\r\nHost: evil\r\n\r\n", cfg), Err(SecureBodyError::TrailerFramingHeader));
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn secure_body_reader_bufread_and_into_parts() {
+        use marbhttp_body_secure::SecureBodyReader;
+        use std::io::{BufRead, Cursor};
+        let wire = b"4\r\nfoo\n\r\n0\r\n\r\nNEXT";
+        let mut r = SecureBodyReader::<_, 4096>::new(Cursor::new(&wire[..]), SecureBodyDecoder::new(SecureFraming::Chunked, SecureBodyConfig::new()).unwrap());
+        let mut line = String::new();
+        assert_eq!(r.read_line(&mut line).unwrap(), 4);
+        assert_eq!(line, "foo\n");
+        assert_eq!(r.read_line(&mut line).unwrap(), 0);
+        assert_eq!(r.remaining_wire(), b"NEXT");
+        let (_, dec, rem, trls) = r.into_parts();
+        assert!(dec.is_done());
+        assert_eq!(rem, b"NEXT");
+        assert!(trls.is_empty());
+    }
+
+    #[test]
+    fn wave24b_struct_packing_tight_form_budget_and_slow_trailer_precedence() {
+        use core::mem::size_of;
+        use marbhttp_body_secure::{form::SecureFormDecoder, SliceSink};
+
+        // Struct packing: SecureFormDecoder (-40B), SecureSseDecoder (-40B), SecureMultipartDecoder (-88B)
+        assert_eq!(size_of::<SecureFormDecoder>(), size_of::<marbhttp_body::form::FormDecoder>());
+        assert_eq!(size_of::<SecureSseDecoder>(), size_of::<marbhttp_body::sse::SseDecoder>());
+        assert!(size_of::<SecureMultipartDecoder>() <= size_of::<marbhttp_body::multipart::MultipartDecoder>() + 16);
+
+        const FORM_CFG: SecureFormConfig = SecureFormConfig::new().with_max_fields(12);
+        const FORM_DEC: SecureFormDecoder = SecureFormDecoder::new(FORM_CFG);
+        assert_eq!(FORM_DEC.secure_config(), FORM_CFG);
+        assert_eq!(FORM_DEC.config(), FORM_CFG.inner);
+
+        const SSE_CFG: SecureSseConfig = SecureSseConfig::new().with_max_line_bytes(1024);
+        const SSE_DEC: SecureSseDecoder = SecureSseDecoder::new(SSE_CFG);
+        assert_eq!(SSE_DEC.secure_config(), SSE_CFG);
+        assert_eq!(SSE_DEC.config(), SSE_CFG.inner);
+
+        let mp_cfg = SecureMultipartConfig::new().with_max_header_name(64).with_strict_no_underscores(false);
+        let mp_dec = SecureMultipartDecoder::new(b"b", mp_cfg).unwrap();
+        assert_eq!(mp_dec.secure_config(), mp_cfg);
+        assert_eq!(mp_dec.config(), mp_cfg.inner);
+
+        // Tight-budget FormEncoder valid write and small-sink precedence
+        let fcfg = SecureFormConfig::new().with_max_total_bytes(10);
+        let mut fenc = SecureFormEncoder::new(fcfg);
+        let mut tiny = [0u8; 4];
+        assert_eq!(fenc.field(b"a\xff\0", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::NullByte));
+        assert_eq!(fenc.field(b"a\xff", b"1234567890", &mut SliceSink::new(&mut tiny)), Err(FormError::InvalidUtf8));
+        assert_eq!(fenc.field(b"a b", b"12345678", &mut SliceSink::new(&mut tiny)), Err(FormError::TotalBytesTooLarge));
+        assert_eq!(fenc.field(b"a b", b"12", &mut SliceSink::new(&mut tiny)), Err(FormError::SinkOverflow));
+        let mut out = TestSink::default();
+        assert_eq!(fenc.field(b"a b", b"123456", &mut out), Ok(10));
+        assert_eq!(out.0, b"a+b=123456");
+
+        // Slow trailer validation error precedence with CTL bytes
+        let tcfg = SecureBodyConfig::new().with_max_trailer_line(32);
+        assert_eq!(validate_trailers(b"Host: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerFramingHeader));
+        assert_eq!(validate_trailers(b"X_Bad: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerUnderscore));
+        assert_eq!(validate_trailers(b"X Bad: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerMalformedName));
+        assert_eq!(validate_trailers(b"X-Ok: a\x01\r\n", &tcfg), Err(SecureBodyError::TrailerMalformedValue));
+        assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01", &tcfg, |_| {}), Err(SecureBodyError::Incomplete));
+        assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01\r", &tcfg, |_| {}), Err(SecureBodyError::Incomplete));
+        assert_eq!(decode_secure_chunked_with(b"0\r\nX-Ok: a\x01\rx", &tcfg, |_| {}), Err(SecureBodyError::MalformedTrailer));
+    }
+}
+
+mod wave25b_secure_guards {
+    use marbhttp_body::multipart::{MultipartError, MultipartStep};
+    use marbhttp_body::sse::{SseError, SseStep};
+    use marbhttp_body_secure::multipart::{SecureMultipartConfig, SecureMultipartDecoder, SecureMultipartEncoder};
+    use marbhttp_body_secure::sse::{SecureSseConfig, SecureSseDecoder};
+    use marbhttp_body_secure::{validate_trailers, Framing, SecureBodyConfig, SecureBodyDecoder, SecureBodyError, SecureChunkedDecoder, SecureTrailerIter, SliceSink, Step};
+    use marbhttp_header_secure::compact_items;
+
+    compact_items! {
+        #[test] fn secure_chunked_long_hex_varied_and_overhead_limits() {
+            let big = vec![b'z'; 0x10003];
+            let mut wire = Vec::new();
+            wire.extend_from_slice(b"10003;e=1\r\n");
+            wire.extend_from_slice(&big);
+            wire.extend_from_slice(b"\r\n0000000000000004\r\ntest\r\n0\r\n\r\n");
+            let cfg = SecureBodyConfig::new().with_max_body(1 << 20);
+            let mut eager = Vec::new();
+            let consumed = cfg.with_optional_trailer_allowlist(None).decode_chunked_with(&wire, |d| eager.extend_from_slice(d)).unwrap();
+            assert_eq!((consumed, eager.len()), (wire.len(), big.len() + 4));
+
+            for step_sz in [7, 1024, wire.len()] {
+                let (mut dec, mut bdec, mut pos, mut end, mut out) = (
+                    SecureChunkedDecoder::new(cfg),
+                    SecureBodyDecoder::new(Framing::Chunked, cfg).unwrap(),
+                    0usize,
+                    step_sz.min(wire.len()),
+                    Vec::new(),
+                );
+                while !dec.is_done() {
+                    match dec.step(&wire[pos..end]).unwrap() {
+                        Step::Data { data, consumed } => { out.extend_from_slice(data); pos += consumed; }
+                        Step::End { consumed, .. } => { assert_eq!(dec.wire_read(), (pos + consumed) as u64); break; }
+                        Step::Incomplete { consumed } => { pos += consumed; end = (end + step_sz).min(wire.len()); }
+                    }
+                    assert_eq!(dec.wire_read(), pos as u64);
+                    if pos == end { end = (end + step_sz).min(wire.len()); }
+                }
+                assert!(dec.is_done() && out == eager);
+
+                let (mut bpos, mut bend, mut bout) = (0usize, step_sz.min(wire.len()), Vec::new());
+                while !bdec.is_done() {
+                    match bdec.step(&wire[bpos..bend]).unwrap() {
+                        Step::Data { data, consumed } => { bout.extend_from_slice(data); bpos += consumed; }
+                        Step::End { consumed, .. } => { assert_eq!(bdec.wire_read(), (bpos + consumed) as u64); break; }
+                        Step::Incomplete { consumed } => { bpos += consumed; bend = (bend + step_sz).min(wire.len()); }
+                    }
+                    assert_eq!(bdec.wire_read(), bpos as u64);
+                    if bpos == bend { bend = (bend + step_sz).min(wire.len()); }
+                }
+                assert!(bdec.is_done() && bout == eager);
+            }
+
+            let ovh_cfg = SecureBodyConfig::new().with_max_extension(2048).with_max_total_ext_bytes(200_000).with_max_body(1 << 20);
+            let ext = format!("1;a={}\r\nx\r\n", "b".repeat(1000));
+            let mut ovh_wire = Vec::new();
+            for _ in 0..120 { ovh_wire.extend_from_slice(ext.as_bytes()); }
+            ovh_wire.extend_from_slice(b"0\r\n\r\n");
+            let mut dec = SecureChunkedDecoder::new(ovh_cfg);
+            let mut pos = 0;
+            let mut err = None;
+            while pos < ovh_wire.len() {
+                match dec.step(&ovh_wire[pos..]) {
+                    Ok(Step::Data { consumed, .. }) => pos += consumed,
+                    Ok(Step::End { .. } | Step::Incomplete { .. }) => break,
+                    Err(e) => { err = Some(e); break; }
+                }
+            }
+            assert_eq!(err, Some(SecureBodyError::OverheadTooLarge));
+        }
+
+        #[test] fn secure_sse_limits_on_split_and_buffered_paths() {
+            let mut dec = SecureSseDecoder::new(SecureSseConfig::new().with_max_line_bytes(16));
+            assert_eq!(dec.step(&[b'a'; 10]), Ok(SseStep::Incomplete { consumed: 0 }));
+            assert_eq!(dec.step(&[b'a'; 17]), Err(SseError::LineTooLong));
+
+            let mut dec2 = SecureSseDecoder::new(SecureSseConfig::new().with_max_stream_bytes(20));
+            assert_eq!(dec2.step(b"data: 123456\n"), Ok(SseStep::Data { data: b"123456", consumed: 13 }));
+            assert_eq!(dec2.step(b"data: 789012"), Err(SseError::StreamTooLarge));
+
+            let mut dec3 = SecureSseDecoder::new(SecureSseConfig::new().with_max_comment_bytes(8));
+            assert_eq!(dec3.step(b":123456789"), Err(SseError::CommentTooLarge));
+
+            let mut dec4 = SecureSseDecoder::new(SecureSseConfig::new().with_max_event_bytes(20));
+            assert_eq!(dec4.step(b"data: 12345678\n"), Ok(SseStep::Data { data: b"12345678", consumed: 15 }));
+            assert_eq!(dec4.step(b"data: 90123"), Err(SseError::EventTooLarge));
+        }
+
+        #[test] fn secure_short_trailers_and_multipart_controls() {
+            let cfg = SecureBodyConfig::new();
+            let short_trls = b"a: 1\r\nx-b: 2\r\nx-16-byte-hdr: val\r\n";
+            assert_eq!(validate_trailers(short_trls, &cfg), Ok(()));
+            let count = SecureTrailerIter::new(short_trls, cfg).collect::<Result<Vec<_>, _>>().unwrap().len();
+            assert_eq!(count, 3);
+            assert_eq!(validate_trailers(b"a: 1\x7f\r\n", &cfg), Err(SecureBodyError::TrailerMalformedValue));
+
+            let bnd = b"----SecBoundary12345";
+            let body = b"{\"k\":\"v\"}\r\n".repeat(4000);
+            let wire = [b"--".as_slice(), bnd, b"\r\nContent-Disposition: form-data; name=\"d\"\r\n\r\n", &body, b"\r\n--", bnd, b"--\r\n"].concat();
+            let mut mdec = SecureMultipartDecoder::new(bnd, SecureMultipartConfig::new()).unwrap();
+            let (mut pos, mut got) = (0usize, Vec::new());
+            while pos < wire.len() {
+                match mdec.step(&wire[pos..]).unwrap() {
+                    MultipartStep::Body { data, consumed } => { got.extend_from_slice(data); pos += consumed; }
+                    MultipartStep::PartStart { consumed } | MultipartStep::Header { consumed, .. } | MultipartStep::HeadersEnd { consumed } | MultipartStep::PartEnd { consumed } | MultipartStep::Done { consumed } | MultipartStep::Incomplete { consumed } => pos += consumed,
+                }
+                if mdec.is_done() { break; }
+            }
+            assert!(mdec.is_done() && got == body);
+
+            for bad in ["a\0b.txt", "a\tb.txt", "a\rb.txt", "a\nb.txt", "a\x7fb.txt"] {
+                let mut enc = SecureMultipartEncoder::new(b"bnd", SecureMultipartConfig::new()).unwrap();
+                let mut buf = [0u8; 256];
+                let mut sink = SliceSink::new(&mut buf);
+                assert_eq!(enc.start_form_part_utf8(b"f", Some(bad), None, [], &mut sink), Err(MultipartError::InvalidField));
+            }
+        }
+    }
+}
+
+mod wave26b_secure_chunked_guards {
+    use core::hash::{Hash, Hasher};
+    use marbhttp_body_secure::{
+        decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, validate_trailers, SecureAllowlistConfig, SecureBodyConfig, SecureBodyError, SecureChunkedDecoder, SecureEncodePolicy, SecureTrailerIter,
+        TrailerAllowlist,
+    };
+
+    fn assert_hash_eq<T: Hash + Eq + Clone + core::fmt::Debug>(v: T) {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        v.hash(&mut h1);
+        v.clone().hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+    }
+
+    #[test]
+    fn secure_avx2_trailer_straddle_boundaries_16_to_68_bytes() {
+        let cfg = SecureBodyConfig::new();
+        for val_len in 8..=68 {
+            let val = vec![b'a'; val_len];
+            let trl_block = [b"X-Hdr: ".as_slice(), &val, b"\r\n"].concat();
+            let wire = [b"0\r\n".as_slice(), &trl_block, b"\r\n"].concat();
+            assert_eq!(validate_trailers(&trl_block, &cfg), Ok(()));
+            let dec = decode_secure_chunked_with_trailers(&wire, &cfg, |_| {}).unwrap();
+            let trls: Vec<_> = SecureTrailerIter::new(dec.trailers, cfg).map(|r| r.unwrap()).collect();
+            assert_eq!(trls.len(), 1);
+            assert_eq!(trls[0].value, val.as_slice());
+
+            let mut ip_buf = wire.clone();
+            let ip = decode_secure_chunked_in_place(&mut ip_buf, &cfg).unwrap();
+            assert_eq!(ip.trailers(&ip_buf), trl_block.as_slice());
+
+            for ctl in [0x00u8, 0x01, 0x07, 0x1F, 0x7F] {
+                for ctl_pos in [0, 15, 16, 31, 32, 33, 47, 48, 63, 64] {
+                    if ctl_pos < val_len {
+                        let mut bv = vec![b'v'; val_len];
+                        bv[ctl_pos] = ctl;
+                        let bad_block = [b"X-Ctl: ".as_slice(), &bv, b"\r\n"].concat();
+                        let bwire = [b"0\r\n".as_slice(), &bad_block, b"\r\n"].concat();
+                        assert_eq!(validate_trailers(&bad_block, &cfg), Err(SecureBodyError::TrailerMalformedValue), "val_len={val_len} ctl={ctl:#x} ctl_pos={ctl_pos}");
+                        assert_eq!(decode_secure_chunked_with_trailers(&bwire, &cfg, |_| {}), Err(SecureBodyError::TrailerMalformedValue));
+                        let mut ip_bad = bwire.clone();
+                        assert_eq!(decode_secure_chunked_in_place(&mut ip_bad, &cfg), Err(SecureBodyError::TrailerMalformedValue));
+                        let mut pull = SecureChunkedDecoder::new(cfg);
+                        assert_eq!(pull.step(&bwire), Err(SecureBodyError::TrailerMalformedValue));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secure_body_types_implement_hash_eq_clone_debug() {
+        assert_hash_eq(SecureBodyError::TrailerFramingHeader);
+        assert_hash_eq(SecureBodyConfig::new());
+        let allow = TrailerAllowlist::from_slice(&[b"x-digest"]);
+        assert_hash_eq(allow);
+        assert_hash_eq(SecureAllowlistConfig { config: SecureBodyConfig::new(), allowlist: Some(&allow) });
+        assert_hash_eq(SecureEncodePolicy::new(SecureBodyConfig::new()));
+    }
 }
