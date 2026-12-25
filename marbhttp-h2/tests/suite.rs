@@ -1,6 +1,6 @@
 marbhttp_header_secure::compact_items! {
-mod common; #[path = "common/data.rs"] mod data; #[path = "common/hdr.rs"] mod hdr; #[path = "common/rst.rs"] mod rst;
-use common::enc_frame as enc_f; use data::data_f; use hdr::hdr_f; use marbhttp_h2::*; use marbhttp_header_secure::{compact_items, SecureConfig, SecureError}; use rst::rst_f;
+mod common;
+use common::{enc_frame as enc_f, enc_headers, hdr_f}; use marbhttp_h2::*; use marbhttp_header_secure::{compact_items, SecureConfig, SecureError};
 }
 
 macro_rules! def_helpers {
@@ -10,10 +10,12 @@ def_helpers! {
     hex(s: &str) -> Vec<u8> => { let b: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect(); assert_eq!(b.len() % 2, 0); b.as_chunks::<2>().0.iter().map(|c| (((c[0] as char).to_digit(16).unwrap() as u8) << 4) | ((c[1] as char).to_digit(16).unwrap() as u8)).collect() };
     decode_vec(dec: &mut HpackDecoder, block: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> => { let mut sc = HeaderBlockScratch::new(); dec.decode_into(block, &mut sc, 65_536).unwrap(); sc.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect() };
     encode_req(enc: &mut HpackEncoder, headers: &[(&[u8], &[u8])]) -> Vec<u8> => { let mut out = Vec::new(); enc.encode_into(headers, &mut out); out };
+    data_f(sid: u32, es: bool, data: &[u8]) -> Vec<u8> => enc_f(&Frame::Data { stream_id: sid, end_stream: es, data, pad_len: 0 });
+    rst_f(sid: u32) -> Vec<u8> => enc_f(&Frame::RstStream { stream_id: sid, error_code: ErrorCode::Cancel });
     set_ack_f() -> Vec<u8> => enc_f(&Frame::Settings { ack: true, payload: &[] });
     set_f(settings: &[Setting]) -> Vec<u8> => { let mut out = Vec::new(); encode_settings(settings, &mut out).unwrap(); out };
     wu_f(sid: u32, increment: u32) -> Vec<u8> => enc_f(&Frame::WindowUpdate { stream_id: sid, increment });
-    std_req(method: &[u8], path: &[u8]) -> Vec<u8> => rst::std_req(method, b"ex.com", path);
+    std_req(method: &[u8], path: &[u8]) -> Vec<u8> => enc_headers(&[(b":method", method), (b":scheme", b"https"), (b":authority", b"ex.com"), (b":path", path)], 0);
     scratch_of(pairs: &[(&[u8], &[u8])]) -> HeaderBlockScratch => { let mut sc = HeaderBlockScratch::new(); for &(n, v) in pairs { sc.push_raw(n, v).unwrap(); } sc };
     srv() -> H2Connection => H2Connection::new(H2Config::new());
     cli() -> H2Connection => H2Connection::new_client(H2Config::new());
