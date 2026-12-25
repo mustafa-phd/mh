@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
+if (set -o pipefail) 2>/dev/null; then
+    set -o pipefail
+fi
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 ITERS=5000
 FUZZ_SECS=10
 RUN_FUZZ=1
+SHOW_INVENTORY=0
 ORACLE_TMP_DIR=""
 H2_SRV_PID=""
 
 cleanup() {
-    if [[ -n "${H2_SRV_PID:-}" ]]; then
+    if [ -n "${H2_SRV_PID:-}" ]; then
         kill "$H2_SRV_PID" 2>/dev/null || true
     fi
-    if [[ -n "${ORACLE_TMP_DIR:-}" && -d "$ORACLE_TMP_DIR" ]]; then
+    if [ -n "${ORACLE_TMP_DIR:-}" ] && [ -d "$ORACLE_TMP_DIR" ]; then
         rm -rf "$ORACLE_TMP_DIR"
     fi
 }
@@ -25,23 +29,27 @@ usage() {
 Usage: bench/verify/run_security_verify.sh [OPTIONS]
 
 Runs all built-in marbhttp verification gates (bench tests, rfc_conformance,
-sec_diff, difffuzz, proto_harness --self-test, C-ABI oracle, ABNF spec check)
-and automatically detects + runs bounded local checks (or emits structured
-[SKIP: install ...] guidance) for every external security, fuzzing, conformance,
-smuggling/differential, and formal verification tool.
+sec_diff, difffuzz, fuzz_all, proto_harness --self-test, C-ABI oracle, ABNF
+spec check) and executes installed local verification tools (libFuzzer,
+Valgrind, h2spec, Miri via scripts/miri_verify.sh --full, Kani, CBMC).
+
+By default, only executed verification checks (and skips for executable gates
+not installed locally) are reported. Pass --inventory to also probe optional
+unexecuted external security/fuzzing/formal tools.
 
 Options:
-  --iters <N>       Iteration count for difffuzz (default: 5000).
+  --iters <N>       Iteration count for difffuzz/fuzz_all (default: 5000).
   --fuzz-secs <N>   Max seconds per fuzzer target when installed (default: 10).
   --skip-fuzz       Skip external fuzzing targets even if installed.
+  --inventory       Also probe and report unexecuted external tool inventory.
   -h, --help        Show this help message and exit.
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
+while [ "$#" -gt 0 ]; do
     case "$1" in
         --iters)
-            [[ $# -ge 2 ]] || { echo "error: --iters requires a value" >&2; exit 2; }
+            [ "$#" -ge 2 ] || { echo "error: --iters requires a value" >&2; exit 2; }
             ITERS="$2"
             shift 2
             ;;
@@ -50,7 +58,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --fuzz-secs)
-            [[ $# -ge 2 ]] || { echo "error: --fuzz-secs requires a value" >&2; exit 2; }
+            [ "$#" -ge 2 ] || { echo "error: --fuzz-secs requires a value" >&2; exit 2; }
             FUZZ_SECS="$2"
             shift 2
             ;;
@@ -60,6 +68,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-fuzz)
             RUN_FUZZ=0
+            shift
+            ;;
+        --inventory)
+            SHOW_INVENTORY=1
             shift
             ;;
         -h|--help)
@@ -73,26 +85,26 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-SUMMARY_CATS=()
-SUMMARY_TOOLS=()
-SUMMARY_STATUS=()
-SUMMARY_NOTES=()
+SUMMARY_ROWS=""
 PASS_COUNT=0
 DETECTED_COUNT=0
 SKIP_COUNT=0
 
 record_result() {
-    local cat="$1"
-    local tool="$2"
-    local status="$3"
-    local note="$4"
-    SUMMARY_CATS+=("$cat")
-    SUMMARY_TOOLS+=("$tool")
-    SUMMARY_STATUS+=("$status")
-    SUMMARY_NOTES+=("$note")
-    if [[ "$status" == "PASS" ]]; then
+    cat_name="$1"
+    tool_name="$2"
+    status="$3"
+    note="$4"
+    row="$(printf '| %-16s | %-30s | [%-8s] | %s' "$cat_name" "$tool_name" "$status" "$note")"
+    if [ -z "$SUMMARY_ROWS" ]; then
+        SUMMARY_ROWS="$row"
+    else
+        SUMMARY_ROWS="${SUMMARY_ROWS}
+${row}"
+    fi
+    if [ "$status" = "PASS" ]; then
         PASS_COUNT=$((PASS_COUNT + 1))
-    elif [[ "$status" == "DETECTED" ]]; then
+    elif [ "$status" = "DETECTED" ]; then
         DETECTED_COUNT=$((DETECTED_COUNT + 1))
     else
         SKIP_COUNT=$((SKIP_COUNT + 1))
@@ -107,17 +119,16 @@ has_nightly() {
     rustup toolchain list 2>/dev/null | grep -q '^nightly'
 }
 
-# Detect an external CLI binary (or env-var directory override), run a bounded
-# smoke probe when present, or emit structured [SKIP: install ...] guidance.
+# Detect an external CLI binary (or env-var directory override) when --inventory is enabled.
 detect_external_tool() {
-    local cat="$1"
-    local name="$2"
-    local bin_list="$3"
-    local env_dir_var="$4"
-    local install_hint="$5"
+    [ "$SHOW_INVENTORY" -eq 1 ] || return 0
+    cat_name="$1"
+    name="$2"
+    bin_list="$3"
+    env_dir_var="$4"
+    install_hint="$5"
 
-    local found_bin=""
-    local candidate
+    found_bin=""
     for candidate in $bin_list; do
         if command -v "$candidate" >/dev/null 2>&1; then
             found_bin="$candidate"
@@ -125,20 +136,24 @@ detect_external_tool() {
         fi
     done
 
-    if [[ -n "$found_bin" ]]; then
+    if [ -n "$found_bin" ]; then
         printf '  [DETECTED] %s detected (%s; not executed against marbhttp)\n' "$name" "$found_bin"
-        record_result "$cat" "$name" "DETECTED" "detected: $found_bin (not executed)"
+        record_result "$cat_name" "$name" "DETECTED" "detected: $found_bin (not executed)"
         return 0
     fi
 
-    if [[ -n "$env_dir_var" && -n "${!env_dir_var:-}" && -e "${!env_dir_var}" ]]; then
-        printf '  [DETECTED] %s detected via %s=%s (not executed against marbhttp)\n' "$name" "$env_dir_var" "${!env_dir_var}"
-        record_result "$cat" "$name" "DETECTED" "detected via $env_dir_var (not executed)"
+    env_val=""
+    if [ -n "$env_dir_var" ]; then
+        eval "env_val=\${${env_dir_var}:-}"
+    fi
+    if [ -n "$env_val" ] && [ -e "$env_val" ]; then
+        printf '  [DETECTED] %s detected via %s=%s (not executed against marbhttp)\n' "$name" "$env_dir_var" "$env_val"
+        record_result "$cat_name" "$name" "DETECTED" "detected via $env_dir_var (not executed)"
         return 0
     fi
 
     printf '  [SKIP: install %s] %s not installed locally.\n' "$install_hint" "$name"
-    record_result "$cat" "$name" "SKIP" "install: $install_hint"
+    record_result "$cat_name" "$name" "SKIP" "install: $install_hint"
 }
 
 # =============================================================================
@@ -152,8 +167,8 @@ printf '  [run] cargo test --release -p bench\n'
 cargo test --release -p bench
 record_result "Core" "cargo test -p bench" "PASS" "all bench debug & release unit/parity tests passed"
 
-printf '  [run] alloc feature tests (marbhttp-header-secure, marbhttp-body, marbhttp-body-secure)\n'
-cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
+printf '  [run] alloc feature tests (marbhttp-header, marbhttp-header-secure, marbhttp-body, marbhttp-body-secure)\n'
+cargo test --no-default-features --features alloc --lib --tests -p marbhttp-header -p marbhttp-header-secure -p marbhttp-body -p marbhttp-body-secure
 record_result "Core" "alloc feature tests" "PASS" "no_std+alloc suite tests passed"
 
 case "$(uname -m)" in
@@ -188,7 +203,7 @@ printf '  [run] proto_harness --self-test (stdin/loopback TCP/grammar seeds/qlog
 cargo run --release -p bench --bin proto_harness -- --self-test
 record_result "Core" "proto_harness" "PASS" "stdin/TCP/grammar-seeds/qlog self-test passed"
 
-if [[ ! -s bench/verify/http_grammar.abnf ]]; then
+if [ ! -s bench/verify/http_grammar.abnf ]; then
     echo "error: missing bench/verify/http_grammar.abnf" >&2
     exit 1
 fi
@@ -202,7 +217,7 @@ if command -v gcc >/dev/null 2>&1; then
 elif command -v clang >/dev/null 2>&1; then
     CC_BIN="clang"
 fi
-if [[ -n "$CC_BIN" ]]; then
+if [ -n "$CC_BIN" ]; then
     ORACLE_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marbhttp_c_abi_oracle.XXXXXX")"
     chmod 0700 "$ORACLE_TMP_DIR"
     ORACLE_BIN="${ORACLE_TMP_DIR}/c_abi_oracle"
@@ -221,7 +236,7 @@ fi
 # =============================================================================
 step "2/5 Coverage-guided, grammar & stateful fuzzers + sanitizers"
 
-if [[ "$RUN_FUZZ" -eq 0 ]]; then
+if [ "$RUN_FUZZ" -eq 0 ]; then
     echo "  [SKIP: --skip-fuzz] libFuzzer + ASan skipped via --skip-fuzz."
     record_result "Fuzz/Sanitizers" "libFuzzer (cargo-fuzz)" "SKIP" "skipped via --skip-fuzz"
     record_result "Fuzz/Sanitizers" "ASan" "SKIP" "skipped via --skip-fuzz"
@@ -242,26 +257,6 @@ else
     fi
 fi
 
-if [[ "$RUN_FUZZ" -eq 0 ]]; then
-    record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "SKIP" "skipped via --skip-fuzz"
-elif cargo afl --version >/dev/null 2>&1 || command -v afl-fuzz >/dev/null 2>&1; then
-    echo "  [DETECTED] AFL++ detected (not executed against marbhttp)"
-    record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "DETECTED" "AFL++ toolchain available (not executed)"
-else
-    echo "  [SKIP: install cargo install afl (or apt install afl++)] AFL++ not installed."
-    record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "SKIP" "install: cargo install afl / apt install afl++"
-fi
-
-if [[ "$RUN_FUZZ" -eq 0 ]]; then
-    record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "SKIP" "skipped via --skip-fuzz"
-elif cargo hfuzz version >/dev/null 2>&1 || command -v honggfuzz >/dev/null 2>&1; then
-    echo "  [DETECTED] honggfuzz detected (not executed against marbhttp)"
-    record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "DETECTED" "honggfuzz toolchain available (not executed)"
-else
-    echo "  [SKIP: install cargo install honggfuzz] honggfuzz not installed."
-    record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "SKIP" "install: cargo install honggfuzz"
-fi
-
 if command -v valgrind >/dev/null 2>&1; then
     echo "  [run] valgrind --error-exitcode=1 --leak-check=full ./target/release/proto_harness --self-test"
     valgrind --error-exitcode=1 --leak-check=full ./target/release/proto_harness --self-test
@@ -271,39 +266,59 @@ else
     record_result "Fuzz/Sanitizers" "Valgrind" "SKIP" "install: apt install valgrind"
 fi
 
-detect_external_tool "Fuzz/Sanitizers" "LibAFL / LibAFLstar" "libafl_cc libafl_cxx libaflstar" "LIBAFL_DIR" "https://github.com/AFLplusplus/LibAFL (cargo add libafl)"
-detect_external_tool "Fuzz/Sanitizers" "Nautilus" "nautilus" "NAUTILUS_DIR" "https://github.com/nautilus-fuzz/nautilus"
-detect_external_tool "Fuzz/Sanitizers" "GrammarMutator" "grammar-mutator grammar_mutator" "GRAMMAR_MUTATOR_DIR" "https://github.com/AFLplusplus/Grammar-Mutator"
-detect_external_tool "Fuzz/Sanitizers" "Gramatron" "gramatron" "GRAMATRON_DIR" "https://github.com/HexHive/Gramatron"
-detect_external_tool "Fuzz/Sanitizers" "dippy_gram" "dippy_gram" "DIPPY_GRAM_DIR" "https://github.com/dippy-gram/dippy_gram"
-detect_external_tool "Fuzz/Sanitizers" "AFLNet" "aflnet afl-fuzz-net" "AFLNET_DIR" "https://github.com/aflnet/aflnet"
-detect_external_tool "Fuzz/Sanitizers" "StateAFL" "stateafl" "STATEAFL_DIR" "https://github.com/stateafl/stateafl"
-detect_external_tool "Fuzz/Sanitizers" "NSFuzz" "nsfuzz" "NSFUZZ_DIR" "https://github.com/fuzz-evaluator/NSFuzz"
-detect_external_tool "Fuzz/Sanitizers" "ChatAFL" "chatafl" "CHATAFL_DIR" "https://github.com/ChatAFLndss/ChatAFL"
-detect_external_tool "Fuzz/Sanitizers" "ProFuzzBench" "profuzzbench" "PROFUZZBENCH_DIR" "https://github.com/profuzzbench/profuzzbench"
-detect_external_tool "Fuzz/Sanitizers" "Nyx-Net" "nyx-net" "NYX_NET_DIR" "https://github.com/nyx-fuzz/Nyx-Net"
-detect_external_tool "Fuzz/Sanitizers" "LLM-Boofuzz" "llm-boofuzz boofuzz" "LLM_BOOFUZZ_DIR" "pip install boofuzz (LLM-Boofuzz)"
-detect_external_tool "Fuzz/Sanitizers" "QuicDrawH3" "quicdrawh3" "QUICDRAWH3_DIR" "https://github.com/quic-fuzz/QuicDrawH3 (vectors also in sec_diff)"
-detect_external_tool "Fuzz/Sanitizers" "QUIC-Fuzz" "quic-fuzz" "QUIC_FUZZ_DIR" "QUIC-Fuzz harness (vectors also in sec_diff)"
-detect_external_tool "Fuzz/Sanitizers" "QUIC-Ivy" "ivy_check quic-ivy" "QUIC_IVY_DIR" "https://github.com/ElNiak/QUIC-Ivy"
-detect_external_tool "Fuzz/Sanitizers" "QUIC-Tracker" "quic-tracker" "QUIC_TRACKER_DIR" "https://github.com/QUIC-Tracker/quic-tracker"
-detect_external_tool "Fuzz/Sanitizers" "QUIC Interop" "quic-interop-runner" "QUIC_INTEROP_DIR" "https://github.com/quic-interop/quic-interop-runner"
-detect_external_tool "Fuzz/Sanitizers" "qlog / qvis" "qvis qlog-cli" "QLOG_DIR" "https://github.com/quiclog/qvis (trace via proto_harness --emit-qlog)"
+if [ "$SHOW_INVENTORY" -eq 1 ]; then
+    if [ "$RUN_FUZZ" -eq 0 ]; then
+        record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "SKIP" "skipped via --skip-fuzz"
+    elif cargo afl --version >/dev/null 2>&1 || command -v afl-fuzz >/dev/null 2>&1; then
+        echo "  [DETECTED] AFL++ detected (not executed against marbhttp)"
+        record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "DETECTED" "AFL++ toolchain available (not executed)"
+    else
+        echo "  [SKIP: install cargo install afl (or apt install afl++)] AFL++ not installed."
+        record_result "Fuzz/Sanitizers" "AFL++ (cargo-afl/afl-fuzz)" "SKIP" "install: cargo install afl / apt install afl++"
+    fi
+
+    if [ "$RUN_FUZZ" -eq 0 ]; then
+        record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "SKIP" "skipped via --skip-fuzz"
+    elif cargo hfuzz version >/dev/null 2>&1 || command -v honggfuzz >/dev/null 2>&1; then
+        echo "  [DETECTED] honggfuzz detected (not executed against marbhttp)"
+        record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "DETECTED" "honggfuzz toolchain available (not executed)"
+    else
+        echo "  [SKIP: install cargo install honggfuzz] honggfuzz not installed."
+        record_result "Fuzz/Sanitizers" "honggfuzz (cargo-hfuzz)" "SKIP" "install: cargo install honggfuzz"
+    fi
+
+    detect_external_tool "Fuzz/Sanitizers" "LibAFL / LibAFLstar" "libafl_cc libafl_cxx libaflstar" "LIBAFL_DIR" "https://github.com/AFLplusplus/LibAFL (cargo add libafl)"
+    detect_external_tool "Fuzz/Sanitizers" "Nautilus" "nautilus" "NAUTILUS_DIR" "https://github.com/nautilus-fuzz/nautilus"
+    detect_external_tool "Fuzz/Sanitizers" "GrammarMutator" "grammar-mutator grammar_mutator" "GRAMMAR_MUTATOR_DIR" "https://github.com/AFLplusplus/Grammar-Mutator"
+    detect_external_tool "Fuzz/Sanitizers" "Gramatron" "gramatron" "GRAMATRON_DIR" "https://github.com/HexHive/Gramatron"
+    detect_external_tool "Fuzz/Sanitizers" "dippy_gram" "dippy_gram" "DIPPY_GRAM_DIR" "https://github.com/dippy-gram/dippy_gram"
+    detect_external_tool "Fuzz/Sanitizers" "AFLNet" "aflnet afl-fuzz-net" "AFLNET_DIR" "https://github.com/aflnet/aflnet"
+    detect_external_tool "Fuzz/Sanitizers" "StateAFL" "stateafl" "STATEAFL_DIR" "https://github.com/stateafl/stateafl"
+    detect_external_tool "Fuzz/Sanitizers" "NSFuzz" "nsfuzz" "NSFUZZ_DIR" "https://github.com/fuzz-evaluator/NSFuzz"
+    detect_external_tool "Fuzz/Sanitizers" "ChatAFL" "chatafl" "CHATAFL_DIR" "https://github.com/ChatAFLndss/ChatAFL"
+    detect_external_tool "Fuzz/Sanitizers" "ProFuzzBench" "profuzzbench" "PROFUZZBENCH_DIR" "https://github.com/profuzzbench/profuzzbench"
+    detect_external_tool "Fuzz/Sanitizers" "Nyx-Net" "nyx-net" "NYX_NET_DIR" "https://github.com/nyx-fuzz/Nyx-Net"
+    detect_external_tool "Fuzz/Sanitizers" "LLM-Boofuzz" "llm-boofuzz boofuzz" "LLM_BOOFUZZ_DIR" "pip install boofuzz (LLM-Boofuzz)"
+    detect_external_tool "Fuzz/Sanitizers" "QuicDrawH3" "quicdrawh3" "QUICDRAWH3_DIR" "https://github.com/quic-fuzz/QuicDrawH3 (vectors also in sec_diff)"
+    detect_external_tool "Fuzz/Sanitizers" "QUIC-Fuzz" "quic-fuzz" "QUIC_FUZZ_DIR" "QUIC-Fuzz harness (vectors also in sec_diff)"
+    detect_external_tool "Fuzz/Sanitizers" "QUIC-Ivy" "ivy_check quic-ivy" "QUIC_IVY_DIR" "https://github.com/ElNiak/QUIC-Ivy"
+    detect_external_tool "Fuzz/Sanitizers" "QUIC-Tracker" "quic-tracker" "QUIC_TRACKER_DIR" "https://github.com/QUIC-Tracker/quic-tracker"
+    detect_external_tool "Fuzz/Sanitizers" "QUIC Interop" "quic-interop-runner" "QUIC_INTEROP_DIR" "https://github.com/quic-interop/quic-interop-runner"
+    detect_external_tool "Fuzz/Sanitizers" "qlog / qvis" "qvis qlog-cli" "QLOG_DIR" "https://github.com/quiclog/qvis (trace via proto_harness --emit-qlog)"
+fi
 
 # =============================================================================
 # 3. RFC & Conformance Suites (RFC 9110/9111/9112/9113/9114/9651/3986)
 # =============================================================================
 step "3/5 RFC & conformance suites"
 
-detect_external_tool "RFC/Conformance" "h1spec" "h1spec" "H1SPEC_DIR" "h1spec (RFC 9112 vectors also in rfc_conformance)"
-detect_external_tool "RFC/Conformance" "Http11Probe" "http11probe Http11Probe" "HTTP11PROBE_DIR" "Http11Probe (RFC 9112 vectors also in rfc_conformance)"
 H2SPEC_BIN=""
 if command -v h2spec >/dev/null 2>&1; then
     H2SPEC_BIN="$(command -v h2spec)"
-elif [[ -n "${H2SPEC_DIR:-}" && -x "${H2SPEC_DIR}/h2spec" ]]; then
+elif [ -n "${H2SPEC_DIR:-}" ] && [ -x "${H2SPEC_DIR}/h2spec" ]; then
     H2SPEC_BIN="${H2SPEC_DIR}/h2spec"
 fi
-if [[ -n "$H2SPEC_BIN" ]]; then
+if [ -n "$H2SPEC_BIN" ]; then
     cargo build --release -p bench --bin proto_harness >/dev/null
     H2_PORT="$(python3 -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo 18082)"
     ./target/release/proto_harness --h2-tcp-server "127.0.0.1:${H2_PORT}" >/dev/null 2>&1 &
@@ -315,51 +330,59 @@ if [[ -n "$H2SPEC_BIN" ]]; then
     kill "$H2_SRV_PID" 2>/dev/null || true
     wait "$H2_SRV_PID" 2>/dev/null || true
     H2_SRV_PID=""
-    if [[ "$h2_rc" -ne 0 ]]; then
+    if [ "$h2_rc" -ne 0 ]; then
         echo "error: h2spec failed (exit $h2_rc)" >&2
         exit "$h2_rc"
     fi
     record_result "RFC/Conformance" "h2spec" "PASS" "executed against proto_harness --h2-tcp-server (port ${H2_PORT})"
 else
-    detect_external_tool "RFC/Conformance" "h2spec" "h2spec" "H2SPEC_DIR" "go install github.com/summerwind/h2spec/cmd/h2spec@latest"
+    echo "  [SKIP: install go install github.com/summerwind/h2spec/cmd/h2spec@latest] h2spec not installed locally."
+    record_result "RFC/Conformance" "h2spec" "SKIP" "install: go install github.com/summerwind/h2spec/cmd/h2spec@latest"
 fi
-detect_external_tool "RFC/Conformance" "h3spec" "h3spec" "H3SPEC_DIR" "https://github.com/kazu-yamamoto/h3spec"
-detect_external_tool "RFC/Conformance" "h3i" "h3i" "H3I_DIR" "cargo install h3i"
-detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "git clone https://github.com/http2jp/hpack-test-case (RFC 7541 vectors also in rfc_conformance)"
-detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" "STRUCTURED_FIELD_TESTS_DIR" "git clone https://github.com/httpwg/structured-field-tests (RFC 9651 vectors also in rfc_conformance)"
-if [[ -d "$ROOT_DIR/target/competitors-h2-h3-cache/src/ls-qpack" ]]; then
-    echo "  [DETECTED] ls-qpack cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
-    record_result "RFC/Conformance" "ls-qpack" "DETECTED" "cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
-else
-    detect_external_tool "RFC/Conformance" "ls-qpack" "ls-qpack" "LS_QPACK_DIR" "bench/competitors_ext/run_h2_h3.sh --only ls-qpack"
+
+if [ "$SHOW_INVENTORY" -eq 1 ]; then
+    detect_external_tool "RFC/Conformance" "h1spec" "h1spec" "H1SPEC_DIR" "h1spec (RFC 9112 vectors also in rfc_conformance)"
+    detect_external_tool "RFC/Conformance" "Http11Probe" "http11probe Http11Probe" "HTTP11PROBE_DIR" "Http11Probe (RFC 9112 vectors also in rfc_conformance)"
+    detect_external_tool "RFC/Conformance" "h3spec" "h3spec" "H3SPEC_DIR" "https://github.com/kazu-yamamoto/h3spec"
+    detect_external_tool "RFC/Conformance" "h3i" "h3i" "H3I_DIR" "cargo install h3i"
+    detect_external_tool "RFC/Conformance" "hpack-test-case" "hpack-test-case" "HPACK_TEST_CASE_DIR" "git clone https://github.com/http2jp/hpack-test-case (RFC 7541 vectors also in rfc_conformance)"
+    detect_external_tool "RFC/Conformance" "structured-field-tests" "structured-field-tests" "STRUCTURED_FIELD_TESTS_DIR" "git clone https://github.com/httpwg/structured-field-tests (RFC 9651 vectors also in rfc_conformance)"
+    if [ -d "$ROOT_DIR/target/competitors-h2-h3-cache/src/ls-qpack" ]; then
+        echo "  [DETECTED] ls-qpack cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
+        record_result "RFC/Conformance" "ls-qpack" "DETECTED" "cached in target/competitors-h2-h3-cache/src/ls-qpack (not executed)"
+    else
+        detect_external_tool "RFC/Conformance" "ls-qpack" "ls-qpack" "LS_QPACK_DIR" "bench/competitors_ext/run_h2_h3.sh --only ls-qpack"
+    fi
+    detect_external_tool "RFC/Conformance" "quic-go" "quic-go" "QUIC_GO_DIR" "go get github.com/quic-go/quic-go"
+    detect_external_tool "RFC/Conformance" "tokio-quiche" "tokio-quiche" "TOKIO_QUICHE_DIR" "https://github.com/cloudflare/quiche/tree/master/tokio-quiche"
 fi
-detect_external_tool "RFC/Conformance" "quic-go" "quic-go" "QUIC_GO_DIR" "go get github.com/quic-go/quic-go"
-detect_external_tool "RFC/Conformance" "tokio-quiche" "tokio-quiche" "TOKIO_QUICHE_DIR" "https://github.com/cloudflare/quiche/tree/master/tokio-quiche"
 
 # =============================================================================
-# 4. Differential & Smuggling Suites
+# 4. Differential & Smuggling Suites (Inventory only)
 # =============================================================================
-step "4/5 Differential & HTTP smuggling suites"
+if [ "$SHOW_INVENTORY" -eq 1 ]; then
+    step "4/5 Differential & HTTP smuggling suites (inventory)"
 
-detect_external_tool "Diff/Smuggling" "HTTP Garden" "http-garden" "HTTP_GARDEN_DIR" "https://github.com/narfindustries/http-garden (corpus vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "FRAMESHIFTER" "frameshifter" "FRAMESHIFTER_DIR" "FRAMESHIFTER H2/H3 fuzzing suite (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "T-Reqs" "t-reqs treqs" "TREQS_DIR" "https://github.com/bahruzjabiyev/t-reqs-http-fuzzer (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "HDiff" "hdiff" "HDIFF_DIR" "HDiff HTTP differential suite (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "Mecone" "mecone" "MECONE_DIR" "Mecone HTTP/2 differential suite (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "Gudifu" "gudifu" "GUDIFU_DIR" "Gudifu grammar-guided differential fuzzer (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "Prism" "prism-http" "PRISM_DIR" "Prism HTTP parser differential fuzzer (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "HDHUNTER" "hdhunter" "HDHUNTER_DIR" "HDHUNTER HTTP desync hunter (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "Narcissus" "narcissus" "NARCISSUS_DIR" "Narcissus HTTP differential analyzer (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "PulseParse" "pulseparse" "PULSEPARSE_DIR" "PulseParse HTTP differential parser tester (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "URL Parser Diff Fuzzer" "url-diff-fuzz" "URL_DIFF_FUZZ_DIR" "URL parser differential fuzzing (vectors also in sec_diff + proto_harness --stdin uri)"
-detect_external_tool "Diff/Smuggling" "h2csmuggler" "h2csmuggler h2csmuggler.py" "H2CSMUGGLER_DIR" "https://github.com/BishopFox/h2csmuggler (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "http2smugl" "http2smugl" "HTTP2SMUGL_DIR" "https://github.com/neex/http2smugl (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "http2fuzz" "http2fuzz" "HTTP2FUZZ_DIR" "https://github.com/c0nrad/http2fuzz (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "PortSwigger" "http-request-smuggler" "PORTSWIGGER_DIR" "PortSwigger HTTP Request Smuggler (CL.TE/TE.CL/TE.TE/H2 vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "http-desync-guardian" "http-desync-guardian" "HTTP_DESYNC_GUARDIAN_DIR" "https://github.com/aws/http-desync-guardian (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "HTTPWookiee" "httpwookiee" "HTTPWOOKIEE_DIR" "https://github.com/c0nrad/HTTPWookiee (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "smugglex" "smugglex" "SMUGGLEX_DIR" "https://github.com/hahwul/smugglex (vectors also in sec_diff)"
-detect_external_tool "Diff/Smuggling" "Smuggler" "smuggler smuggler.py" "SMUGGLER_DIR" "https://github.com/defparam/smuggler (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "HTTP Garden" "http-garden" "HTTP_GARDEN_DIR" "https://github.com/narfindustries/http-garden (corpus vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "FRAMESHIFTER" "frameshifter" "FRAMESHIFTER_DIR" "FRAMESHIFTER H2/H3 fuzzing suite (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "T-Reqs" "t-reqs treqs" "TREQS_DIR" "https://github.com/bahruzjabiyev/t-reqs-http-fuzzer (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "HDiff" "hdiff" "HDIFF_DIR" "HDiff HTTP differential suite (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "Mecone" "mecone" "MECONE_DIR" "Mecone HTTP/2 differential suite (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "Gudifu" "gudifu" "GUDIFU_DIR" "Gudifu grammar-guided differential fuzzer (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "Prism" "prism-http" "PRISM_DIR" "Prism HTTP parser differential fuzzer (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "HDHUNTER" "hdhunter" "HDHUNTER_DIR" "HDHUNTER HTTP desync hunter (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "Narcissus" "narcissus" "NARCISSUS_DIR" "Narcissus HTTP differential analyzer (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "PulseParse" "pulseparse" "PULSEPARSE_DIR" "PulseParse HTTP differential parser tester (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "URL Parser Diff Fuzzer" "url-diff-fuzz" "URL_DIFF_FUZZ_DIR" "URL parser differential fuzzing (vectors also in sec_diff + proto_harness --stdin uri)"
+    detect_external_tool "Diff/Smuggling" "h2csmuggler" "h2csmuggler h2csmuggler.py" "H2CSMUGGLER_DIR" "https://github.com/BishopFox/h2csmuggler (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "http2smugl" "http2smugl" "HTTP2SMUGL_DIR" "https://github.com/neex/http2smugl (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "http2fuzz" "http2fuzz" "HTTP2FUZZ_DIR" "https://github.com/c0nrad/http2fuzz (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "PortSwigger" "http-request-smuggler" "PORTSWIGGER_DIR" "PortSwigger HTTP Request Smuggler (CL.TE/TE.CL/TE.TE/H2 vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "http-desync-guardian" "http-desync-guardian" "HTTP_DESYNC_GUARDIAN_DIR" "https://github.com/aws/http-desync-guardian (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "HTTPWookiee" "httpwookiee" "HTTPWOOKIEE_DIR" "https://github.com/c0nrad/HTTPWookiee (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "smugglex" "smugglex" "SMUGGLEX_DIR" "https://github.com/hahwul/smugglex (vectors also in sec_diff)"
+    detect_external_tool "Diff/Smuggling" "Smuggler" "smuggler smuggler.py" "SMUGGLER_DIR" "https://github.com/defparam/smuggler (vectors also in sec_diff)"
+fi
 
 # =============================================================================
 # 5. Rust & Formal / C-ABI Verification Tools
@@ -367,29 +390,15 @@ detect_external_tool "Diff/Smuggling" "Smuggler" "smuggler smuggler.py" "SMUGGLE
 step "5/5 Rust & formal / C-ABI verification tools"
 
 if has_nightly && cargo +nightly miri --version >/dev/null 2>&1; then
-    MIRI_CASES=(
-        "marbhttp-header:request_response_and_config_matrix"
-        "marbhttp-header-secure:leading_zero_default_port_authority_matching"
-        "marbhttp-body:outbound_http1_body_encoder_roundtrip_and_errors"
-        "marbhttp-body-secure:secure_chunked_pull_fast_path_datacrlf_terminal_and_overhead_boundaries"
-        "marbhttp-h2:contract_alignment_aliases_config_clamping_and_error_wording"
-        "marbhttp-h3:varint_and_quic_packet_codecs"
-    )
-    MIRI_TOTAL_PASSED=0
-    for entry in "${MIRI_CASES[@]}"; do
-        pkg="${entry%%:*}"
-        test_name="${entry#*:}"
-        printf '  [miri] testing %s (--no-default-features --test suite -- %s)\n' "$pkg" "$test_name"
-        miri_out="$(cargo +nightly miri test --no-default-features --test suite -p "$pkg" -- "$test_name")"
-        printf '%s\n' "$miri_out"
-        pkg_passed="$(printf '%s\n' "$miri_out" | sed -nE 's/^test result: ok\. ([0-9]+) passed;.*/\1/p' | awk '{s+=$1} END {print s+0}')"
-        if [[ "$pkg_passed" -le 0 ]]; then
-            echo "error: Miri ran 0 tests for ${pkg} (${test_name}); refusing hollow PASS" >&2
-            exit 1
-        fi
-        MIRI_TOTAL_PASSED=$((MIRI_TOTAL_PASSED + pkg_passed))
-    done
-    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${MIRI_TOTAL_PASSED} no_std suite tests verified under Miri"
+    echo "  [miri] running bash scripts/miri_verify.sh --full"
+    miri_out="$(bash scripts/miri_verify.sh --full)"
+    printf '%s\n' "$miri_out"
+    miri_passed="$(printf '%s\n' "$miri_out" | sed -nE 's/^\[miri\] OK: ([0-9]+) test\(s\) passed.*/\1/p' | tail -n 1)"
+    if [ "${miri_passed:-0}" -le 0 ]; then
+        echo "error: scripts/miri_verify.sh --full executed 0 tests; refusing hollow PASS" >&2
+        exit 1
+    fi
+    record_result "Rust/Formal" "Miri (cargo +nightly miri)" "PASS" "${miri_passed} no_std tests verified via scripts/miri_verify.sh --full"
 else
     echo "  [SKIP: install rustup toolchain install nightly --component miri] Miri not installed."
     record_result "Rust/Formal" "Miri (cargo +nightly miri)" "SKIP" "install: rustup toolchain install nightly --component miri"
@@ -400,10 +409,10 @@ if cargo kani --version >/dev/null 2>&1; then
     kani_out="$(cargo kani -p bench)"
     printf '%s\n' "$kani_out"
     kani_verified="$(printf '%s\n' "$kani_out" | sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses,.*/\1/p' | tail -n 1)"
-    if [[ -z "$kani_verified" ]]; then
+    if [ -z "$kani_verified" ]; then
         kani_verified="$(printf '%s\n' "$kani_out" | grep -c 'VERIFICATION:- SUCCESSFUL' || true)"
     fi
-    if [[ "${kani_verified:-0}" -ge 1 ]]; then
+    if [ "${kani_verified:-0}" -ge 1 ]; then
         record_result "Rust/Formal" "Kani (cargo kani)" "PASS" "${kani_verified} proof harness(es) verified in bench"
     else
         echo "error: Kani verified 0 proof harnesses in bench; refusing hollow PASS" >&2
@@ -414,12 +423,6 @@ else
     record_result "Rust/Formal" "Kani (cargo kani)" "SKIP" "install: cargo install --locked kani-verifier && cargo kani setup"
 fi
 
-detect_external_tool "Rust/Formal" "Verus" "verus cargo-verus" "VERUS_DIR" "https://github.com/verus-lang/verus"
-detect_external_tool "Rust/Formal" "Prusti" "cargo-prusti prusti-rustc" "PRUSTI_DIR" "https://github.com/viperproject/prusti-dev"
-detect_external_tool "Rust/Formal" "DaeDaLus" "daedalus" "DAEDALUS_DIR" "https://github.com/GaloisInc/daedalus"
-detect_external_tool "Rust/Formal" "EverParse" "everparse 3d.exe" "EVERPARSE_DIR" "https://github.com/project-everest/everparse"
-detect_external_tool "Rust/Formal" "Hammer" "hammer" "HAMMER_DIR" "https://github.com/UpstandingHackers/hammer"
-detect_external_tool "Rust/Formal" "Nail" "nail" "NAIL_DIR" "https://github.com/jbangert/nail"
 if command -v cbmc >/dev/null 2>&1; then
     echo "  [cbmc] bounded model check on bench/verify/c_abi_oracle.c (main + cbmc_harness_quic_varint)"
     cbmc --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check \
@@ -428,10 +431,20 @@ if command -v cbmc >/dev/null 2>&1; then
         --function cbmc_harness_quic_varint --unwind 10 --unwinding-assertions bench/verify/c_abi_oracle.c
     record_result "Rust/Formal" "CBMC" "PASS" "main + cbmc_harness_quic_varint (--unwind 10) verified"
 else
-    detect_external_tool "Rust/Formal" "CBMC" "cbmc" "CBMC_DIR" "apt install cbmc / https://github.com/diffblue/cbmc"
+    echo "  [SKIP: install apt install cbmc] CBMC not installed locally."
+    record_result "Rust/Formal" "CBMC" "SKIP" "install: apt install cbmc / https://github.com/diffblue/cbmc"
 fi
-detect_external_tool "Rust/Formal" "KLEE" "klee" "KLEE_DIR" "https://klee-se.org/"
-detect_external_tool "Rust/Formal" "Frama-C" "frama-c" "FRAMA_C_DIR" "opam install frama-c / apt install frama-c"
+
+if [ "$SHOW_INVENTORY" -eq 1 ]; then
+    detect_external_tool "Rust/Formal" "Verus" "verus cargo-verus" "VERUS_DIR" "https://github.com/verus-lang/verus"
+    detect_external_tool "Rust/Formal" "Prusti" "cargo-prusti prusti-rustc" "PRUSTI_DIR" "https://github.com/viperproject/prusti-dev"
+    detect_external_tool "Rust/Formal" "DaeDaLus" "daedalus" "DAEDALUS_DIR" "https://github.com/GaloisInc/daedalus"
+    detect_external_tool "Rust/Formal" "EverParse" "everparse 3d.exe" "EVERPARSE_DIR" "https://github.com/project-everest/everparse"
+    detect_external_tool "Rust/Formal" "Hammer" "hammer" "HAMMER_DIR" "https://github.com/UpstandingHackers/hammer"
+    detect_external_tool "Rust/Formal" "Nail" "nail" "NAIL_DIR" "https://github.com/jbangert/nail"
+    detect_external_tool "Rust/Formal" "KLEE" "klee" "KLEE_DIR" "https://klee-se.org/"
+    detect_external_tool "Rust/Formal" "Frama-C" "frama-c" "FRAMA_C_DIR" "opam install frama-c / apt install frama-c"
+fi
 
 # =============================================================================
 # Summary Table
@@ -441,12 +454,6 @@ printf 'marbhttp Security, Conformance & Formal Verification Summary\n'
 printf '====================================================================================================\n'
 printf '| %-16s | %-30s | %-10s | %s\n' "Category" "Tool" "Status" "Details"
 printf '|------------------|--------------------------------|------------|----------------------------------------------\n'
-for i in "${!SUMMARY_TOOLS[@]}"; do
-    printf '| %-16s | %-30s | [%-8s] | %s\n' \
-        "${SUMMARY_CATS[$i]}" \
-        "${SUMMARY_TOOLS[$i]}" \
-        "${SUMMARY_STATUS[$i]}" \
-        "${SUMMARY_NOTES[$i]}"
-done
+printf '%s\n' "$SUMMARY_ROWS"
 printf '====================================================================================================\n'
 printf '[verify] Summary: %d PASSED, %d DETECTED, %d SKIPPED, 0 FAILED.\n' "$PASS_COUNT" "$DETECTED_COUNT" "$SKIP_COUNT"

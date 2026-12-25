@@ -299,31 +299,138 @@ items! {
         true
     }
     fn extract_py_byte_literals(src: &str) -> Vec<Vec<u8>> { let (b, mut i, mut out) = (src.as_bytes(), 0usize, Vec::new()); while i + 2 < b.len() { if b[i] == b'b' && matches!(b[i + 1], b'"' | b'\'') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) { let (q, mut cur) = (b[i + 1], Vec::new()); i += 2; while i < b.len() && b[i] != q { push_esc(src, b, &mut i, &mut cur, false); i += 1; } if cur.windows(7).any(|w| w == b"HTTP/1.") { out.push(cur); } } i += 1; } out }
-    fn run_http_garden_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let mut vecs: Vec<Vec<u8>> = ["tools/probe_quirks.py", "tools/mutations.py"].iter().filter_map(|rel| fs::read_to_string(root.join(rel)).ok()).flat_map(|s| extract_py_byte_literals(&s)).collect();
-        vecs.extend(sorted_paths(root, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("raw" | "http"))).into_iter().filter_map(|p| fs::read(p).ok()));
-        if vecs.is_empty() { return 0; }
-        let ok = vecs.iter().all(|v| { let (mut sp, mut sec) = (SpanReq::default(), SpanReq::default()); let sp_res = span::parse_request(v, &mut sp); !matches!(span::parse_request_secure_default(v, &mut sec), Ok(SecureStatus::Complete(o)) if !matches!(sp_res, Ok(c) if c == o.consumed && sp.count == o.header_count)) });
-        r.check("corpora_http_garden", "http_garden_monotonic_security", ok, "HTTP Garden monotonicity failed"); println!("  [corpora] http-garden: vectors={}", vecs.len()); vecs.len()
-    }
-    fn extract_llhttp_http_blocks(md: &str) -> Vec<Vec<u8>> { let (mut rest, mut out) = (md, Vec::new()); while let Some(start) = rest.find("```http\n") { rest = &rest[start + 8..]; let Some(end) = rest.find("```") else { break }; let (blk, mut i, mut cur) = (&rest[..end], 0usize, Vec::with_capacity(end)); let b = blk.as_bytes(); while i < b.len() { if b[i] == b'\n' { cur.extend_from_slice(b"\r\n"); } else { push_esc(blk, b, &mut i, &mut cur, false); } i += 1; } out.push(cur); rest = &rest[end + 3..]; } out }
-    fn run_llhttp_dir(dir: &Path, is_resp: bool) -> (usize, usize, bool) {
-        let (mut n, mut sec_ok, mut ok) = (0usize, 0usize, true);
-        for f in sorted_paths(dir, |p| p.extension().and_then(|x| x.to_str()) == Some("md")) {
-            let Ok(md) = fs::read_to_string(&f) else { continue };
-            for raw in extract_llhttp_http_blocks(&md) {
-                n += 1;
-                if is_resp { let (mut sp, mut sec) = (SpanResp::default(), SpanResp::default()); let sr = span::parse_response(&raw, &mut sp); if let Ok(SecureResponseStatus::Complete(o)) = span::parse_response_secure_default(&raw, &mut sec) { sec_ok += 1; if !matches!(sr, Ok(c) if c == o.consumed && sp.count == o.header_count) { ok = false; } } }
-                else { let (mut sp, mut sec) = (SpanReq::default(), SpanReq::default()); let sr = span::parse_request(&raw, &mut sp); if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(&raw, &mut sec) { sec_ok += 1; if !matches!(sr, Ok(c) if c == o.consumed && sp.count == o.header_count) { ok = false; } } }
+    fn has_rfc9112_head_defect(raw: &[u8]) -> bool {
+        let head = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw, |i| &raw[..i + 2]);
+        if head.contains(&0) || head.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') || head.ends_with(b"\r") { return true; }
+        let (mut has_cl, mut has_te) = (false, false);
+        for (idx, line) in head.split(|&b| b == b'\n').enumerate() {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if idx == 0 || line.is_empty() { continue; }
+            if matches!(line[0], b' ' | b'\t') { return true; }
+            if let Some(colon) = line.iter().position(|&b| b == b':') {
+                let name = &line[..colon];
+                if name.is_empty() || name.iter().any(|&b| b == b' ' || b == b'\t') { return true; }
+                if name.eq_ignore_ascii_case(b"content-length") { has_cl = true; }
+                if name.eq_ignore_ascii_case(b"transfer-encoding") { has_te = true; }
             }
         }
-        (n, sec_ok, ok)
+        has_cl && has_te
+    }
+    fn run_http_garden_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
+        let mut vecs: Vec<(Option<bool>, Vec<u8>)> = ["tools/probe_quirks.py", "tools/mutations.py"]
+            .iter()
+            .filter_map(|rel| fs::read_to_string(root.join(rel)).ok())
+            .flat_map(|s| extract_py_byte_literals(&s))
+            .map(|v| (has_rfc9112_head_defect(&v).then_some(false), v))
+            .collect();
+        for p in sorted_paths(root, |p| matches!(p.extension().and_then(|x| x.to_str()), Some("raw" | "http"))) {
+            if let Ok(v) = fs::read(&p) {
+                let low = fname_str(&p).to_ascii_lowercase();
+                let expected = if low.contains("reject") || low.contains("invalid") || low.contains("smuggle") || low.contains("bad") || has_rfc9112_head_defect(&v) {
+                    Some(false)
+                } else if low.contains("valid") || low.contains("accept") {
+                    Some(true)
+                } else {
+                    None
+                };
+                vecs.push((expected, v));
+            }
+        }
+        if vecs.is_empty() { return 0; }
+        let (mut mono_ok, mut gt_ok, mut gt_checked) = (true, true, 0usize);
+        for (expected, v) in &vecs {
+            let (mut sp, mut sec) = (SpanReq::default(), SpanReq::default());
+            let sp_res = span::parse_request(v, &mut sp);
+            let sec_res = span::parse_request_secure_default(v, &mut sec);
+            let sec_ok = matches!(sec_res, Ok(SecureStatus::Complete(_)));
+            if let Ok(SecureStatus::Complete(o)) = sec_res && !matches!(sp_res, Ok(c) if c == o.consumed && sp.count == o.header_count) { mono_ok = false; }
+            if let Some(exp) = *expected { gt_checked += 1; if sec_ok != exp { gt_ok = false; } }
+        }
+        r.check_all("corpora_http_garden", &[
+            ("http_garden_monotonic_security", mono_ok, "HTTP Garden monotonicity failed"),
+            ("http_garden_ground_truth_verdicts", gt_ok, "HTTP Garden ground-truth verdict mismatch"),
+        ]);
+        println!("  [corpora] http-garden: vectors={} ground_truth={gt_checked}", vecs.len());
+        vecs.len()
+    }
+    struct LlhttpCase { raw: Vec<u8>, expected: Option<bool> }
+    fn extract_llhttp_cases(md: &str, is_resp: bool) -> Vec<LlhttpCase> {
+        let (mut rest, mut out) = (md, Vec::new());
+        while let Some(start) = rest.find("```http\n") {
+            let prefix = &rest[..start];
+            let lenient = prefix.rfind("<!-- meta=").is_some_and(|m| prefix[m..].contains("lenient"));
+            rest = &rest[start + 8..];
+            let Some(end) = rest.find("```") else { break };
+            let (blk, mut i, mut cur) = (&rest[..end], 0usize, Vec::with_capacity(end));
+            let b = blk.as_bytes();
+            while i < b.len() { if b[i] == b'\n' { cur.extend_from_slice(b"\r\n"); } else { push_esc(blk, b, &mut i, &mut cur, false); } i += 1; }
+            rest = &rest[end + 3..];
+            let next_http = rest.find("```http\n").unwrap_or(rest.len());
+            let log_slice = rest[..next_http].find("```log\n").and_then(|ls| {
+                let after = &rest[ls + 7..next_http];
+                after.find("```").map(|le| &after[..le])
+            });
+            let expected = if has_rfc9112_head_defect(&cur) {
+                Some(false)
+            } else if let Some(log) = log_slice {
+                let has_err = log.contains("error code=");
+                let has_hdrs_done = log.contains("headers complete");
+                let is_cb_or_pause = log.contains("PAUSED") || log.contains("CB_") || log.contains("User");
+                if has_err && !has_hdrs_done && !is_cb_or_pause {
+                    Some(false)
+                } else if !lenient && !has_err && has_hdrs_done {
+                    let clean_req = !is_resp && cur.starts_with(b"GET ") && cur.windows(10).any(|w| w == b"HTTP/1.1\r\n") && cur.windows(6).any(|w| w.eq_ignore_ascii_case(b"\r\nhost")) && !cur.contains(&b'_');
+                    let clean_resp = is_resp && cur.starts_with(b"HTTP/1.1 ") && !cur.contains(&b'_');
+                    (clean_req || clean_resp).then_some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            out.push(LlhttpCase { raw: cur, expected });
+        }
+        out
+    }
+    fn run_llhttp_dir(dir: &Path, is_resp: bool) -> (usize, usize, usize, bool, bool) {
+        let (mut n, mut sec_ok, mut gt_checked, mut mono_ok, mut gt_ok) = (0usize, 0usize, 0usize, true, true);
+        for f in sorted_paths(dir, |p| p.extension().and_then(|x| x.to_str()) == Some("md")) {
+            let Ok(md) = fs::read_to_string(&f) else { continue };
+            for case in extract_llhttp_cases(&md, is_resp) {
+                n += 1;
+                let accepted = if is_resp {
+                    let (mut sp, mut sec) = (SpanResp::default(), SpanResp::default());
+                    let sr = span::parse_response(&case.raw, &mut sp);
+                    if let Ok(SecureResponseStatus::Complete(o)) = span::parse_response_secure_default(&case.raw, &mut sec) {
+                        sec_ok += 1;
+                        if !matches!(sr, Ok(c) if c == o.consumed && sp.count == o.header_count) { mono_ok = false; }
+                        true
+                    } else { false }
+                } else {
+                    let (mut sp, mut sec) = (SpanReq::default(), SpanReq::default());
+                    let sr = span::parse_request(&case.raw, &mut sp);
+                    if let Ok(SecureStatus::Complete(o)) = span::parse_request_secure_default(&case.raw, &mut sec) {
+                        sec_ok += 1;
+                        if !matches!(sr, Ok(c) if c == o.consumed && sp.count == o.header_count) { mono_ok = false; }
+                        true
+                    } else { false }
+                };
+                if let Some(exp) = case.expected { gt_checked += 1; if accepted != exp { gt_ok = false; } }
+            }
+        }
+        (n, sec_ok, gt_checked, mono_ok, gt_ok)
     }
     fn run_llhttp_corpus(r: &mut ConformanceReport, root: &Path) -> usize {
-        let ((req_n, req_sec_ok, req_ok), (resp_n, resp_sec_ok, resp_ok)) = (run_llhttp_dir(&root.join("test").join("request"), false), run_llhttp_dir(&root.join("test").join("response"), true));
+        let ((req_n, req_sec_ok, req_gt, req_ok, req_gt_ok), (resp_n, resp_sec_ok, resp_gt, resp_ok, resp_gt_ok)) =
+            (run_llhttp_dir(&root.join("test").join("request"), false), run_llhttp_dir(&root.join("test").join("response"), true));
         if req_n + resp_n == 0 { return 0; }
-        r.check_all("corpora_llhttp", &[("llhttp_request_monotonic_security", req_n > 0 && req_sec_ok > 0 && req_ok, "llhttp request parity failed"), ("llhttp_response_monotonic_security", resp_n > 0 && resp_sec_ok > 0 && resp_ok, "llhttp response parity failed")]);
-        println!("  [corpora] llhttp: requests={req_n} (secure_ok={req_sec_ok}) responses={resp_n} (secure_ok={resp_sec_ok})"); req_n + resp_n
+        r.check_all("corpora_llhttp", &[
+            ("llhttp_request_monotonic_security", req_n > 0 && req_sec_ok > 0 && req_ok, "llhttp request parity failed"),
+            ("llhttp_response_monotonic_security", resp_n > 0 && resp_sec_ok > 0 && resp_ok, "llhttp response parity failed"),
+            ("llhttp_ground_truth_verdicts", req_gt_ok && resp_gt_ok, "llhttp ground-truth verdict mismatch"),
+        ]);
+        println!("  [corpora] llhttp: requests={req_n} (secure_ok={req_sec_ok} gt={req_gt}) responses={resp_n} (secure_ok={resp_sec_ok} gt={resp_gt})");
+        req_n + resp_n
     }
     type SseEventLog = Vec<(u8, Vec<u8>)>;
     fn decode_sse_parity(raw: &[u8], one_by_one: bool) -> Result<SseEventLog, &'static str> {
@@ -443,8 +550,10 @@ mod tests {
                 ("wpt-url/urltestdata.json", r#"["comment",{"input":"https://example.com:8443/v1?a=1","protocol":"https:","hostname":"example.com","host":"example.com:8443","port":"8443","search":"?a=1"},{"input":"http://evil.com\\@good.com/","failure":true},{"input":"file://example:1/","failure":true}]"#),
                 ("qifs/qifs/sample.qif", "# comment\n:method\tGET\n:scheme\thttps\n:path\t/\n\n:method\tPOST\n:path\t/v1\n"),
                 ("http-garden/tools/probe_quirks.py", "V = [b\"GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n\", b'POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 5\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n']\n"),
-                ("llhttp/test/request/sample.md", "```http\nGET / HTTP/1.1\nHost: a\n\n```\n"),
-                ("llhttp/test/response/sample.md", "```http\nHTTP/1.1 200 OK\nContent-Length: 0\n\n```\n"),
+                ("http-garden/valid_get.http", "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n"),
+                ("http-garden/reject_obs_fold.http", "GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n 2\r\n\r\n"),
+                ("llhttp/test/request/sample.md", "```http\nGET / HTTP/1.1\nHost: a\n\n```\n```log\noff=25 headers complete method=1 v=1/1\n```\n```http\nGET / HTTP/1.1\nHost: a\nBad Name: 1\n\n```\n```log\noff=25 error code=15 reason=\"Invalid header token\"\n```\n"),
+                ("llhttp/test/response/sample.md", "```http\nHTTP/1.1 200 OK\nContent-Length: 0\n\n```\n```log\noff=36 headers complete status=200 v=1/1\n```\n```http\nHTTP/1.1 200 OK\nBad Name: 1\n\n```\n```log\noff=16 error code=15 reason=\"Invalid header token\"\n```\n"),
                 ("wpt-eventsource/eventsource/resources/sample.event_stream", "data: hello\n\n"),
                 ("h3spec/HTTP3Error.hs", "\nmaxPushIdTrailing = \"\\x05\\x00\"\noverLongFrame = \"\\x07\\xc0\\x00\\x00\\x00\\x40\\x00\\x00\\x00\"\nlargeTableCapacity = \"\\x3f\\xe1\\xc7\\xaf\\xa0\\x25\"\nzeroInsertCountIncrement = \"\\x00\"\n"),
             ] { let p = dir.join(rel); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, body).unwrap(); }
