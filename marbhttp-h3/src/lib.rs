@@ -44,23 +44,13 @@ pub(crate) use marbhttp_header_secure::binary_http::write_atomic;
 
 macro_rules! define_u64_enum {
     ($(#[$meta:meta])* pub enum $ty:ident { $($var:ident = $code:literal $(=> $name:literal)?, $doc:literal;)* } $(extra: $(#[$em:meta])* $ev:ident($et:ty), $efp:pat => $efe:expr, $etp:pat => $ete:expr, $edp:pat => $ede:expr;)? $(reject $rej:pat => $err:expr;)?) => {
-        $(#[$meta])* #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum $ty { $(#[doc = $doc] $var,)* $($(#[$em])* $ev($et),)? /// Unrecognized wire or extension identifier.
-            Unknown(u64) }
-        impl $ty {
-            /// Converts this identifier into its wire `u64` value.
-            #[inline] pub const fn as_u64(self) -> u64 { match self { $(Self::$var => $code,)* $($etp => $ete,)? Self::Unknown(v) => v } }
-            define_u64_enum!(@from $(reject $rej => $err;)? { $($var = $code;)* } $($efp => $efe;)?);
-        }
+        $(#[$meta])* #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $ty { $(#[doc = $doc] $var,)* $($(#[$em])* $ev($et),)? #[doc = "Unrecognized wire or extension identifier."] Unknown(u64) }
+        impl $ty { #[doc = "Converts this identifier into its wire `u64` value."] #[inline] pub const fn as_u64(self) -> u64 { match self { $(Self::$var => $code,)* $($etp => $ete,)? Self::Unknown(v) => v } } define_u64_enum!(@from $(reject $rej => $err;)? { $($var = $code;)* } $($efp => $efe;)?); }
         define_u64_enum!(@disp $ty { $($var $(=> $name)?,)* } $($edp => $ede;)?);
     };
-    (@from reject $rej:pat => $err:expr; { $($var:ident = $code:literal;)* }) => { /// Converts a raw wire `u64` value into this enum, rejecting reserved values.
-        #[inline] pub const fn from_u64(code: u64) -> Result<Self, crate::error::H3Error> { match code { $($code => Ok(Self::$var),)* $rej => Err($err), other => Ok(Self::Unknown(other)) } } };
-    (@from { $($var:ident = $code:literal;)* } $($efp:pat => $efe:expr;)?) => { /// Converts a raw wire `u64` value into this enum.
-        #[inline] pub const fn from_u64(code: u64) -> Self { match code { $($code => Self::$var,)* $($efp => $efe,)? other => Self::Unknown(other) } } };
-    (@disp $ty:ident { $($var:ident => $name:literal,)+ } $($edp:pat => $ede:expr;)?) => {
-        impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match *self { $(Self::$var => f.write_str($name),)+ $($edp => ($ede)(f),)? Self::Unknown(v) => write!(f, "UNKNOWN({v:#x})") } } }
-    };
+    (@from reject $rej:pat => $err:expr; { $($var:ident = $code:literal;)* }) => { #[doc = "Converts a raw wire `u64` value into this enum, rejecting reserved values."] #[inline] pub const fn from_u64(code: u64) -> Result<Self, crate::error::H3Error> { match code { $($code => Ok(Self::$var),)* $rej => Err($err), other => Ok(Self::Unknown(other)) } } };
+    (@from { $($var:ident = $code:literal;)* } $($efp:pat => $efe:expr;)?) => { #[doc = "Converts a raw wire `u64` value into this enum."] #[inline] pub const fn from_u64(code: u64) -> Self { match code { $($code => Self::$var,)* $($efp => $efe,)? other => Self::Unknown(other) } } };
+    (@disp $ty:ident { $($var:ident => $name:literal,)+ } $($edp:pat => $ede:expr;)?) => { impl core::fmt::Display for $ty { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { match *self { $(Self::$var => f.write_str($name),)+ $($edp => ($ede)(f),)? Self::Unknown(v) => write!(f, "UNKNOWN({v:#x})") } } } };
     (@disp $ty:ident { $($var:ident,)* }) => {};
 }
 
@@ -101,23 +91,15 @@ pub mod error {
     }
     macro_rules! define_h3_errors {
         ($($var:ident => ($code:ident, $scope:ident, $msg:literal);)*) => {
-            /// Unified error type returned by `marbhttp-h3` QUIC, QPACK, framing, validation, and connection APIs.
-            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-            pub enum H3Error { $(#[doc = $msg] $var,)* /// Security violation reported by `marbhttp-header-secure`.
-                HeaderSecurity(SecureError) }
+            #[doc = "Unified error type returned by `marbhttp-h3` QUIC, QPACK, framing, validation, and connection APIs."]
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum H3Error { $(#[doc = $msg] $var,)* #[doc = "Security violation reported by `marbhttp-header-secure`."] HeaderSecurity(SecureError) }
             impl H3Error {
-                /// Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`].
-                #[inline] pub const fn h3_error_code(self) -> H3ErrorCode { match self { $(Self::$var => H3ErrorCode::$code,)* Self::HeaderSecurity(_) => H3ErrorCode::MessageError } }
-                /// Alias for [`Self::h3_error_code`] matching `marbhttp-h2`'s `H2Error::error_code`.
-                #[inline] pub const fn error_code(self) -> H3ErrorCode { self.h3_error_code() }
-                /// Returns the RFC 9114 / RFC 9204 [`H3ErrorScope`] (`Connection`, `Stream`, or `Local`) for this error.
-                #[inline] pub const fn scope(self) -> H3ErrorScope { match self { $(Self::$var => H3ErrorScope::$scope,)* Self::HeaderSecurity(_) => H3ErrorScope::Stream } }
-                /// Returns `true` if this error requires closing the entire HTTP/3 connection.
-                #[inline] pub const fn is_connection_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Connection) }
-                /// Returns `true` if this error is scoped to a single HTTP/3 stream.
-                #[inline] pub const fn is_stream_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Stream) }
-                /// Returns `true` if this error is a local/transient operational error.
-                #[inline] pub const fn is_local_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Local) }
+                #[doc = "Maps this error to the corresponding RFC 9114 / RFC 9204 [`H3ErrorCode`]."] #[inline] pub const fn h3_error_code(self) -> H3ErrorCode { match self { $(Self::$var => H3ErrorCode::$code,)* Self::HeaderSecurity(_) => H3ErrorCode::MessageError } }
+                #[doc = "Alias for [`Self::h3_error_code`] matching `marbhttp-h2`'s `H2Error::error_code`."] #[inline] pub const fn error_code(self) -> H3ErrorCode { self.h3_error_code() }
+                #[doc = "Returns the RFC 9114 / RFC 9204 [`H3ErrorScope`] (`Connection`, `Stream`, or `Local`) for this error."] #[inline] pub const fn scope(self) -> H3ErrorScope { match self { $(Self::$var => H3ErrorScope::$scope,)* Self::HeaderSecurity(_) => H3ErrorScope::Stream } }
+                #[doc = "Returns `true` if this error requires closing the entire HTTP/3 connection."] #[inline] pub const fn is_connection_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Connection) }
+                #[doc = "Returns `true` if this error is scoped to a single HTTP/3 stream."] #[inline] pub const fn is_stream_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Stream) }
+                #[doc = "Returns `true` if this error is a local/transient operational error."] #[inline] pub const fn is_local_error(self) -> bool { matches!(self.scope(), H3ErrorScope::Local) }
             }
             impl fmt::Display for H3Error { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { $(Self::$var => f.write_str($msg),)* Self::HeaderSecurity(e) => write!(f, "HTTP/3 header security error: {e}") } } }
             impl core::error::Error for H3Error { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::HeaderSecurity(e) => Some(e), _ => None } } }
@@ -251,16 +233,10 @@ pub mod frame {
             #[doc = "Decodes an HTTP/3 frame header from `buf`, returning `(H3FrameHeader, bytes_consumed)`."] #[inline(always)] pub fn decode(buf: &[u8]) -> Result<(Self, usize), H3Error> { if let &[first, b1, ..] = buf && first < 0x40 && b1 < 0xc0 { let frame_type = H3FrameType::from_u64(first as u64)?; if b1 < 0x40 { return Ok((Self { frame_type, length: b1 as u64 }, 2)); } else if b1 < 0x80 { let &[_, c0, c1, ..] = buf else { return Err(H3Error::Incomplete) }; return Ok((Self { frame_type, length: (u16::from_be_bytes([c0, c1]) & 0x3fff) as u64 }, 3)); } let &[_, c0, c1, c2, c3, ..] = buf else { return Err(H3Error::Incomplete) }; return Ok((Self { frame_type, length: (u32::from_be_bytes([c0, c1, c2, c3]) & 0x3fff_ffff) as u64 }, 5)); } Self::decode_slow(buf) }
             #[doc = "Encodes this frame header into `out`, returning the number of bytes written."] #[inline(always)] pub fn encode<S: ByteSink + ?Sized>(self, out: &mut S) -> Result<usize, H3Error> { let (ty, len) = (self.frame_type.as_u64(), self.length); if ty <= MAX_VARINT_1B && len <= MAX_VARINT_4B { if len <= MAX_VARINT_1B { out.try_extend_from_slice(&[ty as u8, len as u8])?; return Ok(2); } else if len <= MAX_VARINT_2B { let b = ((len as u16) | 0x4000).to_be_bytes(); out.try_extend_from_slice(&[ty as u8, b[0], b[1]])?; return Ok(3); } let b = ((len as u32) | 0x8000_0000).to_be_bytes(); out.try_extend_from_slice(&[ty as u8, b[0], b[1], b[2], b[3]])?; return Ok(5); } Self::encode_slow(ty, len, out) }
         }
-        impl<'a> H3SettingsIter<'a> {
-            #[doc = "Creates a new [`H3SettingsIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self { Self { buf: payload } }
-            #[inline] fn parse_next(&mut self) -> Result<H3Setting, H3Error> { let (raw_id, n1) = decode_varint(self.buf).map_err(|_| H3Error::FrameError)?; let id = H3SettingId::from_u64(raw_id)?; let (value, n2) = decode_varint(&self.buf[n1..]).map_err(|_| H3Error::FrameError)?; bail_if!(matches!(id, H3SettingId::EnableConnectProtocol | H3SettingId::H3Datagram | H3SettingId::EnableWebTransport) && value > 1, H3Error::SettingsError); self.buf = &self.buf[n1 + n2..]; Ok(H3Setting { id, value }) }
-        }
-        impl Iterator for H3SettingsIter<'_> { type Item = Result<H3Setting, H3Error>; #[inline] fn next(&mut self) -> Option<Self::Item> { (!self.buf.is_empty()).then(|| self.parse_next().inspect_err(|_| self.buf = &[])) } }
-        impl<'a> H3OriginIter<'a> {
-            #[doc = "Creates a new [`H3OriginIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self { Self { buf: payload } }
-            #[inline] fn parse_next(&mut self) -> Result<&'a [u8], H3Error> { let (&[hi, lo], rest) = self.buf.split_first_chunk::<2>().ok_or(H3Error::FrameError)?; let (origin, tail) = rest.split_at_checked(u16::from_be_bytes([hi, lo]) as usize).ok_or(H3Error::FrameError)?; self.buf = tail; Ok(origin) }
-        }
-        impl<'a> Iterator for H3OriginIter<'a> { type Item = Result<&'a [u8], H3Error>; #[inline] fn next(&mut self) -> Option<Self::Item> { (!self.buf.is_empty()).then(|| self.parse_next().inspect_err(|_| self.buf = &[])) } }
+        impl<'a> H3SettingsIter<'a> { #[doc = "Creates a new [`H3SettingsIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self { Self { buf: payload } } }
+        impl Iterator for H3SettingsIter<'_> { type Item = Result<H3Setting, H3Error>; #[inline] fn next(&mut self) -> Option<Self::Item> { (!self.buf.is_empty()).then(|| (|| { let (raw_id, n1) = decode_varint(self.buf).map_err(|_| H3Error::FrameError)?; let id = H3SettingId::from_u64(raw_id)?; let (value, n2) = decode_varint(&self.buf[n1..]).map_err(|_| H3Error::FrameError)?; bail_if!(matches!(id, H3SettingId::EnableConnectProtocol | H3SettingId::H3Datagram | H3SettingId::EnableWebTransport) && value > 1, H3Error::SettingsError); self.buf = &self.buf[n1 + n2..]; Ok(H3Setting { id, value }) })().inspect_err(|_| self.buf = &[])) } }
+        impl<'a> H3OriginIter<'a> { #[doc = "Creates a new [`H3OriginIter`] over `payload`."] #[inline] pub const fn new(payload: &'a [u8]) -> Self { Self { buf: payload } } }
+        impl<'a> Iterator for H3OriginIter<'a> { type Item = Result<&'a [u8], H3Error>; #[inline] fn next(&mut self) -> Option<Self::Item> { (!self.buf.is_empty()).then(|| (|| { let (&[hi, lo], rest) = self.buf.split_first_chunk::<2>().ok_or(H3Error::FrameError)?; let (origin, tail) = rest.split_at_checked(u16::from_be_bytes([hi, lo]) as usize).ok_or(H3Error::FrameError)?; self.buf = tail; Ok(origin) })().inspect_err(|_| self.buf = &[])) } }
         #[doc = "Encodes a slice of origin byte slices into a complete RFC 9412 `ORIGIN` (`0x0c`) HTTP/3 frame in `out` with zero temporary allocations."] pub fn encode_h3_origin<S: ByteSink + ?Sized>(origins: &[&[u8]], out: &mut S) -> Result<usize, H3Error> { let mut plen = 0u64; for &o in origins { plen = plen.checked_add(2 + u16::try_from(o.len()).map_err(|_| H3Error::FrameError)? as u64).ok_or(H3Error::FrameTooLarge)?; } crate::write_atomic(out, |out| { H3FrameHeader { frame_type: H3FrameType::Origin, length: plen }.encode(out)?; for &o in origins { out.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?; if !o.is_empty() { out.try_extend_from_slice(o)?; } } Ok(()) }) }
         #[doc = "Encodes a slice of [`H3Setting`] entries into a complete `SETTINGS` HTTP/3 frame in `out` with zero temporary allocations."] pub fn encode_h3_settings<S: ByteSink + ?Sized>(settings: &[H3Setting], out: &mut S) -> Result<usize, H3Error> { let mut plen = 0u64; for s in settings { bail_if!(matches!(s.id, H3SettingId::Unknown(0x02..=0x05)) || (matches!(s.id, H3SettingId::EnableConnectProtocol | H3SettingId::H3Datagram | H3SettingId::EnableWebTransport) && s.value > 1), H3Error::SettingsError); plen = plen.checked_add(varint_len(s.id.as_u64()).ok_or(H3Error::VarIntOverflow)? as u64 + varint_len(s.value).ok_or(H3Error::VarIntOverflow)? as u64).ok_or(H3Error::FrameTooLarge)?; } crate::write_atomic(out, |out| { H3FrameHeader { frame_type: H3FrameType::Settings, length: plen }.encode(out)?; for s in settings { encode_varint_vec(s.id.as_u64(), out)?; encode_varint_vec(s.value, out)?; } Ok(()) }) }
         #[inline] fn decode_single_varint(payload: &[u8]) -> Result<u64, H3Error> { decode_varint(payload).ok().filter(|&(_, n)| n == payload.len()).map(|(v, _)| v).ok_or(H3Error::FrameError) }
@@ -359,26 +335,13 @@ pub mod validate {
 
 pub use conn::{H3Config, H3Connection, H3Event, H3Role, PeerSettings};
 pub use error::{H3Error, H3ErrorCode, H3ErrorScope, QuicTransportErrorCode};
-pub use frame::{
-    decode_capsule, decode_close_webtransport_session, decode_h3_datagram, decode_webtransport_bidi_header, decode_webtransport_uni_header, encode_capsule, encode_close_webtransport_session,
-    encode_drain_webtransport_session, encode_h3_datagram, encode_h3_frame, encode_h3_origin, encode_h3_settings, encode_webtransport_bidi_header, encode_webtransport_uni_header, parse_h3_frame, Capsule, CapsuleReader,
-    H3Frame, H3FrameHeader, H3FrameType, H3OriginIter, H3Priority, H3Setting, H3SettingId, H3SettingsIter, UniStreamType, BIDI_STREAM_WEBTRANSPORT, CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION, CAPSULE_TYPE_DATAGRAM,
-    CAPSULE_TYPE_DRAIN_WEBTRANSPORT_SESSION, MAX_WEBTRANSPORT_CLOSE_MSG_LEN, UNI_STREAM_PUSH, UNI_STREAM_WEBTRANSPORT,
-};
+pub use frame::*;
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
 pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
-pub use qpack::{
-    decode_decoder_instruction, decode_encoder_instruction, decode_prefixed_int, encode_decoder_instruction, encode_decoder_instruction_into, encode_encoder_instruction, encode_encoder_instruction_into,
-    encode_prefixed_int, encode_prefixed_int_into, static_entry, static_lookup, IndexingMode, QpackDecodeStatus, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackEncoderInstruction,
-    QpackScratch, DEFAULT_QPACK_TABLE_CAPACITY, QPACK_ENTRY_OVERHEAD, QPACK_STATIC_TABLE,
-};
-pub use quic::{
-    detect_stateless_reset, encode_connection_close, encode_quic_packet_header, is_safe_zero_rtt_method, parse_connection_close, parse_quic_packet_header, ConnectionCloseFrame, EncryptionLevel, QuicLifecycle,
-    QuicPacketHeader, VersionListIter, ZeroRttPolicy, ALPN_H3, ANTI_AMPLIFICATION_FACTOR, FRAME_CONNECTION_CLOSE_APP, FRAME_CONNECTION_CLOSE_TRANSPORT, MAX_CID_LEN, MIN_INITIAL_DATAGRAM_LEN, MIN_STATELESS_RESET_LEN,
-    QUIC_VERSION_1, QUIC_VERSION_2, RETRY_INTEGRITY_TAG_LEN, STATELESS_RESET_TOKEN_LEN,
-};
+pub use qpack::*;
+pub use quic::*;
 #[cfg(feature = "tokio-quiche")]
 pub use transport::TokioQuicheTransport;
 pub use transport::{H3TransportDriver, QuicTransport, TransportEvent};
 pub use validate::{validate_h3_request, validate_h3_response, validate_h3_trailers, Framing, H3RequestHead, H3ResponseHead, RequestMethod};
-pub use varint::{decode_varint, decode_varint_minimal, encode_varint, encode_varint_vec, varint_len, MAX_CLIENT_BIDI_STREAM_ID, MAX_VARINT, MAX_VARINT_1B, MAX_VARINT_2B, MAX_VARINT_4B};
+pub use varint::*;

@@ -5,102 +5,29 @@ use marbhttp_h3::{
 };
 use marbhttp_header_secure::SecureConfig;
 
-const FORBIDDEN_TRAILERS_41: &[&[u8]] = &[
-    b"te",
-    b"age",
-    b"via",
-    b"date",
-    b"host",
-    b"vary",
-    b"range",
-    b"cookie",
-    b"expect",
-    b"pragma",
-    b"expires",
-    b"trailer",
-    b"upgrade",
-    b"warning",
-    b"if-match",
-    b"if-range",
-    b"location",
-    b"forwarded",
-    b"connection",
-    b"keep-alive",
-    b"set-cookie",
-    b"retry-after",
-    b"content-type",
-    b"max-forwards",
-    b"authorization",
-    b"cache-control",
-    b"content-range",
-    b"if-none-match",
-    b"content-length",
-    b"http2-settings",
-    b"content-encoding",
-    b"content-location",
-    b"proxy-connection",
-    b"www-authenticate",
-    b"if-modified-since",
-    b"transfer-encoding",
-    b"proxy-authenticate",
-    b"authentication-info",
-    b"if-unmodified-since",
-    b"proxy-authorization",
-    b"proxy-authentication-info",
-];
+const FORBIDDEN_TRAILERS_41: &str = "te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
 
-#[derive(Default)]
-struct MemTransport {
-    uni: Vec<(u64, Vec<u8>)>,
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    closed: Option<H3ErrorCode>,
-}
-impl MemTransport {
-    fn bidi_bytes(&self, sid: u64) -> Vec<u8> {
-        self.bidi.iter().filter(|(id, _, _)| *id == sid).flat_map(|(_, d, _)| d.iter().copied()).collect()
-    }
-}
+macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
+t_compact! {
+#[derive(Default)] struct MemTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, closed: Option<H3ErrorCode> }
+impl MemTransport { fn bidi_bytes(&self, sid: u64) -> Vec<u8> { self.bidi.iter().filter(|(id, _, _)| *id == sid).flat_map(|(_, d, _)| d.iter().copied()).collect() } }
 impl QuicTransport for MemTransport {
     type Error = ();
-    fn send_uni_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<usize, ()> {
-        self.uni.push((stream_id, data.to_vec()));
-        Ok(data.len())
-    }
-    fn send_bidi_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<usize, ()> {
-        self.bidi.push((stream_id, data.to_vec(), fin));
-        Ok(data.len())
-    }
-    fn close_connection(&mut self, error_code: H3ErrorCode, _: &[u8]) -> Result<(), ()> {
-        self.closed = Some(error_code);
-        Ok(())
-    }
+    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, ()> { self.uni.push((sid, d.to_vec())); Ok(d.len()) }
+    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, ()> { self.bidi.push((sid, d.to_vec(), fin)); Ok(d.len()) }
+    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), ()> { self.closed = Some(c); Ok(()) }
 }
-
-fn req_get(host: &'static [u8], path: &'static [u8]) -> [(&'static [u8], &'static [u8]); 4] {
-    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", host), (b":path", path)]
-}
-fn encode_headers_frame(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let (mut enc, mut fs, mut frame) = (QpackEncoder::new(0, true), Vec::new(), Vec::new());
-    enc.encode_field_section(headers, &mut fs, None);
-    encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut frame).unwrap();
-    frame
-}
-fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> {
-    let mut huff = Vec::new();
-    huffman_encode(authority, &mut huff);
-    let mut block = vec![0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0x50];
-    encode_prefixed_int(huff.len() as u64, 7, 0x80, &mut block);
-    block.extend_from_slice(&huff);
-    block.push(0xc0 | 1);
-    block
+fn req_get(host: &'static [u8], path: &'static [u8]) -> [(&'static [u8], &'static [u8]); 4] { [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", host), (b":path", path)] }
+fn encode_headers_frame(headers: &[(&[u8], &[u8])]) -> Vec<u8> { let (mut enc, mut fs, mut frame) = (QpackEncoder::new(0, true), Vec::new(), Vec::new()); enc.encode_field_section(headers, &mut fs, None); encode_h3_frame(&H3Frame::Headers { encoded_field_section: &fs }, &mut frame).unwrap(); frame }
+fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mut huff = Vec::new(); huffman_encode(authority, &mut huff); let mut block = vec![0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0x50]; encode_prefixed_int(huff.len() as u64, 7, 0x80, &mut block); block.extend_from_slice(&huff); block.push(0xc0 | 1); block }
 }
 
 #[test]
 fn forbidden_trailers_all_41_rejected_inbound_and_outbound() {
-    assert_eq!(FORBIDDEN_TRAILERS_41.len(), 41);
+    assert_eq!(FORBIDDEN_TRAILERS_41.split(' ').count(), 41);
     let sec = SecureConfig::new();
     let req_wire = encode_headers_frame(&req_get(b"trailers.example", b"/"));
-    for &name in FORBIDDEN_TRAILERS_41 {
+    for name in FORBIDDEN_TRAILERS_41.split(' ').map(str::as_bytes) {
         let mut sc = QpackScratch::new();
         sc.push(name, b"1");
         assert_eq!(validate_h3_trailers(&sc, &sec), Err(H3Error::ForbiddenHeader), "inbound validate_h3_trailers {:?}", core::str::from_utf8(name));

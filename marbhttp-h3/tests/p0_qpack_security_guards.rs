@@ -1,119 +1,29 @@
 use marbhttp_h3::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MockErr {
-    Stream,
-}
-
-#[derive(Default)]
-struct SecTransport {
-    uni: Vec<(u64, Vec<u8>)>,
-    bidi: Vec<(u64, Vec<u8>, bool)>,
-    closed: Vec<H3ErrorCode>,
-    resets: Vec<(u64, H3ErrorCode)>,
-    stopped: Vec<(u64, H3ErrorCode)>,
-    stall_uni_id: Option<u64>,
-    fail_bidi_stream_id: Option<u64>,
-}
+macro_rules! t_compact { ($($it:item)*) => { $($it)* }; }
+t_compact! {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] enum MockErr { Stream }
+#[derive(Default)] struct SecTransport { uni: Vec<(u64, Vec<u8>)>, bidi: Vec<(u64, Vec<u8>, bool)>, closed: Vec<H3ErrorCode>, resets: Vec<(u64, H3ErrorCode)>, stopped: Vec<(u64, H3ErrorCode)>, stall_uni_id: Option<u64>, fail_bidi_stream_id: Option<u64> }
 impl SecTransport {
-    fn uni_bytes(&self, id: u64) -> Vec<u8> {
-        self.uni.iter().filter(|(sid, _)| *sid == id).flat_map(|(_, b)| b.iter().copied()).collect()
-    }
-    fn bidi_bytes(&self, id: u64) -> Vec<u8> {
-        self.bidi.iter().filter(|(sid, _, _)| *sid == id).flat_map(|(_, b, _)| b.iter().copied()).collect()
-    }
+    fn uni_bytes(&self, id: u64) -> Vec<u8> { self.uni.iter().filter(|(sid, _)| *sid == id).flat_map(|(_, b)| b.iter().copied()).collect() }
+    fn bidi_bytes(&self, id: u64) -> Vec<u8> { self.bidi.iter().filter(|(sid, _, _)| *sid == id).flat_map(|(_, b, _)| b.iter().copied()).collect() }
 }
 impl QuicTransport for SecTransport {
     type Error = MockErr;
-    fn is_stream_error(&self, err: &MockErr) -> bool {
-        *err == MockErr::Stream
-    }
-    fn send_uni_stream(&mut self, sid: u64, data: &[u8]) -> Result<usize, MockErr> {
-        if self.stall_uni_id == Some(sid) {
-            return Ok(0);
-        }
-        if !data.is_empty() {
-            self.uni.push((sid, data.to_vec()));
-        }
-        Ok(data.len())
-    }
-    fn send_bidi_stream(&mut self, sid: u64, data: &[u8], fin: bool) -> Result<usize, MockErr> {
-        if self.fail_bidi_stream_id == Some(sid) {
-            return Err(MockErr::Stream);
-        }
-        if !data.is_empty() || fin {
-            self.bidi.push((sid, data.to_vec(), fin));
-        }
-        Ok(data.len())
-    }
-    fn close_connection(&mut self, code: H3ErrorCode, _: &[u8]) -> Result<(), MockErr> {
-        self.closed.push(code);
-        Ok(())
-    }
-    fn reset_stream(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), MockErr> {
-        self.resets.push((sid, code));
-        Ok(())
-    }
-    fn stop_sending(&mut self, sid: u64, code: H3ErrorCode) -> Result<(), MockErr> {
-        self.stopped.push((sid, code));
-        Ok(())
-    }
+    fn is_stream_error(&self, err: &MockErr) -> bool { *err == MockErr::Stream }
+    fn send_uni_stream(&mut self, sid: u64, d: &[u8]) -> Result<usize, MockErr> { if self.stall_uni_id == Some(sid) { Ok(0) } else { if !d.is_empty() { self.uni.push((sid, d.to_vec())); } Ok(d.len()) } }
+    fn send_bidi_stream(&mut self, sid: u64, d: &[u8], fin: bool) -> Result<usize, MockErr> { if self.fail_bidi_stream_id == Some(sid) { Err(MockErr::Stream) } else { if !d.is_empty() || fin { self.bidi.push((sid, d.to_vec(), fin)); } Ok(d.len()) } }
+    fn close_connection(&mut self, c: H3ErrorCode, _: &[u8]) -> Result<(), MockErr> { self.closed.push(c); Ok(()) }
+    fn reset_stream(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), MockErr> { self.resets.push((sid, c)); Ok(()) }
+    fn stop_sending(&mut self, sid: u64, c: H3ErrorCode) -> Result<(), MockErr> { self.stopped.push((sid, c)); Ok(()) }
 }
-
-fn mk_settings(s: &[H3Setting]) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_h3_settings(s, &mut out).unwrap();
-    out
-}
-fn mk_frame(f: H3Frame<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_h3_frame(&f, &mut out).unwrap();
-    out
-}
-fn mk_uni(ty: UniStreamType, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    ty.encode(&mut out).unwrap();
-    out.extend_from_slice(payload);
-    out
-}
-fn push_prefixed_int(out: &mut Vec<u8>, bits: u8, mask: u8, val: usize) {
-    let max_pfx = (1usize << bits) - 1;
-    if val < max_pfx {
-        out.push(mask | (val as u8));
-    } else {
-        out.push(mask | (max_pfx as u8));
-        let mut rem = val - max_pfx;
-        while rem >= 128 {
-            out.push(((rem & 0x7f) as u8) | 0x80);
-            rem >>= 7;
-        }
-        out.push(rem as u8);
-    }
-}
-fn push_dyn_name_ref_literal(out: &mut Vec<u8>, post_base: bool, idx: usize, val: &[u8]) {
-    push_prefixed_int(out, if post_base { 3 } else { 4 }, if post_base { 0x00 } else { 0x40 }, idx);
-    push_prefixed_int(out, 7, 0x00, val.len());
-    out.extend_from_slice(val);
-}
-fn encode_dyn_inserts(cap: usize, entries: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut enc = Vec::new();
-    push_prefixed_int(&mut enc, 5, 0x20, cap);
-    for (name, val) in entries {
-        push_prefixed_int(&mut enc, 5, 0x40, name.len());
-        enc.extend_from_slice(name);
-        push_prefixed_int(&mut enc, 7, 0x00, val.len());
-        enc.extend_from_slice(val);
-    }
-    enc
-}
-fn build_dyn_req_block(post_base: bool, path_val: &[u8], header_val: &[u8]) -> Vec<u8> {
-    let mut blk = vec![3, if post_base { 0x81 } else { 0x00 }, 0xc0 | 17, 0xc0 | 23];
-    push_prefixed_int(&mut blk, 4, 0x50, 0);
-    push_prefixed_int(&mut blk, 7, 0x00, 11);
-    blk.extend_from_slice(b"sec.example");
-    push_dyn_name_ref_literal(&mut blk, post_base, usize::from(post_base), path_val);
-    push_dyn_name_ref_literal(&mut blk, post_base, usize::from(!post_base), header_val);
-    blk
+fn mk_settings(s: &[H3Setting]) -> Vec<u8> { let mut o = Vec::new(); encode_h3_settings(s, &mut o).unwrap(); o }
+fn mk_frame(f: H3Frame<'_>) -> Vec<u8> { let mut o = Vec::new(); encode_h3_frame(&f, &mut o).unwrap(); o }
+fn mk_uni(ty: UniStreamType, p: &[u8]) -> Vec<u8> { let mut o = Vec::new(); ty.encode(&mut o).unwrap(); o.extend_from_slice(p); o }
+fn push_prefixed_int(out: &mut Vec<u8>, bits: u8, mask: u8, val: usize) { encode_prefixed_int(val as u64, bits, mask, out); }
+fn push_dyn_name_ref_literal(out: &mut Vec<u8>, post_base: bool, idx: usize, val: &[u8]) { push_prefixed_int(out, if post_base { 3 } else { 4 }, if post_base { 0x00 } else { 0x40 }, idx); push_prefixed_int(out, 7, 0x00, val.len()); out.extend_from_slice(val); }
+fn encode_dyn_inserts(cap: usize, entries: &[(&[u8], &[u8])]) -> Vec<u8> { let mut e = Vec::new(); push_prefixed_int(&mut e, 5, 0x20, cap); for (n, v) in entries { push_prefixed_int(&mut e, 5, 0x40, n.len()); e.extend_from_slice(n); push_prefixed_int(&mut e, 7, 0x00, v.len()); e.extend_from_slice(v); } e }
+fn build_dyn_req_block(post_base: bool, path_val: &[u8], header_val: &[u8]) -> Vec<u8> { let mut b = vec![3, if post_base { 0x81 } else { 0x00 }, 0xc0 | 17, 0xc0 | 23]; push_prefixed_int(&mut b, 4, 0x50, 0); push_prefixed_int(&mut b, 7, 0x00, 11); b.extend_from_slice(b"sec.example"); push_dyn_name_ref_literal(&mut b, post_base, usize::from(post_base), path_val); push_dyn_name_ref_literal(&mut b, post_base, usize::from(!post_base), header_val); b }
 }
 fn build_dyn_resp_block(post_base: bool, header_val: &[u8]) -> Vec<u8> {
     let mut blk = vec![2, if post_base { 0x80 } else { 0x00 }, 0xc0 | 25];
