@@ -1483,5 +1483,28 @@ th!(items
         for allowed in [b"".as_slice(), b"grpc-status", b"grpc-message", b"etag", b"digest", b"server-timing", b"x-checksum", b"content-md5"] {
             assert!(!is_forbidden_trailer_name(allowed));
         }
+        let cfg = SecureConfig::default();
+        let all_clean = binary_http::ValidationProvenance { valid_name: u64::MAX, valid_value: u64::MAX, non_forbidden: u64::MAX, valid_pchar: u64::MAX };
+        for &name in ALL_41 {
+            let (buf, hdrs) = mk_pairs(&[(name, b"1")]);
+            assert_eq!(binary_http::validate_trailers::<true>(&hdrs, &buf, all_clean, &cfg), Err(binary_http::BinaryHttpError::ForbiddenHeader));
+            assert_eq!(binary_http::validate_trailers::<false>(&hdrs, &buf, all_clean, &cfg), Err(binary_http::BinaryHttpError::ForbiddenHeader));
+        }
+        let (ok_buf, ok_hdrs) = mk_pairs(&[(b"grpc-status", b"0"), (b"x-checksum", b"sha256=ok")]);
+        assert!(binary_http::validate_trailers::<true>(&ok_hdrs, &ok_buf, all_clean, &cfg).is_ok());
+        assert!(binary_http::validate_trailers::<false>(&ok_hdrs, &ok_buf, all_clean, &cfg).is_ok());
+    }
+    #[test] fn binary_http_is_sensitive_header_const_matcher() {
+        const SENSITIVE_TRUE: bool = binary_http::is_sensitive_header(b"x-api-key") && binary_http::is_sensitive_header(b"X-API-Key") && binary_http::is_sensitive_header(b"cookie")
+            && binary_http::is_sensitive_header(b"set-cookie") && binary_http::is_sensitive_header(b"authorization") && binary_http::is_sensitive_header(b"proxy-authorization");
+        const SENSITIVE_FALSE: bool = !binary_http::is_sensitive_header(b"") && !binary_http::is_sensitive_header(b":authority") && !binary_http::is_sensitive_header(b":cookie")
+            && !binary_http::is_sensitive_header(b"content-type") && !binary_http::is_sensitive_header(b"x-api-keys");
+        const { assert!(SENSITIVE_TRUE && SENSITIVE_FALSE); }
+        for name in [b"Cookie".as_slice(), b"X-API-Key", b"Set-Cookie", b"Authorization", b"Proxy-Authorization"] {
+            assert!(binary_http::is_sensitive_header(name));
+        }
+        for name in [b"".as_slice(), b":method", b":path", b"host", b"x-custom", b"user-agent"] {
+            assert!(!binary_http::is_sensitive_header(name));
+        }
     }
 );

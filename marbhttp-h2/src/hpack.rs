@@ -3,8 +3,9 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use marbhttp_header_secure::binary_http::{
-    copy_short_padded, encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar, BinaryRequestHead,
-    DynamicArena, FieldBlock, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR, PROV_VALID_VALUE,
+    copy_short_padded, encode_string_prefixed_vec, fast_hash_pair, fast_hash_slice, is_forbidden_header_name, is_sensitive_header, is_valid_strict_header_name, is_valid_strict_header_value, is_valid_strict_pchar,
+    BinaryRequestHead, DynamicArena, FieldBlock, StringCodecError, ValidationProvenance, DYNAMIC_ENTRY_OVERHEAD, FIELD_BLOCK_INLINE_BUF, FIELD_BLOCK_INLINE_PAD, PROV_NON_FORBIDDEN, PROV_VALID_NAME, PROV_VALID_PCHAR,
+    PROV_VALID_VALUE,
 };
 use marbhttp_header_secure::huffman::{
     huffman_decode_into_slice_checked, huffman_encode_into_slice, HuffmanError, HUFF_FLAG_CLEAN_NAME, HUFF_FLAG_CLEAN_PCHAR, HUFF_FLAG_CLEAN_VALUE, HUFF_FLAG_HAS_OWS, HUFF_FLAG_HAS_UNDERSCORE, HUFF_FLAG_LOWER_TCHAR,
@@ -47,7 +48,6 @@ compact_items! {
     const RK_REG: u8 = 0; const RK_METHOD: u8 = 1; const RK_SCHEME: u8 = 2; const RK_AUTH: u8 = 3; const RK_PATH: u8 = 4; const RK_CL: u8 = 5; const RK_OTHER: u8 = 6;
     const SENSITIVE_STATIC_MASK: u64 = (1u64 << 23) | (1u64 << 32) | (1u64 << 49) | (1u64 << 55);
     const VOLATILE_STATIC_MASK: u64 = (1u64 << 21) | (1u64 << 33) | (1u64 << 34) | (1u64 << 36) | (1u64 << 40) | (1u64 << 41) | (1u64 << 44) | (1u64 << 46) | (1u64 << 53);
-    #[inline(always)] fn is_sensitive_header(n: &[u8]) -> bool { match n.len() { 6 => n.eq_ignore_ascii_case(b"cookie"), 9 => n.eq_ignore_ascii_case(b"x-api-key"), 10 => n.eq_ignore_ascii_case(b"set-cookie"), 13 => n.eq_ignore_ascii_case(b"authorization"), 19 => n.eq_ignore_ascii_case(b"proxy-authorization"), _ => false } }
     #[inline(always)] fn eq_bytes_eq_len(a: &[u8], b: &[u8]) -> bool {
         let len = a.len();
         if len >= 16 {
@@ -258,7 +258,7 @@ impl HpackDecoder {
         #[inline] pub(crate) fn raise_initial_max_table_size(&mut self, max_size: usize) { self.protocol_max_table_size = self.protocol_max_table_size.max(max_size); if max_size > self.dynamic.max_size() { self.dynamic.set_max_size(max_size); } }
         #[cold] #[inline(never)] fn alloc_huff_cache(slot: &mut Option<Box<HuffCache>>) -> &mut HuffCache { slot.insert(alloc::vec![EMPTY_HUFF_SLOT; HUFF_SLOTS].into_boxed_slice().try_into().ok().unwrap()) }
         #[cold] #[inline(never)] fn huff_decode_slow(cache: Option<(&mut HuffCache, usize)>, raw: &[u8], dst: &mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], buf_len: usize, check_host: bool) -> Result<Option<(usize, u8, u8)>, H2Error> {
-            let (dlen, mut flags) = match huffman_decode_into_slice_checked(raw, &mut dst[buf_len..FIELD_BLOCK_INLINE_BUF]) { Ok(v) => v, Err(HuffmanError::OutputTooLarge) => return Ok(None), Err(HuffmanError::InvalidCode) => return Err(H2Error::InvalidHuffman) };
+            let (dlen, mut flags) = match huffman_decode_into_slice_checked(raw, &mut dst[buf_len..FIELD_BLOCK_INLINE_BUF]) { Ok(v) => v, Err(HuffmanError::OutputTooLarge) => return Ok(None), Err(_) => return Err(H2Error::InvalidHuffman) };
             let nb = &dst[buf_len..buf_len + dlen]; if check_host && host_valid(nb) { flags |= HF_HOST; }
             let clean_n = (flags & HUFF_FLAG_CLEAN_NAME) != 0; let non_forb = clean_n && dlen > 0 && nb != b"te" && !is_forbidden_header_name(nb);
             let rk = if non_forb { if dlen == 4 && nb == b"host" { RK_OTHER } else if dlen == 14 && nb == b"content-length" { RK_CL } else { RK_REG } } else { RK_OTHER };

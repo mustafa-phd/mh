@@ -386,7 +386,7 @@ fn single_pass_validate_h3_trailers_edge_cases() {
     let relaxed = SecureConfig::new().with_strict_no_underscores(false);
     let mut sc = QpackScratch::new();
     sc.push(b"x_under", b"ok");
-    assert_eq!((validate_h3_trailers(&sc, &strict), validate_h3_trailers(&sc, &relaxed)), (Err(H3Error::InvalidHeaderName), Ok(())));
+    assert_eq!((validate_h3_trailers(&sc, &strict), validate_h3_trailers(&sc, &relaxed)), (Err(H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::UnderscoreInHeaderName)), Ok(())));
 
     for (name, val, exp) in [(b":status".as_slice(), b"200".as_slice(), Some(H3Error::InvalidPseudoHeader)), (b"X-Upper", b"ok", None), (b"x-ctl", b"bad\r\nval", None)] {
         sc.clear();

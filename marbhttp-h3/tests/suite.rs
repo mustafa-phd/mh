@@ -544,9 +544,9 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     enc_krc.apply_decoder_instruction(QpackDecoderInstruction::InsertCountIncrement(ic)).unwrap(); assert_eq!((enc_krc.known_received_count(), enc_krc.potentially_blocked_stream_count()), (ic, 0));
     let (mut enc_sens, mut es_sens, mut fs_sens) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
     enc_sens.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"auth.example"), (b":path", b"/"), (b"authorization", b"Bearer secret-token-123"),
-    (b"cookie", b"sid=supersecret"), (b"proxy-authorization", b"Basic dXNlcjpwYXNz"), (b"set-cookie", b"sid=abc; Secure; HttpOnly"), (b"x-public", b"cacheable"),], &mut fs_sens, Some(&mut es_sens),);
+    (b"cookie", b"sid=supersecret"), (b"proxy-authorization", b"Basic dXNlcjpwYXNz"), (b"set-cookie", b"sid=abc; Secure; HttpOnly"), (b"x-api-key", b"sk_live_secret"), (b"X-API-Key", b"sk_mixed_secret"), (b"x-public", b"cacheable"),], &mut fs_sens, Some(&mut es_sens),);
     let sens_ic = enc_sens.dynamic_table().insert_count(); assert_eq!(enc_sens.dynamic_table().len(), 2); for i in 0..enc_sens.dynamic_table().len() {
-    assert!(!matches!(enc_sens.dynamic_table().get_relative(sens_ic, i as u64).unwrap().0, b"authorization" | b"cookie" | b"proxy-authorization" | b"set-cookie")); }
+    assert!(!matches!(enc_sens.dynamic_table().get_relative(sens_ic, i as u64).unwrap().0, b"authorization" | b"cookie" | b"proxy-authorization" | b"set-cookie" | b"x-api-key" | b"X-API-Key")); }
     let (mut cli, mut wire, mut wire2) = (cli_cfg(H3Config::new()), Vec::new(), Vec::new()); cli.feed_control_frame(&mk_settings(&[H3Setting { id: H3SettingId::MaxFieldSectionSize, value: 180 }])).unwrap();
     assert_eq!(cli.encode_headers(0, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"big.example"), (b":path", b"/"), (b"x-big", &[b'a'; 120])], &mut wire, None), Err(H3Error::FieldSectionTooLarge));
     assert_eq!(cli.encode_trailers(0, &[(b"x-tr", &[b'b'; 160])], &mut wire, None), Err(H3Error::FieldSectionTooLarge)); let long_path = format!("/api/v1/resources/{}", "abcdefghij".repeat(12));
@@ -738,10 +738,12 @@ impl QuicTransport for MockTransport { type Error = (); fn send_uni_stream(&mut 
     assert_eq!((c_client.encoder().dynamic_table().insert_count(), enc_out.len(), c_client.encoder().unacked_section_count()), (0, 0, 0));
     let (mut enc_s, mut fs_s, mut es_s, mut dec_s, mut sc) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new(), QpackDecoder::new(4096, 4), QpackScratch::new()); let sens_modes = [
     (b"authorization".as_slice(), b"Bearer secret-token".as_slice(), IndexingMode::Indexed), (b"cookie", b"sid=1", IndexingMode::Indexed), (b"proxy-authorization", b"Basic abc", IndexingMode::Indexed),
-    (b"set-cookie", b"a=1", IndexingMode::Indexed), (b"set-cookie", b"", IndexingMode::Indexed),]; enc_s.encode_field_section_with_modes_into(&sens_modes, &mut fs_s, Some(&mut es_s)).unwrap();
-    assert_eq!((enc_s.dynamic_table().insert_count(), es_s.len(), dec_s.decode_field_section(&fs_s, &mut sc, 16_384).unwrap(), sc.len(), fs_s[2] & 0xf0), (0, 0, 0, 5, 0x70)); let (mut fs_s2, mut es_s2) = (Vec::new(), Vec::new());
-    enc_s.encode_field_section_into(&[(b"authorization", b""), (b"cookie", b""), (b"set-cookie", b"")], &mut fs_s2, Some(&mut es_s2)).unwrap();
+    (b"set-cookie", b"a=1", IndexingMode::Indexed), (b"set-cookie", b"", IndexingMode::Indexed), (b"x-api-key", b"sk_live_1", IndexingMode::Indexed), (b"X-API-Key", b"", IndexingMode::WithoutIndexing),]; enc_s.encode_field_section_with_modes_into(&sens_modes, &mut fs_s, Some(&mut es_s)).unwrap();
+    assert_eq!((enc_s.dynamic_table().insert_count(), es_s.len(), dec_s.decode_field_section(&fs_s, &mut sc, 16_384).unwrap(), sc.len(), fs_s[2] & 0xf0), (0, 0, 0, 7, 0x70)); let (mut fs_s2, mut es_s2) = (Vec::new(), Vec::new());
+    enc_s.encode_field_section_into(&[(b"authorization", b""), (b"cookie", b""), (b"set-cookie", b""), (b"x-api-key", b""), (b"X-API-Key", b"secret")], &mut fs_s2, Some(&mut es_s2)).unwrap();
     assert_eq!((enc_s.dynamic_table().insert_count(), es_s2.len(), fs_s2[2] & 0xf0, fs_s2[5] & 0xf0, fs_s2[7] & 0xf0), (0, 0, 0x70, 0x70, 0x70));
+    let (mut fs_k, mut es_k) = (Vec::new(), Vec::new()); enc_s.encode_field_section_into(&[(b"x-api-key", b"tok")], &mut fs_k, Some(&mut es_k)).unwrap(); assert_eq!((enc_s.dynamic_table().insert_count(), es_k.len(), fs_k[2] & 0xf0), (0, 0, 0x30));
+    let (mut fs_k2, mut es_k2) = (Vec::new(), Vec::new()); enc_s.encode_field_section_into(&[(b"X-API-Key", b"tok")], &mut fs_k2, Some(&mut es_k2)).unwrap(); assert_eq!((enc_s.dynamic_table().insert_count(), es_k2.len(), fs_k2[2] & 0xf0), (0, 0, 0x30));
     let (mut warm_fs1, mut warm_es1, mut warm_fs2, mut warm_es2, mut warm_dec) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), QpackDecoder::new(4096, 4));
     enc.encode_field_section_into(&hdrs, &mut warm_fs1, Some(&mut warm_es1)).unwrap(); enc.encode_field_section_into(&hdrs, &mut warm_fs2, Some(&mut warm_es2)).unwrap(); warm_dec.feed_encoder_stream(&warm_es1).unwrap();
     assert!(!warm_es1.is_empty() && warm_es2.is_empty() && warm_dec.decode_field_section(&warm_fs2, &mut sc, 16_384).unwrap() > 0); hdrs_eq(&sc, &hdrs);

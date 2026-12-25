@@ -337,7 +337,7 @@ pub mod huffman {
     use marbhttp_header_secure::huffman as shared;
     pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
     compact_items! {
-        #[inline(always)] pub(crate) const fn map_huff_err(e: shared::HuffmanError) -> H3Error { match e { shared::HuffmanError::InvalidCode => H3Error::InvalidHuffman, shared::HuffmanError::OutputTooLarge => H3Error::FieldSectionTooLarge } }
+        #[inline(always)] pub(crate) const fn map_huff_err(e: shared::HuffmanError) -> H3Error { match e { shared::HuffmanError::OutputTooLarge => H3Error::FieldSectionTooLarge, _ => H3Error::InvalidHuffman } }
         #[doc = "Decodes RFC 7541/9204 Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`."] #[inline(always)] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H3Error> { shared::huffman_decode(input, out, max_out_len).map_err(map_huff_err) }
     }
 }
@@ -347,18 +347,12 @@ pub mod validate {
     pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
     compact_items! {
         mod inner {
-            marbhttp_header_secure::define_binary_http_validate!("HTTP/3", H3RequestHead, H3ResponseHead, crate::qpack::QpackScratch, crate::error::H3Error, true, false, validate_h3_request_slow, validate_h3_response, validate_h3_trailers_inner, |sc: &crate::qpack::QpackScratch| sc.validation_provenance());
+            marbhttp_header_secure::define_binary_http_validate!("HTTP/3", H3RequestHead, H3ResponseHead, crate::qpack::QpackScratch, crate::error::H3Error, true, false, validate_h3_request_slow, validate_h3_response, validate_h3_trailers, |sc: &crate::qpack::QpackScratch| sc.validation_provenance());
             #[cold] #[inline(never)] pub(super) fn validate_req_cold(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H3RequestHead, crate::error::H3Error> { validate_h3_request_slow(sc, cfg) }
             #[cold] #[inline(never)] pub(super) fn validate_with_priority_slow(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> { let h = marbhttp_header_secure::binary_http::validate_request::<true, false>(sc.headers(), sc.buffer(), sc.validation_provenance(), cfg).map_err(map_err)?; Ok((H3RequestHead::from(h), h.priority)) }
         }
-        pub use inner::{validate_h3_response, H3RequestHead, H3ResponseHead};
+        pub use inner::{validate_h3_response, validate_h3_trailers, H3RequestHead, H3ResponseHead};
         #[doc = "Validates a decoded HTTP/3 request field section per RFC 9114 §4.3.1 & `marbhttp-header-secure`."] #[inline(always)] pub fn validate_h3_request(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H3RequestHead, crate::error::H3Error> { if let Some(h) = sc.try_fast_request(cfg) { return Ok(H3RequestHead::from(h)); } inner::validate_req_cold(sc, cfg) }
-        #[cold] #[inline(never)] fn validate_h3_trailers_slow(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), crate::error::H3Error> { inner::validate_h3_trailers_inner(sc, cfg)?; for (name, _) in sc.iter() { bail_if!(marbhttp_header_secure::is_forbidden_trailer_name(name), crate::error::H3Error::ForbiddenHeader); } Ok(()) }
-        #[doc = "Validates a decoded HTTP/3 trailing field section in a single pass per RFC 9114 §4.1 and RFC 9110 §6.5.1 forbidden trailer rules."] #[inline] pub fn validate_h3_trailers(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), crate::error::H3Error> {
-            if !cfg.strict_no_underscores { return validate_h3_trailers_slow(sc, cfg); }
-            let (hdrs, buf, prov) = (sc.headers(), sc.buffer(), sc.validation_provenance()); bail_if!(hdrs.len() > cfg.max_headers, crate::error::H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-            for (i, &h) in hdrs.iter().enumerate() { let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf)); bail_if!(name.first() == Some(&b':'), crate::error::H3Error::InvalidPseudoHeader); bail_if!(!(i < 64 && ((prov.valid_name >> i) & 1) != 0) && !marbhttp_header_secure::binary_http::is_valid_strict_header_name(name), crate::error::H3Error::InvalidHeaderName); bail_if!(name.len() > cfg.max_name || value.len() > cfg.max_value, crate::error::H3Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge)); bail_if!(marbhttp_header_secure::is_forbidden_trailer_name(name), crate::error::H3Error::ForbiddenHeader); bail_if!(!(i < 64 && ((prov.valid_value >> i) & 1) != 0) && !marbhttp_header_secure::binary_http::is_valid_strict_header_value(value), crate::error::H3Error::InvalidHeaderValue); } Ok(())
-        }
         #[inline] pub(crate) fn validate_h3_request_with_priority(sc: &crate::qpack::QpackScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(H3RequestHead, Option<marbhttp_header_secure::Span>), crate::error::H3Error> { if let Some(h) = sc.try_fast_request(cfg) { return Ok((H3RequestHead::from(h), None)); } inner::validate_with_priority_slow(sc, cfg) }
     }
 }

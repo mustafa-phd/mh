@@ -6,7 +6,7 @@ use alloc::{
     vec::Vec,
 };
 use marbhttp_header_secure::{
-    binary_http::{encode_string_prefixed, fast_hash_pair, IntMap},
+    binary_http::{encode_string_prefixed, fast_hash_pair, is_sensitive_header, IntMap},
     huffman as shared_huff, ByteSink, SliceSink,
 };
 
@@ -21,8 +21,6 @@ use crate::{
 compact_items! {
     const DEFAULT_MAX_TRACKED_SECTIONS: usize = 256; const MAX_TRACKED_SECTIONS_PER_STREAM: usize = 4; const INLINE_SECTION_REFS: usize = 8;
     const LIT_CACHE_SLOTS: usize = 128; const LIT_CACHE_KV_MAX: usize = 52; const LIT_CACHE_WIRE_MAX: usize = 64;
-    #[inline(always)] const fn eq_ic(a: &[u8], b: &[u8]) -> bool { if a.len() != b.len() { return false; } let mut i = 0; while i < a.len() { if !a[i].eq_ignore_ascii_case(&b[i]) { return false; } i += 1; } true }
-    #[inline(always)] const fn is_sensitive_header(name: &[u8]) -> bool { if name.is_empty() || name[0] == b':' { return false; } match name.len() { 6 => eq_ic(name, b"cookie"), 9 => eq_ic(name, b"x-api-key"), 10 => eq_ic(name, b"set-cookie"), 13 => eq_ic(name, b"authorization"), 19 => eq_ic(name, b"proxy-authorization"), _ => false } }
     const STATIC_SENSITIVE_MASK: u128 = { let (mut m, mut i) = (0u128, 0usize); while i < QPACK_STATIC_TABLE.len() { if is_sensitive_header(QPACK_STATIC_TABLE[i].0) { m |= 1u128 << i; } i += 1; } m };
     #[inline(always)] fn effective_indexing_mode(name: &[u8], req: IndexingMode) -> IndexingMode { if is_sensitive_header(name) { IndexingMode::NeverIndexed } else { req } }
     #[inline(always)] const fn mode_key(mode: IndexingMode, use_huff: bool) -> u8 { (match mode { IndexingMode::Indexed => 0, IndexingMode::WithoutIndexing => 1, IndexingMode::NeverIndexed => 2 }) | (if use_huff { 4 } else { 0 }) }

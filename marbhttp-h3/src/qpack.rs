@@ -371,7 +371,7 @@ impl QpackDecoder {
         #[inline(always)] fn wire_mid_eq(mid: &[u64; 4], raw: &[u8]) -> bool { let n = raw.len(); let mut d = (read_u64_ne(raw, 8) ^ mid[0]) | (read_u64_ne(raw, n - 16) ^ mid[1]); if n > 32 { d |= (read_u64_ne(raw, 16) ^ mid[2]) | (read_u64_ne(raw, n - 24) ^ mid[3]); } d == 0 }
         #[inline(always)] fn decode_str_into(raw: &[u8], is_huff: bool, dst: &mut [u8; FAST_BUF_CAP + FIELD_BLOCK_INLINE_PAD], buf_len: usize) -> Result<Option<(usize, u8)>, H3Error> {
             if !is_huff { if buf_len + raw.len() > FAST_BUF_CAP { return Ok(None); } dst[buf_len..buf_len + raw.len()].copy_from_slice(raw); return Ok(Some((raw.len(), 0))); }
-            if raw.is_empty() { return Ok(Some((0, HF_VAL | HF_PCHAR))); } match huffman_decode_into_slice_checked(raw, &mut dst[buf_len..FAST_BUF_CAP]) { Ok((dlen, rf)) => Ok(Some((dlen, rf & 0x07))), Err(HuffmanError::OutputTooLarge) => Ok(None), Err(HuffmanError::InvalidCode) => Err(H3Error::InvalidHuffman) }
+            if raw.is_empty() { return Ok(Some((0, HF_VAL | HF_PCHAR))); } match huffman_decode_into_slice_checked(raw, &mut dst[buf_len..FAST_BUF_CAP]) { Ok((dlen, rf)) => Ok(Some((dlen, rf & 0x07))), Err(HuffmanError::OutputTooLarge) => Ok(None), Err(_) => Err(H3Error::InvalidHuffman) }
         }
         #[inline(always)] fn slot_matches_f8(s: &FieldSlot, body: &[u8], pos: usize, f8: u64) -> bool {
             let wlen = s.wire_len as usize;

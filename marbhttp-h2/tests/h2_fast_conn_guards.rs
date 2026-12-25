@@ -471,3 +471,27 @@ fn outbound_validators_enforce_secure_config_caps() {
     assert!(out.is_empty());
     assert!(srv.send_response(1, &[(b":status", b"200"), (b"x-ok", b"short")], true, &mut out).is_ok());
 }
+
+#[test]
+fn inbound_and_outbound_reject_same_underscore_obfuscated_framing_headers() {
+    let relaxed = SecureConfig::new().with_strict_no_underscores(false);
+    let strict = SecureConfig::new();
+    let obf_framing: &[&[u8]] = &[b"content_length", b"transfer_encoding", b"proxy_connection", b"keep_alive", b"content__length", b"transfer__encoding", b"connection_", b"upgrade_"];
+    for &hdr in obf_framing {
+        for cfg in [&relaxed, &strict] {
+            let sc_in = decode_req(&encode_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (hdr, b"1")], false));
+            let in_res = validate_h2_request(&sc_in, cfg);
+            let mut cli = H2Connection::new_client(H2Config::new().with_require_preface(false).with_header_security(*cfg));
+            let mut out = Vec::new();
+            let out_res = cli.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (hdr, b"1")], true, &mut out);
+            assert_eq!(in_res.unwrap_err(), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName), "inbound {:?}", core::str::from_utf8(hdr));
+            assert_eq!(out_res.unwrap_err(), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName), "outbound {:?}", core::str::from_utf8(hdr));
+            assert!(out.is_empty());
+        }
+    }
+    let sc_ok = decode_req(&encode_req(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"x_custom", b"1")], false));
+    assert!(validate_h2_request(&sc_ok, &relaxed).is_ok());
+    let mut cli_ok = H2Connection::new_client(H2Config::new().with_require_preface(false).with_header_security(relaxed));
+    let mut out_ok = Vec::new();
+    assert!(cli_ok.send_request(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"example.com"), (b":path", b"/"), (b"x_custom", b"1")], true, &mut out_ok).is_ok());
+}

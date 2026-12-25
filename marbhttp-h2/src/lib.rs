@@ -132,26 +132,15 @@ compact_items! {
         use crate::error::H2Error; use alloc::vec::Vec; use marbhttp_header_secure::huffman as shared;
         pub use marbhttp_header_secure::huffman::{huffman_encode, huffman_encode_into, huffman_encoded_len};
         /// Decodes RFC 7541 Appendix B Huffman-encoded bytes from `input` into `out`, enforcing `max_out_len`.
-        #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> { shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::InvalidCode => H2Error::InvalidHuffman, shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge }) }
+        #[inline] pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>, max_out_len: usize) -> Result<(), H2Error> { shared::huffman_decode(input, out, max_out_len).map_err(|e| match e { shared::HuffmanError::OutputTooLarge => H2Error::HeaderListTooLarge, _ => H2Error::InvalidHuffman }) }
     }
     /// RFC 9113 §8.2/§8.3 and RFC 8441 HTTP/2 header validation integrated with `marbhttp-header-secure`.
     pub mod validate {
         pub use marbhttp_header_secure::binary_http::{Framing, RequestMethod};
-        mod inner { marbhttp_header_secure::define_binary_http_validate!("HTTP/2", H2RequestHead, H2ResponseHead, crate::hpack::HeaderBlockScratch, crate::error::H2Error, true, true, validate_h2_request_inner, validate_h2_response, _validate_h2_trailers_unused, crate::hpack::HeaderBlockScratch::validation_provenance); #[cold] #[inline(never)] pub(super) fn validate_req_cold(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { validate_h2_request_inner(sc, cfg) } }
-        pub(crate) use inner::map_err; pub use inner::{validate_h2_response, H2RequestHead, H2ResponseHead};
+        mod inner { marbhttp_header_secure::define_binary_http_validate!("HTTP/2", H2RequestHead, H2ResponseHead, crate::hpack::HeaderBlockScratch, crate::error::H2Error, true, true, validate_h2_request_inner, validate_h2_response, validate_h2_trailers, crate::hpack::HeaderBlockScratch::validation_provenance); #[cold] #[inline(never)] pub(super) fn validate_req_cold(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { validate_h2_request_inner(sc, cfg) } }
+        pub(crate) use inner::map_err; pub use inner::{validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead};
         /// Validates a decoded HTTP/2 request header block against RFC and `marbhttp-header-secure` security policies.
         #[inline(always)] pub fn validate_h2_request(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<H2RequestHead, crate::error::H2Error> { if let Some(head) = sc.try_fast_request(cfg) { return Ok(head.into()); } inner::validate_req_cold(sc, cfg) }
-        /// Validates a decoded HTTP/2 trailing header block in a single pass against RFC 9113 §8.1 and RFC 9110 §6.5.1 forbidden trailer rules.
-        #[inline] pub fn validate_h2_trailers(sc: &crate::hpack::HeaderBlockScratch, cfg: &marbhttp_header_secure::SecureConfig) -> Result<(), crate::error::H2Error> {
-            let (hdrs, buf, prov) = (sc.headers(), sc.buffer(), sc.validation_provenance()); ensure!(hdrs.len() <= cfg.max_headers, crate::error::H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-            for (i, &h) in hdrs.iter().enumerate() {
-                let (name, value) = (h.name.as_slice(buf), h.value.as_slice(buf)); ensure!(name.first() != Some(&b':'), crate::error::H2Error::InvalidPseudoHeader);
-                if i < 64 && ((prov.valid_name >> i) & 1) != 0 { ensure!(!name.is_empty(), crate::error::H2Error::InvalidHeaderName); } else { crate::outbound::validate_name(name, cfg.strict_no_underscores)?; }
-                ensure!(name.len() <= cfg.max_name && value.len() <= cfg.max_value, crate::error::H2Error::HeaderSecurity(marbhttp_header_secure::SecureError::TooLarge));
-                ensure!(!marbhttp_header_secure::is_forbidden_trailer_name(name), crate::error::H2Error::ForbiddenHeader);
-                if !(i < 64 && ((prov.valid_value >> i) & 1) != 0) { crate::outbound::validate_value(value)?; }
-            } Ok(())
-        }
     }
 }
 
