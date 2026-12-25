@@ -9,7 +9,7 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
+    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_all_vchar_sp, is_ctl_byte, is_tchar, read_le_u64, scan_quoted_checked, scan_tchar_end,
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows,
     uri::{self, Authority},
@@ -46,7 +46,7 @@ compact_items! {
     fn parse_node_port(p: &[u8]) -> Result<NodePort<'_>, ForwardedError> { if let Some(n) = uri::parse_port_u16(p) { Ok(NodePort::Numeric(n)) } else if is_obf(p) { Ok(NodePort::Obfuscated(p)) } else { Err(ForwardedError::InvalidNode) } }
     #[cold] #[inline(never)] fn parse_node_ipv4_slow(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
         let (head, port) = match s.iter().position(|&b| b == b':') { Some(c) => (&s[..c], Some(parse_node_port(&s[c + 1..])?)), None => (s, None) };
-        let id = if head == b"unknown" { NodeId::Unknown } else if is_obf(head) { NodeId::Obfuscated(head) } else if uri::_fast_canonical_ipv4(head) { NodeId::Ipv4(head) } else { return Err(ForwardedError::InvalidNode); };
+        let id = if head.eq_ignore_ascii_case(b"unknown") { NodeId::Unknown } else if is_obf(head) { NodeId::Obfuscated(head) } else if uri::_fast_canonical_ipv4(head) { NodeId::Ipv4(head) } else { return Err(ForwardedError::InvalidNode); };
         Ok(Node { id, port }) }
     #[inline] fn parse_node(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
         ensure!(!s.is_empty(), ForwardedError::InvalidNode); if s[0] == b'[' {
@@ -72,7 +72,7 @@ compact_items! {
         #[doc = "Returns the slice of parsed extension `(key, value)` pairs."] #[inline] pub fn extensions(&self) -> &[(&'a [u8], &'a [u8])] { &self.extensions[..self.extension_count as usize] }
         #[doc = "Appends an unescaped extension `(key, value)` pair for builder-style construction."] #[inline] pub fn push_extension(&mut self, key: &'a [u8], value: &'a [u8]) -> Result<(), ForwardedError> {
             let cnt = self.extension_count as usize; ensure!(cnt < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions);
-            ensure!(is_tchar(key) && !value.iter().any(|&b| is_bad_ascii_qbyte(b)), ForwardedError::InvalidSyntax);
+            ensure!(is_tchar(key) && (is_all_vchar_sp(value) || !value.iter().any(|&b| is_bad_ascii_qbyte(b))), ForwardedError::InvalidSyntax);
             self.extensions[cnt] = (key, value); self.extension_count += 1; Ok(()) }
         #[doc = "Parses a single RFC 7239 `forwarded-element` (semicolon-separated parameters)."] #[inline] pub fn parse(raw: &'a [u8]) -> Result<Self, ForwardedError> { parse_forwarded_step(raw, false).map(|(el, _)| el) }
         #[doc = "Transactionally formats this [`ForwardedElement`] into `out`, automatically quoting IPv6/port/host values without double-escaping parsed extensions."] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, ForwardedError> {
@@ -106,7 +106,7 @@ compact_items! {
     #[doc = "Parses an RFC 7239 `Forwarded` header value into a zero-copy streaming [`ForwardedIter`]."] #[inline] pub const fn parse_forwarded(input: &[u8]) -> ForwardedIter<'_> { ForwardedIter(StreamCursor::new(input)) }
     #[doc = "Transactionally formats or appends a [`ForwardedElement`] hop onto an optional existing `Forwarded` value."] #[inline] pub fn append_forwarded<S: ByteSink + ?Sized>(existing: Option<&[u8]>, hop: &ForwardedElement<'_>, out: &mut S) -> Result<usize, ForwardedError> { append_with_existing(existing, out, parse_forwarded, |s| { hop.encode(s)?; Ok(()) }) }
     #[inline(always)] fn rsplit_byte_swar(s: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
-        let mut i = s.len(); while i >= 8 { i -= 8; let m = _swar::word_has_mask(read_le_u64(s, i), delim); if m != 0 { let p = i + 7 - (m.leading_zeros() >> 3) as usize; return (&s[p + 1..], Some(&s[..p])); } }
+        let mut i = s.len(); while i >= 8 { i -= 8; let m = _swar::word_has_mask(read_le_u64(s, i).swap_bytes(), delim); if m != 0 { let p = i + 7 - (m.trailing_zeros() >> 3) as usize; return (&s[p + 1..], Some(&s[..p])); } }
         while i > 0 { i -= 1; if s[i] == delim { return (&s[i + 1..], Some(&s[..i])); } } (s, None) }
     #[inline] fn is_valid_xff_ip(s: &[u8]) -> bool {
         if s.len() < 2 { false } else if s[0] == b'[' { s.len() >= 4 && s[s.len() - 1] == b']' && uri::is_bare_ipv6(&s[1..s.len() - 1]) }

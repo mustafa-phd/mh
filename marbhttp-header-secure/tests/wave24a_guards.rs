@@ -1,7 +1,9 @@
+#[cfg(feature = "alloc")]
+use marbhttp_header_secure::binary_http::DynamicArena;
 use marbhttp_header_secure::{
     auth::{decode_basic_into, parse_challenges, AuthError},
     binary_http::{
-        eq_bytes_swar, next_intmap_seed, split_prefixed_string, validate_outbound_request, validate_outbound_response, validate_outbound_trailers, validate_request_ex, write_http1_request, BinaryHttpError, DynamicArena,
+        eq_bytes_swar, next_intmap_seed, split_prefixed_string, validate_outbound_request, validate_outbound_response, validate_outbound_trailers, validate_request_ex, write_http1_request, BinaryHttpError,
         ValidationProvenance,
     },
     content_disposition::{_parse_disposition_raw, _parse_ext_value, ContentDisposition, DispositionError},
@@ -57,19 +59,22 @@ fn wave24a_priority_merge_transactional() {
 
 #[test]
 fn wave24a_dynamic_arena_try_evict_to_and_codec_helpers() {
-    let mut arena = DynamicArena::<u32>::new(256);
-    arena.insert(b"k1", b"v1", 1, false).unwrap();
-    arena.insert(b"k2", b"v2", 0, false).unwrap();
-    // Blocked by ref_count > 0 on oldest entry -> no mutation.
-    assert_eq!(arena.try_evict_to::<()>(0, |_abs, &rc| Ok(rc == 0)), Ok(false));
-    assert_eq!(arena.len(), 2);
-    // Error aborts without mutation.
-    assert_eq!(arena.try_evict_to::<&str>(0, |_abs, _| Err("pinned")), Err("pinned"));
-    assert_eq!(arena.len(), 2);
-    // Clear ref_count and evict all.
-    *arena.meta_mut_absolute(0).unwrap() = 0;
-    assert_eq!(arena.try_evict_to::<()>(0, |_abs, &rc| Ok(rc == 0)), Ok(true));
-    assert!(arena.is_empty());
+    #[cfg(feature = "alloc")]
+    {
+        let mut arena = DynamicArena::<u32>::new(256);
+        arena.insert(b"k1", b"v1", 1, false).unwrap();
+        arena.insert(b"k2", b"v2", 0, false).unwrap();
+        // Blocked by ref_count > 0 on oldest entry -> no mutation.
+        assert_eq!(arena.try_evict_to::<()>(0, |_abs, &rc| Ok(rc == 0)), Ok(false));
+        assert_eq!(arena.len(), 2);
+        // Error aborts without mutation.
+        assert_eq!(arena.try_evict_to::<&str>(0, |_abs, _| Err("pinned")), Err("pinned"));
+        assert_eq!(arena.len(), 2);
+        // Clear ref_count and evict all.
+        *arena.meta_mut_absolute(0).unwrap() = 0;
+        assert_eq!(arena.try_evict_to::<()>(0, |_abs, &rc| Ok(rc == 0)), Ok(true));
+        assert!(arena.is_empty());
+    }
 
     assert!(eq_bytes_swar(b"abcdefgh1234", b"abcdefgh1234"));
     assert!(!eq_bytes_swar(b"abcdefgh1234", b"abcdefgh1235"));

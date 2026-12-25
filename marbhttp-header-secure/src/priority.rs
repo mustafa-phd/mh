@@ -128,26 +128,32 @@ pub mod sfv {
         } Ok(()) }
         #[inline] fn write_param_kv<S: ByteSink + ?Sized>(k: &[u8], v: BareItem<'_>, out: &mut S) -> Result<(), SfvError> {
             out.try_push(b';')?; out.try_extend_from_slice(k)?; if v != BareItem::Boolean(true) { out.try_push(b'=')?; write_bare_item(v, out)?; } Ok(()) }
-        #[inline(always)] fn hash_key(k: &[u8]) -> usize { let mut h = 0xcbf2_9ce4_8422_2325u64; for &b in k { h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3); } (h ^ (h >> 32)) as usize }
+        #[inline(always)] fn hash_key(k: &[u8], seed: u64) -> usize {
+            let mut h = seed ^ (k.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let (chunks, rem) = k.as_chunks::<8>();
+            for c in chunks { let m = ((h ^ u64::from_le_bytes(*c)) as u128).wrapping_mul((seed ^ 0xa076_1d64_78bd_642f) as u128); h = (m as u64) ^ ((m >> 64) as u64); }
+            for &b in rem { let m = ((h ^ b as u64) as u128).wrapping_mul((seed ^ 0xe703_7ed1_a0b4_28db) as u128); h = (m as u64) ^ ((m >> 64) as u64); }
+            let m = (h as u128).wrapping_mul((seed ^ 0x8ebc_6af0_9c88_c6e3) as u128); ((m as u64) ^ ((m >> 64) as u64)) as usize }
         #[cfg(feature = "alloc")] #[cold] #[inline(never)]
         fn write_dedup_alloc<'a, S: ByteSink + ?Sized>(init: &[ParamEntry<'a>], rest: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<(), SfvError> {
-            let mut entries = alloc::vec::Vec::with_capacity(init.len() * 2); entries.extend_from_slice(init);
-            let rebuild = |es: &[ParamEntry<'a>], cap: usize| { let (mut tab, mask) = (alloc::vec![0u32; cap], cap - 1); for (idx, &(ek, _)) in es.iter().enumerate() { let mut s = hash_key(ek) & mask; while tab[s] != 0 { s = (s + 1) & mask; } tab[s] = (idx + 1) as u32; } (tab, mask) };
+            let (seed, mut entries) = (_swar::next_intmap_seed(), alloc::vec::Vec::with_capacity(init.len() * 2)); entries.extend_from_slice(init);
+            let rebuild = |es: &[ParamEntry<'a>], cap: usize| { let (mut tab, mask) = (alloc::vec![0u32; cap], cap - 1); for (idx, &(ek, _)) in es.iter().enumerate() { let mut s = hash_key(ek, seed) & mask; while tab[s] != 0 { s = (s + 1) & mask; } tab[s] = (idx + 1) as u32; } (tab, mask) };
             let (mut tab, mut mask) = rebuild(&entries, 128); for item in rest {
-                let (k, v) = item?; if (entries.len() + 1) * 2 > tab.len() { (tab, mask) = rebuild(&entries, tab.len() * 2); } let mut s = hash_key(k) & mask;
+                let (k, v) = item?; if (entries.len() + 1) * 2 > tab.len() { (tab, mask) = rebuild(&entries, tab.len() * 2); } let mut s = hash_key(k, seed) & mask;
                 loop { let e = tab[s]; if e == 0 { tab[s] = (entries.len() + 1) as u32; entries.push((k, v)); break; } let idx = (e - 1) as usize; if entries[idx].0 == k { entries[idx].1 = v; break; } s = (s + 1) & mask; }
             } for &(k, v) in &entries { write_param_kv(k, v, out)?; } Ok(()) }
         #[cfg(not(feature = "alloc"))] fn bloom_dedup_params<'a, S: ByteSink + ?Sized, I: Iterator<Item = Result<ParamEntry<'a>, SfvError>>>(mk: impl Fn() -> I, last_for: impl Fn(usize, &'a [u8], BareItem<'a>) -> BareItem<'a>, out: &mut S) -> Result<(), SfvError> {
-            let (mut once, mut dup) = ([0u64; 8], [0u64; 8]);
-            for item in mk() { let h = hash_key(item?.0); let (w, b) = ((h >> 6) & 7, 1u64 << (h & 63)); dup[w] |= once[w] & b; once[w] |= b; }
-            for (idx, item) in mk().enumerate() { let (k, v) = item?; let h = hash_key(k);
+            let (seed, mut once, mut dup) = (_swar::next_intmap_seed(), [0u64; 8], [0u64; 8]);
+            for item in mk() { let h = hash_key(item?.0, seed); let (w, b) = ((h >> 6) & 7, 1u64 << (h & 63)); dup[w] |= once[w] & b; once[w] |= b; }
+            for (idx, item) in mk().enumerate() { let (k, v) = item?; let h = hash_key(k, seed);
                 if (dup[(h >> 6) & 7] & (1u64 << (h & 63))) == 0 { write_param_kv(k, v, out)?; }
                 else if !mk().take(idx).any(|p| p.is_ok_and(|(pk, _)| pk == k)) { write_param_kv(k, last_for(idx, k, v), out)?; } } Ok(()) }
         #[inline] fn try_dedup_params<'a, S: ByteSink + ?Sized>(mut iter: impl Iterator<Item = Result<ParamEntry<'a>, SfvError>>, out: &mut S) -> Result<bool, SfvError> {
+            const STACK_SEED: u64 = 0x517c_c1b7_2722_0a95;
             let (mut entries, mut tab, mut len) = ([(&[][..], BareItem::Boolean(true)); 32], [0u8; 64], 0usize);
             #[cfg(feature = "alloc")] let mut spill = None;
             for item in &mut iter {
-                let (k, v) = item?; let mut s = hash_key(k) & 63; loop {
+                let (k, v) = item?; let mut s = hash_key(k, STACK_SEED) & 63; loop {
                     let e = tab[s]; if e == 0 {
                         if len == 32 { #[cfg(feature = "alloc")] { spill = Some((k, v)); break; } #[cfg(not(feature = "alloc"))] return Ok(false); }
                         (entries[len], tab[s], len) = ((k, v), (len + 1) as u8, len + 1); break;

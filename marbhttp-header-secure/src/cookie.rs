@@ -96,7 +96,7 @@ compact_items! {
             let (pair_raw, mut rest) = split_byte_swar(trim_ows(header), b';'); let (name, value) = parse_cookie_pair(trim_ows(pair_raw))?; let mut sc = Self::new(name, value);
             while let Some(rem) = rest {
                 let (attr_raw, next_rem) = split_byte_swar(rem, b';'); rest = next_rem; let attr = trim_ows(attr_raw); bail_if!(attr.is_empty(), CookieError::InvalidAttribute);
-                let (aname, aval) = match attr.iter().position(|&b| b == b'=') { Some(eq) => (trim_ows(&attr[..eq]), Some(trim_ows(&attr[eq + 1..]))), None => (attr, None) };
+                let (aname, aval) = match split_byte_swar(attr, b'=') { (k, Some(v)) => (trim_ows(k), Some(trim_ows(v))), (_, None) => (attr, None) };
                 bail_if!(aname.is_empty(), CookieError::InvalidAttribute); let req_av = || aval.filter(|v| is_valid_av(v)).ok_or(CookieError::InvalidAttribute);
                 let req_flag = || { bail_if!(aval.is_some(), CookieError::InvalidAttribute); Ok::<_, CookieError>(true) }; match (aname.len(), aname[0] | 0x20) {
                     (4, b'p') if eq_ascii_4(aname, 0, b"path") => sc.path = Some(req_av()?), (6, b'd') if eq_ascii_4(aname, 0, b"doma") && eq_ascii_4(aname, 2, b"main") => sc.domain = Some(req_av()?),
