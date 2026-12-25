@@ -69,30 +69,17 @@ items! {
             vs::<true, true, _>(b, sz, e, || CloseDelimitedDecoder::new(fc)); vs::<true, true, _>(b, sz, e, || SecureCloseDelimitedDecoder::new(sc));
             vs::<true, true, _>(b, sz, e, || BodyDecoder::new(Framing::CloseDelimited, fc).unwrap()); vs::<true, true, _>(b, sz, e, || SecureBodyDecoder::new(SecureFraming::CloseDelimited, sc).unwrap());
         }
-        macro_rules! chk_ka {
-            ($d:expr, $fr:ident, $cw:expr, $ce:expr) => {{
-                let (mut d, ce, s) = ($d, (p.cl_s.len(), p.cl_s.len(), 0), |d: &mut _, b| { let (n, q, t) = run_step_full_mut::<false, _>(d, b); (n, q, t.len()) });
-                assert_eq!(s(&mut d, b""), (0, 0, 0));
-                d.reset($fr::ContentLength(p.cl_s.len() as u64)).unwrap(); assert_eq!(s(&mut d, &p.cl_s), ce);
-                d.reset($fr::Chunked).unwrap(); assert_eq!(s(&mut d, $cw), $ce);
-                d.reset($fr::CloseDelimited).unwrap(); let (n, q, t) = run_step_full_mut::<true, _>(&mut d, &p.cl_s); assert_eq!((n, q, t.len()), ce);
-            }};
-        }
+        macro_rules! chk_ka { ($d:expr, $fr:ident, $cw:expr, $ce:expr) => {{ let (mut d, ce, s) = ($d, (p.cl_s.len(), p.cl_s.len(), 0), |d: &mut _, b| { let (n, q, t) = run_step_full_mut::<false, _>(d, b); (n, q, t.len()) }); assert_eq!(s(&mut d, b""), (0, 0, 0)); d.reset($fr::ContentLength(p.cl_s.len() as u64)).unwrap(); assert_eq!(s(&mut d, &p.cl_s), ce); d.reset($fr::Chunked).unwrap(); assert_eq!(s(&mut d, $cw), $ce); d.reset($fr::CloseDelimited).unwrap(); let (n, q, t) = run_step_full_mut::<true, _>(&mut d, &p.cl_s); assert_eq!((n, q, t.len()), ce); }}; }
         chk_ka!(BodyDecoder::new(Framing::NoBody, fc).unwrap(), Framing, &p.cs.0, (p.cs.1, p.cs.0.len(), 0));
         chk_ka!(SecureBodyDecoder::new(SecureFraming::NoBody, sc).unwrap(), SecureFraming, &p.cst.0, (p.cst.1, p.cst.0.len(), TRL_S.len()));
         for (raw, cnt) in [(TRL_S, 2usize), (TRL_L, 8)] { validate_trailers(raw, &sc).unwrap(); let (a, b): (Vec<_>, Vec<_>) = (TrailerIter::new(raw, fc).map(Result::unwrap).collect(), SecureTrailerIter::new(raw, sc).map(Result::unwrap).collect()); assert_eq!((a.len(), b), (cnt, a)); }
     }
     fn run_all(r: &mut Runner, fc: BodyConfig, sc: SecureBodyConfig, p: &mut BodyPayloads) {
         let (mut copy_buf, cd, scd) = (vec![0u8; 65536], || ChunkedDecoder::new(fc), || SecureChunkedDecoder::new(sc));
-        for (pre, w, b, sz, sl, ssl, lf, eq) in [
-            ("chunk-small", &p.cs.0[..], p.cs.1, 64, Some("64B"), Some("64B"), true, false), ("chunk-large", &p.cl.0[..], p.cl.1, 1024, Some("1024B"), Some("1K"), true, true),
-            ("chunk-small-trl", &p.cst.0[..], p.cst.1, 64, None, None, false, false), ("chunk-large-trl", &p.clt.0[..], p.clt.1, 1024, None, None, false, false),
-        ] {
+        for (pre, w, b, sz, sl, ssl, lf, eq) in [("chunk-small", &p.cs.0[..], p.cs.1, 64, Some("64B"), Some("64B"), true, false), ("chunk-large", &p.cl.0[..], p.cl.1, 1024, Some("1024B"), Some("1K"), true, true), ("chunk-small-trl", &p.cst.0[..], p.cst.1, 64, None, None, false, false), ("chunk-large-trl", &p.clt.0[..], p.clt.1, 1024, None, None, false, false)] {
             let l = w.len();
-            r.g(&format!("{pre} eager"), l, b, || eager_n(w, &fc));
-            if lf { r.g(&format!("{pre} lazy-full"), l, b, || sf::<false, _>(cd(), w)); }
-            r.g(&format!("{pre} step-full"), l, b, || sf::<false, _>(cd(), w));
-            if let Some(s) = sl { r.g(&format!("{pre} step-split-{s}"), l, b, || sp::<false, _>(cd(), w, sz)); }
+            r.g(&format!("{pre} eager"), l, b, || eager_n(w, &fc)); if lf { r.g(&format!("{pre} lazy-full"), l, b, || sf::<false, _>(cd(), w)); }
+            r.g(&format!("{pre} step-full"), l, b, || sf::<false, _>(cd(), w)); if let Some(s) = sl { r.g(&format!("{pre} step-split-{s}"), l, b, || sp::<false, _>(cd(), w, sz)); }
             r.g(&format!("{pre} secure-eager"), l, b, || sec_eager_n(w, &sc)); r.g(&format!("{pre} secure-step-full"), l, b, || sf::<false, _>(scd(), w));
             r.g(&ssl.map_or_else(|| format!("{pre} secure-step-split"), |s| format!("{pre} secure-step-split-{s}")), l, b, || sp::<false, _>(scd(), w, sz));
             if lf { r.g(&format!("{pre} lazy-first"), l, b, || flen(cd(), w)); r.g(&format!("{pre} secure-step-first"), l, b, || flen(scd(), w)); }
@@ -100,8 +87,7 @@ items! {
         }
         for (n, raw) in [("validate-trailers small (2 hdrs)", TRL_S), ("validate-trailers large (8 hdrs)", TRL_L)] { r.g(n, raw.len(), 0, || (validate_trailers(black_box(raw), &sc).unwrap(), raw.len()).1); }
         for (pre, b, sz, cp) in [("cl-small", &p.cl_s[..], 128, false), ("cl-large", &p.cl_l[..], 4096, true)] {
-            let (l, u) = (b.len(), b.len() as u64);
-            let (c1, c2) = (|| ClDecoder::new(u, fc).unwrap(), || SecureClDecoder::new(u, sc).unwrap());
+            let (l, u) = (b.len(), b.len() as u64); let (c1, c2) = (|| ClDecoder::new(u, fc).unwrap(), || SecureClDecoder::new(u, sc).unwrap());
             r.g(&format!("{pre} slice"), l, l, || decode_cl(black_box(b), u, &fc).unwrap().len()); r.g(&format!("{pre} step-full"), l, l, || sf::<false, _>(c1(), b)); r.g(&format!("{pre} step-split-{sz}B"), l, l, || sp::<false, _>(c1(), b, sz));
             if cp { r.rr(&format!("{pre} memcpy-baseline"), l, l, BenchRole::Reference, || (copy_buf.copy_from_slice(black_box(b)), black_box(&copy_buf).len()).1); }
             r.g(&format!("{pre} secure-slice"), l, l, || decode_secure_cl(black_box(b), u, &sc).unwrap().len()); r.g(&format!("{pre} secure-step-full"), l, l, || sf::<false, _>(c2(), b)); r.g(&format!("{pre} secure-step-split-{sz}B"), l, l, || sp::<false, _>(c2(), b, sz));

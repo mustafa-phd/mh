@@ -23,10 +23,7 @@ items! {
     ntex_msg!(ntex_req => Request; ntex_resp => Response);
     dec_c!(dec_hp_c => httparse; dec_nx_c => ntex_httparse);
     struct Res { name: &'static str, ns: f64, mr: f64, gib: f64, role: BenchRole }
-    fn rb(gate: Option<&BaselineGate>, kp: &str, name: &'static str, pb: usize, role: BenchRole, f: impl FnMut() -> usize) -> Res {
-        let ns = bench_gated_ns_per_iter(gate, &format!("{kp}/{name}"), role, TimingSpec::EXT, f);
-        Res { name, ns, mr: 1e3 / ns, gib: gib_per_sec(pb, ns), role }
-    }
+    fn rb(gate: Option<&BaselineGate>, kp: &str, name: &'static str, pb: usize, role: BenchRole, f: impl FnMut() -> usize) -> Res { let ns = bench_gated_ns_per_iter(gate, &format!("{kp}/{name}"), role, TimingSpec::EXT, f); Res { name, ns, mr: 1e3 / ns, gib: gib_per_sec(pb, ns), role } }
     #[derive(Clone, Copy, PartialEq, Eq)] enum Mode { Tsv, Md, Json }
     struct Sink { mode: Mode, report: BenchReport }
     #[inline] fn hp_resp(b: &[u8]) -> usize { let mut h = [httparse::EMPTY_HEADER; 64]; let mut r = httparse::Response::new(&mut h); match r.parse(b) { Ok(httparse::Status::Complete(n)) => n + r.headers.len(), _ => 0 } }
@@ -40,11 +37,7 @@ items! {
         let (mut hs, mut cnt) = ([ntex_httparse::Header::default(); N], 0);
         loop {
             let mut h = ntex_httparse::Header::default();
-            match h.parse(&b[pos..]) {
-                Ok(Status::Complete(HeaderParsed::Header(n))) => { if cnt < N { (hs[cnt], cnt) = (h, cnt + 1); } pos += n; }
-                Ok(Status::Complete(HeaderParsed::Eof(n))) => return (black_box(&hs[..cnt]), Some((pos + n, cnt))).1,
-                _ => return None,
-            }
+            match h.parse(&b[pos..]) { Ok(Status::Complete(HeaderParsed::Header(n))) => { if cnt < N { (hs[cnt], cnt) = (h, cnt + 1); } pos += n; } Ok(Status::Complete(HeaderParsed::Eof(n))) => return (black_box(&hs[..cnt]), Some((pos + n, cnt))).1, _ => return None }
         }
     }
     #[inline(always)] fn chunk_loop<T: Default>(b: &[u8], mut sz_fn: impl FnMut(&[u8]) -> Option<(usize, usize)>, on_z: impl FnOnce(&[u8], usize, usize) -> T) -> T {
@@ -62,8 +55,7 @@ items! {
         rows.iter().for_each(|(l, b, m, s, r)| println!("| {l:<8} | {b:>5} | {m:>9.1}ns | {s:>9.1}ns | {:>8.2}x | {:>8.2}x | {:>8.2}x | {:>8.2}x |", r[0], r[1], r[2], r[3]));
     }
     impl Sink {
-        fn u(&mut self, meta: [&str; 5], wb: usize, rows: &[Res]) {
-            let [k, l, kp, hdr, base_l] = meta;
+        fn u(&mut self, [k, l, kp, hdr, base_l]: [&str; 5], wb: usize, rows: &[Res]) {
             if self.mode == Mode::Tsv { return rows.iter().for_each(|r| print_tsv_row(k, l, r.name, wb, r.ns)); }
             rows.iter().for_each(|r| self.report.push_with_role(format!("{kp}/{}", r.name), wb, r.ns, r.role));
             if self.mode == Mode::Md {
@@ -80,15 +72,12 @@ items! {
         vec![("resp-tiny", b"HTTP/1.1 204 No Content\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\n\r\n".to_vec()), ("resp-small", b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 128\r\nConnection: keep-alive\r\nX-Request-Id: req-0192837465\r\n\r\n".to_vec()), ("resp-med", b"HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 16:00:00 GMT\r\nServer: marbhttp/0.1\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nCache-Control: public, max-age=3600, stale-while-revalidate=60\r\nETag: \"v1-abcdef0123456789\"\r\nVary: Accept-Encoding, Accept-Language\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains; preload\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nX-Request-Id: 9f8e7d6c5b4a3210\r\n\r\n".to_vec()), ("resp-large", lg)]
     }
     fn verify_all(reqs: &[(&str, Vec<u8>)], resps: &[(&str, Vec<u8>)], chks: &[(&str, &[u8], usize, Option<usize>)]) {
-        let mut out = marbhttp_header::span::Request::default();
-        let chumsky_p = chumsky_http1_parser();
+        let (mut out, cp, rcfg, mut rout, fc, sc) = (marbhttp_header::span::Request::default(), chumsky_http1_parser(), SecureConfig::default(), marbhttp_header::span::Response::default(), BodyConfig::default(), SecureBodyConfig::default());
         for (n, b) in reqs {
             let nn = parse_marb_normal(b, &mut out);
             assert!(nn > b.len() && parse_marb_lazy(b) > b.len() && parse_marb_lazy_host(b) > b.len());
-            assert_eq!((parse_marb_secure(b, &mut out), parse_httparse(b), ntex_req(b)), (nn, nn, nn), "{n}");
-            assert_eq!((bench_nom(b), bench_winnow(b), bench_pest(b), bench_chumsky_with(&chumsky_p, b)), (nn, nn, nn, nn), "combinators {n}");
+            assert_eq!((parse_marb_secure(b, &mut out), parse_httparse(b), ntex_req(b), bench_nom(b), bench_winnow(b), bench_pest(b), bench_chumsky_with(&cp, b)), (nn, nn, nn, nn, nn, nn, nn), "{n}");
         }
-        let (rcfg, mut rout) = (SecureConfig::default(), marbhttp_header::span::Response::default());
         for (n, b) in resps {
             let c = marbhttp_header::span::parse_response(b, &mut rout).unwrap();
             assert_eq!((c, marb_resp_sec(b, &mut rout, &rcfg)), (b.len(), c + rout.count), "{n}");
@@ -99,20 +88,15 @@ items! {
             assert_eq!((hc, hpr.code, hpr.version, hpr.headers.len()), (c, Some(rout.code), Some(rout.version), rout.count));
             assert!(np < b.len() && (nr.code, nr.version, ne, nc) == (rout.code, rout.version, c, rout.count));
         }
-        let (fc, sc) = (BodyConfig::default(), SecureBodyConfig::default());
         for &(l, w, eb, et) in chks {
             let ((mut n, mut sn), (ln, pos, tr)) = ((0, 0), run_step_full(ChunkedDecoder::new(fc), w));
-            assert_eq!((decode_chunked_with(w, &fc, |s| n += s.len()).unwrap(), n, pos, ln), (w.len(), eb, w.len(), eb), "{l}");
-            assert_eq!((decode_secure_chunked_with(w, &sc, |s| sn += s.len()).unwrap(), sn, run_step_full(SecureChunkedDecoder::new(sc), w).0), (w.len(), eb, eb), "{l}");
+            assert_eq!((decode_chunked_with(w, &fc, |s| n += s.len()).unwrap(), n, pos, ln, decode_secure_chunked_with(w, &sc, |s| sn += s.len()).unwrap(), sn, run_step_full(SecureChunkedDecoder::new(sc), w).0), (w.len(), eb, w.len(), eb, w.len(), eb, eb), "{l}");
             if let Some(ec) = et { validate_trailers(tr, &sc).unwrap(); assert_eq!((tr, dec_hp_ct(w), dec_nx_ct(w)), (TRL, (eb, ec), (eb, ec))); } else { assert!(tr.is_empty() && (dec_hp_c(w), dec_nx_c(w)) == (eb, eb)); }
         }
     }
     fn export_payloads(dir: &std::path::Path, reqs: &[(&str, Vec<u8>)], cs: (&[u8], usize), cl: (&[u8], usize)) -> Result<(), String> {
         let (mut out, mut heads) = (marbhttp_header::span::Request::default(), Vec::with_capacity(reqs.len()));
-        for (n, b) in reqs {
-            assert_eq!(marbhttp_header::span::parse_request(b, &mut out).map_err(|e| format!("{n}: {e:?}"))?, b.len());
-            heads.push((*n, format!("head_{n}.bin"), b.as_slice(), out.count));
-        }
+        for (n, b) in reqs { assert_eq!(marbhttp_header::span::parse_request(b, &mut out).map_err(|e| format!("{n}: {e:?}"))?, b.len()); heads.push((*n, format!("head_{n}.bin"), b.as_slice(), out.count)); }
         let mut entries: Vec<ManifestPayload<'_>> = heads.iter().map(|(n, f, b, c)| ("head", *n, f.as_str(), *b, None, *c)).collect();
         entries.extend([("chunked", "chunk-small", "chunk_small.bin", cs.0, None, cs.1), ("chunked", "chunk-large", "chunk_large.bin", cl.0, None, cl.1)]);
         export_manifest_payloads(dir, &entries)
@@ -129,12 +113,9 @@ items! {
         let ((reqs, resps), ((csw, csb), (clw, clb), (cstw, cstb), (cltw, cltb))) = ((build_http_request_payloads("med", true), build_resps()), (build_chunked_payload(8, 64), build_chunked_payload(64, 1024), build_chunked_payload_with_trailers(8, 64, TRL), build_chunked_payload_with_trailers(64, 1024, TRL)));
         if let Some(dir) = &cli.export_payloads { return export_payloads(dir, &reqs, (&csw, csb), (&clw, clb)).unwrap_or_else(|e| { eprintln!("error: failed to export payloads to '{}': {e}", dir.display()); std::process::exit(1); }); }
         verify_all(&reqs, &resps, &[("chunk-small", &csw, csb, None), ("chunk-large", &clw, clb, None), ("chunk-small-trailers", &cstw, cstb, Some(3)), ("chunk-large-trailers", &cltw, cltb, Some(3))]);
-        let mode = if cli.tsv { Mode::Tsv } else if cli.base.json { Mode::Json } else { Mode::Md };
-        let gate = BaselineGate::from_cli(&cli.base, pre.as_ref());
-        let (g_ref, mut sink) = (gate.as_ref(), Sink { mode, report: BenchReport::new("competitors") });
-        if mode == Mode::Tsv { println!("{TSV_HEADER}"); }
-        else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + {EXT_ROUNDS} rounds x {}ms (lower-quartile ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", EXT_WARMUP.as_millis(), EXT_ROUND.as_millis()); }
-        let (g, rf, mut sum, mut comb_sum, chumsky_p) = (BenchRole::Gated, BenchRole::Reference, Vec::new(), Vec::new(), chumsky_http1_parser());
+        let (mode, gate) = (if cli.tsv { Mode::Tsv } else if cli.base.json { Mode::Json } else { Mode::Md }, BaselineGate::from_cli(&cli.base, pre.as_ref()));
+        let (g_ref, mut sink, g, rf, mut sum, mut comb_sum, chumsky_p) = (gate.as_ref(), Sink { mode, report: BenchReport::new("competitors") }, BenchRole::Gated, BenchRole::Reference, Vec::new(), Vec::new(), chumsky_http1_parser());
+        if mode == Mode::Tsv { println!("{TSV_HEADER}"); } else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + {EXT_ROUNDS} rounds x {}ms (lower-quartile ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", EXT_WARMUP.as_millis(), EXT_ROUND.as_millis()); }
         for (lbl, buf) in &reqs {
             let (len, mut out, kp) = (buf.len(), marbhttp_header::span::Request::default(), format!("request/{lbl}"));
             let rows = [
@@ -157,10 +138,7 @@ items! {
             if mode == Mode::Md { print_sum("HTTP/1.x Response Head Speedup Summary (competitor / marb-resp)", 10, "marb-resp", "marb-resp-secure", 16, &rsum); }
         }
         let (fc, sc) = (BodyConfig::default(), SecureBodyConfig::default());
-        for (hdr, kind, trl, cases) in [
-            ("## 3. Chunked Body Decoding (Trailer-Free)", "chunked", false, [("chunk-small", "chunk-small (8x64B)", &csw[..], csb), ("chunk-large", "chunk-large (64x1024B)", &clw[..], clb)]),
-            ("## 4. Chunked Body Decoding (With Trailers)", "chunked-trailers", true, [("chunk-small-trailers", "chunk-small-trailers (8x64B + 3 trailers)", &cstw[..], cstb), ("chunk-large-trailers", "chunk-large-trailers (64x1024B + 3 trailers)", &cltw[..], cltb)]),
-        ] {
+        for (hdr, kind, trl, cases) in [("## 3. Chunked Body Decoding (Trailer-Free)", "chunked", false, [("chunk-small", "chunk-small (8x64B)", &csw[..], csb), ("chunk-large", "chunk-large (64x1024B)", &clw[..], clb)]), ("## 4. Chunked Body Decoding (With Trailers)", "chunked-trailers", true, [("chunk-small-trailers", "chunk-small-trailers (8x64B + 3 trailers)", &cstw[..], cstb), ("chunk-large-trailers", "chunk-large-trailers (64x1024B + 3 trailers)", &cltw[..], cltb)])] {
             if trl && mode == Mode::Tsv { continue; }
             if mode == Mode::Md { println!("\n{hdr}"); }
             for (kl, lbl, w, bl) in cases {
@@ -175,25 +153,13 @@ items! {
         let (rreq, rval): (&[u8], &str) = (b"GET /video/chunk.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nUser-Agent: Mozilla/5.0\r\nRange: bytes=0-499, 500-999, 1000-1499\r\nAccept: */*\r\n\r\n", "bytes=0-499, 500-999, 1000-1499");
         assert!(http_range_header::parse_range_header(rval).is_ok() && marb_range(rval.as_bytes()) == 3);
         let (rl, rvl, mut rout, chumsky_range_p, chumsky_uri_p) = (rreq.len(), rval.len(), marbhttp_header::span::Request::default(), chumsky_range_parser(), chumsky_uri_parser());
-        sink.u(["range", "range-req", "range/range-req", &format!("Range Request Parsing ({rl}B)"), "marb-norm+range"], rl, &[
-            rb(g_ref, "range/range-req", "marb-norm+range", rl, g, || marbhttp_header::span::parse_request(black_box(rreq), &mut rout).ok().and_then(|_| rout.get_header(rreq, b"Range")).map_or(0, marb_range)),
-            rb(g_ref, "range/range-req", "marb-lazy+range", rl, g, || marbhttp_header::lazy::parse_head(black_box(rreq)).ok().and_then(|(h, _)| marbhttp_header::lazy::get_header(rreq, &h, b"Range")).map_or(0, |s| marb_range(s.as_slice(rreq)))),
-            rb(g_ref, "range/range-req", "httparse+range", rl, rf, || hp_range(black_box(rreq))),
-        ]);
-        sink.u(["range", "range-val", "range/range-val", &format!("Range Header Value Parsing ({rvl}B)"), "marb-range"], rvl, &[
-            rb(g_ref, "range/range-val", "marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| { let _ = black_box(&x); x.len() })),
-            rb(g_ref, "range/range-val", "nom-range", rvl, rf, || parse_nom_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "winnow-range", rvl, rf, || parse_winnow_range(black_box(rval.as_bytes()))),
-            rb(g_ref, "range/range-val", "pest-range", rvl, rf, || parse_pest_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "chumsky-range", rvl, rf, || parse_chumsky_usize_with(&chumsky_range_p, black_box(rval.as_bytes()))),
-        ]);
+        sink.u(["range", "range-req", "range/range-req", &format!("Range Request Parsing ({rl}B)"), "marb-norm+range"], rl, &[rb(g_ref, "range/range-req", "marb-norm+range", rl, g, || marbhttp_header::span::parse_request(black_box(rreq), &mut rout).ok().and_then(|_| rout.get_header(rreq, b"Range")).map_or(0, marb_range)), rb(g_ref, "range/range-req", "marb-lazy+range", rl, g, || marbhttp_header::lazy::parse_head(black_box(rreq)).ok().and_then(|(h, _)| marbhttp_header::lazy::get_header(rreq, &h, b"Range")).map_or(0, |s| marb_range(s.as_slice(rreq)))), rb(g_ref, "range/range-req", "httparse+range", rl, rf, || hp_range(black_box(rreq)))]);
+        sink.u(["range", "range-val", "range/range-val", &format!("Range Header Value Parsing ({rvl}B)"), "marb-range"], rvl, &[rb(g_ref, "range/range-val", "marb-range", rvl, g, || marb_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "http-range-header", rvl, rf, || http_range_header::parse_range_header(black_box(rval)).map_or(0, |x| { let _ = black_box(&x); x.len() })), rb(g_ref, "range/range-val", "nom-range", rvl, rf, || parse_nom_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "winnow-range", rvl, rf, || parse_winnow_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "pest-range", rvl, rf, || parse_pest_range(black_box(rval.as_bytes()))), rb(g_ref, "range/range-val", "chumsky-range", rvl, rf, || parse_chumsky_usize_with(&chumsky_range_p, black_box(rval.as_bytes())))]);
         if mode == Mode::Md { println!("\n## 6. URI / Authority Parsing (marbhttp vs nom / winnow / pest / chumsky)"); }
         for (ulbl, ubytes) in [("uri-origin", &b"/v1/items/42?sort=desc&limit=50"[..]), ("uri-abs", b"https://api.example.com:8443/v1/items?a=1&b=2"), ("uri-ipv6", b"http://[2001:db8::1]:8080/health?check=full")] {
             let (ul, fast, kp) = (ubytes.len(), marbhttp_header::uri::parse_target_bytes(ubytes), format!("uri/{ulbl}"));
-            assert!(fast.is_ok() && fast == marbhttp_header_secure::uri::parse_target_bytes(ubytes), "{ulbl}");
-            assert_eq!((parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_usize_with(&chumsky_uri_p, ubytes)), (ul, ul, ul, ul), "{ulbl}");
-            sink.u(["uri", ulbl, &kp, &format!("{ulbl} ({ul}B)"), "marb-uri"], ul, &[
-                rb(g_ref, &kp, "marb-uri", ul, g, || marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })), rb(g_ref, &kp, "marb-uri-sec", ul, g, || marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })),
-                rb(g_ref, &kp, "nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))), rb(g_ref, &kp, "winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))), rb(g_ref, &kp, "pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))), rb(g_ref, &kp, "chumsky-uri", ul, rf, || parse_chumsky_usize_with(&chumsky_uri_p, black_box(ubytes))),
-            ]);
+            assert!(fast.is_ok() && fast == marbhttp_header_secure::uri::parse_target_bytes(ubytes) && (parse_nom_uri(ubytes), parse_winnow_uri(ubytes), parse_pest_uri(ubytes), parse_chumsky_usize_with(&chumsky_uri_p, ubytes)) == (ul, ul, ul, ul), "{ulbl}");
+            sink.u(["uri", ulbl, &kp, &format!("{ulbl} ({ul}B)"), "marb-uri"], ul, &[rb(g_ref, &kp, "marb-uri", ul, g, || marbhttp_header::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })), rb(g_ref, &kp, "marb-uri-sec", ul, g, || marbhttp_header_secure::uri::parse_target_bytes(black_box(ubytes)).map_or(0, |t| { let _ = black_box(t); ul })), rb(g_ref, &kp, "nom-uri", ul, rf, || parse_nom_uri(black_box(ubytes))), rb(g_ref, &kp, "winnow-uri", ul, rf, || parse_winnow_uri(black_box(ubytes))), rb(g_ref, &kp, "pest-uri", ul, rf, || parse_pest_uri(black_box(ubytes))), rb(g_ref, &kp, "chumsky-uri", ul, rf, || parse_chumsky_usize_with(&chumsky_uri_p, black_box(ubytes)))]);
         }
         if mode != Mode::Tsv { finish_or_exit(&cli.base, &sink.report, pre.as_ref()); }
     }
@@ -221,9 +187,7 @@ mod tests {
         #[test] fn cli_parses_inline_export_and_rejects_empty_or_conflicting_flags() {
             let cli = parse_cli(["--export-payloads=/tmp/out", "--tsv"]).unwrap();
             assert!(cli.tsv && cli.export_payloads == Some(std::path::PathBuf::from("/tmp/out")));
-            for bad in [&["--export-payloads="][..], &["--export-payloads", ""], &["--tsv", "--save-baseline=/tmp/b.json"], &["--tsv", "--gate-all"]] {
-                assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}");
-            }
+            for bad in [&["--export-payloads="][..], &["--export-payloads", ""], &["--tsv", "--save-baseline=/tmp/b.json"], &["--tsv", "--gate-all"]] { assert!(parse_cli(bad.iter().copied()).is_err(), "{bad:?}"); }
         }
     }
 }

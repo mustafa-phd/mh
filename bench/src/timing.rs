@@ -1,6 +1,8 @@
-use std::hint::black_box;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::{
+    hint::black_box,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 macro_rules! items { ($($i:item)*) => {$($i)*}; }
 
@@ -10,37 +12,22 @@ items! {
     pub const EXT_ROUNDS: usize = 5;
     pub const EXT_BATCH: usize = 64;
     pub const TSV_HEADER: &str = "kind\tpayload\tparser\twire_bytes\tns_per_iter\tm_req_s\tgib_s\tstatus";
-
     pub struct ExtPayload { pub kind: String, pub name: String, pub wire_bytes: usize, pub expected_count: usize, pub raw: Vec<u8>, pub init: Option<Vec<u8>> }
-
     pub fn median(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 2] }
     pub fn lower_quartile(times: &mut [f64]) -> f64 { times.sort_by(|a, b| a.partial_cmp(b).unwrap()); times[times.len() / 4] }
     fn bench_ns_checked<F: FnMut() -> usize>(warmup: Duration, round_dur: Duration, rounds: usize, batch_size: usize, parity: Option<(&str, &str, usize)>, mut f: F) -> f64 {
         assert!(batch_size >= 1 && rounds >= 1, "batch_size and rounds must both be at least 1");
         if !warmup.is_zero() { let t = Instant::now(); while t.elapsed() < warmup { black_box(f()); } }
-        let eff_batch = if round_dur.is_zero() {
-            batch_size
-        } else {
-            let target = (round_dur / 128).max(Duration::from_micros(50));
-            let (mut acc, t0) = (0usize, Instant::now());
-            (0..batch_size).for_each(|_| acc = acc.wrapping_add(black_box(f())));
-            black_box(acc);
-            let dt = t0.elapsed();
-            if dt < target { batch_size.saturating_mul((target.as_nanos() / dt.as_nanos().max(1)).clamp(1, 1024) as usize) } else { batch_size }
+        let eff_batch = if round_dur.is_zero() { batch_size } else {
+            let (target, mut acc, t0) = ((round_dur / 128).max(Duration::from_micros(50)), 0usize, Instant::now());
+            (0..batch_size).for_each(|_| acc = acc.wrapping_add(black_box(f()))); black_box(acc);
+            let dt = t0.elapsed(); if dt < target { batch_size.saturating_mul((target.as_nanos() / dt.as_nanos().max(1)).clamp(1, 1024) as usize) } else { batch_size }
         };
         let mut samples: Vec<f64> = (0..rounds).map(|_| {
             let (mut iters, mut acc, start) = (0u64, 0usize, Instant::now());
-            let elapsed = loop {
-                (0..eff_batch).for_each(|_| acc = acc.wrapping_add(black_box(f())));
-                iters += eff_batch as u64;
-                let e = start.elapsed();
-                if e >= round_dur { break e; }
-            };
+            let elapsed = loop { (0..eff_batch).for_each(|_| acc = acc.wrapping_add(black_box(f()))); iters += eff_batch as u64; let e = start.elapsed(); if e >= round_dur { break e; } };
             black_box(acc);
-            if let Some((parser, name, expected)) = parity {
-                let want = expected.wrapping_mul(iters as usize);
-                if acc != want { eprintln!("PARITY FAIL [{parser}] during timing on {name} (got {acc}, expected {want})"); std::process::exit(1); }
-            }
+            if let Some((parser, name, expected)) = parity { let want = expected.wrapping_mul(iters as usize); if acc != want { eprintln!("PARITY FAIL [{parser}] during timing on {name} (got {acc}, expected {want})"); std::process::exit(1); } }
             elapsed.as_secs_f64() / iters as f64 * 1e9
         }).collect();
         lower_quartile(&mut samples)
