@@ -18,8 +18,8 @@
 use core::fmt;
 
 use crate::{
-    bad_alnum_mask16, bail_if, byte_mask_16, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_clean_quoted,
-    sink::write_atomic, skip_ows, trim_ows, value_control_free, walk_quoted_pairs, ByteSink, SinkOverflow, LEN_MASK, TE_TOKEN_CHARS,
+    bad_alnum_mask16, bail_if, byte_mask_16, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, find_byte_from, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_quoted_checked,
+    sink::write_atomic, skip_ows, trim_ows, value_control_free, walk_quoted_pairs, write_quoted_escaped, ByteSink, SinkOverflow, LEN_MASK, TE_TOKEN_CHARS,
 };
 
 compact_items! {
@@ -58,20 +58,13 @@ compact_items! {
     #[inline(always)] fn skip_ows_comma(s: &[u8], mut i: usize) -> usize { while i < s.len() && (AUTH_LUT[s[i] as usize] & 4) != 0 { i += 1; } i }
     #[inline(always)] fn skip_ows_opt(s: &[u8], i: usize) -> usize { if i < s.len() && (AUTH_LUT[s[i] as usize] & 2) != 0 { skip_ows(s, i + 1) } else { i } }
     #[inline(always)] fn skip_oc_opt(s: &[u8], i: usize) -> usize { if i < s.len() && (AUTH_LUT[s[i] as usize] & 4) != 0 { skip_ows_comma(s, i + 1) } else { i } }
-    #[inline(always)] fn find_byte_fast(s: &[u8], mut i: usize, needle: u8) -> usize {
-        while i + 16 <= s.len() { let m = byte_mask_16(chunk16(s, i), needle); if m != 0 { return i + m.trailing_zeros() as usize; } i += 16; }
-        while i < s.len() && s[i] != needle { i += 1; } i }
-    #[inline(always)] fn scan_quoted_end(s: &[u8], start: usize) -> Option<usize> {
-        let (mut i, len) = (start + 1, s.len()); while i + 16 <= len {
-            let c = chunk16(s, i); let m = byte_mask_16(c, b'"') | byte_mask_16(c, b'\\');
-            if m != 0 { let p = i + m.trailing_zeros() as usize; if s[p] == b'"' { return Some(p + 1); } else if p + 1 >= len { return None; } i = p + 2; continue; } i += 16;
-        } while i < len { if s[i] == b'"' { return Some(i + 1); } else if s[i] == b'\\' { if i + 1 >= len { return None; } i += 2; } else { i += 1; } } None }
-    #[inline(always)] fn scan_quoted_trusted(s: &[u8], start: usize) -> (&[u8], usize) { match scan_quoted_end(s, start) { Some(end) => (&s[start + 1..end - 1], end), None => (&s[start + 1..], s.len()) } }
+    #[inline(always)] fn scan_quoted_trusted(s: &[u8], start: usize) -> (&[u8], usize) {
+        match scan_quoted_checked(s, start + 1, |_| false, (), ()) { Ok((v, end, _)) => (v, end), Err(()) => (&s[start + 1..], s.len()) } }
     #[inline(always)] fn scan_alnum_until16(s: &[u8], i: usize, delim: u8) -> Option<usize> {
         if i + 16 > s.len() { return None; } let c = chunk16(s, i); let m = byte_mask_16(c, delim); if m == 0 { return None; }
         let l = m.trailing_zeros() as usize; (l > 0 && !is_nonzero16(bad_alnum_mask16(c, &LEN_MASK[l]))).then_some(i + l) }
     #[inline(always)] fn parse_param_val(s: &[u8], vs: usize) -> Result<usize, AuthError> {
-        if *s.get(vs).ok_or(AuthError::InvalidParam)? == b'"' { return scan_quoted_end(s, vs).ok_or(AuthError::InvalidParam); }
+        if *s.get(vs).ok_or(AuthError::InvalidParam)? == b'"' { return scan_quoted_checked(s, vs + 1, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam).map(|(_, nx, _)| nx); }
         if let Some(end) = scan_alnum_until16(s, vs, b',') { return Ok(end); } let ve = scan_token(s, vs); ensure!(ve > vs, AuthError::InvalidParam); Ok(ve) }
     #[inline(always)] fn scan_param_name_eq(s: &[u8], i: usize) -> Result<usize, AuthError> {
         if let Some(eq) = scan_alnum_until16(s, i, b'=') { return Ok(eq); } let ne = scan_token(s, i); ensure!(ne > i, AuthError::InvalidParam);
@@ -99,10 +92,10 @@ compact_items! {
         #[inline(always)] fn next(&mut self) -> Option<Self::Item> {
             let (s, len) = (self.rest, self.rest.len()); let i = skip_oc_opt(s, usize::from(len > 0 && s[0] == b' '));
             if i == len { self.rest = b""; return None; }
-            let (ns, eq) = (i, find_byte_fast(s, i, b'=')); let mut ne = eq; while ne > ns && (AUTH_LUT[s[ne - 1] as usize] & 2) != 0 { ne -= 1; }
+            let (ns, eq) = (i, find_byte_from(s, i, b'=')); let mut ne = eq; while ne > ns && (AUTH_LUT[s[ne - 1] as usize] & 2) != 0 { ne -= 1; }
             let vs = skip_ows_opt(s, eq + 1);
             let (value, quoted, nx) = if vs < len && s[vs] == b'"' { let (v, nx) = scan_quoted_trusted(s, vs); (v, true, nx) }
-            else { let ve = find_byte_fast(s, vs, b','); let mut vt = ve; while vt > vs && (AUTH_LUT[s[vt - 1] as usize] & 2) != 0 { vt -= 1; } (&s[vs..vt], false, ve) };
+            else { let ve = find_byte_from(s, vs, b','); let mut vt = ve; while vt > vs && (AUTH_LUT[s[vt - 1] as usize] & 2) != 0 { vt -= 1; } (&s[vs..vt], false, ve) };
             let mut tail = nx; while tail < len && s[tail] != b',' { tail += 1; }
             self.rest = if tail < len { &s[tail + 1..] } else { b"" }; Some(Ok(AuthParam { name: &s[ns..ne], value, quoted })) } }
     impl core::iter::FusedIterator for AuthParamIter<'_> {}
@@ -118,7 +111,9 @@ compact_items! {
     #[inline] pub fn parse_authorization(input: &[u8]) -> Result<Credentials<'_>, AuthError> {
         let s = trim_ows(input); ensure!(!s.is_empty(), AuthError::Empty); let n = s.len(); if n >= 7 && s[6] == b' ' {
             if eq_ascii_4(s, 0, b"bear") && (read_le_u16(s, 4) | 0x2020) == u16::from_le_bytes(*b"er") { return parse_token68_fast(s, skip_sp(s, 7), Credentials::Bearer); }
-            if eq_ascii_4(s, 0, b"dige") && (read_le_u16(s, 4) | 0x2020) == u16::from_le_bytes(*b"st") { ensure!(value_control_free(s), AuthError::InvalidControlByte); let rest = skip_sp(s, 7); ensure!(!rest.is_empty(), AuthError::InvalidParam); validate_params_fast(rest)?; return Ok(Credentials::Digest(AuthParamIter::new(rest))); }
+            if eq_ascii_4(s, 0, b"dige") && (read_le_u16(s, 4) | 0x2020) == u16::from_le_bytes(*b"st") {
+                let rest = skip_sp(s, 7); if rest.is_empty() { return Err(ctl_or(s, AuthError::InvalidParam)); }
+                validate_params_fast(rest).map_err(|e| if e == AuthError::InvalidControlByte { e } else { ctl_or(s, e) })?; return Ok(Credentials::Digest(AuthParamIter::new(rest))); }
         }
         if n >= 6 && eq_ascii_4(s, 0, b"basi") && (s[4] | 0x20) == b'c' && s[5] == b' ' { return parse_token68_fast(s, skip_sp(s, 6), Credentials::Basic); } parse_authorization_other(s) }
     #[inline(always)] pub(crate) fn ct_b64_val(b: u8) -> (u8, u8) {
@@ -169,11 +164,10 @@ compact_items! {
             let probe_param = |pos: usize| -> Option<usize> { let vs = skip_ows_opt(s, scan_param_name_eq(s, pos).ok()? + 1); matches!(s.get(vs), Some(&b) if b == b'"' || (AUTH_LUT[b as usize] & 1) != 0).then_some(vs) };
             if let Some(mut vs) = probe_param(sp) { loop {
                 let after_p = skip_ows_opt(s, parse_param_val(s, vs)?);
-                if after_p == len { (self.rest, self.done) = (b"", true); return Ok(Some(Challenge { scheme, payload: AuthPayload::Params(AuthParamIter::new(&s[sp..after_p])) })); }
-                ensure!(s[after_p] == b',', AuthError::InvalidSyntax);
-                let nt = skip_oc_opt(s, after_p + 1 + usize::from(after_p + 1 < len && s[after_p + 1] == b' '));
-                if nt == len { (self.rest, self.done) = (b"", true); return Ok(Some(Challenge { scheme, payload: AuthPayload::Params(AuthParamIter::new(&s[sp..after_p])) })); }
-                if let Some(nvs) = probe_param(nt) { vs = nvs; } else { self.rest = &s[nt..]; return Ok(Some(Challenge { scheme, payload: AuthPayload::Params(AuthParamIter::new(&s[sp..after_p])) })); }
+                let nt = if after_p == len { len } else { ensure!(s[after_p] == b',', AuthError::InvalidSyntax); skip_oc_opt(s, after_p + 1 + usize::from(after_p + 1 < len && s[after_p + 1] == b' ')) };
+                if nt < len && let Some(nvs) = probe_param(nt) { vs = nvs; continue; }
+                (self.rest, self.done) = if nt == len { (b"".as_slice(), true) } else { (&s[nt..], false) };
+                return Ok(Some(Challenge { scheme, payload: AuthPayload::Params(AuthParamIter::new(&s[sp..after_p])) }));
             } } let mut te = sp; while te < len && (AUTH_LUT[s[te] as usize] & 4) == 0 { te += 1; }
             let tok = &s[sp..te]; ensure!(is_valid_token68(tok), AuthError::InvalidToken68); let after_t = skip_ows(s, te);
             if after_t == len { (self.rest, self.done) = (b"", true); } else if s[after_t] == b',' { self.rest = &s[after_t + 1..]; } else { return Err(AuthError::InvalidSyntax); }
@@ -222,23 +216,16 @@ compact_items! {
     #[doc = "Transactionally encodes a `Bearer` `Authorization` header value (`Bearer <token>`)."] #[inline] pub fn encode_bearer<S: ByteSink + ?Sized>(token: &[u8], out: &mut S) -> Result<usize, AuthError> {
         if !is_valid_token68(token) { return Err(ctl_or(token, AuthError::InvalidToken68)); }
         write_atomic(out, |s| { s.try_extend_from_slice(b"Bearer ")?; s.try_extend_from_slice(token)?; Ok(()) }) }
-    #[inline(always)] fn checked_scheme_bytes(scheme: AuthScheme<'_>) -> Result<&[u8], AuthError> { if let AuthScheme::Other(raw) = scheme { ensure!(is_tchar(raw), AuthError::InvalidScheme); } Ok(scheme.as_bytes()) }
-    #[cold] #[inline(never)] fn encode_challenge_slow<S: ByteSink + ?Sized>(sb: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> {
-        write_atomic(out, |s| { s.try_extend_from_slice(sb)?; for (i, &(k, v)) in params.iter().enumerate() {
-            ensure!(is_tchar(k), AuthError::InvalidParam); s.try_extend_from_slice(if i == 0 { b" " } else { b", " })?; s.try_extend_from_slice(k)?; s.try_extend_from_slice(b"=\"")?;
-            for &b in v { bail_if!(is_ctl_byte(b), AuthError::InvalidControlByte); if b == b'"' || b == b'\\' { s.try_push(b'\\')?; } s.try_push(b)?; } s.try_push(b'"')?; } Ok(()) }) }
+    #[inline] fn write_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, out: &mut S, body: impl FnOnce(&mut S) -> Result<(), AuthError>) -> Result<usize, AuthError> {
+        if let AuthScheme::Other(raw) = scheme { ensure!(is_tchar(raw), AuthError::InvalidScheme); }
+        let sb = scheme.as_bytes(); write_atomic(out, |s| { s.try_extend_from_slice(sb)?; body(s) }) }
     /// Transactionally encodes an RFC 9110 `WWW-Authenticate` / `Proxy-Authenticate` challenge with `auth-param` pairs.
     pub fn encode_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> {
-        let sb = checked_scheme_bytes(scheme)?; let (mut total, mut all_clean) = (sb.len(), true); for (i, &(k, v)) in params.iter().enumerate() {
-            ensure!(is_tchar(k), AuthError::InvalidParam); if scan_clean_quoted(v, 0) != v.len() { all_clean = false; break; }
-            total = total.checked_add(if i == 0 { 4 } else { 5 }).and_then(|n| n.checked_add(k.len())).and_then(|n| n.checked_add(v.len())).ok_or(AuthError::BufferTooSmall)?; }
-        if all_clean && let Some(dst) = out.try_claim_slice(total) {
-            dst[..sb.len()].copy_from_slice(sb); let mut pos = sb.len(); for (i, &(k, v)) in params.iter().enumerate() {
-                for part in [if i == 0 { b" ".as_slice() } else { b", " }, k, b"=\"", v, b"\""] { dst[pos..pos + part.len()].copy_from_slice(part); pos += part.len(); } } return Ok(total);
-        } encode_challenge_slow(sb, params, out) }
+        write_challenge(scheme, out, |s| { for (i, &(k, v)) in params.iter().enumerate() {
+            ensure!(is_tchar(k), AuthError::InvalidParam); s.try_extend_from_slice(if i == 0 { b" " } else { b", " })?; s.try_extend_from_slice(k)?; s.try_push(b'=')?;
+            write_quoted_escaped(v, is_ctl_byte, AuthError::InvalidControlByte, s)?; } Ok(()) }) }
     #[doc = "Transactionally encodes an RFC 9110 challenge carrying a `token68` payload."] #[inline] pub fn encode_challenge_token68<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, token68: &[u8], out: &mut S) -> Result<usize, AuthError> {
-        let sb = checked_scheme_bytes(scheme)?; if !is_valid_token68(token68) { return Err(ctl_or(token68, AuthError::InvalidToken68)); }
-        write_atomic(out, |s| { s.try_extend_from_slice(sb)?; s.try_push(b' ')?; s.try_extend_from_slice(token68)?; Ok(()) }) }
+        write_challenge(scheme, out, |s| { if !is_valid_token68(token68) { return Err(ctl_or(token68, AuthError::InvalidToken68)); } s.try_push(b' ')?; Ok(s.try_extend_from_slice(token68)?) }) }
     #[inline] fn walk_raw_quoted(raw: &[u8], f: impl FnMut(u8) -> Result<(), AuthError>) -> Result<(), AuthError> { walk_quoted_pairs(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, f) }
     #[inline] fn write_auth_param<S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
         ensure!(is_tchar(p.name), AuthError::InvalidParam);
@@ -249,11 +236,11 @@ compact_items! {
     impl AuthParam<'_> { #[doc = "Writes this parameter's logical value into `out`, unescaping RFC 9110 `quoted-pair` sequences when `self.quoted` is `true`."] #[inline] pub fn unescape_value<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
         if self.quoted { unescape_quoted(self.value, out) } else { write_atomic(out, |s| { ensure!(is_tchar(self.value), AuthError::InvalidParam); Ok(s.try_extend_from_slice(self.value)?) }) } } }
     #[doc = "Transactionally encodes an RFC 9110 challenge from parsed [`AuthParam`] entries without double-escaping quoted values."] pub fn encode_challenge_params<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[AuthParam<'_>], out: &mut S) -> Result<usize, AuthError> {
-        let sb = checked_scheme_bytes(scheme)?; write_atomic(out, |s| { s.try_extend_from_slice(sb)?; for (i, &p) in params.iter().enumerate() { write_auth_param(p, i == 0, s)?; } Ok(()) }) }
+        write_challenge(scheme, out, |s| { for (i, &p) in params.iter().enumerate() { write_auth_param(p, i == 0, s)?; } Ok(()) }) }
     impl Challenge<'_> { #[doc = "Transactionally serializes this parsed [`Challenge`] into `out` without double-escaping quoted parameter values."] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, AuthError> {
-        let sb = checked_scheme_bytes(self.scheme)?; match self.payload {
-            AuthPayload::Empty => write_atomic(out, |s| Ok(s.try_extend_from_slice(sb)?)),
+        match self.payload {
+            AuthPayload::Empty => write_challenge(self.scheme, out, |_| Ok(())),
             AuthPayload::Token68(tok) => encode_challenge_token68(self.scheme, tok, out),
-            AuthPayload::Params(iter) => write_atomic(out, |s| { s.try_extend_from_slice(sb)?; for (i, p) in iter.enumerate() { write_auth_param(p?, i == 0, s)?; } Ok(()) }),
+            AuthPayload::Params(iter) => write_challenge(self.scheme, out, |s| { for (i, p) in iter.enumerate() { write_auth_param(p?, i == 0, s)?; } Ok(()) }),
         } } }
 }
