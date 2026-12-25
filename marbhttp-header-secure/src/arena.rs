@@ -18,7 +18,7 @@ const PROV_PACK: [u64; 16] = {
     t
 };
 const CLEAN_SPAN_NONE: Span = Span { off: u32::MAX, len: u32::MAX };
-const INTMAP_EMPTY: u64 = u64::MAX;
+pub(crate) const INTMAP_EMPTY: u64 = u64::MAX;
 static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 impl_default!(FieldBlock => Self::new());
@@ -450,37 +450,40 @@ compact_items! {
     #[inline(always)] const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize {
         let r = ((key ^ seed) as u128).wrapping_mul(seed as u128); (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask
     }
-    #[inline(always)] fn find_empty_slot(keys: &[u64], seed: u64, key: u64) -> usize {
+    #[inline(always)] pub(crate) fn find_empty_slot(keys: &[u64], seed: u64, key: u64) -> usize {
         let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1));
         while keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; }
         i
     }
-    #[derive(Clone, Debug, Default)] struct KeyTable { keys: Vec<u64>, len: usize, seed: u64 }
+    #[derive(Clone, Debug, Default)] pub(crate) struct KeyTable { pub(crate) keys: Vec<u64>, pub(crate) len: usize, pub(crate) seed: u64 }
     impl KeyTable {
-        #[inline(always)] const fn new() -> Self { Self { keys: Vec::new(), len: 0, seed: 0 } }
+        #[inline(always)] pub(crate) const fn new() -> Self { Self { keys: Vec::new(), len: 0, seed: 0 } }
         #[inline(always)] const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), len: 0, seed: splitmix64(seed) | 1 } }
-        #[inline(always)] fn find(&self, key: u64) -> Option<usize> {
+        #[inline(always)] pub(crate) fn ensure_seed(&mut self) -> u64 { if self.seed == 0 { self.seed = next_intmap_seed(); } self.seed }
+        #[inline(always)] pub(crate) fn find_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> {
             if self.keys.is_empty() { return None; }
             let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1));
-            loop { let k = self.keys[i]; if k == key { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; }
+            loop { let k = self.keys[i]; if k == key && eq(i) { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; }
         }
-        #[inline(always)] fn probe_insert(&self, key: u64) -> Option<(usize, bool)> {
+        #[inline(always)] fn find(&self, key: u64) -> Option<usize> { self.find_by(key, |_| true) }
+        #[inline(always)] pub(crate) fn probe_insert_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, bool)> {
             if self.keys.is_empty() { return None; }
             let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1));
             loop {
                 let k = self.keys[i];
-                if k == key { return Some((i, true)); }
+                if k == key && eq(i) { return Some((i, true)); }
                 if k == INTMAP_EMPTY { return ((self.len + 1) * 4 <= self.keys.len() * 3).then_some((i, false)); }
                 i = (i + 1) & mask;
             }
         }
-        #[inline(always)] fn rehash_keys(&mut self, mut on_move: impl FnMut(usize, usize)) {
-            if self.seed == 0 { self.seed = next_intmap_seed(); }
+        #[inline(always)] fn probe_insert(&self, key: u64) -> Option<(usize, bool)> { self.probe_insert_by(key, |_| true) }
+        #[inline(always)] pub(crate) fn rehash_keys(&mut self, mut on_move: impl FnMut(usize, usize)) {
+            let seed = self.ensure_seed();
             let mut next_keys = vec![INTMAP_EMPTY; (self.keys.len() * 2).max(16)];
-            for (old_i, &k) in self.keys.iter().enumerate() { if k != INTMAP_EMPTY { let new_i = find_empty_slot(&next_keys, self.seed, k); next_keys[new_i] = k; on_move(old_i, new_i); } }
+            for (old_i, &k) in self.keys.iter().enumerate() { if k != INTMAP_EMPTY { let new_i = find_empty_slot(&next_keys, seed, k); next_keys[new_i] = k; on_move(old_i, new_i); } }
             self.keys = next_keys;
         }
-        #[inline(always)] fn delete_at(&mut self, i: usize, mut on_shift: impl FnMut(usize, usize)) {
+        #[inline(always)] pub(crate) fn delete_at(&mut self, i: usize, mut on_shift: impl FnMut(usize, usize)) {
             let (mask, mut hole, mut cur) = (self.keys.len() - 1, i, (i + 1) & (self.keys.len() - 1));
             (self.keys[i], self.len) = (INTMAP_EMPTY, self.len - 1);
             while self.keys[cur] != INTMAP_EMPTY {
