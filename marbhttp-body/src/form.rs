@@ -12,10 +12,9 @@
 
 use marbhttp_header_secure::{_swar::word_has_mask, bail_if, binary_http::write_atomic, compact_items, doc_struct_enum, ByteSink, SinkOverflow, SliceSink, HEX_LUT};
 
-use crate::{find_byte_simd, find_simd_swar};
+use crate::{find_byte_simd, find_simd_swar, HEX_UPPER};
 
 compact_items! {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     const FORM_LUT: [u8; 256] = { let (mut t, mut i) = ([2u8; 256], 0usize); while i < 256 { let b = i as u8; t[i] = match b { 0x00 | b'&' | b'+' | b'%' => 0, b'=' => 1, _ => 2 } | if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') { 4 } else { 0 }; i += 1; } t };
     define_body_error!(#[doc = "Errors returned by `application/x-www-form-urlencoded` decoders and encoders."] FormError { TooManyFields => "form exceeds maximum field count", NameTooLong => "form field name exceeds maximum byte length", ValueTooLong => "form field value exceeds maximum byte length", TotalBytesTooLarge => "form payload exceeds maximum total byte budget", InvalidPercentEncoding => "invalid percent-encoding in form field", NullByte => "forbidden NUL byte in form field", InvalidUtf8 => "invalid UTF-8 in form field", SinkOverflow => "destination byte sink overflow" });
     define_config_builders!(#[doc = "Limits and validation flags for streaming `application/x-www-form-urlencoded` decoding."] FormConfig {
@@ -72,16 +71,16 @@ compact_items! {
                 if b == b'&' || (is_name && b == b'=') { if self.config.require_utf8 && self.utf8_len != 0 { return Err(self.fail(FE::InvalidUtf8)); } self.charge_wire(1)?; pos += 1; (self.cur_len, self.utf8_len) = (0, 0); if b == b'&' { self.state = FormState::Between; return Ok(FS::FieldEnd { consumed: pos }); } self.state = FormState::Value; continue; }
                 if b == 0 { if self.config.reject_nul { return Err(self.fail(FE::NullByte)); } self.charge_wire(1)?; pos += 1; return self.emit(&buf[pos - 1..pos], pos, is_name); }
                 if (FORM_LUT[b as usize] & 3) >= min_cls { let start = pos; pos += if is_name { find_simd_swar(&buf[pos..], |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%') | (c == b'='), |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%') | word_has_mask(w, b'=')) } else { find_simd_swar(&buf[pos..], |c| (c == 0) | (c == b'&') | (c == b'+') | (c == b'%'), |w| word_has_mask(w, 0) | word_has_mask(w, b'&') | word_has_mask(w, b'+') | word_has_mask(w, b'%')) }; while pos < buf.len() && (FORM_LUT[buf[pos] as usize] & 3) >= min_cls { pos += 1; } self.charge_wire(pos - start)?; return self.emit(&buf[start..pos], pos, is_name); }
-                let mut w = 0usize; while pos < buf.len() && w < self.scratch.len() {
-                    let c = buf[pos]; if c == b'+' { self.charge_wire(1)?; pos += 1; self.scratch[w] = b' '; w += 1; } else if c == b'%' {
-                        if pos + 2 < buf.len() { let (hi, lo) = (HEX_LUT[buf[pos + 1] as usize], HEX_LUT[buf[pos + 2] as usize]); if hi != 0xFF && lo != 0xFF { self.charge_wire(3)?; pos += 3; self.scratch[w] = (hi << 4) | lo; w += 1; continue; } else if self.config.strict_percent { return Err(self.fail(FE::InvalidPercentEncoding)); } self.charge_wire(1)?; pos += 1; self.scratch[w] = b'%'; w += 1; }
-                        else { if w > 0 { break; } self.charge_wire(1)?; pos += 1; (self.carry[0], self.carry_len) = (b'%', 1); if pos < buf.len() { let nxt = buf[pos]; if HEX_LUT[nxt as usize] == 0xFF { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) }; } self.charge_wire(1)?; pos += 1; (self.carry[1], self.carry_len) = (nxt, 2); } return Ok(FS::Incomplete { consumed: pos }); }
-                    } else { break; } } return self.emit_scratch(w, pos, is_name); } }
+                let (mut w, esc_start) = (0usize, pos); while pos < buf.len() && w < self.scratch.len() {
+                    let c = buf[pos]; if c == b'+' { pos += 1; self.scratch[w] = b' '; w += 1; } else if c == b'%' {
+                        if pos + 2 < buf.len() { let (hi, lo) = (HEX_LUT[buf[pos + 1] as usize], HEX_LUT[buf[pos + 2] as usize]); if hi != 0xFF && lo != 0xFF { pos += 3; self.scratch[w] = (hi << 4) | lo; w += 1; continue; } else if self.config.strict_percent { self.charge_wire(pos - esc_start)?; return Err(self.fail(FE::InvalidPercentEncoding)); } pos += 1; self.scratch[w] = b'%'; w += 1; }
+                        else { if w > 0 { break; } self.charge_wire(pos - esc_start + 1)?; pos += 1; (self.carry[0], self.carry_len) = (b'%', 1); if pos < buf.len() { let nxt = buf[pos]; if HEX_LUT[nxt as usize] == 0xFF { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(pos, is_name) }; } self.charge_wire(1)?; pos += 1; (self.carry[1], self.carry_len) = (nxt, 2); } return Ok(FS::Incomplete { consumed: pos }); }
+                    } else { break; } } self.charge_wire(pos - esc_start)?; return self.emit_scratch(w, pos, is_name); } }
         #[doc = "Signals EOF on the form stream; call in a loop until [`FormStep::End`] to flush any final field boundary (or non-strict trailing `%`)."]
         pub fn finish(&mut self) -> Result<FS<'_>, FE> { match self.state { FormState::Errored => Err(self.latched()), FormState::Done => Ok(FS::End { consumed: 0 }), FormState::Between | FormState::Finishing => { self.state = FormState::Done; Ok(FS::End { consumed: 0 }) } FormState::Name | FormState::Value => { let is_name = matches!(self.state, FormState::Name); if self.carry_len > 0 { return if self.config.strict_percent { Err(self.fail(FE::InvalidPercentEncoding)) } else { self.flush_carry(0, is_name) }; } else if self.config.require_utf8 && self.utf8_len != 0 { return Err(self.fail(FE::InvalidUtf8)); } self.state = FormState::Finishing; Ok(FS::FieldEnd { consumed: 0 }) } } } }
-    #[inline(always)] fn find_form_unsafe(s: &[u8]) -> usize { let mut i = find_simd_swar(s, |b| !(((b | 0x20).wrapping_sub(b'a') <= 25) | (b.wrapping_sub(b'0') <= 9) | (b == b'*') | (b == b'-') | (b == b'.') | (b == b'_')), |_| 1); while i < s.len() && (FORM_LUT[s[i] as usize] & 4) != 0 { i += 1; } i }
-    #[inline(always)] fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
-        let first = find_form_unsafe(raw); if first == raw.len() { return out.try_extend_from_slice(raw).map_err(FE::from); } else if first > 0 { out.try_extend_from_slice(&raw[..first])?; }
+    #[inline(always)] fn find_form_unsafe(s: &[u8]) -> usize { let mut i = find_simd_swar(s, |b| !(((b | 0x20).wrapping_sub(b'a') <= 25) | (b.wrapping_sub(b'0') <= 9) | (b == b'*') | (b == b'-') | (b == b'.') | (b == b'_')), |_| 1); while i + 4 <= s.len() && (FORM_LUT[s[i] as usize] & FORM_LUT[s[i + 1] as usize] & FORM_LUT[s[i + 2] as usize] & FORM_LUT[s[i + 3] as usize] & 4) != 0 { i += 4; } while i < s.len() && (FORM_LUT[s[i] as usize] & 4) != 0 { i += 1; } i }
+    #[inline(always)] fn encode_component_inner<const CHECK: bool, S: ByteSink + ?Sized>(raw: &[u8], first: usize, reject_nul: bool, require_utf8: bool, other_for_nul: &[u8], out: &mut S) -> Result<(), FE> {
+        if first == raw.len() { return out.try_extend_from_slice(raw).map_err(FE::from); } else if first > 0 { out.try_extend_from_slice(&raw[..first])?; }
         let (mut i, mut utf8_ok, mut buf, mut w) = (first, !CHECK || !require_utf8, [0u8; 64], 0usize);
         macro_rules! flush { () => { if w > 0 { out.try_extend_from_slice(&buf[..w])?; w = 0; } }; }
         while i < raw.len() {
@@ -108,16 +107,16 @@ compact_items! {
                     if exact > rem_budget { bail_if!(cfg.reject_nul && (find_byte_simd(name, 0).is_some() || find_byte_simd(value, 0).is_some()), FE::NullByte); bail_if!(cfg.require_utf8 && (core::str::from_utf8(name).is_err() || core::str::from_utf8(value).is_err()), FE::InvalidUtf8); return Err(FE::TotalBytesTooLarge); }
                 }
             }
-            let (reject_nul, require_utf8) = cfg.map_or((false, false), |c| (c.reject_nul, c.require_utf8));
+            let ((reject_nul, require_utf8), (nf, vf)) = (cfg.map_or((false, false), |c| (c.reject_nul, c.require_utf8)), (find_form_unsafe(name), find_form_unsafe(value)));
             let n = write_atomic(out, |out| -> Result<(), FE> {
-                if find_form_unsafe(name) == name.len() && find_form_unsafe(value) == value.len() {
+                if nf == name.len() && vf == value.len() {
                     let total = base + name.len() + value.len();
                     if let Some(dst) = out.try_claim_slice(total) { let mut p = 0; if need_amp { dst[0] = b'&'; p = 1; } dst[p..p + name.len()].copy_from_slice(name); p += name.len(); dst[p] = b'='; dst[p + 1..total].copy_from_slice(value); return Ok(()); }
                     out.reserve(total); if need_amp { out.try_push(b'&')?; } out.try_extend_from_slice(name)?; out.try_push(b'=')?; out.try_extend_from_slice(value)?; return Ok(());
                 }
                 out.reserve(base.saturating_add(name.len()).saturating_add(value.len())); if need_amp { out.try_push(b'&')?; }
-                encode_component_inner::<CHECK, _>(name, reject_nul, require_utf8, value, out)?; out.try_push(b'=')?;
-                encode_component_inner::<CHECK, _>(value, reject_nul, require_utf8, b"", out) })?;
+                encode_component_inner::<CHECK, _>(name, nf, reject_nul, require_utf8, value, out)?; out.try_push(b'=')?;
+                encode_component_inner::<CHECK, _>(value, vf, reject_nul, require_utf8, b"", out) })?;
             (self.fields_written, self.wire_written) = (self.fields_written + 1, self.wire_written.saturating_add(n as u64)); Ok(n) }
         #[doc(hidden)] #[inline] pub fn field_checked<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], cfg: &FormConfig, out: &mut S) -> Result<usize, FE> { self.field_inner::<true, _>(name, value, Some(cfg), out) }
         #[doc = "Encodes one `(name, value)` pair atomically into `out` per WHATWG URL Standard §5.2, returning wire bytes written."] #[inline] pub fn field<S: ByteSink + ?Sized>(&mut self, name: &[u8], value: &[u8], out: &mut S) -> Result<usize, FE> { self.field_inner::<false, _>(name, value, None, out) }

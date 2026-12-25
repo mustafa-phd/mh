@@ -1,17 +1,10 @@
 use bench::items;
 
-macro_rules! sz {
-    ($k:ident) => {
-        |s: &[u8]| match $k::parse_chunk_size(s) {
-            Ok($k::Status::Complete((c, n))) => Some((c, n as usize)),
-            _ => None,
-        }
-    };
-}
 macro_rules! ntex_msg { ($($n:ident => $ty:ident);*) => {$(#[inline] fn $n(b: &[u8]) -> usize { match ntex_httparse::$ty::default().parse(b) { Ok(ntex_httparse::Status::Complete(p)) => ntex_hdrs::<64>(b, p).map_or(0, |(e, c)| e + c), _ => 0 } })*}; }
-macro_rules! dec_c { ($($n:ident => $k:ident);*) => {$(#[inline] fn $n(b: &[u8]) -> usize { chunk_loop(b, sz!($k), |b, p, t| if b.get(p..p + 2) == Some(b"\r\n") { t } else { 0 }) })*}; }
+macro_rules! dec_c { ($($n:ident => $k:ident);*) => {$(#[inline] fn $n(b: &[u8]) -> usize { chunk_loop(b, |s: &[u8]| match $k::parse_chunk_size(s) { Ok($k::Status::Complete((c, n))) => Some((c, n as usize)), _ => None }, |b, p, t| if b.get(p..p + 2) == Some(b"\r\n") { t } else { 0 }) })*}; }
 
 items! {
+    macro_rules! sz { ($k:ident) => { |s: &[u8]| match $k::parse_chunk_size(s) { Ok($k::Status::Complete((c, n))) => Some((c, n as usize)), _ => None } }; }
     use std::{hint::black_box, io::Write as _};
     use bench::parser_competitors::{bench_chumsky_with, bench_nom, bench_pest, bench_winnow, chumsky_http1_parser, chumsky_range_parser, chumsky_uri_parser, parse_chumsky_usize_with, parse_nom_range, parse_nom_uri, parse_pest_range, parse_pest_uri, parse_winnow_range, parse_winnow_uri};
     use bench::timing::{print_tsv_row, EXT_ROUND, EXT_ROUNDS, EXT_WARMUP, TSV_HEADER};
@@ -33,17 +26,13 @@ items! {
     #[inline] fn dec_hp_ct(b: &[u8]) -> (usize, usize) { chunk_loop(b, sz!(httparse), |b, p, t| { let mut tr = [httparse::EMPTY_HEADER; 16]; match httparse::parse_headers(&b[p..], &mut tr) { Ok(httparse::Status::Complete((c, ps))) if p + c == b.len() => (black_box(ps), (t, ps.len())).1, _ => (0, 0) } }) }
     #[inline] fn dec_nx_ct(b: &[u8]) -> (usize, usize) { chunk_loop(b, sz!(ntex_httparse), |b, p, t| match ntex_hdrs::<16>(b, p) { Some((end, cnt)) if end == b.len() => (t, cnt), _ => (0, 0) }) }
     #[inline] fn ntex_hdrs<const N: usize>(b: &[u8], mut pos: usize) -> Option<(usize, usize)> {
-        use ntex_httparse::{HeaderParsed, Status};
-        let (mut hs, mut cnt) = ([ntex_httparse::Header::default(); N], 0);
-        loop {
-            let mut h = ntex_httparse::Header::default();
-            match h.parse(&b[pos..]) { Ok(Status::Complete(HeaderParsed::Header(n))) => { if cnt < N { (hs[cnt], cnt) = (h, cnt + 1); } pos += n; } Ok(Status::Complete(HeaderParsed::Eof(n))) => return (black_box(&hs[..cnt]), Some((pos + n, cnt))).1, _ => return None }
-        }
+        use ntex_httparse::{Header, HeaderParsed, Status};
+        let (mut hs, mut cnt) = ([Header::default(); N], 0);
+        loop { let mut h = Header::default(); match h.parse(&b[pos..]) { Ok(Status::Complete(HeaderParsed::Header(n))) => { if cnt < N { (hs[cnt], cnt) = (h, cnt + 1); } pos += n; } Ok(Status::Complete(HeaderParsed::Eof(n))) => return (black_box(&hs[..cnt]), Some((pos + n, cnt))).1, _ => return None } }
     }
     #[inline(always)] fn chunk_loop<T: Default>(b: &[u8], mut sz_fn: impl FnMut(&[u8]) -> Option<(usize, usize)>, on_z: impl FnOnce(&[u8], usize, usize) -> T) -> T {
         let (mut p, mut tot) = (0, 0);
-        while let Some((c, sz)) = sz_fn(&b[p..]) { p += c; if sz == 0 { return on_z(b, p, tot); } else if p + sz + 2 > b.len() { return T::default(); } (tot, p) = (tot + black_box(&b[p..p + sz]).len(), p + sz + 2); }
-        T::default()
+        while let Some((c, sz)) = sz_fn(&b[p..]) { p += c; if sz == 0 { return on_z(b, p, tot); } else if p + sz + 2 > b.len() { return T::default(); } (tot, p) = (tot + black_box(&b[p..p + sz]).len(), p + sz + 2); } T::default()
     }
     fn print_sum(t: &str, pw: usize, bh: &str, sh: &str, sw: usize, rows: &[(&str, usize, f64, f64, f64, f64)]) {
         let (pw2, sw2, snw) = (pw + 2, sw + 2, sw - 2);
@@ -73,16 +62,10 @@ items! {
     }
     fn verify_all(reqs: &[(&str, Vec<u8>)], resps: &[(&str, Vec<u8>)], chks: &[(&str, &[u8], usize, Option<usize>)]) {
         let (mut out, cp, rcfg, mut rout, fc, sc) = (marbhttp_header::span::Request::default(), chumsky_http1_parser(), SecureConfig::default(), marbhttp_header::span::Response::default(), BodyConfig::default(), SecureBodyConfig::default());
-        for (n, b) in reqs {
-            let nn = parse_marb_normal(b, &mut out);
-            assert!(nn > b.len() && parse_marb_lazy(b) > b.len() && parse_marb_lazy_host(b) > b.len());
-            assert_eq!((parse_marb_secure(b, &mut out), parse_httparse(b), ntex_req(b), bench_nom(b), bench_winnow(b), bench_pest(b), bench_chumsky_with(&cp, b)), (nn, nn, nn, nn, nn, nn, nn), "{n}");
-        }
+        for (n, b) in reqs { let nn = parse_marb_normal(b, &mut out); assert!(nn > b.len() && parse_marb_lazy(b) > b.len() && parse_marb_lazy_host(b) > b.len()); assert_eq!((parse_marb_secure(b, &mut out), parse_httparse(b), ntex_req(b), bench_nom(b), bench_winnow(b), bench_pest(b), bench_chumsky_with(&cp, b)), (nn, nn, nn, nn, nn, nn, nn), "{n}"); }
         for (n, b) in resps {
-            let c = marbhttp_header::span::parse_response(b, &mut rout).unwrap();
-            assert_eq!((c, marb_resp_sec(b, &mut rout, &rcfg)), (b.len(), c + rout.count), "{n}");
-            let (mut hph, mut nr) = ([httparse::EMPTY_HEADER; 64], ntex_httparse::Response::default());
-            let mut hpr = httparse::Response::new(&mut hph);
+            let c = marbhttp_header::span::parse_response(b, &mut rout).unwrap(); assert_eq!((c, marb_resp_sec(b, &mut rout, &rcfg)), (b.len(), c + rout.count), "{n}");
+            let (mut hph, mut nr) = ([httparse::EMPTY_HEADER; 64], ntex_httparse::Response::default()); let mut hpr = httparse::Response::new(&mut hph);
             let (Ok(httparse::Status::Complete(hc)), Ok(ntex_httparse::Status::Complete(np))) = (hpr.parse(b), nr.parse(b)) else { panic!("hp/nx {n}") };
             let (ne, nc) = ntex_hdrs::<64>(b, np).unwrap();
             assert_eq!((hc, hpr.code, hpr.version, hpr.headers.len()), (c, Some(rout.code), Some(rout.version), rout.count));
@@ -101,11 +84,7 @@ items! {
         entries.extend([("chunked", "chunk-small", "chunk_small.bin", cs.0, None, cs.1), ("chunked", "chunk-large", "chunk_large.bin", cl.0, None, cl.1)]);
         export_manifest_payloads(dir, &entries)
     }
-    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCli, String> {
-        let cli = parse_proto_args(args)?;
-        if cli.tsv && cli.base.has_baseline_flags() { return Err("--tsv cannot be combined with --json, --save-baseline, or --compare-baseline".into()); }
-        Ok(cli)
-    }
+    fn parse_cli<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Result<ProtoCli, String> { let cli = parse_proto_args(args)?; if cli.tsv && cli.base.has_baseline_flags() { return Err("--tsv cannot be combined with --json, --save-baseline, or --compare-baseline".into()); } Ok(cli) }
     fn main() {
         let cli = parse_cli(std::env::args().skip(1)).unwrap_or_else(die_arg);
         if cli.base.help { return println!("Usage: competitors [--export-payloads <dir>] [--tsv] [OPTIONS]\n\nOptions:\n  --export-payloads <dir>       Export exact head and chunked payloads + manifest.tsv and exit.\n  --tsv                         Emit structured TSV rows instead of Markdown tables.\n{}", baseline_usage_options()); }
@@ -118,10 +97,7 @@ items! {
         if mode == Mode::Tsv { println!("{TSV_HEADER}"); } else if mode == Mode::Md { println!("# marbhttp vs Rust Competitors Benchmark\nMethodology: {}ms warmup + {EXT_ROUNDS} rounds x {}ms (lower-quartile ns/iter). Ratio = competitor / marb (>1.00x means marbhttp is faster).\n\n## 1. HTTP/1.x Request Head Parsing", EXT_WARMUP.as_millis(), EXT_ROUND.as_millis()); }
         for (lbl, buf) in &reqs {
             let (len, mut out, kp) = (buf.len(), marbhttp_header::span::Request::default(), format!("request/{lbl}"));
-            let rows = [
-                rb(g_ref, &kp, "marb-normal", len, g, || parse_marb_normal(black_box(buf), &mut out)), rb(g_ref, &kp, "marb-lazy", len, g, || parse_marb_lazy(black_box(buf))), rb(g_ref, &kp, "marb-lazy+Host", len, g, || parse_marb_lazy_host(black_box(buf))), rb(g_ref, &kp, "marb-secure", len, g, || parse_marb_secure(black_box(buf), &mut out)),
-                rb(g_ref, &kp, "httparse", len, rf, || parse_httparse(black_box(buf))), rb(g_ref, &kp, "ntex-httparse", len, rf, || ntex_req(black_box(buf))), rb(g_ref, &kp, "nom", len, rf, || bench_nom(black_box(buf))), rb(g_ref, &kp, "winnow", len, rf, || bench_winnow(black_box(buf))), rb(g_ref, &kp, "pest", len, rf, || bench_pest(black_box(buf))), rb(g_ref, &kp, "chumsky", len, rf, || bench_chumsky_with(&chumsky_p, black_box(buf))),
-            ];
+            let rows = [rb(g_ref, &kp, "marb-normal", len, g, || parse_marb_normal(black_box(buf), &mut out)), rb(g_ref, &kp, "marb-lazy", len, g, || parse_marb_lazy(black_box(buf))), rb(g_ref, &kp, "marb-lazy+Host", len, g, || parse_marb_lazy_host(black_box(buf))), rb(g_ref, &kp, "marb-secure", len, g, || parse_marb_secure(black_box(buf), &mut out)), rb(g_ref, &kp, "httparse", len, rf, || parse_httparse(black_box(buf))), rb(g_ref, &kp, "ntex-httparse", len, rf, || ntex_req(black_box(buf))), rb(g_ref, &kp, "nom", len, rf, || bench_nom(black_box(buf))), rb(g_ref, &kp, "winnow", len, rf, || bench_winnow(black_box(buf))), rb(g_ref, &kp, "pest", len, rf, || bench_pest(black_box(buf))), rb(g_ref, &kp, "chumsky", len, rf, || bench_chumsky_with(&chumsky_p, black_box(buf)))];
             if mode != Mode::Tsv { sum.push((*lbl, len, rows[0].ns, rows[3].ns, rows[4].ns / rows[0].ns, rows[5].ns / rows[0].ns)); comb_sum.push((*lbl, len, rows[0].ns, rows[3].ns, [rows[6].ns / rows[0].ns, rows[7].ns / rows[0].ns, rows[8].ns / rows[0].ns, rows[9].ns / rows[0].ns])); }
             sink.u(["head", lbl, &kp, &format!("{lbl} ({len}B)"), "marb-normal"], len, &rows);
         }

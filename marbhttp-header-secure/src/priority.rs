@@ -16,7 +16,7 @@ use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
 pub mod sfv {
     use crate::{
         _swar, auth::ct_b64_val, compact_items, doc_enum, ensure, impl_error_display, read_le_u64, scan_all_16, scan_clean_quoted, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_out8, write_i64_sink,
-        write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+        write_quoted_escaped, write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
     };
 
     const MAX_INT: i64 = 999_999_999_999_999;
@@ -70,12 +70,12 @@ pub mod sfv {
                 if rem == 0 { match b { 0x00..=0x7F => {} 0xC2..=0xDF => (rem, lo, hi) = (1, 0x80, 0xBF), 0xE0 => (rem, lo, hi) = (2, 0xA0, 0xBF), 0xE1..=0xEC | 0xEE..=0xEF => (rem, lo, hi) = (2, 0x80, 0xBF), 0xED => (rem, lo, hi) = (2, 0x80, 0x9F), 0xF0 => (rem, lo, hi) = (3, 0x90, 0xBF), 0xF1..=0xF3 => (rem, lo, hi) = (3, 0x80, 0xBF), 0xF4 => (rem, lo, hi) = (3, 0x80, 0x8F), _ => return false } }
                 else { if b < lo || b > hi { return false; } (rem, lo, hi) = (rem - 1, 0x80, 0xBF); }
             } rem == 0 }
-        #[inline] fn walk_raw_string<'a>(raw: &'a [u8], mut on_slice: impl FnMut(&'a [u8]) -> Result<(), SfvError>) -> Result<(), SfvError> {
+        #[inline] fn walk_raw_string<'a>(raw: &'a [u8], unescape: bool, err: SfvError, mut on_slice: impl FnMut(&'a [u8]) -> Result<(), SfvError>) -> Result<(), SfvError> {
             let mut i = 0usize; while i < raw.len() {
                 let next = scan_clean_quoted(raw, i); if next > i { on_slice(&raw[i..next])?; }
-                if next == raw.len() { break; } ensure!(raw[next] == b'\\' && matches!(raw.get(next + 1), Some(b'"' | b'\\')), SfvError::InvalidSyntax); on_slice(&raw[next + 1..next + 2])?; i = next + 2;
+                if next == raw.len() { break; } ensure!(raw[next] == b'\\' && matches!(raw.get(next + 1), Some(b'"' | b'\\')), err);
+                on_slice(&raw[next + usize::from(unescape)..next + 2])?; i = next + 2;
             } Ok(()) }
-        #[inline] fn is_valid_raw_string(s: &[u8]) -> bool { walk_raw_string(s, |_| Ok(())).is_ok() }
         #[inline] fn finish_member_delim(raw: &[u8], pos: &mut usize) -> Result<bool, SfvError> {
             let mut after_sp = *pos; skip_sp(raw, &mut after_sp); if after_sp == raw.len() { *pos = after_sp; return Ok(true); } skip_ows(raw, pos);
             ensure!(*pos < raw.len() && raw[*pos] == b',', SfvError::InvalidSyntax); *pos += 1; skip_ows(raw, pos); ensure!(*pos < raw.len(), SfvError::InvalidSyntax); Ok(false) }
@@ -118,9 +118,8 @@ pub mod sfv {
                 let abs = scaled.unsigned_abs(); write_u64_sink(abs / 1000, out)?; out.try_push(b'.')?;
                 let f = (abs % 1000) as u16; let (d0, d1, d2) = ((f / 100) as u8, ((f / 10) % 10) as u8, (f % 10) as u8);
                 out.try_extend_from_slice(&[b'0' + d0, b'0' + d1, b'0' + d2][..if d2 != 0 { 3 } else if d1 != 0 { 2 } else { 1 }])?; }
-            BareItem::String(s) => { out.try_push(b'"')?; let mut i = 0usize; while i < s.len() { let next = scan_clean_quoted(s, i); if next > i { out.try_extend_from_slice(&s[i..next])?; }
-                if next == s.len() { break; } let b = s[next]; ensure!(b == b'"' || b == b'\\', SfvError::InvalidValue); out.try_extend_from_slice(&[b'\\', b])?; i = next + 1; } out.try_push(b'"')?; }
-            BareItem::RawString(s) => { ensure!(is_valid_raw_string(s), SfvError::InvalidValue); write_wrapped(b"\"", s, b'"', out)?; }
+            BareItem::String(s) => write_quoted_escaped(s, |b| b != b'"' && b != b'\\', SfvError::InvalidValue, out)?,
+            BareItem::RawString(s) => { out.try_push(b'"')?; walk_raw_string(s, false, SfvError::InvalidValue, |seg| Ok(out.try_extend_from_slice(seg)?))?; out.try_push(b'"')?; }
             BareItem::Token(t) => { ensure!(scan_token_end(t, 0) == Some(t.len()), SfvError::InvalidValue); out.try_extend_from_slice(t)?; }
             BareItem::ByteSequence(b) => { ensure!(is_valid_sfv_base64(b), SfvError::InvalidValue); write_wrapped(b":", b, b':', out)?; }
             BareItem::Boolean(b) => out.try_extend_from_slice(if b { b"?1" } else { b"?0" })?,
@@ -227,7 +226,7 @@ pub mod sfv {
         #[doc = "Parses an RFC 9651 §4.2.1 Structured Field List into a zero-copy streaming [`ListIter`]."] #[inline] pub const fn parse_list(input: &[u8]) -> ListIter<'_> { ListIter(SfvCursor::new(input)) }
         #[doc = "Parses an RFC 9651 §4.2.2 Structured Field Dictionary into a zero-copy streaming [`DictIter`]."] #[inline] pub const fn parse_dict(input: &[u8]) -> DictIter<'_> { DictIter(SfvCursor::new(input)) }
         #[doc = "Unescapes a parsed [`BareItem::String`] slice (`\\\"` and `\\\\`) into `out` without heap allocation."] pub fn unescape_string<S: ByteSink + ?Sized>(raw: &[u8], out: &mut S) -> Result<usize, SfvError> {
-            write_atomic(out, |s| walk_raw_string(raw, |seg| Ok(s.try_extend_from_slice(seg)?))) }
+            write_atomic(out, |s| walk_raw_string(raw, true, SfvError::InvalidSyntax, |seg| Ok(s.try_extend_from_slice(seg)?))) }
         #[inline] fn write_comma_items<S: ByteSink + ?Sized, T>(items: &[T], out: &mut S, mut f: impl FnMut(&T, &mut S) -> Result<(), SfvError>) -> Result<usize, SfvError> {
             write_atomic(out, |s| { for (idx, item) in items.iter().enumerate() { if idx > 0 { s.try_extend_from_slice(b", ")?; } f(item, s)?; } Ok(()) }) }
         #[inline] fn write_dict_kv<S: ByteSink + ?Sized>(k: &[u8], m: MemberEntry<'_>, s: &mut S) -> Result<(), SfvError> {
