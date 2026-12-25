@@ -195,13 +195,28 @@ fn h2c_root_target_max_headers_and_max_header_list_size_boundaries() {
     assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(206), &req_one_extra).is_ok());
     assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(205), &req_one_extra).unwrap_err(), H2Error::HeaderListTooLarge);
 
-    // max_head, max_name, and max_value limits enforced on root-target h2c upgrade.
-    let cfg_head = H2Config::new().with_header_security(SecureConfig::new().with_max_head(base_req.len() - 1));
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg_head, &base_req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
-    let cfg_name = H2Config::new().with_header_security(SecureConfig::new().with_max_name(13)); // "HTTP2-Settings" is 14 bytes
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg_name, &base_req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
-    let cfg_val = H2Config::new().with_header_security(SecureConfig::new().with_max_value(22)); // "Upgrade, HTTP2-Settings" is 23 bytes
-    assert_eq!(H2Connection::from_h2c_upgrade(cfg_val, &base_req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+    // max_head, max_name, and max_value limits enforced on root-target h2c upgrade (both fast GET / and slow DELETE / paths).
+    for method in ["GET", "DELETE"] {
+        let req = root_upgrade_req(method, "a.b", "AAMAAABk", "");
+        let cfg_head = H2Config::new().with_header_security(SecureConfig::new().with_max_head(req.len() - 1));
+        assert_eq!(H2Connection::from_h2c_upgrade(cfg_head, &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+        let cfg_name = H2Config::new().with_header_security(SecureConfig::new().with_max_name(13)); // "HTTP2-Settings" is 14 bytes
+        assert_eq!(H2Connection::from_h2c_upgrade(cfg_name, &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+        let cfg_val = H2Config::new().with_header_security(SecureConfig::new().with_max_value(22)); // "Upgrade, HTTP2-Settings" is 23 bytes
+        assert_eq!(H2Connection::from_h2c_upgrade(cfg_val, &req).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
+    }
+
+    // strict_no_underscores enforced on root-target h2c upgrade (default rejects; false permits).
+    let req_us = root_upgrade_req("GET", "a.b", "AAMAAABk", "X_Custom: 1\r\n");
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new(), &req_us).unwrap_err(), H2Error::HeaderSecurity(SecureError::UnderscoreInHeaderName));
+    let cfg_allow_us = H2Config::new().with_header_security(SecureConfig::new().with_strict_no_underscores(false));
+    assert!(H2Connection::from_h2c_upgrade(cfg_allow_us, &req_us).is_ok());
+
+    // TE: trailers kept on root-target h2c upgrade counts toward max_headers and max_header_list_size (+2 + 8 + 32 = 42 => 210 bytes).
+    let req_te = root_upgrade_req("GET", "a.b", "AAMAAABk", "TE: trailers\r\n");
+    assert!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(210), &req_te).is_ok());
+    assert_eq!(H2Connection::from_h2c_upgrade(H2Config::new().with_max_header_list_size(209), &req_te).unwrap_err(), H2Error::HeaderListTooLarge);
+    assert_eq!(H2Connection::from_h2c_upgrade(cfg_h4, &req_te).unwrap_err(), H2Error::HeaderSecurity(SecureError::TooLarge));
 }
 
 #[test]

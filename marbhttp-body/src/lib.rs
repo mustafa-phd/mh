@@ -676,7 +676,7 @@ compact_items! {
                     Err(inc) => { let tot = mb - rem_max; set!(remaining = 0, read = base + de as u64, total = tot, state = PS::DataCrlf); chk_ovh!(base + de as u64, tot); bail_if!(!inc, P::Error::from(BE::MissingChunkTerminator)); chk_ovh!(base + len as u64, tot); return if ONESHOT { Err(P::Error::from(BE::Incomplete)) } else { Ok(InPlaceStep::Incomplete { written: w, consumed: de }) }; } } } } }
     #[inline(always)] const fn map_sec_framing_err(e: SecureError) -> BE { match e { SecureError::MalformedContentLength => BE::MalformedContentLength, SecureError::ContentLengthTooLarge => BE::BodyTooLarge, _ => BE::FramingConflict } }
     const FA_CLOSE: u8 = 1; const FA_KEEP_ALIVE: u8 = 2; const FA_EXP_100: u8 = 4; const FA_EXP_FAIL: u8 = 8; const FA_RESP: u8 = 16;
-    #[doc(hidden)] pub struct FramingAccum { state: FramingState, flags: u8 }
+    #[doc(hidden)] #[derive(Clone, Debug)] pub struct FramingAccum { state: FramingState, flags: u8 }
     impl FramingAccum {
         #[inline(always)] pub fn new(response: bool, allow_te_list: bool, max_body: u64) -> Self { let cfg = SecureConfig::new().with_allow_te_list(allow_te_list).with_max_content_length(max_body).with_strict_no_underscores(false).with_max_name(usize::MAX).with_max_value(usize::MAX); Self { state: if response { FramingState::new_response(&cfg) } else { FramingState::new(&cfg) }, flags: if response { FA_RESP } else { 0 } } }
         #[inline(always)] pub fn push_connection_token(&mut self, tok: &[u8]) { if tok.len() == 5 && tok.eq_ignore_ascii_case(b"close") { self.flags |= FA_CLOSE; } else if tok.len() == 10 && tok.eq_ignore_ascii_case(b"keep-alive") { self.flags |= FA_KEEP_ALIVE; } }

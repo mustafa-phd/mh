@@ -85,7 +85,7 @@ pub mod error {
     macro_rules! define_h2_errors {
         ($($variant:ident => $code:ident, $scope:ident, $msg:literal, $doc:literal;)*) => {
             /// Errors produced by HTTP/2 framing, HPACK, validation, and connection state machines.
-            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum H2Error { $(#[doc = $doc] $variant,)* /// Error returned by `marbhttp-header-secure`.
+            #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum H2Error { $(#[doc = $doc] $variant,)* /// Error returned by `marbhttp-header-secure`.
                 HeaderSecurity(SecureError), }
             impl H2Error {
                 /// Maps this error to its RFC 9113 §7 [`ErrorCode`].
@@ -105,7 +105,6 @@ pub mod error {
             impl From<SecureError> for H2Error { #[inline] fn from(err: SecureError) -> Self { Self::HeaderSecurity(err) } }
             impl From<SinkOverflow> for H2Error { #[inline] fn from(_: SinkOverflow) -> Self { Self::BufferTooSmall } }
             impl core::error::Error for H2Error { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { match self { Self::HeaderSecurity(e) => Some(e), _ => None } } }
-            impl core::hash::Hash for H2Error { fn hash<H: core::hash::Hasher>(&self, s: &mut H) { core::hash::Hash::hash(&core::mem::discriminant(self), s); if let Self::HeaderSecurity(e) = self { core::hash::Hash::hash(&core::mem::discriminant(e), s); if let SecureError::Parse(p) = e { core::hash::Hash::hash(&core::mem::discriminant(p), s); } } } }
         };
     }
 
@@ -190,12 +189,13 @@ pub use frame::{
 pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
 pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encode_into, huffman_encoded_len};
-pub use marbhttp_header_secure::{ByteSink, SinkOverflow, SliceSink};
+pub use marbhttp_header_secure::{ByteSink, ExtensiblePriority, Header, SecureConfig, SecureError, SinkOverflow, SliceSink, Span};
 pub use validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, Framing, H2RequestHead, H2ResponseHead, RequestMethod};
 
 macro_rules! pub_aliases { ($($doc:literal => $a:ident $(<$lt:lifetime>)? = $t:ty;)*) => { $(#[doc = $doc] pub type $a $(<$lt>)? = $t;)* }; }
 pub_aliases! {
     "Alias for [`ErrorCode`] matching `marbhttp-h3::H3ErrorCode`." => H2ErrorCode = ErrorCode; "Alias for [`ErrorScope`] matching `marbhttp-h3::H3ErrorScope`." => H2ErrorScope = ErrorScope;
+    "Alias for [`Framing`] for cross-crate disambiguation with `marbhttp-body::Framing`." => H2Framing = Framing;
     "Alias for [`Frame`] matching `marbhttp-h3::H3Frame`." => H2Frame<'a> = Frame<'a>; "Alias for [`FrameHeader`] matching `marbhttp-h3::H3FrameHeader`." => H2FrameHeader = FrameHeader;
     "Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`." => H2FrameType = FrameType; "Alias for [`StreamPriority`] matching `marbhttp-h3::H3Priority`." => H2Priority = StreamPriority;
     "Alias for [`Setting`] matching `marbhttp-h3::H3Setting`." => H2Setting = Setting; "Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`." => H2SettingId = SettingId;

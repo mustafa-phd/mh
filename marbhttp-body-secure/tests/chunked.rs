@@ -1001,20 +1001,15 @@ mod wave25b_secure_guards {
     }
 }
 
-mod wave26b_secure_chunked_guards {
-    use core::hash::{Hash, Hasher};
+#[path = "../../marbhttp-body/tests/common/hash.rs"]
+mod hash_util;
+
+mod secure_chunked_trailer_and_hash_guards {
+    use super::hash_util::assert_hash_eq;
     use marbhttp_body_secure::{
         decode_secure_chunked_in_place, decode_secure_chunked_with_trailers, validate_trailers, SecureAllowlistConfig, SecureBodyConfig, SecureBodyError, SecureChunkedDecoder, SecureEncodePolicy, SecureTrailerIter,
         TrailerAllowlist,
     };
-
-    fn assert_hash_eq<T: Hash + Eq + Clone + core::fmt::Debug>(v: T) {
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        v.hash(&mut h1);
-        v.clone().hash(&mut h2);
-        assert_eq!(h1.finish(), h2.finish());
-    }
 
     #[test]
     fn secure_avx2_trailer_straddle_boundaries_16_to_68_bytes() {
@@ -1049,6 +1044,26 @@ mod wave26b_secure_chunked_guards {
                     }
                 }
             }
+        }
+
+        // Multi-line 16-to-64-byte AVX2 straddles: second trailer's name, forbidden-header check,
+        // control-byte validation, and CRLF straddle 16/32/48/64-byte SIMD boundaries.
+        for first_val_len in 8..=56 {
+            let v1 = vec![b's'; first_val_len];
+            let ok_block = [b"X-First: ".as_slice(), &v1, b"\r\nX-Second: ok-value-123456\r\n"].concat();
+            let ok_wire = [b"0\r\n".as_slice(), &ok_block, b"\r\n"].concat();
+            assert_eq!(validate_trailers(&ok_block, &cfg), Ok(()));
+            let dec = decode_secure_chunked_with_trailers(&ok_wire, &cfg, |_| {}).unwrap();
+            assert_eq!(SecureTrailerIter::new(dec.trailers, cfg).collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
+
+            let forbidden_wire = [b"0\r\nX-First: ".as_slice(), &v1, b"\r\nContent-Length: 10\r\n\r\n"].concat();
+            assert_eq!(decode_secure_chunked_with_trailers(&forbidden_wire, &cfg, |_| {}), Err(SecureBodyError::TrailerFramingHeader));
+            assert_eq!(decode_secure_chunked_in_place(&mut forbidden_wire.clone(), &cfg), Err(SecureBodyError::TrailerFramingHeader));
+            assert_eq!(SecureChunkedDecoder::new(cfg).step(&forbidden_wire), Err(SecureBodyError::TrailerFramingHeader));
+
+            let ctl_wire = [b"0\r\nX-First: ".as_slice(), &v1, b"\r\nX-Second: bad\x7fval\r\n\r\n"].concat();
+            assert_eq!(decode_secure_chunked_with_trailers(&ctl_wire, &cfg, |_| {}), Err(SecureBodyError::TrailerMalformedValue));
+            assert_eq!(SecureChunkedDecoder::new(cfg).step(&ctl_wire), Err(SecureBodyError::TrailerMalformedValue));
         }
     }
 

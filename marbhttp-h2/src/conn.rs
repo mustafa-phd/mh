@@ -15,7 +15,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use marbhttp_header_secure::{
-    binary_http::{expected_response_body_len, write_atomic, IntMap, IntSet},
+    binary_http::{expected_response_body_len, write_atomic, BoundedIdSet, IntMap},
     ByteSink, SecureConfig, SecureError,
 };
 
@@ -954,30 +954,6 @@ enum PendingReply {
     GoAway(u32, ErrorCode),
     ConnWindowUpdate,
 }
-#[derive(Clone, Debug, Default)]
-struct BoundedIdSet {
-    queue: VecDeque<u32>,
-    set: IntSet,
-}
-impl BoundedIdSet {
-    #[inline(always)]
-    fn contains(&self, sid: u32) -> bool {
-        self.set.contains(sid as u64)
-    }
-    #[cold]
-    #[inline(never)]
-    fn insert(&mut self, sid: u32, cap: usize) {
-        if !self.set.insert(sid as u64) {
-            return;
-        }
-        if self.queue.len() >= cap
-            && let Some(old) = self.queue.pop_front()
-        {
-            self.set.remove(old as u64);
-        }
-        self.queue.push_back(sid);
-    }
-}
 #[derive(Clone, Copy, Debug)]
 struct StreamRecvWindow {
     target: u32,
@@ -1811,22 +1787,22 @@ impl H2Connection {
     #[cold]
     #[inline(never)]
     fn record_local_reset(&mut self, sid: u32) {
-        self.cold_mut().local_reset_streams.insert(sid, MAX_LOCAL_RESET_STREAMS);
+        self.cold_mut().local_reset_streams.insert(sid as u64, MAX_LOCAL_RESET_STREAMS);
     }
     #[cold]
     #[inline(never)]
     fn record_peer_reset(&mut self, sid: u32) {
-        self.cold_mut().peer_reset_streams.insert(sid, MAX_LOCAL_RESET_STREAMS);
+        self.cold_mut().peer_reset_streams.insert(sid as u64, MAX_LOCAL_RESET_STREAMS);
     }
     #[inline]
     fn is_locally_reset(&self, sid: u32) -> bool {
-        self.cold.as_deref().is_some_and(|c| c.local_reset_streams.contains(sid))
+        self.cold.as_deref().is_some_and(|c| c.local_reset_streams.contains(sid as u64))
     }
     #[inline]
     fn closed_stream_error(&self, sid: u32) -> Option<H2Error> {
         if self.is_locally_reset(sid) {
             None
-        } else if self.cold.as_deref().is_some_and(|c| c.peer_reset_streams.contains(sid)) {
+        } else if self.cold.as_deref().is_some_and(|c| c.peer_reset_streams.contains(sid as u64)) {
             Some(H2Error::StreamClosed)
         } else {
             Some(H2Error::ConnectionStreamClosed)
