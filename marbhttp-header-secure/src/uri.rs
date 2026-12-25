@@ -47,7 +47,7 @@ compact_items! {
         (d2 <= 9 && (d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32) <= 255).then_some(k + 1)
     }
     /// Validates a canonical dotted-quad IPv4 literal (`0.0.0.0`..`255.255.255.255`, no leading zeros).
-    #[doc(hidden)] #[inline(always)] pub fn _fast_canonical_ipv4(s: &[u8]) -> bool {
+    #[doc(hidden)] #[cold] #[inline(never)] pub fn _fast_canonical_ipv4(s: &[u8]) -> bool {
         let (l, mut i) = (s.len(), 0usize);
         if !(7..=15).contains(&l) { return false; }
         for oct in 0..4 {
@@ -188,7 +188,7 @@ compact_items! {
         !s[ls].is_ascii_digit()
     }
     /// Splits a trailing `:port` (when `value` ends in an ASCII digit), returning `(host, port)`.
-    #[doc(hidden)] #[inline(always)] pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
+    #[doc(hidden)] #[cold] #[inline(never)] pub fn _split_digit_end_port(value: &[u8]) -> Option<(&[u8], Option<u16>)> {
         let (l, mut i, b, mut col) = (value.len(), value.len() - 1, value.len().saturating_sub(6), None);
         while i > b {
             i -= 1;
