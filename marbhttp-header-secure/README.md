@@ -1,7 +1,8 @@
 # marbhttp-header-secure
 
-Standalone secure HEAD validation for marbhttp-header. Zero runtime
-dependencies, MSRV 1.89, `no_std` when the `std` feature is off.
+Standalone secure HEAD validation and zero-copy HTTP header codecs for
+`marbhttp-header`. Zero runtime dependencies, MSRV 1.89, `#![forbid(unsafe_code)]`,
+and `no_std` compatible (Cargo features: `default = ["std"]`, `alloc`, `std`).
 
 ## Quickstart
 
@@ -93,9 +94,13 @@ its spans to it.)
   `parse_x_forwarded_host`, `parse_x_forwarded_proto`, `ViaIter`, `ViaHop`,
   `append_forwarded`, `append_x_forwarded_for`, `encode_x_forwarded_host`,
   `encode_x_forwarded_proto`, `append_via`, `ForwardedError`).
+- **`content_disposition`**: Zero-copy, allocation-free RFC 6266 / RFC 8187
+  `Content-Disposition` parser, `filename*` extended-value decoder, and
+  `ByteSink` encoder (`ContentDisposition`, `DispositionType`, `ExtValue`,
+  `parse_content_disposition`, `DispositionError`).
 - **`cookie`**: Zero-copy, allocation-free RFC 6265 `Cookie` and `Set-Cookie`
-  header parsers and encoders (`CookieIter`, `SetCookie`, `SameSite`,
-  `parse_set_cookie`, `CookieError`).
+  header parsers and encoders (`CookieIter`, `SetCookie`, `SetCookie::parse`,
+  `SetCookie::parse_strict`, `SameSite`, `parse_set_cookie`, `CookieError`).
 - **`uri`**: Zero-copy, allocation-free RFC 9112 §3.2 request-target and
   RFC 3986 authority parser, query iterator, path normalizer, and
   percent-decoder (`parse_target`, `parse_target_bytes`,
@@ -107,7 +112,12 @@ its spans to it.)
 - **Outbound HTTP/1.1 head encoding (`http1_encode`, re-exported at crate root)**:
   validated HTTP/1.1 request and response head encoders targeting any
   `ByteSink` (`encode_http1_request_head`, `encode_http1_response_head`,
-  `canonical_reason`, `Http1EncodeError`).
+  `canonical_reason`, `Http1EncodeError`, plus `encode_http1_request_head_map`
+  and `encode_http1_response_head_map` under `alloc`/`std`).
+- **`HeaderMap` & `Entry` API (`alloc`/`std`, re-exported at crate root)**:
+  case-insensitive, validated header multimap (`HeaderMap`, `HeaderKey`,
+  `HeaderMap::entry`, `Entry`, `OccupiedEntry`, `VacantEntry`,
+  `HeaderMapIter`, `HeaderMapKeys`, `HeaderMapValues`, `HeaderMapAllValues`).
 - **O(1) known-header classification & indexing (`known_header`, re-exported at crate root)**:
   `KnownHeader`, `classify_known_header`, `HeaderIndex`, and
   `IndexedHeaderValuesIter`.
@@ -116,6 +126,12 @@ its spans to it.)
   `DictIter`, `InnerList`, `Item`, `BareItem`, `Params`, `ParamsIter`,
   `encode_item`, `encode_list`, `encode_dict`, `encode_inner_list`,
   `encode_params`, `unescape_string`, `SfvError`).
+- **HPACK / QPACK prefixed integers (`prefixed_int`, re-exported at crate root)**:
+  RFC 7541 §5.1 / RFC 9204 §4.1.1 integer encoding and decoding helpers.
+- **`ByteSink` & `SliceSink` (`sink`, re-exported at crate root)**:
+  zero-copy output abstraction shared across `marbhttp-body`, `marbhttp-h2`,
+  and `marbhttp-h3`, with `SliceSink` for fixed buffers and `impl ByteSink for Vec<u8>`
+  (including safe `try_claim_slice` under `alloc`/`std`).
 
 ## Security contract
 

@@ -9,7 +9,7 @@
 //! ```
 
 use crate::{
-    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar, read_le_u64, scan_clean_quoted,
+    _swar, bail_if, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_tchar, read_le_u64, scan_clean_quoted, scan_tchar_end,
     sink::write_atomic,
     skip_ows, split_byte_swar, swar_bad_vchar8, trim_ows,
     uri::{self, Authority},
@@ -42,7 +42,7 @@ compact_items! {
     impl From<SinkOverflow> for ForwardedError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
     #[inline(always)] fn is_obf(s: &[u8]) -> bool { s.len() >= 2 && s[0] == b'_' && s[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) }
     #[inline(always)] fn is_bad_ascii_qbyte(b: u8) -> bool { is_ctl_byte(b) || !b.is_ascii() }
-    #[inline] fn is_valid_host_no_empty_port(s: &[u8]) -> bool { !s.is_empty() && s.last() != Some(&b':') && uri::parse_authority_bytes(s).is_ok() }
+    #[inline] fn is_valid_host(s: &[u8]) -> bool { uri::parse_authority_no_empty_port(s).is_some() }
     fn parse_node_port(p: &[u8]) -> Result<NodePort<'_>, ForwardedError> { if let Some(n) = uri::parse_port_u16(p) { Ok(NodePort::Numeric(n)) } else if is_obf(p) { Ok(NodePort::Obfuscated(p)) } else { Err(ForwardedError::InvalidNode) } }
     #[cold] #[inline(never)] fn parse_node_ipv4_slow(s: &[u8]) -> Result<Node<'_>, ForwardedError> {
         let (head, port) = match s.iter().position(|&b| b == b':') { Some(c) => (&s[..c], Some(parse_node_port(&s[c + 1..])?)), None => (s, None) };
@@ -67,15 +67,15 @@ compact_items! {
     fn parse_forwarded_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ForwardedElement<'a>, Option<&'a [u8]>), ForwardedError> {
         let mut i = skip_ows(s, 0); if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); } let mut el = ForwardedElement::empty();
         loop {
-            i = skip_ows(s, i); let ks = i; while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
+            i = skip_ows(s, i); let ks = i; i = scan_tchar_end(s, i);
             ensure!(i > ks && i < s.len() && s[i] == b'=', ForwardedError::InvalidSyntax);
             let key = &s[ks..i]; i += 1; ensure!(i < s.len(), ForwardedError::InvalidSyntax);
             let (val, had_esc) = if s[i] == b'"' { let (inner, next, esc) = scan_quoted(s, i)?; i = next; (inner, esc) }
-            else { let vs = i; while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } ensure!(i > vs, ForwardedError::InvalidSyntax); (&s[vs..i], false) };
+            else { let vs = i; i = scan_tchar_end(s, i); ensure!(i > vs, ForwardedError::InvalidSyntax); (&s[vs..i], false) };
             match (key.len(), key[0] | 0x20) {
                 (2, b'b') if (key[1] | 0x20) == b'y' => { bail_if!(el.by.is_some() || had_esc, ForwardedError::InvalidSyntax); el.by = Some(parse_node(val)?); }
                 (3, b'f') if (key[1] | 0x20) == b'o' && (key[2] | 0x20) == b'r' => { bail_if!(el.for_node.is_some() || had_esc, ForwardedError::InvalidSyntax); el.for_node = Some(parse_node(val)?); }
-                (4, b'h') if eq_ascii_4(key, 0, b"host") => { bail_if!(el.host.is_some() || had_esc, ForwardedError::InvalidSyntax); ensure!(is_valid_host_no_empty_port(val), ForwardedError::InvalidHost); el.host = Some(val); }
+                (4, b'h') if eq_ascii_4(key, 0, b"host") => { bail_if!(el.host.is_some() || had_esc, ForwardedError::InvalidSyntax); ensure!(is_valid_host(val), ForwardedError::InvalidHost); el.host = Some(val); }
                 (5, b'p') if eq_ascii_4(key, 0, b"prot") && (key[4] | 0x20) == b'o' => { bail_if!(el.proto.is_some() || had_esc, ForwardedError::InvalidSyntax); ensure!(uri::scheme_valid(val), ForwardedError::InvalidProto); el.proto = Some(val); }
                 _ => { ensure!(el.extension_count < MAX_FORWARDED_EXTENSIONS, ForwardedError::TooManyExtensions); if had_esc { el.raw_ext_mask |= 1u8 << el.extension_count; } el.extensions[el.extension_count] = (key, val); el.extension_count += 1; }
             } i = skip_ows(s, i); if i == s.len() { return Ok((el, None)); }
@@ -94,7 +94,7 @@ compact_items! {
                 let mut wrote = false; let mut sep = |s: &mut S| -> Result<(), ForwardedError> { if wrote { s.try_push(b';')?; } wrote = true; Ok(()) };
                 if let Some(node) = self.by { sep(s)?; s.try_extend_from_slice(b"by=")?; encode_node(node, s)?; }
                 if let Some(node) = self.for_node { sep(s)?; s.try_extend_from_slice(b"for=")?; encode_node(node, s)?; }
-                if let Some(host) = self.host { ensure!(is_valid_host_no_empty_port(host), ForwardedError::InvalidHost); sep(s)?; s.try_extend_from_slice(b"host=")?; encode_param_val(host, s)?; }
+                if let Some(host) = self.host { ensure!(is_valid_host(host), ForwardedError::InvalidHost); sep(s)?; s.try_extend_from_slice(b"host=")?; encode_param_val(host, s)?; }
                 if let Some(proto) = self.proto { ensure!(uri::scheme_valid(proto), ForwardedError::InvalidProto); sep(s)?; s.try_extend_from_slice(b"proto=")?; s.try_extend_from_slice(proto)?; }
                 for (idx, &(k, v)) in self.extensions().iter().enumerate() {
                     ensure!(is_tchar(k) && !v.iter().any(|&b| is_bad_ascii_qbyte(b)), ForwardedError::InvalidSyntax);
@@ -163,14 +163,14 @@ compact_items! {
         } ensure!(depth == 0, ForwardedError::InvalidVia); Ok(i) }
     fn parse_via_step<'a>(s: &'a [u8], allow_comma: bool) -> Result<(ViaHop<'a>, Option<&'a [u8]>), ForwardedError> {
         let mut i = skip_ows(s, 0); if i == s.len() || (allow_comma && s[i] == b',') { return Err(ForwardedError::Empty); } let p_start = i;
-        while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; } ensure!(i > p_start, ForwardedError::InvalidVia);
+        i = scan_tchar_end(s, i); ensure!(i > p_start, ForwardedError::InvalidVia);
         let (protocol_name, protocol_version) = if i < s.len() && s[i] == b'/' {
-            let pn = &s[p_start..i]; i += 1; let pv_start = i; while i < s.len() && TE_TOKEN_CHARS[s[i] as usize] { i += 1; }
+            let pn = &s[p_start..i]; i += 1; let pv_start = i; i = scan_tchar_end(s, i);
             ensure!(i > pv_start, ForwardedError::InvalidVia); (Some(pn), &s[pv_start..i])
         } else { (None, &s[p_start..i]) }; let ws_start = i; i = skip_ows(s, i); ensure!(i > ws_start && i < s.len(), ForwardedError::InvalidVia);
         let (rb_start, mut all_tchar) = (i, true);
         while i < s.len() { let b = s[i]; if matches!(b, b' ' | b'\t') || (allow_comma && b == b',') { break; } all_tchar &= TE_TOKEN_CHARS[b as usize]; i += 1; }
-        let received_by = &s[rb_start..i]; ensure!(!received_by.is_empty() && (all_tchar || is_valid_host_no_empty_port(received_by)), ForwardedError::InvalidVia);
+        let received_by = &s[rb_start..i]; ensure!(!received_by.is_empty() && (all_tchar || is_valid_host(received_by)), ForwardedError::InvalidVia);
         i = skip_ows(s, i);
         let comment = if i < s.len() && !(allow_comma && s[i] == b',') { let end = scan_comment(s, i)?; let c = Some(&s[i..end]); i = skip_ows(s, end); c } else { None };
         if i == s.len() { return Ok((ViaHop { protocol_name, protocol_version, received_by, comment }, None)); }
@@ -182,7 +182,7 @@ compact_items! {
             write_atomic(out, |s| {
                 if let Some(pn) = self.protocol_name { ensure!(is_tchar(pn), ForwardedError::InvalidVia); s.try_extend_from_slice(pn)?; s.try_push(b'/')?; }
                 ensure!(is_tchar(self.protocol_version), ForwardedError::InvalidVia); s.try_extend_from_slice(self.protocol_version)?; s.try_push(b' ')?;
-                ensure!(is_tchar(self.received_by) || is_valid_host_no_empty_port(self.received_by), ForwardedError::InvalidVia);
+                ensure!(is_tchar(self.received_by) || is_valid_host(self.received_by), ForwardedError::InvalidVia);
                 s.try_extend_from_slice(self.received_by)?;
                 if let Some(c) = self.comment { ensure!(scan_comment(c, 0)? == c.len(), ForwardedError::InvalidVia); s.try_push(b' ')?; s.try_extend_from_slice(c)?; }
                 Ok(())

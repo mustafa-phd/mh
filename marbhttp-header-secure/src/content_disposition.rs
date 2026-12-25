@@ -1,6 +1,6 @@
 //! Zero-allocation RFC 6266 / RFC 8187 `Content-Disposition` parser and encoder.
 
-use crate::{bail_if, compact_items, doc_enum, ensure, impl_error_display, is_ctl_byte, is_tchar, scan_clean_quoted, sink::write_atomic, skip_ows, walk_quoted_pairs, ByteSink, SinkOverflow, HEX_LUT, TE_TOKEN_CHARS};
+use crate::{bail_if, compact_items, doc_enum, ensure, impl_error_display, is_ctl_byte, is_tchar, scan_clean_quoted, scan_tchar_end, sink::write_atomic, skip_ows, walk_quoted_pairs, ByteSink, SinkOverflow, HEX_LUT};
 
 compact_items! {
     doc_enum! { /// Error returned when parsing or decoding a `Content-Disposition` header value.
@@ -50,11 +50,11 @@ compact_items! {
     impl<'a> ContentDisposition<'a> {
         #[doc = "Parses a `Content-Disposition` header value per RFC 6266 and RFC 8187."]
         pub fn parse(raw: &'a [u8]) -> Result<Self, DispositionError> {
-            let mut i = skip_ows(raw, 0); ensure!(i < raw.len(), DispositionError::Empty); let t0 = i; while i < raw.len() && TE_TOKEN_CHARS[raw[i] as usize] { i += 1; } ensure!(i > t0, DispositionError::InvalidType);
+            let mut i = skip_ows(raw, 0); ensure!(i < raw.len(), DispositionError::Empty); let t0 = i; i = scan_tchar_end(raw, i); ensure!(i > t0, DispositionError::InvalidType);
             let kind = match &raw[t0..i] { t if t.eq_ignore_ascii_case(b"inline") => DispositionType::Inline, t if t.eq_ignore_ascii_case(b"attachment") => DispositionType::Attachment, t if t.eq_ignore_ascii_case(b"form-data") => DispositionType::FormData, t => DispositionType::Other(t) };
             let (mut name, mut filename, mut filename_quoted, mut filename_ext) = (None, None, false, None); loop {
                 i = skip_ows(raw, i); if i >= raw.len() { break; } ensure!(raw[i] == b';', DispositionError::InvalidParameter); i = skip_ows(raw, i + 1);
-                let p0 = i; while i < raw.len() && TE_TOKEN_CHARS[raw[i] as usize] { i += 1; } let pname = &raw[p0..i]; ensure!(!pname.is_empty(), DispositionError::InvalidParameter);
+                let p0 = i; i = scan_tchar_end(raw, i); let pname = &raw[p0..i]; ensure!(!pname.is_empty(), DispositionError::InvalidParameter);
                 i = skip_ows(raw, i); ensure!(i < raw.len() && raw[i] == b'=', DispositionError::InvalidParameter); i = skip_ows(raw, i + 1); ensure!(i < raw.len(), DispositionError::InvalidParameter);
                 let (val, quoted) = if raw[i] == b'"' { let (v, nx) = scan_quoted_value(raw, i + 1)?; i = nx; (v, true) } else { let v0 = i; while i < raw.len() && raw[i] != b';' && !matches!(raw[i], b' ' | b'\t') { bail_if!(is_ctl_byte(raw[i]), DispositionError::ControlChar); i += 1; } let v = &raw[v0..i]; ensure!(!v.is_empty(), DispositionError::InvalidParameter); (v, false) };
                 if pname.eq_ignore_ascii_case(b"filename*") { ensure!(!quoted && filename_ext.is_none(), if quoted { DispositionError::InvalidExtValue } else { DispositionError::DuplicateParameter }); filename_ext = Some(parse_ext_value(val)?); } else {

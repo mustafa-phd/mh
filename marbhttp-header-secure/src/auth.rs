@@ -19,7 +19,7 @@ use core::fmt;
 
 use crate::{
     bad_alnum_mask16, bail_if, byte_mask_16, chunk16, compact_items, doc_enum, ensure, eq_ascii_4, impl_error_display, is_ctl_byte, is_nonzero16, is_tchar, read_le_u16, scan_all_16, scan_clean_quoted,
-    sink::write_atomic, skip_ows, tchar_name_valid, trim_ows, value_control_free, walk_quoted_pairs, ByteSink, SinkOverflow, LEN_MASK, TE_TOKEN_CHARS,
+    sink::write_atomic, skip_ows, trim_ows, value_control_free, walk_quoted_pairs, ByteSink, SinkOverflow, LEN_MASK, TE_TOKEN_CHARS,
 };
 
 compact_items! {
@@ -234,14 +234,14 @@ compact_items! {
     #[inline(always)] fn checked_scheme_bytes(scheme: AuthScheme<'_>) -> Result<&[u8], AuthError> { if let AuthScheme::Other(raw) = scheme { ensure!(is_tchar(raw), AuthError::InvalidScheme); } Ok(scheme.as_bytes()) }
     #[cold] #[inline(never)] fn encode_challenge_slow<S: ByteSink + ?Sized>(sb: &[u8], params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> {
         write_atomic(out, |s| { s.try_extend_from_slice(sb)?; for (i, &(k, v)) in params.iter().enumerate() {
-            ensure!(!k.is_empty() && tchar_name_valid(k), AuthError::InvalidParam);
+            ensure!(is_tchar(k), AuthError::InvalidParam);
             s.try_extend_from_slice(if i == 0 { b" " } else { b", " })?; s.try_extend_from_slice(k)?; s.try_extend_from_slice(b"=\"")?;
             for &b in v { bail_if!(is_ctl_byte(b), AuthError::InvalidControlByte); if b == b'"' || b == b'\\' { s.try_push(b'\\')?; } s.try_push(b)?; } s.try_push(b'"')?;
         } Ok(()) }) }
     /// Transactionally encodes an RFC 9110 `WWW-Authenticate` / `Proxy-Authenticate` challenge with `auth-param` pairs.
     pub fn encode_challenge<S: ByteSink + ?Sized>(scheme: AuthScheme<'_>, params: &[(&[u8], &[u8])], out: &mut S) -> Result<usize, AuthError> {
         let sb = checked_scheme_bytes(scheme)?; let (mut total, mut all_clean) = (sb.len(), true); for (i, &(k, v)) in params.iter().enumerate() {
-            ensure!(!k.is_empty() && tchar_name_valid(k), AuthError::InvalidParam); if scan_clean_quoted(v, 0) != v.len() { all_clean = false; break; }
+            ensure!(is_tchar(k), AuthError::InvalidParam); if scan_clean_quoted(v, 0) != v.len() { all_clean = false; break; }
             total = total.checked_add(if i == 0 { 4 } else { 5 }).and_then(|n| n.checked_add(k.len())).and_then(|n| n.checked_add(v.len())).ok_or(AuthError::BufferTooSmall)?;
         } if all_clean && let Some(dst) = out.try_claim_slice(total) {
             dst[..sb.len()].copy_from_slice(sb); let mut pos = sb.len(); for (i, &(k, v)) in params.iter().enumerate() {
@@ -253,7 +253,7 @@ compact_items! {
         write_atomic(out, |s| { s.try_extend_from_slice(sb)?; s.try_push(b' ')?; s.try_extend_from_slice(token68)?; Ok(()) }) }
     #[inline] fn walk_raw_quoted(raw: &[u8], f: impl FnMut(u8) -> Result<(), AuthError>) -> Result<(), AuthError> { walk_quoted_pairs(raw, is_ctl_byte, AuthError::InvalidControlByte, AuthError::InvalidParam, f) }
     #[inline] fn write_auth_param<S: ByteSink + ?Sized>(p: AuthParam<'_>, first: bool, out: &mut S) -> Result<(), AuthError> {
-        ensure!(!p.name.is_empty() && tchar_name_valid(p.name), AuthError::InvalidParam);
+        ensure!(is_tchar(p.name), AuthError::InvalidParam);
         out.try_extend_from_slice(if first { b" " } else { b", " })?; out.try_extend_from_slice(p.name)?; out.try_push(b'=')?;
         if p.quoted { walk_raw_quoted(p.value, |_| Ok(()))?; out.try_push(b'"')?; out.try_extend_from_slice(p.value)?; Ok(out.try_push(b'"')?) }
         else { ensure!(is_tchar(p.value), AuthError::InvalidParam); Ok(out.try_extend_from_slice(p.value)?) } }

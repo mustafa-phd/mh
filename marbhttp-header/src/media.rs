@@ -89,17 +89,17 @@ def_items! {
     #[doc = "Unescapes RFC 9110 §5.6.4 `quoted-pair` (`\\X` -> `X`) escapes in a raw quoted parameter value, returning `Some(raw)` zero-copy when no backslash is present."] #[inline] pub fn unescape_quoted_param<'a>(raw: &'a [u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
         let Some(mut bs) = crate::simd::find_byte_fast(raw, 0, b'\\') else { return Some(raw); };
         let (mut i, mut w, len, olen, sp, dp) = (0usize, 0usize, raw.len(), out.len(), raw.as_ptr(), out.as_mut_ptr());
-        macro_rules! copy_seg { ($src:expr, $n:expr) => {{
-            let n = $n;
-            // SAFETY: caller verified `$src + n <= raw.len()` and `w + n <= out.len()`.
-            unsafe { if n < 16 { for k in 0..n { *dp.add(w + k) = *sp.add($src + k); } } else { core::ptr::copy_nonoverlapping(sp.add($src), dp.add(w), n); } }
-            w += n;
-        }}; }
+        #[inline(always)] unsafe fn copy_seg(sp: *const u8, dp: *mut u8, src: usize, w: &mut usize, n: usize) {
+            // SAFETY: caller verified `src + n <= raw.len()`, `*w + n <= out.len()`, and `sp`/`dp` are disjoint.
+            unsafe { if n < 16 { for k in 0..n { *dp.add(*w + k) = *sp.add(src + k); } } else { core::ptr::copy_nonoverlapping(sp.add(src), dp.add(*w), n); } }
+            *w += n; }
         loop {
             let chunk = bs - i; if w + chunk + 1 > olen || bs + 1 >= len { return None; }
-            // SAFETY: `w + chunk + 1 <= olen` and `bs + 1 < len`.
-            copy_seg!(i, chunk); unsafe { *dp.add(w) = *sp.add(bs + 1); } w += 1; i = bs + 2;
-            let Some(next) = crate::simd::find_byte_fast(raw, i, b'\\') else { let rem = len - i; if w + rem > olen { return None; } copy_seg!(i, rem); return Some(&out[..w]); };
+            // SAFETY: `i + chunk == bs < len` and `w + chunk + 1 <= olen`.
+            unsafe { copy_seg(sp, dp, i, &mut w, chunk); *dp.add(w) = *sp.add(bs + 1); } w += 1; i = bs + 2;
+            let Some(next) = crate::simd::find_byte_fast(raw, i, b'\\') else { let rem = len - i; if w + rem > olen { return None; }
+                // SAFETY: `i + rem == len` and `w + rem <= olen`.
+                unsafe { copy_seg(sp, dp, i, &mut w, rem); } return Some(&out[..w]); };
             bs = next; } }
     #[doc = "Zero-copy parsed RFC 9110 §8.3.1 `Content-Type` media-type (`type/subtype *(; param)`)."] #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct MediaType<'a> { #[doc = "Top-level media type token (e.g. `b\"text\"`, `b\"application\"`, `b\"multipart\"`)."] pub ty: &'a [u8], #[doc = "Media subtype token (e.g. `b\"html\"`, `b\"json\"`, `b\"form-data\"`)."] pub subtype: &'a [u8], params: &'a [u8], charset_sp: (u32, u32), boundary_sp: (u32, u32) }
@@ -177,15 +177,13 @@ def_items! {
     impl<'a> Accept<'a> {
         #[doc = "Parses and validates an RFC 9110 §12.5.1 `Accept` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { parse_accept(input) }
         #[doc = "Returns a zero-copy iterator over parsed [`MediaRange`] items."] #[inline(always)] pub const fn iter(&self) -> AcceptIter<'a> { AcceptIter { rest: self.raw } }
-        #[inline] fn score_slice(ranges: &[MediaRange<'_>], mt: &MediaType<'_>) -> (u16, u16) { let (mut bs, mut bq, mut rej) = (None::<u16>, 0u16, false); for mr in ranges { if mr.matches(mt) { update_best_q(&mut bs, &mut bq, &mut rej, mr.specificity, mr.q); } } if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
-        #[inline] fn score(&self, mt: &MediaType<'_>) -> (u16, u16) { let (mut bs, mut bq, mut rej) = (None::<u16>, 0u16, false); for mr in self.iter() { if mr.matches(mt) { update_best_q(&mut bs, &mut bq, &mut rej, mr.specificity, mr.q); } }
-        if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
-        #[doc = "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for `media_type`."] #[inline] pub fn quality(&self, media_type: &[u8]) -> u16 { parse_media_type(media_type).map_or(0, |mt| self.score(&mt).0) }
+        #[inline] fn score_iter<'r>(ranges: impl Iterator<Item = MediaRange<'r>>, mt: &MediaType<'_>) -> (u16, u16) { let (mut bs, mut bq, mut rej) = (None::<u16>, 0u16, false); for mr in ranges { if mr.matches(mt) { update_best_q(&mut bs, &mut bq, &mut rej, mr.specificity, mr.q); } } if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
+        #[doc = "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for `media_type`."] #[inline] pub fn quality(&self, media_type: &[u8]) -> u16 { parse_media_type(media_type).map_or(0, |mt| Self::score_iter(self.iter(), &mt).0) }
         #[doc = "Selects the highest-ranked media type from `offered` per RFC 9110 §12.5.1 (`q`, then specificity, then `offered` order)."] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> {
-            let (mut best, mut bsc) = (None, (0u16, 0u16)); if offered.len() <= 1 { for &c in offered { if let Ok(mt) = parse_media_type(c) { let sc = self.score(&mt); if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } } return best; }
+            let (mut best, mut bsc) = (None, (0u16, 0u16)); if offered.len() <= 1 { for &c in offered { if let Ok(mt) = parse_media_type(c) { let sc = Self::score_iter(self.iter(), &mt); if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } } return best; }
             let (mut stack, mut n, mut overflow) = ([MediaRange { ty: b"", subtype: b"", q: 0, params: b"", specificity: 0 }; 32], 0usize, false);
             for mr in self.iter() { if n < 32 { stack[n] = mr; n += 1; } else { overflow = true; break; } }
-            for &c in offered { if let Ok(mt) = parse_media_type(c) { let sc = if !overflow { Self::score_slice(&stack[..n], &mt) } else { self.score(&mt) }; if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } } best }
+            for &c in offered { if let Ok(mt) = parse_media_type(c) { let sc = if !overflow { Self::score_iter(stack[..n].iter().copied(), &mt) } else { Self::score_iter(self.iter(), &mt) }; if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } } best }
     }
     #[doc = "Parses and validates an RFC 9110 §12.5.1 `Accept` header value in O(N) time and O(1) stack space."] pub fn parse_accept(input: &[u8]) -> Result<Accept<'_>, MediaError> { let (len, mut i) = (input.len(), 0usize); while i < len { i = skip_ows_sep(input, i, b','); if i >= len { break; } (_, i) = scan_media_range(input, i)?; } Ok(Accept { raw: input }) }
     #[inline] fn scan_lang_tag(b: &[u8], mut i: usize) -> Option<usize> {
@@ -207,22 +205,17 @@ def_items! {
     impl<'a> AcceptLanguage<'a> {
         #[doc = "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, MediaError> { parse_accept_language(input) }
         #[doc = "Returns a zero-copy iterator over parsed [`LanguageRange`] items."] #[inline(always)] pub const fn iter(&self) -> AcceptLanguageIter<'a> { AcceptLanguageIter { rest: self.raw } }
-        #[inline] fn score_slice(ranges: &[LanguageRange<'_>], tag: &[u8]) -> (u16, usize) {
+        #[inline] fn score_iter<'r>(ranges: impl Iterator<Item = LanguageRange<'r>>, tag: &[u8]) -> (u16, usize) {
             let t = trim_ows(tag); if t.is_empty() || t == b"*" || scan_lang_tag(t, 0) != Some(t.len()) { return (0, 0); }
             let (mut bs, mut bq, mut rej) = (None::<usize>, 0u16, false);
             for lr in ranges { let spec = if lr.tag == b"*" { 0 } else if t.len() >= lr.tag.len() && (t.len() == lr.tag.len() || t[lr.tag.len()] == b'-') && crate::simd::eq_ci(&t[..lr.tag.len()], lr.tag) { lr.tag.len() } else { continue; }; update_best_q(&mut bs, &mut bq, &mut rej, spec, lr.q); }
             if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
-        #[inline] fn score(&self, tag: &[u8]) -> (u16, usize) {
-            let t = trim_ows(tag); if t.is_empty() || t == b"*" || scan_lang_tag(t, 0) != Some(t.len()) { return (0, 0); }
-            let (mut bs, mut bq, mut rej) = (None::<usize>, 0u16, false);
-            for lr in self.iter() { let spec = if lr.tag == b"*" { 0 } else if t.len() >= lr.tag.len() && (t.len() == lr.tag.len() || t[lr.tag.len()] == b'-') && crate::simd::eq_ci(&t[..lr.tag.len()], lr.tag) { lr.tag.len() } else { continue; }; update_best_q(&mut bs, &mut bq, &mut rej, spec, lr.q); }
-            if rej || bq == 0 { (0, 0) } else { (bq, bs.unwrap_or(0)) } }
-        #[doc = "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for BCP 47 `tag`."] #[inline] pub fn quality(&self, tag: &[u8]) -> u16 { self.score(tag).0 }
+        #[doc = "Returns the effective quality weight (`0..=1000`, `0` if unmatched or excluded) for BCP 47 `tag`."] #[inline] pub fn quality(&self, tag: &[u8]) -> u16 { Self::score_iter(self.iter(), tag).0 }
         #[doc = "Selects the highest-ranked language tag from `offered` per RFC 9110 §12.5.4 (`q`, then prefix specificity, then `offered` order)."] #[inline] pub fn negotiate<'b>(&self, offered: &[&'b [u8]]) -> Option<&'b [u8]> {
-            let (mut best, mut bsc) = (None, (0u16, 0usize)); if offered.len() <= 1 { for &c in offered { let sc = self.score(c); if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } return best; }
+            let (mut best, mut bsc) = (None, (0u16, 0usize)); if offered.len() <= 1 { for &c in offered { let sc = Self::score_iter(self.iter(), c); if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } return best; }
             let (mut stack, mut n, mut overflow) = ([LanguageRange { tag: b"", q: 0 }; 32], 0usize, false);
             for lr in self.iter() { if n < 32 { stack[n] = lr; n += 1; } else { overflow = true; break; } }
-            for &c in offered { let sc = if !overflow { Self::score_slice(&stack[..n], c) } else { self.score(c) }; if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } best }
+            for &c in offered { let sc = if !overflow { Self::score_iter(stack[..n].iter().copied(), c) } else { Self::score_iter(self.iter(), c) }; if sc.0 > 0 && sc > bsc { (bsc, best) = (sc, Some(c)); } } best }
     }
     #[doc = "Parses and validates an RFC 9110 §12.5.4 `Accept-Language` header value in O(N) time and O(1) stack space."] pub fn parse_accept_language(input: &[u8]) -> Result<AcceptLanguage<'_>, MediaError> { let (len, mut i) = (input.len(), 0usize); while i < len { i = skip_ows_sep(input, i, b','); if i >= len { break; } (_, i) = scan_lang_range(input, i)?; } Ok(AcceptLanguage { raw: input }) }
 }
