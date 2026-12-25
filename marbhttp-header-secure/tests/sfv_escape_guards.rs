@@ -74,6 +74,53 @@ compact_items! {
     }
 
     #[test]
+    fn sfv_param_dedup_inline_boundary_and_spill() {
+        for n in [1usize, 32, 33, 64, 128] {
+            let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("k{i}").into_bytes()).collect();
+            let mut entries: Vec<(&[u8], BareItem<'_>)> = keys.iter().enumerate().map(|(i, k)| (k.as_slice(), BareItem::Integer(i as i64))).collect();
+            entries.push((keys[0].as_slice(), BareItem::Boolean(true)));
+            entries.push((keys[n - 1].as_slice(), BareItem::Integer(999)));
+            if n > 1 { entries.push((keys[n / 2].as_slice(), BareItem::String(br#"v"x\y"#))); }
+            let mut expected = Vec::new();
+            for (i, k) in keys.iter().enumerate() {
+                expected.push(b';'); expected.extend_from_slice(k);
+                if i == 0 {
+                    if n == 1 { expected.extend_from_slice(b"=999"); }
+                } else if i == n - 1 { expected.extend_from_slice(b"=999"); }
+                else if n > 1 && i == n / 2 { expected.extend_from_slice(br#"="v\"x\\y""#); }
+                else { expected.extend_from_slice(format!("={i}").as_bytes()); }
+            }
+            let enc = enc_with(expected.len() + 64, |s| encode_params(&entries, s));
+            assert_eq!(enc, expected, "encode_params mismatch for n={n}");
+            let mut wire = b"tok".to_vec();
+            for &(k, v) in &entries {
+                wire.push(b';'); wire.extend_from_slice(k); wire.push(b'=');
+                match v {
+                    BareItem::Integer(x) => wire.extend_from_slice(x.to_string().as_bytes()),
+                    BareItem::Boolean(true) => wire.extend_from_slice(b"?1"),
+                    BareItem::String(_) => wire.extend_from_slice(br#""v\"x\\y""#),
+                    _ => unreachable!(),
+                }
+            }
+            let parsed = parse_item(&wire).unwrap();
+            let penc = enc_with(expected.len() + 64, |s| parsed.params.encode(s));
+            assert_eq!(penc, expected, "Params::encode mismatch for n={n}");
+            let mut small = vec![0u8; expected.len().saturating_sub(1)];
+            let mut ssink = SliceSink::new(&mut small);
+            assert_eq!((encode_params(&entries, &mut ssink), ssink.is_empty()), (Err(SfvError::Overflow), true));
+            assert_eq!((parsed.params.encode(&mut ssink), ssink.is_empty()), (Err(SfvError::Overflow), true));
+            let mut bad_key = entries.clone();
+            bad_key.push((b"BadKey", BareItem::Integer(1)));
+            let mut buf = vec![0u8; expected.len() + 64];
+            let mut sink = SliceSink::new(&mut buf);
+            assert_eq!((encode_params(&bad_key, &mut sink), sink.is_empty()), (Err(SfvError::InvalidKey), true));
+            let mut bad_val = entries.clone();
+            bad_val.push((keys[n - 1].as_slice(), BareItem::Token(b"bad token")));
+            assert_eq!((encode_params(&bad_val, &mut sink), sink.is_empty()), (Err(SfvError::InvalidValue), true));
+        }
+    }
+
+    #[test]
     fn forwarded_quoted_extension_round_trip_no_double_escape() {
         let wire = br#"for=192.0.2.1;proto=https;ext="a\"b\\c""#; let el = ForwardedElement::parse(wire).unwrap();
         assert_eq!(el.extensions(), &[(b"ext".as_slice(), br#"a\"b\\c"#.as_slice())]);

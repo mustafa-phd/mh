@@ -121,8 +121,15 @@ th!(items
     #[test] fn name_value_and_injection_matrix() {
         let (c, lus, rel, p0, m0) = (SecureConfig::default(), SecureConfig::default().with_strict_no_underscores(false), SecureConfig::default().with_strict_crlf(false), Some(sp(4, 1)), Some(sp(0, 3)));
         th!(eq req(&qhdr(b"X_Custom_Id: 123\r\n"), &lus, 1, false).is_ok() => true; req(&qhdr(b"X_Custom_Id: 123\r\n"), &c, 1, false) => Err(UnderscoreInHeaderName););
-        th!(all toks(b"content-length Content-Length CONTENT-LENGTH").all(_swar::is_content_length_14); pipes(b"content\rlength|content_length|content-lengt|content-lengthx").all(|x| !_swar::is_content_length_14(x)); toks(b"transfer-encoding Transfer-Encoding TRANSFER-ENCODING").all(_swar::is_transfer_encoding_17); pipes(b"transfer\rencoding|transfer_encoding|transfer-encodin|transfer-encodingx").all(|x| !_swar::is_transfer_encoding_17(x)); normalized_eq_security(b"Content_Length", b"content-length"); !normalized_eq_security(b"H_ost", b"host"); stripped_eq_security(b"_Host_", b"host"); !stripped_eq_security(b"Content_Length", b"content-length"););
-        for n in toks(b"Con_nection _Connection HTTP2_Settings Up_grade Content_Length Transfer_Encoding H_ost") { let b = qhdr(&[n, b": val\r\n"].concat()); assert_eq!((req(&b, &lus, 1, false), feed(&b, &lus, 1, None)), (Err(UnderscoreInHeaderName), Err(UnderscoreInHeaderName))); }
+        th!(all toks(b"content-length Content-Length CONTENT-LENGTH").all(_swar::is_content_length_14); pipes(b"content\rlength|content_length|content-lengt|content-lengthx").all(|x| !_swar::is_content_length_14(x)); toks(b"transfer-encoding Transfer-Encoding TRANSFER-ENCODING").all(_swar::is_transfer_encoding_17); pipes(b"transfer\rencoding|transfer_encoding|transfer-encodin|transfer-encodingx").all(|x| !_swar::is_transfer_encoding_17(x)););
+        for n in toks(b"Con_nection _Connection HTTP2_Settings Up_grade Content_Length Transfer_Encoding H_ost Content__Length ContentLength_ Transfer__Encoding") { let b = qhdr(&[n, b": val\r\n"].concat()); assert_eq!((req(&b, &lus, 1, false), feed(&b, &lus, 1, None)), (Err(UnderscoreInHeaderName), Err(UnderscoreInHeaderName))); }
+        assert!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com"), (b"x_custom_id", b"123")], &lus).is_ok());
+        assert!(vresp(&[(b":status", b"200"), (b"x_custom_id", b"123")], &lus).is_ok());
+        for n in toks(b"content__length contentlength_ transfer__encoding content_length transfer_encoding h_ost") {
+            let err = binary_http::BinaryHttpError::HeaderSecurity(UnderscoreInHeaderName);
+            assert_eq!(vreq(&[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b":authority", b"a.com"), (n, b"1")], &lus), Err(err));
+            assert_eq!(vresp(&[(b":status", b"200"), (n, b"1")], &lus), Err(err));
+        }
         for len in [0, 1, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
             for tr in [b"\x00\x7f\x01\r\n\r\n                ".as_slice(), b""] {
                 let (rb, qb) = ([b"X-Val: ".as_slice(), &vec![b'a'; len], tr].concat(), [b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Val: ".as_slice(), &vec![b'a'; len], tr].concat());

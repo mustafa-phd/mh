@@ -5,9 +5,11 @@ use crate::{compact_items, doc_struct, impl_default, ByteSink, SinkOverflow};
 /// Zero-allocation RFC 9651 Structured Field Values parser and [`ByteSink`] serializer.
 pub mod sfv {
     use crate::{
-        _swar, auth::ct_b64_val, compact_items, doc_enum, ensure, impl_error_display, read_le_u64, scan_all_16, scan_clean_quoted, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_out8, write_i64_sink,
-        write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
+        _swar, auth::ct_b64_val, codec::fast_hash_slice, compact_items, doc_enum, ensure, impl_error_display, read_le_u64, scan_all_16, scan_clean_quoted, sink::write_atomic, split_byte_swar, swar_bad_alnum8, swar_out8,
+        write_i64_sink, write_u64_sink, ByteSink, SinkOverflow, TE_TOKEN_CHARS,
     };
+    #[cfg(feature = "alloc")]
+    use alloc::{vec, vec::Vec};
 
     const MAX_INT: i64 = 999_999_999_999_999;
 
@@ -250,22 +252,49 @@ pub mod sfv {
             if v != BareItem::Boolean(true) { out.try_push(b'=')?; write_bare_item(v, out)?; }
             Ok(())
         }
-        fn write_params<S: ByteSink + ?Sized>(params: &[(&[u8], BareItem<'_>)], out: &mut S) -> Result<(), SfvError> {
-            for (idx, &(k, _)) in params.iter().enumerate() {
-                ensure!(is_valid_key(k), SfvError::InvalidKey);
-                if params[..idx].iter().any(|&(pk, _)| pk == k) { continue; }
-                let v = params[idx..].iter().rev().find(|&&(pk, _)| pk == k).map_or(BareItem::Boolean(true), |&(_, pv)| pv);
-                write_param_kv(k, v, out)?;
+        #[cfg(feature = "alloc")] #[cold] #[inline(never)]
+        fn write_dedup_params_alloc<'a, const PARSED: bool, S: ByteSink + ?Sized>(inline: &[(&'a [u8], BareItem<'a>); 32], mut cur: (&'a [u8], BareItem<'a>), mut iter: impl Iterator<Item = (&'a [u8], BareItem<'a>)>, out: &mut S) -> Result<(), SfvError> {
+            let (mut entries, mut slots) = (Vec::with_capacity(64), vec![u32::MAX; 128]);
+            entries.extend_from_slice(inline);
+            let rehash = |e: &[(&[u8], BareItem<'_>)], s: &mut [u32]| { let m = s.len() - 1; for (i, &(k, _)) in e.iter().enumerate() { let mut p = (fast_hash_slice(k) as usize) & m; while s[p] != u32::MAX { p = (p + 1) & m; } s[p] = i as u32; } };
+            rehash(&entries, &mut slots);
+            loop {
+                let (k, v) = cur; if !PARSED { ensure!(is_valid_key(k), SfvError::InvalidKey); }
+                if (entries.len() + 1) * 2 > slots.len() { let n = slots.len() * 2; slots.clear(); slots.resize(n, u32::MAX); rehash(&entries, &mut slots); }
+                let (mask, mut p) = (slots.len() - 1, (fast_hash_slice(k) as usize) & (slots.len() - 1));
+                loop { let s = slots[p]; if s == u32::MAX { slots[p] = entries.len() as u32; entries.push((k, v)); break; } else if entries[s as usize].0 == k { entries[s as usize].1 = v; break; } p = (p + 1) & mask; }
+                let Some(next) = iter.next() else { break }; cur = next;
             }
-            Ok(())
+            for &(k, v) in &entries { write_param_kv(k, if PARSED { as_parsed_bare(v) } else { v }, out)?; } Ok(())
         }
-        fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> {
-            for (idx, (k, _)) in params.iter().enumerate() {
-                if params.iter().take(idx).any(|(pk, _)| pk == k) { continue; }
-                write_param_kv(k, as_parsed_bare(params.get(k).unwrap_or(BareItem::Boolean(true))), out)?;
+        #[cfg(not(feature = "alloc"))] #[cold] #[inline(never)]
+        fn write_dedup_params_nostd<'a, const PARSED: bool, S: ByteSink + ?Sized, I: Iterator<Item = (&'a [u8], BareItem<'a>)> + Clone>(orig: I, out: &mut S) -> Result<(), SfvError> {
+            for (idx, (k, _)) in orig.clone().enumerate() {
+                if !PARSED { ensure!(is_valid_key(k), SfvError::InvalidKey); } if orig.clone().take(idx).any(|(pk, _)| pk == k) { continue; }
+                let last = orig.clone().skip(idx).fold(BareItem::Boolean(true), |acc, (pk, pv)| if pk == k { pv } else { acc });
+                write_param_kv(k, if PARSED { as_parsed_bare(last) } else { last }, out)?;
+            } Ok(())
+        }
+        fn write_dedup_params<'a, const PARSED: bool, S: ByteSink + ?Sized, I: Iterator<Item = (&'a [u8], BareItem<'a>)> + Clone>(mut iter: I, out: &mut S) -> Result<(), SfvError> {
+            #[cfg(not(feature = "alloc"))] let orig = iter.clone();
+            let Some((k0, v0)) = iter.next() else { return Ok(()) }; if !PARSED { ensure!(is_valid_key(k0), SfvError::InvalidKey); }
+            let Some(mut cur) = iter.next() else { return write_param_kv(k0, if PARSED { as_parsed_bare(v0) } else { v0 }, out) };
+            let (mut entries, mut slots, mut len) = ([(b"".as_slice(), BareItem::Boolean(true)); 32], [u8::MAX; 64], 1usize);
+            entries[0] = (k0, v0); slots[(fast_hash_slice(k0) as usize) & 63] = 0;
+            loop {
+                let (k, v) = cur; if !PARSED { ensure!(is_valid_key(k), SfvError::InvalidKey); }
+                let mut p = (fast_hash_slice(k) as usize) & 63;
+                loop {
+                    let s = slots[p];
+                    if s == u8::MAX { if len == 32 { #[cfg(feature = "alloc")] return write_dedup_params_alloc::<PARSED, _>(&entries, (k, v), iter, out); #[cfg(not(feature = "alloc"))] return write_dedup_params_nostd::<PARSED, _, _>(orig, out); } slots[p] = len as u8; entries[len] = (k, v); len += 1; break; }
+                    if entries[s as usize].0 == k { entries[s as usize].1 = v; break; } p = (p + 1) & 63;
+                }
+                let Some(next) = iter.next() else { break }; cur = next;
             }
-            Ok(())
+            for &(k, v) in &entries[..len] { write_param_kv(k, if PARSED { as_parsed_bare(v) } else { v }, out)?; } Ok(())
         }
+        fn write_params<S: ByteSink + ?Sized>(params: &[(&[u8], BareItem<'_>)], out: &mut S) -> Result<(), SfvError> { write_dedup_params::<false, _, _>(params.iter().copied(), out) }
+        fn write_parsed_params<S: ByteSink + ?Sized>(params: Params<'_>, out: &mut S) -> Result<(), SfvError> { write_dedup_params::<true, _, _>(params.iter(), out) }
         fn write_inner_list_entries<S: ByteSink + ?Sized>(items: &[ItemEntry<'_>], params: &[ParamEntry<'_>], out: &mut S) -> Result<(), SfvError> {
             out.try_push(b'(')?;
             for (idx, &(bare, iparams)) in items.iter().enumerate() { if idx > 0 { out.try_push(b' ')?; } write_bare_item(bare, out)?; write_params(iparams, out)?; }
