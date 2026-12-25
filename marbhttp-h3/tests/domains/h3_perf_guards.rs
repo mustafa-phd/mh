@@ -1,7 +1,7 @@
 marbhttp_header_secure::compact_items! {
-use crate::{bidi, common, hdrs};
-use bidi::bidi_stream; use common::MockTransport as MemTransport; use hdrs::mk_hdrs as encode_headers_frame;
-use marbhttp_h3::{decode_varint, encode_capsule, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2};
+use crate::{bidi, common, frame, hdrs};
+use bidi::bidi_stream; use common::MockTransport as MemTransport; use frame::mk_frame; use hdrs::mk_hdrs as encode_headers_frame;
+use marbhttp_h3::{decode_varint, encode_capsule, encode_h3_frame, encode_prefixed_int, encode_quic_packet_header, encode_varint, encode_varint_vec, huffman_encode, parse_h3_frame, parse_quic_packet_header, validate_h3_request, validate_h3_trailers, varint_len, Capsule, CapsuleReader, H3Config, H3Connection, H3Error, H3ErrorCode, H3Event, H3Frame, H3Role, H3Setting, H3SettingId, H3TransportDriver, IndexingMode, QpackDecoder, QpackDecoderInstruction, QpackDynamicTable, QpackEncoder, QpackScratch, QuicPacketHeader, RequestMethod, SliceSink, TransportEvent, MAX_VARINT, QPACK_STATIC_TABLE, QUIC_VERSION_1, QUIC_VERSION_2};
 use marbhttp_header_secure::SecureConfig;
 const FORBIDDEN_TRAILERS_41: &str = "te age via date host vary range cookie expect pragma expires trailer upgrade warning if-match if-range location forwarded connection keep-alive set-cookie retry-after content-type max-forwards authorization cache-control content-range if-none-match content-length http2-settings content-encoding content-location proxy-connection www-authenticate if-modified-since transfer-encoding proxy-authenticate authentication-info if-unmodified-since proxy-authorization proxy-authentication-info";
 fn req_get(host: &'static [u8], path: &'static [u8]) -> [(&'static [u8], &'static [u8]); 4] { [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", host), (b":path", path)] }
@@ -304,5 +304,43 @@ fn encode_forced_huffman_authority_section(authority: &[u8]) -> Vec<u8> { let mu
     }
     let mut big = Vec::new(); encode_capsule(&Capsule::Datagram { payload: &[0xaa; 65] }, &mut big).unwrap();
     assert_eq!(CapsuleReader::new(64).feed(&big[..4], |_| {}), Err(H3Error::FrameTooLarge));
+}
+
+#[test] fn wave26d3_varint_boundaries_and_32_slot_stream_registry() {
+    // 1. Varint exact boundaries, overflow, BufferTooSmall, and short-slice truncation.
+    for (v, expected_len) in [(0u64, 1), (63, 1), (64, 2), (16_383, 2), (16_384, 4), (1_073_741_823, 4), (1_073_741_824, 8), (MAX_VARINT, 8)] {
+        assert_eq!(varint_len(v), Some(expected_len));
+        let mut buf = [0u8; 8];
+        let n = encode_varint(v, &mut buf).unwrap();
+        assert_eq!(n, expected_len);
+        assert_eq!(decode_varint(&buf[..n]).unwrap(), (v, n));
+        assert_eq!(decode_varint(&buf).unwrap(), (v, n));
+        if n > 1 { assert_eq!(decode_varint(&buf[..n - 1]), Err(H3Error::Incomplete)); }
+        assert_eq!(encode_varint(v, &mut buf[..n - 1]), Err(H3Error::BufferTooSmall));
+        let mut vbuf = Vec::new();
+        assert_eq!(encode_varint_vec(v, &mut vbuf).unwrap(), n);
+        assert_eq!(&vbuf[..], &buf[..n]);
+    }
+    assert_eq!((varint_len(MAX_VARINT + 1), encode_varint(MAX_VARINT + 1, &mut [0u8; 8]), decode_varint(&[])), (None, Err(H3Error::VarIntOverflow), Err(H3Error::Incomplete)));
+
+    // 2. 32-slot StreamRegistry: 32 concurrent streams, mod-32 collisions, mid-chain deletion, and overflow spill.
+    let mut conn = H3Connection::new_established(H3Config::new().with_max_concurrent_streams(64));
+    let (mut enc, mut fs) = (QpackEncoder::new(0, true), Vec::new());
+    enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"reg.example"), (b":path", b"/s"), (b"content-length", b"4")], &mut fs, None);
+    let hdr_wire = mk_frame(&H3Frame::Headers { encoded_field_section: &fs });
+    let data_wire = mk_frame(&H3Frame::Data { payload: b"1234" });
+    // Open 32 distinct streams (fills all 32 inline slots).
+    for i in 0..32u64 { conn.feed_request_frame(i * 4, &hdr_wire, false).unwrap(); }
+    assert_eq!(conn.active_stream_count(), 32);
+    // Open 5 more streams that collide on slot 0 (sid = 128, 256, 384, 512, 640 -> spills to overflow IntMap).
+    for k in 1..=5u64 { conn.feed_request_frame(k * 128, &hdr_wire, false).unwrap(); }
+    assert_eq!(conn.active_stream_count(), 37);
+    // Delete a mid-probe-chain stream (sid = 4, 128) and verify remaining collided streams still resolve and finish cleanly.
+    conn.reset_request_stream(4);
+    conn.reset_request_stream(128);
+    assert_eq!(conn.active_stream_count(), 35);
+    for i in 0..32u64 { if i != 1 { conn.feed_request_frame(i * 4, &data_wire, true).unwrap(); } }
+    for k in 2..=5u64 { conn.feed_request_frame(k * 128, &data_wire, true).unwrap(); }
+    assert_eq!(conn.active_stream_count(), 0);
 }
 }

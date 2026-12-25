@@ -66,7 +66,7 @@ fn decode_enc_and_bidi(enc_bytes: &[u8], bidi_bytes: &[u8], max_cap: usize) -> V
     assert_eq!(drv.flush_pending(&mut tr), Err(H3Error::ConnectionClosed)); assert_eq!((drv.buffered_stream_bytes(), drv.has_pending_writes()), (queued, true));
     tr.fail_bidi = false; tr.fail_bidi_stream_id = Some(0);
     assert_eq!(drv.flush_pending(&mut tr), Err(H3Error::StreamStopped));
-    assert_eq!((drv.has_pending_writes(), drv.connection().has_active_stream(0), drv.connection().stream_priority(0)), (false, false, H3Priority::DEFAULT));
+    assert_eq!((drv.has_pending_writes(), drv.connection().has_active_stream(0), drv.connection().stream_priority(0)), (false, true, H3Priority::DEFAULT));
     let (b4, fin4) = tr.bidi_bytes(4); assert!(fin4 && b4.windows(9).any(|w| w == b"resp-four"));
 }
 
@@ -138,5 +138,68 @@ fn decode_enc_and_bidi(enc_bytes: &[u8], bidi_bytes: &[u8], max_cap: usize) -> V
         }
     }
     lc.on_path_challenge().unwrap(); lc.on_path_response_migrated().unwrap(); assert_eq!(lc.migrations_completed(), 1);
+}
+
+#[test] fn wave26d3_server_stop_sending_half_close_and_decoder_flush() {
+    let (mut drv, mut tr) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new().with_qpack_max_table_capacity(4096))), GuardTransport { stall_bidi: true, ..Default::default() });
+    drv.set_local_qpack_decoder_stream(11);
+    let (mut enc, mut fs, mut enc_stream) = (QpackEncoder::new(4096, true), Vec::new(), Vec::new());
+    enc.encode_field_section(&[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"t.example"), (b":path", b"/half"), (b"x-custom", b"dyn-val")], &mut fs, Some(&mut enc_stream));
+    let mut uni_enc = vec![0x02]; uni_enc.extend_from_slice(&enc_stream);
+    drv.process_event(&mut tr, TransportEvent::UniStreamData { stream_id: 6, data: &uni_enc, fin: false }, |_, _| {}).unwrap();
+    let req_wire = mk_frame(H3Frame::Headers { encoded_field_section: &fs });
+    drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: false }, |_, _| {}).unwrap();
+    drv.send_response(&mut tr, 0, &[(b":status", b"200")], Some(b"queued-body"), true).unwrap();
+    assert!(drv.has_pending_writes());
+    // BidiStreamStopSending half-closes outbound only, keeping inbound readable half active.
+    drv.process_event(&mut tr, TransportEvent::BidiStreamStopSending { stream_id: 0, error_code: H3ErrorCode::RequestCancelled }, |_, _| {}).unwrap();
+    assert!(drv.connection().has_active_stream(0));
+    assert_eq!(drv.connection().stream_priority(0), H3Priority::DEFAULT);
+    // Subsequent inbound DATA on stream 0 still succeeds!
+    let data_wire = mk_frame(H3Frame::Data { payload: b"client-body" });
+    let mut got_data = false;
+    drv.process_event(&mut tr, TransportEvent::BidiStreamData { stream_id: 0, data: &data_wire, fin: true }, |ev, _| {
+        if let H3Event::Data { stream_id: 0, data, .. } = ev { assert_eq!(data, b"client-body"); got_data = true; }
+    }).unwrap();
+    assert!(got_data);
+    // QPACK decoder bytes were flushed to stream 11.
+    tr.stall_bidi = false;
+    let _ = drv.flush_pending(&mut tr);
+    assert!(tr.uni_bytes(11).len() >= 2);
+}
+
+#[test] fn wave26d3_push_cancellation_and_out_uni_stalled_dedup() {
+    let (mut cli, mut ctr) = (H3TransportDriver::new(H3Connection::new_client_established(H3Config::new())), GuardTransport::default());
+    cli.open_local_control_stream(&mut ctr, 2).unwrap();
+    cli.send_max_push_id(&mut ctr, 1200).unwrap();
+    // Server opens push stream 15 for push_id 5 (header only), then client cancels push_id 5.
+    let mut push_hdr = vec![0x01]; encode_varint_vec(5, &mut push_hdr).unwrap();
+    cli.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 15, data: &push_hdr, fin: false }, |_, _| {}).unwrap();
+    cli.send_cancel_push(&mut ctr, 5).unwrap();
+    assert!(ctr.stopped.iter().any(|&(sid, code)| sid == 15 && code == H3ErrorCode::RequestCancelled));
+    // Late frames on cancelled push stream 15 are ignored cleanly without error.
+    let late = mk_frame(H3Frame::Data { payload: b"late-bytes" });
+    cli.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 15, data: &late, fin: true }, |_, _| {}).unwrap();
+    // Late incoming push stream for already-cancelled push_id 7 immediately triggers stop_sending.
+    cli.send_cancel_push(&mut ctr, 7).unwrap();
+    let mut late_push = vec![0x01]; encode_varint_vec(7, &mut late_push).unwrap();
+    cli.process_event(&mut ctr, TransportEvent::UniStreamData { stream_id: 19, data: &late_push, fin: false }, |_, _| {}).unwrap();
+    assert!(ctr.stopped.iter().any(|&(sid, code)| sid == 19 && code == H3ErrorCode::RequestCancelled));
+    // Repeated stalled outbound uni flushes deduplicate cleanly without leaking.
+    let (mut srv, mut str_tr) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), GuardTransport::default());
+    srv.open_local_control_stream(&mut str_tr, 3).unwrap();
+    let mut cli_ctrl = vec![0x00]; cli_ctrl.extend_from_slice(&mk_settings(&[])); cli_ctrl.extend_from_slice(&mk_frame(H3Frame::MaxPushId { push_id: 20 }));
+    srv.process_event(&mut str_tr, TransportEvent::UniStreamData { stream_id: 2, data: &cli_ctrl, fin: false }, |_, _| {}).unwrap();
+    let (mut enc, mut fs) = (QpackEncoder::new(0, true), Vec::new());
+    enc.encode_field_section(&[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"t.example"), (b":path", b"/p")], &mut fs, None);
+    let req_wire = mk_frame(H3Frame::Headers { encoded_field_section: &fs });
+    srv.process_event(&mut str_tr, TransportEvent::BidiStreamData { stream_id: 0, data: &req_wire, fin: true }, |_, _| {}).unwrap();
+    srv.send_push_promise(&mut str_tr, 0, 1, &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"t.example"), (b":path", b"/asset")]).unwrap();
+    str_tr.stall_uni_id = Some(15);
+    srv.open_push_stream(&mut str_tr, 15, 1).unwrap();
+    for _ in 0..5 { assert_eq!(srv.flush_pending(&mut str_tr), Ok(0)); }
+    str_tr.stall_uni_id = None;
+    assert!(srv.flush_pending(&mut str_tr).unwrap() > 0);
+    assert!(!srv.has_pending_writes());
 }
 }

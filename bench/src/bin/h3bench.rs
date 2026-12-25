@@ -3,10 +3,11 @@ use bench::items;
 items! {
     use std::hint::black_box;
     use bench::{encode_kv_headers, export_manifest_payloads, run_proto_bin, TableRunner};
-    use marbhttp_h3::{decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QUIC_VERSION_1};
+    use marbhttp_h3::{decode_varint, encode_h3_frame, encode_quic_packet_header, encode_varint, parse_h3_frame, parse_quic_packet_header, validate_h3_request, H3Config, H3Connection, H3Event, H3Frame, H3FrameHeader, H3FrameType, H3TransportDriver, QpackDecoder, QpackEncoder, QpackScratch, QuicPacketHeader, QuicTransport, TransportEvent, QUIC_VERSION_1};
     use marbhttp_header_secure::SecureConfig;
     const STATIC_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":path", b"/"), (b"accept", b"*/*"), (b"accept-encoding", b"gzip, deflate, br"), (b"cache-control", b"no-cache")];
     const REQ_HEADERS: &[(&[u8], &[u8])] = &[(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/users/profile?include=roles&lang=en"), (b"content-type", b"application/json"), (b"content-length", b"64"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"accept", b"application/json"), (b"x-request-id", b"req-0192837465abcdef")];
+    const RESP_HEADERS: &[(&[u8], &[u8])] = &[(b":status", b"200"), (b"content-type", b"application/json"), (b"content-length", b"16")];
     const SECURE_REQ_12: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"api.example.com"), (b":path", b"/v1/orders/2026/summary?limit=50&currency=USD"), (b"accept", b"application/json"), (b"accept-encoding", b"gzip, deflate, br"), (b"accept-language", b"en-US,en;q=0.9"), (b"cache-control", b"no-cache"), (b"user-agent", b"marbhttp-h3-bench/0.1"), (b"origin", b"https://app.example.com"), (b"x-request-id", b"req-0192837465abcdef"), (b"x-forwarded-proto", b"https")];
     const DCID: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08";
     const SCID: &[u8] = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22";
@@ -34,17 +35,64 @@ items! {
         }
     }
     fn decode_varints(wire: &[u8]) -> (usize, usize) { let (mut pos, mut cnt, mut acc) = (0, 0, 0usize); while pos < wire.len() { let (v, n) = decode_varint(&wire[pos..]).unwrap(); pos += n; cnt += 1; acc = acc.wrapping_add(v as usize).wrapping_add(n); } (cnt, acc) }
-    struct H3StressRunner { conn: H3Connection, cfg: H3Config, reset_iters: usize, streams_per_iter: u64, iters: usize, next_sid: u64 }
+    struct H3StressRunner { conn: H3Connection, reset_iters: usize, streams_per_iter: u64, concurrent: bool, iters: usize, next_sid: u64 }
     impl H3StressRunner {
-        fn new(cfg: H3Config, reset_iters: usize, streams_per_iter: u64) -> Self { let min_s = (reset_iters as u64 * streams_per_iter) as u32; let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg }; Self { conn: H3Connection::new_established(cfg), cfg, reset_iters, streams_per_iter, iters: 0, next_sid: 0 } }
+        fn new(cfg: H3Config, reset_iters: usize, streams_per_iter: u64) -> Self { Self::with_mode(cfg, reset_iters, streams_per_iter, false) }
+        fn new_concurrent(cfg: H3Config, reset_iters: usize, streams_per_iter: u64) -> Self { Self::with_mode(cfg, reset_iters, streams_per_iter, true) }
+        fn with_mode(cfg: H3Config, reset_iters: usize, streams_per_iter: u64, concurrent: bool) -> Self { let min_s = streams_per_iter as u32; let cfg = if cfg.max_concurrent_streams < min_s { cfg.with_max_concurrent_streams(min_s) } else { cfg }; Self { conn: H3Connection::new_established(cfg), reset_iters, streams_per_iter, concurrent, iters: 0, next_sid: 0 } }
         fn step(&mut self, stream_wire: &[u8]) -> usize {
-            if self.iters >= self.reset_iters { (self.conn, self.iters, self.next_sid) = (H3Connection::new_established(self.cfg), 0, 0); }
+            if self.iters >= self.reset_iters { (self.iters, self.next_sid) = (0, 0); }
             let (base, mut acc) = (self.next_sid, 0usize); (self.next_sid, self.iters) = (self.next_sid + self.streams_per_iter * 4, self.iters + 1);
-            for i in 0..self.streams_per_iter {
-                let sid = base + i * 4; let (ev1, n1) = self.conn.feed_request_frame(sid, black_box(stream_wire), true).unwrap(); let (ev2, n2) = self.conn.feed_request_frame(sid, black_box(&stream_wire[n1..]), true).unwrap();
-                acc += match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() };
+            if !self.concurrent {
+                for i in 0..self.streams_per_iter {
+                    let sid = base + i * 4;
+                    let (ev1, n1) = self.conn.feed_request_frame(sid, black_box(stream_wire), true).unwrap();
+                    let (ev2, n2) = self.conn.feed_request_frame(sid, black_box(&stream_wire[n1..]), true).unwrap();
+                    acc += match (ev1, ev2) { (H3Event::RequestHeaders { head, .. }, H3Event::Data { data, .. }) => n1 + n2 + head.header_count + data.len(), _ => unreachable!() };
+                }
+                return acc;
+            }
+            let mut n1s = [0usize; 32];
+            for (i, n1_slot) in n1s.iter_mut().enumerate().take(self.streams_per_iter as usize) {
+                let sid = base + (i as u64) * 4;
+                let (ev1, n1) = self.conn.feed_request_frame(sid, black_box(stream_wire), false).unwrap();
+                *n1_slot = n1;
+                acc += match ev1 { H3Event::RequestHeaders { head, .. } => n1 + head.header_count, _ => unreachable!() };
+            }
+            for (i, &n1) in n1s.iter().enumerate().take(self.streams_per_iter as usize) {
+                let sid = base + (i as u64) * 4;
+                let (ev2, n2) = self.conn.feed_request_frame(sid, black_box(&stream_wire[n1..]), true).unwrap();
+                acc += match ev2 { H3Event::Data { data, .. } => n2 + data.len(), _ => unreachable!() };
             }
             acc
+        }
+    }
+    struct BenchTransport { written: usize }
+    impl QuicTransport for BenchTransport {
+        type Error = ();
+        fn send_uni_stream(&mut self, _stream_id: u64, data: &[u8]) -> Result<usize, ()> { self.written = self.written.wrapping_add(data.len()); Ok(data.len()) }
+        fn send_bidi_stream(&mut self, _stream_id: u64, data: &[u8], _fin: bool) -> Result<usize, ()> { self.written = self.written.wrapping_add(data.len()); Ok(data.len()) }
+        fn reset_stream(&mut self, _stream_id: u64, _error_code: marbhttp_h3::H3ErrorCode) -> Result<(), ()> { Ok(()) }
+        fn stop_sending(&mut self, _stream_id: u64, _error_code: marbhttp_h3::H3ErrorCode) -> Result<(), ()> { Ok(()) }
+        fn close_connection(&mut self, _error_code: marbhttp_h3::H3ErrorCode, _reason: &[u8]) -> Result<(), ()> { Ok(()) }
+    }
+    struct DriverBenchRunner { drv: H3TransportDriver, transport: BenchTransport, next_sid: u64, resp_body: [u8; 16] }
+    impl DriverBenchRunner {
+        fn new() -> Self {
+            let (mut drv, mut transport) = (H3TransportDriver::new(H3Connection::new_established(H3Config::new())), BenchTransport { written: 0 });
+            drv.open_local_control_stream(&mut transport, 3).unwrap();
+            Self { drv, transport, next_sid: 0, resp_body: [b'r'; 16] }
+        }
+        fn step(&mut self, stream_wire: &[u8]) -> usize {
+            let sid = self.next_sid; self.next_sid += 4;
+            let mut acc = 0usize;
+            self.drv.process_event(&mut self.transport, TransportEvent::BidiStreamData { stream_id: sid, data: black_box(stream_wire), fin: true }, |ev, _conn| match ev {
+                H3Event::RequestHeaders { head, .. } => acc += head.header_count,
+                H3Event::Data { data, .. } => acc += data.len(),
+                _ => {}
+            }).unwrap();
+            let sent = self.drv.send_response(&mut self.transport, sid, black_box(RESP_HEADERS), Some(black_box(&self.resp_body)), true).unwrap();
+            acc + sent
         }
     }
     fn demux_h3_frame_stream(wire: &[u8]) -> usize { let (mut pos, mut acc) = (0, 0usize); while pos < wire.len() { let (f, c) = parse_h3_frame(&wire[pos..], 65_536).unwrap(); pos += c; acc += match f { H3Frame::Data { payload } => payload.len(), H3Frame::Headers { encoded_field_section } => encoded_field_section.len(), H3Frame::Unknown { frame_type, payload } => (frame_type as usize) + payload.len(), _ => unreachable!() }; } pos + acc }
@@ -58,6 +106,8 @@ items! {
         let mut conn = H3Connection::new_established(H3Config::new()); let (ev1, n1) = conn.feed_request_frame(0, &p.stream_wire, true).unwrap(); let (ev2, n2) = conn.feed_request_frame(0, &p.stream_wire[n1..], true).unwrap();
         assert!(n1 + n2 == p.stream_wire.len() && matches!(ev1, H3Event::RequestHeaders { .. }) && matches!(ev2, H3Event::Data { data, .. } if data.len() == 64));
         assert_eq!(H3StressRunner::new(H3Config::new(), STRESS_RESET_ITERS, 8).step(&p.stream_wire), 8 * (p.stream_wire.len() + REQ_HEADERS.len() + 64));
+        assert_eq!(H3StressRunner::new_concurrent(H3Config::new(), STRESS_RESET_ITERS, 32).step(&p.stream_wire), 32 * (p.stream_wire.len() + REQ_HEADERS.len() + 64));
+        assert!(DriverBenchRunner::new().step(&p.stream_wire) > REQ_HEADERS.len() + 64 + 16);
     }
     fn run_all(r: &mut TableRunner, p: &H3Payloads) {
         r.banner("marbhttp-h3 benchmark (zero external runtime deps, #![forbid(unsafe_code)])", 98);
@@ -83,9 +133,11 @@ items! {
         enc_dyn.encode_field_section(REQ_HEADERS, &mut enc_out, Some(&mut enc_dyn_stream));
         r.run("qpack_encode_warm_dyn", "qpack encode (warm dynamic table)", p.req_headers_kv.len(), 1, || { enc_out.clear(); enc_dyn_stream.clear(); enc_dyn.encode_field_section(black_box(REQ_HEADERS), &mut enc_out, Some(&mut enc_dyn_stream)); black_box(enc_out.as_slice()).len() + black_box(enc_dyn_stream.as_slice()).len() });
         r.run("qpack_validate", "qpack + marbhttp-header-secure validate", p.lit_block.len(), 1, || { dec_lit.decode_field_section(black_box(&p.lit_block), &mut scratch, 65_536).unwrap(); let h = validate_h3_request(&scratch, &sec_cfg).unwrap(); h.header_count + h.content_length.unwrap_or(0) as usize });
-        let (mut e2e_runner, mut stress_runner) = (H3StressRunner::new(H3Config::new(), 256, 1), H3StressRunner::new(H3Config::new(), STRESS_RESET_ITERS, 8));
+        let (mut e2e_runner, mut stress_runner, mut stress_runner_32, mut driver_runner) = (H3StressRunner::new(H3Config::new(), 256, 1), H3StressRunner::new(H3Config::new(), STRESS_RESET_ITERS, 8), H3StressRunner::new_concurrent(H3Config::new(), STRESS_RESET_ITERS, 32), DriverBenchRunner::new());
         r.run("e2e_h3_conn", "e2e 1-RTT H3Connection (HDR+QPACK+sec+DATA)", p.stream_wire.len(), 1, || e2e_runner.step(&p.stream_wire));
         r.run("h3_stress_multistream", "stress 8-stream H3Connection", p.stream_wire.len() * 8, 1, || stress_runner.step(&p.stream_wire));
+        r.run("h3_stress_multistream_32", "stress 32-stream H3Connection", p.stream_wire.len() * 32, 1, || stress_runner_32.step(&p.stream_wire));
+        r.run("h3_driver_e2e", "e2e H3TransportDriver (poll+resp+flush)", p.stream_wire.len() + 16, 1, || driver_runner.step(&p.stream_wire));
     }
     fn export_h3_payloads(dir: &std::path::Path, p: &H3Payloads) -> Result<(), String> {
         export_manifest_payloads(dir, &[("h3-validate", "marb-h3-qpack-req-secure", "h3_qpack_req_secure.bin", &p.secure_12_block, None, SECURE_REQ_12.len()), ("h3", "qpack_req_secure_raw", "h3_qpack_req_secure_raw.bin", &p.secure_12_block, None, SECURE_REQ_12.len()), ("h3", "qpack_static", "h3_qpack_static.bin", &p.static_block, None, STATIC_HEADERS.len()), ("h3", "qpack_literal_huffman", "h3_qpack_literal_huffman.bin", &p.lit_block, None, REQ_HEADERS.len()), ("h3", "qpack_warm_dyn", "h3_qpack_warm_dyn.bin", &p.dyn_block, Some(&p.enc_stream), REQ_HEADERS.len()), ("h3-validate", "qpack_validate", "h3_qpack_validate.bin", &p.lit_block, None, REQ_HEADERS.len()), ("h3-encode", "qpack_encode_literal_huffman", "h3_qpack_encode_lit.bin", &p.req_headers_kv, None, REQ_HEADERS.len()), ("h3-encode", "qpack_encode_warm_dyn", "h3_qpack_encode_dyn.bin", &p.req_headers_kv, Some(&p.req_headers_kv), REQ_HEADERS.len()), ("h3-frame", "marb-h3-frame-data-large", "h3_frame_data_large.bin", &p.frame_data_large_wire, None, 7), ("h3-frame", "h3_frame_header_decode", "h3_frame_header.bin", &p.fh_wire, None, 1), ("h3-conn", "e2e_h3_conn", "h3_e2e_conn.bin", &p.stream_wire, None, 2), ("quic", "quic_varint_decode", "quic_varint.bin", &p.vi_wire, None, QUIC_VARINTS.len()), ("quic", "quic_initial_header_decode", "quic_initial_hdr.bin", &p.init_wire, None, 1), ("quic", "quic_short_header_decode", "quic_short_hdr.bin", &p.short_wire, None, 1)])
@@ -115,7 +167,7 @@ mod tests {
         #[test] fn h3bench_records_required_keys_tsv_and_baseline_gate() {
             let (p, mut r) = (H3Payloads::build(), TableRunner::new("h3bench", false, 46, Duration::ZERO, Duration::from_micros(100), 1, 1));
             run_all(&mut r, &p);
-            bench::assert_bench_report_contract(&r.report, "h3bench", &["marb-h3-qpack-req-secure", "qpack_req_secure_raw", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream"]);
+            bench::assert_bench_report_contract(&r.report, "h3bench", &["marb-h3-qpack-req-secure", "qpack_req_secure_raw", "marb-h3-frame-data-large", "quic_varint_decode", "quic_varint_encode", "quic_initial_header_decode", "quic_initial_header_encode", "quic_short_header_decode", "quic_short_header_encode", "h3_frame_header_decode", "h3_frame_header_encode", "qpack_static", "qpack_literal_huffman", "qpack_warm_dyn", "qpack_encode_literal_huffman", "qpack_encode_warm_dyn", "qpack_validate", "e2e_h3_conn", "h3_stress_multistream", "h3_stress_multistream_32", "h3_driver_e2e"]);
             for (k, exp) in [("quic_initial_header_decode", 26), ("quic_initial_header_encode", 26), ("quic_short_header_decode", 9), ("quic_short_header_encode", 9)] { assert_eq!(r.report.results.iter().find(|e| e.key == k).unwrap().payload_bytes, exp, "unexpected payload_bytes for {k}"); }
             let tsv = bench::format_tsv_simple(&r.report); let lines: Vec<&str> = tsv.lines().collect();
             assert_eq!((lines[0], lines.len()), ("workload\tns_per_op\tgibs", r.report.results.len() + 1));

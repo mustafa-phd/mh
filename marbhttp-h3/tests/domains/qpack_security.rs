@@ -136,4 +136,88 @@ fn build_dyn_trailer_block(post_base: bool, header_val: &[u8]) -> Vec<u8> { let 
         assert_eq!((sc.is_never_indexed(0), sc.is_never_indexed(1), sc.is_never_indexed(2)), (true, true, false));
     }
 }
+
+#[test] fn wave26d3_p0_qpack_decoder_cache_confusion_and_65535_oob() {
+    let (mut enc, mut dec, mut sc) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 16), QpackScratch::new());
+    let mut enc_stream = Vec::new();
+    let d1_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"a.example"), (b":path", b"/one"), (b"x-tenant", b"tenant-alpha")];
+    let mut d1_wire = Vec::new();
+    enc.encode_field_section(d1_hdrs, &mut d1_wire, Some(&mut enc_stream));
+    let long_val = vec![b'b'; 160];
+    let d2_hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"b.example"), (b":path", b"/two"), (b"x-tenant", b"tenant-beta"), (b"authorization", long_val.as_slice())];
+    let mut d2_wire = Vec::new();
+    enc.encode_field_section(&d2_hdrs, &mut d2_wire, Some(&mut enc_stream));
+    assert!(d2_wire.len() > 128, "d2 must exceed DYN_CACHE_WIRE_MAX (128)");
+    dec.feed_encoder_stream(&enc_stream).unwrap();
+
+    // 1. D1 -> D2 (>128B) -> D1 must return D1's headers, never D2's!
+    dec.decode_field_section(&d1_wire, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), d1_hdrs);
+    dec.decode_field_section(&d2_wire, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), d2_hdrs);
+    dec.decode_field_section(&d1_wire, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), d1_hdrs);
+
+    // 2. D1 -> short static -> D1 must return D1's headers!
+    let short_static = [0x00u8, 0x00, 0xd1, 0xd7, 0xc1];
+    dec.decode_field_section(&short_static, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.len(), 3);
+    dec.decode_field_section(&d1_wire, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), d1_hdrs);
+
+    // 3. Oversize static-literal (>256B, setting INVALID_WIRE_LEN = 65535) followed by a 65535-byte body must not panic!
+    let mut big_val = vec![b'x'; 300];
+    let mut enc0 = QpackEncoder::new(0, false);
+    let mut over_wire = Vec::new();
+    enc0.encode_field_section(&[(b"x-big", big_val.as_slice())], &mut over_wire, None);
+    assert!(over_wire.len() > 260);
+    dec.decode_field_section(&over_wire, &mut sc, 65_536).unwrap();
+    let mut bomb = vec![0x00u8, 0x00];
+    bomb.resize(2 + usize::from(u16::MAX), 0xd1);
+    let res = dec.decode_field_section(&bomb, &mut sc, 65_536);
+    assert_eq!(res, Err(H3Error::FieldSectionTooLarge));
+    big_val.clear();
+}
+
+#[test] fn wave26d3_qpack_encoder_mutated_buffer_partial_miss_and_dyn_max_val() {
+    // 1. Mutated-in-place header slice never gets a false cache hit (static-only and warm dynamic).
+    for cap in [0usize, 4096] {
+        let (mut enc, mut dec, mut sc) = (QpackEncoder::new(cap, true), QpackDecoder::new(cap, 16), QpackScratch::new());
+        let mut val_buf = *b"req-0192837465abcdef";
+        let (mut fs1, mut fs2, mut enc_s) = (Vec::new(), Vec::new(), Vec::new());
+        let h1: [(&[u8], &[u8]); 4] = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b"x-id", &val_buf)];
+        enc.encode_field_section(&h1, &mut fs1, (cap > 0).then_some(&mut enc_s));
+        if cap > 0 { dec.feed_encoder_stream(&enc_s).unwrap(); enc_s.clear(); }
+        // Warm cache once more, then mutate val_buf in place!
+        fs1.clear();
+        enc.encode_field_section(&h1, &mut fs1, (cap > 0).then_some(&mut enc_s));
+        val_buf[19] = b'Z';
+        let h2: [(&[u8], &[u8]); 4] = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"ex.com"), (b"x-id", &val_buf)];
+        enc.encode_field_section(&h2, &mut fs2, (cap > 0).then_some(&mut enc_s));
+        if cap > 0 && !enc_s.is_empty() { dec.feed_encoder_stream(&enc_s).unwrap(); }
+        dec.decode_field_section(&fs2, &mut sc, 65_536).unwrap();
+        assert_eq!(sc.get(3), Some((b"x-id".as_slice(), val_buf.as_slice())));
+    }
+
+    // 2. Resumable partial-miss warm dynamic encode (warm prefix + new trailing header).
+    let (mut enc, mut dec, mut sc, mut enc_s, mut fs) = (QpackEncoder::new(4096, true), QpackDecoder::new(4096, 16), QpackScratch::new(), Vec::new(), Vec::new());
+    let base_hdrs: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/api"), (b"x-warm", b"yes")];
+    enc.encode_field_section(base_hdrs, &mut fs, Some(&mut enc_s));
+    dec.feed_encoder_stream(&enc_s).unwrap(); enc_s.clear(); fs.clear();
+    let mixed: &[(&[u8], &[u8])] = &[(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"warm.example"), (b":path", b"/api"), (b"x-warm", b"yes"), (b"x-fresh", b"brand-new")];
+    enc.encode_field_section(mixed, &mut fs, Some(&mut enc_s));
+    dec.feed_encoder_stream(&enc_s).unwrap();
+    dec.decode_field_section(&fs, &mut sc, 65_536).unwrap();
+    assert_eq!(sc.iter().collect::<Vec<_>>(), mixed);
+
+    // 3. Dynamic :method / :scheme must respect SecureConfig::max_value via unified FastReqAcc.
+    let (mut dec2, mut enc2, mut enc_s2, mut fs2, mut sc2) = (QpackDecoder::new(4096, 16), QpackEncoder::new(4096, true), Vec::new(), Vec::new(), QpackScratch::new());
+    let req: &[(&[u8], &[u8])] = &[(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":authority", b"a.b"), (b":path", b"/")];
+    enc2.encode_field_section(req, &mut fs2, Some(&mut enc_s2));
+    dec2.feed_encoder_stream(&enc_s2).unwrap();
+    dec2.decode_field_section(&fs2, &mut sc2, 65_536).unwrap();
+    let mut cfg = marbhttp_header_secure::SecureConfig::new();
+    cfg.max_value = 6; // "OPTIONS" is 7 bytes -> must be rejected!
+    assert!(validate_h3_request(&sc2, &cfg).is_err());
+}
 }
