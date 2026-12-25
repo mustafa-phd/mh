@@ -15,10 +15,7 @@ compact_items! {
         #[inline(always)] fn get(&self, key: u32) -> Option<u32> { if self.len == 0 { return None; } let (slots, mask) = (self.slots.as_slice(), self.slots.len() - 1); let mut i = Self::bucket(key, self.seed, mask); loop { let (k, v) = slots[i]; if k == key { return Some(v); } else if k == 0 { return None; } i = (i + 1) & mask; } }
         #[cold] #[inline(never)] fn grow(&mut self) { if self.seed == 0 { self.seed = next_seed32(); } let new_cap = (self.slots.len() * 2).max(64); let (mut next, mask, seed) = (vec![(0u32, 0u32); new_cap], new_cap - 1, self.seed); for &(k, v) in &self.slots { if k != 0 { let mut i = Self::bucket(k, seed, mask); while next[i].0 != 0 { i = (i + 1) & mask; } next[i] = (k, v); } } self.slots = next; }
         #[inline] fn insert(&mut self, key: u32, val: u32) { if (self.len as usize + 1) * 4 >= self.slots.len() * 3 { self.grow(); } let mask = self.slots.len() - 1; let mut i = Self::bucket(key, self.seed, mask); loop { let k = self.slots[i].0; if k == 0 { self.slots[i] = (key, val); self.len += 1; return; } else if k == key { self.slots[i].1 = val; return; } i = (i + 1) & mask; } }
-        #[inline] fn remove(&mut self, key: u32) -> Option<u32> {
-            if self.len == 0 { return None; } let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.seed, self.slots.len() - 1));
-            loop { let (k, v) = self.slots[i]; if k == 0 { return None; } else if k == key { self.len -= 1; let (mut hole, mut j) = (i, (i + 1) & mask); loop { let (nk, nv) = self.slots[j]; if nk == 0 { self.slots[hole] = (0, 0); return Some(v); } let ideal = Self::bucket(nk, self.seed, mask); if (hole.wrapping_sub(ideal) & mask) < (j.wrapping_sub(ideal) & mask) { self.slots[hole] = (nk, nv); hole = j; } j = (j + 1) & mask; } } i = (i + 1) & mask; }
-        }
+        #[inline] fn remove(&mut self, key: u32) -> Option<u32> { if self.len == 0 { return None; } let (mask, mut i) = (self.slots.len() - 1, Self::bucket(key, self.seed, self.slots.len() - 1)); loop { let (k, v) = self.slots[i]; if k == 0 { return None; } else if k == key { self.len -= 1; let (mut hole, mut j) = (i, (i + 1) & mask); loop { let (nk, nv) = self.slots[j]; if nk == 0 { self.slots[hole] = (0, 0); return Some(v); } let ideal = Self::bucket(nk, self.seed, mask); if (hole.wrapping_sub(ideal) & mask) < (j.wrapping_sub(ideal) & mask) { self.slots[hole] = (nk, nv); hole = j; } j = (j + 1) & mask; } } i = (i + 1) & mask; } }
     }
     #[derive(Clone, Copy, Debug)] struct SchedNode { sid: u32, link: IntrusiveLink<u32>, urgency: u8 }
     /// Bounded O(1) RFC 9218 §9 priority scheduler using a reusable slab, intrusive urgency buckets (`0..=7`), and a non-empty bitmask.
@@ -38,8 +35,7 @@ compact_items! {
             if let Some(slot) = self.index.get(stream_id) { let old_u = self.nodes[slot as usize].urgency; if old_u != u { self.unlink_node(slot, old_u as usize); self.nodes[slot as usize].urgency = u; self.link_tail(slot, u as usize); } return; }
             let node = SchedNode { sid: stream_id, link: IntrusiveLink::EMPTY, urgency: u };
             let slot = if self.free_head != SLOT_NONE { let s = self.free_head; self.free_head = self.nodes[s as usize].link.next; self.nodes[s as usize] = node; s } else { let s = self.nodes.len() as u32; self.nodes.push(node); s };
-            self.index.insert(stream_id, slot); self.link_tail(slot, u as usize);
-        }
+            self.index.insert(stream_id, slot); self.link_tail(slot, u as usize); }
         /// Removes `stream_id` in O(1) with immediate intrusive unlinking and slab slot reuse.
         #[inline] pub fn remove(&mut self, stream_id: u32) { let Some(slot) = self.index.remove(stream_id) else { return }; let u = self.nodes[slot as usize].urgency as usize; self.unlink_node(slot, u); self.free_node(slot); }
         /// Updates `stream_id`'s bucket when its RFC 9218 [`StreamPriority`] changes in O(1).
@@ -57,10 +53,7 @@ compact_items! {
                     if conn.stream_send_window(sid).is_some_and(|w| w <= 0) { if at_stop { break; } cur = next; continue; }
                     if !requeue_if_incremental { self.unlink_node(c, u); self.free_node(c); self.index.remove(sid); } else if prio.incremental && self.buckets.tail(u) != Some(c) { self.unlink_node(c, u); self.link_tail(c, u); }
                     return Some(sid);
-                }
-                if !jumped { mask &= !(1u8 << u); }
-            } None
-        }
+                } if !jumped { mask &= !(1u8 << u); } } None }
     }
     pub(crate) const QUEUE_WRITABLE: usize = 0; pub(crate) const QUEUE_READY: usize = 1;
     const FLAG_HAS_CL: u16 = 1 << 0; const FLAG_HEADERS_RECV: u16 = 1 << 1; const FLAG_LOCAL_HDRS_SENT: u16 = 1 << 2; const FLAG_METHOD_SHIFT: u16 = 3;
@@ -68,22 +61,15 @@ compact_items! {
     const LINKED_FLAGS: [u16; 2] = [FLAG_WRITABLE_LINKED, FLAG_READY_LINKED];
     #[inline(always)] const fn pack_method(m: RequestMethod) -> u16 { match m { RequestMethod::Other => 0, RequestMethod::Head => 1, RequestMethod::Connect => 2 } }
     #[inline(always)] const fn unpack_method(f: u16) -> RequestMethod { match (f >> FLAG_METHOD_SHIFT) & 3 { 1 => RequestMethod::Head, 2 => RequestMethod::Connect, _ => RequestMethod::Other } }
-    #[derive(Clone, Copy, Debug)] pub(crate) struct StreamEntry {
-        pub(crate) sid: u32, pub(crate) recv_window: i32, pub(crate) send_window: i32, pub(crate) pending_release: u32,
-        pub(crate) links: [IntrusiveLink<u32>; 2], pub(crate) body_expected: u64, pub(crate) body_received: u64, pub(crate) out_body_expected: u64, pub(crate) out_body_sent: u64,
-        pub(crate) informational_count: u16, pub(crate) flags: u16, pub(crate) priority: StreamPriority, pub(crate) state: StreamState,
-    }
-    #[derive(Clone, Copy, Debug)] pub(crate) struct StreamInit {
-        pub(crate) state: StreamState, pub(crate) expected: Option<u64>, pub(crate) out_expected: Option<u64>, pub(crate) headers_received: bool, pub(crate) local_headers_sent: bool, pub(crate) method: RequestMethod, pub(crate) priority: StreamPriority,
-    }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct StreamEntry { pub(crate) sid: u32, pub(crate) recv_window: i32, pub(crate) send_window: i32, pub(crate) pending_release: u32, pub(crate) links: [IntrusiveLink<u32>; 2], pub(crate) body_expected: u64, pub(crate) body_received: u64, pub(crate) out_body_expected: u64, pub(crate) out_body_sent: u64, pub(crate) informational_count: u16, pub(crate) flags: u16, pub(crate) priority: StreamPriority, pub(crate) state: StreamState }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct StreamInit { pub(crate) state: StreamState, pub(crate) expected: Option<u64>, pub(crate) out_expected: Option<u64>, pub(crate) headers_received: bool, pub(crate) local_headers_sent: bool, pub(crate) method: RequestMethod, pub(crate) priority: StreamPriority }
     impl StreamEntry {
         pub(crate) const EMPTY: Self = Self { sid: 0, recv_window: 0, send_window: 0, pending_release: 0, informational_count: 0, links: [IntrusiveLink::EMPTY; 2], body_expected: 0, body_received: 0, out_body_expected: 0, out_body_sent: 0, priority: StreamPriority::DEFAULT, state: StreamState::Idle, flags: 0 };
         #[inline(always)] pub(crate) fn new(sid: u32, recv_window: u32, send_window: u32, max_body: u64, init: StreamInit) -> Result<Self, H2Error> {
             let (body_expected, has_cl) = match init.expected { Some(cl) => { ensure!(cl <= max_body, H2Error::BodyTooLarge); (cl, FLAG_HAS_CL) } None => (0, 0) };
             let (out_body_expected, has_out_cl) = match init.out_expected { Some(cl) => (cl, FLAG_HAS_OUT_CL), None => (0, 0) };
             let flags = has_cl | has_out_cl | if init.headers_received { FLAG_HEADERS_RECV } else { 0 } | if init.local_headers_sent { FLAG_LOCAL_HDRS_SENT } else { 0 } | (pack_method(init.method) << FLAG_METHOD_SHIFT);
-            Ok(Self { sid, recv_window: recv_window as i32, send_window: send_window as i32, pending_release: 0, informational_count: 0, links: [IntrusiveLink::EMPTY; 2], body_expected, body_received: 0, out_body_expected, out_body_sent: 0, priority: init.priority, state: init.state, flags })
-        }
+            Ok(Self { sid, recv_window: recv_window as i32, send_window: send_window as i32, pending_release: 0, informational_count: 0, links: [IntrusiveLink::EMPTY; 2], body_expected, body_received: 0, out_body_expected, out_body_sent: 0, priority: init.priority, state: init.state, flags }) }
         #[inline(always)] pub(crate) const fn is_writable(&self) -> bool { self.sid != 0 && self.send_window > 0 && matches!(self.state, StreamState::Open | StreamState::HalfClosedRemote) }
         #[inline(always)] pub(crate) const fn is_data_ready(&self) -> bool { (self.flags & FLAG_DATA_READY) != 0 }
         #[inline(always)] pub(crate) const fn is_linked(&self, q: usize) -> bool { (self.flags & LINKED_FLAGS[q]) != 0 }
@@ -108,21 +94,16 @@ compact_items! {
         #[inline(always)] pub(crate) const fn is_empty(&self) -> bool { self.inline_mask == 0 && self.overflow.is_empty() }
         #[inline(always)] pub(crate) const fn inline_mask(&self) -> u8 { self.inline_mask }
         #[inline(always)] pub(crate) fn overflow_slice(&self) -> &[StreamEntry] { &self.overflow }
-        #[inline(always)] pub(crate) fn slot_of_nonzero(&self, sid: u32) -> Option<u32> { if sid == self.last_sid { return Some(self.last_slot); } let s = inline_slot(sid); if self.inline[s].sid == sid { Some(s as u32) } else { self.index.get(sid) } }
+        #[inline(always)] pub(crate) fn slot_of_nonzero(&self, sid: u32) -> Option<u32> { let s = inline_slot(sid); if self.inline[s].sid == sid { Some(s as u32) } else if sid == self.last_sid { Some(self.last_slot) } else { self.index.get(sid) } }
         #[inline(always)] pub(crate) fn slot_of(&self, sid: u32) -> Option<u32> { if sid == 0 { None } else { self.slot_of_nonzero(sid) } }
         #[inline(always)] pub(crate) fn get_slot(&self, slot: u32) -> &StreamEntry { let i = slot as usize; if i < INLINE_SLOTS { &self.inline[i] } else { &self.overflow[i - INLINE_SLOTS] } }
         #[inline(always)] pub(crate) fn get_slot_mut(&mut self, slot: u32) -> &mut StreamEntry { let i = slot as usize; if i < INLINE_SLOTS { &mut self.inline[i] } else { &mut self.overflow[i - INLINE_SLOTS] } }
-        #[inline(always)] pub(crate) fn get(&self, sid: u32) -> Option<&StreamEntry> { if sid == 0 { return None; } else if sid == self.last_sid { return Some(self.get_slot(self.last_slot)); } let s = inline_slot(sid); if self.inline[s].sid == sid { Some(&self.inline[s]) } else { self.index.get(sid).map(|sl| &self.overflow[(sl as usize) - INLINE_SLOTS]) } }
-        #[inline(always)] pub(crate) fn get_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> { if sid == 0 { return None; } else if sid == self.last_sid { return Some(self.get_slot_mut(self.last_slot)); } let s = inline_slot(sid); if self.inline[s].sid == sid { Some(&mut self.inline[s]) } else { self.index.get(sid).map(|sl| &mut self.overflow[(sl as usize) - INLINE_SLOTS]) } }
+        #[inline(always)] pub(crate) fn get(&self, sid: u32) -> Option<&StreamEntry> { if sid == 0 { return None; } let s = inline_slot(sid); if self.inline[s].sid == sid { Some(&self.inline[s]) } else if sid == self.last_sid { Some(self.get_slot(self.last_slot)) } else { self.index.get(sid).map(|sl| &self.overflow[(sl as usize) - INLINE_SLOTS]) } }
+        #[inline(always)] pub(crate) fn get_mut(&mut self, sid: u32) -> Option<&mut StreamEntry> { if sid == 0 { return None; } let s = inline_slot(sid); if self.inline[s].sid == sid { Some(&mut self.inline[s]) } else if sid == self.last_sid { Some(self.get_slot_mut(self.last_slot)) } else { self.index.get(sid).map(|sl| &mut self.overflow[(sl as usize) - INLINE_SLOTS]) } }
         #[inline(always)] pub(crate) fn insert_slot(&mut self, sid: u32, entry: StreamEntry) -> u32 { let s = inline_slot(sid); let slot = if self.inline[s].sid == 0 || self.inline[s].sid == sid { self.inline_mask |= 1u8 << s; self.inline[s] = entry; s as u32 } else { self.insert_overflow(sid, entry) }; (self.last_sid, self.last_slot) = (sid, slot); slot }
-        #[inline] fn insert_overflow(&mut self, sid: u32, entry: StreamEntry) -> u32 { if self.overflow.is_empty() { self.overflow.reserve(64); } let slot = (INLINE_SLOTS + self.overflow.len()) as u32; self.overflow.push(entry); self.index.insert(sid, slot); slot }
+        #[cold] #[inline(never)] fn insert_overflow(&mut self, sid: u32, entry: StreamEntry) -> u32 { if self.overflow.is_empty() { self.overflow.reserve(64); } let slot = (INLINE_SLOTS + self.overflow.len()) as u32; self.overflow.push(entry); self.index.insert(sid, slot); slot }
         #[inline(always)] pub(crate) fn remove_slot_compact(&mut self, slot: u32) -> Option<(u32, u32)> { let i = slot as usize; if i < INLINE_SLOTS { self.inline[i].sid = 0; self.inline_mask &= !(1u8 << i); if self.last_slot == slot { self.last_sid = 0; } None } else { self.remove_overflow_compact(slot) } }
-        #[inline(never)] fn remove_overflow_compact(&mut self, slot: u32) -> Option<(u32, u32)> {
-            let (idx, last_idx) = ((slot as usize) - INLINE_SLOTS, self.overflow.len() - 1); self.index.remove(self.overflow[idx].sid);
-            if idx == last_idx { self.overflow.pop(); if self.last_slot == slot { self.last_sid = 0; } return None; }
-            let (moved, old_slot) = (self.overflow.pop().unwrap(), (INLINE_SLOTS + last_idx) as u32); self.overflow[idx] = moved; self.index.insert(moved.sid, slot);
-            if self.last_slot == slot { self.last_sid = 0; } else if self.last_slot == old_slot { self.last_slot = slot; } Some((old_slot, slot))
-        }
+        #[inline(never)] fn remove_overflow_compact(&mut self, slot: u32) -> Option<(u32, u32)> { let (idx, last_idx) = ((slot as usize) - INLINE_SLOTS, self.overflow.len() - 1); self.index.remove(self.overflow[idx].sid); if idx == last_idx { self.overflow.pop(); if self.last_slot == slot { self.last_sid = 0; } return None; } let (moved, old_slot) = (self.overflow.pop().unwrap(), (INLINE_SLOTS + last_idx) as u32); self.overflow[idx] = moved; self.index.insert(moved.sid, slot); if self.last_slot == slot { self.last_sid = 0; } else if self.last_slot == old_slot { self.last_slot = slot; } Some((old_slot, slot)) }
         #[inline] pub(crate) fn try_for_each_mut(&mut self, mut f: impl FnMut(&mut StreamEntry) -> Result<(), H2Error>) -> Result<(), H2Error> { let mut m = self.inline_mask; while m != 0 { let i = m.trailing_zeros() as usize; m &= m - 1; f(&mut self.inline[i])?; } for e in &mut self.overflow { f(e)?; } Ok(()) }
         #[inline(always)] pub(crate) fn overflow_slot_range(&self) -> core::ops::Range<u32> { (INLINE_SLOTS as u32)..((INLINE_SLOTS + self.overflow.len()) as u32) }
     }
@@ -143,54 +124,32 @@ compact_items! {
     impl StreamQueues {
         #[inline(always)] pub(crate) const fn new() -> Self { Self { buckets: [SlotBuckets::EMPTY; 2], lazy_writable: true } }
         #[inline(always)] pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i64) -> Option<u32> { if conn_send_window <= 0 { return None; } else if Q == QUEUE_WRITABLE && self.lazy_writable { return Self::scan_inline_writable(table); } self.buckets[Q].peek_highest().map(|s| table.get_slot(s).sid) }
-        #[inline] fn scan_inline_writable(table: &StreamTable) -> Option<u32> {
-            let mut m = table.inline_mask();
-            if m.is_power_of_two() { let e = table.get_slot(m.trailing_zeros()); return e.is_writable().then_some(e.sid); }
-            let mut best: Option<(u8, u32)> = None;
-            while m != 0 { let i = m.trailing_zeros(); m &= m - 1; let e = table.get_slot(i); if e.is_writable() { let key = (e.priority.urgency.min(7), e.sid); if best.is_none_or(|b| key < b) { best = Some(key); } } }
-            best.map(|(_, sid)| sid)
-        }
-        #[cold] #[inline(never)] pub(crate) fn materialize_writable(&mut self, table: &mut StreamTable) {
-            if !self.lazy_writable { return; } self.lazy_writable = false;
-            let (mut items, mut n, mut m) = ([(0u32, 0u32, 0usize); INLINE_SLOTS], 0usize, table.inline_mask());
-            while m != 0 { let slot = m.trailing_zeros(); m &= m - 1; let e = table.get_slot(slot); if e.is_writable() { items[n] = (e.sid, slot, e.priority.urgency.min(7) as usize); n += 1; } }
-            if n > 1 { items[..n].sort_unstable_by_key(|&(sid, _, _)| sid); } for &(_, slot, u) in &items[..n] { self.link_slot::<QUEUE_WRITABLE>(table, slot, u); }
-        }
+        #[inline] fn scan_inline_writable(table: &StreamTable) -> Option<u32> { let mut m = table.inline_mask(); if m.is_power_of_two() { let e = table.get_slot(m.trailing_zeros()); return e.is_writable().then_some(e.sid); } let mut best: Option<(u8, u32)> = None; while m != 0 { let i = m.trailing_zeros(); m &= m - 1; let e = table.get_slot(i); if e.is_writable() { let key = (e.priority.urgency.min(7), e.sid); if best.is_none_or(|b| key < b) { best = Some(key); } } } best.map(|(_, sid)| sid) }
+        #[cold] #[inline(never)] pub(crate) fn materialize_writable(&mut self, table: &mut StreamTable) { if !self.lazy_writable { return; } self.lazy_writable = false; let (mut items, mut n, mut m) = ([(0u32, 0u32, 0usize); INLINE_SLOTS], 0usize, table.inline_mask()); while m != 0 { let slot = m.trailing_zeros(); m &= m - 1; let e = table.get_slot(slot); if e.is_writable() { items[n] = (e.sid, slot, e.priority.urgency.min(7) as usize); n += 1; } } if n > 1 { items[..n].sort_unstable_by_key(|&(sid, _, _)| sid); } for &(_, slot, u) in &items[..n] { self.link_slot::<QUEUE_WRITABLE>(table, slot, u); } }
         #[inline(always)] pub(crate) fn link_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) { let tail = self.buckets[Q].tails[u]; let e = table.get_slot_mut(slot); if (e.flags & LINKED_FLAGS[Q]) != 0 { return; } (e.links[Q], e.flags) = (IntrusiveLink { prev: tail, next: SLOT_NONE }, e.flags | LINKED_FLAGS[Q]); self.buckets[Q].link_tail::<Q>(u, slot, table); }
         #[inline(always)] pub(crate) fn unlink_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) { let e = table.get_slot_mut(slot); if (e.flags & LINKED_FLAGS[Q]) == 0 { return; } let link = core::mem::replace(&mut e.links[Q], IntrusiveLink::EMPTY); e.flags &= !LINKED_FLAGS[Q]; self.buckets[Q].unlink_links::<Q>(u, link, table); }
         #[inline(always)] fn rotate_slot<const Q: usize>(&mut self, table: &mut StreamTable, slot: u32, u: usize) { self.unlink_slot::<Q>(table, slot, u); self.link_slot::<Q>(table, slot, u); }
         #[inline(always)] pub(crate) fn insert_stream(&mut self, table: &mut StreamTable, sid: u32, mut entry: StreamEntry) {
             let (w, u) = (entry.is_writable(), entry.priority.urgency.min(7) as usize);
             if !self.lazy_writable && w { let tail = self.buckets[QUEUE_WRITABLE].tails[u]; entry.links[QUEUE_WRITABLE] = IntrusiveLink { prev: tail, next: SLOT_NONE }; entry.flags |= FLAG_WRITABLE_LINKED; let slot = table.insert_slot(sid, entry); if tail != SLOT_NONE { table.get_slot_mut(tail).links[QUEUE_WRITABLE].next = slot; } else { self.buckets[QUEUE_WRITABLE].heads[u] = slot; } self.buckets[QUEUE_WRITABLE].tails[u] = slot; self.buckets[QUEUE_WRITABLE].mask |= 1u8 << u; return; }
-            let slot = table.insert_slot(sid, entry); if self.lazy_writable && slot as usize >= INLINE_SLOTS { self.materialize_writable(table); if w { self.link_slot::<QUEUE_WRITABLE>(table, slot, u); } }
-        }
+            let slot = table.insert_slot(sid, entry); if self.lazy_writable && slot as usize >= INLINE_SLOTS { self.materialize_writable(table); if w { self.link_slot::<QUEUE_WRITABLE>(table, slot, u); } } }
         #[inline] pub(crate) fn remove_slot(&mut self, table: &mut StreamTable, slot: u32) {
             let e = *table.get_slot(slot); let u = e.priority.urgency.min(7) as usize;
             if e.is_linked(QUEUE_WRITABLE) { self.unlink_slot::<QUEUE_WRITABLE>(table, slot, u); }
             if e.is_linked(QUEUE_READY) { self.unlink_slot::<QUEUE_READY>(table, slot, u); }
             if let Some((_, new_slot)) = table.remove_slot_compact(slot) { let m = *table.get_slot(new_slot); let mu = m.priority.urgency.min(7) as usize;
                 if m.is_linked(QUEUE_WRITABLE) { self.buckets[QUEUE_WRITABLE].remap_slot::<QUEUE_WRITABLE>(mu, new_slot, m.links[QUEUE_WRITABLE], table); }
-                if m.is_linked(QUEUE_READY) { self.buckets[QUEUE_READY].remap_slot::<QUEUE_READY>(mu, new_slot, m.links[QUEUE_READY], table); } }
-        }
+                if m.is_linked(QUEUE_READY) { self.buckets[QUEUE_READY].remap_slot::<QUEUE_READY>(mu, new_slot, m.links[QUEUE_READY], table); } } }
         #[inline(always)] pub(crate) fn remove_stream(&mut self, table: &mut StreamTable, sid: u32) -> bool { let Some(slot) = table.slot_of(sid) else { return false }; self.remove_slot(table, slot); true }
         #[inline(always)] pub(crate) fn on_half_closed_local_slot(&mut self, table: &mut StreamTable, slot: u32) { let u = table.get_slot(slot).priority.urgency.min(7) as usize; self.unlink_slot::<QUEUE_WRITABLE>(table, slot, u); self.unlink_slot::<QUEUE_READY>(table, slot, u); }
-        #[inline] pub(crate) fn set_priority(&mut self, table: &mut StreamTable, sid: u32, priority: StreamPriority) -> bool {
-            let (new_prio, Some(slot)) = (StreamPriority::new(priority.urgency, priority.incremental), table.slot_of(sid)) else { return false };
-            let e = table.get_slot_mut(slot); let (old_u, new_u) = (e.priority.urgency.min(7) as usize, new_prio.urgency as usize); if old_u == new_u { e.priority = new_prio; return true; }
-            if self.lazy_writable { self.materialize_writable(table); } self.unlink_slot::<QUEUE_WRITABLE>(table, slot, old_u); self.unlink_slot::<QUEUE_READY>(table, slot, old_u);
-            let e = table.get_slot_mut(slot); e.priority = new_prio; if e.is_writable() { let r = e.is_data_ready(); self.on_window_opened_slot(table, slot, new_u, r); } true
-        }
-        #[inline] pub(crate) fn set_data_ready(&mut self, table: &mut StreamTable, sid: u32, ready: bool) -> bool {
-            let Some(slot) = table.slot_of(sid) else { return false }; let e = table.get_slot_mut(slot); let u = e.priority.urgency.min(7) as usize;
-            if ready { e.flags |= FLAG_DATA_READY; if e.is_writable() { self.link_slot::<QUEUE_READY>(table, slot, u); } } else { e.flags &= !FLAG_DATA_READY; self.unlink_slot::<QUEUE_READY>(table, slot, u); } true
-        }
+        #[inline] pub(crate) fn set_priority(&mut self, table: &mut StreamTable, sid: u32, priority: StreamPriority) -> bool { let (new_prio, Some(slot)) = (StreamPriority::new(priority.urgency, priority.incremental), table.slot_of(sid)) else { return false }; let e = table.get_slot_mut(slot); let (old_u, new_u) = (e.priority.urgency.min(7) as usize, new_prio.urgency as usize); if old_u == new_u { e.priority = new_prio; return true; } else if self.lazy_writable { self.materialize_writable(table); } self.unlink_slot::<QUEUE_WRITABLE>(table, slot, old_u); self.unlink_slot::<QUEUE_READY>(table, slot, old_u); let e = table.get_slot_mut(slot); e.priority = new_prio; if e.is_writable() { let r = e.is_data_ready(); self.on_window_opened_slot(table, slot, new_u, r); } true }
+        #[inline] pub(crate) fn set_data_ready(&mut self, table: &mut StreamTable, sid: u32, ready: bool) -> bool { let Some(slot) = table.slot_of(sid) else { return false }; let e = table.get_slot_mut(slot); let u = e.priority.urgency.min(7) as usize; if ready { e.flags |= FLAG_DATA_READY; if e.is_writable() { self.link_slot::<QUEUE_READY>(table, slot, u); } } else { e.flags &= !FLAG_DATA_READY; self.unlink_slot::<QUEUE_READY>(table, slot, u); } true }
         #[inline(always)] pub(crate) fn on_window_opened_slot(&mut self, table: &mut StreamTable, slot: u32, u: usize, ready: bool) { if self.lazy_writable { self.materialize_writable(table); } self.link_slot::<QUEUE_WRITABLE>(table, slot, u); if ready { self.link_slot::<QUEUE_READY>(table, slot, u); } }
-        #[inline(always)] pub(crate) fn on_data_sent_slot(&mut self, table: &mut StreamTable, slot: u32, u: usize, depleted: bool, rot_w: bool, rot_r: bool) { if depleted { self.unlink_slot::<QUEUE_WRITABLE>(table, slot, u); self.unlink_slot::<QUEUE_READY>(table, slot, u); } else { if rot_w { self.rotate_slot::<QUEUE_WRITABLE>(table, slot, u); }
+        #[inline(always)] pub(crate) fn on_data_sent_slot(&mut self, table: &mut StreamTable, slot: u32, u: usize, depleted: bool, rot_w: bool, rot_r: bool) { if depleted { self.unlink_slot::<QUEUE_WRITABLE>(table, slot, u); self.unlink_slot::<QUEUE_READY>(table, slot, u); } else {
+            if rot_w { self.rotate_slot::<QUEUE_WRITABLE>(table, slot, u); }
             if rot_r { self.rotate_slot::<QUEUE_READY>(table, slot, u); } } }
-        #[cold] #[inline(never)] pub(crate) fn rebuild_all(&mut self, table: &mut StreamTable) {
-            let (lazy, mut m, ov) = (self.lazy_writable, table.inline_mask(), table.overflow_slot_range()); (self.buckets, self.lazy_writable) = ([SlotBuckets::EMPTY; 2], lazy);
-            let mut visit = |slot: u32| { let e = table.get_slot_mut(slot); (e.flags, e.links) = (e.flags & !(FLAG_WRITABLE_LINKED | FLAG_READY_LINKED), [IntrusiveLink::EMPTY; 2]); if e.is_writable() { let (u, ready) = (e.priority.urgency.min(7) as usize, e.is_data_ready()); if !lazy { self.link_slot::<QUEUE_WRITABLE>(table, slot, u); }
-                if ready { self.link_slot::<QUEUE_READY>(table, slot, u); } } };
-            while m != 0 { let i = m.trailing_zeros(); m &= m - 1; visit(i); } for slot in ov { visit(slot); } }
+        #[cold] #[inline(never)] pub(crate) fn rebuild_all(&mut self, table: &mut StreamTable) { let (lazy, mut m, ov) = (self.lazy_writable, table.inline_mask(), table.overflow_slot_range()); (self.buckets, self.lazy_writable) = ([SlotBuckets::EMPTY; 2], lazy); let mut visit = |slot: u32| { let e = table.get_slot_mut(slot); (e.flags, e.links) = (e.flags & !(FLAG_WRITABLE_LINKED | FLAG_READY_LINKED), [IntrusiveLink::EMPTY; 2]); if e.is_writable() { let (u, ready) = (e.priority.urgency.min(7) as usize, e.is_data_ready());
+            if !lazy { self.link_slot::<QUEUE_WRITABLE>(table, slot, u); }
+            if ready { self.link_slot::<QUEUE_READY>(table, slot, u); } } }; while m != 0 { let i = m.trailing_zeros(); m &= m - 1; visit(i); } for slot in ov { visit(slot); } }
     }
 }
