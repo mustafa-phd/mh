@@ -30,11 +30,9 @@ compact_items! {
             InvalidCredentials => "`Access-Control-Allow-Credentials` value was not exact case-sensitive `true`."; InvalidMaxAge => "`Access-Control-Max-Age` value was not a valid non-negative decimal integer.";
             Overflow => "Numeric value overflowed `u64` or destination [`ByteSink`] overflowed."; InvalidSyntax => "CORS header value contained invalid syntax or control bytes.";
         } }
-    /// Parsed RFC 6454 / Fetch `Origin` header value.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Origin<'a> {
+    #[doc = "Parsed RFC 6454 / Fetch `Origin` header value."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Origin<'a> {
         #[doc = "Serialized opaque origin (`null`)."] Null,
-        #[doc = "Validated `(scheme, host, host_kind, port)` origin tuple."]
-        Tuple { #[doc = "Validated RFC 3986 URI scheme (e.g. `b\"https\"`)."] scheme: &'a [u8], #[doc = "Validated host slice (includes brackets for [`HostKind::Ipv6`])."] host: &'a [u8], #[doc = "Classification of `host`."] host_kind: HostKind, #[doc = "Optional explicit TCP port (`None` when omitted)."] port: Option<u16> },
+        #[doc = "Validated `(scheme, host, host_kind, port)` origin tuple."] Tuple { #[doc = "Validated RFC 3986 URI scheme (e.g. `b\"https\"`)."] scheme: &'a [u8], #[doc = "Validated host slice (includes brackets for [`HostKind::Ipv6`])."] host: &'a [u8], #[doc = "Classification of `host`."] host_kind: HostKind, #[doc = "Optional explicit TCP port (`None` when omitted)."] port: Option<u16> },
     }
     #[doc = "Parsed `Access-Control-Allow-Origin` response header value."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum AccessControlAllowOrigin<'a> { #[doc = "Wildcard `*`."] Any, #[doc = "Literal `null`."] Null, #[doc = "Exact validated [`Origin`] tuple."] Origin(Origin<'a>) }
     #[doc = "Compact `Copy` classification of an HTTP method token for CORS headers."] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CorsMethod<'a> {
@@ -44,8 +42,7 @@ compact_items! {
     #[doc = "O(1) bitmask over the 9 standard RFC 9110 / RFC 5789 HTTP methods."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct CorsMethodMask(u16);
     #[doc = "Parsed `Access-Control-Allow-Methods` response header value."] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CorsMethods<'a> {
         #[doc = "Wildcard `*`."] Any,
-        #[doc = "Validated comma-separated method list with O(1) standard-method bitmask."]
-        List { #[doc = "Trimmed validated raw header slice."] raw: &'a [u8], #[doc = "Bitmask of standard methods observed in the list."] standard: CorsMethodMask, #[doc = "Whether any custom non-standard method token appeared in the list."] has_custom: bool },
+        #[doc = "Validated comma-separated method list with O(1) standard-method bitmask."] List { #[doc = "Trimmed validated raw header slice."] raw: &'a [u8], #[doc = "Bitmask of standard methods observed in the list."] standard: CorsMethodMask, #[doc = "Whether any custom non-standard method token appeared in the list."] has_custom: bool },
     }
     #[doc = "Zero-copy iterator over validated method tokens in a CORS method list."] #[derive(Clone, Debug)] pub struct CorsMethodIter<'a> { rest: &'a [u8] }
     #[doc = "O(1) bitmask over all [`KnownHeader`] variants."] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct KnownHeaderMask(u128);
@@ -59,40 +56,22 @@ compact_items! {
     });
     impl From<SinkOverflow> for CorsError { #[inline(always)] fn from(_: SinkOverflow) -> Self { Self::Overflow } }
     #[inline(always)] fn is_tchar_token(s: &[u8]) -> bool { !s.is_empty() && tchar_name_valid(s) }
-    #[inline(always)] fn next_comma_tok<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
-        while !rest.is_empty() { let (p, nx) = split_byte_swar(rest, b','); *rest = nx.unwrap_or(b""); let t = trim_ows(p); if !t.is_empty() { return Some(t); } }
-        None
-    }
-    #[inline(always)] fn parse_comma_list<'a>(mut rest: &'a [u8], mut on_tok: impl FnMut(&'a [u8]) -> Result<(), CorsError>) -> Result<(), CorsError> {
-        loop { let (p, nx) = split_byte_swar(rest, b','); on_tok(trim_ows(p))?; match nx { Some(r) => rest = r, None => return Ok(()) } }
-    }
+    #[inline(always)] fn next_comma_tok<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> { while !rest.is_empty() { let (p, nx) = split_byte_swar(rest, b','); *rest = nx.unwrap_or(b""); let t = trim_ows(p); if !t.is_empty() { return Some(t); } } None }
+    #[inline(always)] fn parse_comma_list<'a>(mut rest: &'a [u8], mut on_tok: impl FnMut(&'a [u8]) -> Result<(), CorsError>) -> Result<(), CorsError> { loop { let (p, nx) = split_byte_swar(rest, b','); on_tok(trim_ows(p))?; match nx { Some(r) => rest = r, None => return Ok(()) } } }
     #[inline] fn write_comma_list<S: ByteSink + ?Sized, T>(items: impl IntoIterator<Item = T>, out: &mut S, mut write_one: impl FnMut(T, &mut S) -> Result<(), CorsError>) -> Result<usize, CorsError> {
-        write_atomic(out, |s| {
-            let mut first = true;
-            for item in items { if !first { s.try_extend_from_slice(b", ")?; } first = false; write_one(item, s)?; }
-            ensure!(!first, CorsError::Empty); Ok(())
-        })
+        write_atomic(out, |s| { let mut first = true; for item in items { if !first { s.try_extend_from_slice(b", ")?; } first = false; write_one(item, s)?; } ensure!(!first, CorsError::Empty); Ok(()) })
     }
     impl<'a> Origin<'a> {
         #[inline] fn parse_tuple_trimmed(s: &'a [u8]) -> Result<Self, CorsError> {
             let (scheme, auth) = if s.len() >= 8 && read_le_u64(s, 0) == u64::from_le_bytes(*b"https://") { (&s[..5], &s[8..]) }
             else if s.len() >= 7 && read_le_u32(s, 0) == u32::from_le_bytes(*b"http") && &s[4..7] == b"://" { (&s[..4], &s[7..]) }
-            else {
-                let col = s.iter().position(|&b| b == b':').ok_or(CorsError::InvalidOrigin)?;
-                ensure!(s.get(col..col + 3) == Some(b"://") && uri::scheme_valid(&s[..col]), CorsError::InvalidOrigin);
-                (&s[..col], &s[col + 3..])
-            };
+            else { let col = s.iter().position(|&b| b == b':').ok_or(CorsError::InvalidOrigin)?; ensure!(s.get(col..col + 3) == Some(b"://") && uri::scheme_valid(&s[..col]), CorsError::InvalidOrigin); (&s[..col], &s[col + 3..]) };
             ensure!(!auth.is_empty() && auth.last() != Some(&b':'), CorsError::InvalidOrigin);
             let parsed = uri::parse_authority_bytes(auth).map_err(|_| CorsError::InvalidOrigin)?;
             Ok(Self::Tuple { scheme, host: parsed.host_slice(auth), host_kind: parsed.kind(), port: parsed.port() })
         }
-        /// Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`).
-        #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
-            let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty);
-            if s == b"null" { Ok(Self::Null) } else { Self::parse_tuple_trimmed(s) }
-        }
-        /// Transactionally serializes this [`Origin`] into `out`.
-        #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
+        #[doc = "Parses an RFC 6454 / Fetch `Origin` header value (`null` or `scheme://host[:port]`)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); if s == b"null" { Ok(Self::Null) } else { Self::parse_tuple_trimmed(s) } }
+        #[doc = "Transactionally serializes this [`Origin`] into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
             write_atomic(out, |s| match *self {
                 Self::Null => Ok(s.try_extend_from_slice(b"null")?),
                 Self::Tuple { scheme, host, port, .. } => {
@@ -108,13 +87,8 @@ compact_items! {
     }
     #[doc = "Parses an RFC 6454 / Fetch `Origin` header value."] #[inline] pub fn parse_origin(input: &[u8]) -> Result<Origin<'_>, CorsError> { Origin::parse(input) }
     impl<'a> AccessControlAllowOrigin<'a> {
-        #[doc = "Parses an `Access-Control-Allow-Origin` header value (`*`, `null`, or exact origin tuple)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> {
-            let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty);
-            if s == b"*" { Ok(Self::Any) } else if s == b"null" { Ok(Self::Null) } else { Ok(Self::Origin(Origin::parse_tuple_trimmed(s)?)) }
-        }
-        #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> {
-            write_atomic(out, |s| match *self { Self::Any => Ok(s.try_push(b'*')?), Self::Null => Ok(s.try_extend_from_slice(b"null")?), Self::Origin(orig) => { orig.encode(s)?; Ok(()) } })
-        }
+        #[doc = "Parses an `Access-Control-Allow-Origin` header value (`*`, `null`, or exact origin tuple)."] #[inline] pub fn parse(input: &'a [u8]) -> Result<Self, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); if s == b"*" { Ok(Self::Any) } else if s == b"null" { Ok(Self::Null) } else { Ok(Self::Origin(Origin::parse_tuple_trimmed(s)?)) } }
+        #[doc = "Transactionally serializes this `Access-Control-Allow-Origin` value into `out`."] #[inline] pub fn encode<S: ByteSink + ?Sized>(&self, out: &mut S) -> Result<usize, CorsError> { write_atomic(out, |s| match *self { Self::Any => Ok(s.try_push(b'*')?), Self::Null => Ok(s.try_extend_from_slice(b"null")?), Self::Origin(orig) => { orig.encode(s)?; Ok(()) } }) }
     }
     #[doc = "Parses an `Access-Control-Allow-Origin` header value."] #[inline] pub fn parse_allow_origin(input: &[u8]) -> Result<AccessControlAllowOrigin<'_>, CorsError> { AccessControlAllowOrigin::parse(input) }
     #[doc = "Parses `Access-Control-Allow-Credentials`, accepting only strict case-sensitive `true`."] #[inline] pub fn parse_allow_credentials(input: &[u8]) -> Result<bool, CorsError> { let s = trim_ows(input); ensure!(!s.is_empty(), CorsError::Empty); ensure!(s == b"true", CorsError::InvalidCredentials); Ok(true) }
