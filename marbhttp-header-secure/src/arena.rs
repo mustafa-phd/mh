@@ -12,7 +12,6 @@ use crate::{
 compact_items! {
     const CLEAN_SPAN_NONE: Span = Span { off: u32::MAX, len: u32::MAX };
     pub(crate) const INTMAP_EMPTY: u64 = u64::MAX;
-    static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     impl_default!(FieldBlock => Self::new());
     /// Mutable references to the inline storage of a [`FieldBlock`] when unspilled.
     pub struct FieldBlockInlineParts<'a> { #[doc = "Inline backing byte buffer (including 32-byte tail padding)."] pub buf: &'a mut [u8; FIELD_BLOCK_INLINE_BUF + FIELD_BLOCK_INLINE_PAD], #[doc = "Current used byte length in `buf`."] pub buf_len: &'a mut usize, #[doc = "Inline decoded [`Header`] span array."] pub headers: &'a mut [Header; FIELD_BLOCK_INLINE_HDRS], #[doc = "Current used header count in `headers`."] pub hdr_len: &'a mut usize, #[doc = "Packed 4x16 provenance bitmask for headers `0..16`."] pub prov_packed: &'a mut u64 }
@@ -188,21 +187,13 @@ compact_items! {
         #[doc = "Clears all indexed tags while retaining allocation."] #[inline] pub fn clear(&mut self) { self.buckets.fill([0, 0]); }
         #[doc = "Inserts `tag` (non-zero, e.g. `abs_idx + 1`) into the 2-way bucket selected by `hash`."] #[inline(always)] pub fn insert(&mut self, hash: usize, tag: u64) { if self.buckets.is_empty() { self.buckets.resize(self.bucket_count, [0, 0]); } let b = hash & (self.bucket_count - 1); self.buckets[b] = [tag, self.buckets[b][0]]; }
         #[doc = "Returns the 2 candidate tags `[newest, older]` for `hash` (or `[0, 0]` if empty)."] #[inline(always)] pub fn get(&self, hash: usize) -> [u64; 2] { if self.buckets.is_empty() { [0, 0] } else { self.buckets[hash & (self.bucket_count - 1)] } } }
-    #[inline(always)] const fn splitmix64(mut x: u64) -> u64 { x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
-    #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables."] #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
-        use core::sync::atomic::Ordering; let prev = INTMAP_SEED.load(Ordering::Relaxed);
-        if prev == 0 {
-            let entropy = 0x243f_6a88_85a3_08d3u64 ^ ((&prev as *const u64 as usize) as u64);
-            #[cfg(feature = "std")] let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
-            let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
-        } splitmix64(INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)) | 1 }
     #[inline(always)] const fn int_bucket(key: u64, seed: u64, mask: usize) -> usize { let r = ((key ^ seed) as u128).wrapping_mul(seed as u128); (((r as u64) ^ ((r >> 64) as u64)) as usize) & mask }
     #[inline(always)] pub(crate) fn find_empty_slot(keys: &[u64], seed: u64, key: u64) -> usize { let (mask, mut i) = (keys.len() - 1, int_bucket(key, seed, keys.len() - 1)); while keys[i] != INTMAP_EMPTY { i = (i + 1) & mask; } i }
     #[derive(Clone, Debug, Default)] pub(crate) struct KeyTable { pub(crate) keys: Vec<u64>, pub(crate) len: usize, pub(crate) seed: u64 }
     impl KeyTable {
         #[inline(always)] pub(crate) const fn new() -> Self { Self { keys: Vec::new(), len: 0, seed: 0 } }
-        #[inline(always)] const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), len: 0, seed: splitmix64(seed) | 1 } }
-        #[inline(always)] pub(crate) fn ensure_seed(&mut self) -> u64 { if self.seed == 0 { self.seed = next_intmap_seed(); } self.seed }
+        #[inline(always)] const fn with_seed(seed: u64) -> Self { Self { keys: Vec::new(), len: 0, seed: crate::_swar::splitmix64(seed) | 1 } }
+        #[inline(always)] pub(crate) fn ensure_seed(&mut self) -> u64 { if self.seed == 0 { self.seed = crate::_swar::next_intmap_seed(); } self.seed }
         #[inline(always)] pub(crate) fn find_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<usize> { if self.keys.is_empty() { return None; } let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1)); loop { let k = self.keys[i]; if k == key && eq(i) { return Some(i); } else if k == INTMAP_EMPTY { return None; } i = (i + 1) & mask; } }
         #[inline(always)] fn find(&self, key: u64) -> Option<usize> { self.find_by(key, |_| true) }
         #[inline(always)] pub(crate) fn probe_insert_by(&self, key: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, bool)> { if self.keys.is_empty() { return None; } let (mask, mut i) = (self.keys.len() - 1, int_bucket(key, self.seed, self.keys.len() - 1)); loop { let k = self.keys[i]; if k == key && eq(i) { return Some((i, true)); } else if k == INTMAP_EMPTY { return ((self.len + 1) * 4 <= self.keys.len() * 3).then_some((i, false)); } i = (i + 1) & mask; } }

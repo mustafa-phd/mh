@@ -116,7 +116,9 @@ compact_items! {
     pub fn verify_http1_request_head(raw: &[u8], cfg: &SecureConfig) -> Result<SecureOutcome, SecureError> {
         let (truncated_large, head) = (raw.len() > cfg.max_head, &raw[..raw.len().min(cfg.max_head)]);
         let (line_end, mut pos, line_crlf) = find_eol_swar(head, 0, cfg.strict_crlf, truncated_large)?; let line = &head[..line_end];
-        let sp1 = if line.get(3) == Some(&b' ') { 3 } else if line.get(4) == Some(&b' ') { 4 } else { line.iter().position(|&b| b == b' ').ok_or(SecureError::Parse(ParseError::Invalid))? };
+        let sp1 = if line.len() >= 4 && line[0] != b' ' && line[1] != b' ' && line[2] != b' ' {
+            if line[3] == b' ' { 3 } else if line.get(4) == Some(&b' ') { 4 } else { line[4..].iter().position(|&b| b == b' ').map(|p| 4 + p).ok_or(SecureError::Parse(ParseError::Invalid))? }
+        } else { line.iter().position(|&b| b == b' ').ok_or(SecureError::Parse(ParseError::Invalid))? };
         let sp2 = if line_end >= sp1 + 10 && line[line_end - 9] == b' ' { line_end - 9 } else { line[sp1 + 1..].iter().position(|&b| b == b' ').map(|p| sp1 + 1 + p).ok_or(SecureError::Parse(ParseError::Invalid))? };
         let ver = match &line[sp2 + 1..] { b"HTTP/1.0" => 0u8, b"HTTP/1.1" => 1u8, _ => return Err(SecureError::Parse(ParseError::Invalid)) };
         let (method, path) = (Span { off: 0, len: sp1 as u32 }, Span { off: (sp1 + 1) as u32, len: (sp2 - sp1 - 1) as u32 }); validate_method(head, method, cfg)?;

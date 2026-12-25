@@ -130,6 +130,15 @@ pub mod _swar {
         let (mut w, mut i) = (0u64, 0usize); while i < 8 { if at + i < s.len() { w |= (s[at + i] as u64) << (8 * i); } i += 1; } w }
     const CL: (u64, u64) = (pack8(b"content-length", 0), pack8(b"content-length", 6)); const TE: (u64, u64) = (pack8(b"transfer-encoding", 0), pack8(b"transfer-encoding", 9));
     pub(crate) const LOWER: u64 = 0x2020_2020_2020_2020; const H8: u64 = 0x8080_8080_8080_8080;
+    static INTMAP_SEED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    #[inline(always)] pub(crate) const fn splitmix64(mut x: u64) -> u64 { x = x.wrapping_add(0x9e37_79b9_7f4a_7c15); x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9); x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); x ^ (x >> 31) }
+    #[doc = "Returns a fresh per-instance randomized hash seed for open-addressed tables."] #[doc(hidden)] #[cold] #[inline(never)] pub fn next_intmap_seed() -> u64 {
+        use core::sync::atomic::Ordering; let prev = INTMAP_SEED.load(Ordering::Relaxed);
+        if prev == 0 {
+            let entropy = 0x243f_6a88_85a3_08d3u64 ^ ((&prev as *const u64 as usize) as u64);
+            #[cfg(feature = "std")] let entropy = { use core::hash::{BuildHasher, Hasher}; let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_u64(entropy); entropy ^ h.finish() };
+            let _ = INTMAP_SEED.compare_exchange(0, splitmix64(entropy) | 1, Ordering::Relaxed, Ordering::Relaxed);
+        } splitmix64(INTMAP_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)) | 1 }
     #[doc = "Returns a SWAR bitmask with bit 7 set in each lane of `w` equal to `c`."] #[inline(always)] pub const fn word_has_mask(w: u64, c: u8) -> u64 { let z = w ^ (c as u64 * 0x0101_0101_0101_0101); z.wrapping_sub(0x0101_0101_0101_0101) & !z & H8 }
     #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"content-length\"`."] #[inline(always)] pub fn is_content_length_14(n: &[u8]) -> bool { n.len() == 14 && (read_le_u64(n, 0) | 0x0020_2020_2020_2020) == CL.0 && (read_le_u64(n, 6) | 0x2020_2020_2020_0020) == CL.1 }
     #[doc = "Returns `true` when `n` is ASCII case-insensitively `\"transfer-encoding\"`."] #[inline(always)] pub fn is_transfer_encoding_17(n: &[u8]) -> bool { n.len() == 17 && n[8] == b'-' && (read_le_u64(n, 0) | LOWER) == TE.0 && (read_le_u64(n, 9) | LOWER) == TE.1 }

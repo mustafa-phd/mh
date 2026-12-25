@@ -2,15 +2,20 @@
 
 use marbhttp_header_secure::{
     binary_http::verify_http1_request_head,
-    content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, DispositionType},
-    encode_http1_request_head_map, encode_http1_response_head_map,
+    content_disposition::{parse_content_disposition, ContentDisposition, DispositionError, DispositionType, ExtValue},
     forwarded::{parse_forwarded, NodeId},
-    huffman::{huffman_decode, huffman_encode, huffman_encoded_len},
     sfv::{encode_item, BareItem, ParamEntry},
     uri::{normalize_path, parse_target_bytes, Decoded, TargetForm, UriNormalizeError},
-    validate_preparsed_request_headers, validate_request_headers_strict, ByteSink, Entry, Header, HeaderMap, Http1EncodeError, KnownHeader, SecureConfig, SecureError, SinkOverflow, SliceSink, Span,
+    validate_preparsed_request_headers, validate_request_headers_strict, ByteSink, Header, SecureConfig, SecureError, SliceSink, Span,
+};
+#[cfg(feature = "alloc")]
+use marbhttp_header_secure::{
+    encode_http1_request_head_map, encode_http1_response_head_map,
+    huffman::{huffman_decode, huffman_encode, huffman_encoded_len},
+    Entry, HeaderMap, Http1EncodeError, KnownHeader,
 };
 
+#[cfg(feature = "alloc")]
 #[test]
 fn header_map_entry_keys_values_and_into_iter() {
     let mut map = HeaderMap::new();
@@ -75,6 +80,7 @@ fn header_map_entry_keys_values_and_into_iter() {
     assert_eq!(map.len(), 3);
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn header_map_underscore_enforcement_on_prevalidated_encode() {
     let mut cfg = SecureConfig::default();
@@ -104,6 +110,7 @@ fn header_map_underscore_enforcement_on_prevalidated_encode() {
     assert!(out.starts_with(b"GET / HTTP/1.1\r\nhost: example.com\r\n\r\n"));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn header_map_custom_key_stress_all_lengths() {
     let mut map = HeaderMap::with_capacity(4096);
@@ -138,17 +145,19 @@ fn content_disposition_rfc6266_and_rfc8187() {
     assert!(cd.filename_quoted);
     assert_eq!(cd.filename, Some(b"a \\\"quoted\\\" \\\\file.txt".as_slice()));
 
-    let mut unesc = Vec::new();
+    let mut unesc_buf = [0u8; 64];
+    let mut unesc = SliceSink::new(&mut unesc_buf);
     let n = cd.unescape_filename(&mut unesc).unwrap().unwrap();
-    assert_eq!(n, unesc.len());
-    assert_eq!(unesc, b"a \"quoted\" \\file.txt");
+    assert_eq!(n, unesc.as_slice().len());
+    assert_eq!(unesc.as_slice(), b"a \"quoted\" \\file.txt");
 
     let ext = cd.filename_ext.unwrap();
     assert_eq!(ext.charset, b"UTF-8");
     assert_eq!(ext.language, Some(b"en".as_slice()));
-    let mut decoded = Vec::new();
+    let mut dec_buf = [0u8; 64];
+    let mut decoded = SliceSink::new(&mut dec_buf);
     ext.decode(&mut decoded).unwrap();
-    assert_eq!(decoded, "hello €🚀.txt".as_bytes());
+    assert_eq!(decoded.as_slice(), "hello €🚀.txt".as_bytes());
 
     // form-data + unquoted token + custom disposition type
     let fd = parse_content_disposition(b"form-data; name=avatar; filename=pic.png").unwrap();
@@ -161,17 +170,18 @@ fn content_disposition_rfc6266_and_rfc8187() {
     assert_eq!(custom.kind, DispositionType::Other(b"signal"));
 
     // Atomic encode round-trip and overflow rollback
-    let mut enc = Vec::new();
+    let mut enc_buf = [0u8; 128];
+    let mut enc = SliceSink::new(&mut enc_buf);
     fd.encode(&mut enc).unwrap();
-    assert_eq!(enc, b"form-data; name=\"avatar\"; filename=\"pic.png\"");
-    let reparsed = ContentDisposition::parse(&enc).unwrap();
+    assert_eq!(enc.as_slice(), b"form-data; name=\"avatar\"; filename=\"pic.png\"");
+    let reparsed = ContentDisposition::parse(enc.as_slice()).unwrap();
     assert_eq!(reparsed.name, Some(b"avatar".as_slice()));
     assert_eq!(reparsed.filename, Some(b"pic.png".as_slice()));
 
     let mut small = [0u8; 10];
     let mut sink = SliceSink::new(&mut small);
     sink.try_extend_from_slice(b"PRE:").unwrap();
-    assert_eq!(fd.encode(&mut sink), Err(SinkOverflow));
+    assert_eq!(fd.encode(&mut sink), Err(DispositionError::BufferTooSmall));
     assert_eq!(sink.as_slice(), b"PRE:");
 
     // Rejections: duplicate params, quoted filename*, invalid UTF-8, CTLs, bad percent
@@ -181,13 +191,15 @@ fn content_disposition_rfc6266_and_rfc8187() {
     assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''%GG"), Err(DispositionError::InvalidPercentEncoding));
 
     let bad_utf8 = parse_content_disposition(b"attachment; filename*=UTF-8''%C0%AF").unwrap();
-    let mut sink_buf = Vec::new();
+    let mut sink_arr = [0u8; 64];
+    let mut sink_buf = SliceSink::new(&mut sink_arr);
     assert_eq!(bad_utf8.filename_ext.unwrap().decode(&mut sink_buf), Err(DispositionError::InvalidUtf8));
-    assert!(sink_buf.is_empty());
+    assert!(sink_buf.as_slice().is_empty());
 
-    let bad_ctl = parse_content_disposition(b"attachment; filename*=UTF-8''a%0Db").unwrap();
-    assert_eq!(bad_ctl.filename_ext.unwrap().decode(&mut sink_buf), Err(DispositionError::ControlChar));
-    assert!(sink_buf.is_empty());
+    assert_eq!(parse_content_disposition(b"attachment; filename*=UTF-8''a%0Db"), Err(DispositionError::ControlChar));
+    let raw_ctl_ext = ExtValue { charset: b"UTF-8", language: None, value: b"a%0Db" };
+    assert_eq!(raw_ctl_ext.decode(&mut sink_buf), Err(DispositionError::ControlChar));
+    assert!(sink_buf.as_slice().is_empty());
 }
 
 fn parse_raw_http1_spans(raw: &[u8]) -> (Span, Span, Vec<Header>) {
@@ -248,6 +260,7 @@ fn validate_fast_long_names_hosts_queries_and_bulk_ctl_guards() {
     }
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn huffman_bf64_round_trip_all_bytes_and_sizes() {
     let all_bytes: Vec<u8> = (0u8..=255).collect();
@@ -282,9 +295,10 @@ fn uri_long_query_and_deep_normalize_paths() {
     while clean_long.len() < 600 {
         clean_long.extend_from_slice(b"/abcdefgh");
     }
-    let mut scratch = Vec::new();
+    let mut scratch_buf = [0u8; 2048];
+    let mut scratch = SliceSink::new(&mut scratch_buf);
     assert_eq!(normalize_path(&clean_long, &mut scratch).unwrap(), Decoded::Borrowed(&clean_long));
-    assert!(scratch.is_empty());
+    assert!(scratch.as_slice().is_empty());
 
     // 20, 64, 255 segments + /./x/.. (peak 256) succeed; 257 fails with PathTooDeep
     for depth in [20usize, 64, 255] {
@@ -293,18 +307,18 @@ fn uri_long_query_and_deep_normalize_paths() {
             p.extend_from_slice(format!("/s{i}").as_bytes());
         }
         p.extend_from_slice(b"/./x/..");
-        scratch.clear();
-        let res = normalize_path(&p, &mut scratch).unwrap();
+        let mut s = SliceSink::new(&mut scratch_buf);
+        let res = normalize_path(&p, &mut s).unwrap();
         assert!(matches!(res, Decoded::Written(_)));
-        assert!(scratch.starts_with(b"/s0/s1/"));
+        assert!(s.as_slice().starts_with(b"/s0/s1/"));
     }
 
     let mut too_deep = Vec::new();
     for i in 0..257 {
         too_deep.extend_from_slice(format!("/d{i}").as_bytes());
     }
-    scratch.clear();
-    assert_eq!(normalize_path(&too_deep, &mut scratch), Err(UriNormalizeError::PathTooDeep));
+    let mut s = SliceSink::new(&mut scratch_buf);
+    assert_eq!(normalize_path(&too_deep, &mut s), Err(UriNormalizeError::PathTooDeep));
 }
 
 #[test]
@@ -322,9 +336,10 @@ fn forwarded_and_verify_http1_and_sfv_many_params() {
     let mut owned_keys: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect();
     owned_keys.push("k05".to_string());
     let params: Vec<ParamEntry<'_>> = owned_keys.iter().enumerate().map(|(i, k)| (k.as_bytes(), BareItem::Integer(i as i64))).collect();
-    let mut out = Vec::new();
+    let mut out_buf = [0u8; 512];
+    let mut out = SliceSink::new(&mut out_buf);
     encode_item(BareItem::Token(b"tok"), &params, &mut out).unwrap();
-    let s = core::str::from_utf8(&out).unwrap();
+    let s = core::str::from_utf8(out.as_slice()).unwrap();
     assert!(s.contains(";k05=40"), "expected last-wins dedup for k05, got: {s}");
     assert!(!s.contains(";k05=5;"));
 }

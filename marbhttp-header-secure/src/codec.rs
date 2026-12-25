@@ -1,3 +1,4 @@
+pub use crate::_swar::next_intmap_seed;
 #[cfg(feature = "alloc")]
 pub use crate::arena::*;
 use crate::{bail_if, compact_items, doc_enum, huffman, impl_error_display, pub_consts, read_le_u32, read_le_u64, sink::write_atomic, ByteSink, SinkOverflow, SliceSink};
