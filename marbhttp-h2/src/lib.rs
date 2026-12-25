@@ -155,11 +155,11 @@ compact_items! {
     }
 }
 
-pub use conn::{h2c, ActiveStreams, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
+pub use conn::{h2c, ActiveStreams, FeedError, FeedOutcome, H2Config, H2Connection, H2Event, H2Role, PriorityScheduler, StreamState};
 pub use error::{ErrorCode, ErrorScope, H2Error, StreamErrorContext};
 pub use frame::{
-    encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority, CLIENT_PREFACE,
-    DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
+    encode_frame, encode_settings, parse_frame, verify_preface, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, OriginIter, PrioritySpec, Setting, SettingId, SettingsIter, StreamPriority,
+    CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE,
 };
 pub use h2c::{decode_base64url_no_pad, decode_http2_settings, detect_cleartext_protocol, CleartextProtocol, H2C_UPGRADE_RESPONSE};
 pub use hpack::{decode_int, encode_int, DynamicTable, HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE, HPACK_ENTRY_OVERHEAD, STATIC_TABLE};
@@ -173,5 +173,5 @@ pub_aliases! {
     "Alias for [`Frame`] matching `marbhttp-h3::H3Frame`." => H2Frame<'a> = Frame<'a>; "Alias for [`FrameHeader`] matching `marbhttp-h3::H3FrameHeader`." => H2FrameHeader = FrameHeader;
     "Alias for [`FrameType`] matching `marbhttp-h3::H3FrameType`." => H2FrameType = FrameType; "Alias for [`StreamPriority`] matching `marbhttp-h3::H3Priority`." => H2Priority = StreamPriority;
     "Alias for [`Setting`] matching `marbhttp-h3::H3Setting`." => H2Setting = Setting; "Alias for [`SettingId`] matching `marbhttp-h3::H3SettingId`." => H2SettingId = SettingId;
-    "Alias for [`SettingsIter`] matching `marbhttp-h3::H3SettingsIter`." => H2SettingsIter<'a> = SettingsIter<'a>;
+    "Alias for [`SettingsIter`] matching `marbhttp-h3::H3SettingsIter`." => H2SettingsIter<'a> = SettingsIter<'a>; "Alias for [`OriginIter`] matching `marbhttp-h3::H3OriginIter`." => H2OriginIter<'a> = OriginIter<'a>;
 }

@@ -206,7 +206,8 @@ doc_enum! {
 
 compact_items! {
     const MAX_PENDING_PRIORITIES: usize = 64; const MAX_PENDING_LOCAL_SETTINGS: usize = 64; const MAX_LOCAL_RESET_STREAMS: usize = 64;
-    const MAX_SETTINGS_PARAMS: usize = 64; const DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS: u32 = 100; const RST_DECAY_CLEAN_STREAMS: u8 = 8; const FLAG_METHOD_MASK: u8 = 3 << 3;
+    const MAX_SETTINGS_PARAMS: usize = 64; const DEFAULT_PRE_ACK_MAX_CONCURRENT_STREAMS: u32 = 100; const RST_DECAY_CLEAN_STREAMS: u8 = 8; const FLAG_METHOD_MASK: u16 = 3 << 3;
+    #[derive(Clone, Copy, Debug)] enum PendingReply { SettingsAck, PingAck([u8; 8]), RstStream(u32, ErrorCode), GoAway(u32, ErrorCode) }
     #[derive(Clone, Debug, Default)] struct BoundedIdSet { queue: VecDeque<u32>, set: IntMap<()> }
     impl BoundedIdSet {
         #[inline(always)] fn contains(&self, sid: u32) -> bool { self.set.get(sid as u64).is_some() }
@@ -216,7 +217,7 @@ compact_items! {
     #[derive(Clone, Debug, Default)] struct ColdQueues {
         pending_priorities: IntMap<StreamPriority>, pending_local_settings: VecDeque<PendingLocalSettings>, local_reset_streams: BoundedIdSet, peer_reset_streams: BoundedIdSet, goaway_aborted_streams: Vec<u32>, bdp: BdpState,
         last_now_us: Option<u64>, rst_bucket_last_us: Option<u64>, rst_refill_rem_us: u64,
-        settings_deadline_us: Option<u64>, keep_alive_next_probe_us: Option<u64>, keep_alive_ping_deadline_us: Option<u64>, keep_alive_opaque: [u8; 8], keep_alive_seq: u64,
+        settings_deadline_us: Option<u64>, keep_alive_next_probe_us: Option<u64>, keep_alive_ping_deadline_us: Option<u64>, keep_alive_opaque: [u8; 8], keep_alive_seq: u64, pending_reply: Option<PendingReply>,
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)] enum HeaderBlockKind { Request, Response, Trailers, Refused(H2Error), Ignored, PushPromise { promised_stream_id: u32 } }
     #[derive(Clone, Debug)] struct ContinuationState { stream_id: u32, end_stream: bool, kind: HeaderBlockKind, frames_seen: u32, header_block: Vec<u8> }
@@ -246,6 +247,8 @@ doc_struct_enum! {
         RstStream => "Received `RST_STREAM`." { stream_id: u32 => "Reset stream ID.", error_code: ErrorCode => "Peer error code.", }
         Priority => "Received `PRIORITY`." { stream_id: u32 => "Target stream ID.", priority: PrioritySpec => "Priority spec.", }
         PriorityUpdate => "Received RFC 9218 `PRIORITY_UPDATE` (`0x10`/`0x11`)." { push: bool => "`true` for push (`0x11`), `false` for request (`0x10`).", prioritized_element_id: u32 => "Prioritized stream/push ID.", priority_field_value: &'a [u8] => "Structured Fields priority value.", }
+        AltSvc => "Received RFC 7838 `ALTSVC` (`0x0a`) frame." { stream_id: u32 => "Target stream ID (`0` when `origin` is non-empty).", origin: &'a [u8] => "ASCII origin (non-empty only when `stream_id == 0`).", field_value: &'a [u8] => "Alt-Svc field value.", }
+        Origin => "Received RFC 8336 `ORIGIN` (`0x0c`) frame (iterate with [`crate::OriginIter`])." { payload: &'a [u8] => "Raw 16-bit length-prefixed ASCII origin entries.", }
         RequestHeaders => "Validated HTTP/2 request head (spans in [`H2Connection::header_scratch`])." { stream_id: u32 => "Stream ID.", head: H2RequestHead => "Request head metadata.", end_stream: bool => "`END_STREAM` flag.", }
         InformationalResponse => "Validated `1xx` informational response head (spans in [`H2Connection::header_scratch`])." { stream_id: u32 => "Stream ID.", head: H2ResponseHead => "1xx response head metadata.", }
         Response => "Validated final response head (spans in [`H2Connection::header_scratch`])." { stream_id: u32 => "Stream ID.", head: H2ResponseHead => "Response head metadata.", end_stream: bool => "`END_STREAM` flag.", }
@@ -255,6 +258,27 @@ doc_struct_enum! {
         PushPromiseCancelled => "Pre-ACK `PUSH_PROMISE` decoded to keep HPACK synchronized; caller should emit `RST_STREAM(CANCEL)` for `promised_stream_id`." { stream_id: u32 => "Associated request stream ID.", promised_stream_id: u32 => "Promised server stream ID to cancel.", }
         Ignored => "Unknown or grace-window frame ignored per RFC 9113." { frame_type: FrameType => "Frame type.", stream_id: u32 => "Stream ID.", }
     }
+}
+
+/// Successful outcome of [`H2Connection::feed_frame_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedOutcome<'a> {
+    /// Decoded and validated HTTP/2 event.
+    pub event: H2Event<'a>,
+    /// Number of input wire bytes consumed from `buf`.
+    pub consumed: usize,
+    /// Number of automatic reply bytes written into `out`.
+    pub written: usize,
+}
+doc_struct! {
+    /// Error outcome of [`H2Connection::feed_frame_into`], preserving consumed input bytes and automatic reply bytes written.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FeedError { error: H2Error => "Triggering [`H2Error`]."; consumed: usize => "Input wire bytes consumed from `buf`."; written: usize => "Automatic reply bytes written into `out`."; }
+}
+compact_items! {
+    impl core::fmt::Display for FeedError { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { core::fmt::Display::fmt(&self.error, f) } }
+    impl core::error::Error for FeedError { fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { Some(&self.error) } }
+    #[inline] fn sink_has_capacity(out: &mut (impl ByteSink + ?Sized), n: usize) -> bool { if out.is_unbounded() { return true; } let start = out.len(); if out.try_extend_from_slice(&[0u8; 17][..n]).is_ok() { out.truncate(start); true } else { false } }
 }
 
 compact_items! {
@@ -303,15 +327,15 @@ impl H2Connection {
         /// Appends the 24-byte client connection preface to `out` (client role only).
         pub fn write_client_preface(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); write_client_preface(out) }
         /// Encodes a client request (`HEADERS` + `CONTINUATION`) into `out`, returning the allocated odd stream ID.
-        pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); let (m, sz) = validate_outbound_request(headers.iter().copied(), self.remote_enable_connect_protocol, self.remote_max_header_list_size, &self.config.header_security)?; self.send_request_inner(end_stream, m, sz, out, OutboundHeaders::Pairs(headers)) }
+        pub fn send_request(&mut self, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); let (m, cl, sz) = validate_outbound_request(headers.iter().copied(), self.remote_enable_connect_protocol, self.remote_max_header_list_size, &self.config.header_security)?; self.send_request_inner(end_stream, m, cl, sz, out, OutboundHeaders::Pairs(headers)) }
         /// Encodes a client request with per-header [`IndexingMode`] control into `out`.
-        pub fn send_request_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); let (m, sz) = validate_outbound_request(headers.iter().map(|&(n, v, _)| (n, v)), self.remote_enable_connect_protocol, self.remote_max_header_list_size, &self.config.header_security)?; self.send_request_inner(end_stream, m, sz, out, OutboundHeaders::Modes(headers)) }
+        pub fn send_request_with_modes(&mut self, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<u32, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); let (m, cl, sz) = validate_outbound_request(headers.iter().map(|&(n, v, _)| (n, v)), self.remote_enable_connect_protocol, self.remote_max_header_list_size, &self.config.header_security)?; self.send_request_inner(end_stream, m, cl, sz, out, OutboundHeaders::Modes(headers)) }
         /// Encodes a server `1xx` informational response into `out`.
-        pub fn send_informational_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError); let (_, sz) = validate_outbound_response(headers.iter().copied(), true, false, self.remote_max_header_list_size, &self.config.header_security)?; self.writable_stream(stream_id, false)?; self.encode_and_write_headers(stream_id, false, sz, out, OutboundHeaders::Pairs(headers)) }
+        pub fn send_informational_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError); let (_, _, sz) = validate_outbound_response(headers.iter().copied(), true, false, self.remote_max_header_list_size, &self.config.header_security)?; self.writable_stream(stream_id, false)?; self.encode_and_write_headers(stream_id, false, sz, out, OutboundHeaders::Pairs(headers)) }
         /// Encodes a server final response (`HEADERS` + `CONTINUATION`) into `out`.
-        pub fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError); let is_c = self.streams.get(stream_id).is_some_and(|e| e.request_method() == RequestMethod::Connect); let (st, sz) = validate_outbound_response(headers.iter().copied(), false, is_c, self.remote_max_header_list_size, &self.config.header_security)?; self.send_response_inner(stream_id, st, end_stream, sz, out, OutboundHeaders::Pairs(headers)) }
+        pub fn send_response(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError); let is_c = self.streams.get(stream_id).is_some_and(|e| e.request_method() == RequestMethod::Connect); let meta = validate_outbound_response(headers.iter().copied(), false, is_c, self.remote_max_header_list_size, &self.config.header_security)?; self.send_response_inner(stream_id, meta, end_stream, out, OutboundHeaders::Pairs(headers)) }
         /// Encodes a server final response with per-header [`IndexingMode`] control into `out`.
-        pub fn send_response_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError); let is_c = self.streams.get(stream_id).is_some_and(|e| e.request_method() == RequestMethod::Connect); let (st, sz) = validate_outbound_response(headers.iter().map(|&(n, v, _)| (n, v)), false, is_c, self.remote_max_header_list_size, &self.config.header_security)?; self.send_response_inner(stream_id, st, end_stream, sz, out, OutboundHeaders::Modes(headers)) }
+        pub fn send_response_with_modes(&mut self, stream_id: u32, headers: &[(&[u8], &[u8], IndexingMode)], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError); let is_c = self.streams.get(stream_id).is_some_and(|e| e.request_method() == RequestMethod::Connect); let meta = validate_outbound_response(headers.iter().map(|&(n, v, _)| (n, v)), false, is_c, self.remote_max_header_list_size, &self.config.header_security)?; self.send_response_inner(stream_id, meta, end_stream, out, OutboundHeaders::Modes(headers)) }
         /// Encodes trailing `HEADERS` (`END_STREAM`) into `out`.
         pub fn send_trailers(&mut self, stream_id: u32, headers: &[(&[u8], &[u8])], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { let sz = validate_outbound_trailers(headers.iter().copied(), self.remote_max_header_list_size, &self.config.header_security)?; self.send_trailers_inner(stream_id, sz, out, OutboundHeaders::Pairs(headers)) }
         /// Encodes trailing `HEADERS` with per-header [`IndexingMode`] control into `out`.
@@ -334,6 +358,19 @@ impl H2Connection {
         #[inline] pub fn is_drained(&self) -> bool { self.local_goaway_last_stream_id.is_some_and(|last| last < STREAM_ID_MASK) && self.active_stream_count() == 0 }
         /// Encodes an RFC 9218 `PRIORITY_UPDATE` frame (`0x10`) into `out` (client role only).
         pub fn send_priority_update(&mut self, prioritized_element_id: u32, priority_field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { ensure!(self.config.role == H2Role::Client, H2Error::ProtocolError); ensure!(4usize.saturating_add(priority_field_value.len()) <= self.remote_max_frame_size as usize, H2Error::FrameSizeError); encode_frame(&Frame::PriorityUpdate { push: false, prioritized_element_id, priority_field_value }, out) }
+        /// Encodes an RFC 7838 `ALTSVC` frame (`0x0a`) into `out` (server role only).
+        pub fn send_altsvc(&mut self, stream_id: u32, origin: &[u8], field_value: &[u8], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+            ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError); ensure!(stream_id <= STREAM_ID_MASK, H2Error::InvalidStreamId); ensure!((stream_id == 0) != origin.is_empty(), H2Error::ProtocolError);
+            ensure!(origin.len() <= u16::MAX as usize && 2usize.checked_add(origin.len()).and_then(|n| n.checked_add(field_value.len())).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
+            encode_frame(&Frame::AltSvc { stream_id, origin, field_value }, out)
+        }
+        /// Encodes an RFC 8336 `ORIGIN` frame (`0x0c`) into `out` (server role only).
+        pub fn send_origin(&mut self, origins: &[&[u8]], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+            ensure!(self.config.role == H2Role::Server, H2Error::ProtocolError);
+            let mut plen = 0usize; for &o in origins { ensure!(o.len() <= u16::MAX as usize, H2Error::FrameSizeError); plen = plen.checked_add(2 + o.len()).ok_or(H2Error::FrameSizeError)?; }
+            ensure!(plen <= self.remote_max_frame_size as usize, H2Error::FrameSizeError); out.reserve(FRAME_HEADER_LEN + plen);
+            write_atomic(out, |out| -> Result<(), H2Error> { FrameHeader { length: plen as u32, frame_type: FrameType::Origin, flags: 0, stream_id: 0 }.encode_into(out)?; for &o in origins { out.try_extend_from_slice(&(o.len() as u16).to_be_bytes())?; if !o.is_empty() { out.try_extend_from_slice(o)?; } } Ok(()) })
+        }
         /// Verifies and consumes the 24-byte client connection preface from `buf`.
         pub fn feed_preface(&mut self, buf: &[u8]) -> Result<usize, H2Error> { let c = crate::frame::verify_preface(buf)?; self.preface_received = true; Ok(c) }
         /// Consumes and returns the most recent stream-level [`StreamErrorContext`], if any.
@@ -486,7 +523,7 @@ impl H2Connection {
             let parsed = parse_h2c_upgrade_head(raw, &config, &mut stack, &mut heap)?; let settings_bytes = decode_h2c_settings(parsed.settings_raw, max_frame_size, &mut s_stack, &mut s_heap)?;
             let mut conn = Self::new(config); let (head, prio_val) = populate_h2c_scratch(raw, if heap.is_empty() { &stack[..parsed.kept_count] } else { &heap }, &parsed, &conn.config, &mut conn.scratch)?;
             conn.apply_remote_settings(settings_bytes, true)?; conn.last_remote_stream_id = 1;
-            conn.insert_stream(1, StreamInit { state: StreamState::HalfClosedRemote, expected: head.content_length, headers_received: true, local_headers_sent: false, method: head.request_method(&conn.scratch), priority: prio_val.map_or(StreamPriority::DEFAULT, StreamPriority::parse_or_default) })?; Ok((conn, head, parsed.consumed)) }
+            conn.insert_stream(1, StreamInit { state: StreamState::HalfClosedRemote, expected: head.content_length, out_expected: None, headers_received: true, local_headers_sent: false, method: head.request_method(&conn.scratch), priority: prio_val.map_or(StreamPriority::DEFAULT, StreamPriority::parse_or_default) })?; Ok((conn, head, parsed.consumed)) }
         #[inline] fn effective_stream_initial_window_size(&self) -> u32 { self.cold.as_deref().and_then(|c| c.pending_local_settings.iter().rev().find_map(|p| p.initial_window_size.map(|(_, _, f)| f))).unwrap_or(self.active_initial_window_size) }
         /// Resizes local `SETTINGS_INITIAL_WINDOW_SIZE` safely within RFC 9113 §6.9.2 bounds, emitting a `SETTINGS` frame when changed.
         pub fn set_stream_recv_window_target(&mut self, target: u32, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { let base = self.effective_stream_initial_window_size(); let safe = clamp_stream_window_target(target, base, self.active_initial_window_size, &mut self.streams); if safe == base { Ok(0) } else { self.send_settings(&[Setting { id: SettingId::InitialWindowSize, value: safe }], out) } }
@@ -530,24 +567,28 @@ impl H2Connection {
                 if emit_stream { encode_frame(&Frame::WindowUpdate { stream_id, increment: total_stream }, out)?; } Ok(()) })?;
             self.active_conn_recv_window -= absorb; if emit_conn { (self.conn_recv_window, self.pending_conn_release) = (self.conn_recv_window + replenish_conn as i64, 0); } else { self.pending_conn_release = replenish_conn; }
             if stream_can_recv && let Some(e) = self.streams.get_mut(stream_id) { if emit_stream { (e.recv_window, e.pending_release) = (e.recv_window + total_stream as i32, 0); } else { e.pending_release = total_stream; } } Ok(written) }
-        fn send_request_inner(&mut self, end_stream: bool, method: RequestMethod, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
+        fn send_request_inner(&mut self, end_stream: bool, method: RequestMethod, content_length: Option<u64>, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<u32, H2Error> {
             let sid = self.next_local_stream_id; ensure!(sid <= STREAM_ID_MASK, H2Error::InvalidStreamId); ensure!(self.remote_goaway_last_stream_id.is_none(), H2Error::RefusedStream);
+            ensure!(!(end_stream && content_length.is_some_and(|cl| cl != 0)), H2Error::ContentLengthMismatch);
             let max_out = self.remote_max_concurrent_streams.map_or(self.config.max_local_concurrent_streams, |m| m.min(self.config.max_local_concurrent_streams)); ensure!(self.active_stream_count() < max_out as usize, H2Error::MaxConcurrentStreamsExceeded);
             self.encode_and_write_headers(sid, end_stream, list_size, out, headers)?; (self.next_local_stream_id, self.last_local_stream_id) = (sid.saturating_add(2), sid);
-            self.insert_stream(sid, StreamInit { state: if end_stream { StreamState::HalfClosedLocal } else { StreamState::Open }, expected: None, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::default() })?; Ok(sid) }
-        fn send_response_inner(&mut self, stream_id: u32, status: u16, end_stream: bool, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
-            self.writable_stream(stream_id, false)?; let w = self.encode_and_write_headers(stream_id, end_stream, list_size, out, headers)?; if let Some(e) = self.streams.get_mut(stream_id) { e.set_local_headers_sent(); if status >= 300 && e.request_method() == RequestMethod::Connect { e.flags &= !FLAG_METHOD_MASK; } }
+            self.insert_stream(sid, StreamInit { state: if end_stream { StreamState::HalfClosedLocal } else { StreamState::Open }, expected: None, out_expected: content_length, headers_received: false, local_headers_sent: true, method, priority: StreamPriority::default() })?; Ok(sid) }
+        fn send_response_inner(&mut self, stream_id: u32, (status, content_length, list_size): (u16, Option<u64>, usize), end_stream: bool, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> {
+            let method = self.writable_stream(stream_id, false)?.request_method(); let expected = expected_response_body_len(status, content_length, method);
+            ensure!(!(end_stream && expected.is_some_and(|cl| cl != 0)), H2Error::ContentLengthMismatch);
+            let w = self.encode_and_write_headers(stream_id, end_stream, list_size, out, headers)?; if let Some(e) = self.streams.get_mut(stream_id) { e.set_local_headers_sent(); e.set_out_body_expected(expected); if status >= 300 && e.request_method() == RequestMethod::Connect { e.flags &= !FLAG_METHOD_MASK; } }
             if end_stream { self.close_local(stream_id); } Ok(w) }
-        fn send_trailers_inner(&mut self, stream_id: u32, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> { ensure!(self.writable_stream(stream_id, true)?.request_method() != RequestMethod::Connect, H2Error::ProtocolError); let w = self.encode_and_write_headers(stream_id, true, list_size, out, headers)?; self.close_local(stream_id); Ok(w) }
+        fn send_trailers_inner(&mut self, stream_id: u32, list_size: usize, out: &mut (impl ByteSink + ?Sized), headers: OutboundHeaders<'_>) -> Result<usize, H2Error> { let e = self.writable_stream(stream_id, true)?; ensure!(e.request_method() != RequestMethod::Connect, H2Error::ProtocolError); e.finish_out_body()?; let w = self.encode_and_write_headers(stream_id, true, list_size, out, headers)?; self.close_local(stream_id); Ok(w) }
         fn write_data_slice(&mut self, stream_id: u32, slice: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+            if let Some(e) = self.streams.get(stream_id) { e.check_out_body(slice.len(), end_stream)?; }
             let max_f = self.remote_max_frame_size as usize;
             let written = write_atomic(out, |out| -> Result<(), H2Error> { if slice.is_empty() { encode_frame(&Frame::Data { stream_id, end_stream, data: &[], pad_len: 0 }, out)?; } else { let mut rem = slice; while !rem.is_empty() { let (chunk, next) = rem.split_at(rem.len().min(max_f)); encode_frame(&Frame::Data { stream_id, end_stream: end_stream && next.is_empty(), data: chunk, pad_len: 0 }, out)?; rem = next; } } Ok(()) })?;
-            if !slice.is_empty() { let len = slice.len() as i64; self.conn_send_window -= len; if let Some(slot) = self.streams.slot_of(stream_id) { let e = self.streams.get_slot_mut(slot); e.send_window -= len as i32; let (u, dep, inc) = (e.priority.urgency.min(7) as usize, e.send_window <= 0, e.priority.incremental); if !end_stream { if inc && !dep && self.queues.lazy_writable { self.queues.materialize_writable(&mut self.streams); } let e = self.streams.get_slot(slot); let (rw, rr) = (inc && e.links[QUEUE_WRITABLE].next != SLOT_NONE && e.is_linked(QUEUE_WRITABLE), inc && e.links[QUEUE_READY].next != SLOT_NONE && e.is_linked(QUEUE_READY)); self.queues.on_data_sent_slot(&mut self.streams, slot, u, dep, rw, rr); } } }
+            if !slice.is_empty() { let len = slice.len() as i64; self.conn_send_window -= len; if let Some(slot) = self.streams.slot_of(stream_id) { let e = self.streams.get_slot_mut(slot); e.send_window -= len as i32; e.advance_out_body(slice.len()); let (u, dep, inc) = (e.priority.urgency.min(7) as usize, e.send_window <= 0, e.priority.incremental); if !end_stream { if inc && !dep && self.queues.lazy_writable { self.queues.materialize_writable(&mut self.streams); } let e = self.streams.get_slot(slot); let (rw, rr) = (inc && e.links[QUEUE_WRITABLE].next != SLOT_NONE && e.is_linked(QUEUE_WRITABLE), inc && e.links[QUEUE_READY].next != SLOT_NONE && e.is_linked(QUEUE_READY)); self.queues.on_data_sent_slot(&mut self.streams, slot, u, dep, rw, rr); } } }
             if end_stream { self.close_local(stream_id); } Ok(written) }
         /// Encodes `DATA` frame(s) respecting peer `max_frame_size` and deducting connection & stream send windows.
-        pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { let send_win = self.writable_stream(stream_id, true)?.send_window as i64; ensure!(data.is_empty() || ((data.len() as i64) <= self.conn_send_window && (data.len() as i64) <= send_win), H2Error::FlowControlError); self.write_data_slice(stream_id, data, end_stream, out) }
+        pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> { let e = self.writable_stream(stream_id, true)?; e.check_out_body(data.len(), end_stream)?; let send_win = e.send_window as i64; ensure!(data.is_empty() || ((data.len() as i64) <= self.conn_send_window && (data.len() as i64) <= send_win), H2Error::FlowControlError); self.write_data_slice(stream_id, data, end_stream, out) }
         /// Encodes as much of `data` as fits in available send windows, returning `(payload_bytes_sent, wire_bytes_written)`.
-        pub fn send_data_partial(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> { let send_win = self.writable_stream(stream_id, true)?.send_window as i64; if data.is_empty() { return self.write_data_slice(stream_id, &[], end_stream, out).map(|w| (0, w)); } let avail = self.conn_send_window.min(send_win).max(0) as usize; if avail == 0 { return Ok((0, 0)); } let n = data.len().min(avail); Ok((n, self.write_data_slice(stream_id, &data[..n], end_stream && n == data.len(), out)?)) }
+        pub fn send_data_partial(&mut self, stream_id: u32, data: &[u8], end_stream: bool, out: &mut (impl ByteSink + ?Sized)) -> Result<(usize, usize), H2Error> { let e = self.writable_stream(stream_id, true)?; e.check_out_body(data.len(), end_stream)?; let send_win = e.send_window as i64; if data.is_empty() { return self.write_data_slice(stream_id, &[], end_stream, out).map(|w| (0, w)); } let avail = self.conn_send_window.min(send_win).max(0) as usize; if avail == 0 { return Ok((0, 0)); } let n = data.len().min(avail); Ok((n, self.write_data_slice(stream_id, &data[..n], end_stream && n == data.len(), out)?)) }
         /// Encodes a `SETTINGS` frame into `out`, validating parameters and queuing changes to take effect on `SETTINGS ACK`.
         pub fn send_settings(&mut self, settings: &[Setting], out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
             ensure!(self.pending_settings_acks() < MAX_PENDING_LOCAL_SETTINGS as u32, H2Error::ControlFrameLimitExceeded); ensure!(settings.len().checked_mul(6).is_some_and(|l| l <= self.remote_max_frame_size as usize), H2Error::FrameSizeError);
@@ -619,6 +660,45 @@ impl H2Connection {
         }
         /// Parses and processes a single HTTP/2 frame from `buf`, returning `Err((error, consumed))` on failure so callers can advance past stream-scoped errors.
         #[inline] pub fn feed_frame_with_consumed<'a>(&mut self, buf: &'a [u8]) -> Result<(H2Event<'a>, usize), (H2Error, usize)> { self.feed_frame(buf).map_err(|err| (err, self.last_consumed_frame_len as usize)) }
+        #[cold] #[inline(never)] fn emit_pending_reply(&mut self, reply: PendingReply, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, H2Error> {
+            match reply {
+                PendingReply::SettingsAck => encode_frame(&Frame::Settings { ack: true, payload: &[] }, out),
+                PendingReply::PingAck(opaque_data) => encode_frame(&Frame::Ping { ack: true, opaque_data }, out),
+                PendingReply::RstStream(stream_id, error_code) => encode_frame(&Frame::RstStream { stream_id, error_code }, out),
+                PendingReply::GoAway(last_stream_id, error_code) => self.send_goaway(last_stream_id, error_code, &[], out),
+            }
+        }
+        #[cold] #[inline(never)] fn flush_pending_reply(&mut self, out: &mut (impl ByteSink + ?Sized)) -> Result<usize, FeedError> {
+            let Some(reply) = self.cold.as_deref().and_then(|c| c.pending_reply) else { return Ok(0) };
+            let w = self.emit_pending_reply(reply, out).map_err(|error| FeedError { error, consumed: 0, written: 0 })?;
+            if let Some(c) = self.cold.as_deref_mut() { c.pending_reply = None; } Ok(w)
+        }
+        #[cold] #[inline(never)] fn precheck_reply_capacity(&self, buf: &[u8], out: &mut (impl ByteSink + ?Sized)) -> bool {
+            if out.is_unbounded() || self.continuation.is_some() || (self.config.require_preface && self.config.role == H2Role::Server && !self.preface_received) { return true; }
+            let Some((hdr, rest)) = buf.split_first_chunk::<FRAME_HEADER_LEN>() else { return true };
+            let raw = decode_raw_header(hdr); if (raw.length as usize) > rest.len() { return true; }
+            let need = match raw.ty { 4 if (raw.flags & FrameFlags::ACK) == 0 => 9, 6 if (raw.flags & FrameFlags::ACK) == 0 => 17, 5 => 13, _ => return true };
+            sink_has_capacity(out, need)
+        }
+        #[cold] #[inline(never)] fn finish_feed_into_err(&mut self, error: H2Error, consumed: usize, prev_written: usize, out: &mut (impl ByteSink + ?Sized)) -> FeedError {
+            let reply = if error.is_stream_error() { self.take_last_stream_error().map(|c| PendingReply::RstStream(c.stream_id, c.error_code)) }
+                else if error.is_connection_error() && self.local_goaway_last_stream_id.is_none_or(|p| self.last_remote_stream_id <= p) { Some(PendingReply::GoAway(self.last_remote_stream_id, error.error_code())) } else { None };
+            if let Some(r) = reply { match self.emit_pending_reply(r, out) { Ok(w) => return FeedError { error, consumed, written: prev_written + w }, Err(e) => { if e == H2Error::BufferTooSmall { self.cold_mut().pending_reply = Some(r); } return FeedError { error: e, consumed, written: prev_written }; } } }
+            FeedError { error, consumed, written: prev_written }
+        }
+        /// Transactionally processes a single HTTP/2 frame from `buf` and emits mandatory RFC 9113 replies (`SETTINGS ACK`, `PING ACK`, `RST_STREAM`, `GOAWAY`) atomically into `out`.
+        #[inline] pub fn feed_frame_into<'a>(&mut self, buf: &'a [u8], out: &mut (impl ByteSink + ?Sized)) -> Result<FeedOutcome<'a>, FeedError> {
+            let prev_w = if self.cold.as_deref().is_some_and(|c| c.pending_reply.is_some()) { self.flush_pending_reply(out)? } else { 0 };
+            if !out.is_unbounded() && !self.precheck_reply_capacity(buf, out) { return Err(FeedError { error: H2Error::BufferTooSmall, consumed: 0, written: prev_w }); }
+            match self.feed_frame_with_consumed(buf) {
+                Ok((event, consumed)) => {
+                    let reply = match event { H2Event::Settings { ack: false } => Some(PendingReply::SettingsAck), H2Event::Ping { ack: false, opaque_data } => Some(PendingReply::PingAck(opaque_data)), H2Event::PushPromiseCancelled { promised_stream_id, .. } => Some(PendingReply::RstStream(promised_stream_id, ErrorCode::Cancel)), _ => None };
+                    if let Some(r) = reply { match self.emit_pending_reply(r, out) { Ok(w) => return Ok(FeedOutcome { event, consumed, written: prev_w + w }), Err(error) => { if error == H2Error::BufferTooSmall { self.cold_mut().pending_reply = Some(r); } return Err(FeedError { error, consumed, written: prev_w }); } } }
+                    Ok(FeedOutcome { event, consumed, written: prev_w })
+                }
+                Err((err, consumed)) => Err(self.finish_feed_into_err(err, consumed, prev_w, out)),
+            }
+        }
         #[cold] #[inline(never)] fn handle_control_frame<'a>(&mut self, frame: Frame<'a>, frame_sid: &mut u32) -> Result<H2Event<'a>, H2Error> {
             match frame {
                 Frame::Settings { ack, payload } => { if ack { self.apply_acked_local_settings()?; } else { ensure!(self.control_frame_streak < self.config.max_control_frames, H2Error::ControlFrameLimitExceeded); self.apply_remote_settings(payload, false)?; self.control_frame_streak = self.control_frame_streak.saturating_add(1); self.remote_settings_received = true; } Ok(H2Event::Settings { ack }) }
@@ -630,6 +710,8 @@ impl H2Connection {
                 Frame::RstStream { stream_id, error_code } => { *frame_sid = stream_id; self.handle_rst_stream(stream_id).map(|()| H2Event::RstStream { stream_id, error_code }) }
                 Frame::Continuation { stream_id, end_headers, header_block } => { *frame_sid = stream_id; self.handle_continuation(stream_id, end_headers, header_block) }
                 Frame::PushPromise { stream_id, end_headers, promised_stream_id, header_block, .. } => { *frame_sid = stream_id; self.handle_push_promise(stream_id, end_headers, promised_stream_id, header_block) }
+                Frame::AltSvc { stream_id, origin, field_value } => { self.record_control_frame()?; if self.config.role == H2Role::Server || (stream_id == 0) == origin.is_empty() { Ok(H2Event::Ignored { frame_type: FrameType::AltSvc, stream_id }) } else { Ok(H2Event::AltSvc { stream_id, origin, field_value }) } }
+                Frame::Origin { payload } => { self.record_control_frame()?; if self.config.role == H2Role::Server { Ok(H2Event::Ignored { frame_type: FrameType::Origin, stream_id: 0 }) } else { Ok(H2Event::Origin { payload }) } }
                 Frame::Unknown { header, .. } => self.record_control_frame().map(|()| H2Event::Ignored { frame_type: header.frame_type, stream_id: header.stream_id }),
                 Frame::Headers { .. } | Frame::Data { .. } => unreachable!(),
             }
@@ -674,7 +756,7 @@ impl H2Connection {
             let (head, method) = if let Some(h) = self.scratch.try_fast_request(&self.config.header_security) { (h.into(), RequestMethod::Other) } else { let h = validate_h2_request(&self.scratch, &self.config.header_security)?; (h, h.request_method(&self.scratch)) };
             if let Some(cl) = head.content_length { ensure!(cl <= self.config.max_body, H2Error::BodyTooLarge); if end_stream { ensure!(cl == 0, H2Error::ContentLengthMismatch); } }
             let prio = if self.cold.is_none() && self.scratch.priority_value().is_none() { StreamPriority::DEFAULT } else { self.resolve_request_priority(stream_id) };
-            self.insert_stream(stream_id, StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected: head.content_length, headers_received: true, local_headers_sent: false, method, priority: prio })?;
+            self.insert_stream(stream_id, StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected: head.content_length, out_expected: None, headers_received: true, local_headers_sent: false, method, priority: prio })?;
             if self.control_frame_streak > 0 { self.control_frame_streak = self.control_frame_streak.saturating_sub(2); } Ok(H2Event::RequestHeaders { stream_id, head, end_stream })
         }
         #[inline(always)] fn handle_headers<'a>(&mut self, stream_id: u32, end_stream: bool, end_headers: bool, header_block: &[u8]) -> Result<H2Event<'a>, H2Error> {
@@ -711,7 +793,7 @@ impl H2Connection {
             let head = self.fail_stream(stream_id, validate_h2_response(&self.scratch, &self.config.header_security))?;
             if head.status < 200 {
                 self.fail_stream(stream_id, if end_stream { Err(H2Error::StreamProtocolError) } else { Ok(()) })?; let max_info = self.config.max_informational_responses;
-                if let Some(e) = self.streams.get_mut(stream_id) { e.informational_count = e.informational_count.saturating_add(1); if e.informational_count > max_info { self.remove_stream(stream_id); return Err(H2Error::ControlFrameLimitExceeded); } }
+                if let Some(e) = self.streams.get_mut(stream_id) { e.informational_count = e.informational_count.saturating_add(1); if (e.informational_count as u32) > max_info { self.remove_stream(stream_id); return Err(H2Error::ControlFrameLimitExceeded); } }
                 self.record_control_frame()?; return Ok(H2Event::InformationalResponse { stream_id, head }); }
             if let Some(slot) = self.streams.slot_of(stream_id) {
                 let e = self.streams.get_slot_mut(slot); let tunnel = e.request_method() == RequestMethod::Connect && if head.status < 300 { true } else { e.flags &= !FLAG_METHOD_MASK; false };
