@@ -23,13 +23,29 @@ extern crate alloc;
 extern crate marbhttp_header_secure;
 
 macro_rules! wire_enum {
+    ($(#[$ed:meta])* pub enum $name:ident (u8, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {
+        $(#[$ed])* #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var = $val,)* #[doc = $udoc] Unknown(u8) = u8::MAX }
+        impl $name {
+            const LUT: [Self; 256] = {
+                let mut t = [Self::Unknown(0); 256];
+                let mut i = 0usize;
+                while i < 256 { t[i] = match i as u8 { $($val => Self::$var,)* other => Self::Unknown(other) }; i += 1; }
+                t
+            };
+            /// Converts a raw wire identifier into this enum.
+            #[inline(always)] pub const fn $from(v: u8) -> Self { Self::LUT[v as usize] }
+            /// Returns the raw wire identifier.
+            #[inline(always)] pub const fn $as(self) -> u8 { match self { $(Self::$var => $val,)* Self::Unknown(v) => v } }
+        }
+        wire_enum!(@disp $name { $($var $(=> $disp)?,)* });
+    };
     ($(#[$ed:meta])* pub enum $name:ident ($repr:ty, $from:ident, $as:ident, $udoc:literal) { $($var:ident = $val:literal $(=> $disp:literal)?, $doc:literal;)* }) => {
         $(#[$ed])* #[repr($repr)] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $(#[doc = $doc] $var = $val,)* #[doc = $udoc] Unknown($repr) = <$repr>::MAX }
         impl $name {
             /// Converts a raw wire identifier into this enum.
             #[inline(always)] pub const fn $from(v: $repr) -> Self { match v { $($val => Self::$var,)* other => Self::Unknown(other) } }
             /// Returns the raw wire identifier.
-            #[inline(always)] pub const fn $as(self) -> $repr { if let Self::Unknown(v) = self { return v; } match self { $(Self::$var => $val,)* Self::Unknown(_) => 0 } }
+            #[inline(always)] pub const fn $as(self) -> $repr { match self { $(Self::$var => $val,)* Self::Unknown(v) => v } }
         }
         wire_enum!(@disp $name { $($var $(=> $disp)?,)* });
     };

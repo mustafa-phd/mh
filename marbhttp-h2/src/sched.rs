@@ -117,39 +117,109 @@ compact_items! {
         #[inline] pub(crate) fn try_for_each_mut(&mut self, mut f: impl FnMut(&mut StreamEntry) -> Result<(), H2Error>) -> Result<(), H2Error> { if self.inline_mask != 0 { f(&mut self.inline[0])?; } for e in &mut self.overflow { f(e)?; } Ok(()) }
         #[inline(always)] pub(crate) fn overflow_slot_range(&self) -> core::ops::Range<u32> { (INLINE_SLOTS as u32)..((INLINE_SLOTS + self.overflow.len()) as u32) }
     }
-    #[derive(Clone, Copy, Debug)] struct StreamQueuesInner { buckets: [UrgencyBuckets<u32>; 2], lazy_writable: bool }
-    #[derive(Clone, Debug)] pub(crate) struct StreamQueues { inner: Option<Box<StreamQueuesInner>> }
+    #[derive(Clone, Copy, Debug)] struct IntrusiveList { head: u32, tail: u32 }
+    impl IntrusiveList {
+        const EMPTY: Self = Self { head: SLOT_NONE, tail: SLOT_NONE };
+        #[inline(always)] const fn head(&self) -> Option<u32> { if self.head == SLOT_NONE { None } else { Some(self.head) } }
+        #[inline(always)] fn link_tail(&mut self, slot: u32, table: &mut StreamTable, q: usize) -> IntrusiveLink<u32> { let old_tail = self.tail; if old_tail != SLOT_NONE { table.get_slot_mut(old_tail).links[q].next = slot; } else { self.head = slot; } self.tail = slot; IntrusiveLink { prev: old_tail, next: SLOT_NONE } }
+        #[inline(always)] fn unlink_links(&mut self, link: IntrusiveLink<u32>, table: &mut StreamTable, q: usize) -> bool {
+            if link.prev != SLOT_NONE { table.get_slot_mut(link.prev).links[q].next = link.next; } else { self.head = link.next; }
+            if link.next != SLOT_NONE { table.get_slot_mut(link.next).links[q].prev = link.prev; } else { self.tail = link.prev; } self.head == SLOT_NONE
+        }
+        #[inline(always)] fn remap_slot(&mut self, new_slot: u32, link: IntrusiveLink<u32>, table: &mut StreamTable, q: usize) {
+            if link.prev != SLOT_NONE { table.get_slot_mut(link.prev).links[q].next = new_slot; } else { self.head = new_slot; }
+            if link.next != SLOT_NONE { table.get_slot_mut(link.next).links[q].prev = new_slot; } else { self.tail = new_slot; }
+        }
+    }
+    #[derive(Clone, Copy, Debug)] struct SchedBuckets { buckets: [IntrusiveList; 8], mask: u8 }
+    impl SchedBuckets {
+        const EMPTY: Self = Self { buckets: [IntrusiveList::EMPTY; 8], mask: 0 };
+        #[inline(always)] fn peek_highest(&self) -> Option<u32> { if self.mask == 0 { None } else { self.buckets[self.mask.trailing_zeros() as usize].head() } }
+        #[inline(always)] fn link_tail(&mut self, u: usize, slot: u32, table: &mut StreamTable, q: usize) -> IntrusiveLink<u32> { self.mask |= 1u8 << u; self.buckets[u].link_tail(slot, table, q) }
+        #[inline(always)] fn unlink_links(&mut self, u: usize, link: IntrusiveLink<u32>, table: &mut StreamTable, q: usize) { if self.buckets[u].unlink_links(link, table, q) { self.mask &= !(1u8 << u); } }
+        #[inline(always)] fn remap_slot(&mut self, u: usize, new_slot: u32, link: IntrusiveLink<u32>, table: &mut StreamTable, q: usize) { self.buckets[u].remap_slot(new_slot, link, table, q); }
+    }
+    const LAZY_RESCAN_LIMIT: usize = 8;
+    #[derive(Clone, Copy, Debug)] struct StreamQueuesInner { buckets: [SchedBuckets; 2], lazy_writable: bool }
+    #[derive(Clone, Debug)] pub(crate) struct StreamQueues { inner: Option<Box<StreamQueuesInner>>, lazy_best_key: u64, lazy_best_slot: u32 }
     impl StreamQueues {
-        #[inline(always)] pub(crate) const fn new() -> Self { Self { inner: None } }
+        #[inline(always)] pub(crate) const fn new() -> Self { Self { inner: None, lazy_best_key: u64::MAX, lazy_best_slot: SLOT_NONE } }
         #[inline(always)] pub(crate) fn is_lazy_writable(&self) -> bool { self.inner.as_deref().is_none_or(|q| q.lazy_writable) }
-        #[cold] #[inline(never)] fn ensure_inner(&mut self) -> &mut StreamQueuesInner { self.inner.get_or_insert_with(|| Box::new(StreamQueuesInner { buckets: [UrgencyBuckets::EMPTY; 2], lazy_writable: true })) }
-        #[inline(always)] pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i32) -> Option<u32> { if conn_send_window <= 0 { return None; } match self.inner.as_deref() { None => if Q == QUEUE_WRITABLE { Self::scan_inline_writable(table) } else { None }, Some(q) => if Q == QUEUE_WRITABLE && q.lazy_writable { Self::scan_inline_writable(table) } else { q.buckets[Q].peek_highest().map(|s| table.get_slot(s).sid) } } }
-        #[inline] fn scan_inline_writable(table: &StreamTable) -> Option<u32> {
-            let mut best: Option<(u8, u32)> = None;
-            if table.inline_mask != 0 { let e = &table.inline[0]; if table.overflow.is_empty() { return e.is_writable().then_some(e.sid); } else if e.is_writable() { best = Some((e.priority.urgency.min(7), e.sid)); } }
-            for e in &table.overflow { if e.is_writable() { let key = (e.priority.urgency.min(7), e.sid); if best.is_none_or(|b| key < b) { best = Some(key); } } } best.map(|(_, sid)| sid) }
+        #[inline(always)] const fn lazy_key(u: u8, sid: u32) -> u64 { (((if u > 7 { 7 } else { u }) as u64) << 32) | (sid as u64) }
+        #[inline(always)] pub(crate) fn note_lazy_writable(&mut self, slot: u32, sid: u32, u: u8) { let key = Self::lazy_key(u, sid); if key < self.lazy_best_key { (self.lazy_best_key, self.lazy_best_slot) = (key, slot); } }
+        #[cold] #[inline(never)] fn ensure_inner(&mut self) -> &mut StreamQueuesInner { self.inner.get_or_insert_with(|| Box::new(StreamQueuesInner { buckets: [SchedBuckets::EMPTY; 2], lazy_writable: true })) }
+        #[inline(always)] pub(crate) fn next<const Q: usize>(&self, table: &StreamTable, conn_send_window: i32) -> Option<u32> {
+            if conn_send_window <= 0 { return None; }
+            match self.inner.as_deref() {
+                None => if Q == QUEUE_WRITABLE && self.lazy_best_slot != SLOT_NONE { Some(table.get_slot(self.lazy_best_slot).sid) } else { None },
+                Some(q) => if Q == QUEUE_WRITABLE && q.lazy_writable { (self.lazy_best_slot != SLOT_NONE).then(|| table.get_slot(self.lazy_best_slot).sid) } else { q.buckets[Q].peek_highest().map(|s| table.get_slot(s).sid) },
+            }
+        }
+        #[cold] #[inline(never)] fn refresh_lazy_best(&mut self, table: &mut StreamTable) {
+            if table.len() > LAZY_RESCAN_LIMIT { self.materialize_writable(table); return; }
+            (self.lazy_best_key, self.lazy_best_slot) = (u64::MAX, SLOT_NONE);
+            if table.inline_mask != 0 { let e = &table.inline[0]; if e.is_writable() { self.note_lazy_writable(0, e.sid, e.priority.urgency); } }
+            for (i, e) in table.overflow.iter().enumerate() { if e.is_writable() { self.note_lazy_writable((INLINE_SLOTS + i) as u32, e.sid, e.priority.urgency); } }
+        }
         #[cold] #[inline(never)] pub(crate) fn materialize_writable(&mut self, table: &mut StreamTable) {
-            let q = self.ensure_inner(); if !q.lazy_writable { return; } q.lazy_writable = false; let mut items = Vec::with_capacity(table.len());
+            if !self.is_lazy_writable() { return; }
+            (self.lazy_best_key, self.lazy_best_slot) = (u64::MAX, SLOT_NONE);
+            let q = self.ensure_inner(); q.lazy_writable = false;
+            let mut items = Vec::with_capacity(table.len());
             if table.inline_mask != 0 { let e = &table.inline[0]; if e.is_writable() { items.push((e.sid, 0u32, e.priority.urgency.min(7) as usize)); } }
             for (i, e) in table.overflow.iter().enumerate() { if e.is_writable() { items.push((e.sid, (INLINE_SLOTS + i) as u32, e.priority.urgency.min(7) as usize)); } }
             if items.len() > 1 { items.sort_unstable_by_key(|&(sid, _, _)| sid); } for &(_, slot, u) in &items { Self::link_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); } }
-        #[inline(always)] fn link_slot_in<const Q: usize>(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32, u: usize) { if (table.get_slot(slot).flags & LINKED_FLAGS[Q]) != 0 { return; } let l = q.buckets[Q].link_tail(u, slot, table, |t, s| Some(&mut t.get_slot_mut(s).links[Q])); let e = table.get_slot_mut(slot); (e.links[Q], e.flags) = (l, e.flags | LINKED_FLAGS[Q]); }
-        #[inline(always)] fn unlink_slot_in<const Q: usize>(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32, u: usize) { let e = table.get_slot_mut(slot); if (e.flags & LINKED_FLAGS[Q]) == 0 { return; } let link = core::mem::replace(&mut e.links[Q], IntrusiveLink::EMPTY); e.flags &= !LINKED_FLAGS[Q]; q.buckets[Q].unlink_links(u, link, table, |t, s| Some(&mut t.get_slot_mut(s).links[Q])); }
-        #[inline(always)] fn remap_slot_in<const Q: usize>(q: &mut StreamQueuesInner, table: &mut StreamTable, u: usize, new_slot: u32, link: IntrusiveLink<u32>) { if link.prev != SLOT_NONE && link.next != SLOT_NONE { table.get_slot_mut(link.prev).links[Q].next = new_slot; table.get_slot_mut(link.next).links[Q].prev = new_slot; } else { q.buckets[Q].unlink_links(u, link, table, |t, s| Some(&mut t.get_slot_mut(s).links[Q])); q.buckets[Q].push_back(u, new_slot, table, |t, s| Some(&mut t.get_slot_mut(s).links[Q])); if link.prev == SLOT_NONE && link.next != SLOT_NONE { while let Some(h) = q.buckets[Q].head(u) && h != new_slot { Self::rotate_slot_in::<Q>(q, table, h, u); } } } }
+        #[inline(always)] fn link_slot_in<const Q: usize>(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32, u: usize) { if (table.get_slot(slot).flags & LINKED_FLAGS[Q]) != 0 { return; } let l = q.buckets[Q].link_tail(u, slot, table, Q); let e = table.get_slot_mut(slot); (e.links[Q], e.flags) = (l, e.flags | LINKED_FLAGS[Q]); }
+        #[inline(always)] fn unlink_slot_in<const Q: usize>(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32, u: usize) { let e = table.get_slot_mut(slot); if (e.flags & LINKED_FLAGS[Q]) == 0 { return; } let link = core::mem::replace(&mut e.links[Q], IntrusiveLink::EMPTY); e.flags &= !LINKED_FLAGS[Q]; q.buckets[Q].unlink_links(u, link, table, Q); }
+        #[inline(always)] fn remap_slot_in<const Q: usize>(q: &mut StreamQueuesInner, table: &mut StreamTable, u: usize, new_slot: u32, link: IntrusiveLink<u32>) { q.buckets[Q].remap_slot(u, new_slot, link, table, Q); }
         #[inline(always)] fn rotate_slot_in<const Q: usize>(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32, u: usize) { Self::unlink_slot_in::<Q>(q, table, slot, u); Self::link_slot_in::<Q>(q, table, slot, u); }
         #[cold] #[inline(never)] fn link_inserted_writable(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32) { let e = table.get_slot(slot); if e.is_writable() { let u = e.priority.urgency.min(7) as usize; Self::link_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); } }
-        #[inline(always)] pub(crate) fn insert_stream(&mut self, table: &mut StreamTable, sid: u32, entry: StreamEntry) { let slot = table.insert_slot(sid, entry); if let Some(q) = self.inner.as_deref_mut() && !q.lazy_writable { Self::link_inserted_writable(q, table, slot); } }
-        #[cold] #[inline(never)] fn remove_slot_queued(q: &mut StreamQueuesInner, table: &mut StreamTable, slot: u32) {
+        #[inline(always)] pub(crate) fn insert_stream(&mut self, table: &mut StreamTable, sid: u32, entry: StreamEntry) {
+            let (writable, u) = (entry.is_writable(), entry.priority.urgency);
+            let slot = table.insert_slot(sid, entry);
+            if let Some(q) = self.inner.as_deref_mut() && !q.lazy_writable { Self::link_inserted_writable(q, table, slot); }
+            else if writable { self.note_lazy_writable(slot, sid, u); }
+        }
+        #[cold] #[inline(never)] fn remove_slot_queued(&mut self, table: &mut StreamTable, slot: u32) {
+            let q = self.inner.as_deref_mut().unwrap(); let lazy = q.lazy_writable;
             let e = *table.get_slot(slot); let u = e.priority.urgency.min(7) as usize; if e.is_linked(QUEUE_WRITABLE) { Self::unlink_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); } let lr = e.is_linked(QUEUE_READY); if lr { Self::unlink_slot_in::<QUEUE_READY>(q, table, slot, u); }
-            if let Some((_, new_slot)) = table.remove_slot_compact(slot) { let m = *table.get_slot(new_slot); let mu = m.priority.urgency.min(7) as usize; if m.is_linked(QUEUE_WRITABLE) { Self::remap_slot_in::<QUEUE_WRITABLE>(q, table, mu, new_slot, m.links[QUEUE_WRITABLE]); } let mr = m.is_linked(QUEUE_READY); if mr { Self::remap_slot_in::<QUEUE_READY>(q, table, mu, new_slot, m.links[QUEUE_READY]); } } }
-        #[inline(always)] pub(crate) fn remove_slot(&mut self, table: &mut StreamTable, slot: u32) { if let Some(q) = self.inner.as_deref_mut() { Self::remove_slot_queued(q, table, slot); } else { table.remove_slot_compact(slot); } }
+            let remapped = table.remove_slot_compact(slot);
+            if let Some((old_slot, new_slot)) = remapped {
+                let m = *table.get_slot(new_slot); let mu = m.priority.urgency.min(7) as usize;
+                if m.is_linked(QUEUE_WRITABLE) { Self::remap_slot_in::<QUEUE_WRITABLE>(q, table, mu, new_slot, m.links[QUEUE_WRITABLE]); }
+                let mr = m.is_linked(QUEUE_READY); if mr { Self::remap_slot_in::<QUEUE_READY>(q, table, mu, new_slot, m.links[QUEUE_READY]); }
+                if lazy && old_slot == self.lazy_best_slot { self.lazy_best_slot = new_slot; }
+            }
+            if lazy && slot == self.lazy_best_slot { self.refresh_lazy_best(table); }
+        }
+        #[inline(always)] pub(crate) fn remove_slot(&mut self, table: &mut StreamTable, slot: u32) {
+            if self.inner.is_some() { self.remove_slot_queued(table, slot); return; }
+            let was_best = slot == self.lazy_best_slot;
+            if let Some((old_slot, new_slot)) = table.remove_slot_compact(slot) && !was_best && old_slot == self.lazy_best_slot { self.lazy_best_slot = new_slot; }
+            if was_best { self.refresh_lazy_best(table); }
+        }
         #[inline(always)] pub(crate) fn remove_stream(&mut self, table: &mut StreamTable, sid: u32) -> bool { let Some(slot) = table.slot_of(sid) else { return false }; self.remove_slot(table, slot); true }
-        #[inline(always)] pub(crate) fn on_half_closed_local_slot(&mut self, table: &mut StreamTable, slot: u32) { if let Some(q) = self.inner.as_deref_mut() { let u = table.get_slot(slot).priority.urgency.min(7) as usize; Self::unlink_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); Self::unlink_slot_in::<QUEUE_READY>(q, table, slot, u); } }
+        #[inline(always)] pub(crate) fn on_half_closed_local_slot(&mut self, table: &mut StreamTable, slot: u32) {
+            if let Some(q) = self.inner.as_deref_mut() {
+                let lazy = q.lazy_writable; let u = table.get_slot(slot).priority.urgency.min(7) as usize;
+                Self::unlink_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); Self::unlink_slot_in::<QUEUE_READY>(q, table, slot, u);
+                if lazy && slot == self.lazy_best_slot { self.refresh_lazy_best(table); }
+            } else if slot == self.lazy_best_slot { self.refresh_lazy_best(table); }
+        }
         #[inline] pub(crate) fn set_priority(&mut self, table: &mut StreamTable, sid: u32, priority: StreamPriority) -> bool { let (new_prio, Some(slot)) = (StreamPriority::new(priority.urgency, priority.incremental), table.slot_of(sid)) else { return false }; let e = table.get_slot_mut(slot); let (old_u, new_u) = (e.priority.urgency.min(7) as usize, new_prio.urgency as usize); if old_u == new_u { e.priority = new_prio; return true; } else if self.is_lazy_writable() { self.materialize_writable(table); } let q = self.ensure_inner(); Self::unlink_slot_in::<QUEUE_WRITABLE>(q, table, slot, old_u); Self::unlink_slot_in::<QUEUE_READY>(q, table, slot, old_u); let e = table.get_slot_mut(slot); e.priority = new_prio; if e.is_writable() { let r = e.is_data_ready(); self.on_window_opened_slot(table, slot, new_u, r); } true }
         #[inline] pub(crate) fn set_data_ready(&mut self, table: &mut StreamTable, sid: u32, ready: bool) -> bool { let Some(slot) = table.slot_of(sid) else { return false }; let e = table.get_slot_mut(slot); let u = e.priority.urgency.min(7) as usize; if ready { e.flags |= FLAG_DATA_READY; if e.is_writable() { let q = self.ensure_inner(); Self::link_slot_in::<QUEUE_READY>(q, table, slot, u); } } else { e.flags &= !FLAG_DATA_READY; if let Some(q) = self.inner.as_deref_mut() { Self::unlink_slot_in::<QUEUE_READY>(q, table, slot, u); } } true }
         #[inline(always)] pub(crate) fn on_window_opened_slot(&mut self, table: &mut StreamTable, slot: u32, u: usize, ready: bool) { if self.is_lazy_writable() { self.materialize_writable(table); } let q = self.ensure_inner(); Self::link_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); if ready { Self::link_slot_in::<QUEUE_READY>(q, table, slot, u); } }
-        #[inline(always)] pub(crate) fn on_data_sent_slot(&mut self, table: &mut StreamTable, slot: u32, u: usize, depleted: bool, rot_w: bool, rot_r: bool) { if let Some(q) = self.inner.as_deref_mut() { if depleted { Self::unlink_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); Self::unlink_slot_in::<QUEUE_READY>(q, table, slot, u); } else { if rot_w { Self::rotate_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); }
-            if rot_r { Self::rotate_slot_in::<QUEUE_READY>(q, table, slot, u); } } } }
-        #[cold] #[inline(never)] pub(crate) fn rebuild_all(&mut self, table: &mut StreamTable) { let Some(q) = self.inner.as_deref_mut() else { return }; let (lazy, has_in, ov) = (q.lazy_writable, table.inline_mask != 0, table.overflow_slot_range()); q.buckets = [UrgencyBuckets::EMPTY; 2]; let mut visit = |slot: u32| { let e = table.get_slot_mut(slot); (e.flags, e.links) = (e.flags & !(FLAG_WRITABLE_LINKED | FLAG_READY_LINKED), [IntrusiveLink::EMPTY; 2]); if e.is_writable() { let (u, ready) = (e.priority.urgency.min(7) as usize, e.is_data_ready()); if !lazy { Self::link_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); } let r = ready; if r { Self::link_slot_in::<QUEUE_READY>(q, table, slot, u); } } }; if has_in { visit(0); } for slot in ov { visit(slot); } }
+        #[inline(always)] pub(crate) fn on_data_sent_slot(&mut self, table: &mut StreamTable, slot: u32, u: usize, depleted: bool, rot_w: bool, rot_r: bool) {
+            if (depleted || rot_w) && self.is_lazy_writable() { if depleted && slot == self.lazy_best_slot { self.refresh_lazy_best(table); } else if rot_w { self.materialize_writable(table); } }
+            if let Some(q) = self.inner.as_deref_mut() { if depleted { Self::unlink_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); Self::unlink_slot_in::<QUEUE_READY>(q, table, slot, u); } else { if rot_w && !q.lazy_writable { Self::rotate_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); }
+                if rot_r { Self::rotate_slot_in::<QUEUE_READY>(q, table, slot, u); } } }
+        }
+        #[cold] #[inline(never)] pub(crate) fn rebuild_all(&mut self, table: &mut StreamTable) {
+            let Some(q) = self.inner.as_deref_mut() else { self.refresh_lazy_best(table); return; };
+            let (lazy, has_in, ov) = (q.lazy_writable, table.inline_mask != 0, table.overflow_slot_range()); q.buckets = [SchedBuckets::EMPTY; 2];
+            let mut visit = |slot: u32| { let e = table.get_slot_mut(slot); (e.flags, e.links) = (e.flags & !(FLAG_WRITABLE_LINKED | FLAG_READY_LINKED), [IntrusiveLink::EMPTY; 2]); if e.is_writable() { let (u, ready) = (e.priority.urgency.min(7) as usize, e.is_data_ready()); if !lazy { Self::link_slot_in::<QUEUE_WRITABLE>(q, table, slot, u); } let r = ready; if r { Self::link_slot_in::<QUEUE_READY>(q, table, slot, u); } } };
+            if has_in { visit(0); } for slot in ov { visit(slot); }
+            if lazy { self.refresh_lazy_best(table); }
+        }
     }
 }
