@@ -20,25 +20,28 @@ items! {
     fn sweep_msg<M: HttpMessageOracle>(sample: &[u8], hand: &[(&[u8], bool)], valid: &[&[u8]], r: &mut SecDiffReport) -> (usize, usize, usize, usize) {
         let (mut tm, mut cm) = (0, 0);
         let chk_f = |buf: &[u8], ctx: &str, fail: &mut usize| if let Err(e) = M::verify_framing_parity(buf) { record_capped(fail, 5, || format!("{}-FRAMING-{ctx} {e}", M::TAG)); };
-        let chk_sec = |buf: &[u8], info: Option<(usize, usize, usize, u16)>, ctx: &str, fail: &mut usize| if let Some((c, hc, oc, _)) = info {
+        let chk_sec = |buf: &[u8], info: Option<(usize, usize, usize, u16)>, sp_ok: bool, ctx: &str, fail: &mut usize| if let Some((c, hc, oc, _)) = info {
             if c > buf.len() || hc > 64 || oc > 64 { record_capped(fail, 5, || format!("SECURE-{}-OOB {ctx} len={} c={c} hc={hc} oc={oc}", M::TAG, buf.len())); }
-            if M::parse_span(buf).is_err() { record_capped(fail, 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG)); }
+            if !sp_ok { record_capped(fail, 5, || format!("SECURE-{}-MONOTONIC {ctx} secure accepted but normal rejected", M::TAG)); }
         };
         for len in 0..=sample.len() {
-            let buf = &sample[..len]; check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut tm, &mut r.fails[2]);
-            assert!((M::parse_span(buf).is_ok_and(|s| s.consumed <= len && s.headers.len() <= 64) || M::parse_span(buf).is_err()) && M::lazy_consumed(buf).is_none_or(|n| n <= len));
-            chk_sec(buf, M::parse_secure_info(buf), &format!("trunc={len}"), &mut r.fails[6]); chk_f(buf, &format!("TRUNC {len}"), &mut r.fails[13]);
+            let (buf, sp) = (&sample[..len], M::parse_span(&sample[..len]));
+            check_strict_and_ntex::<M>(buf, &format!("TRUNC trunc={len}"), 5, &mut tm, &mut r.fails[2]);
+            assert!(sp.as_ref().is_ok_and(|s| s.consumed <= len && s.headers.len() <= 64) || sp.is_err());
+            assert!(M::lazy_consumed(buf).is_none_or(|n| n <= len));
+            chk_sec(buf, M::parse_secure_info(buf), sp.is_ok(), &format!("trunc={len}"), &mut r.fails[6]); chk_f(buf, &format!("TRUNC {len}"), &mut r.fails[13]);
         }
         for (i, &(buf, exp)) in hand.iter().enumerate() {
             check_strict_and_ntex::<M>(buf, &format!("CASE {i}"), usize::MAX, &mut cm, &mut r.fails[2]);
-            let si = M::parse_secure_info(buf); chk_sec(buf, si, &format!("CASE {i}"), &mut r.fails[6]);
+            let si = M::parse_secure_info(buf); chk_sec(buf, si, si.is_none() || M::parse_span(buf).is_ok(), &format!("CASE {i}"), &mut r.fails[6]);
             if si.is_some() != exp { record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VERDICT CASE {i} expected_accept={exp} got={si:?}", M::TAG)); }
             if let Err(e) = M::verify_resume(buf, i) { record_capped(&mut r.fails[8], usize::MAX, || format!("{}-CASE-RESUME-DIFF {i} {e}", M::TAG)); }
             chk_f(buf, &format!("CASE {i}"), &mut r.fails[13]);
         }
         for (i, &buf) in valid.iter().enumerate() {
-            match (M::parse_span(buf), M::parse_strict(buf)) { (Ok(s), ParseVerdict::Complete(st)) if s == st => if let Err(e) = M::verify_lazy(buf, &s) { record_capped(&mut r.fails[7], usize::MAX, || format!("FAST-VS-LAZY-DIFF {i} {e}")); }, (a, b) => record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF {i} fast={a:?} strict={b:?}", M::TAG)) }
-            let si = M::parse_secure_info(buf); chk_sec(buf, si, &format!("VALID {i}"), &mut r.fails[6]);
+            let sp = M::parse_span(buf);
+            match (&sp, M::parse_strict(buf)) { (Ok(s), ParseVerdict::Complete(st)) if *s == st => if let Err(e) = M::verify_lazy(buf, s) { record_capped(&mut r.fails[7], usize::MAX, || format!("FAST-VS-LAZY-DIFF {i} {e}")); }, (a, b) => record_capped(&mut r.fails[5], usize::MAX, || format!("FAST-VS-STRICT-{}-DIFF {i} fast={a:?} strict={b:?}", M::TAG)) }
+            let si = M::parse_secure_info(buf); chk_sec(buf, si, sp.is_ok(), &format!("VALID {i}"), &mut r.fails[6]);
             if si.is_none() { record_capped(&mut r.fails[6], usize::MAX, || format!("SECURE-{}-VALID-REJECT {i}", M::TAG)); }
             if let Err(e) = M::verify_resume(buf, i) { record_capped(&mut r.fails[8], usize::MAX, || format!("FAST-{}-RESUME-DIFF {i} {e}", M::TAG)); }
             chk_f(buf, &format!("VALID {i}"), &mut r.fails[13]);
@@ -48,6 +51,14 @@ items! {
     fn sweep_oracle(sample: &[u8], cases: &[&[u8]], tag: &str, f: fn(&[u8]) -> Result<(), String>, fail: &mut usize) -> usize {
         (0..=sample.len()).for_each(|len| if let Err(e) = f(&sample[..len]) { record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}")); });
         cases.iter().enumerate().for_each(|(i, c)| if let Err(e) = f(c) { record_capped(fail, usize::MAX, || format!("{tag}-CASE {i} {e}")); });
+        sample.len() + 1
+    }
+    fn sweep_verdict(sample: &[u8], cases: &[(&[u8], bool)], tag: &str, vtag: &str, f: fn(&[u8]) -> Result<(), String>, ok_fn: impl Fn(&[u8]) -> bool, fail: &mut usize) -> usize {
+        (0..=sample.len()).for_each(|len| if let Err(e) = f(&sample[..len]) { record_capped(fail, 5, || format!("{tag}-TRUNC len={len} {e}")); });
+        for (i, &(buf, exp)) in cases.iter().enumerate() {
+            if let Err(e) = f(buf) { record_capped(fail, usize::MAX, || format!("{tag}-CASE {i} {e}")); }
+            let ok = ok_fn(buf); if ok != exp { record_capped(fail, usize::MAX, || format!("{vtag} CASE {i} expected={exp} got={ok}")); }
+        }
         sample.len() + 1
     }
     fn run_sec_diff() -> SecDiffReport {
@@ -88,13 +99,13 @@ items! {
         (r.totals[0], r.fails[0], r.totals[3], r.fails[3]) = sweep_msg::<RequestOracle>(h, req_c, &[h, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"], &mut r);
         (r.totals[1], r.fails[1], r.totals[4], r.fails[4]) = sweep_msg::<ResponseOracle>(RESP_SAMPLE, resp_c, &[RESP_SAMPLE, b"HTTP/1.1 204 No Content\r\n\r\n", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"], &mut r);
         println!("strict-req-truncations total={} mismatches={}\nreq-hand-cases mismatches={}/{}\nstrict-resp-truncations total={} mismatches={}\nresp-hand-cases mismatches={}/{}", r.totals[0], r.fails[0], r.fails[3], r.totals[3], r.totals[1], r.fails[1], r.fails[4], r.totals[4]);
-        let (chk_raw, uri_raw): (Vec<&[u8]>, Vec<&[u8]>) = (chk_c.iter().map(|&(b, _)| b).collect(), uri_c.iter().map(|&(b, _)| b).collect());
-        for (ti, fi, sample, cases, tag, f) in [(2usize, 9usize, CHUNKED_SAMPLE, &chk_raw[..], "CHUNKED", verify_chunked_parity as fn(&[u8]) -> Result<(), String>), (5, 10, RANGE_SAMPLE, &rng_c[..], "RANGE", verify_range_parity), (6, 11, H2_SAMPLE, &h2_c[..], "H2", verify_h2_invariants), (7, 12, H3_SAMPLE, &h3_c[..], "H3", verify_h3_invariants), (8, 13, BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity), (9, 14, COND_SAMPLE, &cond_c[..], "COND", verify_cond_invariants), (10, 15, URI_SAMPLE, &uri_raw[..], "URI", verify_uri_invariants)] { r.totals[ti] = sweep_oracle(sample, cases, tag, f, &mut r.fails[fi]); }
-        for (i, &(buf, exp)) in chk_c.iter().enumerate() { let ok = decode_secure_chunked_with_trailers(buf, &SecureBodyConfig::default(), |_| {}).is_ok(); if ok != exp { record_capped(&mut r.fails[9], usize::MAX, || format!("SECURE-CHUNKED-VERDICT CASE {i} expected={exp} got={ok}")); } }
-        for (i, &blk) in h2_smug.iter().enumerate() { let (mut d, mut s) = (HpackDecoder::default(), HeaderBlockScratch::new()); if d.decode_into(blk, &mut s, 65_536).is_ok() && validate_h2_request(&s, &sec_cfg).is_ok() { record_capped(&mut r.fails[11], usize::MAX, || format!("H2-SMUG-ACCEPTED CASE {i}")); } }
+        r.totals[2] = sweep_verdict(CHUNKED_SAMPLE, chk_c, "CHUNKED", "SECURE-CHUNKED-VERDICT", verify_chunked_parity, |b| decode_secure_chunked_with_trailers(b, &SecureBodyConfig::default(), |_| {}).is_ok(), &mut r.fails[9]);
+        r.totals[10] = sweep_verdict(URI_SAMPLE, uri_c, "URI", "SECURE-URI-VERDICT", verify_uri_invariants, |b| parse_target_bytes(b).is_ok(), &mut r.fails[15]);
+        for (ti, fi, sample, cases, tag, f) in [(5usize, 10usize, RANGE_SAMPLE, &rng_c[..], "RANGE", verify_range_parity as fn(&[u8]) -> Result<(), String>), (6, 11, H2_SAMPLE, &h2_c[..], "H2", verify_h2_invariants), (7, 12, H3_SAMPLE, &h3_c[..], "H3", verify_h3_invariants), (8, 13, BODY_SAMPLE, body_c, "BODY-FRAME", verify_body_framing_parity), (9, 14, COND_SAMPLE, &cond_c[..], "COND", verify_cond_invariants)] { r.totals[ti] = sweep_oracle(sample, cases, tag, f, &mut r.fails[fi]); }
+        let (mut h2d, mut h2s, mut h3d, mut h3s) = (HpackDecoder::default(), HeaderBlockScratch::new(), QpackDecoder::new(4096, 0), QpackScratch::new());
+        for (i, &blk) in h2_smug.iter().enumerate() { if h2d.decode_into(blk, &mut h2s, 65_536).is_ok() && validate_h2_request(&h2s, &sec_cfg).is_ok() { record_capped(&mut r.fails[11], usize::MAX, || format!("H2-SMUG-ACCEPTED CASE {i}")); } }
         for (i, &raw) in h3_res.iter().enumerate() { if parse_h3_frame(raw, 65_536).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-RESERVED-FRAME-ACCEPTED CASE {i}")); } }
-        for (i, &blk) in h3_smug.iter().enumerate() { let (mut d, mut s) = (QpackDecoder::new(4096, 0), QpackScratch::new()); if d.decode_field_section(blk, &mut s, 65_536).is_ok() && validate_h3_request(&s, &sec_cfg).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-SMUG-QPACK-ACCEPTED CASE {i}")); } }
-        for (i, &(buf, exp)) in uri_c.iter().enumerate() { let ok = parse_target_bytes(buf).is_ok(); if ok != exp { record_capped(&mut r.fails[15], usize::MAX, || format!("SECURE-URI-VERDICT CASE {i} expected={exp} got={ok}")); } }
+        for (i, &blk) in h3_smug.iter().enumerate() { if h3d.decode_field_section(blk, &mut h3s, 65_536).is_ok() && validate_h3_request(&h3s, &sec_cfg).is_ok() { record_capped(&mut r.fails[12], usize::MAX, || format!("H3-SMUG-QPACK-ACCEPTED CASE {i}")); } }
         println!("chunked={} range={} h2={} h3={} body={} cond={} uri={} fails={:?}", r.totals[2], r.totals[5], r.totals[6], r.totals[7], r.totals[8], r.totals[9], r.totals[10], r.fails); r
     }
     fn main() -> ExitCode { run_help_only_bin("sec_diff", run_sec_diff) }
