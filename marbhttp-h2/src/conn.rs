@@ -1,7 +1,7 @@
 //! RFC 9113 HTTP/2 connection and stream state machine with security hardening, O(1) stream lookup, `h2c` upgrade, RFC 9218 priority scheduling, and body-length enforcement.
 
 compact_items! {
-    use crate::{bdp::{clamp_stream_window_target, plan_conn_window_update, BdpAckPlan, BdpState, ConnWindowPlan, ConnWindowSnapshot}, error::{ErrorCode, H2Error, StreamErrorContext}, frame::{decode_raw_header, encode_frame, encode_settings, parse_frame, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, STREAM_ID_MASK}, hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE}, outbound::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, write_header_frames, OutboundEncoder, OutboundHeaders}, sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE, SLOT_NONE}, validate::{validate_h2_request, validate_h2_response, validate_h2_trailers, H2RequestHead, H2ResponseHead, RequestMethod}};
+    use crate::{bdp::{clamp_stream_window_target, plan_conn_window_update, BdpAckPlan, BdpState, ConnWindowPlan, ConnWindowSnapshot}, error::{ErrorCode, H2Error, StreamErrorContext}, frame::{decode_raw_header, encode_frame, encode_settings, parse_frame, write_client_preface, Frame, FrameFlags, FrameHeader, FrameType, PrioritySpec, Setting, SettingId, StreamPriority, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, MIN_MAX_FRAME_SIZE, STREAM_ID_MASK}, hpack::{HeaderBlockScratch, HpackDecoder, HpackEncoder, IndexingMode, DEFAULT_HEADER_TABLE_SIZE}, outbound::{validate_outbound_request, validate_outbound_response, validate_outbound_trailers, write_header_frames, OutboundEncoder, OutboundHeaders}, sched::{next_seed32, StreamEntry, StreamInit, StreamQueues, StreamTable, QUEUE_READY, QUEUE_WRITABLE, SLOT_NONE}, validate::{validate_h2_response, validate_h2_trailers, validate_req_cold, H2RequestHead, H2ResponseHead, RequestMethod}};
     pub use crate::sched::PriorityScheduler;
     use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
     use marbhttp_header_secure::{binary_http::{expected_response_body_len, write_atomic, IntMap}, ByteSink, SecureConfig, SecureError};
@@ -718,7 +718,7 @@ impl H2Connection {
         fn handle_rst_stream(&mut self, stream_id: u32) -> Result<(), H2Error> { ensure!(self.remove_stream(stream_id) || self.is_known_closed(stream_id) || self.is_goaway_refused(stream_id), H2Error::ProtocolError); self.record_peer_reset(stream_id); self.record_rst_event()?; self.record_control_frame() }
         #[cold] #[inline(never)] fn resolve_request_priority(&mut self, stream_id: u32) -> StreamPriority { self.cold.as_mut().and_then(|c| c.pending_priorities.remove(stream_id as u64)).unwrap_or_else(|| self.scratch.priority_value().map_or(StreamPriority::DEFAULT, |v| StreamPriority::parse_or_default(v.as_slice(self.scratch.buffer())))) }
         #[inline(always)] fn finish_request_headers<'a>(&mut self, stream_id: u32, end_stream: bool) -> Result<H2Event<'a>, H2Error> {
-            let (head, method) = if let Some(h) = self.scratch.try_fast_request(&self.config.header_security) { (h.into(), RequestMethod::Other) } else { let h = validate_h2_request(&self.scratch, &self.config.header_security)?; (h, h.request_method(&self.scratch)) };
+            let (head, method) = if let Some(h) = self.scratch.try_fast_request(&self.config.header_security) { (h.into(), RequestMethod::Other) } else { let h = validate_req_cold(&self.scratch, &self.config.header_security)?; (h, h.request_method(&self.scratch)) };
             if let Some(cl) = head.content_length { ensure!(cl <= self.config.max_body, H2Error::BodyTooLarge); if end_stream { ensure!(cl == 0, H2Error::ContentLengthMismatch); } }
             let prio = if self.cold.is_none() && self.scratch.priority_value().is_none() { StreamPriority::DEFAULT } else { self.resolve_request_priority(stream_id) };
             let entry = StreamEntry::new_fast(stream_id, self.active_initial_window_size, self.remote_initial_window_size, StreamInit { state: if end_stream { StreamState::HalfClosedRemote } else { StreamState::Open }, expected: head.content_length, out_expected: None, headers_received: true, local_headers_sent: false, method, priority: prio });
@@ -758,13 +758,18 @@ impl H2Connection {
         #[inline(always)] fn consume_rejected_data(&mut self, conn_win: i64, flow_len: i64) { (self.conn_recv_window, self.pending_conn_release, self.last_data_flow_len) = (conn_win - flow_len, self.pending_conn_release.saturating_add(flow_len as u32), flow_len as u32); }
         #[cold] #[inline(never)] fn reject_data_slot(&mut self, slot: u32, conn_win: i64, flow_len: i64, err: H2Error) -> H2Error { self.consume_rejected_data(conn_win, flow_len); self.queues.remove_slot(&mut self.streams, slot); err }
         #[cold] #[inline(never)] fn finish_data_remove(&mut self, slot: u32) { self.queues.remove_slot(&mut self.streams, slot); self.record_clean_completion(); }
+        #[cold] #[inline(never)] fn handle_data_guard_err(&mut self, slot: u32, conn_win: i64, flow_len: i64) -> H2Error {
+            if flow_len > 0 && flow_len > conn_win { return H2Error::FlowControlError; }
+            let entry = self.streams.get_slot(slot);
+            if entry.state == StreamState::HalfClosedRemote { return self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamClosed); }
+            if !entry.headers_received() { return H2Error::ProtocolError; }
+            self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamFlowControlError)
+        }
         #[inline(always)] fn handle_data<'a>(&mut self, stream_id: u32, end_stream: bool, data: &'a [u8], flow_len: i64, pad_bytes: u32) -> Result<H2Event<'a>, H2Error> {
             let (max_body, conn_win) = (self.config.max_body, self.conn_recv_window);
             if let Some(slot) = self.streams.slot_of_nonzero(stream_id) {
-                let entry = self.streams.get_slot_mut(slot); ensure!(flow_len == 0 || flow_len <= conn_win, H2Error::FlowControlError);
-                if entry.state == StreamState::HalfClosedRemote { return Err(self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamClosed)); }
-                ensure!(entry.headers_received(), H2Error::ProtocolError);
-                if flow_len > 0 && flow_len > entry.recv_window as i64 { return Err(self.reject_data_slot(slot, conn_win, flow_len, H2Error::StreamFlowControlError)); }
+                let entry = self.streams.get_slot_mut(slot);
+                if (entry.state == StreamState::HalfClosedRemote) | !entry.headers_received() | ((flow_len > 0) & (flow_len > conn_win.min(entry.recv_window as i64))) { return Err(self.handle_data_guard_err(slot, conn_win, flow_len)); }
                 entry.recv_window -= flow_len as i32; if pad_bytes != 0 { entry.pending_release = entry.pending_release.saturating_add(pad_bytes); }
                 let body_res = entry.push_body(data.len(), if entry.request_method() == RequestMethod::Connect { u64::MAX } else { max_body }).and_then(|()| if end_stream { entry.finish_body() } else { Ok(()) });
                 let close_both = end_stream && entry.state == StreamState::HalfClosedLocal;
